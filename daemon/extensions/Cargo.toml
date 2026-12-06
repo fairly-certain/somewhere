@@ -42,7 +42,6 @@ tokio = { workspace = true, features = ["io-util", "macros", "process", "rt", "s
 tracing.workspace = true
 
 [dev-dependencies]
-proptest.workspace = true
 # The security tests' daemon: its clock.
 sw-compute = { path = "../../core/compute" }
 # The provider test waits for its bundle's process to serve rather than poll for it.

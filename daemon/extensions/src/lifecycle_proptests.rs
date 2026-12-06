@@ -1,4 +1,5 @@
-//! Stateful property tests (`proptest!`) for multi-context bundle lifecycle invariants:
+//! Stateful property tests (SplitMix64 + delta-shrinking state-machine runner) for
+//! multi-context bundle lifecycle invariants:
 //! - Context-scoped `stop_in_context` and `release_start_in_context` never touch sibling
 //!   contexts' running processes or persisted Generation pins.
 //! - Concurrent `Start` while `UpgradeGuard` is held is always refused with `SW_MODULE_STATE`.
@@ -11,8 +12,6 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, PoisonError};
 
-use proptest::prelude::*;
-use proptest::test_runner::{Config as ProptestConfig, RngSeed};
 use serde_json::json;
 use sw_bundle::Forbidden;
 use sw_compute::{
@@ -30,6 +29,23 @@ use crate::lifecycle_ext::{UpgradeGuard, load_context_generations};
 use crate::modules::{Modules, ProcessKey, Running};
 use crate::roles::Roles;
 use crate::scope::Ceilings;
+
+#[derive(Clone, Copy)]
+struct SplitMix64(u64);
+
+impl SplitMix64 {
+    fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    fn choose_index(&mut self, len: usize) -> usize {
+        (self.next_u64() as usize) % len
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum BundleChoice {
@@ -103,39 +119,47 @@ enum Cmd {
     ReloadSnapshotFromDisk,
 }
 
-fn arb_bundle() -> impl Strategy<Value = BundleChoice> {
-    prop_oneof![Just(BundleChoice::Alpha), Just(BundleChoice::Beta)]
+fn gen_bundle(rng: &mut SplitMix64) -> BundleChoice {
+    BundleChoice::ALL[rng.choose_index(BundleChoice::ALL.len())]
 }
 
-fn arb_ctx() -> impl Strategy<Value = CtxChoice> {
-    prop_oneof![
-        Just(CtxChoice::Default),
-        Just(CtxChoice::Personal),
-        Just(CtxChoice::Work),
-    ]
+fn gen_ctx(rng: &mut SplitMix64) -> CtxChoice {
+    CtxChoice::ALL[rng.choose_index(CtxChoice::ALL.len())]
 }
 
-fn arb_cmd() -> impl Strategy<Value = Cmd> {
-    prop_oneof![
-        (arb_bundle(), arb_ctx(), 0usize..=1usize).prop_map(|(bundle, ctx, gen_idx)| Cmd::Start {
-            bundle,
-            ctx,
-            gen_idx,
-        }),
-        (arb_bundle(), arb_ctx()).prop_map(|(bundle, ctx)| Cmd::StopInContext { bundle, ctx }),
-        (arb_bundle(), arb_ctx(), arb_ctx()).prop_map(|(bundle, ctx, target_ctx)| {
-            Cmd::ReleaseStartInContext {
-                bundle,
-                ctx,
-                target_ctx,
-            }
-        }),
-        arb_bundle().prop_map(|bundle| Cmd::BeginUpgrade { bundle }),
-        arb_bundle().prop_map(|bundle| Cmd::EndUpgrade { bundle }),
-        (arb_bundle(), arb_ctx())
-            .prop_map(|(bundle, target_ctx)| Cmd::CheckUpgrade { bundle, target_ctx }),
-        Just(Cmd::ReloadSnapshotFromDisk),
-    ]
+fn gen_cmd(rng: &mut SplitMix64) -> Cmd {
+    match rng.choose_index(7) {
+        0 => Cmd::Start {
+            bundle: gen_bundle(rng),
+            ctx: gen_ctx(rng),
+            gen_idx: rng.choose_index(2),
+        },
+        1 => Cmd::StopInContext {
+            bundle: gen_bundle(rng),
+            ctx: gen_ctx(rng),
+        },
+        2 => Cmd::ReleaseStartInContext {
+            bundle: gen_bundle(rng),
+            ctx: gen_ctx(rng),
+            target_ctx: gen_ctx(rng),
+        },
+        3 => Cmd::BeginUpgrade {
+            bundle: gen_bundle(rng),
+        },
+        4 => Cmd::EndUpgrade {
+            bundle: gen_bundle(rng),
+        },
+        5 => Cmd::CheckUpgrade {
+            bundle: gen_bundle(rng),
+            target_ctx: gen_ctx(rng),
+        },
+        _ => Cmd::ReloadSnapshotFromDisk,
+    }
+}
+
+fn gen_cmds(rng: &mut SplitMix64) -> Vec<Cmd> {
+    let len = 1 + rng.choose_index(40);
+    (0..len).map(|_| gen_cmd(rng)).collect()
 }
 
 fn write_bundle_gen(dir: &Path, bundle: BundleChoice, gen_idx: usize) -> Installed {
@@ -320,7 +344,7 @@ struct Model {
     next_op_seq: u128,
 }
 
-fn check_step(modules: &Modules, model: &Model, work_dir: &Path) -> Result<(), TestCaseError> {
+fn check_step(modules: &Modules, model: &Model, work_dir: &Path) -> Result<(), String> {
     // 1. Live running processes match model exactly (context isolation).
     let actual_running: BTreeMap<(String, ContextId), (Digest<BundleKind>, OperationId)> = {
         let offered = modules.offered_read();
@@ -349,185 +373,280 @@ fn check_step(modules: &Modules, model: &Model, work_dir: &Path) -> Result<(), T
         .iter()
         .map(|((b, c), v)| ((b.id().to_owned(), c.context_id()), *v))
         .collect();
-    prop_assert_eq!(actual_running, expected_running);
+    if actual_running != expected_running {
+        return Err(format!(
+            "running mismatch:\n  actual={actual_running:?}\n  expected={expected_running:?}"
+        ));
+    }
 
     // 2. Live context_generations and on-disk snapshot match model.generations.
     let disk_snapshot = load_context_generations(work_dir);
-    prop_assert_eq!(&disk_snapshot, &model.generations);
+    if disk_snapshot != model.generations {
+        return Err(format!(
+            "disk snapshot mismatch:\n  disk={disk_snapshot:?}\n  expected={:?}",
+            model.generations
+        ));
+    }
     for bundle in BundleChoice::ALL {
         for ctx in CtxChoice::ALL {
             let cid = ctx.context_id();
             let live = modules.context_generation(bundle.id(), &cid);
             let expected = model
                 .generations
-                .get(&(bundle.id().to_owned(), cid))
+                .get(&(bundle.id().to_owned(), cid.clone()))
                 .copied();
-            prop_assert_eq!(live, expected);
+            if live != expected {
+                return Err(format!(
+                    "live context_generation({}, {}) mismatch: {live:?} != {expected:?}",
+                    bundle.id(),
+                    cid
+                ));
+            }
         }
     }
 
     // 3. Upgrade guard state matches model.upgrading.
     for bundle in BundleChoice::ALL {
-        prop_assert_eq!(
-            modules.is_upgrading_bundle(bundle.id()),
-            model.upgrading.contains_key(&bundle)
-        );
+        let actual_upgrading = modules.is_upgrading_bundle(bundle.id());
+        let expected_upgrading = model.upgrading.contains_key(&bundle);
+        if actual_upgrading != expected_upgrading {
+            return Err(format!(
+                "is_upgrading_bundle({}) mismatch: {actual_upgrading} != {expected_upgrading}",
+                bundle.id()
+            ));
+        }
     }
 
     Ok(())
 }
 
-proptest! {
-    #![proptest_config(ProptestConfig {
-        rng_seed: RngSeed::Fixed(0x5eed_c7a1),
-        failure_persistence: None,
-        cases: 64,
-        ..ProptestConfig::default()
-    })]
+async fn run_trace(cmds: &[Cmd]) -> Result<(), String> {
+    let dir = tempfile::Builder::new()
+        .prefix("sw-ext-proptest-")
+        .tempdir_in("/tmp")
+        .expect("tempdir");
+    let fixture = build_fixture(dir.path());
+    let mut model = Model::default();
 
-    #[test]
-    fn multi_context_bundle_lifecycle_state_machine_preserves_invariants(
-        cmds in proptest::collection::vec(arb_cmd(), 1..=40)
-    ) {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("tokio runtime");
-        rt.block_on(async move {
-            let dir = tempfile::Builder::new()
-                .prefix("sw-ext-proptest-")
-                .tempdir_in("/tmp")
-                .expect("tempdir");
-            let fixture = build_fixture(dir.path());
-            let mut model = Model::default();
+    check_step(&fixture.modules, &model, &fixture.work_dir)?;
 
-            check_step(&fixture.modules, &model, &fixture.work_dir)?;
+    for cmd in cmds {
+        match *cmd {
+            Cmd::Start {
+                bundle,
+                ctx,
+                gen_idx,
+            } => {
+                let inst = fixture
+                    .installed
+                    .get(&(bundle, gen_idx))
+                    .expect("installed")
+                    .clone();
+                let cid = ctx.context_id();
+                let already_running_same_digest = model
+                    .running
+                    .get(&(bundle, ctx))
+                    .is_some_and(|(d, _)| *d == inst.generation);
 
-            for cmd in cmds {
-                match cmd {
-                    Cmd::Start { bundle, ctx, gen_idx } => {
-                        let inst = fixture.installed.get(&(bundle, gen_idx)).expect("installed").clone();
-                        let cid = ctx.context_id();
-                        let already_running_same_digest = model
-                            .running
-                            .get(&(bundle, ctx))
-                            .is_some_and(|(d, _)| *d == inst.generation);
+                if already_running_same_digest {
+                    // Matches `start_with_reload` (`startup.rs:150`): starting an already-running
+                    // `(bundle, ctx, digest)` returns idempotently before `guard_provider_start`,
+                    // even while `UpgradeGuard` is held for `bundle`.
+                    model.next_op_seq += 1;
+                    let op = OperationId::from_parts(SystemClock.now(), model.next_op_seq);
+                    let offer = fixture
+                        .modules
+                        .offered_read()
+                        .get(&inst.generation)
+                        .expect("offer")
+                        .clone();
+                    let (started_digest, _, _) = fixture
+                        .modules
+                        .start_with_reload(inst.generation, offer, op, &cid, None, false)
+                        .await
+                        .map_err(|e| {
+                            format!(
+                                "already-running ProcessKey must return idempotent success: {e:?}"
+                            )
+                        })?;
+                    if started_digest != inst.generation {
+                        return Err(format!(
+                            "started_digest {started_digest} != {}",
+                            inst.generation
+                        ));
+                    }
+                } else {
+                    let guard_res = fixture.modules.guard_provider_start(&inst, &cid);
 
-                        if already_running_same_digest {
-                            // Matches `start_with_reload` (`startup.rs:150`): starting an already-running
-                            // `(bundle, ctx, digest)` returns idempotently before `guard_provider_start`,
-                            // even while `UpgradeGuard` is held for `bundle`.
+                    if model.upgrading.contains_key(&bundle) {
+                        let err = guard_res
+                            .err()
+                            .ok_or_else(|| "start while UpgradeGuard held must fail".to_owned())?;
+                        if err.reason != reason::SW_MODULE_STATE {
+                            return Err(format!("expected SW_MODULE_STATE, got {}", err.reason));
+                        }
+
+                        // Even direct `commit_installed` must refuse while UpgradeGuard is held.
+                        model.next_op_seq += 1;
+                        let op = OperationId::from_parts(SystemClock.now(), model.next_op_seq);
+                        let proc_stub = Process::test_stub(op, fixture.work_dir.join("noop"));
+                        let key = ProcessKey::scoped(inst.generation, cid.clone(), None);
+                        let offer = fixture
+                            .modules
+                            .offered_read()
+                            .get(&inst.generation)
+                            .expect("offer")
+                            .clone();
+                        let commit_err = fixture
+                            .modules
+                            .commit_installed(key, &offer, proc_stub, None)
+                            .err()
+                            .ok_or_else(|| {
+                                "commit_installed while UpgradeGuard held must fail".to_owned()
+                            })?;
+                        if commit_err.reason != reason::SW_MODULE_STATE {
+                            return Err(format!(
+                                "expected SW_MODULE_STATE on commit_installed, got {}",
+                                commit_err.reason
+                            ));
+                        }
+                    } else {
+                        guard_res.map_err(|e| format!("unexpected start refusal: {e:?}"))?;
+                        if !model.running.contains_key(&(bundle, ctx)) {
                             model.next_op_seq += 1;
                             let op = OperationId::from_parts(SystemClock.now(), model.next_op_seq);
+                            let proc_stub =
+                                Process::test_stub(op, fixture.work_dir.join(format!("op-{op}")));
+                            let key = ProcessKey::scoped(inst.generation, cid.clone(), None);
                             let offer = fixture
                                 .modules
                                 .offered_read()
                                 .get(&inst.generation)
                                 .expect("offer")
                                 .clone();
-                            let (started_digest, _, _) = fixture
+                            let committed = fixture
                                 .modules
-                                .start_with_reload(inst.generation, offer, op, &cid, None, false)
-                                .await
-                                .expect("already-running ProcessKey must return idempotent success");
-                            prop_assert_eq!(started_digest, inst.generation);
-                        } else {
-                            let guard_res = fixture.modules.guard_provider_start(&inst, &cid);
-
-                            if model.upgrading.contains_key(&bundle) {
-                                let err = guard_res.expect_err("start while UpgradeGuard held must fail");
-                                prop_assert_eq!(err.reason, reason::SW_MODULE_STATE);
-
-                                // Even direct `commit_installed` must refuse while UpgradeGuard is held.
-                                model.next_op_seq += 1;
-                                let op = OperationId::from_parts(SystemClock.now(), model.next_op_seq);
-                                let proc_stub = Process::test_stub(op, fixture.work_dir.join("noop"));
-                                let key = ProcessKey::scoped(inst.generation, cid.clone(), None);
-                                let offer = fixture.modules.offered_read().get(&inst.generation).expect("offer").clone();
-                                let commit_err = fixture.modules
-                                    .commit_installed(key, &offer, proc_stub, None)
-                                    .expect_err("commit_installed while UpgradeGuard held must fail");
-                                prop_assert_eq!(commit_err.reason, reason::SW_MODULE_STATE);
-                            } else {
-                                prop_assert!(guard_res.is_ok(), "unexpected start refusal: {guard_res:?}");
-                                if !model.running.contains_key(&(bundle, ctx)) {
-                                    model.next_op_seq += 1;
-                                    let op = OperationId::from_parts(SystemClock.now(), model.next_op_seq);
-                                    let proc_stub = Process::test_stub(op, fixture.work_dir.join(format!("op-{op}")));
-                                    let key = ProcessKey::scoped(inst.generation, cid.clone(), None);
-                                    let offer = fixture.modules.offered_read().get(&inst.generation).expect("offer").clone();
-                                    let committed = fixture.modules
-                                        .commit_installed(key, &offer, proc_stub, None)
-                                        .expect("commit_installed succeeds");
-                                    prop_assert!(committed);
-                                    model.running.insert((bundle, ctx), (inst.generation, op));
-                                    model.generations.insert((bundle.id().to_owned(), cid), inst.generation);
-                                }
+                                .commit_installed(key, &offer, proc_stub, None)
+                                .map_err(|e| format!("commit_installed failed: {e:?}"))?;
+                            if !committed {
+                                return Err(
+                                    "expected commit_installed to insert new process".into()
+                                );
                             }
+                            model.running.insert((bundle, ctx), (inst.generation, op));
+                            model
+                                .generations
+                                .insert((bundle.id().to_owned(), cid), inst.generation);
                         }
-                    }
-                    Cmd::StopInContext { bundle, ctx } => {
-                        let cid = ctx.context_id();
-                        let state = fixture.modules.stop_in_context(bundle.id(), &cid).await;
-                        model.running.remove(&(bundle, ctx));
-                        model.generations.remove(&(bundle.id().to_owned(), cid));
-                        let any_sibling = CtxChoice::ALL
-                            .iter()
-                            .any(|other| model.running.contains_key(&(bundle, *other)));
-                        let expected_state = if any_sibling { "ready" } else { "stopped" };
-                        prop_assert_eq!(state, expected_state);
-                    }
-                    Cmd::ReleaseStartInContext { bundle, ctx, target_ctx } => {
-                        let cid = ctx.context_id();
-                        if let Some(&(_, op)) = model.running.get(&(bundle, target_ctx)) {
-                            fixture.modules.release_start_in_context(bundle.id(), &cid, op).await;
-                            // Only removes when `ctx == target_ctx`; sibling `ctx != target_ctx`
-                            // MUST keep `target_ctx`'s process intact!
-                            if ctx == target_ctx {
-                                model.running.remove(&(bundle, target_ctx));
-                            }
-                        }
-                    }
-                    Cmd::BeginUpgrade { bundle } => {
-                        let res = fixture.modules.begin_provider_upgrade(bundle.id());
-                        if let std::collections::btree_map::Entry::Vacant(e) =
-                            model.upgrading.entry(bundle)
-                        {
-                            let guard = res.expect("begin_provider_upgrade succeeds");
-                            e.insert(guard);
-                        } else {
-                            let err = res.err().expect("duplicate UpgradeGuard must fail");
-                            prop_assert_eq!(err.reason, reason::SW_MODULE_STATE);
-                        }
-                    }
-                    Cmd::EndUpgrade { bundle } => {
-                        model.upgrading.remove(&bundle);
-                    }
-                    Cmd::CheckUpgrade { bundle, target_ctx } => {
-                        let staged = fixture.installed.get(&(bundle, 1)).expect("staged v2");
-                        let cid = target_ctx.context_id();
-                        let res = fixture.modules.guard_provider_upgrade(bundle.id(), staged, &cid);
-                        let sibling_running = CtxChoice::ALL
-                            .iter()
-                            .any(|c| *c != target_ctx && model.running.contains_key(&(bundle, *c)));
-                        if sibling_running {
-                            let err = res.expect_err("upgrade with sibling context running must fail");
-                            prop_assert_eq!(err.reason, reason::SW_MODULE_STATE);
-                        } else {
-                            prop_assert!(res.is_ok(), "upgrade without running siblings should pass: {res:?}");
-                        }
-                    }
-                    Cmd::ReloadSnapshotFromDisk => {
-                        let reloaded = load_context_generations(&fixture.work_dir);
-                        prop_assert_eq!(reloaded, model.generations.clone());
                     }
                 }
-                check_step(&fixture.modules, &model, &fixture.work_dir)?;
             }
+            Cmd::StopInContext { bundle, ctx } => {
+                let cid = ctx.context_id();
+                let state = fixture.modules.stop_in_context(bundle.id(), &cid).await;
+                model.running.remove(&(bundle, ctx));
+                model.generations.remove(&(bundle.id().to_owned(), cid));
+                let any_sibling = CtxChoice::ALL
+                    .iter()
+                    .any(|other| model.running.contains_key(&(bundle, *other)));
+                let expected_state = if any_sibling { "ready" } else { "stopped" };
+                if state != expected_state {
+                    return Err(format!("stop_in_context state {state} != {expected_state}"));
+                }
+            }
+            Cmd::ReleaseStartInContext {
+                bundle,
+                ctx,
+                target_ctx,
+            } => {
+                let cid = ctx.context_id();
+                if let Some(&(_, op)) = model.running.get(&(bundle, target_ctx)) {
+                    fixture
+                        .modules
+                        .release_start_in_context(bundle.id(), &cid, op)
+                        .await;
+                    if ctx == target_ctx {
+                        model.running.remove(&(bundle, target_ctx));
+                    }
+                }
+            }
+            Cmd::BeginUpgrade { bundle } => {
+                let res = fixture.modules.begin_provider_upgrade(bundle.id());
+                if let std::collections::btree_map::Entry::Vacant(e) = model.upgrading.entry(bundle)
+                {
+                    let guard = res.map_err(|e| format!("begin_provider_upgrade failed: {e:?}"))?;
+                    e.insert(guard);
+                } else {
+                    let err = res
+                        .err()
+                        .ok_or_else(|| "duplicate UpgradeGuard must fail".to_owned())?;
+                    if err.reason != reason::SW_MODULE_STATE {
+                        return Err(format!("expected SW_MODULE_STATE, got {}", err.reason));
+                    }
+                }
+            }
+            Cmd::EndUpgrade { bundle } => {
+                model.upgrading.remove(&bundle);
+            }
+            Cmd::CheckUpgrade { bundle, target_ctx } => {
+                let staged = fixture.installed.get(&(bundle, 1)).expect("staged v2");
+                let cid = target_ctx.context_id();
+                let res = fixture
+                    .modules
+                    .guard_provider_upgrade(bundle.id(), staged, &cid);
+                let sibling_running = CtxChoice::ALL
+                    .iter()
+                    .any(|c| *c != target_ctx && model.running.contains_key(&(bundle, *c)));
+                if sibling_running {
+                    let err = res.err().ok_or_else(|| {
+                        "upgrade with sibling context running must fail".to_owned()
+                    })?;
+                    if err.reason != reason::SW_MODULE_STATE {
+                        return Err(format!("expected SW_MODULE_STATE, got {}", err.reason));
+                    }
+                } else {
+                    res.map_err(|e| format!("upgrade without running siblings failed: {e:?}"))?;
+                }
+            }
+            Cmd::ReloadSnapshotFromDisk => {
+                let reloaded = load_context_generations(&fixture.work_dir);
+                if reloaded != model.generations {
+                    return Err(format!(
+                        "reloaded snapshot mismatch: {reloaded:?} != {:?}",
+                        model.generations
+                    ));
+                }
+            }
+        }
+        check_step(&fixture.modules, &model, &fixture.work_dir)?;
+    }
 
-            // Drop all active guards cleanly before cleanup.
-            model.upgrading.clear();
-            Ok(())
-        })?;
+    model.upgrading.clear();
+    Ok(())
+}
+
+#[tokio::test]
+async fn multi_context_bundle_lifecycle_state_machine_preserves_invariants() {
+    let mut rng = SplitMix64(0x5eed_c7a1_2026_1206);
+    for case_idx in 0..96 {
+        let mut cmds = gen_cmds(&mut rng);
+        if let Err(mut last_err) = run_trace(&cmds).await {
+            // Delta-shrink to the smallest failing command sequence.
+            let mut i = 0;
+            while i < cmds.len() && cmds.len() > 1 {
+                let mut candidate = cmds.clone();
+                candidate.remove(i);
+                if let Err(err) = run_trace(&candidate).await {
+                    cmds = candidate;
+                    last_err = err;
+                } else {
+                    i += 1;
+                }
+            }
+            panic!(
+                "case {case_idx} failed after shrinking to {} step(s):\n  cmds={cmds:#?}\n  error={last_err}",
+                cmds.len()
+            );
+        }
     }
 }
