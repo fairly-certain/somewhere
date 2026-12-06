@@ -31,8 +31,40 @@ pub fn multi_state_dir(home: &Path) -> PathBuf {
         .join("vpns")
 }
 
-/// Control socket for `sw-vpnd multi`.
+/// Hardened root-owned v2 multi-VPN helper socket path.
+#[must_use]
+pub fn root_multi_socket() -> PathBuf {
+    if cfg!(target_os = "macos") {
+        PathBuf::from("/var/run/somewhere/vpnd/control.sock")
+    } else {
+        PathBuf::from("/run/somewhere/vpnd/control.sock")
+    }
+}
+
+/// Reports whether the privileged OS service (macOS LaunchDaemon or Linux systemd unit)
+/// for `sw-vpnd multi` is installed on this host.
+#[must_use]
+pub fn is_root_multi_helper_installed() -> bool {
+    if cfg!(target_os = "macos") {
+        Path::new("/Library/LaunchDaemons/dev.fairlycertain.somewhere.multi-vpn.plist").exists()
+    } else {
+        Path::new("/etc/systemd/system/sw-vpnd-multi.service").exists()
+    }
+}
+
+/// Control socket for `sw-vpnd multi`: prefers the root-owned v2 socket whenever present
+/// or whenever the root helper service is installed, falling back to the legacy user socket.
 pub fn multi_socket(home: &Path) -> PathBuf {
+    let root = root_multi_socket();
+    if root.exists() || is_root_multi_helper_installed() {
+        return root;
+    }
+    multi_state_dir(home).join("control.sock")
+}
+
+/// Legacy user-mode control socket path (`~/.local/state/somewhere/vpns/control.sock`).
+#[must_use]
+pub fn legacy_multi_socket(home: &Path) -> PathBuf {
     multi_state_dir(home).join("control.sock")
 }
 
@@ -321,6 +353,7 @@ pub fn reach(
     let gateway_controller = Arc::new(crate::vpn_gateway::HostVpnGatewayController::new(
         home,
         runner.clone(),
+        clock.clone(),
     ));
     let pack_source = roles.map(|r| {
         Arc::new(crate::vpn_packs::HostVpnPackSource::new(r, config))

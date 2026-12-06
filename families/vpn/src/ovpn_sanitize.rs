@@ -1,0 +1,224 @@
+//! User-side OpenVPN `.ovpn` sanitizer for v2 content-only helper uploads.
+//!
+//! Real-world corporate `.ovpn` profiles frequently contain desktop hooks (`script-security`,
+//! `up`, `down`, `setenv`, `verb`, `redirect-gateway`) or companion file references
+//! (`ca ca.crt`, `tls-auth ta.key 1`, `auth-user-pass /path/to/creds`). The privileged
+//! root helper enforces a strict allowlist as the hard security boundary; sanitizing on the
+//! user side during import and when uploading stored v1 profiles to the v2 helper ensures
+//! existing profiles upgrade cleanly without weakening the root helper's allowlist.
+
+use std::path::Path;
+
+/// Result of sanitizing an `.ovpn` document for the v2 helper.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SanitizedOvpn {
+    pub content: String,
+    pub stripped: Vec<String>,
+}
+
+const STRIPPABLE_DIRECTIVES: &[&str] = &[
+    "script-security",
+    "up",
+    "down",
+    "route-up",
+    "route-pre-down",
+    "ipchange",
+    "client-connect",
+    "client-disconnect",
+    "learn-address",
+    "auth-user-pass-verify",
+    "tls-verify",
+    "plugin",
+    "setenv",
+    "setenv-safe",
+    "ignore-unknown-option",
+    "management",
+    "management-query-passwords",
+    "management-hold",
+    "management-log-cache",
+    "management-client-user",
+    "management-client-group",
+    "redirect-gateway",
+    "redirect-private",
+    "block-outside-dns",
+    "dhcp-option",
+    "verb",
+    "mute",
+    "pull-filter",
+];
+
+const INLINEABLE_DIRECTIVES: &[&str] = &[
+    "ca",
+    "cert",
+    "key",
+    "tls-auth",
+    "tls-crypt",
+    "tls-crypt-v2",
+    "extra-certs",
+    "dh",
+    "pkcs12",
+];
+
+/// Strips disallowed desktop hooks/options, rewrites `auth-user-pass <file>` to bare
+/// `auth-user-pass`, and inlines companion PEM/key files relative to `base_dir` when present.
+#[must_use]
+pub fn sanitize_ovpn_for_v2_helper(raw: &str, base_dir: Option<&Path>) -> SanitizedOvpn {
+    let normalized = raw.replace("\r\n", "\n");
+    let mut out = Vec::new();
+    let mut stripped = Vec::new();
+    let mut active_block: Option<String> = None;
+
+    for raw_line in normalized.split('\n') {
+        let trimmed = raw_line.trim();
+        if let Some(ref block) = active_block {
+            if trimmed == format!("</{block}>") {
+                out.push(format!("</{block}>"));
+                active_block = None;
+                continue;
+            }
+            if block != "connection" {
+                out.push(raw_line.to_owned());
+                continue;
+            }
+        }
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+            continue;
+        }
+        if trimmed.starts_with('<')
+            && trimmed.ends_with('>')
+            && !trimmed.starts_with("</")
+            && trimmed.len() > 2
+        {
+            let tag = trimmed[1..trimmed.len() - 1].trim().to_ascii_lowercase();
+            active_block = Some(tag.clone());
+            out.push(format!("<{tag}>"));
+            continue;
+        }
+
+        let tokens = split_tokens(trimmed);
+        let Some(first) = tokens.first() else {
+            continue;
+        };
+        let dir = first.to_ascii_lowercase();
+        if STRIPPABLE_DIRECTIVES.contains(&dir.as_str()) {
+            stripped.push(dir);
+            continue;
+        }
+        if dir == "auth-user-pass" && tokens.len() > 1 {
+            stripped.push("auth-user-pass <file>".into());
+            out.push("auth-user-pass".into());
+            continue;
+        }
+        if INLINEABLE_DIRECTIVES.contains(&dir.as_str())
+            && tokens.len() >= 2
+            && !tokens[1].eq_ignore_ascii_case("[[INLINE]]")
+            && let Some(dir_path) = base_dir
+        {
+            let ref_path = {
+                let candidate = Path::new(&tokens[1]);
+                if candidate.is_absolute() {
+                    candidate.to_path_buf()
+                } else {
+                    dir_path.join(candidate)
+                }
+            };
+            if let Ok(file_text) = std::fs::read_to_string(&ref_path) {
+                let body = file_text.replace("\r\n", "\n");
+                out.push(format!("<{dir}>"));
+                out.push(body.trim_end().to_owned());
+                out.push(format!("</{dir}>"));
+                if dir == "tls-auth"
+                    && let Some(kd) = tokens.get(2)
+                    && matches!(kd.as_str(), "0" | "1")
+                {
+                    out.push(format!("key-direction {kd}"));
+                }
+                continue;
+            }
+        }
+        out.push(raw_line.to_owned());
+    }
+
+    let mut content = out.join("\n");
+    if !content.is_empty() && !content.ends_with('\n') {
+        content.push('\n');
+    }
+    SanitizedOvpn { content, stripped }
+}
+
+fn split_tokens(line: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        match quote {
+            Some(q) => {
+                if c == q {
+                    quote = None;
+                } else if c == '\\' && q == '"' {
+                    if let Some(next) = chars.next() {
+                        cur.push(next);
+                    }
+                } else {
+                    cur.push(c);
+                }
+            }
+            None => match c {
+                '"' | '\'' => quote = Some(c),
+                ' ' | '\t' => {
+                    if !cur.is_empty() {
+                        tokens.push(std::mem::take(&mut cur));
+                    }
+                }
+                '#' | ';' => break,
+                _ => cur.push(c),
+            },
+        }
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+    tokens
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitizes_corporate_hooks_and_inlines_companion_tls_auth() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("ta.key"), "STATIC-KEY-LINE\n").unwrap();
+        let raw = "\
+client
+dev tun
+remote vpn.corp.example 1194
+script-security 2
+up /etc/openvpn/update-resolv-conf
+down /etc/openvpn/update-resolv-conf
+setenv CLIENT_CERT 0
+verb 4
+auth-user-pass /tmp/old-creds.txt
+tls-auth ta.key 1
+<ca>
+-----BEGIN CERTIFICATE-----
+AAAA
+-----END CERTIFICATE-----
+</ca>
+";
+        let res = sanitize_ovpn_for_v2_helper(raw, Some(tmp.path()));
+        assert!(!res.content.contains("script-security"));
+        assert!(!res.content.contains("update-resolv-conf"));
+        assert!(!res.content.contains("setenv"));
+        assert!(!res.content.contains("verb 4"));
+        assert!(!res.content.contains("/tmp/old-creds.txt"));
+        assert!(res.content.contains("\nauth-user-pass\n"));
+        assert!(
+            res.content
+                .contains("<tls-auth>\nSTATIC-KEY-LINE\n</tls-auth>\nkey-direction 1")
+        );
+        assert!(res.content.contains("<ca>\n-----BEGIN CERTIFICATE-----"));
+        assert!(res.stripped.iter().any(|s| s == "script-security"));
+    }
+}

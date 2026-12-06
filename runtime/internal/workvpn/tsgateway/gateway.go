@@ -69,8 +69,10 @@ type Options struct {
 	ProfileID       string
 	SyntheticPrefix string
 	DNSUpstream     string
+	DNSMode         string // "auto" (default) or "vpn_only"
 	Domains         []string
 	Log             io.Writer
+	IgnoreEnvAuth   bool
 }
 
 // Status summarizes the live state of the optional Tailscale Split-Tunnel Gateway.
@@ -91,8 +93,9 @@ type Status struct {
 // (OpenVPN in Linux netns, WireGuard/gVisor, OpenConnect, etc.) can be shared
 // cleanly as a split-tunnel gateway over Tailscale without duplicating DNS/proxy code.
 type Bridge struct {
-	manager *multivpn.Manager
-	opts    Options
+	manager     *multivpn.Manager
+	opts        Options
+	explicitDNS string
 
 	mu        sync.RWMutex
 	domains   []string
@@ -112,21 +115,27 @@ func NewBridge(manager *multivpn.Manager, opts Options) (*Bridge, error) {
 		opts.Hostname = "sw-vpn-gw"
 	}
 	if strings.TrimSpace(opts.SyntheticPrefix) == "" {
-		opts.SyntheticPrefix = workvpn.DefaultSyntheticPrefix
+		opts.SyntheticPrefix = workvpn.DefaultLocalGatewayPrefix
 	}
 	if _, err := netip.ParsePrefix(opts.SyntheticPrefix); err != nil {
 		return nil, fmt.Errorf("tsgateway: invalid synthetic prefix %q: %w", opts.SyntheticPrefix, err)
 	}
-	if strings.TrimSpace(opts.DNSUpstream) == "" {
+	explicitDNS := strings.TrimSpace(opts.DNSUpstream)
+	if explicitDNS != "" {
+		if _, err := netip.ParseAddr(explicitDNS); err != nil {
+			return nil, fmt.Errorf("tsgateway: invalid dns upstream %q: %w", opts.DNSUpstream, err)
+		}
+	} else {
 		opts.DNSUpstream = "9.9.9.9"
 	}
-	if _, err := netip.ParseAddr(opts.DNSUpstream); err != nil {
-		return nil, fmt.Errorf("tsgateway: invalid dns upstream %q: %w", opts.DNSUpstream, err)
+	if strings.TrimSpace(opts.DNSMode) == "" {
+		opts.DNSMode = "auto"
 	}
 	return &Bridge{
-		manager: manager,
-		opts:    opts,
-		domains: append([]string(nil), opts.Domains...),
+		manager:     manager,
+		opts:        opts,
+		explicitDNS: explicitDNS,
+		domains:     append([]string(nil), opts.Domains...),
 	}, nil
 }
 
@@ -147,11 +156,13 @@ func (b *Bridge) Dial(ctx context.Context, network, address string) (net.Conn, e
 }
 
 // WorkVPNConfig builds the validated workvpn.Config from the bridge's current options
-// and active multivpn profile domains.
+// and active multivpn profile domains, selecting the upstream DNS resolver strictly by
+// tier (explicit/profile DNS -> OpenVPN PUSH_REPLY DNS -> host physical DNS -> 9.9.9.9).
 func (b *Bridge) WorkVPNConfig() workvpn.Config {
 	domains := b.effectiveDomains()
 	routes := b.effectiveRoutes()
-	dnsIP, dnsErr := netip.ParseAddr(b.opts.DNSUpstream)
+	dnsUpstream := b.effectiveDNSUpstream()
+	dnsIP, dnsErr := netip.ParseAddr(dnsUpstream)
 	if dnsErr == nil && dnsIP.Is4() {
 		covered := false
 		for _, r := range routes {
@@ -182,18 +193,77 @@ func (b *Bridge) WorkVPNConfig() workvpn.Config {
 		dnsDomains = []string{"work.invalid"}
 	}
 	directDNS := workvpn.DefaultDirectDNSServer
-	if directDNS == b.opts.DNSUpstream {
+	if directDNS == dnsUpstream {
 		directDNS = "8.8.8.8"
 	}
 	return workvpn.Config{
 		Username:        "sw-vpnd",
 		Routes:          routes,
-		DNSServer:       b.opts.DNSUpstream,
+		DNSServer:       dnsUpstream,
 		DNSDomains:      dnsDomains,
 		DirectDNSServer: directDNS,
 		SyntheticPrefix: b.opts.SyntheticPrefix,
 		ProxyDomains:    domains,
 	}
+}
+
+func (b *Bridge) effectiveDNSUpstream() string {
+	return selectTieredDNSUpstream(
+		b.explicitDNS,
+		b.manager.List(),
+		b.opts.ProfileID,
+	)
+}
+
+func selectTieredDNSUpstream(
+	explicitDNS string,
+	profiles []multivpn.TunnelStatus,
+	pinnedProfile string,
+) string {
+	// Tier 1: Explicit bridge DNS override or profile-configured DNS.
+	if ip := parseSafeUpstreamIPv4(explicitDNS); ip != "" {
+		return ip
+	}
+	for _, st := range profiles {
+		if pinnedProfile != "" && st.ID != pinnedProfile {
+			continue
+		}
+		for _, raw := range st.DNS {
+			if ip := parseSafeUpstreamIPv4(raw); ip != "" {
+				return ip
+			}
+		}
+	}
+	// Tier 2: OpenVPN server-pushed DNS (PUSH_REPLY via management socket).
+	for _, st := range profiles {
+		if pinnedProfile != "" && st.ID != pinnedProfile {
+			continue
+		}
+		for _, raw := range st.PushedDNS {
+			if ip := parseSafeUpstreamIPv4(raw); ip != "" {
+				return ip
+			}
+		}
+	}
+	// Tier 3: Public VPN-routable fallback (avoid LAN /etc/resolv.conf resolvers like 192.168.1.1
+	// that are unreachable over the VPN interface).
+	return "9.9.9.9"
+}
+
+var (
+	tailscaleCGNATPrefix = netip.MustParsePrefix("100.64.0.0/10")
+	syntheticPoolPrefix  = netip.MustParsePrefix("198.18.0.0/15")
+)
+
+func parseSafeUpstreamIPv4(raw string) string {
+	addr, err := netip.ParseAddr(strings.TrimSpace(raw))
+	if err != nil || !addr.Is4() {
+		return ""
+	}
+	if addr.IsLoopback() || addr.IsUnspecified() || tailscaleCGNATPrefix.Contains(addr) || syntheticPoolPrefix.Contains(addr) {
+		return ""
+	}
+	return addr.String()
 }
 
 func (b *Bridge) effectiveRoutes() []string {

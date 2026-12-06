@@ -26,6 +26,7 @@ pub mod resolver;
 mod verbs_manage;
 mod verbs_observe;
 mod verbs_providers;
+pub mod verbs_store;
 
 use std::sync::Arc;
 
@@ -48,6 +49,7 @@ pub use resolver::{
 pub use verbs_manage::{BindOut, RunSecretOut, TestSecretOut, UnbindOut};
 pub use verbs_observe::{ObserveBindingsOut, ObserveProvidersOut};
 pub use verbs_providers::{ProviderDeleteOut, ProviderItemsOut, ProviderUpsertOut};
+pub use verbs_store::{StoreSecretOut, parse_tailscale_oauth_paste};
 
 /// Adapter and bulkhead name for the secrets family.
 pub const ADAPTER: &str = "secrets";
@@ -59,6 +61,7 @@ pub const PROVIDER_DELETE: &str = verbs_providers::DeleteProvider::NAME;
 pub const PROVIDER_ITEMS: &str = verbs_providers::ListProviderItems::NAME;
 pub const BINDINGS_OBSERVE: &str = verbs_observe::ObserveBindings::NAME;
 pub const BIND: &str = verbs_manage::BindSecret::NAME;
+pub const STORE: &str = verbs_store::StoreSecret::NAME;
 pub const UNBIND: &str = verbs_manage::UnbindSecret::NAME;
 pub const TEST: &str = verbs_manage::TestSecret::NAME;
 pub const RUN: &str = verbs_manage::RunWithSecrets::NAME;
@@ -273,6 +276,32 @@ pub fn register(composer: &mut Composer, family: Family) -> Result<(), RegisterE
         o.publishes = vec![BINDINGS_VIEW.into(), "operation".into()];
     }))?);
 
+    let store_verb = verbs_store::StoreSecret {
+        family: family.clone(),
+    };
+    composer.capability(complete(declare(store_verb, ADAPTER).options(|o| {
+        o.timeout = MANAGE_TIMEOUT;
+        o.resource = Some(ResourceAt::Derived(DeriveLease(Arc::new(
+            named_secret_resource,
+        ))));
+        o.leases = vec![
+            LeaseDecl::on(
+                ResourceKind::Workflow,
+                Mode::ExclusiveWrite,
+                LeaseOn::Derived(DeriveLease(Arc::new(named_secret_resource))),
+                MANAGE_TIMEOUT,
+            )
+            .naming("secret:<context>/<name>")
+            .waiting()
+            .context_scoped(),
+        ];
+        o.publishes = vec![
+            BINDINGS_VIEW.into(),
+            PROVIDERS_VIEW.into(),
+            "operation".into(),
+        ];
+    }))?);
+
     let unbind = verbs_manage::UnbindSecret {
         family: family.clone(),
     };
@@ -347,6 +376,7 @@ pub fn register(composer: &mut Composer, family: Family) -> Result<(), RegisterE
         rows: "/bindings".into(),
         updates: vec![
             ViewUpdate::rows(cap_name(BIND)?, "/bindings"),
+            ViewUpdate::rows(cap_name(STORE)?, "/bindings"),
             ViewUpdate::rows(cap_name(UNBIND)?, "/bindings"),
         ],
         resources: None,

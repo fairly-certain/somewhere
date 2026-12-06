@@ -3,6 +3,7 @@ package cli
 import (
 	"fmt"
 	"io"
+	"runtime"
 	"strings"
 	"text/tabwriter"
 
@@ -52,6 +53,25 @@ type gatewayReconcileResult struct {
 	OAuthTest      *gatewayOAuthTest    `json:"oauth_test,omitempty" yaml:"oauth_test,omitempty"`
 }
 
+type gatewayCapabilityCheck struct {
+	Capability string `json:"capability" yaml:"capability"`
+	State      string `json:"state" yaml:"state"`
+	Detail     string `json:"detail" yaml:"detail"`
+	Fix        string `json:"fix,omitempty" yaml:"fix,omitempty"`
+}
+
+type gatewayVerifyResult struct {
+	Binding          string                   `json:"binding" yaml:"binding"`
+	Tag              string                   `json:"tag" yaml:"tag"`
+	OK               bool                     `json:"ok" yaml:"ok"`
+	HelperProtocol   int                      `json:"helper_protocol" yaml:"helper_protocol"`
+	HelperWarning    string                   `json:"helper_warning,omitempty" yaml:"helper_warning,omitempty"`
+	GatewayIP        string                   `json:"gateway_ip,omitempty" yaml:"gateway_ip,omitempty"`
+	AdvertisedPrefix string                   `json:"advertised_prefix,omitempty" yaml:"advertised_prefix,omitempty"`
+	Capabilities     []gatewayCapabilityCheck `json:"capabilities,omitempty" yaml:"capabilities,omitempty"`
+	NextAction       string                   `json:"next_action,omitempty" yaml:"next_action,omitempty"`
+}
+
 func (v *vpnOptions) gatewayCommand(options *globalOptions) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "gateway",
@@ -60,10 +80,293 @@ func (v *vpnOptions) gatewayCommand(options *globalOptions) *cobra.Command {
 	}
 	cmd.AddCommand(
 		v.gatewayStatusCommand(options),
+		v.gatewayVerifyCommand(options),
 		v.gatewayTestCommand(options),
 		v.gatewayUseCommand(options),
 		v.gatewayReconcileCommand(options),
 	)
+	return cmd
+}
+
+func (v *vpnOptions) gatewayVerifyCommand(options *globalOptions) *cobra.Command {
+	var oauthBinding, tag string
+	cmd := &cobra.Command{
+		Use:         "verify",
+		Short:       "Verify Tailscale OAuth scopes, ACL tag readiness, route approval, and VPN helper v2 status",
+		Args:        cobra.NoArgs,
+		Annotations: gatewayAnnotations,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			payload := map[string]any{}
+			if oauthBinding != "" {
+				payload["oauth_binding"] = strings.TrimSpace(oauthBinding)
+			}
+			if tag != "" {
+				payload["tag"] = strings.TrimSpace(tag)
+			}
+			res, err := submitSimpleOperation[gatewayVerifyResult](cmd, v.daemon, capability.VpnGatewayVerifyV1, payload)
+			if err != nil {
+				return printRefusal(cmd, options.format, err)
+			}
+			if structured(options.format) {
+				if err := output.Encode(cmd.OutOrStdout(), options.format, res); err != nil {
+					return err
+				}
+			} else if err := renderGatewayVerify(cmd.OutOrStdout(), res); err != nil {
+				return err
+			}
+			if !res.OK {
+				return clierror.New("SW_VPN_GATEWAY_VERIFY_FAILED", res.NextAction)
+			}
+			return nil
+		},
+	}
+	cmd.Flags().StringVar(&oauthBinding, "oauth-binding", "", "Secret binding carrying Tailscale OAuth credentials (default tailscale-dns-oauth)")
+	cmd.Flags().StringVar(&tag, "tag", "", "Tailscale ACL tag to verify (default tag:sw-vpn-gw)")
+	return cmd
+}
+
+func renderGatewayVerify(w io.Writer, res gatewayVerifyResult) error {
+	status := "OK"
+	if !res.OK {
+		status = "ISSUES FOUND"
+	}
+	if _, err := fmt.Fprintf(w, "Split-Tunnel Gateway Verify: %s (binding=%s, tag=%s, helper=v%d)\n", status, res.Binding, res.Tag, res.HelperProtocol); err != nil {
+		return err
+	}
+	if res.GatewayIP != "" {
+		if _, err := fmt.Fprintf(w, "Gateway IP: %s (prefix: %s)\n", res.GatewayIP, res.AdvertisedPrefix); err != nil {
+			return err
+		}
+	}
+	tw := tabwriter.NewWriter(w, 0, 2, 2, ' ', 0)
+	if _, err := fmt.Fprintln(tw, "\nCHECK\tSTATE\tDETAIL"); err != nil {
+		return err
+	}
+	for _, c := range res.Capabilities {
+		if _, err := fmt.Fprintf(tw, "%s\t%s\t%s\n", c.Capability, strings.ToUpper(c.State), c.Detail); err != nil {
+			return err
+		}
+		if c.Fix != "" {
+			if _, err := fmt.Fprintf(tw, "\tfix:\t%s\n", c.Fix); err != nil {
+				return err
+			}
+		}
+	}
+	if err := tw.Flush(); err != nil {
+		return err
+	}
+	if res.NextAction != "" {
+		_, err := fmt.Fprintf(w, "\nNext action: %s\n", res.NextAction)
+		return err
+	}
+	return nil
+}
+
+// shareCommand is `sw vpn share <on|off|status>`: ergonomic front door for toggling
+// tailnet Split-Tunnel Gateway sharing on this host.
+func (v *vpnOptions) shareCommand(options *globalOptions) *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "share",
+		Short: "Share this host's active work VPN over Tailscale Split DNS (on, off, status)",
+		Args:  cobra.NoArgs,
+	}
+	var domains []string
+	var oauthBinding string
+	var takeOver, reauthTagged bool
+	onCmd := &cobra.Command{
+		Use:         "on",
+		Short:       "Enable Tailscale Split-Tunnel Gateway sharing from this host",
+		Args:        cobra.NoArgs,
+		Annotations: gatewayAnnotations,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			placement := "local-linux"
+			if runtime.GOOS == "darwin" {
+				placement = "local-macos"
+			}
+			payload := map[string]any{
+				"placement": placement,
+			}
+			if takeOver {
+				payload["take_over"] = true
+			}
+			if reauthTagged {
+				payload["reauthenticate_tagged"] = true
+			}
+			if len(domains) > 0 {
+				payload["domains"] = domains
+			}
+			if oauthBinding != "" {
+				payload["oauth_binding"] = strings.TrimSpace(oauthBinding)
+			}
+			res, err := submitSimpleOperation[gatewayReconcileResult](cmd, v.daemon, capability.VpnGatewayReconcileV1, payload)
+			if err != nil {
+				return printRefusal(cmd, options.format, err)
+			}
+			if structured(options.format) {
+				return output.Encode(cmd.OutOrStdout(), options.format, res)
+			}
+			return renderGatewayReconcile(cmd.OutOrStdout(), res)
+		},
+	}
+	onCmd.Flags().StringSliceVar(&domains, "domain", nil, "Work domain suffix to share (repeatable)")
+	onCmd.Flags().StringVar(&oauthBinding, "oauth-binding", "", "Secret binding carrying Tailscale OAuth credentials")
+	onCmd.Flags().BoolVar(&takeOver, "take-over", false, "Explicitly adopt an existing Split DNS domain pointing at another nameserver")
+	onCmd.Flags().BoolVar(&reauthTagged, "reauthenticate-tagged", false, "Re-authenticate the local gateway node using a fresh tag:sw-vpn-gw key")
+
+	var offOAuth string
+	offCmd := &cobra.Command{
+		Use:         "off",
+		Short:       "Withdraw owned Split DNS entries and stop Tailscale Split-Tunnel Gateway sharing",
+		Args:        cobra.NoArgs,
+		Annotations: gatewayAnnotations,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			payload := map[string]any{"placement": "off"}
+			if offOAuth != "" {
+				payload["oauth_binding"] = strings.TrimSpace(offOAuth)
+			}
+			res, err := submitSimpleOperation[gatewayReconcileResult](cmd, v.daemon, capability.VpnGatewayReconcileV1, payload)
+			if err != nil {
+				return printRefusal(cmd, options.format, err)
+			}
+			if structured(options.format) {
+				return output.Encode(cmd.OutOrStdout(), options.format, res)
+			}
+			return renderGatewayReconcile(cmd.OutOrStdout(), res)
+		},
+	}
+	offCmd.Flags().StringVar(&offOAuth, "oauth-binding", "", "Secret binding carrying Tailscale OAuth credentials")
+
+	cmd.AddCommand(onCmd, offCmd, v.gatewayVerifyCommand(options))
+	return cmd
+}
+
+// domainsCommand is `sw vpn domains [list|add|rm]`: manages split-tunnel domains on a VPN profile.
+func (v *vpnOptions) domainsCommand(options *globalOptions) *cobra.Command {
+	var profileID string
+	cmd := &cobra.Command{
+		Use:   "domains",
+		Short: "List, add, or remove work domains routed through a VPN profile",
+		Args:  cobra.NoArgs,
+	}
+	cmd.PersistentFlags().StringVar(&profileID, "profile", "", "Target VPN profile ID (defaults to the default profile)")
+
+	listCmd := &cobra.Command{
+		Use:         "list",
+		Aliases:     []string{"ls"},
+		Short:       "List split-tunnel domains for configured VPN profiles",
+		Args:        cobra.NoArgs,
+		Annotations: gatewayAnnotations,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			profiles, err := v.vpnProfilesFromView(cmd, false)
+			if err != nil {
+				return printRefusal(cmd, options.format, err)
+			}
+			var filtered []vpnProfileRow
+			for _, p := range profiles {
+				if profileID == "" || p.ID == profileID {
+					filtered = append(filtered, p)
+				}
+			}
+			if structured(options.format) {
+				return output.Encode(cmd.OutOrStdout(), options.format, filtered)
+			}
+			tw := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 2, 2, ' ', 0)
+			_, _ = fmt.Fprintln(tw, "PROFILE\tDOMAIN\tSTATE")
+			for _, p := range filtered {
+				for _, d := range p.Domains {
+					_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\n", p.ID, d, p.State)
+				}
+			}
+			return tw.Flush()
+		},
+	}
+
+	mutateDomains := func(cmd *cobra.Command, add bool, rawDomain string) error {
+		domain := strings.ToLower(strings.Trim(strings.TrimSpace(rawDomain), "."))
+		if domain == "" {
+			return clierror.New("SW_ARGUMENTS_INVALID", "domain must not be empty")
+		}
+		profiles, err := v.vpnProfilesFromView(cmd, false)
+		if err != nil {
+			return printRefusal(cmd, options.format, err)
+		}
+		var target *vpnProfileRow
+		for i := range profiles {
+			if (profileID != "" && profiles[i].ID == profileID) || (profileID == "" && profiles[i].Default) {
+				target = &profiles[i]
+				break
+			}
+		}
+		if target == nil && len(profiles) > 0 && profileID == "" {
+			target = &profiles[0]
+		}
+		if target == nil {
+			return clierror.New("SW_VPN_PROFILE_NOT_FOUND", "no matching VPN profile found; import a VPN profile first")
+		}
+		var next []string
+		found := false
+		for _, d := range target.Domains {
+			norm := strings.ToLower(strings.Trim(strings.TrimSpace(d), "."))
+			if norm == domain {
+				found = true
+				if !add {
+					continue
+				}
+			}
+			if norm != "" {
+				next = append(next, norm)
+			}
+		}
+		if add && !found {
+			next = append(next, domain)
+		}
+		payload := map[string]any{
+			"id":      target.ID,
+			"driver":  target.Driver,
+			"domains": next,
+			"enabled": target.Enabled,
+		}
+		var out struct {
+			Profile vpnProfileRow `json:"profile"`
+		}
+		out, err = submitSimpleOperation[struct {
+			Profile vpnProfileRow `json:"profile"`
+		}](cmd, v.daemon, capability.VpnProfileUpsertV1, payload)
+		if err != nil {
+			return printRefusal(cmd, options.format, err)
+		}
+		if structured(options.format) {
+			return output.Encode(cmd.OutOrStdout(), options.format, out.Profile)
+		}
+		action := "Added"
+		if !add {
+			action = "Removed"
+		}
+		_, err = fmt.Fprintf(cmd.OutOrStdout(), "%s %s on profile %s (%d domain(s) total).\n", action, domain, out.Profile.ID, len(out.Profile.Domains))
+		return err
+	}
+
+	addCmd := &cobra.Command{
+		Use:         "add <domain>",
+		Short:       "Add a work domain suffix to the VPN profile (hot-applied without dropping the tunnel)",
+		Args:        cobra.ExactArgs(1),
+		Annotations: gatewayAnnotations,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return mutateDomains(cmd, true, args[0])
+		},
+	}
+	rmCmd := &cobra.Command{
+		Use:         "rm <domain>",
+		Aliases:     []string{"remove", "delete"},
+		Short:       "Remove a work domain suffix from the VPN profile",
+		Args:        cobra.ExactArgs(1),
+		Annotations: gatewayAnnotations,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return mutateDomains(cmd, false, args[0])
+		},
+	}
+
+	cmd.AddCommand(listCmd, addCmd, rmCmd)
 	return cmd
 }
 
@@ -137,7 +440,7 @@ func (v *vpnOptions) gatewayStatusCommand(options *globalOptions) *cobra.Command
 func (v *vpnOptions) gatewayUseCommand(options *globalOptions) *cobra.Command {
 	var domains []string
 	var targetIP, oauthBinding string
-	var clearDNS, dryRun bool
+	var clearDNS, dryRun, takeOver, reauthTagged bool
 	cmd := &cobra.Command{
 		Use:         "use <off|local-linux|local-macos|remote>",
 		Short:       "Switch the optional Tailscale Split-Tunnel Gateway placement and reconcile Split DNS",
@@ -154,6 +457,12 @@ func (v *vpnOptions) gatewayUseCommand(options *globalOptions) *cobra.Command {
 				"placement": placement,
 				"clear":     clearDNS,
 				"dry_run":   dryRun,
+			}
+			if takeOver {
+				payload["take_over"] = true
+			}
+			if reauthTagged {
+				payload["reauthenticate_tagged"] = true
 			}
 			if len(domains) > 0 {
 				payload["domains"] = domains
@@ -179,13 +488,15 @@ func (v *vpnOptions) gatewayUseCommand(options *globalOptions) *cobra.Command {
 	cmd.Flags().StringVar(&oauthBinding, "oauth-binding", "", "Secret binding carrying Tailscale OAuth credentials (default tailscale-dns-oauth)")
 	cmd.Flags().BoolVar(&clearDNS, "clear", false, "Clear Split DNS entries for targeted or stale domains")
 	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "Audit and preview changes without mutating placement or Tailscale Split DNS")
+	cmd.Flags().BoolVar(&takeOver, "take-over", false, "Explicitly adopt an existing Split DNS domain owned by another nameserver")
+	cmd.Flags().BoolVar(&reauthTagged, "reauthenticate-tagged", false, "Re-authenticate the local gateway node using a fresh tag:sw-vpn-gw auth key")
 	return cmd
 }
 
 func (v *vpnOptions) gatewayReconcileCommand(options *globalOptions) *cobra.Command {
 	var domains []string
 	var targetIP, oauthBinding string
-	var clearDNS, dryRun bool
+	var clearDNS, dryRun, takeOver, reauthTagged bool
 	cmd := &cobra.Command{
 		Use:         "reconcile",
 		Short:       "Reconcile or clear stale Tailscale Split DNS routes via secret-brokered OAuth",
@@ -195,6 +506,12 @@ func (v *vpnOptions) gatewayReconcileCommand(options *globalOptions) *cobra.Comm
 			payload := map[string]any{
 				"clear":   clearDNS,
 				"dry_run": dryRun,
+			}
+			if takeOver {
+				payload["take_over"] = true
+			}
+			if reauthTagged {
+				payload["reauthenticate_tagged"] = true
 			}
 			if len(domains) > 0 {
 				payload["domains"] = domains
@@ -220,6 +537,8 @@ func (v *vpnOptions) gatewayReconcileCommand(options *globalOptions) *cobra.Comm
 	cmd.Flags().StringVar(&oauthBinding, "oauth-binding", "", "Secret binding carrying Tailscale OAuth credentials (default tailscale-dns-oauth)")
 	cmd.Flags().BoolVar(&clearDNS, "clear", false, "Clear Split DNS entries for targeted or stale domains")
 	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "Audit drift without mutating Tailscale Split DNS")
+	cmd.Flags().BoolVar(&takeOver, "take-over", false, "Explicitly adopt an existing Split DNS domain owned by another nameserver")
+	cmd.Flags().BoolVar(&reauthTagged, "reauthenticate-tagged", false, "Re-authenticate the local gateway node using a fresh tag:sw-vpn-gw auth key")
 	return cmd
 }
 

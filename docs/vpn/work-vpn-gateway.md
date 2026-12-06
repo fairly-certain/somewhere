@@ -547,3 +547,51 @@ re-authentication. For a local OpenVPN fallback on macOS, run `sw vpn client gua
 turn off **Use Tailscale DNS**, and connect a full-tunnel profile.
 
 See the Work VPN architecture upgrade plan for Phase 0–4 as-built architecture and multi-context follow-ups.
+
+## Local Split-Tunnel Gateway (v2 helper & Tailscale OAuth)
+
+Any macOS or Linux host running a managed multi-VPN profile (OpenVPN or WireGuard) can opt into sharing selected work domains across your tailnet without routing unrelated internet traffic through the VPN.
+
+### 1. Install the hardened v2 privileged helper (once per host)
+
+```sh
+sudo sw admin vpn multi-helper install
+```
+
+On macOS this installs a root LaunchDaemon (`/Library/LaunchDaemons/dev.fairlycertain.somewhere.multi-vpn.plist`) listening on `/var/run/somewhere/vpnd/control.sock` with root-owned state in `/var/db/somewhere/vpnd`. On Linux it installs a systemd unit (`sw-vpnd-multi.service`) listening on `/run/somewhere/vpnd/control.sock` with root-owned state in `/var/lib/somewhere/vpnd` and clears any legacy `cap_net_admin` bit on system `openvpn`.
+
+- **Content-only protocol v2:** the helper accepts only inline `.ovpn` / WireGuard text validated against a strict directive allowlist (rejecting `script-security`, `up`/`down`, `plugin`, external file paths, and `PostUp`/`PreDown` hooks) and enforces caller UID via `LOCAL_PEERCRED` / `SO_PEERCRED`.
+- **Pinned OpenVPN binary:** the helper copies `openvpn` into `/usr/local/libexec/sw-vpn/openvpn` and verifies its SHA-256 digest before every spawn (if Homebrew links user-writable libraries on Apple Silicon, pass `--accept-user-writable-openvpn` to acknowledge the trade-off; `sw vpn gateway verify` continues to surface the warning).
+
+### 2. Configure Tailscale ACL tag & OAuth client (once per tailnet)
+
+Add the 2-line ACL snippet in Tailscale Access Controls:
+
+```json
+"tagOwners": { "tag:sw-vpn-gw": ["autogroup:admin"] },
+"autoApprovers": { "routes": { "198.18.0.0/16": ["tag:sw-vpn-gw"] } }
+```
+
+Create one Tailscale OAuth client (`tskey-client-...`) with `dns` (read/write), `auth_keys` (write, tag `tag:sw-vpn-gw`), `devices:core` (read/write, tag `tag:sw-vpn-gw`), and `devices:routes:read` (or write to auto-approve routes via API), then store it directly in your local keyring:
+
+```sh
+sw secrets store tailscale-dns-oauth --format tailscale_oauth --policy allow
+sw vpn gateway verify
+```
+
+### 3. Share work domains and manage the synthetic pool
+
+| Task | Command |
+| --- | --- |
+| Enable sharing from this host | `sw vpn share on` |
+| Convert a legacy user-owned gateway node to `tag:sw-vpn-gw` | `sw vpn share on --reauthenticate-tagged` |
+| Withdraw owned Split DNS entries and stop sharing | `sw vpn share off` |
+| Verify OAuth scopes, tag, route approval, and helper v2 posture | `sw vpn gateway verify` |
+| List, add, or remove work domains (hot-applied without dropping the tunnel) | `sw vpn domains list`, `sw vpn domains add <domain>`, `sw vpn domains rm <domain>` |
+
+Synthetic IPv4 ranges stay partitioned inside RFC 2544 `198.18.0.0/15`:
+
+- Local host Split-Tunnel Gateways (`tag:sw-vpn-gw`): 8 disjoint `/20` slots in `198.18.0.0/17` (`198.18.0.0/20` through `198.18.112.0/20`), allocated automatically from active Tailscale peer routes so multiple hosts can share simultaneously.
+- Cloud Work VPN Gateways (`tag:sw-vpn-cw`): `198.18.128.0/17`.
+- Host-local non-advertised native profiles: `198.19.0.0/16`.
+

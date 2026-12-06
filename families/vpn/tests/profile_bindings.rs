@@ -571,6 +571,8 @@ impl VpnGatewayController for RecordingGatewayController {
                 dns_status_text: self.dns_status.lock().expect("lock").clone(),
                 has_full_tunnel_shadow: false,
                 bridge: Default::default(),
+                owned_domains: Default::default(),
+                ledger_seeded: false,
             })
         })
     }
@@ -654,7 +656,42 @@ async fn gateway_reconcile_audits_drift_and_patches_split_dns_via_secret_binding
     );
     assert!(controller.patches.lock().expect("lock").is_empty());
 
-    // 2. Reconcile to local-linux updates Split DNS via SecretReader and never leaks OAuth secret.
+    // 2. Without take_over, mutating an unowned Split DNS entry fails with SW_VPN_SPLIT_DNS_CONFLICT.
+    let conflict_id = submit(
+        &daemon,
+        intent(
+            "gw-rec-conflict",
+            "vpn.gateway.reconcile.v1",
+            json!({
+                "placement": "local-linux",
+                "target_ip": "100.84.141.88",
+                "domains": ["corp.example"]
+            }),
+        ),
+    )
+    .await;
+    let (conflict_state, _) = wait_settled(&daemon, conflict_id).await;
+    assert_eq!(conflict_state, TerminalKind::Failed);
+    assert!(controller.patches.lock().expect("lock").is_empty());
+
+    // 3. Rejects reserved suffixes like ts.net with SW_VPN_INVALID_DOMAIN.
+    let invalid_id = submit(
+        &daemon,
+        intent(
+            "gw-rec-invalid-domain",
+            "vpn.gateway.reconcile.v1",
+            json!({
+                "placement": "local-linux",
+                "target_ip": "100.84.141.88",
+                "domains": ["foo.ts.net"]
+            }),
+        ),
+    )
+    .await;
+    let (invalid_state, _) = wait_settled(&daemon, invalid_id).await;
+    assert_eq!(invalid_state, TerminalKind::Failed);
+
+    // 4. With take_over=true, reconcile updates Split DNS via SecretReader and never leaks OAuth secret.
     let rec_id = submit(
         &daemon,
         intent(
@@ -663,7 +700,8 @@ async fn gateway_reconcile_audits_drift_and_patches_split_dns_via_secret_binding
             json!({
                 "placement": "local-linux",
                 "target_ip": "100.84.141.88",
-                "domains": ["corp.example"]
+                "domains": ["corp.example"],
+                "take_over": true
             }),
         ),
     )

@@ -39,14 +39,18 @@ pub mod connect;
 mod failure;
 pub mod gateway;
 mod gateway_audit;
+pub mod gateway_ledger;
 pub mod gateway_reconcile;
+mod gateway_reconcile_support;
 pub mod gateway_types;
 pub mod gateway_upgrade;
+pub mod gateway_verify;
 pub mod host;
 mod input;
 pub mod mode;
 mod observe;
 mod output;
+pub mod ovpn_sanitize;
 pub mod pack_templates;
 pub mod placement;
 mod profile_connect;
@@ -84,6 +88,8 @@ pub use gateway_reconcile::{
     SplitDnsAudit, SplitDnsFinding, VpnGatewayController, audit_split_dns,
     parse_tailscale_dns_status,
 };
+pub use gateway_types::{BridgeSyncOptions, GatewayCapabilityCheck, GatewayVerifyReport};
+pub use gateway_verify::GATEWAY_VERIFY;
 pub use host::{HostSteps, NativeHostSteps, RootWork, StepError};
 pub use mode::{ModeOptions, ProbeOutcome, TargetProber, TcpProber, VpnMode};
 pub use pack_templates::{
@@ -100,7 +106,7 @@ pub use profile_store::{
     StoredProfileRow, VpnMfaMode, VpnProfileStore, VpnRoutingMode, parse_ovpn_config,
     parse_wireguard_config, validate_binding_name, validate_profile_id,
 };
-pub use profiles::{LiveProfileStatus, MultiGateway, VpnDriver, VpnProfileSpec};
+pub use profiles::{HelperVersion, LiveProfileStatus, MultiGateway, VpnDriver, VpnProfileSpec};
 pub use state::{GatewayState, Known};
 
 /// The adapter every capability of the family runs on: the key of their bulkhead.

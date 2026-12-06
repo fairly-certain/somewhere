@@ -59,6 +59,14 @@ pub mod reason {
         SW_VPN_ROUTE_UNAPPROVED => "Approve the gateway synthetic subnet route in Tailscale admin or ACL autoApprovers, then re-audit with vpn.gateway.reconcile.v1.",
         /// A local full-tunnel VPN route is shadowing Tailscale while split-tunneling is enabled.
         SW_VPN_FULL_TUNNEL_CONFLICT => "Switch the conflicting VPN profile via vpn.profile.upsert.v1 (routing_mode=split_gateway) or disconnect it via vpn.profile.disconnect.v1.",
+        /// The installed privileged multi-VPN helper speaks protocol v1 and must be upgraded to content-only v2.
+        SW_VPN_HELPER_UPGRADE_REQUIRED => "Upgrade the privileged VPN helper with: sudo sw admin vpn multi-helper install.",
+        /// A Tailscale Split DNS domain is currently owned by another nameserver and was not adopted.
+        SW_VPN_SPLIT_DNS_CONFLICT => "Inspect the existing Tailscale Split DNS entry or re-run vpn.gateway.reconcile.v1 with take_over=true to adopt it.",
+        /// The local Split-Tunnel Gateway bridge is not ready (no active Tailscale IP yet).
+        SW_VPN_BRIDGE_NOT_READY => "Wait for the local Split-Tunnel Gateway bridge to finish joining Tailscale, then run vpn.gateway.reconcile.v1 again.",
+        /// A requested Split DNS domain suffix is reserved, single-label, public, or collides with the VPN server host.
+        SW_VPN_INVALID_DOMAIN => "Supply a valid organisation domain suffix (not ts.net, a public suffix, .local/.arpa, or the VPN server hostname).",
     }
 }
 
@@ -97,6 +105,9 @@ pub(crate) enum VpnFailure {
     /// A local VPN profile, helper, or Split-DNS configuration failure.
     #[error("{0}")]
     Local(String),
+    /// A failure with an explicit typed `SW_VPN_*` wire reason code.
+    #[error("{message}")]
+    Coded { reason: Reason, message: String },
     /// A state this build does not know.
     #[error("{0}")]
     UnknownState(UnknownState),
@@ -197,6 +208,7 @@ impl From<VpnFailure> for EffectError {
                 (Code::Failed, kernel::SW_EFFECT_FAILED)
             }
             VpnFailure::Control(_) | VpnFailure::Local(_) => (Code::Failed, reason::SW_VPN_CONTROL),
+            VpnFailure::Coded { reason, .. } => (Code::Failed, reason.clone()),
             VpnFailure::CannotConnect { reason, code, .. } => (*code, reason.clone()),
             VpnFailure::ConnectTimeout(_) => (Code::Timeout, reason::SW_VPN_CONNECT_TIMEOUT),
             VpnFailure::Busy(_) => (Code::Failed, reason::SW_VPN_BUSY),

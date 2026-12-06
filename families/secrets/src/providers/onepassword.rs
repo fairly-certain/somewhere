@@ -181,6 +181,7 @@ impl SecretProvider for OnePasswordProvider {
     fn capabilities(&self) -> ProviderCaps {
         ProviderCaps {
             read: true,
+            write: true,
             supports_otp: true,
             biometric: cfg!(target_os = "macos"),
             list_items: true,
@@ -431,6 +432,99 @@ impl SecretProvider for OnePasswordProvider {
                     fields: Vec::new(),
                 })
                 .collect())
+        })
+    }
+
+    fn store<'a>(
+        &'a self,
+        item: &'a str,
+        account: Option<&'a str>,
+        secret: &'a str,
+    ) -> EffectFuture<'a, Result<(), SecretError>> {
+        Box::pin(async move {
+            let mut scope_args: Vec<String> = Vec::new();
+            if let Some(vault) = self
+                .config
+                .vault
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+            {
+                scope_args.extend(["--vault".into(), vault.to_owned()]);
+            }
+            if let Some(acct) = self
+                .config
+                .account
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                scope_args.extend(["--account".into(), acct.to_owned()]);
+            }
+
+            // If an item with the same title already exists, archive it before creating the
+            // replacement so repeated `secrets.store.v1` calls stay idempotent without duplicates
+            // and the secret still travels strictly via stdin (`op item create -`, never argv).
+            let mut lookup_args = vec![
+                "item".into(),
+                "get".into(),
+                item.to_owned(),
+                "--format".into(),
+                "json".into(),
+            ];
+            lookup_args.extend(scope_args.iter().cloned());
+            if let Ok(found) = self.runner.run(req("op", lookup_args)).await
+                && found.status == 0
+                && let Ok(doc) = serde_json::from_slice::<serde_json::Value>(&found.stdout)
+                && let Some(existing_id) = doc
+                    .get("id")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|s| !s.is_empty())
+            {
+                let mut archive_args = vec![
+                    "item".into(),
+                    "delete".into(),
+                    existing_id.to_owned(),
+                    "--archive".into(),
+                ];
+                archive_args.extend(scope_args.iter().cloned());
+                let _ = self.runner.run(req("op", archive_args)).await;
+            }
+
+            // Pass the full item template over stdin (`op item create -`) so the secret
+            // value never appears on process argv.
+            let mut fields = vec![serde_json::json!({
+                "id": "credential",
+                "label": "credential",
+                "type": "CONCEALED",
+                "value": secret,
+            })];
+            if let Some(acct) = account.map(str::trim).filter(|s| !s.is_empty()) {
+                fields.push(serde_json::json!({
+                    "id": "username",
+                    "label": "username",
+                    "type": "STRING",
+                    "value": acct,
+                }));
+            }
+            let template = serde_json::json!({
+                "title": item,
+                "category": "API_CREDENTIAL",
+                "fields": fields,
+            });
+            let mut args = vec!["item".into(), "create".into(), "-".into()];
+            args.extend(scope_args);
+            let mut proc = req("op", args);
+            proc.stdin = Some(template.to_string().into_bytes());
+            let out = self
+                .runner
+                .run(proc)
+                .await
+                .map_err(|e| classify_process_err(&self.id, &e))?;
+            if out.status != 0 {
+                return Err(op_nonzero_error(&self.id, &out));
+            }
+            Ok(())
         })
     }
 }

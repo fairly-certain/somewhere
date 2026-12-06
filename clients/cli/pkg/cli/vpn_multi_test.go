@@ -326,17 +326,32 @@ func TestVPNSwitchDefaultAndDirectListAgainstMultiControlSocket(t *testing.T) {
 
 func TestMultiVPNPlistDocumentContainsExpectedFlags(t *testing.T) {
 	t.Parallel()
-	plist := multiVPNPlistDocument("/usr/local/libexec/sw-vpn/sw-vpnd-multi", "/Users/alice/.config/somewhere/vpns.yaml", "/Users/alice/.local/state/somewhere/vpns/control.sock", 501)
+	plist := multiVPNPlistDocument(
+		"/usr/local/libexec/sw-vpn/sw-vpnd-multi",
+		"/var/run/somewhere/vpnd/control.sock",
+		"/var/db/somewhere/vpnd",
+		"/usr/local/libexec/sw-vpn/openvpn",
+		"0123456789abcdef",
+		"",
+		501,
+	)
 	for _, want := range []string{
 		"<string>" + multiVPNHelperLabel + "</string>",
 		"<string>--no-autostart</string>",
+		"<string>--state-dir</string>",
+		"<string>/var/db/somewhere/vpnd</string>",
+		"<string>--openvpn-sha256</string>",
+		"<string>0123456789abcdef</string>",
 		"<string>--client-uid</string>",
 		"<string>501</string>",
-		"/opt/homebrew/sbin",
+		"<string>/usr/bin:/bin:/usr/sbin:/sbin</string>",
 	} {
 		if !strings.Contains(plist, want) {
 			t.Fatalf("plist missing %q:\n%s", want, plist)
 		}
+	}
+	if strings.Contains(plist, "/opt/homebrew") || strings.Contains(plist, "--config") {
+		t.Fatalf("plist must not contain /opt/homebrew or --config:\n%s", plist)
 	}
 }
 

@@ -1085,7 +1085,7 @@ func hasRustRule12File(changed []string) bool {
 	return false
 }
 
-const wiringCheckPattern = "^Test(DockerSocketFallbackParity|ComputeProviderPackageScriptsAndCLIWiring|ComputeProviderSDKAndMockPortability|IngressAndNetworkProviderPackageScripts|TypeScriptPackagesHaveTsconfigCoverage|RecurringCapabilitiesNotSubmittedByCLI|CLITimeoutFlagsAcceptDurations|CLIOpResultReadsHydrateSpilledArtifacts)$"
+const wiringCheckPattern = "^Test(DockerSocketFallbackParity|ComputeProviderPackageScriptsAndCLIWiring|ComputeProviderSDKAndMockPortability|IngressAndNetworkProviderPackageScripts|TypeScriptPackagesHaveTsconfigCoverage|RecurringCapabilitiesNotSubmittedByCLI|CLITimeoutFlagsAcceptDurations|CLIOpResultReadsHydrateSpilledArtifacts|VPNGatewayPrefixAndSocketParity)$"
 
 // wiringChecks runs fast cross-lane parity tests whenever a change touches files whose
 // invariants span lanes (CLI init Docker discovery vs sw-kind-docker socket candidates;

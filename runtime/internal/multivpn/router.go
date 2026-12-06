@@ -4,17 +4,22 @@ import (
 	"bufio"
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/netip"
+	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/atomicfile"
 )
 
 type managedVPN struct {
@@ -38,6 +43,7 @@ type Manager struct {
 	vpns      map[string]*managedVPN
 	defaultID string
 	factories map[DriverKind]DriverFactory
+	security  HelperSecurityPolicy
 }
 
 // NewManager creates a Manager pre-wired with the built-in WireGuard, Tailscale,
@@ -60,6 +66,130 @@ func (m *Manager) RegisterDriver(kind DriverKind, factory DriverFactory) {
 	m.mu.Lock()
 	m.factories[kind] = factory
 	m.mu.Unlock()
+}
+
+// SetSecurityPolicy configures root-helper enforcement (content-only v2 upserts,
+// pinned OpenVPN binary/sha256, root-owned state dir, and desired-state persistence).
+func (m *Manager) SetSecurityPolicy(policy HelperSecurityPolicy) {
+	m.mu.Lock()
+	m.security = policy
+	m.mu.Unlock()
+}
+
+// SecurityPolicy returns the active HelperSecurityPolicy.
+func (m *Manager) SecurityPolicy() HelperSecurityPolicy {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.security
+}
+
+type persistedDesiredState struct {
+	SchemaVersion int             `json:"schema_version"`
+	Default       string          `json:"default,omitempty"`
+	Profiles      []ProfileConfig `json:"profiles"`
+}
+
+// LoadDesiredProfiles restores sanitized non-secret profiles from the helper's root-owned
+// desired-state store (created on prior v2 Upserts). Missing files are ignored cleanly.
+func (m *Manager) LoadDesiredProfiles() error {
+	m.mu.RLock()
+	storePath := strings.TrimSpace(m.security.DesiredStorePath)
+	m.mu.RUnlock()
+	if storePath == "" {
+		return nil
+	}
+	raw, err := os.ReadFile(storePath) // #nosec G304 -- root-validated state store path
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("read desired profiles %s: %w", storePath, err)
+	}
+	var state persistedDesiredState
+	if err := json.Unmarshal(raw, &state); err != nil {
+		return fmt.Errorf("parse desired profiles %s: %w", storePath, err)
+	}
+	var errs []error
+	for _, p := range state.Profiles {
+		if err := m.Upsert(p); err != nil {
+			errs = append(errs, fmt.Errorf("restore desired profile %q: %w", p.ID, err))
+		}
+	}
+	if state.Default != "" {
+		_ = m.SwitchDefault(state.Default)
+	}
+	return errors.Join(errs...)
+}
+
+func (m *Manager) persistDesiredLocked() {
+	storePath := strings.TrimSpace(m.security.DesiredStorePath)
+	if storePath == "" {
+		return
+	}
+	ids := make([]string, 0, len(m.vpns))
+	for id := range m.vpns {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	profiles := make([]ProfileConfig, 0, len(ids))
+	for _, id := range ids {
+		p := m.vpns[id].profile
+		// Strip all secrets and runtime-only internal fields before persisting to desired.json.
+		p.RuntimePassword = ""
+		p.RuntimePassphrase = ""
+		p.AuthKey = ""
+		p.AuthFile = ""
+		p.StateDir = ""
+		p.OpenVPNBinary = ""
+		p.ConfigFile = ""
+		p.DialBridgeSocket = ""
+		p.ControlSocket = ""
+		p.DialBridge = nil
+		profiles = append(profiles, p)
+	}
+	raw, err := json.MarshalIndent(persistedDesiredState{
+		SchemaVersion: 1,
+		Default:       m.defaultID,
+		Profiles:      profiles,
+	}, "", "  ")
+	if err != nil {
+		return
+	}
+	_ = atomicfile.Write(storePath, raw, 0o600, 0o700)
+}
+
+func (m *Manager) applySecurityPolicy(profile ProfileConfig) (ProfileConfig, error) {
+	m.mu.RLock()
+	sec := m.security
+	m.mu.RUnlock()
+	if !sec.StrictRootMode {
+		return profile, nil
+	}
+	if err := profile.ValidateForRootHelper(); err != nil {
+		return ProfileConfig{}, err
+	}
+	if profile.Driver == DriverOpenVPN && strings.TrimSpace(profile.OVPN) != "" {
+		res, err := ValidateAndNormalizeOVPN(profile.OVPN, profile.RoutingMode)
+		if err != nil {
+			return ProfileConfig{}, fmt.Errorf("vpn %q: %w", profile.ID, err)
+		}
+		profile.OVPN = res.Normalized
+	}
+	if profile.Driver == DriverWireGuard && strings.TrimSpace(profile.WGConfig) != "" {
+		if len(profile.WGConfig) > MaxOVPNConfigBytes {
+			return ProfileConfig{}, fmt.Errorf("vpn %q: wg_config exceeds %d byte limit", profile.ID, MaxOVPNConfigBytes)
+		}
+		if _, err := ParseWireGuardConfig(profile.WGConfig); err != nil {
+			return ProfileConfig{}, fmt.Errorf("vpn %q: %w", profile.ID, err)
+		}
+	}
+	profile.StrictRootMode = true
+	profile.PinnedOpenVPNBinary = sec.PinnedOpenVPNBinary
+	profile.PinnedOpenVPNSHA256 = sec.PinnedOpenVPNSHA256
+	if strings.TrimSpace(sec.HelperStateDir) != "" {
+		profile.StateDir = filepath.Join(sec.HelperStateDir, "profiles", profile.ID)
+	}
+	return profile, nil
 }
 
 // Add registers a VPN profile (initially disconnected until Up is called).
@@ -111,10 +241,16 @@ func (m *Manager) Add(profile ProfileConfig) error {
 }
 
 // Upsert registers a new VPN profile or replaces an existing profile's configuration
-// without disturbing unrelated active tunnels. If the updated profile was running,
-// its previous tunnel is closed cleanly so the next Up applies the new config.
+// without disturbing unrelated active tunnels. When only metadata (domains, dns,
+// priority, enabled) changes, the live tunnel stays connected and routes hot-update
+// in-place; when tunnel-affecting fields change, the previous tunnel is closed cleanly.
 func (m *Manager) Upsert(profile ProfileConfig) error {
 	if err := profile.Validate(); err != nil {
+		return err
+	}
+	var err error
+	profile, err = m.applySecurityPolicy(profile)
+	if err != nil {
 		return err
 	}
 	prefixes := make([]netip.Prefix, 0, len(profile.Routes))
@@ -150,6 +286,18 @@ func (m *Manager) Upsert(profile ProfileConfig) error {
 		}
 	}
 	if prev, exists := m.vpns[profile.ID]; exists {
+		if prev.tunnel != nil && prev.profile.TunnelSpecHash() == profile.TunnelSpecHash() {
+			// Metadata-only change (domains, dns, priority, enabled): hot-apply without tearing down the live tunnel!
+			prev.profile.Domains = append([]string(nil), profile.Domains...)
+			prev.profile.DNS = append([]string(nil), profile.DNS...)
+			prev.profile.Priority = profile.Priority
+			prev.profile.Enabled = profile.Enabled
+			prev.domains = domains
+			prev.updatedAt = time.Now().UTC()
+			m.persistDesiredLocked()
+			m.mu.Unlock()
+			return nil
+		}
 		oldTunnel = prev.tunnel
 		oldStop = prev.stopServers
 	}
@@ -163,6 +311,7 @@ func (m *Manager) Upsert(profile ProfileConfig) error {
 	if m.defaultID == "" {
 		m.defaultID = profile.ID
 	}
+	m.persistDesiredLocked()
 	m.mu.Unlock()
 	if oldStop != nil {
 		oldStop()
@@ -195,6 +344,7 @@ func (m *Manager) Remove(id string) error {
 			m.defaultID = ids[0]
 		}
 	}
+	m.persistDesiredLocked()
 	m.mu.Unlock()
 	if stop != nil {
 		stop()
@@ -237,6 +387,12 @@ func (m *Manager) Up(ctx context.Context, id string) (TunnelStatus, error) {
 // from a secret binding. The password is only passed to the driver copy in memory and
 // never stored on the manager's persisted ProfileConfig.
 func (m *Manager) UpWithPassword(ctx context.Context, id, password string) (TunnelStatus, error) {
+	return m.UpWithCredentials(ctx, id, "", password, "")
+}
+
+// UpWithCredentials starts one VPN profile with optional ephemeral username, password,
+// and private key passphrase delivered over the control socket without writing auth files.
+func (m *Manager) UpWithCredentials(ctx context.Context, id, username, password, passphrase string) (TunnelStatus, error) {
 	m.mu.Lock()
 	entry, ok := m.vpns[id]
 	if !ok {
@@ -257,7 +413,11 @@ func (m *Manager) UpWithPassword(ctx context.Context, id, password string) (Tunn
 		return TunnelStatus{}, fmt.Errorf("vpn %q: no driver registered for %q", id, entry.profile.Driver)
 	}
 	profile := entry.profile
+	if strings.TrimSpace(username) != "" {
+		profile.Username = strings.TrimSpace(username)
+	}
 	profile.RuntimePassword = password
+	profile.RuntimePassphrase = passphrase
 	entry.state = StateConnecting
 	entry.problem = ""
 	entry.updatedAt = time.Now().UTC()
@@ -345,6 +505,7 @@ func (m *Manager) SwitchDefault(id string) error {
 		return fmt.Errorf("%w: %s", ErrUnknownVPN, id)
 	}
 	m.defaultID = id
+	m.persistDesiredLocked()
 	return nil
 }
 
@@ -392,6 +553,7 @@ func (m *Manager) snapshotLocked(entry *managedVPN) TunnelStatus {
 		}
 		st.Domains = append([]string(nil), entry.profile.Domains...)
 		st.Routes = append([]string(nil), entry.profile.Routes...)
+		st.DNS = append([]string(nil), entry.profile.DNS...)
 		st.SyntheticPrefix = entry.profile.SyntheticPrefix
 		if st.MFAMode == "" {
 			st.MFAMode = entry.profile.MFAMode
@@ -413,6 +575,7 @@ func (m *Manager) snapshotLocked(entry *managedVPN) TunnelStatus {
 		Endpoint:        entry.profile.Remote,
 		Domains:         append([]string(nil), entry.profile.Domains...),
 		Routes:          append([]string(nil), entry.profile.Routes...),
+		DNS:             append([]string(nil), entry.profile.DNS...),
 		SyntheticPrefix: entry.profile.SyntheticPrefix,
 		MFAMode:         entry.profile.MFAMode,
 		Problem:         entry.problem,

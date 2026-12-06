@@ -21,12 +21,38 @@ type GatewayHandler interface {
 }
 
 type controlRequest struct {
-	Action    string         `json:"action"`
-	VPN       string         `json:"vpn,omitempty"`
-	Profile   *ProfileConfig `json:"profile,omitempty"`
-	AttemptID string         `json:"attempt_id,omitempty"`
-	Code      string         `json:"code,omitempty"`
-	Password  string         `json:"password,omitempty"`
+	Action     string         `json:"action"`
+	VPN        string         `json:"vpn,omitempty"`
+	Profile    *ProfileConfig `json:"profile,omitempty"`
+	AttemptID  string         `json:"attempt_id,omitempty"`
+	Code       string         `json:"code,omitempty"`
+	Username   string         `json:"username,omitempty"`
+	Password   string         `json:"password,omitempty"`
+	Passphrase string         `json:"passphrase,omitempty"`
+}
+
+type peerUIDContextKey struct{}
+
+const (
+	// maxControlBodyBytes allows 256 KiB inline .ovpn/.conf payloads after JSON escaping.
+	maxControlBodyBytes = 640 << 10
+	maxGatewayBodyBytes = 32 << 10
+)
+
+func peerUIDPolicyMiddleware(allowedUID int, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if allowedUID >= 0 {
+			uid, ok := r.Context().Value(peerUIDContextKey{}).(int)
+			if !ok || (uid != 0 && uid != allowedUID) {
+				writeJSON(w, http.StatusForbidden, map[string]string{
+					"code":  "SW_VPN_HELPER_PEER_FORBIDDEN",
+					"error": "caller UID is not authorized to control this VPN helper",
+				})
+				return
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 // ServeControl serves the manager's HTTP control API over a Unix domain socket:
@@ -47,7 +73,13 @@ func ServeControlWithOwner(ctx context.Context, socketPath string, clientUID int
 // `/v1/gateway` endpoints for dynamically toggling the Split-Tunnel Gateway bridge.
 func ServeControlWithGateway(ctx context.Context, socketPath string, clientUID int, manager *Manager, gateway GatewayHandler) error {
 	sockDir := filepath.Dir(socketPath)
-	if err := os.MkdirAll(sockDir, 0o700); err != nil {
+	dirMode := os.FileMode(0o700)
+	if os.Geteuid() == 0 && clientUID > 0 {
+		// Allow the enrolled unprivileged user to traverse the root-owned parent directory
+		// to reach the 0600 socket owned by clientUID.
+		dirMode = 0o755
+	}
+	if err := os.MkdirAll(sockDir, dirMode); err != nil {
 		return err
 	}
 	_ = os.Remove(socketPath)
@@ -66,7 +98,25 @@ func ServeControlWithGateway(ctx context.Context, socketPath string, clientUID i
 			return err
 		}
 	}
+	binSHA := ""
+	if exe, exeErr := os.Executable(); exeErr == nil {
+		if h, hErr := SHA256File(exe); hErr == nil {
+			binSHA = h
+		}
+	}
 	mux := http.NewServeMux()
+	mux.HandleFunc("GET /v1/version", func(w http.ResponseWriter, _ *http.Request) {
+		sec := manager.SecurityPolicy()
+		writeJSON(w, http.StatusOK, HelperVersionInfo{
+			Protocol:      HelperProtocolVersion,
+			RootMode:      sec.StrictRootMode || os.Geteuid() == 0,
+			BinarySHA256:  binSHA,
+			OpenVPNBinary: sec.PinnedOpenVPNBinary,
+			OpenVPNSHA256: sec.PinnedOpenVPNSHA256,
+			StateDir:      sec.HelperStateDir,
+			Warning:       sec.Warning,
+		})
+	})
 	mux.HandleFunc("GET /v1/vpns", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"default": manager.DefaultID(),
@@ -100,7 +150,7 @@ func ServeControlWithGateway(ctx context.Context, socketPath string, clientUID i
 			writeJSON(w, http.StatusNotImplemented, map[string]string{"error": "split-tunnel gateway bridge is not available in this helper"})
 			return
 		}
-		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 16<<10))
+		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxGatewayBodyBytes))
 		if err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
@@ -121,7 +171,7 @@ func ServeControlWithGateway(ctx context.Context, socketPath string, clientUID i
 	})
 	mux.HandleFunc("POST /v1/control", func(w http.ResponseWriter, r *http.Request) {
 		var req controlRequest
-		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&req); err != nil {
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxControlBodyBytes)).Decode(&req); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
 		}
@@ -145,7 +195,7 @@ func ServeControlWithGateway(ctx context.Context, socketPath string, clientUID i
 			}
 			writeJSON(w, http.StatusOK, map[string]any{"status": st})
 		case "up", "start", "on", "connect":
-			st, err := manager.UpWithPassword(r.Context(), target, req.Password)
+			st, err := manager.UpWithCredentials(r.Context(), target, req.Username, req.Password, req.Passphrase)
 			if err != nil {
 				writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
 				return
@@ -193,9 +243,19 @@ func ServeControlWithGateway(ctx context.Context, socketPath string, clientUID i
 		}
 	})
 
+	enforceUID := -1
+	if os.Geteuid() == 0 && clientUID >= 0 {
+		enforceUID = clientUID
+	}
 	srv := &http.Server{
 		ReadHeaderTimeout: 10 * time.Second,
-		Handler:           mux,
+		Handler:           peerUIDPolicyMiddleware(enforceUID, mux),
+		ConnContext: func(connCtx context.Context, c net.Conn) context.Context {
+			if uid, credErr := peerUIDFromConn(c); credErr == nil {
+				return context.WithValue(connCtx, peerUIDContextKey{}, uid)
+			}
+			return connCtx
+		},
 	}
 	go func() {
 		<-ctx.Done()

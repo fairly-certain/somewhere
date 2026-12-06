@@ -81,6 +81,7 @@ impl SecretProvider for BitwardenProvider {
     fn capabilities(&self) -> ProviderCaps {
         ProviderCaps {
             read: true,
+            write: false,
             supports_otp: true,
             biometric: false,
             list_items: true,

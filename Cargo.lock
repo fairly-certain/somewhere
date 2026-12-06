@@ -3251,6 +3251,7 @@ dependencies = [
  "sw-core",
  "sw-kernel",
  "sw-kernel-types",
+ "sw-store",
  "sw-verb",
  "tempfile",
  "thiserror",

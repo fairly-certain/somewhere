@@ -114,6 +114,7 @@ const CONTEXT_NEUTRAL_CAPABILITIES: &[&str] = &[
     names::SECRETS_PROVIDER_UPSERT_V1,
     names::SECRETS_PROVIDERS_OBSERVE_V1,
     names::SECRETS_RUN_V1,
+    names::SECRETS_STORE_V1,
     names::SECRETS_SYNC_V1,
     names::SECRETS_TEST_V1,
     names::SECRETS_UNBIND_V1,

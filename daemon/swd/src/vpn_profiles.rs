@@ -8,7 +8,6 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::sync::Arc;
 
 use sw_compute::Clock;
@@ -27,12 +26,12 @@ use crate::vpn_profiles_io::{
 /// Local filesystem + `sw-vpnd multi` store for managed multi-VPN profiles.
 #[derive(Debug)]
 pub struct HostVpnProfileStore {
-    home: PathBuf,
-    vpns_yaml: PathBuf,
-    state_dir: PathBuf,
-    multi_gateway: MultiGateway,
-    clock: Arc<dyn Clock>,
-    companion_dirs: Vec<PathBuf>,
+    pub(crate) home: PathBuf,
+    pub(crate) vpns_yaml: PathBuf,
+    pub(crate) state_dir: PathBuf,
+    pub(crate) multi_gateway: MultiGateway,
+    pub(crate) clock: Arc<dyn Clock>,
+    pub(crate) companion_dirs: Vec<PathBuf>,
     write_lock: Mutex<()>,
 }
 
@@ -188,7 +187,7 @@ impl HostVpnProfileStore {
 
     async fn list_rows(&self, cfg: &MultiConfigFile) -> Vec<StoredProfileRow> {
         let live: BTreeMap<String, LiveProfileStatus> =
-            self.multi_gateway.list().await.unwrap_or_default();
+            self.active_gateway().list().await.unwrap_or_default();
         let mut out: Vec<StoredProfileRow> = cfg
             .profiles
             .iter()
@@ -196,82 +195,6 @@ impl HostVpnProfileStore {
             .collect();
         out.sort_by(|a, b| b.default.cmp(&a.default).then_with(|| a.id.cmp(&b.id)));
         out
-    }
-
-    fn find_sw_vpnd(&self) -> Option<PathBuf> {
-        self.companion_dirs
-            .iter()
-            .map(|d| d.join("sw-vpnd"))
-            .chain(std::iter::once(
-                self.home.join(".local").join("bin").join("sw-vpnd"),
-            ))
-            .chain(std::env::var_os("PATH").into_iter().flat_map(|paths| {
-                std::env::split_paths(&paths)
-                    .map(|d| d.join("sw-vpnd"))
-                    .collect::<Vec<_>>()
-            }))
-            .find(|p| p.is_file())
-    }
-
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "append-only diagnostic log for long-lived sw-vpnd multi daemon"
-    )]
-    fn open_multi_log(&self) -> Result<(PathBuf, std::fs::File, std::fs::File), String> {
-        std::fs::create_dir_all(&self.state_dir)
-            .map_err(|e| format!("create {}: {e}", self.state_dir.display()))?;
-        let log_path = self.state_dir.join("multi.log");
-        let log_file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&log_path)
-            .map_err(|e| format!("open {}: {e}", log_path.display()))?;
-        let log_err = log_file
-            .try_clone()
-            .map_err(|e| format!("clone log handle: {e}"))?;
-        Ok((log_path, log_file, log_err))
-    }
-
-    async fn ensure_multi_running(&self) -> Result<(), String> {
-        if self.multi_gateway.list().await.is_ok() {
-            return Ok(());
-        }
-        let bin = self.find_sw_vpnd().ok_or_else(|| {
-            "sw-vpnd binary not found beside swd or on PATH; reinstall Somewhere binaries"
-                .to_owned()
-        })?;
-        let (log_path, log_file, log_err) = self.open_multi_log()?;
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "long-lived sw-vpnd multi daemon spawned through crate::spawn_tokio"
-        )]
-        let mut cmd = tokio::process::Command::new(&bin);
-        cmd.arg("multi")
-            .arg("--no-autostart")
-            .arg("--config")
-            .arg(&self.vpns_yaml)
-            .arg("--socket")
-            .arg(&self.multi_gateway.socket)
-            .stdin(Stdio::null())
-            .stdout(Stdio::from(log_file))
-            .stderr(Stdio::from(log_err));
-        let _child = crate::spawn_tokio(&mut cmd)
-            .map_err(|e| format!("spawn {} multi: {e}", bin.display()))?;
-
-        let deadline = self.clock.now() + jiff::SignedDuration::from_secs(6);
-        while self.clock.now() < deadline {
-            if self.multi_gateway.list().await.is_ok() {
-                return Ok(());
-            }
-            self.clock
-                .sleep(jiff::SignedDuration::from_millis(150))
-                .await;
-        }
-        Err(format!(
-            "sw-vpnd multi did not start on {}; check {}",
-            self.multi_gateway.socket.display(),
-            log_path.display()
-        ))
     }
 }
 
@@ -356,8 +279,22 @@ impl VpnProfileStore for HostVpnProfileStore {
             validate_profile_cidrs(&id, &routes, synthetic_prefix.as_deref(), &cfg.profiles)?;
 
             let config_file_path = if let Some(text) = imported_text.as_deref() {
+                let to_write = if req.driver == VpnDriver::OpenVpn {
+                    let src_base = req
+                        .config_file
+                        .as_deref()
+                        .map(|p| self.expand_path(p))
+                        .and_then(|p| p.parent().map(Path::to_path_buf));
+                    sw_family_vpn::ovpn_sanitize::sanitize_ovpn_for_v2_helper(
+                        text,
+                        src_base.as_deref(),
+                    )
+                    .content
+                } else {
+                    text.to_owned()
+                };
                 let dest = prof_dir.join(format!("config.{ext}"));
-                crate::approvals::replace_private(&dest, text.as_bytes())
+                crate::approvals::replace_private(&dest, to_write.as_bytes())
                     .map_err(|e| format!("save private VPN config {}: {e}", dest.display()))?;
                 Some(dest.display().to_string())
             } else {
@@ -453,10 +390,11 @@ impl VpnProfileStore for HostVpnProfileStore {
             }
             self.save_file(&cfg)?;
 
-            if let Ok(val) = serde_json::to_value(&stored) {
-                let _ = self.multi_gateway.upsert_profile(val).await;
+            let gw = self.active_gateway();
+            if gw.list().await.is_ok() {
+                let _ = self.push_profile_to_helper(&gw, &stored).await;
                 if req.make_default {
-                    let _ = self.multi_gateway.control("switch-default", &id).await;
+                    let _ = gw.control("switch-default", &id).await;
                 }
             }
 
@@ -487,7 +425,7 @@ impl VpnProfileStore for HostVpnProfileStore {
             }
             if existed {
                 self.save_file(&cfg)?;
-                let _ = self.multi_gateway.control("remove", &id).await;
+                let _ = self.active_gateway().control("remove", &id).await;
                 let dir = self.profile_dir(&id);
                 if dir.exists() {
                     let _ = std::fs::remove_dir_all(&dir);
@@ -510,25 +448,37 @@ impl VpnProfileStore for HostVpnProfileStore {
                 .find(|p| p.id == req.id)
                 .cloned()
                 .ok_or_else(|| format!("unknown VPN profile {:?}", req.id))?;
-            self.ensure_multi_running().await?;
+            let gw = self.ensure_multi_running().await?;
 
             if let Some(code) = req.code.as_deref() {
-                self.multi_gateway
-                    .submit_code(&req.id, req.attempt_id.as_deref(), code)
+                gw.submit_code(&req.id, req.attempt_id.as_deref(), code)
                     .await?;
             } else {
-                // Ensure the running multi-VPN daemon has the latest stored profile config
-                // before connecting (skip overwriting an already active/waiting session).
-                if let Ok(live_map) = self.multi_gateway.list().await {
-                    let keep_existing = live_map
-                        .get(&req.id)
-                        .is_some_and(|st| st.state == "connected" || st.state == "needs_code");
-                    if !keep_existing && let Ok(val) = serde_json::to_value(&stored) {
-                        let _ = self.multi_gateway.upsert_profile(val).await;
-                    }
+                // Always verify protocol version & sync profile (v2 metadata-only upserts
+                // hot-apply without tearing down connected tunnels).
+                let live_map = gw.list().await.unwrap_or_default();
+                let keep_existing = live_map
+                    .get(&req.id)
+                    .is_some_and(|st| st.state == "connected" || st.state == "needs_code");
+                if !keep_existing {
+                    self.push_profile_to_helper(&gw, &stored).await?;
                 }
-                self.multi_gateway
-                    .control_up(&req.id, req.password_override.as_deref())
+                let stored_auth = read_auth_file(stored.auth_file.as_deref());
+                let username = stored_auth
+                    .as_ref()
+                    .map(|a| a.username.as_str())
+                    .filter(|s| !s.is_empty());
+                let password = req.password_override.as_deref().or_else(|| {
+                    stored_auth
+                        .as_ref()
+                        .map(|a| a.password.as_str())
+                        .filter(|s| !s.is_empty())
+                });
+                let passphrase = stored_auth
+                    .as_ref()
+                    .map(|a| a.passphrase.as_str())
+                    .filter(|s| !s.is_empty());
+                gw.control_up_with_credentials(&req.id, username, password, passphrase)
                     .await?;
             }
 
@@ -552,7 +502,7 @@ impl VpnProfileStore for HostVpnProfileStore {
                 .find(|p| p.id == id)
                 .cloned()
                 .ok_or_else(|| format!("unknown VPN profile {id:?}"))?;
-            let live = self.multi_gateway.list().await.unwrap_or_default();
+            let live = self.active_gateway().list().await.unwrap_or_default();
             Ok(self.to_row(&cfg, &stored, live.get(&id)))
         })
     }
@@ -570,8 +520,9 @@ impl VpnProfileStore for HostVpnProfileStore {
                 .find(|p| p.id == id)
                 .cloned()
                 .ok_or_else(|| format!("unknown VPN profile {id:?}"))?;
-            if self.multi_gateway.list().await.is_ok() {
-                let _ = self.multi_gateway.control("down", &id).await;
+            let gw = self.active_gateway();
+            if gw.list().await.is_ok() {
+                let _ = gw.control("down", &id).await;
             }
             let rows = self.list_rows(&cfg).await;
             let row = rows
@@ -596,8 +547,9 @@ impl VpnProfileStore for HostVpnProfileStore {
             }
             cfg.default = id.clone();
             self.save_file(&cfg)?;
-            if self.multi_gateway.list().await.is_ok() {
-                let _ = self.multi_gateway.control("switch-default", &id).await;
+            let gw = self.active_gateway();
+            if gw.list().await.is_ok() {
+                let _ = gw.control("switch-default", &id).await;
             }
             let rows = self.list_rows(&cfg).await;
             Ok((id, rows))

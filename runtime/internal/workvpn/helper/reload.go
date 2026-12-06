@@ -58,6 +58,13 @@ type reload struct {
 	err       error
 }
 
+// ReloadLaunchDaemon swaps a LaunchDaemon safely by running bootout, polling
+// `launchctl print` until launchd releases the job, and retrying `bootstrap` on
+// transient error 5/37 refusals.
+func ReloadLaunchDaemon(ctx context.Context, run runner.Runner, plist string, labels ...string) error {
+	return newReload(run, plist, labels...).apply(ctx)
+}
+
 // newReload is the reload Install runs: up to ten seconds for the old helper to go, then
 // up to four bootstraps over about three and a half seconds.
 func newReload(run runner.Runner, plist string, labels ...string) *reload {

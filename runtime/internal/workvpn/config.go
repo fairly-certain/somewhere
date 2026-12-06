@@ -33,7 +33,19 @@ const ProxyPort = 15001
 
 // DefaultSyntheticPrefix lies in 198.18.0.0/15, which RFC 2544 reserves for network
 // testing, so it cannot overlap a real work or internet address.
-const DefaultSyntheticPrefix = "198.18.0.0/16"
+//
+// Pool partitioning across Somewhere gateway types (all within RFC 2544 198.18.0.0/15):
+//   - Local host Split-Tunnel Gateways (tag:sw-vpn-gw): 8 x /20 slots in 198.18.0.0/17
+//     (slot 0 = 198.18.0.0/20 .. slot 7 = 198.18.112.0/20).
+//   - Cloud Work VPN Gateways (tag:sw-vpn-cw): 198.18.128.0/17 (disjoint from local slots).
+//   - Non-advertised host-local native profiles: 198.19.0.0/16.
+const (
+	DefaultSyntheticPrefix    = "198.18.0.0/16"
+	LocalGatewayPoolPrefix    = "198.18.0.0/17"
+	DefaultLocalGatewayPrefix = "198.18.0.0/20"
+	CloudGatewayPoolPrefix    = "198.18.128.0/17"
+	HostLocalNativePrefix     = "198.19.0.0/16"
+)
 
 // Config contains a username and explicitly approved destinations, never an OTP.
 type Config struct {

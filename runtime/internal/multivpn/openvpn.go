@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -58,13 +59,15 @@ type OpenVPNTunnel struct {
 	pendingKind      string // "auth_otp", "crv1", or "private_key"
 	runtimeCfgPath   string
 	tunnelIface      string
+	pushedDNS        []string
+	pushPending      []string
 	cancel           context.CancelFunc
 }
 
-// StartOpenVPN constructs a direct OpenVPN tunnel when ConfigFile is set, or
-// bridges an existing gateway control socket / SOCKS5 forwarder otherwise.
+// StartOpenVPN constructs a direct OpenVPN tunnel when inline OVPN or ConfigFile is set,
+// or bridges an existing gateway control socket / SOCKS5 forwarder otherwise.
 func StartOpenVPN(ctx context.Context, profile ProfileConfig) (Tunnel, error) {
-	if strings.TrimSpace(profile.ConfigFile) != "" {
+	if strings.TrimSpace(profile.OVPN) != "" || (!profile.StrictRootMode && strings.TrimSpace(profile.ConfigFile) != "") {
 		return startManagedOpenVPN(ctx, profile)
 	}
 	st := TunnelStatus{
@@ -170,52 +173,111 @@ func findOpenVPNBinary(override string) (string, error) {
 	return "", errors.New("sw-openvpn / openvpn binary not found on PATH or standard system paths")
 }
 
-func startManagedOpenVPN(ctx context.Context, profile ProfileConfig) (Tunnel, error) {
-	cfgPath := strings.TrimSpace(profile.ConfigFile)
-	if _, err := os.Stat(cfgPath); err != nil {
-		return nil, fmt.Errorf("vpn %q: openvpn config %s: %w", profile.ID, cfgPath, err)
-	}
-	routingMode, err := NormalizeRoutingMode(profile.RoutingMode)
-	if err != nil {
-		return nil, fmt.Errorf("vpn %q: %w", profile.ID, err)
-	}
-	bin, err := findOpenVPNBinary(profile.OpenVPNBinary)
-	if err != nil {
-		return nil, fmt.Errorf("vpn %q: %w", profile.ID, err)
-	}
-
-	sockDir := profile.StateDir
-	if strings.TrimSpace(sockDir) == "" {
-		sockDir = filepath.Dir(cfgPath)
-	}
-	if err := os.MkdirAll(sockDir, 0o700); err != nil {
-		return nil, fmt.Errorf("vpn %q: create state dir: %w", profile.ID, err)
-	}
-	// Resolve remote hostnames ahead of time with a public-DNS fallback and enforce
-	// split-mode route isolation so an imported .ovpn cannot hijack host routes or Tailscale.
-	launchCfg, runtimeCfg, err := prepareOpenVPNRuntimeConfig(ctx, cfgPath, sockDir, routingMode, resolveRemoteHost)
-	if err != nil {
-		return nil, fmt.Errorf("vpn %q: prepare runtime config: %w", profile.ID, err)
-	}
-	// Keep Unix socket path well under macOS/Linux sun_path limits (~104 bytes);
-	// macOS os.TempDir() (/var/folders/...) is already ~50 bytes long.
-	mgmtSockDir := "/tmp"
-	if info, statErr := os.Stat(mgmtSockDir); statErr != nil || !info.IsDir() {
-		mgmtSockDir = os.TempDir()
-	}
-	mgmtSock := filepath.Join(mgmtSockDir, fmt.Sprintf("sw-ovpn-%s.sock", randomHex6()))
-	_ = os.Remove(mgmtSock)
-
-	runCtx, cancel := context.WithCancel(context.Background())
-	args := []string{
+func buildOpenVPNLaunchArgs(launchCfg, mgmtSock string) []string {
+	return []string{
 		"--config", launchCfg,
 		"--management", mgmtSock, "unix",
 		"--management-query-passwords",
 		"--management-hold",
 		"--auth-nocache",
 		"--resolv-retry", "15",
+		"--script-security", "1",
 		"--verb", "3",
 	}
+}
+
+func resolveManagedOpenVPNBinary(profile ProfileConfig) (string, error) {
+	if profile.StrictRootMode || strings.TrimSpace(profile.PinnedOpenVPNBinary) != "" {
+		bin := strings.TrimSpace(profile.PinnedOpenVPNBinary)
+		if bin == "" {
+			var err error
+			bin, err = findOpenVPNBinary("")
+			if err != nil {
+				return "", err
+			}
+		}
+		if !isExecutableFile(bin) {
+			return "", fmt.Errorf("pinned openvpn binary %q is not an absolute executable file", bin)
+		}
+		if profile.StrictRootMode && strings.TrimSpace(profile.PinnedOpenVPNSHA256) == "" {
+			return "", fmt.Errorf("%w: strict root mode requires a non-empty pinned openvpn sha256", ErrOpenVPNHashMismatch)
+		}
+		if err := VerifyFileSHA256(bin, profile.PinnedOpenVPNSHA256); err != nil {
+			return "", err
+		}
+		return bin, nil
+	}
+	return findOpenVPNBinary(profile.OpenVPNBinary)
+}
+
+func chooseMgmtSocketPath(sockDir string) string {
+	// Prefer a root-owned helper directory over /tmp whenever sun_path fits (~103 byte limit).
+	name := fmt.Sprintf("m-%s.sock", randomHex6())
+	if strings.TrimSpace(sockDir) != "" {
+		cand := filepath.Join(sockDir, name)
+		if len(cand) <= 96 {
+			return cand
+		}
+	}
+	for _, fallbackDir := range []string{"/var/run/somewhere/vpnd", "/run/somewhere/vpnd"} {
+		if info, err := os.Stat(fallbackDir); err == nil && info.IsDir() {
+			cand := filepath.Join(fallbackDir, name)
+			if len(cand) <= 96 {
+				return cand
+			}
+		}
+	}
+	mgmtSockDir := "/tmp"
+	if info, statErr := os.Stat(mgmtSockDir); statErr != nil || !info.IsDir() {
+		mgmtSockDir = os.TempDir()
+	}
+	return filepath.Join(mgmtSockDir, fmt.Sprintf("sw-ovpn-%s.sock", randomHex6()))
+}
+
+func startManagedOpenVPN(ctx context.Context, profile ProfileConfig) (Tunnel, error) {
+	var rawOVPN string
+	cfgPath := strings.TrimSpace(profile.ConfigFile)
+	if strings.TrimSpace(profile.OVPN) != "" {
+		rawOVPN = profile.OVPN
+	} else if !profile.StrictRootMode && cfgPath != "" {
+		rawBytes, err := os.ReadFile(cfgPath) // #nosec G304 -- user-mode explicit config path
+		if err != nil {
+			return nil, fmt.Errorf("vpn %q: openvpn config %s: %w", profile.ID, cfgPath, err)
+		}
+		rawOVPN = string(rawBytes)
+	} else {
+		return nil, fmt.Errorf("vpn %q: openvpn config content is required", profile.ID)
+	}
+	routingMode, err := NormalizeRoutingMode(profile.RoutingMode)
+	if err != nil {
+		return nil, fmt.Errorf("vpn %q: %w", profile.ID, err)
+	}
+	bin, err := resolveManagedOpenVPNBinary(profile)
+	if err != nil {
+		return nil, fmt.Errorf("vpn %q: %w", profile.ID, err)
+	}
+
+	sockDir := strings.TrimSpace(profile.StateDir)
+	if sockDir == "" && cfgPath != "" {
+		sockDir = filepath.Dir(cfgPath)
+	}
+	if sockDir == "" {
+		sockDir = os.TempDir()
+	}
+	if err := os.MkdirAll(sockDir, 0o700); err != nil {
+		return nil, fmt.Errorf("vpn %q: create state dir: %w", profile.ID, err)
+	}
+	// Validate through the strict allowlist (always in root mode, and when inline OVPN is
+	// supplied), resolve remote hostnames ahead of time, and enforce split-mode route isolation.
+	launchCfg, runtimeCfg, err := prepareOpenVPNRuntimeConfigFromText(ctx, rawOVPN, sockDir, routingMode, profile.StrictRootMode || strings.TrimSpace(profile.OVPN) != "", resolveRemoteHost)
+	if err != nil {
+		return nil, fmt.Errorf("vpn %q: prepare runtime config: %w", profile.ID, err)
+	}
+	mgmtSock := chooseMgmtSocketPath(sockDir)
+	_ = os.Remove(mgmtSock)
+
+	runCtx, cancel := context.WithCancel(context.Background())
+	args := buildOpenVPNLaunchArgs(launchCfg, mgmtSock)
 	var errBuf strings.Builder
 	outCapture := &cappedWriter{b: &errBuf, limit: 32768}
 	procDone := make(chan error, 1)
@@ -252,9 +314,12 @@ func startManagedOpenVPN(ctx context.Context, profile ProfileConfig) (Tunnel, er
 	conn, err := dialOpenVPNMgmt(ctx, mgmtSock)
 	if err != nil {
 		cancel()
-		_ = os.Remove(mgmtSock)
-		if runtimeCfg != "" {
-			_ = os.Remove(runtimeCfg)
+		_ = os.Remove(t.mgmtSock)
+		if t.runtimeCfgPath != "" {
+			if root, rErr := os.OpenRoot(filepath.Dir(t.runtimeCfgPath)); rErr == nil {
+				_ = root.Remove(filepath.Base(t.runtimeCfgPath))
+				_ = root.Close()
+			}
 		}
 		detail := formatOpenVPNFailure(outCapture.String(), err.Error(), bin)
 		return nil, fmt.Errorf("vpn %q: openvpn management socket failed (%s): %w", profile.ID, detail, err)
@@ -316,16 +381,32 @@ func prepareOpenVPNRuntimeConfig(
 	cfgPath, stateDir, routingMode string,
 	resolve func(context.Context, string) (string, error),
 ) (string, string, error) {
+	rawBytes, err := os.ReadFile(cfgPath) // #nosec G304 -- caller supplies local config path
+	if err != nil {
+		return "", "", err
+	}
+	return prepareOpenVPNRuntimeConfigFromText(ctx, string(rawBytes), stateDir, routingMode, false, resolve)
+}
+
+func prepareOpenVPNRuntimeConfigFromText(
+	ctx context.Context,
+	rawText, stateDir, routingMode string,
+	enforcePolicy bool,
+	resolve func(context.Context, string) (string, error),
+) (string, string, error) {
 	mode, err := NormalizeRoutingMode(routingMode)
 	if err != nil {
 		return "", "", err
 	}
-	rawBytes, err := os.ReadFile(cfgPath)
-	if err != nil {
-		return "", "", err
+	text := rawText
+	if enforcePolicy {
+		res, pErr := ValidateAndNormalizeOVPN(rawText, mode)
+		if pErr != nil {
+			return "", "", pErr
+		}
+		text = res.Normalized
 	}
-	lines := strings.Split(string(rawBytes), "\n")
-	changed := false
+	lines := strings.Split(text, "\n")
 	hasDataCiphers := false
 	hasRouteNoPull := false
 	existingPullFilters := map[string]bool{}
@@ -354,7 +435,6 @@ func prepareOpenVPNRuntimeConfig(
 				if ip, resErr := resolve(ctx, fields[1]); resErr == nil && ip != "" && ip != fields[1] {
 					fields[1] = ip
 					lines[i] = strings.Join(fields, " ")
-					changed = true
 				}
 			}
 		case "data-ciphers":
@@ -366,6 +446,11 @@ func prepareOpenVPNRuntimeConfig(
 		case "route-nopull":
 			hasRouteNoPull = true
 		case "pull-filter":
+			if mode != RoutingFullTunnel {
+				// Strip user pull-filters in split/proxy modes so first-match-wins cannot bypass our ignore rules.
+				lines[i] = "# stripped by somewhere (" + mode + "): " + trimmed
+				continue
+			}
 			if len(fields) >= 3 && strings.EqualFold(fields[1], "ignore") {
 				target := strings.Trim(fields[2], `"'`)
 				existingPullFilters[strings.ToLower(target)] = true
@@ -373,28 +458,31 @@ func prepareOpenVPNRuntimeConfig(
 		case "redirect-gateway", "redirect-private", "block-outside-dns":
 			if mode != RoutingFullTunnel {
 				lines[i] = "# stripped by somewhere (" + mode + "): " + trimmed
-				changed = true
 			}
 		}
 	}
 	if legacyCipher != "" && !hasDataCiphers {
 		lines = append(lines, "data-ciphers AES-256-GCM:AES-128-GCM:CHACHA20-POLY1305:"+legacyCipher)
-		changed = true
 	}
 	if mode != RoutingFullTunnel {
-		for _, ignored := range []string{"redirect-gateway", "redirect-private", "route-ipv6", "ifconfig-ipv6"} {
+		for _, ignored := range []string{
+			"redirect-gateway",
+			"redirect-private",
+			"route-ipv6",
+			"ifconfig-ipv6",
+			"route 0.0.0.0 0.0.0.0",
+			"route 0.0.0.0 128.0.0.0",
+			"route 128.0.0.0 128.0.0.0",
+			"route 100.64.0.0",
+			"route 198.18.0.0",
+		} {
 			if !existingPullFilters[ignored] {
 				lines = append(lines, fmt.Sprintf(`pull-filter ignore %q`, ignored))
-				changed = true
 			}
 		}
 		if mode == RoutingProxyOnly && !hasRouteNoPull {
 			lines = append(lines, "route-nopull")
-			changed = true
 		}
-	}
-	if !changed {
-		return cfgPath, "", nil
 	}
 	f, err := os.CreateTemp(stateDir, "runtime-*.ovpn")
 	if err != nil {
@@ -449,6 +537,7 @@ func (o *OpenVPNTunnel) runManagementLoop(conn net.Conn) {
 	buf := make([]byte, 0, 16*1024)
 	scanner.Buffer(buf, 64*1024)
 	_ = o.sendMgmtLine("state on")
+	_ = o.sendMgmtLine("log on all")
 	for scanner.Scan() {
 		o.handleMgmtLine(strings.TrimSpace(scanner.Text()))
 	}
@@ -460,6 +549,8 @@ func (o *OpenVPNTunnel) handleMgmtLine(line string) {
 		_ = o.sendMgmtLine("hold release")
 	case strings.HasPrefix(line, ">STATE:"):
 		o.handleStateLine(line)
+	case strings.HasPrefix(line, ">LOG:"):
+		o.handleLogLine(line)
 	case strings.HasPrefix(line, ">PASSWORD:Need 'Auth'"):
 		o.handleAuthPrompt(line)
 	case strings.HasPrefix(line, ">PASSWORD:Need 'Private Key'"):
@@ -649,15 +740,100 @@ func (o *OpenVPNTunnel) SubmitCode(attemptID, code string) error {
 
 func (o *OpenVPNTunnel) loadAuth() openvpnAuth {
 	var out openvpnAuth
-	if path := strings.TrimSpace(o.profile.AuthFile); path != "" {
-		if raw, err := os.ReadFile(path); err == nil {
-			_ = json.Unmarshal(raw, &out)
+	if !o.profile.StrictRootMode {
+		if path := strings.TrimSpace(o.profile.AuthFile); path != "" {
+			if raw, err := os.ReadFile(path); err == nil {
+				_ = json.Unmarshal(raw, &out)
+			}
 		}
+	}
+	if u := strings.TrimSpace(o.profile.Username); u != "" {
+		out.Username = u
 	}
 	if o.profile.RuntimePassword != "" {
 		out.Password = o.profile.RuntimePassword
 	}
+	if o.profile.RuntimePassphrase != "" {
+		out.Passphrase = o.profile.RuntimePassphrase
+	}
 	return out
+}
+
+// handleLogLine parses server-pushed DNS options from OpenVPN PUSH_REPLY log events
+// (supporting multi-part `push-continuation 2`, `dhcp-option DNS <ip>`, and OpenVPN 2.6
+// `dns server <n> address <ip>`). Raw PUSH_REPLY lines are NEVER logged or stored because
+// they may contain `auth-token` secrets.
+func (o *OpenVPNTunnel) handleLogLine(line string) {
+	idx := strings.Index(line, "PUSH_REPLY,")
+	if idx < 0 {
+		return
+	}
+	payload := line[idx+len("PUSH_REPLY,"):]
+	if end := strings.Index(payload, "'"); end >= 0 {
+		payload = payload[:end]
+	}
+	var servers []string
+	continued := false
+	for _, rawOpt := range strings.Split(payload, ",") {
+		opt := strings.TrimSpace(rawOpt)
+		if opt == "" {
+			continue
+		}
+		fields := strings.Fields(opt)
+		if len(fields) == 0 {
+			continue
+		}
+		switch strings.ToLower(fields[0]) {
+		case "push-continuation":
+			if len(fields) >= 2 && fields[1] == "2" {
+				continued = true
+			}
+		case "dhcp-option":
+			if len(fields) >= 3 && strings.EqualFold(fields[1], "DNS") {
+				if addr, err := netip.ParseAddr(fields[2]); err == nil && addr.Is4() {
+					servers = append(servers, addr.String())
+				}
+			}
+		case "dns":
+			// OpenVPN 2.6: `dns server <priority> address <ip> [ip2 ...]`
+			for i := 0; i < len(fields)-1; i++ {
+				if strings.EqualFold(fields[i], "address") {
+					for _, cand := range fields[i+1:] {
+						if addr, err := netip.ParseAddr(cand); err == nil && addr.Is4() {
+							servers = append(servers, addr.String())
+						} else {
+							break
+						}
+					}
+					break
+				}
+			}
+		}
+	}
+	o.mu.Lock()
+	o.pushPending = appendUniqueStrings(o.pushPending, servers)
+	if !continued {
+		if len(o.pushPending) > 0 {
+			o.pushedDNS = append([]string(nil), o.pushPending...)
+			o.status.PushedDNS = append([]string(nil), o.pushedDNS...)
+		}
+		o.pushPending = nil
+	}
+	o.mu.Unlock()
+}
+
+func appendUniqueStrings(base, extra []string) []string {
+	seen := make(map[string]bool, len(base))
+	for _, s := range base {
+		seen[s] = true
+	}
+	for _, s := range extra {
+		if !seen[s] {
+			seen[s] = true
+			base = append(base, s)
+		}
+	}
+	return base
 }
 
 func (o *OpenVPNTunnel) waitProcess(done <-chan error, out *cappedWriter, bin string) {
@@ -793,7 +969,7 @@ func (o *OpenVPNTunnel) DialContext(ctx context.Context, network, address string
 	state := o.status.State
 	bridgeSock := strings.TrimSpace(o.profile.DialBridgeSocket)
 	socksAddr := o.profile.SocksListen
-	hasConfig := strings.TrimSpace(o.profile.ConfigFile) != ""
+	hasConfig := strings.TrimSpace(o.profile.OVPN) != "" || strings.TrimSpace(o.profile.ConfigFile) != ""
 	iface := o.tunnelIface
 	var firstAddr string
 	if len(o.status.Addresses) > 0 {
@@ -846,12 +1022,16 @@ func (o *OpenVPNTunnel) configureTunnelInterface(assignedIP string) string {
 	prev := o.tunnelIface
 	o.tunnelIface = iface
 	o.mu.Unlock()
-	if runtime.GOOS == "darwin" && os.Geteuid() == 0 && iface != prev {
-		// Install a macOS interface-scoped default route so sockets bound to this utun
-		// via IP_BOUND_IF reach work destinations at any IP without altering host routes.
+	if runtime.GOOS == "darwin" && os.Geteuid() == 0 {
+		// Always re-apply the macOS interface-scoped default route on every CONNECTED
+		// transition (even if the utun device kept its name across reconnect/sleep-wake),
+		// and clean up any previous interface route if the utun index changed.
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		r := runner.ExecRunner{}
+		if prev != "" && prev != iface {
+			_, _ = r.Run(ctx, runner.Command{Name: "/sbin/route", Args: []string{"-n", "delete", "-net", "0.0.0.0/0", "-interface", prev, "-ifscope", prev}})
+		}
 		_, _ = r.Run(ctx, runner.Command{Name: "/sbin/route", Args: []string{"-n", "delete", "-net", "0.0.0.0/0", "-interface", iface, "-ifscope", iface}})
 		_, _ = r.Run(ctx, runner.Command{Name: "/sbin/route", Args: []string{"-n", "add", "-net", "0.0.0.0/0", "-interface", iface, "-ifscope", iface}})
 	}
@@ -898,6 +1078,21 @@ func (o *OpenVPNTunnel) Status() TunnelStatus {
 	o.mu.RLock()
 	defer o.mu.RUnlock()
 	return o.status
+}
+
+// ReapplyInterfaceRoute re-installs the macOS interface-scoped default route for this
+// tunnel after host sleep/wake if the tunnel is currently connected.
+func (o *OpenVPNTunnel) ReapplyInterfaceRoute() {
+	o.mu.RLock()
+	connected := !o.closed && o.status.State == StateConnected
+	var assignedIP string
+	if len(o.status.Addresses) > 0 {
+		assignedIP = o.status.Addresses[0]
+	}
+	o.mu.RUnlock()
+	if connected && assignedIP != "" {
+		o.configureTunnelInterface(assignedIP)
+	}
 }
 
 // Close shuts down the managed OpenVPN process (if any) and marks the tunnel closed.

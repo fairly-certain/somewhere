@@ -370,6 +370,7 @@ const ENTRIES: &[Entry] = &[
     ("vpn.profiles.discover.v1", read, as_it_is),
     ("vpn.packs.observe.v1", read, as_it_is),
     ("vpn.gateway.reconcile.v1", gateway_reconcile, as_it_is),
+    ("vpn.gateway.verify.v1", read, as_it_is),
     ("vpn.profile.upsert.v1", profile_upsert, as_it_is),
     ("vpn.profile.connect.v1", profile_connect, seed_profile),
     (

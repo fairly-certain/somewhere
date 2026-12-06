@@ -157,6 +157,8 @@ func parseInterfaceKey(cfg *WireGuardConfig, key, val string) error {
 			}
 			cfg.DNS = append(cfg.DNS, addr)
 		}
+	case "postup", "predown", "preup", "postdown", "saveconfig":
+		return fmt.Errorf("wireguard hook/option %q is not permitted", key)
 	}
 	return nil
 }
@@ -195,6 +197,8 @@ func parsePeerKey(peer *WireGuardPeer, key, val string) error {
 			return fmt.Errorf("invalid PersistentKeepalive %q", val)
 		}
 		peer.PersistentKeepalive = n
+	case "postup", "predown", "preup", "postdown", "saveconfig":
+		return fmt.Errorf("wireguard hook/option %q is not permitted", key)
 	}
 	return nil
 }
@@ -280,16 +284,25 @@ type WireGuardTunnel struct {
 	closed  bool
 }
 
-// StartWireGuard reads profile.ConfigFile and brings up a userspace WireGuard tunnel.
+// StartWireGuard parses inline profile.WGConfig (preferred in root/v2 mode) or reads
+// profile.ConfigFile (user mode only) and brings up a userspace WireGuard tunnel.
 func StartWireGuard(_ context.Context, profile ProfileConfig) (Tunnel, error) {
-	if profile.ConfigFile == "" {
-		return nil, fmt.Errorf("vpn %q: wireguard driver requires config_file", profile.ID)
+	var rawText string
+	if strings.TrimSpace(profile.WGConfig) != "" {
+		if len(profile.WGConfig) > MaxOVPNConfigBytes {
+			return nil, fmt.Errorf("vpn %q: wg_config exceeds %d byte limit", profile.ID, MaxOVPNConfigBytes)
+		}
+		rawText = profile.WGConfig
+	} else if !profile.StrictRootMode && strings.TrimSpace(profile.ConfigFile) != "" {
+		raw, err := os.ReadFile(profile.ConfigFile)
+		if err != nil {
+			return nil, fmt.Errorf("vpn %q: read %s: %w", profile.ID, profile.ConfigFile, err)
+		}
+		rawText = string(raw)
+	} else {
+		return nil, fmt.Errorf("vpn %q: wireguard driver requires wg_config (or config_file in user mode)", profile.ID)
 	}
-	raw, err := os.ReadFile(profile.ConfigFile)
-	if err != nil {
-		return nil, fmt.Errorf("vpn %q: read %s: %w", profile.ID, profile.ConfigFile, err)
-	}
-	cfg, err := ParseWireGuardConfig(string(raw))
+	cfg, err := ParseWireGuardConfig(rawText)
 	if err != nil {
 		return nil, fmt.Errorf("vpn %q: %w", profile.ID, err)
 	}

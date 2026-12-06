@@ -24,13 +24,15 @@ pub mod reason {
             SW_SECRET_CONFIG_FAILED: transient => "Check permissions on ~/.config/somewhere/secrets.toml, then retry the same call with the same key.",
             /// A command executed via `secrets.run.v1` failed to spawn or could not run.
             SW_SECRET_RUN_FAILED: transient => "Check that the requested command exists on the host PATH, then retry the same call with the same key.",
+            /// Storing a secret value requires a direct interactive person session (never a delegated agent run).
+            SW_INTERACTIVE_ONLY: permanent => "Run `sw secrets store` interactively as the local user or paste the credential in Somewhere Desktop.",
         }
     }
 
     pub use table::{
-        HINTS, SW_SECRET_BINDING_NOT_FOUND, SW_SECRET_CONFIG_FAILED, SW_SECRET_DENIED,
-        SW_SECRET_KIND_MISMATCH, SW_SECRET_PROVIDER_LOCKED, SW_SECRET_PROVIDER_UNAVAILABLE,
-        SW_SECRET_RUN_FAILED,
+        HINTS, SW_INTERACTIVE_ONLY, SW_SECRET_BINDING_NOT_FOUND, SW_SECRET_CONFIG_FAILED,
+        SW_SECRET_DENIED, SW_SECRET_KIND_MISMATCH, SW_SECRET_PROVIDER_LOCKED,
+        SW_SECRET_PROVIDER_UNAVAILABLE, SW_SECRET_RUN_FAILED,
     };
 
     /// Context isolation refusal reason shared with `families/access` and `daemon/swd/src/hints.rs`.
@@ -48,6 +50,7 @@ pub mod reason {
             permanent(SW_SECRET_DENIED),
             transient(SW_SECRET_CONFIG_FAILED),
             transient(SW_SECRET_RUN_FAILED),
+            permanent(SW_INTERACTIVE_ONLY),
             permanent(SW_CONTEXT_BOUNDARY_VIOLATION),
         ]
     };
@@ -89,6 +92,10 @@ pub(crate) enum SecretsFailure {
     Config(String),
     #[error("cannot execute command with secret bindings: {0}")]
     Run(String),
+    #[error(
+        "secrets.store.v1 requires a direct interactive person session (delegated runs are not permitted)"
+    )]
+    InteractiveOnly,
 }
 
 impl From<SecretsFailure> for EffectError {
@@ -116,6 +123,7 @@ impl From<SecretsFailure> for EffectError {
             }
             SecretsFailure::Config(_) => (reason::SW_SECRET_CONFIG_FAILED, true),
             SecretsFailure::Run(_) => (reason::SW_SECRET_RUN_FAILED, true),
+            SecretsFailure::InteractiveOnly => (reason::SW_INTERACTIVE_ONLY, false),
         };
         EffectError {
             code: Code::Failed,

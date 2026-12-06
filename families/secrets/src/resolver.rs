@@ -240,6 +240,52 @@ impl SecretsRegistry {
         provider.list_items(query).await
     }
 
+    /// Opens one configured provider by ID in `context` (falling back to host providers).
+    pub fn open_provider_by_id(
+        &self,
+        context: Option<&str>,
+        provider_id: &str,
+    ) -> Option<Arc<dyn SecretProvider>> {
+        let cfg = {
+            let guard = self.state.read().unwrap_or_else(|p| p.into_inner());
+            if let Some(ctx) = context.filter(|c| !c.is_empty() && *c != "default") {
+                guard
+                    .contexts
+                    .get(ctx)
+                    .and_then(|(c, _)| c.providers.get(provider_id))
+                    .or_else(|| guard.host.providers.get(provider_id))
+                    .cloned()
+            } else {
+                guard.host.providers.get(provider_id).cloned()
+            }
+        }?;
+        Some(open_provider(
+            provider_id.to_owned(),
+            cfg,
+            self.home.clone(),
+            self.runner.clone(),
+            self.clock.clone(),
+        ))
+    }
+
+    /// Returns all configured providers visible to `context` as `(id, SecretProviderConfig)`.
+    #[must_use]
+    pub fn configured_providers(
+        &self,
+        context: Option<&str>,
+    ) -> Vec<(String, SecretProviderConfig)> {
+        let guard = self.state.read().unwrap_or_else(|p| p.into_inner());
+        let mut merged = guard.host.providers.clone();
+        if let Some(ctx) = context.filter(|c| !c.is_empty() && *c != "default")
+            && let Some((cfg, _)) = guard.contexts.get(ctx)
+        {
+            for (k, v) in &cfg.providers {
+                merged.insert(k.clone(), v.clone());
+            }
+        }
+        merged.into_iter().collect()
+    }
+
     /// Inserts or updates a binding in memory after durable config write succeeds.
     pub fn apply_upsert(&self, context: Option<&str>, name: String, binding: SecretBindingConfig) {
         let mut guard = self.state.write().unwrap_or_else(|p| p.into_inner());

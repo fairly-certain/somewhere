@@ -50,6 +50,7 @@ impl SecretProvider for EnvFileProvider {
     fn capabilities(&self) -> ProviderCaps {
         ProviderCaps {
             read: true,
+            write: true,
             supports_otp: false,
             biometric: false,
             list_items: true,
@@ -204,6 +205,82 @@ impl SecretProvider for EnvFileProvider {
                     fields: Vec::new(),
                 })
                 .collect())
+        })
+    }
+
+    fn store<'a>(
+        &'a self,
+        item: &'a str,
+        _account: Option<&'a str>,
+        secret: &'a str,
+    ) -> EffectFuture<'a, Result<(), SecretError>> {
+        Box::pin(async move {
+            let key = item.trim();
+            if key.is_empty()
+                || !key
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.')
+            {
+                return Err(SecretError::ProviderUnavailable {
+                    provider: self.id.clone(),
+                    message: format!("invalid env-file key {key:?}"),
+                });
+            }
+            if let Some(parent) = self.path.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| SecretError::ProviderUnavailable {
+                    provider: self.id.clone(),
+                    message: format!("create {}: {e}", parent.display()),
+                })?;
+            }
+            let existing = std::fs::read_to_string(&self.path).unwrap_or_default();
+            let escaped = secret.replace('\\', "\\\\").replace('"', "\\\"");
+            let new_line = format!("{key}=\"{escaped}\"");
+            let mut out_lines = Vec::new();
+            let mut replaced = false;
+            for line in existing.lines() {
+                let trimmed = line.trim();
+                let rest = trimmed
+                    .strip_prefix("export")
+                    .filter(|r| r.starts_with(char::is_whitespace))
+                    .map(str::trim_start)
+                    .unwrap_or(trimmed);
+                if let Some((k, _)) = rest.split_once('=')
+                    && k.trim() == key
+                {
+                    if !replaced {
+                        out_lines.push(new_line.clone());
+                        replaced = true;
+                    }
+                    continue;
+                }
+                out_lines.push(line.to_owned());
+            }
+            if !replaced {
+                out_lines.push(new_line);
+            }
+            let body = format!("{}\n", out_lines.join("\n"));
+            if let Some(parent) = self.path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    let _ =
+                        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+                }
+            }
+            sw_store::durable::replace(&self.path, body.as_bytes()).map_err(|e| {
+                SecretError::ProviderUnavailable {
+                    provider: self.id.clone(),
+                    message: format!("write {}: {e}", self.path.display()),
+                }
+            })?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let _ =
+                    std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(0o600));
+            }
+            Ok(())
         })
     }
 }

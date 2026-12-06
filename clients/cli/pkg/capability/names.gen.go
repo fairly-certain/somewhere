@@ -293,6 +293,8 @@ const (
 	SecretsProvidersObserveV1 = "secrets.providers.observe.v1"
 	// SecretsRunV1 is secrets.run.v1: Run a host command with named secret bindings injected into env and scrubbed from output.
 	SecretsRunV1 = "secrets.run.v1"
+	// SecretsStoreV1 is secrets.store.v1: Interactively ask the person for a secret value once, store it in a configured secret provider, and bind it by name.
+	SecretsStoreV1 = "secrets.store.v1"
 	// SecretsSyncV1 is secrets.sync.v1: Extract exported secret assignments from zsh startup files into secrets.env (0600).
 	SecretsSyncV1 = "secrets.sync.v1"
 	// SecretsTestV1 is secrets.test.v1: Verify that a named secret binding resolves inside swd without returning its value.
@@ -347,6 +349,8 @@ const (
 	VpnGatewayUpV1 = "vpn.gateway.up.v1"
 	// VpnGatewayUpgradeV1 is vpn.gateway.upgrade.v1: Replace the cloud gateway's daemon with a newer build, keeping the work VPN up.
 	VpnGatewayUpgradeV1 = "vpn.gateway.upgrade.v1"
+	// VpnGatewayVerifyV1 is vpn.gateway.verify.v1: Verify Tailscale OAuth scopes, ACL tag readiness, synthetic route approval, and local VPN helper v2 posture.
+	VpnGatewayVerifyV1 = "vpn.gateway.verify.v1"
 	// VpnInstallV1 is vpn.install.v1: Install the private cloud work VPN gateway through temporary authenticated IAP SSH.
 	VpnInstallV1 = "vpn.install.v1"
 	// VpnObserveV1 is vpn.observe.v1: Read where the work VPN gateway runs, its state and health into the vpn View.
@@ -580,6 +584,7 @@ var All = []string{
 	SecretsProviderUpsertV1,
 	SecretsProvidersObserveV1,
 	SecretsRunV1,
+	SecretsStoreV1,
 	SecretsSyncV1,
 	SecretsTestV1,
 	SecretsUnbindV1,
@@ -607,6 +612,7 @@ var All = []string{
 	VpnGatewayStatusV1,
 	VpnGatewayUpV1,
 	VpnGatewayUpgradeV1,
+	VpnGatewayVerifyV1,
 	VpnInstallV1,
 	VpnObserveV1,
 	VpnOffV1,

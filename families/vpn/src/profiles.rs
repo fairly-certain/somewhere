@@ -89,6 +89,8 @@ pub struct LiveProfileStatus {
     #[serde(default)]
     pub routes: Vec<String>,
     #[serde(default)]
+    pub pushed_dns: Vec<String>,
+    #[serde(default)]
     pub socks_addr: String,
     #[serde(default)]
     pub http_addr: String,
@@ -104,6 +106,25 @@ pub struct LiveProfileStatus {
     pub problem: String,
 }
 
+/// Protocol and security posture returned by `sw-vpnd multi`'s `GET /v1/version`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HelperVersion {
+    #[serde(default)]
+    pub protocol: u32,
+    #[serde(default)]
+    pub root_mode: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binary_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub openvpn_binary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub openvpn_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
+}
+
 /// Client for the simultaneous multi-VPN daemon (`sw-vpnd multi`) over its Unix socket.
 #[derive(Debug, Clone)]
 pub struct MultiGateway {
@@ -114,6 +135,51 @@ pub struct MultiGateway {
 impl MultiGateway {
     const TIMEOUT: SignedDuration = SignedDuration::from_secs(10);
     const LIMIT: usize = 1 << 20;
+
+    /// Returns a clone targeting a different Unix control socket path.
+    #[must_use]
+    pub fn with_socket(&self, socket: PathBuf) -> Self {
+        Self {
+            socket,
+            http: self.http.clone(),
+        }
+    }
+
+    /// Queries `GET /v1/version` to detect protocol v1 (404) vs v2 helpers.
+    pub async fn version(&self) -> Result<HelperVersion, String> {
+        let resp = self
+            .http
+            .request(HttpRequest {
+                socket: self.socket.clone(),
+                method: "GET".into(),
+                path: "/v1/version".into(),
+                headers: Vec::new(),
+                body: None,
+                timeout: SignedDuration::from_secs(3),
+                limit: 64 << 10,
+                transfer: Transfer::InMemory,
+            })
+            .await
+            .map_err(|e| format!("multi-vpn socket unreachable: {e}"))?;
+        if resp.status == 404 {
+            return Ok(HelperVersion {
+                protocol: 1,
+                ..HelperVersion::default()
+            });
+        }
+        if resp.status != 200 {
+            return Err(format!(
+                "multi-vpn GET /v1/version returned {}",
+                resp.status
+            ));
+        }
+        let mut parsed: HelperVersion = serde_json::from_slice(&resp.body)
+            .map_err(|e| format!("multi-vpn /v1/version invalid JSON: {e}"))?;
+        if parsed.protocol == 0 {
+            parsed.protocol = 1;
+        }
+        Ok(parsed)
+    }
 
     /// Lists live statuses of all profiles managed by `sw-vpnd multi`.
     pub async fn list(&self) -> Result<BTreeMap<String, LiveProfileStatus>, String> {
@@ -157,9 +223,28 @@ impl MultiGateway {
     /// Starts `vpn`, optionally passing a transient in-memory password resolved from a
     /// `password_binding` (never written to disk or echoed in responses).
     pub async fn control_up(&self, vpn: &str, password: Option<&str>) -> Result<Value, String> {
+        self.control_up_with_credentials(vpn, None, password, None)
+            .await
+    }
+
+    /// Starts `vpn` with optional ephemeral username, password, and private-key passphrase
+    /// (content-only v2 root helper never reads user `auth.json` files).
+    pub async fn control_up_with_credentials(
+        &self,
+        vpn: &str,
+        username: Option<&str>,
+        password: Option<&str>,
+        passphrase: Option<&str>,
+    ) -> Result<Value, String> {
         let mut payload = json!({"action": "up", "vpn": vpn});
+        if let Some(user) = username.filter(|s| !s.is_empty()) {
+            payload["username"] = json!(user);
+        }
         if let Some(pass) = password.filter(|s| !s.is_empty()) {
             payload["password"] = json!(pass);
+        }
+        if let Some(phrase) = passphrase.filter(|s| !s.is_empty()) {
+            payload["passphrase"] = json!(phrase);
         }
         self.post_control(payload, "up").await
     }

@@ -4,7 +4,6 @@
 //! Works identically across Linux (`local-linux`), macOS (`local-macos`), remote gateways
 //! (`remote`), or disabled (`off`). Never echoes OAuth credentials or tokens.
 
-use std::collections::BTreeMap;
 use std::net::IpAddr;
 use std::sync::Arc;
 
@@ -17,11 +16,19 @@ use sw_verb::schema::{array, object, open};
 use sw_verb::schemars::JsonSchema;
 use sw_verb::{Described, IdempotentWrite, Plain, Ran, Verb, complete, declare};
 
-use crate::failure::VpnFailure;
+use crate::failure::{VpnFailure, reason};
 pub use crate::gateway_audit::{audit_split_dns, parse_tailscale_dns_status};
+use crate::gateway_ledger::{
+    DEFAULT_LOCAL_SYNTHETIC_PREFIX, LOCAL_GATEWAY_TAG, SplitDnsLedger, SplitDnsPatchPlan,
+    normalize_domain, plan_owned_split_dns_patch, validate_split_dns_suffix,
+};
+use crate::gateway_reconcile_support::{
+    build_gateway_row, build_reconcile_summary, extract_magic_dns_suffix,
+    load_profile_domain_context, resolve_oauth_binding,
+};
 pub use crate::gateway_types::{
-    GatewayBridgeStatus, GatewayHostSnapshot, GatewayPlacement, OAuthTestStatus, SplitDnsAudit,
-    SplitDnsFinding, VpnGatewayController,
+    BridgeSyncOptions, GatewayBridgeStatus, GatewayHostSnapshot, GatewayPlacement, OAuthTestStatus,
+    SplitDnsAudit, SplitDnsFinding, VpnGatewayController,
 };
 use crate::profile_store::validate_binding_name;
 use crate::{ADAPTER, Family, RegisterError, VPN_VIEW, name, workflow};
@@ -54,6 +61,13 @@ pub(crate) struct ReconcileGatewayArguments {
     /// Verify the Tailscale OAuth secret binding and read Split DNS without mutating anything.
     #[serde(default)]
     pub(crate) test_oauth: bool,
+    /// Explicitly adopt a Split DNS domain currently pointing at another nameserver.
+    #[serde(default)]
+    pub(crate) take_over: bool,
+    /// Re-authenticate the local gateway node using a fresh `tag:sw-vpn-gw` auth key
+    /// (useful for converting an older user-owned gateway node to a tagged non-expiring node).
+    #[serde(default)]
+    pub(crate) reauthenticate_tagged: bool,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -105,6 +119,8 @@ impl Verb for ReconcileGateway {
             ("oauth_binding", "Named secret binding with Tailscale OAuth client credentials."),
             ("dry_run", "When true, audit Split DNS drift without making changes."),
             ("test_oauth", "When true, verify the OAuth binding against Tailscale Split DNS (read-only)."),
+            ("take_over", "When true, explicitly adopt a Split DNS domain currently pointing at another nameserver."),
+            ("reauthenticate_tagged", "When true, re-authenticate the local gateway node with a fresh tag:sw-vpn-gw auth key."),
         ])
     }
 
@@ -153,23 +169,60 @@ impl Verb for ReconcileGateway {
         let desired_placement = args.placement.unwrap_or(snap.placement);
         let mut bridge = snap.bridge.clone();
         let binding_name = oauth_binding.as_deref().unwrap_or("tailscale-dns-oauth");
+        let magic_suffix = extract_magic_dns_suffix(&snap.tailscale_status_json);
+
+        let (profile_domains, vpn_remote_hosts) = load_profile_domain_context(&self.family).await;
+        let mut validated_domains = Vec::with_capacity(args.domains.len());
+        for raw in &args.domains {
+            let clean = validate_split_dns_suffix(raw, magic_suffix.as_deref(), &vpn_remote_hosts)
+                .map_err(|message| VpnFailure::Coded {
+                    reason: reason::SW_VPN_INVALID_DOMAIN,
+                    message,
+                })?;
+            validated_domains.push(clean);
+        }
+        validated_domains.sort();
+        validated_domains.dedup();
+
+        let mut ledger = SplitDnsLedger {
+            owned_domains: snap.owned_domains.clone(),
+            seeded: snap.ledger_seeded,
+            ..SplitDnsLedger::default()
+        };
+        let was_seeded = ledger.seeded;
+        ledger.seed_if_needed(
+            &profile_domains,
+            &split_dns,
+            bridge
+                .tailnet_ip
+                .as_deref()
+                .or(snap.active_gateway_ip.as_deref()),
+        );
+        if !was_seeded && ledger.seeded && !args.dry_run {
+            let _ = controller
+                .persist_owned_domains(ledger.owned_domains.clone(), true)
+                .await;
+        }
 
         if args.test_oauth {
             let effective_ip = target_ip
                 .clone()
-                .or_else(|| snap.active_gateway_ip.clone())
-                .or_else(|| bridge.tailnet_ip.clone());
+                .or_else(|| bridge.tailnet_ip.clone())
+                .or_else(|| snap.active_gateway_ip.clone());
             let audit = audit_split_dns(
                 &snap.tailscale_status_json,
                 &split_dns,
-                &args.domains,
+                &validated_domains,
                 effective_ip.as_deref(),
                 snap.advertised_prefix.as_deref(),
                 snap.has_full_tunnel_shadow,
             );
-            let oauth_test = match self
-                .resolve_oauth_binding(call.context.as_str(), binding_name)
-                .await
+            let oauth_test = match resolve_oauth_binding(
+                &self.family,
+                call.context.as_str(),
+                binding_name,
+            )
+            .await
             {
                 Ok((cid, csec)) => match controller.test_oauth(cid, csec).await {
                     Ok(count) => OAuthTestStatus {
@@ -218,32 +271,105 @@ impl Verb for ReconcileGateway {
             ));
         }
 
+        let clear_mode = args.clear || desired_placement == GatewayPlacement::Off;
+        let is_local_placement = matches!(
+            desired_placement,
+            GatewayPlacement::LocalLinux | GatewayPlacement::LocalMacos
+        );
+
         let mut bridge_sync_note: Option<String> = None;
-        if !args.dry_run && (args.placement.is_some() || args.clear) {
-            let bridge_domains: Vec<String> = if !args.domains.is_empty() {
-                args.domains.clone()
+        let cached_oauth = if !args.dry_run && !clear_mode {
+            resolve_oauth_binding(&self.family, call.context.as_str(), binding_name)
+                .await
+                .ok()
+        } else {
+            None
+        };
+        // When turning ON, start/sync the local bridge BEFORE patching Split DNS so we
+        // have a live tailnet_ip. Mint a single-use pre-authorized `tag:sw-vpn-gw` auth
+        // key when joining fresh or converting a legacy user-owned node.
+        if !args.dry_run && !clear_mode && (args.placement.is_some() || args.reauthenticate_tagged)
+        {
+            let bridge_domains: Vec<String> = if !validated_domains.is_empty() {
+                validated_domains.clone()
             } else {
-                split_dns
-                    .keys()
-                    .filter(|d| *d != "ts.net" && !d.ends_with(".ts.net"))
-                    .cloned()
+                profile_domains
+                    .iter()
+                    .filter_map(|d| {
+                        validate_split_dns_suffix(d, magic_suffix.as_deref(), &vpn_remote_hosts)
+                            .ok()
+                    })
                     .collect()
             };
+            let minted_key = if is_local_placement
+                && (bridge.tailnet_ip.is_none() || args.reauthenticate_tagged)
+            {
+                if let Some((ref cid, ref csec)) = cached_oauth {
+                    match controller
+                        .mint_tagged_auth_key(
+                            cid.clone(),
+                            csec.clone(),
+                            LOCAL_GATEWAY_TAG.to_owned(),
+                        )
+                        .await
+                    {
+                        Ok(key) => Some(key),
+                        Err(err) if args.reauthenticate_tagged => {
+                            return Err(VpnFailure::Local(format!(
+                                "Refusing to re-authenticate local gateway node because minting a {LOCAL_GATEWAY_TAG} auth key failed: {err}"
+                            )));
+                        }
+                        Err(_) => None,
+                    }
+                } else if args.reauthenticate_tagged {
+                    return Err(VpnFailure::Local(format!(
+                        "Re-authenticating as {LOCAL_GATEWAY_TAG} requires Tailscale OAuth secret binding '{binding_name}' with `auth_keys` scope."
+                    )));
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let sync_opts = BridgeSyncOptions {
+                domains: bridge_domains,
+                reauth: args.reauthenticate_tagged && minted_key.is_some(),
+                auth_key: minted_key,
+                synthetic_prefix: snap.advertised_prefix.clone(),
+                hostname: None,
+            };
             match controller
-                .sync_bridge(desired_placement, bridge_domains)
+                .sync_bridge_with_options(desired_placement, sync_opts)
                 .await
             {
                 Ok(st) => bridge = st,
                 Err(err) => {
-                    if desired_placement != GatewayPlacement::Off {
-                        bridge_sync_note = Some(format!("Local gateway bridge note: {err}"));
-                    }
+                    bridge_sync_note = Some(format!("Local gateway bridge note: {err}"));
                 }
             }
         }
+        // Best-effort automatic subnet route approval when OAuth client has `devices:routes` write.
+        if !args.dry_run
+            && !clear_mode
+            && is_local_placement
+            && let Some(ref ip) = bridge.tailnet_ip
+            && let Some((ref cid, ref csec)) = cached_oauth
+        {
+            let pref = snap
+                .advertised_prefix
+                .clone()
+                .unwrap_or_else(|| DEFAULT_LOCAL_SYNTHETIC_PREFIX.to_owned());
+            let _ = controller
+                .try_approve_device_route(cid.clone(), csec.clone(), ip.clone(), pref)
+                .await;
+        }
 
-        let effective_ip = if desired_placement == GatewayPlacement::Off || args.clear {
+        // Never fall back to a stale `snap.active_gateway_ip` for local placements when the
+        // bridge does not have a live Tailscale IP (prevents pointing the tailnet at a dead IP).
+        let effective_ip = if clear_mode {
             None
+        } else if is_local_placement {
+            target_ip.clone().or_else(|| bridge.tailnet_ip.clone())
         } else {
             target_ip
                 .clone()
@@ -251,44 +377,102 @@ impl Verb for ReconcileGateway {
                 .or_else(|| snap.active_gateway_ip.clone())
         };
 
+        if !args.dry_run
+            && !clear_mode
+            && is_local_placement
+            && effective_ip.is_none()
+            && bridge.auth_url.is_none()
+            && (!validated_domains.is_empty() || args.placement.is_some())
+        {
+            let detail = bridge_sync_note
+                .or_else(|| bridge.last_error.clone())
+                .unwrap_or_else(|| {
+                    "Local Split-Tunnel Gateway bridge has no Tailscale IP yet".into()
+                });
+            return Err(VpnFailure::Coded {
+                reason: reason::SW_VPN_BRIDGE_NOT_READY,
+                message: detail,
+            });
+        }
+
         let mut audit = audit_split_dns(
             &snap.tailscale_status_json,
             &split_dns,
-            &args.domains,
+            &validated_domains,
             effective_ip.as_deref(),
             snap.advertised_prefix.as_deref(),
             snap.has_full_tunnel_shadow,
         );
 
-        let mut updated_domains = Vec::new();
-        let mut cleared_domains = Vec::new();
-        let mut patch: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        let clear_mode = args.clear || desired_placement == GatewayPlacement::Off;
-        let patch_domains: Vec<String> = if !args.domains.is_empty() {
-            args.domains.clone()
+        let patch_domains: Vec<String> = if !validated_domains.is_empty() {
+            validated_domains.clone()
         } else if clear_mode {
-            audit.stale_domains.clone()
+            // Only clear domains we own (or stale domains that are in our ownership ledger).
+            if !ledger.owned_domains.is_empty() {
+                ledger.owned_domains.iter().cloned().collect()
+            } else {
+                audit
+                    .stale_domains
+                    .iter()
+                    .filter(|d| {
+                        let norm = normalize_domain(d);
+                        profile_domains.iter().any(|p| normalize_domain(p) == norm)
+                    })
+                    .cloned()
+                    .collect()
+            }
         } else {
             Vec::new()
         };
 
-        for raw in patch_domains {
-            let domain = raw.trim().trim_matches('.').to_ascii_lowercase();
-            if domain.is_empty() {
-                continue;
+        let mut skipped_unowned_findings: Vec<SplitDnsFinding> = Vec::new();
+        let initial_plan = if !clear_mode && effective_ip.is_none() {
+            SplitDnsPatchPlan::default()
+        } else if clear_mode && !args.take_over {
+            // In clear/off mode, never abort before stopping the bridge & persisting Off because
+            // of an unowned Split DNS entry; skip foreign entries and surface them as findings.
+            let mut owned_patch_domains = Vec::new();
+            for d in &patch_domains {
+                let norm = normalize_domain(d);
+                if ledger.owned_domains.contains(&norm) {
+                    owned_patch_domains.push(norm);
+                } else if let Some(sv) = split_dns.get(&norm).filter(|v| !v.is_empty()) {
+                    skipped_unowned_findings.push(SplitDnsFinding {
+                        reason: "SW_VPN_SPLIT_DNS_UNOWNED_SKIPPED".into(),
+                        domain: Some(norm.clone()),
+                        target: Some(sv.join(", ")),
+                        message: format!(
+                            "Skipped clearing Split DNS for '{norm}' (points to [{}]) because it is not owned by Somewhere; re-run with take_over=true to remove it.",
+                            sv.join(", ")
+                        ),
+                    });
+                }
             }
-            if clear_mode {
-                patch.insert(domain.clone(), Vec::new());
-                cleared_domains.push(domain);
-            } else if let Some(ip) = effective_ip.as_deref() {
-                patch.insert(domain.clone(), vec![ip.to_owned()]);
-                updated_domains.push(domain);
-            }
-        }
-        updated_domains.sort();
-        updated_domains.dedup();
-        cleared_domains.sort();
-        cleared_domains.dedup();
+            plan_owned_split_dns_patch(
+                &owned_patch_domains,
+                &split_dns,
+                &ledger.owned_domains,
+                None,
+                false,
+            )
+            .unwrap_or_default()
+        } else {
+            plan_owned_split_dns_patch(
+                &patch_domains,
+                &split_dns,
+                &ledger.owned_domains,
+                effective_ip.as_deref(),
+                args.take_over,
+            )
+            .map_err(|message| VpnFailure::Coded {
+                reason: reason::SW_VPN_SPLIT_DNS_CONFLICT,
+                message,
+            })?
+        };
+        audit.findings.extend(skipped_unowned_findings.clone());
+        let patch = initial_plan.patch;
+        let mut updated_domains = initial_plan.updated;
+        let mut cleared_domains = initial_plan.cleared;
 
         let mut skipped_cleanup_note: Option<String> = None;
 
@@ -297,33 +481,92 @@ impl Verb for ReconcileGateway {
             let creds = if patch.is_empty() {
                 None
             } else {
-                match self
-                    .resolve_oauth_binding(call.context.as_str(), binding_name)
-                    .await
+                match resolve_oauth_binding(&self.family, call.context.as_str(), binding_name).await
                 {
                     Ok(c) => Some(c),
                     Err(_) if desired_placement == GatewayPlacement::Off && !args.clear => {
                         let remaining = cleared_domains.len();
                         cleared_domains.clear();
                         skipped_cleanup_note = Some(format!(
-                            "Split-tunnel gateway turned off. {remaining} stale Tailscale Split DNS entry(s) still exist; bind '{binding_name}' in Secrets to clear them automatically."
+                            "Split-tunnel gateway turned off. {remaining} owned Tailscale Split DNS entry(s) still exist; bind '{binding_name}' in Secrets to clear them automatically."
                         ));
                         None
                     }
                     Err(err) => return Err(err),
                 }
             };
+
+            if let Some((client_id, client_secret)) = creds {
+                // Re-check ownership against authoritative Tailscale API Split DNS when available.
+                let api_dns = controller
+                    .read_split_dns_api(client_id.clone(), client_secret.clone())
+                    .await
+                    .ok()
+                    .filter(|m| !m.is_empty())
+                    .unwrap_or_else(|| split_dns.clone());
+                let verified_domains: Vec<String> = if clear_mode && !args.take_over {
+                    patch_domains
+                        .iter()
+                        .map(|d| normalize_domain(d))
+                        .filter(|d| ledger.owned_domains.contains(d))
+                        .collect()
+                } else {
+                    patch_domains.clone()
+                };
+                let verified = plan_owned_split_dns_patch(
+                    &verified_domains,
+                    &api_dns,
+                    &ledger.owned_domains,
+                    effective_ip.as_deref(),
+                    args.take_over,
+                )
+                .map_err(|message| VpnFailure::Coded {
+                    reason: reason::SW_VPN_SPLIT_DNS_CONFLICT,
+                    message,
+                })?;
+                updated_domains = verified.updated;
+                cleared_domains = verified.cleared;
+                if !verified.patch.is_empty() {
+                    controller
+                        .patch_split_dns(client_id, client_secret, verified.patch)
+                        .await
+                        .map_err(VpnFailure::Local)?;
+                    if clear_mode && !cleared_domains.is_empty() {
+                        controller
+                            .wait_split_dns_withdrawn(cleared_domains.clone())
+                            .await;
+                    }
+                    for d in &updated_domains {
+                        ledger.owned_domains.insert(d.clone());
+                    }
+                    for d in &cleared_domains {
+                        ledger.owned_domains.remove(d);
+                    }
+                    controller
+                        .persist_owned_domains(ledger.owned_domains.clone(), true)
+                        .await
+                        .map_err(VpnFailure::Local)?;
+                }
+            }
+
+            // P0b: stop local bridge AFTER Split DNS withdrawal completes.
+            if clear_mode
+                && (args.placement.is_some() || args.clear)
+                && let Ok(st) = controller
+                    .sync_bridge(GatewayPlacement::Off, Vec::new())
+                    .await
+            {
+                bridge = st;
+            }
+
             if persist {
                 controller
                     .persist_placement(desired_placement, effective_ip.clone())
                     .await
                     .map_err(VpnFailure::Local)?;
             }
-            if let Some((client_id, client_secret)) = creds {
-                controller
-                    .patch_split_dns(client_id, client_secret, patch)
-                    .await
-                    .map_err(VpnFailure::Local)?;
+
+            if !updated_domains.is_empty() || !cleared_domains.is_empty() {
                 let after = controller
                     .read_snapshot()
                     .await
@@ -333,7 +576,7 @@ impl Verb for ReconcileGateway {
                 audit = audit_split_dns(
                     &after.tailscale_status_json,
                     &after_dns,
-                    &args.domains,
+                    &validated_domains,
                     effective_ip.as_deref(),
                     after.advertised_prefix.as_deref(),
                     after.has_full_tunnel_shadow,
@@ -342,35 +585,14 @@ impl Verb for ReconcileGateway {
         }
 
         let row = build_gateway_row(desired_placement, &audit, &bridge, None);
-        let summary = if let Some(note) = skipped_cleanup_note {
-            note
-        } else if let Some(auth_url) = bridge.auth_url.as_deref() {
-            format!(
-                "Split-tunnel gateway started — sign in to Tailscale ({auth_url}) to finish joining your tailnet, then click Reconcile."
-            )
-        } else if let Some(note) = bridge_sync_note {
-            note
-        } else if args.dry_run && audit.healthy {
-            format!(
-                "Split-Tunnel Gateway ({}) is healthy.",
-                desired_placement.as_str()
-            )
-        } else if args.dry_run {
-            format!(
-                "Split-Tunnel Gateway ({}) audit found {} issue(s).",
-                desired_placement.as_str(),
-                audit.findings.len()
-            )
-        } else if desired_placement == GatewayPlacement::Off && cleared_domains.is_empty() {
-            "Split-tunnel gateway turned off.".into()
-        } else {
-            format!(
-                "Reconciled Split-Tunnel Gateway placement={} (updated={}, cleared={}).",
-                desired_placement.as_str(),
-                updated_domains.len(),
-                cleared_domains.len()
-            )
-        };
+        let summary = build_reconcile_summary(
+            desired_placement,
+            args.dry_run,
+            &audit,
+            &bridge,
+            (updated_domains.len(), cleared_domains.len()),
+            (skipped_cleanup_note, bridge_sync_note),
+        );
         let native = json!({
             "placement": desired_placement.as_str(),
             "dry_run": args.dry_run,
@@ -394,73 +616,6 @@ impl Verb for ReconcileGateway {
             native,
             summary,
         ))
-    }
-}
-
-fn build_gateway_row(
-    placement: GatewayPlacement,
-    audit: &SplitDnsAudit,
-    bridge: &GatewayBridgeStatus,
-    oauth_test: Option<&OAuthTestStatus>,
-) -> Value {
-    json!({
-        "kind": "gateway_split_dns",
-        "gateway_split_dns": {
-            "placement": placement.as_str(),
-            "healthy": audit.healthy,
-            "active_gateway_ip": audit.active_gateway_ip,
-            "active_gateway_online": audit.active_gateway_online,
-            "stale_domains": audit.stale_domains,
-            "findings": audit.findings,
-            "bridge_running": bridge.running,
-            "bridge_tailnet_ip": bridge.tailnet_ip,
-            "bridge_auth_url": bridge.auth_url,
-            "bridge_hostname": bridge.hostname,
-            "bridge_error": bridge.last_error,
-            "oauth_test": oauth_test,
-        }
-    })
-}
-
-impl ReconcileGateway {
-    async fn resolve_oauth_binding(
-        &self,
-        context: &str,
-        binding: &str,
-    ) -> Result<(String, String), VpnFailure> {
-        let secrets = self.family.reach.secrets.as_ref().ok_or_else(|| {
-            VpnFailure::Local(format!(
-                "Updating Tailscale Split DNS requires secret binding '{binding}', but no secret reader is configured."
-            ))
-        })?;
-        let resolved = secrets
-            .resolve_binding(context, binding, None)
-            .await
-            .map_err(|err| {
-                VpnFailure::Local(format!(
-                    "Tailscale OAuth secret binding '{binding}' could not be resolved: {err}"
-                ))
-            })?;
-        let raw = resolved.bytes.as_str().map(str::trim).map_err(|_| {
-            VpnFailure::Local(format!("Secret binding '{binding}' is not valid UTF-8."))
-        })?;
-        if let Some(user) = resolved
-            .username
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            return Ok((user.to_owned(), raw.to_owned()));
-        }
-        if let Some((id, secret)) = raw
-            .split_once(':')
-            .filter(|(i, s)| !i.trim().is_empty() && !s.trim().is_empty())
-        {
-            return Ok((id.trim().to_owned(), secret.trim().to_owned()));
-        }
-        Err(VpnFailure::Local(format!(
-            "Secret binding '{binding}' must hold username+password or 'client_id:client_secret'."
-        )))
     }
 }
 

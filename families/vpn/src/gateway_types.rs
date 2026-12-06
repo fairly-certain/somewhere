@@ -1,7 +1,7 @@
 //! Wire and controller types for the optional Tailscale Split-Tunnel Gateway
 //! (`vpn.gateway.reconcile.v1`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
@@ -69,10 +69,13 @@ pub struct GatewayBridgeStatus {
     pub running: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tailnet_ip: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Never serialized into SQLite operations, Views, or MCP output (P0a).
+    #[serde(default, skip_serializing)]
     pub auth_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hostname: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub synthetic_prefix: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
 }
@@ -87,6 +90,50 @@ pub struct OAuthTestStatus {
     pub split_dns_domains: Option<usize>,
 }
 
+/// Result of one capability probe returned by `vpn.gateway.verify.v1`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[schemars(crate = "sw_verb::schemars")]
+pub struct GatewayCapabilityCheck {
+    pub capability: String,
+    /// `ok`, `warn`, `fail`, or `skipped`.
+    pub state: String,
+    pub detail: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fix: Option<String>,
+}
+
+/// Overall verification report returned by `vpn.gateway.verify.v1`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[schemars(crate = "sw_verb::schemars")]
+pub struct GatewayVerifyReport {
+    pub ok: bool,
+    pub helper_protocol: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub helper_warning: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gateway_ip: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub advertised_prefix: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<GatewayCapabilityCheck>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_action: Option<String>,
+}
+
+/// Optional options when starting or re-authenticating the local `tsgateway` bridge.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BridgeSyncOptions {
+    pub domains: Vec<String>,
+    /// Ephemeral single-use pre-authorized `tag:sw-vpn-gw` auth key (never persisted).
+    pub auth_key: Option<String>,
+    /// When true, reset tsnet node state before starting so a user-owned node converts to `tag:sw-vpn-gw`.
+    pub reauth: bool,
+    /// Optional synthetic IPv4 prefix (defaults to `198.18.0.0/20`).
+    pub synthetic_prefix: Option<String>,
+    /// Optional hostname (defaults to `sw-vpn-gw` or `sw-vpn-gw-<host>`).
+    pub hostname: Option<String>,
+}
+
 /// Snapshot of host-level Tailscale and gateway state read by the composition root.
 #[derive(Debug, Clone, Default)]
 pub struct GatewayHostSnapshot {
@@ -97,6 +144,8 @@ pub struct GatewayHostSnapshot {
     pub dns_status_text: String,
     pub has_full_tunnel_shadow: bool,
     pub bridge: GatewayBridgeStatus,
+    pub owned_domains: BTreeSet<String>,
+    pub ledger_seeded: bool,
 }
 
 /// Composition-root adapter for reading local Tailscale state, persisting gateway
@@ -110,6 +159,30 @@ pub trait VpnGatewayController: Send + Sync + fmt::Debug {
         placement: GatewayPlacement,
         target_ip: Option<String>,
     ) -> EffectFuture<'_, Result<(), String>>;
+
+    /// Persists the updated Split-DNS ownership ledger in `gateway.json`.
+    fn persist_owned_domains(
+        &self,
+        _owned: BTreeSet<String>,
+        _seeded: bool,
+    ) -> EffectFuture<'_, Result<(), String>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// Reads the authoritative Split-DNS map from the Tailscale v2 API.
+    fn read_split_dns_api(
+        &self,
+        _oauth_client_id: String,
+        _oauth_client_secret: String,
+    ) -> EffectFuture<'_, Result<BTreeMap<String, Vec<String>>, String>> {
+        Box::pin(async { Ok(BTreeMap::new()) })
+    }
+
+    /// Briefly polls local `tailscale dns status` after a Split-DNS withdrawal so
+    /// the bridge isn't shut down before the tailnet drops the old nameserver routes.
+    fn wait_split_dns_withdrawn(&self, _domains: Vec<String>) -> EffectFuture<'_, ()> {
+        Box::pin(async {})
+    }
 
     fn patch_split_dns(
         &self,
@@ -125,6 +198,48 @@ pub trait VpnGatewayController: Send + Sync + fmt::Debug {
         _domains: Vec<String>,
     ) -> EffectFuture<'_, Result<GatewayBridgeStatus, String>> {
         Box::pin(async { Ok(GatewayBridgeStatus::default()) })
+    }
+
+    /// Starts or stops the local `tsgateway` bridge with optional ephemeral auth key,
+    /// synthetic prefix, hostname, or tagged re-authentication. Defaults to `sync_bridge`.
+    fn sync_bridge_with_options(
+        &self,
+        placement: GatewayPlacement,
+        opts: BridgeSyncOptions,
+    ) -> EffectFuture<'_, Result<GatewayBridgeStatus, String>> {
+        self.sync_bridge(placement, opts.domains)
+    }
+
+    /// Mints a short-lived single-use pre-authorized tagged Tailscale auth key (never persisted).
+    fn mint_tagged_auth_key(
+        &self,
+        _oauth_client_id: String,
+        _oauth_client_secret: String,
+        _tag: String,
+    ) -> EffectFuture<'_, Result<String, String>> {
+        Box::pin(async { Err("mint_tagged_auth_key not configured on this controller".into()) })
+    }
+
+    /// Attempts to auto-approve `prefix` on the gateway device via Tailscale API when the
+    /// OAuth client holds `devices:routes` write scope. Returns `Ok(true)` if approved.
+    fn try_approve_device_route(
+        &self,
+        _oauth_client_id: String,
+        _oauth_client_secret: String,
+        _gateway_ip: String,
+        _prefix: String,
+    ) -> EffectFuture<'_, Result<bool, String>> {
+        Box::pin(async { Ok(false) })
+    }
+
+    /// Runs live read-only capability probes (OAuth token, DNS read/write, auth_keys,
+    /// devices, route approval, and local helper v2 status) for `vpn.gateway.verify.v1`.
+    fn verify_gateway(
+        &self,
+        _oauth: Option<(String, String)>,
+        _tag: String,
+    ) -> EffectFuture<'_, Result<GatewayVerifyReport, String>> {
+        Box::pin(async { Ok(GatewayVerifyReport::default()) })
     }
 
     /// Exchanges OAuth credentials and reads Split DNS (read-only) to confirm API access.

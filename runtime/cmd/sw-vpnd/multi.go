@@ -10,7 +10,9 @@ import (
 	"os"
 	"os/user"
 	"path/filepath"
+	"runtime"
 	"strconv"
+	"strings"
 
 	"github.com/fairly-certain/somewhere/runtime/internal/multivpn"
 	"github.com/fairly-certain/somewhere/runtime/internal/workvpn/netns"
@@ -67,6 +69,10 @@ func runMulti(ctx context.Context, args []string) error {
 	socksProxy := fs.String("socks-proxy", "", "SOCKS5 proxy listen address (overrides config)")
 	noAutostart := fs.Bool("no-autostart", false, "Register profiles without auto-starting tunnels on boot")
 	clientUID := fs.Int("client-uid", -1, "Owner UID for the control socket when running as root (defaults to SUDO_UID)")
+	stateDirFlag := fs.String("state-dir", "", "Root-owned helper state directory (default /var/db/somewhere/vpnd on macOS, /var/lib/somewhere/vpnd on Linux when root)")
+	openvpnBinFlag := fs.String("openvpn-binary", "", "Pinned absolute path to the OpenVPN binary (root mode)")
+	openvpnSHAFlag := fs.String("openvpn-sha256", "", "Expected SHA-256 hex digest of --openvpn-binary (verified before every spawn)")
+	helperWarning := fs.String("warning", "", "Optional install-time posture warning surfaced via GET /v1/version")
 	tsGateway := fs.Bool("ts-gateway", false, "Enable optional Tailscale Split-Tunnel Gateway (tsnet DNS :53 + synthetic proxy)")
 	tsHostname := fs.String("ts-hostname", "sw-vpn-gw", "Tailnet hostname for the optional Split-Tunnel Gateway")
 	tsStateDir := fs.String("ts-state-dir", "", "State directory for the optional Split-Tunnel Gateway")
@@ -76,62 +82,124 @@ func runMulti(ctx context.Context, args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	isRoot := os.Geteuid() == 0
 	defaultHome, sudoUID, homeErr := resolveMultiHome(*clientUID)
 	if *clientUID < 0 && sudoUID >= 0 {
 		*clientUID = sudoUID
 	}
-	if *configPath == "" {
-		if homeErr != nil {
-			return homeErr
-		}
-		*configPath = filepath.Join(defaultHome, ".config", "somewhere", "vpns.yaml")
-	}
+
 	var cfg multivpn.MultiConfig
-	raw, err := os.ReadFile(*configPath)
-	if err != nil {
-		if !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("read multi-vpn config %s: %w", *configPath, err)
+	helperStateDir := strings.TrimSpace(*stateDirFlag)
+	if isRoot {
+		if *configPath != "" {
+			_, _ = fmt.Fprintf(os.Stderr, "sw-vpnd multi: ignoring --config %s in root mode (v2 helpers load sanitized profiles only from root-owned state)\n", *configPath)
 		}
-	} else if err := yaml.Unmarshal(raw, &cfg); err != nil {
-		if jErr := json.Unmarshal(raw, &cfg); jErr != nil {
-			return fmt.Errorf("parse multi-vpn config %s: %w", *configPath, err)
+		if helperStateDir == "" {
+			if runtime.GOOS == "darwin" {
+				helperStateDir = "/var/db/somewhere/vpnd"
+			} else {
+				helperStateDir = "/var/lib/somewhere/vpnd"
+			}
 		}
-	}
-	if *socketPath != "" {
+		if err := os.MkdirAll(helperStateDir, 0o700); err != nil {
+			return fmt.Errorf("create root helper state dir %s: %w", helperStateDir, err)
+		}
+		if err := multivpn.ValidateRootOwnedPath(helperStateDir, false); err != nil {
+			return fmt.Errorf("validate root helper state dir %s: %w", helperStateDir, err)
+		}
+		if *socketPath == "" {
+			if runtime.GOOS == "darwin" {
+				*socketPath = "/var/run/somewhere/vpnd/control.sock"
+			} else {
+				*socketPath = "/run/somewhere/vpnd/control.sock"
+			}
+		}
+		if err := os.MkdirAll(filepath.Dir(*socketPath), 0o755); err != nil {
+			return fmt.Errorf("create root socket dir %s: %w", filepath.Dir(*socketPath), err)
+		}
+		if err := multivpn.ValidateRootOwnedPath(filepath.Dir(*socketPath), false); err != nil {
+			return fmt.Errorf("validate root socket dir %s: %w", filepath.Dir(*socketPath), err)
+		}
 		cfg.ControlSock = *socketPath
-	}
-	if *httpProxy != "" {
-		cfg.HTTPProxy = *httpProxy
-	}
-	if *socksProxy != "" {
-		cfg.SocksProxy = *socksProxy
-	}
-	if cfg.ControlSock == "" {
-		if homeErr != nil {
-			return homeErr
+		if *httpProxy != "" {
+			if err := multivpn.ValidateLoopbackListenAddr(*httpProxy); err != nil {
+				return err
+			}
+			cfg.HTTPProxy = *httpProxy
 		}
-		cfg.ControlSock = filepath.Join(defaultHome, ".local", "state", "somewhere", "vpns", "control.sock")
+		if *socksProxy != "" {
+			if err := multivpn.ValidateLoopbackListenAddr(*socksProxy); err != nil {
+				return err
+			}
+			cfg.SocksProxy = *socksProxy
+		}
+	} else {
+		if *configPath == "" {
+			if homeErr != nil {
+				return homeErr
+			}
+			*configPath = filepath.Join(defaultHome, ".config", "somewhere", "vpns.yaml")
+		}
+		raw, err := os.ReadFile(*configPath)
+		if err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				return fmt.Errorf("read multi-vpn config %s: %w", *configPath, err)
+			}
+		} else if err := yaml.Unmarshal(raw, &cfg); err != nil {
+			if jErr := json.Unmarshal(raw, &cfg); jErr != nil {
+				return fmt.Errorf("parse multi-vpn config %s: %w", *configPath, err)
+			}
+		}
+		if *socketPath != "" {
+			cfg.ControlSock = *socketPath
+		}
+		if *httpProxy != "" {
+			cfg.HTTPProxy = *httpProxy
+		}
+		if *socksProxy != "" {
+			cfg.SocksProxy = *socksProxy
+		}
+		if cfg.ControlSock == "" {
+			if homeErr != nil {
+				return homeErr
+			}
+			cfg.ControlSock = filepath.Join(defaultHome, ".local", "state", "somewhere", "vpns", "control.sock")
+		}
+		if err := cfg.Validate(); err != nil {
+			return fmt.Errorf("invalid multi-vpn config %s: %w", *configPath, err)
+		}
 	}
 
-	if err := cfg.Validate(); err != nil {
-		return fmt.Errorf("invalid multi-vpn config %s: %w", *configPath, err)
-	}
 	mgr := multivpn.NewManager()
 	multivpn.SetBridgeDialer(netns.DialViaBridge)
 	defer func() { _ = mgr.Close() }()
-	for _, profile := range cfg.Profiles {
-		if err := mgr.Add(profile); err != nil {
-			return err
+	if isRoot {
+		mgr.SetSecurityPolicy(multivpn.HelperSecurityPolicy{
+			StrictRootMode:      true,
+			HelperStateDir:      helperStateDir,
+			PinnedOpenVPNBinary: strings.TrimSpace(*openvpnBinFlag),
+			PinnedOpenVPNSHA256: strings.TrimSpace(*openvpnSHAFlag),
+			DesiredStorePath:    filepath.Join(helperStateDir, "desired.json"),
+			Warning:             strings.TrimSpace(*helperWarning),
+		})
+		if err := mgr.LoadDesiredProfiles(); err != nil {
+			_, _ = fmt.Fprintf(os.Stderr, "sw-vpnd multi: failed to load desired profiles: %v\n", err)
 		}
-		if profile.Enabled && !*noAutostart {
-			if _, err := mgr.Up(ctx, profile.ID); err != nil {
-				_, _ = fmt.Fprintf(os.Stderr, "vpn %s failed to start: %v\n", profile.ID, err)
+	} else {
+		for _, profile := range cfg.Profiles {
+			if err := mgr.Add(profile); err != nil {
+				return err
+			}
+			if profile.Enabled && !*noAutostart {
+				if _, err := mgr.Up(ctx, profile.ID); err != nil {
+					_, _ = fmt.Fprintf(os.Stderr, "vpn %s failed to start: %v\n", profile.ID, err)
+				}
 			}
 		}
-	}
-	if cfg.Default != "" {
-		if err := mgr.SwitchDefault(cfg.Default); err != nil {
-			return err
+		if cfg.Default != "" {
+			if err := mgr.SwitchDefault(cfg.Default); err != nil {
+				return err
+			}
 		}
 	}
 
@@ -151,28 +219,40 @@ func runMulti(ctx context.Context, args []string) error {
 		}
 		go func() { errCh <- multivpn.ServeSOCKS5(ctx, ln, mgr.DialContext) }()
 	}
-	stateDir := *tsStateDir
-	if stateDir == "" {
+	stateDir := strings.TrimSpace(*tsStateDir)
+	if isRoot {
+		// In root mode, always keep tsnet state inside the root-owned helper state dir
+		// and never inherit TS_AUTHKEY from the process environment.
+		stateDir = filepath.Join(helperStateDir, "tsgateway")
+	} else if stateDir == "" {
 		if defaultHome != "" {
 			stateDir = filepath.Join(defaultHome, ".local", "state", "somewhere", "vpns", "tsgateway")
 		} else if cfg.ControlSock != "" {
 			stateDir = filepath.Join(filepath.Dir(cfg.ControlSock), "tsgateway")
 		}
 	}
+	tsAuthKey := ""
+	if !isRoot {
+		tsAuthKey = os.Getenv("TS_AUTHKEY")
+	}
 	gwMgr := tsgateway.NewManager(mgr, tsgateway.Options{
 		Hostname:        *tsHostname,
 		StateDir:        stateDir,
-		AuthKey:         os.Getenv("TS_AUTHKEY"),
+		AuthKey:         tsAuthKey,
 		ProfileID:       *tsProfile,
 		SyntheticPrefix: *tsSynthetic,
 		DNSUpstream:     *tsDNS,
 		Log:             os.Stderr,
+		IgnoreEnvAuth:   isRoot,
 	})
-	defer gwMgr.Stop()
+	defer gwMgr.Shutdown()
+	go multivpn.WatchClockWake(ctx, mgr.ReapplyRoutes)
 	if *tsGateway {
 		if _, err := gwMgr.Start(ctx, tsgateway.StartRequest{}); err != nil {
 			return fmt.Errorf("configure optional tailscale split-tunnel gateway: %w", err)
 		}
+	} else {
+		gwMgr.RestoreIfDesired(ctx)
 	}
 	go func() { errCh <- multivpn.ServeControlWithGateway(ctx, cfg.ControlSock, *clientUID, mgr, gwMgr) }()
 

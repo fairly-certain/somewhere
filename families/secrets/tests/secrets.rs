@@ -647,7 +647,7 @@ fn no_secrets_verb_output_schema_exposes_raw_secret_fields() {
         checked += 1;
         walk_schema(decl.name.as_str(), decl.output.value());
     }
-    assert_eq!(checked, 9);
+    assert_eq!(checked, 10);
 }
 
 #[tokio::test]

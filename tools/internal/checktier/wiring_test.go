@@ -698,9 +698,49 @@ func TestWiringCheckScheduledInSmokeForCrossLaneFiles(t *testing.T) {
 		"TestRecurringCapabilitiesNotSubmittedByCLI",
 		"TestCLITimeoutFlagsAcceptDurations",
 		"TestCLIOpResultReadsHydrateSpilledArtifacts",
+		"TestVPNGatewayPrefixAndSocketParity",
 	} {
 		if !pattern.MatchString(name) {
 			t.Errorf("wiringCheckPattern does not run %s, so smoke never runs it", name)
+		}
+	}
+}
+
+// TestVPNGatewayPrefixAndSocketParity ensures Go runtime, Go CLI, and Rust swd/families
+// agree on the split synthetic pool (198.18.0.0/20 local slot 0, 198.18.128.0/17 cloud)
+// and root v2 helper socket paths across darwin and linux.
+func TestVPNGatewayPrefixAndSocketParity(t *testing.T) {
+	root := wiringRepoRoot(t)
+	goCfg, err := os.ReadFile(filepath.Join(root, "runtime", "internal", "workvpn", "config.go"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rustLedger, err := os.ReadFile(filepath.Join(root, "families", "vpn", "src", "gateway_ledger.rs"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"198.18.0.0/20", "198.18.0.0/17", "198.18.128.0/17"} {
+		if !strings.Contains(string(goCfg), want) {
+			t.Errorf("runtime/internal/workvpn/config.go missing pool prefix %q", want)
+		}
+		if !strings.Contains(string(rustLedger), want) {
+			t.Errorf("families/vpn/src/gateway_ledger.rs missing pool prefix %q", want)
+		}
+	}
+	cliHelper, err := os.ReadFile(filepath.Join(root, "clients", "cli", "pkg", "cli", "vpn_multi_helper.go"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rustVpn, err := os.ReadFile(filepath.Join(root, "daemon", "swd", "src", "vpn.rs"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, sock := range []string{"/var/run/somewhere/vpnd/control.sock", "/run/somewhere/vpnd/control.sock"} {
+		if !strings.Contains(string(cliHelper), sock) {
+			t.Errorf("clients/cli/pkg/cli/vpn_multi_helper.go missing root socket %q", sock)
+		}
+		if !strings.Contains(string(rustVpn), sock) {
+			t.Errorf("daemon/swd/src/vpn.rs missing root socket %q", sock)
 		}
 	}
 }

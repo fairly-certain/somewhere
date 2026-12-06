@@ -287,6 +287,8 @@ pub const SECRETS_PROVIDER_UPSERT_V1: &str = "secrets.provider.upsert.v1";
 pub const SECRETS_PROVIDERS_OBSERVE_V1: &str = "secrets.providers.observe.v1";
 /// Run a host command with named secret bindings injected into env and scrubbed from output.
 pub const SECRETS_RUN_V1: &str = "secrets.run.v1";
+/// Interactively ask the person for a secret value once, store it in a configured secret provider, and bind it by name.
+pub const SECRETS_STORE_V1: &str = "secrets.store.v1";
 /// Extract exported secret assignments from zsh startup files into secrets.env (0600).
 pub const SECRETS_SYNC_V1: &str = "secrets.sync.v1";
 /// Verify that a named secret binding resolves inside swd without returning its value.
@@ -341,6 +343,8 @@ pub const VPN_GATEWAY_STATUS_V1: &str = "vpn.gateway.status.v1";
 pub const VPN_GATEWAY_UP_V1: &str = "vpn.gateway.up.v1";
 /// Replace the cloud gateway's daemon with a newer build, keeping the work VPN up.
 pub const VPN_GATEWAY_UPGRADE_V1: &str = "vpn.gateway.upgrade.v1";
+/// Verify Tailscale OAuth scopes, ACL tag readiness, synthetic route approval, and local VPN helper v2 posture.
+pub const VPN_GATEWAY_VERIFY_V1: &str = "vpn.gateway.verify.v1";
 /// Install the private cloud work VPN gateway through temporary authenticated IAP SSH.
 pub const VPN_INSTALL_V1: &str = "vpn.install.v1";
 /// Read where the work VPN gateway runs, its state and health into the vpn View.
@@ -573,6 +577,7 @@ pub const ALL: &[&str] = &[
     SECRETS_PROVIDER_UPSERT_V1,
     SECRETS_PROVIDERS_OBSERVE_V1,
     SECRETS_RUN_V1,
+    SECRETS_STORE_V1,
     SECRETS_SYNC_V1,
     SECRETS_TEST_V1,
     SECRETS_UNBIND_V1,
@@ -600,6 +605,7 @@ pub const ALL: &[&str] = &[
     VPN_GATEWAY_STATUS_V1,
     VPN_GATEWAY_UP_V1,
     VPN_GATEWAY_UPGRADE_V1,
+    VPN_GATEWAY_VERIFY_V1,
     VPN_INSTALL_V1,
     VPN_OBSERVE_V1,
     VPN_OFF_V1,

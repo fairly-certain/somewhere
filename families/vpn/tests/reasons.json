@@ -1,4 +1,8 @@
 {
+  "SW_VPN_BRIDGE_NOT_READY": {
+    "class": "unregistered",
+    "hint": "Wait for the local Split-Tunnel Gateway bridge to finish joining Tailscale, then run vpn.gateway.reconcile.v1 again."
+  },
   "SW_VPN_BUSY": {
     "class": "unregistered",
     "hint": "Read the vpn View for the change in flight, then retry the same call with the same key once it settles."
@@ -22,6 +26,14 @@
   "SW_VPN_GATEWAY_UNREACHABLE": {
     "class": "unregistered",
     "hint": "Read the vpn View for the gateway's health; sw vpn status shows it to the person."
+  },
+  "SW_VPN_HELPER_UPGRADE_REQUIRED": {
+    "class": "unregistered",
+    "hint": "Upgrade the privileged VPN helper with: sudo sw admin vpn multi-helper install."
+  },
+  "SW_VPN_INVALID_DOMAIN": {
+    "class": "unregistered",
+    "hint": "Supply a valid organisation domain suffix (not ts.net, a public suffix, .local/.arpa, or the VPN server hostname)."
   },
   "SW_VPN_NOT_CONNECTED": {
     "class": "unregistered",
@@ -58,6 +70,10 @@
   "SW_VPN_SETUP_UNAVAILABLE": {
     "class": "unregistered",
     "hint": "Read the vpn View for the placement; the person sets vpn.placement in config.toml and runs sw vpn setup."
+  },
+  "SW_VPN_SPLIT_DNS_CONFLICT": {
+    "class": "unregistered",
+    "hint": "Inspect the existing Tailscale Split DNS entry or re-run vpn.gateway.reconcile.v1 with take_over=true to adopt it."
   },
   "SW_VPN_SPLIT_DNS_STALE": {
     "class": "unregistered",

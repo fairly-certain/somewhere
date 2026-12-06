@@ -49,6 +49,8 @@ impl ProviderState {
 #[schemars(crate = "sw_verb::schemars")]
 pub struct ProviderCaps {
     pub read: bool,
+    #[serde(default)]
+    pub write: bool,
     pub supports_otp: bool,
     pub biometric: bool,
     pub list_items: bool,
@@ -109,6 +111,23 @@ pub trait SecretProvider: Send + Sync + fmt::Debug {
         _query: Option<&'a str>,
     ) -> EffectFuture<'a, Result<Vec<SecretItemMeta>, SecretError>> {
         Box::pin(async { Ok(Vec::new()) })
+    }
+
+    /// Stores a secret value in this provider without logging or passing secret bytes on argv.
+    fn store<'a>(
+        &'a self,
+        _item: &'a str,
+        _account: Option<&'a str>,
+        _secret: &'a str,
+    ) -> EffectFuture<'a, Result<(), SecretError>> {
+        let provider = self.id().to_owned();
+        let kind = self.kind();
+        Box::pin(async move {
+            Err(SecretError::ProviderUnavailable {
+                provider,
+                message: format!("secret provider kind {kind:?} does not support writing secrets"),
+            })
+        })
     }
 }
 

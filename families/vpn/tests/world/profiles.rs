@@ -197,6 +197,8 @@ impl VpnGatewayController for FakeGatewayController {
                 dns_status_text: String::new(),
                 has_full_tunnel_shadow: false,
                 bridge: Default::default(),
+                owned_domains: Default::default(),
+                ledger_seeded: false,
             })
         })
     }
@@ -219,5 +221,26 @@ impl VpnGatewayController for FakeGatewayController {
         _patch: BTreeMap<String, Vec<String>>,
     ) -> EffectFuture<'_, Result<(), String>> {
         Box::pin(async { Ok(()) })
+    }
+
+    fn sync_bridge(
+        &self,
+        placement: GatewayPlacement,
+        _domains: Vec<String>,
+    ) -> EffectFuture<'_, Result<sw_family_vpn::GatewayBridgeStatus, String>> {
+        Box::pin(async move {
+            if placement == GatewayPlacement::Off {
+                Ok(sw_family_vpn::GatewayBridgeStatus::default())
+            } else {
+                Ok(sw_family_vpn::GatewayBridgeStatus {
+                    running: true,
+                    tailnet_ip: Some("100.64.0.99".into()),
+                    auth_url: None,
+                    hostname: Some("sw-vpn-gw".into()),
+                    synthetic_prefix: Some("198.18.0.0/20".into()),
+                    last_error: None,
+                })
+            }
+        })
     }
 }

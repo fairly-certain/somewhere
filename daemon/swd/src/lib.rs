@@ -63,6 +63,7 @@ pub mod serve;
 mod signals;
 pub mod space;
 pub mod stamp;
+mod tailscale_client;
 pub mod terminal;
 #[cfg(feature = "harness")]
 pub mod test_bundles;
@@ -76,6 +77,7 @@ mod vpn_gateway;
 pub mod vpn_ops;
 mod vpn_packs;
 pub mod vpn_profiles;
+mod vpn_profiles_helper;
 mod vpn_profiles_io;
 pub mod vpn_web;
 pub mod web_proxy;

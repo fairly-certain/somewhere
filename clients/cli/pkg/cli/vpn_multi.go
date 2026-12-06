@@ -44,6 +44,10 @@ type vpnProfileRow struct {
 }
 
 func defaultMultiVPNSocket() (string, error) {
+	rootSock := rootMultiVPNSocketForOS()
+	if _, err := os.Stat(rootSock); err == nil {
+		return rootSock, nil
+	}
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return "", err

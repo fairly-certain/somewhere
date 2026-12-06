@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 #[cfg(target_os = "linux")]
 use sw_compute::ProcessError;
-use sw_compute::{ProcessRunner, ResolvedSecret, SecretBytes};
+use sw_compute::{ProcessRequest, ProcessRunner, ResolvedSecret, SecretBytes};
 use sw_config::{SecretBindingConfig, SecretBindingKind, SecretProviderConfig};
 use sw_kernel_types::EffectFuture;
 
@@ -55,6 +55,7 @@ impl SecretProvider for KeychainProvider {
     fn capabilities(&self) -> ProviderCaps {
         ProviderCaps {
             read: cfg!(target_os = "macos"),
+            write: cfg!(target_os = "macos"),
             supports_otp: false,
             biometric: cfg!(target_os = "macos"),
             list_items: false,
@@ -164,6 +165,60 @@ impl SecretProvider for KeychainProvider {
             })
         })
     }
+
+    fn store<'a>(
+        &'a self,
+        item: &'a str,
+        account: Option<&'a str>,
+        secret: &'a str,
+    ) -> EffectFuture<'a, Result<(), SecretError>> {
+        Box::pin(async move {
+            if !cfg!(target_os = "macos") {
+                return Err(SecretError::ProviderUnavailable {
+                    provider: self.id.clone(),
+                    message: "macOS Keychain is not available on this OS".into(),
+                });
+            }
+            let service = match self
+                .config
+                .service_prefix
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(prefix) => format!("{prefix}{item}"),
+                None => item.to_owned(),
+            };
+            let acct = account
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("somewhere");
+            let quote = |s: &str| {
+                let escaped = s.replace('\\', "\\\\").replace('"', "\\\"");
+                format!("\"{escaped}\"")
+            };
+            let cmd = format!(
+                "add-generic-password -U -s {} -a {} -w {}\n",
+                quote(&service),
+                quote(acct),
+                quote(secret),
+            );
+            let mut proc = req("/usr/bin/security", vec!["-i".into()]);
+            proc.stdin = Some(cmd.into_bytes());
+            let out = self
+                .runner
+                .run(proc)
+                .await
+                .map_err(|e| classify_process_err(&self.id, &e))?;
+            if out.status != 0 {
+                return Err(SecretError::ProviderUnavailable {
+                    provider: self.id.clone(),
+                    message: first_stderr_line(&out),
+                });
+            }
+            Ok(())
+        })
+    }
 }
 
 #[derive(Debug)]
@@ -195,6 +250,7 @@ impl SecretProvider for SecretServiceProvider {
     fn capabilities(&self) -> ProviderCaps {
         ProviderCaps {
             read: cfg!(target_os = "linux"),
+            write: cfg!(target_os = "linux"),
             supports_otp: false,
             biometric: false,
             list_items: false,
@@ -338,6 +394,57 @@ impl SecretProvider for SecretServiceProvider {
                 ttl_seconds: None,
                 username: None,
             })
+        })
+    }
+
+    fn store<'a>(
+        &'a self,
+        item: &'a str,
+        account: Option<&'a str>,
+        secret: &'a str,
+    ) -> EffectFuture<'a, Result<(), SecretError>> {
+        Box::pin(async move {
+            if !cfg!(target_os = "linux") {
+                return Err(SecretError::ProviderUnavailable {
+                    provider: self.id.clone(),
+                    message: "Freedesktop Secret Service is not available on this OS".into(),
+                });
+            }
+            let service = match self
+                .config
+                .service_prefix
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(prefix) => format!("{prefix}{item}"),
+                None => item.to_owned(),
+            };
+            let mut args = vec![
+                "store".into(),
+                format!("--label=Somewhere: {item}"),
+                "service".into(),
+                service,
+            ];
+            if let Some(acct) = account.map(str::trim).filter(|s| !s.is_empty()) {
+                args.extend(["account".into(), acct.to_owned()]);
+            }
+            let proc = ProcessRequest {
+                stdin: Some(secret.as_bytes().to_vec()),
+                ..req("secret-tool", args)
+            };
+            let out = self
+                .runner
+                .run(proc)
+                .await
+                .map_err(|e| classify_process_err(&self.id, &e))?;
+            if out.status != 0 {
+                return Err(SecretError::ProviderUnavailable {
+                    provider: self.id.clone(),
+                    message: first_stderr_line(&out),
+                });
+            }
+            Ok(())
         })
     }
 }

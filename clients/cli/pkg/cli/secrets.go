@@ -1,8 +1,11 @@
 package cli
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
+	"os"
 	"strings"
 
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/capability"
@@ -10,6 +13,7 @@ import (
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/contract"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/output"
 	"github.com/spf13/cobra"
+	"golang.org/x/term"
 )
 
 type secretsStatus struct {
@@ -74,6 +78,7 @@ func newSecretsCommand(options *globalOptions, daemon daemonPaths) *cobra.Comman
 		newSecretsProvidersCommand(options, daemon),
 		newSecretsBindingsCommand(options, daemon),
 		newSecretsBindCommand(options, daemon),
+		newSecretsStoreCommand(options, daemon),
 		newSecretsUnbindCommand(options, daemon),
 		newSecretsTestCommand(options, daemon),
 		newSecretsRunCommand(options, daemon),
@@ -81,6 +86,142 @@ func newSecretsCommand(options *globalOptions, daemon daemonPaths) *cobra.Comman
 		newSecretsOperation(options, daemon, "check", "Check shared secrets names and file permissions", capability.SecretsCheckV1),
 	)
 	return command
+}
+
+func newSecretsStoreCommand(options *globalOptions, daemon daemonPaths) *cobra.Command {
+	var provider, item, format, policy string
+	var tags []string
+	var fromStdin bool
+	cmd := &cobra.Command{
+		Use:         "store <name>",
+		Short:       "Interactively store a secret in your keyring/provider and bind it by name",
+		Args:        cobra.ExactArgs(1),
+		Annotations: map[string]string{skipConfigAnnotation: "true", optionalConfigAnnotation: "true"},
+		RunE: func(cmd *cobra.Command, args []string) error {
+			payload := map[string]any{
+				"name": strings.TrimSpace(args[0]),
+			}
+			if provider != "" {
+				payload["provider"] = strings.TrimSpace(provider)
+			}
+			if item != "" {
+				payload["item"] = strings.TrimSpace(item)
+			}
+			if format != "" {
+				payload["format"] = strings.TrimSpace(format)
+			}
+			if policy != "" {
+				payload["policy"] = strings.TrimSpace(policy)
+			}
+			if len(tags) > 0 {
+				payload["tags"] = tags
+			}
+			if strings.TrimSpace(options.contextName) != "" {
+				payload["context"] = strings.TrimSpace(options.contextName)
+			}
+			ctx := cmd.Context()
+			access, err := daemon.open(cmd)
+			if err != nil {
+				return printRefusal(cmd, options.format, err)
+			}
+			key, err := newIntentKey()
+			if err != nil {
+				return err
+			}
+			op, _, authority, err := access.submitRoot(ctx, capability.SecretsStoreV1, key, false, payload)
+			if err != nil {
+				return printRefusal(cmd, options.format, refusedAt(err))
+			}
+			if !terminal(op.State) {
+				op, err = access.client.followAnsweringPlan(ctx, op.ID, authority, nil, func(waiting contract.Operation, attempt string, interaction *contract.Interaction) error {
+					if interaction != nil && interaction.Kind == contract.InteractionKindCodeEntry {
+						_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "sw: %s\n", interaction.Purpose)
+						secretBytes, rErr := readSecretForStore(cmd, fromStdin)
+						if rErr != nil {
+							return rErr
+						}
+						ansErr := access.client.answer(ctx, waiting.ID, attempt, map[string]any{"code": string(secretBytes)})
+						clear(secretBytes)
+						return refusedAt(ansErr)
+					}
+					if interaction != nil {
+						return errAskPending(waiting, attempt, hintContextFor(cmd, access.client))
+					}
+					return askInTerminal(cmd, access.client, waiting, attempt)
+				})
+				if err != nil {
+					return printRefusal(cmd, options.format, err)
+				}
+			}
+			if op.State != contract.OperationStateSucceeded {
+				return printRefusal(cmd, options.format, operationFailureError(op))
+			}
+			hydrated, err := access.client.hydrateOperation(ctx, op)
+			if err != nil {
+				return printRefusal(cmd, options.format, err)
+			}
+			var out struct {
+				Binding      secretBindingRow `json:"binding"`
+				ProviderKind string           `json:"provider_kind"`
+				ClientIDHint string           `json:"client_id_hint,omitempty"`
+			}
+			if err := decodeOpResult(withVerbOutput(hydrated).Result, &out); err != nil {
+				return err
+			}
+			if structured(options.format) {
+				return output.Encode(cmd.OutOrStdout(), options.format, out)
+			}
+			_, err = fmt.Fprintf(cmd.OutOrStdout(), "Stored secret binding %s in %s (%s).\n", out.Binding.Name, out.ProviderKind, out.Binding.Provider)
+			return err
+		},
+	}
+	cmd.Flags().StringVar(&provider, "provider", "", "Target writable secret provider ID (auto-selected if omitted)")
+	cmd.Flags().StringVar(&item, "item", "", "Provider item/service name (default somewhere-<name>)")
+	cmd.Flags().StringVar(&format, "format", "", "Optional format validator (tailscale_oauth or raw)")
+	cmd.Flags().StringVar(&policy, "policy", "", "Approval policy: ask (default), allow, or deny")
+	cmd.Flags().StringSliceVar(&tags, "tag", nil, "Optional non-secret tags")
+	cmd.Flags().BoolVar(&fromStdin, "stdin", false, "Read the secret value from standard input instead of prompting on the terminal")
+	return cmd
+}
+
+const maxStoredSecretBytes = 4096
+
+func readSecretForStore(cmd *cobra.Command, fromStdin bool) ([]byte, error) {
+	if fromStdin {
+		raw, err := io.ReadAll(io.LimitReader(cmd.InOrStdin(), maxStoredSecretBytes+1))
+		if err != nil {
+			return nil, err
+		}
+		if len(raw) > maxStoredSecretBytes {
+			clear(raw)
+			return nil, clierror.New("SW_SECRET_INVALID", fmt.Sprintf("secret on stdin exceeds %d bytes", maxStoredSecretBytes))
+		}
+		trimmed := bytes.TrimSpace(raw)
+		if len(trimmed) == 0 {
+			clear(raw)
+			return nil, clierror.New("SW_SECRET_EMPTY", "secret value on stdin is empty").WithHint("Pipe a non-empty secret to stdin when passing --stdin.")
+		}
+		out := append([]byte(nil), trimmed...)
+		clear(raw)
+		return out, nil
+	}
+	if file, ok := cmd.InOrStdin().(*os.File); ok && term.IsTerminal(int(file.Fd())) {
+		_, _ = fmt.Fprint(cmd.ErrOrStderr(), "Secret value (input hidden): ")
+		raw, err := term.ReadPassword(int(file.Fd()))
+		_, _ = fmt.Fprintln(cmd.ErrOrStderr())
+		if err != nil {
+			return nil, err
+		}
+		trimmed := bytes.TrimSpace(raw)
+		if len(trimmed) == 0 {
+			clear(raw)
+			return nil, clierror.New("SW_SECRET_EMPTY", "secret value is empty")
+		}
+		out := append([]byte(nil), trimmed...)
+		clear(raw)
+		return out, nil
+	}
+	return nil, clierror.New("SW_SECRET_INTERACTIVE_REQUIRED", "storing a secret requires an interactive terminal or --stdin").WithHint("Run interactively in a TTY or pass --stdin.")
 }
 
 func submitSecretOp(cmd *cobra.Command, daemon daemonPaths, capName string, args map[string]any) (contract.Operation, error) {

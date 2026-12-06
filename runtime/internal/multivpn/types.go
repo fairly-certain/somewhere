@@ -12,6 +12,9 @@ package multivpn
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -74,6 +77,8 @@ type ProfileConfig struct {
 	ID               string         `json:"id" yaml:"id"`
 	Driver           DriverKind     `json:"driver" yaml:"driver"`
 	ConfigFile       string         `json:"config_file,omitempty" yaml:"config_file,omitempty"`
+	OVPN             string         `json:"ovpn,omitempty" yaml:"ovpn,omitempty"`
+	WGConfig         string         `json:"wg_config,omitempty" yaml:"wg_config,omitempty"`
 	Target           string         `json:"target,omitempty" yaml:"target,omitempty"`
 	Protocol         string         `json:"protocol,omitempty" yaml:"protocol,omitempty"`
 	RoutingMode      string         `json:"routing_mode,omitempty" yaml:"routing_mode,omitempty"`
@@ -90,14 +95,20 @@ type ProfileConfig struct {
 	HTTPListen       string         `json:"http_listen,omitempty" yaml:"http_listen,omitempty"`
 	AuthKey          string         `json:"auth_key,omitempty" yaml:"auth_key,omitempty"`
 	AuthFile         string         `json:"auth_file,omitempty" yaml:"auth_file,omitempty"`
+	Username         string         `json:"username,omitempty" yaml:"username,omitempty"`
 	MFAMode          string         `json:"mfa_mode,omitempty" yaml:"mfa_mode,omitempty"`
 	Remote           string         `json:"remote,omitempty" yaml:"remote,omitempty"`
 	MTU              int            `json:"mtu,omitempty" yaml:"mtu,omitempty"`
 	Priority         int            `json:"priority,omitempty" yaml:"priority,omitempty"`
 	Enabled          bool           `json:"enabled" yaml:"enabled"`
-	// RuntimePassword carries an ephemeral password resolved from a secret binding for
-	// one connect attempt. It is never serialized or persisted on disk.
-	RuntimePassword string `json:"-" yaml:"-"`
+	// RuntimePassword and RuntimePassphrase carry ephemeral secrets resolved from a secret
+	// binding for one connect attempt. They are never serialized or persisted on disk.
+	RuntimePassword   string `json:"-" yaml:"-"`
+	RuntimePassphrase string `json:"-" yaml:"-"`
+	// StrictRootMode and PinnedOpenVPN* are injected internally by Manager in root mode.
+	StrictRootMode      bool   `json:"-" yaml:"-"`
+	PinnedOpenVPNBinary string `json:"-" yaml:"-"`
+	PinnedOpenVPNSHA256 string `json:"-" yaml:"-"`
 }
 
 // BridgeDialFunc dials network/address through a cross-netns Unix dial bridge socket.
@@ -129,6 +140,115 @@ func (p ProfileConfig) Validate() error {
 	return nil
 }
 
+// ValidateForRootHelper enforces the v2 content-only security boundary: in root mode,
+// callers must send inline config text (`ovpn` / `wg_config`) and never arbitrary host
+// filesystem paths, binary overrides, or non-loopback proxy bindings.
+func (p ProfileConfig) ValidateForRootHelper() error {
+	if strings.TrimSpace(p.ConfigFile) != "" {
+		return fmt.Errorf("%w: config_file is forbidden in root helper v2 (send inline ovpn or wg_config)", ErrForbiddenRootField)
+	}
+	if strings.TrimSpace(p.OpenVPNBinary) != "" {
+		return fmt.Errorf("%w: openvpn_binary override is forbidden in root helper v2", ErrForbiddenRootField)
+	}
+	if strings.TrimSpace(p.StateDir) != "" {
+		return fmt.Errorf("%w: state_dir override is forbidden in root helper v2", ErrForbiddenRootField)
+	}
+	if strings.TrimSpace(p.AuthFile) != "" {
+		return fmt.Errorf("%w: auth_file is forbidden in root helper v2 (send username + ephemeral password on up)", ErrForbiddenRootField)
+	}
+	if strings.TrimSpace(p.DialBridgeSocket) != "" {
+		return fmt.Errorf("%w: dial_bridge_socket is forbidden in root helper v2", ErrForbiddenRootField)
+	}
+	if strings.TrimSpace(p.ControlSocket) != "" {
+		return fmt.Errorf("%w: control_socket is forbidden in root helper v2", ErrForbiddenRootField)
+	}
+	if err := ValidateLoopbackListenAddr(p.SocksListen); err != nil {
+		return err
+	}
+	if err := ValidateLoopbackListenAddr(p.HTTPListen); err != nil {
+		return err
+	}
+	return nil
+}
+
+// TunnelSpecHash returns a deterministic SHA-256 digest of all tunnel-affecting fields.
+// Metadata-only fields (`Domains`, `DNS`, `Priority`, `Enabled`) are intentionally excluded
+// so updating split-DNS domains or priority hot-applies without tearing down a live tunnel.
+func (p ProfileConfig) TunnelSpecHash() string {
+	type spec struct {
+		ID               string     `json:"id"`
+		Driver           DriverKind `json:"driver"`
+		ConfigFile       string     `json:"config_file,omitempty"`
+		OVPN             string     `json:"ovpn,omitempty"`
+		WGConfig         string     `json:"wg_config,omitempty"`
+		Target           string     `json:"target,omitempty"`
+		Protocol         string     `json:"protocol,omitempty"`
+		RoutingMode      string     `json:"routing_mode,omitempty"`
+		OpenVPNBinary    string     `json:"openvpn_binary,omitempty"`
+		ControlSocket    string     `json:"control_socket,omitempty"`
+		DialBridgeSocket string     `json:"dial_bridge_socket,omitempty"`
+		Routes           []string   `json:"routes,omitempty"`
+		SyntheticPrefix  string     `json:"synthetic_prefix,omitempty"`
+		SocksListen      string     `json:"socks_listen,omitempty"`
+		HTTPListen       string     `json:"http_listen,omitempty"`
+		AuthFile         string     `json:"auth_file,omitempty"`
+		Username         string     `json:"username,omitempty"`
+		MFAMode          string     `json:"mfa_mode,omitempty"`
+		Remote           string     `json:"remote,omitempty"`
+		MTU              int        `json:"mtu,omitempty"`
+	}
+	mode, _ := NormalizeRoutingMode(p.RoutingMode)
+	raw, _ := json.Marshal(spec{
+		ID:               p.ID,
+		Driver:           p.Driver,
+		ConfigFile:       p.ConfigFile,
+		OVPN:             p.OVPN,
+		WGConfig:         p.WGConfig,
+		Target:           p.Target,
+		Protocol:         p.Protocol,
+		RoutingMode:      mode,
+		OpenVPNBinary:    p.OpenVPNBinary,
+		ControlSocket:    p.ControlSocket,
+		DialBridgeSocket: p.DialBridgeSocket,
+		Routes:           p.Routes,
+		SyntheticPrefix:  p.SyntheticPrefix,
+		SocksListen:      p.SocksListen,
+		HTTPListen:       p.HTTPListen,
+		AuthFile:         p.AuthFile,
+		Username:         p.Username,
+		MFAMode:          p.MFAMode,
+		Remote:           p.Remote,
+		MTU:              p.MTU,
+	})
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:])
+}
+
+// HelperProtocolVersion is the current sw-vpnd multi control protocol version.
+const HelperProtocolVersion = 2
+
+// HelperVersionInfo is returned by `GET /v1/version` so swd and the CLI can detect
+// protocol v1 vs v2 helpers and verify security posture during rolling upgrades.
+type HelperVersionInfo struct {
+	Protocol      int    `json:"protocol"`
+	RootMode      bool   `json:"root_mode"`
+	BinarySHA256  string `json:"binary_sha256,omitempty"`
+	OpenVPNBinary string `json:"openvpn_binary,omitempty"`
+	OpenVPNSHA256 string `json:"openvpn_sha256,omitempty"`
+	StateDir      string `json:"state_dir,omitempty"`
+	Warning       string `json:"warning,omitempty"`
+}
+
+// HelperSecurityPolicy locks Manager into content-only v2 root-helper semantics.
+type HelperSecurityPolicy struct {
+	StrictRootMode      bool
+	HelperStateDir      string
+	PinnedOpenVPNBinary string
+	PinnedOpenVPNSHA256 string
+	DesiredStorePath    string
+	Warning             string
+}
+
 // TunnelStatus is the point-in-time health and routing summary of one VPN.
 type TunnelStatus struct {
 	ID              string      `json:"id"`
@@ -140,6 +260,8 @@ type TunnelStatus struct {
 	Addresses       []string    `json:"addresses,omitempty"`
 	Domains         []string    `json:"domains,omitempty"`
 	Routes          []string    `json:"routes,omitempty"`
+	DNS             []string    `json:"dns,omitempty"`
+	PushedDNS       []string    `json:"pushed_dns,omitempty"`
 	SyntheticPrefix string      `json:"synthetic_prefix,omitempty"`
 	SocksAddr       string      `json:"socks_addr,omitempty"`
 	HTTPAddr        string      `json:"http_addr,omitempty"`

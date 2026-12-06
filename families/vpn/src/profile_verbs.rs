@@ -515,6 +515,7 @@ pub(crate) fn register_profiles(
     )?);
     crate::profile_discover::register_discover(composer, family)?;
     crate::gateway_reconcile::register_reconcile(composer, family)?;
+    crate::gateway_verify::register_verify(composer, family)?;
     crate::pack_templates::register_packs(composer, family)?;
     let t30 = SignedDuration::from_secs(30);
     let l2m = SignedDuration::from_mins(2);
