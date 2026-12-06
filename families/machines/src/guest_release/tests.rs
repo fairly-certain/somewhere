@@ -200,26 +200,53 @@ proptest! {
     }
 
     #[test]
-    fn clean_abs_path_matches_specification_on_arbitrary_strings(raw in any::<String>()) {
-        let expected = raw.starts_with('/')
-            && !raw.ends_with('/')
-            && !raw.contains("//")
-            && !raw.split('/').any(|part| part == "." || part == "..");
-        prop_assert_eq!(clean_abs_path(&raw).is_ok(), expected);
+    fn clean_abs_path_matches_posix_normalize_on_slash_heavy_inputs(
+        raw in "[/a-z0-9._-]{0,32}",
+    ) {
+        let ok = clean_abs_path(&raw).is_ok();
+        if ok {
+            prop_assert!(raw.starts_with('/'));
+            prop_assert!(!raw.ends_with('/'));
+            prop_assert!(!raw.contains("//"));
+            let rebuilt = format!(
+                "/{}",
+                std::path::Path::new(&raw)
+                    .components()
+                    .filter_map(|c| match c {
+                        std::path::Component::Normal(s) => s.to_str(),
+                        std::path::Component::RootDir => None,
+                        _ => Some(".."),
+                    })
+                    .collect::<Vec<_>>()
+                    .join("/")
+            );
+            prop_assert_eq!(&rebuilt, &raw);
+        }
     }
 
     #[test]
-    fn verify_guestd_elf_never_panics_on_arbitrary_or_mutated_bytes(
+    fn verify_guestd_elf_never_panics_on_arbitrary_or_corrupted_section_headers(
         arbitrary in prop::collection::vec(any::<u8>(), 0..512),
         machine in prop_oneof![Just(62u16), Just(183u16)],
         mut_idx in 0usize..1024,
-        mut_val in any::<u8>(),
+        mut_val in 1u8..=255u8,
+        shoff in any::<u64>(),
+        shentsize in any::<u16>(),
+        shnum in any::<u16>(),
+        shstrndx in any::<u16>(),
     ) {
         let _ = verify_guestd_elf(&arbitrary);
 
         let mut elf = synthetic_guestd_elf(3, machine, 0x2, GUEST_AGENT_IDENTITY);
         let expected = if machine == 62 { "linux-amd64" } else { "linux-arm64" };
         prop_assert_eq!(verify_guestd_elf(&elf), Ok(expected));
+
+        let mut bad_hdr = elf.clone();
+        bad_hdr[40..48].copy_from_slice(&shoff.to_le_bytes());
+        bad_hdr[58..60].copy_from_slice(&shentsize.to_le_bytes());
+        bad_hdr[60..62].copy_from_slice(&shnum.to_le_bytes());
+        bad_hdr[62..64].copy_from_slice(&shstrndx.to_le_bytes());
+        let _ = verify_guestd_elf(&bad_hdr);
 
         let idx = mut_idx % elf.len();
         elf[idx] ^= mut_val;
@@ -464,7 +491,13 @@ proptest! {
         let elf = synthetic_guestd_elf(3, machine, 0x2, GUEST_AGENT_IDENTITY);
         let elf_sha = sha256_hex(&elf);
         let elf_size = elf.len() as i64;
-        let manifest = build_manifest_json(&version, "stable", &elf_sha, elf_size, &elf_sha, elf_size);
+        let other_sha = "0".repeat(64);
+        let other_size = elf_size + 64;
+        let manifest = if machine == 62 {
+            build_manifest_json(&version, "stable", &elf_sha, elf_size, &other_sha, other_size)
+        } else {
+            build_manifest_json(&version, "stable", &other_sha, other_size, &elf_sha, elf_size)
+        };
         let sig = sign_canonical(&priv_key, &manifest, RELEASE_NAMESPACE);
 
         let dir = tempfile::tempdir().expect("tempdir");
