@@ -393,6 +393,54 @@ export interface BundleProtocol2TransportOptions {
   readonly endpoint?: string;
 }
 
+export function asRecord(value: unknown): Record<string, unknown> | undefined {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined;
+}
+
+const RESULT_OUTPUT_KEY = "_output";
+const RESULT_ENVELOPE_KEYS = new Set([
+  "state",
+  "summary",
+  "artifacts",
+  "error",
+  "last_entry",
+  "sealed",
+  "output_artifact",
+  "diagnostic_artifact",
+  RESULT_OUTPUT_KEY,
+]);
+
+/**
+ * Rebuilds the `Result` `swd` would have sent inline: preserves envelope members,
+ * flattens non-reserved verb output members beside them, relocates envelope-colliding
+ * keys under `_output`, and clears `output_artifact`.
+ */
+export function mergeSpilledOutput(
+  envelope: Record<string, unknown>,
+  output: Record<string, unknown>,
+): Record<string, unknown> {
+  const merged: Record<string, unknown> = { ...envelope };
+  delete merged.output_artifact;
+  const existingRelocated = asRecord(merged[RESULT_OUTPUT_KEY]);
+  let relocated: Record<string, unknown> | undefined = existingRelocated
+    ? { ...existingRelocated }
+    : undefined;
+  for (const [key, value] of Object.entries(output)) {
+    if (!RESULT_ENVELOPE_KEYS.has(key)) {
+      merged[key] = value;
+      continue;
+    }
+    if (!relocated) relocated = {};
+    relocated[key] = value;
+  }
+  if (relocated && Object.keys(relocated).length > 0) {
+    merged[RESULT_OUTPUT_KEY] = relocated;
+  }
+  return merged;
+}
+
 /**
  * Normalizes a Bundle Protocol 2 `host.view(view: "operation", operation: id)` response.
  *
@@ -417,6 +465,46 @@ function unwrapOperationViewResponse(res: unknown, opId: string): unknown {
     return obj;
   }
   return res ?? {};
+}
+
+/**
+ * Normalizes a Bundle Protocol 2 `host.invoke` response.
+ *
+ * `daemon/extensions/src/host_callbacks.rs` returns `HostInvokeResponse`
+ * (`{ operation, state, existing, summary?, output?, error? }`), whereas existing mock tests
+ * return `SomewhereOperation` (`{ id, state, capability, result }`). Converting
+ * `HostInvokeResponse` into `SomewhereOperation` (including `_output` relocation for
+ * envelope-colliding output keys) ensures `submitIntent` sees identical shapes across both.
+ */
+function unwrapInvokeResponse(res: unknown, capability?: unknown): unknown {
+  const obj = asRecord(res);
+  if (!obj || obj.id !== undefined || typeof obj.operation !== "string") {
+    return res ?? {};
+  }
+  const envelope: Record<string, unknown> = {};
+  if (obj.summary !== undefined) envelope.summary = obj.summary;
+  if (obj.error !== undefined) envelope.error = obj.error;
+  const outputObj = asRecord(obj.output);
+  const result =
+    obj.result !== undefined
+      ? obj.result
+      : outputObj
+        ? mergeSpilledOutput(envelope, outputObj)
+        : Object.keys(envelope).length > 0
+          ? envelope
+          : undefined;
+  return {
+    id: obj.operation,
+    state: typeof obj.state === "string" ? obj.state : "accepted",
+    capability:
+      typeof obj.capability === "string"
+        ? obj.capability
+        : typeof capability === "string"
+          ? capability
+          : "",
+    ...(obj.error !== undefined ? { error: obj.error } : {}),
+    ...(result !== undefined ? { result } : {}),
+  };
 }
 
 /**
@@ -464,11 +552,13 @@ export class BundleProtocol2Transport implements SomewhereTransport {
         let operation: string | undefined;
         let rows: number | undefined;
         let bytes: number | undefined;
+        let offset: number | undefined;
         for (const [k, v] of params.entries()) {
           if (k === "cursor") cursor = v;
           else if (k === "operation") operation = v;
           else if (k === "rows") rows = Number(v);
           else if (k === "bytes") bytes = Number(v);
+          else if (k === "offset") offset = Number(v);
           else if (k !== "context") viewArgs[k] = v;
         }
         const rpcParams: Record<string, unknown> = {
@@ -478,6 +568,7 @@ export class BundleProtocol2Transport implements SomewhereTransport {
           ...(cursor ? { cursor } : {}),
           ...(rows !== undefined && Number.isFinite(rows) ? { rows } : {}),
           ...(bytes !== undefined && Number.isFinite(bytes) ? { bytes } : {}),
+          ...(offset !== undefined && Number.isFinite(offset) ? { offset } : {}),
           ...(ctx ? { context: ctx } : {}),
         };
         const res = await this.rpc("host.view", rpcParams, req.signal);
@@ -490,14 +581,25 @@ export class BundleProtocol2Transport implements SomewhereTransport {
 
       if (req.method === "POST" && pathname === "/v1/intents") {
         const invokeParams: Record<string, unknown> = {
-          ...(parsedBody ?? {}),
-          ...(ctx ? { context: ctx } : {}),
+          ...(parsedBody?.call_token !== undefined ? { call_token: parsedBody.call_token } : {}),
+          ...(parsedBody?.capability !== undefined ? { capability: parsedBody.capability } : {}),
+          ...(parsedBody?.key !== undefined ? { key: parsedBody.key } : {}),
+          arguments: parsedBody?.arguments ?? {},
+          ...(parsedBody?.wait !== undefined ? { wait: parsedBody.wait } : {}),
+          ...(parsedBody?.timeout_ms !== undefined ? { timeout_ms: parsedBody.timeout_ms } : {}),
+          ...(ctx
+            ? { context: ctx }
+            : parsedBody?.context !== undefined
+              ? { context: parsedBody.context }
+              : {}),
+          ...(parsedBody?.principal !== undefined ? { principal: parsedBody.principal } : {}),
         };
         const res = await this.rpc("host.invoke", invokeParams, req.signal);
+        const unwrapped = unwrapInvokeResponse(res, parsedBody?.capability);
         return {
           status: 200,
           headers: { "content-type": "application/json" },
-          body: JSON.stringify(res ?? {}),
+          body: JSON.stringify(unwrapped),
         };
       }
 
@@ -534,10 +636,11 @@ export class BundleProtocol2Transport implements SomewhereTransport {
           ...(ctx ? { context: ctx } : {}),
         };
         const res = await this.rpc("host.invoke", invokeParams, req.signal);
+        const unwrapped = unwrapInvokeResponse(res, parsedBody?.capability);
         return {
           status: 200,
           headers: { "content-type": "application/json" },
-          body: JSON.stringify(res ?? {}),
+          body: JSON.stringify(unwrapped),
         };
       }
 
@@ -547,11 +650,29 @@ export class BundleProtocol2Transport implements SomewhereTransport {
       );
     } catch (err) {
       if (err instanceof SomewhereClientError) throw err;
-      const rpcErr = err as { code?: string; reason?: string; status?: number; message?: string; hint?: string };
+      if (req.signal?.aborted || (err instanceof Error && err.name === "AbortError")) {
+        throw new SomewhereClientError("SW_REQUEST_ABORTED", "the request was cancelled", {
+          cause: err,
+        });
+      }
+      const rpcErr = err as {
+        code?: string | number;
+        reason?: string;
+        status?: number;
+        message?: string;
+        hint?: string;
+        data?: { code?: string; reason?: string; message?: string; hint?: string };
+      };
+      const code =
+        rpcErr.data?.reason ??
+        rpcErr.reason ??
+        rpcErr.data?.code ??
+        (typeof rpcErr.code === "string" ? rpcErr.code : undefined) ??
+        "SW_BUNDLE_RPC_FAILED";
       throw new SomewhereClientError(
-        rpcErr.reason ?? rpcErr.code ?? "SW_BUNDLE_RPC_FAILED",
-        rpcErr.message ?? String(err),
-        { status: rpcErr.status, hint: rpcErr.hint, cause: err },
+        code,
+        rpcErr.data?.message ?? rpcErr.message ?? String(err),
+        { status: rpcErr.status, hint: rpcErr.data?.hint ?? rpcErr.hint, cause: err },
       );
     }
   }

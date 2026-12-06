@@ -26,11 +26,13 @@ import {
   type SubscribeEventsOptions,
 } from "./stream.ts";
 import {
+  asRecord,
   BundleProtocol2Transport,
   CONTRACT_VERSION,
   cursorsEqual,
   DEFAULT_CONTEXT,
   defaultDaemonSocket,
+  mergeSpilledOutput,
   SomewhereClientError,
   parseCursor,
   UnixSocketTransport,
@@ -187,19 +189,6 @@ export interface GetOperationOptions extends CallOptions {
   hydrateMaxBytes?: number;
 }
 
-const RESULT_OUTPUT_KEY = "_output";
-const RESULT_ENVELOPE_KEYS = new Set([
-  "state",
-  "summary",
-  "artifacts",
-  "error",
-  "last_entry",
-  "sealed",
-  "output_artifact",
-  "diagnostic_artifact",
-  RESULT_OUTPUT_KEY,
-]);
-
 const EVIDENCE_READ_BUDGETS = [1 << 20, 2 << 10, 512] as const;
 const EVIDENCE_DEPTH_LIMIT = 128;
 const EVIDENCE_PAGE_LIMIT = 1 << 16;
@@ -325,30 +314,6 @@ function unescapeJsonPointerToken(token: string): string {
   return token.replaceAll("~1", "/").replaceAll("~0", "~");
 }
 
-function mergeSpilledOutput(
-  envelope: Record<string, unknown>,
-  output: Record<string, unknown>,
-): Record<string, unknown> {
-  const merged: Record<string, unknown> = { ...envelope };
-  delete merged.output_artifact;
-  const existingRelocated = asRecord(merged[RESULT_OUTPUT_KEY]);
-  let relocated: Record<string, unknown> | undefined = existingRelocated
-    ? { ...existingRelocated }
-    : undefined;
-  for (const [key, value] of Object.entries(output)) {
-    if (!RESULT_ENVELOPE_KEYS.has(key)) {
-      merged[key] = value;
-      continue;
-    }
-    if (!relocated) relocated = {};
-    relocated[key] = value;
-  }
-  if (relocated && Object.keys(relocated).length > 0) {
-    merged[RESULT_OUTPUT_KEY] = relocated;
-  }
-  return merged;
-}
-
 const CROCKFORD_B32 = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 
 /**
@@ -368,12 +333,6 @@ export function parseOperationIdTimestampMs(id: unknown): number | undefined {
   }
   if (!Number.isSafeInteger(ms) || ms <= 0 || ms > 0xffff_ffff_ffff) return undefined;
   return ms;
-}
-
-function asRecord(value: unknown): Record<string, unknown> | undefined {
-  return value && typeof value === "object" && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : undefined;
 }
 
 function asNonEmptyString(value: unknown): string | undefined {
@@ -850,6 +809,49 @@ export class SomewhereClient {
     return { parts, truncated: true };
   }
 
+  private async decodeEvidenceMembers(
+    ref: string,
+    selector: string,
+    parts: EvidencePart[],
+    preview: unknown,
+    forceObject: boolean,
+    depth: number,
+    opts?: CallOptions,
+  ): Promise<{ ok: true; value: unknown } | { ok: false }> {
+    const prefix = selector === "/" ? "/" : `${selector}/`;
+    const tokens: string[] = [];
+    const values: unknown[] = [];
+    for (const part of parts) {
+      const sel = typeof part.row.selector === "string" ? part.row.selector : "";
+      if (!sel.startsWith(prefix)) return { ok: false };
+      const token = sel.slice(prefix.length);
+      if (
+        token.length === 0 ||
+        token.includes("/") ||
+        typeof part.row.text === "string" ||
+        part.row.value === undefined
+      ) {
+        return { ok: false };
+      }
+      let val: unknown = part.row.value;
+      if (part.partial && evidenceNarrowable(val)) {
+        const whole = await this.readEvidenceValue(ref, sel, val, depth + 1, opts);
+        if (!whole.ok) return { ok: false };
+        val = whole.value;
+      }
+      tokens.push(token);
+      values.push(val);
+    }
+    if (!forceObject && evidenceIsArray(preview, tokens)) {
+      return { ok: true, value: values };
+    }
+    const obj: Record<string, unknown> = {};
+    for (let i = 0; i < tokens.length; i++) {
+      obj[unescapeJsonPointerToken(tokens[i]!)] = values[i];
+    }
+    return { ok: true, value: obj };
+  }
+
   private async readEvidenceValue(
     ref: string,
     selector: string,
@@ -900,33 +902,7 @@ export class SomewhereClient {
         continue;
       }
 
-      const prefix = selector === "/" ? "/" : `${selector}/`;
-      const tokens: string[] = [];
-      const values: unknown[] = [];
-      for (const part of parts) {
-        const sel = typeof part.row.selector === "string" ? part.row.selector : "";
-        if (!sel.startsWith(prefix)) return { ok: false };
-        const token = sel.slice(prefix.length);
-        if (token.includes("/") || typeof part.row.text === "string" || part.row.value === undefined) {
-          return { ok: false };
-        }
-        let val: unknown = part.row.value;
-        if (part.partial && evidenceNarrowable(val)) {
-          const whole = await this.readEvidenceValue(ref, sel, val, depth + 1, opts);
-          if (!whole.ok) return { ok: false };
-          val = whole.value;
-        }
-        tokens.push(token);
-        values.push(val);
-      }
-      if (evidenceIsArray(preview, tokens)) {
-        return { ok: true, value: values };
-      }
-      const obj: Record<string, unknown> = {};
-      for (let i = 0; i < tokens.length; i++) {
-        obj[unescapeJsonPointerToken(tokens[i]!)] = values[i];
-      }
-      return { ok: true, value: obj };
+      return await this.decodeEvidenceMembers(ref, selector, parts, preview, false, depth, opts);
     }
     return { ok: false };
   }
@@ -957,7 +933,7 @@ export class SomewhereClient {
 
     if (parts.length === 1) {
       const sel = typeof parts[0]!.row.selector === "string" ? parts[0]!.row.selector : "";
-      if ((sel === "" || sel === "/") && parts[0]!.row.value !== undefined) {
+      if (evidenceOwnRow(sel, "/") && parts[0]!.row.value !== undefined) {
         if (parts[0]!.partial) {
           return undefined;
         }
@@ -965,26 +941,10 @@ export class SomewhereClient {
       }
     }
 
-    const out: Record<string, unknown> = {};
-    let hasMember = false;
-    for (const part of parts) {
-      const sel = typeof part.row.selector === "string" ? part.row.selector : "";
-      if (!sel.startsWith("/")) continue;
-      const token = sel.slice(1);
-      if (token.length === 0 || token.includes("/") || part.row.value === undefined) continue;
-      let val: unknown = part.row.value;
-      if (part.partial && evidenceNarrowable(val)) {
-        const whole = await this.readEvidenceValue(ref, sel, val, 1, opts);
-        if (!whole.ok) {
-          return undefined;
-        }
-        val = whole.value;
-      }
-      out[unescapeJsonPointerToken(token)] = val;
-      hasMember = true;
-    }
-
-    return hasMember ? out : undefined;
+    const decoded = await this.decodeEvidenceMembers(ref, "/", parts, undefined, true, 0, opts);
+    if (!decoded.ok) return undefined;
+    const obj = asRecord(decoded.value);
+    return obj && Object.keys(obj).length > 0 ? obj : undefined;
   }
 
   private async hydrateOperationOutput(
