@@ -157,10 +157,9 @@ jobs:
         run: bun install --frozen-lockfile
       - uses: dtolnay/rust-toolchain@d5e4d57b030548f435d0befec15ff413a2c60eff # 1.100.0
       - name: TypeScript provider tests on macOS
-        # Other compute mocks still execute the guest's /bin/true on the host.
         # The SDK exercises four process-group timeout paths in a single test.
         if: runner.os == 'macOS'
-        run: bun test --timeout 15000 sdk/ts/provider-sdk/test providers/compute/boat/test providers/compute/daytona/test providers/ingress providers/network
+        run: bun test --timeout 15000 sdk/ts/provider-sdk/test providers/compute providers/ingress providers/network
       - name: Apple provider and client core tests
         if: runner.os == 'macOS'
         run: cargo test --locked -p sw-provider-apple -p sw-client-core

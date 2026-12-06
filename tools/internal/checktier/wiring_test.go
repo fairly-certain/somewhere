@@ -223,23 +223,9 @@ func TestComputeProviderPackageScriptsAndCLIWiring(t *testing.T) {
 	}
 }
 
-// knownUnportableComputeShMocks lists pre-existing [lanes.providers] compute mocks that spawn
-// host "sh" without yet short-circuiting or rewriting "/bin/true" for macOS (where /usr/bin/true
-// exists and /bin/true is absent; fixed for daytona in 4a9d35e):
-//   - providers/compute/exe/test/mock-exe.ts:366 (`spawnSync("sh", ["-c", remoteShellCmd])`,
-//     hit by exe's `waitForExecReady` `/bin/true` probe)
-//   - providers/compute/modal/test/mock-modal.ts:166-168 (`Bun.spawnSync(argv)` with
-//     `["sh", "-c", "/bin/true"]` from modal's `waitForExecReady` probe)
-//   - providers/compute/vercel/test/mock-vercel.ts:190 (`Bun.spawnSync([String(jsonBody.command ?? "sh"), ...args])`)
-//
-// (Note: providers/compute/e2b/test/mock-e2b.ts:85 also spawns `[body.process.cmd, ...args]`
-// directly and receives `/bin/sh -c /bin/true` from e2b's `waitForExecReady`.)
-// Never add new entries here; remove entries as [lanes.providers] makes those mocks portable.
-var knownUnportableComputeShMocks = map[string]bool{
-	"providers/compute/exe/test/mock-exe.ts":       true,
-	"providers/compute/modal/test/mock-modal.ts":   true,
-	"providers/compute/vercel/test/mock-vercel.ts": true,
-}
+// knownUnportableComputeShMocks is empty now that all TypeScript compute mocks handle
+// "/bin/true" portably on macOS; never add entries here.
+var knownUnportableComputeShMocks = map[string]bool{}
 
 var (
 	providerSDKImportRe = regexp.MustCompile(`(?m)\b(?:import|export)\b[\s\S]*?\bfrom\s*["'](?:@somewhere/provider-sdk(?:/[^"']*)?|(?:\.\./)+sdk/ts/provider-sdk(?:/[^"']*)?)["']`)

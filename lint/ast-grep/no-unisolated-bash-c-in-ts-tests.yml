@@ -10,13 +10,6 @@ note: Pass "--norc" (and "--noprofile", plus strip SSH_CLIENT/SSH_CONNECTION/BAS
 files:
   - "providers/**/test/**/*.ts"
   - "sdk/**/test/**/*.ts"
-# Pre-existing [lanes.providers] test files that still use `Bun.spawnSync(["bash", "-c", ...])`
-# (boat.test.ts:495,761; bulk-exec-hardening.test.ts:263,656; mock-instabox.ts:158). Remove an
-# entry once the providers lane adds `"--norc"` at those sites.
-ignores:
-  - "providers/compute/boat/test/boat.test.ts"
-  - "providers/compute/boat/test/bulk-exec-hardening.test.ts"
-  - "providers/compute/instabox/test/mock-instabox.ts"
 rule:
   any:
     # Array argv form, e.g. Bun.spawnSync(["bash", "-c", cmd]) or const argv = ["/bin/bash", "-c", cmd].

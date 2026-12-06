@@ -130,10 +130,6 @@
       "seconds": 0.4,
       "commit": "b6c00537"
     },
-    "runtime/internal/corpnet": {
-      "seconds": 0,
-      "commit": "b6c00537"
-    },
     "runtime/internal/credentials": {
       "seconds": 0,
       "commit": "b6c00537"
@@ -160,10 +156,6 @@
     },
     "runtime/internal/instanceenv": {
       "seconds": 1.9,
-      "commit": "b6c00537"
-    },
-    "runtime/internal/job": {
-      "seconds": 2.8,
       "commit": "b6c00537"
     },
     "runtime/internal/machined": {
