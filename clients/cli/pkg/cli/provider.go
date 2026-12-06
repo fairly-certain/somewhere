@@ -112,6 +112,7 @@ func newProviderCommand(options *globalOptions, daemon daemonPaths) *cobra.Comma
 
 	command.AddCommand(
 		newProviderAddCommand(options, daemon),
+		newProviderSetupCommand(options, daemon),
 		newProviderListCommand(options, daemon),
 		newProviderBenchCommand(options),
 		newCommand,

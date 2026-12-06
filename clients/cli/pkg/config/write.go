@@ -262,6 +262,96 @@ func UpsertInstanceWithConfig(path, instanceID, kind string, explicitConfig map[
 	return added, err
 }
 
+// UpsertGCPProviderSetup atomically updates both the optional gcp compute instance and
+// contexts.<contextName>.integrations.{gcp_account,gcp_config_dir} inside a single locked
+// config.Edit transaction so an interrupted setup never pairs a new project with an old pin.
+func UpsertGCPProviderSetup(path, contextName, gcpAccount, gcpConfigDir, instanceID, project, zone string) error {
+	ctxName := strings.TrimSpace(contextName)
+	if !ValidContextName(ctxName) {
+		return clierror.New("SW_CONFIG_VALIDATION_FAILED", fmt.Sprintf("invalid context name %q", contextName))
+	}
+	acct := strings.TrimSpace(gcpAccount)
+	if !ValidGCPAccount(acct) {
+		return clierror.New("SW_CONFIG_VALIDATION_FAILED", fmt.Sprintf("invalid gcp_account %q", gcpAccount))
+	}
+	dir := strings.TrimSpace(gcpConfigDir)
+	if dir != "" && !ValidGCPConfigDir(dir) {
+		return clierror.New("SW_CONFIG_VALIDATION_FAILED", fmt.Sprintf("invalid gcp_config_dir %q", gcpConfigDir))
+	}
+	err := Edit(path, func(root *yaml.Node) error {
+		changed := false
+		registeredInstance := ""
+		if strings.TrimSpace(project) != "" && strings.TrimSpace(instanceID) != "" {
+			instCfg := map[string]string{
+				"project": strings.TrimSpace(project),
+				"zone":    strings.TrimSpace(zone),
+			}
+			added := false
+			if err := upsertInstanceInRoot(path, root, strings.TrimSpace(instanceID), "gcp", instCfg, instCfg, &added); err != nil && !errors.Is(err, errNoOpEdit) {
+				return err
+			} else if err == nil {
+				changed = true
+			}
+			registeredInstance = strings.TrimSpace(instanceID)
+		}
+		contextsNode := mappingValue(root, "contexts")
+		ctxNode := mappingValue(contextsNode, ctxName)
+		intNode := mappingValue(ctxNode, "integrations")
+		if setScalarIfDifferent(intNode, "gcp_account", acct) {
+			changed = true
+		}
+		if dir != "" && setScalarIfDifferent(intNode, "gcp_config_dir", dir) {
+			changed = true
+		}
+		if registeredInstance != "" {
+			for i := 0; i+1 < len(ctxNode.Content); i += 2 {
+				if ctxNode.Content[i].Value == "providers" && ctxNode.Content[i+1].Kind == yaml.SequenceNode && len(ctxNode.Content[i+1].Content) > 0 {
+					seq := ctxNode.Content[i+1]
+					found := false
+					for _, item := range seq.Content {
+						if item.Kind == yaml.ScalarNode && item.Value == registeredInstance {
+							found = true
+							break
+						}
+					}
+					if !found {
+						seq.Style = 0
+						seq.Content = append(seq.Content, &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: registeredInstance})
+						changed = true
+					}
+					break
+				}
+			}
+		}
+		if !changed {
+			return errNoOpEdit
+		}
+		return nil
+	})
+	if errors.Is(err, errNoOpEdit) {
+		return nil
+	}
+	return err
+}
+
+// UpsertContextGCPIntegration sets contexts.<contextName>.integrations.{gcp_account,gcp_config_dir}
+// in config.toml (creating the context mapping when absent) and ensures instanceID is listed
+// under contexts.<contextName>.providers when that context already restricts providers.
+func UpsertContextGCPIntegration(path, contextName, gcpAccount, gcpConfigDir, instanceID string) error {
+	return UpsertGCPProviderSetup(path, contextName, gcpAccount, gcpConfigDir, instanceID, "", "")
+}
+
+func setScalarIfDifferent(mapping *yaml.Node, key, want string) bool {
+	for i := 0; i+1 < len(mapping.Content); i += 2 {
+		if mapping.Content[i].Value == key && mapping.Content[i+1].Kind == yaml.ScalarNode && mapping.Content[i+1].Value == want {
+			return false
+		}
+	}
+	mapping.Style = 0
+	setMappingValue(mapping, key, &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: want})
+	return true
+}
+
 // BootstrapInstanceIfUnconfigured atomically checks under Edit's advisory lock that root
 // defines no instances and no host backend section before seeding (instanceID, kind),
 // eliminating TOCTOU races during concurrent daemon setup.
@@ -456,6 +546,55 @@ func InstanceKind(path, instanceID string) (string, bool, error) {
 		}
 	}
 	return "", false, nil
+}
+
+// InstanceConfigValues returns the configured kind and scalar string configuration values
+// for instanceID in path's instances list, or ("", nil, false, nil) when absent.
+func InstanceConfigValues(path, instanceID string) (string, map[string]string, bool, error) {
+	_, doc, err := readDocument(path)
+	if err != nil {
+		return "", nil, false, err
+	}
+	if doc == nil || len(doc.Content) == 0 || doc.Content[0].Kind != yaml.MappingNode {
+		return "", nil, false, nil
+	}
+	root := doc.Content[0]
+	for i := 0; i+1 < len(root.Content); i += 2 {
+		if root.Content[i].Value != "instances" || root.Content[i+1].Kind != yaml.SequenceNode {
+			continue
+		}
+		for _, item := range root.Content[i+1].Content {
+			if item.Kind != yaml.MappingNode {
+				continue
+			}
+			var id, kind string
+			var cfgNode *yaml.Node
+			for j := 0; j+1 < len(item.Content); j += 2 {
+				switch item.Content[j].Value {
+				case "id":
+					id = item.Content[j+1].Value
+				case "kind":
+					kind = item.Content[j+1].Value
+				case "configuration":
+					if item.Content[j+1].Kind == yaml.MappingNode {
+						cfgNode = item.Content[j+1]
+					}
+				}
+			}
+			if id == instanceID {
+				vals := map[string]string{}
+				if cfgNode != nil {
+					for j := 0; j+1 < len(cfgNode.Content); j += 2 {
+						if cfgNode.Content[j+1].Kind == yaml.ScalarNode {
+							vals[cfgNode.Content[j].Value] = cfgNode.Content[j+1].Value
+						}
+					}
+				}
+				return kind, vals, true, nil
+			}
+		}
+	}
+	return "", nil, false, nil
 }
 
 // Edit applies mutate to the document at path and replaces the file

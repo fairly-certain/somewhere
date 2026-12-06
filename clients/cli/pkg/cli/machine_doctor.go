@@ -37,6 +37,9 @@ func newMachineDoctor(options *globalOptions, daemon daemonPaths, hostVersion st
 				return err
 			}
 			result, invErr := collectDaemonDoctor(cmd.Context(), access, localHostName(options.config), hostVersion, currentRole)
+			if home, homeErr := os.UserHomeDir(); homeErr == nil {
+				result.HostChecks = append(result.HostChecks, doctorGCPContextChecks(options.config, home, nil, nil)...)
+			}
 			if isDaemonNotInstalledErr(invErr) {
 				if structured(options.format) {
 					if renderErr := renderMachineDoctor(cmd, options, result); renderErr != nil {

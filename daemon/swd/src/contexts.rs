@@ -875,6 +875,74 @@ contexts:
             "acme-prod + TOKEN must never read acme's SOMEWHERE_CTX_ACME_PROD_TOKEN"
         );
 
+        // (f0) Context-pinned GCP isolation: missing isolated config dir fails closed and ignores
+        // ambient GCP_ACCESS_TOKEN; setting gcp_config_dir without gcp_account fails closed;
+        // unconfigured named context fails closed with setup hint.
+        let gcp_secrets = ContextScopedSecrets::new(
+            crate::gcp_token::HostSecrets {
+                environment: Arc::new(MapEnv(BTreeMap::from([(
+                    "GCP_ACCESS_TOKEN".into(),
+                    "ya29.ambient-should-not-leak".into(),
+                )]))),
+                store: Arc::new(MapStore(BTreeMap::new())),
+            },
+            BTreeMap::from([
+                (
+                    "personal".into(),
+                    ContextConfig {
+                        integrations: Some(sw_config::ContextIntegrationsConfig {
+                            gcp_account: Some("ratmreilly@gmail.com".into()),
+                            gcp_config_dir: Some("/nonexistent/personal/gcloud".into()),
+                            ..sw_config::ContextIntegrationsConfig::default()
+                        }),
+                        ..ContextConfig::default()
+                    },
+                ),
+                (
+                    "dir-only".into(),
+                    ContextConfig {
+                        integrations: Some(sw_config::ContextIntegrationsConfig {
+                            gcp_config_dir: Some("/tmp".into()),
+                            ..sw_config::ContextIntegrationsConfig::default()
+                        }),
+                        ..ContextConfig::default()
+                    },
+                ),
+                ("unconfigured".into(), ContextConfig::default()),
+            ]),
+        );
+        let personal_err = gcp_secrets
+            .secret_in_context("personal", "gcloud")
+            .await
+            .expect_err("pinned personal context must reject ambient token and missing dir");
+        assert!(personal_err.to_string().contains("does not exist"));
+
+        let mismatch_err = gcp_secrets
+            .secret_in_context("personal", "gcloud:work@example.com")
+            .await
+            .expect_err("mismatched explicit gcloud account must fail closed");
+        assert!(mismatch_err.to_string().contains("does not match context"));
+
+        let dir_only_err = gcp_secrets
+            .secret_in_context("dir-only", "gcloud")
+            .await
+            .expect_err("gcp_config_dir without gcp_account must fail closed");
+        assert!(
+            dir_only_err
+                .to_string()
+                .contains("without integrations.gcp_account")
+        );
+
+        let unconf_err = gcp_secrets
+            .secret_in_context("unconfigured", "gcloud")
+            .await
+            .expect_err("unconfigured named context must fail closed on gcloud");
+        assert!(
+            unconf_err
+                .to_string()
+                .contains("sw provider setup gcp --context unconfigured")
+        );
+
         // (f) Injective store path: slash-separated `{ns}/{account}/{field}` only.
         assert_eq!(
             secrets

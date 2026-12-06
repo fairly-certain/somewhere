@@ -63,6 +63,7 @@ pub struct ContextScopedSecrets {
     inner: crate::gcp_token::HostSecrets,
     contexts: BTreeMap<String, ContextConfig>,
     bindings: Option<Arc<dyn SecretReader>>,
+    home: Option<PathBuf>,
 }
 
 impl ContextScopedSecrets {
@@ -74,6 +75,7 @@ impl ContextScopedSecrets {
             inner,
             contexts,
             bindings: None,
+            home: None,
         }
     }
 
@@ -81,6 +83,82 @@ impl ContextScopedSecrets {
     pub fn with_bindings(mut self, bindings: Arc<dyn SecretReader>) -> Self {
         self.bindings = Some(bindings);
         self
+    }
+
+    #[must_use]
+    pub fn with_home(mut self, home: PathBuf) -> Self {
+        self.home = Some(home);
+        self
+    }
+
+    fn expand_context_dir(&self, raw: &str) -> Result<PathBuf, ProcessError> {
+        let trimmed = raw.trim();
+        if let Some(rest) = trimmed.strip_prefix("~/") {
+            if rest.is_empty() || rest.starts_with('/') {
+                return Err(ProcessError::Spawn {
+                    program: "gcloud".to_owned(),
+                    message: format!(
+                        "invalid gcp_config_dir {trimmed:?}: ~/ path must be relative"
+                    ),
+                });
+            }
+            let base = self
+                .home
+                .clone()
+                .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+                .ok_or_else(|| ProcessError::Spawn {
+                    program: "gcloud".to_owned(),
+                    message: format!("cannot expand {trimmed:?}: HOME directory is unset"),
+                })?;
+            return Ok(base.join(rest));
+        }
+        Ok(PathBuf::from(trimmed))
+    }
+
+    async fn read_gcloud_for_context(
+        &self,
+        ctx_str: &str,
+        cfg: Option<&ContextConfig>,
+        name: &str,
+    ) -> Option<Result<Vec<u8>, ProcessError>> {
+        let integrations = cfg.and_then(|c| c.integrations.as_ref())?;
+        let pinned_account = integrations
+            .gcp_account
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let raw_dir = integrations
+            .gcp_config_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if pinned_account.is_none() && raw_dir.is_none() {
+            return None;
+        }
+        // Fail closed if an isolated config dir is declared on a context without a pinned account
+        // and the caller did not specify `gcloud:<account>`.
+        if pinned_account.is_none() && name == "gcloud" {
+            return Some(Err(ProcessError::Spawn {
+                program: "gcloud".to_owned(),
+                message: format!(
+                    "context {ctx_str:?} sets integrations.gcp_config_dir without integrations.gcp_account (run `sw provider setup gcp --context {ctx_str}`)"
+                ),
+            }));
+        }
+        let expanded_dir = match raw_dir {
+            Some(dir) => match self.expand_context_dir(dir) {
+                Ok(p) => Some(p),
+                Err(e) => return Some(Err(e)),
+            },
+            None => None,
+        };
+        let options = crate::gcp_token::GcpTokenOptions {
+            pinned_account,
+            config_dir: expanded_dir.as_deref(),
+            context_name: Some(ctx_str),
+            reject_ambient_env_token: true,
+        };
+        Some(crate::gcp_token::fetch_with_options(name, &self.inner.environment, options).await)
     }
 
     async fn read_for_context(
@@ -93,13 +171,21 @@ impl ContextScopedSecrets {
             .filter(|c| !c.is_default())
             .map(ContextId::as_str)
             .unwrap_or("default");
-        if let Some(bindings) = &self.bindings {
-            if let Some(clean) = name.strip_prefix("binding:") {
-                return bindings.secret_in_context(ctx_str, clean).await;
+        if let Some(bindings) = &self.bindings
+            && let Some(clean) = name.strip_prefix("binding:")
+        {
+            return bindings.secret_in_context(ctx_str, clean).await;
+        }
+        if crate::gcp_token::is_gcloud_account(name) {
+            let cfg = self.contexts.get(ctx_str);
+            if let Some(res) = self.read_gcloud_for_context(ctx_str, cfg, name).await {
+                return res;
             }
-            if bindings.binding_meta(ctx_str, name).is_some() {
-                return bindings.secret_in_context(ctx_str, name).await;
-            }
+        }
+        if let Some(bindings) = &self.bindings
+            && bindings.binding_meta(ctx_str, name).is_some()
+        {
+            return bindings.secret_in_context(ctx_str, name).await;
         }
         let Some(ctx) = ctx.filter(|c| !c.is_default()) else {
             return self.inner.secret(name).await;
@@ -128,6 +214,16 @@ impl ContextScopedSecrets {
         }
         if cfg.is_some_and(|c| c.inherit_host_secrets) {
             return self.inner.secret(name).await;
+        }
+        if crate::gcp_token::is_gcloud_account(name) {
+            return Err(ProcessError::Spawn {
+                program: name.to_owned(),
+                message: format!(
+                    "no GCP account configured for context {:?} (run `sw provider setup gcp --context {}`)",
+                    ctx.as_str(),
+                    ctx.as_str()
+                ),
+            });
         }
         Err(ProcessError::Spawn {
             program: name.to_owned(),
@@ -195,10 +291,26 @@ impl SecretReader for ContextScopedSecrets {
         Box::pin(async move {
             let (ctx, ctx_str) = normalize_secret_context(context);
             let clean = binding.strip_prefix("binding:").unwrap_or(binding);
+            if let Some(bindings) = &self.bindings
+                && binding.starts_with("binding:")
+            {
+                return bindings.resolve_binding(&ctx_str, clean, expected).await;
+            }
+            // Context-pinned GCP integrations take precedence over unprefixed `gcloud` bindings
+            // so a host or context secret named `gcloud` cannot silently shadow the pinned identity.
+            if crate::gcp_token::is_gcloud_account(binding) {
+                let cfg = self.contexts.get(ctx_str.as_str());
+                if let Some(res) = self.read_gcloud_for_context(&ctx_str, cfg, binding).await {
+                    let bytes = res?;
+                    let mut resolved = ResolvedSecret::plain(bytes);
+                    if let Some(kind) = expected {
+                        resolved.kind = kind;
+                    }
+                    return Ok(resolved);
+                }
+            }
             if let Some(bindings) = &self.bindings {
-                if binding.starts_with("binding:")
-                    || bindings.binding_meta(&ctx_str, clean).is_some()
-                {
+                if bindings.binding_meta(&ctx_str, clean).is_some() {
                     return bindings.resolve_binding(&ctx_str, clean, expected).await;
                 }
                 if !is_legacy_secret_ref(binding) {
@@ -246,7 +358,8 @@ pub fn register_and_scope(
             crate::access::secrets(config, &paths.home, runner)?,
             config.contexts.clone(),
         )
-        .with_bindings(registry),
+        .with_bindings(registry)
+        .with_home(paths.home.clone()),
     );
     Ok(scoped)
 }

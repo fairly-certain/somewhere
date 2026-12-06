@@ -84,6 +84,10 @@ pub struct ContextIntegrationsConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aws_region: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gcp_account: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gcp_config_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url_domain: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub env_file: Option<String>,
@@ -166,6 +170,33 @@ pub fn valid_context_name(name: &str) -> bool {
         && bytes[1..]
             .iter()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+}
+
+/// Validates a Google Cloud account identifier (single `@` email without flags, whitespace, or control chars).
+pub fn valid_gcp_account(account: &str) -> bool {
+    if account.is_empty() || account.starts_with('-') {
+        return false;
+    }
+    let Some((local, domain)) = account.split_once('@') else {
+        return false;
+    };
+    if local.is_empty() || domain.is_empty() || domain.contains('@') {
+        return false;
+    }
+    account
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'@' | b'.' | b'-' | b'_' | b'+'))
+}
+
+/// Validates an isolated Google Cloud SDK config directory path (absolute or `~/<relative>` without control chars).
+pub fn valid_gcp_config_dir(dir: &str) -> bool {
+    if dir.is_empty() || dir.bytes().any(|b| b.is_ascii_control()) {
+        return false;
+    }
+    if let Some(rest) = dir.strip_prefix("~/") {
+        return !rest.is_empty() && !rest.starts_with('/');
+    }
+    dir.starts_with('/')
 }
 
 /// Parses `default_context` from host configuration if present.
@@ -307,6 +338,24 @@ pub(crate) fn validate_contexts(
             return Err(ConfigError::validation(format!(
                 "contexts.{name}.vpn.profile cannot be set when vpn.mode is none"
             )));
+        }
+        if let Some(integrations) = ctx.integrations.as_ref() {
+            if let Some(raw_acct) = integrations.gcp_account.as_deref() {
+                let acct = raw_acct.trim();
+                if !valid_gcp_account(acct) {
+                    return Err(ConfigError::validation(format!(
+                        "contexts.{name}.integrations.gcp_account {raw_acct:?} must be a valid Google account email without flags or whitespace"
+                    )));
+                }
+            }
+            if let Some(raw_dir) = integrations.gcp_config_dir.as_deref() {
+                let dir = raw_dir.trim();
+                if !valid_gcp_config_dir(dir) {
+                    return Err(ConfigError::validation(format!(
+                        "contexts.{name}.integrations.gcp_config_dir {raw_dir:?} must be an absolute or ~/ path without control characters"
+                    )));
+                }
+            }
         }
         crate::bundles::validate_bundle_map(&format!("contexts.{name}.bundles"), &ctx.bundles)?;
     }

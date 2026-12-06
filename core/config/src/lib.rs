@@ -39,7 +39,7 @@ pub use contexts::{
     ContextIntegrationsConfig, ContextSource, ContextVpnConfig, ContextVpnMode,
     REASON_CONTEXT_BOUNDARY_VIOLATION, ResolvedContext, active_context_path, clear_active_context,
     encode_namespace_env, read_active_context, resolve_context, valid_context_name,
-    write_active_context,
+    valid_gcp_account, write_active_context,
 };
 pub use format::{discover_workspace_blueprint, discover_workspace_config};
 pub use placement::{

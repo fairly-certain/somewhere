@@ -54,6 +54,8 @@ type ContextIntegrationsConfig struct {
 	AWSProfile       string `yaml:"aws_profile,omitempty" json:"aws_profile,omitempty"`
 	AWSSourceProfile string `yaml:"aws_source_profile,omitempty" json:"aws_source_profile,omitempty"`
 	AWSRegion        string `yaml:"aws_region,omitempty" json:"aws_region,omitempty"`
+	GCPAccount       string `yaml:"gcp_account,omitempty" json:"gcp_account,omitempty"`
+	GCPConfigDir     string `yaml:"gcp_config_dir,omitempty" json:"gcp_config_dir,omitempty"`
 	URLDomain        string `yaml:"url_domain,omitempty" json:"url_domain,omitempty"`
 	EnvFile          string `yaml:"env_file,omitempty" json:"env_file,omitempty"`
 	GuestUser        string `yaml:"guest_user,omitempty" json:"guest_user,omitempty"`

@@ -241,6 +241,7 @@ var commandClasses = map[string]commandClass{
 	"provider outdated":                   classLocal,
 	"provider rollback":                   classDaemon,
 	"provider search":                     classLocal,
+	"provider setup":                      classLocal,
 	"provider sign":                       classLocal,
 	"provider signer add":                 classLocal,
 	"provider signer list":                classLocal,

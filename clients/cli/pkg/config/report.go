@@ -276,6 +276,8 @@ func Schema() ([]byte, error) {
 						"aws_profile":         map[string]any{"type": "string"},
 						"aws_source_profile":  map[string]any{"type": "string"},
 						"aws_region":          map[string]any{"type": "string"},
+						"gcp_account":         map[string]any{"type": "string"},
+						"gcp_config_dir":      map[string]any{"type": "string"},
 					},
 				},
 				"workspace_dir":    map[string]any{"type": "string"},

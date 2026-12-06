@@ -27,6 +27,43 @@ const (
 
 var validContextNamePattern = regexp.MustCompile(`^[a-z][a-z0-9-]{0,62}$`)
 
+// ValidGCPAccount reports whether account is a safe single-@ Google account email
+// without flags, whitespace, or control characters.
+func ValidGCPAccount(account string) bool {
+	if account == "" || strings.HasPrefix(account, "-") {
+		return false
+	}
+	local, domain, ok := strings.Cut(account, "@")
+	if !ok || local == "" || domain == "" || strings.Contains(domain, "@") {
+		return false
+	}
+	for i := 0; i < len(account); i++ {
+		b := account[i]
+		if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') ||
+			b == '@' || b == '.' || b == '-' || b == '_' || b == '+' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+// ValidGCPConfigDir reports whether dir is a safe absolute or ~/<relative> path without control characters.
+func ValidGCPConfigDir(dir string) bool {
+	if dir == "" {
+		return false
+	}
+	for i := 0; i < len(dir); i++ {
+		if dir[i] < 0x20 || dir[i] == 0x7f {
+			return false
+		}
+	}
+	if rest, ok := strings.CutPrefix(dir, "~/"); ok {
+		return rest != "" && !strings.HasPrefix(rest, "/")
+	}
+	return strings.HasPrefix(dir, "/")
+}
+
 // ValidContextName reports whether name matches `^[a-z][a-z0-9-]{0,62}$`.
 func ValidContextName(name string) bool {
 	return validContextNamePattern.MatchString(name)
@@ -93,6 +130,16 @@ func validateContexts(defaultContext string, contexts map[string]ContextConfig) 
 			}
 			if strings.ContainsAny(ctx.Integrations.AWSSourceProfile, "[]\r\n\x00") {
 				return clierror.New("SW_CONFIG_VALIDATION_FAILED", fmt.Sprintf("contexts.%s.integrations.aws_source_profile must be a single INI profile name", name))
+			}
+			if ctx.Integrations.GCPAccount != "" {
+				if !ValidGCPAccount(strings.TrimSpace(ctx.Integrations.GCPAccount)) {
+					return clierror.New("SW_CONFIG_VALIDATION_FAILED", fmt.Sprintf("contexts.%s.integrations.gcp_account %q must be a valid Google account email without flags or whitespace", name, ctx.Integrations.GCPAccount))
+				}
+			}
+			if ctx.Integrations.GCPConfigDir != "" {
+				if !ValidGCPConfigDir(strings.TrimSpace(ctx.Integrations.GCPConfigDir)) {
+					return clierror.New("SW_CONFIG_VALIDATION_FAILED", fmt.Sprintf("contexts.%s.integrations.gcp_config_dir %q must be an absolute or ~/ path without control characters", name, ctx.Integrations.GCPConfigDir))
+				}
 			}
 		}
 		for bundleID, desired := range ctx.Bundles {
