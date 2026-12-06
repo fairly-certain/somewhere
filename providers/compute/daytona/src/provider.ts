@@ -27,6 +27,8 @@ import {
   ExecConcurrencyGuard,
   fetchOperationState,
   fetchWithEtag,
+  shouldUseOperationsLedger,
+  type OperationsLedgerOptions,
   cleanMetadata,
   FoundResult,
   inferResidencyFromRegion,
@@ -261,7 +263,7 @@ function sandboxToResource(sb: DaytonaSandbox, defaultMemMiB: number, address?: 
 }
 
 /** Runtime tuning for one provider process; tests pass small values. */
-export interface DaytonaRuntimeOptions {
+export interface DaytonaRuntimeOptions extends OperationsLedgerOptions {
   pollIntervalMs?: number;
   deleteWaitTimeoutMs?: number;
   deleteRetryAfterPolls?: number;
@@ -304,6 +306,7 @@ class DaytonaInstance implements ComputeInstance {
   private readonly guestExecReadyPollMs: number;
   private readonly guestExecProbeTimeoutSeconds: number;
   private readonly execGuard: ExecConcurrencyGuard;
+  private readonly operationsLedgerEnabled: boolean;
   /** Name -> {id, toolbox destination} for sandboxes last seen running; a subset of `sandboxCache`. */
   private readonly runningCache = new Map<string, { id: string; dest: string }>();
   private readonly sandboxCache: EventualConsistencyCache<DaytonaSandbox, SandboxLookupContext>;
@@ -315,6 +318,7 @@ class DaytonaInstance implements ComputeInstance {
     private readonly apiBase: string,
     runtime?: DaytonaRuntimeOptions,
   ) {
+    this.operationsLedgerEnabled = shouldUseOperationsLedger(apiBase, runtime);
     this.defaultSize = config.size ?? "small";
     this.defaultMemMiB = Math.round((config.memory_gib ?? DAYTONA_TIERS[this.defaultSize].memory_gib) * 1024);
     this.defaultTtlSeconds = (config.auto_stop_minutes ?? DEFAULT_AUTO_STOP_MINUTES) * 60;
@@ -461,6 +465,7 @@ class DaytonaInstance implements ComputeInstance {
         net: this.net,
         destination: DEST_API,
         path: `/operations/${encodeURIComponent(key)}`,
+        enabled: this.operationsLedgerEnabled,
         unauthorizedMessage: "Daytona rejected DAYTONA_API_KEY (HTTP 401 unauthorized)",
         signal,
       },
@@ -1343,7 +1348,7 @@ class DaytonaInstance implements ComputeInstance {
       json: {
         name: targetName,
         snapshot: request.capture,
-        ...(preserveId ? { preserveId } : {}),
+        ...(preserveId && this.operationsLedgerEnabled ? { preserveId } : {}),
         labels,
         autoStopInterval: this.config.auto_stop_minutes ?? DEFAULT_AUTO_STOP_MINUTES,
         ...(this.config.region ? { target: this.config.region } : {}),
@@ -1608,6 +1613,8 @@ export function createDaytonaProvider(
     guestExecReadyTimeoutMs: options?.guestExecReadyTimeoutMs,
     guestExecReadyPollMs: options?.guestExecReadyPollMs,
     guestExecProbeTimeoutSeconds: options?.guestExecProbeTimeoutSeconds,
+    enableOperationsLedger: options?.enableOperationsLedger,
+    disableOperationsLedger: options?.disableOperationsLedger,
   };
 
   return defineComputeProvider<DaytonaConfig, DaytonaInstance>({

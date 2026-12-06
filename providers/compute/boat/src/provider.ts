@@ -28,6 +28,8 @@ import {
   detachedLaunchCommandBytes,
   fetchOperationState,
   fetchWithEtag,
+  shouldUseOperationsLedger,
+  type OperationsLedgerOptions,
   cleanMetadata,
   SW_META_INSTANCE,
   formatBenchmarkNote,
@@ -141,7 +143,7 @@ function saysCommandTooLarge(said: string): boolean {
 const SAVED_SNAPSHOT_POLL_MS = 2_000;
 const SAVED_SNAPSHOT_WAIT_MS = 300_000;
 
-export interface BoatProviderOptions {
+export interface BoatProviderOptions extends OperationsLedgerOptions {
   base?: string;
   maxConcurrentExecGlobal?: number;
   maxConcurrentExecPerSandbox?: number;
@@ -399,6 +401,7 @@ class BoatInstance implements ComputeInstance {
   private readonly deleteSettleTimeoutMs: number;
   private readonly deleteSettlePollMs: number;
   private readonly execGuard: ExecConcurrencyGuard;
+  private readonly operationsLedgerEnabled: boolean;
 
   constructor(
     private readonly instanceId: string,
@@ -408,6 +411,7 @@ class BoatInstance implements ComputeInstance {
     private readonly clock?: Clock,
     runtimeOptions?: Omit<BoatProviderOptions, "base">,
   ) {
+    this.operationsLedgerEnabled = shouldUseOperationsLedger(baseUrl, runtimeOptions);
     this.defaultMemMiB = sizeToMemoryMiB(config.size);
     this.defaultTtlSeconds = config.ttl_seconds ?? DEFAULT_TTL_SECONDS;
     this.execGuard = new ExecConcurrencyGuard({
@@ -596,6 +600,7 @@ class BoatInstance implements ComputeInstance {
         net: this.net,
         destination: DESTINATION,
         path: `/operations/${encodeURIComponent(key)}`,
+        enabled: this.operationsLedgerEnabled,
         notFoundStatuses: [403],
         unauthorizedMessage: "boat.dev rejected the bearer token (401 unauthorized)",
         signal,

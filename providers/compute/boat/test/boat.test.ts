@@ -1313,7 +1313,7 @@ describe("provider-boat manifest and configuration", () => {
       },
     } as unknown as Net;
 
-    const app = createBoatProvider();
+    const app = createBoatProvider({ enableOperationsLedger: true });
     const clock = { now: () => new Date("2026-12-04T00:00:00Z"), isManual: () => true };
     const inst = await app.spec.configure({}, { instance: "boat-s", clock, net: fakeNet });
     const cx = (key: string) => ({

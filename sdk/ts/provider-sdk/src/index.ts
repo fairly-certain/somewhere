@@ -135,11 +135,13 @@ export {
   fetchOperationState,
   formatBenchmarkNote,
   isAllowedUnderHome,
+  isLoopbackUrl,
   pollOperation,
   readBenchmarkNote,
   resolveGuestWorkdir,
   scopeCapture,
   shellQuote,
+  shouldUseOperationsLedger,
   sleepAbortable,
   unscopeCapture,
   unscopeCaptureOrRefuse,
@@ -149,10 +151,32 @@ export {
   type FetchOperationStateOptions,
   type GuestRunCommandOptions,
   type OperationStateResult,
+  type OperationsLedgerOptions,
   type PollOperationOptions,
   type PollStepResult,
   type ReadBenchmarkNoteOptions,
 } from "./helpers.ts";
+
+export {
+  generateSelfSignedCert,
+  type SelfSignedCert,
+  type SelfSignedCertOptions,
+} from "./test-tls.ts";
+
+export {
+  createMockCloudServer,
+  isolatedShellEnv,
+  portableShellExec,
+  rewritePortableBinTrue,
+  type CreateMockCloudServerOptions,
+  type MockCloudAuthConfig,
+  type MockCloudFaultMatch,
+  type MockCloudOperation,
+  type MockCloudRequestContext,
+  type MockCloudServer,
+  type PortableShellExecOptions,
+  type PortableShellExecResult,
+} from "./test-cloud-mock.ts";
 
 export {
   AsyncSemaphore,

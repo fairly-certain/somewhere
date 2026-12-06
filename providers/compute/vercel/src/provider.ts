@@ -15,6 +15,8 @@ import {
   defineComputeProvider,
   fetchOperationState,
   fetchWithEtag,
+  shouldUseOperationsLedger,
+  type OperationsLedgerOptions,
   SW_META_ATTEMPT,
   cleanMetadata,
   FoundResult,
@@ -186,12 +188,15 @@ class VercelInstance implements ComputeInstance {
   private readonly metadataByName = new Map<string, Record<string, string>>();
   private readonly knownOwnedNames = new Set<string>();
   private readonly runningCache = new Map<string, string>();
+  private readonly operationsLedgerEnabled: boolean;
 
   constructor(
     private readonly instanceId: string,
     private readonly config: VercelConfig,
     private readonly net: Net,
+    operationsLedgerEnabled = false,
   ) {
+    this.operationsLedgerEnabled = operationsLedgerEnabled;
     this.defaultVcpus = config.vcpus ?? 2;
     this.defaultMemMiB = this.defaultVcpus * 2048;
     this.defaultTtlSeconds = Math.max(10, Math.round((config.timeout_ms ?? DEFAULT_TTL_SECONDS * 1000) / 1000));
@@ -275,6 +280,7 @@ class VercelInstance implements ComputeInstance {
         net: this.net,
         destination: DESTINATION,
         path: `/v2/sandboxes/operations/${encodeURIComponent(key)}${this.qs()}`,
+        enabled: this.operationsLedgerEnabled,
         unauthorizedMessage: "Vercel rejected VERCEL_TOKEN (HTTP 401)",
         signal,
       },
@@ -1295,8 +1301,13 @@ class VercelInstance implements ComputeInstance {
   }
 }
 
-export function createVercelProvider(options?: { base?: string }): ComputeProviderApp<VercelConfig, VercelInstance> {
+export interface VercelProviderOptions extends OperationsLedgerOptions {
+  base?: string;
+}
+
+export function createVercelProvider(options?: VercelProviderOptions): ComputeProviderApp<VercelConfig, VercelInstance> {
   const base = (options?.base ?? DEFAULT_VERCEL_BASE).replace(/\/+$/, "");
+  const operationsLedgerEnabled = shouldUseOperationsLedger(base, options);
   return defineComputeProvider<VercelConfig, VercelInstance>({
     kind: "vercel",
     package: { bundle: "sw-kind-vercel", version: "0.1.0", publisher: "forge" },
@@ -1328,7 +1339,7 @@ export function createVercelProvider(options?: { base?: string }): ComputeProvid
       inFlight: 4,
     },
     configure(config, setup) {
-      return new VercelInstance(setup.instance, config, setup.net);
+      return new VercelInstance(setup.instance, config, setup.net, operationsLedgerEnabled);
     },
   });
 }

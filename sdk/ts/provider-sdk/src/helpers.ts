@@ -264,6 +264,11 @@ export interface FetchOperationHttpOptions<TOp = unknown> {
   destination: string;
   /** Relative path to GET (e.g. `/operations/${encodeURIComponent(key)}`). */
   path: string;
+  /**
+   * Set to `false` to skip speculative `/operations/:key` HTTP lookups (for cloud providers
+   * whose real upstream API has no `/operations` endpoint). Defaults to `true`.
+   */
+  enabled?: boolean;
   headers?: Array<[string, string]> | Record<string, string>;
   /** Extra HTTP status codes treated as not-found besides 404 (e.g. `[403]`). */
   notFoundStatuses?: readonly number[];
@@ -273,6 +278,48 @@ export interface FetchOperationHttpOptions<TOp = unknown> {
   parseOperation?: (res: HttpResponse) => TOp;
   signal?: AbortSignal;
   timeoutMs?: number;
+}
+
+export interface OperationsLedgerOptions {
+  /** Explicitly opt in to speculative `/operations/:key` lookups (and mock `preserveId` hints). */
+  enableOperationsLedger?: boolean;
+  /** Explicitly opt out of speculative `/operations/:key` lookups; takes precedence over opt-in and loopback. */
+  disableOperationsLedger?: boolean;
+}
+
+/**
+ * True when `rawUrl` targets a loopback address (`127.0.0.1`, `localhost`, `*.localhost`, or `::1`).
+ */
+export function isLoopbackUrl(rawUrl: string | undefined): boolean {
+  if (!rawUrl) return false;
+  try {
+    const host = new URL(rawUrl).hostname.toLowerCase();
+    return host === "127.0.0.1" || host === "localhost" || host === "::1" || host === "[::1]" || host.endsWith(".localhost");
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Decides whether a cloud provider without a native upstream `/operations/:key` endpoint should
+ * issue synthetic operation-ledger probes (and send mock-only `preserveId` hints):
+ *
+ * 1. `options.disableOperationsLedger === true` -> `false`
+ * 2. `typeof options.enableOperationsLedger === "boolean"` -> that value
+ * 3. `SW_PROVIDER_OPERATIONS_LEDGER` env (`"1"`/`"true"` -> `true`, `"0"`/`"false"` -> `false`)
+ * 4. `isLoopbackUrl(baseUrl)` -> `true` for local mock/`sw-conform` servers, `false` in production.
+ */
+export function shouldUseOperationsLedger(
+  baseUrl: string | undefined,
+  options?: OperationsLedgerOptions,
+  env: Record<string, string | undefined> = process.env,
+): boolean {
+  if (options?.disableOperationsLedger === true) return false;
+  if (typeof options?.enableOperationsLedger === "boolean") return options.enableOperationsLedger;
+  const rawEnv = env.SW_PROVIDER_OPERATIONS_LEDGER?.trim().toLowerCase();
+  if (rawEnv === "1" || rawEnv === "true") return true;
+  if (rawEnv === "0" || rawEnv === "false") return false;
+  return isLoopbackUrl(baseUrl);
 }
 
 export interface FetchOperationInventoryOptions {
@@ -321,31 +368,37 @@ export async function fetchOperationState<TOp = unknown>(
 
   if (options.http) {
     const h = options.http;
-    const res = await h.net.http(h.destination, {
-      method: "GET",
-      path: h.path,
-      headers: h.headers,
-      signal: h.signal,
-      timeoutMs: h.timeoutMs,
-    });
-    if (res.status === 401) {
-      throw new Refusal(
-        Reason.SW_PROVIDER_CREDENTIALS_EXPIRED,
-        h.unauthorizedMessage ?? `${h.destination} rejected credentials (HTTP 401)`,
-      );
-    }
-    if (res.status === 200) {
-      const operation = h.parseOperation ? h.parseOperation(res) : res.json<TOp>();
-      return { found: true, source: "endpoint", operation };
-    }
-    const notFound = res.status === 404 || Boolean(h.notFoundStatuses?.includes(res.status));
-    if (notFound) {
-      httpRevision = parseRevisionFromBody(res);
+    if (h.enabled === false) {
       if (!options.inventory || !options.fallbackToInventory) {
-        return { found: false, source: "endpoint", revision: httpRevision };
+        return { found: false, source: "endpoint" };
       }
     } else {
-      throw new Error(`GET ${h.path} returned HTTP ${res.status}`);
+      const res = await h.net.http(h.destination, {
+        method: "GET",
+        path: h.path,
+        headers: h.headers,
+        signal: h.signal,
+        timeoutMs: h.timeoutMs,
+      });
+      if (res.status === 401) {
+        throw new Refusal(
+          Reason.SW_PROVIDER_CREDENTIALS_EXPIRED,
+          h.unauthorizedMessage ?? `${h.destination} rejected credentials (HTTP 401)`,
+        );
+      }
+      if (res.status === 200) {
+        const operation = h.parseOperation ? h.parseOperation(res) : res.json<TOp>();
+        return { found: true, source: "endpoint", operation };
+      }
+      const notFound = res.status === 404 || Boolean(h.notFoundStatuses?.includes(res.status));
+      if (notFound) {
+        httpRevision = parseRevisionFromBody(res);
+        if (!options.inventory || !options.fallbackToInventory) {
+          return { found: false, source: "endpoint", revision: httpRevision };
+        }
+      } else {
+        throw new Error(`GET ${h.path} returned HTTP ${res.status}`);
+      }
     }
   }
 

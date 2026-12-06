@@ -532,4 +532,59 @@ describe("provider-vercel manifest, lifecycle, and economics", () => {
       expect(truncatedCount).toBe(1);
     }
   });
+
+  test("sends zero /operations/ probes on production api.vercel.com or when enableOperationsLedger is false", async () => {
+    const mk = (status: number, body: unknown): HttpResponse => {
+      const text = JSON.stringify(body);
+      return {
+        status,
+        headers: [],
+        body: new TextEncoder().encode(text),
+        text: () => text,
+        json: <T>() => JSON.parse(text) as T,
+        header: () => undefined,
+      };
+    };
+    const seenPaths: string[] = [];
+    const fakeNet = {
+      async http(_dest: string, req: { method: string; path: string }): Promise<HttpResponse> {
+        seenPaths.push(`${req.method} ${req.path}`);
+        if (req.path.includes("/operations/")) {
+          throw new Error(`unexpected speculative operations probe: ${req.path}`);
+        }
+        if (req.method === "GET" && req.path.startsWith("/v2/sandboxes?")) {
+          return mk(200, { sandboxes: [] });
+        }
+        if (req.method === "POST" && req.path.startsWith("/v2/sandboxes?")) {
+          return mk(200, {
+            sandbox: { name: "vc-prod", status: "running", currentSessionId: "sbx_1", generation: 1 },
+            session: { id: "sbx_1", status: "running" },
+            routes: [],
+          });
+        }
+        if (req.method === "GET" && req.path.startsWith("/v2/sandboxes/sessions/sbx_1")) {
+          return mk(200, { session: { id: "sbx_1", status: "running" } });
+        }
+        return mk(404, {});
+      },
+    } as unknown as Net;
+
+    const app = createVercelProvider({ base: "https://127.0.0.1:9999", enableOperationsLedger: false });
+    const inst = await app.spec.configure(
+      { team_id: "team_1", project_id: "prj_1" },
+      { instance: "vercel-prod", clock: { now: () => new Date(), isManual: () => false }, net: fakeNet },
+    );
+    const fx = (key: string) => ({
+      attempt: { operation: key, restart: 0, fence: 1 },
+      key,
+      daemon: {},
+      capability: "create",
+      signal: new AbortController().signal,
+      metadata: {},
+    });
+    const alloc = await inst.allocate!(fx("k-vc-1"), { name: "vc-prod", spec: {} });
+    expect(alloc.resource.name).toBe("vc-prod");
+    await inst.lookup!(fx("k-vc-1"), { verb: "allocate", request: { name: "vc-prod", spec: {} } });
+    expect(seenPaths.filter((p) => p.includes("/operations/"))).toEqual([]);
+  });
 });

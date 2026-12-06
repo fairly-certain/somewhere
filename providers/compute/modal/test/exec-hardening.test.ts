@@ -227,7 +227,7 @@ describe("provider-modal exec hardening: readiness probing", () => {
       },
     } as unknown as Net;
 
-    const inst = await configure({ guestExecReadyPollMs: 1 }, net);
+    const inst = await configure({ guestExecReadyPollMs: 1, enableOperationsLedger: true }, net);
     const alloc = await inst.allocate!(
       { ...execCx("k-alloc"), capability: "create" },
       { name: "m1", spec: {} },
@@ -256,7 +256,7 @@ describe("provider-modal exec hardening: readiness probing", () => {
       },
     } as unknown as Net;
 
-    const inst = await configure({ guestExecReadyPollMs: 1 }, net);
+    const inst = await configure({ guestExecReadyPollMs: 1, enableOperationsLedger: true }, net);
     const alloc = await inst.allocate!({ ...execCx("k-replayed"), capability: "create" }, { name: "m1", spec: {} });
     expect(alloc.repeated).toBe(true);
     expect(probes).toBe(1);
@@ -387,7 +387,7 @@ describe("provider-modal exec hardening: readiness probing", () => {
       },
     } as unknown as Net;
 
-    const inst = await configure({ guestExecReadyPollMs: 1 }, net);
+    const inst = await configure({ guestExecReadyPollMs: 1, enableOperationsLedger: true }, net);
 
     const alloc = await inst.allocate!(
       { ...execCx("k-stopped"), capability: "create" },

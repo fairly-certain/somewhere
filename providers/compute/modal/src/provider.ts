@@ -24,6 +24,8 @@ import {
   ExecConcurrencyGuard,
   fetchOperationState,
   fetchWithEtag,
+  shouldUseOperationsLedger,
+  type OperationsLedgerOptions,
   cleanMetadata,
   FoundResult,
   inferResidencyFromRegion,
@@ -125,7 +127,7 @@ export interface ModalConfig {
   benchmark_history_path?: string;
 }
 
-export interface ModalProviderOptions {
+export interface ModalProviderOptions extends OperationsLedgerOptions {
   base?: string;
   /** In-flight guest execs allowed across the whole bridge instance. */
   maxConcurrentExecGlobal?: number;
@@ -271,6 +273,7 @@ class ModalInstance implements ComputeInstance {
   private readonly guestExecReadyTimeoutMs: number;
   private readonly guestExecReadyPollMs: number;
   private readonly guestExecProbeTimeoutSeconds: number;
+  private readonly operationsLedgerEnabled: boolean;
 
   constructor(
     private readonly instanceId: string,
@@ -279,6 +282,7 @@ class ModalInstance implements ComputeInstance {
     private readonly baseUrl: string,
     runtimeOptions?: Omit<ModalProviderOptions, "base">,
   ) {
+    this.operationsLedgerEnabled = shouldUseOperationsLedger(baseUrl, runtimeOptions);
     this.defaultSize = config.size ?? "small";
     this.defaultMemMiB = config.memory_mib ?? MODAL_TIERS[this.defaultSize].memory_mib;
     this.defaultTtlSeconds = config.timeout_seconds ?? DEFAULT_TTL_SECONDS;
@@ -365,6 +369,7 @@ class ModalInstance implements ComputeInstance {
         net: this.net,
         destination: DESTINATION,
         path: `/v1/operations/${encodeURIComponent(key)}`,
+        enabled: this.operationsLedgerEnabled,
         unauthorizedMessage: "Modal bridge rejected MODAL_BRIDGE_TOKEN (401)",
         signal,
       },
@@ -982,7 +987,7 @@ class ModalInstance implements ComputeInstance {
       json: {
         name: targetName,
         from_snapshot_id: rawSnapId,
-        ...(preserveId ? { preserve_id: preserveId } : {}),
+        ...(preserveId && this.operationsLedgerEnabled ? { preserve_id: preserveId } : {}),
         cpu: this.config.cpu ?? tier.cpu,
         memory_mib: memoryMib,
         timeout_seconds: Math.max(60, Math.round(cx.ttlSeconds ?? this.defaultTtlSeconds)),

@@ -343,7 +343,7 @@ describe("provider-boat command size", () => {
           return mkResp(status, bodyJson);
         },
       } as unknown as Net;
-      const inst = await createBoatProvider().spec.configure({}, { instance: INSTANCE, clock, net });
+      const inst = await createBoatProvider({ enableOperationsLedger: true }).spec.configure({}, { instance: INSTANCE, clock, net });
       const err = await caught(
         inst.run!(fx(`k-${status}`), { machine: "m1", argv: ["true"], dir: "home", timeoutMs: 10_000, timeoutRaw: "PT10S" }, collect().output),
       );
@@ -630,7 +630,7 @@ describe("provider-boat delete of a sandbox that is still archiving", () => {
           return mkResp(200, { sandboxes: [] });
         },
       } as unknown as Net;
-      const inst = await createBoatProvider().spec.configure({}, { instance: INSTANCE, clock, net });
+      const inst = await createBoatProvider({ enableOperationsLedger: true }).spec.configure({}, { instance: INSTANCE, clock, net });
       const found = await inst.lookup!(fx("k"), { verb: "delete", request: { id: "bx_x", generation: 1 } });
       expect([c.name, found.kind]).toEqual([c.name, c.adopts ? "completed" : "absent"]);
       if (!c.adopts && (c.first as { method: string }).method !== "DELETE") expect(reads).toEqual(["/operations/k"]);

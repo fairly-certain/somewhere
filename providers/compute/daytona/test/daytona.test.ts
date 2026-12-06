@@ -748,7 +748,7 @@ describe("provider-daytona manifest, routing, and economics", () => {
     const sb = { id: "sb-stuck", state: "stopped", generation: 1, labels: { "sw.instance": "dt", "sw.name": "m1" } };
     let stillAlive = true;
     const opLedger = new Map<string, unknown>();
-    const app = createDaytonaProvider({ pollIntervalMs: 5, deleteWaitTimeoutMs: 40, deleteRetryAfterPolls: 2 });
+    const app = createDaytonaProvider({ pollIntervalMs: 5, deleteWaitTimeoutMs: 40, deleteRetryAfterPolls: 2, enableOperationsLedger: true });
     const net = {
       async http(_dest: string, req: { method: string; path: string; headers?: Record<string, string> }): Promise<HttpResponse> {
         if (req.method === "GET" && req.path === "/sandbox") {
@@ -1171,5 +1171,89 @@ describe("provider-daytona manifest, routing, and economics", () => {
       await mock.close();
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  test("sends zero /operations/ probes and omits preserveId on non-loopback production URLs", async () => {
+    const mk = (status: number, body: unknown): HttpResponse => {
+      const text = JSON.stringify(body);
+      return {
+        status,
+        headers: [],
+        body: new TextEncoder().encode(text),
+        text: () => text,
+        json: <T>() => JSON.parse(text) as T,
+        header: () => undefined,
+      };
+    };
+    const seenPaths: string[] = [];
+    const createPayloads: Array<Record<string, unknown>> = [];
+    let sb: Record<string, unknown> | undefined = {
+      id: "dt-prod-1",
+      name: "prod-box",
+      state: "stopped",
+      generation: 1,
+      labels: { "sw.instance": "dt-prod", "sw.name": "prod-box" },
+    };
+    const fakeNet = {
+      async http(_dest: string, req: { method: string; path: string; json?: Record<string, unknown> }): Promise<HttpResponse> {
+        seenPaths.push(`${req.method} ${req.path}`);
+        if (req.path.startsWith("/operations/")) {
+          throw new Error(`unexpected speculative operations probe: ${req.path}`);
+        }
+        if (req.method === "GET" && req.path === "/sandbox") return mk(200, { items: sb ? [sb] : [] });
+        if (req.method === "GET" && req.path === "/sandbox/dt-prod-1") return sb ? mk(200, sb) : mk(404, { message: "not found" });
+        if (req.method === "POST" && req.path === "/sandbox/dt-prod-1/start") {
+          sb = { ...sb!, state: "started", generation: 2 };
+          return mk(200, sb);
+        }
+        if (req.method === "POST" && req.path === "/sandbox/dt-prod-1/stop") {
+          sb = { ...sb!, state: "stopped", generation: 3 };
+          return mk(200, sb);
+        }
+        if (req.method === "POST" && req.path === "/sandbox/dt-prod-1/snapshot") {
+          return mk(200, sb);
+        }
+        if (req.method === "GET" && req.path === "/snapshots") {
+          return mk(200, { items: [{ id: "snap-1", name: "forge-dt-prod-snap1" }] });
+        }
+        if (req.method === "DELETE" && req.path === "/sandbox/dt-prod-1") {
+          const old = sb;
+          sb = undefined;
+          return mk(200, old ?? {});
+        }
+        if (req.method === "POST" && req.path === "/sandbox") {
+          createPayloads.push(req.json ?? {});
+          sb = { id: "dt-prod-2", name: "prod-box", state: "stopped", generation: 1, labels: req.json?.labels };
+          return mk(200, sb);
+        }
+        if (req.method === "POST" && req.path.endsWith("/process/execute")) {
+          return mk(200, { exitCode: 0, result: "" });
+        }
+        return mk(404, {});
+      },
+    } as unknown as Net;
+
+    const app = createDaytonaProvider({ pollIntervalMs: 5, deleteWaitTimeoutMs: 500, guestExecReadyPollMs: 5 });
+    const inst = await app.spec.configure(
+      { size: "small" },
+      { instance: "dt-prod", clock: { now: () => new Date(), isManual: () => false }, net: fakeNet },
+    );
+    const fx = (key: string) => ({
+      attempt: { operation: key, restart: 0, fence: 1 },
+      key,
+      daemon: {},
+      capability: "test",
+      signal: new AbortController().signal,
+    });
+
+    await inst.start!(fx("k-start"), { resource: "prod-box", generation: 1 });
+    await inst.stop!(fx("k-stop"), { resource: "prod-box", generation: 2 });
+    await inst.capture!(fx("k-cap"), { resource: "prod-box", generation: 3 });
+    await inst.restore!(fx("k-res"), { capture: "forge-dt-prod-snap1", into: { in_place: { resource: "prod-box", generation: 3 } } });
+    await inst.lookup!(fx("k-lookup"), { verb: "allocate", request: { name: "prod-box", spec: {} } });
+
+    expect(seenPaths.filter((p) => p.includes("/operations/"))).toEqual([]);
+    expect(createPayloads.length).toBe(1);
+    expect("preserveId" in createPayloads[0]!).toBe(false);
   });
 });

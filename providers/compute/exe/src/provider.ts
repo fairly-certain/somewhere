@@ -14,6 +14,8 @@ import {
   defaultLookupByAttempt,
   defineComputeProvider,
   fetchOperationState,
+  shouldUseOperationsLedger,
+  type OperationsLedgerOptions,
   SW_META_ACCOUNT_SCOPE,
   SW_META_ATTEMPT,
   SW_META_INSTANCE,
@@ -370,13 +372,17 @@ class ExeInstance implements ComputeInstance {
   private readonly guestExecReadyTimeoutMs: number;
   private readonly guestExecReadyPollMs: number;
   private readonly guestExecProbeTimeoutSeconds: number;
+  private readonly operationsLedgerEnabled: boolean;
 
   constructor(
     private readonly instanceId: string,
     private readonly config: ExeConfig,
     private readonly net: Net,
-    runtimeOptions: Required<Omit<ExeProviderOptions, "base">>,
+    runtimeOptions: Required<Omit<ExeProviderOptions, "base" | "enableOperationsLedger" | "disableOperationsLedger">> & {
+      operationsLedgerEnabled: boolean;
+    },
   ) {
+    this.operationsLedgerEnabled = runtimeOptions.operationsLedgerEnabled;
     this.defaultCpu = config.cpu ?? 2;
     this.defaultMemGiB = config.memory_gib ?? 8;
     this.defaultMemMiB = this.defaultMemGiB * 1024;
@@ -483,6 +489,7 @@ class ExeInstance implements ComputeInstance {
         net: this.net,
         destination: DESTINATION,
         path: `/v1/operations/${encodeURIComponent(key)}`,
+        enabled: this.operationsLedgerEnabled,
         notFoundStatuses: [403, 405],
         unauthorizedMessage: "exe.dev rejected credentials (401)",
         signal,
@@ -1529,7 +1536,7 @@ class ExeInstance implements ComputeInstance {
   }
 }
 
-export interface ExeProviderOptions {
+export interface ExeProviderOptions extends OperationsLedgerOptions {
   base?: string;
   /** In-flight guest execs allowed across the whole instance. */
   maxConcurrentExecGlobal?: number;
@@ -1550,13 +1557,16 @@ export function createExeProvider(options?: ExeProviderOptions): ComputeProvider
   const maxConcurrentExecPerSandbox =
     options?.maxConcurrentExecPerSandbox ??
     Math.max(DEFAULT_MAX_CONCURRENT_EXEC_PER_SANDBOX, STAGE_STDIN_CONCURRENCY);
-  const runtimeOptions: Required<Omit<ExeProviderOptions, "base">> = {
+  const runtimeOptions: Required<Omit<ExeProviderOptions, "base" | "enableOperationsLedger" | "disableOperationsLedger">> & {
+    operationsLedgerEnabled: boolean;
+  } = {
     maxConcurrentExecGlobal: options?.maxConcurrentExecGlobal ?? DEFAULT_MAX_CONCURRENT_EXEC_GLOBAL,
     maxConcurrentExecPerSandbox,
     execSemaphoreWaitMs: options?.execSemaphoreWaitMs ?? DEFAULT_EXEC_SEMAPHORE_WAIT_MS,
     guestExecReadyTimeoutMs: options?.guestExecReadyTimeoutMs ?? DEFAULT_GUEST_EXEC_READY_TIMEOUT_MS,
     guestExecReadyPollMs: options?.guestExecReadyPollMs ?? DEFAULT_GUEST_EXEC_READY_POLL_MS,
     guestExecProbeTimeoutSeconds: options?.guestExecProbeTimeoutSeconds ?? DEFAULT_GUEST_EXEC_PROBE_TIMEOUT_SECONDS,
+    operationsLedgerEnabled: shouldUseOperationsLedger(base, options),
   };
   return defineComputeProvider<ExeConfig, ExeInstance>({
     kind: "exe",
