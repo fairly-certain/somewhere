@@ -1,0 +1,508 @@
+//! Stateful property tests (`proptest!`) for multi-context bundle lifecycle invariants:
+//! - Context-scoped `stop_in_context` and `release_start_in_context` never touch sibling
+//!   contexts' running processes or persisted Generation pins.
+//! - Concurrent `Start` while `UpgradeGuard` is held is always refused with `SW_MODULE_STATE`.
+//! - Provider hot-upgrade from `ctx` is refused with `SW_MODULE_STATE` whenever any sibling
+//!   context has a running process for that bundle.
+//! - Reloading the persisted context-generations snapshot from disk always matches the live
+//!   `(bundle, ContextId) -> Digest` map.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::{Arc, PoisonError};
+
+use proptest::prelude::*;
+use proptest::test_runner::{Config as ProptestConfig, RngSeed};
+use serde_json::json;
+use sw_bundle::Forbidden;
+use sw_compute::{
+    Clock, Deps, InstanceConfig, InstanceId, InstanceRegistry, ProviderKind, SystemClock,
+};
+use sw_core::DaemonSlot;
+use sw_digest::{Bundle as BundleKind, Digest};
+use sw_kernel::{ContextId, OperationId, reason};
+
+use crate::Settings;
+use crate::confine::Confine;
+use crate::host::Process;
+use crate::installed::Installed;
+use crate::lifecycle_ext::{UpgradeGuard, load_context_generations};
+use crate::modules::{Modules, ProcessKey, Running};
+use crate::roles::Roles;
+use crate::scope::Ceilings;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum BundleChoice {
+    Alpha,
+    Beta,
+}
+
+impl BundleChoice {
+    const ALL: [Self; 2] = [Self::Alpha, Self::Beta];
+
+    fn id(self) -> &'static str {
+        match self {
+            Self::Alpha => "bundle-alpha",
+            Self::Beta => "bundle-beta",
+        }
+    }
+
+    fn kind(self) -> &'static str {
+        match self {
+            Self::Alpha => "alpha",
+            Self::Beta => "beta",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum CtxChoice {
+    Default,
+    Personal,
+    Work,
+}
+
+impl CtxChoice {
+    const ALL: [Self; 3] = [Self::Default, Self::Personal, Self::Work];
+
+    fn context_id(self) -> ContextId {
+        match self {
+            Self::Default => ContextId::default(),
+            Self::Personal => "personal".parse().expect("personal"),
+            Self::Work => "work".parse().expect("work"),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum Cmd {
+    Start {
+        bundle: BundleChoice,
+        ctx: CtxChoice,
+        gen_idx: usize,
+    },
+    StopInContext {
+        bundle: BundleChoice,
+        ctx: CtxChoice,
+    },
+    ReleaseStartInContext {
+        bundle: BundleChoice,
+        ctx: CtxChoice,
+        target_ctx: CtxChoice,
+    },
+    BeginUpgrade {
+        bundle: BundleChoice,
+    },
+    EndUpgrade {
+        bundle: BundleChoice,
+    },
+    CheckUpgrade {
+        bundle: BundleChoice,
+        target_ctx: CtxChoice,
+    },
+    ReloadSnapshotFromDisk,
+}
+
+fn arb_bundle() -> impl Strategy<Value = BundleChoice> {
+    prop_oneof![Just(BundleChoice::Alpha), Just(BundleChoice::Beta)]
+}
+
+fn arb_ctx() -> impl Strategy<Value = CtxChoice> {
+    prop_oneof![
+        Just(CtxChoice::Default),
+        Just(CtxChoice::Personal),
+        Just(CtxChoice::Work),
+    ]
+}
+
+fn arb_cmd() -> impl Strategy<Value = Cmd> {
+    prop_oneof![
+        (arb_bundle(), arb_ctx(), 0usize..=1usize).prop_map(|(bundle, ctx, gen_idx)| Cmd::Start {
+            bundle,
+            ctx,
+            gen_idx,
+        }),
+        (arb_bundle(), arb_ctx()).prop_map(|(bundle, ctx)| Cmd::StopInContext { bundle, ctx }),
+        (arb_bundle(), arb_ctx(), arb_ctx()).prop_map(|(bundle, ctx, target_ctx)| {
+            Cmd::ReleaseStartInContext {
+                bundle,
+                ctx,
+                target_ctx,
+            }
+        }),
+        arb_bundle().prop_map(|bundle| Cmd::BeginUpgrade { bundle }),
+        arb_bundle().prop_map(|bundle| Cmd::EndUpgrade { bundle }),
+        (arb_bundle(), arb_ctx())
+            .prop_map(|(bundle, target_ctx)| Cmd::CheckUpgrade { bundle, target_ctx }),
+        Just(Cmd::ReloadSnapshotFromDisk),
+    ]
+}
+
+fn write_bundle_gen(dir: &Path, bundle: BundleChoice, gen_idx: usize) -> Installed {
+    use std::os::unix::fs::PermissionsExt;
+
+    let cfg_schema = json!({"type": "object"});
+    let cfg_digest = sw_digest::digest::<sw_digest::Schema>(&cfg_schema.to_string())
+        .expect("digest")
+        .to_string();
+    let version = if gen_idx == 0 { "1.0.0" } else { "2.0.0" };
+    let manifest_json = json!({
+        "bundle": bundle.id(),
+        "version": version,
+        "publisher": "somewhere",
+        "host": "subprocess",
+        "host_protocol": {"min": 2, "max": 2},
+        "platforms": ["any"],
+        "configuration": cfg_digest,
+        "secrets": [],
+        "devices": [],
+        "permissions": [],
+        "network": [],
+        "optional": [],
+        "requires": [],
+        "limits": {"in_flight": 1},
+        "provider": {
+            "kind": bundle.kind(),
+            "configuration": cfg_digest,
+            "verbs": ["inventory"],
+            "constraints": {
+                "architectures": ["amd64"],
+                "isolation": "container",
+                "persistence": "persistent",
+                "allocation": "allocate"
+            },
+            "class": "evidence_only",
+            "ready": [],
+            "sockets": [],
+            "narrowing": {},
+            "sealed": {"pointers": [], "pattern": "."}
+        },
+        "provides": []
+    });
+    let schemas_json = json!({ cfg_digest: cfg_schema });
+    let exec_bytes = format!("#!/bin/sh\n# {} gen {gen_idx}\nexit 0\n", bundle.id());
+    let exec_hex: String = <sha2::Sha256 as sha2::Digest>::digest(exec_bytes.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    std::fs::create_dir_all(dir).expect("gen dir");
+    std::fs::write(dir.join("manifest.json"), manifest_json.to_string()).expect("manifest");
+    std::fs::write(dir.join("schemas.json"), schemas_json.to_string()).expect("schemas");
+    let executable = dir.join(bundle.id());
+    std::fs::write(&executable, exec_bytes).expect("write exe");
+    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+    std::fs::write(
+        dir.join("install.json"),
+        json!({
+            "executable": bundle.id(),
+            "executable_sha256": exec_hex,
+            "trust": "trusted"
+        })
+        .to_string(),
+    )
+    .expect("install");
+    crate::installed::read(dir).expect("read installed")
+}
+
+struct Fixture {
+    modules: Arc<Modules>,
+    work_dir: std::path::PathBuf,
+    installed: BTreeMap<(BundleChoice, usize), Installed>,
+}
+
+fn build_fixture(root: &Path) -> Fixture {
+    let bundles_dir = root.join("bundles");
+    let alt_dir = root.join("alt-bundles");
+    let work_dir = root.join("work");
+    let state_dir = root.join("state");
+    let config_dir = root.join("config");
+    std::fs::create_dir_all(&bundles_dir).expect("bundles");
+    std::fs::create_dir_all(&alt_dir).expect("alt-bundles");
+    std::fs::create_dir_all(&work_dir).expect("work");
+    std::fs::create_dir_all(&state_dir).expect("state");
+    std::fs::create_dir_all(&config_dir).expect("config");
+
+    let mut installed_vec = Vec::new();
+    let mut installed_map = BTreeMap::new();
+    let mut active_generations = BTreeMap::new();
+
+    for bundle in BundleChoice::ALL {
+        let gen0 = write_bundle_gen(&bundles_dir.join(bundle.id()), bundle, 0);
+        let gen1 = write_bundle_gen(&alt_dir.join(bundle.id()), bundle, 1);
+        active_generations.insert(bundle.id().to_owned(), gen0.generation);
+        installed_vec.push(gen0.clone());
+        installed_vec.push(gen1.clone());
+        installed_map.insert((bundle, 0), gen0);
+        installed_map.insert((bundle, 1), gen1);
+    }
+
+    let providers =
+        crate::provider::providers(&bundles_dir, Forbidden::default(), &Ceilings::default());
+    for bundle in BundleChoice::ALL {
+        for ctx in CtxChoice::ALL {
+            let id_str = format!("{}-{:?}", bundle.kind(), ctx).to_ascii_lowercase();
+            providers.bind_instance_context(
+                InstanceId::new(id_str).expect("instance id"),
+                ctx.context_id(),
+            );
+        }
+    }
+
+    // Configure every (bundle, context) provider session so start/upgrade checks target
+    // lifecycle state & upgrade guards cleanly.
+    let mut registry = InstanceRegistry::new();
+    for fac in providers.factories() {
+        registry.register(fac).expect("register routing factory");
+    }
+    let deps = Deps::clock(Arc::new(SystemClock));
+    for bundle in BundleChoice::ALL {
+        for ctx in CtxChoice::ALL {
+            let id_str = format!("{}-{:?}", bundle.kind(), ctx).to_ascii_lowercase();
+            let _ = providers.ensure_session_in(bundle.id(), &ctx.context_id());
+            registry
+                .configure(
+                    &InstanceConfig {
+                        id: InstanceId::new(id_str).expect("instance id"),
+                        kind: ProviderKind::new(bundle.kind()).expect("kind"),
+                        configuration: json!({}),
+                    },
+                    &deps,
+                )
+                .expect("configure per-context session");
+        }
+    }
+
+    let settings = Settings {
+        installed: bundles_dir,
+        compiled: Vec::new(),
+        work: work_dir.clone(),
+        now: Arc::new(|| SystemClock.now()),
+        kill_group: Arc::new(|_| {}),
+        brokering: None,
+        confine: Confine {
+            state: state_dir.clone(),
+            socket: state_dir.join("sw.sock"),
+            config: config_dir,
+            runtime: None,
+            sockets: Vec::new(),
+        },
+        providers,
+        ceilings: Ceilings::default(),
+        claim_types: None,
+    };
+
+    let modules = Modules::new_with_runtime(
+        settings,
+        installed_vec,
+        active_generations,
+        BTreeMap::new(),
+        BTreeMap::new(),
+        Roles::default(),
+        DaemonSlot::default(),
+    )
+    .expect("new_with_runtime");
+
+    Fixture {
+        modules,
+        work_dir,
+        installed: installed_map,
+    }
+}
+
+#[derive(Default)]
+struct Model {
+    /// Currently running `(bundle, ctx) -> (digest, start_op)`
+    running: BTreeMap<(BundleChoice, CtxChoice), (Digest<BundleKind>, OperationId)>,
+    /// Persisted / live `(bundle, ctx) -> digest`
+    generations: BTreeMap<(String, ContextId), Digest<BundleKind>>,
+    /// Active RAII UpgradeGuards per bundle
+    upgrading: BTreeMap<BundleChoice, UpgradeGuard>,
+    next_op_seq: u128,
+}
+
+fn check_step(modules: &Modules, model: &Model, work_dir: &Path) -> Result<(), TestCaseError> {
+    // 1. Live running processes match model exactly (context isolation).
+    let actual_running: BTreeMap<(String, ContextId), (Digest<BundleKind>, OperationId)> = {
+        let offered = modules.offered_read();
+        let running = modules
+            .running
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        running
+            .iter()
+            .map(|(k, r)| {
+                let bundle = offered
+                    .get(&k.digest)
+                    .map(|o| o.manifest.id().to_owned())
+                    .expect("running digest must be offered");
+                let ctx = k.context.clone().expect("context-isolated key");
+                let start = match r {
+                    Running::Process(p) => p.start,
+                    Running::Compiled { .. } => panic!("unexpected compiled entry"),
+                };
+                ((bundle, ctx), (k.digest, start))
+            })
+            .collect()
+    };
+    let expected_running: BTreeMap<(String, ContextId), (Digest<BundleKind>, OperationId)> = model
+        .running
+        .iter()
+        .map(|((b, c), v)| ((b.id().to_owned(), c.context_id()), *v))
+        .collect();
+    prop_assert_eq!(actual_running, expected_running);
+
+    // 2. Live context_generations and on-disk snapshot match model.generations.
+    let disk_snapshot = load_context_generations(work_dir);
+    prop_assert_eq!(&disk_snapshot, &model.generations);
+    for bundle in BundleChoice::ALL {
+        for ctx in CtxChoice::ALL {
+            let cid = ctx.context_id();
+            let live = modules.context_generation(bundle.id(), &cid);
+            let expected = model
+                .generations
+                .get(&(bundle.id().to_owned(), cid))
+                .copied();
+            prop_assert_eq!(live, expected);
+        }
+    }
+
+    // 3. Upgrade guard state matches model.upgrading.
+    for bundle in BundleChoice::ALL {
+        prop_assert_eq!(
+            modules.is_upgrading_bundle(bundle.id()),
+            model.upgrading.contains_key(&bundle)
+        );
+    }
+
+    Ok(())
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        rng_seed: RngSeed::Fixed(0x5eed_c7a1),
+        failure_persistence: None,
+        cases: 64,
+        ..ProptestConfig::default()
+    })]
+
+    #[test]
+    fn multi_context_bundle_lifecycle_state_machine_preserves_invariants(
+        cmds in proptest::collection::vec(arb_cmd(), 1..=40)
+    ) {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        rt.block_on(async move {
+            let dir = tempfile::Builder::new()
+                .prefix("sw-ext-proptest-")
+                .tempdir_in("/tmp")
+                .expect("tempdir");
+            let fixture = build_fixture(dir.path());
+            let mut model = Model::default();
+
+            check_step(&fixture.modules, &model, &fixture.work_dir)?;
+
+            for cmd in cmds {
+                match cmd {
+                    Cmd::Start { bundle, ctx, gen_idx } => {
+                        let inst = fixture.installed.get(&(bundle, gen_idx)).expect("installed").clone();
+                        let cid = ctx.context_id();
+                        let guard_res = fixture.modules.guard_provider_start(&inst, &cid);
+
+                        if model.upgrading.contains_key(&bundle) {
+                            let err = guard_res.expect_err("start while UpgradeGuard held must fail");
+                            prop_assert_eq!(err.reason, reason::SW_MODULE_STATE);
+
+                            // Even direct `commit_installed` must refuse while UpgradeGuard is held.
+                            model.next_op_seq += 1;
+                            let op = OperationId::from_parts(SystemClock.now(), model.next_op_seq);
+                            let proc_stub = Process::test_stub(op, fixture.work_dir.join("noop"));
+                            let key = ProcessKey::scoped(inst.generation, cid.clone(), None);
+                            let offer = fixture.modules.offered_read().get(&inst.generation).expect("offer").clone();
+                            let commit_err = fixture.modules
+                                .commit_installed(key, &offer, proc_stub, None)
+                                .expect_err("commit_installed while UpgradeGuard held must fail");
+                            prop_assert_eq!(commit_err.reason, reason::SW_MODULE_STATE);
+                        } else {
+                            prop_assert!(guard_res.is_ok(), "unexpected start refusal: {guard_res:?}");
+                            if !model.running.contains_key(&(bundle, ctx)) {
+                                model.next_op_seq += 1;
+                                let op = OperationId::from_parts(SystemClock.now(), model.next_op_seq);
+                                let proc_stub = Process::test_stub(op, fixture.work_dir.join(format!("op-{op}")));
+                                let key = ProcessKey::scoped(inst.generation, cid.clone(), None);
+                                let offer = fixture.modules.offered_read().get(&inst.generation).expect("offer").clone();
+                                let committed = fixture.modules
+                                    .commit_installed(key, &offer, proc_stub, None)
+                                    .expect("commit_installed succeeds");
+                                prop_assert!(committed);
+                                model.running.insert((bundle, ctx), (inst.generation, op));
+                                model.generations.insert((bundle.id().to_owned(), cid), inst.generation);
+                            }
+                        }
+                    }
+                    Cmd::StopInContext { bundle, ctx } => {
+                        let cid = ctx.context_id();
+                        let state = fixture.modules.stop_in_context(bundle.id(), &cid).await;
+                        model.running.remove(&(bundle, ctx));
+                        model.generations.remove(&(bundle.id().to_owned(), cid));
+                        let any_sibling = CtxChoice::ALL
+                            .iter()
+                            .any(|other| model.running.contains_key(&(bundle, *other)));
+                        let expected_state = if any_sibling { "ready" } else { "stopped" };
+                        prop_assert_eq!(state, expected_state);
+                    }
+                    Cmd::ReleaseStartInContext { bundle, ctx, target_ctx } => {
+                        let cid = ctx.context_id();
+                        if let Some(&(_, op)) = model.running.get(&(bundle, target_ctx)) {
+                            fixture.modules.release_start_in_context(bundle.id(), &cid, op).await;
+                            // Only removes when `ctx == target_ctx`; sibling `ctx != target_ctx`
+                            // MUST keep `target_ctx`'s process intact!
+                            if ctx == target_ctx {
+                                model.running.remove(&(bundle, target_ctx));
+                            }
+                        }
+                    }
+                    Cmd::BeginUpgrade { bundle } => {
+                        let res = fixture.modules.begin_provider_upgrade(bundle.id());
+                        if let std::collections::btree_map::Entry::Vacant(e) =
+                            model.upgrading.entry(bundle)
+                        {
+                            let guard = res.expect("begin_provider_upgrade succeeds");
+                            e.insert(guard);
+                        } else {
+                            let err = res.err().expect("duplicate UpgradeGuard must fail");
+                            prop_assert_eq!(err.reason, reason::SW_MODULE_STATE);
+                        }
+                    }
+                    Cmd::EndUpgrade { bundle } => {
+                        model.upgrading.remove(&bundle);
+                    }
+                    Cmd::CheckUpgrade { bundle, target_ctx } => {
+                        let staged = fixture.installed.get(&(bundle, 1)).expect("staged v2");
+                        let cid = target_ctx.context_id();
+                        let res = fixture.modules.guard_provider_upgrade(bundle.id(), staged, &cid);
+                        let sibling_running = CtxChoice::ALL
+                            .iter()
+                            .any(|c| *c != target_ctx && model.running.contains_key(&(bundle, *c)));
+                        if sibling_running {
+                            let err = res.expect_err("upgrade with sibling context running must fail");
+                            prop_assert_eq!(err.reason, reason::SW_MODULE_STATE);
+                        } else {
+                            prop_assert!(res.is_ok(), "upgrade without running siblings should pass: {res:?}");
+                        }
+                    }
+                    Cmd::ReloadSnapshotFromDisk => {
+                        let reloaded = load_context_generations(&fixture.work_dir);
+                        prop_assert_eq!(reloaded, model.generations.clone());
+                    }
+                }
+                check_step(&fixture.modules, &model, &fixture.work_dir)?;
+            }
+
+            // Drop all active guards cleanly before cleanup.
+            model.upgrading.clear();
+            Ok(())
+        })?;
+    }
+}

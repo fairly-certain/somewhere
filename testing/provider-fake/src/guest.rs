@@ -262,6 +262,17 @@ impl Fake {
             attach_terminal_control(&mut session, request);
             return Ok(GuestPlan::Immediate(RunReply::Ran(session)));
         }
+        if let Some((stdout, stderr)) = binary_output_of(argv) {
+            let mut session: ExecSession = RunOutput {
+                status: 0,
+                stdout: stdout.to_vec(),
+                stderr: stderr.to_vec(),
+                truncated: false,
+            }
+            .into();
+            attach_terminal_control(&mut session, request);
+            return Ok(GuestPlan::Immediate(RunReply::Ran(session)));
+        }
         if let Some(home) = guest_home_for(&state, name) {
             return Ok(GuestPlan::RunInRoot {
                 home,
@@ -433,6 +444,23 @@ fn stdin_digest_of(argv: &[String], stdin: Option<&[u8]>) -> Option<String> {
                 .map(|b| format!("{b:02x}"))
                 .collect();
             Some(format!("{} {digest}\n", bytes.len()))
+        }
+        _ => None,
+    }
+}
+
+/// Evaluates the conformance binary-output script on non-UTF-8 stdout and stderr bytes.
+fn binary_output_of(argv: &[String]) -> Option<(&'static [u8], &'static [u8])> {
+    match argv {
+        [sh, c, script]
+            if sh == "sh"
+                && c == "-c"
+                && script == r"printf '\377\000\001\002ok'; printf '\376\000err' >&2" =>
+        {
+            Some((
+                &[0xff, 0x00, 0x01, 0x02, 0x6f, 0x6b],
+                &[0xfe, 0x00, 0x65, 0x72, 0x72],
+            ))
         }
         _ => None,
     }

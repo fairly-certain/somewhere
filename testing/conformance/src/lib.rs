@@ -59,6 +59,7 @@
     )
 )]
 
+mod cycle1_invariants;
 mod dogfood;
 mod drive;
 pub mod network;
@@ -66,6 +67,7 @@ pub mod roles;
 mod sdk_contract;
 mod terminal;
 
+pub use cycle1_invariants::binary_output_reply;
 pub use dogfood::stdin_digest_reply;
 use drive::{drive, kill_points, poll_once};
 
@@ -2308,14 +2310,16 @@ impl Suite {
     /// the same restore. The machine keeps its name and resource ID, is stopped, and its
     /// Generation moved.
     fn restore_in_place(&mut self) -> Part {
-        let CaptureVerbs {
-            allocator: a,
-            captures: c,
-        } = self.capturing()?;
-        let n = a.name(name(Line::CaptureAndRestore, "in-place"));
-        let made = self.captured(&a, &c, "in-place-capture", &n)?;
-        let checked = self.in_place(&c, &n, &made);
-        self.unmake(&a, "in-place-delete", &n)?;
+        let verbs = self.capturing()?;
+        let n = verbs
+            .allocator
+            .name(name(Line::CaptureAndRestore, "in-place"));
+        let made = self.captured(&verbs.allocator, &verbs.captures, "in-place-capture", &n)?;
+        let checked = self.in_place(&verbs.captures, &n, &made);
+        if checked.is_ok() {
+            return self.post_in_place_fork_isolated(&verbs, &n);
+        }
+        self.unmake(&verbs.allocator, "in-place-delete", &n)?;
         checked
     }
 
@@ -2370,6 +2374,7 @@ impl Suite {
             }
         }
         let stopped = listed(self)?;
+        self.in_place_bad_capture_refused(c, n, made, &stopped)?;
         let request = Self::in_place_request(made, n, &stopped);
         let key = "in-place";
         let at = self.lookup(key);
@@ -2650,10 +2655,6 @@ impl Suite {
                 &verbs.machine,
             ),
         }
-    }
-
-    fn run_request(machine: &str, script: &str) -> RunRequest {
-        RunRequest::home(machine, ["sh", "-c", script], SignedDuration::from_secs(30))
     }
 
     /// Runs `request` under `key` and reads its whole output, or the machine's state.

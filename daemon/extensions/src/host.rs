@@ -965,6 +965,34 @@ async fn stderr_to_log(
 mod tests {
     use super::*;
 
+    impl Process {
+        pub(crate) fn test_stub(start: OperationId, dir: PathBuf) -> Arc<Self> {
+            let (r, _w) = tokio::io::duplex(64);
+            let (_r2, w2) = tokio::io::duplex(64);
+            let (conn, _inbox) = Conn::open(BufReader::new(r), w2);
+            let (_exit_tx, exit) = watch::channel(None);
+            Arc::new(Self {
+                conn,
+                child: Mutex::new(None),
+                group: None,
+                dir,
+                start,
+                supervision: Mutex::new(Supervision::Serving),
+                limit: Arc::new(Limit::new(1)),
+                asking: Mutex::default(),
+                parked: Mutex::default(),
+                active_calls: Mutex::default(),
+                bound_authority: Mutex::default(),
+                principal: None,
+                stopping: AtomicBool::new(false),
+                exit,
+                stderr: Arc::new(Mutex::new(String::new())),
+                boxed: false,
+                tasks: Mutex::new(JoinSet::new()),
+            })
+        }
+    }
+
     #[test]
     fn supervision_moves_only_by_its_named_transitions() {
         let serving = Supervision::Starting.served();

@@ -3049,6 +3049,7 @@ name = "sw-extensions"
 version = "0.1.0"
 dependencies = [
  "jiff",
+ "proptest",
  "serde",
  "serde_ignored",
  "serde_json",

@@ -504,6 +504,10 @@ pub(crate) fn scoped_start_key(prefix: &str, id: &str, ctx: &ContextId, epoch: u
 }
 
 #[cfg(test)]
+#[path = "lifecycle_proptests.rs"]
+mod lifecycle_proptests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use sw_kernel::IntentKey;

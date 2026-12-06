@@ -1,10 +1,15 @@
 //! Conformance check for PTY `RunRequest`s (Phase P4 of `provisioning-on-verbs.md`).
 
-use sw_compute::{ProviderError, Terminal, TerminalSize, reason};
+use jiff::SignedDuration;
+use sw_compute::{ProviderError, RunRequest, Terminal, TerminalSize, reason};
 
 use crate::{Outcome, Part, Ran, Suite, fail, outcome};
 
 impl Suite {
+    pub(crate) fn run_request(machine: &str, script: &str) -> RunRequest {
+        RunRequest::home(machine, ["sh", "-c", script], SignedDuration::from_secs(30))
+    }
+
     pub(crate) fn run_command_parts(&mut self) -> Vec<(&'static str, Outcome)> {
         vec![
             ("exit_is_an_answer", outcome(self.exit_is_an_answer())),
@@ -14,6 +19,7 @@ impl Suite {
             ),
             ("lookup_is_honest", outcome(self.lookup_is_honest())),
             ("terminal_window", outcome(self.terminal_window())),
+            ("binary_output", outcome(self.binary_output_preserved())),
         ]
     }
 
