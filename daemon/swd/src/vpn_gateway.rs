@@ -16,15 +16,16 @@ use sw_compute::{Clock, HttpRequest, ProcessRequest, ProcessRunner, UnixHttp};
 use sw_family_vpn::gateway_ledger::{GATEWAY_STATE_SCHEMA_VERSION, allocate_local_gateway_slot};
 use sw_family_vpn::{
     BridgeSyncOptions, GatewayBridgeStatus, GatewayCapabilityCheck, GatewayHostSnapshot,
-    GatewayPlacement, GatewayVerifyOptions, GatewayVerifyReport, HelperVersion, MultiGateway,
-    VpnGatewayController, parse_tailscale_dns_status,
+    GatewayPlacement, GatewayVerifyOptions, GatewayVerifyReport, VpnGatewayController,
+    parse_tailscale_dns_status,
 };
 use sw_kernel::EffectFuture;
 
 use crate::tailscale_client::{DEFAULT_TAILSCALE_API_BASE, TailscaleClient};
 use crate::vpn_gateway_dns::{collect_gateway_owned_domains, select_active_gateway_target};
-use crate::vpn_gateway_probes::{
-    compute_verdicts, evaluate_helper_version, evaluate_local_bridge, run_reachability_probes,
+use crate::vpn_gateway_probes::{compute_verdicts, evaluate_local_bridge, run_reachability_probes};
+use crate::vpn_profiles_helper::{
+    HelperVersionResponse, evaluate_helper_version_response, query_helper_version_response,
 };
 
 fn default_gateway_schema_version() -> u32 {
@@ -148,12 +149,8 @@ impl HostVpnGatewayController {
         .unwrap_or_else(|| crate::vpn::multi_socket(&self.home))
     }
 
-    async fn query_helper_version(&self) -> Result<HelperVersion, String> {
-        let gw = MultiGateway {
-            socket: self.resolve_socket(),
-            http: Arc::new(crate::http::UnixClient),
-        };
-        gw.version().await
+    async fn query_helper_version(&self) -> Result<HelperVersionResponse, String> {
+        query_helper_version_response(self.resolve_socket()).await
     }
 
     async fn query_bridge_raw(
@@ -431,7 +428,8 @@ impl VpnGatewayController for HostVpnGatewayController {
             }
             let payload = serde_json::to_vec(&body)
                 .map_err(|e| format!("encode gateway start request: {e}"))?;
-            self.query_bridge("POST", "/v1/gateway/start", Some(payload), 15)
+            let timeout_secs = if opts.reauth { 60 } else { 15 };
+            self.query_bridge("POST", "/v1/gateway/start", Some(payload), timeout_secs)
                 .await
         })
     }
@@ -566,9 +564,9 @@ impl VpnGatewayController for HostVpnGatewayController {
             if let Some(check) = bridge_check {
                 capabilities.push(check);
             }
-            let (helper_protocol, helper_warning, helper_check) =
-                evaluate_helper_version(helper_res);
-            capabilities.push(helper_check);
+            let (helper_protocol, helper_warning, helper_checks) =
+                evaluate_helper_version_response(helper_res);
+            capabilities.extend(helper_checks);
 
             let (gateway_ip, advertised_prefix) = select_active_gateway_target(
                 state.placement,
@@ -863,5 +861,100 @@ mod tests {
             domains,
             vec!["bridge.example", "corp.example", "internal.example"]
         );
+    }
+
+    #[test]
+    fn helper_version_response_parses_features_and_restore_errors() {
+        let full: HelperVersionResponse = serde_json::from_str(
+            r#"{
+                "protocol": 2,
+                "root_mode": true,
+                "features": [
+                    "bound_egress",
+                    "bundled_openvpn",
+                    "content_only_v2",
+                    "dns_mode_hot_update",
+                    "event_self_heal",
+                    "staged_reauth"
+                ],
+                "restore_errors": ["restore desired profile \"bad\": forbidden field"]
+            }"#,
+        )
+        .expect("parse full v2 version response");
+        assert_eq!(full.protocol, 2);
+        assert_eq!(full.features.len(), 6);
+        assert_eq!(full.restore_errors.len(), 1);
+
+        // Older v2 mock omitting `features` and `restore_errors` must still pass cleanly.
+        let legacy_v2: HelperVersionResponse =
+            serde_json::from_str(r#"{"protocol": 2, "root_mode": true}"#)
+                .expect("parse legacy v2 version response");
+        assert!(legacy_v2.features.is_empty());
+        assert!(legacy_v2.restore_errors.is_empty());
+        let (proto, warning, checks) = evaluate_helper_version_response(Ok(legacy_v2));
+        assert_eq!(proto, 2);
+        assert!(warning.is_none());
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0].capability, "helper_v2");
+        assert_eq!(checks[0].state, "ok");
+    }
+
+    #[test]
+    fn helper_restore_errors_fail_setup_verdict() {
+        let resp = HelperVersionResponse {
+            protocol: 2,
+            root_mode: true,
+            features: vec![
+                "bound_egress".into(),
+                "bundled_openvpn".into(),
+                "content_only_v2".into(),
+                "dns_mode_hot_update".into(),
+                "event_self_heal".into(),
+                "staged_reauth".into(),
+            ],
+            restore_errors: vec![
+                r#"restore desired profile "bad": config_file is forbidden"#.into(),
+            ],
+            ..HelperVersionResponse::default()
+        };
+        let (proto, _, checks) = evaluate_helper_version_response(Ok(resp));
+        assert_eq!(proto, 2);
+        let helper_v2 = checks
+            .iter()
+            .find(|c| c.capability == "helper_v2")
+            .expect("helper_v2 check");
+        assert_eq!(helper_v2.state, "ok");
+        assert!(helper_v2.detail.contains("Negotiated 6 feature(s)."));
+
+        let restore = checks
+            .iter()
+            .find(|c| c.capability == "helper_restore")
+            .expect("helper_restore check");
+        assert_eq!(restore.state, "fail");
+        assert!(restore.detail.contains("restore desired profile \"bad\""));
+
+        let verdicts = compute_verdicts(&checks);
+        assert!(!verdicts.ok);
+        assert_eq!(verdicts.setup_verdict, "fail");
+    }
+
+    #[test]
+    fn helper_v2_missing_phase2_features_warns_without_failing() {
+        let resp = HelperVersionResponse {
+            protocol: 2,
+            root_mode: true,
+            features: vec!["content_only_v2".into()],
+            ..HelperVersionResponse::default()
+        };
+        let (_, _, checks) = evaluate_helper_version_response(Ok(resp));
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0].capability, "helper_v2");
+        assert_eq!(checks[0].state, "warn");
+        assert!(checks[0].detail.contains("Negotiated 1 feature(s)"));
+        assert!(checks[0].detail.contains("bound_egress"));
+        assert!(checks[0].detail.contains("event_self_heal"));
+        let verdicts = compute_verdicts(&checks);
+        assert!(verdicts.ok);
+        assert_eq!(verdicts.setup_verdict, "warn");
     }
 }

@@ -75,25 +75,52 @@ func ValidateLoopbackListenAddr(addr string) error {
 	return nil
 }
 
+type rootPathOps struct {
+	lstat        func(string) (os.FileInfo, error)
+	evalSymlinks func(string) (string, error)
+	checkMode    func(string, os.FileInfo) error
+}
+
+func defaultRootPathOps() rootPathOps {
+	return rootPathOps{
+		lstat:        os.Lstat,
+		evalSymlinks: filepath.EvalSymlinks,
+		checkMode:    checkRootOwnedMode,
+	}
+}
+
 // ValidateRootOwnedPath checks every existing path component from `/` down to `target`:
 // no component may be a symlink (except standard OS root symlinks like `/var` -> `private/var`
-// and `/tmp` -> `private/tmp` on macOS when resolved cleanly), and every component must be
-// owned by uid 0 and not writable by group or others (0o022).
+// and `/tmp` -> `private/tmp` on macOS, or `/var/run` -> `/run` on Linux, when resolved cleanly),
+// and every component must be owned by uid 0 and not writable by group or others (0o022), except
+// macOS `/var/run` and `/private/var/run` with gid <= 1 (0775 root:daemon).
 // If allowMissingLeaf is true, the final component need not exist yet.
 func ValidateRootOwnedPath(target string, allowMissingLeaf bool) error {
+	return validateRootOwnedPathWithOps(target, allowMissingLeaf, defaultRootPathOps())
+}
+
+func validateRootOwnedPathWithOps(target string, allowMissingLeaf bool, ops rootPathOps) error {
 	cleaned := filepath.Clean(target)
 	if !filepath.IsAbs(cleaned) {
 		return fmt.Errorf("%w: path %q must be absolute", ErrInsecureRootPath, target)
 	}
-	parts := strings.Split(strings.TrimPrefix(cleaned, string(filepath.Separator)), string(filepath.Separator))
-	cur := string(filepath.Separator)
+	root := string(filepath.Separator)
+	rootInfo, err := ops.lstat(root)
+	if err != nil {
+		return fmt.Errorf("%w: stat %s: %w", ErrInsecureRootPath, root, err)
+	}
+	if err := ops.checkMode(root, rootInfo); err != nil {
+		return err
+	}
+	parts := strings.Split(strings.TrimPrefix(cleaned, root), root)
+	cur := root
 	for i, part := range parts {
 		if part == "" {
 			continue
 		}
 		cur = filepath.Join(cur, part)
 		isLeaf := i == len(parts)-1
-		info, err := os.Lstat(cur)
+		info, err := ops.lstat(cur)
 		if err != nil {
 			if isLeaf && allowMissingLeaf && errors.Is(err, os.ErrNotExist) {
 				return nil
@@ -101,24 +128,51 @@ func ValidateRootOwnedPath(target string, allowMissingLeaf bool) error {
 			return fmt.Errorf("%w: stat %s: %w", ErrInsecureRootPath, cur, err)
 		}
 		if info.Mode()&os.ModeSymlink != 0 {
-			// On macOS, `/var` -> `private/var` and `/var/run` -> `private/var/run` are system-root symlinks.
+			// On macOS, `/var` -> `private/var` and `/var/run` -> `private/var/run` are system-root symlinks;
+			// on Linux, `/var/run` -> `/run`.
 			if !isTrustedSystemSymlink(cur) {
 				return fmt.Errorf("%w: %s must not be a symlink", ErrInsecureRootPath, cur)
 			}
-			resolved, rErr := filepath.EvalSymlinks(cur)
+			if err := ops.checkMode(cur, info); err != nil {
+				return err
+			}
+			resolved, rErr := ops.evalSymlinks(cur)
 			if rErr != nil {
 				return fmt.Errorf("%w: resolve symlink %s: %w", ErrInsecureRootPath, cur, rErr)
 			}
-			rInfo, sErr := os.Stat(resolved)
-			if sErr != nil {
-				return fmt.Errorf("%w: stat symlink target %s: %w", ErrInsecureRootPath, resolved, sErr)
-			}
-			if err := checkRootOwnedMode(resolved, rInfo); err != nil {
+			if err := validateResolvedComponents(resolved, ops); err != nil {
 				return err
 			}
 			continue
 		}
-		if err := checkRootOwnedMode(cur, info); err != nil {
+		if err := ops.checkMode(cur, info); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateResolvedComponents(resolved string, ops rootPathOps) error {
+	cleaned := filepath.Clean(resolved)
+	if !filepath.IsAbs(cleaned) {
+		return fmt.Errorf("%w: resolved path %q must be absolute", ErrInsecureRootPath, resolved)
+	}
+	root := string(filepath.Separator)
+	parts := strings.Split(strings.TrimPrefix(cleaned, root), root)
+	cur := root
+	for _, part := range parts {
+		if part == "" {
+			continue
+		}
+		cur = filepath.Join(cur, part)
+		info, err := ops.lstat(cur)
+		if err != nil {
+			return fmt.Errorf("%w: stat symlink target %s: %w", ErrInsecureRootPath, cur, err)
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("%w: resolved component %s must not be a symlink", ErrInsecureRootPath, cur)
+		}
+		if err := ops.checkMode(cur, info); err != nil {
 			return err
 		}
 	}

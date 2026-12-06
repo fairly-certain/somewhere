@@ -172,7 +172,15 @@ vpn-helper:
 
 # OpenVPN for the native gateway, with OpenSSL, LZO and LZ4 linked in. Pins live in the script.
 openvpn:
-	./tools/scripts/build-openvpn.sh
+	./tools/scripts/build-openvpn.sh dist/openvpn
+	@if [ "$$($(GO) env GOOS)" = darwin ] && [ -x dist/openvpn/openvpn ]; then \
+		mkdir -p dist/darwin-arm64 && \
+		install -m 0755 dist/openvpn/openvpn dist/darwin-arm64/sw-openvpn && \
+		if [ -n "$(SOMEWHERE_CODESIGN_IDENTITY)" ]; then \
+			codesign --force --sign "$(SOMEWHERE_CODESIGN_IDENTITY)" --identifier dev.fairlycertain.somewhere.sw-openvpn dist/darwin-arm64/sw-openvpn && \
+			codesign --verify --strict dist/darwin-arm64/sw-openvpn; \
+		fi; \
+	fi
 
 # A manual feedback check, not a replacement for pre-push or release gates.
 quick: fmt vet
@@ -231,6 +239,10 @@ else
 		install -m 0755 target/$(GUESTD_TARGET)/$(DEV_TARGET_DIR)/sw-guestd dist/linux-$(GUESTD_ARCH)/sw-guestd; \
 	fi
 endif
+	@if [ "$$($(GO) env GOOS)" = darwin ] && [ -x dist/openvpn/openvpn ]; then \
+		mkdir -p dist/darwin-arm64 && \
+		install -m 0755 dist/openvpn/openvpn dist/darwin-arm64/sw-openvpn; \
+	fi
 	./dist/$(HOST_PLATFORM)/somewhere internal write-release-manifest \
 		--dir dist \
 		--layout dist \
@@ -240,3 +252,13 @@ endif
 		--build-date "$(BUILD_DATE)" \
 		--out dist/release-manifest.json
 	./dist/$(HOST_PLATFORM)/somewhere update --from dist --apply-daemon
+	@if [ "$$($(GO) env GOOS)" = darwin ]; then \
+		src=""; \
+		if [ -x dist/darwin-arm64/sw-openvpn ]; then src=dist/darwin-arm64/sw-openvpn; \
+		elif [ -x dist/openvpn/openvpn ]; then src=dist/openvpn/openvpn; fi; \
+		if [ -n "$$src" ]; then \
+			sw_bin="$$(command -v somewhere 2>/dev/null || true)"; \
+			dir="$$(if [ -n "$$sw_bin" ]; then dirname "$$sw_bin"; else printf '%s' "$${HOME}/.local/bin"; fi)"; \
+			if [ -d "$$dir" ]; then install -m 0755 "$$src" "$$dir/sw-openvpn"; fi; \
+		fi; \
+	fi

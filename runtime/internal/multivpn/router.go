@@ -27,6 +27,7 @@ type managedVPN struct {
 	prefixes     []netip.Prefix
 	domains      []string
 	tunnel       Tunnel
+	starting     bool
 	state        TunnelState
 	problem      string
 	updatedAt    time.Time
@@ -39,11 +40,14 @@ type managedVPN struct {
 // per target domain or CIDR, supports switching the default VPN or toggling any
 // VPN on/off independently, and serves HTTP CONNECT and SOCKS5 proxies.
 type Manager struct {
-	mu        sync.RWMutex
-	vpns      map[string]*managedVPN
-	defaultID string
-	factories map[DriverKind]DriverFactory
-	security  HelperSecurityPolicy
+	mu             sync.RWMutex
+	vpns           map[string]*managedVPN
+	defaultID      string
+	factories      map[DriverKind]DriverFactory
+	security       HelperSecurityPolicy
+	restoreErrors  []string
+	monitor        *RouteMonitor
+	loadingDesired bool
 }
 
 // NewManager creates a Manager pre-wired with the built-in WireGuard, Tailscale,
@@ -83,6 +87,197 @@ func (m *Manager) SecurityPolicy() HelperSecurityPolicy {
 	return m.security
 }
 
+// AttachMonitor attaches an event-driven RouteMonitor to receive lifecycle notifications
+// and expose monitor state through /v1/health.
+func (m *Manager) AttachMonitor(mon *RouteMonitor) {
+	m.mu.Lock()
+	m.monitor = mon
+	m.mu.Unlock()
+}
+
+// MonitorStatus returns a snapshot of all profile monitor states from the attached RouteMonitor.
+func (m *Manager) MonitorStatus() []MonitorProfileStatus {
+	m.mu.RLock()
+	mon := m.monitor
+	m.mu.RUnlock()
+	if mon == nil {
+		return nil
+	}
+	return mon.Status()
+}
+
+func (m *Manager) notifyMonitor(ev MonitorEvent) {
+	m.mu.RLock()
+	mon := m.monitor
+	m.mu.RUnlock()
+	if mon != nil {
+		mon.Notify(ev)
+	}
+}
+
+// ConnectedProfileIDs returns sorted IDs of profiles whose tunnels are currently connected.
+func (m *Manager) ConnectedProfileIDs() []string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	var ids []string
+	for id, entry := range m.vpns {
+		if entry.tunnel != nil && m.liveStateLocked(entry) == StateConnected {
+			ids = append(ids, id)
+		}
+	}
+	sort.Strings(ids)
+	return ids
+}
+
+type interfaceRouteReapplier interface {
+	ReapplyInterfaceRoute() error
+}
+
+type checkedInterfaceRouteReapplier interface {
+	reapplyInterfaceRouteChecked() (bool, error)
+}
+
+// ProbeProfileRoute checks whether id has an applicable connected tunnel whose interface
+// binding is currently healthy without mutating routes. It returns ErrMonitorRepairNotApplicable
+// for missing, disconnected, or non-OpenVPN tunnels where interface route repair does not apply.
+func (m *Manager) ProbeProfileRoute(id string) (bool, error) {
+	m.mu.RLock()
+	entry, ok := m.vpns[id]
+	var targetTunnel Tunnel
+	if ok {
+		targetTunnel = entry.tunnel
+	}
+	m.mu.RUnlock()
+	if !ok || targetTunnel == nil {
+		return false, ErrMonitorRepairNotApplicable
+	}
+	switch targetTunnel.(type) {
+	case checkedInterfaceRouteReapplier, interfaceRouteReapplier:
+	default:
+		return false, ErrMonitorRepairNotApplicable
+	}
+	st := targetTunnel.Status()
+	if st.State != StateConnected {
+		return false, ErrMonitorRepairNotApplicable
+	}
+	if ovpn, ok := targetTunnel.(*OpenVPNTunnel); ok {
+		ovpn.mu.RLock()
+		notApplicable := ovpn.closed || ovpn.exiting || len(ovpn.status.Addresses) == 0
+		ovpn.mu.RUnlock()
+		if notApplicable {
+			return false, ErrMonitorRepairNotApplicable
+		}
+	}
+	if st.Interface != "" && st.Problem == "" {
+		return false, nil
+	}
+	return true, nil
+}
+
+// ReapplyProfileRoute refreshes the profile-owned interface route for one connected tunnel.
+// It returns (true, nil) only when a route repair actually executed and succeeded on the
+// currently active tunnel instance, (false, nil) when no route repair applies or the tunnel
+// was replaced/removed while repair ran, and (false, err) when repair failed on the active
+// tunnel. It never touches unrelated OS DNS settings.
+func (m *Manager) ReapplyProfileRoute(id string) (bool, error) {
+	m.mu.RLock()
+	entry, ok := m.vpns[id]
+	var targetTunnel Tunnel
+	if ok {
+		targetTunnel = entry.tunnel
+	}
+	m.mu.RUnlock()
+	if !ok || targetTunnel == nil {
+		return false, nil
+	}
+	var (
+		repaired bool
+		err      error
+	)
+	switch reapplier := targetTunnel.(type) {
+	case checkedInterfaceRouteReapplier:
+		repaired, err = reapplier.reapplyInterfaceRouteChecked()
+	case interfaceRouteReapplier:
+		err = reapplier.ReapplyInterfaceRoute()
+		repaired = err == nil
+	default:
+		return false, nil
+	}
+	m.mu.Lock()
+	cur, exists := m.vpns[id]
+	if !exists || cur.tunnel != targetTunnel {
+		m.mu.Unlock()
+		return false, nil
+	}
+	if err != nil {
+		cur.problem = err.Error()
+		cur.updatedAt = time.Now().UTC()
+	} else if repaired {
+		cur.problem = ""
+		cur.updatedAt = time.Now().UTC()
+	}
+	m.mu.Unlock()
+	return repaired, err
+}
+
+// RecordRestoreError records a startup profile restore failure so /v1/version and
+// /v1/health surface it visibly instead of silently degrading.
+func (m *Manager) RecordRestoreError(errMsg string) {
+	msg := strings.TrimSpace(errMsg)
+	if msg == "" {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.restoreErrorCoveredLocked(msg) {
+		return
+	}
+	m.restoreErrors = append(m.restoreErrors, msg)
+}
+
+func (m *Manager) restoreErrorCoveredLocked(msg string) bool {
+	for _, existing := range m.restoreErrors {
+		if existing == msg {
+			return true
+		}
+	}
+	if !strings.Contains(msg, "\n") {
+		return false
+	}
+	// If msg is a joined multi-line error whose individual lines were already recorded,
+	// avoid duplicating the combined blob.
+	lines := strings.Split(msg, "\n")
+	nonEmpty := 0
+	for _, raw := range lines {
+		line := strings.TrimSpace(raw)
+		if line == "" {
+			continue
+		}
+		nonEmpty++
+		found := false
+		for _, existing := range m.restoreErrors {
+			if existing == line {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	return nonEmpty > 0
+}
+
+// RestoreErrors returns a copy of all recorded startup profile restore errors.
+func (m *Manager) RestoreErrors() []string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if len(m.restoreErrors) == 0 {
+		return nil
+	}
+	return append([]string(nil), m.restoreErrors...)
+}
+
 type persistedDesiredState struct {
 	SchemaVersion int             `json:"schema_version"`
 	Default       string          `json:"default,omitempty"`
@@ -90,7 +285,8 @@ type persistedDesiredState struct {
 }
 
 // LoadDesiredProfiles restores sanitized non-secret profiles from the helper's root-owned
-// desired-state store (created on prior v2 Upserts). Missing files are ignored cleanly.
+// desired-state store (created on prior v2 Upserts). Missing files are ignored cleanly;
+// read, parse, or per-profile restore errors are recorded on Manager and returned.
 func (m *Manager) LoadDesiredProfiles() error {
 	m.mu.RLock()
 	storePath := strings.TrimSpace(m.security.DesiredStorePath)
@@ -103,25 +299,46 @@ func (m *Manager) LoadDesiredProfiles() error {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil
 		}
-		return fmt.Errorf("read desired profiles %s: %w", storePath, err)
+		readErr := fmt.Errorf("read desired profiles %s: %w", storePath, err)
+		m.RecordRestoreError(readErr.Error())
+		return readErr
 	}
 	var state persistedDesiredState
 	if err := json.Unmarshal(raw, &state); err != nil {
-		return fmt.Errorf("parse desired profiles %s: %w", storePath, err)
+		parseErr := fmt.Errorf("parse desired profiles %s: %w", storePath, err)
+		m.RecordRestoreError(parseErr.Error())
+		return parseErr
 	}
+	m.mu.Lock()
+	m.loadingDesired = true
+	m.mu.Unlock()
+	defer func() {
+		m.mu.Lock()
+		m.loadingDesired = false
+		m.mu.Unlock()
+	}()
 	var errs []error
 	for _, p := range state.Profiles {
 		if err := m.Upsert(p); err != nil {
-			errs = append(errs, fmt.Errorf("restore desired profile %q: %w", p.ID, err))
+			restoreErr := fmt.Errorf("restore desired profile %q: %w", p.ID, err)
+			m.RecordRestoreError(restoreErr.Error())
+			errs = append(errs, restoreErr)
 		}
 	}
 	if state.Default != "" {
-		_ = m.SwitchDefault(state.Default)
+		if err := m.SwitchDefault(state.Default); err != nil {
+			defErr := fmt.Errorf("restore desired default profile %q: %w", state.Default, err)
+			m.RecordRestoreError(defErr.Error())
+			errs = append(errs, defErr)
+		}
 	}
 	return errors.Join(errs...)
 }
 
 func (m *Manager) persistDesiredLocked() {
+	if m.loadingDesired {
+		return
+	}
 	storePath := strings.TrimSpace(m.security.DesiredStorePath)
 	if storePath == "" {
 		return
@@ -349,7 +566,11 @@ func (m *Manager) Remove(id string) error {
 		}
 	}
 	m.persistDesiredLocked()
+	mon := m.monitor
 	m.mu.Unlock()
+	if mon != nil {
+		mon.Forget(id)
+	}
 	if stop != nil {
 		stop()
 	}
@@ -403,6 +624,11 @@ func (m *Manager) UpWithCredentials(ctx context.Context, id, username, password,
 		m.mu.Unlock()
 		return TunnelStatus{}, fmt.Errorf("%w: %s", ErrUnknownVPN, id)
 	}
+	if entry.starting {
+		st := m.snapshotLocked(entry)
+		m.mu.Unlock()
+		return st, nil
+	}
 	if entry.tunnel != nil {
 		curState := m.liveStateLocked(entry)
 		if curState == StateConnected || curState == StateNeedsCode || curState == StateConnecting {
@@ -425,6 +651,7 @@ func (m *Manager) UpWithCredentials(ctx context.Context, id, username, password,
 	profile.ClaimedInterfaceCheck = func(iface string) bool {
 		return m.isInterfaceClaimedByOther(id, iface)
 	}
+	entry.starting = true
 	entry.state = StateConnecting
 	entry.problem = ""
 	entry.updatedAt = time.Now().UTC()
@@ -433,7 +660,8 @@ func (m *Manager) UpWithCredentials(ctx context.Context, id, username, password,
 	tunnel, err := factory(ctx, profile)
 	if err != nil {
 		m.mu.Lock()
-		if cur, exists := m.vpns[id]; exists {
+		if cur, exists := m.vpns[id]; exists && cur == entry {
+			cur.starting = false
 			cur.state = StateFailed
 			cur.problem = err.Error()
 			cur.updatedAt = time.Now().UTC()
@@ -443,12 +671,13 @@ func (m *Manager) UpWithCredentials(ctx context.Context, id, username, password,
 	}
 
 	m.mu.Lock()
-	defer m.mu.Unlock()
-	entry, ok = m.vpns[id]
-	if !ok {
+	cur, ok := m.vpns[id]
+	if !ok || cur != entry {
+		m.mu.Unlock()
 		_ = tunnel.Close()
 		return TunnelStatus{}, fmt.Errorf("%w: %s", ErrUnknownVPN, id)
 	}
+	entry.starting = false
 	if entry.tunnel != nil {
 		_ = entry.tunnel.Close()
 	}
@@ -456,7 +685,13 @@ func (m *Manager) UpWithCredentials(ctx context.Context, id, username, password,
 	entry.state = tunnel.Status().State
 	entry.problem = tunnel.Status().Problem
 	entry.updatedAt = time.Now().UTC()
-	return m.snapshotLocked(entry), nil
+	st := m.snapshotLocked(entry)
+	m.mu.Unlock()
+	if ovpn, ok := tunnel.(*OpenVPNTunnel); ok {
+		ovpn.SetMonitorEventCallback(m.notifyMonitor)
+	}
+	m.notifyMonitor(MonitorEvent{Kind: MonitorEventConnect, ProfileID: id})
+	return st, nil
 }
 
 // AttachTunnel mounts an already-constructed Tunnel for id (used by tests and embedded callers).
@@ -479,6 +714,7 @@ func (m *Manager) AttachTunnel(id string, tunnel Tunnel) error {
 		ovpn.SetClaimedInterfaceCheck(func(iface string) bool {
 			return m.isInterfaceClaimedByOther(id, iface)
 		})
+		ovpn.SetMonitorEventCallback(m.notifyMonitor)
 	}
 	return nil
 }

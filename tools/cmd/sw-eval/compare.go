@@ -31,9 +31,41 @@ const (
 	metricUSD        = "estimated_usd"
 	// metricValue is a forge-eval scorecard metric line's value.
 	metricValue = "value"
+
+	// VPN scorecard hard-gate counters and scored dimensions (forge-eval.vpn.v1).
+	metricVpnFalseGreens            = "vpn_false_greens"
+	metricVpnLeaks                  = "vpn_leaks"
+	metricVpnDNSClobbers            = "vpn_dns_clobbers"
+	metricVpnLostIdentities         = "vpn_lost_identities"
+	metricVpnCompositeScore         = "vpn_composite_score"
+	metricVpnColdConnectMS          = "vpn_cold_connect_ms"
+	metricVpnColdConnectScore       = "vpn_cold_connect_score"
+	metricVpnDNSIsolationScore      = "vpn_dns_isolation_score"
+	metricVpnWakeRecoveryMS         = "vpn_wake_recovery_ms"
+	metricVpnWakeRecoveryScore      = "vpn_wake_recovery_score"
+	metricVpnUpgradeContinuityScore = "vpn_upgrade_continuity_score"
+	metricVpnFreshHostFrictionScore = "vpn_fresh_host_friction_score"
 )
 
-var liveMetrics = []string{metricWall, metricToolExec, metricVerifyWall, metricItems, metricSpill, metricToolErrors, metricUSD}
+var (
+	liveMetrics        = []string{metricWall, metricToolExec, metricVerifyWall, metricItems, metricSpill, metricToolErrors, metricUSD}
+	vpnHardGateMetrics = []string{metricVpnFalseGreens, metricVpnLeaks, metricVpnDNSClobbers, metricVpnLostIdentities}
+	vpnMetrics         = []string{
+		metricVpnFalseGreens,
+		metricVpnLeaks,
+		metricVpnDNSClobbers,
+		metricVpnLostIdentities,
+		metricVpnCompositeScore,
+		metricVpnColdConnectMS,
+		metricVpnColdConnectScore,
+		metricVpnDNSIsolationScore,
+		metricVpnWakeRecoveryMS,
+		metricVpnWakeRecoveryScore,
+		metricVpnUpgradeContinuityScore,
+		metricVpnFreshHostFrictionScore,
+	}
+	compareMetrics = slices.Concat(liveMetrics, vpnMetrics, []string{metricValue})
+)
 
 // compareKey is what trials are aggregated by. A scorecard metric line is keyed by its
 // metric and statistic as the task, its run kind as the environment, and its OS as the model.
@@ -210,6 +242,18 @@ func readScorecard(r io.Reader, rounds []string) (map[compareKey]*Aggregate, err
 				continue
 			}
 			group(compareKey{row.Task, row.Environment, row.Model}).addLive(row)
+		case probe.Schema == eval.VpnEvalSchema:
+			var row eval.VpnEvalRow
+			if err := json.Unmarshal([]byte(text), &row); err != nil {
+				return nil, fmt.Errorf("line %d: %w", n, err)
+			}
+			if err := row.Validate(); err != nil {
+				return nil, fmt.Errorf("line %d: %w", n, err)
+			}
+			if len(rounds) > 0 && !slices.Contains(rounds, row.Round) {
+				continue
+			}
+			group(compareKey{row.Task, row.Environment, cmp.Or(row.Model, "none")}).addVpn(row)
 		case probe.Metric != nil:
 			var line scorecard.Line
 			if err := json.Unmarshal([]byte(text), &line); err != nil {
@@ -223,7 +267,7 @@ func readScorecard(r io.Reader, rounds []string) (map[compareKey]*Aggregate, err
 			a.Trials++
 			a.samples[metricValue] = append(a.samples[metricValue], line.Value)
 		default:
-			return nil, fmt.Errorf("line %d is neither a %s row nor a scorecard metric line", n, eval.LiveSchema)
+			return nil, fmt.Errorf("line %d is neither a %s/%s row nor a scorecard metric line", n, eval.LiveSchema, eval.VpnEvalSchema)
 		}
 	}
 	if err := scanner.Err(); err != nil {
@@ -265,6 +309,30 @@ func (a *Aggregate) addLive(row eval.LiveRow) {
 	if w.EstimatedUSD != nil {
 		add(metricUSD, *w.EstimatedUSD)
 	}
+}
+
+func (a *Aggregate) addVpn(row eval.VpnEvalRow) {
+	a.Trials++
+	if row.Passed {
+		a.passed++
+	}
+	if a.PassRate == nil {
+		a.PassRate = new(float64)
+	}
+	add := func(metric string, v float64) { a.samples[metric] = append(a.samples[metric], v) }
+	add(metricWall, float64(row.WallMS))
+	add(metricVpnFalseGreens, float64(row.HardGates.FalseGreenCount))
+	add(metricVpnLeaks, float64(row.HardGates.UnboundOrWrongProfileLeakCount))
+	add(metricVpnDNSClobbers, float64(row.HardGates.ForeignDNSClobberCount))
+	add(metricVpnLostIdentities, float64(row.HardGates.LostIdentityOnReauthCount))
+	add(metricVpnCompositeScore, row.Dimensions.CompositeScore)
+	add(metricVpnColdConnectMS, float64(row.Dimensions.ColdConnectMS))
+	add(metricVpnColdConnectScore, row.Dimensions.ColdConnectScore)
+	add(metricVpnDNSIsolationScore, row.Dimensions.DNSIsolationScore)
+	add(metricVpnWakeRecoveryMS, float64(row.Dimensions.WakeRecoveryMS))
+	add(metricVpnWakeRecoveryScore, row.Dimensions.WakeRecoveryScore)
+	add(metricVpnUpgradeContinuityScore, row.Dimensions.UpgradeContinuityScore)
+	add(metricVpnFreshHostFrictionScore, row.Dimensions.FreshHostFrictionScore)
 }
 
 func (a *Aggregate) finish() {
@@ -317,6 +385,9 @@ func compareScorecards(baseline, candidate map[compareKey]*Aggregate, thresholdP
 		case c.Baseline != nil && c.Candidate == nil:
 			c.Regressions = []string{"missing candidate group present in baseline"}
 			report.Regressions += len(c.Regressions)
+		case c.Baseline == nil && c.Candidate != nil:
+			c.Regressions = candidateHardGateRegressions(c.Candidate)
+			report.Regressions += len(c.Regressions)
 		}
 		report.Groups = append(report.Groups, c)
 	}
@@ -334,7 +405,7 @@ func deltas(b, c *Aggregate, thresholdPct float64) (map[string]float64, []string
 			regressions = append(regressions, fmt.Sprintf("pass_rate fell %.2f -> %.2f", *b.PassRate, *c.PassRate))
 		}
 	}
-	for _, metric := range append(slices.Clone(liveMetrics), metricValue) {
+	for _, metric := range compareMetrics {
 		bs, okB := b.Metrics[metric]
 		cs, okC := c.Metrics[metric]
 		if !okB || !okC {
@@ -347,13 +418,39 @@ func deltas(b, c *Aggregate, thresholdPct float64) (map[string]float64, []string
 			if delta > epsilon {
 				regressions = append(regressions, fmt.Sprintf("%s rose %s -> %s", metric, number3(bs.Median), number3(cs.Median)))
 			}
-		case metricToolExec, metricVerifyWall:
+		case metricVpnFalseGreens, metricVpnLeaks, metricVpnDNSClobbers, metricVpnLostIdentities:
+			if delta > epsilon {
+				regressions = append(regressions, fmt.Sprintf("%s rose %s -> %s", metric, number3(bs.Median), number3(cs.Median)))
+			} else if cs.Max > epsilon {
+				regressions = append(regressions, fmt.Sprintf("%s non-zero in candidate (p50=%s, max=%s)", metric, number3(cs.Median), number3(cs.Max)))
+			}
+		case metricVpnCompositeScore,
+			metricVpnColdConnectScore,
+			metricVpnDNSIsolationScore,
+			metricVpnWakeRecoveryScore,
+			metricVpnUpgradeContinuityScore,
+			metricVpnFreshHostFrictionScore:
+			if pct, ok := percent(bs.Median, cs.Median); ok && -pct > thresholdPct+epsilon {
+				regressions = append(regressions, fmt.Sprintf("%s fell %.1f%% (%s -> %s), beyond %.0f%%", metric, -pct, number3(bs.Median), number3(cs.Median), thresholdPct))
+			}
+		case metricToolExec, metricVerifyWall, metricVpnColdConnectMS, metricVpnWakeRecoveryMS:
 			if pct, ok := percent(bs.Median, cs.Median); ok && pct > thresholdPct+epsilon {
 				regressions = append(regressions, fmt.Sprintf("%s rose %.1f%% (%s -> %s), beyond %.0f%%", metric, pct, number3(bs.Median), number3(cs.Median), thresholdPct))
 			}
 		}
 	}
 	return d, regressions
+}
+
+func candidateHardGateRegressions(c *Aggregate) []string {
+	var regressions []string
+	for _, metric := range vpnHardGateMetrics {
+		cs, ok := c.Metrics[metric]
+		if ok && cs.Max > epsilon {
+			regressions = append(regressions, fmt.Sprintf("%s non-zero in candidate (p50=%s, max=%s)", metric, number3(cs.Median), number3(cs.Max)))
+		}
+	}
+	return regressions
 }
 
 // percent is the change from b to c in percent; none when b is zero.
@@ -380,7 +477,7 @@ func printComparison(w io.Writer, r CompareReport) error {
 		tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
 		_, _ = fmt.Fprint(tw, "  metric\tbaseline p50\t[min..max]\tcandidate p50\t[min..max]\tdelta\n")
 		_, _ = fmt.Fprint(tw, passRates(g))
-		for _, metric := range append(slices.Clone(liveMetrics), metricValue) {
+		for _, metric := range compareMetrics {
 			bs, okB := statFor(g.Baseline, metric)
 			cs, okC := statFor(g.Candidate, metric)
 			if !okB && !okC {

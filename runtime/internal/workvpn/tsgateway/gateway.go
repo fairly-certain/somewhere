@@ -65,6 +65,7 @@ func LocalPlacementForOS() Placement {
 type Options struct {
 	Hostname        string
 	StateDir        string
+	TSNetDir        string // Optional override for tsnet.Server.Dir (used for staged re-auth).
 	AuthKey         string
 	ProfileID       string
 	SyntheticPrefix string
@@ -209,6 +210,49 @@ func (b *Bridge) desiredConfig() desiredGatewayConfig {
 		DNSMode:         dnsMode,
 		Domains:         domains,
 	}
+}
+
+// snapshotOptions returns a copy of the bridge's live configuration suitable for
+// restarting the bridge on its persisted tsnet identity (with AuthKey and TSNetDir cleared).
+func (b *Bridge) snapshotOptions() Options {
+	b.mu.RLock()
+	domains := append([]string(nil), b.domains...)
+	dnsMode := b.opts.DNSMode
+	b.mu.RUnlock()
+	opts := b.opts
+	opts.DNSUpstream = b.explicitDNS
+	opts.DNSMode = dnsMode
+	opts.Domains = domains
+	opts.AuthKey = ""
+	opts.TSNetDir = ""
+	return opts
+}
+
+func resolveStateDir(configured string) (string, error) {
+	stateDir := strings.TrimSpace(configured)
+	if stateDir != "" {
+		return stateDir, nil
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || strings.TrimSpace(home) == "" {
+		if u, uErr := user.Current(); uErr == nil && strings.TrimSpace(u.HomeDir) != "" {
+			home = u.HomeDir
+		} else {
+			return "", err
+		}
+	}
+	return filepath.Join(home, ".local", "state", "somewhere", "vpns", "tsgateway"), nil
+}
+
+func (b *Bridge) effectiveTSNetDir() (string, error) {
+	if override := strings.TrimSpace(b.opts.TSNetDir); override != "" {
+		return override, nil
+	}
+	stateDir, err := resolveStateDir(b.opts.StateDir)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(stateDir, "tsnet"), nil
 }
 
 // Dial routes upstream DNS/TCP traffic through either the pinned VPN profile or
@@ -644,19 +688,15 @@ func (b *Bridge) Status() Status {
 // Run starts the host-namespace tsnet server, advertises the synthetic prefix, and
 // serves DNS (:53) + synthetic TCP proxying through b.Dial until ctx ends.
 func (b *Bridge) Run(ctx context.Context, ready func(netip.Addr)) error {
-	stateDir := strings.TrimSpace(b.opts.StateDir)
-	if stateDir == "" {
-		home, err := os.UserHomeDir()
-		if err != nil || strings.TrimSpace(home) == "" {
-			if u, uErr := user.Current(); uErr == nil && strings.TrimSpace(u.HomeDir) != "" {
-				home = u.HomeDir
-			} else {
-				return err
-			}
-		}
-		stateDir = filepath.Join(home, ".local", "state", "somewhere", "vpns", "tsgateway")
+	stateDir, err := resolveStateDir(b.opts.StateDir)
+	if err != nil {
+		return err
 	}
 	if err := os.MkdirAll(stateDir, 0o700); err != nil {
+		return err
+	}
+	tsnetDir, err := b.effectiveTSNetDir()
+	if err != nil {
 		return err
 	}
 	synthetic, err := netip.ParsePrefix(b.opts.SyntheticPrefix)
@@ -669,7 +709,7 @@ func (b *Bridge) Run(ctx context.Context, ready func(netip.Addr)) error {
 	}
 	node := &tsnet.Server{
 		Hostname: b.opts.Hostname,
-		Dir:      filepath.Join(stateDir, "tsnet"),
+		Dir:      tsnetDir,
 		AuthKey:  strings.TrimSpace(b.opts.AuthKey),
 	}
 	if err := node.Start(); err != nil {

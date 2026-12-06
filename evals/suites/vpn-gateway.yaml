@@ -1,0 +1,66 @@
+# Deterministic ($0) and live host evaluation suite for the Split-Tunnel VPN Gateway.
+# Emits forge-eval.vpn.v1 JSONL rows compatible with `sw-eval compare --fail-on-regression`.
+schema: forge-eval.suite.v1
+name: vpn-gateway
+tiers: [0, 1]
+budget:
+  max_usd: 0.0
+  max_wall_seconds: 180
+scorecard_schema: forge-eval.vpn.v1
+runner: evals/scripts/vpn-host-eval.sh
+
+hard_gates:
+  false_green_count:
+    max: 0
+    description: Zero false-green control health or gateway verify verdicts.
+  unbound_or_wrong_profile_leak_count:
+    max: 0
+    description: Zero egress or DNS leaks when unbound, disconnected, or pinned across profiles.
+  foreign_dns_clobber_count:
+    max: 0
+    description: Zero clobbered foreign Split DNS entries or undetected OS resolver hijacks.
+  lost_identity_on_reauth_count:
+    max: 0
+    description: Zero lost gateway identity or undesired config drops during stop/re-auth.
+
+dimensions:
+  # Equal 20% weights; composite_score is forced to 0 whenever any hard gate violates.
+  - id: cold_connect
+    metrics: [cold_connect_ms, cold_connect_score]
+    weight: 0.20
+  - id: dns_isolation
+    metrics: [dns_isolation_score]
+    weight: 0.20
+  - id: wake_recovery
+    metrics: [wake_recovery_ms, wake_recovery_score]
+    weight: 0.20
+  - id: upgrade_continuity
+    metrics: [upgrade_continuity_score]
+    weight: 0.20
+  - id: fresh_host_friction
+    metrics: [fresh_host_friction_score]
+    weight: 0.20
+
+modes:
+  deterministic:
+    description: >
+      CI/local $0 Go and Rust invariant suite covering all four hard gates
+      (multivpn, tsgateway, swd vpn_gateway/vpn_gateway_probes, sw-family-vpn gateway_ledger).
+    command: evals/scripts/vpn-host-eval.sh --mode deterministic
+    model: none
+    environment: deterministic-linux
+  live:
+    description: >
+      Live host probe invoking `sw vpn gateway verify -o json --canary-host <host>`
+      and scoring setup_verdict, local_reachability, os_dns_precedence, and helper_v2.
+    command: evals/scripts/vpn-host-eval.sh --mode live --canary-host app.internal.example
+    model: none
+    environment: live-linux
+
+compare:
+  command: sw-eval compare --fail-on-regression --threshold-pct 20 <baseline.jsonl> <candidate.jsonl>
+  regression_policy:
+    - Any increase in a hard-gate counter or any non-zero candidate hard-gate counter fails.
+    - Any drop in pass_rate fails.
+    - Any drop in composite_score or a scored dimension beyond threshold_pct fails.
+    - Any growth in cold_connect_ms or wake_recovery_ms beyond threshold_pct (when baseline > 0) fails.

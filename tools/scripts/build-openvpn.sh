@@ -3,11 +3,11 @@ set -euo pipefail
 
 usage() {
   cat <<'EOF'
-Usage: ./cli/scripts/build-openvpn.sh [OUTPUT_DIR]
+Usage: ./tools/scripts/build-openvpn.sh [OUTPUT_DIR]
 
 Build OpenVPN for this Mac with OpenSSL, LZO and LZ4 linked in, so the binary the
 native gateway's root helper runs loads only macOS system libraries. Sources are
-pinned below by version and SHA-256. OUTPUT_DIR defaults to cli/dist/openvpn.
+pinned below by version and SHA-256. OUTPUT_DIR defaults to dist/openvpn.
 
 To update: change a version, put the new release's SHA-256 beside it, and check the
 release signature first (see docs/proposals/vpn/work-vpn-installable-gateway-plan.md,
@@ -30,10 +30,10 @@ case "${1:-}" in
 esac
 [ "$(uname -s)" = Darwin ] || { echo "build-openvpn: macOS only" >&2; exit 1; }
 
-cli_dir="$(cd "$(dirname "$0")/.." && pwd)"
-output="${1:-$cli_dir/dist/openvpn}"
+repo_root="$(cd "$(dirname "$0")/../.." && pwd)"
+output="${1:-$repo_root/dist/openvpn}"
 # Outside the repository, or OpenVPN's version string picks up this repository's commit.
-work="$(mktemp -d "${TMPDIR:-/tmp}/forge-openvpn.XXXXXX")"
+work="$(mktemp -d "${TMPDIR:-/tmp}/somewhere-openvpn.XXXXXX")"
 trap 'rm -rf "$work"' EXIT
 cache="${XDG_CACHE_HOME:-$HOME/.cache}/somewhere/openvpn-sources"
 prefix="$work/prefix"

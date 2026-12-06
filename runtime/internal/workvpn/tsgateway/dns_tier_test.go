@@ -1328,7 +1328,9 @@ func TestManagerStopAndShutdownAbortInFlightStartReauthAndAuthKeyRestart(t *test
 		gwMgr.bridge = bridge
 		gwMgr.cancel = func() { close(cancelCalled) }
 		gwMgr.done = doneCh
-		gwMgr.persistDesiredLocked(desiredGatewayConfig{Enabled: true, Hostname: "sw-vpn-gw"})
+		if err := gwMgr.persistDesiredLocked(desiredGatewayConfig{Enabled: true, Hostname: "sw-vpn-gw"}); err != nil {
+			t.Fatal(err)
+		}
 		gwMgr.mu.Unlock()
 		return gwMgr, cancelCalled, doneCh
 	}

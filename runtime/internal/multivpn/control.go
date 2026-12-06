@@ -143,6 +143,8 @@ func newControlHandler(enforceUID int, manager *Manager, gateway GatewayHandler,
 			OpenVPNSHA256: sec.PinnedOpenVPNSHA256,
 			StateDir:      sec.HelperStateDir,
 			Warning:       sec.Warning,
+			Features:      HelperCapabilities(),
+			RestoreErrors: manager.RestoreErrors(),
 		})
 	})
 	mux.HandleFunc("GET /v1/vpns", func(w http.ResponseWriter, _ *http.Request) {
@@ -166,9 +168,11 @@ func newControlHandler(enforceUID int, manager *Manager, gateway GatewayHandler,
 				disconnected++
 			}
 		}
-		idle := len(list) == 0
-		ok := idle || (connected > 0 && degraded == 0)
-		writeJSON(w, http.StatusOK, map[string]any{
+		restoreErrors := manager.RestoreErrors()
+		monitorStatus := manager.MonitorStatus()
+		idle := len(list) == 0 && len(restoreErrors) == 0
+		ok := len(restoreErrors) == 0 && (idle || (connected > 0 && degraded == 0))
+		payload := map[string]any{
 			"ok":           ok,
 			"idle":         idle,
 			"connected":    connected,
@@ -177,7 +181,14 @@ func newControlHandler(enforceUID int, manager *Manager, gateway GatewayHandler,
 			"total":        len(list),
 			"default":      manager.DefaultID(),
 			"profiles":     list,
-		})
+		}
+		if len(restoreErrors) > 0 {
+			payload["restore_errors"] = restoreErrors
+		}
+		if len(monitorStatus) > 0 {
+			payload["monitor"] = monitorStatus
+		}
+		writeJSON(w, http.StatusOK, payload)
 	})
 	mux.HandleFunc("GET /v1/gateway", func(w http.ResponseWriter, _ *http.Request) {
 		if gateway == nil {

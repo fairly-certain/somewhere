@@ -233,13 +233,27 @@ const HelperProtocolVersion = 2
 // HelperVersionInfo is returned by `GET /v1/version` so swd and the CLI can detect
 // protocol v1 vs v2 helpers and verify security posture during rolling upgrades.
 type HelperVersionInfo struct {
-	Protocol      int    `json:"protocol"`
-	RootMode      bool   `json:"root_mode"`
-	BinarySHA256  string `json:"binary_sha256,omitempty"`
-	OpenVPNBinary string `json:"openvpn_binary,omitempty"`
-	OpenVPNSHA256 string `json:"openvpn_sha256,omitempty"`
-	StateDir      string `json:"state_dir,omitempty"`
-	Warning       string `json:"warning,omitempty"`
+	Protocol      int      `json:"protocol"`
+	RootMode      bool     `json:"root_mode"`
+	BinarySHA256  string   `json:"binary_sha256,omitempty"`
+	OpenVPNBinary string   `json:"openvpn_binary,omitempty"`
+	OpenVPNSHA256 string   `json:"openvpn_sha256,omitempty"`
+	StateDir      string   `json:"state_dir,omitempty"`
+	Warning       string   `json:"warning,omitempty"`
+	Features      []string `json:"features,omitempty"`
+	RestoreErrors []string `json:"restore_errors,omitempty"`
+}
+
+// HelperCapabilities returns the canonical sorted feature set supported by this helper build.
+func HelperCapabilities() []string {
+	return []string{
+		"bound_egress",
+		"bundled_openvpn",
+		"content_only_v2",
+		"dns_mode_hot_update",
+		"event_self_heal",
+		"staged_reauth",
+	}
 }
 
 // HelperSecurityPolicy locks Manager into content-only v2 root-helper semantics.

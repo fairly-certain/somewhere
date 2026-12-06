@@ -19,6 +19,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -78,6 +79,7 @@ type OpenVPNTunnel struct {
 	pendingKind       string // "auth_otp", "crv1", or "private_key"
 	runtimeCfgPath    string
 	connGen           uint64
+	everConnected     bool
 	openedIface       string
 	tunnelIface       string
 	lastBoundIface    string
@@ -85,6 +87,7 @@ type OpenVPNTunnel struct {
 	pushedDNS         []string
 	pushPending       []string
 	claimedIfaceCheck func(string) bool
+	onMonitorEvent    func(MonitorEvent)
 	listInterfaces    func() ([]localInterface, error)
 	routeRunner       runner.Runner
 	useDarwinRoute    func() bool
@@ -629,11 +632,15 @@ func (o *OpenVPNTunnel) handleStateLine(line string) {
 	o.mu.Lock()
 	var connectedIP string
 	var connectedGen uint64
+	profileID := o.profile.ID
+	emitReconnect := false
 	switch parts[1] {
 	case "CONNECTED":
 		// Advance connection generation and invalidate any previous interface binding
 		// immediately; keep Problem/routeErr intact until configureTunnelInterfaceForGen
 		// verifies the new binding for this exact generation.
+		wasConnected := o.everConnected || o.status.State == StateConnected
+		o.everConnected = true
 		o.connGen++
 		connectedGen = o.connGen
 		o.exiting = false
@@ -654,6 +661,9 @@ func (o *OpenVPNTunnel) handleStateLine(line string) {
 		if len(parts) >= 5 && strings.TrimSpace(parts[4]) != "" && o.status.Endpoint == "" {
 			o.status.Endpoint = strings.TrimSpace(parts[4])
 		}
+		if wasConnected && !o.closed {
+			emitReconnect = true
+		}
 	case "CONNECTING", "WAIT", "AUTH", "GET_CONFIG", "RECONNECTING":
 		o.connGen++
 		o.exiting = false
@@ -665,6 +675,12 @@ func (o *OpenVPNTunnel) handleStateLine(line string) {
 		o.status.PushedDNS = nil
 		if o.status.State != StateNeedsCode {
 			o.status.State = StateConnecting
+		}
+		if parts[1] == "RECONNECTING" {
+			o.everConnected = true
+			if !o.closed {
+				emitReconnect = true
+			}
 		}
 	case "ASSIGN_IP", "ADD_ROUTES":
 		o.connGen++
@@ -693,6 +709,9 @@ func (o *OpenVPNTunnel) handleStateLine(line string) {
 		if _, err := o.configureTunnelInterfaceForGen(connectedIP, connectedGen); err != nil && !errors.Is(err, errStaleConnGen) {
 			o.ensureBindFailureRecordedForGen(connectedGen, err)
 		}
+	}
+	if emitReconnect {
+		o.emitMonitorEvent(MonitorEvent{Kind: MonitorEventReconnect, ProfileID: profileID})
 	}
 }
 
@@ -952,17 +971,26 @@ func (o *OpenVPNTunnel) handleLogLine(line string) {
 	}
 	o.mu.Lock()
 	o.pushPending = appendUniqueStrings(o.pushPending, servers)
+	dnsChanged := false
+	profileID := o.profile.ID
 	if !continued {
+		var nextDNS []string
 		if len(o.pushPending) > 0 {
-			o.pushedDNS = append([]string(nil), o.pushPending...)
-			o.status.PushedDNS = append([]string(nil), o.pushedDNS...)
+			nextDNS = append([]string(nil), o.pushPending...)
+		}
+		dnsChanged = !slices.Equal(o.pushedDNS, nextDNS) && !o.closed
+		o.pushedDNS = nextDNS
+		if len(nextDNS) > 0 {
+			o.status.PushedDNS = append([]string(nil), nextDNS...)
 		} else {
-			o.pushedDNS = nil
 			o.status.PushedDNS = nil
 		}
 		o.pushPending = nil
 	}
 	o.mu.Unlock()
+	if dnsChanged {
+		o.emitMonitorEvent(MonitorEvent{Kind: MonitorEventPushedDNS, ProfileID: profileID})
+	}
 }
 
 func appendUniqueStrings(base, extra []string) []string {
@@ -1113,6 +1141,27 @@ func (o *OpenVPNTunnel) SetClaimedInterfaceCheck(fn func(string) bool) {
 	o.mu.Lock()
 	o.claimedIfaceCheck = fn
 	o.mu.Unlock()
+}
+
+// SetMonitorEventCallback registers a non-blocking callback invoked on tunnel
+// lifecycle changes (reconnects, pushed DNS changes, and tunnel interface changes).
+func (o *OpenVPNTunnel) SetMonitorEventCallback(fn func(MonitorEvent)) {
+	o.mu.Lock()
+	o.onMonitorEvent = fn
+	o.mu.Unlock()
+}
+
+func (o *OpenVPNTunnel) emitMonitorEvent(ev MonitorEvent) {
+	o.mu.RLock()
+	if o.closed {
+		o.mu.RUnlock()
+		return
+	}
+	cb := o.onMonitorEvent
+	o.mu.RUnlock()
+	if cb != nil {
+		cb(ev)
+	}
 }
 
 func (o *OpenVPNTunnel) claimedInterface() string {
@@ -1573,6 +1622,12 @@ func (o *OpenVPNTunnel) configureTunnelInterfaceForGen(assignedIP string, expect
 		o.mu.Unlock()
 		return "", errStaleConnGen
 	}
+	prevIface := o.lastBoundIface
+	if prevIface == "" {
+		prevIface = o.tunnelIface
+	}
+	ifaceChanged := prevIface != "" && prevIface != iface
+	profileID := o.profile.ID
 	o.tunnelIface = iface
 	o.lastBoundIface = iface
 	o.status.Interface = iface
@@ -1580,6 +1635,9 @@ func (o *OpenVPNTunnel) configureTunnelInterfaceForGen(assignedIP string, expect
 	o.status.Problem = ""
 	o.status.UpdatedAt = time.Now().UTC()
 	o.mu.Unlock()
+	if ifaceChanged {
+		o.emitMonitorEvent(MonitorEvent{Kind: MonitorEventInterfaceChange, ProfileID: profileID})
+	}
 	return iface, nil
 }
 
@@ -1869,6 +1927,11 @@ func (o *OpenVPNTunnel) Status() TunnelStatus {
 // ReapplyInterfaceRoute re-installs the macOS interface-scoped default route for this
 // tunnel after host sleep/wake if the tunnel is currently connected.
 func (o *OpenVPNTunnel) ReapplyInterfaceRoute() error {
+	_, err := o.reapplyInterfaceRouteChecked()
+	return err
+}
+
+func (o *OpenVPNTunnel) reapplyInterfaceRouteChecked() (bool, error) {
 	o.mu.RLock()
 	connected := !o.closed && !o.exiting && o.status.State == StateConnected
 	gen := o.connGen
@@ -1878,13 +1941,16 @@ func (o *OpenVPNTunnel) ReapplyInterfaceRoute() error {
 	}
 	o.mu.RUnlock()
 	if !connected || assignedIP == "" {
-		return nil
+		return false, nil
 	}
 	_, err := o.configureTunnelInterfaceForGen(assignedIP, gen)
 	if errors.Is(err, errStaleConnGen) {
-		return nil
+		return false, nil
 	}
-	return err
+	if err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // Close shuts down the managed OpenVPN process (if any) and marks the tunnel closed.
@@ -1893,6 +1959,7 @@ func (o *OpenVPNTunnel) Close() error {
 	o.closed = true
 	o.connGen++
 	o.openedIface = ""
+	o.onMonitorEvent = nil
 	o.status.State = StateDisconnected
 	o.status.AttemptID = ""
 	o.status.ChallengePrompt = ""

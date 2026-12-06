@@ -173,6 +173,9 @@ func runMulti(ctx context.Context, args []string) error {
 	mgr := multivpn.NewManager()
 	multivpn.SetBridgeDialer(netns.DialViaBridge)
 	defer func() { _ = mgr.Close() }()
+	routeMon := multivpn.NewRouteMonitor(mgr, multivpn.RouteMonitorOptions{})
+	mgr.AttachMonitor(routeMon)
+	go routeMon.Run(ctx)
 	if isRoot {
 		mgr.SetSecurityPolicy(multivpn.HelperSecurityPolicy{
 			StrictRootMode:      true,
@@ -183,6 +186,7 @@ func runMulti(ctx context.Context, args []string) error {
 			Warning:             strings.TrimSpace(*helperWarning),
 		})
 		if err := mgr.LoadDesiredProfiles(); err != nil {
+			mgr.RecordRestoreError(err.Error())
 			_, _ = fmt.Fprintf(os.Stderr, "sw-vpnd multi: failed to load desired profiles: %v\n", err)
 		}
 	} else {
@@ -202,6 +206,7 @@ func runMulti(ctx context.Context, args []string) error {
 			}
 		}
 	}
+	routeMon.Notify(multivpn.MonitorEvent{Kind: multivpn.MonitorEventHelperReload})
 
 	errCh := make(chan error, 4)
 	var lc net.ListenConfig
@@ -246,7 +251,9 @@ func runMulti(ctx context.Context, args []string) error {
 		IgnoreEnvAuth:   isRoot,
 	})
 	defer gwMgr.Shutdown()
-	go multivpn.WatchClockWake(ctx, mgr.ReapplyRoutes)
+	go multivpn.WatchClockWake(ctx, func() {
+		routeMon.Notify(multivpn.MonitorEvent{Kind: multivpn.MonitorEventHostWake})
+	})
 	if *tsGateway {
 		if _, err := gwMgr.Start(ctx, tsgateway.StartRequest{}); err != nil {
 			return fmt.Errorf("configure optional tailscale split-tunnel gateway: %w", err)
