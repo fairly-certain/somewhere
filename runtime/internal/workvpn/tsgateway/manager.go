@@ -34,11 +34,14 @@ type Manager struct {
 	vpn      *multivpn.Manager
 	defaults Options
 
-	mu      sync.Mutex
-	bridge  *Bridge
-	cancel  context.CancelFunc
-	done    chan struct{}
-	lastErr string
+	mu            sync.Mutex
+	bridge        *Bridge
+	cancel        context.CancelFunc
+	done          chan struct{}
+	lastErr       string
+	stopEpoch     uint64
+	persistHook   func(desiredGatewayConfig)
+	restoreCalled chan struct{}
 }
 
 // NewManager creates a dynamic lifecycle controller for the Split-Tunnel Gateway.
@@ -66,13 +69,12 @@ func (m *Manager) Status() Status {
 		return st
 	}
 	return Status{
-		Enabled:         false,
-		Placement:       PlacementOff,
-		Hostname:        m.defaults.Hostname,
-		SyntheticPrefix: m.defaults.SyntheticPrefix,
-		ActiveProfile:   m.defaults.ProfileID,
-		IsolationMode:   netns.DetectIsolationMode(),
-		LastError:       lastErr,
+		Enabled:       false,
+		Placement:     PlacementOff,
+		Hostname:      m.defaults.Hostname,
+		ActiveProfile: m.defaults.ProfileID,
+		IsolationMode: netns.DetectIsolationMode(),
+		LastError:     lastErr,
 	}
 }
 
@@ -95,6 +97,15 @@ func (m *Manager) desiredPath() string {
 }
 
 func (m *Manager) persistDesired(cfg desiredGatewayConfig) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.persistDesiredLocked(cfg)
+}
+
+func (m *Manager) persistDesiredLocked(cfg desiredGatewayConfig) {
+	if m.persistHook != nil {
+		m.persistHook(cfg)
+	}
 	path := m.desiredPath()
 	if path == "" {
 		return
@@ -109,7 +120,10 @@ func (m *Manager) persistDesired(cfg desiredGatewayConfig) {
 // RestoreIfDesired restarts the Split-Tunnel Gateway bridge on helper boot when sharing
 // was previously enabled (using its persisted tsnet identity, never storing auth keys).
 func (m *Manager) RestoreIfDesired(ctx context.Context) {
+	m.mu.Lock()
+	epoch := m.stopEpoch
 	path := m.desiredPath()
+	m.mu.Unlock()
 	if path == "" {
 		return
 	}
@@ -122,14 +136,14 @@ func (m *Manager) RestoreIfDesired(ctx context.Context) {
 		return
 	}
 	go func() {
-		_, _ = m.Start(ctx, StartRequest{
+		_, _ = m.startInternal(ctx, StartRequest{
 			Hostname:        cfg.Hostname,
 			ProfileID:       cfg.ProfileID,
 			SyntheticPrefix: cfg.SyntheticPrefix,
 			DNSUpstream:     cfg.DNSUpstream,
 			DNSMode:         cfg.DNSMode,
 			Domains:         cfg.Domains,
-		})
+		}, &epoch)
 	}()
 }
 
@@ -138,27 +152,92 @@ func (m *Manager) RestoreIfDesired(ctx context.Context) {
 // true, any running bridge is stopped and its tsnet state is reset so a fresh tagged
 // auth key can re-enroll the node (e.g. converting a user-owned node to tag:sw-vpn-gw).
 func (m *Manager) Start(parentCtx context.Context, req StartRequest) (Status, error) {
-	if req.Reauth {
-		if strings.TrimSpace(req.AuthKey) == "" {
-			return m.Status(), fmt.Errorf("reauth requires a non-empty auth_key; refusing to wipe tsnet state without replacement key")
-		}
-		m.stopInternal(false)
-		if dir := strings.TrimSpace(m.defaults.StateDir); dir != "" {
-			_ = os.RemoveAll(filepath.Join(dir, "tsnet"))
-		}
+	return m.startInternal(parentCtx, req, nil)
+}
+
+func (m *Manager) startInternal(parentCtx context.Context, req StartRequest, restoreEpoch *uint64) (Status, error) {
+	if req.Reauth && strings.TrimSpace(req.AuthKey) == "" {
+		return m.Status(), fmt.Errorf("reauth requires a non-empty auth_key; refusing to wipe tsnet state without replacement key")
 	}
 	m.mu.Lock()
+	entryStopEpoch := m.stopEpoch
+	if restoreEpoch != nil {
+		entryStopEpoch = *restoreEpoch
+	}
+	if req.Reauth {
+		m.mu.Unlock()
+		m.stopInternal(false, false)
+		m.mu.Lock()
+		if m.stopEpoch != entryStopEpoch {
+			m.mu.Unlock()
+			return m.Status(), context.Canceled
+		}
+		if err := parentCtx.Err(); err != nil {
+			m.mu.Unlock()
+			return m.Status(), err
+		}
+		dir := strings.TrimSpace(m.defaults.StateDir)
+		m.mu.Unlock()
+		if dir != "" {
+			_ = os.RemoveAll(filepath.Join(dir, "tsnet"))
+		}
+		m.mu.Lock()
+	}
+	if restoreEpoch != nil {
+		if parentCtx.Err() != nil || m.stopEpoch != entryStopEpoch || m.bridge != nil {
+			rc := m.restoreCalled
+			m.restoreCalled = nil
+			m.mu.Unlock()
+			if rc != nil {
+				close(rc)
+			}
+			return m.Status(), nil
+		}
+	}
+	if m.stopEpoch != entryStopEpoch {
+		m.mu.Unlock()
+		return m.Status(), context.Canceled
+	}
+	if err := parentCtx.Err(); err != nil {
+		m.mu.Unlock()
+		return m.Status(), err
+	}
 	if m.bridge != nil {
 		// If a fresh auth_key is supplied while the running bridge has no Tailscale IP yet
 		// (e.g., stuck waiting on interactive sign-in), restart the bridge with the key.
 		st := m.bridge.Status()
 		if strings.TrimSpace(req.AuthKey) != "" && st.TailnetIP == "" {
 			m.mu.Unlock()
-			m.stopInternal(false)
+			m.stopInternal(false, false)
 			m.mu.Lock()
+			if m.stopEpoch != entryStopEpoch {
+				m.mu.Unlock()
+				return m.Status(), context.Canceled
+			}
+			if err := parentCtx.Err(); err != nil {
+				m.mu.Unlock()
+				return m.Status(), err
+			}
+			if m.bridge != nil {
+				st = m.bridge.Status()
+				m.mu.Unlock()
+				return st, nil
+			}
 		} else {
+			updated := false
+			if dm := strings.TrimSpace(req.DNSMode); dm != "" {
+				if err := m.bridge.SetDNSMode(dm); err != nil {
+					m.mu.Unlock()
+					return m.Status(), err
+				}
+				updated = true
+			}
 			if len(req.Domains) > 0 {
 				m.bridge.SetDomains(req.Domains)
+				updated = true
+			}
+			if updated {
+				m.persistDesiredLocked(m.bridge.desiredConfig())
 			}
 			st = m.bridge.Status()
 			m.mu.Unlock()
@@ -204,16 +283,8 @@ func (m *Manager) Start(parentCtx context.Context, req StartRequest) (Status, er
 	m.cancel = cancel
 	m.done = done
 	m.lastErr = ""
+	m.persistDesiredLocked(bridge.desiredConfig())
 	m.mu.Unlock()
-	m.persistDesired(desiredGatewayConfig{
-		Enabled:         true,
-		Hostname:        opts.Hostname,
-		ProfileID:       opts.ProfileID,
-		SyntheticPrefix: opts.SyntheticPrefix,
-		DNSUpstream:     opts.DNSUpstream,
-		DNSMode:         opts.DNSMode,
-		Domains:         opts.Domains,
-	})
 
 	go func() {
 		defer close(done)
@@ -257,16 +328,16 @@ func (m *Manager) Start(parentCtx context.Context, req StartRequest) (Status, er
 // Stop shuts down any running Split-Tunnel Gateway bridge and persists enabled=false
 // so an explicit user stop stays off across helper restarts.
 func (m *Manager) Stop() Status {
-	return m.stopInternal(true)
+	return m.stopInternal(true, true)
 }
 
 // Shutdown stops any running Split-Tunnel Gateway bridge on daemon exit (SIGTERM/reboot/upgrade)
 // WITHOUT overwriting desired-gateway.json so RestoreIfDesired brings it back up on boot.
 func (m *Manager) Shutdown() Status {
-	return m.stopInternal(false)
+	return m.stopInternal(false, true)
 }
 
-func (m *Manager) stopInternal(persistDisabled bool) Status {
+func (m *Manager) stopInternal(persistDisabled, bumpEpoch bool) Status {
 	m.mu.Lock()
 	cancel := m.cancel
 	done := m.done
@@ -274,10 +345,13 @@ func (m *Manager) stopInternal(persistDisabled bool) Status {
 	m.cancel = nil
 	m.done = nil
 	m.lastErr = ""
-	m.mu.Unlock()
-	if persistDisabled {
-		m.persistDesired(desiredGatewayConfig{Enabled: false})
+	if bumpEpoch {
+		m.stopEpoch++
 	}
+	if persistDisabled {
+		m.persistDesiredLocked(desiredGatewayConfig{Enabled: false})
+	}
+	m.mu.Unlock()
 
 	if cancel != nil {
 		cancel()

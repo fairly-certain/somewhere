@@ -115,7 +115,18 @@ func (s *upstreamState) clockNow() time.Time {
 type Upstream struct {
 	Server netip.AddrPort
 	Dial   func(ctx context.Context, network, address string) (net.Conn, error)
-	state  *upstreamState
+	// DialForName, when set, is preferred over Dial so multi-VPN gateways can select
+	// the owning profile and its upstream DNS server per queried domain name.
+	DialForName func(ctx context.Context, name, network, address string) (net.Conn, error)
+	// DialForOwner, when set, is preferred over DialForName/Dial once a routing
+	// owner identifier is selected so the DNS exchange dials through the exact
+	// same owner whose cache key receives the answer.
+	DialForOwner func(ctx context.Context, ownerID, network, address string) (net.Conn, error)
+	// Owner, when set, returns the routing owner identifier (such as a multi-VPN
+	// profile ID) for name so cached and singleflight lookups are scoped by
+	// (owner, hostname) and never reuse an IP resolved under a previous owner.
+	Owner func(name string) string
+	state *upstreamState
 }
 
 // WithSingleflight returns a copy of u that coalesces concurrent LookupA calls for
@@ -151,10 +162,36 @@ func (u Upstream) ClearCache() {
 // WithCache, concurrent lookups for the same hostname coalesce and positive answers are
 // briefly cached; transient UDP timeouts retry once within the 5s lookup budget.
 func (u Upstream) LookupA(ctx context.Context, name string) (Answer, error) {
-	if u.state == nil {
-		return u.lookupDirect(ctx, name)
+	if u.Owner != nil {
+		owner := strings.TrimSpace(u.Owner(normalName(name)))
+		if owner == "" {
+			return u.lookupDirectForOwner(ctx, "", name)
+		}
+		return u.lookupAWithOwner(ctx, owner, name)
 	}
-	key := normalName(name)
+	return u.lookupAWithOwner(ctx, "", name)
+}
+
+// LookupAForOwner resolves name using the caller-provided routing owner identifier
+// for both cache/singleflight keying and DialForOwner dialing, eliminating any TOCTOU
+// gap between owner resolution, DNS exchange, cache insertion, and TCP dialing.
+func (u Upstream) LookupAForOwner(ctx context.Context, owner, name string) (Answer, error) {
+	owner = strings.TrimSpace(owner)
+	if owner == "" && u.Owner != nil {
+		return u.lookupDirectForOwner(ctx, "", name)
+	}
+	return u.lookupAWithOwner(ctx, owner, name)
+}
+
+func (u Upstream) lookupAWithOwner(ctx context.Context, owner, name string) (Answer, error) {
+	if u.state == nil {
+		return u.lookupDirectForOwner(ctx, owner, name)
+	}
+	norm := normalName(name)
+	key := norm
+	if owner != "" {
+		key = owner + "\x00" + norm
+	}
 	now := u.state.clockNow()
 	u.state.mu.Lock()
 	if u.state.ttl > 0 {
@@ -183,7 +220,7 @@ func (u Upstream) LookupA(ctx context.Context, name string) (Answer, error) {
 	go func() {
 		lookupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), upstreamTotalTimeout)
 		defer cancel()
-		ans, err := u.lookupDirect(lookupCtx, name)
+		ans, err := u.lookupDirectForOwner(lookupCtx, owner, name)
 		u.state.mu.Lock()
 		delete(u.state.inflight, key)
 		if err == nil && u.state.ttl > 0 && ans.RCode == dnsmessage.RCodeSuccess && len(ans.Addrs) > 0 {
@@ -230,7 +267,7 @@ func isTimeoutError(err error) bool {
 	return errors.As(err, &netErr) && netErr.Timeout()
 }
 
-func (u Upstream) lookupDirect(ctx context.Context, name string) (Answer, error) {
+func (u Upstream) lookupDirectForOwner(ctx context.Context, owner, name string) (Answer, error) {
 	fqdn, err := dnsmessage.NewName(strings.TrimSuffix(name, ".") + ".")
 	if err != nil {
 		return Answer{}, err
@@ -250,13 +287,13 @@ func (u Upstream) lookupDirect(ctx context.Context, name string) (Answer, error)
 	// Retry once on UDP timeout (2s first try, remainder up to 5s total) so a single
 	// dropped packet across the OpenVPN tunnel recovers without failing the caller.
 	firstCtx, firstCancel := context.WithTimeout(totalCtx, upstreamFirstAttemptTimeout)
-	reply, err := u.exchange(firstCtx, "udp", query)
+	reply, err := u.exchange(firstCtx, owner, name, "udp", query)
 	firstCancel()
 	if err != nil && isTimeoutError(err) && totalCtx.Err() == nil {
-		reply, err = u.exchange(totalCtx, "udp", query)
+		reply, err = u.exchange(totalCtx, owner, name, "udp", query)
 	}
 	if err == nil && reply.Truncated {
-		reply, err = u.exchange(totalCtx, "tcp", query)
+		reply, err = u.exchange(totalCtx, owner, name, "tcp", query)
 	}
 	if err != nil {
 		return Answer{}, err
@@ -273,8 +310,17 @@ func (u Upstream) lookupDirect(ctx context.Context, name string) (Answer, error)
 	return answer, nil
 }
 
-func (u Upstream) exchange(ctx context.Context, network string, query []byte) (*dnsmessage.Message, error) {
-	conn, err := u.Dial(ctx, network, u.Server.String())
+func (u Upstream) exchange(ctx context.Context, owner, name, network string, query []byte) (*dnsmessage.Message, error) {
+	var conn net.Conn
+	var err error
+	switch {
+	case owner != "" && u.DialForOwner != nil:
+		conn, err = u.DialForOwner(ctx, owner, network, u.Server.String())
+	case u.DialForName != nil:
+		conn, err = u.DialForName(ctx, name, network, u.Server.String())
+	default:
+		conn, err = u.Dial(ctx, network, u.Server.String())
+	}
 	if err != nil {
 		return nil, err
 	}

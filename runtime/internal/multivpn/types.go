@@ -109,6 +109,9 @@ type ProfileConfig struct {
 	StrictRootMode      bool   `json:"-" yaml:"-"`
 	PinnedOpenVPNBinary string `json:"-" yaml:"-"`
 	PinnedOpenVPNSHA256 string `json:"-" yaml:"-"`
+	// ClaimedInterfaceCheck is injected internally by Manager so an OpenVPN tunnel
+	// avoids selecting a local interface already claimed by another active tunnel.
+	ClaimedInterfaceCheck func(string) bool `json:"-" yaml:"-"`
 }
 
 // BridgeDialFunc dials network/address through a cross-netns Unix dial bridge socket.
@@ -254,8 +257,10 @@ type TunnelStatus struct {
 	ID              string      `json:"id"`
 	Driver          DriverKind  `json:"driver"`
 	State           TunnelState `json:"state"`
+	Enabled         bool        `json:"enabled,omitempty"`
 	Default         bool        `json:"default,omitempty"`
 	RoutingMode     string      `json:"routing_mode,omitempty"`
+	Interface       string      `json:"interface,omitempty"`
 	Endpoint        string      `json:"endpoint,omitempty"`
 	Addresses       []string    `json:"addresses,omitempty"`
 	Domains         []string    `json:"domains,omitempty"`

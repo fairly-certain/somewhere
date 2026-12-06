@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 )
 
@@ -104,6 +105,33 @@ func ServeControlWithGateway(ctx context.Context, socketPath string, clientUID i
 			binSHA = h
 		}
 	}
+	enforceUID := -1
+	if os.Geteuid() == 0 && clientUID >= 0 {
+		enforceUID = clientUID
+	}
+	srv := &http.Server{
+		ReadHeaderTimeout: 10 * time.Second,
+		Handler:           newControlHandler(enforceUID, manager, gateway, binSHA),
+		ConnContext: func(connCtx context.Context, c net.Conn) context.Context {
+			if uid, credErr := peerUIDFromConn(c); credErr == nil {
+				return context.WithValue(connCtx, peerUIDContextKey{}, uid)
+			}
+			return connCtx
+		},
+	}
+	go func() {
+		<-ctx.Done()
+		_ = srv.Close()
+		_ = os.Remove(socketPath)
+	}()
+	err = srv.Serve(ln)
+	if errors.Is(err, http.ErrServerClosed) || errors.Is(err, net.ErrClosed) {
+		return nil
+	}
+	return err
+}
+
+func newControlHandler(enforceUID int, manager *Manager, gateway GatewayHandler, binSHA string) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /v1/version", func(w http.ResponseWriter, _ *http.Request) {
 		sec := manager.SecurityPolicy()
@@ -126,16 +154,29 @@ func ServeControlWithGateway(ctx context.Context, socketPath string, clientUID i
 	mux.HandleFunc("GET /v1/health", func(w http.ResponseWriter, _ *http.Request) {
 		list := manager.List()
 		connected := 0
+		degraded := 0
+		disconnected := 0
 		for _, s := range list {
 			if s.State == StateConnected {
 				connected++
+				if strings.TrimSpace(s.Problem) != "" {
+					degraded++
+				}
+			} else {
+				disconnected++
 			}
 		}
+		idle := len(list) == 0
+		ok := idle || (connected > 0 && degraded == 0)
 		writeJSON(w, http.StatusOK, map[string]any{
-			"ok":        connected > 0 || len(list) == 0,
-			"connected": connected,
-			"total":     len(list),
-			"default":   manager.DefaultID(),
+			"ok":           ok,
+			"idle":         idle,
+			"connected":    connected,
+			"degraded":     degraded,
+			"disconnected": disconnected,
+			"total":        len(list),
+			"default":      manager.DefaultID(),
+			"profiles":     list,
 		})
 	})
 	mux.HandleFunc("GET /v1/gateway", func(w http.ResponseWriter, _ *http.Request) {
@@ -243,30 +284,7 @@ func ServeControlWithGateway(ctx context.Context, socketPath string, clientUID i
 		}
 	})
 
-	enforceUID := -1
-	if os.Geteuid() == 0 && clientUID >= 0 {
-		enforceUID = clientUID
-	}
-	srv := &http.Server{
-		ReadHeaderTimeout: 10 * time.Second,
-		Handler:           peerUIDPolicyMiddleware(enforceUID, mux),
-		ConnContext: func(connCtx context.Context, c net.Conn) context.Context {
-			if uid, credErr := peerUIDFromConn(c); credErr == nil {
-				return context.WithValue(connCtx, peerUIDContextKey{}, uid)
-			}
-			return connCtx
-		},
-	}
-	go func() {
-		<-ctx.Done()
-		_ = srv.Close()
-		_ = os.Remove(socketPath)
-	}()
-	err = srv.Serve(ln)
-	if errors.Is(err, http.ErrServerClosed) || errors.Is(err, net.ErrClosed) {
-		return nil
-	}
-	return err
+	return peerUIDPolicyMiddleware(enforceUID, mux)
 }
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {

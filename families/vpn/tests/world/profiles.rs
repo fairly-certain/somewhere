@@ -4,8 +4,9 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use sw_family_vpn::{
-    GatewayHostSnapshot, GatewayPlacement, ProfileConnectRequest, ProfileUpsertRequest,
-    StoredProfileRow, VpnGatewayController, VpnMfaMode, VpnProfileStore, VpnRoutingMode,
+    GatewayHostSnapshot, GatewayPlacement, GatewayVerifyOptions, GatewayVerifyReport,
+    ProfileConnectRequest, ProfileUpsertRequest, StoredProfileRow, VpnGatewayController,
+    VpnMfaMode, VpnProfileStore, VpnRoutingMode,
 };
 use sw_kernel::EffectFuture;
 
@@ -241,6 +242,30 @@ impl VpnGatewayController for FakeGatewayController {
                     last_error: None,
                 })
             }
+        })
+    }
+
+    fn verify_gateway_with_options(
+        &self,
+        _oauth: Option<(String, String)>,
+        _tag: String,
+        _options: GatewayVerifyOptions,
+    ) -> EffectFuture<'_, Result<GatewayVerifyReport, String>> {
+        Box::pin(async {
+            Ok(GatewayVerifyReport {
+                ok: true,
+                vantage_point: "test-host".into(),
+                checked_at: "2026-01-01T00:00:00Z".into(),
+                setup_verdict: "ok".into(),
+                local_reachability: "unverified".into(),
+                peer_reachability: "unverified".into(),
+                helper_protocol: 2,
+                helper_warning: None,
+                gateway_ip: None,
+                advertised_prefix: None,
+                capabilities: Vec::new(),
+                next_action: None,
+            })
         })
     }
 }

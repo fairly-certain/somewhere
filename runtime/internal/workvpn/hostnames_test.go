@@ -824,3 +824,72 @@ func TestResponderPropagatesClientPeerIPOnFailure(t *testing.T) {
 		t.Fatalf("client peer not recorded: errClient=%q blockedClient=%q", errClient, blockedClient)
 	}
 }
+
+func TestUpstreamCacheScopesByOwner(t *testing.T) {
+	server, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = server.Close() }()
+
+	var mu sync.Mutex
+	owner := "vpn-a"
+	ipByOwner := map[string]string{
+		"vpn-a": "203.0.113.10",
+		"vpn-b": "203.0.113.20",
+	}
+	var queries atomic.Int32
+	go func() {
+		buffer := make([]byte, 1500)
+		for {
+			n, peer, readErr := server.ReadFrom(buffer)
+			if readErr != nil {
+				return
+			}
+			queries.Add(1)
+			var query dnsmessage.Message
+			if query.Unpack(buffer[:n]) != nil {
+				continue
+			}
+			mu.Lock()
+			addr := ipByOwner[owner]
+			mu.Unlock()
+			reply := dnsmessage.Message{
+				Header:    dnsmessage.Header{ID: query.ID, Response: true},
+				Questions: query.Questions,
+				Answers:   []dnsmessage.Resource{aRecord(query.Questions[0].Name.String(), addr)},
+			}
+			data, _ := reply.Pack()
+			_, _ = server.WriteTo(data, peer)
+		}
+	}()
+
+	u := Upstream{
+		Server: netip.MustParseAddrPort(server.LocalAddr().String()),
+		Dial:   (&net.Dialer{}).DialContext,
+		Owner: func(string) string {
+			mu.Lock()
+			defer mu.Unlock()
+			return owner
+		},
+	}.WithCache(15 * time.Second)
+
+	// First lookup under vpn-a caches 203.0.113.10.
+	ansA1, err := u.LookupA(context.Background(), "app.shared.example")
+	if err != nil || len(ansA1.Addrs) != 1 || ansA1.Addrs[0].String() != "203.0.113.10" {
+		t.Fatalf("vpn-a first lookup = (%+v, %v)", ansA1, err)
+	}
+	// Repeat under vpn-a hits cache (still 1 query).
+	ansA2, err := u.LookupA(context.Background(), "app.shared.example")
+	if err != nil || ansA2.Addrs[0].String() != "203.0.113.10" || queries.Load() != 1 {
+		t.Fatalf("vpn-a cached lookup = (%+v, %v, queries=%d)", ansA2, err, queries.Load())
+	}
+	// Owner switches to vpn-b: MUST miss vpn-a's cached IP and query fresh.
+	mu.Lock()
+	owner = "vpn-b"
+	mu.Unlock()
+	ansB, err := u.LookupA(context.Background(), "app.shared.example")
+	if err != nil || len(ansB.Addrs) != 1 || ansB.Addrs[0].String() != "203.0.113.20" || queries.Load() != 2 {
+		t.Fatalf("vpn-b lookup after owner switch = (%+v, %v, queries=%d), want 203.0.113.20 and 2 queries", ansB, err, queries.Load())
+	}
+}

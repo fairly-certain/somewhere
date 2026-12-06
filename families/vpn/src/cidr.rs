@@ -107,6 +107,46 @@ impl CidrPrefix {
             _ => false,
         }
     }
+
+    /// Returns whether `self` (supernet) completely contains `other` (subnet).
+    #[must_use]
+    pub fn contains(self, other: Self) -> bool {
+        match (self, other) {
+            (
+                Self::V4 {
+                    network: a,
+                    len: la,
+                },
+                Self::V4 {
+                    network: b,
+                    len: lb,
+                },
+            ) => {
+                if la > lb {
+                    return false;
+                }
+                let mask = if la == 0 { 0 } else { !0u32 << (32 - la) };
+                (b & mask) == a
+            }
+            (
+                Self::V6 {
+                    network: a,
+                    len: la,
+                },
+                Self::V6 {
+                    network: b,
+                    len: lb,
+                },
+            ) => {
+                if la > lb {
+                    return false;
+                }
+                let mask = if la == 0 { 0 } else { !0u128 << (128 - la) };
+                (b & mask) == a
+            }
+            _ => false,
+        }
+    }
 }
 
 /// Validates and trims every route CIDR in `routes`.
@@ -240,5 +280,23 @@ mod tests {
             validate_synthetic_prefix("corp-b", Some("198.19.0.0/16"), &existing),
             Ok(Some("198.19.0.0/16".into()))
         );
+    }
+
+    #[test]
+    fn cidr_prefix_containment_checks_supernets_strictly() {
+        let p16 = CidrPrefix::parse("198.18.0.0/16").unwrap();
+        let p15 = CidrPrefix::parse("198.18.0.0/15").unwrap();
+        let p20a = CidrPrefix::parse("198.18.0.0/20").unwrap();
+        let p20b = CidrPrefix::parse("198.18.16.0/20").unwrap();
+        let p19 = CidrPrefix::parse("198.19.0.0/16").unwrap();
+
+        assert!(p16.contains(p16));
+        assert!(p16.contains(p20a));
+        assert!(p16.contains(p20b));
+        assert!(!p16.contains(p19));
+        assert!(!p16.contains(p15));
+        assert!(!p20a.contains(p20b));
+        assert!(p15.contains(p16));
+        assert!(p15.contains(p19));
     }
 }

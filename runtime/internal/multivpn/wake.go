@@ -2,6 +2,8 @@ package multivpn
 
 import (
 	"context"
+	"fmt"
+	"os"
 	"time"
 )
 
@@ -35,17 +37,29 @@ func WatchClockWake(ctx context.Context, onWake func()) {
 // ReapplyRoutes refreshes OS-level interface-scoped routes for all currently connected
 // tunnels (called after host sleep/wake transitions).
 func (m *Manager) ReapplyRoutes() {
+	type tunnelEntry struct {
+		id     string
+		tunnel Tunnel
+	}
 	m.mu.RLock()
-	tunnels := make([]Tunnel, 0, len(m.vpns))
-	for _, entry := range m.vpns {
+	tunnels := make([]tunnelEntry, 0, len(m.vpns))
+	for id, entry := range m.vpns {
 		if entry.tunnel != nil {
-			tunnels = append(tunnels, entry.tunnel)
+			tunnels = append(tunnels, tunnelEntry{id: id, tunnel: entry.tunnel})
 		}
 	}
 	m.mu.RUnlock()
-	for _, t := range tunnels {
-		if ovpn, ok := t.(*OpenVPNTunnel); ok {
-			ovpn.ReapplyInterfaceRoute()
+	for _, item := range tunnels {
+		if ovpn, ok := item.tunnel.(*OpenVPNTunnel); ok {
+			if err := ovpn.ReapplyInterfaceRoute(); err != nil {
+				m.mu.Lock()
+				if cur, exists := m.vpns[item.id]; exists {
+					cur.problem = err.Error()
+					cur.updatedAt = time.Now().UTC()
+				}
+				m.mu.Unlock()
+				_, _ = fmt.Fprintf(os.Stderr, "multivpn: reapply route for %q failed: %v\n", item.id, err)
+			}
 		}
 	}
 }

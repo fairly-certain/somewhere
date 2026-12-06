@@ -145,6 +145,7 @@ func (m *Manager) persistDesiredLocked() {
 		p.DialBridgeSocket = ""
 		p.ControlSocket = ""
 		p.DialBridge = nil
+		p.ClaimedInterfaceCheck = nil
 		profiles = append(profiles, p)
 	}
 	raw, err := json.MarshalIndent(persistedDesiredState{
@@ -294,6 +295,9 @@ func (m *Manager) Upsert(profile ProfileConfig) error {
 			prev.profile.Enabled = profile.Enabled
 			prev.domains = domains
 			prev.updatedAt = time.Now().UTC()
+			if updater, ok := prev.tunnel.(interface{ SetDNS([]string) }); ok {
+				updater.SetDNS(append([]string(nil), profile.DNS...))
+			}
 			m.persistDesiredLocked()
 			m.mu.Unlock()
 			return nil
@@ -418,6 +422,9 @@ func (m *Manager) UpWithCredentials(ctx context.Context, id, username, password,
 	}
 	profile.RuntimePassword = password
 	profile.RuntimePassphrase = passphrase
+	profile.ClaimedInterfaceCheck = func(iface string) bool {
+		return m.isInterfaceClaimedByOther(id, iface)
+	}
 	entry.state = StateConnecting
 	entry.problem = ""
 	entry.updatedAt = time.Now().UTC()
@@ -455,9 +462,9 @@ func (m *Manager) UpWithCredentials(ctx context.Context, id, username, password,
 // AttachTunnel mounts an already-constructed Tunnel for id (used by tests and embedded callers).
 func (m *Manager) AttachTunnel(id string, tunnel Tunnel) error {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	entry, ok := m.vpns[id]
 	if !ok {
+		m.mu.Unlock()
 		return fmt.Errorf("%w: %s", ErrUnknownVPN, id)
 	}
 	if entry.tunnel != nil {
@@ -467,7 +474,32 @@ func (m *Manager) AttachTunnel(id string, tunnel Tunnel) error {
 	entry.state = tunnel.Status().State
 	entry.problem = tunnel.Status().Problem
 	entry.updatedAt = time.Now().UTC()
+	m.mu.Unlock()
+	if ovpn, ok := tunnel.(*OpenVPNTunnel); ok {
+		ovpn.SetClaimedInterfaceCheck(func(iface string) bool {
+			return m.isInterfaceClaimedByOther(id, iface)
+		})
+	}
 	return nil
+}
+
+func (m *Manager) isInterfaceClaimedByOther(selfID, iface string) bool {
+	if strings.TrimSpace(iface) == "" {
+		return false
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for otherID, entry := range m.vpns {
+		if otherID == selfID || entry.tunnel == nil {
+			continue
+		}
+		if ovpn, ok := entry.tunnel.(*OpenVPNTunnel); ok {
+			if ovpn.claimedInterface() == iface {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // Down stops one VPN profile without affecting any other active VPN.
@@ -547,6 +579,7 @@ func (m *Manager) snapshotLocked(entry *managedVPN) TunnelStatus {
 	routingMode, _ := NormalizeRoutingMode(entry.profile.RoutingMode)
 	if entry.tunnel != nil {
 		st := entry.tunnel.Status()
+		st.Enabled = entry.profile.Enabled
 		st.Default = entry.profile.ID == m.defaultID
 		if st.RoutingMode == "" {
 			st.RoutingMode = routingMode
@@ -570,6 +603,7 @@ func (m *Manager) snapshotLocked(entry *managedVPN) TunnelStatus {
 		ID:              entry.profile.ID,
 		Driver:          entry.profile.Driver,
 		State:           entry.state,
+		Enabled:         entry.profile.Enabled,
 		Default:         entry.profile.ID == m.defaultID,
 		RoutingMode:     routingMode,
 		Endpoint:        entry.profile.Remote,
@@ -607,50 +641,62 @@ func (m *Manager) liveStateLocked(entry *managedVPN) TunnelState {
 	return entry.state
 }
 
-// Route selects the best active VPN for host (either a domain name or IP literal).
+func (m *Manager) profileAdmittedLocked(entry *managedVPN) bool {
+	return entry.profile.Enabled || (entry.tunnel != nil && m.liveStateLocked(entry) == StateConnected)
+}
+
+// ErrProfileUnavailable is returned when a host or IP is owned by an enabled VPN
+// profile that is not currently connected, preventing cross-VPN fallback leakage.
+var ErrProfileUnavailable = errors.New("SW_VPN_PROFILE_UNAVAILABLE: owning VPN profile is not connected")
+
+// Route selects the owning VPN for host (either a domain name or IP literal).
 // Resolution order:
-//  1. Longest matching domain suffix across active VPNs (tie-break: higher Priority, then ID).
-//  2. Longest matching CIDR prefix for IP literals (tie-break: higher Priority, then ID).
-//  3. Current default VPN if active.
+//  1. Longest matching CIDR prefix (for IP literals) or longest matching domain suffix
+//     across all enabled (or actively connected) profiles — whether connected or disconnected
+//     (tie-break: higher Priority, then ID).
+//     If an owning profile matches but is not connected, Route fails closed with
+//     ErrProfileUnavailable rather than falling through to another profile or defaultID.
+//  2. Current default VPN if connected (only when no enabled profile owns the target).
 func (m *Manager) Route(host string) (string, Tunnel, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 
 	cleaned := strings.ToLower(strings.Trim(strings.TrimSpace(host), "."))
+	var owner *managedVPN
 	if ip, err := netip.ParseAddr(cleaned); err == nil {
-		var best *managedVPN
 		bestBits := -1
 		for _, entry := range m.vpns {
-			if entry.tunnel == nil || m.liveStateLocked(entry) != StateConnected {
+			if !m.profileAdmittedLocked(entry) {
 				continue
 			}
 			for _, p := range entry.prefixes {
-				if p.Contains(ip) && (p.Bits() > bestBits || (p.Bits() == bestBits && better(entry, best))) {
+				if p.Contains(ip) && (p.Bits() > bestBits || (p.Bits() == bestBits && better(entry, owner))) {
 					bestBits = p.Bits()
-					best = entry
+					owner = entry
 				}
 			}
 		}
-		if best != nil {
-			return best.profile.ID, best.tunnel, nil
-		}
 	} else {
-		var best *managedVPN
 		bestLen := -1
 		for _, entry := range m.vpns {
-			if entry.tunnel == nil || m.liveStateLocked(entry) != StateConnected {
+			if !m.profileAdmittedLocked(entry) {
 				continue
 			}
 			for _, suffix := range entry.domains {
-				if domainMatches(cleaned, suffix) && (len(suffix) > bestLen || (len(suffix) == bestLen && better(entry, best))) {
+				if domainMatches(cleaned, suffix) && (len(suffix) > bestLen || (len(suffix) == bestLen && better(entry, owner))) {
 					bestLen = len(suffix)
-					best = entry
+					owner = entry
 				}
 			}
 		}
-		if best != nil {
-			return best.profile.ID, best.tunnel, nil
+	}
+
+	if owner != nil {
+		st := m.liveStateLocked(owner)
+		if owner.tunnel != nil && st == StateConnected {
+			return owner.profile.ID, owner.tunnel, nil
 		}
+		return "", nil, fmt.Errorf("%w: %q is owned by %q (state=%s)", ErrProfileUnavailable, host, owner.profile.ID, st)
 	}
 
 	if def, ok := m.vpns[m.defaultID]; ok && def.tunnel != nil && m.liveStateLocked(def) == StateConnected {

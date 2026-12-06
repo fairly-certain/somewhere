@@ -105,6 +105,18 @@ type Bridge struct {
 	running   bool
 }
 
+const (
+	// dynamicDNSSentinelIP is an RFC 5737 TEST-NET-1 placeholder passed to
+	// native.Gateway so Bridge.dialForGateway resolves the live upstream DNS
+	// server dynamically on every lookup instead of freezing startup state.
+	dynamicDNSSentinelIP   = "192.0.2.53"
+	dynamicDNSSentinelAddr = "192.0.2.53:53"
+)
+
+// ErrNoVPNUpstreamDNS is returned when dns_mode is "vpn_only" and no explicit,
+// profile-configured, or VPN-pushed upstream DNS server is currently available.
+var ErrNoVPNUpstreamDNS = errors.New("SW_VPN_DNS_UNAVAILABLE: no VPN upstream DNS available in vpn_only mode")
+
 // NewBridge creates a Tailscale Split-Tunnel Gateway bridge over manager.
 func NewBridge(manager *multivpn.Manager, opts Options) (*Bridge, error) {
 	if manager == nil {
@@ -120,16 +132,22 @@ func NewBridge(manager *multivpn.Manager, opts Options) (*Bridge, error) {
 	if _, err := netip.ParsePrefix(opts.SyntheticPrefix); err != nil {
 		return nil, fmt.Errorf("tsgateway: invalid synthetic prefix %q: %w", opts.SyntheticPrefix, err)
 	}
+	if strings.TrimSpace(opts.DNSMode) == "" {
+		opts.DNSMode = "auto"
+	} else {
+		mode, err := parseDNSMode(opts.DNSMode)
+		if err != nil {
+			return nil, err
+		}
+		opts.DNSMode = mode
+	}
 	explicitDNS := strings.TrimSpace(opts.DNSUpstream)
 	if explicitDNS != "" {
 		if _, err := netip.ParseAddr(explicitDNS); err != nil {
 			return nil, fmt.Errorf("tsgateway: invalid dns upstream %q: %w", opts.DNSUpstream, err)
 		}
-	} else {
+	} else if opts.DNSMode != "vpn_only" {
 		opts.DNSUpstream = "9.9.9.9"
-	}
-	if strings.TrimSpace(opts.DNSMode) == "" {
-		opts.DNSMode = "auto"
 	}
 	return &Bridge{
 		manager:     manager,
@@ -139,11 +157,58 @@ func NewBridge(manager *multivpn.Manager, opts Options) (*Bridge, error) {
 	}, nil
 }
 
+func parseDNSMode(raw string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "auto":
+		return "auto", nil
+	case "vpn_only", "vpn-only":
+		return "vpn_only", nil
+	default:
+		return "", fmt.Errorf("tsgateway: invalid dns_mode %q (want auto or vpn_only)", raw)
+	}
+}
+
 // SetDomains updates the configured Split-DNS domain list on a live bridge.
 func (b *Bridge) SetDomains(domains []string) {
 	b.mu.Lock()
 	b.domains = append([]string(nil), domains...)
 	b.mu.Unlock()
+}
+
+// SetDNSMode validates and updates the DNS mode ("auto" or "vpn_only") on a live bridge.
+func (b *Bridge) SetDNSMode(mode string) error {
+	normalized, err := parseDNSMode(mode)
+	if err != nil {
+		return err
+	}
+	b.mu.Lock()
+	b.opts.DNSMode = normalized
+	b.mu.Unlock()
+	return nil
+}
+
+// DNSMode returns the bridge's current DNS mode ("auto" or "vpn_only").
+func (b *Bridge) DNSMode() string {
+	b.mu.RLock()
+	mode := b.opts.DNSMode
+	b.mu.RUnlock()
+	return mode
+}
+
+func (b *Bridge) desiredConfig() desiredGatewayConfig {
+	b.mu.RLock()
+	domains := append([]string(nil), b.domains...)
+	dnsMode := b.opts.DNSMode
+	b.mu.RUnlock()
+	return desiredGatewayConfig{
+		Enabled:         true,
+		Hostname:        b.opts.Hostname,
+		ProfileID:       b.opts.ProfileID,
+		SyntheticPrefix: b.opts.SyntheticPrefix,
+		DNSUpstream:     b.explicitDNS,
+		DNSMode:         dnsMode,
+		Domains:         domains,
+	}
 }
 
 // Dial routes upstream DNS/TCP traffic through either the pinned VPN profile or
@@ -153,6 +218,149 @@ func (b *Bridge) Dial(ctx context.Context, network, address string) (net.Conn, e
 		return b.manager.DialVia(ctx, id, network, address)
 	}
 	return b.manager.DialContext(ctx, network, address)
+}
+
+// dialForGateway wraps Dial for native.Gateway so DNS lookups targeting the
+// dynamicDNSSentinelAddr placeholder are always routed to the latest
+// effectiveDNSUpstream() (or fail closed with ErrNoVPNUpstreamDNS in vpn_only mode).
+func (b *Bridge) dialForGateway(ctx context.Context, network, address string) (net.Conn, error) {
+	if address == dynamicDNSSentinelAddr {
+		upstream := parseSafeUpstreamIPv4(b.effectiveDNSUpstream())
+		if upstream == "" {
+			return nil, ErrNoVPNUpstreamDNS
+		}
+		address = net.JoinHostPort(upstream, "53")
+	}
+	return b.Dial(ctx, network, address)
+}
+
+// dialForOwner dials upstream DNS (when address == dynamicDNSSentinelAddr) or
+// proxied TCP traffic directly through ownerID without re-routing, keeping DNS
+// exchange, cache keying, and TCP dialing pinned to a single consistent profile.
+func (b *Bridge) dialForOwner(ctx context.Context, ownerID, network, address string) (net.Conn, error) {
+	id := strings.TrimSpace(ownerID)
+	if pinned := strings.TrimSpace(b.opts.ProfileID); pinned != "" {
+		id = pinned
+	}
+	if id == "" {
+		return b.dialForGateway(ctx, network, address)
+	}
+	if address == dynamicDNSSentinelAddr {
+		upstream := parseSafeUpstreamIPv4(b.selectDNSUpstreamForProfile(id))
+		if upstream == "" {
+			return nil, ErrNoVPNUpstreamDNS
+		}
+		address = net.JoinHostPort(upstream, "53")
+	}
+	return b.manager.DialVia(ctx, id, network, address)
+}
+
+// dialForHost preserves domain ownership end-to-end across both upstream DNS queries
+// (address == dynamicDNSSentinelAddr, host == qname) and proxied TCP flows (host ==
+// original hostname from AddressBook, address == resolved IP:port).
+func (b *Bridge) dialForHost(ctx context.Context, host, network, address string) (net.Conn, error) {
+	qname := strings.ToLower(strings.Trim(strings.TrimSpace(host), "."))
+	if qname != "" && !b.servesHost(qname) {
+		return nil, fmt.Errorf("%w: %q is not admitted by any active gateway domain", multivpn.ErrNoRoute, qname)
+	}
+	if pinned := strings.TrimSpace(b.opts.ProfileID); pinned != "" {
+		return b.dialForOwner(ctx, pinned, network, address)
+	}
+	if qname == "" {
+		return b.dialForGateway(ctx, network, address)
+	}
+
+	ownerID, _, err := b.manager.Route(qname)
+	if err != nil {
+		return nil, err
+	}
+
+	return b.dialForOwner(ctx, ownerID, network, address)
+}
+
+func (b *Bridge) ownerForHost(host string) string {
+	qname := strings.ToLower(strings.Trim(strings.TrimSpace(host), "."))
+	if qname == "" || !b.servesHost(qname) {
+		return ""
+	}
+	if pinned := strings.TrimSpace(b.opts.ProfileID); pinned != "" {
+		return pinned
+	}
+	ownerID, _, err := b.manager.Route(qname)
+	if err != nil {
+		return ""
+	}
+	return ownerID
+}
+
+func (b *Bridge) servesHost(qname string) bool {
+	cleaned := strings.ToLower(strings.Trim(strings.TrimSpace(qname), "."))
+	if cleaned == "" {
+		return false
+	}
+	if b.isHostDisabled(cleaned) {
+		return false
+	}
+	for _, suffix := range b.ServedDomains() {
+		if cleaned == suffix || strings.HasSuffix(cleaned, "."+suffix) {
+			return true
+		}
+	}
+	return false
+}
+
+// isHostDisabled reports whether a non-admitted (disabled, disconnected) profile claims
+// a more-specific (or unowned equally-specific) suffix matching cleaned than any admitted
+// profile on this bridge.
+func (b *Bridge) isHostDisabled(cleaned string) bool {
+	profiles := b.manager.List()
+	bestDisabled := -1
+	bestAdmitted := -1
+	for _, st := range profiles {
+		admitted := profileAdmittedForGateway(st)
+		if !admitted {
+			for _, raw := range st.Domains {
+				d := normalizeGatewaySuffix(raw)
+				if d != "" && (cleaned == d || strings.HasSuffix(cleaned, "."+d)) && len(d) > bestDisabled {
+					bestDisabled = len(d)
+				}
+			}
+			continue
+		}
+		if b.opts.ProfileID != "" && st.ID != b.opts.ProfileID {
+			continue
+		}
+		for _, raw := range st.Domains {
+			d := normalizeGatewaySuffix(raw)
+			if d != "" && (cleaned == d || strings.HasSuffix(cleaned, "."+d)) && len(d) > bestAdmitted {
+				bestAdmitted = len(d)
+			}
+		}
+	}
+	return bestDisabled >= 0 && bestAdmitted < bestDisabled
+}
+
+// gatewayConfig builds the native.Gateway startup configuration with the dynamic
+// DNS sentinel address so the gateway starts cleanly even before OpenVPN pushes DNS
+// (including in vpn_only mode) and picks up upstream DNS updates on every query.
+func (b *Bridge) gatewayConfig() workvpn.Config {
+	cfg := b.WorkVPNConfig()
+	sentinelIP := netip.MustParseAddr(dynamicDNSSentinelIP)
+	cfg.DNSServer = dynamicDNSSentinelIP
+	covered := false
+	for _, r := range cfg.Routes {
+		if p, err := netip.ParsePrefix(r); err == nil && p.Contains(sentinelIP) {
+			covered = true
+			break
+		}
+	}
+	if !covered {
+		cfg.Routes = append(cfg.Routes, dynamicDNSSentinelIP+"/32")
+	}
+	if len(cfg.AdvertisedRoutes()) == 0 {
+		cfg.Routes = append(cfg.Routes, b.opts.SyntheticPrefix)
+	}
+	return cfg
 }
 
 // WorkVPNConfig builds the validated workvpn.Config from the bridge's current options
@@ -212,6 +420,16 @@ func (b *Bridge) effectiveDNSUpstream() string {
 		b.explicitDNS,
 		b.manager.List(),
 		b.opts.ProfileID,
+		b.DNSMode(),
+	)
+}
+
+func (b *Bridge) selectDNSUpstreamForProfile(profileID string) string {
+	return selectTieredDNSUpstream(
+		b.explicitDNS,
+		b.manager.List(),
+		profileID,
+		b.DNSMode(),
 	)
 }
 
@@ -219,6 +437,7 @@ func selectTieredDNSUpstream(
 	explicitDNS string,
 	profiles []multivpn.TunnelStatus,
 	pinnedProfile string,
+	dnsMode string,
 ) string {
 	// Tier 1: Explicit bridge DNS override or profile-configured DNS.
 	if ip := parseSafeUpstreamIPv4(explicitDNS); ip != "" {
@@ -245,6 +464,10 @@ func selectTieredDNSUpstream(
 			}
 		}
 	}
+	// In vpn_only mode, fail closed instead of falling back to a public resolver.
+	if mode := strings.ToLower(strings.TrimSpace(dnsMode)); mode == "vpn_only" || mode == "vpn-only" {
+		return ""
+	}
 	// Tier 3: Public VPN-routable fallback (avoid LAN /etc/resolv.conf resolvers like 192.168.1.1
 	// that are unreachable over the VPN interface).
 	return "9.9.9.9"
@@ -266,11 +489,18 @@ func parseSafeUpstreamIPv4(raw string) string {
 	return addr.String()
 }
 
+func profileAdmittedForGateway(st multivpn.TunnelStatus) bool {
+	return st.Enabled || st.State == multivpn.StateConnected
+}
+
 func (b *Bridge) effectiveRoutes() []string {
 	seen := map[string]bool{}
 	var out []string
 	for _, st := range b.manager.List() {
 		if b.opts.ProfileID != "" && st.ID != b.opts.ProfileID {
+			continue
+		}
+		if !profileAdmittedForGateway(st) {
 			continue
 		}
 		for _, r := range st.Routes {
@@ -284,12 +514,70 @@ func (b *Bridge) effectiveRoutes() []string {
 	return out
 }
 
-func (b *Bridge) effectiveDomains() []string {
+func normalizeGatewaySuffix(raw string) string {
+	d := strings.ToLower(strings.Trim(strings.TrimSpace(raw), "."))
+	if d == "" || d == "ts.net" || strings.HasSuffix(d, ".ts.net") || !workvpn.ValidSuffix(d) {
+		return ""
+	}
+	return d
+}
+
+// ServedDomains returns the deduplicated split-DNS suffixes currently admitted by
+// the bridge. Disabled, disconnected profiles are excluded (even when explicitly
+// listed in configured bridge domains) so gateway admission matches
+// multivpn.Manager.Route ownership rules and never leaks disabled domains to a
+// default VPN.
+func (b *Bridge) ServedDomains() []string {
+	profiles := b.manager.List()
+	admittedDomains := map[string]bool{}
+	disabledDomains := map[string]bool{}
+	for _, st := range profiles {
+		admitted := profileAdmittedForGateway(st)
+		if !admitted {
+			for _, raw := range st.Domains {
+				if d := normalizeGatewaySuffix(raw); d != "" {
+					disabledDomains[d] = true
+				}
+			}
+			continue
+		}
+		if b.opts.ProfileID != "" && st.ID != b.opts.ProfileID {
+			continue
+		}
+		for _, raw := range st.Domains {
+			if d := normalizeGatewaySuffix(raw); d != "" {
+				admittedDomains[d] = true
+			}
+		}
+	}
+	isDisabledOnly := func(d string) bool {
+		bestDisabled := -1
+		for ds := range disabledDomains {
+			if d == ds || strings.HasSuffix(d, "."+ds) {
+				if len(ds) > bestDisabled {
+					bestDisabled = len(ds)
+				}
+			}
+		}
+		if bestDisabled < 0 {
+			return false
+		}
+		bestAdmitted := -1
+		for as := range admittedDomains {
+			if d == as || strings.HasSuffix(d, "."+as) {
+				if len(as) > bestAdmitted {
+					bestAdmitted = len(as)
+				}
+			}
+		}
+		return bestAdmitted < bestDisabled
+	}
+
 	seen := map[string]bool{}
 	var out []string
 	add := func(raw string) {
-		d := strings.ToLower(strings.Trim(strings.TrimSpace(raw), "."))
-		if d == "" || d == "ts.net" || strings.HasSuffix(d, ".ts.net") || !workvpn.ValidSuffix(d) {
+		d := normalizeGatewaySuffix(raw)
+		if d == "" {
 			return
 		}
 		if !seen[d] {
@@ -300,11 +588,18 @@ func (b *Bridge) effectiveDomains() []string {
 	b.mu.RLock()
 	configured := append([]string(nil), b.domains...)
 	b.mu.RUnlock()
-	for _, d := range configured {
+	for _, raw := range configured {
+		d := normalizeGatewaySuffix(raw)
+		if d == "" || isDisabledOnly(d) {
+			continue
+		}
 		add(d)
 	}
-	for _, st := range b.manager.List() {
+	for _, st := range profiles {
 		if b.opts.ProfileID != "" && st.ID != b.opts.ProfileID {
+			continue
+		}
+		if !profileAdmittedForGateway(st) {
 			continue
 		}
 		for _, d := range st.Domains {
@@ -312,6 +607,10 @@ func (b *Bridge) effectiveDomains() []string {
 		}
 	}
 	return out
+}
+
+func (b *Bridge) effectiveDomains() []string {
+	return b.ServedDomains()
 }
 
 // Status returns the current point-in-time gateway status.
@@ -323,8 +622,10 @@ func (b *Bridge) Status() Status {
 	running := b.running
 	b.mu.RUnlock()
 	placement := PlacementOff
+	syntheticPrefix := ""
 	if running {
 		placement = LocalPlacementForOS()
+		syntheticPrefix = b.opts.SyntheticPrefix
 	}
 	return Status{
 		Enabled:         running,
@@ -332,10 +633,10 @@ func (b *Bridge) Status() Status {
 		Hostname:        b.opts.Hostname,
 		TailnetIP:       ip,
 		AuthURL:         authURL,
-		SyntheticPrefix: b.opts.SyntheticPrefix,
+		SyntheticPrefix: syntheticPrefix,
 		ActiveProfile:   b.opts.ProfileID,
 		IsolationMode:   netns.DetectIsolationMode(),
-		SplitDNSDomains: b.effectiveDomains(),
+		SplitDNSDomains: b.ServedDomains(),
 		LastError:       lastErr,
 	}
 }
@@ -362,7 +663,7 @@ func (b *Bridge) Run(ctx context.Context, ready func(netip.Addr)) error {
 	if err != nil {
 		return err
 	}
-	cfg := b.WorkVPNConfig()
+	cfg := b.gatewayConfig()
 	if err := cfg.Validate(); err != nil {
 		return err
 	}
@@ -389,7 +690,10 @@ func (b *Bridge) Run(ctx context.Context, ready func(netip.Addr)) error {
 		Config:    cfg,
 		Node:      node,
 		Advertise: []netip.Prefix{synthetic},
-		Dial:      b.Dial,
+		Dial:      b.dialForGateway,
+		DialHost:  b.dialForHost,
+		DialOwner: b.dialForOwner,
+		Owner:     b.ownerForHost,
 		Addresses: filepath.Join(stateDir, "addresses.json"),
 		Rules:     b.WorkVPNConfig,
 	}

@@ -111,3 +111,29 @@ func TestDetectProxyRewritesLoopbackAndGeneratesGuestScript(t *testing.T) {
 		}
 	}
 }
+
+func TestIsIPv6Socket(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		network string
+		address string
+		want    bool
+	}{
+		{network: "tcp4", address: "10.0.0.1:443", want: false},
+		{network: "udp4", address: "10.0.0.53:53", want: false},
+		{network: "tcp6", address: "[fd42::9]:443", want: true},
+		{network: "udp6", address: "[fd42::53]:53", want: true},
+		{network: "tcp6", address: "10.0.0.1:443", want: true},
+		{network: "tcp", address: "[fd42::9]:443", want: true},
+		{network: "udp", address: "fd42::53", want: true},
+		{network: "tcp", address: "10.0.0.1:443", want: false},
+		{network: "tcp", address: "[::ffff:10.0.0.1]:443", want: false},
+		{network: "tcp", address: "api.corp.example:443", want: false},
+	}
+	for _, tc := range cases {
+		if got := isIPv6Socket(tc.network, tc.address); got != tc.want {
+			t.Errorf("isIPv6Socket(%q, %q) = %v, want %v", tc.network, tc.address, got, tc.want)
+		}
+	}
+}

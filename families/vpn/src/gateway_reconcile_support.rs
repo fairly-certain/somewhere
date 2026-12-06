@@ -87,7 +87,9 @@ pub(crate) async fn load_profile_domain_context(family: &Family) -> (Vec<String>
     let mut domains = Vec::new();
     let mut remotes = Vec::new();
     for row in rows {
-        domains.extend(row.domains);
+        if row.enabled || row.state.eq_ignore_ascii_case("connected") {
+            domains.extend(row.domains);
+        }
         if let Some(r) = row.remote {
             remotes.push(r);
         }

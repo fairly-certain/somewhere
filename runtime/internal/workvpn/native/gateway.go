@@ -27,6 +27,18 @@ type Gateway struct {
 	Advertise []netip.Prefix
 	// Dial must leave only through the work tunnel, as BoundDialer's sockets do.
 	Dial func(ctx context.Context, network, address string) (net.Conn, error)
+	// DialHost, when set, is preferred over Dial for both upstream DNS queries (host is
+	// the queried domain name) and proxied TCP flows (host is the original hostname from
+	// AddressBook), allowing multi-VPN gateways to enforce per-domain profile ownership.
+	DialHost func(ctx context.Context, host, network, address string) (net.Conn, error)
+	// DialOwner, when set, is preferred over DialHost/Dial once Owner resolves a routing
+	// owner identifier so upstream DNS queries, cache keys, and proxied TCP dials all
+	// stay bound to that exact owner without re-routing mid-flow.
+	DialOwner func(ctx context.Context, ownerID, network, address string) (net.Conn, error)
+	// Owner, when set, returns the routing owner identifier (such as a multi-VPN
+	// profile ID) for host so proxy DNS cache entries and TCP dials are scoped per
+	// owner and never reuse an IP resolved under a previous VPN profile.
+	Owner func(host string) string
 	// Addresses is the address book file, so names keep their addresses across restarts.
 	Addresses string
 	// Stats, when set, counts proxy outcomes.
@@ -96,13 +108,38 @@ func (g *Gateway) Run(ctx context.Context, ready func(netip.Addr)) error {
 		return err
 	}
 
-	baseUpstream := workvpn.Upstream{Server: netip.AddrPortFrom(dns, 53), Dial: g.Dial}
+	baseUpstream := workvpn.Upstream{
+		Server:       netip.AddrPortFrom(dns, 53),
+		Dial:         g.Dial,
+		DialForName:  g.DialHost,
+		DialForOwner: g.DialOwner,
+		Owner:        g.Owner,
+	}
 	dnsUpstream := baseUpstream.WithSingleflight()
 	proxyUpstream := baseUpstream.WithCache(workvpn.DefaultUpstreamCacheTTL)
-	proxy := workvpn.Proxy{Config: g.Config, Name: book.Name, Acquire: book.Acquire, Release: book.Release, Stats: g.Stats, Resolve: proxyUpstream.LookupA,
+	proxy := workvpn.Proxy{
+		Config:       g.Config,
+		Name:         book.Name,
+		Acquire:      book.Acquire,
+		Release:      book.Release,
+		Stats:        g.Stats,
+		Resolve:      proxyUpstream.LookupA,
+		ResolveOwner: proxyUpstream.LookupAForOwner,
+		Owner:        g.Owner,
 		Dial: func(ctx context.Context, address netip.AddrPort) (net.Conn, error) {
 			return g.Dial(ctx, "tcp", address.String())
-		}}
+		},
+	}
+	if g.DialHost != nil {
+		proxy.DialHost = func(ctx context.Context, host string, address netip.AddrPort) (net.Conn, error) {
+			return g.DialHost(ctx, host, "tcp", address.String())
+		}
+	}
+	if g.DialOwner != nil {
+		proxy.DialOwner = func(ctx context.Context, ownerID, _ string, address netip.AddrPort) (net.Conn, error) {
+			return g.DialOwner(ctx, ownerID, "tcp", address.String())
+		}
+	}
 	// The node's stack hands over every TCP flow no listener takes, with the address
 	// the client dialled. That replaces the Linux gateway's redirect and SO_ORIGINAL_DST.
 	deregister := g.Node.RegisterFallbackTCPHandler(func(_, dst netip.AddrPort) (func(net.Conn), bool) {

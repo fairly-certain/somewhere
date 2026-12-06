@@ -11,7 +11,6 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"os/exec"
 	"os/user"
 	"path/filepath"
 	"runtime"
@@ -141,27 +140,52 @@ func resolveTargetUser(explicit string) (*user.User, int, error) {
 	return u, uid, nil
 }
 
-func findVPNDForUser(home string) (string, error) {
-	if bin, err := findVPND(); err == nil {
-		return bin, nil
+func resolveSystemBin(name string) (string, error) {
+	if name == "" || strings.ContainsAny(name, `/\`) {
+		return "", fmt.Errorf("invalid system binary name %q", name)
 	}
-	cand := filepath.Join(home, ".local", "bin", "sw-vpnd")
-	if info, err := os.Stat(cand); err == nil && !info.IsDir() {
-		return cand, nil
-	}
-	return "", clierror.New("SW_VPND_NOT_FOUND", "sw-vpnd binary not found beside sw, in ~/.local/bin, or on PATH")
-}
-
-func findHostOpenVPN() (string, error) {
-	if bin, err := exec.LookPath("openvpn"); err == nil {
-		return bin, nil
-	}
-	for _, cand := range []string{"/opt/homebrew/sbin/openvpn", "/usr/local/sbin/openvpn", "/usr/sbin/openvpn", "/usr/bin/openvpn", "/sbin/openvpn"} {
+	for _, dir := range []string{"/usr/bin", "/bin", "/usr/sbin", "/sbin"} {
+		cand := filepath.Join(dir, name)
 		if info, err := os.Stat(cand); err == nil && !info.IsDir() && info.Mode()&0o111 != 0 {
 			return cand, nil
 		}
 	}
-	return "", clierror.New("SW_OPENVPN_NOT_FOUND", "openvpn binary not found on PATH or standard system paths")
+	return "", fmt.Errorf("system binary %q not found in %s", name, multiVPNHelperLockedPATH)
+}
+
+func findVPNDForUser(home string) (string, error) {
+	if exe, err := os.Executable(); err == nil {
+		if resolved, rErr := filepath.EvalSymlinks(exe); rErr == nil && resolved != "" {
+			exe = resolved
+		}
+		sibling := filepath.Join(filepath.Dir(exe), "sw-vpnd")
+		if info, statErr := os.Stat(sibling); statErr == nil && !info.IsDir() {
+			return sibling, nil
+		}
+	}
+	if home != "" {
+		cand := filepath.Join(home, ".local", "bin", "sw-vpnd")
+		if info, err := os.Stat(cand); err == nil && !info.IsDir() {
+			return cand, nil
+		}
+	}
+	return "", clierror.New("SW_VPND_NOT_FOUND", "sw-vpnd binary not found beside sw or in target user's ~/.local/bin")
+}
+
+func findHostOpenVPN() (string, error) {
+	for _, cand := range []string{
+		"/usr/sbin/openvpn",
+		"/usr/bin/openvpn",
+		"/sbin/openvpn",
+		"/bin/openvpn",
+		"/opt/homebrew/sbin/openvpn",
+		"/usr/local/sbin/openvpn",
+	} {
+		if info, err := os.Stat(cand); err == nil && !info.IsDir() && info.Mode()&0o111 != 0 {
+			return cand, nil
+		}
+	}
+	return "", clierror.New("SW_OPENVPN_NOT_FOUND", "openvpn binary not found in standard system paths")
 }
 
 func runMultiHelperInstall(cmd *cobra.Command, options *globalOptions, targetUser string, acceptUserWritableOpenVPN bool) error {
@@ -604,12 +628,20 @@ func installLinuxMultiHelper(cmd *cobra.Command, options *globalOptions, targetU
 		if realBin, rErr := filepath.EvalSymlinks(hostOVPN); rErr == nil && realBin != "" {
 			hostOVPN = realBin
 		}
-		_, _ = run.Run(ctx, runner.Command{Name: "setcap", Args: []string{"-r", hostOVPN}, DiscardOutput: true})
+		if setcapBin, sErr := resolveSystemBin("setcap"); sErr == nil {
+			_, _ = run.Run(ctx, runner.Command{Name: setcapBin, Args: []string{"-r", hostOVPN}, DiscardOutput: true})
+		}
 	}
 
+	systemctlBin, err := resolveSystemBin("systemctl")
+	if err != nil {
+		return fmt.Errorf("locate systemctl: %w", err)
+	}
 	// Stop both the systemd unit and any legacy user-mode `sw-vpnd multi` before migrating tsnet state.
-	_, _ = run.Run(ctx, runner.Command{Name: "systemctl", Args: []string{"stop", "sw-vpnd-multi.service"}, DiscardOutput: true})
-	_, _ = run.Run(ctx, runner.Command{Name: "pkill", Args: []string{"-u", strconv.Itoa(uid), "-f", "sw-vpnd multi"}, DiscardOutput: true})
+	_, _ = run.Run(ctx, runner.Command{Name: systemctlBin, Args: []string{"stop", "sw-vpnd-multi.service"}, DiscardOutput: true})
+	if pkillBin, pErr := resolveSystemBin("pkill"); pErr == nil {
+		_, _ = run.Run(ctx, runner.Command{Name: pkillBin, Args: []string{"-u", strconv.Itoa(uid), "-f", "sw-vpnd multi"}, DiscardOutput: true})
+	}
 	if err := os.MkdirAll(multiVPNRootStateDirLinux, 0o700); err != nil {
 		return err
 	}
@@ -624,10 +656,10 @@ func installLinuxMultiHelper(cmd *cobra.Command, options *globalOptions, targetU
 	if err := atomicfile.Write(multiVPNHelperSystemdUnit, []byte(unit), 0o644, 0o755); err != nil {
 		return fmt.Errorf("write %s: %w", multiVPNHelperSystemdUnit, err)
 	}
-	if res, err := run.Run(ctx, runner.Command{Name: "systemctl", Args: []string{"daemon-reload"}}); err != nil {
+	if res, err := run.Run(ctx, runner.Command{Name: systemctlBin, Args: []string{"daemon-reload"}}); err != nil {
 		return fmt.Errorf("systemctl daemon-reload: %s: %w", strings.TrimSpace(string(res.Stderr)), err)
 	}
-	if res, err := run.Run(ctx, runner.Command{Name: "systemctl", Args: []string{"enable", "--now", "sw-vpnd-multi.service"}}); err != nil {
+	if res, err := run.Run(ctx, runner.Command{Name: systemctlBin, Args: []string{"enable", "--now", "sw-vpnd-multi.service"}}); err != nil {
 		return fmt.Errorf("systemctl enable --now sw-vpnd-multi.service: %s: %w", strings.TrimSpace(string(res.Stderr)), err)
 	}
 	_ = os.Remove(filepath.Join(u.HomeDir, ".local", "state", "somewhere", "vpns", "control.sock"))
@@ -686,16 +718,23 @@ func runMultiHelperUninstall(cmd *cobra.Command, options *globalOptions) error {
 		return err
 	case "linux":
 		run := runner.ExecRunner{}
-		_, _ = run.Run(cmd.Context(), runner.Command{Name: "systemctl", Args: []string{"disable", "--now", "sw-vpnd-multi.service"}, DiscardOutput: true})
+		systemctlBin, systemctlErr := resolveSystemBin("systemctl")
+		if systemctlErr == nil {
+			_, _ = run.Run(cmd.Context(), runner.Command{Name: systemctlBin, Args: []string{"disable", "--now", "sw-vpnd-multi.service"}, DiscardOutput: true})
+		}
 		_ = os.Remove(multiVPNHelperSystemdUnit)
 		_ = os.Remove(multiVPNHelperBinForOS())
 		_ = os.Remove(multiVPNHelperOpenVPNBinForOS())
-		_, _ = run.Run(cmd.Context(), runner.Command{Name: "systemctl", Args: []string{"daemon-reload"}, DiscardOutput: true})
+		if systemctlErr == nil {
+			_, _ = run.Run(cmd.Context(), runner.Command{Name: systemctlBin, Args: []string{"daemon-reload"}, DiscardOutput: true})
+		}
 		if ovpn, findErr := findHostOpenVPN(); findErr == nil {
 			if realBin, rErr := filepath.EvalSymlinks(ovpn); rErr == nil && realBin != "" {
 				ovpn = realBin
 			}
-			_, _ = run.Run(cmd.Context(), runner.Command{Name: "setcap", Args: []string{"-r", ovpn}, DiscardOutput: true})
+			if setcapBin, sErr := resolveSystemBin("setcap"); sErr == nil {
+				_, _ = run.Run(cmd.Context(), runner.Command{Name: setcapBin, Args: []string{"-r", ovpn}, DiscardOutput: true})
+			}
 		}
 		if structured(options.format) {
 			return output.Encode(cmd.OutOrStdout(), options.format, map[string]any{"uninstalled": true})

@@ -19,8 +19,8 @@ use sw_verb::{Described, IdempotentWrite, Plain, Ran, Verb, complete, declare};
 use crate::failure::{VpnFailure, reason};
 pub use crate::gateway_audit::{audit_split_dns, parse_tailscale_dns_status};
 use crate::gateway_ledger::{
-    DEFAULT_LOCAL_SYNTHETIC_PREFIX, LOCAL_GATEWAY_TAG, SplitDnsLedger, SplitDnsPatchPlan,
-    normalize_domain, plan_owned_split_dns_patch, validate_split_dns_suffix,
+    LOCAL_GATEWAY_TAG, SplitDnsLedger, SplitDnsPatchPlan, normalize_domain,
+    plan_owned_split_dns_patch, validate_split_dns_suffix,
 };
 use crate::gateway_reconcile_support::{
     build_gateway_row, build_reconcile_summary, extract_magic_dns_suffix,
@@ -278,6 +278,7 @@ impl Verb for ReconcileGateway {
         );
 
         let mut bridge_sync_note: Option<String> = None;
+        let mut bridge_sync_ok = true;
         let cached_oauth = if !args.dry_run && !clear_mode {
             resolve_oauth_binding(&self.family, call.context.as_str(), binding_name)
                 .await
@@ -344,23 +345,24 @@ impl Verb for ReconcileGateway {
             {
                 Ok(st) => bridge = st,
                 Err(err) => {
+                    bridge_sync_ok = false;
                     bridge_sync_note = Some(format!("Local gateway bridge note: {err}"));
                 }
             }
         }
-        // Best-effort automatic subnet route approval when OAuth client has `devices:routes` write.
+        // Best-effort automatic subnet route approval when OAuth client has `devices:routes` write
+        // and the running bridge reports a live synthetic prefix after a successful sync.
         if !args.dry_run
             && !clear_mode
             && is_local_placement
+            && bridge_sync_ok
+            && bridge.running
             && let Some(ref ip) = bridge.tailnet_ip
+            && let Some(ref pref) = bridge.synthetic_prefix
             && let Some((ref cid, ref csec)) = cached_oauth
         {
-            let pref = snap
-                .advertised_prefix
-                .clone()
-                .unwrap_or_else(|| DEFAULT_LOCAL_SYNTHETIC_PREFIX.to_owned());
             let _ = controller
-                .try_approve_device_route(cid.clone(), csec.clone(), ip.clone(), pref)
+                .try_approve_device_route(cid.clone(), csec.clone(), ip.clone(), pref.clone())
                 .await;
         }
 

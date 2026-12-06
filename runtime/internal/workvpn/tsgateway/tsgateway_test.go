@@ -98,8 +98,15 @@ func TestBridgeDialsThroughMultiVPNManagerAndBuildsWorkVPNConfig(t *testing.T) {
 	}
 
 	st := bridge.Status()
-	if st.SyntheticPrefix != "198.19.0.0/16" || st.ActiveProfile != "corp" || len(st.SplitDNSDomains) != 2 {
-		t.Fatalf("unexpected bridge status: %+v", st)
+	if st.Enabled || st.SyntheticPrefix != "" || st.ActiveProfile != "corp" || len(st.SplitDNSDomains) != 2 {
+		t.Fatalf("unexpected stopped bridge status: %+v", st)
+	}
+	bridge.mu.Lock()
+	bridge.running = true
+	bridge.mu.Unlock()
+	runningSt := bridge.Status()
+	if !runningSt.Enabled || runningSt.SyntheticPrefix != "198.19.0.0/16" || runningSt.ActiveProfile != "corp" || len(runningSt.SplitDNSDomains) != 2 {
+		t.Fatalf("unexpected running bridge status: %+v", runningSt)
 	}
 	p, err := ParsePlacement("local-macos")
 	if err != nil || p != PlacementLocalMacOS {

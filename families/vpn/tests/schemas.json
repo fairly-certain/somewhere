@@ -33,11 +33,11 @@
   },
   {
     "class": "repeatable_read",
-    "input": "{\"additionalProperties\":false,\"properties\":{\"oauth_binding\":{\"default\":null,\"type\":[\"string\",\"null\"]},\"tag\":{\"default\":null,\"type\":[\"string\",\"null\"]}},\"type\":\"object\"}",
-    "input_digest": "sha256:55fca6409fea643bc0c91b1a46237c8dec7d506f21f9feed3bc1d67d9d936f1f",
+    "input": "{\"additionalProperties\":false,\"properties\":{\"canary_host\":{\"default\":null,\"type\":[\"string\",\"null\"]},\"oauth_binding\":{\"default\":null,\"type\":[\"string\",\"null\"]},\"public_control_host\":{\"default\":null,\"type\":[\"string\",\"null\"]},\"tag\":{\"default\":null,\"type\":[\"string\",\"null\"]}},\"type\":\"object\"}",
+    "input_digest": "sha256:331b8fe63b6651676b67191829bdd2746e13e7402493f784888b04a978fa1a50",
     "name": "vpn.gateway.verify.v1",
-    "output": "{\"properties\":{\"advertised_prefix\":{\"type\":[\"string\",\"null\"]},\"binding\":{\"type\":\"string\"},\"capabilities\":{\"items\":{\"properties\":{\"capability\":{\"type\":\"string\"},\"detail\":{\"type\":\"string\"},\"fix\":{\"type\":[\"string\",\"null\"]},\"state\":{\"type\":\"string\"}},\"required\":[\"capability\",\"state\",\"detail\"],\"type\":\"object\"},\"type\":\"array\"},\"gateway_ip\":{\"type\":[\"string\",\"null\"]},\"helper_protocol\":{\"format\":\"uint32\",\"minimum\":0,\"type\":\"integer\"},\"helper_warning\":{\"type\":[\"string\",\"null\"]},\"next_action\":{\"type\":[\"string\",\"null\"]},\"ok\":{\"type\":\"boolean\"},\"tag\":{\"type\":\"string\"}},\"type\":\"object\"}",
-    "output_digest": "sha256:5f75a872d8b039aeb2b0c17ee87ebae040f4e4a588da2f25778b9ceba0649cfd"
+    "output": "{\"properties\":{\"advertised_prefix\":{\"type\":[\"string\",\"null\"]},\"binding\":{\"type\":\"string\"},\"capabilities\":{\"items\":{\"properties\":{\"capability\":{\"type\":\"string\"},\"detail\":{\"type\":\"string\"},\"fix\":{\"type\":[\"string\",\"null\"]},\"state\":{\"type\":\"string\"}},\"required\":[\"capability\",\"state\",\"detail\"],\"type\":\"object\"},\"type\":\"array\"},\"checked_at\":{\"default\":\"\",\"type\":\"string\"},\"gateway_ip\":{\"type\":[\"string\",\"null\"]},\"helper_protocol\":{\"format\":\"uint32\",\"minimum\":0,\"type\":\"integer\"},\"helper_warning\":{\"type\":[\"string\",\"null\"]},\"local_reachability\":{\"default\":\"\",\"type\":\"string\"},\"next_action\":{\"type\":[\"string\",\"null\"]},\"ok\":{\"type\":\"boolean\"},\"peer_reachability\":{\"default\":\"\",\"type\":\"string\"},\"setup_verdict\":{\"default\":\"\",\"type\":\"string\"},\"tag\":{\"type\":\"string\"},\"vantage_point\":{\"default\":\"\",\"type\":\"string\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:d57efd44be085888d511282a7f9bd70faa549c80e9ae045f7e6beaa9b387850c"
   },
   {
     "class": "repeatable_read",

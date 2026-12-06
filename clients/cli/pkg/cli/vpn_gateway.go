@@ -61,15 +61,20 @@ type gatewayCapabilityCheck struct {
 }
 
 type gatewayVerifyResult struct {
-	Binding          string                   `json:"binding" yaml:"binding"`
-	Tag              string                   `json:"tag" yaml:"tag"`
-	OK               bool                     `json:"ok" yaml:"ok"`
-	HelperProtocol   int                      `json:"helper_protocol" yaml:"helper_protocol"`
-	HelperWarning    string                   `json:"helper_warning,omitempty" yaml:"helper_warning,omitempty"`
-	GatewayIP        string                   `json:"gateway_ip,omitempty" yaml:"gateway_ip,omitempty"`
-	AdvertisedPrefix string                   `json:"advertised_prefix,omitempty" yaml:"advertised_prefix,omitempty"`
-	Capabilities     []gatewayCapabilityCheck `json:"capabilities,omitempty" yaml:"capabilities,omitempty"`
-	NextAction       string                   `json:"next_action,omitempty" yaml:"next_action,omitempty"`
+	Binding           string                   `json:"binding" yaml:"binding"`
+	Tag               string                   `json:"tag" yaml:"tag"`
+	OK                bool                     `json:"ok" yaml:"ok"`
+	VantagePoint      string                   `json:"vantage_point,omitempty" yaml:"vantage_point,omitempty"`
+	CheckedAt         string                   `json:"checked_at,omitempty" yaml:"checked_at,omitempty"`
+	SetupVerdict      string                   `json:"setup_verdict,omitempty" yaml:"setup_verdict,omitempty"`
+	LocalReachability string                   `json:"local_reachability,omitempty" yaml:"local_reachability,omitempty"`
+	PeerReachability  string                   `json:"peer_reachability,omitempty" yaml:"peer_reachability,omitempty"`
+	HelperProtocol    int                      `json:"helper_protocol" yaml:"helper_protocol"`
+	HelperWarning     string                   `json:"helper_warning,omitempty" yaml:"helper_warning,omitempty"`
+	GatewayIP         string                   `json:"gateway_ip,omitempty" yaml:"gateway_ip,omitempty"`
+	AdvertisedPrefix  string                   `json:"advertised_prefix,omitempty" yaml:"advertised_prefix,omitempty"`
+	Capabilities      []gatewayCapabilityCheck `json:"capabilities,omitempty" yaml:"capabilities,omitempty"`
+	NextAction        string                   `json:"next_action,omitempty" yaml:"next_action,omitempty"`
 }
 
 func (v *vpnOptions) gatewayCommand(options *globalOptions) *cobra.Command {
@@ -89,10 +94,10 @@ func (v *vpnOptions) gatewayCommand(options *globalOptions) *cobra.Command {
 }
 
 func (v *vpnOptions) gatewayVerifyCommand(options *globalOptions) *cobra.Command {
-	var oauthBinding, tag string
+	var oauthBinding, tag, canaryHost, publicControl string
 	cmd := &cobra.Command{
 		Use:         "verify",
-		Short:       "Verify Tailscale OAuth scopes, ACL tag readiness, route approval, and VPN helper v2 status",
+		Short:       "Verify Tailscale OAuth scopes, ACL tag readiness, OS resolver precedence, and live data-plane reachability",
 		Args:        cobra.NoArgs,
 		Annotations: gatewayAnnotations,
 		RunE: func(cmd *cobra.Command, _ []string) error {
@@ -102,6 +107,12 @@ func (v *vpnOptions) gatewayVerifyCommand(options *globalOptions) *cobra.Command
 			}
 			if tag != "" {
 				payload["tag"] = strings.TrimSpace(tag)
+			}
+			if canaryHost != "" {
+				payload["canary_host"] = strings.TrimSpace(canaryHost)
+			}
+			if publicControl != "" {
+				payload["public_control_host"] = strings.TrimSpace(publicControl)
 			}
 			res, err := submitSimpleOperation[gatewayVerifyResult](cmd, v.daemon, capability.VpnGatewayVerifyV1, payload)
 			if err != nil {
@@ -122,6 +133,8 @@ func (v *vpnOptions) gatewayVerifyCommand(options *globalOptions) *cobra.Command
 	}
 	cmd.Flags().StringVar(&oauthBinding, "oauth-binding", "", "Secret binding carrying Tailscale OAuth credentials (default tailscale-dns-oauth)")
 	cmd.Flags().StringVar(&tag, "tag", "", "Tailscale ACL tag to verify (default tag:sw-vpn-gw)")
+	cmd.Flags().StringVar(&canaryHost, "canary-host", "", "Internal hostname to probe via native OS DNS and proxy-disabled HTTPS HEAD")
+	cmd.Flags().StringVar(&publicControl, "public-control", "", "Public hostname to confirm split-tunneling does not hijack public DNS")
 	return cmd
 }
 
@@ -132,6 +145,27 @@ func renderGatewayVerify(w io.Writer, res gatewayVerifyResult) error {
 	}
 	if _, err := fmt.Fprintf(w, "Split-Tunnel Gateway Verify: %s (binding=%s, tag=%s, helper=v%d)\n", status, res.Binding, res.Tag, res.HelperProtocol); err != nil {
 		return err
+	}
+	if res.VantagePoint != "" || res.CheckedAt != "" {
+		vantage := res.VantagePoint
+		if vantage == "" {
+			vantage = "local-host"
+		}
+		if res.CheckedAt != "" {
+			if _, err := fmt.Fprintf(w, "Vantage: %s (checked at %s)\n", vantage, res.CheckedAt); err != nil {
+				return err
+			}
+		} else if _, err := fmt.Fprintf(w, "Vantage: %s\n", vantage); err != nil {
+			return err
+		}
+	}
+	if res.SetupVerdict != "" || res.LocalReachability != "" || res.PeerReachability != "" {
+		setup := verdictOrUnknown(res.SetupVerdict)
+		local := verdictOrUnknown(res.LocalReachability)
+		peer := verdictOrUnknown(res.PeerReachability)
+		if _, err := fmt.Fprintf(w, "Verdicts: setup=%s, local_reachability=%s, peer_reachability=%s\n", setup, local, peer); err != nil {
+			return err
+		}
 	}
 	if res.GatewayIP != "" {
 		if _, err := fmt.Fprintf(w, "Gateway IP: %s (prefix: %s)\n", res.GatewayIP, res.AdvertisedPrefix); err != nil {
@@ -160,6 +194,14 @@ func renderGatewayVerify(w io.Writer, res gatewayVerifyResult) error {
 		return err
 	}
 	return nil
+}
+
+func verdictOrUnknown(val string) string {
+	trimmed := strings.TrimSpace(val)
+	if trimmed == "" {
+		return "UNVERIFIED"
+	}
+	return strings.ToUpper(trimmed)
 }
 
 // shareCommand is `sw vpn share <on|off|status>`: ergonomic front door for toggling

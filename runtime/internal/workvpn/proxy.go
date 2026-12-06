@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/netip"
 	"strconv"
+	"strings"
 	"time"
 
 	"golang.org/x/net/dns/dnsmessage"
@@ -26,7 +27,20 @@ type Proxy struct {
 	// Original returns the destination the client dialled before the nftables redirect.
 	Original func(net.Conn) (netip.AddrPort, error)
 	Resolve  func(ctx context.Context, name string) (Answer, error)
-	Dial     func(ctx context.Context, address netip.AddrPort) (net.Conn, error)
+	// ResolveOwner, when set, is preferred over Resolve once Owner resolves a routing
+	// owner identifier so DNS lookup and caching stay bound to that exact owner.
+	ResolveOwner func(ctx context.Context, ownerID, name string) (Answer, error)
+	Dial         func(ctx context.Context, address netip.AddrPort) (net.Conn, error)
+	// DialHost, when set, is preferred over Dial so multi-VPN gateways can preserve
+	// the original hostname's profile ownership when dialing the resolved IP address.
+	DialHost func(ctx context.Context, host string, address netip.AddrPort) (net.Conn, error)
+	// DialOwner, when set, is preferred over DialHost/Dial once Owner resolves a
+	// routing owner identifier so the TCP dial uses the exact same owner that
+	// resolved DNS without re-routing mid-flow.
+	DialOwner func(ctx context.Context, ownerID, host string, address netip.AddrPort) (net.Conn, error)
+	// Owner, when set, returns the routing owner identifier for host so connect never
+	// dials an IP resolved under a previous owner when domain ownership changes mid-flow.
+	Owner func(host string) string
 	// Stats, when set, counts outcomes for the health check.
 	Stats *ProxyStats
 }
@@ -110,17 +124,53 @@ var workDNSRetryDelay = 300 * time.Millisecond
 func (p Proxy) connect(ctx context.Context, host string, port uint16) (net.Conn, error) {
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
+	var owner string
+	if p.Owner != nil {
+		owner = strings.TrimSpace(p.Owner(host))
+		if owner == "" {
+			return nil, fmt.Errorf("no active VPN profile owns %q", host)
+		}
+	}
+	resolve := func() (Answer, error) {
+		if p.Owner != nil {
+			if owner == "" {
+				return Answer{}, fmt.Errorf("no active VPN profile owns %q", host)
+			}
+			if p.ResolveOwner != nil {
+				return p.ResolveOwner(ctx, owner, host)
+			}
+		}
+		return p.Resolve(ctx, host)
+	}
 	// One UDP query over the VPN is lost now and then; a second query a
 	// moment later answers, so a proxied connection is not failed on one loss.
-	answer, err := p.Resolve(ctx, host)
+	answer, err := resolve()
 	if err != nil {
 		select {
 		case <-ctx.Done():
 			return nil, errors.New("work DNS failed")
 		case <-time.After(workDNSRetryDelay):
 		}
-		if answer, err = p.Resolve(ctx, host); err != nil {
+		if p.Owner != nil {
+			owner = strings.TrimSpace(p.Owner(host))
+			if owner == "" {
+				return nil, fmt.Errorf("no active VPN profile owns %q", host)
+			}
+		}
+		if answer, err = resolve(); err != nil {
 			return nil, fmt.Errorf("work DNS failed: %w", err)
+		}
+	}
+	if p.Owner != nil && p.DialOwner == nil {
+		ownerAfter := strings.TrimSpace(p.Owner(host))
+		if ownerAfter == "" {
+			return nil, fmt.Errorf("no active VPN profile owns %q", host)
+		}
+		if ownerAfter != owner {
+			owner = ownerAfter
+			if answer, err = resolve(); err != nil {
+				return nil, fmt.Errorf("work DNS failed: %w", err)
+			}
 		}
 	}
 	if answer.RCode != dnsmessage.RCodeSuccess {
@@ -131,11 +181,19 @@ func (p Proxy) connect(ctx context.Context, host string, port uint16) (net.Conn,
 		if Protected(addr) || p.Config.Synthetic().Contains(addr) {
 			continue
 		}
-		conn, err := p.Dial(ctx, netip.AddrPortFrom(addr, port))
+		var conn net.Conn
+		switch {
+		case owner != "" && p.DialOwner != nil:
+			conn, err = p.DialOwner(ctx, owner, host, netip.AddrPortFrom(addr, port))
+		case p.DialHost != nil:
+			conn, err = p.DialHost(ctx, host, netip.AddrPortFrom(addr, port))
+		default:
+			conn, err = p.Dial(ctx, netip.AddrPortFrom(addr, port))
+		}
 		if err == nil {
 			return conn, nil
 		}
-		last = fmt.Errorf("connect %s failed", addr)
+		last = fmt.Errorf("connect %s failed: %w", addr, err)
 	}
 	return nil, last
 }

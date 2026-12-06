@@ -88,7 +88,9 @@ pub use gateway_reconcile::{
     SplitDnsAudit, SplitDnsFinding, VpnGatewayController, audit_split_dns,
     parse_tailscale_dns_status,
 };
-pub use gateway_types::{BridgeSyncOptions, GatewayCapabilityCheck, GatewayVerifyReport};
+pub use gateway_types::{
+    BridgeSyncOptions, GatewayCapabilityCheck, GatewayVerifyOptions, GatewayVerifyReport,
+};
 pub use gateway_verify::GATEWAY_VERIFY;
 pub use host::{HostSteps, NativeHostSteps, RootWork, StepError};
 pub use mode::{ModeOptions, ProbeOutcome, TargetProber, TcpProber, VpnMode};

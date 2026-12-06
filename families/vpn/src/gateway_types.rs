@@ -107,6 +107,19 @@ pub struct GatewayCapabilityCheck {
 #[schemars(crate = "sw_verb::schemars")]
 pub struct GatewayVerifyReport {
     pub ok: bool,
+    #[serde(default)]
+    pub vantage_point: String,
+    #[serde(default)]
+    pub checked_at: String,
+    /// Control-plane/setup verdict: `ok`, `warn`, or `fail`.
+    #[serde(default)]
+    pub setup_verdict: String,
+    /// Local host OS-resolver & data-plane reachability verdict: `ok`, `degraded`, `fail`, or `unverified`.
+    #[serde(default)]
+    pub local_reachability: String,
+    /// Remote tailnet peer reachability verdict: `ok`, `degraded`, `fail`, or `unverified`.
+    #[serde(default)]
+    pub peer_reachability: String,
     pub helper_protocol: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub helper_warning: Option<String>,
@@ -118,6 +131,15 @@ pub struct GatewayVerifyReport {
     pub capabilities: Vec<GatewayCapabilityCheck>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_action: Option<String>,
+}
+
+/// Optional probe targets and configured split-DNS domains passed to
+/// [`VpnGatewayController::verify_gateway_with_options`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GatewayVerifyOptions {
+    pub canary_host: Option<String>,
+    pub public_control_host: Option<String>,
+    pub profile_domains: Vec<String>,
 }
 
 /// Optional options when starting or re-authenticating the local `tsgateway` bridge.
@@ -240,6 +262,17 @@ pub trait VpnGatewayController: Send + Sync + fmt::Debug {
         _tag: String,
     ) -> EffectFuture<'_, Result<GatewayVerifyReport, String>> {
         Box::pin(async { Ok(GatewayVerifyReport::default()) })
+    }
+
+    /// Runs live read-only capability and OS/data-plane reachability probes for
+    /// `vpn.gateway.verify.v1`. Defaults to [`Self::verify_gateway`].
+    fn verify_gateway_with_options(
+        &self,
+        oauth: Option<(String, String)>,
+        tag: String,
+        _options: GatewayVerifyOptions,
+    ) -> EffectFuture<'_, Result<GatewayVerifyReport, String>> {
+        self.verify_gateway(oauth, tag)
     }
 
     /// Exchanges OAuth credentials and reads Split DNS (read-only) to confirm API access.

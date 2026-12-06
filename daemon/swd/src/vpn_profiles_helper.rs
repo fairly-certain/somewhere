@@ -6,6 +6,7 @@ use std::process::Stdio;
 
 use sw_family_vpn::{MultiGateway, VpnDriver};
 
+use crate::vpn_gateway_probes::HELPER_INSTALL_CMD;
 use crate::vpn_profiles::HostVpnProfileStore;
 use crate::vpn_profiles_io::{StoredConfigProfile, read_auth_file};
 
@@ -109,10 +110,9 @@ impl HostVpnProfileStore {
             return Ok(());
         }
         if ver.root_mode || crate::vpn::is_root_multi_helper_installed() {
-            return Err(
-                "SW_VPN_HELPER_UPGRADE_REQUIRED: installed privileged VPN helper speaks legacy protocol v1; run `sudo sw admin vpn multi-helper install` to upgrade to v2"
-                    .into(),
-            );
+            return Err(format!(
+                "SW_VPN_HELPER_UPGRADE_REQUIRED: installed privileged VPN helper speaks legacy protocol v1; run `{HELPER_INSTALL_CMD}` to upgrade to v2"
+            ));
         }
         if let Ok(val) = serde_json::to_value(stored) {
             gw.upsert_profile(val).await?;
@@ -173,7 +173,7 @@ impl HostVpnProfileStore {
                     .await;
             }
             return Err(format!(
-                "privileged multi-VPN helper is installed but {} did not answer within 15s; check service logs or run `sudo sw admin vpn multi-helper install`",
+                "privileged multi-VPN helper is installed but {} did not answer within 15s; check service logs or run `{HELPER_INSTALL_CMD}`",
                 crate::vpn::root_multi_socket().display()
             ));
         }

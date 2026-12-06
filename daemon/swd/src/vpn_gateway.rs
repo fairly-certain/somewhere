@@ -16,12 +16,16 @@ use sw_compute::{Clock, HttpRequest, ProcessRequest, ProcessRunner, UnixHttp};
 use sw_family_vpn::gateway_ledger::{GATEWAY_STATE_SCHEMA_VERSION, allocate_local_gateway_slot};
 use sw_family_vpn::{
     BridgeSyncOptions, GatewayBridgeStatus, GatewayCapabilityCheck, GatewayHostSnapshot,
-    GatewayPlacement, GatewayVerifyReport, HelperVersion, MultiGateway, VpnGatewayController,
-    parse_tailscale_dns_status,
+    GatewayPlacement, GatewayVerifyOptions, GatewayVerifyReport, HelperVersion, MultiGateway,
+    VpnGatewayController, parse_tailscale_dns_status,
 };
 use sw_kernel::EffectFuture;
 
 use crate::tailscale_client::{DEFAULT_TAILSCALE_API_BASE, TailscaleClient};
+use crate::vpn_gateway_dns::{collect_gateway_owned_domains, select_active_gateway_target};
+use crate::vpn_gateway_probes::{
+    compute_verdicts, evaluate_helper_version, evaluate_local_bridge, run_reachability_probes,
+};
 
 fn default_gateway_schema_version() -> u32 {
     GATEWAY_STATE_SCHEMA_VERSION
@@ -58,6 +62,8 @@ struct HelperGatewayResponse {
     #[serde(default)]
     synthetic_prefix: Option<String>,
     #[serde(default)]
+    split_dns_domains: Vec<String>,
+    #[serde(default)]
     last_error: Option<String>,
 }
 
@@ -72,6 +78,35 @@ impl HelperGatewayResponse {
             synthetic_prefix: non_empty(self.synthetic_prefix),
             last_error: non_empty(self.last_error),
         }
+    }
+}
+
+fn apply_placement_update(
+    state: &mut StoredGatewayState,
+    placement: GatewayPlacement,
+    target_ip: Option<String>,
+    live_prefix: Option<String>,
+) {
+    let next_ip = if placement == GatewayPlacement::Off {
+        None
+    } else {
+        target_ip
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+    };
+    let next_live_prefix = live_prefix
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let changed = state.placement != placement || state.active_gateway_ip != next_ip;
+    state.schema_version = GATEWAY_STATE_SCHEMA_VERSION;
+    state.placement = placement;
+    state.active_gateway_ip = next_ip;
+    if placement == GatewayPlacement::Off {
+        state.advertised_prefix = None;
+    } else if let Some(prefix) = next_live_prefix {
+        state.advertised_prefix = Some(prefix);
+    } else if changed {
+        state.advertised_prefix = None;
     }
 }
 
@@ -104,15 +139,13 @@ impl HostVpnGatewayController {
     }
 
     fn resolve_socket(&self) -> PathBuf {
-        let root = crate::vpn::root_multi_socket();
-        if root.exists() {
-            return root;
-        }
-        let legacy = crate::vpn::legacy_multi_socket(&self.home);
-        if legacy.exists() {
-            return legacy;
-        }
-        crate::vpn::multi_socket(&self.home)
+        [
+            crate::vpn::root_multi_socket(),
+            crate::vpn::legacy_multi_socket(&self.home),
+        ]
+        .into_iter()
+        .find(|p| p.exists())
+        .unwrap_or_else(|| crate::vpn::multi_socket(&self.home))
     }
 
     async fn query_helper_version(&self) -> Result<HelperVersion, String> {
@@ -123,13 +156,13 @@ impl HostVpnGatewayController {
         gw.version().await
     }
 
-    async fn query_bridge(
+    async fn query_bridge_raw(
         &self,
         method: &str,
         path: &str,
         body: Option<Vec<u8>>,
         timeout_secs: i64,
-    ) -> Result<GatewayBridgeStatus, String> {
+    ) -> Result<HelperGatewayResponse, String> {
         let socket = self.resolve_socket();
         if !socket.exists() {
             return Err(format!(
@@ -166,9 +199,20 @@ impl HostVpnGatewayController {
                 resp.status
             ));
         }
-        let parsed: HelperGatewayResponse = serde_json::from_slice(&resp.body)
-            .map_err(|e| format!("decode helper gateway response: {e}"))?;
-        Ok(parsed.into_status())
+        serde_json::from_slice(&resp.body)
+            .map_err(|e| format!("decode helper gateway response: {e}"))
+    }
+
+    async fn query_bridge(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<Vec<u8>>,
+        timeout_secs: i64,
+    ) -> Result<GatewayBridgeStatus, String> {
+        self.query_bridge_raw(method, path, body, timeout_secs)
+            .await
+            .map(HelperGatewayResponse::into_status)
     }
 
     fn load_state_strict(&self) -> Result<StoredGatewayState, String> {
@@ -194,18 +238,22 @@ impl HostVpnGatewayController {
             .map_err(|e| format!("write {}: {e}", self.state_file.display()))
     }
 
-    async fn run_tailscale(&self, args: &[&str]) -> String {
+    async fn run_cmd(&self, program: &str, args: &[&str], timeout_secs: i64, cap: usize) -> String {
         let req = ProcessRequest {
-            program: "tailscale".into(),
+            program: program.into(),
             args: args.iter().map(|s| (*s).to_owned()).collect(),
             stdin: None,
-            timeout: SignedDuration::from_secs(10),
-            output_cap: 512 << 10,
+            timeout: SignedDuration::from_secs(timeout_secs),
+            output_cap: cap,
         };
         match self.runner.run(req).await {
             Ok(out) if out.status == 0 => String::from_utf8_lossy(&out.stdout).into_owned(),
             _ => String::new(),
         }
+    }
+
+    async fn run_tailscale(&self, args: &[&str]) -> String {
+        self.run_cmd("tailscale", args, 10, 512 << 10).await
     }
 
     async fn detect_full_tunnel_shadow(&self) -> bool {
@@ -214,29 +262,13 @@ impl HostVpnGatewayController {
         } else {
             ("ip", &["-4", "route", "show"])
         };
-        let req = ProcessRequest {
-            program: program.into(),
-            args: args.iter().map(|s| (*s).to_owned()).collect(),
-            stdin: None,
-            timeout: SignedDuration::from_secs(5),
-            output_cap: 128 << 10,
+        let text = self.run_cmd(program, args, 5, 128 << 10).await;
+        let has_route = |a: &str, b: &str| {
+            text.lines()
+                .filter_map(|l| l.split_whitespace().next())
+                .any(|tok| tok == a || tok == b)
         };
-        let Ok(out) = self.runner.run(req).await else {
-            return false;
-        };
-        if out.status != 0 {
-            return false;
-        }
-        let text = String::from_utf8_lossy(&out.stdout);
-        let has_low = text.lines().any(|l| {
-            let first = l.split_whitespace().next().unwrap_or("");
-            first == "0/1" || first == "0.0.0.0/1"
-        });
-        let has_high = text.lines().any(|l| {
-            let first = l.split_whitespace().next().unwrap_or("");
-            first == "128.0/1" || first == "128.0.0.0/1"
-        });
-        has_low && has_high
+        has_route("0/1", "0.0.0.0/1") && has_route("128.0/1", "128.0.0.0/1")
     }
 }
 
@@ -251,22 +283,12 @@ impl VpnGatewayController for HostVpnGatewayController {
                 self.query_bridge("GET", "/v1/gateway", None, 2),
             );
             let bridge = bridge_res.unwrap_or_default();
-            let active_ip = state
-                .active_gateway_ip
-                .or_else(|| bridge.tailnet_ip.clone());
-            // Prefer the live bridge's active synthetic_prefix (e.g. an existing /16 or slot),
-            // then persisted state, and only allocate a fresh /20 slot when none is recorded yet.
-            let advertised_prefix = bridge
-                .synthetic_prefix
-                .clone()
-                .or_else(|| state.advertised_prefix.clone())
-                .or_else(|| {
-                    Some(allocate_local_gateway_slot(
-                        &status_json,
-                        active_ip.as_deref(),
-                        None,
-                    ))
-                });
+            let (active_ip, advertised_prefix) = select_active_gateway_target(
+                state.placement,
+                state.active_gateway_ip.as_deref(),
+                state.advertised_prefix.as_deref(),
+                &bridge,
+            );
             Ok(GatewayHostSnapshot {
                 placement: state.placement,
                 active_gateway_ip: active_ip,
@@ -288,13 +310,23 @@ impl VpnGatewayController for HostVpnGatewayController {
     ) -> EffectFuture<'_, Result<(), String>> {
         Box::pin(async move {
             let mut state = self.load_state_strict()?;
-            state.schema_version = GATEWAY_STATE_SCHEMA_VERSION;
-            state.placement = placement;
-            state.active_gateway_ip = if placement == GatewayPlacement::Off {
-                None
-            } else {
-                target_ip
+            let live_prefix = match placement {
+                GatewayPlacement::LocalLinux | GatewayPlacement::LocalMacos => self
+                    .query_bridge("GET", "/v1/gateway", None, 2)
+                    .await
+                    .ok()
+                    .filter(|b| {
+                        b.running
+                            && match (&target_ip, &b.tailnet_ip) {
+                                (Some(want), Some(got)) => want.trim() == got.trim(),
+                                (None, Some(_)) => true,
+                                _ => false,
+                            }
+                    })
+                    .and_then(|b| b.synthetic_prefix),
+                GatewayPlacement::Remote | GatewayPlacement::Off => None,
             };
+            apply_placement_update(&mut state, placement, target_ip, live_prefix);
             self.save_state(&state)
         })
     }
@@ -384,7 +416,14 @@ impl VpnGatewayController for HostVpnGatewayController {
             if opts.reauth {
                 body["reauth"] = json!(true);
             }
-            if let Some(pref) = opts.synthetic_prefix.filter(|s| !s.trim().is_empty()) {
+            let startup_prefix = match opts.synthetic_prefix.filter(|s| !s.trim().is_empty()) {
+                Some(pref) => Some(pref),
+                None => {
+                    let status_json = self.run_tailscale(&["status", "--json"]).await;
+                    Some(allocate_local_gateway_slot(&status_json, None, None))
+                }
+            };
+            if let Some(pref) = startup_prefix {
                 body["synthetic_prefix"] = json!(pref);
             }
             if let Some(host) = opts.hostname.filter(|s| !s.trim().is_empty()) {
@@ -486,58 +525,57 @@ impl VpnGatewayController for HostVpnGatewayController {
         oauth: Option<(String, String)>,
         tag: String,
     ) -> EffectFuture<'_, Result<GatewayVerifyReport, String>> {
+        self.verify_gateway_with_options(oauth, tag, GatewayVerifyOptions::default())
+    }
+
+    fn verify_gateway_with_options(
+        &self,
+        oauth: Option<(String, String)>,
+        tag: String,
+        options: GatewayVerifyOptions,
+    ) -> EffectFuture<'_, Result<GatewayVerifyReport, String>> {
         Box::pin(async move {
-            let state = self.load_state_strict().unwrap_or_default();
-            let bridge = self
-                .query_bridge("GET", "/v1/gateway", None, 2)
-                .await
-                .unwrap_or_default();
             let mut capabilities = Vec::new();
-            let (helper_protocol, helper_warning) = match self.query_helper_version().await {
-                Ok(ver) => {
-                    let is_v2 = ver.protocol >= 2;
-                    let warn_text = ver.warning.clone();
+            let state = match self.load_state_strict() {
+                Ok(st) => st,
+                Err(err) => {
                     capabilities.push(GatewayCapabilityCheck {
-                        capability: "helper_v2".into(),
-                        state: if !is_v2 {
-                            "fail"
-                        } else if warn_text.is_some() {
-                            "warn"
-                        } else {
-                            "ok"
-                        }
-                        .into(),
-                        detail: if !is_v2 {
-                            "Privileged VPN helper is running legacy protocol v1.".into()
-                        } else if let Some(ref w) = warn_text {
-                            format!("VPN helper v{} running with warning: {w}", ver.protocol)
-                        } else {
-                            format!(
-                                "VPN helper v{} running (root_mode={}).",
-                                ver.protocol, ver.root_mode
-                            )
-                        },
-                        fix: (!is_v2).then(|| {
-                            "Upgrade helper: sudo sw admin vpn multi-helper install".into()
-                        }),
+                        capability: "gateway_state".into(),
+                        state: "fail".into(),
+                        detail: format!("Failed to read gateway state: {err}"),
+                        fix: Some(
+                            "Inspect or repair ~/.local/state/somewhere/vpns/gateway.json before continuing."
+                                .into(),
+                        ),
                     });
-                    (ver.protocol, warn_text)
-                }
-                Err(_) => {
-                    capabilities.push(GatewayCapabilityCheck {
-                        capability: "helper_v2".into(),
-                        state: "warn".into(),
-                        detail: "Local VPN helper socket is not running yet.".into(),
-                        fix: Some("Run `sudo sw admin vpn multi-helper install` (required for macOS/Linux OpenVPN tunnels).".into()),
-                    });
-                    (0, None)
+                    StoredGatewayState::default()
                 }
             };
 
-            let gateway_ip = bridge.tailnet_ip.or(state.active_gateway_ip);
-            let advertised_prefix = state.advertised_prefix.or_else(|| {
-                Some(sw_family_vpn::gateway_ledger::DEFAULT_LOCAL_SYNTHETIC_PREFIX.into())
-            });
+            let (bridge_raw_res, dns_text, helper_res) = tokio::join!(
+                self.query_bridge_raw("GET", "/v1/gateway", None, 2),
+                self.run_tailscale(&["dns", "status"]),
+                self.query_helper_version(),
+            );
+            let bridge_split_domains = bridge_raw_res
+                .as_ref()
+                .map(|raw| raw.split_dns_domains.clone())
+                .unwrap_or_default();
+            let bridge_res = bridge_raw_res.map(HelperGatewayResponse::into_status);
+            let (bridge, bridge_check) = evaluate_local_bridge(state.placement, bridge_res);
+            if let Some(check) = bridge_check {
+                capabilities.push(check);
+            }
+            let (helper_protocol, helper_warning, helper_check) =
+                evaluate_helper_version(helper_res);
+            capabilities.push(helper_check);
+
+            let (gateway_ip, advertised_prefix) = select_active_gateway_target(
+                state.placement,
+                state.active_gateway_ip.as_deref(),
+                state.advertised_prefix.as_deref(),
+                &bridge,
+            );
             let ts_checks = self
                 .ts
                 .probe_capabilities(
@@ -549,12 +587,43 @@ impl VpnGatewayController for HostVpnGatewayController {
                 .await;
             capabilities.extend(ts_checks);
 
+            let owned_domains_vec = collect_gateway_owned_domains(
+                state.placement,
+                &state.owned_domains,
+                bridge.running,
+                &bridge_split_domains,
+                gateway_ip.as_deref(),
+                &dns_text,
+            );
+            let reach_checks = run_reachability_probes(
+                self.runner.as_ref(),
+                state.placement,
+                advertised_prefix.as_deref(),
+                &owned_domains_vec,
+                &options,
+            )
+            .await;
+            capabilities.extend(reach_checks);
+
+            let verdicts = compute_verdicts(&capabilities);
             let first_fail = capabilities.iter().find(|c| c.state == "fail");
-            let ok = first_fail.is_none();
             let next_action =
                 first_fail.and_then(|c| c.fix.clone().or_else(|| Some(c.detail.clone())));
+            let host = crate::config::short_host_name();
+            let vantage_point = if host.is_empty() {
+                "local-host".into()
+            } else {
+                host
+            };
+            let checked_at = self.clock.now().to_string();
+
             Ok(GatewayVerifyReport {
-                ok,
+                ok: verdicts.ok,
+                vantage_point,
+                checked_at,
+                setup_verdict: verdicts.setup_verdict,
+                local_reachability: verdicts.local_reachability,
+                peer_reachability: verdicts.peer_reachability,
                 helper_protocol,
                 helper_warning,
                 gateway_ip,
@@ -563,5 +632,236 @@ impl VpnGatewayController for HostVpnGatewayController {
                 next_action,
             })
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remote_placement_never_falls_back_to_local_bridge_target() {
+        let running_bridge = GatewayBridgeStatus {
+            running: true,
+            tailnet_ip: Some("100.64.0.99".into()),
+            synthetic_prefix: Some("198.18.0.0/20".into()),
+            ..GatewayBridgeStatus::default()
+        };
+
+        let (ip, pref) = select_active_gateway_target(
+            GatewayPlacement::Remote,
+            Some("100.64.1.10"),
+            Some("198.18.128.0/17"),
+            &running_bridge,
+        );
+        assert_eq!(ip.as_deref(), Some("100.64.1.10"));
+        assert_eq!(pref.as_deref(), Some("198.18.128.0/17"));
+
+        let (none_ip, none_pref) =
+            select_active_gateway_target(GatewayPlacement::Remote, None, None, &running_bridge);
+        assert!(none_ip.is_none());
+        assert!(none_pref.is_none());
+    }
+
+    #[test]
+    fn local_placement_prefers_running_bridge_and_falls_back_when_stopped() {
+        let running_bridge = GatewayBridgeStatus {
+            running: true,
+            tailnet_ip: Some("100.64.0.2".into()),
+            synthetic_prefix: Some("198.18.16.0/20".into()),
+            ..GatewayBridgeStatus::default()
+        };
+        let (ip, pref) = select_active_gateway_target(
+            GatewayPlacement::LocalLinux,
+            Some("100.64.0.1"),
+            Some("198.18.0.0/20"),
+            &running_bridge,
+        );
+        assert_eq!(ip.as_deref(), Some("100.64.0.2"));
+        assert_eq!(pref.as_deref(), Some("198.18.16.0/20"));
+
+        let stopped_bridge = GatewayBridgeStatus {
+            running: false,
+            tailnet_ip: Some("100.64.0.99".into()),
+            synthetic_prefix: Some("198.18.32.0/20".into()),
+            ..GatewayBridgeStatus::default()
+        };
+        let (fallback_ip, fallback_pref) = select_active_gateway_target(
+            GatewayPlacement::LocalMacos,
+            Some("100.64.0.1"),
+            Some("198.18.0.0/20"),
+            &stopped_bridge,
+        );
+        assert_eq!(fallback_ip.as_deref(), Some("100.64.0.1"));
+        assert_eq!(fallback_pref.as_deref(), Some("198.18.0.0/20"));
+    }
+
+    #[test]
+    fn running_bridge_missing_prefix_or_ip_never_mixes_stored_state() {
+        let missing_prefix = GatewayBridgeStatus {
+            running: true,
+            tailnet_ip: Some("100.64.0.2".into()),
+            synthetic_prefix: None,
+            ..GatewayBridgeStatus::default()
+        };
+        let (ip, pref) = select_active_gateway_target(
+            GatewayPlacement::LocalLinux,
+            Some("100.64.0.2"),
+            Some("198.18.0.0/20"),
+            &missing_prefix,
+        );
+        assert_eq!(ip.as_deref(), Some("100.64.0.2"));
+        assert!(
+            pref.is_none(),
+            "running bridge missing prefix must NOT borrow stored prefix"
+        );
+
+        let missing_ip = GatewayBridgeStatus {
+            running: true,
+            tailnet_ip: None,
+            synthetic_prefix: Some("198.18.16.0/20".into()),
+            ..GatewayBridgeStatus::default()
+        };
+        let (ip2, pref2) = select_active_gateway_target(
+            GatewayPlacement::LocalMacos,
+            Some("100.64.0.1"),
+            Some("198.18.0.0/20"),
+            &missing_ip,
+        );
+        assert!(ip2.is_none());
+        assert!(pref2.is_none());
+    }
+
+    #[test]
+    fn placement_or_ip_change_clears_stale_advertised_prefix() {
+        let mut st = StoredGatewayState {
+            schema_version: GATEWAY_STATE_SCHEMA_VERSION,
+            placement: GatewayPlacement::LocalLinux,
+            active_gateway_ip: Some("100.64.0.2".into()),
+            advertised_prefix: Some("198.18.0.0/20".into()),
+            ..StoredGatewayState::default()
+        };
+
+        // Switching to Remote must clear the old local advertised_prefix.
+        apply_placement_update(
+            &mut st,
+            GatewayPlacement::Remote,
+            Some("100.64.1.10".into()),
+            None,
+        );
+        assert_eq!(st.placement, GatewayPlacement::Remote);
+        assert_eq!(st.active_gateway_ip.as_deref(), Some("100.64.1.10"));
+        assert!(st.advertised_prefix.is_none());
+
+        // Switching back to LocalLinux with live bridge prefix stores the new prefix.
+        apply_placement_update(
+            &mut st,
+            GatewayPlacement::LocalLinux,
+            Some("100.64.0.9".into()),
+            Some("198.18.16.0/20".into()),
+        );
+        assert_eq!(st.advertised_prefix.as_deref(), Some("198.18.16.0/20"));
+
+        // Changing active IP without a new live prefix clears stale prefix.
+        apply_placement_update(
+            &mut st,
+            GatewayPlacement::LocalLinux,
+            Some("100.64.0.10".into()),
+            None,
+        );
+        assert!(st.advertised_prefix.is_none());
+
+        // Turning Off clears IP and prefix.
+        st.advertised_prefix = Some("198.18.32.0/20".into());
+        apply_placement_update(&mut st, GatewayPlacement::Off, None, None);
+        assert!(st.active_gateway_ip.is_none());
+        assert!(st.advertised_prefix.is_none());
+    }
+
+    #[tokio::test]
+    async fn verify_with_unknown_prefix_never_substitutes_default_198_18_slot() {
+        #[derive(Debug)]
+        struct NoopRunner;
+        impl ProcessRunner for NoopRunner {
+            fn run(
+                &self,
+                _req: ProcessRequest,
+            ) -> EffectFuture<'_, Result<sw_compute::ProcessOutput, sw_compute::ProcessError>>
+            {
+                Box::pin(async {
+                    Ok(sw_compute::ProcessOutput {
+                        status: 1,
+                        stdout: Vec::new(),
+                        stderr: Vec::new(),
+                        truncated: 0,
+                    })
+                })
+            }
+        }
+        #[derive(Debug)]
+        struct FixedClock;
+        impl Clock for FixedClock {
+            fn now(&self) -> jiff::Timestamp {
+                jiff::Timestamp::UNIX_EPOCH
+            }
+            fn sleep(&self, _d: SignedDuration) -> EffectFuture<'_, ()> {
+                Box::pin(async {})
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ctrl =
+            HostVpnGatewayController::new(dir.path(), Arc::new(NoopRunner), Arc::new(FixedClock));
+        let st = StoredGatewayState {
+            schema_version: GATEWAY_STATE_SCHEMA_VERSION,
+            placement: GatewayPlacement::LocalLinux,
+            active_gateway_ip: Some("100.64.0.2".into()),
+            advertised_prefix: None,
+            ..StoredGatewayState::default()
+        };
+        ctrl.save_state(&st).expect("save state");
+        let report = ctrl
+            .verify_gateway_with_options(
+                None,
+                "tag:sw-vpn-gw".into(),
+                GatewayVerifyOptions {
+                    canary_host: Some("app.corp.example".into()),
+                    ..GatewayVerifyOptions::default()
+                },
+            )
+            .await
+            .expect("verify report");
+        assert!(
+            report.advertised_prefix.is_none(),
+            "verify must never substitute hardcoded 198.18.0.0/20 when prefix is unknown"
+        );
+        let native_dns = report
+            .capabilities
+            .iter()
+            .find(|c| c.capability == "native_app_dns")
+            .expect("native_app_dns check");
+        assert_eq!(native_dns.state, "skipped");
+        assert!(!native_dns.detail.contains("198.18.0.0/20"));
+    }
+
+    #[test]
+    fn owned_domains_excludes_unrelated_tailnet_split_dns_entries() {
+        let dns_text = r#"Split DNS:
+	- corp.example: 100.64.0.2
+	- alpha.unrelated.example: 10.99.0.53
+"#;
+        let owned = BTreeSet::from(["internal.example".to_owned()]);
+        let domains = collect_gateway_owned_domains(
+            GatewayPlacement::LocalLinux,
+            &owned,
+            true,
+            &["bridge.example".to_owned()],
+            Some("100.64.0.2"),
+            dns_text,
+        );
+        assert_eq!(
+            domains,
+            vec!["bridge.example", "corp.example", "internal.example"]
+        );
     }
 }
