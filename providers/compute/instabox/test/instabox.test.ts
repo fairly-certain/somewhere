@@ -139,7 +139,7 @@ describe("instabox provider", () => {
     const c = writer();
     const bin = new Uint8Array([0xff, 0x00, 0x41]);
     await inst.run!(cx("k-bin") as never, { machine: "runner", argv: ["od", "-An", "-tx1"], dir: "home", stdin: bin, timeoutMs: 5_000, timeoutRaw: "PT5S" }, c.w);
-    expect(c.out.join("").trim()).toBe("ff 00 41");
+    expect(c.out.join("").trim().replace(/\s+/g, " ")).toBe("ff 00 41");
     expect(mock!.execs.at(-1)?.cmd).toStartWith("base64 -d | {");
 
     const long = writer();

@@ -16,6 +16,12 @@ import { join } from "node:path";
  * on the host shell would exit 127. Rewrite each `/bin/true` word to the PATH `true`.
  */
 function portableBinTrue(cmd: string): string {
+  const b64Match = /^echo\s+([A-Za-z0-9+/=]+)\s*\|\s*base64\s+-d\s*\|\s*sh$/.exec(cmd.trim());
+  if (b64Match) {
+    const decoded = Buffer.from(b64Match[1]!, "base64").toString("utf8");
+    const rewritten = portableBinTrue(decoded);
+    return rewritten === decoded ? cmd : `echo ${Buffer.from(rewritten, "utf8").toString("base64")} | base64 -d | sh`;
+  }
   if (cmd.trim() === "/bin/true") return "true";
   return cmd.replace(/(^|[\s;&|('"])\/bin\/true(?=$|[\s;&|)'"])/g, "$1true");
 }

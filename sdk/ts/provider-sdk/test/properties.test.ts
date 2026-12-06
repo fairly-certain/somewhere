@@ -149,11 +149,23 @@ async function runShell(
   script: string,
   env?: Record<string, string>,
 ): Promise<{ exitCode: number; stdout: Uint8Array; stderr: string }> {
-  const proc = Bun.spawn([shellBin, "-c", script], {
+  const isBash = shellBin === "bash" || shellBin.endsWith("/bash");
+  const args = isBash ? [shellBin, "--norc", "--noprofile", "-c", script] : [shellBin, "-c", script];
+  const childEnv: Record<string, string | undefined> = {
+    ...process.env,
+    SW_INJECT_CANARY: "PWNED_FROM_ENV",
+    ...(env ?? {}),
+  };
+  delete childEnv.BASH_ENV;
+  delete childEnv.ENV;
+  delete childEnv.SSH_CLIENT;
+  delete childEnv.SSH_CONNECTION;
+  delete childEnv.SSH_TTY;
+  const proc = Bun.spawn(args, {
     stdin: "ignore",
     stdout: "pipe",
     stderr: "pipe",
-    env: { ...process.env, SW_INJECT_CANARY: "PWNED_FROM_ENV", ...(env ?? {}) },
+    env: childEnv,
   });
   const [stdoutBuf, stderr, exitCode] = await Promise.all([
     new Response(proc.stdout).arrayBuffer(),

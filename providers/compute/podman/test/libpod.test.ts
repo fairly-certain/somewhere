@@ -21,19 +21,41 @@ test.each([false, true])("Libpod demultiplexes output and rejects a cut frame (c
   const stderr = Buffer.from([0x00, 0xa2, 0x7f]);
   const finalFrame = frame(2, stderr);
   let removed = false;
-  const server = Bun.listen({
+  interface ConnState {
+    req: string;
+    pending: Buffer;
+  }
+  function sendAllAndEnd(socket: import("bun").Socket<ConnState>, payload: Buffer) {
+    const written = socket.write(payload);
+    if (written < payload.length) {
+      socket.data.pending = payload.subarray(written);
+    } else {
+      socket.end();
+    }
+  }
+  const server = Bun.listen<ConnState>({
     unix: path,
-    data: "",
     socket: {
+      open(socket) {
+        socket.data = { req: "", pending: Buffer.alloc(0) };
+      },
+      drain(socket) {
+        if (!socket.data.pending.length) return;
+        const written = socket.write(socket.data.pending);
+        socket.data.pending = socket.data.pending.subarray(written);
+        if (!socket.data.pending.length) socket.end();
+      },
       data(socket, chunk) {
-        socket.data += chunk.toString();
-        if (!socket.data.includes("\r\n\r\n")) return;
-        const path = socket.data.split(" ")[1] ?? "";
+        socket.data.req += chunk.toString();
+        if (!socket.data.req.includes("\r\n\r\n")) return;
+        const path = socket.data.req.split(" ")[1] ?? "";
         if (path.endsWith("/start")) {
-          socket.write("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n");
-          socket.write(frame(1, stdout));
-          socket.write(cut ? finalFrame.subarray(0, -1) : finalFrame);
-          socket.end();
+          const streamPayload = Buffer.concat([
+            Buffer.from("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n"),
+            frame(1, stdout),
+            cut ? finalFrame.subarray(0, -1) : finalFrame,
+          ]);
+          sendAllAndEnd(socket, streamPayload);
           return;
         }
         let value: unknown;
@@ -47,7 +69,10 @@ test.each([false, true])("Libpod demultiplexes output and rejects a cut frame (c
         }
         const body = JSON.stringify(value);
         const status = path.endsWith("/exec") ? "201 Created" : "200 OK";
-        socket.end(`HTTP/1.1 ${status}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: ${body.length}\r\n\r\n${body}`);
+        sendAllAndEnd(
+          socket,
+          Buffer.from(`HTTP/1.1 ${status}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: ${body.length}\r\n\r\n${body}`),
+        );
       },
     },
   });
