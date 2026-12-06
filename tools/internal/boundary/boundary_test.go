@@ -271,7 +271,7 @@ func providerImports(pkgs map[string]*pkg) []string {
 // evalHarness is the agent evaluation harness (agents.md, "Evaluation and release gates").
 var (
 	evalHarness = []string{"internal/eval"}
-	evalAllows  = []string{"pkg/kernel", "internal/kernel", "pkg/contract", "internal/contract", "pkg/skills", "internal/skills"}
+	evalAllows  = []string{"pkg/atomicfile", "pkg/kernel", "internal/kernel", "pkg/contract", "internal/contract", "pkg/skills", "internal/skills"}
 )
 
 func evalImports(pkgs map[string]*pkg) []string {
