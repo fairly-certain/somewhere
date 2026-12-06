@@ -617,72 +617,18 @@ pub async fn sync_crdt_with_peer(
 ) -> Result<crate::wire::CrdtExchangeStats, EffectError> {
     let address = address_of(peer)?;
     let me = federation.daemon()?.info().id.to_string();
-    let probe = crate::wire::CrdtSyncRequest {
-        digest: federation.crdt_digest(),
-        hlc: federation.hlc_now(),
-        deltas: Vec::new(),
-        reconcile_scopes: Vec::new(),
-    };
-    let digest_wire_bytes = probe.digest.serialized_bytes();
-    let answer = node
-        .client
-        .crdt_sync(&address, &me, &probe, crate::client::REPLICATION_TIMEOUT)
-        .await
-        .map_err(|e| unreachable(peer, e))?;
-    check_peer_identity(&address, peer, &answer.identity)?;
-    let resp = answer.body;
-    let mut stats = crate::wire::CrdtExchangeStats {
-        digest_wire_bytes,
-        deltas_sent: 0,
-        deltas_received: resp.deltas.len(),
-        payload_wire_bytes: if resp.deltas.is_empty() {
-            0
-        } else {
-            serde_json::to_vec(&resp.deltas).map_or(0, |v| v.len())
-        },
-        converged: resp.matched,
-    };
-    if let Some(hlc) = &resp.hlc {
-        let _ = federation.receive_hlc(hlc);
-    }
-    if resp.matched {
-        return Ok(stats);
-    }
-    federation.crdt_merge_all(&resp.deltas);
-    let after_pull = federation.crdt_digest();
-    if after_pull.matches(&resp.digest) {
-        stats.converged = true;
-        return Ok(stats);
-    }
-    let push_deltas = federation.crdt_deltas_for(&resp.digest, &[]);
-    let reconcile_scopes = if push_deltas.is_empty() && resp.deltas.is_empty() {
-        after_pull.differing_scopes(&resp.digest)
-    } else {
-        Vec::new()
-    };
-    stats.deltas_sent = push_deltas.len();
-    if !push_deltas.is_empty() {
-        stats.payload_wire_bytes += serde_json::to_vec(&push_deltas).map_or(0, |v| v.len());
-    }
-    let push = crate::wire::CrdtSyncRequest {
-        digest: after_pull,
-        hlc: federation.hlc_now(),
-        deltas: push_deltas,
-        reconcile_scopes,
-    };
-    let second = node
-        .client
-        .crdt_sync(&address, &me, &push, crate::client::REPLICATION_TIMEOUT)
-        .await
-        .map_err(|e| unreachable(peer, e))?;
-    if let Some(hlc) = &second.body.hlc {
-        let _ = federation.receive_hlc(hlc);
-    }
-    if !second.body.deltas.is_empty() {
-        stats.deltas_received += second.body.deltas.len();
-        stats.payload_wire_bytes += serde_json::to_vec(&second.body.deltas).map_or(0, |v| v.len());
-        federation.crdt_merge_all(&second.body.deltas);
-    }
-    stats.converged = federation.crdt_digest().matches(&second.body.digest);
-    Ok(stats)
+    crate::crdt::exchange_crdt_with(federation, |req| {
+        let address = address.clone();
+        let me = me.clone();
+        async move {
+            let answer = node
+                .client
+                .crdt_sync(&address, &me, &req, crate::client::REPLICATION_TIMEOUT)
+                .await
+                .map_err(|e| unreachable(peer, e))?;
+            check_peer_identity(&address, peer, &answer.identity)?;
+            Ok(answer.body)
+        }
+    })
+    .await
 }

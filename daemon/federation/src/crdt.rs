@@ -648,12 +648,32 @@ async fn post_crdt_sync(
 }
 
 /// Runs a complete two-way compact digest + delta-only CRDT sync in-memory against `remote`,
-/// using the exact same round protocol and scope-reconciliation fallback as
-/// [`exchange_crdt_over_http`].
+/// driving the exact same [`exchange_crdt_with`] protocol as HTTP and tailnet `PeerClient` sync.
 pub fn exchange_crdt_in_memory(
     local: &crate::Federation,
     remote: &crate::Federation,
 ) -> crate::wire::CrdtExchangeStats {
+    let mut fut = std::pin::pin!(exchange_crdt_with(local, |req| {
+        std::future::ready(Ok::<_, std::convert::Infallible>(handle_crdt_sync(
+            remote, req,
+        )))
+    }));
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    match std::future::Future::poll(fut.as_mut(), &mut cx) {
+        std::task::Poll::Ready(Ok(stats)) => stats,
+        std::task::Poll::Pending => unreachable!("ready future never suspends"),
+    }
+}
+
+/// Shared async CRDT sync driver used by both HTTP tests and tailnet `PeerClient` sync.
+pub(crate) async fn exchange_crdt_with<E, F, Fut>(
+    local: &crate::Federation,
+    mut send: F,
+) -> Result<crate::wire::CrdtExchangeStats, E>
+where
+    F: FnMut(crate::wire::CrdtSyncRequest) -> Fut,
+    Fut: std::future::Future<Output = Result<crate::wire::CrdtSyncResponse, E>>,
+{
     let probe = crate::wire::CrdtSyncRequest {
         digest: local.crdt_digest(),
         hlc: local.hlc_now(),
@@ -664,26 +684,26 @@ pub fn exchange_crdt_in_memory(
         digest_wire_bytes: probe.digest.serialized_bytes(),
         ..crate::wire::CrdtExchangeStats::default()
     };
-    let resp = handle_crdt_sync(remote, probe);
+    let resp = send(probe).await?;
     apply_sync_response(local, &mut stats, &resp);
     let after_pull = local.crdt_digest();
     if resp.matched || after_pull.matches(&resp.digest) {
         stats.converged = true;
-        return stats;
+        return Ok(stats);
     }
     let (push, reconciled) = build_push_request(local, after_pull, &resp.digest, false, &mut stats);
-    let second = handle_crdt_sync(remote, push);
+    let second = send(push).await?;
     apply_sync_response(local, &mut stats, &second);
     let after_second = local.crdt_digest();
     if after_second.matches(&second.digest) || reconciled {
         stats.converged = after_second.matches(&second.digest);
-        return stats;
+        return Ok(stats);
     }
     let (reconcile, _) = build_push_request(local, after_second, &second.digest, true, &mut stats);
-    let third = handle_crdt_sync(remote, reconcile);
+    let third = send(reconcile).await?;
     apply_sync_response(local, &mut stats, &third);
     stats.converged = local.crdt_digest().matches(&third.digest);
-    stats
+    Ok(stats)
 }
 
 /// Runs a complete two-way compact digest + delta-only CRDT sync over HTTP (`base_url`
@@ -694,36 +714,11 @@ pub async fn exchange_crdt_over_http(
     base_url: &str,
 ) -> Result<crate::wire::CrdtExchangeStats, String> {
     let url = format!("{}/v1/peers/crdt/sync", base_url.trim_end_matches('/'));
-    let probe = crate::wire::CrdtSyncRequest {
-        digest: local.crdt_digest(),
-        hlc: local.hlc_now(),
-        deltas: Vec::new(),
-        reconcile_scopes: Vec::new(),
-    };
-    let mut stats = crate::wire::CrdtExchangeStats {
-        digest_wire_bytes: probe.digest.serialized_bytes(),
-        ..crate::wire::CrdtExchangeStats::default()
-    };
-    let resp = post_crdt_sync(client, &url, &probe).await?;
-    apply_sync_response(local, &mut stats, &resp);
-    let after_pull = local.crdt_digest();
-    if resp.matched || after_pull.matches(&resp.digest) {
-        stats.converged = true;
-        return Ok(stats);
-    }
-    let (push, reconciled) = build_push_request(local, after_pull, &resp.digest, false, &mut stats);
-    let second = post_crdt_sync(client, &url, &push).await?;
-    apply_sync_response(local, &mut stats, &second);
-    let after_second = local.crdt_digest();
-    if after_second.matches(&second.digest) || reconciled {
-        stats.converged = after_second.matches(&second.digest);
-        return Ok(stats);
-    }
-    let (reconcile, _) = build_push_request(local, after_second, &second.digest, true, &mut stats);
-    let third = post_crdt_sync(client, &url, &reconcile).await?;
-    apply_sync_response(local, &mut stats, &third);
-    stats.converged = local.crdt_digest().matches(&third.digest);
-    Ok(stats)
+    exchange_crdt_with(local, |req| {
+        let url = url.clone();
+        async move { post_crdt_sync(client, &url, &req).await }
+    })
+    .await
 }
 
 #[cfg(test)]

@@ -153,7 +153,7 @@ pub use adapter::{Answer, Asks, Mode, NotCompleted, Plain, Reconciled, Typed};
 pub use class::{
     Class, IdempotentWrite, NoHistory, NonReplayable, ReconcilableWrite, RepeatableRead,
 };
-pub use describe::{Described, LatencyClass, VerbHints};
+pub use describe::Described;
 pub use draft::{
     AfterEffect, Complete, Draft, Invalid, Options, Proven, Recovery, Unproven, complete, declare,
 };
