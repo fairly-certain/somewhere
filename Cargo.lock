@@ -3158,6 +3158,7 @@ name = "sw-family-ingress"
 version = "0.1.0"
 dependencies = [
  "jiff",
+ "proptest",
  "serde",
  "serde_json",
  "sw-compose",
@@ -3199,6 +3200,7 @@ name = "sw-family-network"
 version = "0.1.0"
 dependencies = [
  "jiff",
+ "proptest",
  "serde",
  "serde_json",
  "sw-bundle",

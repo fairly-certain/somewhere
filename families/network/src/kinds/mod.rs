@@ -744,4 +744,158 @@ mod tests {
 
         drop(listener);
     }
+
+    mod property_tests {
+        use proptest::prelude::*;
+
+        use super::*;
+
+        fn unbracketed_host_strategy() -> impl Strategy<Value = String> {
+            prop_oneof![
+                Just("::1".to_owned()),
+                Just("2001:db8::1".to_owned()),
+                Just("127.0.0.1".to_owned()),
+                Just("db.internal.example".to_owned()),
+                Just("[::1".to_owned()),
+                Just("::1]".to_owned()),
+                "\\PC{0,48}".prop_filter("not enclosed in []", |s| {
+                    !(s.starts_with('[') && s.ends_with(']') && s.len() >= 2)
+                }),
+            ]
+        }
+
+        fn hostile_host_strategy() -> impl Strategy<Value = String> {
+            let fragment = prop_oneof![
+                Just("$(id)".to_owned()),
+                Just("`uname -a`".to_owned()),
+                Just("; echo pwn".to_owned()),
+                Just("| cat /etc/passwd".to_owned()),
+                Just("&& true".to_owned()),
+                Just("'single' \"double\" \\slash".to_owned()),
+                Just("host with spaces\tand\nnewlines".to_owned()),
+                Just("-z".to_owned()),
+                Just("[-z]".to_owned()),
+                Just("[::1]".to_owned()),
+                Just("[[::1]]".to_owned()),
+                Just("[]".to_owned()),
+                Just("$1 $2 ${IFS}".to_owned()),
+                "\\PC{0,32}",
+            ];
+            prop::collection::vec(fragment, 1..=4).prop_map(|parts| parts.concat())
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig { cases: 256, failure_persistence: None, ..ProptestConfig::default() })]
+
+            #[test]
+            fn normalize_probe_host_strips_at_most_one_enclosing_bracket_pair(
+                any_host in "\\PC{0,64}",
+                bare in unbracketed_host_strategy(),
+                depth in 1usize..=6,
+            ) {
+                let norm = normalize_probe_host(&any_host);
+                if any_host.starts_with('[') && any_host.ends_with(']') && any_host.len() >= 2 {
+                    prop_assert_eq!(norm, &any_host[1..any_host.len() - 1]);
+                    prop_assert_eq!(norm.len() + 2, any_host.len());
+                } else {
+                    prop_assert_eq!(norm, any_host.as_str());
+                }
+
+                let wrapped = format!("{}{bare}{}", "[".repeat(depth), "]".repeat(depth));
+                let expected = format!(
+                    "{}{bare}{}",
+                    "[".repeat(depth - 1),
+                    "]".repeat(depth - 1)
+                );
+                prop_assert_eq!(
+                    normalize_probe_host(&wrapped),
+                    expected.as_str(),
+                    "must strip strictly one enclosing [...] pair from depth={}",
+                    depth
+                );
+            }
+
+            #[test]
+            fn verify_from_guest_passes_arbitrary_hosts_strictly_as_positional_argv(
+                guest in "[a-z0-9_-]{1,16}",
+                targets in prop::collection::vec((hostile_host_strategy(), any::<u16>()), 1..=6),
+            ) {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .build()
+                    .expect("current-thread runtime");
+                let runner = CapturingRunner::default();
+                let services: Vec<ServiceTarget> = targets
+                    .iter()
+                    .map(|(h, p)| svc(h, *p))
+                    .collect();
+
+                let rows = rt
+                    .block_on(verify_from_guest(&guest, &services, &runner))
+                    .expect("verify_from_guest");
+                prop_assert_eq!(rows.len(), services.len());
+
+                let calls = runner.captured.lock().expect("lock");
+                prop_assert_eq!(calls.len(), services.len());
+                for (call, target) in calls.iter().zip(services.iter()) {
+                    prop_assert_eq!(call.len(), 6);
+                    prop_assert_eq!(&call[0], "sh");
+                    prop_assert_eq!(&call[1], "-c");
+                    prop_assert_eq!(
+                        &call[2],
+                        GUEST_PROBE_SCRIPT,
+                        "GUEST_PROBE_SCRIPT must remain constant and never interpolate host or port"
+                    );
+                    prop_assert_eq!(&call[3], "sw-net-probe");
+                    prop_assert_eq!(&call[4], normalize_probe_host(&target.host));
+                    prop_assert_eq!(&call[5], &target.port.to_string());
+                }
+            }
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig { cases: 24, failure_persistence: None, ..ProptestConfig::default() })]
+
+            #[test]
+            fn verify_from_guest_never_evaluates_host_metacharacters_in_live_sh(
+                prefix in "[a-zA-Z0-9 _'\"$-]{0,12}",
+                wrapper in 0u8..6,
+                bracketed in any::<bool>(),
+                port in 1u16..=65535,
+            ) {
+                let safe_prefix: String = prefix.chars().filter(|&c| c != '\0').collect();
+                let bin_dir = ScopedTempDir::new("prop-sh-inj");
+                let _ = link_tools(bin_dir.path(), &["touch"]);
+                let canary = bin_dir.path().join("canary-pwned");
+                let canary_str = canary.display().to_string();
+
+                let raw_payload = match wrapper {
+                    0 => format!("{safe_prefix}; touch {canary_str}"),
+                    1 => format!("{safe_prefix}$(touch {canary_str})"),
+                    2 => format!("{safe_prefix}`touch {canary_str}`"),
+                    3 => format!("-z; touch {canary_str}"),
+                    4 => format!("'{safe_prefix}' && touch {canary_str}"),
+                    _ => format!("\"{safe_prefix}\" || touch {canary_str}"),
+                };
+                let host = if bracketed {
+                    format!("[{raw_payload}]")
+                } else {
+                    raw_payload
+                };
+
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .build()
+                    .expect("current-thread runtime");
+                let runner = LocalShellRunner::with_path(bin_dir.path().to_string_lossy());
+                let rows = rt
+                    .block_on(verify_from_guest("res_prop_sh", &[svc(&host, port)], &runner))
+                    .expect("live sh probe");
+
+                prop_assert!(!rows[0].holds, "hostile host {host:?} must never hold");
+                prop_assert!(
+                    !canary.exists(),
+                    "shell metacharacter injection executed for host {host:?}"
+                );
+            }
+        }
+    }
 }

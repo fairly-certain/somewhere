@@ -21,6 +21,7 @@ serde_json.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+proptest.workspace = true
 sw-conformance = { path = "../../testing/conformance" }
 sw-core = { path = "../../core/driver" }
 sw-kernel = { path = "../../core/kernel", features = ["faults"] }
