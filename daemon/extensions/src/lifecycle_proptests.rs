@@ -228,40 +228,67 @@ fn write_bundle_gen(dir: &Path, bundle: BundleChoice, gen_idx: usize) -> Install
     crate::installed::read(dir).expect("read installed")
 }
 
+struct SharedBundles {
+    _dir: tempfile::TempDir,
+    bundles_dir: std::path::PathBuf,
+    installed_vec: Vec<Installed>,
+    installed_map: BTreeMap<(BundleChoice, usize), Installed>,
+    active_generations: BTreeMap<String, Digest<BundleKind>>,
+}
+
+impl SharedBundles {
+    fn new() -> Self {
+        let dir = tempfile::Builder::new()
+            .prefix("sw-ext-bundles-")
+            .tempdir_in("/tmp")
+            .expect("tempdir");
+        let bundles_dir = dir.path().join("bundles");
+        let alt_dir = dir.path().join("alt-bundles");
+        std::fs::create_dir_all(&bundles_dir).expect("bundles");
+        std::fs::create_dir_all(&alt_dir).expect("alt-bundles");
+
+        let mut installed_vec = Vec::new();
+        let mut installed_map = BTreeMap::new();
+        let mut active_generations = BTreeMap::new();
+
+        for bundle in BundleChoice::ALL {
+            let gen0 = write_bundle_gen(&bundles_dir.join(bundle.id()), bundle, 0);
+            let gen1 = write_bundle_gen(&alt_dir.join(bundle.id()), bundle, 1);
+            active_generations.insert(bundle.id().to_owned(), gen0.generation);
+            installed_vec.push(gen0.clone());
+            installed_vec.push(gen1.clone());
+            installed_map.insert((bundle, 0), gen0);
+            installed_map.insert((bundle, 1), gen1);
+        }
+
+        Self {
+            _dir: dir,
+            bundles_dir,
+            installed_vec,
+            installed_map,
+            active_generations,
+        }
+    }
+}
+
 struct Fixture {
     modules: Arc<Modules>,
     work_dir: std::path::PathBuf,
-    installed: BTreeMap<(BundleChoice, usize), Installed>,
 }
 
-fn build_fixture(root: &Path) -> Fixture {
-    let bundles_dir = root.join("bundles");
-    let alt_dir = root.join("alt-bundles");
+fn build_fixture(root: &Path, shared: &SharedBundles) -> Fixture {
     let work_dir = root.join("work");
     let state_dir = root.join("state");
     let config_dir = root.join("config");
-    std::fs::create_dir_all(&bundles_dir).expect("bundles");
-    std::fs::create_dir_all(&alt_dir).expect("alt-bundles");
     std::fs::create_dir_all(&work_dir).expect("work");
     std::fs::create_dir_all(&state_dir).expect("state");
     std::fs::create_dir_all(&config_dir).expect("config");
 
-    let mut installed_vec = Vec::new();
-    let mut installed_map = BTreeMap::new();
-    let mut active_generations = BTreeMap::new();
-
-    for bundle in BundleChoice::ALL {
-        let gen0 = write_bundle_gen(&bundles_dir.join(bundle.id()), bundle, 0);
-        let gen1 = write_bundle_gen(&alt_dir.join(bundle.id()), bundle, 1);
-        active_generations.insert(bundle.id().to_owned(), gen0.generation);
-        installed_vec.push(gen0.clone());
-        installed_vec.push(gen1.clone());
-        installed_map.insert((bundle, 0), gen0);
-        installed_map.insert((bundle, 1), gen1);
-    }
-
-    let providers =
-        crate::provider::providers(&bundles_dir, Forbidden::default(), &Ceilings::default());
+    let providers = crate::provider::providers(
+        &shared.bundles_dir,
+        Forbidden::default(),
+        &Ceilings::default(),
+    );
     for bundle in BundleChoice::ALL {
         for ctx in CtxChoice::ALL {
             let id_str = format!("{}-{:?}", bundle.kind(), ctx).to_ascii_lowercase();
@@ -297,7 +324,7 @@ fn build_fixture(root: &Path) -> Fixture {
     }
 
     let settings = Settings {
-        installed: bundles_dir,
+        installed: shared.bundles_dir.clone(),
         compiled: Vec::new(),
         work: work_dir.clone(),
         now: Arc::new(|| SystemClock.now()),
@@ -317,8 +344,8 @@ fn build_fixture(root: &Path) -> Fixture {
 
     let modules = Modules::new_with_runtime(
         settings,
-        installed_vec,
-        active_generations,
+        shared.installed_vec.clone(),
+        shared.active_generations.clone(),
         BTreeMap::new(),
         BTreeMap::new(),
         Roles::default(),
@@ -326,11 +353,7 @@ fn build_fixture(root: &Path) -> Fixture {
     )
     .expect("new_with_runtime");
 
-    Fixture {
-        modules,
-        work_dir,
-        installed: installed_map,
-    }
+    Fixture { modules, work_dir }
 }
 
 #[derive(Default)]
@@ -420,12 +443,12 @@ fn check_step(modules: &Modules, model: &Model, work_dir: &Path) -> Result<(), S
     Ok(())
 }
 
-async fn run_trace(cmds: &[Cmd]) -> Result<(), String> {
+async fn run_trace(cmds: &[Cmd], shared: &SharedBundles) -> Result<(), String> {
     let dir = tempfile::Builder::new()
         .prefix("sw-ext-proptest-")
         .tempdir_in("/tmp")
         .expect("tempdir");
-    let fixture = build_fixture(dir.path());
+    let fixture = build_fixture(dir.path(), shared);
     let mut model = Model::default();
 
     check_step(&fixture.modules, &model, &fixture.work_dir)?;
@@ -437,8 +460,8 @@ async fn run_trace(cmds: &[Cmd]) -> Result<(), String> {
                 ctx,
                 gen_idx,
             } => {
-                let inst = fixture
-                    .installed
+                let inst = shared
+                    .installed_map
                     .get(&(bundle, gen_idx))
                     .expect("installed")
                     .clone();
@@ -589,7 +612,7 @@ async fn run_trace(cmds: &[Cmd]) -> Result<(), String> {
                 model.upgrading.remove(&bundle);
             }
             Cmd::CheckUpgrade { bundle, target_ctx } => {
-                let staged = fixture.installed.get(&(bundle, 1)).expect("staged v2");
+                let staged = shared.installed_map.get(&(bundle, 1)).expect("staged v2");
                 let cid = target_ctx.context_id();
                 let res = fixture
                     .modules
@@ -627,16 +650,17 @@ async fn run_trace(cmds: &[Cmd]) -> Result<(), String> {
 
 #[tokio::test]
 async fn multi_context_bundle_lifecycle_state_machine_preserves_invariants() {
+    let shared = SharedBundles::new();
     let mut rng = SplitMix64(0x5eed_c7a1_2026_1206);
     for case_idx in 0..96 {
         let mut cmds = gen_cmds(&mut rng);
-        if let Err(mut last_err) = run_trace(&cmds).await {
+        if let Err(mut last_err) = run_trace(&cmds, &shared).await {
             // Delta-shrink to the smallest failing command sequence.
             let mut i = 0;
             while i < cmds.len() && cmds.len() > 1 {
                 let mut candidate = cmds.clone();
                 candidate.remove(i);
-                if let Err(err) = run_trace(&candidate).await {
+                if let Err(err) = run_trace(&candidate, &shared).await {
                     cmds = candidate;
                     last_err = err;
                 } else {
