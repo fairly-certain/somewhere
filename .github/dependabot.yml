@@ -48,3 +48,24 @@ updates:
       actions:
         patterns:
           - "*"
+
+  # Root Bun/TypeScript workspace (text bun.lock uses package-ecosystem: bun).
+  # Group @distilled.cloud/* with effect so pre-1.0 Effect v4 and Distilled RC
+  # upgrades land in lockstep and are gated together by effect-http and provider conformance tests.
+  - package-ecosystem: bun
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: chore(deps)
+    groups:
+      distilled-effect:
+        patterns:
+          - "@distilled.cloud/*"
+          - "effect"
+      alchemy:
+        patterns:
+          - "alchemy"
+          - "@alchemy.run/*"
