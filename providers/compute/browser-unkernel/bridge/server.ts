@@ -1,7 +1,11 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
-import { statSync, unlinkSync } from "node:fs";
-import { join, normalize } from "node:path";
+import { chmodSync, lstatSync, statSync, unlinkSync } from "node:fs";
+import { dirname, join, normalize } from "node:path";
 import type { Server, ServerWebSocket } from "bun";
+import {
+  ensurePrivateSocketDir,
+  MAX_UNIX_SOCKET_PATH_BYTES,
+} from "../../../../sdk/ts/provider-sdk/src/index.ts";
 
 export const DEFAULT_LEASE_TTL_MS = 30_000;
 
@@ -1090,10 +1094,28 @@ export function startBrowserBridge(options: BrowserBridgeOptions = {}): RunningB
   });
 
   if (unixSocket) {
-    try {
-      unlinkSync(unixSocket);
-    } catch {
-      // Ignore if socket does not exist.
+    if (
+      unixSocket.length > MAX_UNIX_SOCKET_PATH_BYTES ||
+      Buffer.byteLength(unixSocket, "utf8") > MAX_UNIX_SOCKET_PATH_BYTES
+    ) {
+      throw new Error(
+        `refusing to use Unix socket path longer than ${MAX_UNIX_SOCKET_PATH_BYTES} bytes: ${unixSocket}`,
+      );
+    }
+    const sockDir = dirname(unixSocket);
+    if (sockDir !== "/tmp" && sockDir !== "/var/tmp") {
+      ensurePrivateSocketDir(sockDir, unixSocket);
+    }
+    const existing = lstatSync(unixSocket, { throwIfNoEntry: false });
+    if (existing) {
+      if (!existing.isSocket()) {
+        throw new Error(`refusing to replace non-socket path ${unixSocket}`);
+      }
+      try {
+        unlinkSync(unixSocket);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+      }
     }
     unixServer = Bun.serve({
       unix: unixSocket,
@@ -1101,6 +1123,7 @@ export function startBrowserBridge(options: BrowserBridgeOptions = {}): RunningB
         return (await handleFetch(req, server, true)) ?? new Response("Bad request\n", { status: 400 });
       },
     });
+    chmodSync(unixSocket, 0o600);
   }
 
   const advertisedHost = host === "0.0.0.0" || host === "::" ? "127.0.0.1" : formatUrlHost(host);

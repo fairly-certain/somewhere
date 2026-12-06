@@ -1,0 +1,42 @@
+{
+  "provider": "blaxel",
+  "spec_source": "@blaxel/core@0.3.42",
+  "auth": "bearer",
+  "statuses": [
+    "DEPLOYING",
+    "BUILDING",
+    "UPLOADING",
+    "BUILT",
+    "DEPLOYED",
+    "ARCHIVING",
+    "ARCHIVED",
+    "UNARCHIVING",
+    "DEACTIVATING",
+    "DEACTIVATED",
+    "DELETING",
+    "TERMINATED",
+    "FAILED"
+  ],
+  "routes": [
+    "GET /v0/workspaces",
+    "GET /v0/sandboxes",
+    "POST /v0/sandboxes",
+    "GET /v0/sandboxes/{name}",
+    "PUT /v0/sandboxes/{name}",
+    "DELETE /v0/sandboxes/{name}",
+    "POST /v0/sandboxes/{name}/archive",
+    "POST /v0/sandboxes/{name}/unarchive",
+    "POST /v0/sandboxes/{name}/snapshots/{id}/restore",
+    "GET /v0/sandboxes/{name}/previews",
+    "POST /v0/sandboxes/{name}/previews",
+    "GET /v0/sandboxes/{name}/previews/{previewName}",
+    "GET /v0/sandboxes/{name}/previews/{previewName}/tokens",
+    "POST /v0/sandboxes/{name}/previews/{previewName}/tokens",
+    "GET /v0/snapshots",
+    "POST /v0/snapshots",
+    "GET /v0/snapshots/{id}",
+    "DELETE /v0/snapshots/{id}",
+    "POST /v0/snapshots/{id}/fork",
+    "POST /run/{workspace}/sandboxes/{name}/process"
+  ]
+}

@@ -10,6 +10,7 @@ import {
   admitRestoreInto,
   admitVerb,
   buildForgeMetadata,
+  checkApiReadiness,
   commentMatchesVmName,
   defaultLookupByAttempt,
   defineComputeProvider,
@@ -52,9 +53,12 @@ import {
   requireExitStatus,
   resolveGuestWorkdir,
   scopeCapture,
+  serveInventoryPage,
   shellQuote,
   State,
   unscopeCaptureOrRefuse,
+  validateCloudBaseUrl,
+  validatePosixEnv,
   verbStartsFrom,
   type AccountIdentity,
   type AllocateContext,
@@ -600,21 +604,12 @@ class ExeInstance implements ComputeInstance {
   }
 
   async list(cx: ReadContext, query: InventoryQuery): Promise<InventoryPage> {
-    try {
-      const { owned } = await this.listAllVms(cx.signal);
-      const wanted = query.names.length > 0 ? new Set(query.names) : undefined;
-      const filtered = wanted ? owned.filter((v) => wanted.has(vmLogicalName(v)) || wanted.has(v.vm_name)) : owned;
-      return {
-        resources: filtered.map((v) => this.toResource(v)),
-        coverage: [{ scope: "inventory", status: "checked", complete: true }],
-      };
-    } catch (err) {
-      if (err instanceof Refusal && err.reason === Reason.SW_PROVIDER_CREDENTIALS_EXPIRED) throw err;
-      return {
-        resources: [],
-        coverage: [{ scope: "inventory", status: "unavailable", complete: false, detail: err instanceof Error ? err.message : String(err) }],
-      };
-    }
+    return serveInventoryPage({
+      query,
+      fetch: async () => ({ items: (await this.listAllVms(cx.signal)).owned }),
+      matchesName: (v, wanted) => wanted.has(vmLogicalName(v)) || wanted.has(v.vm_name),
+      toResource: (v) => this.toResource(v),
+    });
   }
 
   async allocate(cx: AllocateContext, request: AllocateRequest): Promise<AllocationReceipt> {
@@ -1065,7 +1060,7 @@ class ExeInstance implements ComputeInstance {
       envMap.COLUMNS = String(request.terminal.size.cols);
       envMap.LINES = String(request.terminal.size.rows);
     }
-    const envPrefix = Object.entries(envMap).map(([k, v]) => `${k}=${shellQuote(v)}`).join(" ");
+    const envPrefix = validatePosixEnv(envMap, request.machine).map(([k, v]) => `${k}=${shellQuote(v)}`).join(" ");
     const cmdParts = request.argv.map(shellQuote).join(" ");
     const baseCmd = envPrefix ? `env ${envPrefix} ${cmdParts}` : cmdParts;
     const cdPrefix = `cd "${resolveGuestWorkdir(request.dir, "${HOME:-.}", { action: "exec", resource: request.machine })}" && `;
@@ -1520,19 +1515,15 @@ class ExeInstance implements ComputeInstance {
   }
 
   async checkReady(step: string): Promise<ReadinessReading> {
-    if (step !== "api") {
-      throw new Refusal(Reason.SW_PROVIDER_ACTION_UNSUPPORTED, `exe has no readiness step ${step}`);
-    }
-    try {
-      const { all } = await this.listAllVms();
-      return { holds: true, detail: `exe.dev API reachable (${all.length} VMs visible)` };
-    } catch (err) {
-      return {
-        holds: false,
-        detail: err instanceof Error ? err.message : String(err),
-        fix: "Set EXE_DEV_API_KEY in ~/.config/somewhere/secrets.env and verify https://exe.dev/exec reachability.",
-      };
-    }
+    return checkApiReadiness(
+      "exe",
+      step,
+      async () => {
+        const { all } = await this.listAllVms();
+        return `exe.dev API reachable (${all.length} VMs visible)`;
+      },
+      "Set EXE_DEV_API_KEY in ~/.config/somewhere/secrets.env and verify https://exe.dev/exec reachability.",
+    );
   }
 }
 
@@ -1553,7 +1544,7 @@ export interface ExeProviderOptions extends OperationsLedgerOptions {
 }
 
 export function createExeProvider(options?: ExeProviderOptions): ComputeProviderApp<ExeConfig, ExeInstance> {
-  const base = (options?.base ?? DEFAULT_EXE_BASE).replace(/\/+$/, "");
+  const base = validateCloudBaseUrl(options?.base ?? DEFAULT_EXE_BASE, { provider: "exe.dev" });
   const maxConcurrentExecPerSandbox =
     options?.maxConcurrentExecPerSandbox ??
     Math.max(DEFAULT_MAX_CONCURRENT_EXEC_PER_SANDBOX, STAGE_STDIN_CONCURRENCY);

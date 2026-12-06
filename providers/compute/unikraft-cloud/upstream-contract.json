@@ -1,0 +1,35 @@
+{
+  "provider": "unikraft-cloud",
+  "spec_source": "@unikraft/cloud@0.3.0 + @unikraft/cloud-plugin-sandbox-api",
+  "auth": "bearer",
+  "statuses": [
+    "stopped",
+    "starting",
+    "running",
+    "draining",
+    "stopping",
+    "standby",
+    "checkpoint"
+  ],
+  "routes": [
+    "GET /v1/users/quotas",
+    "GET /v1/instances",
+    "POST /v1/instances",
+    "GET /v1/instances/{uuid}",
+    "DELETE /v1/instances/{uuid}",
+    "PUT /v1/instances/{uuid}/start",
+    "PUT /v1/instances/{uuid}/stop",
+    "GET /v1/instances/checkpoints",
+    "POST /v1/instances/checkpoints",
+    "GET /v1/instances/checkpoints/{uuid}",
+    "DELETE /v1/instances/checkpoints/{uuid}",
+    "GET /v1/instances/{uuid}/plugins/{plugin}/commands",
+    "POST /v1/instances/{uuid}/plugins/{plugin}/commands",
+    "GET /v1/instances/{uuid}/plugins/{plugin}/commands/{cmdUuid}",
+    "DELETE /v1/instances/{uuid}/plugins/{plugin}/commands/{cmdUuid}",
+    "POST /v1/instances/{uuid}/plugins/{plugin}/commands/{cmdUuid}/stdin",
+    "POST /v1/instances/{uuid}/plugins/{plugin}/commands/{cmdUuid}/wait_timeout",
+    "GET /v1/instances/{uuid}/plugins/{plugin}/commands/{cmdUuid}/logs",
+    "POST /v1/instances/{uuid}/plugins/{plugin}/commands/{cmdUuid}/signal"
+  ]
+}

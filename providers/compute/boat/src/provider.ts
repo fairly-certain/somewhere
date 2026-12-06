@@ -14,6 +14,7 @@ import {
   buildForgeMetadata,
   buildGuestRunCommand,
   buildStagedStdinRunCommand,
+  checkApiReadiness,
   DEFAULT_DETACHED_POLL_INTERVAL_MS,
   DEFAULT_EXEC_SEMAPHORE_WAIT_MS,
   DEFAULT_GUEST_EXEC_PROBE_TIMEOUT_SECONDS,
@@ -49,11 +50,13 @@ import {
   Refusal,
   requireExitStatus,
   runDetachedWithDrain,
+  serveInventoryPage,
   shellQuote,
   sleepAbortable,
   stageStdinVerified,
   State,
   SW_PROVIDER_RATE_LIMITED,
+  validateCloudBaseUrl,
   verbStartsFrom,
   waitForExecReady,
   type AccountIdentity,
@@ -675,24 +678,15 @@ class BoatInstance implements ComputeInstance {
   }
 
   async list(cx: ReadContext, query: InventoryQuery): Promise<InventoryPage> {
-    try {
-      const { sandboxes, etag, notModified } = await this.listSandboxes(cx.signal, query.if_none_match);
-      if (notModified) {
-        return { resources: [], coverage: [{ scope: "inventory", status: "checked", complete: true }], ...(etag ? { etag } : {}), not_modified: true };
-      }
-      const filtered = query.names.length > 0 ? sandboxes.filter((sb) => query.names.includes(sb.name)) : sandboxes;
-      return {
-        resources: filtered.map((sb) => sandboxToResource(sb, this.defaultMemMiB)),
-        coverage: [{ scope: "inventory", status: "checked", complete: true }],
-        ...(etag ? { etag } : {}),
-      };
-    } catch (err) {
-      if (err instanceof Refusal && err.reason === Reason.SW_PROVIDER_CREDENTIALS_EXPIRED) throw err;
-      return {
-        resources: [],
-        coverage: [{ scope: "inventory", status: "unavailable", complete: false, detail: err instanceof Error ? err.message : String(err) }],
-      };
-    }
+    return serveInventoryPage({
+      query,
+      fetch: async () => {
+        const { sandboxes, etag, notModified } = await this.listSandboxes(cx.signal, query.if_none_match);
+        return { items: sandboxes, etag, notModified };
+      },
+      matchesName: (sb, wanted) => wanted.has(sb.name),
+      toResource: (sb) => sandboxToResource(sb, this.defaultMemMiB),
+    });
   }
 
   private async waitForSandboxSettled(sb: BoatSandbox, signal?: AbortSignal, expectedKind?: "running" | "stopped"): Promise<BoatSandbox> {
@@ -1912,24 +1906,20 @@ class BoatInstance implements ComputeInstance {
   }
 
   async checkReady(step: string): Promise<ReadinessReading> {
-    if (step !== "api") {
-      throw new Refusal(Reason.SW_PROVIDER_ACTION_UNSUPPORTED, `boat has no readiness step ${step}`);
-    }
-    try {
-      const { revision } = await this.listSandboxes();
-      return { holds: true, detail: `boat.dev API reachable (revision ${revision})` };
-    } catch (err) {
-      return {
-        holds: false,
-        detail: err instanceof NetError || err instanceof Error ? err.message : String(err),
-        fix: "Set BOAT_API_KEY in Forge accounts or the environment and grant the boat destination.",
-      };
-    }
+    return checkApiReadiness(
+      "boat",
+      step,
+      async () => {
+        const { revision } = await this.listSandboxes();
+        return `boat.dev API reachable (revision ${revision})`;
+      },
+      "Set BOAT_API_KEY in Forge accounts or the environment and grant the boat destination.",
+    );
   }
 }
 
 export function createBoatProvider(options?: BoatProviderOptions): ComputeProviderApp<BoatConfig, BoatInstance> {
-  const base = (options?.base ?? DEFAULT_BOAT_BASE).replace(/\/+$/, "");
+  const base = validateCloudBaseUrl(options?.base ?? DEFAULT_BOAT_BASE, { provider: "boat.dev" });
   const { base: _base, ...runtimeOptions } = options ?? {};
   return defineComputeProvider<BoatConfig, BoatInstance>({
     kind: "boat",

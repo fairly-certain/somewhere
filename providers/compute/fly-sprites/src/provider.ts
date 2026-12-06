@@ -9,7 +9,9 @@ import {
   admitVerb,
   buildForgeMetadata,
   buildGuestRunCommand,
-  cleanMetadata,
+  checkApiReadiness,
+  collectCursorPages,
+  decodeKeyValueLabels,
   DEFAULT_EXEC_SEMAPHORE_WAIT_MS,
   DEFAULT_GUEST_EXEC_PROBE_TIMEOUT_SECONDS,
   DEFAULT_GUEST_EXEC_READY_POLL_MS,
@@ -18,6 +20,7 @@ import {
   DEFAULT_MAX_CONCURRENT_EXEC_PER_SANDBOX,
   defaultLookupByAttempt,
   defineComputeProvider,
+  encodeKeyValueLabels,
   EventualConsistencyCache,
   ExecConcurrencyGuard,
   fetchOperationState,
@@ -25,7 +28,6 @@ import {
   FoundResult,
   inferResidencyFromRegion,
   invalidUpstreamEnvelope,
-  isLoopbackUrl,
   isOwnedMachine,
   mapUpstreamHttpError,
   orUnknown,
@@ -39,10 +41,13 @@ import {
   Reason,
   Refusal,
   scopeCapture,
+  serveInventoryPage,
   shouldUseOperationsLedger,
   sleepAbortable,
   State,
   unscopeCaptureOrRefuse,
+  validateCloudBaseUrl,
+  validatePosixEnv,
   verbStartsFrom,
   waitForExecReady,
   type AccountIdentity,
@@ -100,7 +105,6 @@ const DEFAULT_STATE_WAIT_TIMEOUT_MS = 90_000;
 const MAX_LIST_PAGES = 100;
 const LIST_PAGE_SIZE = 500;
 
-const POSIX_ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const SPRITE_NAME_RE = /^[a-z0-9][a-z0-9-]{0,62}$/;
 
 /** Fly Sprites binary HTTP `/exec` stream frame IDs (matching `@fly/sprites` `StreamID`). */
@@ -237,40 +241,12 @@ interface ListedSpritesSummary {
   warmLimit?: number;
   etag?: string;
   notModified?: boolean;
+  complete?: boolean;
 }
 
 /** Validates the configured Fly Sprites API base URL. */
 export function validateFlySpritesBaseUrl(raw: string): string {
-  const trimmed = raw.trim();
-  let parsed: URL;
-  try {
-    parsed = new URL(trimmed);
-  } catch {
-    throw new Refusal(
-      Reason.SW_PROVIDER_CONFIGURATION,
-      `invalid Fly Sprites API base URL ${JSON.stringify(raw)}`,
-    );
-  }
-  const protocolOk = parsed.protocol === "https:" || (parsed.protocol === "http:" && isLoopbackUrl(trimmed));
-  if (!protocolOk) {
-    throw new Refusal(
-      Reason.SW_PROVIDER_CONFIGURATION,
-      `Fly Sprites API base URL must use https:// (or http:// on loopback), got ${JSON.stringify(raw)}`,
-    );
-  }
-  if (parsed.username || parsed.password) {
-    throw new Refusal(
-      Reason.SW_PROVIDER_CONFIGURATION,
-      `Fly Sprites API base URL must not contain credentials: ${JSON.stringify(raw)}`,
-    );
-  }
-  if (parsed.search || parsed.hash) {
-    throw new Refusal(
-      Reason.SW_PROVIDER_CONFIGURATION,
-      `Fly Sprites API base URL must not contain query parameters or fragments: ${JSON.stringify(raw)}`,
-    );
-  }
-  return trimmed.replace(/\/+$/, "");
+  return validateCloudBaseUrl(raw, { provider: "Fly Sprites", label: "API base URL" });
 }
 
 /**
@@ -305,26 +281,10 @@ export function mapSpriteState(
 }
 
 /** Encodes a metadata map into Fly Sprites `labels: string[]` (`"key=value"` entries). */
-export function encodeLabelsFromMeta(meta: Record<string, string>): string[] {
-  return Object.entries(meta)
-    .filter(([k, v]) => k.length > 0 && !k.includes("=") && typeof v === "string" && v.length > 0)
-    .sort(([a], [b]) => a.localeCompare(b))
-    .map(([k, v]) => `${k}=${v}`);
-}
+export const encodeLabelsFromMeta = encodeKeyValueLabels;
 
 /** Decodes Fly Sprites `labels: string[]` (`"key=value"` entries) back into a Forge metadata map. */
-export function decodeMetaFromLabels(labels?: readonly string[]): Record<string, string> | undefined {
-  if (!Array.isArray(labels) || labels.length === 0) return undefined;
-  const out: Record<string, string> = {};
-  for (const entry of labels) {
-    if (typeof entry !== "string") continue;
-    const eq = entry.indexOf("=");
-    if (eq > 0 && eq < entry.length - 1) {
-      out[entry.slice(0, eq)] = entry.slice(eq + 1);
-    }
-  }
-  return cleanMetadata(out);
-}
+export const decodeMetaFromLabels = decodeKeyValueLabels;
 
 function spriteMeta(s: SpriteRecord): Record<string, string> | undefined {
   return decodeMetaFromLabels(s.labels);
@@ -604,23 +564,6 @@ export function parseCheckpointNdjson(
   return events;
 }
 
-function validatePosixEnv(env: Record<string, string> | undefined, resource: string): Array<[string, string]> {
-  if (!env) return [];
-  const entries: Array<[string, string]> = [];
-  for (const [key, val] of Object.entries(env)) {
-    if (!POSIX_ENV_KEY_RE.test(key)) {
-      throw new Refusal(
-        Reason.SW_PROVIDER_ACTION_UNSUPPORTED,
-        `invalid POSIX environment variable name ${JSON.stringify(key)}`,
-      )
-        .withAction("exec")
-        .withResource(resource);
-    }
-    entries.push([key, val]);
-  }
-  return entries;
-}
-
 function isValidSpriteObject(raw: unknown): raw is SpriteRecord {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return false;
   const obj = raw as Record<string, unknown>;
@@ -812,48 +755,53 @@ class FlySpritesInstance implements ComputeInstance {
   }
 
   private async listSprites(signal?: AbortSignal, ifNoneMatch?: string): Promise<ListedSpritesSummary> {
-    const all: SpriteRecord[] = [];
-    let continuationToken: string | undefined;
-    const seenTokens = new Set<string>();
     let firstEtag: string | undefined;
+    let notModified = false;
     let orgName: string | undefined;
     let runningLimit: number | undefined;
     let warmLimit: number | undefined;
 
-    for (let pageIdx = 0; pageIdx < MAX_LIST_PAGES; pageIdx++) {
-      const params = new URLSearchParams();
-      params.set("max_results", String(LIST_PAGE_SIZE));
-      if (continuationToken) params.set("continuation_token", continuationToken);
-      const res = await fetchWithEtag(this.net, DEST_API, {
-        method: "GET",
-        path: `/v1/sprites?${params.toString()}`,
-        ifNoneMatch: pageIdx === 0 ? ifNoneMatch : undefined,
-        signal,
-      });
-      if (pageIdx === 0 && res.notModified) {
-        return { owned: [], all: [], etag: res.etag, notModified: true };
-      }
-      if (res.status !== 200) {
-        throw mapUpstreamHttpError(res.response, { provider: "fly-sprites", action: "inventory", isWrite: false });
-      }
-      if (pageIdx === 0) firstEtag = res.etag;
-      const page = this.parseSpriteListPage(res.response);
-      if (pageIdx === 0) {
-        orgName = (page.name ?? page.org?.slug ?? page.org?.name ?? page.sprites[0]?.organization)?.trim() || undefined;
-        const rl = page.running_limit ?? page.org?.running_limit;
-        if (typeof rl === "number" && rl > 0) runningLimit = rl;
-        const wl = page.warm_limit ?? page.org?.warm_limit;
-        if (typeof wl === "number" && wl > 0) warmLimit = wl;
-      }
-      all.push(...page.sprites);
-      if (!page.has_more || !page.next_continuation_token) break;
-      if (seenTokens.has(page.next_continuation_token)) break;
-      seenTokens.add(page.next_continuation_token);
-      continuationToken = page.next_continuation_token;
+    const collected = await collectCursorPages<SpriteRecord>({
+      maxPages: MAX_LIST_PAGES,
+      fetchPage: async (continuationToken, pageIdx) => {
+        const params = new URLSearchParams();
+        params.set("max_results", String(LIST_PAGE_SIZE));
+        if (continuationToken) params.set("continuation_token", continuationToken);
+        const res = await fetchWithEtag(this.net, DEST_API, {
+          method: "GET",
+          path: `/v1/sprites?${params.toString()}`,
+          ifNoneMatch: pageIdx === 0 ? ifNoneMatch : undefined,
+          signal,
+        });
+        if (pageIdx === 0 && res.notModified) {
+          firstEtag = res.etag;
+          notModified = true;
+          return { items: [], hasMore: false };
+        }
+        if (res.status !== 200) {
+          throw mapUpstreamHttpError(res.response, { provider: "fly-sprites", action: "inventory", isWrite: false });
+        }
+        if (pageIdx === 0) firstEtag = res.etag;
+        const page = this.parseSpriteListPage(res.response);
+        if (pageIdx === 0) {
+          orgName = (page.name ?? page.org?.slug ?? page.org?.name ?? page.sprites[0]?.organization)?.trim() || undefined;
+          const rl = page.running_limit ?? page.org?.running_limit;
+          if (typeof rl === "number" && rl > 0) runningLimit = rl;
+          const wl = page.warm_limit ?? page.org?.warm_limit;
+          if (typeof wl === "number" && wl > 0) warmLimit = wl;
+        }
+        return {
+          items: page.sprites,
+          nextCursor: page.next_continuation_token,
+          hasMore: page.has_more,
+        };
+      },
+    });
+    if (notModified) {
+      return { owned: [], all: [], etag: firstEtag, notModified: true, complete: true };
     }
-
-    const owned = all.filter((s) => this.isOwnedSprite(s));
-    return { owned, all, orgName, runningLimit, warmLimit, etag: firstEtag };
+    const owned = collected.items.filter((s) => this.isOwnedSprite(s));
+    return { owned, all: collected.items, orgName, runningLimit, warmLimit, etag: firstEtag, complete: collected.complete };
   }
 
   private async probeSprite(
@@ -1100,38 +1048,19 @@ class FlySpritesInstance implements ComputeInstance {
   }
 
   async list(cx: ReadContext, query: InventoryQuery): Promise<InventoryPage> {
-    try {
-      const { owned, etag, notModified } = await this.listSprites(cx.signal, query.if_none_match);
-      if (notModified) {
-        return {
-          resources: [],
-          coverage: [{ scope: "inventory", status: "checked", complete: true }],
-          ...(etag ? { etag } : {}),
-          not_modified: true,
-        };
-      }
-      const wanted = query.names.length > 0 ? new Set(query.names) : undefined;
-      const filtered = wanted
-        ? owned.filter(
-            (s) =>
-              wanted.has(spriteForgeName(s)) ||
-              wanted.has(s.name) ||
-              wanted.has(spriteResourceId(s)) ||
-              (s.id !== undefined && wanted.has(s.id)),
-          )
-        : owned;
-      return {
-        resources: filtered.map((s) => this.toResource(s)),
-        coverage: [{ scope: "inventory", status: "checked", complete: true }],
-        ...(etag ? { etag } : {}),
-      };
-    } catch (err) {
-      if (err instanceof Refusal && err.reason === Reason.SW_PROVIDER_CREDENTIALS_EXPIRED) throw err;
-      return {
-        resources: [],
-        coverage: [{ scope: "inventory", status: "unavailable", complete: false, detail: err instanceof Error ? err.message : String(err) }],
-      };
-    }
+    return serveInventoryPage({
+      query,
+      fetch: async () => {
+        const { owned, etag, notModified, complete } = await this.listSprites(cx.signal, query.if_none_match);
+        return { items: owned, etag, notModified, complete };
+      },
+      matchesName: (s, wanted) =>
+        wanted.has(spriteForgeName(s)) ||
+        wanted.has(s.name) ||
+        wanted.has(spriteResourceId(s)) ||
+        (s.id !== undefined && wanted.has(s.id)),
+      toResource: (s) => this.toResource(s),
+    });
   }
 
   // ---- allocate / delete --------------------------------------------------
@@ -2114,19 +2043,15 @@ class FlySpritesInstance implements ComputeInstance {
   }
 
   async checkReady(step: string): Promise<ReadinessReading> {
-    if (step !== "api") {
-      throw new Refusal(Reason.SW_PROVIDER_ACTION_UNSUPPORTED, `fly-sprites has no readiness step ${step}`);
-    }
-    try {
-      const { all } = await this.listSprites();
-      return { holds: true, detail: `Fly Sprites API reachable (${all.length} sprites visible)` };
-    } catch (err) {
-      return {
-        holds: false,
-        detail: err instanceof Error ? err.message : String(err),
-        fix: "Set SPRITES_TOKEN in ~/.config/somewhere/secrets.env and verify https://api.sprites.dev reachability.",
-      };
-    }
+    return checkApiReadiness(
+      "fly-sprites",
+      step,
+      async () => {
+        const { all } = await this.listSprites();
+        return `Fly Sprites API reachable (${all.length} sprites visible)`;
+      },
+      "Set SPRITES_TOKEN in ~/.config/somewhere/secrets.env and verify https://api.sprites.dev reachability.",
+    );
   }
 }
 

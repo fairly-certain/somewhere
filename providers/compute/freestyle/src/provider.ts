@@ -11,7 +11,9 @@ import {
   buildForgeMetadata,
   buildGuestRunCommand,
   buildStagedStdinRunCommand,
+  checkApiReadiness,
   cleanMetadata,
+  collectCursorPages,
   DEFAULT_EXEC_SEMAPHORE_WAIT_MS,
   DEFAULT_GUEST_EXEC_PROBE_TIMEOUT_SECONDS,
   DEFAULT_GUEST_EXEC_READY_POLL_MS,
@@ -28,7 +30,6 @@ import {
   FoundResult,
   inferResidencyFromRegion,
   invalidUpstreamEnvelope,
-  isLoopbackUrl,
   isOwnedMachine,
   mapUpstreamHttpError,
   NetError,
@@ -44,6 +45,7 @@ import {
   Refusal,
   requireExitStatus,
   scopeCapture,
+  serveInventoryPage,
   shouldUseOperationsLedger,
   sleepAbortable,
   stageStdinVerified,
@@ -52,6 +54,8 @@ import {
   SW_META_LEASE_UNTIL,
   SW_META_REAP_ACTION,
   unscopeCaptureOrRefuse,
+  validateCloudBaseUrl,
+  validatePosixEnv,
   verbStartsFrom,
   waitForExecReady,
   type AccountIdentity,
@@ -122,7 +126,6 @@ const STDIN_STAGE_LABEL = "forge-freestyle";
 
 const MAX_META_ENTRIES = 64;
 const MAX_META_LEN = 63;
-const POSIX_ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
 /** Freestyle PAYG compute rates ($0.04032/vCPU-h + $0.0129/GiB-h). */
 export const FREESTYLE_RATE_PER_VCPU_HOUR = 0.04032;
@@ -340,36 +343,7 @@ interface VmListCounts {
 
 /** Validates the configured Freestyle API base URL. */
 export function validateFreestyleBaseUrl(raw: string): string {
-  const trimmed = raw.trim();
-  let parsed: URL;
-  try {
-    parsed = new URL(trimmed);
-  } catch {
-    throw new Refusal(
-      Reason.SW_PROVIDER_CONFIGURATION,
-      `invalid Freestyle API base URL ${JSON.stringify(raw)}`,
-    );
-  }
-  const protocolOk = parsed.protocol === "https:" || (parsed.protocol === "http:" && isLoopbackUrl(trimmed));
-  if (!protocolOk) {
-    throw new Refusal(
-      Reason.SW_PROVIDER_CONFIGURATION,
-      `Freestyle API base URL must use https:// (or http:// on loopback), got ${JSON.stringify(raw)}`,
-    );
-  }
-  if (parsed.username || parsed.password) {
-    throw new Refusal(
-      Reason.SW_PROVIDER_CONFIGURATION,
-      `Freestyle API base URL must not contain credentials: ${JSON.stringify(raw)}`,
-    );
-  }
-  if (parsed.search || parsed.hash) {
-    throw new Refusal(
-      Reason.SW_PROVIDER_CONFIGURATION,
-      `Freestyle API base URL must not contain query parameters or fragments: ${JSON.stringify(raw)}`,
-    );
-  }
-  return trimmed.replace(/\/+$/, "");
+  return validateCloudBaseUrl(raw, { provider: "Freestyle", label: "API base URL" });
 }
 
 /** Maps exact Freestyle `/v5` `VmState` values to Somewhere `MachineState`. */
@@ -685,25 +659,6 @@ export function toCreateTlsRulesForReplacement(
   return out;
 }
 
-function validatePosixEnv(env: Record<string, string> | undefined, resource: string): Record<string, string> | undefined {
-  if (!env) return undefined;
-  const entries = Object.entries(env);
-  if (entries.length === 0) return undefined;
-  const validated: Record<string, string> = {};
-  for (const [key, val] of entries) {
-    if (!POSIX_ENV_KEY_RE.test(key)) {
-      throw new Refusal(
-        Reason.SW_PROVIDER_ACTION_UNSUPPORTED,
-        `invalid POSIX environment variable name ${JSON.stringify(key)}`,
-      )
-        .withAction("exec")
-        .withResource(resource);
-    }
-    validated[key] = val;
-  }
-  return validated;
-}
-
 function parsePublicErrorBody(res: HttpResponse): FreestylePublicErrorBody {
   try {
     const body = res.json<unknown>();
@@ -918,10 +873,9 @@ class FreestyleInstance implements ComputeInstance {
   private async listVms(
     signal?: AbortSignal,
     ifNoneMatch?: string,
-  ): Promise<{ owned: FreestyleVm[]; all: FreestyleVm[]; counts: VmListCounts; etag?: string; notModified?: boolean }> {
-    const all: FreestyleVm[] = [];
-    let offset = 0;
+  ): Promise<{ owned: FreestyleVm[]; all: FreestyleVm[]; counts: VmListCounts; etag?: string; notModified?: boolean; complete?: boolean }> {
     let firstEtag: string | undefined;
+    let notModified = false;
     let counts: VmListCounts = {
       totalCount: 0,
       runningCount: 0,
@@ -931,41 +885,46 @@ class FreestyleInstance implements ComputeInstance {
       stoppedCount: 0,
     };
 
-    for (let pageIdx = 0; pageIdx < MAX_PAGES; pageIdx++) {
-      const path = `/v5/vms?limit=${PAGE_LIMIT}&offset=${offset}`;
-      const res = await fetchWithEtag(this.net, DEST_API, {
-        method: "GET",
-        path,
-        ifNoneMatch: pageIdx === 0 ? ifNoneMatch : undefined,
-        signal,
-      });
-      if (pageIdx === 0 && res.notModified) {
-        return { owned: [], all: [], counts, etag: res.etag, notModified: true };
-      }
-      if (res.status !== 200) {
-        throw mapUpstreamHttpError(res.response, { provider: "freestyle", action: "inventory", isWrite: false });
-      }
-      if (pageIdx === 0) firstEtag = res.etag;
-      const page = this.parseListVmsResponse(res.response);
-      if (pageIdx === 0) {
-        counts = {
-          totalCount: page.totalCount,
-          runningCount: page.runningCount,
-          startingCount: page.startingCount,
-          pausedCount: page.pausedCount,
-          pausingCount: page.pausingCount ?? 0,
-          stoppedCount: page.stoppedCount,
-        };
-      }
-      all.push(...page.vms);
-      offset += page.vms.length;
-      if (page.vms.length === 0 || all.length >= page.totalCount || page.vms.length < PAGE_LIMIT) {
-        break;
-      }
+    const collected = await collectCursorPages<FreestyleVm>({
+      maxPages: MAX_PAGES,
+      fetchPage: async (cursor, pageIdx) => {
+        const offset = cursor ? Number(cursor) : 0;
+        const res = await fetchWithEtag(this.net, DEST_API, {
+          method: "GET",
+          path: `/v5/vms?limit=${PAGE_LIMIT}&offset=${offset}`,
+          ifNoneMatch: pageIdx === 0 ? ifNoneMatch : undefined,
+          signal,
+        });
+        if (pageIdx === 0 && res.notModified) {
+          firstEtag = res.etag;
+          notModified = true;
+          return { items: [], hasMore: false };
+        }
+        if (res.status !== 200) {
+          throw mapUpstreamHttpError(res.response, { provider: "freestyle", action: "inventory", isWrite: false });
+        }
+        if (pageIdx === 0) firstEtag = res.etag;
+        const page = this.parseListVmsResponse(res.response);
+        if (pageIdx === 0) {
+          counts = {
+            totalCount: page.totalCount,
+            runningCount: page.runningCount,
+            startingCount: page.startingCount,
+            pausedCount: page.pausedCount,
+            pausingCount: page.pausingCount ?? 0,
+            stoppedCount: page.stoppedCount,
+          };
+        }
+        const nextOffset = offset + page.vms.length;
+        const hasMore = page.vms.length > 0 && nextOffset < page.totalCount && page.vms.length >= PAGE_LIMIT;
+        return { items: page.vms, nextCursor: hasMore ? String(nextOffset) : undefined, hasMore };
+      },
+    });
+    if (notModified) {
+      return { owned: [], all: [], counts, etag: firstEtag, notModified: true, complete: true };
     }
-
-    const owned = all.filter((vm) => this.isOwnedVm(vm));
-    return { owned, all, counts, etag: firstEtag };
+    const owned = collected.items.filter((vm) => this.isOwnedVm(vm));
+    return { owned, all: collected.items, counts, etag: firstEtag, complete: collected.complete };
   }
 
   private async probeVm(
@@ -1181,32 +1140,15 @@ class FreestyleInstance implements ComputeInstance {
   }
 
   async list(cx: ReadContext, query: InventoryQuery): Promise<InventoryPage> {
-    try {
-      const { owned, etag, notModified } = await this.listVms(cx.signal, query.if_none_match);
-      if (notModified) {
-        return {
-          resources: [],
-          coverage: [{ scope: "inventory", status: "checked", complete: true }],
-          ...(etag ? { etag } : {}),
-          not_modified: true,
-        };
-      }
-      const wanted = query.names.length > 0 ? new Set(query.names) : undefined;
-      const filtered = wanted
-        ? owned.filter((vm) => wanted.has(vmForgeName(vm)) || wanted.has(vm.id) || wanted.has(vmResourceId(vm)))
-        : owned;
-      return {
-        resources: filtered.map((vm) => vmToResource(vm, this.defaultMemMiB)),
-        coverage: [{ scope: "inventory", status: "checked", complete: true }],
-        ...(etag ? { etag } : {}),
-      };
-    } catch (err) {
-      if (err instanceof Refusal && err.reason === Reason.SW_PROVIDER_CREDENTIALS_EXPIRED) throw err;
-      return {
-        resources: [],
-        coverage: [{ scope: "inventory", status: "unavailable", complete: false, detail: err instanceof Error ? err.message : String(err) }],
-      };
-    }
+    return serveInventoryPage({
+      query,
+      fetch: async () => {
+        const { owned, etag, notModified, complete } = await this.listVms(cx.signal, query.if_none_match);
+        return { items: owned, etag, notModified, complete };
+      },
+      matchesName: (vm, wanted) => wanted.has(vmForgeName(vm)) || wanted.has(vm.id) || wanted.has(vmResourceId(vm)),
+      toResource: (vm) => vmToResource(vm, this.defaultMemMiB),
+    });
   }
 
   // ---- allocate / delete --------------------------------------------------
@@ -1676,7 +1618,8 @@ class FreestyleInstance implements ComputeInstance {
   }
 
   async run(cx: EffectContext, request: RunRequest, output: RunOutputWriter): Promise<RanResult> {
-    const env = validatePosixEnv(request.env, request.machine);
+    const envEntries = validatePosixEnv(request.env, request.machine);
+    const env = envEntries.length > 0 ? Object.fromEntries(envEntries) : undefined;
     let cmd = buildGuestRunCommand({ ...request, env: undefined });
 
     const resolveTarget = async (allowCache: boolean): Promise<{ id: string; fromCache: boolean } | RanResult> => {
@@ -2586,43 +2529,43 @@ class FreestyleInstance implements ComputeInstance {
   }
 
   private async listTlsRulesForVm(vmId: string, signal?: AbortSignal, action: Action = "preview"): Promise<FreestyleTlsRule[]> {
-    const rules: FreestyleTlsRule[] = [];
-    let offset = 0;
-    for (let pageIdx = 0; pageIdx < MAX_PAGES; pageIdx++) {
-      const res = await this.net.http(DEST_API, {
-        method: "GET",
-        path: `/v5/tls?vmId=${encodeURIComponent(vmId)}&limit=${PAGE_LIMIT}&offset=${offset}`,
-        signal,
-      });
-      if (res.status === 401 || res.status === 403) {
-        throw mapUpstreamHttpError(res, { provider: "freestyle", action, resource: vmId, isWrite: false });
-      }
-      if (res.status === 404) return [];
-      if (res.status !== 200) {
-        throw mapUpstreamHttpError(res, { provider: "freestyle", action, resource: vmId, isWrite: false });
-      }
-      const payload = parseUpstreamJson<Partial<ListTlsRulesResponse>>(res, {
-        provider: "freestyle",
-        action,
-        resource: vmId,
-        isWrite: false,
-      });
-      if (!payload || !Array.isArray(payload.rules)) {
-        throw invalidUpstreamEnvelope(res, "ListTlsRulesResponse { rules: [...], totalCount }", {
+    const collected = await collectCursorPages<FreestyleTlsRule>({
+      maxPages: MAX_PAGES,
+      fetchPage: async (cursor) => {
+        const offset = cursor ? Number(cursor) : 0;
+        const res = await this.net.http(DEST_API, {
+          method: "GET",
+          path: `/v5/tls?vmId=${encodeURIComponent(vmId)}&limit=${PAGE_LIMIT}&offset=${offset}`,
+          signal,
+        });
+        if (res.status === 401 || res.status === 403) {
+          throw mapUpstreamHttpError(res, { provider: "freestyle", action, resource: vmId, isWrite: false });
+        }
+        if (res.status === 404) return { items: [], hasMore: false };
+        if (res.status !== 200) {
+          throw mapUpstreamHttpError(res, { provider: "freestyle", action, resource: vmId, isWrite: false });
+        }
+        const payload = parseUpstreamJson<Partial<ListTlsRulesResponse>>(res, {
           provider: "freestyle",
           action,
           resource: vmId,
           isWrite: false,
         });
-      }
-      rules.push(...payload.rules);
-      offset += payload.rules.length;
-      const total = typeof payload.totalCount === "number" ? payload.totalCount : rules.length;
-      if (payload.rules.length === 0 || rules.length >= total || payload.rules.length < PAGE_LIMIT) {
-        break;
-      }
-    }
-    return rules;
+        if (!payload || !Array.isArray(payload.rules)) {
+          throw invalidUpstreamEnvelope(res, "ListTlsRulesResponse { rules: [...], totalCount }", {
+            provider: "freestyle",
+            action,
+            resource: vmId,
+            isWrite: false,
+          });
+        }
+        const nextOffset = offset + payload.rules.length;
+        const total = typeof payload.totalCount === "number" ? payload.totalCount : nextOffset;
+        const hasMore = payload.rules.length > 0 && nextOffset < total && payload.rules.length >= PAGE_LIMIT;
+        return { items: payload.rules, nextCursor: hasMore ? String(nextOffset) : undefined, hasMore };
+      },
+    });
+    return collected.items;
   }
 
   async preview(cx: ReadContext, machine: string, port: number): Promise<PreviewAccess> {
@@ -2667,20 +2610,16 @@ class FreestyleInstance implements ComputeInstance {
   }
 
   async checkReady(step: string): Promise<ReadinessReading> {
-    if (step !== "api") {
-      throw new Refusal(Reason.SW_PROVIDER_ACTION_UNSUPPORTED, `freestyle has no readiness step ${step}`);
-    }
-    try {
-      const { counts } = await this.listVms();
-      const active = counts.runningCount + counts.startingCount;
-      return { holds: true, detail: `Freestyle API reachable (${active} active / ${counts.totalCount} total VMs)` };
-    } catch (err) {
-      return {
-        holds: false,
-        detail: err instanceof Error ? err.message : String(err),
-        fix: "Set FREESTYLE_API_KEY in ~/.config/somewhere/secrets.env and verify https://api.freestyle.sh reachability.",
-      };
-    }
+    return checkApiReadiness(
+      "freestyle",
+      step,
+      async () => {
+        const { counts } = await this.listVms();
+        const active = counts.runningCount + counts.startingCount;
+        return `Freestyle API reachable (${active} active / ${counts.totalCount} total VMs)`;
+      },
+      "Set FREESTYLE_API_KEY in ~/.config/somewhere/secrets.env and verify https://api.freestyle.sh reachability.",
+    );
   }
 }
 

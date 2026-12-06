@@ -24,7 +24,9 @@ import {
   Refusal,
   requireExitStatus,
   resolveGuestWorkdir,
+  serveInventoryPage,
   unscopeCaptureOrRefuse,
+  validatePosixEnv,
   type AllocateContext,
   type AllocateRequest,
   type AllocationReceipt,
@@ -180,29 +182,12 @@ class LimaInstance implements ComputeInstance {
   // ---- Inventory -----------------------------------------------------------
 
   async list(cx: ReadContext, query: InventoryQuery): Promise<InventoryPage> {
-    try {
-      const all = await this.fetchResources(cx.signal);
-      const wanted = query.names.length > 0 ? new Set(query.names) : undefined;
-      const resources = wanted
-        ? all.filter((r) => wanted.has(r.name) || wanted.has(r.id))
-        : all;
-      return {
-        resources,
-        coverage: [{ scope: "inventory", status: "checked", complete: true }],
-      };
-    } catch (err) {
-      return {
-        resources: [],
-        coverage: [
-          {
-            scope: "inventory",
-            status: "unavailable",
-            complete: false,
-            detail: err instanceof Error ? err.message : String(err),
-          },
-        ],
-      };
-    }
+    return serveInventoryPage({
+      query,
+      fetch: async () => ({ items: await this.fetchResources(cx.signal) }),
+      matchesName: (r, wanted) => wanted.has(r.name) || wanted.has(r.id),
+      toResource: (r) => r,
+    });
   }
 
   // ---- Allocate / delete ---------------------------------------------------
@@ -319,6 +304,7 @@ class LimaInstance implements ComputeInstance {
       action: "exec",
       resource: request.machine,
     });
+    const env = Object.fromEntries(validatePosixEnv(request.env, request.machine));
     const res = await this.bridgeRequest<
       | { kind: "not_running"; state: MachineState }
       | { kind: "timed_out" }
@@ -338,7 +324,7 @@ class LimaInstance implements ComputeInstance {
           key: cx.key,
           argv: request.argv,
           cwd,
-          env: request.env ?? {},
+          env,
           ...(request.stdin && request.stdin.byteLength > 0
             ? { stdin_b64: Buffer.from(request.stdin).toString("base64") }
             : {}),

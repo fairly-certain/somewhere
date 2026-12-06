@@ -13,7 +13,7 @@ import {
   admitVerb,
   buildForgeMetadata,
   buildGuestRunCommand,
-  buildStagedStdinRunCommand,
+  checkApiReadiness,
   DEFAULT_EXEC_SEMAPHORE_WAIT_MS,
   DEFAULT_GUEST_EXEC_PROBE_TIMEOUT_SECONDS,
   DEFAULT_GUEST_EXEC_READY_POLL_MS,
@@ -46,11 +46,13 @@ import {
   Reason,
   Refusal,
   requireExitStatus,
+  serveInventoryPage,
   sleepAbortable,
-  stageStdinVerified,
   State,
+  validateCloudBaseUrl,
   verbStartsFrom,
   waitForExecReady,
+  wrapCommandWithStdin,
   type AccountIdentity,
   type Action,
   type AllocateContext,
@@ -681,25 +683,15 @@ class DaytonaInstance implements ComputeInstance {
   }
 
   async list(cx: ReadContext, query: InventoryQuery): Promise<InventoryPage> {
-    try {
-      const { sandboxes, etag, notModified } = await this.listSandboxes(cx.signal, query.if_none_match);
-      if (notModified) {
-        return { resources: [], coverage: [{ scope: "inventory", status: "checked", complete: true }], ...(etag ? { etag } : {}), not_modified: true };
-      }
-      const wanted = query.names.length > 0 ? new Set(query.names) : undefined;
-      const filtered = wanted ? sandboxes.filter((sb) => wanted.has(sandboxForgeName(sb))) : sandboxes;
-      return {
-        resources: filtered.map((sb) => sandboxToResource(sb, this.defaultMemMiB)),
-        coverage: [{ scope: "inventory", status: "checked", complete: true }],
-        ...(etag ? { etag } : {}),
-      };
-    } catch (err) {
-      if (err instanceof Refusal && err.reason === Reason.SW_PROVIDER_CREDENTIALS_EXPIRED) throw err;
-      return {
-        resources: [],
-        coverage: [{ scope: "inventory", status: "unavailable", complete: false, detail: err instanceof Error ? err.message : String(err) }],
-      };
-    }
+    return serveInventoryPage({
+      query,
+      fetch: async () => {
+        const { sandboxes, etag, notModified } = await this.listSandboxes(cx.signal, query.if_none_match);
+        return { items: sandboxes, etag, notModified };
+      },
+      matchesName: (sb, wanted) => wanted.has(sandboxForgeName(sb)),
+      toResource: (sb) => sandboxToResource(sb, this.defaultMemMiB),
+    });
   }
 
   async allocate(cx: AllocateContext, request: AllocateRequest): Promise<AllocationReceipt> {
@@ -1158,32 +1150,21 @@ class DaytonaInstance implements ComputeInstance {
 
     let cmd = buildGuestRunCommand(request);
 
-    if (request.stdin && request.stdin.byteLength > 0) {
-      if (request.stdin.byteLength <= INLINE_STDIN_MAX_BYTES) {
-        const b64 = Buffer.from(request.stdin).toString("base64");
-        cmd = `printf '%s' '${b64}' | base64 -d | { ${cmd}; }`;
-      } else {
-        const staged = await stageStdinVerified({
-          exec: this.guestExec(dest, sandboxId, request.machine),
-          stdin: request.stdin,
-          instanceId: this.instanceId,
-          key: cx.key,
-          resource: request.machine,
-          label: STDIN_STAGE_LABEL,
-          signal: cx.signal,
-          chunkBytes: STAGE_STDIN_CHUNK_BYTES,
-          concurrency: Math.min(DEFAULT_STAGE_STDIN_CONCURRENCY, this.execGuard.maxParallelPerSandbox),
-        });
-        if (staged.kind === "not_running") return Ran.notRunning(staged.state);
-        cmd = buildStagedStdinRunCommand({
-          remotePath: staged.remotePath,
-          sha256: staged.digest,
-          command: cmd,
-          label: STDIN_STAGE_LABEL,
-          mismatchText: "stdin checksum mismatch",
-        });
-      }
-    }
+    const wrapped = await wrapCommandWithStdin({
+      command: cmd,
+      stdin: request.stdin,
+      inlineMaxBytes: INLINE_STDIN_MAX_BYTES,
+      exec: this.guestExec(dest, sandboxId, request.machine),
+      instanceId: this.instanceId,
+      key: cx.key,
+      resource: request.machine,
+      label: STDIN_STAGE_LABEL,
+      signal: cx.signal,
+      chunkBytes: STAGE_STDIN_CHUNK_BYTES,
+      concurrency: Math.min(DEFAULT_STAGE_STDIN_CONCURRENCY, this.execGuard.maxParallelPerSandbox),
+    });
+    if (wrapped.kind === "not_running") return Ran.notRunning(wrapped.state);
+    cmd = wrapped.command;
 
     const timeoutSec = Math.max(1, Math.ceil(request.timeoutMs / 1000));
     let ran: ToolboxExecResult;
@@ -1592,19 +1573,15 @@ class DaytonaInstance implements ComputeInstance {
   }
 
   async checkReady(step: string): Promise<ReadinessReading> {
-    if (step !== "api") {
-      throw new Refusal(Reason.SW_PROVIDER_ACTION_UNSUPPORTED, `daytona has no readiness step ${step}`);
-    }
-    try {
-      const { allCount } = await this.listSandboxes();
-      return { holds: true, detail: `Daytona API reachable (${allCount} sandboxes visible)` };
-    } catch (err) {
-      return {
-        holds: false,
-        detail: err instanceof Error ? err.message : String(err),
-        fix: "Set DAYTONA_API_KEY in ~/.config/somewhere/secrets.env and verify Daytona API reachability.",
-      };
-    }
+    return checkApiReadiness(
+      "daytona",
+      step,
+      async () => {
+        const { allCount } = await this.listSandboxes();
+        return `Daytona API reachable (${allCount} sandboxes visible)`;
+      },
+      "Set DAYTONA_API_KEY in ~/.config/somewhere/secrets.env and verify Daytona API reachability.",
+    );
   }
 }
 
@@ -1615,9 +1592,18 @@ export function createDaytonaProvider(
     toolboxUsBase?: string;
   } & DaytonaRuntimeOptions,
 ): ComputeProviderApp<DaytonaConfig, DaytonaInstance> {
-  const apiBase = (options?.apiBase ?? DEFAULT_DAYTONA_API_BASE).replace(/\/+$/, "");
-  const toolboxEuBase = (options?.toolboxEuBase ?? DEFAULT_DAYTONA_TOOLBOX_EU_BASE).replace(/\/+$/, "");
-  const toolboxUsBase = (options?.toolboxUsBase ?? DEFAULT_DAYTONA_TOOLBOX_US_BASE).replace(/\/+$/, "");
+  const apiBase = validateCloudBaseUrl(options?.apiBase ?? DEFAULT_DAYTONA_API_BASE, {
+    provider: "Daytona",
+    label: "apiBase",
+  });
+  const toolboxEuBase = validateCloudBaseUrl(options?.toolboxEuBase ?? DEFAULT_DAYTONA_TOOLBOX_EU_BASE, {
+    provider: "Daytona",
+    label: "toolboxEuBase",
+  });
+  const toolboxUsBase = validateCloudBaseUrl(options?.toolboxUsBase ?? DEFAULT_DAYTONA_TOOLBOX_US_BASE, {
+    provider: "Daytona",
+    label: "toolboxUsBase",
+  });
   const runtime: DaytonaRuntimeOptions = {
     pollIntervalMs: options?.pollIntervalMs,
     deleteWaitTimeoutMs: options?.deleteWaitTimeoutMs,

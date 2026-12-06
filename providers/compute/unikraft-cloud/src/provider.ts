@@ -6,12 +6,12 @@
  * (`unikraft-api`) authenticated with `Authorization: Bearer <UKC_TOKEN>`.
  */
 import { createHash } from "node:crypto";
-import { posix } from "node:path";
 import {
   admitRestoreInto,
   admitVerb,
   buildForgeMetadata,
   buildGuestRunCommand,
+  checkApiReadiness,
   cleanMetadata,
   constraintsRefuse,
   DEFAULT_EXEC_SEMAPHORE_WAIT_MS,
@@ -27,7 +27,6 @@ import {
   fetchWithEtag,
   FoundResult,
   invalidUpstreamEnvelope,
-  isLoopbackUrl,
   isOwnedMachine,
   mapUpstreamHttpError,
   NetError,
@@ -43,11 +42,15 @@ import {
   requireExitStatus,
   resolveGuestWorkdir,
   scopeCapture,
+  serveInventoryPage,
   shouldUseOperationsLedger,
   sleepAbortable,
   State,
   SW_META_INSTANCE,
   unscopeCaptureOrRefuse,
+  validateCloudBaseUrl,
+  validateNormalizedGuestDir,
+  validatePosixEnv,
   verbStartsFrom,
   type AccountIdentity,
   type Action,
@@ -105,7 +108,6 @@ const MAX_MEMORY_MIB = 16384;
 const GUEST_HOME = "/root";
 const MAX_WAIT_SLICE_S = 55;
 const STDIN_CHUNK_BYTES = 128 * 1024;
-const POSIX_ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
 /** Platform per-item error code for "no such resource" (from `@unikraft/cloud` response.js). */
 const UKC_ERR_NO_SUCH_RESOURCE = 8;
@@ -231,36 +233,11 @@ export const UNIKRAFT_TIERS: Array<{ size: string; vcpu: number; memory_mib: num
 ];
 
 export function validateUnikraftBaseUrl(raw: string): string {
-  const trimmed = raw.trim();
-  let parsed: URL;
-  try {
-    parsed = new URL(trimmed);
-  } catch {
-    throw new Refusal(Reason.SW_PROVIDER_CONFIGURATION, `invalid Unikraft Cloud base URL: ${trimmed}`);
-  }
-  const isHttps = parsed.protocol === "https:";
-  const isLoopbackHttp = parsed.protocol === "http:" && isLoopbackUrl(trimmed);
-  if (!isHttps && !isLoopbackHttp) {
-    throw new Refusal(
-      Reason.SW_PROVIDER_CONFIGURATION,
-      `Unikraft Cloud base URL must use https:// (http:// is allowed only for loopback): ${trimmed}`,
-    );
-  }
-  if (parsed.username || parsed.password) {
-    throw new Refusal(
-      Reason.SW_PROVIDER_CONFIGURATION,
-      "Unikraft Cloud base URL must not contain embedded credentials",
-    );
-  }
-  if (parsed.search || parsed.hash) {
-    throw new Refusal(
-      Reason.SW_PROVIDER_CONFIGURATION,
-      "Unikraft Cloud base URL must not contain a query string or fragment",
-    );
-  }
-  // Drop trailing slashes and any trailing `/v1` segment so `/v1/...` routes never become `/v1/v1/...`.
-  const noTrail = trimmed.replace(/\/+$/, "");
-  return noTrail.endsWith("/v1") ? noTrail.slice(0, -3) : noTrail;
+  return validateCloudBaseUrl(raw, {
+    provider: "Unikraft Cloud",
+    label: "base URL",
+    stripTrailingPath: "/v1",
+  });
 }
 
 export function extractUnikraftMetro(rawUrl: string | undefined): string | undefined {
@@ -328,46 +305,6 @@ export function unikraftInstanceName(raw: string): string {
 export function unikraftCheckpointNameFor(instanceId: string, key: string): string {
   const digest = createHash("sha256").update(`${instanceId}\0${key}`).digest("hex").slice(0, 24);
   return `sw-ukc-${digest}`;
-}
-
-function validateGuestEnv(
-  env: Record<string, string> | undefined,
-  resource: string,
-): Record<string, string> {
-  const out: Record<string, string> = {};
-  if (!env) return out;
-  for (const [key, value] of Object.entries(env)) {
-    if (!POSIX_ENV_KEY_RE.test(key) || typeof value !== "string" || value.includes("\0")) {
-      throw new Refusal(
-        Reason.SW_PROVIDER_ACTION_UNSUPPORTED,
-        `invalid environment variable name or value: ${JSON.stringify(key)}`,
-      )
-        .withAction("exec")
-        .withResource(resource);
-    }
-    out[key] = value;
-  }
-  return out;
-}
-
-function validateNormalizedAbsoluteDir(dir: string, resource: string): string {
-  if (!dir.startsWith("/") || dir.includes("\0") || posix.normalize(dir) !== dir) {
-    throw new Refusal(
-      Reason.SW_PROVIDER_ACTION_UNSUPPORTED,
-      `invalid normalized working directory: ${JSON.stringify(dir)}`,
-    )
-      .withAction("exec")
-      .withResource(resource);
-  }
-  if (dir !== GUEST_HOME && !dir.startsWith(`${GUEST_HOME}/`)) {
-    throw new Refusal(
-      Reason.SW_PROVIDER_ACTION_UNSUPPORTED,
-      `working directory ${dir} escapes ${GUEST_HOME}`,
-    )
-      .withAction("exec")
-      .withResource(resource);
-  }
-  return dir;
 }
 
 /** Extracts Forge metadata from `inst.annotations` and/or `inst.env` (`SW_FORGE_META`, `SW_META_*`). */
@@ -1032,49 +969,25 @@ class UnikraftCloudInstance implements ComputeInstance {
   }
 
   async list(cx: ReadContext, query: InventoryQuery): Promise<InventoryPage> {
-    try {
-      const { owned, etag, notModified } = await this.listInstances(cx.signal, query.if_none_match);
-      if (notModified) {
-        return {
-          resources: [],
-          coverage: [{ scope: "inventory", status: "checked", complete: true }],
-          ...(etag ? { etag } : {}),
-          not_modified: true,
-        };
-      }
-      // Deduplicate by logical resource ID in case an interrupted in-place restore temporarily left an older copy.
-      const deduped = new Map<string, UnikraftInstanceRecord>();
-      for (const inst of owned) {
-        const resId = instanceResourceId(inst);
-        const prev = deduped.get(resId);
-        if (!prev || instanceGeneration(inst) > instanceGeneration(prev)) {
-          deduped.set(resId, inst);
+    return serveInventoryPage({
+      query,
+      fetch: async () => {
+        const { owned, etag, notModified } = await this.listInstances(cx.signal, query.if_none_match);
+        if (notModified) return { items: [], etag, notModified: true };
+        // Deduplicate by logical resource ID in case an interrupted in-place restore temporarily left an older copy.
+        const deduped = new Map<string, UnikraftInstanceRecord>();
+        for (const inst of owned) {
+          const resId = instanceResourceId(inst);
+          const prev = deduped.get(resId);
+          if (!prev || instanceGeneration(inst) > instanceGeneration(prev)) {
+            deduped.set(resId, inst);
+          }
         }
-      }
-      const uniqueOwned = [...deduped.values()];
-      const wanted = query.names.length > 0 ? new Set(query.names) : undefined;
-      const filtered = wanted
-        ? uniqueOwned.filter((inst) => wanted.has(instanceForgeName(inst)) || wanted.has(inst.name))
-        : uniqueOwned;
-      return {
-        resources: filtered.map((inst) => this.toResource(inst)),
-        coverage: [{ scope: "inventory", status: "checked", complete: true }],
-        ...(etag ? { etag } : {}),
-      };
-    } catch (err) {
-      if (err instanceof Refusal && err.reason === Reason.SW_PROVIDER_CREDENTIALS_EXPIRED) throw err;
-      return {
-        resources: [],
-        coverage: [
-          {
-            scope: "inventory",
-            status: "unavailable",
-            complete: false,
-            detail: err instanceof Error ? err.message : String(err),
-          },
-        ],
-      };
-    }
+        return { items: [...deduped.values()], etag };
+      },
+      matchesName: (inst, wanted) => wanted.has(instanceForgeName(inst)) || wanted.has(inst.name),
+      toResource: (inst) => this.toResource(inst),
+    });
   }
 
   // ---- Allocate / delete ---------------------------------------------------
@@ -1784,8 +1697,8 @@ class UnikraftCloudInstance implements ComputeInstance {
       action: "exec",
       resource: request.machine,
     });
-    validateNormalizedAbsoluteDir(validatedDir, request.machine);
-    const validatedEnv = validateGuestEnv(request.env, request.machine);
+    validateNormalizedGuestDir(validatedDir, GUEST_HOME, { resource: request.machine });
+    const validatedEnv = Object.fromEntries(validatePosixEnv(request.env, request.machine));
 
     const cmd = buildGuestRunCommand(
       { ...request, env: {} },
@@ -2665,25 +2578,15 @@ class UnikraftCloudInstance implements ComputeInstance {
   }
 
   async checkReady(step: string): Promise<ReadinessReading> {
-    if (step !== "api") {
-      throw new Refusal(
-        Reason.SW_PROVIDER_ACTION_UNSUPPORTED,
-        `unikraft-cloud has no readiness step ${step}`,
-      );
-    }
-    try {
-      const { all } = await this.listInstances();
-      return {
-        holds: true,
-        detail: `Unikraft Cloud API reachable on metro ${this.metro} (${all.length} instance(s))`,
-      };
-    } catch (err) {
-      return {
-        holds: false,
-        detail: err instanceof Error ? err.message : String(err),
-        fix: `Set UKC_TOKEN in ~/.config/somewhere/secrets.env and verify ${this.apiBase} reachability.`,
-      };
-    }
+    return checkApiReadiness(
+      "unikraft-cloud",
+      step,
+      async () => {
+        const { all } = await this.listInstances();
+        return `Unikraft Cloud API reachable on metro ${this.metro} (${all.length} instance(s))`;
+      },
+      `Set UKC_TOKEN in ~/.config/somewhere/secrets.env and verify ${this.apiBase} reachability.`,
+    );
   }
 }
 

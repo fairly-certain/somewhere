@@ -132,6 +132,10 @@ export {
 
 export {
   buildGuestRunCommand,
+  checkApiReadiness,
+  collectCursorPages,
+  decodeKeyValueLabels,
+  encodeKeyValueLabels,
   fetchOperationState,
   formatBenchmarkNote,
   isAllowedUnderHome,
@@ -140,12 +144,19 @@ export {
   readBenchmarkNote,
   resolveGuestWorkdir,
   scopeCapture,
+  serveInventoryPage,
   shellQuote,
   shouldUseOperationsLedger,
   sleepAbortable,
   unscopeCapture,
   unscopeCaptureOrRefuse,
+  validateCloudBaseUrl,
+  validateNormalizedGuestDir,
+  validatePosixEnv,
   type BenchmarkSummaryRecord,
+  type CollectCursorPagesOptions,
+  type CollectedCursorPages,
+  type CursorPage,
   type FetchOperationHttpOptions,
   type FetchOperationInventoryOptions,
   type FetchOperationStateOptions,
@@ -155,7 +166,17 @@ export {
   type PollOperationOptions,
   type PollStepResult,
   type ReadBenchmarkNoteOptions,
+  type ServeInventoryPageOptions,
+  type ServeInventoryResult,
+  type ValidateCloudBaseUrlOptions,
 } from "./helpers.ts";
+
+export {
+  ensurePrivateSocketDir,
+  MAX_UNIX_SOCKET_PATH_BYTES,
+  resolveBridgeStatePath,
+  writeAtomicStateFile,
+} from "./bridge.ts";
 
 export {
   generateSelfSignedCert,
@@ -211,6 +232,7 @@ export {
   SW_PROVIDER_RATE_LIMITED,
   verifyStagedFile,
   waitForExecReady,
+  wrapCommandWithStdin,
   type EventualConsistencyCacheOptions,
   type ExecConcurrencyGuardOptions,
   type ExecPermitOptions,
@@ -229,6 +251,8 @@ export {
   type StageStdinVerifiedOptions,
   type VerifyStagedFileOptions,
   type WaitForExecReadyOptions,
+  type WrapCommandWithStdinOptions,
+  type WrapCommandWithStdinResult,
 } from "./exec-hardening.ts";
 
 export {

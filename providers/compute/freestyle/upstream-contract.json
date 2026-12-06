@@ -1,0 +1,28 @@
+{
+  "provider": "freestyle",
+  "spec_source": "https://api.freestyle.sh/openapi.json",
+  "auth": "bearer",
+  "statuses": [
+    "starting",
+    "running",
+    "pausing",
+    "paused",
+    "stopped"
+  ],
+  "routes": [
+    "GET /v5/vms",
+    "POST /v5/vms",
+    "GET /v5/vms/{id}",
+    "PATCH /v5/vms/{id}",
+    "DELETE /v5/vms/{id}",
+    "POST /v5/vms/{id}/resize",
+    "POST /v5/vms/{id}/start",
+    "POST /v5/vms/{id}/pause",
+    "POST /v5/vms/{id}/exec-await",
+    "POST /v5/vms/{id}/snapshot",
+    "GET /v5/snapshots",
+    "GET /v5/snapshots/{id}",
+    "DELETE /v5/snapshots/{id}",
+    "GET /v5/tls"
+  ]
+}

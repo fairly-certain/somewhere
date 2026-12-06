@@ -1344,3 +1344,67 @@ export class EventualConsistencyCache<T, C = void> {
     return this.resolveByName(name, context);
   }
 }
+
+export interface WrapCommandWithStdinOptions {
+  readonly command: string;
+  readonly stdin?: Uint8Array;
+  /** Maximum bytes carried inline as base64 before staging via {@link stageStdinVerified} (default 32 KiB). */
+  readonly inlineMaxBytes?: number;
+  readonly exec: GuestExec;
+  readonly instanceId: string;
+  readonly key: string;
+  readonly resource: string;
+  readonly label: string;
+  readonly signal?: AbortSignal;
+  readonly chunkBytes?: number;
+  readonly concurrency?: number;
+  readonly tmpDir?: string;
+  readonly mismatchText?: string;
+}
+
+export type WrapCommandWithStdinResult =
+  | { readonly kind: "command"; readonly command: string }
+  | { readonly kind: "not_running"; readonly state: MachineState };
+
+/**
+ * Wraps a guest shell command with binary-safe stdin: inlines small payloads (`<= inlineMaxBytes`)
+ * via base64 pipe, and stages larger payloads with SHA-256 verification via
+ * {@link stageStdinVerified} + {@link buildStagedStdinRunCommand}.
+ */
+export async function wrapCommandWithStdin(
+  opts: WrapCommandWithStdinOptions,
+): Promise<WrapCommandWithStdinResult> {
+  if (!opts.stdin || opts.stdin.byteLength === 0) {
+    return { kind: "command", command: opts.command };
+  }
+  const inlineMax = opts.inlineMaxBytes ?? 32 * 1024;
+  if (opts.stdin.byteLength <= inlineMax) {
+    const b64 = Buffer.from(opts.stdin).toString("base64");
+    return { kind: "command", command: `printf '%s' '${b64}' | base64 -d | { ${opts.command}; }` };
+  }
+  const staged = await stageStdinVerified({
+    exec: opts.exec,
+    stdin: opts.stdin,
+    instanceId: opts.instanceId,
+    key: opts.key,
+    resource: opts.resource,
+    label: opts.label,
+    signal: opts.signal,
+    chunkBytes: opts.chunkBytes,
+    concurrency: opts.concurrency,
+    tmpDir: opts.tmpDir,
+  });
+  if (staged.kind === "not_running") {
+    return { kind: "not_running", state: staged.state };
+  }
+  return {
+    kind: "command",
+    command: buildStagedStdinRunCommand({
+      remotePath: staged.remotePath,
+      sha256: staged.digest,
+      command: opts.command,
+      label: opts.label,
+      mismatchText: opts.mismatchText ?? "stdin checksum mismatch",
+    }),
+  };
+}

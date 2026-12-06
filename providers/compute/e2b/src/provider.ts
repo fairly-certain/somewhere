@@ -10,7 +10,7 @@ import {
   admitVerb,
   buildForgeMetadata,
   buildGuestRunCommand,
-  buildStagedStdinRunCommand,
+  checkApiReadiness,
   constraintsRefuse,
   DEFAULT_EXEC_SEMAPHORE_WAIT_MS,
   DEFAULT_GUEST_EXEC_PROBE_TIMEOUT_SECONDS,
@@ -46,12 +46,14 @@ import {
   Refusal,
   requireExitStatus,
   scopeCapture,
+  serveInventoryPage,
   sleepAbortable,
-  stageStdinVerified,
   State,
   unscopeCaptureOrRefuse,
+  validateCloudBaseUrl,
   verbStartsFrom,
   waitForExecReady,
+  wrapCommandWithStdin,
   type AccountIdentity,
   type Action,
   type AllocateContext,
@@ -120,8 +122,14 @@ export function resolveE2bEndpoints(
   options?: { apiBase?: string; envdBase?: string },
   env: Record<string, string | undefined> = process.env,
 ): { apiBase: string; envdBase: string; defaultDomain: string } {
-  const apiBase = (options?.apiBase?.trim() || env.SW_E2B_API_BASE?.trim() || DEFAULT_E2B_API_BASE).replace(/\/+$/, "");
-  const envdBase = (options?.envdBase?.trim() || env.SW_E2B_ENVD_BASE?.trim() || DEFAULT_E2B_ENVD_BASE).replace(/\/+$/, "");
+  const apiBase = validateCloudBaseUrl(
+    options?.apiBase?.trim() || env.SW_E2B_API_BASE?.trim() || DEFAULT_E2B_API_BASE,
+    { provider: "e2b", label: "apiBase" },
+  );
+  const envdBase = validateCloudBaseUrl(
+    options?.envdBase?.trim() || env.SW_E2B_ENVD_BASE?.trim() || DEFAULT_E2B_ENVD_BASE,
+    { provider: "e2b", label: "envdBase" },
+  );
   const defaultDomain =
     envdBase === DEFAULT_E2B_ENVD_BASE ? "e2b.app" : (normalizeE2bDomain(envdBase) ?? "e2b.app");
   return { apiBase, envdBase, defaultDomain };
@@ -359,17 +367,12 @@ class E2bInstance implements ComputeInstance {
     this.effectiveDomain = configuredDomain ?? manifestDomain;
     let prefix = "";
     if (config.api_base?.trim()) {
-      let manifestUrl: URL;
-      let cfgUrl: URL;
-      try {
-        manifestUrl = new URL(apiBase);
-        cfgUrl = new URL(config.api_base.trim());
-      } catch {
-        throw new Refusal(
-          Reason.SW_PROVIDER_CONFIGURATION,
-          `invalid e2b api_base URL '${config.api_base.trim()}'`,
-        );
-      }
+      const validatedCfgBase = validateCloudBaseUrl(config.api_base, {
+        provider: "e2b",
+        label: "api_base",
+      });
+      const manifestUrl = new URL(apiBase);
+      const cfgUrl = new URL(validatedCfgBase);
       const manifestPath = manifestUrl.pathname.replace(/\/+$/, "");
       const cfgPath = cfgUrl.pathname.replace(/\/+$/, "");
       if (cfgUrl.origin !== manifestUrl.origin || (manifestPath !== "" && cfgPath !== manifestPath && !cfgPath.startsWith(`${manifestPath}/`))) {
@@ -590,25 +593,15 @@ class E2bInstance implements ComputeInstance {
   }
 
   async list(cx: ReadContext, query: InventoryQuery): Promise<InventoryPage> {
-    try {
-      const { owned, etag, notModified } = await this.listSandboxes(cx.signal, query.if_none_match);
-      if (notModified) {
-        return { resources: [], coverage: [{ scope: "inventory", status: "checked", complete: true }], ...(etag ? { etag } : {}), not_modified: true };
-      }
-      const wanted = query.names.length > 0 ? new Set(query.names) : undefined;
-      const filtered = wanted ? owned.filter((sb) => wanted.has(sandboxForgeName(sb))) : owned;
-      return {
-        resources: filtered.map((sb) => this.toResource(sb)),
-        coverage: [{ scope: "inventory", status: "checked", complete: true }],
-        ...(etag ? { etag } : {}),
-      };
-    } catch (err) {
-      if (err instanceof Refusal && err.reason === Reason.SW_PROVIDER_CREDENTIALS_EXPIRED) throw err;
-      return {
-        resources: [],
-        coverage: [{ scope: "inventory", status: "unavailable", complete: false, detail: err instanceof Error ? err.message : String(err) }],
-      };
-    }
+    return serveInventoryPage({
+      query,
+      fetch: async () => {
+        const { owned, etag, notModified } = await this.listSandboxes(cx.signal, query.if_none_match);
+        return { items: owned, etag, notModified };
+      },
+      matchesName: (sb, wanted) => wanted.has(sandboxForgeName(sb)),
+      toResource: (sb) => this.toResource(sb),
+    });
   }
 
   async allocate(cx: AllocateContext, request: AllocateRequest): Promise<AllocationReceipt> {
@@ -1097,32 +1090,21 @@ class E2bInstance implements ComputeInstance {
 
     let cmd = buildGuestRunCommand(request);
 
-    if (request.stdin && request.stdin.byteLength > 0) {
-      if (request.stdin.byteLength <= INLINE_STDIN_MAX_BYTES) {
-        const b64 = Buffer.from(request.stdin).toString("base64");
-        cmd = `printf '%s' '${b64}' | base64 -d | { ${cmd}; }`;
-      } else {
-        const staged = await stageStdinVerified({
-          exec: this.guestExec(sandboxID, request.machine, async () => token),
-          stdin: request.stdin,
-          instanceId: this.instanceId,
-          key: cx.key,
-          resource: request.machine,
-          label: "forge-e2b",
-          signal: cx.signal,
-          chunkBytes: STAGE_STDIN_CHUNK_BYTES,
-          concurrency: Math.min(DEFAULT_STAGE_STDIN_CONCURRENCY, this.execGuard.maxParallelPerSandbox),
-        });
-        if (staged.kind === "not_running") return Ran.notRunning(staged.state);
-        cmd = buildStagedStdinRunCommand({
-          remotePath: staged.remotePath,
-          sha256: staged.digest,
-          command: cmd,
-          label: "forge-e2b",
-          mismatchText: "stdin checksum mismatch",
-        });
-      }
-    }
+    const wrapped = await wrapCommandWithStdin({
+      command: cmd,
+      stdin: request.stdin,
+      inlineMaxBytes: INLINE_STDIN_MAX_BYTES,
+      exec: this.guestExec(sandboxID, request.machine, async () => token),
+      instanceId: this.instanceId,
+      key: cx.key,
+      resource: request.machine,
+      label: "forge-e2b",
+      signal: cx.signal,
+      chunkBytes: STAGE_STDIN_CHUNK_BYTES,
+      concurrency: Math.min(DEFAULT_STAGE_STDIN_CONCURRENCY, this.execGuard.maxParallelPerSandbox),
+    });
+    if (wrapped.kind === "not_running") return Ran.notRunning(wrapped.state);
+    cmd = wrapped.command;
 
     let ran: { exitCode: number; stdout: Buffer; stderr: Buffer };
     try {
@@ -1515,9 +1497,6 @@ class E2bInstance implements ComputeInstance {
   }
 
   async checkReady(step: string): Promise<ReadinessReading> {
-    if (step !== "api") {
-      throw new Refusal(Reason.SW_PROVIDER_ACTION_UNSUPPORTED, `e2b has no readiness step ${step}`);
-    }
     const apiHost = (() => {
       try {
         return new URL(this.effectiveApiBase).host;
@@ -1525,20 +1504,19 @@ class E2bInstance implements ComputeInstance {
         return this.effectiveApiBase;
       }
     })();
-    try {
-      const { total } = await this.listSandboxes();
-      return { holds: true, detail: `E2B API (${apiHost}) reachable (${total} sandboxes visible)` };
-    } catch (err) {
-      const customHint =
-        this.config.api_base?.trim() && this.effectiveApiBase !== this.apiBase
-          ? ` Also ensure SW_E2B_API_BASE=${this.effectiveApiBase} is set for sw-broker.`
-          : "";
-      return {
-        holds: false,
-        detail: err instanceof Error ? err.message : String(err),
-        fix: `Set E2B_API_KEY in ~/.config/somewhere/secrets.env and verify ${apiHost} reachability.${customHint}`,
-      };
-    }
+    const customHint =
+      this.config.api_base?.trim() && this.effectiveApiBase !== this.apiBase
+        ? ` Also ensure SW_E2B_API_BASE=${this.effectiveApiBase} is set for sw-broker.`
+        : "";
+    return checkApiReadiness(
+      "e2b",
+      step,
+      async () => {
+        const { total } = await this.listSandboxes();
+        return `E2B API (${apiHost}) reachable (${total} sandboxes visible)`;
+      },
+      `Set E2B_API_KEY in ~/.config/somewhere/secrets.env and verify ${apiHost} reachability.${customHint}`,
+    );
   }
 }
 

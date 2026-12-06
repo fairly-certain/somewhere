@@ -43,8 +43,10 @@ import {
   Refusal,
   requireExitStatus,
   scopeCapture,
+  serveInventoryPage,
   State,
   unscopeCaptureOrRefuse,
+  validateCloudBaseUrl,
   verbStartsFrom,
   waitForExecReady,
   type AccountIdentity,
@@ -414,30 +416,15 @@ class ModalInstance implements ComputeInstance {
   }
 
   async list(cx: ReadContext, query: InventoryQuery): Promise<InventoryPage> {
-    try {
-      const { sandboxes, etag, notModified } = await this.listSandboxes(cx.signal, query.if_none_match);
-      if (notModified) {
-        return {
-          resources: [],
-          coverage: [{ scope: "inventory", status: "checked", complete: true }],
-          ...(etag ? { etag } : {}),
-          not_modified: true,
-        };
-      }
-      const wanted = query.names.length > 0 ? new Set(query.names) : undefined;
-      const filtered = wanted ? sandboxes.filter((sb) => wanted.has(sb.name)) : sandboxes;
-      return {
-        resources: filtered.map((sb) => sandboxToResource(sb, this.defaultMemMiB, this.config.expose_ports)),
-        coverage: [{ scope: "inventory", status: "checked", complete: true }],
-        ...(etag ? { etag } : {}),
-      };
-    } catch (err) {
-      if (err instanceof Refusal && err.reason === Reason.SW_PROVIDER_CREDENTIALS_EXPIRED) throw err;
-      return {
-        resources: [],
-        coverage: [{ scope: "inventory", status: "unavailable", complete: false, detail: err instanceof Error ? err.message : String(err) }],
-      };
-    }
+    return serveInventoryPage({
+      query,
+      fetch: async () => {
+        const { sandboxes, etag, notModified } = await this.listSandboxes(cx.signal, query.if_none_match);
+        return { items: sandboxes, etag, notModified };
+      },
+      matchesName: (sb, wanted) => wanted.has(sb.name),
+      toResource: (sb) => sandboxToResource(sb, this.defaultMemMiB, this.config.expose_ports),
+    });
   }
 
   async allocate(cx: AllocateContext, request: AllocateRequest): Promise<AllocationReceipt> {
@@ -1221,7 +1208,10 @@ class ModalInstance implements ComputeInstance {
 }
 
 export function createModalProvider(options?: ModalProviderOptions): ComputeProviderApp<ModalConfig, ModalInstance> {
-  const base = (options?.base ?? DEFAULT_MODAL_BRIDGE_BASE).replace(/\/+$/, "");
+  const base = validateCloudBaseUrl(options?.base ?? DEFAULT_MODAL_BRIDGE_BASE, {
+    provider: "Modal",
+    label: "bridge base URL",
+  });
   const { base: _base, ...runtimeOptions } = options ?? {};
   return defineComputeProvider<ModalConfig, ModalInstance>({
     kind: "modal",

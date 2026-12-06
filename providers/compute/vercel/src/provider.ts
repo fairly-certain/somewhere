@@ -10,7 +10,7 @@ import {
   admitVerb,
   buildForgeMetadata,
   buildGuestRunCommand,
-  buildStagedStdinRunCommand,
+  checkApiReadiness,
   defaultLookupByAttempt,
   defineComputeProvider,
   fetchOperationState,
@@ -36,11 +36,13 @@ import {
   Refusal,
   requireExitStatus,
   scopeCapture,
+  serveInventoryPage,
   sleepAbortable,
-  stageStdinVerified,
   State,
   unscopeCaptureOrRefuse,
+  validateCloudBaseUrl,
   verbStartsFrom,
+  wrapCommandWithStdin,
   type AccountIdentity,
   type AllocateContext,
   type AllocateRequest,
@@ -459,30 +461,15 @@ class VercelInstance implements ComputeInstance {
   }
 
   async list(cx: ReadContext, query: InventoryQuery): Promise<InventoryPage> {
-    try {
-      const { owned, etag, notModified } = await this.listSandboxes(cx.signal, query.if_none_match);
-      if (notModified) {
-        return {
-          resources: [],
-          coverage: [{ scope: "inventory", status: "checked", complete: true }],
-          ...(etag ? { etag } : {}),
-          not_modified: true,
-        };
-      }
-      const wanted = query.names.length > 0 ? new Set(query.names) : undefined;
-      const filtered = wanted ? owned.filter((sb) => wanted.has(sb.name)) : owned;
-      return {
-        resources: filtered.map((sb) => sandboxToResource(sb, this.defaultMemMiB)),
-        coverage: [{ scope: "inventory", status: "checked", complete: true }],
-        ...(etag ? { etag } : {}),
-      };
-    } catch (err) {
-      if (err instanceof Refusal && err.reason === Reason.SW_PROVIDER_CREDENTIALS_EXPIRED) throw err;
-      return {
-        resources: [],
-        coverage: [{ scope: "inventory", status: "unavailable", complete: false, detail: err instanceof Error ? err.message : String(err) }],
-      };
-    }
+    return serveInventoryPage({
+      query,
+      fetch: async () => {
+        const { owned, etag, notModified } = await this.listSandboxes(cx.signal, query.if_none_match);
+        return { items: owned, etag, notModified };
+      },
+      matchesName: (sb, wanted) => wanted.has(sb.name),
+      toResource: (sb) => sandboxToResource(sb, this.defaultMemMiB),
+    });
   }
 
   async allocate(cx: AllocateContext, request: AllocateRequest): Promise<AllocationReceipt> {
@@ -887,33 +874,21 @@ class VercelInstance implements ComputeInstance {
 
     let cmd = buildGuestRunCommand(request);
 
-    if (request.stdin && request.stdin.byteLength > 0) {
-      if (request.stdin.byteLength <= INLINE_STDIN_MAX_BYTES) {
-        const b64 = Buffer.from(request.stdin).toString("base64");
-        cmd = `printf '%s' '${b64}' | base64 -d | { ${cmd}; }`;
-      } else {
-        // Staged in verified chunks, one at a time, then re-checked when the command runs.
-        const staged = await stageStdinVerified({
-          exec: this.guestExec(sessionId, request.machine),
-          stdin: request.stdin,
-          instanceId: this.instanceId,
-          key: cx.key,
-          resource: request.machine,
-          label: "forge-vercel",
-          signal: cx.signal,
-          chunkBytes: STAGE_STDIN_CHUNK_BYTES,
-          concurrency: 1,
-        });
-        if (staged.kind === "not_running") return Ran.notRunning(staged.state);
-        cmd = buildStagedStdinRunCommand({
-          remotePath: staged.remotePath,
-          sha256: staged.digest,
-          command: cmd,
-          label: "forge-vercel",
-          mismatchText: "stdin checksum mismatch",
-        });
-      }
-    }
+    const wrapped = await wrapCommandWithStdin({
+      command: cmd,
+      stdin: request.stdin,
+      inlineMaxBytes: INLINE_STDIN_MAX_BYTES,
+      exec: this.guestExec(sessionId, request.machine),
+      instanceId: this.instanceId,
+      key: cx.key,
+      resource: request.machine,
+      label: "forge-vercel",
+      signal: cx.signal,
+      chunkBytes: STAGE_STDIN_CHUNK_BYTES,
+      concurrency: 1,
+    });
+    if (wrapped.kind === "not_running") return Ran.notRunning(wrapped.state);
+    cmd = wrapped.command;
 
     let ran: { exitCode: number; stdout: string; stderr: string; truncated: boolean };
     try {
@@ -1285,19 +1260,15 @@ class VercelInstance implements ComputeInstance {
   }
 
   async checkReady(step: string): Promise<ReadinessReading> {
-    if (step !== "api") {
-      throw new Refusal(Reason.SW_PROVIDER_ACTION_UNSUPPORTED, `vercel has no readiness step ${step}`);
-    }
-    try {
-      const { all } = await this.listSandboxes();
-      return { holds: true, detail: `Vercel Sandbox API reachable (${all.length} sandboxes in project)` };
-    } catch (err) {
-      return {
-        holds: false,
-        detail: err instanceof Error ? err.message : String(err),
-        fix: "Set VERCEL_TOKEN in ~/.config/somewhere/secrets.env and verify team_id/project_id in forge.yaml.",
-      };
-    }
+    return checkApiReadiness(
+      "vercel",
+      step,
+      async () => {
+        const { all } = await this.listSandboxes();
+        return `Vercel Sandbox API reachable (${all.length} sandboxes in project)`;
+      },
+      "Set VERCEL_TOKEN in ~/.config/somewhere/secrets.env and verify team_id/project_id in forge.yaml.",
+    );
   }
 }
 
@@ -1306,7 +1277,7 @@ export interface VercelProviderOptions extends OperationsLedgerOptions {
 }
 
 export function createVercelProvider(options?: VercelProviderOptions): ComputeProviderApp<VercelConfig, VercelInstance> {
-  const base = (options?.base ?? DEFAULT_VERCEL_BASE).replace(/\/+$/, "");
+  const base = validateCloudBaseUrl(options?.base ?? DEFAULT_VERCEL_BASE, { provider: "Vercel" });
   const operationsLedgerEnabled = shouldUseOperationsLedger(base, options);
   return defineComputeProvider<VercelConfig, VercelInstance>({
     kind: "vercel",

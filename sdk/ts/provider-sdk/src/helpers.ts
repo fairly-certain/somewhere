@@ -5,11 +5,21 @@
  */
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { join, posix } from "node:path";
 import type { HttpResponse, Net } from "./broker.ts";
 import { ProviderFailure, Reason, Refusal } from "./errors.ts";
-import { SW_META_ATTEMPT, readForgeMeta } from "./ownership.ts";
-import type { Action, Clock, ComputeInstance, Resource, RunDir, RunRequest } from "./types.ts";
+import { SW_META_ATTEMPT, cleanMetadata, readForgeMeta } from "./ownership.ts";
+import type {
+  Action,
+  Clock,
+  ComputeInstance,
+  InventoryPage,
+  InventoryQuery,
+  ReadinessReading,
+  Resource,
+  RunDir,
+  RunRequest,
+} from "./types.ts";
 
 /** Quotes one argument safely for POSIX `/bin/sh` using single quotes. */
 export function shellQuote(s: string): string {
@@ -63,20 +73,94 @@ export interface GuestRunCommandOptions {
   action?: Action;
 }
 
+/** Strict POSIX shell environment variable name pattern. */
+const POSIX_ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+/**
+ * Validates POSIX environment variable keys (`^[A-Za-z_][A-Za-z0-9_]*$`) and rejects NUL (`\0`)
+ * bytes in keys or values, throwing `Refusal(SW_PROVIDER_ACTION_UNSUPPORTED)` before any upstream
+ * request is dispatched.
+ */
+export function validatePosixEnv(
+  env: Record<string, string> | ReadonlyArray<readonly [string, string]> | undefined,
+  resource: string,
+  action: Action = "exec",
+): Array<[string, string]> {
+  if (!env) return [];
+  const rawEntries: ReadonlyArray<readonly [string, string]> = Array.isArray(env)
+    ? env
+    : Object.entries(env);
+  const validated: Array<[string, string]> = [];
+  for (const [key, val] of rawEntries) {
+    if (
+      typeof key !== "string" ||
+      !POSIX_ENV_KEY_RE.test(key) ||
+      key.includes("\0") ||
+      typeof val !== "string" ||
+      val.includes("\0")
+    ) {
+      throw new Refusal(
+        Reason.SW_PROVIDER_ACTION_UNSUPPORTED,
+        `invalid POSIX environment variable name or value: ${JSON.stringify(key)}`,
+      )
+        .withAction(action)
+        .withResource(resource);
+    }
+    validated.push([key, val]);
+  }
+  return validated;
+}
+
+/**
+ * Validates an absolute normalized guest working directory (`posix.normalize(dir) === dir`,
+ * no NUL bytes, rooted inside `root` by exact match or trailing-slash prefix).
+ */
+export function validateNormalizedGuestDir(
+  dir: string,
+  root: string,
+  context: { action?: Action; resource?: string } = {},
+): string {
+  const action = context.action ?? "exec";
+  const normRoot = root.length > 1 ? root.replace(/\/+$/, "") : root;
+  if (
+    typeof dir !== "string" ||
+    !dir.startsWith("/") ||
+    (dir.length > 1 && dir.endsWith("/")) ||
+    dir.includes("\0") ||
+    posix.normalize(dir) !== dir
+  ) {
+    const refusal = new Refusal(
+      Reason.SW_PROVIDER_ACTION_UNSUPPORTED,
+      `invalid normalized working directory: ${JSON.stringify(dir)}`,
+    ).withAction(action);
+    throw context.resource ? refusal.withResource(context.resource) : refusal;
+  }
+  const inside = normRoot === "/" ? dir.startsWith("/") : dir === normRoot || dir.startsWith(`${normRoot}/`);
+  if (!inside) {
+    const refusal = new Refusal(
+      Reason.SW_PROVIDER_ACTION_UNSUPPORTED,
+      `working directory ${dir} escapes ${normRoot}`,
+    ).withAction(action);
+    throw context.resource ? refusal.withResource(context.resource) : refusal;
+  }
+  return dir;
+}
+
 /**
  * Builds the guest shell line for a run: `cd` into its working directory, then the quoted argv
- * behind `env K='v' ...`. Refuses an `under_home` that {@link isAllowedUnderHome} rejects before
- * anything is sent, so the path needs no quoting of its own inside the double-quoted `cd`.
+ * behind `env K='v' ...`. Refuses an `under_home` that {@link isAllowedUnderHome} rejects and
+ * validates POSIX env keys/values via {@link validatePosixEnv} before anything is sent.
  */
 export function buildGuestRunCommand(
   request: Pick<RunRequest, "machine" | "argv" | "dir" | "env">,
   options: GuestRunCommandOptions = {},
 ): string {
+  const action = options.action ?? "exec";
   const workdir = resolveGuestWorkdir(request.dir, options.home ?? "${HOME:-.}", {
-    action: options.action ?? "exec",
+    action,
     resource: request.machine,
   });
-  const env = Object.entries(request.env ?? {});
+  const env = validatePosixEnv(request.env, request.machine, action);
   const envPrefix = env.length > 0 ? `env ${env.map(([k, v]) => `${k}=${shellQuote(v)}`).join(" ")} ` : "";
   const command = `${envPrefix}${request.argv.map(shellQuote).join(" ")}`;
   return request.dir === "home" && options.cdHome === false ? command : `cd "${workdir}" && ${command}`;
@@ -502,5 +586,253 @@ export async function pollOperation<T>(opts: PollOperationOptions<T>): Promise<T
         )
       : intervalMs;
     await sleepAbortable(Math.min(remaining, Math.max(1, baseDelay)), opts.signal);
+  }
+}
+
+export interface ValidateCloudBaseUrlOptions {
+  /** Provider name included in configuration refusal messages (e.g. `"Freestyle"`, `"blaxel"`). */
+  provider: string;
+  /** Optional descriptive URL label (default `"API base URL"`). */
+  label?: string;
+  /** Permit `http://` on loopback hosts for local mock/conformance servers (default `true`). */
+  allowLoopbackHttp?: boolean;
+  /** Optional trailing path segment to strip after removing trailing slashes (e.g. `"/v1"`). */
+  stripTrailingPath?: string;
+}
+
+/**
+ * Validates and normalizes a cloud provider base URL:
+ * requires `https:` (or `http:` on loopback unless `allowLoopbackHttp: false`),
+ * refuses embedded credentials, query parameters, or fragments, and strips trailing slashes
+ * (plus an optional trailing path suffix such as `"/v1"`).
+ */
+export function validateCloudBaseUrl(raw: string, opts: ValidateCloudBaseUrlOptions): string {
+  const trimmed = typeof raw === "string" ? raw.trim() : "";
+  const label = opts.label ?? "API base URL";
+  let parsed: URL;
+  try {
+    if (!trimmed) throw new Error("empty");
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Refusal(
+      Reason.SW_PROVIDER_CONFIGURATION,
+      `invalid ${opts.provider} ${label} ${JSON.stringify(raw)}`,
+    );
+  }
+  const allowLoopbackHttp = opts.allowLoopbackHttp !== false;
+  const protocolOk =
+    parsed.protocol === "https:" ||
+    (allowLoopbackHttp && parsed.protocol === "http:" && isLoopbackUrl(trimmed));
+  if (!protocolOk) {
+    const schemeHint = allowLoopbackHttp ? "https:// (or http:// on loopback)" : "https://";
+    throw new Refusal(
+      Reason.SW_PROVIDER_CONFIGURATION,
+      `${opts.provider} ${label} must use ${schemeHint}, got ${JSON.stringify(raw)}`,
+    );
+  }
+  if (parsed.username || parsed.password) {
+    throw new Refusal(
+      Reason.SW_PROVIDER_CONFIGURATION,
+      `${opts.provider} ${label} must not contain credentials: ${JSON.stringify(raw)}`,
+    );
+  }
+  if (parsed.search || parsed.hash) {
+    throw new Refusal(
+      Reason.SW_PROVIDER_CONFIGURATION,
+      `${opts.provider} ${label} must not contain query parameters or fragments: ${JSON.stringify(raw)}`,
+    );
+  }
+  let normalized = trimmed.replace(/\/+$/, "");
+  if (opts.stripTrailingPath) {
+    const suffix = opts.stripTrailingPath.replace(/\/+$/, "");
+    if (suffix.length > 0 && normalized.endsWith(suffix)) {
+      normalized = normalized.slice(0, -suffix.length).replace(/\/+$/, "");
+    }
+  }
+  return normalized;
+}
+
+/**
+ * Encodes a metadata map into sorted `"key=value"` label strings (skipping empty keys,
+ * keys containing `=`, and empty or non-string values).
+ */
+export function encodeKeyValueLabels(meta: Readonly<Record<string, string>>): string[] {
+  return Object.entries(meta)
+    .filter(([k, v]) => k.length > 0 && !k.includes("=") && typeof v === "string" && v.length > 0)
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([k, v]) => `${k}=${v}`);
+}
+
+/**
+ * Decodes `"key=value"` label strings (splitting on the first `=`) back into a cleaned
+ * Forge metadata map, returning `undefined` when empty.
+ */
+export function decodeKeyValueLabels(labels?: readonly string[]): Record<string, string> | undefined {
+  if (!Array.isArray(labels) || labels.length === 0) return undefined;
+  const out: Record<string, string> = {};
+  for (const entry of labels) {
+    if (typeof entry !== "string") continue;
+    const eq = entry.indexOf("=");
+    if (eq > 0 && eq < entry.length - 1) {
+      out[entry.slice(0, eq)] = entry.slice(eq + 1);
+    }
+  }
+  return cleanMetadata(out);
+}
+
+export interface CursorPage<T> {
+  readonly items: readonly T[];
+  /** Next cursor token, or `undefined`/`null`/empty string when there are no more pages. */
+  readonly nextCursor?: string | null;
+  /** When explicitly `false`, stops pagination even if `nextCursor` is present. */
+  readonly hasMore?: boolean;
+}
+
+export interface CollectCursorPagesOptions<T> {
+  /** Fetches one page given the current cursor (`undefined` for page 0) and 0-based `pageIndex`. */
+  readonly fetchPage: (cursor: string | undefined, pageIndex: number) => Promise<CursorPage<T>>;
+  /** Maximum pages to fetch before truncating with `complete: false` (default `50`). */
+  readonly maxPages?: number;
+  /** Optional starting cursor for page 0. */
+  readonly initialCursor?: string;
+  /** Optional deduplication key across pages (later pages win). */
+  readonly dedupeKey?: (item: T) => string;
+}
+
+export interface CollectedCursorPages<T> {
+  readonly items: T[];
+  readonly complete: boolean;
+  readonly pagesFetched: number;
+}
+
+/**
+ * Bounded cursor-pagination collector with cycle detection (`seenCursors`) and `maxPages`
+ * guard. Sets `complete: false` whenever pagination stops early due to a repeated cursor or
+ * reaching `maxPages` with more data remaining.
+ */
+export async function collectCursorPages<T>(
+  opts: CollectCursorPagesOptions<T>,
+): Promise<CollectedCursorPages<T>> {
+  const maxPages = opts.maxPages ?? 50;
+  if (!Number.isInteger(maxPages) || maxPages < 1) {
+    throw new RangeError(`collectCursorPages maxPages must be a positive integer, got ${maxPages}`);
+  }
+  const seenCursors = new Set<string>();
+  let cursor = opts.initialCursor?.trim() || undefined;
+  if (cursor) seenCursors.add(cursor);
+
+  const items: T[] = [];
+  const byKey = opts.dedupeKey ? new Map<string, T>() : undefined;
+  let pagesFetched = 0;
+  let complete = true;
+
+  while (true) {
+    const pageIndex = pagesFetched;
+    pagesFetched += 1;
+    const page = await opts.fetchPage(cursor, pageIndex);
+    if (byKey && opts.dedupeKey) {
+      for (const item of page.items) byKey.set(opts.dedupeKey(item), item);
+    } else {
+      items.push(...page.items);
+    }
+    if (page.hasMore === false) break;
+    const next =
+      typeof page.nextCursor === "string" && page.nextCursor.trim().length > 0
+        ? page.nextCursor.trim()
+        : undefined;
+    if (!next) break;
+    if (pagesFetched >= maxPages || seenCursors.has(next)) {
+      complete = false;
+      break;
+    }
+    seenCursors.add(next);
+    cursor = next;
+  }
+
+  return {
+    items: byKey ? [...byKey.values()] : items,
+    complete,
+    pagesFetched,
+  };
+}
+
+export interface ServeInventoryResult<T> {
+  readonly items: readonly T[];
+  readonly etag?: string;
+  readonly notModified?: boolean;
+  readonly complete?: boolean;
+}
+
+export interface ServeInventoryPageOptions<T> {
+  readonly query: InventoryQuery;
+  readonly fetch: () => Promise<ServeInventoryResult<T>>;
+  readonly matchesName: (item: T, wanted: ReadonlySet<string>) => boolean;
+  readonly toResource: (item: T) => Resource;
+}
+
+/**
+ * Shared `ComputeInstance.list()` envelope handler: preserves ETag `not_modified` short-circuits,
+ * filters by `query.names`, rethrows `SW_PROVIDER_CREDENTIALS_EXPIRED`, and wraps transient
+ * inventory failures into an `unavailable` coverage page.
+ */
+export async function serveInventoryPage<T>(
+  opts: ServeInventoryPageOptions<T>,
+): Promise<InventoryPage> {
+  try {
+    const { items, etag, notModified, complete = true } = await opts.fetch();
+    if (notModified) {
+      return {
+        resources: [],
+        coverage: [{ scope: "inventory", status: "checked", complete: true }],
+        ...(etag ? { etag } : {}),
+        not_modified: true,
+      };
+    }
+    const wanted = opts.query.names.length > 0 ? new Set(opts.query.names) : undefined;
+    const filtered = wanted ? items.filter((item) => opts.matchesName(item, wanted)) : items;
+    return {
+      resources: filtered.map((item) => opts.toResource(item)),
+      coverage: [{ scope: "inventory", status: "checked", complete }],
+      ...(etag ? { etag } : {}),
+    };
+  } catch (err) {
+    if (err instanceof Refusal && err.reason === Reason.SW_PROVIDER_CREDENTIALS_EXPIRED) {
+      throw err;
+    }
+    return {
+      resources: [],
+      coverage: [
+        {
+          scope: "inventory",
+          status: "unavailable",
+          complete: false,
+          detail: err instanceof Error ? err.message : String(err),
+        },
+      ],
+    };
+  }
+}
+
+/**
+ * Shared `checkReady("api")` helper: refuses unknown readiness steps with
+ * `SW_PROVIDER_ACTION_UNSUPPORTED` and turns probe errors into a structured `holds: false` reading.
+ */
+export async function checkApiReadiness(
+  provider: string,
+  step: string,
+  probe: () => Promise<string>,
+  fix: string,
+): Promise<ReadinessReading> {
+  if (step !== "api") {
+    throw new Refusal(Reason.SW_PROVIDER_ACTION_UNSUPPORTED, `${provider} has no readiness step ${step}`);
+  }
+  try {
+    return { holds: true, detail: await probe() };
+  } catch (err) {
+    return {
+      holds: false,
+      detail: err instanceof Error ? err.message : String(err),
+      fix,
+    };
   }
 }

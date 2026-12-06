@@ -1,0 +1,24 @@
+{
+  "provider": "lima",
+  "spec_source": "lima-vm/lima v2.3 (local limactl Unix-socket bridge)",
+  "auth": "unix-socket",
+  "statuses": [
+    "Running",
+    "Stopped",
+    "Broken"
+  ],
+  "routes": [
+    "GET /v1/ping",
+    "GET /v1/ready",
+    "GET /v1/instances",
+    "POST /v1/instances",
+    "DELETE /v1/instances/{id}",
+    "POST /v1/instances/{id}/start",
+    "POST /v1/instances/{id}/stop",
+    "POST /v1/instances/{id}/exec",
+    "POST /v1/instances/{id}/captures",
+    "POST /v1/captures/restore",
+    "DELETE /v1/captures/{captureId}",
+    "POST /v1/lookup"
+  ]
+}

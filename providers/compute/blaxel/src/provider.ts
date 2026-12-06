@@ -7,14 +7,14 @@
  * and scoped consistently with `X-Blaxel-Workspace: <workspace>`.
  */
 import { createHash } from "node:crypto";
-import { posix } from "node:path";
 import {
   admitRestoreInto,
   admitVerb,
   buildForgeMetadata,
   buildGuestRunCommand,
-  buildStagedStdinRunCommand,
+  checkApiReadiness,
   cleanMetadata,
+  collectCursorPages,
   constraintsRefuse,
   DEFAULT_EXEC_SEMAPHORE_WAIT_MS,
   DEFAULT_GUEST_EXEC_PROBE_TIMEOUT_SECONDS,
@@ -32,7 +32,6 @@ import {
   FoundResult,
   inferResidencyFromRegion,
   invalidUpstreamEnvelope,
-  isLoopbackUrl,
   isOwnedMachine,
   mapUpstreamHttpError,
   NetError,
@@ -48,14 +47,18 @@ import {
   requireExitStatus,
   resolveGuestWorkdir,
   scopeCapture,
+  serveInventoryPage,
   shouldUseOperationsLedger,
   sleepAbortable,
-  stageStdinVerified,
   State,
   SW_META_INSTANCE,
   unscopeCaptureOrRefuse,
+  validateCloudBaseUrl,
+  validateNormalizedGuestDir,
+  validatePosixEnv,
   verbStartsFrom,
   waitForExecReady,
+  wrapCommandWithStdin,
   type AccountIdentity,
   type Action,
   type AllocateContext,
@@ -110,7 +113,6 @@ const DEFAULT_IMAGE = "blaxel/base-image:latest";
 const DEFAULT_MEMORY_MIB = 4096;
 const MAX_MEMORY_MIB = 32768;
 const GUEST_HOME = "/blaxel";
-const POSIX_ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const SANDBOX_NAME_MAX_LENGTH = 49;
 const PREVIEW_TOKEN_MIN_VALIDITY_MS = 15 * 60_000;
 const PREVIEW_TOKEN_TTL_MS = 24 * 60 * 60_000;
@@ -239,34 +241,7 @@ export const BLAXEL_TIERS: Array<{ size: string; vcpu: number; memory_mib: numbe
 ];
 
 export function validateBlaxelBaseUrl(raw: string, label: string): string {
-  const trimmed = raw.trim();
-  let parsed: URL;
-  try {
-    parsed = new URL(trimmed);
-  } catch {
-    throw new Refusal(Reason.SW_PROVIDER_CONFIGURATION, `invalid Blaxel ${label} URL: ${trimmed}`);
-  }
-  const isHttps = parsed.protocol === "https:";
-  const isLoopbackHttp = parsed.protocol === "http:" && isLoopbackUrl(trimmed);
-  if (!isHttps && !isLoopbackHttp) {
-    throw new Refusal(
-      Reason.SW_PROVIDER_CONFIGURATION,
-      `Blaxel ${label} must use https:// (http:// is permitted only for loopback): ${trimmed}`,
-    );
-  }
-  if (parsed.username || parsed.password) {
-    throw new Refusal(
-      Reason.SW_PROVIDER_CONFIGURATION,
-      `Blaxel ${label} URL must not include embedded credentials`,
-    );
-  }
-  if (parsed.search || parsed.hash) {
-    throw new Refusal(
-      Reason.SW_PROVIDER_CONFIGURATION,
-      `Blaxel ${label} URL must not include a query string or fragment`,
-    );
-  }
-  return trimmed.replace(/\/+$/, "");
+  return validateCloudBaseUrl(raw, { provider: "Blaxel", label });
 }
 
 export function resolveBlaxelEndpoints(
@@ -330,47 +305,6 @@ export function blaxelSandboxName(raw: string): string {
 export function blaxelSnapshotNameFor(instanceId: string, key: string): string {
   const digest = createHash("sha256").update(`${instanceId}\0${key}`).digest("hex").slice(0, 24);
   return `sw-blaxel-${digest}`;
-}
-
-function validateGuestEnv(
-  env: Record<string, string> | undefined,
-  resource: string,
-): Record<string, string> {
-  const out: Record<string, string> = {};
-  if (!env) return out;
-  for (const [key, value] of Object.entries(env)) {
-    if (!POSIX_ENV_KEY_RE.test(key) || typeof value !== "string" || value.includes("\0")) {
-      throw new Refusal(
-        Reason.SW_PROVIDER_ACTION_UNSUPPORTED,
-        `invalid environment variable name or value: ${JSON.stringify(key)}`,
-      )
-        .withAction("exec")
-        .withResource(resource);
-    }
-    out[key] = value;
-  }
-  return out;
-}
-
-function validateNormalizedAbsoluteDir(dir: string, resource: string): string {
-  if (!dir.startsWith("/") || dir.includes("\0") || posix.normalize(dir) !== dir) {
-    throw new Refusal(
-      Reason.SW_PROVIDER_ACTION_UNSUPPORTED,
-      `invalid normalized working directory: ${JSON.stringify(dir)}`,
-    )
-      .withAction("exec")
-      .withResource(resource);
-  }
-  const root = GUEST_HOME;
-  if (dir !== root && !dir.startsWith(`${root}/`)) {
-    throw new Refusal(
-      Reason.SW_PROVIDER_ACTION_UNSUPPORTED,
-      `working directory ${dir} escapes ${root}`,
-    )
-      .withAction("exec")
-      .withResource(resource);
-  }
-  return dir;
 }
 
 function sandboxForgeName(sb: BlaxelSandbox): string {
@@ -872,80 +806,80 @@ class BlaxelInstance implements ComputeInstance {
     notModified?: boolean;
     complete: boolean;
   }> {
-    const res = await fetchWithEtag(this.net, DEST_BLAXEL_API, {
-      method: "GET",
-      path: "/sandboxes",
-      headers: this.workspaceHeaders(),
-      ifNoneMatch,
-      signal,
-    });
-    if (res.notModified) {
-      return { owned: [], all: [], etag: res.etag, notModified: true, complete: true };
-    }
-    if (res.status === 401 || res.status === 403 || res.status !== 200) {
-      throw mapUpstreamHttpError(res.response, {
-        provider: "blaxel",
-        action: "inventory",
-        isWrite: false,
-      });
-    }
-    const payload = parseUpstreamJson<unknown>(res.response, {
-      provider: "blaxel",
-      action: "inventory",
-      isWrite: false,
-    });
-    const firstPage = extractListItems<BlaxelSandbox>(payload, ["data", "sandboxes", "items"]);
-    if (!firstPage) {
-      throw invalidUpstreamEnvelope(res.response, "JSON array of sandboxes or { data: [...] }", {
-        provider: "blaxel",
-        action: "inventory",
-        isWrite: false,
-      });
-    }
-    const byName = new Map<string, BlaxelSandbox>();
-    for (const sb of firstPage) byName.set(sb.metadata.name, sb);
-
-    let cursor = extractNextCursor(payload);
-    const seenCursors = new Set<string>();
-    let pages = 1;
-    let complete = true;
-    while (cursor) {
-      if (pages >= this.maxListPages || seenCursors.has(cursor)) {
-        complete = false;
-        break;
-      }
-      seenCursors.add(cursor);
-      pages += 1;
-      const pageRes = await this.apiHttp("inventory", {
-        method: "GET",
-        path: `/sandboxes?cursor=${encodeURIComponent(cursor)}`,
-        signal,
-      });
-      if (pageRes.status === 401 || pageRes.status === 403 || pageRes.status !== 200) {
-        throw mapUpstreamHttpError(pageRes, {
+    let firstEtag: string | undefined;
+    let notModified = false;
+    const collected = await collectCursorPages<BlaxelSandbox>({
+      maxPages: this.maxListPages,
+      dedupeKey: (sb) => sb.metadata.name,
+      fetchPage: async (cursor, pageIndex) => {
+        if (pageIndex === 0) {
+          const res = await fetchWithEtag(this.net, DEST_BLAXEL_API, {
+            method: "GET",
+            path: "/sandboxes",
+            headers: this.workspaceHeaders(),
+            ifNoneMatch,
+            signal,
+          });
+          if (res.notModified) {
+            firstEtag = res.etag;
+            notModified = true;
+            return { items: [], hasMore: false };
+          }
+          if (res.status !== 200) {
+            throw mapUpstreamHttpError(res.response, {
+              provider: "blaxel",
+              action: "inventory",
+              isWrite: false,
+            });
+          }
+          firstEtag = res.etag;
+          const payload = parseUpstreamJson<unknown>(res.response, {
+            provider: "blaxel",
+            action: "inventory",
+            isWrite: false,
+          });
+          const items = extractListItems<BlaxelSandbox>(payload, ["data", "sandboxes", "items"]);
+          if (!items) {
+            throw invalidUpstreamEnvelope(res.response, "JSON array of sandboxes or { data: [...] }", {
+              provider: "blaxel",
+              action: "inventory",
+              isWrite: false,
+            });
+          }
+          return { items, nextCursor: extractNextCursor(payload) };
+        }
+        const pageRes = await this.apiHttp("inventory", {
+          method: "GET",
+          path: `/sandboxes?cursor=${encodeURIComponent(cursor!)}`,
+          signal,
+        });
+        if (pageRes.status !== 200) {
+          throw mapUpstreamHttpError(pageRes, {
+            provider: "blaxel",
+            action: "inventory",
+            isWrite: false,
+          });
+        }
+        const pagePayload = parseUpstreamJson<unknown>(pageRes, {
           provider: "blaxel",
           action: "inventory",
           isWrite: false,
         });
-      }
-      const pagePayload = parseUpstreamJson<unknown>(pageRes, {
-        provider: "blaxel",
-        action: "inventory",
-        isWrite: false,
-      });
-      const pageItems = extractListItems<BlaxelSandbox>(pagePayload, ["data", "sandboxes", "items"]);
-      if (!pageItems) {
-        throw invalidUpstreamEnvelope(pageRes, "JSON array of sandboxes or { data: [...] }", {
-          provider: "blaxel",
-          action: "inventory",
-          isWrite: false,
-        });
-      }
-      for (const sb of pageItems) byName.set(sb.metadata.name, sb);
-      cursor = extractNextCursor(pagePayload);
+        const pageItems = extractListItems<BlaxelSandbox>(pagePayload, ["data", "sandboxes", "items"]);
+        if (!pageItems) {
+          throw invalidUpstreamEnvelope(pageRes, "JSON array of sandboxes or { data: [...] }", {
+            provider: "blaxel",
+            action: "inventory",
+            isWrite: false,
+          });
+        }
+        return { items: pageItems, nextCursor: extractNextCursor(pagePayload) };
+      },
+    });
+    if (notModified) {
+      return { owned: [], all: [], etag: firstEtag, notModified: true, complete: true };
     }
-
-    const all = [...byName.values()];
+    const all = collected.items;
     const owned = all.filter((sb) =>
       isOwnedMachine(
         {
@@ -956,58 +890,51 @@ class BlaxelInstance implements ComputeInstance {
         { instanceId: this.instanceId, requireManagedLabel: false },
       ),
     );
-    return { owned, all, etag: pages === 1 ? res.etag : undefined, complete };
+    return {
+      owned,
+      all,
+      etag: collected.pagesFetched === 1 ? firstEtag : undefined,
+      complete: collected.complete,
+    };
   }
 
   private async listSnapshots(
     signal?: AbortSignal,
   ): Promise<{ snapshots: BlaxelSnapshot[]; complete: boolean }> {
-    const byId = new Map<string, BlaxelSnapshot>();
-    let cursor: string | undefined;
-    const seenCursors = new Set<string>();
-    let pages = 0;
-    let complete = true;
-
-    while (true) {
-      pages += 1;
-      const path = cursor ? `/snapshots?cursor=${encodeURIComponent(cursor)}` : "/snapshots";
-      const res = await this.apiHttp("checkpoint", {
-        method: "GET",
-        path,
-        signal,
-      });
-      if (res.status !== 200) {
-        throw mapUpstreamHttpError(res, {
+    const collected = await collectCursorPages<BlaxelSnapshot>({
+      maxPages: this.maxListPages,
+      dedupeKey: (snap) => snap.id,
+      fetchPage: async (cursor) => {
+        const path = cursor ? `/snapshots?cursor=${encodeURIComponent(cursor)}` : "/snapshots";
+        const res = await this.apiHttp("checkpoint", {
+          method: "GET",
+          path,
+          signal,
+        });
+        if (res.status !== 200) {
+          throw mapUpstreamHttpError(res, {
+            provider: "blaxel",
+            action: "checkpoint",
+            isWrite: false,
+          });
+        }
+        const payload = parseUpstreamJson<unknown>(res, {
           provider: "blaxel",
           action: "checkpoint",
           isWrite: false,
         });
-      }
-      const payload = parseUpstreamJson<unknown>(res, {
-        provider: "blaxel",
-        action: "checkpoint",
-        isWrite: false,
-      });
-      const list = extractListItems<BlaxelSnapshot>(payload, ["data", "snapshots", "items"]);
-      if (!list) {
-        throw invalidUpstreamEnvelope(res, "JSON array of snapshots or { data: [...] }", {
-          provider: "blaxel",
-          action: "checkpoint",
-          isWrite: false,
-        });
-      }
-      for (const snap of list) byId.set(snap.id, snap);
-      const next = extractNextCursor(payload);
-      if (!next) break;
-      if (pages >= this.maxListPages || seenCursors.has(next)) {
-        complete = false;
-        break;
-      }
-      seenCursors.add(next);
-      cursor = next;
-    }
-
-    return { snapshots: [...byId.values()], complete };
+        const list = extractListItems<BlaxelSnapshot>(payload, ["data", "snapshots", "items"]);
+        if (!list) {
+          throw invalidUpstreamEnvelope(res, "JSON array of snapshots or { data: [...] }", {
+            provider: "blaxel",
+            action: "checkpoint",
+            isWrite: false,
+          });
+        }
+        return { items: list, nextCursor: extractNextCursor(payload) };
+      },
+    });
+    return { snapshots: collected.items, complete: collected.complete };
   }
 
   private async getSnapshot(
@@ -1103,42 +1030,18 @@ class BlaxelInstance implements ComputeInstance {
   }
 
   async list(cx: ReadContext, query: InventoryQuery): Promise<InventoryPage> {
-    try {
-      const { owned, etag, notModified, complete } = await this.listSandboxes(
-        cx.signal,
-        query.if_none_match,
-      );
-      if (notModified) {
-        return {
-          resources: [],
-          coverage: [{ scope: "inventory", status: "checked", complete: true }],
-          ...(etag ? { etag } : {}),
-          not_modified: true,
-        };
-      }
-      const wanted = query.names.length > 0 ? new Set(query.names) : undefined;
-      const filtered = wanted
-        ? owned.filter((sb) => wanted.has(sandboxForgeName(sb)) || wanted.has(sb.metadata.name))
-        : owned;
-      return {
-        resources: filtered.map((sb) => this.toResource(sb)),
-        coverage: [{ scope: "inventory", status: "checked", complete }],
-        ...(etag ? { etag } : {}),
-      };
-    } catch (err) {
-      if (err instanceof Refusal && err.reason === Reason.SW_PROVIDER_CREDENTIALS_EXPIRED) throw err;
-      return {
-        resources: [],
-        coverage: [
-          {
-            scope: "inventory",
-            status: "unavailable",
-            complete: false,
-            detail: err instanceof Error ? err.message : String(err),
-          },
-        ],
-      };
-    }
+    return serveInventoryPage({
+      query,
+      fetch: async () => {
+        const { owned, etag, notModified, complete } = await this.listSandboxes(
+          cx.signal,
+          query.if_none_match,
+        );
+        return { items: owned, etag, notModified, complete };
+      },
+      matchesName: (sb, wanted) => wanted.has(sandboxForgeName(sb)) || wanted.has(sb.metadata.name),
+      toResource: (sb) => this.toResource(sb),
+    });
   }
 
   // ---- Allocate / delete ---------------------------------------------------
@@ -1478,9 +1381,9 @@ class BlaxelInstance implements ComputeInstance {
   ): Promise<{ exitCode: number; stdout: string; stderr: string }> {
     const resource = opts.machineName ?? sandboxName;
     if (opts.workingDir !== undefined) {
-      validateNormalizedAbsoluteDir(opts.workingDir, resource);
+      validateNormalizedGuestDir(opts.workingDir, GUEST_HOME, { resource });
     }
-    const validatedEnv = validateGuestEnv(opts.env, resource);
+    const validatedEnv = Object.fromEntries(validatePosixEnv(opts.env, resource));
     let release: () => void;
     try {
       release = await this.execGuard.acquire(sandboxName, {
@@ -1650,8 +1553,8 @@ class BlaxelInstance implements ComputeInstance {
       action: "exec",
       resource: request.machine,
     });
-    validateNormalizedAbsoluteDir(validatedDir, request.machine);
-    const validatedEnv = validateGuestEnv(request.env, request.machine);
+    validateNormalizedGuestDir(validatedDir, GUEST_HOME, { resource: request.machine });
+    const validatedEnv = Object.fromEntries(validatePosixEnv(request.env, request.machine));
 
     // Let buildGuestRunCommand handle `under_home` cd ONCE (using guest $HOME, falling back to /blaxel),
     // and pass validated env variables via Blaxel's `env` map while omitting `workingDir` to avoid double-prefixing.
@@ -1691,32 +1594,21 @@ class BlaxelInstance implements ComputeInstance {
     if ("kind" in resolved) return resolved;
     let { sandboxName, fromCache } = resolved;
 
-    if (request.stdin && request.stdin.byteLength > 0) {
-      if (request.stdin.byteLength <= INLINE_STDIN_MAX_BYTES) {
-        const b64 = Buffer.from(request.stdin).toString("base64");
-        cmd = `printf '%s' '${b64}' | base64 -d | { ${cmd}; }`;
-      } else {
-        const staged = await stageStdinVerified({
-          exec: this.guestExec(sandboxName, request.machine),
-          stdin: request.stdin,
-          instanceId: this.instanceId,
-          key: cx.key,
-          resource: request.machine,
-          label: "forge-blaxel",
-          signal: cx.signal,
-          chunkBytes: STAGE_STDIN_CHUNK_BYTES,
-          concurrency: Math.min(DEFAULT_STAGE_STDIN_CONCURRENCY, this.execGuard.maxParallelPerSandbox),
-        });
-        if (staged.kind === "not_running") return Ran.notRunning(staged.state);
-        cmd = buildStagedStdinRunCommand({
-          remotePath: staged.remotePath,
-          sha256: staged.digest,
-          command: cmd,
-          label: "forge-blaxel",
-          mismatchText: "stdin checksum mismatch",
-        });
-      }
-    }
+    const wrapped = await wrapCommandWithStdin({
+      command: cmd,
+      stdin: request.stdin,
+      inlineMaxBytes: INLINE_STDIN_MAX_BYTES,
+      exec: this.guestExec(sandboxName, request.machine),
+      instanceId: this.instanceId,
+      key: cx.key,
+      resource: request.machine,
+      label: "forge-blaxel",
+      signal: cx.signal,
+      chunkBytes: STAGE_STDIN_CHUNK_BYTES,
+      concurrency: Math.min(DEFAULT_STAGE_STDIN_CONCURRENCY, this.execGuard.maxParallelPerSandbox),
+    });
+    if (wrapped.kind === "not_running") return Ran.notRunning(wrapped.state);
+    cmd = wrapped.command;
 
     const timeoutSeconds = Math.max(1, Math.ceil(request.timeoutMs / 1000));
     let ran: { exitCode: number; stdout: string; stderr: string };
@@ -2629,25 +2521,15 @@ class BlaxelInstance implements ComputeInstance {
   }
 
   async checkReady(step: string): Promise<ReadinessReading> {
-    if (step !== "api") {
-      throw new Refusal(
-        Reason.SW_PROVIDER_ACTION_UNSUPPORTED,
-        `blaxel has no readiness step ${step}`,
-      );
-    }
-    try {
-      const { all } = await this.listSandboxes();
-      return {
-        holds: true,
-        detail: `Blaxel API reachable (${all.length} sandbox(es) in workspace ${this.workspace})`,
-      };
-    } catch (err) {
-      return {
-        holds: false,
-        detail: err instanceof Error ? err.message : String(err),
-        fix: "Set BL_API_KEY in ~/.config/somewhere/secrets.env, configure `workspace` (or BL_WORKSPACE), and verify https://api.blaxel.ai/v0 reachability.",
-      };
-    }
+    return checkApiReadiness(
+      "blaxel",
+      step,
+      async () => {
+        const { all } = await this.listSandboxes();
+        return `Blaxel API reachable (${all.length} sandbox(es) in workspace ${this.workspace})`;
+      },
+      "Set BL_API_KEY in ~/.config/somewhere/secrets.env, configure `workspace` (or BL_WORKSPACE), and verify https://api.blaxel.ai/v0 reachability.",
+    );
   }
 }
 

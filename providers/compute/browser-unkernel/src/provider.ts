@@ -22,6 +22,7 @@ import {
   Refusal,
   requireExitStatus,
   resolveGuestWorkdir,
+  serveInventoryPage,
   State,
   type Attempted,
   type ComputeInstance,
@@ -118,29 +119,12 @@ export class BrowserUnkernelInstance implements ComputeInstance {
   }
 
   async list(cx: ReadContext, query: InventoryQuery): Promise<InventoryPage> {
-    try {
-      let spaces = await this.fetchSpaces(cx.signal);
-      if (query.names && query.names.length > 0) {
-        const wanted = new Set(query.names);
-        spaces = spaces.filter((s) => wanted.has(s.name));
-      }
-      return {
-        resources: spaces.map(spaceToResource),
-        coverage: [{ scope: "inventory", status: "checked", complete: true }],
-      };
-    } catch (err) {
-      return {
-        resources: [],
-        coverage: [
-          {
-            scope: "inventory",
-            status: "unavailable",
-            complete: false,
-            detail: err instanceof Error ? err.message : String(err),
-          },
-        ],
-      };
-    }
+    return serveInventoryPage({
+      query,
+      fetch: async () => ({ items: await this.fetchSpaces(cx.signal) }),
+      matchesName: (s, wanted) => wanted.has(s.name),
+      toResource: spaceToResource,
+    });
   }
 
   private async transition(action: LifecycleAction, cx: EffectContext, target: Target): Promise<TransitionReceipt> {

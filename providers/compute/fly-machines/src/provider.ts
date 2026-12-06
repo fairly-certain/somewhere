@@ -8,6 +8,7 @@ import {
   Reason,
   Refusal,
   State,
+  validateCloudBaseUrl,
   type Attempted,
   type ComputeInstance,
   type EffectContext,
@@ -377,6 +378,7 @@ class FlyMachines implements ComputeInstance {
 }
 
 export function createFlyMachinesProvider(base = "https://api.machines.dev") {
+  const validatedBase = validateCloudBaseUrl(base, { provider: "Fly Machines" });
   return defineComputeProvider<Config, FlyMachines>({
     kind: "fly-machines",
     verbs: ["inventory", "start", "stop"],
@@ -403,7 +405,7 @@ export function createFlyMachinesProvider(base = "https://api.machines.dev") {
       ready: ["api"],
       economics: true,
       destinations: [{
-        kind: "https", name: DESTINATION, base, account: "FLY_API_TOKEN",
+        kind: "https", name: DESTINATION, base: validatedBase, account: "FLY_API_TOKEN",
         credential: { kind: "bearer" }, methods: ["GET", "POST", "DELETE"], paths: ["/v1/apps/"],
       }],
     },

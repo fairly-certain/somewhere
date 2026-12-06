@@ -21,6 +21,8 @@ import {
   buildForgeMetadata,
   buildGuestRunCommand,
   buildStagedStdinRunCommand,
+  checkApiReadiness,
+  collectCursorPages,
   defaultLookupByAttempt,
   defineComputeProvider,
   SW_META_ATTEMPT,
@@ -39,11 +41,13 @@ import {
   Refusal,
   requireExitStatus,
   scopeCapture,
+  serveInventoryPage,
   sha256Hex,
   shellQuote,
   sleepAbortable,
   State,
   unscopeCaptureOrRefuse,
+  validateCloudBaseUrl,
   verbStartsFrom,
   type AccountIdentity,
   type AllocateContext,
@@ -407,36 +411,41 @@ class InstaboxInstance implements ComputeInstance {
   }
 
   /** Lists every machine of the workspace (all pages) and the ones this instance owns. */
-  private async listMachines(signal?: AbortSignal): Promise<{ all: InstaboxMachine[]; owned: InstaboxMachine[] }> {
-    const all: InstaboxMachine[] = [];
-    let cursor: string | null = null;
-    for (let page = 0; page < 100; page++) {
-      const q: string = cursor ? `?limit=100&cursor=${encodeURIComponent(cursor)}` : "?limit=100";
-      const res = await this.api("inventory", { method: "GET", path: `/v1/machines${q}`, signal });
-      if (res.status !== 200) {
-        throw mapUpstreamHttpError(res, { provider: "instabox", action: "inventory", isWrite: false });
-      }
-      const parsed = parseUpstreamJson<unknown>(res, {
-        provider: "instabox",
-        action: "inventory",
-        isWrite: false,
-      });
-      if (!parsed || typeof parsed !== "object" || !Array.isArray((parsed as { machines?: unknown }).machines)) {
-        throw invalidUpstreamEnvelope(res, "{ machines: [...] }", {
+  private async listMachines(
+    signal?: AbortSignal,
+  ): Promise<{ all: InstaboxMachine[]; owned: InstaboxMachine[]; complete: boolean }> {
+    const collected = await collectCursorPages<InstaboxMachine>({
+      maxPages: 100,
+      fetchPage: async (cursor) => {
+        const q = cursor ? `?limit=100&cursor=${encodeURIComponent(cursor)}` : "?limit=100";
+        const res = await this.api("inventory", { method: "GET", path: `/v1/machines${q}`, signal });
+        if (res.status !== 200) {
+          throw mapUpstreamHttpError(res, { provider: "instabox", action: "inventory", isWrite: false });
+        }
+        const parsed = parseUpstreamJson<unknown>(res, {
           provider: "instabox",
           action: "inventory",
           isWrite: false,
         });
-      }
-      const body = parsed as { machines: InstaboxMachine[]; nextCursor?: string | null };
-      all.push(...body.machines.filter((m) => m.state !== "deleted"));
-      cursor = body.nextCursor ?? null;
-      if (!cursor) break;
-    }
+        if (!parsed || typeof parsed !== "object" || !Array.isArray((parsed as { machines?: unknown }).machines)) {
+          throw invalidUpstreamEnvelope(res, "{ machines: [...] }", {
+            provider: "instabox",
+            action: "inventory",
+            isWrite: false,
+          });
+        }
+        const body = parsed as { machines: InstaboxMachine[]; nextCursor?: string | null };
+        return {
+          items: body.machines.filter((m) => m.state !== "deleted"),
+          nextCursor: body.nextCursor,
+        };
+      },
+    });
+    const all = collected.items;
     const owned = all.filter((m) =>
       isOwnedMachine({ name: machineForgeName(m), id: m.id, metadata: m.metadata }, { instanceId: this.instanceId, requireManagedLabel: false }),
     );
-    return { all, owned };
+    return { all, owned, complete: collected.complete };
   }
 
   private async usage(signal?: AbortSignal): Promise<InstaboxUsage | undefined> {
@@ -532,18 +541,15 @@ class InstaboxInstance implements ComputeInstance {
   }
 
   async list(cx: ReadContext, query: InventoryQuery): Promise<InventoryPage> {
-    try {
-      const { owned } = await this.listMachines(cx.signal);
-      const wanted = query.names.length > 0 ? new Set(query.names) : undefined;
-      const filtered = wanted ? owned.filter((m) => wanted.has(machineForgeName(m)) || wanted.has(m.id)) : owned;
-      return { resources: filtered.map(machineToResource), coverage: [{ scope: "inventory", status: "checked", complete: true }] };
-    } catch (err) {
-      if (err instanceof Refusal && err.reason === Reason.SW_PROVIDER_CREDENTIALS_EXPIRED) throw err;
-      return {
-        resources: [],
-        coverage: [{ scope: "inventory", status: "unavailable", complete: false, detail: err instanceof Error ? err.message : String(err) }],
-      };
-    }
+    return serveInventoryPage({
+      query,
+      fetch: async () => {
+        const { owned, complete } = await this.listMachines(cx.signal);
+        return { items: owned, complete };
+      },
+      matchesName: (m, wanted) => wanted.has(machineForgeName(m)) || wanted.has(m.id),
+      toResource: machineToResource,
+    });
   }
 
   // ---- allocate / delete ---------------------------------------------------
@@ -1102,23 +1108,24 @@ class InstaboxInstance implements ComputeInstance {
   }
 
   async checkReady(step: string): Promise<ReadinessReading> {
-    if (step !== "api") throw new Refusal(Reason.SW_PROVIDER_ACTION_UNSUPPORTED, `instabox has no readiness step ${step}`);
-    try {
-      const { all } = await this.listMachines();
-      const cap = this.machineCap(await this.usage().catch(() => undefined));
-      return { holds: true, detail: `InstaBox API reachable (${all.length}${cap !== undefined ? ` of ${cap}` : ""} machines held)` };
-    } catch (err) {
-      return {
-        holds: false,
-        detail: err instanceof Error ? err.message : String(err),
-        fix: "Set INSTABOX_API_KEY in ~/.config/somewhere/secrets.env and verify https://api.instabox.sh reachability.",
-      };
-    }
+    return checkApiReadiness(
+      "instabox",
+      step,
+      async () => {
+        const { all } = await this.listMachines();
+        const cap = this.machineCap(await this.usage().catch(() => undefined));
+        return `InstaBox API reachable (${all.length}${cap !== undefined ? ` of ${cap}` : ""} machines held)`;
+      },
+      "Set INSTABOX_API_KEY in ~/.config/somewhere/secrets.env and verify https://api.instabox.sh reachability.",
+    );
   }
 }
 
 export function createInstaboxProvider(options?: { apiBase?: string; operationPollMs?: number }): ComputeProviderApp<InstaboxConfig, InstaboxInstance> {
-  const apiBase = (options?.apiBase ?? DEFAULT_INSTABOX_API_BASE).replace(/\/+$/, "");
+  const apiBase = validateCloudBaseUrl(options?.apiBase ?? DEFAULT_INSTABOX_API_BASE, {
+    provider: "InstaBox",
+    label: "apiBase",
+  });
   const operationPollMs = options?.operationPollMs ?? 1000;
   return defineComputeProvider<InstaboxConfig, InstaboxInstance>({
     kind: "instabox",

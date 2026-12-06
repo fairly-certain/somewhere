@@ -1,0 +1,24 @@
+{
+  "provider": "fly-sprites",
+  "spec_source": "@fly/sprites (https://api.sprites.dev/v1 OpenAPI)",
+  "auth": "bearer",
+  "statuses": [
+    "cold",
+    "warm",
+    "running",
+    "suspended",
+    "error"
+  ],
+  "routes": [
+    "GET /v1/sprites",
+    "POST /v1/sprites",
+    "GET /v1/sprites/{name}",
+    "PUT /v1/sprites/{name}",
+    "DELETE /v1/sprites/{name}",
+    "POST /v1/sprites/{name}/exec",
+    "POST /v1/sprites/{name}/checkpoint",
+    "GET /v1/sprites/{name}/checkpoints",
+    "GET /v1/sprites/{name}/checkpoints/{id}",
+    "POST /v1/sprites/{name}/checkpoints/{id}/restore"
+  ]
+}

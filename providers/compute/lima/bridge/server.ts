@@ -9,30 +9,28 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import {
   chmodSync,
-  closeSync,
   existsSync,
-  fsyncSync,
   lstatSync,
-  mkdirSync,
-  openSync,
   readFileSync,
-  renameSync,
   unlinkSync,
-  writeFileSync,
 } from "node:fs";
 import { createConnection } from "node:net";
-import { homedir } from "node:os";
-import { dirname, join, posix } from "node:path";
+import { dirname, posix } from "node:path";
 import type { Server } from "bun";
 import {
+  ensurePrivateSocketDir,
   Reason,
+  resolveBridgeStatePath,
   State,
+  writeAtomicStateFile,
   type AllocationReceipt,
   type CaptureReceipt,
   type MachineState,
   type Resource,
   type TransitionReceipt,
 } from "../../../../sdk/ts/provider-sdk/src/index.ts";
+
+export { ensurePrivateSocketDir as ensureSocketDir };
 
 export function defaultLimaSocket(): string {
   const uid = typeof process.getuid === "function" ? process.getuid() : 0;
@@ -43,13 +41,7 @@ export function defaultLimaStateFile(
   unixSocket: string,
   env: Record<string, string | undefined> = process.env,
 ): string {
-  const stateBase = env.XDG_STATE_HOME?.trim() || join(homedir(), ".local", "state");
-  const stateDir = join(stateBase, "somewhere", "lima");
-  if (unixSocket === defaultLimaSocket()) {
-    return join(stateDir, "state.json");
-  }
-  const digest = createHash("sha256").update(unixSocket).digest("hex").slice(0, 12);
-  return join(stateDir, `state-${digest}.json`);
+  return resolveBridgeStatePath("lima", unixSocket, defaultLimaSocket(), undefined, env);
 }
 
 export const DEFAULT_LIMA_SOCKET = defaultLimaSocket();
@@ -364,30 +356,6 @@ export function validateLimaTemplate(template: string): string {
 }
 
 /**
- * Ensures a socket or state directory exists, is a real directory (not a symlink),
- * is owned by the current UID, and has permissions `0o700`.
- */
-export function ensureSocketDir(dir: string): void {
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
-  let st = lstatSync(dir);
-  if (st.isSymbolicLink() || !st.isDirectory()) {
-    throw new Error(`refusing to use insecure directory ${dir}: not a real directory`);
-  }
-  if (typeof process.getuid === "function" && st.uid !== process.getuid()) {
-    throw new Error(
-      `refusing to use directory ${dir} owned by uid ${st.uid} (expected ${process.getuid()})`,
-    );
-  }
-  if ((st.mode & 0o077) !== 0) {
-    chmodSync(dir, 0o700);
-    st = lstatSync(dir);
-    if (st.isSymbolicLink() || !st.isDirectory() || (st.mode & 0o077) !== 0) {
-      throw new Error(`refusing to use directory ${dir}: unable to enforce 0700 permissions`);
-    }
-  }
-}
-
-/**
  * Probes an existing Unix socket using lightweight `GET /v1/ping` (2s timeout).
  * Resolves `true` ONLY when `connect()` fails with `ECONNREFUSED` or `ENOENT` (definitely stale).
  * Rejects if a live bridge accepts the connection, if the probe times out, or on any other error.
@@ -492,9 +460,14 @@ function textErr(res: LimaExecResult): string {
 export async function startLimaBridge(options: LimaBridgeOptions = {}): Promise<RunningLimaBridge> {
   const unixSocket = options.unixSocket ?? DEFAULT_LIMA_SOCKET;
   const socketDir = dirname(unixSocket);
-  ensureSocketDir(socketDir);
-  const stateFile = options.stateFile ?? options.statePath ?? defaultLimaStateFile(unixSocket);
-  ensureSocketDir(dirname(stateFile));
+  ensurePrivateSocketDir(socketDir, unixSocket);
+  const stateFile = resolveBridgeStatePath(
+    "lima",
+    unixSocket,
+    DEFAULT_LIMA_SOCKET,
+    options.stateFile ?? options.statePath,
+  );
+  ensurePrivateSocketDir(dirname(stateFile));
   const guestHome = (options.guestHome ?? DEFAULT_LIMA_GUEST_HOME).replace(/\/+$/, "") || "/";
   const runner = options.runner ?? createLimactlRunner(options.limactlBin ?? "limactl");
   const pinnedInstance = options.instanceId;
@@ -574,8 +547,6 @@ export async function startLimaBridge(options: LimaBridgeOptions = {}): Promise<
   }
 
   const persistState = () => {
-    const dir = dirname(stateFile);
-    ensureSocketDir(dir);
     const snapshot: PersistedBridgeState = {
       version: 1,
       vms: [...vms.values()],
@@ -585,26 +556,7 @@ export async function startLimaBridge(options: LimaBridgeOptions = {}): Promise<
       pendingAllocations: [...pendingAllocations.entries()],
       pendingRestores: [...pendingRestores.entries()],
     };
-    const tmpPath = `${stateFile}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
-    const payload = Buffer.from(JSON.stringify(snapshot), "utf8");
-    const fd = openSync(tmpPath, "w", 0o600);
-    try {
-      writeFileSync(fd, payload);
-      fsyncSync(fd);
-    } finally {
-      closeSync(fd);
-    }
-    renameSync(tmpPath, stateFile);
-    try {
-      const dirFd = openSync(dir, "r");
-      try {
-        fsyncSync(dirFd);
-      } finally {
-        closeSync(dirFd);
-      }
-    } catch {
-      // Best-effort directory fsync.
-    }
+    writeAtomicStateFile(stateFile, snapshot);
   };
 
   const opMapKey = (instanceId: string, key: string): string => `${instanceId}\0${key}`;
