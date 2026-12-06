@@ -34,7 +34,7 @@ SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
 RUN apt-get update && \
     apt-get install -y --no-install-recommends \
-      dbus systemd systemd-sysv sudo ca-certificates curl git \
+      dbus systemd systemd-sysv sudo ca-certificates curl git libatomic1 \
       tar gzip xz-utils python3 ripgrep jq procps psmisc openssh-client && \
     rm -rf /var/lib/apt/lists/*
 
@@ -44,7 +44,7 @@ RUN case "$(dpkg --print-architecture)" in \
       arm64) mise_arch=arm64; mise_sha=cf2900bfb4279f8d8f8a19d5c27bf1bde826b3e742182f3f67511c588498c786 ;; \
       *) exit 1 ;; \
     esac && \
-    curl --fail --location --silent --show-error \
+    curl -4 --retry 3 --connect-timeout 10 --fail --location --silent --show-error \
       "https://github.com/jdx/mise/releases/download/v2026.11.9/mise-v2026.11.9-linux-${mise_arch}.tar.gz" -o /tmp/mise.tar.gz && \
     echo "$mise_sha  /tmp/mise.tar.gz" | sha256sum --check - && \
     tar -xzf /tmp/mise.tar.gz -C /tmp && \
