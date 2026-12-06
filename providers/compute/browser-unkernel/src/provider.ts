@@ -152,17 +152,8 @@ export class BrowserUnkernelInstance implements ComputeInstance {
     const curState = mapSpaceState(found!);
     admitVerb(action, target.resource, { kind: "listed", state: curState });
     const currentGen = found!.generation ?? 1;
-    if (target.generation !== undefined && currentGen !== target.generation) {
-      throw new Refusal(
-        Reason.SW_PROVIDER_TARGET_CHANGED,
-        `${target.resource} is at generation ${currentGen}, not ${target.generation}`,
-      )
-        .withAction(action)
-        .withResource(target.resource);
-    }
-
     const desired: "running" | "stopped" = action === "start" ? "running" : "stopped";
-    if (curState.kind === desired) {
+    if (curState.kind === desired && (target.generation === undefined || currentGen === target.generation)) {
       return {
         action,
         resource: spaceToResource(found!),
@@ -172,6 +163,9 @@ export class BrowserUnkernelInstance implements ComputeInstance {
       };
     }
 
+    // Send POST to bridge first even when `currentGen !== target.generation` so an idempotent
+    // retry of an already-applied transition replays its recorded 200 receipt instead of failing
+    // its own generation fence, while a genuinely stale generation returns 409 from the bridge.
     const res = await orUnknown(action, () =>
       this.net.http(DEST_BRIDGE, {
         method: "POST",

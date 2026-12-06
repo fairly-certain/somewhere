@@ -373,7 +373,19 @@ describe("browser-unkernel mobile/tablet bridge", () => {
       });
       expect(authReg.status).toBe(201);
 
-      // 5. /join-info returns joinUrl and qrSvgOrAscii
+      // 5. /join-info and /v1/* reject unauthenticated callers AND guest cookies on non-loopback TCP,
+      //    while accepting the controller bearer token
+      const unauthControl = await fetch(`${bridge.httpBase}/v1/spaces`);
+      expect(unauthControl.status).toBe(401);
+      const cookieControl = await fetch(`${bridge.httpBase}/v1/spaces`, {
+        headers: { cookie: cookiePair },
+      });
+      expect(cookieControl.status).toBe(401);
+      const cookieJoinInfo = await fetch(`${bridge.httpBase}/join-info`, {
+        headers: { cookie: cookiePair },
+      });
+      expect(cookieJoinInfo.status).toBe(401);
+
       const joinInfoRes = await fetch(`${bridge.httpBase}/join-info`, {
         headers: { authorization: `Bearer ${bridge.enrollToken!}` },
       });
@@ -519,9 +531,21 @@ describe("browser-unkernel mobile/tablet bridge", () => {
       expect(polled.rpc!.method).toBe("exec");
       expect(polled.rpc!.params.stdin_b64).toBe(Buffer.from(rawBytes).toString("base64"));
 
+      // Forged result from another guest session is rejected with 409
+      const forgedRes = await fetch(`${bridge.httpBase}/guest/result`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-guest-session": "wrong-secret" },
+        body: JSON.stringify({
+          id: "bin-tab",
+          rpc_id: polled.rpc!.id,
+          result: { exit_code: 0, stdout_b64: "", stderr_b64: "" },
+        }),
+      });
+      expect(forgedRes.status).toBe(409);
+
       const resultRes = await fetch(`${bridge.httpBase}/guest/result`, {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: { "content-type": "application/json", "x-guest-session": "s-bin" },
         body: JSON.stringify({
           id: "bin-tab",
           rpc_id: polled.rpc!.id,

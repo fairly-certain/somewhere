@@ -282,7 +282,9 @@ class ModalInstance implements ComputeInstance {
     private readonly baseUrl: string,
     runtimeOptions?: Omit<ModalProviderOptions, "base">,
   ) {
-    this.operationsLedgerEnabled = shouldUseOperationsLedger(baseUrl, runtimeOptions);
+    // Shipped Modal bridge (`providers/compute/modal/bridge/app.py`) implements `/v1/operations/{key}`
+    // and `preserve_id` in production, so keep ledger recovery enabled unless explicitly disabled in tests.
+    this.operationsLedgerEnabled = runtimeOptions?.disableOperationsLedger !== true;
     this.defaultSize = config.size ?? "small";
     this.defaultMemMiB = config.memory_mib ?? MODAL_TIERS[this.defaultSize].memory_mib;
     this.defaultTtlSeconds = config.timeout_seconds ?? DEFAULT_TTL_SECONDS;
@@ -987,7 +989,7 @@ class ModalInstance implements ComputeInstance {
       json: {
         name: targetName,
         from_snapshot_id: rawSnapId,
-        ...(preserveId && this.operationsLedgerEnabled ? { preserve_id: preserveId } : {}),
+        ...(preserveId ? { preserve_id: preserveId } : {}),
         cpu: this.config.cpu ?? tier.cpu,
         memory_mib: memoryMib,
         timeout_seconds: Math.max(60, Math.round(cx.ttlSeconds ?? this.defaultTtlSeconds)),

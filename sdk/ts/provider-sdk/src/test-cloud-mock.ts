@@ -103,9 +103,14 @@ export async function portableShellExec(
     if (commandOrArgv.length === 0) {
       throw new RangeError("portableShellExec requires a non-empty argv");
     }
-    argv = commandOrArgv.map((part, idx) =>
-      idx === 0 && part === "/bin/true" ? "true" : rewritePortableBinTrue(part),
-    );
+    const first = commandOrArgv[0] ?? "";
+    const isShellDashC =
+      commandOrArgv[1] === "-c" && /^(?:\/(?:usr\/)?bin\/)?(?:sh|bash)$/.test(first);
+    argv = commandOrArgv.map((part, idx) => {
+      if (idx === 0 && part === "/bin/true") return "true";
+      if (idx === 2 && isShellDashC) return rewritePortableBinTrue(part);
+      return part;
+    });
   }
 
   const proc = Bun.spawn(argv, {
@@ -514,8 +519,9 @@ export async function createMockCloudServer(
   const addr = server.address();
   const actualPort = typeof addr === "object" && addr ? addr.port : bindPort;
 
+  const urlHost = host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
   return {
-    baseUrl: `${useTls ? "https" : "http"}://${host}:${actualPort}`,
+    baseUrl: `${useTls ? "https" : "http"}://${urlHost}:${actualPort}`,
     port: actualPort,
     token,
     caPath: tlsCreds?.caPath,

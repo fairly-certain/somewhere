@@ -282,8 +282,19 @@ function mapE2bState(raw?: string): MachineState {
   return State.moving(raw ?? "starting");
 }
 
+const SW_RESOURCE_ID_META = "sw.resource_id";
+const SW_GENERATION_META = "sw.generation";
+
 function sandboxForgeName(sb: E2bSandbox): string {
   return sb.metadata?.[NAME_META] ?? sb.alias ?? sb.sandboxID;
+}
+
+function sandboxResourceId(sb: E2bSandbox): string {
+  return sb.metadata?.[SW_RESOURCE_ID_META] || sb.sandboxID;
+}
+
+function sandboxGeneration(sb: E2bSandbox): number {
+  return Math.max(sb.generation ?? 1, Number(sb.metadata?.[SW_GENERATION_META] ?? 0) || 1);
 }
 
 function sandboxToResource(
@@ -295,10 +306,10 @@ function sandboxToResource(
   const state = mapE2bState(sb.state);
   const meta = cleanMetadata(sb.metadata);
   return {
-    id: sb.sandboxID,
+    id: sandboxResourceId(sb),
     name: sandboxForgeName(sb),
     external_id: sb.sandboxID,
-    generation: sb.generation ?? 1,
+    generation: sandboxGeneration(sb),
     state,
     platform: { os: "linux", arch: "amd64" },
     memory_mib: sb.memoryMB ?? defaultMemMiB,
@@ -336,24 +347,38 @@ class E2bInstance implements ComputeInstance {
   ) {
     this.operationsLedgerEnabled = shouldUseOperationsLedger(apiBase, runtimeOptions);
     this.effectiveApiBase = (config.api_base?.trim() || apiBase).replace(/\/+$/, "");
-    this.effectiveDomain =
-      normalizeE2bDomain(config.envd_domain) ??
-      normalizeE2bDomain(config.domain) ??
-      (envdBase !== DEFAULT_E2B_ENVD_BASE ? normalizeE2bDomain(envdBase) : undefined) ??
-      "e2b.app";
+    const configuredDomain = normalizeE2bDomain(config.envd_domain) ?? normalizeE2bDomain(config.domain);
+    const manifestDomain =
+      (envdBase !== DEFAULT_E2B_ENVD_BASE ? normalizeE2bDomain(envdBase) : undefined) ?? "e2b.app";
+    if (configuredDomain && configuredDomain !== manifestDomain && !configuredDomain.endsWith(`.${manifestDomain}`)) {
+      throw new Refusal(
+        Reason.SW_PROVIDER_CONFIGURATION,
+        `e2b domain '${configuredDomain}' does not match broker destination '${envdBase}'; set SW_E2B_ENVD_BASE=https://${configuredDomain} so brokered envd traffic routes to the configured domain`,
+      );
+    }
+    this.effectiveDomain = configuredDomain ?? manifestDomain;
     let prefix = "";
     if (config.api_base?.trim()) {
+      let manifestUrl: URL;
+      let cfgUrl: URL;
       try {
-        const manifestUrl = new URL(apiBase);
-        const cfgUrl = new URL(config.api_base.trim());
-        const manifestPath = manifestUrl.pathname.replace(/\/+$/, "");
-        const cfgPath = cfgUrl.pathname.replace(/\/+$/, "");
-        if (manifestUrl.origin === cfgUrl.origin && manifestPath === "" && cfgPath.length > 0) {
-          prefix = cfgPath;
-        }
+        manifestUrl = new URL(apiBase);
+        cfgUrl = new URL(config.api_base.trim());
       } catch {
-        // Ignore malformed URLs; validation surfaces on request.
+        throw new Refusal(
+          Reason.SW_PROVIDER_CONFIGURATION,
+          `invalid e2b api_base URL '${config.api_base.trim()}'`,
+        );
       }
+      const manifestPath = manifestUrl.pathname.replace(/\/+$/, "");
+      const cfgPath = cfgUrl.pathname.replace(/\/+$/, "");
+      if (cfgUrl.origin !== manifestUrl.origin || (manifestPath !== "" && cfgPath !== manifestPath && !cfgPath.startsWith(`${manifestPath}/`))) {
+        throw new Refusal(
+          Reason.SW_PROVIDER_CONFIGURATION,
+          `e2b api_base '${config.api_base.trim()}' does not match broker destination '${apiBase}'; set SW_E2B_API_BASE=${cfgUrl.origin}${cfgPath} so brokered API calls target the same origin`,
+        );
+      }
+      prefix = cfgPath.slice(manifestPath.length);
     }
     this.apiPathPrefix = prefix;
     this.defaultTtlSeconds = config.timeout_seconds ?? DEFAULT_TTL_SECONDS;
@@ -420,13 +445,8 @@ class E2bInstance implements ComputeInstance {
         if (teamId) return { kind: "e2b", accountId: teamId };
       }
     } catch {
-      // Fall back to non-secret endpoint/region scope.
-    }
-    try {
-      const host = new URL(this.effectiveApiBase).host;
-      if (host) return { kind: "e2b", accountId: `${host}${this.config.region?.trim() ? `:${this.config.region.trim()}` : ""}` };
-    } catch {
-      // Ignore malformed URL.
+      // Leave accountIdentity undefined when /teams cannot identify the account so
+      // distinct API keys on the same host are never merged into one spend scope.
     }
     return undefined;
   }
@@ -709,7 +729,7 @@ class E2bInstance implements ComputeInstance {
     }
 
     const owned = await orUnknown("delete", async () => (await this.listSandboxes(cx.signal)).owned);
-    let target = owned.find((sb) => sb.sandboxID === request.id);
+    let target = owned.find((sb) => sb.sandboxID === request.id || sandboxResourceId(sb) === request.id);
     if (!target) {
       throw new Refusal(Reason.SW_PROVIDER_TARGET_ABSENT, `the instance lists no sandbox with ID ${request.id}`)
         .withAction("delete")
@@ -729,8 +749,8 @@ class E2bInstance implements ComputeInstance {
     }
     const targetName = sandboxForgeName(target);
     admitVerb("delete", targetName, { kind: "listed", state: mapE2bState(target.state) });
-    if ((target.generation ?? 1) !== request.generation) {
-      throw new Refusal(Reason.SW_PROVIDER_TARGET_CHANGED, `${targetName} is at generation ${target.generation ?? 1}, not ${request.generation}`)
+    if (sandboxGeneration(target) !== request.generation) {
+      throw new Refusal(Reason.SW_PROVIDER_TARGET_CHANGED, `${targetName} is at generation ${sandboxGeneration(target)}, not ${request.generation}`)
         .withAction("delete")
         .withResource(targetName);
     }
@@ -1259,8 +1279,8 @@ class E2bInstance implements ComputeInstance {
         preserveId = priorDeletedId;
       } else {
         admitRestoreInto(request.into, { kind: "listed", state: mapE2bState(existing.state) });
-        if ((existing.generation ?? 1) !== request.into.in_place.generation) {
-          throw new Refusal(Reason.SW_PROVIDER_TARGET_CHANGED, `${targetName} is at generation ${existing.generation ?? 1}, not ${request.into.in_place.generation}`)
+        if (sandboxGeneration(existing) !== request.into.in_place.generation) {
+          throw new Refusal(Reason.SW_PROVIDER_TARGET_CHANGED, `${targetName} is at generation ${sandboxGeneration(existing)}, not ${request.into.in_place.generation}`)
             .withAction("restore")
             .withResource(targetName);
         }
@@ -1280,9 +1300,10 @@ class E2bInstance implements ComputeInstance {
             bytesSent: true,
           });
         }
+        const logicalId = sandboxResourceId(existing);
         this.envdTokens.delete(existing.sandboxID);
-        this.inPlaceRestoreDeletes.set(cx.key, { targetName, sandboxID: existing.sandboxID });
-        preserveId = existing.sandboxID;
+        this.inPlaceRestoreDeletes.set(cx.key, { targetName, sandboxID: logicalId });
+        preserveId = logicalId;
       }
     } else {
       targetName = request.into.new.name;
@@ -1296,6 +1317,10 @@ class E2bInstance implements ComputeInstance {
     }
 
     const metadata = this.resolveMetadata(cx, targetName);
+    if (preserveId && "in_place" in request.into) {
+      metadata[SW_RESOURCE_ID_META] = preserveId;
+      metadata[SW_GENERATION_META] = String(request.into.in_place.generation + 1);
+    }
     const res = await this.apiHttp("restore", {
       method: "POST",
       path: "/sandboxes",

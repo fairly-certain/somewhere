@@ -1664,21 +1664,27 @@ class BoatInstance implements ComputeInstance {
         const snapName = savedSnapshotNameFor(this.instanceId, cx.key);
         try {
           const got = await this.getSavedSnapshot(snapName, cx.signal);
-          if (got.found && got.snapshot.status !== "failed") {
-            const snap = got.snapshot;
-            const resource = await this.resolveCaptureResource(
-              attempted.request.resource,
-              snap.sourceSandboxId ?? snap.sandbox_id ?? attempted.request.resource,
-              attempted.request.generation ?? 1,
-              cx.signal,
-            );
-            return FoundResult.completedCaptured({
-              action: "checkpoint",
-              capture: snap.name,
-              resource,
-              repeated: true,
-              native: sanitizeSandboxForReceipt(snap),
-            });
+          if (got.found) {
+            const st = (got.snapshot.status ?? "").toLowerCase();
+            if (st === "saving" || st === "pending" || st === "creating") {
+              return FoundResult.unknown(`boat.dev saved snapshot ${snapName} is still ${got.snapshot.status}`);
+            }
+            if (st !== "failed" && st !== "error") {
+              const snap = got.snapshot;
+              const resource = await this.resolveCaptureResource(
+                attempted.request.resource,
+                snap.sourceSandboxId ?? snap.sandbox_id ?? attempted.request.resource,
+                attempted.request.generation ?? 1,
+                cx.signal,
+              );
+              return FoundResult.completedCaptured({
+                action: "checkpoint",
+                capture: snap.name,
+                resource,
+                repeated: true,
+                native: sanitizeSandboxForReceipt(snap),
+              });
+            }
           }
           return FoundResult.absent(`boat.dev holds no saved snapshot ${snapName}`);
         } catch {

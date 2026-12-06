@@ -669,7 +669,7 @@ describe("provider-e2b manifest, ConnectRPC framing, and lifecycle", () => {
       );
 
       const acct = await inst.accountIdentity!({ instance: "novita-1", clock, signal: new AbortController().signal });
-      expect(acct).toEqual({ kind: "e2b", accountId: "api.novita.ai" });
+      expect(acct).toBeUndefined();
 
       const fx = (key: string) => ({
         attempt: { operation: key, restart: 0, fence: 1 },
@@ -745,5 +745,20 @@ describe("provider-e2b manifest, ConnectRPC framing, and lifecycle", () => {
     expect(ready.holds).toBe(true);
     expect(ready.detail).toContain("api.novita.ai");
     expect(seenPrefixed[0]).toBe("/v1/v2/sandboxes?state=running,paused");
+
+    // Cross-origin api_base or mismatched domain against default manifest refuses at configure()
+    const defaultApp = createE2bProvider();
+    expect(() =>
+      defaultApp.spec.configure(
+        { api_base: "https://api.novita.ai/v1" },
+        { instance: "bad-origin", clock: { now: () => new Date(), isManual: () => false }, net: {} as unknown as Net },
+      ),
+    ).toThrow(/SW_E2B_API_BASE/);
+    expect(() =>
+      defaultApp.spec.configure(
+        { envd_domain: "sandbox.novita.ai" },
+        { instance: "bad-domain", clock: { now: () => new Date(), isManual: () => false }, net: {} as unknown as Net },
+      ),
+    ).toThrow(/SW_E2B_ENVD_BASE/);
   });
 });

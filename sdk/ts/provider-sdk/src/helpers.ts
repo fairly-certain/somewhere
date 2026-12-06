@@ -288,13 +288,30 @@ export interface OperationsLedgerOptions {
 }
 
 /**
- * True when `rawUrl` targets a loopback address (`127.0.0.1`, `localhost`, `*.localhost`, or `::1`).
+ * Formats a hostname or IP literal for URL construction, bracketing bare IPv6 literals.
+ */
+export function formatUrlHost(host: string): string {
+  const trimmed = host.trim();
+  if (trimmed.includes(":") && !trimmed.startsWith("[")) {
+    return `[${trimmed}]`;
+  }
+  return trimmed;
+}
+
+/**
+ * True when `rawUrl` targets a loopback address (`127.0.0.0/8`, `localhost`, `*.localhost`, or `::1`).
  */
 export function isLoopbackUrl(rawUrl: string | undefined): boolean {
   if (!rawUrl) return false;
   try {
-    const host = new URL(rawUrl).hostname.toLowerCase();
-    return host === "127.0.0.1" || host === "localhost" || host === "::1" || host === "[::1]" || host.endsWith(".localhost");
+    const host = new URL(rawUrl).hostname.toLowerCase().replace(/^\[|\]$/g, "");
+    if (host === "localhost" || host === "::1" || host.endsWith(".localhost")) {
+      return true;
+    }
+    if (/^127(?:\.\d{1,3}){3}$/.test(host)) {
+      return host.split(".").every((octet) => Number(octet) <= 255);
+    }
+    return false;
   } catch {
     return false;
   }

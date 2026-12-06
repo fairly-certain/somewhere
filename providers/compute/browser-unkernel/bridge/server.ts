@@ -36,9 +36,20 @@ function parseCookies(cookieHeader: string | null): Record<string, string> {
     if (idx <= 0) continue;
     const k = part.slice(0, idx).trim();
     const v = part.slice(idx + 1).trim();
-    if (k) out[k] = decodeURIComponent(v);
+    if (k) {
+      try {
+        out[k] = decodeURIComponent(v);
+      } catch {
+        out[k] = v;
+      }
+    }
   }
   return out;
+}
+
+function formatUrlHost(host: string): string {
+  const trimmed = host.trim();
+  return trimmed.includes(":") && !trimmed.startsWith("[") ? `[${trimmed}]` : trimmed;
 }
 
 /**
@@ -283,6 +294,14 @@ export function startBrowserBridge(options: BrowserBridgeOptions = {}): RunningB
     for (const [id, space] of spaces) {
       if (currentMs - space.lastHeartbeatMs >= leaseTtlMs) {
         spaces.delete(id);
+        if (space.ws) {
+          try {
+            space.ws.close(4008, "lease expired");
+          } catch {
+            // Socket already closed.
+          }
+          space.ws = undefined;
+        }
         for (const waiter of space.pollWaiters.splice(0)) waiter(null);
         for (const [rpcId, entry] of pending) {
           if (entry.spaceId === id) {
@@ -317,6 +336,32 @@ export function startBrowserBridge(options: BrowserBridgeOptions = {}): RunningB
   function extractSessionCookie(req: Request): string | undefined {
     const cookies = parseCookies(req.headers.get("cookie"));
     return cookies[SESSION_COOKIE_NAME];
+  }
+
+  function isControllerAuthorized(req: Request, isUnixControlPlane: boolean): boolean {
+    if (isUnixControlPlane) return true;
+    // Reject cross-site browser requests (e.g. text/plain CSRF to loopback)
+    const secFetchSite = req.headers.get("sec-fetch-site")?.toLowerCase();
+    if (secFetchSite === "cross-site") return false;
+    if (!authRequired) return true;
+    // On non-loopback / token-protected bridges, control-plane & /join-info require the bearer
+    // token explicitly (guest session cookies are NOT accepted for controller endpoints).
+    return isValidEnrollToken(extractBearerToken(req));
+  }
+
+  function hasMatchingOrigin(req: Request, url: URL): boolean {
+    const origin = req.headers.get("origin");
+    if (!origin) return true;
+    if (origin === url.origin) return true;
+    const pubBase = options.publicBaseUrl ?? process.env.BRIDGE_PUBLIC_BASE;
+    if (pubBase) {
+      try {
+        if (origin === new URL(pubBase).origin) return true;
+      } catch {
+        // Ignore malformed publicBaseUrl.
+      }
+    }
+    return false;
   }
 
   function isValidEnrollToken(candidate: string | null | undefined): boolean {
@@ -416,6 +461,8 @@ export function startBrowserBridge(options: BrowserBridgeOptions = {}): RunningB
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         pending.delete(rpcId);
+        const qIdx = space.rpcQueue.findIndex((q) => q.id === rpcId);
+        if (qIdx >= 0) space.rpcQueue.splice(qIdx, 1);
         reject(new Error(`RPC ${method} timed out after ${timeoutMs}ms (tab may be backgrounded/suspended)`));
       }, timeoutMs);
       pending.set(rpcId, { spaceId: space.id, resolve, reject, timer });
@@ -452,6 +499,10 @@ export function startBrowserBridge(options: BrowserBridgeOptions = {}): RunningB
           );
         }
       }
+      if (validSessions.size >= 1024) {
+        const oldest = validSessions.values().next().value;
+        if (oldest) validSessions.delete(oldest);
+      }
       const sessionSecret = `sess_${randomBytes(24).toString("hex")}`;
       validSessions.add(sessionSecret);
       const isSecure =
@@ -464,19 +515,17 @@ export function startBrowserBridge(options: BrowserBridgeOptions = {}): RunningB
           "Content-Type": "text/html; charset=utf-8",
           "Set-Cookie": cookie,
           "Cache-Control": "no-store",
+          "Referrer-Policy": "no-referrer",
         }),
       });
     }
 
-    // 2. Enrollment info endpoint (join URL + QR SVG)
+    // 2. Enrollment info endpoint (join URL + QR SVG) — controller-only when authRequired
     if (pathname === "/join-info" && req.method === "GET") {
-      if (!isUnixControlPlane && authRequired) {
-        const auth = isGuestAuthorized(req, url);
-        if (!auth.ok) {
-          return jsonResponse({ error: "unauthorized", message: "authorization required for /join-info" }, 401);
-        }
+      if (!isControllerAuthorized(req, isUnixControlPlane)) {
+        return jsonResponse({ error: "unauthorized", message: "controller bearer token or unix socket required for /join-info" }, 401);
       }
-      const advertisedHost = host === "0.0.0.0" || host === "::" ? "127.0.0.1" : host;
+      const advertisedHost = host === "0.0.0.0" || host === "::" ? "127.0.0.1" : formatUrlHost(host);
       const baseOrigin = (options.publicBaseUrl ?? process.env.BRIDGE_PUBLIC_BASE ?? `http://${advertisedHost}:${server.port}`).replace(/\/+$/, "");
       const joinUrl = enrollToken
         ? `${baseOrigin}/join?token=${encodeURIComponent(enrollToken)}`
@@ -490,6 +539,9 @@ export function startBrowserBridge(options: BrowserBridgeOptions = {}): RunningB
 
     // 3. Reverse WebSocket endpoint for browser tabs
     if (pathname === "/ws/space") {
+      if (!hasMatchingOrigin(req, url)) {
+        return jsonResponse({ error: "forbidden", message: "cross-origin WebSocket upgrade rejected" }, 403);
+      }
       const auth = isGuestAuthorized(req, url);
       if (!auth.ok) {
         return jsonResponse({ error: "unauthorized", message: "enrollment cookie or bearer token required" }, 401);
@@ -498,7 +550,6 @@ export function startBrowserBridge(options: BrowserBridgeOptions = {}): RunningB
       const sessionSecret =
         url.searchParams.get("session") ??
         req.headers.get("x-guest-session") ??
-        auth.sessionCookie ??
         `gs_${randomBytes(16).toString("hex")}`;
       pruneExpiredSpaces();
       const existing = spaces.get(requestedId);
@@ -539,7 +590,6 @@ export function startBrowserBridge(options: BrowserBridgeOptions = {}): RunningB
         const sessionSecret =
           body.session_secret ??
           req.headers.get("x-guest-session") ??
-          auth.sessionCookie ??
           `gs_${randomBytes(16).toString("hex")}`;
         const reg = registerOrRefreshSpace({
           id,
@@ -582,8 +632,8 @@ export function startBrowserBridge(options: BrowserBridgeOptions = {}): RunningB
         if (!space) {
           return jsonResponse({ error: "not_found", message: `guest '${body.id}' not registered` }, 404);
         }
-        const callerSecret = body.session_secret ?? req.headers.get("x-guest-session") ?? auth.sessionCookie;
-        if (callerSecret && !timingSafeStringEqual(space.sessionSecret, callerSecret)) {
+        const callerSecret = body.session_secret ?? req.headers.get("x-guest-session");
+        if (!callerSecret || !timingSafeStringEqual(space.sessionSecret, callerSecret)) {
           return jsonResponse({ error: "conflict", message: `session mismatch for guest '${space.id}'` }, 409);
         }
         const nowMs = now();
@@ -591,11 +641,13 @@ export function startBrowserBridge(options: BrowserBridgeOptions = {}): RunningB
         space.lastHeartbeatAt = new Date(nowMs).toISOString();
         if (typeof body.visibility === "string") {
           space.visibility = body.visibility;
-          const nextState = body.visibility === "hidden" ? "paused" : "running";
-          if (space.state !== nextState) {
-            space.state = nextState;
-            space.generation++;
-            lastGenerationById.set(space.id, space.generation);
+          if (space.state !== "stopped") {
+            const nextState = body.visibility === "hidden" ? "paused" : "running";
+            if (space.state !== nextState) {
+              space.state = nextState;
+              space.generation++;
+              lastGenerationById.set(space.id, space.generation);
+            }
           }
         }
         return jsonResponse({ ok: true, id: space.id, generation: space.generation, lease_ttl_ms: leaseTtlMs });
@@ -611,15 +663,15 @@ export function startBrowserBridge(options: BrowserBridgeOptions = {}): RunningB
         if (!body.id) return jsonResponse({ error: "invalid_arguments", message: "missing id" }, 400);
         const space = resolveSpace(body.id);
         if (!space) return jsonResponse({ error: "not_found", message: `guest '${body.id}' not registered` }, 404);
-        const callerSecret = body.session_secret ?? req.headers.get("x-guest-session") ?? auth.sessionCookie;
-        if (callerSecret && !timingSafeStringEqual(space.sessionSecret, callerSecret)) {
+        const callerSecret = body.session_secret ?? req.headers.get("x-guest-session");
+        if (!callerSecret || !timingSafeStringEqual(space.sessionSecret, callerSecret)) {
           return jsonResponse({ error: "conflict", message: `session mismatch for guest '${space.id}'` }, 409);
         }
         const prev = space.state;
         if (body.visibility !== undefined) space.visibility = body.visibility;
         if (body.state !== undefined) {
           space.state = body.state;
-        } else if (body.visibility !== undefined) {
+        } else if (body.visibility !== undefined && space.state !== "stopped") {
           space.state = body.visibility === "hidden" ? "paused" : "running";
         }
         if (space.state !== prev) {
@@ -637,16 +689,18 @@ export function startBrowserBridge(options: BrowserBridgeOptions = {}): RunningB
         if (!id) return jsonResponse({ error: "invalid_arguments", message: "missing id query param" }, 400);
         const space = resolveSpace(id);
         if (!space) return jsonResponse({ error: "not_found", message: `guest '${id}' not registered` }, 404);
-        const callerSecret = req.headers.get("x-guest-session") ?? url.searchParams.get("session_secret") ?? auth.sessionCookie;
-        if (callerSecret && !timingSafeStringEqual(space.sessionSecret, callerSecret)) {
+        const callerSecret = req.headers.get("x-guest-session") ?? url.searchParams.get("session_secret");
+        if (!callerSecret || !timingSafeStringEqual(space.sessionSecret, callerSecret)) {
           return jsonResponse({ error: "conflict", message: `session mismatch for guest '${space.id}'` }, 409);
         }
         const nowMs = now();
         space.lastHeartbeatMs = nowMs;
         space.lastHeartbeatAt = new Date(nowMs).toISOString();
 
-        const queued = space.rpcQueue.shift();
-        if (queued) return jsonResponse({ rpc: queued });
+        while (space.rpcQueue.length > 0) {
+          const queued = space.rpcQueue.shift()!;
+          if (pending.has(queued.id)) return jsonResponse({ rpc: queued });
+        }
 
         const waitMs = Math.min(25_000, Math.max(0, Number(url.searchParams.get("wait_ms") ?? 0)));
         if (waitMs <= 0) return jsonResponse({ rpc: null });
@@ -669,6 +723,7 @@ export function startBrowserBridge(options: BrowserBridgeOptions = {}): RunningB
       if (pathname === "/guest/result" && req.method === "POST") {
         const body = (await req.json().catch(() => ({}))) as {
           id?: string;
+          session_secret?: string;
           rpc_id?: string;
           result?: unknown;
           error?: string;
@@ -676,6 +731,16 @@ export function startBrowserBridge(options: BrowserBridgeOptions = {}): RunningB
         if (!body.rpc_id) return jsonResponse({ error: "invalid_arguments", message: "missing rpc_id" }, 400);
         const entry = pending.get(body.rpc_id);
         if (!entry) return jsonResponse({ error: "not_found", message: `no pending RPC ${body.rpc_id}` }, 404);
+        const ownerSpace = spaces.get(entry.spaceId);
+        const callerSecret = body.session_secret ?? req.headers.get("x-guest-session");
+        if (
+          (body.id && sanitizeSpaceId(body.id) !== entry.spaceId) ||
+          !ownerSpace ||
+          !callerSecret ||
+          !timingSafeStringEqual(ownerSpace.sessionSecret, callerSecret)
+        ) {
+          return jsonResponse({ error: "conflict", message: `session mismatch for RPC ${body.rpc_id}` }, 409);
+        }
         pending.delete(body.rpc_id);
         clearTimeout(entry.timer);
         if (body.error) {
@@ -700,7 +765,7 @@ export function startBrowserBridge(options: BrowserBridgeOptions = {}): RunningB
     if (pathname.startsWith("/unkernel/")) {
       const rel = normalize(pathname.slice("/unkernel/".length)).replace(/^(\.\.\/)+/, "");
       const full = join(UNKERNEL_DIST, rel);
-      if (!full.startsWith(UNKERNEL_DIST)) {
+      if (full !== UNKERNEL_DIST && !full.startsWith(`${UNKERNEL_DIST}/`)) {
         return new Response("Forbidden", { status: 403 });
       }
       return serveFileWithRange(req, full, mimeFor(full));
@@ -711,7 +776,15 @@ export function startBrowserBridge(options: BrowserBridgeOptions = {}): RunningB
       return serveFileWithRange(req, alpinePath, "application/octet-stream");
     }
 
-    // 8. Somewhere-shaped REST control plane
+    // 8. Somewhere-shaped REST control plane — require Unix control socket or controller bearer token
+    if (pathname.startsWith("/v1/")) {
+      if (!isControllerAuthorized(req, isUnixControlPlane)) {
+        return jsonResponse(
+          { error: "unauthorized", message: "control-plane routes require Unix socket or controller bearer token" },
+          401,
+        );
+      }
+    }
     if (pathname === "/v1/health" && req.method === "GET") {
       pruneExpiredSpaces();
       return jsonResponse({ ok: true, spaces: spaces.size, lease_ttl_ms: leaseTtlMs });
@@ -740,8 +813,9 @@ export function startBrowserBridge(options: BrowserBridgeOptions = {}): RunningB
       try {
         if ((action === "start" || action === "stop") && req.method === "POST") {
           const idemKey = req.headers.get("idempotency-key") ?? undefined;
-          if (idemKey && transitionOps.has(idemKey)) {
-            const prev = transitionOps.get(idemKey)!;
+          const scopedIdemKey = idemKey ? `${space.id}:${action}:${idemKey}` : undefined;
+          if (scopedIdemKey && transitionOps.has(scopedIdemKey)) {
+            const prev = transitionOps.get(scopedIdemKey)!;
             return jsonResponse(prev, 200, { "idempotent-replayed": "true" });
           }
           const body = (await req.json().catch(() => ({}))) as { expected_generation?: number };
@@ -770,7 +844,13 @@ export function startBrowserBridge(options: BrowserBridgeOptions = {}): RunningB
           }
           const summary = summarizeSpace(space);
           const payload: RecordedTransitionOp = { space: summary, changed };
-          if (idemKey) transitionOps.set(idemKey, payload);
+          if (scopedIdemKey) {
+            if (transitionOps.size >= 512) {
+              const oldest = transitionOps.keys().next().value;
+              if (oldest) transitionOps.delete(oldest);
+            }
+            transitionOps.set(scopedIdemKey, payload);
+          }
           return jsonResponse(payload, 200);
         }
 
@@ -889,9 +969,15 @@ export function startBrowserBridge(options: BrowserBridgeOptions = {}): RunningB
             path: subPath,
             body: bodyText,
           })) as { status: number; headers: Record<string, string>; body: string };
+          const safeHeaders: Record<string, string> = {};
+          for (const [hk, hv] of Object.entries(result.headers ?? {})) {
+            const lk = hk.toLowerCase();
+            if (lk === "set-cookie" || lk === "set-cookie2") continue;
+            safeHeaders[hk] = hv;
+          }
           return new Response(result.body, {
             status: result.status,
-            headers: result.headers,
+            headers: safeHeaders,
           });
         }
       } catch (err) {
@@ -941,12 +1027,14 @@ export function startBrowserBridge(options: BrowserBridgeOptions = {}): RunningB
         const nowIso = new Date(nowMs).toISOString();
 
         if (msg.type === "ready") {
-          const nextState = msg.visibility === "hidden" ? "paused" : "running";
-          if (space.state !== nextState && (space.state === "paused" || space.state === "stopped")) {
-            space.generation++;
-            lastGenerationById.set(space.id, space.generation);
+          if (space.state !== "stopped") {
+            const nextState = msg.visibility === "hidden" ? "paused" : "running";
+            if (space.state !== nextState && space.state === "paused") {
+              space.generation++;
+              lastGenerationById.set(space.id, space.generation);
+            }
+            space.state = nextState;
           }
-          space.state = nextState;
           space.bootMs = typeof msg.bootMs === "number" ? msg.bootMs : null;
           space.distro = typeof msg.distro === "string" ? msg.distro : "alpine";
           space.userAgent = typeof msg.userAgent === "string" ? msg.userAgent : "";
@@ -959,11 +1047,13 @@ export function startBrowserBridge(options: BrowserBridgeOptions = {}): RunningB
 
         if (msg.type === "state") {
           space.visibility = typeof msg.visibility === "string" ? msg.visibility : space.visibility;
-          const nextState = space.visibility === "hidden" ? "paused" : "running";
-          if (space.state !== nextState) {
-            space.state = nextState;
-            space.generation++;
-            lastGenerationById.set(space.id, space.generation);
+          if (space.state !== "stopped") {
+            const nextState = space.visibility === "hidden" ? "paused" : "running";
+            if (space.state !== nextState) {
+              space.state = nextState;
+              space.generation++;
+              lastGenerationById.set(space.id, space.generation);
+            }
           }
           space.lastHeartbeatMs = nowMs;
           space.lastHeartbeatAt = nowIso;
@@ -978,7 +1068,7 @@ export function startBrowserBridge(options: BrowserBridgeOptions = {}): RunningB
 
         if (msg.type === "rpc_result" && typeof msg.id === "string") {
           const entry = pending.get(msg.id);
-          if (!entry) return;
+          if (!entry || entry.spaceId !== space.id) return;
           pending.delete(msg.id);
           clearTimeout(entry.timer);
           if (msg.error) {
@@ -1013,7 +1103,7 @@ export function startBrowserBridge(options: BrowserBridgeOptions = {}): RunningB
     });
   }
 
-  const advertisedHost = host === "0.0.0.0" || host === "::" ? "127.0.0.1" : host;
+  const advertisedHost = host === "0.0.0.0" || host === "::" ? "127.0.0.1" : formatUrlHost(host);
   const httpBase = `http://${advertisedHost}:${server.port}`;
 
   return {

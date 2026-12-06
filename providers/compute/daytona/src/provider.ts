@@ -242,17 +242,28 @@ function mapDaytonaState(raw: string): MachineState {
   return State.moving(raw || "pending");
 }
 
+const SW_RESOURCE_ID_LABEL = "sw.resource_id";
+const SW_GENERATION_LABEL = "sw.generation";
+
 function sandboxForgeName(sb: DaytonaSandbox): string {
   return sb.labels?.[NAME_LABEL] ?? sb.name ?? sb.id;
+}
+
+function sandboxResourceId(sb: DaytonaSandbox): string {
+  return sb.labels?.[SW_RESOURCE_ID_LABEL] || sb.id;
+}
+
+function sandboxGeneration(sb: DaytonaSandbox): number {
+  return Math.max(sb.generation ?? 1, Number(sb.labels?.[SW_GENERATION_LABEL] ?? 0) || 1);
 }
 
 function sandboxToResource(sb: DaytonaSandbox, defaultMemMiB: number, address?: string): Resource {
   const meta = cleanMetadata(sb.labels);
   return {
-    id: sb.id,
+    id: sandboxResourceId(sb),
     name: sandboxForgeName(sb),
     external_id: sb.id,
-    generation: sb.generation ?? 1,
+    generation: sandboxGeneration(sb),
     state: mapDaytonaState(sb.state),
     platform: { os: "linux", arch: "amd64" },
     memory_mib: typeof sb.memory === "number" && sb.memory > 0 ? Math.round(sb.memory * 1024) : defaultMemMiB,
@@ -815,7 +826,7 @@ class DaytonaInstance implements ComputeInstance {
     }
 
     const sandboxes = await orUnknown("delete", async () => (await this.listSandboxes(cx.signal)).sandboxes);
-    let target = sandboxes.find((sb) => sb.id === request.id);
+    let target = sandboxes.find((sb) => sb.id === request.id || sandboxResourceId(sb) === request.id);
     let fromDirectGet = false;
     if (!target) {
       const direct = await orUnknown("delete", () =>
@@ -842,8 +853,8 @@ class DaytonaInstance implements ComputeInstance {
     }
     const targetName = sandboxForgeName(target);
     admitVerb("delete", targetName, { kind: "listed", state: mapDaytonaState(target.state) });
-    if ((target.generation ?? 1) !== request.generation) {
-      throw new Refusal(Reason.SW_PROVIDER_TARGET_CHANGED, `${targetName} is at generation ${target.generation ?? 1}, not ${request.generation}`)
+    if (sandboxGeneration(target) !== request.generation) {
+      throw new Refusal(Reason.SW_PROVIDER_TARGET_CHANGED, `${targetName} is at generation ${sandboxGeneration(target)}, not ${request.generation}`)
         .withAction("delete")
         .withResource(targetName);
     }
@@ -1297,8 +1308,8 @@ class DaytonaInstance implements ComputeInstance {
         existing = await this.lookupCachedSandboxByName(targetName, cx.signal, { isWrite: true, action: "restore" });
       }
       admitRestoreInto(request.into, existing ? { kind: "listed", state: mapDaytonaState(existing.state) } : { kind: "unlisted" });
-      if (existing && (existing.generation ?? 1) !== request.into.in_place.generation) {
-        throw new Refusal(Reason.SW_PROVIDER_TARGET_CHANGED, `${targetName} is at generation ${existing.generation ?? 1}, not ${request.into.in_place.generation}`)
+      if (existing && sandboxGeneration(existing) !== request.into.in_place.generation) {
+        throw new Refusal(Reason.SW_PROVIDER_TARGET_CHANGED, `${targetName} is at generation ${sandboxGeneration(existing)}, not ${request.into.in_place.generation}`)
           .withAction("restore")
           .withResource(targetName);
       }
@@ -1328,7 +1339,7 @@ class DaytonaInstance implements ComputeInstance {
           bytesSent: true,
         });
       }
-      preserveId = existing!.id;
+      preserveId = sandboxResourceId(existing!);
     } else {
       targetName = request.into.new.name;
       const byKey = sandboxes.find((sb) => readAttempt(sb.labels) === cx.key);
@@ -1342,6 +1353,10 @@ class DaytonaInstance implements ComputeInstance {
     }
 
     const labels = this.resolveLabels(cx, targetName);
+    if (preserveId && "in_place" in request.into) {
+      labels[SW_RESOURCE_ID_LABEL] = preserveId;
+      labels[SW_GENERATION_LABEL] = String(request.into.in_place.generation + 1);
+    }
     const res = await this.apiHttp("restore", {
       method: "POST",
       path: "/sandbox",
