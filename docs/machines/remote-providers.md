@@ -223,9 +223,18 @@ Use this end-to-end checklist when building an external Bundle Protocol 2 comput
 
 1. **Scaffold the package** with `sw provider new`:
    ```bash
+   # Out of tree, in a directory of its own:
    sw provider new /path/to/sw-kind-acme --kind acme --lang ts
+   # In tree, inside a Somewhere checkout:
+   sw provider new providers/compute/acme --kind acme --lang ts --in-tree
    ```
-   Pass `--lang ts` for TypeScript/Bun on [`@somewhere/provider-sdk`](../../sdk/ts/provider-sdk/GUIDE.md) (compiled to a standalone binary with `bun build --compile`) or `--lang rust` (the default) on [`sw-sdk`](../../sdk/rust/GUIDE.md). Every in-tree TypeScript package under `providers/compute/<kind>/` must declare `bin`, `scripts.build`, and `scripts.test` in `package.json` alongside a `tsconfig.json`.
+   Pass `--lang ts` for TypeScript/Bun on [`@somewhere/provider-sdk`](../../sdk/ts/provider-sdk/GUIDE.md) (compiled to a standalone binary with `bun build --compile`) or `--lang rust` (the default) on [`sw-sdk`](../../sdk/rust/GUIDE.md).
+   A TypeScript scaffold has the in-tree layout either way: the kind in `src/provider.ts`, its entrypoint in `src/index.ts`, a passing `bun test` in `test/provider.test.ts`, a `package.json` with `bin`, `scripts.build` and `scripts.test`, and a `tsconfig.json` covering `src` and `test`.
+   Out of tree, it depends on `@somewhere/provider-sdk` by absolute `file:` path and brings its own `@types/bun`.
+   `sw provider new` refuses a directory inside a Somewhere checkout unless you pass `--in-tree`.
+   `--in-tree` takes TypeScript only and a directory at `providers/<family>/<kind>`.
+   The kind then imports the checkout's SDK source by relative path and extends its `tsconfig.json`, as the other in-tree kinds do.
+   It uses the checkout's root `bun install --frozen-lockfile` rather than a `node_modules` of its own.
 2. **Implement `@somewhere/provider-sdk` verbs, economics, and exec hardening**:
    - Define the provider via `defineComputeProvider` (`verbs`, inline draft 2019-09 `configSchema` without `$ref`, `describe.constraints`, every outbound HTTPS or Unix target in `describe.destinations`, and `economics(cx)` reporting `billing_model`, `hourly_rate_usd`, and live quotas).
    - Send all outbound traffic through `setup.net.http(...)` or `setup.net.createBrokerFetch(...)` (bundles run in a network-isolated sandbox without ambient environment secrets), forward `cx.key` as the upstream idempotency key on every write, and resolve `lookup(cx, attempted)` from upstream state rather than in-process memory.
@@ -235,11 +244,18 @@ Use this end-to-end checklist when building an external Bundle Protocol 2 comput
    - Run `sw provider conform <dir>`: builds the bundle executable, writes `manifest.json` and `schemas.json`, and runs `sw-conform` with pipe/broker fault injection and process restarts, recording `target/sw-conform/report.json`.
 4. **Wire cross-lane CLI registration** (required for in-tree providers under `providers/compute/<kind>/` and enforced in `make smoke` by [`wiring_test.go`](../../tools/internal/checktier/wiring_test.go)):
    - Add `<kind>` to `defaultMachineUsername` in [`clients/cli/pkg/cli/machine.go`](../../clients/cli/pkg/cli/machine.go) (and to `isLocalComputeProvider` when `residency: "local"` and allocatable).
+   - An out-of-tree kind needs no CLI change: `sw machine inspect` shows its user as `-`, and `sw` builds no SSH target for it, rather than guess a user.
 5. **Install the bundle and register instances**:
    ```bash
-   sw provider install <dir> --instance acme-eu
+   sw provider install <dir> --instance acme-eu --allow-destinations
    # Register additional instances of an installed bundle at any time:
    sw provider add acme --instance acme-us
    sw provider list --refresh
    ```
    `sw provider install --instance <id>` copies the executable, `manifest.json`, `schemas.json`, and matching conformance report digest into `~/.config/somewhere/bundles/<bundle>/`, registers the instance in `~/.config/somewhere/config.toml`, and serves the provider from `swd` on reload.
+   When the bundle declares destinations, `swd` grants each one at the module's start as its own `access.grant.v1`, and `policy.yaml` beside `config.toml` must allow that grant.
+   `--allow-destinations` adds the statement `daemon-grants-<bundle>` to `policy.yaml` when it is absent.
+   It creates the file as a `user` layer with mode `0600` when it is missing, and otherwise keeps the file's statements, comments and mode.
+   Without the flag, `install` prints the statement to add by hand.
+   `--allow-destinations` refuses `--untrusted`: review a third party's destinations and write its statement yourself.
+   Each destination's account must still hold its secret.

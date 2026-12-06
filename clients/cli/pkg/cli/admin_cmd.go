@@ -63,28 +63,8 @@ func newAdminBundleCommand(options *globalOptions, daemon daemonPaths) *cobra.Co
 			optionalConfigAnnotation: "true",
 		},
 	}
-	var instance string
-	var untrusted bool
-	installCmd := &cobra.Command{
-		Use:   "install [directory]",
-		Short: "Install a bundle beside ~/.config/somewhere/config.toml",
-		Args:  cobra.MaximumNArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			dir := "."
-			if len(args) == 1 {
-				dir = args[0]
-			}
-			if untrusted {
-				return providerInstallUntrusted(cmd.Context(), cmd.OutOrStdout(), options, dir)
-			}
-			return providerInstall(cmd.Context(), cmd.OutOrStdout(), cmd.ErrOrStderr(), options, dir, instance)
-		},
-	}
-	installCmd.Flags().StringVar(&instance, "instance", "", "Instance ID to register in ~/.config/somewhere/config.toml")
-	installCmd.Flags().BoolVar(&untrusted, "untrusted", false, "Install a prebuilt signed third-party bundle with trust untrusted")
-
 	cmd.AddCommand(
-		installCmd,
+		newBundleInstallCommand(options, "Install a bundle beside ~/.config/somewhere/config.toml"),
 		newProviderSearchCommand(options),
 		newProviderOutdatedCommand(options),
 		newProviderUpdateCommand(options, daemon),

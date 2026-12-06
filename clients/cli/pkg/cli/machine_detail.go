@@ -147,7 +147,7 @@ func daemonMachineDetail(ctx context.Context, access daemonAccess, localHost, ta
 	_, arch, _ := strings.Cut(row.Platform, "-")
 	local := !replicated(row.Source) && isLocalComputeProvider(row.Fleet.Provider)
 	username := defaultMachineUsername(row.Fleet.Provider)
-	if username == "-" {
+	if username == unknownMachineUsername {
 		username = ""
 	}
 	item := dashboard.MachineRecord{

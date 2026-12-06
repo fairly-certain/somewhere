@@ -347,3 +347,20 @@ func TestMachineSyncAgentToolsTargetsAndDryRun(t *testing.T) {
 		t.Fatalf("results=%+v", results)
 	}
 }
+
+func TestDefaultMachineUsernameDoesNotGuessForOutOfTreeKinds(t *testing.T) {
+	for kind, want := range map[string]string{
+		"":              "dev",
+		"docker":        "root",
+		"boat":          "user",
+		"acme-cloud":    unknownMachineUsername,
+		"sw-kind-third": unknownMachineUsername,
+	} {
+		if got := defaultMachineUsername(kind); got != want {
+			t.Errorf("defaultMachineUsername(%q) = %q, want %q", kind, got, want)
+		}
+	}
+	if isLocalComputeProvider("acme-cloud") {
+		t.Error("an out-of-tree kind is not taken for a local one, so sw builds no SSH target on it")
+	}
+}

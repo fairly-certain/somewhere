@@ -98,7 +98,7 @@ func TestProviderNewRefusesADirectoryInsideACheckoutAndABadKind(t *testing.T) {
 	t.Cleanup(func() { fetchLock = true })
 	sdk := fakeCheckout(t)
 	err := providerNew(t.Context(), io.Discard, filepath.Join(sdk, "kinds", "acme"), "acme", sdk, "")
-	if err == nil || !strings.Contains(err.Error(), "inside the Somewhere checkout") {
+	if err == nil || !strings.Contains(err.Error(), "inside the Somewhere checkout") || !strings.Contains(err.Error(), "--in-tree") {
 		t.Fatalf("a kind inside the checkout: %v", err)
 	}
 	if err := providerNew(t.Context(), io.Discard, filepath.Join(t.TempDir(), "k"), "Acme Cloud", sdk, ""); err == nil {
@@ -129,7 +129,7 @@ func TestProviderNewTypeScriptWritesScaffoldAndTargetResolves(t *testing.T) {
 	t.Cleanup(func() { fetchLock = true })
 	sdk := fakeCheckout(t)
 	dir := filepath.Join(t.TempDir(), "boat-cloud")
-	if err := providerNewWithLang(t.Context(), io.Discard, dir, "boat-cloud", sdk, "", "ts"); err != nil {
+	if err := providerNewWithLang(t.Context(), io.Discard, dir, "boat-cloud", sdk, "", "ts", false); err != nil {
 		t.Fatal(err)
 	}
 	pkg, err := os.ReadFile(filepath.Join(dir, "package.json")) // #nosec G304 -- written by the test.
@@ -141,12 +141,12 @@ func TestProviderNewTypeScriptWritesScaffoldAndTargetResolves(t *testing.T) {
 			t.Fatalf("package.json lacks %s:\n%s", want, pkg)
 		}
 	}
-	index, err := os.ReadFile(filepath.Join(dir, "src", "index.ts")) // #nosec G304 -- written by the test.
-	if err != nil {
-		t.Fatal(err)
+	assertProviderPackageWiring(t, dir, "boat-cloud", "@somewhere/provider-sdk")
+	var parsed struct {
+		DevDependencies map[string]string `json:"devDependencies"`
 	}
-	if !strings.Contains(string(index), `kind: "boat-cloud"`) || !strings.Contains(string(index), "defineComputeProvider") {
-		t.Fatalf("src/index.ts:\n%s", index)
+	if err := json.Unmarshal(pkg, &parsed); err != nil || parsed.DevDependencies["@types/bun"] == "" {
+		t.Fatalf("an out-of-tree package.json must bring its own @types/bun: %+v %v", parsed, err)
 	}
 	for _, name := range []string{"tsconfig.json", "conform.yaml", "GUIDE.md", ".gitignore"} {
 		if _, err := os.Stat(filepath.Join(dir, name)); err != nil {
@@ -157,7 +157,7 @@ func TestProviderNewTypeScriptWritesScaffoldAndTargetResolves(t *testing.T) {
 	if err != nil || binName != "sw-kind-boat-cloud" || entry != "src/index.ts" {
 		t.Fatalf("bunTarget = (%q, %q, %v)", binName, entry, err)
 	}
-	if err := providerNewWithLang(t.Context(), io.Discard, filepath.Join(t.TempDir(), "x"), "demo", sdk, "", "python"); err == nil {
+	if err := providerNewWithLang(t.Context(), io.Discard, filepath.Join(t.TempDir(), "x"), "demo", sdk, "", "python", false); err == nil {
 		t.Fatal("unsupported --lang was accepted")
 	}
 }
@@ -212,7 +212,7 @@ func TestProviderInstallInstanceDefaultsToGlobalConfigTOML(t *testing.T) {
 	}
 
 	var out bytes.Buffer
-	if err := installBuiltProviderBundle(&out, &globalOptions{}, exePath, bundleDir, "demo-eu"); err != nil {
+	if err := installBuiltProviderBundle(&out, &globalOptions{}, bundleDir, exePath, bundleDir, "demo-eu", false); err != nil {
 		t.Fatalf("installBuiltProviderBundle: %v", err)
 	}
 
@@ -529,5 +529,311 @@ func TestProviderAddSignalsRunningDaemonGiveWay(t *testing.T) {
 	d.mu.Unlock()
 	if gaveWayCount != 1 {
 		t.Fatalf("idempotent repeat must not send give-way again, got %d", gaveWayCount)
+	}
+}
+
+// assertProviderPackageWiring checks a scaffold against what
+// tools/internal/checktier/wiring_test.go asks of every providers/compute/<kind>: bin, build
+// and test in package.json, src/provider.ts importing the SDK, and a
+// tsconfig.json that covers src and test. Out of tree the SDK is @somewhere/provider-sdk; in
+// tree, its source by relative path.
+func assertProviderPackageWiring(t *testing.T, dir, kind, sdkImport string) {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join(dir, "package.json")) // #nosec G304 -- written by the test.
+	if err != nil {
+		t.Fatal(err)
+	}
+	var pkg struct {
+		Bin     map[string]string `json:"bin"`
+		Scripts map[string]string `json:"scripts"`
+	}
+	if err := json.Unmarshal(raw, &pkg); err != nil {
+		t.Fatalf("package.json: %v", err)
+	}
+	if pkg.Bin["sw-kind-"+kind] != "src/index.ts" {
+		t.Fatalf("package.json bin = %v", pkg.Bin)
+	}
+	if pkg.Scripts["build"] != "bun build --compile --outfile target/release/sw-kind-"+kind+" src/index.ts" || pkg.Scripts["test"] != "bun test" {
+		t.Fatalf("package.json scripts = %v", pkg.Scripts)
+	}
+	provider, err := os.ReadFile(filepath.Join(dir, "src", "provider.ts")) // #nosec G304 -- written by the test.
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`from "` + sdkImport + `"`, `kind: "` + kind + `"`, "export function create" + structName(kind) + "Provider()"} {
+		if !strings.Contains(string(provider), want) {
+			t.Fatalf("src/provider.ts lacks %s:\n%s", want, provider)
+		}
+	}
+	index, err := os.ReadFile(filepath.Join(dir, "src", "index.ts")) // #nosec G304 -- written by the test.
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(index), "create"+structName(kind)+"Provider().runMain()") {
+		t.Fatalf("src/index.ts:\n%s", index)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "test", "provider.test.ts")); err != nil {
+		t.Fatalf("test/provider.test.ts: %v", err)
+	}
+	tsconfig, err := os.ReadFile(filepath.Join(dir, "tsconfig.json")) // #nosec G304 -- written by the test.
+	if err != nil {
+		t.Fatal(err)
+	}
+	var config struct {
+		Include []string `json:"include"`
+	}
+	if err := json.Unmarshal(tsconfig, &config); err != nil {
+		t.Fatalf("tsconfig.json: %v", err)
+	}
+	if strings.Join(config.Include, ",") != "src/**/*.ts,test/**/*.ts" {
+		t.Fatalf("tsconfig.json include = %v", config.Include)
+	}
+	if binName, entry, err := bunTarget(dir); err != nil || binName != "sw-kind-"+kind || entry != "src/index.ts" {
+		t.Fatalf("bunTarget = (%q, %q, %v)", binName, entry, err)
+	}
+}
+
+func TestProviderNewInTreeWritesAWiredKindUnderProviders(t *testing.T) {
+	fetchLock = false
+	t.Cleanup(func() { fetchLock = true })
+	sdk := fakeCheckout(t)
+	if err := os.MkdirAll(filepath.Join(sdk, "providers", "compute"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(sdk, "providers", "compute", "acme-cloud")
+	var out bytes.Buffer
+	if err := providerNewWithLang(t.Context(), &out, dir, "acme-cloud", "", "", "ts", true); err != nil {
+		t.Fatal(err)
+	}
+	assertProviderPackageWiring(t, dir, "acme-cloud", "../../../../sdk/ts/provider-sdk/src/index.ts")
+	pkg, err := os.ReadFile(filepath.Join(dir, "package.json")) // #nosec G304 -- written by the test.
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(pkg), `"file:../../../sdk/ts/provider-sdk"`) || strings.Contains(string(pkg), "devDependencies") {
+		t.Fatalf("an in-tree package.json depends on the checkout's SDK by relative path, with the workspace's @types/bun:\n%s", pkg)
+	}
+	tsconfig, err := os.ReadFile(filepath.Join(dir, "tsconfig.json")) // #nosec G304 -- written by the test.
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(tsconfig), `"extends": "../../../sdk/ts/provider-sdk/tsconfig.json"`) {
+		t.Fatalf("tsconfig.json:\n%s", tsconfig)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "GUIDE.md")); !os.IsNotExist(err) {
+		t.Fatalf("an in-tree kind points at the SDK's GUIDE.md rather than copying it: %v", err)
+	}
+	if !strings.Contains(out.String(), "defaultMachineUsername") {
+		t.Fatalf("the in-tree output names the CLI wiring left to do:\n%s", out.String())
+	}
+}
+
+func TestProviderNewInTreeRefusesRustOutsideACheckoutAndOutsideProviders(t *testing.T) {
+	fetchLock = false
+	t.Cleanup(func() { fetchLock = true })
+	sdk := fakeCheckout(t)
+	if err := os.MkdirAll(filepath.Join(sdk, "providers", "compute"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	for name, tc := range map[string]struct {
+		dir, kind, lang, want string
+	}{
+		"rust":              {filepath.Join(sdk, "providers", "compute", "acme"), "acme", "rust", "TypeScript kinds only"},
+		"outside":           {filepath.Join(t.TempDir(), "acme"), "acme", "ts", "outside every one"},
+		"not providers":     {filepath.Join(sdk, "kinds", "acme"), "acme", "ts", "providers/<family>/acme"},
+		"name mismatch":     {filepath.Join(sdk, "providers", "compute", "other"), "acme", "ts", "providers/<family>/acme"},
+		"unknown family":    {filepath.Join(sdk, "providers", "storage", "acme"), "acme", "ts", "not a provider family"},
+		"nested too deeply": {filepath.Join(sdk, "providers", "compute", "x", "acme"), "acme", "ts", "providers/<family>/acme"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			err := providerNewWithLang(t.Context(), io.Discard, tc.dir, tc.kind, "", "", tc.lang, true)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("err = %v, want %q", err, tc.want)
+			}
+		})
+	}
+}
+
+// writeBuiltBundle is a built bundle as buildKind leaves it, naming the given destinations.
+func writeBuiltBundle(t *testing.T, destinations string) (string, string) {
+	t.Helper()
+	bundleDir := filepath.Join(t.TempDir(), "bundle")
+	if err := os.MkdirAll(bundleDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	exePath := filepath.Join(bundleDir, "sw-kind-demo")
+	for name, text := range map[string]string{
+		"sw-kind-demo":  "#!/bin/sh\nexit 0\n",
+		"manifest.json": `{"bundle":"sw-kind-demo","provider":{"kind":"demo"},"destinations":` + destinations + `}`,
+		"schemas.json":  `{}`,
+	} {
+		if err := os.WriteFile(filepath.Join(bundleDir, name), []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return exePath, bundleDir
+}
+
+func TestProviderInstallWithDestinationsHintsAllowDestinations(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	exePath, bundleDir := writeBuiltBundle(t, `[{"id":"api"}]`)
+	var out bytes.Buffer
+	if err := installBuiltProviderBundle(&out, &globalOptions{}, "./acme", exePath, bundleDir, "", false); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"{id: daemon-grants-sw-kind-demo, when: {principal: 'dmn_*', action: access.grant.v1, resources: ['access:bundle:sw-kind-demo@*']}, effect: allow}", "`sw provider install ./acme --allow-destinations`"} {
+		if !strings.Contains(out.String(), want) {
+			t.Fatalf("output lacks %s:\n%s", want, out.String())
+		}
+	}
+	if _, err := os.Stat(filepath.Join(home, ".config", "somewhere", "policy.yaml")); !os.IsNotExist(err) {
+		t.Fatalf("policy.yaml was written without --allow-destinations: %v", err)
+	}
+}
+
+func TestProviderInstallAllowDestinationsWritesPolicyOnce(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	exePath, bundleDir := writeBuiltBundle(t, `[{"id":"api"}]`)
+	var out bytes.Buffer
+	if err := installBuiltProviderBundle(&out, &globalOptions{}, ".", exePath, bundleDir, "", true); err != nil {
+		t.Fatal(err)
+	}
+	policyPath := filepath.Join(home, ".config", "somewhere", "policy.yaml")
+	info, err := os.Stat(policyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("a new policy.yaml is %v, want 0600", info.Mode().Perm())
+	}
+	first, err := os.ReadFile(policyPath) // #nosec G304 -- written by the test.
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertGrantStatements(t, first, 1)
+	if !strings.Contains(out.String(), "Added statement daemon-grants-sw-kind-demo") {
+		t.Fatalf("output:\n%s", out.String())
+	}
+	out.Reset()
+	if err := installBuiltProviderBundle(&out, &globalOptions{}, ".", exePath, bundleDir, "", true); err != nil {
+		t.Fatal(err)
+	}
+	second, err := os.ReadFile(policyPath) // #nosec G304 -- written by the test.
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(first) != string(second) || !strings.Contains(out.String(), "already holds statement") {
+		t.Fatalf("a repeat install changed policy.yaml or said so wrongly:\n%s\n%s", second, out.String())
+	}
+}
+
+func TestProviderInstallAllowDestinationsWithoutDestinationsLeavesPolicyAlone(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	exePath, bundleDir := writeBuiltBundle(t, `[]`)
+	if err := installBuiltProviderBundle(io.Discard, &globalOptions{}, ".", exePath, bundleDir, "", true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(home, ".config", "somewhere", "policy.yaml")); !os.IsNotExist(err) {
+		t.Fatalf("policy.yaml was written for a bundle with no destinations: %v", err)
+	}
+}
+
+func TestAllowBundleDestinationsKeepsExistingRulesCommentsAndMode(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "policy.yaml")
+	existing := "# The owner's rules.\nlayer: user\nversion: 1\nstatements:\n  - id: agents-ask-before-delete # keep asking\n    when: {action: \"machine.delete.*\", principal: \"agent:*\"}\n    effect: ask\nlends: []\n"
+	if err := os.WriteFile(path, []byte(existing), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	added, err := allowBundleDestinations(path, "sw-kind-acme")
+	if err != nil || !added {
+		t.Fatalf("added=%v err=%v", added, err)
+	}
+	text, err := os.ReadFile(path) // #nosec G304 -- written by the test.
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"# The owner's rules.", "# keep asking", "id: agents-ask-before-delete", "lends: []"} {
+		if !strings.Contains(string(text), want) {
+			t.Fatalf("policy.yaml lost %q:\n%s", want, text)
+		}
+	}
+	assertGrantStatements(t, text, 2)
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o640 {
+		t.Fatalf("mode = %v, want the existing 0640", info.Mode().Perm())
+	}
+	for _, bad := range []string{"- a\n- b\n", "statements: {a: b}\n", "layer: [\n"} {
+		if err := os.WriteFile(path, []byte(bad), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := allowBundleDestinations(path, "sw-kind-acme"); err == nil {
+			t.Fatalf("a malformed policy.yaml was rewritten: %q", bad)
+		}
+		if text, _ := os.ReadFile(path); string(text) != bad { // #nosec G304 -- written by the test.
+			t.Fatalf("a refused policy.yaml changed: %q", text)
+		}
+	}
+	if err := os.WriteFile(path, []byte("layer: user\nversion: 1\nstatements:\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if added, err := allowBundleDestinations(path, "sw-kind-acme"); err != nil || !added {
+		t.Fatalf("an empty statements key: added=%v err=%v", added, err)
+	}
+}
+
+// assertGrantStatements parses policy text as the policy layer swd reads, and checks it holds
+// count statements with exactly one daemon grant for sw-kind-demo or sw-kind-acme.
+func assertGrantStatements(t *testing.T, text []byte, count int) {
+	t.Helper()
+	var layer struct {
+		Layer      string `yaml:"layer"`
+		Version    int    `yaml:"version"`
+		Statements []struct {
+			ID   string `yaml:"id"`
+			When struct {
+				Principal string   `yaml:"principal"`
+				Action    string   `yaml:"action"`
+				Resources []string `yaml:"resources"`
+			} `yaml:"when"`
+			Effect string `yaml:"effect"`
+		} `yaml:"statements"`
+	}
+	if err := yaml.Unmarshal(text, &layer); err != nil {
+		t.Fatalf("policy.yaml: %v\n%s", err, text)
+	}
+	if layer.Layer != "user" || layer.Version != 1 || len(layer.Statements) != count {
+		t.Fatalf("policy.yaml layer=%q version=%d statements=%d, want user 1 %d:\n%s", layer.Layer, layer.Version, len(layer.Statements), count, text)
+	}
+	grants := 0
+	for _, s := range layer.Statements {
+		if !strings.HasPrefix(s.ID, "daemon-grants-") {
+			continue
+		}
+		grants++
+		bundle := strings.TrimPrefix(s.ID, "daemon-grants-")
+		if s.When.Principal != "dmn_*" || s.When.Action != "access.grant.v1" || strings.Join(s.When.Resources, ",") != "access:bundle:"+bundle+"@*" || s.Effect != "allow" {
+			t.Fatalf("grant statement %+v:\n%s", s, text)
+		}
+	}
+	if grants != 1 {
+		t.Fatalf("%d grant statements, want 1:\n%s", grants, text)
+	}
+}
+
+func TestBundleInstallRefusesAllowDestinationsForUntrustedBundles(t *testing.T) {
+	command := newBundleInstallCommand(&globalOptions{}, "install")
+	command.SetArgs([]string{t.TempDir(), "--untrusted", "--allow-destinations"})
+	command.SetOut(io.Discard)
+	command.SetErr(io.Discard)
+	err := command.Execute()
+	var cliErr *clierror.Error
+	if !errors.As(err, &cliErr) || cliErr.Code != "SW_ARGUMENTS_INVALID" {
+		t.Fatalf("err = %v", err)
 	}
 }

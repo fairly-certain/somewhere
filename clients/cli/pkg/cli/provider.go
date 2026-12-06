@@ -76,19 +76,24 @@ func newProviderCommand(options *globalOptions, daemon daemonPaths) *cobra.Comma
 		Long:    "Lists configured provider instances (with live pricing and quotas), writes a provider kind's package, checks it with the conformance suite as swd would host it, and installs it\nbeside config.toml. A kind is a Cargo package with one dependency, sw-sdk, and one implementation of its Kind\ntrait; GUIDE.md in the package is the SDK's guide.",
 	}
 	var kind, sdk, rev, lang string
+	var inTree bool
 	newCommand := &cobra.Command{
 		Use:   "new <directory>",
 		Short: "Write a provider kind's package (Rust with sw-sdk, or TypeScript with @somewhere/provider-sdk)",
 		Args:  cobra.ExactArgs(1),
-		Long:  "Writes a kind that lists nothing, with each method's duty in a comment, into a new directory outside every\nSomewhere checkout. Defaults to Rust (--lang rust) on sw-sdk; pass --lang ts for a TypeScript/Bun package on\n@somewhere/provider-sdk.",
+		Long: "Writes a kind that lists nothing, with each method's duty in a comment, into a new directory outside every\n" +
+			"Somewhere checkout. Defaults to Rust (--lang rust) on sw-sdk; pass --lang ts for a TypeScript/Bun package on\n" +
+			"@somewhere/provider-sdk. With --in-tree (TypeScript only), writes it inside a Somewhere checkout at\n" +
+			"providers/<family>/<kind>, on the checkout's own SDK by relative path, laid out as the in-tree providers are.",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return providerNewWithLang(cmd.Context(), cmd.OutOrStdout(), args[0], kind, sdk, rev, lang)
+			return providerNewWithLang(cmd.Context(), cmd.OutOrStdout(), args[0], kind, sdk, rev, lang, inTree)
 		},
 	}
 	newCommand.Flags().StringVar(&kind, "kind", "", "The provider kind's name, such as acme-cloud")
 	newCommand.Flags().StringVar(&sdk, "sdk", "", "The Somewhere checkout the SDK is built from; SOMEWHERE_SDK, or the checkout this sw was built in, when unset")
 	newCommand.Flags().StringVar(&rev, "rev", "", "The commit of the checkout to pin (Rust only); its HEAD when unset")
 	newCommand.Flags().StringVar(&lang, "lang", "rust", "Provider implementation language: rust or ts")
+	newCommand.Flags().BoolVar(&inTree, "in-tree", false, "Write the kind inside a Somewhere checkout at providers/<family>/<kind> (TypeScript only)")
 	_ = newCommand.MarkFlagRequired("kind")
 
 	conformCommand := &cobra.Command{
@@ -105,33 +110,13 @@ func newProviderCommand(options *globalOptions, daemon daemonPaths) *cobra.Comma
 		},
 	}
 
-	var instance string
-	var untrusted bool
-	installCommand := &cobra.Command{
-		Use:   "install [directory]",
-		Short: "Install a provider kind's bundle beside ~/.config/somewhere/config.toml, served from swd's next start",
-		Args:  cobra.MaximumNArgs(1),
-		Long:  "Builds the kind, writes its manifest and copies the executable, manifest.json and schemas.json into\nbundles/<bundle>/ beside ~/.config/somewhere/config.toml, with install.json recording the executable's SHA-256 and the digest of the\nlast conformance report of the same build, when there is one. When --instance is set, also registers the instance\nin ~/.config/somewhere/config.toml (preserving existing instances). swd serves the kind from its next start.",
-		RunE: func(cmd *cobra.Command, args []string) error {
-			dir := "."
-			if len(args) == 1 {
-				dir = args[0]
-			}
-			if untrusted {
-				return providerInstallUntrusted(cmd.Context(), cmd.OutOrStdout(), options, dir)
-			}
-			return providerInstall(cmd.Context(), cmd.OutOrStdout(), cmd.ErrOrStderr(), options, dir, instance)
-		},
-	}
-	installCommand.Flags().StringVar(&instance, "instance", "", "An instance ID to register in ~/.config/somewhere/config.toml's instances list")
-	installCommand.Flags().BoolVar(&untrusted, "untrusted", false, "Install a third party's prebuilt, signed bundle from the directory with trust untrusted; Somewhere never builds it")
 	command.AddCommand(
 		newProviderAddCommand(options, daemon),
 		newProviderListCommand(options, daemon),
 		newProviderBenchCommand(options),
 		newCommand,
 		conformCommand,
-		installCommand,
+		newBundleInstallCommand(options, "Install a provider kind's bundle beside ~/.config/somewhere/config.toml, served from swd's next start"),
 		newProviderSignCommand(),
 		newProviderSignerCommand(options),
 		newProviderSearchCommand(options),
@@ -140,6 +125,40 @@ func newProviderCommand(options *globalOptions, daemon daemonPaths) *cobra.Comma
 		newProviderRollbackCommand(options, daemon),
 		newProviderLockCommand(options),
 	)
+	return command
+}
+
+// newBundleInstallCommand is install, under both sw provider and sw admin bundle.
+func newBundleInstallCommand(options *globalOptions, short string) *cobra.Command {
+	var instance string
+	var untrusted, allowDestinations bool
+	command := &cobra.Command{
+		Use:   "install [directory]",
+		Short: short,
+		Args:  cobra.MaximumNArgs(1),
+		Long: "Builds the kind, writes its manifest and copies the executable, manifest.json and schemas.json into\n" +
+			"bundles/<bundle>/ beside ~/.config/somewhere/config.toml, with install.json recording the executable's SHA-256 and the digest of the\n" +
+			"last conformance report of the same build, when there is one. When --instance is set, also registers the instance\n" +
+			"in ~/.config/somewhere/config.toml (preserving existing instances). When --allow-destinations is set and the bundle\n" +
+			"names destinations, adds the statement that lets swd grant them to policy.yaml beside config.toml. swd serves the\n" +
+			"kind from its next start.",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			dir := "."
+			if len(args) == 1 {
+				dir = args[0]
+			}
+			if untrusted {
+				if allowDestinations {
+					return clierror.New("SW_ARGUMENTS_INVALID", "--allow-destinations installs a policy statement for a bundle built here; review an untrusted bundle's destinations and write its statement in policy.yaml yourself")
+				}
+				return providerInstallUntrusted(cmd.Context(), cmd.OutOrStdout(), options, dir)
+			}
+			return providerInstall(cmd.Context(), cmd.OutOrStdout(), cmd.ErrOrStderr(), options, dir, instance, allowDestinations)
+		},
+	}
+	command.Flags().StringVar(&instance, "instance", "", "An instance ID to register in ~/.config/somewhere/config.toml's instances list")
+	command.Flags().BoolVar(&untrusted, "untrusted", false, "Install a third party's prebuilt, signed bundle from the directory with trust untrusted; Somewhere never builds it")
+	command.Flags().BoolVar(&allowDestinations, "allow-destinations", false, "Add the policy.yaml statement that lets swd grant the bundle's declared destinations, when it names any")
 	return command
 }
 
@@ -193,10 +212,10 @@ func structName(kind string) string {
 }
 
 func providerNew(ctx context.Context, out io.Writer, dir, kind, sdkFlag, rev string) error {
-	return providerNewWithLang(ctx, out, dir, kind, sdkFlag, rev, "rust")
+	return providerNewWithLang(ctx, out, dir, kind, sdkFlag, rev, "rust", false)
 }
 
-func providerNewWithLang(ctx context.Context, out io.Writer, dir, kind, sdkFlag, rev, lang string) error {
+func providerNewWithLang(ctx context.Context, out io.Writer, dir, kind, sdkFlag, rev, lang string, inTree bool) error {
 	if !kindName.MatchString(kind) {
 		return fmt.Errorf("--kind %q is not a kind's name: a-z first, then a-z, 0-9 and -", kind)
 	}
@@ -210,18 +229,31 @@ func providerNewWithLang(ctx context.Context, out io.Writer, dir, kind, sdkFlag,
 	if normalizedLang != "rust" && normalizedLang != "ts" {
 		return fmt.Errorf("--lang %q is not supported: choose rust or ts", lang)
 	}
-	if root, inside := forgeCheckout(dir); inside {
-		return fmt.Errorf("%s is inside the Somewhere checkout %s; a kind lives in a directory of its own", dir, root)
-	}
 	if entries, err := os.ReadDir(dir); err == nil && len(entries) > 0 {
 		return fmt.Errorf("%s is not empty", dir)
+	}
+	root, inside := forgeCheckout(dir)
+	if inTree {
+		if normalizedLang != "ts" {
+			return errors.New("--in-tree writes TypeScript kinds only (--lang ts): an in-tree Rust kind is a member of the checkout's Cargo workspace")
+		}
+		if !inside {
+			return fmt.Errorf("--in-tree writes into a Somewhere checkout, and %s is outside every one", dir)
+		}
+		if err := inTreeProviderDir(root, dir, kind); err != nil {
+			return err
+		}
+		return providerNewTypeScript(ctx, out, dir, kind, root, true)
+	}
+	if inside {
+		return fmt.Errorf("%s is inside the Somewhere checkout %s; a kind lives in a directory of its own, or pass --in-tree to write it at providers/compute/%s", dir, root, kind)
 	}
 	sdk, err := sdkCheckout(sdkFlag)
 	if err != nil {
 		return err
 	}
 	if normalizedLang == "ts" {
-		return providerNewTypeScript(ctx, out, dir, kind, sdk)
+		return providerNewTypeScript(ctx, out, dir, kind, sdk, false)
 	}
 	if rev == "" {
 		res, err := (runner.ExecRunner{}).Run(ctx, runner.Command{
@@ -332,27 +364,80 @@ func cargoTarget(ctx context.Context, dir string) (string, string, error) {
 	return "", "", fmt.Errorf("%s builds no executable", dir)
 }
 
-func providerNewTypeScript(ctx context.Context, out io.Writer, dir, kind, sdk string) error {
+// inTreeProviderDir refuses an --in-tree directory that is not providers/<family>/<kind> of
+// the checkout: the wiring checks find in-tree kinds there, by their directory's name.
+func inTreeProviderDir(root, dir, kind string) error {
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return err
+	}
+	rel, err := filepath.Rel(root, abs)
+	if err != nil {
+		return err
+	}
+	parts := strings.Split(filepath.ToSlash(rel), "/")
+	if len(parts) != 3 || parts[0] != "providers" || parts[2] != kind {
+		return fmt.Errorf("--in-tree writes a kind at providers/<family>/%s of the checkout, such as providers/compute/%s, not %s", kind, kind, filepath.ToSlash(rel))
+	}
+	if info, err := os.Stat(filepath.Join(root, "providers", parts[1])); err != nil || !info.IsDir() {
+		return fmt.Errorf("providers/%s is not a provider family of %s", parts[1], root)
+	}
+	return nil
+}
+
+// providerNewTypeScript writes a TypeScript kind laid out as the in-tree ones are: the kind in
+// src/provider.ts, its entrypoint in src/index.ts, a test in test/, and a package.json with
+// bin, build and test, so it passes the wiring checks when it moves into the tree. Out of tree
+// it depends on the SDK by absolute path; in tree, by the path from its own directory.
+func providerNewTypeScript(ctx context.Context, out io.Writer, dir, kind, sdk string, inTree bool) error {
 	tsSDKDir := filepath.Join(sdk, "sdk", "ts", "provider-sdk")
 	if !fileExists(filepath.Join(tsSDKDir, "package.json")) {
 		return fmt.Errorf("%s has no TypeScript SDK at sdk/ts/provider-sdk", sdk)
 	}
-	guide, err := os.ReadFile(filepath.Join(tsSDKDir, "GUIDE.md")) // #nosec G304 -- the TS SDK's own guide.
-	if err != nil {
-		return err
+	sdkRef := filepath.ToSlash(tsSDKDir)
+	if inTree {
+		abs, err := filepath.Abs(dir)
+		if err != nil {
+			return err
+		}
+		if sdkRef, err = filepath.Rel(abs, tsSDKDir); err != nil {
+			return err
+		}
+		sdkRef = filepath.ToSlash(sdkRef)
+	}
+	// In tree, the kinds import the SDK's source by path, as the wiring checks expect.
+	sdkImport := "@somewhere/provider-sdk"
+	if inTree {
+		sdkImport = "../" + sdkRef + "/src/index.ts"
 	}
 	files := map[string]string{
-		"package.json":  packageJSON(kind, tsSDKDir),
-		"tsconfig.json": tsConfigJSON,
-		"src/index.ts":  indexTS(kind),
-		"conform.yaml":  conformYAML,
-		"GUIDE.md":      string(guide),
-		".gitignore":    "/target\n/node_modules\n",
+		"package.json":          packageJSON(kind, sdkRef, inTree, bunTypesVersion(sdk)),
+		"tsconfig.json":         tsConfigJSON(sdkRef, inTree),
+		"src/provider.ts":       providerTS(kind, sdkImport),
+		"src/index.ts":          indexTS(kind),
+		"test/provider.test.ts": providerTestTS(kind),
+		"conform.yaml":          conformYAML,
+		".gitignore":            "/target\n/node_modules\n",
+	}
+	if !inTree {
+		guide, err := os.ReadFile(filepath.Join(tsSDKDir, "GUIDE.md")) // #nosec G304 -- the TS SDK's own guide.
+		if err != nil {
+			return err
+		}
+		files["GUIDE.md"] = string(guide)
 	}
 	for name, text := range files {
 		if err := atomicfile.Write(filepath.Join(dir, name), []byte(text), 0o600, 0o750); err != nil {
 			return err
 		}
+	}
+	// In tree, the checkout's own bun install at its root resolves the SDK and its
+	// dependencies, as it does for every in-tree kind.
+	if inTree {
+		_, _ = fmt.Fprintf(out, "Wrote the %s TypeScript kind in %s on the checkout's @somewhere/provider-sdk. Read sdk/ts/provider-sdk/GUIDE.md.\n"+
+			"Add %s to defaultMachineUsername in clients/cli/pkg/cli/machine.go (and to isLocalComputeProvider when it allocates local machines).\n"+
+			"Run bun install --frozen-lockfile at %s when its node_modules is missing, then sw provider conform %s and make smoke.\n", kind, dir, kind, sdk, dir)
+		return nil
 	}
 	if fetchLock {
 		bunBin, err := findBun()
@@ -373,45 +458,84 @@ func providerNewTypeScript(ctx context.Context, out io.Writer, dir, kind, sdk st
 	return nil
 }
 
-func packageJSON(kind, tsSDKDir string) string {
+// bunTypesVersion is the @types/bun the checkout's workspace pins, so a kind out of tree
+// typechecks its tests as the in-tree kinds do.
+func bunTypesVersion(sdk string) string {
+	text, err := os.ReadFile(filepath.Join(sdk, "package.json")) // #nosec G304 -- the checkout's own package.json.
+	if err == nil {
+		var workspace struct {
+			DevDependencies map[string]string `json:"devDependencies"`
+		}
+		if json.Unmarshal(text, &workspace) == nil && workspace.DevDependencies["@types/bun"] != "" {
+			return workspace.DevDependencies["@types/bun"]
+		}
+	}
+	return "latest"
+}
+
+func packageJSON(kind, sdkRef string, inTree bool, bunTypes string) string {
+	bin := "sw-kind-" + kind
 	pkg := map[string]any{
-		"name":    "sw-kind-" + kind,
+		"name":    bin,
 		"version": "0.1.0",
 		"type":    "module",
 		"private": true,
 		"main":    "src/index.ts",
-		"bin": map[string]string{
-			"sw-kind-" + kind: "src/index.ts",
-		},
+		"bin":     map[string]string{bin: "src/index.ts"},
 		"dependencies": map[string]string{
-			"@somewhere/provider-sdk": "file:" + filepath.ToSlash(tsSDKDir),
+			"@somewhere/provider-sdk": "file:" + sdkRef,
 		},
+		"scripts": map[string]string{
+			"build": "bun build --compile --outfile target/release/" + bin + " src/index.ts",
+			"test":  "bun test",
+		},
+	}
+	// In tree, the workspace above supplies @types/bun.
+	if !inTree {
+		pkg["devDependencies"] = map[string]string{"@types/bun": bunTypes}
 	}
 	encoded, _ := json.MarshalIndent(pkg, "", "  ")
 	return string(encoded) + "\n"
 }
 
-func indexTS(kind string) string {
-	return strings.NewReplacer("KIND_NAME", kind).Replace(indexTSTemplate)
+// tsConfigJSON covers src and test. In tree it extends the SDK's own, as the in-tree kinds do.
+func tsConfigJSON(sdkRef string, inTree bool) string {
+	if inTree {
+		return "{\n  \"extends\": \"" + sdkRef + "/tsconfig.json\",\n  \"include\": [\"src/**/*.ts\", \"test/**/*.ts\"]\n}\n"
+	}
+	return tsConfigStandalone
 }
 
-const tsConfigJSON = `{
+const tsConfigStandalone = `{
   "compilerOptions": {
     "target": "ES2022",
     "module": "ESNext",
     "moduleResolution": "bundler",
     "lib": ["ES2022"],
+    "allowImportingTsExtensions": true,
+    "types": ["bun"],
     "strict": true,
     "noUncheckedIndexedAccess": true,
     "skipLibCheck": true,
     "noEmit": true
   },
-  "include": ["src/**/*.ts"]
+  "include": ["src/**/*.ts", "test/**/*.ts"]
 }
 `
 
-const indexTSTemplate = `/**
- * The KIND_NAME provider kind, on @somewhere/provider-sdk. Read GUIDE.md first.
+func templateFor(template, kind string) string {
+	return strings.NewReplacer("KIND_NAME", kind, "KindType", structName(kind)).Replace(template)
+}
+
+func providerTS(kind, sdkImport string) string {
+	return strings.Replace(templateFor(providerTSTemplate, kind), "SDK_IMPORT", sdkImport, 1)
+}
+
+func indexTS(kind string) string        { return templateFor(indexTSTemplate, kind) }
+func providerTestTS(kind string) string { return templateFor(providerTestTSTemplate, kind) }
+
+const providerTSTemplate = `/**
+ * The KIND_NAME provider kind, on @somewhere/provider-sdk. Read the SDK's GUIDE.md first.
  *
  * This kind lists nothing yet. Add each verb to verbs, declare outbound destinations
  * in describe.destinations, and check with: sw provider conform .
@@ -425,50 +549,65 @@ import {
   type InventoryQuery,
   type LookupContext,
   type ReadContext,
-} from "@somewhere/provider-sdk";
+} from "SDK_IMPORT";
 
-interface Config {}
+export interface KindTypeConfig {}
 
-const provider = defineComputeProvider<Config, ComputeInstance>({
-  kind: "KIND_NAME",
-  package: {
-    bundle: "sw-kind-KIND_NAME",
-    version: "0.1.0",
-  },
-  // inventory is always served. Pair allocate+delete, start+stop, capture+restore, plus run.
-  verbs: ["inventory"],
-  configSchema: {
-    type: "object",
-    additionalProperties: false,
-    properties: {},
-  },
-  describe: {
-    constraints: {
-      architectures: ["amd64"],
-      isolation: "container",
-      persistence: "persistent",
-      allocation: "allocate",
+export function createKindTypeProvider() {
+  return defineComputeProvider<KindTypeConfig, ComputeInstance>({
+    kind: "KIND_NAME",
+    package: {
+      bundle: "sw-kind-KIND_NAME",
+      version: "0.1.0",
     },
-  },
-  configure(_config, setup) {
-    return {
-      async list(_cx: ReadContext, _query: InventoryQuery): Promise<InventoryPage> {
-        void setup.instance;
-        return {
-          resources: [],
-          coverage: [{ scope: "inventory", status: "checked", complete: true }],
-        };
+    // inventory is always served. Pair allocate+delete, start+stop, capture+restore, plus run.
+    verbs: ["inventory"],
+    configSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {},
+    },
+    describe: {
+      constraints: {
+        architectures: ["amd64"],
+        isolation: "container",
+        persistence: "persistent",
+        allocation: "allocate",
       },
-      async lookup(cx: LookupContext, attempted: Attempted) {
-        return FoundResult.unknown(
-          ` + "`${attempted.verb} under key ${cx.key} is not looked up yet`" + `,
-        );
-      },
-    };
-  },
-});
+    },
+    configure(_config, setup) {
+      return {
+        async list(_cx: ReadContext, _query: InventoryQuery): Promise<InventoryPage> {
+          void setup.instance;
+          return {
+            resources: [],
+            coverage: [{ scope: "inventory", status: "checked", complete: true }],
+          };
+        },
+        async lookup(cx: LookupContext, attempted: Attempted) {
+          return FoundResult.unknown(
+            ` + "`${attempted.verb} under key ${cx.key} is not looked up yet`" + `,
+          );
+        },
+      };
+    },
+  });
+}
+`
 
-await provider.runMain();
+const indexTSTemplate = `import { createKindTypeProvider } from "./provider.ts";
+
+await createKindTypeProvider().runMain();
+`
+
+const providerTestTSTemplate = `import { expect, test } from "bun:test";
+import { createKindTypeProvider } from "../src/provider.ts";
+
+test("the KIND_NAME kind writes a manifest that serves inventory", () => {
+  const bundle = createKindTypeProvider().manifest();
+  expect(bundle.manifest.provider).toMatchObject({ kind: "KIND_NAME" });
+  expect(bundle.verbs).toContain("inventory");
+});
 `
 
 // findBun locates the Bun executable from SOMEWHERE_BUN, PATH, or ~/.bun/bin/bun.
@@ -758,15 +897,17 @@ func resolveProviderConfigPath(options *globalOptions) (string, error) {
 	return config.GlobalPath(home), nil
 }
 
-func providerInstall(ctx context.Context, out, errOut io.Writer, options *globalOptions, dir, instance string) error {
+func providerInstall(ctx context.Context, out, errOut io.Writer, options *globalOptions, dir, instance string, allowDestinations bool) error {
 	executable, bundle, err := buildKind(ctx, errOut, dir)
 	if err != nil {
 		return err
 	}
-	return installBuiltProviderBundle(out, options, executable, bundle, instance)
+	return installBuiltProviderBundle(out, options, dir, executable, bundle, instance, allowDestinations)
 }
 
-func installBuiltProviderBundle(out io.Writer, options *globalOptions, executable, bundle, instance string) error {
+// installBuiltProviderBundle installs the built kind from dir: its executable and the bundle
+// directory its manifest was written to.
+func installBuiltProviderBundle(out io.Writer, options *globalOptions, dir, executable, bundle, instance string, allowDestinations bool) error {
 	manifestText, err := os.ReadFile(filepath.Join(bundle, "manifest.json")) // #nosec G304 -- written by the kind just now.
 	if err != nil {
 		return err
@@ -849,8 +990,24 @@ func installBuiltProviderBundle(out io.Writer, options *globalOptions, executabl
 			_, _ = fmt.Fprintf(out, "Instance %s (kind %s) is already registered in %s; kept its existing configuration.\n", instance, manifest.Provider.Kind, cfgPath)
 		}
 	}
-	if len(manifest.Destinations) > 0 {
-		_, _ = fmt.Fprintf(out, "It names %d destinations: swd grants each at the module's start as its own access.grant.v1, which policy.yaml beside %s must allow:\n  - {id: daemon-grants-%s, when: {principal: 'dmn_*', action: access.grant.v1, resources: ['access:bundle:%s@*']}, effect: allow}\nand each destination's account must hold its secret.\n", len(manifest.Destinations), filepath.Base(cfgPath), manifest.Bundle, manifest.Bundle)
+	if len(manifest.Destinations) == 0 {
+		return nil
+	}
+	policyPath := filepath.Join(filepath.Dir(cfgPath), "policy.yaml")
+	if !allowDestinations {
+		_, _ = fmt.Fprintf(out, "It names %d destinations: swd grants each at the module's start as its own access.grant.v1, which %s must allow:\n  - %s\n"+
+			"Run `sw provider install %s --allow-destinations` to add it, and give each destination's account its secret.\n",
+			len(manifest.Destinations), policyPath, bundleGrantRuleText(manifest.Bundle), dir)
+		return nil
+	}
+	added, err := allowBundleDestinations(policyPath, manifest.Bundle)
+	if err != nil {
+		return err
+	}
+	if added {
+		_, _ = fmt.Fprintf(out, "Added statement %s to %s: swd may grant the %d destinations it names. Give each destination's account its secret.\n", bundleGrantRuleID(manifest.Bundle), policyPath, len(manifest.Destinations))
+	} else {
+		_, _ = fmt.Fprintf(out, "%s already holds statement %s; kept it. Give each destination's account its secret.\n", policyPath, bundleGrantRuleID(manifest.Bundle))
 	}
 	return nil
 }

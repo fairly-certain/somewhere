@@ -429,6 +429,13 @@ func newMachineInspect(options *globalOptions, daemon daemonPaths) *cobra.Comman
 	return command
 }
 
+// unknownMachineUsername is the username shown for a kind that defaultMachineUsername does not
+// know, such as a third party's installed bundle: no guess, so no SSH target is built on one.
+const unknownMachineUsername = "-"
+
+// defaultMachineUsername is the guest user of each in-tree provider kind's machines. Every
+// providers/compute/<kind> must have a case (tools/internal/checktier/wiring_test.go); any
+// other kind answers unknownMachineUsername.
 func defaultMachineUsername(provider string) string {
 	switch provider {
 	case "", "firecracker", "apple", "exe", "gcp":
@@ -442,7 +449,7 @@ func defaultMachineUsername(provider string) string {
 	case "modal", "docker", "boxlite", "podman", "fly-machines", "browser-unkernel":
 		return "root"
 	default:
-		return "-"
+		return unknownMachineUsername
 	}
 }
 
