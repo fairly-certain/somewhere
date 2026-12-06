@@ -25,7 +25,7 @@ use crate::manifest::Manifest;
 use crate::modules_decl::declarations;
 use crate::modules_invoke::invalid;
 pub(crate) use crate::modules_submit::{
-    submit_in_context, submit_settled, submit_settled_in_context, submit_settled_within,
+    submit_in_context, submit_settled_in_context, submit_settled_within_context,
 };
 use crate::{ExtensionError, Settings};
 
@@ -346,17 +346,22 @@ impl Modules {
             .collect()
     }
 
-    /// How the process of each started subprocess module stands, by bundle.
+    /// How the process of each started subprocess module stands, by bundle (with `#ctx:<ctx>`
+    /// suffix for non-default Contexts so sibling Context processes never collide).
     pub fn supervision(&self) -> BTreeMap<String, Supervision> {
         let offered = self.offered_read();
         let running = self.running.lock().unwrap_or_else(PoisonError::into_inner);
         running
             .iter()
             .filter_map(|(key, r)| match r {
-                Running::Process(p) => Some((
-                    offered.get(&key.digest)?.manifest.id().to_owned(),
-                    p.supervision(),
-                )),
+                Running::Process(p) => {
+                    let id = offered.get(&key.digest)?.manifest.id();
+                    let label = match &key.context {
+                        Some(ctx) if !ctx.is_default() => format!("{id}#ctx:{}", ctx.as_str()),
+                        _ => id.to_owned(),
+                    };
+                    Some((label, p.supervision()))
+                }
                 Running::Compiled { .. } => None,
             })
             .collect()
@@ -559,8 +564,7 @@ impl Modules {
                 let session = self
                     .settings
                     .providers
-                    .session(installed.manifest.id())
-                    .cloned();
+                    .session_in(installed.manifest.id(), ctx_for_settings);
                 let epoch = match &session {
                     Some(session) => {
                         let attached = session
@@ -578,6 +582,9 @@ impl Modules {
                             Ok(epoch) => Some(epoch),
                             Err(why) => {
                                 process.stop(&self.settings.kill_group).await;
+                                if let Some(principal) = principal.as_deref() {
+                                    self.close_broker_if_unused(principal);
+                                }
                                 return Err(failed(
                                     sw_compute::reason::SW_PROVIDER_CONFIGURATION,
                                     format!(
@@ -732,29 +739,16 @@ impl Modules {
             if !offer.holds() {
                 continue;
             }
-            let key = format!("restore-{id}-{}", daemon.info().epoch.get());
-            pending.push((id.to_owned(), key, Some(digest.to_owned())));
+            let epoch = daemon.info().epoch.get();
+            self.push_restore_targets(id, digest, &offer, epoch, &mut pending);
         }
         self.spawn_bounded_starts(daemon.clone(), pending, "module.restore");
     }
 
-    /// Starts every provider bundle with a configured instance, as the daemon's own start
-    /// keyed by the bundle and the epoch (decision 6).
+    /// Starts every `(bundle, ContextId)` provider session with a configured instance, as the
+    /// daemon's own start keyed by the bundle, Context, and epoch (decision 6).
     pub(crate) async fn start_providers(&self, daemon: &Daemon) {
-        let mut pending = Vec::new();
-        for session in self.settings.providers.sessions() {
-            if !session.configured() {
-                continue;
-            }
-            let id = session.bundle().to_owned();
-            if !self.offered_read().values().any(|o| o.manifest.id() == id) {
-                continue;
-            }
-            let key = format!("provider-{id}-{}", daemon.info().epoch.get());
-            self.register_idle_wake(session, daemon, &id, &key);
-            pending.push((id, key, None));
-        }
-        self.spawn_bounded_starts(daemon.clone(), pending, "module.provider.start");
+        self.start_configured_providers(daemon).await;
     }
 }
 

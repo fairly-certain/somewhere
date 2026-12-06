@@ -258,7 +258,9 @@ fn compose(
     tailnet: Tailnet,
 ) -> Result<Composed, SwdError> {
     let config_path = paths.config.as_path();
+    crate::contexts::validate_provider_ownership(&config.contexts)?;
     let bundle_setup = bundles::prepare(paths, config);
+    bundles::bind_provider_contexts(&bundle_setup, config)?;
     let mut registry = InstanceRegistry::new();
     // A kind the binary adds under a shipped kind's name stands in for it, as the harness's
     // fake answers as `apple` in an evaluation's world.
@@ -294,7 +296,7 @@ fn compose(
     }
     // A bundle's kind named as a kind this build already has stops the composition with
     // both named: one kind has one form.
-    bundles::register_providers(&mut registry, &bundle_setup, extras)?;
+    bundles::register_providers(&mut registry, &bundle_setup, config, extras)?;
     let runner = extras.process_runner();
     let mirror_runner = runner.clone();
     let deps = Deps {
@@ -502,6 +504,7 @@ fn compose(
         access,
     )
     .map_err(composition_error)?;
+    crate::contexts::allow_scoped_bundle_principals(&mut composer)?;
     // Pools of warm machines (track D's D3): pools.yaml beside forge.yaml names them.
     let instance_ids: Vec<_> = config.instances.iter().map(|s| s.id.clone()).collect();
     let pools = crate::pools::load(config_path, &instance_ids)?;

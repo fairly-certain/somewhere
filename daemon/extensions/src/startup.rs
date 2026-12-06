@@ -279,6 +279,7 @@ impl Modules {
                     state: Some(self.settings.confine.state.clone()),
                 };
                 self.roles.refresh_bundle(inst, &forbidden);
+                self.settings.providers.refresh_bundle(inst, &forbidden);
             }
             tracing::info!(
                 bundle = %offer.manifest.id(),
@@ -461,21 +462,74 @@ impl Modules {
         }
     }
 
-    /// Registers `session`'s idle wake callback to submit `bundle::START` using the bundle's
-    /// currently offered Generation.
+    /// Starts every `(bundle, ContextId)` provider session with a configured instance, as the
+    /// daemon's own start keyed by the bundle, Context, and epoch (decision 6).
+    pub(crate) async fn start_configured_providers(&self, daemon: &Daemon) {
+        let epoch = daemon.info().epoch.get();
+        let mut pending = Vec::new();
+        for (id, ctx, session) in self.settings.providers.context_sessions() {
+            if !session.configured() {
+                continue;
+            }
+            if !self.offered_read().values().any(|o| o.manifest.id() == id) {
+                continue;
+            }
+            let key = scoped_start_key("provider", &id, &ctx, epoch);
+            self.register_idle_wake(&session, daemon, &id, &key, &ctx);
+            pending.push((id, key, None, ctx));
+        }
+        self.spawn_bounded_starts(daemon.clone(), pending, "module.provider.start");
+    }
+
+    /// Appends restore start entries for `id`: for provider bundles with configured Context
+    /// sessions, restores each configured Context without spuriously starting `default`; for all
+    /// other bundles, restores in `ContextId::default()`.
+    pub(crate) fn push_restore_targets(
+        &self,
+        id: &str,
+        digest: &str,
+        offer: &Offer,
+        epoch: u64,
+        pending: &mut Vec<(String, String, Option<String>, ContextId)>,
+    ) {
+        if offer.manifest.provider().is_some() {
+            let configured: Vec<ContextId> = self
+                .settings
+                .providers
+                .context_sessions()
+                .into_iter()
+                .filter(|(bundle, _, session)| bundle == id && session.configured())
+                .map(|(_, ctx, _)| ctx)
+                .collect();
+            if !configured.is_empty() {
+                for ctx in configured {
+                    let key = scoped_start_key("restore", id, &ctx, epoch);
+                    pending.push((id.to_owned(), key, Some(digest.to_owned()), ctx));
+                }
+                return;
+            }
+        }
+        let default_ctx = ContextId::default();
+        let key = scoped_start_key("restore", id, &default_ctx, epoch);
+        pending.push((id.to_owned(), key, Some(digest.to_owned()), default_ctx));
+    }
+
+    /// Registers `session`'s idle wake callback to submit `bundle::START` in `context` using the
+    /// bundle's currently offered Generation.
     pub(crate) fn register_idle_wake(
         &self,
         session: &sw_bundle::Session,
         daemon: &Daemon,
         id: &str,
         key: &str,
+        context: &ContextId,
     ) {
         let (again, runtime, me) = (
             daemon.clone(),
             tokio::runtime::Handle::current(),
             self.me.clone(),
         );
-        let (bundle_id, start_key) = (id.to_owned(), key.to_owned());
+        let (bundle_id, start_key, ctx) = (id.to_owned(), key.to_owned(), context.clone());
         let refuser = session.refuser();
         session.on_idle(Arc::new(move || {
             let Some(modules) = me.upgrade() else {
@@ -488,10 +542,23 @@ impl Modules {
                 Some(digest) => json!({"bundle": bundle_id, "digest": digest}),
                 None => json!({"bundle": bundle_id}),
             };
-            let (daemon, bundle_id, key) = (again.clone(), bundle_id.clone(), start_key.clone());
+            let (daemon, bundle_id, key, ctx) = (
+                again.clone(),
+                bundle_id.clone(),
+                start_key.clone(),
+                ctx.clone(),
+            );
             let refuser = refuser.clone();
             modules.spawn_task_on(&runtime, async move {
-                match crate::modules_submit::submit_unless_giving_way(&daemon, &key, bundle::START, arguments).await {
+                match crate::modules_submit::submit_unless_giving_way_in_context(
+                    &daemon,
+                    &key,
+                    bundle::START,
+                    arguments,
+                    ctx,
+                )
+                .await
+                {
                     Ok(()) => {}
                     // No process starts again before the daemon exits: the calls waiting
                     // for one answer now, so give-way does not wait out each call's deadline.
@@ -513,7 +580,7 @@ impl Modules {
     pub(crate) fn spawn_bounded_starts(
         &self,
         daemon: Daemon,
-        items: Vec<(String, String, Option<String>)>,
+        items: Vec<(String, String, Option<String>, ContextId)>,
         event: &'static str,
     ) {
         if items.is_empty() {
@@ -523,7 +590,7 @@ impl Modules {
         let limit = self.startup_limit.clone();
         self.spawn_task(async move {
             let mut in_flight = tokio::task::JoinSet::new();
-            for (id, key, digest) in items {
+            for (id, key, digest, ctx) in items {
                 if daemon.feed().is_closed() {
                     break;
                 }
@@ -545,23 +612,24 @@ impl Modules {
                         Some(digest) => json!({"bundle": id, "digest": digest}),
                         None => json!({"bundle": id}),
                     };
-                    match modules::submit_settled_within(
+                    match modules::submit_settled_within_context(
                         &daemon,
                         &key,
                         bundle::START,
                         arguments,
                         START_SETTLE_WAIT,
+                        ctx.clone(),
                     )
                     .await
                     {
                         Ok(state) if state == "succeeded" => {
-                            tracing::info!(bundle = %id, %key, "{event}");
+                            tracing::info!(bundle = %id, context = %ctx, %key, "{event}");
                         }
                         Ok(state) => {
-                            tracing::warn!(bundle = %id, %key, %state, "{event} did not succeed");
+                            tracing::warn!(bundle = %id, context = %ctx, %key, %state, "{event} did not succeed");
                         }
                         Err(error) => {
-                            tracing::warn!(bundle = %id, %key, %error, "{event} was refused or did not settle");
+                            tracing::warn!(bundle = %id, context = %ctx, %key, %error, "{event} was refused or did not settle");
                         }
                     }
                 });
@@ -569,6 +637,16 @@ impl Modules {
             }
             while in_flight.join_next().await.is_some() {}
         });
+    }
+}
+
+/// Formats a daemon-owned start key for `(prefix, id, ctx, epoch)`, preserving `<prefix>-<id>-<epoch>`
+/// for `ContextId::default()` and adding `-<ctx>` for non-default Contexts.
+pub(crate) fn scoped_start_key(prefix: &str, id: &str, ctx: &ContextId, epoch: u64) -> String {
+    if ctx.is_default() {
+        format!("{prefix}-{id}-{epoch}")
+    } else {
+        format!("{prefix}-{id}-{ctx}-{epoch}")
     }
 }
 

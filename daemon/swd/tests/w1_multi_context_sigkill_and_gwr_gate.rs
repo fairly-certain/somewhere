@@ -551,16 +551,12 @@ contexts:
     accounts_namespace: personal
     vpn:
       mode: none
-    providers:
-      - local
     destinations:
       - github.com
   acme:
     accounts_namespace: acme
     vpn:
       mode: none
-    providers:
-      - local
     destinations:
       - github.com
 "#,

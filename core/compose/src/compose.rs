@@ -183,6 +183,26 @@ impl FamilyRegistrar {
         self
     }
 
+    /// Updates the input [`sw_kernel_types::SchemaDoc`] of an already-registered capability.
+    pub fn update_input_schema(
+        &mut self,
+        capability: &str,
+        f: impl FnOnce(&mut Value),
+    ) -> Result<(), sw_kernel_types::RegistryError> {
+        if let Some(decl) = self
+            .capabilities
+            .iter_mut()
+            .find(|d| d.name.as_str() == capability)
+        {
+            let mut value = decl.input.value().clone();
+            f(&mut value);
+            let text = serde_json::to_string(&value)
+                .map_err(|e| sw_kernel_types::RegistryError::Schema(e.to_string()))?;
+            decl.input = sw_kernel_types::SchemaDoc::parse(&text)?;
+        }
+        Ok(())
+    }
+
     /// A keyed-latest View the kernel folds from a capability's results.
     pub fn fold(&mut self, view: ViewDecl) -> &mut Self {
         if self.duplicate.is_none() && self.views.iter().any(|v| v.fold.view == view.fold.view) {

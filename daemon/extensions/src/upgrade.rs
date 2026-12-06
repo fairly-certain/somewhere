@@ -331,8 +331,8 @@ async fn run_upgrade(
     });
     let session = modules
         .as_ref()
-        .and_then(|m| m.settings.providers.session(&args.bundle).cloned())
-        .or_else(|| settings.providers.session(&args.bundle).cloned());
+        .and_then(|m| m.settings.providers.session_in(&args.bundle, context))
+        .or_else(|| settings.providers.session_in(&args.bundle, context));
 
     drain_old(
         session.as_ref(),
@@ -522,6 +522,10 @@ async fn run_upgrade(
             state: Some(settings.confine.state.clone()),
         };
         modules.roles.refresh_bundle(&final_installed, &forbidden);
+        modules
+            .settings
+            .providers
+            .refresh_bundle(&final_installed, &forbidden);
         let role_arg = modules.roles.session_in(&args.bundle, context).map(|rs| {
             let ep = rs.attach_with_broker(
                 candidate_proc.conn.clone(),
@@ -559,7 +563,7 @@ async fn run_upgrade(
             }
         }
         if let Some(daemon) = settings.daemon.get().or_else(|| modules.slot.get()) {
-            submit_upgrade_start(daemon, &args.bundle, operation, &to_generation).await;
+            submit_upgrade_start(daemon, &args.bundle, operation, &to_generation, context).await;
         }
     } else {
         candidate_proc.stop(&settings.kill_group).await;

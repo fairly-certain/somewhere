@@ -619,6 +619,9 @@ impl sw_extensions::Brokering for Brokered {
             .map(|d| serde_json::from_value(d.clone()).map_err(|e| e.to_string()))
             .collect::<Result<_, _>>()?;
         let destinations = Destinations::new(list).map_err(|e| e.to_string())?;
+        if let Some(ctx) = crate::contexts::bundle_principal_context(principal) {
+            self.bind_principal_context(principal, &ctx);
+        }
         self.access.declare_bundle(principal, channel, destinations);
         Ok(())
     }

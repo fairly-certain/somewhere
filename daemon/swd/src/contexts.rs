@@ -67,6 +67,62 @@ pub(crate) fn active_context(
     resolve_call_context(None, config_path, config, cwd)
 }
 
+/// Widens the `principal` input-schema pattern of `access.grant.v1` and `access.revoke.v1` so
+/// Context- and authority-scoped bundle principals (`bundle:<id>@<64-hex>#ctx:<ctx>[#auth:<16-hex>]`)
+/// are admitted alongside default-Context bundle principals.
+pub(crate) fn allow_scoped_bundle_principals(composer: &mut Composer) -> Result<(), SwdError> {
+    const BARE_PATTERN: &str = r"^bundle:[a-z][a-z0-9-]*@[0-9a-f]{64}$";
+    const SCOPED_PATTERN: &str = r"^bundle:[a-z][a-z0-9-]*@[0-9a-f]{64}(?:#ctx:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)?(?:#auth:[0-9a-f]{16})?$";
+    for cap in [sw_names::ACCESS_GRANT_V1, sw_names::ACCESS_REVOKE_V1] {
+        composer
+            .update_input_schema(cap, |schema| {
+                if let Some(slot) = schema.pointer_mut("/properties/principal/pattern")
+                    && slot.as_str() == Some(BARE_PATTERN)
+                {
+                    *slot = Value::String(SCOPED_PATTERN.to_owned());
+                }
+            })
+            .map_err(|e| SwdError::Failed(format!("update {cap} schema: {e}")))?;
+    }
+    Ok(())
+}
+
+/// Parses the Context suffix from a bundle broker principal (`bundle:<id>@<sha>#ctx:<ctx>[#auth:<hex>]`).
+pub(crate) fn bundle_principal_context(principal: &str) -> Option<ContextId> {
+    let rest = principal.strip_prefix("bundle:")?.split_once("#ctx:")?.1;
+    let ctx_str = rest.split_once('#').map_or(rest, |(c, _)| c);
+    ctx_str.parse().ok()
+}
+
+/// Validates that no compute provider `instance_id` is listed under more than one context in
+/// `contexts.<ctx>.providers`. Fails closed with `SW_CONFIG_VALIDATION_FAILED`.
+pub(crate) fn validate_provider_ownership(
+    contexts: &BTreeMap<String, ContextConfig>,
+) -> Result<(), SwdError> {
+    let mut owners: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for (ctx_name, cfg) in contexts {
+        for instance_id in &cfg.providers {
+            owners
+                .entry(instance_id.as_str())
+                .or_default()
+                .insert(ctx_name.as_str());
+        }
+    }
+    for (instance_id, ctx_names) in owners {
+        if ctx_names.len() > 1 {
+            let names: Vec<&str> = ctx_names.into_iter().collect();
+            return Err(SwdError::Config {
+                reason: "SW_CONFIG_VALIDATION_FAILED",
+                message: format!(
+                    "compute provider instance {instance_id:?} is claimed by multiple contexts ({}); each provider instance may belong to at most one context",
+                    names.join(", ")
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Returns the configured [`ContextId`] that uniquely owns compute provider `instance_id`.
 pub(crate) fn context_for_provider(
     contexts: &BTreeMap<String, ContextConfig>,
@@ -1004,5 +1060,67 @@ contexts:
             "github.com".into()
         )));
         assert!(guard.contains(&(acme, "bundle:demo@sha256:abc".into(), "github.com".into())));
+    }
+
+    #[test]
+    fn validate_provider_ownership_rejects_cross_context_overlap_and_allows_disjoint() {
+        let mut disjoint = BTreeMap::new();
+        disjoint.insert(
+            "personal".into(),
+            ContextConfig {
+                providers: vec!["gcp-personal".into(), "gcp-personal".into()],
+                ..ContextConfig::default()
+            },
+        );
+        disjoint.insert(
+            "work".into(),
+            ContextConfig {
+                providers: vec!["gcp-work".into()],
+                ..ContextConfig::default()
+            },
+        );
+        validate_provider_ownership(&disjoint).expect("disjoint ownership must pass");
+        assert_eq!(
+            context_for_provider(&disjoint, "gcp-personal")
+                .as_ref()
+                .map(ContextId::as_str),
+            Some("personal")
+        );
+        assert_eq!(context_for_provider(&disjoint, "unowned"), None);
+
+        let mut overlap = disjoint;
+        overlap
+            .get_mut("work")
+            .expect("work")
+            .providers
+            .push("gcp-personal".into());
+        let err = validate_provider_ownership(&overlap).expect_err("overlap must fail closed");
+        match err {
+            SwdError::Config { reason, message } => {
+                assert_eq!(reason, "SW_CONFIG_VALIDATION_FAILED");
+                assert!(message.contains("gcp-personal"), "{message}");
+                assert!(message.contains("personal"), "{message}");
+                assert!(message.contains("work"), "{message}");
+            }
+            other => panic!("expected SwdError::Config, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn bundle_principal_context_extracts_ctx_with_or_without_auth() {
+        assert_eq!(
+            bundle_principal_context("bundle:sw-kind-gcp@abcd#ctx:personal")
+                .as_ref()
+                .map(ContextId::as_str),
+            Some("personal")
+        );
+        assert_eq!(
+            bundle_principal_context("bundle:sw-kind-gcp@abcd#ctx:work#auth:aaaa1111bbbb2222")
+                .as_ref()
+                .map(ContextId::as_str),
+            Some("work")
+        );
+        assert_eq!(bundle_principal_context("bundle:sw-kind-gcp@abcd"), None);
+        assert_eq!(bundle_principal_context("machine:docker/box"), None);
     }
 }

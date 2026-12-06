@@ -69,27 +69,75 @@ pub(super) fn prepare(paths: &Paths, config: &Config) -> BundleSetup {
     }
 }
 
+pub(super) fn bind_provider_contexts(setup: &BundleSetup, config: &Config) -> Result<(), SwdError> {
+    for spec in &config.instances {
+        if let Some(ctx) = crate::contexts::context_for_provider(&config.contexts, &spec.id)
+            && setup
+                .providers
+                .sessions()
+                .any(|s| s.provider().kind.as_str() == spec.kind)
+        {
+            let id = sw_compute::InstanceId::new(spec.id.clone()).map_err(composition_error)?;
+            setup.providers.bind_instance_context(id, ctx);
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn register_providers(
     registry: &mut InstanceRegistry,
     setup: &BundleSetup,
+    config: &Config,
     extras: &dyn Extras,
 ) -> Result<(), SwdError> {
-    for session in setup.providers.sessions() {
-        let factory = session.factory();
-        if registry.factories().any(|f| f.kind == factory.kind) {
+    for default_session in setup.providers.sessions() {
+        let bundle_id = default_session.bundle().to_owned();
+        let base_factory = default_session.factory();
+        if registry.factories().any(|f| f.kind == base_factory.kind) {
             return Err(SwdError::Config {
                 reason: "SW_CONFIG_KIND_TWICE",
                 message: format!(
                     "the {} kind is compiled into this build and also installed as a provider bundle under {} or {}; remove one",
-                    factory.kind,
+                    base_factory.kind,
                     setup.state_bundles.display(),
                     setup.config_bundles.display()
                 ),
             });
         }
-        registry
-            .register(extras.factory(factory, Some(session)))
-            .map_err(composition_error)?;
+        let mut contexts = std::collections::BTreeSet::from([ContextId::default()]);
+        for spec in &config.instances {
+            if spec.kind == base_factory.kind.as_str()
+                && let Some(ctx) = crate::contexts::context_for_provider(&config.contexts, &spec.id)
+            {
+                contexts.insert(ctx);
+            }
+        }
+        let mut wrapped_by_ctx: BTreeMap<ContextId, sw_compute::Factory> = BTreeMap::new();
+        for ctx in contexts {
+            if let Some(session) = setup.providers.ensure_session_in(&bundle_id, &ctx) {
+                let wrapped = extras.factory(session.factory(), Some(&session));
+                wrapped_by_ctx.insert(ctx, wrapped);
+            }
+        }
+        let providers = setup.providers.clone();
+        let mut routing = base_factory;
+        routing.build = Arc::new(move |fac, cfg, deps| {
+            let ctx = providers.instance_context(&cfg.id);
+            if let Some(inner) = wrapped_by_ctx.get(&ctx) {
+                return (inner.build)(fac, cfg, deps);
+            }
+            let session = providers
+                .ensure_session_in(&bundle_id, &ctx)
+                .ok_or_else(|| {
+                    sw_compute::ProviderError::from(sw_compute::ProviderRefusal::new(
+                        sw_compute::reason::SW_PROVIDER_CONFIGURATION,
+                        format!("provider bundle {bundle_id} is not installed"),
+                    ))
+                })?;
+            let inner = session.factory();
+            (inner.build)(fac, cfg, deps)
+        });
+        registry.register(routing).map_err(composition_error)?;
     }
     Ok(())
 }

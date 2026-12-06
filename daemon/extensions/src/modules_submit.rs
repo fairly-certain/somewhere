@@ -9,16 +9,7 @@ use sw_kernel::{CapabilityName, ContextId, Intent, IntentKey, Principal};
 /// How long a start waits for each of its grants to settle.
 pub(crate) const GRANT_WAIT: Duration = Duration::from_secs(60);
 
-/// Submits `capability` as the daemon's own and waits for it to settle.
-pub(crate) async fn submit_settled(
-    daemon: &Daemon,
-    key: &str,
-    capability: &str,
-    arguments: Value,
-) -> Result<String, String> {
-    submit_settled_within(daemon, key, capability, arguments, GRANT_WAIT).await
-}
-
+/// Submits `capability` as the daemon's own in `context` and waits for it to settle.
 pub(crate) async fn submit_settled_in_context(
     daemon: &Daemon,
     key: &str,
@@ -29,26 +20,9 @@ pub(crate) async fn submit_settled_in_context(
     submit_settled_within_context(daemon, key, capability, arguments, GRANT_WAIT, context).await
 }
 
-/// Submits `capability` as the daemon's own and waits up to `wait_for` for it to settle.
-pub(crate) async fn submit_settled_within(
-    daemon: &Daemon,
-    key: &str,
-    capability: &str,
-    arguments: Value,
-    wait_for: Duration,
-) -> Result<String, String> {
-    submit_settled_within_context(
-        daemon,
-        key,
-        capability,
-        arguments,
-        wait_for,
-        ContextId::default(),
-    )
-    .await
-}
-
-async fn submit_settled_within_context(
+/// Submits `capability` as the daemon's own in `context` and waits up to `wait_for` for it to
+/// settle.
+pub(crate) async fn submit_settled_within_context(
     daemon: &Daemon,
     key: &str,
     capability: &str,
@@ -127,15 +101,16 @@ pub(crate) async fn submit_in_context(
         .map_err(|e| e.to_string())
 }
 
-/// Submits `capability` as the daemon's own and answers whether the daemon refused it
-/// because it gives way, or any other failure as text.
-pub(crate) async fn submit_unless_giving_way(
+/// Submits `capability` as the daemon's own in `context` and answers whether the daemon
+/// refused it because it gives way, or any other failure as text.
+pub(crate) async fn submit_unless_giving_way_in_context(
     daemon: &Daemon,
     key: &str,
     capability: &str,
     arguments: Value,
+    context: ContextId,
 ) -> Result<(), Refused> {
-    submit_typed(daemon, key, capability, arguments, ContextId::default())
+    submit_typed(daemon, key, capability, arguments, context)
         .await
         .map_err(|e| match e {
             Typed::Core(sw_core::CoreError::Refused(r))

@@ -572,6 +572,7 @@ impl crate::manifest::Manifest {
     /// rather than shared across Contexts.
     pub fn is_context_isolated(&self) -> bool {
         !self.manifest.destinations.is_empty()
+            || self.manifest.provider.is_some()
             || self
                 .extensions
                 .host_permissions

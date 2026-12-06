@@ -626,11 +626,18 @@ pub(crate) async fn submit_upgrade_start(
     bundle: &str,
     operation: OperationId,
     to_generation: &str,
+    context: &sw_kernel::ContextId,
 ) {
     let key = format!("upgrade-start-{operation}");
     let start_args = json!({"bundle": bundle, "digest": to_generation});
-    let _ =
-        crate::modules::submit_settled(daemon, &key, sw_kernel::bundle::START, start_args).await;
+    let _ = crate::modules::submit_settled_in_context(
+        daemon,
+        &key,
+        sw_kernel::bundle::START,
+        start_args,
+        context.clone(),
+    )
+    .await;
 }
 
 #[cfg(test)]
