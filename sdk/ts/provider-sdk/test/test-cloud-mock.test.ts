@@ -124,6 +124,26 @@ describe("portableShellExec and rewritePortableBinTrue", () => {
     const echoed = await portableShellExec("cat", { stdin: bin });
     expect(echoed.exitCode).toBe(0);
     expect([...echoed.stdoutBytes]).toEqual([0xff, 0x00, 0x41, 0x42]);
+
+    const nestedDashC = await portableShellExec([
+      "/bin/sh",
+      "-c",
+      'exec "$@"',
+      "--",
+      "/bin/sh",
+      "-c",
+      "/bin/true",
+    ]);
+    expect(nestedDashC.exitCode).toBe(0);
+
+    const nestedDirect = await portableShellExec([
+      "/bin/sh",
+      "-c",
+      'exec "$@"',
+      "--",
+      "/bin/true",
+    ]);
+    expect(nestedDirect.exitCode).toBe(0);
   });
 });
 

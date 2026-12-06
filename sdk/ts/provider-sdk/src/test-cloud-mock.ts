@@ -103,12 +103,17 @@ export async function portableShellExec(
     if (commandOrArgv.length === 0) {
       throw new RangeError("portableShellExec requires a non-empty argv");
     }
-    const first = commandOrArgv[0] ?? "";
-    const isShellDashC =
-      commandOrArgv[1] === "-c" && /^(?:\/(?:usr\/)?bin\/)?(?:sh|bash)$/.test(first);
     argv = commandOrArgv.map((part, idx) => {
-      if (idx === 0 && part === "/bin/true") return "true";
-      if (idx === 2 && isShellDashC) return rewritePortableBinTrue(part);
+      if ((idx === 0 || commandOrArgv[idx - 1] === "--") && part === "/bin/true") {
+        return "true";
+      }
+      if (
+        idx >= 2 &&
+        commandOrArgv[idx - 1] === "-c" &&
+        /^(?:\/(?:usr\/)?bin\/)?(?:sh|bash)$/.test(commandOrArgv[idx - 2] ?? "")
+      ) {
+        return rewritePortableBinTrue(part);
+      }
       return part;
     });
   }
