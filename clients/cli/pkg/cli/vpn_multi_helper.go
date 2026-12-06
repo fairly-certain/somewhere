@@ -498,6 +498,9 @@ func installDarwinMultiHelper(cmd *cobra.Command, options *globalOptions, target
 		}
 		time.Sleep(150 * time.Millisecond)
 	}
+	if ver.Protocol < 2 {
+		return fmt.Errorf("LaunchDaemon %s started but %s did not answer with v2 protocol within 8s; check %s", multiVPNHelperLabel, multiVPNRootSocketDarwin, multiVPNHelperLog)
+	}
 	if structured(options.format) {
 		return output.Encode(cmd.OutOrStdout(), options.format, map[string]any{
 			"installed":      true,
@@ -636,6 +639,9 @@ func installLinuxMultiHelper(cmd *cobra.Command, options *globalOptions, targetU
 			break
 		}
 		time.Sleep(150 * time.Millisecond)
+	}
+	if ver.Protocol < 2 {
+		return fmt.Errorf("systemd unit sw-vpnd-multi.service started but %s did not answer with v2 protocol within 8s; check journalctl -u sw-vpnd-multi.service", multiVPNRootSocketLinux)
 	}
 	if structured(options.format) {
 		return output.Encode(cmd.OutOrStdout(), options.format, map[string]any{
