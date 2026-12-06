@@ -114,7 +114,10 @@ pub(crate) fn resolve_exec_cwd(checkout_dir: Option<&str>, cwd: Option<&str>) ->
     match (checkout, work) {
         (_, Some(dir)) if dir.starts_with('/') => Some(dir.to_owned()),
         (Some(root), Some(rel)) => {
-            let clean_rel = rel.trim_start_matches("./").trim_end_matches('/');
+            let clean_rel = rel
+                .trim_start_matches("./")
+                .trim_start_matches('/')
+                .trim_end_matches('/');
             if clean_rel.is_empty() || clean_rel == "." {
                 Some(root.to_owned())
             } else {
@@ -135,6 +138,22 @@ pub(crate) fn resolve_exec_cwd(checkout_dir: Option<&str>, cwd: Option<&str>) ->
 /// Admission check for `offload.run.v1`: rejects invalid or traversal `artifacts` paths and
 /// invalid `checkout_dir` values before accepting an Operation.
 pub(crate) fn validate_offload_arguments(arguments: &Value) -> Result<(), SourceRefused> {
+    if let Some(val) = arguments.get("machine")
+        && !val.is_null()
+    {
+        let Some(raw) = val.as_str() else {
+            return Err(SourceRefused::new(
+                reason::SW_REQUEST_PLACEMENT,
+                "offload machine must be a string",
+            ));
+        };
+        if raw.trim().is_empty() {
+            return Err(SourceRefused::new(
+                reason::SW_REQUEST_PLACEMENT,
+                "offload machine must not be empty",
+            ));
+        }
+    }
     if let Some(val) = arguments.get("checkout_dir")
         && !val.is_null()
     {

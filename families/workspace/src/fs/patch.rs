@@ -500,3 +500,123 @@ mod tests {
         assert_eq!(ok[0].path, "a.txt");
     }
 }
+
+#[cfg(test)]
+mod proptests {
+    use proptest::prelude::*;
+    use sw_compute::workspace_fs::{AfterDigest, BeforeSnapshot, EditOp, PatchReply};
+
+    use super::{build_restore_edits, patch_snapshot};
+    use crate::fs::revert::restoring;
+    use crate::step::{Gap, SnapshotAt};
+
+    proptest! {
+        #![proptest_config(ProptestConfig { cases: 256, failure_persistence: None, ..ProptestConfig::default() })]
+
+        #[test]
+        fn build_restore_edits_and_patch_snapshot_roundtrip_arbitrary_bytes(
+            files in proptest::collection::vec(
+                (
+                    "[a-z]{1,6}/[a-z]{1,6}\\.txt",
+                    any::<bool>(),
+                    proptest::collection::vec(any::<u8>(), 0..256),
+                    any::<bool>(),
+                ),
+                1..=8
+            )
+        ) {
+            let mut seen = std::collections::BTreeSet::new();
+            let unique: Vec<_> = files
+                .into_iter()
+                .filter(|(p, _, _, _)| seen.insert(p.clone()))
+                .collect();
+
+            let mut touched = Vec::new();
+            let mut before_snapshots = Vec::new();
+            let mut after_digests = Vec::new();
+            for (path, existed, bytes, deleted_after) in &unique {
+                touched.push(path.clone());
+                before_snapshots.push(BeforeSnapshot {
+                    path: path.clone(),
+                    existed: *existed,
+                    sha256: existed.then(|| "sha256:before".to_owned()),
+                    mode: existed.then_some(0o644),
+                    content: existed.then(|| bytes.clone()),
+                    omitted: false,
+                });
+                after_digests.push(AfterDigest {
+                    path: path.clone(),
+                    exists: !deleted_after,
+                    sha256: (!deleted_after).then(|| "sha256:after".to_owned()),
+                });
+            }
+
+            let reply = PatchReply {
+                applied: true,
+                touched: touched.clone(),
+                before_snapshots: before_snapshots.clone(),
+                after_digests,
+                error: None,
+            };
+            let snap = patch_snapshot("ws:m#app", "app", &reply);
+            prop_assert_eq!(&snap.at, &SnapshotAt::Complete);
+            prop_assert_eq!(snap.files.len(), unique.len());
+
+            // Inverse edits from `build_restore_edits` match every pre-patch file state byte-for-byte.
+            let restore = build_restore_edits(&before_snapshots).expect("restore edits");
+            prop_assert_eq!(restore.len(), unique.len());
+            for (edit, (path, existed, bytes, _)) in restore.iter().zip(&unique) {
+                prop_assert_eq!(&edit.path, path);
+                if *existed {
+                    match &edit.op {
+                        EditOp::WriteFile { content, overwrite, .. } => {
+                            prop_assert_eq!(content, bytes);
+                            prop_assert!(*overwrite);
+                        }
+                        other => panic!("expected WriteFile, got {other:?}"),
+                    }
+                } else {
+                    prop_assert!(matches!(edit.op, EditOp::DeleteFile));
+                }
+            }
+
+            // `restoring` from the committed shadow snapshot also produces valid inverse edits.
+            let from_snap = restoring("op_1", &snap).expect("restoring from snapshot");
+            let expected_edits = unique.iter().filter(|(_, ex, _, del)| *ex || !*del).count();
+            prop_assert_eq!(from_snap.edits.len(), expected_edits);
+        }
+
+        #[test]
+        fn omitted_or_missing_before_snapshots_never_produce_incomplete_rollback(
+            path in "[a-z]{1,6}/[a-z]{1,6}\\.txt",
+            omitted in any::<bool>(),
+        ) {
+            let reply = PatchReply {
+                applied: true,
+                touched: vec![path.clone()],
+                before_snapshots: vec![BeforeSnapshot {
+                    path: path.clone(),
+                    existed: true,
+                    sha256: None,
+                    mode: None,
+                    content: None,
+                    omitted,
+                }],
+                after_digests: vec![AfterDigest {
+                    path: path.clone(),
+                    exists: true,
+                    sha256: Some("sha256:after".to_owned()),
+                }],
+                error: None,
+            };
+            let snap = patch_snapshot("ws:m#app", "app", &reply);
+            if omitted {
+                let is_over = matches!(snap.at, SnapshotAt::Incomplete(Gap::OverLimit { .. }));
+                prop_assert!(is_over);
+            } else {
+                prop_assert_eq!(snap.at, SnapshotAt::Incomplete(Gap::Unreported { paths: vec![path] }));
+            }
+            prop_assert!(build_restore_edits(&reply.before_snapshots).is_err());
+        }
+    }
+}

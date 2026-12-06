@@ -123,7 +123,7 @@ pub(crate) fn filter_lines(input: &str, pattern: &str, context: usize) -> String
     for (idx, is_match) in matched.iter().enumerate() {
         if *is_match {
             let lo = idx.saturating_sub(context);
-            let hi = (idx + context).min(total - 1);
+            let hi = idx.saturating_add(context).min(total - 1);
             for slot in &mut keep[lo..=hi] {
                 *slot = true;
             }
@@ -207,5 +207,140 @@ mod tests {
 
         let none = filter_lines(text, "nonexistent", 2);
         assert_eq!(none, "... (0 of 8 lines matched grep \"nonexistent\")\n");
+    }
+}
+
+#[cfg(test)]
+mod proptests {
+    use proptest::prelude::*;
+
+    use super::{filter_lines, strip_ansi, tail_lines};
+
+    fn arb_ansi_or_utf8() -> impl Strategy<Value = String> {
+        let token = prop_oneof![
+            Just("\x1b".to_owned()),
+            Just("\x1b[".to_owned()),
+            Just("\x1b[31m".to_owned()),
+            Just("\x1b[2K\x1b[1G".to_owned()),
+            Just("\x1b[38;5;".to_owned()),
+            Just("\x1b]8;;https://example.com\x07".to_owned()),
+            Just("\x1b]8;;\x1b\\".to_owned()),
+            Just("\x1b]unterminated".to_owned()),
+            Just("\r".to_owned()),
+            Just("\r\n".to_owned()),
+            Just("\n".to_owned()),
+            Just("✓ é 日本語 🚀 ".to_owned()),
+            ".{0,16}",
+        ];
+        proptest::collection::vec(token, 0..24).prop_map(|parts| parts.concat())
+    }
+
+    fn arb_lines_text() -> impl Strategy<Value = String> {
+        let line = prop_oneof![
+            Just("ok".to_owned()),
+            Just("FAIL: boom".to_owned()),
+            Just("warn: café 🚀".to_owned()),
+            Just("ERROR: detail".to_owned()),
+            Just("".to_owned()),
+            "[^\n\r]{0,20}",
+        ];
+        let sep = prop_oneof![Just("\n"), Just("\r\n")];
+        (
+            proptest::collection::vec((line, sep), 0..30),
+            prop_oneof![Just(None), Just(Some("last-no-eol".to_owned()))],
+        )
+            .prop_map(|(pairs, tail)| {
+                let mut out = String::new();
+                for (l, s) in pairs {
+                    out.push_str(&l);
+                    out.push_str(s);
+                }
+                if let Some(t) = tail {
+                    out.push_str(&t);
+                }
+                out
+            })
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig { cases: 256, failure_persistence: None, ..ProptestConfig::default() })]
+
+        #[test]
+        fn strip_ansi_is_total_idempotent_and_removes_esc_and_cr(input in arb_ansi_or_utf8()) {
+            let stripped = strip_ansi(&input);
+            prop_assert!(!stripped.contains('\x1b'));
+            prop_assert!(!stripped.contains('\r'));
+            prop_assert_eq!(strip_ansi(&stripped), stripped);
+        }
+
+        #[test]
+        fn tail_lines_preserves_trailing_newline_and_bounds_line_count(
+            input in arb_lines_text(),
+            max_lines in 0usize..=40,
+        ) {
+            let out = tail_lines(&input, max_lines);
+            if max_lines == 0 {
+                prop_assert!(out.is_empty());
+            } else {
+                let in_count = input.lines().count();
+                if in_count <= max_lines {
+                    prop_assert_eq!(out, input);
+                } else {
+                    prop_assert_eq!(out.ends_with('\n'), input.ends_with('\n'));
+                    let out_lines: Vec<&str> = out.lines().collect();
+                    // 1 omission header + max_lines kept lines.
+                    prop_assert_eq!(out_lines.len(), max_lines + 1);
+                    prop_assert!(out_lines[0].starts_with("... ("));
+                    let expected_tail: Vec<&str> = input.lines().skip(in_count - max_lines).collect();
+                    prop_assert_eq!(&out_lines[1..], expected_tail.as_slice());
+                }
+            }
+        }
+
+        #[test]
+        fn filter_lines_emits_strictly_increasing_unique_line_numbers_and_never_panics(
+            input in arb_lines_text(),
+            pattern in prop_oneof![
+                Just("fail|error".to_owned()),
+                Just("warn|ok".to_owned()),
+                Just("nonexistent".to_owned()),
+                Just("|   |".to_owned()),
+                ".{0,16}",
+            ],
+            context in prop_oneof![0usize..=10, Just(usize::MAX), Just(usize::MAX - 1)],
+        ) {
+            let out = filter_lines(&input, &pattern, context);
+            let total = input.lines().count();
+            if input.is_empty() {
+                prop_assert!(out.is_empty());
+            } else {
+                let mut prev_num: Option<usize> = None;
+                let mut saw_sep_after_prev = false;
+                for line in out.lines() {
+                    if line.starts_with("... (") {
+                        continue;
+                    }
+                    if line == "--" {
+                        saw_sep_after_prev = true;
+                        continue;
+                    }
+                    if let Some((num_str, _)) = line.split_once(": ")
+                        && let Ok(num) = num_str.parse::<usize>()
+                    {
+                        prop_assert!(num >= 1 && num <= total, "line {num} out of 1..={total}");
+                        if let Some(prev) = prev_num {
+                            prop_assert!(num > prev, "non-increasing or duplicate line number: {prev} then {num}");
+                            if saw_sep_after_prev {
+                                prop_assert!(num > prev + 1, "spurious '--' between adjacent lines {prev} and {num}");
+                            } else {
+                                prop_assert_eq!(num, prev + 1, "missing '--' between {} and {}", prev, num);
+                            }
+                        }
+                        prev_num = Some(num);
+                        saw_sep_after_prev = false;
+                    }
+                }
+            }
+        }
     }
 }

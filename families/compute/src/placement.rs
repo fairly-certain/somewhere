@@ -342,6 +342,10 @@ pub fn evaluate_with_alerts(
                 ReasonCode::CostUnknown,
                 "its price is unknown and the requirements set a budget".into(),
             ),
+            Some(cost) if cost.per_hour.is_nan() => reject(
+                ReasonCode::CostUnknown,
+                "its price is unknown and the requirements set a budget".into(),
+            ),
             Some(cost) if cost.per_hour > budget => reject(
                 ReasonCode::Budget,
                 format!(

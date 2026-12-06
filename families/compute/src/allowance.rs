@@ -685,3 +685,94 @@ mod tests {
         assert!(matches!(err, ComputeFailure::Allowance(_)), "{err:?}");
     }
 }
+
+#[cfg(test)]
+mod proptests {
+    use proptest::prelude::*;
+
+    use super::*;
+    use crate::providers::{Health, ProviderCapacity};
+
+    fn payg_row(per_hour: f64) -> ProviderRow {
+        ProviderRow {
+            instance: "payg-1".into(),
+            kind: "test".into(),
+            primary: false,
+            configuration: None,
+            capabilities: Vec::new(),
+            constraints: None,
+            health: Health::Ok,
+            detail: None,
+            resources: 0,
+            capacity: ProviderCapacity {
+                memory_mib: 16384,
+                known: true,
+                reserved_mib: 0,
+                generation: 0,
+            },
+            cost: Some(Cost {
+                per_hour,
+                currency: "USD".into(),
+            }),
+            economics: None,
+            data_locality: None,
+            host_pressure: None,
+            tags: Vec::new(),
+            catalog_only: false,
+            active: true,
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig { cases: 256, failure_persistence: None, ..ProptestConfig::default() })]
+
+        #[test]
+        fn allowance_fails_closed_when_run_or_day_budget_or_sandbox_cap_exceeded(
+            per_hour in 0.10f64..20.0f64,
+            shards in 1u32..=16,
+            lease_minutes in 1u32..=120,
+            max_usd_per_run in 0.01f64..10.0f64,
+            max_usd_per_day in 0.01f64..20.0f64,
+            active_reserved_micro in 0u64..=5_000_000,
+            daily_spent_micro in 0u64..=10_000_000,
+            active_sandboxes in 0usize..=10,
+            max_sandboxes in 1u32..=16,
+        ) {
+            let policy = PersonAllowancePolicy {
+                allow_billing_models: vec!["payg".into()],
+                max_usd_per_run: Some(max_usd_per_run),
+                max_usd_per_day: Some(max_usd_per_day),
+                max_concurrent_sandboxes: Some(max_sandboxes),
+                max_lease_seconds: Some(7200),
+            };
+            let row = payg_row(per_hour);
+            let req = AllowanceRequest {
+                memory_mib: Some(4096),
+                lease_minutes: Some(lease_minutes),
+                shards: Some(shards),
+                active_sandboxes,
+                active_reserved_micro_usd: active_reserved_micro,
+                active_reserved_shards: 0,
+                daily_spend_micro_usd: daily_spent_micro,
+            };
+
+            let est_usd = per_hour * (f64::from(lease_minutes) / 60.0) * f64::from(shards);
+            let this_micro = usd_to_micro_usd_ceil_checked(est_usd, "test").unwrap();
+            let run_cap_micro = usd_to_micro_usd_cap_checked(max_usd_per_run, "test").unwrap();
+            let day_cap_micro = usd_to_micro_usd_cap_checked(max_usd_per_day, "test").unwrap();
+
+            let over_run = active_reserved_micro.saturating_add(this_micro) > run_cap_micro;
+            let over_day = daily_spent_micro.saturating_add(this_micro) > day_cap_micro;
+            let over_sandboxes = active_sandboxes + (shards as usize) > (max_sandboxes as usize);
+
+            let res = enforce_compute_allowance_request(None, Some(&policy), Some(&row), None, &req);
+            if over_run || over_day || over_sandboxes {
+                prop_assert!(matches!(res, Err(ComputeFailure::Allowance(_))), "expected Allowance refusal, got {res:?}");
+            } else {
+                let est = res.expect("within all caps");
+                prop_assert_eq!(est.reserved_micro_usd, Some(this_micro));
+                prop_assert_eq!(est.shards, shards);
+            }
+        }
+    }
+}

@@ -10,9 +10,9 @@ use crate::offload::{OffloadCleanupArguments, OffloadRunArguments};
 use crate::offload_cleanup_admission::{admissible, checked};
 use crate::offload_machines::add_reported_ephemerals;
 use crate::offload_plan::{
-    KEY_ADVISE, KEY_CLEANUP, KEY_PLAN, KEY_RESERVE, cap, create_keys, delete_specs,
-    find_dispatched, is_cleanup_machine_key, key, release_arguments_from,
-    reserve_instance_and_owner, target_machines,
+    KEY_ADVISE, KEY_CLEANUP, KEY_PLAN, KEY_RESERVE, cap, cleanup_machine_keys, create_keys,
+    delete_specs, find_dispatched, key, release_arguments_from, reserve_instance_and_owner,
+    target_machines,
 };
 
 fn outcome_of<'a>(children: &'a [ChildOutcome], k: &str) -> Option<&'a ChildOutcome> {
@@ -146,20 +146,18 @@ pub(crate) fn cleanup_offload(cancelled: &Cancelled<'_>) -> Cleanup {
                 ),
             };
         }
-        let all_dels_succeeded = cancelled
-            .children
+        let expected =
+            ephemeral_machines_from_outcomes(&args, cancelled.children, &instance, &reserve_op);
+        let del_keys = cleanup_machine_keys(expected.len());
+        let eph_machines: Vec<String> = del_keys
             .iter()
-            .any(|c| is_cleanup_machine_key(c.key.as_str()))
-            && cancelled
-                .children
-                .iter()
-                .filter(|c| is_cleanup_machine_key(c.key.as_str()))
-                .all(|c| c.state == TerminalKind::Succeeded);
-        let eph_machines = if all_dels_succeeded {
-            Vec::new()
-        } else {
-            ephemeral_machines_from_outcomes(&args, cancelled.children, &instance, &reserve_op)
-        };
+            .zip(expected)
+            .filter(|(k, _)| {
+                !outcome_of(cancelled.children, k)
+                    .is_some_and(|c| c.state == TerminalKind::Succeeded)
+            })
+            .map(|(_, m)| m)
+            .collect();
         // `offload.cleanup.v1` admits only this reservation's sandboxes. Arguments it would
         // refuse must not strand the reservation, so they fall through to the release alone.
         let teardown = json!(OffloadCleanupArguments {

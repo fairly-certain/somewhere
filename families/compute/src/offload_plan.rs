@@ -748,3 +748,459 @@ mod tests {
         assert_eq!(infer_plan_memory_mib(&explicit, Some("go test")), 4096);
     }
 }
+
+#[cfg(test)]
+mod proptests {
+    use std::collections::BTreeSet;
+
+    use jiff::Timestamp;
+    use proptest::prelude::*;
+    use serde_json::{Map, Value, json};
+    use sw_kernel_types::{
+        Cancelled, CapabilityName, ChildOutcome, Cleanup, Dispatched, IntentKey, OperationId,
+        Reverse, TerminalKind, Undone,
+    };
+
+    use super::{
+        KEY_ADVISE, KEY_CLEANUP, KEY_PLAN, KEY_RESERVE, cleanup_machine_keys,
+        is_cleanup_machine_key, is_create_key, plan_offload, target_machines,
+    };
+    use crate::offload::{OffloadCleanupArguments, OffloadRunArguments, sanitize_command_argv};
+    use crate::offload_artifacts::{resolve_exec_cwd, validate_offload_arguments};
+    use crate::offload_cleanup::{cleanup_offload, reverse_offload};
+    use crate::offload_cleanup_admission::validate_cleanup_arguments;
+    use crate::offload_machines::is_offload_ephemeral;
+
+    fn op_id(seed: u128) -> OperationId {
+        OperationId::from_parts(Timestamp::UNIX_EPOCH, seed)
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum StepState {
+        Pending,
+        Succeeded,
+        Failed,
+        Cancelled,
+    }
+
+    impl StepState {
+        fn terminal(self) -> Option<TerminalKind> {
+            match self {
+                Self::Pending => None,
+                Self::Succeeded => Some(TerminalKind::Succeeded),
+                Self::Failed => Some(TerminalKind::Failed),
+                Self::Cancelled => Some(TerminalKind::Cancelled),
+            }
+        }
+    }
+
+    fn arb_step_state() -> impl Strategy<Value = StepState> {
+        prop_oneof![
+            Just(StepState::Pending),
+            Just(StepState::Succeeded),
+            Just(StepState::Failed),
+            Just(StepState::Cancelled),
+        ]
+    }
+
+    fn arb_reported_kind() -> impl Strategy<Value = u8> {
+        // 0: none, 1: valid shard 0 (duplicate), 2: valid extra shard 99, 3: foreign machine
+        prop_oneof![Just(0u8), Just(1u8), Just(2u8), Just(3u8)]
+    }
+
+    fn reported_output(kind: u8, instance: &str, stem: &str, exit_code: i32) -> Map<String, Value> {
+        let mut out = Map::new();
+        out.insert("status".into(), json!(exit_code));
+        match kind {
+            1 => {
+                out.insert("ephemeral_machine".into(), json!(format!("{stem}-0")));
+            }
+            2 => {
+                out.insert("ephemeral_machine".into(), json!(format!("{stem}-99")));
+            }
+            3 => {
+                out.insert(
+                    "ephemeral_machine".into(),
+                    json!(format!("{instance}/user-vm-prod")),
+                );
+            }
+            _ => {}
+        }
+        out
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig { cases: 256, failure_persistence: None, ..ProptestConfig::default() })]
+
+        #[test]
+        fn offload_dag_is_deterministic_and_never_leaks_ephemerals(
+            shards in 1u32..=16,
+            bound in any::<bool>(),
+            keep in any::<bool>(),
+            create_states in proptest::collection::vec(arb_step_state(), 16),
+            exec_states in proptest::collection::vec(arb_step_state(), 16),
+            exec_exits in proptest::collection::vec(prop_oneof![Just(0i32), Just(1i32), Just(2i32)], 16),
+            reported_kinds in proptest::collection::vec(arb_reported_kind(), 16),
+            seed in 1u128..=10_000,
+        ) {
+            let instance = "exe-eu";
+            let reserve_op = op_id(seed);
+            let reserve_str = reserve_op.to_string();
+            let slug = reserve_str.trim_start_matches("op_").to_ascii_lowercase();
+            let stem = format!("{instance}/offload-{slug}");
+
+            let mut args = json!({
+                "workload": "test",
+                "command": ["cargo", "test"],
+                "shards": shards,
+                "keep": keep,
+                "mode": "remote",
+            });
+            if bound {
+                args["machine"] = json!("exe-eu/bound-box");
+            }
+
+            let mut advise = Dispatched::new(IntentKey::new(KEY_ADVISE).unwrap(), Some(TerminalKind::Succeeded));
+            advise.output.insert("decision".into(), json!("remote"));
+            advise.output.insert("instance".into(), json!(instance));
+
+            let mut plan = Dispatched::new(IntentKey::new(KEY_PLAN).unwrap(), Some(TerminalKind::Succeeded));
+            plan.output.insert("apply".into(), json!({
+                "owner": "dmn_01JBQ8K3N2Z5X7Y9W1V385T7R9",
+                "instance": instance,
+                "memory_mib": 4096,
+                "requirements": {"memory_mib": 4096},
+                "configuration": "sha256:00",
+                "resource_generation": 0,
+                "plan_digest": "sha256:11",
+                "expires": "2026-12-01T00:00:00Z"
+            }));
+
+            let mut reserve = Dispatched::new(IntentKey::new(KEY_RESERVE).unwrap(), Some(TerminalKind::Succeeded));
+            reserve.operation = Some(reserve_op);
+            reserve.output.insert("ledger".into(), json!({"instance": instance}));
+
+            let mut dispatched = vec![advise, plan, reserve];
+            let mut expected_ephemerals = BTreeSet::new();
+            let mut all_creates_settled = true;
+            let mut any_create_failed = false;
+
+            if !bound {
+                for i in 0..shards as usize {
+                    let key_str = if shards == 1 { "create".to_owned() } else { format!("create-{i}") };
+                    let st = create_states[i];
+                    let mut d = Dispatched::new(IntentKey::new(&key_str).unwrap(), st.terminal());
+                    d.output = reported_output(reported_kinds[i], instance, &stem, 0);
+                    if let Some(m) = d.output.get("ephemeral_machine").and_then(Value::as_str)
+                        && is_offload_ephemeral(m, instance, &reserve_str)
+                    {
+                        expected_ephemerals.insert(m.to_owned());
+                    }
+                    let machine_name = if shards == 1 { stem.clone() } else { format!("{stem}-{i}") };
+                    expected_ephemerals.insert(machine_name);
+                    if st.terminal().is_none() {
+                        all_creates_settled = false;
+                    } else if st.terminal() != Some(TerminalKind::Succeeded) {
+                        any_create_failed = true;
+                    }
+                    dispatched.push(d);
+                }
+            }
+
+            let mut all_execs_settled = true;
+            if bound || (all_creates_settled && !any_create_failed) {
+                for i in 0..shards as usize {
+                    let key_str = if shards == 1 { "execute".to_owned() } else { format!("execute-{i}") };
+                    let st = exec_states[i];
+                    let mut d = Dispatched::new(IntentKey::new(&key_str).unwrap(), st.terminal());
+                    d.output = reported_output(reported_kinds[i], instance, &stem, exec_exits[i]);
+                    if let Some(m) = d.output.get("ephemeral_machine").and_then(Value::as_str)
+                        && is_offload_ephemeral(m, instance, &reserve_str)
+                    {
+                        expected_ephemerals.insert(m.to_owned());
+                    }
+                    if st.terminal().is_none() {
+                        all_execs_settled = false;
+                    }
+                    dispatched.push(d);
+                }
+            }
+
+            let p1 = plan_offload(&args, &dispatched);
+            let p2 = plan_offload(&args, &dispatched);
+            prop_assert_eq!(p1.children.len(), p2.children.len());
+            prop_assert_eq!(p1.wait_for.len(), p2.wait_for.len());
+            for (a, b) in p1.children.iter().zip(&p2.children) {
+                prop_assert_eq!(&a.key, &b.key);
+                prop_assert_eq!(&a.capability, &b.capability);
+                prop_assert_eq!(&a.arguments, &b.arguments);
+            }
+
+            // Never emit duplicate cleanup-machine keys or duplicate machine names in delete specs.
+            let del_children: Vec<_> = p1
+                .children
+                .iter()
+                .filter(|c| c.key.as_ref().is_some_and(|k| is_cleanup_machine_key(k.as_str())))
+                .collect();
+            let mut seen_del_keys = BTreeSet::new();
+            let mut seen_del_machines = BTreeSet::new();
+            for c in &del_children {
+                let k = c.key.as_ref().unwrap().as_str().to_owned();
+                prop_assert!(seen_del_keys.insert(k), "duplicate cleanup-machine key");
+                let m = c.arguments["machine"].as_str().unwrap().to_owned();
+                prop_assert!(is_offload_ephemeral(&m, instance, &reserve_str), "never delete foreign machine {m}");
+                prop_assert!(seen_del_machines.insert(m), "duplicate machine in delete specs");
+            }
+
+            if bound {
+                prop_assert!(
+                    !p1.children.iter().any(|c| c.key.as_ref().is_some_and(|k| is_create_key(k.as_str()))),
+                    "bound target must never dispatch machine.create.v1"
+                );
+                let parsed: OffloadRunArguments = serde_json::from_value(args.clone()).unwrap();
+                let targets = target_machines(&parsed, instance, Some(&reserve_str));
+                prop_assert_eq!(targets, vec!["exe-eu/bound-box".to_owned(); shards as usize]);
+            }
+
+            let ready_for_teardown = if bound {
+                all_execs_settled
+            } else {
+                all_creates_settled && (any_create_failed || all_execs_settled)
+            };
+            if !keep && ready_for_teardown {
+                if !bound {
+                    prop_assert_eq!(&seen_del_machines, &expected_ephemerals, "every ephemeral sandbox must be deleted");
+                }
+                // Once deletes settle (or when none needed), placement.release.v1 MUST be planned.
+                if del_children.is_empty() {
+                    prop_assert!(p1.children.iter().any(|c| c.key.as_ref().is_some_and(|k| k.as_str() == KEY_CLEANUP)));
+                }
+            }
+        }
+
+        #[test]
+        fn cleanup_and_reverse_offload_never_leak_on_partial_cancellation(
+            shards in 1u32..=16,
+            bound in any::<bool>(),
+            keep in any::<bool>(),
+            created_mask in proptest::collection::vec(any::<bool>(), 16),
+            create_succeeded in proptest::collection::vec(any::<bool>(), 16),
+            del_succeeded_mask in proptest::collection::vec(any::<bool>(), 16),
+            partial_del_present in proptest::collection::vec(any::<bool>(), 16),
+            reported_kinds in proptest::collection::vec(arb_reported_kind(), 16),
+            seed in 1u128..=10_000,
+        ) {
+            let instance = "exe-eu";
+            let reserve_op = op_id(seed);
+            let reserve_str = reserve_op.to_string();
+            let slug = reserve_str.trim_start_matches("op_").to_ascii_lowercase();
+            let stem = format!("{instance}/offload-{slug}");
+
+            let mut args = json!({
+                "workload": "test",
+                "command": ["cargo", "test"],
+                "shards": shards,
+                "keep": keep,
+                "mode": "remote",
+            });
+            if bound {
+                args["machine"] = json!("exe-eu/bound-box");
+            }
+
+            let mut reserve_out = Map::new();
+            reserve_out.insert("ledger".into(), json!({"instance": instance}));
+            let mut children = vec![ChildOutcome {
+                key: IntentKey::new(KEY_RESERVE).unwrap(),
+                capability: CapabilityName::new(crate::APPLY).unwrap(),
+                operation: reserve_op,
+                state: TerminalKind::Succeeded,
+                summary: String::new(),
+                output: reserve_out,
+                error: None,
+            }];
+
+            let mut expected_machines = Vec::new();
+            if !bound {
+                for i in 0..shards as usize {
+                    if !created_mask[i] {
+                        continue;
+                    }
+                    let key_str = if shards == 1 { "create".to_owned() } else { format!("create-{i}") };
+                    let state = if create_succeeded[i] {
+                        TerminalKind::Succeeded
+                    } else {
+                        TerminalKind::Failed
+                    };
+                    let output = reported_output(reported_kinds[i], instance, &stem, 0);
+                    children.push(ChildOutcome {
+                        key: IntentKey::new(&key_str).unwrap(),
+                        capability: CapabilityName::new(sw_names::MACHINE_CREATE_V1).unwrap(),
+                        operation: op_id(seed + 100 + i as u128),
+                        state,
+                        summary: String::new(),
+                        output,
+                        error: None,
+                    });
+                    let m = if shards == 1 { stem.clone() } else { format!("{stem}-{i}") };
+                    expected_machines.push(m);
+                }
+            }
+            // Add valid reported ephemerals in deterministic order without duplicates.
+            for c in &children {
+                if let Some(m) = c.output.get("ephemeral_machine").and_then(Value::as_str)
+                    && is_offload_ephemeral(m, instance, &reserve_str)
+                    && !expected_machines.iter().any(|x| x == m)
+                {
+                    expected_machines.push(m.to_owned());
+                }
+            }
+
+            let del_keys = cleanup_machine_keys(expected_machines.len());
+            let mut expected_remaining = Vec::new();
+            for (idx, (dk, m)) in del_keys.iter().zip(&expected_machines).enumerate() {
+                if partial_del_present[idx % 16] {
+                    let st = if del_succeeded_mask[idx % 16] {
+                        TerminalKind::Succeeded
+                    } else {
+                        TerminalKind::Failed
+                    };
+                    children.push(ChildOutcome {
+                        key: IntentKey::new(dk).unwrap(),
+                        capability: CapabilityName::new(sw_names::MACHINE_DELETE_V1).unwrap(),
+                        operation: op_id(seed + 200 + idx as u128),
+                        state: st,
+                        summary: String::new(),
+                        output: Map::new(),
+                        error: None,
+                    });
+                    if st != TerminalKind::Succeeded {
+                        expected_remaining.push(m.clone());
+                    }
+                } else {
+                    expected_remaining.push(m.clone());
+                }
+            }
+
+            let cancelled = Cancelled {
+                operation: op_id(seed + 999),
+                arguments: &args,
+                children: &children,
+            };
+            let cleanup = cleanup_offload(&cancelled);
+            if keep {
+                prop_assert!(matches!(cleanup, Cleanup::Nothing));
+            } else {
+                match cleanup {
+                    Cleanup::Child(spec) => {
+                        if expected_remaining.is_empty() {
+                            prop_assert_eq!(spec.capability.as_str(), crate::RELEASE);
+                        } else {
+                            prop_assert_eq!(spec.capability.as_str(), crate::OFFLOAD_CLEANUP);
+                            validate_cleanup_arguments(&spec.arguments)
+                                .expect("cleanup_offload arguments must pass admission");
+                            let parsed: OffloadCleanupArguments =
+                                serde_json::from_value(spec.arguments).unwrap();
+                            let uniq: BTreeSet<&str> =
+                                parsed.machines.iter().map(String::as_str).collect();
+                            prop_assert_eq!(uniq.len(), parsed.machines.len(), "no duplicate machines");
+                            prop_assert_eq!(parsed.machines, expected_remaining);
+                        }
+                    }
+                    other => panic!("expected Cleanup::Child, got {other:?}"),
+                }
+            }
+
+            // Compensation (`reverse_offload`) must always release an unreleased placement reservation.
+            let empty_out = Map::new();
+            let undone = Undone {
+                operation: op_id(seed + 999),
+                arguments: &args,
+                summary: "",
+                output: &empty_out,
+                children: &children,
+                state: TerminalKind::Failed,
+            };
+            let rev = reverse_offload(&undone).expect("reverse_offload");
+            match rev {
+                Reverse::With(v) => {
+                    prop_assert_eq!(v["instance"].as_str(), Some(instance));
+                    prop_assert_eq!(v["placement"].as_str(), Some(reserve_str.as_str()));
+                }
+                other => panic!("expected Reverse::With, got {other:?}"),
+            }
+        }
+
+        #[test]
+        fn sanitize_command_argv_never_panics_or_leaks_secrets(
+            argv in proptest::collection::vec(".*|Bearer ghp_1234567890abcdef|AKIAIOSFODNN7EXAMPLE|--header=Authorization: Bearer xyz|-H|SECRET=glpat-abcdef12345|cargo test --workspace", 0..8),
+        ) {
+            let out = sanitize_command_argv(&argv);
+            if let Some(s) = out {
+                prop_assert!(!s.is_empty());
+                prop_assert!(!s.contains("ghp_"));
+                prop_assert!(!s.contains("AKIA"));
+                prop_assert!(!s.contains("glpat-"));
+                prop_assert!(!s.contains("Bearer"));
+                prop_assert!(!s.contains('\0'));
+                prop_assert!(!s.contains('\n'));
+            }
+        }
+
+        #[test]
+        fn resolve_exec_cwd_preserves_precedence_and_normalizes_joins(
+            checkout in proptest::option::of(prop_oneof![
+                Just("/workspace/app".to_owned()),
+                Just("/workspace/app/".to_owned()),
+                Just("/".to_owned()),
+                Just("repo/sub".to_owned()),
+                Just("   ".to_owned()),
+                ".{0,24}",
+            ]),
+            cwd in proptest::option::of(prop_oneof![
+                Just("/abs/path".to_owned()),
+                Just("./pkg/api/".to_owned()),
+                Just(".//pkg/api".to_owned()),
+                Just("./.".to_owned()),
+                Just(".".to_owned()),
+                Just("pkg/api".to_owned()),
+                Just("   ".to_owned()),
+                ".{0,24}",
+            ]),
+        ) {
+            let res = resolve_exec_cwd(checkout.as_deref(), cwd.as_deref());
+            let clean_co = checkout.as_deref().map(str::trim).filter(|s| !s.is_empty());
+            let clean_cwd = cwd.as_deref().map(str::trim).filter(|s| !s.is_empty());
+            if let Some(c) = clean_cwd
+                && c.starts_with('/')
+            {
+                prop_assert_eq!(res.as_deref(), Some(c));
+            }
+            if let Some(dir) = res {
+                prop_assert!(!dir.is_empty());
+                if clean_co.is_some_and(|co| !co.contains("//"))
+                    && clean_cwd.is_some_and(|cw| {
+                        !cw.starts_with('/')
+                            && !cw
+                                .trim_start_matches("./")
+                                .trim_start_matches('/')
+                                .contains("//")
+                    })
+                {
+                    prop_assert!(!dir.contains("//"), "unexpected double slash in {dir:?}");
+                }
+            }
+        }
+
+        #[test]
+        fn validate_offload_arguments_rejects_empty_machine_and_traversal_paths(
+            spaces in "[ \t\n]{0,6}",
+        ) {
+            let err = validate_offload_arguments(&json!({"machine": spaces})).unwrap_err();
+            prop_assert_eq!(err.reason, crate::reason::SW_REQUEST_PLACEMENT);
+            let bad_type = validate_offload_arguments(&json!({"machine": 123})).unwrap_err();
+            prop_assert_eq!(bad_type.reason, crate::reason::SW_REQUEST_PLACEMENT);
+            let ok = validate_offload_arguments(&json!({"machine": "exe-eu/m-1"}));
+            prop_assert!(ok.is_ok());
+        }
+    }
+}

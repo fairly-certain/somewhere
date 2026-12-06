@@ -3309,6 +3309,7 @@ version = "0.1.0"
 dependencies = [
  "base64",
  "jiff",
+ "proptest",
  "serde",
  "serde_json",
  "sha2 0.11.1",

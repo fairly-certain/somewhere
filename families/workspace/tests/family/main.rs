@@ -14,6 +14,7 @@ mod declarations;
 mod durability;
 mod failures;
 mod fs;
+mod fs_properties;
 mod reasons;
 mod schemas;
 mod targets;

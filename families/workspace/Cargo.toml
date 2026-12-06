@@ -30,6 +30,7 @@ sw-kernel = { path = "../../core/kernel", features = ["faults"] }
 sw-kernel-types = { path = "../../core/kernel-types", features = ["faults"] }
 # The digests the tests' workspace calls answer, as a guest computes them.
 sha2.workspace = true
+proptest.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "time"] }
 
