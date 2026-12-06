@@ -232,10 +232,10 @@ pub struct Composed {
     terminals: Arc<crate::terminal::TerminalHub>,
     preview_urls: Arc<dyn sw_transport::PreviewUrls>,
     web_proxy: Arc<crate::web_proxy::WebProxy>,
-    fast: Option<Arc<dyn sw_transport::FastReads>>,
+    pub fast: Option<Arc<dyn sw_transport::FastReads>>,
     pressure: Arc<crate::host_pressure::HostPressureTracker>,
     pub(crate) startup_intents: Option<startup_intents::StartupIntents>,
-    allowed_contexts: sw_transport::AllowedContexts,
+    pub allowed_contexts: sw_transport::AllowedContexts,
 }
 
 /// Composes `forged` without joining a tailnet (for offline/integration tests).
@@ -544,7 +544,7 @@ fn compose(
         follow_git: extras.follow_mirrors(),
         secrets: Some(scoped_secrets),
     };
-    let fast = workspace::register(&mut composer, workspaces)?;
+    let fast = workspace::register(&mut composer, config, workspaces)?;
     let crate::host_services::HostServices {
         web_proxy,
         ticket_snapshots,
@@ -1019,9 +1019,13 @@ async fn lifetime(
     // A module whose host held something when the daemon stopped is started again as the
     // daemon's own, before anything is admitted for it.
     if let Some(extensions) = reads.extensions {
-        extensions.restore(&daemon).await;
-        // Every provider bundle with a configured instance starts with the daemon.
-        extensions.start_providers(&daemon).await;
+        let restored = extensions.restore(&daemon).await;
+        // Every provider bundle with a configured instance starts with the daemon,
+        // skipping `(bundle_id, ContextId)` pairs already scheduled by restore so pinned
+        // restored Generations take priority without duplicate unpinned starts.
+        extensions
+            .start_providers_excluding(&daemon, &restored)
+            .await;
     }
     startup_intents::spawn(&mut background, serving.startup_intents, &daemon, recovery);
     // The web proxy serves until the driver exits, its tasks owned by this future.

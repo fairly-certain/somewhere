@@ -56,7 +56,7 @@ fn mockcloud_factory() -> Factory {
             r#"{"type":"object","properties":{"tag":{"type":"string"}},"additionalProperties":false}"#,
         )
         .expect("schema"),
-        verbs: [Verb::Inventory].into(),
+        verbs: [Verb::Inventory, Verb::Run].into(),
         constraints: Constraints {
             architectures: vec!["amd64".into(), "arm64".into()],
             isolation: Isolation::Container,
@@ -80,7 +80,7 @@ fn mockcloud_role() -> sw_bundle::Role {
         narrowing: Default::default(),
         sockets: Vec::new(),
         ready: Vec::new(),
-        economics: false,
+        economics: true,
         tty_attach: false,
         sealed: sw_bundle::Sealed {
             pointers: Vec::new(),
@@ -108,6 +108,7 @@ BUNDLE_DIGEST = "{manifest_digest}"
 BROKER_SOCKET = ""
 CONFIGURED = []
 OBSERVE_COUNT = 0
+ECON_COUNT = 0
 
 def send(obj):
     sys.stdout.write(json.dumps(obj, separators=(",", ":")) + "\n")
@@ -149,7 +150,7 @@ for line in sys.stdin:
                 "protocol": 2,
                 "bundle": BUNDLE_DIGEST,
                 "capabilities": [],
-                "provider": {{"kind": "mockcloud", "verbs": ["inventory"]}},
+                "provider": {{"kind": "mockcloud", "verbs": ["inventory", "run"]}},
             }},
         }})
     elif method == "probe":
@@ -183,6 +184,7 @@ for line in sys.stdin:
                         "broker_principal": reply.get("principal", ""),
                         "authorization": reply.get("header_value", ""),
                         "observe_count": str(OBSERVE_COUNT),
+                        "econ_count": str(ECON_COUNT),
                     }},
                 }}],
                 "coverage": [{{
@@ -191,6 +193,17 @@ for line in sys.stdin:
                     "complete": True,
                 }}],
                 "not_modified": False,
+            }},
+        }})
+    elif method == "economics.observe":
+        ECON_COUNT += 1
+        send({{
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {{
+                "currency": "USD",
+                "billing_model": "included_pool",
+                "source": "api",
             }},
         }})
     else:
@@ -442,7 +455,7 @@ fn policy() -> Policy {
 version: 1
 statements:
   - {id: daemon-grants-bundles, when: {principal: 'dmn_*', action: 'access.grant.v1'}, effect: allow}
-  - {id: test-allow-reads-and-grants, when: {action: ['inventory.observe.v1', 'access.grant.v1', 'access.revoke.v1', 'kernel.delegation.grant.v1']}, effect: allow}
+  - {id: test-allow-reads-and-grants, when: {action: ['inventory.observe.v1', 'providers.observe.v1', 'workspace.read.v1', 'access.grant.v1', 'access.revoke.v1', 'kernel.delegation.grant.v1']}, effect: allow}
 "#,
             )
             .expect("user layer"),
@@ -466,6 +479,8 @@ statements:
                         "access.*",
                         "machine.*",
                         "inventory.*",
+                        "providers.*",
+                        "workspace.*",
                     ]
                     .into_iter()
                     .map(move |action| SavedPattern {
@@ -519,7 +534,8 @@ async fn submit_and_settle(
     loop {
         changes.borrow_and_update();
         if let Some(read) = daemon.operation(op_id).await.expect("operation read")
-            && read.record.settled()
+            && (read.record.settled()
+                || (read.record.schedule.is_some() && read.record.result.is_some()))
         {
             return read.record;
         }
@@ -1021,8 +1037,8 @@ item = "CLOUD_TOKEN"
 
     let deleg_grant = submit_and_settle(
         &daemon,
-        agent,
-        Some(delegation),
+        agent.clone(),
+        Some(delegation.clone()),
         ContextId::default(),
         "deleg-default-grant-work",
         names::ACCESS_GRANT_V1,
@@ -1040,8 +1056,255 @@ item = "CLOUD_TOKEN"
         "delegated default-context access.grant.v1 for #ctx:work principal must fail: {deleg_grant:?}"
     );
 
+    // 3b-ii. Cross-context `workspace.read.v1` MUST be refused with SW_CONTEXT_BOUNDARY_VIOLATION
+    //        via BOTH Intent submission AND fast-read `POST /v1/workspace/read` (for both a sibling
+    //        context and a delegated `default`-context caller).
+    let cross_ws_intent = submit_and_settle(
+        &daemon,
+        person.clone(),
+        None,
+        personal.clone(),
+        "cross-ws-read-personal-to-work",
+        names::WORKSPACE_READ_V1,
+        json!({"machine": "mockcloud-work/box", "items": [{"path": "README.md"}]}),
+    )
+    .await;
+    assert_eq!(
+        cross_ws_intent.state.as_str(),
+        "failed",
+        "{cross_ws_intent:?}"
+    );
+    assert_eq!(
+        cross_ws_intent
+            .result
+            .as_ref()
+            .and_then(|r| r.error.as_ref())
+            .map(|e| e.reason.as_str()),
+        Some("SW_CONTEXT_BOUNDARY_VIOLATION"),
+        "cross-context workspace.read.v1 Intent must fail with SW_CONTEXT_BOUNDARY_VIOLATION: {cross_ws_intent:?}"
+    );
+
+    let deleg_ws_intent = submit_and_settle(
+        &daemon,
+        agent,
+        Some(delegation.clone()),
+        ContextId::default(),
+        "deleg-default-ws-read-work",
+        names::WORKSPACE_READ_V1,
+        json!({"machine": "mockcloud-work/box", "items": [{"path": "README.md"}]}),
+    )
+    .await;
+    assert_eq!(
+        deleg_ws_intent.state.as_str(),
+        "failed",
+        "{deleg_ws_intent:?}"
+    );
+    assert_eq!(
+        deleg_ws_intent
+            .result
+            .as_ref()
+            .and_then(|r| r.error.as_ref())
+            .map(|e| e.reason.as_str()),
+        Some("SW_CONTEXT_BOUNDARY_VIOLATION"),
+        "delegated default-context workspace.read.v1 Intent must fail with SW_CONTEXT_BOUNDARY_VIOLATION: {deleg_ws_intent:?}"
+    );
+
+    // HTTP fast-read `POST /v1/workspace/read` over the real transport socket.
+    let fast_reads = composed.fast.clone().expect("workspace fast reads");
+    let uid = std::os::unix::fs::MetadataExt::uid(&std::fs::metadata(&paths.state).expect("stat"));
+    let transport = sw_transport::Transport::new(daemon.clone())
+        .with_fast_reads(fast_reads)
+        .with_shared_allowed_contexts(composed.allowed_contexts.clone());
+    let app = sw_transport::app(
+        transport,
+        sw_transport::Owner {
+            uid,
+            principal: person.clone(),
+        },
+    );
+    let _ = std::fs::remove_file(&paths.socket);
+    let listener = tokio::net::UnixListener::bind(&paths.socket).expect("bind test socket");
+    let (http_stop, mut http_stopped) = tokio::sync::watch::channel(false);
+    let http_task = tokio::spawn(async move {
+        let _ = sw_transport::serve(listener, app, async move {
+            let _ = http_stopped.wait_for(|v| *v).await;
+        })
+        .await;
+    });
+
+    async fn post_fast_read(
+        socket: &Path,
+        extra_headers: &[(&str, &str)],
+        body: &serde_json::Value,
+    ) -> (u16, serde_json::Value) {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let mut stream = tokio::net::UnixStream::connect(socket)
+            .await
+            .expect("connect test socket");
+        let payload = body.to_string();
+        let mut req = format!(
+            "POST /v1/workspace/read HTTP/1.1\r\nHost: localhost\r\nX-Sw-API: 1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
+            payload.len()
+        );
+        for (k, v) in extra_headers {
+            req.push_str(&format!("{k}: {v}\r\n"));
+        }
+        req.push_str("\r\n");
+        req.push_str(&payload);
+        stream.write_all(req.as_bytes()).await.expect("write req");
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).await.expect("read resp");
+        let text = String::from_utf8_lossy(&raw);
+        let (head, body_str) = text.split_once("\r\n\r\n").expect("http response");
+        let status: u16 = head
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|s| s.parse().ok())
+            .expect("http status");
+        let json: serde_json::Value = serde_json::from_str(body_str).expect("json body");
+        (status, json)
+    }
+
+    let (fast_status, fast_body) = post_fast_read(
+        &paths.socket,
+        &[("X-Sw-Context", "personal")],
+        &json!({"machine": "mockcloud-work/box", "items": [{"path": "README.md"}]}),
+    )
+    .await;
+    assert_eq!(
+        fast_status, 422,
+        "cross-context fast-read must return 422: {fast_body}"
+    );
+    assert_eq!(
+        fast_body.pointer("/error/reason").and_then(|v| v.as_str()),
+        Some("SW_CONTEXT_BOUNDARY_VIOLATION"),
+        "cross-context POST /v1/workspace/read must fail with SW_CONTEXT_BOUNDARY_VIOLATION: {fast_body}"
+    );
+
+    let (deleg_fast_status, deleg_fast_body) = post_fast_read(
+        &paths.socket,
+        &[("Sw-Delegation", &delegation.granted_by.to_string())],
+        &json!({"machine": "mockcloud-work/box", "items": [{"path": "README.md"}]}),
+    )
+    .await;
+    assert_eq!(
+        deleg_fast_status, 422,
+        "delegated default fast-read must return 422: {deleg_fast_body}"
+    );
+    assert_eq!(
+        deleg_fast_body
+            .pointer("/error/reason")
+            .and_then(|v| v.as_str()),
+        Some("SW_CONTEXT_BOUNDARY_VIOLATION"),
+        "delegated default POST /v1/workspace/read must fail with SW_CONTEXT_BOUNDARY_VIOLATION: {deleg_fast_body}"
+    );
+
+    let _ = http_stop.send(true);
+    let _ = http_task.await;
+
+    // 3b-iii. `providers.observe.v1` in context `work` MUST return ONLY `mockcloud-work` AND
+    //         MUST NOT invoke `economics.observe` on `personal`'s isolated provider process!
+    let before_personal_econ: u64 = inv_personal
+        .observe(InventoryQuery::default())
+        .await
+        .expect("personal observe before providers.observe.v1")
+        .resources[0]
+        .metadata
+        .get("econ_count")
+        .and_then(|s| s.parse().ok())
+        .expect("personal econ_count");
+    let before_work_econ_page = inv_work
+        .observe(InventoryQuery::default())
+        .await
+        .expect("work observe before providers.observe.v1");
+    let before_work_econ_obs: u64 = before_work_econ_page.resources[0]
+        .metadata
+        .get("observe_count")
+        .and_then(|s| s.parse().ok())
+        .expect("work observe_count before providers.observe.v1");
+    assert_eq!(
+        before_work_econ_obs,
+        before_work_calls + 1,
+        "refused cross-context inventory/workspace calls must hit work's process 0 times"
+    );
+    let before_work_econ: u64 = before_work_econ_page.resources[0]
+        .metadata
+        .get("econ_count")
+        .and_then(|s| s.parse().ok())
+        .expect("work econ_count");
+
+    let work_providers_obs = submit_and_settle(
+        &daemon,
+        person.clone(),
+        None,
+        work.clone(),
+        "providers-observe-in-work",
+        names::PROVIDERS_OBSERVE_V1,
+        json!({}),
+    )
+    .await;
+    assert!(
+        work_providers_obs
+            .result
+            .as_ref()
+            .is_some_and(|r| r.error.is_none()),
+        "providers.observe.v1 in work must succeed: {work_providers_obs:?}"
+    );
+    let providers_page = daemon
+        .view(sw_kernel::ViewRequest {
+            view: "providers".into(),
+            context: work.clone(),
+            ..Default::default()
+        })
+        .await
+        .expect("providers view in work");
+    let observed_instances: Vec<&str> = providers_page
+        .rows
+        .iter()
+        .filter_map(|row| row.pointer("/current/instance").and_then(|v| v.as_str()))
+        .collect();
+    assert_eq!(
+        observed_instances,
+        vec!["mockcloud-work"],
+        "providers.observe.v1 in work must return ONLY mockcloud-work: {providers_page:?}"
+    );
+
+    let after_personal_econ: u64 = inv_personal
+        .observe(InventoryQuery::default())
+        .await
+        .expect("personal observe after providers.observe.v1")
+        .resources[0]
+        .metadata
+        .get("econ_count")
+        .and_then(|s| s.parse().ok())
+        .expect("personal econ_count after");
+    let after_work_econ_page = inv_work
+        .observe(InventoryQuery::default())
+        .await
+        .expect("work observe after providers.observe.v1");
+    let after_work_econ: u64 = after_work_econ_page.resources[0]
+        .metadata
+        .get("econ_count")
+        .and_then(|s| s.parse().ok())
+        .expect("work econ_count after");
+    let before_work_inv_calls: u64 = after_work_econ_page.resources[0]
+        .metadata
+        .get("observe_count")
+        .and_then(|s| s.parse().ok())
+        .expect("work observe_count before work_inv");
+    assert_eq!(
+        after_personal_econ, before_personal_econ,
+        "providers.observe.v1 in work MUST NOT invoke economics.observe on personal's provider process"
+    );
+    assert_eq!(
+        after_work_econ,
+        before_work_econ + 1,
+        "providers.observe.v1 in work should invoke economics.observe once on work's provider process"
+    );
+
     // Same-context (`work`) inventory.observe.v1 succeeds AND proves exactly +1 call reached
-    // work's process (0 from the two refused calls above!).
+    // work's process.
     let work_inv = submit_and_settle(
         &daemon,
         person,
@@ -1064,7 +1327,7 @@ item = "CLOUD_TOKEN"
         .expect("work observe_count after");
     assert_eq!(
         after_work_calls,
-        before_work_calls + 2,
+        before_work_inv_calls + 2,
         "expected only work_inv (+1) and direct probe (+1) to reach work's process; refused cross-context calls must hit 0 times"
     );
 
@@ -1113,6 +1376,66 @@ item = "CLOUD_TOKEN"
             k.digest == bundle_gen && k.context.as_ref().is_none_or(ContextId::is_default)
         }),
         "unconfigured default start must not spawn any default process"
+    );
+
+    // 3d-0. A failure stop in `personal` naming `work`'s start Operation MUST NOT stop `work`'s
+    //       process and MUST leave the shared `modules` View row `ready`.
+    let work_start_key = IntentKey::new(format!(
+        "provider-{BUNDLE_ID}-work-{}",
+        daemon.info().epoch.get()
+    ))
+    .expect("work start key");
+    let work_start_op = daemon
+        .by_key(
+            sw_kernel::Scope::root_in(work.clone(), daemon_principal.clone()),
+            work_start_key,
+        )
+        .await
+        .expect("lookup work start op")
+        .expect("work start op must exist");
+    let cross_failure_stop = submit_and_settle(
+        &daemon,
+        daemon_principal.clone(),
+        None,
+        personal.clone(),
+        "cross-ctx-failure-stop",
+        sw_kernel::bundle::STOP,
+        json!({
+            "bundle": BUNDLE_ID,
+            "failure": {
+                "start": work_start_op.to_string(),
+                "reason": "SW_MODULE_EXITED",
+                "detail": "cross-context failure stop must not stop work",
+            }
+        }),
+    )
+    .await;
+    assert_eq!(
+        cross_failure_stop.state.as_str(),
+        "succeeded",
+        "{cross_failure_stop:?}"
+    );
+    let keys_after_cross_failure = extensions.modules().process_keys();
+    assert!(
+        keys_after_cross_failure.contains(&key_work),
+        "failure stop in personal naming work's start_op must NOT stop work: {keys_after_cross_failure:?}"
+    );
+    let modules_after_cross_failure = daemon
+        .view(sw_kernel::ViewRequest {
+            view: "modules".into(),
+            ..Default::default()
+        })
+        .await
+        .expect("modules view after cross failure stop");
+    let mod_row_after_cross_failure = modules_after_cross_failure
+        .rows
+        .iter()
+        .find(|r| r["bundle"].as_str() == Some(BUNDLE_ID))
+        .expect("bundle row");
+    assert_eq!(
+        mod_row_after_cross_failure["state"].as_str(),
+        Some("ready"),
+        "bundle row must remain ready after failure stop while sibling contexts run: {mod_row_after_cross_failure}"
     );
 
     // 3d. Stopping `sw-kind-mockcloud` in `personal` MUST stop ONLY `personal`'s process,
@@ -1235,7 +1558,15 @@ item = "CLOUD_TOKEN"
     )
     .expect("second driver open");
     let broker_task2 = tokio::spawn(brokered2.run(daemon2.clone()));
-    extensions2.restore(&daemon2).await;
+    let restored = extensions2.restore(&daemon2).await;
+    assert!(
+        restored.contains(&(BUNDLE_ID.to_owned(), personal.clone()))
+            && restored.contains(&(BUNDLE_ID.to_owned(), work.clone())),
+        "restore must report scheduled (bundle, ctx) pairs: {restored:?}"
+    );
+    extensions2
+        .start_providers_excluding(&daemon2, &restored)
+        .await;
 
     wait_for_provider_keys(
         &daemon2,

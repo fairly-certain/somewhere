@@ -37,7 +37,8 @@ use sw_core::Daemon;
 use sw_kernel::delegation::{Acting, Read};
 use sw_kernel::policy::Effect;
 use sw_kernel::{
-    CapabilityName, Code, DaemonIdentity, EffectClass, EffectError, EffectFuture, Reason, Refusal,
+    CapabilityName, Code, ContextId, DaemonIdentity, Delegation, EffectClass, EffectError,
+    EffectFuture, Reason, Refusal,
 };
 
 use crate::errors;
@@ -114,6 +115,17 @@ pub trait FastReads: Send + Sync + std::fmt::Debug {
 
     /// Serves one call, refused as the capability's effect would refuse it.
     fn call(&self, call: FastCall) -> EffectFuture<'_, Result<FastAnswer, EffectError>>;
+
+    /// Serves one call in `context` under optional `delegation`, refused as the capability's
+    /// effect would refuse it. Defaults to [`Self::call`] for source compatibility.
+    fn call_in_context(
+        &self,
+        _context: &ContextId,
+        _delegation: Option<&Delegation>,
+        call: FastCall,
+    ) -> EffectFuture<'_, Result<FastAnswer, EffectError>> {
+        self.call(call)
+    }
 }
 
 /// How a call fared on the fast path.
@@ -144,6 +156,7 @@ pub(crate) async fn serve(
     daemon: &Daemon,
     fast: &dyn FastReads,
     reader: &Reader,
+    context: &ContextId,
     capability: &str,
     arguments: &Value,
 ) -> Fast {
@@ -176,7 +189,10 @@ pub(crate) async fn serve(
         daemon: DaemonIdentity::alone(daemon.info().id),
         now: daemon.now(),
     };
-    match fast.call(call).await {
+    match fast
+        .call_in_context(context, reader.delegation.as_ref(), call)
+        .await
+    {
         Ok(answer) => match meter(daemon, reader, capability, arguments, &answer).await {
             Ok(()) => Fast::Answered(answer),
             Err(refusal) => Fast::Refused(refusal),
@@ -258,6 +274,41 @@ async fn post_capability(
             return errors::raw(StatusCode::BAD_REQUEST, &refusal);
         }
     };
+    let context = match headers.get(crate::context::CONTEXT_HEADER) {
+        None => caller.context.clone(),
+        Some(value) => match value.to_str() {
+            Ok(raw) => match crate::context::parse_context(raw) {
+                Ok(parsed) => {
+                    if !caller.context.is_default() && caller.context != parsed {
+                        let refusal = Refusal::new(
+                            Code::Failed,
+                            crate::context::SW_REQUEST_CONTEXT,
+                            format!(
+                                "conflicting context: request context is {:?} but {} is {:?}",
+                                caller.context.as_str(),
+                                crate::context::CONTEXT_HEADER,
+                                parsed.as_str()
+                            ),
+                        );
+                        return errors::raw(StatusCode::BAD_REQUEST, &refusal);
+                    }
+                    parsed
+                }
+                Err(refusal) => return errors::raw(StatusCode::BAD_REQUEST, &refusal),
+            },
+            Err(_) => {
+                let refusal = Refusal::new(
+                    Code::Failed,
+                    crate::context::SW_REQUEST_CONTEXT,
+                    format!(
+                        "{} must be valid ASCII/UTF-8",
+                        crate::context::CONTEXT_HEADER
+                    ),
+                );
+                return errors::raw(StatusCode::BAD_REQUEST, &refusal);
+            }
+        },
+    };
     let delegation = headers
         .get(crate::mcp::HEADER_DELEGATION)
         .and_then(|v| v.to_str().ok());
@@ -269,6 +320,7 @@ async fn post_capability(
         &routes.daemon,
         routes.fast.as_ref(),
         &reader,
+        &context,
         &capability,
         &arguments,
     )

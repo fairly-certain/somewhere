@@ -72,15 +72,24 @@ pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
         .collect()
 }
 
-pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), EffectError> {
-    let tmp = path.with_extension("upgrade.tmp");
+pub(crate) fn write_atomic_via(path: &Path, tmp: &Path, bytes: &[u8]) -> Result<(), EffectError> {
     #[expect(
         clippy::disallowed_methods,
         reason = "debt(files): bundle file written via temporary sibling and rename"
     )]
-    std::fs::write(&tmp, bytes)
-        .and_then(|()| std::fs::rename(&tmp, path))
-        .map_err(|e| failed(ROLLED_BACK, format!("write {}: {e}", path.display())))
+    let written = std::fs::write(tmp, bytes).and_then(|()| std::fs::rename(tmp, path));
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(tmp);
+        return Err(failed(
+            ROLLED_BACK,
+            format!("write {}: {e}", path.display()),
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), EffectError> {
+    write_atomic_via(path, &path.with_extension("upgrade.tmp"), bytes)
 }
 
 pub(crate) fn copy_dir_contents(src: &Path, dst: &Path, skip_dot: bool) -> Result<(), EffectError> {

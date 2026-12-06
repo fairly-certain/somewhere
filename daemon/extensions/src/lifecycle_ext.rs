@@ -4,10 +4,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-use std::sync::PoisonError;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, PoisonError};
 
+use sw_core::Daemon;
 use sw_digest::{Bundle as BundleKind, Digest};
-use sw_kernel::{ContextId, EffectError, reason};
+use sw_kernel::{ContextId, EffectError, OperationId, ViewRequest, bundle, reason};
 
 use crate::installed::Installed;
 use crate::manifest::Manifest;
@@ -64,6 +66,8 @@ pub(crate) fn load_context_generations(
     out
 }
 
+static SNAPSHOT_SEQ: AtomicU64 = AtomicU64::new(0);
+
 fn persist_context_generations(
     work_dir: &Path,
     map: &BTreeMap<(String, ContextId), Digest<BundleKind>>,
@@ -84,72 +88,110 @@ fn persist_context_generations(
     {
         return;
     }
-    if let Err(err) = crate::upgrade_stage::write_atomic(&path, &bytes) {
+    let seq = SNAPSHOT_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
+    if let Err(err) = crate::upgrade_stage::write_atomic_via(&path, &tmp, &bytes) {
         tracing::debug!(path = %path.display(), %err, "context_generations.persist_skipped");
     }
 }
 
-/// Checks provider session compatibility when upgrading a bundle (usable even without `Modules`).
-pub(crate) fn check_provider_upgrade_compat(
+/// Checks provider configuration and live session compatibility for a provider start or upgrade
+/// (usable even without `Modules`).
+pub(crate) fn check_provider_start_config(
     providers: &Providers,
-    staged: &Installed,
-    target_ctx: &ContextId,
+    installed: &Installed,
+    context: &ContextId,
 ) -> Result<(), EffectError> {
-    if let Err(why) = providers.check_session_compat(staged, target_ctx) {
+    let id = installed.manifest.id();
+    if is_pure_provider(&installed.manifest) && providers.has_bundle(id) {
+        let configured = providers
+            .session_in(id, context)
+            .is_some_and(|s| s.configured());
+        if !configured {
+            return Err(modules::failed(
+                sw_compute::reason::SW_PROVIDER_CONFIGURATION,
+                format!(
+                    "{} has no configured provider instance in context {:?}; refusing to start unattached provider process",
+                    installed.manifest.reference(),
+                    context.as_str(),
+                ),
+            ));
+        }
+    }
+    if let Err(why) = providers.check_session_compat(installed, context) {
         return Err(modules::failed(reason::SW_MODULE_STATE, why));
     }
     Ok(())
 }
 
+/// Checks provider configuration and session compatibility when upgrading a bundle (usable even
+/// without `Modules`).
+pub(crate) fn check_provider_upgrade_compat(
+    providers: &Providers,
+    staged: &Installed,
+    target_ctx: &ContextId,
+) -> Result<(), EffectError> {
+    check_provider_start_config(providers, staged, target_ctx)
+}
+
+/// RAII guard tracking an in-flight provider bundle upgrade on [`Modules::upgrading_bundles`].
+/// While held, concurrent starts of `bundle` are refused with `SW_MODULE_STATE`.
+pub(crate) struct UpgradeGuard {
+    modules: Arc<Modules>,
+    bundle: String,
+}
+
+impl Drop for UpgradeGuard {
+    fn drop(&mut self) {
+        self.modules
+            .upgrading_bundles
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.bundle);
+    }
+}
+
 impl Modules {
-    /// Records the last started Generation digest for `(bundle, context)` and persists it.
+    /// Records the last started Generation digest for `(bundle, context)` and persists it
+    /// while holding the `context_generations` lock so concurrent updates never reorder on disk.
     pub(crate) fn record_context_generation(
         &self,
         bundle: &str,
         context: &ContextId,
         digest: Digest<BundleKind>,
     ) {
-        let snapshot = {
-            let mut map = self
-                .context_generations
-                .write()
-                .unwrap_or_else(PoisonError::into_inner);
-            map.insert((bundle.to_owned(), context.clone()), digest);
-            map.clone()
-        };
-        persist_context_generations(&self.settings.work, &snapshot);
+        let mut map = self
+            .context_generations
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        map.insert((bundle.to_owned(), context.clone()), digest);
+        persist_context_generations(&self.settings.work, &map);
     }
 
     /// Removes the recorded Generation for `(bundle, context)` after an explicit context stop.
     pub(crate) fn forget_context_generation(&self, bundle: &str, context: &ContextId) {
-        let snapshot = {
-            let mut map = self
-                .context_generations
-                .write()
-                .unwrap_or_else(PoisonError::into_inner);
-            if map.remove(&(bundle.to_owned(), context.clone())).is_none() {
-                return;
-            }
-            map.clone()
-        };
-        persist_context_generations(&self.settings.work, &snapshot);
+        let mut map = self
+            .context_generations
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if map.remove(&(bundle.to_owned(), context.clone())).is_none() {
+            return;
+        }
+        persist_context_generations(&self.settings.work, &map);
     }
 
     /// Removes all recorded per-Context Generations for `bundle` on uninstall.
     pub(crate) fn forget_bundle_generations(&self, bundle: &str) {
-        let snapshot = {
-            let mut map = self
-                .context_generations
-                .write()
-                .unwrap_or_else(PoisonError::into_inner);
-            let before = map.len();
-            map.retain(|(b, _), _| b != bundle);
-            if map.len() == before {
-                return;
-            }
-            map.clone()
-        };
-        persist_context_generations(&self.settings.work, &snapshot);
+        let mut map = self
+            .context_generations
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let before = map.len();
+        map.retain(|(b, _), _| b != bundle);
+        if map.len() == before {
+            return;
+        }
+        persist_context_generations(&self.settings.work, &map);
     }
 
     /// Returns the last started Generation digest for `(bundle, context)`, if recorded.
@@ -159,7 +201,7 @@ impl Modules {
         context: &ContextId,
     ) -> Option<Digest<BundleKind>> {
         self.context_generations
-            .read()
+            .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get(&(bundle.to_owned(), context.clone()))
             .copied()
@@ -171,7 +213,7 @@ impl Modules {
         bundle: &str,
     ) -> Vec<(ContextId, Digest<BundleKind>)> {
         self.context_generations
-            .read()
+            .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .iter()
             .filter(|((b, _), _)| b == bundle)
@@ -232,53 +274,152 @@ impl Modules {
         self.forget_context_generation(bundle, context);
     }
 
+    /// Stops and forgets ONLY the single process started by `start` for `bundle` in `context`
+    /// (or the shared process for non-isolated manifests), leaving sibling Context/authority
+    /// processes untouched.
+    pub(crate) async fn release_start_in_context(
+        &self,
+        bundle: &str,
+        context: &ContextId,
+        start: OperationId,
+    ) {
+        let taken: Vec<Running> = {
+            let offered = self.offered_read();
+            let mut running = self.running.lock().unwrap_or_else(PoisonError::into_inner);
+            let keys: Vec<ProcessKey> = running
+                .iter()
+                .filter_map(|(k, r)| match r {
+                    Running::Process(p)
+                        if p.start == start
+                            && offered.get(&k.digest).is_some_and(|o| {
+                                o.manifest.id() == bundle
+                                    && (!o.manifest.is_context_isolated()
+                                        || k.context.as_ref() == Some(context))
+                            }) =>
+                    {
+                        Some(k.clone())
+                    }
+                    _ => None,
+                })
+                .collect();
+            keys.iter().filter_map(|k| running.remove(k)).collect()
+        };
+        for running in taken {
+            if let Running::Process(process) = running {
+                process.stop(&self.settings.kill_group).await;
+                if let Some(principal) = &process.principal {
+                    self.close_broker_if_unused(principal);
+                }
+            }
+        }
+    }
+
+    /// Starts again, as the daemon's own start keyed by the epoch, every module the log
+    /// leaves ready or draining whose host holds something. Returns the set of
+    /// `(bundle_id, ContextId)` pairs scheduled so `start_providers_excluding` skips duplicate
+    /// unpinned starts.
+    pub(crate) async fn restore(&self, daemon: &Daemon) -> BTreeSet<(String, ContextId)> {
+        let page = daemon
+            .view(ViewRequest {
+                view: bundle::VIEW.into(),
+                budget: sw_kernel::Budget {
+                    rows: None,
+                    bytes: None,
+                },
+                ..ViewRequest::default()
+            })
+            .await;
+        let Ok(page) = page else {
+            return BTreeSet::new();
+        };
+        let mut pending = Vec::new();
+        for row in &page.rows {
+            let (Some(id), Some(digest), Some(state)) = (
+                row["bundle"].as_str(),
+                row["digest"].as_str(),
+                row["state"].as_str(),
+            ) else {
+                continue;
+            };
+            let offer = digest
+                .parse::<Digest<BundleKind>>()
+                .ok()
+                .and_then(|d| self.offered_read().get(&d).cloned());
+            if !matches!(state, "starting" | "draining") {
+                continue;
+            }
+            let Some(offer) = offer else {
+                tracing::warn!(bundle = %id, %digest, reason = %reason::SW_MODULE_UNKNOWN, "the module's Generation is not offered; its restore is skipped");
+                continue;
+            };
+            if !offer.holds() {
+                continue;
+            }
+            let epoch = daemon.info().epoch.get();
+            self.push_restore_targets(id, digest, &offer, epoch, &mut pending);
+        }
+        let scheduled: BTreeSet<(String, ContextId)> = pending
+            .iter()
+            .map(|(id, _, _, ctx)| (id.clone(), ctx.clone()))
+            .collect();
+        self.spawn_bounded_starts(daemon.clone(), pending, "module.restore");
+        scheduled
+    }
+
+    /// Acquires the in-flight upgrade guard for `bundle`, refusing if another upgrade of
+    /// `bundle` is already in progress.
+    pub(crate) fn begin_provider_upgrade(
+        self: &Arc<Self>,
+        bundle: &str,
+    ) -> Result<UpgradeGuard, EffectError> {
+        let mut upgrading = self
+            .upgrading_bundles
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if !upgrading.insert(bundle.to_owned()) {
+            return Err(modules::failed(
+                reason::SW_MODULE_STATE,
+                format!("provider bundle {bundle} already has an upgrade in flight"),
+            ));
+        }
+        Ok(UpgradeGuard {
+            modules: Arc::clone(self),
+            bundle: bundle.to_owned(),
+        })
+    }
+
+    /// Whether a provider hot-upgrade for `bundle` is currently in flight.
+    pub(crate) fn is_upgrading_bundle(&self, bundle: &str) -> bool {
+        self.upgrading_bundles
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(bundle)
+    }
+
     /// Refuses starting a pure provider bundle in a Context that has no configured provider
-    /// instance, and verifies compatibility with any existing live provider Session.
+    /// instance, refuses concurrent starts while a provider upgrade is in flight, and verifies
+    /// compatibility with any existing live provider Session.
     pub(crate) fn guard_provider_start(
         &self,
         installed: &Installed,
         context: &ContextId,
     ) -> Result<(), EffectError> {
         let id = installed.manifest.id();
-        if is_pure_provider(&installed.manifest) && self.settings.providers.has_bundle(id) {
-            let configured = self
-                .settings
-                .providers
-                .session_in(id, context)
-                .is_some_and(|s| s.configured());
-            if !configured {
-                return Err(modules::failed(
-                    sw_compute::reason::SW_PROVIDER_CONFIGURATION,
-                    format!(
-                        "{} has no configured provider instance in context {:?}; refusing to start unattached provider process",
-                        installed.manifest.reference(),
-                        context.as_str(),
-                    ),
-                ));
-            }
+        if self.is_upgrading_bundle(id) {
+            return Err(modules::failed(
+                reason::SW_MODULE_STATE,
+                format!("cannot start provider bundle {id} while an upgrade is in flight"),
+            ));
         }
-        if let Err(why) = self
-            .settings
-            .providers
-            .check_session_compat(installed, context)
-        {
-            return Err(modules::failed(reason::SW_MODULE_STATE, why));
-        }
-        Ok(())
+        check_provider_start_config(&self.settings.providers, installed, context)
     }
 
-    /// Guards hot-upgrade of a provider bundle against incompatible live Session changes
-    /// (trust tier, kind, sockets, narrowing) and against sibling Contexts still serving.
-    pub(crate) fn guard_provider_upgrade(
+    /// Verifies that no sibling Context (`!= target_ctx`) has a running process for `bundle`.
+    pub(crate) fn ensure_no_sibling_context_running(
         &self,
         bundle: &str,
-        staged: &Installed,
         target_ctx: &ContextId,
     ) -> Result<(), EffectError> {
-        check_provider_upgrade_compat(&self.settings.providers, staged, target_ctx)?;
-        if staged.manifest.provider().is_none() && !self.settings.providers.has_bundle(bundle) {
-            return Ok(());
-        }
         let sibling_contexts: Vec<String> = {
             let offered = self.offered_read();
             let running = self.running.lock().unwrap_or_else(PoisonError::into_inner);
@@ -307,11 +448,27 @@ impl Modules {
         }
         Ok(())
     }
+
+    /// Guards hot-upgrade of a provider bundle against unconfigured target Contexts, incompatible
+    /// live Session changes (trust tier, kind, sockets, narrowing), and sibling Contexts still
+    /// serving.
+    pub(crate) fn guard_provider_upgrade(
+        &self,
+        bundle: &str,
+        staged: &Installed,
+        target_ctx: &ContextId,
+    ) -> Result<(), EffectError> {
+        check_provider_start_config(&self.settings.providers, staged, target_ctx)?;
+        if staged.manifest.provider().is_none() && !self.settings.providers.has_bundle(bundle) {
+            return Ok(());
+        }
+        self.ensure_no_sibling_context_running(bundle, target_ctx)
+    }
 }
 
 /// Formats a daemon-owned start key for `(prefix, id, ctx, epoch)`, preserving
 /// `<prefix>-<id>-<epoch>` for `ContextId::default()` and `<prefix>-<id>-<ctx>-<epoch>` for
-/// non-default Contexts. When the formatted key would exceed 120 chars, hashes
+/// non-default Contexts. When the formatted key would exceed 96 chars, hashes
 /// `(prefix, id, ctx, epoch)` with SHA-256 into `<prefix>-<short>-<16-hex>-<epoch>`
 /// (`<= 96` chars) so valid 63-char bundle + 63-char context names stay within `IntentKey`'s
 /// 128-char limit.
@@ -321,7 +478,7 @@ pub(crate) fn scoped_start_key(prefix: &str, id: &str, ctx: &ContextId, epoch: u
     } else {
         format!("{prefix}-{id}-{ctx}-{epoch}")
     };
-    if candidate.len() <= 120 {
+    if candidate.len() <= 96 {
         return candidate;
     }
     use sha2::Digest as _;
@@ -376,5 +533,16 @@ mod tests {
             scoped_start_key("provider", "sw-kind-cloud", &ContextId::default(), 7),
             "provider-sw-kind-cloud-7"
         );
+
+        // Any candidate exceeding 96 chars must hash into <= 96 chars.
+        let medium_bundle = "m".repeat(50);
+        let medium_ctx: ContextId = "c".repeat(40).parse().expect("40-char context");
+        let medium_key = scoped_start_key("provider", &medium_bundle, &medium_ctx, 9);
+        assert!(
+            medium_key.len() <= 96,
+            "expected <= 96 chars for 101-char candidate, got {}: {medium_key}",
+            medium_key.len()
+        );
+        IntentKey::new(medium_key).expect("hashed medium key must be a valid IntentKey");
     }
 }

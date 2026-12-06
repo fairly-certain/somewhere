@@ -9,15 +9,72 @@
 //! as its own `kernel.module.start.v1` in that Context.
 
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::path::Path;
 use std::sync::{Arc, PoisonError, RwLock};
 
 use sw_bundle::role::Provider;
 use sw_bundle::{Forbidden, Session};
-use sw_compute::{Factory, InstanceId, ProviderError, ProviderRefusal, reason};
-use sw_kernel::ContextId;
+use sw_compute::{
+    Economics, Factory, InstanceId, ProviderEconomics, ProviderError, ProviderRefusal, reason,
+};
+use sw_kernel::{ContextId, EffectFuture, Reason};
 
 use crate::installed::{self, Installed, Trust};
+
+/// Predicate determining whether a provider `instance_id` is accessible to the active
+/// `providers.observe.v1` caller.
+pub type ObserveFilter = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
+tokio::task_local! {
+    /// Active per-instance allow predicate while executing `providers.observe.v1`.
+    static OBSERVE_FILTER: ObserveFilter;
+}
+
+/// Runs `fut` with a per-instance filter for `providers.observe.v1` so isolated provider
+/// bundle sessions outside the caller's Context boundary are skipped with zero RPC calls.
+pub async fn scope_provider_observe<F, T>(filter: ObserveFilter, fut: F) -> T
+where
+    F: Future<Output = T>,
+{
+    OBSERVE_FILTER.scope(filter, fut).await
+}
+
+/// Wraps `instance.economics` (if present) so live `economics.observe` RPCs are skipped with
+/// zero cross-context calls whenever `scope_provider_observe` disallows `instance.id`.
+pub fn wrap_context_filtered_economics(instance: &mut sw_compute::Instance) {
+    if let Some(econ) = instance.economics.take() {
+        instance.economics = Some(Arc::new(ContextFilteredEconomics {
+            inner: econ,
+            instance_id: instance.id.clone(),
+        }));
+    }
+}
+
+struct ContextFilteredEconomics {
+    inner: Arc<dyn Economics>,
+    instance_id: InstanceId,
+}
+
+impl Economics for ContextFilteredEconomics {
+    fn observe(&self) -> EffectFuture<'_, Result<ProviderEconomics, ProviderError>> {
+        let allowed = OBSERVE_FILTER
+            .try_with(|allow| allow(self.instance_id.as_str()))
+            .unwrap_or(true);
+        if !allowed {
+            return Box::pin(async {
+                Err(ProviderError::from(ProviderRefusal::new(
+                    Reason::new("SW_CONTEXT_BOUNDARY_VIOLATION"),
+                    format!(
+                        "provider instance {} is outside the caller's context boundary",
+                        self.instance_id
+                    ),
+                )))
+            });
+        }
+        self.inner.observe()
+    }
+}
 
 #[derive(Debug, Clone)]
 struct ProviderTemplate {
@@ -91,7 +148,9 @@ impl Providers {
                         ))
                     })?;
                     let inner = session.factory();
-                    (inner.build)(fac, cfg, deps)
+                    let mut instance = (inner.build)(fac, cfg, deps)?;
+                    wrap_context_filtered_economics(&mut instance);
+                    Ok(instance)
                 });
                 factory
             })

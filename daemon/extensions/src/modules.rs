@@ -2,7 +2,7 @@
 //! the handlers of the daemon's own lifecycle Operations, context- and authority-keyed live
 //! processes, and the supervision that records an unasked exit and starts the module again.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, PoisonError, RwLock, Weak};
 use std::time::Duration;
@@ -14,8 +14,7 @@ use sw_digest::{Bundle as BundleKind, Digest};
 use sw_kernel::bundle::{self, Arguments, Change};
 use sw_kernel::{
     Bundle, BundleSource, Checked, Code, ContextId, EffectCall, EffectError, EffectFuture, Execute,
-    Interacted, InteractionReply, ModuleHandlers, Offered, OperationId, Reason, Receipt,
-    ViewRequest, reason,
+    Interacted, InteractionReply, ModuleHandlers, Offered, OperationId, Reason, Receipt, reason,
 };
 
 use crate::compiled::{Compiled, Held, Runs};
@@ -181,7 +180,10 @@ pub struct Modules {
     /// hot-upgrade so multi-generation stores select `.current` deterministically.
     pub(crate) active_generations: RwLock<BTreeMap<String, Digest<BundleKind>>>,
     /// Last started Generation per `(bundle_id, ContextId)`, persisted for exact restore.
-    pub(crate) context_generations: RwLock<BTreeMap<(String, ContextId), Digest<BundleKind>>>,
+    pub(crate) context_generations: Mutex<BTreeMap<(String, ContextId), Digest<BundleKind>>>,
+    /// Provider bundle IDs with a hot-upgrade currently in flight, preventing concurrent
+    /// starts from racing with the swap.
+    pub(crate) upgrading_bundles: Mutex<BTreeSet<String>>,
     /// Global `[bundles.<id>].settings` from `forge.yaml`.
     pub(crate) bundle_settings: BTreeMap<String, Value>,
     /// Per-Context `[contexts.<ctx>.bundles.<id>].settings` overrides from `forge.yaml`.
@@ -263,7 +265,8 @@ impl Modules {
             settings,
             offered: RwLock::new(offered),
             active_generations: RwLock::new(active_generations),
-            context_generations: RwLock::new(context_generations),
+            context_generations: Mutex::new(context_generations),
+            upgrading_bundles: Mutex::default(),
             bundle_settings,
             context_bundle_settings,
             roles,
@@ -604,7 +607,20 @@ impl Modules {
                     }
                     None => None,
                 };
-                let inserted = self.commit_installed(key.clone(), offer, process.clone(), replaced);
+                let inserted =
+                    match self.commit_installed(key.clone(), offer, process.clone(), replaced) {
+                        Ok(inserted) => inserted,
+                        Err(err) => {
+                            if let Some((s, ep)) = session.as_ref().zip(epoch) {
+                                s.detach(ep);
+                            }
+                            process.stop(&self.settings.kill_group).await;
+                            if let Some(principal) = principal.as_deref() {
+                                self.close_broker_if_unused(principal);
+                            }
+                            return Err(err);
+                        }
+                    };
                 if !inserted {
                     if let Some((s, ep)) = session.as_ref().zip(epoch) {
                         s.detach(ep);
@@ -707,55 +723,22 @@ impl Modules {
         Ok(Some(principal))
     }
 
-    /// Starts again, as the daemon's own start keyed by the epoch, every module the log
-    /// leaves ready or draining whose host holds something.
-    pub(crate) async fn restore(&self, daemon: &Daemon) {
-        let page = daemon
-            .view(ViewRequest {
-                view: bundle::VIEW.into(),
-                budget: sw_kernel::Budget {
-                    rows: None,
-                    bytes: None,
-                },
-                ..ViewRequest::default()
-            })
-            .await;
-        let Ok(page) = page else {
-            return;
-        };
-        let mut pending = Vec::new();
-        for row in &page.rows {
-            let (Some(id), Some(digest), Some(state)) = (
-                row["bundle"].as_str(),
-                row["digest"].as_str(),
-                row["state"].as_str(),
-            ) else {
-                continue;
-            };
-            let offer = digest
-                .parse::<Digest<BundleKind>>()
-                .ok()
-                .and_then(|d| self.offered_read().get(&d).cloned());
-            if !matches!(state, "starting" | "draining") {
-                continue;
-            }
-            let Some(offer) = offer else {
-                tracing::warn!(bundle = %id, %digest, reason = %reason::SW_MODULE_UNKNOWN, "the module's Generation is not offered; its restore is skipped");
-                continue;
-            };
-            if !offer.holds() {
-                continue;
-            }
-            let epoch = daemon.info().epoch.get();
-            self.push_restore_targets(id, digest, &offer, epoch, &mut pending);
-        }
-        self.spawn_bounded_starts(daemon.clone(), pending, "module.restore");
-    }
-
     /// Starts every `(bundle, ContextId)` provider session with a configured instance, as the
     /// daemon's own start keyed by the bundle, Context, and epoch (decision 6).
     pub(crate) async fn start_providers(&self, daemon: &Daemon) {
-        self.start_configured_providers(daemon).await;
+        self.start_configured_providers_excluding(daemon, &BTreeSet::new())
+            .await;
+    }
+
+    /// Starts every configured `(bundle, ContextId)` provider session not already in
+    /// `already_scheduled` (while still registering idle wake callbacks for every session).
+    pub(crate) async fn start_providers_excluding(
+        &self,
+        daemon: &Daemon,
+        already_scheduled: &BTreeSet<(String, ContextId)>,
+    ) {
+        self.start_configured_providers_excluding(daemon, already_scheduled)
+            .await;
     }
 }
 
@@ -849,10 +832,16 @@ impl Execute for Lifecycle {
                 Change::Stop => {
                     if let Some(failure) = &arguments.failure {
                         if let Ok(start_op) = failure.start.parse::<OperationId>() {
-                            modules.release_start(&arguments.bundle, start_op).await;
+                            modules
+                                .release_start_in_context(&arguments.bundle, &context, start_op)
+                                .await;
                         }
                         row.insert("detail".into(), json!(failure.detail));
-                        "failed"
+                        if modules.has_any_running_bundle(&arguments.bundle) {
+                            "ready"
+                        } else {
+                            "failed"
+                        }
                     } else {
                         modules.stop_in_context(&arguments.bundle, &context).await
                     }

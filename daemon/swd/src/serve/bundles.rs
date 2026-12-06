@@ -139,19 +139,22 @@ pub(super) fn register_providers(
         let mut routing = base_factory;
         routing.build = Arc::new(move |fac, cfg, deps| {
             let ctx = providers.instance_context(&cfg.id);
-            if let Some(inner) = wrapped_by_ctx.get(&ctx) {
-                return (inner.build)(fac, cfg, deps);
-            }
-            let session = providers
-                .ensure_session_in(&bundle_id, &ctx)
-                .ok_or_else(|| {
-                    sw_compute::ProviderError::from(sw_compute::ProviderRefusal::new(
-                        sw_compute::reason::SW_PROVIDER_CONFIGURATION,
-                        format!("provider bundle {bundle_id} is not installed"),
-                    ))
-                })?;
-            let inner = session.factory();
-            (inner.build)(fac, cfg, deps)
+            let mut instance = if let Some(inner) = wrapped_by_ctx.get(&ctx) {
+                (inner.build)(fac, cfg, deps)?
+            } else {
+                let session = providers
+                    .ensure_session_in(&bundle_id, &ctx)
+                    .ok_or_else(|| {
+                        sw_compute::ProviderError::from(sw_compute::ProviderRefusal::new(
+                            sw_compute::reason::SW_PROVIDER_CONFIGURATION,
+                            format!("provider bundle {bundle_id} is not installed"),
+                        ))
+                    })?;
+                let inner = session.factory();
+                (inner.build)(fac, cfg, deps)?
+            };
+            sw_extensions::provider::wrap_context_filtered_economics(&mut instance);
+            Ok(instance)
         });
         registry.register(routing).map_err(composition_error)?;
     }

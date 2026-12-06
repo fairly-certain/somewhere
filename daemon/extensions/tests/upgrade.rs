@@ -945,9 +945,25 @@ async fn test_promotion_gating_and_digest_mismatch() {
         },
         &Default::default(),
     );
+    let mut registry = InstanceRegistry::new();
+    for factory in providers.factories() {
+        registry.register(factory).expect("upgrade test");
+    }
+    let instance = registry
+        .configure(
+            &InstanceConfig {
+                id: InstanceId::new("local").expect("upgrade test"),
+                kind: ProviderKind::new("filed").expect("upgrade test"),
+                configuration: json!({}),
+            },
+            &Deps::clock(clock.clone()),
+        )
+        .expect("upgrade test")
+        .clone();
     let fetcher = Arc::new(MockFetcher::default());
     let mut composer = Composer::new();
     composer.hints(sw_extensions::HINTS);
+    composer.instance(instance);
     let reading = clock.clone();
     let confine = Confine {
         state: state.clone(),

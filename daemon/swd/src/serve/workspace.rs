@@ -10,26 +10,33 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use sw_compute::InstanceId;
+use sw_config::Config;
 use sw_core::Composer;
-use sw_kernel::{EffectError, EffectFuture};
+use sw_kernel::{ContextId, Delegation, EffectError, EffectFuture};
 use sw_transport::{FastAnswer, FastCall, Transport};
 
 use super::composition_error;
 use crate::SwdError;
+use crate::context_guards::ProviderBoundaryPolicy;
 
-/// The family's fast reads as the transport takes them.
+/// The family's fast reads as the transport takes them, enforcing provider context boundaries
+/// before serving any read outside an Operation.
 #[derive(Debug)]
-struct Fast(sw_family_workspace::FastReads);
+struct Fast {
+    inner: sw_family_workspace::FastReads,
+    policy: ProviderBoundaryPolicy,
+    default_host: Option<String>,
+}
 
 impl sw_transport::FastReads for Fast {
     fn serves(&self, capability: &str) -> bool {
-        self.0.serves(capability)
+        self.inner.serves(capability)
     }
 
     fn call(&self, call: FastCall) -> EffectFuture<'_, Result<FastAnswer, EffectError>> {
         Box::pin(async move {
             let answer = self
-                .0
+                .inner
                 .call(&call.capability, call.arguments, call.daemon, call.now)
                 .await?;
             Ok(FastAnswer {
@@ -37,6 +44,27 @@ impl sw_transport::FastReads for Fast {
                 summary: answer.summary,
             })
         })
+    }
+
+    fn call_in_context(
+        &self,
+        context: &ContextId,
+        delegation: Option<&Delegation>,
+        call: FastCall,
+    ) -> EffectFuture<'_, Result<FastAnswer, EffectError>> {
+        if let Err(err) = self.policy.check_call_arguments(
+            context,
+            delegation.is_some(),
+            &call.arguments,
+            None,
+            true,
+            true,
+            None,
+            self.default_host.as_deref(),
+        ) {
+            return Box::pin(async move { Err(err) });
+        }
+        self.call(call)
     }
 }
 
@@ -53,6 +81,7 @@ pub(super) struct Workspaces {
 /// its file verbs.
 pub(super) fn register(
     composer: &mut Composer,
+    config: &Config,
     workspaces: Workspaces,
 ) -> Result<Option<Arc<dyn sw_transport::FastReads>>, SwdError> {
     let fast = sw_family_workspace::register_with_fast_reads(
@@ -68,7 +97,21 @@ pub(super) fn register(
         },
     )
     .map_err(composition_error)?;
-    Ok(fast.map(|f| Arc::new(Fast(f)) as Arc<dyn sw_transport::FastReads>))
+    let Some(inner) = fast else {
+        return Ok(None);
+    };
+    let mut default_host: Option<String> = None;
+    composer.wrap_capabilities(|decl| {
+        if decl.name.as_str() == sw_family_workspace::READ {
+            default_host = Some(decl.provider.clone());
+        }
+    });
+    let policy = ProviderBoundaryPolicy::from_composer(composer, config);
+    Ok(Some(Arc::new(Fast {
+        inner,
+        policy,
+        default_host,
+    }) as Arc<dyn sw_transport::FastReads>))
 }
 
 /// `transport` serving `fast`'s reads, when the composition has them.

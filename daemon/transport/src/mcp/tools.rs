@@ -650,7 +650,7 @@ impl Mcp {
                 ));
             }
         };
-        if let Some(answered) = self.fast_tool(r, &name, &arguments).await {
+        if let Some(answered) = self.fast_tool(r, &context, &name, &arguments).await {
             return Ok(answered);
         }
         let key = match r.params.get("requestState").and_then(Value::as_str) {

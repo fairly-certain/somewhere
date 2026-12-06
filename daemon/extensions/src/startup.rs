@@ -2,7 +2,7 @@
 //! concurrency for background provider startup and restore so cold restarts with many
 //! provider bundles do not storm `access.grant.v1` and trip `GRANT_WAIT`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::PoisonError;
 use std::time::Duration;
@@ -241,21 +241,31 @@ impl Modules {
 
     /// Records a newly started subprocess in `running` and, when a stopped bundle hot-reloaded
     /// a newer on-disk install record, atomically refreshes `offered` under the `offered` ->
-    /// `running` lock order. Returns `false` if another concurrent start already installed a
-    /// process under `key`.
+    /// `running` lock order. Returns `Ok(false)` if another concurrent start already installed a
+    /// process under `key`, or `Err(SW_MODULE_STATE)` if a provider upgrade for this bundle
+    /// began concurrently.
     pub(crate) fn commit_installed(
         &self,
         key: ProcessKey,
         offer: &Offer,
         process: Arc<Process>,
         replaced: Option<Digest<BundleKind>>,
-    ) -> bool {
+    ) -> Result<bool, EffectError> {
+        let bundle_id = offer.manifest.id();
         let ctx_for_record = key.context.clone().unwrap_or_default();
         if let Some(old_digest) = replaced {
             let mut offered = self.offered.write().unwrap_or_else(PoisonError::into_inner);
             let mut running = self.running.lock().unwrap_or_else(PoisonError::into_inner);
+            if self.is_upgrading_bundle(bundle_id) {
+                return Err(modules::failed(
+                    reason::SW_MODULE_STATE,
+                    format!(
+                        "cannot start provider bundle {bundle_id} while an upgrade is in flight"
+                    ),
+                ));
+            }
             if running.contains_key(&key) {
-                return false;
+                return Ok(false);
             }
             let old_still_running =
                 old_digest != key.digest && running.keys().any(|k| k.digest == old_digest);
@@ -277,8 +287,8 @@ impl Modules {
             running.insert(key.clone(), Running::Process(process));
             drop(running);
             drop(offered);
-            self.set_active_generation(offer.manifest.id().to_owned(), key.digest);
-            self.record_context_generation(offer.manifest.id(), &ctx_for_record, key.digest);
+            self.set_active_generation(bundle_id.to_owned(), key.digest);
+            self.record_context_generation(bundle_id, &ctx_for_record, key.digest);
             if let Behind::Installed(inst) = &offer.code {
                 let forbidden = sw_bundle::Forbidden {
                     socket: Some(self.settings.confine.socket.clone()),
@@ -288,23 +298,31 @@ impl Modules {
                 self.settings.providers.refresh_bundle(inst, &forbidden);
             }
             tracing::info!(
-                bundle = %offer.manifest.id(),
+                bundle = %bundle_id,
                 from = %old_digest,
                 to = %key.digest,
                 version = %offer.manifest.manifest.version,
                 "module.reloaded"
             );
-            true
+            Ok(true)
         } else {
             let mut running = self.running.lock().unwrap_or_else(PoisonError::into_inner);
+            if self.is_upgrading_bundle(bundle_id) {
+                return Err(modules::failed(
+                    reason::SW_MODULE_STATE,
+                    format!(
+                        "cannot start provider bundle {bundle_id} while an upgrade is in flight"
+                    ),
+                ));
+            }
             if running.contains_key(&key) {
-                return false;
+                return Ok(false);
             }
             let digest = key.digest;
             running.insert(key, Running::Process(process));
             drop(running);
-            self.record_context_generation(offer.manifest.id(), &ctx_for_record, digest);
-            true
+            self.record_context_generation(bundle_id, &ctx_for_record, digest);
+            Ok(true)
         }
     }
 
@@ -399,38 +417,6 @@ impl Modules {
         Ok(())
     }
 
-    /// Stops and forgets ONLY the single process started by `start` for `bundle`, leaving
-    /// sibling Context/authority processes untouched.
-    pub(crate) async fn release_start(&self, bundle: &str, start: OperationId) {
-        let taken: Vec<Running> = {
-            let offered = self.offered_read();
-            let mut running = self.running.lock().unwrap_or_else(PoisonError::into_inner);
-            let keys: Vec<ProcessKey> = running
-                .iter()
-                .filter_map(|(k, r)| match r {
-                    Running::Process(p)
-                        if p.start == start
-                            && offered
-                                .get(&k.digest)
-                                .is_some_and(|o| o.manifest.id() == bundle) =>
-                    {
-                        Some(k.clone())
-                    }
-                    _ => None,
-                })
-                .collect();
-            keys.iter().filter_map(|k| running.remove(k)).collect()
-        };
-        for running in taken {
-            if let Running::Process(process) = running {
-                process.stop(&self.settings.kill_group).await;
-                if let Some(principal) = &process.principal {
-                    self.close_broker_if_unused(principal);
-                }
-            }
-        }
-    }
-
     /// Closes a broker listener only if no live running process in this host still references
     /// `principal`.
     pub(crate) fn close_broker_if_unused(&self, principal: &str) {
@@ -472,8 +458,14 @@ impl Modules {
     }
 
     /// Starts every `(bundle, ContextId)` provider session with a configured instance, as the
-    /// daemon's own start keyed by the bundle, Context, and epoch (decision 6).
-    pub(crate) async fn start_configured_providers(&self, daemon: &Daemon) {
+    /// daemon's own start keyed by the bundle, Context, and epoch (decision 6), skipping any
+    /// `(bundle, ContextId)` already scheduled by startup restore while still registering idle
+    /// wake callbacks for every configured session.
+    pub(crate) async fn start_configured_providers_excluding(
+        &self,
+        daemon: &Daemon,
+        already_scheduled: &BTreeSet<(String, ContextId)>,
+    ) {
         let epoch = daemon.info().epoch.get();
         let mut pending = Vec::new();
         for (id, ctx, session) in self.settings.providers.context_sessions() {
@@ -483,8 +475,11 @@ impl Modules {
             if !self.offered_read().values().any(|o| o.manifest.id() == id) {
                 continue;
             }
-            let key = scoped_start_key("provider", &id, &ctx, epoch);
             self.register_idle_wake(&session, daemon, &id, epoch, &ctx);
+            if already_scheduled.contains(&(id.clone(), ctx.clone())) {
+                continue;
+            }
+            let key = scoped_start_key("provider", &id, &ctx, epoch);
             pending.push((id, key, None, ctx));
         }
         self.spawn_bounded_starts(daemon.clone(), pending, "module.provider.start");

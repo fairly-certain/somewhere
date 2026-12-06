@@ -298,6 +298,16 @@ async fn run_upgrade(
             err.to_string(),
         ));
     }
+    let is_provider_bundle = staged_installed.manifest.provider().is_some()
+        || modules
+            .as_ref()
+            .is_some_and(|m| m.settings.providers.has_bundle(&args.bundle))
+        || settings.providers.has_bundle(&args.bundle);
+    let upgrade_guard = if is_provider_bundle && let Some(modules) = &modules {
+        Some(modules.begin_provider_upgrade(&args.bundle)?)
+    } else {
+        None
+    };
     if let Some(modules) = &modules {
         modules.guard_provider_upgrade(&args.bundle, &staged_installed, context)?;
     } else {
@@ -442,6 +452,19 @@ async fn run_upgrade(
         None
     };
 
+    // Re-verify no sibling Context started while draining/spawning before committing disk or
+    // session state.
+    if is_provider_bundle
+        && let Some(modules) = &modules
+        && let Err(err) = modules.ensure_no_sibling_context_running(&args.bundle, context)
+    {
+        candidate_proc.stop(&settings.kill_group).await;
+        if let Some(principal) = principal.as_deref() {
+            modules.close_broker_if_unused(principal);
+        }
+        return Err(err);
+    }
+
     let CommittedGeneration {
         previous_preserved,
         final_installed,
@@ -572,10 +595,12 @@ async fn run_upgrade(
                 modules.close_broker_if_unused(p);
             }
         }
+        drop(upgrade_guard);
         if let Some(daemon) = settings.daemon.get().or_else(|| modules.slot.get()) {
             submit_upgrade_start(daemon, &args.bundle, operation, &to_generation, context).await;
         }
     } else {
+        drop(upgrade_guard);
         candidate_proc.stop(&settings.kill_group).await;
     }
 

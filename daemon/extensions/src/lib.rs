@@ -26,7 +26,7 @@
     )
 )]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -196,15 +196,29 @@ impl Extensions {
     }
 
     /// Starts again every module the log leaves ready or draining whose host holds
-    /// something, as the daemon's own start keyed by the epoch.
-    pub async fn restore(&self, daemon: &Daemon) {
-        self.modules.restore(daemon).await;
+    /// something, as the daemon's own start keyed by the epoch. Returns the scheduled
+    /// `(bundle_id, ContextId)` pairs so startup provider starts skip duplicates.
+    pub async fn restore(&self, daemon: &Daemon) -> BTreeSet<(String, ContextId)> {
+        self.modules.restore(daemon).await
     }
 
     /// Starts every provider bundle with a configured instance, as the daemon's own
     /// `kernel.module.start.v1` keyed by the bundle and the epoch (decision 6).
     pub async fn start_providers(&self, daemon: &Daemon) {
         self.modules.start_providers(daemon).await;
+    }
+
+    /// Starts every configured `(bundle_id, ContextId)` provider bundle not already in
+    /// `already_scheduled`, preserving pinned restore Generations while registering idle
+    /// wake callbacks for every session.
+    pub async fn start_providers_excluding(
+        &self,
+        daemon: &Daemon,
+        already_scheduled: &BTreeSet<(String, ContextId)>,
+    ) {
+        self.modules
+            .start_providers_excluding(daemon, already_scheduled)
+            .await;
     }
 
     /// Declarative `FoldSpec` Views declared by offered bundles.

@@ -4,6 +4,7 @@
 //! otherwise the call goes on as an Intent.
 
 use serde_json::{Map, Value, json};
+use sw_kernel::ContextId;
 
 use super::results::{text_block, tool_error};
 use super::{Mcp, Request, text_of, workspace_text};
@@ -19,6 +20,7 @@ impl Mcp {
     pub(super) async fn fast_tool(
         &self,
         r: &Request,
+        context: &ContextId,
         name: &str,
         arguments: &Value,
     ) -> Option<Value> {
@@ -26,7 +28,16 @@ impl Mcp {
         if r.params.get("requestState").is_some() || r.params.get("inputResponses").is_some() {
             return None;
         }
-        match fast::serve(&self.daemon, reads.as_ref(), &r.reader, name, arguments).await {
+        match fast::serve(
+            &self.daemon,
+            reads.as_ref(),
+            &r.reader,
+            context,
+            name,
+            arguments,
+        )
+        .await
+        {
             Fast::Declined => None,
             Fast::Answered(answer) => {
                 let output = Value::Object(answer.output);

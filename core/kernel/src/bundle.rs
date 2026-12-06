@@ -607,20 +607,23 @@ impl Modules {
                 }
             }
             (Change::Drain, true) => at_now = at_now.drained(),
-            (Change::Stop, true) => match &arguments.failure {
-                Some(failure) => {
-                    at_now = at_now.failed();
-                    module.reason = Some(failure.reason.clone());
-                    module.detail = Some(failure.detail.clone());
-                }
-                None if result
+            (Change::Stop, true) => {
+                let still_ready = result
                     .output
                     .get("module")
                     .and_then(|m| m.get("state"))
                     .and_then(Value::as_str)
-                    == Some("ready") => {}
-                None => at_now = at_now.stopped(),
-            },
+                    == Some("ready");
+                match &arguments.failure {
+                    _ if still_ready => {}
+                    Some(failure) => {
+                        at_now = at_now.failed();
+                        module.reason = Some(failure.reason.clone());
+                        module.detail = Some(failure.detail.clone());
+                    }
+                    None => at_now = at_now.stopped(),
+                }
+            }
             (Change::Uninstall, true) => {
                 let (next, unloaded) = at_now.uninstalled();
                 if let Some(old) = unloaded {
