@@ -221,9 +221,14 @@ impl Core {
         self.inner.submit(&capability, &arguments, key)
     }
 
-    /// One Operation record.
+    /// One Operation record, requesting bounded server-side output hydration (4 MiB).
     pub fn operation(&self, id: String) -> Result<OperationRecord> {
         self.inner.operation(&id)
+    }
+
+    /// One Operation record as stored in the journal (without server-side output hydration).
+    pub fn operation_raw(&self, id: String) -> Result<OperationRecord> {
+        self.inner.operation_raw(&id)
     }
 
     /// Follows one Operation's journal entries after `after`, until it settles.

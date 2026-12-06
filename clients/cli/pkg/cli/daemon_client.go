@@ -697,9 +697,25 @@ func (c daemonClient) lookup(ctx context.Context, key string) (contract.Operatio
 	return op, err == nil, err
 }
 
+// defaultHydrateMaxBytes asks swd to inline retained verb outputs up to 4 MiB on the
+// server, collapsing spilled-output fetches into one round-trip while staying well inside
+// doOnce's 8 MiB response body cap.
+const defaultHydrateMaxBytes = 4 << 20
+
+func (c daemonClient) withHydrateQuery(path string) string {
+	if c.rawResults {
+		return path
+	}
+	sep := "?"
+	if strings.Contains(path, "?") {
+		sep = "&"
+	}
+	return path + sep + "hydrate_max_bytes=" + strconv.Itoa(defaultHydrateMaxBytes)
+}
+
 func (c daemonClient) operation(ctx context.Context, id string) (contract.Operation, error) {
 	var op contract.Operation
-	_, err := c.do(ctx, http.MethodGet, "/v1/operations/"+url.PathEscape(id), nil, &op)
+	_, err := c.do(ctx, http.MethodGet, c.withHydrateQuery("/v1/operations/"+url.PathEscape(id)), nil, &op)
 	return op, withRefusalOperation(err, id)
 }
 

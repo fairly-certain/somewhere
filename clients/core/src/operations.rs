@@ -30,12 +30,40 @@ pub const TRIGGER: &str = sw_names::KERNEL_OPERATION_TRIGGER_V1;
 /// What the store keeps of an answer's one-time code.
 const CODE_NOT_KEPT: &str = "(sent once, not kept)";
 
+/// Default bounded server-side output hydration limit (4 MiB) requested on Operation GETs.
+/// Stays comfortably inside `http::MAX_BODY` (8 MiB) while collapsing spilled-output reads
+/// into one round-trip.
+pub const DEFAULT_HYDRATE_MAX_BYTES: usize = 4 * 1024 * 1024;
+
 impl Inner {
-    /// One Operation record. A terminal one settles the Intents that name it.
+    /// One Operation record, requesting bounded server-side output hydration up to
+    /// [`DEFAULT_HYDRATE_MAX_BYTES`] (4 MiB). A terminal one settles the Intents that name it.
     pub fn operation(&self, id: &str) -> Result<OperationRecord> {
-        let (response, _) =
-            self.session
-                .json("GET", &format!("/v1/operations/{}", escape(id)), None)?;
+        self.operation_with_hydrate(id, Some(DEFAULT_HYDRATE_MAX_BYTES))
+    }
+
+    /// One Operation record as stored in the journal (omits `?hydrate_max_bytes`, keeping raw
+    /// `output_artifact` pointers intact).
+    pub fn operation_raw(&self, id: &str) -> Result<OperationRecord> {
+        self.operation_with_hydrate(id, None)
+    }
+
+    /// One Operation record with an optional server-side output hydration limit.
+    pub fn operation_with_hydrate(
+        &self,
+        id: &str,
+        hydrate_max_bytes: Option<usize>,
+    ) -> Result<OperationRecord> {
+        let target = match hydrate_max_bytes {
+            Some(max_bytes) => {
+                format!(
+                    "/v1/operations/{}?hydrate_max_bytes={max_bytes}",
+                    escape(id)
+                )
+            }
+            None => format!("/v1/operations/{}", escape(id)),
+        };
+        let (response, _) = self.session.json("GET", &target, None)?;
         self.answered();
         let op = operation_record(String::from_utf8_lossy(&response.body).into_owned())?;
         self.note_operation(&op);
@@ -228,5 +256,108 @@ impl Inner {
     pub fn trigger(&self, operation: &str) -> Result<Submission> {
         let key = format!("trigger-{}", self.new_key());
         self.operation_intent(operation, TRIGGER, &key, "{}", None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::core::default_config;
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+    use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn operation_requests_bounded_hydration_and_raw_omits_query() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("sw.sock");
+        let store = dir.path().join("store.db");
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let sample_path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../contract/samples/kernel-operation-start-settled.json"
+        );
+        let sample_raw = std::fs::read_to_string(sample_path).unwrap();
+        let sample: serde_json::Value = serde_json::from_str(&sample_raw).unwrap();
+        let op_id = sample["id"].as_str().unwrap().to_string();
+
+        let seen_targets: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_clone = Arc::clone(&seen_targets);
+        let sample_clone = sample.clone();
+
+        let server = std::thread::spawn(move || {
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let target = line.split_whitespace().nth(1).unwrap_or("").to_string();
+                loop {
+                    let mut hdr = String::new();
+                    reader.read_line(&mut hdr).unwrap();
+                    if hdr == "\r\n" || hdr == "\n" || hdr.is_empty() {
+                        break;
+                    }
+                }
+                seen_clone.lock().unwrap().push(target.clone());
+
+                let mut body_val = sample_clone.clone();
+                if target.contains("hydrate_max_bytes=4194304") {
+                    body_val["result"] = serde_json::json!({
+                        "summary": "done",
+                        "stdout": "inline-server-hydrated"
+                    });
+                } else {
+                    body_val["result"] = serde_json::json!({
+                        "summary": "done",
+                        "output_artifact": "ev_raw_1",
+                        "artifacts": [{"reference": "ev_raw_1"}]
+                    });
+                }
+                let body = body_val.to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream.write_all(resp.as_bytes()).unwrap();
+                stream.flush().unwrap();
+            }
+        });
+
+        let cfg = default_config(
+            sock.to_string_lossy().into_owned(),
+            store.to_string_lossy().into_owned(),
+            "test-client".into(),
+        );
+        let core = crate::Core::new(cfg).unwrap();
+
+        let hydrated = core.operation(op_id.clone()).unwrap();
+        let hydrated_json: serde_json::Value = serde_json::from_str(&hydrated.body).unwrap();
+        assert_eq!(hydrated_json["result"]["stdout"], "inline-server-hydrated");
+        assert!(hydrated_json["result"].get("output_artifact").is_none());
+
+        let raw = core.operation_raw(op_id.clone()).unwrap();
+        let raw_json: serde_json::Value = serde_json::from_str(&raw.body).unwrap();
+        assert_eq!(raw_json["result"]["output_artifact"], "ev_raw_1");
+
+        let custom = core
+            .inner
+            .operation_with_hydrate(&op_id, Some(65_536))
+            .unwrap();
+        let custom_json: serde_json::Value = serde_json::from_str(&custom.body).unwrap();
+        assert_eq!(custom_json["result"]["output_artifact"], "ev_raw_1");
+
+        server.join().unwrap();
+
+        let targets = seen_targets.lock().unwrap();
+        assert_eq!(
+            *targets,
+            vec![
+                format!("/v1/operations/{op_id}?hydrate_max_bytes=4194304"),
+                format!("/v1/operations/{op_id}"),
+                format!("/v1/operations/{op_id}?hydrate_max_bytes=65536"),
+            ]
+        );
     }
 }

@@ -438,15 +438,17 @@ const unknownMachineUsername = "-"
 // other kind answers unknownMachineUsername.
 func defaultMachineUsername(provider string) string {
 	switch provider {
-	case "", "firecracker", "apple", "exe", "gcp":
+	case "", "firecracker", "apple", "exe", "gcp", "lima":
 		return "dev"
 	case "boat", "e2b", "instabox":
 		return "user"
 	case "daytona":
 		return "daytona"
+	case "fly-sprites":
+		return "sprite"
 	case "vercel":
 		return "vercel-sandbox"
-	case "modal", "docker", "boxlite", "podman", "fly-machines", "browser-unkernel":
+	case "modal", "docker", "boxlite", "podman", "fly-machines", "browser-unkernel", "freestyle", "blaxel", "unikraft-cloud":
 		return "root"
 	default:
 		return unknownMachineUsername
@@ -455,7 +457,7 @@ func defaultMachineUsername(provider string) string {
 
 func isLocalComputeProvider(provider string) bool {
 	switch provider {
-	case "", "firecracker", "apple", "docker", "boxlite", "podman":
+	case "", "firecracker", "apple", "docker", "boxlite", "podman", "lima":
 		return true
 	default:
 		return false

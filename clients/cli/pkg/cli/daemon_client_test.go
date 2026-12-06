@@ -1039,3 +1039,138 @@ func TestSchemaInFiltersRegistryByCapabilityAndCaches(t *testing.T) {
 		t.Fatalf("expected 1 filtered registry call, got %v", queries)
 	}
 }
+
+func TestOperationHydrateMaxBytesAndFallback(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "fhyd-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	socket := filepath.Join(dir, "d.sock")
+	ln, err := net.Listen("unix", socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+
+	var (
+		mu             sync.Mutex
+		opQueries      []string
+		evidenceReads  int
+		oversizeOutput bool
+	)
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/operations/op_hyd_1":
+			mu.Lock()
+			opQueries = append(opQueries, r.URL.RawQuery)
+			oversize := oversizeOutput
+			mu.Unlock()
+
+			hydLimit := r.URL.Query().Get("hydrate_max_bytes")
+			var result map[string]any
+			if hydLimit != "" && !oversize {
+				// Server hydrated inline within budget (clears output_artifact).
+				result = map[string]any{
+					"summary": "done",
+					"stdout":  "inline-from-server",
+					"status":  0,
+				}
+			} else {
+				// Raw request or payload > hydrate_max_bytes: leave output_artifact pointer.
+				result = map[string]any{
+					"summary":         "done",
+					"output_artifact": "ev_oversize_1",
+					"artifacts":       []any{map[string]any{"reference": "ev_oversize_1"}},
+				}
+			}
+			_ = json.NewEncoder(w).Encode(contract.Operation{
+				ID:         "op_hyd_1",
+				Capability: "machine.exec.v1",
+				State:      contract.OperationStateSucceeded,
+				Result:     &result,
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/views/evidence":
+			mu.Lock()
+			evidenceReads++
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"cursor":   "dmn_test:1:10",
+				"coverage": []any{map[string]any{"source": "evidence", "status": "checked", "freshness": "current", "complete": true}},
+				"rows": []map[string]any{
+					{"selector": "/stdout", "value": "fallback-from-evidence"},
+					{"selector": "/status", "value": 0},
+				},
+				"omissions": map[string]any{"rows": 0},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Close() })
+
+	client := newDaemonClient(socket)
+
+	// (a) Normal !rawResults fetch appends hydrate_max_bytes=4194304 and makes 0 evidence reads.
+	op, err := client.operation(context.Background(), "op_hyd_1")
+	if err != nil {
+		t.Fatalf("operation() failed: %v", err)
+	}
+	op = client.settled(context.Background(), op)
+	if got := (*op.Result)["stdout"]; got != "inline-from-server" {
+		t.Fatalf("inline hydrated stdout = %v, want inline-from-server", got)
+	}
+	if _, hasPtr := (*op.Result)["output_artifact"]; hasPtr {
+		t.Fatalf("expected output_artifact absent after server hydration, got %v", *op.Result)
+	}
+	mu.Lock()
+	if len(opQueries) != 1 || opQueries[0] != "hydrate_max_bytes=4194304" {
+		t.Fatalf("expected hydrate_max_bytes=4194304 query, got %v", opQueries)
+	}
+	if evidenceReads != 0 {
+		t.Fatalf("expected 0 evidence reads when server hydrated inline, got %d", evidenceReads)
+	}
+	mu.Unlock()
+
+	// (b) withRawResults() omits hydrate_max_bytes and preserves output_artifact without evidence reads.
+	rawOp, err := client.withRawResults().operation(context.Background(), "op_hyd_1")
+	if err != nil {
+		t.Fatalf("withRawResults().operation() failed: %v", err)
+	}
+	rawOp = client.withRawResults().settled(context.Background(), rawOp)
+	if got := (*rawOp.Result)["output_artifact"]; got != "ev_oversize_1" {
+		t.Fatalf("withRawResults() output_artifact = %v, want ev_oversize_1", got)
+	}
+	mu.Lock()
+	if len(opQueries) != 2 || opQueries[1] != "" {
+		t.Fatalf("expected empty query on withRawResults(), got %v", opQueries)
+	}
+	if evidenceReads != 0 {
+		t.Fatalf("expected 0 evidence reads for withRawResults(), got %d", evidenceReads)
+	}
+	// (c) Unhydrated output_artifact (> 4 MiB) falls back to /v1/views/evidence seamlessly.
+	oversizeOutput = true
+	mu.Unlock()
+
+	fallbackOp, err := client.operation(context.Background(), "op_hyd_1")
+	if err != nil {
+		t.Fatalf("oversize operation() failed: %v", err)
+	}
+	fallbackOp = client.settled(context.Background(), fallbackOp)
+	if got := (*fallbackOp.Result)["stdout"]; got != "fallback-from-evidence" {
+		t.Fatalf("fallback stdout = %v, want fallback-from-evidence", got)
+	}
+	if _, hasPtr := (*fallbackOp.Result)["output_artifact"]; hasPtr {
+		t.Fatalf("expected output_artifact cleared after fallback hydration, got %v", *fallbackOp.Result)
+	}
+	mu.Lock()
+	if len(opQueries) != 3 || opQueries[2] != "hydrate_max_bytes=4194304" {
+		t.Fatalf("expected hydrate_max_bytes=4194304 on fallback fetch, got %v", opQueries)
+	}
+	if evidenceReads != 1 {
+		t.Fatalf("expected 1 evidence read on >4MiB fallback, got %d", evidenceReads)
+	}
+	mu.Unlock()
+}

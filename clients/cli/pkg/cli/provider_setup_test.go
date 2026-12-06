@@ -76,11 +76,11 @@ func TestProviderSetupGCPFullFlowAndIsolation(t *testing.T) {
 	if !res.Ready || !res.TokenOK || !res.ConfigUpdated {
 		t.Fatalf("expected ready & updated result, got: %+v", res)
 	}
-	if res.Account != "ratmreilly@gmail.com" || res.ConfigDir != wantDir || res.Instance != "" {
-		t.Fatalf("unexpected result fields (non-default context should skip shared-bundle instance): %+v", res)
+	if res.Account != "ratmreilly@gmail.com" || res.ConfigDir != wantDir || res.Instance != "gcp-personal" {
+		t.Fatalf("unexpected result fields (expected non-default context to register gcp-personal): %+v", res)
 	}
-	if len(res.Warnings) == 0 || !strings.Contains(strings.Join(res.Warnings, "\n"), "shares one daemon bundle grant") {
-		t.Fatalf("expected warning about shared default-context bundle, got: %+v", res.Warnings)
+	if len(res.Warnings) != 0 {
+		t.Fatalf("expected no warnings when registering non-default context gcp instance, got: %+v", res.Warnings)
 	}
 	if res.ComputeAPIEnabled == nil || !*res.ComputeAPIEnabled {
 		t.Fatalf("expected ComputeAPIEnabled=true, got: %+v", res)
@@ -123,12 +123,46 @@ func TestProviderSetupGCPFullFlowAndIsolation(t *testing.T) {
 	if personalCtx.Integrations.GCPConfigDir != "~/.local/state/somewhere/contexts/personal/cli/gcloud" {
 		t.Fatalf("gcp_config_dir = %q", personalCtx.Integrations.GCPConfigDir)
 	}
-	// Non-default contexts pin integrations without registering into the shared default-context bundle.
-	if _, found, err := config.InstanceKind(cfgPath, "gcp-personal"); err != nil || found {
-		t.Fatalf("expected non-default context not to register gcp-personal into shared bundle, got found=%v err=%v", found, err)
+	// Non-default contexts register their isolated gcp-<context> instance directly now that
+	// swd isolates provider bundles per (bundle_id, ContextId).
+	personalInstKind, found, err := config.InstanceKind(cfgPath, "gcp-personal")
+	if err != nil || !found || personalInstKind != "gcp" {
+		t.Fatalf("expected gcp-personal instance of kind gcp, got found=%v kind=%q err=%v", found, personalInstKind, err)
 	}
 
-	// Default context registers the gcp instance directly (matches sw-kind-gcp's default grant context).
+	// Non-default `work` context with an explicit providers allowlist registers `gcp-work`
+	// in both `instances[]` and `contexts.work.providers` with no skip warning.
+	workCfgPath := filepath.Join(home, ".config", "somewhere", "work-config.toml")
+	if err := os.WriteFile(workCfgPath, []byte("[contexts.work]\nproviders = [\"docker\"]\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	workRes, err := runProviderSetupGCP(context.Background(), providerSetupGCPRequest{
+		contextName: "work",
+		project:     "my-work-proj",
+		zone:        "europe-west1-b",
+		account:     "ratmreilly@gmail.com",
+		headless:    true,
+		configPath:  workCfgPath,
+	}, env, strings.NewReader(""), &bytes.Buffer{}, &bytes.Buffer{})
+	if err != nil {
+		t.Fatalf("work context setup error: %v", err)
+	}
+	if workRes.Instance != "gcp-work" || len(workRes.Warnings) != 0 {
+		t.Fatalf("expected gcp-work with zero warnings, got instance=%q warnings=%+v", workRes.Instance, workRes.Warnings)
+	}
+	workKind, workFound, err := config.InstanceKind(workCfgPath, "gcp-work")
+	if err != nil || !workFound || workKind != "gcp" {
+		t.Fatalf("expected gcp-work in instances[], got found=%v kind=%q err=%v", workFound, workKind, err)
+	}
+	workLoaded, err := config.Load(config.Options{ExplicitPath: workCfgPath, HomeDir: home})
+	if err != nil {
+		t.Fatalf("load work config.toml: %v", err)
+	}
+	if !slices.Contains(workLoaded.Contexts["work"].Providers, "gcp-work") {
+		t.Fatalf("expected gcp-work in contexts.work.providers, got %v", workLoaded.Contexts["work"].Providers)
+	}
+
+	// Default context registers the gcp instance directly.
 	defRes, err := runProviderSetupGCP(context.Background(), providerSetupGCPRequest{
 		contextName: "default",
 		project:     "my-personal-proj",
@@ -369,5 +403,42 @@ func TestDoctorGCPContextChecks(t *testing.T) {
 	}
 	if checks[1].Name != "gcp-context-work" || checks[1].Level != "fail" {
 		t.Fatalf("unexpected work check: %+v", checks[1])
+	}
+}
+
+func TestProviderSetupCatalogIncludesNewProvidersAndNovitaNote(t *testing.T) {
+	byKind := make(map[string]providerSetupSpec, len(providerSetupCatalog))
+	for _, spec := range providerSetupCatalog {
+		byKind[spec.Kind] = spec
+	}
+	for kind, want := range map[string]struct {
+		tier    providerSetupTier
+		cli     string
+		docsURL string
+		needle  string
+	}{
+		"freestyle":      {providerSetupTierKey, "", "https://docs.freestyle.sh", "FREESTYLE_API_KEY"},
+		"fly-sprites":    {providerSetupTierKey, "", "https://sprites.dev/docs", "SPRITES_TOKEN"},
+		"blaxel":         {providerSetupTierKey, "", "https://docs.blaxel.ai", "BL_API_KEY"},
+		"unikraft-cloud": {providerSetupTierKey, "", "https://unikraft.cloud/docs", "UKC_TOKEN"},
+		"lima":           {providerSetupTierBootstrap, "limactl", "https://lima-vm.io/docs/", "limactl"},
+	} {
+		spec, ok := byKind[kind]
+		if !ok {
+			t.Fatalf("providerSetupCatalog missing %q", kind)
+		}
+		if spec.Tier != want.tier || spec.CLI != want.cli || spec.DocsURL != want.docsURL {
+			t.Errorf("%s catalog entry = %+v, want tier=%q cli=%q docs=%q", kind, spec, want.tier, want.cli, want.docsURL)
+		}
+		if !strings.Contains(spec.NextAction, want.needle) && !strings.Contains(spec.Summary, want.needle) {
+			t.Errorf("%s catalog entry missing %q in summary/next_action: %+v", kind, want.needle, spec)
+		}
+	}
+	e2b, ok := byKind["e2b"]
+	if !ok {
+		t.Fatal("providerSetupCatalog missing e2b")
+	}
+	if !strings.Contains(e2b.Summary, "Novita") || !strings.Contains(e2b.Summary, "SW_E2B_API_BASE") {
+		t.Errorf("e2b summary should mention Novita Sandbox and SW_E2B_API_BASE, got %q", e2b.Summary)
 	}
 }

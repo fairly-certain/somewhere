@@ -174,6 +174,60 @@ export interface CallOptions {
   signal?: AbortSignal;
 }
 
+/**
+ * Default bounded server-side output hydration limit (4 MiB) sent on operation GETs.
+ * Collapses spilled-output reads into a single round-trip when the output fits within 4 MiB.
+ */
+export const DEFAULT_HYDRATE_MAX_BYTES = 4 * 1024 * 1024;
+
+export interface GetOperationOptions extends CallOptions {
+  /** Leave `result` as recorded in the journal (omits `hydrate_max_bytes` and skips fallback hydration). */
+  rawResults?: boolean;
+  /** Override the server-side `hydrate_max_bytes` bound (defaults to `DEFAULT_HYDRATE_MAX_BYTES`). */
+  hydrateMaxBytes?: number;
+}
+
+const RESULT_OUTPUT_KEY = "_output";
+const RESULT_ENVELOPE_KEYS = new Set([
+  "state",
+  "summary",
+  "artifacts",
+  "error",
+  "last_entry",
+  "sealed",
+  "output_artifact",
+  "diagnostic_artifact",
+  RESULT_OUTPUT_KEY,
+]);
+
+function unescapeJsonPointerToken(token: string): string {
+  return token.replaceAll("~1", "/").replaceAll("~0", "~");
+}
+
+function mergeSpilledOutput(
+  envelope: Record<string, unknown>,
+  output: Record<string, unknown>,
+): Record<string, unknown> {
+  const merged: Record<string, unknown> = { ...envelope };
+  delete merged.output_artifact;
+  const existingRelocated = asRecord(merged[RESULT_OUTPUT_KEY]);
+  let relocated: Record<string, unknown> | undefined = existingRelocated
+    ? { ...existingRelocated }
+    : undefined;
+  for (const [key, value] of Object.entries(output)) {
+    if (!RESULT_ENVELOPE_KEYS.has(key)) {
+      merged[key] = value;
+      continue;
+    }
+    if (!relocated) relocated = {};
+    relocated[key] = value;
+  }
+  if (relocated && Object.keys(relocated).length > 0) {
+    merged[RESULT_OUTPUT_KEY] = relocated;
+  }
+  return merged;
+}
+
 const CROCKFORD_B32 = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 
 /**
@@ -356,6 +410,7 @@ export class SomewhereClient {
       if (pageIdx === 0 && typeof page.cursor === "string" && page.cursor) {
         pageCursor = page.cursor;
       } else if (
+        name !== "evidence" &&
         pageCursor &&
         typeof page.cursor === "string" &&
         page.cursor &&
@@ -603,11 +658,169 @@ export class SomewhereClient {
     return digest;
   }
 
+  private operationPath(id: string, opts?: GetOperationOptions): string {
+    const base = `/v1/operations/${encodeURIComponent(id)}`;
+    if (opts?.rawResults) {
+      return base;
+    }
+    const maxBytes = opts?.hydrateMaxBytes ?? DEFAULT_HYDRATE_MAX_BYTES;
+    if (Number.isFinite(maxBytes) && maxBytes >= 0) {
+      return `${base}?hydrate_max_bytes=${Math.floor(maxBytes)}`;
+    }
+    return base;
+  }
+
+  private async readEvidenceObject(
+    ref: string,
+    opts?: CallOptions,
+  ): Promise<Record<string, unknown> | undefined> {
+    const page = await this.viewPage<{
+      selector?: string;
+      value?: unknown;
+      offset?: number;
+      text?: string;
+    }>("evidence", { ref, selector: "/" }, opts);
+
+    const out: Record<string, unknown> = {};
+    let hasMember = false;
+    let rootValue: Record<string, unknown> | undefined;
+    const chunks: Array<{ offset: number; text: string }> = [];
+
+    for (const row of page.rows) {
+      if (typeof row.text === "string") {
+        chunks.push({ offset: row.offset ?? 0, text: row.text });
+        continue;
+      }
+      const sel = typeof row.selector === "string" ? row.selector : "";
+      if ((sel === "" || sel === "/") && row.value !== undefined) {
+        const rec = asRecord(row.value);
+        if (rec) rootValue = rec;
+        continue;
+      }
+      if (sel.startsWith("/")) {
+        const token = sel.slice(1);
+        if (token.length > 0 && !token.includes("/") && row.value !== undefined) {
+          out[unescapeJsonPointerToken(token)] = row.value;
+          hasMember = true;
+        }
+      }
+    }
+
+    if (hasMember) return out;
+    if (rootValue) return rootValue;
+    if (chunks.length > 0) {
+      chunks.sort((a, b) => a.offset - b.offset);
+      try {
+        return asRecord(JSON.parse(chunks.map((c) => c.text).join("")));
+      } catch {
+        return undefined;
+      }
+    }
+    return undefined;
+  }
+
+  private async hydrateOperationOutput(
+    op: SomewhereOperation,
+    opts?: GetOperationOptions,
+  ): Promise<SomewhereOperation> {
+    if (opts?.rawResults || !isTerminalState(op.state) || !op.result) {
+      return op;
+    }
+    const ref =
+      typeof op.result.output_artifact === "string" && op.result.output_artifact.trim().length > 0
+        ? op.result.output_artifact
+        : undefined;
+    if (!ref) {
+      return op;
+    }
+    try {
+      const output = await this.readEvidenceObject(ref, opts);
+      if (!output || Object.keys(output).length === 0) {
+        return op;
+      }
+      return {
+        ...op,
+        result: mergeSpilledOutput(op.result, output),
+      };
+    } catch {
+      return op;
+    }
+  }
+
+  /**
+   * Reads one Operation record (`GET /v1/operations/{id}`).
+   *
+   * Unless `opts.rawResults` is set, passes `?hydrate_max_bytes=4194304` so `swd` hydrates
+   * spilled outputs inline in 1 round-trip, and seamlessly falls back to `evidence` reads
+   * when `output_artifact` remains present (`> 4 MiB`, F33 `derived_from`, or older daemons).
+   */
+  async getOperation(id: string, opts?: GetOperationOptions): Promise<SomewhereOperation> {
+    const op = await this.jsonRequest<SomewhereOperation>(
+      "GET",
+      this.operationPath(id, opts),
+      undefined,
+      opts,
+    );
+    return await this.hydrateOperationOutput(op, opts);
+  }
+
+  /** Polls an Operation until it reaches a terminal state, returning the hydrated record. */
+  async waitOperation(
+    opOrId: string | SomewhereOperation,
+    opts?: GetOperationOptions & {
+      pollMs?: number;
+      maxPollMs?: number;
+      onProgress?: (op: SomewhereOperation) => void;
+      capability?: string;
+    },
+  ): Promise<SomewhereOperation> {
+    let op: SomewhereOperation;
+    if (typeof opOrId === "string") {
+      op = await this.getOperation(opOrId, opts);
+      opts?.onProgress?.(op);
+    } else {
+      op = opOrId;
+    }
+
+    const capability = opts?.capability ?? op.capability;
+    const initialPollMs = Math.max(1, opts?.pollMs ?? 50);
+    const maxPollMs = Math.max(initialPollMs, opts?.maxPollMs ?? 500);
+    let currentPollMs = initialPollMs;
+    const deadline = Date.now() + this.timeoutMs;
+    while (!isTerminalState(op.state)) {
+      if (opts?.signal?.aborted) {
+        throw new SomewhereClientError(
+          "SW_REQUEST_ABORTED",
+          `waiting for operation ${op.id} (${capability}) was cancelled`,
+        );
+      }
+      const remainingMs = deadline - Date.now();
+      if (remainingMs <= 0) {
+        throw new SomewhereClientError(
+          "SW_OPERATION_TIMEOUT",
+          `operation ${op.id} (${capability}) did not settle within ${this.timeoutMs}ms (state=${op.state})`,
+        );
+      }
+      await sleepAbortable(Math.min(currentPollMs, remainingMs), opts?.signal);
+      if (opts?.signal?.aborted) {
+        throw new SomewhereClientError(
+          "SW_REQUEST_ABORTED",
+          `waiting for operation ${op.id} (${capability}) was cancelled`,
+        );
+      }
+      currentPollMs = Math.min(maxPollMs, currentPollMs * 2);
+      op = await this.getOperation(op.id, opts);
+      opts?.onProgress?.(op);
+    }
+
+    return await this.hydrateOperationOutput(op, opts);
+  }
+
   /** Submits a root Intent to `swd` and waits until its Operation settles. */
   async submitIntent(
     capability: string,
     args: Record<string, JsonValue>,
-    opts?: CallOptions & {
+    opts?: GetOperationOptions & {
       key?: string;
       pollMs?: number;
       maxPollMs?: number;
@@ -636,40 +849,7 @@ export class SomewhereClient {
 
     let op = await this.jsonRequest<SomewhereOperation>("POST", "/v1/intents", intent, opts);
     opts?.onProgress?.(op);
-    const initialPollMs = Math.max(1, opts?.pollMs ?? 50);
-    const maxPollMs = Math.max(initialPollMs, opts?.maxPollMs ?? 500);
-    let currentPollMs = initialPollMs;
-    const deadline = Date.now() + this.timeoutMs;
-    while (!isTerminalState(op.state)) {
-      if (opts?.signal?.aborted) {
-        throw new SomewhereClientError(
-          "SW_REQUEST_ABORTED",
-          `waiting for operation ${op.id} (${capability}) was cancelled`,
-        );
-      }
-      const remainingMs = deadline - Date.now();
-      if (remainingMs <= 0) {
-        throw new SomewhereClientError(
-          "SW_OPERATION_TIMEOUT",
-          `operation ${op.id} (${capability}) did not settle within ${this.timeoutMs}ms (state=${op.state})`,
-        );
-      }
-      await sleepAbortable(Math.min(currentPollMs, remainingMs), opts?.signal);
-      if (opts?.signal?.aborted) {
-        throw new SomewhereClientError(
-          "SW_REQUEST_ABORTED",
-          `waiting for operation ${op.id} (${capability}) was cancelled`,
-        );
-      }
-      currentPollMs = Math.min(maxPollMs, currentPollMs * 2);
-      op = await this.jsonRequest<SomewhereOperation>(
-        "GET",
-        `/v1/operations/${encodeURIComponent(op.id)}`,
-        undefined,
-        opts,
-      );
-      opts?.onProgress?.(op);
-    }
+    op = await this.waitOperation(op, { ...opts, capability });
 
     if (op.state !== "succeeded") {
       const errObj =

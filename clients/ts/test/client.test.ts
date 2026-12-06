@@ -1462,6 +1462,127 @@ describe("@somewhere/client perceived latency, coyote time, and graceful degrada
     expect(ensured.state).toBe("running");
     expect(submitted).toEqual(["machine.create.v1"]);
   });
+
+  test("getOperation and waitOperation send hydrate_max_bytes=4194304, skip evidence when hydrated inline, honor rawResults, and fall back for >4MiB output_artifact", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "forge-client-hydrate-"));
+    const opUrls: string[] = [];
+    let evidenceReads = 0;
+    let oversize = false;
+    let waitPolls = 0;
+
+    const srv = await startTestUnixServer(dir, (req, res) => {
+      const fullUrl = req.url ?? "";
+      const [path, rawQuery = ""] = fullUrl.split("?", 2);
+      const params = new URLSearchParams(rawQuery);
+      res.writeHead(200, { "content-type": "application/json" });
+
+      if (path === "/v1/operations/op_hyd_1") {
+        opUrls.push(fullUrl);
+        const hydLimit = params.get("hydrate_max_bytes");
+        if (hydLimit && !oversize) {
+          res.end(
+            JSON.stringify({
+              id: "op_hyd_1",
+              state: "succeeded",
+              capability: "machine.exec.v1",
+              result: {
+                summary: "ok",
+                status: 0,
+                stdout: "inline-server-output",
+                stderr: "",
+              },
+            }),
+          );
+          return;
+        }
+        res.end(
+          JSON.stringify({
+            id: "op_hyd_1",
+            state: "succeeded",
+            capability: "machine.exec.v1",
+            result: {
+              summary: "ok",
+              output_artifact: "ev_big_1",
+              artifacts: [{ reference: "ev_big_1" }],
+            },
+          }),
+        );
+        return;
+      }
+
+      if (path === "/v1/operations/op_wait_hyd") {
+        opUrls.push(fullUrl);
+        waitPolls += 1;
+        res.end(
+          JSON.stringify({
+            id: "op_wait_hyd",
+            state: waitPolls < 2 ? "running" : "succeeded",
+            capability: "machine.exec.v1",
+            result:
+              waitPolls < 2
+                ? undefined
+                : { summary: "ok", status: 0, stdout: "waited-inline", stderr: "" },
+          }),
+        );
+        return;
+      }
+
+      if (path === "/v1/views/evidence") {
+        evidenceReads += 1;
+        res.end(
+          JSON.stringify({
+            cursor: `dmn_hyd:1:${10 + evidenceReads}`,
+            rows: [
+              { selector: "/status", value: 0 },
+              { selector: "/stdout", value: "fallback-evidence-output" },
+              { selector: "/stderr", value: "" },
+            ],
+          }),
+        );
+        return;
+      }
+
+      res.end("{}");
+    });
+
+    try {
+      const client = new SomewhereClient({ socketPath: srv.socketPath });
+
+      // (a) Default getOperation passes hydrate_max_bytes=4194304 and makes 0 evidence reads when hydrated inline.
+      const inlineOp = await client.getOperation("op_hyd_1");
+      expect(inlineOp.result?.stdout).toBe("inline-server-output");
+      expect(inlineOp.result?.output_artifact).toBeUndefined();
+      expect(opUrls[0]).toBe("/v1/operations/op_hyd_1?hydrate_max_bytes=4194304");
+      expect(evidenceReads).toBe(0);
+
+      // (b) rawResults omits hydrate_max_bytes and leaves output_artifact untouched without evidence reads.
+      const rawOp = await client.getOperation("op_hyd_1", { rawResults: true });
+      expect(rawOp.result?.output_artifact).toBe("ev_big_1");
+      expect(opUrls[1]).toBe("/v1/operations/op_hyd_1");
+      expect(evidenceReads).toBe(0);
+
+      // (c) Unhydrated output_artifact (>4MiB) falls back to evidence seamlessly.
+      oversize = true;
+      const fallbackOp = await client.getOperation("op_hyd_1");
+      expect(fallbackOp.result?.stdout).toBe("fallback-evidence-output");
+      expect(fallbackOp.result?.output_artifact).toBeUndefined();
+      expect(opUrls[2]).toBe("/v1/operations/op_hyd_1?hydrate_max_bytes=4194304");
+      expect(evidenceReads).toBe(1);
+
+      // (d) waitOperation passes hydrate_max_bytes=4194304 on every poll and returns inline output in 0 evidence reads.
+      const waited = await client.waitOperation("op_wait_hyd", { pollMs: 5, maxPollMs: 10 });
+      expect(waited.state).toBe("succeeded");
+      expect(waited.result?.stdout).toBe("waited-inline");
+      expect(opUrls.slice(3)).toEqual([
+        "/v1/operations/op_wait_hyd?hydrate_max_bytes=4194304",
+        "/v1/operations/op_wait_hyd?hydrate_max_bytes=4194304",
+      ]);
+      expect(evidenceReads).toBe(1);
+    } finally {
+      await srv.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
 
 // Keep Chunk referenced only if needed; ensure zero unused import warnings.

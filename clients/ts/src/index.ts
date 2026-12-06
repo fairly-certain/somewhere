@@ -67,6 +67,7 @@ export {
 } from "./digest.ts";
 
 export {
+  DEFAULT_HYDRATE_MAX_BYTES,
   SomewhereClient,
   parseOperationIdTimestampMs,
   type AlignedViewSpec,
@@ -76,6 +77,7 @@ export {
   type DecisionAskRow,
   type EvidenceDocument,
   type ExecResult,
+  type GetOperationOptions,
   type SomewhereClientOptions,
   type SomewhereOperation,
   type JournalSpendEntry,

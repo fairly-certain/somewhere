@@ -350,15 +350,23 @@ func TestMachineSyncAgentToolsTargetsAndDryRun(t *testing.T) {
 
 func TestDefaultMachineUsernameDoesNotGuessForOutOfTreeKinds(t *testing.T) {
 	for kind, want := range map[string]string{
-		"":              "dev",
-		"docker":        "root",
-		"boat":          "user",
-		"acme-cloud":    unknownMachineUsername,
-		"sw-kind-third": unknownMachineUsername,
+		"":               "dev",
+		"docker":         "root",
+		"boat":           "user",
+		"freestyle":      "root",
+		"fly-sprites":    "sprite",
+		"blaxel":         "root",
+		"unikraft-cloud": "root",
+		"lima":           "dev",
+		"acme-cloud":     unknownMachineUsername,
+		"sw-kind-third":  unknownMachineUsername,
 	} {
 		if got := defaultMachineUsername(kind); got != want {
 			t.Errorf("defaultMachineUsername(%q) = %q, want %q", kind, got, want)
 		}
+	}
+	if !isLocalComputeProvider("lima") {
+		t.Error("lima must be recognized as a local compute provider")
 	}
 	if isLocalComputeProvider("acme-cloud") {
 		t.Error("an out-of-tree kind is not taken for a local one, so sw builds no SSH target on it")

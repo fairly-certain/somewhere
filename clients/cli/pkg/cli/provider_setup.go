@@ -114,6 +114,14 @@ var providerSetupCatalog = []providerSetupSpec{
 		NextAction: "fly tokens create deploy -a <app> && sw secrets bind FLY_API_TOKEN ...",
 	},
 	{
+		Kind:       "lima",
+		Tier:       providerSetupTierBootstrap,
+		CLI:        "limactl",
+		DocsURL:    "https://lima-vm.io/docs/",
+		Summary:    "Local Lima VM bridge setup backed by limactl on host",
+		NextAction: "Install limactl (https://lima-vm.io/docs/) and start the local Lima bridge before adding a lima instance",
+	},
+	{
 		Kind:       "daytona",
 		Tier:       providerSetupTierKey,
 		DocsURL:    "https://www.daytona.io/docs/",
@@ -124,8 +132,36 @@ var providerSetupCatalog = []providerSetupSpec{
 		Kind:       "e2b",
 		Tier:       providerSetupTierKey,
 		DocsURL:    "https://e2b.dev/docs",
-		Summary:    "Zero-CLI X-API-Key bound through sw secrets",
+		Summary:    "Zero-CLI X-API-Key bound through sw secrets (also supports Novita Sandbox via api_base / SW_E2B_API_BASE)",
 		NextAction: "sw secrets bind E2B_API_KEY --provider <op|bw|keychain|env_file> ...",
+	},
+	{
+		Kind:       "freestyle",
+		Tier:       providerSetupTierKey,
+		DocsURL:    "https://docs.freestyle.sh",
+		Summary:    "Zero-CLI Bearer API key bound through sw secrets",
+		NextAction: "sw secrets bind FREESTYLE_API_KEY --provider <op|bw|keychain|env_file> ...",
+	},
+	{
+		Kind:       "fly-sprites",
+		Tier:       providerSetupTierKey,
+		DocsURL:    "https://sprites.dev/docs",
+		Summary:    "Zero-CLI Bearer token bound through sw secrets",
+		NextAction: "sw secrets bind SPRITES_TOKEN --provider <op|bw|keychain|env_file> ...",
+	},
+	{
+		Kind:       "blaxel",
+		Tier:       providerSetupTierKey,
+		DocsURL:    "https://docs.blaxel.ai",
+		Summary:    "Zero-CLI Bearer API key bound through sw secrets",
+		NextAction: "sw secrets bind BL_API_KEY --provider <op|bw|keychain|env_file> ...",
+	},
+	{
+		Kind:       "unikraft-cloud",
+		Tier:       providerSetupTierKey,
+		DocsURL:    "https://unikraft.cloud/docs",
+		Summary:    "Zero-CLI Bearer token bound through sw secrets",
+		NextAction: "sw secrets bind UKC_TOKEN --provider <op|bw|keychain|env_file> ...",
 	},
 	{
 		Kind:       "vercel",
@@ -727,30 +763,15 @@ func runProviderSetupGCP(
 	}
 
 	storedDir := contractHomePrefix(home, rawConfigDir)
-	// sw-kind-gcp currently runs as one shared provider bundle granted in the default context;
-	// for non-default contexts, pin contexts.<ctx>.integrations.{gcp_account,gcp_config_dir}
-	// without registering a compute instance into the shared default-context bundle so work
-	// workloads can never silently allocate using default's credentials.
-	registerProject := project
-	registerInstance := instanceID
-	if ctxName != "default" && project != "" {
-		registerProject = ""
-		registerInstance = ""
-		res.Instance = ""
-		res.Warnings = append(
-			res.Warnings,
-			fmt.Sprintf("pinned contexts.%s.integrations.{gcp_account,gcp_config_dir}, but skipped registering a gcp compute instance because sw-kind-gcp currently shares one daemon bundle grant in the default context", ctxName),
-		)
-	}
-	if registerProject != "" {
-		if existingKind, found, kindErr := config.InstanceKind(req.configPath, registerInstance); kindErr == nil && found && existingKind != "" && existingKind != "gcp" {
+	if project != "" {
+		if existingKind, found, kindErr := config.InstanceKind(req.configPath, instanceID); kindErr == nil && found && existingKind != "" && existingKind != "gcp" {
 			return res, clierror.New(
 				"SW_PROVIDER_INSTANCE_CONFLICT",
-				fmt.Sprintf("%s already defines instance %q with kind %q (cannot overwrite with \"gcp\")", req.configPath, registerInstance, existingKind),
+				fmt.Sprintf("%s already defines instance %q with kind %q (cannot overwrite with \"gcp\")", req.configPath, instanceID, existingKind),
 			).WithHint("Pass `--instance <id>` to register GCP under a distinct instance ID.")
 		}
 	}
-	if err := config.UpsertGCPProviderSetup(req.configPath, ctxName, res.Account, storedDir, registerInstance, registerProject, zone); err != nil {
+	if err := config.UpsertGCPProviderSetup(req.configPath, ctxName, res.Account, storedDir, instanceID, project, zone); err != nil {
 		return res, err
 	}
 	res.ConfigUpdated = true
