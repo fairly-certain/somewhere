@@ -9,11 +9,77 @@ import { join } from "node:path";
 import type { HttpResponse, Net } from "./broker.ts";
 import { ProviderFailure, Reason, Refusal } from "./errors.ts";
 import { SW_META_ATTEMPT, readForgeMeta } from "./ownership.ts";
-import type { Clock, ComputeInstance, Resource } from "./types.ts";
+import type { Action, Clock, ComputeInstance, Resource, RunDir, RunRequest } from "./types.ts";
 
 /** Quotes one argument safely for POSIX `/bin/sh` using single quotes. */
 export function shellQuote(s: string): string {
   return `'${s.replace(/'/g, "'\\''")}'`;
+}
+
+/** Longest `under_home` path swd sends (`GuestPath` in `core/compute/src/run.rs`). */
+const MAX_UNDER_HOME_LEN = 256;
+
+/**
+ * True when `underHome` is a clean relative path under the guest user's home, by the rule of
+ * swd's `GuestPath` (`core/compute/src/run.rs`): at most 256 bytes, no leading or trailing `/`,
+ * and each part non-empty, not `.` or `..`, and made only of letters, digits, `-`, `_` and `.`.
+ * Such a path cannot escape the home directory and needs no shell quoting to stay one word.
+ */
+export function isAllowedUnderHome(underHome: string): boolean {
+  if (typeof underHome !== "string" || underHome.length === 0 || underHome.length > MAX_UNDER_HOME_LEN) return false;
+  return underHome
+    .split("/")
+    .every((part) => part.length > 0 && part !== "." && part !== ".." && /^[A-Za-z0-9._-]+$/.test(part));
+}
+
+/**
+ * Resolves a run's working directory to an absolute guest path under `home` (`home` itself for
+ * `"home"`), refusing with `SW_PROVIDER_ACTION_UNSUPPORTED` an `under_home` that
+ * {@link isAllowedUnderHome} rejects. Call it before sending anything upstream.
+ */
+export function resolveGuestWorkdir(
+  dir: RunDir,
+  home: string,
+  context: { action?: Action; resource?: string } = {},
+): string {
+  const base = home.length > 1 ? home.replace(/\/+$/, "") : home;
+  if (dir === "home") return base;
+  if (!isAllowedUnderHome(dir.under_home)) {
+    const refusal = new Refusal(
+      Reason.SW_PROVIDER_ACTION_UNSUPPORTED,
+      `invalid working directory under_home: ${JSON.stringify(dir.under_home)} is not a relative path under the guest home`,
+    ).withAction(context.action ?? "exec");
+    throw context.resource ? refusal.withResource(context.resource) : refusal;
+  }
+  return base === "/" ? `/${dir.under_home}` : `${base}/${dir.under_home}`;
+}
+
+export interface GuestRunCommandOptions {
+  /** Shell expression for the guest home, expanded inside double quotes (default `${HOME:-.}`). */
+  home?: string;
+  /** False to skip the `cd` for a run in the home directory, when the exec already starts there. */
+  cdHome?: boolean;
+  /** Action a refused `under_home` is reported against (default `exec`). */
+  action?: Action;
+}
+
+/**
+ * Builds the guest shell line for a run: `cd` into its working directory, then the quoted argv
+ * behind `env K='v' ...`. Refuses an `under_home` that {@link isAllowedUnderHome} rejects before
+ * anything is sent, so the path needs no quoting of its own inside the double-quoted `cd`.
+ */
+export function buildGuestRunCommand(
+  request: Pick<RunRequest, "machine" | "argv" | "dir" | "env">,
+  options: GuestRunCommandOptions = {},
+): string {
+  const workdir = resolveGuestWorkdir(request.dir, options.home ?? "${HOME:-.}", {
+    action: options.action ?? "exec",
+    resource: request.machine,
+  });
+  const env = Object.entries(request.env ?? {});
+  const envPrefix = env.length > 0 ? `env ${env.map(([k, v]) => `${k}=${shellQuote(v)}`).join(" ")} ` : "";
+  const command = `${envPrefix}${request.argv.map(shellQuote).join(" ")}`;
+  return request.dir === "home" && options.cdHome === false ? command : `cd "${workdir}" && ${command}`;
 }
 
 /** Sleeps for `ms` milliseconds unless `signal` aborts first. */

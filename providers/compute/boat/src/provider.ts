@@ -12,6 +12,7 @@ import {
   admitVerb,
   AsyncSemaphore,
   buildForgeMetadata,
+  buildGuestRunCommand,
   buildStagedStdinRunCommand,
   DEFAULT_DETACHED_POLL_INTERVAL_MS,
   DEFAULT_EXEC_SEMAPHORE_WAIT_MS,
@@ -1267,12 +1268,7 @@ class BoatInstance implements ComputeInstance {
     const state = mapBoatState(found.state);
     if (state.kind !== "running") return Ran.notRunning(state);
 
-    const envPrefix =
-      request.env && Object.keys(request.env).length > 0
-        ? `env ${Object.entries(request.env).map(([k, v]) => `${k}=${shellQuote(v)}`).join(" ")} `
-        : "";
-    const baseCommand = `${envPrefix}${request.argv.map(shellQuote).join(" ")}`;
-    let command = request.dir === "home" ? baseCommand : `cd "$HOME/"${shellQuote(request.dir.under_home)} && ${baseCommand}`;
+    let command = buildGuestRunCommand(request, { home: "$HOME", cdHome: false });
 
     const exec = this.guestExec(found.id, cx.key, request.machine);
     const detached = request.timeoutMs > this.longExecThresholdMs;

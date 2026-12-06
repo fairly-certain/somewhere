@@ -12,6 +12,7 @@ import {
   admitRestoreInto,
   admitVerb,
   buildForgeMetadata,
+  buildGuestRunCommand,
   DEFAULT_EXEC_SEMAPHORE_WAIT_MS,
   DEFAULT_GUEST_EXEC_PROBE_TIMEOUT_SECONDS,
   DEFAULT_GUEST_EXEC_READY_POLL_MS,
@@ -40,7 +41,6 @@ import {
   Refusal,
   requireExitStatus,
   scopeCapture,
-  shellQuote,
   State,
   unscopeCaptureOrRefuse,
   verbStartsFrom,
@@ -731,15 +731,7 @@ class ModalInstance implements ComputeInstance {
     if ("kind" in resolved) return resolved;
     let { id: sandboxId, fromCache } = resolved;
 
-    const envPrefix =
-      request.env && Object.keys(request.env).length > 0
-        ? `env ${Object.entries(request.env).map(([k, v]) => `${k}=${shellQuote(v)}`).join(" ")} `
-        : "";
-    const joined = `${envPrefix}${request.argv.map(shellQuote).join(" ")}`;
-    const cmd =
-      request.dir === "home"
-        ? `cd "\${HOME:-.}" && ${joined}`
-        : `cd "\${HOME:-.}/"${shellQuote(request.dir.under_home)} && ${joined}`;
+    const cmd = buildGuestRunCommand(request);
 
     const doExec = async (id: string): Promise<HttpResponse> =>
       this.postExec(

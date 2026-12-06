@@ -131,10 +131,13 @@ export {
 } from "./ownership.ts";
 
 export {
+  buildGuestRunCommand,
   fetchOperationState,
   formatBenchmarkNote,
+  isAllowedUnderHome,
   pollOperation,
   readBenchmarkNote,
+  resolveGuestWorkdir,
   scopeCapture,
   shellQuote,
   sleepAbortable,
@@ -144,6 +147,7 @@ export {
   type FetchOperationHttpOptions,
   type FetchOperationInventoryOptions,
   type FetchOperationStateOptions,
+  type GuestRunCommandOptions,
   type OperationStateResult,
   type PollOperationOptions,
   type PollStepResult,

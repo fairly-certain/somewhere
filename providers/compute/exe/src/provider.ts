@@ -6,7 +6,6 @@
  * injected by the broker).
  */
 import { createHash } from "node:crypto";
-import { posix } from "node:path";
 import {
   admitRestoreInto,
   admitVerb,
@@ -29,6 +28,7 @@ import {
   DEFAULT_MAX_CONCURRENT_EXEC_GLOBAL,
   DEFAULT_MAX_CONCURRENT_EXEC_PER_SANDBOX,
   ExecConcurrencyGuard,
+  isAllowedUnderHome,
   isFatalExecProbeError,
   sha256Hex,
   verifyStagedFile,
@@ -48,6 +48,7 @@ import {
   Reason,
   Refusal,
   requireExitStatus,
+  resolveGuestWorkdir,
   scopeCapture,
   shellQuote,
   State,
@@ -163,15 +164,10 @@ function slugify(raw: string, maxLen = 20): string {
   return (s || "exe").slice(0, maxLen).replace(/-+$/, "") || "exe";
 }
 
-/** Formats a DNS-safe exe.dev VM name (lowercase alphanumeric + hyphen). */
-/** Validates a relative `under_home` working directory so it cannot escape `$HOME`. */
-export function isAllowedUnderHome(underHome: string): boolean {
-  if (typeof underHome !== "string" || underHome.length === 0 || underHome.includes("\0")) return false;
-  if (underHome.startsWith("/") || underHome.startsWith("~")) return false;
-  const cwd = `/root/${underHome}`;
-  return posix.normalize(cwd) === cwd && (cwd === "/root" || cwd.startsWith("/root/"));
-}
+/** Validates a relative `under_home` working directory (the SDK's shared `GuestPath` rule). */
+export { isAllowedUnderHome };
 
+/** Formats a DNS-safe exe.dev VM name (lowercase alphanumeric + hyphen). */
 export function normalizeExeVmName(raw: string): string {
   const cleaned = raw.toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^-+|-+$/g, "");
   const prefixed = /^[a-z]/.test(cleaned) ? cleaned : `fg-${cleaned}`;
@@ -1065,22 +1061,7 @@ class ExeInstance implements ComputeInstance {
     const envPrefix = Object.entries(envMap).map(([k, v]) => `${k}=${shellQuote(v)}`).join(" ");
     const cmdParts = request.argv.map(shellQuote).join(" ");
     const baseCmd = envPrefix ? `env ${envPrefix} ${cmdParts}` : cmdParts;
-    if (typeof request.dir === "object" && "under_home" in request.dir) {
-      if (!isAllowedUnderHome(request.dir.under_home)) {
-        throw new Refusal(
-          Reason.SW_PROVIDER_ACTION_UNSUPPORTED,
-          `invalid working directory under_home: ${request.dir.under_home}`,
-        )
-          .withAction("exec")
-          .withResource(request.machine);
-      }
-    }
-    const cdPrefix =
-      request.dir === "home"
-        ? 'cd "${HOME:-.}" && '
-        : typeof request.dir === "object" && "under_home" in request.dir
-          ? `cd "\${HOME:-.}" && cd ${shellQuote(request.dir.under_home)} && `
-          : "";
+    const cdPrefix = `cd "${resolveGuestWorkdir(request.dir, "${HOME:-.}", { action: "exec", resource: request.machine })}" && `;
     const timeoutSecs = Math.max(1, Math.ceil(request.timeoutMs / 1000));
     const innerCore = `{ ${cdPrefix}${baseCmd}; }`;
     const runTarget =

@@ -17,6 +17,7 @@ import {
   Reason,
   Refusal,
   requireExitStatus,
+  resolveGuestWorkdir,
   shellQuote,
   State,
   type Attempted,
@@ -165,10 +166,7 @@ export class BrowserUnkernelInstance implements ComputeInstance {
       return Ran.notRunning(state);
     }
 
-    const cwd =
-      request.dir === "home"
-        ? "/workspace"
-        : `/workspace/${request.dir.under_home}`;
+    const cwd = resolveGuestWorkdir(request.dir, "/workspace", { action: "exec", resource: request.machine });
 
     const envEntries: Array<[string, string]> = [
       ["HOME", "/workspace"],

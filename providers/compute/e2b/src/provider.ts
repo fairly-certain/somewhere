@@ -9,6 +9,7 @@ import {
   admitRestoreInto,
   admitVerb,
   buildForgeMetadata,
+  buildGuestRunCommand,
   buildStagedStdinRunCommand,
   constraintsRefuse,
   DEFAULT_EXEC_SEMAPHORE_WAIT_MS,
@@ -43,7 +44,6 @@ import {
   Refusal,
   requireExitStatus,
   scopeCapture,
-  shellQuote,
   sleepAbortable,
   stageStdinVerified,
   State,
@@ -999,15 +999,7 @@ class E2bInstance implements ComputeInstance {
     let { sandboxID, fromCache } = resolved;
     let token = await this.getEnvdToken(sandboxID, cx.signal);
 
-    const envPrefix =
-      request.env && Object.keys(request.env).length > 0
-        ? `env ${Object.entries(request.env).map(([k, v]) => `${k}=${shellQuote(v)}`).join(" ")} `
-        : "";
-    const joined = `${envPrefix}${request.argv.map(shellQuote).join(" ")}`;
-    let cmd =
-      request.dir === "home"
-        ? `cd "\${HOME:-.}" && ${joined}`
-        : `cd "\${HOME:-.}/"${shellQuote(request.dir.under_home)} && ${joined}`;
+    let cmd = buildGuestRunCommand(request);
 
     if (request.stdin && request.stdin.byteLength > 0) {
       if (request.stdin.byteLength <= INLINE_STDIN_MAX_BYTES) {

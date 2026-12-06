@@ -19,6 +19,7 @@ import {
   admitRestoreInto,
   admitVerb,
   buildForgeMetadata,
+  buildGuestRunCommand,
   defaultLookupByAttempt,
   defineComputeProvider,
   SW_META_ATTEMPT,
@@ -739,12 +740,7 @@ class InstaboxInstance implements ComputeInstance {
     if (state.kind !== "running" && !(machine.state === "suspended" && machine.autoSuspendedAt)) return Ran.notRunning(state);
 
     const timeoutSeconds = Math.min(EXEC_MAX_SECONDS, Math.max(1, Math.ceil(request.timeoutMs / 1000)));
-    const envPrefix =
-      request.env && Object.keys(request.env).length > 0
-        ? `env ${Object.entries(request.env).map(([k, v]) => `${k}=${shellQuote(v)}`).join(" ")} `
-        : "";
-    const joined = `${envPrefix}${request.argv.map(shellQuote).join(" ")}`;
-    let cmd = request.dir === "home" ? `cd "\${HOME:-${GUEST_HOME}}" && ${joined}` : `cd "\${HOME:-${GUEST_HOME}}/"${shellQuote(request.dir.under_home)} && ${joined}`;
+    let cmd = buildGuestRunCommand(request, { home: `\${HOME:-${GUEST_HOME}}` });
     let stdin: string | undefined;
 
     const raw = request.stdin;

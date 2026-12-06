@@ -12,6 +12,7 @@ import {
   admitRestoreInto,
   admitVerb,
   buildForgeMetadata,
+  buildGuestRunCommand,
   buildStagedStdinRunCommand,
   DEFAULT_EXEC_SEMAPHORE_WAIT_MS,
   DEFAULT_GUEST_EXEC_PROBE_TIMEOUT_SECONDS,
@@ -43,7 +44,6 @@ import {
   Reason,
   Refusal,
   requireExitStatus,
-  shellQuote,
   sleepAbortable,
   stageStdinVerified,
   State,
@@ -1140,15 +1140,7 @@ class DaytonaInstance implements ComputeInstance {
     if ("kind" in resolved) return resolved;
     let { id: sandboxId, dest, fromCache } = resolved;
 
-    const envPrefix =
-      request.env && Object.keys(request.env).length > 0
-        ? `env ${Object.entries(request.env).map(([k, v]) => `${k}=${shellQuote(v)}`).join(" ")} `
-        : "";
-    const joined = `${envPrefix}${request.argv.map(shellQuote).join(" ")}`;
-    let cmd =
-      request.dir === "home"
-        ? `cd "\${HOME:-.}" && ${joined}`
-        : `cd "\${HOME:-.}/"${shellQuote(request.dir.under_home)} && ${joined}`;
+    let cmd = buildGuestRunCommand(request);
 
     if (request.stdin && request.stdin.byteLength > 0) {
       if (request.stdin.byteLength <= INLINE_STDIN_MAX_BYTES) {

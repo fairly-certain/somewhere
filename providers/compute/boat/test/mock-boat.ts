@@ -80,7 +80,7 @@ export interface RunningMockBoat {
  * non-interactive shells under SSH, and dropping BASH_ENV, SSH_CLIENT and SSH_CONNECTION stops
  * the startup file and SSH detection that would otherwise run.
  */
-export function spawnIsolatedBash(cmd: string): ReturnType<typeof Bun.spawnSync> {
+export function spawnIsolatedBash(cmd: string) {
   const { BASH_ENV: _bashEnv, SSH_CLIENT: _sshClient, SSH_CONNECTION: _sshConnection, ...env } = process.env;
   return Bun.spawnSync(["bash", "--norc", "--noprofile", "-c", cmd], { env, stdout: "pipe", stderr: "pipe" });
 }

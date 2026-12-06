@@ -10,6 +10,7 @@ import {
   admitRestoreInto,
   admitVerb,
   buildForgeMetadata,
+  buildGuestRunCommand,
   defaultLookupByAttempt,
   defineComputeProvider,
   fetchOperationState,
@@ -877,15 +878,7 @@ class VercelInstance implements ComputeInstance {
     if ("kind" in resolved) return resolved;
     let { sessionId, fromCache } = resolved;
 
-    const envPrefix =
-      request.env && Object.keys(request.env).length > 0
-        ? `env ${Object.entries(request.env).map(([k, v]) => `${k}=${shellQuote(v)}`).join(" ")} `
-        : "";
-    const joined = `${envPrefix}${request.argv.map(shellQuote).join(" ")}`;
-    let cmd =
-      request.dir === "home"
-        ? `cd "\${HOME:-.}" && ${joined}`
-        : `cd "\${HOME:-.}/"${shellQuote(request.dir.under_home)} && ${joined}`;
+    let cmd = buildGuestRunCommand(request);
 
     if (request.stdin && request.stdin.byteLength > 0) {
       if (request.stdin.byteLength <= INLINE_STDIN_MAX_BYTES) {
