@@ -3,7 +3,6 @@
 
 use std::fmt;
 use std::net::{TcpStream, ToSocketAddrs};
-use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -115,10 +114,6 @@ pub struct ModeOptions {
     pub mode: VpnMode,
     pub probe_targets: Vec<String>,
     pub prober: Arc<dyn TargetProber>,
-    /// Whether `gateway.upgrade.v1` is registered on remote placements.
-    pub signed_gateway_upgrade: bool,
-    /// Optional path to append `gateway.upgrade.rolled_back` NDJSON evidence packets.
-    pub evidence_path: Option<PathBuf>,
 }
 
 impl Default for ModeOptions {
@@ -127,8 +122,6 @@ impl Default for ModeOptions {
             mode: VpnMode::Managed,
             probe_targets: Vec::new(),
             prober: Arc::new(TcpProber::default()),
-            signed_gateway_upgrade: false,
-            evidence_path: None,
         }
     }
 }
@@ -186,7 +179,6 @@ mod tests {
             prober: Arc::new(TcpProber {
                 timeout: Duration::from_millis(250),
             }),
-            ..ModeOptions::default()
         };
         let outcomes = options.probe_all();
         assert_eq!(outcomes.len(), 2);

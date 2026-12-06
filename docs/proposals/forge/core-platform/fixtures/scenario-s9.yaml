@@ -2,7 +2,7 @@
 # scenario-s1.yaml; the added vocabulary is in README.md, "Scenario file vocabulary".
 #
 # Three fake capabilities stand for the flows in internal/core, which the kernel cannot
-# import: vpn.connect.v1 asks for the work VPN code, vpn.setup.root.v1 is a setup step that
+# import: vpn.profile.connect.v1 asks for the work VPN code, vpn.setup.root.v1 is a setup step that
 # needs the local administrator password, and gcloud.login.v1 is a Google Cloud sign-in in
 # the browser. What the person acts on is a consumer the fake provider holds. An `outside`
 # action says what the person or the consumer did where Forge cannot see.
@@ -26,7 +26,7 @@ setup:
     - { principal: example@mac, action: "vpn.*", resources: [sw-vpnd, resolver-guards], scope: user }
     - { principal: example@mac, action: "gcloud.*", resources: [gcloud], scope: user }
   capabilities:
-    - { name: vpn.connect.v1, effect: idempotent_write }
+    - { name: vpn.profile.connect.v1, effect: idempotent_write }
     - { name: vpn.setup.root.v1, effect: idempotent_write }
     - { name: gcloud.login.v1, effect: idempotent_write }
 
@@ -45,7 +45,7 @@ steps:
     submit:
       principal: example@mac
       key: connect-1
-      capability: vpn.connect.v1
+      capability: vpn.profile.connect.v1
       arguments: {}
     expect:
       interaction:                              # recorded before anything is asked
@@ -104,7 +104,7 @@ steps:
     submit:
       principal: example@mac
       key: connect-2
-      capability: vpn.connect.v1
+      capability: vpn.profile.connect.v1
       arguments: {}
     expect:
       interaction: { operation: connect-2, attempt: attempt-1, request: g7h8i9 }

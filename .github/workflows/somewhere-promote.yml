@@ -89,7 +89,7 @@ jobs:
             --pattern "release-manifest.json"
             --pattern "release-manifest.sig"
           )
-          for member in somewhere sw swd sw-vpnd sw-machined sw-broker sw-conform sw-guestd sw-kind-docker sw-vpn-helper; do
+          for member in somewhere sw swd sw-vpnd sw-machined sw-broker sw-conform sw-guestd sw-kind-docker; do
             patterns+=(--pattern "${member}_*.tar.gz")
           done
           gh release download "${SOURCE_TAG}" \
@@ -121,7 +121,6 @@ jobs:
             sw-conform_linux_arm64.tar.gz
             sw-guestd_linux_amd64.tar.gz
             sw-guestd_linux_arm64.tar.gz
-            sw-vpn-helper_darwin_arm64.tar.gz
           )
           for arch in amd64 arm64; do
             if jq -e --arg platform "linux-${arch}" '.platforms[$platform].components["sw-kind-docker"] != null' source-assets/release-manifest.json >/dev/null; then

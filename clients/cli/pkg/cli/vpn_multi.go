@@ -16,6 +16,7 @@ import (
 	"text/tabwriter"
 	"time"
 
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/capability"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/clierror"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/output"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/runner"
@@ -43,19 +44,7 @@ type vpnProfileRow struct {
 	Problem         string   `json:"problem,omitempty" yaml:"problem,omitempty"`
 }
 
-func defaultMultiVPNSocket() (string, error) {
-	rootSock := rootMultiVPNSocketForOS()
-	if _, err := os.Stat(rootSock); err == nil {
-		return rootSock, nil
-	}
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return "", err
-	}
-	return filepath.Join(home, ".local", "state", "somewhere", "vpns", "control.sock"), nil
-}
-
-// listCommand is `forge vpn list`: reads all configured VPN profiles from forged's `vpn`
+// listCommand is `sw vpn list`: reads all configured VPN profiles from swd's `vpn`
 // View (falling back to the local `sw-vpnd multi` control socket if `--multi-socket` is
 // given), showing simultaneous tunnels, drivers, domains, and proxy addresses.
 func (v *vpnOptions) listCommand(options *globalOptions) *cobra.Command {
@@ -174,36 +163,41 @@ func renderVPNProfileTable(w io.Writer, profiles []vpnProfileRow) error {
 	return tw.Flush()
 }
 
-// switchDefaultCommand is `forge vpn switch <name>`: updates the default fallback VPN on
-// `sw-vpnd multi` without disconnecting other simultaneous tunnels.
+// switchDefaultCommand is `sw vpn default <name>` (alias `switch`): updates the default
+// fallback VPN via `vpn.profile.switch-default.v1` (or directly via `--multi-socket`).
 func (v *vpnOptions) switchDefaultCommand(options *globalOptions) *cobra.Command {
 	var multiSocket string
 	cmd := &cobra.Command{
-		Use:         "switch <name>",
-		Short:       "Switch the default fallback VPN profile on sw-vpnd multi",
+		Use:         "default <name>",
+		Aliases:     []string{"switch"},
+		Short:       "Switch the default fallback VPN profile",
 		Args:        cobra.ExactArgs(1),
 		Annotations: gatewayAnnotations,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			sock := multiSocket
-			if sock == "" {
-				var err error
-				sock, err = defaultMultiVPNSocket()
+			name := strings.TrimSpace(args[0])
+			if multiSocket != "" {
+				res, err := postMultiVPNControl(cmd.Context(), multiSocket, "switch-default", name)
 				if err != nil {
-					return err
+					return printRefusal(cmd, options.format, err)
 				}
+				if structured(options.format) {
+					return output.Encode(cmd.OutOrStdout(), options.format, res)
+				}
+				_, err = fmt.Fprintf(cmd.OutOrStdout(), "Default VPN switched to %s.\n", name)
+				return err
 			}
-			res, err := postMultiVPNControl(cmd.Context(), sock, "switch-default", args[0])
+			res, err := submitSimpleOperation[map[string]any](cmd, v.daemon, capability.VpnProfileSwitchDefaultV1, map[string]any{"id": name})
 			if err != nil {
 				return printRefusal(cmd, options.format, err)
 			}
 			if structured(options.format) {
 				return output.Encode(cmd.OutOrStdout(), options.format, res)
 			}
-			_, err = fmt.Fprintf(cmd.OutOrStdout(), "Default VPN switched to %s.\n", args[0])
+			_, err = fmt.Fprintf(cmd.OutOrStdout(), "Default VPN switched to %s.\n", name)
 			return err
 		},
 	}
-	cmd.Flags().StringVar(&multiSocket, "multi-socket", "", "Control socket for sw-vpnd multi (default ~/.local/state/somewhere/vpns/control.sock)")
+	cmd.Flags().StringVar(&multiSocket, "multi-socket", "", "Control socket for sw-vpnd multi (direct fallback)")
 	return cmd
 }
 

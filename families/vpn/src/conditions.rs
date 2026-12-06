@@ -1,7 +1,7 @@
 //! Track F4 typed reachability conditions emitted by `vpn.observe.v1` into the kernel's
 //! `conditions` View:
 //!
-//! - `gateway.reach.v1` for `VpnMode::Managed`
+//! - `gateway.reach.v1` for `VpnMode::Managed` (per enabled managed VPN profile)
 //! - `host.reach.v1` for `VpnMode::External` (from probe targets) and `VpnMode::None`
 
 use std::fmt;
@@ -11,6 +11,7 @@ use serde_json::Value;
 
 use crate::Family;
 use crate::mode::{ProbeOutcome, VpnMode};
+use crate::profile_store::StoredProfileRow;
 
 /// Name of the checked-conditions View (`sw_conditions::CONDITIONS_VIEW`).
 pub const CONDITIONS_VIEW: &str = "conditions";
@@ -18,7 +19,7 @@ pub const CONDITIONS_VIEW: &str = "conditions";
 pub(crate) const DEFAULT_SCOPE: &str = "default";
 
 /// Builds typed `gateway.reach.v1` / `host.reach.v1` condition rows for the `conditions` View.
-/// Implemented by the composition root using `forge-conditions`.
+/// Implemented by the composition root using `sw-conditions`.
 pub trait ConditionEmitter: Send + Sync + fmt::Debug {
     #[expect(clippy::too_many_arguments, reason = "explicit typed condition fields")]
     fn gateway_reach(
@@ -42,43 +43,48 @@ pub trait ConditionEmitter: Send + Sync + fmt::Debug {
     ) -> Option<Value>;
 }
 
-/// Builds `gateway.reach.v1` condition rows for `VpnMode::Managed`.
+/// Builds `gateway.reach.v1` condition rows for `VpnMode::Managed` from managed multi-VPN profiles
+/// and Split-Tunnel Gateway health.
 pub(crate) fn gateway_reach_rows(
     family: &Family,
     emitter: &dyn ConditionEmitter,
-    connected: bool,
-    health_ok: bool,
+    profiles: &[StoredProfileRow],
+    gateway_name: &str,
+    gateway_healthy: bool,
     detail: &str,
 ) -> Vec<Value> {
     let now = family.reach.clock.now();
-    let gateway_name = family.reach.placement.as_str();
-    let scopes: Vec<(String, String)> = if family.reach.profiles.is_empty() {
-        vec![(DEFAULT_SCOPE.into(), "work".into())]
-    } else {
-        family
-            .reach
-            .profiles
-            .iter()
-            .filter(|(_, p)| p.enabled)
-            .map(|(id, _)| {
-                let scope = if id == &family.reach.default_vpn {
-                    DEFAULT_SCOPE.into()
-                } else {
-                    format!("vpn:{id}")
-                };
-                (scope, id.clone())
-            })
-            .collect()
-    };
-    scopes
+    let enabled: Vec<&StoredProfileRow> = profiles.iter().filter(|p| p.enabled).collect();
+    if enabled.is_empty() {
+        return emitter
+            .gateway_reach(
+                DEFAULT_SCOPE,
+                gateway_name,
+                "work",
+                false,
+                gateway_healthy,
+                now,
+                detail,
+            )
+            .into_iter()
+            .collect();
+    }
+    enabled
         .into_iter()
-        .filter_map(|(scope, service)| {
+        .filter_map(|profile| {
+            let scope = if profile.default {
+                DEFAULT_SCOPE.to_owned()
+            } else {
+                format!("vpn:{}", profile.id)
+            };
+            let connected = profile.state.eq_ignore_ascii_case("connected");
+            let profile_healthy = gateway_healthy && profile.problem.is_none();
             emitter.gateway_reach(
                 &scope,
                 gateway_name,
-                &service,
+                &profile.id,
                 connected,
-                health_ok,
+                profile_healthy,
                 now,
                 detail,
             )

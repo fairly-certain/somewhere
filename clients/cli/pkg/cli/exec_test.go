@@ -258,11 +258,7 @@ func startExecFakeDaemon(t *testing.T) *execFakeDaemon {
 			capability.MachineProxyStatusV1, capability.MachineProxyInstallV1, capability.MachineProxyUninstallV1,
 			capability.MachineBaseStatusV1, capability.MachineBaseHistoryV1, capability.MachineBaseSelectV1,
 			capability.HostSetupCheckV1, capability.HostSetupApplyV1,
-			capability.VpnWebPairV1, capability.VpnWebDevicesV1, capability.VpnWebRevokeV1, capability.VpnWebAlertsV1,
-			capability.VpnControlStatusV1, capability.VpnDisconnectV1,
-			capability.VpnGatewayUpV1, capability.VpnGatewayDownV1, capability.VpnGatewayStatusV1, capability.VpnGatewayCloseBootstrapV1,
-			capability.VpnInstallV1, capability.GcloudLoginV1, capability.VpnUseV1, capability.VpnClientGuardV1,
-			capability.VpnBoatEnrolV1, capability.VpnBoatKeyV1, capability.VpnBoatOauthV1, capability.VpnBoatPruneV1, capability.VpnBoatRemoveV1, capability.VpnBoatStatusV1,
+			capability.GcloudLoginV1,
 			kernel.CapabilityCancel,
 		}
 		if f.workspacePatch != nil {
@@ -274,7 +270,7 @@ func startExecFakeDaemon(t *testing.T) *execFakeDaemon {
 			switch c {
 			case capability.SecretsCheckV1, capability.SecretsSyncV1,
 				capability.MachineProxyInstallV1, capability.MachineProxyUninstallV1,
-				capability.GcloudLoginV1, capability.VpnBoatKeyV1:
+				capability.GcloudLoginV1:
 				s = string(emptyDigest)
 			case capability.WorkspacePatchV1:
 				s = string(workspacePatchDigest)
@@ -283,11 +279,6 @@ func startExecFakeDaemon(t *testing.T) *execFakeDaemon {
 				capability.GatewayStatusV1, capability.GatewayStartV1, capability.GatewayStopV1,
 				capability.MachineBaseStatusV1, capability.MachineBaseHistoryV1, capability.MachineBaseSelectV1,
 				capability.HostSetupCheckV1, capability.HostSetupApplyV1,
-				capability.VpnWebPairV1, capability.VpnWebDevicesV1, capability.VpnWebRevokeV1, capability.VpnWebAlertsV1,
-				capability.VpnControlStatusV1, capability.VpnDisconnectV1,
-				capability.VpnGatewayUpV1, capability.VpnGatewayDownV1, capability.VpnGatewayStatusV1, capability.VpnGatewayCloseBootstrapV1,
-				capability.VpnInstallV1, capability.VpnUseV1, capability.VpnClientGuardV1,
-				capability.VpnBoatEnrolV1, capability.VpnBoatOauthV1, capability.VpnBoatPruneV1, capability.VpnBoatRemoveV1, capability.VpnBoatStatusV1,
 				capability.ClaimsAssertV1, capability.ClaimsRetractV1:
 				s = string(anyObjDigest)
 			}
@@ -713,88 +704,10 @@ func startExecFakeDaemon(t *testing.T) *execFakeDaemon {
 			step, _ := args["step"].(string)
 			res := map[string]any{"step": step, "output": "Completed " + step + ". Rerun forge host setup to check effective readiness."}
 			op.Result = &res
-		case capability.VpnWebPairV1:
-			f.hostOps = append(f.hostOps, in)
-			op.State = contract.OperationStateSucceeded
-			res := map[string]any{"code": "PAIR-1234", "expires_in": "10m", "target": defaultGatewayTarget}
-			op.Result = &res
-		case capability.VpnWebDevicesV1:
-			f.hostOps = append(f.hostOps, in)
-			op.State = contract.OperationStateSucceeded
-			res := map[string]any{"devices": []any{map[string]any{"id": "dev-1", "name": "oneplus", "login": "dev@example.com", "last_seen": "2026-11-21T00:00:00Z"}}, "target": defaultGatewayTarget}
-			op.Result = &res
-		case capability.VpnWebRevokeV1:
-			f.hostOps = append(f.hostOps, in)
-			op.State = contract.OperationStateSucceeded
-			res := map[string]any{"revoked": args["id"], "target": defaultGatewayTarget}
-			op.Result = &res
-		case capability.VpnWebAlertsV1:
-			f.hostOps = append(f.hostOps, in)
-			op.State = contract.OperationStateSucceeded
-			res := map[string]any{"action": args["action"], "ntfy_topic": "ntfy-topic-1", "target": defaultGatewayTarget}
-			op.Result = &res
-		case capability.VpnControlStatusV1:
-			f.hostOps = append(f.hostOps, in)
-			op.State = contract.OperationStateSucceeded
-			res := map[string]any{"contract_version": 8, "state": "connected", "desired_connected": true, "work_access": "verified"}
-			op.Result = &res
-		case capability.VpnDisconnectV1:
-			f.hostOps = append(f.hostOps, in)
-			op.State = contract.OperationStateSucceeded
-			res := map[string]any{"contract_version": 8, "state": "disconnected", "desired_connected": false, "work_access": "not-verified"}
-			op.Result = &res
-		case capability.VpnGatewayUpV1, capability.VpnGatewayDownV1, capability.VpnGatewayStatusV1, capability.VpnGatewayCloseBootstrapV1:
-			f.hostOps = append(f.hostOps, in)
-			op.State = contract.OperationStateSucceeded
-			label := strings.TrimSuffix(strings.TrimPrefix(in.Capability, "vpn.gateway."), ".v1")
-			res := map[string]any{"output": label + " ok"}
-			op.Result = &res
-		case capability.VpnInstallV1:
-			f.hostOps = append(f.hostOps, in)
-			op.State = contract.OperationStateSucceeded
-			res := map[string]any{"output": "Gateway installed. Tailscale state: Running"}
-			op.Result = &res
 		case capability.GcloudLoginV1:
 			f.hostOps = append(f.hostOps, in)
 			op.State = contract.OperationStateSucceeded
 			res := map[string]any{"machine": map[string]any{"id": "gcloud", "state": "present"}}
-			op.Result = &res
-		case capability.VpnUseV1:
-			f.hostOps = append(f.hostOps, in)
-			op.State = contract.OperationStateSucceeded
-			p, _ := args["placement"].(string)
-			res := map[string]any{"output": "Now using the " + p + " gateway."}
-			op.Result = &res
-		case capability.VpnClientGuardV1:
-			f.hostOps = append(f.hostOps, in)
-			op.State = contract.OperationStateSucceeded
-			msg := "Installed resolver guards"
-			if rm, _ := args["remove"].(bool); rm {
-				msg = "Removed resolver guards"
-			}
-			res := map[string]any{"output": msg}
-			op.Result = &res
-		case capability.VpnBoatEnrolV1, capability.VpnBoatStatusV1:
-			f.hostOps = append(f.hostOps, in)
-			op.State = contract.OperationStateSucceeded
-			sb, _ := args["sandbox"].(string)
-			res := map[string]any{"output": "enrolled_for=" + sb + "\ntailscale=Running"}
-			op.Result = &res
-		case capability.VpnBoatRemoveV1:
-			f.hostOps = append(f.hostOps, in)
-			op.State = contract.OperationStateSucceeded
-			sb, _ := args["sandbox"].(string)
-			res := map[string]any{"output": "Deleted from the tailnet: boat-" + sb}
-			op.Result = &res
-		case capability.VpnBoatPruneV1:
-			f.hostOps = append(f.hostOps, in)
-			op.State = contract.OperationStateSucceeded
-			res := map[string]any{"output": "No stale Boat devices."}
-			op.Result = &res
-		case capability.VpnBoatKeyV1, capability.VpnBoatOauthV1:
-			f.hostOps = append(f.hostOps, in)
-			op.State = contract.OperationStateSucceeded
-			res := map[string]any{"output": "Stored in the login Keychain."}
 			op.Result = &res
 		}
 		ops[id] = op

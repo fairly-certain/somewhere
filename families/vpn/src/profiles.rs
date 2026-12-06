@@ -10,8 +10,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sw_compute::{HttpRequest, Transfer, UnixHttp};
 
-use crate::placement::Placement;
-
 /// Tunnel engine backing one configured VPN profile.
 #[derive(
     Debug,
@@ -47,29 +45,6 @@ impl VpnDriver {
             Self::HostInterface => "host-interface",
         }
     }
-}
-
-/// Resolved metadata for one configured VPN profile exposed in the `vpn` View and
-/// multi-VPN switch operations.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct VpnProfileSpec {
-    pub id: String,
-    pub driver: VpnDriver,
-    pub placement: Placement,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub target: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub domains: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub routes: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub synthetic_prefix: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub socks_listen: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub http_listen: Option<String>,
-    pub priority: i32,
-    pub enabled: bool,
 }
 
 /// Live status reported by `sw-vpnd multi` over its Unix control socket.

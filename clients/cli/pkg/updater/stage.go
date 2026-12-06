@@ -41,7 +41,6 @@ const (
 	reasonDaemonPinned  = "SW_DAEMON_BUILD_PINNED"
 	reasonDrainTimeout  = "SW_UPDATE_DRAIN_TIMEOUT"
 	linuxMachinedTarget = "/usr/local/sbin/sw-machined"
-	darwinHelperTarget  = "/usr/local/libexec/sw-vpn/sw-vpn-helper"
 )
 
 // StagedRelease is staged.json: the verified release committed under releases/ that is not
@@ -227,11 +226,8 @@ func (m *Manager) privilegedTarget(component string) string {
 	if m.PrivilegedTargets != nil {
 		return m.PrivilegedTargets[component]
 	}
-	switch {
-	case m.HostOS == "linux" && component == "sw-machined":
+	if m.HostOS == "linux" && component == "sw-machined" {
 		return linuxMachinedTarget
-	case m.HostOS == "darwin" && component == "sw-vpn-helper":
-		return darwinHelperTarget
 	}
 	return ""
 }

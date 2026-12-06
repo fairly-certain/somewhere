@@ -14,15 +14,12 @@ import (
 	"github.com/spf13/cobra"
 )
 
-// Readiness checklists are the readiness View that forged folds from its check Operations.
-// The CLI reads the View back as forge readiness SUBJECT and forge vpn setup --check, and
-// runs the work VPN's setup steps' checks and fixes for forged through forge host runtime
-// vpn (host_runtime_vpn.go).
+// Readiness checklists are the readiness View that swd folds from its check Operations.
 
-// newReadinessCommand is forge readiness SUBJECT.
+// newReadinessCommand is sw readiness SUBJECT.
 func newReadinessCommand(options *globalOptions, daemon daemonPaths) *cobra.Command {
 	return &cobra.Command{
-		Use:   "readiness vpn|daemon|aws|machine:<provider>/<name>",
+		Use:   "readiness daemon|aws|machine:<provider>/<name>",
 		Short: "Show a readiness checklist: each step, whether it holds and what fixes it",
 		Long: `Reads the readiness View from swd. swd checks each step on a schedule and again as soon as an Operation that fixes it settles, so the checklist shows the last check of each step, never a guess.
 

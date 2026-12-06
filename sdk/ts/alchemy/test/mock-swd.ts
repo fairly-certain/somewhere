@@ -37,7 +37,7 @@ const CAPABILITIES = [
   "machine.stop.v1",
   "machine.delete.v1",
   "machine.exec.v1",
-  "vpn.on.v1",
+  "vpn.profile.connect.v1",
   "network.verify.v1",
   "access.grant.v1",
   "access.revoke.v1",
@@ -244,9 +244,10 @@ export async function startMockForged(dir: string): Promise<MockForgedServer> {
             result = { machine: m, deleted: true };
             break;
           }
-          case "vpn.on.v1": {
-            vpns.add(String(body.arguments.vpn ?? "default"));
-            result = { vpn: body.arguments.vpn ?? "default", active: true };
+          case "vpn.profile.connect.v1": {
+            const id = String(body.arguments.id ?? "default");
+            vpns.add(id);
+            result = { id, active: true };
             break;
           }
           case "network.verify.v1": {

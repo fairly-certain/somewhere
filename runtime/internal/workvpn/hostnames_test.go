@@ -21,6 +21,10 @@ import (
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/testutil/wait"
 )
 
+func validConfig() Config {
+	return Config{Username: "developer", Routes: []string{"10.101.134.75/32", "8.8.8.8/32"}, DNSServer: "8.8.8.8", DNSDomains: []string{"tools.example.test"}}
+}
+
 func hostnameConfig() Config {
 	c := validConfig()
 	c.Routes = append(c.Routes, "10.54.98.209/32")

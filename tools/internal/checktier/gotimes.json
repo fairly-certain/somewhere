@@ -178,22 +178,6 @@
       "seconds": 7.1,
       "commit": "b6c00537"
     },
-    "runtime/internal/workvpn/gcp": {
-      "seconds": 0.8,
-      "commit": "b6c00537"
-    },
-    "runtime/internal/workvpn/helper": {
-      "seconds": 0.1,
-      "commit": "b6c00537"
-    },
-    "runtime/internal/workvpn/native": {
-      "seconds": 7,
-      "commit": "b6c00537"
-    },
-    "runtime/internal/workvpn/placement": {
-      "seconds": 0,
-      "commit": "b6c00537"
-    },
     "tools/cmd/sw-checks": {
       "seconds": 0.3,
       "commit": "b6c00537"

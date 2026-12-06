@@ -126,7 +126,6 @@ func HostComponents(platform string) []ComponentSpec {
 			{Name: "sw", IsGo: true},
 			{Name: "sw-vpnd", IsGo: true},
 			{Name: "sw-machined", IsGo: true},
-			{Name: "sw-vpn-helper", Privileged: true, IsGo: true},
 			{Name: "swd"},
 			{Name: "sw-broker"},
 			{Name: "sw-conform"},
@@ -139,7 +138,7 @@ func HostComponents(platform string) []ComponentSpec {
 // IsGoComponent reports whether componentName is a Go binary whose vcs.revision can be read.
 func IsGoComponent(componentName string) bool {
 	switch componentName {
-	case "somewhere", "sw", "sw-vpnd", "sw-machined", "sw-vpn-helper":
+	case "somewhere", "sw", "sw-vpnd", "sw-machined":
 		return true
 	default:
 		return false

@@ -37,7 +37,7 @@ func TestRuntimeAndEvalHaveNoOrgPackImports(t *testing.T) {
 		dir     string
 		targets []string
 	}{
-		{dir: filepath.Join(repoRoot, "runtime"), targets: []string{"./cmd/sw-machined", "./cmd/sw-vpnd", "./cmd/sw-vpn-helper"}},
+		{dir: filepath.Join(repoRoot, "runtime"), targets: []string{"./cmd/sw-machined", "./cmd/sw-vpnd"}},
 		{dir: filepath.Join(repoRoot, "tools"), targets: []string{"./cmd/sw-eval"}},
 		{dir: filepath.Join(repoRoot, "clients", "cli"), targets: []string{"./cmd/somewhere", "./cmd/sw"}},
 	}

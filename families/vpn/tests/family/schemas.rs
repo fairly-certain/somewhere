@@ -1,10 +1,6 @@
-//! The VPN family's schema snapshot (development-loop-plan.md, "Phase 5"): for each
-//! capability its name, effect class, both schema digests and both documents in canonical
-//! form, as the registry holds them under every placement. Admission pins the digests, a store
-//! with an Operation in flight refuses a build whose digest differs, and a federation peer
-//! refuses a mismatched input digest, so a change here is a change of the wire.
-//! `SOMEWHERE_SCHEMA_BLESS=1 cargo test -p forge-family-vpn --test schemas` rewrites the
-//! snapshot; a conversion never does.
+//! The VPN family's schema snapshot: for each capability its name, effect class, both schema
+//! digests, and both documents in canonical form.
+//! `SOMEWHERE_SCHEMA_BLESS=1 cargo test -p sw-family-vpn` rewrites it.
 use crate::world;
 
 use std::collections::BTreeMap;
@@ -15,23 +11,17 @@ use serde_json::Value;
 
 const BLESS: &str = "SOMEWHERE_SCHEMA_BLESS";
 
-/// The family's capabilities under every placement, sorted by name: one capability has one
-/// schema row whichever placement registered it.
 fn listed() -> Value {
     let mut rows: BTreeMap<String, Value> = BTreeMap::new();
-    for (_, placement, guards) in world::placements() {
-        let world = Arc::new(world::World::default());
-        let composition = world::composition(placement, guards, true, &world);
-        for decl in composition
-            .registry
-            .decls()
-            .filter(|d| world::ours(d.name.as_str()))
-        {
-            let row = sw_verb::snapshot::schema(decl).expect("a schema row");
-            if let Some(seen) = rows.insert(decl.name.to_string(), row.clone()) {
-                assert_eq!(seen, row, "{} differs by placement", decl.name);
-            }
-        }
+    let world = Arc::new(world::World::default());
+    let composition = world::composition(&world);
+    for decl in composition
+        .registry
+        .decls()
+        .filter(|d| world::ours(d.name.as_str()))
+    {
+        let row = sw_verb::snapshot::schema(decl).expect("a schema row");
+        rows.insert(decl.name.to_string(), row);
     }
     Value::Array(rows.into_values().collect())
 }
@@ -48,9 +38,7 @@ fn every_schema_digest_is_the_snapshot_committed() {
     let committed = std::fs::read_to_string(&path).unwrap_or_default();
     assert!(
         committed == text,
-        "the VPN family's schemas differ from tests/schemas.json: a digest that changes \
-         refuses every Operation in flight that pinned the old one. Keep the schema as it was; \
-         a meant change is the owner's, after which `{BLESS}=1 cargo test -p \
-         forge-family-vpn --test schemas` rewrites the snapshot.\nnow:\n{text}"
+        "the VPN family's schemas differ from tests/schemas.json. Re-bless with \
+         `{BLESS}=1 cargo test -p sw-family-vpn`.\nnow:\n{text}"
     );
 }

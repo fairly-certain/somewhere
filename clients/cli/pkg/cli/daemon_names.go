@@ -16,11 +16,6 @@ const (
 	capabilityDiagnoseNetwork        = capability.DiagnosisNetworkV1
 	capabilityAccountsSet            = capability.AccountsSetV1
 	capabilityAWSSync                = capability.AwsSyncV1
-	capabilityRuleChange             = capability.VpnRuleChangeV1
-	capabilityVPNOff                 = capability.VpnOffV1
-	capabilityVPNOn                  = capability.VpnOnV1
-	capabilityVPNSetup               = capability.VpnSetupV1
-	capabilityGatewayUpgrade         = capability.GatewayUpgradeV1
 	capabilityEnroll                 = capability.KernelDaemonEnrollV1
 	capabilityRevoke                 = capability.KernelDaemonRevokeV1
 	capabilityRevert                 = capability.MachineRevertV1
@@ -59,7 +54,6 @@ const (
 	viewPipelines      = "pipelines"
 	viewAccounts       = "accounts"
 	viewAWS            = "aws"
-	viewRules          = "rules"
 	viewVPN            = "vpn"
 	viewPeers          = "peers"
 	viewAccess         = "access"
@@ -69,11 +63,9 @@ const (
 	viewGrants         = "grants"
 )
 
-// The diagnosis profiles and the work VPN's readiness subject, as the daemon names them.
+// The diagnosis profiles as the daemon names them.
 const (
 	diagnosisNetwork = "network"
-
-	readinessSubjectVPN = "vpn"
 )
 
 // readinessCapability is the check capability of a readiness step.

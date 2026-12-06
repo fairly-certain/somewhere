@@ -8,7 +8,6 @@
 contract:
 	cd clients/cli/pkg/contract && $(GO) generate ./...
 	$(GO) -C clients/cli test ./pkg/cli -run TestContractSamples -update-samples -count=1
-	$(GO) -C runtime test ./internal/workvpn/placement -run TestVPNContractSamples -update-samples -count=1
 
 contract-check:
 	@tmp="$$(mktemp -d)"; trap 'rm -rf "$$tmp"' EXIT; \
@@ -18,7 +17,6 @@ contract-check:
 		cmp -s "$$tmp/$$f" clients/cli/pkg/contract/$$f || { echo "clients/cli/pkg/contract/$$f was stale; it is now regenerated, review and commit it" >&2; exit 1; }; \
 	done
 	$(GO) -C clients/cli test ./pkg/cli -run TestContractSamples -count=1
-	$(GO) -C runtime test ./internal/workvpn/placement -run TestVPNContractSamples -count=1
 	cargo test --locked --quiet -p sw-kernel --test kernel -- registration_refuses_a_reconcilable_write_without_its_interrupted_history
 	cargo test --locked --quiet -p sw-family-machines -p sw-family-vpn --test family -- classes:: recovery::
 

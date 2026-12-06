@@ -9,7 +9,7 @@ use sw_family_vpn::{GatewayCapabilityCheck, HelperVersion, MultiGateway, VpnDriv
 
 use crate::vpn_gateway_probes::HELPER_INSTALL_CMD;
 use crate::vpn_profiles::HostVpnProfileStore;
-use crate::vpn_profiles_io::{StoredConfigProfile, read_auth_file};
+use crate::vpn_profiles_io::{MultiConfigFile, StoredConfigProfile, read_auth_file};
 
 const EXPECTED_PHASE2_FEATURES: &[&str] = &["bound_egress", "event_self_heal"];
 
@@ -144,6 +144,9 @@ pub(crate) fn evaluate_helper_version_response(
 
 impl HostVpnProfileStore {
     pub(crate) fn active_gateway(&self) -> MultiGateway {
+        if !self.allow_host_root_socket {
+            return self.multi_gateway.clone();
+        }
         let root = crate::vpn::root_multi_socket();
         let sock = if root.exists() {
             root
@@ -158,6 +161,79 @@ impl HostVpnProfileStore {
             }
         };
         self.multi_gateway.with_socket(sock)
+    }
+
+    pub(crate) async fn sync_upsert_to_helper(
+        &self,
+        cfg: &MultiConfigFile,
+        stored: &StoredConfigProfile,
+        make_default: bool,
+    ) -> Result<(), String> {
+        let gw = self.active_gateway();
+        let Ok(live) = gw.list().await else {
+            return Ok(());
+        };
+        if !cfg.default.is_empty()
+            && cfg.default != stored.id
+            && !live.contains_key(&cfg.default)
+            && let Some(def_prof) = cfg.profiles.iter().find(|p| p.id == cfg.default)
+        {
+            self.push_profile_to_helper(&gw, def_prof)
+                .await
+                .map_err(|e| {
+                    format!(
+                        "saved vpns.yaml, but live helper rejected default profile '{}': {e}",
+                        def_prof.id
+                    )
+                })?;
+        }
+        self.push_profile_to_helper(&gw, stored)
+            .await
+            .map_err(|e| {
+                format!(
+                    "saved vpns.yaml, but live helper rejected profile '{}': {e}",
+                    stored.id
+                )
+            })?;
+        let target_default = if make_default {
+            stored.id.as_str()
+        } else {
+            cfg.default.as_str()
+        };
+        if !target_default.is_empty() {
+            gw.control("switch-default", target_default)
+                .await
+                .map_err(|e| {
+                    format!(
+                        "saved vpns.yaml, but live helper failed to switch default to '{target_default}': {e}"
+                    )
+                })?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn sync_default_to_helper(
+        &self,
+        cfg: &MultiConfigFile,
+        id: &str,
+    ) -> Result<(), String> {
+        let gw = self.active_gateway();
+        let Ok(live) = gw.list().await else {
+            return Ok(());
+        };
+        if !live.contains_key(id)
+            && let Some(def_prof) = cfg.profiles.iter().find(|p| p.id == id)
+        {
+            self.push_profile_to_helper(&gw, def_prof)
+                .await
+                .map_err(|e| {
+                    format!("saved vpns.yaml, but live helper rejected profile '{id}': {e}")
+                })?;
+        }
+        gw.control("switch-default", id).await.map_err(|e| {
+            format!("saved vpns.yaml, but live helper failed to switch default to '{id}': {e}")
+        })?;
+        Ok(())
     }
 
     pub(crate) fn build_v2_profile_payload(

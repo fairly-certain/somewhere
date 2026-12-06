@@ -91,31 +91,34 @@ fn vpn_blocking_state(rows: &[Value]) -> Option<String> {
         if mode == Some("none") {
             return None;
         }
-        let state = row
-            .get("placement")
-            .and_then(|p| p.get("vpn"))
-            .and_then(|v| v.get("state"))
-            .and_then(Value::as_str)
-            .or_else(|| {
-                row.get("gateway")
-                    .and_then(|g| g.get("vpn"))
-                    .and_then(|v| v.get("state"))
-                    .and_then(Value::as_str)
-            });
-        match state {
-            Some("connected" | "off") => return None,
-            Some(
-                s @ ("needs-code"
-                | "authentication-failed"
-                | "manual-renewal-required"
-                | "disconnected"
-                | "reconnecting"
-                | "connecting"
-                | "authenticating"),
-            ) if blocked.is_none() => {
-                blocked = Some(s.to_owned());
+        if let Some(profile) = row.get("profile") {
+            let enabled = profile
+                .get("enabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            if !enabled {
+                continue;
             }
-            _ => {}
+            let state = profile.get("state").and_then(Value::as_str);
+            match state {
+                Some("connected" | "off") => return None,
+                Some(
+                    s @ ("needs_code"
+                    | "needs-code"
+                    | "authentication_failed"
+                    | "authentication-failed"
+                    | "auth-failed"
+                    | "manual_renewal_required"
+                    | "manual-renewal-required"
+                    | "disconnected"
+                    | "reconnecting"
+                    | "connecting"
+                    | "authenticating"),
+                ) if blocked.is_none() => {
+                    blocked = Some(s.to_owned());
+                }
+                _ => {}
+            }
         }
     }
     blocked
@@ -648,28 +651,59 @@ mod tests {
             None
         );
         assert_eq!(
-            vpn_blocking_state(&[
-                json!({"kind": "placement", "placement": {"vpn": {"state": "connected"}}})
-            ]),
+            vpn_blocking_state(&[json!({
+                "kind": "profile:work",
+                "profile": {"id": "work", "enabled": true, "state": "connected"}
+            })]),
             None
         );
         assert_eq!(
-            vpn_blocking_state(&[
-                json!({"kind": "placement", "placement": {"vpn": {"state": "off"}}})
-            ]),
+            vpn_blocking_state(&[json!({
+                "kind": "profile:work",
+                "profile": {"id": "work", "enabled": true, "state": "off"}
+            })]),
             None
         );
         assert_eq!(
-            vpn_blocking_state(&[
-                json!({"kind": "placement", "placement": {"vpn": {"state": "needs-code"}}})
-            ]),
+            vpn_blocking_state(&[json!({
+                "kind": "profile:work",
+                "profile": {"id": "work", "enabled": true, "state": "needs-code"}
+            })]),
             Some("needs-code".into())
         );
         assert_eq!(
-            vpn_blocking_state(&[
-                json!({"kind": "gateway", "gateway": {"vpn": {"state": "disconnected"}}})
-            ]),
+            vpn_blocking_state(&[json!({
+                "kind": "profile:work",
+                "profile": {"id": "work", "enabled": true, "state": "needs_code"}
+            })]),
+            Some("needs_code".into())
+        );
+        assert_eq!(
+            vpn_blocking_state(&[json!({
+                "kind": "profile:work",
+                "profile": {"id": "work", "enabled": true, "state": "authentication_failed"}
+            })]),
+            Some("authentication_failed".into())
+        );
+        assert_eq!(
+            vpn_blocking_state(&[json!({
+                "kind": "profile:work",
+                "profile": {"id": "work", "enabled": true, "state": "disconnected"}
+            })]),
             Some("disconnected".into())
+        );
+        assert_eq!(
+            vpn_blocking_state(&[
+                json!({
+                    "kind": "profile:disabled",
+                    "profile": {"id": "disabled", "enabled": false, "state": "disconnected"}
+                }),
+                json!({
+                    "kind": "profile:work",
+                    "profile": {"id": "work", "enabled": true, "state": "connected"}
+                })
+            ]),
+            None
         );
     }
 }

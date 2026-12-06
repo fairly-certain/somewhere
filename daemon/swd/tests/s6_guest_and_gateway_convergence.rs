@@ -332,25 +332,6 @@ fn synthetic_guestd_elf() -> Vec<u8> {
     out
 }
 
-fn synthetic_vpnd_elf() -> Vec<u8> {
-    let mut out = vec![0u8; 64];
-    out[0..4].copy_from_slice(b"\x7fELF");
-    out[4] = 2;
-    out[5] = 1;
-    out[18..20].copy_from_slice(&62u16.to_le_bytes());
-    out.extend_from_slice(b"\xff Go buildinf:");
-    out.push(8);
-    out.push(0x02);
-    out.extend_from_slice(&[0u8; 16]);
-    let ver = b"go1.26.0";
-    out.push(ver.len() as u8);
-    out.extend_from_slice(ver);
-    let mod_info = b"build\tvcs.revision=new222\nbuild\tvcs.time=2026-11-26T10:00:00Z\nbuild\tvcs.modified=false\n";
-    out.push(mod_info.len() as u8);
-    out.extend_from_slice(mod_info);
-    out
-}
-
 fn test_signing_key() -> (PrivateKey, String) {
     let kp = ssh_key::private::Ed25519Keypair::from_seed(&[19u8; 32]);
     let priv_key = PrivateKey::from(kp);
@@ -449,7 +430,6 @@ instances:
     .expect("write forge.yaml");
 
     let guest_evidence_path = state_dir.join("guest-upgrade-evidence.jsonl");
-    let gateway_evidence_path = state_dir.join("upgrade-evidence.jsonl");
 
     let config = swd::config::load(&config_path).expect("load config");
     let paths = Paths {
@@ -492,14 +472,6 @@ instances:
             .get(&CapabilityName::new(names::GUEST_UPGRADE_V1).expect("cap"))
             .is_some(),
         "forged registry must expose guest.upgrade.v1"
-    );
-    assert!(
-        composed
-            .composition
-            .registry
-            .get(&CapabilityName::new(names::GATEWAY_UPGRADE_V1).expect("cap"))
-            .is_some(),
-        "forged registry must expose gateway.upgrade.v1"
     );
     let local_inst = composed
         .composition
@@ -685,84 +657,4 @@ instances:
     assert_eq!(guest_ev["boot_id"], json!("boot-s6-42"));
     assert_eq!(guest_ev["target"], json!("firecracker/m1"));
     assert_eq!(guest_ev["rollback_ok"], json!(true));
-
-    // (b) gateway.upgrade.v1: verifies signed manifest + /v1/health and auto-rolls back
-    //     on /v1/health failure emitting gateway.upgrade.rolled_back NDJSON evidence.
-    let vpnd_bin_bytes = synthetic_vpnd_elf();
-    let vpnd_bin_path = dir.path().join("sw-vpnd");
-    std::fs::write(&vpnd_bin_path, &vpnd_bin_bytes).expect("write vpnd bin");
-    let gw_manifest = json!({
-        "schema_version": 2,
-        "version": "v1.2.0",
-        "channel": "stable",
-        "commit": "new222",
-        "build_date": "2026-11-26T10:00:00Z",
-        "platforms": {
-            "linux-amd64": {
-                "components": {
-                    "sw-vpnd": {
-                        "binary": "sw-vpnd",
-                        "binary_sha256": sha256_hex(&vpnd_bin_bytes),
-                        "size": vpnd_bin_bytes.len()
-                    }
-                }
-            }
-        }
-    })
-    .to_string();
-    let gw_sig = sign_manifest(&key, &gw_manifest);
-
-    let (kind, reason, gw_ok) = submit_and_settle(
-        &started,
-        &clock_manual,
-        names::GATEWAY_UPGRADE_V1,
-        "s6-gw-ok",
-        json!({
-            "manifest_json": gw_manifest,
-            "manifest_sig": gw_sig,
-            "trust_roots": roots,
-            "binary": vpnd_bin_path.display().to_string(),
-            "health_timeout_ms": 20
-        }),
-    )
-    .await;
-    assert_eq!(kind, TerminalKind::Succeeded, "reason={reason:?}");
-    let gw_out = gw_ok.record.result.expect("gw result").output;
-    assert_eq!(gw_out["machine"]["upgraded"], json!(true));
-    assert_eq!(gw_out["machine"]["to_version"], json!("v1.2.0"));
-    assert_eq!(gw_out["machine"]["rolled_back"], json!(false));
-
-    *gateway_runner.health_failing.lock().expect("lock") = true;
-    let (gw_fail_kind, gw_fail_reason, _) = submit_and_settle(
-        &started,
-        &clock_manual,
-        names::GATEWAY_UPGRADE_V1,
-        "s6-gw-fail-rollback",
-        json!({
-            "manifest_json": gw_manifest,
-            "manifest_sig": gw_sig,
-            "trust_roots": roots,
-            "binary": vpnd_bin_path.display().to_string(),
-            "health_timeout_ms": 10
-        }),
-    )
-    .await;
-    assert_eq!(gw_fail_kind, TerminalKind::Failed);
-    assert_eq!(gw_fail_reason.as_deref(), Some("SW_VPN_UPGRADE"));
-    {
-        let cmds = gateway_runner.commands.lock().expect("lock");
-        assert!(
-            cmds.iter()
-                .any(|c| c.join(" ").contains("sw-vpnd.previous")),
-            "gateway rollback script must execute"
-        );
-    }
-    let gw_ev_raw = std::fs::read_to_string(&gateway_evidence_path).expect("gateway evidence");
-    let gw_ev: Value =
-        serde_json::from_str(gw_ev_raw.lines().last().expect("evidence line")).expect("json");
-    assert_eq!(gw_ev["schema_version"], json!(1));
-    assert_eq!(gw_ev["kind"], json!("gateway.upgrade.rolled_back"));
-    assert_eq!(gw_ev["to_version"], json!("v1.2.0"));
-    assert_eq!(gw_ev["target"], json!("gw.s6.ts.net"));
-    assert_eq!(gw_ev["rollback_ok"], json!(true));
 }

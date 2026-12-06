@@ -1,7 +1,7 @@
 # The Go build, test, vet, lint, fuzz, vulncheck and cross-compile targets, and install.
 # Included by root Makefile; recipes run at the repository root.
 
-.PHONY: fmt tidy-check fuzz test test-race test-installer test-host-role vet lint vulncheck build build-machined build-all build-cross swd-dist guestd-dist vpn-build vpn-helper openvpn quick cli-smoke install install-local dev-install go-test-times
+.PHONY: fmt tidy-check fuzz test test-race test-installer test-host-role vet lint vulncheck build build-machined build-all build-cross swd-dist guestd-dist vpn-build openvpn quick cli-smoke install install-local dev-install go-test-times
 
 fmt:
 	@for mod in $(GO_MODULES); do \
@@ -123,8 +123,6 @@ build-cross:
 	@if [ -n "$(SOMEWHERE_CODESIGN_IDENTITY)" ]; then codesign --force --sign "$(SOMEWHERE_CODESIGN_IDENTITY)" --identifier dev.fairlycertain.somewhere.sw-machined dist/darwin-arm64/sw-machined && codesign --verify --strict dist/darwin-arm64/sw-machined; fi
 	CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 $(GO) -C runtime build -trimpath -ldflags '$(LDFLAGS)' -o "$(CURDIR)/dist/darwin-arm64/sw-vpnd" ./cmd/sw-vpnd
 	@if [ -n "$(SOMEWHERE_CODESIGN_IDENTITY)" ]; then codesign --force --sign "$(SOMEWHERE_CODESIGN_IDENTITY)" --identifier dev.fairlycertain.somewhere.sw-vpnd dist/darwin-arm64/sw-vpnd && codesign --verify --strict dist/darwin-arm64/sw-vpnd; fi
-	CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 $(GO) -C runtime build -trimpath -ldflags '$(LDFLAGS)' -o "$(CURDIR)/dist/darwin-arm64/sw-vpn-helper" ./cmd/sw-vpn-helper
-	@if [ -n "$(SOMEWHERE_CODESIGN_IDENTITY)" ]; then codesign --force --sign "$(SOMEWHERE_CODESIGN_IDENTITY)" --identifier dev.fairlycertain.somewhere.sw-vpn-helper dist/darwin-arm64/sw-vpn-helper && codesign --verify --strict dist/darwin-arm64/sw-vpn-helper; fi
 	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 $(GO) -C runtime build -trimpath -ldflags '$(LDFLAGS)' -o "$(CURDIR)/dist/linux-arm64/sw-vpnd" ./cmd/sw-vpnd
 	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 $(GO) -C runtime build -trimpath -ldflags '$(LDFLAGS)' -o "$(CURDIR)/dist/linux-amd64/sw-vpnd" ./cmd/sw-vpnd
 	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 $(GO) -C runtime build -trimpath -ldflags '$(LDFLAGS)' -o "$(CURDIR)/dist/linux-arm64/sw-machined" ./cmd/sw-machined
@@ -165,12 +163,7 @@ vpn-build: build
 	mkdir -p runtime/bin
 	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 $(GO) -C runtime build -trimpath -ldflags '$(LDFLAGS)' -o "$(CURDIR)/runtime/bin/sw-vpnd-linux-amd64" ./cmd/sw-vpnd
 
-# The native gateway's root helper, for this Mac.
-vpn-helper:
-	mkdir -p runtime/bin
-	CGO_ENABLED=0 $(GO) -C runtime build -trimpath -ldflags '$(LDFLAGS)' -o "$(CURDIR)/runtime/bin/sw-vpn-helper" ./cmd/sw-vpn-helper
-
-# OpenVPN for the native gateway, with OpenSSL, LZO and LZ4 linked in. Pins live in the script.
+# OpenVPN for the multi-VPN daemon, with OpenSSL, LZO and LZ4 linked in. Pins live in the script.
 openvpn:
 	./tools/scripts/build-openvpn.sh dist/openvpn
 	@if [ "$$($(GO) env GOOS)" = darwin ] && [ -x dist/openvpn/openvpn ]; then \
@@ -203,8 +196,7 @@ install-local:
 	$(MAKE) build-all
 	./dist/$$($(GO) env GOOS)-$$($(GO) env GOARCH)/somewhere update --from dist
 	@if [ "$$($(GO) env GOOS)" = darwin ]; then \
-		$(MAKE) vpn-helper && dir="$$(dirname "$$(command -v somewhere)")" && \
-		install -m 0755 runtime/bin/sw-vpn-helper "$$dir/sw-vpn-helper" && \
+		dir="$$(dirname "$$(command -v somewhere)")" && \
 		install -m 0755 dist/darwin-arm64/sw-vpnd "$$dir/sw-vpnd" && \
 		if [ -x dist/openvpn/openvpn ]; then install -m 0755 dist/openvpn/openvpn "$$dir/sw-openvpn"; fi; \
 	fi

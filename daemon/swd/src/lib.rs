@@ -72,17 +72,14 @@ pub mod tickets;
 pub mod updates;
 mod variant_registration;
 pub mod vpn;
-pub mod vpn_boat;
 pub mod vpn_discover;
 mod vpn_gateway;
 mod vpn_gateway_dns;
 mod vpn_gateway_probes;
-pub mod vpn_ops;
 mod vpn_packs;
 pub mod vpn_profiles;
 mod vpn_profiles_helper;
 mod vpn_profiles_io;
-pub mod vpn_web;
 pub mod web_proxy;
 
 pub use activity::MachineActivityTracker;

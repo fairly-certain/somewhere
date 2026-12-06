@@ -164,8 +164,8 @@ func TestManifestCanonicalizationForwardCompatAndWriteLayouts(t *testing.T) {
 	if mDist.Platforms["linux-amd64"].Components["sw-machined"].Privileged != true {
 		t.Fatal("linux sw-machined must be privileged")
 	}
-	if mDist.Platforms["darwin-arm64"].Components["sw-vpn-helper"].Privileged != true {
-		t.Fatal("darwin sw-vpn-helper must be privileged")
+	if _, ok := mDist.Platforms["darwin-arm64"].Components["sw-vpn-helper"]; ok {
+		t.Fatal("darwin manifest must not include retired sw-vpn-helper")
 	}
 	if mDist.Platforms["darwin-arm64"].Components["sw-machined"].Privileged != false {
 		t.Fatal("darwin sw-machined must not be privileged")

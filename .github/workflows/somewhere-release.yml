@@ -133,9 +133,6 @@ jobs:
             -ldflags "${ldflags}" \
             -o "${PWD}/${out_dir}/sw" ./cmd/sw
           runtime_bins=(sw-vpnd sw-machined)
-          if [ "${{ matrix.goos }}" = darwin ]; then
-            runtime_bins+=(sw-vpn-helper)
-          fi
           for bin in "${runtime_bins[@]}"; do
             CGO_ENABLED=0 GOOS=${{ matrix.goos }} GOARCH=${{ matrix.goarch }} go -C runtime build \
               -trimpath \
@@ -195,7 +192,7 @@ jobs:
           IDENTITY: ${{ vars.SOMEWHERE_CODESIGN_IDENTITY }}
         run: |
           test -n "${IDENTITY}" || { echo "::error::set the SOMEWHERE_CODESIGN_IDENTITY repository variable"; exit 1; }
-          for member in somewhere sw swd sw-vpnd sw-machined sw-vpn-helper sw-broker sw-conform; do
+          for member in somewhere sw swd sw-vpnd sw-machined sw-broker sw-conform; do
             ident="dev.fairlycertain.somewhere.${member}"
             bin="dist/darwin-arm64/${member}"
             codesign --force --sign "${IDENTITY}" --identifier "${ident}" "${bin}"
@@ -259,10 +256,6 @@ jobs:
             --arg commit "${COMMIT}" \
             '.version == $version and .commit == $commit and .modified == false' \
             <<<"$payload"
-      - name: Verify macOS VPN helper identity
-        if: matrix.goos == 'darwin'
-        run: |
-          ./dist/darwin-arm64/sw-vpn-helper version | grep -F "sw-vpn-helper ${TAG}, "
       - name: Verify guest control identity and protocol
         if: matrix.goos == 'linux'
         run: |
@@ -306,8 +299,6 @@ jobs:
           members=(somewhere sw swd sw-vpnd sw-machined sw-broker sw-conform)
           if [ "${{ matrix.goos }}" = linux ]; then
             members+=(sw-guestd sw-kind-docker)
-          elif [ "${{ matrix.goos }}" = darwin ]; then
-            members+=(sw-vpn-helper)
           fi
           for member in "${members[@]}"; do
             archive="${member}_${{ matrix.goos }}_${{ matrix.goarch }}.tar.gz"
@@ -325,8 +316,6 @@ jobs:
           members=(somewhere sw swd sw-vpnd sw-machined sw-broker sw-conform)
           if [ "${{ matrix.goos }}" = linux ]; then
             members+=(sw-guestd sw-kind-docker)
-          elif [ "${{ matrix.goos }}" = darwin ]; then
-            members+=(sw-vpn-helper)
           fi
           assets=()
           for member in "${members[@]}"; do
@@ -363,7 +352,7 @@ jobs:
         run: |
           rm -rf release-assets
           patterns=()
-          for member in somewhere sw swd sw-vpnd sw-machined sw-broker sw-conform sw-guestd sw-kind-docker sw-vpn-helper; do
+          for member in somewhere sw swd sw-vpnd sw-machined sw-broker sw-conform sw-guestd sw-kind-docker; do
             patterns+=(--pattern "${member}_*.tar.gz" --pattern "${member}_*.tar.gz.sha256")
           done
           gh release download "${TAG}" \
@@ -399,7 +388,6 @@ jobs:
             sw-kind-docker_linux_amd64.tar.gz
             sw-guestd_linux_arm64.tar.gz
             sw-kind-docker_linux_arm64.tar.gz
-            sw-vpn-helper_darwin_arm64.tar.gz
           )
           expected_with_sums=()
           for archive in "${expected_list[@]}"; do
@@ -529,8 +517,7 @@ jobs:
             sw-broker_darwin_arm64 sw-broker_linux_amd64 sw-broker_linux_arm64 \
             sw-conform_darwin_arm64 sw-conform_linux_amd64 sw-conform_linux_arm64 \
             sw-guestd_linux_amd64 sw-guestd_linux_arm64 \
-            sw-kind-docker_linux_amd64 sw-kind-docker_linux_arm64 \
-            sw-vpn-helper_darwin_arm64; do
+            sw-kind-docker_linux_amd64 sw-kind-docker_linux_arm64; do
             gh release delete-asset "${TAG}" "${sum}.tar.gz.sha256" \
               --repo "${REPO}" --yes
           done
@@ -566,8 +553,7 @@ jobs:
             sw-guestd_linux_amd64.tar.gz \
             sw-kind-docker_linux_amd64.tar.gz \
             sw-guestd_linux_arm64.tar.gz \
-            sw-kind-docker_linux_arm64.tar.gz \
-            sw-vpn-helper_darwin_arm64.tar.gz | LC_ALL=C sort)"
+            sw-kind-docker_linux_arm64.tar.gz | LC_ALL=C sort)"
           actual_assets="$(gh release view "${TAG}" \
             --repo "${REPO}" \
             --json assets,isDraft \

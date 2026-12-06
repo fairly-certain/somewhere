@@ -30,11 +30,7 @@ TRUST_ROOTS = "clients/cli/pkg/updater/official_trust_roots.json"
 INSTALLER = "tools/scripts/install-somewhere.sh"
 # Fingerprint of the dedicated Epoch-0 OpenSSH Ed25519 release key.
 EPOCH_0_FINGERPRINT = "SHA256:LXBA1DsGnAa2woGHlYWwaFYlcQ+Tzu2r8aBE4DNu97k"
-SANDBOX_EXAMPLES = {
-    "clients/cli/pkg/cli/vpn_boat.go",
-    "runtime/internal/runtimecli/vpn_boat.go",
-    "daemon/swd/src/vpn_boat.rs",
-}
+SANDBOX_EXAMPLES = set()
 
 # Accept the example range used by older peer wire samples, including .10 and .11.
 CAPTURE_RULES = (

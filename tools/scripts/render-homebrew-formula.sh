@@ -246,7 +246,6 @@ EOF
       sw-conform
       sw-guestd
       sw-machined
-      sw-vpn-helper
       sw-vpnd
     ].each do |helper|
       bin.install helper if File.exist?(helper)

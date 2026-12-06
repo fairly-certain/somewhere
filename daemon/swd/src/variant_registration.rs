@@ -1,11 +1,9 @@
 //! Registers typed variants that still use the existing wire schemas and handlers.
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use serde_json::Value;
 use sw_kernel::describe::Describe;
-use sw_kernel::{Effect, Execute, SchemaDoc};
+use sw_kernel::{Effect, Execute};
 use sw_verb::{NoHistory, Variant};
 
 pub(crate) struct VariantRegistration {
@@ -33,14 +31,4 @@ impl VariantRegistration {
     pub(crate) fn describe(&self) -> Describe {
         (self.describe)()
     }
-}
-
-pub(crate) fn schema_arguments(schema: &SchemaDoc) -> BTreeMap<String, String> {
-    let Some(props) = schema.value().get("properties").and_then(Value::as_object) else {
-        return BTreeMap::new();
-    };
-    props
-        .iter()
-        .filter_map(|(k, v)| Some((k.clone(), v.get("description")?.as_str()?.to_owned())))
-        .collect()
 }

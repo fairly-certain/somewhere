@@ -1,14 +1,17 @@
 package tsgateway
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"net/http"
 	"net/netip"
 	"sort"
 	"strings"
-
-	"github.com/fairly-certain/somewhere/runtime/internal/workvpn"
+	"time"
 )
 
 // Typed drift reason codes surfaced by AuditSplitDNS and vpn.gateway.reconcile.v1.
@@ -235,6 +238,59 @@ func AuditSplitDNS(
 	return report
 }
 
+// TailscaleAPIClient calls the Tailscale v2 Split DNS API with an explicit bearer token.
+type TailscaleAPIClient struct {
+	Base   string
+	Client *http.Client
+	token  string
+}
+
+// NewTailscaleAPIClient builds a TailscaleAPIClient authenticated with an explicit
+// API key or short-lived OAuth access token.
+func NewTailscaleAPIClient(base string, client *http.Client, token string) (*TailscaleAPIClient, error) {
+	trimmed := strings.TrimSpace(token)
+	if trimmed == "" {
+		return nil, errors.New("tailscale API token is empty")
+	}
+	if client == nil {
+		client = http.DefaultClient
+	}
+	return &TailscaleAPIClient{Base: strings.TrimSuffix(base, "/"), Client: client, token: trimmed}, nil
+}
+
+// SetSplitDNS points each domain at its nameservers, leaving unrelated domains untouched.
+func (a *TailscaleAPIClient) SetSplitDNS(ctx context.Context, domains map[string][]string) error {
+	data, err := json.Marshal(domains)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	request, err := http.NewRequestWithContext(ctx, http.MethodPatch, a.Base+"/api/v2/tailnet/-/dns/split-dns", bytes.NewReader(data))
+	if err != nil {
+		return err
+	}
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set("Authorization", "Bearer "+a.token)
+	response, err := a.Client.Do(request)
+	if err != nil {
+		return fmt.Errorf("the Tailscale API is unreachable: %w", err)
+	}
+	defer func() { _ = response.Body.Close() }()
+	body, err := io.ReadAll(io.LimitReader(response.Body, 4<<20))
+	if err != nil {
+		return err
+	}
+	if response.StatusCode/100 != 2 {
+		var problem struct {
+			Message string `json:"message"`
+		}
+		_ = json.Unmarshal(body, &problem)
+		return fmt.Errorf("tailscale API PATCH /api/v2/tailnet/-/dns/split-dns returned %d %s", response.StatusCode, problem.Message)
+	}
+	return nil
+}
+
 // ReconcileResult summarizes the Split DNS patch applied by ReconcileSplitDNS.
 type ReconcileResult struct {
 	TargetIP string   `json:"target_ip,omitempty"`
@@ -246,7 +302,7 @@ type ReconcileResult struct {
 // is empty) through Tailscale's Split DNS PATCH API without disturbing unrelated domains.
 func ReconcileSplitDNS(
 	ctx context.Context,
-	api *workvpn.TailscaleAPI,
+	api *TailscaleAPIClient,
 	domains []string,
 	targetIP string,
 ) (ReconcileResult, error) {

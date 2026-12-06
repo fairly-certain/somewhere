@@ -69,7 +69,7 @@ mod tests {
     fn base_upsert(id: &str) -> ProfileUpsertRequest {
         ProfileUpsertRequest {
             id: id.into(),
-            driver: VpnDriver::WireGuard,
+            driver: Some(VpnDriver::WireGuard),
             config_content: None,
             config_file: None,
             target: None,
@@ -84,15 +84,15 @@ mod tests {
             clear_otp_binding: false,
             password_binding: None,
             clear_password_binding: false,
-            domains: Vec::new(),
-            routes: Vec::new(),
-            dns: Vec::new(),
+            domains: Some(Vec::new()),
+            routes: Some(Vec::new()),
+            dns: Some(Vec::new()),
             synthetic_prefix: None,
             socks_listen: None,
             http_listen: None,
             mtu: None,
-            priority: 10,
-            enabled: true,
+            priority: Some(10),
+            enabled: Some(true),
             make_default: false,
         }
     }
@@ -115,7 +115,7 @@ mod tests {
             "10.0.0.0/8/16",
         ] {
             let mut req = base_upsert("bad-routes");
-            req.routes = vec![bad_route.into()];
+            req.routes = Some(vec![bad_route.into()]);
             let err = store
                 .upsert(req)
                 .await
@@ -147,7 +147,7 @@ mod tests {
         let store = HostVpnProfileStore::new(dir.path(), Arc::new(FixedClock), Vec::new());
 
         let mut p1 = base_upsert("corp-a");
-        p1.routes = vec!["10.42.0.0/16".into(), "fd00:1::/48".into()];
+        p1.routes = Some(vec!["10.42.0.0/16".into(), "fd00:1::/48".into()]);
         p1.synthetic_prefix = Some("100.64.0.0/16".into());
         store.upsert(p1).await.expect("first valid profile");
 

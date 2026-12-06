@@ -134,7 +134,7 @@ func NewRootCommand(deps Dependencies) *cobra.Command {
 	machineCmd := &cobra.Command{Use: "machine", Short: "Runtime machine base inspection", Args: cobra.NoArgs}
 	machineCmd.AddCommand(newMachineBase(options))
 
-	root.AddCommand(hostCmd, machineCmd, newVPNCommand(options), newInternalCommand(), newVersionCommand(options))
+	root.AddCommand(hostCmd, machineCmd, newInternalCommand(), newVersionCommand(options))
 	installUsageErrors(root)
 	return root
 }

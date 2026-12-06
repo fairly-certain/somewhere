@@ -71,6 +71,50 @@ fn default_true() -> bool {
     true
 }
 
+fn convert_config_driver(driver: sw_config::VpnDriver) -> VpnDriver {
+    match driver {
+        sw_config::VpnDriver::OpenVpn => VpnDriver::OpenVpn,
+        sw_config::VpnDriver::WireGuard => VpnDriver::WireGuard,
+        sw_config::VpnDriver::Tailscale => VpnDriver::Tailscale,
+        sw_config::VpnDriver::OpenConnect => VpnDriver::OpenConnect,
+        sw_config::VpnDriver::HostInterface => VpnDriver::HostInterface,
+    }
+}
+
+impl StoredConfigProfile {
+    /// Converts a declarative `[vpns.<id>]` profile from `config.toml` / `forge.yaml` into
+    /// a [`StoredConfigProfile`] so `vpn.observe.v1` and `vpn.profiles.observe.v1` include
+    /// declarative profiles alongside `vpns.yaml`.
+    #[must_use]
+    pub(crate) fn from_config_profile(id: String, prof: &sw_config::VpnProfile) -> Self {
+        Self {
+            id,
+            driver: convert_config_driver(prof.driver),
+            config_file: prof.config_file.clone(),
+            target: prof.target.clone(),
+            protocol: prof.protocol.clone(),
+            routing_mode: Some(prof.routing_mode.as_str().to_owned()),
+            state_dir: None,
+            control_socket: None,
+            domains: prof.domains.clone(),
+            routes: prof.routes.clone(),
+            dns: prof.dns.clone(),
+            synthetic_prefix: prof.synthetic_prefix.clone(),
+            socks_listen: prof.socks_listen.clone(),
+            http_listen: prof.http_listen.clone(),
+            auth_file: None,
+            mfa_mode: None,
+            otp_binding: prof.otp_binding.clone(),
+            password_binding: prof.password_binding.clone(),
+            openvpn_binary: prof.openvpn_binary.clone(),
+            remote: None,
+            mtu: None,
+            priority: prof.priority,
+            enabled: prof.enabled,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(crate) struct AuthFile {
     #[serde(default, skip_serializing_if = "String::is_empty")]

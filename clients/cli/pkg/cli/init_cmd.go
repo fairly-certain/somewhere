@@ -653,3 +653,8 @@ func registerCodingMCPConfig(configPath, binaryPath string) error {
 	}
 	return nil
 }
+
+func fileExists(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && info.Mode().IsRegular()
+}

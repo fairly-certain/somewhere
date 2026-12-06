@@ -15,11 +15,12 @@ import (
 
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/capability"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/contract"
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/kernel"
 )
 
-// startMultiVPNFakeDaemon serves a minimal forged HTTP-over-Unix socket handling
+// startMultiVPNFakeDaemon serves a minimal swd HTTP-over-Unix socket handling
 // GET /v1/views/vpn (with multi-VPN profile rows) and POST /v1/intents + GET /v1/operations/{id}
-// for vpn.on.v1 / vpn.off.v1.
+// for vpn.profile.disconnect.v1, vpn.profile.delete.v1, and vpn.profile.switch-default.v1.
 func startMultiVPNFakeDaemon(t *testing.T) (socketPath string, calls *[]map[string]any, mu *sync.Mutex) {
 	t.Helper()
 	dir, err := os.MkdirTemp("/tmp", "forge-mvpn-")
@@ -51,14 +52,22 @@ func startMultiVPNFakeDaemon(t *testing.T) (socketPath string, calls *[]map[stri
 			"rows": []map[string]any{{"id": "dmn_01", "epoch": 1, "build": "test"}},
 		})
 	})
-	const switchSchema = `{"additionalProperties":false,"properties":{"vpn":{"type":["string","null"]}},"type":"object"}`
-	const switchSchemaDigest = "sha256:c5dbcb3eb47c644fb8a1279d0d87b0436351d7a53a900bae8ba4c9767274d091"
+	profileIDSchemaDoc := map[string]any{
+		"additionalProperties": false,
+		"properties":           map[string]any{"id": map[string]any{"type": "string"}},
+		"required":             []string{"id"},
+		"type":                 "object",
+	}
+	profileIDSchemaDigest, err := kernel.DigestOf(profileIDSchemaDoc)
+	if err != nil {
+		t.Fatal(err)
+	}
 	mux.HandleFunc("GET /v1/schemas/{digest}", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"digest":  switchSchemaDigest,
+			"digest":  profileIDSchemaDigest,
 			"dialect": "https://json-schema.org/draft/2020-12/schema",
-			"schema":  json.RawMessage(switchSchema),
+			"schema":  profileIDSchemaDoc,
 			"limits":  map[string]any{"max_bytes": 65536, "max_depth": 32, "max_validate_ms": 100, "remote_refs": false},
 		})
 	})
@@ -67,8 +76,9 @@ func startMultiVPNFakeDaemon(t *testing.T) (socketPath string, calls *[]map[stri
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"view": "registry",
 			"rows": []map[string]any{
-				{"capability": capability.VpnOffV1, "schema_in": switchSchemaDigest},
-				{"capability": capability.VpnOnV1, "schema_in": switchSchemaDigest},
+				{"capability": capability.VpnProfileDisconnectV1, "schema_in": profileIDSchemaDigest},
+				{"capability": capability.VpnProfileDeleteV1, "schema_in": profileIDSchemaDigest},
+				{"capability": capability.VpnProfileSwitchDefaultV1, "schema_in": profileIDSchemaDigest},
 			},
 		})
 	})
@@ -77,12 +87,12 @@ func startMultiVPNFakeDaemon(t *testing.T) (socketPath string, calls *[]map[stri
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"view": "vpn",
 			"rows": []map[string]any{
-				{"current": map[string]any{"kind": "placement", "placement": map[string]any{"contract_version": 8, "placement": "native"}}},
+				{"current": map[string]any{"kind": "placement", "placement": map[string]any{"contract_version": 9, "mode": "managed", "gateway_placement": "local-linux"}}},
 				{
 					"current": map[string]any{
 						"kind": "profile:work",
 						"profile": map[string]any{
-							"id": "work", "driver": "openvpn", "placement": "native",
+							"id": "work", "driver": "openvpn", "placement": "userspace",
 							"default": true, "state": "connected", "enabled": true,
 							"domains": []string{"acme.example"},
 						},
@@ -116,11 +126,7 @@ func startMultiVPNFakeDaemon(t *testing.T) (socketPath string, calls *[]map[stri
 			"arguments":  body.Arguments,
 		})
 		lock.Unlock()
-		vpnName, _ := body.Arguments["vpn"].(string)
-		state := "off"
-		if body.Capability == capability.VpnOnV1 {
-			state = "on"
-		}
+		profileID, _ := body.Arguments["id"].(string)
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusAccepted)
 		_ = json.NewEncoder(w).Encode(map[string]any{
@@ -128,11 +134,11 @@ func startMultiVPNFakeDaemon(t *testing.T) (socketPath string, calls *[]map[stri
 			"capability": body.Capability,
 			"state":      "succeeded",
 			"result": map[string]any{
-				"summary": "VPN " + vpnName + " is " + state,
-				"machine": map[string]any{
-					"vpn":    vpnName,
-					"state":  state,
-					"detail": "VPN " + vpnName + " is " + state,
+				"summary": "VPN profile " + profileID + " updated",
+				"profile": map[string]any{
+					"id":     profileID,
+					"driver": "wireguard",
+					"state":  "disconnected",
 				},
 			},
 		})
@@ -147,22 +153,18 @@ func startMultiVPNFakeDaemon(t *testing.T) (socketPath string, calls *[]map[stri
 		lock.Unlock()
 		capName, _ := last["capability"].(string)
 		args, _ := last["arguments"].(map[string]any)
-		vpnName, _ := args["vpn"].(string)
-		state := "off"
-		if capName == capability.VpnOnV1 {
-			state = "on"
-		}
+		profileID, _ := args["id"].(string)
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"id":         "op_vpn_1",
 			"capability": capName,
 			"state":      "succeeded",
 			"result": map[string]any{
-				"summary": "VPN " + vpnName + " is " + state,
-				"machine": map[string]any{
-					"vpn":    vpnName,
-					"state":  state,
-					"detail": "VPN " + vpnName + " is " + state,
+				"summary": "VPN profile " + profileID + " updated",
+				"profile": map[string]any{
+					"id":     profileID,
+					"driver": "wireguard",
+					"state":  "disconnected",
 				},
 			},
 		})
@@ -187,10 +189,10 @@ func runVPNCLICommand(t *testing.T, sock string, args ...string) (string, error)
 	return stdout.String(), err
 }
 
-func TestVPNListAndPerProfileSwitchThroughDaemon(t *testing.T) {
+func TestVPNListAndProfileOperationsThroughDaemon(t *testing.T) {
 	sock, calls, mu := startMultiVPNFakeDaemon(t)
 
-	// 1. `forge vpn list` renders aligned table with all simultaneous profiles.
+	// 1. `sw vpn list` renders aligned table with all simultaneous profiles.
 	out, err := runVPNCLICommand(t, sock, "vpn", "list")
 	if err != nil {
 		t.Fatalf("vpn list: %v", err)
@@ -201,7 +203,7 @@ func TestVPNListAndPerProfileSwitchThroughDaemon(t *testing.T) {
 		}
 	}
 
-	// 2. `forge vpn list --output json` decodes structured profiles.
+	// 2. `sw vpn list --output json` decodes structured profiles.
 	jsonOut, err := runVPNCLICommand(t, sock, "--output", "json", "vpn", "list")
 	if err != nil {
 		t.Fatalf("vpn list --output json: %v", err)
@@ -211,31 +213,30 @@ func TestVPNListAndPerProfileSwitchThroughDaemon(t *testing.T) {
 		t.Fatalf("decoded profiles=%+v err=%v", profiles, err)
 	}
 
-	// 3. `forge vpn off client-b` and `forge vpn on client-b` forward {"vpn": "client-b"}.
-	if _, err := runVPNCLICommand(t, sock, "vpn", "off", "client-b"); err != nil {
-		t.Fatalf("vpn off client-b: %v", err)
+	// 3. `sw vpn disconnect client-b`, `sw vpn default client-b`, `sw vpn delete client-b` route via typed multi-VPN verbs.
+	if _, err := runVPNCLICommand(t, sock, "vpn", "disconnect", "client-b"); err != nil {
+		t.Fatalf("vpn disconnect client-b: %v", err)
 	}
-	if _, err := runVPNCLICommand(t, sock, "vpn", "on", "client-b"); err != nil {
-		t.Fatalf("vpn on client-b: %v", err)
+	if _, err := runVPNCLICommand(t, sock, "vpn", "default", "client-b"); err != nil {
+		t.Fatalf("vpn default client-b: %v", err)
 	}
-	// 4. `forge vpn off` with no args forwards {} (backwards compatible).
-	if _, err := runVPNCLICommand(t, sock, "vpn", "off"); err != nil {
-		t.Fatalf("vpn off: %v", err)
+	if _, err := runVPNCLICommand(t, sock, "vpn", "delete", "client-b"); err != nil {
+		t.Fatalf("vpn delete client-b: %v", err)
 	}
 
 	mu.Lock()
 	defer mu.Unlock()
 	if len(*calls) != 3 {
-		t.Fatalf("want 3 switch calls, got %d", len(*calls))
+		t.Fatalf("want 3 calls, got %d", len(*calls))
 	}
-	if (*calls)[0]["capability"] != capability.VpnOffV1 || (*calls)[0]["arguments"].(map[string]any)["vpn"] != "client-b" {
+	if (*calls)[0]["capability"] != capability.VpnProfileDisconnectV1 || (*calls)[0]["arguments"].(map[string]any)["id"] != "client-b" {
 		t.Fatalf("call 0 = %#v", (*calls)[0])
 	}
-	if (*calls)[1]["capability"] != capability.VpnOnV1 || (*calls)[1]["arguments"].(map[string]any)["vpn"] != "client-b" {
+	if (*calls)[1]["capability"] != capability.VpnProfileSwitchDefaultV1 || (*calls)[1]["arguments"].(map[string]any)["id"] != "client-b" {
 		t.Fatalf("call 1 = %#v", (*calls)[1])
 	}
-	if _, hasVPN := (*calls)[2]["arguments"].(map[string]any)["vpn"]; hasVPN {
-		t.Fatalf("call 2 should omit vpn for default switch: %#v", (*calls)[2])
+	if (*calls)[2]["capability"] != capability.VpnProfileDeleteV1 || (*calls)[2]["arguments"].(map[string]any)["id"] != "client-b" {
+		t.Fatalf("call 2 = %#v", (*calls)[2])
 	}
 }
 
@@ -299,7 +300,7 @@ func TestVPNSwitchDefaultAndDirectListAgainstMultiControlSocket(t *testing.T) {
 		}
 	}
 
-	// `forge vpn switch client-b --multi-socket <sock>` switches default on the control socket.
+	// `sw vpn switch client-b --multi-socket <sock>` switches default on the control socket.
 	out, err := runVPNCLICommand(t, "/nonexistent", "vpn", "switch", "client-b", "--multi-socket", sock)
 	if err != nil {
 		t.Fatalf("vpn switch client-b: %v", err)
@@ -314,7 +315,7 @@ func TestVPNSwitchDefaultAndDirectListAgainstMultiControlSocket(t *testing.T) {
 		t.Fatalf("manager default = %q, want client-b", gotDefault)
 	}
 
-	// `forge vpn list --multi-socket <sock>` reads directly from the control socket.
+	// `sw vpn list --multi-socket <sock>` reads directly from the control socket.
 	listOut, err := runVPNCLICommand(t, "/nonexistent", "vpn", "list", "--multi-socket", sock)
 	if err != nil {
 		t.Fatalf("vpn list --multi-socket: %v", err)
@@ -378,5 +379,255 @@ func TestSettledResultDecodesTopLevelTypedOutputWithoutMachineWrapper(t *testing
 	}
 	if out.Profile.ID != "work" || out.Profile.State != "connected" {
 		t.Fatalf("unexpected decoded profile: %+v", out.Profile)
+	}
+}
+
+func TestVPNStatusDisplaysExternalModeAndTargets(t *testing.T) {
+	t.Parallel()
+	dir, err := os.MkdirTemp("/tmp", "forge-vpn-ext-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	sock := filepath.Join(dir, "sw-api.sock")
+	var lc net.ListenConfig
+	ln, err := lc.Listen(context.Background(), "unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /v1/views/vpn", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"view": "vpn",
+			"rows": []map[string]any{
+				{
+					"current": map[string]any{
+						"kind": "placement",
+						"placement": map[string]any{
+							"contract_version": 9,
+							"mode":             "external",
+							"external": map[string]any{
+								"state": "reachable",
+								"targets": []map[string]any{
+									{"target": "db.internal:5432", "reachable": true},
+								},
+							},
+						},
+					},
+				},
+			},
+		})
+	})
+	srv := &http.Server{Handler: mux}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Close() })
+
+	textOut, err := runVPNCLICommand(t, sock, "vpn", "status")
+	if err != nil {
+		t.Fatalf("vpn status text: %v", err)
+	}
+	if !strings.Contains(textOut, "vpn: external (reachable)") || !strings.Contains(textOut, "db.internal:5432: reachable") {
+		t.Fatalf("expected external reachable status in:\n%s", textOut)
+	}
+	if strings.Contains(textOut, "unconfigured") {
+		t.Fatalf("external reachable status must not report unconfigured:\n%s", textOut)
+	}
+
+	jsonOut, err := runVPNCLICommand(t, sock, "vpn", "status", "-o", "json")
+	if err != nil {
+		t.Fatalf("vpn status json: %v", err)
+	}
+	var decoded vpnStatusOutput
+	if err := json.Unmarshal([]byte(jsonOut), &decoded); err != nil {
+		t.Fatalf("decode vpn status json: %v\n%s", err, jsonOut)
+	}
+	if decoded.Mode != "external" || decoded.State != "reachable" || decoded.External == nil || len(decoded.External.Targets) != 1 {
+		t.Fatalf("unexpected decoded external status: %+v", decoded)
+	}
+}
+
+func TestVPNStatusPreservesExternalUnreachableAlongsideProfiles(t *testing.T) {
+	t.Parallel()
+	dir, err := os.MkdirTemp("/tmp", "forge-vpn-ext-prof-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	sock := filepath.Join(dir, "sw-api.sock")
+	var lc net.ListenConfig
+	ln, err := lc.Listen(context.Background(), "unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /v1/views/vpn", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"view": "vpn",
+			"rows": []map[string]any{
+				{
+					"current": map[string]any{
+						"kind": "placement",
+						"placement": map[string]any{
+							"contract_version": 9,
+							"mode":             "external",
+							"external": map[string]any{
+								"state": "unreachable",
+								"targets": []map[string]any{
+									{"target": "db.internal:5432", "reachable": false, "error": "connection refused"},
+								},
+							},
+						},
+					},
+				},
+				{
+					"current": map[string]any{
+						"kind": "profile:work",
+						"profile": map[string]any{
+							"id":      "work",
+							"driver":  "openvpn",
+							"state":   "disconnected",
+							"default": true,
+							"enabled": true,
+						},
+					},
+				},
+			},
+		})
+	})
+	srv := &http.Server{Handler: mux}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Close() })
+
+	textOut, err := runVPNCLICommand(t, sock, "vpn", "status")
+	if err != nil {
+		t.Fatalf("vpn status text: %v", err)
+	}
+	for _, want := range []string{"vpn: external (unreachable)", "db.internal:5432: unreachable (connection refused)", "work*"} {
+		if !strings.Contains(textOut, want) {
+			t.Fatalf("expected %q in output:\n%s", want, textOut)
+		}
+	}
+
+	jsonOut, err := runVPNCLICommand(t, sock, "vpn", "status", "-o", "json")
+	if err != nil {
+		t.Fatalf("vpn status json: %v", err)
+	}
+	var decoded vpnStatusOutput
+	if err := json.Unmarshal([]byte(jsonOut), &decoded); err != nil {
+		t.Fatalf("decode vpn status json: %v\n%s", err, jsonOut)
+	}
+	if decoded.Mode != "external" || decoded.State != "unreachable" || len(decoded.Profiles) != 1 {
+		t.Fatalf("unexpected decoded external+profile status: %+v", decoded)
+	}
+}
+
+func TestVPNDomainsRemoveLastSendsEmptyJSONArray(t *testing.T) {
+	t.Parallel()
+	dir, err := os.MkdirTemp("/tmp", "forge-vpn-domrm-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	sock := filepath.Join(dir, "sw-api.sock")
+	var lc net.ListenConfig
+	ln, err := lc.Listen(context.Background(), "unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	openObjSchema := map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"id":      map[string]any{"type": "string"},
+			"driver":  map[string]any{"type": "string"},
+			"domains": map[string]any{"type": "array"},
+			"enabled": map[string]any{"type": "boolean"},
+		},
+	}
+	openObjDigest, err := kernel.DigestOf(openObjSchema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rawBody []byte
+	var mu sync.Mutex
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /v1/daemon", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"view":      "daemon",
+			"arguments": map[string]string{"daemon": "dmn_01"},
+			"rows":      []map[string]any{},
+		})
+	})
+	mux.HandleFunc("GET /v1/views/daemon", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"view": "daemon",
+			"rows": []map[string]any{{"id": "dmn_01", "epoch": 1, "build": "test"}},
+		})
+	})
+	mux.HandleFunc("GET /v1/schemas/{digest}", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"digest":  openObjDigest,
+			"dialect": "https://json-schema.org/draft/2020-12/schema",
+			"schema":  openObjSchema,
+			"limits":  map[string]any{"max_bytes": 65536, "max_depth": 32, "max_validate_ms": 100, "remote_refs": false},
+		})
+	})
+	mux.HandleFunc("GET /v1/views/registry", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"view": "registry",
+			"rows": []map[string]any{
+				{"capability": capability.VpnProfileUpsertV1, "schema_in": openObjDigest},
+			},
+		})
+	})
+	mux.HandleFunc("GET /v1/views/vpn", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"view": "vpn",
+			"rows": []map[string]any{
+				{
+					"current": map[string]any{
+						"kind": "profile:work",
+						"profile": map[string]any{
+							"id": "work", "driver": "openvpn", "default": true, "enabled": true,
+							"state": "connected", "domains": []string{"acme.example"},
+						},
+					},
+				},
+			},
+		})
+	})
+	mux.HandleFunc("POST /v1/intents", func(w http.ResponseWriter, r *http.Request) {
+		var buf bytes.Buffer
+		_, _ = buf.ReadFrom(r.Body)
+		mu.Lock()
+		rawBody = buf.Bytes()
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusAccepted)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id":         "op_dom_rm_1",
+			"capability": capability.VpnProfileUpsertV1,
+			"state":      "succeeded",
+			"result":     map[string]any{"profile": map[string]any{"id": "work", "driver": "openvpn", "domains": []string{}}},
+		})
+	})
+	srv := &http.Server{Handler: mux}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Close() })
+
+	if _, err := runVPNCLICommand(t, sock, "vpn", "domains", "rm", "acme.example"); err != nil {
+		t.Fatalf("vpn domains rm: %v", err)
+	}
+	mu.Lock()
+	got := string(rawBody)
+	mu.Unlock()
+	if !strings.Contains(got, `"domains":[]`) {
+		t.Fatalf("expected non-null empty domains array in intent body, got: %s", got)
 	}
 }

@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use sw_family_vpn::{
     GatewayHostSnapshot, GatewayPlacement, GatewayVerifyOptions, GatewayVerifyReport,
-    ProfileConnectRequest, ProfileUpsertRequest, StoredProfileRow, VpnGatewayController,
+    ProfileConnectRequest, ProfileUpsertRequest, StoredProfileRow, VpnDriver, VpnGatewayController,
     VpnMfaMode, VpnProfileStore, VpnRoutingMode,
 };
 use sw_kernel::EffectFuture;
@@ -54,20 +54,32 @@ impl VpnProfileStore for FakeProfileStore {
             };
             let has_credentials =
                 req.username.is_some() || req.password.is_some() || password_binding.is_some();
+            let prev = map.get(&req.id).cloned();
             let row = StoredProfileRow {
                 id: req.id.clone(),
-                driver: req.driver,
+                driver: req
+                    .driver
+                    .or_else(|| prev.as_ref().map(|p| p.driver))
+                    .unwrap_or(VpnDriver::OpenVpn),
                 placement: "userspace".into(),
                 default: *def == req.id,
                 state: "disconnected".into(),
                 switched_off: false,
-                enabled: req.enabled,
+                enabled: req
+                    .enabled
+                    .unwrap_or_else(|| prev.as_ref().is_none_or(|p| p.enabled)),
                 routing_mode: req.routing_mode.unwrap_or(VpnRoutingMode::SplitGateway),
                 remote: req.target.clone(),
                 protocol: req.protocol.clone(),
-                domains: req.domains,
-                routes: req.routes,
-                dns: req.dns,
+                domains: req
+                    .domains
+                    .unwrap_or_else(|| prev.as_ref().map_or_else(Vec::new, |p| p.domains.clone())),
+                routes: req
+                    .routes
+                    .unwrap_or_else(|| prev.as_ref().map_or_else(Vec::new, |p| p.routes.clone())),
+                dns: req
+                    .dns
+                    .unwrap_or_else(|| prev.as_ref().map_or_else(Vec::new, |p| p.dns.clone())),
                 synthetic_prefix: req.synthetic_prefix,
                 socks_addr: req.socks_listen,
                 http_addr: req.http_listen,

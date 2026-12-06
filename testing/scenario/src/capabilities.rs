@@ -40,7 +40,7 @@ pub const SETUP_CAPABILITIES: &[&str] = &[
     crate::names::MACHINE_SIGNAL,
     sw_names::MACHINE_CHECKPOINT_V1,
     sw_names::MACHINE_REFRESH_V1,
-    sw_names::VPN_CONNECT_V1,
+    sw_names::VPN_PROFILE_CONNECT_V1,
     crate::names::VPN_SETUP_ROOT,
     sw_names::GCLOUD_LOGIN_V1,
     crate::namespace::OBSERVE,

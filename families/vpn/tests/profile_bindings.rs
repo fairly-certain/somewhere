@@ -10,10 +10,10 @@ use sw_compute::{
 };
 use sw_core::{Composer, Daemon, DriverConfig, Open, Started, driver};
 use sw_family_vpn::{
-    GatewayHostSnapshot, GatewayPlacement, Host, Placement, ProfileConnectRequest,
-    ProfileUpsertRequest, Reach, Settings, StoredProfileRow, VpnGatewayController, VpnMfaMode,
-    VpnPackBindingStatus, VpnPackProfileSummary, VpnPackRuleSummary, VpnPackSource, VpnPackSummary,
-    VpnProfileStore, VpnRoutingMode, register,
+    GatewayHostSnapshot, GatewayPlacement, ProfileConnectRequest, ProfileUpsertRequest, Reach,
+    Settings, StoredProfileRow, VpnDriver, VpnGatewayController, VpnMfaMode, VpnPackBindingStatus,
+    VpnPackProfileSummary, VpnPackRuleSummary, VpnPackSource, VpnPackSummary, VpnProfileStore,
+    VpnRoutingMode, register,
 };
 use sw_kernel::policy::{Layer, LayerName, Policy, Saved, SavedPattern};
 use sw_kernel::{
@@ -36,20 +36,6 @@ impl ProcessRunner for NoopRunner {
                 truncated: 0,
             })
         })
-    }
-}
-
-#[derive(Debug)]
-struct FixedHost;
-impl Host for FixedHost {
-    fn placement(&self) -> Result<Placement, String> {
-        Ok(Placement::Userspace)
-    }
-    fn switched_off(&self) -> bool {
-        false
-    }
-    fn record_switch(&self, _off: bool) -> Result<(), String> {
-        Ok(())
     }
 }
 
@@ -94,20 +80,32 @@ impl VpnProfileStore for RecordingProfileStore {
             };
             let has_credentials =
                 req.username.is_some() || req.password.is_some() || password_binding.is_some();
+            let prev = map.get(&req.id).cloned();
             let row = StoredProfileRow {
                 id: req.id.clone(),
-                driver: req.driver,
+                driver: req
+                    .driver
+                    .or_else(|| prev.as_ref().map(|p| p.driver))
+                    .unwrap_or(VpnDriver::OpenVpn),
                 placement: "userspace".into(),
                 default: req.make_default || map.is_empty(),
                 state: "disconnected".into(),
                 switched_off: false,
-                enabled: req.enabled,
+                enabled: req
+                    .enabled
+                    .unwrap_or_else(|| prev.as_ref().is_none_or(|p| p.enabled)),
                 routing_mode: req.routing_mode.unwrap_or(VpnRoutingMode::SplitGateway),
                 remote: req.target,
                 protocol: req.protocol,
-                domains: req.domains,
-                routes: req.routes,
-                dns: req.dns,
+                domains: req
+                    .domains
+                    .unwrap_or_else(|| prev.as_ref().map_or_else(Vec::new, |p| p.domains.clone())),
+                routes: req
+                    .routes
+                    .unwrap_or_else(|| prev.as_ref().map_or_else(Vec::new, |p| p.routes.clone())),
+                dns: req
+                    .dns
+                    .unwrap_or_else(|| prev.as_ref().map_or_else(Vec::new, |p| p.dns.clone())),
                 synthetic_prefix: req.synthetic_prefix,
                 socks_addr: req.socks_listen,
                 http_addr: req.http_listen,
@@ -347,16 +345,9 @@ fn open_rig_full(
         "2026-12-03T12:00:00Z".parse().expect("ts"),
     ));
     let reach = Reach {
-        placement: Placement::Userspace,
-        gateway: None,
         runner: Arc::new(NoopRunner),
         clock: clock.clone(),
-        host: Arc::new(FixedHost),
-        steps: None,
-        guards: false,
-        contract_version: 8,
-        profiles: BTreeMap::new(),
-        default_vpn: "work".into(),
+        contract_version: 9,
         multi_gateway: None,
         profile_store: Some(store),
         secrets: Some(secrets),

@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bufio"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,7 +14,27 @@ import (
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/contract"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/runner"
 	"github.com/spf13/cobra"
+	"golang.org/x/term"
 )
+
+func readTTY(cmd *cobra.Command, prompt string, hidden bool) (string, error) {
+	tty, err := os.OpenFile("/dev/tty", os.O_RDWR, 0)
+	if err != nil {
+		return "", fmt.Errorf("run this command in your own terminal: %w", err)
+	}
+	defer func() { _ = tty.Close() }()
+	_, _ = fmt.Fprint(cmd.ErrOrStderr(), prompt)
+	var value []byte
+	if hidden {
+		value, err = term.ReadPassword(int(tty.Fd()))
+		_, _ = fmt.Fprintln(cmd.ErrOrStderr())
+	} else {
+		var line string
+		line, err = bufio.NewReader(tty).ReadString('\n')
+		value = []byte(line)
+	}
+	return strings.TrimSpace(string(value)), err
+}
 
 type accountFieldSpec struct {
 	name   string

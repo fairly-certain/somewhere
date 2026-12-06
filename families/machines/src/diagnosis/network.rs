@@ -142,12 +142,12 @@ pub fn network(inputs: &NetworkInputs) -> Diagnosis {
     }
     let mut findings = Vec::new();
     let mut connect = capability(
-        "Connect the work VPN",
-        sw_names::VPN_CONNECT_V1,
+        "Connect the work VPN profile",
+        sw_names::VPN_PROFILE_CONNECT_V1,
         "idempotent_write",
         "The person enters the code where they act; Somewhere never takes it.",
     );
-    connect.prerequisites = vec!["the VPN gateway is set up".into()];
+    connect.prerequisites = vec!["a VPN profile is configured in the vpn View".into()];
     let (unresolved, unreachable): (Vec<&str>, Vec<&str>) = match &inputs.routes {
         Ok((_, destinations)) => (
             destinations
@@ -181,7 +181,7 @@ pub fn network(inputs: &NetworkInputs) -> Diagnosis {
             cause: "dns_failure".into(),
             detail: format!("The tunnel is up or not needed, and {} do not resolve on this host: split DNS or the resolver, not the route.", unresolved.join(", ")),
             based_on: unresolved.iter().map(|n| format!("dns.{n}")).collect(),
-            recoveries: vec![command("Read the VPN readiness steps", "sw readiness vpn", "repeatable_read", "The split DNS step says whether the company domains resolve through the tunnel.")],
+            recoveries: vec![command("Verify Split-Tunnel Gateway and DNS", "sw vpn gateway verify", "repeatable_read", "Checks Tailscale Split DNS, resolver precedence, and live data-plane reachability.")],
         }),
         (_, Ok((mode, _))) if tunnel_up && !unreachable.is_empty() => findings.push(Finding {
             cause: "route_failure".into(),
@@ -241,7 +241,7 @@ mod tests {
         assert_eq!(causes, ["vpn_login_required", "account_registry_rejected"]);
         assert_eq!(
             found.findings[0].recoveries[0].capability.as_deref(),
-            Some("vpn.connect.v1")
+            Some("vpn.profile.connect.v1")
         );
         inputs.tunnel = Ok(Tunnel {
             state: "on".into(),

@@ -11,7 +11,6 @@ use sw_kernel_types::{
 use sw_verb::{Answer, Asks, Described, IdempotentWrite, Interactive, Ran, Verb};
 
 use crate::Family;
-use crate::connect::{CODE_EXPIRY, CONNECT_LIMIT};
 use crate::failure::{VpnFailure, reason};
 use crate::profile_store::{
     ProfileConnectRequest, ProfileIdArguments, ProfileStateResult, VpnProfileStore,
@@ -19,6 +18,10 @@ use crate::profile_store::{
 };
 use crate::profile_verbs::{require_store, view_rows};
 
+/// How long a 2FA code prompt remains valid before expiring.
+pub(crate) const CODE_EXPIRY: SignedDuration = SignedDuration::from_mins(5);
+/// Maximum time allowed for a profile connect attempt to reach connected.
+pub(crate) const CONNECT_LIMIT: SignedDuration = SignedDuration::from_mins(10);
 const PROFILE_POLL: SignedDuration = SignedDuration::from_secs(1);
 const PROFILE_CODE_CHECK: SignedDuration = SignedDuration::from_secs(5);
 

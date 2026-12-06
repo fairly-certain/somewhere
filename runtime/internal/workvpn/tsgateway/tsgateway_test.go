@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/fairly-certain/somewhere/runtime/internal/multivpn"
-	"github.com/fairly-certain/somewhere/runtime/internal/workvpn"
 )
 
 type stubTunnel struct {
@@ -201,7 +200,7 @@ func TestReconcileSplitDNSPatchesAndClearsViaTailscaleAPI(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	api, err := workvpn.NewTailscaleAPIWithToken(srv.URL, srv.Client(), "ts-test-token")
+	api, err := NewTailscaleAPIClient(srv.URL, srv.Client(), "ts-test-token")
 	if err != nil {
 		t.Fatal(err)
 	}

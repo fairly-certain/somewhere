@@ -162,10 +162,6 @@ func TestOperationFailureBuildersAlwaysIncludeOperationID(t *testing.T) {
 		}()},
 		{"actionResult/typed", "op_act_1", func() error { _, err := actionResult(withDetail("op_act_1"), viewMachine{}, "wake"); return err }()},
 		{"actionResult/fallback", "op_act_2", func() error { _, err := actionResult(withoutDetail("op_act_2"), viewMachine{}, "wake"); return err }()},
-		{"vpnSettled/typed", "op_vpn_1", func() error { _, err := vpnSettled(t.Context(), daemonClient{}, withDetail("op_vpn_1")); return err }()},
-		{"vpnSettled/fallback", "op_vpn_2", func() error { _, err := vpnSettled(t.Context(), daemonClient{}, withoutDetail("op_vpn_2")); return err }()},
-		{"printSetup/typed", "op_setup_1", printSetup(t.Context(), daemonClient{}, &cobra.Command{}, output.Table, withDetail("op_setup_1"))},
-		{"printSetup/fallback", "op_setup_2", printSetup(t.Context(), daemonClient{}, &cobra.Command{}, output.Table, withoutDetail("op_setup_2"))},
 	}
 
 	for _, tc := range cases {
@@ -182,13 +178,6 @@ func TestOperationFailureBuildersAlwaysIncludeOperationID(t *testing.T) {
 			resp := structuredError(tc.err)
 			if resp.Operation != tc.opID {
 				t.Fatalf("structuredError.Operation = %q, want %q", resp.Operation, tc.opID)
-			}
-			// Check VPN structured wrapper too when applicable.
-			if strings.HasPrefix(tc.name, "vpnSettled/") {
-				vpnResp := structuredVPNError(tc.err)
-				if vpnResp.Operation != tc.opID {
-					t.Fatalf("structuredVPNError.Operation = %q, want %q", vpnResp.Operation, tc.opID)
-				}
 			}
 		})
 	}

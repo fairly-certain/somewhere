@@ -590,17 +590,6 @@ func TestSucceededDecodePathsFailClosedOnUnreadableOutputPointer(t *testing.T) {
 				t.Fatalf("decodeIngressResult succeeded with unreadable pointer: err=%v", err)
 			}
 
-			if _, err := vpnSettled(t.Context(), client, succeeded); err == nil || !strings.Contains(err.Error(), "read output of op_ok") {
-				t.Fatalf("vpnSettled succeeded with unreadable pointer: err=%v", err)
-			}
-
-			cmd := &cobra.Command{}
-			var out bytes.Buffer
-			cmd.SetOut(&out)
-			if err := printSetup(t.Context(), client, cmd, output.Table, succeeded); err == nil || !strings.Contains(err.Error(), "read output of op_ok") {
-				t.Fatalf("printSetup succeeded with unreadable pointer: err=%v", err)
-			}
-
 			// Failed operations on the same helpers must preserve their refusal rather than
 			// returning the unreadable artifact error.
 			failedResult := map[string]any{
@@ -610,12 +599,6 @@ func TestSucceededDecodePathsFailClosedOnUnreadableOutputPointer(t *testing.T) {
 			failed := contract.Operation{ID: "op_fail", State: contract.OperationStateFailed, Result: &failedResult}
 			if err := settledFlatResult(t.Context(), client, failed, &flat); err == nil || !strings.Contains(err.Error(), "SW_TEST_REFUSAL") {
 				t.Fatalf("settledFlatResult clobbered failed refusal: err=%v", err)
-			}
-			if _, err := vpnSettled(t.Context(), client, failed); err == nil || !strings.Contains(err.Error(), "SW_TEST_REFUSAL") {
-				t.Fatalf("vpnSettled clobbered failed refusal: err=%v", err)
-			}
-			if err := printSetup(t.Context(), client, cmd, output.Table, failed); err == nil || !strings.Contains(err.Error(), "SW_TEST_REFUSAL") {
-				t.Fatalf("printSetup clobbered failed refusal: err=%v", err)
 			}
 		})
 	}

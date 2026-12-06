@@ -346,9 +346,9 @@ pub fn fake_schema(capability: String) -> String {
 /// gateway's daemon and deploying a QA plan's tuple.
 pub fn observation_write_schema(capability: &str) -> Option<Value> {
     let (properties, required) = match capability {
-        sw_names::VPN_RULE_CHANGE_V1 => (
-            json!({"action": {"type": "string"}, "name": {"type": "string"}}),
-            json!(["action", "name"]),
+        sw_names::VPN_GATEWAY_RECONCILE_V1 => (
+            json!({"placement": {"type": "string"}, "domains": {"type": "array"}}),
+            json!([]),
         ),
         // ast-grep-ignore: no-capability-literal-rust -- home(names): vpn.client.check.v1, which the Mac's rules screen names and no registry row gives, so forge-names has no constant
         "vpn.client.check.v1" => (json!({"host": {"type": "string"}}), json!(["host"])),
@@ -356,9 +356,7 @@ pub fn observation_write_schema(capability: &str) -> Option<Value> {
             json!({"account": {"type": "string"}, "values": {"type": "object"}, "secret": {"type": "string"}}),
             json!(["account"]),
         ),
-        sw_names::VPN_GATEWAY_UPGRADE_V1 => {
-            (json!({"binary": {"type": "string"}}), json!(["binary"]))
-        }
+        sw_names::VPN_PROFILE_CONNECT_V1 => (json!({"id": {"type": "string"}}), json!(["id"])),
         sw_names::AWS_SYNC_V1 => (
             json!({"machine": {"type": "string"}, "all": {"type": "boolean"}, "dry_run": {"type": "boolean"}}),
             json!([]),

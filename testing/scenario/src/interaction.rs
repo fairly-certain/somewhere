@@ -152,7 +152,7 @@ struct Ask {
 
 fn ask_of(name: &str) -> Option<Ask> {
     Some(match name {
-        sw_names::VPN_CONNECT_V1 => Ask {
+        sw_names::VPN_PROFILE_CONNECT_V1 => Ask {
             kind: InteractionKind::CodeEntry,
             subject: "work-vpn",
             account: "vpn",

@@ -146,18 +146,6 @@ pub const HINTS: &[Hint] = &[
         "Check whether the session has exited in the operation View, or start a new session with machine.exec.v1.",
     ),
     hint(
-        "SW_VPN_BOAT_FAILED",
-        "Check the Boat enrolment state with vpn.boat.status.v1 and retry the same call with the same key.",
-    ),
-    hint(
-        "SW_VPN_FAILED",
-        "Check the vpn View or vpn.control.status.v1, then retry the same call with the same key.",
-    ),
-    hint(
-        "SW_VPN_WEB_FAILED",
-        "Check the vpn View and gateway reachability with vpn.control.status.v1, then retry the same call with the same key.",
-    ),
-    hint(
         "SW_UPDATES_MANIFEST_UNREADABLE",
         "Read the updates View for the manifest's error, fix updates.manifest_url in config.toml and check it with sw config validate, then run updates.check.v1 again.",
     ),

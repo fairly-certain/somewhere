@@ -1,4 +1,4 @@
-package native
+package tsgateway
 
 import (
 	"context"
@@ -39,14 +39,14 @@ var (
 	workService = netip.MustParseAddr("192.0.2.10")
 )
 
-func testConfig() workvpn.Config {
+func testGatewayConfig() workvpn.Config {
 	return workvpn.Config{
-		Username:        "native-test",
+		Username:        "gateway-test",
 		Routes:          []string{"192.0.2.0/24"},
 		DNSServer:       workDNS.Addr().String(),
 		DNSDomains:      []string{"work.test"},
 		ProxyDomains:    []string{"work.test"},
-		SyntheticPrefix: SyntheticPrefix,
+		SyntheticPrefix: workvpn.HostLocalNativePrefix,
 	}
 }
 
@@ -130,7 +130,7 @@ func fakeWorkDNS(t *testing.T) net.PacketConn {
 	return conn
 }
 
-func query(ctx context.Context, client *tsnet.Server, server netip.Addr, name string) (dnsmessage.Message, error) {
+func queryDNS(ctx context.Context, client *tsnet.Server, server netip.Addr, name string) (dnsmessage.Message, error) {
 	conn, err := client.Dial(ctx, "udp", netip.AddrPortFrom(server, 53).String())
 	if err != nil {
 		return dnsmessage.Message{}, err
@@ -153,7 +153,7 @@ func query(ctx context.Context, client *tsnet.Server, server netip.Addr, name st
 	return reply, reply.Unpack(buffer[:n])
 }
 
-// TestGatewayCarriesHostnameRulesThroughTheTunnel runs the whole native path in one
+// TestGatewayCarriesHostnameRulesThroughTheTunnel runs the whole tsnet serving path in one
 // process: a client node asks the gateway node for a rule name, connects to the
 // synthetic address it gets, and reaches the work service through the tunnel. With
 // the tunnel down, DNS fails and connections close instead of leaving directly.
@@ -197,9 +197,9 @@ func TestGatewayCarriesHostnameRulesThroughTheTunnel(t *testing.T) {
 		t.Fatal(err)
 	}
 	gateway := Gateway{
-		Config:    testConfig(),
+		Config:    testGatewayConfig(),
 		Node:      node,
-		Advertise: []netip.Prefix{netip.MustParsePrefix(SyntheticPrefix)},
+		Advertise: []netip.Prefix{netip.MustParsePrefix(workvpn.HostLocalNativePrefix)},
 		Dial:      dial,
 		Addresses: filepath.Join(t.TempDir(), "addresses.json"),
 		Stats:     &workvpn.ProxyStats{},
@@ -234,7 +234,7 @@ func TestGatewayCarriesHostnameRulesThroughTheTunnel(t *testing.T) {
 	// The first query can race the peers' handshake; retry until the gateway answers.
 	var reply dnsmessage.Message
 	if deadline, ok := ctx.Deadline(); !ok || !wait.ForEvery(time.Until(deadline), 200*time.Millisecond, func() bool {
-		reply, err = query(ctx, client, gatewayIP, "app.work.test.")
+		reply, err = queryDNS(ctx, client, gatewayIP, "app.work.test.")
 		return err == nil
 	}) {
 		t.Fatalf("no DNS answer from the gateway: %v", err)
@@ -243,7 +243,7 @@ func TestGatewayCarriesHostnameRulesThroughTheTunnel(t *testing.T) {
 		t.Fatalf("rule name reply: %v with %d answers", reply.RCode, len(reply.Answers))
 	}
 	synthetic := netip.AddrFrom4(reply.Answers[0].Body.(*dnsmessage.AResource).A)
-	if !netip.MustParsePrefix(SyntheticPrefix).Contains(synthetic) {
+	if !netip.MustParsePrefix(workvpn.HostLocalNativePrefix).Contains(synthetic) {
 		t.Fatalf("rule name got %s, outside the synthetic prefix", synthetic)
 	}
 
@@ -269,7 +269,7 @@ func TestGatewayCarriesHostnameRulesThroughTheTunnel(t *testing.T) {
 		t.Fatalf("request through the gateway: %q, %v", body, err)
 	}
 
-	if reply, err := query(ctx, client, gatewayIP, "example.com."); err != nil || reply.RCode != dnsmessage.RCodeRefused {
+	if reply, err := queryDNS(ctx, client, gatewayIP, "example.com."); err != nil || reply.RCode != dnsmessage.RCodeRefused {
 		t.Fatalf("a name outside the rules: %v, %v", reply.RCode, err)
 	}
 	if _, err := get(netip.MustParseAddr("198.19.0.200")); err == nil {
@@ -277,7 +277,7 @@ func TestGatewayCarriesHostnameRulesThroughTheTunnel(t *testing.T) {
 	}
 
 	tunnelUp.Store(false)
-	if reply, err := query(ctx, client, gatewayIP, "app.work.test."); err != nil || reply.RCode != dnsmessage.RCodeServerFailure {
+	if reply, err := queryDNS(ctx, client, gatewayIP, "app.work.test."); err != nil || reply.RCode != dnsmessage.RCodeServerFailure {
 		t.Fatalf("with the tunnel down, DNS answered %v, %v", reply.RCode, err)
 	}
 	if body, err := get(synthetic); err == nil {

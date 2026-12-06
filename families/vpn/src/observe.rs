@@ -1,58 +1,115 @@
-//! The two recurring reads. `vpn.observe.v1` reads the gateway the placement names into the
-//! `vpn` View: a `placement` row with its VPN state and health, a `gateway` row with a cloud
-//! gateway's machine, and a `switch` row with this computer's switch. `vpn.rules.observe.v1`
-//! reads its hostname rules into the `rules` View. A gateway that does not answer is still a
-//! read: the rows say so, and the summary names the state.
+//! Recurring VPN observation (`vpn.observe.v1`): reads all managed Multi-VPN profiles,
+//! the Split-Tunnel Gateway status snapshot, enrolled BP2 VPN packs, and host reachability
+//! conditions into `sw://views/vpn` (keyed by `/kind`) and `sw://views/conditions`.
 
 use std::sync::Arc;
 
+use serde::Serialize;
 use serde_json::{Value, json};
 use sw_kernel_types::EffectCall;
+use sw_verb::schema::{array, open};
+use sw_verb::schemars::JsonSchema;
 use sw_verb::{Described, NoArguments, Plain, Ran, RepeatableRead, Verb};
 
+use crate::Family;
 use crate::conditions;
 use crate::failure::VpnFailure;
-use crate::gateway::{Gateway, GatewayError};
+use crate::gateway_audit::{audit_split_dns, parse_tailscale_dns_status};
+use crate::gateway_reconcile_support::build_gateway_row;
+use crate::gateway_types::GatewayPlacement;
 use crate::mode::{ProbeOutcome, VpnMode};
-use crate::output::{RulesRead, VpnRead};
-use crate::placement::Placement;
-use crate::protocol::{Action, Health, Request, Status};
-use crate::state::Reading;
-use crate::{Family, switch};
+use crate::profile_store::StoredProfileRow;
 
-/// Appends managed profile rows from `reach.profile_store` to `rows`, deduplicating by `kind`.
-async fn append_store_profiles(family: &Family, rows: &mut Vec<Value>) {
-    let Some(store) = &family.reach.profile_store else {
-        return;
-    };
-    let Ok(profiles) = store.list().await else {
-        return;
-    };
-    for prof in profiles {
-        let row = prof.to_view_row();
-        let kind = row.get("kind").and_then(Value::as_str);
-        if let Some(k) = kind {
-            rows.retain(|existing| existing.get("kind").and_then(Value::as_str) != Some(k));
-        }
-        rows.push(row);
-    }
+/// `vpn.observe.v1`'s output: the source, the `vpn` View rows keyed by `/kind`, and
+/// optional checked reachability conditions for the `conditions` View.
+#[derive(Debug, Serialize, JsonSchema)]
+#[schemars(crate = "sw_verb::schemars", transform = open)]
+pub(crate) struct VpnRead {
+    pub(crate) source: String,
+    #[schemars(schema_with = "array")]
+    pub(crate) rows: Vec<Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(schema_with = "array")]
+    pub(crate) conditions: Vec<Value>,
 }
 
-/// Reads the gateway's status and records what the read found.
-pub(crate) async fn status(family: &Family, gateway: &Gateway) -> Result<Status, GatewayError> {
-    let result = gateway
-        .control(&Request::new(Action::Status))
-        .await
-        .map(|r| r.status);
-    let checked = match result {
-        Ok(status) => match status.vpn_state() {
-            Ok(_) => Ok(status),
-            Err(unknown) => Err(GatewayError::Incompatible(unknown.to_string())),
-        },
-        Err(error) => Err(error),
+async fn load_store_profiles(family: &Family) -> Vec<StoredProfileRow> {
+    let Some(store) = &family.reach.profile_store else {
+        return Vec::new();
     };
-    family.known.read(Reading::of(&checked));
-    checked
+    store.list().await.unwrap_or_default()
+}
+
+fn push_unique_row(rows: &mut Vec<Value>, row: Value) {
+    if let Some(kind) = row.get("kind").and_then(Value::as_str) {
+        rows.retain(|existing| existing.get("kind").and_then(Value::as_str) != Some(kind));
+    }
+    rows.push(row);
+}
+
+async fn append_gateway_row(
+    family: &Family,
+    profiles: &[StoredProfileRow],
+    rows: &mut Vec<Value>,
+) -> (GatewayPlacement, bool) {
+    let Some(controller) = &family.reach.gateway_controller else {
+        return (GatewayPlacement::Off, true);
+    };
+    let Ok(snap) = controller.read_snapshot().await else {
+        return (GatewayPlacement::Off, false);
+    };
+    let mut expected_domains = Vec::new();
+    for prof in profiles {
+        if prof.enabled || prof.state.eq_ignore_ascii_case("connected") {
+            expected_domains.extend(prof.domains.iter().cloned());
+        }
+    }
+    let effective_ip = match snap.placement {
+        GatewayPlacement::Off => None,
+        GatewayPlacement::Remote => snap.active_gateway_ip.as_deref(),
+        GatewayPlacement::LocalLinux | GatewayPlacement::LocalMacos => {
+            snap.active_gateway_ip.as_deref().or_else(|| {
+                snap.bridge
+                    .running
+                    .then_some(snap.bridge.tailnet_ip.as_deref())
+                    .flatten()
+            })
+        }
+    };
+    let split_dns = parse_tailscale_dns_status(&snap.dns_status_text);
+    let mut audit = audit_split_dns(
+        &snap.tailscale_status_json,
+        &split_dns,
+        &expected_domains,
+        effective_ip,
+        snap.advertised_prefix.as_deref(),
+        snap.has_full_tunnel_shadow,
+    );
+    let placement = snap.placement;
+    let target_online = match placement {
+        GatewayPlacement::Off => true,
+        GatewayPlacement::Remote | GatewayPlacement::LocalLinux | GatewayPlacement::LocalMacos => {
+            effective_ip.is_some() && audit.active_gateway_online
+        }
+    };
+    if !target_online {
+        audit.healthy = false;
+    }
+    let healthy = audit.healthy;
+    push_unique_row(
+        rows,
+        build_gateway_row(placement, &audit, &snap.bridge, None),
+    );
+    (placement, healthy)
+}
+
+fn append_packs_rows(family: &Family, context: &str, rows: &mut Vec<Value>) {
+    let Some(pack_source) = &family.reach.pack_source else {
+        return;
+    };
+    for pack in pack_source.packs_for_context(context) {
+        push_unique_row(rows, pack.to_view_row());
+    }
 }
 
 /// `vpn.observe.v1`.
@@ -70,7 +127,7 @@ impl Verb for ObserveVpn {
 
     fn describe() -> Described {
         Described::new(
-            "Read where the work VPN gateway runs, its state and health into the vpn View.",
+            "Read managed VPN profiles, Split-Tunnel Gateway status, and enrolled VPN packs into the vpn View.",
             "Never directly: the daemon reads it on its schedule; read sw://views/vpn.",
         )
         .example(json!({}))
@@ -79,35 +136,42 @@ impl Verb for ObserveVpn {
     async fn run(
         &self,
         _input: NoArguments,
-        _call: EffectCall<'_>,
+        call: EffectCall<'_>,
     ) -> Result<Ran<VpnRead>, VpnFailure> {
         let family = &self.family;
-        let reach = &family.reach;
-        let version = reach.contract_version;
+        let version = family.reach.contract_version;
+        let context = call.context.as_str();
+        let profiles = load_store_profiles(family).await;
+
         if family.options.mode == VpnMode::None {
             let placement = json!({
                 "contract_version": version,
                 "mode": "none",
                 "detail": "VPN not configured — using direct networking",
             });
+            let mut rows = vec![json!({"kind": "placement", "placement": placement})];
+            for prof in &profiles {
+                push_unique_row(&mut rows, prof.to_view_row());
+            }
+            let _ = append_gateway_row(family, &profiles, &mut rows).await;
+            append_packs_rows(family, context, &mut rows);
             let conds = match &family.condition_emitter {
                 Some(emitter) => {
                     conditions::host_reach_rows(family, emitter.as_ref(), VpnMode::None, &[])
                 }
                 None => Vec::new(),
             };
-            let mut rows = vec![json!({"kind": "placement", "placement": placement})];
-            append_store_profiles(family, &mut rows).await;
             return Ok(Ran::new(
                 VpnRead {
                     source: "vpn/none".into(),
                     rows,
                     conditions: conds,
                 },
-                json!({"mode": "none", "answered": true}),
+                json!({"mode": "none", "answered": true, "profiles": profiles.len()}),
                 "VPN mode is none; using direct networking.",
             ));
         }
+
         if family.options.mode == VpnMode::External {
             let probes = family.options.probe_all();
             let state = if probes.is_empty() {
@@ -126,6 +190,12 @@ impl Verb for ObserveVpn {
                     "targets": targets,
                 },
             });
+            let mut rows = vec![json!({"kind": "placement", "placement": placement})];
+            for prof in &profiles {
+                push_unique_row(&mut rows, prof.to_view_row());
+            }
+            let _ = append_gateway_row(family, &profiles, &mut rows).await;
+            append_packs_rows(family, context, &mut rows);
             let reachable = probes.iter().filter(|p| p.reachable).count();
             let summary = if probes.is_empty() {
                 "External VPN mode with no probe targets configured.".into()
@@ -144,8 +214,6 @@ impl Verb for ObserveVpn {
                 ),
                 None => Vec::new(),
             };
-            let mut rows = vec![json!({"kind": "placement", "placement": placement})];
-            append_store_profiles(family, &mut rows).await;
             return Ok(Ran::new(
                 VpnRead {
                     source: "vpn/external".into(),
@@ -156,198 +224,261 @@ impl Verb for ObserveVpn {
                 summary,
             ));
         }
-        let Some(gateway) = &reach.gateway else {
-            return Err(VpnFailure::NoGateway(format!(
-                "the {} placement has no gateway Forge can read",
-                reach.placement
-            )));
-        };
-        let read = status(family, gateway).await;
-        let health = match &read {
-            Ok(_) => Some(gateway.health().await),
-            Err(_) => None,
-        };
-        family.known.observed_health(health.clone());
-        let vpn = match &read {
-            Ok(status) => status.contract(version).ok(),
-            Err(_) => None,
-        };
-        let mut placement = json!({
-            "contract_version": version,
-            "placement": reach.placement.as_str(),
+
+        let connected_count = profiles
+            .iter()
+            .filter(|p| p.state.eq_ignore_ascii_case("connected"))
+            .count();
+        let mut rows = Vec::new();
+        let (gw_placement, gw_healthy) = append_gateway_row(family, &profiles, &mut rows).await;
+        let placement_row = json!({
+            "kind": "placement",
+            "placement": {
+                "contract_version": version,
+                "mode": "managed",
+                "gateway_placement": gw_placement.as_str(),
+                "profiles_count": profiles.len(),
+                "connected_profiles": connected_count,
+            }
         });
-        if reach.placement == Placement::Native {
-            placement["gateway_running"] = json!(read.is_ok());
+        rows.insert(0, placement_row);
+        for prof in &profiles {
+            push_unique_row(&mut rows, prof.to_view_row());
         }
-        if let Some(vpn) = &vpn {
-            placement["vpn"] = vpn.clone();
-        }
-        if let Some(health) = &health {
-            placement["health"] = health.contract();
-        }
-        let mut rows = vec![json!({"kind": "placement", "placement": placement})];
-        if reach.placement == Placement::Remote {
-            rows.extend(machine_row(family, &read, vpn, health.as_ref()).await);
-        }
-        let switched = switch::reading(family).await;
-        rows.push(json!({"kind": "switch", "switch": switched.row()}));
-        let live_profiles = match &reach.multi_gateway {
-            Some(mg) => mg.list().await.unwrap_or_default(),
-            None => std::collections::BTreeMap::new(),
-        };
-        for (id, spec) in &reach.profiles {
-            let live = live_profiles.get(id);
-            let profile_off = reach.host.profile_switched_off(id);
-            let live_state = live.map(|l| l.state.as_str()).unwrap_or(if profile_off {
-                "off"
-            } else {
-                "configured"
-            });
-            rows.push(json!({
-                "kind": format!("profile:{id}"),
-                "profile": {
-                    "id": id,
-                    "driver": spec.driver.as_str(),
-                    "placement": spec.placement.as_str(),
-                    "default": id == &reach.default_vpn,
-                    "state": live_state,
-                    "switched_off": profile_off,
-                    "enabled": spec.enabled,
-                    "domains": spec.domains,
-                    "routes": spec.routes,
-                    "synthetic_prefix": spec.synthetic_prefix,
-                    "socks_addr": live.map(|l| l.socks_addr.as_str()).filter(|s| !s.is_empty()).or(spec.socks_listen.as_deref()),
-                    "http_addr": live.map(|l| l.http_addr.as_str()).filter(|s| !s.is_empty()).or(spec.http_listen.as_deref()),
-                    "problem": live.map(|l| l.problem.as_str()).filter(|s| !s.is_empty()),
-                }
-            }));
-        }
-        append_store_profiles(family, &mut rows).await;
-        let state = family.known.state();
-        let source = format!("vpn/{}", reach.placement);
+        append_packs_rows(family, context, &mut rows);
+
         let summary = format!(
-            "The {} gateway on {source}: the work VPN is {}.",
-            reach.placement,
-            state.phrase()
+            "Managed multi-VPN: {connected_count} of {} profile(s) connected; Split-Tunnel Gateway is {}.",
+            profiles.len(),
+            gw_placement.as_str()
         );
         let conds = match &family.condition_emitter {
-            Some(emitter) => {
-                let connected = read.as_ref().is_ok_and(|s| s.state == "connected");
-                let health_ok = health
-                    .as_ref()
-                    .is_some_and(|h| h.runtime_problems().is_empty());
-                conditions::gateway_reach_rows(
-                    family,
-                    emitter.as_ref(),
-                    connected,
-                    health_ok,
-                    &summary,
-                )
-            }
+            Some(emitter) => conditions::gateway_reach_rows(
+                family,
+                emitter.as_ref(),
+                &profiles,
+                gw_placement.as_str(),
+                gw_healthy,
+                &summary,
+            ),
             None => Vec::new(),
         };
         Ok(Ran::new(
             VpnRead {
-                source,
+                source: "vpn/managed".into(),
                 rows,
                 conditions: conds,
             },
             json!({
-                "placement": reach.placement.as_str(),
-                "answered": read.is_ok(),
-                "switch": switched.state.wire(),
+                "mode": "managed",
+                "gateway_placement": gw_placement.as_str(),
+                "profiles": profiles.len(),
+                "connected": connected_count,
+                "gateway_healthy": gw_healthy,
             }),
             summary,
         ))
     }
 }
 
-/// A cloud gateway's machine as the contract's `GatewayStatus`, read through the CLI's
-/// Google Cloud record; none when the CLI is absent or cannot read it, which the log names.
-async fn machine_row(
-    family: &Family,
-    read: &Result<Status, GatewayError>,
-    vpn: Option<Value>,
-    health: Option<&Health>,
-) -> Option<Value> {
-    let reach = &family.reach;
-    let steps = reach.steps.as_ref()?;
-    let infrastructure = match steps.machine().await {
-        Ok(infrastructure) => infrastructure,
-        Err(error) => {
-            tracing::warn!(error = %error, "vpn.machine_unread: the cloud gateway's machine could not be read");
-            return None;
-        }
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use jiff::{SignedDuration, Timestamp};
+    use sw_compute::{Clock, ProcessError, ProcessOutput, ProcessRequest, ProcessRunner};
+    use sw_kernel_types::EffectFuture;
+
+    use super::*;
+    use crate::Reach;
+    use crate::gateway_reconcile::{
+        GatewayBridgeStatus, GatewayHostSnapshot, VpnGatewayController,
     };
-    let mut gateway = json!({
-        "contract_version": reach.contract_version,
-        "infrastructure": infrastructure,
-        "vpn_reachable": read.is_ok(),
-    });
-    if let Some(vpn) = vpn {
-        gateway["vpn"] = vpn;
-    }
-    if let Some(health) = health {
-        gateway["health"] = health.contract();
-    }
-    Some(json!({"kind": "gateway", "gateway": gateway}))
-}
+    use crate::mode::ModeOptions;
+    use crate::profile_store::{VpnMfaMode, VpnRoutingMode};
+    use crate::profiles::VpnDriver;
 
-/// `vpn.rules.observe.v1`.
-pub(crate) struct ObserveRules {
-    pub(crate) family: Arc<Family>,
-}
-
-impl Verb for ObserveRules {
-    const NAME: &'static str = "vpn.rules.observe.v1";
-    type Input = NoArguments;
-    type Output = RulesRead;
-    type Class = RepeatableRead;
-    type Failure = VpnFailure;
-    type Mode = Plain;
-
-    fn describe() -> Described {
-        Described::new(
-            "Read the gateway's hostname rules into the rules View.",
-            "Never directly: the daemon reads it on its schedule; read sw://views/rules.",
-        )
-        .example(json!({}))
+    #[derive(Debug)]
+    struct FixedClock;
+    impl Clock for FixedClock {
+        fn now(&self) -> Timestamp {
+            "2026-12-06T20:00:00Z".parse().expect("valid ts")
+        }
+        fn sleep(&self, _span: SignedDuration) -> EffectFuture<'_, ()> {
+            Box::pin(async {})
+        }
+        fn manual(&self) -> bool {
+            true
+        }
+        fn awake(&self) -> std::time::Duration {
+            std::time::Duration::ZERO
+        }
     }
 
-    async fn run(
-        &self,
-        _input: NoArguments,
-        _call: EffectCall<'_>,
-    ) -> Result<Ran<RulesRead>, VpnFailure> {
-        let reach = &self.family.reach;
-        let Some(gateway) = &reach.gateway else {
-            return Err(VpnFailure::NoGateway(format!(
-                "the {} placement has no gateway Forge can read",
-                reach.placement
-            )));
-        };
-        // A gateway that does not answer leaves the View its last rows, never an empty
-        // rule set.
-        let rules = gateway.rules(None).await.map_err(VpnFailure::Gateway)?;
-        let rows = rules.rows(reach.placement.as_str());
-        let source = format!("gateway/{}", reach.placement);
-        let summary = format!(
-            "{source} sends {} names through the work VPN, keeps {} direct and advertises {} routes.",
-            rules.proxy_domains.len(),
-            rules.direct_domains.len(),
-            rules.routes.len()
-        );
-        Ok(Ran::new(
-            RulesRead {
-                source,
-                rules: rows,
+    #[derive(Debug)]
+    struct NoopRunner;
+    impl ProcessRunner for NoopRunner {
+        fn run(
+            &self,
+            _req: ProcessRequest,
+        ) -> EffectFuture<'_, Result<ProcessOutput, ProcessError>> {
+            Box::pin(async {
+                Ok(ProcessOutput {
+                    status: 0,
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                    truncated: 0,
+                })
+            })
+        }
+    }
+
+    #[derive(Debug)]
+    struct StubGateway {
+        snapshot: Result<GatewayHostSnapshot, String>,
+    }
+    impl VpnGatewayController for StubGateway {
+        fn read_snapshot(&self) -> EffectFuture<'_, Result<GatewayHostSnapshot, String>> {
+            let res = self.snapshot.clone();
+            Box::pin(async move { res })
+        }
+        fn persist_placement(
+            &self,
+            _placement: GatewayPlacement,
+            _target_ip: Option<String>,
+        ) -> EffectFuture<'_, Result<(), String>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn patch_split_dns(
+            &self,
+            _oauth_client_id: String,
+            _oauth_client_secret: String,
+            _patch: BTreeMap<String, Vec<String>>,
+        ) -> EffectFuture<'_, Result<(), String>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    fn test_family(controller: StubGateway) -> Family {
+        Family {
+            reach: Reach {
+                runner: Arc::new(NoopRunner),
+                clock: Arc::new(FixedClock),
+                contract_version: 9,
+                multi_gateway: None,
+                profile_store: None,
+                secrets: None,
+                gateway_controller: Some(Arc::new(controller)),
+                pack_source: None,
             },
-            json!({
-                "rules": rules.proxy_domains.len(),
-                "exceptions": rules.direct_domains.len(),
-                "routes": rules.routes.len(),
+            options: ModeOptions::default(),
+            condition_emitter: None,
+        }
+    }
+
+    fn sample_profile() -> StoredProfileRow {
+        StoredProfileRow {
+            id: "work".into(),
+            driver: VpnDriver::OpenVpn,
+            placement: "userspace".into(),
+            default: true,
+            state: "connected".into(),
+            switched_off: false,
+            enabled: true,
+            routing_mode: VpnRoutingMode::SplitGateway,
+            remote: None,
+            protocol: None,
+            domains: vec!["corp.example".into()],
+            routes: Vec::new(),
+            dns: Vec::new(),
+            synthetic_prefix: None,
+            socks_addr: None,
+            http_addr: None,
+            mfa_mode: VpnMfaMode::Auto,
+            otp_binding: None,
+            password_binding: None,
+            has_config_file: true,
+            has_credentials: false,
+            username: None,
+            attempt_id: None,
+            challenge_prompt: None,
+            problem: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn snapshot_error_reports_unhealthy_gateway() {
+        let family = test_family(StubGateway {
+            snapshot: Err("state unreadable".into()),
+        });
+        let mut rows = Vec::new();
+        let (placement, healthy) =
+            append_gateway_row(&family, &[sample_profile()], &mut rows).await;
+        assert_eq!(placement, GatewayPlacement::Off);
+        assert!(!healthy, "snapshot failure must never report healthy=true");
+        assert!(rows.is_empty());
+    }
+
+    #[tokio::test]
+    async fn remote_placement_ignores_lingering_local_bridge_ip() {
+        let family = test_family(StubGateway {
+            snapshot: Ok(GatewayHostSnapshot {
+                placement: GatewayPlacement::Remote,
+                active_gateway_ip: Some("100.64.0.20".into()),
+                advertised_prefix: Some("198.18.128.0/17".into()),
+                tailscale_status_json: r#"{"BackendState":"Running","Self":{"TailscaleIPs":["100.64.0.1"]},"Peer":{"p1":{"TailscaleIPs":["100.64.0.20"],"PrimaryRoutes":["198.18.128.0/17"],"Online":true}}}"#.into(),
+                dns_status_text: "Split DNS:\n  - corp.example: 100.64.0.20\n".into(),
+                has_full_tunnel_shadow: false,
+                bridge: GatewayBridgeStatus {
+                    running: true,
+                    tailnet_ip: Some("100.64.0.99".into()),
+                    synthetic_prefix: Some("198.18.0.0/20".into()),
+                    ..GatewayBridgeStatus::default()
+                },
+                owned_domains: BTreeSet::from(["corp.example".into()]),
+                ledger_seeded: true,
             }),
-            summary,
-        ))
+        });
+        let mut rows = Vec::new();
+        let (placement, healthy) =
+            append_gateway_row(&family, &[sample_profile()], &mut rows).await;
+        assert_eq!(placement, GatewayPlacement::Remote);
+        assert!(
+            healthy,
+            "remote placement must audit against active_gateway_ip, not lingering bridge IP: {rows:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn remote_placement_without_active_gateway_ip_is_never_healthy() {
+        let family = test_family(StubGateway {
+            snapshot: Ok(GatewayHostSnapshot {
+                placement: GatewayPlacement::Remote,
+                active_gateway_ip: None,
+                advertised_prefix: None,
+                tailscale_status_json:
+                    r#"{"BackendState":"Running","Self":{"TailscaleIPs":["100.64.0.1"]},"Peer":{}}"#
+                        .into(),
+                dns_status_text: String::new(),
+                has_full_tunnel_shadow: false,
+                bridge: GatewayBridgeStatus::default(),
+                owned_domains: BTreeSet::new(),
+                ledger_seeded: false,
+            }),
+        });
+        let mut rows = Vec::new();
+        let (placement, healthy) =
+            append_gateway_row(&family, &[sample_profile()], &mut rows).await;
+        assert_eq!(placement, GatewayPlacement::Remote);
+        assert!(
+            !healthy,
+            "remote placement without an online active_gateway_ip must never report healthy=true"
+        );
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0]["gateway_split_dns"]["healthy"],
+            json!(false),
+            "emitted gateway_split_dns row must also report healthy=false: {rows:?}"
+        );
     }
 }

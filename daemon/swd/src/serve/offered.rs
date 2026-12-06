@@ -215,31 +215,6 @@ const P7_BASES_SETUP: &[&str] = &[
     "machine.base.select.v1",
     "machine.base.status.v1",
 ];
-const P8_VPN_WEB: &[&str] = &[
-    "vpn.web.alerts.v1",
-    "vpn.web.devices.v1",
-    "vpn.web.pair.v1",
-    "vpn.web.revoke.v1",
-];
-const P8_VPN_OPS: &[&str] = &[
-    "vpn.client.guard.v1",
-    "vpn.control.status.v1",
-    "vpn.disconnect.v1",
-    "vpn.gateway.close-bootstrap.v1",
-    "vpn.gateway.down.v1",
-    "vpn.gateway.status.v1",
-    "vpn.gateway.up.v1",
-    "vpn.install.v1",
-    "vpn.use.v1",
-];
-const P8_VPN_BOAT: &[&str] = &[
-    "vpn.boat.enrol.v1",
-    "vpn.boat.key.v1",
-    "vpn.boat.oauth.v1",
-    "vpn.boat.prune.v1",
-    "vpn.boat.remove.v1",
-    "vpn.boat.status.v1",
-];
 
 const E0_CLAIMS: &[&str] = &["claims.assert.v1", "claims.retract.v1"];
 const E1_GIT_OBSERVER: &[&str] = &["workspace.git.observe.v1", "workspace.git.poll.v1"];
@@ -283,8 +258,6 @@ const W1_INVENTORY_POLL: &[&str] = &["inventory.poll.v1"];
 const W3_CROSS_REAP: &[&str] = &["machine.reap.v1"];
 /// Stage 6 signed guest hot-swap capability registered on instances with an `Executor`.
 const S6_GUEST_UPGRADE: &[&str] = &["guest.upgrade.v1"];
-/// Stage 6 signed cloud gateway upgrade capability registered when `vpn.placement: remote`.
-const S6_GATEWAY_UPGRADE: &[&str] = &["gateway.upgrade.v1"];
 /// Stage 7 updates & fleet convergence capabilities registered unconditionally on `forged`.
 const S7: &[&str] = &[
     "bundle.sync.v1",
@@ -350,6 +323,22 @@ const W4_REMOVED_QA: &[&str] = &[
     "qa.deploy.v1",
     "qa.plan.v1",
 ];
+/// Phase 3 retired legacy single-gateway work VPN capabilities (replaced by Multi-VPN + Split-Tunnel Gateway).
+const P3_REMOVED_LEGACY_VPN: &[&str] = &[
+    "readiness.check.vpn.v1",
+    "vpn.connect.v1",
+    "vpn.gateway.upgrade.v1",
+    "vpn.off.v1",
+    "vpn.on.v1",
+    "vpn.rule.change.v1",
+    "vpn.rules.observe.v1",
+    "vpn.setup.cloud-machine.v1",
+    "vpn.setup.gateway.v1",
+    "vpn.setup.placement.v1",
+    "vpn.setup.resolver-guards.v1",
+    "vpn.setup.split-dns.v1",
+    "vpn.setup.v1",
+];
 
 const P2_APPLE_ALLOCATE: &[&str] = &[
     "machine.create.v1",
@@ -394,9 +383,6 @@ fn each_instance_offers_what_it_offered_before_k1_phase_4() {
         then.extend(P7_MIRROR_ARTIFACTS.iter().map(|c| (*c).to_owned()));
         then.extend(P7_GATEWAY_PROXY.iter().map(|c| (*c).to_owned()));
         then.extend(P7_BASES_SETUP.iter().map(|c| (*c).to_owned()));
-        then.extend(P8_VPN_WEB.iter().map(|c| (*c).to_owned()));
-        then.extend(P8_VPN_OPS.iter().map(|c| (*c).to_owned()));
-        then.extend(P8_VPN_BOAT.iter().map(|c| (*c).to_owned()));
         then.extend(D1_FORK.iter().map(|c| (*c).to_owned()));
         then.extend(E0_CLAIMS.iter().map(|c| (*c).to_owned()));
         then.extend(E1_GIT_OBSERVER.iter().map(|c| (*c).to_owned()));
@@ -412,7 +398,6 @@ fn each_instance_offers_what_it_offered_before_k1_phase_4() {
         then.extend(W1_INVENTORY_POLL.iter().map(|c| (*c).to_owned()));
         then.extend(W3_CROSS_REAP.iter().map(|c| (*c).to_owned()));
         then.extend(S6_GUEST_UPGRADE.iter().map(|c| (*c).to_owned()));
-        then.extend(S6_GATEWAY_UPGRADE.iter().map(|c| (*c).to_owned()));
         then.extend(S7.iter().map(|c| (*c).to_owned()));
         then.extend(M3_COMPUTE_ADVISE.iter().map(|c| (*c).to_owned()));
         then.extend(W1_COMPUTE_OFFLOAD.iter().map(|c| (*c).to_owned()));
@@ -421,7 +406,7 @@ fn each_instance_offers_what_it_offered_before_k1_phase_4() {
         then.extend(W1_GWR1_SERVICES.iter().map(|c| (*c).to_owned()));
         then.extend(W4_PIPELINES.iter().map(|c| (*c).to_owned()));
         then.extend(P1_INGRESS.iter().map(|c| (*c).to_owned()));
-        for removed in W4_REMOVED_QA {
+        for removed in W4_REMOVED_QA.iter().chain(P3_REMOVED_LEGACY_VPN.iter()) {
             then.remove(*removed);
         }
         if name == "apple" {

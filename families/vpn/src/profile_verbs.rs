@@ -19,9 +19,8 @@ use sw_verb::{
     Described, IdempotentWrite, NoArguments, Plain, Ran, RepeatableRead, Verb, complete, declare,
 };
 
-use crate::connect::{CODE_EXPIRY, CONNECT_LIMIT};
 use crate::failure::VpnFailure;
-pub(crate) use crate::profile_connect::ConnectProfile;
+pub(crate) use crate::profile_connect::{CODE_EXPIRY, CONNECT_LIMIT, ConnectProfile};
 use crate::profile_store::{
     ProfileDeleted, ProfileIdArguments, ProfileStateResult, ProfileSwitched, ProfileUpsertRequest,
     ProfileUpserted, ProfilesObserved, StoredProfileRow, VpnMfaMode, VpnProfileStore,
@@ -46,10 +45,6 @@ pub(crate) fn redact_upsert_journal_arguments(args: &mut Value) {
             *val = Value::String(REDACTED_SECRET_MARKER.to_owned());
         }
     }
-}
-
-fn default_true() -> bool {
-    true
 }
 
 pub(crate) fn require_store(family: &Family) -> Result<&Arc<dyn VpnProfileStore>, VpnFailure> {
@@ -110,8 +105,9 @@ pub(crate) struct ProfileUpsertArguments {
     #[schemars(length(min = 1))]
     pub(crate) id: String,
     /// Tunnel engine (`openvpn`, `wireguard`, `openconnect`, `tailscale`, `host-interface`).
+    /// Omitted on update preserves the existing profile's driver (defaults to `openvpn` on create).
     #[serde(default)]
-    pub(crate) driver: VpnDriver,
+    pub(crate) driver: Option<VpnDriver>,
     /// Optional raw `.ovpn` or WireGuard `.conf` text to import into `0600` private storage.
     #[serde(default)]
     pub(crate) config_content: Option<String>,
@@ -154,15 +150,15 @@ pub(crate) struct ProfileUpsertArguments {
     /// Clear any previously configured `password_binding` when true.
     #[serde(default)]
     pub(crate) clear_password_binding: bool,
-    /// Split-tunnel domain suffixes routed through this VPN.
+    /// Split-tunnel domain suffixes routed through this VPN (omitted on update preserves existing).
     #[serde(default)]
-    pub(crate) domains: Vec<String>,
-    /// Split-tunnel CIDR routes routed through this VPN.
+    pub(crate) domains: Option<Vec<String>>,
+    /// Split-tunnel CIDR routes routed through this VPN (omitted on update preserves existing).
     #[serde(default)]
-    pub(crate) routes: Vec<String>,
-    /// Custom DNS servers for this VPN.
+    pub(crate) routes: Option<Vec<String>>,
+    /// Custom DNS servers for this VPN (omitted on update preserves existing).
     #[serde(default)]
-    pub(crate) dns: Vec<String>,
+    pub(crate) dns: Option<Vec<String>>,
     /// Optional non-overlapping synthetic IPv4 prefix (e.g. `198.18.0.0/16`).
     #[serde(default)]
     pub(crate) synthetic_prefix: Option<String>,
@@ -175,12 +171,12 @@ pub(crate) struct ProfileUpsertArguments {
     /// Optional tunnel MTU override.
     #[serde(default)]
     pub(crate) mtu: Option<u16>,
-    /// Route tie-break priority (higher wins).
+    /// Route tie-break priority (higher wins; omitted on update preserves existing).
     #[serde(default)]
-    pub(crate) priority: i32,
-    /// Whether this profile starts automatically with `sw-vpnd multi`.
-    #[serde(default = "default_true")]
-    pub(crate) enabled: bool,
+    pub(crate) priority: Option<i32>,
+    /// Whether this profile starts automatically with `sw-vpnd multi` (omitted on update preserves existing).
+    #[serde(default)]
+    pub(crate) enabled: Option<bool>,
     /// Make this profile the default fallback VPN.
     #[serde(default)]
     pub(crate) make_default: bool,
@@ -265,7 +261,11 @@ impl Verb for UpsertProfile {
             .map(|b| validate_binding_name(&b))
             .transpose()
             .map_err(VpnFailure::RuleArguments)?;
-        let routes = validate_routes(&args.routes).map_err(VpnFailure::RuleArguments)?;
+        let routes = args
+            .routes
+            .map(|list| validate_routes(&list))
+            .transpose()
+            .map_err(VpnFailure::RuleArguments)?;
         let raw_synthetic = trimmed_opt(args.synthetic_prefix);
         let synthetic_prefix = if raw_synthetic.is_some() {
             let existing = store.list().await.map_err(VpnFailure::Control)?;

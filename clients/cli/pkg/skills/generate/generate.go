@@ -178,8 +178,8 @@ var Groups = []Group{
 		AlwaysSplit: true,
 	},
 	{
-		Name: "sw-vpn", Title: "Somewhere work VPN",
-		Purpose:  "Set up, connect, and turn off or on the work VPN gateway through swd, read its state and change its hostname rules, and update the cloud gateway's daemon; the person enters every code and approves every rule change, switch and upgrade. Use when the company network is unreachable, a name does not go through the gateway, or a work site must be checked with the VPN off.",
+		Name: "sw-vpn", Title: "Somewhere multi-VPN and Split-Tunnel Gateway",
+		Purpose:  "Discover, import, connect, disconnect, and manage simultaneous OpenVPN, WireGuard, OpenConnect, and Tailscale VPN profiles through swd, inspect enrolled VPN packs, and audit, reconcile, or verify the Tailscale Split-Tunnel Gateway and Split DNS routes. Use when internal networks or work domains are unreachable, a profile needs 2FA connect, or Tailscale Split DNS has drifted.",
 		Prefixes: []string{"vpn."},
 		Docs:     []Doc{{"Work VPN gateway operations", "docs/vpn/work-vpn-gateway.md"}},
 	},

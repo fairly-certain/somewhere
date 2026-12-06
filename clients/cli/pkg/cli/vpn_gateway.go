@@ -345,7 +345,7 @@ func (v *vpnOptions) domainsCommand(options *globalOptions) *cobra.Command {
 		if target == nil {
 			return clierror.New("SW_VPN_PROFILE_NOT_FOUND", "no matching VPN profile found; import a VPN profile first")
 		}
-		var next []string
+		next := make([]string, 0, len(target.Domains))
 		found := false
 		for _, d := range target.Domains {
 			norm := strings.ToLower(strings.Trim(strings.TrimSpace(d), "."))

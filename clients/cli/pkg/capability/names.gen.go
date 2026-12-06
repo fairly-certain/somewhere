@@ -59,8 +59,6 @@ const (
 	GatewayStatusV1 = "gateway.status.v1"
 	// GatewayStopV1 is gateway.stop.v1: Close Somewhere's SSH gateway master.
 	GatewayStopV1 = "gateway.stop.v1"
-	// GatewayUpgradeV1 is gateway.upgrade.v1: Verify and apply a signed sw-vpnd release or rollback on the cloud gateway.
-	GatewayUpgradeV1 = "gateway.upgrade.v1"
 	// GcloudLoginV1 is gcloud.login.v1: Ask the person to log in to Google Cloud with gcloud, then check the login.
 	GcloudLoginV1 = "gcloud.login.v1"
 	// GitlabMirrorRefreshV1 is gitlab.mirror.refresh.v1: Fetch the host's Git mirrors of every manifest repository from GitLab, cloning any that are absent, and name the repositories whose branches moved.
@@ -273,8 +271,6 @@ const (
 	ReadinessCheckDaemonV1 = "readiness.check.daemon.v1"
 	// ReadinessCheckMachineV1 is readiness.check.machine.v1: Check whether a provider instance's readiness steps hold, changing nothing.
 	ReadinessCheckMachineV1 = "readiness.check.machine.v1"
-	// ReadinessCheckVpnV1 is readiness.check.vpn.v1: Check every work VPN setup step and the switch, changing nothing.
-	ReadinessCheckVpnV1 = "readiness.check.vpn.v1"
 	// ReleaseQuarantineV1 is release.quarantine.v1: Quarantine or unquarantine a release version in the updates View to block fleet convergence.
 	ReleaseQuarantineV1 = "release.quarantine.v1"
 	// SecretsBindV1 is secrets.bind.v1: Create or update a named secret binding pointing to a password-manager item (metadata only).
@@ -317,48 +313,12 @@ const (
 	UpdatesDecisionSnoozeV1 = "updates.decision.snooze.v1"
 	// UpdatesGcV1 is updates.gc.v1: Prune stale update staging files and unused release artifacts to reclaim host disk headroom.
 	UpdatesGcV1 = "updates.gc.v1"
-	// VpnBoatEnrolV1 is vpn.boat.enrol.v1: Enrol a Boat sandbox onto the tailnet with the DNS guard as tag:forge-boat.
-	VpnBoatEnrolV1 = "vpn.boat.enrol.v1"
-	// VpnBoatKeyV1 is vpn.boat.key.v1: Store a reusable tag:forge-boat Tailscale auth key in the login Keychain.
-	VpnBoatKeyV1 = "vpn.boat.key.v1"
-	// VpnBoatOauthV1 is vpn.boat.oauth.v1: Store the Tailscale OAuth client that creates Boat enrolment keys and prunes devices.
-	VpnBoatOauthV1 = "vpn.boat.oauth.v1"
-	// VpnBoatPruneV1 is vpn.boat.prune.v1: Delete Boat tailnet devices that are expired or offline with no matching sandbox.
-	VpnBoatPruneV1 = "vpn.boat.prune.v1"
-	// VpnBoatRemoveV1 is vpn.boat.remove.v1: Log a Boat sandbox out of the tailnet and delete its tailnet device.
-	VpnBoatRemoveV1 = "vpn.boat.remove.v1"
-	// VpnBoatStatusV1 is vpn.boat.status.v1: Show a Boat sandbox's tailnet identity and DNS guard status.
-	VpnBoatStatusV1 = "vpn.boat.status.v1"
-	// VpnClientGuardV1 is vpn.client.guard.v1: Install or remove macOS /etc/resolver guards for work VPN hostname rules.
-	VpnClientGuardV1 = "vpn.client.guard.v1"
-	// VpnConnectV1 is vpn.connect.v1: Connect the work VPN, asking the person for a fresh code where they act.
-	VpnConnectV1 = "vpn.connect.v1"
-	// VpnControlStatusV1 is vpn.control.status.v1: Read structured work VPN control status from the configured gateway.
-	VpnControlStatusV1 = "vpn.control.status.v1"
-	// VpnDisconnectV1 is vpn.disconnect.v1: Pause the work VPN tunnel without shutting down the gateway.
-	VpnDisconnectV1 = "vpn.disconnect.v1"
-	// VpnGatewayCloseBootstrapV1 is vpn.gateway.close-bootstrap.v1: Close Somewhere's temporary authenticated IAP bootstrap rule on the cloud gateway.
-	VpnGatewayCloseBootstrapV1 = "vpn.gateway.close-bootstrap.v1"
-	// VpnGatewayDownV1 is vpn.gateway.down.v1: Cleanly stop and delete the cloud work VPN gateway VM while retaining its disk.
-	VpnGatewayDownV1 = "vpn.gateway.down.v1"
 	// VpnGatewayReconcileV1 is vpn.gateway.reconcile.v1: Audit or reconcile optional Tailscale Split-Tunnel Gateway placement and Split DNS.
 	VpnGatewayReconcileV1 = "vpn.gateway.reconcile.v1"
-	// VpnGatewayStatusV1 is vpn.gateway.status.v1: Inspect work VPN gateway infrastructure, health, and setup checklist.
-	VpnGatewayStatusV1 = "vpn.gateway.status.v1"
-	// VpnGatewayUpV1 is vpn.gateway.up.v1: Reuse, start, or recreate the work VPN gateway with its retained boot disk.
-	VpnGatewayUpV1 = "vpn.gateway.up.v1"
-	// VpnGatewayUpgradeV1 is vpn.gateway.upgrade.v1: Replace the cloud gateway's daemon with a newer build, keeping the work VPN up.
-	VpnGatewayUpgradeV1 = "vpn.gateway.upgrade.v1"
 	// VpnGatewayVerifyV1 is vpn.gateway.verify.v1: Verify Tailscale OAuth scopes, ACL tag readiness, synthetic route approval, and local VPN helper v2 posture.
 	VpnGatewayVerifyV1 = "vpn.gateway.verify.v1"
-	// VpnInstallV1 is vpn.install.v1: Install the private cloud work VPN gateway through temporary authenticated IAP SSH.
-	VpnInstallV1 = "vpn.install.v1"
-	// VpnObserveV1 is vpn.observe.v1: Read where the work VPN gateway runs, its state and health into the vpn View.
+	// VpnObserveV1 is vpn.observe.v1: Read managed VPN profiles, Split-Tunnel Gateway status, and enrolled VPN packs into the vpn View.
 	VpnObserveV1 = "vpn.observe.v1"
-	// VpnOffV1 is vpn.off.v1: Turn the default or named VPN off on this host.
-	VpnOffV1 = "vpn.off.v1"
-	// VpnOnV1 is vpn.on.v1: Turn the default or named VPN back on.
-	VpnOnV1 = "vpn.on.v1"
 	// VpnPacksObserveV1 is vpn.packs.observe.v1: List Context-scoped BP2 VPN packs, domain rules, templates, and binding status.
 	VpnPacksObserveV1 = "vpn.packs.observe.v1"
 	// VpnProfileConnectV1 is vpn.profile.connect.v1: Connect a named VPN profile using secret bindings or one-shot 2FA.
@@ -375,30 +335,6 @@ const (
 	VpnProfilesDiscoverV1 = "vpn.profiles.discover.v1"
 	// VpnProfilesObserveV1 is vpn.profiles.observe.v1: List all configured multi-VPN profiles and their live connection states into the vpn View.
 	VpnProfilesObserveV1 = "vpn.profiles.observe.v1"
-	// VpnRuleChangeV1 is vpn.rule.change.v1: Add or remove a hostname rule or direct exception on the gateway, for every device.
-	VpnRuleChangeV1 = "vpn.rule.change.v1"
-	// VpnRulesObserveV1 is vpn.rules.observe.v1: Read the gateway's hostname rules into the rules View.
-	VpnRulesObserveV1 = "vpn.rules.observe.v1"
-	// VpnSetupCloudMachineV1 is vpn.setup.cloud-machine.v1: Check that the cloud gateway's machine runs; only the person starts it.
-	VpnSetupCloudMachineV1 = "vpn.setup.cloud-machine.v1"
-	// VpnSetupGatewayV1 is vpn.setup.gateway.v1: Check that the configured gateway answers, fixing what Somewhere can.
-	VpnSetupGatewayV1 = "vpn.setup.gateway.v1"
-	// VpnSetupPlacementV1 is vpn.setup.placement.v1: Make vpn.placement name the gateway this computer uses.
-	VpnSetupPlacementV1 = "vpn.setup.placement.v1"
-	// VpnSetupSplitDnsV1 is vpn.setup.split-dns.v1: Make the tailnet's split DNS send work names to the gateway.
-	VpnSetupSplitDnsV1 = "vpn.setup.split-dns.v1"
-	// VpnSetupV1 is vpn.setup.v1: Set up the work VPN gateway for the configured placement, one child per step.
-	VpnSetupV1 = "vpn.setup.v1"
-	// VpnUseV1 is vpn.use.v1: Switch the work VPN gateway to another placement, keeping one session.
-	VpnUseV1 = "vpn.use.v1"
-	// VpnWebAlertsV1 is vpn.web.alerts.v1: Enable, disable, or test generic ntfy.sh alerts for the work VPN gateway.
-	VpnWebAlertsV1 = "vpn.web.alerts.v1"
-	// VpnWebDevicesV1 is vpn.web.devices.v1: List paired VPN controller devices.
-	VpnWebDevicesV1 = "vpn.web.devices.v1"
-	// VpnWebPairV1 is vpn.web.pair.v1: Create a single-use code that pairs one browser with the VPN controller page.
-	VpnWebPairV1 = "vpn.web.pair.v1"
-	// VpnWebRevokeV1 is vpn.web.revoke.v1: Revoke one paired VPN controller device.
-	VpnWebRevokeV1 = "vpn.web.revoke.v1"
 	// WorkCleanupV1 is work.cleanup.v1: Execute reverse-topological cleanup steps for a cancelled sw.plan.v1 plan.
 	WorkCleanupV1 = "work.cleanup.v1"
 	// WorkCleanupVerifyV1 is work.cleanup.verify.v1: Verify work.cleanup.v1 step effect_class declarations against the live registry.
@@ -467,7 +403,6 @@ var All = []string{
 	GatewayStartV1,
 	GatewayStatusV1,
 	GatewayStopV1,
-	GatewayUpgradeV1,
 	GcloudLoginV1,
 	GitlabMirrorRefreshV1,
 	GuestUpgradeV1,
@@ -574,7 +509,6 @@ var All = []string{
 	ProvidersObserveV1,
 	ReadinessCheckDaemonV1,
 	ReadinessCheckMachineV1,
-	ReadinessCheckVpnV1,
 	ReleaseQuarantineV1,
 	SecretsBindV1,
 	SecretsBindingsObserveV1,
@@ -596,27 +530,9 @@ var All = []string{
 	UpdatesClientReloadV1,
 	UpdatesDecisionSnoozeV1,
 	UpdatesGcV1,
-	VpnBoatEnrolV1,
-	VpnBoatKeyV1,
-	VpnBoatOauthV1,
-	VpnBoatPruneV1,
-	VpnBoatRemoveV1,
-	VpnBoatStatusV1,
-	VpnClientGuardV1,
-	VpnConnectV1,
-	VpnControlStatusV1,
-	VpnDisconnectV1,
-	VpnGatewayCloseBootstrapV1,
-	VpnGatewayDownV1,
 	VpnGatewayReconcileV1,
-	VpnGatewayStatusV1,
-	VpnGatewayUpV1,
-	VpnGatewayUpgradeV1,
 	VpnGatewayVerifyV1,
-	VpnInstallV1,
 	VpnObserveV1,
-	VpnOffV1,
-	VpnOnV1,
 	VpnPacksObserveV1,
 	VpnProfileConnectV1,
 	VpnProfileDeleteV1,
@@ -625,18 +541,6 @@ var All = []string{
 	VpnProfileUpsertV1,
 	VpnProfilesDiscoverV1,
 	VpnProfilesObserveV1,
-	VpnRuleChangeV1,
-	VpnRulesObserveV1,
-	VpnSetupCloudMachineV1,
-	VpnSetupGatewayV1,
-	VpnSetupPlacementV1,
-	VpnSetupSplitDnsV1,
-	VpnSetupV1,
-	VpnUseV1,
-	VpnWebAlertsV1,
-	VpnWebDevicesV1,
-	VpnWebPairV1,
-	VpnWebRevokeV1,
 	WorkCleanupV1,
 	WorkCleanupVerifyV1,
 	WorkContinueV1,

@@ -1,8 +1,4 @@
-// Package native runs the work VPN gateway as a process on this computer. A tsnet
-// node, separate from the computer's own Tailscale client, answers hostname rules
-// and accepts connections to their synthetic addresses in-process, then proxies
-// them through the work tunnel. It needs no VM, firewall or kernel forwarding.
-package native
+package tsgateway
 
 import (
 	"context"
@@ -18,14 +14,17 @@ import (
 	"github.com/fairly-certain/somewhere/runtime/internal/workvpn"
 )
 
-// Gateway is the native placement of the work VPN gateway.
+// Gateway serves split-tunnel DNS (:53) and synthetic-prefix TCP proxying over an
+// embedded tsnet node. It answers hostname rules with synthetic IPv4 addresses and
+// accepts connections to those addresses via tsnet's fallback TCP handler, forwarding
+// them through the configured VPN dialers.
 type Gateway struct {
 	Config workvpn.Config
 	// Node is the gateway's own tailnet identity.
 	Node *tsnet.Server
 	// Advertise lists the routes the node offers clients, inside the synthetic prefix.
 	Advertise []netip.Prefix
-	// Dial must leave only through the work tunnel, as BoundDialer's sockets do.
+	// Dial must leave only through the work tunnel.
 	Dial func(ctx context.Context, network, address string) (net.Conn, error)
 	// DialHost, when set, is preferred over Dial for both upstream DNS queries (host is
 	// the queried domain name) and proxied TCP flows (host is the original hostname from
@@ -45,8 +44,8 @@ type Gateway struct {
 	Stats *workvpn.ProxyStats
 	// DNS, when set, counts DNS responder errors and recent failures.
 	DNS *workvpn.DNSStats
-	// OnBook, when set, receives the loaded AddressBook so the control API and health
-	// check can inspect and prune synthetic addresses while the gateway runs.
+	// OnBook, when set, receives the loaded AddressBook so callers can inspect and
+	// prune synthetic addresses while the gateway runs.
 	OnBook func(*workvpn.AddressBook)
 	// OnDNSError, when set, is called when DNS lookup or synthetic assignment fails.
 	OnDNSError func(name, stage string, err error)
@@ -141,10 +140,10 @@ func (g *Gateway) Run(ctx context.Context, ready func(netip.Addr)) error {
 		}
 	}
 	// The node's stack hands over every TCP flow no listener takes, with the address
-	// the client dialled. That replaces the Linux gateway's redirect and SO_ORIGINAL_DST.
+	// the client dialled, replacing OS-specific redirect and SO_ORIGINAL_DST plumbing.
 	deregister := g.Node.RegisterFallbackTCPHandler(func(_, dst netip.AddrPort) (func(net.Conn), bool) {
 		if !synthetic.Contains(dst.Addr()) {
-			return nil, true // Reset: the native gateway carries hostname rules only.
+			return nil, true // Reset: the gateway carries hostname rules only.
 		}
 		return func(conn net.Conn) {
 			flow := proxy

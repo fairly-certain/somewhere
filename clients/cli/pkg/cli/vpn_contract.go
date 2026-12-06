@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"encoding/json"
 	"errors"
 	"io"
 	"os"
@@ -10,7 +9,6 @@ import (
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/clierror"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/contract"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/contract/problems"
-	"github.com/fairly-certain/somewhere/clients/cli/pkg/output"
 	"golang.org/x/term"
 )
 
@@ -103,24 +101,4 @@ func structuredError(err error) structuredErrorResponse {
 		Operation:       operationIDOf(err),
 		Error:           resp.Error,
 	}
-}
-
-func structuredVPNError(err error) structuredErrorResponse {
-	resp := VPNErrorResponse(err)
-	return structuredErrorResponse{
-		ContractVersion: resp.ContractVersion,
-		Operation:       operationIDOf(err),
-		Error:           resp.Error,
-	}
-}
-
-func encodeStructuredError(w io.Writer, format output.Format, resp structuredErrorResponse) error {
-	if format == output.YAML {
-		raw, err := json.Marshal(resp)
-		if err != nil {
-			return err
-		}
-		return encodeRaw(w, output.YAML, raw)
-	}
-	return output.Encode(w, format, resp)
 }

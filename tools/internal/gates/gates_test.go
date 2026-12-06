@@ -8,7 +8,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -205,20 +204,13 @@ func optimisedBinaryReportsItsBuildAndRegistry(t *testing.T, forged, profile str
 		"aws.sync.v1", "gcloud.login.v1", "secrets.check.v1", "secrets.sync.v1",
 	}
 	slices.Sort(byInstance["accounts"])
-	// The work VPN family on its adapter, for the placement a home without vpn.placement
-	// has: the cloud gateway, with its setup steps, and the resolver guards on a Mac.
+	// The Multi-VPN and Split-Tunnel Gateway family on its adapter.
 	vpn := []string{
-		"gateway.upgrade.v1", "readiness.check.vpn.v1", "vpn.connect.v1", "vpn.gateway.reconcile.v1", "vpn.gateway.upgrade.v1", "vpn.observe.v1", "vpn.off.v1", "vpn.on.v1",
+		"vpn.gateway.reconcile.v1", "vpn.gateway.verify.v1", "vpn.observe.v1",
 		"vpn.packs.observe.v1",
 		"vpn.profile.connect.v1", "vpn.profile.delete.v1", "vpn.profile.disconnect.v1", "vpn.profile.switch-default.v1", "vpn.profile.upsert.v1",
 		"vpn.profiles.discover.v1", "vpn.profiles.observe.v1",
-		"vpn.rule.change.v1", "vpn.rules.observe.v1", "vpn.setup.cloud-machine.v1", "vpn.setup.gateway.v1",
-		"vpn.setup.placement.v1",
 	}
-	if runtime.GOOS == "darwin" {
-		vpn = append(vpn, "vpn.setup.resolver-guards.v1")
-	}
-	vpn = append(vpn, "vpn.setup.split-dns.v1", "vpn.setup.v1")
 	slices.Sort(byInstance["vpn"])
 	// Instance-free host, VPN, pipelines, compute, federation, access and pool adapters
 	// registered without any provider instance configured.
@@ -243,9 +235,6 @@ func optimisedBinaryReportsItsBuildAndRegistry(t *testing.T, forged, profile str
 		"secrets":        {"secrets.bind.v1", "secrets.bindings.observe.v1", "secrets.provider.delete.v1", "secrets.provider.items.v1", "secrets.provider.upsert.v1", "secrets.providers.observe.v1", "secrets.run.v1", "secrets.test.v1", "secrets.unbind.v1"},
 		"tickets":        {"tickets.resolve.v1", "tickets.snapshots.observe.v1"},
 		"vpn":            vpn,
-		"vpn-boat":       {"vpn.boat.enrol.v1", "vpn.boat.key.v1", "vpn.boat.oauth.v1", "vpn.boat.prune.v1", "vpn.boat.remove.v1", "vpn.boat.status.v1"},
-		"vpn-ops":        {"vpn.client.guard.v1", "vpn.control.status.v1", "vpn.disconnect.v1", "vpn.gateway.close-bootstrap.v1", "vpn.gateway.down.v1", "vpn.gateway.status.v1", "vpn.gateway.up.v1", "vpn.install.v1", "vpn.use.v1"},
-		"vpn-web":        {"vpn.web.alerts.v1", "vpn.web.devices.v1", "vpn.web.pair.v1", "vpn.web.revoke.v1"},
 		"work":           {"plan.apply.v1", "work.cleanup.v1", "work.cleanup.verify.v1", "work.continue.v1", "work.finish.v1", "work.plan.v1", "work.project.approve.v1", "work.start.v1"},
 	}
 	if len(byInstance) != len(wantAdapters) {

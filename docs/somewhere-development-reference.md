@@ -40,7 +40,7 @@ Read the [guest service guide](guest/local-services.md) for local overrides, bou
 
 ## Work VPN and reachability
 
-Check `sw vpn status`, `sw vpn control-status` and the client route separately.
+Check `sw vpn status`, `sw vpn gateway verify` and the client route separately.
 Tailnet membership does not establish work VPN authentication or accepted routes.
 Use the [gateway runbook](vpn/work-vpn-gateway.md) for multi-VPN configuration, operations and recovery.
 

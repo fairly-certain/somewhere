@@ -141,35 +141,71 @@ pub(crate) fn rows(frame: &Frame<'_>, diagnosis: &Diagnosis, has_facts: bool) ->
     out
 }
 
-/// The work VPN switch as the `vpn` View holds it, when the composition folds one: `on` is a
-/// connected tunnel, `needs-code` waits on the person's sign-in, and `off` and `down` are
-/// not connected. None when this daemon folds no `vpn` View.
+fn tunnel_from_rows(rows: &[Value]) -> Option<Tunnel> {
+    let profiles: Vec<&Value> = rows
+        .iter()
+        .filter_map(|r| {
+            let current = r.get("current")?;
+            current
+                .get("kind")?
+                .as_str()?
+                .starts_with("profile:")
+                .then(|| current.get("profile"))?
+        })
+        .collect();
+    if profiles.is_empty() {
+        return None;
+    }
+    let mut fallback_state = "disconnected";
+    let mut needs_login = false;
+    for profile in &profiles {
+        let state = profile
+            .get("state")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
+        if state == "connected" || state == "on" {
+            return Some(Tunnel {
+                state: state.to_owned(),
+                connected: true,
+                needs_login: false,
+            });
+        }
+        if matches!(
+            state,
+            "needs_code"
+                | "needs-code"
+                | "authentication_failed"
+                | "authentication-failed"
+                | "auth-failed"
+        ) {
+            needs_login = true;
+            fallback_state = state;
+        } else if fallback_state == "disconnected" {
+            fallback_state = state;
+        }
+    }
+    Some(Tunnel {
+        state: fallback_state.to_owned(),
+        connected: false,
+        needs_login,
+    })
+}
+
+/// The multi-VPN tunnel state as the `vpn` View holds it, when the composition folds one:
+/// `connected` means at least one configured profile is up, `needs_code`/`needs-code` waits on
+/// the person's sign-in, and other states are not connected. None when this daemon folds no `vpn` View.
 async fn tunnel(daemon: &DaemonSlot) -> Option<Result<Tunnel, String>> {
     let page = daemon.get()?.view(view(VPN_VIEW)).await.ok()?;
-    let switch = page.rows.iter().find_map(|r| {
-        let current = r.get("current")?;
-        (current.get("kind")?.as_str()? == "switch").then(|| current.get("switch").cloned())?
-    });
-    Some(match switch {
-        Some(switch) => {
-            let state = switch
-                .get("state")
-                .and_then(Value::as_str)
-                .unwrap_or("unknown");
-            Ok(Tunnel {
-                state: state.to_owned(),
-                connected: state == "on",
-                needs_login: state == "needs-code",
-            })
-        }
-        None => Err(page
-            .coverage
-            .first()
-            .and_then(|c| c.detail.clone())
-            .unwrap_or_else(|| {
-                "The vpn View has not read the work VPN switch: read it with sw vpn status.".into()
-            })),
-    })
+    if let Some(found) = tunnel_from_rows(&page.rows) {
+        return Some(Ok(found));
+    }
+    Some(Err(page
+        .coverage
+        .first()
+        .and_then(|c| c.detail.clone())
+        .unwrap_or_else(|| {
+            "The vpn View has no configured VPN profiles: read it with sw vpn status.".into()
+        })))
 }
 
 /// The host's AWS session as the `aws` View holds it now.
@@ -414,5 +450,31 @@ impl Verb for Network {
         call: EffectCall<'_>,
     ) -> Result<Ran<Out<Diagnosed>>, Failure> {
         of_receipt(self.effect(asked, call).await?, Out::new)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tunnel_from_rows_recognizes_wire_and_hyphenated_mfa_states() {
+        for state in [
+            "needs_code",
+            "needs-code",
+            "authentication_failed",
+            "authentication-failed",
+        ] {
+            let rows = vec![json!({
+                "current": {
+                    "kind": "profile:work",
+                    "profile": {"id": "work", "state": state}
+                }
+            })];
+            let tunnel = tunnel_from_rows(&rows).expect("tunnel parsed");
+            assert!(!tunnel.connected);
+            assert!(tunnel.needs_login, "state {state} must set needs_login");
+            assert_eq!(tunnel.state, state);
+        }
     }
 }

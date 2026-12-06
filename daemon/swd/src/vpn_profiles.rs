@@ -32,6 +32,8 @@ pub struct HostVpnProfileStore {
     pub(crate) multi_gateway: MultiGateway,
     pub(crate) clock: Arc<dyn Clock>,
     pub(crate) companion_dirs: Vec<PathBuf>,
+    pub(crate) declarative_profiles: Vec<StoredConfigProfile>,
+    pub(crate) allow_host_root_socket: bool,
     write_lock: Mutex<()>,
 }
 
@@ -55,7 +57,51 @@ impl HostVpnProfileStore {
             },
             clock,
             companion_dirs,
+            declarative_profiles: Vec::new(),
+            allow_host_root_socket: !cfg!(test),
             write_lock: Mutex::new(()),
+        }
+    }
+
+    /// Attaches declarative `[vpns.<id>]` profiles resolved from host config so they appear in
+    /// `vpn.observe.v1`, `vpn.profiles.observe.v1`, and profile operations unless overridden in
+    /// `vpns.yaml`.
+    #[must_use]
+    pub(crate) fn with_declarative_profiles(mut self, profiles: Vec<StoredConfigProfile>) -> Self {
+        self.declarative_profiles = profiles;
+        self
+    }
+
+    fn merged_profiles(&self, cfg: &MultiConfigFile) -> Vec<StoredConfigProfile> {
+        let mut out = cfg.profiles.clone();
+        for decl in &self.declarative_profiles {
+            if !out.iter().any(|existing| existing.id == decl.id) {
+                out.push(decl.clone());
+            }
+        }
+        out
+    }
+
+    fn find_profile(&self, cfg: &MultiConfigFile, id: &str) -> Option<StoredConfigProfile> {
+        cfg.profiles
+            .iter()
+            .find(|p| p.id == id)
+            .or_else(|| self.declarative_profiles.iter().find(|p| p.id == id))
+            .cloned()
+    }
+
+    fn ensure_default_materialized(&self, cfg: &mut MultiConfigFile) {
+        if cfg.default.is_empty() || cfg.profiles.iter().any(|p| p.id == cfg.default) {
+            return;
+        }
+        if let Some(decl) = self
+            .declarative_profiles
+            .iter()
+            .find(|p| p.id == cfg.default)
+            .cloned()
+        {
+            cfg.profiles.push(decl);
+            cfg.profiles.sort_by(|a, b| a.id.cmp(&b.id));
         }
     }
 
@@ -84,6 +130,22 @@ impl HostVpnProfileStore {
 
 fn non_empty_opt(s: &str) -> Option<String> {
     (!s.is_empty()).then(|| s.to_owned())
+}
+
+fn resolve_upsert_list(
+    requested: Option<&[String]>,
+    existing: Option<&[String]>,
+    parsed: Option<&[String]>,
+) -> Vec<String> {
+    let parsed_vec = parsed.map(<[String]>::to_vec).unwrap_or_default();
+    match requested {
+        Some(list) if existing.is_some() || list.is_empty() => list.to_vec(),
+        Some(list) => merge_unique(list.to_vec(), parsed_vec),
+        None => merge_unique(
+            existing.map(<[String]>::to_vec).unwrap_or_default(),
+            parsed_vec,
+        ),
+    }
 }
 
 impl HostVpnProfileStore {
@@ -116,8 +178,13 @@ impl HostVpnProfileStore {
         let state = live
             .and_then(|l| non_empty_opt(&l.state))
             .unwrap_or_else(|| "disconnected".into());
+        let total_profiles = self.merged_profiles(cfg).len();
         let default = live.map_or_else(
-            || cfg.default == prof.id || (cfg.default.is_empty() && cfg.profiles.len() == 1),
+            || {
+                cfg.default == prof.id
+                    || (cfg.default.is_empty()
+                        && (prof.id == sw_config::DEFAULT_VPN_ID || total_profiles == 1))
+            },
             |l| l.default,
         );
         let remote = prof
@@ -188,10 +255,17 @@ impl HostVpnProfileStore {
     async fn list_rows(&self, cfg: &MultiConfigFile) -> Vec<StoredProfileRow> {
         let live: BTreeMap<String, LiveProfileStatus> =
             self.active_gateway().list().await.unwrap_or_default();
-        let mut out: Vec<StoredProfileRow> = cfg
-            .profiles
+        let merged = self.merged_profiles(cfg);
+        let live_default = live.values().find(|l| l.default).map(|l| l.id.as_str());
+        let mut out: Vec<StoredProfileRow> = merged
             .iter()
-            .map(|p| self.to_row(cfg, p, live.get(&p.id)))
+            .map(|p| {
+                let mut row = self.to_row(cfg, p, live.get(&p.id));
+                if let Some(def_id) = live_default {
+                    row.default = row.id == def_id;
+                }
+                row
+            })
             .collect();
         out.sort_by(|a, b| b.default.cmp(&a.default).then_with(|| a.id.cmp(&b.id)));
         out
@@ -226,10 +300,15 @@ impl VpnProfileStore for HostVpnProfileStore {
             let _guard = self.write_lock.lock().await;
             let id = validate_profile_id(&req.id)?;
             let mut cfg = self.load_file()?;
-            let existing = cfg.profiles.iter().find(|p| p.id == id).cloned();
+            let existing = self.find_profile(&cfg, &id);
+            let ex = existing.as_ref();
+            let driver = req
+                .driver
+                .or_else(|| ex.map(|e| e.driver))
+                .unwrap_or(VpnDriver::OpenVpn);
 
             let prof_dir = self.profile_dir(&id);
-            let ext = match req.driver {
+            let ext = match driver {
                 VpnDriver::OpenVpn => "ovpn",
                 _ => "conf",
             };
@@ -239,7 +318,7 @@ impl VpnProfileStore for HostVpnProfileStore {
                 && let Some(src_path) = req.config_file.as_deref()
             {
                 let expanded = self.expand_path(src_path);
-                let text = if req.driver == VpnDriver::OpenVpn {
+                let text = if driver == VpnDriver::OpenVpn {
                     load_ovpn_with_inlined_files(&expanded)?
                 } else {
                     std::fs::read_to_string(&expanded)
@@ -248,25 +327,27 @@ impl VpnProfileStore for HostVpnProfileStore {
                 imported_text = Some(text);
             }
 
-            let parsed = imported_text.as_deref().map(|text| match req.driver {
+            let parsed = imported_text.as_deref().map(|text| match driver {
                 VpnDriver::OpenVpn => parse_ovpn_config(text),
                 VpnDriver::WireGuard => parse_wireguard_config(text),
                 _ => Default::default(),
             });
 
-            let domains = merge_unique(
-                req.domains.clone(),
-                parsed.as_ref().map_or_else(Vec::new, |p| p.domains.clone()),
+            let domains = resolve_upsert_list(
+                req.domains.as_deref(),
+                ex.map(|e| e.domains.as_slice()),
+                parsed.as_ref().map(|p| p.domains.as_slice()),
             );
-            let routes = merge_unique(
-                req.routes.clone(),
-                parsed.as_ref().map_or_else(Vec::new, |p| p.routes.clone()),
+            let routes = resolve_upsert_list(
+                req.routes.as_deref(),
+                ex.map(|e| e.routes.as_slice()),
+                parsed.as_ref().map(|p| p.routes.as_slice()),
             );
-            let dns = merge_unique(
-                req.dns.clone(),
-                parsed.as_ref().map_or_else(Vec::new, |p| p.dns.clone()),
+            let dns = resolve_upsert_list(
+                req.dns.as_deref(),
+                ex.map(|e| e.dns.as_slice()),
+                parsed.as_ref().map(|p| p.dns.as_slice()),
             );
-            let ex = existing.as_ref();
             let synthetic_prefix = req
                 .synthetic_prefix
                 .clone()
@@ -275,11 +356,24 @@ impl VpnProfileStore for HostVpnProfileStore {
             // Validate every requested & parsed route CIDR, synthetic_prefix CIDR, and
             // cross-profile synthetic_prefix overlap BEFORE writing private config/auth files
             // or vpns.yaml, mirroring `runtime/internal/multivpn/types.go`.
-            validate_profile_cidrs(&id, &req.routes, synthetic_prefix.as_deref(), &cfg.profiles)?;
-            validate_profile_cidrs(&id, &routes, synthetic_prefix.as_deref(), &cfg.profiles)?;
+            let effective_profiles = self.merged_profiles(&cfg);
+            if let Some(req_routes) = req.routes.as_deref() {
+                validate_profile_cidrs(
+                    &id,
+                    req_routes,
+                    synthetic_prefix.as_deref(),
+                    &effective_profiles,
+                )?;
+            }
+            validate_profile_cidrs(
+                &id,
+                &routes,
+                synthetic_prefix.as_deref(),
+                &effective_profiles,
+            )?;
 
             let config_file_path = if let Some(text) = imported_text.as_deref() {
-                let to_write = if req.driver == VpnDriver::OpenVpn {
+                let to_write = if driver == VpnDriver::OpenVpn {
                     let src_base = req
                         .config_file
                         .as_deref()
@@ -354,7 +448,7 @@ impl VpnProfileStore for HostVpnProfileStore {
 
             let stored = StoredConfigProfile {
                 id: id.clone(),
-                driver: req.driver,
+                driver,
                 config_file: config_file_path,
                 target: req.target.or_else(|| ex.and_then(|e| e.target.clone())),
                 protocol,
@@ -378,25 +472,27 @@ impl VpnProfileStore for HostVpnProfileStore {
                 openvpn_binary: ex.and_then(|e| e.openvpn_binary.clone()),
                 remote,
                 mtu,
-                priority: req.priority,
-                enabled: req.enabled,
+                priority: req.priority.unwrap_or_else(|| ex.map_or(0, |e| e.priority)),
+                enabled: req.enabled.unwrap_or_else(|| ex.is_none_or(|e| e.enabled)),
             };
 
             cfg.profiles.retain(|p| p.id != id);
             cfg.profiles.push(stored.clone());
             cfg.profiles.sort_by(|a, b| a.id.cmp(&b.id));
-            if req.make_default || cfg.default.is_empty() {
+            if req.make_default {
                 cfg.default = id.clone();
-            }
-            self.save_file(&cfg)?;
-
-            let gw = self.active_gateway();
-            if gw.list().await.is_ok() {
-                let _ = self.push_profile_to_helper(&gw, &stored).await;
-                if req.make_default {
-                    let _ = gw.control("switch-default", &id).await;
+            } else if cfg.default.is_empty() {
+                let effective = self.merged_profiles(&cfg);
+                if effective.len() == 1 {
+                    cfg.default = id.clone();
+                } else if effective.iter().any(|p| p.id == sw_config::DEFAULT_VPN_ID) {
+                    cfg.default = sw_config::DEFAULT_VPN_ID.to_owned();
                 }
             }
+            self.ensure_default_materialized(&mut cfg);
+            self.save_file(&cfg)?;
+            self.sync_upsert_to_helper(&cfg, &stored, req.make_default)
+                .await?;
 
             let rows = self.list_rows(&cfg).await;
             let row = rows
@@ -442,11 +538,8 @@ impl VpnProfileStore for HostVpnProfileStore {
     ) -> EffectFuture<'_, Result<(StoredProfileRow, Vec<StoredProfileRow>), String>> {
         Box::pin(async move {
             let cfg = self.load_file()?;
-            let stored = cfg
-                .profiles
-                .iter()
-                .find(|p| p.id == req.id)
-                .cloned()
+            let stored = self
+                .find_profile(&cfg, &req.id)
                 .ok_or_else(|| format!("unknown VPN profile {:?}", req.id))?;
             let gw = self.ensure_multi_running().await?;
 
@@ -496,11 +589,8 @@ impl VpnProfileStore for HostVpnProfileStore {
         let id = id.to_owned();
         Box::pin(async move {
             let cfg = self.load_file()?;
-            let stored = cfg
-                .profiles
-                .iter()
-                .find(|p| p.id == id)
-                .cloned()
+            let stored = self
+                .find_profile(&cfg, &id)
                 .ok_or_else(|| format!("unknown VPN profile {id:?}"))?;
             let live = self.active_gateway().list().await.unwrap_or_default();
             Ok(self.to_row(&cfg, &stored, live.get(&id)))
@@ -514,11 +604,8 @@ impl VpnProfileStore for HostVpnProfileStore {
         let id = id.to_owned();
         Box::pin(async move {
             let cfg = self.load_file()?;
-            let stored = cfg
-                .profiles
-                .iter()
-                .find(|p| p.id == id)
-                .cloned()
+            let stored = self
+                .find_profile(&cfg, &id)
                 .ok_or_else(|| format!("unknown VPN profile {id:?}"))?;
             let gw = self.active_gateway();
             if gw.list().await.is_ok() {
@@ -542,15 +629,13 @@ impl VpnProfileStore for HostVpnProfileStore {
         Box::pin(async move {
             let _guard = self.write_lock.lock().await;
             let mut cfg = self.load_file()?;
-            if !cfg.profiles.iter().any(|p| p.id == id) {
+            if self.find_profile(&cfg, &id).is_none() {
                 return Err(format!("unknown VPN profile {id:?}"));
             }
             cfg.default = id.clone();
+            self.ensure_default_materialized(&mut cfg);
             self.save_file(&cfg)?;
-            let gw = self.active_gateway();
-            if gw.list().await.is_ok() {
-                let _ = gw.control("switch-default", &id).await;
-            }
+            self.sync_default_to_helper(&cfg, &id).await?;
             let rows = self.list_rows(&cfg).await;
             Ok((id, rows))
         })
@@ -586,7 +671,7 @@ mod tests {
         let (row, rows) = store
             .upsert(ProfileUpsertRequest {
                 id: "corp".into(),
-                driver: VpnDriver::OpenVpn,
+                driver: Some(VpnDriver::OpenVpn),
                 config_content: Some(
                     "client\nproto udp\nremote vpn.corp.example 1194\nstatic-challenge \"OTP\" 1\ndhcp-option DOMAIN corp.example\n"
                         .into(),
@@ -604,15 +689,15 @@ mod tests {
                 clear_otp_binding: false,
                 password_binding: None,
                 clear_password_binding: false,
-                domains: vec!["internal.corp".into()],
-                routes: vec!["10.42.0.0/16".into()],
-                dns: Vec::new(),
+                domains: Some(vec!["internal.corp".into()]),
+                routes: Some(vec!["10.42.0.0/16".into()]),
+                dns: Some(Vec::new()),
                 synthetic_prefix: None,
                 socks_listen: None,
                 http_listen: None,
                 mtu: None,
-                priority: 10,
-                enabled: true,
+                priority: Some(10),
+                enabled: Some(true),
                 make_default: true,
             })
             .await
@@ -636,5 +721,535 @@ mod tests {
         assert!(deleted);
         assert!(after.is_empty());
         assert!(!store.profile_dir("corp").exists());
+    }
+
+    #[tokio::test]
+    async fn declarative_config_profiles_merge_with_store_and_deduplicate() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let decl = StoredConfigProfile::from_config_profile(
+            "work".into(),
+            &sw_config::VpnProfile {
+                driver: sw_config::VpnDriver::WireGuard,
+                config_file: Some("/etc/wireguard/work.conf".into()),
+                domains: vec!["corp.example".into()],
+                routes: vec!["10.40.0.0/16".into()],
+                dns: vec!["10.40.0.2".into()],
+                synthetic_prefix: Some("198.19.20.0/24".into()),
+                priority: 42,
+                enabled: true,
+                ..sw_config::VpnProfile::default()
+            },
+        );
+        let store = HostVpnProfileStore::new(dir.path(), Arc::new(FixedClock), Vec::new())
+            .with_declarative_profiles(vec![decl]);
+
+        let listed = store.list().await.expect("list declarative");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, "work");
+        assert_eq!(listed[0].driver, VpnDriver::WireGuard);
+        assert_eq!(listed[0].domains, vec!["corp.example"]);
+        assert!(listed[0].default);
+
+        // switch_default accepts a declarative-only profile visible in list().
+        let (switched, _) = store
+            .switch_default("work")
+            .await
+            .expect("switch_default on declarative profile");
+        assert_eq!(switched, "work");
+
+        // Overlapping synthetic_prefix against a declarative profile is rejected.
+        let overlap_err = store
+            .upsert(ProfileUpsertRequest {
+                id: "other".into(),
+                driver: Some(VpnDriver::OpenVpn),
+                config_content: None,
+                config_file: None,
+                target: None,
+                protocol: None,
+                routing_mode: None,
+                username: None,
+                password: None,
+                passphrase: None,
+                clear_credentials: false,
+                mfa_mode: None,
+                otp_binding: None,
+                clear_otp_binding: false,
+                password_binding: None,
+                clear_password_binding: false,
+                domains: None,
+                routes: None,
+                dns: None,
+                synthetic_prefix: Some("198.19.20.0/24".into()),
+                socks_listen: None,
+                http_listen: None,
+                mtu: None,
+                priority: None,
+                enabled: None,
+                make_default: false,
+            })
+            .await
+            .expect_err("overlapping synthetic prefix with declarative profile must fail");
+        assert!(overlap_err.contains("overlaps"), "{overlap_err}");
+
+        // Binding-only metadata upsert omits driver/domains/routes/dns/priority/enabled and
+        // preserves every existing declarative field without downgrading WireGuard to OpenVPN.
+        let (updated, after_upsert) = store
+            .upsert(ProfileUpsertRequest {
+                id: "work".into(),
+                driver: None,
+                config_content: None,
+                config_file: None,
+                target: None,
+                protocol: None,
+                routing_mode: None,
+                username: None,
+                password: None,
+                passphrase: None,
+                clear_credentials: false,
+                mfa_mode: None,
+                otp_binding: None,
+                clear_otp_binding: false,
+                password_binding: Some("work-vpn-pass".into()),
+                clear_password_binding: false,
+                domains: None,
+                routes: None,
+                dns: None,
+                synthetic_prefix: None,
+                socks_listen: None,
+                http_listen: None,
+                mtu: None,
+                priority: None,
+                enabled: None,
+                make_default: false,
+            })
+            .await
+            .expect("binding-only upsert preserves declarative fields");
+        assert_eq!(after_upsert.len(), 1);
+        assert_eq!(updated.driver, VpnDriver::WireGuard);
+        assert_eq!(updated.domains, vec!["corp.example"]);
+        assert_eq!(updated.routes, vec!["10.40.0.0/16"]);
+        assert_eq!(updated.dns, vec!["10.40.0.2"]);
+        assert_eq!(updated.password_binding.as_deref(), Some("work-vpn-pass"));
+        assert!(updated.enabled);
+        assert_eq!(updated.synthetic_prefix.as_deref(), Some("198.19.20.0/24"));
+        let persisted = store.load_file().expect("load vpns.yaml");
+        assert_eq!(persisted.profiles[0].driver, VpnDriver::WireGuard);
+        assert_eq!(persisted.profiles[0].priority, 42);
+        assert_eq!(
+            persisted.profiles[0].config_file.as_deref(),
+            Some("/etc/wireguard/work.conf")
+        );
+
+        // Explicit empty routes/dns/domains clear wins even when importing a config with AllowedIPs/DNS.
+        let (cleared, _) = store
+            .upsert(ProfileUpsertRequest {
+                id: "work".into(),
+                driver: None,
+                config_content: Some(
+                    "[Interface]\nAddress = 10.66.66.2/32\nDNS = 10.66.66.1\n\n[Peer]\nPublicKey = PUB\nEndpoint = wg.example.net:51820\nAllowedIPs = 10.40.0.0/16\n"
+                        .into(),
+                ),
+                config_file: None,
+                target: None,
+                protocol: None,
+                routing_mode: None,
+                username: None,
+                password: None,
+                passphrase: None,
+                clear_credentials: false,
+                mfa_mode: None,
+                otp_binding: None,
+                clear_otp_binding: false,
+                password_binding: None,
+                clear_password_binding: false,
+                domains: Some(Vec::new()),
+                routes: Some(Vec::new()),
+                dns: Some(Vec::new()),
+                synthetic_prefix: None,
+                socks_listen: None,
+                http_listen: None,
+                mtu: None,
+                priority: None,
+                enabled: None,
+                make_default: false,
+            })
+            .await
+            .expect("explicit clear alongside config import");
+        assert!(cleared.domains.is_empty(), "domains should stay cleared");
+        assert!(cleared.routes.is_empty(), "routes should stay cleared");
+        assert!(cleared.dns.is_empty(), "dns should stay cleared");
+    }
+
+    #[tokio::test]
+    async fn binding_only_edit_on_non_default_declarative_profile_preserves_effective_default() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let work = StoredConfigProfile::from_config_profile(
+            "work".into(),
+            &sw_config::VpnProfile {
+                driver: sw_config::VpnDriver::OpenVpn,
+                domains: vec!["work.example".into()],
+                enabled: true,
+                ..sw_config::VpnProfile::default()
+            },
+        );
+        let client = StoredConfigProfile::from_config_profile(
+            "client".into(),
+            &sw_config::VpnProfile {
+                driver: sw_config::VpnDriver::WireGuard,
+                domains: vec!["client.example".into()],
+                routes: vec!["10.50.0.0/16".into()],
+                enabled: true,
+                ..sw_config::VpnProfile::default()
+            },
+        );
+        let store = HostVpnProfileStore::new(dir.path(), Arc::new(FixedClock), Vec::new())
+            .with_declarative_profiles(vec![work, client]);
+
+        let (updated, rows) = store
+            .upsert(ProfileUpsertRequest {
+                id: "client".into(),
+                driver: None,
+                config_content: None,
+                config_file: None,
+                target: None,
+                protocol: None,
+                routing_mode: None,
+                username: None,
+                password: None,
+                passphrase: None,
+                clear_credentials: false,
+                mfa_mode: None,
+                otp_binding: None,
+                clear_otp_binding: false,
+                password_binding: Some("client-pass".into()),
+                clear_password_binding: false,
+                domains: None,
+                routes: None,
+                dns: None,
+                synthetic_prefix: None,
+                socks_listen: None,
+                http_listen: None,
+                mtu: None,
+                priority: None,
+                enabled: None,
+                make_default: false,
+            })
+            .await
+            .expect("binding-only edit on client");
+        assert_eq!(updated.id, "client");
+        assert!(!updated.default, "editing client must not make it default");
+        assert_eq!(updated.driver, VpnDriver::WireGuard);
+        assert_eq!(updated.password_binding.as_deref(), Some("client-pass"));
+        let work_row = rows.iter().find(|r| r.id == "work").expect("work present");
+        assert!(work_row.default, "work must remain the effective default");
+        assert_eq!(
+            rows.iter().filter(|r| r.default).count(),
+            1,
+            "must report exactly one default"
+        );
+        // Saved vpns.yaml must materialize `work` alongside `client` so helper restart
+        // loading vpns.yaml and calling SwitchDefault("work") succeeds cleanly.
+        let persisted = store.load_file().expect("load vpns.yaml");
+        assert_eq!(persisted.default, "work");
+        assert!(
+            persisted.profiles.iter().any(|p| p.id == "work"),
+            "vpns.yaml must contain default profile `work` for helper restart: {persisted:?}"
+        );
+        assert!(persisted.profiles.iter().any(|p| p.id == "client"));
+    }
+
+    #[tokio::test]
+    async fn binding_only_edit_with_empty_running_helper_keeps_single_default_work() {
+        use std::sync::Mutex as StdMutex;
+        use sw_compute::{HttpRequest, HttpResponse, ProcessError, UnixHttp};
+
+        #[derive(Debug, Default)]
+        struct FakeHelperHttp {
+            profiles: StdMutex<BTreeMap<String, String>>,
+            default_id: StdMutex<String>,
+        }
+        impl UnixHttp for FakeHelperHttp {
+            fn request(
+                &self,
+                req: HttpRequest,
+            ) -> EffectFuture<'_, Result<HttpResponse, ProcessError>> {
+                let body = req.body.unwrap_or_default();
+                let path = req.path;
+                let method = req.method;
+                Box::pin(async move {
+                    if method == "GET" && path == "/v1/version" {
+                        return Ok(HttpResponse {
+                            status: 200,
+                            body: br#"{"protocol":2,"root_mode":false}"#.to_vec(),
+                            headers: Vec::new(),
+                        });
+                    }
+                    if method == "GET" && path == "/v1/vpns" {
+                        let profiles = self.profiles.lock().expect("lock");
+                        let def = self.default_id.lock().expect("lock");
+                        let vpns: Vec<_> = profiles
+                            .iter()
+                            .map(|(id, drv)| {
+                                json!({
+                                    "id": id,
+                                    "driver": drv,
+                                    "state": "disconnected",
+                                    "default": *def == *id,
+                                })
+                            })
+                            .collect();
+                        return Ok(HttpResponse {
+                            status: 200,
+                            body: serde_json::to_vec(&json!({"vpns": vpns})).expect("json"),
+                            headers: Vec::new(),
+                        });
+                    }
+                    if method == "POST" && path == "/v1/control" {
+                        let v: serde_json::Value =
+                            serde_json::from_slice(&body).expect("control json");
+                        match v["action"].as_str() {
+                            Some("upsert") => {
+                                let prof = &v["profile"];
+                                let id = prof["id"].as_str().expect("id").to_owned();
+                                let drv = prof["driver"].as_str().unwrap_or("openvpn").to_owned();
+                                let mut profiles = self.profiles.lock().expect("lock");
+                                let mut def = self.default_id.lock().expect("lock");
+                                profiles.insert(id.clone(), drv);
+                                if def.is_empty() {
+                                    *def = id;
+                                }
+                            }
+                            Some("switch-default") => {
+                                let target = v["vpn"].as_str().expect("vpn").to_owned();
+                                let profiles = self.profiles.lock().expect("lock");
+                                if !profiles.contains_key(&target) {
+                                    return Ok(HttpResponse {
+                                        status: 404,
+                                        body: br#"{"error":"unknown vpn"}"#.to_vec(),
+                                        headers: Vec::new(),
+                                    });
+                                }
+                                *self.default_id.lock().expect("lock") = target;
+                            }
+                            _ => {}
+                        }
+                        return Ok(HttpResponse {
+                            status: 200,
+                            body: br#"{"ok":true}"#.to_vec(),
+                            headers: Vec::new(),
+                        });
+                    }
+                    Ok(HttpResponse {
+                        status: 404,
+                        body: Vec::new(),
+                        headers: Vec::new(),
+                    })
+                })
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let helper = Arc::new(FakeHelperHttp::default());
+        let work = StoredConfigProfile::from_config_profile(
+            "work".into(),
+            &sw_config::VpnProfile {
+                driver: sw_config::VpnDriver::OpenVpn,
+                domains: vec!["work.example".into()],
+                enabled: true,
+                ..sw_config::VpnProfile::default()
+            },
+        );
+        let client = StoredConfigProfile::from_config_profile(
+            "client".into(),
+            &sw_config::VpnProfile {
+                driver: sw_config::VpnDriver::WireGuard,
+                domains: vec!["client.example".into()],
+                enabled: true,
+                ..sw_config::VpnProfile::default()
+            },
+        );
+        let mut store = HostVpnProfileStore::new(dir.path(), Arc::new(FixedClock), Vec::new())
+            .with_declarative_profiles(vec![work, client]);
+        store.multi_gateway = MultiGateway {
+            socket: dir.path().join("control.sock"),
+            http: helper.clone(),
+        };
+
+        let (updated, rows) = store
+            .upsert(ProfileUpsertRequest {
+                id: "client".into(),
+                driver: None,
+                config_content: None,
+                config_file: None,
+                target: None,
+                protocol: None,
+                routing_mode: None,
+                username: None,
+                password: None,
+                passphrase: None,
+                clear_credentials: false,
+                mfa_mode: None,
+                otp_binding: None,
+                clear_otp_binding: false,
+                password_binding: Some("client-pass".into()),
+                clear_password_binding: false,
+                domains: None,
+                routes: None,
+                dns: None,
+                synthetic_prefix: None,
+                socks_listen: None,
+                http_listen: None,
+                mtu: None,
+                priority: None,
+                enabled: None,
+                make_default: false,
+            })
+            .await
+            .expect("binding-only edit with empty running helper");
+
+        assert!(!updated.default, "client must not become default");
+        assert_eq!(rows.iter().filter(|r| r.default).count(), 1);
+        assert!(rows.iter().find(|r| r.id == "work").expect("work").default);
+        assert_eq!(helper.default_id.lock().expect("lock").as_str(), "work");
+        assert!(helper.profiles.lock().expect("lock").contains_key("work"));
+        assert!(helper.profiles.lock().expect("lock").contains_key("client"));
+    }
+
+    #[tokio::test]
+    async fn helper_rejecting_default_aborts_live_sync_before_pushing_client() {
+        use std::sync::Mutex as StdMutex;
+        use sw_compute::{HttpRequest, HttpResponse, ProcessError, UnixHttp};
+
+        #[derive(Debug, Default)]
+        struct RejectWorkHelperHttp {
+            profiles: StdMutex<BTreeMap<String, String>>,
+            default_id: StdMutex<String>,
+        }
+        impl UnixHttp for RejectWorkHelperHttp {
+            fn request(
+                &self,
+                req: HttpRequest,
+            ) -> EffectFuture<'_, Result<HttpResponse, ProcessError>> {
+                let body = req.body.unwrap_or_default();
+                let path = req.path;
+                let method = req.method;
+                Box::pin(async move {
+                    if method == "GET" && path == "/v1/version" {
+                        return Ok(HttpResponse {
+                            status: 200,
+                            body: br#"{"protocol":2,"root_mode":false}"#.to_vec(),
+                            headers: Vec::new(),
+                        });
+                    }
+                    if method == "GET" && path == "/v1/vpns" {
+                        return Ok(HttpResponse {
+                            status: 200,
+                            body: br#"{"vpns":[]}"#.to_vec(),
+                            headers: Vec::new(),
+                        });
+                    }
+                    if method == "POST" && path == "/v1/control" {
+                        let v: serde_json::Value =
+                            serde_json::from_slice(&body).expect("control json");
+                        if v["action"].as_str() == Some("upsert") {
+                            let id = v["profile"]["id"].as_str().expect("id").to_owned();
+                            if id == "work" {
+                                return Ok(HttpResponse {
+                                    status: 400,
+                                    body: br#"{"error":"unreadable work config"}"#.to_vec(),
+                                    headers: Vec::new(),
+                                });
+                            }
+                            let mut profiles = self.profiles.lock().expect("lock");
+                            let mut def = self.default_id.lock().expect("lock");
+                            profiles.insert(id.clone(), "wireguard".into());
+                            if def.is_empty() {
+                                *def = id;
+                            }
+                        }
+                        return Ok(HttpResponse {
+                            status: 200,
+                            body: br#"{"ok":true}"#.to_vec(),
+                            headers: Vec::new(),
+                        });
+                    }
+                    Ok(HttpResponse {
+                        status: 404,
+                        body: Vec::new(),
+                        headers: Vec::new(),
+                    })
+                })
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let helper = Arc::new(RejectWorkHelperHttp::default());
+        let work = StoredConfigProfile::from_config_profile(
+            "work".into(),
+            &sw_config::VpnProfile {
+                driver: sw_config::VpnDriver::OpenVpn,
+                domains: vec!["work.example".into()],
+                enabled: true,
+                ..sw_config::VpnProfile::default()
+            },
+        );
+        let client = StoredConfigProfile::from_config_profile(
+            "client".into(),
+            &sw_config::VpnProfile {
+                driver: sw_config::VpnDriver::WireGuard,
+                domains: vec!["client.example".into()],
+                enabled: true,
+                ..sw_config::VpnProfile::default()
+            },
+        );
+        let mut store = HostVpnProfileStore::new(dir.path(), Arc::new(FixedClock), Vec::new())
+            .with_declarative_profiles(vec![work, client]);
+        store.multi_gateway = MultiGateway {
+            socket: dir.path().join("control.sock"),
+            http: helper.clone(),
+        };
+
+        let err = store
+            .upsert(ProfileUpsertRequest {
+                id: "client".into(),
+                driver: None,
+                config_content: None,
+                config_file: None,
+                target: None,
+                protocol: None,
+                routing_mode: None,
+                username: None,
+                password: None,
+                passphrase: None,
+                clear_credentials: false,
+                mfa_mode: None,
+                otp_binding: None,
+                clear_otp_binding: false,
+                password_binding: Some("client-pass".into()),
+                clear_password_binding: false,
+                domains: None,
+                routes: None,
+                dns: None,
+                synthetic_prefix: None,
+                socks_listen: None,
+                http_listen: None,
+                mtu: None,
+                priority: None,
+                enabled: None,
+                make_default: false,
+            })
+            .await
+            .expect_err("helper rejecting default `work` must fail the live sync");
+
+        assert!(err.contains("saved vpns.yaml"), "{err}");
+        assert!(err.contains("work"), "{err}");
+        assert!(
+            !helper.profiles.lock().expect("lock").contains_key("client"),
+            "client must not be pushed after work seeding fails"
+        );
+        assert!(
+            helper.default_id.lock().expect("lock").is_empty(),
+            "client must never become the live default"
+        );
     }
 }

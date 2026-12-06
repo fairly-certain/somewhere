@@ -1,5 +1,5 @@
 // Package tsgateway provides the optional, anywhere-deployable Tailscale Split-Tunnel
-// Gateway on top of multivpn.Manager and workvpn/native.Gateway. Any host (Linux via
+// Gateway on top of multivpn.Manager and Gateway. Any host (Linux via
 // netns dial bridge, macOS via utun/userspace, or a remote VM) can opt into serving
 // split DNS (:53) and the 198.19.0.0/16 synthetic proxy over tsnet to the tailnet.
 package tsgateway
@@ -23,7 +23,6 @@ import (
 
 	"github.com/fairly-certain/somewhere/runtime/internal/multivpn"
 	"github.com/fairly-certain/somewhere/runtime/internal/workvpn"
-	"github.com/fairly-certain/somewhere/runtime/internal/workvpn/native"
 	"github.com/fairly-certain/somewhere/runtime/internal/workvpn/netns"
 )
 
@@ -90,7 +89,7 @@ type Status struct {
 	LastError       string              `json:"last_error,omitempty"`
 }
 
-// Bridge plugs a multivpn.Manager into native.Gateway so any active VPN profile
+// Bridge plugs a multivpn.Manager into Gateway so any active VPN profile
 // (OpenVPN in Linux netns, WireGuard/gVisor, OpenConnect, etc.) can be shared
 // cleanly as a split-tunnel gateway over Tailscale without duplicating DNS/proxy code.
 type Bridge struct {
@@ -108,7 +107,7 @@ type Bridge struct {
 
 const (
 	// dynamicDNSSentinelIP is an RFC 5737 TEST-NET-1 placeholder passed to
-	// native.Gateway so Bridge.dialForGateway resolves the live upstream DNS
+	// Gateway so Bridge.dialForGateway resolves the live upstream DNS
 	// server dynamically on every lookup instead of freezing startup state.
 	dynamicDNSSentinelIP   = "192.0.2.53"
 	dynamicDNSSentinelAddr = "192.0.2.53:53"
@@ -264,7 +263,7 @@ func (b *Bridge) Dial(ctx context.Context, network, address string) (net.Conn, e
 	return b.manager.DialContext(ctx, network, address)
 }
 
-// dialForGateway wraps Dial for native.Gateway so DNS lookups targeting the
+// dialForGateway wraps Dial for Gateway so DNS lookups targeting the
 // dynamicDNSSentinelAddr placeholder are always routed to the latest
 // effectiveDNSUpstream() (or fail closed with ErrNoVPNUpstreamDNS in vpn_only mode).
 func (b *Bridge) dialForGateway(ctx context.Context, network, address string) (net.Conn, error) {
@@ -384,7 +383,7 @@ func (b *Bridge) isHostDisabled(cleaned string) bool {
 	return bestDisabled >= 0 && bestAdmitted < bestDisabled
 }
 
-// gatewayConfig builds the native.Gateway startup configuration with the dynamic
+// gatewayConfig builds the Gateway startup configuration with the dynamic
 // DNS sentinel address so the gateway starts cleanly even before OpenVPN pushes DNS
 // (including in vpn_only mode) and picks up upstream DNS updates on every query.
 func (b *Bridge) gatewayConfig() workvpn.Config {
@@ -726,7 +725,7 @@ func (b *Bridge) Run(ctx context.Context, ready func(netip.Addr)) error {
 		_ = node.Close()
 	}()
 
-	gw := &native.Gateway{
+	gw := &Gateway{
 		Config:    cfg,
 		Node:      node,
 		Advertise: []netip.Prefix{synthetic},

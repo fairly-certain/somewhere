@@ -389,7 +389,7 @@ impl StoredProfileRow {
 #[derive(Clone, PartialEq, Eq)]
 pub struct ProfileUpsertRequest {
     pub id: String,
-    pub driver: VpnDriver,
+    pub driver: Option<VpnDriver>,
     pub config_content: Option<String>,
     pub config_file: Option<String>,
     pub target: Option<String>,
@@ -404,15 +404,15 @@ pub struct ProfileUpsertRequest {
     pub clear_otp_binding: bool,
     pub password_binding: Option<String>,
     pub clear_password_binding: bool,
-    pub domains: Vec<String>,
-    pub routes: Vec<String>,
-    pub dns: Vec<String>,
+    pub domains: Option<Vec<String>>,
+    pub routes: Option<Vec<String>>,
+    pub dns: Option<Vec<String>>,
     pub synthetic_prefix: Option<String>,
     pub socks_listen: Option<String>,
     pub http_listen: Option<String>,
     pub mtu: Option<u16>,
-    pub priority: i32,
-    pub enabled: bool,
+    pub priority: Option<i32>,
+    pub enabled: Option<bool>,
     pub make_default: bool,
 }
 

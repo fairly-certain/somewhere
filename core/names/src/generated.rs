@@ -53,8 +53,6 @@ pub const GATEWAY_START_V1: &str = "gateway.start.v1";
 pub const GATEWAY_STATUS_V1: &str = "gateway.status.v1";
 /// Close Somewhere's SSH gateway master.
 pub const GATEWAY_STOP_V1: &str = "gateway.stop.v1";
-/// Verify and apply a signed sw-vpnd release or rollback on the cloud gateway.
-pub const GATEWAY_UPGRADE_V1: &str = "gateway.upgrade.v1";
 /// Ask the person to log in to Google Cloud with gcloud, then check the login.
 pub const GCLOUD_LOGIN_V1: &str = "gcloud.login.v1";
 /// Fetch the host's Git mirrors of every manifest repository from GitLab, cloning any that are absent, and name the repositories whose branches moved.
@@ -267,8 +265,6 @@ pub const PROVIDERS_OBSERVE_V1: &str = "providers.observe.v1";
 pub const READINESS_CHECK_DAEMON_V1: &str = "readiness.check.daemon.v1";
 /// Check whether a provider instance's readiness steps hold, changing nothing.
 pub const READINESS_CHECK_MACHINE_V1: &str = "readiness.check.machine.v1";
-/// Check every work VPN setup step and the switch, changing nothing.
-pub const READINESS_CHECK_VPN_V1: &str = "readiness.check.vpn.v1";
 /// Quarantine or unquarantine a release version in the updates View to block fleet convergence.
 pub const RELEASE_QUARANTINE_V1: &str = "release.quarantine.v1";
 /// Create or update a named secret binding pointing to a password-manager item (metadata only).
@@ -311,48 +307,12 @@ pub const UPDATES_CLIENT_RELOAD_V1: &str = "updates.client.reload.v1";
 pub const UPDATES_DECISION_SNOOZE_V1: &str = "updates.decision.snooze.v1";
 /// Prune stale update staging files and unused release artifacts to reclaim host disk headroom.
 pub const UPDATES_GC_V1: &str = "updates.gc.v1";
-/// Enrol a Boat sandbox onto the tailnet with the DNS guard as tag:forge-boat.
-pub const VPN_BOAT_ENROL_V1: &str = "vpn.boat.enrol.v1";
-/// Store a reusable tag:forge-boat Tailscale auth key in the login Keychain.
-pub const VPN_BOAT_KEY_V1: &str = "vpn.boat.key.v1";
-/// Store the Tailscale OAuth client that creates Boat enrolment keys and prunes devices.
-pub const VPN_BOAT_OAUTH_V1: &str = "vpn.boat.oauth.v1";
-/// Delete Boat tailnet devices that are expired or offline with no matching sandbox.
-pub const VPN_BOAT_PRUNE_V1: &str = "vpn.boat.prune.v1";
-/// Log a Boat sandbox out of the tailnet and delete its tailnet device.
-pub const VPN_BOAT_REMOVE_V1: &str = "vpn.boat.remove.v1";
-/// Show a Boat sandbox's tailnet identity and DNS guard status.
-pub const VPN_BOAT_STATUS_V1: &str = "vpn.boat.status.v1";
-/// Install or remove macOS /etc/resolver guards for work VPN hostname rules.
-pub const VPN_CLIENT_GUARD_V1: &str = "vpn.client.guard.v1";
-/// Connect the work VPN, asking the person for a fresh code where they act.
-pub const VPN_CONNECT_V1: &str = "vpn.connect.v1";
-/// Read structured work VPN control status from the configured gateway.
-pub const VPN_CONTROL_STATUS_V1: &str = "vpn.control.status.v1";
-/// Pause the work VPN tunnel without shutting down the gateway.
-pub const VPN_DISCONNECT_V1: &str = "vpn.disconnect.v1";
-/// Close Somewhere's temporary authenticated IAP bootstrap rule on the cloud gateway.
-pub const VPN_GATEWAY_CLOSE_BOOTSTRAP_V1: &str = "vpn.gateway.close-bootstrap.v1";
-/// Cleanly stop and delete the cloud work VPN gateway VM while retaining its disk.
-pub const VPN_GATEWAY_DOWN_V1: &str = "vpn.gateway.down.v1";
 /// Audit or reconcile optional Tailscale Split-Tunnel Gateway placement and Split DNS.
 pub const VPN_GATEWAY_RECONCILE_V1: &str = "vpn.gateway.reconcile.v1";
-/// Inspect work VPN gateway infrastructure, health, and setup checklist.
-pub const VPN_GATEWAY_STATUS_V1: &str = "vpn.gateway.status.v1";
-/// Reuse, start, or recreate the work VPN gateway with its retained boot disk.
-pub const VPN_GATEWAY_UP_V1: &str = "vpn.gateway.up.v1";
-/// Replace the cloud gateway's daemon with a newer build, keeping the work VPN up.
-pub const VPN_GATEWAY_UPGRADE_V1: &str = "vpn.gateway.upgrade.v1";
 /// Verify Tailscale OAuth scopes, ACL tag readiness, synthetic route approval, and local VPN helper v2 posture.
 pub const VPN_GATEWAY_VERIFY_V1: &str = "vpn.gateway.verify.v1";
-/// Install the private cloud work VPN gateway through temporary authenticated IAP SSH.
-pub const VPN_INSTALL_V1: &str = "vpn.install.v1";
-/// Read where the work VPN gateway runs, its state and health into the vpn View.
+/// Read managed VPN profiles, Split-Tunnel Gateway status, and enrolled VPN packs into the vpn View.
 pub const VPN_OBSERVE_V1: &str = "vpn.observe.v1";
-/// Turn the default or named VPN off on this host.
-pub const VPN_OFF_V1: &str = "vpn.off.v1";
-/// Turn the default or named VPN back on.
-pub const VPN_ON_V1: &str = "vpn.on.v1";
 /// List Context-scoped BP2 VPN packs, domain rules, templates, and binding status.
 pub const VPN_PACKS_OBSERVE_V1: &str = "vpn.packs.observe.v1";
 /// Connect a named VPN profile using secret bindings or one-shot 2FA.
@@ -369,30 +329,6 @@ pub const VPN_PROFILE_UPSERT_V1: &str = "vpn.profile.upsert.v1";
 pub const VPN_PROFILES_DISCOVER_V1: &str = "vpn.profiles.discover.v1";
 /// List all configured multi-VPN profiles and their live connection states into the vpn View.
 pub const VPN_PROFILES_OBSERVE_V1: &str = "vpn.profiles.observe.v1";
-/// Add or remove a hostname rule or direct exception on the gateway, for every device.
-pub const VPN_RULE_CHANGE_V1: &str = "vpn.rule.change.v1";
-/// Read the gateway's hostname rules into the rules View.
-pub const VPN_RULES_OBSERVE_V1: &str = "vpn.rules.observe.v1";
-/// Check that the cloud gateway's machine runs; only the person starts it.
-pub const VPN_SETUP_CLOUD_MACHINE_V1: &str = "vpn.setup.cloud-machine.v1";
-/// Check that the configured gateway answers, fixing what Somewhere can.
-pub const VPN_SETUP_GATEWAY_V1: &str = "vpn.setup.gateway.v1";
-/// Make vpn.placement name the gateway this computer uses.
-pub const VPN_SETUP_PLACEMENT_V1: &str = "vpn.setup.placement.v1";
-/// Make the tailnet's split DNS send work names to the gateway.
-pub const VPN_SETUP_SPLIT_DNS_V1: &str = "vpn.setup.split-dns.v1";
-/// Set up the work VPN gateway for the configured placement, one child per step.
-pub const VPN_SETUP_V1: &str = "vpn.setup.v1";
-/// Switch the work VPN gateway to another placement, keeping one session.
-pub const VPN_USE_V1: &str = "vpn.use.v1";
-/// Enable, disable, or test generic ntfy.sh alerts for the work VPN gateway.
-pub const VPN_WEB_ALERTS_V1: &str = "vpn.web.alerts.v1";
-/// List paired VPN controller devices.
-pub const VPN_WEB_DEVICES_V1: &str = "vpn.web.devices.v1";
-/// Create a single-use code that pairs one browser with the VPN controller page.
-pub const VPN_WEB_PAIR_V1: &str = "vpn.web.pair.v1";
-/// Revoke one paired VPN controller device.
-pub const VPN_WEB_REVOKE_V1: &str = "vpn.web.revoke.v1";
 /// Execute reverse-topological cleanup steps for a cancelled sw.plan.v1 plan.
 pub const WORK_CLEANUP_V1: &str = "work.cleanup.v1";
 /// Verify work.cleanup.v1 step effect_class declarations against the live registry.
@@ -460,7 +396,6 @@ pub const ALL: &[&str] = &[
     GATEWAY_START_V1,
     GATEWAY_STATUS_V1,
     GATEWAY_STOP_V1,
-    GATEWAY_UPGRADE_V1,
     GCLOUD_LOGIN_V1,
     GITLAB_MIRROR_REFRESH_V1,
     GUEST_UPGRADE_V1,
@@ -567,7 +502,6 @@ pub const ALL: &[&str] = &[
     PROVIDERS_OBSERVE_V1,
     READINESS_CHECK_DAEMON_V1,
     READINESS_CHECK_MACHINE_V1,
-    READINESS_CHECK_VPN_V1,
     RELEASE_QUARANTINE_V1,
     SECRETS_BIND_V1,
     SECRETS_BINDINGS_OBSERVE_V1,
@@ -589,27 +523,9 @@ pub const ALL: &[&str] = &[
     UPDATES_CLIENT_RELOAD_V1,
     UPDATES_DECISION_SNOOZE_V1,
     UPDATES_GC_V1,
-    VPN_BOAT_ENROL_V1,
-    VPN_BOAT_KEY_V1,
-    VPN_BOAT_OAUTH_V1,
-    VPN_BOAT_PRUNE_V1,
-    VPN_BOAT_REMOVE_V1,
-    VPN_BOAT_STATUS_V1,
-    VPN_CLIENT_GUARD_V1,
-    VPN_CONNECT_V1,
-    VPN_CONTROL_STATUS_V1,
-    VPN_DISCONNECT_V1,
-    VPN_GATEWAY_CLOSE_BOOTSTRAP_V1,
-    VPN_GATEWAY_DOWN_V1,
     VPN_GATEWAY_RECONCILE_V1,
-    VPN_GATEWAY_STATUS_V1,
-    VPN_GATEWAY_UP_V1,
-    VPN_GATEWAY_UPGRADE_V1,
     VPN_GATEWAY_VERIFY_V1,
-    VPN_INSTALL_V1,
     VPN_OBSERVE_V1,
-    VPN_OFF_V1,
-    VPN_ON_V1,
     VPN_PACKS_OBSERVE_V1,
     VPN_PROFILE_CONNECT_V1,
     VPN_PROFILE_DELETE_V1,
@@ -618,18 +534,6 @@ pub const ALL: &[&str] = &[
     VPN_PROFILE_UPSERT_V1,
     VPN_PROFILES_DISCOVER_V1,
     VPN_PROFILES_OBSERVE_V1,
-    VPN_RULE_CHANGE_V1,
-    VPN_RULES_OBSERVE_V1,
-    VPN_SETUP_CLOUD_MACHINE_V1,
-    VPN_SETUP_GATEWAY_V1,
-    VPN_SETUP_PLACEMENT_V1,
-    VPN_SETUP_SPLIT_DNS_V1,
-    VPN_SETUP_V1,
-    VPN_USE_V1,
-    VPN_WEB_ALERTS_V1,
-    VPN_WEB_DEVICES_V1,
-    VPN_WEB_PAIR_V1,
-    VPN_WEB_REVOKE_V1,
     WORK_CLEANUP_V1,
     WORK_CLEANUP_VERIFY_V1,
     WORK_CONTINUE_V1,

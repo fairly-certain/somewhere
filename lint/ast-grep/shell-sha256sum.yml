@@ -32,6 +32,5 @@ ignores:
   # The guest provisioning bundle runs inside the Linux ticket VM.
   - clients/cli/pkg/assets/provision/guest/**
   # The VPN boat runs on the Linux gateway guest.
-  - runtime/internal/workvpn/boat-guest.sh
   # The Linux runtime installer runs on the Linux host only.
   - clients/cli/pkg/assets/host/install-runtime-linux.sh

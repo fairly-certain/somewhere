@@ -117,15 +117,7 @@ pub(crate) fn register(
     .map_err(|e| SwdError::Failed(format!("the ingress family: {e}")))?;
     redact_ingress_grant_result(composer);
     crate::bases::register(composer, runner.clone())?;
-    crate::host_setup::register(composer, runner.clone())?;
-    crate::vpn_web::register(composer, runner.clone())?;
-    crate::vpn_ops::register(
-        composer,
-        runner.clone(),
-        paths.home.clone(),
-        paths.config.clone(),
-    )?;
-    crate::vpn_boat::register(composer, runner)?;
+    crate::host_setup::register(composer, runner)?;
     let ticket_settings =
         crate::tickets::TicketSettings::from_context(ctx_name.as_deref(), integrations.as_ref());
     let follow_tickets = follow_mirrors && ticket_settings.is_configured();

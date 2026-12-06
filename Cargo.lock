@@ -3263,24 +3263,17 @@ name = "sw-family-vpn"
 version = "0.1.0"
 dependencies = [
  "jiff",
- "proptest",
- "reqwest",
  "serde",
  "serde_json",
- "sha2 0.11.1",
- "ssh-key",
  "sw-compose",
  "sw-compute",
  "sw-core",
- "sw-digest",
  "sw-kernel",
  "sw-kernel-types",
- "sw-store",
  "sw-verb",
  "tempfile",
  "thiserror",
  "tokio",
- "tracing",
 ]
 
 [[package]]

@@ -115,7 +115,33 @@ describe("@somewhere/client Context-aware dual transport (Unix socket + Bundle P
           res.end(
             JSON.stringify({
               cursor: "dmn_ctx_1:1:10",
-              rows: [{ capability: "kernel.operation.answer.v1", schema_in: "sha256:abc" }],
+              rows: [
+                { capability: "kernel.operation.answer.v1", schema_in: "sha256:abc" },
+                { capability: "vpn.profile.connect.v1", schema_in: "sha256:def" },
+              ],
+            }),
+          );
+          return;
+        }
+        if (path === "/v1/views/vpn") {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(
+            JSON.stringify({
+              cursor: "dmn_ctx_1:1:11",
+              rows: [
+                {
+                  current: {
+                    kind: "profile:backup",
+                    profile: { id: "backup", default: false },
+                  },
+                },
+                {
+                  current: {
+                    kind: "profile:work",
+                    profile: { id: "work", default: true },
+                  },
+                },
+              ],
             }),
           );
           return;
@@ -133,7 +159,7 @@ describe("@somewhere/client Context-aware dual transport (Unix socket + Bundle P
                     status: "true",
                     generation: 2,
                     remaining_repair_budget: 3,
-                    permitted_next_actions: ["vpn.on.v1"],
+                    permitted_next_actions: ["vpn.profile.connect.v1"],
                   },
                 },
               ],
@@ -190,7 +216,7 @@ describe("@somewhere/client Context-aware dual transport (Unix socket + Bundle P
       const { conditions, cursor } = await ctxClient.readConditions({ subject: "machine/m1" });
       expect(cursor).toBe("dmn_ctx_1:1:11");
       expect(conditions[0]?.type).toBe("reach.v1");
-      expect(conditions[0]?.permitted_next_actions).toEqual(["vpn.on.v1"]);
+      expect(conditions[0]?.permitted_next_actions).toEqual(["vpn.profile.connect.v1"]);
 
       const { decisions } = await ctxClient.listDecisions({ operation: "op_wait_1" });
       expect(decisions[0]?.id).toBe("dec_1");
@@ -201,6 +227,23 @@ describe("@somewhere/client Context-aware dual transport (Unix socket + Bundle P
 
       const op = await ctxClient.answerOperation("op_wait_1", { approved: true }, { ask: "confirm-deploy" });
       expect(op.state).toBe("succeeded");
+
+      await ctxClient.vpnOn("work");
+      const vpnReq = recorded.find(
+        (r) =>
+          r.url === "/v1/intents?hydrate_max_bytes=4194304" &&
+          r.body?.capability === "vpn.profile.connect.v1",
+      );
+      expect(vpnReq?.body?.arguments).toEqual({ id: "work" });
+
+      await ctxClient.vpnOn("");
+      const vpnReqs = recorded.filter(
+        (r) =>
+          r.url === "/v1/intents?hydrate_max_bytes=4194304" &&
+          r.body?.capability === "vpn.profile.connect.v1",
+      );
+      expect(vpnReqs.length).toBe(2);
+      expect(vpnReqs[1]?.body?.arguments).toEqual({ id: "work" });
 
       const intentReq = recorded.find((r) => r.url === "/v1/intents?hydrate_max_bytes=4194304");
       expect(intentReq?.ctxHeader).toBe("acme");

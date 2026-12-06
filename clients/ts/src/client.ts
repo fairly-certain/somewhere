@@ -1701,8 +1701,32 @@ export class SomewhereClient {
     profile: string,
     opts?: CallOptions & { machine?: string; verifyHosts?: string[] },
   ): Promise<void> {
-    const args: Record<string, JsonValue> = profile ? { vpn: profile } : {};
-    await this.submitIntent("vpn.on.v1", args, opts);
+    let id = profile.trim();
+    if (!id) {
+      const rows = await this.view("vpn", undefined, opts);
+      let firstId = "";
+      for (const row of rows) {
+        const cur = (row.current ?? row) as Record<string, unknown>;
+        const kind = typeof cur.kind === "string" ? cur.kind : "";
+        if (!kind.startsWith("profile:")) continue;
+        const prof = cur.profile as Record<string, unknown> | undefined;
+        const profId = typeof prof?.id === "string" ? prof.id.trim() : "";
+        if (!profId) continue;
+        if (!firstId) firstId = profId;
+        if (prof?.default === true) {
+          id = profId;
+          break;
+        }
+      }
+      if (!id) id = firstId;
+      if (!id) {
+        throw new SomewhereClientError(
+          "SW_VPN_PROFILE_NOT_FOUND",
+          "no VPN profile configured in the vpn View",
+        );
+      }
+    }
+    await this.submitIntent("vpn.profile.connect.v1", { id }, opts);
     if (opts?.machine && opts.verifyHosts && opts.verifyHosts.length > 0) {
       await this.submitIntent(
         "network.verify.v1",
