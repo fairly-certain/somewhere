@@ -1,0 +1,11 @@
+# Conformance configuration for the BoxLite compute provider.
+# The full qualification, `TMPDIR=/tmp bun providers/compute/boxlite/test/conform.ts`, starts a
+# disposable bridge, seeds a box and writes its own copy of this file. To run the suite alone
+# against a bridge you started yourself (see README.md), keep the socket path short:
+#   install -d -m 700 /tmp/sw-boxlite-conform
+#   bun providers/compute/boxlite/bridge/main.ts /tmp/sw-boxlite-conform conform
+#   sw provider conform providers/compute/boxlite
+configuration:
+  socket: /tmp/sw-boxlite-conform/boxlite.sock
+
+no_partial: the dedicated BoxLite bridge lists this instance's boxes in one read

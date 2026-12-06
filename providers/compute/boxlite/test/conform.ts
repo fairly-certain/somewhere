@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { copyFile, mkdir, mkdtemp, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { JsBoxlite } from "../bridge/node_modules/@boxlite-ai/boxlite/dist/index.js";
+import { JsBoxlite } from "@boxlite-ai/boxlite";
 import type { Resource } from "../../../../sdk/ts/provider-sdk/src/index.ts";
 import type { Receipt } from "../src/protocol.ts";
 

@@ -87,4 +87,5 @@ export declare class JsBoxlite implements Boxlite {
   get(idOrName: string): Promise<JsBoxHandle | null>;
   create(options: JsBoxCreateOptions, name?: string): Promise<JsBoxHandle>;
   remove(id: string, force: boolean): Promise<void>;
+  shutdown(timeout?: number | null): Promise<void>;
 }

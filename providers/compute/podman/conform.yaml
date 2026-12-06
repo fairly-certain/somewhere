@@ -1,0 +1,12 @@
+# Conformance configuration for the Podman compute provider.
+# The full qualification, `TMPDIR=/tmp bun providers/compute/podman/test/conform.ts`, starts a
+# disposable rootless Podman service and bridge, seeds a container and writes its own copy of
+# this file. To run the suite alone against a service and bridge you started yourself (see
+# README.md), point the bridge at a short private directory:
+#   install -d -m 700 /tmp/sw-podman-conform
+#   bun providers/compute/podman/bridge/main.ts /tmp/sw-podman-conform conform <podman.sock>
+#   sw provider conform providers/compute/podman
+configuration:
+  socket: /tmp/sw-podman-conform/podman-bridge.sock
+
+no_partial: the bridge returns a whole instance inventory or reports it unavailable
