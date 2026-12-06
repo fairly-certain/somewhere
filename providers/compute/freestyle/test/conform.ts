@@ -18,9 +18,9 @@ function run(argv: string[]) {
 const mock = await startMockFreestyle(dir);
 try {
   mock.seedVm({
-    id: "fsvm-seed",
+    id: "vm-seed",
     name: "conform-seed",
-    state: "stopped",
+    state: "paused",
     metadata: { "sw.managed": "true", "sw.instance": "conform", "sw.name": "conform-seed" },
   });
   const providerPath = join(import.meta.dir, "../src/provider.ts");
@@ -60,7 +60,7 @@ try {
   if (status !== 0 || failures.length > 0) {
     throw new Error(`sw-conform exited ${status}: ${failures.join("; ")}`);
   }
-  const leaked = mock.listVms().filter((vm) => vm.name !== "conform-seed");
+  const leaked = mock.listVms().filter((vm) => vm.displayName !== "conform-seed");
   if (leaked.length > 0) {
     throw new Error(`sw-conform leaked ${leaked.length} Freestyle VM(s)`);
   }

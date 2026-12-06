@@ -20,8 +20,8 @@ try {
   mock.seedSprite({
     id: "sp-seed",
     name: "conform-seed",
-    status: "stopped",
-    metadata: { "sw.managed": "true", "sw.instance": "conform", "sw.name": "conform-seed" },
+    status: "cold",
+    labels: ["sw.managed=true", "sw.instance=conform", "sw.name=conform-seed"],
   });
   const providerPath = join(import.meta.dir, "../src/provider.ts");
   writeFileSync(

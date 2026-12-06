@@ -1,36 +1,36 @@
 /**
- * Realistic local HTTPS stand-in for Fly.io Stateful Sprites (`api.sprites.dev`)
+ * Realistic local HTTPS stand-in for Fly.io Stateful Sprites (`api.sprites.dev` `/v1`)
  * built on `createMockCloudServer` + `portableShellExec`.
+ *
+ * Implements the exact Fly Sprites `/v1` OpenAPI wire protocol:
+ * - `labels: string[]` (NOT `metadata` object) on `POST /v1/sprites` and `PUT /v1/sprites/{name}`
+ * - Cursor-paginated `GET /v1/sprites?max_results=...&continuation_token=...`
+ * - Binary-multiplexed `POST /v1/sprites/{name}/exec` (`application/octet-stream`, StreamID 1/2/3)
+ * - Streaming `application/x-ndjson` on `POST /v1/sprites/{name}/checkpoint` (singular) and
+ *   `POST /v1/sprites/{name}/checkpoints/{id}/restore`
+ * - No `/start`, `/stop`, `/v1/account`, or `DELETE /checkpoints/{id}` endpoints
  */
 import {
   createMockCloudServer,
   portableShellExec,
 } from "../../../../sdk/ts/provider-sdk/src/index.ts";
-
-export interface MockSprite {
-  id: string;
-  name: string;
-  status: "running" | "stopped" | "cold";
-  url: string;
-  config: { cpus: number; memory_mb: number; storage_gb?: number; region?: string };
-  generation: number;
-  metadata: Record<string, string>;
-}
-
-export interface MockSpriteCheckpoint {
-  id: string;
-  sprite: string;
-  status: "ready";
-  comment?: string;
-}
+import {
+  SpriteStreamID,
+  type SpriteCheckpoint,
+  type SpriteRecord,
+} from "../src/provider.ts";
 
 export interface MockFlySpritesOptions {
   disableOperationsLedger?: boolean;
-  disableAccountEndpoint?: boolean;
-  accountId?: string;
+  orgSlug?: string | null;
+  runningLimit?: number | null;
+  warmLimit?: number | null;
   omitFromList?: boolean;
-  initialState?: "running" | "stopped" | "cold";
+  initialState?: "cold" | "warm" | "running" | "suspended";
+  defaultPageSize?: number;
   execReadyFailures?: number;
+  urlAuth?: "sprite" | "public";
+  omitUrl?: boolean;
 }
 
 export interface RunningMockFlySprites {
@@ -41,15 +41,40 @@ export interface RunningMockFlySprites {
   seedSprite(seed: {
     id?: string;
     name: string;
-    status?: "running" | "stopped" | "cold";
-    generation?: number;
-    metadata?: Record<string, string>;
-  }): MockSprite;
-  getSprite(name: string): MockSprite | undefined;
-  listSprites(): MockSprite[];
+    status?: "cold" | "warm" | "running" | "suspended";
+    url?: string | null;
+    url_settings?: { auth: "sprite" | "public" };
+    labels?: string[];
+    created_at?: string;
+  }): SpriteRecord;
+  getSprite(name: string): SpriteRecord | undefined;
+  listSprites(): SpriteRecord[];
+  listCheckpoints(spriteName: string): SpriteCheckpoint[];
   setOmitFromList(omit: boolean): void;
   deleteSpriteExternally(name: string): void;
   close(): Promise<void>;
+}
+
+const ALLOWED_CREATE_KEYS = new Set(["name", "labels", "start", "url_settings", "wait_for_capacity", "runtime"]);
+const ALLOWED_UPDATE_KEYS = new Set(["labels", "url_settings"]);
+
+/** Encodes stdout, stderr, and exitCode in Fly Sprites' binary HTTP `/exec` frame format. */
+export function encodeSpritesExecOutput(stdout: Uint8Array, stderr: Uint8Array, exitCode: number): Uint8Array {
+  const parts: Uint8Array[] = [];
+  if (stdout.byteLength > 0) {
+    const frame = new Uint8Array(1 + stdout.byteLength);
+    frame[0] = SpriteStreamID.Stdout;
+    frame.set(stdout, 1);
+    parts.push(frame);
+  }
+  if (stderr.byteLength > 0) {
+    const frame = new Uint8Array(1 + stderr.byteLength);
+    frame[0] = SpriteStreamID.Stderr;
+    frame.set(stderr, 1);
+    parts.push(frame);
+  }
+  parts.push(new Uint8Array([SpriteStreamID.Exit, exitCode & 0xff]));
+  return new Uint8Array(Buffer.concat(parts));
 }
 
 export async function startMockFlySprites(
@@ -57,9 +82,14 @@ export async function startMockFlySprites(
   port = 0,
   options?: MockFlySpritesOptions,
 ): Promise<RunningMockFlySprites> {
-  const sprites = new Map<string, MockSprite>();
-  const checkpoints = new Map<string, MockSpriteCheckpoint>();
+  const sprites = new Map<string, SpriteRecord>();
+  const checkpointsBySprite = new Map<string, SpriteCheckpoint[]>();
+  const checkpointCounter = new Map<string, number>();
   let execReadyFailuresLeft = options?.execReadyFailures ?? 0;
+  const baseEpochMs = Date.parse("2026-12-06T00:00:00.000Z");
+  const orgSlug = options?.orgSlug === undefined ? "fly-sprites-mock-org" : options.orgSlug;
+  const runningLimit = options?.runningLimit === undefined ? 10 : options.runningLimit;
+  const warmLimit = options?.warmLimit === undefined ? 10 : options.warmLimit;
 
   const srv = await createMockCloudServer({
     certDir,
@@ -70,50 +100,103 @@ export async function startMockFlySprites(
     disableOperationsLedger: options?.disableOperationsLedger,
     omitFromList: options?.omitFromList,
     async handler(ctx) {
-      const { method, path, jsonBody } = ctx;
-
-      if (method === "GET" && path === "/v1/account") {
-        if (options?.disableAccountEndpoint) {
-          return ctx.send(404, { error: "not found" });
-        }
-        return ctx.send(200, { org_slug: options?.accountId ?? "fly-sprites-mock-org" });
-      }
+      const { method, path, query, jsonBody } = ctx;
 
       if (method === "GET" && path === "/v1/sprites") {
-        return ctx.send(200, { sprites: ctx.omitFromList ? [] : [...sprites.values()] });
+        const allList = ctx.omitFromList ? [] : [...sprites.values()];
+        const prefix = query.get("prefix");
+        const filtered = prefix ? allList.filter((s) => s.name.startsWith(prefix)) : allList;
+        const maxResultsParam = query.get("max_results") ?? query.get("page_size");
+        const requestedSize = maxResultsParam !== null ? Math.max(1, Math.min(500, Number(maxResultsParam))) : 50;
+        const pageSize = options?.defaultPageSize ? Math.min(requestedSize, options.defaultPageSize) : requestedSize;
+        const tokenParam = query.get("continuation_token");
+        let startIdx = 0;
+        if (tokenParam) {
+          try {
+            const parsed = JSON.parse(Buffer.from(tokenParam, "base64").toString("utf8")) as { offset?: number };
+            if (typeof parsed.offset === "number" && parsed.offset >= 0) startIdx = parsed.offset;
+          } catch {
+            return ctx.send(400, { error: "invalid continuation_token" });
+          }
+        }
+        const slice = filtered.slice(startIdx, startIdx + pageSize);
+        const nextOffset = startIdx + slice.length;
+        const hasMore = nextOffset < filtered.length;
+        const nextToken = hasMore ? Buffer.from(JSON.stringify({ offset: nextOffset })).toString("base64") : null;
+        const running = slice.filter((s) => s.status === "running").length;
+        const warm = slice.filter((s) => s.status === "warm").length;
+        const suspended = slice.filter((s) => s.status === "suspended").length;
+        const cold = slice.length - running - warm - suspended;
+        return ctx.send(200, {
+          sprites: slice,
+          data: slice,
+          has_more: hasMore,
+          next_continuation_token: nextToken,
+          pagination: { has_more: hasMore, next_continuation_token: nextToken },
+          running,
+          warm,
+          suspended,
+          cold,
+          org: {
+            name: orgSlug ?? "",
+            running,
+            warm,
+            cold,
+            running_limit: runningLimit,
+            warm_limit: warmLimit,
+          },
+          name: orgSlug,
+          running_limit: runningLimit,
+          warm_limit: warmLimit,
+        });
       }
 
       if (method === "POST" && path === "/v1/sprites") {
         if (ctx.replayOp()) return;
-        const rawMeta = (jsonBody.metadata ?? {}) as Record<string, string>;
-        const name = String(jsonBody.name ?? `sprite-${ctx.nextSeq()}`);
+        for (const k of Object.keys(jsonBody)) {
+          if (!ALLOWED_CREATE_KEYS.has(k)) {
+            return ctx.send(400, { error: `unknown CreateSpriteRequest field ${k}` });
+          }
+        }
+        const name = typeof jsonBody.name === "string" ? jsonBody.name.trim() : "";
+        if (!name) {
+          return ctx.send(400, { error: "name is required" });
+        }
         if (sprites.has(name)) {
           return ctx.send(409, { error: `sprite ${name} already exists` });
         }
-        const ckptId = typeof jsonBody.checkpoint_id === "string" ? jsonBody.checkpoint_id : jsonBody.source?.checkpoint_id;
-        if (ckptId && !checkpoints.has(ckptId)) {
-          return ctx.send(404, { error: `checkpoint ${ckptId} not found` });
+        let labels: string[] | undefined;
+        if (jsonBody.labels !== undefined) {
+          if (!Array.isArray(jsonBody.labels) || !jsonBody.labels.every((x: unknown) => typeof x === "string")) {
+            return ctx.send(400, { error: "labels must be string[]" });
+          }
+          labels = [...jsonBody.labels];
         }
-        const id = `sp-${ctx.nextSeq()}`;
-        const gen = ctx.bumpRevision();
-        const cfg = (jsonBody.config ?? {}) as MockSprite["config"];
-        const sprite: MockSprite = {
+        const start = jsonBody.start === undefined ? true : Boolean(jsonBody.start);
+        const id = `sprite-${ctx.nextSeq()}`;
+        const rev = ctx.bumpRevision();
+        const ts = new Date(baseEpochMs + rev * 1000).toISOString();
+        const auth = jsonBody.url_settings?.auth ?? options?.urlAuth ?? "sprite";
+        const status = options?.initialState ?? (start ? "running" : "cold");
+        const sprite: SpriteRecord = {
           id,
           name,
-          status: options?.initialState ?? "stopped",
-          url: `https://${name}.sprites.app`,
-          config: {
-            cpus: typeof cfg.cpus === "number" ? cfg.cpus : 2,
-            memory_mb: typeof cfg.memory_mb === "number" ? cfg.memory_mb : 2048,
-            ...(cfg.storage_gb !== undefined ? { storage_gb: cfg.storage_gb } : {}),
-            ...(cfg.region !== undefined ? { region: cfg.region } : {}),
-          },
-          generation: gen,
-          metadata: { ...rawMeta },
+          organization: orgSlug ?? "default-org",
+          url: options?.omitUrl ? null : `https://${name}-mock.sprites.app`,
+          url_settings: { auth },
+          status,
+          ...(labels && labels.length > 0 ? { labels } : {}),
+          created_at: ts,
+          updated_at: ts,
+          version: "v0.0.1-rc48",
+          environment_version: "v0.0.1-rc48",
+          last_running_at: status === "running" ? ts : null,
+          last_warming_at: status === "warm" ? ts : null,
+          backend: "sprites_1",
         };
         sprites.set(name, sprite);
-        ctx.recordOp({ method: "POST", path: "/v1/sprites", status: 200, response: { ...sprite } });
-        return ctx.send(201, { sprite });
+        ctx.recordOp({ method: "POST", path: "/v1/sprites", status: 201, response: { ...sprite } });
+        return ctx.send(201, sprite);
       }
 
       const spMatch = path.match(/^\/v1\/sprites\/([^/]+)(?:\/(.*))?$/);
@@ -125,114 +208,115 @@ export async function startMockFlySprites(
         if (method === "GET" && sub === "") {
           return sprite ? ctx.send(200, sprite) : ctx.send(404, { error: "sprite not found" });
         }
+        if (method === "PUT" && sub === "") {
+          if (!sprite) return ctx.send(404, { error: "sprite not found" });
+          for (const k of Object.keys(jsonBody)) {
+            if (!ALLOWED_UPDATE_KEYS.has(k)) {
+              return ctx.send(400, { error: `unknown UpdateSpriteRequest field ${k}` });
+            }
+          }
+          if (jsonBody.labels !== undefined) {
+            if (!Array.isArray(jsonBody.labels) || !jsonBody.labels.every((x: unknown) => typeof x === "string")) {
+              return ctx.send(400, { error: "labels must be string[]" });
+            }
+            sprite.labels = [...jsonBody.labels];
+          }
+          if (jsonBody.url_settings && typeof jsonBody.url_settings === "object") {
+            sprite.url_settings = { auth: jsonBody.url_settings.auth ?? "sprite" };
+          }
+          const rev = ctx.bumpRevision();
+          sprite.updated_at = new Date(baseEpochMs + rev * 1000).toISOString();
+          return ctx.send(200, sprite);
+        }
         if (method === "DELETE" && sub === "") {
           if (ctx.replayOp()) return;
           if (!sprite) return ctx.send(404, { error: "sprite not found" });
           sprites.delete(name);
+          checkpointsBySprite.delete(name);
           ctx.bumpRevision();
-          ctx.recordOp({ method: "DELETE", path: `/v1/sprites/${name}`, status: 200, response: { ...sprite } });
-          return ctx.send(200, sprite);
-        }
-        if (method === "POST" && (sub === "start" || sub === "stop")) {
-          if (ctx.replayOp(undefined, (prev) => ({ body: (prev.response as { sprite: MockSprite }).sprite }))) return;
-          if (!sprite) return ctx.send(404, { error: "sprite not found" });
-          const want = sub === "start" ? "running" : "stopped";
-          const changed = sprite.status !== want;
-          sprite.status = want;
-          if (changed) sprite.generation++;
-          ctx.bumpRevision();
-          ctx.recordOp({
-            method: "POST",
-            path: `/v1/sprites/${name}/${sub}`,
-            status: 200,
-            response: { sprite: { ...sprite }, changed },
-          });
-          return ctx.send(200, sprite);
+          ctx.recordOp({ method: "DELETE", path: `/v1/sprites/${name}`, status: 204, response: { ...sprite } });
+          return ctx.sendRaw(204, new Uint8Array(0), "application/octet-stream");
         }
         if (method === "POST" && sub === "exec") {
           if (!sprite) return ctx.send(404, { error: "sprite not found" });
-          if (sprite.status !== "running") {
-            return ctx.send(409, { error: `sprite ${name} is not running (${sprite.status})` });
+          const cmdArgv = query.getAll("cmd");
+          const execPath = query.get("path") ?? cmdArgv[0] ?? "bash";
+          const argv = cmdArgv.length > 0 ? cmdArgv : [execPath];
+          const dir = query.get("dir") ?? undefined;
+          const envPairs = query.getAll("env");
+          const env: Record<string, string> = {};
+          for (const pair of envPairs) {
+            const eq = pair.indexOf("=");
+            if (eq > 0) env[pair.slice(0, eq)] = pair.slice(eq + 1);
           }
-          const cmdArgv: string[] = Array.isArray(jsonBody.cmd)
-            ? jsonBody.cmd.map((v: unknown) => String(v))
-            : ["sh", "-c", String(jsonBody.command ?? "")];
-          const shellScript = cmdArgv[0] === "sh" && cmdArgv[1] === "-c" ? (cmdArgv[2] ?? "") : cmdArgv.join(" ");
+          const stdinEnabled = query.get("stdin") === "true";
+          const stdinBytes = stdinEnabled ? new Uint8Array(ctx.rawBody) : undefined;
+          const shellScript = argv.length >= 3 && argv[1] === "-c" ? (argv[2] ?? "") : argv.join(" ");
           if ((shellScript.trim() === "/bin/true" || shellScript.trim() === "true") && execReadyFailuresLeft > 0) {
             execReadyFailuresLeft--;
             return ctx.send(503, { error: "sprite is waking up, not ready yet" });
           }
-          const res = await portableShellExec(cmdArgv);
-          return ctx.send(200, {
-            exit_code: res.exitCode,
-            stdout: res.stdout,
-            stderr: res.stderr,
+          // Auto-wake cold sprite on exec (real Fly Sprites behavior).
+          if (sprite.status === "cold" || sprite.status === "suspended") {
+            sprite.status = "running";
+          }
+          const res = await portableShellExec(argv, {
+            stdin: stdinBytes,
+            cwd: dir,
+            env: Object.keys(env).length > 0 ? env : undefined,
           });
+          const framed = encodeSpritesExecOutput(res.stdoutBytes, res.stderrBytes, res.exitCode);
+          return ctx.sendRaw(200, framed, "application/octet-stream");
+        }
+        if (method === "POST" && sub === "checkpoint") {
+          if (!sprite) return ctx.send(404, { error: "sprite not found" });
+          const nextNum = (checkpointCounter.get(name) ?? 0) + 1;
+          checkpointCounter.set(name, nextNum);
+          const ckptId = `v${nextNum}`;
+          const rev = ctx.bumpRevision();
+          const ts = new Date(baseEpochMs + rev * 1000).toISOString();
+          const ckpt: SpriteCheckpoint = {
+            id: ckptId,
+            create_time: ts,
+            is_auto: false,
+            ...(typeof jsonBody.comment === "string" && jsonBody.comment ? { comment: jsonBody.comment } : {}),
+            health: "",
+          };
+          const list = checkpointsBySprite.get(name) ?? [];
+          list.push(ckpt);
+          checkpointsBySprite.set(name, list);
+          const ndjson = [
+            JSON.stringify({ type: "info", data: "Creating checkpoint...", time: ts }),
+            JSON.stringify({ type: "keepalive", time: ts }),
+            JSON.stringify({ type: "complete", data: `Checkpoint ${ckptId} created`, time: ts }),
+          ].join("\n") + "\n";
+          return ctx.sendText(200, ndjson, "application/x-ndjson");
         }
         if (method === "GET" && sub === "checkpoints") {
           if (!sprite) return ctx.send(404, { error: "sprite not found" });
-          const list = [...checkpoints.values()].filter((c) => c.sprite === name);
-          return ctx.send(200, { checkpoints: list });
+          return ctx.send(200, checkpointsBySprite.get(name) ?? []);
         }
-        if (method === "POST" && sub === "checkpoints") {
-          if (ctx.replayOp()) return;
+        const getCkptMatch = sub.match(/^checkpoints\/([^/]+)$/);
+        if (method === "GET" && getCkptMatch) {
           if (!sprite) return ctx.send(404, { error: "sprite not found" });
-          const ckptId = `chk-${ctx.nextSeq()}`;
-          const ckpt: MockSpriteCheckpoint = {
-            id: ckptId,
-            sprite: name,
-            status: "ready",
-            ...(typeof jsonBody.comment === "string" ? { comment: jsonBody.comment } : {}),
-          };
-          checkpoints.set(ckptId, ckpt);
-          ctx.bumpRevision();
-          ctx.recordOp({
-            method: "POST",
-            path: `/v1/sprites/${name}/checkpoints`,
-            status: 200,
-            response: { capture: ckptId, checkpoint: ckpt, sprite: { ...sprite } },
-          });
-          return ctx.send(201, { checkpoint: ckpt });
+          const ckptId = decodeURIComponent(getCkptMatch[1]!);
+          const ckpt = (checkpointsBySprite.get(name) ?? []).find((c) => c.id === ckptId);
+          return ckpt ? ctx.send(200, ckpt) : ctx.send(404, { error: `checkpoint ${ckptId} not found` });
         }
-
         const restoreMatch = sub.match(/^checkpoints\/([^/]+)\/restore$/);
         if (method === "POST" && restoreMatch) {
-          if (ctx.replayOp()) return;
           if (!sprite) return ctx.send(404, { error: "sprite not found" });
           const ckptId = decodeURIComponent(restoreMatch[1]!);
-          const ckpt = checkpoints.get(ckptId);
+          const ckpt = (checkpointsBySprite.get(name) ?? []).find((c) => c.id === ckptId);
           if (!ckpt) return ctx.send(404, { error: `checkpoint ${ckptId} not found` });
-          sprite.status = jsonBody.desired_state === "running" ? "running" : "stopped";
-          const nextMetaGen = Number(jsonBody.metadata?.["sw.generation"] ?? 0) || sprite.generation + 1;
-          sprite.generation = Math.max(sprite.generation + 1, nextMetaGen);
-          if (jsonBody.metadata && typeof jsonBody.metadata === "object") {
-            sprite.metadata = { ...sprite.metadata, ...jsonBody.metadata };
-          }
-          ctx.bumpRevision();
-          ctx.recordOp({
-            method: "POST",
-            path: `/v1/sprites/${name}/checkpoints/${ckptId}/restore`,
-            status: 200,
-            response: { ...sprite },
-          });
-          return ctx.send(200, { sprite });
-        }
-
-        const delCkptMatch = sub.match(/^checkpoints\/([^/]+)$/);
-        if (method === "DELETE" && delCkptMatch) {
-          if (ctx.replayOp()) return;
-          const ckptId = decodeURIComponent(delCkptMatch[1]!);
-          const ckpt = checkpoints.get(ckptId);
-          if (!ckpt) return ctx.send(404, { error: `checkpoint ${ckptId} not found` });
-          checkpoints.delete(ckptId);
-          ctx.bumpRevision();
-          ctx.recordOp({
-            method: "DELETE",
-            path: `/v1/sprites/${name}/checkpoints/${ckptId}`,
-            status: 200,
-            response: ckpt,
-          });
-          return ctx.send(200, ckpt);
+          const rev = ctx.bumpRevision();
+          const ts = new Date(baseEpochMs + rev * 1000).toISOString();
+          sprite.updated_at = ts;
+          const ndjson = [
+            JSON.stringify({ type: "info", data: `Restoring checkpoint ${ckptId}...`, time: ts }),
+            JSON.stringify({ type: "complete", data: `Restored to ${ckptId}`, time: ts }),
+          ].join("\n") + "\n";
+          return ctx.sendText(200, ndjson, "application/x-ndjson");
         }
       }
     },
@@ -244,22 +328,31 @@ export async function startMockFlySprites(
     caPath: srv.caPath!,
     requests: srv.requests,
     seedSprite(seed) {
-      const id = seed.id ?? `sp-seed-${srv.nextSeq()}`;
-      const gen = seed.generation ?? srv.bumpRevision();
-      const sprite: MockSprite = {
+      const id = seed.id ?? `sprite-seed-${srv.nextSeq()}`;
+      const rev = srv.bumpRevision();
+      const ts = seed.created_at ?? new Date(baseEpochMs + rev * 1000).toISOString();
+      const sprite: SpriteRecord = {
         id,
         name: seed.name,
-        status: seed.status ?? "stopped",
-        url: `https://${seed.name}.sprites.app`,
-        config: { cpus: 2, memory_mb: 2048 },
-        generation: gen,
-        metadata: { ...(seed.metadata ?? {}) },
+        organization: orgSlug ?? "default-org",
+        url: seed.url !== undefined ? seed.url : `https://${seed.name}-mock.sprites.app`,
+        url_settings: seed.url_settings ?? { auth: options?.urlAuth ?? "sprite" },
+        status: seed.status ?? "cold",
+        ...(seed.labels && seed.labels.length > 0 ? { labels: [...seed.labels] } : {}),
+        created_at: ts,
+        updated_at: ts,
+        version: "v0.0.1-rc48",
+        environment_version: "v0.0.1-rc48",
+        last_running_at: null,
+        last_warming_at: null,
+        backend: "sprites_1",
       };
       sprites.set(seed.name, sprite);
       return sprite;
     },
     getSprite: (name) => sprites.get(name),
     listSprites: () => [...sprites.values()],
+    listCheckpoints: (spriteName) => [...(checkpointsBySprite.get(spriteName) ?? [])],
     setOmitFromList: (omit) => srv.setOmitFromList(omit),
     deleteSpriteExternally: (name) => {
       sprites.delete(name);

@@ -8,7 +8,6 @@ import {
   formatEconomicsSummary,
   OutcomeUnknown,
   Reason,
-  Refusal,
   SW_META_ACCOUNT_SCOPE,
   SW_META_ATTEMPT,
   SW_META_INSTANCE,
@@ -19,11 +18,15 @@ import {
   type RunOutputWriter,
 } from "../../../../sdk/ts/provider-sdk/src/index.ts";
 import {
+  buildFreestyleFirewall,
   createFreestyleProvider,
+  decodeFreestyleMetadata,
   DEFAULT_FREESTYLE_BASE,
+  encodeFreestyleMetadata,
   FREESTYLE_FREE_POOL_NOTE,
   INLINE_STDIN_MAX_BYTES,
   mapFreestyleState,
+  validateFreestyleBaseUrl,
 } from "../src/provider.ts";
 import { startMockFreestyle, type RunningMockFreestyle } from "./mock-freestyle.ts";
 
@@ -98,7 +101,7 @@ afterEach(async () => {
 });
 
 describe("provider-freestyle", () => {
-  test("manifest declares freestyle-api bearer destination, all 8 verbs, and honors SW_FREESTYLE_API_BASE", () => {
+  test("manifest declares freestyle-api bearer destination, all 8 verbs, validates base URL, and honors SW_FREESTYLE_API_BASE", () => {
     const app = createFreestyleProvider();
     const { manifest } = app.manifest();
     expect(manifest.bundle).toBe("sw-kind-freestyle");
@@ -128,33 +131,73 @@ describe("provider-freestyle", () => {
       if (prevEnv === undefined) delete process.env.SW_FREESTYLE_API_BASE;
       else process.env.SW_FREESTYLE_API_BASE = prevEnv;
     }
+
+    // Base URL validation: accepts https:// and loopback http://, rejects non-loopback http, credentials, query, fragment
+    expect(validateFreestyleBaseUrl("https://api.freestyle.sh/")).toBe("https://api.freestyle.sh");
+    expect(validateFreestyleBaseUrl("http://127.0.0.1:9999")).toBe("http://127.0.0.1:9999");
+    for (const bad of [
+      "http://api.freestyle.sh",
+      "https://user:pass@api.freestyle.sh",
+      "https://api.freestyle.sh?foo=bar",
+      "https://api.freestyle.sh#frag",
+      "not-a-url",
+    ]) {
+      expect(() => createFreestyleProvider({ base: bad })).toThrow();
+    }
   });
 
-  test("maps states accurately", () => {
+  test("maps exact /v5 VmState values and encodes/decodes 63-char metadata losslessly", () => {
     expect(mapFreestyleState("running")).toEqual({ kind: "running" });
-    expect(mapFreestyleState("active")).toEqual({ kind: "running" });
     expect(mapFreestyleState("paused")).toEqual({ kind: "stopped" });
     expect(mapFreestyleState("stopped")).toEqual({ kind: "stopped" });
-    expect(mapFreestyleState("creating").kind).toBe("moving");
-    expect(mapFreestyleState("error", "oom").kind).toBe("broken");
+    expect(mapFreestyleState("starting")).toEqual({ kind: "moving", native: "starting" });
+    expect(mapFreestyleState("pausing")).toEqual({ kind: "moving", native: "pausing" });
+
+    const scope64 = deriveAccountScope("freestyle", "acct_12345");
+    expect(scope64.length).toBe(64);
+    const encoded = encodeFreestyleMetadata({
+      [SW_META_MANAGED]: "true",
+      [SW_META_ACCOUNT_SCOPE]: scope64,
+      [SW_META_ATTEMPT]: "a".repeat(80),
+    });
+    for (const [k, v] of Object.entries(encoded)) {
+      expect(k.length).toBeLessThanOrEqual(63);
+      expect(v.length).toBeLessThanOrEqual(63);
+    }
+    expect(decodeFreestyleMetadata(encoded)).toEqual({
+      [SW_META_MANAGED]: "true",
+      [SW_META_ACCOUNT_SCOPE]: scope64,
+      [SW_META_ATTEMPT]: "a".repeat(80),
+    });
+
+    const fw = buildFreestyleFirewall([3000, 8080]);
+    expect(fw.rules).toEqual([
+      { action: "allow", source: {}, destination: { public: true } },
+      { action: "allow", source: { public: true }, destination: { port: 3000, protocol: "tcp" } },
+      { action: "allow", source: { public: true }, destination: { port: 8080, protocol: "tcp" } },
+    ]);
   });
 
-  test("full lifecycle: allocate -> start -> run (under_home + binary/large stdin) -> stop -> capture -> restore (new + in_place preserving id & bumping generation) -> retire -> delete", async () => {
+  test("full /v5 lifecycle: allocate + resize -> start -> run (env validation + inline binary stdin) -> preview via /v5/tls -> pause -> snapshot -> restore (new + crash-safe in_place) -> retire -> delete", async () => {
     tempDir = mkdtempSync(join(tmpdir(), "fs-unit-"));
-    mock = await startMockFreestyle(tempDir);
-    mock.seedVm({ id: "fsvm-foreign", name: "foreign-vm", state: "stopped", metadata: {} });
+    mock = await startMockFreestyle(tempDir, 0, { defaultCpu: 1, defaultMemoryMiB: 2048 });
+    mock.seedVm({ id: "vm-foreign", name: "foreign-vm", state: "paused", metadata: {} });
 
     const app = createFreestyleProvider({ base: mock.baseUrl, pollIntervalMs: 5, guestExecReadyPollMs: 5 });
-    const inst = await app.spec.configure({ plan: "free", vcpus: 2, memory_mib: 4096 }, { instance: INSTANCE, clock, net: netFor(mock) });
+    const inst = await app.spec.configure(
+      { plan: "free", vcpus: 2, memory_mib: 4096, expose_ports: [3000] },
+      { instance: INSTANCE, clock, net: netFor(mock) },
+    );
 
-    const identity = await inst.accountIdentity!(readCx());
-    expect(identity).toEqual({ kind: "freestyle", accountId: "acct_freestyle_mock" });
-    const scope = deriveAccountScope(identity!.kind, identity!.accountId);
+    expect(await inst.accountIdentity!(readCx())).toBeUndefined();
 
+    const scope = deriveAccountScope("freestyle", "acct_test");
     const meta = buildForgeMetadata({ attemptKey: "k-alloc", instanceId: INSTANCE, daemon: { id: "dmn_fs" }, accountScope: scope });
     const alloc = await inst.allocate!(fx("k-alloc", { ...meta }) as never, { name: "box-1", spec: {} });
     expect(alloc.resource.name).toBe("box-1");
     expect(alloc.resource.state).toEqual({ kind: "stopped" });
+    expect(alloc.resource.memory_mib).toBe(4096); // Post-create /v5/vms/{id}/resize grew memory from 2048 -> 4096
+    expect(mock.requests.some((r) => r.method === "POST" && r.path.endsWith("/resize"))).toBe(true);
     expect(alloc.resource.metadata).toMatchObject({
       [SW_META_MANAGED]: "true",
       [SW_META_ATTEMPT]: "k-alloc",
@@ -166,21 +209,38 @@ describe("provider-freestyle", () => {
     const inv = await inst.list(readCx(), { names: [] });
     expect(inv.resources.map((r) => r.name)).toEqual(["box-1"]);
 
-    // Start + readiness probe
+    // Start + readiness probe; generation is NOT fabricated on start/stop
     const started = await inst.start!(fx("k-start"), { resource: "box-1" });
     expect(started.changed).toBe(true);
     expect(started.resource.state).toEqual({ kind: "running" });
+    expect(started.resource.generation).toBe(alloc.resource.generation);
 
-    // Run split stdout/stderr & exit code
+    // Run split stdout/stderr, env, and exit code via /v5/vms/{id}/exec-await
     const c1 = collect();
     const ran = await inst.run!(
       fx("k-run-1"),
-      { machine: "box-1", argv: ["sh", "-c", "echo FSOUT; echo FSERR >&2; exit 7"], dir: "home", timeoutMs: 15_000, timeoutRaw: "PT15S" },
+      {
+        machine: "box-1",
+        argv: ["sh", "-c", "echo FSOUT:$MY_VAR; echo FSERR >&2; exit 7"],
+        env: { MY_VAR: "hello-v5" },
+        dir: "home",
+        timeoutMs: 15_000,
+        timeoutRaw: "PT15S",
+      },
       c1.output,
     );
     expect(ran).toEqual({ kind: "exited", status: 7 });
-    expect(c1.out.join("")).toBe("FSOUT\n");
+    expect(c1.out.join("")).toBe("FSOUT:hello-v5\n");
     expect(c1.err.join("")).toBe("FSERR\n");
+
+    // Invalid POSIX env key is refused BEFORE hitting upstream
+    await expect(
+      inst.run!(
+        fx("k-bad-env"),
+        { machine: "box-1", argv: ["true"], env: { "BAD-KEY": "1" }, dir: "home", timeoutMs: 5_000, timeoutRaw: "PT5S" },
+        collect().output,
+      ),
+    ).rejects.toMatchObject({ reason: Reason.SW_PROVIDER_ACTION_UNSUPPORTED });
 
     // under_home path validation refuses traversal before sending exec
     await expect(
@@ -191,25 +251,56 @@ describe("provider-freestyle", () => {
       ),
     ).rejects.toMatchObject({ reason: Reason.SW_PROVIDER_ACTION_UNSUPPORTED });
 
-    // Large binary stdin (> 32 KiB) uses stageStdinVerified + buildStagedStdinRunCommand
-    const bigStdin = new Uint8Array(INLINE_STDIN_MAX_BYTES + 4096).map((_, i) => (i * 13 + 7) % 256);
-    const cBig = collect();
-    const bigRan = await inst.run!(
-      fx("k-run-big"),
-      { machine: "box-1", argv: ["wc", "-c"], dir: "home", stdin: bigStdin, timeoutMs: 20_000, timeoutRaw: "PT20S" },
-      cBig.output,
+    // Binary stdin (196 KiB < 1 MiB) delivered natively via ExecRequest.stdin base64
+    const binStdin = new Uint8Array(192 * 1024 + 37).map((_, i) => i % 256);
+    const cBin = collect();
+    const binRan = await inst.run!(
+      fx("k-run-bin"),
+      { machine: "box-1", argv: ["wc", "-c"], dir: "home", stdin: binStdin, timeoutMs: 20_000, timeoutRaw: "PT20S" },
+      cBin.output,
     );
-    expect(bigRan).toEqual({ kind: "exited", status: 0 });
-    expect(Number(cBig.out.join("").trim())).toBe(bigStdin.byteLength);
+    expect(binRan).toEqual({ kind: "exited", status: 0 });
+    expect(Number(cBin.out.join("").trim())).toBe(binStdin.byteLength);
 
-    // Preview URL
-    const prev = await inst.preview!(readCx(), "box-1", 3000);
-    expect(prev.url).toMatch(/^https:\/\/fsvm-\d+\.vm\.freestyle\.sh$/);
-    expect(prev.token_protected).toBe(false);
+    // Preview without TLS rule refuses with SW_PROVIDER_ACTION_UNSUPPORTED (never fabricates *.vm.freestyle.sh)
+    await expect(inst.preview!(readCx(), "box-1", 3000)).rejects.toMatchObject({
+      reason: Reason.SW_PROVIDER_ACTION_UNSUPPORTED,
+    });
 
-    // Stop -> run returns not_running
+    // Preview with matching /v5/tls rule returns exact domain & token_protected
+    mock.seedTlsRule({
+      id: "tls-1",
+      action: "allow",
+      domain: "app.example.com",
+      protocol: "http",
+      source: { public: true },
+      destination: { vmId: alloc.resource.external_id!, port: 3000 },
+      forwardAuth: null,
+      freestyleAuth: null,
+    });
+    mock.seedTlsRule({
+      id: "tls-2",
+      action: "allow",
+      domain: "admin.example.com",
+      protocol: "http",
+      source: { public: true },
+      destination: { vmId: alloc.resource.external_id!, port: 8443 },
+      forwardAuth: { id: "fa-1" },
+      freestyleAuth: null,
+    });
+    expect(await inst.preview!(readCx(), "box-1", 3000)).toEqual({
+      url: "https://app.example.com",
+      token_protected: false,
+    });
+    expect(await inst.preview!(readCx(), "box-1", 8443)).toEqual({
+      url: "https://admin.example.com",
+      token_protected: true,
+    });
+
+    // Stop (pause) -> run returns not_running
     const stopped = await inst.stop!(fx("k-stop"), { resource: "box-1" });
     expect(stopped.resource.state).toEqual({ kind: "stopped" });
+    expect(stopped.resource.generation).toBe(alloc.resource.generation);
     const notRun = await inst.run!(
       fx("k-not-run"),
       { machine: "box-1", argv: ["true"], dir: "home", timeoutMs: 5_000, timeoutRaw: "PT5S" },
@@ -217,15 +308,14 @@ describe("provider-freestyle", () => {
     );
     expect(notRun.kind).toBe("not_running");
 
-    // Capture -> restore into new -> restore in_place (disabling operations ledger so upstream creates a brand new VM ID!)
+    // Capture -> restore into new -> restore in_place
     const cap = await inst.capture!(fx("k-cap"), { resource: "box-1" });
-    expect(cap.capture).toStartWith(`${INSTANCE}::fssnap_`);
+    expect(cap.capture).toStartWith(`${INSTANCE}::snap_`);
 
     const clone = await inst.restore!(fx("k-res-new"), { capture: cap.capture, into: { new: { name: "box-2", spec: {} } } });
     expect(clone.resource.name).toBe("box-2");
+    expect(clone.resource.state).toEqual({ kind: "stopped" });
 
-    // Disable operations ledger temporarily or verify in_place preserves resource.id even when upstream creates a new VM ID!
-    // (In mock-freestyle, preserve_id is only sent when operationsLedgerEnabled is true; let's test BOTH!)
     const originalId = stopped.resource.id;
     const originalGen = stopped.resource.generation;
     const restoredInPlace = await inst.restore!(fx("k-res-inplace"), {
@@ -233,6 +323,7 @@ describe("provider-freestyle", () => {
       into: { in_place: { resource: "box-1", generation: originalGen } },
     });
     expect(restoredInPlace.resource.id).toBe(originalId);
+    expect(restoredInPlace.resource.external_id).not.toBe(alloc.resource.external_id);
     expect(restoredInPlace.resource.generation).toBe(originalGen + 1);
     expect(restoredInPlace.resource.state).toEqual({ kind: "stopped" });
 
@@ -240,50 +331,74 @@ describe("provider-freestyle", () => {
     await inst.retire!(fx("k-retire"), { capture: cap.capture, resource: "box-1" });
     await inst.delete!(fx("k-del-1"), { id: originalId, generation: restoredInPlace.resource.generation });
     await inst.delete!(fx("k-del-2"), { id: clone.resource.id, generation: clone.resource.generation });
-    const afterInv = await inst.list(readCx(), { names: [] });
-    expect(afterInv.resources).toEqual([]);
+    expect((await inst.list(readCx(), { names: [] })).resources).toEqual([]);
   });
 
-  test("in_place restore preserves sw.resource_id and increments sw.generation even when upstream replaces VM ID without preserve_id", async () => {
-    tempDir = mkdtempSync(join(tmpdir(), "fs-inplace-"));
-    mock = await startMockFreestyle(tempDir, 0, { disableOperationsLedger: true });
+  test("crash-safe restore creates & pauses replacement BEFORE deleting old VM, and retries cleanly after mid-restore crash", async () => {
+    tempDir = mkdtempSync(join(tmpdir(), "fs-crash-restore-"));
+    mock = await startMockFreestyle(tempDir, 0, { disableOperationsLedger: true, initialState: "running" });
 
     const app = createFreestyleProvider({ base: mock.baseUrl, disableOperationsLedger: true, pollIntervalMs: 5, guestExecReadyPollMs: 5 });
     const inst = await app.spec.configure({ plan: "free" }, { instance: INSTANCE, clock, net: netFor(mock) });
 
-    const alloc = await inst.allocate!(fx("k-a") as never, { name: "box-ip", spec: {} });
-    const cap = await inst.capture!(fx("k-c"), { resource: "box-ip" });
+    const alloc = await inst.allocate!(fx("k-alloc") as never, { name: "box-safe", spec: {} });
+    await inst.stop!(fx("k-stop"), { resource: "box-safe" });
+    const cap = await inst.capture!(fx("k-cap"), { resource: "box-safe" });
 
-    const restored = await inst.restore!(fx("k-r"), {
+    // Track exact order of POST /v5/vms -> POST /v5/vms/{new}/pause -> DELETE /v5/vms/{old}
+    const reqStart = mock.requests.length;
+    const restored = await inst.restore!(fx("k-res-ip"), {
       capture: cap.capture,
-      into: { in_place: { resource: "box-ip", generation: alloc.resource.generation } },
+      into: { in_place: { resource: "box-safe", generation: alloc.resource.generation } },
     });
-
-    // Upstream created a new VM external_id, while Forge resource.id stayed stable and generation incremented
-    expect(restored.resource.external_id).not.toBe(alloc.resource.id);
+    const trace = mock.requests.slice(reqStart).map((r) => `${r.method} ${r.path}`);
+    const createIdx = trace.findIndex((t) => t === "POST /v5/vms");
+    const pauseIdx = trace.findIndex((t) => t === `POST /v5/vms/${restored.resource.external_id}/pause`);
+    const deleteIdx = trace.findIndex((t) => t === `DELETE /v5/vms/${alloc.resource.external_id}`);
+    expect(createIdx).toBeGreaterThan(-1);
+    expect(pauseIdx).toBeGreaterThan(createIdx);
+    expect(deleteIdx).toBeGreaterThan(pauseIdx);
+    expect(restored.resource.state).toEqual({ kind: "stopped" });
     expect(restored.resource.id).toBe(alloc.resource.id);
     expect(restored.resource.generation).toBe(alloc.resource.generation + 1);
-    expect(restored.resource.state).toEqual({ kind: "stopped" });
 
-    // Stale generation is refused on delete
-    await expect(inst.delete!(fx("k-del-stale"), { id: alloc.resource.id, generation: alloc.resource.generation })).rejects.toMatchObject({
-      reason: Reason.SW_PROVIDER_TARGET_CHANGED,
+    // into.new with initialState: "running" also pauses the newly restored VM before returning
+    const clone = await inst.restore!(fx("k-res-new-running"), {
+      capture: cap.capture,
+      into: { new: { name: "box-new-paused", spec: {} } },
     });
+    expect(clone.resource.state).toEqual({ kind: "stopped" });
 
-    // Deleting by preserved resource.id and new generation deletes the replacement VM cleanly
-    await inst.delete!(fx("k-del-ok"), { id: alloc.resource.id, generation: restored.resource.generation });
-    expect((await inst.list(readCx(), { names: [] })).resources).toEqual([]);
+    // Restoring from missing snapshot refuses BEFORE creating or deleting anything!
+    const beforeMissing = mock.listVms().length;
+    await expect(
+      inst.restore!(fx("k-missing-snap"), {
+        capture: `${INSTANCE}::snap_does_not_exist`,
+        into: { in_place: { resource: "box-safe", generation: restored.resource.generation } },
+      }),
+    ).rejects.toMatchObject({ reason: Reason.SW_PROVIDER_TARGET_ABSENT });
+    expect(mock.listVms().length).toBe(beforeMissing);
   });
 
-  test("accountIdentity returns undefined when /account/v1 is unavailable (never merges tokens onto hostname)", async () => {
-    tempDir = mkdtempSync(join(tmpdir(), "fs-acct-"));
-    mock = await startMockFreestyle(tempDir, 0, { disableAccountEndpoint: true });
+  test("paginates GET /v5/vms beyond 100 VMs using totalCount", async () => {
+    tempDir = mkdtempSync(join(tmpdir(), "fs-page-"));
+    mock = await startMockFreestyle(tempDir);
+    for (let i = 0; i < 125; i++) {
+      mock.seedVm({
+        id: `vm-p-${i}`,
+        name: `vm-${i}`,
+        state: "paused",
+        metadata: { [SW_META_INSTANCE]: INSTANCE, "sw.name": `vm-${i}` },
+      });
+    }
     const app = createFreestyleProvider({ base: mock.baseUrl });
     const inst = await app.spec.configure({}, { instance: INSTANCE, clock, net: netFor(mock) });
-    expect(await inst.accountIdentity!(readCx())).toBeUndefined();
+    const page = await inst.list(readCx(), { names: [] });
+    expect(page.resources.length).toBe(125);
+    expect(mock.requests.filter((r) => r.method === "GET" && r.path === "/v5/vms").length).toBe(2);
   });
 
-  test("sends zero /operations/ probes on production api.freestyle.sh or when enableOperationsLedger is false", async () => {
+  test("sends zero /operations/ probes on production api.freestyle.sh", async () => {
     const seenPaths: string[] = [];
     const mk = (status: number, body: unknown): HttpResponse => {
       const text = JSON.stringify(body);
@@ -302,11 +417,20 @@ describe("provider-freestyle", () => {
         if (req.path.includes("/operations/")) {
           throw new Error(`unexpected speculative operations probe: ${req.path}`);
         }
-        if (req.method === "GET" && req.path === "/vms/v1") return mk(200, { vms: [] });
-        if (req.method === "POST" && req.path === "/vms/v1") {
-          return mk(201, { id: "fsvm-1", name: "fs-prod", state: "stopped", generation: 1 });
+        if (req.method === "GET" && req.path.startsWith("/v5/vms")) {
+          return mk(200, { vms: [], totalCount: 0, runningCount: 0, startingCount: 0, pausedCount: 0, stoppedCount: 0 });
         }
-        return mk(404, {});
+        if (req.method === "POST" && req.path === "/v5/vms") {
+          return mk(201, {
+            id: "vm-1",
+            displayName: "fs-prod",
+            state: "paused",
+            resources: { cpu: 2, memory: 4096, storage: 20480 },
+            createdAt: "2026-12-06T00:00:01Z",
+            updatedAt: "2026-12-06T00:00:01Z",
+          });
+        }
+        return mk(404, { code: "NOT_FOUND", message: "not found" });
       },
     } as unknown as Net;
 
@@ -318,29 +442,33 @@ describe("provider-freestyle", () => {
     expect(seenPaths.filter((p) => p.includes("/operations/"))).toEqual([]);
   });
 
-  test("economics() reports Free hard-stop pool by default and supports PAYG override", async () => {
+  test("economics() defaults to PAYG ($0.13224/h for 2vcpu-4gb) and supports explicit free pool override", async () => {
     tempDir = mkdtempSync(join(tmpdir(), "fs-econ-"));
     mock = await startMockFreestyle(tempDir);
+    mock.seedVm({ id: "vm-run-1", name: "r1", state: "running" });
+    mock.seedVm({ id: "vm-pause-1", name: "p1", state: "paused" });
 
-    const freeApp = createFreestyleProvider({ base: mock.baseUrl });
-    const freeInst = await freeApp.spec.configure({}, { instance: INSTANCE, clock, net: netFor(mock) });
+    // Default (no plan configured) MUST be payg to prevent silent paid spend!
+    const defaultApp = createFreestyleProvider({ base: mock.baseUrl });
+    const defaultInst = await defaultApp.spec.configure({}, { instance: INSTANCE, clock, net: netFor(mock) });
+    const paygEcon = await defaultInst.economics!(readCx());
+    expect(paygEcon.billing_model).toBe("payg");
+    const tier2 = paygEcon.tiers.find((t) => t.size === "2vcpu-4gb");
+    expect(tier2?.running_usd_per_hour).toBeCloseTo(0.13224, 5);
+    // Active sandboxes counts runningCount + startingCount (1), NOT paused VMs
+    expect(paygEcon.quotas?.active_sandboxes).toEqual({ used: 1, limit: 10, remaining: 9 });
+
+    // Explicit plan: "free"
+    const freeInst = await defaultApp.spec.configure({ plan: "free", max_concurrent_vms: 20 }, { instance: INSTANCE, clock, net: netFor(mock) });
     const freeEcon = await freeInst.economics!(readCx());
     expect(freeEcon.billing_model).toBe("included_pool");
     expect(freeEcon.tiers[0]?.running_usd_per_hour).toBe(0);
-    expect(freeEcon.tiers[0]?.stopped_usd_per_day).toBe(0);
-    expect(freeEcon.quotas?.active_sandboxes).toEqual({ used: 0, limit: 10, remaining: 10 });
+    expect(freeEcon.quotas?.active_sandboxes).toEqual({ used: 1, limit: 20, remaining: 19 });
     expect(freeEcon.notes).toContain(FREESTYLE_FREE_POOL_NOTE);
     expect(formatEconomicsSummary(freeEcon)).toContain("$0.000/h");
 
-    const paygApp = createFreestyleProvider({ base: mock.baseUrl });
-    const paygInst = await paygApp.spec.configure({ plan: "payg", max_concurrent_vms: 50 }, { instance: INSTANCE, clock, net: netFor(mock) });
-    const paygEcon = await paygInst.economics!(readCx());
-    expect(paygEcon.billing_model).toBe("payg");
-    expect(paygEcon.tiers[0]?.running_usd_per_hour).toBeGreaterThan(0);
-    expect(paygEcon.quotas?.active_sandboxes?.limit).toBe(50);
-
-    expect((await freeInst.checkReady!("api")).holds).toBe(true);
-    await expect(freeInst.checkReady!("bogus")).rejects.toMatchObject({ reason: Reason.SW_PROVIDER_ACTION_UNSUPPORTED });
+    expect((await defaultInst.checkReady!("api")).holds).toBe(true);
+    await expect(defaultInst.checkReady!("bogus")).rejects.toMatchObject({ reason: Reason.SW_PROVIDER_ACTION_UNSUPPORTED });
   });
 
   test("ExecConcurrencyGuard bounds parallel execs and refuses saturation with SW_PROVIDER_RATE_LIMITED", async () => {
@@ -361,15 +489,32 @@ describe("provider-freestyle", () => {
     };
     const net = {
       async http(_dest: string, req: { method: string; path: string }): Promise<HttpResponse> {
-        if (req.method === "GET" && req.path === "/vms/v1") {
-          return mk(200, { vms: [{ id: "fsvm-1", name: "m1", state: "running", metadata: { [SW_META_INSTANCE]: INSTANCE, "sw.name": "m1" } }] });
+        if (req.method === "GET" && req.path.startsWith("/v5/vms")) {
+          return mk(200, {
+            vms: [
+              {
+                id: "vm-1",
+                displayName: "m1",
+                state: "running",
+                resources: { cpu: 2, memory: 4096, storage: 20480 },
+                metadata: { [SW_META_INSTANCE]: INSTANCE, "sw.name": "m1" },
+                createdAt: "2026-12-06T00:00:01Z",
+                updatedAt: "2026-12-06T00:00:01Z",
+              },
+            ],
+            totalCount: 1,
+            runningCount: 1,
+            startingCount: 0,
+            pausedCount: 0,
+            stoppedCount: 0,
+          });
         }
-        if (req.method === "POST" && req.path === "/vms/v1/fsvm-1/exec") {
+        if (req.method === "POST" && req.path === "/v5/vms/vm-1/exec-await") {
           execStarted++;
           await gate;
-          return mk(200, { exit_code: 0, stdout: "", stderr: "" });
+          return mk(200, { statusCode: 0, stdout: "", stderr: "" });
         }
-        return mk(404, {});
+        return mk(404, { code: "NOT_FOUND", message: "not found" });
       },
     } as unknown as Net;
 
@@ -390,6 +535,96 @@ describe("provider-freestyle", () => {
     expect(await first).toEqual({ kind: "exited", status: 0 });
   });
 
+  test("never retries exec after OutcomeUnknown (5xx or VM_NON_RESPONSIVE), maps statusCode=null to timeout, and throws OutcomeUnknown if VM stays moving past deadline", async () => {
+    let execCalls = 0;
+    let execMode: "non_responsive" | "not_running" | "timeout_null" | "400" = "non_responsive";
+    const mk = (status: number, body: unknown): HttpResponse => {
+      const text = JSON.stringify(body);
+      return {
+        status,
+        headers: [],
+        body: new TextEncoder().encode(text),
+        text: () => text,
+        json: <T>() => JSON.parse(text) as T,
+        header: () => undefined,
+      };
+    };
+    const runningVm = {
+      id: "vm-r",
+      displayName: "m-run",
+      state: "running",
+      resources: { cpu: 2, memory: 4096, storage: 20480 },
+      metadata: { [SW_META_INSTANCE]: INSTANCE, "sw.name": "m-run" },
+      createdAt: "2026-12-06T00:00:01Z",
+      updatedAt: "2026-12-06T00:00:01Z",
+    };
+    const stuckVm = {
+      id: "vm-stuck",
+      displayName: "m-stuck",
+      state: "starting",
+      resources: { cpu: 2, memory: 4096, storage: 20480 },
+      metadata: { [SW_META_INSTANCE]: INSTANCE, "sw.name": "m-stuck" },
+      createdAt: "2026-12-06T00:00:02Z",
+      updatedAt: "2026-12-06T00:00:02Z",
+    };
+
+    const net = {
+      async http(_dest: string, req: { method: string; path: string }): Promise<HttpResponse> {
+        if (req.method === "GET" && req.path.startsWith("/v5/vms?")) {
+          return mk(200, { vms: [runningVm, stuckVm], totalCount: 2, runningCount: 1, startingCount: 1, pausedCount: 0, stoppedCount: 0 });
+        }
+        if (req.method === "GET" && req.path === "/v5/vms/vm-stuck") {
+          return mk(200, stuckVm);
+        }
+        if (req.method === "POST" && req.path === "/v5/vms/vm-r/exec-await") {
+          execCalls++;
+          if (execMode === "non_responsive") {
+            return mk(409, { code: "VM_NON_RESPONSIVE", message: "guest stopped responding" });
+          }
+          if (execMode === "not_running") {
+            return mk(409, { code: "CONFLICT", message: "VM is not running" });
+          }
+          if (execMode === "timeout_null") {
+            return mk(200, { statusCode: null, stdout: "", stderr: "" });
+          }
+          return mk(400, { code: "BAD_REQUEST", message: "invalid timeoutMs" });
+        }
+        return mk(404, { code: "NOT_FOUND", message: "not found" });
+      },
+    } as unknown as Net;
+
+    const app = createFreestyleProvider({ base: DEFAULT_FREESTYLE_BASE, pollIntervalMs: 5, stateWaitTimeoutMs: 25 });
+    const inst = await app.spec.configure({}, { instance: INSTANCE, clock, net });
+
+    // Seed runningCache by running once with timeout_null first (which hits exec-await once)
+    execMode = "timeout_null";
+    await expect(
+      inst.run!(fx("k-to"), { machine: "m-run", argv: ["sleep", "10"], dir: "home", timeoutMs: 5_000, timeoutRaw: "PT5S" }, collect().output),
+    ).rejects.toMatchObject({ reason: Reason.SW_PROVIDER_TIMEOUT });
+
+    // Now m-run is in runningCache; VM_NON_RESPONSIVE must throw OutcomeUnknown and NEVER retry exec!
+    execCalls = 0;
+    execMode = "non_responsive";
+    await expect(
+      inst.run!(fx("k-nr"), { machine: "m-run", argv: ["touch", "/tmp/x"], dir: "home", timeoutMs: 5_000, timeoutRaw: "PT5S" }, collect().output),
+    ).rejects.toBeInstanceOf(OutcomeUnknown);
+    expect(execCalls).toBe(1);
+
+    // 409 CONFLICT (not VM_NON_RESPONSIVE) returns Ran.notRunning
+    execMode = "not_running";
+    const nr = await inst.run!(fx("k-stopped"), { machine: "m-run", argv: ["true"], dir: "home", timeoutMs: 5_000, timeoutRaw: "PT5S" }, collect().output);
+    expect(nr.kind).toBe("not_running");
+
+    // 400 BAD_REQUEST -> SW_PROVIDER_ACTION_UNSUPPORTED
+    execMode = "400";
+    await expect(
+      inst.run!(fx("k-400"), { machine: "m-run", argv: ["true"], dir: "home", timeoutMs: 5_000, timeoutRaw: "PT5S" }, collect().output),
+    ).rejects.toMatchObject({ reason: Reason.SW_PROVIDER_ACTION_UNSUPPORTED });
+
+    // Stuck moving VM on start throws OutcomeUnknown when stateWaitTimeoutMs expires
+    await expect(inst.start!(fx("k-stuck"), { resource: "m-stuck" })).rejects.toBeInstanceOf(OutcomeUnknown);
+  });
+
   test("waitForExecReady retries /bin/true probes before reporting running and fails with OutcomeUnknown on exhaustion", async () => {
     tempDir = mkdtempSync(join(tmpdir(), "fs-ready-"));
     mock = await startMockFreestyle(tempDir, 0, { initialState: "running", execReadyFailures: 2 });
@@ -405,6 +640,7 @@ describe("provider-freestyle", () => {
     expect(alloc.resource.state).toEqual({ kind: "running" });
 
     // Exhaust probe budget -> OutcomeUnknown
+    await mock.close();
     mock = await startMockFreestyle(tempDir, 0, { initialState: "running", execReadyFailures: 100 });
     const failApp = createFreestyleProvider({
       base: mock.baseUrl,
@@ -416,7 +652,7 @@ describe("provider-freestyle", () => {
     await expect(failInst.allocate!(fx("k-ready-fail") as never, { name: "box-unready", spec: {} })).rejects.toBeInstanceOf(OutcomeUnknown);
   });
 
-  test("G06, G07, G08: rejects missing exit_code, truncated JSON, 5xx on writes, and returns unavailable coverage on list() failures", async () => {
+  test("G06, G07, G08: rejects truncated JSON, 5xx on writes, and returns unavailable coverage on list() failures", async () => {
     const rawResp = (status: number, text: string): HttpResponse => ({
       status,
       headers: [],
@@ -426,29 +662,48 @@ describe("provider-freestyle", () => {
       header: () => undefined,
     });
 
-    const stoppedVm = { id: "fsvm-s", name: "m-stop", state: "stopped", generation: 1, metadata: { [SW_META_INSTANCE]: INSTANCE, "sw.name": "m-stop" } };
-    const runningVm = { id: "fsvm-r", name: "m-run", state: "running", generation: 1, metadata: { [SW_META_INSTANCE]: INSTANCE, "sw.name": "m-run" } };
+    const stoppedVm = {
+      id: "vm-s",
+      displayName: "m-stop",
+      state: "paused",
+      resources: { cpu: 2, memory: 4096, storage: 20480 },
+      metadata: { [SW_META_INSTANCE]: INSTANCE, "sw.name": "m-stop", "sw.generation": "1" },
+      createdAt: "2026-12-06T00:00:01Z",
+      updatedAt: "2026-12-06T00:00:01Z",
+    };
+    const runningVm = {
+      id: "vm-r",
+      displayName: "m-run",
+      state: "running",
+      resources: { cpu: 2, memory: 4096, storage: 20480 },
+      metadata: { [SW_META_INSTANCE]: INSTANCE, "sw.name": "m-run", "sw.generation": "1" },
+      createdAt: "2026-12-06T00:00:02Z",
+      updatedAt: "2026-12-06T00:00:02Z",
+    };
 
     let listMode: "ok" | "500" | "truncated" | "bad-env" | "throw" = "500";
-    let writeMode: "502" | "truncated" | "bad-exit" = "502";
+    let writeMode: "502" | "truncated" = "502";
 
     const net = {
       async http(_dest: string, req: { method: string; path: string }): Promise<HttpResponse> {
-        if (req.method === "GET" && req.path === "/vms/v1") {
+        if (req.method === "GET" && req.path.startsWith("/v5/vms?")) {
           if (listMode === "throw") throw new Error("socket reset");
-          if (listMode === "500") return rawResp(500, '{"error":"outage"}');
+          if (listMode === "500") return rawResp(500, '{"code":"INTERNAL_ERROR","message":"outage"}');
           if (listMode === "truncated") return rawResp(200, '{"vms":[');
           if (listMode === "bad-env") return rawResp(200, '{"data":[]}');
-          return rawResp(200, JSON.stringify({ vms: [stoppedVm, runningVm] }));
+          return rawResp(
+            200,
+            JSON.stringify({ vms: [stoppedVm, runningVm], totalCount: 2, runningCount: 1, startingCount: 0, pausedCount: 1, stoppedCount: 0 }),
+          );
         }
-        if (req.method === "GET" && req.path === "/vms/v1/snapshots") {
-          return rawResp(200, JSON.stringify({ snapshots: [{ id: "snap-1", status: "ready" }] }));
+        if (req.method === "GET" && req.path.startsWith("/v5/snapshots/snap-1")) {
+          return rawResp(200, JSON.stringify({ id: "snap-1", createdAt: "2026-12-06T00:00:01Z", updatedAt: "2026-12-06T00:00:01Z" }));
         }
-        if (writeMode === "bad-exit" && req.path.endsWith("/exec")) {
-          return rawResp(200, JSON.stringify({ stdout: "", stderr: "", exit_code: null }));
+        if (req.method === "GET" && req.path.startsWith("/v5/snapshots/forge-")) {
+          return rawResp(404, '{"code":"NOT_FOUND","message":"not found"}');
         }
-        if (writeMode === "502") return rawResp(502, '{"error":"bad gateway"}');
-        return rawResp(200, '{"id":"fsvm-x"');
+        if (writeMode === "502") return rawResp(502, '{"code":"INTERNAL_ERROR","message":"bad gateway"}');
+        return rawResp(200, '{"id":"vm-x"');
       },
     } as unknown as Net;
 
@@ -467,7 +722,7 @@ describe("provider-freestyle", () => {
     for (const m of ["502", "truncated"] as const) {
       writeMode = m;
       await expect(inst.allocate!(fx(`k-a-${m}`) as never, { name: "m-new", spec: {} })).rejects.toBeInstanceOf(OutcomeUnknown);
-      await expect(inst.delete!(fx(`k-d-${m}`), { id: "fsvm-s", generation: 1 })).rejects.toBeInstanceOf(OutcomeUnknown);
+      await expect(inst.delete!(fx(`k-d-${m}`), { id: "vm-s", generation: 1 })).rejects.toBeInstanceOf(OutcomeUnknown);
       await expect(inst.start!(fx(`k-s-${m}`), { resource: "m-stop", generation: 1 })).rejects.toBeInstanceOf(OutcomeUnknown);
       await expect(inst.stop!(fx(`k-p-${m}`), { resource: "m-run", generation: 1 })).rejects.toBeInstanceOf(OutcomeUnknown);
       await expect(inst.capture!(fx(`k-c-${m}`), { resource: "m-stop", generation: 1 })).rejects.toBeInstanceOf(OutcomeUnknown);
@@ -478,9 +733,6 @@ describe("provider-freestyle", () => {
       ).rejects.toBeInstanceOf(OutcomeUnknown);
     }
 
-    writeMode = "bad-exit";
-    await expect(
-      inst.run!(fx("k-e-null"), { machine: "m-run", argv: ["true"], dir: "home", timeoutMs: 5_000, timeoutRaw: "PT5S" }, collect().output),
-    ).rejects.toBeInstanceOf(OutcomeUnknown);
+    expect(INLINE_STDIN_MAX_BYTES).toBe(1024 * 1024);
   });
 });
