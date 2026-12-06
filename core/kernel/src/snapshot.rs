@@ -385,6 +385,10 @@ pub(crate) fn load(
         if let Some(row) = stored.remove(name) {
             if row.fold == expected {
                 folded.default = row.state;
+                crate::claims_fold::migrate_legacy_observer_stamps(
+                    &folded.decl,
+                    &mut folded.default,
+                );
                 crate::claims_fold::rebuild_view_index(&folded.decl, &mut folded.default);
                 through.insert(name.clone(), row.through);
             } else if folded.is_partitioned()
@@ -403,6 +407,7 @@ pub(crate) fn load(
                             row_context(connection, op_infos, Some(&key_ctxs), k, r)
                         });
                 for (ctx, mut state) in partitioned {
+                    crate::claims_fold::migrate_legacy_observer_stamps(&folded.decl, &mut state);
                     crate::claims_fold::rebuild_view_index(&folded.decl, &mut state);
                     if ctx.is_default() {
                         folded.default = state;
@@ -428,6 +433,7 @@ pub(crate) fn load(
                     && !ctx.is_default()
                 {
                     let mut state = row.state;
+                    crate::claims_fold::migrate_legacy_observer_stamps(&folded.decl, &mut state);
                     crate::claims_fold::rebuild_view_index(&folded.decl, &mut state);
                     folded.contexts.insert(ctx, state);
                     through.entry(name.clone()).or_insert(row.through);

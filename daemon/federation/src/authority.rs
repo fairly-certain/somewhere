@@ -429,7 +429,9 @@ fn known(
             .is_some_and(|c| !permit.capabilities.contains(c))
     {
         for logged in &journal {
-            if let Ok(Body::Result(result)) = logged.entry.as_ref().map(|e| &e.body) {
+            if let Ok(entry) = &logged.entry
+                && let Body::Result(result) = &entry.body
+            {
                 let root = serde_json::Value::Object(result.output.clone());
                 if permit
                     .dynamic_pointers
@@ -439,6 +441,18 @@ fn known(
                     carried = true;
                     dynamic_only = true;
                     break;
+                }
+            }
+        }
+        if dynamic_only {
+            for logged in journal.iter().skip(2) {
+                if let Ok(entry) = &logged.entry
+                    && matches!(
+                        entry.body,
+                        Body::Admitted(sw_kernel::Admitted::Repin { .. })
+                    )
+                {
+                    opening.push(entry.clone());
                 }
             }
         }

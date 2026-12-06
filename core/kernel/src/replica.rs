@@ -188,6 +188,7 @@ impl ReplicaFold {
             .is_ok_and(|d| d.to_string() == state.fold)
         {
             folded.default = state.state;
+            crate::claims_fold::migrate_legacy_observer_stamps(&folded.decl, &mut folded.default);
             crate::claims_fold::rebuild_view_index(&folded.decl, &mut folded.default);
             self.unfolded.remove(&state.view);
             Restored::Restored

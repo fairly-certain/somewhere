@@ -214,3 +214,105 @@ pub(crate) fn sanitize_next_redirect(next: Option<String>) -> String {
     })
     .unwrap_or_else(|| "/".into())
 }
+
+#[cfg(test)]
+mod tests {
+    use proptest::prelude::*;
+    use reqwest::Url;
+
+    use super::sanitize_next_redirect;
+
+    fn adversarial_redirect_strategy() -> impl Strategy<Value = Option<String>> {
+        let prefixes = prop::sample::select(vec![
+            "/",
+            "//",
+            "/\\",
+            "\\",
+            "\\/",
+            "/%2f",
+            "/%2F",
+            "/%5c",
+            "/%5C",
+            "//%2f",
+            "/\t/",
+            "/\n/",
+            "/\r/",
+            "/\x00/",
+            " /",
+            "\t/",
+            "http://",
+            "https://",
+            "http:/",
+            "http:\\\\",
+            "javascript:",
+            "data:",
+            "/@",
+            "//@",
+            "/user@",
+            "",
+        ]);
+        let payloads = prop::sample::select(vec![
+            "evil.com",
+            "evil.com/path",
+            "evil.com:8080/login",
+            "user:pass@evil.com",
+            "m.sw.localhost@evil.com",
+            "m.sw.localhost.evil.com",
+            "%2fevil.com",
+            "%5cevil.com",
+            "..\\evil.com",
+            "../app/dashboard?next=//evil.com#frag",
+            "app/dashboard?tab=1&pct=%25&at=@user",
+            "\r\nLocation: https://evil.com",
+            "",
+        ]);
+        let targeted = (prefixes, payloads, any::<String>())
+            .prop_map(|(pre, body, tail)| Some(format!("{pre}{body}{tail}")));
+        let valid_like = "/[a-zA-Z0-9._~:@!$&'()*+,;=%/?#-]{0,64}".prop_map(Some);
+        prop_oneof![
+            4 => prop::option::of(any::<String>()),
+            4 => targeted,
+            2 => valid_like,
+        ]
+    }
+
+    fn assert_safe_redirect(path: &str) -> Result<(), TestCaseError> {
+        prop_assert!(
+            path.starts_with('/') && !path.starts_with("//") && !path.contains('\\'),
+            "unsafe redirect prefix or backslash in {path:?}"
+        );
+        prop_assert!(
+            !path.bytes().any(|b| b.is_ascii_control()),
+            "ASCII control byte leaked in {path:?}"
+        );
+        let base = Url::parse("http://m.sw.localhost:3000/").expect("valid base URL");
+        let resolved = base
+            .join(path)
+            .map_err(|e| TestCaseError::fail(format!("Url::join({path:?}) failed: {e}")))?;
+        prop_assert_eq!(
+            resolved.origin(),
+            base.origin(),
+            "open redirect escaped origin for {:?} -> {}",
+            path,
+            resolved
+        );
+        prop_assert_eq!(resolved.scheme(), "http");
+        prop_assert_eq!(resolved.host_str(), Some("m.sw.localhost"));
+        prop_assert_eq!(resolved.port(), Some(3000));
+        Ok(())
+    }
+
+    proptest! {
+        #[test]
+        fn sanitize_next_redirect_preserves_origin_under_whatwg_url_parsing(
+            input in adversarial_redirect_strategy(),
+            arbitrary in any::<String>(),
+        ) {
+            let from_strategy = sanitize_next_redirect(input);
+            assert_safe_redirect(&from_strategy)?;
+
+            let from_arbitrary = sanitize_next_redirect(Some(arbitrary));
+            assert_safe_redirect(&from_arbitrary)?;
+        }
+    }
+}

@@ -107,6 +107,8 @@ path = "tests/harness/main.rs"
 required-features = ["harness"]
 
 [dev-dependencies]
+# Property tests for ingress redirect sanitization and request-path invariants (05-F04).
+proptest.workspace = true
 # The home, flags and client of the wiring rows (testing/harness).
 sw-harness = { path = "../../testing/harness" }
 # The Docker kind's bundle the registry tests install records its executable's SHA-256 (K2).

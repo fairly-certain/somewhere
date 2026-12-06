@@ -219,12 +219,14 @@ impl Writer {
     }
 
     /// Deterministic identifier for source scoping and keys.
+    ///
+    /// Observer claims key by `observer:<capability>` (without the transient bundle digest)
+    /// because each capability belongs to at most one family or bundle (`SW_BUNDLE_COLLISION`),
+    /// so rebuilding or repinning a bundle replaces its set in place rather than leaving stale
+    /// per-digest copies (finding F206). The pinned bundle digest stays on [`Self::Observer`].
     pub fn stamp_id(&self) -> String {
         match self {
-            Self::Observer { capability, bundle } => match bundle {
-                Some(b) => format!("observer:{capability}@{b}"),
-                None => format!("observer:{capability}"),
-            },
+            Self::Observer { capability, .. } => format!("observer:{capability}"),
             Self::Principal { principal } => format!("principal:{principal}"),
         }
     }

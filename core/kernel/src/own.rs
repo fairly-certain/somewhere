@@ -393,15 +393,15 @@ pub(crate) fn compact(
     tx: &mut Txn<'_, Full>,
     operation: OperationId,
     now: Timestamp,
-) -> Result<(), Abort> {
+) -> Result<crate::compact::Deleted, Abort> {
     let Some(record) = core.records.get(&operation).cloned() else {
-        return Ok(());
+        return Ok(crate::compact::Deleted::default());
     };
     if ReadAt::of(&record) != Some(ReadAt::Due) {
-        return Ok(());
+        return Ok(crate::compact::Deleted::default());
     }
     if let Charged::Empty = schedule::charge(core, tx, &record, now)? {
-        return Ok(());
+        return Ok(crate::compact::Deleted::default());
     }
     let plans: Vec<crate::compact::Plan> = core
         .records
@@ -450,7 +450,19 @@ pub(crate) fn compact(
             deleted.operations, deleted.entries, deleted.artifacts
         )
     };
-    conclude(core, tx, &record, output, summary, now)
+    conclude(core, tx, &record, output, summary, now)?;
+    Ok(deleted)
+}
+
+/// Runs bounded incremental page reclamation on `store` once a compaction transaction
+/// that deleted entries or artifacts has committed (finding F206).
+pub(crate) fn reclaim_after_compact(
+    store: &mut sw_store::Store,
+    deleted: &crate::compact::Deleted,
+) {
+    if deleted.entries > 0 || deleted.artifacts > 0 {
+        let _ = store.reclaim_pages(crate::compact::RECLAIM_PAGES);
+    }
 }
 
 /// The newest heartbeat a log holds: when it ran.

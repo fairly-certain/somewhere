@@ -20,6 +20,10 @@ use crate::state::Retention;
 /// The compaction capability.
 pub const CAPABILITY: &str = "kernel.log.compact.v1"; // ast-grep-ignore: no-capability-literal-rust -- home(names): the kernel's own name, which no registry row gives
 
+/// Maximum freelist pages reclaimed in one bounded `incremental_vacuum` pass after
+/// `kernel.log.compact.v1` commits deletions (`64 MiB` at SQLite's 4 KiB page size; F206).
+pub(crate) const RECLAIM_PAGES: u32 = 16_384;
+
 /// What compacting one Operation deletes and the base that replaces it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Plan {

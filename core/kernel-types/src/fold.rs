@@ -98,7 +98,7 @@ pub struct Latest<V> {
     /// read that keeps no evidence.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evidence: Option<EvidenceRef>,
-    seen: u64,
+    pub(crate) seen: u64,
     /// The result entry of the write that last updated the row. A read whose effect began
     /// before that entry listed the source before the write's effect, so it leaves the row
     /// as the write left it ([`KeyedLatest::apply_since`]).
@@ -106,7 +106,7 @@ pub struct Latest<V> {
     written: Option<Seq>,
     /// Cached canonical JSON byte length of the serialized [`LatestRow`] at `Freshness::Current`.
     #[serde(skip)]
-    cached_size: CachedSize,
+    pub(crate) cached_size: CachedSize,
 }
 
 impl<V> Latest<V> {
@@ -142,8 +142,8 @@ pub(crate) struct SourceState {
     status: CoverageStatus,
     complete: bool,
     detail: Option<String>,
-    observed_at: Option<Timestamp>,
-    received_at: Option<Timestamp>,
+    pub(crate) observed_at: Option<Timestamp>,
+    pub(crate) received_at: Option<Timestamp>,
 }
 
 /// A keyed-latest fold in progress. Folding the same reads again gives the same rows. Its

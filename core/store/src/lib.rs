@@ -54,6 +54,7 @@ mod error;
 pub mod faults;
 mod headroom;
 mod history;
+mod maintenance;
 
 use std::fs::{File, OpenOptions};
 use std::marker::PhantomData;
@@ -205,7 +206,8 @@ impl Store {
                 });
             }
         };
-        let mut store = Self::open_writer(path, lock)?;
+        let creating = matches!(opening, Opening::Created | Opening::Replaced { .. });
+        let mut store = Self::open_writer(path, lock, creating)?;
         match opening {
             Opening::Existing => {}
             Opening::Kept | Opening::Converted => store.record_history(catalogue)?,
@@ -252,7 +254,8 @@ impl Store {
             }
             Err(err) => return Err(err),
         };
-        let mut store = Self::open_writer(path, lock)?;
+        let creating = matches!(opening, CacheOpening::Created | CacheOpening::Rebuilt);
+        let mut store = Self::open_writer(path, lock, creating)?;
         match opening {
             CacheOpening::Existing => {}
             CacheOpening::Kept | CacheOpening::Converted => store.record_history(catalogue)?,
@@ -262,7 +265,7 @@ impl Store {
         Ok((store, opening))
     }
 
-    fn open_writer(path: &Path, lock: File) -> Result<Self, StoreError> {
+    fn open_writer(path: &Path, lock: File, creating: bool) -> Result<Self, StoreError> {
         #[expect(
             clippy::disallowed_methods,
             reason = "home(files): the store opens its writer connection"
@@ -271,6 +274,22 @@ impl Store {
         writer
             .busy_timeout(BUSY_TIMEOUT)
             .map_err(|e| StoreError::sqlite(path, e))?;
+        if creating {
+            // Enable incremental auto-vacuum before WAL or DDL writes page 1 on a new store,
+            // so bounded incremental_vacuum passes after log compaction can return freed pages
+            // to the OS without blocking writers with a full VACUUM (finding F206).
+            writer
+                .pragma_update(None, "auto_vacuum", "INCREMENTAL")
+                .map_err(|e| StoreError::sqlite(path, e))?;
+            let mode: i64 = writer
+                .pragma_query_value(None, "auto_vacuum", |r| r.get(0))
+                .map_err(|e| StoreError::sqlite(path, e))?;
+            if mode != 2 {
+                writer
+                    .execute_batch("VACUUM;")
+                    .map_err(|e| StoreError::sqlite(path, e))?;
+            }
+        }
         writer
             .pragma_update(None, "journal_mode", "WAL")
             .map_err(|e| StoreError::sqlite(path, e))?;
@@ -292,30 +311,6 @@ impl Store {
         })
     }
 
-    /// The rows of `record` a retired shape wrote: each retired digest with the last row ID
-    /// of that shape. A reader converts a row whose ID is at most that boundary from that
-    /// shape. Empty when no shape of `record` was retired.
-    pub fn retired_rows(&self, record: &str) -> Result<Vec<(String, i64)>, StoreError> {
-        let prefix = format!("rows:{record}:");
-        let mut statement = self
-            .writer
-            .prepare("SELECT key, value FROM meta WHERE key LIKE ?1 ORDER BY key")
-            .map_err(|e| StoreError::sqlite(&self.path, e))?;
-        let rows = statement
-            .query_map([format!("{prefix}%")], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            })
-            .map_err(|e| StoreError::sqlite(&self.path, e))?
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(|e| StoreError::sqlite(&self.path, e))?;
-        Ok(rows
-            .into_iter()
-            .filter_map(|(key, value)| {
-                Some((key.strip_prefix(&prefix)?.to_owned(), value.parse().ok()?))
-            })
-            .collect())
-    }
-
     /// The database file.
     pub fn path(&self) -> &Path {
         &self.path
@@ -335,45 +330,6 @@ impl Store {
         f: impl FnOnce(&mut Txn<'_, Normal>) -> Result<T, StoreError>,
     ) -> Result<T, StoreError> {
         self.run(f)
-    }
-
-    /// Ensures an additive auxiliary index table `name` exists and is registered in `meta`,
-    /// running `ddl` and `populate` in one `Txn<Full>` the first time. Existing stores gain
-    /// derived indexes without breaking the catalogue cut. Returns `true` when created.
-    pub fn ensure_auxiliary(
-        &mut self,
-        name: &'static str,
-        ddl: &str,
-        populate: impl FnOnce(&mut Txn<'_, Full>) -> Result<(), StoreError>,
-    ) -> Result<bool, StoreError> {
-        if name == "meta" || name.starts_with("sqlite_") {
-            return Err(StoreError::Reserved { record: name });
-        }
-        let key = format!("{}{name}", catalogue::AUXILIARY_PREFIX);
-        let already: bool = self
-            .writer
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM meta WHERE key = ?1)",
-                [&key],
-                |row| row.get(0),
-            )
-            .map_err(|e| StoreError::sqlite(&self.path, e))?;
-        if already {
-            return Ok(false);
-        }
-        let path = self.path.clone();
-        self.full(|tx| {
-            tx.execute_batch(ddl)
-                .map_err(|e| StoreError::sqlite(&path, e))?;
-            populate(tx)?;
-            tx.execute(
-                "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
-                (&key, "1"),
-            )
-            .map_err(|e| StoreError::sqlite(&path, e))?;
-            Ok(())
-        })?;
-        Ok(true)
     }
 
     /// A new read-only connection to the store.
@@ -508,89 +464,6 @@ impl Store {
         #[cfg(feature = "faults")]
         faults::slow_commit(synchronous);
         Ok(out)
-    }
-
-    /// Records in `meta`, in one `Txn<Full>`, the build's history over a store it keeps or
-    /// converts: the build's additions, and for a retired shape the build's digest, the
-    /// retired digest and the last row that shape wrote. No row of a record type changes.
-    fn record_history(&mut self, catalogue: &Catalogue) -> Result<(), StoreError> {
-        let digests = catalogue.digests()?;
-        let path = self.path.clone();
-        let history = *catalogue.history();
-        self.full(|tx| {
-            let meta = catalogue::recorded(tx).map_err(|e| StoreError::sqlite(&path, e))?;
-            for (record, digest) in catalogue.records().iter().zip(&digests) {
-                let recorded = history::Recorded::of(&meta, record.name);
-                let set = |key: String, value: String| {
-                    tx.execute(
-                        "INSERT INTO meta (key, value) VALUES (?1, ?2) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
-                        (key, value),
-                    )
-                    .map(|_| ())
-                    .map_err(|e| StoreError::sqlite(&path, e))
-                };
-                let additions = history.additions_of(record.name);
-                if additions != recorded.additions {
-                    set(
-                        format!("additions:{}", record.name),
-                        serde_json::to_string(&additions).unwrap_or_default(),
-                    )?;
-                }
-                let ours = digest.to_string();
-                if let Some(old) = recorded.digest.filter(|d| *d != ours) {
-                    let last: i64 = tx
-                        .query_row(
-                            &format!("SELECT COALESCE(MAX(rowid), 0) FROM \"{}\"", record.name),
-                            [],
-                            |row| row.get(0),
-                        )
-                        .map_err(|e| StoreError::sqlite(&path, e))?;
-                    let mut retired = recorded.retired.clone();
-                    retired.push(old.clone());
-                    set(
-                        format!("retired:{}", record.name),
-                        serde_json::to_string(&retired).unwrap_or_default(),
-                    )?;
-                    set(format!("rows:{}:{old}", record.name), last.to_string())?;
-                    set(catalogue::meta_key(record.name), ours)?;
-                }
-            }
-            Ok(())
-        })
-    }
-
-    /// Creates every table of an empty store in one `Txn<Full>`, with the digests in `meta`
-    /// and the Forge application ID.
-    fn create(&mut self, catalogue: &Catalogue) -> Result<(), StoreError> {
-        let digests = catalogue.digests()?;
-        let path = self.path.clone();
-        self.full(|tx| {
-            tx.pragma_update(None, "application_id", APPLICATION_ID)
-                .map_err(|e| StoreError::sqlite(&path, e))?;
-            tx.execute_batch(catalogue::META_DDL)
-                .map_err(|e| StoreError::sqlite(&path, e))?;
-            for (record, digest) in catalogue.records().iter().zip(&digests) {
-                tx.execute_batch(record.ddl)
-                    .map_err(|e| StoreError::sqlite(&path, e))?;
-                tx.execute(
-                    "INSERT INTO meta (key, value) VALUES (?1, ?2)",
-                    (catalogue::meta_key(record.name), digest.to_string()),
-                )
-                .map_err(|e| StoreError::sqlite(&path, e))?;
-                let additions = catalogue.history().additions_of(record.name);
-                if !additions.is_empty() {
-                    tx.execute(
-                        "INSERT INTO meta (key, value) VALUES (?1, ?2)",
-                        (
-                            format!("additions:{}", record.name),
-                            serde_json::to_string(&additions).unwrap_or_default(),
-                        ),
-                    )
-                    .map_err(|e| StoreError::sqlite(&path, e))?;
-                }
-            }
-            Ok(())
-        })
     }
 }
 

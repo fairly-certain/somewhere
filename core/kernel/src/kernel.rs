@@ -1992,7 +1992,8 @@ impl Kernel {
             self.follow_up(parent, &spec, now)?;
         }
         for op in std::mem::take(&mut self.core.compactions_due) {
-            self.transact(|core, tx| crate::own::compact(core, tx, op, now))?;
+            let deleted = self.transact(|core, tx| crate::own::compact(core, tx, op, now))?;
+            crate::own::reclaim_after_compact(&mut self.store, &deleted);
         }
         Ok(Step {
             effects,

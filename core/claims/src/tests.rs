@@ -70,6 +70,9 @@ fn single_valued_key_ignores_object_while_many_valued_includes_object_and_writer
     let p1 = Writer::principal("alice@host");
     let p2 = Writer::principal("bob@host");
     let o1 = Writer::observer("git.observe.v1", Some("sha256:abc".into()));
+    let o1_rebuilt = Writer::observer("git.observe.v1", Some("sha256:def".into()));
+    let o1_unpinned = Writer::observer("git.observe.v1", None);
+    let o2 = Writer::observer("other.observe.v1", Some("sha256:abc".into()));
 
     let k1 = compute_claim_key(
         &subject,
@@ -104,8 +107,25 @@ fn single_valued_key_ignores_object_while_many_valued_includes_object_and_writer
     let m2 = compute_claim_key(&subject, "implements", Cardinality::Many, &r2, &p1).expect("key");
     let m_obs =
         compute_claim_key(&subject, "implements", Cardinality::Many, &r1, &o1).expect("key");
+    let m_obs_rebuilt =
+        compute_claim_key(&subject, "implements", Cardinality::Many, &r1, &o1_rebuilt)
+            .expect("key");
+    let m_obs_unpinned =
+        compute_claim_key(&subject, "implements", Cardinality::Many, &r1, &o1_unpinned)
+            .expect("key");
+    let m_obs_other_cap =
+        compute_claim_key(&subject, "implements", Cardinality::Many, &r1, &o2).expect("key");
     assert_ne!(m1, m2);
     assert_ne!(m1, m_obs);
+    assert_eq!(
+        m_obs, m_obs_rebuilt,
+        "rebuilding a bundle digest preserves the observer's claim key (F206)"
+    );
+    assert_eq!(m_obs, m_obs_unpinned);
+    assert_ne!(
+        m_obs, m_obs_other_cap,
+        "distinct observer capabilities never share a claim key"
+    );
 }
 
 #[test]

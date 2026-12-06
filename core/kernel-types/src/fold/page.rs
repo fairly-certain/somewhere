@@ -355,7 +355,7 @@ pub struct ViewPage {
 /// Cached canonical JSON byte length for a folded row at [`Freshness::Current`] (F36).
 /// Excluded from serialization and equality so snapshots and log-rebuild checks stay exact.
 #[derive(Debug, Default)]
-pub(super) struct CachedSize(std::sync::atomic::AtomicUsize);
+pub(crate) struct CachedSize(std::sync::atomic::AtomicUsize);
 
 impl Clone for CachedSize {
     fn clone(&self) -> Self {
@@ -382,7 +382,7 @@ impl CachedSize {
         }
     }
 
-    pub(super) fn clear(&self) {
+    pub(crate) fn clear(&self) {
         self.0.store(0, std::sync::atomic::Ordering::Relaxed);
     }
 }

@@ -572,3 +572,101 @@ fn open_rebuildable_rebuilds_when_hot_journal_rollback_fails_and_preserves_forei
     );
     assert_eq!(std::fs::read(&foreign).unwrap(), before);
 }
+
+/// F206: fresh stores open with `auto_vacuum = 2` (`INCREMENTAL`), bounded `reclaim_pages`
+/// returns freed artifact pages to the OS without a full blocking `VACUUM`, and legacy
+/// `auto_vacuum = 0` stores remain safe no-ops under `reclaim_pages`.
+#[test]
+fn fresh_store_opens_with_incremental_auto_vacuum_and_reclaims_freed_artifact_pages() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("swd.db");
+    let (mut store, opening) = Store::open(&path, &CATALOGUE).unwrap();
+    assert_eq!(opening, Opening::Created);
+
+    let reader = store.reader().unwrap();
+    let auto_vacuum: i64 = reader
+        .pragma_query_value(None, "auto_vacuum", |r| r.get(0))
+        .unwrap();
+    assert_eq!(
+        auto_vacuum, 2,
+        "fresh Store must open with auto_vacuum = INCREMENTAL (2)"
+    );
+    assert_eq!(
+        store.reclaim_pages(256).unwrap(),
+        0,
+        "reclaim_pages is a no-op when freelist is empty"
+    );
+
+    // Insert 16 x 128 KiB (~2 MiB) of retained artifact blobs and checkpoint WAL into swd.db.
+    let blob = vec![0xABu8; 128 * 1024];
+    store
+        .full(|tx| {
+            for i in 0..16 {
+                tx.execute(
+                    "INSERT INTO artifacts (ref, operation, content, format, bytes, body, retained_at, owner, derived_from)
+                     VALUES (?1, ?2, ?3, 'application/json', ?4, ?5, '2026-12-06T00:00:00Z', 'dmn_1', NULL)",
+                    rusqlite::params![
+                        format!("ev_{i:04}"),
+                        "op_1",
+                        format!("sha256:{i:064x}"),
+                        i64::try_from(blob.len()).unwrap(),
+                        &blob,
+                    ],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    Connection::open(&path)
+        .unwrap()
+        .query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |_| Ok(()))
+        .unwrap();
+    let size_peak = std::fs::metadata(&path).unwrap().len();
+    assert!(
+        size_peak > 2 * 1024 * 1024,
+        "expected swd.db > 2 MiB after artifact writes, got {size_peak} bytes"
+    );
+
+    // Delete all 16 artifacts; freed pages enter the freelist until reclaim_pages runs.
+    store
+        .full(|tx| {
+            tx.execute("DELETE FROM artifacts", [])?;
+            Ok(())
+        })
+        .unwrap();
+
+    // Bounded pass: reclaim at most 64 pages first, then reclaim the rest.
+    let first_pass = store.reclaim_pages(64).unwrap();
+    assert!(
+        (1..=64).contains(&first_pass),
+        "expected bounded pass to reclaim 1..=64 pages, got {first_pass}"
+    );
+    let rest_pass = store.reclaim_pages(16_384).unwrap();
+    assert!(
+        first_pass + rest_pass >= 400,
+        "expected >= 400 total reclaimed pages (~1.6 MiB+), got {}",
+        first_pass + rest_pass
+    );
+
+    let free_after: i64 = reader
+        .pragma_query_value(None, "freelist_count", |r| r.get(0))
+        .unwrap();
+    assert_eq!(free_after, 0, "all freed pages reclaimed");
+    drop(reader);
+    let size_after = std::fs::metadata(&path).unwrap().len();
+    assert!(
+        size_after < size_peak / 4,
+        "expected swd.db to shrink below 25% of peak ({size_peak}B), got {size_after}B"
+    );
+
+    // Rebuildable cache stores also open with auto_vacuum = INCREMENTAL (2).
+    let cache_path = dir.path().join("swd.replicas.db");
+    let (cache, cache_opening) = Store::open_rebuildable(&cache_path, &CATALOGUE).unwrap();
+    assert_eq!(cache_opening, sw_store::CacheOpening::Created);
+    let cache_av: i64 = cache
+        .reader()
+        .unwrap()
+        .pragma_query_value(None, "auto_vacuum", |r| r.get(0))
+        .unwrap();
+    assert_eq!(cache_av, 2);
+}

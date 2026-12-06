@@ -13,6 +13,7 @@ mod checkpoint;
 mod contexts;
 mod delegation;
 mod driver;
+mod f206_claims_and_vacuum;
 mod generations;
 #[cfg(feature = "faults")]
 mod invariant;

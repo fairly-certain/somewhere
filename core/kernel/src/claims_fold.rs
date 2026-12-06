@@ -51,6 +51,11 @@ pub(crate) fn rows_named(
 
 /// Computes the authoritative writer object, deterministic stamp ID, and whether this Operation
 /// writes as a principal (rather than an observer).
+///
+/// An observer's row still stamps its pinned `bundle` digest in `writer`, which
+/// [`check_dynamic_writers`] enforces (`SW_CLAIM_WRITER_FORBIDDEN`), while its key/source
+/// `stamp_id` is `observer:<capability>` so rebuilding or repinning a bundle updates its claims
+/// in place rather than accumulating per-digest copies (finding F206).
 fn authoritative_writer(feed: &DynamicFeed, record: &Operation) -> (Value, String, bool) {
     if feed.principal_capabilities.contains(&record.capability) {
         let principal = record.principal.to_string();
@@ -62,25 +67,29 @@ fn authoritative_writer(feed: &DynamicFeed, record: &Operation) -> (Value, Strin
         (writer, stamp_id, true)
     } else {
         let cap = record.capability.as_str();
-        match record.pinned.bundle.as_ref().map(ToString::to_string) {
-            Some(bundle) => (
-                json!({
-                    "kind": "observer",
-                    "capability": cap,
-                    "bundle": bundle,
-                }),
-                format!("observer:{cap}@{bundle}"),
-                false,
-            ),
-            None => (
-                json!({
-                    "kind": "observer",
-                    "capability": cap,
-                }),
-                format!("observer:{cap}"),
-                false,
-            ),
-        }
+        let stamp_id = format!("observer:{cap}");
+        let writer = match record.pinned.bundle.as_ref().map(ToString::to_string) {
+            Some(bundle) => json!({
+                "kind": "observer",
+                "capability": cap,
+                "bundle": bundle,
+            }),
+            None => json!({
+                "kind": "observer",
+                "capability": cap,
+            }),
+        };
+        (writer, stamp_id, false)
+    }
+}
+
+/// Parses an observer source string `observer:<cap>[@<bundle>]|<subject>`.
+fn parse_observer_source(source: &str) -> Option<(&str, Option<&str>, &str)> {
+    let rest = source.strip_prefix("observer:")?;
+    let (writer_part, subject) = rest.split_once('|')?;
+    match writer_part.split_once('@') {
+        Some((cap, bundle)) => Some((cap, Some(bundle), subject)),
+        None => Some((writer_part, None, subject)),
     }
 }
 
@@ -179,21 +188,8 @@ fn canonical_object_key(object: &Value) -> Option<String> {
     }
 }
 
-/// Stamps authoritative `writer`, `resource`, `object_key`, `observed_at`, and canonical `key`
-/// onto one claim row object. Returns `(subject, key)` when valid.
-fn stamp_row(
-    row: &mut Map<String, Value>,
-    writer: &Value,
-    stamp_id: &str,
-    at: Timestamp,
-) -> Option<(String, String)> {
-    // Reject mismatched writer defensively on replay/replication too.
-    if let Some(claimed) = row.get("writer")
-        && !claimed.is_null()
-        && claimed != writer
-    {
-        return None;
-    }
+/// Computes `(subject, obj_key, key)` for a claim row object under `stamp_id`.
+fn compute_row_key(row: &Map<String, Value>, stamp_id: &str) -> Option<(String, String, String)> {
     let subject = row.get("subject")?.as_str()?.to_owned();
     let claim_type = row.get("type")?.as_str()?.to_owned();
     let cardinality = row
@@ -220,6 +216,25 @@ fn stamp_row(
     let key = sw_digest::digest::<Payload>(&payload.to_string())
         .ok()?
         .to_string();
+    Some((subject, obj_key, key))
+}
+
+/// Stamps authoritative `writer`, `resource`, `object_key`, `observed_at`, and canonical `key`
+/// onto one claim row object. Returns `(subject, key)` when valid.
+fn stamp_row(
+    row: &mut Map<String, Value>,
+    writer: &Value,
+    stamp_id: &str,
+    at: Timestamp,
+) -> Option<(String, String)> {
+    // Reject mismatched writer defensively on replay/replication too.
+    if let Some(claimed) = row.get("writer")
+        && !claimed.is_null()
+        && claimed != writer
+    {
+        return None;
+    }
+    let (subject, obj_key, key) = compute_row_key(row, stamp_id)?;
     let resource = row
         .get("resource")
         .and_then(Value::as_str)
@@ -295,6 +310,105 @@ fn resource_matches(row: &Value, released: &BTreeSet<String>) -> bool {
         }
     }
     false
+}
+
+/// Normalizes legacy `observer:<cap>@<digest>|<subject>` sources and keys in a restored
+/// `DynamicFeed` snapshot to canonical `observer:<cap>|<subject>`, deduplicating superseded
+/// per-digest sets (finding F206).
+pub(crate) fn migrate_legacy_observer_stamps(
+    decl: &ViewDecl,
+    latest: &mut KeyedLatest<String, Value>,
+) {
+    if decl.dynamic.is_none() {
+        return;
+    }
+    latest.normalize_sources(
+        |src| {
+            let (cap, bundle, subject) = parse_observer_source(src)?;
+            bundle.map(|_| format!("observer:{cap}|{subject}"))
+        },
+        |_old_key, val, canon_source| {
+            let (cap, _, _) = parse_observer_source(canon_source)?;
+            let stamp_id = format!("observer:{cap}");
+            let obj = val.as_object_mut()?;
+            let (_, _, key) = compute_row_key(obj, &stamp_id)?;
+            obj.insert("key".into(), json!(key));
+            Some(key)
+        },
+    );
+}
+
+/// Extracts `child` from `row["object"]` when it targets a sub-subject below `parent` (`"{parent}/..."`).
+fn child_subject_of<'a>(parent: &str, row: &'a Value) -> Option<&'a str> {
+    if row.pointer("/object/kind").and_then(Value::as_str) != Some("subject") {
+        return None;
+    }
+    let target = row.pointer("/object/subject")?.as_str()?;
+    target
+        .strip_prefix(parent)
+        .is_some_and(|rest| rest.starts_with('/'))
+        .then_some(target)
+}
+
+/// Retires legacy per-digest observer sources on observed subjects and any observer sub-subjects
+/// whose parent subject dropped its link in this complete read (never touching principal claims).
+fn retire_dropped_observer_subtrees(
+    latest: &mut KeyedLatest<String, Value>,
+    cap: &str,
+    by_subject: &BTreeMap<String, Vec<(String, Value)>>,
+) -> bool {
+    let mut dropped_children: BTreeSet<String> = BTreeSet::new();
+    for (subject, new_rows) in by_subject {
+        let kept_children: BTreeSet<&str> = new_rows
+            .iter()
+            .filter_map(|(_, val)| child_subject_of(subject, val))
+            .collect();
+        for (_, existing) in latest.values() {
+            if existing
+                .current
+                .get("ended_at")
+                .is_some_and(|v| !v.is_null())
+            {
+                continue;
+            }
+            if !parse_observer_source(&existing.source)
+                .is_some_and(|(c, _, s)| c == cap && s == subject)
+            {
+                continue;
+            }
+            if let Some(child) = child_subject_of(subject, &existing.current)
+                && !kept_children.contains(child)
+                && !by_subject.contains_key(child)
+            {
+                dropped_children.insert(child.to_owned());
+            }
+        }
+    }
+    let in_dropped_subtree = |sub: &str| {
+        !by_subject.contains_key(sub)
+            && dropped_children.iter().any(|child| {
+                sub == child
+                    || sub
+                        .strip_prefix(child.as_str())
+                        .is_some_and(|rest| rest.starts_with('/'))
+            })
+    };
+    latest.retire_where(
+        |_, row| {
+            parse_observer_source(&row.source).is_some_and(|(c, bundle, sub)| {
+                c == cap
+                    && ((bundle.is_some() && by_subject.contains_key(sub))
+                        || in_dropped_subtree(sub))
+            })
+        },
+        |src| {
+            parse_observer_source(src).is_some_and(|(c, bundle, sub)| {
+                c == cap
+                    && ((bundle.is_some() && by_subject.contains_key(sub))
+                        || in_dropped_subtree(sub))
+            })
+        },
+    ) > 0
 }
 
 /// Rebuilds `latest`'s secondary index from `decl.index` when declared.
@@ -391,7 +505,12 @@ pub(crate) fn fold_dynamic(
         }
     }
 
-    for (subject, keyed_rows) in by_subject {
+    if !is_principal {
+        mutated |=
+            retire_dropped_observer_subtrees(latest, record.capability.as_str(), &by_subject);
+    }
+
+    for (subject, keyed_rows) in &by_subject {
         let source = format!("{stamp_id}|{subject}");
         let read = SourceRead {
             source,
@@ -399,7 +518,7 @@ pub(crate) fn fold_dynamic(
             received_at: at,
             status: CoverageStatus::Checked,
             complete: !is_principal,
-            rows: keyed_rows,
+            rows: keyed_rows.clone(),
             detail: None,
             evidence: None,
         };
@@ -409,6 +528,43 @@ pub(crate) fn fold_dynamic(
             latest.replace(read, seq, began);
         }
         mutated = true;
+    }
+
+    // When an unscoped RepeatableRead observer (recurring schedule, extension bundle, or
+    // fleet-wide read) runs under a new pinned bundle digest, retire any remaining claims it
+    // wrote under superseded `@sha256:old` digests on subjects it no longer emits (F206).
+    if !is_principal
+        && record.effect == crate::state::EffectClass::RepeatableRead
+        && let Some(current_bundle) = record.pinned.bundle.as_ref().map(ToString::to_string)
+        && (record.schedule.is_some()
+            || registry.get(&record.capability).is_none()
+            || record.arguments.as_object().is_some_and(|m| {
+                !m.contains_key("machine")
+                    && !m.contains_key("subject")
+                    && !m.contains_key("resource")
+            }))
+    {
+        let cap = record.capability.as_str();
+        let retired = latest.retire_where(
+            |_, row| {
+                parse_observer_source(&row.source).is_some_and(|(c, bundle, _)| {
+                    c == cap
+                        && (bundle.is_some_and(|b| b != current_bundle)
+                            || row
+                                .current
+                                .pointer("/writer/bundle")
+                                .and_then(Value::as_str)
+                                .is_some_and(|b| b != current_bundle))
+                })
+            },
+            |src| {
+                parse_observer_source(src)
+                    .is_some_and(|(c, _, sub)| c == cap && !by_subject.contains_key(sub))
+            },
+        );
+        if retired > 0 {
+            mutated = true;
+        }
     }
 
     if mutated {
