@@ -1,16 +1,20 @@
 /**
- * Experimental Somewhere compute provider for browser-tab Wasm Linux spaces (`unkernel`).
+ * Experimental Somewhere compute provider for browser-tab and mobile Wasm Linux spaces (`unkernel`).
  *
- * Each connected browser tab boots Linux 7.x in WebAssembly with `/workspace` mounted over 9p
- * and connects outbound via reverse WebSocket to the local bridge (`bridge/server.ts`). This
- * bundle talks to the bridge over a declared Unix domain socket (`deps.http`), keeping the
- * provider process strictly inside `swd`'s network-unshared confinement box.
+ * Each connected browser tab or phone/tablet node boots Linux 7.x in WebAssembly with `/workspace`
+ * mounted over 9p and connects outbound via reverse WebSocket or authenticated `/guest/*` routes
+ * to the bridge (`bridge/server.ts`). This bundle talks to the bridge over a declared Unix domain
+ * socket (`deps.http`), keeping the provider process strictly inside `swd`'s network-unshared
+ * confinement box.
  */
 import {
+  admitVerb,
+  buildGuestRunCommand,
   defineComputeProvider,
   FoundResult,
   invalidUpstreamEnvelope,
   NetError,
+  orUnknown,
   OutcomeUnknown,
   parseUpstreamJson,
   Ran,
@@ -18,7 +22,6 @@ import {
   Refusal,
   requireExitStatus,
   resolveGuestWorkdir,
-  shellQuote,
   State,
   type Attempted,
   type ComputeInstance,
@@ -27,6 +30,8 @@ import {
   type Found,
   type InventoryPage,
   type InventoryQuery,
+  type JsonValue,
+  type LifecycleAction,
   type LookupContext,
   type MachineState,
   type Net,
@@ -38,6 +43,8 @@ import {
   type Resource,
   type RunOutputWriter,
   type RunRequest,
+  type Target,
+  type TransitionReceipt,
 } from "../../../../sdk/ts/provider-sdk/src/index.ts";
 
 export const DEST_BRIDGE = "bridge";
@@ -53,6 +60,7 @@ export interface BrowserUnkernelConfig {
 export interface BridgeSpace {
   id: string;
   name: string;
+  generation?: number;
   state: string;
   visibility?: string;
   distro?: string;
@@ -70,10 +78,10 @@ export function spaceToResource(space: BridgeSpace): Resource {
   return {
     id: `res_browser_${space.name}`,
     name: space.name,
-    generation: 1,
+    generation: space.generation ?? 1,
     state: mapSpaceState(space),
     platform: { os: "linux", arch: "arm64" },
-    actions: [],
+    actions: ["start", "stop"],
   };
 }
 
@@ -135,6 +143,92 @@ export class BrowserUnkernelInstance implements ComputeInstance {
     }
   }
 
+  private async transition(action: LifecycleAction, cx: EffectContext, target: Target): Promise<TransitionReceipt> {
+    const spaces = await orUnknown(action, () => this.fetchSpaces(cx.signal));
+    const found = spaces.find((s) => s.name === target.resource);
+    if (!found) {
+      admitVerb(action, target.resource, { kind: "unlisted" });
+    }
+    const curState = mapSpaceState(found!);
+    admitVerb(action, target.resource, { kind: "listed", state: curState });
+    const currentGen = found!.generation ?? 1;
+    if (target.generation !== undefined && currentGen !== target.generation) {
+      throw new Refusal(
+        Reason.SW_PROVIDER_TARGET_CHANGED,
+        `${target.resource} is at generation ${currentGen}, not ${target.generation}`,
+      )
+        .withAction(action)
+        .withResource(target.resource);
+    }
+
+    const desired: "running" | "stopped" = action === "start" ? "running" : "stopped";
+    if (curState.kind === desired) {
+      return {
+        action,
+        resource: spaceToResource(found!),
+        changed: false,
+        repeated: false,
+        native: found as unknown as JsonValue,
+      };
+    }
+
+    const res = await orUnknown(action, () =>
+      this.net.http(DEST_BRIDGE, {
+        method: "POST",
+        path: `/v1/spaces/${encodeURIComponent(target.resource)}/${action}`,
+        json: target.generation !== undefined ? { expected_generation: target.generation } : {},
+        headers: { "Idempotency-Key": `${cx.key}:${action}` },
+        timeoutMs: 10_000,
+        signal: cx.signal,
+      }),
+    );
+    if (res.status === 409) {
+      throw new Refusal(
+        Reason.SW_PROVIDER_TARGET_CHANGED,
+        `${target.resource} generation changed concurrently during ${action}`,
+      )
+        .withAction(action)
+        .withResource(target.resource);
+    }
+    if (res.status === 404) {
+      throw new Refusal(
+        Reason.SW_PROVIDER_TARGET_ABSENT,
+        `no connected browser tab named ${target.resource}`,
+      )
+        .withAction(action)
+        .withResource(target.resource);
+    }
+    if (res.status !== 200) {
+      throw new OutcomeUnknown(action, `bridge /v1/spaces/${target.resource}/${action} returned HTTP ${res.status}`);
+    }
+    const payload = parseUpstreamJson<{ space?: BridgeSpace; changed?: boolean }>(res, {
+      provider: "browser-unkernel",
+      action,
+      resource: target.resource,
+      isWrite: true,
+    });
+    const updated = payload.space ?? {
+      ...found!,
+      state: desired,
+      generation: currentGen + 1,
+    };
+    return {
+      action,
+      resource: spaceToResource(updated),
+      changed: payload.changed ?? true,
+      repeated: res.header("idempotent-replayed") === "true",
+      native: updated as unknown as JsonValue,
+    };
+  }
+
+  start(cx: EffectContext, target: Target): Promise<TransitionReceipt> {
+    return this.transition("start", cx, target);
+  }
+
+  stop(cx: EffectContext, target: Target): Promise<TransitionReceipt> {
+    return this.transition("stop", cx, target);
+  }
+
   async lookup(cx: LookupContext, attempted: Attempted): Promise<Found> {
     return FoundResult.unknown(
       `browser-unkernel ${attempted.verb} under key ${cx.key} on ${this.instanceId} is not replayed from lookup`,
@@ -146,6 +240,20 @@ export class BrowserUnkernelInstance implements ComputeInstance {
     request: RunRequest,
     output: RunOutputWriter,
   ): Promise<RanResult> {
+    const cwd = resolveGuestWorkdir(request.dir, "/workspace", {
+      action: "exec",
+      resource: request.machine,
+    });
+    const joined = buildGuestRunCommand(
+      {
+        machine: request.machine,
+        argv: request.argv,
+        dir: request.dir,
+        env: { HOME: "/workspace", ...(request.env ?? {}) },
+      },
+      { home: "/workspace", cdHome: false },
+    );
+
     let spaces: BridgeSpace[];
     try {
       spaces = await this.fetchSpaces(cx.signal);
@@ -165,15 +273,6 @@ export class BrowserUnkernelInstance implements ComputeInstance {
     if (state.kind !== "running") {
       return Ran.notRunning(state);
     }
-
-    const cwd = resolveGuestWorkdir(request.dir, "/workspace", { action: "exec", resource: request.machine });
-
-    const envEntries: Array<[string, string]> = [
-      ["HOME", "/workspace"],
-      ...Object.entries(request.env ?? {}),
-    ];
-    const envPrefix = `env ${envEntries.map(([k, v]) => `${k}=${shellQuote(v)}`).join(" ")} `;
-    const joined = `${envPrefix}${request.argv.map(shellQuote).join(" ")}`;
 
     let res;
     try {
@@ -257,7 +356,7 @@ export class BrowserUnkernelInstance implements ComputeInstance {
         active_sandboxes: { used: running, limit: 16, remaining: Math.max(0, 16 - running) },
         can_start: false,
       },
-      notes: `Browser-tab Wasm Linux (unkernel Alpine 3.24) · ${running} tab(s) connected`,
+      notes: `Browser-tab Wasm Linux (unkernel Alpine 3.24) · volatile foreground browser/mobile tab (OPFS + Wake Lock) · ${running} tab(s) connected`,
     };
   }
 
@@ -307,7 +406,7 @@ export function createBrowserUnkernelProvider(): ComputeProviderApp<
       version: "0.1.0",
       publisher: "somewhere",
     },
-    verbs: ["inventory", "run"],
+    verbs: ["inventory", "start", "stop", "run"],
     configSchema: {
       type: "object",
       additionalProperties: false,

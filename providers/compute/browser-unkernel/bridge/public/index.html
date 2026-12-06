@@ -123,6 +123,12 @@
     const params = new URLSearchParams(location.search);
     const spaceId = params.get("id") || `tab-${Math.random().toString(36).slice(2, 6)}`;
     const distroMode = params.get("distro") || "alpine";
+    // Strip one-time enrollment token from URL bar once the HttpOnly session cookie is set.
+    if (params.has("token")) {
+      params.delete("token");
+      const cleanQuery = params.toString();
+      history.replaceState(null, "", `${location.pathname}${cleanQuery ? `?${cleanQuery}` : ""}${location.hash}`);
+    }
 
     const dotEl = document.getElementById("dot");
     const spaceIdEl = document.getElementById("space-id");
@@ -213,6 +219,59 @@
     let vm = null;
     let ws = null;
     let bootMs = 0;
+    let wakeLock = null;
+
+    function base64ToUint8Array(b64) {
+      const bin = atob(b64);
+      const out = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+      return out;
+    }
+
+    function bytesToBase64(data) {
+      const bytes = data instanceof Uint8Array ? data : new TextEncoder().encode(String(data ?? ""));
+      let bin = "";
+      for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+      return btoa(bin);
+    }
+
+    async function requestWakeLock() {
+      try {
+        if (navigator.wakeLock && typeof navigator.wakeLock.request === "function") {
+          wakeLock = await navigator.wakeLock.request("screen");
+          appendLog("ts", "screen Wake Lock acquired");
+        }
+      } catch {
+        // Best-effort: unsupported or denied in headless/backgrounded contexts.
+      }
+    }
+
+    async function persistOpfsSnapshot() {
+      try {
+        if (!vm || typeof vm.snapshot !== "function") return;
+        const snap = await vm.snapshot();
+        if (!snap || !navigator.storage || typeof navigator.storage.getDirectory !== "function") return;
+        const root = await navigator.storage.getDirectory();
+        const handle = await root.getFileHandle(`unkernel-${spaceId}.snap`, { create: true });
+        const writable = await handle.createWritable();
+        await writable.write(snap);
+        await writable.close();
+        appendLog("ts", "saved OPFS VM snapshot");
+      } catch {
+        // Best-effort OPFS persistence hook.
+      }
+    }
+
+    function sendBeaconHeartbeat(visibility) {
+      try {
+        if (typeof navigator.sendBeacon === "function") {
+          const payload = JSON.stringify({ id: spaceId, visibility });
+          navigator.sendBeacon("/guest/heartbeat", new Blob([payload], { type: "application/json" }));
+        }
+      } catch {
+        // Best-effort background heartbeat.
+      }
+    }
 
     async function handleRpc(method, params) {
       if (!vm) throw new Error("kernel still booting");
@@ -220,9 +279,13 @@
       if (method === "exec") {
         const [cmd, ...args] = params.argv;
         appendLog("rpc", `exec [${params.cwd || "/workspace"}] $ ${params.argv.join(" ")}`);
+        const input =
+          typeof params.stdin_b64 === "string"
+            ? base64ToUint8Array(params.stdin_b64)
+            : params.stdin;
         const res = await vm.exec(cmd, args, {
           cwd: params.cwd || "/workspace",
-          input: params.stdin,
+          input,
         });
         appendLog(res.exitCode === 0 ? "ok" : "err", `  -> exit=${res.exitCode} stdout=${res.stdout.length}B stderr=${res.stderr.length}B`);
         return {
@@ -230,6 +293,8 @@
           signal: res.signal,
           stdout: res.stdout,
           stderr: res.stderr,
+          stdout_b64: bytesToBase64(res.stdoutBytes ?? res.stdout),
+          stderr_b64: bytesToBase64(res.stderrBytes ?? res.stderr),
         };
       }
 
@@ -343,10 +408,22 @@
 
     document.addEventListener("visibilitychange", () => {
       visEl.textContent = document.visibilityState;
+      if (document.visibilityState === "hidden") {
+        void persistOpfsSnapshot();
+        sendBeaconHeartbeat("hidden");
+      } else {
+        void requestWakeLock();
+        sendBeaconHeartbeat("visible");
+      }
       if (ws && ws.readyState === WebSocket.OPEN) {
         ws.send(JSON.stringify({ type: "state", visibility: document.visibilityState }));
       }
       appendLog("ts", `visibility -> ${document.visibilityState}`);
+    });
+
+    window.addEventListener("pagehide", () => {
+      void persistOpfsSnapshot();
+      sendBeaconHeartbeat("hidden");
     });
 
     cmdForm.addEventListener("submit", async (e) => {
@@ -385,6 +462,7 @@
         cmdBtn.disabled = false;
         renderFiles();
         appendLog("ok", `booted in ${bootMs} ms: ${uname.stdout.trim()}`);
+        void requestWakeLock();
         connectWs(support);
         setInterval(() => {
           if (ws && ws.readyState === WebSocket.OPEN) {
