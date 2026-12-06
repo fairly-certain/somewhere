@@ -1,0 +1,68 @@
+id: no-utf8-decode-in-run-output
+valid:
+  - |
+    if (ran.stdout_b64) await output.stdout(Buffer.from(ran.stdout_b64, "base64"));
+  - |
+    if (ran.stderrBytes.byteLength > 0) await output.stderr(ran.stderrBytes);
+  - |
+    await output.stderr("provider error message\n");
+  - |
+    async function run(output: any, ran: { stdout: Uint8Array; stderr: Uint8Array }) {
+      if (ran.stdout.byteLength > 0) await output.stdout(ran.stdout);
+      if (ran.stderr.byteLength > 0) await output.stderr(ran.stderr);
+    }
+  - |
+    interface ExecResult {
+      stdout: string;
+      stderr: string;
+      stdoutBytes: Uint8Array;
+      stderrBytes: Uint8Array;
+    }
+    async function run(output: any, ran: ExecResult) {
+      if (ran.stdoutBytes.byteLength > 0) await output.stdout(ran.stdoutBytes);
+      if (ran.stderrBytes.byteLength > 0) await output.stderr(ran.stderrBytes);
+    }
+  - |
+    async function run(output: any, raw: Buffer, bytes: Uint8Array) {
+      const logLine = raw.toString("utf8");
+      console.error(logLine);
+      await output.stdout(bytes);
+    }
+invalid:
+  - |
+    await output.stdout(Buffer.from(ran.stdout_b64, "base64").toString("utf8"));
+  - |
+    await output.stderr(buf.toString());
+  - |
+    await output.stdout(new TextDecoder().decode(bytes));
+  - |
+    await output.stderr(new TextDecoder("utf-8").decode(chunk));
+  - |
+    async function run(output: any, buf: Buffer) {
+      const text = buf.toString("utf8");
+      await output.stdout(text);
+    }
+  - |
+    async function run(output: any, bytes: Uint8Array) {
+      const text: string = new TextDecoder("utf-8").decode(bytes);
+      await output.stderr(text);
+    }
+  - |
+    interface SpriteExecResult {
+      stdout: string;
+      stderr: string;
+      stdoutBytes: Uint8Array;
+      stderrBytes: Uint8Array;
+    }
+    async function run(output: any, ran: SpriteExecResult) {
+      if (ran.stdout) await output.stdout(ran.stdout);
+    }
+  - |
+    async function run(output: any, bytes: Uint8Array) {
+      const ran = { stderr: "", stderrBytes: bytes };
+      await output.stderr(ran.stderr);
+    }
+  - |
+    async function run(output: any, ran: any) {
+      if (ran.stdoutBytes.byteLength > 0) await output.stdout(ran.stdout);
+    }

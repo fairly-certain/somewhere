@@ -1,0 +1,79 @@
+# RunOutputWriter.stdout() and .stderr() accept Uint8Array / Buffer directly. Decoding raw
+# guest output bytes into a UTF-8 string via .toString(...) or new TextDecoder(...).decode(...)
+# (either inline or via an intermediate variable in the same block), or writing decoded
+# .stdout/.stderr strings when raw .stdoutBytes/.stderrBytes exist, replaces arbitrary binary
+# bytes (0xff, 0x00, non-UTF-8 sequences) with U+FFFD before writing, corrupting binary command
+# output (caught across browser-unkernel, fly-sprites, and unikraft-cloud).
+id: no-utf8-decode-in-run-output
+language: typescript
+severity: error
+message: decoding bytes to a UTF-8 string before writing to RunOutputWriter corrupts arbitrary binary output
+note: Pass Uint8Array or Buffer directly to output.stdout() / output.stderr() (e.g. ran.stdoutBytes / ran.stderrBytes) instead of calling .toString(...), TextDecoder.decode(...), or passing decoded string fields when raw byte fields exist.
+files:
+  - "providers/compute/**/src/**/*.ts"
+rule:
+  any:
+    - pattern: $OUT.stdout($X.toString($$$))
+    - pattern: $OUT.stderr($X.toString($$$))
+    - pattern: $OUT.stdout(new TextDecoder($$$).decode($$$))
+    - pattern: $OUT.stderr(new TextDecoder($$$).decode($$$))
+    - all:
+        - any:
+            - pattern: $OUT.stdout($STR)
+            - pattern: $OUT.stderr($STR)
+        - inside:
+            stopBy: end
+            kind: statement_block
+            has:
+              stopBy: end
+              any:
+                - kind: variable_declarator
+                  all:
+                    - has:
+                        field: name
+                        pattern: $STR
+                    - has:
+                        field: value
+                        any:
+                          - pattern: $BUF.toString($$$)
+                          - pattern: new TextDecoder($$$).decode($$$)
+                          - pattern: $DEC.decode($$$)
+                - kind: assignment_expression
+                  all:
+                    - has:
+                        field: left
+                        pattern: $STR
+                    - has:
+                        field: right
+                        any:
+                          - pattern: $BUF.toString($$$)
+                          - pattern: new TextDecoder($$$).decode($$$)
+                          - pattern: $DEC.decode($$$)
+    - all:
+        - pattern: $OUT.stdout($RES.stdout)
+        - inside:
+            stopBy: end
+            kind: program
+            has:
+              stopBy: end
+              any:
+                - kind: property_identifier
+                  regex: '^stdoutBytes$'
+                - kind: shorthand_property_identifier
+                  regex: '^stdoutBytes$'
+                - kind: shorthand_property_identifier_pattern
+                  regex: '^stdoutBytes$'
+    - all:
+        - pattern: $OUT.stderr($RES.stderr)
+        - inside:
+            stopBy: end
+            kind: program
+            has:
+              stopBy: end
+              any:
+                - kind: property_identifier
+                  regex: '^stderrBytes$'
+                - kind: shorthand_property_identifier
+                  regex: '^stderrBytes$'
+                - kind: shorthand_property_identifier_pattern
+                  regex: '^stderrBytes$'

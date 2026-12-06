@@ -364,6 +364,78 @@ const shProc = Bun.spawn([join(binDir, "sh"), "-c", script], {
 EOF
 scan || fail "sanitized childEnv and join(..., sh) should pass no-unisolated-var-shell-c-in-ts-tests: $(cat "$work/out")"
 
+# no-utf8-decode-in-run-output catches UTF-8 string decoding (.toString / TextDecoder.decode)
+# passed into RunOutputWriter stdout/stderr under providers/compute/**/src/**/*.ts while allowing
+# raw Uint8Array / Buffer writes.
+cp "$root/lint/ast-grep/no-utf8-decode-in-run-output.yml" "$repo/lint/ast-grep/"
+mkdir -p "$repo/providers/compute/sample/src"
+for bad_out_line in \
+  'await output.stdout(Buffer.from(ran.stdout_b64, "base64").toString("utf8"));' \
+  'await output.stderr(buf.toString());' \
+  'await output.stdout(new TextDecoder().decode(bytes));' \
+  'await output.stderr(new TextDecoder("utf-8").decode(chunk));' \
+  'const text = buf.toString("utf8"); await output.stdout(text);' \
+  'if (ran.stdoutBytes.byteLength > 0) await output.stdout(ran.stdout);'; do
+  printf 'export async function run(output: any, ran: any, buf: any, bytes: any, chunk: any) {\n  %s\n}\n' "$bad_out_line" >"$repo/providers/compute/sample/src/provider.ts"
+  git_ add providers/compute/sample/src/provider.ts
+  status=0
+  scan || status=$?
+  if [[ $status -eq 0 ]] || ! grep -q 'no-utf8-decode-in-run-output' "$work/out"; then
+    fail "no-utf8-decode-in-run-output did not catch ($bad_out_line): $(cat "$work/out")"
+  fi
+done
+cat >"$repo/providers/compute/sample/src/provider.ts" <<'EOF'
+export async function run(output: any, ran: { stdout_b64?: string; stderrBytes: Uint8Array }) {
+  if (ran.stdout_b64) await output.stdout(Buffer.from(ran.stdout_b64, "base64"));
+  if (ran.stderrBytes.byteLength > 0) await output.stderr(ran.stderrBytes);
+  await output.stderr("static warning\n");
+}
+EOF
+scan || fail "raw Buffer/Uint8Array writes should pass no-utf8-decode-in-run-output: $(cat "$work/out")"
+
+# no-unchecked-tmp-socket-mkdir catches raw /tmp/ mkdirSync calls and unchecked mkdirSync calls
+# in providers/**/bridge/**/*.ts and providers/compute/**/src/**/*.ts while allowing lstatSync-verified
+# directory helpers (as in lima/bridge/server.ts) and helper calls.
+cp "$root/lint/ast-grep/no-unchecked-tmp-socket-mkdir.yml" "$repo/lint/ast-grep/"
+mkdir -p "$repo/providers/compute/sample/bridge"
+while IFS= read -r bad_mkdir_snippet; do
+  printf '%s\n' "$bad_mkdir_snippet" >"$repo/providers/compute/sample/bridge/server.ts"
+  git_ add providers/compute/sample/bridge/server.ts
+  status=0
+  scan || status=$?
+  if [[ $status -eq 0 ]] || ! grep -q 'no-unchecked-tmp-socket-mkdir' "$work/out"; then
+    fail "no-unchecked-tmp-socket-mkdir did not catch ($bad_mkdir_snippet): $(cat "$work/out")"
+  fi
+done <<'EOF'
+mkdirSync("/tmp/sw-sample", { recursive: true, mode: 0o700 });
+function init(uid: number) { mkdirSync(`/tmp/sw-sample-${uid}`, { recursive: true }); const st = lstatSync(`/tmp/sw-sample-${uid}`); if (st.uid !== uid || (st.mode & 0o077) !== 0) throw new Error("bad"); return st; }
+function init(dir: string) { mkdirSync(dir, { recursive: true, mode: 0o700 }); }
+function init(dir: string) { fs.mkdirSync(dir, { recursive: true }); }
+function init(dir: string, otherPath: string) { mkdirSync(dir, { recursive: true, mode: 0o700 }); const st = lstatSync(otherPath); if (st.uid !== process.getuid() || (st.mode & 0o077) !== 0) throw new Error("bad"); }
+function init(dir: string) { mkdirSync(dir, { recursive: true, mode: 0o700 }); const st = lstatSync(dir); if (st.isSymbolicLink() || !st.isDirectory()) throw new Error("bad"); }
+function init(dir: string) { mkdirSync(dir, { recursive: true, mode: 0o700 }); const st = lstatSync(dir); if (st.uid !== process.getuid()) throw new Error("bad"); }
+function init(dir: string) { mkdirSync(dir, { recursive: true, mode: 0o700 }); const st = lstatSync(dir); if ((st.mode & 0o077) !== 0) throw new Error("bad"); }
+EOF
+cat >"$repo/providers/compute/sample/bridge/server.ts" <<'EOF'
+export function ensureSocketDir(dir: string): void {
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const st = lstatSync(dir);
+  if (st.isSymbolicLink() || !st.isDirectory()) {
+    throw new Error(`insecure directory ${dir}`);
+  }
+  if (typeof process.getuid === "function" && st.uid !== process.getuid()) {
+    throw new Error(`wrong uid ${st.uid}`);
+  }
+  if ((st.mode & 0o077) !== 0) {
+    chmodSync(dir, 0o700);
+  }
+}
+export function startBridge(dir: string): void {
+  ensurePrivateSocketDir(dir);
+}
+EOF
+scan || fail "lstatSync+uid+mode-verified ensureSocketDir and helper call should pass no-unchecked-tmp-socket-mkdir: $(cat "$work/out")"
+
 # With --cache, failing rule tests under testConfigs must fail without writing passed-$key,
 # and modifying a test file must invalidate the key and re-run rule tests.
 mkdir -p "$repo/lint/ast-grep-tests"

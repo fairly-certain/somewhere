@@ -1,0 +1,58 @@
+# Creating a Unix-socket or bridge directory with raw mkdirSync() without verifying the
+# resulting path via lstatSync() (real directory, not symlink, owned by current UID, mode 0o700)
+# exposes bridges and providers to /tmp symlink-squatting and mode-bypass attacks.
+# Use the provider-sdk private socket directory helper or verify mkdirSync with lstatSync
+# inside a dedicated helper function (as in providers/compute/lima/bridge/server.ts).
+id: no-unchecked-tmp-socket-mkdir
+language: typescript
+severity: error
+message: unchecked mkdirSync() in provider or bridge risks symlink or permission bypass on socket/tmp directories
+note: Use @somewhere/provider-sdk's private socket directory helper or verify the directory immediately with lstatSync() (rejecting symlinks, foreign UIDs, and group/world permissions) in the same function, and never pass a literal /tmp/... path directly to mkdirSync().
+files:
+  - "providers/**/bridge/**/*.ts"
+  - "providers/compute/**/src/**/*.ts"
+rule:
+  any:
+    - all:
+        - any:
+            - pattern: mkdirSync($PATH)
+            - pattern: mkdirSync($PATH, $$$)
+            - pattern: $FS.mkdirSync($PATH)
+            - pattern: $FS.mkdirSync($PATH, $$$)
+        - any:
+            - has:
+                field: arguments
+                has:
+                  kind: string
+                  regex: '^["'']/tmp/'
+            - has:
+                field: arguments
+                has:
+                  kind: template_string
+                  regex: '^`/tmp/'
+    - all:
+        - any:
+            - pattern: mkdirSync($DIR)
+            - pattern: mkdirSync($DIR, $$$)
+            - pattern: $FS.mkdirSync($DIR)
+            - pattern: $FS.mkdirSync($DIR, $$$)
+        - not:
+            inside:
+              stopBy: end
+              any:
+                - kind: function_declaration
+                - kind: function_expression
+                - kind: arrow_function
+                - kind: method_definition
+              all:
+                - has:
+                    stopBy: end
+                    any:
+                      - pattern: lstatSync($DIR)
+                      - pattern: $FS2.lstatSync($DIR)
+                - has:
+                    stopBy: end
+                    pattern: $ST.uid
+                - has:
+                    stopBy: end
+                    pattern: $ST.mode

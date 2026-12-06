@@ -1,0 +1,77 @@
+id: no-unchecked-tmp-socket-mkdir
+valid:
+  - |
+    export function ensureSocketDir(dir: string): void {
+      mkdirSync(dir, { recursive: true, mode: 0o700 });
+      let st = lstatSync(dir);
+      if (st.isSymbolicLink() || !st.isDirectory()) {
+        throw new Error(`insecure directory ${dir}`);
+      }
+      if (typeof process.getuid === "function" && st.uid !== process.getuid()) {
+        throw new Error(`wrong uid ${st.uid}`);
+      }
+      if ((st.mode & 0o077) !== 0) {
+        chmodSync(dir, 0o700);
+      }
+    }
+  - |
+    export function ensurePrivateSocketDir(dir: string): void {
+      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+      const st = fs.lstatSync(dir);
+      if (st.isSymbolicLink() || !st.isDirectory() || st.uid !== process.getuid() || (st.mode & 0o077) !== 0) {
+        throw new Error(`insecure directory ${dir}`);
+      }
+    }
+  - |
+    function startBridge(dir: string): void {
+      ensurePrivateSocketDir(dir);
+    }
+invalid:
+  - |
+    mkdirSync("/tmp/sw-bridge", { recursive: true, mode: 0o700 });
+  - |
+    function init(uid: number): void {
+      mkdirSync(`/tmp/sw-bridge-${uid}`, { recursive: true, mode: 0o700 });
+      const st = lstatSync(`/tmp/sw-bridge-${uid}`);
+      if (!st.isDirectory() || st.uid !== uid || (st.mode & 0o077) !== 0) throw new Error("bad");
+    }
+  - |
+    function startBridge(dir: string): void {
+      mkdirSync(dir, { recursive: true, mode: 0o700 });
+    }
+  - |
+    function startBridge(dir: string): void {
+      fs.mkdirSync(dir, { recursive: true });
+    }
+  - |
+    function wrongVar(dir: string, otherPath: string): void {
+      mkdirSync(dir, { recursive: true, mode: 0o700 });
+      const st = lstatSync(otherPath);
+      if (st.isSymbolicLink() || st.uid !== process.getuid() || (st.mode & 0o077) !== 0) {
+        throw new Error("bad");
+      }
+    }
+  - |
+    function missingOwnerAndMode(dir: string): void {
+      mkdirSync(dir, { recursive: true, mode: 0o700 });
+      const st = lstatSync(dir);
+      if (st.isSymbolicLink() || !st.isDirectory()) {
+        throw new Error("bad");
+      }
+    }
+  - |
+    function missingMode(dir: string): void {
+      mkdirSync(dir, { recursive: true, mode: 0o700 });
+      const st = lstatSync(dir);
+      if (st.isSymbolicLink() || st.uid !== process.getuid()) {
+        throw new Error("bad");
+      }
+    }
+  - |
+    function missingUid(dir: string): void {
+      mkdirSync(dir, { recursive: true, mode: 0o700 });
+      const st = lstatSync(dir);
+      if (st.isSymbolicLink() || (st.mode & 0o077) !== 0) {
+        throw new Error("bad");
+      }
+    }
