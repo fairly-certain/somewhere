@@ -34,7 +34,7 @@ use serde_json::{Value, json};
 
 use crate::core::{
     Inner, OperationRecord, Outcome, ReconcileReason, ReconcileResult, RegistryCache, Submission,
-    decode, operation_record, rfc3339, valid_key,
+    operation_record, rfc3339, valid_key,
 };
 use crate::error::{CoreError, Result};
 use crate::http::{HttpError, Response, escape};
@@ -42,8 +42,8 @@ use crate::intent_support::InFlightGuard;
 pub use crate::intent_support::check_schema;
 use crate::session::refusal;
 use crate::store::{DaemonInfo, IntentRecord, IntentState};
-use sw_contract::{CapabilityDescriptor, SchemaDocument};
-use sw_digest::{Payload, Schema, digest};
+use sw_contract::CapabilityDescriptor;
+use sw_digest::{Payload, digest};
 
 /// The header naming the dedupe outcome of a submission.
 const OUTCOME_HEADER: &str = "Sw-Intent-Outcome";
@@ -511,45 +511,6 @@ impl Inner {
         let schema = self.schema_document(&digest)?;
         check_schema(capability, &schema, arguments)?;
         Ok(digest)
-    }
-
-    /// A schema document by digest, fetched once and checked against the digest.
-    fn schema_document(&self, digest: &str) -> Result<Value> {
-        if let Some(s) = self
-            .schemas
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(digest)
-        {
-            return Ok(s.clone());
-        }
-        // Schema documents are fixed API, cacheable by digest, in this core's contract version.
-        let response = self
-            .session
-            .raw("GET", &format!("/v1/schemas/{}", escape(digest)), None)
-            .map_err(|e| self.session.unreachable(&e))?;
-        if response.status != 200 {
-            return Err(refusal(&response));
-        }
-        let value: Value =
-            serde_json::from_slice(&response.body).map_err(|e| CoreError::Protocol {
-                detail: format!("a schema document that is not JSON: {e}"),
-            })?;
-        crate::session::check_contract(&value)?;
-        let document: SchemaDocument = decode("SchemaDocument", &response.body)?;
-        let schema = Value::Object(document.schema);
-        let sum = sw_digest::digest::<Schema>(&schema.to_string())?.to_string();
-        if sum != digest || *document.digest != digest {
-            return Err(CoreError::SchemaMismatch {
-                capability: digest.to_string(),
-                detail: format!("the schema document served for {digest} digests to {sum}"),
-            });
-        }
-        self.schemas
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(digest.to_string(), schema.clone());
-        Ok(schema)
     }
 
     /// Reconciles every `sent` Intent by key at its recorded authority. It sends nothing.

@@ -2,9 +2,13 @@
 //! input-schema checks.
 
 use serde_json::Value;
+use sw_contract::SchemaDocument;
+use sw_digest::Schema;
 
-use crate::core::Inner;
+use crate::core::{Inner, decode};
 use crate::error::{CoreError, Result};
+use crate::http::escape;
+use crate::session::refusal;
 
 /// RAII guard marking an Intent key as actively in flight while its POST is underway so
 /// concurrent `reconcile()` calls never race with a live submission.
@@ -67,6 +71,47 @@ pub fn check_schema(capability: &str, schema: &Value, arguments: &Value) -> Resu
         }
     }
     Ok(())
+}
+
+impl Inner {
+    /// A schema document by digest, fetched once and checked against the digest.
+    pub(crate) fn schema_document(&self, digest: &str) -> Result<Value> {
+        if let Some(s) = self
+            .schemas
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(digest)
+        {
+            return Ok(s.clone());
+        }
+        // Schema documents are fixed API, cacheable by digest, in this core's contract version.
+        let response = self
+            .session
+            .raw("GET", &format!("/v1/schemas/{}", escape(digest)), None)
+            .map_err(|e| self.session.unreachable(&e))?;
+        if response.status != 200 {
+            return Err(refusal(&response));
+        }
+        let value: Value =
+            serde_json::from_slice(&response.body).map_err(|e| CoreError::Protocol {
+                detail: format!("a schema document that is not JSON: {e}"),
+            })?;
+        crate::session::check_contract(&value)?;
+        let document: SchemaDocument = decode("SchemaDocument", &response.body)?;
+        let schema = Value::Object(document.schema);
+        let sum = sw_digest::digest::<Schema>(&schema.to_string())?.to_string();
+        if sum != digest || *document.digest != digest {
+            return Err(CoreError::SchemaMismatch {
+                capability: digest.to_string(),
+                detail: format!("the schema document served for {digest} digests to {sum}"),
+            });
+        }
+        self.schemas
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(digest.to_string(), schema.clone());
+        Ok(schema)
+    }
 }
 
 #[cfg(test)]
