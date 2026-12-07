@@ -38,6 +38,7 @@ concurrency:
 # both runners.
 env:
   TMPDIR: /var/tmp
+  GOPRIVATE: github.com/fairly-certain/*
 
 jobs:
   quick:

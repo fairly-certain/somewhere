@@ -10,6 +10,9 @@ on:
 permissions:
   contents: read
 
+env:
+  GOPRIVATE: github.com/fairly-certain/*
+
 jobs:
   govulncheck:
     runs-on: [self-hosted, Linux, X64, somewhere-linux]

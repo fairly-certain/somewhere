@@ -22,6 +22,9 @@ on:
 permissions:
   contents: read
 
+env:
+  GOPRIVATE: github.com/fairly-certain/*
+
 jobs:
   go-fuzz:
     if: github.event_name == 'schedule' || !inputs.mutants

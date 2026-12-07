@@ -15,6 +15,8 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"gopkg.in/yaml.v3"
 )
 
 func wiringRepoRoot(t *testing.T) string {
@@ -664,6 +666,9 @@ func TestWiringCheckScheduledInSmokeForCrossLaneFiles(t *testing.T) {
 		"clients/cli/pkg/updater/manifest.go",
 		"tools/mk/go.mk",
 		"tools/scripts/render-homebrew-formula.sh",
+		".github/workflows/somewhere-release.yml",
+		".github/workflows/somewhere-canary.yml",
+		".github/workflows/somewhere-promote.yml",
 		"providers/compute/docker/src/socket.rs",
 		"providers/compute/boxlite/package.json",
 		"providers/compute/daytona/src/provider.ts",
@@ -752,9 +757,12 @@ func TestVPNGatewayPrefixAndSocketParity(t *testing.T) {
 	}
 }
 
-// TestSwNetdPackagingParity ensures the build rules (tools/mk/go.mk, checks lane) and the
-// updater (clients/cli/pkg/updater/{links,manifest}.go, interfaces lane) stay aligned on
-// shipping and linking sw-netd across darwin-arm64, linux-arm64, and linux-amd64.
+// TestSwNetdPackagingParity ensures the build rules (tools/mk/go.mk, checks lane),
+// updater (clients/cli/pkg/updater/{links,manifest}.go, interfaces lane), Homebrew formula
+// renderer (tools/scripts/render-homebrew-formula.sh), and GitHub Actions workflows
+// (.github/workflows/somewhere-{release,canary,promote,ci,fuzz,vulncheck,scorecard}.yml)
+// stay aligned on building, verifying, shipping, and linking sw-netd across
+// darwin-arm64, linux-arm64, and linux-amd64 with GOPRIVATE configured.
 func TestSwNetdPackagingParity(t *testing.T) {
 	root := wiringRepoRoot(t)
 
@@ -795,4 +803,155 @@ func TestSwNetdPackagingParity(t *testing.T) {
 	if !goComponents["sw-netd"] {
 		t.Errorf("clients/cli/pkg/updater/manifest.go IsGoComponent missing %q", "sw-netd")
 	}
+	hostComponents := extractHostComponentNamesByPlatform(t, manifestPath)
+	for _, platform := range []string{"linux-amd64", "linux-arm64", "darwin-arm64"} {
+		if !hostComponents[platform]["sw-netd"] {
+			t.Errorf("clients/cli/pkg/updater/manifest.go HostComponents(%q) missing %q", platform, "sw-netd")
+		}
+	}
+
+	formulaPath := filepath.Join(root, "tools", "scripts", "render-homebrew-formula.sh")
+	formulaRaw, err := os.ReadFile(formulaPath) // #nosec G304 -- repo-relative test input.
+	if err != nil {
+		t.Fatalf("read %s: %v", formulaPath, err)
+	}
+	formulaInstallRe := regexp.MustCompile(`(?s)def install\b.*?%w\[[^\]]*\bsw-netd\b[^\]]*\]`)
+	if !formulaInstallRe.Match(formulaRaw) {
+		t.Errorf("tools/scripts/render-homebrew-formula.sh missing sw-netd in def install helper list")
+	}
+
+	type workflowFile struct {
+		Env  map[string]string `yaml:"env"`
+		Jobs map[string]struct {
+			Steps []struct {
+				Name string `yaml:"name"`
+				Run  string `yaml:"run"`
+			} `yaml:"steps"`
+		} `yaml:"jobs"`
+	}
+
+	expectedArchives := []string{
+		"sw-netd_darwin_arm64.tar.gz",
+		"sw-netd_linux_amd64.tar.gz",
+		"sw-netd_linux_arm64.tar.gz",
+	}
+	for _, wfName := range []string{
+		"somewhere-release.yml",
+		"somewhere-canary.yml",
+		"somewhere-promote.yml",
+	} {
+		wfPath := filepath.Join(root, ".github", "workflows", wfName)
+		raw, err := os.ReadFile(wfPath) // #nosec G304 -- repo-relative test input.
+		if err != nil {
+			t.Fatalf("read %s: %v", wfPath, err)
+		}
+		src := string(raw)
+		for _, archive := range expectedArchives {
+			if !strings.Contains(src, archive) {
+				t.Errorf(".github/workflows/%s missing %s", wfName, archive)
+			}
+		}
+		var wf workflowFile
+		if err := yaml.Unmarshal(raw, &wf); err != nil {
+			t.Fatalf("parse %s: %v", wfPath, err)
+		}
+		hasNetdSmoke := false
+		for jobName, job := range wf.Jobs {
+			for _, step := range job.Steps {
+				if strings.Contains(step.Run, "sw-netd") && strings.Contains(step.Run, "version") {
+					hasNetdSmoke = true
+				}
+				if strings.Contains(step.Run, "sw-vpnd") && step.Name != "Verify VPN daemon identity" && !strings.Contains(step.Run, "sw-netd") {
+					t.Errorf(".github/workflows/%s job %q step %q references sw-vpnd without sw-netd", wfName, jobName, step.Name)
+				}
+			}
+		}
+		if wfName != "somewhere-promote.yml" && !hasNetdSmoke {
+			t.Errorf(".github/workflows/%s missing sw-netd version verification step", wfName)
+		}
+	}
+
+	for _, wfName := range []string{
+		"somewhere-ci.yml",
+		"somewhere-release.yml",
+		"somewhere-canary.yml",
+		"somewhere-fuzz.yml",
+		"somewhere-vulncheck.yml",
+		"somewhere-scorecard.yml",
+	} {
+		wfPath := filepath.Join(root, ".github", "workflows", wfName)
+		raw, err := os.ReadFile(wfPath) // #nosec G304 -- repo-relative test input.
+		if err != nil {
+			t.Fatalf("read %s: %v", wfPath, err)
+		}
+		var wf workflowFile
+		if err := yaml.Unmarshal(raw, &wf); err != nil {
+			t.Fatalf("parse %s: %v", wfPath, err)
+		}
+		if got := wf.Env["GOPRIVATE"]; got != "github.com/fairly-certain/*" {
+			t.Errorf(".github/workflows/%s env.GOPRIVATE = %q, want %q", wfName, got, "github.com/fairly-certain/*")
+		}
+	}
+}
+
+func extractHostComponentNamesByPlatform(t *testing.T, path string) map[string]map[string]bool {
+	t.Helper()
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, path, nil, 0)
+	if err != nil {
+		t.Fatalf("parse %s: %v", path, err)
+	}
+	byPlatform := map[string]map[string]bool{}
+	for _, decl := range file.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if !ok || fn.Name.Name != "HostComponents" {
+			continue
+		}
+		ast.Inspect(fn.Body, func(n ast.Node) bool {
+			cc, ok := n.(*ast.CaseClause)
+			if !ok {
+				return true
+			}
+			var platforms []string
+			for _, expr := range cc.List {
+				if lit, ok := expr.(*ast.BasicLit); ok && lit.Kind == token.STRING {
+					if unquoted, err := strconv.Unquote(lit.Value); err == nil && unquoted != "" {
+						platforms = append(platforms, unquoted)
+					}
+				}
+			}
+			if len(platforms) == 0 {
+				return true
+			}
+			names := map[string]bool{}
+			for _, stmt := range cc.Body {
+				ast.Inspect(stmt, func(inner ast.Node) bool {
+					kv, ok := inner.(*ast.KeyValueExpr)
+					if !ok {
+						return true
+					}
+					ident, ok := kv.Key.(*ast.Ident)
+					if !ok || ident.Name != "Name" {
+						return true
+					}
+					if lit, ok := kv.Value.(*ast.BasicLit); ok && lit.Kind == token.STRING {
+						if unquoted, err := strconv.Unquote(lit.Value); err == nil && unquoted != "" {
+							names[unquoted] = true
+						}
+					}
+					return true
+				})
+			}
+			for _, p := range platforms {
+				if byPlatform[p] == nil {
+					byPlatform[p] = map[string]bool{}
+				}
+				for name := range names {
+					byPlatform[p][name] = true
+				}
+			}
+			return true
+		})
+	}
+	return byPlatform
 }

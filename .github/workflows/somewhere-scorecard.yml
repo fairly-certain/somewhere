@@ -11,6 +11,9 @@ on:
 permissions:
   contents: read
 
+env:
+  GOPRIVATE: github.com/fairly-certain/*
+
 jobs:
   # The runner's service runs with CPUQuota=400%, CPUWeight=20 and Nice=10, so the job
   # declares itself the throttled runner, and every line records it (F174).

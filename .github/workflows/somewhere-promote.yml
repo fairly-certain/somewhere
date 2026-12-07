@@ -89,7 +89,7 @@ jobs:
             --pattern "release-manifest.json"
             --pattern "release-manifest.sig"
           )
-          for member in somewhere sw swd sw-vpnd sw-machined sw-broker sw-conform sw-guestd sw-kind-docker; do
+          for member in somewhere sw swd sw-netd sw-vpnd sw-machined sw-broker sw-conform sw-guestd sw-kind-docker; do
             patterns+=(--pattern "${member}_*.tar.gz")
           done
           gh release download "${SOURCE_TAG}" \
@@ -107,6 +107,9 @@ jobs:
             swd_darwin_arm64.tar.gz
             swd_linux_amd64.tar.gz
             swd_linux_arm64.tar.gz
+            sw-netd_darwin_arm64.tar.gz
+            sw-netd_linux_amd64.tar.gz
+            sw-netd_linux_arm64.tar.gz
             sw-vpnd_darwin_arm64.tar.gz
             sw-vpnd_linux_amd64.tar.gz
             sw-vpnd_linux_arm64.tar.gz

@@ -1256,6 +1256,7 @@ func wiringChecks(b planner, in Inputs) {
 			f == "clients/cli/pkg/cli/provider.go" ||
 			f == "tools/mk/go.mk" ||
 			f == "tools/scripts/render-homebrew-formula.sh" ||
+			strings.HasPrefix(f, ".github/workflows/") ||
 			strings.HasPrefix(f, "clients/cli/pkg/updater/") ||
 			strings.HasPrefix(f, "providers/compute/") ||
 			strings.HasPrefix(f, "providers/ingress/") ||

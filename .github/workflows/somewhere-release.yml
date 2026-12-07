@@ -17,6 +17,7 @@ env:
   TAG: ${{ github.ref_name }}
   REPO: ${{ github.repository }}
   COMMIT: ${{ github.sha }}
+  GOPRIVATE: github.com/fairly-certain/*
 
 jobs:
   verify:
@@ -132,7 +133,7 @@ jobs:
             -trimpath \
             -ldflags "${ldflags}" \
             -o "${PWD}/${out_dir}/sw" ./cmd/sw
-          runtime_bins=(sw-vpnd sw-machined)
+          runtime_bins=(sw-netd sw-vpnd sw-machined)
           for bin in "${runtime_bins[@]}"; do
             CGO_ENABLED=0 GOOS=${{ matrix.goos }} GOARCH=${{ matrix.goarch }} go -C runtime build \
               -trimpath \
@@ -192,7 +193,7 @@ jobs:
           IDENTITY: ${{ vars.SOMEWHERE_CODESIGN_IDENTITY }}
         run: |
           test -n "${IDENTITY}" || { echo "::error::set the SOMEWHERE_CODESIGN_IDENTITY repository variable"; exit 1; }
-          for member in somewhere sw swd sw-vpnd sw-machined sw-broker sw-conform; do
+          for member in somewhere sw swd sw-netd sw-vpnd sw-machined sw-broker sw-conform; do
             ident="dev.fairlycertain.somewhere.${member}"
             bin="dist/darwin-arm64/${member}"
             codesign --force --sign "${IDENTITY}" --identifier "${ident}" "${bin}"
@@ -244,6 +245,18 @@ jobs:
             --arg arch "${{ matrix.goarch }}" \
             '.product == "somewhere" and .command == "somewhere" and .version == $version and .commit == $commit and .build_date == $build_date and .os == $os and .arch == $arch' \
             <<<"$payload"
+      - name: Verify network daemon identity
+        env:
+          MATRIX_GOOS: ${{ matrix.goos }}
+          MATRIX_GOARCH: ${{ matrix.goarch }}
+          MATRIX_RUN: ${{ matrix.run }}
+        run: |
+          if [ -n "${MATRIX_RUN}" ]; then
+            payload="$(container run --rm -v "${PWD}/dist/linux-arm64:/x" ubuntu:24.04 /x/sw-netd version)"
+          else
+            payload="$("./dist/${MATRIX_GOOS}-${MATRIX_GOARCH}/sw-netd" version)"
+          fi
+          grep -Fx "sw-netd sw.net.v1 (${MATRIX_GOOS}/${MATRIX_GOARCH})" <<<"$payload"
       - name: Verify VPN daemon identity
         run: |
           if [ -n "${{ matrix.run }}" ]; then
@@ -296,7 +309,7 @@ jobs:
         env:
           COPYFILE_DISABLE: "1"
         run: |
-          members=(somewhere sw swd sw-vpnd sw-machined sw-broker sw-conform)
+          members=(somewhere sw swd sw-netd sw-vpnd sw-machined sw-broker sw-conform)
           if [ "${{ matrix.goos }}" = linux ]; then
             members+=(sw-guestd sw-kind-docker)
           fi
@@ -313,7 +326,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          members=(somewhere sw swd sw-vpnd sw-machined sw-broker sw-conform)
+          members=(somewhere sw swd sw-netd sw-vpnd sw-machined sw-broker sw-conform)
           if [ "${{ matrix.goos }}" = linux ]; then
             members+=(sw-guestd sw-kind-docker)
           fi
@@ -352,7 +365,7 @@ jobs:
         run: |
           rm -rf release-assets
           patterns=()
-          for member in somewhere sw swd sw-vpnd sw-machined sw-broker sw-conform sw-guestd sw-kind-docker; do
+          for member in somewhere sw swd sw-netd sw-vpnd sw-machined sw-broker sw-conform sw-guestd sw-kind-docker; do
             patterns+=(--pattern "${member}_*.tar.gz" --pattern "${member}_*.tar.gz.sha256")
           done
           gh release download "${TAG}" \
@@ -372,6 +385,9 @@ jobs:
             swd_darwin_arm64.tar.gz
             swd_linux_amd64.tar.gz
             swd_linux_arm64.tar.gz
+            sw-netd_darwin_arm64.tar.gz
+            sw-netd_linux_amd64.tar.gz
+            sw-netd_linux_arm64.tar.gz
             sw-vpnd_darwin_arm64.tar.gz
             sw-vpnd_linux_amd64.tar.gz
             sw-vpnd_linux_arm64.tar.gz
@@ -512,6 +528,7 @@ jobs:
             somewhere_darwin_arm64 somewhere_linux_amd64 somewhere_linux_arm64 \
             sw_darwin_arm64 sw_linux_amd64 sw_linux_arm64 \
             swd_darwin_arm64 swd_linux_amd64 swd_linux_arm64 \
+            sw-netd_darwin_arm64 sw-netd_linux_amd64 sw-netd_linux_arm64 \
             sw-vpnd_darwin_arm64 sw-vpnd_linux_amd64 sw-vpnd_linux_arm64 \
             sw-machined_darwin_arm64 sw-machined_linux_amd64 sw-machined_linux_arm64 \
             sw-broker_darwin_arm64 sw-broker_linux_amd64 sw-broker_linux_arm64 \
@@ -538,6 +555,9 @@ jobs:
             swd_darwin_arm64.tar.gz \
             swd_linux_amd64.tar.gz \
             swd_linux_arm64.tar.gz \
+            sw-netd_darwin_arm64.tar.gz \
+            sw-netd_linux_amd64.tar.gz \
+            sw-netd_linux_arm64.tar.gz \
             sw-vpnd_darwin_arm64.tar.gz \
             sw-vpnd_linux_amd64.tar.gz \
             sw-vpnd_linux_arm64.tar.gz \
