@@ -70,6 +70,70 @@ fn extend_unique(dst: &mut Vec<String>, items: &[String]) {
     }
 }
 
+fn is_http_5xx(lower: &str) -> bool {
+    for prefix in ["http 5", "returned 5"] {
+        let mut rest = lower;
+        while let Some(idx) = rest.find(prefix) {
+            let digits = &rest[idx + prefix.len() - 1..];
+            if digits.len() >= 3
+                && digits.as_bytes()[0] == b'5'
+                && digits.as_bytes()[1].is_ascii_digit()
+                && digits.as_bytes()[2].is_ascii_digit()
+            {
+                return true;
+            }
+            rest = &rest[idx + prefix.len()..];
+        }
+    }
+    lower.contains("internal server error")
+}
+
+pub(crate) fn is_live_daemon_probe_error(socket: &Path, err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    if lower.contains("no such file")
+        || lower.contains("enoent")
+        || lower.contains("connection refused")
+        || lower.contains("econnrefused")
+        || lower.contains("not a socket")
+        || lower.contains("enotsock")
+        || lower.contains("404")
+    {
+        return false;
+    }
+    let is_timeout = (lower.contains("ran past its") && lower.contains("deadline"))
+        || lower.contains("timed out")
+        || lower.contains("timeout");
+    if is_timeout || is_http_5xx(&lower) || lower.contains("_internal:") {
+        return true;
+    }
+    socket.exists()
+        && (lower.contains("permission denied")
+            || lower.contains("connection reset")
+            || lower.contains("broken pipe"))
+}
+
+async fn probe_netd_for_teardown(client: &NetdClient) -> Result<Option<ActiveVpnBackend>, String> {
+    match client.hello().await {
+        Ok(_) => Ok(Some(ActiveVpnBackend::Netd(client.clone()))),
+        Err(err) if is_live_daemon_probe_error(&client.socket, &err) => Err(format!(
+            "live VPN daemon on {} failed health probe during teardown: {err}",
+            client.socket.display()
+        )),
+        Err(_) => Ok(None),
+    }
+}
+
+async fn probe_multi_for_teardown(gw: &MultiGateway) -> Result<Option<ActiveVpnBackend>, String> {
+    match gw.list().await {
+        Ok(_) => Ok(Some(ActiveVpnBackend::LegacyMulti(gw.clone()))),
+        Err(err) if is_live_daemon_probe_error(&gw.socket, &err) => Err(format!(
+            "live VPN helper on {} failed health probe during teardown: {err}",
+            gw.socket.display()
+        )),
+        Err(_) => Ok(None),
+    }
+}
+
 impl HostVpnProfileStore {
     pub(crate) async fn probe_running_backend(&self) -> Option<ActiveVpnBackend> {
         if !self.allow_host_root_socket {
@@ -114,6 +178,54 @@ impl HostVpnProfileStore {
             return Some(ActiveVpnBackend::LegacyMulti(user_multi));
         }
         None
+    }
+
+    /// Probes for a running VPN control-plane backend during `disconnect` / `delete` teardown,
+    /// failing closed (`Err`) when a live daemon times out or returns a server error instead of
+    /// collapsing the failure into `Ok(None)`.
+    pub(crate) async fn probe_running_backend_for_teardown(
+        &self,
+    ) -> Result<Option<ActiveVpnBackend>, String> {
+        if !self.allow_host_root_socket {
+            if let Some(b) = probe_netd_for_teardown(&self.netd_client).await? {
+                return Ok(Some(b));
+            }
+            return probe_multi_for_teardown(&self.multi_gateway).await;
+        }
+        let root_netd_sock = crate::vpn::root_netd_socket();
+        if root_netd_sock.exists()
+            && let Some(b) =
+                probe_netd_for_teardown(&self.netd_client.with_socket(root_netd_sock)).await?
+        {
+            return Ok(Some(b));
+        }
+        let root_multi_sock = crate::vpn::root_multi_socket();
+        if root_multi_sock.exists()
+            && let Some(b) =
+                probe_multi_for_teardown(&self.multi_gateway.with_socket(root_multi_sock)).await?
+        {
+            return Ok(Some(b));
+        }
+        if crate::vpn::is_root_netd_helper_installed()
+            || crate::vpn::is_root_multi_helper_installed()
+        {
+            return Ok(None);
+        }
+        let user_netd_sock = crate::vpn::user_netd_socket(&self.home);
+        if user_netd_sock.exists()
+            && let Some(b) =
+                probe_netd_for_teardown(&self.netd_client.with_socket(user_netd_sock)).await?
+        {
+            return Ok(Some(b));
+        }
+        let user_multi_sock = crate::vpn::legacy_multi_socket(&self.home);
+        if user_multi_sock.exists()
+            && let Some(b) =
+                probe_multi_for_teardown(&self.multi_gateway.with_socket(user_multi_sock)).await?
+        {
+            return Ok(Some(b));
+        }
+        Ok(None)
     }
 
     pub(crate) async fn fetch_live_statuses(&self) -> BTreeMap<String, LiveProfileStatus> {
@@ -244,6 +356,8 @@ impl HostVpnProfileStore {
                     } else {
                         endpoint = Some(format!("https://{ep}"));
                     }
+                } else if let Some(socks) = trim_non_empty(stored.socks_listen.as_deref()) {
+                    config.insert("socks_addr".into(), json!(socks));
                 }
             }
             _ => {}
@@ -268,6 +382,7 @@ impl HostVpnProfileStore {
         config.insert("compat_enabled".into(), json!(stored.enabled));
         config.insert("compat_priority".into(), json!(stored.priority));
         config.insert("compat_default".into(), json!(is_default));
+        config.insert("compat_from_vpns_yaml".into(), json!(true));
 
         let auth = read_auth_file(stored.auth_file.as_deref()).unwrap_or_default();
         if !auth.username.is_empty() {
@@ -526,8 +641,10 @@ mod tests {
         disconnected_ids: Vec<String>,
         disconnect_idempotency_keys: Vec<Option<String>>,
         deleted_ids: Vec<String>,
+        op_log: Vec<String>,
         fail_disconnect: bool,
         fail_delete: bool,
+        fail_hello_timeout: bool,
         next_revision: u64,
     }
 
@@ -569,6 +686,12 @@ mod tests {
                 }
 
                 if method == "GET" && path == "/v1/hello" {
+                    if self.state.lock().expect("lock").fail_hello_timeout {
+                        return Err(ProcessError::Timeout {
+                            program: req.socket.display().to_string(),
+                            timeout: req.timeout,
+                        });
+                    }
                     return Ok(ok_json(&json!({
                         "protocol": NETD_PROTOCOL,
                         "daemon_instance_id": "netd-test-1",
@@ -603,6 +726,7 @@ mod tests {
                     let upsert: NetdUpsertProfileRequest =
                         serde_json::from_slice(&body).expect("parse upsert");
                     let mut st = self.state.lock().expect("lock");
+                    st.op_log.push(format!("PUT:{id}"));
                     st.put_raw_bodies.push((id.to_owned(), raw));
                     st.put_expected_revisions
                         .push((id.to_owned(), upsert.expected_revision));
@@ -691,6 +815,7 @@ mod tests {
                             headers: Vec::new(),
                         });
                     }
+                    st.op_log.push(format!("DISCONNECT:{id}"));
                     st.disconnected_ids.push(id.to_owned());
                     st.challenges.retain(|c| c.profile_id != id);
                     let Some(prof) = st.profiles.get_mut(id) else {
@@ -1238,13 +1363,14 @@ profiles:
             1
         );
 
-        // Second connect on already-connected profile makes ZERO extra /connect calls.
+        // Second connect on already-connected profile makes ZERO extra /connect calls,
+        // even when `password_binding` pre-populates `password_override`.
         let (second, _) = store
             .connect(ProfileConnectRequest {
                 id: "direct-vpn".into(),
                 code: None,
                 attempt_id: None,
-                password_override: None,
+                password_override: Some("resolved-from-binding".into()),
             })
             .await
             .expect("second connect");
@@ -1274,13 +1400,14 @@ profiles:
             2
         );
 
-        // Second connect on needs_code profile makes ZERO extra /connect calls.
+        // Second connect on needs_code profile makes ZERO extra /connect calls, even with
+        // `password_override` populated from `password_binding`.
         let (still_needs_code, _) = store
             .connect(ProfileConnectRequest {
                 id: "mfa-vpn".into(),
                 code: None,
                 attempt_id: None,
-                password_override: None,
+                password_override: Some("resolved-from-binding".into()),
             })
             .await
             .expect("mfa idempotent reconnect");
@@ -1423,10 +1550,149 @@ profiles:
 
         // Retry succeeds once the daemon stops failing.
         netd_http.state.lock().expect("lock").fail_delete = false;
+
+        // A hung live daemon (timeout during /v1/hello health probe) must fail closed on both
+        // disconnect and delete instead of being collapsed into "no daemon running".
+        netd_http.state.lock().expect("lock").fail_hello_timeout = true;
+        let timeout_disc_err = store
+            .disconnect("corp")
+            .await
+            .expect_err("timed-out daemon probe must fail closed on disconnect");
+        assert!(timeout_disc_err.contains("teardown"), "{timeout_disc_err}");
+        let timeout_del_err = store
+            .delete("corp")
+            .await
+            .expect_err("timed-out daemon probe must fail closed on delete");
+        assert!(timeout_del_err.contains("teardown"), "{timeout_del_err}");
+        let cfg_still_intact =
+            crate::vpn_profiles_io::load_multi_config(&store.vpns_yaml).expect("load vpns.yaml");
+        assert!(
+            cfg_still_intact.profiles.iter().any(|p| p.id == "corp"),
+            "vpns.yaml must remain intact when teardown health probe times out"
+        );
+        netd_http.state.lock().expect("lock").fail_hello_timeout = false;
+
         let (deleted, after) = store.delete("corp").await.expect("retry delete");
         assert!(deleted);
         assert!(after.is_empty());
         assert!(!store.state_dir.join("profiles").join("corp").exists());
+    }
+
+    #[tokio::test]
+    async fn tunnel_spec_change_on_socks_addr_disconnects_before_upsert_and_fails_closed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let netd_http = Arc::new(FakeNetdHttp::default());
+        let mut store = HostVpnProfileStore::new(dir.path(), Arc::new(FixedClock), Vec::new());
+        store.netd_client = NetdClient::new(dir.path().join("netd.sock"), netd_http.clone());
+
+        let mut oc = blank_upsert("oc-socks");
+        oc.driver = Some(VpnDriver::OpenConnect);
+        oc.socks_listen = Some("127.0.0.1:1081".into());
+        oc.make_default = true;
+        store.upsert(oc).await.expect("upsert oc-socks");
+
+        {
+            let st = netd_http.state.lock().expect("lock");
+            let meta = &st.profiles["oc-socks"].meta;
+            assert!(meta.endpoint.is_none());
+            assert_eq!(
+                meta.config.get("socks_addr").and_then(Value::as_str),
+                Some("127.0.0.1:1081")
+            );
+            assert_eq!(
+                meta.config.get("compat_from_vpns_yaml"),
+                Some(&Value::Bool(true))
+            );
+        }
+
+        store
+            .connect(ProfileConnectRequest {
+                id: "oc-socks".into(),
+                code: None,
+                attempt_id: None,
+                password_override: None,
+            })
+            .await
+            .expect("connect oc-socks");
+
+        // If disconnect fails on a socks_addr change, PUT must NOT run so retry still detects
+        // the spec mismatch against the old metadata.
+        {
+            let mut st = netd_http.state.lock().expect("lock");
+            st.op_log.clear();
+            st.fail_disconnect = true;
+        }
+        let mut change_socks = blank_upsert("oc-socks");
+        change_socks.socks_listen = Some("127.0.0.1:1082".into());
+        let err = store
+            .upsert(change_socks.clone())
+            .await
+            .expect_err("failed disconnect must abort PUT");
+        assert!(err.contains("forced disconnect error"), "{err}");
+        {
+            let st = netd_http.state.lock().expect("lock");
+            assert!(
+                st.op_log.is_empty(),
+                "PUT must not execute when pre-upsert disconnect fails: {:?}",
+                st.op_log
+            );
+            assert_eq!(
+                st.profiles["oc-socks"]
+                    .meta
+                    .config
+                    .get("socks_addr")
+                    .and_then(Value::as_str),
+                Some("127.0.0.1:1081"),
+                "old sw-netd metadata must remain intact for retry"
+            );
+        }
+
+        // Once disconnect succeeds, DISCONNECT executes strictly BEFORE PUT.
+        netd_http.state.lock().expect("lock").fail_disconnect = false;
+        store.upsert(change_socks).await.expect("retry upsert");
+        let st = netd_http.state.lock().expect("lock");
+        assert_eq!(
+            st.op_log,
+            vec!["DISCONNECT:oc-socks", "PUT:oc-socks"],
+            "disconnect must happen before PUT on socks_addr change"
+        );
+        assert_eq!(
+            st.profiles["oc-socks"]
+                .meta
+                .config
+                .get("socks_addr")
+                .and_then(Value::as_str),
+            Some("127.0.0.1:1082")
+        );
+
+        // Verify expanded tunnel_spec_changed comparisons (mode, mtu, socks_addr, cstp_addr,
+        // local_addresses).
+        let base = st.profiles["oc-socks"].meta.clone();
+        let mut diff_mode = base.clone();
+        diff_mode.mode = Some("gp".into());
+        assert!(crate::vpn_profiles_netd_sync::tunnel_spec_changed(
+            &base, &diff_mode
+        ));
+        let mut diff_mtu = base.clone();
+        diff_mtu.mtu = Some(1280);
+        assert!(crate::vpn_profiles_netd_sync::tunnel_spec_changed(
+            &base, &diff_mtu
+        ));
+        let mut diff_cstp = base.clone();
+        diff_cstp
+            .config
+            .insert("cstp_addr".into(), json!("10.0.0.2"));
+        assert!(crate::vpn_profiles_netd_sync::tunnel_spec_changed(
+            &base, &diff_cstp
+        ));
+        let mut diff_addrs = base.clone();
+        diff_addrs
+            .config
+            .insert("local_addresses".into(), json!(["10.66.0.2/32"]));
+        assert!(crate::vpn_profiles_netd_sync::tunnel_spec_changed(
+            &base,
+            &diff_addrs
+        ));
     }
 
     #[tokio::test]

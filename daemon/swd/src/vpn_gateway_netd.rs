@@ -94,6 +94,27 @@ pub(crate) fn apply_placement_update(
     }
 }
 
+/// Candidate Split-Tunnel Gateway control sockets in privileged-first priority order:
+/// 1. `root_netd_socket()` (when `allow_host_root_socket`)
+/// 2. `root_multi_socket()` (when `allow_host_root_socket`)
+/// 3. `user_netd_socket(home)`
+/// 4. `legacy_multi_socket(home)`
+pub(crate) fn gateway_socket_candidates(home: &Path, allow_host_root_socket: bool) -> Vec<PathBuf> {
+    if allow_host_root_socket {
+        vec![
+            crate::vpn::root_netd_socket(),
+            crate::vpn::root_multi_socket(),
+            crate::vpn::user_netd_socket(home),
+            crate::vpn::legacy_multi_socket(home),
+        ]
+    } else {
+        vec![
+            crate::vpn::user_netd_socket(home),
+            crate::vpn::legacy_multi_socket(home),
+        ]
+    }
+}
+
 /// Resolves the Split-Tunnel Gateway control socket in privileged-first priority order:
 /// 1. `root_netd_socket()` (if present)
 /// 2. `root_multi_socket()` (if present)
@@ -101,35 +122,38 @@ pub(crate) fn apply_placement_update(
 /// 4. `legacy_multi_socket(home)` (if present)
 /// 5. Installed root helper socket (`sw-netd` then `sw-vpnd multi`), else `user_netd_socket(home)`.
 pub(crate) fn resolve_gateway_socket(home: &Path, allow_host_root_socket: bool) -> PathBuf {
-    if allow_host_root_socket {
-        for sock in [
-            crate::vpn::root_netd_socket(),
-            crate::vpn::root_multi_socket(),
-            crate::vpn::user_netd_socket(home),
-            crate::vpn::legacy_multi_socket(home),
-        ] {
-            if sock.exists() {
-                return sock;
-            }
+    for sock in gateway_socket_candidates(home, allow_host_root_socket) {
+        if sock.exists() {
+            return sock;
         }
-        if crate::vpn::is_root_netd_helper_installed() {
-            crate::vpn::root_netd_socket()
-        } else if crate::vpn::is_root_multi_helper_installed() {
-            crate::vpn::root_multi_socket()
-        } else {
-            crate::vpn::user_netd_socket(home)
-        }
-    } else {
-        for sock in [
-            crate::vpn::user_netd_socket(home),
-            crate::vpn::legacy_multi_socket(home),
-        ] {
-            if sock.exists() {
-                return sock;
-            }
-        }
-        crate::vpn::user_netd_socket(home)
     }
+    if allow_host_root_socket {
+        if crate::vpn::is_root_netd_helper_installed() {
+            return crate::vpn::root_netd_socket();
+        }
+        if crate::vpn::is_root_multi_helper_installed() {
+            return crate::vpn::root_multi_socket();
+        }
+    }
+    crate::vpn::user_netd_socket(home)
+}
+
+/// Probes existing candidate sockets in priority order and returns the first socket that
+/// answers `GET /v1/version` or `GET /v1/hello` so a stale dead socket file never shadows
+/// a live lower-tier daemon.
+pub(crate) async fn find_live_gateway_socket(candidates: &[PathBuf]) -> Option<PathBuf> {
+    for cand in candidates {
+        if !cand.exists() {
+            continue;
+        }
+        if crate::vpn_profiles_helper::query_helper_version_response(cand.clone())
+            .await
+            .is_ok()
+        {
+            return Some(cand.clone());
+        }
+    }
+    None
 }
 
 pub(crate) async fn query_bridge_raw(

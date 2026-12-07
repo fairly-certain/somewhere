@@ -23,8 +23,8 @@ use sw_kernel::EffectFuture;
 use crate::tailscale_client::{DEFAULT_TAILSCALE_API_BASE, TailscaleClient};
 use crate::vpn_gateway_dns::{collect_gateway_owned_domains, select_active_gateway_target};
 use crate::vpn_gateway_netd::{
-    HelperGatewayResponse, StoredGatewayState, apply_placement_update, query_bridge_raw,
-    resolve_gateway_socket,
+    HelperGatewayResponse, StoredGatewayState, apply_placement_update, find_live_gateway_socket,
+    gateway_socket_candidates, query_bridge_raw, resolve_gateway_socket,
 };
 use crate::vpn_gateway_probes::{compute_verdicts, evaluate_local_bridge, run_reachability_probes};
 use crate::vpn_profiles::HostVpnProfileStore;
@@ -41,6 +41,8 @@ pub(crate) struct HostVpnGatewayController {
     clock: Arc<dyn Clock>,
     profile_store: Arc<HostVpnProfileStore>,
     ts: TailscaleClient,
+    #[cfg(test)]
+    candidate_override: Option<Vec<PathBuf>>,
 }
 
 impl HostVpnGatewayController {
@@ -64,6 +66,8 @@ impl HostVpnGatewayController {
             clock,
             profile_store,
             ts: TailscaleClient::new(api_base),
+            #[cfg(test)]
+            candidate_override: None,
         }
     }
 
@@ -71,8 +75,28 @@ impl HostVpnGatewayController {
         resolve_gateway_socket(&self.home, self.profile_store.allow_host_root_socket)
     }
 
+    fn socket_candidates(&self) -> Vec<PathBuf> {
+        #[cfg(test)]
+        if let Some(ref cands) = self.candidate_override {
+            return cands.clone();
+        }
+        gateway_socket_candidates(&self.home, self.profile_store.allow_host_root_socket)
+    }
+
+    async fn find_live_socket(&self) -> Option<PathBuf> {
+        let candidates = self.socket_candidates();
+        find_live_gateway_socket(&candidates).await
+    }
+
+    pub(crate) async fn resolve_live_socket(&self) -> PathBuf {
+        match self.find_live_socket().await {
+            Some(sock) => sock,
+            None => self.resolve_socket(),
+        }
+    }
+
     async fn query_helper_version(&self) -> Result<HelperVersionResponse, String> {
-        query_helper_version_response(self.resolve_socket()).await
+        query_helper_version_response(self.resolve_live_socket().await).await
     }
 
     async fn query_bridge_raw(
@@ -82,7 +106,14 @@ impl HostVpnGatewayController {
         body: Option<Vec<u8>>,
         timeout_secs: i64,
     ) -> Result<HelperGatewayResponse, String> {
-        query_bridge_raw(self.resolve_socket(), method, path, body, timeout_secs).await
+        query_bridge_raw(
+            self.resolve_live_socket().await,
+            method,
+            path,
+            body,
+            timeout_secs,
+        )
+        .await
     }
 
     async fn query_bridge(
@@ -291,11 +322,13 @@ impl VpnGatewayController for HostVpnGatewayController {
                     Err(_) => Ok(GatewayBridgeStatus::default()),
                 };
             }
-            if !self.resolve_socket().exists()
-                || self.profile_store.probe_running_backend().await.is_none()
-            {
-                let _ = self.profile_store.ensure_backend_running().await?;
-            }
+            let live_socket = match self.find_live_socket().await {
+                Some(sock) => sock,
+                None => {
+                    let _ = self.profile_store.ensure_backend_running().await?;
+                    self.resolve_live_socket().await
+                }
+            };
             let mut body = json!({ "domains": opts.domains });
             if let Some(key) = opts.auth_key.filter(|s| !s.trim().is_empty()) {
                 body["auth_key"] = json!(key);
@@ -319,8 +352,15 @@ impl VpnGatewayController for HostVpnGatewayController {
             let payload = serde_json::to_vec(&body)
                 .map_err(|e| format!("encode gateway start request: {e}"))?;
             let timeout_secs = if opts.reauth { 60 } else { 15 };
-            self.query_bridge("POST", "/v1/gateway/start", Some(payload), timeout_secs)
-                .await
+            query_bridge_raw(
+                live_socket,
+                "POST",
+                "/v1/gateway/start",
+                Some(payload),
+                timeout_secs,
+            )
+            .await
+            .map(HelperGatewayResponse::into_status)
         })
     }
 
@@ -964,5 +1004,132 @@ mod tests {
         assert!(warning.is_none());
         assert_eq!(checks.len(), 1);
         assert_eq!(checks[0].state, "ok");
+    }
+
+    #[tokio::test]
+    async fn gateway_controller_skips_dead_stale_socket_and_picks_live_user_netd_socket() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        #[derive(Debug)]
+        struct NoopRunner;
+        impl ProcessRunner for NoopRunner {
+            fn run(
+                &self,
+                _req: ProcessRequest,
+            ) -> EffectFuture<'_, Result<sw_compute::ProcessOutput, sw_compute::ProcessError>>
+            {
+                Box::pin(async {
+                    Ok(sw_compute::ProcessOutput {
+                        status: 1,
+                        stdout: Vec::new(),
+                        stderr: Vec::new(),
+                        truncated: 0,
+                    })
+                })
+            }
+        }
+        #[derive(Debug)]
+        struct FixedClock;
+        impl Clock for FixedClock {
+            fn now(&self) -> jiff::Timestamp {
+                jiff::Timestamp::UNIX_EPOCH
+            }
+            fn sleep(&self, _d: SignedDuration) -> EffectFuture<'_, ()> {
+                Box::pin(async {})
+            }
+        }
+
+        // Use /tmp so Unix socket paths stay well under the 103-byte sun_path ceiling.
+        let dir = tempfile::tempdir_in("/tmp").expect("tempdir in /tmp");
+        let dead_root = dir.path().join("dead-root.sock");
+        {
+            // Bind and drop to leave a real stale Unix socket file on disk (ECONNREFUSED).
+            let _dead_listener =
+                std::os::unix::net::UnixListener::bind(&dead_root).expect("bind stale root socket");
+        }
+        assert!(dead_root.exists(), "stale socket file must exist on disk");
+
+        let user_netd = crate::vpn::user_netd_socket(dir.path());
+        std::fs::create_dir_all(user_netd.parent().expect("parent")).expect("mkdir");
+        let listener = tokio::net::UnixListener::bind(&user_netd).expect("bind live user netd");
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let resp = if req.starts_with("GET /v1/version ") {
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_owned()
+                } else if req.starts_with("GET /v1/hello ") {
+                    let body = serde_json::to_string(&json!({
+                        "protocol": sw_family_vpn::NETD_PROTOCOL,
+                        "daemon_instance_id": "netd-live-1",
+                        "seq": 1,
+                        "policy_rev": 1,
+                        "drivers": {}
+                    }))
+                    .expect("hello json");
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                } else if req.starts_with("GET /v1/gateway ") {
+                    let body = serde_json::to_string(&json!({
+                        "enabled": true,
+                        "tailnet_ip": "100.64.0.7",
+                        "synthetic_prefix": "198.18.0.0/20"
+                    }))
+                    .expect("gateway json");
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                } else {
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_owned()
+                };
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let clock: Arc<dyn Clock> = Arc::new(FixedClock);
+        let store = Arc::new(HostVpnProfileStore::new(
+            dir.path(),
+            clock.clone(),
+            Vec::new(),
+        ));
+        let mut ctrl =
+            HostVpnGatewayController::new(dir.path(), Arc::new(NoopRunner), clock, store);
+        ctrl.candidate_override = Some(vec![
+            dead_root.clone(),
+            user_netd.clone(),
+            crate::vpn::legacy_multi_socket(dir.path()),
+        ]);
+
+        // Liveness probe must skip the dead/stale higher-tier socket and pick live user_netd.
+        assert_eq!(ctrl.resolve_live_socket().await, user_netd);
+
+        let ver = ctrl
+            .query_helper_version()
+            .await
+            .expect("query_helper_version should reach live user_netd");
+        assert_eq!(ver.protocol, 2);
+
+        let bridge = ctrl
+            .query_bridge("GET", "/v1/gateway", None, 2)
+            .await
+            .expect("query_bridge should reach live user_netd");
+        assert!(bridge.running);
+        assert_eq!(bridge.tailnet_ip.as_deref(), Some("100.64.0.7"));
+
+        server.abort();
     }
 }

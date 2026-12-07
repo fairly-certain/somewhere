@@ -47,10 +47,15 @@ pub(crate) fn apply_existing_native_fields(
 
 pub(crate) fn tunnel_spec_changed(existing: &NetdProfileMeta, updated: &NetdProfileMeta) -> bool {
     existing.driver != updated.driver
+        || existing.mode != updated.mode
         || existing.endpoint != updated.endpoint
+        || existing.mtu != updated.mtu
         || existing.routes != updated.routes
         || existing.config.get("ovpn") != updated.config.get("ovpn")
         || existing.config.get("peer_public_key") != updated.config.get("peer_public_key")
+        || existing.config.get("socks_addr") != updated.config.get("socks_addr")
+        || existing.config.get("cstp_addr") != updated.config.get("cstp_addr")
+        || existing.config.get("local_addresses") != updated.config.get("local_addresses")
 }
 
 fn is_partial_wireguard_without_config(stored: &StoredConfigProfile) -> bool {
@@ -199,9 +204,27 @@ impl HostVpnProfileStore {
         }
 
         let existing = snapshot.profiles.iter().find(|p| p.meta.id == stored.id);
-        if let Some(req) =
+        if let Some(mut req) =
             self.build_upsert_preserving_existing(stored, target_default == &stored.id, existing)?
         {
+            if let Some(ex) = existing
+                && ex.state == "connected"
+                && tunnel_spec_changed(&ex.meta, &req.meta)
+            {
+                let disc_key = self.next_idempotency_key("disconnect", &stored.id);
+                let after_disc = netd
+                    .disconnect_profile(&stored.id, None, Some(&disc_key))
+                    .await
+                    .map_err(|e| {
+                        format!(
+                            "saved vpns.yaml, but live helper failed to disconnect stale session for '{}': {e}",
+                            stored.id
+                        )
+                    })?;
+                req.expected_revision =
+                    (after_disc.meta.revision > 0).then_some(after_disc.meta.revision);
+            }
+
             let upsert_key = self.next_idempotency_key("upsert", &stored.id);
             netd.upsert_profile(&req, Some(&upsert_key))
                 .await
@@ -211,21 +234,6 @@ impl HostVpnProfileStore {
                         stored.id
                     )
                 })?;
-
-            if let Some(ex) = existing
-                && ex.state == "connected"
-                && tunnel_spec_changed(&ex.meta, &req.meta)
-            {
-                let disc_key = self.next_idempotency_key("disconnect", &stored.id);
-                netd.disconnect_profile(&stored.id, None, Some(&disc_key))
-                    .await
-                    .map_err(|e| {
-                        format!(
-                            "saved vpns.yaml and updated '{}', but live helper failed to disconnect stale session: {e}",
-                            stored.id
-                        )
-                    })?;
-            }
         }
 
         if !target_default.is_empty() {
@@ -287,7 +295,7 @@ impl HostVpnProfileStore {
         let keep_existing = live_map
             .get(&req.id)
             .is_some_and(|st| st.state == "connected" || st.state == "needs_code");
-        if keep_existing && req.password_override.is_none() {
+        if keep_existing {
             return Ok(());
         }
         let live_default = live_map.values().find(|l| l.default).map(|l| l.id.as_str());
@@ -305,16 +313,14 @@ impl HostVpnProfileStore {
             is_default,
             req.password_override.as_deref(),
         )?;
-        if !keep_existing {
-            if let Some(ex) = snapshot
-                .as_ref()
-                .and_then(|s| s.profiles.iter().find(|p| p.meta.id == stored.id))
-            {
-                apply_existing_native_fields(&mut upsert_req, ex);
-            }
-            let upsert_key = self.next_idempotency_key("upsert", &req.id);
-            netd.upsert_profile(&upsert_req, Some(&upsert_key)).await?;
+        if let Some(ex) = snapshot
+            .as_ref()
+            .and_then(|s| s.profiles.iter().find(|p| p.meta.id == stored.id))
+        {
+            apply_existing_native_fields(&mut upsert_req, ex);
         }
+        let upsert_key = self.next_idempotency_key("upsert", &req.id);
+        netd.upsert_profile(&upsert_req, Some(&upsert_key)).await?;
         let connect_key = self.next_idempotency_key("connect", &req.id);
         netd.connect_profile(&req.id, &secrets, None, Some(&connect_key))
             .await?;
@@ -322,7 +328,7 @@ impl HostVpnProfileStore {
     }
 
     pub(crate) async fn disconnect_via_backend(&self, id: &str) -> Result<(), String> {
-        match self.probe_running_backend().await {
+        match self.probe_running_backend_for_teardown().await? {
             Some(ActiveVpnBackend::Netd(netd)) => {
                 let key = self.next_idempotency_key("disconnect", id);
                 if let Err(err) = netd.disconnect_profile(id, None, Some(&key)).await
@@ -348,7 +354,7 @@ impl HostVpnProfileStore {
     }
 
     pub(crate) async fn delete_via_backend(&self, id: &str) -> Result<Option<NetdClient>, String> {
-        match self.probe_running_backend().await {
+        match self.probe_running_backend_for_teardown().await? {
             Some(ActiveVpnBackend::Netd(netd)) => {
                 if let Err(err) = netd.delete_profile(id, None).await
                     && !is_profile_absent_error(&err)
