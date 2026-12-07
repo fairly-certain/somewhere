@@ -46,6 +46,7 @@ mod proxy_wire;
 pub mod reaper;
 pub mod rebuild;
 pub mod replica;
+pub mod seat;
 mod server;
 pub mod store;
 pub mod sync;
@@ -88,6 +89,7 @@ pub use reaper::{
     ReapExecutor, ReapFuture, ReapKind, ReapPlan, ReapSkipReason, ReapSweepReport, ReapTarget,
     ReapedEntry, SkippedResource, is_owner_daemon_live,
 };
+pub use seat::{PeerSeatBackend, PeerSeatCaller, PeerSeatOfferRequest, PeerSeatStopRequest};
 pub use server::PeerRoutes;
 pub use tunnel::{PeerPreviewAnswer, PeerPreviewBackend, PeerPreviewRequest, PeerTunnelHub};
 pub use tunnel_client::{
@@ -191,6 +193,7 @@ pub struct Federation {
     peers_cache: std::sync::Mutex<PeersCache>,
     sync_state: std::sync::Mutex<LocalSyncState>,
     preview_backend: std::sync::OnceLock<Arc<dyn tunnel::PeerPreviewBackend>>,
+    seat_backend: std::sync::OnceLock<Arc<dyn seat::PeerSeatBackend>>,
 }
 
 impl Federation {
@@ -219,6 +222,7 @@ impl Federation {
             peers_cache: std::sync::Mutex::default(),
             sync_state: std::sync::Mutex::default(),
             preview_backend: std::sync::OnceLock::new(),
+            seat_backend: std::sync::OnceLock::new(),
         }
     }
 
@@ -230,6 +234,15 @@ impl Federation {
 
     pub(crate) fn preview_backend(&self) -> Option<&Arc<dyn tunnel::PeerPreviewBackend>> {
         self.preview_backend.get()
+    }
+
+    /// Attaches the composition-root Plugged-In device seat backend served on `/v1/peers/seat/*`.
+    pub fn set_seat_backend(&self, backend: Arc<dyn seat::PeerSeatBackend>) {
+        let _ = self.seat_backend.set(backend);
+    }
+
+    pub(crate) fn seat_backend(&self) -> Option<&Arc<dyn seat::PeerSeatBackend>> {
+        self.seat_backend.get()
     }
 
     /// Binds an on-disk [`PeerBlobStore`] under `dir`.
@@ -695,7 +708,8 @@ pub async fn serve_gated(
     }
     let mut app = sw_transport::peer_routes::peer_router(PeerRoutes::new(federation.clone()))
         .merge(crdt::peer_sync_router(federation.clone()))
-        .merge(tunnel::peer_tunnel_router(federation))
+        .merge(tunnel::peer_tunnel_router(federation.clone()))
+        .merge(seat::peer_seat_router(federation))
         .fallback(unknown_route)
         .layer(axum::middleware::from_fn(peer_context::with_peer_context));
     if let Some(gate) = gate {

@@ -18,6 +18,7 @@ uniffi::setup_scaffolding!();
 pub mod compat;
 pub mod context;
 pub mod core;
+mod devices;
 pub mod error;
 pub mod fleet_convergence;
 mod fleet_convergence_types;
@@ -311,6 +312,37 @@ impl Core {
         instance: Option<String>,
     ) -> Result<PreviewUrl> {
         self.inner.preview_url(&machine, port, instance.as_deref())
+    }
+
+    /// Queries local + federated Plugged-In device seats (`GET /v1/devices/seats`) as JSON.
+    pub fn devices_seats_json(&self) -> Result<String> {
+        self.inner.devices_seats_json()
+    }
+
+    /// Starts 1-click federated mouse & keyboard sharing with `peer` on `edge` (`POST /v1/devices/share`).
+    pub fn devices_share(
+        &self,
+        peer: String,
+        edge: String,
+        enable_clipboard: bool,
+    ) -> Result<String> {
+        self.inner.devices_share(&peer, &edge, enable_clipboard)
+    }
+
+    /// Stops an active device sharing session locally and on the remote peer (`POST /v1/devices/stop`).
+    pub fn devices_stop(&self, peer: Option<String>, session_id: Option<String>) -> Result<String> {
+        self.inner
+            .devices_stop(peer.as_deref(), session_id.as_deref())
+    }
+
+    /// Routes focus to remote (`true`) or back to local (`false`) via `POST /v1/devices/focus`.
+    pub fn devices_focus(&self, remote: bool) -> Result<String> {
+        self.inner.devices_focus(remote)
+    }
+
+    /// Requests a native OS permission or reveals `Plugged-In Agent.app` via `POST /v1/devices/permission`.
+    pub fn devices_permission(&self, kind: String) -> Result<String> {
+        self.inner.devices_permission(&kind)
     }
 
     /// Answers a waiting Operation's interaction for one attempt.

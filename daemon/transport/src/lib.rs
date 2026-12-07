@@ -27,6 +27,7 @@
 
 pub mod acp;
 pub mod context;
+mod devices;
 pub mod errors;
 pub mod export;
 pub mod extract;
@@ -52,6 +53,7 @@ pub mod views;
 mod views_args;
 
 pub use context::{AllowedContexts, CONTEXT_HEADER, ExplicitContext};
+pub use devices::DeviceSeats;
 pub use fast::{FastAnswer, FastCall, FastReads};
 pub use guard::{Caller, Connection, Owner, Peer};
 pub use preview::{PreviewUrlAnswer, PreviewUrls};

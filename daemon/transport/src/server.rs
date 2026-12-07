@@ -40,6 +40,7 @@ pub struct Transport {
     terminals: Option<Arc<dyn TerminalHost>>,
     pub(crate) fast: Option<Arc<dyn crate::fast::FastReads>>,
     pub(crate) preview_urls: Option<Arc<dyn crate::preview::PreviewUrls>>,
+    pub(crate) device_seats: Option<Arc<dyn crate::devices::DeviceSeats>>,
     pub(crate) allowed_contexts: crate::context::AllowedContexts,
 }
 
@@ -103,6 +104,7 @@ impl Transport {
             terminals: None,
             fast: None,
             preview_urls: None,
+            device_seats: None,
             allowed_contexts: crate::context::AllowedContexts::default(),
         }
     }
@@ -158,11 +160,13 @@ pub fn app(transport: Transport, owner: Owner) -> Router {
         .with_allowed_contexts(allowed.clone());
     let fast = crate::fast::router(transport.daemon.clone(), transport.fast.clone());
     let preview = crate::preview::router(transport.daemon.clone(), transport.preview_urls.clone());
+    let devices = crate::devices::router(transport.daemon.clone(), transport.device_seats.clone());
     let ui = crate::ui::socket_router(transport.daemon.clone());
     let app = routes::router(transport)
         .merge(crate::mcp::router(Arc::new(mcp)))
         .merge(fast)
         .merge(preview)
+        .merge(devices)
         .merge(ui)
         .merge(crate::acp::router(Arc::new(acp)))
         .fallback(unknown_route);

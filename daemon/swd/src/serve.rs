@@ -23,6 +23,7 @@ use crate::{SwdError, activation, http, listen, process, stamp};
 mod bootstrap;
 mod bundles;
 mod catalogue;
+mod devices;
 mod policy;
 mod preview;
 mod startup_intents;
@@ -231,6 +232,7 @@ pub struct Composed {
     pub brokered: Option<Arc<crate::access::Brokered>>,
     terminals: Arc<crate::terminal::TerminalHub>,
     preview_urls: Arc<dyn sw_transport::PreviewUrls>,
+    device_seats: Arc<dyn sw_transport::DeviceSeats>,
     web_proxy: Arc<crate::web_proxy::WebProxy>,
     pub fast: Option<Arc<dyn sw_transport::FastReads>>,
     pressure: Arc<crate::host_pressure::HostPressureTracker>,
@@ -609,6 +611,7 @@ fn compose(
         daemon: composer.daemon(),
     }));
     let preview_urls = preview::adapter(preview_slot, federation.clone(), web_proxy.clone());
+    let device_seats = devices::adapter(federation.clone(), &paths.state);
     sw_federation::register(&mut composer, &federation).map_err(composition_error)?;
     crate::readiness::register(
         &mut composer,
@@ -662,6 +665,7 @@ fn compose(
         brokered,
         terminals,
         preview_urls,
+        device_seats,
         web_proxy,
         fast,
         pressure,
@@ -765,6 +769,7 @@ pub fn run(flags: &Flags, extras: &dyn Extras) -> Result<Exit, SwdError> {
         brokered,
         terminals,
         preview_urls,
+        device_seats,
         web_proxy,
         fast,
         pressure,
@@ -851,6 +856,7 @@ pub fn run(flags: &Flags, extras: &dyn Extras) -> Result<Exit, SwdError> {
             brokered,
             terminals,
             preview_urls,
+            device_seats,
             web_proxy,
             fast,
             pressure,
@@ -901,6 +907,7 @@ struct Serving {
     brokered: Option<Arc<crate::access::Brokered>>,
     terminals: Arc<crate::terminal::TerminalHub>,
     preview_urls: Arc<dyn sw_transport::PreviewUrls>,
+    device_seats: Arc<dyn sw_transport::DeviceSeats>,
     /// The machine web proxy, which the lifetime serves beside the driver.
     web_proxy: Arc<crate::web_proxy::WebProxy>,
     /// The workspace family's reads, served outside any Operation.
@@ -992,6 +999,7 @@ async fn lifetime(
         .with_readiness(Arc::new(serving.readiness))
         .with_terminals(serving.terminals)
         .with_preview_urls(serving.preview_urls)
+        .with_device_seats(serving.device_seats)
         .with_shared_allowed_contexts(serving.allowed_contexts);
     let app = sw_transport::app(workspace::serving(transport, serving.fast), serving.owner);
     // The peer routes on the tailnet listener, and the greetings of enrolled peers.
