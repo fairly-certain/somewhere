@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -142,5 +143,139 @@ func TestStatusAndDashboardPropagateAlertsGuestUpdatesAndPressureBands(t *testin
 	}
 	if !dashAlert || !dashGuestUpd {
 		t.Fatalf("dashboard snapshot missing alert=%v or guestUpdate=%v: %+v", dashAlert, dashGuestUpd, snap.Issues)
+	}
+}
+
+func TestStatusAndDashboardConsumeCommonDaemonIssuesView(t *testing.T) {
+	f := startTwelveVerbFakeDaemon(t)
+	f.views["machines"] = []map[string]any{
+		{
+			"key":    "firecracker/dev-1",
+			"source": "firecracker",
+			"current": map[string]any{
+				"host":              "workstation",
+				"machine":           "dev-1",
+				"provider_instance": "firecracker",
+				"observed":          "running",
+				"fleet": map[string]any{
+					"name":           "dev-1",
+					"provider":       "firecracker",
+					"state":          "running",
+					"version_status": "current",
+				},
+			},
+		},
+	}
+	f.views["issues"] = []map[string]any{
+		{
+			"id":       "readiness:daemon:clock sync",
+			"category": "diagnostic",
+			"severity": "warn",
+			"title":    "host: clock sync",
+			"detail":   "System clock offset is 2.400s (chrony).",
+			"hint":     "sudo timedatectl set-ntp true",
+		},
+	}
+
+	jsonOut, _, err := f.run(nil, "status", "-o", "json")
+	if err != nil {
+		t.Fatalf("status -o json failed: %v", err)
+	}
+	var report statusReport
+	if err := json.Unmarshal([]byte(jsonOut), &report); err != nil {
+		t.Fatalf("invalid JSON: %v\n%s", err, jsonOut)
+	}
+	foundClock := false
+	for _, issue := range report.Issues {
+		if issue.ID == "readiness:daemon:clock sync" && issue.Category == dashboard.IssueCategoryDiagnostic {
+			foundClock = true
+		}
+	}
+	if !foundClock {
+		t.Fatalf("expected sw status to consume common issues View row, got %+v", report.Issues)
+	}
+
+	dash := dashboardFleet{
+		daemon:    daemonPaths{socket: f.socket, intents: f.intentsDir},
+		report:    io.Discard,
+		localName: "workstation",
+		version:   "v0.25.0",
+		now:       time.Now,
+	}
+	snap, err := dash.Snapshot(context.Background())
+	if err != nil {
+		t.Fatalf("dashboardFleet.Snapshot: %v", err)
+	}
+	if len(snap.Issues) != 1 || snap.Issues[0].ID != "readiness:daemon:clock sync" {
+		t.Fatalf("expected dashboardFleet to consume common issues View, got %+v", snap.Issues)
+	}
+}
+
+func TestDoctorPrefersDaemonReadinessHostDiagnosticsOverLocalFallback(t *testing.T) {
+	f := startTwelveVerbFakeDaemon(t)
+	f.views["machines"] = []map[string]any{}
+	f.views["readiness"] = []map[string]any{
+		{
+			"key":     "daemon#tailscale",
+			"subject": "daemon",
+			"step":    "tailscale",
+			"holds":   true,
+			"detail":  "Tailscale running (v1.82.0); key healthy and default route normal.",
+		},
+		{
+			"key":     "daemon#clock sync",
+			"subject": "daemon",
+			"step":    "clock sync",
+			"holds":   false,
+			"detail":  "System clock offset is 2.400s (chrony).",
+			"fix":     map[string]any{"kind": "settings", "args": []string{"sudo timedatectl set-ntp true"}},
+		},
+		{
+			"key":     "daemon#power policy",
+			"subject": "daemon",
+			"step":    "power policy",
+			"holds":   true,
+			"detail":  "System sleep targets are masked and logind idle suspend is off.",
+		},
+	}
+
+	access := newDaemonAccess(f.socket, f.intentsDir, io.Discard)
+	// Confirm fallback dedupes against daemon readiness even if invoked directly.
+	access.hostDiagCollect = func(context.Context) hostDiagFacts {
+		return hostDiagFacts{
+			OS:                    "linux",
+			TailscalePresent:      true,
+			TailscaleStatusRead:   true,
+			TailscaleBackendState: "Running",
+			ClockProbed:           true,
+			TimeSynced:            "yes",
+			PowerProbed:           true,
+		}
+	}
+
+	result, err := collectDaemonDoctor(context.Background(), access, "workstation", "v0.25.0", "operator")
+	if err != nil {
+		t.Fatalf("collectDaemonDoctor: %v", err)
+	}
+	var sawDaemonClock, sawFallbackClock, sawFallbackTS, sawFallbackPower bool
+	for _, c := range result.HostChecks {
+		if c.Subject == "daemon" && c.Name == "clock sync" && c.Level == "fail" {
+			sawDaemonClock = true
+		}
+		if c.Subject == "host" && c.Name == "clock" {
+			sawFallbackClock = true
+		}
+		if c.Subject == "host" && c.Name == "tailscale-state" {
+			sawFallbackTS = true
+		}
+		if c.Subject == "host" && c.Name == "power-policy" {
+			sawFallbackPower = true
+		}
+	}
+	if !sawDaemonClock {
+		t.Fatalf("expected daemon clock sync check in result: %+v", result.HostChecks)
+	}
+	if sawFallbackClock || sawFallbackTS || sawFallbackPower {
+		t.Fatalf("expected fallback host checks to be skipped when swd readiness provides them: %+v", result.HostChecks)
 	}
 }

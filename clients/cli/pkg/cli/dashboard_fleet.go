@@ -21,14 +21,15 @@ type dashboardFleet struct {
 	now       func() time.Time
 }
 
-// Snapshot reads the fleet and active alerts concurrently from the daemon.
+// Snapshot reads the fleet and common issues View concurrently from the daemon.
 func (f dashboardFleet) Snapshot(ctx context.Context) (dashboard.FleetSnapshot, error) {
 	access := newDaemonAccess(f.daemon.socket, f.daemon.intents, f.report)
 	var (
-		view   machinesView
-		err    error
-		alerts []fleetAlert
-		wg     sync.WaitGroup
+		view         machinesView
+		err          error
+		daemonIssues []dashboard.FleetIssue
+		issuesOK     bool
+		wg           sync.WaitGroup
 	)
 	wg.Add(2)
 	go func() {
@@ -37,7 +38,7 @@ func (f dashboardFleet) Snapshot(ctx context.Context) (dashboard.FleetSnapshot, 
 	}()
 	go func() {
 		defer wg.Done()
-		alerts = access.fleetAlerts(ctx)
+		daemonIssues, issuesOK = access.fleetIssues(ctx)
 	}()
 	wg.Wait()
 	if err != nil {
@@ -53,6 +54,35 @@ func (f dashboardFleet) Snapshot(ctx context.Context) (dashboard.FleetSnapshot, 
 		}
 		snapshot.Hosts = local
 	}
-	snapshot.Issues = dashboard.DeriveFleetIssues(snapshot, toFleetAlertInputs(alerts))
+	if issuesOK {
+		if f.localOnly {
+			snapshot.Issues = filterIssuesForLocalHosts(daemonIssues, snapshot.Hosts)
+		} else {
+			snapshot.Issues = daemonIssues
+		}
+	} else {
+		// Graceful fallback for older daemons that do not yet serve /v1/views/issues.
+		alerts := access.fleetAlerts(ctx)
+		snapshot.Issues = dashboard.DeriveFleetIssues(snapshot, toFleetAlertInputs(alerts))
+	}
 	return snapshot, nil
+}
+
+func filterIssuesForLocalHosts(issues []dashboard.FleetIssue, localHosts []dashboard.FleetHost) []dashboard.FleetIssue {
+	if len(issues) == 0 {
+		return nil
+	}
+	allowed := make(map[string]bool, len(localHosts))
+	for _, h := range localHosts {
+		if h.Name != "" {
+			allowed[h.Name] = true
+		}
+	}
+	out := make([]dashboard.FleetIssue, 0, len(issues))
+	for _, issue := range issues {
+		if issue.Host == "" || allowed[issue.Host] {
+			out = append(out, issue)
+		}
+	}
+	return out
 }

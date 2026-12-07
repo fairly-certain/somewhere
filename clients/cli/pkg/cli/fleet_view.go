@@ -862,6 +862,31 @@ func (d daemonAccess) fleetAlerts(ctx context.Context) []fleetAlert {
 	return extractFleetAlerts(read.Rows)
 }
 
+// fleetIssues reads the deduplicated attention list from swd's common issues View.
+// When talking to an older daemon that does not serve GET /v1/views/issues, it returns
+// (nil, false) so callers can gracefully fall back to local DeriveFleetIssues.
+func (d daemonAccess) fleetIssues(ctx context.Context) ([]dashboard.FleetIssue, bool) {
+	read, err := d.client.view(ctx, viewIssues)
+	if err != nil {
+		return nil, false
+	}
+	if len(read.Rows) == 0 {
+		return nil, true
+	}
+	issues := make([]dashboard.FleetIssue, 0, len(read.Rows))
+	for _, raw := range read.Rows {
+		var row dashboard.FleetIssue
+		if err := json.Unmarshal(raw, &row); err != nil {
+			continue
+		}
+		if row.ID == "" && row.Title == "" {
+			continue
+		}
+		issues = append(issues, row)
+	}
+	return issues, true
+}
+
 func extractFleetAlerts(rows []json.RawMessage) []fleetAlert {
 	var out []fleetAlert
 	seen := map[string]bool{}

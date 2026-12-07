@@ -124,10 +124,12 @@ func collectStatusReport(ctx context.Context, access daemonAccess, refresh bool)
 		peers        []contract.Peer
 		peersErr     error
 		alerts       []fleetAlert
+		daemonIssues []dashboard.FleetIssue
+		issuesOK     bool
 		wg           sync.WaitGroup
 	)
 
-	wg.Add(6)
+	wg.Add(7)
 	go func() {
 		defer wg.Done()
 		machines, machinesErr = access.machinesWithOptions(ctx, opts)
@@ -151,6 +153,10 @@ func collectStatusReport(ctx context.Context, access daemonAccess, refresh bool)
 	go func() {
 		defer wg.Done()
 		alerts = access.fleetAlerts(ctx)
+	}()
+	go func() {
+		defer wg.Done()
+		daemonIssues, issuesOK = access.fleetIssues(ctx)
 	}()
 	wg.Wait()
 
@@ -229,15 +235,20 @@ func collectStatusReport(ctx context.Context, access daemonAccess, refresh bool)
 		}
 		sort.Strings(report.Peers)
 	}
-	report.Issues = deriveStatusIssues(machines, statusRows, access.localHost, report, alerts)
+	report.Issues = deriveStatusIssues(machines, statusRows, access.localHost, report, alerts, daemonIssues, issuesOK)
 	return report, nil
 }
 
-func deriveStatusIssues(machines machinesView, dedupedRows []viewMachine, localHost string, report statusReport, alerts []fleetAlert) []dashboard.FleetIssue {
-	dedupedView := machines
-	dedupedView.rows = dedupedRows
-	snap := dedupedView.snapshot(cmpOr(localHost, "local"), "", time.Now())
-	base := dashboard.DeriveFleetIssues(snap, toFleetAlertInputs(alerts))
+func deriveStatusIssues(machines machinesView, dedupedRows []viewMachine, localHost string, report statusReport, alerts []fleetAlert, daemonIssues []dashboard.FleetIssue, issuesOK bool) []dashboard.FleetIssue {
+	var base []dashboard.FleetIssue
+	if issuesOK {
+		base = daemonIssues
+	} else {
+		dedupedView := machines
+		dedupedView.rows = dedupedRows
+		snap := dedupedView.snapshot(cmpOr(localHost, "local"), "", time.Now())
+		base = dashboard.DeriveFleetIssues(snap, toFleetAlertInputs(alerts))
+	}
 	var extra []dashboard.FleetIssue
 	if report.HostPressure != nil && !isNominalHostPressure(report.HostPressure) {
 		sev := dashboard.SeverityWarn

@@ -51,6 +51,7 @@ const (
 	viewFacts          = "facts"
 	viewDiagnosis      = "diagnosis"
 	viewReadiness      = "readiness"
+	viewIssues         = "issues"
 	viewPipelines      = "pipelines"
 	viewAccounts       = "accounts"
 	viewAWS            = "aws"

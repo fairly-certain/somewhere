@@ -97,11 +97,6 @@ func collectDaemonDoctor(ctx context.Context, access daemonAccess, localHost, ho
 		}
 	}
 
-	hostDiag := access.hostDiagCollect
-	if hostDiag == nil {
-		hostDiag = defaultHostDiagCollector
-	}
-
 	var (
 		checks       []cliHostCheck
 		readinessErr error
@@ -109,10 +104,9 @@ func collectDaemonDoctor(ctx context.Context, access daemonAccess, localHost, ho
 		machinesErr  error
 		awsStatuses  []awsStatus
 		awsErr       error
-		hostFacts    hostDiagFacts
 		wg           sync.WaitGroup
 	)
-	wg.Add(4)
+	wg.Add(3)
 	go func() {
 		defer wg.Done()
 		checks, readinessErr = doctorReadinessChecks(ctx, access)
@@ -124,10 +118,6 @@ func collectDaemonDoctor(ctx context.Context, access daemonAccess, localHost, ho
 	go func() {
 		defer wg.Done()
 		awsStatuses, awsErr = doctorAWSStatuses(ctx, access)
-	}()
-	go func() {
-		defer wg.Done()
-		hostFacts = hostDiag(ctx)
 	}()
 	wg.Wait()
 
@@ -151,8 +141,22 @@ func collectDaemonDoctor(ctx context.Context, access daemonAccess, localHost, ho
 		}
 	}
 
+	// Consume swd's authoritative daemon readiness host diagnostics when present;
+	// fall back to local CLI probes only for older daemons (or explicit test injection).
+	needLocalHostDiag := access.hostDiagCollect != nil || readinessErr != nil || !hasDaemonHostDiagSteps(checks)
+	var hostFacts hostDiagFacts
+	if needLocalHostDiag {
+		hostDiag := access.hostDiagCollect
+		if hostDiag == nil {
+			hostDiag = defaultHostDiagCollector
+		}
+		hostFacts = hostDiag(ctx)
+	}
+
 	if machinesErr != nil {
-		result.HostChecks = append(result.HostChecks, evaluateHostDiagFacts(hostFacts, false, time.Now())...)
+		if needLocalHostDiag {
+			result.HostChecks = appendMissingHostDiagChecks(result.HostChecks, evaluateHostDiagFacts(hostFacts, false, time.Now()))
+		}
 		result.InventoryError = machinesErr.Error()
 		if awsErr == nil {
 			result.AWS = awsStatuses
@@ -232,7 +236,9 @@ func collectDaemonDoctor(ctx context.Context, access daemonAccess, localHost, ho
 		result.Backend = strings.Join(localProviders, "+")
 	}
 	gatewayHost := result.Gateway != ""
-	result.HostChecks = append(result.HostChecks, evaluateHostDiagFacts(hostFacts, gatewayHost, time.Now())...)
+	if needLocalHostDiag {
+		result.HostChecks = appendMissingHostDiagChecks(result.HostChecks, evaluateHostDiagFacts(hostFacts, gatewayHost, time.Now()))
+	}
 	if warning := stuckMachineWarning(result.Backend, stuckNames); warning != "" {
 		result.Warnings = append(result.Warnings, warning)
 	}
@@ -245,6 +251,53 @@ func collectDaemonDoctor(ctx context.Context, access daemonAccess, localHost, ho
 		}
 	}
 	return result, invErr
+}
+
+// hasDaemonHostDiagSteps reports whether swd's readiness View already emitted the
+// host diagnostic steps (`clock sync` and `power policy`; `tailscale` is conditional on CLI presence).
+func hasDaemonHostDiagSteps(checks []cliHostCheck) bool {
+	var hasClock, hasPower bool
+	for _, c := range checks {
+		if c.Subject != "daemon" {
+			continue
+		}
+		switch c.Name {
+		case "clock sync":
+			hasClock = true
+		case "power policy":
+			hasPower = true
+		}
+	}
+	return hasClock && hasPower
+}
+
+func appendMissingHostDiagChecks(existing, fallback []cliHostCheck) []cliHostCheck {
+	var hasTS, hasClock, hasPower bool
+	for _, c := range existing {
+		if c.Subject != "daemon" {
+			continue
+		}
+		switch c.Name {
+		case "tailscale":
+			hasTS = true
+		case "clock sync":
+			hasClock = true
+		case "power policy":
+			hasPower = true
+		}
+	}
+	for _, c := range fallback {
+		switch {
+		case strings.HasPrefix(c.Name, "tailscale") && hasTS:
+			continue
+		case c.Name == "clock" && hasClock:
+			continue
+		case c.Name == "power-policy" && hasPower:
+			continue
+		}
+		existing = append(existing, c)
+	}
+	return existing
 }
 
 func doctorReadinessChecks(ctx context.Context, access daemonAccess) ([]cliHostCheck, error) {

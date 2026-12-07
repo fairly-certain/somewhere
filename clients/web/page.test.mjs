@@ -151,6 +151,12 @@ function createHarness(fetchImpl) {
   root.appendChild(make("div", "daemon-meta", "meta"));
   root.appendChild(make("datalist", "peer-versions"));
 
+  const issuesSec = make("section", "issues-section");
+  issuesSec.hidden = true;
+  issuesSec.appendChild(make("span", "issue-count", "badge warn"));
+  issuesSec.appendChild(make("div", "issues-list"));
+  root.appendChild(issuesSec);
+
   const convergeSec = make("section", "converge-section");
   const convergeControls = make("div", "converge-controls", "controls");
   convergeControls.appendChild(make("input", "converge-version"));
@@ -425,4 +431,58 @@ test("page.html populates datalist, enforces optimistic UI + rollback, 2-click a
   freshDeny.click();
   assert.equal(freshDeny.classList.contains("armed"), true);
   assert.match(freshDeny.textContent, /Confirm deny \(5s\)/);
+});
+
+test("page.html renders common swd issues from /ui/api/snapshot and hides when empty", async () => {
+  let snapshotIssues = [
+    {
+      id: "readiness:daemon:clock sync",
+      category: "diagnostic",
+      severity: "warn",
+      title: "host: clock sync",
+      detail: "System clock offset is 2.400s (chrony).",
+      hint: "sudo timedatectl set-ntp true"
+    },
+    {
+      id: "alert:SW_UNTRACKED_CLOUD_RESOURCES:boat/orphan",
+      category: "alert",
+      severity: "critical",
+      title: "SW_UNTRACKED_CLOUD_RESOURCES (boat/orphan)",
+      detail: "Untracked cloud resource running",
+      stale: true
+    }
+  ];
+  const { byId } = createHarness(async (url) => {
+    if (url === "/ui/api/snapshot") {
+      return {
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({
+          daemon: { id: "dmn_issues", epoch: 1, build: "v0.44.0" },
+          peers: [],
+          decisions: [],
+          updates: [],
+          issues: snapshotIssues
+        })
+      };
+    }
+    if (url === "/ui/api/events") return new Promise(() => {});
+    throw new Error("unexpected url: " + url);
+  });
+
+  await flushMicrotasks();
+  await flushMicrotasks();
+  assert.equal(byId.get("issues-section").hidden, false);
+  assert.equal(byId.get("issue-count").textContent, "2");
+  assert.equal(byId.get("issue-count").className, "badge halt");
+  assert.match(byId.get("issues-list").textContent, /host: clock sync/);
+  assert.match(byId.get("issues-list").textContent, /sudo timedatectl set-ntp true/);
+  assert.match(byId.get("issues-list").textContent, /SW_UNTRACKED_CLOUD_RESOURCES/);
+
+  snapshotIssues = [];
+  byId.get("btn-refresh").click();
+  await flushMicrotasks();
+  await flushMicrotasks();
+  assert.equal(byId.get("issues-section").hidden, true);
+  assert.equal(byId.get("issue-count").textContent, "0");
 });

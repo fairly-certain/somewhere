@@ -189,7 +189,11 @@ A machine marked unaccounted is live work the daemon never started, such as one 
 			}
 			alerts := access.fleetAlerts(cmd.Context())
 			renderFleetAlerts(cmd.OutOrStdout(), alerts)
-			snapshot.Issues = dashboard.DeriveFleetIssues(snapshot, toFleetAlertInputs(alerts))
+			if daemonIssues, ok := access.fleetIssues(cmd.Context()); ok {
+				snapshot.Issues = daemonIssues
+			} else {
+				snapshot.Issues = dashboard.DeriveFleetIssues(snapshot, toFleetAlertInputs(alerts))
+			}
 			return renderFleet(cmd, options, snapshot, owners)
 		},
 	}
