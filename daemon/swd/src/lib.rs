@@ -43,6 +43,7 @@ pub mod hints;
 pub mod host_pressure;
 pub mod host_services;
 pub mod host_setup;
+mod host_tailscale;
 pub mod host_units;
 pub mod http;
 pub mod limits;

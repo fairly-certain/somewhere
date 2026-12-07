@@ -41,6 +41,7 @@ pub struct Transport {
     pub(crate) fast: Option<Arc<dyn crate::fast::FastReads>>,
     pub(crate) preview_urls: Option<Arc<dyn crate::preview::PreviewUrls>>,
     pub(crate) device_seats: Option<Arc<dyn crate::devices::DeviceSeats>>,
+    pub(crate) host_tailscale: Option<Arc<dyn crate::host_tailscale::HostTailscale>>,
     pub(crate) allowed_contexts: crate::context::AllowedContexts,
 }
 
@@ -105,6 +106,7 @@ impl Transport {
             fast: None,
             preview_urls: None,
             device_seats: None,
+            host_tailscale: None,
             allowed_contexts: crate::context::AllowedContexts::default(),
         }
     }
@@ -161,12 +163,15 @@ pub fn app(transport: Transport, owner: Owner) -> Router {
     let fast = crate::fast::router(transport.daemon.clone(), transport.fast.clone());
     let preview = crate::preview::router(transport.daemon.clone(), transport.preview_urls.clone());
     let devices = crate::devices::router(transport.daemon.clone(), transport.device_seats.clone());
+    let host_tailscale =
+        crate::host_tailscale::router(transport.daemon.clone(), transport.host_tailscale.clone());
     let ui = crate::ui::socket_router(transport.daemon.clone());
     let app = routes::router(transport)
         .merge(crate::mcp::router(Arc::new(mcp)))
         .merge(fast)
         .merge(preview)
         .merge(devices)
+        .merge(host_tailscale)
         .merge(ui)
         .merge(crate::acp::router(Arc::new(acp)))
         .fallback(unknown_route);

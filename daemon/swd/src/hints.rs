@@ -182,6 +182,10 @@ pub const HINTS: &[Hint] = &[
         "Set experimental_convergence under updates in config.toml, check it with sw config validate, and read sw://views/updates.",
     ),
     hint(
+        "SW_HOST_TAILSCALE_DELEGATION_FORBIDDEN",
+        "Read the daemon View; host Tailscale re-authentication requires a direct owner request without X-Sw-Delegation.",
+    ),
+    hint(
         "SW_HOST_UPGRADE_FAILED",
         "Read sw://views/updates for the host upgrade failure and retry host.upgrade.v1 or run updates.gc.v1 if space is low.",
     ),
@@ -252,6 +256,18 @@ pub const HINTS: &[Hint] = &[
     hint(
         "SW_DEVICE_SEAT_UNAVAILABLE",
         "Check sw daemon status and start the local plugged-in-agent service, then retry the same call with the same key.",
+    ),
+    hint(
+        "SW_TAILSCALE_OPERATOR_REQUIRED",
+        "Run sudo tailscale set --operator=$USER once on Linux (or sudo tailscale up --force-reauth), then check sw daemon status and retry.",
+    ),
+    hint(
+        "SW_TAILSCALE_REAUTH_FAILED",
+        "Check sw daemon status and tailscale status, or run sudo tailscale up --force-reauth in a terminal.",
+    ),
+    hint(
+        "SW_TAILSCALE_UNAVAILABLE",
+        "Start Tailscale on this host and check sw daemon status before retrying.",
     ),
     hint(
         "SW_PEER_AMBIGUOUS",

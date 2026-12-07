@@ -35,6 +35,7 @@ mod fast;
 #[cfg(any(test, feature = "fuzz"))]
 pub mod fuzz;
 pub mod guard;
+mod host_tailscale;
 pub mod issues;
 pub mod mapping;
 pub mod mcp;
@@ -56,6 +57,7 @@ pub use context::{AllowedContexts, CONTEXT_HEADER, ExplicitContext};
 pub use devices::{DeviceSeats, ScreenStartParams};
 pub use fast::{FastAnswer, FastCall, FastReads};
 pub use guard::{Caller, Connection, Owner, Peer};
+pub use host_tailscale::HostTailscale;
 pub use preview::{PreviewUrlAnswer, PreviewUrls};
 pub use routes::{Api, ROUTES};
 pub use server::{Fleet, Readiness, Transport, VIEWS, app, heartbeat_at, serve};

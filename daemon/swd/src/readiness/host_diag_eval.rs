@@ -100,26 +100,34 @@ fn evaluate_tailscale(facts: &HostDiagFacts, now: Timestamp) -> Option<Reading> 
     }
     if let Some(expiry) = facts.tailscale_key_expiry {
         let remaining_secs = expiry.as_second() - now.as_second();
+        let reauth_cmd = if facts.os == "macos" {
+            "tailscale up --force-reauth"
+        } else {
+            "sudo tailscale up --force-reauth"
+        };
         if remaining_secs <= 0 {
             return Some(Reading {
                 step: "tailscale",
                 holds: false,
                 detail: format!("Tailscale node key expired at {expiry}."),
-                fix: Some(settings_fix("Re-authenticate Tailscale", "tailscale up")),
+                fix: Some(settings_fix("Re-authenticate Tailscale", reauth_cmd)),
             });
         }
         if remaining_secs <= TAILSCALE_EXPIRY_WARN_SECS {
-            let days = (remaining_secs + 86_399) / 86_400;
+            let window = if remaining_secs < 86_400 {
+                let hours = ((remaining_secs + 3_599) / 3_600).max(1);
+                format!("{hours} hour(s)")
+            } else {
+                let days = (remaining_secs + 86_399) / 86_400;
+                format!("{days} day(s)")
+            };
             return Some(Reading {
                 step: "tailscale",
                 holds: false,
                 detail: format!(
-                    "Tailscale node key expires in {days} day(s) ({expiry}); disable key expiry for unattended hosts."
+                    "Tailscale node key expires in {window} ({expiry}); re-authenticate or disable key expiry for unattended hosts."
                 ),
-                fix: Some(settings_fix(
-                    "Check Tailscale key expiry",
-                    "tailscale status",
-                )),
+                fix: Some(settings_fix("Re-authenticate Tailscale", reauth_cmd)),
             });
         }
     }
@@ -148,6 +156,16 @@ fn evaluate_tailscale(facts: &HostDiagFacts, now: Timestamp) -> Option<Reading> 
     } else {
         format!(" (v{})", facts.tailscale_version)
     };
+    let key_note = match (facts.tailscale_has_self, facts.tailscale_key_expiry) {
+        (true, None) => "key expiry disabled".to_owned(),
+        (_, Some(expiry)) => {
+            let days = ((expiry.as_second() - now.as_second()) + 86_399) / 86_400;
+            let date = expiry.to_string();
+            let short_date = date.split('T').next().unwrap_or(date.as_str());
+            format!("key valid for {days} day(s) (expires {short_date})")
+        }
+        (false, None) => "key healthy".to_owned(),
+    };
     let exit_note = if facts.tailscale_exit_node {
         "; exit node active"
     } else {
@@ -156,7 +174,7 @@ fn evaluate_tailscale(facts: &HostDiagFacts, now: Timestamp) -> Option<Reading> 
     Some(Reading::plain(
         "tailscale",
         true,
-        format!("Tailscale running{ver}; key healthy and default route normal{exit_note}."),
+        format!("Tailscale running{ver}; {key_note} and default route normal{exit_note}."),
     ))
 }
 
@@ -359,6 +377,56 @@ mod tests {
         let r = evaluate_tailscale(&expiring, now).expect("reading");
         assert!(!r.holds);
         assert!(r.detail.contains("10 day(s)"));
+        assert_eq!(
+            r.fix
+                .as_ref()
+                .and_then(|f| f.pointer("/args/0"))
+                .and_then(Value::as_str),
+            Some("sudo tailscale up --force-reauth")
+        );
+
+        let expiring_hours = HostDiagFacts {
+            os: "macos".into(),
+            tailscale_key_expiry: Some(ts("2026-12-08T02:00:00Z")),
+            ..expiring.clone()
+        };
+        let r = evaluate_tailscale(&expiring_hours, now).expect("reading");
+        assert!(!r.holds);
+        assert!(r.detail.contains("14 hour(s)"));
+        assert_eq!(
+            r.fix
+                .as_ref()
+                .and_then(|f| f.pointer("/args/0"))
+                .and_then(Value::as_str),
+            Some("tailscale up --force-reauth")
+        );
+
+        let key_disabled = HostDiagFacts {
+            os: "linux".into(),
+            tailscale_present: true,
+            tailscale_status_read: true,
+            tailscale_has_self: true,
+            tailscale_backend_state: "Running".into(),
+            tailscale_version: "1.82.0".into(),
+            tailscale_key_expiry: None,
+            ..HostDiagFacts::default()
+        };
+        let r = evaluate_tailscale(&key_disabled, now).expect("reading");
+        assert!(r.holds);
+        assert!(r.detail.contains("key expiry disabled"), "{}", r.detail);
+
+        let key_far = HostDiagFacts {
+            tailscale_key_expiry: Some(ts("2027-04-01T12:00:00Z")),
+            ..key_disabled
+        };
+        let r = evaluate_tailscale(&key_far, now).expect("reading");
+        assert!(r.holds);
+        assert!(
+            r.detail
+                .contains("key valid for 115 day(s) (expires 2027-04-01)"),
+            "{}",
+            r.detail
+        );
 
         let hijack = HostDiagFacts {
             os: "linux".into(),

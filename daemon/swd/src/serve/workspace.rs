@@ -115,11 +115,13 @@ pub(super) fn register(
     }) as Arc<dyn sw_transport::FastReads>))
 }
 
-/// `transport` serving `fast`'s reads, when the composition has them.
+/// `transport` serving `fast`'s reads (when the composition has them) and the host's
+/// Tailscale LocalAPI routes.
 pub(super) fn serving(
     transport: Transport,
     fast: Option<Arc<dyn sw_transport::FastReads>>,
 ) -> Transport {
+    let transport = transport.with_host_tailscale(crate::host_tailscale::adapter());
     match fast {
         Some(fast) => transport.with_fast_reads(fast),
         None => transport,

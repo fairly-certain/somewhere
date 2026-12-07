@@ -227,6 +227,9 @@ pub struct Node {
     /// Whether the session has moved traffic recently.
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub active: bool,
+    /// RFC3339 node key expiration timestamp; absent or null when key expiry is disabled.
+    #[serde(rename = "KeyExpiry", default)]
+    pub key_expiry: Option<String>,
 }
 
 impl Node {
@@ -267,6 +270,13 @@ pub struct Status {
     #[serde(default)]
     pub version: String,
     pub backend_state: BackendState,
+    /// Interactive authentication URL populated while `tailscaled` awaits browser login.
+    #[serde(
+        rename = "AuthURL",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub auth_url: String,
     #[serde(rename = "TailscaleIPs", default)]
     pub tailscale_ips: Option<Vec<IpAddr>>,
     #[serde(rename = "Self", default)]
@@ -475,20 +485,36 @@ impl LocalApi {
             .await
     }
 
+    /// Triggers interactive node login / re-authentication (`POST /localapi/v0/login-interactive`).
+    ///
+    /// On success, `tailscaled` returns 200/204 and subsequently populates `Status::auth_url`
+    /// with the browser login URL once control issues it.
+    pub async fn login_interactive(&self) -> Result<(), LocalApiError> {
+        self.post("/localapi/v0/login-interactive").await?;
+        Ok(())
+    }
+
     async fn get(&self, path: &str) -> Result<Vec<u8>, LocalApiError> {
-        match tokio::time::timeout(TIMEOUT, self.exchange(path)).await {
+        match tokio::time::timeout(TIMEOUT, self.exchange("GET", path)).await {
             Ok(answer) => answer,
             Err(_) => Err(LocalApiError::Timeout(TIMEOUT)),
         }
     }
 
-    async fn exchange(&self, path: &str) -> Result<Vec<u8>, LocalApiError> {
+    async fn post(&self, path: &str) -> Result<Vec<u8>, LocalApiError> {
+        match tokio::time::timeout(TIMEOUT, self.exchange("POST", path)).await {
+            Ok(answer) => answer,
+            Err(_) => Err(LocalApiError::Timeout(TIMEOUT)),
+        }
+    }
+
+    async fn exchange(&self, method: &str, path: &str) -> Result<Vec<u8>, LocalApiError> {
         let unreachable = |e: &dyn std::fmt::Display| LocalApiError::Unreachable {
             endpoint: self.endpoint.to_string(),
             message: e.to_string(),
         };
         let mut request = hyper::Request::builder()
-            .method("GET")
+            .method(method)
             .uri(path)
             .header(hyper::header::HOST, HOST);
         let mut driver = tokio::task::JoinSet::new();
@@ -534,7 +560,7 @@ impl LocalApi {
                     .await
                     .map(|b| b.to_bytes().to_vec())
                     .map_err(|e| unreachable(&format!("the answer's body: {e}")))?;
-                if status == 200 {
+                if (200..300).contains(&status) {
                     Ok(body)
                 } else {
                     Err(LocalApiError::Status {
