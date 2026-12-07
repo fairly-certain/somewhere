@@ -5,6 +5,7 @@
 )]
 
 mod acp;
+mod client_devices;
 mod context;
 mod enums;
 mod fast;

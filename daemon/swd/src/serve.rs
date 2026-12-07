@@ -2,7 +2,7 @@
 //! lifetime, from the socket to the exit.
 
 use std::collections::BTreeMap;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 use std::sync::Arc;
 
 use serde_json::json;
@@ -832,12 +832,7 @@ pub fn run(flags: &Flags, extras: &dyn Extras) -> Result<Exit, SwdError> {
         tracing::info!(exit = ?exit, "daemon.exit");
         return Ok(exit);
     };
-    let owner = Owner {
-        uid: std::fs::metadata(&paths.state)
-            .map_err(|e| SwdError::Failed(e.to_string()))?
-            .uid(),
-        principal: extras.owner_principal()?,
-    };
+    let owner = bootstrap::socket_owner(&paths, extras)?;
     let memory = crate::memory::MemoryMonitor::new(crate::memory::DEFAULT_SOFT_RSS_MIB << 20);
     let exit = runtime.block_on(lifetime(
         started,
@@ -855,6 +850,7 @@ pub fn run(flags: &Flags, extras: &dyn Extras) -> Result<Exit, SwdError> {
             terminals,
             preview_urls,
             device_seats,
+            client_devices: bootstrap::client_devices(&paths, &clock)?,
             web_proxy,
             fast,
             pressure,
@@ -906,6 +902,7 @@ struct Serving {
     terminals: Arc<crate::terminal::TerminalHub>,
     preview_urls: Arc<dyn sw_transport::PreviewUrls>,
     device_seats: Arc<dyn sw_transport::DeviceSeats>,
+    client_devices: Arc<dyn sw_transport::ClientDevices>,
     /// The machine web proxy, which the lifetime serves beside the driver.
     web_proxy: Arc<crate::web_proxy::WebProxy>,
     /// The workspace family's reads, served outside any Operation.
@@ -998,6 +995,7 @@ async fn lifetime(
         .with_terminals(serving.terminals)
         .with_preview_urls(serving.preview_urls)
         .with_device_seats(serving.device_seats)
+        .with_client_devices(serving.client_devices)
         .with_shared_allowed_contexts(serving.allowed_contexts);
     let app = sw_transport::app(workspace::serving(transport, serving.fast), serving.owner);
     // The peer routes on the tailnet listener, and the greetings of enrolled peers.

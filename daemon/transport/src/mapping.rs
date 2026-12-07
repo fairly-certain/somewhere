@@ -1010,6 +1010,7 @@ mod tests {
             context: sw_kernel::ContextId::default(),
             all_contexts: false,
             socket: None,
+            remote_client: None,
         };
         let sent = Sent {
             members: json!({

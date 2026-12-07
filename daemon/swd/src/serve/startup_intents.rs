@@ -502,6 +502,8 @@ mod tests {
                     terminals,
                     preview_urls,
                     device_seats,
+                    client_devices: crate::serve::bootstrap::client_devices(&paths, &clock)
+                        .expect("client devices"),
                     web_proxy,
                     fast,
                     pressure,

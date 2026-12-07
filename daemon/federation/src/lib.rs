@@ -28,6 +28,7 @@ pub mod blobs;
 pub mod capabilities;
 pub mod catalogue;
 pub mod client;
+pub mod client_devices;
 mod client_intents;
 pub mod crdt;
 mod hints;
@@ -72,6 +73,7 @@ use tokio::sync::watch;
 
 pub use blobs::{MAX_BLOB_BYTES, PeerBlobRelay, PeerBlobStore};
 pub use client::{PeerClient, PeerError};
+pub use client_devices::ClientDeviceStore;
 pub use crdt::{
     DeltaCrdt, MAX_TYPICAL_DIGEST_BYTES, RemoteResourceDelta, RemoteResourceKey,
     RemoteResourceState, ScopeDigest, SyncDigest,

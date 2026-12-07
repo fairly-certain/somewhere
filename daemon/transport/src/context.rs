@@ -409,6 +409,14 @@ pub(crate) async fn resolve_request_context_with_allowed(
             &bad_context("all_contexts cannot be combined with an explicit context selector"),
         );
     }
+    // An enrolled client device acts only in the Contexts its enrolment allows.
+    if let Some(refusal) = request
+        .extensions()
+        .get::<Caller>()
+        .and_then(|caller| crate::client_devices::context_refusal(caller, &resolved, all_contexts))
+    {
+        return errors::raw(StatusCode::FORBIDDEN, &refusal);
+    }
     if let Some(caller) = request.extensions_mut().get_mut::<Caller>() {
         caller.context = resolved;
         caller.all_contexts = all_contexts;

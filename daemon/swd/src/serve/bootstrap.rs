@@ -352,6 +352,33 @@ fn described(row: &mut Value, d: &sw_kernel::describe::Describe) {
     row["arguments"] = json!(d.arguments);
 }
 
+/// The socket's owner: the user the state folder belongs to, and the person `extras` names.
+pub(super) fn socket_owner(
+    paths: &Paths,
+    extras: &dyn Extras,
+) -> Result<sw_transport::Owner, SwdError> {
+    use std::os::unix::fs::MetadataExt as _;
+    Ok(sw_transport::Owner {
+        uid: std::fs::metadata(&paths.state)
+            .map_err(|e| SwdError::Failed(e.to_string()))?
+            .uid(),
+        principal: extras.owner_principal()?,
+    })
+}
+
+/// The enrolled client devices, in their own store beside the daemon's
+/// (`swd.client-devices.db`), stamped by the daemon's clock.
+pub(super) fn client_devices(
+    paths: &Paths,
+    clock: &Arc<dyn sw_compute::Clock>,
+) -> Result<Arc<dyn sw_transport::ClientDevices>, SwdError> {
+    let clock = clock.clone();
+    let path = sw_federation::client_devices::path_beside(&paths.store);
+    let store = sw_federation::ClientDeviceStore::open(&path, Arc::new(move || clock.now()))
+        .map_err(|e| SwdError::Failed(format!("the client device store: {e}")))?;
+    Ok(Arc::new(store))
+}
+
 /// The person the socket's owner is: the user and this host's short name.
 pub(super) fn owner_principal() -> Result<Principal, SwdError> {
     let user = std::env::var("USER")

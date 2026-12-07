@@ -17,6 +17,7 @@ use sw_kernel::{Code, Refusal};
 pub fn status_of(refusal: &Refusal) -> StatusCode {
     let reason = refusal.reason.as_str();
     match refusal.code {
+        Code::DecisionDenied if reason.starts_with("SW_CLIENT_DEVICE_") => StatusCode::FORBIDDEN,
         Code::IntentConflict
         | Code::StaleGeneration
         | Code::LeaseHeld

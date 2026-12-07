@@ -269,6 +269,13 @@ pub async fn read(
             "delegated runs cannot read Views across all contexts",
         ));
     }
+    if query.name == crate::client_devices::VIEW {
+        return Err(Refusal::new(
+            Code::DecisionDenied,
+            crate::client_devices::SW_CLIENT_DEVICE_FORBIDDEN,
+            "the client_devices View is served only at GET /v1/views/client_devices on the local socket",
+        ));
+    }
     let page = if query.name == "export" {
         export_page(daemon, &query).await?
     } else if query.name == crate::issues::VIEW {

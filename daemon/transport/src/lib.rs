@@ -26,6 +26,7 @@
 )]
 
 pub mod acp;
+pub mod client_devices;
 pub mod context;
 mod devices;
 pub mod errors;
@@ -42,6 +43,7 @@ pub mod mcp;
 pub mod output;
 pub mod peer_routes;
 mod preview;
+pub mod remote_client;
 pub mod routes;
 mod server;
 mod server_ops;
@@ -53,15 +55,17 @@ pub mod ui;
 pub mod views;
 mod views_args;
 
+pub use client_devices::{ClientDevices, EnrollClientDeviceRequest, EnrolledClientDevice};
 pub use context::{AllowedContexts, CONTEXT_HEADER, ExplicitContext};
 pub use devices::{
     DEVICES_STATUS_VIEW, DIAGNOSTIC_DELEGATION_CEILINGS, DeviceSeats, HEADER_DEVICE_SCOPE,
     SCOPE_DIAGNOSTICS_READ, ScreenStartParams, is_diagnostic_delegation_ceiling,
 };
 pub use fast::{FastAnswer, FastCall, FastReads};
-pub use guard::{Caller, Connection, Owner, Peer};
+pub use guard::{Caller, Connection, Owner, Peer, RemoteClient};
 pub use host_tailscale::HostTailscale;
 pub use preview::{PreviewUrlAnswer, PreviewUrls};
+pub use remote_client::{RemoteClientEvidence, remote_client_app, serve_remote_tcp};
 pub use routes::{Api, ROUTES};
 pub use server::{Fleet, Readiness, Transport, VIEWS, app, heartbeat_at, serve};
 pub use stream::StreamConfig;

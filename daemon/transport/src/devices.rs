@@ -560,7 +560,14 @@ async fn not_configured() -> Response {
     errors::raw(StatusCode::NOT_IMPLEMENTED, &refusal)
 }
 
+/// The routes, every one refused to a remote client device: they act on this host alone.
 pub(crate) fn router(daemon: Daemon, device_seats: Option<Arc<dyn DeviceSeats>>) -> Router {
+    local_routes(daemon, device_seats).route_layer(axum::middleware::from_fn(
+        crate::client_devices::refuse_remote_clients,
+    ))
+}
+
+fn local_routes(daemon: Daemon, device_seats: Option<Arc<dyn DeviceSeats>>) -> Router {
     let Some(device_seats) = device_seats else {
         return Router::new()
             .route("/v1/devices/seats", get(not_configured))
@@ -945,6 +952,7 @@ mod tests {
             context: sw_kernel::ContextId::default(),
             all_contexts: false,
             socket: None,
+            remote_client: None,
         }
     }
 

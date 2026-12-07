@@ -110,7 +110,14 @@ async fn not_configured() -> Response {
     errors::raw(StatusCode::NOT_IMPLEMENTED, &refusal)
 }
 
+/// The routes, every one refused to a remote client device: they act on this host alone.
 pub(crate) fn router(daemon: Daemon, host_tailscale: Option<Arc<dyn HostTailscale>>) -> Router {
+    local_routes(daemon, host_tailscale).route_layer(axum::middleware::from_fn(
+        crate::client_devices::refuse_remote_clients,
+    ))
+}
+
+fn local_routes(daemon: Daemon, host_tailscale: Option<Arc<dyn HostTailscale>>) -> Router {
     let Some(host_tailscale) = host_tailscale else {
         return Router::new()
             .route("/v1/host/tailscale/status", get(not_configured))

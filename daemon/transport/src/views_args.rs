@@ -40,6 +40,7 @@ fn view_specific_args(view: &str) -> &'static [&'static str] {
     match view {
         "daemon" | "decisions" | "generations" | "ownership" | "modules" | "compute-brief" => &[],
         "issues" => &["severity", "category", "host", "machine"],
+        "client_devices" => &["active_only"],
         "operation" | "resume" => &["operation"],
         "operations" => &["after_seq", "states", "limit"],
         "export" => &["operation", "format"],
@@ -306,11 +307,13 @@ pub async fn validate_query_arguments(
     {
         return Ok(());
     }
-    let is_known = matches!(view_name, "daemon" | "issues" | "export" | "evidence")
-        || daemon
-            .views()
-            .await
-            .is_ok_and(|views| views.iter().any(|v| v == view_name));
+    let is_known = matches!(
+        view_name,
+        "daemon" | "issues" | "export" | "evidence" | "client_devices"
+    ) || daemon
+        .views()
+        .await
+        .is_ok_and(|views| views.iter().any(|v| v == view_name));
     if !is_known {
         return Ok(());
     }

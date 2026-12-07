@@ -370,15 +370,66 @@ impl Slots {
     }
 }
 
+/// Verifies that `machine` is visible in `context`'s `machines` View so a scoped remote
+/// client cannot stream raw logs from a machine owned by another Context.
+async fn ensure_machine_in_context(
+    daemon: &Daemon,
+    machine: &str,
+    context: &sw_kernel::ContextId,
+) -> Result<(), Refusal> {
+    let page = daemon
+        .catalogue_view(sw_kernel::ViewRequest {
+            view: "machines".into(),
+            operation: None,
+            budget: sw_kernel::Budget {
+                rows: None,
+                bytes: None,
+            },
+            offset: 0,
+            principal: None,
+            delegation: None,
+            arguments: BTreeMap::new(),
+            context: context.clone(),
+        })
+        .await
+        .map_err(|e| errors::refusal_of(&e))?;
+    let suffix = format!("/{machine}");
+    let visible = page.rows.iter().any(|row| {
+        row.get("key")
+            .and_then(Value::as_str)
+            .is_some_and(|k| k == machine || k.ends_with(&suffix))
+            || row
+                .get("name")
+                .and_then(Value::as_str)
+                .is_some_and(|n| n == machine)
+    });
+    if visible {
+        Ok(())
+    } else {
+        Err(Refusal::new(
+            Code::DecisionDenied,
+            crate::client_devices::SW_CLIENT_DEVICE_CONTEXT_FORBIDDEN,
+            format!(
+                "machine {machine:?} is not visible in context {:?}",
+                context.as_str()
+            ),
+        ))
+    }
+}
+
 /// The body of `machine`'s raw output, or the refusal to answer before any frame.
 pub(crate) async fn body(
     daemon: &Daemon,
     slots: &Slots,
     config: StreamConfig,
+    caller: &crate::guard::Caller,
     machine: &str,
     query: &StreamOutputQuery,
 ) -> Result<Body, Refusal> {
     let query = Query::of(query)?;
+    if caller.is_remote_client() {
+        ensure_machine_in_context(daemon, machine, &caller.context).await?;
+    }
     let slot = slots.take(config.output_streams)?;
     let source = daemon
         .output(machine)

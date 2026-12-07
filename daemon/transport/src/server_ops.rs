@@ -12,6 +12,28 @@ use crate::routes::SubmitIntentResponse;
 use crate::server::Transport;
 
 impl Transport {
+    /// The input schema digest the registry View names for a capability a loaded bundle
+    /// provides.
+    pub(crate) async fn loaded_schema(
+        &self,
+        capability: &sw_kernel::CapabilityName,
+    ) -> Option<String> {
+        let page = self
+            .daemon
+            .view(sw_kernel::ViewRequest {
+                view: sw_kernel::describe::VIEW.into(),
+                arguments: [("capability".to_owned(), capability.to_string())].into(),
+                ..sw_kernel::ViewRequest::default()
+            })
+            .await
+            .ok()?;
+        page.rows
+            .first()?
+            .get("schema_in")?
+            .as_str()
+            .map(str::to_owned)
+    }
+
     /// Applies bounded server-side output hydration to `read` when `max_bytes` is `Some`.
     pub(crate) async fn hydrate_if(&self, read: &mut OperationRead, max_bytes: Option<usize>) {
         if let Some(limit) = max_bytes {

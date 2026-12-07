@@ -5,6 +5,7 @@
 //! from a peer of another user. The principal of a local request is the person the socket's
 //! owner is; a caller-supplied header never names a principal.
 
+use std::collections::BTreeSet;
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -225,9 +226,63 @@ pub struct Caller {
     pub context: ContextId,
     pub(crate) all_contexts: bool,
     pub(crate) socket: Option<SocketBuf>,
+    /// The enrolled client device a remote carrier authenticated; `None` on the local socket.
+    pub(crate) remote_client: Option<RemoteClient>,
 }
 
+/// An enrolled client device reaching the contract routes over a remote carrier, with the
+/// Contexts its enrolment allows (crate::client_devices).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteClient {
+    pub device_id: String,
+    pub device_key: String,
+    pub allowed_contexts: BTreeSet<ContextId>,
+}
+
+/// The peer a remote client is given: no local process, and the invalid user and group
+/// `(uid_t)-1`, so it never matches a socket owner.
+const REMOTE_PEER: Peer = Peer {
+    uid: u32::MAX,
+    gid: u32::MAX,
+    pid: None,
+};
+
 impl Caller {
+    /// The caller an enrolled client device is: `principal`, scoped to `remote_client`'s
+    /// Contexts, in `"default"` until the Context layer resolves the request's.
+    #[must_use]
+    pub fn for_remote_client(principal: Principal, remote_client: RemoteClient) -> Self {
+        Self {
+            principal,
+            peer: REMOTE_PEER,
+            context: ContextId::default(),
+            all_contexts: false,
+            socket: None,
+            remote_client: Some(remote_client),
+        }
+    }
+
+    /// Whether a remote carrier, not the local socket, delivered the request.
+    #[must_use]
+    pub fn is_remote_client(&self) -> bool {
+        self.remote_client.is_some()
+    }
+
+    /// The enrolled client device, for a remote caller.
+    #[must_use]
+    pub fn remote_client(&self) -> Option<&RemoteClient> {
+        self.remote_client.as_ref()
+    }
+
+    /// Whether the caller may act in `ctx`: always on the local socket, and only in its
+    /// enrolled Contexts for a remote client.
+    #[must_use]
+    pub fn allows_context(&self, ctx: &ContextId) -> bool {
+        self.remote_client
+            .as_ref()
+            .is_none_or(|rc| rc.allowed_contexts.contains(ctx))
+    }
+
     /// Bounds the underlying connection's send buffer for an SSE stream (F27).
     pub(crate) fn bound_stream_buffer(&self, max_lag_bytes: usize) {
         if let Some(socket) = &self.socket {
@@ -287,6 +342,7 @@ pub async fn guard(
         context: ContextId::default(),
         all_contexts: false,
         socket: connection.socket,
+        remote_client: None,
     });
     next.run(request).await.into_response()
 }

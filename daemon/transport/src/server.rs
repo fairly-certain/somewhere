@@ -43,6 +43,7 @@ pub struct Transport {
     pub(crate) device_seats: Option<Arc<dyn crate::devices::DeviceSeats>>,
     pub(crate) host_tailscale: Option<Arc<dyn crate::host_tailscale::HostTailscale>>,
     pub(crate) allowed_contexts: crate::context::AllowedContexts,
+    pub(crate) client_devices: Option<Arc<dyn crate::client_devices::ClientDevices>>,
 }
 
 /// The other daemons this daemon knows, as rows of its `daemon` View: the federation's
@@ -108,6 +109,7 @@ impl Transport {
             device_seats: None,
             host_tailscale: None,
             allowed_contexts: crate::context::AllowedContexts::default(),
+            client_devices: None,
         }
     }
 
@@ -147,10 +149,11 @@ impl Transport {
 }
 
 /// The Views [`app`] serves itself rather than the kernel: `GET /v1/views/daemon`,
-/// `GET /v1/views/issues`, and their MCP exports (`sw://views/daemon`, `sw://views/issues`).
-/// A composition that serves the kernel through `app` names them in
-/// `KernelConfig::served_beside`, so a refusal lists them among the Views.
-pub const VIEWS: &[&str] = &["daemon", crate::issues::VIEW];
+/// `GET /v1/views/issues`, their MCP exports (`sw://views/daemon`, `sw://views/issues`), and
+/// the local socket's `GET /v1/views/client_devices`. A composition that serves the kernel
+/// through `app` names them in `KernelConfig::served_beside`, so a refusal lists them among
+/// the Views.
+pub const VIEWS: &[&str] = &["daemon", crate::issues::VIEW, crate::client_devices::VIEW];
 
 /// The routes behind the guard, with every other path answered as unknown.
 pub fn app(transport: Transport, owner: Owner) -> Router {
@@ -166,12 +169,15 @@ pub fn app(transport: Transport, owner: Owner) -> Router {
     let host_tailscale =
         crate::host_tailscale::router(transport.daemon.clone(), transport.host_tailscale.clone());
     let ui = crate::ui::socket_router(transport.daemon.clone());
+    let clients =
+        crate::client_devices::router(transport.daemon.clone(), transport.client_devices());
     let app = routes::router(transport)
         .merge(crate::mcp::router(Arc::new(mcp)))
         .merge(fast)
         .merge(preview)
         .merge(devices)
         .merge(host_tailscale)
+        .merge(clients)
         .merge(ui)
         .merge(crate::acp::router(Arc::new(acp)))
         .fallback(unknown_route);
@@ -257,25 +263,6 @@ impl Transport {
         context: &sw_kernel::ContextId,
     ) -> Option<Result<wire::Operation, serde_json::Error>> {
         crate::context::remote_wire(&self.daemon, id, context).await
-    }
-
-    /// The input schema digest the registry View names for a capability a loaded bundle
-    /// provides.
-    async fn loaded_schema(&self, capability: &sw_kernel::CapabilityName) -> Option<String> {
-        let page = self
-            .daemon
-            .view(sw_kernel::ViewRequest {
-                view: sw_kernel::describe::VIEW.into(),
-                arguments: [("capability".to_owned(), capability.to_string())].into(),
-                ..sw_kernel::ViewRequest::default()
-            })
-            .await
-            .ok()?;
-        page.rows
-            .first()?
-            .get("schema_in")?
-            .as_str()
-            .map(str::to_owned)
     }
 
     /// An Operation as its wire type.
@@ -827,13 +814,22 @@ impl Api for Transport {
 
     async fn stream_output(
         &self,
-        _caller: Caller,
+        caller: Caller,
         machine: String,
         query: StreamOutputQuery,
         _sw_delegation: Option<wire::DecisionId>,
     ) -> StreamOutputResponse {
         let s = &self.streams;
-        match output::body(&self.daemon, &s.outputs, s.config, &machine, &query).await {
+        match output::body(
+            &self.daemon,
+            &s.outputs,
+            s.config,
+            &caller,
+            &machine,
+            &query,
+        )
+        .await
+        {
             Ok(body) => StreamOutputResponse::Status200(body),
             Err(refusal) => refuse!(StreamOutputResponse, refusal),
         }
