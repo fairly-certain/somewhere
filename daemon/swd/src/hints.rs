@@ -238,6 +238,22 @@ pub const HINTS: &[Hint] = &[
         "Read the peers View; only the peer that started the active device-seat session or the local owner can stop it.",
     ),
     hint(
+        "SW_DEVICE_SCREEN_STOP_PARTIAL",
+        "Read the peers View and check sw daemon status, then retry stopping the screen session.",
+    ),
+    hint(
+        "SW_DEVICE_SEAT_BUSY",
+        "Read the peers View and stop the active device-seat session before starting another.",
+    ),
+    hint(
+        "SW_DEVICE_SEAT_NO_CANDIDATES",
+        "Read the peers View to check Tailscale connectivity between both daemons, then retry the same call with the same key.",
+    ),
+    hint(
+        "SW_DEVICE_SEAT_UNAVAILABLE",
+        "Check sw daemon status and start the local plugged-in-agent service, then retry the same call with the same key.",
+    ),
+    hint(
         "SW_PEER_AMBIGUOUS",
         "Read the peers View for each enrolled peer's unique daemon ID and pass that daemon ID instead of a shared display name.",
     ),
