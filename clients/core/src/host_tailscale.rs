@@ -35,6 +35,22 @@ impl Inner {
 }
 
 #[cfg(feature = "fake-daemon")]
+pub(crate) fn fake_ephemeral_route(
+    method: &str,
+    parts: &[&str],
+    body: &[u8],
+) -> Option<serde_json::Value> {
+    match (method, parts) {
+        ("POST", ["v1", "devices", "screen", op @ ("start" | "stop")]) => {
+            Some(crate::devices::fake_screen(op, body))
+        }
+        ("GET", ["v1", "host", "tailscale", "status"]) => Some(fake_host_tailscale("status")),
+        ("POST", ["v1", "host", "tailscale", "reauth"]) => Some(fake_host_tailscale("reauth")),
+        _ => None,
+    }
+}
+
+#[cfg(feature = "fake-daemon")]
 pub(crate) fn fake_host_tailscale(op: &str) -> serde_json::Value {
     if op == "reauth" {
         return serde_json::json!({

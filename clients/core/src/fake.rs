@@ -917,30 +917,17 @@ fn serve(shared: &Shared, stop: &waiting::Stop, stream: UnixStream) {
         }
         ("GET", ["v1", "events"]) => events(shared, stop, &stream, None, &request),
         ("GET", ["v1", "output", _, ..]) => output(shared, stop, &stream, &request),
-        ("POST", ["v1", "devices", "screen", op @ ("start" | "stop")]) => respond(
-            &stream,
-            200,
-            &[],
-            &crate::devices::fake_screen(op, &request.body),
-        ),
-        ("GET", ["v1", "host", "tailscale", "status"]) => respond(
-            &stream,
-            200,
-            &[],
-            &crate::host_tailscale::fake_host_tailscale("status"),
-        ),
-        ("POST", ["v1", "host", "tailscale", "reauth"]) => respond(
-            &stream,
-            200,
-            &[],
-            &crate::host_tailscale::fake_host_tailscale("reauth"),
-        ),
-        _ => respond(
-            &stream,
-            404,
-            &[],
-            &error("failed", "SW_REQUEST_PATH", "no such path"),
-        ),
+        (method, parts) => {
+            match crate::host_tailscale::fake_ephemeral_route(method, parts, &request.body) {
+                Some(body) => respond(&stream, 200, &[], &body),
+                None => respond(
+                    &stream,
+                    404,
+                    &[],
+                    &error("failed", "SW_REQUEST_PATH", "no such path"),
+                ),
+            }
+        }
     }
 }
 
