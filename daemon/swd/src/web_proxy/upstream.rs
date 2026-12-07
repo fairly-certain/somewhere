@@ -27,7 +27,6 @@ use super::proxy::{Change, Slot, State, WebProxy, bind};
 impl WebProxy {
     pub(crate) fn attach_peer_dialer(&self, dialer: Arc<dyn PeerDialer>) {
         let _ = self.peer_dialer.set(dialer);
-        self.sync_peer_ports();
     }
 
     pub(crate) fn attach_cloud_resolver(&self, resolver: Arc<dyn CloudResolver>) {
@@ -64,10 +63,16 @@ impl WebProxy {
         wanted
     }
 
+    /// Startup hook invoked inside `WebProxy::serve()` once the Tokio reactor is live.
+    pub(super) async fn on_serve_start(&self) {
+        self.recover_shares_on_start().await;
+        self.sync_peer_ports();
+    }
+
     /// Reconciles loopback port bindings against currently known local routes and replicated
     /// running Tailnet peer endpoints without waiting for the next local machine poll.
     pub(crate) fn sync_peer_ports(&self) {
-        if !self.serving() {
+        if !self.serving() || tokio::runtime::Handle::try_current().is_err() {
             return;
         }
         let mut state = self.state();

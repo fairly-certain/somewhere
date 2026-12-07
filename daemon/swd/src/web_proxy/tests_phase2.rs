@@ -599,19 +599,25 @@ async fn peer_endpoint_ports_auto_bind_route_and_unbind_without_local_machines()
         calls: Mutex::new(Vec::new()),
     });
 
-    // Zero local machines, serving enabled: peer ports must bind automatically and serve requests.
+    // Zero local machines, serving enabled: attach BEFORE entering serve_while (matching
+    // composition-root startup) and verify serve() proactively binds & serves peer ports.
     let (base, _, _) = world(Vec::new(), true);
     let proxy = Arc::new(base.with_loopback_guests());
+    proxy.attach_peer_dialer(dialer.clone());
     proxy
         .serve_while(async {
-            proxy.attach_peer_dialer(dialer.clone());
+            // Give the serving loop a beat to run sync_peer_ports and install the opened listener.
+            for _ in 0..32 {
+                if proxy.status().ports.contains(&direct_port) {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
             assert!(
                 proxy.status().ports.contains(&direct_port),
-                "attach_peer_dialer must proactively bind running peer ports: {:?}",
+                "serve() must proactively bind running peer ports: {:?}",
                 proxy.status().ports
             );
-
-            // Give the serving loop a beat to install the opened listener.
             tokio::task::yield_now().await;
             let addr = std::net::SocketAddr::from(([127, 0, 0, 1], direct_port));
             let reply = raw_http(
@@ -642,4 +648,20 @@ async fn peer_endpoint_ports_auto_bind_route_and_unbind_without_local_machines()
             );
         })
         .await;
+}
+
+#[test]
+fn attach_peer_dialer_and_sync_peer_ports_do_not_panic_outside_tokio_runtime() {
+    let dialer = Arc::new(FakePeerDialer {
+        peer_label: "actuallymaybe-linux".into(),
+        owner_id: "dmn_linux".into(),
+        backend_port: 9,
+        expected_generation: None,
+        peer_ports: Mutex::new(vec![30000]),
+        calls: Mutex::new(Vec::new()),
+    });
+    let (base, _, _) = world(Vec::new(), true);
+    let proxy = Arc::new(base.with_loopback_guests());
+    proxy.attach_peer_dialer(dialer);
+    proxy.sync_peer_ports();
 }
