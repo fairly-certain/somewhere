@@ -80,22 +80,38 @@ func isRegularExecutable(path string) bool {
 }
 
 func buildOpenVPNDriverOptions(cfg serveConfig) openvpn.DriverOptions {
+	return buildOpenVPNDriverOptionsWithRoutes(cfg, defaultScopedTunnelRoutes)
+}
+
+func buildOpenVPNDriverOptionsWithRoutes(cfg serveConfig, routes *scopedTunnelRouteManager) openvpn.DriverOptions {
+	if routes == nil {
+		routes = defaultScopedTunnelRoutes
+	}
 	return openvpn.DriverOptions{
 		BinaryPath: resolveHostOpenVPNBinary(cfg.rootMode),
 		BinaryCheck: &openvpn.BinaryCheckOptions{
 			RequireRootOwned: cfg.rootMode,
 			RequireStaticELF: false,
 		},
-		HostNamespace:         true,
-		SessionBoundDialer:    dialOpenVPNSessionBoundTCP,
-		SessionBoundUDPDialer: dialOpenVPNSessionBoundUDP,
+		HostNamespace: true,
+		SessionBoundDialer: func(ctx context.Context, network, openedDevice string, localTunnelIP netip.Addr, addr netip.AddrPort) (net.Conn, error) {
+			return dialOpenVPNSessionBoundTCPWithRoutes(ctx, routes, network, openedDevice, localTunnelIP, addr)
+		},
+		SessionBoundUDPDialer: func(ctx context.Context, openedDevice string, localTunnelIP netip.Addr, addr netip.AddrPort) (driver.DatagramConn, error) {
+			return dialOpenVPNSessionBoundUDPWithRoutes(ctx, routes, openedDevice, localTunnelIP, addr)
+		},
+		OnSessionClose: func(openedDevice string, localTunnelIP netip.Addr) {
+			routes.evictSession(openedDevice, localTunnelIP)
+		},
 	}
 }
 
 type openvpnIfaceInfo struct {
-	Name  string
-	Flags net.Flags
-	Addrs []netip.Addr
+	Name     string
+	Index    int
+	Flags    net.Flags
+	Addrs    []netip.Addr
+	Prefixes []netip.Prefix
 }
 
 func dialOpenVPNSessionBoundTCP(
@@ -104,11 +120,21 @@ func dialOpenVPNSessionBoundTCP(
 	localTunnelIP netip.Addr,
 	addr netip.AddrPort,
 ) (net.Conn, error) {
-	ifaceName, err := resolveHostOpenVPNTunnelInterface(openedDevice, localTunnelIP)
+	return dialOpenVPNSessionBoundTCPWithRoutes(ctx, defaultScopedTunnelRoutes, network, openedDevice, localTunnelIP, addr)
+}
+
+func dialOpenVPNSessionBoundTCPWithRoutes(
+	ctx context.Context,
+	routes *scopedTunnelRouteManager,
+	network, openedDevice string,
+	localTunnelIP netip.Addr,
+	addr netip.AddrPort,
+) (net.Conn, error) {
+	ifaceName, ifaceIndex, localPrefixes, err := resolveHostOpenVPNTunnelInterface(openedDevice, localTunnelIP)
 	if err != nil {
 		return nil, err
 	}
-	if err := defaultDarwinIfScopeRoutes.ensure(ctx, ifaceName, addr.Addr().Unmap().Is6()); err != nil {
+	if err := routes.ensure(ctx, ifaceName, ifaceIndex, localTunnelIP, localPrefixes, addr.Addr().Unmap().Is6()); err != nil {
 		return nil, err
 	}
 	if strings.TrimSpace(network) == "" {
@@ -123,11 +149,21 @@ func dialOpenVPNSessionBoundUDP(
 	localTunnelIP netip.Addr,
 	addr netip.AddrPort,
 ) (driver.DatagramConn, error) {
-	ifaceName, err := resolveHostOpenVPNTunnelInterface(openedDevice, localTunnelIP)
+	return dialOpenVPNSessionBoundUDPWithRoutes(ctx, defaultScopedTunnelRoutes, openedDevice, localTunnelIP, addr)
+}
+
+func dialOpenVPNSessionBoundUDPWithRoutes(
+	ctx context.Context,
+	routes *scopedTunnelRouteManager,
+	openedDevice string,
+	localTunnelIP netip.Addr,
+	addr netip.AddrPort,
+) (driver.DatagramConn, error) {
+	ifaceName, ifaceIndex, localPrefixes, err := resolveHostOpenVPNTunnelInterface(openedDevice, localTunnelIP)
 	if err != nil {
 		return nil, err
 	}
-	if err := defaultDarwinIfScopeRoutes.ensure(ctx, ifaceName, addr.Addr().Unmap().Is6()); err != nil {
+	if err := routes.ensure(ctx, ifaceName, ifaceIndex, localTunnelIP, localPrefixes, addr.Addr().Unmap().Is6()); err != nil {
 		return nil, err
 	}
 	conn, err := netenv.BoundDialer(ifaceName)(ctx, "udp", addr.String())
@@ -137,9 +173,9 @@ func dialOpenVPNSessionBoundUDP(
 	return &connDatagramAdapter{conn: conn}, nil
 }
 
-func resolveHostOpenVPNTunnelInterface(openedDevice string, localTunnelIP netip.Addr) (string, error) {
+func resolveHostOpenVPNTunnelInterface(openedDevice string, localTunnelIP netip.Addr) (string, int, []netip.Prefix, error) {
 	if !localTunnelIP.IsValid() {
-		return "", driver.NewError(
+		return "", 0, nil, driver.NewError(
 			driver.ReasonTunnelDown,
 			"openvpn session has no active tunnel IP yet",
 			"wait for tunnel handshake to finish",
@@ -147,7 +183,7 @@ func resolveHostOpenVPNTunnelInterface(openedDevice string, localTunnelIP netip.
 	}
 	ifaces, err := enumerateOpenVPNInterfaces()
 	if err != nil {
-		return "", err
+		return "", 0, nil, err
 	}
 	return resolveOpenVPNTunnelInterface(openedDevice, localTunnelIP, ifaces)
 }
@@ -168,23 +204,33 @@ func enumerateOpenVPNInterfaces() ([]openvpnIfaceInfo, error) {
 			continue
 		}
 		ips := make([]netip.Addr, 0, len(addrs))
+		prefixes := make([]netip.Prefix, 0, len(addrs))
 		for _, a := range addrs {
 			if ip, ok := extractNetipAddr(a); ok {
 				ips = append(ips, ip)
 			}
+			if pfx, ok := extractNetipPrefix(a); ok {
+				prefixes = append(prefixes, pfx)
+			}
 		}
 		out = append(out, openvpnIfaceInfo{
-			Name:  iface.Name,
-			Flags: iface.Flags,
-			Addrs: ips,
+			Name:     iface.Name,
+			Index:    iface.Index,
+			Flags:    iface.Flags,
+			Addrs:    ips,
+			Prefixes: prefixes,
 		})
 	}
 	return out, nil
 }
 
-func resolveOpenVPNTunnelInterface(openedDevice string, localTunnelIP netip.Addr, ifaces []openvpnIfaceInfo) (string, error) {
+func resolveOpenVPNTunnelInterface(
+	openedDevice string,
+	localTunnelIP netip.Addr,
+	ifaces []openvpnIfaceInfo,
+) (string, int, []netip.Prefix, error) {
 	if !localTunnelIP.IsValid() {
-		return "", driver.NewError(
+		return "", 0, nil, driver.NewError(
 			driver.ReasonTunnelDown,
 			"openvpn session has no active tunnel IP yet",
 			"wait for tunnel handshake to finish",
@@ -199,52 +245,79 @@ func resolveOpenVPNTunnelInterface(openedDevice string, localTunnelIP netip.Addr
 				continue
 			}
 			if !isEligibleTunnelInterface(info) {
-				return "", driver.NewError(
+				return "", 0, nil, driver.NewError(
 					driver.ReasonLeakBlocked,
 					fmt.Sprintf("opened openvpn device %q is not an active tunnel interface; refusing fallback", dev),
 					"reconnect the OpenVPN profile",
 				)
 			}
 			if !ifaceOwnsAddr(info, target) {
-				return "", driver.NewError(
+				return "", 0, nil, driver.NewError(
 					driver.ReasonLeakBlocked,
 					fmt.Sprintf("opened openvpn device %q does not own tunnel IP %s; refusing fallback", dev, target),
 					"reconnect the OpenVPN profile",
 				)
 			}
-			return info.Name, nil
+			if err := validateOpenVPNTunnelPrefixes(info, target); err != nil {
+				return "", 0, nil, err
+			}
+			return info.Name, info.Index, info.Prefixes, nil
 		}
-		return "", driver.NewError(
+		return "", 0, nil, driver.NewError(
 			driver.ReasonLeakBlocked,
 			fmt.Sprintf("opened openvpn device %q not found; refusing fallback", dev),
 			"reconnect the OpenVPN profile",
 		)
 	}
 
-	var matches []string
+	var matches []openvpnIfaceInfo
 	for _, info := range ifaces {
 		if !isEligibleTunnelInterface(info) {
 			continue
 		}
 		if ifaceOwnsAddr(info, target) {
-			matches = append(matches, info.Name)
+			matches = append(matches, info)
 		}
 	}
 	if len(matches) == 0 {
-		return "", driver.NewError(
+		return "", 0, nil, driver.NewError(
 			driver.ReasonTunnelDown,
 			fmt.Sprintf("no active tunnel interface owns %s; refusing unbound host egress", target),
 			"reconnect the OpenVPN profile",
 		)
 	}
 	if len(matches) > 1 {
-		return "", driver.NewError(
+		names := make([]string, len(matches))
+		for i, m := range matches {
+			names[i] = m.Name
+		}
+		return "", 0, nil, driver.NewError(
 			driver.ReasonLeakBlocked,
-			fmt.Sprintf("ambiguous tunnel IP %s across multiple tunnel interfaces (%s); refusing unbound egress", target, strings.Join(matches, ", ")),
+			fmt.Sprintf("ambiguous tunnel IP %s across multiple tunnel interfaces (%s); refusing unbound egress", target, strings.Join(names, ", ")),
 			"reconnect the OpenVPN profile",
 		)
 	}
-	return matches[0], nil
+	matched := matches[0]
+	if err := validateOpenVPNTunnelPrefixes(matched, target); err != nil {
+		return "", 0, nil, err
+	}
+	return matched.Name, matched.Index, matched.Prefixes, nil
+}
+
+func validateOpenVPNTunnelPrefixes(info openvpnIfaceInfo, target netip.Addr) error {
+	for _, pfx := range info.Prefixes {
+		if !pfx.IsValid() || pfx.Addr().Unmap() != target {
+			continue
+		}
+		if (target.Is4() && pfx.Bits() < 24) || (target.Is6() && pfx.Bits() < 64) {
+			return driver.NewError(
+				driver.ReasonLeakBlocked,
+				fmt.Sprintf("refusing overly broad tunnel prefix %s on %s", pfx, info.Name),
+				"check OpenVPN server ifconfig/topology subnet mask and reconnect",
+			)
+		}
+	}
+	return nil
 }
 
 func isEligibleTunnelInterface(info openvpnIfaceInfo) bool {
@@ -283,6 +356,11 @@ func ifaceOwnsAddr(info openvpnIfaceInfo, target netip.Addr) bool {
 			return true
 		}
 	}
+	for _, pfx := range info.Prefixes {
+		if pfx.IsValid() && pfx.Addr().Unmap() == target {
+			return true
+		}
+	}
 	return false
 }
 
@@ -300,6 +378,41 @@ func extractNetipAddr(a net.Addr) (netip.Addr, bool) {
 	return netip.Addr{}, false
 }
 
+func extractNetipPrefix(a net.Addr) (netip.Prefix, bool) {
+	ipNet, ok := a.(*net.IPNet)
+	if !ok || ipNet == nil || len(ipNet.IP) == 0 || len(ipNet.Mask) == 0 {
+		return netip.Prefix{}, false
+	}
+	ones, bits := ipNet.Mask.Size()
+	if bits == 0 {
+		return netip.Prefix{}, false
+	}
+	if ip4 := ipNet.IP.To4(); ip4 != nil {
+		addr, ok := netip.AddrFromSlice(ip4)
+		if !ok {
+			return netip.Prefix{}, false
+		}
+		if bits == 128 && ones >= 96 {
+			ones -= 96
+		} else if bits != 32 {
+			return netip.Prefix{}, false
+		}
+		if ones < 0 || ones > 32 {
+			return netip.Prefix{}, false
+		}
+		return netip.PrefixFrom(addr, ones), true
+	}
+	addr, ok := netip.AddrFromSlice(ipNet.IP)
+	if !ok {
+		return netip.Prefix{}, false
+	}
+	addr = addr.Unmap()
+	if bits != addr.BitLen() || ones < 0 || ones > addr.BitLen() {
+		return netip.Prefix{}, false
+	}
+	return netip.PrefixFrom(addr, ones), true
+}
+
 // netdOpenVPNDriver wraps openvpn.Driver to provide actionable non-root refusal
 // while delegating host-namespace interface-bound dialing to openvpn.DriverOptions.
 type netdOpenVPNDriver struct {
@@ -307,8 +420,12 @@ type netdOpenVPNDriver struct {
 }
 
 func newProductionOpenVPNDriver(cfg serveConfig) *netdOpenVPNDriver {
+	return newProductionOpenVPNDriverWithRoutes(cfg, defaultScopedTunnelRoutes)
+}
+
+func newProductionOpenVPNDriverWithRoutes(cfg serveConfig, routes *scopedTunnelRouteManager) *netdOpenVPNDriver {
 	return &netdOpenVPNDriver{
-		base: openvpn.NewWithOptions(buildOpenVPNDriverOptions(cfg)),
+		base: openvpn.NewWithOptions(buildOpenVPNDriverOptionsWithRoutes(cfg, routes)),
 	}
 }
 

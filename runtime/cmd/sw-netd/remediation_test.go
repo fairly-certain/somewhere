@@ -16,6 +16,8 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -708,35 +710,41 @@ func TestResolveOpenVPNTunnelInterfaceAndSessionBoundDialers(t *testing.T) {
 	t.Parallel()
 
 	// Invalid tunnel IP fails closed with SW_NET_TUNNEL_DOWN.
-	if _, err := resolveOpenVPNTunnelInterface("", netip.Addr{}, nil); err == nil || !strings.Contains(err.Error(), string(driver.ReasonTunnelDown)) {
+	if _, _, _, err := resolveOpenVPNTunnelInterface("", netip.Addr{}, nil); err == nil || !strings.Contains(err.Error(), string(driver.ReasonTunnelDown)) {
 		t.Fatalf("expected %s for invalid addr, got %v", driver.ReasonTunnelDown, err)
 	}
 
 	// Synthetic interface table: loopback, down tun, physical LAN eth0/en0, active tun0.
 	baseIfaces := []openvpnIfaceInfo{
-		{Name: "lo", Flags: net.FlagUp | net.FlagLoopback, Addrs: []netip.Addr{netip.MustParseAddr("127.0.0.1")}},
-		{Name: "tun-down", Flags: 0, Addrs: []netip.Addr{netip.MustParseAddr("10.8.0.99")}},
-		{Name: "eth0", Flags: net.FlagUp | net.FlagBroadcast | net.FlagMulticast, Addrs: []netip.Addr{netip.MustParseAddr("10.8.0.2")}},
-		{Name: "en0", Flags: net.FlagUp | net.FlagBroadcast | net.FlagMulticast, Addrs: []netip.Addr{netip.MustParseAddr("10.8.0.3")}},
-		{Name: "tun0", Flags: net.FlagUp | net.FlagPointToPoint, Addrs: []netip.Addr{netip.MustParseAddr("10.8.0.4")}},
+		{Name: "lo", Index: 1, Flags: net.FlagUp | net.FlagLoopback, Addrs: []netip.Addr{netip.MustParseAddr("127.0.0.1")}},
+		{Name: "tun-down", Index: 2, Flags: 0, Addrs: []netip.Addr{netip.MustParseAddr("10.8.0.99")}},
+		{Name: "eth0", Index: 3, Flags: net.FlagUp | net.FlagBroadcast | net.FlagMulticast, Addrs: []netip.Addr{netip.MustParseAddr("10.8.0.2")}},
+		{Name: "en0", Index: 4, Flags: net.FlagUp | net.FlagBroadcast | net.FlagMulticast, Addrs: []netip.Addr{netip.MustParseAddr("10.8.0.3")}},
+		{
+			Name:     "tun0",
+			Index:    7,
+			Flags:    net.FlagUp | net.FlagPointToPoint,
+			Addrs:    []netip.Addr{netip.MustParseAddr("10.8.0.4")},
+			Prefixes: []netip.Prefix{netip.MustParsePrefix("10.8.0.4/24")},
+		},
 	}
 
 	// Physical non-point-to-point eth0/en0, loopback, down tun, and unknown IP are rejected.
 	for _, blocked := range []string{"127.0.0.1", "10.8.0.99", "10.8.0.2", "10.8.0.3", "192.0.2.55"} {
-		_, err := resolveOpenVPNTunnelInterface("", netip.MustParseAddr(blocked), baseIfaces)
+		_, _, _, err := resolveOpenVPNTunnelInterface("", netip.MustParseAddr(blocked), baseIfaces)
 		if err == nil || !strings.Contains(err.Error(), string(driver.ReasonTunnelDown)) {
 			t.Fatalf("ip %s without openedDevice: expected %s, got %v", blocked, driver.ReasonTunnelDown, err)
 		}
 	}
-	if _, err := resolveOpenVPNTunnelInterface("eth0", netip.MustParseAddr("10.8.0.2"), baseIfaces); err == nil || !strings.Contains(err.Error(), string(driver.ReasonLeakBlocked)) {
+	if _, _, _, err := resolveOpenVPNTunnelInterface("eth0", netip.MustParseAddr("10.8.0.2"), baseIfaces); err == nil || !strings.Contains(err.Error(), string(driver.ReasonLeakBlocked)) {
 		t.Fatalf("physical eth0 with openedDevice=eth0: expected %s, got %v", driver.ReasonLeakBlocked, err)
 	}
 
-	// Single active tunnel interface resolves cleanly (including IPv4-mapped IPv6).
+	// Single active tunnel interface resolves cleanly (including IPv4-mapped IPv6) with Index + Prefixes.
 	for _, raw := range []string{"10.8.0.4", "::ffff:10.8.0.4"} {
-		got, err := resolveOpenVPNTunnelInterface("", netip.MustParseAddr(raw), baseIfaces)
-		if err != nil || got != "tun0" {
-			t.Fatalf("ip %s: got (%q, %v), want (tun0, nil)", raw, got, err)
+		got, idx, pfxs, err := resolveOpenVPNTunnelInterface("", netip.MustParseAddr(raw), baseIfaces)
+		if err != nil || got != "tun0" || idx != 7 || len(pfxs) != 1 || pfxs[0] != netip.MustParsePrefix("10.8.0.4/24") {
+			t.Fatalf("ip %s: got (%q, %d, %v, %v), want (tun0, 7, [10.8.0.4/24], nil)", raw, got, idx, pfxs, err)
 		}
 	}
 
@@ -744,23 +752,23 @@ func TestResolveOpenVPNTunnelInterfaceAndSessionBoundDialers(t *testing.T) {
 	// - with openedDevice="utun5" -> selects "utun5"
 	// - with openedDevice="" -> fails closed with SW_NET_LEAK_BLOCKED (ambiguous)
 	overlapIfaces := []openvpnIfaceInfo{
-		{Name: "utun4", Flags: net.FlagUp | net.FlagPointToPoint, Addrs: []netip.Addr{netip.MustParseAddr("10.8.0.2")}},
-		{Name: "utun5", Flags: net.FlagUp | net.FlagPointToPoint, Addrs: []netip.Addr{netip.MustParseAddr("10.8.0.2")}},
+		{Name: "utun4", Index: 14, Flags: net.FlagUp | net.FlagPointToPoint, Addrs: []netip.Addr{netip.MustParseAddr("10.8.0.2")}},
+		{Name: "utun5", Index: 15, Flags: net.FlagUp | net.FlagPointToPoint, Addrs: []netip.Addr{netip.MustParseAddr("10.8.0.2")}},
 	}
-	got, err := resolveOpenVPNTunnelInterface("utun5", netip.MustParseAddr("10.8.0.2"), overlapIfaces)
-	if err != nil || got != "utun5" {
-		t.Fatalf("overlap with openedDevice=utun5: got (%q, %v), want (utun5, nil)", got, err)
+	got, idx, _, err := resolveOpenVPNTunnelInterface("utun5", netip.MustParseAddr("10.8.0.2"), overlapIfaces)
+	if err != nil || got != "utun5" || idx != 15 {
+		t.Fatalf("overlap with openedDevice=utun5: got (%q, %d, %v), want (utun5, 15, nil)", got, idx, err)
 	}
-	if _, err := resolveOpenVPNTunnelInterface("", netip.MustParseAddr("10.8.0.2"), overlapIfaces); err == nil || !strings.Contains(err.Error(), string(driver.ReasonLeakBlocked)) {
+	if _, _, _, err := resolveOpenVPNTunnelInterface("", netip.MustParseAddr("10.8.0.2"), overlapIfaces); err == nil || !strings.Contains(err.Error(), string(driver.ReasonLeakBlocked)) {
 		t.Fatalf("overlap without openedDevice: expected %s, got %v", driver.ReasonLeakBlocked, err)
 	}
 
 	// Mismatched IP on openedDevice="utun5" (10.8.0.99 while utun4 has 10.8.0.2) -> fail closed (NEVER fallback to utun4).
 	mismatchIfaces := []openvpnIfaceInfo{
-		{Name: "utun4", Flags: net.FlagUp | net.FlagPointToPoint, Addrs: []netip.Addr{netip.MustParseAddr("10.8.0.2")}},
-		{Name: "utun5", Flags: net.FlagUp | net.FlagPointToPoint, Addrs: []netip.Addr{netip.MustParseAddr("10.8.0.99")}},
+		{Name: "utun4", Index: 14, Flags: net.FlagUp | net.FlagPointToPoint, Addrs: []netip.Addr{netip.MustParseAddr("10.8.0.2")}},
+		{Name: "utun5", Index: 15, Flags: net.FlagUp | net.FlagPointToPoint, Addrs: []netip.Addr{netip.MustParseAddr("10.8.0.99")}},
 	}
-	if _, err := resolveOpenVPNTunnelInterface("utun5", netip.MustParseAddr("10.8.0.2"), mismatchIfaces); err == nil || !strings.Contains(err.Error(), string(driver.ReasonLeakBlocked)) {
+	if _, _, _, err := resolveOpenVPNTunnelInterface("utun5", netip.MustParseAddr("10.8.0.2"), mismatchIfaces); err == nil || !strings.Contains(err.Error(), string(driver.ReasonLeakBlocked)) {
 		t.Fatalf("mismatched openedDevice IP: expected %s, got %v", driver.ReasonLeakBlocked, err)
 	}
 
@@ -772,63 +780,15 @@ func TestResolveOpenVPNTunnelInterfaceAndSessionBoundDialers(t *testing.T) {
 		t.Fatalf("expected %s from dialOpenVPNSessionBoundUDP on empty IP, got %v", driver.ReasonTunnelDown, err)
 	}
 
-	// Verify buildOpenVPNDriverOptions wires HostNamespace + SessionBoundDialer + SessionBoundUDPDialer.
+	// Verify buildOpenVPNDriverOptions wires HostNamespace + SessionBoundDialer + SessionBoundUDPDialer + OnSessionClose.
 	opts := buildOpenVPNDriverOptions(serveConfig{rootMode: false})
-	if !opts.HostNamespace || opts.SessionBoundDialer == nil || opts.SessionBoundUDPDialer == nil {
-		t.Fatalf("unexpected openvpn DriverOptions: HostNamespace=%v SessionBoundDialer=%v SessionBoundUDPDialer=%v",
-			opts.HostNamespace, opts.SessionBoundDialer != nil, opts.SessionBoundUDPDialer != nil)
+	if !opts.HostNamespace || opts.SessionBoundDialer == nil || opts.SessionBoundUDPDialer == nil || opts.OnSessionClose == nil {
+		t.Fatalf("unexpected openvpn DriverOptions: HostNamespace=%v SessionBoundDialer=%v SessionBoundUDPDialer=%v OnSessionClose=%v",
+			opts.HostNamespace, opts.SessionBoundDialer != nil, opts.SessionBoundUDPDialer != nil, opts.OnSessionClose != nil)
 	}
 	drv := newProductionOpenVPNDriver(serveConfig{rootMode: false})
 	if caps := drv.Capabilities(); !caps.UDP || !caps.DNSUDP {
 		t.Fatalf("expected host-namespace OpenVPN driver to support UDP & DNSUDP, got %+v", caps)
-	}
-
-	// Simulated macOS -ifscope route installer caches per (iface, family), handles "File exists", and fails closed on errors.
-	var calls [][]string
-	failNext := false
-	mgr := newDarwinIfScopeRouteManager("darwin", func() int { return 0 }, func(_ context.Context, name string, args ...string) ([]byte, error) {
-		calls = append(calls, append([]string{name}, args...))
-		if failNext {
-			return []byte("route: writing to routing socket: Operation not permitted"), errors.New("exit status 1")
-		}
-		if len(calls) == 2 {
-			return []byte("route: writing to routing socket: File exists"), errors.New("exit status 1")
-		}
-		return []byte("add net 0.0.0.0: gateway utun5"), nil
-	})
-	if err := mgr.ensure(context.Background(), "utun5", false); err != nil {
-		t.Fatalf("first ipv4 ensure: %v", err)
-	}
-	if err := mgr.ensure(context.Background(), "utun5", false); err != nil {
-		t.Fatalf("cached ipv4 ensure: %v", err)
-	}
-	if len(calls) != 1 {
-		t.Fatalf("expected cached (utun5, ipv4) to invoke route once, got %d calls: %v", len(calls), calls)
-	}
-	if !slices.Equal(calls[0], []string{"/sbin/route", "-n", "add", "-net", "0.0.0.0/0", "-interface", "utun5", "-ifscope", "utun5"}) {
-		t.Fatalf("unexpected ipv4 route command: %v", calls[0])
-	}
-	// IPv6 is cached independently and treats "File exists" as success.
-	if err := mgr.ensure(context.Background(), "utun5", true); err != nil {
-		t.Fatalf("ipv6 file-exists ensure: %v", err)
-	}
-	if err := mgr.ensure(context.Background(), "utun5", true); err != nil {
-		t.Fatalf("cached ipv6 ensure: %v", err)
-	}
-	if len(calls) != 2 {
-		t.Fatalf("expected 2 total route calls (ipv4 + ipv6), got %d", len(calls))
-	}
-	if !slices.Equal(calls[1], []string{"/sbin/route", "-n", "add", "-inet6", "::/0", "-interface", "utun5", "-ifscope", "utun5"}) {
-		t.Fatalf("unexpected ipv6 route command: %v", calls[1])
-	}
-	// Route command error fails closed with SW_NET_TUNNEL_DOWN and is NOT cached.
-	failNext = true
-	if err := mgr.ensure(context.Background(), "utun6", false); err == nil || !strings.Contains(err.Error(), string(driver.ReasonTunnelDown)) {
-		t.Fatalf("expected %s on route failure, got %v", driver.ReasonTunnelDown, err)
-	}
-	failNext = false
-	if err := mgr.ensure(context.Background(), "utun6", false); err != nil {
-		t.Fatalf("retry after failed route install should succeed: %v", err)
 	}
 }
 
@@ -1421,14 +1381,15 @@ func TestRound3PolishFixes(t *testing.T) {
 		}
 	}
 
-	// 3. Forward routing_mode, full_tunnel, and route_nopull in convertLegacyProfile.
+	// 3. Forward routing_mode, full_tunnel, and route_nopull in convertLegacyProfile (aligned with swd).
 	for _, tc := range []struct {
 		rawMode    string
 		wantMode   string
 		wantFull   bool
 		wantNoPull bool
 	}{
-		{rawMode: "", wantMode: "split_gateway", wantFull: false, wantNoPull: true},
+		{rawMode: "", wantMode: "split_gateway", wantFull: false, wantNoPull: false},
+		{rawMode: "split_gateway", wantMode: "split_gateway", wantFull: false, wantNoPull: false},
 		{rawMode: "proxy-only", wantMode: "proxy_only", wantFull: false, wantNoPull: true},
 		{rawMode: "full_tunnel", wantMode: "full_tunnel", wantFull: true, wantNoPull: false},
 	} {
@@ -1521,4 +1482,387 @@ func (r *failingPartialReader) Read(p []byte) (int, error) {
 		return n, nil
 	}
 	return 0, errors.New("unexpected connection reset")
+}
+
+func TestStartUnixHTTPServerDirectBindNoSelfProbeAndFastConflict(t *testing.T) {
+	t.Parallel()
+
+	sockDir, err := os.MkdirTemp("/tmp", "swnetd-r4bind-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.RemoveAll(sockDir) }()
+	if err := os.Chmod(sockDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	sockPath := filepath.Join(sockDir, "control.sock")
+	opts := netapi.UnixListenOptions{
+		SocketPath:  sockPath,
+		AllowedUIDs: []int{0, os.Geteuid()},
+		OwnerUID:    os.Geteuid(),
+		OwnerGID:    -1,
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var hits atomic.Int32
+	handler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	})
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, 2)
+	if err := startUnixHTTPServer(ctx, opts, handler, &wg, errCh, cancel); err != nil {
+		t.Fatalf("startUnixHTTPServer: %v", err)
+	}
+	// Binding synchronously via ListenUnixWithOptions must NOT perform any self-dial probe.
+	if got := hits.Load(); got != 0 {
+		t.Fatalf("expected 0 handler hits before any client request (no self-probe), got %d", got)
+	}
+
+	// Second server on the same socket path must fail fast synchronously with SW_NET_CONFLICT.
+	startConflict := time.Now()
+	var wg2 sync.WaitGroup
+	errCh2 := make(chan error, 1)
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	defer cancel2()
+	conflictErr := startUnixHTTPServer(ctx2, opts, handler, &wg2, errCh2, cancel2)
+	if conflictErr == nil || !strings.Contains(conflictErr.Error(), string(driver.ReasonConflict)) {
+		t.Fatalf("expected %s when lock is held, got %v", driver.ReasonConflict, conflictErr)
+	}
+	if elapsed := time.Since(startConflict); elapsed > time.Second {
+		t.Fatalf("conflict bind took %v, expected immediate synchronous failure", elapsed)
+	}
+
+	// The bound listener is immediately ready to serve real client requests.
+	resp, err := unixHTTPClient(sockPath).Get("http://unix/ping")
+	if err != nil {
+		t.Fatalf("client GET after synchronous bind: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || hits.Load() != 1 {
+		t.Fatalf("unexpected response status=%d hits=%d", resp.StatusCode, hits.Load())
+	}
+
+	cancel()
+	wg.Wait()
+}
+
+func TestTailscaleNetstackOnlyDialingAndTOCTOULeakGuard(t *testing.T) {
+	t.Parallel()
+
+	subnetRoutes := views.SliceOf([]netip.Prefix{netip.MustParsePrefix("10.50.0.0/16")})
+	k1 := key.NewNode().Public()
+	st := &ipnstate.Status{
+		BackendState: "Running",
+		Peer: map[key.NodePublic]*ipnstate.PeerStatus{
+			k1: {
+				Online:        true,
+				TailscaleIPs:  []netip.Addr{netip.MustParseAddr("100.64.0.20")},
+				PrimaryRoutes: &subnetRoutes,
+			},
+		},
+	}
+	client := &fakeTSNetClient{
+		st:    st,
+		prefs: &ipn.Prefs{RouteAll: true},
+	}
+
+	// 1. TOCTOU route withdrawal: verifyTailnetDestination passes, but useNetstackForIP returns false.
+	// Both DialTCP and DialUDP must fail closed with SW_NET_LEAK_BLOCKED without invoking any dialer.
+	var tcpCalled, udpCalled bool
+	toctouDialer := &tsnetNodeDialer{
+		client: client,
+		hooks: netstackDialHooks{
+			useNetstackForIP: func(netip.Addr) bool { return false },
+			dialNetstackTCP: func(context.Context, netip.AddrPort) (net.Conn, error) {
+				tcpCalled = true
+				return nil, errors.New("should not be called")
+			},
+			dialNetstackUDP: func(context.Context, netip.AddrPort) (net.Conn, error) {
+				udpCalled = true
+				return nil, errors.New("should not be called")
+			},
+		},
+	}
+	if _, err := toctouDialer.DialTCP(context.Background(), netip.MustParseAddrPort("10.50.1.5:443")); err == nil || !strings.Contains(err.Error(), string(driver.ReasonLeakBlocked)) {
+		t.Fatalf("DialTCP TOCTOU: expected %s, got %v", driver.ReasonLeakBlocked, err)
+	}
+	if _, err := toctouDialer.DialUDP(context.Background(), netip.MustParseAddrPort("10.50.1.5:53")); err == nil || !strings.Contains(err.Error(), string(driver.ReasonLeakBlocked)) {
+		t.Fatalf("DialUDP TOCTOU: expected %s, got %v", driver.ReasonLeakBlocked, err)
+	}
+	if tcpCalled || udpCalled {
+		t.Fatalf("dialer must not be invoked when useNetstackForIP returns false (tcp=%v udp=%v)", tcpCalled, udpCalled)
+	}
+
+	// 2. Missing netstack hooks fail closed with SW_NET_TUNNEL_DOWN.
+	noHooksDialer := &tsnetNodeDialer{client: client}
+	if _, err := noHooksDialer.DialTCP(context.Background(), netip.MustParseAddrPort("10.50.1.5:443")); err == nil || !strings.Contains(err.Error(), string(driver.ReasonTunnelDown)) {
+		t.Fatalf("DialTCP missing hooks: expected %s, got %v", driver.ReasonTunnelDown, err)
+	}
+
+	// 3. Admitted TCP and UDP dials dispatch strictly through dialNetstackTCP / dialNetstackUDP.
+	var gotTCPAddr, gotUDPAddr netip.AddrPort
+	admittedDialer := &tsnetNodeDialer{
+		client: client,
+		hooks: netstackDialHooks{
+			useNetstackForIP: func(ip netip.Addr) bool { return ip == netip.MustParseAddr("10.50.1.5") },
+			dialNetstackTCP: func(_ context.Context, dst netip.AddrPort) (net.Conn, error) {
+				gotTCPAddr = dst
+				c1, c2 := net.Pipe()
+				_ = c2.Close()
+				return c1, nil
+			},
+			dialNetstackUDP: func(_ context.Context, dst netip.AddrPort) (net.Conn, error) {
+				gotUDPAddr = dst
+				c1, c2 := net.Pipe()
+				_ = c2.Close()
+				return c1, nil
+			},
+		},
+	}
+	tcpConn, err := admittedDialer.DialTCP(context.Background(), netip.MustParseAddrPort("[::ffff:10.50.1.5]:443"))
+	if err != nil {
+		t.Fatalf("DialTCP admitted: %v", err)
+	}
+	_ = tcpConn.Close()
+	if gotTCPAddr != netip.MustParseAddrPort("10.50.1.5:443") {
+		t.Fatalf("dialNetstackTCP got %s, want 10.50.1.5:443", gotTCPAddr)
+	}
+
+	udpConn, err := admittedDialer.DialUDP(context.Background(), netip.MustParseAddrPort("10.50.1.5:53"))
+	if err != nil {
+		t.Fatalf("DialUDP admitted: %v", err)
+	}
+	_ = udpConn.Close()
+	if gotUDPAddr != netip.MustParseAddrPort("10.50.1.5:53") {
+		t.Fatalf("dialNetstackUDP got %s, want 10.50.1.5:53", gotUDPAddr)
+	}
+}
+
+func TestOpenVPNBroadPrefixGuard(t *testing.T) {
+	t.Parallel()
+
+	// Verify IPv4-in-IPv6 prefix extraction normalizes 16-byte net.IP + 128-bit or 32-bit mask cleanly.
+	v4Mapped128 := &net.IPNet{IP: net.ParseIP("10.8.0.2"), Mask: net.CIDRMask(120, 128)}
+	if pfx, ok := extractNetipPrefix(v4Mapped128); !ok || pfx != netip.MustParsePrefix("10.8.0.2/24") {
+		t.Fatalf("extractNetipPrefix(16-byte v4, /120) = (%v, %v), want (10.8.0.2/24, true)", pfx, ok)
+	}
+	v4Mapped32 := &net.IPNet{IP: net.ParseIP("10.8.0.2"), Mask: net.CIDRMask(1, 32)}
+	if pfx, ok := extractNetipPrefix(v4Mapped32); !ok || pfx != netip.MustParsePrefix("10.8.0.2/1") {
+		t.Fatalf("extractNetipPrefix(16-byte v4, /1) = (%v, %v), want (10.8.0.2/1, true)", pfx, ok)
+	}
+
+	// Overly broad IPv4 prefixes (/1, /8, /23) and IPv6 (/48) must fail closed with SW_NET_LEAK_BLOCKED.
+	for _, tc := range []struct {
+		ip  string
+		pfx string
+	}{
+		{ip: "10.0.0.2", pfx: "10.0.0.2/1"},
+		{ip: "10.0.0.2", pfx: "10.0.0.2/8"},
+		{ip: "10.8.0.2", pfx: "10.8.0.2/23"},
+		{ip: "fd00:1::2", pfx: "fd00:1::2/48"},
+	} {
+		ifaces := []openvpnIfaceInfo{{
+			Name:     "tun0",
+			Index:    9,
+			Flags:    net.FlagUp | net.FlagPointToPoint,
+			Addrs:    []netip.Addr{netip.MustParseAddr(tc.ip)},
+			Prefixes: []netip.Prefix{netip.MustParsePrefix(tc.pfx)},
+		}}
+		for _, dev := range []string{"", "tun0"} {
+			_, _, _, err := resolveOpenVPNTunnelInterface(dev, netip.MustParseAddr(tc.ip), ifaces)
+			if err == nil || !strings.Contains(err.Error(), string(driver.ReasonLeakBlocked)) {
+				t.Fatalf("broad prefix %s (dev=%q): expected %s, got %v", tc.pfx, dev, driver.ReasonLeakBlocked, err)
+			}
+		}
+	}
+
+	// Narrow prefixes (/24, /32 IPv4 and /64, /128 IPv6) pass cleanly.
+	for _, tc := range []struct {
+		ip  string
+		pfx string
+	}{
+		{ip: "10.8.0.2", pfx: "10.8.0.2/24"},
+		{ip: "10.8.0.2", pfx: "10.8.0.2/32"},
+		{ip: "fd00:1::2", pfx: "fd00:1::2/64"},
+		{ip: "fd00:1::2", pfx: "fd00:1::2/128"},
+	} {
+		ifaces := []openvpnIfaceInfo{{
+			Name:     "tun0",
+			Index:    9,
+			Flags:    net.FlagUp | net.FlagPointToPoint,
+			Addrs:    []netip.Addr{netip.MustParseAddr(tc.ip)},
+			Prefixes: []netip.Prefix{netip.MustParsePrefix(tc.pfx)},
+		}}
+		name, idx, pfxs, err := resolveOpenVPNTunnelInterface("tun0", netip.MustParseAddr(tc.ip), ifaces)
+		if err != nil || name != "tun0" || idx != 9 || len(pfxs) != 1 {
+			t.Fatalf("valid prefix %s: got (%q, %d, %v, %v), want (tun0, 9, len=1, nil)", tc.pfx, name, idx, pfxs, err)
+		}
+	}
+}
+
+func TestScopedTunnelRoutesLinuxPolicyTableAndEviction(t *testing.T) {
+	t.Parallel()
+
+	var calls [][]string
+	mgr := newScopedTunnelRouteManager("linux", func() int { return 0 }, func(_ context.Context, name string, args ...string) ([]byte, error) {
+		calls = append(calls, append([]string{filepath.Base(name)}, args...))
+		return nil, nil
+	})
+	mgr.ipBinary = "/usr/sbin/ip"
+
+	ip4 := netip.MustParseAddr("10.8.0.4")
+	pfxs := []netip.Prefix{
+		netip.MustParsePrefix("10.8.0.4/24"),
+		netip.MustParsePrefix("10.8.0.99/32"), // /32 must NOT be removed from table main
+	}
+	if err := mgr.ensure(context.Background(), "tun0", 7, ip4, pfxs, false); err != nil {
+		t.Fatalf("linux ipv4 ensure: %v", err)
+	}
+	// Cached hit emits zero additional commands.
+	if err := mgr.ensure(context.Background(), "tun0", 7, ip4, pfxs, false); err != nil {
+		t.Fatalf("linux ipv4 cached ensure: %v", err)
+	}
+
+	wantTable := "21007"
+	wantCalls := [][]string{
+		{"ip", "-4", "rule", "del", "pref", wantTable, linuxIPRuleOutIfaceSelector, "tun0", "lookup", wantTable},
+		{"ip", "-4", "route", "replace", "default", "dev", "tun0", "table", wantTable},
+		{"ip", "-4", "rule", "add", "pref", wantTable, linuxIPRuleOutIfaceSelector, "tun0", "lookup", wantTable},
+		{"ip", "-4", "route", "del", "10.8.0.0/24", "dev", "tun0", "table", "main"},
+	}
+	if len(calls) != len(wantCalls) {
+		t.Fatalf("linux ensure calls = %v, want %v", calls, wantCalls)
+	}
+	for i := range wantCalls {
+		if !slices.Equal(calls[i], wantCalls[i]) {
+			t.Fatalf("call[%d] = %v, want %v", i, calls[i], wantCalls[i])
+		}
+	}
+
+	// evictSession tears down rule + flushes table and busts cache.
+	calls = nil
+	mgr.evictSession("tun0", ip4)
+	wantTeardown := [][]string{
+		{"ip", "-4", "rule", "del", "pref", wantTable, linuxIPRuleOutIfaceSelector, "tun0", "lookup", wantTable},
+		{"ip", "-4", "route", "flush", "table", wantTable},
+	}
+	if len(calls) != len(wantTeardown) {
+		t.Fatalf("linux evictSession calls = %v, want %v", calls, wantTeardown)
+	}
+	for i := range wantTeardown {
+		if !slices.Equal(calls[i], wantTeardown[i]) {
+			t.Fatalf("teardown[%d] = %v, want %v", i, calls[i], wantTeardown[i])
+		}
+	}
+
+	// Next ensure after eviction re-installs cleanly.
+	calls = nil
+	if err := mgr.ensure(context.Background(), "tun0", 7, ip4, pfxs, false); err != nil {
+		t.Fatalf("linux re-ensure after eviction: %v", err)
+	}
+	if len(calls) != len(wantCalls) {
+		t.Fatalf("expected re-install after eviction, got %v", calls)
+	}
+
+	// cleanupAll tears down remaining installed tables.
+	calls = nil
+	mgr.cleanupAll()
+	if len(calls) != len(wantTeardown) {
+		t.Fatalf("cleanupAll calls = %v, want %v", calls, wantTeardown)
+	}
+}
+
+func TestScopedTunnelRoutesDarwinVerificationIfindexAndInvalidation(t *testing.T) {
+	t.Parallel()
+
+	var calls [][]string
+	addErrText := ""
+	addErr := error(nil)
+	verifyIface := "utun4"
+
+	mgr := newScopedTunnelRouteManager("darwin", func() int { return 0 }, func(_ context.Context, name string, args ...string) ([]byte, error) {
+		calls = append(calls, append([]string{name}, args...))
+		if len(args) >= 2 && args[1] == "add" {
+			if addErrText != "" || addErr != nil {
+				return []byte(addErrText), addErr
+			}
+			return []byte("add net 0.0.0.0: gateway utun4"), nil
+		}
+		if len(args) >= 2 && args[1] == "get" {
+			return []byte("   route to: default\n  interface: " + verifyIface + "\n"), nil
+		}
+		return nil, nil
+	})
+
+	ip4 := netip.MustParseAddr("10.8.0.2")
+	// 1. Initial install runs delete, add, and route -n get -ifscope verification.
+	if err := mgr.ensure(context.Background(), "utun4", 14, ip4, nil, false); err != nil {
+		t.Fatalf("darwin initial ensure: %v", err)
+	}
+	if len(calls) != 3 {
+		t.Fatalf("expected 3 calls (delete, add, get), got %v", calls)
+	}
+	if !slices.Equal(calls[2], []string{"/sbin/route", "-n", "get", "-ifscope", "utun4", "0.0.0.0"}) {
+		t.Fatalf("unexpected verify call: %v", calls[2])
+	}
+	// Cached hit emits zero calls.
+	if err := mgr.ensure(context.Background(), "utun4", 14, ip4, nil, false); err != nil {
+		t.Fatalf("darwin cached ensure: %v", err)
+	}
+	if len(calls) != 3 {
+		t.Fatalf("expected cache hit, got %d calls", len(calls))
+	}
+
+	// 2. Reconnect with SAME utun4 name but incremented ifindex busts cache automatically!
+	calls = nil
+	if err := mgr.ensure(context.Background(), "utun4", 15, ip4, nil, false); err != nil {
+		t.Fatalf("darwin reconnect new ifindex: %v", err)
+	}
+	if len(calls) != 3 {
+		t.Fatalf("expected re-apply on ifindex change, got %v", calls)
+	}
+
+	// 3. Reconnect with SAME utun4 name and SAME ifindex after evictSession (--persist-tun) re-applies!
+	calls = nil
+	mgr.evictSession("utun4", ip4)
+	if len(calls) == 0 || !slices.Equal(calls[0], []string{"/sbin/route", "-n", "delete", "-net", "0.0.0.0/0", "-interface", "utun4", "-ifscope", "utun4"}) {
+		t.Fatalf("expected darwin evictSession delete, got %v", calls)
+	}
+	calls = nil
+	if err := mgr.ensure(context.Background(), "utun4", 15, ip4, nil, false); err != nil {
+		t.Fatalf("darwin re-ensure after evictSession: %v", err)
+	}
+	if len(calls) != 3 {
+		t.Fatalf("expected re-apply after evictSession, got %v", calls)
+	}
+
+	// 4. invalidateCache() (sleep/wake / routemon) forces re-application on next dial!
+	calls = nil
+	mgr.invalidateCache()
+	if err := mgr.ensure(context.Background(), "utun4", 15, ip4, nil, false); err != nil {
+		t.Fatalf("darwin re-ensure after invalidateCache: %v", err)
+	}
+	if len(calls) != 3 {
+		t.Fatalf("expected re-apply after invalidateCache, got %v", calls)
+	}
+
+	// 5. Silent exit-0 error output on add fails closed with SW_NET_TUNNEL_DOWN.
+	mgr.invalidateCache()
+	addErrText = "route: writing to routing socket: Operation not permitted"
+	addErr = nil
+	if err := mgr.ensure(context.Background(), "utun4", 15, ip4, nil, false); err == nil || !strings.Contains(err.Error(), string(driver.ReasonTunnelDown)) {
+		t.Fatalf("expected %s on silent exit-0 route error text, got %v", driver.ReasonTunnelDown, err)
+	}
+
+	// 6. Verification mismatch (interface: en0 instead of utun4) fails closed with SW_NET_TUNNEL_DOWN.
+	addErrText = ""
+	verifyIface = "en0"
+	if err := mgr.ensure(context.Background(), "utun4", 15, ip4, nil, false); err == nil || !strings.Contains(err.Error(), string(driver.ReasonTunnelDown)) {
+		t.Fatalf("expected %s on verification interface mismatch, got %v", driver.ReasonTunnelDown, err)
+	}
 }

@@ -69,7 +69,8 @@ func newTSNetNodeFactory(rootMode bool) tailscale.NodeFactory {
 			return nil, err
 		}
 		return &tsnetNodeDialer{
-			srv: srv,
+			srv:   srv,
+			hooks: extractNetstackDialHooks(srv),
 		}, nil
 	}
 }
@@ -259,19 +260,73 @@ type tsnetStatusPrefsClient interface {
 	GetPrefs(ctx context.Context) (*ipn.Prefs, error)
 }
 
+type netstackDialHooks struct {
+	useNetstackForIP func(netip.Addr) bool
+	dialNetstackTCP  func(context.Context, netip.AddrPort) (net.Conn, error)
+	dialNetstackUDP  func(context.Context, netip.AddrPort) (net.Conn, error)
+}
+
+func extractNetstackDialHooks(srv *tsnet.Server) netstackDialHooks {
+	if srv == nil {
+		return netstackDialHooks{}
+	}
+	sys := srv.Sys()
+	if sys == nil {
+		return netstackDialHooks{}
+	}
+	dialer, ok := sys.Dialer.GetOK()
+	if !ok || dialer == nil {
+		return netstackDialHooks{}
+	}
+	return netstackDialHooks{
+		useNetstackForIP: dialer.UseNetstackForIP,
+		dialNetstackTCP:  dialer.NetstackDialTCP,
+		dialNetstackUDP:  dialer.NetstackDialUDP,
+	}
+}
+
 type tsnetNodeDialer struct {
-	srv *tsnet.Server
+	srv    *tsnet.Server
+	client tsnetStatusPrefsClient
+	hooks  netstackDialHooks
 }
 
 func (d *tsnetNodeDialer) verifyTailnetDestination(ctx context.Context, rawAddr netip.Addr) error {
 	if !rawAddr.IsValid() {
 		return driver.NewError(driver.ReasonInvalidArgument, "invalid destination address", "")
 	}
-	lc, err := d.srv.LocalClient()
-	if err != nil {
-		return driver.NewError(driver.ReasonTunnelDown, fmt.Sprintf("tailscale local client unavailable: %v", err), "reconnect the Tailscale profile")
+	lc := d.client
+	if lc == nil {
+		if d.srv == nil {
+			return driver.NewError(driver.ReasonTunnelDown, "tailscale local client unavailable", "reconnect the Tailscale profile")
+		}
+		var err error
+		lc, err = d.srv.LocalClient()
+		if err != nil {
+			return driver.NewError(driver.ReasonTunnelDown, fmt.Sprintf("tailscale local client unavailable: %v", err), "reconnect the Tailscale profile")
+		}
 	}
 	return verifyTailnetDestinationWithClient(ctx, lc, rawAddr)
+}
+
+func (d *tsnetNodeDialer) resolveNetstackHooks() (netstackDialHooks, error) {
+	h := d.hooks
+	if (h.useNetstackForIP == nil || h.dialNetstackTCP == nil || h.dialNetstackUDP == nil) && d.srv != nil {
+		live := extractNetstackDialHooks(d.srv)
+		if h.useNetstackForIP == nil {
+			h.useNetstackForIP = live.useNetstackForIP
+		}
+		if h.dialNetstackTCP == nil {
+			h.dialNetstackTCP = live.dialNetstackTCP
+		}
+		if h.dialNetstackUDP == nil {
+			h.dialNetstackUDP = live.dialNetstackUDP
+		}
+	}
+	if h.useNetstackForIP == nil || h.dialNetstackTCP == nil || h.dialNetstackUDP == nil {
+		return netstackDialHooks{}, driver.NewError(driver.ReasonTunnelDown, "tailscale netstack dialer unavailable", "reconnect the Tailscale profile")
+	}
+	return h, nil
 }
 
 func verifyTailnetDestinationWithClient(ctx context.Context, lc tsnetStatusPrefsClient, rawAddr netip.Addr) error {
@@ -357,45 +412,61 @@ func isAddrAdmittedByTailnetStatus(dest netip.Addr, st *ipnstate.Status, routeAl
 	return false
 }
 
+func (d *tsnetNodeDialer) prepareNetstackDial(ctx context.Context, addr netip.AddrPort) (netip.AddrPort, netstackDialHooks, error) {
+	if !addr.IsValid() {
+		return netip.AddrPort{}, netstackDialHooks{}, driver.NewError(driver.ReasonInvalidArgument, "invalid destination address", "")
+	}
+	dest := addr.Addr().Unmap()
+	if err := d.verifyTailnetDestination(ctx, dest); err != nil {
+		return netip.AddrPort{}, netstackDialHooks{}, err
+	}
+	hooks, err := d.resolveNetstackHooks()
+	if err != nil {
+		return netip.AddrPort{}, netstackDialHooks{}, err
+	}
+	if !hooks.useNetstackForIP(dest) {
+		return netip.AddrPort{}, netstackDialHooks{}, driver.NewError(
+			driver.ReasonLeakBlocked,
+			fmt.Sprintf("tailscale netstack has no peer route for %s", dest),
+			"verify the Tailscale peer or subnet route is active",
+		)
+	}
+	return netip.AddrPortFrom(dest, addr.Port()), hooks, nil
+}
+
 func (d *tsnetNodeDialer) DialTCP(ctx context.Context, addr netip.AddrPort) (net.Conn, error) {
-	if err := d.verifyTailnetDestination(ctx, addr.Addr()); err != nil {
+	normAddr, hooks, err := d.prepareNetstackDial(ctx, addr)
+	if err != nil {
 		return nil, err
 	}
-	return d.srv.Dial(ctx, "tcp", addr.String())
+	conn, err := hooks.dialNetstackTCP(ctx, normAddr)
+	if err != nil {
+		return nil, err
+	}
+	if conn == nil {
+		return nil, driver.NewError(driver.ReasonTunnelDown, "tailscale netstack TCP dial returned nil connection", "reconnect the Tailscale profile")
+	}
+	return conn, nil
 }
 
 func (d *tsnetNodeDialer) DialUDP(ctx context.Context, addr netip.AddrPort) (driver.DatagramConn, error) {
-	if err := d.verifyTailnetDestination(ctx, addr.Addr()); err != nil {
-		return nil, err
-	}
-	conn, err := d.srv.Dial(ctx, "udp", addr.String())
+	normAddr, hooks, err := d.prepareNetstackDial(ctx, addr)
 	if err != nil {
 		return nil, err
+	}
+	conn, err := hooks.dialNetstackUDP(ctx, normAddr)
+	if err != nil {
+		return nil, err
+	}
+	if conn == nil {
+		return nil, driver.NewError(driver.ReasonTunnelDown, "tailscale netstack UDP dial returned nil connection", "reconnect the Tailscale profile")
 	}
 	return &connDatagramAdapter{conn: conn}, nil
 }
 
 func (d *tsnetNodeDialer) Close() error {
+	if d.srv == nil {
+		return nil
+	}
 	return d.srv.Close()
-}
-
-type connDatagramAdapter struct {
-	conn net.Conn
-}
-
-func (c *connDatagramAdapter) ReadDatagram(b []byte) (int, error) {
-	return c.conn.Read(b)
-}
-
-func (c *connDatagramAdapter) WriteDatagram(b []byte) error {
-	_, err := c.conn.Write(b)
-	return err
-}
-
-func (c *connDatagramAdapter) SetDeadline(t time.Time) error {
-	return c.conn.SetDeadline(t)
-}
-
-func (c *connDatagramAdapter) Close() error {
-	return c.conn.Close()
 }

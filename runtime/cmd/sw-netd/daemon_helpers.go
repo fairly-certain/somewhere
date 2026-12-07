@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
+	"net"
 	"net/netip"
 	"os"
 	"os/user"
@@ -13,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/fairly-certain/somewhere-net/pkg/driver"
 	"github.com/fairly-certain/somewhere-net/pkg/power"
@@ -167,4 +169,25 @@ func appendUniqueStr(dst []string, s string) []string {
 		}
 	}
 	return append(dst, s)
+}
+
+type connDatagramAdapter struct {
+	conn net.Conn
+}
+
+func (c *connDatagramAdapter) ReadDatagram(b []byte) (int, error) {
+	return c.conn.Read(b)
+}
+
+func (c *connDatagramAdapter) WriteDatagram(b []byte) error {
+	_, err := c.conn.Write(b)
+	return err
+}
+
+func (c *connDatagramAdapter) SetDeadline(t time.Time) error {
+	return c.conn.SetDeadline(t)
+}
+
+func (c *connDatagramAdapter) Close() error {
+	return c.conn.Close()
 }

@@ -239,7 +239,7 @@ func convertLegacyProfile(prof multivpn.ProfileConfig, isDefault bool) (driver.P
 		metaKeyCompatRoutingMode:  normRouting,
 		"routing_mode":            normRouting,
 		"full_tunnel":             normRouting == multivpn.RoutingFullTunnel,
-		"route_nopull":            normRouting != multivpn.RoutingFullTunnel,
+		"route_nopull":            normRouting == multivpn.RoutingProxyOnly,
 	}
 	if isDefault {
 		configMap[metaKeyCompatDefault] = true

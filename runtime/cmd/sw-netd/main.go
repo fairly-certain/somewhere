@@ -231,9 +231,12 @@ func startDaemon(ctx context.Context, cfg serveConfig, stdout, stderr io.Writer)
 	sink.setRouter(r)
 	defer func() { _ = r.Close() }()
 
+	scopedRoutes := newDefaultScopedTunnelRouteManager()
+	defer scopedRoutes.cleanupAll()
+
 	reg := builtin.NewRegistry(
 		newProductionTailscaleDriver(cfg.rootMode),
-		newProductionOpenVPNDriver(cfg),
+		newProductionOpenVPNDriverWithRoutes(cfg, scopedRoutes),
 	)
 	for _, kind := range reg.Kinds() {
 		if drv, ok := reg.Get(kind); ok {
@@ -258,6 +261,7 @@ func startDaemon(ctx context.Context, cfg serveConfig, stdout, stderr io.Writer)
 		OnEvent: func(ev routemon.Event) {
 			if ev.Kind == routemon.EventWake || ev.Kind == routemon.EventRouteChange || ev.Kind == routemon.EventLinkChange {
 				r.InvalidateAllPins("os_route_change")
+				scopedRoutes.invalidateCache()
 			}
 		},
 	})
@@ -370,7 +374,6 @@ func startDaemon(ctx context.Context, cfg serveConfig, stdout, stderr io.Writer)
 		runCtx,
 		listenOpts,
 		wrapNativeHandler(srv.Handler(), compat),
-		r.DaemonInstanceID(),
 		&wg,
 		errCh,
 		cancel,
@@ -396,7 +399,6 @@ func startDaemon(ctx context.Context, cfg serveConfig, stdout, stderr io.Writer)
 			runCtx,
 			compatOpts,
 			compat,
-			r.DaemonInstanceID(),
 			&wg,
 			errCh,
 			cancel,
