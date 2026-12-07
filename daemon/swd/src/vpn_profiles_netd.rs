@@ -2,18 +2,19 @@
 //! auto-spawn for [`crate::vpn_profiles::HostVpnProfileStore`].
 
 use std::collections::BTreeMap;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
 use serde_json::{Map, Value, json};
 use sw_family_vpn::{
-    LiveProfileStatus, MultiGateway, NetdClient, NetdProfileMeta, NetdProfileStatus,
-    NetdUpsertProfileRequest, ProfileConnectRequest, VpnDriver, split_ovpn_for_netd,
-    split_wireguard_for_netd,
+    LiveProfileStatus, MultiGateway, NetdClient, NetdProfileMeta, NetdUpsertProfileRequest,
+    VpnDriver, normalize_cidr_or_host_route, split_ovpn_for_netd, split_wireguard_for_netd,
 };
 
+use crate::vpn_gateway_probes::HELPER_INSTALL_CMD;
 use crate::vpn_profiles::HostVpnProfileStore;
-use crate::vpn_profiles_io::{MultiConfigFile, StoredConfigProfile, read_auth_file};
+use crate::vpn_profiles_io::{StoredConfigProfile, read_auth_file};
 
 /// Active local VPN control-plane backend: native `sw.net.v1` (`sw-netd`) preferred, with
 /// seamless fallback to legacy `sw-vpnd multi`.
@@ -35,14 +36,6 @@ fn insert_str(map: &mut Map<String, Value>, key: &str, val: Option<&str>) {
     }
 }
 
-fn is_compat_default(prof: &NetdProfileStatus) -> bool {
-    prof.meta
-        .config
-        .get("compat_default")
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-}
-
 fn normalize_openconnect_mode(protocol: Option<&str>) -> String {
     match protocol
         .map(str::trim)
@@ -57,42 +50,68 @@ fn normalize_openconnect_mode(protocol: Option<&str>) -> String {
     }
 }
 
+fn is_loopback_host_port(raw: &str) -> bool {
+    let lower = raw.to_ascii_lowercase();
+    lower.starts_with("127.0.0.1:")
+        || lower.starts_with("localhost:")
+        || lower.starts_with("[::1]:")
+}
+
+fn push_unique_trimmed(dst: &mut Vec<String>, item: &str) {
+    let trimmed = item.trim();
+    if !trimmed.is_empty() && !dst.iter().any(|existing| existing == trimmed) {
+        dst.push(trimmed.to_owned());
+    }
+}
+
 fn extend_unique(dst: &mut Vec<String>, items: &[String]) {
     for item in items {
-        let trimmed = item.trim();
-        if !trimmed.is_empty() && !dst.iter().any(|existing| existing == trimmed) {
-            dst.push(trimmed.to_owned());
-        }
+        push_unique_trimmed(dst, item);
     }
 }
 
 impl HostVpnProfileStore {
-    pub(crate) fn active_netd_client(&self) -> NetdClient {
-        if !self.allow_host_root_socket {
-            return self.netd_client.clone();
-        }
-        let root = crate::vpn::root_netd_socket();
-        let sock = if root.exists() || crate::vpn::is_root_netd_helper_installed() {
-            root
-        } else {
-            let user = crate::vpn::user_netd_socket(&self.home);
-            if user.exists() {
-                user
-            } else {
-                self.netd_client.socket.clone()
-            }
-        };
-        self.netd_client.with_socket(sock)
-    }
-
     pub(crate) async fn probe_running_backend(&self) -> Option<ActiveVpnBackend> {
-        let netd = self.active_netd_client();
-        if netd.hello().await.is_ok() {
-            return Some(ActiveVpnBackend::Netd(netd));
+        if !self.allow_host_root_socket {
+            if self.netd_client.hello().await.is_ok() {
+                return Some(ActiveVpnBackend::Netd(self.netd_client.clone()));
+            }
+            if self.multi_gateway.list().await.is_ok() {
+                return Some(ActiveVpnBackend::LegacyMulti(self.multi_gateway.clone()));
+            }
+            return None;
         }
-        let gw = self.active_gateway();
-        if gw.list().await.is_ok() {
-            return Some(ActiveVpnBackend::LegacyMulti(gw));
+        // Tier 1: privileged root `sw-netd`.
+        let root_netd = self.netd_client.with_socket(crate::vpn::root_netd_socket());
+        if root_netd.hello().await.is_ok() {
+            return Some(ActiveVpnBackend::Netd(root_netd));
+        }
+        // Tier 2: privileged root `sw-vpnd multi`.
+        let root_multi = self
+            .multi_gateway
+            .with_socket(crate::vpn::root_multi_socket());
+        if root_multi.list().await.is_ok() {
+            return Some(ActiveVpnBackend::LegacyMulti(root_multi));
+        }
+        // Never regress to an unprivileged user daemon on a host with an installed root helper.
+        if crate::vpn::is_root_netd_helper_installed()
+            || crate::vpn::is_root_multi_helper_installed()
+        {
+            return None;
+        }
+        // Tier 3: user-mode `sw-netd`.
+        let user_netd = self
+            .netd_client
+            .with_socket(crate::vpn::user_netd_socket(&self.home));
+        if user_netd.hello().await.is_ok() {
+            return Some(ActiveVpnBackend::Netd(user_netd));
+        }
+        // Tier 4: legacy user-mode `sw-vpnd multi`.
+        let user_multi = self
+            .multi_gateway
+            .with_socket(crate::vpn::legacy_multi_socket(&self.home));
+        if user_multi.list().await.is_ok() {
+            return Some(ActiveVpnBackend::LegacyMulti(user_multi));
         }
         None
     }
@@ -129,32 +148,80 @@ impl HostVpnProfileStore {
         };
 
         let mut endpoint = trim_non_empty(stored.remote.as_deref().or(stored.target.as_deref()));
-        let mut dns_servers = stored.dns.clone();
-        let mut domains = stored.domains.clone();
-        let mut routes = stored.routes.clone();
+        let mut dns_servers = Vec::new();
+        let mut domains = Vec::new();
+        extend_unique(&mut domains, &stored.domains);
+        for raw_dns in &stored.dns {
+            let trimmed = raw_dns.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if trimmed.parse::<IpAddr>().is_ok() {
+                push_unique_trimmed(&mut dns_servers, trimmed);
+            } else {
+                push_unique_trimmed(&mut domains, trimmed);
+            }
+        }
+        let mut normalized_stored_routes = Vec::new();
+        for raw_route in &stored.routes {
+            let trimmed = raw_route.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let normalized =
+                normalize_cidr_or_host_route(trimmed).unwrap_or_else(|_| trimmed.to_owned());
+            push_unique_trimmed(&mut normalized_stored_routes, &normalized);
+        }
+        let mut routes = normalized_stored_routes.clone();
         let mut mtu = stored.mtu.map(u32::from);
         let mut config = Map::new();
         let mut secrets = BTreeMap::new();
 
-        if let Some(cfg_path) = stored
+        let cfg_path = stored
             .config_file
             .as_deref()
-            .filter(|s| !s.trim().is_empty())
-        {
-            match stored.driver {
-                VpnDriver::OpenVpn => {
-                    let content = std::fs::read_to_string(cfg_path)
-                        .map_err(|e| format!("read stored VPN config {cfg_path}: {e}"))?;
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        match stored.driver {
+            VpnDriver::OpenVpn => {
+                let loaded = if let Some(path) = cfg_path {
+                    let content = std::fs::read_to_string(path)
+                        .map_err(|e| format!("read stored VPN config {path}: {e}"))?;
+                    Some((content, Path::new(path).parent().map(Path::to_path_buf)))
+                } else {
+                    stored
+                        .extra
+                        .get("ovpn")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                        .map(|s| (s.to_owned(), None))
+                };
+                if let Some((content, base_dir)) = loaded {
                     let (public_ovpn, ovpn_secrets) =
-                        split_ovpn_for_netd(&content, Path::new(cfg_path).parent())?;
+                        split_ovpn_for_netd(&content, base_dir.as_deref())?;
                     config.insert("ovpn".into(), json!(public_ovpn));
                     secrets.extend(ovpn_secrets);
                 }
-                VpnDriver::WireGuard => {
-                    let content = std::fs::read_to_string(cfg_path)
-                        .map_err(|e| format!("read stored VPN config {cfg_path}: {e}"))?;
+            }
+            VpnDriver::WireGuard => {
+                let loaded = if let Some(path) = cfg_path {
+                    Some(
+                        std::fs::read_to_string(path)
+                            .map_err(|e| format!("read stored VPN config {path}: {e}"))?,
+                    )
+                } else {
+                    stored
+                        .extra
+                        .get("wg_config")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                        .map(str::to_owned)
+                };
+                if let Some(content) = loaded {
                     let (wg_cfg, wg_secrets) = split_wireguard_for_netd(&content)?;
-                    config = wg_cfg.to_config_map(&stored.routes, &stored.dns);
+                    // Keep WireGuard peer `allowed_ips` distinct from gateway routes.
+                    config = wg_cfg.to_config_map(&[], &dns_servers);
                     secrets.extend(wg_secrets);
                     extend_unique(&mut routes, &wg_cfg.allowed_ips);
                     extend_unique(&mut dns_servers, &wg_cfg.dns_servers);
@@ -166,8 +233,27 @@ impl HostVpnProfileStore {
                         mtu = wg_cfg.mtu.filter(|&m| m > 0);
                     }
                 }
-                _ => {}
             }
+            VpnDriver::OpenConnect => {
+                if let Some(ep) = endpoint.take() {
+                    let lower = ep.to_ascii_lowercase();
+                    if lower.starts_with("https://") || lower.starts_with("http://") {
+                        endpoint = Some(ep);
+                    } else if is_loopback_host_port(&ep) {
+                        config.insert("socks_addr".into(), json!(ep));
+                    } else {
+                        endpoint = Some(format!("https://{ep}"));
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        if !normalized_stored_routes.is_empty() {
+            config.insert(
+                "compat_gateway_routes".into(),
+                json!(normalized_stored_routes),
+            );
         }
 
         for (k, v) in [
@@ -197,6 +283,17 @@ impl HostVpnProfileStore {
                 secrets.insert("ts_auth_key".into(), pw.to_owned());
             }
         }
+        if stored.driver == VpnDriver::Tailscale
+            && !secrets.contains_key("ts_auth_key")
+            && let Some(ak) = stored
+                .extra
+                .get("auth_key")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            secrets.insert("ts_auth_key".into(), ak.to_owned());
+        }
         if !auth.passphrase.is_empty() {
             secrets.insert("passphrase".into(), auth.passphrase);
         }
@@ -222,181 +319,21 @@ impl HostVpnProfileStore {
         ))
     }
 
-    async fn upsert_netd_default_flag(
-        &self,
-        netd: &NetdClient,
-        cfg: &MultiConfigFile,
-        existing: &NetdProfileStatus,
-        is_default: bool,
-    ) -> Result<(), String> {
-        let req = if let Some(prof) = self.find_profile(cfg, &existing.meta.id) {
-            self.build_netd_profile_and_secrets(&prof, is_default, None)?
-                .0
-        } else {
-            let mut meta = existing.meta.clone();
-            meta.config
-                .insert("compat_default".into(), json!(is_default));
-            NetdUpsertProfileRequest {
-                meta,
-                expected_revision: None,
-            }
-        };
-        netd.upsert_profile(&req, None).await?;
-        Ok(())
-    }
-
-    async fn reconcile_netd_defaults(
-        &self,
-        netd: &NetdClient,
-        cfg: &MultiConfigFile,
-        profiles: &[NetdProfileStatus],
-        target_default: &str,
-        skip_id: &str,
-    ) -> Result<(), String> {
-        for existing in profiles {
-            if existing.meta.id == skip_id {
-                continue;
-            }
-            let want = !target_default.is_empty() && existing.meta.id == target_default;
-            if is_compat_default(existing) != want {
-                self.upsert_netd_default_flag(netd, cfg, existing, want)
-                    .await
-                    .map_err(|e| {
-                        format!(
-                            "saved vpns.yaml, but live helper failed to update default state on '{}': {e}",
-                            existing.meta.id
-                        )
-                    })?;
-            }
-        }
-        Ok(())
-    }
-
-    pub(crate) async fn sync_netd_upsert(
-        &self,
-        netd: &NetdClient,
-        cfg: &MultiConfigFile,
-        stored: &StoredConfigProfile,
-        make_default: bool,
-    ) -> Result<(), String> {
-        let snapshot = netd.status().await.map_err(|e| {
-            format!("saved vpns.yaml, but live helper failed to report status: {e}")
-        })?;
-        let target_default = if make_default {
-            &stored.id
-        } else {
-            &cfg.default
-        };
-
-        if !target_default.is_empty()
-            && target_default != &stored.id
-            && !snapshot
-                .profiles
-                .iter()
-                .any(|p| p.meta.id == *target_default)
-            && let Some(def_prof) = self.find_profile(cfg, target_default)
-        {
-            let (req, _) = self.build_netd_profile_and_secrets(&def_prof, true, None)?;
-            netd.upsert_profile(&req, None).await.map_err(|e| {
-                format!(
-                    "saved vpns.yaml, but live helper rejected default profile '{}': {e}",
-                    def_prof.id
-                )
-            })?;
-        }
-
-        let (req, _) =
-            self.build_netd_profile_and_secrets(stored, target_default == &stored.id, None)?;
-        netd.upsert_profile(&req, None).await.map_err(|e| {
-            format!(
-                "saved vpns.yaml, but live helper rejected profile '{}': {e}",
-                stored.id
-            )
-        })?;
-
-        if !target_default.is_empty() {
-            self.reconcile_netd_defaults(netd, cfg, &snapshot.profiles, target_default, &stored.id)
-                .await?;
-        }
-        Ok(())
-    }
-
-    pub(crate) async fn sync_netd_default(
-        &self,
-        netd: &NetdClient,
-        cfg: &MultiConfigFile,
-        id: &str,
-    ) -> Result<(), String> {
-        let snapshot = netd.status().await.map_err(|e| {
-            format!("saved vpns.yaml, but live helper failed to report status: {e}")
-        })?;
-        if let Some(target_prof) = self.find_profile(cfg, id) {
-            let (req, _) = self.build_netd_profile_and_secrets(&target_prof, true, None)?;
-            netd.upsert_profile(&req, None).await.map_err(|e| {
-                format!("saved vpns.yaml, but live helper failed to switch default to '{id}': {e}")
-            })?;
-        } else if let Some(existing) = snapshot.profiles.iter().find(|p| p.meta.id == id) {
-            self.upsert_netd_default_flag(netd, cfg, existing, true)
-                .await
-                .map_err(|e| {
-                    format!(
-                        "saved vpns.yaml, but live helper failed to switch default to '{id}': {e}"
-                    )
-                })?;
-        }
-        self.reconcile_netd_defaults(netd, cfg, &snapshot.profiles, id, id)
-            .await
-    }
-
-    pub(crate) async fn connect_via_netd(
-        &self,
-        netd: &NetdClient,
-        cfg: &MultiConfigFile,
-        stored: &StoredConfigProfile,
-        req: &ProfileConnectRequest,
-    ) -> Result<(), String> {
-        if let Some(code) = req.code.as_deref() {
-            return netd
-                .submit_code(&req.id, req.attempt_id.as_deref(), code, None)
-                .await;
-        }
-        let live_map = netd.list_live_statuses().await.unwrap_or_default();
-        let live_default = live_map.values().find(|l| l.default).map(|l| l.id.as_str());
-        let is_default = live_default.map_or_else(
-            || {
-                cfg.default == stored.id
-                    || (cfg.default.is_empty()
-                        && (stored.id == sw_config::DEFAULT_VPN_ID
-                            || self.merged_profiles(cfg).len() == 1))
-            },
-            |def| def == stored.id,
-        );
-        let (upsert_req, secrets) = self.build_netd_profile_and_secrets(
-            stored,
-            is_default,
-            req.password_override.as_deref(),
-        )?;
-        let keep_existing = live_map
-            .get(&req.id)
-            .is_some_and(|st| st.state == "connected" || st.state == "needs_code");
-        if !keep_existing {
-            netd.upsert_profile(&upsert_req, None).await?;
-        }
-        netd.connect_profile(&req.id, &secrets, None, None).await?;
-        Ok(())
-    }
-
     #[expect(
         clippy::disallowed_methods,
         reason = "append-only diagnostic log for long-lived sw-netd daemon"
     )]
-    fn open_netd_log(&self) -> Result<(PathBuf, std::fs::File, std::fs::File), String> {
+    fn open_netd_log(
+        &self,
+        netd_socket: &Path,
+        compat_socket: &Path,
+    ) -> Result<(PathBuf, std::fs::File, std::fs::File), String> {
         let netd_dir = crate::vpn::netd_state_dir(&self.home);
         for dir in [
             Some(netd_dir.as_path()),
             Some(netd_dir.join("state").as_path()),
-            self.netd_client.socket.parent(),
-            self.multi_gateway.socket.parent(),
+            netd_socket.parent(),
+            compat_socket.parent(),
         ]
         .into_iter()
         .flatten()
@@ -428,59 +365,119 @@ impl HostVpnProfileStore {
         false
     }
 
+    async fn spawn_user_netd(
+        &self,
+        bin: &Path,
+        client: &NetdClient,
+        compat_socket: &Path,
+    ) -> Result<NetdClient, String> {
+        let netd_dir = crate::vpn::netd_state_dir(&self.home);
+        let (log_path, log_file, log_err) = self.open_netd_log(&client.socket, compat_socket)?;
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "long-lived sw-netd daemon spawned through crate::spawn_tokio"
+        )]
+        let mut cmd = tokio::process::Command::new(bin);
+        cmd.args(["serve", "--socket"])
+            .arg(&client.socket)
+            .arg("--state-dir")
+            .arg(netd_dir.join("state"))
+            .arg("--run-dir")
+            .arg(&netd_dir)
+            .args(["--compat-vpnd", "--compat-socket"])
+            .arg(compat_socket)
+            .arg("--vpns-config")
+            .arg(&self.vpns_yaml)
+            .arg("--no-autostart")
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(log_file))
+            .stderr(Stdio::from(log_err));
+        let _child = crate::spawn_tokio(&mut cmd)
+            .map_err(|e| format!("spawn {} serve: {e}", bin.display()))?;
+        if self.wait_netd_ready(client, 6, 150).await {
+            return Ok(client.clone());
+        }
+        Err(format!(
+            "sw-netd did not start on {}; check {}",
+            client.socket.display(),
+            log_path.display()
+        ))
+    }
+
     pub(crate) async fn ensure_backend_running(&self) -> Result<ActiveVpnBackend, String> {
-        if let Some(backend) = self.probe_running_backend().await {
-            return Ok(backend);
+        if !self.allow_host_root_socket {
+            if let Some(backend) = self.probe_running_backend().await {
+                return Ok(backend);
+            }
+            if let Some(bin) = self.find_companion_binary("sw-netd") {
+                return self
+                    .spawn_user_netd(&bin, &self.netd_client, &self.multi_gateway.socket)
+                    .await
+                    .map(ActiveVpnBackend::Netd);
+            }
+            return self
+                .ensure_multi_running()
+                .await
+                .map(ActiveVpnBackend::LegacyMulti);
+        }
+
+        // Tier 1: privileged root `sw-netd`.
+        let root_netd = self.netd_client.with_socket(crate::vpn::root_netd_socket());
+        if root_netd.hello().await.is_ok() {
+            return Ok(ActiveVpnBackend::Netd(root_netd));
         }
         if crate::vpn::is_root_netd_helper_installed() {
-            let probed = self.active_netd_client();
-            if self.wait_netd_ready(&probed, 15, 250).await {
-                return Ok(ActiveVpnBackend::Netd(probed));
+            if self.wait_netd_ready(&root_netd, 15, 250).await {
+                return Ok(ActiveVpnBackend::Netd(root_netd));
             }
             return Err(format!(
                 "privileged sw-netd helper is installed but {} did not answer within 15s; check service logs",
                 crate::vpn::root_netd_socket().display()
             ));
         }
-        if crate::vpn::is_root_multi_helper_installed() {
-            return self
-                .ensure_multi_running()
-                .await
-                .map(ActiveVpnBackend::LegacyMulti);
+
+        // Tier 2: privileged root `sw-vpnd multi`.
+        let root_multi = self
+            .multi_gateway
+            .with_socket(crate::vpn::root_multi_socket());
+        if root_multi.list().await.is_ok() {
+            return Ok(ActiveVpnBackend::LegacyMulti(root_multi));
         }
-        if let Some(bin) = self.find_companion_binary("sw-netd") {
-            let netd_dir = crate::vpn::netd_state_dir(&self.home);
-            let (log_path, log_file, log_err) = self.open_netd_log()?;
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "long-lived sw-netd daemon spawned through crate::spawn_tokio"
-            )]
-            let mut cmd = tokio::process::Command::new(&bin);
-            cmd.args(["serve", "--socket"])
-                .arg(&self.netd_client.socket)
-                .arg("--state-dir")
-                .arg(netd_dir.join("state"))
-                .arg("--run-dir")
-                .arg(&netd_dir)
-                .args(["--compat-vpnd", "--compat-socket"])
-                .arg(&self.multi_gateway.socket)
-                .arg("--vpns-config")
-                .arg(&self.vpns_yaml)
-                .arg("--no-autostart")
-                .stdin(Stdio::null())
-                .stdout(Stdio::from(log_file))
-                .stderr(Stdio::from(log_err));
-            let _child = crate::spawn_tokio(&mut cmd)
-                .map_err(|e| format!("spawn {} serve: {e}", bin.display()))?;
-            if self.wait_netd_ready(&self.netd_client, 6, 150).await {
-                return Ok(ActiveVpnBackend::Netd(self.netd_client.clone()));
+        if crate::vpn::is_root_multi_helper_installed() {
+            if self.wait_multi_ready(&root_multi, 15, 250).await {
+                return Ok(ActiveVpnBackend::LegacyMulti(root_multi));
             }
             return Err(format!(
-                "sw-netd did not start on {}; check {}",
-                self.netd_client.socket.display(),
-                log_path.display()
+                "privileged multi-VPN helper is installed but {} did not answer within 15s; check service logs or run `{HELPER_INSTALL_CMD}`",
+                crate::vpn::root_multi_socket().display()
             ));
         }
+
+        // Tier 3 (running): user-mode `sw-netd`.
+        let user_netd = self
+            .netd_client
+            .with_socket(crate::vpn::user_netd_socket(&self.home));
+        if user_netd.hello().await.is_ok() {
+            return Ok(ActiveVpnBackend::Netd(user_netd));
+        }
+
+        // Tier 4 (running): legacy user-mode `sw-vpnd multi`.
+        let user_multi = self
+            .multi_gateway
+            .with_socket(crate::vpn::legacy_multi_socket(&self.home));
+        if user_multi.list().await.is_ok() {
+            return Ok(ActiveVpnBackend::LegacyMulti(user_multi));
+        }
+
+        // Tier 3 (spawn): auto-spawn user-mode `sw-netd serve ...`.
+        if let Some(bin) = self.find_companion_binary("sw-netd") {
+            return self
+                .spawn_user_netd(&bin, &user_netd, &user_multi.socket)
+                .await
+                .map(ActiveVpnBackend::Netd);
+        }
+
+        // Tier 4 (spawn): fallback spawn `sw-vpnd multi`.
         self.ensure_multi_running()
             .await
             .map(ActiveVpnBackend::LegacyMulti)
@@ -521,10 +518,16 @@ mod tests {
         challenges: Vec<NetdChallenge>,
         require_challenge_for: BTreeSet<String>,
         put_raw_bodies: Vec<(String, String)>,
+        put_expected_revisions: Vec<(String, Option<u64>)>,
+        put_idempotency_keys: Vec<Option<String>>,
         connect_secrets: Vec<(String, BTreeMap<String, String>)>,
+        connect_idempotency_keys: Vec<Option<String>>,
         supplied_challenges: Vec<(String, Value)>,
         disconnected_ids: Vec<String>,
+        disconnect_idempotency_keys: Vec<Option<String>>,
         deleted_ids: Vec<String>,
+        fail_disconnect: bool,
+        fail_delete: bool,
         next_revision: u64,
     }
 
@@ -550,8 +553,13 @@ mod tests {
         ) -> EffectFuture<'_, Result<HttpResponse, ProcessError>> {
             let method = req.method;
             let path = req.path;
+            let headers = req.headers;
             let body = req.body.unwrap_or_default();
             Box::pin(async move {
+                let idem_key = headers
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("idempotency-key"))
+                    .map(|(_, v)| v.clone());
                 fn ok_json<T: serde::Serialize>(val: &T) -> HttpResponse {
                     HttpResponse {
                         status: 200,
@@ -596,6 +604,9 @@ mod tests {
                         serde_json::from_slice(&body).expect("parse upsert");
                     let mut st = self.state.lock().expect("lock");
                     st.put_raw_bodies.push((id.to_owned(), raw));
+                    st.put_expected_revisions
+                        .push((id.to_owned(), upsert.expected_revision));
+                    st.put_idempotency_keys.push(idem_key);
                     st.next_revision += 1;
                     let rev = st.next_revision;
                     let mut meta = upsert.meta;
@@ -626,6 +637,7 @@ mod tests {
                         .unwrap_or_default();
                     let mut st = self.state.lock().expect("lock");
                     st.connect_secrets.push((id.to_owned(), secrets));
+                    st.connect_idempotency_keys.push(idem_key);
                     let needs_challenge = st.require_challenge_for.contains(id);
                     let Some(prof) = st.profiles.get_mut(id) else {
                         return Ok(HttpResponse {
@@ -657,7 +669,7 @@ mod tests {
                             responder_uid: 1000,
                             kind: "totp".into(),
                             prompt: "Enter 6-digit authenticator code:".into(),
-                            url: None,
+                            url: Some("https://sso.corp.example/verify".into()),
                         });
                     }
                     return Ok(ok_json(&json!({
@@ -670,6 +682,15 @@ mod tests {
                     && let Some(id) = rest.strip_suffix("/disconnect")
                 {
                     let mut st = self.state.lock().expect("lock");
+                    st.disconnect_idempotency_keys.push(idem_key);
+                    if st.fail_disconnect {
+                        return Ok(HttpResponse {
+                            status: 500,
+                            body: br#"{"error":{"code":"SW_NET_INTERNAL","message":"forced disconnect error"}}"#
+                                .to_vec(),
+                            headers: Vec::new(),
+                        });
+                    }
                     st.disconnected_ids.push(id.to_owned());
                     st.challenges.retain(|c| c.profile_id != id);
                     let Some(prof) = st.profiles.get_mut(id) else {
@@ -690,6 +711,14 @@ mod tests {
                     && !id.contains('/')
                 {
                     let mut st = self.state.lock().expect("lock");
+                    if st.fail_delete {
+                        return Ok(HttpResponse {
+                            status: 500,
+                            body: br#"{"error":{"code":"SW_NET_INTERNAL","message":"forced delete error"}}"#
+                                .to_vec(),
+                            headers: Vec::new(),
+                        });
+                    }
                     st.deleted_ids.push(id.to_owned());
                     st.challenges.retain(|c| c.profile_id != id);
                     let existed = st.profiles.remove(id).is_some();
@@ -871,7 +900,9 @@ client
 proto udp
 remote vpn.corp.example 1194
 <ca>
-PUBLIC_CA_CERT
+-----BEGIN CERTIFICATE-----
+MIIB
+-----END CERTIFICATE-----
 </ca>
 <key>
 -----BEGIN PRIVATE KEY-----
@@ -901,8 +932,8 @@ SENTINEL_OVPN_PEM
                     "PUT body for {id} leaked password: {raw}"
                 );
                 assert!(
-                    raw.contains("PUBLIC_CA_CERT"),
-                    "PUT body for {id} should retain public <ca> block"
+                    raw.contains("-----BEGIN CERTIFICATE-----"),
+                    "PUT body for {id} should retain public <ca> PEM block"
                 );
             }
         }
@@ -918,10 +949,20 @@ SENTINEL_OVPN_PEM
             .expect("initial connect");
         assert_eq!(needs_code.state, "needs_code");
         assert_eq!(needs_code.attempt_id.as_deref(), Some("att-corp-ovpn-1"));
-        assert_eq!(
-            needs_code.challenge_prompt.as_deref(),
-            Some("Enter 6-digit authenticator code:")
+        assert!(
+            needs_code
+                .challenge_prompt
+                .as_deref()
+                .is_some_and(|p| p.contains("Enter 6-digit authenticator code:")),
+            "unexpected prompt: {:?}",
+            needs_code.challenge_prompt
         );
+        let live = store
+            .live_profile("corp-ovpn")
+            .await
+            .expect("live_profile should return active status");
+        assert_eq!(live.challenge_kind, "totp");
+        assert_eq!(live.challenge_url, "https://sso.corp.example/verify");
 
         {
             let st = netd_http.state.lock().expect("lock");
@@ -977,6 +1018,12 @@ SENTINEL_OVPN_PEM
     async fn single_default_preserved_on_netd_across_edit_and_switch() {
         let dir = tempfile::tempdir().expect("tempdir");
         let netd_http = Arc::new(FakeNetdHttp::default());
+        let client_wg_path = dir.path().join("client.conf");
+        std::fs::write(
+            &client_wg_path,
+            "[Interface]\nAddress = 10.66.0.2/32\n\n[Peer]\nPublicKey = CLIENT_PUB_KEY\nEndpoint = wg.client.example:51820\nAllowedIPs = 10.66.0.0/16\n",
+        )
+        .expect("write client wg conf");
         let work = StoredConfigProfile::from_config_profile(
             "work".into(),
             &sw_config::VpnProfile {
@@ -990,6 +1037,7 @@ SENTINEL_OVPN_PEM
             "client".into(),
             &sw_config::VpnProfile {
                 driver: sw_config::VpnDriver::WireGuard,
+                config_file: Some(client_wg_path.display().to_string()),
                 domains: vec!["client.example".into()],
                 enabled: true,
                 ..sw_config::VpnProfile::default()
@@ -1044,6 +1092,448 @@ SENTINEL_OVPN_PEM
         assert_eq!(
             st.profiles["work"].meta.config.get("compat_default"),
             Some(&Value::Bool(false))
+        );
+    }
+
+    #[tokio::test]
+    async fn vpns_yaml_round_trip_preserves_unknown_fields_and_legacy_inline_configs() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = HostVpnProfileStore::new(dir.path(), Arc::new(FixedClock), Vec::new());
+        std::fs::create_dir_all(store.vpns_yaml.parent().expect("parent")).expect("mkdir");
+        let initial_yaml = r#"default: corp
+socks_proxy: "127.0.0.1:1080"
+custom_top_level: "keep-top"
+profiles:
+  - id: corp
+    driver: openvpn
+    domains: ["corp.example"]
+  - id: legacy-wg
+    driver: wireguard
+    custom_note: "keep-profile-extra"
+    wg_config: |
+      [Interface]
+      PrivateKey = INLINE_WG_PRIV_KEY
+      Address = 10.77.0.2/32
+      [Peer]
+      PublicKey = INLINE_WG_PEER_PUB
+      Endpoint = wg.legacy.example:51820
+      AllowedIPs = 10.77.0.0/16
+  - id: ts-legacy
+    driver: tailscale
+    auth_key: "tskey-auth-legacy-secret"
+"#;
+        std::fs::write(&store.vpns_yaml, initial_yaml).expect("write vpns.yaml");
+
+        // Editing `corp` must preserve top-level `socks_proxy`/`custom_top_level` and
+        // `legacy-wg`'s inline `wg_config`/`custom_note`.
+        let mut edit_corp = blank_upsert("corp");
+        edit_corp.domains = Some(vec!["corp.example".into(), "eng.corp.example".into()]);
+        store.upsert(edit_corp).await.expect("edit corp");
+
+        let reloaded =
+            crate::vpn_profiles_io::load_multi_config(&store.vpns_yaml).expect("reload vpns.yaml");
+        assert_eq!(reloaded.socks_proxy, "127.0.0.1:1080");
+        assert_eq!(
+            reloaded
+                .extra
+                .get("custom_top_level")
+                .and_then(Value::as_str),
+            Some("keep-top")
+        );
+        let legacy_wg = reloaded
+            .profiles
+            .iter()
+            .find(|p| p.id == "legacy-wg")
+            .expect("legacy-wg preserved");
+        assert_eq!(
+            legacy_wg.extra.get("custom_note").and_then(Value::as_str),
+            Some("keep-profile-extra")
+        );
+        assert!(
+            legacy_wg
+                .extra
+                .get("wg_config")
+                .and_then(Value::as_str)
+                .is_some_and(|s| s.contains("INLINE_WG_PEER_PUB"))
+        );
+
+        // `build_netd_profile_and_secrets` must fall back to inline `wg_config` and `auth_key`.
+        let (wg_req, wg_secrets) = store
+            .build_netd_profile_and_secrets(legacy_wg, false, None)
+            .expect("build netd from inline wg_config");
+        assert_eq!(
+            wg_req
+                .meta
+                .config
+                .get("peer_public_key")
+                .and_then(Value::as_str),
+            Some("INLINE_WG_PEER_PUB")
+        );
+        assert_eq!(
+            wg_secrets.get("wg_private_key").map(String::as_str),
+            Some("INLINE_WG_PRIV_KEY")
+        );
+
+        let ts_legacy = reloaded
+            .profiles
+            .iter()
+            .find(|p| p.id == "ts-legacy")
+            .expect("ts-legacy preserved");
+        let (_, ts_secrets) = store
+            .build_netd_profile_and_secrets(ts_legacy, false, None)
+            .expect("build netd from inline ts auth_key");
+        assert_eq!(
+            ts_secrets.get("ts_auth_key").map(String::as_str),
+            Some("tskey-auth-legacy-secret")
+        );
+
+        // Replacing `legacy-wg` config clears stale inline `wg_config` while keeping `custom_note`.
+        let mut replace_wg = blank_upsert("legacy-wg");
+        replace_wg.config_content = Some(
+            "[Interface]\nPrivateKey = NEW_PRIV\nAddress = 10.78.0.2/32\n[Peer]\nPublicKey = NEW_PUB\nEndpoint = wg2.example:51820\nAllowedIPs = 10.78.0.0/16\n"
+                .into(),
+        );
+        store
+            .upsert(replace_wg)
+            .await
+            .expect("replace legacy-wg config");
+        let after_replace = crate::vpn_profiles_io::load_multi_config(&store.vpns_yaml)
+            .expect("reload after replace");
+        let replaced_wg = after_replace
+            .profiles
+            .iter()
+            .find(|p| p.id == "legacy-wg")
+            .expect("legacy-wg present");
+        assert!(!replaced_wg.extra.contains_key("wg_config"));
+        assert_eq!(
+            replaced_wg.extra.get("custom_note").and_then(Value::as_str),
+            Some("keep-profile-extra")
+        );
+    }
+
+    #[tokio::test]
+    async fn connect_via_netd_is_idempotent_when_connected_or_needs_code() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let netd_http = Arc::new(FakeNetdHttp::with_challenge_for("mfa-vpn"));
+        let mut store = HostVpnProfileStore::new(dir.path(), Arc::new(FixedClock), Vec::new());
+        store.netd_client = NetdClient::new(dir.path().join("netd.sock"), netd_http.clone());
+
+        let mut direct_req = blank_upsert("direct-vpn");
+        direct_req.driver = Some(VpnDriver::OpenVpn);
+        direct_req.target = Some("vpn.direct.example:1194".into());
+        store.upsert(direct_req).await.expect("upsert direct-vpn");
+
+        let (first, _) = store
+            .connect(ProfileConnectRequest {
+                id: "direct-vpn".into(),
+                code: None,
+                attempt_id: None,
+                password_override: None,
+            })
+            .await
+            .expect("first connect");
+        assert_eq!(first.state, "connected");
+        assert_eq!(
+            netd_http.state.lock().expect("lock").connect_secrets.len(),
+            1
+        );
+
+        // Second connect on already-connected profile makes ZERO extra /connect calls.
+        let (second, _) = store
+            .connect(ProfileConnectRequest {
+                id: "direct-vpn".into(),
+                code: None,
+                attempt_id: None,
+                password_override: None,
+            })
+            .await
+            .expect("second connect");
+        assert_eq!(second.state, "connected");
+        assert_eq!(
+            netd_http.state.lock().expect("lock").connect_secrets.len(),
+            1
+        );
+
+        let mut mfa_req = blank_upsert("mfa-vpn");
+        mfa_req.driver = Some(VpnDriver::OpenVpn);
+        mfa_req.target = Some("vpn.mfa.example:1194".into());
+        store.upsert(mfa_req).await.expect("upsert mfa-vpn");
+
+        let (needs_code, _) = store
+            .connect(ProfileConnectRequest {
+                id: "mfa-vpn".into(),
+                code: None,
+                attempt_id: None,
+                password_override: None,
+            })
+            .await
+            .expect("mfa initial connect");
+        assert_eq!(needs_code.state, "needs_code");
+        assert_eq!(
+            netd_http.state.lock().expect("lock").connect_secrets.len(),
+            2
+        );
+
+        // Second connect on needs_code profile makes ZERO extra /connect calls.
+        let (still_needs_code, _) = store
+            .connect(ProfileConnectRequest {
+                id: "mfa-vpn".into(),
+                code: None,
+                attempt_id: None,
+                password_override: None,
+            })
+            .await
+            .expect("mfa idempotent reconnect");
+        assert_eq!(still_needs_code.state, "needs_code");
+        assert_eq!(
+            netd_http.state.lock().expect("lock").connect_secrets.len(),
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn sync_netd_preserves_native_fields_sets_expected_revision_and_disconnects_on_spec_change()
+     {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let netd_http = Arc::new(FakeNetdHttp::default());
+        let mut store = HostVpnProfileStore::new(dir.path(), Arc::new(FixedClock), Vec::new());
+        store.netd_client = NetdClient::new(dir.path().join("netd.sock"), netd_http.clone());
+
+        let mut req = blank_upsert("corp");
+        req.driver = Some(VpnDriver::OpenVpn);
+        req.target = Some("vpn1.corp.example:1194".into());
+        req.make_default = true;
+        store.upsert(req).await.expect("upsert corp");
+
+        store
+            .connect(ProfileConnectRequest {
+                id: "corp".into(),
+                code: None,
+                attempt_id: None,
+                password_override: None,
+            })
+            .await
+            .expect("connect corp");
+
+        // Seed native-only fields on the live sw-netd profile.
+        let seeded_rev = {
+            let mut st = netd_http.state.lock().expect("lock");
+            let prof = st.profiles.get_mut("corp").expect("corp in netd");
+            prof.meta.allow_hosts = vec!["10.40.0.10".into(), "db.corp.example".into()];
+            prof.meta.kill_switch = true;
+            prof.meta.auto_reconnect = true;
+            prof.meta.dns_mode = Some("split".into());
+            prof.meta
+                .secret_refs
+                .insert("password".into(), "op://vault/vpn".into());
+            prof.meta.revision
+        };
+
+        // switch_default preserves native fields and sends expected_revision.
+        store
+            .switch_default("corp")
+            .await
+            .expect("switch_default corp");
+        let rev_after_switch = {
+            let st = netd_http.state.lock().expect("lock");
+            let prof = &st.profiles["corp"];
+            assert_eq!(prof.meta.allow_hosts, vec!["10.40.0.10", "db.corp.example"]);
+            assert!(prof.meta.kill_switch);
+            assert!(prof.meta.auto_reconnect);
+            assert_eq!(prof.meta.dns_mode.as_deref(), Some("split"));
+            assert_eq!(
+                prof.meta.secret_refs.get("password").map(String::as_str),
+                Some("op://vault/vpn")
+            );
+            assert_eq!(
+                st.put_expected_revisions.last(),
+                Some(&("corp".to_owned(), Some(seeded_rev)))
+            );
+            assert!(
+                st.put_idempotency_keys.iter().all(Option::is_some),
+                "all PUT requests should carry Idempotency-Key"
+            );
+            assert!(st.disconnected_ids.is_empty());
+            prof.meta.revision
+        };
+
+        // Changing endpoint on an active connected profile preserves native fields, sends
+        // expected_revision, and disconnects the stale session.
+        let mut change_ep = blank_upsert("corp");
+        change_ep.target = Some("vpn2.corp.example:1194".into());
+        store.upsert(change_ep).await.expect("change endpoint");
+
+        let st = netd_http.state.lock().expect("lock");
+        let prof = &st.profiles["corp"];
+        assert_eq!(
+            prof.meta.endpoint.as_deref(),
+            Some("vpn2.corp.example:1194")
+        );
+        assert_eq!(prof.meta.allow_hosts, vec!["10.40.0.10", "db.corp.example"]);
+        assert!(prof.meta.kill_switch);
+        assert_eq!(
+            st.put_expected_revisions.last(),
+            Some(&("corp".to_owned(), Some(rev_after_switch)))
+        );
+        assert_eq!(st.disconnected_ids, vec!["corp"]);
+        assert!(
+            st.disconnect_idempotency_keys.iter().all(Option::is_some),
+            "disconnect requests should carry Idempotency-Key"
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_and_disconnect_propagate_live_daemon_errors_and_preserve_vpns_yaml() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let netd_http = Arc::new(FakeNetdHttp::default());
+        let mut store = HostVpnProfileStore::new(dir.path(), Arc::new(FixedClock), Vec::new());
+        store.netd_client = NetdClient::new(dir.path().join("netd.sock"), netd_http.clone());
+
+        let mut req = blank_upsert("corp");
+        req.driver = Some(VpnDriver::OpenVpn);
+        req.config_content = Some("client\nremote vpn.corp.example 1194\n".into());
+        store.upsert(req).await.expect("upsert corp");
+        assert!(store.state_dir.join("profiles").join("corp").exists());
+
+        netd_http.state.lock().expect("lock").fail_disconnect = true;
+        let disc_err = store
+            .disconnect("corp")
+            .await
+            .expect_err("disconnect failure must propagate");
+        assert!(disc_err.contains("forced disconnect error"), "{disc_err}");
+
+        netd_http.state.lock().expect("lock").fail_delete = true;
+        let del_err = store
+            .delete("corp")
+            .await
+            .expect_err("delete failure must propagate");
+        assert!(del_err.contains("forced delete error"), "{del_err}");
+
+        // vpns.yaml and profile_dir must remain intact and retryable after delete failure.
+        let cfg =
+            crate::vpn_profiles_io::load_multi_config(&store.vpns_yaml).expect("load vpns.yaml");
+        assert!(
+            cfg.profiles.iter().any(|p| p.id == "corp"),
+            "vpns.yaml must retain corp after failed live delete"
+        );
+        assert!(
+            store.state_dir.join("profiles").join("corp").exists(),
+            "profile dir must remain intact after failed live delete"
+        );
+
+        // Retry succeeds once the daemon stops failing.
+        netd_http.state.lock().expect("lock").fail_delete = false;
+        let (deleted, after) = store.delete("corp").await.expect("retry delete");
+        assert!(deleted);
+        assert!(after.is_empty());
+        assert!(!store.state_dir.join("profiles").join("corp").exists());
+    }
+
+    #[tokio::test]
+    async fn wireguard_openconnect_normalization_and_partial_wireguard_skip() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let netd_http = Arc::new(FakeNetdHttp::default());
+        let mut store = HostVpnProfileStore::new(dir.path(), Arc::new(FixedClock), Vec::new());
+        store.netd_client = NetdClient::new(dir.path().join("netd.sock"), netd_http.clone());
+
+        // WireGuard: gateway routes stored in `compat_gateway_routes` separately from peer
+        // `allowed_ips`, and non-IP DNS moved to `domains`.
+        let mut wg_req = blank_upsert("wg-norm");
+        wg_req.driver = Some(VpnDriver::WireGuard);
+        wg_req.config_content = Some(
+            "[Interface]\nPrivateKey = K\nAddress = 10.80.0.2/32\n[Peer]\nPublicKey = WG_PUB\nEndpoint = wg.norm.example:51820\nAllowedIPs = 10.80.0.0/16\n"
+                .into(),
+        );
+        wg_req.routes = Some(vec!["10.99.0.0/24".into()]);
+        wg_req.dns = Some(vec!["10.80.0.1".into(), "internal.norm.example".into()]);
+        store.upsert(wg_req).await.expect("upsert wg-norm");
+        {
+            let st = netd_http.state.lock().expect("lock");
+            let meta = &st.profiles["wg-norm"].meta;
+            assert_eq!(
+                meta.config.get("allowed_ips"),
+                Some(&json!(["10.80.0.0/16"]))
+            );
+            assert_eq!(
+                meta.config.get("compat_gateway_routes"),
+                Some(&json!(["10.99.0.0/24", "10.80.0.0/16"]))
+            );
+            assert_eq!(meta.dns_servers, vec!["10.80.0.1"]);
+            assert!(meta.domains.iter().any(|d| d == "internal.norm.example"));
+            assert!(meta.routes.iter().any(|r| r == "10.99.0.0/24"));
+            assert!(meta.routes.iter().any(|r| r == "10.80.0.0/16"));
+        }
+
+        // Bare host IP routes in declarative/legacy profiles normalize to /32.
+        let bare_route_prof = StoredConfigProfile::from_config_profile(
+            "bare-route".into(),
+            &sw_config::VpnProfile {
+                driver: sw_config::VpnDriver::OpenVpn,
+                routes: vec!["10.99.0.5".into()],
+                ..sw_config::VpnProfile::default()
+            },
+        );
+        let (bare_req, _) = store
+            .build_netd_profile_and_secrets(&bare_route_prof, false, None)
+            .expect("normalize bare host route");
+        assert_eq!(bare_req.meta.routes, vec!["10.99.0.5/32"]);
+        assert_eq!(
+            bare_req.meta.config.get("compat_gateway_routes"),
+            Some(&json!(["10.99.0.5/32"]))
+        );
+
+        // OpenConnect: loopback endpoint -> config["socks_addr"], bare hostname -> https://...
+        let mut oc_socks = blank_upsert("oc-socks");
+        oc_socks.driver = Some(VpnDriver::OpenConnect);
+        oc_socks.target = Some("127.0.0.1:1080".into());
+        store.upsert(oc_socks).await.expect("upsert oc-socks");
+
+        let mut oc_host = blank_upsert("oc-host");
+        oc_host.driver = Some(VpnDriver::OpenConnect);
+        oc_host.target = Some("vpn.oc.example:443".into());
+        store.upsert(oc_host).await.expect("upsert oc-host");
+        {
+            let st = netd_http.state.lock().expect("lock");
+            let socks_meta = &st.profiles["oc-socks"].meta;
+            assert!(socks_meta.endpoint.is_none());
+            assert_eq!(
+                socks_meta.config.get("socks_addr").and_then(Value::as_str),
+                Some("127.0.0.1:1080")
+            );
+            let host_meta = &st.profiles["oc-host"].meta;
+            assert_eq!(
+                host_meta.endpoint.as_deref(),
+                Some("https://vpn.oc.example:443")
+            );
+        }
+
+        // Partial/metadata-only WireGuard upsert (missing config file on disk) skips pushing to
+        // live sw-netd cleanly instead of failing upsert.
+        let missing_wg = StoredConfigProfile::from_config_profile(
+            "wg-decl-missing".into(),
+            &sw_config::VpnProfile {
+                driver: sw_config::VpnDriver::WireGuard,
+                config_file: Some(dir.path().join("does-not-exist.conf").display().to_string()),
+                domains: vec!["decl.example".into()],
+                enabled: true,
+                ..sw_config::VpnProfile::default()
+            },
+        );
+        store.declarative_profiles.push(missing_wg);
+        let mut bind_only = blank_upsert("wg-decl-missing");
+        bind_only.password_binding = Some("wg-pass".into());
+        store
+            .upsert(bind_only)
+            .await
+            .expect("partial WireGuard binding-only upsert should succeed");
+        assert!(
+            !netd_http
+                .state
+                .lock()
+                .expect("lock")
+                .profiles
+                .contains_key("wg-decl-missing"),
+            "partial WireGuard without peer_public_key must not be pushed to sw-netd"
         );
     }
 }

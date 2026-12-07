@@ -10,9 +10,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use jiff::SignedDuration;
-use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
-use sw_compute::{Clock, HttpRequest, ProcessRequest, ProcessRunner, UnixHttp};
+use serde_json::json;
+use sw_compute::{Clock, ProcessRequest, ProcessRunner};
 use sw_family_vpn::gateway_ledger::{GATEWAY_STATE_SCHEMA_VERSION, allocate_local_gateway_slot};
 use sw_family_vpn::{
     BridgeSyncOptions, GatewayBridgeStatus, GatewayCapabilityCheck, GatewayHostSnapshot,
@@ -23,93 +22,15 @@ use sw_kernel::EffectFuture;
 
 use crate::tailscale_client::{DEFAULT_TAILSCALE_API_BASE, TailscaleClient};
 use crate::vpn_gateway_dns::{collect_gateway_owned_domains, select_active_gateway_target};
+use crate::vpn_gateway_netd::{
+    HelperGatewayResponse, StoredGatewayState, apply_placement_update, query_bridge_raw,
+    resolve_gateway_socket,
+};
 use crate::vpn_gateway_probes::{compute_verdicts, evaluate_local_bridge, run_reachability_probes};
+use crate::vpn_profiles::HostVpnProfileStore;
 use crate::vpn_profiles_helper::{
     HelperVersionResponse, evaluate_helper_version_response, query_helper_version_response,
 };
-
-fn default_gateway_schema_version() -> u32 {
-    GATEWAY_STATE_SCHEMA_VERSION
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-struct StoredGatewayState {
-    #[serde(default = "default_gateway_schema_version")]
-    schema_version: u32,
-    #[serde(default)]
-    placement: GatewayPlacement,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    active_gateway_ip: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    advertised_prefix: Option<String>,
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    owned_domains: BTreeSet<String>,
-    #[serde(default)]
-    ledger_seeded: bool,
-    #[serde(flatten)]
-    extra: BTreeMap<String, Value>,
-}
-
-#[derive(Debug, Clone, Default, Deserialize)]
-struct HelperGatewayResponse {
-    #[serde(default)]
-    enabled: bool,
-    #[serde(default)]
-    tailnet_ip: Option<String>,
-    #[serde(default)]
-    auth_url: Option<String>,
-    #[serde(default)]
-    hostname: Option<String>,
-    #[serde(default)]
-    synthetic_prefix: Option<String>,
-    #[serde(default)]
-    split_dns_domains: Vec<String>,
-    #[serde(default)]
-    last_error: Option<String>,
-}
-
-impl HelperGatewayResponse {
-    fn into_status(self) -> GatewayBridgeStatus {
-        let non_empty = |v: Option<String>| v.filter(|s| !s.trim().is_empty());
-        GatewayBridgeStatus {
-            running: self.enabled,
-            tailnet_ip: non_empty(self.tailnet_ip),
-            auth_url: non_empty(self.auth_url),
-            hostname: non_empty(self.hostname),
-            synthetic_prefix: non_empty(self.synthetic_prefix),
-            last_error: non_empty(self.last_error),
-        }
-    }
-}
-
-fn apply_placement_update(
-    state: &mut StoredGatewayState,
-    placement: GatewayPlacement,
-    target_ip: Option<String>,
-    live_prefix: Option<String>,
-) {
-    let next_ip = if placement == GatewayPlacement::Off {
-        None
-    } else {
-        target_ip
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty())
-    };
-    let next_live_prefix = live_prefix
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty());
-    let changed = state.placement != placement || state.active_gateway_ip != next_ip;
-    state.schema_version = GATEWAY_STATE_SCHEMA_VERSION;
-    state.placement = placement;
-    state.active_gateway_ip = next_ip;
-    if placement == GatewayPlacement::Off {
-        state.advertised_prefix = None;
-    } else if let Some(prefix) = next_live_prefix {
-        state.advertised_prefix = Some(prefix);
-    } else if changed {
-        state.advertised_prefix = None;
-    }
-}
 
 /// Host controller backing `vpn.gateway.reconcile.v1` and `vpn.gateway.verify.v1`.
 #[derive(Debug)]
@@ -118,12 +39,18 @@ pub(crate) struct HostVpnGatewayController {
     state_file: PathBuf,
     runner: Arc<dyn ProcessRunner>,
     clock: Arc<dyn Clock>,
+    profile_store: Arc<HostVpnProfileStore>,
     ts: TailscaleClient,
 }
 
 impl HostVpnGatewayController {
     #[must_use]
-    pub(crate) fn new(home: &Path, runner: Arc<dyn ProcessRunner>, clock: Arc<dyn Clock>) -> Self {
+    pub(crate) fn new(
+        home: &Path,
+        runner: Arc<dyn ProcessRunner>,
+        clock: Arc<dyn Clock>,
+        profile_store: Arc<HostVpnProfileStore>,
+    ) -> Self {
         let state_dir = crate::vpn::multi_state_dir(home);
         let state_file = state_dir.join("gateway.json");
         let api_base = std::env::var("SOMEWHERE_VPN_TAILSCALE_API_BASE")
@@ -135,18 +62,13 @@ impl HostVpnGatewayController {
             state_file,
             runner,
             clock,
+            profile_store,
             ts: TailscaleClient::new(api_base),
         }
     }
 
-    fn resolve_socket(&self) -> PathBuf {
-        [
-            crate::vpn::root_multi_socket(),
-            crate::vpn::legacy_multi_socket(&self.home),
-        ]
-        .into_iter()
-        .find(|p| p.exists())
-        .unwrap_or_else(|| crate::vpn::multi_socket(&self.home))
+    pub(crate) fn resolve_socket(&self) -> PathBuf {
+        resolve_gateway_socket(&self.home, self.profile_store.allow_host_root_socket)
     }
 
     async fn query_helper_version(&self) -> Result<HelperVersionResponse, String> {
@@ -160,44 +82,7 @@ impl HostVpnGatewayController {
         body: Option<Vec<u8>>,
         timeout_secs: i64,
     ) -> Result<HelperGatewayResponse, String> {
-        let socket = self.resolve_socket();
-        if !socket.exists() {
-            return Err(format!(
-                "multi-VPN helper socket {} is not running",
-                socket.display()
-            ));
-        }
-        let req = HttpRequest {
-            socket,
-            method: method.into(),
-            path: path.into(),
-            headers: if body.is_some() {
-                vec![("content-type".into(), "application/json".into())]
-            } else {
-                Vec::new()
-            },
-            body,
-            timeout: SignedDuration::from_secs(timeout_secs),
-            limit: 64 << 10,
-            transfer: sw_compute::Transfer::InMemory,
-        };
-        let resp = crate::http::UnixClient
-            .request(req)
-            .await
-            .map_err(|e| format!("multi-VPN helper {method} {path}: {e}"))?;
-        if resp.status >= 400 {
-            let text = String::from_utf8_lossy(&resp.body);
-            let msg = serde_json::from_str::<serde_json::Value>(&text)
-                .ok()
-                .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_owned))
-                .unwrap_or_else(|| text.trim().to_owned());
-            return Err(format!(
-                "multi-VPN helper returned HTTP {}: {msg}",
-                resp.status
-            ));
-        }
-        serde_json::from_slice(&resp.body)
-            .map_err(|e| format!("decode helper gateway response: {e}"))
+        query_bridge_raw(self.resolve_socket(), method, path, body, timeout_secs).await
     }
 
     async fn query_bridge(
@@ -405,6 +290,11 @@ impl VpnGatewayController for HostVpnGatewayController {
                     Ok(st) => Ok(st),
                     Err(_) => Ok(GatewayBridgeStatus::default()),
                 };
+            }
+            if !self.resolve_socket().exists()
+                || self.profile_store.probe_running_backend().await.is_none()
+            {
+                let _ = self.profile_store.ensure_backend_running().await?;
             }
             let mut body = json!({ "domains": opts.domains });
             if let Some(key) = opts.auth_key.filter(|s| !s.trim().is_empty()) {
@@ -808,8 +698,13 @@ mod tests {
         }
 
         let dir = tempfile::tempdir().expect("tempdir");
-        let ctrl =
-            HostVpnGatewayController::new(dir.path(), Arc::new(NoopRunner), Arc::new(FixedClock));
+        let clock: Arc<dyn Clock> = Arc::new(FixedClock);
+        let store = Arc::new(HostVpnProfileStore::new(
+            dir.path(),
+            clock.clone(),
+            Vec::new(),
+        ));
+        let ctrl = HostVpnGatewayController::new(dir.path(), Arc::new(NoopRunner), clock, store);
         let st = StoredGatewayState {
             schema_version: GATEWAY_STATE_SCHEMA_VERSION,
             placement: GatewayPlacement::LocalLinux,
@@ -956,5 +851,118 @@ mod tests {
         let verdicts = compute_verdicts(&checks);
         assert!(verdicts.ok);
         assert_eq!(verdicts.setup_verdict, "warn");
+    }
+
+    #[tokio::test]
+    async fn gateway_controller_resolves_user_netd_socket_and_recognizes_sw_net_v1_hello() {
+        use sw_compute::{HttpRequest, HttpResponse, ProcessError, UnixHttp};
+
+        #[derive(Debug)]
+        struct NoopRunner;
+        impl ProcessRunner for NoopRunner {
+            fn run(
+                &self,
+                _req: ProcessRequest,
+            ) -> EffectFuture<'_, Result<sw_compute::ProcessOutput, ProcessError>> {
+                Box::pin(async {
+                    Ok(sw_compute::ProcessOutput {
+                        status: 1,
+                        stdout: Vec::new(),
+                        stderr: Vec::new(),
+                        truncated: 0,
+                    })
+                })
+            }
+        }
+        #[derive(Debug)]
+        struct FixedClock;
+        impl Clock for FixedClock {
+            fn now(&self) -> jiff::Timestamp {
+                jiff::Timestamp::UNIX_EPOCH
+            }
+            fn sleep(&self, _d: SignedDuration) -> EffectFuture<'_, ()> {
+                Box::pin(async {})
+            }
+        }
+        #[derive(Debug)]
+        struct PureNetdHttp;
+        impl UnixHttp for PureNetdHttp {
+            fn request(
+                &self,
+                req: HttpRequest,
+            ) -> EffectFuture<'_, Result<HttpResponse, ProcessError>> {
+                Box::pin(async move {
+                    if req.method == "GET" && req.path == "/v1/version" {
+                        return Ok(HttpResponse {
+                            status: 404,
+                            body: Vec::new(),
+                            headers: Vec::new(),
+                        });
+                    }
+                    if req.method == "GET" && req.path == "/v1/hello" {
+                        return Ok(HttpResponse {
+                            status: 200,
+                            body: serde_json::to_vec(&json!({
+                                "protocol": sw_family_vpn::NETD_PROTOCOL,
+                                "daemon_instance_id": "netd-1",
+                                "seq": 1,
+                                "policy_rev": 1,
+                                "drivers": {}
+                            }))
+                            .expect("serialize hello"),
+                            headers: Vec::new(),
+                        });
+                    }
+                    Ok(HttpResponse {
+                        status: 404,
+                        body: Vec::new(),
+                        headers: Vec::new(),
+                    })
+                })
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let clock: Arc<dyn Clock> = Arc::new(FixedClock);
+        let store = Arc::new(HostVpnProfileStore::new(
+            dir.path(),
+            clock.clone(),
+            Vec::new(),
+        ));
+        let ctrl = HostVpnGatewayController::new(dir.path(), Arc::new(NoopRunner), clock, store);
+
+        let user_netd = crate::vpn::user_netd_socket(dir.path());
+        let legacy_multi = crate::vpn::legacy_multi_socket(dir.path());
+        // Default fallback before any socket exists prefers user_netd_socket.
+        assert_eq!(ctrl.resolve_socket(), user_netd);
+
+        // If only legacy_multi exists, resolves to legacy_multi.
+        std::fs::create_dir_all(legacy_multi.parent().expect("parent")).expect("mkdir");
+        std::fs::write(&legacy_multi, b"").expect("touch legacy");
+        assert_eq!(ctrl.resolve_socket(), legacy_multi);
+
+        // Once user_netd_socket exists, it takes priority over legacy_multi_socket.
+        std::fs::create_dir_all(user_netd.parent().expect("parent")).expect("mkdir");
+        std::fs::write(&user_netd, b"").expect("touch user_netd");
+        assert_eq!(ctrl.resolve_socket(), user_netd);
+
+        // Pure sw.net.v1 socket returning 404 on /v1/version and 200 on /v1/hello is recognized
+        // as protocol v2+ capable with expected features.
+        let ver = crate::vpn_profiles_helper::query_helper_version_response_with(
+            &PureNetdHttp,
+            user_netd,
+        )
+        .await
+        .expect("query sw.net.v1 hello");
+        assert_eq!(ver.protocol, 2);
+        assert!(ver.features.iter().any(|f| f == "bound_egress"));
+        assert!(ver.features.iter().any(|f| f == "event_self_heal"));
+        assert!(ver.features.iter().any(|f| f == "gateway_v1"));
+
+        let (proto, warning, checks) = evaluate_helper_version_response(Ok(ver));
+        assert_eq!(proto, 2);
+        assert!(warning.is_none());
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0].state, "ok");
     }
 }

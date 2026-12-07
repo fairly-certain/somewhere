@@ -57,9 +57,16 @@ pub fn legacy_multi_socket(home: &Path) -> PathBuf {
     multi_state_dir(home).join("control.sock")
 }
 
-/// Neutral Somewhere `sw-netd` state directory under `home` (`~/.local/state/somewhere/netd`).
+/// Neutral Somewhere `sw-netd` state directory under `home`
+/// (`$XDG_STATE_HOME/somewhere/netd` when `home == $HOME`, else `~/.local/state/somewhere/netd`).
 #[must_use]
 pub fn netd_state_dir(home: &Path) -> PathBuf {
+    if let Some(xdg) = std::env::var_os("XDG_STATE_HOME")
+        .filter(|v| !v.is_empty() && v.to_str().is_none_or(|s| !s.trim().is_empty()))
+        && std::env::var_os("HOME").is_some_and(|h| Path::new(&h) == home)
+    {
+        return PathBuf::from(xdg).join("somewhere").join("netd");
+    }
     home.join(".local")
         .join("state")
         .join("somewhere")
@@ -196,6 +203,7 @@ pub fn reach(
         home,
         runner.clone(),
         clock.clone(),
+        profile_store.clone(),
     ));
     let pack_source = roles.map(|r| {
         Arc::new(crate::vpn_packs::HostVpnPackSource::new(r, config))

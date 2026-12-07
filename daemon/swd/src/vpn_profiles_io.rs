@@ -1,8 +1,10 @@
 //! On-disk config and private auth models for [`crate::vpn_profiles::HostVpnProfileStore`].
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use sw_family_vpn::VpnDriver;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -17,6 +19,8 @@ pub(crate) struct MultiConfigFile {
     pub(crate) control_sock: String,
     #[serde(default)]
     pub(crate) profiles: Vec<StoredConfigProfile>,
+    #[serde(default, flatten)]
+    pub(crate) extra: BTreeMap<String, Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -65,6 +69,8 @@ pub(crate) struct StoredConfigProfile {
     pub(crate) priority: i32,
     #[serde(default = "default_true")]
     pub(crate) enabled: bool,
+    #[serde(default, flatten)]
+    pub(crate) extra: BTreeMap<String, Value>,
 }
 
 fn default_true() -> bool {
@@ -111,6 +117,7 @@ impl StoredConfigProfile {
             mtu: None,
             priority: prof.priority,
             enabled: prof.enabled,
+            extra: BTreeMap::new(),
         }
     }
 }

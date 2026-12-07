@@ -455,6 +455,12 @@ impl VpnProfileStore for HostVpnProfileStore {
                     .or_else(|| ex.and_then(|e| e.password_binding.clone()))
             };
 
+            let mut extra = ex.map(|e| e.extra.clone()).unwrap_or_default();
+            if req.config_content.is_some() || req.config_file.is_some() {
+                extra.remove("ovpn");
+                extra.remove("wg_config");
+            }
+
             let stored = StoredConfigProfile {
                 id: id.clone(),
                 driver,
@@ -483,6 +489,7 @@ impl VpnProfileStore for HostVpnProfileStore {
                 mtu,
                 priority: req.priority.unwrap_or_else(|| ex.map_or(0, |e| e.priority)),
                 enabled: req.enabled.unwrap_or_else(|| ex.is_none_or(|e| e.enabled)),
+                extra,
             };
 
             cfg.profiles.retain(|p| p.id != id);
@@ -518,29 +525,22 @@ impl VpnProfileStore for HostVpnProfileStore {
         Box::pin(async move {
             let _guard = self.write_lock.lock().await;
             let mut cfg = self.load_file()?;
-            let before = cfg.profiles.len();
-            cfg.profiles.retain(|p| p.id != id);
-            let existed = cfg.profiles.len() < before;
-            if cfg.default == id {
-                cfg.default = cfg
-                    .profiles
-                    .first()
-                    .map(|p| p.id.clone())
-                    .unwrap_or_default();
-            }
+            let existed = cfg.profiles.iter().any(|p| p.id == id);
             if existed {
+                let netd_after_delete = self.delete_via_backend(&id).await?;
+                cfg.profiles.retain(|p| p.id != id);
+                if cfg.default == id {
+                    cfg.default = cfg
+                        .profiles
+                        .first()
+                        .map(|p| p.id.clone())
+                        .unwrap_or_default();
+                }
                 self.save_file(&cfg)?;
-                match self.probe_running_backend().await {
-                    Some(ActiveVpnBackend::Netd(netd)) => {
-                        let _ = netd.delete_profile(&id, None).await;
-                        if !cfg.default.is_empty() {
-                            let _ = self.sync_netd_default(&netd, &cfg, &cfg.default).await;
-                        }
-                    }
-                    Some(ActiveVpnBackend::LegacyMulti(gw)) => {
-                        let _ = gw.control("remove", &id).await;
-                    }
-                    None => {}
+                if let Some(netd) = netd_after_delete
+                    && !cfg.default.is_empty()
+                {
+                    let _ = self.sync_netd_default(&netd, &cfg, &cfg.default).await;
                 }
                 let dir = self.profile_dir(&id);
                 if dir.exists() {
@@ -593,6 +593,11 @@ impl VpnProfileStore for HostVpnProfileStore {
         })
     }
 
+    fn live_profile(&self, id: &str) -> EffectFuture<'_, Option<LiveProfileStatus>> {
+        let id = id.to_owned();
+        Box::pin(async move { self.fetch_live_statuses().await.remove(&id) })
+    }
+
     fn disconnect(
         &self,
         id: &str,
@@ -603,15 +608,7 @@ impl VpnProfileStore for HostVpnProfileStore {
             let stored = self
                 .find_profile(&cfg, &id)
                 .ok_or_else(|| format!("unknown VPN profile {id:?}"))?;
-            match self.probe_running_backend().await {
-                Some(ActiveVpnBackend::Netd(netd)) => {
-                    let _ = netd.disconnect_profile(&id, None, None).await;
-                }
-                Some(ActiveVpnBackend::LegacyMulti(gw)) => {
-                    let _ = gw.control("down", &id).await;
-                }
-                None => {}
-            }
+            self.disconnect_via_backend(&id).await?;
             let rows = self.list_rows(&cfg).await;
             let row = rows
                 .iter()

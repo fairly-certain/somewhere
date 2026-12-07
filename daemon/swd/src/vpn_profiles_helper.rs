@@ -57,9 +57,16 @@ impl HelperVersionResponse {
 pub(crate) async fn query_helper_version_response(
     socket: PathBuf,
 ) -> Result<HelperVersionResponse, String> {
-    let resp = crate::http::UnixClient
+    query_helper_version_response_with(&crate::http::UnixClient, socket).await
+}
+
+pub(crate) async fn query_helper_version_response_with(
+    http: &dyn UnixHttp,
+    socket: PathBuf,
+) -> Result<HelperVersionResponse, String> {
+    let resp = http
         .request(sw_compute::HttpRequest {
-            socket,
+            socket: socket.clone(),
             method: "GET".into(),
             path: "/v1/version".into(),
             headers: Vec::new(),
@@ -71,6 +78,32 @@ pub(crate) async fn query_helper_version_response(
         .await
         .map_err(|e| format!("multi-vpn socket unreachable: {e}"))?;
     if resp.status == 404 {
+        if let Ok(hello) = http
+            .request(sw_compute::HttpRequest {
+                socket,
+                method: "GET".into(),
+                path: "/v1/hello".into(),
+                headers: Vec::new(),
+                body: None,
+                timeout: jiff::SignedDuration::from_secs(3),
+                limit: 64 << 10,
+                transfer: sw_compute::Transfer::InMemory,
+            })
+            .await
+            && hello.status == 200
+            && serde_json::from_slice::<sw_family_vpn::NetdHello>(&hello.body)
+                .is_ok_and(|h| h.protocol == sw_family_vpn::NETD_PROTOCOL)
+        {
+            return Ok(HelperVersionResponse {
+                protocol: 2,
+                features: vec![
+                    "bound_egress".into(),
+                    "event_self_heal".into(),
+                    "gateway_v1".into(),
+                ],
+                ..HelperVersionResponse::default()
+            });
+        }
         return Ok(HelperVersionResponse {
             protocol: 1,
             ..HelperVersionResponse::default()
@@ -423,6 +456,24 @@ impl HostVpnProfileStore {
         Ok((log_path, log_file, log_err))
     }
 
+    pub(crate) async fn wait_multi_ready(
+        &self,
+        gw: &MultiGateway,
+        timeout_secs: i64,
+        step_ms: i64,
+    ) -> bool {
+        let deadline = self.clock.now() + jiff::SignedDuration::from_secs(timeout_secs);
+        while self.clock.now() < deadline {
+            if gw.list().await.is_ok() {
+                return true;
+            }
+            self.clock
+                .sleep(jiff::SignedDuration::from_millis(step_ms))
+                .await;
+        }
+        false
+    }
+
     pub(crate) async fn ensure_multi_running(&self) -> Result<MultiGateway, String> {
         let gw = self.active_gateway();
         if gw.list().await.is_ok() {
@@ -430,16 +481,12 @@ impl HostVpnProfileStore {
         }
         // NEVER spawn an unprivileged user-mode helper when the root LaunchDaemon / systemd
         // unit is installed; wait with backoff up to 15s for the root service to come up.
-        if crate::vpn::is_root_multi_helper_installed() {
-            let deadline = self.clock.now() + jiff::SignedDuration::from_secs(15);
-            while self.clock.now() < deadline {
-                let probed = self.active_gateway();
-                if probed.list().await.is_ok() {
-                    return Ok(probed);
-                }
-                self.clock
-                    .sleep(jiff::SignedDuration::from_millis(250))
-                    .await;
+        if self.allow_host_root_socket && crate::vpn::is_root_multi_helper_installed() {
+            let root_gw = self
+                .multi_gateway
+                .with_socket(crate::vpn::root_multi_socket());
+            if self.wait_multi_ready(&root_gw, 15, 250).await {
+                return Ok(root_gw);
             }
             return Err(format!(
                 "privileged multi-VPN helper is installed but {} did not answer within 15s; check service logs or run `{HELPER_INSTALL_CMD}`",
@@ -468,14 +515,8 @@ impl HostVpnProfileStore {
         let _child = crate::spawn_tokio(&mut cmd)
             .map_err(|e| format!("spawn {} multi: {e}", bin.display()))?;
 
-        let deadline = self.clock.now() + jiff::SignedDuration::from_secs(6);
-        while self.clock.now() < deadline {
-            if self.multi_gateway.list().await.is_ok() {
-                return Ok(self.multi_gateway.clone());
-            }
-            self.clock
-                .sleep(jiff::SignedDuration::from_millis(150))
-                .await;
+        if self.wait_multi_ready(&self.multi_gateway, 6, 150).await {
+            return Ok(self.multi_gateway.clone());
         }
         Err(format!(
             "sw-vpnd multi did not start on {}; check {}",

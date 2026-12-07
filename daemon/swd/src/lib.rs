@@ -75,12 +75,14 @@ pub mod vpn;
 pub mod vpn_discover;
 mod vpn_gateway;
 mod vpn_gateway_dns;
+mod vpn_gateway_netd;
 mod vpn_gateway_probes;
 mod vpn_packs;
 pub mod vpn_profiles;
 mod vpn_profiles_helper;
 mod vpn_profiles_io;
 mod vpn_profiles_netd;
+mod vpn_profiles_netd_sync;
 pub mod web_proxy;
 
 pub use activity::MachineActivityTracker;
