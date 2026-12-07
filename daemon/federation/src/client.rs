@@ -259,6 +259,24 @@ impl PeerClient {
         })
     }
 
+    /// Opens a content-addressed blob's 200 answer without reading its body, so the caller
+    /// streams it with `chunk()` and holds no whole blob in memory. `limit` bounds the whole
+    /// exchange, body included.
+    pub async fn blob_stream(
+        &self,
+        address: &str,
+        claim: &str,
+        digest: &str,
+        limit: Duration,
+    ) -> Result<Answer<reqwest::Response>, PeerError> {
+        let path = format!("/v1/peers/blobs/{}", utf8_percent(digest));
+        let get = reqwest::Method::GET;
+        let (_, body, _, identity) = self
+            .open(get, address, &path, Some(claim), &[], None, limit, &[200])
+            .await?;
+        Ok(Answer { body, identity })
+    }
+
     /// Reads the compact peer heartbeat metadata (including `node_role`, `account_scopes`,
     /// and `hlc`) from `address`.
     pub async fn heartbeat(
@@ -435,6 +453,39 @@ impl PeerClient {
         body: Option<Vec<u8>>,
         limit: Duration,
     ) -> Result<Raw, PeerError> {
+        let ok = &[200, 202, 204];
+        let (url, response, remote, identity) = self
+            .open(method, address, path, claim, headers, body, limit, ok)
+            .await?;
+        let status = response.status().as_u16();
+        let body = response.bytes().await.map_err(|e| PeerError::Unreachable {
+            address: url.clone(),
+            message: chain(&e),
+        })?;
+        Ok(Raw {
+            url,
+            status,
+            body: body.to_vec(),
+            identity,
+            remote,
+        })
+    }
+
+    /// Sends one request to a peer route and answers its URL, its response with the body
+    /// unread, the connection's remote address and who answered, which the host's
+    /// `tailscaled` names. A status outside `accepted` is refused as [`refusal`] reads it.
+    #[allow(clippy::too_many_arguments)]
+    async fn open(
+        &self,
+        method: reqwest::Method,
+        address: &str,
+        path: &str,
+        claim: Option<&str>,
+        headers: &[(&str, &str)],
+        body: Option<Vec<u8>>,
+        limit: Duration,
+        accepted: &[u16],
+    ) -> Result<(String, reqwest::Response, SocketAddr, PeerIdentity), PeerError> {
         let url = format!("{}{path}", self.base(address).await?);
         let mut request = self.http.request(method, &url).timeout(limit);
         if let Some(claim) = claim {
@@ -472,41 +523,9 @@ impl PeerClient {
                 message: "the connection gave no remote address".into(),
             })?;
         let status = response.status().as_u16();
-        let body = response.bytes().await.map_err(|e| PeerError::Unreachable {
-            address: url.clone(),
-            message: chain(&e),
-        })?;
-        if !matches!(status, 200 | 202 | 204) {
-            let refused: Option<wire::ErrorResponse> = serde_json::from_slice(&body).ok();
-            let (code, reason, message) = refused
-                .map(|r| {
-                    (
-                        r.error.code.to_string(),
-                        r.error.reason.unwrap_or_default(),
-                        r.error.message,
-                    )
-                })
-                .unwrap_or_else(|| {
-                    (
-                        String::new(),
-                        String::new(),
-                        String::from_utf8_lossy(&body).into_owned(),
-                    )
-                });
-            if status == 410 {
-                return Err(PeerError::Expired {
-                    address: url,
-                    reason,
-                    message,
-                });
-            }
-            return Err(PeerError::Refused {
-                address: url,
-                status,
-                code,
-                reason,
-                message,
-            });
+        if !accepted.contains(&status) {
+            let body = response.bytes().await.unwrap_or_default();
+            return Err(refusal(url, status, &body));
         }
         let identity = self
             .api
@@ -517,13 +536,33 @@ impl PeerClient {
                 source,
             })?
             .identity();
-        Ok(Raw {
-            url,
-            status,
-            body: body.to_vec(),
-            identity,
-            remote,
-        })
+        Ok((url, response, remote, identity))
+    }
+}
+
+/// A refused answer's error: [`PeerError::Expired`] for 410, else [`PeerError::Refused`],
+/// with the refusal's code, reason and message when its body is the wire's error.
+fn refusal(address: String, status: u16, body: &[u8]) -> PeerError {
+    let e = serde_json::from_slice::<wire::ErrorResponse>(body).ok();
+    let code = e.as_ref().map(|e| e.error.code.to_string());
+    let code = code.unwrap_or_default();
+    let reason = e.as_ref().and_then(|e| e.error.reason.clone());
+    let reason = reason.unwrap_or_default();
+    let lossy = || String::from_utf8_lossy(body).into_owned();
+    let message = e.map_or_else(lossy, |e| e.error.message);
+    if status == 410 {
+        return PeerError::Expired {
+            address,
+            reason,
+            message,
+        };
+    }
+    PeerError::Refused {
+        address,
+        status,
+        code,
+        reason,
+        message,
     }
 }
 

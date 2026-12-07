@@ -508,14 +508,10 @@ pub(crate) fn peer_sync_router(federation: std::sync::Arc<crate::Federation>) ->
     use axum::http::{HeaderMap, StatusCode};
     use axum::response::{IntoResponse, Response};
     use axum::routing::{get, post};
-    use axum::{Json, Router};
+    use axum::{Extension, Json, Router};
 
-    fn claimed_header(headers: &HeaderMap) -> Option<sw_contract::DaemonId> {
-        headers
-            .get(crate::client::CLAIM_HEADER)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| serde_json::from_value(serde_json::Value::String(v.to_owned())).ok())
-    }
+    use crate::PeerEvidence;
+    use crate::peer_evidence::authenticate;
 
     async fn peer_heartbeat(State(fed): State<std::sync::Arc<crate::Federation>>) -> Response {
         match handle_heartbeat(&fed).await {
@@ -527,12 +523,10 @@ pub(crate) fn peer_sync_router(federation: std::sync::Arc<crate::Federation>) ->
     async fn peer_digest(
         State(fed): State<std::sync::Arc<crate::Federation>>,
         ConnectInfo(remote): ConnectInfo<SocketAddr>,
+        evidence: Option<Extension<PeerEvidence>>,
         headers: HeaderMap,
     ) -> Response {
-        let routes = crate::PeerRoutes::new(fed.clone());
-        let claimed = claimed_header(&headers);
-        if routes
-            .enrolled(remote, claimed.as_ref(), None)
+        if authenticate(&fed, evidence, remote, &headers, None)
             .await
             .is_err()
         {
@@ -544,13 +538,11 @@ pub(crate) fn peer_sync_router(federation: std::sync::Arc<crate::Federation>) ->
     async fn peer_sync(
         State(fed): State<std::sync::Arc<crate::Federation>>,
         ConnectInfo(remote): ConnectInfo<SocketAddr>,
+        evidence: Option<Extension<PeerEvidence>>,
         headers: HeaderMap,
         Json(req): Json<crate::wire::CrdtSyncRequest>,
     ) -> Response {
-        let routes = crate::PeerRoutes::new(fed.clone());
-        let claimed = claimed_header(&headers);
-        if routes
-            .enrolled(remote, claimed.as_ref(), None)
+        if authenticate(&fed, evidence, remote, &headers, None)
             .await
             .is_err()
         {

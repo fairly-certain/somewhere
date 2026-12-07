@@ -83,10 +83,27 @@ pub struct PeerIdentity {
 }
 
 impl PeerIdentity {
-    /// The identity as a refusal names it: `tailscale:<node>`.
+    /// The identity as a refusal names it: `tailscale:<node>` for a bare Tailscale stable
+    /// ID, else the carrier-namespaced node as it is (`iroh:<endpoint>`), never prefixed twice.
     pub fn named(&self) -> String {
-        format!("tailscale:{}", self.node)
+        canonical_node_id(&self.node)
     }
+}
+
+/// A node ID with its carrier scheme: a bare ID is a Tailscale stable ID, as every row
+/// enrolled before carriers were named holds it; a namespaced one is kept as it is.
+pub fn canonical_node_id(node: &str) -> String {
+    if node.contains(':') {
+        node.to_owned()
+    } else {
+        format!("tailscale:{node}")
+    }
+}
+
+/// Whether two node IDs name the same node on the same carrier: `nB` is `tailscale:nB`,
+/// and `iroh:nB` is neither.
+pub fn nodes_match(a: &str, b: &str) -> bool {
+    canonical_node_id(a) == canonical_node_id(b)
 }
 
 /// What a daemon says about itself: the contract's `PeerClaim` as the rules read it,
@@ -378,7 +395,7 @@ pub fn bind(
     let (standing, held) = standing(peers, &claim.daemon);
     match (standing, held) {
         (Standing::Enrolled | Standing::Revoked { .. }, Some(held)) => {
-            if held.node != presented.node {
+            if !nodes_match(&held.node, &presented.node) {
                 return Ok(duplicate(held, claim, presented, now));
             }
             if claim.epoch < held.epoch {
@@ -527,7 +544,7 @@ pub fn session(
     };
     match standing(peers, claimed) {
         (Standing::Unknown, _) | (_, None) => Session::Unenrolled,
-        (_, Some(held)) if held.node != presented.node => {
+        (_, Some(held)) if !nodes_match(&held.node, &presented.node) => {
             let quarantine = Quarantine {
                 claimed: claimed.to_owned(),
                 held_by: held.identity().named(),
@@ -874,6 +891,79 @@ mod tests {
             session(&[revoked], &node("nB", "b"), Some(B), at("04")),
             Session::Revoked(refusal) if refusal.reason == reason::SW_PEER_REVOKED
         ));
+    }
+
+    #[test]
+    fn node_ids_are_namespaced_by_carrier_and_never_collide_across_carriers() {
+        assert_eq!(canonical_node_id("nB"), "tailscale:nB");
+        assert_eq!(canonical_node_id("tailscale:nB"), "tailscale:nB");
+        assert_eq!(canonical_node_id("iroh:abc"), "iroh:abc");
+        assert_eq!(node("nB", "b").named(), "tailscale:nB");
+        assert_eq!(node("tailscale:nB", "b").named(), "tailscale:nB");
+        assert_eq!(node("iroh:abc", "b").named(), "iroh:abc");
+        assert!(nodes_match("nB", "tailscale:nB"));
+        assert!(nodes_match("tailscale:nB", "nB"));
+        assert!(nodes_match("nB", "nB"));
+        assert!(!nodes_match("iroh:nB", "nB"));
+        assert!(!nodes_match("iroh:nB", "tailscale:nB"));
+        assert!(!nodes_match("nA", "nB"));
+    }
+
+    #[test]
+    fn a_legacy_row_matches_its_namespaced_identity_and_no_other_carrier() {
+        let held = enrolled(
+            bind(
+                &[],
+                &claim(B, 3),
+                &node("nB", "b"),
+                &args(Some("b")),
+                Fresh::Any,
+                false,
+                at("00"),
+            )
+            .unwrap(),
+        );
+        let peers = vec![held.clone()];
+        assert_eq!(
+            session(&peers, &node("tailscale:nB", "b"), Some(B), at("01")),
+            Session::Peer(Box::new(held.clone()))
+        );
+        let again = bind(
+            &peers,
+            &claim(B, 4),
+            &node("tailscale:nB", "b"),
+            &args(Some("b")),
+            Fresh::Any,
+            false,
+            at("01"),
+        )
+        .unwrap();
+        assert!(matches!(again, Bound::Enrolled(_)));
+        match session(&peers, &node("iroh:nB", "b"), Some(B), at("02")) {
+            Session::Duplicate { quarantine, .. } => {
+                assert_eq!(quarantine.held_by, "tailscale:nB");
+                assert_eq!(quarantine.presented, "iroh:nB");
+            }
+            other => panic!("{other:?}"),
+        }
+        match bind(
+            &peers,
+            &claim(B, 9),
+            &node("iroh:nB", "b"),
+            &args(Some("b")),
+            Fresh::Any,
+            false,
+            at("03"),
+        )
+        .unwrap()
+        {
+            Bound::Duplicate { row, refusal } => {
+                assert_eq!(row.key(), format!("quarantine:iroh:nB:{B}"));
+                assert_eq!(refusal.reason, reason::SW_IDENTITY_DUPLICATE);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(held.standing(), Some(Standing::Enrolled));
     }
 
     #[test]

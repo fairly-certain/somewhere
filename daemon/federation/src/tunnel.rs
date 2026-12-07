@@ -17,12 +17,12 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use axum::Router;
 use axum::body::Body;
 use axum::extract::{ConnectInfo, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
+use axum::{Extension, Router};
 use hyper_util::rt::TokioIo;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
@@ -31,9 +31,10 @@ use sw_transport::errors;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 
-use crate::Federation;
-use crate::client::{CLAIM_HEADER, PeerError};
+use crate::client::PeerError;
+use crate::peer_evidence::authenticate;
 use crate::peers::{self, Peer, reason};
+use crate::{Federation, PeerEvidence};
 
 /// HTTP/1.1 Upgrade protocol token for raw TCP tunneling over the Tailnet peer listener.
 pub const TUNNEL_PROTOCOL: &str = "sw-tcp";
@@ -101,13 +102,6 @@ pub trait PeerPreviewBackend: Send + Sync + std::fmt::Debug {
         daemon: DaemonIdentity,
         now: Timestamp,
     ) -> EffectFuture<'_, Result<(String, u16), EffectError>>;
-}
-
-fn claimed_header(headers: &HeaderMap) -> Option<sw_contract::DaemonId> {
-    headers
-        .get(CLAIM_HEADER)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| serde_json::from_value(serde_json::Value::String(v.to_owned())).ok())
 }
 
 fn refusal_response(err: EffectError) -> Response {
@@ -212,12 +206,11 @@ fn is_forge_tcp_upgrade(headers: &HeaderMap) -> bool {
 async fn handle_peer_preview(
     State(fed): State<Arc<Federation>>,
     ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    evidence: Option<Extension<PeerEvidence>>,
     headers: HeaderMap,
     axum::Json(req): axum::Json<PeerPreviewRequest>,
 ) -> Response {
-    let routes = crate::PeerRoutes::new(fed.clone());
-    let claimed = claimed_header(&headers);
-    if let Err((err, _)) = routes.enrolled(remote, claimed.as_ref(), None).await {
+    if let Err(err) = authenticate(&fed, evidence, remote, &headers, None).await {
         return refusal_response(err);
     }
     let Some(backend) = fed.preview_backend() else {
@@ -247,11 +240,10 @@ async fn handle_peer_preview(
 async fn handle_peer_tunnel(
     State(fed): State<Arc<Federation>>,
     ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    evidence: Option<Extension<PeerEvidence>>,
     mut req: Request,
 ) -> Response {
-    let routes = crate::PeerRoutes::new(fed.clone());
-    let claimed = claimed_header(req.headers());
-    if let Err((err, _)) = routes.enrolled(remote, claimed.as_ref(), None).await {
+    if let Err(err) = authenticate(&fed, evidence, remote, req.headers(), None).await {
         return refusal_response(err);
     }
     if let Err(refusal) = crate::tunnel_client::validate_hop_header(req.headers()) {

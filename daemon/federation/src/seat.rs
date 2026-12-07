@@ -16,20 +16,21 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::Router;
 use axum::extract::{ConnectInfo, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
+use axum::{Extension, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sw_kernel::{Code, EffectError, EffectFuture, Reason, Refusal};
 use sw_transport::errors;
 
-use crate::Federation;
-use crate::client::{CLAIM_HEADER, PeerClient, PeerError};
+use crate::client::{PeerClient, PeerError};
+use crate::peer_evidence::authenticate;
 use crate::peers::{self, Peer, reason};
 use crate::tunnel::peer_error_to_effect;
+use crate::{Federation, PeerEvidence};
 
 const SEAT_STATUS_TIMEOUT: Duration = Duration::from_secs(3);
 const SEAT_OFFER_TIMEOUT: Duration = Duration::from_secs(12);
@@ -41,6 +42,9 @@ pub struct PeerSeatOfferRequest {
     pub offer: Value,
     #[serde(default = "default_policy")]
     pub modifier_policy: String,
+    /// The caller asks the receiver to drive the session the other way round.
+    #[serde(default)]
+    pub switch_direction: bool,
 }
 
 fn default_policy() -> String {
@@ -83,6 +87,8 @@ pub struct PeerSeatCaller {
     pub caller_login: Option<String>,
     /// Tailscale human login of this local node (`None` for tagged/headless nodes).
     pub local_login: Option<String>,
+    /// The address the caller's carrier proved its connection came from, when it has one.
+    pub caller_ip: Option<IpAddr>,
 }
 
 /// Composition-root hook implemented in `swd` bridging `sw-federation` to local `plugged-in-agent`.
@@ -95,6 +101,19 @@ pub trait PeerSeatBackend: Send + Sync + std::fmt::Debug {
         offer: Value,
         modifier_policy: String,
     ) -> EffectFuture<'_, Result<Value, EffectError>>;
+
+    /// [`Self::accept_offer`] with the caller's `switch_direction` ask; a backend that
+    /// cannot switch direction ignores it.
+    fn accept_offer_with_switch(
+        &self,
+        caller: PeerSeatCaller,
+        offer: Value,
+        modifier_policy: String,
+        switch_direction: bool,
+    ) -> EffectFuture<'_, Result<Value, EffectError>> {
+        let _ = switch_direction;
+        self.accept_offer(caller, offer, modifier_policy)
+    }
 
     fn stop_session(
         &self,
@@ -115,13 +134,6 @@ pub trait PeerSeatBackend: Send + Sync + std::fmt::Debug {
     ) -> EffectFuture<'_, Result<Value, EffectError>>;
 }
 
-fn claimed_header(headers: &HeaderMap) -> Option<sw_contract::DaemonId> {
-    headers
-        .get(CLAIM_HEADER)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| serde_json::from_value(Value::String(v.to_owned())).ok())
-}
-
 fn refusal_response(err: EffectError) -> Response {
     let refusal = Refusal::new(err.code, err.reason, err.message);
     errors::raw(errors::status_of(&refusal), &refusal)
@@ -139,11 +151,10 @@ fn unsupported_response() -> Response {
 async fn handle_peer_seat_status(
     State(fed): State<Arc<Federation>>,
     ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    evidence: Option<Extension<PeerEvidence>>,
     headers: HeaderMap,
 ) -> Response {
-    let routes = crate::PeerRoutes::new(fed.clone());
-    let claimed = claimed_header(&headers);
-    if let Err((err, _)) = routes.enrolled(remote, claimed.as_ref(), None).await {
+    if let Err(err) = authenticate(&fed, evidence, remote, &headers, None).await {
         return refusal_response(err);
     }
     let Some(backend) = fed.seat_backend() else {
@@ -155,44 +166,35 @@ async fn handle_peer_seat_status(
     }
 }
 
+/// The enrolled caller of a seat route, from the evidence its carrier proved: its login and
+/// address come from that evidence, never from a second `whois`.
 async fn resolve_seat_caller(
     fed: &Arc<Federation>,
     remote: SocketAddr,
+    evidence: Option<Extension<PeerEvidence>>,
     headers: &HeaderMap,
 ) -> Result<PeerSeatCaller, EffectError> {
-    let routes = crate::PeerRoutes::new(fed.clone());
-    let claimed = claimed_header(headers);
-    let peer = routes
-        .enrolled(remote, claimed.as_ref(), None)
-        .await
-        .map_err(|(err, _)| err)?;
-    let (caller_login, local_login) = match fed.node() {
-        Ok(node) => {
-            let caller_login = node
-                .api
-                .whois(remote)
-                .await
-                .ok()
-                .and_then(|w| w.identity().login);
-            let local_login = node.identity().await.ok().and_then(|id| id.login);
-            (caller_login, local_login)
-        }
-        Err(_) => (None, None),
+    let (peer, evidence) = authenticate(fed, evidence, remote, headers, None).await?;
+    let local_login = match fed.node() {
+        Ok(node) => node.identity().await.ok().and_then(|id| id.login),
+        Err(_) => None,
     };
     Ok(PeerSeatCaller {
         peer,
-        caller_login,
+        caller_login: evidence.caller_login(),
         local_login,
+        caller_ip: evidence.remote_addr().map(|a| a.ip()),
     })
 }
 
 async fn handle_peer_seat_offer(
     State(fed): State<Arc<Federation>>,
     ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    evidence: Option<Extension<PeerEvidence>>,
     headers: HeaderMap,
     axum::Json(req): axum::Json<PeerSeatOfferRequest>,
 ) -> Response {
-    let caller = match resolve_seat_caller(&fed, remote, &headers).await {
+    let caller = match resolve_seat_caller(&fed, remote, evidence, &headers).await {
         Ok(c) => c,
         Err(err) => return refusal_response(err),
     };
@@ -200,7 +202,7 @@ async fn handle_peer_seat_offer(
         return unsupported_response();
     };
     match backend
-        .accept_offer(caller, req.offer, req.modifier_policy)
+        .accept_offer_with_switch(caller, req.offer, req.modifier_policy, req.switch_direction)
         .await
     {
         Ok(answer) => (StatusCode::OK, axum::Json(json!({ "answer": answer }))).into_response(),
@@ -211,10 +213,11 @@ async fn handle_peer_seat_offer(
 async fn handle_peer_seat_stop(
     State(fed): State<Arc<Federation>>,
     ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    evidence: Option<Extension<PeerEvidence>>,
     headers: HeaderMap,
     axum::Json(req): axum::Json<PeerSeatStopRequest>,
 ) -> Response {
-    let caller = match resolve_seat_caller(&fed, remote, &headers).await {
+    let caller = match resolve_seat_caller(&fed, remote, evidence, &headers).await {
         Ok(c) => c,
         Err(err) => return refusal_response(err),
     };
@@ -244,10 +247,11 @@ async fn handle_peer_seat_stop(
 async fn handle_peer_seat_screen_offer(
     State(fed): State<Arc<Federation>>,
     ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    evidence: Option<Extension<PeerEvidence>>,
     headers: HeaderMap,
     axum::Json(req): axum::Json<PeerScreenOfferRequest>,
 ) -> Response {
-    let caller = match resolve_seat_caller(&fed, remote, &headers).await {
+    let caller = match resolve_seat_caller(&fed, remote, evidence, &headers).await {
         Ok(c) => c,
         Err(err) => return refusal_response(err),
     };
@@ -263,10 +267,11 @@ async fn handle_peer_seat_screen_offer(
 async fn handle_peer_seat_screen_stop(
     State(fed): State<Arc<Federation>>,
     ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    evidence: Option<Extension<PeerEvidence>>,
     headers: HeaderMap,
     axum::Json(req): axum::Json<PeerScreenStopRequest>,
 ) -> Response {
-    let caller = match resolve_seat_caller(&fed, remote, &headers).await {
+    let caller = match resolve_seat_caller(&fed, remote, evidence, &headers).await {
         Ok(c) => c,
         Err(err) => return refusal_response(err),
     };
@@ -465,6 +470,21 @@ impl Federation {
         Ok(answer.body.get("seat").cloned().unwrap_or(answer.body))
     }
 
+    /// The host's `tailscaled` status now, with its peers when `peers` is set: the route
+    /// truth (`CurAddr`, `Relay`, `PeerRelay`, `Active`) a live probe is read against.
+    pub async fn tailscale_status(
+        &self,
+        peers: bool,
+    ) -> Result<crate::localapi::Status, EffectError> {
+        self.node()?.api.status(peers).await.map_err(|e| {
+            crate::peers::failed(
+                Code::AuthorityUnavailable,
+                reason::SW_TAILNET_HOST_UNAVAILABLE,
+                format!("{e}. Start Tailscale and log it in."),
+            )
+        })
+    }
+
     /// Resolves all Tailscale IPs currently assigned to `peer` via local `tailscaled` status.
     pub async fn peer_tailscale_ips(&self, peer: &Peer) -> Vec<IpAddr> {
         let Ok(node) = self.node() else {
@@ -497,12 +517,28 @@ impl Federation {
         offer: Value,
         modifier_policy: &str,
     ) -> Result<PeerSeatAnswer, EffectError> {
+        self.peer_seat_offer_with_switch(owner, offer, modifier_policy, false)
+            .await
+    }
+
+    /// [`Self::peer_seat_offer`], asking the receiver to switch the session's direction when
+    /// `switch_direction` is set; an older receiver ignores the ask.
+    pub async fn peer_seat_offer_with_switch(
+        &self,
+        owner: &str,
+        offer: Value,
+        modifier_policy: &str,
+        switch_direction: bool,
+    ) -> Result<PeerSeatAnswer, EffectError> {
         let (peer, address, claim) = self.enrolled_peer_target(owner).await?;
         let node = self.node()?;
-        let payload = json!({
+        let mut payload = json!({
             "offer": offer,
             "modifier_policy": modifier_policy,
         });
+        if switch_direction {
+            payload["switch_direction"] = Value::Bool(true);
+        }
         let (answer, remote_ip) = node
             .client
             .seat_post_with_remote(
@@ -585,13 +621,14 @@ impl Federation {
 }
 
 fn verify_peer_identity(owner: &str, peer: &Peer, answered_node: &str) -> Result<(), EffectError> {
-    if answered_node != peer.node {
+    if !peers::nodes_match(answered_node, &peer.node) {
         return Err(peers::failed(
             Code::AuthorityUnavailable,
             reason::SW_PEER_IDENTITY,
             format!(
-                "{owner} was answered by tailscale:{answered_node}, not enrolled tailscale:{}",
-                peer.node
+                "{owner} was answered by {}, not enrolled {}",
+                peers::canonical_node_id(answered_node),
+                peers::canonical_node_id(&peer.node)
             ),
         ));
     }

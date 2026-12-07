@@ -215,6 +215,18 @@ pub struct Node {
     /// WireGuard session protocol reported by Tailscale v1.106+ (e.g. `"wg-v1-ts-pqh-v1"`).
     #[serde(default)]
     pub protocol: Option<String>,
+    /// The direct UDP endpoint the WireGuard session uses now; empty while relayed or idle.
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub cur_addr: String,
+    /// The home DERP region relaying the session when it is not direct.
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub relay: String,
+    /// The peer relay carrying the session, when one does.
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub peer_relay: String,
+    /// Whether the session has moved traffic recently.
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub active: bool,
 }
 
 impl Node {
@@ -334,6 +346,44 @@ impl Status {
             .and_then(|n| n.tailscale_ips.clone())
             .unwrap_or_default()
     }
+
+    /// The peer selected by its stable node ID (with or without `tailscale:`), else by its
+    /// MagicDNS name or tailnet address from `address`. Never a fallback to another peer.
+    pub fn find_peer(&self, node_id: Option<&str>, address: Option<&str>) -> Option<&Node> {
+        let peers = || self.peer.iter().flat_map(BTreeMap::values);
+        let id = node_id.map(|n| n.strip_prefix("tailscale:").unwrap_or(n).trim());
+        if let Some(id) = id.filter(|id| !id.is_empty())
+            && let Some(found) = peers().find(|n| n.id == id)
+        {
+            return Some(found);
+        }
+        let host = address.map(peer_host).filter(|h| !h.is_empty())?;
+        if let Some(found) =
+            peers().find(|n| !n.name().is_empty() && n.name().eq_ignore_ascii_case(host))
+        {
+            return Some(found);
+        }
+        let ip = host.parse::<IpAddr>().ok()?;
+        peers().find(|n| n.tailscale_ips.as_deref().unwrap_or_default().contains(&ip))
+    }
+}
+
+/// The host of a peer address: no scheme, path, port or trailing dot.
+fn peer_host(address: &str) -> &str {
+    let a = address.trim();
+    let a = a
+        .strip_prefix("https://")
+        .or_else(|| a.strip_prefix("http://"))
+        .unwrap_or(a);
+    let a = a.split('/').next().unwrap_or(a);
+    let a = if let Some(rest) = a.strip_prefix('[') {
+        rest.split(']').next().unwrap_or(rest)
+    } else if a.matches(':').count() == 1 {
+        a.split(':').next().unwrap_or(a)
+    } else {
+        a
+    };
+    a.trim_end_matches('.')
 }
 
 /// The node of a `whois` answer.
@@ -593,6 +643,79 @@ mod tests {
             "100.64.0.2"
         );
         assert!(status.resolve("nobody.example.ts.net").is_empty());
+    }
+
+    #[test]
+    fn a_peers_route_truth_reads_from_the_status() {
+        let status: Status = decode("status", &fixture("linux-status-peers.json")).unwrap();
+        let mac = status.find_peer(Some("nMacosHost02CNTRL"), None).unwrap();
+        assert!(mac.online && !mac.active);
+        assert_eq!((mac.cur_addr.as_str(), mac.relay.as_str()), ("", "nyc"));
+        assert_eq!(mac.peer_relay, "");
+        let gw = status
+            .find_peer(None, Some("forge-gateway.example.ts.net"))
+            .unwrap();
+        assert!(gw.online && gw.active);
+        assert_eq!(gw.cur_addr, "192.0.2.3:41641");
+        assert_eq!(status.this.as_ref().unwrap().relay, "nyc");
+        let relayed: Node = serde_json::from_value(serde_json::json!({
+            "ID": "nRelayed", "CurAddr": null, "Relay": null,
+            "PeerRelay": "192.0.2.9:7777", "Active": null
+        }))
+        .unwrap();
+        assert_eq!(relayed.peer_relay, "192.0.2.9:7777");
+        assert_eq!((relayed.cur_addr.as_str(), relayed.active), ("", false));
+        let bare: Node = serde_json::from_value(serde_json::json!({"ID": "nBare"})).unwrap();
+        assert!(bare.cur_addr.is_empty() && bare.relay.is_empty() && !bare.active);
+    }
+
+    #[test]
+    fn find_peer_matches_only_the_selected_peer() {
+        let status: Status = decode("status", &fixture("linux-status-peers.json")).unwrap();
+        let id = |n: Option<&Node>| n.map(|n| n.id.clone());
+        let gw = Some("nGatewayNode03CNTRL".to_owned());
+        let mac = Some("nMacosHost02CNTRL".to_owned());
+        assert_eq!(
+            id(status.find_peer(Some("tailscale:nGatewayNode03CNTRL"), None)),
+            gw
+        );
+        assert_eq!(
+            id(status.find_peer(Some("nGatewayNode03CNTRL"), Some("host-mac"))),
+            gw
+        );
+        assert_eq!(
+            id(status.find_peer(None, Some("HOST-MAC.example.ts.net."))),
+            mac
+        );
+        assert_eq!(
+            id(status.find_peer(None, Some("https://host-mac.example.ts.net:7443/"))),
+            mac
+        );
+        assert_eq!(id(status.find_peer(None, Some("100.64.0.3"))), gw);
+        assert_eq!(id(status.find_peer(None, Some("100.64.0.3:7443"))), gw);
+        assert_eq!(
+            id(status.find_peer(None, Some("[fd7a:115c:a1e0::1000:4]:7443"))),
+            mac
+        );
+        assert_eq!(
+            id(status.find_peer(None, Some("fd7a:115c:a1e0::1000:4"))),
+            mac
+        );
+        // Unknown peers, and this node itself, are never answered with another peer.
+        assert!(status.find_peer(Some("nUnknown"), None).is_none());
+        assert!(
+            status
+                .find_peer(Some("nUnknown"), Some("nobody.example.ts.net"))
+                .is_none()
+        );
+        assert!(status.find_peer(None, Some("100.64.0.99")).is_none());
+        assert!(
+            status
+                .find_peer(None, Some("host-linux.example.ts.net"))
+                .is_none()
+        );
+        assert!(status.find_peer(None, None).is_none());
+        assert!(status.find_peer(Some(""), Some("")).is_none());
     }
 
     #[test]

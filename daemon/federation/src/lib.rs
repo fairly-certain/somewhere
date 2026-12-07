@@ -40,6 +40,7 @@ pub mod localapi;
 pub mod notices;
 pub mod peer_claim;
 mod peer_context;
+pub mod peer_evidence;
 pub mod peers;
 pub mod proxy;
 mod proxy_wire;
@@ -83,6 +84,8 @@ pub use hrw::{
 pub use listener::{Incoming, Listener, ListenerState, Waiting};
 pub use localapi::{Endpoint, LocalApi, LocalApiError};
 pub use peer_claim::{PeerBundle, PeerClaimV2, PeerProtocols, PeerRelease, PeerUpdateStatus};
+pub use peer_evidence::PeerEvidence;
+pub(crate) use peer_evidence::hello_failed;
 pub use peers::{Peer, PeerIdentity, Role, Standing};
 pub use reaper::{
     CrossDaemonReaper, FailedReap, LiveResourceObservation, ReapAuditRecord, ReapConfig,
@@ -617,49 +620,6 @@ impl sw_transport::Fleet for Federation {
     }
 }
 
-/// A hello that failed, as an enrolment's refusal.
-pub(crate) fn hello_failed(error: PeerError) -> EffectError {
-    use peers::reason;
-    let message = error.to_string();
-    match error {
-        PeerError::Address(_) | PeerError::NotANode { .. } => {
-            peers::failed(Code::Failed, reason::SW_PEER_ADDRESS, message)
-        }
-        PeerError::Unreachable { .. } => EffectError {
-            retryable: true,
-            ..peers::failed(
-                Code::AuthorityUnavailable,
-                reason::SW_PEER_HELLO,
-                format!("{message}; check that its swd runs with --tailnet"),
-            )
-        },
-        PeerError::Timeout { .. } => peers::failed(
-            Code::Timeout,
-            reason::SW_PEER_HELLO_TIMEOUT,
-            format!(
-                "{message}, which covers the issuance of its tailnet certificate on a first HTTPS answer; check that its swd runs with --tailnet and try again"
-            ),
-        ),
-        PeerError::Refused {
-            code, reason: why, ..
-        } => peers::failed(
-            serde_json::from_value(serde_json::Value::String(code)).unwrap_or(Code::Failed),
-            sw_kernel::Reason::read(if why.is_empty() {
-                reason::SW_PEER_HELLO.as_str().to_owned()
-            } else {
-                why
-            }),
-            message,
-        ),
-        PeerError::Decode { .. } | PeerError::Expired { .. } => {
-            peers::failed(Code::Failed, reason::SW_PEER_HELLO, message)
-        }
-        PeerError::Identity { .. } => {
-            peers::failed(Code::Failed, reason::SW_PEER_IDENTITY, message)
-        }
-    }
-}
-
 /// Registers the federation's capabilities and the `peers` View.
 pub fn register(
     composer: &mut Composer,
@@ -705,12 +665,17 @@ pub async fn serve_gated(
             stop.clone(),
         ));
     }
+    let fed_for_evidence = federation.clone();
     let mut app = sw_transport::peer_routes::peer_router(PeerRoutes::new(federation.clone()))
         .merge(crdt::peer_sync_router(federation.clone()))
         .merge(tunnel::peer_tunnel_router(federation.clone()))
         .merge(seat::peer_seat_router(federation))
         .fallback(unknown_route)
-        .layer(axum::middleware::from_fn(peer_context::with_peer_context));
+        .layer(axum::middleware::from_fn(peer_context::with_peer_context))
+        .layer(axum::middleware::from_fn_with_state(
+            fed_for_evidence,
+            peer_evidence::inject_tailscale_evidence,
+        ));
     if let Some(gate) = gate {
         app = app.layer(axum::middleware::from_fn(
             move |request: axum::extract::Request, next: axum::middleware::Next| {

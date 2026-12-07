@@ -21,6 +21,22 @@ use sw_kernel::{Code, EffectError, EffectFuture, Reason, Refusal};
 use crate::errors;
 use crate::server::Transport;
 
+/// `POST /v1/devices/screen/start` arguments, Seat Wire Protocol v2 (ADR-004 `W1-07a`).
+/// Every v2 field is optional so a v1 caller's JSON keeps working.
+#[derive(Debug, Clone, Default)]
+pub struct ScreenStartParams {
+    pub peer: String,
+    pub source_mode: String,
+    pub allow_input: bool,
+    pub viewer_node_id: Option<String>,
+    pub viewer_media_node_id: Option<String>,
+    pub pin_scheme: Option<String>,
+    pub direction: Option<String>,
+    pub permissions: Option<String>,
+    pub control_candidates: Vec<Value>,
+    pub media_candidates: Vec<Value>,
+}
+
 /// Composition-root hook backing `/v1/devices/*`.
 pub trait DeviceSeats: Send + Sync + std::fmt::Debug {
     fn seats(&self) -> EffectFuture<'_, Result<Value, EffectError>>;
@@ -30,6 +46,7 @@ pub trait DeviceSeats: Send + Sync + std::fmt::Debug {
         peer: String,
         edge: String,
         enable_clipboard: bool,
+        switch_direction: bool,
     ) -> EffectFuture<'_, Result<Value, EffectError>>;
 
     fn stop(
@@ -44,10 +61,7 @@ pub trait DeviceSeats: Send + Sync + std::fmt::Debug {
 
     fn screen_start(
         &self,
-        peer: String,
-        source_mode: String,
-        allow_input: bool,
-        viewer_node_id: Option<String>,
+        params: ScreenStartParams,
     ) -> EffectFuture<'_, Result<Value, EffectError>>;
 
     fn screen_stop(
@@ -79,6 +93,9 @@ struct ShareRequest {
     edge: String,
     #[serde(default = "default_true")]
     enable_clipboard: bool,
+    /// Take over a seat the peer currently controls (`SW_DEVICE_REVERSE_CONTROL_ACTIVE`).
+    #[serde(default)]
+    switch_direction: bool,
 }
 
 fn default_true() -> bool {
@@ -116,6 +133,35 @@ struct ScreenStartRequest {
     allow_input: bool,
     #[serde(default)]
     viewer_node_id: Option<String>,
+    #[serde(default)]
+    viewer_media_node_id: Option<String>,
+    #[serde(default)]
+    pin_scheme: Option<String>,
+    #[serde(default)]
+    direction: Option<String>,
+    #[serde(default)]
+    permissions: Option<String>,
+    #[serde(default)]
+    control_candidates: Vec<Value>,
+    #[serde(default)]
+    media_candidates: Vec<Value>,
+}
+
+impl From<ScreenStartRequest> for ScreenStartParams {
+    fn from(req: ScreenStartRequest) -> Self {
+        Self {
+            peer: req.peer,
+            source_mode: req.source_mode,
+            allow_input: req.allow_input,
+            viewer_node_id: req.viewer_node_id,
+            viewer_media_node_id: req.viewer_media_node_id,
+            pin_scheme: req.pin_scheme,
+            direction: req.direction,
+            permissions: req.permissions,
+            control_candidates: req.control_candidates,
+            media_candidates: req.media_candidates,
+        }
+    }
 }
 
 fn default_display_source() -> String {
@@ -193,7 +239,12 @@ async fn post_share(
     };
     match routes
         .device_seats
-        .share(req.peer, req.edge, req.enable_clipboard)
+        .share(
+            req.peer,
+            req.edge,
+            req.enable_clipboard,
+            req.switch_direction,
+        )
         .await
     {
         Ok(val) => ok_json(val),
@@ -270,16 +321,7 @@ async fn post_screen_start(
         Ok(r) => r,
         Err(e) => return bad_request(format!("invalid device screen start request: {e}")),
     };
-    match routes
-        .device_seats
-        .screen_start(
-            req.peer,
-            req.source_mode,
-            req.allow_input,
-            req.viewer_node_id,
-        )
-        .await
-    {
+    match routes.device_seats.screen_start(req.into()).await {
         Ok(val) => ok_json(val),
         Err(err) => refusal_response(&routes.daemon, err),
     }
@@ -407,6 +449,65 @@ mod tests {
         assert!(err.to_string().contains("unknown field"));
     }
 
+    #[test]
+    fn share_request_switch_direction_defaults_false() {
+        let req: ShareRequest =
+            serde_json::from_str(r#"{"peer":"dmn_peer1","edge":"left"}"#).expect("defaults");
+        assert!(req.enable_clipboard);
+        assert!(!req.switch_direction);
+        let req: ShareRequest =
+            serde_json::from_str(r#"{"peer":"dmn_peer1","edge":"left","switch_direction":true}"#)
+                .expect("explicit");
+        assert!(req.switch_direction);
+        assert!(
+            serde_json::from_str::<ShareRequest>(r#"{"peer":"p","edge":"left","x":1}"#).is_err()
+        );
+    }
+
+    #[test]
+    fn screen_start_request_accepts_seat_v2_fields() {
+        let req: ScreenStartRequest =
+            serde_json::from_str(r#"{"peer":"dmn_peer1"}"#).expect("v1 defaults");
+        let params = ScreenStartParams::from(req);
+        assert!(params.viewer_media_node_id.is_none() && params.direction.is_none());
+        assert!(params.control_candidates.is_empty() && params.media_candidates.is_empty());
+
+        let req: ScreenStartRequest = serde_json::from_value(json!({
+            "peer": "dmn_peer1",
+            "viewer_node_id": "a".repeat(64),
+            "viewer_media_node_id": "b".repeat(64),
+            "pin_scheme": "spki_der_sha256_v2",
+            "direction": "host_dials_viewer",
+            "permissions": "interactive",
+            "allow_input": true,
+            "control_candidates": [{ "addr": "192.168.1.2:5000", "kind": "direct_lan" }],
+            "media_candidates": [{ "addr": "192.168.1.2:5001", "kind": "direct_lan" }],
+        }))
+        .expect("v2");
+        let params = ScreenStartParams::from(req);
+        assert_eq!(params.viewer_media_node_id, Some("b".repeat(64)));
+        assert_eq!(params.pin_scheme.as_deref(), Some("spki_der_sha256_v2"));
+        assert_eq!(params.direction.as_deref(), Some("host_dials_viewer"));
+        assert_eq!(params.permissions.as_deref(), Some("interactive"));
+        assert_eq!(params.control_candidates[0]["addr"], "192.168.1.2:5000");
+        assert_eq!(params.media_candidates[0]["addr"], "192.168.1.2:5001");
+    }
+
+    #[tokio::test]
+    async fn reverse_control_conflict_is_http_409() {
+        let refusal = Refusal::new(
+            Code::LeaseHeld,
+            Reason::new("SW_DEVICE_REVERSE_CONTROL_ACTIVE"),
+            "seat is already controlled by dmn_a",
+        );
+        assert_eq!(errors::status_of(&refusal), StatusCode::CONFLICT);
+        let resp = errors::raw(errors::status_of(&refusal), &refusal);
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        let bytes = to_bytes(resp.into_body(), 64 * 1024).await.expect("body");
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(text.contains("SW_DEVICE_REVERSE_CONTROL_ACTIVE"), "{text}");
+    }
+
     #[derive(Debug)]
     struct StubDeviceSeats;
 
@@ -419,8 +520,9 @@ mod tests {
             _peer: String,
             _edge: String,
             _enable_clipboard: bool,
+            switch_direction: bool,
         ) -> EffectFuture<'_, Result<Value, EffectError>> {
-            Box::pin(async { Ok(json!({ "ok": true })) })
+            Box::pin(async move { Ok(json!({ "ok": true, "switch_direction": switch_direction })) })
         }
         fn stop(
             &self,
@@ -437,17 +539,16 @@ mod tests {
         }
         fn screen_start(
             &self,
-            peer: String,
-            source_mode: String,
-            allow_input: bool,
-            viewer_node_id: Option<String>,
+            params: ScreenStartParams,
         ) -> EffectFuture<'_, Result<Value, EffectError>> {
             Box::pin(async move {
                 Ok(json!({
-                    "peer": peer,
-                    "source_mode": source_mode,
-                    "allow_input": allow_input,
-                    "viewer_node_id": viewer_node_id,
+                    "peer": params.peer,
+                    "source_mode": params.source_mode,
+                    "allow_input": params.allow_input,
+                    "viewer_node_id": params.viewer_node_id,
+                    "direction": params.direction,
+                    "media_candidates": params.media_candidates,
                 }))
             })
         }

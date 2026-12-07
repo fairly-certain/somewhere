@@ -53,7 +53,7 @@ pub mod views;
 mod views_args;
 
 pub use context::{AllowedContexts, CONTEXT_HEADER, ExplicitContext};
-pub use devices::DeviceSeats;
+pub use devices::{DeviceSeats, ScreenStartParams};
 pub use fast::{FastAnswer, FastCall, FastReads};
 pub use guard::{Caller, Connection, Owner, Peer};
 pub use preview::{PreviewUrlAnswer, PreviewUrls};

@@ -5,7 +5,8 @@
 //!
 //! - [`replace`] writes a temporary sibling, syncs it, renames it over the target and syncs
 //!   the folder. A power loss leaves the old file or the new one whole, never a part.
-//! - [`create`] writes a new file and syncs it, and [`sync`] syncs a file someone else wrote,
+//! - [`create`] writes a new file and syncs it, [`create_private`] opens a new `0600` file
+//!   for a caller to stream into, and [`sync`] syncs a file someone else wrote,
 //!   such as a checkpoint export's capture.
 //! - [`rename`] and [`remove`] sync the folder after the change.
 //! - [`sync_folder`] syncs a folder, which `File::sync_all` on its handle does on Linux and the
@@ -59,6 +60,25 @@ pub fn create(path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
         .map_err(|e| StoreError::io(path, e))?;
     file.write_all(bytes).map_err(|e| StoreError::io(path, e))?;
     sync_file(&file, path)
+}
+
+/// Creates a new file at `path`, which must not exist yet, readable and writable by its owner
+/// alone (mode `0600` on Unix), and answers it open for writing. The caller syncs what it
+/// writes, and its name is durable only once its folder is synced, as [`rename`] does.
+pub fn create_private(path: &Path) -> Result<File, StoreError> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "home(files): durable's create_private makes a new 0600 file"
+    )]
+    let file = options.open(path).map_err(|e| StoreError::io(path, e))?;
+    Ok(file)
 }
 
 /// Syncs the file at `path`, which someone else wrote, and answers its size in bytes. Its

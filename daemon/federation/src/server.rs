@@ -28,8 +28,8 @@ use sw_transport::peer_routes::{
 
 use crate::Federation;
 use crate::authority::DEFAULT_BYTES;
-use crate::capabilities::{peers_now, submit_quarantine};
-use crate::peers::{self, Peer, Role, Session, reason};
+use crate::peer_evidence::{evidence_for_request, missing_claim};
+use crate::peers::{self, Peer, Role};
 use crate::replica::reason as replica;
 
 use crate::peer_context::current_peer_context;
@@ -37,7 +37,7 @@ use crate::peer_context::current_peer_context;
 /// The peer routes over one daemon's federation.
 #[derive(Debug, Clone)]
 pub struct PeerRoutes {
-    federation: Arc<Federation>,
+    pub(crate) federation: Arc<Federation>,
 }
 
 impl PeerRoutes {
@@ -207,70 +207,21 @@ impl PeerRoutes {
     }
 
     /// The enrolled peer the connection from `remote` is, claiming `claimed`, with `role`
-    /// when one is named. A duplicate claim is quarantined and refused with its identity
-    /// block.
+    /// when one is named, from the evidence its carrier proved. A duplicate claim is
+    /// quarantined and refused with its identity block.
     pub(crate) async fn enrolled(
         &self,
         remote: SocketAddr,
         claimed: Option<&wire::DaemonId>,
         role: Option<Role>,
     ) -> Result<Peer, (EffectError, Map<String, Value>)> {
-        let federation = &self.federation;
-        let plain = |e: EffectError| (e, Map::new());
-        let claimed = claimed.ok_or_else(|| {
-            plain(peers::failed(
-                Code::DecisionDenied,
-                reason::SW_PEER_UNKNOWN,
-                "a peer route names the daemon the caller is in Sw-Daemon",
-            ))
-        })?;
-        let node = federation.node().map_err(plain)?;
-        let identity = node
-            .api
-            .whois(remote)
-            .await
-            .map_err(|e| {
-                plain(peers::failed(
-                    Code::DecisionDenied,
-                    reason::SW_PEER_IDENTITY,
-                    format!("the connection from {remote} has no Tailscale identity: {e}"),
-                ))
-            })?
-            .identity();
-        let peers = peers_now(federation).await.map_err(plain)?;
-        match peers::session(&peers, &identity, Some(claimed), federation.now()) {
-            Session::Duplicate {
-                quarantine,
-                refusal,
-            } => {
-                submit_quarantine(federation, &quarantine, &identity).await;
-                let mut extra = Map::new();
-                extra.insert("identity".into(), json!(quarantine));
-                Err((refusal, extra))
-            }
-            Session::Revoked(refusal) => Err(plain(refusal)),
-            Session::Anonymous | Session::Unenrolled => Err(plain(peers::failed(
-                Code::DecisionDenied,
-                reason::SW_PEER_UNKNOWN,
-                format!(
-                    "{} is not enrolled here; enrol it with sw daemon enroll --peer",
-                    **claimed
-                ),
-            ))),
-            Session::Peer(peer) if role.is_some_and(|r| !peer.roles.contains(&r)) => {
-                Err(plain(peers::failed(
-                    Code::DecisionDenied,
-                    reason::SW_PEER_ROLE,
-                    format!(
-                        "{} is enrolled here without the {} role, so this daemon does not answer it there; enrol it again with --role {}",
-                        peer.daemon,
-                        role.map(Role::as_str).unwrap_or_default(),
-                        role.map(Role::as_str).unwrap_or_default(),
-                    ),
-                )))
-            }
-            Session::Peer(peer) => Ok(*peer),
+        if claimed.is_none() {
+            return Err((missing_claim(), Map::new()));
         }
+        let evidence = evidence_for_request(&self.federation, None, remote)
+            .await
+            .map_err(|e| (e, Map::new()))?;
+        self.enrolled_with_evidence(&evidence, claimed, role).await
     }
 }
 
@@ -296,8 +247,8 @@ impl PeerApi for PeerRoutes {
         if let Err((e, extra)) = self.enrolled(remote, sw_daemon.as_ref(), None).await {
             return refused(&e, extra);
         }
-        match crate::blobs::serve_blob(&self.federation, &digest) {
-            Ok(bytes) => PeerBlobResponse::Status200(axum::body::Body::from(bytes)),
+        match crate::blobs::serve_blob_stream(&self.federation, &digest).await {
+            Ok(body) => PeerBlobResponse::Status200(body),
             Err((status, err)) => {
                 let r = refusal(&err);
                 match errors::error_response(&r, Map::new()) {
@@ -421,43 +372,12 @@ impl PeerApi for PeerRoutes {
     ) -> PeerHelloResponse {
         let federation = &self.federation;
         if let Some(claimed) = sw_daemon {
-            let identity = match federation.node() {
-                Ok(node) => match node.api.whois(remote).await {
-                    Ok(who) => who.identity(),
-                    Err(e) => {
-                        return refused(
-                            &peers::failed(
-                                Code::DecisionDenied,
-                                reason::SW_PEER_IDENTITY,
-                                format!(
-                                    "the connection from {remote} has no Tailscale identity: {e}"
-                                ),
-                            ),
-                            Map::new(),
-                        );
-                    }
-                },
-                Err(e) => return refused(&e, Map::new()),
+            let checked = match evidence_for_request(federation, None, remote).await {
+                Ok(evidence) => self.hello_session(&evidence, &claimed).await,
+                Err(e) => Err((e, Map::new())),
             };
-            let peers = match peers_now(federation).await {
-                Ok(peers) => peers,
-                Err(e) => return refused(&e, Map::new()),
-            };
-            match peers::session(&peers, &identity, Some(&claimed), federation.now()) {
-                Session::Duplicate {
-                    quarantine,
-                    refusal,
-                } => {
-                    submit_quarantine(federation, &quarantine, &identity).await;
-                    let mut extra = Map::new();
-                    extra.insert("identity".into(), json!(quarantine));
-                    return refused(&refusal, extra);
-                }
-                Session::Revoked(refusal) => return refused(&refusal, Map::new()),
-                Session::Peer(peer) => {
-                    federation.links.heard_from(&peer.daemon, federation.now());
-                }
-                Session::Anonymous | Session::Unenrolled => {}
+            if let Err((e, extra)) = checked {
+                return refused(&e, extra);
             }
         }
         let claim = match federation.claim().await {
