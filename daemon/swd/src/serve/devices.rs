@@ -9,6 +9,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -22,9 +23,9 @@ use tokio::sync::{Mutex as AsyncMutex, Semaphore};
 use tokio::time::Instant;
 
 use super::devices_agent::{
-    call_local_agent, derive_modifier_policy, fail, generate_session_id, normalize_edge,
-    peer_display_name, peer_status_row, sanitize_answer_candidates, select_enrolled_peer,
-    summarize_descriptor,
+    HostedScreenLink, ViewedScreenLink, call_local_agent, derive_modifier_policy, fail,
+    generate_session_id, normalize_edge, peer_display_name, peer_status_row,
+    sanitize_answer_candidates, select_enrolled_peer, summarize_descriptor,
 };
 
 const PEER_STATUS_TIMEOUT: Duration = Duration::from_secs(3);
@@ -46,10 +47,14 @@ pub(super) struct Coordinator {
     pub(super) grants_path: PathBuf,
     edges: Mutex<BTreeMap<String, String>>,
     active_remote: Mutex<Option<ActivePeerLink>>,
-    pub(super) active_remote_screen: Mutex<Option<ActivePeerLink>>,
+    pub(super) active_hosted_screen: Mutex<Option<HostedScreenLink>>,
+    pub(super) active_viewed_screen: Mutex<Option<ViewedScreenLink>>,
+    pub(super) pending_screen_cleanups: Mutex<Vec<ViewedScreenLink>>,
+    next_screen_gen: AtomicU64,
     peer_cache: Mutex<BTreeMap<String, (Instant, Value)>>,
     op_lock: AsyncMutex<()>,
-    pub(super) screen_op_lock: AsyncMutex<()>,
+    pub(super) screen_host_lock: AsyncMutex<()>,
+    pub(super) screen_view_lock: AsyncMutex<()>,
 }
 
 impl Coordinator {
@@ -67,11 +72,19 @@ impl Coordinator {
             grants_path,
             edges: Mutex::new(edges),
             active_remote: Mutex::new(None),
-            active_remote_screen: Mutex::new(None),
+            active_hosted_screen: Mutex::new(None),
+            active_viewed_screen: Mutex::new(None),
+            pending_screen_cleanups: Mutex::new(Vec::new()),
+            next_screen_gen: AtomicU64::new(1),
             peer_cache: Mutex::new(BTreeMap::new()),
             op_lock: AsyncMutex::new(()),
-            screen_op_lock: AsyncMutex::new(()),
+            screen_host_lock: AsyncMutex::new(()),
+            screen_view_lock: AsyncMutex::new(()),
         }
+    }
+
+    pub(super) fn next_screen_generation(&self) -> u64 {
+        self.next_screen_gen.fetch_add(1, Ordering::Relaxed)
     }
 
     pub(super) fn invalidate_peer_cache(&self, daemon_id: &str) {
@@ -444,11 +457,18 @@ impl DeviceSeats for Coordinator {
             })?;
 
             // 2. Relay offer over Tailscale HTTPS to remote peer's swd -> activates remote agent.
-            let mut answer = self
+            let peer_answer = self
                 .federation
                 .peer_seat_offer(&target.daemon, offer, modifier_policy)
                 .await?;
-            sanitize_answer_candidates(&mut answer, &target);
+            let mut verified_ts_ips = vec![peer_answer.remote_ip];
+            for ip in self.federation.peer_tailscale_ips(&target).await {
+                if !verified_ts_ips.contains(&ip) {
+                    verified_ts_ips.push(ip);
+                }
+            }
+            let mut answer = peer_answer.answer;
+            sanitize_answer_candidates(&mut answer, &target, &verified_ts_ips);
 
             // 3. Commit mutually-pinned QUIC sender on local plugged-in-agent. If commit fails for
             // any reason after remote accepted the offer, immediately send compensating stop!

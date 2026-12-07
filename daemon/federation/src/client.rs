@@ -532,7 +532,7 @@ pub(crate) struct Raw {
     pub(crate) status: u16,
     body: Vec<u8>,
     pub(crate) identity: PeerIdentity,
-    remote: SocketAddr,
+    pub(crate) remote: SocketAddr,
 }
 
 /// What presenting an Intent answered: the authority's Operation, whether its key already

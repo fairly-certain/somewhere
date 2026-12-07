@@ -917,6 +917,12 @@ fn serve(shared: &Shared, stop: &waiting::Stop, stream: UnixStream) {
         }
         ("GET", ["v1", "events"]) => events(shared, stop, &stream, None, &request),
         ("GET", ["v1", "output", _, ..]) => output(shared, stop, &stream, &request),
+        ("POST", ["v1", "devices", "screen", op @ ("start" | "stop")]) => respond(
+            &stream,
+            200,
+            &[],
+            &crate::devices::fake_screen(op, &request.body),
+        ),
         _ => respond(
             &stream,
             404,

@@ -146,3 +146,37 @@ impl Inner {
         })
     }
 }
+
+#[cfg(feature = "fake-daemon")]
+pub(crate) fn fake_screen(op: &str, raw: &[u8]) -> serde_json::Value {
+    if op == "stop" {
+        return json!({ "message": "Screen sharing stopped cleanly" });
+    }
+    let body: serde_json::Value = serde_json::from_slice(raw).unwrap_or_else(|_| json!({}));
+    let peer = body
+        .get("peer")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("fake-peer");
+    let source_mode = body
+        .get("source_mode")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("display");
+    json!({
+        "session_id": "screen-fake-01",
+        "peer": peer,
+        "peer_label": peer,
+        "answer": {
+            "protocol_version": 1,
+            "session_id": "screen-fake-01",
+            "host_node_id": "0".repeat(64),
+            "host_label": peer,
+            "source_mode": source_mode,
+            "allow_input": false,
+            "candidates": [],
+            "topology": { "displays": [] },
+            "readiness": "ready",
+            "permissions": { "os_label": "fake", "responsible_app": "fake", "entries": [] }
+        },
+        "message": format!("Screen sharing ready with {peer}")
+    })
+}

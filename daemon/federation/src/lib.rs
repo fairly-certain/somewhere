@@ -90,7 +90,7 @@ pub use reaper::{
     ReapedEntry, SkippedResource, is_owner_daemon_live,
 };
 pub use seat::{
-    PeerScreenOfferRequest, PeerScreenStopRequest, PeerSeatBackend, PeerSeatCaller,
+    PeerScreenOfferRequest, PeerScreenStopRequest, PeerSeatAnswer, PeerSeatBackend, PeerSeatCaller,
     PeerSeatOfferRequest, PeerSeatStopRequest,
 };
 pub use server::PeerRoutes;

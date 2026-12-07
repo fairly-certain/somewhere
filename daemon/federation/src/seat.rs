@@ -12,7 +12,7 @@
 //!   its `ScreenShareAnswer`.
 //! - `POST /v1/peers/seat/screen/stop`: stops an active screen-sharing session cleanly.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -45,6 +45,14 @@ pub struct PeerSeatOfferRequest {
 
 fn default_policy() -> String {
     "physical".to_owned()
+}
+
+/// Result of a Tailscale-authenticated peer seat offer exchange, carrying both the remote
+/// answer JSON and the WhoIs-verified Tailscale IP of the peer that answered.
+#[derive(Debug, Clone)]
+pub struct PeerSeatAnswer {
+    pub answer: Value,
+    pub remote_ip: IpAddr,
 }
 
 /// Request body for `POST /v1/peers/seat/stop`.
@@ -327,14 +335,14 @@ impl PeerClient {
         })
     }
 
-    async fn seat_post(
+    async fn seat_post_with_remote(
         &self,
         address: &str,
         claim: &str,
         path: &str,
         payload: &Value,
         limit: Duration,
-    ) -> Result<crate::client::Answer<Value>, PeerError> {
+    ) -> Result<(crate::client::Answer<Value>, IpAddr), PeerError> {
         let body = serde_json::to_vec(payload).map_err(|e| PeerError::Decode {
             address: address.to_owned(),
             message: e.to_string(),
@@ -350,22 +358,41 @@ impl PeerClient {
                 limit,
             )
             .await?;
+        let remote_ip = answer.remote.ip();
         let decoded: Value = answer.decode()?;
-        Ok(crate::client::Answer {
-            body: decoded,
-            identity: answer.identity,
-        })
+        Ok((
+            crate::client::Answer {
+                body: decoded,
+                identity: answer.identity,
+            },
+            remote_ip,
+        ))
     }
 
-    /// Sends a screen-sharing offer to `address` claiming `claim` over Tailscale HTTPS.
+    async fn seat_post(
+        &self,
+        address: &str,
+        claim: &str,
+        path: &str,
+        payload: &Value,
+        limit: Duration,
+    ) -> Result<crate::client::Answer<Value>, PeerError> {
+        let (ans, _) = self
+            .seat_post_with_remote(address, claim, path, payload, limit)
+            .await?;
+        Ok(ans)
+    }
+
+    /// Sends a screen-sharing offer to `address` claiming `claim` over Tailscale HTTPS,
+    /// returning both the answer and the WhoIs-verified remote Tailscale IP.
     pub async fn seat_screen_offer(
         &self,
         address: &str,
         claim: &str,
         offer: Value,
-    ) -> Result<crate::client::Answer<Value>, PeerError> {
+    ) -> Result<(crate::client::Answer<Value>, IpAddr), PeerError> {
         let payload = json!({ "offer": offer });
-        self.seat_post(
+        self.seat_post_with_remote(
             address,
             claim,
             "/v1/peers/seat/screen/offer",
@@ -438,22 +465,47 @@ impl Federation {
         Ok(answer.body.get("seat").cloned().unwrap_or(answer.body))
     }
 
-    /// Sends an ephemeral `SeatOffer` to an enrolled remote peer over Tailscale and returns its `SeatAnswer`.
+    /// Resolves all Tailscale IPs currently assigned to `peer` via local `tailscaled` status.
+    pub async fn peer_tailscale_ips(&self, peer: &Peer) -> Vec<IpAddr> {
+        let Ok(node) = self.node() else {
+            return Vec::new();
+        };
+        let Ok(status) = node.api.status(true).await else {
+            return Vec::new();
+        };
+        let mut ips = Vec::new();
+        if let Some(addr) = peer
+            .address
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            for ip in status.resolve(addr) {
+                if !ips.contains(&ip) {
+                    ips.push(ip);
+                }
+            }
+        }
+        ips
+    }
+
+    /// Sends an ephemeral `SeatOffer` to an enrolled remote peer over Tailscale and returns its
+    /// `SeatAnswer` paired with the WhoIs-verified remote Tailscale IP.
     pub async fn peer_seat_offer(
         &self,
         owner: &str,
         offer: Value,
         modifier_policy: &str,
-    ) -> Result<Value, EffectError> {
+    ) -> Result<PeerSeatAnswer, EffectError> {
         let (peer, address, claim) = self.enrolled_peer_target(owner).await?;
         let node = self.node()?;
         let payload = json!({
             "offer": offer,
             "modifier_policy": modifier_policy,
         });
-        let answer = node
+        let (answer, remote_ip) = node
             .client
-            .seat_post(
+            .seat_post_with_remote(
                 &address,
                 &claim,
                 "/v1/peers/seat/offer",
@@ -463,7 +515,10 @@ impl Federation {
             .await
             .map_err(|e| peer_error_to_effect(owner, e))?;
         verify_peer_identity(owner, &peer, &answer.identity.node)?;
-        Ok(answer.body.get("answer").cloned().unwrap_or(answer.body))
+        Ok(PeerSeatAnswer {
+            answer: answer.body.get("answer").cloned().unwrap_or(answer.body),
+            remote_ip,
+        })
     }
 
     /// Signals an enrolled remote peer to stop an active Plugged-In seat session cleanly.
@@ -491,21 +546,24 @@ impl Federation {
     }
 
     /// Sends an ephemeral `ScreenShareOffer` to an enrolled remote peer over Tailscale and
-    /// returns its `ScreenShareAnswer`.
+    /// returns its `ScreenShareAnswer` paired with the WhoIs-verified remote Tailscale IP.
     pub async fn peer_seat_screen_offer(
         &self,
         owner: &str,
         offer: Value,
-    ) -> Result<Value, EffectError> {
+    ) -> Result<PeerSeatAnswer, EffectError> {
         let (peer, address, claim) = self.enrolled_peer_target(owner).await?;
         let node = self.node()?;
-        let answer = node
+        let (answer, remote_ip) = node
             .client
             .seat_screen_offer(&address, &claim, offer)
             .await
             .map_err(|e| peer_error_to_effect(owner, e))?;
         verify_peer_identity(owner, &peer, &answer.identity.node)?;
-        Ok(answer.body.get("answer").cloned().unwrap_or(answer.body))
+        Ok(PeerSeatAnswer {
+            answer: answer.body.get("answer").cloned().unwrap_or(answer.body),
+            remote_ip,
+        })
     }
 
     /// Signals an enrolled remote peer to stop an active Plugged-In screen-sharing session cleanly.

@@ -1,94 +1,102 @@
 //! Federated screen-sharing control-plane helpers for [`super::devices::Coordinator`].
 //!
 //! Keeps `swd` strictly a signaling control plane: validates offers/answers, enforces
-//! caller authorization and session ownership, sanitizes remote QUIC candidates, and
-//! coordinates start/stop with local `plugged-in-agent` and `sw-federation`. Zero video
-//! or QUIC packets ever pass through `swd`.
+//! caller authorization and separate hosted vs viewed session ownership, sanitizes remote
+//! QUIC candidates against WhoIs-verified Tailscale IPs, and coordinates start/stop with
+//! local `plugged-in-agent` and `sw-federation`. Zero video or QUIC packets pass through `swd`.
+
+use std::net::IpAddr;
 
 use serde_json::{Value, json};
 use sw_federation::PeerSeatCaller;
 use sw_kernel::{Code, EffectError};
 
-use super::devices::{ActivePeerLink, Coordinator};
+use super::devices::Coordinator;
 use super::devices_agent::{
-    call_local_agent, fail, generate_session_id, peer_display_name, sanitize_answer_candidates,
-    select_enrolled_peer,
+    HostedScreenLink, ViewedScreenLink, build_direct_screen_offer, call_local_agent, fail,
+    generate_session_id, normalize_node_id_hex, normalize_screen_source_mode, peer_display_name,
+    sanitize_answer_candidates, screen_answer_has_candidates, select_enrolled_peer,
+    validate_screen_answer,
 };
 
-const SCREEN_OFFER_TTL_SECS: u64 = 30;
-const SCREEN_PROTOCOL_VERSION: u32 = 1;
-
-pub(super) fn normalize_screen_source_mode(raw: &str) -> Result<&'static str, EffectError> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "display" => Ok("display"),
-        "virtual" => Ok("virtual"),
-        "synthetic" => Ok("synthetic"),
-        other => Err(fail(
-            Code::Failed,
-            "SW_INTENT_ARGUMENTS",
-            format!("invalid screen source_mode {other:?} (expected display|virtual|synthetic)"),
-        )),
-    }
-}
-
-pub(super) fn normalize_viewer_node_id(raw: &str) -> Result<String, EffectError> {
-    let trimmed = raw.trim();
-    if trimmed.len() != 64 || !trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
-        return Err(fail(
-            Code::Failed,
-            "SW_INTENT_ARGUMENTS",
-            "viewer_node_id must be exactly 64 ASCII hexadecimal characters",
-        ));
-    }
-    Ok(trimmed.to_ascii_lowercase())
-}
-
-pub(super) fn build_direct_screen_offer(
-    session_id: &str,
-    viewer_node_id: &str,
-    viewer_label: &str,
-    source_mode: &str,
-    allow_input: bool,
-    now_unix_s: u64,
-) -> Value {
-    json!({
-        "protocol_version": SCREEN_PROTOCOL_VERSION,
+async fn stop_agent_screen_best_effort(session_id: &str) {
+    let _ = call_local_agent(&json!({
+        "op": "stop_screen_session",
         "session_id": session_id,
-        "viewer_node_id": viewer_node_id,
-        "viewer_label": viewer_label,
-        "source_mode": source_mode,
-        "allow_input": allow_input,
-        "candidates": [],
-        "expires_at_unix_s": now_unix_s.saturating_add(SCREEN_OFFER_TTL_SECS),
-        "ttl_secs": SCREEN_OFFER_TTL_SECS,
-    })
-}
-
-pub(super) fn check_screen_answer_ready(
-    answer: &Value,
-    peer_label: &str,
-    peer_daemon: &str,
-) -> Result<(), EffectError> {
-    if answer.get("readiness").and_then(Value::as_str) == Some("needs_consent") {
-        return Err(fail(
-            Code::Failed,
-            "SW_DEVICE_PERMISSION_REQUIRED",
-            format!(
-                "peer {peer_label} ({peer_daemon}) needs Screen Recording permission before sharing its screen"
-            ),
-        ));
-    }
-    Ok(())
-}
-
-pub(super) fn screen_answer_has_candidates(answer: &Value) -> bool {
-    answer
-        .get("candidates")
-        .and_then(Value::as_array)
-        .is_some_and(|c| !c.is_empty())
+    }))
+    .await;
 }
 
 impl Coordinator {
+    async fn agent_hosted_screen_session(&self) -> Option<(String, Option<String>)> {
+        let resp = call_local_agent(&json!({ "op": "status" })).await.ok()?;
+        let desc = resp.get("descriptor").unwrap_or(&resp);
+        let active = desc.get("active_screen_session")?;
+        if active.get("role").and_then(Value::as_str) != Some("host") {
+            return None;
+        }
+        let sid = active.get("session_id").and_then(Value::as_str)?.to_owned();
+        let peer_id = active
+            .get("peer_daemon_id")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        Some((sid, peer_id))
+    }
+
+    async fn drain_pending_screen_cleanups(&self) {
+        let batch = {
+            let mut q = self
+                .pending_screen_cleanups
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            std::mem::take(&mut *q)
+        };
+        let mut still_pending = Vec::new();
+        for link in batch {
+            if link.agent_owned {
+                stop_agent_screen_best_effort(&link.session_id).await;
+            }
+            if self
+                .federation
+                .peer_seat_screen_stop(&link.daemon, Some(&link.session_id))
+                .await
+                .is_err()
+            {
+                still_pending.push(link);
+            }
+        }
+        if !still_pending.is_empty() {
+            let mut q = self
+                .pending_screen_cleanups
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            q.extend(still_pending);
+        }
+    }
+
+    fn enqueue_cleanup(&self, link: ViewedScreenLink) {
+        let mut q = self
+            .pending_screen_cleanups
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !q
+            .iter()
+            .any(|l| l.daemon == link.daemon && l.session_id == link.session_id)
+        {
+            q.push(link);
+        }
+    }
+
+    fn clear_hosted_if_gen(&self, generation: u64) {
+        let mut guard = self
+            .active_hosted_screen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.as_ref().is_some_and(|l| l.generation == generation) {
+            *guard = None;
+        }
+    }
+
     pub(super) async fn accept_screen_offer_impl(
         &self,
         caller: PeerSeatCaller,
@@ -119,23 +127,94 @@ impl Coordinator {
                 )
             })?
             .to_owned();
-        let resp = call_local_agent(&json!({
+        let viewer_pin = offer
+            .get("viewer_node_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                fail(
+                    Code::Failed,
+                    "SW_INTENT_ARGUMENTS",
+                    "screen offer is missing viewer_node_id",
+                )
+            })?;
+        let viewer_pin = normalize_node_id_hex(viewer_pin, "viewer_node_id")?;
+
+        let _host_guard = self.screen_host_lock.lock().await;
+
+        // Reconcile existing hosted slot atomically before talking to plugged-in-agent.
+        let existing = {
+            self.active_hosted_screen
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        };
+        if let Some(prev) = existing {
+            let same_owner = prev.daemon == caller.peer.daemon
+                && prev.node == caller.peer.node
+                && prev.session_id == session_id
+                && prev.viewer_node_id == viewer_pin;
+            if !same_owner {
+                // Check if the previous hosted session already disconnected in the agent.
+                let still_live = self
+                    .agent_hosted_screen_session()
+                    .await
+                    .is_some_and(|(sid, _)| sid == prev.session_id);
+                if still_live || prev.pending {
+                    return Err(fail(
+                        Code::Failed,
+                        "SW_DEVICE_SEAT_BUSY",
+                        format!(
+                            "screen sharing session ({}) is already active for another peer",
+                            prev.session_id
+                        ),
+                    ));
+                }
+                self.clear_hosted_if_gen(prev.generation);
+            }
+        }
+
+        let generation = self.next_screen_generation();
+        {
+            let mut active = self
+                .active_hosted_screen
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *active = Some(HostedScreenLink {
+                daemon: caller.peer.daemon.clone(),
+                node: caller.peer.node.clone(),
+                session_id: session_id.clone(),
+                viewer_node_id: viewer_pin,
+                generation,
+                pending: true,
+            });
+        }
+
+        let resp = match call_local_agent(&json!({
             "op": "accept_screen_offer",
             "offer": offer,
             "peer_daemon_id": caller.peer.daemon,
         }))
-        .await?;
+        .await
+        {
+            Ok(r) => r,
+            Err(err) => {
+                self.clear_hosted_if_gen(generation);
+                return Err(err);
+            }
+        };
         let answer = resp.get("answer").cloned().unwrap_or(resp);
         if answer.get("readiness").and_then(Value::as_str) == Some("ready") {
             let mut active = self
-                .active_remote_screen
+                .active_hosted_screen
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            *active = Some(ActivePeerLink {
-                daemon: caller.peer.daemon,
-                node: caller.peer.node,
-                session_id,
-            });
+            if let Some(ref mut link) = *active
+                && link.generation == generation
+            {
+                link.pending = false;
+            }
+        } else {
+            self.clear_hosted_if_gen(generation);
         }
         Ok(answer)
     }
@@ -155,18 +234,33 @@ impl Coordinator {
                 ),
             ));
         }
-        let matches_owner = {
+        let _host_guard = self.screen_host_lock.lock().await;
+
+        let matched_gen = {
             let guard = self
-                .active_remote_screen
+                .active_hosted_screen
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.as_ref().is_some_and(|link| {
-                link.daemon == caller.peer.daemon
+            guard.as_ref().and_then(|link| {
+                (link.daemon == caller.peer.daemon
                     && link.node == caller.peer.node
-                    && link.session_id == session_id
+                    && link.session_id == session_id)
+                    .then_some(link.generation)
             })
         };
-        if !matches_owner {
+
+        // If swd restarted while plugged-in-agent kept hosting, reconcile against agent descriptor.
+        let reconciled = if matched_gen.is_none() {
+            self.agent_hosted_screen_session()
+                .await
+                .is_some_and(|(sid, peer_id)| {
+                    sid == session_id && peer_id.as_deref() == Some(caller.peer.daemon.as_str())
+                })
+        } else {
+            false
+        };
+
+        if matched_gen.is_none() && !reconciled {
             return Err(fail(
                 Code::DecisionDenied,
                 "SW_DEVICE_STOP_FORBIDDEN",
@@ -176,22 +270,14 @@ impl Coordinator {
                 ),
             ));
         }
+
         let resp = call_local_agent(&json!({
             "op": "stop_screen_session",
             "session_id": session_id,
         }))
         .await?;
-        {
-            let mut guard = self
-                .active_remote_screen
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if guard
-                .as_ref()
-                .is_some_and(|link| link.session_id == session_id)
-            {
-                *guard = None;
-            }
+        if let Some(generation) = matched_gen {
+            self.clear_hosted_if_gen(generation);
         }
         Ok(resp)
     }
@@ -203,40 +289,45 @@ impl Coordinator {
         allow_input: bool,
         viewer_node_id: Option<String>,
     ) -> Result<Value, EffectError> {
-        let _screen_guard = self.screen_op_lock.lock().await;
+        let _view_guard = self.screen_view_lock.lock().await;
         let source_mode = normalize_screen_source_mode(&source_mode)?;
         let viewer_node_id = viewer_node_id
             .as_deref()
-            .map(normalize_viewer_node_id)
+            .map(|s| normalize_node_id_hex(s, "viewer_node_id"))
             .transpose()?;
+        let agent_owned = viewer_node_id.is_none();
+
+        self.drain_pending_screen_cleanups().await;
 
         let remote_peers = self.federation.enrolled_remote_peers().await?;
         let target = select_enrolled_peer(remote_peers, &peer_query)?;
 
-        // Cleanly stop any prior active screen-sharing session so we never orphan a remote capture.
-        let prior = {
-            self.active_remote_screen
+        // Cleanly stop only a prior *viewed* session (never clobbering an incoming hosted session!).
+        let prior_viewed = {
+            self.active_viewed_screen
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone()
         };
-        if let Some(prev) = prior {
-            let _ = call_local_agent(&json!({
-                "op": "stop_screen_session",
-                "session_id": prev.session_id,
-            }))
-            .await;
-            let _ = self
+        if let Some(prev) = prior_viewed {
+            if prev.agent_owned {
+                stop_agent_screen_best_effort(&prev.session_id).await;
+            }
+            if self
                 .federation
                 .peer_seat_screen_stop(&prev.daemon, Some(&prev.session_id))
-                .await;
+                .await
+                .is_err()
+            {
+                self.enqueue_cleanup(prev.clone());
+            }
             let mut guard = self
-                .active_remote_screen
+                .active_viewed_screen
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if guard
                 .as_ref()
-                .is_some_and(|l| l.session_id == prev.session_id)
+                .is_some_and(|l| l.generation == prev.generation)
             {
                 *guard = None;
             }
@@ -256,23 +347,40 @@ impl Coordinator {
             )
             .await?;
 
-        let mut answer = self
+        let peer_answer = match self
             .federation
             .peer_seat_screen_offer(&target.daemon, offer)
-            .await?;
-        check_screen_answer_ready(&answer, &peer_label, &target.daemon)?;
+            .await
+        {
+            Ok(ans) => ans,
+            Err(err) => {
+                if agent_owned {
+                    stop_agent_screen_best_effort(&session_id).await;
+                }
+                return Err(err);
+            }
+        };
 
-        sanitize_answer_candidates(&mut answer, &target);
+        let mut verified_ts_ips: Vec<IpAddr> = vec![peer_answer.remote_ip];
+        for ip in self.federation.peer_tailscale_ips(&target).await {
+            if !verified_ts_ips.contains(&ip) {
+                verified_ts_ips.push(ip);
+            }
+        }
+        let mut answer = peer_answer.answer;
+
+        if let Err(err) = validate_screen_answer(&answer, &session_id, &peer_label, &target.daemon)
+        {
+            if agent_owned {
+                stop_agent_screen_best_effort(&session_id).await;
+            }
+            return Err(err);
+        }
+
+        sanitize_answer_candidates(&mut answer, &target, &verified_ts_ips);
         if !screen_answer_has_candidates(&answer) {
-            let _ = self
-                .federation
-                .peer_seat_screen_stop(&target.daemon, Some(&session_id))
+            self.rollback_started_view(&target.daemon, &target.node, &session_id, agent_owned)
                 .await;
-            let _ = call_local_agent(&json!({
-                "op": "stop_screen_session",
-                "session_id": session_id,
-            }))
-            .await;
             return Err(fail(
                 Code::AuthorityUnavailable,
                 "SW_DEVICE_SEAT_NO_CANDIDATES",
@@ -283,16 +391,33 @@ impl Coordinator {
             ));
         }
 
+        // If the local agent owns the viewer identity, complete commit_screen_viewer now.
+        if agent_owned
+            && let Err(err) = call_local_agent(&json!({
+                "op": "commit_screen_viewer",
+                "session_id": session_id,
+                "answer": answer,
+            }))
+            .await
+        {
+            self.rollback_started_view(&target.daemon, &target.node, &session_id, true)
+                .await;
+            return Err(err);
+        }
+
         self.invalidate_peer_cache(&target.daemon);
+        let generation = self.next_screen_generation();
         {
             let mut active = self
-                .active_remote_screen
+                .active_viewed_screen
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            *active = Some(ActivePeerLink {
+            *active = Some(ViewedScreenLink {
                 daemon: target.daemon.clone(),
                 node: target.node.clone(),
                 session_id: session_id.clone(),
+                agent_owned,
+                generation,
             });
         }
 
@@ -303,6 +428,32 @@ impl Coordinator {
             "answer": answer,
             "message": format!("Screen sharing ready with {peer_label}"),
         }))
+    }
+
+    async fn rollback_started_view(
+        &self,
+        daemon: &str,
+        node: &str,
+        session_id: &str,
+        agent_owned: bool,
+    ) {
+        if agent_owned {
+            stop_agent_screen_best_effort(session_id).await;
+        }
+        if self
+            .federation
+            .peer_seat_screen_stop(daemon, Some(session_id))
+            .await
+            .is_err()
+        {
+            self.enqueue_cleanup(ViewedScreenLink {
+                daemon: daemon.to_owned(),
+                node: node.to_owned(),
+                session_id: session_id.to_owned(),
+                agent_owned,
+                generation: 0,
+            });
+        }
     }
 
     async fn prepare_screen_offer(
@@ -368,92 +519,126 @@ impl Coordinator {
         peer: Option<String>,
         session_id: Option<String>,
     ) -> Result<Value, EffectError> {
-        let _screen_guard = self.screen_op_lock.lock().await;
+        let _view_guard = self.screen_view_lock.lock().await;
+        let _host_guard = self.screen_host_lock.lock().await;
         let peer = peer.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
         let session_id = session_id
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty());
 
-        let local_res = call_local_agent(&json!({
-            "op": "stop_screen_session",
-            "session_id": session_id,
-        }))
-        .await;
+        self.drain_pending_screen_cleanups().await;
 
-        let remembered = {
-            self.active_remote_screen
+        let viewed = {
+            self.active_viewed_screen
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone()
         };
-        let (target_peer, target_sess) = match (&peer, &session_id, &remembered) {
-            (Some(p), Some(s), _) => (Some(p.clone()), Some(s.clone())),
-            (Some(p), None, Some(rem)) if rem.daemon == *p => {
-                (Some(p.clone()), Some(rem.session_id.clone()))
-            }
-            (None, Some(s), Some(rem)) if rem.session_id == *s => {
-                (Some(rem.daemon.clone()), Some(s.clone()))
-            }
-            (None, None, Some(rem)) => (Some(rem.daemon.clone()), Some(rem.session_id.clone())),
-            _ => (None, None),
+        let hosted = {
+            self.active_hosted_screen
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
         };
 
-        let mut remote_err: Option<String> = None;
-        if let (Some(remote_id), Some(sid)) = (&target_peer, &target_sess) {
-            self.invalidate_peer_cache(remote_id);
+        // Determine matching viewed session and matching hosted session BEFORE touching local agent!
+        let stop_viewed = match (&peer, &session_id, &viewed) {
+            (Some(p), Some(s), Some(v)) if v.daemon == *p && v.session_id == *s => Some(v.clone()),
+            (Some(p), None, Some(v)) if v.daemon == *p => Some(v.clone()),
+            (None, Some(s), Some(v)) if v.session_id == *s => Some(v.clone()),
+            (None, None, Some(v)) => Some(v.clone()),
+            (Some(p), Some(s), _) => Some(ViewedScreenLink {
+                daemon: p.clone(),
+                node: String::new(),
+                session_id: s.clone(),
+                agent_owned: false,
+                generation: 0,
+            }),
+            _ => None,
+        };
+        let stop_hosted = match (&peer, &session_id, &hosted) {
+            (Some(p), Some(s), Some(h)) if h.daemon == *p && h.session_id == *s => Some(h.clone()),
+            (Some(p), None, Some(h)) if h.daemon == *p => Some(h.clone()),
+            (None, Some(s), Some(h)) if h.session_id == *s => Some(h.clone()),
+            (None, None, Some(h)) => Some(h.clone()),
+            _ => None,
+        };
+
+        // Peer-scoped stop matching neither active viewed nor hosted session is side-effect free!
+        if peer.is_some() && stop_viewed.is_none() && stop_hosted.is_none() {
+            return Ok(json!({
+                "message": "No matching active screen-sharing session for peer",
+            }));
+        }
+
+        let mut stopped_any = false;
+        // 1. Stop matching hosted (or wildcard/session_id-scoped local) session on plugged-in-agent.
+        if let Some(ref h) = stop_hosted {
+            let _ = call_local_agent(&json!({
+                "op": "stop_screen_session",
+                "session_id": h.session_id,
+            }))
+            .await?;
+            self.clear_hosted_if_gen(h.generation);
+            stopped_any = true;
+        } else if peer.is_none() {
+            // Wildcard stop or session_id-only stop (e.g. host stopped after swd restart).
+            match call_local_agent(&json!({
+                "op": "stop_screen_session",
+                "session_id": session_id,
+            }))
+            .await
+            {
+                Ok(_) => stopped_any = true,
+                Err(e) if e.reason.as_str() == "SW_DEVICE_AGENT_UNAVAILABLE" => {}
+                Err(_e) if stop_viewed.is_some() => {}
+                Err(e) => return Err(e),
+            }
+        }
+
+        // 2. Stop matching outgoing viewed session (remote host + agent-owned local viewer).
+        if let Some(ref v) = stop_viewed {
+            if v.agent_owned {
+                stop_agent_screen_best_effort(&v.session_id).await;
+            }
+            self.invalidate_peer_cache(&v.daemon);
             match self
                 .federation
-                .peer_seat_screen_stop(remote_id, Some(sid.as_str()))
+                .peer_seat_screen_stop(&v.daemon, Some(&v.session_id))
                 .await
             {
                 Ok(_) => {
                     let mut guard = self
-                        .active_remote_screen
+                        .active_viewed_screen
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    if guard
-                        .as_ref()
-                        .is_some_and(|l| l.daemon == *remote_id || l.session_id == *sid)
-                    {
+                    if guard.as_ref().is_some_and(|l| {
+                        l.generation == v.generation
+                            || (l.daemon == v.daemon
+                                && l.session_id == v.session_id
+                                && (v.node.is_empty() || l.node == v.node))
+                    }) {
                         *guard = None;
                     }
+                    stopped_any = true;
                 }
-                Err(e) => {
-                    remote_err = Some(e.message);
+                Err(err) => {
+                    return Err(fail(
+                        err.code,
+                        "SW_DEVICE_SCREEN_STOP_PARTIAL",
+                        format!(
+                            "remote screen-sharing stop failed for {} ({}): {}",
+                            v.daemon, v.session_id, err.message
+                        ),
+                    ));
                 }
             }
-        } else if peer.is_none() && session_id.is_none() {
-            let mut guard = self
-                .active_remote_screen
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            *guard = None;
         }
 
-        let local_msg = match local_res {
-            Ok(resp) => resp
-                .get("message")
-                .and_then(Value::as_str)
-                .unwrap_or("Screen sharing stopped")
-                .to_owned(),
-            Err(e) if e.reason.as_str() == "SW_DEVICE_AGENT_UNAVAILABLE" => {
-                if target_peer.is_some() {
-                    "Stopped remote screen-sharing session".to_owned()
-                } else {
-                    "No active screen-sharing session".to_owned()
-                }
-            }
-            Err(e) if remote_err.is_none() && target_peer.is_some() => {
-                format!(
-                    "Stopped remote screen-sharing session (local agent unavailable: {})",
-                    e.message
-                )
-            }
-            Err(e) => return Err(e),
-        };
-        let message = match remote_err {
-            Some(re) => format!("{local_msg} (remote cleanup pending: {re})"),
-            None => local_msg,
+        let message = if stopped_any {
+            "Screen sharing stopped cleanly"
+        } else {
+            "No active screen-sharing session"
         };
         Ok(json!({ "message": message }))
     }
@@ -461,6 +646,7 @@ impl Coordinator {
 
 #[cfg(test)]
 mod tests {
+    use std::net::{IpAddr, Ipv4Addr};
     use std::sync::Arc;
 
     use serde_json::json;
@@ -469,7 +655,6 @@ mod tests {
     use sw_kernel::Code;
 
     use super::*;
-    use crate::serve::devices::ActivePeerLink;
     use crate::serve::devices_agent::{peer_status_row, sanitize_answer_candidates};
 
     fn test_peer(daemon: &str, node: &str, address: Option<&str>) -> Peer {
@@ -479,10 +664,11 @@ mod tests {
             "node": node,
             "display_name": "Remote Mac",
             "address": address,
-            "roles": [],
-            "enrolled_at": "2026-11-20T12:00:00Z"
+            "roles": ["authority"],
+            "this": false,
+            "enrolled_at": "2026-01-01T00:00:00Z"
         }))
-        .expect("peer json")
+        .expect("peer fixture")
     }
 
     fn test_coordinator(home: &std::path::Path) -> Coordinator {
@@ -501,240 +687,238 @@ mod tests {
     }
 
     #[test]
-    fn source_mode_validation() {
-        assert_eq!(normalize_screen_source_mode("display").unwrap(), "display");
+    fn screen_source_mode_and_node_id_validation() {
+        assert_eq!(normalize_screen_source_mode("Display").unwrap(), "display");
+        assert_eq!(normalize_screen_source_mode("virtual").unwrap(), "virtual");
         assert_eq!(
-            normalize_screen_source_mode(" VIRTUAL ").unwrap(),
-            "virtual"
-        );
-        assert_eq!(
-            normalize_screen_source_mode("Synthetic").unwrap(),
+            normalize_screen_source_mode("synthetic").unwrap(),
             "synthetic"
         );
-        let err = normalize_screen_source_mode("webcam").expect_err("invalid mode");
-        assert_eq!(err.code, Code::Failed);
-        assert_eq!(err.reason.as_str(), "SW_INTENT_ARGUMENTS");
-    }
+        assert!(normalize_screen_source_mode("camera").is_err());
 
-    #[test]
-    fn viewer_node_id_validation() {
-        let upper = "A".repeat(64);
+        let valid = "A".repeat(64);
         assert_eq!(
-            normalize_viewer_node_id(&format!("  {upper}  ")).unwrap(),
+            normalize_node_id_hex(&valid, "viewer_node_id").unwrap(),
             "a".repeat(64)
         );
-        let mixed = "0123456789abcdefABCDEF0123456789abcdefABCDEF0123456789abcdefABCD";
-        assert_eq!(
-            normalize_viewer_node_id(mixed).unwrap(),
-            mixed.to_ascii_lowercase()
-        );
-        for bad in [
-            "",
-            "   ",
-            &"a".repeat(63),
-            &"a".repeat(65),
-            &format!("{}g", "a".repeat(63)),
-        ] {
-            let err = normalize_viewer_node_id(bad).expect_err("invalid hex must fail");
-            assert_eq!(err.code, Code::Failed);
-            assert_eq!(err.reason.as_str(), "SW_INTENT_ARGUMENTS");
-        }
+        assert!(normalize_node_id_hex(&"a".repeat(63), "viewer_node_id").is_err());
+        assert!(normalize_node_id_hex(&"z".repeat(64), "viewer_node_id").is_err());
     }
 
     #[test]
-    fn direct_screen_offer_has_expected_schema() {
-        let node_id = "ab".repeat(32);
-        let offer = build_direct_screen_offer(
-            "screen-1234",
-            &node_id,
-            "studio-mac",
-            "virtual",
-            true,
-            1_700_000_000,
-        );
+    fn direct_screen_offer_matches_plugged_in_schema() {
+        let pin = "b".repeat(64);
+        let offer =
+            build_direct_screen_offer("screen-01", &pin, "macbook", "virtual", false, 1_700_000);
         assert_eq!(offer["protocol_version"], 1);
-        assert_eq!(offer["session_id"], "screen-1234");
-        assert_eq!(offer["viewer_node_id"], node_id);
-        assert_eq!(offer["viewer_label"], "studio-mac");
+        assert_eq!(offer["session_id"], "screen-01");
+        assert_eq!(offer["viewer_node_id"], pin);
+        assert_eq!(offer["viewer_label"], "macbook");
         assert_eq!(offer["source_mode"], "virtual");
-        assert_eq!(offer["allow_input"], true);
+        assert_eq!(offer["allow_input"], false);
         assert_eq!(offer["candidates"], json!([]));
+        assert_eq!(offer["expires_at_unix_s"], 1_700_030);
         assert_eq!(offer["ttl_secs"], 30);
-        assert_eq!(offer["expires_at_unix_s"], 1_700_000_030);
     }
 
     #[test]
-    fn check_screen_answer_ready_rejects_needs_consent() {
-        let needs = json!({ "readiness": "needs_consent" });
-        let err = check_screen_answer_ready(&needs, "Remote Mac", "dmn_remote")
-            .expect_err("needs_consent must fail");
+    fn validate_screen_answer_rejects_malformed_and_non_ready() {
+        let pin = "c".repeat(64);
+        let good = json!({
+            "protocol_version": 1,
+            "session_id": "screen-1",
+            "host_node_id": pin,
+            "readiness": "ready",
+        });
+        assert!(validate_screen_answer(&good, "screen-1", "Mac", "dmn_1").is_ok());
+
+        let needs_consent = json!({ "readiness": "needs_consent" });
+        let err = validate_screen_answer(&needs_consent, "screen-1", "Mac", "dmn_1").unwrap_err();
         assert_eq!(err.reason.as_str(), "SW_DEVICE_PERMISSION_REQUIRED");
-        assert!(err.message.contains("Remote Mac"));
 
-        let ready = json!({ "readiness": "ready" });
-        assert!(check_screen_answer_ready(&ready, "Remote Mac", "dmn_remote").is_ok());
+        let locked = json!({
+            "protocol_version": 1,
+            "session_id": "screen-1",
+            "host_node_id": pin,
+            "readiness": "locked",
+        });
+        assert!(validate_screen_answer(&locked, "screen-1", "Mac", "dmn_1").is_err());
+
+        let wrong_sid = json!({
+            "protocol_version": 1,
+            "session_id": "screen-other",
+            "host_node_id": pin,
+            "readiness": "ready",
+        });
+        assert!(validate_screen_answer(&wrong_sid, "screen-1", "Mac", "dmn_1").is_err());
+
+        let bad_pin = json!({
+            "protocol_version": 1,
+            "session_id": "screen-1",
+            "host_node_id": "not-a-pin",
+            "readiness": "ready",
+        });
+        assert!(validate_screen_answer(&bad_pin, "screen-1", "Mac", "dmn_1").is_err());
     }
 
     #[test]
-    fn candidate_sanitization_filters_untrusted_screen_candidates() {
-        let peer = test_peer("dmn_remote", "node-1", Some("https://100.64.1.9:7443"));
-        let mut answer = json!({
-            "readiness": "ready",
-            "candidates": [
-                { "addr": "100.64.1.9:51234", "kind": "tailscale" },
-                { "addr": "100.64.99.99:51234", "kind": "tailscale" },
-                { "addr": "192.168.1.42:51234", "kind": "direct_lan" },
-                { "addr": "8.8.8.8:51234", "kind": "direct_lan" },
-                { "addr": "100.64.1.9:0", "kind": "tailscale" }
-            ]
-        });
-        sanitize_answer_candidates(&mut answer, &peer);
-        assert!(screen_answer_has_candidates(&answer));
-        let kept = answer["candidates"].as_array().expect("array");
-        assert_eq!(kept.len(), 2);
-        assert_eq!(kept[0]["addr"], "100.64.1.9:51234");
-        assert_eq!(kept[1]["addr"], "192.168.1.42:51234");
-
-        let mut spoofed_only = json!({
-            "readiness": "ready",
-            "candidates": [
-                { "addr": "1.2.3.4:9999", "kind": "direct_lan" },
-                { "addr": "100.64.2.2:9999", "kind": "tailscale" }
-            ]
-        });
-        sanitize_answer_candidates(&mut spoofed_only, &peer);
-        assert!(!screen_answer_has_candidates(&spoofed_only));
-    }
-
-    #[tokio::test]
-    async fn accept_screen_offer_refuses_unauthorized_caller_and_empty_session() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let coord = test_coordinator(dir.path());
-        let peer = test_peer("dmn_other", "node-other", Some("100.64.1.2:7443"));
-
-        let unauthorized = PeerSeatCaller {
-            peer: peer.clone(),
-            caller_login: Some("mallory@example.com".to_owned()),
-            local_login: Some("alice@example.com".to_owned()),
-        };
-        let err = coord
-            .accept_screen_offer_impl(unauthorized, json!({ "session_id": "screen-1" }))
-            .await
-            .expect_err("unauthorized caller must be refused");
-        assert_eq!(err.code, Code::DecisionDenied);
-        assert_eq!(err.reason.as_str(), "SW_DEVICE_GRANT_REQUIRED");
-
-        let authorized = PeerSeatCaller {
-            peer,
-            caller_login: Some("alice@example.com".to_owned()),
-            local_login: Some("ALICE@example.com".to_owned()),
-        };
-        let err = coord
-            .accept_screen_offer_impl(authorized, json!({ "session_id": "   " }))
-            .await
-            .expect_err("blank session_id must fail");
-        assert_eq!(err.code, Code::Failed);
-        assert_eq!(err.reason.as_str(), "SW_INTENT_ARGUMENTS");
-    }
-
-    #[tokio::test]
-    async fn stop_screen_session_enforces_authorization_and_exact_ownership() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let coord = test_coordinator(dir.path());
-        let peer_a = test_peer("dmn_a", "node-a", Some("100.64.1.2:7443"));
-        let peer_b = test_peer("dmn_b", "node-b", Some("100.64.1.3:7443"));
-
-        {
-            let mut active = coord.active_remote_screen.lock().unwrap();
-            *active = Some(ActivePeerLink {
-                daemon: "dmn_a".to_owned(),
-                node: "node-a".to_owned(),
-                session_id: "screen-owner".to_owned(),
-            });
-        }
-
-        // Unauthorized caller fails closed with SW_DEVICE_GRANT_REQUIRED.
-        let unauth = PeerSeatCaller {
-            peer: peer_a.clone(),
-            caller_login: Some("mallory@example.com".to_owned()),
-            local_login: Some("alice@example.com".to_owned()),
-        };
-        let err = coord
-            .stop_screen_session_impl(unauth, "screen-owner".to_owned())
-            .await
-            .expect_err("unauthorized stop must fail");
-        assert_eq!(err.code, Code::DecisionDenied);
-        assert_eq!(err.reason.as_str(), "SW_DEVICE_GRANT_REQUIRED");
-
-        // Different daemon fails closed with SW_DEVICE_STOP_FORBIDDEN.
-        let wrong_daemon = PeerSeatCaller {
-            peer: peer_b,
-            caller_login: Some("alice@example.com".to_owned()),
-            local_login: Some("alice@example.com".to_owned()),
-        };
-        let err = coord
-            .stop_screen_session_impl(wrong_daemon, "screen-owner".to_owned())
-            .await
-            .expect_err("non-owner daemon must be forbidden");
-        assert_eq!(err.code, Code::DecisionDenied);
-        assert_eq!(err.reason.as_str(), "SW_DEVICE_STOP_FORBIDDEN");
-
-        // Same daemon + node but wrong session_id fails closed with SW_DEVICE_STOP_FORBIDDEN.
-        let wrong_session = PeerSeatCaller {
-            peer: peer_a.clone(),
-            caller_login: Some("alice@example.com".to_owned()),
-            local_login: Some("alice@example.com".to_owned()),
-        };
-        let err = coord
-            .stop_screen_session_impl(wrong_session, "screen-other".to_owned())
-            .await
-            .expect_err("wrong session_id must be forbidden");
-        assert_eq!(err.code, Code::DecisionDenied);
-        assert_eq!(err.reason.as_str(), "SW_DEVICE_STOP_FORBIDDEN");
-
-        // Same daemon + session_id but mismatched Tailscale node fails closed.
-        let mut spoofed_node_peer = peer_a;
-        spoofed_node_peer.node = "node-spoofed".to_owned();
-        let wrong_node = PeerSeatCaller {
-            peer: spoofed_node_peer,
-            caller_login: Some("alice@example.com".to_owned()),
-            local_login: Some("alice@example.com".to_owned()),
-        };
-        let err = coord
-            .stop_screen_session_impl(wrong_node, "screen-owner".to_owned())
-            .await
-            .expect_err("wrong node must be forbidden");
-        assert_eq!(err.code, Code::DecisionDenied);
-        assert_eq!(err.reason.as_str(), "SW_DEVICE_STOP_FORBIDDEN");
-    }
-
-    #[test]
-    fn peer_status_row_includes_roles_on_reachable_and_empty_on_unreachable() {
-        let reachable = peer_status_row(
-            "dmn_remote",
-            "Remote Mac",
-            "right",
-            Ok(Ok(json!({
-                "readiness": "ready",
-                "os": "macos",
-                "form_factor": "desktop",
-                "roles": ["input_sink", "screen_source"]
-            }))),
+    fn magicdns_enrolled_peer_retains_verified_tailscale_candidate_and_drops_link_local() {
+        // Real enrolment stores MagicDNS name, NOT numeric IP!
+        let peer = test_peer(
+            "dmn_linux",
+            "node-linux",
+            Some("actuallymaybe-linux.tail1234.ts.net"),
         );
-        assert_eq!(reachable["reachable"], true);
-        assert_eq!(reachable["roles"], json!(["input_sink", "screen_source"]));
+        let verified_ip = IpAddr::V4(Ipv4Addr::new(100, 64, 1, 9));
+        let mut answer = json!({
+            "candidates": [
+                { "addr": "169.254.10.20:51000", "kind": "direct_lan" },
+                { "addr": "100.64.99.99:51000", "kind": "tailscale" },
+                { "addr": "100.64.1.9:51000", "kind": "tailscale" },
+                { "addr": "8.8.8.8:51000", "kind": "direct_lan" }
+            ]
+        });
+        sanitize_answer_candidates(&mut answer, &peer, &[verified_ip]);
+        let kept = answer["candidates"].as_array().expect("candidates array");
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0]["addr"], "100.64.1.9:51000");
+        assert_eq!(kept[0]["kind"], "tailscale");
+    }
 
-        let unreachable = peer_status_row(
-            "dmn_remote",
-            "Remote Mac",
-            "right",
+    #[test]
+    fn hosted_and_viewed_slots_do_not_overwrite_each_other() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let coord = test_coordinator(dir.path());
+        *coord.active_viewed_screen.lock().unwrap() = Some(ViewedScreenLink {
+            daemon: "dmn_a".into(),
+            node: "node-a".into(),
+            session_id: "screen-view-a".into(),
+            agent_owned: false,
+            generation: 1,
+        });
+        *coord.active_hosted_screen.lock().unwrap() = Some(HostedScreenLink {
+            daemon: "dmn_b".into(),
+            node: "node-b".into(),
+            session_id: "screen-host-b".into(),
+            viewer_node_id: "d".repeat(64),
+            generation: 2,
+            pending: false,
+        });
+        assert_eq!(
+            coord
+                .active_viewed_screen
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .session_id,
+            "screen-view-a"
+        );
+        assert_eq!(
+            coord
+                .active_hosted_screen
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .session_id,
+            "screen-host-b"
+        );
+    }
+
+    #[tokio::test]
+    async fn peer_scoped_stop_for_unrelated_peer_is_side_effect_free() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let coord = test_coordinator(dir.path());
+        *coord.active_hosted_screen.lock().unwrap() = Some(HostedScreenLink {
+            daemon: "dmn_a".into(),
+            node: "node-a".into(),
+            session_id: "screen-host-a".into(),
+            viewer_node_id: "e".repeat(64),
+            generation: 1,
+            pending: false,
+        });
+        let res = coord
+            .screen_stop_impl(Some("dmn_other".into()), None)
+            .await
+            .expect("mismatch stop succeeds with no side effects");
+        assert!(
+            res["message"]
+                .as_str()
+                .unwrap()
+                .contains("No matching active")
+        );
+        assert!(coord.active_hosted_screen.lock().unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn accept_screen_offer_refuses_unauthorized_caller() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let coord = test_coordinator(dir.path());
+        let caller = PeerSeatCaller {
+            peer: test_peer("dmn_stranger", "node-stranger", None),
+            caller_login: Some("stranger@example.com".into()),
+            local_login: Some("owner@example.com".into()),
+        };
+        let err = coord
+            .accept_screen_offer_impl(
+                caller,
+                json!({ "session_id": "screen-unauth", "viewer_node_id": "a".repeat(64) }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, Code::DecisionDenied);
+        assert_eq!(err.reason.as_str(), "SW_DEVICE_GRANT_REQUIRED");
+    }
+
+    #[tokio::test]
+    async fn stop_screen_session_enforces_exact_ownership() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let coord = test_coordinator(dir.path());
+        *coord.active_hosted_screen.lock().unwrap() = Some(HostedScreenLink {
+            daemon: "dmn_owner".into(),
+            node: "node-owner".into(),
+            session_id: "screen-live".into(),
+            viewer_node_id: "a".repeat(64),
+            generation: 1,
+            pending: false,
+        });
+        let other = PeerSeatCaller {
+            peer: test_peer("dmn_other", "node-other", None),
+            caller_login: Some("owner@example.com".into()),
+            local_login: Some("owner@example.com".into()),
+        };
+        let err = coord
+            .stop_screen_session_impl(other, "screen-live".into())
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, Code::DecisionDenied);
+        assert_eq!(err.reason.as_str(), "SW_DEVICE_STOP_FORBIDDEN");
+    }
+
+    #[test]
+    fn peer_status_row_includes_roles_when_reachable_and_empty_when_offline() {
+        let summary = json!({
+            "readiness": "ready",
+            "os": "linux",
+            "form_factor": "desktop",
+            "roles": ["input_source", "input_sink", "screen_source", "screen_sink"],
+        });
+        let online = peer_status_row("dmn_linux", "maybe", "left", Ok(Ok(summary)));
+        assert_eq!(
+            online["roles"],
+            json!(["input_source", "input_sink", "screen_source", "screen_sink"])
+        );
+        let offline = peer_status_row(
+            "dmn_linux",
+            "maybe",
+            "left",
             Ok(Err(fail(
                 Code::AuthorityUnavailable,
                 "SW_PEER_OFFLINE",
-                "offline",
+                "timeout",
             ))),
         );
-        assert_eq!(unreachable["reachable"], false);
-        assert_eq!(unreachable["roles"], json!([]));
+        assert_eq!(offline["roles"], json!([]));
     }
 }

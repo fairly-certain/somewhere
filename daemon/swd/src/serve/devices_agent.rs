@@ -246,19 +246,27 @@ fn parse_peer_tailscale_ip(peer: &Peer) -> Option<IpAddr> {
 fn is_allowed_lan_ipv4(ip: Ipv4Addr) -> bool {
     let octets = ip.octets();
     let is_cgnat = octets[0] == 100 && (octets[1] & 0xC0) == 64;
-    !is_cgnat && (ip.is_private() || ip.is_link_local())
+    !is_cgnat && ip.is_private()
 }
 
-pub(super) fn sanitize_answer_candidates(answer: &mut Value, peer: &Peer) {
-    let expected_ts_ip = parse_peer_tailscale_ip(peer);
+pub(super) fn sanitize_answer_candidates(
+    answer: &mut Value,
+    peer: &Peer,
+    verified_ts_ips: &[IpAddr],
+) {
+    let mut allowed_ts_ips: Vec<IpAddr> = verified_ts_ips.to_vec();
+    if let Some(parsed) = parse_peer_tailscale_ip(peer)
+        && !allowed_ts_ips.contains(&parsed)
+    {
+        allowed_ts_ips.push(parsed);
+    }
+
     let Some(cands) = answer.get_mut("candidates").and_then(Value::as_array_mut) else {
         return;
     };
+    let mut first_nonzero_port: Option<u16> = None;
     let mut kept: Vec<Value> = Vec::new();
     for entry in cands.iter() {
-        if kept.len() >= MAX_VALIDATED_CANDIDATES {
-            break;
-        }
         let Some(addr_str) = entry.get("addr").and_then(Value::as_str) else {
             continue;
         };
@@ -268,17 +276,23 @@ pub(super) fn sanitize_answer_candidates(answer: &mut Value, peer: &Peer) {
         if sock.port() == 0 {
             continue;
         }
+        if first_nonzero_port.is_none() {
+            first_nonzero_port = Some(sock.port());
+        }
+        if kept.len() >= MAX_VALIDATED_CANDIDATES {
+            continue;
+        }
         let kind = entry.get("kind").and_then(Value::as_str).unwrap_or("");
         let allowed = match (kind, sock.ip()) {
-            ("tailscale", ip) => expected_ts_ip.is_some_and(|exp| exp == ip),
+            ("tailscale", ip) => allowed_ts_ips.contains(&ip),
             ("direct_lan", IpAddr::V4(v4)) => is_allowed_lan_ipv4(v4),
             _ => false,
         };
-        if allowed {
+        if allowed && !kept.iter().any(|k| k.get("addr") == entry.get("addr")) {
             kept.push(entry.clone());
         }
     }
-    if let Some(ts_ip) = expected_ts_ip
+    if let Some(&ts_ip) = allowed_ts_ips.first()
         && !kept
             .iter()
             .any(|v| v.get("kind").and_then(Value::as_str) == Some("tailscale"))
@@ -287,6 +301,7 @@ pub(super) fn sanitize_answer_candidates(answer: &mut Value, peer: &Peer) {
             .and_then(|v| v.get("addr").and_then(Value::as_str))
             .and_then(|s| s.parse::<SocketAddr>().ok())
             .map(|s| s.port())
+            .or(first_nonzero_port)
         && kept.len() < MAX_VALIDATED_CANDIDATES
     {
         kept.push(json!({
@@ -395,4 +410,142 @@ pub(super) fn derive_modifier_policy(local_os: &str, remote_os: Option<&str>) ->
         Some(_) if local_mac => "swap_gui_ctrl",
         Some(_) | None => "physical",
     }
+}
+
+const SCREEN_OFFER_TTL_SECS: u64 = 30;
+const SCREEN_PROTOCOL_VERSION: u64 = 1;
+
+pub(super) fn normalize_screen_source_mode(raw: &str) -> Result<&'static str, EffectError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "display" => Ok("display"),
+        "virtual" => Ok("virtual"),
+        "synthetic" => Ok("synthetic"),
+        other => Err(fail(
+            Code::Failed,
+            "SW_INTENT_ARGUMENTS",
+            format!("invalid screen source_mode {other:?} (expected display|virtual|synthetic)"),
+        )),
+    }
+}
+
+pub(super) fn normalize_node_id_hex(raw: &str, field: &str) -> Result<String, EffectError> {
+    let trimmed = raw.trim();
+    if trimmed.len() != 64 || !trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(fail(
+            Code::Failed,
+            "SW_INTENT_ARGUMENTS",
+            format!("{field} must be exactly 64 ASCII hexadecimal characters"),
+        ));
+    }
+    Ok(trimmed.to_ascii_lowercase())
+}
+
+pub(super) fn build_direct_screen_offer(
+    session_id: &str,
+    viewer_node_id: &str,
+    viewer_label: &str,
+    source_mode: &str,
+    allow_input: bool,
+    now_unix_s: u64,
+) -> Value {
+    json!({
+        "protocol_version": SCREEN_PROTOCOL_VERSION,
+        "session_id": session_id,
+        "viewer_node_id": viewer_node_id,
+        "viewer_label": viewer_label,
+        "source_mode": source_mode,
+        "allow_input": allow_input,
+        "candidates": [],
+        "expires_at_unix_s": now_unix_s.saturating_add(SCREEN_OFFER_TTL_SECS),
+        "ttl_secs": SCREEN_OFFER_TTL_SECS,
+    })
+}
+
+pub(super) fn validate_screen_answer(
+    answer: &Value,
+    expected_session_id: &str,
+    peer_label: &str,
+    peer_daemon: &str,
+) -> Result<(), EffectError> {
+    let readiness = answer
+        .get("readiness")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if readiness == "needs_consent" {
+        return Err(fail(
+            Code::Failed,
+            "SW_DEVICE_PERMISSION_REQUIRED",
+            format!(
+                "peer {peer_label} ({peer_daemon}) needs Screen Recording permission before sharing its screen"
+            ),
+        ));
+    }
+    if readiness != "ready" {
+        return Err(fail(
+            Code::AuthorityUnavailable,
+            "SW_DEVICE_SEAT_UNAVAILABLE",
+            format!(
+                "peer {peer_label} ({peer_daemon}) is not ready for screen sharing (readiness={readiness:?})"
+            ),
+        ));
+    }
+    let proto = answer.get("protocol_version").and_then(Value::as_u64);
+    if proto != Some(SCREEN_PROTOCOL_VERSION) {
+        return Err(fail(
+            Code::Failed,
+            "SW_DEVICE_SEAT_PROTOCOL",
+            format!("peer {peer_label} returned unsupported screen protocol version {proto:?}"),
+        ));
+    }
+    let ans_sid = answer
+        .get("session_id")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if ans_sid != expected_session_id {
+        return Err(fail(
+            Code::Failed,
+            "SW_DEVICE_SEAT_PROTOCOL",
+            format!(
+                "peer {peer_label} answered for mismatched session_id {ans_sid:?} (expected {expected_session_id:?})"
+            ),
+        ));
+    }
+    let host_pin = answer
+        .get("host_node_id")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let _ = normalize_node_id_hex(host_pin, "host_node_id").map_err(|_| {
+        fail(
+            Code::Failed,
+            "SW_DEVICE_SEAT_PROTOCOL",
+            format!("peer {peer_label} returned malformed host_node_id pin"),
+        )
+    })?;
+    Ok(())
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct HostedScreenLink {
+    pub(super) daemon: String,
+    pub(super) node: String,
+    pub(super) session_id: String,
+    pub(super) viewer_node_id: String,
+    pub(super) generation: u64,
+    pub(super) pending: bool,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct ViewedScreenLink {
+    pub(super) daemon: String,
+    pub(super) node: String,
+    pub(super) session_id: String,
+    pub(super) agent_owned: bool,
+    pub(super) generation: u64,
+}
+
+pub(super) fn screen_answer_has_candidates(answer: &Value) -> bool {
+    answer
+        .get("candidates")
+        .and_then(Value::as_array)
+        .is_some_and(|c| !c.is_empty())
 }
