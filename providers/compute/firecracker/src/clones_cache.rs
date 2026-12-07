@@ -12,7 +12,26 @@ use std::sync::{Mutex, PoisonError};
 
 use jiff::{SignedDuration, Timestamp};
 
+use crate::client::{Runtime, RuntimeError};
 use crate::wire::{CloneStage, GenerationClone, Observation};
+
+/// Returns cached clones when fresh and complete for `machines`, otherwise fetches
+/// `/v1/generation-clones` from `runtime` and updates the cache.
+pub(crate) async fn load(
+    cache: &Mutex<Option<CachedClones>>,
+    runtime: &Runtime,
+    configured: &BTreeSet<String>,
+    machines: &[Observation],
+    now: Timestamp,
+    deadline: Option<Timestamp>,
+) -> Result<Vec<GenerationClone>, RuntimeError> {
+    if let Some(clones) = get(cache, configured, machines, now) {
+        return Ok(clones);
+    }
+    let fetched = runtime.generation_clones(deadline).await?;
+    store(cache, machines, &fetched, now);
+    Ok(fetched)
+}
 
 /// Maximum age of a cached `/v1/generation-clones` snapshot before refreshing.
 pub(crate) const CLONES_TTL: SignedDuration = SignedDuration::from_secs(30);

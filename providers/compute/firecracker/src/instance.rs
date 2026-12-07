@@ -278,20 +278,15 @@ impl Firecracker {
         let status = self.runtime.status(deadline).await?;
         let observed = self.runtime.observations(deadline).await?;
         crate::guest_version::record(&self.guest_versions, &observed.machines, true);
-        let now = self.clock.now();
-        let clones = match crate::clones_cache::get(
+        let clones = crate::clones_cache::load(
             &self.cached_clones,
+            &self.runtime,
             &self.configured,
             &observed.machines,
-            now,
-        ) {
-            Some(clones) => clones,
-            None => {
-                let fetched = self.runtime.generation_clones(deadline).await?;
-                crate::clones_cache::store(&self.cached_clones, &observed.machines, &fetched, now);
-                fetched
-            }
-        };
+            self.clock.now(),
+            deadline,
+        )
+        .await?;
         // The machines made from this instance's captures are its too, once the runtime
         // serves captures.
         let captures = if status.captures().is_ok() {
