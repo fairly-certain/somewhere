@@ -923,6 +923,18 @@ fn serve(shared: &Shared, stop: &waiting::Stop, stream: UnixStream) {
             &[],
             &crate::devices::fake_screen(op, &request.body),
         ),
+        ("GET", ["v1", "host", "tailscale", "status"]) => respond(
+            &stream,
+            200,
+            &[],
+            &crate::host_tailscale::fake_host_tailscale("status"),
+        ),
+        ("POST", ["v1", "host", "tailscale", "reauth"]) => respond(
+            &stream,
+            200,
+            &[],
+            &crate::host_tailscale::fake_host_tailscale("reauth"),
+        ),
         _ => respond(
             &stream,
             404,

@@ -512,12 +512,12 @@ func evaluateTailscaleKeyExpiry(facts hostDiagFacts, gatewayHost bool, now time.
 	case remaining <= 0:
 		base.Level = "warn"
 		base.Message = "tailscale key expired (" + exp.UTC().Format("2006-01-02") + ")"
-		base.Fix = "re-authenticate with `tailscale up` and disable key expiry in the Tailscale admin console"
+		base.Fix = "re-authenticate with `sw admin host tailscale-reauth --open` (or `tailscale up --force-reauth`) and disable key expiry at https://login.tailscale.com/admin/machines"
 	case remaining <= tailscaleExpiryWarnDay:
 		days := int(math.Ceil(remaining.Hours() / 24))
 		base.Level = "warn"
 		base.Message = fmt.Sprintf("tailscale key expires in %d day(s) (%s)", days, exp.UTC().Format("2006-01-02"))
-		base.Fix = "re-authenticate or disable key expiry for this machine in the Tailscale admin console"
+		base.Fix = "re-authenticate with `sw admin host tailscale-reauth --open` (or `tailscale up --force-reauth`) or disable key expiry at https://login.tailscale.com/admin/machines"
 	case gatewayHost:
 		base.Level = "warn"
 		base.Message = fmt.Sprintf("tailscale key expires %s on a VPN gateway host", exp.UTC().Format("2006-01-02"))

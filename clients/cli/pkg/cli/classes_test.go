@@ -136,6 +136,7 @@ var commandClasses = map[string]commandClass{
 	"host resources":                      classDaemon,
 	"host setup":                          classDaemon,
 	"host sync-agent-tools":               classLocal,
+	"host tailscale-reauth":               classDaemon,
 	"ingress":                             classDaemon,
 	"ingress grant":                       classDaemon,
 	"ingress grant-revoke":                classDaemon,

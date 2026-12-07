@@ -18,6 +18,7 @@ func newHostCommand(options *globalOptions, daemon daemonPaths) *cobra.Command {
 	command.AddCommand(newHostMirror(options, daemon))
 	command.AddCommand(newHostArtifacts(options, daemon))
 	command.AddCommand(newHostResources(options, daemon))
+	command.AddCommand(newHostTailscaleReauth(options, daemon))
 	return command
 }
 

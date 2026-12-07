@@ -22,6 +22,7 @@ mod devices;
 pub mod error;
 pub mod fleet_convergence;
 mod fleet_convergence_types;
+mod host_tailscale;
 pub mod http;
 mod intent_support;
 pub mod intents;
@@ -392,6 +393,17 @@ impl Core {
     ) -> Result<String> {
         self.inner
             .devices_screen_stop(peer.as_deref(), session_id.as_deref())
+    }
+
+    /// Reads the host's live Tailscale status and key-expiry metadata (`GET /v1/host/tailscale/status`).
+    pub fn host_tailscale_status_json(&self) -> Result<String> {
+        self.inner.host_tailscale_status_json()
+    }
+
+    /// Triggers Tailscale LocalAPI `login-interactive` and returns the ephemeral `auth_url` JSON
+    /// (`POST /v1/host/tailscale/reauth`).
+    pub fn host_tailscale_reauth(&self) -> Result<String> {
+        self.inner.host_tailscale_reauth()
     }
 
     /// Answers a waiting Operation's interaction for one attempt.
