@@ -138,7 +138,7 @@ func HostComponents(platform string) []ComponentSpec {
 // IsGoComponent reports whether componentName is a Go binary whose vcs.revision can be read.
 func IsGoComponent(componentName string) bool {
 	switch componentName {
-	case "somewhere", "sw", "sw-vpnd", "sw-machined":
+	case "somewhere", "sw", "sw-netd", "sw-vpnd", "sw-machined":
 		return true
 	default:
 		return false

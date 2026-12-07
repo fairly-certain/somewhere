@@ -39,6 +39,7 @@ func newVPNCommand(options *globalOptions, daemon daemonPaths) *cobra.Command {
 		v.shareCommand(options),
 		v.gatewayCommand(options),
 		v.packsCommand(options),
+		v.uplinkCommand(options),
 		v.multiStartCommand(),
 		v.multiHelperCommand(options),
 		v.loginCommand(),

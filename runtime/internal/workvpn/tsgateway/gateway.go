@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/user"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strings"
 	"sync"
@@ -89,11 +90,35 @@ type Status struct {
 	LastError       string              `json:"last_error,omitempty"`
 }
 
-// Bridge plugs a multivpn.Manager into Gateway so any active VPN profile
+// TunnelRouter is the narrow routing and dialing contract required by Bridge
+// and Manager. Both *multivpn.Manager and sw-netd's router adapter satisfy it.
+type TunnelRouter interface {
+	DialVia(ctx context.Context, profileID, network, address string) (net.Conn, error)
+	DialContext(ctx context.Context, network, address string) (net.Conn, error)
+	Route(hostOrIP string) (string, multivpn.Tunnel, error)
+	List() []multivpn.TunnelStatus
+}
+
+var _ TunnelRouter = (*multivpn.Manager)(nil)
+
+func isNilTunnelRouter(r TunnelRouter) bool {
+	if r == nil {
+		return true
+	}
+	v := reflect.ValueOf(r)
+	switch v.Kind() {
+	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Pointer, reflect.Slice:
+		return v.IsNil()
+	default:
+		return false
+	}
+}
+
+// Bridge plugs a TunnelRouter into Gateway so any active VPN profile
 // (OpenVPN in Linux netns, WireGuard/gVisor, OpenConnect, etc.) can be shared
 // cleanly as a split-tunnel gateway over Tailscale without duplicating DNS/proxy code.
 type Bridge struct {
-	manager     *multivpn.Manager
+	manager     TunnelRouter
 	opts        Options
 	explicitDNS string
 
@@ -118,9 +143,9 @@ const (
 var ErrNoVPNUpstreamDNS = errors.New("SW_VPN_DNS_UNAVAILABLE: no VPN upstream DNS available in vpn_only mode")
 
 // NewBridge creates a Tailscale Split-Tunnel Gateway bridge over manager.
-func NewBridge(manager *multivpn.Manager, opts Options) (*Bridge, error) {
-	if manager == nil {
-		return nil, errors.New("tsgateway: multivpn manager is required")
+func NewBridge(manager TunnelRouter, opts Options) (*Bridge, error) {
+	if isNilTunnelRouter(manager) {
+		return nil, errors.New("tsgateway: tunnel router is required")
 	}
 	multivpn.SetBridgeDialer(netns.DialViaBridge)
 	if strings.TrimSpace(opts.Hostname) == "" {

@@ -15,7 +15,6 @@ import (
 	"time"
 
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/atomicfile"
-	"github.com/fairly-certain/somewhere/runtime/internal/multivpn"
 	"github.com/fairly-certain/somewhere/runtime/internal/workvpn/netns"
 )
 
@@ -31,10 +30,10 @@ type StartRequest struct {
 	Reauth          bool     `json:"reauth,omitempty"`
 }
 
-// Manager supervises an optional in-process Bridge so sw-vpnd multi can toggle the
+// Manager supervises an optional in-process Bridge so sw-vpnd / sw-netd can toggle the
 // Tailscale Split-Tunnel Gateway on and off dynamically without restarting tunnels.
 type Manager struct {
-	vpn      *multivpn.Manager
+	vpn      TunnelRouter
 	defaults Options
 
 	mu               sync.Mutex
@@ -55,7 +54,7 @@ type Manager struct {
 }
 
 // NewManager creates a dynamic lifecycle controller for the Split-Tunnel Gateway.
-func NewManager(vpn *multivpn.Manager, defaults Options) *Manager {
+func NewManager(vpn TunnelRouter, defaults Options) *Manager {
 	if strings.TrimSpace(defaults.Hostname) == "" {
 		defaults.Hostname = "sw-vpn-gw"
 	}

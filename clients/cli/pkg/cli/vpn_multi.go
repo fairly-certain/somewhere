@@ -201,20 +201,44 @@ func (v *vpnOptions) switchDefaultCommand(options *globalOptions) *cobra.Command
 	return cmd
 }
 
-// multiStartCommand is `forge vpn multi-start`: starts `sw-vpnd multi` in the foreground
-// with the configured YAML/JSON profiles, HTTP CONNECT proxy, SOCKS5 proxy, and control socket.
+// multiStartCommand is `sw vpn multi-start`: starts `sw-netd serve --compat-vpnd`
+// when `sw-netd` is available (or falls back to legacy `sw-vpnd multi` when
+// `--legacy-vpnd` is passed or `sw-netd` is absent).
 func (v *vpnOptions) multiStartCommand() *cobra.Command {
 	var configPath, socketPath, httpProxy, socksProxy string
+	var legacyVPND bool
 	cmd := &cobra.Command{
 		Use:         "multi-start",
-		Short:       "Run the simultaneous userspace multi-VPN daemon (sw-vpnd multi)",
+		Short:       "Run the simultaneous userspace multi-VPN daemon (sw-netd or sw-vpnd multi)",
 		Args:        cobra.NoArgs,
 		Annotations: gatewayAnnotations,
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			useNetd := !legacyVPND && httpProxy == "" && socksProxy == ""
+			if useNetd {
+				if netdBin, err := findNetd(); err == nil {
+					args := []string{"serve", "--compat-vpnd"}
+					if configPath != "" {
+						args = append(args, "--vpns-config", configPath)
+					}
+					if socketPath != "" {
+						args = append(args, "--compat-socket", socketPath)
+					}
+					_, runErr := (runner.ExecRunner{}).Run(cmd.Context(), runner.Command{
+						Name:        netdBin,
+						Args:        args,
+						Stdin:       os.Stdin,
+						Stdout:      cmd.OutOrStdout(),
+						Stderr:      cmd.ErrOrStderr(),
+						Interactive: true,
+					})
+					return runErr
+				}
+			}
+
 			bin, err := findVPND()
 			if err != nil {
 				return clierror.New("SW_VPND_NOT_FOUND", err.Error()).
-					WithHint("Install sw-vpnd alongside sw or ensure it is on PATH.")
+					WithHint("Install sw-netd or sw-vpnd alongside sw or ensure it is on PATH.")
 			}
 			args := []string{"multi"}
 			if configPath != "" {
@@ -242,9 +266,20 @@ func (v *vpnOptions) multiStartCommand() *cobra.Command {
 	}
 	cmd.Flags().StringVar(&configPath, "vpn-config", "", "Multi-VPN YAML/JSON config file (default ~/.config/somewhere/vpns.yaml)")
 	cmd.Flags().StringVar(&socketPath, "socket", "", "Control socket path (default ~/.local/state/somewhere/vpns/control.sock)")
-	cmd.Flags().StringVar(&httpProxy, "http-proxy", "", "Unified HTTP CONNECT proxy address (e.g. 127.0.0.1:8118)")
-	cmd.Flags().StringVar(&socksProxy, "socks-proxy", "", "Unified SOCKS5 proxy address (e.g. 127.0.0.1:1080)")
+	cmd.Flags().StringVar(&httpProxy, "http-proxy", "", "Unified HTTP CONNECT proxy address (legacy sw-vpnd multi; e.g. 127.0.0.1:8118)")
+	cmd.Flags().StringVar(&socksProxy, "socks-proxy", "", "Unified SOCKS5 proxy address (legacy sw-vpnd multi; e.g. 127.0.0.1:1080)")
+	cmd.Flags().BoolVar(&legacyVPND, "legacy-vpnd", false, "Force legacy sw-vpnd multi instead of sw-netd serve --compat-vpnd")
 	return cmd
+}
+
+func findNetd() (string, error) {
+	if exe, err := os.Executable(); err == nil {
+		sibling := filepath.Join(filepath.Dir(exe), "sw-netd")
+		if info, statErr := os.Stat(sibling); statErr == nil && !info.IsDir() {
+			return sibling, nil
+		}
+	}
+	return exec.LookPath("sw-netd")
 }
 
 func findVPND() (string, error) {
@@ -270,16 +305,20 @@ func multiVPNHTTPClient(socketPath string) *http.Client {
 }
 
 func fetchMultiVPNProfiles(ctx context.Context, socketPath string) ([]vpnProfileRow, error) {
+	client := multiVPNHTTPClient(socketPath)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://unix/v1/vpns", http.NoBody)
 	if err != nil {
 		return nil, err
 	}
-	resp, err := multiVPNHTTPClient(socketPath).Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
-		return nil, clierror.New("SW_VPN_MULTI_UNREACHABLE", fmt.Sprintf("cannot reach sw-vpnd multi at %s: %v", socketPath, err)).
+		return nil, clierror.New("SW_VPN_MULTI_UNREACHABLE", fmt.Sprintf("cannot reach VPN daemon at %s: %v", socketPath, err)).
 			WithHint("Start the multi-VPN daemon with sw vpn multi-start.")
 	}
 	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode == http.StatusNotFound {
+		return fetchNetdStatusProfiles(ctx, client)
+	}
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		return nil, clierror.New("SW_VPN_MULTI_FAILED", fmt.Sprintf("GET /v1/vpns returned %d: %s", resp.StatusCode, strings.TrimSpace(string(body))))
@@ -291,6 +330,67 @@ func fetchMultiVPNProfiles(ctx context.Context, socketPath string) ([]vpnProfile
 		return nil, err
 	}
 	return payload.VPNs, nil
+}
+
+func fetchNetdStatusProfiles(ctx context.Context, client *http.Client) ([]vpnProfileRow, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://unix/v1/status", http.NoBody)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, clierror.New("SW_VPN_MULTI_UNREACHABLE", fmt.Sprintf("cannot reach sw-netd status endpoint: %v", err))
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return nil, clierror.New("SW_VPN_MULTI_FAILED", fmt.Sprintf("GET /v1/status returned %d: %s", resp.StatusCode, strings.TrimSpace(string(body))))
+	}
+	var payload struct {
+		Profiles []struct {
+			Meta struct {
+				ID      string         `json:"id"`
+				Driver  string         `json:"driver"`
+				Domains []string       `json:"domains,omitempty"`
+				Routes  []string       `json:"routes,omitempty"`
+				Config  map[string]any `json:"config,omitempty"`
+			} `json:"meta"`
+			State string `json:"state"`
+		} `json:"profiles"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+		return nil, err
+	}
+	out := make([]vpnProfileRow, 0, len(payload.Profiles))
+	for _, p := range payload.Profiles {
+		drv := p.Meta.Driver
+		if drv == "hostiface" {
+			drv = "host-interface"
+		}
+		enabled := true
+		if b, ok := p.Meta.Config["compat_enabled"].(bool); ok {
+			enabled = b
+		}
+		isDefault, _ := p.Meta.Config["compat_default"].(bool)
+		routingMode, _ := p.Meta.Config["compat_routing_mode"].(string)
+		socksAddr, _ := p.Meta.Config["compat_socks_listen"].(string)
+		httpAddr, _ := p.Meta.Config["compat_http_listen"].(string)
+		mfaMode, _ := p.Meta.Config["mfa_mode"].(string)
+		out = append(out, vpnProfileRow{
+			ID:          p.Meta.ID,
+			Driver:      drv,
+			RoutingMode: routingMode,
+			Default:     isDefault,
+			State:       p.State,
+			Enabled:     enabled,
+			Domains:     p.Meta.Domains,
+			Routes:      p.Meta.Routes,
+			SocksAddr:   socksAddr,
+			HTTPAddr:    httpAddr,
+			MFAMode:     mfaMode,
+		})
+	}
+	return out, nil
 }
 
 func postMultiVPNControl(ctx context.Context, socketPath, action, vpn string) (map[string]any, error) {

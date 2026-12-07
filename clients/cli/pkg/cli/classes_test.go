@@ -301,6 +301,9 @@ var commandClasses = map[string]commandClass{
 	"vpn share on":                        classDaemon,
 	"vpn share verify":                    classDaemon,
 	"vpn status":                          classDaemon,
+	"vpn uplink create":                   classLocal,
+	"vpn uplink list":                     classLocal,
+	"vpn uplink revoke":                   classLocal,
 }
 
 func collectCommandPaths(root *cobra.Command, out map[string]bool) {

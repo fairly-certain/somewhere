@@ -3,6 +3,7 @@ package updater
 import (
 	"bytes"
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -128,4 +129,65 @@ func TestActivateReleaseWarnsWhenAnotherSwPrecedesOnPath(t *testing.T) {
 	if !strings.Contains(notice, shadowSw) || !strings.Contains(notice, "alias sw=somewhere") {
 		t.Fatalf("expected PATH shadowing notice naming %s and alias sw=somewhere, got %q", shadowSw, notice)
 	}
+}
+
+func TestActivateReleaseLinksAndRollsBackSwNetd(t *testing.T) {
+	t.Parallel()
+
+	if !IsGoComponent("sw-netd") {
+		t.Fatal("IsGoComponent(sw-netd) = false, want true")
+	}
+
+	home := t.TempDir()
+	mgr := fixtureManager(home, "v1.1.0")
+	platform := mgr.platform()
+	root := mgr.installRoot()
+
+	releaseDir := filepath.Join(releasesDir(root), "v1.1.0-abc123456789")
+	platDir := filepath.Join(releaseDir, platform)
+	if err := os.MkdirAll(platDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, bin := range []string{"somewhere", "sw", "sw-netd", "sw-vpnd"} {
+		if err := os.WriteFile(filepath.Join(platDir, bin), []byte("#!/bin/sh\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	manifest := ReleaseManifest{
+		SchemaVersion: ManifestSchemaVersion,
+		Version:       "v1.1.0",
+		Channel:       ChannelStable,
+		Platforms: map[string]PlatformRelease{
+			platform: {
+				Components: map[string]ComponentRelease{
+					"somewhere": {Binary: "somewhere"},
+					"sw":        {Binary: "sw"},
+					"sw-netd":   {Binary: "sw-netd"},
+					"sw-vpnd":   {Binary: "sw-vpnd"},
+				},
+			},
+		},
+	}
+
+	// 1. Rollback: fail switching sw-vpnd AFTER sw-netd was linked; sw-netd link must be removed.
+	mgr.SwitchLink = func(target, link string) error {
+		if filepath.Base(link) == "sw-vpnd" {
+			return errors.New("injected companion failure")
+		}
+		return AtomicSymlink(target, link)
+	}
+	if _, _, err := mgr.activateRelease(releaseDir, "v1.1.0", manifest, false, false); err == nil {
+		t.Fatal("expected activateRelease failure when sw-vpnd symlink fails")
+	}
+	if _, statErr := os.Lstat(mgr.binPath("sw-netd")); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("expected sw-netd symlink to be rolled back on companion failure, statErr=%v", statErr)
+	}
+
+	// 2. Normal activation: sw-netd symlink is created pointing into current/<platform>/sw-netd.
+	mgr.SwitchLink = nil
+	if _, _, err := mgr.activateRelease(releaseDir, "v1.1.0", manifest, false, false); err != nil {
+		t.Fatalf("activateRelease with sw-netd: %v", err)
+	}
+	assertLink(t, mgr.binPath("sw-netd"), filepath.Join(currentLink(root), platform, "sw-netd"))
 }

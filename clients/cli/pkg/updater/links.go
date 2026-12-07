@@ -246,7 +246,7 @@ func (m *Manager) activateRelease(releaseDir, releaseVersion string, manifest Re
 	// Point host companion symlinks under ~/.local/bin/<bin> -> <installRoot>/current/<platform>/<bin>
 	// when present and non-colliding.
 	platRelease := manifest.Platforms[platform]
-	for _, binName := range []string{"sw-vpnd", "sw-broker", "sw-conform", "sw-machined"} {
+	for _, binName := range []string{"sw-netd", "sw-vpnd", "sw-broker", "sw-conform", "sw-machined"} {
 		if _, ok := platRelease.Components[binName]; !ok {
 			continue
 		}
