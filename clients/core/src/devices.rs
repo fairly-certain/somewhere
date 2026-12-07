@@ -187,7 +187,10 @@ impl Inner {
 #[cfg(feature = "fake-daemon")]
 pub(crate) fn fake_screen(op: &str, raw: &[u8]) -> serde_json::Value {
     if op == "stop" {
-        return json!({ "message": "Screen sharing stopped cleanly" });
+        return json!({
+            "contract_version": crate::session::CONTRACT_VERSION,
+            "message": "Screen sharing stopped cleanly",
+        });
     }
     let body: serde_json::Value = serde_json::from_slice(raw).unwrap_or_else(|_| json!({}));
     let peer = body
@@ -211,6 +214,7 @@ pub(crate) fn fake_screen(op: &str, raw: &[u8]) -> serde_json::Value {
     let media_cands = json!([{ "addr": "127.0.0.1:51001", "kind": "direct_lan" }]);
     let host_pin = "0".repeat(64);
     json!({
+        "contract_version": crate::session::CONTRACT_VERSION,
         "session_id": "screen-fake-01",
         "peer": peer,
         "peer_label": peer,
