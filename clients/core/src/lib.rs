@@ -357,6 +357,33 @@ impl Core {
             .devices_screen_start(&peer, &source_mode, allow_input, viewer_node_id.as_deref())
     }
 
+    /// Starts Seat Wire Protocol v2 dual-channel (`VO` + `VI`) federated screen sharing with `peer`
+    /// (`POST /v1/devices/screen/start`).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "UniFFI/Core surface passes v2 dual-channel pins and direction without nested structs"
+    )]
+    pub fn devices_screen_start_v2(
+        &self,
+        peer: String,
+        source_mode: String,
+        allow_input: bool,
+        viewer_node_id: Option<String>,
+        viewer_media_node_id: Option<String>,
+        pin_scheme: Option<String>,
+        direction: Option<String>,
+    ) -> Result<String> {
+        self.inner.devices_screen_start_v2(
+            &peer,
+            &source_mode,
+            allow_input,
+            viewer_node_id.as_deref(),
+            viewer_media_node_id.as_deref(),
+            pin_scheme.as_deref(),
+            direction.as_deref(),
+        )
+    }
+
     /// Stops an active screen-sharing session locally and on the remote peer (`POST /v1/devices/screen/stop`).
     pub fn devices_screen_stop(
         &self,

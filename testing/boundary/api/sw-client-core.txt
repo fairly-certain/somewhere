@@ -66,6 +66,7 @@ sw_client_core::Core: impl Core :: fn daemon(&self) -> Result<Option<DaemonInfo>
 sw_client_core::Core: impl Core :: fn devices_focus(&self, remote: bool) -> Result<String>
 sw_client_core::Core: impl Core :: fn devices_permission(&self, kind: String) -> Result<String>
 sw_client_core::Core: impl Core :: fn devices_screen_start(&self, peer: String, source_mode: String, allow_input: bool, viewer_node_id: Option<String>) -> Result<String>
+sw_client_core::Core: impl Core :: fn devices_screen_start_v2(&self, peer: String, source_mode: String, allow_input: bool, viewer_node_id: Option<String>, viewer_media_node_id: Option<String>, pin_scheme: Option<String>, direction: Option<String>) -> Result<String>
 sw_client_core::Core: impl Core :: fn devices_screen_stop(&self, peer: Option<String>, session_id: Option<String>) -> Result<String>
 sw_client_core::Core: impl Core :: fn devices_seats_json(&self) -> Result<String>
 sw_client_core::Core: impl Core :: fn devices_share(&self, peer: String, edge: String, enable_clipboard: bool) -> Result<String>
@@ -536,6 +537,7 @@ sw_client_core::core::Inner: impl Inner :: fn cancel(&self, operation: &str) -> 
 sw_client_core::core::Inner: impl Inner :: fn devices_focus(&self, remote: bool) -> Result<String>
 sw_client_core::core::Inner: impl Inner :: fn devices_permission(&self, kind: &str) -> Result<String>
 sw_client_core::core::Inner: impl Inner :: fn devices_screen_start(&self, peer: &str, source_mode: &str, allow_input: bool, viewer_node_id: Option<&str>) -> Result<String>
+sw_client_core::core::Inner: impl Inner :: fn devices_screen_start_v2(&self, peer: &str, source_mode: &str, allow_input: bool, viewer_node_id: Option<&str>, viewer_media_node_id: Option<&str>, pin_scheme: Option<&str>, direction: Option<&str>) -> Result<String>
 sw_client_core::core::Inner: impl Inner :: fn devices_screen_stop(&self, peer: Option<&str>, session_id: Option<&str>) -> Result<String>
 sw_client_core::core::Inner: impl Inner :: fn devices_seats_json(&self) -> Result<String>
 sw_client_core::core::Inner: impl Inner :: fn devices_share(&self, peer: &str, edge: &str, enable_clipboard: bool) -> Result<String>
