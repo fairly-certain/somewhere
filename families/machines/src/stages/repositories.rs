@@ -304,18 +304,11 @@ if [ -z "${GIT_SSH_COMMAND:-}" ] && command -v ssh >/dev/null 2>&1; then
   export GIT_SSH_COMMAND="ssh -o ControlMaster=auto -o ControlPersist=30s -o ControlPath=$mux_dir/%C"
 fi
 
-refresh_one() {
-  repo="$1"
-  target="$2"
-  git -C "$repo" fetch --no-tags --prune origin </dev/null >/dev/null 2>&1 || true
-  git -C "$repo" checkout -q "$target" </dev/null >/dev/null 2>&1 \
-    || git -C "$repo" checkout -q -t "origin/$target" </dev/null >/dev/null 2>&1 \
-    || true
-  cur=$(git -C "$repo" rev-parse --abbrev-ref HEAD 2>/dev/null || true)
-  if [ -n "$cur" ] && [ "$cur" != "HEAD" ]; then
-    git -C "$repo" merge -q --ff-only "origin/$cur" </dev/null >/dev/null 2>&1 || true
-  fi
-}
+case "${SOMEWHERE_GIT_MIRROR:-}" in
+  off) mirror_base="" ;;
+  "") mirror_base="git://${SOMEWHERE_HOST_ALIAS:-host.somewhere.internal}" ;;
+  *) mirror_base="${SOMEWHERE_GIT_MIRROR%/}" ;;
+esac
 
 for root in "$HOME/workspace" "$HOME/stack"; do
   [ -d "$root" ] || continue
@@ -324,21 +317,80 @@ done
 
 [ -s "$list_file" ] || exit 0
 
+origin_rel() {
+  u="$1"
+  case "$u" in
+    ssh://*/*|http://*/*|https://*/*|git://*/*)
+      r="${u#*://}"
+      r="${r#*/}"
+      ;;
+    *:*/*)
+      r="${u#*:}"
+      ;;
+    *) return 1 ;;
+  esac
+  r="${r#/}"
+  case "$r" in
+    *.git) printf '%s' "$r" ;;
+    *) printf '%s.git' "$r" ;;
+  esac
+}
+
 first_gitdir=""
 IFS= read -r first_gitdir <"$list_file" || true
-if [ -n "$first_gitdir" ]; then
-  refresh_one "$(dirname "$first_gitdir")" "$branch"
-fi
 
-total_count=$(wc -l <"$list_file" | tr -d ' \t\n')
-[ "${total_count:-0}" -gt 1 ] || exit 0
+mirror_ok=0
+if [ -n "$mirror_base" ] && [ -n "$first_gitdir" ]; then
+  first_url=$(git -C "$(dirname "$first_gitdir")" remote get-url origin 2>/dev/null || true)
+  if first_rel=$(origin_rel "$first_url" 2>/dev/null) && [ -n "$first_rel" ]; then
+    if command -v timeout >/dev/null 2>&1; then
+      timeout 3 git ls-remote "$mirror_base/$first_rel" HEAD </dev/null >/dev/null 2>&1 && mirror_ok=1 || true
+    else
+      git ls-remote "$mirror_base/$first_rel" HEAD </dev/null >/dev/null 2>&1 && mirror_ok=1 || true
+    fi
+  fi
+fi
 
 worker='
   branch="$1"
-  shift
+  mirror_ok="$2"
+  mirror_base="$3"
+  shift 3
+  origin_rel() {
+    u="$1"
+    case "$u" in
+      ssh://*/*|http://*/*|https://*/*|git://*/*) r="${u#*://}"; r="${r#*/}" ;;
+      *:*/*) r="${u#*:}" ;;
+      *) return 1 ;;
+    esac
+    r="${r#/}"
+    case "$r" in *.git) printf "%s" "$r" ;; *) printf "%s.git" "$r" ;; esac
+  }
   for gitdir in "$@"; do
     repo=$(dirname "$gitdir")
-    git -C "$repo" fetch --no-tags --prune origin </dev/null >/dev/null 2>&1 || true
+    fetched_mirror=0
+    if [ "$mirror_ok" = 1 ]; then
+      url=$(git -C "$repo" remote get-url origin 2>/dev/null || true)
+      if rel=$(origin_rel "$url" 2>/dev/null) && [ -n "$rel" ]; then
+        for d in master main; do
+          if git -C "$repo" fetch -q --no-tags "$mirror_base/$rel" "+refs/heads/$d:refs/remotes/origin/$d" </dev/null >/dev/null 2>&1; then
+            fetched_mirror=1
+            break
+          fi
+        done
+        if [ "$fetched_mirror" = 1 ] && [ "$branch" != master ] && [ "$branch" != main ]; then
+          git -C "$repo" fetch -q --no-tags "$mirror_base/$rel" "+refs/heads/$branch:refs/remotes/origin/$branch" </dev/null >/dev/null 2>&1 || true
+          want=$(git -C "$repo" ls-remote origin "refs/heads/$branch" </dev/null 2>/dev/null | cut -f1)
+          have=$(git -C "$repo" rev-parse -q --verify "refs/remotes/origin/$branch" 2>/dev/null || true)
+          if [ -n "$want" ] && [ "$want" != "$have" ]; then
+            git -C "$repo" fetch -q --no-tags origin "+refs/heads/$branch:refs/remotes/origin/$branch" </dev/null >/dev/null 2>&1 || true
+          fi
+        fi
+      fi
+    fi
+    if [ "$fetched_mirror" = 0 ]; then
+      git -C "$repo" fetch --no-tags --prune origin </dev/null >/dev/null 2>&1 || true
+    fi
     git -C "$repo" checkout -q "$branch" </dev/null >/dev/null 2>&1 \
       || git -C "$repo" checkout -q -t "origin/$branch" </dev/null >/dev/null 2>&1 \
       || true
@@ -349,12 +401,19 @@ worker='
   done
 '
 
+if [ -n "$first_gitdir" ]; then
+  sh -c "$worker" _ "$branch" "$mirror_ok" "$mirror_base" "$first_gitdir"
+fi
+
+total_count=$(wc -l <"$list_file" | tr -d ' \t\n')
+[ "${total_count:-0}" -gt 1 ] || exit 0
+
 if printf 'a\0' | xargs -0 -P 2 -n 1 true >/dev/null 2>&1; then
-  tail -n +2 "$list_file" | tr '\n' '\0' | xargs -0 -P 8 -n 1 sh -c "$worker" _ "$branch"
+  tail -n +2 "$list_file" | tr '\n' '\0' | xargs -0 -P 8 -n 1 sh -c "$worker" _ "$branch" "$mirror_ok" "$mirror_base"
 else
   tail -n +2 "$list_file" | while IFS= read -r gitdir; do
     [ -n "$gitdir" ] || continue
-    refresh_one "$(dirname "$gitdir")" "$branch"
+    sh -c "$worker" _ "$branch" "$mirror_ok" "$mirror_base" "$gitdir"
   done
 fi"#;
 

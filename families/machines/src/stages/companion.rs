@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use jiff::SignedDuration;
 use serde::Deserialize;
 use serde_json::{Map, json};
+use sha2::{Digest as _, Sha256};
 use sw_compute::{Executor, OperationContext, ProviderError, reason};
 
 use crate::stages::guest_io;
@@ -113,6 +114,33 @@ struct GuestVersion {
     version: String,
 }
 
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
+const COMPANION_MATCH_CHECK_SCRIPT: &str = r#"remote="$1"
+sw_link="$2"
+want="$3"
+if [ -x "$remote" ] && command -v sha256sum >/dev/null 2>&1; then
+  got=$(sha256sum "$remote" 2>/dev/null | awk '{print $1}')
+  if [ "$got" = "$want" ]; then
+    ln -sfn somewhere "$sw_link"
+    exec "$remote" version -o json
+  fi
+fi
+exit 3"#;
+
+const COMPANION_LINK_AND_VERIFY_SCRIPT: &str = r#"remote="$1"
+sw_link="$2"
+ln -sfn somewhere "$sw_link"
+exec "$remote" version -o json"#;
+
 /// Runs `Stage::Companion` against `machine` whose guest platform arch is `guest_arch` (`"amd64"` or `"arm64"`).
 pub(crate) async fn run_companion(
     executor: &dyn Executor,
@@ -162,37 +190,60 @@ pub(crate) async fn run_companion(
     let bin_dir = format!("{}/.local/bin", profile.guest_home());
     let remote = format!("{bin_dir}/somewhere");
     let sw_link = format!("{bin_dir}/sw");
-    guest_io::push_file(executor, op, &request.machine, &remote, 0o755, bytes, false).await?;
-    guest_io::run_checked(
+    let want_digest = sha256_hex(&bytes);
+    let match_probe = guest_io::run_raw(
         executor,
         op,
         &request.machine,
-        vec!["ln".into(), "-sfn".into(), "somewhere".into(), sw_link],
+        vec![
+            "sh".into(),
+            "-c".into(),
+            COMPANION_MATCH_CHECK_SCRIPT.into(),
+            "check-companion".into(),
+            remote.clone(),
+            sw_link.clone(),
+            want_digest,
+        ],
         BTreeMap::new(),
         None,
         false,
         SignedDuration::from_secs(15),
-        "link sw companion alias",
     )
     .await?;
-    let verify = guest_io::run_checked(
-        executor,
-        op,
-        &request.machine,
-        vec![remote, "version".into(), "-o".into(), "json".into()],
-        BTreeMap::new(),
-        None,
-        false,
-        SignedDuration::from_secs(30),
-        "verify installed Somewhere companion",
-    )
-    .await?;
-    let reported = serde_json::from_slice::<GuestVersion>(&verify.stdout)
+    let (verify_stdout, status_word) = if match_probe.status == 0 {
+        (match_probe.stdout, "current")
+    } else {
+        guest_io::push_file(executor, op, &request.machine, &remote, 0o755, bytes, false).await?;
+        let verify = guest_io::run_checked(
+            executor,
+            op,
+            &request.machine,
+            vec![
+                "sh".into(),
+                "-c".into(),
+                COMPANION_LINK_AND_VERIFY_SCRIPT.into(),
+                "verify-companion".into(),
+                remote,
+                sw_link,
+            ],
+            BTreeMap::new(),
+            None,
+            false,
+            SignedDuration::from_secs(30),
+            "link and verify installed Somewhere companion",
+        )
+        .await?;
+        (verify.stdout, "synced")
+    };
+    let reported = serde_json::from_slice::<GuestVersion>(&verify_stdout)
         .ok()
         .map(|v| v.version)
         .filter(|v| !v.is_empty())
         .unwrap_or(expected_version);
-    result.insert("companion".into(), json!(format!("synced {reported}")));
+    result.insert(
+        "companion".into(),
+        json!(format!("{status_word} {reported}")),
+    );
     Ok(StageReport {
         stage: Stage::Companion,
         ran: true,
