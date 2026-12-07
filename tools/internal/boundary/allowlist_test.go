@@ -81,19 +81,15 @@ var domainEdges = map[string]string{
 	"internal/baserefresh -> internal/gateway":        "existing",
 	"internal/baserefresh -> internal/build":          "reviewed 2026-11-09: refresh build lanes use the build package's memory slot arithmetic (base rethink step 2, option H)",
 	"internal/baserefresh -> pkg/updater":             "existing",
-	"internal/workvpn -> pkg/updater":                 "reviewed 2026-11-27: gateway.upgrade.v1 verifies signed release manifests and appends rollback evidence via updater's canonical manifest/evidence helpers (Stage 6)",
 	"internal/workvpn/tsgateway -> internal/multivpn": "reviewed 2026-12-03: workvpn/tsgateway bridges multivpn.Manager into the optional Tailscale Split-Tunnel Gateway",
 }
 
 // contractImporters are the packages other than the adapters that import the wire types
 // today: domain and infrastructure packages that use the generated types directly.
 var contractImporters = map[string]string{
-	"internal/runtimecli":        "adapter: standalone host runtime CLI (sw-machined)",
-	"internal/gates":             "the cut gates decode the Rust forged's answers as the contract's types (rust-r2.md)",
-	"internal/drill":             "the drill reads forged's socket by the contract's version and Operation states (durability/unattended-recovery.md)",
-	"cmd/sw-eval":                "the evaluation's composition root reaches forged's socket and MCP export by the contract's headers",
-	"internal/eval":              "the evaluation's MCP client speaks forged's export by the contract's MCP revision and headers",
-	"internal/workvpn":           "existing",
-	"internal/workvpn/gcp":       "existing",
-	"internal/workvpn/placement": "existing",
+	"internal/gates": "the cut gates decode the Rust forged's answers as the contract's types (rust-r2.md)",
+	"internal/drill": "the drill reads forged's socket by the contract's version and Operation states (durability/unattended-recovery.md)",
+	"cmd/sw-eval":    "the evaluation's composition root reaches forged's socket and MCP export by the contract's headers",
+	"cmd/sw-vpnd":    "adapter: standalone VPN daemon emits contract BuildInfo on version",
+	"internal/eval":  "the evaluation's MCP client speaks forged's export by the contract's MCP revision and headers",
 }

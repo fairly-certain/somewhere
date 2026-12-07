@@ -259,17 +259,12 @@ func ValidateAndNormalizeOVPN(raw, routingMode string) (OVPNPolicyResult, error)
 	}, nil
 }
 
-// SanitizeImportedOVPN removes common harmless corporate `.ovpn` hooks (such as
+// SanitizeImportedOVPNWithBaseDir strips common harmless corporate `.ovpn` hooks (such as
 // `up /etc/openvpn/update-resolv-conf`, `redirect-gateway`, `setenv`, `verb`/`mute`,
-// and `auth-user-pass <file>` paths) during import so Desktop/CLI imports succeed with
-// an explanatory notice, then validates the result through the strict root-helper allowlist.
-func SanitizeImportedOVPN(raw, routingMode string) (OVPNPolicyResult, error) {
-	return SanitizeImportedOVPNWithBaseDir(raw, "", routingMode)
-}
-
-// SanitizeImportedOVPNWithBaseDir extends SanitizeImportedOVPN by inlining external
-// PEM/key files referenced relative to baseDir (e.g., `ca ca.crt`, `tls-auth ta.key 1`).
-// Callers must run this only on the unprivileged client/user side, NEVER inside the root helper.
+// and `auth-user-pass <file>` paths), inlines external PEM/key files referenced relative to
+// baseDir (e.g., `ca ca.crt`, `tls-auth ta.key 1`), and validates the result through the strict
+// root-helper allowlist. Callers must run this only on the unprivileged client/user side, NEVER
+// inside the root helper.
 func SanitizeImportedOVPNWithBaseDir(raw, baseDir, routingMode string) (OVPNPolicyResult, error) {
 	if len(raw) > MaxOVPNConfigBytes {
 		return OVPNPolicyResult{}, fmt.Errorf("%w: config exceeds %d byte limit", ErrOVPNDirectiveDenied, MaxOVPNConfigBytes)

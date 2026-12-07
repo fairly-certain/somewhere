@@ -7,7 +7,6 @@ import (
 	"io"
 	"net"
 	"net/netip"
-	"strconv"
 	"strings"
 	"time"
 
@@ -43,28 +42,6 @@ type Proxy struct {
 	Owner func(host string) string
 	// Stats, when set, counts outcomes for the health check.
 	Stats *ProxyStats
-}
-
-// Serve accepts redirected connections. The firewall admits the port only from tailscale0.
-func (p Proxy) Serve(ctx context.Context) error {
-	listener, err := (&net.ListenConfig{}).Listen(ctx, "tcp", ":"+strconv.Itoa(ProxyPort))
-	if err != nil {
-		return err
-	}
-	go func() { <-ctx.Done(); _ = listener.Close() }()
-	slots := make(chan struct{}, 512)
-	for {
-		conn, err := listener.Accept()
-		if err != nil {
-			return unlessCancelled(ctx, err)
-		}
-		select {
-		case slots <- struct{}{}:
-			go func() { defer func() { <-slots }(); p.Handle(ctx, conn) }()
-		default:
-			_ = conn.Close()
-		}
-	}
 }
 
 // Handle proxies one connection, or closes it when the hostname or VPN path is not available.

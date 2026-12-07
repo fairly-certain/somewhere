@@ -1,11 +1,9 @@
 package workvpn
 
 import (
-	"bufio"
 	"errors"
 	"fmt"
 	"net/netip"
-	"os"
 	"slices"
 	"strings"
 )
@@ -201,23 +199,4 @@ func ProtectEndpoint(c Config, host string) (Config, bool) {
 	c.DirectDomains = append(slices.Clone(c.DirectDomains), host)
 	slices.Sort(c.DirectDomains)
 	return c, true
-}
-
-// RemoteHost reads the server name from the installed OpenVPN profile.
-func RemoteHost() (string, error) { return ProfileRemoteHost(Directory + "/client.conf") }
-
-// ProfileRemoteHost reads the server name from an OpenVPN profile.
-func ProfileRemoteHost(path string) (string, error) {
-	file, err := os.Open(path)
-	if err != nil {
-		return "", err
-	}
-	defer func() { _ = file.Close() }()
-	scanner := bufio.NewScanner(file)
-	for scanner.Scan() {
-		if fields := strings.Fields(scanner.Text()); len(fields) >= 2 && fields[0] == "remote" {
-			return fields[1], nil
-		}
-	}
-	return "", errors.New("installed profile has no remote server")
 }

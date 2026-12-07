@@ -480,20 +480,6 @@ func (r Responder) Respond(ctx context.Context, packet []byte) ([]byte, error) {
 	return reply.Pack()
 }
 
-// Serve answers dnsmasq's forwarded queries on loopback UDP and TCP.
-func (r Responder) Serve(ctx context.Context, address string) error {
-	packets, err := (&net.ListenConfig{}).ListenPacket(ctx, "udp", address)
-	if err != nil {
-		return err
-	}
-	stream, err := (&net.ListenConfig{}).Listen(ctx, "tcp", address)
-	if err != nil {
-		_ = packets.Close()
-		return err
-	}
-	return r.ServeOn(ctx, packets, stream)
-}
-
 // ServeOn answers queries on sockets the caller opened, such as a tailnet node's.
 // It closes them when ctx ends.
 func (r Responder) ServeOn(ctx context.Context, packets net.PacketConn, stream net.Listener) error {
@@ -561,23 +547,4 @@ func unlessCancelled(ctx context.Context, err error) error {
 	default:
 		return err
 	}
-}
-
-// TailnetAddress returns the gateway's Tailscale IPv4, which serves rule DNS to clients.
-func TailnetAddress() (netip.Addr, error) {
-	iface, err := net.InterfaceByName("tailscale0")
-	if err != nil {
-		return netip.Addr{}, err
-	}
-	addrs, err := iface.Addrs()
-	if err != nil {
-		return netip.Addr{}, err
-	}
-	cgnat := netip.MustParsePrefix("100.64.0.0/10")
-	for _, addr := range addrs {
-		if prefix, err := netip.ParsePrefix(addr.String()); err == nil && cgnat.Contains(prefix.Addr()) {
-			return prefix.Addr(), nil
-		}
-	}
-	return netip.Addr{}, errors.New("gateway has no Tailscale IPv4 address")
 }

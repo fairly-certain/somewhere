@@ -2,16 +2,12 @@
 package workvpn
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/netip"
-	"os"
 	"regexp"
 	"slices"
 	"strings"
-
-	"github.com/fairly-certain/somewhere/clients/cli/pkg/atomicfile"
 )
 
 const (
@@ -156,31 +152,6 @@ func (c Config) Validate() error {
 		return errors.New("the synthetic prefix must be a canonical /16 to /24 inside 198.18.0.0/15")
 	}
 	return c.validateRules()
-}
-
-// LoadConfig reads the gateway's root-owned configuration.
-func LoadConfig() (Config, error) {
-	data, err := os.ReadFile(Directory + "/gateway.json")
-	if err != nil {
-		return Config{}, err
-	}
-	var c Config
-	if err := json.Unmarshal(data, &c); err != nil {
-		return c, err
-	}
-	return c, c.Validate()
-}
-
-// WriteConfig stores configuration privately on the retained disk.
-func WriteConfig(c Config) error {
-	if err := c.Validate(); err != nil {
-		return err
-	}
-	data, err := json.Marshal(c)
-	if err != nil {
-		return err
-	}
-	return atomicfile.Write(Directory+"/gateway.json", data, 0o600, 0o700)
 }
 
 // Firewall renders only Forge's table. Output rules also prevent local work traffic escaping when the VPN is down.
