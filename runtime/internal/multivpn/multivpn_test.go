@@ -631,11 +631,11 @@ func TestOpenVPNAutoMFAPromptsWhenPasswordEmptyAndFormatsUTUNError(t *testing.T)
 	}
 }
 
-func TestPrepareOpenVPNRuntimeConfigResolvesRemoteAndLegacyCipher(t *testing.T) {
+func TestPrepareOpenVPNRuntimeConfigResolvesRemoteAndEnforcesAEADPolicy(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
 	src := filepath.Join(dir, "config.ovpn")
-	raw := "client\nremote vpn.example.com 1194 udp\nredirect-gateway def1 bypass-dhcp\nblock-outside-dns\ncipher AES-256-CBC\n<ca>\nremote do-not-touch\nredirect-gateway inside-block\n</ca>\n"
+	raw := "client\ndev tun\nremote vpn.example.com 1194 udp\nredirect-gateway def1 bypass-dhcp\nblock-outside-dns\ncipher AES-256-GCM\n<ca>\n-----BEGIN CERTIFICATE-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA\n-----END CERTIFICATE-----\n</ca>\n"
 	if err := os.WriteFile(src, []byte(raw), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -644,6 +644,15 @@ func TestPrepareOpenVPNRuntimeConfigResolvesRemoteAndLegacyCipher(t *testing.T) 
 			t.Fatalf("unexpected resolve host %q", host)
 		}
 		return "203.0.113.42", nil
+	}
+
+	// Legacy CBC config must be rejected at launch as well as import.
+	legacySrc := filepath.Join(dir, "legacy.ovpn")
+	if err := os.WriteFile(legacySrc, []byte("client\ndev tun\nremote vpn.example.com 1194 udp\ncipher AES-256-CBC\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := prepareOpenVPNRuntimeConfig(context.Background(), legacySrc, dir, "", resolver); err == nil {
+		t.Fatalf("expected prepareOpenVPNRuntimeConfig to reject legacy AES-256-CBC")
 	}
 
 	// Default / split_gateway strips redirect-gateway and adds pull-filters (without route-nopull).
@@ -661,11 +670,13 @@ func TestPrepareOpenVPNRuntimeConfigResolvesRemoteAndLegacyCipher(t *testing.T) 
 	text := string(got)
 	for _, want := range []string{
 		"remote 203.0.113.42 1194 udp",
-		"remote do-not-touch",
-		"redirect-gateway inside-block",
-		"# stripped by somewhere (split_gateway): redirect-gateway def1 bypass-dhcp",
-		"# stripped by somewhere (split_gateway): block-outside-dns",
-		"data-ciphers AES-256-GCM:AES-128-GCM:CHACHA20-POLY1305:AES-256-CBC",
+		"MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA",
+		"data-ciphers AES-256-GCM:AES-128-GCM:CHACHA20-POLY1305",
+		"allow-compression no",
+		"tls-version-min 1.2",
+		"auth SHA256",
+		`pull-filter ignore "compress"`,
+		`pull-filter ignore "comp-lzo"`,
 		`pull-filter ignore "redirect-gateway"`,
 		`pull-filter ignore "route-ipv6"`,
 		`pull-filter ignore "ifconfig-ipv6"`,
@@ -673,6 +684,9 @@ func TestPrepareOpenVPNRuntimeConfigResolvesRemoteAndLegacyCipher(t *testing.T) 
 		if !strings.Contains(text, want) {
 			t.Fatalf("split_gateway runtime config missing %q:\n%s", want, text)
 		}
+	}
+	if strings.Contains(text, "redirect-gateway def1 bypass-dhcp") || strings.Contains(text, "block-outside-dns") {
+		t.Fatalf("split_gateway should strip redirect-gateway/block-outside-dns:\n%s", text)
 	}
 	if strings.Contains(text, "\nroute-nopull") {
 		t.Fatalf("split_gateway should not inject route-nopull:\n%s", text)

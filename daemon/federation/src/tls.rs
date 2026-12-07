@@ -52,13 +52,13 @@ impl Certificates {
         }
     }
 
-    /// The server configuration over this resolver.
+    /// The server configuration over this resolver (TLS 1.3-only with hybrid PQC X25519MLKEM768).
     pub(crate) fn server_config(
         self: &Arc<Self>,
     ) -> Result<rustls::ServerConfig, CertificateError> {
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let mut config = rustls::ServerConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
+            .with_protocol_versions(&[&rustls::version::TLS13])
             .map_err(|e| CertificateError::Key(e.to_string()))?
             .with_no_client_auth()
             .with_cert_resolver(self.clone());
@@ -70,5 +70,60 @@ impl Certificates {
 impl ResolvesServerCert for Certificates {
     fn resolve(&self, _hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
         self.current.read().ok().and_then(|c| c.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn federation_provider_prefers_hybrid_pqc_x25519mlkem768() {
+        let provider = rustls::crypto::aws_lc_rs::default_provider();
+        let first_kx = provider
+            .kx_groups
+            .first()
+            .expect("aws-lc-rs must configure key exchange groups");
+        assert_eq!(
+            first_kx.name(),
+            rustls::NamedGroup::X25519MLKEM768,
+            "federation TLS 1.3 must prefer hybrid X25519MLKEM768"
+        );
+    }
+
+    #[test]
+    fn federation_server_rejects_tls12_only_client() {
+        let certs = Arc::new(Certificates::default());
+        let server_cfg = Arc::new(certs.server_config().expect("server config"));
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let tls12_client_cfg = Arc::new(
+            rustls::ClientConfig::builder_with_provider(provider)
+                .with_protocol_versions(&[&rustls::version::TLS12])
+                .expect("tls12 client config")
+                .with_root_certificates(rustls::RootCertStore::empty())
+                .with_no_client_auth(),
+        );
+        let server_name =
+            rustls::pki_types::ServerName::try_from("peer.example.ts.net").expect("server name");
+        let mut client =
+            rustls::ClientConnection::new(tls12_client_cfg, server_name).expect("client conn");
+        let mut server = rustls::ServerConnection::new(server_cfg).expect("server conn");
+
+        let mut client_hello = Vec::new();
+        client.write_tls(&mut client_hello).expect("write client hello");
+        server
+            .read_tls(&mut client_hello.as_slice())
+            .expect("read client hello");
+        let err = server
+            .process_new_packets()
+            .expect_err("TLS 1.3-only federation server must reject TLS 1.2-only ClientHello");
+        assert!(
+            matches!(
+                err,
+                rustls::Error::InappropriateHandshakeMessage { .. }
+                    | rustls::Error::PeerIncompatible(_)
+            ),
+            "expected protocol version rejection, got: {err:?}"
+        );
     }
 }

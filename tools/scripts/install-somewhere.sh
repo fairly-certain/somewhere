@@ -115,7 +115,7 @@ fetch_url() {
   validate_url "$_fu_url" "$_fu_allow_file" || die "refusing disallowed URL: $_fu_url"
   case "$_fu_url" in
     https://*)
-      curl -fsSL --proto '=https' --tlsv1.2 -o "$_fu_dest" "$_fu_url"
+      curl -fsSL --proto '=https' --tlsv1.3 -o "$_fu_dest" "$_fu_url"
       ;;
     file:///*)
       curl -fsSL --proto '=file' -o "$_fu_dest" "$_fu_url"

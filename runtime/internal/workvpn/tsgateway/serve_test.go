@@ -76,7 +76,7 @@ func startDERP(t *testing.T) *tailcfg.DERPMap {
 	t.Cleanup(server.Close)
 	stunAddr, stopSTUN := stuntest.ServeWithPacketListener(t, nettype.Std{})
 	t.Cleanup(stopSTUN)
-	return &tailcfg.DERPMap{Regions: map[int]*tailcfg.DERPRegion{1: {RegionID: 1, RegionCode: "test", Nodes: []*tailcfg.DERPNode{{
+	return &tailcfg.DERPMap{Regions: map[tailcfg.DERPRegionID]*tailcfg.DERPRegion{1: {RegionID: 1, RegionCode: "test", Nodes: []*tailcfg.DERPNode{{
 		Name: "t1", RegionID: 1, HostName: "127.0.0.1", IPv4: "127.0.0.1", IPv6: "none",
 		STUNPort: stunAddr.Port, DERPPort: server.Listener.Addr().(*net.TCPAddr).Port,
 		InsecureForTests: true, STUNTestIP: "127.0.0.1",

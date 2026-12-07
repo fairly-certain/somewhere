@@ -1,7 +1,7 @@
 GO ?= go
 export GOPRIVATE ?= github.com/fairly-certain/*
 GO_MODULES := clients/cli runtime tools
-GOLANGCI_LINT_VERSION ?= v2.13.2
+GOLANGCI_LINT_VERSION ?= v2.15.0
 GITLEAKS_VERSION ?= v8.30.1
 ACTIONLINT_VERSION ?= v1.7.12
 ZIZMOR_VERSION ?= 1.16.0

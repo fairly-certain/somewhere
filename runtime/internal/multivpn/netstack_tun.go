@@ -123,7 +123,10 @@ func (u *UserspaceNet) Events() <-chan tun.Event { return u.events }
 func (u *UserspaceNet) BatchSize() int { return 1 }
 
 // Read pops one outbound IP packet from the gVisor stack for WireGuard to encrypt.
-func (u *UserspaceNet) Read(bufs [][]byte, sizes []int, offset int) (int, error) {
+func (u *UserspaceNet) Read(slab []byte, packets []tun.ReadPacket) (int, error) {
+	if len(packets) == 0 || len(slab) < 2*tun.ReadPacketSpacing {
+		return 0, tun.ErrTooManySegments
+	}
 	pkt := u.ep.ReadContext(u.readCtx)
 	if pkt == nil {
 		return 0, os.ErrClosed
@@ -131,8 +134,14 @@ func (u *UserspaceNet) Read(bufs [][]byte, sizes []int, offset int) (int, error)
 	defer pkt.DecRef()
 	view := pkt.ToView()
 	defer view.Release()
-	n := copy(bufs[0][offset:], view.AsSlice())
-	sizes[0] = n
+	off := tun.ReadPacketSpacing
+	payload := view.AsSlice()
+	avail := len(slab) - 2*tun.ReadPacketSpacing
+	if len(payload) > avail {
+		return 0, tun.ErrTooManySegments
+	}
+	n := copy(slab[off:off+avail], payload)
+	packets[0] = tun.ReadPacket{Offset: off, Size: n}
 	return 1, nil
 }
 

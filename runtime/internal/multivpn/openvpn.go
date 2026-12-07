@@ -309,7 +309,7 @@ func startManagedOpenVPN(ctx context.Context, profile ProfileConfig) (Tunnel, er
 	}
 	// Validate through the strict allowlist (always in root mode, and when inline OVPN is
 	// supplied), resolve remote hostnames ahead of time, and enforce split-mode route isolation.
-	launchCfg, runtimeCfg, err := prepareOpenVPNRuntimeConfigFromText(ctx, rawOVPN, sockDir, routingMode, profile.StrictRootMode || strings.TrimSpace(profile.OVPN) != "", resolveRemoteHost)
+	launchCfg, runtimeCfg, err := prepareOpenVPNRuntimeConfigFromText(ctx, rawOVPN, sockDir, routingMode, true, resolveRemoteHost)
 	if err != nil {
 		return nil, fmt.Errorf("vpn %q: prepare runtime config: %w", profile.ID, err)
 	}
@@ -430,7 +430,7 @@ func prepareOpenVPNRuntimeConfig(
 	if err != nil {
 		return "", "", err
 	}
-	return prepareOpenVPNRuntimeConfigFromText(ctx, string(rawBytes), stateDir, routingMode, false, resolve)
+	return prepareOpenVPNRuntimeConfigFromText(ctx, string(rawBytes), stateDir, routingMode, true, resolve)
 }
 
 func prepareOpenVPNRuntimeConfigFromText(
@@ -455,7 +455,6 @@ func prepareOpenVPNRuntimeConfigFromText(
 	hasDataCiphers := false
 	hasRouteNoPull := false
 	existingPullFilters := map[string]bool{}
-	legacyCipher := ""
 	inBlock := false
 	for i, line := range lines {
 		trimmed := strings.TrimSpace(line)
@@ -484,10 +483,6 @@ func prepareOpenVPNRuntimeConfigFromText(
 			}
 		case "data-ciphers":
 			hasDataCiphers = true
-		case "cipher":
-			if len(fields) >= 2 {
-				legacyCipher = fields[1]
-			}
 		case "route-nopull":
 			hasRouteNoPull = true
 		case "pull-filter":
@@ -506,8 +501,13 @@ func prepareOpenVPNRuntimeConfigFromText(
 			}
 		}
 	}
-	if legacyCipher != "" && !hasDataCiphers {
-		lines = append(lines, "data-ciphers AES-256-GCM:AES-128-GCM:CHACHA20-POLY1305:"+legacyCipher)
+	if !hasDataCiphers {
+		lines = append(lines, "data-ciphers AES-256-GCM:AES-128-GCM:CHACHA20-POLY1305")
+	}
+	for _, ignored := range []string{"compress", "comp-lzo"} {
+		if !existingPullFilters[ignored] {
+			lines = append(lines, fmt.Sprintf(`pull-filter ignore %q`, ignored))
+		}
 	}
 	if mode != RoutingFullTunnel {
 		for _, ignored := range []string{

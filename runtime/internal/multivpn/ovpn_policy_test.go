@@ -38,6 +38,18 @@ func TestOVPNPolicyRejectsDangerousDirectivesAndAllowsRedactedRealConfig(t *test
 		{"tailscale cgnat overlap", "client\ndev tun\nroute 100.64.0.0 255.192.0.0\n"},
 		{"synthetic prefix overlap", "client\ndev tun\nroute 198.18.0.0 255.255.0.0\n"},
 		{"setenv rejected", "client\ndev tun\nsetenv CLIENT_CERT 0\n"},
+		{"legacy provider rejected", "client\ndev tun\nremote vpn.example 1194\nproviders legacy default\n"},
+		{"legacy cbc cipher rejected", "client\ndev tun\nremote vpn.example 1194\ncipher AES-256-CBC\n"},
+		{"weak auth sha1 rejected", "client\ndev tun\nremote vpn.example 1194\nauth SHA1\n"},
+		{"weak auth md5 rejected", "client\ndev tun\nremote vpn.example 1194\nauth MD5\n"},
+		{"tls 1.1 rejected", "client\ndev tun\nremote vpn.example 1194\ntls-version-min 1.1\n"},
+		{"compress rejected", "client\ndev tun\nremote vpn.example 1194\ncompress lz4-v2\n"},
+		{"comp-lzo rejected", "client\ndev tun\nremote vpn.example 1194\ncomp-lzo yes\n"},
+		{"allow-compression yes rejected", "client\ndev tun\nremote vpn.example 1194\nallow-compression yes\n"},
+		{"tls-groups operator rejected", "client\ndev tun\nremote vpn.example 1194\ntls-groups ?X25519MLKEM768:X25519\n"},
+		{"tls-groups duplicate rejected", "client\ndev tun\nremote vpn.example 1194\ntls-groups X25519MLKEM768:X25519MLKEM768\n"},
+		{"tls-cipher seclevel downgrade rejected", "client\ndev tun\nremote vpn.example 1194\ntls-cipher DEFAULT:@SECLEVEL=0\n"},
+		{"cipher smuggled in connection block", "client\ndev tun\n<connection>\nremote vpn.example 1194\ncipher AES-256-GCM\n</connection>\n"},
 	}
 
 	for _, tc := range deniedCases {
@@ -50,13 +62,13 @@ func TestOVPNPolicyRejectsDangerousDirectivesAndAllowsRedactedRealConfig(t *test
 		})
 	}
 
-	// Realistic corporate config with CRLF, inline blocks, <connection>, pull-filter, verb/mute, and legacy cipher.
+	// Realistic modern corporate config with CRLF, inline blocks, <connection>, pull-filter, verb/mute, and PQC tls-groups.
 	validCfg := strings.Join([]string{
 		"client\r",
 		"dev tun\r",
 		"proto udp\r",
 		"topology subnet\r",
-		"providers legacy default\r",
+		"providers default base\r",
 		"connect-timeout 15\r",
 		"remote vpn.corp.example 1194 udp\r",
 		"<connection>\r",
@@ -68,7 +80,9 @@ func TestOVPNPolicyRejectsDangerousDirectivesAndAllowsRedactedRealConfig(t *test
 		"route 10.20.0.0 255.255.0.0\r",
 		"auth-user-pass\r",
 		"remote-cert-tls server\r",
-		"cipher AES-256-CBC\r",
+		"cipher AES-256-GCM\r",
+		"tls-version-min 1.3\r",
+		"tls-groups X25519MLKEM768:X25519:secp256r1\r",
 		"verb 6\r",
 		"mute 20\r",
 		"<ca>\r",
@@ -82,8 +96,11 @@ func TestOVPNPolicyRejectsDangerousDirectivesAndAllowsRedactedRealConfig(t *test
 	if err != nil {
 		t.Fatalf("expected valid config to pass, got %v", err)
 	}
-	if !res.HasLegacy {
-		t.Fatalf("expected AES-256-CBC to set HasLegacy=true")
+	if !strings.Contains(res.Normalized, "tls-groups X25519MLKEM768:X25519:secp256r1") {
+		t.Fatalf("expected hybrid PQ tls-groups to remain:\n%s", res.Normalized)
+	}
+	if !strings.Contains(res.Normalized, "allow-compression no") || !strings.Contains(res.Normalized, "auth SHA256") {
+		t.Fatalf("expected hardened defaults (allow-compression no, auth SHA256):\n%s", res.Normalized)
 	}
 	for _, forbidden := range []string{"redirect-gateway", "block-outside-dns", "pull-filter", "verb 6", "mute 20"} {
 		if strings.Contains(res.Normalized, forbidden) {
@@ -172,9 +189,9 @@ func TestValidateAndNormalizeOVPNBlocksCryptoBlockDesyncAndProvidersRCE(t *testi
 		})
 	}
 
-	// Built-in OpenSSL providers are allowed.
-	okCfg := "client\ndev tun\nremote vpn.example 1194\nproviders legacy default\n"
+	// Modern built-in OpenSSL providers are allowed (legacy is rejected).
+	okCfg := "client\ndev tun\nremote vpn.example 1194\nproviders default base\n"
 	if _, err := ValidateAndNormalizeOVPN(okCfg, RoutingSplitGateway); err != nil {
-		t.Fatalf("expected built-in providers legacy default to pass, got %v", err)
+		t.Fatalf("expected built-in providers default base to pass, got %v", err)
 	}
 }

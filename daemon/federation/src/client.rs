@@ -137,6 +137,7 @@ impl PeerClient {
         let build = |http1_only: bool| -> Result<reqwest::Client, PeerError> {
             let mut builder = reqwest::Client::builder()
                 .https_only(true)
+                .min_tls_version(reqwest::tls::Version::TLS_1_3)
                 .no_proxy()
                 .redirect(reqwest::redirect::Policy::none())
                 .connect_timeout(Duration::from_secs(10))

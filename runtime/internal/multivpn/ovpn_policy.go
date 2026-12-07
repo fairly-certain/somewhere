@@ -57,7 +57,6 @@ var allowedOVPNDirectives = map[string]bool{
 	"persist-remote-ip":     true,
 	"cipher":                true,
 	"data-ciphers":          true,
-	"data-ciphers-fallback": true,
 	"providers":             true,
 	"auth":                  true,
 	"auth-user-pass":        true,
@@ -69,13 +68,12 @@ var allowedOVPNDirectives = map[string]bool{
 	"verify-x509-name":      true,
 	"tls-client":            true,
 	"tls-version-min":       true,
+	"tls-groups":            true,
 	"tls-cipher":            true,
 	"tls-ciphersuites":      true,
 	"tls-cert-profile":      true,
 	"key-direction":         true,
-	"compress":              true,
 	"allow-compression":     true,
-	"comp-lzo":              true,
 	"verb":                  true,
 	"mute":                  true,
 	"reneg-sec":             true,
@@ -105,7 +103,6 @@ var allowedOVPNDirectives = map[string]bool{
 	"hand-window":           true,
 	"route-delay":           true,
 	"ncp-ciphers":           true,
-	"ncp-disable":           true,
 	"ns-cert-type":          true,
 	// Mode-gated directives (validated & stripped in split_gateway / proxy_only):
 	"redirect-gateway":  true,
@@ -170,6 +167,8 @@ func ValidateAndNormalizeOVPN(raw, routingMode string) (OVPNPolicyResult, error)
 	var stripped []string
 	var activeBlock string
 	var hasLegacy bool
+	var hasTLSVersionMin bool
+	var hasAuth bool
 
 	normalized := strings.ReplaceAll(raw, "\r\n", "\n")
 	lines := strings.Split(normalized, "\n")
@@ -239,6 +238,14 @@ func ValidateAndNormalizeOVPN(raw, routingMode string) (OVPNPolicyResult, error)
 		if legacy {
 			hasLegacy = true
 		}
+		if fields, fErr := splitOVPNTokens(trimmed); fErr == nil && len(fields) > 0 {
+			switch strings.ToLower(fields[0]) {
+			case "tls-version-min":
+				hasTLSVersionMin = true
+			case "auth":
+				hasAuth = true
+			}
+		}
 		if note != "" {
 			stripped = append(stripped, note)
 			continue
@@ -250,6 +257,14 @@ func ValidateAndNormalizeOVPN(raw, routingMode string) (OVPNPolicyResult, error)
 
 	if activeBlock != "" {
 		return OVPNPolicyResult{}, fmt.Errorf("%w: unclosed inline block <%s>", ErrOVPNDirectiveDenied, activeBlock)
+	}
+
+	out = append(out, "allow-compression no")
+	if !hasTLSVersionMin {
+		out = append(out, "tls-version-min 1.2")
+	}
+	if !hasAuth {
+		out = append(out, "auth SHA256")
 	}
 
 	return OVPNPolicyResult{
@@ -345,6 +360,19 @@ func validateOVPNDirective(trimmed string, lineNo int, mode string, insideConnec
 		return "", "", false, fmt.Errorf("%w: directive %q on line %d is not permitted", ErrOVPNDirectiveDenied, dir, lineNo)
 	}
 
+	// Enforce <connection> block scope before directive-specific early returns.
+	if insideConnection {
+		switch dir {
+		case "remote", "port", "proto", "connect-retry", "connect-retry-max", "connect-timeout", "explicit-exit-notify", "float", "nobind", "mssfix", "tun-mtu", "fragment", "server-poll-timeout", "tls-timeout", "hand-window":
+		default:
+			return "", "", false, fmt.Errorf("%w: directive %q on line %d is not permitted inside <connection>", ErrOVPNDirectiveDenied, dir, lineNo)
+		}
+	}
+
+	if err := validateOVPNCryptoDirective(dir, fields, lineNo); err != nil {
+		return "", "", false, err
+	}
+
 	switch dir {
 	case "auth-user-pass":
 		if len(fields) > 1 {
@@ -375,28 +403,6 @@ func validateOVPNDirective(trimmed string, lineNo int, mode string, insideConnec
 	case "redirect-gateway", "redirect-private", "block-outside-dns", "dhcp-option":
 		if mode != RoutingFullTunnel {
 			return "", dir, false, nil
-		}
-	case "providers":
-		if len(fields) < 2 {
-			return "", "", false, fmt.Errorf("%w: providers on line %d requires at least one built-in provider name", ErrOVPNDirectiveDenied, lineNo)
-		}
-		for _, arg := range fields[1:] {
-			switch arg {
-			case "legacy", "default", "base", "fips":
-			default:
-				return "", "", false, fmt.Errorf("%w: providers argument %q on line %d is not a built-in OpenSSL provider (allowed: legacy, default, base, fips)", ErrOVPNDirectiveDenied, arg, lineNo)
-			}
-		}
-	case "cipher":
-		legacy := len(fields) >= 2 && isLegacyOpenVPNCipher(fields[1])
-		return trimmed, "", legacy, nil
-	}
-
-	if insideConnection {
-		switch dir {
-		case "remote", "port", "proto", "connect-retry", "connect-retry-max", "connect-timeout", "explicit-exit-notify", "float", "nobind", "mssfix", "tun-mtu", "fragment", "server-poll-timeout", "tls-timeout", "hand-window":
-		default:
-			return "", "", false, fmt.Errorf("%w: directive %q on line %d is not permitted inside <connection>", ErrOVPNDirectiveDenied, dir, lineNo)
 		}
 	}
 
@@ -494,14 +500,6 @@ func ipv4MaskToBits(mask netip.Addr) (int, bool) {
 		}
 	}
 	return bits, true
-}
-
-func isLegacyOpenVPNCipher(raw string) bool {
-	upper := strings.ToUpper(strings.TrimSpace(raw))
-	if upper == "" {
-		return false
-	}
-	return !strings.Contains(upper, "GCM") && !strings.Contains(upper, "CHACHA20")
 }
 
 // splitOVPNTokens splits an OpenVPN config line respecting single/double quotes and backslash escapes.
