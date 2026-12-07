@@ -331,6 +331,25 @@ func (b *Bridge) dialForOwner(ctx context.Context, ownerID, network, address str
 	return b.manager.DialVia(ctx, id, network, address)
 }
 
+// dialForOwnerHost dials a proxied TCP flow bound to ownerID while preserving
+// host so HostTunnelRouter implementations can enforce per-profile AllowHosts.
+func (b *Bridge) dialForOwnerHost(ctx context.Context, ownerID, host, network, address string) (net.Conn, error) {
+	qname := strings.ToLower(strings.Trim(strings.TrimSpace(host), "."))
+	if qname != "" && !b.servesHost(qname) {
+		return nil, fmt.Errorf("%w: %q is not admitted by any active gateway domain", multivpn.ErrNoRoute, qname)
+	}
+	effectiveOwner := strings.TrimSpace(ownerID)
+	if pinned := strings.TrimSpace(b.opts.ProfileID); pinned != "" {
+		effectiveOwner = pinned
+	}
+	if effectiveOwner != "" && qname != "" && address != dynamicDNSSentinelAddr {
+		if hr, ok := b.manager.(HostTunnelRouter); ok {
+			return hr.DialHostVia(ctx, effectiveOwner, qname, network, address)
+		}
+	}
+	return b.dialForOwner(ctx, effectiveOwner, network, address)
+}
+
 // dialForHost preserves domain ownership end-to-end across both upstream DNS queries
 // (address == dynamicDNSSentinelAddr, host == qname) and proxied TCP flows (host ==
 // original hostname from AddressBook, address == resolved IP:port).
@@ -769,15 +788,16 @@ func (b *Bridge) Run(ctx context.Context, ready func(netip.Addr)) error {
 	}()
 
 	gw := &Gateway{
-		Config:    cfg,
-		Node:      node,
-		Advertise: []netip.Prefix{synthetic},
-		Dial:      b.dialForGateway,
-		DialHost:  b.dialForHost,
-		DialOwner: b.dialForOwner,
-		Owner:     b.ownerForHost,
-		Addresses: filepath.Join(stateDir, "addresses.json"),
-		Rules:     b.WorkVPNConfig,
+		Config:        cfg,
+		Node:          node,
+		Advertise:     []netip.Prefix{synthetic},
+		Dial:          b.dialForGateway,
+		DialHost:      b.dialForHost,
+		DialOwner:     b.dialForOwner,
+		DialOwnerHost: b.dialForOwnerHost,
+		Owner:         b.ownerForHost,
+		Addresses:     filepath.Join(stateDir, "addresses.json"),
+		Rules:         b.WorkVPNConfig,
 	}
 	b.mu.Lock()
 	b.running = true

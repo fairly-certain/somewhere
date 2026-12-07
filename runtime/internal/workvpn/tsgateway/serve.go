@@ -34,6 +34,10 @@ type Gateway struct {
 	// owner identifier so upstream DNS queries, cache keys, and proxied TCP dials all
 	// stay bound to that exact owner without re-routing mid-flow.
 	DialOwner func(ctx context.Context, ownerID, network, address string) (net.Conn, error)
+	// DialOwnerHost, when set, is preferred over DialOwner for proxied TCP flows so
+	// multi-VPN gateways receive both the locked owner identifier and the original
+	// requested hostname (enforcing per-profile AllowHosts without re-routing).
+	DialOwnerHost func(ctx context.Context, ownerID, host, network, address string) (net.Conn, error)
 	// Owner, when set, returns the routing owner identifier (such as a multi-VPN
 	// profile ID) for host so proxy DNS cache entries and TCP dials are scoped per
 	// owner and never reuse an IP resolved under a previous VPN profile.
@@ -134,7 +138,11 @@ func (g *Gateway) Run(ctx context.Context, ready func(netip.Addr)) error {
 			return g.DialHost(ctx, host, "tcp", address.String())
 		}
 	}
-	if g.DialOwner != nil {
+	if g.DialOwnerHost != nil {
+		proxy.DialOwner = func(ctx context.Context, ownerID, host string, address netip.AddrPort) (net.Conn, error) {
+			return g.DialOwnerHost(ctx, ownerID, host, "tcp", address.String())
+		}
+	} else if g.DialOwner != nil {
 		proxy.DialOwner = func(ctx context.Context, ownerID, _ string, address netip.AddrPort) (net.Conn, error) {
 			return g.DialOwner(ctx, ownerID, "tcp", address.String())
 		}

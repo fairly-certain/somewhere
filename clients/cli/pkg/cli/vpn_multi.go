@@ -213,8 +213,7 @@ func (v *vpnOptions) multiStartCommand() *cobra.Command {
 		Args:        cobra.NoArgs,
 		Annotations: gatewayAnnotations,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			useNetd := !legacyVPND && httpProxy == "" && socksProxy == ""
-			if useNetd {
+			if !legacyVPND {
 				if netdBin, err := findNetd(); err == nil {
 					args := []string{"serve", "--compat-vpnd"}
 					if configPath != "" {
@@ -222,6 +221,12 @@ func (v *vpnOptions) multiStartCommand() *cobra.Command {
 					}
 					if socketPath != "" {
 						args = append(args, "--compat-socket", socketPath)
+					}
+					if httpProxy != "" {
+						args = append(args, "--http-proxy", httpProxy)
+					}
+					if socksProxy != "" {
+						args = append(args, "--socks-proxy", socksProxy)
 					}
 					_, runErr := (runner.ExecRunner{}).Run(cmd.Context(), runner.Command{
 						Name:        netdBin,
@@ -266,8 +271,8 @@ func (v *vpnOptions) multiStartCommand() *cobra.Command {
 	}
 	cmd.Flags().StringVar(&configPath, "vpn-config", "", "Multi-VPN YAML/JSON config file (default ~/.config/somewhere/vpns.yaml)")
 	cmd.Flags().StringVar(&socketPath, "socket", "", "Control socket path (default ~/.local/state/somewhere/vpns/control.sock)")
-	cmd.Flags().StringVar(&httpProxy, "http-proxy", "", "Unified HTTP CONNECT proxy address (legacy sw-vpnd multi; e.g. 127.0.0.1:8118)")
-	cmd.Flags().StringVar(&socksProxy, "socks-proxy", "", "Unified SOCKS5 proxy address (legacy sw-vpnd multi; e.g. 127.0.0.1:1080)")
+	cmd.Flags().StringVar(&httpProxy, "http-proxy", "", "Unified HTTP CONNECT proxy address (e.g. 127.0.0.1:8118)")
+	cmd.Flags().StringVar(&socksProxy, "socks-proxy", "", "Unified SOCKS5 proxy address (e.g. 127.0.0.1:1080)")
 	cmd.Flags().BoolVar(&legacyVPND, "legacy-vpnd", false, "Force legacy sw-vpnd multi instead of sw-netd serve --compat-vpnd")
 	return cmd
 }

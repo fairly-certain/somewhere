@@ -319,7 +319,7 @@ profiles:
 	}
 
 	var stderr bytes.Buffer
-	_, err = hydrateLegacyVPNsConfig(context.Background(), r, serveConfig{
+	_, err = hydrateLegacyVPNsConfig(r, serveConfig{
 		vpnsConfig:  vpnsPath,
 		noAutostart: true,
 		ownerUID:    os.Geteuid(),
@@ -407,7 +407,7 @@ func TestRouterTunnelAdapterListAndRoute(t *testing.T) {
 	// Verify tsGatewayBridgeHandler status & verify without panicking.
 	gwMgr := tsgateway.NewManager(adapter, tsgateway.Options{StateDir: t.TempDir()})
 	defer gwMgr.Shutdown()
-	handler := newTSGatewayBridgeHandler(gwMgr, r)
+	handler := newTSGatewayBridgeHandler(gwMgr, r, adapter)
 	if gst := handler.Status(); gst.Enabled || gst.State != "stopped" {
 		t.Fatalf("unexpected gateway status: %+v", gst)
 	}

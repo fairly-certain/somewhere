@@ -26,6 +26,29 @@ func filterGatewayRoutes(p driver.ProfileMeta) []string {
 	return filterIPv4NonDefaultRoutes(raw)
 }
 
+// gatewayProtectedPrefixes mirrors workvpn's reserved/management prefixes plus
+// the synthetic pool so projected routes never fail tsgateway startup validation.
+var gatewayProtectedPrefixes = []netip.Prefix{
+	netip.MustParsePrefix("0.0.0.0/8"),
+	netip.MustParsePrefix("10.77.0.0/16"),
+	netip.MustParsePrefix("100.64.0.0/10"),
+	netip.MustParsePrefix("127.0.0.0/8"),
+	netip.MustParsePrefix("169.254.0.0/16"),
+	netip.MustParsePrefix("172.31.254.0/28"),
+	netip.MustParsePrefix("192.168.122.0/24"),
+	netip.MustParsePrefix("198.18.0.0/15"),
+	netip.MustParsePrefix("224.0.0.0/3"),
+}
+
+func overlapsGatewayProtectedPrefix(pfx netip.Prefix) bool {
+	for _, reserved := range gatewayProtectedPrefixes {
+		if pfx.Overlaps(reserved) {
+			return true
+		}
+	}
+	return false
+}
+
 func filterIPv4NonDefaultRoutes(raw []string) []string {
 	out := make([]string, 0, len(raw))
 	for _, s := range raw {
@@ -33,7 +56,11 @@ func filterIPv4NonDefaultRoutes(raw []string) []string {
 		if err != nil || !pfx.Addr().Is4() || pfx.Bits() == 0 {
 			continue
 		}
-		out = append(out, pfx.Masked().String())
+		pfx = pfx.Masked()
+		if overlapsGatewayProtectedPrefix(pfx) {
+			continue
+		}
+		out = append(out, pfx.String())
 	}
 	return out
 }

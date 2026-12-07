@@ -44,6 +44,10 @@ Check `sw vpn status`, `sw vpn gateway verify` and the client route separately.
 Tailnet membership does not establish work VPN authentication or accepted routes.
 Use the [gateway runbook](vpn/work-vpn-gateway.md) for multi-VPN configuration, operations and recovery.
 
+`sw-netd` serves the `sw.net.v1` multi-VPN control plane, Split-DNS router, optional Tailscale Split-Tunnel Gateway, and `--compat-vpnd` compatibility bridge (`sw-netd serve`, `sw-netd helper plan|verify|install|uninstall`).
+Manage scoped per-sandbox data-plane sockets with `sw vpn uplink create --profile <id>`, `sw vpn uplink list`, and `sw vpn uplink revoke <uplink-id>`.
+When fetching or tidying private Go dependencies in `runtime/` (such as `github.com/fairly-certain/somewhere-net`), set `GOPRIVATE=github.com/fairly-certain/*`.
+
 ## Disk size and caches
 
 Distinguish logical capacity from allocated space. Sparse files and APFS clones make file length an unreliable measure of physical cost.

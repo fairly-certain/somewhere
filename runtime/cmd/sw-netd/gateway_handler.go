@@ -18,8 +18,9 @@ import (
 // tsGatewayBridgeHandler wraps *tsgateway.Manager to implement both netapi.GatewayHandler
 // (native sw.net.v1 /v1/gateway*) and netapi.CompatGatewayHandler (legacy --compat-vpnd /v1/gateway*).
 type tsGatewayBridgeHandler struct {
-	mgr    *tsgateway.Manager
-	router *router.Router
+	mgr     *tsgateway.Manager
+	router  *router.Router
+	adapter *routerTunnelAdapter
 
 	mu       sync.Mutex
 	verified bool
@@ -30,8 +31,8 @@ var (
 	_ netapi.CompatGatewayHandler = (*tsGatewayBridgeHandler)(nil)
 )
 
-func newTSGatewayBridgeHandler(mgr *tsgateway.Manager, r *router.Router) *tsGatewayBridgeHandler {
-	return &tsGatewayBridgeHandler{mgr: mgr, router: r}
+func newTSGatewayBridgeHandler(mgr *tsgateway.Manager, r *router.Router, adapter *routerTunnelAdapter) *tsGatewayBridgeHandler {
+	return &tsGatewayBridgeHandler{mgr: mgr, router: r, adapter: adapter}
 }
 
 func (h *tsGatewayBridgeHandler) setVerified(ok bool) {
@@ -95,6 +96,9 @@ func (h *tsGatewayBridgeHandler) Reconcile(ctx context.Context, req netapi.Gatew
 	}
 	if req.ProfileID != "" && startReq.ProfileID == "" {
 		startReq.ProfileID = req.ProfileID
+	}
+	if startReq.DNSUpstream != "" && h.adapter != nil {
+		h.adapter.SetExplicitDNSUpstream(startReq.DNSUpstream)
 	}
 	h.setVerified(false)
 	if _, err := h.mgr.Start(ctx, startReq); err != nil {
@@ -192,6 +196,14 @@ func (h *tsGatewayBridgeHandler) StatusAny() any {
 }
 
 func (h *tsGatewayBridgeHandler) StartJSON(ctx context.Context, raw json.RawMessage) (any, error) {
+	if len(raw) > 0 && h.adapter != nil {
+		var peek struct {
+			DNSUpstream string `json:"dns_upstream"`
+		}
+		if json.Unmarshal(raw, &peek) == nil && strings.TrimSpace(peek.DNSUpstream) != "" {
+			h.adapter.SetExplicitDNSUpstream(peek.DNSUpstream)
+		}
+	}
 	h.setVerified(false)
 	return h.mgr.StartJSON(ctx, raw)
 }

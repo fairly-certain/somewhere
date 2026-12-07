@@ -12,13 +12,11 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
-	"sync"
-	"time"
 
 	"github.com/fairly-certain/somewhere-net/pkg/driver"
 	"github.com/fairly-certain/somewhere-net/pkg/driver/openvpn"
 
-	"github.com/fairly-certain/somewhere/clients/cli/pkg/runner"
+	"github.com/fairly-certain/somewhere/runtime/internal/netenv"
 	"github.com/fairly-certain/somewhere/runtime/internal/workvpn/netns"
 )
 
@@ -82,54 +80,112 @@ func isRegularExecutable(path string) bool {
 }
 
 func buildOpenVPNDriverOptions(cfg serveConfig) openvpn.DriverOptions {
-	opts := openvpn.DriverOptions{
+	return openvpn.DriverOptions{
 		BinaryPath: resolveHostOpenVPNBinary(cfg.rootMode),
 		BinaryCheck: &openvpn.BinaryCheckOptions{
 			RequireRootOwned: cfg.rootMode,
 			RequireStaticELF: false,
 		},
+		HostNamespace:    true,
+		SessionDialer:    dialOpenVPNSessionTCP,
+		SessionUDPDialer: dialOpenVPNSessionUDP,
 	}
-	if runtime.GOOS == "darwin" && os.Geteuid() == 0 {
-		opts.Dialer = func(ctx context.Context, network string, addr netip.AddrPort) (net.Conn, error) {
-			var d net.Dialer
-			return d.DialContext(ctx, network, addr.String())
-		}
-		opts.UDPDialer = func(ctx context.Context, addr netip.AddrPort) (driver.DatagramConn, error) {
-			var d net.Dialer
-			conn, err := d.DialContext(ctx, "udp", addr.String())
-			if err != nil {
-				return nil, err
-			}
-			return &netConnDatagram{conn: conn}, nil
-		}
-	} else if runtime.GOOS == "linux" && os.Geteuid() == 0 {
-		opts.UDPDialer = linuxNetnsUnsupportedUDP
-	}
-	return opts
 }
 
-func linuxNetnsUnsupportedUDP(_ context.Context, _ netip.AddrPort) (driver.DatagramConn, error) {
-	return nil, driver.NewError(
-		driver.ReasonDriverUnsupported,
-		"OpenVPN Linux netns bridge supports TCP only",
-		"use DNS-over-TCP or TCP transport",
+func dialOpenVPNSessionTCP(ctx context.Context, network string, localTunnelIP netip.Addr, addr netip.AddrPort) (net.Conn, error) {
+	ifaceName, err := resolveTunnelInterfaceByAddr(localTunnelIP)
+	if err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(network) == "" {
+		network = "tcp"
+	}
+	return netenv.BoundDialer(ifaceName)(ctx, network, addr.String())
+}
+
+func dialOpenVPNSessionUDP(ctx context.Context, localTunnelIP netip.Addr, addr netip.AddrPort) (driver.DatagramConn, error) {
+	ifaceName, err := resolveTunnelInterfaceByAddr(localTunnelIP)
+	if err != nil {
+		return nil, err
+	}
+	conn, err := netenv.BoundDialer(ifaceName)(ctx, "udp", addr.String())
+	if err != nil {
+		return nil, err
+	}
+	return &connDatagramAdapter{conn: conn}, nil
+}
+
+func resolveTunnelInterfaceByAddr(localTunnelIP netip.Addr) (string, error) {
+	return resolveTunnelInterfaceByAddrWith(localTunnelIP, net.Interfaces, func(iface net.Interface) ([]net.Addr, error) {
+		return iface.Addrs()
+	})
+}
+
+func resolveTunnelInterfaceByAddrWith(
+	localTunnelIP netip.Addr,
+	listIfaces func() ([]net.Interface, error),
+	listAddrs func(net.Interface) ([]net.Addr, error),
+) (string, error) {
+	if !localTunnelIP.IsValid() {
+		return "", driver.NewError(
+			driver.ReasonTunnelDown,
+			"openvpn session has no active tunnel IP yet",
+			"wait for tunnel handshake to finish",
+		)
+	}
+	target := localTunnelIP.Unmap()
+	ifaces, err := listIfaces()
+	if err != nil {
+		return "", driver.NewError(
+			driver.ReasonLeakBlocked,
+			fmt.Sprintf("enumerate interfaces for tunnel IP %s: %v", target, err),
+			"reconnect the OpenVPN profile",
+		)
+	}
+	for _, iface := range ifaces {
+		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		addrs, err := listAddrs(iface)
+		if err != nil {
+			continue
+		}
+		for _, a := range addrs {
+			if addrMatchesTarget(a, target) {
+				return iface.Name, nil
+			}
+		}
+	}
+	return "", driver.NewError(
+		driver.ReasonLeakBlocked,
+		fmt.Sprintf("no active tunnel interface owns %s; refusing unbound host egress", target),
+		"reconnect the OpenVPN profile",
 	)
 }
 
-// netdOpenVPNDriver wraps openvpn.Driver to provide actionable non-root refusal,
-// per-profile Linux netns + netns-bridge lifecycle management, and honest capabilities.
+func addrMatchesTarget(a net.Addr, target netip.Addr) bool {
+	switch v := a.(type) {
+	case *net.IPNet:
+		if ip, ok := netip.AddrFromSlice(v.IP); ok && ip.Unmap() == target {
+			return true
+		}
+	case *net.IPAddr:
+		if ip, ok := netip.AddrFromSlice(v.IP); ok && ip.Unmap() == target {
+			return true
+		}
+	}
+	return false
+}
+
+// netdOpenVPNDriver wraps openvpn.Driver to provide actionable non-root refusal
+// while delegating host-namespace interface-bound dialing to openvpn.DriverOptions.
 type netdOpenVPNDriver struct {
-	baseOpts openvpn.DriverOptions
-	base     *openvpn.Driver
-	runDir   string
+	base *openvpn.Driver
 }
 
 func newProductionOpenVPNDriver(cfg serveConfig) *netdOpenVPNDriver {
-	opts := buildOpenVPNDriverOptions(cfg)
 	return &netdOpenVPNDriver{
-		baseOpts: opts,
-		base:     openvpn.NewWithOptions(opts),
-		runDir:   cfg.runDir,
+		base: openvpn.NewWithOptions(buildOpenVPNDriverOptions(cfg)),
 	}
 }
 
@@ -142,12 +198,7 @@ func (d *netdOpenVPNDriver) HasMgmtSocket() bool {
 }
 
 func (d *netdOpenVPNDriver) Capabilities() driver.DriverCapabilities {
-	caps := d.base.Capabilities()
-	if runtime.GOOS == "linux" && !d.base.HasMgmtSocket() {
-		caps.UDP = false
-		caps.DNSUDP = false
-	}
-	return caps
+	return d.base.Capabilities()
 }
 
 func (d *netdOpenVPNDriver) ValidateConfig(meta driver.ProfileMeta) error {
@@ -159,149 +210,12 @@ func (d *netdOpenVPNDriver) Open(ctx context.Context, spec driver.SessionSpec, s
 	if mode == "" {
 		mode = openvpn.ModeTunNetns
 	}
-	if mode != openvpn.ModeTunNetns {
-		return d.base.Open(ctx, spec, secrets, sink)
-	}
-	if os.Geteuid() != 0 {
+	if mode == openvpn.ModeTunNetns && os.Geteuid() != 0 {
 		return nil, driver.NewError(
 			driver.ReasonHelperRequired,
 			"OpenVPN tun-netns requires the privileged VPN helper",
-			"install the privileged helper with: sudo sw vpn multi-helper install",
+			"run: sudo sw-netd helper install (or sudo sw admin vpn multi-helper install)",
 		)
 	}
-	if err := d.base.ValidateConfig(spec.Meta); err != nil {
-		return nil, err
-	}
-	if runtime.GOOS != "linux" {
-		return d.base.Open(ctx, spec, secrets, sink)
-	}
-
-	nsName := "sw-net-" + spec.Meta.ID
-	bridgeSock := filepath.Join(d.runDir, "netns-"+spec.Meta.ID+".sock")
-	cleanup, err := startLinuxNetnsBridge(ctx, nsName, bridgeSock)
-	if err != nil {
-		return nil, err
-	}
-
-	opts := d.baseOpts
-	opts.Dialer = func(dctx context.Context, network string, addr netip.AddrPort) (net.Conn, error) {
-		return netns.DialViaBridge(dctx, bridgeSock, network, addr.String())
-	}
-	opts.UDPDialer = linuxNetnsUnsupportedUDP
-
-	sess, err := openvpn.NewWithOptions(opts).Open(ctx, spec, secrets, sink)
-	if err != nil {
-		cleanup()
-		return nil, err
-	}
-	return &netnsBoundSession{
-		Session: sess,
-		cleanup: cleanup,
-	}, nil
-}
-
-type netnsBoundSession struct {
-	driver.Session
-	once    sync.Once
-	cleanup func()
-}
-
-func (s *netnsBoundSession) Capabilities() driver.DriverCapabilities {
-	caps := s.Session.Capabilities()
-	caps.UDP = false
-	caps.DNSUDP = false
-	return caps
-}
-
-func (s *netnsBoundSession) Close() error {
-	err := s.Session.Close()
-	s.once.Do(func() {
-		if s.cleanup != nil {
-			s.cleanup()
-		}
-	})
-	return err
-}
-
-func startLinuxNetnsBridge(ctx context.Context, nsName, bridgeSock string) (func(), error) {
-	var execRunner runner.ExecRunner
-	delNetns := func() {
-		delCtx, delCancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer delCancel()
-		_, _ = execRunner.Run(delCtx, runner.Command{
-			Name:          "ip",
-			Args:          []string{"netns", "del", nsName},
-			DiscardOutput: true,
-		})
-	}
-
-	if res, err := execRunner.Run(ctx, runner.Command{
-		Name: "ip",
-		Args: []string{"netns", "add", nsName},
-	}); err != nil {
-		msg := strings.TrimSpace(string(res.Stderr) + " " + string(res.Stdout))
-		if !strings.Contains(strings.ToLower(msg), "exists") {
-			return nil, driver.NewError(driver.ReasonTunnelDown, fmt.Sprintf("create netns %q: %v (%s)", nsName, err, msg), "")
-		}
-	}
-
-	if res, err := execRunner.Run(ctx, runner.Command{
-		Name: "ip",
-		Args: []string{"-n", nsName, "link", "set", "lo", "up"},
-	}); err != nil {
-		delNetns()
-		msg := strings.TrimSpace(string(res.Stderr) + " " + string(res.Stdout))
-		return nil, driver.NewError(driver.ReasonTunnelDown, fmt.Sprintf("bring up lo in netns %q: %v (%s)", nsName, err, msg), "")
-	}
-
-	selfExe, err := os.Executable()
-	if err != nil {
-		delNetns()
-		return nil, driver.NewError(driver.ReasonTunnelDown, fmt.Sprintf("resolve sw-netd executable: %v", err), "")
-	}
-
-	_ = os.Remove(bridgeSock)
-	bridgeCtx, bridgeCancel := context.WithCancel(context.Background())
-	waitDone := make(chan error, 1)
-	go func() {
-		_, runErr := execRunner.Run(bridgeCtx, runner.Command{
-			Name:          "ip",
-			Args:          []string{"netns", "exec", nsName, selfExe, "netns-bridge", "--socket", bridgeSock, "--client-uid", "0"},
-			DiscardOutput: true,
-		})
-		waitDone <- runErr
-	}()
-
-	cleanup := func() {
-		bridgeCancel()
-		select {
-		case <-waitDone:
-		case <-time.After(3 * time.Second):
-		}
-		_ = os.Remove(bridgeSock)
-		delNetns()
-	}
-
-	deadline := time.NewTimer(3 * time.Second)
-	defer deadline.Stop()
-	ticker := time.NewTicker(25 * time.Millisecond)
-	defer ticker.Stop()
-
-	for {
-		if fi, statErr := os.Lstat(bridgeSock); statErr == nil && fi.Mode()&os.ModeSocket != 0 {
-			return cleanup, nil
-		}
-		select {
-		case exitErr := <-waitDone:
-			cleanup()
-			return nil, driver.NewError(driver.ReasonTunnelDown, fmt.Sprintf("netns-bridge for %q exited early: %v", nsName, exitErr), "")
-		case <-ctx.Done():
-			cleanup()
-			return nil, ctx.Err()
-		case <-deadline.C:
-			cleanup()
-			return nil, driver.NewError(driver.ReasonTunnelDown, fmt.Sprintf("timed out waiting for netns-bridge socket %q", bridgeSock), "")
-		case <-ticker.C:
-		}
-	}
+	return d.base.Open(ctx, spec, secrets, sink)
 }

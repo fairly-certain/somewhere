@@ -51,11 +51,15 @@ type netdRevokeUplinkResponse struct {
 	UplinkID string `json:"uplink_id" yaml:"uplink_id"`
 }
 
-func defaultNetdSocketPath() string {
-	rootSock := "/run/somewhere/netd/control.sock"
+func rootNetdSocketForOS() string {
 	if runtime.GOOS == "darwin" {
-		rootSock = "/var/run/somewhere/netd/control.sock"
+		return "/var/run/somewhere/netd/control.sock"
 	}
+	return "/run/somewhere/netd/control.sock"
+}
+
+func defaultNetdSocketPath() string {
+	rootSock := rootNetdSocketForOS()
 	if _, err := os.Stat(rootSock); err == nil {
 		return rootSock
 	}

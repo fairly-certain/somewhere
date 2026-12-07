@@ -123,8 +123,8 @@ func stripWireGuardConfig(
 				for _, part := range splitCSV(val) {
 					if addr, err := netip.ParseAddr(part); err == nil {
 						*dnsAddrs = appendUniqueAddr(*dnsAddrs, addr.Unmap())
-					} else if part != "" {
-						*domains = appendUniqueStr(*domains, part)
+					} else if dom := normalizeDNSSearchDomain(part); dom != "" {
+						*domains = appendUniqueStr(*domains, dom)
 					}
 				}
 			case "mtu":
@@ -146,8 +146,8 @@ func stripWireGuardConfig(
 				}
 			case "allowedips":
 				for _, part := range splitCSV(val) {
-					if pfx, err := netip.ParsePrefix(part); err == nil {
-						allowedIPs = append(allowedIPs, pfx.Masked())
+					if pfx, err := parsePrefixOrAddr(part); err == nil {
+						allowedIPs = append(allowedIPs, pfx)
 					}
 				}
 			case "endpoint":
@@ -238,11 +238,12 @@ func stripOpenVPNSecrets(raw, baseDir string, secretVals map[string][]byte) (str
 			continue
 		}
 
-		if trimmed == "" || strings.HasPrefix(trimmed, "#") || strings.HasPrefix(trimmed, ";") {
+		cleaned := stripOVPNInlineComment(trimmed)
+		if cleaned == "" {
 			continue
 		}
 
-		if openTag, isOpen := parseOVPNOpenTag(trimmed); isOpen {
+		if openTag, isOpen := parseOVPNOpenTag(cleaned); isOpen {
 			if sk, isSecret := ovpnSecretBlockKeys[openTag]; isSecret {
 				inSecretTag = openTag
 				secretKey = sk
@@ -254,7 +255,7 @@ func stripOpenVPNSecrets(raw, baseDir string, secretVals map[string][]byte) (str
 			continue
 		}
 
-		fields := strings.Fields(trimmed)
+		fields := strings.Fields(cleaned)
 		if len(fields) == 0 {
 			continue
 		}
@@ -265,14 +266,15 @@ func stripOpenVPNSecrets(raw, baseDir string, secretVals map[string][]byte) (str
 
 		switch dir {
 		case "auth-user-pass":
-			if len(fields) == 1 {
-				out = append(out, "auth-user-pass")
+			if len(fields) >= 2 && !isOVPNInlineSentinel(fields[1]) {
+				extractSafeOVPNAuthFile(fields[1], baseDir, secretVals)
 			}
+			out = append(out, "auth-user-pass")
 			continue
 		case "http-proxy-user-pass":
 			continue
 		case "ca", "cert":
-			if len(fields) >= 2 {
+			if len(fields) >= 2 && !isOVPNInlineSentinel(fields[1]) {
 				inlined, err := inlinePublicOVPNFile(dir, fields[1], baseDir)
 				if err != nil {
 					return "", err
@@ -284,7 +286,7 @@ func stripOpenVPNSecrets(raw, baseDir string, secretVals map[string][]byte) (str
 			if dir == "tls-auth" && len(fields) >= 3 {
 				out = append(out, "key-direction "+fields[2])
 			}
-			if len(fields) >= 2 {
+			if len(fields) >= 2 && !isOVPNInlineSentinel(fields[1]) {
 				if err := extractSecretOVPNFile(dir, fields[1], baseDir, secretVals); err != nil {
 					return "", err
 				}
@@ -292,7 +294,7 @@ func stripOpenVPNSecrets(raw, baseDir string, secretVals map[string][]byte) (str
 			continue
 		}
 
-		out = append(out, line)
+		out = append(out, cleaned)
 	}
 
 	if inSecretTag != "" {
@@ -362,6 +364,60 @@ func parseOVPNCloseTag(trimmed string) (string, bool) {
 	return tag, true
 }
 
+func isOVPNInlineSentinel(rawArg string) bool {
+	return strings.EqualFold(strings.Trim(strings.TrimSpace(rawArg), `"'`), "[[INLINE]]")
+}
+
+func stripOVPNInlineComment(line string) string {
+	var inSingle, inDouble, escaped bool
+	for i := 0; i < len(line); i++ {
+		ch := line[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if ch == '\\' && !inSingle {
+			escaped = true
+			continue
+		}
+		if ch == '\'' && !inDouble {
+			inSingle = !inSingle
+			continue
+		}
+		if ch == '"' && !inSingle {
+			inDouble = !inDouble
+			continue
+		}
+		if !inSingle && !inDouble && (ch == '#' || ch == ';') {
+			return strings.TrimSpace(line[:i])
+		}
+	}
+	return strings.TrimSpace(line)
+}
+
+func extractSafeOVPNAuthFile(rawArg, baseDir string, secretVals map[string][]byte) {
+	if strings.TrimSpace(baseDir) == "" {
+		return
+	}
+	refPath := resolveOVPNRefPath(rawArg, baseDir)
+	if refPath == "" {
+		return
+	}
+	absBase, err := filepath.EvalSymlinks(filepath.Clean(baseDir))
+	if err != nil {
+		return
+	}
+	absRef, err := filepath.EvalSymlinks(filepath.Clean(refPath))
+	if err != nil {
+		return
+	}
+	rel, err := filepath.Rel(absBase, absRef)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+		return
+	}
+	_ = loadLegacyAuthFile(absRef, secretVals)
+}
+
 func resolveOVPNRefPath(rawArg, baseDir string) string {
 	p := strings.Trim(strings.TrimSpace(rawArg), `"'`)
 	if p == "" {
@@ -404,42 +460,4 @@ func extractSecretOVPNFile(dir, rawArg, baseDir string, secretVals map[string][]
 		secretVals[sk] = []byte(body)
 	}
 	return nil
-}
-
-func splitCSV(raw string) []string {
-	parts := strings.Split(raw, ",")
-	out := make([]string, 0, len(parts))
-	for _, p := range parts {
-		if t := strings.TrimSpace(p); t != "" {
-			out = append(out, t)
-		}
-	}
-	return out
-}
-
-func appendUniquePrefix(dst []netip.Prefix, pfx netip.Prefix) []netip.Prefix {
-	for _, cur := range dst {
-		if cur == pfx {
-			return dst
-		}
-	}
-	return append(dst, pfx)
-}
-
-func appendUniqueAddr(dst []netip.Addr, addr netip.Addr) []netip.Addr {
-	for _, cur := range dst {
-		if cur == addr {
-			return dst
-		}
-	}
-	return append(dst, addr)
-}
-
-func appendUniqueStr(dst []string, s string) []string {
-	for _, cur := range dst {
-		if strings.EqualFold(cur, s) {
-			return dst
-		}
-	}
-	return append(dst, s)
 }

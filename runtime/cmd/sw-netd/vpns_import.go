@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/fairly-certain/somewhere-net/pkg/driver"
 	"github.com/fairly-certain/somewhere-net/pkg/driver/openvpn"
@@ -21,11 +22,16 @@ import (
 	"github.com/fairly-certain/somewhere/runtime/internal/multivpn"
 )
 
-const compatEphemeralVaultSession = "compat-wg-ephemeral"
+const (
+	compatEphemeralVaultSession = "compat-wg-ephemeral"
+	legacyAutostartTimeout      = 30 * time.Second
+)
 
 type legacyHydrationResult struct {
-	HTTPProxy  string
-	SocksProxy string
+	HTTPProxy    string
+	SocksProxy   string
+	ControlSock  string
+	AutostartIDs []string
 }
 
 func defaultLegacyVPNsConfigPath() string {
@@ -36,7 +42,7 @@ func defaultLegacyVPNsConfigPath() string {
 	return filepath.Join(home, ".config", "somewhere", "vpns.yaml")
 }
 
-func hydrateLegacyVPNsConfig(ctx context.Context, r *router.Router, cfg serveConfig, stderr io.Writer) (legacyHydrationResult, error) {
+func hydrateLegacyVPNsConfig(r *router.Router, cfg serveConfig, stderr io.Writer) (legacyHydrationResult, error) {
 	configPath := strings.TrimSpace(cfg.vpnsConfig)
 	if configPath == "" {
 		configPath = defaultLegacyVPNsConfigPath()
@@ -81,8 +87,11 @@ func hydrateLegacyVPNsConfig(ctx context.Context, r *router.Router, cfg serveCon
 		existing[p.ID] = p
 	}
 
+	hasPersistedDefault := explicitDefaultProfileID(r.ListProfiles()) != ""
+	var autostartIDs []string
+
 	for _, prof := range multiCfg.Profiles {
-		isDefault := multiCfg.Default != "" && multiCfg.Default == prof.ID
+		isDefault := !hasPersistedDefault && multiCfg.Default != "" && multiCfg.Default == prof.ID
 		meta, secrets, err := convertLegacyProfile(prof, isDefault)
 		if err != nil {
 			if stderr != nil {
@@ -102,9 +111,15 @@ func hydrateLegacyVPNsConfig(ctx context.Context, r *router.Router, cfg serveCon
 			}
 			existing[prof.ID] = meta
 		} else if configBool(existingMeta.Config, metaKeyCompatFromVPNsYAML, false) {
-			if _, err := r.UpsertProfile(meta, nil); err != nil && stderr != nil {
-				_, _ = fmt.Fprintf(stderr, "sw-netd: warning updating legacy profile %q: %v\n", prof.ID, err)
+			preserveNativeProfileFields(&meta, existingMeta, hasPersistedDefault)
+			if _, err := r.UpsertProfile(meta, nil); err != nil {
+				secrets.Zero()
+				if stderr != nil {
+					_, _ = fmt.Fprintf(stderr, "sw-netd: warning updating legacy profile %q: %v\n", prof.ID, err)
+				}
+				continue
 			}
+			existing[prof.ID] = meta
 		}
 
 		if len(secrets.Values) > 0 {
@@ -116,21 +131,66 @@ func hydrateLegacyVPNsConfig(ctx context.Context, r *router.Router, cfg serveCon
 				continue
 			}
 		}
+		secrets.Zero()
 
 		if prof.Enabled && !cfg.noAutostart {
-			if st, ok := r.ProfileState(prof.ID); !ok || st != driver.StateConnected {
-				if _, connErr := r.Connect(ctx, prof.ID, cfg.ownerUID, secrets); connErr != nil && stderr != nil {
-					_, _ = fmt.Fprintf(stderr, "sw-netd: auto-connect profile %q failed: %v\n", prof.ID, connErr)
-				}
-			}
+			autostartIDs = append(autostartIDs, prof.ID)
 		}
-		secrets.Zero()
 	}
 
 	return legacyHydrationResult{
-		HTTPProxy:  strings.TrimSpace(multiCfg.HTTPProxy),
-		SocksProxy: strings.TrimSpace(multiCfg.SocksProxy),
+		HTTPProxy:    strings.TrimSpace(multiCfg.HTTPProxy),
+		SocksProxy:   strings.TrimSpace(multiCfg.SocksProxy),
+		ControlSock:  strings.TrimSpace(multiCfg.ControlSock),
+		AutostartIDs: autostartIDs,
 	}, nil
+}
+
+func autostartLegacyProfiles(ctx context.Context, r *router.Router, ownerUID int, ids []string, stderr io.Writer) {
+	for _, id := range ids {
+		if ctx.Err() != nil {
+			return
+		}
+		if st, ok := r.ProfileState(id); ok && st == driver.StateConnected {
+			continue
+		}
+		sec, _ := r.Vault().Load(id, compatEphemeralVaultSession)
+		connCtx, cancel := context.WithTimeout(ctx, legacyAutostartTimeout)
+		_, connErr := r.Connect(connCtx, id, ownerUID, sec)
+		cancel()
+		sec.Zero()
+		if connErr != nil && !errors.Is(connErr, context.Canceled) && stderr != nil {
+			_, _ = fmt.Fprintf(stderr, "sw-netd: auto-connect profile %q failed: %v\n", id, connErr)
+		}
+	}
+}
+
+func preserveNativeProfileFields(dst *driver.ProfileMeta, existing driver.ProfileMeta, preserveDefault bool) {
+	if len(existing.AllowHosts) > 0 {
+		dst.AllowHosts = append([]string(nil), existing.AllowHosts...)
+	}
+	if existing.KillSwitch {
+		dst.KillSwitch = true
+	}
+	if existing.AutoReconnect {
+		dst.AutoReconnect = true
+	}
+	if existing.DNSMode != "" {
+		dst.DNSMode = existing.DNSMode
+	}
+	if len(existing.SecretRefs) > 0 {
+		refs := make(map[string]string, len(existing.SecretRefs))
+		for k, v := range existing.SecretRefs {
+			refs[k] = v
+		}
+		dst.SecretRefs = refs
+	}
+	if preserveDefault && configBool(existing.Config, metaKeyCompatDefault, false) {
+		if dst.Config == nil {
+			dst.Config = map[string]any{}
+		}
+		dst.Config[metaKeyCompatDefault] = true
+	}
 }
 
 func convertLegacyProfile(prof multivpn.ProfileConfig, isDefault bool) (driver.ProfileMeta, driver.SecretMaterial, error) {
@@ -141,23 +201,27 @@ func convertLegacyProfile(prof multivpn.ProfileConfig, isDefault bool) (driver.P
 
 	routes := make([]netip.Prefix, 0, len(prof.Routes))
 	for _, raw := range prof.Routes {
-		pfx, err := netip.ParsePrefix(strings.TrimSpace(raw))
+		pfx, err := parsePrefixOrAddr(raw)
 		if err != nil {
 			return driver.ProfileMeta{}, driver.SecretMaterial{}, fmt.Errorf("invalid route %q: %w", raw, err)
 		}
-		routes = append(routes, pfx.Masked())
-	}
-
-	dnsAddrs := make([]netip.Addr, 0, len(prof.DNS))
-	for _, raw := range prof.DNS {
-		addr, err := netip.ParseAddr(strings.TrimSpace(raw))
-		if err != nil {
-			return driver.ProfileMeta{}, driver.SecretMaterial{}, fmt.Errorf("invalid dns server %q: %w", raw, err)
-		}
-		dnsAddrs = append(dnsAddrs, addr.Unmap())
+		routes = appendUniquePrefix(routes, pfx)
 	}
 
 	domains := append([]string(nil), prof.Domains...)
+	dnsAddrs := make([]netip.Addr, 0, len(prof.DNS))
+	for _, raw := range prof.DNS {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+		if addr, err := netip.ParseAddr(trimmed); err == nil {
+			dnsAddrs = appendUniqueAddr(dnsAddrs, addr.Unmap())
+		} else if dom := normalizeDNSSearchDomain(trimmed); dom != "" {
+			domains = appendUniqueStr(domains, dom)
+		}
+	}
+
 	endpoint := strings.TrimSpace(prof.Target)
 	if endpoint == "" {
 		endpoint = strings.TrimSpace(prof.Remote)
@@ -253,6 +317,8 @@ func convertLegacyProfile(prof multivpn.ProfileConfig, isDefault bool) (driver.P
 			} else if !strings.Contains(endpoint, "://") {
 				endpoint = "https://" + endpoint
 			}
+		} else if socks := strings.TrimSpace(prof.SocksListen); socks != "" {
+			configMap["socks_addr"] = socks
 		}
 	}
 
@@ -268,6 +334,25 @@ func convertLegacyProfile(prof multivpn.ProfileConfig, isDefault bool) (driver.P
 		Config:     configMap,
 	}
 	return meta, secrets, nil
+}
+
+func parsePrefixOrAddr(raw string) (netip.Prefix, error) {
+	s := strings.TrimSpace(raw)
+	if pfx, err := netip.ParsePrefix(s); err == nil {
+		return pfx.Masked(), nil
+	}
+	if addr, err := netip.ParseAddr(s); err == nil {
+		u := addr.Unmap()
+		return netip.PrefixFrom(u, u.BitLen()), nil
+	}
+	return netip.Prefix{}, fmt.Errorf("invalid IP or CIDR %q", raw)
+}
+
+func normalizeDNSSearchDomain(raw string) string {
+	d := strings.TrimSpace(raw)
+	d = strings.TrimPrefix(d, "~")
+	d = strings.Trim(d, ".")
+	return strings.ToLower(d)
 }
 
 func isLoopbackHostPort(raw string) bool {

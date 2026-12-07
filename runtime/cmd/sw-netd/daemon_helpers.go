@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
+	"net/netip"
 	"os"
 	"os/user"
 	"path/filepath"
@@ -128,4 +129,42 @@ func (s *daemonEventSink) Emit(ev driver.SessionEvent) {
 	} else {
 		_ = s.assertion.Release()
 	}
+}
+
+func splitCSV(raw string) []string {
+	parts := strings.Split(raw, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if t := strings.TrimSpace(p); t != "" {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+func appendUniquePrefix(dst []netip.Prefix, pfx netip.Prefix) []netip.Prefix {
+	for _, cur := range dst {
+		if cur == pfx {
+			return dst
+		}
+	}
+	return append(dst, pfx)
+}
+
+func appendUniqueAddr(dst []netip.Addr, addr netip.Addr) []netip.Addr {
+	for _, cur := range dst {
+		if cur == addr {
+			return dst
+		}
+	}
+	return append(dst, addr)
+}
+
+func appendUniqueStr(dst []string, s string) []string {
+	for _, cur := range dst {
+		if strings.EqualFold(cur, s) {
+			return dst
+		}
+	}
+	return append(dst, s)
 }

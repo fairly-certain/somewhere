@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -278,7 +279,18 @@ func TestDefaultNetdSocketPathPrefersExistingHomeFallback(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if got := defaultNetdSocketPath(); got != homeSock && got != "/run/somewhere/netd/control.sock" && got != "/var/run/somewhere/netd/control.sock" {
+	if got := defaultNetdSocketPath(); got != homeSock && got != rootNetdSocketForOS() {
 		t.Fatalf("defaultNetdSocketPath() = %q, want %q", got, homeSock)
+	}
+}
+
+func TestRootNetdSocketForOS(t *testing.T) {
+	t.Parallel()
+	want := "/run/somewhere/netd/control.sock"
+	if runtime.GOOS == "darwin" {
+		want = "/var/run/somewhere/netd/control.sock"
+	}
+	if got := rootNetdSocketForOS(); got != want {
+		t.Fatalf("rootNetdSocketForOS() = %q, want %q", got, want)
 	}
 }

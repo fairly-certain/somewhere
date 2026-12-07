@@ -30,24 +30,25 @@ import (
 )
 
 type serveConfig struct {
-	rootMode          bool
-	ownerUID          int
-	ownerGroup        string
-	socketPath        string
-	stateDir          string
-	runDir            string
-	compatVPND        bool
-	compatSocket      string
-	vpnsConfig        string
-	httpProxy         string
-	socksProxy        string
-	noAutostart       bool
-	tsGateway         bool
-	tsHostname        string
-	tsStateDir        string
-	tsProfile         string
-	tsSyntheticPrefix string
-	tsDNSUpstream     string
+	rootMode             bool
+	ownerUID             int
+	ownerGroup           string
+	socketPath           string
+	stateDir             string
+	runDir               string
+	compatVPND           bool
+	compatSocket         string
+	compatSocketExplicit bool
+	vpnsConfig           string
+	httpProxy            string
+	socksProxy           string
+	noAutostart          bool
+	tsGateway            bool
+	tsHostname           string
+	tsStateDir           string
+	tsProfile            string
+	tsSyntheticPrefix    string
+	tsDNSUpstream        string
 }
 
 func main() {
@@ -132,6 +133,7 @@ func parseServeFlags(args []string, stderr io.Writer) (serveConfig, error) {
 	if err := fs.Parse(args); err != nil {
 		return serveConfig{}, err
 	}
+	cfg.compatSocketExplicit = strings.TrimSpace(cfg.compatSocket) != ""
 	return resolveServeConfig(cfg)
 }
 
@@ -230,7 +232,7 @@ func startDaemon(ctx context.Context, cfg serveConfig, stdout, stderr io.Writer)
 	defer func() { _ = r.Close() }()
 
 	reg := builtin.NewRegistry(
-		newProductionTailscaleDriver(),
+		newProductionTailscaleDriver(cfg.rootMode),
 		newProductionOpenVPNDriver(cfg),
 	)
 	for _, kind := range reg.Kinds() {
@@ -243,9 +245,12 @@ func startDaemon(ctx context.Context, cfg serveConfig, stdout, stderr io.Writer)
 
 	var legacyProxies legacyHydrationResult
 	if !cfg.rootMode {
-		legacyProxies, err = hydrateLegacyVPNsConfig(runCtx, r, cfg, stderr)
+		legacyProxies, err = hydrateLegacyVPNsConfig(r, cfg, stderr)
 		if err != nil {
 			return err
+		}
+		if cfg.compatVPND && !cfg.compatSocketExplicit && legacyProxies.ControlSock != "" {
+			cfg.compatSocket = legacyProxies.ControlSock
 		}
 	}
 
@@ -285,6 +290,7 @@ func startDaemon(ctx context.Context, cfg serveConfig, stdout, stderr io.Writer)
 	defer func() { _ = adapter.Close() }()
 
 	tunnelAdapter := newRouterTunnelAdapter(r)
+	tunnelAdapter.SetExplicitDNSUpstream(cfg.tsDNSUpstream)
 	tsAuthKey := ""
 	if !cfg.rootMode {
 		tsAuthKey = os.Getenv("TS_AUTHKEY")
@@ -309,7 +315,7 @@ func startDaemon(ctx context.Context, cfg serveConfig, stdout, stderr io.Writer)
 		gwMgr.RestoreIfDesired(runCtx)
 	}
 
-	gwHandler := newTSGatewayBridgeHandler(gwMgr, r)
+	gwHandler := newTSGatewayBridgeHandler(gwMgr, r, tunnelAdapter)
 
 	srv := netapi.NewServer(netapi.ServerOptions{
 		Router:         r,
@@ -330,7 +336,7 @@ func startDaemon(ctx context.Context, cfg serveConfig, stdout, stderr io.Writer)
 		StateDir:      cfg.stateDir,
 		BinarySHA256:  selfBinarySHA256(),
 		RootMode:      cfg.rootMode,
-	}))
+	}), stderr)
 
 	errCh := make(chan error, 4)
 	var wg sync.WaitGroup
@@ -381,6 +387,14 @@ func startDaemon(ctx context.Context, cfg serveConfig, stdout, stderr io.Writer)
 				cancel()
 			}
 		}()
+	}
+
+	if len(legacyProxies.AutostartIDs) > 0 {
+		wg.Add(1)
+		go func(ids []string) {
+			defer wg.Done()
+			autostartLegacyProfiles(runCtx, r, cfg.ownerUID, ids, stderr)
+		}(legacyProxies.AutostartIDs)
 	}
 
 	_, _ = fmt.Fprintf(stdout, "sw-netd listening on %s (instance=%s)\n", cfg.socketPath, r.DaemonInstanceID())

@@ -41,12 +41,14 @@ func wrapNativeHandler(native, compat http.Handler) http.Handler {
 type syncedCompatHandler struct {
 	router *router.Router
 	inner  http.Handler
+	stderr io.Writer
 }
 
-func newSyncedCompatHandler(r *router.Router, inner http.Handler) *syncedCompatHandler {
+func newSyncedCompatHandler(r *router.Router, inner http.Handler, stderr io.Writer) *syncedCompatHandler {
 	h := &syncedCompatHandler{
 		router: r,
 		inner:  inner,
+		stderr: stderr,
 	}
 	if defID := explicitDefaultProfileID(r.ListProfiles()); defID != "" {
 		syncCompatDefaultToHandler(inner, defID)
@@ -65,6 +67,7 @@ func (h *syncedCompatHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 		h.inner.ServeHTTP(w, r)
 		return
 	}
+	defer clear(rawBody)
 	r.Body = io.NopCloser(bytes.NewReader(rawBody))
 
 	var ctrl struct {
@@ -72,7 +75,6 @@ func (h *syncedCompatHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 		VPN    string `json:"vpn"`
 	}
 	_ = json.Unmarshal(rawBody, &ctrl)
-	clear(rawBody)
 
 	if ctrl.Action != "switch-default" {
 		h.inner.ServeHTTP(w, r)
@@ -82,7 +84,7 @@ func (h *syncedCompatHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 	rec := &statusCaptureWriter{ResponseWriter: w, status: http.StatusOK}
 	h.inner.ServeHTTP(rec, r)
 	if rec.status == http.StatusOK && strings.TrimSpace(ctrl.VPN) != "" {
-		persistDefaultProfileMeta(h.router, strings.TrimSpace(ctrl.VPN))
+		_ = persistDefaultProfileMeta(h.router, strings.TrimSpace(ctrl.VPN), h.stderr)
 	}
 }
 
@@ -112,7 +114,8 @@ func syncCompatDefaultToHandler(compat http.Handler, profileID string) {
 	compat.ServeHTTP(&discardResponseWriter{hdr: make(http.Header)}, req)
 }
 
-func persistDefaultProfileMeta(r *router.Router, defaultID string) {
+func persistDefaultProfileMeta(r *router.Router, defaultID string, stderr io.Writer) error {
+	var firstErr error
 	for _, p := range r.ListProfiles() {
 		wantDefault := p.ID == defaultID
 		curDefault := configBool(p.Config, metaKeyCompatDefault, false)
@@ -129,8 +132,16 @@ func persistDefaultProfileMeta(r *router.Router, defaultID string) {
 			delete(cfg, metaKeyCompatDefault)
 		}
 		p.Config = cfg
-		_, _ = r.UpsertProfile(p, nil)
+		if _, err := r.UpsertProfile(p, nil); err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			if stderr != nil {
+				_, _ = fmt.Fprintf(stderr, "sw-netd: persist default profile %q failed: %v\n", p.ID, err)
+			}
+		}
 	}
+	return firstErr
 }
 
 type discardResponseWriter struct {
@@ -167,6 +178,8 @@ func startTopLevelProxies(
 	if addr := strings.TrimSpace(socksAddr); addr != "" {
 		ln, err := lc.Listen(ctx, "tcp", addr)
 		if err != nil {
+			cancel()
+			wg.Wait()
 			return fmt.Errorf("listen socks proxy %q: %w", addr, err)
 		}
 		wg.Add(1)

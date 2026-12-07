@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/fairly-certain/somewhere-net/pkg/dnsmux"
@@ -35,6 +36,9 @@ var fallbackPublicDNSAddr = netip.MustParseAddr("9.9.9.9")
 // optional Tailscale Split-Tunnel Gateway runs seamlessly inside sw-netd.
 type routerTunnelAdapter struct {
 	router *router.Router
+
+	mu          sync.RWMutex
+	explicitDNS netip.Addr
 }
 
 var (
@@ -44,6 +48,16 @@ var (
 
 func newRouterTunnelAdapter(r *router.Router) *routerTunnelAdapter {
 	return &routerTunnelAdapter{router: r}
+}
+
+func (a *routerTunnelAdapter) SetExplicitDNSUpstream(raw string) {
+	var parsed netip.Addr
+	if ip, err := netip.ParseAddr(strings.TrimSpace(raw)); err == nil {
+		parsed = ip.Unmap()
+	}
+	a.mu.Lock()
+	a.explicitDNS = parsed
+	a.mu.Unlock()
 }
 
 func (a *routerTunnelAdapter) List() []multivpn.TunnelStatus {
@@ -256,6 +270,12 @@ func (a *routerTunnelAdapter) isAllowedDNSUpstream(profileID string, ip netip.Ad
 	if ip == fallbackPublicDNSAddr {
 		return true
 	}
+	a.mu.RLock()
+	explicit := a.explicitDNS
+	a.mu.RUnlock()
+	if explicit.IsValid() && ip == explicit {
+		return true
+	}
 	if meta, ok := a.router.GetProfile(profileID); ok {
 		for _, srv := range meta.DNSServers {
 			if srv.Unmap() == ip {
@@ -301,10 +321,6 @@ func matchesAnyAllowHost(qname string, patterns []string) bool {
 			return true
 		}
 		if ok, err := dnsmux.MatchHostPattern(pat, qname); err == nil && ok {
-			return true
-		}
-		suffix := normalizeDomainSuffix(pat)
-		if suffix != "" && !strings.HasPrefix(strings.TrimSpace(pat), "*.") && domainSuffixMatch(qname, suffix) {
 			return true
 		}
 	}
