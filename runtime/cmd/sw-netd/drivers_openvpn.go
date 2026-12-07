@@ -86,15 +86,29 @@ func buildOpenVPNDriverOptions(cfg serveConfig) openvpn.DriverOptions {
 			RequireRootOwned: cfg.rootMode,
 			RequireStaticELF: false,
 		},
-		HostNamespace:    true,
-		SessionDialer:    dialOpenVPNSessionTCP,
-		SessionUDPDialer: dialOpenVPNSessionUDP,
+		HostNamespace:         true,
+		SessionBoundDialer:    dialOpenVPNSessionBoundTCP,
+		SessionBoundUDPDialer: dialOpenVPNSessionBoundUDP,
 	}
 }
 
-func dialOpenVPNSessionTCP(ctx context.Context, network string, localTunnelIP netip.Addr, addr netip.AddrPort) (net.Conn, error) {
-	ifaceName, err := resolveTunnelInterfaceByAddr(localTunnelIP)
+type openvpnIfaceInfo struct {
+	Name  string
+	Flags net.Flags
+	Addrs []netip.Addr
+}
+
+func dialOpenVPNSessionBoundTCP(
+	ctx context.Context,
+	network, openedDevice string,
+	localTunnelIP netip.Addr,
+	addr netip.AddrPort,
+) (net.Conn, error) {
+	ifaceName, err := resolveHostOpenVPNTunnelInterface(openedDevice, localTunnelIP)
 	if err != nil {
+		return nil, err
+	}
+	if err := defaultDarwinIfScopeRoutes.ensure(ctx, ifaceName, addr.Addr().Unmap().Is6()); err != nil {
 		return nil, err
 	}
 	if strings.TrimSpace(network) == "" {
@@ -103,9 +117,17 @@ func dialOpenVPNSessionTCP(ctx context.Context, network string, localTunnelIP ne
 	return netenv.BoundDialer(ifaceName)(ctx, network, addr.String())
 }
 
-func dialOpenVPNSessionUDP(ctx context.Context, localTunnelIP netip.Addr, addr netip.AddrPort) (driver.DatagramConn, error) {
-	ifaceName, err := resolveTunnelInterfaceByAddr(localTunnelIP)
+func dialOpenVPNSessionBoundUDP(
+	ctx context.Context,
+	openedDevice string,
+	localTunnelIP netip.Addr,
+	addr netip.AddrPort,
+) (driver.DatagramConn, error) {
+	ifaceName, err := resolveHostOpenVPNTunnelInterface(openedDevice, localTunnelIP)
 	if err != nil {
+		return nil, err
+	}
+	if err := defaultDarwinIfScopeRoutes.ensure(ctx, ifaceName, addr.Addr().Unmap().Is6()); err != nil {
 		return nil, err
 	}
 	conn, err := netenv.BoundDialer(ifaceName)(ctx, "udp", addr.String())
@@ -115,17 +137,52 @@ func dialOpenVPNSessionUDP(ctx context.Context, localTunnelIP netip.Addr, addr n
 	return &connDatagramAdapter{conn: conn}, nil
 }
 
-func resolveTunnelInterfaceByAddr(localTunnelIP netip.Addr) (string, error) {
-	return resolveTunnelInterfaceByAddrWith(localTunnelIP, net.Interfaces, func(iface net.Interface) ([]net.Addr, error) {
-		return iface.Addrs()
-	})
+func resolveHostOpenVPNTunnelInterface(openedDevice string, localTunnelIP netip.Addr) (string, error) {
+	if !localTunnelIP.IsValid() {
+		return "", driver.NewError(
+			driver.ReasonTunnelDown,
+			"openvpn session has no active tunnel IP yet",
+			"wait for tunnel handshake to finish",
+		)
+	}
+	ifaces, err := enumerateOpenVPNInterfaces()
+	if err != nil {
+		return "", err
+	}
+	return resolveOpenVPNTunnelInterface(openedDevice, localTunnelIP, ifaces)
 }
 
-func resolveTunnelInterfaceByAddrWith(
-	localTunnelIP netip.Addr,
-	listIfaces func() ([]net.Interface, error),
-	listAddrs func(net.Interface) ([]net.Addr, error),
-) (string, error) {
+func enumerateOpenVPNInterfaces() ([]openvpnIfaceInfo, error) {
+	rawIfaces, err := net.Interfaces()
+	if err != nil {
+		return nil, driver.NewError(
+			driver.ReasonLeakBlocked,
+			fmt.Sprintf("enumerate interfaces for openvpn tunnel: %v", err),
+			"reconnect the OpenVPN profile",
+		)
+	}
+	out := make([]openvpnIfaceInfo, 0, len(rawIfaces))
+	for _, iface := range rawIfaces {
+		addrs, addrErr := iface.Addrs()
+		if addrErr != nil {
+			continue
+		}
+		ips := make([]netip.Addr, 0, len(addrs))
+		for _, a := range addrs {
+			if ip, ok := extractNetipAddr(a); ok {
+				ips = append(ips, ip)
+			}
+		}
+		out = append(out, openvpnIfaceInfo{
+			Name:  iface.Name,
+			Flags: iface.Flags,
+			Addrs: ips,
+		})
+	}
+	return out, nil
+}
+
+func resolveOpenVPNTunnelInterface(openedDevice string, localTunnelIP netip.Addr, ifaces []openvpnIfaceInfo) (string, error) {
 	if !localTunnelIP.IsValid() {
 		return "", driver.NewError(
 			driver.ReasonTunnelDown,
@@ -134,47 +191,113 @@ func resolveTunnelInterfaceByAddrWith(
 		)
 	}
 	target := localTunnelIP.Unmap()
-	ifaces, err := listIfaces()
-	if err != nil {
+	dev := strings.TrimSpace(openedDevice)
+
+	if dev != "" {
+		for _, info := range ifaces {
+			if info.Name != dev {
+				continue
+			}
+			if !isEligibleTunnelInterface(info) {
+				return "", driver.NewError(
+					driver.ReasonLeakBlocked,
+					fmt.Sprintf("opened openvpn device %q is not an active tunnel interface; refusing fallback", dev),
+					"reconnect the OpenVPN profile",
+				)
+			}
+			if !ifaceOwnsAddr(info, target) {
+				return "", driver.NewError(
+					driver.ReasonLeakBlocked,
+					fmt.Sprintf("opened openvpn device %q does not own tunnel IP %s; refusing fallback", dev, target),
+					"reconnect the OpenVPN profile",
+				)
+			}
+			return info.Name, nil
+		}
 		return "", driver.NewError(
 			driver.ReasonLeakBlocked,
-			fmt.Sprintf("enumerate interfaces for tunnel IP %s: %v", target, err),
+			fmt.Sprintf("opened openvpn device %q not found; refusing fallback", dev),
 			"reconnect the OpenVPN profile",
 		)
 	}
-	for _, iface := range ifaces {
-		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
+
+	var matches []string
+	for _, info := range ifaces {
+		if !isEligibleTunnelInterface(info) {
 			continue
 		}
-		addrs, err := listAddrs(iface)
-		if err != nil {
-			continue
-		}
-		for _, a := range addrs {
-			if addrMatchesTarget(a, target) {
-				return iface.Name, nil
-			}
+		if ifaceOwnsAddr(info, target) {
+			matches = append(matches, info.Name)
 		}
 	}
-	return "", driver.NewError(
-		driver.ReasonLeakBlocked,
-		fmt.Sprintf("no active tunnel interface owns %s; refusing unbound host egress", target),
-		"reconnect the OpenVPN profile",
-	)
+	if len(matches) == 0 {
+		return "", driver.NewError(
+			driver.ReasonTunnelDown,
+			fmt.Sprintf("no active tunnel interface owns %s; refusing unbound host egress", target),
+			"reconnect the OpenVPN profile",
+		)
+	}
+	if len(matches) > 1 {
+		return "", driver.NewError(
+			driver.ReasonLeakBlocked,
+			fmt.Sprintf("ambiguous tunnel IP %s across multiple tunnel interfaces (%s); refusing unbound egress", target, strings.Join(matches, ", ")),
+			"reconnect the OpenVPN profile",
+		)
+	}
+	return matches[0], nil
 }
 
-func addrMatchesTarget(a net.Addr, target netip.Addr) bool {
-	switch v := a.(type) {
-	case *net.IPNet:
-		if ip, ok := netip.AddrFromSlice(v.IP); ok && ip.Unmap() == target {
-			return true
+func isEligibleTunnelInterface(info openvpnIfaceInfo) bool {
+	if info.Flags&net.FlagUp == 0 || info.Flags&net.FlagLoopback != 0 {
+		return false
+	}
+	return info.Flags&net.FlagPointToPoint != 0 || isTunLikeInterfaceName(info.Name)
+}
+
+func isTunLikeInterfaceName(name string) bool {
+	for _, prefix := range []string{"utun", "tun", "tap"} {
+		if !strings.HasPrefix(name, prefix) {
+			continue
 		}
-	case *net.IPAddr:
-		if ip, ok := netip.AddrFromSlice(v.IP); ok && ip.Unmap() == target {
+		rest := name[len(prefix):]
+		if rest == "" {
+			return false
+		}
+		allDigits := true
+		for i := range len(rest) {
+			if rest[i] < '0' || rest[i] > '9' {
+				allDigits = false
+				break
+			}
+		}
+		if allDigits {
 			return true
 		}
 	}
 	return false
+}
+
+func ifaceOwnsAddr(info openvpnIfaceInfo, target netip.Addr) bool {
+	for _, ip := range info.Addrs {
+		if ip.IsValid() && ip.Unmap() == target {
+			return true
+		}
+	}
+	return false
+}
+
+func extractNetipAddr(a net.Addr) (netip.Addr, bool) {
+	switch v := a.(type) {
+	case *net.IPNet:
+		if ip, ok := netip.AddrFromSlice(v.IP); ok {
+			return ip.Unmap(), true
+		}
+	case *net.IPAddr:
+		if ip, ok := netip.AddrFromSlice(v.IP); ok {
+			return ip.Unmap(), true
+		}
+	}
+	return netip.Addr{}, false
 }
 
 // netdOpenVPNDriver wraps openvpn.Driver to provide actionable non-root refusal

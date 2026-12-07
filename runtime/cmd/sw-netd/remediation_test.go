@@ -25,10 +25,12 @@ import (
 	"github.com/fairly-certain/somewhere-net/pkg/driver/wireguard"
 	"github.com/fairly-certain/somewhere-net/pkg/netapi"
 	"github.com/fairly-certain/somewhere-net/pkg/router"
+	"tailscale.com/ipn"
 	"tailscale.com/ipn/ipnstate"
 	"tailscale.com/types/key"
 	"tailscale.com/types/views"
 
+	"github.com/fairly-certain/somewhere/runtime/internal/multivpn"
 	"github.com/fairly-certain/somewhere/runtime/internal/workvpn"
 	"github.com/fairly-certain/somewhere/runtime/internal/workvpn/tsgateway"
 )
@@ -702,81 +704,156 @@ func TestSyncedCompatHandlerPostControlRoundTrip(t *testing.T) {
 	}
 }
 
-func TestResolveTunnelInterfaceByAddrAndSessionDialers(t *testing.T) {
+func TestResolveOpenVPNTunnelInterfaceAndSessionBoundDialers(t *testing.T) {
 	t.Parallel()
 
 	// Invalid tunnel IP fails closed with SW_NET_TUNNEL_DOWN.
-	if _, err := resolveTunnelInterfaceByAddr(netip.Addr{}); err == nil || !strings.Contains(err.Error(), string(driver.ReasonTunnelDown)) {
+	if _, err := resolveOpenVPNTunnelInterface("", netip.Addr{}, nil); err == nil || !strings.Contains(err.Error(), string(driver.ReasonTunnelDown)) {
 		t.Fatalf("expected %s for invalid addr, got %v", driver.ReasonTunnelDown, err)
 	}
 
-	// Synthetic interface table: loopback, down tun, active tun0.
-	fakeIfaces := func() ([]net.Interface, error) {
-		return []net.Interface{
-			{Name: "lo", Flags: net.FlagUp | net.FlagLoopback},
-			{Name: "tun-down", Flags: 0},
-			{Name: "tun0", Flags: net.FlagUp | net.FlagPointToPoint},
-		}, nil
-	}
-	fakeAddrs := func(iface net.Interface) ([]net.Addr, error) {
-		switch iface.Name {
-		case "lo":
-			return []net.Addr{&net.IPNet{IP: net.ParseIP("127.0.0.1"), Mask: net.CIDRMask(8, 32)}}, nil
-		case "tun-down":
-			return []net.Addr{&net.IPNet{IP: net.ParseIP("10.8.0.99"), Mask: net.CIDRMask(24, 32)}}, nil
-		case "tun0":
-			return []net.Addr{&net.IPNet{IP: net.ParseIP("10.8.0.2"), Mask: net.CIDRMask(24, 32)}}, nil
-		default:
-			return nil, nil
-		}
+	// Synthetic interface table: loopback, down tun, physical LAN eth0/en0, active tun0.
+	baseIfaces := []openvpnIfaceInfo{
+		{Name: "lo", Flags: net.FlagUp | net.FlagLoopback, Addrs: []netip.Addr{netip.MustParseAddr("127.0.0.1")}},
+		{Name: "tun-down", Flags: 0, Addrs: []netip.Addr{netip.MustParseAddr("10.8.0.99")}},
+		{Name: "eth0", Flags: net.FlagUp | net.FlagBroadcast | net.FlagMulticast, Addrs: []netip.Addr{netip.MustParseAddr("10.8.0.2")}},
+		{Name: "en0", Flags: net.FlagUp | net.FlagBroadcast | net.FlagMulticast, Addrs: []netip.Addr{netip.MustParseAddr("10.8.0.3")}},
+		{Name: "tun0", Flags: net.FlagUp | net.FlagPointToPoint, Addrs: []netip.Addr{netip.MustParseAddr("10.8.0.4")}},
 	}
 
-	// Loopback and down interfaces are skipped and fail closed with SW_NET_LEAK_BLOCKED.
-	for _, blocked := range []string{"127.0.0.1", "10.8.0.99", "192.0.2.55"} {
-		_, err := resolveTunnelInterfaceByAddrWith(netip.MustParseAddr(blocked), fakeIfaces, fakeAddrs)
-		if err == nil || !strings.Contains(err.Error(), string(driver.ReasonLeakBlocked)) {
-			t.Fatalf("ip %s: expected %s, got %v", blocked, driver.ReasonLeakBlocked, err)
+	// Physical non-point-to-point eth0/en0, loopback, down tun, and unknown IP are rejected.
+	for _, blocked := range []string{"127.0.0.1", "10.8.0.99", "10.8.0.2", "10.8.0.3", "192.0.2.55"} {
+		_, err := resolveOpenVPNTunnelInterface("", netip.MustParseAddr(blocked), baseIfaces)
+		if err == nil || !strings.Contains(err.Error(), string(driver.ReasonTunnelDown)) {
+			t.Fatalf("ip %s without openedDevice: expected %s, got %v", blocked, driver.ReasonTunnelDown, err)
 		}
 	}
+	if _, err := resolveOpenVPNTunnelInterface("eth0", netip.MustParseAddr("10.8.0.2"), baseIfaces); err == nil || !strings.Contains(err.Error(), string(driver.ReasonLeakBlocked)) {
+		t.Fatalf("physical eth0 with openedDevice=eth0: expected %s, got %v", driver.ReasonLeakBlocked, err)
+	}
 
-	// Matched active non-loopback interface resolves cleanly (including IPv4-mapped IPv6).
-	for _, raw := range []string{"10.8.0.2", "::ffff:10.8.0.2"} {
-		got, err := resolveTunnelInterfaceByAddrWith(netip.MustParseAddr(raw), fakeIfaces, fakeAddrs)
+	// Single active tunnel interface resolves cleanly (including IPv4-mapped IPv6).
+	for _, raw := range []string{"10.8.0.4", "::ffff:10.8.0.4"} {
+		got, err := resolveOpenVPNTunnelInterface("", netip.MustParseAddr(raw), baseIfaces)
 		if err != nil || got != "tun0" {
 			t.Fatalf("ip %s: got (%q, %v), want (tun0, nil)", raw, got, err)
 		}
 	}
 
-	// Real host lookup: unmatched RFC 5737 test IP fails closed with SW_NET_LEAK_BLOCKED.
-	if _, err := dialOpenVPNSessionTCP(context.Background(), "tcp", netip.MustParseAddr("198.51.100.254"), netip.MustParseAddrPort("198.51.100.1:443")); err == nil || !strings.Contains(err.Error(), string(driver.ReasonLeakBlocked)) {
-		t.Fatalf("expected %s from dialOpenVPNSessionTCP on unmatched IP, got %v", driver.ReasonLeakBlocked, err)
+	// Overlapping tunnel IP (10.8.0.2 on both utun4 and utun5):
+	// - with openedDevice="utun5" -> selects "utun5"
+	// - with openedDevice="" -> fails closed with SW_NET_LEAK_BLOCKED (ambiguous)
+	overlapIfaces := []openvpnIfaceInfo{
+		{Name: "utun4", Flags: net.FlagUp | net.FlagPointToPoint, Addrs: []netip.Addr{netip.MustParseAddr("10.8.0.2")}},
+		{Name: "utun5", Flags: net.FlagUp | net.FlagPointToPoint, Addrs: []netip.Addr{netip.MustParseAddr("10.8.0.2")}},
 	}
-	if _, err := dialOpenVPNSessionUDP(context.Background(), netip.Addr{}, netip.MustParseAddrPort("198.51.100.1:53")); err == nil || !strings.Contains(err.Error(), string(driver.ReasonTunnelDown)) {
-		t.Fatalf("expected %s from dialOpenVPNSessionUDP on empty IP, got %v", driver.ReasonTunnelDown, err)
+	got, err := resolveOpenVPNTunnelInterface("utun5", netip.MustParseAddr("10.8.0.2"), overlapIfaces)
+	if err != nil || got != "utun5" {
+		t.Fatalf("overlap with openedDevice=utun5: got (%q, %v), want (utun5, nil)", got, err)
+	}
+	if _, err := resolveOpenVPNTunnelInterface("", netip.MustParseAddr("10.8.0.2"), overlapIfaces); err == nil || !strings.Contains(err.Error(), string(driver.ReasonLeakBlocked)) {
+		t.Fatalf("overlap without openedDevice: expected %s, got %v", driver.ReasonLeakBlocked, err)
 	}
 
-	// Verify buildOpenVPNDriverOptions wires HostNamespace + SessionDialer + SessionUDPDialer.
+	// Mismatched IP on openedDevice="utun5" (10.8.0.99 while utun4 has 10.8.0.2) -> fail closed (NEVER fallback to utun4).
+	mismatchIfaces := []openvpnIfaceInfo{
+		{Name: "utun4", Flags: net.FlagUp | net.FlagPointToPoint, Addrs: []netip.Addr{netip.MustParseAddr("10.8.0.2")}},
+		{Name: "utun5", Flags: net.FlagUp | net.FlagPointToPoint, Addrs: []netip.Addr{netip.MustParseAddr("10.8.0.99")}},
+	}
+	if _, err := resolveOpenVPNTunnelInterface("utun5", netip.MustParseAddr("10.8.0.2"), mismatchIfaces); err == nil || !strings.Contains(err.Error(), string(driver.ReasonLeakBlocked)) {
+		t.Fatalf("mismatched openedDevice IP: expected %s, got %v", driver.ReasonLeakBlocked, err)
+	}
+
+	// Real host lookup: unmatched RFC 5737 test IP fails closed.
+	if _, err := dialOpenVPNSessionBoundTCP(context.Background(), "tcp", "utun99", netip.MustParseAddr("198.51.100.254"), netip.MustParseAddrPort("198.51.100.1:443")); err == nil || !strings.Contains(err.Error(), string(driver.ReasonLeakBlocked)) {
+		t.Fatalf("expected %s from dialOpenVPNSessionBoundTCP on unknown openedDevice, got %v", driver.ReasonLeakBlocked, err)
+	}
+	if _, err := dialOpenVPNSessionBoundUDP(context.Background(), "", netip.Addr{}, netip.MustParseAddrPort("198.51.100.1:53")); err == nil || !strings.Contains(err.Error(), string(driver.ReasonTunnelDown)) {
+		t.Fatalf("expected %s from dialOpenVPNSessionBoundUDP on empty IP, got %v", driver.ReasonTunnelDown, err)
+	}
+
+	// Verify buildOpenVPNDriverOptions wires HostNamespace + SessionBoundDialer + SessionBoundUDPDialer.
 	opts := buildOpenVPNDriverOptions(serveConfig{rootMode: false})
-	if !opts.HostNamespace || opts.SessionDialer == nil || opts.SessionUDPDialer == nil {
-		t.Fatalf("unexpected openvpn DriverOptions: HostNamespace=%v SessionDialer=%v SessionUDPDialer=%v",
-			opts.HostNamespace, opts.SessionDialer != nil, opts.SessionUDPDialer != nil)
+	if !opts.HostNamespace || opts.SessionBoundDialer == nil || opts.SessionBoundUDPDialer == nil {
+		t.Fatalf("unexpected openvpn DriverOptions: HostNamespace=%v SessionBoundDialer=%v SessionBoundUDPDialer=%v",
+			opts.HostNamespace, opts.SessionBoundDialer != nil, opts.SessionBoundUDPDialer != nil)
 	}
 	drv := newProductionOpenVPNDriver(serveConfig{rootMode: false})
 	if caps := drv.Capabilities(); !caps.UDP || !caps.DNSUDP {
 		t.Fatalf("expected host-namespace OpenVPN driver to support UDP & DNSUDP, got %+v", caps)
 	}
+
+	// Simulated macOS -ifscope route installer caches per (iface, family), handles "File exists", and fails closed on errors.
+	var calls [][]string
+	failNext := false
+	mgr := newDarwinIfScopeRouteManager("darwin", func() int { return 0 }, func(_ context.Context, name string, args ...string) ([]byte, error) {
+		calls = append(calls, append([]string{name}, args...))
+		if failNext {
+			return []byte("route: writing to routing socket: Operation not permitted"), errors.New("exit status 1")
+		}
+		if len(calls) == 2 {
+			return []byte("route: writing to routing socket: File exists"), errors.New("exit status 1")
+		}
+		return []byte("add net 0.0.0.0: gateway utun5"), nil
+	})
+	if err := mgr.ensure(context.Background(), "utun5", false); err != nil {
+		t.Fatalf("first ipv4 ensure: %v", err)
+	}
+	if err := mgr.ensure(context.Background(), "utun5", false); err != nil {
+		t.Fatalf("cached ipv4 ensure: %v", err)
+	}
+	if len(calls) != 1 {
+		t.Fatalf("expected cached (utun5, ipv4) to invoke route once, got %d calls: %v", len(calls), calls)
+	}
+	if !slices.Equal(calls[0], []string{"/sbin/route", "-n", "add", "-net", "0.0.0.0/0", "-interface", "utun5", "-ifscope", "utun5"}) {
+		t.Fatalf("unexpected ipv4 route command: %v", calls[0])
+	}
+	// IPv6 is cached independently and treats "File exists" as success.
+	if err := mgr.ensure(context.Background(), "utun5", true); err != nil {
+		t.Fatalf("ipv6 file-exists ensure: %v", err)
+	}
+	if err := mgr.ensure(context.Background(), "utun5", true); err != nil {
+		t.Fatalf("cached ipv6 ensure: %v", err)
+	}
+	if len(calls) != 2 {
+		t.Fatalf("expected 2 total route calls (ipv4 + ipv6), got %d", len(calls))
+	}
+	if !slices.Equal(calls[1], []string{"/sbin/route", "-n", "add", "-inet6", "::/0", "-interface", "utun5", "-ifscope", "utun5"}) {
+		t.Fatalf("unexpected ipv6 route command: %v", calls[1])
+	}
+	// Route command error fails closed with SW_NET_TUNNEL_DOWN and is NOT cached.
+	failNext = true
+	if err := mgr.ensure(context.Background(), "utun6", false); err == nil || !strings.Contains(err.Error(), string(driver.ReasonTunnelDown)) {
+		t.Fatalf("expected %s on route failure, got %v", driver.ReasonTunnelDown, err)
+	}
+	failNext = false
+	if err := mgr.ensure(context.Background(), "utun6", false); err != nil {
+		t.Fatalf("retry after failed route install should succeed: %v", err)
+	}
 }
+
+type fakeTSNetClient struct {
+	st       *ipnstate.Status
+	stErr    error
+	prefs    *ipn.Prefs
+	prefsErr error
+}
+
+func (f *fakeTSNetClient) Status(context.Context) (*ipnstate.Status, error) { return f.st, f.stErr }
+func (f *fakeTSNetClient) GetPrefs(context.Context) (*ipn.Prefs, error)     { return f.prefs, f.prefsErr }
 
 func TestTailscaleRouteAdmissionAndLegacyMigration(t *testing.T) {
 	t.Parallel()
 
 	subnetRoutes := views.SliceOf([]netip.Prefix{netip.MustParsePrefix("10.50.0.0/16")})
+	nonPrimaryAllowed := views.SliceOf([]netip.Prefix{netip.MustParsePrefix("10.55.0.0/16")})
 	exitAllowed := views.SliceOf([]netip.Prefix{netip.MustParsePrefix("0.0.0.0/0")})
 	offlineRoutes := views.SliceOf([]netip.Prefix{netip.MustParsePrefix("10.60.0.0/16")})
 
 	k1 := key.NewNode().Public()
 	k2 := key.NewNode().Public()
 	k3 := key.NewNode().Public()
+	k4 := key.NewNode().Public()
 	st := &ipnstate.Status{
 		BackendState: "Running",
 		Self: &ipnstate.PeerStatus{
@@ -799,33 +876,87 @@ func TestTailscaleRouteAdmissionAndLegacyMigration(t *testing.T) {
 				TailscaleIPs:  []netip.Addr{netip.MustParseAddr("100.64.0.99")},
 				PrimaryRoutes: &offlineRoutes,
 			},
+			k4: {
+				Online:     true,
+				ExitNode:   false,
+				AllowedIPs: &nonPrimaryAllowed,
+			},
 		},
 	}
-	profileRoutes := []netip.Prefix{netip.MustParsePrefix("172.20.0.0/16")}
 
-	// Admitted destinations: self IP, online peer CGNAT/ULA IP, online peer subnet route, profile route.
-	for _, admitted := range []string{"100.64.0.10", "100.64.0.20", "fd7a:115c:a1e0::1", "10.50.1.5", "172.20.9.9"} {
-		if !isAddrAdmittedByTailnetStatus(netip.MustParseAddr(admitted), st, profileRoutes) {
-			t.Fatalf("expected %s to be admitted by tailnet status", admitted)
+	// Admitted destinations with routeAll=true: self IP, online peer CGNAT/ULA IP, online peer PrimaryRoutes.
+	for _, admitted := range []string{"100.64.0.10", "100.64.0.20", "fd7a:115c:a1e0::1", "10.50.1.5"} {
+		if !isAddrAdmittedByTailnetStatus(netip.MustParseAddr(admitted), st, true) {
+			t.Fatalf("expected %s to be admitted by tailnet status with routeAll=true", admitted)
 		}
 	}
 
-	// Refused destinations: public IP (unselected exit node!), offline peer IP/route, unknown CGNAT IP.
-	for _, blocked := range []string{"93.184.216.34", "100.64.0.99", "10.60.1.5", "100.64.0.250"} {
-		if isAddrAdmittedByTailnetStatus(netip.MustParseAddr(blocked), st, profileRoutes) {
+	// Denied when routeAll=false: peer PrimaryRoutes subnet (10.50.1.5) MUST be denied!
+	if isAddrAdmittedByTailnetStatus(netip.MustParseAddr("10.50.1.5"), st, false) {
+		t.Fatal("expected peer PrimaryRoutes destination 10.50.1.5 to be DENIED when routeAll=false")
+	}
+	// Tailscale peer IPs still admitted even when routeAll=false.
+	if !isAddrAdmittedByTailnetStatus(netip.MustParseAddr("100.64.0.20"), st, false) {
+		t.Fatal("expected peer Tailscale IP 100.64.0.20 admitted when routeAll=false")
+	}
+
+	// Denied even when routeAll=true:
+	// - static meta.Routes-only IP (172.20.9.9) with no peer advertising it
+	// - non-primary failover route only in peer.AllowedIPs (10.55.1.5)
+	// - public IP (unselected exit node!)
+	// - offline peer IP/route, unknown CGNAT IP, loopback, unspecified
+	for _, blocked := range []string{
+		"172.20.9.9",
+		"10.55.1.5",
+		"93.184.216.34",
+		"100.64.0.99",
+		"10.60.1.5",
+		"100.64.0.250",
+		"127.0.0.1",
+		"0.0.0.0",
+		"::1",
+		"::",
+	} {
+		if isAddrAdmittedByTailnetStatus(netip.MustParseAddr(blocked), st, true) {
 			t.Fatalf("expected %s to be rejected (fail closed)", blocked)
 		}
 	}
 
-	// Enabling ExitNode on active peer admits public IP via 0.0.0.0/0.
+	// verifyTailnetDestinationWithClient checks both Status and GetPrefs and fails closed.
+	if err := verifyTailnetDestinationWithClient(context.Background(), &fakeTSNetClient{
+		st:       st,
+		prefsErr: errors.New("prefs broken"),
+	}, netip.MustParseAddr("10.50.1.5")); err == nil || !strings.Contains(err.Error(), string(driver.ReasonTunnelDown)) {
+		t.Fatalf("expected %s on GetPrefs error, got %v", driver.ReasonTunnelDown, err)
+	}
+	if err := verifyTailnetDestinationWithClient(context.Background(), &fakeTSNetClient{
+		st:    st,
+		prefs: &ipn.Prefs{RouteAll: false},
+	}, netip.MustParseAddr("10.50.1.5")); err == nil || !strings.Contains(err.Error(), string(driver.ReasonLeakBlocked)) {
+		t.Fatalf("expected %s when RouteAll=false for subnet route, got %v", driver.ReasonLeakBlocked, err)
+	}
+	if err := verifyTailnetDestinationWithClient(context.Background(), &fakeTSNetClient{
+		st:    st,
+		prefs: &ipn.Prefs{RouteAll: true},
+	}, netip.MustParseAddr("10.50.1.5")); err != nil {
+		t.Fatalf("expected PrimaryRoutes subnet admitted when RouteAll=true, got %v", err)
+	}
+	if err := verifyTailnetDestinationWithClient(context.Background(), &fakeTSNetClient{
+		st:    st,
+		prefs: &ipn.Prefs{RouteAll: true},
+	}, netip.MustParseAddr("172.20.9.9")); err == nil || !strings.Contains(err.Error(), string(driver.ReasonLeakBlocked)) {
+		t.Fatalf("expected %s for unadvertised static route IP, got %v", driver.ReasonLeakBlocked, err)
+	}
+
+	// Enabling ExitNode on active peer admits public IP via 0.0.0.0/0 (even with routeAll=false).
 	st.Peer[k2].ExitNode = true
-	if !isAddrAdmittedByTailnetStatus(netip.MustParseAddr("93.184.216.34"), st, nil) {
+	if !isAddrAdmittedByTailnetStatus(netip.MustParseAddr("93.184.216.34"), st, false) {
 		t.Fatal("expected public IP admitted when active peer has ExitNode=true with 0.0.0.0/0")
 	}
 
 	// Non-Running backend fails closed.
 	st.BackendState = "Stopped"
-	if isAddrAdmittedByTailnetStatus(netip.MustParseAddr("100.64.0.20"), st, profileRoutes) {
+	if isAddrAdmittedByTailnetStatus(netip.MustParseAddr("100.64.0.20"), st, true) {
 		t.Fatal("expected non-Running tailscale backend to fail closed")
 	}
 
@@ -1219,4 +1350,175 @@ profiles:
 	if !configBool(ovpnMeta2.Config, metaKeyCompatDefault, false) {
 		t.Fatal("durable switch-default on ovpn-two did not survive restart!")
 	}
+}
+
+func TestRound3PolishFixes(t *testing.T) {
+	t.Parallel()
+
+	// 1. Restored gateway desired-gateway.json dns_upstream admission across restarts.
+	r, err := router.NewRouter(router.RouterOptions{})
+	if err != nil {
+		t.Fatalf("NewRouter: %v", err)
+	}
+	defer func() { _ = r.Close() }()
+
+	tsDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(tsDir, "desired-gateway.json"), []byte(`{"enabled":true,"dns_upstream":"10.99.0.77"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	restoredDNS := loadDesiredGatewayDNSUpstream(tsDir)
+	if restoredDNS != "10.99.0.77" {
+		t.Fatalf("loadDesiredGatewayDNSUpstream = %q, want 10.99.0.77", restoredDNS)
+	}
+	adapter := newRouterTunnelAdapter(r)
+	adapter.SetExplicitDNSUpstream(restoredDNS)
+	if !adapter.isAllowedDNSUpstream("corp", netip.MustParseAddr("10.99.0.77")) {
+		t.Fatal("expected restored desired-gateway dns_upstream to be admitted by isAllowedDNSUpstream")
+	}
+
+	disabledDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(disabledDir, "desired-gateway.json"), []byte(`{"enabled":false,"dns_upstream":"10.99.0.88"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := loadDesiredGatewayDNSUpstream(disabledDir); got != "" {
+		t.Fatalf("expected empty dns_upstream when enabled=false, got %q", got)
+	}
+
+	// 2. Quote-aware OpenVPN auth-user-pass file path + <connection> comment stripping.
+	ovpnDir := t.TempDir()
+	spacedCreds := filepath.Join(ovpnDir, "work credentials.txt")
+	if err := os.WriteFile(spacedCreds, []byte("carol\nspaced-pass-secret\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ovpnWithQuotesAndConn := strings.Join([]string{
+		"client",
+		"dev tun",
+		`auth-user-pass "work credentials.txt"`,
+		"<connection> # backup block",
+		"  # comment inside connection",
+		"  remote vpn1.work.example 1194 ; inline semi comment",
+		`  verify-x509-name "keep#inside;conn" name # trailing comment`,
+		"  http-proxy-user-pass secret.txt",
+		"</connection>",
+	}, "\n")
+	secVals := map[string][]byte{}
+	sanitized, err := stripOpenVPNSecrets(ovpnWithQuotesAndConn, ovpnDir, secVals)
+	if err != nil {
+		t.Fatalf("stripOpenVPNSecrets: %v", err)
+	}
+	if string(secVals[openvpn.SecretKeyUsername]) != "carol" || string(secVals[openvpn.SecretKeyPassword]) != "spaced-pass-secret" {
+		t.Fatalf("quote-aware auth-user-pass extraction failed: user=%q pass=%q",
+			string(secVals[openvpn.SecretKeyUsername]), string(secVals[openvpn.SecretKeyPassword]))
+	}
+	for _, forbidden := range []string{"work credentials.txt", "backup block", "comment inside connection", "inline semi comment", "trailing comment", "http-proxy-user-pass"} {
+		if strings.Contains(sanitized, forbidden) {
+			t.Fatalf("sanitized ovpn kept forbidden %q:\n%s", forbidden, sanitized)
+		}
+	}
+	for _, want := range []string{"<connection>", "remote vpn1.work.example 1194", `verify-x509-name "keep#inside;conn" name`, "</connection>"} {
+		if !strings.Contains(sanitized, want) {
+			t.Fatalf("sanitized ovpn missing %q:\n%s", want, sanitized)
+		}
+	}
+
+	// 3. Forward routing_mode, full_tunnel, and route_nopull in convertLegacyProfile.
+	for _, tc := range []struct {
+		rawMode    string
+		wantMode   string
+		wantFull   bool
+		wantNoPull bool
+	}{
+		{rawMode: "", wantMode: "split_gateway", wantFull: false, wantNoPull: true},
+		{rawMode: "proxy-only", wantMode: "proxy_only", wantFull: false, wantNoPull: true},
+		{rawMode: "full_tunnel", wantMode: "full_tunnel", wantFull: true, wantNoPull: false},
+	} {
+		meta, sec, convErr := convertLegacyProfile(multivpn.ProfileConfig{
+			ID:          "ovpn-rm",
+			Driver:      multivpn.DriverOpenVPN,
+			RoutingMode: tc.rawMode,
+			OVPN:        "client\ndev tun\nproto udp\nremote vpn.example 1194\n",
+		}, false)
+		sec.Zero()
+		if convErr != nil {
+			t.Fatalf("convertLegacyProfile(%q): %v", tc.rawMode, convErr)
+		}
+		if meta.Config["routing_mode"] != tc.wantMode || meta.Config[metaKeyCompatRoutingMode] != tc.wantMode {
+			t.Fatalf("mode %q: got routing_mode=%v compat=%v, want %q", tc.rawMode, meta.Config["routing_mode"], meta.Config[metaKeyCompatRoutingMode], tc.wantMode)
+		}
+		if meta.Config["full_tunnel"] != tc.wantFull || meta.Config["route_nopull"] != tc.wantNoPull {
+			t.Fatalf("mode %q: got full_tunnel=%v route_nopull=%v, want (%v, %v)", tc.rawMode, meta.Config["full_tunnel"], meta.Config["route_nopull"], tc.wantFull, tc.wantNoPull)
+		}
+	}
+
+	// 4. syncedCompatHandler rejects incomplete body with HTTP 400 and never invokes inner handler.
+	innerCalled := false
+	handler := newSyncedCompatHandler(r, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		innerCalled = true
+		w.WriteHeader(http.StatusOK)
+	}), &bytes.Buffer{})
+	errBody := &failingPartialReader{chunk: []byte(`{"action":"supply","password":"partial-secret"`)}
+	req := httptest.NewRequest(http.MethodPost, "http://unix/v1/control", errBody)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("incomplete control body status = %d, want 400", rec.Code)
+	}
+	if innerCalled {
+		t.Fatal("inner handler must not be called when request body read fails")
+	}
+
+	// 5. Synchronous socket bind failure exits immediately with SW_NET_CONFLICT without autostarting profiles.
+	sockDir, err := os.MkdirTemp("/tmp", "swnetd-bind-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.RemoveAll(sockDir) }()
+	if err := os.Chmod(sockDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	sockPath := filepath.Join(sockDir, "control.sock")
+	conflictLn, err := netapi.ListenUnixWithOptions(netapi.UnixListenOptions{
+		SocketPath:  sockPath,
+		AllowedUIDs: []int{0, os.Geteuid()},
+		OwnerUID:    os.Geteuid(),
+		OwnerGID:    -1,
+	})
+	if err != nil {
+		t.Fatalf("ListenUnixWithOptions conflict holder: %v", err)
+	}
+	defer func() { _ = conflictLn.Close() }()
+
+	vpnsPath := filepath.Join(sockDir, "vpns.yaml")
+	vpnsYAML := "profiles:\n  - id: auto-wg\n    driver: wireguard\n    enabled: true\n    domains:\n      - auto.example\n    wg_config: |\n      [Interface]\n      PrivateKey = " + strings.Repeat("C", 43) + "=\n      Address = 10.77.9.2/32\n      [Peer]\n      PublicKey = " + strings.Repeat("D", 43) + "=\n      Endpoint = 198.51.100.99:51820\n      AllowedIPs = 10.77.9.0/24\n"
+	if err := os.WriteFile(vpnsPath, []byte(vpnsYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	runErr := run(context.Background(), []string{
+		"serve",
+		"--socket", sockPath,
+		"--state-dir", filepath.Join(sockDir, "state"),
+		"--run-dir", sockDir,
+		"--vpns-config", vpnsPath,
+	}, &stdout, &stderr)
+	if runErr == nil || !strings.Contains(runErr.Error(), string(driver.ReasonConflict)) {
+		t.Fatalf("expected %s when socket already in use, got %v", driver.ReasonConflict, runErr)
+	}
+	if strings.Contains(stderr.String(), "auto-connect") || strings.Contains(stdout.String(), "sw-netd listening") {
+		t.Fatalf("daemon should not autostart or announce listening on bind failure; stdout=%q stderr=%q", stdout.String(), stderr.String())
+	}
+}
+
+type failingPartialReader struct {
+	chunk []byte
+	sent  bool
+}
+
+func (r *failingPartialReader) Read(p []byte) (int, error) {
+	if !r.sent {
+		r.sent = true
+		n := copy(p, r.chunk)
+		return n, nil
+	}
+	return 0, errors.New("unexpected connection reset")
 }

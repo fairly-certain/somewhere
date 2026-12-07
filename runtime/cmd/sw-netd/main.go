@@ -313,6 +313,11 @@ func startDaemon(ctx context.Context, cfg serveConfig, stdout, stderr io.Writer)
 		}
 	} else {
 		gwMgr.RestoreIfDesired(runCtx)
+		if strings.TrimSpace(cfg.tsDNSUpstream) == "" {
+			if restoredDNS := loadDesiredGatewayDNSUpstream(cfg.tsStateDir); restoredDNS != "" {
+				tunnelAdapter.SetExplicitDNSUpstream(restoredDNS)
+			}
+		}
 	}
 
 	gwHandler := newTSGatewayBridgeHandler(gwMgr, r, tunnelAdapter)
@@ -353,40 +358,56 @@ func startDaemon(ctx context.Context, cfg serveConfig, stdout, stderr io.Writer)
 		return err
 	}
 
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		listenOpts := netapi.UnixListenOptions{
-			SocketPath:  cfg.socketPath,
+	listenOpts := netapi.UnixListenOptions{
+		SocketPath:  cfg.socketPath,
+		AllowedUIDs: allowedUIDs,
+		OwnerUID:    cfg.ownerUID,
+		OwnerGID:    ownerGID,
+		HasOwnerGID: hasOwnerGID,
+		RootMode:    cfg.rootMode,
+	}
+	if err := startUnixHTTPServer(
+		runCtx,
+		listenOpts,
+		wrapNativeHandler(srv.Handler(), compat),
+		r.DaemonInstanceID(),
+		&wg,
+		errCh,
+		cancel,
+	); err != nil {
+		cancel()
+		wg.Wait()
+		if errors.Is(err, context.Canceled) && ctx.Err() != nil {
+			return nil
+		}
+		return err
+	}
+
+	if cfg.compatVPND {
+		compatOpts := netapi.UnixListenOptions{
+			SocketPath:  cfg.compatSocket,
 			AllowedUIDs: allowedUIDs,
 			OwnerUID:    cfg.ownerUID,
 			OwnerGID:    ownerGID,
 			HasOwnerGID: hasOwnerGID,
 			RootMode:    cfg.rootMode,
 		}
-		if err := netapi.ServeCompatUnixWithOptions(runCtx, listenOpts, wrapNativeHandler(srv.Handler(), compat)); err != nil {
-			errCh <- err
+		if err := startUnixHTTPServer(
+			runCtx,
+			compatOpts,
+			compat,
+			r.DaemonInstanceID(),
+			&wg,
+			errCh,
+			cancel,
+		); err != nil {
 			cancel()
+			wg.Wait()
+			if errors.Is(err, context.Canceled) && ctx.Err() != nil {
+				return nil
+			}
+			return err
 		}
-	}()
-
-	if cfg.compatVPND {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			compatOpts := netapi.UnixListenOptions{
-				SocketPath:  cfg.compatSocket,
-				AllowedUIDs: allowedUIDs,
-				OwnerUID:    cfg.ownerUID,
-				OwnerGID:    ownerGID,
-				HasOwnerGID: hasOwnerGID,
-				RootMode:    cfg.rootMode,
-			}
-			if err := netapi.ServeCompatUnixWithOptions(runCtx, compatOpts, compat); err != nil {
-				errCh <- err
-				cancel()
-			}
-		}()
 	}
 
 	if len(legacyProxies.AutostartIDs) > 0 {

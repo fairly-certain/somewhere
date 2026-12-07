@@ -228,15 +228,21 @@ func convertLegacyProfile(prof multivpn.ProfileConfig, isDefault bool) (driver.P
 	}
 	mtu := prof.MTU
 
+	normRouting, err := multivpn.NormalizeRoutingMode(prof.RoutingMode)
+	if err != nil {
+		return driver.ProfileMeta{}, driver.SecretMaterial{}, err
+	}
+
 	configMap := map[string]any{
 		metaKeyCompatEnabled:      prof.Enabled,
 		metaKeyCompatFromVPNsYAML: true,
+		metaKeyCompatRoutingMode:  normRouting,
+		"routing_mode":            normRouting,
+		"full_tunnel":             normRouting == multivpn.RoutingFullTunnel,
+		"route_nopull":            normRouting != multivpn.RoutingFullTunnel,
 	}
 	if isDefault {
 		configMap[metaKeyCompatDefault] = true
-	}
-	if prof.RoutingMode != "" {
-		configMap[metaKeyCompatRoutingMode] = prof.RoutingMode
 	}
 	if prof.Priority != 0 {
 		configMap[metaKeyCompatPriority] = prof.Priority

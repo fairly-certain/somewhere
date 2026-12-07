@@ -2,10 +2,13 @@ package main
 
 import (
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"io"
 	"net"
 	"net/netip"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -250,4 +253,23 @@ func configInt(cfg map[string]any, key string) int {
 	default:
 		return 0
 	}
+}
+
+func loadDesiredGatewayDNSUpstream(stateDir string) string {
+	dir := strings.TrimSpace(stateDir)
+	if dir == "" {
+		return ""
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, "desired-gateway.json")) // #nosec G304 -- daemon-owned tsgateway state path
+	if err != nil {
+		return ""
+	}
+	var desired struct {
+		Enabled     bool   `json:"enabled"`
+		DNSUpstream string `json:"dns_upstream"`
+	}
+	if err := json.Unmarshal(raw, &desired); err != nil || !desired.Enabled {
+		return ""
+	}
+	return strings.TrimSpace(desired.DNSUpstream)
 }

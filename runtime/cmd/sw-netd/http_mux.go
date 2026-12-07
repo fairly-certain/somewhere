@@ -10,10 +10,21 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"time"
 
+	"github.com/fairly-certain/somewhere-net/pkg/netapi"
 	"github.com/fairly-certain/somewhere-net/pkg/router"
 
 	"github.com/fairly-certain/somewhere/runtime/internal/multivpn"
+)
+
+const (
+	readyProbePath      = "/_sw_netd_ready"
+	readyProbeHeader    = "X-SW-Netd-Instance"
+	readyBindTimeout    = 5 * time.Second
+	readyProbeTimeout   = 250 * time.Millisecond
+	readyProbeInitDelay = 2 * time.Millisecond
+	readyProbeMaxDelay  = 25 * time.Millisecond
 )
 
 // wrapNativeHandler mounts compat version & gateway lifecycle endpoints on sw-netd's
@@ -62,12 +73,14 @@ func (h *syncedCompatHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	rawBody, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
-	if err != nil {
-		h.inner.ServeHTTP(w, r)
+	rawBody, readErr := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+	defer clear(rawBody)
+	if readErr != nil {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": "failed to read control request body"})
 		return
 	}
-	defer clear(rawBody)
 	r.Body = io.NopCloser(bytes.NewReader(rawBody))
 
 	var ctrl struct {
@@ -192,4 +205,118 @@ func startTopLevelProxies(
 		}()
 	}
 	return nil
+}
+
+func wrapReadyProbeHandler(instanceID string, next http.Handler, onFirstRequest func()) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if onFirstRequest != nil {
+			onFirstRequest()
+		}
+		if strings.TrimSpace(instanceID) != "" && r.Method == http.MethodHead && r.URL.Path == readyProbePath && r.Header.Get(readyProbeHeader) == instanceID {
+			w.Header().Set(readyProbeHeader, instanceID)
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func startUnixHTTPServer(
+	ctx context.Context,
+	opts netapi.UnixListenOptions,
+	handler http.Handler,
+	instanceID string,
+	wg *sync.WaitGroup,
+	errCh chan<- error,
+	cancel context.CancelFunc,
+) error {
+	startupErr := make(chan error, 1)
+	exited := make(chan struct{})
+	ready := make(chan struct{})
+	var readyOnce sync.Once
+	markReady := func() { readyOnce.Do(func() { close(ready) }) }
+	wrapped := wrapReadyProbeHandler(instanceID, handler, markReady)
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		defer close(exited)
+		if err := netapi.ServeCompatUnixWithOptions(ctx, opts, wrapped); err != nil {
+			select {
+			case startupErr <- err:
+			default:
+			}
+			errCh <- err
+			cancel()
+		}
+	}()
+
+	deadline := time.NewTimer(readyBindTimeout)
+	defer deadline.Stop()
+	delay := readyProbeInitDelay
+	timer := time.NewTimer(0)
+	defer timer.Stop()
+
+	for {
+		select {
+		case <-ready:
+			return nil
+		case err := <-startupErr:
+			return err
+		case <-exited:
+			select {
+			case err := <-startupErr:
+				return err
+			default:
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				return fmt.Errorf("unix socket server %q exited before becoming ready", opts.SocketPath)
+			}
+		case <-ctx.Done():
+			select {
+			case err := <-startupErr:
+				return err
+			default:
+				return ctx.Err()
+			}
+		case <-deadline.C:
+			return fmt.Errorf("timed out waiting for unix socket %q to become ready", opts.SocketPath)
+		case <-timer.C:
+			if probeUnixReady(ctx, opts.SocketPath, instanceID) {
+				return nil
+			}
+			timer.Reset(delay)
+			if delay < readyProbeMaxDelay {
+				delay *= 2
+				if delay > readyProbeMaxDelay {
+					delay = readyProbeMaxDelay
+				}
+			}
+		}
+	}
+}
+
+func probeUnixReady(ctx context.Context, socketPath, instanceID string) bool {
+	probeCtx, cancel := context.WithTimeout(ctx, readyProbeTimeout)
+	defer cancel()
+	tr := &http.Transport{
+		DisableKeepAlives: true,
+		DialContext: func(dialCtx context.Context, _, _ string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(dialCtx, "unix", socketPath)
+		},
+	}
+	defer tr.CloseIdleConnections()
+	req, err := http.NewRequestWithContext(probeCtx, http.MethodHead, "http://unix"+readyProbePath, http.NoBody)
+	if err != nil {
+		return false
+	}
+	req.Header.Set(readyProbeHeader, instanceID)
+	resp, err := (&http.Client{Transport: tr}).Do(req)
+	if err != nil {
+		return false
+	}
+	_ = resp.Body.Close()
+	return resp.StatusCode == http.StatusNoContent && resp.Header.Get(readyProbeHeader) == instanceID
 }
