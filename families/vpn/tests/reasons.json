@@ -1,4 +1,28 @@
 {
+  "SW_NET_AUTH_REQUIRED": {
+    "class": "unregistered",
+    "hint": "Read the vpn View for the pending challenge prompt, then connect again with vpn.profile.connect.v1 (sw vpn connect <profile>)."
+  },
+  "SW_NET_CONFLICT": {
+    "class": "unregistered",
+    "hint": "Read the vpn View to refresh the current profile state, then retry vpn.profile.upsert.v1 or vpn.profile.connect.v1."
+  },
+  "SW_NET_INVALID_ARGUMENT": {
+    "class": "unregistered",
+    "hint": "Fix the VPN profile configuration with vpn.profile.upsert.v1 and inspect the vpn View."
+  },
+  "SW_NET_NOT_FOUND": {
+    "class": "unregistered",
+    "hint": "Read the vpn View for configured profiles or register the profile with vpn.profile.upsert.v1."
+  },
+  "SW_NET_POLICY_DENIED": {
+    "class": "unregistered",
+    "hint": "Remove prohibited hooks or directives and update the profile with vpn.profile.upsert.v1."
+  },
+  "SW_NET_SECRET_IN_CONFIG": {
+    "class": "unregistered",
+    "hint": "Re-import or update the profile via vpn.profile.upsert.v1 so secret material is separated from public config metadata."
+  },
   "SW_VPN_BRIDGE_NOT_READY": {
     "class": "unregistered",
     "hint": "Wait for the local Split-Tunnel Gateway bridge to finish joining Tailscale, then run vpn.gateway.reconcile.v1 again."

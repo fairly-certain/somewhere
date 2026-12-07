@@ -38,6 +38,18 @@ pub mod reason {
         SW_VPN_SPLIT_DNS_UNOWNED_SKIPPED => "Inspect the vpn View or re-run vpn.gateway.reconcile.v1 with take_over=true if you intend to adopt that suffix.",
         /// The VPN tunnel established a route or synthetic address but live probe traffic timed out.
         SW_VPN_TUNNEL_BLACKHOLE => "Inspect the vpn View and reconnect the profile with vpn.profile.connect.v1, then re-check with vpn.gateway.verify.v1.",
+        /// A sw-netd tunnel connect or challenge supply requires fresh authentication credentials or a 2FA code.
+        SW_NET_AUTH_REQUIRED => "Read the vpn View for the pending challenge prompt, then connect again with vpn.profile.connect.v1 (sw vpn connect <profile>).",
+        /// A sw-netd profile or DNS rule mutation conflicted with a newer policy revision or active state.
+        SW_NET_CONFLICT => "Read the vpn View to refresh the current profile state, then retry vpn.profile.upsert.v1 or vpn.profile.connect.v1.",
+        /// A sw-netd profile, config block, or uplink request contained malformed arguments.
+        SW_NET_INVALID_ARGUMENT => "Fix the VPN profile configuration with vpn.profile.upsert.v1 and inspect the vpn View.",
+        /// A requested VPN profile, challenge, or uplink was not found in sw-netd.
+        SW_NET_NOT_FOUND => "Read the vpn View for configured profiles or register the profile with vpn.profile.upsert.v1.",
+        /// A VPN configuration directive or lifecycle hook violated sw-netd security policy.
+        SW_NET_POLICY_DENIED => "Remove prohibited hooks or directives and update the profile with vpn.profile.upsert.v1.",
+        /// Inline private key or credential material was rejected from persistable sw-netd profile metadata.
+        SW_NET_SECRET_IN_CONFIG => "Re-import or update the profile via vpn.profile.upsert.v1 so secret material is separated from public config metadata.",
     }
 }
 
