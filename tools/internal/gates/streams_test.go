@@ -222,7 +222,7 @@ func TestForgeLogsFollowsAMachinesLogFromTheRustForged(t *testing.T) {
 	}
 	cancel()
 	select {
-	case <-done:
+	case _ = <-done:
 	case <-time.After(10 * time.Second):
 		t.Fatal("forge logs --follow did not end when cancelled")
 	}

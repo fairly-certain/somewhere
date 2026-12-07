@@ -655,6 +655,6 @@ func registerCodingMCPConfig(configPath, binaryPath string) error {
 }
 
 func fileExists(path string) bool {
-	info, err := os.Stat(path)
+	info, err := os.Stat(path) // #nosec G703 -- the CLI runs as the user and stats paths it is given.
 	return err == nil && info.Mode().IsRegular()
 }

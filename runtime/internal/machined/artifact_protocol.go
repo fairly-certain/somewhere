@@ -60,7 +60,7 @@ func (c *Client) ImportArtifact(ctx context.Context, kind runtimeimage.Kind, dir
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://forge/v1/artifacts/"+string(kind)+"/"+approved, reader)
 	if err != nil {
 		_ = reader.CloseWithError(err)
-		<-done
+		_ = <-done
 		return ArtifactReceipt{}, err
 	}
 	request.ContentLength = bundle.ArchiveSize()

@@ -839,7 +839,7 @@ func copyDaemonCompanions(srcDir, dstDir string) error {
 			continue
 		}
 		dst := filepath.Join(dstDir, bin)
-		if _, err := os.Stat(dst); err == nil {
+		if _, err := os.Stat(dst); err == nil { // #nosec G703 -- a build directory under the user's own state.
 			continue
 		}
 		raw, err := os.ReadFile(src) // #nosec G304 -- companion executable beside the offered forged build.
@@ -881,7 +881,7 @@ func (s daemonSetup) keep(ctx context.Context, path, buildVersion string) (strin
 	}
 	directory := filepath.Clean(filepath.Join(s.builds(), name))
 	target := filepath.Join(directory, "swd")
-	if existing, err := os.ReadFile(target); err == nil { // #nosec G304 -- an installed build.
+	if existing, err := os.ReadFile(target); err == nil { // #nosec G304 G703 -- an installed build.
 		if sha256.Sum256(existing) != sum {
 			return "", clierror.New("SW_DAEMON_INSTALL_COLLISION", target+" holds other content than its name says")
 		}
@@ -910,7 +910,7 @@ func (s daemonSetup) keep(ctx context.Context, path, buildVersion string) (strin
 	if err := os.Chmod(stage, 0o755); err != nil { // #nosec G302 -- a build directory.
 		return "", err
 	}
-	if err := os.Rename(stage, directory); err != nil { //nolint:forbidigo // debt(files): renames the forged directory into place over unsynced files
+	if err := os.Rename(stage, directory); err != nil { //nolint:forbidigo,gosec // debt(files): renames the forged directory into place over unsynced files; gosec: a build directory under the user's own state
 		return "", err
 	}
 	return target, nil

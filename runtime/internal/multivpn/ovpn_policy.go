@@ -42,68 +42,68 @@ var allowedOVPNBlocks = map[string]bool{
 // config, cd, chroot, daemon, log*, status, writepid, dev-node, tmp-dir, setenv*,
 // ignore-unknown-option, etc.) is rejected.
 var allowedOVPNDirectives = map[string]bool{
-	"client":                true,
-	"dev":                   true,
-	"dev-type":              true,
-	"proto":                 true,
-	"remote":                true,
-	"remote-random":         true,
-	"port":                  true,
-	"nobind":                true,
-	"resolv-retry":          true,
-	"persist-key":           true,
-	"persist-tun":           true,
-	"persist-local-ip":      true,
-	"persist-remote-ip":     true,
-	"cipher":                true,
-	"data-ciphers":          true,
-	"providers":             true,
-	"auth":                  true,
-	"auth-user-pass":        true,
-	"auth-nocache":          true,
-	"auth-retry":            true,
-	"remote-cert-tls":       true,
-	"remote-cert-eku":       true,
-	"remote-cert-ku":        true,
-	"verify-x509-name":      true,
-	"tls-client":            true,
-	"tls-version-min":       true,
-	"tls-groups":            true,
-	"tls-cipher":            true,
-	"tls-ciphersuites":      true,
-	"tls-cert-profile":      true,
-	"key-direction":         true,
-	"allow-compression":     true,
-	"verb":                  true,
-	"mute":                  true,
-	"reneg-sec":             true,
-	"ping":                  true,
-	"ping-restart":          true,
-	"ping-exit":             true,
-	"keepalive":             true,
-	"mssfix":                true,
-	"tun-mtu":               true,
-	"fragment":              true,
-	"sndbuf":                true,
-	"rcvbuf":                true,
-	"topology":              true,
-	"pull":                  true,
-	"route-nopull":          true,
-	"pull-filter":           true,
-	"route":                 true,
-	"static-challenge":      true,
-	"push-peer-info":        true,
-	"server-poll-timeout":   true,
-	"connect-timeout":       true,
-	"connect-retry":         true,
-	"connect-retry-max":     true,
-	"explicit-exit-notify":  true,
-	"float":                 true,
-	"tls-timeout":           true,
-	"hand-window":           true,
-	"route-delay":           true,
-	"ncp-ciphers":           true,
-	"ns-cert-type":          true,
+	"client":               true,
+	"dev":                  true,
+	"dev-type":             true,
+	"proto":                true,
+	"remote":               true,
+	"remote-random":        true,
+	"port":                 true,
+	"nobind":               true,
+	"resolv-retry":         true,
+	"persist-key":          true,
+	"persist-tun":          true,
+	"persist-local-ip":     true,
+	"persist-remote-ip":    true,
+	"cipher":               true,
+	"data-ciphers":         true,
+	"providers":            true,
+	"auth":                 true,
+	"auth-user-pass":       true,
+	"auth-nocache":         true,
+	"auth-retry":           true,
+	"remote-cert-tls":      true,
+	"remote-cert-eku":      true,
+	"remote-cert-ku":       true,
+	"verify-x509-name":     true,
+	"tls-client":           true,
+	"tls-version-min":      true,
+	"tls-groups":           true,
+	"tls-cipher":           true,
+	"tls-ciphersuites":     true,
+	"tls-cert-profile":     true,
+	"key-direction":        true,
+	"allow-compression":    true,
+	"verb":                 true,
+	"mute":                 true,
+	"reneg-sec":            true,
+	"ping":                 true,
+	"ping-restart":         true,
+	"ping-exit":            true,
+	"keepalive":            true,
+	"mssfix":               true,
+	"tun-mtu":              true,
+	"fragment":             true,
+	"sndbuf":               true,
+	"rcvbuf":               true,
+	"topology":             true,
+	"pull":                 true,
+	"route-nopull":         true,
+	"pull-filter":          true,
+	"route":                true,
+	"static-challenge":     true,
+	"push-peer-info":       true,
+	"server-poll-timeout":  true,
+	"connect-timeout":      true,
+	"connect-retry":        true,
+	"connect-retry-max":    true,
+	"explicit-exit-notify": true,
+	"float":                true,
+	"tls-timeout":          true,
+	"hand-window":          true,
+	"route-delay":          true,
+	"ncp-ciphers":          true,
+	"ns-cert-type":         true,
 	// Mode-gated directives (validated & stripped in split_gateway / proxy_only):
 	"redirect-gateway":  true,
 	"redirect-private":  true,
@@ -147,7 +147,6 @@ var inlineableCryptoDirectives = map[string]string{
 type OVPNPolicyResult struct {
 	Normalized string
 	Stripped   []string
-	HasLegacy  bool
 }
 
 // ValidateAndNormalizeOVPN parses raw `.ovpn` text through the root helper's strict
@@ -166,7 +165,6 @@ func ValidateAndNormalizeOVPN(raw, routingMode string) (OVPNPolicyResult, error)
 	var out []string
 	var stripped []string
 	var activeBlock string
-	var hasLegacy bool
 	var hasTLSVersionMin bool
 	var hasAuth bool
 
@@ -203,12 +201,9 @@ func ValidateAndNormalizeOVPN(raw, routingMode string) (OVPNPolicyResult, error)
 				continue
 			}
 			// Inside <connection>: recursively validate every directive against the same allowlist!
-			checked, note, legacy, dErr := validateOVPNDirective(trimmed, lineNo, mode, true)
+			checked, note, dErr := validateOVPNDirective(trimmed, lineNo, mode, true)
 			if dErr != nil {
 				return OVPNPolicyResult{}, dErr
-			}
-			if legacy {
-				hasLegacy = true
 			}
 			if note != "" {
 				stripped = append(stripped, note)
@@ -231,12 +226,9 @@ func ValidateAndNormalizeOVPN(raw, routingMode string) (OVPNPolicyResult, error)
 			continue
 		}
 
-		checked, note, legacy, dErr := validateOVPNDirective(trimmed, lineNo, mode, false)
+		checked, note, dErr := validateOVPNDirective(trimmed, lineNo, mode, false)
 		if dErr != nil {
 			return OVPNPolicyResult{}, dErr
-		}
-		if legacy {
-			hasLegacy = true
 		}
 		if fields, fErr := splitOVPNTokens(trimmed); fErr == nil && len(fields) > 0 {
 			switch strings.ToLower(fields[0]) {
@@ -270,7 +262,6 @@ func ValidateAndNormalizeOVPN(raw, routingMode string) (OVPNPolicyResult, error)
 	return OVPNPolicyResult{
 		Normalized: strings.Join(out, "\n") + "\n",
 		Stripped:   stripped,
-		HasLegacy:  hasLegacy,
 	}, nil
 }
 
@@ -347,17 +338,17 @@ func SanitizeImportedOVPNWithBaseDir(raw, baseDir, routingMode string) (OVPNPoli
 	return res, nil
 }
 
-func validateOVPNDirective(trimmed string, lineNo int, mode string, insideConnection bool) (string, string, bool, error) {
+func validateOVPNDirective(trimmed string, lineNo int, mode string, insideConnection bool) (string, string, error) {
 	fields, err := splitOVPNTokens(trimmed)
 	if err != nil {
-		return "", "", false, fmt.Errorf("%w: malformed quoting on line %d: %w", ErrOVPNDirectiveDenied, lineNo, err)
+		return "", "", fmt.Errorf("%w: malformed quoting on line %d: %w", ErrOVPNDirectiveDenied, lineNo, err)
 	}
 	if len(fields) == 0 {
-		return "", "", false, nil
+		return "", "", nil
 	}
 	dir := strings.ToLower(fields[0])
 	if !allowedOVPNDirectives[dir] {
-		return "", "", false, fmt.Errorf("%w: directive %q on line %d is not permitted", ErrOVPNDirectiveDenied, dir, lineNo)
+		return "", "", fmt.Errorf("%w: directive %q on line %d is not permitted", ErrOVPNDirectiveDenied, dir, lineNo)
 	}
 
 	// Enforce <connection> block scope before directive-specific early returns.
@@ -365,48 +356,48 @@ func validateOVPNDirective(trimmed string, lineNo int, mode string, insideConnec
 		switch dir {
 		case "remote", "port", "proto", "connect-retry", "connect-retry-max", "connect-timeout", "explicit-exit-notify", "float", "nobind", "mssfix", "tun-mtu", "fragment", "server-poll-timeout", "tls-timeout", "hand-window":
 		default:
-			return "", "", false, fmt.Errorf("%w: directive %q on line %d is not permitted inside <connection>", ErrOVPNDirectiveDenied, dir, lineNo)
+			return "", "", fmt.Errorf("%w: directive %q on line %d is not permitted inside <connection>", ErrOVPNDirectiveDenied, dir, lineNo)
 		}
 	}
 
 	if err := validateOVPNCryptoDirective(dir, fields, lineNo); err != nil {
-		return "", "", false, err
+		return "", "", err
 	}
 
 	switch dir {
 	case "auth-user-pass":
 		if len(fields) > 1 {
-			return "", "", false, fmt.Errorf("%w: auth-user-pass on line %d must not reference a file path", ErrOVPNDirectiveDenied, lineNo)
+			return "", "", fmt.Errorf("%w: auth-user-pass on line %d must not reference a file path", ErrOVPNDirectiveDenied, lineNo)
 		}
-		return "auth-user-pass", "", false, nil
+		return "auth-user-pass", "", nil
 	case "verb", "mute":
 		// Always stripped: the helper appends `--verb 3` after `--config` to keep management/log parsing predictable.
-		return "", dir, false, nil
+		return "", dir, nil
 	case "dev", "dev-type":
 		if len(fields) < 2 {
-			return "", "", false, fmt.Errorf("%w: %s on line %d requires a value", ErrOVPNDirectiveDenied, dir, lineNo)
+			return "", "", fmt.Errorf("%w: %s on line %d requires a value", ErrOVPNDirectiveDenied, dir, lineNo)
 		}
 		v := strings.ToLower(fields[1])
 		if v != "tun" && !strings.HasPrefix(v, "tun") {
-			return "", "", false, fmt.Errorf("%w: %s %q on line %d must be tun", ErrOVPNDirectiveDenied, dir, fields[1], lineNo)
+			return "", "", fmt.Errorf("%w: %s %q on line %d must be tun", ErrOVPNDirectiveDenied, dir, fields[1], lineNo)
 		}
 	case "route":
 		if err := validateOVPNRouteDirective(fields, lineNo, mode); err != nil {
-			return "", "", false, err
+			return "", "", err
 		}
 	case "pull-filter":
 		if mode != RoutingFullTunnel {
 			// OpenVPN evaluates pull-filter rules first-match-wins; strip user pull-filter lines in
 			// split/proxy modes so a user rule cannot defeat the helper's `pull-filter ignore` guards.
-			return "", dir, false, nil
+			return "", dir, nil
 		}
 	case "redirect-gateway", "redirect-private", "block-outside-dns", "dhcp-option":
 		if mode != RoutingFullTunnel {
-			return "", dir, false, nil
+			return "", dir, nil
 		}
 	}
 
-	return trimmed, "", false, nil
+	return trimmed, "", nil
 }
 
 // isValidCryptoBlockLine allows only PEM headers/footers, base64/hex/fingerprint payloads,

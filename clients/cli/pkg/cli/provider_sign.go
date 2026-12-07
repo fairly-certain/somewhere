@@ -247,16 +247,16 @@ func providerInstallUntrusted(ctx context.Context, out io.Writer, options *globa
 			copies = append(copies, [2]string{filepath.Join(dir, "sw-conform", "report.json"), conformanceFile})
 		}
 	}
-	for _, copy := range copies {
-		text, err := os.ReadFile(copy[0]) // #nosec G304 -- the bundle's own files.
+	for _, pair := range copies {
+		text, err := os.ReadFile(pair[0]) // #nosec G304 -- the bundle's own files.
 		if err != nil {
 			return err
 		}
 		mode := os.FileMode(0o600)
-		if copy[1] == name {
+		if pair[1] == name {
 			mode = 0o700
 		}
-		if err := atomicfile.Write(filepath.Join(into, copy[1]), text, mode, 0o750); err != nil {
+		if err := atomicfile.Write(filepath.Join(into, pair[1]), text, mode, 0o750); err != nil {
 			return err
 		}
 	}

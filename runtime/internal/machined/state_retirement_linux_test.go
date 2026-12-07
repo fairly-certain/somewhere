@@ -264,7 +264,7 @@ func TestStateRetirementWaitsForNativeOwnerAndItsFailureAcknowledgement(t *testi
 			close(host.release)
 		}
 		if !joined {
-			<-captured
+			_ = <-captured
 		}
 	}()
 	select {

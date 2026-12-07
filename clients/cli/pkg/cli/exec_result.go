@@ -96,10 +96,10 @@ func writeExecResult(file string, record execResultRecord, warn func(string)) {
 
 func appendLine(path string, data []byte) error {
 	path = filepath.Clean(path)
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil { // #nosec G703 -- the user's own result log path, cleaned.
 		return err
 	}
-	file, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600) // #nosec G703 -- the user's own result log path, cleaned.
 	if err != nil {
 		return err
 	}

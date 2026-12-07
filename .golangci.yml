@@ -137,6 +137,14 @@ linters:
       - linters:
           - bodyclose
         path: internal/jenkins/client\.go
+      # errcheck v1.30 (golangci-lint v2.15.0) reports a receive from a chan error whose
+      # value is dropped, and accepts only an explicit `_ = <-ch`. staticcheck S1005 calls
+      # that same blank assignment unnecessary. Each site waits for a goroutine to finish
+      # after the caller already has the error it reports, so the discard is deliberate.
+      - linters:
+          - staticcheck
+        text: 'S1005: unnecessary assignment to the blank identifier'
+        source: '_ = <-'
       # The padded key asserts that Parse trims its input.
       - linters:
           - gocritic

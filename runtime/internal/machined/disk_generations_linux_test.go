@@ -311,12 +311,12 @@ func TestDiskGenerationReleasesLaunchAdmissionDuringNativeCheckpoint(t *testing.
 	case err := <-stopped:
 		if err != nil {
 			unblock()
-			<-done
+			_ = <-done
 			t.Fatal(err)
 		}
 	case <-time.After(5 * time.Second):
 		unblock()
-		<-done
+		_ = <-done
 		t.Fatal("native checkpoint held unrelated stop admission")
 	}
 	unblock()

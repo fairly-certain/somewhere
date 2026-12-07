@@ -77,7 +77,7 @@ func TestGuestProxyBindsBeforeExecutionAndPreservesDuplexStreams(t *testing.T) {
 	if !bytes.Equal(stdout.Bytes(), want) || stderr.String() != "guest stderr\n" {
 		t.Fatalf("proxy changed streams: stdout bytes %d stderr %q", stdout.Len(), stderr.String())
 	}
-	<-finished
+	_ = <-finished
 }
 
 func TestGuestProxyWrongRecordedBootCannotStartCommand(t *testing.T) {
@@ -88,7 +88,7 @@ func TestGuestProxyWrongRecordedBootCannotStartCommand(t *testing.T) {
 	if err == nil {
 		t.Fatal("wrong recorded guest boot was accepted")
 	}
-	<-finished
+	_ = <-finished
 	if _, err := os.Stat(marker); !os.IsNotExist(err) {
 		t.Fatalf("wrong guest executed a command: %v", err)
 	}
@@ -120,7 +120,7 @@ func TestGuestProxyCancellationDrainsBothDirections(t *testing.T) {
 	}
 	cancel()
 	select {
-	case <-finished:
+	case _ = <-finished:
 	case <-time.After(3 * time.Second):
 		t.Fatal("proxy leaked a blocked stream")
 	}

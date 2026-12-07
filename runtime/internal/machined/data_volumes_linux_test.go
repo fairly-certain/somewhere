@@ -280,14 +280,14 @@ func TestDataVolumePreparationExcludesOwnBootAndPermitsOtherStop(t *testing.T) {
 	unblock()
 	if !bootRefusedBeforeRelease {
 		select {
-		case <-booted:
+		case _ = <-booted:
 		case <-time.After(5 * time.Second):
 			t.Fatal("cold boot did not return after preparation release")
 		}
 	}
 	if !stoppedBeforeRelease {
 		select {
-		case <-stopped:
+		case _ = <-stopped:
 		case <-time.After(5 * time.Second):
 			t.Fatal("forced stop did not finish after preparation release")
 		}

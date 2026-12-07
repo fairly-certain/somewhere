@@ -41,7 +41,7 @@ func TestPushRefusesFIFOWithoutBlockingOrOpeningGuest(t *testing.T) {
 		}
 		defer func() { _ = unblock.Close() }()
 		select {
-		case <-finished:
+		case _ = <-finished:
 		case <-time.After(time.Second):
 			t.Fatal("FIFO upload did not release its local reader")
 		}

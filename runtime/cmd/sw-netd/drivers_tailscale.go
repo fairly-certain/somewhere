@@ -205,7 +205,7 @@ func bringUpTSNetServer(ctx context.Context, srv *tsnet.Server, profileID string
 				if authURL != "" || (!hasAuthKey && time.Since(startedAt) >= tsnetNeedsLoginGrace) {
 					upCancel()
 					_ = srv.Close()
-					<-done
+					_ = <-done
 					return needsLoginError(profileID, authURL)
 				}
 			}

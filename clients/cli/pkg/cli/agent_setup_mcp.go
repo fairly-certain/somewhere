@@ -25,11 +25,11 @@ func discoverGlobalAgentMCPTargets(home string, explicit map[string]bool) []agen
 		return explicit == nil || explicit[client]
 	}
 	exists := func(p string) bool {
-		_, err := os.Lstat(p)
+		_, err := os.Lstat(p) // #nosec G703 -- probes a client config path under the user's own home.
 		return err == nil
 	}
 	isDir := func(p string) bool {
-		info, err := os.Stat(p)
+		info, err := os.Stat(p) // #nosec G703 -- probes a client config path under the user's own home.
 		return err == nil && info.IsDir()
 	}
 

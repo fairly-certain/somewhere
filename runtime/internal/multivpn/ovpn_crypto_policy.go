@@ -21,15 +21,15 @@ var approvedOVPNAuthDigests = map[string]bool{
 
 // approvedOVPNTLSGroups is the exact allowlist of OpenSSL 3.5+ hybrid PQ and modern classical groups.
 var approvedOVPNTLSGroups = map[string]bool{
-	"X25519MLKEM768":    true,
-	"SecP256r1MLKEM768": true,
+	"X25519MLKEM768":     true,
+	"SecP256r1MLKEM768":  true,
 	"SecP384r1MLKEM1024": true,
-	"MLKEM768":          true,
-	"MLKEM1024":         true,
-	"X25519":            true,
-	"secp256r1":         true,
-	"secp384r1":         true,
-	"secp521r1":         true,
+	"MLKEM768":           true,
+	"MLKEM1024":          true,
+	"X25519":             true,
+	"secp256r1":          true,
+	"secp384r1":          true,
+	"secp521r1":          true,
 }
 
 // approvedOVPNTLS13CipherSuites is the exact allowlist for `tls-ciphersuites` (TLS 1.3).

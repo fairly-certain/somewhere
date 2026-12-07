@@ -525,7 +525,7 @@ func cargoConfigFiles(root string) []string {
 	var files []string
 	for _, d := range dirs {
 		for _, name := range []string{"config", "config.toml"} {
-			if info, err := os.Stat(filepath.Join(d, name)); err == nil && info.Mode().IsRegular() {
+			if info, err := os.Stat(filepath.Join(d, name)); err == nil && info.Mode().IsRegular() { // #nosec G703 -- the developer's own config directories.
 				files = append(files, filepath.Join(d, name))
 			}
 		}

@@ -595,7 +595,7 @@ printf '%%s\n' "$newpid" >> "$allfile"
 		})
 		// 2. Kill and reap direct sibling process.
 		killPID(h.siblingPID)
-		<-h.siblingDone
+		_ = <-h.siblingDone
 		// 3. Kill all recorded agent PIDs (including any launched right before stopFile) and wait until gone.
 		awaitCondition(3*time.Second, func() bool {
 			return killFiles(h.watchdogPIDFile, h.restartPIDsFile, h.agentPIDFile, h.allPIDsFile)

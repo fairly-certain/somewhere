@@ -259,7 +259,7 @@ func TestColdPreparationDoesNotBlockStoppingAnotherMachine(t *testing.T) {
 		t.Fatal(err)
 	}
 	if blockedStop {
-		<-stopResult
+		_ = <-stopResult
 	}
 	if stopErr != nil || host.stops != 1 {
 		t.Fatal(stopErr, host.stops)

@@ -152,7 +152,7 @@ func TestControlUpsert255KiBInlineOVPNSucceedsAndVersionEndpointWorks(t *testing
 	}
 
 	cancel()
-	<-done
+	_ = <-done
 }
 
 func TestControlSocketRejectsForeignPeerUID(t *testing.T) {

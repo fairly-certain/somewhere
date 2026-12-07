@@ -82,7 +82,7 @@ func takeLockMode(ctx context.Context, path string, how int, waiting func()) (*l
 		waited := time.Since(began)
 		// The blocked flock holds the file open; when it returns, give the lock straight back.
 		go func() {
-			<-got
+			_ = <-got
 			_ = f.Close()
 		}()
 		return nil, waited, ctx.Err()

@@ -171,7 +171,7 @@ func TestOpenSSHUsesIdentityCheckedKnownHostsCommand(t *testing.T) {
 				t.Fatalf("SSH success=%t want=%t: %s (%v)", err == nil, tc.want, output, err)
 			}
 			select {
-			case <-finished:
+			case _ = <-finished:
 			case <-time.After(10 * time.Second):
 				t.Fatal("SSH fixture did not finish")
 			}

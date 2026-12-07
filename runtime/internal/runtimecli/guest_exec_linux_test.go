@@ -225,7 +225,7 @@ func runtimeExecCLICase(t *testing.T, mode string) {
 	})}
 	stopped := make(chan error, 1)
 	go func() { stopped <- server.Serve(listener) }()
-	defer func() { _ = server.Close(); <-stopped }()
+	defer func() { _ = server.Close(); _ = <-stopped }()
 	var stdout, stderr bytes.Buffer
 	command := newHostRuntime(&globalOptions{})
 	command.SilenceErrors, command.SilenceUsage = true, true

@@ -363,7 +363,7 @@ func TestForgeLogsFollowsAMachineOnTheOtherHost(t *testing.T) {
 	t.Logf("forge logs --follow on A printed a line appended on B after %v", time.Since(appended))
 	cancel()
 	select {
-	case <-done:
+	case _ = <-done:
 	case <-time.After(10 * time.Second):
 		t.Fatal("forge logs --follow did not end when cancelled")
 	}

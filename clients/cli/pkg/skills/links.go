@@ -32,7 +32,7 @@ func discoverLinkDirs(home string) []string {
 		if absHome, err := filepath.Abs(home); err == nil {
 			if absCustom, err := filepath.Abs(custom); err == nil {
 				if rel, err := filepath.Rel(absHome, absCustom); err == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-					if info, err := os.Lstat(absCustom); err == nil && info.IsDir() {
+					if info, err := os.Lstat(absCustom); err == nil && info.IsDir() { // #nosec G703 -- CLAUDE_CONFIG_DIR is checked to lie under the user's home.
 						addUnique(filepath.Join(rel, "skills"))
 					}
 				}

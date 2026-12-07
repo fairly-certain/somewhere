@@ -105,7 +105,7 @@ func TestSupervisedVMMPeers(t *testing.T) {
 	server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("{}")) }), ReadHeaderTimeout: time.Second}
 	done := make(chan error, 1)
 	go func() { done <- server.Serve(listener) }()
-	defer func() { _ = server.Close(); <-done }()
+	defer func() { _ = server.Close(); _ = <-done }()
 	cgroupData, err := os.ReadFile("/proc/self/cgroup")
 	if err != nil {
 		t.Fatal(err)
@@ -190,7 +190,7 @@ func TestSupervisedVMMAPI(t *testing.T) {
 			}), ReadHeaderTimeout: time.Second}
 			done := make(chan error, 1)
 			go func() { done <- server.Serve(listener) }()
-			defer func() { _ = server.Close(); <-done }()
+			defer func() { _ = server.Close(); _ = <-done }()
 			data, err := os.ReadFile("/proc/self/cgroup")
 			if err != nil {
 				t.Fatal(err)

@@ -75,10 +75,10 @@ func OpenRegistry(ctx context.Context, requestedDirectory string) (*Registry, er
 	if !filepath.IsAbs(directory) || directory != requestedDirectory {
 		return nil, errors.New("runtime state directory must be a clean absolute path")
 	}
-	if err := os.MkdirAll(directory, 0o700); err != nil {
+	if err := os.MkdirAll(directory, 0o700); err != nil { // #nosec G703 -- directory must be a clean absolute path, checked above.
 		return nil, err
 	}
-	info, err := os.Lstat(directory)
+	info, err := os.Lstat(directory) // #nosec G703 -- directory must be a clean absolute path, checked above.
 	if err != nil {
 		return nil, err
 	}

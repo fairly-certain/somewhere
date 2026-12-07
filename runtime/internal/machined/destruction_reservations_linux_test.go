@@ -209,7 +209,7 @@ func TestDestructionReservationWaitsForResourcePreparation(t *testing.T) {
 	select {
 	case early := <-result:
 		close(release)
-		<-prepared
+		_ = <-prepared
 		t.Fatal("reservation crossed a running volume preparation", early)
 	case <-time.After(50 * time.Millisecond):
 	}

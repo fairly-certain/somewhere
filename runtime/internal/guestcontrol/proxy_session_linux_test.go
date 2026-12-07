@@ -117,7 +117,7 @@ func TestGuestProxySessionBindsBootForwardsCapabilitiesAndStreamsFrames(t *testi
 	}
 	_ = client.Close()
 	select {
-	case <-finished:
+	case _ = <-finished:
 	case <-time.After(3 * time.Second):
 		t.Fatal("session proxy outlived its client")
 	}
@@ -177,7 +177,7 @@ func TestGuestProxySessionOtherRefusalsStayGeneric(t *testing.T) {
 	if kind != frameFailure || string(data) != "guest rejected the boot-bound request; check its agent and boot identity" {
 		t.Fatalf("proxy forwarded guest text: %q", data)
 	}
-	<-finished
+	_ = <-finished
 	<-fake.done
 }
 
@@ -195,7 +195,7 @@ func TestGuestProxyRefusesMismatchedProtocolAndMethodWithoutDialling(t *testing.
 		if kind != frameFailure || string(data) != unsupportedFailure {
 			t.Fatalf("%s: %d %q", request, kind, data)
 		}
-		<-finished
+		_ = <-finished
 		<-fake.done
 		select {
 		case forwarded := <-fake.request:
@@ -228,7 +228,7 @@ func TestGuestProxyVersionOneBytesAreUnchanged(t *testing.T) {
 		t.Fatal("proxy changed version 1 stream bytes")
 	}
 	_ = client.Close()
-	<-finished
+	_ = <-finished
 	<-fake.done
 }
 
@@ -269,7 +269,7 @@ func TestGuestProxySessionEnforcesDefaultGuestAccount(t *testing.T) {
 			t.Fatalf("forwarded user = %q, want dev", forwarded.User)
 		}
 		_ = client.Close()
-		<-finished
+		_ = <-finished
 		<-fake.done
 	})
 }
