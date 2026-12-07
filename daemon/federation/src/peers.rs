@@ -136,6 +136,9 @@ pub struct Claim {
     pub bundles: Vec<PeerBundle>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub update_status: Option<PeerUpdateStatus>,
+    /// Whether the daemon said a pre-sleep goodbye this epoch; omitted when `false`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub draining: bool,
 }
 
 /// A duplicate-identity claim: the ID claimed, the identity that holds it, the one that
@@ -617,6 +620,7 @@ mod tests {
             contexts: Vec::new(),
             bundles: Vec::new(),
             update_status: None,
+            draining: false,
         }
     }
 

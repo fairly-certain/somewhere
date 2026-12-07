@@ -109,6 +109,7 @@ fn record_peer_heartbeat(
                 node_role: role,
                 account_scopes: scopes,
                 hlc: None,
+                draining: false,
             },
         }),
     );

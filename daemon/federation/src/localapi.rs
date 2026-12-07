@@ -17,6 +17,9 @@
 //! timeout, with the answer's body read up to a limit. The answers are decoded leniently,
 //! reading only the members the federation uses, since `tailscaled` adds members in its
 //! own releases.
+//!
+//! The one exchange that stays open is `watch-ipn-bus`, in [`ipn_bus`]: `tailscaled`'s
+//! notifications as they happen, so the listener follows the node without polling.
 
 use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
@@ -28,8 +31,13 @@ use http_body_util::{BodyExt as _, Empty, Limited};
 use hyper::body::Bytes;
 use hyper_util::rt::TokioIo;
 use serde::Deserialize;
+use tokio::task::JoinSet;
 
 use crate::peers::PeerIdentity;
+
+#[path = "ipn_bus.rs"]
+mod ipn_bus;
+pub use ipn_bus::{IpnBusEvent, IpnBusStream};
 
 /// The LocalAPI's sockets on Linux, in the order they are tried.
 pub const LINUX_SOCKETS: [&str; 2] = [
@@ -509,28 +517,47 @@ impl LocalApi {
     }
 
     async fn exchange(&self, method: &str, path: &str) -> Result<Vec<u8>, LocalApiError> {
-        let unreachable = |e: &dyn std::fmt::Display| LocalApiError::Unreachable {
-            endpoint: self.endpoint.to_string(),
-            message: e.to_string(),
-        };
+        let (response, _driver) = self.send_method(method, path).await?;
+        let status = response.status().as_u16();
+        let body = Limited::new(response.into_body(), LIMIT)
+            .collect()
+            .await
+            .map(|b| b.to_bytes().to_vec())
+            .map_err(|e| self.unreachable(&format!("the answer's body: {e}")))?;
+        if (200..300).contains(&status) {
+            Ok(body)
+        } else {
+            Err(status_error(status, path, &body))
+        }
+    }
+
+    /// Connects, sends `GET path` and answers the response's head with the task that drives
+    /// its connection: dropping the task set closes the connection.
+    async fn send(
+        &self,
+        path: &str,
+    ) -> Result<(hyper::Response<hyper::body::Incoming>, JoinSet<()>), LocalApiError> {
+        self.send_method("GET", path).await
+    }
+
+    /// Connects, sends `<method> path` and answers the response's head with the task that drives
+    /// its connection: dropping the task set closes the connection.
+    async fn send_method(
+        &self,
+        method: &str,
+        path: &str,
+    ) -> Result<(hyper::Response<hyper::body::Incoming>, JoinSet<()>), LocalApiError> {
         let mut request = hyper::Request::builder()
             .method(method)
             .uri(path)
             .header(hyper::header::HOST, HOST);
-        let mut driver = tokio::task::JoinSet::new();
+        let mut driver = JoinSet::new();
         let mut sender = match &self.endpoint {
             Endpoint::Socket(socket) => {
                 let stream = tokio::net::UnixStream::connect(socket)
                     .await
-                    .map_err(|e| unreachable(&e))?;
-                let (sender, connection) =
-                    hyper::client::conn::http1::handshake::<_, Empty<Bytes>>(TokioIo::new(stream))
-                        .await
-                        .map_err(|e| unreachable(&e))?;
-                driver.spawn(async move {
-                    let _ = connection.await;
-                });
-                sender
+                    .map_err(|e| self.unreachable(&e))?;
+                handshake(stream, &mut driver).await
             }
             Endpoint::Tcp { port, token } => {
                 let credentials =
@@ -539,45 +566,55 @@ impl LocalApi {
                     request.header(hyper::header::AUTHORIZATION, format!("Basic {credentials}"));
                 let stream = tokio::net::TcpStream::connect(("127.0.0.1", *port))
                     .await
-                    .map_err(|e| unreachable(&e))?;
-                let (sender, connection) =
-                    hyper::client::conn::http1::handshake::<_, Empty<Bytes>>(TokioIo::new(stream))
-                        .await
-                        .map_err(|e| unreachable(&e))?;
-                driver.spawn(async move {
-                    let _ = connection.await;
-                });
-                sender
+                    .map_err(|e| self.unreachable(&e))?;
+                handshake(stream, &mut driver).await
             }
-        };
-        let request = request.body(Empty::new()).map_err(|e| unreachable(&e))?;
-        let answered = sender.send_request(request).await;
-        let result = match answered {
-            Ok(response) => {
-                let status = response.status().as_u16();
-                let body = Limited::new(response.into_body(), LIMIT)
-                    .collect()
-                    .await
-                    .map(|b| b.to_bytes().to_vec())
-                    .map_err(|e| unreachable(&format!("the answer's body: {e}")))?;
-                if (200..300).contains(&status) {
-                    Ok(body)
-                } else {
-                    Err(LocalApiError::Status {
-                        status,
-                        path: path.split('?').next().unwrap_or(path).to_owned(),
-                        body: String::from_utf8_lossy(&body)
-                            .trim()
-                            .chars()
-                            .take(200)
-                            .collect(),
-                    })
-                }
-            }
-            Err(e) => Err(unreachable(&e)),
-        };
-        driver.abort_all();
-        result
+        }
+        .map_err(|e| self.unreachable(&e))?;
+        let request = request
+            .body(Empty::new())
+            .map_err(|e| self.unreachable(&e))?;
+        let response = sender
+            .send_request(request)
+            .await
+            .map_err(|e| self.unreachable(&e))?;
+        Ok((response, driver))
+    }
+
+    fn unreachable(&self, e: &dyn std::fmt::Display) -> LocalApiError {
+        LocalApiError::Unreachable {
+            endpoint: self.endpoint.to_string(),
+            message: e.to_string(),
+        }
+    }
+}
+
+/// An HTTP/1 handshake over `stream`, its connection driven on a task of `driver`.
+async fn handshake<S>(
+    stream: S,
+    driver: &mut JoinSet<()>,
+) -> Result<hyper::client::conn::http1::SendRequest<Empty<Bytes>>, hyper::Error>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let (sender, connection) =
+        hyper::client::conn::http1::handshake::<_, Empty<Bytes>>(TokioIo::new(stream)).await?;
+    driver.spawn(async move {
+        let _ = connection.await;
+    });
+    Ok(sender)
+}
+
+/// A non-200 answer to `path`, with the first 200 characters of its body.
+fn status_error(status: u16, path: &str, body: &[u8]) -> LocalApiError {
+    LocalApiError::Status {
+        status,
+        path: path.split('?').next().unwrap_or(path).to_owned(),
+        body: String::from_utf8_lossy(body)
+            .trim()
+            .chars()
+            .take(200)
+            .collect(),
     }
 }
 

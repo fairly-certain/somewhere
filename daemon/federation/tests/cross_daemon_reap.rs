@@ -158,6 +158,7 @@ async fn poll_heartbeat(
                     node_role: hb.node_role,
                     account_scopes: hb.account_scopes,
                     hlc: hb.hlc,
+                    draining: hb.draining,
                 },
             })
         }
@@ -676,6 +677,7 @@ async fn transient_failure_within_grace_does_not_reap_and_default_action_is_stop
                 node_role: NodeRole::Laptop,
                 account_scopes: scopes,
                 hlc: None,
+                draining: false,
             },
         }),
     );

@@ -37,6 +37,7 @@ struct ReplicaKey {
     owner_freshness: &'static str,
     reachable: bool,
     revoked: bool,
+    draining: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -297,6 +298,7 @@ impl CatalogueCache {
 
         // Read links before replicas, never holding the links lock while locking replicas.
         let links_map = links.all();
+        let drains = links.draining_peers();
         let mut active_origins = BTreeSet::new();
         let mut chunks: Vec<Arc<Vec<SizedRow>>> = Vec::new();
         let mut pinned_idx: Vec<(u32, u32)> = Vec::new();
@@ -316,12 +318,16 @@ impl CatalogueCache {
                 (_, health) => health.freshness(),
             };
             let heard = Heard::of(health, reachable, revoked, heartbeat, now);
+            // A draining owner's providers leave placement offers at once (presleep.rs).
+            let draining = drains.contains_key(&origin);
+            let reachable = reachable && !crate::presleep::withholds_offers(draining, view);
             let key = ReplicaKey {
                 fold_revision: replica.fold_revision(),
                 heartbeat_at: heartbeat,
                 owner_freshness,
                 reachable,
                 revoked,
+                draining,
             };
             let cache_key = (view.to_owned(), origin.clone());
             let cached_replica = self
@@ -334,8 +340,14 @@ impl CatalogueCache {
             let (rows, source_cov, rep_until) = match cached_replica {
                 Some(hit) => (hit.rows, hit.source_coverage, hit.valid_until),
                 None => {
-                    let labelled =
-                        owner_labels(&origin, heartbeat, owner_freshness, reachable, revoked);
+                    let labelled = owner_labels(
+                        &origin,
+                        heartbeat,
+                        owner_freshness,
+                        reachable,
+                        revoked,
+                        draining,
+                    );
                     let (built_rows, built_cov, rep_until) =
                         build_replica_view(replica, view, &labelled, now);
                     let rows = Arc::new(built_rows);

@@ -42,6 +42,7 @@ pub mod peer_claim;
 mod peer_context;
 pub mod peer_evidence;
 pub mod peers;
+pub mod presleep;
 pub mod proxy;
 mod proxy_wire;
 pub mod reaper;
@@ -78,8 +79,9 @@ pub use crdt::{
 pub use hlc::{DEFAULT_MAX_DRIFT_MS, Hlc, HlcClock, HlcError, timestamp_to_ms};
 pub use hrw::{
     DEFAULT_LIVENESS_THRESHOLD, HrwScore, NodeRole, PeerCandidate, WEIGHT_EPHEMERAL_CI,
-    WEIGHT_LAPTOP, WEIGHT_SERVER, WEIGHT_WORKSTATION, elect_primary, hrw_hash, is_peer_live,
-    rank_candidates, score_candidate, should_poll_periodically,
+    WEIGHT_LAPTOP, WEIGHT_SERVER, WEIGHT_WORKSTATION, elect_primary, hrw_hash,
+    is_peer_eligible_for_placement, is_peer_live, rank_candidates, score_candidate,
+    should_poll_periodically,
 };
 pub use listener::{Incoming, Listener, ListenerState, Waiting};
 pub use localapi::{Endpoint, LocalApi, LocalApiError};
@@ -87,6 +89,9 @@ pub use peer_claim::{PeerBundle, PeerClaimV2, PeerProtocols, PeerRelease, PeerUp
 pub use peer_evidence::PeerEvidence;
 pub(crate) use peer_evidence::hello_failed;
 pub use peers::{Peer, PeerIdentity, Role, Standing};
+pub use presleep::{
+    PEER_LIFECYCLE_SCOPE, PEER_SLEEP_KIND, PeerDrainMark, PresleepReport, WakeReport,
+};
 pub use reaper::{
     CrossDaemonReaper, FailedReap, LiveResourceObservation, ReapAuditRecord, ReapConfig,
     ReapExecutor, ReapFuture, ReapKind, ReapPlan, ReapSkipReason, ReapSweepReport, ReapTarget,
@@ -198,6 +203,8 @@ pub struct Federation {
     pub tunnels: Arc<tunnel::PeerTunnelHub>,
     peers_cache: std::sync::Mutex<PeersCache>,
     sync_state: std::sync::Mutex<LocalSyncState>,
+    /// The standalone epoch a pre-sleep goodbye scopes itself to ([`presleep`]).
+    lifecycle: presleep::Lifecycle,
     preview_backend: std::sync::OnceLock<Arc<dyn tunnel::PeerPreviewBackend>>,
     seat_backend: std::sync::OnceLock<Arc<dyn seat::PeerSeatBackend>>,
 }
@@ -227,6 +234,7 @@ impl Federation {
             tunnels: Arc::new(tunnel::PeerTunnelHub::new()),
             peers_cache: std::sync::Mutex::default(),
             sync_state: std::sync::Mutex::default(),
+            lifecycle: presleep::Lifecycle::default(),
             preview_backend: std::sync::OnceLock::new(),
             seat_backend: std::sync::OnceLock::new(),
         }
@@ -382,18 +390,19 @@ impl Federation {
 
     /// Merges one [`RemoteResourceDelta`] into this daemon's [`DeltaCrdt`].
     pub fn crdt_merge(&self, delta: &RemoteResourceDelta) -> bool {
-        self.sync_state
-            .lock()
-            .map(|mut s| s.crdt.merge(delta))
-            .unwrap_or(false)
+        self.crdt_merge_all(std::slice::from_ref(delta)) > 0
     }
 
-    /// Merges a batch of deltas into this daemon's [`DeltaCrdt`].
+    /// Merges a batch of deltas into this daemon's [`DeltaCrdt`], then folds any peer
+    /// lifecycle (pre-sleep goodbye or wake) it carried into the links.
     pub fn crdt_merge_all(&self, deltas: &[RemoteResourceDelta]) -> usize {
-        self.sync_state
+        let applied = self
+            .sync_state
             .lock()
             .map(|mut s| s.crdt.merge_all(deltas))
-            .unwrap_or(0)
+            .unwrap_or(0);
+        self.observe_lifecycle(deltas);
+        applied
     }
 
     /// Computes this daemon's compact `< 1 KB` [`SyncDigest`].
@@ -444,11 +453,10 @@ impl Federation {
     pub fn live_candidates(&self, now: Timestamp, threshold: SignedDuration) -> Vec<PeerCandidate> {
         let mut candidates = hrw::candidates_from_links(&self.links, now, threshold);
         if let Some(self_id) = self.own_daemon_id() {
-            candidates.push(PeerCandidate::new(
-                self_id,
-                self.node_role(),
-                self.account_scopes(),
-            ));
+            candidates.push(
+                PeerCandidate::new(self_id, self.node_role(), self.account_scopes())
+                    .with_draining(self.is_draining()),
+            );
         }
         candidates
     }
@@ -573,7 +581,8 @@ impl Federation {
                 self.own_heartbeat_at(daemon).await,
             )
         } else if let Some(id) = self.own_daemon_id() {
-            (id.to_string(), 1, "standalone".into(), Some(self.now()))
+            let epoch = self.lifecycle.epoch();
+            (id.to_string(), epoch, "standalone".into(), Some(self.now()))
         } else {
             return Err(peers::failed(
                 Code::Failed,
@@ -598,6 +607,7 @@ impl Federation {
             contexts: v2.contexts,
             bundles: v2.bundles,
             update_status: v2.update_status,
+            draining: self.is_draining(),
         })
     }
 }

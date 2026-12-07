@@ -600,6 +600,7 @@ pub(crate) async fn replicate(
             node_role: peer.node_role,
             account_scopes: peer.account_scopes.clone(),
             hlc: None,
+            draining: false,
         },
     })
 }

@@ -131,6 +131,9 @@ pub struct PeerHelloMeta {
     pub account_scopes: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hlc: Option<Hlc>,
+    /// Whether the peer said a pre-sleep goodbye this epoch; omitted when `false`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub draining: bool,
 }
 
 /// Peer heartbeat payload carrying identity, role tier, advertised non-secret
@@ -152,6 +155,8 @@ pub struct PeerHeartbeat {
     pub account_scopes: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hlc: Option<Hlc>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub draining: bool,
 }
 
 /// Compact reconnect / delta-only CRDT sync request.
@@ -213,6 +218,8 @@ mod tests {
         assert!(encoded.get("node_role").is_none());
         assert!(encoded.get("account_scopes").is_none());
         assert!(encoded.get("hlc").is_none());
+        assert!(!decoded.draining);
+        assert!(encoded.get("draining").is_none());
 
         // Non-default fields round-trip cleanly.
         let full = PeerHeartbeat {
@@ -228,6 +235,16 @@ mod tests {
         let wire = serde_json::to_value(&full).expect("encode full");
         assert_eq!(wire["node_role"], "laptop");
         assert_eq!(wire["account_scopes"], serde_json::json!(["sha256:abc123"]));
+        let draining = PeerHeartbeat {
+            draining: true,
+            ..full.clone()
+        };
+        let draining_wire = serde_json::to_value(&draining).expect("encode draining");
+        assert_eq!(draining_wire["draining"], true);
+        assert_eq!(
+            serde_json::from_value::<PeerHeartbeat>(draining_wire).expect("decode draining"),
+            draining
+        );
         assert_eq!(
             serde_json::from_value::<PeerHeartbeat>(wire).expect("decode full"),
             full

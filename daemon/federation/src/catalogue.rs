@@ -126,13 +126,14 @@ impl Heard {
     }
 }
 
-/// The labels of one owner's rows.
+/// The labels of one owner's rows; `draining` while the owner said a pre-sleep goodbye.
 pub(crate) fn owner_labels(
     owner: &str,
     heartbeat: Option<Timestamp>,
     freshness: &str,
     reachable: bool,
     revoked: bool,
+    draining: bool,
 ) -> Map<String, Value> {
     let mut out = Map::new();
     out.insert("owner".into(), json!(owner));
@@ -144,6 +145,9 @@ pub(crate) fn owner_labels(
     out.insert("reachable".into(), json!(reachable));
     if revoked {
         out.insert("revoked".into(), json!(true));
+    }
+    if draining {
+        out.insert("draining".into(), json!(true));
     }
     out
 }
@@ -160,7 +164,8 @@ impl Federation {
         }
         let me = daemon.info().id.to_string();
         let own = self.own_heartbeat_at(daemon).await;
-        let own_labels = owner_labels(&me, own, Health::of(own, now).freshness(), true, false);
+        let freshness = Health::of(own, now).freshness();
+        let own_labels = owner_labels(&me, own, freshness, true, false, self.is_draining());
         self.replicas.load();
         Some(
             self.view_cache
@@ -184,7 +189,8 @@ impl Federation {
         }
         let me = daemon.info().id.to_string();
         let own = self.own_heartbeat_at(daemon).await;
-        let own_labels = owner_labels(&me, own, Health::of(own, now).freshness(), true, false);
+        let freshness = Health::of(own, now).freshness();
+        let own_labels = owner_labels(&me, own, freshness, true, false, self.is_draining());
         self.replicas.load();
         Some(
             self.view_cache

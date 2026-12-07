@@ -173,7 +173,10 @@ pub(crate) fn build_hello_response(
         if let Some(hlc) = &claim.hlc {
             obj.insert("hlc".into(), serde_json::json!(hlc));
         }
+        if claim.draining {
+            obj.insert("draining".into(), serde_json::json!(true));
+        }
     }
-    let has_additive = !claim.account_scopes.is_empty() || claim.hlc.is_some();
+    let has_additive = !claim.account_scopes.is_empty() || claim.hlc.is_some() || claim.draining;
     Ok((answer, has_additive))
 }

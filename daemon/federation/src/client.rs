@@ -77,6 +77,8 @@ pub struct Hello {
     pub account_scopes: Vec<String>,
     pub hlc: Option<crate::hlc::Hlc>,
     pub v2: crate::peer_claim::PeerClaimV2,
+    /// Whether the peer said a pre-sleep goodbye this epoch (absent from N-1 peers).
+    pub draining: bool,
 }
 
 impl Hello {
@@ -86,6 +88,7 @@ impl Hello {
             node_role: self.node_role,
             account_scopes: self.account_scopes.clone(),
             hlc: self.hlc.clone(),
+            draining: self.draining,
         }
     }
 }
@@ -240,6 +243,7 @@ impl PeerClient {
             account_scopes: meta.account_scopes,
             hlc: meta.hlc,
             v2,
+            draining: meta.draining,
         })
     }
 

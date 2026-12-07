@@ -426,6 +426,7 @@ pub async fn handle_heartbeat(
         node_role: claim.node_role,
         account_scopes: claim.account_scopes,
         hlc: claim.hlc,
+        draining: claim.draining,
     })
 }
 
@@ -444,9 +445,7 @@ pub fn handle_crdt_sync(
     if let Some(remote_hlc) = &request.hlc {
         let _ = federation.receive_hlc(remote_hlc);
     }
-    if !request.deltas.is_empty() {
-        federation.crdt_merge_all(&request.deltas);
-    }
+    federation.crdt_merge_all(&request.deltas);
     let local_digest = federation.crdt_digest();
     let matched = local_digest.matches(&request.digest);
     let deltas = if matched {

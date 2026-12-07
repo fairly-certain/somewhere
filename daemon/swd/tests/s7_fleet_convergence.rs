@@ -565,6 +565,7 @@ async fn s7_1_peer_claim_v2_hrw_server_updates_replication_and_blob_relay() {
                 account_scopes: vec!["sha256:s7scope".into()],
                 healthy: true,
                 weight_override: None,
+                draining: false,
             },
             PeerCandidate {
                 daemon_id: d_ws,
@@ -572,6 +573,7 @@ async fn s7_1_peer_claim_v2_hrw_server_updates_replication_and_blob_relay() {
                 account_scopes: vec!["sha256:s7scope".into()],
                 healthy: true,
                 weight_override: None,
+                draining: false,
             },
             PeerCandidate {
                 daemon_id: d_server,
@@ -579,6 +581,7 @@ async fn s7_1_peer_claim_v2_hrw_server_updates_replication_and_blob_relay() {
                 account_scopes: vec!["sha256:s7scope".into()],
                 healthy: true,
                 weight_override: None,
+                draining: false,
             },
         ],
     )

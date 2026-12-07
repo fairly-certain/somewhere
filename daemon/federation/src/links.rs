@@ -116,6 +116,8 @@ pub struct Links {
     /// Monotonic version bumped whenever peer membership or any peer's `(reachable, revoked)`
     /// status changes, so View caches validate link state in O(1).
     status_version: AtomicU64,
+    /// Peers that said a pre-sleep goodbye, apart from their links ([`crate::presleep`]).
+    pub(crate) drains: crate::presleep::DrainMarks,
 }
 
 impl Default for Links {
@@ -125,6 +127,7 @@ impl Default for Links {
             nudge: Notify::new(),
             jitter: Mutex::new(rand::make_rng::<StdRng>()),
             status_version: AtomicU64::new(1),
+            drains: crate::presleep::DrainMarks::default(),
         }
     }
 }
@@ -142,7 +145,7 @@ impl Links {
             .map_or(0, |k| k.values().filter(|v| v.turn != Turn::Idle).count())
     }
 
-    fn bump_status(&self) {
+    pub(crate) fn bump_status(&self) {
         self.status_version.fetch_add(1, Ordering::AcqRel);
     }
 
@@ -200,6 +203,12 @@ impl Links {
             return;
         };
         if Exchange::of(&k.peer) != Exchange::Greet || k.turn != Turn::Idle {
+            return;
+        }
+        // A draining peer is greeted at once instead: only its own answer clears the drain.
+        if self.is_draining(daemon) {
+            k.due = None;
+            self.nudge.notify_one();
             return;
         }
         let Link::Answered(mut answer) = k.link.clone() else {
@@ -348,6 +357,9 @@ impl Links {
             return;
         };
         let before_status = status_tag(&k.link);
+        if let Ok(answer) = &outcome {
+            self.observe_live_answer(daemon, answer);
+        }
         k.link = match outcome {
             Ok(answer) => k.link.clone().answered(answer),
             Err(error) => {
@@ -411,12 +423,16 @@ impl Links {
         now: Timestamp,
         replicated: impl Fn(&str) -> Option<Timestamp>,
     ) -> Vec<Value> {
+        let drains = self.draining_peers();
         let Ok(known) = self.known.lock() else {
             return Vec::new();
         };
         known
             .values()
-            .map(|k| row(&k.peer, &k.link, replicated(&k.peer.daemon), now))
+            .map(|k| {
+                let draining = drains.contains_key(&k.peer.daemon);
+                row(&k.peer, &k.link, replicated(&k.peer.daemon), now, draining)
+            })
             .collect()
     }
 
@@ -458,8 +474,15 @@ impl Exchange {
 }
 
 /// One peer's `daemon` View row: its own row as its last exchange reported it, the owner's
-/// freshness from its newest heartbeat, and whether it answered the last exchange.
-fn row(peer: &Peer, link: &Link, replicated: Option<Timestamp>, now: Timestamp) -> Value {
+/// freshness from its newest heartbeat, whether it answered the last exchange, and
+/// `draining` while it said a pre-sleep goodbye.
+fn row(
+    peer: &Peer,
+    link: &Link,
+    replicated: Option<Timestamp>,
+    now: Timestamp,
+    draining: bool,
+) -> Value {
     let last = link.last();
     let heartbeat = last.and_then(|a| a.heartbeat_at).max(replicated);
     let health = Health::of(heartbeat, now);
@@ -501,6 +524,9 @@ fn row(peer: &Peer, link: &Link, replicated: Option<Timestamp>, now: Timestamp) 
         }
         if let Some(seen) = heartbeat {
             members.insert("last_seen".into(), json!(seen));
+        }
+        if draining {
+            members.insert("draining".into(), json!(true));
         }
     }
     row
@@ -690,26 +716,26 @@ mod tests {
             bundles: Vec::new(),
             update_status: None,
         };
-        let unheard = row(&peer, &Link::Unheard, None, at(1));
+        let unheard = row(&peer, &Link::Unheard, None, at(1), false);
         assert_eq!(unheard["current"], Value::Null);
         assert_eq!(unheard["owner_freshness"], "unknown");
         assert_eq!(unheard["reachable"], false);
-        let answered = row(&peer, &Link::Answered(answer(10)), None, at(12));
+        let answered = row(&peer, &Link::Answered(answer(10)), None, at(12), false);
         assert_eq!(answered["reachable"], true);
         assert_eq!(answered["daemon_health"], "ok");
         assert_eq!(answered["current"]["epoch"], 2);
         // It stopped answering a while ago: unreachable, its last heartbeat stale.
         let failing = Link::Answered(answer(10)).failed(at(20), "timeout".into());
-        let stale = row(&peer, &failing, None, at(70));
+        let stale = row(&peer, &failing, None, at(70), false);
         assert_eq!(
             (stale["reachable"].clone(), stale["owner_freshness"].clone()),
             (json!(false), json!("stale"))
         );
         assert_eq!(
-            row(&peer, &failing, None, at(200))["daemon_health"],
+            row(&peer, &failing, None, at(200), false)["daemon_health"],
             "unavailable"
         );
-        let revoked = row(&peer, &failing.revoked(at(201)), None, at(202));
+        let revoked = row(&peer, &failing.revoked(at(201)), None, at(202), false);
         assert_eq!(revoked["revoked"], true);
     }
 
@@ -827,25 +853,78 @@ mod tests {
         // Never-answered peer failing once is still unreachable (no coyote-time without prior Answer).
         let unheard_fail = Link::Unheard.failed(at(10), "refused".into());
         assert!(!unheard_fail.is_reachable(at(10)));
-        assert_eq!(row(&peer, &unheard_fail, None, at(10))["reachable"], false);
+        assert_eq!(
+            row(&peer, &unheard_fail, None, at(10), false)["reachable"],
+            false
+        );
 
         // Previously answered peer failing once stays reachable within the 10 s grace window.
         let one_fail = Link::Answered(answer(10)).failed(at(20), "blip".into());
         assert!(one_fail.is_reachable(at(20)));
         assert!(one_fail.is_reachable(at(29)));
-        assert_eq!(row(&peer, &one_fail, None, at(25))["reachable"], true);
+        assert_eq!(
+            row(&peer, &one_fail, None, at(25), false)["reachable"],
+            true
+        );
 
         // Once the 10 s grace window elapses, reachability flips false even with only 1 failure.
         assert!(!one_fail.is_reachable(at(30)));
-        assert_eq!(row(&peer, &one_fail, None, at(30))["reachable"], false);
+        assert_eq!(
+            row(&peer, &one_fail, None, at(30), false)["reachable"],
+            false
+        );
 
         // A second consecutive failure flips reachability false immediately, even within 10 s.
         let two_fails = one_fail.clone().failed(at(21), "still down".into());
         assert!(!two_fails.is_reachable(at(21)));
-        assert_eq!(row(&peer, &two_fails, None, at(21))["reachable"], false);
+        assert_eq!(
+            row(&peer, &two_fails, None, at(21), false)["reachable"],
+            false
+        );
 
         // A successful greeting clears the transient failure cleanly.
         let recovered = one_fail.answered(answer(22));
         assert!(recovered.is_reachable(at(40)));
+    }
+
+    #[test]
+    fn a_draining_greet_peer_heard_from_is_greeted_again_not_refreshed() {
+        let links = Links::default();
+        let peer = Peer {
+            daemon: "dmn_01M6G4SN3EDVQ0Q013B4DMDYMW".into(),
+            epoch: 2,
+            node: "nB".into(),
+            login: None,
+            tags: Vec::new(),
+            roles: vec![crate::peers::Role::Catalogue],
+            display_name: None,
+            address: Some("b.example.ts.net".into()),
+            endpoints: Vec::new(),
+            build: None,
+            this: false,
+            enrolled_at: at(0),
+            revoked_at: None,
+            quarantined: None,
+            node_role: crate::hrw::NodeRole::default(),
+            account_scopes: Vec::new(),
+            release: None,
+            protocols: None,
+            contexts: Vec::new(),
+            bundles: Vec::new(),
+            update_status: None,
+        };
+        links.know(&peer, at(0));
+        let _ = links.due(at(0));
+        links.record(&peer.daemon, at(10), Ok(answer(10)));
+        assert_eq!(links.due_count_for_test(at(11)), 0);
+        links.set_peer_draining(&peer.daemon, 2, None, at(10), None);
+
+        // An inbound exchange neither refreshes the heartbeat nor clears the drain: it makes
+        // the next greeting due at once, whose answer decides.
+        links.heard_from(&peer.daemon, at(12));
+        assert!(links.is_draining(&peer.daemon));
+        assert_eq!(links.due_count_for_test(at(12)), 1);
+        let last = links.link(&peer.daemon).unwrap().last().cloned().unwrap();
+        assert_eq!(last.at, at(10));
     }
 }

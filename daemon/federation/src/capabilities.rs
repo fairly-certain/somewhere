@@ -182,6 +182,7 @@ impl Enroll {
                     contexts: hello.v2.contexts,
                     bundles: hello.v2.bundles,
                     update_status: hello.v2.update_status,
+                    draining: hello.draining,
                 };
                 if claim.daemon == own {
                     return Err(failed(

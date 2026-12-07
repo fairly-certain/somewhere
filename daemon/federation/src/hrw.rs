@@ -117,6 +117,9 @@ pub struct PeerCandidate {
     /// Optional explicit weight override; defaults to `role.weight()` when `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub weight_override: Option<u32>,
+    /// Whether this peer said a pre-sleep goodbye: it stays out of election until it wakes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub draining: bool,
 }
 
 impl PeerCandidate {
@@ -128,6 +131,7 @@ impl PeerCandidate {
             account_scopes,
             healthy: true,
             weight_override: None,
+            draining: false,
         }
     }
 
@@ -139,6 +143,12 @@ impl PeerCandidate {
     /// Sets the peer's health flag.
     pub fn with_health(mut self, healthy: bool) -> Self {
         self.healthy = healthy;
+        self
+    }
+
+    /// Sets whether the peer is draining before sleep (excluded from election while set).
+    pub fn with_draining(mut self, draining: bool) -> Self {
+        self.draining = draining;
         self
     }
 
@@ -181,9 +191,10 @@ pub(crate) fn sha256(data: &[u8]) -> [u8; 32] {
 }
 
 /// Computes the weighted HRW score for `candidate` on `scope`, returning `None` if the
-/// candidate is unhealthy, has weight `0`, or does not advertise `scope`.
+/// candidate is unhealthy, draining before sleep, has weight `0`, or does not advertise
+/// `scope`.
 pub fn score_candidate(scope: &str, candidate: &PeerCandidate) -> Option<HrwScore> {
-    if !candidate.healthy || !candidate.advertises_scope(scope) {
+    if !candidate.healthy || candidate.draining || !candidate.advertises_scope(scope) {
         return None;
     }
     let weight = candidate.effective_weight();
@@ -277,8 +288,22 @@ pub fn is_peer_live(
     last_heartbeat.is_some_and(|hb| now.duration_since(hb) <= threshold)
 }
 
+/// Returns true when a peer may take new placements: it is live under [`is_peer_live`] and
+/// has not said a pre-sleep goodbye. A peer that stops without one still drops out once its
+/// heartbeat is older than `threshold`.
+pub fn is_peer_eligible_for_placement(
+    last_heartbeat: Option<Timestamp>,
+    reachable: bool,
+    draining: bool,
+    now: Timestamp,
+    threshold: SignedDuration,
+) -> bool {
+    !draining && is_peer_live(last_heartbeat, reachable, now, threshold)
+}
+
 /// Builds HRW [`PeerCandidate`] entries for every enrolled non-revoked peer tracked in
-/// `links`, marking each healthy when reachable and within `threshold` of `now`.
+/// `links`, marking each healthy when reachable and within `threshold` of `now`, and
+/// draining when it said a pre-sleep goodbye.
 pub fn candidates_from_links(
     links: &crate::links::Links,
     now: Timestamp,
@@ -302,7 +327,12 @@ pub fn candidates_from_links(
                     || peer.account_scopes.clone(),
                     |a| a.meta.account_scopes.clone(),
                 );
-            Some(PeerCandidate::new(daemon_id, role, scopes).with_health(healthy))
+            let draining = links.is_draining(&daemon);
+            Some(
+                PeerCandidate::new(daemon_id, role, scopes)
+                    .with_health(healthy)
+                    .with_draining(draining),
+            )
         })
         .collect()
 }
@@ -507,5 +537,63 @@ mod tests {
             )),
             "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
         );
+    }
+
+    #[test]
+    fn a_draining_candidate_never_scores_and_is_never_offered_placements() {
+        let live = PeerCandidate::for_scope(id(1), NodeRole::Server, SCOPE_A);
+        let draining = live.clone().with_draining(true);
+        assert!(score_candidate(SCOPE_A, &live).is_some());
+        assert_eq!(score_candidate(SCOPE_A, &draining), None);
+        let others = PeerCandidate::for_scope(id(2), NodeRole::Laptop, SCOPE_A);
+        assert_eq!(
+            elect_primary(SCOPE_A, &[live.clone(), others.clone()]),
+            Some(id(1))
+        );
+        assert_eq!(
+            elect_primary(SCOPE_A, &[draining.clone(), others]),
+            Some(id(2))
+        );
+
+        // `draining` is omitted on the wire unless set, and older peers decode as not draining.
+        let wire = serde_json::to_value(&live).unwrap();
+        assert!(wire.get("draining").is_none());
+        assert_eq!(serde_json::to_value(&draining).unwrap()["draining"], true);
+        let legacy: PeerCandidate =
+            serde_json::from_value(serde_json::json!({"daemon_id": id(3)})).unwrap();
+        assert!(!legacy.draining && legacy.healthy);
+
+        let t0 = Timestamp::from_second(1_794_000_000).unwrap();
+        let after = |s: i64| t0 + SignedDuration::from_secs(s);
+        let limit = DEFAULT_LIVENESS_THRESHOLD;
+        assert_eq!(limit, SignedDuration::from_secs(45));
+        assert!(is_peer_eligible_for_placement(
+            Some(t0),
+            true,
+            false,
+            after(45),
+            limit
+        ));
+        assert!(!is_peer_eligible_for_placement(
+            Some(t0),
+            true,
+            false,
+            after(46),
+            limit
+        ));
+        assert!(!is_peer_eligible_for_placement(
+            Some(t0),
+            true,
+            true,
+            after(0),
+            limit
+        ));
+        assert!(!is_peer_eligible_for_placement(
+            Some(t0),
+            false,
+            false,
+            after(0),
+            limit
+        ));
     }
 }

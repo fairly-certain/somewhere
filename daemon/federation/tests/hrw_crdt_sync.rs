@@ -149,6 +149,7 @@ async fn poll_heartbeat(
                     node_role: hb.node_role,
                     account_scopes: hb.account_scopes,
                     hlc: hb.hlc,
+                    draining: hb.draining,
                 },
             })
         }
