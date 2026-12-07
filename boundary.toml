@@ -235,7 +235,7 @@ reason = "every converted family's handlers run through its adapter, and a new e
 # testing/boundary/api/<crate>.txt, which tests/api.rs holds to the sources; a change to a
 # listing needs the core lane's review (rust-workspace.md, "The public API listings").
 [api_listing]
-crates = ["sw-contract", "sw-core", "sw-kernel", "sw-kernel-types", "sw-sdk", "sw-verb"]
+crates = ["sw-client-core", "sw-contract", "sw-core", "sw-kernel", "sw-kernel-types", "sw-sdk", "sw-verb"]
 
 # Rule 12, the file-size ratchet: no Rust file under a member's src/ holds more than
 # max_file_lines lines counted as rule 10 counts them. A file over the limit when the ratchet

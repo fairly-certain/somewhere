@@ -1,0 +1,897 @@
+# The public API of sw-client-core: every item a crate outside sw-client-core can name, one per line,
+# sorted. testing/boundary/tests/api.rs writes it from the sources with syn, and fails when
+# the sources list differently (rust-workspace.md, "The public API listings").
+# Regenerate: SOMEWHERE_API_BLESS=1 cargo test -p sw-boundary --test api
+# A change to this file is the signal the outer lanes read: it needs the core lane's review.
+#
+# A line is `path: item`. An item is public when it is `pub` and every module on its path is
+# `pub`, or when a `pub use` names it; it is listed once, under its shortest public path, and
+# every other public path to it is a `pub use` line. A struct's `{..}` or `(..)` says it also
+# has private fields. Impls are listed under their type, or their trait when the type is
+# another crate's: a trait impl as its header and associated types, an inherent impl as its
+# `pub` items. A line ends with its cfg gates, its modules' and its own, and its derive,
+# cfg_attr, non_exhaustive, repr and doc(hidden) attributes. Docs, comments and formatting do
+# not change a line. Types print as the source writes them, not resolved: a change to a private
+# `use` that makes a name mean another type changes a signature's meaning and not its line.
+#
+# Macros: an invocation of the crate's own macro_rules! lists the `pub` items its transcriber
+# makes, each marked made by the macro: a fixed name, or one for each identifier the invocation binds to
+# a `$name:ident` (as reasons! in sw-kernel makes a const for each reason, ALL and HINTS).
+# Not listed: an invocation of another crate's macro, or one whose items this reading cannot
+# name, which is one line naming the macro; a macro_rules! with #[macro_export] is listed by
+# name only, not its expansion; derive output is listed as the derive's name only, not the
+# impls it writes. Also not listed: what a `pub use` of another
+# crate's item exports (its line names the path only), the methods a trait impl defines (its
+# trait lists them), auto traits such as Send and Sync, and anything under #[cfg(test)].
+sw_client_core: uniffi::setup_scaffolding! invoked here; what it makes is not listed
+sw_client_core::CancelStatus.intent: IntentRecord
+sw_client_core::CancelStatus.operation: Option<OperationRecord>
+sw_client_core::CancelStatus.outcome: Outcome
+sw_client_core::CancelStatus.refusal: Option<Refusal>
+sw_client_core::CancelStatus: struct CancelStatus {}  #[derive(Clone, Debug, Eq, PartialEq, uniffi::Record)]
+sw_client_core::ClientPresence.available_version: Option<String>
+sw_client_core::ClientPresence.client_id: String
+sw_client_core::ClientPresence.client_kind: String
+sw_client_core::ClientPresence.compatible: bool
+sw_client_core::ClientPresence.key: String
+sw_client_core::ClientPresence.kind: String
+sw_client_core::ClientPresence.last_seen: String
+sw_client_core::ClientPresence.platform: String
+sw_client_core::ClientPresence.reload_reason: Option<String>
+sw_client_core::ClientPresence.reload_requested: bool
+sw_client_core::ClientPresence.reload_target_version: Option<String>
+sw_client_core::ClientPresence.update_driver: String
+sw_client_core::ClientPresence.version: String
+sw_client_core::ClientPresence: struct ClientPresence {}  #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+sw_client_core::ClientPresenceInput.api_version: Option<u32>
+sw_client_core::ClientPresenceInput.client_id: String
+sw_client_core::ClientPresenceInput.client_kind: String
+sw_client_core::ClientPresenceInput.platform: String
+sw_client_core::ClientPresenceInput.update_driver: String
+sw_client_core::ClientPresenceInput.version: String
+sw_client_core::ClientPresenceInput: struct ClientPresenceInput {}  #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+sw_client_core::ClientReloadSignal.client_id: Option<String>
+sw_client_core::ClientReloadSignal.client_kind: Option<String>
+sw_client_core::ClientReloadSignal.kind: String
+sw_client_core::ClientReloadSignal.reason: String
+sw_client_core::ClientReloadSignal.requested_at: String
+sw_client_core::ClientReloadSignal.target_version: Option<String>
+sw_client_core::ClientReloadSignal: struct ClientReloadSignal {}  #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+sw_client_core::Core: impl Core :: fn abandon(&self, operation: String, consequence: String) -> Result<Submission>
+sw_client_core::Core: impl Core :: fn all_contexts(&self) -> bool
+sw_client_core::Core: impl Core :: fn answer(&self, operation: String, attempt: String, arguments: String) -> Result<Submission>
+sw_client_core::Core: impl Core :: fn cancel(&self, operation: String) -> Result<CancelStatus>
+sw_client_core::Core: impl Core :: fn context(&self) -> Option<String>
+sw_client_core::Core: impl Core :: fn daemon(&self) -> Result<Option<DaemonInfo>>
+sw_client_core::Core: impl Core :: fn devices_focus(&self, remote: bool) -> Result<String>
+sw_client_core::Core: impl Core :: fn devices_permission(&self, kind: String) -> Result<String>
+sw_client_core::Core: impl Core :: fn devices_screen_start(&self, peer: String, source_mode: String, allow_input: bool, viewer_node_id: Option<String>) -> Result<String>
+sw_client_core::Core: impl Core :: fn devices_screen_stop(&self, peer: Option<String>, session_id: Option<String>) -> Result<String>
+sw_client_core::Core: impl Core :: fn devices_seats_json(&self) -> Result<String>
+sw_client_core::Core: impl Core :: fn devices_share(&self, peer: String, edge: String, enable_clipboard: bool) -> Result<String>
+sw_client_core::Core: impl Core :: fn devices_stop(&self, peer: Option<String>, session_id: Option<String>) -> Result<String>
+sw_client_core::Core: impl Core :: fn discard_draft(&self, key: String) -> Result<bool>
+sw_client_core::Core: impl Core :: fn events(&self, operation: String, after: Option<String>, listener: Arc<dyn StreamListener>) -> Arc<Subscription>
+sw_client_core::Core: impl Core :: fn fleet_convergence_tree(&self, now_ms: Option<i64>) -> Result<FleetConvergenceTree>
+sw_client_core::Core: impl Core :: fn give_way(&self) -> Result<Submission>
+sw_client_core::Core: impl Core :: fn intents(&self) -> Result<Vec<IntentRecord>>
+sw_client_core::Core: impl Core :: fn lookup(&self, key: String) -> Result<Option<IntentRecord>>
+sw_client_core::Core: impl Core :: fn migrate(&self, operation: String, to: String) -> Result<Submission>
+sw_client_core::Core: impl Core :: fn new(config: CoreConfig) -> Result<Arc<Self>>
+sw_client_core::Core: impl Core :: fn operation(&self, id: String) -> Result<OperationRecord>
+sw_client_core::Core: impl Core :: fn operation_raw(&self, id: String) -> Result<OperationRecord>
+sw_client_core::Core: impl Core :: fn output(&self, machine: String, query: OutputQuery, listener: Arc<dyn OutputListener>) -> Result<Arc<RawOutput>>
+sw_client_core::Core: impl Core :: fn preview_url(&self, machine: String, port: u16, instance: Option<String>) -> Result<PreviewUrl>
+sw_client_core::Core: impl Core :: fn probe(&self) -> Result<DaemonInfo>
+sw_client_core::Core: impl Core :: fn reconcile(&self) -> Result<Vec<ReconcileResult>>
+sw_client_core::Core: impl Core :: fn register_presence(&self, presence: ClientPresenceInput) -> Result<UpdatesSnapshot>
+sw_client_core::Core: impl Core :: fn save_draft(&self, capability: String, arguments: String, key: Option<String>) -> Result<IntentRecord>
+sw_client_core::Core: impl Core :: fn set_all_contexts(&self, enabled: bool)
+sw_client_core::Core: impl Core :: fn set_context(&self, context: Option<String>) -> Result<()>
+sw_client_core::Core: impl Core :: fn submit(&self, capability: String, arguments: String, key: Option<String>) -> Result<Submission>
+sw_client_core::Core: impl Core :: fn submit_in_context(&self, capability: String, arguments: String, key: Option<String>, context: Option<String>) -> Result<Submission>
+sw_client_core::Core: impl Core :: fn subscribe(&self, view: String, from_cursor: Option<String>, listener: Arc<dyn StreamListener>) -> Arc<Subscription>
+sw_client_core::Core: impl Core :: fn trigger(&self, operation: String) -> Result<Submission>
+sw_client_core::Core: impl Core :: fn undo(&self, operation: String) -> Result<Submission>
+sw_client_core::Core: impl Core :: fn updates_snapshot(&self, channel: Option<&str>) -> Result<UpdatesSnapshot>
+sw_client_core::Core: impl Core :: fn view(&self, name: String, cursor: Option<String>, rows: Option<u32>, bytes: Option<u32>) -> Result<ViewPage>
+sw_client_core::Core: impl Core :: fn view_of(&self, name: String, subject: String, cursor: Option<String>, rows: Option<u32>, bytes: Option<u32>) -> Result<ViewPage>
+sw_client_core::Core: impl Core :: fn view_with(&self, name: String, arguments: HashMap<String, String>, cursor: Option<String>, rows: Option<u32>, bytes: Option<u32>) -> Result<ViewPage>
+sw_client_core::Core: impl Core :: fn wait_for_daemon(&self, previous: Option<String>, deadline_ms: u64) -> Result<Option<DaemonInfo>>
+sw_client_core::Core: impl Core :: fn with_clock(config: CoreConfig, clock: Arc<dyn HostClock>) -> Result<Arc<Self>>
+sw_client_core::Core: struct Core {..}  #[derive(Debug, uniffi::Object)]
+sw_client_core::CoreConfig.client: String
+sw_client_core::CoreConfig.liveness_ms: u64
+sw_client_core::CoreConfig.principal: Option<String>
+sw_client_core::CoreConfig.receipt_ttl_ms: u64
+sw_client_core::CoreConfig.request_timeout_ms: u64
+sw_client_core::CoreConfig.retry: RetryPolicy
+sw_client_core::CoreConfig.seed: Option<u64>
+sw_client_core::CoreConfig.socket_path: String
+sw_client_core::CoreConfig.store_path: String
+sw_client_core::CoreConfig: struct CoreConfig {}  #[derive(Clone, Debug, Eq, PartialEq, uniffi::Record)]
+sw_client_core::CoreError: enum CoreError  #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error, uniffi::Error)]
+sw_client_core::CoreError: impl From<rusqlite::Error> for CoreError
+sw_client_core::CoreError: impl From<sw_digest::CanonicalError> for CoreError
+sw_client_core::CoreError: impl From<sw_store::StoreError> for CoreError
+sw_client_core::CoreError::ContractUnsupported: ContractUnsupported { offered: String, supported: u32 }
+sw_client_core::CoreError::Invalid: Invalid { detail: String }
+sw_client_core::CoreError::KeyReused: KeyReused { key: String, capability: String }
+sw_client_core::CoreError::Protocol: Protocol { detail: String }
+sw_client_core::CoreError::Refused: Refused { status: u16, code: String, reason: Option<String>, message: String, hint: Option<String>, body: String }
+sw_client_core::CoreError::SchemaMismatch: SchemaMismatch { capability: String, detail: String }
+sw_client_core::CoreError::Store: Store { detail: String }
+sw_client_core::CoreError::UnknownCapability: UnknownCapability { capability: String }
+sw_client_core::CoreError::UnknownIntent: UnknownIntent { key: String }
+sw_client_core::CoreError::Unreachable: Unreachable { socket: String, detail: String }
+sw_client_core::DECISIONS_VIEW: const DECISIONS_VIEW: &str = "decisions"
+sw_client_core::DaemonInfo.api_max: Option<u32>
+sw_client_core::DaemonInfo.api_min: Option<u32>
+sw_client_core::DaemonInfo.build: Option<String>
+sw_client_core::DaemonInfo.contract: u32
+sw_client_core::DaemonInfo.epoch: Option<i64>
+sw_client_core::DaemonInfo.id: String
+sw_client_core::DaemonInfo.negotiated_ms: i64
+sw_client_core::DaemonInfo: struct DaemonInfo {}  #[derive(Clone, Debug, Eq, PartialEq, uniffi::Record)]
+sw_client_core::FleetConvergenceTree.clients: Vec<ClientPresence>
+sw_client_core::FleetConvergenceTree.cursor: Option<String>
+sw_client_core::FleetConvergenceTree.decisions: Vec<PendingDecision>
+sw_client_core::FleetConvergenceTree.decisions_cursor: Option<String>
+sw_client_core::FleetConvergenceTree.host: Option<HostUpdateStatus>
+sw_client_core::FleetConvergenceTree.ignored_rows: usize
+sw_client_core::FleetConvergenceTree.machines_cursor: Option<String>
+sw_client_core::FleetConvergenceTree.peers: Vec<PeerConvergenceNode>
+sw_client_core::FleetConvergenceTree.peers_cursor: Option<String>
+sw_client_core::FleetConvergenceTree.quarantines: Vec<QuarantineRow>
+sw_client_core::FleetConvergenceTree.sandboxes: Vec<SandboxConvergenceNode>
+sw_client_core::FleetConvergenceTree.snoozed_decision_count: usize
+sw_client_core::FleetConvergenceTree.snoozes: Vec<SnoozeRow>
+sw_client_core::FleetConvergenceTree.updates_cursor: Option<String>
+sw_client_core::FleetConvergenceTree: impl FleetConvergenceTree :: fn build(cursor: Option<&str>, peers: &ViewPage, updates: &ViewPage, machines: &ViewPage, decisions: &ViewPage, now_ms: i64) -> Result<Self>
+sw_client_core::FleetConvergenceTree: struct FleetConvergenceTree {}  #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+sw_client_core::Frame.data: String
+sw_client_core::Frame.event: String
+sw_client_core::Frame.id: Option<String>
+sw_client_core::Frame: struct Frame {}  #[derive(Clone, Debug, Eq, PartialEq, uniffi::Record)]
+sw_client_core::HostClock: trait HostClock: Send + Sync
+sw_client_core::HostClock: trait item fn now_ms(&self) -> i64
+sw_client_core::HostClock: trait item fn sleep_ms(&self, ms: u64)
+sw_client_core::HostUpdateStatus.available_version: String
+sw_client_core::HostUpdateStatus.channel: UpdateChannel
+sw_client_core::HostUpdateStatus.checked_at: String
+sw_client_core::HostUpdateStatus.clients: BTreeMap<String, UpdateClientCatalogEntry>
+sw_client_core::HostUpdateStatus.current_version: String
+sw_client_core::HostUpdateStatus.error: Option<UpdateStatusError>
+sw_client_core::HostUpdateStatus.key: String
+sw_client_core::HostUpdateStatus.kind: String
+sw_client_core::HostUpdateStatus.manifest_digest: Option<String>
+sw_client_core::HostUpdateStatus.pinned_operations: Vec<String>
+sw_client_core::HostUpdateStatus.staged_path: Option<String>
+sw_client_core::HostUpdateStatus.staged_version: Option<String>
+sw_client_core::HostUpdateStatus.state: UpdateState
+sw_client_core::HostUpdateStatus.update_available: bool
+sw_client_core::HostUpdateStatus: struct HostUpdateStatus {}  #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+sw_client_core::IntentRecord.arguments: String
+sw_client_core::IntentRecord.authority: String
+sw_client_core::IntentRecord.capability: String
+sw_client_core::IntentRecord.created_ms: i64
+sw_client_core::IntentRecord.detail: Option<String>
+sw_client_core::IntentRecord.epoch: Option<i64>
+sw_client_core::IntentRecord.expires_ms: Option<i64>
+sw_client_core::IntentRecord.key: String
+sw_client_core::IntentRecord.operation: Option<String>
+sw_client_core::IntentRecord.parent: Option<String>
+sw_client_core::IntentRecord.payload_digest: String
+sw_client_core::IntentRecord.schema: String
+sw_client_core::IntentRecord.sent_ms: Option<i64>
+sw_client_core::IntentRecord.state: IntentState
+sw_client_core::IntentRecord: struct IntentRecord {}  #[derive(Clone, Debug, Eq, PartialEq, uniffi::Record)]
+sw_client_core::IntentState: enum IntentState  #[derive(Clone, Copy, Debug, Eq, PartialEq, uniffi::Enum)]
+sw_client_core::IntentState: impl IntentState :: fn as_str(self) -> &'static str
+sw_client_core::IntentState: impl IntentState :: fn parse(text: &str) -> Option<Self>
+sw_client_core::IntentState::Accepted: Accepted
+sw_client_core::IntentState::Draft: Draft
+sw_client_core::IntentState::Refused: Refused
+sw_client_core::IntentState::Sent: Sent
+sw_client_core::IntentState::Settled: Settled
+sw_client_core::IntentState::Unknown: Unknown
+sw_client_core::MACHINES_VIEW: const MACHINES_VIEW: &str = "machines"
+sw_client_core::OperationRecord.authority: Option<String>
+sw_client_core::OperationRecord.body: String
+sw_client_core::OperationRecord.cancel_requested: bool
+sw_client_core::OperationRecord.capability: Option<String>
+sw_client_core::OperationRecord.cursor: Option<String>
+sw_client_core::OperationRecord.epoch: Option<i64>
+sw_client_core::OperationRecord.id: String
+sw_client_core::OperationRecord.state: String
+sw_client_core::OperationRecord.terminal: bool
+sw_client_core::OperationRecord: struct OperationRecord {}  #[derive(Clone, Debug, Eq, PartialEq, uniffi::Record)]
+sw_client_core::Outcome: enum Outcome  #[derive(Clone, Copy, Debug, Eq, PartialEq, uniffi::Enum)]
+sw_client_core::Outcome::Accepted: Accepted
+sw_client_core::Outcome::NotSubmitted: NotSubmitted
+sw_client_core::Outcome::ReconciliationRequired: ReconciliationRequired
+sw_client_core::Outcome::Refused: Refused
+sw_client_core::Outcome::UnknownAcceptance: UnknownAcceptance
+sw_client_core::OutputEnd: enum OutputEnd  #[derive(Clone, Debug, Eq, PartialEq, uniffi::Enum)]
+sw_client_core::OutputEnd::Cancelled: Cancelled
+sw_client_core::OutputEnd::Failed: Failed { error: String }
+sw_client_core::OutputEnd::Finished: Finished
+sw_client_core::OutputEnd::Malformed: Malformed { detail: String }
+sw_client_core::OutputEnd::Refused: Refused { refusal: Refusal }
+sw_client_core::OutputEnd::Unreachable: Unreachable { detail: String }
+sw_client_core::OutputListener: trait OutputListener: Send + Sync
+sw_client_core::OutputListener: trait item fn on_end(&self, end: OutputEnd)
+sw_client_core::OutputListener: trait item fn on_frame(&self, kind: String, frame: String)
+sw_client_core::OutputQuery.components: Vec<String>
+sw_client_core::OutputQuery.cursor: Option<String>
+sw_client_core::OutputQuery.delegation: Option<String>
+sw_client_core::OutputQuery.filter: Option<String>
+sw_client_core::OutputQuery.follow: bool
+sw_client_core::OutputQuery.since: Option<String>
+sw_client_core::OutputQuery: struct OutputQuery {}  #[derive(Clone, Debug, Eq, PartialEq, uniffi::Record)]
+sw_client_core::PEERS_VIEW: const PEERS_VIEW: &str = "peers"
+sw_client_core::PeerBundle.digest: Option<String>
+sw_client_core::PeerBundle.name: String
+sw_client_core::PeerBundle.trust: Option<String>
+sw_client_core::PeerBundle.version: String
+sw_client_core::PeerBundle: struct PeerBundle {}  #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+sw_client_core::PeerClaimV2.build: String
+sw_client_core::PeerClaimV2.bundles: Vec<PeerBundle>
+sw_client_core::PeerClaimV2.contexts: Vec<String>
+sw_client_core::PeerClaimV2.daemon: String
+sw_client_core::PeerClaimV2.display_name: Option<String>
+sw_client_core::PeerClaimV2.endpoints: Vec<String>
+sw_client_core::PeerClaimV2.epoch: u64
+sw_client_core::PeerClaimV2.heartbeat_at: Option<String>
+sw_client_core::PeerClaimV2.node_role: Option<PeerNodeRole>
+sw_client_core::PeerClaimV2.protocols: Option<PeerProtocols>
+sw_client_core::PeerClaimV2.release: Option<PeerRelease>
+sw_client_core::PeerClaimV2.update_status: Option<PeerUpdateStatus>
+sw_client_core::PeerClaimV2: struct PeerClaimV2 {}  #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+sw_client_core::PeerConvergenceNode.address: Option<String>
+sw_client_core::PeerConvergenceNode.build: Option<String>
+sw_client_core::PeerConvergenceNode.bundles: Vec<PeerBundle>
+sw_client_core::PeerConvergenceNode.contexts: Vec<String>
+sw_client_core::PeerConvergenceNode.daemon: String
+sw_client_core::PeerConvergenceNode.display_name: Option<String>
+sw_client_core::PeerConvergenceNode.is_self: bool
+sw_client_core::PeerConvergenceNode.node_role: Option<PeerNodeRole>
+sw_client_core::PeerConvergenceNode.protocols: Option<PeerProtocols>
+sw_client_core::PeerConvergenceNode.quarantined_identity: bool
+sw_client_core::PeerConvergenceNode.release: Option<PeerRelease>
+sw_client_core::PeerConvergenceNode.revoked: bool
+sw_client_core::PeerConvergenceNode.sandboxes: Vec<SandboxConvergenceNode>
+sw_client_core::PeerConvergenceNode.update_status: Option<PeerUpdateStatus>
+sw_client_core::PeerConvergenceNode: struct PeerConvergenceNode {}  #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+sw_client_core::PeerNodeRole: enum PeerNodeRole  #[derive(Clone, Debug, Eq, PartialEq)]
+sw_client_core::PeerNodeRole: impl Default for PeerNodeRole
+sw_client_core::PeerNodeRole: impl PeerNodeRole :: fn as_str(&self) -> &str
+sw_client_core::PeerNodeRole: impl Serialize for PeerNodeRole
+sw_client_core::PeerNodeRole: impl fmt::Display for PeerNodeRole
+sw_client_core::PeerNodeRole: impl<'de> Deserialize<'de> for PeerNodeRole
+sw_client_core::PeerNodeRole::EphemeralCi: EphemeralCi
+sw_client_core::PeerNodeRole::Laptop: Laptop
+sw_client_core::PeerNodeRole::Server: Server
+sw_client_core::PeerNodeRole::Unknown: Unknown(String)
+sw_client_core::PeerNodeRole::Workstation: Workstation
+sw_client_core::PeerProtocols.api_max: Option<u32>
+sw_client_core::PeerProtocols.api_min: Option<u32>
+sw_client_core::PeerProtocols.guest: Option<u32>
+sw_client_core::PeerProtocols.peers: Option<String>
+sw_client_core::PeerProtocols: struct PeerProtocols {}  #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+sw_client_core::PeerRelease.channel: Option<UpdateChannel>
+sw_client_core::PeerRelease.manifest_digest: Option<String>
+sw_client_core::PeerRelease.platform: Option<String>
+sw_client_core::PeerRelease.version: String
+sw_client_core::PeerRelease: struct PeerRelease {}  #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+sw_client_core::PeerRow.address: Option<String>
+sw_client_core::PeerRow.build: Option<String>
+sw_client_core::PeerRow.bundles: Vec<PeerBundle>
+sw_client_core::PeerRow.contexts: Vec<String>
+sw_client_core::PeerRow.daemon: String
+sw_client_core::PeerRow.display_name: Option<String>
+sw_client_core::PeerRow.endpoints: Vec<String>
+sw_client_core::PeerRow.enrolled_at: String
+sw_client_core::PeerRow.epoch: u64
+sw_client_core::PeerRow.is_self: bool
+sw_client_core::PeerRow.login: Option<String>
+sw_client_core::PeerRow.node: String
+sw_client_core::PeerRow.node_role: Option<PeerNodeRole>
+sw_client_core::PeerRow.protocols: Option<PeerProtocols>
+sw_client_core::PeerRow.quarantined: Option<Value>
+sw_client_core::PeerRow.release: Option<PeerRelease>
+sw_client_core::PeerRow.revoked_at: Option<String>
+sw_client_core::PeerRow.roles: Vec<String>
+sw_client_core::PeerRow.update_status: Option<PeerUpdateStatus>
+sw_client_core::PeerRow: struct PeerRow {}  #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+sw_client_core::PeerUpdateStatus.last_error: Option<String>
+sw_client_core::PeerUpdateStatus.quarantined: Vec<String>
+sw_client_core::PeerUpdateStatus.state: UpdateState
+sw_client_core::PeerUpdateStatus.target_version: Option<String>
+sw_client_core::PeerUpdateStatus.updated_at: Option<String>
+sw_client_core::PeerUpdateStatus: struct PeerUpdateStatus {}  #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+sw_client_core::PendingDecision.action: String
+sw_client_core::PendingDecision.answer_key: String
+sw_client_core::PendingDecision.authority: Option<String>
+sw_client_core::PendingDecision.deadline: Option<String>
+sw_client_core::PendingDecision.operation: String
+sw_client_core::PendingDecision.replies: Vec<String>
+sw_client_core::PendingDecision.save_pattern: Option<String>
+sw_client_core::PendingDecision.summary: String
+sw_client_core::PendingDecision.tree_root: String
+sw_client_core::PendingDecision: struct PendingDecision {}  #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+sw_client_core::PreviewUrl.access: String
+sw_client_core::PreviewUrl.external_id: Option<String>
+sw_client_core::PreviewUrl.launch_url: Option<String>
+sw_client_core::PreviewUrl.machine: String
+sw_client_core::PreviewUrl.port: u16
+sw_client_core::PreviewUrl.provider: String
+sw_client_core::PreviewUrl.provider_instance: String
+sw_client_core::PreviewUrl.requires_forward: bool
+sw_client_core::PreviewUrl.token_protected: bool
+sw_client_core::PreviewUrl.url: String
+sw_client_core::PreviewUrl: struct PreviewUrl {}  #[derive(Clone, Debug, Eq, PartialEq, uniffi::Record)]
+sw_client_core::QuarantineRow.key: String
+sw_client_core::QuarantineRow.kind: String
+sw_client_core::QuarantineRow.manifest_digest: Option<String>
+sw_client_core::QuarantineRow.quarantined: bool
+sw_client_core::QuarantineRow.reason: String
+sw_client_core::QuarantineRow.updated_at: String
+sw_client_core::QuarantineRow.version: String
+sw_client_core::QuarantineRow: struct QuarantineRow {}  #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+sw_client_core::RawOutput: impl Drop for RawOutput
+sw_client_core::RawOutput: impl RawOutput :: fn cancel(&self)
+sw_client_core::RawOutput: impl RawOutput :: fn cursor(&self) -> Option<String>
+sw_client_core::RawOutput: impl RawOutput :: fn is_active(&self) -> bool
+sw_client_core::RawOutput: struct RawOutput {..}  #[derive(Debug, uniffi::Object)]
+sw_client_core::ReconcileReason: enum ReconcileReason  #[derive(Clone, Copy, Debug, Eq, PartialEq, uniffi::Enum)]
+sw_client_core::ReconcileReason::EpochChanged: EpochChanged
+sw_client_core::ReconcileReason::OtherAuthority: OtherAuthority
+sw_client_core::ReconcileReason::ReceiptExpired: ReceiptExpired
+sw_client_core::ReconcileResult.intent: IntentRecord
+sw_client_core::ReconcileResult.outcome: Outcome
+sw_client_core::ReconcileResult.reason: Option<ReconcileReason>
+sw_client_core::ReconcileResult: struct ReconcileResult {}  #[derive(Clone, Debug, Eq, PartialEq, uniffi::Record)]
+sw_client_core::Refusal.body: String
+sw_client_core::Refusal.code: String
+sw_client_core::Refusal.hint: Option<String>
+sw_client_core::Refusal.message: String
+sw_client_core::Refusal.reason: Option<String>
+sw_client_core::Refusal.status: u16
+sw_client_core::Refusal: struct Refusal {}  #[derive(Clone, Debug, Eq, PartialEq, uniffi::Record)]
+sw_client_core::RetryPolicy.base_ms: u64
+sw_client_core::RetryPolicy.cap_ms: u64
+sw_client_core::RetryPolicy.stable_ms: u64
+sw_client_core::RetryPolicy: impl Default for RetryPolicy
+sw_client_core::RetryPolicy: struct RetryPolicy {}  #[derive(Clone, Copy, Debug, Eq, PartialEq, uniffi::Record)]
+sw_client_core::RiskTierAutonomy: enum RiskTierAutonomy  #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+sw_client_core::RiskTierAutonomy: impl RiskTierAutonomy :: fn allows_auto_wave(self, wave: &str) -> bool
+sw_client_core::RiskTierAutonomy: impl RiskTierAutonomy :: fn as_str(self) -> &'static str
+sw_client_core::RiskTierAutonomy: impl RiskTierAutonomy :: fn requires_approval(self, wave: &str) -> bool
+sw_client_core::RiskTierAutonomy::Advisory: Advisory
+sw_client_core::RiskTierAutonomy::CanaryAuto: CanaryAuto
+sw_client_core::RiskTierAutonomy::ScopedAuto: ScopedAuto
+sw_client_core::RiskTierAutonomyConfig.allowed_channels: Vec<UpdateChannel>
+sw_client_core::RiskTierAutonomyConfig.allowed_contexts: Vec<String>
+sw_client_core::RiskTierAutonomyConfig.max_batch_size: Option<u32>
+sw_client_core::RiskTierAutonomyConfig.tier: RiskTierAutonomy
+sw_client_core::RiskTierAutonomyConfig: impl RiskTierAutonomyConfig :: fn allows(&self, wave: &str, context: Option<&str>, channel: Option<&UpdateChannel>) -> bool
+sw_client_core::RiskTierAutonomyConfig: struct RiskTierAutonomyConfig {}  #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+sw_client_core::SandboxConvergenceNode.guest_update_available: Option<bool>
+sw_client_core::SandboxConvergenceNode.guestd_version: Option<String>
+sw_client_core::SandboxConvergenceNode.host: String
+sw_client_core::SandboxConvergenceNode.machine: String
+sw_client_core::SandboxConvergenceNode.name: String
+sw_client_core::SandboxConvergenceNode.owner: Option<String>
+sw_client_core::SandboxConvergenceNode.provider: String
+sw_client_core::SandboxConvergenceNode.state: String
+sw_client_core::SandboxConvergenceNode: struct SandboxConvergenceNode {}  #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+sw_client_core::SkewDirection: enum SkewDirection  #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+sw_client_core::SkewDirection::Aligned: Aligned
+sw_client_core::SkewDirection::DaemonAhead: DaemonAhead
+sw_client_core::SkewDirection::DaemonBehind: DaemonBehind
+sw_client_core::SkewDirection::Incompatible: Incompatible
+sw_client_core::SnoozeRow.key: String
+sw_client_core::SnoozeRow.kind: String
+sw_client_core::SnoozeRow.operation: String
+sw_client_core::SnoozeRow.reason: String
+sw_client_core::SnoozeRow.snoozed_at: String
+sw_client_core::SnoozeRow.snoozed_by: Option<String>
+sw_client_core::SnoozeRow.until: String
+sw_client_core::SnoozeRow: impl SnoozeRow :: fn is_active(&self, now_ms: i64) -> bool
+sw_client_core::SnoozeRow: struct SnoozeRow {}  #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+sw_client_core::StreamListener: trait StreamListener: Send + Sync
+sw_client_core::StreamListener: trait item fn on_frame(&self, frame: Frame)
+sw_client_core::StreamListener: trait item fn on_operation(&self, operation: OperationRecord)
+sw_client_core::StreamListener: trait item fn on_snapshot(&self, page: ViewPage)
+sw_client_core::StreamListener: trait item fn on_state(&self, state: StreamState)
+sw_client_core::StreamState: enum StreamState  #[derive(Clone, Debug, Eq, PartialEq, uniffi::Enum)]
+sw_client_core::StreamState::Connected: Connected { after: Option<String> }
+sw_client_core::StreamState::Ended: Ended { reason: String }
+sw_client_core::StreamState::Reconnecting: Reconnecting { delay_ms: u64, attempt: u32 }
+sw_client_core::Submission.intent: IntentRecord
+sw_client_core::Submission.new_operation: bool
+sw_client_core::Submission.operation: Option<OperationRecord>
+sw_client_core::Submission.outcome: Outcome
+sw_client_core::Submission.reason: Option<ReconcileReason>
+sw_client_core::Submission.refusal: Option<Refusal>
+sw_client_core::Submission: struct Submission {}  #[derive(Clone, Debug, Eq, PartialEq, uniffi::Record)]
+sw_client_core::Subscription: impl Drop for Subscription
+sw_client_core::Subscription: impl Subscription :: fn cancel(&self)
+sw_client_core::Subscription: impl Subscription :: fn cursor(&self) -> Option<String>
+sw_client_core::Subscription: impl Subscription :: fn is_active(&self) -> bool
+sw_client_core::Subscription: struct Subscription {..}  #[derive(Debug, uniffi::Object)]
+sw_client_core::SystemClock: impl HostClock for SystemClock
+sw_client_core::SystemClock: struct SystemClock;  #[derive(Debug)]
+sw_client_core::UpdateChannel: enum UpdateChannel  #[derive(Clone, Debug, Eq, PartialEq)]
+sw_client_core::UpdateChannel: impl Default for UpdateChannel
+sw_client_core::UpdateChannel: impl Serialize for UpdateChannel
+sw_client_core::UpdateChannel: impl UpdateChannel :: fn as_str(&self) -> &str
+sw_client_core::UpdateChannel: impl fmt::Display for UpdateChannel
+sw_client_core::UpdateChannel: impl<'de> Deserialize<'de> for UpdateChannel
+sw_client_core::UpdateChannel::Beta: Beta
+sw_client_core::UpdateChannel::Canary: Canary
+sw_client_core::UpdateChannel::Local: Local
+sw_client_core::UpdateChannel::Stable: Stable
+sw_client_core::UpdateChannel::Unknown: Unknown(String)
+sw_client_core::UpdateClientCatalogEntry.appcast: Option<String>
+sw_client_core::UpdateClientCatalogEntry.archive: String
+sw_client_core::UpdateClientCatalogEntry.archive_sha256: String
+sw_client_core::UpdateClientCatalogEntry.min_daemon_api: Option<u64>
+sw_client_core::UpdateClientCatalogEntry.version: String
+sw_client_core::UpdateClientCatalogEntry: struct UpdateClientCatalogEntry {}  #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+sw_client_core::UpdateState: enum UpdateState  #[derive(Clone, Debug, Eq, PartialEq)]
+sw_client_core::UpdateState: impl Default for UpdateState
+sw_client_core::UpdateState: impl Serialize for UpdateState
+sw_client_core::UpdateState: impl UpdateState :: fn as_str(&self) -> &str
+sw_client_core::UpdateState: impl fmt::Display for UpdateState
+sw_client_core::UpdateState: impl<'de> Deserialize<'de> for UpdateState
+sw_client_core::UpdateState::Applying: Applying
+sw_client_core::UpdateState::Available: Available
+sw_client_core::UpdateState::Error: Error
+sw_client_core::UpdateState::RolledBack: RolledBack
+sw_client_core::UpdateState::Staged: Staged
+sw_client_core::UpdateState::Staging: Staging
+sw_client_core::UpdateState::Unknown: Unknown(String)
+sw_client_core::UpdateState::UpToDate: UpToDate
+sw_client_core::UpdateState::WaitingForDrain: WaitingForDrain
+sw_client_core::UpdateStatusError.message: String
+sw_client_core::UpdateStatusError.reason: String
+sw_client_core::UpdateStatusError: struct UpdateStatusError {}  #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+sw_client_core::UpdatesConvergenceSnapshot.clients: Vec<ClientPresence>
+sw_client_core::UpdatesConvergenceSnapshot.cursor: Option<String>
+sw_client_core::UpdatesConvergenceSnapshot.host: Option<HostUpdateStatus>
+sw_client_core::UpdatesConvergenceSnapshot.ignored_rows: usize
+sw_client_core::UpdatesConvergenceSnapshot.quarantines: Vec<QuarantineRow>
+sw_client_core::UpdatesConvergenceSnapshot.snoozes: Vec<SnoozeRow>
+sw_client_core::UpdatesConvergenceSnapshot: impl UpdatesConvergenceSnapshot :: fn from_view_page(page: &ViewPage) -> Result<Self>
+sw_client_core::UpdatesConvergenceSnapshot: struct UpdatesConvergenceSnapshot {}  #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+sw_client_core::UpdatesSnapshot.age_ms: u64
+sw_client_core::UpdatesSnapshot.cached: bool
+sw_client_core::UpdatesSnapshot.clients: Vec<ClientPresence>
+sw_client_core::UpdatesSnapshot.continuation: Option<String>
+sw_client_core::UpdatesSnapshot.cursor: Option<String>
+sw_client_core::UpdatesSnapshot.fold: Option<String>
+sw_client_core::UpdatesSnapshot.host: Option<HostUpdateStatus>
+sw_client_core::UpdatesSnapshot.ignored_rows: usize
+sw_client_core::UpdatesSnapshot: impl UpdatesSnapshot :: fn from_view_page(page: &ViewPage) -> Result<Self>
+sw_client_core::UpdatesSnapshot: struct UpdatesSnapshot {}  #[derive(Clone, Debug, Default, Eq, PartialEq)]
+sw_client_core::VersionSkew.client_max: u32
+sw_client_core::VersionSkew.client_min: u32
+sw_client_core::VersionSkew.daemon_max: Option<u32>
+sw_client_core::VersionSkew.daemon_min: Option<u32>
+sw_client_core::VersionSkew.detail: String
+sw_client_core::VersionSkew.direction: SkewDirection
+sw_client_core::VersionSkew.sync_command: Option<&'static str>
+sw_client_core::VersionSkew: struct VersionSkew {}  #[derive(Clone, Debug, Eq, PartialEq)]
+sw_client_core::ViewPage.age_ms: u64
+sw_client_core::ViewPage.body: String
+sw_client_core::ViewPage.cached: bool
+sw_client_core::ViewPage.continuation: Option<String>
+sw_client_core::ViewPage.cursor: Option<String>
+sw_client_core::ViewPage.fold: Option<String>
+sw_client_core::ViewPage.name: String
+sw_client_core::ViewPage: struct ViewPage {}  #[derive(Clone, Debug, Eq, PartialEq, uniffi::Record)]
+sw_client_core::ViewRows.age_ms: u64
+sw_client_core::ViewRows.cached: bool
+sw_client_core::ViewRows.cursor: Option<String>
+sw_client_core::ViewRows.fold: Option<String>
+sw_client_core::ViewRows.partial: bool
+sw_client_core::ViewRows.rows: Vec<serde_json::Map<String, Value>>
+sw_client_core::ViewRows: struct ViewRows {}  #[derive(Clone, Debug, Eq, PartialEq)]
+sw_client_core::approve_intent_body: fn approve_intent_body(operation: &str, attempt: &str, always: bool) -> Value
+sw_client_core::assess_version_skew: fn assess_version_skew(info: &DaemonInfo) -> VersionSkew
+sw_client_core::assess_version_skew_for: fn assess_version_skew_for(client_min: u32, client_max: u32, info: &DaemonInfo) -> VersionSkew
+sw_client_core::canonical_json: fn canonical_json(text: String) -> Result<String>
+sw_client_core::compat: mod
+sw_client_core::compat::SYNC_COMMAND: const SYNC_COMMAND: &str = "sw admin update"
+sw_client_core::compat::SkewDirection: pub use sw_client_core::SkewDirection
+sw_client_core::compat::VersionSkew: pub use sw_client_core::VersionSkew
+sw_client_core::compat::assess_version_skew: pub use sw_client_core::assess_version_skew
+sw_client_core::compat::assess_version_skew_for: pub use sw_client_core::assess_version_skew_for
+sw_client_core::context: mod
+sw_client_core::context::is_all_contexts_view: fn is_all_contexts_view(name: &str) -> bool
+sw_client_core::context::valid_context_id: fn valid_context_id(raw: &str) -> bool
+sw_client_core::core: mod
+sw_client_core::core::CancelStatus: pub use sw_client_core::CancelStatus
+sw_client_core::core::CoreConfig: pub use sw_client_core::CoreConfig
+sw_client_core::core::Inner.all_contexts: AtomicBool
+sw_client_core::core::Inner.cfg: CoreConfig
+sw_client_core::core::Inner.context: RwLock<Option<String>>
+sw_client_core::core::Inner.in_flight: Mutex<HashSet<String>>
+sw_client_core::core::Inner.reconciling: AtomicBool
+sw_client_core::core::Inner.registry: Mutex<Option<RegistryCache>>
+sw_client_core::core::Inner.retry: RetryOwner
+sw_client_core::core::Inner.runtime: Runtime
+sw_client_core::core::Inner.schemas: Mutex<HashMap<String, Value>>
+sw_client_core::core::Inner.session: Session
+sw_client_core::core::Inner.store: Mutex<Store>
+sw_client_core::core::Inner.streams: Mutex<Vec<Weak<StreamShared>>>
+sw_client_core::core::Inner: impl Inner :: fn abandon(&self, operation: &str, consequence: &str) -> Result<Submission>
+sw_client_core::core::Inner: impl Inner :: fn active_context(&self) -> Option<String>
+sw_client_core::core::Inner: impl Inner :: fn all_contexts(&self) -> bool
+sw_client_core::core::Inner: impl Inner :: fn answer(&self, operation: &str, attempt: &str, arguments: &str) -> Result<Submission>
+sw_client_core::core::Inner: impl Inner :: fn answered(&self)
+sw_client_core::core::Inner: impl Inner :: fn cancel(&self, operation: &str) -> Result<CancelStatus>
+sw_client_core::core::Inner: impl Inner :: fn devices_focus(&self, remote: bool) -> Result<String>
+sw_client_core::core::Inner: impl Inner :: fn devices_permission(&self, kind: &str) -> Result<String>
+sw_client_core::core::Inner: impl Inner :: fn devices_screen_start(&self, peer: &str, source_mode: &str, allow_input: bool, viewer_node_id: Option<&str>) -> Result<String>
+sw_client_core::core::Inner: impl Inner :: fn devices_screen_stop(&self, peer: Option<&str>, session_id: Option<&str>) -> Result<String>
+sw_client_core::core::Inner: impl Inner :: fn devices_seats_json(&self) -> Result<String>
+sw_client_core::core::Inner: impl Inner :: fn devices_share(&self, peer: &str, edge: &str, enable_clipboard: bool) -> Result<String>
+sw_client_core::core::Inner: impl Inner :: fn devices_stop(&self, peer: Option<&str>, session_id: Option<&str>) -> Result<String>
+sw_client_core::core::Inner: impl Inner :: fn give_way(&self) -> Result<Submission>
+sw_client_core::core::Inner: impl Inner :: fn interrupt_streams(&self)
+sw_client_core::core::Inner: impl Inner :: fn lookup(&self, key: &str) -> Result<Option<IntentRecord>>
+sw_client_core::core::Inner: impl Inner :: fn migrate(&self, operation: &str, to: &str) -> Result<Submission>
+sw_client_core::core::Inner: impl Inner :: fn new_key(&self) -> String
+sw_client_core::core::Inner: impl Inner :: fn note_operation(&self, op: &OperationRecord)
+sw_client_core::core::Inner: impl Inner :: fn now(&self) -> i64
+sw_client_core::core::Inner: impl Inner :: fn open(cfg: CoreConfig, clock: Arc<dyn HostClock>) -> Result<Arc<Self>>
+sw_client_core::core::Inner: impl Inner :: fn open_system(cfg: CoreConfig) -> Result<Arc<Self>>
+sw_client_core::core::Inner: impl Inner :: fn operation(&self, id: &str) -> Result<OperationRecord>
+sw_client_core::core::Inner: impl Inner :: fn operation_raw(&self, id: &str) -> Result<OperationRecord>
+sw_client_core::core::Inner: impl Inner :: fn operation_with_hydrate(&self, id: &str, hydrate_max_bytes: Option<usize>) -> Result<OperationRecord>
+sw_client_core::core::Inner: impl Inner :: fn preview_url(&self, machine: &str, port: u16, instance: Option<&str>) -> Result<PreviewUrl>
+sw_client_core::core::Inner: impl Inner :: fn reconcile(&self) -> Result<Vec<ReconcileResult>>
+sw_client_core::core::Inner: impl Inner :: fn remember_daemon(&self, daemon: &DaemonInfo)
+sw_client_core::core::Inner: impl Inner :: fn save_draft(&self, capability: &str, arguments: &str, key: Option<String>) -> Result<IntentRecord>
+sw_client_core::core::Inner: impl Inner :: fn schema_in(&self, daemon: &DaemonInfo, capability: &str, arguments: &Value) -> Result<String>
+sw_client_core::core::Inner: impl Inner :: fn send(&self, record: IntentRecord, first: bool) -> Submission
+sw_client_core::core::Inner: impl Inner :: fn send_with(&self, record: IntentRecord, first: bool, arguments: Option<&str>) -> Submission
+sw_client_core::core::Inner: impl Inner :: fn send_with_context(&self, record: IntentRecord, first: bool, arguments: Option<&str>, context: Option<&str>) -> Submission
+sw_client_core::core::Inner: impl Inner :: fn set_all_contexts(&self, enabled: bool)
+sw_client_core::core::Inner: impl Inner :: fn set_context(&self, context: Option<&str>) -> Result<()>
+sw_client_core::core::Inner: impl Inner :: fn store(&self) -> MutexGuard<'_, Store>
+sw_client_core::core::Inner: impl Inner :: fn submit(&self, capability: &str, arguments: &str, key: Option<String>) -> Result<Submission>
+sw_client_core::core::Inner: impl Inner :: fn submit_in_context(&self, capability: &str, arguments: &str, key: Option<String>, context: Option<&str>) -> Result<Submission>
+sw_client_core::core::Inner: impl Inner :: fn trigger(&self, operation: &str) -> Result<Submission>
+sw_client_core::core::Inner: impl Inner :: fn undo(&self, operation: &str) -> Result<Submission>
+sw_client_core::core::Inner: impl Inner :: fn view(&self, name: &str, cursor: Option<&str>, rows: Option<u32>, bytes: Option<u32>) -> Result<ViewPage>
+sw_client_core::core::Inner: impl Inner :: fn view_of(&self, name: &str, subject: Option<&str>, cursor: Option<&str>, rows: Option<u32>, bytes: Option<u32>) -> Result<ViewPage>
+sw_client_core::core::Inner: impl Inner :: fn view_rows(&self, name: &str) -> Result<Vec<serde_json::Map<String, Value>>>
+sw_client_core::core::Inner: impl Inner :: fn view_rows_or_cached(&self, name: &str) -> Result<ViewRows>
+sw_client_core::core::Inner: impl Inner :: fn view_with(&self, name: &str, arguments: &[(String, String)], cursor: Option<&str>, rows: Option<u32>, bytes: Option<u32>) -> Result<ViewPage>
+sw_client_core::core::Inner: struct Inner {..}  #[derive(Debug)]
+sw_client_core::core::OperationRecord: pub use sw_client_core::OperationRecord
+sw_client_core::core::Outcome: pub use sw_client_core::Outcome
+sw_client_core::core::ReconcileReason: pub use sw_client_core::ReconcileReason
+sw_client_core::core::ReconcileResult: pub use sw_client_core::ReconcileResult
+sw_client_core::core::Refusal: pub use sw_client_core::Refusal
+sw_client_core::core::RegistryCache.daemon: String
+sw_client_core::core::RegistryCache.epoch: Option<i64>
+sw_client_core::core::RegistryCache.schema_in: HashMap<String, String>
+sw_client_core::core::RegistryCache: struct RegistryCache {}  #[derive(Debug)]
+sw_client_core::core::StreamListener: pub use sw_client_core::StreamListener
+sw_client_core::core::StreamShared.cancelled: AtomicBool
+sw_client_core::core::StreamShared.cursor: Mutex<Option<String>>
+sw_client_core::core::StreamShared.socket: Mutex<Option<UnixStream>>
+sw_client_core::core::StreamShared: impl StreamShared :: fn cancel(&self)
+sw_client_core::core::StreamShared: impl StreamShared :: fn interrupt(&self)
+sw_client_core::core::StreamShared: impl StreamShared :: fn is_cancelled(&self) -> bool
+sw_client_core::core::StreamShared: impl StreamShared :: fn wait_timeout(&self, delay: Duration) -> bool
+sw_client_core::core::StreamShared: struct StreamShared {..}  #[derive(Debug, Default)]
+sw_client_core::core::StreamState: pub use sw_client_core::StreamState
+sw_client_core::core::Submission: pub use sw_client_core::Submission
+sw_client_core::core::Subscription: pub use sw_client_core::Subscription
+sw_client_core::core::ViewPage: pub use sw_client_core::ViewPage
+sw_client_core::core::decode: fn decode<T: serde::de::DeserializeOwned>(what: &str, body: &[u8]) -> Result<T>
+sw_client_core::core::default_config: pub use sw_client_core::default_config
+sw_client_core::core::operation_record: fn operation_record(body: String) -> Result<OperationRecord>
+sw_client_core::core::parse_rfc3339: fn parse_rfc3339(text: &str) -> Option<i64>
+sw_client_core::core::rfc3339: fn rfc3339(ms: i64) -> String
+sw_client_core::core::terminal: fn terminal(state: OperationState) -> bool
+sw_client_core::core::valid_key: fn valid_key(key: &str) -> bool
+sw_client_core::default_config: fn default_config(socket_path: String, store_path: String, client: String) -> CoreConfig
+sw_client_core::deny_intent_body: fn deny_intent_body(operation: &str, attempt: &str) -> Value
+sw_client_core::error: mod
+sw_client_core::error::CoreError: pub use sw_client_core::CoreError
+sw_client_core::error::Result: type Result<T, E = CoreError> = std::result::Result<T, E>
+sw_client_core::fake: mod  #[cfg(feature = "fake-daemon")]
+sw_client_core::fake::DaemonCounters.effects: u64  #[cfg(feature = "fake-daemon")]
+sw_client_core::fake::DaemonCounters.epoch: i64  #[cfg(feature = "fake-daemon")]
+sw_client_core::fake::DaemonCounters.give_ways: u64  #[cfg(feature = "fake-daemon")]
+sw_client_core::fake::DaemonCounters.id: String  #[cfg(feature = "fake-daemon")]
+sw_client_core::fake::DaemonCounters.intents_posted: u64  #[cfg(feature = "fake-daemon")]
+sw_client_core::fake::DaemonCounters.lookups: u64  #[cfg(feature = "fake-daemon")]
+sw_client_core::fake::DaemonCounters.operations: u64  #[cfg(feature = "fake-daemon")]
+sw_client_core::fake::DaemonCounters.stream_afters: Vec<String>  #[cfg(feature = "fake-daemon")]
+sw_client_core::fake::DaemonCounters.unguarded: u64  #[cfg(feature = "fake-daemon")]
+sw_client_core::fake::DaemonCounters: struct DaemonCounters {}  #[cfg(feature = "fake-daemon")] #[derive(Clone, Debug, Eq, PartialEq, uniffi::Record)]
+sw_client_core::fake::FakeDaemon: impl Drop for FakeDaemon  #[cfg(feature = "fake-daemon")]
+sw_client_core::fake::FakeDaemon: impl FakeDaemon :: fn advance_journal(&self, entries: u32)  #[cfg(feature = "fake-daemon")]
+sw_client_core::fake::FakeDaemon: impl FakeDaemon :: fn apply(&self, fault: DaemonFault) -> Result<()>  #[cfg(feature = "fake-daemon")]
+sw_client_core::fake::FakeDaemon: impl FakeDaemon :: fn counters(&self) -> DaemonCounters  #[cfg(feature = "fake-daemon")]
+sw_client_core::fake::FakeDaemon: impl FakeDaemon :: fn delivered(&self) -> Vec<FakeIntent>  #[cfg(feature = "fake-daemon")]
+sw_client_core::fake::FakeDaemon: impl FakeDaemon :: fn expire(&self, operation: String)  #[cfg(feature = "fake-daemon")]
+sw_client_core::fake::FakeDaemon: impl FakeDaemon :: fn finish(&self, operation: String, state: String, result: String) -> Result<()>  #[cfg(feature = "fake-daemon")]
+sw_client_core::fake::FakeDaemon: impl FakeDaemon :: fn output_reads(&self) -> Vec<FakeOutputRead>  #[cfg(feature = "fake-daemon")]
+sw_client_core::fake::FakeDaemon: impl FakeDaemon :: fn publish_view(&self, name: String, subject: Option<String>, body: String) -> Result<()>  #[cfg(feature = "fake-daemon")]
+sw_client_core::fake::FakeDaemon: impl FakeDaemon :: fn raise(&self, operation: String, row: String) -> Result<()>  #[cfg(feature = "fake-daemon")]
+sw_client_core::fake::FakeDaemon: impl FakeDaemon :: fn serve_output(&self, machine: String, bodies: Vec<String>)  #[cfg(feature = "fake-daemon")]
+sw_client_core::fake::FakeDaemon: impl FakeDaemon :: fn serve_view(&self, name: String, subject: Option<String>, body: String) -> Result<()>  #[cfg(feature = "fake-daemon")]
+sw_client_core::fake::FakeDaemon: impl FakeDaemon :: fn start(socket_path: String, root: String, setup: FixtureSetup, clock: Arc<dyn HostClock>) -> Result<Arc<Self>>  #[cfg(feature = "fake-daemon")]
+sw_client_core::fake::FakeDaemon: impl FakeDaemon :: fn stop(&self)  #[cfg(feature = "fake-daemon")]
+sw_client_core::fake::FakeDaemon: impl FakeDaemon :: fn wait(&self, bound: Duration, mut done: impl FnMut(&FakeSeen<'_>) -> bool) -> bool  #[cfg(feature = "fake-daemon")]
+sw_client_core::fake::FakeDaemon: impl std::fmt::Debug for FakeDaemon  #[cfg(feature = "fake-daemon")]
+sw_client_core::fake::FakeDaemon: struct FakeDaemon {..}  #[cfg(feature = "fake-daemon")] #[derive(uniffi::Object)]
+sw_client_core::fake::FakeIntent.arguments: String  #[cfg(feature = "fake-daemon")]
+sw_client_core::fake::FakeIntent.capability: String  #[cfg(feature = "fake-daemon")]
+sw_client_core::fake::FakeIntent.key: String  #[cfg(feature = "fake-daemon")]
+sw_client_core::fake::FakeIntent.operation: String  #[cfg(feature = "fake-daemon")]
+sw_client_core::fake::FakeIntent: struct FakeIntent {}  #[cfg(feature = "fake-daemon")] #[derive(Clone, Debug, Eq, PartialEq, uniffi::Record)]
+sw_client_core::fake::FakeOutputRead.components: Option<String>  #[cfg(feature = "fake-daemon")]
+sw_client_core::fake::FakeOutputRead.cursor: Option<String>  #[cfg(feature = "fake-daemon")]
+sw_client_core::fake::FakeOutputRead.delegation: Option<String>  #[cfg(feature = "fake-daemon")]
+sw_client_core::fake::FakeOutputRead.filter: Option<String>  #[cfg(feature = "fake-daemon")]
+sw_client_core::fake::FakeOutputRead.follow: bool  #[cfg(feature = "fake-daemon")]
+sw_client_core::fake::FakeOutputRead.machine: String  #[cfg(feature = "fake-daemon")]
+sw_client_core::fake::FakeOutputRead: struct FakeOutputRead {}  #[cfg(feature = "fake-daemon")] #[derive(Clone, Debug, Eq, PartialEq, uniffi::Record)]
+sw_client_core::fake::LIFECYCLE: const LIFECYCLE: [&str; 3] = [sw_names::MACHINE_CREATE_V1, sw_names::MACHINE_PROVISION_V1, sw_names::MACHINE_REFRESH_V1]  #[cfg(feature = "fake-daemon")]
+sw_client_core::fake::fake_lifecycle_schema: fn fake_lifecycle_schema(capability: String) -> String  #[cfg(feature = "fake-daemon")]
+sw_client_core::fake::fake_schema: fn fake_schema(capability: String) -> String  #[cfg(feature = "fake-daemon")]
+sw_client_core::fake::kernel_schema: fn kernel_schema(capability: &str) -> Value  #[cfg(feature = "fake-daemon")]
+sw_client_core::fake::lifecycle_schema: fn lifecycle_schema(capability: &str) -> Value  #[cfg(feature = "fake-daemon")]
+sw_client_core::fake::observation_write_schema: fn observation_write_schema(capability: &str) -> Option<Value>  #[cfg(feature = "fake-daemon")]
+sw_client_core::fake::open_schema: fn open_schema(capability: &str) -> Value  #[cfg(feature = "fake-daemon")]
+sw_client_core::fake::settle: fn settle(fake: &FakeDaemon, id: &str, state_name: &str)  #[cfg(feature = "fake-daemon")]
+sw_client_core::fake::transition_schema: fn transition_schema(capability: &str) -> Value  #[cfg(feature = "fake-daemon")]
+sw_client_core::fake::waiting: mod  #[cfg(feature = "fake-daemon")]
+sw_client_core::fake::waiting::FakeSeen.counters: &'a DaemonCounters  #[cfg(feature = "fake-daemon")]
+sw_client_core::fake::waiting::FakeSeen.output_reads: &'a [FakeOutputRead]  #[cfg(feature = "fake-daemon")]
+sw_client_core::fake::waiting::FakeSeen: struct FakeSeen<'a> {}  #[cfg(feature = "fake-daemon")] #[derive(Debug)]
+sw_client_core::fixture: mod  #[cfg(feature = "fake-daemon")]
+sw_client_core::fixture::ClientAction: enum ClientAction  #[cfg(feature = "fake-daemon")] #[derive(Clone, Debug, Eq, PartialEq, uniffi::Enum)]
+sw_client_core::fixture::ClientAction::Cancel: Cancel { key: String }  #[cfg(feature = "fake-daemon")]
+sw_client_core::fixture::ClientAction::Probe: Probe  #[cfg(feature = "fake-daemon")]
+sw_client_core::fixture::ClientAction::Reconcile: Reconcile  #[cfg(feature = "fake-daemon")]
+sw_client_core::fixture::ClientAction::Restart: Restart  #[cfg(feature = "fake-daemon")]
+sw_client_core::fixture::ClientAction::SaveDraft: SaveDraft { key: String, capability: String, arguments: String }  #[cfg(feature = "fake-daemon")]
+sw_client_core::fixture::ClientAction::Submit: Submit { key: String, capability: String, arguments: String }  #[cfg(feature = "fake-daemon")]
+sw_client_core::fixture::ClientAction::SubmitSame: SubmitSame { key: String }  #[cfg(feature = "fake-daemon")]
+sw_client_core::fixture::ClientFixture.name: String  #[cfg(feature = "fake-daemon")]
+sw_client_core::fixture::ClientFixture.setup: FixtureSetup  #[cfg(feature = "fake-daemon")]
+sw_client_core::fixture::ClientFixture.steps: Vec<FixtureStep>  #[cfg(feature = "fake-daemon")]
+sw_client_core::fixture::ClientFixture: struct ClientFixture {}  #[cfg(feature = "fake-daemon")] #[derive(Clone, Debug, Eq, PartialEq, uniffi::Record)]
+sw_client_core::fixture::DaemonFault: enum DaemonFault  #[cfg(feature = "fake-daemon")] #[derive(Clone, Debug, Eq, PartialEq, uniffi::Enum)]
+sw_client_core::fixture::DaemonFault::DropAfterAccepted: DropAfterAccepted  #[cfg(feature = "fake-daemon")]
+sw_client_core::fixture::DaemonFault::DropBeforeAccepted: DropBeforeAccepted  #[cfg(feature = "fake-daemon")]
+sw_client_core::fixture::DaemonFault::Heal: Heal  #[cfg(feature = "fake-daemon")]
+sw_client_core::fixture::DaemonFault::Partition: Partition  #[cfg(feature = "fake-daemon")]
+sw_client_core::fixture::DaemonFault::Replace: Replace { id: String, epoch: i64 }  #[cfg(feature = "fake-daemon")]
+sw_client_core::fixture::DaemonFault::Restart: Restart { epoch: i64 }  #[cfg(feature = "fake-daemon")]
+sw_client_core::fixture::Expectation.daemon: Option<ExpectedDaemon>  #[cfg(feature = "fake-daemon")]
+sw_client_core::fixture::Expectation.drafts: Option<u32>  #[cfg(feature = "fake-daemon")]
+sw_client_core::fixture::Expectation.intents: Vec<ExpectedIntent>  #[cfg(feature = "fake-daemon")]
+sw_client_core::fixture::Expectation.new_operation: Option<bool>  #[cfg(feature = "fake-daemon")]
+sw_client_core::fixture::Expectation.outcome: Option<Outcome>  #[cfg(feature = "fake-daemon")]
+sw_client_core::fixture::Expectation.reason: Option<ReconcileReason>  #[cfg(feature = "fake-daemon")]
+sw_client_core::fixture::Expectation.session: Option<ExpectedSession>  #[cfg(feature = "fake-daemon")]
+sw_client_core::fixture::Expectation: struct Expectation {}  #[cfg(feature = "fake-daemon")] #[derive(Clone, Debug, Default, Eq, PartialEq, uniffi::Record)]
+sw_client_core::fixture::ExpectedDaemon.effects: Option<u64>  #[cfg(feature = "fake-daemon")]
+sw_client_core::fixture::ExpectedDaemon.epoch: Option<i64>  #[cfg(feature = "fake-daemon")]
+sw_client_core::fixture::ExpectedDaemon.id: Option<String>  #[cfg(feature = "fake-daemon")]
+sw_client_core::fixture::ExpectedDaemon.intents_posted: Option<u64>  #[cfg(feature = "fake-daemon")]
+sw_client_core::fixture::ExpectedDaemon.lookups: Option<u64>  #[cfg(feature = "fake-daemon")]
+sw_client_core::fixture::ExpectedDaemon.operations: Option<u64>  #[cfg(feature = "fake-daemon")]
+sw_client_core::fixture::ExpectedDaemon.unguarded: Option<u64>  #[cfg(feature = "fake-daemon")]
+sw_client_core::fixture::ExpectedDaemon: struct ExpectedDaemon {}  #[cfg(feature = "fake-daemon")] #[derive(Clone, Debug, Default, Eq, PartialEq, uniffi::Record)]
+sw_client_core::fixture::ExpectedIntent.authority: Option<String>  #[cfg(feature = "fake-daemon")]
+sw_client_core::fixture::ExpectedIntent.key: String  #[cfg(feature = "fake-daemon")]
+sw_client_core::fixture::ExpectedIntent.operation: Option<String>  #[cfg(feature = "fake-daemon")]
+sw_client_core::fixture::ExpectedIntent.parent: Option<String>  #[cfg(feature = "fake-daemon")]
+sw_client_core::fixture::ExpectedIntent.state: IntentState  #[cfg(feature = "fake-daemon")]
+sw_client_core::fixture::ExpectedIntent: struct ExpectedIntent {}  #[cfg(feature = "fake-daemon")] #[derive(Clone, Debug, Eq, PartialEq, uniffi::Record)]
+sw_client_core::fixture::ExpectedSession.daemon: Option<String>  #[cfg(feature = "fake-daemon")]
+sw_client_core::fixture::ExpectedSession.epoch: Option<i64>  #[cfg(feature = "fake-daemon")]
+sw_client_core::fixture::ExpectedSession: struct ExpectedSession {}  #[cfg(feature = "fake-daemon")] #[derive(Clone, Debug, Default, Eq, PartialEq, uniffi::Record)]
+sw_client_core::fixture::FixtureSamples.daemon: String  #[cfg(feature = "fake-daemon")]
+sw_client_core::fixture::FixtureSamples.journal: String  #[cfg(feature = "fake-daemon")]
+sw_client_core::fixture::FixtureSamples.machines: String  #[cfg(feature = "fake-daemon")]
+sw_client_core::fixture::FixtureSamples.operation: String  #[cfg(feature = "fake-daemon")]
+sw_client_core::fixture::FixtureSamples.registry: String  #[cfg(feature = "fake-daemon")]
+sw_client_core::fixture::FixtureSamples: struct FixtureSamples {}  #[cfg(feature = "fake-daemon")] #[derive(Clone, Debug, Eq, PartialEq, uniffi::Record)]
+sw_client_core::fixture::FixtureSetup.build: String  #[cfg(feature = "fake-daemon")]
+sw_client_core::fixture::FixtureSetup.client: String  #[cfg(feature = "fake-daemon")]
+sw_client_core::fixture::FixtureSetup.clock_ms: i64  #[cfg(feature = "fake-daemon")]
+sw_client_core::fixture::FixtureSetup.daemon_id: String  #[cfg(feature = "fake-daemon")]
+sw_client_core::fixture::FixtureSetup.epoch: i64  #[cfg(feature = "fake-daemon")]
+sw_client_core::fixture::FixtureSetup.receipt_ttl_ms: u64  #[cfg(feature = "fake-daemon")]
+sw_client_core::fixture::FixtureSetup.samples: FixtureSamples  #[cfg(feature = "fake-daemon")]
+sw_client_core::fixture::FixtureSetup: struct FixtureSetup {}  #[cfg(feature = "fake-daemon")] #[derive(Clone, Debug, Eq, PartialEq, uniffi::Record)]
+sw_client_core::fixture::FixtureStep.advance_ms: u64  #[cfg(feature = "fake-daemon")]
+sw_client_core::fixture::FixtureStep.client: Vec<ClientAction>  #[cfg(feature = "fake-daemon")]
+sw_client_core::fixture::FixtureStep.daemon: Vec<DaemonFault>  #[cfg(feature = "fake-daemon")]
+sw_client_core::fixture::FixtureStep.expect: Expectation  #[cfg(feature = "fake-daemon")]
+sw_client_core::fixture::FixtureStep.name: String  #[cfg(feature = "fake-daemon")]
+sw_client_core::fixture::FixtureStep.then: Vec<DaemonFault>  #[cfg(feature = "fake-daemon")]
+sw_client_core::fixture::FixtureStep: struct FixtureStep {}  #[cfg(feature = "fake-daemon")] #[derive(Clone, Debug, Eq, PartialEq, uniffi::Record)]
+sw_client_core::fixture::load_client_fixture: fn load_client_fixture(path: String) -> Result<ClientFixture>  #[cfg(feature = "fake-daemon")]
+sw_client_core::fixture::parse_client_fixture: fn parse_client_fixture(text: &str) -> Result<ClientFixture>  #[cfg(feature = "fake-daemon")]
+sw_client_core::fleet_convergence: mod
+sw_client_core::fleet_convergence::DECISIONS_VIEW: pub use sw_client_core::DECISIONS_VIEW
+sw_client_core::fleet_convergence::FleetConvergenceTree: pub use sw_client_core::FleetConvergenceTree
+sw_client_core::fleet_convergence::MACHINES_VIEW: pub use sw_client_core::MACHINES_VIEW
+sw_client_core::fleet_convergence::PEERS_VIEW: pub use sw_client_core::PEERS_VIEW
+sw_client_core::fleet_convergence::PeerBundle: pub use sw_client_core::PeerBundle
+sw_client_core::fleet_convergence::PeerClaimV2: pub use sw_client_core::PeerClaimV2
+sw_client_core::fleet_convergence::PeerConvergenceNode: pub use sw_client_core::PeerConvergenceNode
+sw_client_core::fleet_convergence::PeerNodeRole: pub use sw_client_core::PeerNodeRole
+sw_client_core::fleet_convergence::PeerProtocols: pub use sw_client_core::PeerProtocols
+sw_client_core::fleet_convergence::PeerRelease: pub use sw_client_core::PeerRelease
+sw_client_core::fleet_convergence::PeerRow: pub use sw_client_core::PeerRow
+sw_client_core::fleet_convergence::PeerUpdateStatus: pub use sw_client_core::PeerUpdateStatus
+sw_client_core::fleet_convergence::PendingDecision: pub use sw_client_core::PendingDecision
+sw_client_core::fleet_convergence::QuarantineRow: pub use sw_client_core::QuarantineRow
+sw_client_core::fleet_convergence::RiskTierAutonomy: pub use sw_client_core::RiskTierAutonomy
+sw_client_core::fleet_convergence::RiskTierAutonomyConfig: pub use sw_client_core::RiskTierAutonomyConfig
+sw_client_core::fleet_convergence::SandboxConvergenceNode: pub use sw_client_core::SandboxConvergenceNode
+sw_client_core::fleet_convergence::SnoozeRow: pub use sw_client_core::SnoozeRow
+sw_client_core::fleet_convergence::UpdatesConvergenceSnapshot: pub use sw_client_core::UpdatesConvergenceSnapshot
+sw_client_core::fleet_convergence::approve_intent_body: pub use sw_client_core::approve_intent_body
+sw_client_core::fleet_convergence::deny_intent_body: pub use sw_client_core::deny_intent_body
+sw_client_core::fleet_convergence::snooze_intent_body: pub use sw_client_core::snooze_intent_body
+sw_client_core::http: mod
+sw_client_core::http::ALL_CONTEXTS_HEADER: const ALL_CONTEXTS_HEADER: &str = "X-Sw-All-Contexts"
+sw_client_core::http::API_HEADER: const API_HEADER: &str = "X-Sw-API"
+sw_client_core::http::CONTEXT_HEADER: const CONTEXT_HEADER: &str = "X-Sw-Context"
+sw_client_core::http::HttpError: enum HttpError  #[derive(Debug)]
+sw_client_core::http::HttpError: impl std::fmt::Display for HttpError
+sw_client_core::http::HttpError::Connect: Connect(io::Error)
+sw_client_core::http::HttpError::Lost: Lost(io::Error)
+sw_client_core::http::HttpError::Malformed: Malformed(String)
+sw_client_core::http::Response.body: Vec<u8>
+sw_client_core::http::Response.headers: Vec<(String, String)>
+sw_client_core::http::Response.status: u16
+sw_client_core::http::Response: impl Response :: fn header(&self, name: &str) -> Option<&str>
+sw_client_core::http::Response: struct Response {}  #[derive(Clone, Debug)]
+sw_client_core::http::Streaming.body: Box<dyn BufRead + Send>
+sw_client_core::http::Streaming.headers: Vec<(String, String)>
+sw_client_core::http::Streaming.socket: UnixStream
+sw_client_core::http::Streaming.status: u16
+sw_client_core::http::Streaming: impl std::fmt::Debug for Streaming
+sw_client_core::http::Streaming: struct Streaming {}
+sw_client_core::http::body_reader: fn body_reader<R: BufRead + Send + 'static>(reader: R, headers: &[(String, String)]) -> Box<dyn Read + Send>
+sw_client_core::http::escape: fn escape(text: &str) -> String
+sw_client_core::http::header: fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str>
+sw_client_core::http::read_headers: fn read_headers<R: BufRead>(reader: &mut R) -> Result<Vec<(String, String)>, HttpError>
+sw_client_core::http::read_response_head: fn read_response_head<R: BufRead>(reader: &mut R) -> Result<(u16, Vec<(String, String)>), HttpError>
+sw_client_core::http::request: fn request(socket: &Path, method: &str, target: &str, body: Option<&[u8]>, timeout: Duration) -> Result<Response, HttpError>
+sw_client_core::http::request_with_headers: fn request_with_headers(socket: &Path, method: &str, target: &str, body: Option<&[u8]>, extra: &[(&str, &str)], timeout: Duration) -> Result<Response, HttpError>
+sw_client_core::http::stream: fn stream(socket: &Path, target: &str, timeout: Duration, idle: Duration) -> Result<Streaming, HttpError>
+sw_client_core::http::stream_with_headers: fn stream_with_headers(socket: &Path, target: &str, extra: &[(&str, &str)], timeout: Duration, idle: Duration) -> Result<Streaming, HttpError>
+sw_client_core::intents: mod
+sw_client_core::intents::check_schema: fn check_schema(capability: &str, schema: &Value, arguments: &Value) -> Result<()>
+sw_client_core::json_digest: fn json_digest(text: String) -> Result<String>
+sw_client_core::operations: mod
+sw_client_core::operations::ABANDON: const ABANDON: &str = sw_names::KERNEL_OPERATION_ABANDON_V1
+sw_client_core::operations::ANSWER: const ANSWER: &str = sw_names::KERNEL_OPERATION_ANSWER_V1
+sw_client_core::operations::CANCEL: const CANCEL: &str = sw_names::KERNEL_OPERATION_CANCEL_V1
+sw_client_core::operations::DEFAULT_HYDRATE_MAX_BYTES: const DEFAULT_HYDRATE_MAX_BYTES: usize = 4 * 1024 * 1024
+sw_client_core::operations::GIVE_WAY: const GIVE_WAY: &str = sw_names::KERNEL_OPERATION_GIVE_WAY_V1
+sw_client_core::operations::MIGRATE: const MIGRATE: &str = "kernel.operation.migrate.v1"
+sw_client_core::operations::TRIGGER: const TRIGGER: &str = sw_names::KERNEL_OPERATION_TRIGGER_V1
+sw_client_core::operations::UNDO: const UNDO: &str = sw_names::KERNEL_OPERATION_UNDO_V1
+sw_client_core::output: mod
+sw_client_core::output::OutputEnd: pub use sw_client_core::OutputEnd
+sw_client_core::output::OutputListener: pub use sw_client_core::OutputListener
+sw_client_core::output::OutputQuery: pub use sw_client_core::OutputQuery
+sw_client_core::output::RawOutput: pub use sw_client_core::RawOutput
+sw_client_core::output::spawn: fn spawn(inner: Arc<Inner>, machine: String, query: OutputQuery, listener: Arc<dyn OutputListener>) -> Result<Arc<RawOutput>>
+sw_client_core::parse_reload_signal: fn parse_reload_signal(payload: &str) -> Option<ClientReloadSignal>
+sw_client_core::preview: mod
+sw_client_core::preview::PreviewUrl: pub use sw_client_core::PreviewUrl
+sw_client_core::runtime: mod
+sw_client_core::runtime::HostClock: pub use sw_client_core::HostClock
+sw_client_core::runtime::Jitter: trait Jitter: Send + Sync
+sw_client_core::runtime::Jitter: trait item fn next(&self) -> f64
+sw_client_core::runtime::RandomJitter: impl Jitter for RandomJitter
+sw_client_core::runtime::RandomJitter: impl RandomJitter :: fn new(seed: Option<u64>) -> Self
+sw_client_core::runtime::RandomJitter: struct RandomJitter(..)  #[derive(Debug)]
+sw_client_core::runtime::Runtime.clock: Arc<dyn HostClock>
+sw_client_core::runtime::Runtime.jitter: Arc<dyn Jitter>
+sw_client_core::runtime::Runtime.system_clock: bool
+sw_client_core::runtime::Runtime: impl Runtime :: fn now_ms(&self) -> i64
+sw_client_core::runtime::Runtime: impl std::fmt::Debug for Runtime
+sw_client_core::runtime::Runtime: struct Runtime {}  #[derive(Clone)]
+sw_client_core::runtime::SystemClock: pub use sw_client_core::SystemClock
+sw_client_core::session: mod
+sw_client_core::session::Backoff: impl Backoff :: fn attempt(&self) -> u32
+sw_client_core::session::Backoff: impl Backoff :: fn failure(&mut self, now: i64, jitter: f64) -> Duration
+sw_client_core::session::Backoff: impl Backoff :: fn new(policy: RetryPolicy) -> Self
+sw_client_core::session::Backoff: impl Backoff :: fn success(&mut self, now: i64) -> bool
+sw_client_core::session::Backoff: struct Backoff {..}  #[derive(Debug)]
+sw_client_core::session::CONTRACT_VERSION: pub use sw_contract::CONTRACT_VERSION
+sw_client_core::session::RetryOwner: impl RetryOwner :: fn attempt(&self) -> u32
+sw_client_core::session::RetryOwner: impl RetryOwner :: fn failed(&self) -> Duration
+sw_client_core::session::RetryOwner: impl RetryOwner :: fn new(policy: RetryPolicy, runtime: Runtime) -> Self
+sw_client_core::session::RetryOwner: impl RetryOwner :: fn succeeded(&self) -> bool
+sw_client_core::session::RetryOwner: impl RetryOwner :: fn wait(&self, delay: Duration)
+sw_client_core::session::RetryOwner: impl RetryOwner :: fn wait_cancelable(&self, delay: Duration, shared: &StreamShared)
+sw_client_core::session::RetryOwner: struct RetryOwner {..}  #[derive(Debug)]
+sw_client_core::session::RetryPolicy: pub use sw_client_core::RetryPolicy
+sw_client_core::session::Session: impl Session :: fn current(&self) -> Option<DaemonInfo>
+sw_client_core::session::Session: impl Session :: fn daemon(&self, now: i64) -> Result<DaemonInfo>
+sw_client_core::session::Session: impl Session :: fn forget(&self)
+sw_client_core::session::Session: impl Session :: fn json(&self, method: &str, target: &str, body: Option<&[u8]>) -> Result<(Response, Value)>
+sw_client_core::session::Session: impl Session :: fn json_with_headers(&self, method: &str, target: &str, body: Option<&[u8]>, extra: &[(&str, &str)]) -> Result<(Response, Value)>
+sw_client_core::session::Session: impl Session :: fn negotiate(&self, now: i64) -> Result<DaemonInfo>
+sw_client_core::session::Session: impl Session :: fn new(socket: PathBuf, timeout: Duration) -> Self
+sw_client_core::session::Session: impl Session :: fn raw(&self, method: &str, target: &str, body: Option<&[u8]>) -> std::result::Result<Response, HttpError>
+sw_client_core::session::Session: impl Session :: fn raw_with_headers(&self, method: &str, target: &str, body: Option<&[u8]>, extra: &[(&str, &str)]) -> std::result::Result<Response, HttpError>
+sw_client_core::session::Session: impl Session :: fn socket(&self) -> &Path
+sw_client_core::session::Session: impl Session :: fn timeout(&self) -> Duration
+sw_client_core::session::Session: impl Session :: fn unreachable(&self, e: &HttpError) -> CoreError
+sw_client_core::session::Session: struct Session {..}  #[derive(Debug)]
+sw_client_core::session::answer: fn answer(response: &Response) -> Result<Value>
+sw_client_core::session::check_contract: fn check_contract(body: &Value) -> Result<()>
+sw_client_core::session::parse_daemon: fn parse_daemon(body: &[u8], now: i64) -> Result<DaemonInfo>
+sw_client_core::session::refusal: fn refusal(response: &Response) -> CoreError
+sw_client_core::snooze_intent_body: fn snooze_intent_body(operation: &str, duration_seconds: Option<u64>, reason: Option<&str>) -> Value
+sw_client_core::sse: mod
+sw_client_core::sse::Frame: pub use sw_client_core::Frame
+sw_client_core::sse::Parser: impl Parser :: fn last_id(&self) -> Option<&str>
+sw_client_core::sse::Parser: impl Parser :: fn line(&mut self, line: &str) -> Option<Frame>
+sw_client_core::sse::Parser: struct Parser {..}  #[derive(Debug, Default)]
+sw_client_core::store: mod
+sw_client_core::store::CATALOGUE: const CATALOGUE: Catalogue = Catalogue::new(&[INTENTS, VIEWS, DAEMON])
+sw_client_core::store::CachedView.body: String
+sw_client_core::store::CachedView.fetched_ms: i64
+sw_client_core::store::CachedView: struct CachedView {}  #[derive(Clone, Debug)]
+sw_client_core::store::DaemonInfo: pub use sw_client_core::DaemonInfo
+sw_client_core::store::IntentRecord: pub use sw_client_core::IntentRecord
+sw_client_core::store::IntentState: pub use sw_client_core::IntentState
+sw_client_core::store::Store: impl Store :: fn all(&self) -> Result<Vec<IntentRecord>>
+sw_client_core::store::Store: impl Store :: fn cache_view(&mut self, name: &str, page: &str, cursor: Option<&str>, fold: Option<&str>, body: &str, now: i64) -> Result<()>
+sw_client_core::store::Store: impl Store :: fn cached_fold(&self, name: &str) -> Result<Option<String>>
+sw_client_core::store::Store: impl Store :: fn cached_view(&self, name: &str, page: &str) -> Result<Option<CachedView>>
+sw_client_core::store::Store: impl Store :: fn daemon(&self, socket: &str) -> Result<Option<DaemonInfo>>
+sw_client_core::store::Store: impl Store :: fn delete_draft(&mut self, key: &str) -> Result<bool>
+sw_client_core::store::Store: impl Store :: fn forget_view(&mut self, name: &str) -> Result<()>
+sw_client_core::store::Store: impl Store :: fn get(&self, parent: Option<&str>, key: &str) -> Result<Option<IntentRecord>>
+sw_client_core::store::Store: impl Store :: fn in_state(&self, state: IntentState) -> Result<Vec<IntentRecord>>
+sw_client_core::store::Store: impl Store :: fn open(path: &Path) -> Result<Self>
+sw_client_core::store::Store: impl Store :: fn put(&mut self, r: &IntentRecord) -> Result<()>
+sw_client_core::store::Store: impl Store :: fn put_daemon(&mut self, socket: &str, d: &DaemonInfo) -> Result<()>
+sw_client_core::store::Store: impl Store :: fn set_state(&mut self, parent: Option<&str>, key: &str, state: IntentState, operation: Option<&str>, detail: Option<&str>) -> Result<()>
+sw_client_core::store::Store: struct Store {..}  #[derive(Debug)]
+sw_client_core::updates: mod
+sw_client_core::updates::CLIENT_RELOAD_REQUESTED: const CLIENT_RELOAD_REQUESTED: &str = "client.reload_requested"
+sw_client_core::updates::ClientPresence: pub use sw_client_core::ClientPresence
+sw_client_core::updates::ClientPresenceInput: pub use sw_client_core::ClientPresenceInput
+sw_client_core::updates::ClientReloadSignal: pub use sw_client_core::ClientReloadSignal
+sw_client_core::updates::HostUpdateStatus: pub use sw_client_core::HostUpdateStatus
+sw_client_core::updates::UPDATES_VIEW: const UPDATES_VIEW: &str = "updates"
+sw_client_core::updates::UpdateChannel: pub use sw_client_core::UpdateChannel
+sw_client_core::updates::UpdateClientCatalogEntry: pub use sw_client_core::UpdateClientCatalogEntry
+sw_client_core::updates::UpdateState: pub use sw_client_core::UpdateState
+sw_client_core::updates::UpdateStatusError: pub use sw_client_core::UpdateStatusError
+sw_client_core::updates::UpdatesSnapshot: pub use sw_client_core::UpdatesSnapshot
+sw_client_core::updates::parse_reload_signal: pub use sw_client_core::parse_reload_signal
+sw_client_core::views: mod
+sw_client_core::views::REGISTRY: const REGISTRY: &str = "registry"
+sw_client_core::views::Target: enum Target  #[derive(Clone, Debug)]
+sw_client_core::views::Target::Operation: Operation(String)
+sw_client_core::views::Target::View: View(String)
+sw_client_core::views::ViewRows: pub use sw_client_core::ViewRows
+sw_client_core::views::spawn: fn spawn(inner: Arc<Inner>, target: Target, from: Option<String>, listener: Arc<dyn StreamListener>) -> Arc<Subscription>

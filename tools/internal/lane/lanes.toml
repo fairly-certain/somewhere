@@ -127,6 +127,9 @@ paths = [
     "docs/proposals/forge/core-platform/implementation-log/",
     "docs/proposals/forge/core-platform/findings.md",
     "docs/proposals/forge/core-platform/implementation-log.md",
+    # Public API snapshot of sw-client-core (Rule 13): updated by core on initial snapshot and
+    # by interfaces whenever clients/core changes its public surface (W0-05).
+    "testing/boundary/api/sw-client-core.txt",
     # Generated from contract/openapi.yaml: the lane that changes the contract regenerates them.
     "clients/cli/pkg/contract/*.gen.go",
     # Generated from the capability registry: a family that changes a verb regenerates them.
