@@ -75,6 +75,8 @@ sw_client_core::Core: impl Core :: fn discard_draft(&self, key: String) -> Resul
 sw_client_core::Core: impl Core :: fn events(&self, operation: String, after: Option<String>, listener: Arc<dyn StreamListener>) -> Arc<Subscription>
 sw_client_core::Core: impl Core :: fn fleet_convergence_tree(&self, now_ms: Option<i64>) -> Result<FleetConvergenceTree>
 sw_client_core::Core: impl Core :: fn give_way(&self) -> Result<Submission>
+sw_client_core::Core: impl Core :: fn host_tailscale_reauth(&self) -> Result<String>
+sw_client_core::Core: impl Core :: fn host_tailscale_status_json(&self) -> Result<String>
 sw_client_core::Core: impl Core :: fn intents(&self) -> Result<Vec<IntentRecord>>
 sw_client_core::Core: impl Core :: fn lookup(&self, key: String) -> Result<Option<IntentRecord>>
 sw_client_core::Core: impl Core :: fn migrate(&self, operation: String, to: String) -> Result<Submission>
@@ -543,6 +545,8 @@ sw_client_core::core::Inner: impl Inner :: fn devices_seats_json(&self) -> Resul
 sw_client_core::core::Inner: impl Inner :: fn devices_share(&self, peer: &str, edge: &str, enable_clipboard: bool) -> Result<String>
 sw_client_core::core::Inner: impl Inner :: fn devices_stop(&self, peer: Option<&str>, session_id: Option<&str>) -> Result<String>
 sw_client_core::core::Inner: impl Inner :: fn give_way(&self) -> Result<Submission>
+sw_client_core::core::Inner: impl Inner :: fn host_tailscale_reauth(&self) -> Result<String>
+sw_client_core::core::Inner: impl Inner :: fn host_tailscale_status_json(&self) -> Result<String>
 sw_client_core::core::Inner: impl Inner :: fn interrupt_streams(&self)
 sw_client_core::core::Inner: impl Inner :: fn lookup(&self, key: &str) -> Result<Option<IntentRecord>>
 sw_client_core::core::Inner: impl Inner :: fn migrate(&self, operation: &str, to: &str) -> Result<Submission>
