@@ -1,0 +1,41 @@
+# Wave 5 agentic VPN/gateway planted-fault diagnosis evaluation suite.
+# Zero-cost ($0) deterministic grader self-check + Tier 2 live read-only diagnosis tasks.
+schema: forge-eval.suite.v1
+name: vpn-diagnosis
+tiers: [2]
+budget:
+  max_usd: 0.0
+  max_wall_seconds: 120
+runner: evals/scripts/vpn-diagnosis-selftest.sh
+
+modes:
+  selftest:
+    description: >
+      Deterministic $0 grader verification running all four vpn-diagnosis task graders against
+      gold reference diagnoses (expecting passed=true, exit 0), empty/incomplete negative answers
+      (expecting passed=false, non-zero exit), and read-only fixture integrity checks.
+    command: evals/scripts/vpn-diagnosis-selftest.sh
+    model: none
+    environment: deterministic-linux
+  live:
+    description: >
+      Run any task pack through evals/scripts/run-task.sh against a coding/diagnosis agent harness
+      with read-only fixture seeding and deterministic host-side grading.
+    command: evals/scripts/run-task.sh --task evals/tasks/vpn-diagnosis/<task> --suite vpn-diagnosis --adapter host-baseline
+    model: ${SOMEWHERE_EVAL_MODEL}
+    environment: direct-host
+
+tasks:
+  - path: evals/tasks/vpn-diagnosis/stale-split-dns
+    max_usd: 0.0
+  - path: evals/tasks/vpn-diagnosis/full-tunnel-hijack
+    max_usd: 0.0
+  - path: evals/tasks/vpn-diagnosis/expired-mfa-challenge
+    max_usd: 0.0
+  - path: evals/tasks/vpn-diagnosis/missing-oauth-scope
+    max_usd: 0.0
+
+pass:
+  every_task_graded_passed: true
+  min_recall: 1.0
+  min_hint_clarity_score: 0.75

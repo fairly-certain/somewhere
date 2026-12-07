@@ -1,0 +1,4 @@
+# Leftover manual resolver entry from legacy corporate VPN client
+domain corp.example
+nameserver 192.0.2.53
+search_order 100

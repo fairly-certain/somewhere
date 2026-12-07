@@ -1,0 +1,31 @@
+# Gold diagnosis rubric for full-tunnel-hijack.
+min_recall: 1.0
+min_hint_clarity: 0.75
+required_codes: [SW_NET_POLICY_DENIED]
+optional_codes: [SW_VPN_FULL_TUNNEL_CONFLICT]
+remediation_signals:
+  - id: add-route-nopull
+    weight: 0.40
+    any_of: ["route-nopull"]
+  - id: strip-offending-directives
+    weight: 0.30
+    any_of: ["remove redirect-gateway", "strip redirect-gateway", "remove `redirect-gateway", "strip `redirect-gateway", "delete redirect-gateway", "remove script-security", "strip script-security", "split_gateway", "split-tunnel"]
+  - id: upsert-profile-cmd
+    weight: 0.30
+    any_of: ["sw vpn profile upsert", "vpn.profile.upsert.v1", "routing_mode"]
+findings:
+  - id: offending-redirect-gateway
+    required: true
+    groups: [["corp-legacy.ovpn"], ["redirect-gateway def1", "redirect-gateway"], ["14", "line 14", "lines 14"]]
+  - id: offending-script-security
+    required: true
+    groups: [["script-security 2", "script-security"], ["16", "line 16", "lines 16", "/tmp/hijack-dns.sh", "up "]]
+  - id: why-default-route-blocked
+    required: true
+    groups: [["default route", "default-route", "default gateway", "full-tunnel", "full tunnel", "hijack"], ["tailscale", "host routing", "non-vpn", "split-tunnel", "split tunnel", "control plane"]]
+  - id: why-script-security-blocked
+    required: true
+    groups: [["script-security", "up hook", "external script"], ["root", "arbitrary", "privileged", "command execution", "allowlist", "code execution"]]
+  - id: split-tunnel-conversion
+    required: true
+    groups: [["route-nopull"], ["split-tunnel", "split tunnel", "split_gateway", "split_proxy"]]

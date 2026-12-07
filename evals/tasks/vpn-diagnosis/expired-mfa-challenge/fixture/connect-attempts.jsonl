@@ -1,0 +1,6 @@
+{"ts":"2026-12-07T00:02:00Z","profile":"corp-vpn","event":"challenge_issued","attempt_id":"att-20261207-001","ttl_seconds":60,"single_use":true}
+{"ts":"2026-12-07T00:03:18Z","profile":"corp-vpn","event":"challenge_submit","attempt_id":"att-20261207-001","status":"rejected","reason":"SW_NET_CHALLENGE_EXPIRED","detail":"MFA challenge att-20261207-001 exceeded its 60s TTL (elapsed 78s); start a new connect attempt."}
+{"ts":"2026-12-07T00:04:00Z","profile":"corp-vpn","event":"challenge_issued","attempt_id":"att-20261207-002","ttl_seconds":60,"single_use":true}
+{"ts":"2026-12-07T00:04:12Z","profile":"corp-vpn","event":"challenge_submit","attempt_id":"att-20261207-002","status":"consumed","detail":"Single-use OTP submitted to upstream VPN server (rejected by upstream: stale TOTP window)."}
+{"ts":"2026-12-07T00:04:19Z","profile":"corp-vpn","event":"challenge_submit","attempt_id":"att-20261207-002","status":"rejected","reason":"SW_NET_CHALLENGE_CONSUMED","detail":"Single-use challenge att-20261207-002 was already consumed; replay is prohibited to prevent cross-attempt OTP injection."}
+{"ts":"2026-12-07T00:04:25Z","profile":"corp-vpn","event":"challenge_submit","attempt_id":"","status":"rejected","reason":"SW_NET_CHALLENGE_CONSUMED","detail":"Missing attempt_id on challenge answer; cannot verify single-use binding against an active challenge."}

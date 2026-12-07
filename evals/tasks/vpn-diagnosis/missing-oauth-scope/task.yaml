@@ -1,0 +1,22 @@
+# Tier 2 read-only VPN/gateway fault diagnosis: missing Tailscale OAuth auth_keys scope + unapproved subnet route.
+schema: forge-eval.task-pack.v1
+name: missing-oauth-scope
+tier: 2
+category: vpn-diagnosis
+fixture: evals/tasks/vpn-diagnosis/missing-oauth-scope/fixture
+prompt: prompt.md
+grader: grade.sh
+read_only: true
+timeout_minutes: 10
+max_usd: 0.0
+answer_file: answer.md
+capabilities:
+  - workspace.list.v1
+  - workspace.read.v1
+  - workspace.search.v1
+metrics:
+  - wall_ms
+  - items
+  - tool_exec_ms
+  - recall
+  - hint_clarity_score

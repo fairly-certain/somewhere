@@ -1,0 +1,15 @@
+{
+  "profiles": [
+    {
+      "id": "corp-vpn",
+      "driver": "openvpn",
+      "state": "error",
+      "default": true,
+      "routing_mode": "split_gateway",
+      "mfa_mode": "otp",
+      "otp_binding": null,
+      "attempt_id": "",
+      "problem": "SW_VPN_NOT_CONNECTED: last challenge failed (SW_NET_CHALLENGE_EXPIRED / SW_NET_CHALLENGE_CONSUMED); no otp_binding configured on profile."
+    }
+  ]
+}

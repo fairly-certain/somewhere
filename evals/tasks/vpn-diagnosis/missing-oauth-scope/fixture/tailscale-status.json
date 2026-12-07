@@ -1,0 +1,18 @@
+{
+  "BackendState": "Running",
+  "Self": {
+    "HostName": "workstation-host",
+    "TailscaleIPs": ["100.64.0.2"]
+  },
+  "Peer": {
+    "nodekey:synthetic-test-peer-01": {
+      "HostName": "sw-vpn-gw-host",
+      "Online": true,
+      "Tags": ["tag:sw-vpn-gw"],
+      "TailscaleIPs": ["100.64.0.10"],
+      "AllowedIPs": ["100.64.0.10/32"],
+      "AdvertisedRoutes": ["198.18.0.0/20"],
+      "PrimaryRoutes": []
+    }
+  }
+}

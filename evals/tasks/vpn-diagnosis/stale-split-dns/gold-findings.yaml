@@ -1,0 +1,28 @@
+# Gold diagnosis rubric for stale-split-dns.
+min_recall: 1.0
+min_hint_clarity: 0.75
+required_codes: [SW_VPN_SPLIT_DNS_STALE, SW_VPN_OS_DNS_HIJACKED]
+optional_codes: [SW_VPN_DNS_BYPASSED]
+remediation_signals:
+  - id: remove-competing-resolver
+    weight: 0.35
+    any_of: ["/etc/resolver/corp.example", "rm -f /etc/resolver/corp.example", "sudo rm"]
+  - id: reconcile-command
+    weight: 0.35
+    any_of: ["sw vpn gateway reconcile", "vpn.gateway.reconcile.v1"]
+  - id: verify-command
+    weight: 0.30
+    any_of: ["sw vpn gateway verify", "vpn.gateway.verify.v1"]
+findings:
+  - id: stale-split-dns-entry
+    required: true
+    groups: [["corp.example"], ["100.64.0.9"], ["100.64.0.10", "stale", "retired", "offline"]]
+  - id: competing-resolver-file
+    required: true
+    groups: [["/etc/resolver/corp.example", "etc-resolver-corp.example"], ["192.0.2.53"]]
+  - id: dns-precedence-drift
+    required: true
+    groups: [["100.100.100.100", "magicdns"], ["order 100", "order: 100", "order : 100", "search_order 100", "preempt", "precedence"]]
+  - id: native-dns-bypass
+    required: false
+    groups: [["app.corp.example"], ["198.18.0.0/20", "192.0.2.88", "sw_vpn_dns_bypassed"]]

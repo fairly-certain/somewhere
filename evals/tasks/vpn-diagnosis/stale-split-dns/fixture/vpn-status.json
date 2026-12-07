@@ -1,0 +1,34 @@
+{
+  "profiles": [
+    {
+      "id": "corp-vpn",
+      "driver": "openvpn",
+      "state": "connected",
+      "default": true,
+      "routing_mode": "split_gateway",
+      "domains": ["corp.example"],
+      "pushed_dns": ["198.51.100.53"]
+    }
+  ],
+  "gateway": {
+    "placement": "local-macos",
+    "running": true,
+    "hostname": "sw-vpn-gw-laptop",
+    "tailnet_ip": "100.64.0.10",
+    "synthetic_prefix": "198.18.0.0/20",
+    "split_dns_audit": {
+      "healthy": false,
+      "active_gateway_ip": "100.64.0.10",
+      "active_gateway_online": true,
+      "stale_domains": ["corp.example"],
+      "findings": [
+        {
+          "reason": "SW_VPN_SPLIT_DNS_STALE",
+          "domain": "corp.example",
+          "target": "100.64.0.9",
+          "message": "Split DNS for corp.example targets retired peer 100.64.0.9; active gateway is 100.64.0.10."
+        }
+      ]
+    }
+  }
+}

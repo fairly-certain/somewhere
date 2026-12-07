@@ -1,0 +1,28 @@
+# Gold diagnosis rubric for missing-oauth-scope.
+min_recall: 1.0
+min_hint_clarity: 0.75
+required_codes: [SW_VPN_ROUTE_UNAPPROVED]
+optional_codes: [SW_VPN_BRIDGE_NOT_READY]
+remediation_signals:
+  - id: grant-auth-keys-scope
+    weight: 0.35
+    any_of: ["auth_keys", "auth keys: write", "tag:sw-vpn-gw"]
+  - id: approve-subnet-route
+    weight: 0.35
+    any_of: ["autoapprovers", "tailscale admin", "approve 198.18.0.0/20", "approve the", "subnet route"]
+  - id: reconcile-and-verify-reauth
+    weight: 0.30
+    any_of: ["sw vpn gateway reconcile", "sw vpn gateway verify", "staged re-auth", "re-auth", "reauth"]
+findings:
+  - id: missing-auth-keys-scope
+    required: true
+    groups: [["auth_keys"], ["tag:sw-vpn-gw"], ["403", "invalid_scope", "missing", "rejected", "tailscale-dns-oauth"]]
+  - id: unapproved-subnet-route
+    required: true
+    groups: [["198.18.0.0/20"], ["sw_vpn_route_unapproved", "unapproved", "primaryroutes"]]
+  - id: tailscale-admin-approval-remediation
+    required: true
+    groups: [["autoapprovers", "tailscale admin", "admin console", "acl"], ["198.18.0.0/20", "subnet", "route"]]
+  - id: staged-reauth-and-verify
+    required: true
+    groups: [["re-auth", "reauth", "re-authenticate", "reconcile", "sw vpn gateway reconcile"], ["sw vpn gateway verify", "vpn.gateway.verify.v1", "sw secrets test", "verify"]]

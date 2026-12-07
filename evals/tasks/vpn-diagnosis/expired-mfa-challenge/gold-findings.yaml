@@ -1,0 +1,31 @@
+# Gold diagnosis rubric for expired-mfa-challenge.
+min_recall: 1.0
+min_hint_clarity: 0.75
+required_codes: [SW_NET_CHALLENGE_EXPIRED, SW_NET_CHALLENGE_CONSUMED]
+optional_codes: [SW_VPN_NOT_CONNECTED]
+remediation_signals:
+  - id: verify-secret-binding
+    weight: 0.35
+    any_of: ["sw secrets test", "secrets.test.v1"]
+  - id: attach-otp-binding
+    weight: 0.35
+    any_of: ["otp_binding", "--otp-binding", "work-vpn-otp"]
+  - id: reinitiate-connect
+    weight: 0.30
+    any_of: ["sw vpn connect", "vpn.profile.connect.v1"]
+findings:
+  - id: expired-challenge-attempt
+    required: true
+    groups: [["sw_net_challenge_expired"], ["att-20261207-001", "ttl", "expired", "timeout"]]
+  - id: replayed-consumed-challenge
+    required: true
+    groups: [["sw_net_challenge_consumed"], ["att-20261207-002", "replay", "already consumed", "consumed"]]
+  - id: missing-attempt-id-binding
+    required: true
+    groups: [["attempt_id"], ["missing", "omitted", "empty", "mismatch", "bind", "single-use", "single use"]]
+  - id: why-single-use-prevents-replay
+    required: true
+    groups: [["single-use", "single use", "one-time", "consumed"], ["replay", "stale", "cross-attempt", "injection", "hijack"]]
+  - id: automated-otp-binding-remediation
+    required: true
+    groups: [["otp_binding", "--otp-binding"], ["work-vpn-otp"], ["sw secrets test", "secrets.test.v1"]]

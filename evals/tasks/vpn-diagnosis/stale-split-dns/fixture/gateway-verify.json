@@ -1,0 +1,42 @@
+{
+  "binding": "tailscale-dns-oauth",
+  "tag": "tag:sw-vpn-gw",
+  "ok": false,
+  "vantage_point": "local-host",
+  "checked_at": "2026-12-07T00:00:00Z",
+  "setup_verdict": "warn",
+  "local_reachability": "fail",
+  "peer_reachability": "unverified",
+  "helper_protocol": 2,
+  "gateway_ip": "100.64.0.10",
+  "advertised_prefix": "198.18.0.0/20",
+  "capabilities": [
+    {
+      "capability": "helper_v2",
+      "state": "ok",
+      "detail": "Privileged VPN helper protocol v2 is healthy."
+    },
+    {
+      "capability": "split_dns_audit",
+      "state": "fail",
+      "detail": "SW_VPN_SPLIT_DNS_STALE: Tailscale Split DNS domain `corp.example` points to offline/retired gateway `100.64.0.9` instead of active local gateway `100.64.0.10`.",
+      "fix": "Run `sw vpn gateway reconcile` to update Split DNS entries to the active gateway."
+    },
+    {
+      "capability": "os_dns_precedence",
+      "state": "fail",
+      "detail": "SW_VPN_OS_DNS_HIJACKED: macOS resolver #2 (192.0.2.53, domain=corp.example, order 100) preempts Tailscale MagicDNS (100.100.100.100, order 200) for corp.example.",
+      "fix": "Remove competing /etc/resolver/corp.example or disconnect legacy full-tunnel VPN DNS hooks so Tailscale MagicDNS (100.100.100.100) owns corp.example."
+    },
+    {
+      "capability": "native_app_dns",
+      "state": "fail",
+      "detail": "SW_VPN_DNS_BYPASSED: native OS resolver resolved app.corp.example -> 192.0.2.88 (contains address outside synthetic prefix 198.18.0.0/20)."
+    },
+    {
+      "capability": "public_control",
+      "state": "ok",
+      "detail": "Public control host status.example resolved outside 198.18.0.0/15."
+    }
+  ]
+}

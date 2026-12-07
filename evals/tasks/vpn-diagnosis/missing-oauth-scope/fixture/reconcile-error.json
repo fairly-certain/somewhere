@@ -1,0 +1,23 @@
+{
+  "ok": false,
+  "placement": "local-linux",
+  "gateway_ip": "100.64.0.10",
+  "advertised_prefix": "198.18.0.0/20",
+  "findings": [
+    {
+      "reason": "SW_VPN_ROUTE_UNAPPROVED",
+      "target": "198.18.0.0/20",
+      "message": "Synthetic subnet route 198.18.0.0/20 advertised by 100.64.0.10 is not approved in Tailscale PrimaryRoutes."
+    },
+    {
+      "reason": "SW_VPN_BRIDGE_NOT_READY",
+      "target": "tag:sw-vpn-gw",
+      "message": "Re-authenticating as tag:sw-vpn-gw requires Tailscale OAuth secret binding 'tailscale-dns-oauth' with `auth_keys` scope."
+    }
+  ],
+  "next_steps": [
+    "Add Auth Keys: Write (`auth_keys`) scoped to `tag:sw-vpn-gw` on the Tailscale OAuth client and confirm with `sw secrets test tailscale-dns-oauth`.",
+    "Approve subnet route `198.18.0.0/20` in Tailscale admin or ACL `autoApprovers` for `tag:sw-vpn-gw`.",
+    "Run `sw vpn gateway reconcile` (performs staged re-auth without dropping existing identity until ready) and verify with `sw vpn gateway verify`."
+  ]
+}

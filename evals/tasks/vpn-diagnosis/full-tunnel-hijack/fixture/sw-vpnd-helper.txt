@@ -1,0 +1,5 @@
+2026-12-07T00:01:12Z level=info component=sw-vpnd helper_protocol=2 event=profile_upload profile=corp-legacy bytes=318
+2026-12-07T00:01:12Z level=warn component=sw-vpnd policy=allowlist_v2 profile=corp-legacy line=14 directive="redirect-gateway def1" action=deny reason=SW_NET_POLICY_DENIED detail="default-route override conflicts with split-tunnel host and Tailscale routing (SW_VPN_FULL_TUNNEL_CONFLICT)"
+2026-12-07T00:01:12Z level=warn component=sw-vpnd policy=allowlist_v2 profile=corp-legacy line=16 directive="script-security 2" action=deny reason=SW_NET_POLICY_DENIED detail="disallowed external script execution level in root helper"
+2026-12-07T00:01:12Z level=warn component=sw-vpnd policy=allowlist_v2 profile=corp-legacy line=17 directive="up /tmp/hijack-dns.sh" action=deny reason=SW_NET_POLICY_DENIED detail="untrusted hook script rejected"
+2026-12-07T00:01:12Z level=error component=sw-vpnd profile=corp-legacy event=upload_rejected reason=SW_NET_POLICY_DENIED rejected_count=3 hint="strip disallowed directives, add route-nopull, and upsert profile with routing_mode=split_gateway"

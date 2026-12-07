@@ -1,0 +1,32 @@
+{
+  "ok": false,
+  "error": {
+    "reason": "SW_NET_POLICY_DENIED",
+    "profile": "corp-legacy",
+    "helper_protocol": 2,
+    "message": "OpenVPN config rejected by privileged helper allowlist: disallowed directives detected.",
+    "rejected_directives": [
+      {
+        "file": "corp-legacy.ovpn",
+        "line": 14,
+        "directive": "redirect-gateway def1",
+        "policy": "Host default-route hijack is prohibited; use split-tunnel routing (route-nopull + routing_mode=split_gateway) to preserve host and Tailscale control-plane routing."
+      },
+      {
+        "file": "corp-legacy.ovpn",
+        "line": 16,
+        "directive": "script-security 2",
+        "policy": "External script execution is prohibited under the root privileged VPN helper."
+      },
+      {
+        "file": "corp-legacy.ovpn",
+        "line": 17,
+        "directive": "up /tmp/hijack-dns.sh",
+        "policy": "External up/down hook scripts are prohibited by the v2 allowlist."
+      }
+    ],
+    "related_reasons": [
+      "SW_VPN_FULL_TUNNEL_CONFLICT"
+    ]
+  }
+}

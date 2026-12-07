@@ -1,0 +1,47 @@
+{
+  "binding": "tailscale-dns-oauth",
+  "tag": "tag:sw-vpn-gw",
+  "ok": false,
+  "vantage_point": "local-host",
+  "checked_at": "2026-12-07T00:05:00Z",
+  "setup_verdict": "fail",
+  "local_reachability": "unverified",
+  "peer_reachability": "fail",
+  "helper_protocol": 2,
+  "gateway_ip": "100.64.0.10",
+  "advertised_prefix": "198.18.0.0/20",
+  "capabilities": [
+    {
+      "capability": "helper_v2",
+      "state": "ok",
+      "detail": "Privileged VPN helper protocol v2 is healthy."
+    },
+    {
+      "capability": "oauth_token",
+      "state": "ok",
+      "detail": "Exchanged Tailscale OAuth client credentials from binding `tailscale-dns-oauth`."
+    },
+    {
+      "capability": "dns_write",
+      "state": "ok",
+      "detail": "Tailscale Split DNS read/write scope verified."
+    },
+    {
+      "capability": "auth_keys",
+      "state": "fail",
+      "detail": "OAuth `auth_keys` scope for tag `tag:sw-vpn-gw` rejected (HTTP 403): invalid_scope — OAuth client lacks Auth Keys: Write permission for tag:sw-vpn-gw.",
+      "fix": "Grant `Auth Keys: Write` (`auth_keys`) with tag `tag:sw-vpn-gw` on the Tailscale OAuth client, then trigger staged re-auth."
+    },
+    {
+      "capability": "subnet_route",
+      "state": "fail",
+      "detail": "SW_VPN_ROUTE_UNAPPROVED: gateway peer 100.64.0.10 advertises synthetic prefix 198.18.0.0/20, but PrimaryRoutes does not include 198.18.0.0/20.",
+      "fix": "Approve 198.18.0.0/20 in the Tailscale admin console or configure ACL autoApprovers for tag:sw-vpn-gw, then run `sw vpn gateway reconcile` and `sw vpn gateway verify`."
+    },
+    {
+      "capability": "bridge_ready",
+      "state": "fail",
+      "detail": "SW_VPN_BRIDGE_NOT_READY: local Split-Tunnel Gateway bridge cannot complete headless staged re-auth without `auth_keys` scope for `tag:sw-vpn-gw`."
+    }
+  ]
+}
