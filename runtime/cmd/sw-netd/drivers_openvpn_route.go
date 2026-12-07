@@ -312,13 +312,10 @@ func darwinRouteOutputHasInterface(output, iface string) bool {
 }
 
 func matchesSessionKey(k scopedRouteKey, dev string, ip netip.Addr) bool {
-	if dev != "" && k.iface == dev {
-		return true
+	if dev != "" {
+		return k.iface == dev
 	}
-	if ip.IsValid() && k.localIP.IsValid() && k.localIP == ip {
-		return true
-	}
-	return false
+	return ip.IsValid() && k.localIP.IsValid() && k.localIP == ip
 }
 
 // invalidateCache clears the in-memory route cache on OS sleep/wake or route-change
