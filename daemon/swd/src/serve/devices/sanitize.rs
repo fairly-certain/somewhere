@@ -249,15 +249,13 @@ fn put(msg: &mut Value, fields: Vec<(&str, Option<Value>)>) -> Result<(), Effect
     Ok(())
 }
 
-/// The answer's screen permission scope: an explicit string wins; a legacy v1
-/// `PermissionReport` object (or absence) derives it from `allow_input`.
+/// The v2 answer's screen scope: a string, or absent to derive it from `allow_input`. Host OS
+/// permissions live in `os_permissions`, so an object here fails closed.
 fn screen_permission_of(msg: &Value) -> Result<&'static str, EffectError> {
     let allow_input = bool_field(msg, "allow_input")?;
     match msg.get("permissions") {
         Some(Value::String(s)) => normalize_screen_permission(Some(s), allow_input),
-        None | Some(Value::Null | Value::Object(_)) => {
-            normalize_screen_permission(None, allow_input)
-        }
+        None | Some(Value::Null) => normalize_screen_permission(None, allow_input),
         Some(_) => Err(protocol_err("permissions must be a string")),
     }
 }
@@ -643,7 +641,7 @@ pub(crate) fn validate_screen_answer(
         direction == expected,
         format!("peer {peer_label} answered direction {direction} for a {expected} offer"),
     )?;
-    screen_permission_of(answer)?;
+    let permissions = screen_permission_of(answer)?;
     ensure(
         answer
             .get("session_binding_token")
@@ -659,6 +657,7 @@ pub(crate) fn validate_screen_answer(
             ("host_media_node_id", host_media_node_id.map(|m| json!(m))),
             ("pin_scheme", Some(json!(pin_scheme))),
             ("direction", Some(json!(direction))),
+            ("permissions", Some(json!(permissions))),
         ],
     )
 }
@@ -1156,6 +1155,36 @@ mod tests {
         a["control_candidates"] = json!([]);
         a["media_candidates"] = json!([]);
         validate_screen_answer(&mut a, "scr_0123abcd", HOST_DIALS_VIEWER, &p, "Host", &[]).unwrap();
+    }
+
+    #[test]
+    fn answer_permissions_normalize_in_place_and_reject_objects() {
+        let p = peer(None);
+        for (raw, allow_input, want) in [
+            ("  VIEW_ONLY  ", false, "view_only"),
+            (" INTERACTIVE ", true, "interactive"),
+        ] {
+            let mut a = answer(HOST_DIALS_VIEWER);
+            a["permissions"] = json!(raw);
+            a["allow_input"] = json!(allow_input);
+            validate_screen_answer(&mut a, "scr_0123abcd", HOST_DIALS_VIEWER, &p, "Host", &[])
+                .unwrap();
+            assert_eq!(a["permissions"], json!(want), "{raw:?}");
+            let grant = build_viewer_session_grant(&a, "Host", TOKEN, 1).unwrap();
+            assert_eq!(grant["permissions"], a["permissions"], "{raw:?}");
+        }
+        let mut a = answer(HOST_DIALS_VIEWER);
+        a["permissions"] = json!({ "screen_recording": "granted" });
+        assert_reason(
+            validate_screen_answer(&mut a, "scr_0123abcd", HOST_DIALS_VIEWER, &p, "Host", &[]),
+            PROTOCOL,
+        );
+        assert_reason(build_viewer_session_grant(&a, "Host", TOKEN, 1), PROTOCOL);
+        let mut a = answer(HOST_DIALS_VIEWER);
+        a["permissions"] = Value::Null;
+        a["allow_input"] = json!(true);
+        validate_screen_answer(&mut a, "scr_0123abcd", HOST_DIALS_VIEWER, &p, "Host", &[]).unwrap();
+        assert_eq!(a["permissions"], json!("interactive"));
     }
 
     #[test]

@@ -54,7 +54,10 @@ pub mod views;
 mod views_args;
 
 pub use context::{AllowedContexts, CONTEXT_HEADER, ExplicitContext};
-pub use devices::{DeviceSeats, ScreenStartParams};
+pub use devices::{
+    DEVICES_STATUS_VIEW, DIAGNOSTIC_DELEGATION_CEILINGS, DeviceSeats, HEADER_DEVICE_SCOPE,
+    SCOPE_DIAGNOSTICS_READ, ScreenStartParams, is_diagnostic_delegation_ceiling,
+};
 pub use fast::{FastAnswer, FastCall, FastReads};
 pub use guard::{Caller, Connection, Owner, Peer};
 pub use host_tailscale::HostTailscale;

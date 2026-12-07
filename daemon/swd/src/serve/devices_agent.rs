@@ -224,14 +224,25 @@ pub(super) fn normalize_edge(raw: &str) -> Result<&'static str, EffectError> {
     }
 }
 
+/// The host's OS permission report: `os_permissions`, or a legacy object `permissions`.
+pub(super) fn os_permissions_of(desc: &Value) -> Option<&Value> {
+    desc.get("os_permissions")
+        .filter(|v| v.is_object())
+        .or_else(|| desc.get("permissions").filter(|v| v.is_object()))
+}
+
 pub(super) fn summarize_descriptor(desc: &Value) -> Value {
-    json!({
+    let mut summary = json!({
         "protocol_version": desc.get("protocol_version").cloned().unwrap_or_else(|| json!(1)),
         "os": desc.get("os").cloned().unwrap_or_else(|| json!(std::env::consts::OS)),
         "form_factor": desc.get("form_factor").cloned().unwrap_or_else(|| json!("desktop")),
         "roles": desc.get("roles").cloned().unwrap_or_else(|| json!([])),
         "readiness": desc.get("readiness").cloned().unwrap_or_else(|| json!("unavailable")),
-    })
+    });
+    if let (Some(perms), Some(obj)) = (os_permissions_of(desc), summary.as_object_mut()) {
+        obj.insert("os_permissions".to_owned(), perms.clone());
+    }
+    summary
 }
 
 pub(super) fn select_enrolled_peer(
@@ -284,17 +295,26 @@ pub(super) fn peer_status_row(
     probe: Result<Result<Value, EffectError>, tokio::time::error::Elapsed>,
 ) -> Value {
     match probe {
-        Ok(Ok(summary)) => json!({
-            "daemon": daemon,
-            "display_name": display_name,
-            "reachable": true,
-            "agent_running": true,
-            "readiness": summary.get("readiness").and_then(Value::as_str).unwrap_or("ready"),
-            "os": summary.get("os").and_then(Value::as_str).unwrap_or("unknown"),
-            "form_factor": summary.get("form_factor").and_then(Value::as_str).unwrap_or("desktop"),
-            "roles": summary.get("roles").cloned().unwrap_or_else(|| json!([])),
-            "remembered_edge": remembered_edge,
-        }),
+        Ok(Ok(summary)) => {
+            let mut row = json!({
+                "daemon": daemon,
+                "display_name": display_name,
+                "reachable": true,
+                "agent_running": true,
+                "readiness": summary.get("readiness").and_then(Value::as_str).unwrap_or("ready"),
+                "os": summary.get("os").and_then(Value::as_str).unwrap_or("unknown"),
+                "form_factor": summary.get("form_factor").and_then(Value::as_str).unwrap_or("desktop"),
+                "roles": summary.get("roles").cloned().unwrap_or_else(|| json!([])),
+                "remembered_edge": remembered_edge,
+            });
+            if let (Some(perms), Some(obj)) = (
+                summary.get("os_permissions").filter(|v| v.is_object()),
+                row.as_object_mut(),
+            ) {
+                obj.insert("os_permissions".to_owned(), perms.clone());
+            }
+            row
+        }
         Ok(Err(err)) => unreachable_peer_row(daemon, display_name, remembered_edge, &err.message),
         Err(_) => unreachable_peer_row(
             daemon,

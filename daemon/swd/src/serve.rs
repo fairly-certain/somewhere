@@ -1009,9 +1009,9 @@ async fn lifetime(
             let _ = sw_federation::serve_gated(federation, incoming, peer_stop, peer_gate).await;
         });
     }
-    let server_stopped = stopped.clone();
+    devices::presleep::spawn(&mut background, peers.federation.clone(), stopped.clone());
     servers.spawn(async move {
-        if let Err(e) = sw_transport::serve(listener, app, shutdown(server_stopped)).await {
+        if let Err(e) = sw_transport::serve(listener, app, shutdown(stopped)).await {
             tracing::warn!(error = %e, "the socket's server ended with an error");
         }
     });

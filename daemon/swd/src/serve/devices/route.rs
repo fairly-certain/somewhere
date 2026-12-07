@@ -58,6 +58,27 @@ pub(crate) struct RemediationPolicy {
     pub(crate) allow_router_portmapping_hints: bool,
 }
 
+/// Opts the daemon into router UPnP/NAT-PMP hints; anything else leaves them off.
+pub(crate) const ROUTER_PORTMAPPING_ENV: &str = "SOMEWHERE_ALLOW_ROUTER_PORTMAPPING_HINTS";
+
+impl RemediationPolicy {
+    /// Reads [`ROUTER_PORTMAPPING_ENV`]: `1`, `true` or `yes` (any case) turns the router hint on.
+    pub(crate) fn from_env() -> Self {
+        Self::from_flag(std::env::var(ROUTER_PORTMAPPING_ENV).ok().as_deref())
+    }
+
+    fn from_flag(raw: Option<&str>) -> Self {
+        let on = raw.map(str::trim).is_some_and(|v| {
+            ["1", "true", "yes"]
+                .iter()
+                .any(|t| v.eq_ignore_ascii_case(t))
+        });
+        Self {
+            allow_router_portmapping_hints: on,
+        }
+    }
+}
+
 /// One ordered, structured remediation step for a degraded route.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct RemediationHint {
@@ -108,6 +129,47 @@ pub(crate) fn remediation_hints(
         hints.push(ROUTER_PORTMAPPING_HINT);
     }
     hints
+}
+
+const CHECK_TAILSCALE_RUNNING: RemediationHint = RemediationHint {
+    id: "check_tailscale_running",
+    priority: 1,
+    title: "Start Tailscale on this host",
+    detail: "Ensure tailscaled is running and logged in on this host; without it no route to any peer exists.",
+};
+
+const PEER_SLEEPING_OR_DRAINING: RemediationHint = RemediationHint {
+    id: "peer_sleeping_or_draining",
+    priority: 1,
+    title: "Wait for the peer to wake",
+    detail: "The remote peer signalled a pre-sleep drain; wait for it to wake, or wake it, before sharing again.",
+};
+
+const CHECK_PEER_ONLINE_AND_ENROLLED: RemediationHint = RemediationHint {
+    id: "check_peer_online_and_enrolled",
+    priority: 1,
+    title: "Check the peer is online and enrolled",
+    detail: "Verify the remote peer is online in Tailscale and enrolled with this daemon via sw daemon enroll.",
+};
+
+/// Diagnostic hints: the relayed-path hints for `tailscale_derp`, one structured cause for
+/// `unavailable` (never a router hint), and none for every healthy or idle state.
+pub(crate) fn diagnostic_remediation_hints(
+    path: &NetworkPath,
+    policy: RemediationPolicy,
+    tailscale_running: bool,
+    peer_draining: bool,
+) -> Vec<RemediationHint> {
+    match path {
+        NetworkPath::TailscaleDerp { .. } => remediation_hints(path, policy),
+        NetworkPath::Unavailable if !tailscale_running => vec![CHECK_TAILSCALE_RUNNING],
+        NetworkPath::Unavailable if peer_draining => vec![PEER_SLEEPING_OR_DRAINING],
+        NetworkPath::Unavailable => vec![CHECK_PEER_ONLINE_AND_ENROLLED],
+        NetworkPath::DirectLan
+        | NetworkPath::TailscaleDirect
+        | NetworkPath::TailscalePeerRelay
+        | NetworkPath::Idle => Vec::new(),
+    }
 }
 
 fn non_empty(raw: &str) -> Option<&str> {
@@ -437,5 +499,86 @@ mod tests {
             row["remediation_hints"][3]["id"],
             "enable_router_upnp_nat_pmp"
         );
+    }
+
+    #[test]
+    fn remediation_policy_from_flag_is_off_unless_explicitly_enabled() {
+        for on in ["1", "true", "TRUE", " yes ", "Yes"] {
+            assert!(
+                RemediationPolicy::from_flag(Some(on)).allow_router_portmapping_hints,
+                "{on}"
+            );
+        }
+        for off in [
+            None,
+            Some(""),
+            Some("0"),
+            Some("false"),
+            Some("on"),
+            Some("y"),
+        ] {
+            assert_eq!(
+                RemediationPolicy::from_flag(off),
+                RemediationPolicy::default(),
+                "{off:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn diagnostic_hints_cover_all_six_states() {
+        let default = RemediationPolicy::default();
+        let permissive = RemediationPolicy {
+            allow_router_portmapping_hints: true,
+        };
+        let ids = |path: &NetworkPath, policy, running, draining| -> Vec<&'static str> {
+            diagnostic_remediation_hints(path, policy, running, draining)
+                .into_iter()
+                .map(|h| h.id)
+                .collect()
+        };
+        let derp = NetworkPath::TailscaleDerp {
+            region: "fra".into(),
+        };
+        let router = "enable_router_upnp_nat_pmp";
+        assert!(!ids(&derp, default, true, false).contains(&router));
+        assert_eq!(ids(&derp, default, true, false).len(), 3);
+        assert_eq!(ids(&derp, permissive, true, false).last(), Some(&router));
+        assert_eq!(ids(&derp, permissive, true, false).len(), 4);
+
+        let down = NetworkPath::Unavailable;
+        for policy in [default, permissive] {
+            assert_eq!(
+                ids(&down, policy, false, true),
+                vec!["check_tailscale_running"]
+            );
+            assert_eq!(
+                ids(&down, policy, true, true),
+                vec!["peer_sleeping_or_draining"]
+            );
+            assert_eq!(
+                ids(&down, policy, true, false),
+                vec!["check_peer_online_and_enrolled"]
+            );
+            for running in [true, false] {
+                for draining in [true, false] {
+                    let hints = diagnostic_remediation_hints(&down, policy, running, draining);
+                    assert!(hints.iter().all(|h| h.id != router && h.priority == 1));
+                }
+            }
+        }
+        for healthy in [
+            NetworkPath::DirectLan,
+            NetworkPath::TailscaleDirect,
+            NetworkPath::TailscalePeerRelay,
+            NetworkPath::Idle,
+        ] {
+            for running in [true, false] {
+                assert!(
+                    diagnostic_remediation_hints(&healthy, permissive, running, true).is_empty(),
+                    "{healthy:?}"
+                );
+            }
+        }
     }
 }

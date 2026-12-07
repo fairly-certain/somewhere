@@ -11,7 +11,12 @@
 
 pub(super) mod arb;
 pub(super) mod route;
+// The OS pre-sleep hook lives beside this file, `serve/presleep.rs`, and is declared here so
+// the composition root's `serve.rs` stays within its Rule 12 ceiling.
+#[path = "presleep.rs"]
+pub(super) mod presleep;
 pub(super) mod sanitize;
+pub(super) mod status;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -19,19 +24,18 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use futures_util::future::join_all;
 use serde_json::{Value, json};
 use sw_compute::Clock;
 use sw_federation::{Federation, PeerSeatBackend, PeerSeatCaller};
 use sw_kernel::{Code, EffectError, EffectFuture};
 use sw_transport::{DeviceSeats, ScreenStartParams};
-use tokio::sync::{Mutex as AsyncMutex, Semaphore};
+use tokio::sync::Mutex as AsyncMutex;
 use tokio::time::Instant;
 
 use super::devices_agent::{
     HostedScreenLink, ViewedScreenLink, call_local_agent, derive_modifier_policy, fail,
-    generate_session_id, locked, normalize_edge, peer_display_name, peer_status_row,
-    select_enrolled_peer, summarize_descriptor,
+    generate_session_id, locked, normalize_edge, peer_display_name, select_enrolled_peer,
+    summarize_descriptor,
 };
 
 const PEER_STATUS_TIMEOUT: Duration = Duration::from_secs(3);
@@ -73,7 +77,7 @@ impl Coordinator {
             grants_path,
             edges: Mutex::new(edges),
             arbiter: arb::DirectionArbiter::new(),
-            remediation_policy: route::RemediationPolicy::default(),
+            remediation_policy: route::RemediationPolicy::from_env(),
             active_hosted_screen: Mutex::new(None),
             active_viewed_screen: Mutex::new(None),
             pending_screen_cleanups: Mutex::new(Vec::new()),
@@ -237,80 +241,25 @@ impl PeerSeatBackend for Coordinator {
 impl DeviceSeats for Coordinator {
     fn seats(&self) -> EffectFuture<'_, Result<Value, EffectError>> {
         Box::pin(async move {
-            let local = match call_local_agent(&json!({ "op": "status" })).await {
-                Ok(resp) => json!({
-                    "agent_running": true,
-                    "descriptor": resp.get("descriptor").cloned().unwrap_or(resp),
-                }),
-                Err(err) => json!({
-                    "agent_running": false,
-                    "error": err.message,
-                }),
+            let snapshot = self.snapshot().await;
+            let local = match &snapshot.local {
+                Ok(descriptor) => json!({ "agent_running": true, "descriptor": descriptor }),
+                Err(error) => json!({ "agent_running": false, "error": error }),
             };
-
-            let (remote_peers, peers_error) = match self.federation.enrolled_remote_peers().await {
-                Ok(list) => (list, None),
-                Err(err) => (Vec::new(), Some(err.message)),
-            };
-
-            let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_PEER_PROBES));
-            #[allow(clippy::disallowed_methods)] // composition-root ephemeral peer-probe cache TTL
-            let now = Instant::now();
-            let probes = remote_peers.into_iter().map(|peer| {
-                let fed = self.federation.clone();
-                let remembered_edge = self.remembered_edge(&peer.daemon);
-                let sem = Arc::clone(&sem);
-                let cached = {
-                    let guard = locked(&self.peer_cache);
-                    guard.get(&peer.daemon).and_then(|(ts, val)| {
-                        (now.duration_since(*ts) < PEER_STATUS_CACHE_TTL).then(|| val.clone())
-                    })
-                };
-                async move {
-                    let display_name = peer_display_name(&peer);
-                    if let Some(mut cached_row) = cached {
-                        if let Some(obj) = cached_row.as_object_mut() {
-                            let _ =
-                                obj.insert("remembered_edge".to_owned(), json!(remembered_edge));
-                        }
-                        return (peer, None, cached_row);
-                    }
-                    let _permit = sem.acquire_owned().await.ok();
-                    let probe = tokio::time::timeout(
-                        PEER_STATUS_TIMEOUT,
-                        fed.peer_seat_status(&peer.daemon),
-                    )
-                    .await;
-                    let row = peer_status_row(&peer.daemon, &display_name, &remembered_edge, probe);
-                    (peer, Some(row.clone()), row)
-                }
-            });
-            let results = join_all(probes).await;
-            // Re-sampled once after the probes so `Active`/`CurAddr` reflect their traffic.
-            let ts_status = self.federation.tailscale_status(true).await.ok();
-            let descriptor = local.get("descriptor");
-            let mut peers = Vec::with_capacity(results.len());
-            {
-                let mut cache = locked(&self.peer_cache);
-                #[allow(clippy::disallowed_methods)]
-                // composition-root ephemeral peer-probe cache TTL
-                let stamp = Instant::now();
-                for (peer, fresh, mut row) in results {
-                    if let Some(val) = fresh {
-                        let _ = cache.insert(peer.daemon.clone(), (stamp, val));
-                    }
+            let descriptor = snapshot.local.as_ref().ok();
+            let peers: Vec<Value> = snapshot
+                .peers
+                .into_iter()
+                .map(|(peer, mut row)| {
                     let active_ip = route::active_session_peer_ip(descriptor, &peer.daemon);
-                    let path = route::classify_peer_route(ts_status.as_ref(), &peer, active_ip);
+                    let path =
+                        route::classify_peer_route(snapshot.tailscale.as_ref(), &peer, active_ip);
                     route::attach_route_truth(&mut row, &path, self.remediation_policy);
-                    peers.push(row);
-                }
-            }
-
-            let mut out = json!({
-                "local": local,
-                "peers": peers,
-            });
-            if let Some(err_msg) = peers_error
+                    row
+                })
+                .collect();
+            let mut out = json!({ "local": local, "peers": peers });
+            if let Some(err_msg) = snapshot.peers_error
                 && let Some(obj) = out.as_object_mut()
             {
                 let _ = obj.insert("peers_error".to_owned(), json!(err_msg));
@@ -512,6 +461,18 @@ impl DeviceSeats for Coordinator {
         session_id: Option<String>,
     ) -> EffectFuture<'_, Result<Value, EffectError>> {
         Box::pin(self.screen_stop_impl(peer, session_id))
+    }
+
+    fn status(&self, delegated: bool) -> EffectFuture<'_, Result<Value, EffectError>> {
+        Box::pin(self.status_impl(delegated))
+    }
+
+    fn presleep(
+        &self,
+        action: String,
+        reason: Option<String>,
+    ) -> EffectFuture<'_, Result<Value, EffectError>> {
+        Box::pin(self.presleep_impl(action, reason))
     }
 }
 
