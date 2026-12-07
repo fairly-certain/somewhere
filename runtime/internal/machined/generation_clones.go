@@ -168,6 +168,10 @@ func validateGenerationClone(c GenerationClone) error {
 	return validateCloneIdentity(c)
 }
 func (r *Registry) generationClone(ctx context.Context, id string) (GenerationClone, error) {
+	return r.generationCloneWithCache(ctx, id, nil)
+}
+
+func (r *Registry) generationCloneWithCache(ctx context.Context, id string, genCache map[string]DiskGeneration) (GenerationClone, error) {
 	ctx = r.retainedPreparationContext(ctx)
 	var c GenerationClone
 	var source, machine, request, stage string
@@ -186,9 +190,18 @@ func (r *Registry) generationClone(ctx context.Context, id string) (GenerationCl
 	if err != nil || current != c.Machine {
 		return GenerationClone{}, errors.Join(ErrGenerationClone, err)
 	}
-	g, err := r.diskGeneration(ctx, source)
-	if err != nil || !reflect.DeepEqual(c.Source, g) {
-		return GenerationClone{}, errors.Join(ErrGenerationClone, err)
+	g, ok := genCache[source]
+	if !ok {
+		g, err = r.diskGeneration(ctx, source)
+		if err != nil {
+			return GenerationClone{}, errors.Join(ErrGenerationClone, err)
+		}
+		if genCache != nil {
+			genCache[source] = g
+		}
+	}
+	if !reflect.DeepEqual(c.Source, g) {
+		return GenerationClone{}, ErrGenerationClone
 	}
 	if c.CandidateID != "" {
 		if err := r.candidateCloneBinding(ctx, c); err != nil {
@@ -262,8 +275,9 @@ func (r *Registry) generationClones(ctx context.Context, actor *uint32) ([]Gener
 		return nil, err
 	}
 	out := []GenerationClone{}
+	genCache := map[string]DiskGeneration{}
 	for _, id := range ids {
-		c, err := r.generationClone(ctx, id)
+		c, err := r.generationCloneWithCache(ctx, id, genCache)
 		if err != nil {
 			return nil, err
 		}
