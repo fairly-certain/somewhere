@@ -1,12 +1,16 @@
 //! Federated Tailnet device-seat signaling for Plugged-In KVM & screen sharing.
 //!
-//! Serves three authenticated peer routes on the host's Tailscale HTTPS listener (`:7443`):
+//! Serves authenticated peer routes on the host's Tailscale HTTPS listener (`:7443`):
 //! - `GET /v1/peers/seat/status`: returns this host's local `plugged-in-agent` seat status.
 //! - `POST /v1/peers/seat/offer`: authenticates the enrolled Tailnet peer (and extracts its
 //!   Tailscale `WhoIs` login for same-user vs explicit-grant receiver policy), activates the
 //!   local `plugged-in-agent`, binds an ephemeral mutually-pinned QUIC listener, and returns
 //!   its signed `SeatAnswer`.
 //! - `POST /v1/peers/seat/stop`: stops an active seat session cleanly (releasing held keys).
+//! - `POST /v1/peers/seat/screen/offer`: authenticates the enrolled Tailnet peer, prepares a
+//!   mutually-pinned ephemeral QUIC screen-source listener on `plugged-in-agent`, and returns
+//!   its `ScreenShareAnswer`.
+//! - `POST /v1/peers/seat/screen/stop`: stops an active screen-sharing session cleanly.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -50,6 +54,19 @@ pub struct PeerSeatStopRequest {
     pub session_id: Option<String>,
 }
 
+/// Request body for `POST /v1/peers/seat/screen/offer`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PeerScreenOfferRequest {
+    pub offer: Value,
+}
+
+/// Request body for `POST /v1/peers/seat/screen/stop`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PeerScreenStopRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+}
+
 /// Authenticated caller context delivered to [`PeerSeatBackend::accept_offer`].
 #[derive(Debug, Clone)]
 pub struct PeerSeatCaller {
@@ -72,6 +89,18 @@ pub trait PeerSeatBackend: Send + Sync + std::fmt::Debug {
     ) -> EffectFuture<'_, Result<Value, EffectError>>;
 
     fn stop_session(
+        &self,
+        caller: PeerSeatCaller,
+        session_id: String,
+    ) -> EffectFuture<'_, Result<Value, EffectError>>;
+
+    fn accept_screen_offer(
+        &self,
+        caller: PeerSeatCaller,
+        offer: Value,
+    ) -> EffectFuture<'_, Result<Value, EffectError>>;
+
+    fn stop_screen_session(
         &self,
         caller: PeerSeatCaller,
         session_id: String,
@@ -204,11 +233,71 @@ async fn handle_peer_seat_stop(
     }
 }
 
+async fn handle_peer_seat_screen_offer(
+    State(fed): State<Arc<Federation>>,
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    axum::Json(req): axum::Json<PeerScreenOfferRequest>,
+) -> Response {
+    let caller = match resolve_seat_caller(&fed, remote, &headers).await {
+        Ok(c) => c,
+        Err(err) => return refusal_response(err),
+    };
+    let Some(backend) = fed.seat_backend() else {
+        return unsupported_response();
+    };
+    match backend.accept_screen_offer(caller, req.offer).await {
+        Ok(answer) => (StatusCode::OK, axum::Json(json!({ "answer": answer }))).into_response(),
+        Err(err) => refusal_response(err),
+    }
+}
+
+async fn handle_peer_seat_screen_stop(
+    State(fed): State<Arc<Federation>>,
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    axum::Json(req): axum::Json<PeerScreenStopRequest>,
+) -> Response {
+    let caller = match resolve_seat_caller(&fed, remote, &headers).await {
+        Ok(c) => c,
+        Err(err) => return refusal_response(err),
+    };
+    let Some(session_id) = require_non_empty_session_id(req.session_id.as_deref()) else {
+        let refusal = Refusal::new(
+            Code::Failed,
+            Reason::new("SW_INTENT_ARGUMENTS"),
+            "remote peer screen stop requires an explicit non-empty session_id",
+        );
+        return errors::raw(StatusCode::BAD_REQUEST, &refusal);
+    };
+    let Some(backend) = fed.seat_backend() else {
+        return unsupported_response();
+    };
+    match backend.stop_screen_session(caller, session_id).await {
+        Ok(result) => (StatusCode::OK, axum::Json(json!({ "result": result }))).into_response(),
+        Err(err) => refusal_response(err),
+    }
+}
+
+fn require_non_empty_session_id(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
 pub(crate) fn peer_seat_router(federation: Arc<Federation>) -> Router {
     Router::new()
         .route("/v1/peers/seat/status", get(handle_peer_seat_status))
         .route("/v1/peers/seat/offer", post(handle_peer_seat_offer))
         .route("/v1/peers/seat/stop", post(handle_peer_seat_stop))
+        .route(
+            "/v1/peers/seat/screen/offer",
+            post(handle_peer_seat_screen_offer),
+        )
+        .route(
+            "/v1/peers/seat/screen/stop",
+            post(handle_peer_seat_screen_stop),
+        )
         .with_state(federation)
 }
 
@@ -266,6 +355,42 @@ impl PeerClient {
             body: decoded,
             identity: answer.identity,
         })
+    }
+
+    /// Sends a screen-sharing offer to `address` claiming `claim` over Tailscale HTTPS.
+    pub async fn seat_screen_offer(
+        &self,
+        address: &str,
+        claim: &str,
+        offer: Value,
+    ) -> Result<crate::client::Answer<Value>, PeerError> {
+        let payload = json!({ "offer": offer });
+        self.seat_post(
+            address,
+            claim,
+            "/v1/peers/seat/screen/offer",
+            &payload,
+            SEAT_OFFER_TIMEOUT,
+        )
+        .await
+    }
+
+    /// Sends a screen-sharing stop signal to `address` claiming `claim` over Tailscale HTTPS.
+    pub async fn seat_screen_stop(
+        &self,
+        address: &str,
+        claim: &str,
+        session_id: Option<&str>,
+    ) -> Result<crate::client::Answer<Value>, PeerError> {
+        let payload = json!({ "session_id": session_id });
+        self.seat_post(
+            address,
+            claim,
+            "/v1/peers/seat/screen/stop",
+            &payload,
+            SEAT_STOP_TIMEOUT,
+        )
+        .await
     }
 }
 
@@ -364,6 +489,41 @@ impl Federation {
         verify_peer_identity(owner, &peer, &answer.identity.node)?;
         Ok(answer.body.get("result").cloned().unwrap_or(answer.body))
     }
+
+    /// Sends an ephemeral `ScreenShareOffer` to an enrolled remote peer over Tailscale and
+    /// returns its `ScreenShareAnswer`.
+    pub async fn peer_seat_screen_offer(
+        &self,
+        owner: &str,
+        offer: Value,
+    ) -> Result<Value, EffectError> {
+        let (peer, address, claim) = self.enrolled_peer_target(owner).await?;
+        let node = self.node()?;
+        let answer = node
+            .client
+            .seat_screen_offer(&address, &claim, offer)
+            .await
+            .map_err(|e| peer_error_to_effect(owner, e))?;
+        verify_peer_identity(owner, &peer, &answer.identity.node)?;
+        Ok(answer.body.get("answer").cloned().unwrap_or(answer.body))
+    }
+
+    /// Signals an enrolled remote peer to stop an active Plugged-In screen-sharing session cleanly.
+    pub async fn peer_seat_screen_stop(
+        &self,
+        owner: &str,
+        session_id: Option<&str>,
+    ) -> Result<Value, EffectError> {
+        let (peer, address, claim) = self.enrolled_peer_target(owner).await?;
+        let node = self.node()?;
+        let answer = node
+            .client
+            .seat_screen_stop(&address, &claim, session_id)
+            .await
+            .map_err(|e| peer_error_to_effect(owner, e))?;
+        verify_peer_identity(owner, &peer, &answer.identity.node)?;
+        Ok(answer.body.get("result").cloned().unwrap_or(answer.body))
+    }
 }
 
 fn verify_peer_identity(owner: &str, peer: &Peer, answered_node: &str) -> Result<(), EffectError> {
@@ -378,4 +538,55 @@ fn verify_peer_identity(owner: &str, peer: &Peer, answered_node: &str) -> Result
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn screen_request_serde_round_trip() {
+        let offer_req = PeerScreenOfferRequest {
+            offer: json!({ "session_id": "screen-01", "source_mode": "display" }),
+        };
+        let encoded = serde_json::to_string(&offer_req).expect("serialize offer");
+        let decoded: PeerScreenOfferRequest =
+            serde_json::from_str(&encoded).expect("deserialize offer");
+        assert_eq!(decoded.offer["session_id"], "screen-01");
+
+        let stop_empty: PeerScreenStopRequest = serde_json::from_str("{}").expect("empty stop req");
+        assert!(stop_empty.session_id.is_none());
+
+        let stop_with_id: PeerScreenStopRequest =
+            serde_json::from_str(r#"{"session_id":"screen-01"}"#).expect("stop req");
+        assert_eq!(stop_with_id.session_id.as_deref(), Some("screen-01"));
+    }
+
+    #[test]
+    fn require_non_empty_session_id_rejects_blank() {
+        assert!(require_non_empty_session_id(None).is_none());
+        assert!(require_non_empty_session_id(Some("")).is_none());
+        assert!(require_non_empty_session_id(Some("   ")).is_none());
+        assert_eq!(
+            require_non_empty_session_id(Some("  screen-abc  ")).as_deref(),
+            Some("screen-abc")
+        );
+    }
+
+    #[test]
+    fn verify_peer_identity_rejects_mismatch() {
+        let peer: Peer = serde_json::from_value(json!({
+            "daemon": "dmn_remote",
+            "epoch": 1,
+            "node": "node-expected",
+            "roles": [],
+            "enrolled_at": "2026-11-20T12:00:00Z"
+        }))
+        .expect("peer");
+        assert!(verify_peer_identity("dmn_remote", &peer, "node-expected").is_ok());
+        let err = verify_peer_identity("dmn_remote", &peer, "node-spoofed")
+            .expect_err("mismatch must fail");
+        assert_eq!(err.code, Code::AuthorityUnavailable);
+        assert_eq!(err.reason, reason::SW_PEER_IDENTITY);
+    }
 }

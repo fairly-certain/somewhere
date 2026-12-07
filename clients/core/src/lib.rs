@@ -345,6 +345,28 @@ impl Core {
         self.inner.devices_permission(&kind)
     }
 
+    /// Starts 1-click federated screen sharing with `peer` (`POST /v1/devices/screen/start`).
+    pub fn devices_screen_start(
+        &self,
+        peer: String,
+        source_mode: String,
+        allow_input: bool,
+        viewer_node_id: Option<String>,
+    ) -> Result<String> {
+        self.inner
+            .devices_screen_start(&peer, &source_mode, allow_input, viewer_node_id.as_deref())
+    }
+
+    /// Stops an active screen-sharing session locally and on the remote peer (`POST /v1/devices/screen/stop`).
+    pub fn devices_screen_stop(
+        &self,
+        peer: Option<String>,
+        session_id: Option<String>,
+    ) -> Result<String> {
+        self.inner
+            .devices_screen_stop(peer.as_deref(), session_id.as_deref())
+    }
+
     /// Answers a waiting Operation's interaction for one attempt.
     pub fn answer(
         &self,

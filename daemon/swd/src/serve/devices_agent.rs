@@ -2,9 +2,10 @@
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::os::unix::fs::MetadataExt as _;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Duration;
 
+use rand::Rng as _;
 use serde_json::{Value, json};
 use sw_federation::Peer;
 use sw_kernel::{Code, EffectError, Reason};
@@ -52,7 +53,7 @@ fn default_seat_socket_path() -> Option<PathBuf> {
     {
         if let Ok(xdg) = std::env::var("XDG_RUNTIME_DIR") {
             let p = PathBuf::from(xdg);
-            if p.is_absolute() && p != Path::new("/tmp") {
+            if p.is_absolute() && p != std::path::Path::new("/tmp") {
                 return Some(p.join("plugged-in/seat.sock"));
             }
         }
@@ -325,6 +326,66 @@ pub(super) fn select_enrolled_peer(
             format!("{n} enrolled peers share display name {query:?}; specify the exact daemon ID"),
         )),
     }
+}
+
+pub(super) fn generate_session_id(prefix: &str) -> String {
+    let mut bytes = [0u8; 16];
+    rand::make_rng::<rand::rngs::StdRng>().fill_bytes(&mut bytes);
+    let mut out = String::with_capacity(prefix.len() + 32);
+    out.push_str(prefix);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+pub(super) fn peer_status_row(
+    daemon: &str,
+    display_name: &str,
+    remembered_edge: &str,
+    probe: Result<Result<Value, EffectError>, tokio::time::error::Elapsed>,
+) -> Value {
+    match probe {
+        Ok(Ok(summary)) => json!({
+            "daemon": daemon,
+            "display_name": display_name,
+            "reachable": true,
+            "agent_running": true,
+            "readiness": summary.get("readiness").and_then(Value::as_str).unwrap_or("ready"),
+            "os": summary.get("os").and_then(Value::as_str).unwrap_or("unknown"),
+            "form_factor": summary.get("form_factor").and_then(Value::as_str).unwrap_or("desktop"),
+            "roles": summary.get("roles").cloned().unwrap_or_else(|| json!([])),
+            "remembered_edge": remembered_edge,
+        }),
+        Ok(Err(err)) => unreachable_peer_row(daemon, display_name, remembered_edge, &err.message),
+        Err(_) => unreachable_peer_row(
+            daemon,
+            display_name,
+            remembered_edge,
+            "timed out probing peer seat status",
+        ),
+    }
+}
+
+fn unreachable_peer_row(
+    daemon: &str,
+    display_name: &str,
+    remembered_edge: &str,
+    error: &str,
+) -> Value {
+    json!({
+        "daemon": daemon,
+        "display_name": display_name,
+        "reachable": false,
+        "agent_running": false,
+        "readiness": "unavailable",
+        "os": "unknown",
+        "form_factor": "desktop",
+        "roles": [],
+        "remembered_edge": remembered_edge,
+        "error": error,
+    })
 }
 
 pub(super) fn derive_modifier_policy(local_os: &str, remote_os: Option<&str>) -> &'static str {

@@ -89,7 +89,10 @@ pub use reaper::{
     ReapExecutor, ReapFuture, ReapKind, ReapPlan, ReapSkipReason, ReapSweepReport, ReapTarget,
     ReapedEntry, SkippedResource, is_owner_daemon_live,
 };
-pub use seat::{PeerSeatBackend, PeerSeatCaller, PeerSeatOfferRequest, PeerSeatStopRequest};
+pub use seat::{
+    PeerScreenOfferRequest, PeerScreenStopRequest, PeerSeatBackend, PeerSeatCaller,
+    PeerSeatOfferRequest, PeerSeatStopRequest,
+};
 pub use server::PeerRoutes;
 pub use tunnel::{PeerPreviewAnswer, PeerPreviewBackend, PeerPreviewRequest, PeerTunnelHub};
 pub use tunnel_client::{

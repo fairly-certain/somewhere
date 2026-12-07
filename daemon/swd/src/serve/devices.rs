@@ -13,8 +13,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures_util::future::join_all;
-use rand::Rng as _;
 use serde_json::{Value, json};
+use sw_compute::Clock;
 use sw_federation::{Federation, PeerSeatBackend, PeerSeatCaller};
 use sw_kernel::{Code, EffectError, EffectFuture};
 use sw_transport::DeviceSeats;
@@ -22,8 +22,9 @@ use tokio::sync::{Mutex as AsyncMutex, Semaphore};
 use tokio::time::Instant;
 
 use super::devices_agent::{
-    call_local_agent, derive_modifier_policy, fail, normalize_edge, peer_display_name,
-    sanitize_answer_candidates, select_enrolled_peer, summarize_descriptor,
+    call_local_agent, derive_modifier_policy, fail, generate_session_id, normalize_edge,
+    peer_display_name, peer_status_row, sanitize_answer_candidates, select_enrolled_peer,
+    summarize_descriptor,
 };
 
 const PEER_STATUS_TIMEOUT: Duration = Duration::from_secs(3);
@@ -31,25 +32,28 @@ const PEER_STATUS_CACHE_TTL: Duration = Duration::from_secs(6);
 const MAX_CONCURRENT_PEER_PROBES: usize = 4;
 
 #[derive(Debug, Clone)]
-struct ActivePeerLink {
-    daemon: String,
-    node: String,
-    session_id: String,
+pub(super) struct ActivePeerLink {
+    pub(super) daemon: String,
+    pub(super) node: String,
+    pub(super) session_id: String,
 }
 
 #[derive(Debug)]
-struct Coordinator {
-    federation: Arc<Federation>,
+pub(super) struct Coordinator {
+    pub(super) federation: Arc<Federation>,
+    pub(super) clock: Arc<dyn Clock>,
     edges_path: PathBuf,
-    grants_path: PathBuf,
+    pub(super) grants_path: PathBuf,
     edges: Mutex<BTreeMap<String, String>>,
     active_remote: Mutex<Option<ActivePeerLink>>,
+    pub(super) active_remote_screen: Mutex<Option<ActivePeerLink>>,
     peer_cache: Mutex<BTreeMap<String, (Instant, Value)>>,
     op_lock: AsyncMutex<()>,
+    pub(super) screen_op_lock: AsyncMutex<()>,
 }
 
 impl Coordinator {
-    fn new(federation: Arc<Federation>, home: &Path) -> Self {
+    pub(super) fn new(federation: Arc<Federation>, home: &Path, clock: Arc<dyn Clock>) -> Self {
         let edges_path = home.join("device_edges.json");
         let grants_path = home.join("device_grants.json");
         let edges = std::fs::read_to_string(&edges_path)
@@ -58,16 +62,19 @@ impl Coordinator {
             .unwrap_or_default();
         Self {
             federation,
+            clock,
             edges_path,
             grants_path,
             edges: Mutex::new(edges),
             active_remote: Mutex::new(None),
+            active_remote_screen: Mutex::new(None),
             peer_cache: Mutex::new(BTreeMap::new()),
             op_lock: AsyncMutex::new(()),
+            screen_op_lock: AsyncMutex::new(()),
         }
     }
 
-    fn invalidate_peer_cache(&self, daemon_id: &str) {
+    pub(super) fn invalidate_peer_cache(&self, daemon_id: &str) {
         let _ = self
             .peer_cache
             .lock()
@@ -115,7 +122,7 @@ impl Coordinator {
             .is_some_and(|list| list.iter().any(|id| id == daemon_id))
     }
 
-    fn is_authorized_caller(&self, caller: &PeerSeatCaller) -> bool {
+    pub(super) fn is_authorized_caller(&self, caller: &PeerSeatCaller) -> bool {
         if let (Some(remote_login), Some(local_login)) = (
             caller.caller_login.as_deref(),
             caller.local_login.as_deref(),
@@ -125,18 +132,6 @@ impl Coordinator {
             return true;
         }
         self.has_explicit_grant(&caller.peer.daemon)
-    }
-
-    fn next_session_id(&self) -> String {
-        let mut bytes = [0u8; 16];
-        rand::make_rng::<rand::rngs::StdRng>().fill_bytes(&mut bytes);
-        let mut hex = String::with_capacity(37);
-        hex.push_str("seat-");
-        for b in bytes {
-            use std::fmt::Write as _;
-            let _ = write!(&mut hex, "{b:02x}");
-        }
-        hex
     }
 }
 
@@ -261,6 +256,22 @@ impl PeerSeatBackend for Coordinator {
             Ok(resp)
         })
     }
+
+    fn accept_screen_offer(
+        &self,
+        caller: PeerSeatCaller,
+        offer: Value,
+    ) -> EffectFuture<'_, Result<Value, EffectError>> {
+        Box::pin(self.accept_screen_offer_impl(caller, offer))
+    }
+
+    fn stop_screen_session(
+        &self,
+        caller: PeerSeatCaller,
+        session_id: String,
+    ) -> EffectFuture<'_, Result<Value, EffectError>> {
+        Box::pin(self.stop_screen_session_impl(caller, session_id))
+    }
 }
 
 impl DeviceSeats for Coordinator {
@@ -307,10 +318,8 @@ impl DeviceSeats for Coordinator {
                     let daemon_id = peer.daemon.clone();
                     if let Some(mut cached_row) = cached {
                         if let Some(obj) = cached_row.as_object_mut() {
-                            let _ = obj.insert(
-                                "remembered_edge".to_owned(),
-                                json!(remembered_edge),
-                            );
+                            let _ =
+                                obj.insert("remembered_edge".to_owned(), json!(remembered_edge));
                         }
                         return (daemon_id, None, cached_row);
                     }
@@ -320,40 +329,7 @@ impl DeviceSeats for Coordinator {
                         fed.peer_seat_status(&peer.daemon),
                     )
                     .await;
-                    let row = match probe {
-                        Ok(Ok(summary)) => json!({
-                            "daemon": peer.daemon,
-                            "display_name": display_name,
-                            "reachable": true,
-                            "agent_running": true,
-                            "readiness": summary.get("readiness").and_then(Value::as_str).unwrap_or("ready"),
-                            "os": summary.get("os").and_then(Value::as_str).unwrap_or("unknown"),
-                            "form_factor": summary.get("form_factor").and_then(Value::as_str).unwrap_or("desktop"),
-                            "remembered_edge": remembered_edge,
-                        }),
-                        Ok(Err(err)) => json!({
-                            "daemon": peer.daemon,
-                            "display_name": display_name,
-                            "reachable": false,
-                            "agent_running": false,
-                            "readiness": "unavailable",
-                            "os": "unknown",
-                            "form_factor": "desktop",
-                            "remembered_edge": remembered_edge,
-                            "error": err.message,
-                        }),
-                        Err(_) => json!({
-                            "daemon": peer.daemon,
-                            "display_name": display_name,
-                            "reachable": false,
-                            "agent_running": false,
-                            "readiness": "unavailable",
-                            "os": "unknown",
-                            "form_factor": "desktop",
-                            "remembered_edge": remembered_edge,
-                            "error": "timed out probing peer seat status",
-                        }),
-                    };
+                    let row = peer_status_row(&peer.daemon, &display_name, &remembered_edge, probe);
                     (daemon_id, Some(row.clone()), row)
                 }
             });
@@ -447,7 +423,7 @@ impl DeviceSeats for Coordinator {
                 derive_modifier_policy(std::env::consts::OS, remote_os.as_deref());
 
             let peer_label = peer_display_name(&target);
-            let session_id = self.next_session_id();
+            let session_id = generate_session_id("seat-");
 
             // 1. Prepare ephemeral mutually-pinned sender offer on local plugged-in-agent.
             let prep = call_local_agent(&json!({
@@ -631,10 +607,32 @@ impl DeviceSeats for Coordinator {
             .await
         })
     }
+
+    fn screen_start(
+        &self,
+        peer: String,
+        source_mode: String,
+        allow_input: bool,
+        viewer_node_id: Option<String>,
+    ) -> EffectFuture<'_, Result<Value, EffectError>> {
+        Box::pin(self.screen_start_impl(peer, source_mode, allow_input, viewer_node_id))
+    }
+
+    fn screen_stop(
+        &self,
+        peer: Option<String>,
+        session_id: Option<String>,
+    ) -> EffectFuture<'_, Result<Value, EffectError>> {
+        Box::pin(self.screen_stop_impl(peer, session_id))
+    }
 }
 
-pub(super) fn adapter(federation: Arc<Federation>, home: &Path) -> Arc<dyn DeviceSeats> {
-    let coordinator = Arc::new(Coordinator::new(federation.clone(), home));
+pub(super) fn adapter(
+    federation: Arc<Federation>,
+    home: &Path,
+    clock: Arc<dyn Clock>,
+) -> Arc<dyn DeviceSeats> {
+    let coordinator = Arc::new(Coordinator::new(federation.clone(), home, clock));
     federation.set_seat_backend(coordinator.clone());
     coordinator
 }
