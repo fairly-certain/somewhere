@@ -230,7 +230,7 @@ pub(crate) fn fake_screen(op: &str, raw: &[u8]) -> serde_json::Value {
             "allow_input": allow_input,
             "control_candidates": ctrl_cands,
             "media_candidates": media_cands,
-            "topology": { "displays": [] },
+            "topology": { "generation": 1, "displays": [] },
             "readiness": "ready",
             "os_permissions": { "os_label": "fake", "responsible_app": "fake", "entries": [] }
         },
