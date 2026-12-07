@@ -199,10 +199,20 @@ fn split_ovpn_inlines_companion_key_and_fails_closed_on_unclosed_key() {
         "SW_NET_INVALID_ARGUMENT: unclosed inline <key> block in OpenVPN config"
     );
 
-    // auth-user-pass with a file argument after a mixed-case secret block must be rejected.
+    // auth-user-pass with an absolute file argument after a mixed-case secret block normalizes to
+    // bare `auth-user-pass` without reading or leaking the path.
     let slipped = "client\n<KEY>\nSECRET\n</KEY>\nauth-user-pass /etc/secret-creds.txt\n";
-    let err = split_ovpn_for_netd(slipped, None).expect_err("must reject auth-user-pass path");
-    assert!(err.contains("SW_NET_SECRET_IN_CONFIG"), "got: {err}");
+    let (slipped_public, slipped_secrets) =
+        split_ovpn_for_netd(slipped, None).expect("normalize auth-user-pass path");
+    assert!(!slipped_public.contains("/etc/secret-creds.txt"));
+    assert!(!slipped_public.contains("SECRET"));
+    assert!(slipped_public.contains("\nauth-user-pass\n"));
+    assert_eq!(
+        slipped_secrets.get("ovpn_key").map(String::as_str),
+        Some("SECRET")
+    );
+    assert!(!slipped_secrets.contains_key("username"));
+    assert!(!slipped_secrets.contains_key("password"));
 
     // Unclosed public tag (<ca>) must also fail closed with SW_NET_INVALID_ARGUMENT.
     let unclosed_ca = "client\n<CA>\n-----BEGIN CERTIFICATE-----\nUNCLOSED\n";
@@ -261,6 +271,100 @@ proxypass
     let with_proxy_file = "client\nhttp-proxy-user-pass /etc/proxy-creds.txt\n";
     let err = split_ovpn_for_netd(with_proxy_file, None).expect_err("must reject proxy creds path");
     assert!(err.contains("SW_NET_POLICY_DENIED"), "got: {err}");
+}
+
+#[test]
+fn split_ovpn_strips_trailing_comments_preserving_quotes_and_extracts_relative_auth_file() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let sub = tmp.path().join("profile");
+    std::fs::create_dir_all(&sub).expect("mkdir profile");
+    std::fs::write(sub.join("creds.txt"), "carol\nsuper-secret-pass\n").expect("write creds");
+    std::fs::write(tmp.path().join("outside.txt"), "root\nshould-not-read\n")
+        .expect("write outside");
+
+    let raw = r##"
+client # trailing hash secret-comment: hunter2
+dev tun ; trailing semicolon inline-comment
+remote "vpn.example" 1194 # secret-comment
+remote "vpn#quoted.example" 1194 ; inline-comment
+static-challenge "Enter \"#1\" OTP; code" 1 # comment with secret
+static-challenge 'Single # quote ; arg' 1 ; comment with secret
+remote vpn\#escaped.example 1194 # comment after escaped hash
+<connection>
+remote backup.vpn.example 443 # legacy pass: hunter2
+</connection>
+<ca>
+# PEM header comment stays intact
+-----BEGIN CERTIFICATE-----
+CA-BODY
+-----END CERTIFICATE-----
+</ca>
+auth-user-pass creds.txt # cred path comment
+"##;
+
+    let (public, secrets) = split_ovpn_for_netd(raw, Some(&sub)).expect("split ovpn");
+
+    assert!(public.contains("client\n"));
+    assert!(public.contains("dev tun\n"));
+    assert!(public.contains("remote \"vpn.example\" 1194\n"));
+    assert!(public.contains("remote \"vpn#quoted.example\" 1194\n"));
+    assert!(public.contains("static-challenge \"Enter \\\"#1\\\" OTP; code\" 1\n"));
+    assert!(public.contains("static-challenge 'Single # quote ; arg' 1\n"));
+    assert!(public.contains("remote vpn\\#escaped.example 1194\n"));
+    assert!(public.contains("<connection>\nremote backup.vpn.example 443\n</connection>"));
+    assert!(public.contains("# PEM header comment stays intact"));
+    assert!(public.contains("\nauth-user-pass\n"));
+
+    for leaked in [
+        "secret-comment",
+        "hunter2",
+        "inline-comment",
+        "comment with secret",
+        "comment after escaped hash",
+        "cred path comment",
+        "creds.txt",
+        "carol",
+        "super-secret-pass",
+    ] {
+        assert!(
+            !public.contains(leaked),
+            "public ovpn leaked {leaked:?}:\n{public}"
+        );
+    }
+
+    assert_eq!(secrets.get("username").map(String::as_str), Some("carol"));
+    assert_eq!(
+        secrets.get("password").map(String::as_str),
+        Some("super-secret-pass")
+    );
+
+    // Parent traversal in auth-user-pass must never read outside base_dir, while still normalizing
+    // to bare `auth-user-pass`.
+    let traversal = "client\nauth-user-pass ../outside.txt\n";
+    let (trav_public, trav_secrets) =
+        split_ovpn_for_netd(traversal, Some(&sub)).expect("normalize traversal path");
+    assert!(trav_public.contains("\nauth-user-pass\n"));
+    assert!(!trav_public.contains("outside.txt"));
+    assert!(!trav_secrets.contains_key("username"));
+    assert!(!trav_secrets.contains_key("password"));
+}
+
+#[test]
+fn split_wireguard_normalizes_tilde_and_trailing_dot_dns_domains() {
+    let raw = "\
+[Interface]
+PrivateKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+Address = 10.1.0.2/24
+DNS = 10.1.0.53, ~Internal.Example., ~., ., internal.example
+
+[Peer]
+PublicKey = BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=
+AllowedIPs = 10.1.0.0/16
+Endpoint = wg.internal.example:51820
+";
+    let (cfg, _) = split_wireguard_for_netd(raw).expect("split wg dns");
+    assert_eq!(cfg.dns_servers, vec!["10.1.0.53"]);
+    assert_eq!(cfg.dns_domains, vec!["internal.example"]);
 }
 
 #[test]

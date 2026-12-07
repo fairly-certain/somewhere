@@ -91,7 +91,13 @@ pub fn sanitize_ovpn_for_v2_helper(raw: &str, base_dir: Option<&Path>) -> Saniti
             continue;
         }
 
-        let tokens = split_tokens(trimmed);
+        let cleaned = strip_ovpn_trailing_comment(raw_line);
+        let cleaned_trimmed = cleaned.trim();
+        if cleaned_trimmed.is_empty() {
+            continue;
+        }
+
+        let tokens = split_tokens(cleaned_trimmed);
         let Some(first) = tokens.first() else {
             continue;
         };
@@ -142,7 +148,7 @@ pub fn sanitize_ovpn_for_v2_helper(raw: &str, base_dir: Option<&Path>) -> Saniti
                 continue;
             }
         }
-        out.push(raw_line.to_owned());
+        out.push(cleaned.to_owned());
     }
 
     let mut content = out.join("\n");
@@ -170,6 +176,39 @@ pub(crate) fn is_closing_tag(trimmed: &str, block: &str) -> bool {
     rest.trim().eq_ignore_ascii_case(block)
 }
 
+/// Strips an unquoted trailing `#...` or `;...` comment from an OpenVPN directive line,
+/// respecting `'...'`, `"..."`, and `\` escapes (outside single quotes).
+pub(crate) fn strip_ovpn_trailing_comment(line: &str) -> &str {
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for (idx, c) in line.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match quote {
+            Some('"') => match c {
+                '\\' => escaped = true,
+                '"' => quote = None,
+                _ => {}
+            },
+            Some('\'') => {
+                if c == '\'' {
+                    quote = None;
+                }
+            }
+            Some(_) => {}
+            None => match c {
+                '\\' => escaped = true,
+                '"' | '\'' => quote = Some(c),
+                '#' | ';' => return line[..idx].trim_end(),
+                _ => {}
+            },
+        }
+    }
+    line.trim_end()
+}
+
 pub(crate) fn split_tokens(line: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut cur = String::new();
@@ -190,6 +229,11 @@ pub(crate) fn split_tokens(line: &str) -> Vec<String> {
             }
             None => match c {
                 '"' | '\'' => quote = Some(c),
+                '\\' => {
+                    if let Some(next) = chars.next() {
+                        cur.push(next);
+                    }
+                }
                 ' ' | '\t' => {
                     if !cur.is_empty() {
                         tokens.push(std::mem::take(&mut cur));

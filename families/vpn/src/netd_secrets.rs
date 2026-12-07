@@ -15,6 +15,7 @@ use serde_json::{Map, Value, json};
 use crate::cidr::CidrPrefix;
 use crate::ovpn_sanitize::{
     is_closing_tag, parse_open_tag, sanitize_ovpn_for_v2_helper, split_tokens,
+    strip_ovpn_trailing_comment,
 };
 
 pub use crate::cidr::normalize_cidr_or_host_route;
@@ -112,26 +113,21 @@ enum ActiveInlineBlock {
 
 /// Sanitizes an OpenVPN `.ovpn` document and separates inline secret blocks from public config.
 ///
-/// Runs [`sanitize_ovpn_for_v2_helper`] first to strip desktop hooks and inline companion files
-/// relative to `base_dir`, then strips the six secret blocks (`<key>`, `<pkcs12>`, `<tls-auth>`,
-/// `<tls-crypt>`, `<tls-crypt-v2>`, `<secret>`) and inline `<auth-user-pass>` credentials into the
-/// returned secret map, strips `<http-proxy-user-pass>` blocks, and keeps public blocks (`<ca>`,
-/// `<cert>`, etc.) intact. Fails closed on unclosed tags or external credential file arguments.
+/// Runs [`sanitize_ovpn_for_v2_helper`] first to strip desktop hooks, unquoted trailing comments,
+/// and inline companion files relative to `base_dir`, then strips the six secret blocks (`<key>`,
+/// `<pkcs12>`, `<tls-auth>`, `<tls-crypt>`, `<tls-crypt-v2>`, `<secret>`) and inline
+/// `<auth-user-pass>` credentials into the returned secret map, extracts readable relative
+/// `auth-user-pass <file>` credentials inside `base_dir` while normalizing to bare
+/// `auth-user-pass`, strips `<http-proxy-user-pass>` blocks, and keeps public blocks (`<ca>`,
+/// `<cert>`, etc.) intact. Fails closed on unclosed tags or external `http-proxy-user-pass <file>`.
 pub fn split_ovpn_for_netd(
     raw: &str,
     base_dir: Option<&Path>,
 ) -> Result<(String, BTreeMap<String, String>), String> {
+    let mut secrets = BTreeMap::new();
+    extract_ovpn_auth_file_secrets(raw, base_dir, &mut secrets);
+
     let sanitized = sanitize_ovpn_for_v2_helper(raw, base_dir);
-    if sanitized
-        .stripped
-        .iter()
-        .any(|s| s == "auth-user-pass <file>")
-    {
-        return Err(
-            "SW_NET_SECRET_IN_CONFIG: auth-user-pass file argument is prohibited in OpenVPN config"
-                .into(),
-        );
-    }
     if sanitized
         .stripped
         .iter()
@@ -144,7 +140,6 @@ pub fn split_ovpn_for_netd(
     }
 
     let mut public_lines = Vec::new();
-    let mut secrets = BTreeMap::new();
     let mut active_inline: Option<ActiveInlineBlock> = None;
     let mut active_public_block: Option<String> = None;
     let mut has_bare_auth_user_pass = false;
@@ -229,7 +224,13 @@ pub fn split_ovpn_for_netd(
             continue;
         }
 
-        let tokens = split_tokens(trimmed);
+        let cleaned = strip_ovpn_trailing_comment(raw_line);
+        let cleaned_trimmed = cleaned.trim();
+        if cleaned_trimmed.is_empty() {
+            continue;
+        }
+
+        let tokens = split_tokens(cleaned_trimmed);
         if let Some(first) = tokens.first() {
             if first.eq_ignore_ascii_case("auth-user-pass") {
                 if tokens.len() == 1 {
@@ -238,10 +239,11 @@ pub fn split_ovpn_for_netd(
                     saw_inline_auth_user_pass = true;
                     continue;
                 } else {
-                    return Err(
-                        "SW_NET_SECRET_IN_CONFIG: auth-user-pass file argument is prohibited in OpenVPN config"
-                            .into(),
-                    );
+                    if !has_bare_auth_user_pass {
+                        has_bare_auth_user_pass = true;
+                        public_lines.push("auth-user-pass".into());
+                    }
+                    continue;
                 }
             } else if first.eq_ignore_ascii_case("http-proxy-user-pass") {
                 if tokens.len() > 1 && tokens[1].eq_ignore_ascii_case("[[INLINE]]") {
@@ -256,7 +258,7 @@ pub fn split_ovpn_for_netd(
             }
         }
 
-        public_lines.push(raw_line.to_owned());
+        public_lines.push(cleaned.to_owned());
     }
 
     if let Some(active) = active_inline {
@@ -371,7 +373,14 @@ fn parse_wg_interface_field(
                 if part.parse::<IpAddr>().is_ok() {
                     cfg.dns_servers.push(part.to_owned());
                 } else {
-                    cfg.dns_domains.push(part.to_owned());
+                    let domain = part
+                        .trim()
+                        .trim_start_matches('~')
+                        .trim_matches('.')
+                        .to_ascii_lowercase();
+                    if !domain.is_empty() {
+                        push_unique_trimmed(&mut cfg.dns_domains, &domain);
+                    }
                 }
             }
         }
@@ -460,6 +469,82 @@ fn strip_wg_comment(line: &str) -> &str {
 
 fn split_comma_list(raw: &str) -> impl Iterator<Item = &str> {
     raw.split(',').map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn extract_ovpn_auth_file_secrets(
+    raw: &str,
+    base_dir: Option<&Path>,
+    secrets: &mut BTreeMap<String, String>,
+) {
+    let Some(base_dir) = base_dir else {
+        return;
+    };
+    let Ok(canonical_base) = std::fs::canonicalize(base_dir) else {
+        return;
+    };
+    let mut active_block: Option<String> = None;
+    for raw_line in raw.replace("\r\n", "\n").split('\n') {
+        let trimmed = raw_line.trim();
+        if let Some(ref block) = active_block {
+            if is_closing_tag(trimmed, block) {
+                active_block = None;
+                continue;
+            }
+            if block != "connection" {
+                continue;
+            }
+        }
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+            continue;
+        }
+        if let Some(tag) = parse_open_tag(trimmed) {
+            active_block = Some(tag);
+            continue;
+        }
+        let tokens = split_tokens(trimmed);
+        if tokens.len() >= 2
+            && tokens[0].eq_ignore_ascii_case("auth-user-pass")
+            && !tokens[1].eq_ignore_ascii_case("[[INLINE]]")
+        {
+            read_auth_user_pass_file(&canonical_base, Path::new(&tokens[1]), secrets);
+        }
+    }
+}
+
+fn read_auth_user_pass_file(
+    canonical_base: &Path,
+    candidate: &Path,
+    secrets: &mut BTreeMap<String, String>,
+) {
+    if candidate.is_absolute()
+        || candidate.components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::ParentDir
+                    | std::path::Component::RootDir
+                    | std::path::Component::Prefix(_)
+            )
+        })
+    {
+        return;
+    }
+    let Ok(canonical_target) = std::fs::canonicalize(canonical_base.join(candidate)) else {
+        return;
+    };
+    if !canonical_target.starts_with(canonical_base) || !canonical_target.is_file() {
+        return;
+    }
+    let Ok(content) = std::fs::read_to_string(&canonical_target) else {
+        return;
+    };
+    let normalized = content.replace("\r\n", "\n");
+    let mut lines = normalized.split('\n');
+    if let Some(user) = lines.next().map(str::trim).filter(|s| !s.is_empty()) {
+        secrets.insert("username".into(), user.to_owned());
+    }
+    if let Some(pass) = lines.next().map(str::trim).filter(|s| !s.is_empty()) {
+        secrets.insert("password".into(), pass.to_owned());
+    }
 }
 
 fn push_unique_trimmed(dst: &mut Vec<String>, item: &str) {
