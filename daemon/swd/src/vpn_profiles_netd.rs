@@ -639,7 +639,7 @@ mod tests {
     use sw_family_vpn::{
         NETD_PROTOCOL, NetdChallenge, NetdClient, NetdProfileStatus, NetdStatus,
         NetdUpsertProfileRequest, ProfileConnectRequest, ProfileUpsertRequest, VpnDriver,
-        VpnProfileStore, VpnRoutingMode,
+        VpnMfaMode, VpnProfileStore, VpnRoutingMode,
     };
     use sw_kernel::EffectFuture;
 
@@ -666,6 +666,7 @@ mod tests {
         put_expected_revisions: Vec<(String, Option<u64>)>,
         put_idempotency_keys: Vec<Option<String>>,
         connect_secrets: Vec<(String, BTreeMap<String, String>)>,
+        connect_expected_revisions: Vec<(String, Option<u64>)>,
         connect_idempotency_keys: Vec<Option<String>>,
         supplied_challenges: Vec<(String, Value)>,
         disconnected_ids: Vec<String>,
@@ -773,11 +774,25 @@ mod tests {
                     st.put_expected_revisions
                         .push((id.to_owned(), upsert.expected_revision));
                     st.put_idempotency_keys.push(idem_key);
-                    st.next_revision += 1;
-                    let rev = st.next_revision;
+                    let prev = st.profiles.get(id).cloned();
+                    if let Some(exp) = upsert.expected_revision {
+                        let current_rev = prev.as_ref().map_or(0, |p| p.meta.revision);
+                        if exp != current_rev {
+                            return Ok(HttpResponse {
+                                status: 409,
+                                body: format!(
+                                    r#"{{"error":{{"code":"SW_NET_CONFLICT","message":"revision mismatch: expected {exp}, got {current_rev}"}}}}"#
+                                )
+                                .into_bytes(),
+                                headers: Vec::new(),
+                            });
+                        }
+                    }
+                    let prev_rev = prev.as_ref().map_or(0, |p| p.meta.revision);
+                    let rev = st.next_revision.max(prev_rev) + 1;
+                    st.next_revision = rev;
                     let mut meta = upsert.meta;
                     meta.revision = rev;
-                    let prev = st.profiles.get(id).cloned();
                     let status = NetdProfileStatus {
                         meta,
                         state: prev
@@ -801,8 +816,12 @@ mod tests {
                         .cloned()
                         .map(|v| serde_json::from_value(v).expect("secrets map"))
                         .unwrap_or_default();
+                    let expected_revision =
+                        payload.get("expected_revision").and_then(Value::as_u64);
                     let mut st = self.state.lock().expect("lock");
                     st.connect_secrets.push((id.to_owned(), secrets));
+                    st.connect_expected_revisions
+                        .push((id.to_owned(), expected_revision));
                     st.connect_idempotency_keys.push(idem_key);
                     let needs_challenge = st.require_challenge_for.contains(id);
                     let Some(prof) = st.profiles.get_mut(id) else {
@@ -813,6 +832,19 @@ mod tests {
                             headers: Vec::new(),
                         });
                     };
+                    if let Some(exp) = expected_revision
+                        && prof.meta.revision != exp
+                    {
+                        let current_rev = prof.meta.revision;
+                        return Ok(HttpResponse {
+                            status: 409,
+                            body: format!(
+                                r#"{{"error":{{"code":"SW_NET_CONFLICT","message":"connect revision mismatch: expected {exp}, got {current_rev}"}}}}"#
+                            )
+                            .into_bytes(),
+                            headers: Vec::new(),
+                        });
+                    }
                     let attempt = if needs_challenge {
                         let att = format!("att-{id}-1");
                         prof.state = "needs_auth".into();
@@ -1880,7 +1912,8 @@ profiles:
         };
 
         // 1. Brand-new profile (absent from status snapshot): makes exactly ONE GET /v1/status,
-        // sends expected_revision: None, and connects.
+        // sends expected_revision: Some(0) (create-if-absent), and binds connect to the PUT
+        // response's revision.
         store
             .connect_via_netd(&store.netd_client, &cfg, &stored, &connect_req)
             .await
@@ -1891,7 +1924,14 @@ profiles:
                 st.status_get_count, 1,
                 "connect_via_netd must issue exactly one GET /v1/status"
             );
-            assert_eq!(st.put_expected_revisions, vec![("corp".to_owned(), None)]);
+            assert_eq!(
+                st.put_expected_revisions,
+                vec![("corp".to_owned(), Some(0))]
+            );
+            assert_eq!(
+                st.connect_expected_revisions,
+                vec![("corp".to_owned(), Some(1))]
+            );
             assert_eq!(st.profiles["corp"].state, "connected");
         }
 
@@ -1910,6 +1950,7 @@ profiles:
             st.put_raw_bodies.clear();
             st.put_expected_revisions.clear();
             st.connect_secrets.clear();
+            st.connect_expected_revisions.clear();
             st.fail_status = true;
         }
         let err = store
@@ -1951,6 +1992,10 @@ profiles:
             assert_eq!(
                 st.put_expected_revisions,
                 vec![("corp".to_owned(), Some(7))]
+            );
+            assert_eq!(
+                st.connect_expected_revisions,
+                vec![("corp".to_owned(), Some(8))]
             );
             let prof = &st.profiles["corp"];
             assert_eq!(prof.meta.allow_hosts, vec!["10.40.0.10", "db.corp.example"]);
@@ -2231,5 +2276,163 @@ profiles:
             req.meta.domains,
             vec!["corp.example", "internal.corp", "search.corp.example"]
         );
+    }
+
+    #[tokio::test]
+    async fn connect_via_netd_create_if_absent_and_binds_connect_to_put_revision() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let netd_http = Arc::new(FakeNetdHttp::default());
+        // Seed next_revision = 6 so the PUT response assigns revision = 7.
+        netd_http.state.lock().expect("lock").next_revision = 6;
+        let mut store = HostVpnProfileStore::new(dir.path(), Arc::new(FixedClock), Vec::new());
+        store.netd_client = NetdClient::new(dir.path().join("netd.sock"), netd_http.clone());
+
+        let stored = StoredConfigProfile::from_config_profile(
+            "fresh-corp".into(),
+            &sw_config::VpnProfile {
+                driver: sw_config::VpnDriver::OpenVpn,
+                target: Some("vpn.fresh.example:1194".into()),
+                domains: vec!["fresh.example".into()],
+                enabled: true,
+                ..sw_config::VpnProfile::default()
+            },
+        );
+        let cfg = crate::vpn_profiles_io::MultiConfigFile {
+            default: "fresh-corp".into(),
+            profiles: vec![stored.clone()],
+            ..Default::default()
+        };
+        let connect_req = ProfileConnectRequest {
+            id: "fresh-corp".into(),
+            code: None,
+            attempt_id: None,
+            password_override: None,
+        };
+
+        store
+            .connect_via_netd(&store.netd_client, &cfg, &stored, &connect_req)
+            .await
+            .expect("connect absent profile");
+
+        let st = netd_http.state.lock().expect("lock");
+        assert_eq!(
+            st.put_expected_revisions,
+            vec![("fresh-corp".to_owned(), Some(0))],
+            "absent profile PUT must send expected_revision: 0 (create-if-absent)"
+        );
+        let (_, raw_put) = st.put_raw_bodies.last().expect("put raw body");
+        let put_json: Value = serde_json::from_str(raw_put).expect("parse put body");
+        assert_eq!(put_json.get("expected_revision"), Some(&json!(0)));
+        assert_eq!(st.profiles["fresh-corp"].meta.revision, 7);
+        assert_eq!(
+            st.connect_expected_revisions,
+            vec![("fresh-corp".to_owned(), Some(7))],
+            "POST /connect must bind credentials to the PUT response's revision"
+        );
+    }
+
+    #[tokio::test]
+    async fn sync_upsert_sends_create_if_absent_expected_revision_zero() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let netd_http = Arc::new(FakeNetdHttp::default());
+        let mut store = HostVpnProfileStore::new(dir.path(), Arc::new(FixedClock), Vec::new());
+        store.netd_client = NetdClient::new(dir.path().join("netd.sock"), netd_http.clone());
+
+        let mut req = blank_upsert("brand-new");
+        req.driver = Some(VpnDriver::OpenVpn);
+        req.target = Some("vpn.new.example:1194".into());
+        req.make_default = true;
+        store.upsert(req).await.expect("upsert absent profile");
+
+        {
+            let st = netd_http.state.lock().expect("lock");
+            assert_eq!(
+                st.put_expected_revisions,
+                vec![("brand-new".to_owned(), Some(0))],
+                "sync_netd_upsert must send expected_revision: 0 when creating an absent profile"
+            );
+            let (_, raw_put) = st.put_raw_bodies.last().expect("put raw body");
+            let put_json: Value = serde_json::from_str(raw_put).expect("parse put body");
+            assert_eq!(put_json.get("expected_revision"), Some(&json!(0)));
+            assert_eq!(st.profiles["brand-new"].meta.revision, 1);
+        }
+
+        // Subsequent edit on the now-present profile sends expected_revision: Some(1).
+        let mut edit = blank_upsert("brand-new");
+        edit.target = Some("vpn2.new.example:1194".into());
+        store.upsert(edit).await.expect("update existing profile");
+        let st = netd_http.state.lock().expect("lock");
+        assert_eq!(
+            st.put_expected_revisions.last(),
+            Some(&("brand-new".to_owned(), Some(1)))
+        );
+    }
+
+    #[tokio::test]
+    async fn mfa_mode_change_triggers_tunnel_spec_changed_and_disconnects_active_mfa_session() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let netd_http = Arc::new(FakeNetdHttp::default());
+        let mut store = HostVpnProfileStore::new(dir.path(), Arc::new(FixedClock), Vec::new());
+        store.netd_client = NetdClient::new(dir.path().join("netd.sock"), netd_http.clone());
+
+        let mut create = blank_upsert("mfa-edit");
+        create.driver = Some(VpnDriver::OpenVpn);
+        create.target = Some("vpn.mfa.example:1194".into());
+        create.mfa_mode = Some(VpnMfaMode::Auto);
+        create.make_default = true;
+        store.upsert(create).await.expect("create mfa-edit");
+
+        // Direct unit check on tunnel_spec_changed for mfa_mode.
+        {
+            let st = netd_http.state.lock().expect("lock");
+            let base = st.profiles["mfa-edit"].meta.clone();
+            assert!(!crate::vpn_profiles_netd_sync::tunnel_spec_changed(
+                &base, &base
+            ));
+            let mut changed = base.clone();
+            changed
+                .config
+                .insert("mfa_mode".into(), json!("static_challenge"));
+            assert!(
+                crate::vpn_profiles_netd_sync::tunnel_spec_changed(&base, &changed),
+                "editing mfa_mode must mark tunnel_spec_changed == true"
+            );
+        }
+
+        // End-to-end: editing mfa_mode while in needs_code or authenticating must disconnect
+        // before PUT so stale MFA session encoding is not kept alive.
+        for (state, attempt_id, next_mode) in [
+            ("needs_code", "att-mfa-1", VpnMfaMode::StaticChallenge),
+            ("authenticating", "att-mfa-2", VpnMfaMode::OtpPrompt),
+        ] {
+            {
+                let mut st = netd_http.state.lock().expect("lock");
+                let prof = st.profiles.get_mut("mfa-edit").expect("mfa-edit");
+                prof.state = state.into();
+                prof.attempt_id = Some(attempt_id.into());
+                st.op_log.clear();
+            }
+            let mut edit = blank_upsert("mfa-edit");
+            edit.mfa_mode = Some(next_mode);
+            store
+                .upsert(edit)
+                .await
+                .unwrap_or_else(|e| panic!("edit mfa_mode in {state}: {e}"));
+
+            let st = netd_http.state.lock().expect("lock");
+            assert_eq!(
+                st.op_log,
+                vec!["DISCONNECT:mfa-edit", "PUT:mfa-edit"],
+                "mfa_mode edit in {state:?} must disconnect before PUT"
+            );
+            assert_eq!(
+                st.profiles["mfa-edit"]
+                    .meta
+                    .config
+                    .get("mfa_mode")
+                    .and_then(Value::as_str),
+                Some(next_mode.as_str())
+            );
+        }
     }
 }

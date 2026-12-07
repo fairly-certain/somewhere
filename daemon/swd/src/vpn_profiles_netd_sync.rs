@@ -76,6 +76,7 @@ pub(crate) fn tunnel_spec_changed(existing: &NetdProfileMeta, updated: &NetdProf
         || existing.config.get("routing_mode") != updated.config.get("routing_mode")
         || existing.config.get("full_tunnel") != updated.config.get("full_tunnel")
         || existing.config.get("route_nopull") != updated.config.get("route_nopull")
+        || existing.config.get("mfa_mode") != updated.config.get("mfa_mode")
 }
 
 fn is_partial_wireguard_without_config(stored: &StoredConfigProfile) -> bool {
@@ -135,6 +136,8 @@ impl HostVpnProfileStore {
         }
         if let Some(ex) = existing {
             apply_existing_native_fields(&mut req, ex);
+        } else {
+            req.expected_revision = Some(0);
         }
         Ok(Some(req))
     }
@@ -351,11 +354,17 @@ impl HostVpnProfileStore {
         )?;
         if let Some(ex) = existing {
             apply_existing_native_fields(&mut upsert_req, ex);
+        } else {
+            upsert_req.expected_revision = Some(0);
         }
+        let expected_put_rev = upsert_req.expected_revision;
         let upsert_key = self.next_idempotency_key("upsert", &req.id);
-        netd.upsert_profile(&upsert_req, Some(&upsert_key)).await?;
+        let upserted = netd.upsert_profile(&upsert_req, Some(&upsert_key)).await?;
+        let connect_expected_rev = (upserted.meta.revision > 0)
+            .then_some(upserted.meta.revision)
+            .or_else(|| expected_put_rev.filter(|&r| r > 0));
         let connect_key = self.next_idempotency_key("connect", &req.id);
-        netd.connect_profile(&req.id, &secrets, None, Some(&connect_key))
+        netd.connect_profile(&req.id, &secrets, connect_expected_rev, Some(&connect_key))
             .await?;
         Ok(())
     }
