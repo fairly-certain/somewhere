@@ -9,7 +9,8 @@ use std::process::Stdio;
 use serde_json::{Map, Value, json};
 use sw_family_vpn::{
     LiveProfileStatus, MultiGateway, NetdClient, NetdProfileMeta, NetdUpsertProfileRequest,
-    VpnDriver, normalize_cidr_or_host_route, split_ovpn_for_netd, split_wireguard_for_netd,
+    VpnDriver, VpnRoutingMode, normalize_cidr_or_host_route, split_ovpn_for_netd,
+    split_wireguard_for_netd,
 };
 
 use crate::vpn_gateway_probes::HELPER_INSTALL_CMD;
@@ -62,6 +63,31 @@ fn push_unique_trimmed(dst: &mut Vec<String>, item: &str) {
     if !trimmed.is_empty() && !dst.iter().any(|existing| existing == trimmed) {
         dst.push(trimmed.to_owned());
     }
+}
+
+fn push_unique_domain(dst: &mut Vec<String>, item: &str) {
+    let normalized = item
+        .trim()
+        .trim_start_matches('~')
+        .trim_end_matches('.')
+        .trim();
+    if !normalized.is_empty() && !dst.iter().any(|existing| existing == normalized) {
+        dst.push(normalized.to_owned());
+    }
+}
+
+pub(crate) fn apply_routing_mode_config(config: &mut Map<String, Value>, raw_mode: Option<&str>) {
+    let mode = raw_mode.map(VpnRoutingMode::parse).unwrap_or_default();
+    config.insert("routing_mode".into(), json!(mode.as_str()));
+    config.insert("compat_routing_mode".into(), json!(mode.as_str()));
+    config.insert(
+        "full_tunnel".into(),
+        json!(mode == VpnRoutingMode::FullTunnel),
+    );
+    config.insert(
+        "route_nopull".into(),
+        json!(mode == VpnRoutingMode::ProxyOnly),
+    );
 }
 
 fn extend_unique(dst: &mut Vec<String>, items: &[String]) {
@@ -262,7 +288,9 @@ impl HostVpnProfileStore {
         let mut endpoint = trim_non_empty(stored.remote.as_deref().or(stored.target.as_deref()));
         let mut dns_servers = Vec::new();
         let mut domains = Vec::new();
-        extend_unique(&mut domains, &stored.domains);
+        for raw_domain in &stored.domains {
+            push_unique_domain(&mut domains, raw_domain);
+        }
         for raw_dns in &stored.dns {
             let trimmed = raw_dns.trim();
             if trimmed.is_empty() {
@@ -271,7 +299,7 @@ impl HostVpnProfileStore {
             if trimmed.parse::<IpAddr>().is_ok() {
                 push_unique_trimmed(&mut dns_servers, trimmed);
             } else {
-                push_unique_trimmed(&mut domains, trimmed);
+                push_unique_domain(&mut domains, trimmed);
             }
         }
         let mut normalized_stored_routes = Vec::new();
@@ -337,7 +365,9 @@ impl HostVpnProfileStore {
                     secrets.extend(wg_secrets);
                     extend_unique(&mut routes, &wg_cfg.allowed_ips);
                     extend_unique(&mut dns_servers, &wg_cfg.dns_servers);
-                    extend_unique(&mut domains, &wg_cfg.dns_domains);
+                    for dom in &wg_cfg.dns_domains {
+                        push_unique_domain(&mut domains, dom);
+                    }
                     if endpoint.is_none() {
                         endpoint = trim_non_empty(wg_cfg.endpoint.as_deref());
                     }
@@ -370,8 +400,8 @@ impl HostVpnProfileStore {
             );
         }
 
+        apply_routing_mode_config(&mut config, stored.routing_mode.as_deref());
         for (k, v) in [
-            ("compat_routing_mode", stored.routing_mode.as_deref()),
             ("compat_socks_listen", stored.socks_listen.as_deref()),
             ("compat_http_listen", stored.http_listen.as_deref()),
             ("mfa_mode", stored.mfa_mode.as_deref()),
@@ -609,7 +639,7 @@ mod tests {
     use sw_family_vpn::{
         NETD_PROTOCOL, NetdChallenge, NetdClient, NetdProfileStatus, NetdStatus,
         NetdUpsertProfileRequest, ProfileConnectRequest, ProfileUpsertRequest, VpnDriver,
-        VpnProfileStore,
+        VpnProfileStore, VpnRoutingMode,
     };
     use sw_kernel::EffectFuture;
 
@@ -642,9 +672,12 @@ mod tests {
         disconnect_idempotency_keys: Vec<Option<String>>,
         deleted_ids: Vec<String>,
         op_log: Vec<String>,
+        status_get_count: usize,
+        fail_status: bool,
         fail_disconnect: bool,
         fail_delete: bool,
         fail_hello_timeout: bool,
+        bump_revision_on_disconnect: bool,
         next_revision: u64,
     }
 
@@ -701,7 +734,16 @@ mod tests {
                     })));
                 }
                 if method == "GET" && path == "/v1/status" {
-                    let st = self.state.lock().expect("lock");
+                    let mut st = self.state.lock().expect("lock");
+                    st.status_get_count += 1;
+                    if st.fail_status {
+                        return Ok(HttpResponse {
+                            status: 500,
+                            body: br#"{"error":{"code":"SW_NET_INTERNAL","message":"forced status error"}}"#
+                                .to_vec(),
+                            headers: Vec::new(),
+                        });
+                    }
                     let snapshot = NetdStatus {
                         daemon_instance_id: "netd-test-1".into(),
                         seq: 2,
@@ -818,6 +860,7 @@ mod tests {
                     st.op_log.push(format!("DISCONNECT:{id}"));
                     st.disconnected_ids.push(id.to_owned());
                     st.challenges.retain(|c| c.profile_id != id);
+                    let bump_rev = st.bump_revision_on_disconnect;
                     let Some(prof) = st.profiles.get_mut(id) else {
                         return Ok(HttpResponse {
                             status: 404,
@@ -827,7 +870,11 @@ mod tests {
                         });
                     };
                     prof.state = "disconnected".into();
+                    prof.session_id = None;
                     prof.attempt_id = None;
+                    if bump_rev {
+                        prof.meta.revision += 1;
+                    }
                     let prof_clone = prof.clone();
                     return Ok(ok_json(&json!({ "profile": prof_clone })));
                 }
@@ -1800,6 +1847,389 @@ profiles:
                 .profiles
                 .contains_key("wg-decl-missing"),
             "partial WireGuard without peer_public_key must not be pushed to sw-netd"
+        );
+    }
+
+    #[tokio::test]
+    async fn connect_via_netd_uses_single_status_snapshot_and_fails_closed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let netd_http = Arc::new(FakeNetdHttp::default());
+        let mut store = HostVpnProfileStore::new(dir.path(), Arc::new(FixedClock), Vec::new());
+        store.netd_client = NetdClient::new(dir.path().join("netd.sock"), netd_http.clone());
+
+        let stored = StoredConfigProfile::from_config_profile(
+            "corp".into(),
+            &sw_config::VpnProfile {
+                driver: sw_config::VpnDriver::OpenVpn,
+                target: Some("vpn.corp.example:1194".into()),
+                domains: vec!["corp.example".into()],
+                enabled: true,
+                ..sw_config::VpnProfile::default()
+            },
+        );
+        let cfg = crate::vpn_profiles_io::MultiConfigFile {
+            default: "corp".into(),
+            profiles: vec![stored.clone()],
+            ..Default::default()
+        };
+        let connect_req = ProfileConnectRequest {
+            id: "corp".into(),
+            code: None,
+            attempt_id: None,
+            password_override: None,
+        };
+
+        // 1. Brand-new profile (absent from status snapshot): makes exactly ONE GET /v1/status,
+        // sends expected_revision: None, and connects.
+        store
+            .connect_via_netd(&store.netd_client, &cfg, &stored, &connect_req)
+            .await
+            .expect("connect new profile");
+        {
+            let st = netd_http.state.lock().expect("lock");
+            assert_eq!(
+                st.status_get_count, 1,
+                "connect_via_netd must issue exactly one GET /v1/status"
+            );
+            assert_eq!(st.put_expected_revisions, vec![("corp".to_owned(), None)]);
+            assert_eq!(st.profiles["corp"].state, "connected");
+        }
+
+        // 2. Seed native fields on disconnected profile, then force GET /v1/status to fail (500).
+        // connect_via_netd must fail closed WITHOUT issuing PUT or /connect, leaving allow_hosts
+        // and kill_switch intact.
+        {
+            let mut st = netd_http.state.lock().expect("lock");
+            let prof = st.profiles.get_mut("corp").expect("corp profile");
+            prof.state = "disconnected".into();
+            prof.session_id = None;
+            prof.meta.allow_hosts = vec!["10.40.0.10".into(), "db.corp.example".into()];
+            prof.meta.kill_switch = true;
+            prof.meta.revision = 7;
+            st.status_get_count = 0;
+            st.put_raw_bodies.clear();
+            st.put_expected_revisions.clear();
+            st.connect_secrets.clear();
+            st.fail_status = true;
+        }
+        let err = store
+            .connect_via_netd(&store.netd_client, &cfg, &stored, &connect_req)
+            .await
+            .expect_err("status read error must fail closed");
+        assert!(err.contains("forced status error"), "{err}");
+        {
+            let st = netd_http.state.lock().expect("lock");
+            assert_eq!(st.status_get_count, 1);
+            assert!(
+                st.put_raw_bodies.is_empty(),
+                "PUT must not run when status read fails"
+            );
+            assert!(
+                st.connect_secrets.is_empty(),
+                "POST /connect must not run when status read fails"
+            );
+            let prof = &st.profiles["corp"];
+            assert_eq!(prof.meta.allow_hosts, vec!["10.40.0.10", "db.corp.example"]);
+            assert!(prof.meta.kill_switch);
+            assert_eq!(prof.meta.revision, 7);
+        }
+
+        // 3. Once status succeeds again, connect makes ONE GET /v1/status, preserves native fields
+        // and sends expected_revision: Some(7).
+        {
+            let mut st = netd_http.state.lock().expect("lock");
+            st.fail_status = false;
+            st.status_get_count = 0;
+        }
+        store
+            .connect_via_netd(&store.netd_client, &cfg, &stored, &connect_req)
+            .await
+            .expect("connect after status recovery");
+        {
+            let st = netd_http.state.lock().expect("lock");
+            assert_eq!(st.status_get_count, 1);
+            assert_eq!(
+                st.put_expected_revisions,
+                vec![("corp".to_owned(), Some(7))]
+            );
+            let prof = &st.profiles["corp"];
+            assert_eq!(prof.meta.allow_hosts, vec!["10.40.0.10", "db.corp.example"]);
+            assert!(prof.meta.kill_switch);
+            assert_eq!(prof.state, "connected");
+        }
+
+        // 4. Already-connected profile returns Ok(()) with ONE GET /v1/status and zero PUT/connect.
+        {
+            let mut st = netd_http.state.lock().expect("lock");
+            st.status_get_count = 0;
+            st.put_raw_bodies.clear();
+            st.connect_secrets.clear();
+        }
+        store
+            .connect_via_netd(&store.netd_client, &cfg, &stored, &connect_req)
+            .await
+            .expect("idempotent connect on connected profile");
+        let st = netd_http.state.lock().expect("lock");
+        assert_eq!(st.status_get_count, 1);
+        assert!(st.put_raw_bodies.is_empty());
+        assert!(st.connect_secrets.is_empty());
+    }
+
+    #[tokio::test]
+    async fn sync_upsert_disconnects_active_mfa_connecting_and_aborts_on_revision_conflict() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let netd_http = Arc::new(FakeNetdHttp::default());
+        let mut store = HostVpnProfileStore::new(dir.path(), Arc::new(FixedClock), Vec::new());
+        store.netd_client = NetdClient::new(dir.path().join("netd.sock"), netd_http.clone());
+
+        let mut initial = blank_upsert("corp-mfa");
+        initial.driver = Some(VpnDriver::OpenVpn);
+        initial.target = Some("vpn1.corp.example:1194".into());
+        initial.make_default = true;
+        store.upsert(initial).await.expect("initial upsert");
+
+        // Active MFA (needs_auth), authenticating, and connecting states must disconnect before PUT.
+        for (idx, (state, attempt_id, next_target)) in [
+            ("needs_auth", Some("att-mfa-1"), "vpn2.corp.example:1194"),
+            (
+                "authenticating",
+                Some("att-mfa-2"),
+                "vpn3.corp.example:1194",
+            ),
+            ("connecting", None, "vpn4.corp.example:1194"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            {
+                let mut st = netd_http.state.lock().expect("lock");
+                let prof = st.profiles.get_mut("corp-mfa").expect("corp-mfa");
+                prof.state = state.into();
+                prof.attempt_id = attempt_id.map(str::to_owned);
+                st.op_log.clear();
+            }
+            let mut edit = blank_upsert("corp-mfa");
+            edit.target = Some(next_target.into());
+            store
+                .upsert(edit)
+                .await
+                .unwrap_or_else(|e| panic!("case {idx} ({state}) upsert failed: {e}"));
+            let st = netd_http.state.lock().expect("lock");
+            assert_eq!(
+                st.op_log,
+                vec!["DISCONNECT:corp-mfa", "PUT:corp-mfa"],
+                "state {state:?} must disconnect before PUT on spec change"
+            );
+        }
+
+        // Idle disconnected_guarded (kill-switch active, no session/attempt) must NOT needlessly disconnect.
+        {
+            let mut st = netd_http.state.lock().expect("lock");
+            let prof = st.profiles.get_mut("corp-mfa").expect("corp-mfa");
+            prof.state = "disconnected_guarded".into();
+            prof.session_id = None;
+            prof.attempt_id = None;
+            prof.meta.kill_switch = true;
+            st.op_log.clear();
+        }
+        let mut guarded_edit = blank_upsert("corp-mfa");
+        guarded_edit.target = Some("vpn5.corp.example:1194".into());
+        store
+            .upsert(guarded_edit)
+            .await
+            .expect("edit while disconnected_guarded");
+        {
+            let st = netd_http.state.lock().expect("lock");
+            assert_eq!(
+                st.op_log,
+                vec!["PUT:corp-mfa"],
+                "idle disconnected_guarded must not trigger needless disconnect"
+            );
+        }
+
+        // Concurrent revision bump during disconnect must abort with SW_NET_CONFLICT and skip PUT.
+        let read_rev = {
+            let mut st = netd_http.state.lock().expect("lock");
+            let prof = st.profiles.get_mut("corp-mfa").expect("corp-mfa");
+            prof.state = "connected".into();
+            prof.session_id = Some("sess-live".into());
+            prof.meta.allow_hosts = vec!["10.50.0.1".into()];
+            let rev = prof.meta.revision;
+            st.op_log.clear();
+            st.bump_revision_on_disconnect = true;
+            rev
+        };
+        let mut conflict_edit = blank_upsert("corp-mfa");
+        conflict_edit.target = Some("vpn6.corp.example:1194".into());
+        let err = store
+            .upsert(conflict_edit)
+            .await
+            .expect_err("concurrent revision change during disconnect must fail with conflict");
+        assert!(err.contains("SW_NET_CONFLICT"), "{err}");
+        assert!(err.contains(&read_rev.to_string()), "{err}");
+
+        let st = netd_http.state.lock().expect("lock");
+        assert_eq!(
+            st.op_log,
+            vec!["DISCONNECT:corp-mfa"],
+            "PUT must not run after concurrent revision conflict during disconnect"
+        );
+        let prof = &st.profiles["corp-mfa"];
+        assert_eq!(
+            prof.meta.endpoint.as_deref(),
+            Some("vpn5.corp.example:1194"),
+            "previous endpoint must remain intact on sw-netd after conflict abort"
+        );
+        assert_eq!(prof.meta.allow_hosts, vec!["10.50.0.1"]);
+    }
+
+    #[tokio::test]
+    async fn routing_mode_flags_forwarded_and_detected_as_tunnel_spec_change() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let netd_http = Arc::new(FakeNetdHttp::default());
+        let mut store = HostVpnProfileStore::new(dir.path(), Arc::new(FixedClock), Vec::new());
+        store.netd_client = NetdClient::new(dir.path().join("netd.sock"), netd_http.clone());
+
+        let build_for = |mode: Option<VpnRoutingMode>| {
+            let mut prof = StoredConfigProfile::from_config_profile(
+                "rt-test".into(),
+                &sw_config::VpnProfile {
+                    driver: sw_config::VpnDriver::OpenVpn,
+                    target: Some("vpn.rt.example:1194".into()),
+                    ..sw_config::VpnProfile::default()
+                },
+            );
+            prof.routing_mode = mode.map(|m| m.as_str().to_owned());
+            store
+                .build_netd_profile_and_secrets(&prof, false, None)
+                .expect("build netd profile")
+                .0
+                .meta
+        };
+
+        let default_meta = build_for(None);
+        assert_eq!(
+            default_meta.config.get("routing_mode"),
+            Some(&json!("split_gateway"))
+        );
+        assert_eq!(
+            default_meta.config.get("compat_routing_mode"),
+            Some(&json!("split_gateway"))
+        );
+        assert_eq!(default_meta.config.get("full_tunnel"), Some(&json!(false)));
+        assert_eq!(default_meta.config.get("route_nopull"), Some(&json!(false)));
+
+        let split_meta = build_for(Some(VpnRoutingMode::SplitGateway));
+        assert_eq!(
+            split_meta.config.get("routing_mode"),
+            Some(&json!("split_gateway"))
+        );
+        assert_eq!(split_meta.config.get("full_tunnel"), Some(&json!(false)));
+        assert_eq!(split_meta.config.get("route_nopull"), Some(&json!(false)));
+
+        let proxy_meta = build_for(Some(VpnRoutingMode::ProxyOnly));
+        assert_eq!(
+            proxy_meta.config.get("routing_mode"),
+            Some(&json!("proxy_only"))
+        );
+        assert_eq!(
+            proxy_meta.config.get("compat_routing_mode"),
+            Some(&json!("proxy_only"))
+        );
+        assert_eq!(proxy_meta.config.get("full_tunnel"), Some(&json!(false)));
+        assert_eq!(proxy_meta.config.get("route_nopull"), Some(&json!(true)));
+
+        let full_meta = build_for(Some(VpnRoutingMode::FullTunnel));
+        assert_eq!(
+            full_meta.config.get("routing_mode"),
+            Some(&json!("full_tunnel"))
+        );
+        assert_eq!(
+            full_meta.config.get("compat_routing_mode"),
+            Some(&json!("full_tunnel"))
+        );
+        assert_eq!(full_meta.config.get("full_tunnel"), Some(&json!(true)));
+        assert_eq!(full_meta.config.get("route_nopull"), Some(&json!(false)));
+
+        assert!(!crate::vpn_profiles_netd_sync::tunnel_spec_changed(
+            &default_meta,
+            &split_meta
+        ));
+        assert!(crate::vpn_profiles_netd_sync::tunnel_spec_changed(
+            &split_meta,
+            &proxy_meta
+        ));
+        assert!(crate::vpn_profiles_netd_sync::tunnel_spec_changed(
+            &split_meta,
+            &full_meta
+        ));
+        assert!(crate::vpn_profiles_netd_sync::tunnel_spec_changed(
+            &full_meta,
+            &proxy_meta
+        ));
+
+        // End-to-end: switching a connected profile from full_tunnel -> proxy_only disconnects
+        // before PUT and overwrites full_tunnel=false, route_nopull=true.
+        let mut create = blank_upsert("rt-live");
+        create.driver = Some(VpnDriver::OpenVpn);
+        create.target = Some("vpn.rt.example:1194".into());
+        create.routing_mode = Some(VpnRoutingMode::FullTunnel);
+        store.upsert(create).await.expect("upsert full_tunnel");
+        store
+            .connect(ProfileConnectRequest {
+                id: "rt-live".into(),
+                code: None,
+                attempt_id: None,
+                password_override: None,
+            })
+            .await
+            .expect("connect rt-live");
+        netd_http.state.lock().expect("lock").op_log.clear();
+
+        let mut switch_proxy = blank_upsert("rt-live");
+        switch_proxy.routing_mode = Some(VpnRoutingMode::ProxyOnly);
+        store
+            .upsert(switch_proxy)
+            .await
+            .expect("switch to proxy_only");
+        let st = netd_http.state.lock().expect("lock");
+        assert_eq!(st.op_log, vec!["DISCONNECT:rt-live", "PUT:rt-live"]);
+        let live_cfg = &st.profiles["rt-live"].meta.config;
+        assert_eq!(live_cfg.get("routing_mode"), Some(&json!("proxy_only")));
+        assert_eq!(live_cfg.get("full_tunnel"), Some(&json!(false)));
+        assert_eq!(live_cfg.get("route_nopull"), Some(&json!(true)));
+    }
+
+    #[test]
+    fn dns_and_domain_tokens_normalize_tilde_and_trailing_dots() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = HostVpnProfileStore::new(dir.path(), Arc::new(FixedClock), Vec::new());
+
+        let prof = StoredConfigProfile::from_config_profile(
+            "norm-dns".into(),
+            &sw_config::VpnProfile {
+                driver: sw_config::VpnDriver::OpenVpn,
+                domains: vec![
+                    "~corp.example.".into(),
+                    "  ~internal.corp.. ".into(),
+                    "~.".into(),
+                ],
+                dns: vec![
+                    "10.66.0.1".into(),
+                    "~search.corp.example.".into(),
+                    "corp.example".into(),
+                    " ~. ".into(),
+                ],
+                ..sw_config::VpnProfile::default()
+            },
+        );
+        let (req, _) = store
+            .build_netd_profile_and_secrets(&prof, false, None)
+            .expect("build normalized profile");
+        assert_eq!(req.meta.dns_servers, vec!["10.66.0.1"]);
+        assert_eq!(
+            req.meta.domains,
+            vec!["corp.example", "internal.corp", "search.corp.example"]
         );
     }
 }

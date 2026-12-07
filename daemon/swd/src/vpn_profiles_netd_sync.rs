@@ -13,7 +13,7 @@ use sw_family_vpn::{
 
 use crate::vpn_profiles::HostVpnProfileStore;
 use crate::vpn_profiles_io::{MultiConfigFile, StoredConfigProfile};
-use crate::vpn_profiles_netd::ActiveVpnBackend;
+use crate::vpn_profiles_netd::{ActiveVpnBackend, apply_routing_mode_config};
 
 static IDEMPOTENCY_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -42,7 +42,24 @@ pub(crate) fn apply_existing_native_fields(
     req.meta.auto_reconnect = existing.meta.auto_reconnect;
     req.meta.dns_mode = existing.meta.dns_mode.clone();
     req.meta.secret_refs = existing.meta.secret_refs.clone();
-    req.expected_revision = Some(existing.meta.revision);
+    req.expected_revision = (existing.meta.revision > 0).then_some(existing.meta.revision);
+}
+
+pub(crate) fn has_active_netd_session(status: &NetdProfileStatus) -> bool {
+    let has_session = status
+        .session_id
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    let has_attempt = status
+        .attempt_id
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    has_session
+        || has_attempt
+        || !matches!(
+            status.state.trim(),
+            "" | "disconnected" | "disconnected_guarded"
+        )
 }
 
 pub(crate) fn tunnel_spec_changed(existing: &NetdProfileMeta, updated: &NetdProfileMeta) -> bool {
@@ -56,6 +73,9 @@ pub(crate) fn tunnel_spec_changed(existing: &NetdProfileMeta, updated: &NetdProf
         || existing.config.get("socks_addr") != updated.config.get("socks_addr")
         || existing.config.get("cstp_addr") != updated.config.get("cstp_addr")
         || existing.config.get("local_addresses") != updated.config.get("local_addresses")
+        || existing.config.get("routing_mode") != updated.config.get("routing_mode")
+        || existing.config.get("full_tunnel") != updated.config.get("full_tunnel")
+        || existing.config.get("route_nopull") != updated.config.get("route_nopull")
 }
 
 fn is_partial_wireguard_without_config(stored: &StoredConfigProfile) -> bool {
@@ -96,9 +116,12 @@ impl HostVpnProfileStore {
                 let mut meta = ex.meta.clone();
                 meta.config
                     .insert("compat_default".into(), json!(is_default));
+                if let Some(mode) = stored.routing_mode.as_deref() {
+                    apply_routing_mode_config(&mut meta.config, Some(mode));
+                }
                 return Ok(Some(NetdUpsertProfileRequest {
                     meta,
-                    expected_revision: Some(ex.meta.revision),
+                    expected_revision: (ex.meta.revision > 0).then_some(ex.meta.revision),
                 }));
             }
             return Ok(None);
@@ -134,7 +157,7 @@ impl HostVpnProfileStore {
                 .insert("compat_default".into(), json!(is_default));
             NetdUpsertProfileRequest {
                 meta,
-                expected_revision: Some(existing.meta.revision),
+                expected_revision: (existing.meta.revision > 0).then_some(existing.meta.revision),
             }
         };
         let key = self.next_idempotency_key("upsert", &existing.meta.id);
@@ -208,9 +231,10 @@ impl HostVpnProfileStore {
             self.build_upsert_preserving_existing(stored, target_default == &stored.id, existing)?
         {
             if let Some(ex) = existing
-                && ex.state == "connected"
+                && has_active_netd_session(ex)
                 && tunnel_spec_changed(&ex.meta, &req.meta)
             {
+                let read_rev = ex.meta.revision;
                 let disc_key = self.next_idempotency_key("disconnect", &stored.id);
                 let after_disc = netd
                     .disconnect_profile(&stored.id, None, Some(&disc_key))
@@ -221,8 +245,13 @@ impl HostVpnProfileStore {
                             stored.id
                         )
                     })?;
-                req.expected_revision =
-                    (after_disc.meta.revision > 0).then_some(after_disc.meta.revision);
+                if after_disc.meta.revision != read_rev {
+                    return Err(format!(
+                        "SW_NET_CONFLICT: profile {:?} changed concurrently during disconnect (expected revision {}, got {})",
+                        stored.id, read_rev, after_disc.meta.revision
+                    ));
+                }
+                req.expected_revision = (read_rev > 0).then_some(read_rev);
             }
 
             let upsert_key = self.next_idempotency_key("upsert", &stored.id);
@@ -290,15 +319,22 @@ impl HostVpnProfileStore {
                 .submit_code(&req.id, req.attempt_id.as_deref(), code, Some(&key))
                 .await;
         }
-        let snapshot = netd.status().await.ok();
-        let live_map = netd.list_live_statuses().await.unwrap_or_default();
-        let keep_existing = live_map
-            .get(&req.id)
-            .is_some_and(|st| st.state == "connected" || st.state == "needs_code");
+        let snapshot = netd
+            .status()
+            .await
+            .map_err(|e| format!("live VPN daemon failed to report status before connect: {e}"))?;
+        let existing = snapshot.profiles.iter().find(|p| p.meta.id == stored.id);
+        let keep_existing = existing.is_some_and(|st| {
+            matches!(st.state.as_str(), "connected" | "needs_auth" | "needs_code")
+        });
         if keep_existing {
             return Ok(());
         }
-        let live_default = live_map.values().find(|l| l.default).map(|l| l.id.as_str());
+        let live_default = snapshot
+            .profiles
+            .iter()
+            .find(|p| is_compat_default(p))
+            .map(|p| p.meta.id.as_str());
         let is_default = live_default.map_or_else(
             || {
                 cfg.default == stored.id
@@ -313,10 +349,7 @@ impl HostVpnProfileStore {
             is_default,
             req.password_override.as_deref(),
         )?;
-        if let Some(ex) = snapshot
-            .as_ref()
-            .and_then(|s| s.profiles.iter().find(|p| p.meta.id == stored.id))
-        {
+        if let Some(ex) = existing {
             apply_existing_native_fields(&mut upsert_req, ex);
         }
         let upsert_key = self.next_idempotency_key("upsert", &req.id);
