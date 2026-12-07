@@ -34,18 +34,28 @@ impl Inner {
     }
 }
 
+/// The fake daemon's ephemeral routes: a status and body, or `None` for no such path.
 #[cfg(feature = "fake-daemon")]
 pub(crate) fn fake_ephemeral_route(
     method: &str,
     parts: &[&str],
-    body: &[u8],
-) -> Option<serde_json::Value> {
+    request: &crate::fake::Request,
+) -> Option<(u16, serde_json::Value)> {
+    let (headers, body) = (&request.headers, &request.body);
     match (method, parts) {
         ("POST", ["v1", "devices", "screen", op @ ("start" | "stop")]) => {
-            Some(crate::devices::fake_screen(op, body))
+            Some((200, crate::devices::fake_screen(op, body)))
         }
-        ("GET", ["v1", "host", "tailscale", "status"]) => Some(fake_host_tailscale("status")),
-        ("POST", ["v1", "host", "tailscale", "reauth"]) => Some(fake_host_tailscale("reauth")),
+        ("GET", ["v1", "devices", "status"]) => Some(crate::devices::fake_devices_status(headers)),
+        ("POST", ["v1", "devices", "presleep"]) => {
+            Some(crate::devices::fake_devices_presleep(headers, body))
+        }
+        ("GET", ["v1", "host", "tailscale", "status"]) => {
+            Some((200, fake_host_tailscale("status")))
+        }
+        ("POST", ["v1", "host", "tailscale", "reauth"]) => {
+            Some((200, fake_host_tailscale("reauth")))
+        }
         _ => None,
     }
 }

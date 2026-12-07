@@ -3,7 +3,6 @@
 //! methods on `Inner`.
 
 use std::collections::{HashMap, HashSet};
-use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, Weak};
@@ -19,6 +18,7 @@ use crate::runtime::{HostClock, RandomJitter, Runtime, SystemClock};
 use crate::session::{RetryOwner, RetryPolicy, Session};
 use crate::sse::Frame;
 use crate::store::{IntentRecord, Store};
+use crate::transport::{Interrupter, StreamConnector, UnixStreamConnector};
 
 /// How a host opens a core.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
@@ -229,7 +229,8 @@ pub struct StreamShared {
     pub cancelled: AtomicBool,
     cancel_state: Mutex<bool>,
     cancel_cv: Condvar,
-    pub socket: Mutex<Option<UnixStream>>,
+    /// Shuts the live connection down, whatever transport carries it.
+    pub interrupt: Mutex<Option<Interrupter>>,
     pub cursor: Mutex<Option<String>>,
 }
 
@@ -263,13 +264,13 @@ impl StreamShared {
 
     /// Shuts the live connection down so a blocked read returns.
     pub fn interrupt(&self) {
-        if let Some(socket) = self
-            .socket
+        if let Some(interrupt) = self
+            .interrupt
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
         {
-            let _ = socket.shutdown(std::net::Shutdown::Both);
+            interrupt.interrupt();
         }
     }
 
@@ -311,18 +312,22 @@ pub struct Inner {
 
 impl Inner {
     pub fn open_system(cfg: CoreConfig) -> Result<Arc<Self>> {
-        Self::open_inner(cfg, Arc::new(SystemClock), true)
+        Self::open_with(cfg, None, None)
     }
 
     pub fn open(cfg: CoreConfig, clock: Arc<dyn HostClock>) -> Result<Arc<Self>> {
-        Self::open_inner(cfg, clock, false)
+        Self::open_with(cfg, Some(clock), None)
     }
 
-    fn open_inner(
+    /// Opens on the host's clock, or the system's when `None`, dialing through `connector`,
+    /// or the Unix socket `cfg.socket_path` names when `None`.
+    pub fn open_with(
         cfg: CoreConfig,
-        clock: Arc<dyn HostClock>,
-        system_clock: bool,
+        clock: Option<Arc<dyn HostClock>>,
+        connector: Option<Arc<dyn StreamConnector>>,
     ) -> Result<Arc<Self>> {
+        let system_clock = clock.is_none();
+        let clock = clock.unwrap_or_else(|| Arc::new(SystemClock));
         if cfg.client.is_empty() || !valid_key(&cfg.client) {
             return Err(CoreError::Invalid {
                 detail: format!(
@@ -337,8 +342,10 @@ impl Inner {
             system_clock,
         };
         let store = Store::open(&PathBuf::from(&cfg.store_path))?;
-        let session = Session::new(
-            PathBuf::from(&cfg.socket_path),
+        let connector = connector
+            .unwrap_or_else(|| Arc::new(UnixStreamConnector::new(PathBuf::from(&cfg.socket_path))));
+        let session = Session::with_connector(
+            connector,
             Duration::from_millis(cfg.request_timeout_ms.max(1)),
         );
         let keys = match cfg.seed {

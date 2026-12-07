@@ -750,12 +750,12 @@ fn listen(shared: &Arc<Shared>) -> Result<()> {
     Ok(())
 }
 
-struct Request {
+pub(crate) struct Request {
     method: String,
     path: String,
     query: HashMap<String, String>,
-    headers: Vec<(String, String)>,
-    body: Vec<u8>,
+    pub(crate) headers: Vec<(String, String)>,
+    pub(crate) body: Vec<u8>,
 }
 
 fn unescape(text: &str) -> String {
@@ -918,8 +918,8 @@ fn serve(shared: &Shared, stop: &waiting::Stop, stream: UnixStream) {
         ("GET", ["v1", "events"]) => events(shared, stop, &stream, None, &request),
         ("GET", ["v1", "output", _, ..]) => output(shared, stop, &stream, &request),
         (method, parts) => {
-            match crate::host_tailscale::fake_ephemeral_route(method, parts, &request.body) {
-                Some(body) => respond(&stream, 200, &[], &body),
+            match crate::host_tailscale::fake_ephemeral_route(method, parts, &request) {
+                Some((status, body)) => respond(&stream, status, &[], &body),
                 None => respond(
                     &stream,
                     404,

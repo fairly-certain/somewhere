@@ -236,7 +236,7 @@ pub fn spawn(
                 end
             };
             *thread_shared
-                .socket
+                .interrupt
                 .lock()
                 .unwrap_or_else(|e| e.into_inner()) = None;
             listener.on_end(end);
@@ -268,12 +268,13 @@ fn read_once(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
-    let mut stream = match http::connect(inner.session.socket(), inner.session.timeout()) {
+    // A connection of its own, never a pooled one: the stream holds it until it ends.
+    let mut stream = match inner.session.connect() {
         Ok(s) => s,
         Err(e) => return unreachable(e),
     };
-    if let Ok(clone) = stream.try_clone() {
-        *shared.socket.lock().unwrap_or_else(|e| e.into_inner()) = Some(clone);
+    if let Ok(interrupt) = stream.interrupter() {
+        *shared.interrupt.lock().unwrap_or_else(|e| e.into_inner()) = Some(interrupt);
     }
     if shared.is_cancelled() {
         return Read1::End(OutputEnd::Cancelled);
@@ -287,7 +288,7 @@ fn read_once(
         headers.push(("Sw-Delegation", delegation));
     }
     let path = target(machine, query, cursor.as_deref());
-    if let Err(e) = http::write_request(&mut stream, "GET", &path, None, &headers) {
+    if let Err(e) = http::write_request(&mut *stream, "GET", &path, None, &headers, false) {
         return unreachable(HttpError::Lost(e));
     }
     let mut reader = BufReader::new(stream);
@@ -296,6 +297,12 @@ fn read_once(
         Err(e) => return unreachable(e),
     };
     inner.answered();
+    // The daemon sends a keep-alive every 15 seconds, so a read silent past the liveness
+    // means it is gone.
+    let idle = Duration::from_millis(inner.cfg.liveness_ms.max(1));
+    if status == 200 {
+        let _ = reader.get_ref().set_read_timeout(Some(idle));
+    }
     let mut body = BufReader::new(http::body_reader(reader, &head));
     if status != 200 {
         let mut text = Vec::new();
@@ -304,17 +311,6 @@ fn read_once(
         return Read1::End(OutputEnd::Refused {
             refusal: refusal(status, body),
         });
-    }
-    // The daemon sends a keep-alive every 15 seconds, so a read silent past the liveness
-    // means it is gone.
-    let idle = Duration::from_millis(inner.cfg.liveness_ms.max(1));
-    if let Some(socket) = shared
-        .socket
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-    {
-        let _ = socket.set_read_timeout(Some(idle));
     }
     let mut line = Vec::new();
     loop {

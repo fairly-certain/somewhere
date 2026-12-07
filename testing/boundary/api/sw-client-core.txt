@@ -57,6 +57,14 @@ sw_client_core::ClientReloadSignal.reason: String
 sw_client_core::ClientReloadSignal.requested_at: String
 sw_client_core::ClientReloadSignal.target_version: Option<String>
 sw_client_core::ClientReloadSignal: struct ClientReloadSignal {}  #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+sw_client_core::ClientStream: impl ClientStream for Foreign
+sw_client_core::ClientStream: impl ClientStream for TcpStream
+sw_client_core::ClientStream: impl ClientStream for std::os::unix::net::UnixStream  #[cfg(unix)]
+sw_client_core::ClientStream: trait ClientStream: Read + Write + Send
+sw_client_core::ClientStream: trait item fn idle_alive(&mut self) -> bool (provided)
+sw_client_core::ClientStream: trait item fn interrupter(&self) -> io::Result<Interrupter>
+sw_client_core::ClientStream: trait item fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()>
+sw_client_core::ClientStream: trait item fn set_write_timeout(&self, timeout: Option<Duration>) -> io::Result<()>
 sw_client_core::Core: impl Core :: fn abandon(&self, operation: String, consequence: String) -> Result<Submission>
 sw_client_core::Core: impl Core :: fn all_contexts(&self) -> bool
 sw_client_core::Core: impl Core :: fn answer(&self, operation: String, attempt: String, arguments: String) -> Result<Submission>
@@ -65,11 +73,14 @@ sw_client_core::Core: impl Core :: fn context(&self) -> Option<String>
 sw_client_core::Core: impl Core :: fn daemon(&self) -> Result<Option<DaemonInfo>>
 sw_client_core::Core: impl Core :: fn devices_focus(&self, remote: bool) -> Result<String>
 sw_client_core::Core: impl Core :: fn devices_permission(&self, kind: String) -> Result<String>
+sw_client_core::Core: impl Core :: fn devices_presleep(&self, action: String, reason: Option<String>) -> Result<String>
 sw_client_core::Core: impl Core :: fn devices_screen_start(&self, peer: String, source_mode: String, allow_input: bool, viewer_node_id: Option<String>) -> Result<String>
 sw_client_core::Core: impl Core :: fn devices_screen_start_v2(&self, peer: String, source_mode: String, allow_input: bool, viewer_node_id: Option<String>, viewer_media_node_id: Option<String>, pin_scheme: Option<String>, direction: Option<String>) -> Result<String>
 sw_client_core::Core: impl Core :: fn devices_screen_stop(&self, peer: Option<String>, session_id: Option<String>) -> Result<String>
 sw_client_core::Core: impl Core :: fn devices_seats_json(&self) -> Result<String>
 sw_client_core::Core: impl Core :: fn devices_share(&self, peer: String, edge: String, enable_clipboard: bool) -> Result<String>
+sw_client_core::Core: impl Core :: fn devices_status_json(&self) -> Result<String>
+sw_client_core::Core: impl Core :: fn devices_status_json_delegated(&self, delegation: String) -> Result<String>
 sw_client_core::Core: impl Core :: fn devices_stop(&self, peer: Option<String>, session_id: Option<String>) -> Result<String>
 sw_client_core::Core: impl Core :: fn discard_draft(&self, key: String) -> Result<bool>
 sw_client_core::Core: impl Core :: fn events(&self, operation: String, after: Option<String>, listener: Arc<dyn StreamListener>) -> Arc<Subscription>
@@ -77,6 +88,7 @@ sw_client_core::Core: impl Core :: fn fleet_convergence_tree(&self, now_ms: Opti
 sw_client_core::Core: impl Core :: fn give_way(&self) -> Result<Submission>
 sw_client_core::Core: impl Core :: fn host_tailscale_reauth(&self) -> Result<String>
 sw_client_core::Core: impl Core :: fn host_tailscale_status_json(&self) -> Result<String>
+sw_client_core::Core: impl Core :: fn idle_connections(&self) -> usize
 sw_client_core::Core: impl Core :: fn intents(&self) -> Result<Vec<IntentRecord>>
 sw_client_core::Core: impl Core :: fn lookup(&self, key: String) -> Result<Option<IntentRecord>>
 sw_client_core::Core: impl Core :: fn migrate(&self, operation: String, to: String) -> Result<Submission>
@@ -102,6 +114,9 @@ sw_client_core::Core: impl Core :: fn view_of(&self, name: String, subject: Stri
 sw_client_core::Core: impl Core :: fn view_with(&self, name: String, arguments: HashMap<String, String>, cursor: Option<String>, rows: Option<u32>, bytes: Option<u32>) -> Result<ViewPage>
 sw_client_core::Core: impl Core :: fn wait_for_daemon(&self, previous: Option<String>, deadline_ms: u64) -> Result<Option<DaemonInfo>>
 sw_client_core::Core: impl Core :: fn with_clock(config: CoreConfig, clock: Arc<dyn HostClock>) -> Result<Arc<Self>>
+sw_client_core::Core: impl Core :: fn with_clock_and_connector(config: CoreConfig, clock: Arc<dyn HostClock>, connector: Arc<dyn ForeignStreamConnector>) -> Result<Arc<Self>>
+sw_client_core::Core: impl Core :: fn with_connector(config: CoreConfig, connector: Arc<dyn ForeignStreamConnector>) -> Result<Arc<Self>>
+sw_client_core::Core: impl Core :: fn with_transport(config: CoreConfig, clock: Option<Arc<dyn HostClock>>, connector: Arc<dyn StreamConnector>) -> Result<Arc<Self>>
 sw_client_core::Core: struct Core {..}  #[derive(Debug, uniffi::Object)]
 sw_client_core::CoreConfig.client: String
 sw_client_core::CoreConfig.liveness_ms: u64
@@ -152,6 +167,19 @@ sw_client_core::FleetConvergenceTree.snoozes: Vec<SnoozeRow>
 sw_client_core::FleetConvergenceTree.updates_cursor: Option<String>
 sw_client_core::FleetConvergenceTree: impl FleetConvergenceTree :: fn build(cursor: Option<&str>, peers: &ViewPage, updates: &ViewPage, machines: &ViewPage, decisions: &ViewPage, now_ms: i64) -> Result<Self>
 sw_client_core::FleetConvergenceTree: struct FleetConvergenceTree {}  #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+sw_client_core::ForeignConnector.0: Arc<dyn ForeignStreamConnector>
+sw_client_core::ForeignConnector: impl StreamConnector for ForeignConnector
+sw_client_core::ForeignConnector: impl fmt::Debug for ForeignConnector
+sw_client_core::ForeignConnector: struct ForeignConnector()
+sw_client_core::ForeignStream: trait ForeignStream: Send + Sync
+sw_client_core::ForeignStream: trait item fn read(&self, max_bytes: u32) -> Result<Vec<u8>, StreamError>
+sw_client_core::ForeignStream: trait item fn set_read_timeout_ms(&self, ms: Option<u64>) -> Result<(), StreamError>
+sw_client_core::ForeignStream: trait item fn set_write_timeout_ms(&self, ms: Option<u64>) -> Result<(), StreamError>
+sw_client_core::ForeignStream: trait item fn shutdown(&self)
+sw_client_core::ForeignStream: trait item fn write(&self, bytes: Vec<u8>) -> Result<(), StreamError>
+sw_client_core::ForeignStreamConnector: trait ForeignStreamConnector: Send + Sync
+sw_client_core::ForeignStreamConnector: trait item fn connect(&self, timeout_ms: u64) -> Result<Arc<dyn ForeignStream>, StreamError>
+sw_client_core::ForeignStreamConnector: trait item fn endpoint(&self) -> String
 sw_client_core::Frame.data: String
 sw_client_core::Frame.event: String
 sw_client_core::Frame.id: Option<String>
@@ -198,6 +226,10 @@ sw_client_core::IntentState::Refused: Refused
 sw_client_core::IntentState::Sent: Sent
 sw_client_core::IntentState::Settled: Settled
 sw_client_core::IntentState::Unknown: Unknown
+sw_client_core::Interrupter: impl Interrupter :: fn interrupt(&self)
+sw_client_core::Interrupter: impl Interrupter :: fn new(shutdown: impl Fn() + Send + Sync + 'static) -> Self
+sw_client_core::Interrupter: impl fmt::Debug for Interrupter
+sw_client_core::Interrupter: struct Interrupter(..)  #[derive(Clone)]
 sw_client_core::MACHINES_VIEW: const MACHINES_VIEW: &str = "machines"
 sw_client_core::OperationRecord.authority: Option<String>
 sw_client_core::OperationRecord.body: String
@@ -403,6 +435,15 @@ sw_client_core::SnoozeRow.snoozed_by: Option<String>
 sw_client_core::SnoozeRow.until: String
 sw_client_core::SnoozeRow: impl SnoozeRow :: fn is_active(&self, now_ms: i64) -> bool
 sw_client_core::SnoozeRow: struct SnoozeRow {}  #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+sw_client_core::StreamConnector: trait StreamConnector: Send + Sync
+sw_client_core::StreamConnector: trait item fn connect(&self, timeout: Duration) -> io::Result<Box<dyn ClientStream>>
+sw_client_core::StreamConnector: trait item fn endpoint(&self) -> String
+sw_client_core::StreamError: enum StreamError  #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error, uniffi::Error)]
+sw_client_core::StreamError: impl From<uniffi::UnexpectedUniFFICallbackError> for StreamError
+sw_client_core::StreamError::Other: Other { detail: String }
+sw_client_core::StreamError::Refused: Refused { detail: String }
+sw_client_core::StreamError::Reset: Reset { detail: String }
+sw_client_core::StreamError::TimedOut: TimedOut
 sw_client_core::StreamListener: trait StreamListener: Send + Sync
 sw_client_core::StreamListener: trait item fn on_frame(&self, frame: Frame)
 sw_client_core::StreamListener: trait item fn on_operation(&self, operation: OperationRecord)
@@ -426,6 +467,9 @@ sw_client_core::Subscription: impl Subscription :: fn is_active(&self) -> bool
 sw_client_core::Subscription: struct Subscription {..}  #[derive(Debug, uniffi::Object)]
 sw_client_core::SystemClock: impl HostClock for SystemClock
 sw_client_core::SystemClock: struct SystemClock;  #[derive(Debug)]
+sw_client_core::UnixStreamConnector: impl StreamConnector for UnixStreamConnector
+sw_client_core::UnixStreamConnector: impl UnixStreamConnector :: fn new(path: impl Into<std::path::PathBuf>) -> Self
+sw_client_core::UnixStreamConnector: struct UnixStreamConnector {..}  #[derive(Clone, Debug)]
 sw_client_core::UpdateChannel: enum UpdateChannel  #[derive(Clone, Debug, Eq, PartialEq)]
 sw_client_core::UpdateChannel: impl Default for UpdateChannel
 sw_client_core::UpdateChannel: impl Serialize for UpdateChannel
@@ -538,11 +582,14 @@ sw_client_core::core::Inner: impl Inner :: fn answered(&self)
 sw_client_core::core::Inner: impl Inner :: fn cancel(&self, operation: &str) -> Result<CancelStatus>
 sw_client_core::core::Inner: impl Inner :: fn devices_focus(&self, remote: bool) -> Result<String>
 sw_client_core::core::Inner: impl Inner :: fn devices_permission(&self, kind: &str) -> Result<String>
+sw_client_core::core::Inner: impl Inner :: fn devices_presleep(&self, action: &str, reason: Option<&str>) -> Result<String>
 sw_client_core::core::Inner: impl Inner :: fn devices_screen_start(&self, peer: &str, source_mode: &str, allow_input: bool, viewer_node_id: Option<&str>) -> Result<String>
 sw_client_core::core::Inner: impl Inner :: fn devices_screen_start_v2(&self, peer: &str, source_mode: &str, allow_input: bool, viewer_node_id: Option<&str>, viewer_media_node_id: Option<&str>, pin_scheme: Option<&str>, direction: Option<&str>) -> Result<String>
 sw_client_core::core::Inner: impl Inner :: fn devices_screen_stop(&self, peer: Option<&str>, session_id: Option<&str>) -> Result<String>
 sw_client_core::core::Inner: impl Inner :: fn devices_seats_json(&self) -> Result<String>
 sw_client_core::core::Inner: impl Inner :: fn devices_share(&self, peer: &str, edge: &str, enable_clipboard: bool) -> Result<String>
+sw_client_core::core::Inner: impl Inner :: fn devices_status_json(&self) -> Result<String>
+sw_client_core::core::Inner: impl Inner :: fn devices_status_json_delegated(&self, delegation: &str) -> Result<String>
 sw_client_core::core::Inner: impl Inner :: fn devices_stop(&self, peer: Option<&str>, session_id: Option<&str>) -> Result<String>
 sw_client_core::core::Inner: impl Inner :: fn give_way(&self) -> Result<Submission>
 sw_client_core::core::Inner: impl Inner :: fn host_tailscale_reauth(&self) -> Result<String>
@@ -555,6 +602,7 @@ sw_client_core::core::Inner: impl Inner :: fn note_operation(&self, op: &Operati
 sw_client_core::core::Inner: impl Inner :: fn now(&self) -> i64
 sw_client_core::core::Inner: impl Inner :: fn open(cfg: CoreConfig, clock: Arc<dyn HostClock>) -> Result<Arc<Self>>
 sw_client_core::core::Inner: impl Inner :: fn open_system(cfg: CoreConfig) -> Result<Arc<Self>>
+sw_client_core::core::Inner: impl Inner :: fn open_with(cfg: CoreConfig, clock: Option<Arc<dyn HostClock>>, connector: Option<Arc<dyn StreamConnector>>) -> Result<Arc<Self>>
 sw_client_core::core::Inner: impl Inner :: fn operation(&self, id: &str) -> Result<OperationRecord>
 sw_client_core::core::Inner: impl Inner :: fn operation_raw(&self, id: &str) -> Result<OperationRecord>
 sw_client_core::core::Inner: impl Inner :: fn operation_with_hydrate(&self, id: &str, hydrate_max_bytes: Option<usize>) -> Result<OperationRecord>
@@ -591,7 +639,7 @@ sw_client_core::core::RegistryCache: struct RegistryCache {}  #[derive(Debug)]
 sw_client_core::core::StreamListener: pub use sw_client_core::StreamListener
 sw_client_core::core::StreamShared.cancelled: AtomicBool
 sw_client_core::core::StreamShared.cursor: Mutex<Option<String>>
-sw_client_core::core::StreamShared.socket: Mutex<Option<UnixStream>>
+sw_client_core::core::StreamShared.interrupt: Mutex<Option<Interrupter>>
 sw_client_core::core::StreamShared: impl StreamShared :: fn cancel(&self)
 sw_client_core::core::StreamShared: impl StreamShared :: fn interrupt(&self)
 sw_client_core::core::StreamShared: impl StreamShared :: fn is_cancelled(&self) -> bool
@@ -773,7 +821,7 @@ sw_client_core::http::Response: impl Response :: fn header(&self, name: &str) ->
 sw_client_core::http::Response: struct Response {}  #[derive(Clone, Debug)]
 sw_client_core::http::Streaming.body: Box<dyn BufRead + Send>
 sw_client_core::http::Streaming.headers: Vec<(String, String)>
-sw_client_core::http::Streaming.socket: UnixStream
+sw_client_core::http::Streaming.interrupt: Interrupter
 sw_client_core::http::Streaming.status: u16
 sw_client_core::http::Streaming: impl std::fmt::Debug for Streaming
 sw_client_core::http::Streaming: struct Streaming {}
@@ -783,8 +831,10 @@ sw_client_core::http::header: fn header<'a>(headers: &'a [(String, String)], nam
 sw_client_core::http::read_headers: fn read_headers<R: BufRead>(reader: &mut R) -> Result<Vec<(String, String)>, HttpError>
 sw_client_core::http::read_response_head: fn read_response_head<R: BufRead>(reader: &mut R) -> Result<(u16, Vec<(String, String)>), HttpError>
 sw_client_core::http::request: fn request(socket: &Path, method: &str, target: &str, body: Option<&[u8]>, timeout: Duration) -> Result<Response, HttpError>
+sw_client_core::http::request_via: fn request_via(connector: &dyn StreamConnector, method: &str, target: &str, body: Option<&[u8]>, extra: &[(&str, &str)], timeout: Duration) -> Result<Response, HttpError>
 sw_client_core::http::request_with_headers: fn request_with_headers(socket: &Path, method: &str, target: &str, body: Option<&[u8]>, extra: &[(&str, &str)], timeout: Duration) -> Result<Response, HttpError>
 sw_client_core::http::stream: fn stream(socket: &Path, target: &str, timeout: Duration, idle: Duration) -> Result<Streaming, HttpError>
+sw_client_core::http::stream_via: fn stream_via(connector: &dyn StreamConnector, target: &str, extra: &[(&str, &str)], timeout: Duration, idle: Duration) -> Result<Streaming, HttpError>
 sw_client_core::http::stream_with_headers: fn stream_with_headers(socket: &Path, target: &str, extra: &[(&str, &str)], timeout: Duration, idle: Duration) -> Result<Streaming, HttpError>
 sw_client_core::intents: mod
 sw_client_core::intents::check_schema: fn check_schema(capability: &str, schema: &Value, arguments: &Value) -> Result<()>
@@ -836,9 +886,12 @@ sw_client_core::session::RetryOwner: impl RetryOwner :: fn wait(&self, delay: Du
 sw_client_core::session::RetryOwner: impl RetryOwner :: fn wait_cancelable(&self, delay: Duration, shared: &StreamShared)
 sw_client_core::session::RetryOwner: struct RetryOwner {..}  #[derive(Debug)]
 sw_client_core::session::RetryPolicy: pub use sw_client_core::RetryPolicy
+sw_client_core::session::Session: impl Session :: fn connect(&self) -> std::result::Result<Box<dyn ClientStream>, HttpError>
+sw_client_core::session::Session: impl Session :: fn connector(&self) -> &Arc<dyn StreamConnector>
 sw_client_core::session::Session: impl Session :: fn current(&self) -> Option<DaemonInfo>
 sw_client_core::session::Session: impl Session :: fn daemon(&self, now: i64) -> Result<DaemonInfo>
 sw_client_core::session::Session: impl Session :: fn forget(&self)
+sw_client_core::session::Session: impl Session :: fn idle_connections(&self) -> usize
 sw_client_core::session::Session: impl Session :: fn json(&self, method: &str, target: &str, body: Option<&[u8]>) -> Result<(Response, Value)>
 sw_client_core::session::Session: impl Session :: fn json_with_headers(&self, method: &str, target: &str, body: Option<&[u8]>, extra: &[(&str, &str)]) -> Result<(Response, Value)>
 sw_client_core::session::Session: impl Session :: fn negotiate(&self, now: i64) -> Result<DaemonInfo>
@@ -846,9 +899,12 @@ sw_client_core::session::Session: impl Session :: fn new(socket: PathBuf, timeou
 sw_client_core::session::Session: impl Session :: fn raw(&self, method: &str, target: &str, body: Option<&[u8]>) -> std::result::Result<Response, HttpError>
 sw_client_core::session::Session: impl Session :: fn raw_with_headers(&self, method: &str, target: &str, body: Option<&[u8]>, extra: &[(&str, &str)]) -> std::result::Result<Response, HttpError>
 sw_client_core::session::Session: impl Session :: fn socket(&self) -> &Path
+sw_client_core::session::Session: impl Session :: fn stream_with_headers(&self, target: &str, extra: &[(&str, &str)], idle: Duration) -> std::result::Result<Streaming, HttpError>
 sw_client_core::session::Session: impl Session :: fn timeout(&self) -> Duration
 sw_client_core::session::Session: impl Session :: fn unreachable(&self, e: &HttpError) -> CoreError
-sw_client_core::session::Session: struct Session {..}  #[derive(Debug)]
+sw_client_core::session::Session: impl Session :: fn with_connector(connector: Arc<dyn StreamConnector>, timeout: Duration) -> Self
+sw_client_core::session::Session: impl std::fmt::Debug for Session
+sw_client_core::session::Session: struct Session {..}
 sw_client_core::session::answer: fn answer(response: &Response) -> Result<Value>
 sw_client_core::session::check_contract: fn check_contract(body: &Value) -> Result<()>
 sw_client_core::session::parse_daemon: fn parse_daemon(body: &[u8], now: i64) -> Result<DaemonInfo>
@@ -881,6 +937,15 @@ sw_client_core::store::Store: impl Store :: fn put(&mut self, r: &IntentRecord) 
 sw_client_core::store::Store: impl Store :: fn put_daemon(&mut self, socket: &str, d: &DaemonInfo) -> Result<()>
 sw_client_core::store::Store: impl Store :: fn set_state(&mut self, parent: Option<&str>, key: &str, state: IntentState, operation: Option<&str>, detail: Option<&str>) -> Result<()>
 sw_client_core::store::Store: struct Store {..}  #[derive(Debug)]
+sw_client_core::transport: mod
+sw_client_core::transport::ClientStream: pub use sw_client_core::ClientStream
+sw_client_core::transport::ForeignConnector: pub use sw_client_core::ForeignConnector
+sw_client_core::transport::ForeignStream: pub use sw_client_core::ForeignStream
+sw_client_core::transport::ForeignStreamConnector: pub use sw_client_core::ForeignStreamConnector
+sw_client_core::transport::Interrupter: pub use sw_client_core::Interrupter
+sw_client_core::transport::StreamConnector: pub use sw_client_core::StreamConnector
+sw_client_core::transport::StreamError: pub use sw_client_core::StreamError
+sw_client_core::transport::UnixStreamConnector: pub use sw_client_core::UnixStreamConnector
 sw_client_core::updates: mod
 sw_client_core::updates::CLIENT_RELOAD_REQUESTED: const CLIENT_RELOAD_REQUESTED: &str = "client.reload_requested"
 sw_client_core::updates::ClientPresence: pub use sw_client_core::ClientPresence

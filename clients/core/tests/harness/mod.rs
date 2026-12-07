@@ -360,6 +360,18 @@ fn read_request(client: &mut UnixStream) -> Option<Vec<u8>> {
     }
 }
 
+/// The request with `Connection: keep-alive` asked as `Connection: close`.
+fn close_upstream(request: &[u8]) -> Vec<u8> {
+    let (from, to) = (
+        &b"\r\nConnection: keep-alive\r\n"[..],
+        &b"\r\nConnection: close\r\n"[..],
+    );
+    match request.windows(from.len()).position(|w| w == from) {
+        Some(at) => [&request[..at], to, &request[at + from.len()..]].concat(),
+        None => request.to_vec(),
+    }
+}
+
 /// Serves one connection: counts the request, applies a lost answer, and passes it to the
 /// harness now answering.
 fn serve(mut client: UnixStream, state: &Mutex<State>) {
@@ -399,6 +411,9 @@ fn serve(mut client: UnixStream, state: &Mutex<State>) {
     let Ok(mut upstream) = UnixStream::connect(&backend) else {
         return;
     };
+    // The proxy carries one request per connection and reads the answer to its end, so it
+    // asks the daemon to close: the core's keep-alive then sees `Connection: close` too.
+    let request = close_upstream(&request);
     if upstream.write_all(&request).is_err() {
         return;
     }

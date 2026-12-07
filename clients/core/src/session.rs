@@ -15,7 +15,7 @@
 //!     then does the backoff start again from `base`.
 
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -24,9 +24,11 @@ use sw_contract::{ErrorResponse, View};
 
 use crate::core::{StreamShared, decode};
 use crate::error::{CoreError, Result};
-use crate::http::{self, HttpError, Response};
+use crate::http::{self, HttpError, Response, Streaming};
+use crate::pool::{self, Pool};
 use crate::runtime::Runtime;
 use crate::store::DaemonInfo;
+use crate::transport::{ClientStream, StreamConnector, UnixStreamConnector};
 
 /// The contract version this core speaks: the one its generated types describe.
 pub use sw_contract::CONTRACT_VERSION;
@@ -166,23 +168,45 @@ impl RetryOwner {
     }
 }
 
-/// The socket and the daemon negotiated on it.
-#[derive(Debug)]
+/// The connection to the daemon and the daemon negotiated on it.
 pub struct Session {
+    /// What errors name as the daemon's address: the socket path by default.
     socket: PathBuf,
+    connector: Arc<dyn StreamConnector>,
+    pool: Pool,
     timeout: Duration,
     daemon: Mutex<Option<DaemonInfo>>,
 }
 
+impl std::fmt::Debug for Session {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Session")
+            .field("socket", &self.socket)
+            .field("pool", &self.pool)
+            .field("timeout", &self.timeout)
+            .field("daemon", &self.daemon)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Session {
+    /// A session on the daemon's Unix socket.
     pub fn new(socket: PathBuf, timeout: Duration) -> Self {
+        Self::with_connector(Arc::new(UnixStreamConnector::new(socket)), timeout)
+    }
+
+    /// A session that dials the daemon through `connector`.
+    pub fn with_connector(connector: Arc<dyn StreamConnector>, timeout: Duration) -> Self {
         Self {
-            socket,
+            socket: PathBuf::from(connector.endpoint()),
+            connector,
+            pool: Pool::default(),
             timeout,
             daemon: Mutex::new(None),
         }
     }
 
+    /// The daemon's address as errors name it.
     pub fn socket(&self) -> &Path {
         &self.socket
     }
@@ -191,11 +215,35 @@ impl Session {
         self.timeout
     }
 
+    pub fn connector(&self) -> &Arc<dyn StreamConnector> {
+        &self.connector
+    }
+
+    /// How many idle keep-alive connections the session holds.
+    pub fn idle_connections(&self) -> usize {
+        self.pool.len()
+    }
+
     pub fn unreachable(&self, e: &HttpError) -> CoreError {
         CoreError::Unreachable {
             socket: self.socket.display().to_string(),
             detail: e.to_string(),
         }
+    }
+
+    /// A fresh connection of its own, never a pooled one, for a long-lived stream.
+    pub fn connect(&self) -> std::result::Result<Box<dyn ClientStream>, HttpError> {
+        http::dial(self.connector.as_ref(), self.timeout)
+    }
+
+    /// An event stream on a fresh connection of its own; `idle` bounds each body read.
+    pub fn stream_with_headers(
+        &self,
+        target: &str,
+        extra: &[(&str, &str)],
+        idle: Duration,
+    ) -> std::result::Result<Streaming, HttpError> {
+        http::stream_via(self.connector.as_ref(), target, extra, self.timeout, idle)
     }
 
     /// One request, its transport failure kept apart from its answer.
@@ -208,7 +256,9 @@ impl Session {
         self.raw_with_headers(method, target, body, &[])
     }
 
-    /// One request with extra headers, its transport failure kept apart from its answer.
+    /// One request with extra headers, its transport failure kept apart from its answer. A
+    /// `GET` or `HEAD` may reuse a kept-alive connection; any other method dials afresh, so
+    /// a lost answer is never replayed (see [`crate::pool`]).
     pub fn raw_with_headers(
         &self,
         method: &str,
@@ -217,7 +267,13 @@ impl Session {
         extra: &[(&str, &str)],
     ) -> std::result::Result<Response, HttpError> {
         tracing::debug!(method, target, "swd request");
-        http::request_with_headers(&self.socket, method, target, body, extra, self.timeout)
+        let request = pool::Request {
+            method,
+            target,
+            body,
+            extra,
+        };
+        pool::unary(self.connector.as_ref(), &self.pool, self.timeout, &request)
     }
 
     /// One request whose answer must be 200 or 202 with a JSON body in this contract.

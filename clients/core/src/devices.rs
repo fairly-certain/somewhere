@@ -184,6 +184,77 @@ impl Inner {
     }
 }
 
+/// The read-only device diagnostics scope a delegated run names (`Sw-Device-Scope`).
+pub(crate) const SCOPE_DIAGNOSTICS_READ: &str = "diagnostics:read";
+
+impl Inner {
+    /// One devices call whose answer is a contract JSON body, re-encoded for the host.
+    fn devices_call(
+        &self,
+        method: &str,
+        target: &str,
+        body: Option<&[u8]>,
+        extra: &[(&str, &str)],
+    ) -> Result<String> {
+        let (_, value) = self
+            .session
+            .json_with_headers(method, target, body, extra)?;
+        self.answered();
+        serde_json::to_string(&value).map_err(|e| CoreError::Protocol {
+            detail: format!("failed encoding the {target} answer: {e}"),
+        })
+    }
+
+    /// The read-only device diagnostics (`GET /v1/devices/status`) as the local socket owner.
+    pub fn devices_status_json(&self) -> Result<String> {
+        self.devices_call("GET", "/v1/devices/status", None, &[])
+    }
+
+    /// The read-only device diagnostics as a delegated run: `Sw-Delegation` names the
+    /// grant's Decision, and `Sw-Device-Scope: diagnostics:read` the only scope a run may use.
+    pub fn devices_status_json_delegated(&self, delegation: &str) -> Result<String> {
+        let delegation = delegation.trim();
+        if delegation.is_empty() || delegation.bytes().any(|b| b.is_ascii_control()) {
+            return Err(CoreError::Invalid {
+                detail: "delegation must name the grant's Decision (dec_…)".into(),
+            });
+        }
+        let extra = [
+            ("Sw-Delegation", delegation),
+            ("Sw-Device-Scope", SCOPE_DIAGNOSTICS_READ),
+        ];
+        self.devices_call("GET", "/v1/devices/status", None, &extra)
+    }
+
+    /// Says goodbye to every enrolled peer before the host sleeps (`action` `sleep`), or
+    /// that it woke (`wake`), through `POST /v1/devices/presleep`.
+    pub fn devices_presleep(&self, action: &str, reason: Option<&str>) -> Result<String> {
+        let Some(action) = presleep_action(action) else {
+            return Err(CoreError::Invalid {
+                detail: format!("presleep action {action:?} must be sleep or wake"),
+            });
+        };
+        let mut payload = json!({ "action": action });
+        if let Some(reason) = reason.map(str::trim).filter(|r| !r.is_empty()) {
+            payload["reason"] = json!(reason);
+        }
+        let body = payload.to_string();
+        self.devices_call("POST", "/v1/devices/presleep", Some(body.as_bytes()), &[])
+    }
+}
+
+/// `sleep` or `wake`, trimmed and ASCII case-insensitive.
+fn presleep_action(raw: &str) -> Option<&'static str> {
+    let raw = raw.trim();
+    if raw.eq_ignore_ascii_case("sleep") {
+        Some("sleep")
+    } else if raw.eq_ignore_ascii_case("wake") {
+        Some("wake")
+    } else {
+        None
+    }
+}
+
 #[cfg(feature = "fake-daemon")]
 pub(crate) fn fake_screen(op: &str, raw: &[u8]) -> serde_json::Value {
     if op == "stop" {
@@ -248,4 +319,133 @@ pub(crate) fn fake_screen(op: &str, raw: &[u8]) -> serde_json::Value {
         },
         "message": format!("Screen sharing ready with {peer}")
     })
+}
+
+#[cfg(feature = "fake-daemon")]
+fn fake_refusal(status: u16, code: &str, reason: &str, message: &str) -> (u16, serde_json::Value) {
+    let body = json!({
+        "contract_version": crate::session::CONTRACT_VERSION,
+        "error": { "code": code, "reason": reason, "message": message },
+    });
+    (status, body)
+}
+
+/// The fake daemon's `GET /v1/devices/status`, as the daemon projects it: a direct read, or
+/// a delegated one under the diagnostics scope.
+#[cfg(feature = "fake-daemon")]
+pub(crate) fn fake_devices_status(headers: &[(String, String)]) -> (u16, serde_json::Value) {
+    let delegation = crate::http::header(headers, "Sw-Delegation");
+    if delegation.is_some_and(|d| d.trim().is_empty()) {
+        return fake_refusal(
+            400,
+            "invalid",
+            "SW_INVALID_ARGUMENT",
+            "the Sw-Delegation header is empty",
+        );
+    }
+    let delegated = delegation.is_some();
+    if delegated && crate::http::header(headers, "Sw-Device-Scope") != Some(SCOPE_DIAGNOSTICS_READ)
+    {
+        return fake_refusal(
+            403,
+            "decision-denied",
+            "SW_DEVICE_SCOPE",
+            "a delegated run may read device status only under the read-only diagnostics scope",
+        );
+    }
+    let body = json!({
+        "contract_version": crate::session::CONTRACT_VERSION,
+        "scope": SCOPE_DIAGNOSTICS_READ,
+        "delegated": delegated,
+        "policy": { "allow_router_portmapping_hints": false },
+        "local": {
+            "daemon": "dmn_00000000000000000000000001",
+            "draining": false,
+            "agent_running": true,
+            "readiness": "ready",
+            "os": "macos",
+            "form_factor": "laptop",
+            "roles": ["host", "viewer"],
+            "os_permissions": { "accessibility": "granted", "screen_recording": "granted" },
+            "tailscale": { "reachable": true, "backend_state": "Running", "health_warnings": [] },
+        },
+        "peers": [
+            {
+                "daemon": "dmn_00000000000000000000000002",
+                "display_name": "Desk",
+                "reachable": true,
+                "agent_running": true,
+                "readiness": "ready",
+                "os": "linux",
+                "form_factor": "desktop",
+                "roles": ["host"],
+                "draining": false,
+                "network_path": { "kind": "direct_lan" },
+                "network_path_kind": "direct_lan",
+                "remediation_hints": [],
+            },
+            {
+                "daemon": "dmn_00000000000000000000000003",
+                "display_name": "Travel",
+                "reachable": true,
+                "agent_running": true,
+                "readiness": "needs_consent",
+                "os": "macos",
+                "form_factor": "laptop",
+                "roles": ["viewer"],
+                "draining": true,
+                "network_path": { "kind": "tailscale_derp", "region": "fra" },
+                "network_path_kind": "tailscale_derp",
+                "remediation_hints": ["The peer is going to sleep; it rejoins when it wakes."],
+            },
+        ],
+    });
+    (200, body)
+}
+
+/// The fake daemon's `POST /v1/devices/presleep`: a report as the federation writes it.
+#[cfg(feature = "fake-daemon")]
+pub(crate) fn fake_devices_presleep(
+    headers: &[(String, String)],
+    raw: &[u8],
+) -> (u16, serde_json::Value) {
+    if crate::http::header(headers, "Sw-Delegation").is_some() {
+        return fake_refusal(
+            403,
+            "decision-denied",
+            "SW_DEVICE_DELEGATION",
+            "a delegated run may only read GET /v1/devices/status",
+        );
+    }
+    let request: serde_json::Value = if raw.iter().all(u8::is_ascii_whitespace) {
+        json!({})
+    } else {
+        match serde_json::from_slice(raw) {
+            Ok(v) => v,
+            Err(e) => return fake_refusal(400, "invalid", "SW_INVALID_ARGUMENT", &e.to_string()),
+        }
+    };
+    let action = match request.get("action").and_then(serde_json::Value::as_str) {
+        None => Some("sleep"),
+        Some(a) => presleep_action(a),
+    };
+    let Some(action) = action else {
+        return fake_refusal(
+            400,
+            "invalid",
+            "SW_INVALID_ARGUMENT",
+            "invalid presleep action (expected sleep|wake)",
+        );
+    };
+    let body = json!({
+        "contract_version": crate::session::CONTRACT_VERSION,
+        "action": action,
+        "daemon": "dmn_00000000000000000000000001",
+        "epoch": 1,
+        "draining": action == "sleep",
+        "hlc": { "wall_ms": 1_780_000_000_000_u64, "logical": 0, "daemon_id": "dmn_00000000000000000000000001" },
+        "peers_notified": 2,
+        "peers_failed": 0,
+    });
+    (200, body)
 }

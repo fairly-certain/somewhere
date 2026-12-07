@@ -29,11 +29,13 @@ pub mod intents;
 mod operation_hydrate;
 pub mod operations;
 pub mod output;
+mod pool;
 pub mod preview;
 pub mod runtime;
 pub mod session;
 pub mod sse;
 pub mod store;
+pub mod transport;
 pub mod updates;
 pub mod views;
 
@@ -64,6 +66,10 @@ pub use crate::runtime::{HostClock, SystemClock};
 pub use crate::session::RetryPolicy;
 pub use crate::sse::Frame;
 pub use crate::store::{DaemonInfo, IntentRecord, IntentState};
+pub use crate::transport::{
+    ClientStream, ForeignConnector, ForeignStream, ForeignStreamConnector, Interrupter,
+    StreamConnector, StreamError, UnixStreamConnector,
+};
 pub use crate::updates::{
     ClientPresence, ClientPresenceInput, ClientReloadSignal, HostUpdateStatus, UpdateChannel,
     UpdateClientCatalogEntry, UpdateState, UpdateStatusError, UpdatesSnapshot, parse_reload_signal,
@@ -96,6 +102,27 @@ impl Core {
         Ok(Arc::new(Self {
             inner: Inner::open(config, clock)?,
         }))
+    }
+
+    /// As `new`, dialing the daemon through the host's connector (a Named Pipe, a TLS
+    /// session, a tunnel) instead of the Unix socket `config.socket_path` names; the path
+    /// still keys the store's daemon record.
+    #[uniffi::constructor]
+    pub fn with_connector(
+        config: CoreConfig,
+        connector: Arc<dyn ForeignStreamConnector>,
+    ) -> Result<Arc<Self>> {
+        Self::with_transport(config, None, Arc::new(ForeignConnector(connector)))
+    }
+
+    /// As `with_connector`, on the host's clock.
+    #[uniffi::constructor]
+    pub fn with_clock_and_connector(
+        config: CoreConfig,
+        clock: Arc<dyn HostClock>,
+        connector: Arc<dyn ForeignStreamConnector>,
+    ) -> Result<Arc<Self>> {
+        Self::with_transport(config, Some(clock), Arc::new(ForeignConnector(connector)))
     }
 
     /// The daemon last negotiated on this socket, from this session or the store.
@@ -395,6 +422,23 @@ impl Core {
             .devices_screen_stop(peer.as_deref(), session_id.as_deref())
     }
 
+    /// Reads the read-only device diagnostics (`GET /v1/devices/status`) as the socket owner.
+    pub fn devices_status_json(&self) -> Result<String> {
+        self.inner.devices_status_json()
+    }
+
+    /// Reads the device diagnostics as a delegated run under `delegation`'s grant, with
+    /// `Sw-Device-Scope: diagnostics:read`.
+    pub fn devices_status_json_delegated(&self, delegation: String) -> Result<String> {
+        self.inner.devices_status_json_delegated(&delegation)
+    }
+
+    /// Tells enrolled peers the host is going to sleep (`sleep`) or woke (`wake`), through
+    /// `POST /v1/devices/presleep`.
+    pub fn devices_presleep(&self, action: String, reason: Option<String>) -> Result<String> {
+        self.inner.devices_presleep(&action, reason.as_deref())
+    }
+
     /// Reads the host's live Tailscale status and key-expiry metadata (`GET /v1/host/tailscale/status`).
     pub fn host_tailscale_status_json(&self) -> Result<String> {
         self.inner.host_tailscale_status_json()
@@ -469,6 +513,25 @@ impl Core {
     /// Discards a draft; false when the key names no draft.
     pub fn discard_draft(&self, key: String) -> Result<bool> {
         self.inner.store().delete_draft(&key)
+    }
+}
+
+impl Core {
+    /// Opens on the host's clock, or the system's when `None`, dialing the daemon through a
+    /// Rust connector: the seam for a Rust host's own transport.
+    pub fn with_transport(
+        config: CoreConfig,
+        clock: Option<Arc<dyn HostClock>>,
+        connector: Arc<dyn StreamConnector>,
+    ) -> Result<Arc<Self>> {
+        Ok(Arc::new(Self {
+            inner: Inner::open_with(config, clock, Some(connector))?,
+        }))
+    }
+
+    /// How many idle keep-alive connections the core holds for its unary requests.
+    pub fn idle_connections(&self) -> usize {
+        self.inner.session.idle_connections()
     }
 }
 

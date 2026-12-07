@@ -408,15 +408,14 @@ fn follow(
             }
             (Target::Operation(id), None) => format!("/v1/operations/{}/events", escape(id)),
         };
-        let timeout = inner.session.timeout();
         let idle = Duration::from_millis(inner.cfg.liveness_ms.max(1));
         let extra_owned = inner.stream_headers(target);
         let extra_refs: Vec<(&str, &str)> =
             extra_owned.iter().map(|(k, v)| (*k, v.as_str())).collect();
-        match http::stream_with_headers(inner.session.socket(), &path, &extra_refs, timeout, idle) {
+        match inner.session.stream_with_headers(&path, &extra_refs, idle) {
             Ok(mut s) if s.status == 200 => {
-                *shared.socket.lock().unwrap_or_else(|e| e.into_inner()) =
-                    s.socket.try_clone().ok();
+                *shared.interrupt.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some(s.interrupt.clone());
                 if shared.is_cancelled() {
                     return "cancelled".into();
                 }
@@ -432,7 +431,7 @@ fn follow(
                     s.body.as_mut(),
                     listener,
                 );
-                *shared.socket.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                *shared.interrupt.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 if let End::Done(reason) = end {
                     return reason;
                 }

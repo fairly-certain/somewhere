@@ -1,13 +1,14 @@
-//! A minimal HTTP/1.1 client over the daemon's Unix socket. One request per connection
-//! with `Connection: close`: a local socket connects in microseconds, and a connection that
-//! carries one request has no idle state to go stale, so a fresh request always proves
-//! liveness. Bodies are read by `Content-Length`, chunked transfer coding (Go's server uses
-//! it for streams and large bodies) or to end of stream.
+//! A minimal HTTP/1.1 client over a [`ClientStream`]. Bodies are read by `Content-Length`,
+//! chunked transfer coding (Go's server uses it for streams and large bodies) or to end of
+//! stream. The free functions here send one request per connection with `Connection: close`;
+//! a [`crate::session::Session`] keeps its unary requests' connections alive (see
+//! [`crate::pool`]), and an event stream always has a connection of its own.
 
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::Duration;
+
+use crate::transport::{ClientStream, Interrupter, StreamConnector, UnixStreamConnector};
 
 /// The header every request carries (contract README): the daemon refuses a request
 /// without it, and one with an `Origin`.
@@ -18,7 +19,7 @@ pub const CONTEXT_HEADER: &str = "X-Sw-Context";
 pub const ALL_CONTEXTS_HEADER: &str = "X-Sw-All-Contexts";
 
 /// The largest body the core reads into memory: a View page is at most 1 MiB.
-const MAX_BODY: u64 = 8 << 20;
+pub(crate) const MAX_BODY: u64 = 8 << 20;
 
 /// How a request failed.
 #[derive(Debug)]
@@ -67,8 +68,8 @@ pub struct Streaming {
     pub status: u16,
     pub headers: Vec<(String, String)>,
     pub body: Box<dyn BufRead + Send>,
-    /// The connection, to shut it down from another thread.
-    pub socket: UnixStream,
+    /// Shuts the connection down from another thread.
+    pub interrupt: Interrupter,
 }
 
 impl std::fmt::Debug for Streaming {
@@ -77,13 +78,16 @@ impl std::fmt::Debug for Streaming {
         f.debug_struct("Streaming")
             .field("status", &self.status)
             .field("headers", &self.headers)
-            .field("socket", &self.socket)
             .finish_non_exhaustive()
     }
 }
 
-pub(crate) fn connect(socket: &Path, timeout: Duration) -> Result<UnixStream, HttpError> {
-    let stream = UnixStream::connect(socket).map_err(HttpError::Connect)?;
+/// A fresh connection with `timeout` bounding its dial, its writes and each read.
+pub(crate) fn dial(
+    connector: &dyn StreamConnector,
+    timeout: Duration,
+) -> Result<Box<dyn ClientStream>, HttpError> {
+    let stream = connector.connect(timeout).map_err(HttpError::Connect)?;
     stream
         .set_write_timeout(Some(timeout))
         .map_err(HttpError::Connect)?;
@@ -93,15 +97,18 @@ pub(crate) fn connect(socket: &Path, timeout: Duration) -> Result<UnixStream, Ht
     Ok(stream)
 }
 
-pub(crate) fn write_request(
-    stream: &mut UnixStream,
+/// Writes one request. `keep_alive` asks the daemon to keep the connection for another.
+pub(crate) fn write_request<W: Write + ?Sized>(
+    stream: &mut W,
     method: &str,
     target: &str,
     body: Option<&[u8]>,
     extra: &[(&str, &str)],
+    keep_alive: bool,
 ) -> io::Result<()> {
+    let connection = if keep_alive { "keep-alive" } else { "close" };
     let mut head = format!(
-        "{method} {target} HTTP/1.1\r\nHost: forged\r\n{API_HEADER}: 1\r\nConnection: close\r\n"
+        "{method} {target} HTTP/1.1\r\nHost: forged\r\n{API_HEADER}: 1\r\nConnection: {connection}\r\n"
     );
     for (name, value) in extra {
         head.push_str(&format!("{name}: {value}\r\n"));
@@ -113,14 +120,15 @@ pub(crate) fn write_request(
         ));
     }
     head.push_str("\r\n");
-    stream.write_all(head.as_bytes())?;
+    let mut bytes = head.into_bytes();
     if let Some(body) = body {
-        stream.write_all(body)?;
+        bytes.extend_from_slice(body);
     }
+    stream.write_all(&bytes)?;
     stream.flush()
 }
 
-/// One request and its whole answer.
+/// One request on its own connection to the Unix socket, and its whole answer.
 pub fn request(
     socket: &Path,
     method: &str,
@@ -131,7 +139,7 @@ pub fn request(
     request_with_headers(socket, method, target, body, &[], timeout)
 }
 
-/// One request with additional headers and its whole answer.
+/// One request with additional headers on its own connection to the Unix socket.
 pub fn request_with_headers(
     socket: &Path,
     method: &str,
@@ -140,23 +148,35 @@ pub fn request_with_headers(
     extra: &[(&str, &str)],
     timeout: Duration,
 ) -> Result<Response, HttpError> {
-    let mut stream = connect(socket, timeout)?;
-    write_request(&mut stream, method, target, body, extra).map_err(HttpError::Lost)?;
-    let mut reader = BufReader::new(stream);
-    let (status, headers) = read_response_head(&mut reader)?;
-    let mut body = Vec::new();
-    body_reader(reader, &headers)
-        .take(MAX_BODY + 1)
-        .read_to_end(&mut body)
-        .map_err(HttpError::Lost)?;
-    if body.len() as u64 > MAX_BODY {
-        return Err(HttpError::Malformed("the body is larger than 8 MiB".into()));
-    }
-    Ok(Response {
-        status,
-        headers,
+    request_via(
+        &UnixStreamConnector::new(socket),
+        method,
+        target,
         body,
-    })
+        extra,
+        timeout,
+    )
+}
+
+/// One request on its own connection through `connector`, and its whole answer.
+pub fn request_via(
+    connector: &dyn StreamConnector,
+    method: &str,
+    target: &str,
+    body: Option<&[u8]>,
+    extra: &[(&str, &str)],
+    timeout: Duration,
+) -> Result<Response, HttpError> {
+    let stream = dial(connector, timeout)?;
+    let request = crate::pool::Request {
+        method,
+        target,
+        body,
+        extra,
+    };
+    crate::pool::exchange(stream, false, &request, false)
+        .map(|(response, _)| response)
+        .map_err(crate::pool::Attempt::into_error)
 }
 
 /// One request whose body is returned unread. `idle` bounds each read, so a silent stream
@@ -178,15 +198,35 @@ pub fn stream_with_headers(
     timeout: Duration,
     idle: Duration,
 ) -> Result<Streaming, HttpError> {
-    let mut stream = connect(socket, timeout)?;
+    stream_via(
+        &UnixStreamConnector::new(socket),
+        target,
+        extra,
+        timeout,
+        idle,
+    )
+}
+
+/// One event stream request on a fresh connection through `connector`: never a pooled one,
+/// and `Connection: close`, so a long-lived stream neither waits on nor holds a unary
+/// request's connection.
+pub fn stream_via(
+    connector: &dyn StreamConnector,
+    target: &str,
+    extra: &[(&str, &str)],
+    timeout: Duration,
+    idle: Duration,
+) -> Result<Streaming, HttpError> {
+    let mut stream = dial(connector, timeout)?;
     let mut headers = Vec::with_capacity(extra.len() + 1);
     headers.push(("Accept", "text/event-stream"));
     headers.extend_from_slice(extra);
-    write_request(&mut stream, "GET", target, None, &headers).map_err(HttpError::Lost)?;
-    let socket = stream.try_clone().map_err(HttpError::Lost)?;
+    write_request(&mut *stream, "GET", target, None, &headers, false).map_err(HttpError::Lost)?;
+    let interrupt = stream.interrupter().map_err(HttpError::Lost)?;
     let mut reader = BufReader::new(stream);
     let (status, headers) = read_response_head(&mut reader)?;
-    socket
+    reader
+        .get_ref()
         .set_read_timeout(Some(idle))
         .map_err(HttpError::Lost)?;
     let body: Box<dyn BufRead + Send> = Box::new(BufReader::new(body_reader(reader, &headers)));
@@ -194,7 +234,7 @@ pub fn stream_with_headers(
         status,
         headers,
         body,
-        socket,
+        interrupt,
     })
 }
 
@@ -218,14 +258,22 @@ fn read_line<R: BufRead>(reader: &mut R) -> Result<String, HttpError> {
 pub fn read_response_head<R: BufRead>(
     reader: &mut R,
 ) -> Result<(u16, Vec<(String, String)>), HttpError> {
+    read_head(reader).map(|(_, status, headers)| (status, headers))
+}
+
+/// A response's version, status and headers.
+pub(crate) type Head = (String, u16, Vec<(String, String)>);
+
+/// The version, status and headers of a response.
+pub(crate) fn read_head<R: BufRead>(reader: &mut R) -> Result<Head, HttpError> {
     let status_line = read_line(reader)?;
     let mut parts = status_line.splitn(3, ' ');
-    let version = parts.next().unwrap_or_default();
+    let version = parts.next().unwrap_or_default().to_string();
     let status = parts.next().and_then(|s| s.parse::<u16>().ok());
     let (true, Some(status)) = (version.starts_with("HTTP/1."), status) else {
         return Err(HttpError::Malformed(format!("status line {status_line:?}")));
     };
-    Ok((status, read_headers(reader)?))
+    Ok((version, status, read_headers(reader)?))
 }
 
 /// Header lines up to the blank line.
@@ -252,11 +300,7 @@ pub fn body_reader<R: BufRead + Send + 'static>(
     headers: &[(String, String)],
 ) -> Box<dyn Read + Send> {
     if header(headers, "Transfer-Encoding").is_some_and(|v| v.eq_ignore_ascii_case("chunked")) {
-        return Box::new(Chunked {
-            inner: reader,
-            left: 0,
-            done: false,
-        });
+        return Box::new(Chunked::new(reader));
     }
     if let Some(length) = header(headers, "Content-Length").and_then(|v| v.parse::<u64>().ok()) {
         return Box::new(reader.take(length));
@@ -265,13 +309,26 @@ pub fn body_reader<R: BufRead + Send + 'static>(
 }
 
 /// The chunked transfer coding's decoder.
-struct Chunked<R> {
+pub(crate) struct Chunked<R> {
     inner: R,
     left: u64,
     done: bool,
 }
 
 impl<R: BufRead> Chunked<R> {
+    pub(crate) fn new(inner: R) -> Self {
+        Self {
+            inner,
+            left: 0,
+            done: false,
+        }
+    }
+
+    /// True once the last chunk and the trailers were read.
+    pub(crate) fn is_done(&self) -> bool {
+        self.done
+    }
+
     fn size_line(&mut self) -> io::Result<u64> {
         let mut line = String::new();
         if self.inner.by_ref().take(1024).read_line(&mut line)? == 0 {
