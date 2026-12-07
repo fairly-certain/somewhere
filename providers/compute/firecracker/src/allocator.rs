@@ -241,6 +241,7 @@ impl Firecracker {
                             )
                             .await
                             .map_err(|e| Self::effect(op, &action, &name, e))?;
+                        crate::clones_cache::record_clone(&self.cached_clones, &made);
                         (made, false)
                     }
                 };
@@ -327,6 +328,7 @@ impl Firecracker {
                     .map_err(|e| Self::effect(op, &action, name, e))?;
                 drop(teardown);
                 self.workspace.evict(&member.observation.machine.id);
+                crate::clones_cache::invalidate(&self.cached_clones);
                 self.forget_exec_id(name);
                 self.forget_machine_metadata(name)?;
                 Ok(AllocationReceipt {
@@ -676,6 +678,7 @@ mod tests {
             runtime_known: std::sync::atomic::AtomicBool::new(false),
             exec_ids: std::sync::Mutex::new(std::collections::HashMap::new()),
             guest_versions: std::sync::Mutex::new(std::collections::HashMap::new()),
+            cached_clones: std::sync::Mutex::new(None),
             machine_metadata: std::sync::Mutex::new(std::collections::HashMap::new()),
             metadata_path: None,
             metadata_persist: None,

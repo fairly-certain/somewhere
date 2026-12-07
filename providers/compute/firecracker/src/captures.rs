@@ -364,6 +364,7 @@ impl Firecracker {
                     )
                     .await
                     .map_err(|e| Self::runtime_refusal(op, action, name, e))?;
+                crate::clones_cache::invalidate(&self.cached_clones);
                 false
             }
         };

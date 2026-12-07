@@ -46,6 +46,7 @@ mod captures;
 #[cfg(test)]
 mod captures_metadata_tests;
 mod client;
+mod clones_cache;
 mod guest;
 mod guest_stream;
 mod guest_version;
@@ -235,6 +236,7 @@ fn build(
         runtime_known: std::sync::atomic::AtomicBool::new(false),
         exec_ids: std::sync::Mutex::new(std::collections::HashMap::new()),
         guest_versions: std::sync::Mutex::new(std::collections::HashMap::new()),
+        cached_clones: std::sync::Mutex::new(None),
         machine_metadata: std::sync::Mutex::new(initial_metadata),
         metadata_path,
         metadata_persist,

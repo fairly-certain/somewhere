@@ -652,6 +652,7 @@ Cached:          2097152 kB
             runtime_known: AtomicBool::new(false),
             exec_ids: Mutex::new(HashMap::new()),
             guest_versions: Mutex::new(HashMap::new()),
+            cached_clones: Mutex::new(None),
             machine_metadata: Mutex::new(HashMap::new()),
             metadata_path: None,
             metadata_persist: None,

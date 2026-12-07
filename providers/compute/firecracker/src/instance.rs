@@ -63,6 +63,8 @@ pub(crate) struct Firecracker {
     /// Best-effort cache of `machine_name -> observed guest_version` captured from `Observations`
     /// reads without altering `sw_compute::Resource`.
     pub(crate) guest_versions: Mutex<HashMap<String, String>>,
+    /// Short-lived cache of `/v1/generation-clones` keyed by the active observed machine IDs.
+    pub(crate) cached_clones: Mutex<Option<crate::clones_cache::CachedClones>>,
     /// Per-machine metadata (`forge.context`, `forge.reap_action`, `forge.lease_until`, etc.)
     /// recorded on `allocate` and `restore` (`RestoreInto::New`) so returned resources and
     /// inventory observations preserve caller metadata.
@@ -276,7 +278,20 @@ impl Firecracker {
         let status = self.runtime.status(deadline).await?;
         let observed = self.runtime.observations(deadline).await?;
         crate::guest_version::record(&self.guest_versions, &observed.machines, true);
-        let clones = self.runtime.generation_clones(deadline).await?;
+        let now = self.clock.now();
+        let clones = match crate::clones_cache::get(
+            &self.cached_clones,
+            &self.configured,
+            &observed.machines,
+            now,
+        ) {
+            Some(clones) => clones,
+            None => {
+                let fetched = self.runtime.generation_clones(deadline).await?;
+                crate::clones_cache::store(&self.cached_clones, &observed.machines, &fetched, now);
+                fetched
+            }
+        };
         // The machines made from this instance's captures are its too, once the runtime
         // serves captures.
         let captures = if status.captures().is_ok() {
@@ -836,6 +851,7 @@ mod tests {
             runtime_known: AtomicBool::new(false),
             exec_ids: Mutex::new(HashMap::new()),
             guest_versions: Mutex::new(HashMap::new()),
+            cached_clones: Mutex::new(None),
             machine_metadata: Mutex::new(HashMap::new()),
             metadata_path: None,
             metadata_persist: None,
