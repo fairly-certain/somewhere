@@ -73,8 +73,8 @@ pub trait PeerSeatBackend: Send + Sync + std::fmt::Debug {
 
     fn stop_session(
         &self,
-        caller: Peer,
-        session_id: Option<String>,
+        caller: PeerSeatCaller,
+        session_id: String,
     ) -> EffectFuture<'_, Result<Value, EffectError>>;
 }
 
@@ -118,18 +118,17 @@ async fn handle_peer_seat_status(
     }
 }
 
-async fn handle_peer_seat_offer(
-    State(fed): State<Arc<Federation>>,
-    ConnectInfo(remote): ConnectInfo<SocketAddr>,
-    headers: HeaderMap,
-    axum::Json(req): axum::Json<PeerSeatOfferRequest>,
-) -> Response {
+async fn resolve_seat_caller(
+    fed: &Arc<Federation>,
+    remote: SocketAddr,
+    headers: &HeaderMap,
+) -> Result<PeerSeatCaller, EffectError> {
     let routes = crate::PeerRoutes::new(fed.clone());
-    let claimed = claimed_header(&headers);
-    let peer = match routes.enrolled(remote, claimed.as_ref(), None).await {
-        Ok(peer) => peer,
-        Err((err, _)) => return refusal_response(err),
-    };
+    let claimed = claimed_header(headers);
+    let peer = routes
+        .enrolled(remote, claimed.as_ref(), None)
+        .await
+        .map_err(|(err, _)| err)?;
     let (caller_login, local_login) = match fed.node() {
         Ok(node) => {
             let caller_login = node
@@ -143,13 +142,25 @@ async fn handle_peer_seat_offer(
         }
         Err(_) => (None, None),
     };
-    let Some(backend) = fed.seat_backend() else {
-        return unsupported_response();
-    };
-    let caller = PeerSeatCaller {
+    Ok(PeerSeatCaller {
         peer,
         caller_login,
         local_login,
+    })
+}
+
+async fn handle_peer_seat_offer(
+    State(fed): State<Arc<Federation>>,
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    axum::Json(req): axum::Json<PeerSeatOfferRequest>,
+) -> Response {
+    let caller = match resolve_seat_caller(&fed, remote, &headers).await {
+        Ok(c) => c,
+        Err(err) => return refusal_response(err),
+    };
+    let Some(backend) = fed.seat_backend() else {
+        return unsupported_response();
     };
     match backend
         .accept_offer(caller, req.offer, req.modifier_policy)
@@ -166,16 +177,28 @@ async fn handle_peer_seat_stop(
     headers: HeaderMap,
     axum::Json(req): axum::Json<PeerSeatStopRequest>,
 ) -> Response {
-    let routes = crate::PeerRoutes::new(fed.clone());
-    let claimed = claimed_header(&headers);
-    let peer = match routes.enrolled(remote, claimed.as_ref(), None).await {
-        Ok(peer) => peer,
-        Err((err, _)) => return refusal_response(err),
+    let caller = match resolve_seat_caller(&fed, remote, &headers).await {
+        Ok(c) => c,
+        Err(err) => return refusal_response(err),
+    };
+    let Some(session_id) = req
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+    else {
+        let refusal = Refusal::new(
+            Code::Failed,
+            Reason::new("SW_INTENT_ARGUMENTS"),
+            "remote peer seat stop requires an explicit non-empty session_id",
+        );
+        return errors::raw(StatusCode::BAD_REQUEST, &refusal);
     };
     let Some(backend) = fed.seat_backend() else {
         return unsupported_response();
     };
-    match backend.stop_session(peer, req.session_id).await {
+    match backend.stop_session(caller, session_id).await {
         Ok(result) => (StatusCode::OK, axum::Json(json!({ "result": result }))).into_response(),
         Err(err) => refusal_response(err),
     }

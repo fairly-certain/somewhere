@@ -10,7 +10,7 @@ use std::sync::Arc;
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::State;
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use serde::Deserialize;
@@ -107,14 +107,56 @@ fn bad_request(msg: impl Into<String>) -> Response {
     errors::raw(StatusCode::BAD_REQUEST, &refusal)
 }
 
-async fn get_seats(State(routes): State<Arc<Routes>>) -> Response {
+fn refuse_if_delegated(headers: &HeaderMap) -> Option<Response> {
+    if headers.contains_key(crate::mcp::HEADER_DELEGATION) {
+        let refusal = Refusal::new(
+            Code::DecisionDenied,
+            Reason::new("SW_DEVICE_DELEGATION_FORBIDDEN"),
+            "delegated agent runs cannot control physical device input sharing",
+        );
+        return Some(errors::raw(StatusCode::FORBIDDEN, &refusal));
+    }
+    None
+}
+
+fn ok_json(mut val: Value) -> Response {
+    match val.as_object_mut() {
+        Some(obj) => {
+            let _ = obj.insert(
+                "contract_version".to_owned(),
+                json!(sw_contract::CONTRACT_VERSION),
+            );
+            (StatusCode::OK, axum::Json(val)).into_response()
+        }
+        None => (
+            StatusCode::OK,
+            axum::Json(json!({
+                "contract_version": sw_contract::CONTRACT_VERSION,
+                "value": val,
+            })),
+        )
+            .into_response(),
+    }
+}
+
+async fn get_seats(State(routes): State<Arc<Routes>>, headers: HeaderMap) -> Response {
+    if let Some(resp) = refuse_if_delegated(&headers) {
+        return resp;
+    }
     match routes.device_seats.seats().await {
-        Ok(val) => (StatusCode::OK, axum::Json(val)).into_response(),
+        Ok(val) => ok_json(val),
         Err(err) => refusal_response(&routes.daemon, err),
     }
 }
 
-async fn post_share(State(routes): State<Arc<Routes>>, body: Bytes) -> Response {
+async fn post_share(
+    State(routes): State<Arc<Routes>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Some(resp) = refuse_if_delegated(&headers) {
+        return resp;
+    }
     let req: ShareRequest = match serde_json::from_slice(&body) {
         Ok(r) => r,
         Err(e) => return bad_request(format!("invalid device share request: {e}")),
@@ -124,12 +166,19 @@ async fn post_share(State(routes): State<Arc<Routes>>, body: Bytes) -> Response 
         .share(req.peer, req.edge, req.enable_clipboard)
         .await
     {
-        Ok(val) => (StatusCode::OK, axum::Json(val)).into_response(),
+        Ok(val) => ok_json(val),
         Err(err) => refusal_response(&routes.daemon, err),
     }
 }
 
-async fn post_stop(State(routes): State<Arc<Routes>>, body: Bytes) -> Response {
+async fn post_stop(
+    State(routes): State<Arc<Routes>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Some(resp) = refuse_if_delegated(&headers) {
+        return resp;
+    }
     let req: StopRequest = if body.is_empty() {
         StopRequest {
             peer: None,
@@ -142,29 +191,43 @@ async fn post_stop(State(routes): State<Arc<Routes>>, body: Bytes) -> Response {
         }
     };
     match routes.device_seats.stop(req.peer, req.session_id).await {
-        Ok(val) => (StatusCode::OK, axum::Json(val)).into_response(),
+        Ok(val) => ok_json(val),
         Err(err) => refusal_response(&routes.daemon, err),
     }
 }
 
-async fn post_focus(State(routes): State<Arc<Routes>>, body: Bytes) -> Response {
+async fn post_focus(
+    State(routes): State<Arc<Routes>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Some(resp) = refuse_if_delegated(&headers) {
+        return resp;
+    }
     let req: FocusRequest = match serde_json::from_slice(&body) {
         Ok(r) => r,
         Err(e) => return bad_request(format!("invalid device focus request: {e}")),
     };
     match routes.device_seats.focus(req.remote).await {
-        Ok(val) => (StatusCode::OK, axum::Json(val)).into_response(),
+        Ok(val) => ok_json(val),
         Err(err) => refusal_response(&routes.daemon, err),
     }
 }
 
-async fn post_permission(State(routes): State<Arc<Routes>>, body: Bytes) -> Response {
+async fn post_permission(
+    State(routes): State<Arc<Routes>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Some(resp) = refuse_if_delegated(&headers) {
+        return resp;
+    }
     let req: PermissionRequest = match serde_json::from_slice(&body) {
         Ok(r) => r,
         Err(e) => return bad_request(format!("invalid device permission request: {e}")),
     };
     match routes.device_seats.permission(req.kind).await {
-        Ok(val) => (StatusCode::OK, axum::Json(val)).into_response(),
+        Ok(val) => ok_json(val),
         Err(err) => refusal_response(&routes.daemon, err),
     }
 }
@@ -187,7 +250,6 @@ pub(crate) fn router(daemon: Daemon, device_seats: Option<Arc<dyn DeviceSeats>>)
             .route("/v1/devices/focus", post(not_configured))
             .route("/v1/devices/permission", post(not_configured));
     };
-    let _ = json!({});
     let routes = Arc::new(Routes {
         daemon,
         device_seats,
@@ -199,4 +261,38 @@ pub(crate) fn router(daemon: Daemon, device_seats: Option<Arc<dyn DeviceSeats>>)
         .route("/v1/devices/focus", post(post_focus))
         .route("/v1/devices/permission", post(post_permission))
         .with_state(routes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::to_bytes;
+
+    #[tokio::test]
+    async fn ok_json_stamps_contract_version_on_object() {
+        let resp = ok_json(json!({ "local": { "agent_running": true }, "peers": [] }));
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = to_bytes(resp.into_body(), 64 * 1024).await.expect("body");
+        let parsed: Value = serde_json::from_slice(&bytes).expect("json");
+        assert_eq!(
+            parsed.get("contract_version").and_then(Value::as_u64),
+            Some(u64::from(sw_contract::CONTRACT_VERSION))
+        );
+        assert_eq!(
+            parsed.pointer("/local/agent_running").and_then(Value::as_bool),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn delegated_header_is_refused() {
+        let mut headers = HeaderMap::new();
+        assert!(refuse_if_delegated(&headers).is_none());
+        let _ = headers.insert(
+            crate::mcp::HEADER_DELEGATION,
+            axum::http::HeaderValue::from_static("grant-1"),
+        );
+        let resp = refuse_if_delegated(&headers).expect("delegated must be refused");
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    }
 }
