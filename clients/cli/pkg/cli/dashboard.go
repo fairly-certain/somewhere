@@ -51,11 +51,12 @@ type dashboardStart struct {
 	Refresh    string `json:"refresh" yaml:"refresh"`
 	TailnetURL string `json:"tailnet_url,omitempty" yaml:"tailnet_url,omitempty"`
 	Opened     bool   `json:"browser_opened" yaml:"browser_opened"`
+	Demo       bool   `json:"demo,omitempty" yaml:"demo,omitempty"`
 }
 
 func newDashboardCommand(options *globalOptions, factory FleetFactory, daemon daemonPaths, info version.Info, deps dashboardDeps) *cobra.Command {
 	var listenFlag, refreshFlag, tailnetHostname string
-	var local, once, useTailnet bool
+	var local, once, useTailnet, demo bool
 	var openBrowser, noOpen bool
 	command := &cobra.Command{
 		Use:   "dashboard",
@@ -90,6 +91,9 @@ The default browser opens when one is available (dashboard.open, --open/--no-ope
 			if openBrowser && noOpen {
 				return clierror.New("SW_DASHBOARD_OPEN_CONFLICT", "--open and --no-open are mutually exclusive")
 			}
+			if demo && local {
+				return clierror.New("SW_DASHBOARD_DEMO_CONFLICT", "--demo and --local are mutually exclusive")
+			}
 			shouldOpen := options.config.Dashboard.Open
 			if openBrowser {
 				shouldOpen = true
@@ -102,22 +106,6 @@ The default browser opens when one is available (dashboard.open, --open/--no-ope
 				tailnetHostname = options.config.Dashboard.TailnetHostname
 			}
 
-			// The page reads the fleet from the daemon's catalogue Views (dashboardFleet),
-			// wakes/sleeps/kills through forged (dashboardActions), and serves the
-			// workbench directly over forged (daemonWorkbench). When a test injects a
-			// FleetFactory, its Actor handles kill actions.
-			var killActor dashboard.Actor
-			if factory != nil {
-				service, err := factory(options.config)
-				if err != nil {
-					return err
-				}
-				killActor = service
-			}
-			localName := localHostName(options.config)
-			actions := dashboardActions{daemon: daemon, report: cmd.ErrOrStderr(), localName: localName, kill: killActor}
-			reads := dashboardFleet{daemon: daemon, report: cmd.ErrOrStderr(), localName: localName, version: info.Version, localOnly: local, now: time.Now}
-			workbench := daemonWorkbench{daemon: daemon, report: cmd.ErrOrStderr(), localName: localName, options: options}
 			var allowedHosts []string
 			if listenHost != "" && listenHost != "0.0.0.0" && listenHost != "::" {
 				allowedHosts = append(allowedHosts, listenHost)
@@ -125,7 +113,37 @@ The default browser opens when one is available (dashboard.open, --open/--no-ope
 			if joinTailnet && tailnetHostname != "" {
 				allowedHosts = append(allowedHosts, tailnetHostname)
 			}
-			server, err := dashboard.New(dashboard.Options{Context: cmd.Context(), Fleet: reads, Actions: actions, Refresh: refresh, Version: info.Version, Workbench: workbench, AllowedHosts: allowedHosts})
+
+			var serverOpts dashboard.Options
+			if demo {
+				serverOpts = dashboard.Options{
+					Context:      cmd.Context(),
+					Fleet:        dashboard.NewDemoSnapshotter(info.Version, time.Now),
+					Refresh:      refresh,
+					Version:      info.Version,
+					AllowedHosts: allowedHosts,
+					Demo:         true,
+				}
+			} else {
+				// The page reads the fleet from the daemon's catalogue Views (dashboardFleet),
+				// wakes/sleeps/kills through swd (dashboardActions), and serves the
+				// workbench directly over swd (daemonWorkbench). When a test injects a
+				// FleetFactory, its Actor handles kill actions.
+				var killActor dashboard.Actor
+				if factory != nil {
+					service, err := factory(options.config)
+					if err != nil {
+						return err
+					}
+					killActor = service
+				}
+				localName := localHostName(options.config)
+				actions := dashboardActions{daemon: daemon, report: cmd.ErrOrStderr(), localName: localName, kill: killActor}
+				reads := dashboardFleet{daemon: daemon, report: cmd.ErrOrStderr(), localName: localName, version: info.Version, localOnly: local, now: time.Now}
+				workbench := daemonWorkbench{daemon: daemon, report: cmd.ErrOrStderr(), localName: localName, options: options}
+				serverOpts = dashboard.Options{Context: cmd.Context(), Fleet: reads, Actions: actions, Refresh: refresh, Version: info.Version, Workbench: workbench, AllowedHosts: allowedHosts}
+			}
+			server, err := dashboard.New(serverOpts)
 			if err != nil {
 				return clierror.New("SW_DASHBOARD_INTERNAL", "cannot build the dashboard").WithCause(err)
 			}
@@ -134,7 +152,7 @@ The default browser opens when one is available (dashboard.open, --open/--no-ope
 				return clierror.New("SW_DASHBOARD_LISTEN_FAILED", fmt.Sprintf("cannot listen on %s", address)).WithCause(err).
 					WithHint("Pick another --listen address or stop the process using the port")
 			}
-			start := dashboardStart{URL: "http://" + listener.Addr().String() + "/", Listen: listener.Addr().String(), Refresh: server.Refresh().String()}
+			start := dashboardStart{URL: "http://" + listener.Addr().String() + "/", Listen: listener.Addr().String(), Refresh: server.Refresh().String(), Demo: demo}
 			listeners := []net.Listener{listener}
 			if joinTailnet && !once {
 				if deps.tailnet == nil {
@@ -184,5 +202,6 @@ The default browser opens when one is available (dashboard.open, --open/--no-ope
 	command.Flags().BoolVar(&noOpen, "no-open", false, "Do not open a browser")
 	command.Flags().BoolVar(&useTailnet, "tailnet", false, "Also listen on the Tailscale network with tsnet (default: dashboard.tailnet)")
 	command.Flags().StringVar(&tailnetHostname, "tailnet-hostname", "", "MagicDNS name on the tailnet (default: dashboard.tailnet_hostname)")
+	command.Flags().BoolVar(&demo, "demo", false, "Serve deterministic fictional fleet data without connecting to swd (read-only)")
 	return command
 }

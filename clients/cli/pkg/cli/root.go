@@ -81,6 +81,9 @@ type Dependencies struct {
 	// BinaryName sets the root command's displayed name ("somewhere" or "sw") when invoked
 	// from cmd/somewhere or cmd/sw. Empty preserves the default.
 	BinaryName string
+	// hostDiagCollect overrides local host diagnostic probing (Tailscale, NTP clock, sleep policy)
+	// in tests so fake-daemon suites stay hermetic and race-free; nil runs live host probes.
+	hostDiagCollect func(context.Context) hostDiagFacts
 }
 
 // ResolveBinaryName returns "sw" or "somewhere" when args[0] invokes one of those names,
@@ -189,6 +192,7 @@ func NewRootCommand(deps Dependencies) *cobra.Command {
 		intents:         deps.IntentDir,
 		explicitContext: strings.TrimSpace(deps.ContextName),
 		options:         options,
+		hostDiagCollect: deps.hostDiagCollect,
 	}
 	if daemon.socket == "" {
 		daemon.socket = contract.DefaultSocket()

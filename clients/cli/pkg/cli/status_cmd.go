@@ -9,7 +9,9 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
+	"github.com/fairly-certain/somewhere/clients/cli/internal/dashboard"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/clierror"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/contract"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/output"
@@ -48,6 +50,7 @@ type statusReport struct {
 	Services        []statusServiceRow          `json:"services,omitempty" yaml:"services,omitempty"`
 	Peers           []string                    `json:"peers,omitempty" yaml:"peers,omitempty"`
 	Warnings        []string                    `json:"warnings,omitempty" yaml:"warnings,omitempty"`
+	Issues          []dashboard.FleetIssue      `json:"issues,omitempty" yaml:"issues,omitempty"`
 }
 
 func isViewUnknownErr(err error) bool {
@@ -78,6 +81,7 @@ func newStatusCommand(options *globalOptions, daemon daemonPaths) *cobra.Command
 			if err != nil {
 				return printRefusal(cmd, options.format, err)
 			}
+			access.localHost = localHostName(options.config)
 			report, err := collectStatusReport(cmd.Context(), access, refresh)
 			if err != nil {
 				return printRefusal(cmd, options.format, err)
@@ -119,10 +123,11 @@ func collectStatusReport(ctx context.Context, access daemonAccess, refresh bool)
 		briefErr     error
 		peers        []contract.Peer
 		peersErr     error
+		alerts       []fleetAlert
 		wg           sync.WaitGroup
 	)
 
-	wg.Add(5)
+	wg.Add(6)
 	go func() {
 		defer wg.Done()
 		machines, machinesErr = access.machinesWithOptions(ctx, opts)
@@ -142,6 +147,10 @@ func collectStatusReport(ctx context.Context, access daemonAccess, refresh bool)
 	go func() {
 		defer wg.Done()
 		_, peers, peersErr = readPeers(ctx, access.client)
+	}()
+	go func() {
+		defer wg.Done()
+		alerts = access.fleetAlerts(ctx)
 	}()
 	wg.Wait()
 
@@ -220,7 +229,52 @@ func collectStatusReport(ctx context.Context, access daemonAccess, refresh bool)
 		}
 		sort.Strings(report.Peers)
 	}
+	report.Issues = deriveStatusIssues(machines, statusRows, access.localHost, report, alerts)
 	return report, nil
+}
+
+func deriveStatusIssues(machines machinesView, dedupedRows []viewMachine, localHost string, report statusReport, alerts []fleetAlert) []dashboard.FleetIssue {
+	dedupedView := machines
+	dedupedView.rows = dedupedRows
+	snap := dedupedView.snapshot(cmpOr(localHost, "local"), "", time.Now())
+	base := dashboard.DeriveFleetIssues(snap, toFleetAlertInputs(alerts))
+	var extra []dashboard.FleetIssue
+	if report.HostPressure != nil && !isNominalHostPressure(report.HostPressure) {
+		sev := dashboard.SeverityWarn
+		band := strings.ToLower(strings.TrimSpace(report.HostPressure.Band))
+		if band == string(contract.PressureBandSaturated) || band == "critical" {
+			sev = dashboard.SeverityCritical
+		}
+		extra = append(extra, dashboard.FleetIssue{
+			ID:       "status:host-pressure",
+			Category: dashboard.IssueCategoryResource,
+			Severity: sev,
+			Title:    "host pressure " + report.HostPressure.Band,
+			Detail: fmt.Sprintf("cpu_load=%.2f mem_available=%dMiB heavy_jobs=%d",
+				report.HostPressure.CPULoadRatio, report.HostPressure.MemAvailableMiB, report.HostPressure.ActiveHeavyJobs),
+		})
+	}
+	for i, warn := range report.Warnings {
+		cat := dashboard.IssueCategoryDiagnostic
+		title := "status warning"
+		id := fmt.Sprintf("status:warning:%d", i)
+		if strings.Contains(warn, "economics unavailable") {
+			cat = dashboard.IssueCategoryProvider
+			title = "provider economics unavailable"
+			id = "status:provider:" + strings.ToLower(strings.TrimSpace(warn))
+		} else if viewName, _, ok := strings.Cut(warn, " view unavailable:"); ok {
+			title = viewName + " view unavailable"
+			id = "status:view:" + strings.TrimSpace(viewName)
+		}
+		extra = append(extra, dashboard.FleetIssue{
+			ID:       id,
+			Category: cat,
+			Severity: dashboard.SeverityWarn,
+			Title:    title,
+			Detail:   warn,
+		})
+	}
+	return dashboard.MergeFleetIssues(base, extra...)
 }
 
 // dedupeStatusMachineRows removes duplicate federated peer copies of the same
@@ -661,6 +715,15 @@ func renderStatusReport(cmd *cobra.Command, options *globalOptions, r statusRepo
 	for _, warning := range r.Warnings {
 		_, _ = fmt.Fprintf(out, "warning: %s\n", warning)
 	}
+	if attention := nonWarningStatusIssues(r.Issues, r.Warnings); len(attention) > 0 {
+		_, _ = fmt.Fprintf(out, "Attention (%d):\n", len(attention))
+		for _, issue := range attention {
+			_, _ = fmt.Fprintf(out, "  [%s] %s: %s\n", issue.Severity, issue.Title, issue.Detail)
+			if issue.Hint != "" {
+				_, _ = fmt.Fprintf(out, "    hint: %s\n", issue.Hint)
+			}
+		}
+	}
 	noColor := options != nil && options.noColor
 	if len(r.Workspaces) == 0 {
 		_, _ = fmt.Fprintf(out, "Workspaces: none (run '%s up' in a project directory to start one)\n", cliName)
@@ -685,4 +748,22 @@ func renderStatusReport(cmd *cobra.Command, options *globalOptions, r statusRepo
 		return table.Render()
 	}
 	return nil
+}
+
+func nonWarningStatusIssues(issues []dashboard.FleetIssue, warnings []string) []dashboard.FleetIssue {
+	if len(issues) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(warnings))
+	for _, w := range warnings {
+		seen[strings.TrimSpace(w)] = struct{}{}
+	}
+	var out []dashboard.FleetIssue
+	for _, issue := range issues {
+		if _, dup := seen[strings.TrimSpace(issue.Detail)]; dup {
+			continue
+		}
+		out = append(out, issue)
+	}
+	return out
 }

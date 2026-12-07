@@ -40,6 +40,7 @@ type Options struct {
 	Version      string        // Forge version shown in the footer
 	Now          func() time.Time
 	AllowedHosts []string // extra non-loopback Host values permitted (configured listen/tailnet hosts)
+	Demo         bool     // serve read-only demo data banner and refuse mutations with 409 demo_mode
 }
 
 // Server is an http.Handler for the dashboard.
@@ -50,6 +51,7 @@ type Server struct {
 	refresh      time.Duration
 	version      string
 	actions      Actor
+	demo         bool
 	mu           sync.RWMutex
 	allowedHosts []string
 }
@@ -71,13 +73,18 @@ func New(options Options) (*Server, error) {
 	if err != nil {
 		return nil, fmt.Errorf("dashboard: static assets: %w", err)
 	}
+	actions := options.Actions
+	if options.Demo {
+		actions = nil
+	}
 	server := &Server{
 		mux:          http.NewServeMux(),
-		cache:        newCache(options.Fleet, refresh, options.Now),
+		cache:        newCache(options.Fleet, refresh, options.Now, options.Demo),
 		templates:    templates,
 		refresh:      refresh,
 		version:      options.Version,
-		actions:      options.Actions,
+		actions:      actions,
+		demo:         options.Demo,
 		allowedHosts: append([]string(nil), options.AllowedHosts...),
 	}
 	server.cache.ctx = options.Context
@@ -120,22 +127,42 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.mux.ServeHTTP(w, httpui.WithAllowedHosts(r, extra))
 }
 
+const fragmentConditionalRefreshGrace = 250 * time.Millisecond
+
 func (s *Server) data(r *http.Request) pageData {
 	var snapshot Snapshot
 	var err error
 	var refreshing bool
 	if r.URL.Path != "/" && r.URL.Query().Get("refresh") == "1" {
 		snapshot, err = s.cache.get(r.Context(), true)
+	} else if r.URL.Path == "/fragment/fleet" && len(r.Header.Values("If-None-Match")) > 0 {
+		snapshot, err, refreshing = s.cache.peekOrWait(r.Context(), fragmentConditionalRefreshGrace)
 	} else {
 		snapshot, err, refreshing = s.cache.peek()
 	}
-	data := pageData{Refreshing: refreshing, Loading: snapshot.GeneratedAt.IsZero() && err == nil, Title: "Somewhere fleet", Snapshot: snapshot, RefreshMS: int(s.refresh / time.Millisecond), Version: s.version, Actions: s.actions != nil}
+	data := pageData{
+		Refreshing: refreshing,
+		Loading:    snapshot.GeneratedAt.IsZero() && err == nil,
+		Demo:       s.demo || snapshot.Source == SourceDemo,
+		Title:      "Somewhere fleet",
+		Snapshot:   snapshot,
+		RefreshMS:  int(s.refresh / time.Millisecond),
+		Version:    s.version,
+		Actions:    s.actions != nil && !s.demo,
+	}
 	if err != nil {
 		data.Error = err.Error()
 	}
 	if !snapshot.GeneratedAt.IsZero() {
 		data.GeneratedAt = clock(snapshot.GeneratedAt)
 	}
+	var timeBucket uint64
+	if snapshotHasRelativeVerifiedAt(snapshot) {
+		if unix := s.cache.now().Unix(); unix > 0 {
+			timeBucket = uint64(unix) / 60
+		}
+	}
+	data.ETag = FragmentETag(snapshot.Revision, data.Refreshing, data.Loading, data.Demo, data.Actions, data.Error, timeBucket)
 	return data
 }
 
@@ -147,16 +174,22 @@ func (s *Server) handlePage(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleFragment(w http.ResponseWriter, r *http.Request) {
+	data := s.data(r)
+	setSnapshotHeaders(w, data.Snapshot, data.ETag, data.GeneratedAt, data.Demo)
+	if ETagMatches(r.Header.Values("If-None-Match"), data.ETag) {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	if err := s.renderFragment(w, s.data(r)); err != nil {
+	if err := s.renderFragment(w, data); err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 	}
 }
 
 func (s *Server) handleAPI(w http.ResponseWriter, r *http.Request) {
 	snapshot, err := s.cache.get(r.Context(), r.URL.Query().Get("refresh") == "1")
-	w.Header().Set("Content-Type", "application/json")
 	if err != nil {
+		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusBadGateway)
 		_ = json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
 		return
@@ -164,9 +197,37 @@ func (s *Server) handleAPI(w http.ResponseWriter, r *http.Request) {
 	if snapshot.Hosts == nil {
 		snapshot.Hosts = []Host{}
 	}
+	etag := APIETag(snapshot.Revision)
+	setSnapshotHeaders(w, snapshot, etag, clock(snapshot.GeneratedAt), s.demo || snapshot.Source == SourceDemo)
+	if ETagMatches(r.Header.Values("If-None-Match"), etag) {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
 	encoder := json.NewEncoder(w)
 	encoder.SetIndent("", "  ")
 	_ = encoder.Encode(snapshot)
+}
+
+func setSnapshotHeaders(w http.ResponseWriter, snapshot Snapshot, etag, generatedAt string, demo bool) {
+	source := snapshot.Source
+	if source == "" {
+		if demo {
+			source = SourceDemo
+		} else {
+			source = SourceLive
+		}
+	}
+	w.Header().Set("X-Data-Source", source)
+	if snapshot.Revision != "" {
+		w.Header().Set("X-Fleet-Revision", snapshot.Revision)
+	}
+	if etag != "" {
+		w.Header().Set("ETag", etag)
+	}
+	if generatedAt != "" {
+		w.Header().Set("X-Fleet-Generated-At", generatedAt)
+	}
 }
 
 // handleAction performs wake or sleep. It requires the X-Sw-Action header,
@@ -174,6 +235,14 @@ func (s *Server) handleAPI(w http.ResponseWriter, r *http.Request) {
 // image cannot set it), so no other page on the tailnet can trigger actions.
 func (s *Server) handleAction(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
+	if s.demo {
+		w.WriteHeader(http.StatusConflict)
+		_ = json.NewEncoder(w).Encode(map[string]string{
+			"code":  "demo_mode",
+			"error": "demo mode is read-only; restart without --demo to perform machine actions",
+		})
+		return
+	}
 	if s.actions == nil {
 		writeJSONError(w, http.StatusNotImplemented, "machine actions are disabled")
 		return

@@ -806,6 +806,7 @@ func (f *execFakeDaemon) run(input string, args ...string) (string, string, erro
 		ResolveConfig: func(config.Options) (config.Resolved, error) {
 			return config.Resolved{Config: config.Config{}}, nil
 		},
+		hostDiagCollect: func(context.Context) hostDiagFacts { return hostDiagFacts{} },
 	})
 	root.SetArgs(args)
 	err := root.Execute()

@@ -3,6 +3,7 @@ package dashboard
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"sync"
 	"time"
@@ -15,36 +16,56 @@ import (
 )
 
 const (
-	DefaultListen     = fleetview.DefaultListen
-	DefaultRefresh    = fleetview.DefaultRefresh
-	StatusOK          = fleetview.StatusOK
-	StatusUnreachable = fleetview.StatusUnreachable
-	StatusProvider    = fleetview.StatusProvider
-	StatusEmpty       = fleetview.StatusEmpty
-	ActionWake        = fleetview.ActionWake
-	ActionSleep       = fleetview.ActionSleep
-	ActionKill        = fleetview.ActionKill
-	ActionAdopt       = fleetview.ActionAdopt
+	DefaultListen           = fleetview.DefaultListen
+	DefaultRefresh          = fleetview.DefaultRefresh
+	StatusOK                = fleetview.StatusOK
+	StatusUnreachable       = fleetview.StatusUnreachable
+	StatusProvider          = fleetview.StatusProvider
+	StatusEmpty             = fleetview.StatusEmpty
+	ActionWake              = fleetview.ActionWake
+	ActionSleep             = fleetview.ActionSleep
+	ActionKill              = fleetview.ActionKill
+	ActionAdopt             = fleetview.ActionAdopt
+	SourceLive              = fleetview.SourceLive
+	SourceDemo              = fleetview.SourceDemo
+	IssueCategoryAlert      = fleetview.IssueCategoryAlert
+	IssueCategoryHost       = fleetview.IssueCategoryHost
+	IssueCategoryMachine    = fleetview.IssueCategoryMachine
+	IssueCategoryDrift      = fleetview.IssueCategoryDrift
+	IssueCategoryResource   = fleetview.IssueCategoryResource
+	IssueCategoryProvider   = fleetview.IssueCategoryProvider
+	IssueCategoryDiagnostic = fleetview.IssueCategoryDiagnostic
+	SeverityCritical        = fleetview.SeverityCritical
+	SeverityWarn            = fleetview.SeverityWarn
+	SeverityInfo            = fleetview.SeverityInfo
 )
 
 type (
-	Actor         = fleetview.Actor
-	FleetSnapshot = fleetview.Snapshot
-	FleetHost     = fleetview.Host
-	FleetMachine  = fleetview.Machine
-	ActionResult  = fleetview.ActionResult
-	MachineRecord = machines.Machine
-	MachineDetail = machines.Detail
-	WakeResult    = machines.WakeResult
-	SetupPlan     = setup.Plan
-	SetupStep     = setup.Step
-	LogOptions    = logs.Options
-	LogBatch      = logs.Batch
-	LogEvent      = logs.Event
-	LogCursor     = logs.Cursor
+	Actor              = fleetview.Actor
+	FleetSnapshot      = fleetview.Snapshot
+	FleetHost          = fleetview.Host
+	FleetMachine       = fleetview.Machine
+	FleetIssue         = fleetview.Issue
+	FleetIssueCategory = fleetview.IssueCategory
+	FleetAlertInput    = fleetview.AlertInput
+	ActionResult       = fleetview.ActionResult
+	MachineRecord      = machines.Machine
+	MachineDetail      = machines.Detail
+	WakeResult         = machines.WakeResult
+	SetupPlan          = setup.Plan
+	SetupStep          = setup.Step
+	LogOptions         = logs.Options
+	LogBatch           = logs.Batch
+	LogEvent           = logs.Event
+	LogCursor          = logs.Cursor
 )
 
-var ValidateLogOptions = logs.Validate
+var (
+	ValidateLogOptions = logs.Validate
+	DeriveFleetIssues  = fleetview.DeriveIssues
+	MergeFleetIssues   = fleetview.MergeIssues
+	NewDemoSnapshotter = fleetview.NewDemoSnapshotter
+)
 
 type Workbench interface {
 	machines.Source
@@ -60,25 +81,29 @@ type Options struct {
 	Now          func() time.Time
 	Workbench    Workbench
 	AllowedHosts []string
+	Demo         bool
 }
 type Server struct {
 	mux          *http.ServeMux
 	fleet        *fleetview.Server
+	demo         bool
 	mu           sync.RWMutex
 	allowedHosts []string
 }
 
 func New(options Options) (*Server, error) {
-	overview, err := fleetview.New(fleetview.Options{Context: options.Context, Fleet: options.Fleet, Actions: options.Actions, Refresh: options.Refresh, Version: options.Version, Now: options.Now, AllowedHosts: options.AllowedHosts})
+	overview, err := fleetview.New(fleetview.Options{Context: options.Context, Fleet: options.Fleet, Actions: options.Actions, Refresh: options.Refresh, Version: options.Version, Now: options.Now, AllowedHosts: options.AllowedHosts, Demo: options.Demo})
 	if err != nil {
 		return nil, err
 	}
 	server := &Server{
 		mux:          http.NewServeMux(),
 		fleet:        overview,
+		demo:         options.Demo,
 		allowedHosts: append([]string(nil), options.AllowedHosts...),
 	}
-	if options.Workbench != nil {
+	// Demo mode is strictly read-only and never mounts live workbench handlers.
+	if options.Workbench != nil && !options.Demo {
 		if err = machines.Register(server.mux, options.Workbench); err != nil {
 			return nil, err
 		}
@@ -109,6 +134,15 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	httpui.SetSecurityHeaders(w)
 	extra := s.extraAllowedHosts()
 	if !httpui.CheckHost(w, r, extra) {
+		return
+	}
+	if s.demo && r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusConflict)
+		_ = json.NewEncoder(w).Encode(map[string]string{
+			"code":  "demo_mode",
+			"error": "demo mode is read-only; restart without --demo to perform machine actions",
+		})
 		return
 	}
 	s.mux.ServeHTTP(w, httpui.WithAllowedHosts(r, extra))

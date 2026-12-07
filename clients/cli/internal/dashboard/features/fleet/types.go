@@ -24,15 +24,25 @@ const (
 	ActionAdopt = "adopt"
 )
 
+// Data sources emitted on dashboard snapshots and HTTP responses.
+const (
+	SourceLive = "live"
+	SourceDemo = "demo"
+)
+
 // Snapshot is the fleet dashboard's view across all known hosts.
 type Snapshot struct {
+	Source      string    `json:"source,omitempty" yaml:"source,omitempty"`
+	Revision    string    `json:"revision,omitempty" yaml:"revision,omitempty"`
 	GeneratedAt time.Time `json:"generated_at" yaml:"generated_at"`
 	Hosts       []Host    `json:"hosts" yaml:"hosts"`
+	Issues      []Issue   `json:"issues,omitempty" yaml:"issues,omitempty"`
 }
 
 // Host is one Forge host and the machines its daemon reports.
 type Host struct {
 	Resources   *capacity.Report `json:"resources,omitempty" yaml:"resources,omitempty"`
+	Source      string           `json:"source,omitempty" yaml:"source,omitempty"`
 	Name        string           `json:"name" yaml:"name"`
 	Local       bool             `json:"local" yaml:"local"`
 	Backend     string           `json:"backend,omitempty" yaml:"backend,omitempty"`
@@ -77,29 +87,30 @@ func (h Host) Count() Counts {
 
 // Machine is the dashboard's view of one machine on one host.
 type Machine struct {
-	BaseSummary     *guestinfo.BaseSummary      `json:"base_summary,omitempty" yaml:"base_summary,omitempty"`
-	Resources       *guestinfo.MachineResources `json:"resources,omitempty" yaml:"resources,omitempty"`
-	CloneSource     *guestinfo.CloneSource      `json:"clone_source,omitempty" yaml:"clone_source,omitempty"`
-	Name            string                      `json:"name" yaml:"name"`
-	Provider        string                      `json:"provider,omitempty" yaml:"provider,omitempty"`
-	State           string                      `json:"state" yaml:"state"`
-	Title           string                      `json:"title,omitempty" yaml:"title,omitempty"`
-	Ticket          string                      `json:"ticket,omitempty" yaml:"ticket,omitempty"`
-	Address         string                      `json:"address,omitempty" yaml:"address,omitempty"`
-	SwVersion       string                      `json:"sw_version,omitempty" yaml:"sw_version,omitempty"`
-	VersionStatus   string                      `json:"version_status,omitempty" yaml:"version_status,omitempty"`
-	ForgeVerifiedAt string                      `json:"forge_verified_at,omitempty" yaml:"forge_verified_at,omitempty"`
-	SwDrift         bool                        `json:"sw_drift,omitempty" yaml:"sw_drift,omitempty"`
-	Idle            string                      `json:"idle,omitempty" yaml:"idle,omitempty"`
-	IdleReason      string                      `json:"idle_reason,omitempty" yaml:"idle_reason,omitempty"`
-	SleepAction     string                      `json:"sleep_action,omitempty" yaml:"sleep_action,omitempty"`
-	FrontendURL     string                      `json:"frontend_url,omitempty" yaml:"frontend_url,omitempty"`
-	MISURL          string                      `json:"mis_url,omitempty" yaml:"mis_url,omitempty"`
-	SSH             string                      `json:"ssh,omitempty" yaml:"ssh,omitempty"`
-	Health          *Health                     `json:"health,omitempty" yaml:"health,omitempty"`
-	Stuck           bool                        `json:"stuck,omitempty" yaml:"stuck,omitempty"`
-	StuckFor        string                      `json:"stuck_for,omitempty" yaml:"stuck_for,omitempty"`
-	Unaccounted     bool                        `json:"unaccounted,omitempty" yaml:"unaccounted,omitempty"`
+	BaseSummary          *guestinfo.BaseSummary      `json:"base_summary,omitempty" yaml:"base_summary,omitempty"`
+	Resources            *guestinfo.MachineResources `json:"resources,omitempty" yaml:"resources,omitempty"`
+	CloneSource          *guestinfo.CloneSource      `json:"clone_source,omitempty" yaml:"clone_source,omitempty"`
+	Name                 string                      `json:"name" yaml:"name"`
+	Provider             string                      `json:"provider,omitempty" yaml:"provider,omitempty"`
+	State                string                      `json:"state" yaml:"state"`
+	Title                string                      `json:"title,omitempty" yaml:"title,omitempty"`
+	Ticket               string                      `json:"ticket,omitempty" yaml:"ticket,omitempty"`
+	Address              string                      `json:"address,omitempty" yaml:"address,omitempty"`
+	SwVersion            string                      `json:"sw_version,omitempty" yaml:"sw_version,omitempty"`
+	VersionStatus        string                      `json:"version_status,omitempty" yaml:"version_status,omitempty"`
+	ForgeVerifiedAt      string                      `json:"forge_verified_at,omitempty" yaml:"forge_verified_at,omitempty"`
+	SwDrift              bool                        `json:"sw_drift,omitempty" yaml:"sw_drift,omitempty"`
+	GuestUpdateAvailable bool                        `json:"guest_update_available,omitempty" yaml:"guest_update_available,omitempty"`
+	Idle                 string                      `json:"idle,omitempty" yaml:"idle,omitempty"`
+	IdleReason           string                      `json:"idle_reason,omitempty" yaml:"idle_reason,omitempty"`
+	SleepAction          string                      `json:"sleep_action,omitempty" yaml:"sleep_action,omitempty"`
+	FrontendURL          string                      `json:"frontend_url,omitempty" yaml:"frontend_url,omitempty"`
+	MISURL               string                      `json:"mis_url,omitempty" yaml:"mis_url,omitempty"`
+	SSH                  string                      `json:"ssh,omitempty" yaml:"ssh,omitempty"`
+	Health               *Health                     `json:"health,omitempty" yaml:"health,omitempty"`
+	Stuck                bool                        `json:"stuck,omitempty" yaml:"stuck,omitempty"`
+	StuckFor             string                      `json:"stuck_for,omitempty" yaml:"stuck_for,omitempty"`
+	Unaccounted          bool                        `json:"unaccounted,omitempty" yaml:"unaccounted,omitempty"`
 }
 
 // Target qualifies a machine by provider when known.

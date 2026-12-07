@@ -7,10 +7,13 @@
 <title>{{.Title}}</title>
 <link rel="stylesheet" href="/static/app.css">
 </head>
-<body data-refresh-ms="{{.RefreshMS}}">
+<body data-refresh-ms="{{.RefreshMS}}" data-source="{{if .Demo}}demo{{else}}live{{end}}">
 <header class="top">
-  <h1>{{.Title}}</h1>
-  <nav><a href="/setup">Linux setup</a></nav>
+  <div class="title-group">
+    <h1>{{.Title}}</h1>
+    {{if .Demo}}<span class="badge warn demo-banner" role="status">DEMO DATA</span>{{end}}
+  </div>
+  {{if not .Demo}}<nav><a href="/setup">Linux setup</a></nav>{{end}}
   <div class="meta">
     <span id="generated" aria-live="polite">{{if .GeneratedAt}}updated {{.GeneratedAt}}{{end}}</span>
     <button id="refresh" type="button" class="button">Refresh now</button>

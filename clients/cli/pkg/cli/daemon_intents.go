@@ -51,10 +51,12 @@ import (
 // daemonAccess is how a command reaches forged: the socket, the directory the root
 // Intents are persisted in, and where reconciliation reports go.
 type daemonAccess struct {
-	intents     string
-	report      io.Writer
-	client      daemonClient
-	contextName string
+	intents         string
+	report          io.Writer
+	client          daemonClient
+	contextName     string
+	localHost       string
+	hostDiagCollect func(context.Context) hostDiagFacts
 }
 
 func newDaemonAccess(socket, intents string, report io.Writer) daemonAccess {

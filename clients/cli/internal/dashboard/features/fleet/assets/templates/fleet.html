@@ -1,7 +1,25 @@
 {{- /* fleet.html renders the whole fleet; the page swaps this fragment on each poll. */ -}}
-<div class="fleet" data-generated="{{.GeneratedAt}}" data-refreshing="{{.Refreshing}}">
+<div class="fleet" data-generated="{{.GeneratedAt}}" data-refreshing="{{.Refreshing}}" data-etag="{{.ETag}}">
 {{if .Error}}<p class="error" role="alert">{{.Error}}</p>{{end}}
+{{if .Snapshot.Issues}}
+<section class="attention" aria-label="Needs attention">
+  <header class="attention-head">
+    <h2>Needs attention <span class="badge {{attentionClass .Snapshot.Issues}}">{{len .Snapshot.Issues}}</span></h2>
+  </header>
+  <ul class="attention-list">
+    {{range .Snapshot.Issues}}
+    <li>
+      <span class="badge {{issueClass .Severity}}">{{.Severity}}</span>
+      <strong>{{.Title}}</strong>
+      <span class="attention-detail">{{.Detail}}</span>
+      {{if .Hint}}<span class="hint">{{.Hint}}</span>{{end}}
+    </li>
+    {{end}}
+  </ul>
+</section>
+{{end}}
 {{$actions := .Actions}}
+{{$demo := .Demo}}
 {{range .Snapshot.Hosts}}
 {{$host := .Name}}
 <section class="host" aria-labelledby="host-{{.Name}}">
@@ -32,7 +50,7 @@
     {{range .Machines}}
       {{$machine := .Target}}
       <tr>
-        <td class="name" data-label="Machine"><a href="/hosts/{{urlquery $host}}/machines/{{urlquery $machine}}">{{.Name}}</a>{{if .Address}}<span class="addr">{{.Address}}</span>{{end}}{{with .CloneSource}}<span class="addr" title="Original copied disk generation">base {{.GenerationID}}</span>{{end}}{{with .BaseSummary}}<span class="addr" title="Selected generation {{.GenerationID}}">{{.State}}{{with .CheckedAt}} as of {{.}}{{end}}</span><span class="addr">{{.RepositoryCount}} repositories, {{.Changed}} changed, {{.Unavailable}} unavailable</span>{{end}}</td>
+        <td class="name" data-label="Machine">{{if $demo}}<span>{{.Name}}</span>{{else}}<a href="/hosts/{{urlquery $host}}/machines/{{urlquery $machine}}">{{.Name}}</a>{{end}}{{if .Address}}<span class="addr">{{.Address}}</span>{{end}}{{with .CloneSource}}<span class="addr" title="Original copied disk generation">base {{.GenerationID}}</span>{{end}}{{with .BaseSummary}}<span class="addr" title="Selected generation {{.GenerationID}}">{{.State}}{{with .CheckedAt}} as of {{.}}{{end}}</span><span class="addr">{{.RepositoryCount}} repositories, {{.Changed}} changed, {{.Unavailable}} unavailable</span>{{end}}</td>
         <td data-label="Provider">{{.Provider}}</td>
         <td data-label="State"><span class="badge {{stateClass .State}}">{{.State}}</span>{{if .Stuck}} <span class="badge warn" title="stuck for {{.StuckFor}}; the provider needs a restart">stuck {{.StuckFor}}</span>{{end}}</td>
         <td class="title" data-label="Ticket">{{if .Ticket}}<span class="ticket">{{.Ticket}}</span> {{end}}{{shortTitle .}}</td>
@@ -40,7 +58,7 @@
         <td class="health" data-label="Stack">{{with .Health}}{{if .Error}}<span class="badge warn" title="{{.Error}}">no status</span>{{else}}<span class="badge {{healthClass .API}}">api {{if .API}}{{.API}}{{else}}?{{end}}</span> <span class="badge {{healthClass .Frontend}}">web {{if .Frontend}}{{.Frontend}}{{else}}?{{end}}</span>{{if .Branch}}<span class="branch" title="Primary branch">{{.Branch}}</span>{{end}}{{with memory .}}<span class="mem">{{.}}</span>{{end}}{{if .Top}}<details class="procs-disclosure" data-host="{{$host}}" data-machine="{{$machine}}"><summary class="procs-summary">{{len .Top}} process{{if ne (len .Top) 1}}es{{end}}</summary><ul class="procs">{{range .Top}}<li><span class="proc" title="PID {{.PID}}, {{.CPU}}% CPU">{{if .Role}}{{.Role}}{{else}}{{.Command}}{{end}} {{.RSSMB}} MB</span>{{if $actions}} <button type="button" class="button kill" data-host="{{$host}}" data-machine="{{$machine}}" data-pid="{{.PID}}" data-label="{{if .Role}}{{.Role}}{{else}}{{.Command}}{{end}}" aria-label="Kill {{.Command}} (PID {{.PID}})">Kill</button>{{end}}</li>{{end}}</ul></details>{{end}}{{end}}{{end}}</td>
         <td data-label="Idle">{{if .Idle}}<span class="badge {{sleepClass .SleepAction}}" title="{{.IdleReason}}">{{.Idle}}{{if or (eq .SleepAction "would-stop") (eq .SleepAction "would-suspend")}} · sleeping soon{{end}}</span>{{else if .IdleReason}}<span class="muted-text" title="{{.IdleReason}}">—</span>{{end}}</td>
         <td data-label="Somewhere">{{if .SwVersion}}<span class="badge {{versionClass .VersionStatus}}"{{if .ForgeVerifiedAt}} title="last verified {{.ForgeVerifiedAt}}; the machine is not running"{{end}}>{{forgeLabel .}}</span>{{end}}</td>
-        <td class="links" data-label="Open">{{if .FrontendURL}}<a href="{{.FrontendURL}}" target="_blank" rel="noopener">web</a>{{end}}{{if and .FrontendURL .MISURL}} {{end}}{{if .MISURL}}<a href="{{.MISURL}}" target="_blank" rel="noopener">api</a>{{end}}</td>
+        <td class="links" data-label="Open">{{if .FrontendURL}}{{if $demo}}<span class="muted-text" title="Disabled in demo mode">web</span>{{else}}<a href="{{.FrontendURL}}" target="_blank" rel="noopener">web</a>{{end}}{{end}}{{if and .FrontendURL .MISURL}} {{end}}{{if .MISURL}}{{if $demo}}<span class="muted-text" title="Disabled in demo mode">api</span>{{else}}<a href="{{.MISURL}}" target="_blank" rel="noopener">api</a>{{end}}{{end}}</td>
         <td data-label="Shell">{{if .SSH}}<code class="copy" data-copy="{{.SSH}}" tabindex="0" role="button" title="Copy">{{.SSH}}</code>{{end}}</td>
         {{if $actions}}<td class="actions" data-label="Actions">{{if .CanWake}}<button type="button" class="button action" data-host="{{$host}}" data-machine="{{$machine}}" data-action="wake">Wake</button>{{end}}{{if .CanSleep}}<button type="button" class="button action" data-host="{{$host}}" data-machine="{{$machine}}" data-action="sleep">Sleep</button>{{end}}</td>{{end}}
       </tr>

@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -586,6 +587,9 @@ func (f *twelveVerbFakeDaemon) runWithDeps(deps Dependencies, args ...string) (s
 	deps.ErrOut = &stderr
 	deps.DaemonSocket = f.socket
 	deps.IntentDir = f.intentsDir
+	if deps.hostDiagCollect == nil {
+		deps.hostDiagCollect = func(context.Context) hostDiagFacts { return hostDiagFacts{} }
+	}
 	cmd := NewRootCommand(deps)
 	cmd.SetArgs(args)
 	err := cmd.Execute()

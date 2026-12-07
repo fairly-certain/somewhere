@@ -23,11 +23,13 @@ var staticFS embed.FS
 type pageData struct {
 	Loading     bool
 	Refreshing  bool
+	Demo        bool
 	Title       string
 	Snapshot    Snapshot
 	Error       string
 	RefreshMS   int
 	GeneratedAt string
+	ETag        string
 	Version     string
 	Actions     bool
 }
@@ -46,6 +48,8 @@ func parseTemplates() (*template.Template, error) {
 		"hostResources":  hostResources,
 		"runtimeMachine": runtimeMachine,
 		"forgeLabel":     forgeLabel,
+		"issueClass":     issueClass,
+		"attentionClass": attentionClass,
 	}
 	return template.New("dashboard").Funcs(funcs).ParseFS(templateFS, "assets/templates/*.html")
 }
@@ -136,6 +140,26 @@ func healthClass(state string) string {
 	case "up":
 		return "ok"
 	case "down":
+		return "warn"
+	default:
+		return "muted"
+	}
+}
+
+func attentionClass(issues []Issue) string {
+	for _, issue := range issues {
+		if issue.Severity == SeverityCritical {
+			return "error-badge"
+		}
+	}
+	return "warn"
+}
+
+func issueClass(severity string) string {
+	switch severity {
+	case SeverityCritical:
+		return "error-badge"
+	case SeverityWarn:
 		return "warn"
 	default:
 		return "muted"

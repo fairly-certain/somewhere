@@ -21,7 +21,11 @@ func renderDashboardStart(w io.Writer, format output.Format, start dashboardStar
 	if structured(format) {
 		return encodeOutput(w, format, start)
 	}
-	_, _ = fmt.Fprintf(w, "sw dashboard listening on %s (refresh %s)\n", start.URL, start.Refresh)
+	if start.Demo {
+		_, _ = fmt.Fprintf(w, "sw dashboard listening on %s (refresh %s, demo mode — read-only)\n", start.URL, start.Refresh)
+	} else {
+		_, _ = fmt.Fprintf(w, "sw dashboard listening on %s (refresh %s)\n", start.URL, start.Refresh)
+	}
 	if start.TailnetURL != "" {
 		_, _ = fmt.Fprintf(w, "tailnet: %s\n", start.TailnetURL)
 	} else {

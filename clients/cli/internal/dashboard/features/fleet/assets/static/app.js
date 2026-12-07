@@ -13,6 +13,20 @@
   var deferredRefresh = false;
   var deferredForce = false;
   var armedTimers = new Map();
+  var lastETag = readETag(fleet);
+  var pageSource = body.getAttribute("data-source") || "";
+
+  function readETag(root) {
+    var node = root ? root.querySelector(".fleet") : null;
+    return node ? (node.getAttribute("data-etag") || "") : "";
+  }
+
+  function readHeader(response, name) {
+    if (!response || !response.headers || typeof response.headers.get !== "function") {
+      return null;
+    }
+    return response.headers.get(name);
+  }
 
   function setActionStatus(text, flash) {
     var status = document.getElementById("action-status");
@@ -194,15 +208,37 @@
     if (busy) { return; }
     busy = true;
     if (button) { button.disabled = true; }
-    fetch("/fragment/fleet" + (force ? "?refresh=1" : ""), { headers: { Accept: "text/html" } })
-      .then(function (response) { if (!response.ok) { throw new Error("Refresh failed"); } return response.text(); })
-      .then(function (html) {
+    var reqHeaders = { Accept: "text/html" };
+    if (lastETag) { reqHeaders["If-None-Match"] = lastETag; }
+    fetch("/fragment/fleet" + (force ? "?refresh=1" : ""), { headers: reqHeaders })
+      .then(function (response) {
+        var nextSource = readHeader(response, "X-Data-Source");
+        if (pageSource && nextSource && nextSource !== pageSource) {
+          if (typeof window !== "undefined" && window.location && typeof window.location.reload === "function") {
+            window.location.reload();
+          }
+          return { skip: true };
+        }
+        var hdrETag = readHeader(response, "ETag");
+        if (response.status === 304) {
+          if (hdrETag) { lastETag = hdrETag; }
+          var hdrAt = readHeader(response, "X-Fleet-Generated-At");
+          if (hdrAt && generated) { generated.textContent = "updated " + hdrAt; }
+          return { skip: true };
+        }
+        if (!response.ok) { throw new Error("Refresh failed"); }
+        return response.text().then(function (html) { return { skip: false, html: html, etag: hdrETag }; });
+      })
+      .then(function (payload) {
+        if (!payload || payload.skip) { return; }
         if (hasArmed()) {
           deferredRefresh = true;
           deferredForce = deferredForce || !!force;
           return;
         }
-        swapFragment(html);
+        swapFragment(payload.html);
+        var nextETag = payload.etag || readETag(fleet);
+        if (nextETag) { lastETag = nextETag; }
       })
       .catch(function () { generated.textContent = "refresh failed; retrying"; })
       .then(function () { busy = false; if (button) { button.disabled = false; } schedule(); });
@@ -268,7 +304,10 @@
       .catch(function () {
         setActionStatus(machine + ": request failed", true);
       })
-      .then(function () { refresh(true); });
+      .then(function () {
+        btn.disabled = false;
+        refresh(true);
+      });
   }
   fleet.addEventListener("click", function (event) {
     var actionBtn = event.target.closest("button.action");
@@ -314,7 +353,10 @@
       .catch(function () {
         setActionStatus(machine + ": request failed", true);
       })
-      .then(function () { refresh(true); });
+      .then(function () {
+        btn.disabled = false;
+        refresh(true);
+      });
   }
 
   stamp(fleet);

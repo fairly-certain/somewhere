@@ -56,13 +56,14 @@ type viewMachine struct {
 		ID         string `json:"id"`
 		Generation int64  `json:"generation"`
 	} `json:"resource"`
-	ProviderInstance string                 `json:"provider_instance"`
-	ExternalID       string                 `json:"external_id"`
-	Platform         string                 `json:"platform"`
-	Observed         string                 `json:"observed"`
-	Address          string                 `json:"address,omitempty"`
-	GuestdVersion    string                 `json:"guestd_version,omitempty"`
-	Fleet            dashboard.FleetMachine `json:"fleet"`
+	ProviderInstance     string                 `json:"provider_instance"`
+	ExternalID           string                 `json:"external_id"`
+	Platform             string                 `json:"platform"`
+	Observed             string                 `json:"observed"`
+	Address              string                 `json:"address,omitempty"`
+	GuestdVersion        string                 `json:"guestd_version,omitempty"`
+	GuestUpdateAvailable bool                   `json:"guest_update_available,omitempty"`
+	Fleet                dashboard.FleetMachine `json:"fleet"`
 }
 
 // machinesView is the machines View read whole: its rows in View order, its coverage by
@@ -279,7 +280,7 @@ func (v machinesView) sourcedSnapshot(localName, forgeVersion string, now time.T
 	}
 	var hosts []sourced
 	for _, instance := range v.order {
-		host := dashboard.FleetHost{Name: v.hostOf(instance, localName), Machines: []dashboard.FleetMachine{}}
+		host := dashboard.FleetHost{Source: instance, Name: v.hostOf(instance, localName), Machines: []dashboard.FleetMachine{}}
 		host.Local = !replicated(instance)
 		var providers []string
 		for _, row := range v.rows {
@@ -288,6 +289,9 @@ func (v machinesView) sourcedSnapshot(localName, forgeVersion string, now time.T
 			}
 			machine := row.Fleet
 			machine.SwVersion = cmpOr(machine.SwVersion, row.GuestdVersion)
+			if row.GuestUpdateAvailable {
+				machine.GuestUpdateAvailable = true
+			}
 			if sum, ok := v.summaryFor(row); ok {
 				cols := extractSummaryColumns(sum.Root)
 				if cols.Title != "" {

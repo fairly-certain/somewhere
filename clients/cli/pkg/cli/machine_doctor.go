@@ -97,6 +97,11 @@ func collectDaemonDoctor(ctx context.Context, access daemonAccess, localHost, ho
 		}
 	}
 
+	hostDiag := access.hostDiagCollect
+	if hostDiag == nil {
+		hostDiag = defaultHostDiagCollector
+	}
+
 	var (
 		checks       []cliHostCheck
 		readinessErr error
@@ -104,9 +109,10 @@ func collectDaemonDoctor(ctx context.Context, access daemonAccess, localHost, ho
 		machinesErr  error
 		awsStatuses  []awsStatus
 		awsErr       error
+		hostFacts    hostDiagFacts
 		wg           sync.WaitGroup
 	)
-	wg.Add(3)
+	wg.Add(4)
 	go func() {
 		defer wg.Done()
 		checks, readinessErr = doctorReadinessChecks(ctx, access)
@@ -118,6 +124,10 @@ func collectDaemonDoctor(ctx context.Context, access daemonAccess, localHost, ho
 	go func() {
 		defer wg.Done()
 		awsStatuses, awsErr = doctorAWSStatuses(ctx, access)
+	}()
+	go func() {
+		defer wg.Done()
+		hostFacts = hostDiag(ctx)
 	}()
 	wg.Wait()
 
@@ -142,6 +152,7 @@ func collectDaemonDoctor(ctx context.Context, access daemonAccess, localHost, ho
 	}
 
 	if machinesErr != nil {
+		result.HostChecks = append(result.HostChecks, evaluateHostDiagFacts(hostFacts, false, time.Now())...)
 		result.InventoryError = machinesErr.Error()
 		if awsErr == nil {
 			result.AWS = awsStatuses
@@ -220,6 +231,8 @@ func collectDaemonDoctor(ctx context.Context, access daemonAccess, localHost, ho
 	if len(localProviders) > 1 {
 		result.Backend = strings.Join(localProviders, "+")
 	}
+	gatewayHost := result.Gateway != ""
+	result.HostChecks = append(result.HostChecks, evaluateHostDiagFacts(hostFacts, gatewayHost, time.Now())...)
 	if warning := stuckMachineWarning(result.Backend, stuckNames); warning != "" {
 		result.Warnings = append(result.Warnings, warning)
 	}
@@ -362,13 +375,20 @@ func renderMachineDoctor(cmd *cobra.Command, options *globalOptions, result cliV
 	}
 	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "host Somewhere: %s (role: %s, backend: %s%s)\n", result.HostVersion, result.Role, orDash(result.Backend), gatewaySuffix(result.Gateway))
 	okCount := 0
+	infoCount := 0
+	unknownCount := 0
 	var nonOK []cliHostCheck
 	for _, check := range result.HostChecks {
-		if check.Level == "ok" {
+		switch check.Level {
+		case "ok":
 			okCount++
-			continue
+		case "info":
+			infoCount++
+		case "unknown":
+			unknownCount++
+		default:
+			nonOK = append(nonOK, check)
 		}
-		nonOK = append(nonOK, check)
 	}
 	if options.verbose {
 		for _, check := range result.HostChecks {
@@ -376,14 +396,20 @@ func renderMachineDoctor(cmd *cobra.Command, options *globalOptions, result cliV
 			if check.Subject != "" && check.Subject != "daemon" {
 				label = check.Subject + "/" + check.Name
 			}
-			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "  %-4s  %-24s %s\n", check.Level, label, check.Message)
-			if check.Level != "ok" && check.Fix != "" {
-				_, _ = fmt.Fprintf(cmd.OutOrStdout(), "        fix: %s\n", check.Fix)
+			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "  %-7s  %-24s %s\n", check.Level, label, check.Message)
+			if check.Level != "ok" && check.Level != "info" && check.Fix != "" {
+				_, _ = fmt.Fprintf(cmd.OutOrStdout(), "           fix: %s\n", check.Fix)
 			}
 		}
 	} else {
 		if okCount > 0 {
 			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "  ok    %d host check(s) passed (use --verbose to list)\n", okCount)
+		}
+		if infoCount > 0 {
+			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "  info  %d host check(s) informational (use --verbose to list)\n", infoCount)
+		}
+		if unknownCount > 0 {
+			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "  unknown  %d host check(s) unknown (use --verbose to list)\n", unknownCount)
 		}
 		for _, check := range nonOK {
 			label := check.Name

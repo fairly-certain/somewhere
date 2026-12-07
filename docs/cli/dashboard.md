@@ -25,7 +25,9 @@ shared HTTP helpers/styles and a small composition facade rather than a monolith
 
 `sw dashboard` reads no host itself. Its page, `/fragment/fleet` and `/api/fleet` come from `swd`'s
 machines and hosts catalogue Views through the CLI's daemon client, grouped into hosts as `sw fleet` groups
-them, and `--local` keeps this host's record only.
+them, and `--local` keeps this host's record only. Passing `--demo` serves a deterministic fictional fleet
+through the same rendering, issue-derivation, and conditional-GET pipeline without connecting to `swd`, displays
+a `DEMO DATA` banner, and rejects mutating requests with `409 Conflict` (`demo_mode`).
 
 Each daemon reads only its own host, through the machine service: one provider list reused by the version,
 idle, and health checks, one version-drift pass, and one idle dry run (which never stops anything; a busy
@@ -69,6 +71,7 @@ sw fleet sleep demo-api --no-wait -o json
 sw dashboard                      # serve on dashboard.listen (127.0.0.1:7070)
 sw dashboard --listen 127.0.0.1:8080 --refresh 30s
 sw dashboard --check              # bind, print the URL, exit
+sw dashboard --demo --no-open     # read-only fictional fleet preview without swd
 ```
 
 ## Stack health
@@ -112,12 +115,12 @@ action invalidates the snapshot cache so the next poll shows the new state.
 
 | Route | Content |
 |---|---|
-| `/` | Full page; swaps `/fragment/fleet` every `dashboard.refresh` (10s), pauses when the tab is hidden |
-| `/fragment/fleet` | The fleet as an HTML fragment |
-| `/api/fleet` | The snapshot as JSON; `?refresh=1` bypasses the cache |
+| `/` | Full page; polls `/fragment/fleet` every `dashboard.refresh` (10s) with `If-None-Match`, pauses when hidden |
+| `/fragment/fleet` | The fleet as an HTML fragment with weak `ETag` (`304 Not Modified` when unchanged) and `X-Fleet-Revision` |
+| `/api/fleet` | The snapshot as JSON (`source`, `revision`, `hosts`, deduplicated `issues`); supports `If-None-Match` (`304`) and `?refresh=1` |
 | `/static/*` | Embedded CSS and JavaScript; no CDN, no build step |
 | `/healthz` | `ok` |
-| `POST /api/hosts/{host}/machines/{machine}/wake\|sleep` | Perform an action; requires the same-origin action header |
+| `POST /api/hosts/{host}/machines/{machine}/wake\|sleep` | Perform an action; requires `X-Sw-Action: 1`; returns `409 demo_mode` under `--demo` |
 
 The full page returns immediately with the last snapshot, or a loading message on a cold start. Page and
 fragment reads refresh expired snapshots in the background, sharing one collection across viewers.

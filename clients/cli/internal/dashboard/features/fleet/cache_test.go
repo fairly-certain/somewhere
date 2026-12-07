@@ -26,7 +26,7 @@ func TestColdPageDoesNotWaitForFleet(t *testing.T) {
 
 func TestStaleSnapshotRemainsVisibleDuringRefresh(t *testing.T) {
 	source := &fakeFleet{snapshot: sampleSnapshot(), block: make(chan struct{})}
-	cache := newCache(source, time.Minute, nil)
+	cache := newCache(source, time.Minute, nil, false)
 	cache.snapshot = sampleSnapshot()
 	cache.fetched = time.Now().Add(-time.Hour)
 	snapshot, err, updating := cache.peek()
@@ -76,7 +76,7 @@ func TestBackgroundRefreshUsesServerLifetime(t *testing.T) {
 
 func TestInvalidationDiscardsAnOlderInflightSnapshot(t *testing.T) {
 	source := &fakeFleet{snapshot: sampleSnapshot(), block: make(chan struct{})}
-	cache := newCache(source, time.Minute, nil)
+	cache := newCache(source, time.Minute, nil, false)
 	_, _, _ = cache.peek()
 	cache.mu.Lock()
 	done := cache.inflight
@@ -93,7 +93,7 @@ func TestInvalidationDiscardsAnOlderInflightSnapshot(t *testing.T) {
 
 func TestFailedRefreshRetainsLastSnapshot(t *testing.T) {
 	source := &fakeFleet{err: context.DeadlineExceeded}
-	cache := newCache(source, time.Minute, nil)
+	cache := newCache(source, time.Minute, nil, false)
 	cache.snapshot = sampleSnapshot()
 	snapshot, err := cache.get(context.Background(), true)
 	if err == nil || len(snapshot.Hosts) != 2 {

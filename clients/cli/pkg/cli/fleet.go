@@ -38,6 +38,7 @@ type daemonPaths struct {
 	contextName     string
 	explicitContext string
 	options         *globalOptions
+	hostDiagCollect func(context.Context) hostDiagFacts
 }
 
 // open is the daemon as one command reaches it, with every persisted root Intent whose
@@ -50,6 +51,7 @@ func (p daemonPaths) open(cmd *cobra.Command) (daemonAccess, error) {
 // Dependencies.ContextName > --context > SOMEWHERE_CONTEXT > SOMEWHERE_CONTEXT > directory mapping > active/default_context > "default".
 func (p daemonPaths) openAtDir(cmd *cobra.Command, workDir string) (daemonAccess, error) {
 	access := newDaemonAccess(p.socket, p.intents, cmd.ErrOrStderr())
+	access.hostDiagCollect = p.hostDiagCollect
 	ctxName := p.resolveContextAtDir(cmd, workDir)
 	access.contextName = ctxName
 	if ctxName != "" && ctxName != "default" {
@@ -185,7 +187,9 @@ A machine marked unaccounted is live work the daemon never started, such as one 
 					}
 				}
 			}
-			renderFleetAlerts(cmd.OutOrStdout(), access.fleetAlerts(cmd.Context()))
+			alerts := access.fleetAlerts(cmd.Context())
+			renderFleetAlerts(cmd.OutOrStdout(), alerts)
+			snapshot.Issues = dashboard.DeriveFleetIssues(snapshot, toFleetAlertInputs(alerts))
 			return renderFleet(cmd, options, snapshot, owners)
 		},
 	}
@@ -240,6 +244,9 @@ func localFleet(cmd *cobra.Command, options *globalOptions, factory FleetFactory
 	}
 	if structured(options.format) {
 		return encodeOutput(cmd.OutOrStdout(), options.format, snapshot.Hosts[0])
+	}
+	if len(snapshot.Issues) == 0 {
+		snapshot.Issues = dashboard.DeriveFleetIssues(snapshot, nil)
 	}
 	return renderFleet(cmd, options, snapshot, nil)
 }
@@ -477,6 +484,23 @@ func (d daemonAccess) ownerNames(ctx context.Context, rows []viewMachine) ([]hos
 	return out, nil
 }
 
+func toFleetAlertInputs(alerts []fleetAlert) []dashboard.FleetAlertInput {
+	if len(alerts) == 0 {
+		return nil
+	}
+	out := make([]dashboard.FleetAlertInput, 0, len(alerts))
+	for _, a := range alerts {
+		out = append(out, dashboard.FleetAlertInput{
+			Code:     a.Code,
+			Severity: dashboard.SeverityCritical,
+			Subject:  a.Subject,
+			Message:  a.Message,
+			Hint:     a.Hint,
+		})
+	}
+	return out
+}
+
 func renderFleetAlerts(out io.Writer, alerts []fleetAlert) {
 	if len(alerts) == 0 {
 		return
@@ -599,5 +623,48 @@ func renderFleet(cmd *cobra.Command, options *globalOptions, snapshot dashboard.
 		}
 		_, _ = fmt.Fprintf(out, "no hosts (run '%s daemon status' or '%s provider list' to check configured providers)\n", cliName, cliName)
 	}
+	if len(snapshot.Issues) > 0 {
+		var nonAlert []dashboard.FleetIssue
+		for _, issue := range snapshot.Issues {
+			if issue.Category != dashboard.IssueCategoryAlert {
+				nonAlert = append(nonAlert, issue)
+			}
+		}
+		if len(nonAlert) > 0 {
+			if options != nil && options.verbose {
+				_, _ = fmt.Fprintf(out, "\nAttention (%d):\n", len(nonAlert))
+				for _, issue := range nonAlert {
+					_, _ = fmt.Fprintf(out, "  [%s] %s: %s\n", issue.Severity, issue.Title, issue.Detail)
+					if issue.Hint != "" {
+						_, _ = fmt.Fprintf(out, "    hint: %s\n", issue.Hint)
+					}
+				}
+			} else {
+				_, _ = fmt.Fprintf(out, "\nAttention: %d issue(s) (%s; use --verbose for details)\n", len(nonAlert), formatIssueCategoryCounts(nonAlert))
+			}
+		}
+	}
 	return nil
+}
+
+func formatIssueCategoryCounts(issues []dashboard.FleetIssue) string {
+	order := []dashboard.FleetIssueCategory{
+		dashboard.IssueCategoryHost,
+		dashboard.IssueCategoryMachine,
+		dashboard.IssueCategoryDrift,
+		dashboard.IssueCategoryResource,
+		dashboard.IssueCategoryProvider,
+		dashboard.IssueCategoryDiagnostic,
+	}
+	counts := make(map[dashboard.FleetIssueCategory]int, len(order))
+	for _, issue := range issues {
+		counts[issue.Category]++
+	}
+	parts := make([]string, 0, len(counts))
+	for _, cat := range order {
+		if n := counts[cat]; n > 0 {
+			parts = append(parts, fmt.Sprintf("%d %s", n, cat))
+		}
+	}
+	return strings.Join(parts, ", ")
 }
