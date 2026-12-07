@@ -29,9 +29,13 @@ import {
 } from "../../../../sdk/ts/provider-sdk/src/index.ts";
 
 import {
+  DEFAULT_ALERT_BEFORE_DAYS,
   DEFAULT_RENEW_BEFORE_DAYS,
   ensureWildcardCert,
+  evaluateCertHealth,
+  needsRenewal,
   normalizeDomain,
+  type CertHealthReport,
   type Dns01Issuer,
   type TlsMaterial,
 } from "./acme.ts";
@@ -51,6 +55,10 @@ export interface Dns01WildcardOptions {
   keyPath?: string;
   /** Days before certificate expiry to trigger ACME DNS-01 renewal (default 30). */
   renewBeforeDays?: number;
+  /** Days before certificate expiry to raise an expiring_soon alert (default 14). */
+  alertBeforeDays?: number;
+  /** Optional callback invoked on expiring_soon, expired, or renewal_failed cert health states. */
+  onCertAlert?: (report: CertHealthReport) => void;
   /** Optional shell argv invoked to issue/renew the wildcard cert via DNS-01. */
   acmeCommand?: string[];
   /** Injectable ACME DNS-01 issuer for tests or programmatic integration. */
@@ -87,6 +95,12 @@ function splitEnvCommand(raw: string | undefined): string[] | undefined {
   return ["sh", "-c", trimmed];
 }
 
+function parseNonNegativeInt(raw: string | undefined): number | undefined {
+  if (!raw?.trim()) return undefined;
+  const parsed = Number.parseInt(raw.trim(), 10);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : undefined;
+}
+
 function formatHttpsUrl(hostname: string, port: number): string {
   return port === 443 ? `https://${hostname}/` : `https://${hostname}:${port}/`;
 }
@@ -109,6 +123,8 @@ export class Dns01WildcardInstance implements IngressInstance {
   private readonly certPathOverride?: string;
   private readonly keyPathOverride?: string;
   private readonly renewBeforeDays: number;
+  private readonly alertBeforeDays: number;
+  private readonly onCertAlert?: (report: CertHealthReport) => void;
   private readonly acmeCommand?: string[];
   private readonly issuer?: Dns01Issuer;
   private readonly now: () => Date;
@@ -119,28 +135,53 @@ export class Dns01WildcardInstance implements IngressInstance {
   private server: ReturnType<typeof Bun.serve> | null = null;
   private boundPort: number | null = null;
   private loadedCert: TlsMaterial | null = null;
+  private lastCertHealth: CertHealthReport | null = null;
+  private lastAlertKey: string | null = null;
 
   constructor(options: Dns01WildcardOptions = {}) {
     this.domainRaw = options.domain ?? process.env.SOMEWHERE_INGRESS_DOMAIN ?? "";
     this.bindHost = options.bindHost ?? process.env.SOMEWHERE_INGRESS_BIND_HOST ?? "127.0.0.1";
-    const envPort = process.env.SOMEWHERE_INGRESS_HTTPS_PORT
-      ? Number.parseInt(process.env.SOMEWHERE_INGRESS_HTTPS_PORT, 10)
-      : undefined;
+    const envPort = parseNonNegativeInt(process.env.SOMEWHERE_INGRESS_HTTPS_PORT);
     this.configuredPort = options.httpsPort ?? envPort ?? DEFAULT_WILDCARD_HTTPS_PORT;
     this.certPathOverride = options.certPath ?? process.env.SOMEWHERE_INGRESS_CERT_PATH;
     this.keyPathOverride = options.keyPath ?? process.env.SOMEWHERE_INGRESS_KEY_PATH;
-    const envRenew = process.env.SOMEWHERE_INGRESS_RENEW_DAYS
-      ? Number.parseInt(process.env.SOMEWHERE_INGRESS_RENEW_DAYS, 10)
-      : undefined;
-    this.renewBeforeDays = options.renewBeforeDays ?? envRenew ?? DEFAULT_RENEW_BEFORE_DAYS;
+    const envRenew = parseNonNegativeInt(process.env.SOMEWHERE_INGRESS_RENEW_DAYS);
+    this.renewBeforeDays =
+      options.renewBeforeDays !== undefined && Number.isFinite(options.renewBeforeDays) && options.renewBeforeDays >= 0
+        ? options.renewBeforeDays
+        : (envRenew ?? DEFAULT_RENEW_BEFORE_DAYS);
+    const envAlert = parseNonNegativeInt(process.env.SOMEWHERE_INGRESS_ALERT_DAYS);
+    this.alertBeforeDays =
+      options.alertBeforeDays !== undefined && Number.isFinite(options.alertBeforeDays) && options.alertBeforeDays >= 0
+        ? options.alertBeforeDays
+        : (envAlert ?? DEFAULT_ALERT_BEFORE_DAYS);
+    this.onCertAlert = options.onCertAlert;
     this.acmeCommand = options.acmeCommand ?? splitEnvCommand(process.env.SOMEWHERE_INGRESS_ACME_CMD);
     this.issuer = options.issuer;
     this.now = options.now ?? (() => new Date());
   }
 
+  private recordCertAlert(report: CertHealthReport): void {
+    this.lastCertHealth = report;
+    if (report.status === "ok") {
+      this.lastAlertKey = null;
+      return;
+    }
+    const key = `${report.status}|${report.notAfter?.toISOString() ?? "none"}|${report.lastError ?? ""}`;
+    if (key !== this.lastAlertKey) {
+      this.lastAlertKey = key;
+      this.onCertAlert?.(report);
+    }
+  }
+
   /** Actual listening HTTPS port (useful when configured with port 0 in tests). */
   get listeningPort(): number | null {
     return this.boundPort;
+  }
+
+  /** Latest evaluated wildcard certificate health (expiry window & automated renewal state). */
+  get certHealth(): CertHealthReport | null {
+    return this.lastCertHealth;
   }
 
   async inspect(): Promise<IngressExposure[]> {
@@ -171,15 +212,18 @@ export class Dns01WildcardInstance implements IngressInstance {
     const certPath = this.certPathOverride ?? join(stateDir, "fullchain.pem");
     const keyPath = this.keyPathOverride ?? join(stateDir, "privkey.pem");
 
-    const { material, renewed } = await ensureWildcardCert({
+    const { material, renewed, health } = await ensureWildcardCert({
       domain,
       certPath,
       keyPath,
       renewBeforeDays: this.renewBeforeDays,
+      alertBeforeDays: this.alertBeforeDays,
       now: this.now,
       issuer: this.issuer,
       acmeCommand: this.acmeCommand,
+      onAlert: (report) => this.recordCertAlert(report),
     });
+    this.recordCertAlert(health);
 
     const requestedPort = request.https_port ?? this.configuredPort;
     if (this.server && (renewed || !this.loadedCert || this.loadedCert.certPem !== material.certPem)) {
@@ -215,6 +259,59 @@ export class Dns01WildcardInstance implements IngressInstance {
         evidence: "share is not registered in dns01-wildcard routing table",
       };
     }
+    const automatedIssuerConfigured =
+      this.issuer !== undefined || (this.acmeCommand !== undefined && this.acmeCommand.length > 0);
+    let expiryAlert = "";
+    if (this.loadedCert && this.domainRaw.trim()) {
+      const domain = normalizeDomain(this.domainRaw);
+      const now = this.now();
+      if (automatedIssuerConfigured && needsRenewal(this.loadedCert, now, this.renewBeforeDays)) {
+        const stateDir = defaultStateDir(domain);
+        const certPath = this.certPathOverride ?? join(stateDir, "fullchain.pem");
+        const keyPath = this.keyPathOverride ?? join(stateDir, "privkey.pem");
+        try {
+          const { material, renewed, health } = await ensureWildcardCert({
+            domain,
+            certPath,
+            keyPath,
+            renewBeforeDays: this.renewBeforeDays,
+            alertBeforeDays: this.alertBeforeDays,
+            now: this.now,
+            issuer: this.issuer,
+            acmeCommand: this.acmeCommand,
+            onAlert: (report) => this.recordCertAlert(report),
+          });
+          this.recordCertAlert(health);
+          if (renewed || material.certPem !== this.loadedCert.certPem) {
+            const activePort = this.boundPort ?? this.configuredPort;
+            this.stopServer();
+            this.ensureServer(material, activePort);
+          }
+        } catch (err) {
+          const detail = err instanceof Error ? err.message : String(err);
+          const failedHealth = evaluateCertHealth(this.loadedCert, now, {
+            domain,
+            renewBeforeDays: this.renewBeforeDays,
+            alertBeforeDays: this.alertBeforeDays,
+            automatedIssuerConfigured: true,
+            lastError: detail,
+          });
+          this.recordCertAlert(failedHealth);
+          expiryAlert = `; ALERT: ${failedHealth.message}`;
+        }
+      } else {
+        const currentHealth = evaluateCertHealth(this.loadedCert, now, {
+          domain,
+          renewBeforeDays: this.renewBeforeDays,
+          alertBeforeDays: this.alertBeforeDays,
+          automatedIssuerConfigured,
+        });
+        this.recordCertAlert(currentHealth);
+        if (currentHealth.status !== "ok") {
+          expiryAlert = `; ALERT: ${currentHealth.message}`;
+        }
+      }
+    }
     const certValid = this.loadedCert !== null && this.loadedCert.notAfter.getTime() > this.now().getTime();
     const serverAlive = this.server !== null && this.boundPort !== null;
     const holds = serverAlive && certValid && this.hostIndex.get(entry.hostname) === request.share_id;
@@ -223,7 +320,7 @@ export class Dns01WildcardInstance implements IngressInstance {
       url: request.url,
       holds,
       evidence: holds
-        ? `TLS reverse proxy serving ${entry.hostname} on ${this.bindHost}:${this.boundPort} (cert expires ${this.loadedCert!.notAfter.toISOString()})`
+        ? `TLS reverse proxy serving ${entry.hostname} on ${this.bindHost}:${this.boundPort} (cert expires ${this.loadedCert!.notAfter.toISOString()}${expiryAlert})`
         : "TLS reverse proxy is not serving or wildcard certificate has expired",
     };
   }

@@ -163,7 +163,11 @@ pub(crate) struct ComponentRelease {
 #[derive(Debug, Clone, Deserialize)]
 struct TrustRootsConfig {
     #[serde(default)]
+    schema_version: u32,
+    #[serde(default)]
     namespace: String,
+    #[serde(default)]
+    supported_algorithms: Vec<String>,
     #[serde(default)]
     rotation_policy: RotationPolicy,
     #[serde(default)]
@@ -182,6 +186,8 @@ struct TrustRootSigner {
     key_id: String,
     #[serde(default)]
     principal: String,
+    #[serde(default)]
+    algorithm: Option<String>,
     #[serde(default)]
     status: String,
     #[serde(default)]
@@ -298,16 +304,24 @@ pub(crate) fn verify_signed_manifest(
     if signers.is_empty() {
         return Err("no release signing trust roots are configured".into());
     }
-    let matched = signers
+    let mut matched: Option<&EvaluatedSigner> = None;
+    for candidate in signers
         .iter()
-        .find(|s| s.key.key_data() == sig.public_key())
-        .ok_or_else(|| "release manifest was signed by an untrusted key".to_owned())?;
-    if matched.revoked {
-        return Err(format!(
-            "release signing key for {} has been revoked: {}",
-            matched.principal, matched.reason
-        ));
+        .filter(|s| s.key.key_data() == sig.public_key())
+    {
+        // Revocation always dominates: never let an active entry shadow a later revocation.
+        if candidate.revoked {
+            return Err(format!(
+                "release signing key for {} has been revoked: {}",
+                candidate.principal, candidate.reason
+            ));
+        }
+        if matched.is_none() || (matched.is_some_and(|m| m.expired) && !candidate.expired) {
+            matched = Some(candidate);
+        }
     }
+    let matched =
+        matched.ok_or_else(|| "release manifest was signed by an untrusted key".to_owned())?;
     if matched.expired {
         return Err(format!(
             "release signing key for {} is outside its validity window: {}",
@@ -491,7 +505,13 @@ fn load_signers(
 fn parse_trust_roots_json(text: &str, now: Timestamp) -> Result<Vec<EvaluatedSigner>, String> {
     let cfg: TrustRootsConfig =
         serde_json::from_str(text).map_err(|e| format!("cannot parse trust_roots config: {e}"))?;
-    if !cfg.namespace.is_empty() && cfg.namespace != RELEASE_NAMESPACE {
+    if cfg.schema_version != 1 {
+        return Err(format!(
+            "unsupported trust_roots schema_version {} (expected 1)",
+            cfg.schema_version
+        ));
+    }
+    if cfg.namespace != RELEASE_NAMESPACE {
         return Err(format!(
             "trust_roots namespace {:?} does not match {:?}",
             cfg.namespace, RELEASE_NAMESPACE
@@ -499,7 +519,53 @@ fn parse_trust_roots_json(text: &str, now: Timestamp) -> Result<Vec<EvaluatedSig
     }
     let mut out = Vec::new();
     for entry in cfg.signers {
-        for parsed in parse_allowed_signers(&entry.allowed_signer) {
+        if let Some(ref declared) = entry.algorithm
+            && !declared.is_empty()
+            && !cfg.supported_algorithms.is_empty()
+            && !cfg.supported_algorithms.iter().any(|a| a == declared)
+        {
+            return Err(format!(
+                "trust root {:?} declares unsupported algorithm {:?}",
+                entry.key_id, declared
+            ));
+        }
+        let parsed_entries = parse_allowed_signers(&entry.allowed_signer);
+        if parsed_entries.is_empty() {
+            if !entry.allowed_signer.trim().is_empty() {
+                return Err(format!(
+                    "trust root {:?} has unparseable or out-of-namespace allowed_signer",
+                    entry.key_id
+                ));
+            }
+            continue;
+        }
+        if parsed_entries.len() != 1 {
+            return Err(format!(
+                "trust root {:?} must declare exactly one allowed_signer entry (got {})",
+                entry.key_id,
+                parsed_entries.len()
+            ));
+        }
+        for parsed in parsed_entries {
+            let parsed_alg = parsed.key.algorithm();
+            let key_alg = parsed_alg.as_str();
+            if let Some(ref declared) = entry.algorithm
+                && !declared.is_empty()
+                && declared != key_alg
+            {
+                return Err(format!(
+                    "trust root {:?} declares algorithm {:?} but key type is {:?}",
+                    entry.key_id, declared, key_alg
+                ));
+            }
+            if !cfg.supported_algorithms.is_empty()
+                && !cfg.supported_algorithms.iter().any(|a| a == key_alg)
+            {
+                return Err(format!(
+                    "trust root {:?} key algorithm {:?} is not in supported_algorithms",
+                    entry.key_id, key_alg
+                ));
+            }
             let revoked = entry.status == "revoked"
                 || cfg.rotation_policy.revoked_key_ids.contains(&entry.key_id);
             let mut expired = false;
@@ -564,7 +630,11 @@ fn parse_allowed_signer_line(line: &str) -> Option<EvaluatedSigner> {
     }
     let (principals, rest) = line.split_once(char::is_whitespace)?;
     let mut rest = rest.trim_start();
-    if !rest.starts_with("ssh-") && !rest.starts_with("ecdsa-") && !rest.starts_with("sk-") {
+    if !rest.starts_with("ssh-")
+        && !rest.starts_with("ecdsa-")
+        && !rest.starts_with("sk-")
+        && !rest.starts_with("ml-dsa-")
+    {
         let (options, after) = split_options(rest)?;
         for option in options {
             let (name, value) = option.split_once('=').unwrap_or((option.as_str(), ""));

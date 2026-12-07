@@ -110,7 +110,9 @@ mod tests {
         let mut server = rustls::ServerConnection::new(server_cfg).expect("server conn");
 
         let mut client_hello = Vec::new();
-        client.write_tls(&mut client_hello).expect("write client hello");
+        client
+            .write_tls(&mut client_hello)
+            .expect("write client hello");
         server
             .read_tls(&mut client_hello.as_slice())
             .expect("read client hello");

@@ -4,7 +4,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { Dns01WildcardInstance, createDns01WildcardProvider } from "../src/provider.ts";
-import { type Dns01IssueRequest } from "../src/acme.ts";
+import {
+  effectiveCertThresholds,
+  evaluateCertHealth,
+  type CertHealthReport,
+  type Dns01IssueRequest,
+  type TlsMaterial,
+} from "../src/acme.ts";
 
 const tempDirs: string[] = [];
 const instances: Dns01WildcardInstance[] = [];
@@ -173,7 +179,9 @@ describe("providers/ingress/dns01-wildcard", () => {
   test("triggers automatic ACME DNS-01 renewal when cert is within renewal window and rejects non-loopback targets", async () => {
     const dir = mkdtempSync(join(tmpdir(), "sw-dns01-renew-"));
     tempDirs.push(dir);
-    const { certPath, keyPath } = await generateWildcardTestCert(dir, "dev.example.test", 10);
+    // 90-day cert evaluated at day 80 (10 days left, inside 30-day renewal window).
+    const { certPath, keyPath } = await generateWildcardTestCert(dir, "dev.example.test", 90);
+    const day80 = () => new Date(Date.now() + 80 * 24 * 60 * 60 * 1000);
 
     let renewals = 0;
     const inst = new Dns01WildcardInstance({
@@ -183,9 +191,10 @@ describe("providers/ingress/dns01-wildcard", () => {
       certPath,
       keyPath,
       renewBeforeDays: 30,
+      now: day80,
       issuer: async (req) => {
         renewals += 1;
-        await generateWildcardTestCert(dir, req.domain, 90);
+        await generateWildcardTestCert(dir, req.domain, 180);
       },
     });
     instances.push(inst);
@@ -217,5 +226,172 @@ describe("providers/ingress/dns01-wildcard", () => {
     const app = createDns01WildcardProvider();
     expect(app.describe().kind).toBe("dns01-wildcard");
     expect(app.buildManifest().bundle).toBe("sw-ingress-dns01-wildcard");
+  });
+
+  test("emits expiring_soon alert (deduplicated across verify calls) and renewal_failed alert on ACME error", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "sw-dns01-alert-"));
+    tempDirs.push(dir);
+    // 90-day cert evaluated at day 80 (10 days remaining <= 14d alert window).
+    const { certPath, keyPath } = await generateWildcardTestCert(dir, "dev.example.test", 90);
+    const day80 = () => new Date(Date.now() + 80 * 24 * 60 * 60 * 1000);
+
+    // 1. Manual cert within renewal window triggers expiring_soon alert once (even across repeated verify calls).
+    const manualAlerts: CertHealthReport[] = [];
+    const manualInst = new Dns01WildcardInstance({
+      domain: "dev.example.test",
+      bindHost: "127.0.0.1",
+      httpsPort: 0,
+      certPath,
+      keyPath,
+      renewBeforeDays: 30,
+      alertBeforeDays: 14,
+      now: day80,
+      onCertAlert: (report) => manualAlerts.push(report),
+    });
+    instances.push(manualInst);
+
+    const exp = await manualInst.expose("attempt-manual", {
+      share_id: "shr_manual",
+      machine: "int-2",
+      service: "web",
+      local_target_host: "127.0.0.1",
+      local_target_port: 3000,
+      scope: "tailnet",
+      ttl_seconds: 600,
+    });
+    expect(manualAlerts).toHaveLength(1);
+    expect(manualAlerts[0]!.status).toBe("expiring_soon");
+    expect(manualAlerts[0]!.automatedIssuerConfigured).toBe(false);
+    expect(manualInst.certHealth?.status).toBe("expiring_soon");
+
+    const ver1 = await manualInst.verify({ share_id: "shr_manual", url: exp.url });
+    expect(ver1.holds).toBe(true);
+    expect(ver1.evidence).toContain("ALERT:");
+    const ver2 = await manualInst.verify({ share_id: "shr_manual", url: exp.url });
+    expect(ver2.holds).toBe(true);
+    // Alert deduplication prevents spam across repeated verify() polls for the same cert/state.
+    expect(manualAlerts).toHaveLength(1);
+
+    // 2. Failing ACME renewal emits renewal_failed alert before rejecting.
+    const failAlerts: CertHealthReport[] = [];
+    const failInst = new Dns01WildcardInstance({
+      domain: "dev.example.test",
+      bindHost: "127.0.0.1",
+      httpsPort: 0,
+      certPath,
+      keyPath,
+      renewBeforeDays: 30,
+      now: day80,
+      issuer: async () => {
+        throw new Error("DNS-01 TXT propagation timeout");
+      },
+      onCertAlert: (report) => failAlerts.push(report),
+    });
+    instances.push(failInst);
+
+    await expect(
+      failInst.expose("attempt-fail", {
+        share_id: "shr_fail",
+        machine: "int-3",
+        service: "web",
+        local_target_host: "127.0.0.1",
+        local_target_port: 3000,
+        scope: "tailnet",
+        ttl_seconds: 600,
+      }),
+    ).rejects.toThrow("DNS-01 TXT propagation timeout");
+    expect(failAlerts).toHaveLength(1);
+    expect(failAlerts[0]!.status).toBe("renewal_failed");
+    expect(failAlerts[0]!.lastError).toContain("DNS-01 TXT propagation timeout");
+  });
+
+  test("caps short-lived cert thresholds, handles sub-2.4h expiry, sanitizes NaN env vars, and auto-renews during verify()", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "sw-dns01-short-"));
+    tempDirs.push(dir);
+
+    // 1. Fresh 6-day short-lived cert does not thrash renewal at day 0 (thresholds capped at 1/3 and 1/4 lifetime).
+    const now0 = new Date("2026-12-07T00:00:00Z");
+    const shortMat: TlsMaterial = {
+      certPem: "",
+      keyPem: "",
+      notBefore: now0,
+      notAfter: new Date(now0.getTime() + 6 * 24 * 60 * 60 * 1000),
+      subjectAltName: "DNS:*.dev.example.test",
+    };
+    const thresholds = effectiveCertThresholds(shortMat, 30, 14);
+    expect(thresholds.renewDays).toBeCloseTo(2, 5);
+    expect(thresholds.alertDays).toBeCloseTo(1.5, 5);
+    expect(
+      evaluateCertHealth(shortMat, now0, {
+        domain: "dev.example.test",
+        renewBeforeDays: 30,
+        alertBeforeDays: 14,
+        automatedIssuerConfigured: true,
+      }).status,
+    ).toBe("ok");
+
+    // 2. Cert with 1 hour left (< 2.4h) is expiring_soon, not expired.
+    const oneHourLeft = evaluateCertHealth(
+      shortMat,
+      new Date(shortMat.notAfter.getTime() - 60 * 60 * 1000),
+      {
+        domain: "dev.example.test",
+        renewBeforeDays: 30,
+        alertBeforeDays: 14,
+        automatedIssuerConfigured: true,
+      },
+    );
+    expect(oneHourLeft.status).toBe("expiring_soon");
+    expect(oneHourLeft.message).toContain("renewal overdue");
+
+    // 3. Invalid NaN / negative env vars fall back cleanly instead of disabling renewal.
+    const prevRenew = process.env.SOMEWHERE_INGRESS_RENEW_DAYS;
+    const prevAlert = process.env.SOMEWHERE_INGRESS_ALERT_DAYS;
+    process.env.SOMEWHERE_INGRESS_RENEW_DAYS = "not-a-number";
+    process.env.SOMEWHERE_INGRESS_ALERT_DAYS = "-5";
+    try {
+      const { certPath, keyPath } = await generateWildcardTestCert(dir, "dev.example.test", 90);
+      let clockOffsetDays = 0;
+      let renewals = 0;
+      const inst = new Dns01WildcardInstance({
+        domain: "dev.example.test",
+        bindHost: "127.0.0.1",
+        httpsPort: 0,
+        certPath,
+        keyPath,
+        now: () => new Date(Date.now() + clockOffsetDays * 24 * 60 * 60 * 1000),
+        issuer: async (req) => {
+          renewals += 1;
+          await generateWildcardTestCert(dir, req.domain, 180);
+        },
+      });
+      instances.push(inst);
+
+      const exp = await inst.expose("attempt-live", {
+        share_id: "shr_live",
+        machine: "int-4",
+        service: "web",
+        local_target_host: "127.0.0.1",
+        local_target_port: 3000,
+        scope: "tailnet",
+        ttl_seconds: 3600,
+      });
+      expect(renewals).toBe(0);
+      const initialPort = inst.listeningPort;
+      expect(initialPort).not.toBeNull();
+
+      // Advance clock to day 75 (15d left on 90d cert <= default 30d) and verify() triggers live renewal on same port.
+      clockOffsetDays = 75;
+      const ver = await inst.verify({ share_id: "shr_live", url: exp.url });
+      expect(renewals).toBe(1);
+      expect(ver.holds).toBe(true);
+      expect(inst.listeningPort).toBe(initialPort);
+      expect(inst.certHealth?.status).toBe("ok");
+    } finally {
+      if (prevRenew === undefined) delete process.env.SOMEWHERE_INGRESS_RENEW_DAYS;
+      else process.env.SOMEWHERE_INGRESS_RENEW_DAYS = prevRenew;
+      if (prevAlert === undefined) delete process.env.SOMEWHERE_INGRESS_ALERT_DAYS;
+      else process.env.SOMEWHERE_INGRESS_ALERT_DAYS = prevAlert;
+    }
   });
 });

@@ -56,21 +56,38 @@ ARCHIVED = re.compile(
 )
 
 
-def check_release_key(signer):
+ALLOWED_RELEASE_KEY_ALGORITHMS = (
+    "ssh-ed25519",
+    "ml-dsa-65",
+    "ml-dsa-87",
+    "ssh-ed25519+ml-dsa-65",
+)
+
+
+def check_release_key(signer, expected_algorithm=None, key_id=None):
     fields = signer.split()
     if not fields or fields[0] != "release@fairlycertain.dev":
         return "expected the public release signer"
+    if len(fields) != 4 or fields[1] != 'namespaces="sw-release"':
+        return "expected a release signer restricted to the sw-release namespace"
+    alg = fields[2]
+    if alg not in ALLOWED_RELEASE_KEY_ALGORITHMS:
+        return f"unsupported release signing key algorithm {alg!r}"
+    if expected_algorithm and expected_algorithm != alg:
+        return f"declared algorithm {expected_algorithm!r} does not match key type {alg!r}"
     try:
-        if len(fields) != 4 or fields[1:3] != ['namespaces="sw-release"', "ssh-ed25519"]:
-            return "expected an Ed25519 signer restricted to the sw-release namespace"
         key = base64.b64decode(fields[3], validate=True)
     except (ValueError, binascii.Error):
-        return "expected an Ed25519 public key"
-    if len(key) != 51 or not key.startswith(b"\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x20"):
-        return "invalid Ed25519 public key"
-    fingerprint = base64.b64encode(hashlib.sha256(key).digest()).decode().rstrip("=")
-    if f"SHA256:{fingerprint}" != EPOCH_0_FINGERPRINT:
-        return "unexpected Epoch-0 release signing key"
+        return f"invalid base64 public key for {alg}"
+    if alg == "ssh-ed25519":
+        if len(key) != 51 or not key.startswith(b"\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x20"):
+            return "invalid Ed25519 public key"
+        if key_id in (None, "somewhere-epoch-0-2026"):
+            fingerprint = base64.b64encode(hashlib.sha256(key).digest()).decode().rstrip("=")
+            if f"SHA256:{fingerprint}" != EPOCH_0_FINGERPRINT:
+                return "unexpected Epoch-0 release signing key"
+    elif len(key) < 32:
+        return f"truncated public key material for {alg}"
     return None
 
 
@@ -120,11 +137,32 @@ def main():
                     errors.append(f"{name}:{line}: non-example {label}")
                     break
 
-    signers = json.loads(Path(TRUST_ROOTS).read_bytes())["signers"]
+    trust_doc = json.loads(Path(TRUST_ROOTS).read_bytes())
+    if trust_doc.get("schema_version") != 1:
+        errors.append(f"{TRUST_ROOTS}: unsupported schema_version {trust_doc.get('schema_version')!r} (expected 1)")
+    if trust_doc.get("namespace") != "sw-release":
+        errors.append(f"{TRUST_ROOTS}: expected namespace 'sw-release', got {trust_doc.get('namespace')!r}")
+    signers = trust_doc["signers"]
+    supported_algs = trust_doc.get("supported_algorithms") or []
+    for sa in supported_algs:
+        if sa not in ALLOWED_RELEASE_KEY_ALGORITHMS:
+            errors.append(f"{TRUST_ROOTS}: unsupported entry {sa!r} in supported_algorithms")
     if not signers or any(s["principal"] != "release@fairlycertain.dev" for s in signers):
         errors.append(f"{TRUST_ROOTS}: expected the public release signer")
     for signer in signers:
-        if problem := check_release_key(signer["allowed_signer"]):
+        alg = signer.get("algorithm")
+        fields = signer["allowed_signer"].split()
+        actual_alg = fields[2] if len(fields) == 4 else None
+        if supported_algs:
+            if alg and alg not in supported_algs:
+                errors.append(f"{TRUST_ROOTS}: signer algorithm {alg!r} not in supported_algorithms")
+            if actual_alg and actual_alg not in supported_algs:
+                errors.append(f"{TRUST_ROOTS}: signer key type {actual_alg!r} not in supported_algorithms")
+        if problem := check_release_key(
+            signer["allowed_signer"],
+            expected_algorithm=alg,
+            key_id=signer.get("key_id"),
+        ):
             errors.append(f"{TRUST_ROOTS}: {problem}")
     installer = Path(INSTALLER).read_text()
     default = re.search(r"^DEFAULT_ALLOWED_SIGNER=(.+)$", installer, re.MULTILINE)

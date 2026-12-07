@@ -537,3 +537,130 @@ proptest! {
         );
     }
 }
+
+#[test]
+fn trust_roots_enforce_algorithm_consistency_and_allowlist() {
+    let now: Timestamp = "2026-12-07T00:00:00Z".parse().expect("ts");
+    let embedded = load_signers(None, now).expect("embedded official_trust_roots.json parses");
+    assert_eq!(embedded.len(), 1);
+
+    let unsupported_declared = serde_json::json!({
+        "schema_version": 1,
+        "namespace": RELEASE_NAMESPACE,
+        "supported_algorithms": ["ssh-ed25519"],
+        "signers": [{
+            "key_id": "k-unsupported-declared",
+            "principal": "release@fairlycertain.dev",
+            "algorithm": "ml-dsa-65",
+            "status": "active",
+            "allowed_signer": "release@fairlycertain.dev namespaces=\"sw-release\" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINTDlkWlCOLEXlgd8ROugRUjH5RNnBYxRX39Wf6lR5GJ"
+        }]
+    });
+    let err = load_signers(Some(&unsupported_declared), now)
+        .err()
+        .expect("declared algorithm outside supported_algorithms must fail closed");
+    assert!(
+        err.contains("declares unsupported algorithm"),
+        "unexpected err: {err}"
+    );
+
+    let bad_alg = serde_json::json!({
+        "schema_version": 1,
+        "namespace": RELEASE_NAMESPACE,
+        "supported_algorithms": ["ssh-ed25519", "ml-dsa-65"],
+        "signers": [{
+            "key_id": "k-mismatch",
+            "principal": "release@fairlycertain.dev",
+            "algorithm": "ml-dsa-65",
+            "status": "active",
+            "allowed_signer": "release@fairlycertain.dev namespaces=\"sw-release\" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINTDlkWlCOLEXlgd8ROugRUjH5RNnBYxRX39Wf6lR5GJ"
+        }]
+    });
+    let err = load_signers(Some(&bad_alg), now)
+        .err()
+        .expect("mismatched declared algorithm must fail closed");
+    assert!(err.contains("declares algorithm"), "unexpected err: {err}");
+
+    let disallowed = serde_json::json!({
+        "schema_version": 1,
+        "namespace": RELEASE_NAMESPACE,
+        "supported_algorithms": ["ml-dsa-65"],
+        "signers": [{
+            "key_id": "k-disallowed",
+            "principal": "release@fairlycertain.dev",
+            "status": "active",
+            "allowed_signer": "release@fairlycertain.dev namespaces=\"sw-release\" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINTDlkWlCOLEXlgd8ROugRUjH5RNnBYxRX39Wf6lR5GJ"
+        }]
+    });
+    let err = load_signers(Some(&disallowed), now)
+        .err()
+        .expect("key outside supported_algorithms must fail closed");
+    assert!(
+        err.contains("supported_algorithms"),
+        "unexpected err: {err}"
+    );
+
+    let bad_schema = serde_json::json!({
+        "schema_version": 2,
+        "namespace": RELEASE_NAMESPACE,
+        "supported_algorithms": ["ssh-ed25519"],
+        "signers": []
+    });
+    let err = load_signers(Some(&bad_schema), now)
+        .err()
+        .expect("unsupported schema_version must fail closed");
+    assert!(err.contains("schema_version"), "unexpected err: {err}");
+
+    let bad_signer = serde_json::json!({
+        "schema_version": 1,
+        "namespace": RELEASE_NAMESPACE,
+        "supported_algorithms": ["ssh-ed25519"],
+        "signers": [{
+            "key_id": "k-bad-line",
+            "principal": "release@fairlycertain.dev",
+            "algorithm": "ssh-ed25519",
+            "status": "active",
+            "allowed_signer": "release@fairlycertain.dev not-a-valid-key"
+        }]
+    });
+    let err = load_signers(Some(&bad_signer), now)
+        .err()
+        .expect("unparseable allowed_signer must fail closed");
+    assert!(err.contains("unparseable"), "unexpected err: {err}");
+
+    // Revocation always dominates even if an earlier active entry holds the same public key.
+    let (priv_key, pub_openssh) = signing_key_from_seed([7u8; 32]);
+    let manifest = build_manifest_json(
+        "0.1.0",
+        "stable",
+        &"a".repeat(64),
+        100,
+        &"b".repeat(64),
+        100,
+    );
+    let sig = sign_canonical(&priv_key, &manifest, RELEASE_NAMESPACE);
+    let duplicate_revoked = serde_json::json!({
+        "schema_version": 1,
+        "namespace": RELEASE_NAMESPACE,
+        "supported_algorithms": ["ssh-ed25519"],
+        "signers": [
+            {
+                "key_id": "k-active-dup",
+                "principal": "release@fairlycertain.dev",
+                "algorithm": "ssh-ed25519",
+                "status": "active",
+                "allowed_signer": format!("release@fairlycertain.dev namespaces=\"{RELEASE_NAMESPACE}\" {pub_openssh}")
+            },
+            {
+                "key_id": "k-revoked-dup",
+                "principal": "release@fairlycertain.dev",
+                "algorithm": "ssh-ed25519",
+                "status": "revoked",
+                "allowed_signer": format!("release@fairlycertain.dev namespaces=\"{RELEASE_NAMESPACE}\" {pub_openssh}")
+            }
+        ]
+    });
+    let err = verify_signed_manifest(&manifest, &sig, Some(&duplicate_revoked), now)
+        .expect_err("revoked duplicate key must reject manifest");
+    assert!(err.contains("revoked"), "unexpected err: {err}");
+}

@@ -28,10 +28,11 @@ var officialTrustRootsJSON []byte
 
 // TrustRootsConfig defines the embedded or test-injected release trust roots and rotation policy.
 type TrustRootsConfig struct {
-	SchemaVersion  int               `json:"schema_version" yaml:"schema_version"`
-	Namespace      string            `json:"namespace" yaml:"namespace"`
-	RotationPolicy RotationPolicy    `json:"rotation_policy" yaml:"rotation_policy"`
-	Signers        []TrustRootSigner `json:"signers" yaml:"signers"`
+	SchemaVersion       int               `json:"schema_version" yaml:"schema_version"`
+	Namespace           string            `json:"namespace" yaml:"namespace"`
+	SupportedAlgorithms []string          `json:"supported_algorithms,omitempty" yaml:"supported_algorithms,omitempty"`
+	RotationPolicy      RotationPolicy    `json:"rotation_policy" yaml:"rotation_policy"`
+	Signers             []TrustRootSigner `json:"signers" yaml:"signers"`
 }
 
 // RotationPolicy defines overlap and revocation rules for release signing keys.
@@ -44,6 +45,7 @@ type RotationPolicy struct {
 type TrustRootSigner struct {
 	KeyID         string `json:"key_id" yaml:"key_id"`
 	Principal     string `json:"principal" yaml:"principal"`
+	Algorithm     string `json:"algorithm,omitempty" yaml:"algorithm,omitempty"`
 	Status        string `json:"status" yaml:"status"` // "active" | "rotating" | "revoked"
 	ValidFrom     string `json:"valid_from" yaml:"valid_from"`
 	ValidUntil    string `json:"valid_until" yaml:"valid_until"`
@@ -102,7 +104,7 @@ func parseAllowedSignerLine(rawLine, namespace string) (AllowedSigner, bool) {
 		return AllowedSigner{}, false
 	}
 	rest = strings.TrimLeftFunc(rest, unicode.IsSpace)
-	if !strings.HasPrefix(rest, "ssh-") && !strings.HasPrefix(rest, "ecdsa-") && !strings.HasPrefix(rest, "sk-") {
+	if !strings.HasPrefix(rest, "ssh-") && !strings.HasPrefix(rest, "ecdsa-") && !strings.HasPrefix(rest, "sk-") && !strings.HasPrefix(rest, "ml-dsa-") {
 		options, after, ok := splitAllowedSignerOptions(rest)
 		if !ok {
 			return AllowedSigner{}, false
@@ -229,9 +231,15 @@ func verifySignerAndKey(canonical []byte, parsedSig *ParsedSSHSig, opts VerifyMa
 	sigKeyBytes := parsedSig.PublicKey.Marshal()
 	var matched *evaluatedSigner
 	for i := range candidates {
-		if bytes.Equal(candidates[i].key.Marshal(), sigKeyBytes) {
+		if !bytes.Equal(candidates[i].key.Marshal(), sigKeyBytes) {
+			continue
+		}
+		// Revocation always dominates: never allow an earlier active entry to shadow a later revocation.
+		if candidates[i].revoked {
+			return "", clierror.New("SW_UPDATE_SIGNER_REVOKED", fmt.Sprintf("release signing key for %s has been revoked: %s", candidates[i].principal, candidates[i].reason))
+		}
+		if matched == nil || (matched.expired && !candidates[i].expired) {
 			matched = &candidates[i]
-			break
 		}
 	}
 	if matched == nil {
@@ -240,9 +248,6 @@ func verifySignerAndKey(canonical []byte, parsedSig *ParsedSSHSig, opts VerifyMa
 				WithHint("Configure release signers in ~/.config/somewhere/release-signers or pass --signers")
 		}
 		return "", clierror.New("SW_UPDATE_SIGNER_UNKNOWN", "release manifest was signed by an untrusted key")
-	}
-	if matched.revoked {
-		return "", clierror.New("SW_UPDATE_SIGNER_REVOKED", fmt.Sprintf("release signing key for %s has been revoked: %s", matched.principal, matched.reason))
 	}
 	if matched.expired {
 		return "", clierror.New("SW_UPDATE_SIGNER_EXPIRED", fmt.Sprintf("release signing key for %s is outside its validity window: %s", matched.principal, matched.reason))
@@ -265,13 +270,57 @@ func loadEvaluatedSigners(opts VerifyManifestOptions, now time.Time) ([]evaluate
 		roots = embedded
 	}
 
+	if roots.SchemaVersion != 1 {
+		return nil, 0, clierror.New(
+			"SW_UPDATE_TRUST_ROOTS_INVALID",
+			fmt.Sprintf("unsupported trust_roots schema_version %d (expected 1)", roots.SchemaVersion),
+		)
+	}
+	if roots.Namespace != ReleaseNamespace {
+		return nil, 0, clierror.New(
+			"SW_UPDATE_TRUST_ROOTS_INVALID",
+			fmt.Sprintf("trust_roots namespace %q does not match %q", roots.Namespace, ReleaseNamespace),
+		)
+	}
+
 	var candidates []evaluatedSigner
 	configuredCount := 0
 
 	for _, entry := range roots.Signers {
+		if entry.Algorithm != "" && len(roots.SupportedAlgorithms) > 0 && !slices.Contains(roots.SupportedAlgorithms, entry.Algorithm) {
+			return nil, 0, clierror.New(
+				"SW_UPDATE_TRUST_ROOTS_INVALID",
+				fmt.Sprintf("trust root %q declares unsupported algorithm %q", entry.KeyID, entry.Algorithm),
+			)
+		}
 		parsed := ParseAllowedSigners(entry.AllowedSigner, ReleaseNamespace)
 		if len(parsed) == 0 {
+			if strings.TrimSpace(entry.AllowedSigner) != "" {
+				return nil, 0, clierror.New(
+					"SW_UPDATE_TRUST_ROOTS_INVALID",
+					fmt.Sprintf("trust root %q has unparseable or out-of-namespace allowed_signer", entry.KeyID),
+				)
+			}
 			continue
+		}
+		if len(parsed) != 1 {
+			return nil, 0, clierror.New(
+				"SW_UPDATE_TRUST_ROOTS_INVALID",
+				fmt.Sprintf("trust root %q must declare exactly one allowed_signer entry (got %d)", entry.KeyID, len(parsed)),
+			)
+		}
+		keyAlg := parsed[0].Key.Type()
+		if entry.Algorithm != "" && entry.Algorithm != keyAlg {
+			return nil, 0, clierror.New(
+				"SW_UPDATE_TRUST_ROOTS_INVALID",
+				fmt.Sprintf("trust root %q declares algorithm %q but key type is %q", entry.KeyID, entry.Algorithm, keyAlg),
+			)
+		}
+		if len(roots.SupportedAlgorithms) > 0 && !slices.Contains(roots.SupportedAlgorithms, keyAlg) {
+			return nil, 0, clierror.New(
+				"SW_UPDATE_TRUST_ROOTS_INVALID",
+				fmt.Sprintf("trust root %q key algorithm %q is not in supported_algorithms", entry.KeyID, keyAlg),
+			)
 		}
 		configuredCount++
 		principal := entry.Principal
@@ -311,6 +360,12 @@ func loadEvaluatedSigners(opts VerifyManifestOptions, now time.Time) ([]evaluate
 			}
 		} else {
 			for _, parsed := range ParseAllowedSigners(string(data), ReleaseNamespace) {
+				if len(roots.SupportedAlgorithms) > 0 && !slices.Contains(roots.SupportedAlgorithms, parsed.Key.Type()) {
+					return nil, 0, clierror.New(
+						"SW_UPDATE_TRUST_ROOTS_INVALID",
+						fmt.Sprintf("operator signer key algorithm %q in %s is not in supported_algorithms", parsed.Key.Type(), signersPath),
+					)
+				}
 				configuredCount++
 				candidates = append(candidates, evaluatedSigner{
 					principal: parsed.Principals[0],

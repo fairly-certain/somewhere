@@ -212,12 +212,23 @@ pub struct Node {
     pub tailscale_ips: Option<Vec<IpAddr>>,
     #[serde(default)]
     pub online: bool,
+    /// WireGuard session protocol reported by Tailscale v1.106+ (e.g. `"wg-v1-ts-pqh-v1"`).
+    #[serde(default)]
+    pub protocol: Option<String>,
 }
 
 impl Node {
     /// The MagicDNS name without its trailing dot.
     pub fn name(&self) -> &str {
         self.dns_name.trim_end_matches('.')
+    }
+
+    /// True when Tailscale reports a hybrid post-quantum WireGuard handshake (`wg-v1-ts-pqh-v1`).
+    pub fn is_hybrid_pq(&self) -> bool {
+        self.protocol.as_deref().is_some_and(|p| {
+            let lower = p.trim().to_ascii_lowercase();
+            lower == "wg-v1-ts-pqh-v1" || lower.contains("-pqh-")
+        })
     }
 }
 
@@ -709,5 +720,45 @@ mod tests {
                 "DERP relay unreachable",
             ]
         );
+    }
+
+    #[test]
+    fn peer_protocol_detects_tailscale_v106_hybrid_pq_and_defaults_false_for_legacy() {
+        let status: Status = serde_json::from_value(serde_json::json!({
+            "BackendState": "Running",
+            "Peer": {
+                "nodekey:pq": {
+                    "ID": "nPq01",
+                    "DNSName": "pq.example.ts.net.",
+                    "HostName": "pq",
+                    "Online": true,
+                    "Protocol": "wg-v1-ts-pqh-v1"
+                },
+                "nodekey:classic": {
+                    "ID": "nClassic01",
+                    "DNSName": "classic.example.ts.net.",
+                    "HostName": "classic",
+                    "Online": true,
+                    "Protocol": "wg-v1"
+                },
+                "nodekey:legacy": {
+                    "ID": "nLegacy01",
+                    "DNSName": "legacy.example.ts.net.",
+                    "HostName": "legacy",
+                    "Online": true
+                }
+            }
+        }))
+        .unwrap();
+        let peers = status.peer.expect("peers map");
+        assert!(peers["nodekey:pq"].is_hybrid_pq());
+        assert_eq!(
+            peers["nodekey:pq"].protocol.as_deref(),
+            Some("wg-v1-ts-pqh-v1")
+        );
+        assert!(!peers["nodekey:classic"].is_hybrid_pq());
+        assert_eq!(peers["nodekey:classic"].protocol.as_deref(), Some("wg-v1"));
+        assert!(!peers["nodekey:legacy"].is_hybrid_pq());
+        assert_eq!(peers["nodekey:legacy"].protocol, None);
     }
 }
