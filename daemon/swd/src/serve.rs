@@ -24,6 +24,7 @@ mod bootstrap;
 mod bundles;
 mod catalogue;
 mod devices;
+mod devices_agent;
 mod policy;
 mod preview;
 mod startup_intents;
@@ -778,13 +779,12 @@ pub fn run(flags: &Flags, extras: &dyn Extras) -> Result<Exit, SwdError> {
     } = compose(extras, &clock, &config, &paths, running, tailnet)?;
     // A daemon that runs bundles pins the built-in bundle's Generation on every Operation
     // of a registered capability; one that runs none keeps its tuple as it was.
-    let builtin = match &composition.bundles {
-        Some(_) => Some(
-            sw_extensions::builtin(&composition.registry, &stamp::build())
-                .map_err(composition_error)?,
-        ),
-        None => None,
-    };
+    let builtin = composition
+        .bundles
+        .is_some()
+        .then(|| sw_extensions::builtin(&composition.registry, &stamp::build()))
+        .transpose()
+        .map_err(composition_error)?;
     // A copy of another daemon's store starts as a new incarnation that writes nothing
     // until a person establishes its ownership; every other start continues the store's.
     let enter = if flags.restore || flags.restore_from.is_some() {
@@ -811,10 +811,7 @@ pub fn run(flags: &Flags, extras: &dyn Extras) -> Result<Exit, SwdError> {
                 bundles: composition.bundles.clone(),
                 builtin,
                 // The transport serves the daemon View beside the kernel's (`app` below).
-                served_beside: sw_transport::VIEWS
-                    .iter()
-                    .map(|v| (*v).to_owned())
-                    .collect(),
+                served_beside: sw_transport::VIEWS.iter().map(|&v| v.to_owned()).collect(),
                 // Below the floor nothing new is admitted, before the store wedges.
                 headroom: Some(crate::space::gauge()),
                 flight_recorder: Some(crate::log::flight_recorder()),

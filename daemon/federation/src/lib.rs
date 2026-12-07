@@ -575,27 +575,23 @@ impl Federation {
                 "the daemon is not open yet",
             ));
         };
+        let v2 = self.peer_claim_v2();
+        let url = self.listener.state().url().map(str::to_owned);
         Ok(peers::Claim {
             daemon: daemon_id,
             epoch,
             build,
             display_name: None,
-            endpoints: self
-                .listener
-                .state()
-                .url()
-                .map(str::to_owned)
-                .into_iter()
-                .collect(),
+            endpoints: url.into_iter().collect(),
             heartbeat_at,
             node_role: self.node_role(),
             account_scopes: self.account_scopes(),
             hlc: self.hlc_now(),
-            release: self.peer_claim_v2().release,
-            protocols: self.peer_claim_v2().protocols,
-            contexts: self.peer_claim_v2().contexts,
-            bundles: self.peer_claim_v2().bundles,
-            update_status: self.peer_claim_v2().update_status,
+            release: v2.release,
+            protocols: v2.protocols,
+            contexts: v2.contexts,
+            bundles: v2.bundles,
+            update_status: v2.update_status,
         })
     }
 }
