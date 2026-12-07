@@ -638,10 +638,10 @@ where
         {
             let guest = hyper::upgrade::on(&mut response);
             let _ = pool.send(Box::pin(async move {
-                if let (Ok(browser), Ok(guest)) = (browser.await, guest.await) {
-                    let mut browser = TokioIo::new(browser);
-                    let mut guest = TokioIo::new(guest);
-                    let _ = tokio::io::copy_bidirectional(&mut browser, &mut guest).await;
+                if let (Ok(b), Ok(g)) = (browser.await, guest.await) {
+                    let _ =
+                        tokio::io::copy_bidirectional(&mut TokioIo::new(b), &mut TokioIo::new(g))
+                            .await;
                 }
             }));
         }
@@ -652,12 +652,7 @@ where
         }
         let stripped = strip_broad_cookie_domains(response.headers_mut(), &parsed.hostname);
         if stripped > 0 {
-            tracing::debug!(
-                machine = %parsed.machine,
-                hostname = %parsed.hostname,
-                stripped,
-                "web-proxy.cookie-domain-stripped"
-            );
+            tracing::debug!(machine = %parsed.machine, hostname = %parsed.hostname, stripped, "web-proxy.cookie-domain-stripped");
         }
     }
     Ok(response.map(Body::new))

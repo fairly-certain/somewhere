@@ -189,6 +189,58 @@ pub const HINTS: &[Hint] = &[
         "SW_BUNDLE_SYNC_FAILED",
         "Read sw://views/modules and sw://views/updates for the bundle sync failure, then retry bundle.sync.v1.",
     ),
+    hint(
+        "SW_DEVICE_AGENT_IO",
+        "Check sw daemon status and the local plugged-in-agent seat socket, then retry the same call with the same key.",
+    ),
+    hint(
+        "SW_DEVICE_AGENT_TIMEOUT",
+        "Check sw daemon status and the local plugged-in-agent seat process, then retry the same call with the same key.",
+    ),
+    hint(
+        "SW_DEVICE_AGENT_UID_MISMATCH",
+        "Check sw daemon status and restart the local plugged-in-agent under the same user as swd.",
+    ),
+    hint(
+        "SW_DEVICE_AGENT_UNAVAILABLE",
+        "Check sw daemon status and start the local plugged-in-agent service, then retry the same call with the same key.",
+    ),
+    hint(
+        "SW_DEVICE_AGENT_UNSAFE_SOCKET",
+        "Fix seat.sock permissions to owner-only (0600) and check sw daemon status before retrying.",
+    ),
+    hint(
+        "SW_DEVICE_DELEGATION_FORBIDDEN",
+        "Read the daemon View; device-seat control requires a direct owner request without X-Sw-Delegation.",
+    ),
+    hint(
+        "SW_DEVICE_GRANT_REQUIRED",
+        "Read the peers View for the caller daemon ID and add an explicit grant in device_grants.json before retrying.",
+    ),
+    hint(
+        "SW_DEVICE_PERMISSION_REQUIRED",
+        "Grant local OS input/accessibility permission to plugged-in-agent, then check sw daemon status and retry.",
+    ),
+    hint(
+        "SW_DEVICE_SEAT_ERROR",
+        "Read the message and the peers View, then retry the same call with the same key.",
+    ),
+    hint(
+        "SW_DEVICE_SEAT_PROTOCOL",
+        "Update swd and plugged-in-agent to matching versions and check sw daemon status.",
+    ),
+    hint(
+        "SW_DEVICE_SEAT_UNSUPPORTED",
+        "Read the peers View to check the remote peer's build and update its swd to a version supporting device seats.",
+    ),
+    hint(
+        "SW_DEVICE_STOP_FORBIDDEN",
+        "Read the peers View; only the peer that started the active device-seat session or the local owner can stop it.",
+    ),
+    hint(
+        "SW_PEER_AMBIGUOUS",
+        "Read the peers View for each enrolled peer's unique daemon ID and pass that daemon ID instead of a shared display name.",
+    ),
 ];
 
 /// Every reason list the composition adds beside the kernel's and core's, which `Composer`
