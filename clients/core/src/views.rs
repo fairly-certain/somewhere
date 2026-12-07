@@ -134,14 +134,23 @@ impl Inner {
             target = format!("{target}?{}", query.join("&"));
         }
         let page_key = cursor.unwrap_or_default();
-        let cache = if arguments.is_empty() {
+        let mut cache = if arguments.is_empty() {
             name.to_string()
         } else {
             let pairs: Vec<String> = arguments.iter().map(|(k, v)| format!("{k}={v}")).collect();
             format!("{name}?{}", pairs.join("&"))
         };
+        if let Some(suffix) = self.view_cache_suffix(name, arguments) {
+            cache.push_str(&suffix);
+        }
+        let extra_owned = self.view_headers(name, arguments);
+        let extra_refs: Vec<(&str, &str)> =
+            extra_owned.iter().map(|(k, v)| (*k, v.as_str())).collect();
         let now = self.now();
-        match self.session.json("GET", &target, None) {
+        match self
+            .session
+            .json_with_headers("GET", &target, None, &extra_refs)
+        {
             Ok((response, _)) => {
                 self.answered();
                 let page = page_of(
@@ -401,7 +410,10 @@ fn follow(
         };
         let timeout = inner.session.timeout();
         let idle = Duration::from_millis(inner.cfg.liveness_ms.max(1));
-        match http::stream(inner.session.socket(), &path, timeout, idle) {
+        let extra_owned = inner.stream_headers(target);
+        let extra_refs: Vec<(&str, &str)> =
+            extra_owned.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        match http::stream_with_headers(inner.session.socket(), &path, &extra_refs, timeout, idle) {
             Ok(mut s) if s.status == 200 => {
                 *shared.socket.lock().unwrap_or_else(|e| e.into_inner()) =
                     s.socket.try_clone().ok();

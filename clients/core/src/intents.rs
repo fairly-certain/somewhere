@@ -61,13 +61,26 @@ fn parse_arguments(arguments: &str) -> Result<Value> {
 }
 
 impl Inner {
-    /// Submits a root Intent, persisting it first.
+    /// Submits a root Intent in the core's active Context, persisting it first.
     pub fn submit(
         &self,
         capability: &str,
         arguments: &str,
         key: Option<String>,
     ) -> Result<Submission> {
+        self.submit_in_context(capability, arguments, key, None)
+    }
+
+    /// Submits a root Intent in an explicit Context (falling back to the core's active Context
+    /// when `context` is `None` or blank; `"default"` explicitly targets the default Context).
+    pub fn submit_in_context(
+        &self,
+        capability: &str,
+        arguments: &str,
+        key: Option<String>,
+        context: Option<&str>,
+    ) -> Result<Submission> {
+        let resolved_context = self.effective_context(context)?;
         let parsed = parse_arguments(arguments)?;
         let payload = digest::<Payload>(arguments)?.to_string();
         let key = key.unwrap_or_else(|| self.new_key());
@@ -85,7 +98,7 @@ impl Inner {
                 });
             }
             Some(r) if !matches!(r.state, IntentState::Draft | IntentState::Refused) => {
-                return self.retry_root(r);
+                return self.retry_root(r, resolved_context.as_deref());
             }
             Some(r) => r.created_ms,
             None => self.now(),
@@ -133,7 +146,7 @@ impl Inner {
         let _in_flight = InFlightGuard::acquire(self, &record.key);
         self.store().put(&record)?;
         tracing::info!(key = %record.key, capability, authority = %record.authority, "persisted the Intent; sending");
-        Ok(self.send(record, true))
+        Ok(self.send_with_context(record, true, None, resolved_context.as_deref()))
     }
 
     /// Saves a draft: not an Intent, never sent by reconciliation.
@@ -180,7 +193,7 @@ impl Inner {
 
     /// The Intent as the contract sends it, with `arguments` in place of the record's when
     /// the store keeps less than the request carries.
-    fn body(&self, r: &IntentRecord, arguments: Option<&str>) -> Vec<u8> {
+    fn body(&self, r: &IntentRecord, arguments: Option<&str>, context: Option<&str>) -> Vec<u8> {
         let mut body = json!({
             "contract_version": crate::session::CONTRACT_VERSION,
             "key": r.key,
@@ -195,6 +208,9 @@ impl Inner {
         }
         if let Some(principal) = &self.cfg.principal {
             body["principal"] = principal.clone().into();
+        }
+        if let Some(ctx) = context {
+            body["context"] = ctx.into();
         }
         body.to_string().into_bytes()
     }
@@ -212,14 +228,31 @@ impl Inner {
         first: bool,
         arguments: Option<&str>,
     ) -> Submission {
+        let ctx = self.active_context();
+        self.send_with_context(record, first, arguments, ctx.as_deref())
+    }
+
+    /// As `send_with`, tagging both the `X-Sw-Context` header and JSON `"context"` field when
+    /// `context` is non-default.
+    pub fn send_with_context(
+        &self,
+        record: IntentRecord,
+        first: bool,
+        arguments: Option<&str>,
+        context: Option<&str>,
+    ) -> Submission {
         let _in_flight = InFlightGuard::acquire(self, &record.key);
         let target = match &record.parent {
             None => "/v1/intents".to_string(),
             Some(op) => format!("/v1/operations/{}/intents", escape(op)),
         };
+        let extra: Vec<(&str, &str)> = context
+            .map(|ctx| vec![(crate::http::CONTEXT_HEADER, ctx)])
+            .unwrap_or_default();
+        let body = self.body(&record, arguments, context);
         let result = self
             .session
-            .raw("POST", &target, Some(&self.body(&record, arguments)));
+            .raw_with_headers("POST", &target, Some(&body), &extra);
         match result {
             Err(HttpError::Connect(e)) => {
                 self.retry.failed();
@@ -389,7 +422,7 @@ impl Inner {
     }
 
     /// A retry of a persisted Intent: sent unchanged, to its recorded authority only.
-    fn retry_root(&self, record: IntentRecord) -> Result<Submission> {
+    fn retry_root(&self, record: IntentRecord, context: Option<&str>) -> Result<Submission> {
         let now = self.now();
         let daemon = match self.session.negotiate(now) {
             Ok(d) => d,
@@ -425,7 +458,7 @@ impl Inner {
                 Some(ReconcileReason::OtherAuthority),
             ));
         }
-        Ok(self.send(record, false))
+        Ok(self.send_with_context(record, false, None, context))
     }
 
     pub fn remember_daemon(&self, daemon: &DaemonInfo) {
@@ -606,7 +639,13 @@ impl Inner {
             None => format!("/v1/intents/{}", escape(&record.key)),
             Some(op) => format!("/v1/operations/{}", escape(op)),
         };
-        let response = match self.session.raw("GET", &target, None) {
+        let extra_owned = self.context_headers();
+        let extra_refs: Vec<(&str, &str)> =
+            extra_owned.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let response = match self
+            .session
+            .raw_with_headers("GET", &target, None, &extra_refs)
+        {
             Ok(r) => r,
             Err(e) => {
                 self.retry.failed();

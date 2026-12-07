@@ -138,8 +138,10 @@ The default browser opens when one is available (dashboard.open, --open/--no-ope
 					killActor = service
 				}
 				localName := localHostName(options.config)
-				actions := dashboardActions{daemon: daemon, report: cmd.ErrOrStderr(), localName: localName, kill: killActor}
-				reads := dashboardFleet{daemon: daemon, report: cmd.ErrOrStderr(), localName: localName, version: info.Version, localOnly: local, now: time.Now}
+				explicitCtx := hasExplicitContextFlag(cmd, daemon)
+				resolvedCtx := daemon.resolveContextAtDir(cmd, commandWorkingDir(cmd))
+				actions := dashboardActions{daemon: daemon, report: cmd.ErrOrStderr(), localName: localName, defaultContext: resolvedCtx, kill: killActor}
+				reads := dashboardFleet{daemon: daemon, report: cmd.ErrOrStderr(), localName: localName, version: info.Version, localOnly: local, allContexts: !explicitCtx, contextName: resolvedCtx, now: time.Now}
 				workbench := daemonWorkbench{daemon: daemon, report: cmd.ErrOrStderr(), localName: localName, options: options}
 				serverOpts = dashboard.Options{Context: cmd.Context(), Fleet: reads, Actions: actions, Refresh: refresh, Version: info.Version, Workbench: workbench, AllowedHosts: allowedHosts}
 			}

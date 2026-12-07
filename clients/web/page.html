@@ -454,6 +454,10 @@
           const sev = (item.severity || "warn").toLowerCase();
           const cls = sev === "critical" ? "halt" : (sev === "info" ? "ok" : "warn");
           left.appendChild(el("span", "badge " + cls, sev));
+          if (item.context) {
+            left.appendChild(el("span", "", " "));
+            left.appendChild(el("span", "badge", item.context));
+          }
           left.appendChild(el("span", "", " " + (item.title || item.id || "issue")));
           head.appendChild(left);
           if (item.stale) head.appendChild(el("span", "meta", "stale"));
@@ -500,7 +504,15 @@
           const op = d.operation || d.id || "";
           const wrap = el("div", "decision-row");
           const rowHead = el("div", "decision-row-head");
-          rowHead.appendChild(el("div", "", op + " · " + (d.capability || "ask")));
+          const rowTitle = el("div", "", op + " · " + (d.capability || d.action || "ask"));
+          if (d.context) {
+            rowTitle.appendChild(el("span", "", " "));
+            rowTitle.appendChild(el("span", "badge", d.context));
+          }
+          if (d.owner) {
+            rowTitle.appendChild(el("span", "meta", " · owner " + d.owner));
+          }
+          rowHead.appendChild(rowTitle);
           const rowState = el("span", "row-status");
           rowHead.appendChild(rowState);
           wrap.appendChild(rowHead);

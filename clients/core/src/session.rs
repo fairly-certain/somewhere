@@ -205,8 +205,19 @@ impl Session {
         target: &str,
         body: Option<&[u8]>,
     ) -> std::result::Result<Response, HttpError> {
+        self.raw_with_headers(method, target, body, &[])
+    }
+
+    /// One request with extra headers, its transport failure kept apart from its answer.
+    pub fn raw_with_headers(
+        &self,
+        method: &str,
+        target: &str,
+        body: Option<&[u8]>,
+        extra: &[(&str, &str)],
+    ) -> std::result::Result<Response, HttpError> {
         tracing::debug!(method, target, "swd request");
-        http::request(&self.socket, method, target, body, self.timeout)
+        http::request_with_headers(&self.socket, method, target, body, extra, self.timeout)
     }
 
     /// One request whose answer must be 200 or 202 with a JSON body in this contract.
@@ -216,8 +227,19 @@ impl Session {
         target: &str,
         body: Option<&[u8]>,
     ) -> Result<(Response, Value)> {
+        self.json_with_headers(method, target, body, &[])
+    }
+
+    /// One request with extra headers whose answer must be 200 or 202 with a JSON body.
+    pub fn json_with_headers(
+        &self,
+        method: &str,
+        target: &str,
+        body: Option<&[u8]>,
+        extra: &[(&str, &str)],
+    ) -> Result<(Response, Value)> {
         let response = self
-            .raw(method, target, body)
+            .raw_with_headers(method, target, body, extra)
             .map_err(|e| self.unreachable(&e))?;
         let value = answer(&response)?;
         Ok((response, value))

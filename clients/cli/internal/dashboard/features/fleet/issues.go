@@ -44,6 +44,7 @@ type Issue struct {
 	Severity string        `json:"severity" yaml:"severity"`
 	Host     string        `json:"host,omitempty" yaml:"host,omitempty"`
 	Machine  string        `json:"machine,omitempty" yaml:"machine,omitempty"`
+	Context  string        `json:"context,omitempty" yaml:"context,omitempty"`
 	Title    string        `json:"title" yaml:"title"`
 	Detail   string        `json:"detail" yaml:"detail"`
 	Hint     string        `json:"hint,omitempty" yaml:"hint,omitempty"`
@@ -229,6 +230,7 @@ func DeriveIssues(snapshot Snapshot, alerts []AlertInput) []Issue {
 					Severity: SeverityWarn,
 					Host:     hostName,
 					Machine:  target,
+					Context:  m.Context,
 					Title:    target + ": stuck",
 					Detail:   detail,
 					Hint:     fmt.Sprintf("Restart the machine provider on %s", hostName),
@@ -248,6 +250,7 @@ func DeriveIssues(snapshot Snapshot, alerts []AlertInput) []Issue {
 						Severity: SeverityWarn,
 						Host:     hostName,
 						Machine:  target,
+						Context:  m.Context,
 						Title:    target + ": unaccounted",
 						Detail:   "running outside daemon ownership",
 						Hint:     "sw fleet adopt " + target,
@@ -262,6 +265,7 @@ func DeriveIssues(snapshot Snapshot, alerts []AlertInput) []Issue {
 					Severity: SeverityWarn,
 					Host:     hostName,
 					Machine:  target,
+					Context:  m.Context,
 					Title:    target + ": stack health unavailable",
 					Detail:   strings.TrimSpace(m.Health.Error),
 				})
@@ -282,6 +286,7 @@ func DeriveIssues(snapshot Snapshot, alerts []AlertInput) []Issue {
 					Severity: sev,
 					Host:     hostName,
 					Machine:  target,
+					Context:  m.Context,
 					Title:    target + ": guest daemon update available",
 					Detail:   detail,
 					Hint:     "sw fleet converge",
@@ -303,6 +308,7 @@ func DeriveIssues(snapshot Snapshot, alerts []AlertInput) []Issue {
 					Severity: sev,
 					Host:     hostName,
 					Machine:  target,
+					Context:  m.Context,
 					Title:    target + ": version drift",
 					Detail:   detail,
 					Hint:     "sw machine sync-cli " + target,

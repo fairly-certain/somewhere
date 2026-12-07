@@ -52,6 +52,7 @@ type viewMachine struct {
 
 	Host     string `json:"host"`
 	Machine  string `json:"machine"`
+	Context  string `json:"context,omitempty"`
 	Resource struct {
 		ID         string `json:"id"`
 		Generation int64  `json:"generation"`
@@ -81,14 +82,15 @@ type machinesView struct {
 	peerNames map[string]string
 }
 
-// fleetReadOptions configures freshness query parameters forwarded to GET /v1/views/machines.
+// fleetReadOptions configures freshness and context query parameters forwarded to GET /v1/views/machines.
 type fleetReadOptions struct {
-	MaxAge *int
-	Wait   *int
+	MaxAge      *int
+	Wait        *int
+	AllContexts bool
 }
 
 func (o fleetReadOptions) viewArgs() map[string]string {
-	if o.MaxAge == nil && o.Wait == nil {
+	if o.MaxAge == nil && o.Wait == nil && !o.AllContexts {
 		return nil
 	}
 	args := map[string]string{}
@@ -97,6 +99,9 @@ func (o fleetReadOptions) viewArgs() map[string]string {
 	}
 	if o.Wait != nil {
 		args["wait"] = strconv.Itoa(*o.Wait)
+	}
+	if o.AllContexts {
+		args["all_contexts"] = "1"
 	}
 	return args
 }
@@ -107,6 +112,12 @@ func (d daemonAccess) machines(ctx context.Context) (machinesView, error) {
 
 func (d daemonAccess) machinesWithOptions(ctx context.Context, opts fleetReadOptions) (machinesView, error) {
 	read, err := d.client.viewWithArgs(ctx, "machines", opts.viewArgs())
+	if err != nil && opts.AllContexts && isRequestContextRefusal(err) {
+		// Graceful fallback for older swd builds that do not yet support all_contexts=1.
+		fallback := opts
+		fallback.AllContexts = false
+		read, err = d.client.viewWithArgs(ctx, "machines", fallback.viewArgs())
+	}
 	if err != nil {
 		return machinesView{}, refusedAt(err)
 	}
@@ -163,6 +174,7 @@ func newMachinesView(read viewRead, hosts *viewRead, unaccounted map[string]bool
 			Current        json.RawMessage `json:"current"`
 			Source         string          `json:"source"`
 			Owner          string          `json:"owner"`
+			Context        string          `json:"context"`
 			ObservedAt     *time.Time      `json:"observed_at"`
 			LastSeen       *time.Time      `json:"last_seen"`
 			OwnerFreshness string          `json:"owner_freshness"`
@@ -175,6 +187,8 @@ func newMachinesView(read viewRead, hosts *viewRead, unaccounted map[string]bool
 			return machinesView{}, fmt.Errorf("a machines View row sw cannot read: %w", err)
 		}
 		row.Owner, row.Source, row.ObservedAt, row.LastSeen, row.OwnerFreshness = latest.Owner, cmpOr(latest.Source, row.ProviderInstance), latest.ObservedAt, latest.LastSeen, latest.OwnerFreshness
+		row.Context = cmpOr(strings.TrimSpace(row.Context), strings.TrimSpace(latest.Context))
+		row.Fleet.Context = cmpOr(strings.TrimSpace(row.Fleet.Context), row.Context)
 		row.Fleet.Unaccounted = unaccounted[row.Machine]
 		out.rows = append(out.rows, row)
 		if !slices.Contains(out.order, row.Source) {
@@ -288,6 +302,7 @@ func (v machinesView) sourcedSnapshot(localName, forgeVersion string, now time.T
 				continue
 			}
 			machine := row.Fleet
+			machine.Context = cmpOr(machine.Context, row.Context)
 			machine.SwVersion = cmpOr(machine.SwVersion, row.GuestdVersion)
 			if row.GuestUpdateAvailable {
 				machine.GuestUpdateAvailable = true
@@ -862,11 +877,26 @@ func (d daemonAccess) fleetAlerts(ctx context.Context) []fleetAlert {
 	return extractFleetAlerts(read.Rows)
 }
 
-// fleetIssues reads the deduplicated attention list from swd's common issues View.
+func isRequestContextRefusal(err error) bool {
+	if err == nil {
+		return false
+	}
+	var refused *daemonRefusal
+	return errors.As(err, &refused) && (refused.reason() == "SW_REQUEST_CONTEXT" || refused.status == 400)
+}
+
+// fleetIssuesWithOptions reads the deduplicated attention list from swd's common issues View.
 // When talking to an older daemon that does not serve GET /v1/views/issues, it returns
 // (nil, false) so callers can gracefully fall back to local DeriveFleetIssues.
-func (d daemonAccess) fleetIssues(ctx context.Context) ([]dashboard.FleetIssue, bool) {
-	read, err := d.client.view(ctx, viewIssues)
+func (d daemonAccess) fleetIssuesWithOptions(ctx context.Context, opts fleetReadOptions) ([]dashboard.FleetIssue, bool) {
+	var args map[string]string
+	if opts.AllContexts {
+		args = map[string]string{"all_contexts": "1"}
+	}
+	read, err := d.client.viewWithArgs(ctx, viewIssues, args)
+	if err != nil && opts.AllContexts && isRequestContextRefusal(err) {
+		read, err = d.client.view(ctx, viewIssues)
+	}
 	if err != nil {
 		return nil, false
 	}

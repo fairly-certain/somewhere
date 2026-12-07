@@ -432,7 +432,7 @@ func TestStatusAndDoctorParallelizeAndSurfaceWarnings(t *testing.T) {
 	t.Cleanup(func() { _ = srv.Close() })
 
 	access := daemonAccess{client: newDaemonClient(sock), contextName: "default"}
-	report, err := collectStatusReport(t.Context(), access, false)
+	report, err := collectStatusReport(t.Context(), access, false, false)
 	if err != nil {
 		t.Fatalf("collectStatusReport failed: %v", err)
 	}

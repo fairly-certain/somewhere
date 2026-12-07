@@ -382,7 +382,7 @@ func (c daemonClient) sendWithParent(parentCtx, reqCtx context.Context, method, 
 		return nil, err
 	}
 	request.Header.Set(contract.APIHeader, "1")
-	if c.contextName != "" && c.contextName != "default" {
+	if c.contextName != "" && c.contextName != "default" && !requestHasContextSelector(path) {
 		request.Header.Set(contextHTTPHeader, c.contextName)
 	}
 	if body != nil {
@@ -396,6 +396,24 @@ func (c daemonClient) sendWithParent(parentCtx, reqCtx context.Context, method, 
 		return nil, c.unreachableForMethod(method, err)
 	}
 	return response, nil
+}
+
+// requestHasContextSelector reports whether path already carries an explicit context or
+// all_contexts query selector so sendWithParent never adds a conflicting X-Sw-Context header.
+func requestHasContextSelector(path string) bool {
+	_, rawQuery, ok := strings.Cut(path, "?")
+	if !ok || rawQuery == "" {
+		return false
+	}
+	for rawQuery != "" {
+		var part string
+		part, rawQuery, _ = strings.Cut(rawQuery, "&")
+		key, _, _ := strings.Cut(part, "=")
+		if key == "context" || key == "all_contexts" {
+			return true
+		}
+	}
+	return false
 }
 
 func requestTimeoutForPath(base time.Duration, path string) time.Duration {

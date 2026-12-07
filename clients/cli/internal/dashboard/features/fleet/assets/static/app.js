@@ -15,6 +15,7 @@
   var armedTimers = new Map();
   var lastETag = readETag(fleet);
   var pageSource = body.getAttribute("data-source") || "";
+  var activeWorkspace = "";
 
   function readETag(root) {
     var node = root ? root.querySelector(".fleet") : null;
@@ -109,6 +110,8 @@
           host: parent.getAttribute("data-host"),
           machine: parent.getAttribute("data-machine")
         };
+      } else if (active.matches && active.matches("button.filter-pill")) {
+        focus = { kind: "filter-pill", workspace: active.getAttribute("data-workspace-filter") || "" };
       } else if (active.matches && active.matches("a[href]")) {
         focus = { kind: "link", href: active.getAttribute("href"), text: active.textContent };
       }
@@ -151,6 +154,13 @@
           return nodes[i].querySelector("summary");
         }
       }
+    } else if (focus.kind === "filter-pill") {
+      nodes = fleet.querySelectorAll("button.filter-pill");
+      for (i = 0; i < nodes.length; i += 1) {
+        if ((nodes[i].getAttribute("data-workspace-filter") || "") === focus.workspace) {
+          return nodes[i];
+        }
+      }
     } else if (focus.kind === "link") {
       nodes = fleet.querySelectorAll("a[href]");
       for (i = 0; i < nodes.length; i += 1) {
@@ -191,9 +201,56 @@
     generated.textContent = at ? "updated " + at : (root.querySelector(".error") ? "refresh failed" : "Loading fleet…");
   }
 
+  function applyWorkspaceFilter() {
+    var pills = fleet.querySelectorAll("button.filter-pill");
+    if (activeWorkspace && pills.length > 0) {
+      var found = false;
+      pills.forEach(function (pill) {
+        if ((pill.getAttribute("data-workspace-filter") || "") === activeWorkspace) { found = true; }
+      });
+      if (!found) { activeWorkspace = ""; }
+    }
+    pills.forEach(function (pill) {
+      var val = pill.getAttribute("data-workspace-filter") || "";
+      var selected = val === activeWorkspace;
+      pill.classList.toggle("active", selected);
+      pill.setAttribute("aria-pressed", selected ? "true" : "false");
+    });
+    fleet.querySelectorAll("section.host").forEach(function (section) {
+      var rows = section.querySelectorAll("tbody tr[data-context]");
+      if (rows.length === 0) {
+        section.hidden = false;
+        return;
+      }
+      var visible = 0;
+      rows.forEach(function (tr) {
+        var ctx = tr.getAttribute("data-context") || "default";
+        var show = !activeWorkspace || ctx === activeWorkspace;
+        tr.hidden = !show;
+        if (show) { visible += 1; }
+      });
+      section.hidden = !!(activeWorkspace && visible === 0);
+    });
+    var attention = fleet.querySelector("section.attention");
+    if (attention) {
+      var items = attention.querySelectorAll(".attention-list li");
+      var shown = 0;
+      items.forEach(function (li) {
+        var ctx = li.getAttribute("data-context") || "";
+        var show = !activeWorkspace || !ctx || ctx === activeWorkspace;
+        li.hidden = !show;
+        if (show) { shown += 1; }
+      });
+      var badge = attention.querySelector(".attention-head .badge");
+      if (badge) { badge.textContent = String(shown); }
+      attention.hidden = shown === 0;
+    }
+  }
+
   function swapFragment(html) {
     var state = captureState();
     fleet.innerHTML = html;
+    applyWorkspaceFilter();
     restoreState(state);
     stamp(fleet);
   }
@@ -287,11 +344,16 @@
     var host = btn.getAttribute("data-host");
     var machine = btn.getAttribute("data-machine");
     var action = btn.getAttribute("data-action");
+    var targetContext = btn.getAttribute("data-context") || "";
+    var headers = { "X-Sw-Action": "1", Accept: "application/json" };
+    if (targetContext && targetContext !== "default") {
+      headers["X-Sw-Context"] = targetContext;
+    }
     btn.disabled = true;
     setActionStatus(action + " " + machine + " on " + host + "…", false);
     fetch("/api/hosts/" + encodeURIComponent(host) + "/machines/" + encodeURIComponent(machine) + "/" + encodeURIComponent(action), {
       method: "POST",
-      headers: { "X-Sw-Action": "1", Accept: "application/json" }
+      headers: headers
     })
       .then(function (response) { return response.json().then(function (body) { return { ok: response.ok, body: body }; }); })
       .then(function (result) {
@@ -310,6 +372,12 @@
       });
   }
   fleet.addEventListener("click", function (event) {
+    var filterBtn = event.target.closest("button.filter-pill");
+    if (filterBtn) {
+      activeWorkspace = filterBtn.getAttribute("data-workspace-filter") || "";
+      applyWorkspaceFilter();
+      return;
+    }
     var actionBtn = event.target.closest("button.action");
     if (actionBtn) { act(actionBtn); return; }
     var kill = event.target.closest("button.kill");
@@ -340,11 +408,16 @@
     var machine = btn.getAttribute("data-machine");
     var pid = btn.getAttribute("data-pid");
     var label = btn.getAttribute("data-label") || pid;
+    var targetContext = btn.getAttribute("data-context") || "";
+    var headers = { "X-Sw-Action": "1", Accept: "application/json" };
+    if (targetContext && targetContext !== "default") {
+      headers["X-Sw-Context"] = targetContext;
+    }
     btn.disabled = true;
     setActionStatus("kill " + label + " (" + pid + ") in " + machine + "…", false);
     fetch("/api/hosts/" + encodeURIComponent(host) + "/machines/" + encodeURIComponent(machine) + "/kill/" + encodeURIComponent(pid), {
       method: "POST",
-      headers: { "X-Sw-Action": "1", Accept: "application/json" }
+      headers: headers
     })
       .then(function (response) { return response.json().then(function (body) { return { ok: response.ok, body: body }; }); })
       .then(function (result) {
@@ -359,6 +432,7 @@
       });
   }
 
+  applyWorkspaceFilter();
   stamp(fleet);
   schedule();
 })();

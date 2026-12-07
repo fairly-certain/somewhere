@@ -92,6 +92,7 @@ type Machine struct {
 	CloneSource          *guestinfo.CloneSource      `json:"clone_source,omitempty" yaml:"clone_source,omitempty"`
 	Name                 string                      `json:"name" yaml:"name"`
 	Provider             string                      `json:"provider,omitempty" yaml:"provider,omitempty"`
+	Context              string                      `json:"context,omitempty" yaml:"context,omitempty"`
 	State                string                      `json:"state" yaml:"state"`
 	Title                string                      `json:"title,omitempty" yaml:"title,omitempty"`
 	Ticket               string                      `json:"ticket,omitempty" yaml:"ticket,omitempty"`

@@ -65,6 +65,8 @@ var (
 	DeriveFleetIssues  = fleetview.DeriveIssues
 	MergeFleetIssues   = fleetview.MergeIssues
 	NewDemoSnapshotter = fleetview.NewDemoSnapshotter
+	WithActionContext  = fleetview.WithActionContext
+	ActionContextFrom  = fleetview.ActionContextFrom
 )
 
 type Workbench interface {

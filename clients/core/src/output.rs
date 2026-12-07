@@ -278,7 +278,11 @@ fn read_once(
     if shared.is_cancelled() {
         return Read1::End(OutputEnd::Cancelled);
     }
+    let active_ctx = inner.active_context();
     let mut headers = vec![("Accept", "application/x-ndjson")];
+    if let Some(ctx) = active_ctx.as_deref() {
+        headers.push((http::CONTEXT_HEADER, ctx));
+    }
     if let Some(delegation) = query.delegation.as_deref() {
         headers.push(("Sw-Delegation", delegation));
     }

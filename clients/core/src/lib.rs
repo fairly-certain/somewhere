@@ -16,6 +16,7 @@
 uniffi::setup_scaffolding!();
 
 pub mod compat;
+pub mod context;
 pub mod core;
 pub mod error;
 pub mod fleet_convergence;
@@ -212,6 +213,28 @@ impl Core {
         )
     }
 
+    /// Sets the active Context sent as `X-Sw-Context` on subsequent requests.
+    /// Passing `None`, `""`, or `"default"` selects the default Context.
+    pub fn set_context(&self, context: Option<String>) -> Result<()> {
+        self.inner.set_context(context.as_deref())
+    }
+
+    /// Returns the currently configured non-default Context, if any.
+    pub fn context(&self) -> Option<String> {
+        self.inner.active_context()
+    }
+
+    /// Enables or disables cross-context overview reads (`X-Sw-All-Contexts: 1`) on supported
+    /// Views (`machines`, `machine-summary`, `endpoints`, `issues`) and their event streams.
+    pub fn set_all_contexts(&self, enabled: bool) {
+        self.inner.set_all_contexts(enabled);
+    }
+
+    /// Whether cross-context overview reads are enabled.
+    pub fn all_contexts(&self) -> bool {
+        self.inner.all_contexts()
+    }
+
     /// Submits a root Intent. A key the store holds is a retry of that Intent.
     pub fn submit(
         &self,
@@ -220,6 +243,19 @@ impl Core {
         key: Option<String>,
     ) -> Result<Submission> {
         self.inner.submit(&capability, &arguments, key)
+    }
+
+    /// Submits a root Intent in an explicit Context (falling back to the core's active Context
+    /// when `context` is `None` or blank; `"default"` explicitly targets the default Context).
+    pub fn submit_in_context(
+        &self,
+        capability: String,
+        arguments: String,
+        key: Option<String>,
+        context: Option<String>,
+    ) -> Result<Submission> {
+        self.inner
+            .submit_in_context(&capability, &arguments, key, context.as_deref())
     }
 
     /// One Operation record, requesting bounded server-side output hydration (4 MiB).

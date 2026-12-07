@@ -13,17 +13,24 @@ import (
 // daemon's machines View and hosts View, read through the CLI's daemon client and grouped
 // into hosts as forge fleet groups them.
 type dashboardFleet struct {
-	daemon    daemonPaths
-	report    io.Writer
-	localName string
-	version   string
-	localOnly bool
-	now       func() time.Time
+	daemon      daemonPaths
+	report      io.Writer
+	localName   string
+	version     string
+	localOnly   bool
+	allContexts bool
+	contextName string
+	now         func() time.Time
 }
 
 // Snapshot reads the fleet and common issues View concurrently from the daemon.
 func (f dashboardFleet) Snapshot(ctx context.Context) (dashboard.FleetSnapshot, error) {
 	access := newDaemonAccess(f.daemon.socket, f.daemon.intents, f.report)
+	if !f.allContexts && f.contextName != "" && f.contextName != "default" {
+		access.contextName = f.contextName
+		access.client = access.client.withContext(f.contextName)
+	}
+	readOpts := fleetReadOptions{AllContexts: f.allContexts}
 	var (
 		view         machinesView
 		err          error
@@ -34,11 +41,11 @@ func (f dashboardFleet) Snapshot(ctx context.Context) (dashboard.FleetSnapshot, 
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		view, err = access.machines(ctx)
+		view, err = access.machinesWithOptions(ctx, readOpts)
 	}()
 	go func() {
 		defer wg.Done()
-		daemonIssues, issuesOK = access.fleetIssues(ctx)
+		daemonIssues, issuesOK = access.fleetIssuesWithOptions(ctx, readOpts)
 	}()
 	wg.Wait()
 	if err != nil {

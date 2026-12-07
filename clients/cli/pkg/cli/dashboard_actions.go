@@ -17,13 +17,27 @@ import (
 // federation.md, "Clients"). Kill uses forged's machine.exec.v1 by default, or an injected
 // Actor in tests.
 type dashboardActions struct {
-	daemon    daemonPaths
-	report    io.Writer
-	localName string
-	kill      dashboard.Actor
+	daemon         daemonPaths
+	report         io.Writer
+	localName      string
+	defaultContext string
+	kill           dashboard.Actor
 }
 
 var _ dashboard.Actor = dashboardActions{}
+
+func (a dashboardActions) openAccess(ctx context.Context) daemonAccess {
+	access := newDaemonAccess(a.daemon.socket, a.daemon.intents, a.report)
+	targetCtx := strings.TrimSpace(dashboard.ActionContextFrom(ctx))
+	if targetCtx == "" {
+		targetCtx = strings.TrimSpace(a.defaultContext)
+	}
+	if targetCtx != "" && targetCtx != "default" {
+		access.contextName = targetCtx
+		access.client = access.client.withContext(targetCtx)
+	}
+	return access
+}
 
 // ActOn wakes or sleeps a machine through forged and returns what the settled Operation
 // says it did, or kills a guest process through forged's machine.exec.v1 (or an injected actor).
@@ -35,7 +49,7 @@ func (a dashboardActions) ActOn(ctx context.Context, host, name, action string, 
 		if pid <= 1 {
 			return dashboard.ActionResult{}, clierror.New("SW_STACK_KILL_REFUSED", "refusing to signal PID 1 or an invalid PID")
 		}
-		access := newDaemonAccess(a.daemon.socket, a.daemon.intents, a.report)
+		access := a.openAccess(ctx)
 		if err := access.reconcile(ctx); err != nil {
 			return dashboard.ActionResult{}, refusedAt(err)
 		}
@@ -59,7 +73,7 @@ func (a dashboardActions) ActOn(ctx context.Context, host, name, action string, 
 	if _, ok := fleetCapabilities[action]; !ok {
 		return dashboard.ActionResult{}, clierror.New("SW_FLEET_ACTION_INVALID", "the dashboard wakes, sleeps and kills; it cannot "+action+" a machine")
 	}
-	access := newDaemonAccess(a.daemon.socket, a.daemon.intents, a.report)
+	access := a.openAccess(ctx)
 	if err := access.reconcile(ctx); err != nil {
 		return dashboard.ActionResult{}, refusedAt(err)
 	}

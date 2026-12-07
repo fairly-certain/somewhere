@@ -290,7 +290,7 @@ func TestCollectStatusReportDoesNotPaginateUnboundedClaims(t *testing.T) {
 	t.Cleanup(func() { _ = srv.Close() })
 
 	access := daemonAccess{client: newDaemonClient(sock), contextName: "default"}
-	report, err := collectStatusReport(t.Context(), access, false)
+	report, err := collectStatusReport(t.Context(), access, false, false)
 	if err != nil {
 		t.Fatalf("collectStatusReport failed: %v", err)
 	}
@@ -315,7 +315,7 @@ func TestCollectStatusReportDoesNotPaginateUnboundedClaims(t *testing.T) {
 
 	// Empty machines list should make ZERO claims requests.
 	machinesRows.Store([]map[string]any{})
-	if _, err := collectStatusReport(t.Context(), access, false); err != nil {
+	if _, err := collectStatusReport(t.Context(), access, false, false); err != nil {
 		t.Fatalf("collectStatusReport (empty machines) failed: %v", err)
 	}
 	mu.Lock()
@@ -418,7 +418,7 @@ func TestStatusDoesNotPrintFalseZeroBurnRateForDegradedEconomics(t *testing.T) {
 			}},
 		}
 		access := daemonAccess{client: newDaemonClient(f.socket), contextName: "default"}
-		report, err := collectStatusReport(t.Context(), access, false)
+		report, err := collectStatusReport(t.Context(), access, false, false)
 		if err != nil {
 			t.Fatalf("collectStatusReport failed: %v", err)
 		}
@@ -470,7 +470,7 @@ func TestStatusDoesNotPrintFalseZeroBurnRateForDegradedEconomics(t *testing.T) {
 			}},
 		}
 		access := daemonAccess{client: newDaemonClient(f.socket), contextName: "default"}
-		report, err := collectStatusReport(t.Context(), access, false)
+		report, err := collectStatusReport(t.Context(), access, false, false)
 		if err != nil {
 			t.Fatalf("collectStatusReport failed: %v", err)
 		}
@@ -513,7 +513,7 @@ func TestStatusDoesNotPrintFalseZeroBurnRateForDegradedEconomics(t *testing.T) {
 			}},
 		}
 		access := daemonAccess{client: newDaemonClient(f.socket), contextName: "default"}
-		report, err := collectStatusReport(t.Context(), access, false)
+		report, err := collectStatusReport(t.Context(), access, false, false)
 		if err != nil {
 			t.Fatalf("collectStatusReport failed: %v", err)
 		}

@@ -12,6 +12,10 @@ use std::time::Duration;
 /// The header every request carries (contract README): the daemon refuses a request
 /// without it, and one with an `Origin`.
 pub const API_HEADER: &str = "X-Sw-API";
+/// HTTP header naming the Context a request executes in.
+pub const CONTEXT_HEADER: &str = "X-Sw-Context";
+/// HTTP header requesting cross-context overview reads for human socket owners.
+pub const ALL_CONTEXTS_HEADER: &str = "X-Sw-All-Contexts";
 
 /// The largest body the core reads into memory: a View page is at most 1 MiB.
 const MAX_BODY: u64 = 8 << 20;
@@ -124,8 +128,20 @@ pub fn request(
     body: Option<&[u8]>,
     timeout: Duration,
 ) -> Result<Response, HttpError> {
+    request_with_headers(socket, method, target, body, &[], timeout)
+}
+
+/// One request with additional headers and its whole answer.
+pub fn request_with_headers(
+    socket: &Path,
+    method: &str,
+    target: &str,
+    body: Option<&[u8]>,
+    extra: &[(&str, &str)],
+    timeout: Duration,
+) -> Result<Response, HttpError> {
     let mut stream = connect(socket, timeout)?;
-    write_request(&mut stream, method, target, body, &[]).map_err(HttpError::Lost)?;
+    write_request(&mut stream, method, target, body, extra).map_err(HttpError::Lost)?;
     let mut reader = BufReader::new(stream);
     let (status, headers) = read_response_head(&mut reader)?;
     let mut body = Vec::new();
@@ -151,9 +167,22 @@ pub fn stream(
     timeout: Duration,
     idle: Duration,
 ) -> Result<Streaming, HttpError> {
+    stream_with_headers(socket, target, &[], timeout, idle)
+}
+
+/// One event stream request with additional headers whose body is returned unread.
+pub fn stream_with_headers(
+    socket: &Path,
+    target: &str,
+    extra: &[(&str, &str)],
+    timeout: Duration,
+    idle: Duration,
+) -> Result<Streaming, HttpError> {
     let mut stream = connect(socket, timeout)?;
-    let extra = [("Accept", "text/event-stream")];
-    write_request(&mut stream, "GET", target, None, &extra).map_err(HttpError::Lost)?;
+    let mut headers = Vec::with_capacity(extra.len() + 1);
+    headers.push(("Accept", "text/event-stream"));
+    headers.extend_from_slice(extra);
+    write_request(&mut stream, "GET", target, None, &headers).map_err(HttpError::Lost)?;
     let socket = stream.try_clone().map_err(HttpError::Lost)?;
     let mut reader = BufReader::new(stream);
     let (status, headers) = read_response_head(&mut reader)?;

@@ -6,6 +6,7 @@ import (
 	"html/template"
 	"io"
 	"io/fs"
+	"sort"
 	"strings"
 	"time"
 
@@ -50,6 +51,8 @@ func parseTemplates() (*template.Template, error) {
 		"forgeLabel":     forgeLabel,
 		"issueClass":     issueClass,
 		"attentionClass": attentionClass,
+		"workspaces":     snapshotWorkspaces,
+		"contextLabel":   contextLabel,
 	}
 	return template.New("dashboard").Funcs(funcs).ParseFS(templateFS, "assets/templates/*.html")
 }
@@ -164,6 +167,38 @@ func issueClass(severity string) string {
 	default:
 		return "muted"
 	}
+}
+
+func contextLabel(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "default"
+	}
+	return trimmed
+}
+
+// snapshotWorkspaces returns sorted unique workspace context names across machines and issues.
+func snapshotWorkspaces(s Snapshot) []string {
+	seen := map[string]struct{}{}
+	for _, host := range s.Hosts {
+		for _, m := range host.Machines {
+			seen[contextLabel(m.Context)] = struct{}{}
+		}
+	}
+	for _, issue := range s.Issues {
+		if ctx := strings.TrimSpace(issue.Context); ctx != "" {
+			seen[ctx] = struct{}{}
+		}
+	}
+	if len(seen) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(seen))
+	for ws := range seen {
+		out = append(out, ws)
+	}
+	sort.Strings(out)
+	return out
 }
 
 // forgeLabel shows a machine's Forge version, marking one remembered from the

@@ -21,6 +21,7 @@ import (
 type statusWorkspaceRow struct {
 	Machine     string  `json:"machine" yaml:"machine"`
 	Provider    string  `json:"provider" yaml:"provider"`
+	Context     string  `json:"context,omitempty" yaml:"context,omitempty"`
 	State       string  `json:"state" yaml:"state"`
 	RatePerHr   float64 `json:"rate_usd_per_hour" yaml:"rate_usd_per_hour"`
 	RateUnknown bool    `json:"rate_unknown,omitempty" yaml:"rate_unknown,omitempty"`
@@ -67,6 +68,7 @@ func isViewUnknownErr(err error) bool {
 
 func newStatusCommand(options *globalOptions, daemon daemonPaths) *cobra.Command {
 	var refresh bool
+	var allContexts bool
 	cmd := &cobra.Command{
 		Use:     "status",
 		Aliases: []string{"ps"},
@@ -77,12 +79,15 @@ func newStatusCommand(options *globalOptions, daemon daemonPaths) *cobra.Command
 			optionalConfigAnnotation: "true",
 		},
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			if allContexts && hasExplicitContextFlag(cmd, daemon) {
+				return printRefusal(cmd, options.format, clierror.New("SW_CONTEXT_CONFLICT", "--all-contexts and --context cannot be used together"))
+			}
 			access, err := daemon.open(cmd)
 			if err != nil {
 				return printRefusal(cmd, options.format, err)
 			}
 			access.localHost = localHostName(options.config)
-			report, err := collectStatusReport(cmd.Context(), access, refresh)
+			report, err := collectStatusReport(cmd.Context(), access, refresh, allContexts)
 			if err != nil {
 				return printRefusal(cmd, options.format, err)
 			}
@@ -96,20 +101,26 @@ func newStatusCommand(options *globalOptions, daemon daemonPaths) *cobra.Command
 		},
 	}
 	cmd.Flags().BoolVar(&refresh, "refresh", false, "Ask swd to refresh inventory before reading status")
+	cmd.Flags().BoolVar(&allContexts, "all-contexts", false, "Show workspaces and issues across all configured workspace contexts")
 	return cmd
 }
 
-func collectStatusReport(ctx context.Context, access daemonAccess, refresh bool) (statusReport, error) {
+func collectStatusReport(ctx context.Context, access daemonAccess, refresh, allContexts bool) (statusReport, error) {
+	ctxLabel := cmpOr(access.contextName, "default")
+	if allContexts {
+		ctxLabel = "all"
+	}
 	report := statusReport{
-		Context:    cmpOr(access.contextName, "default"),
+		Context:    ctxLabel,
 		Workspaces: []statusWorkspaceRow{},
 	}
 
-	var opts fleetReadOptions
+	opts := fleetReadOptions{AllContexts: allContexts}
 	if refresh {
 		zero := 0
 		wait := defaultFleetRefreshWaitSeconds
-		opts = fleetReadOptions{MaxAge: &zero, Wait: &wait}
+		opts.MaxAge = &zero
+		opts.Wait = &wait
 	}
 
 	var (
@@ -156,7 +167,7 @@ func collectStatusReport(ctx context.Context, access daemonAccess, refresh bool)
 	}()
 	go func() {
 		defer wg.Done()
-		daemonIssues, issuesOK = access.fleetIssues(ctx)
+		daemonIssues, issuesOK = access.fleetIssuesWithOptions(ctx, opts)
 	}()
 	wg.Wait()
 
@@ -213,6 +224,7 @@ func collectStatusReport(ctx context.Context, access daemonAccess, refresh bool)
 		report.Workspaces = append(report.Workspaces, statusWorkspaceRow{
 			Machine:     row.Machine,
 			Provider:    provLabel,
+			Context:     row.Context,
 			State:       row.Observed,
 			RatePerHr:   rate,
 			RateUnknown: rateUnknown,
@@ -729,7 +741,11 @@ func renderStatusReport(cmd *cobra.Command, options *globalOptions, r statusRepo
 	if attention := nonWarningStatusIssues(r.Issues, r.Warnings); len(attention) > 0 {
 		_, _ = fmt.Fprintf(out, "Attention (%d):\n", len(attention))
 		for _, issue := range attention {
-			_, _ = fmt.Fprintf(out, "  [%s] %s: %s\n", issue.Severity, issue.Title, issue.Detail)
+			ctxTag := ""
+			if strings.TrimSpace(issue.Context) != "" {
+				ctxTag = " [" + strings.TrimSpace(issue.Context) + "]"
+			}
+			_, _ = fmt.Fprintf(out, "  [%s]%s %s: %s\n", issue.Severity, ctxTag, issue.Title, issue.Detail)
 			if issue.Hint != "" {
 				_, _ = fmt.Fprintf(out, "    hint: %s\n", issue.Hint)
 			}
@@ -739,13 +755,31 @@ func renderStatusReport(cmd *cobra.Command, options *globalOptions, r statusRepo
 	if len(r.Workspaces) == 0 {
 		_, _ = fmt.Fprintf(out, "Workspaces: none (run '%s up' in a project directory to start one)\n", cliName)
 	} else {
-		table := output.NewHumanTable(out, noColor, "WORKSPACE", "PROVIDER", "STATE", "RATE/HR")
+		showContext := r.Context == "all"
+		if !showContext {
+			for _, ws := range r.Workspaces {
+				if c := strings.TrimSpace(ws.Context); c != "" && c != "default" && c != r.Context {
+					showContext = true
+					break
+				}
+			}
+		}
+		var table *output.HumanTable
+		if showContext {
+			table = output.NewHumanTable(out, noColor, "WORKSPACE", "PROVIDER", "CONTEXT", "STATE", "RATE/HR")
+		} else {
+			table = output.NewHumanTable(out, noColor, "WORKSPACE", "PROVIDER", "STATE", "RATE/HR")
+		}
 		for _, ws := range r.Workspaces {
 			rateCell := fmt.Sprintf("$%.2f/hr", ws.RatePerHr)
 			if ws.RateUnknown {
 				rateCell = "unknown"
 			}
-			table.AddRow(ws.Machine, ws.Provider, ws.State, rateCell)
+			if showContext {
+				table.AddRow(ws.Machine, ws.Provider, cmpOr(strings.TrimSpace(ws.Context), "default"), ws.State, rateCell)
+			} else {
+				table.AddRow(ws.Machine, ws.Provider, ws.State, rateCell)
+			}
 		}
 		if err := table.Render(); err != nil {
 			return err

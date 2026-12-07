@@ -31,6 +31,28 @@ type Actor interface {
 	ActOn(ctx context.Context, host, machine, action string, pid int) (ActionResult, error)
 }
 
+type actionContextKey struct{}
+
+// WithActionContext attaches a target Somewhere workspace Context name to ctx for Actor calls.
+func WithActionContext(ctx context.Context, name string) context.Context {
+	trimmed := strings.TrimSpace(name)
+	if trimmed == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, actionContextKey{}, trimmed)
+}
+
+// ActionContextFrom returns the target Somewhere workspace Context name carried on ctx, if any.
+func ActionContextFrom(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	if v, ok := ctx.Value(actionContextKey{}).(string); ok {
+		return v
+	}
+	return ""
+}
+
 // Options configure a Server.
 type Options struct {
 	Context      context.Context // lifetime of background collections
@@ -260,7 +282,13 @@ func (s *Server) handleAction(w http.ResponseWriter, r *http.Request) {
 		}
 		pid = parsed
 	}
-	result, err := s.actions.ActOn(r.Context(), r.PathValue("host"), r.PathValue("machine"), action, pid)
+	actionCtx := r.Context()
+	if targetCtx := strings.TrimSpace(r.Header.Get("X-Sw-Context")); targetCtx != "" {
+		actionCtx = WithActionContext(actionCtx, targetCtx)
+	} else if targetCtx := strings.TrimSpace(r.URL.Query().Get("context")); targetCtx != "" {
+		actionCtx = WithActionContext(actionCtx, targetCtx)
+	}
+	result, err := s.actions.ActOn(actionCtx, r.PathValue("host"), r.PathValue("machine"), action, pid)
 	if err != nil {
 		status := http.StatusBadGateway
 		var typed *clierror.Error

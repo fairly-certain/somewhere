@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, Weak};
 use std::time::Duration;
 
 use rand::rngs::StdRng;
@@ -302,6 +302,10 @@ pub struct Inner {
     /// Keys of Intents currently being transmitted in this process so concurrent
     /// `reconcile()` calls never treat an actively in-flight Intent as lost.
     pub in_flight: Mutex<HashSet<String>>,
+    /// Active non-default Context sent as `X-Sw-Context`.
+    pub context: RwLock<Option<String>>,
+    /// Whether overview Views and their streams request `X-Sw-All-Contexts: 1`.
+    pub all_contexts: AtomicBool,
     keys: Mutex<StdRng>,
 }
 
@@ -352,6 +356,8 @@ impl Inner {
             streams: Mutex::new(Vec::new()),
             reconciling: AtomicBool::new(false),
             in_flight: Mutex::new(HashSet::new()),
+            context: RwLock::new(None),
+            all_contexts: AtomicBool::new(false),
             keys: Mutex::new(keys),
         }))
     }

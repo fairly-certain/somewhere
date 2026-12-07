@@ -78,6 +78,21 @@ func (p daemonPaths) clientForCmd(cmd *cobra.Command) daemonClient {
 	return client
 }
 
+func hasExplicitContextFlag(cmd *cobra.Command, p daemonPaths) bool {
+	if strings.TrimSpace(p.explicitContext) != "" {
+		return true
+	}
+	if cmd == nil {
+		return false
+	}
+	root := cmd.Root()
+	flag := root.PersistentFlags().Lookup("context")
+	if flag == nil && root == cmd {
+		flag = cmd.Flags().Lookup("context")
+	}
+	return flag != nil && flag.Changed && strings.TrimSpace(flag.Value.String()) != ""
+}
+
 func (p daemonPaths) resolveContextAtDir(cmd *cobra.Command, workDir string) string {
 	explicit := strings.TrimSpace(p.explicitContext)
 	if explicit == "" && cmd != nil {
@@ -135,6 +150,7 @@ func resolveFleetReadOptions(fresh bool, maxAgeFlag string) (fleetReadOptions, e
 func newFleetCommand(options *globalOptions, factory FleetFactory, daemon daemonPaths) *cobra.Command {
 	var local bool
 	var fresh bool
+	var allContexts bool
 	var maxAge string
 	command := &cobra.Command{
 		Use:     "fleet",
@@ -146,13 +162,19 @@ A machine marked unaccounted is live work the daemon never started, such as one 
 
 --fresh forces an immediate live refresh in swd (max_age=0) and waits for fresh inventory before returning; --max-age accepts a duration such as 30s, 0s, or 5m and triggers a refresh only when cached observations are older than that threshold.
 
+--all-contexts shows machines and issues across every configured workspace context (for human socket owners).
+
 --local prints only this host's record, read here through the provider rather than from the daemon.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			if allContexts && hasExplicitContextFlag(cmd, daemon) {
+				return clierror.New("SW_CONTEXT_CONFLICT", "--all-contexts and --context cannot be used together")
+			}
 			readOpts, err := resolveFleetReadOptions(fresh, maxAge)
 			if err != nil {
 				return err
 			}
+			readOpts.AllContexts = allContexts
 			if local {
 				return localFleet(cmd, options, factory, daemon)
 			}
@@ -189,7 +211,7 @@ A machine marked unaccounted is live work the daemon never started, such as one 
 			}
 			alerts := access.fleetAlerts(cmd.Context())
 			renderFleetAlerts(cmd.OutOrStdout(), alerts)
-			if daemonIssues, ok := access.fleetIssues(cmd.Context()); ok {
+			if daemonIssues, ok := access.fleetIssuesWithOptions(cmd.Context(), readOpts); ok {
 				snapshot.Issues = daemonIssues
 			} else {
 				snapshot.Issues = dashboard.DeriveFleetIssues(snapshot, toFleetAlertInputs(alerts))
@@ -199,6 +221,7 @@ A machine marked unaccounted is live work the daemon never started, such as one 
 	}
 	command.Flags().BoolVar(&local, "local", false, "Report only this host, read here through the provider")
 	command.Flags().BoolVar(&fresh, "fresh", false, "Force a live inventory refresh in swd before returning (shorthand for --max-age 0s)")
+	command.Flags().BoolVar(&allContexts, "all-contexts", false, "Show machines and issues across all configured workspace contexts")
 	command.Flags().StringVar(&maxAge, "max-age", "", "Maximum acceptable cached inventory age (e.g. 0s, 30s, 5m); triggers a live refresh if older")
 	for _, action := range []string{dashboard.ActionWake, dashboard.ActionSleep, dashboard.ActionAdopt} {
 		command.AddCommand(newFleetActionCommand(options, daemon, action))
@@ -522,11 +545,28 @@ func renderFleetAlerts(out io.Writer, alerts []fleetAlert) {
 	_, _ = fmt.Fprintln(out)
 }
 
+func snapshotShowsContextColumn(snapshot dashboard.FleetSnapshot) bool {
+	seen := map[string]struct{}{}
+	for _, host := range snapshot.Hosts {
+		for _, m := range host.Machines {
+			ctx := strings.TrimSpace(m.Context)
+			if ctx != "" && ctx != "default" {
+				return true
+			}
+			if ctx != "" {
+				seen[ctx] = struct{}{}
+			}
+		}
+	}
+	return len(seen) > 1
+}
+
 // renderFleet prints each host and its machines; with owners, each machine's owner and its
 // owner's last-seen age too.
 func renderFleet(cmd *cobra.Command, options *globalOptions, snapshot dashboard.FleetSnapshot, owners []hostOwner) error {
 	out := cmd.OutOrStdout()
 	now := time.Now()
+	showContext := snapshotShowsContextColumn(snapshot)
 	for index, host := range snapshot.Hosts {
 		if index > 0 {
 			_, _ = fmt.Fprintln(out)
@@ -576,7 +616,11 @@ func renderFleet(cmd *cobra.Command, options *globalOptions, snapshot dashboard.
 			_, _ = fmt.Fprintf(out, "  no machines (run '%s up' in a project directory or '%s machine create <name>' to create one)\n", cliName, cliName)
 			continue
 		}
-		columns := []string{"MACHINE", "PROVIDER", "STATE", "IDLE", "FORGE", "TITLE"}
+		columns := []string{"MACHINE", "PROVIDER"}
+		if showContext {
+			columns = append(columns, "CONTEXT")
+		}
+		columns = append(columns, "STATE", "IDLE", "FORGE", "TITLE")
 		if owners != nil {
 			columns = append(columns, "OWNER", "LAST SEEN")
 		}
@@ -602,7 +646,11 @@ func renderFleet(cmd *cobra.Command, options *globalOptions, snapshot dashboard.
 			if instance != "" && !strings.Contains(displayName, "/") {
 				displayName = instance + "/" + displayName
 			}
-			cells := []string{displayName, item.Provider, state, idle, swVersion, item.Title}
+			cells := []string{displayName, item.Provider}
+			if showContext {
+				cells = append(cells, cmpOr(strings.TrimSpace(item.Context), "default"))
+			}
+			cells = append(cells, state, idle, swVersion, item.Title)
 			if owners != nil {
 				var o hostOwner
 				if index < len(owners) {
@@ -638,7 +686,11 @@ func renderFleet(cmd *cobra.Command, options *globalOptions, snapshot dashboard.
 			if options != nil && options.verbose {
 				_, _ = fmt.Fprintf(out, "\nAttention (%d):\n", len(nonAlert))
 				for _, issue := range nonAlert {
-					_, _ = fmt.Fprintf(out, "  [%s] %s: %s\n", issue.Severity, issue.Title, issue.Detail)
+					ctxTag := ""
+					if strings.TrimSpace(issue.Context) != "" {
+						ctxTag = " [" + strings.TrimSpace(issue.Context) + "]"
+					}
+					_, _ = fmt.Fprintf(out, "  [%s]%s %s: %s\n", issue.Severity, ctxTag, issue.Title, issue.Detail)
 					if issue.Hint != "" {
 						_, _ = fmt.Fprintf(out, "    hint: %s\n", issue.Hint)
 					}

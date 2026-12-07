@@ -78,9 +78,15 @@ impl Inner {
             payload["instance"] = json!(inst);
         }
         let body = payload.to_string();
-        let (response, _) = self
-            .session
-            .json("POST", "/v1/preview/url", Some(body.as_bytes()))?;
+        let extra_owned = self.context_headers();
+        let extra_refs: Vec<(&str, &str)> =
+            extra_owned.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let (response, _) = self.session.json_with_headers(
+            "POST",
+            "/v1/preview/url",
+            Some(body.as_bytes()),
+            &extra_refs,
+        )?;
         self.answered();
         let value = session::answer(&response)?;
         let envelope: PreviewEnvelope =

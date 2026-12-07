@@ -63,7 +63,12 @@ impl Inner {
             }
             None => format!("/v1/operations/{}", escape(id)),
         };
-        let (response, _) = self.session.json("GET", &target, None)?;
+        let extra_owned = self.context_headers();
+        let extra_refs: Vec<(&str, &str)> =
+            extra_owned.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let (response, _) = self
+            .session
+            .json_with_headers("GET", &target, None, &extra_refs)?;
         self.answered();
         let mut op = operation_record(String::from_utf8_lossy(&response.body).into_owned())?;
         if hydrate_max_bytes.is_some() && op.terminal {
