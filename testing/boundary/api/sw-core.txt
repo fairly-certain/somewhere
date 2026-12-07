@@ -36,6 +36,7 @@ sw_core::Catalogue: trait Catalogue: Send + Sync + fmt::Debug
 sw_core::Catalogue: trait item fn carry<'a>(&'a self, daemon: &'a Daemon, owner: &'a str, intent: Intent) -> CarryFuture<'a> (provided)
 sw_core::Catalogue: trait item fn has_remote_rows(&self, _view: &str) -> bool (provided)
 sw_core::Catalogue: trait item fn part<'a>(&'a self, daemon: &'a Daemon, view: &'a str, now: Timestamp) -> PartFuture<'a>
+sw_core::Catalogue: trait item fn peer_owned_resources(&self) -> std::collections::BTreeMap<String, String> (provided)
 sw_core::Catalogue: trait item fn relay(&self, owner: &str) -> Result<Arc<dyn OutputReader>, Refusal>
 sw_core::Catalogue: trait item fn remote<'a>(&'a self, daemon: &'a Daemon, id: OperationId) -> RemoteFuture<'a> (provided)
 sw_core::Catalogue: trait item fn remote_changes(&self) -> Option<tokio::sync::watch::Receiver<()>> (provided)
@@ -141,6 +142,7 @@ sw_core::Daemon: impl Daemon :: fn hints(&self) -> &sw_kernel::next::Hints
 sw_core::Daemon: impl Daemon :: fn info(&self) -> &DaemonInfo
 sw_core::Daemon: impl Daemon :: fn load(&self) -> Load
 sw_core::Daemon: impl Daemon :: fn now(&self) -> Timestamp
+sw_core::Daemon: impl Daemon :: fn peer_owned_resources(&self) -> std::collections::BTreeMap<String, String>
 sw_core::Daemon: impl Daemon :: fn queued(&self) -> usize
 sw_core::Daemon: impl Daemon :: fn registry(&self) -> &Registry
 sw_core::Daemon: impl Daemon :: fn remote_changes(&self) -> Option<tokio::sync::watch::Receiver<()>>
