@@ -135,8 +135,8 @@ pub(crate) const EVIDENCE_KIND_GUEST_ROLLED_BACK: &str = "guest.upgrade.rolled_b
 const GUEST_AGENT_SECTION: &str = ".sw.guestd";
 const GUEST_AGENT_IDENTITY: &[u8] = b"somewhere:sw-guestd:protocol=1";
 
-const OFFICIAL_TRUST_ROOTS_JSON: &str =
-    include_str!("../../../clients/cli/pkg/updater/official_trust_roots.json");
+mod trust_roots;
+use trust_roots::{EvaluatedSigner, load_signers};
 
 #[derive(Debug, Clone, Deserialize)]
 pub(crate) struct ReleaseManifest {
@@ -158,44 +158,6 @@ pub(crate) struct ComponentRelease {
     pub(crate) binary: String,
     pub(crate) binary_sha256: String,
     pub(crate) size: i64,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-struct TrustRootsConfig {
-    #[serde(default)]
-    schema_version: u32,
-    #[serde(default)]
-    namespace: String,
-    #[serde(default)]
-    supported_algorithms: Vec<String>,
-    #[serde(default)]
-    rotation_policy: RotationPolicy,
-    #[serde(default)]
-    signers: Vec<TrustRootSigner>,
-}
-
-#[derive(Debug, Clone, Default, Deserialize)]
-struct RotationPolicy {
-    #[serde(default)]
-    revoked_key_ids: Vec<String>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-struct TrustRootSigner {
-    #[serde(default)]
-    key_id: String,
-    #[serde(default)]
-    principal: String,
-    #[serde(default)]
-    algorithm: Option<String>,
-    #[serde(default)]
-    status: String,
-    #[serde(default)]
-    valid_from: String,
-    #[serde(default)]
-    valid_until: String,
-    #[serde(default)]
-    allowed_signer: String,
 }
 
 #[derive(Debug, Clone)]
@@ -224,14 +186,6 @@ pub(crate) struct UpgradeEvidence {
     pub(crate) target: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) boot_id: Option<String>,
-}
-
-struct EvaluatedSigner {
-    principal: String,
-    key: ssh_key::PublicKey,
-    revoked: bool,
-    expired: bool,
-    reason: String,
 }
 
 pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
@@ -469,218 +423,6 @@ fn is_sha256_hex(value: &str) -> bool {
         && value
             .bytes()
             .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-}
-
-fn load_signers(
-    trust_roots: Option<&Value>,
-    now: Timestamp,
-) -> Result<Vec<EvaluatedSigner>, String> {
-    match trust_roots {
-        None => parse_trust_roots_json(OFFICIAL_TRUST_ROOTS_JSON, now),
-        Some(Value::Object(_)) => {
-            let text = serde_json::to_string(trust_roots.expect("object"))
-                .map_err(|e| format!("invalid trust_roots JSON: {e}"))?;
-            parse_trust_roots_json(&text, now)
-        }
-        Some(Value::String(raw)) => {
-            let trimmed = raw.trim();
-            if trimmed.starts_with('{') {
-                parse_trust_roots_json(trimmed, now)
-            } else if trimmed.starts_with('/') && !trimmed.contains('\n') {
-                let contents = std::fs::read_to_string(trimmed)
-                    .map_err(|e| format!("cannot read trust_roots path {trimmed}: {e}"))?;
-                if contents.trim_start().starts_with('{') {
-                    parse_trust_roots_json(&contents, now)
-                } else {
-                    Ok(parse_allowed_signers(&contents))
-                }
-            } else {
-                Ok(parse_allowed_signers(trimmed))
-            }
-        }
-        Some(_) => Err("trust_roots must be a JSON object or allowed_signers text".into()),
-    }
-}
-
-fn parse_trust_roots_json(text: &str, now: Timestamp) -> Result<Vec<EvaluatedSigner>, String> {
-    let cfg: TrustRootsConfig =
-        serde_json::from_str(text).map_err(|e| format!("cannot parse trust_roots config: {e}"))?;
-    if cfg.schema_version != 1 {
-        return Err(format!(
-            "unsupported trust_roots schema_version {} (expected 1)",
-            cfg.schema_version
-        ));
-    }
-    if cfg.namespace != RELEASE_NAMESPACE {
-        return Err(format!(
-            "trust_roots namespace {:?} does not match {:?}",
-            cfg.namespace, RELEASE_NAMESPACE
-        ));
-    }
-    let mut out = Vec::new();
-    for entry in cfg.signers {
-        if let Some(ref declared) = entry.algorithm
-            && !declared.is_empty()
-            && !cfg.supported_algorithms.is_empty()
-            && !cfg.supported_algorithms.iter().any(|a| a == declared)
-        {
-            return Err(format!(
-                "trust root {:?} declares unsupported algorithm {:?}",
-                entry.key_id, declared
-            ));
-        }
-        let parsed_entries = parse_allowed_signers(&entry.allowed_signer);
-        if parsed_entries.is_empty() {
-            if !entry.allowed_signer.trim().is_empty() {
-                return Err(format!(
-                    "trust root {:?} has unparseable or out-of-namespace allowed_signer",
-                    entry.key_id
-                ));
-            }
-            continue;
-        }
-        if parsed_entries.len() != 1 {
-            return Err(format!(
-                "trust root {:?} must declare exactly one allowed_signer entry (got {})",
-                entry.key_id,
-                parsed_entries.len()
-            ));
-        }
-        for parsed in parsed_entries {
-            let parsed_alg = parsed.key.algorithm();
-            let key_alg = parsed_alg.as_str();
-            if let Some(ref declared) = entry.algorithm
-                && !declared.is_empty()
-                && declared != key_alg
-            {
-                return Err(format!(
-                    "trust root {:?} declares algorithm {:?} but key type is {:?}",
-                    entry.key_id, declared, key_alg
-                ));
-            }
-            if !cfg.supported_algorithms.is_empty()
-                && !cfg.supported_algorithms.iter().any(|a| a == key_alg)
-            {
-                return Err(format!(
-                    "trust root {:?} key algorithm {:?} is not in supported_algorithms",
-                    entry.key_id, key_alg
-                ));
-            }
-            let revoked = entry.status == "revoked"
-                || cfg.rotation_policy.revoked_key_ids.contains(&entry.key_id);
-            let mut expired = false;
-            let mut reason = if revoked {
-                format!("key_id {} status={}", entry.key_id, entry.status)
-            } else {
-                String::new()
-            };
-            if !revoked
-                && let Some(why) = outside_window(&entry.valid_from, &entry.valid_until, now)
-            {
-                expired = true;
-                reason = why;
-            }
-            let principal = if entry.principal.is_empty() {
-                parsed.principal
-            } else {
-                entry.principal.clone()
-            };
-            out.push(EvaluatedSigner {
-                principal,
-                key: parsed.key,
-                revoked,
-                expired,
-                reason,
-            });
-        }
-    }
-    Ok(out)
-}
-
-fn outside_window(valid_from: &str, valid_until: &str, now: Timestamp) -> Option<String> {
-    if !valid_from.is_empty() {
-        let from: Timestamp = match valid_from.parse() {
-            Ok(ts) => ts,
-            Err(_) => return Some(format!("invalid valid_from {valid_from:?}")),
-        };
-        if now < from {
-            return Some(format!("not valid until {from}"));
-        }
-    }
-    if !valid_until.is_empty() {
-        let until: Timestamp = match valid_until.parse() {
-            Ok(ts) => ts,
-            Err(_) => return Some(format!("invalid valid_until {valid_until:?}")),
-        };
-        if now > until {
-            return Some(format!("expired at {until}"));
-        }
-    }
-    None
-}
-
-fn parse_allowed_signers(text: &str) -> Vec<EvaluatedSigner> {
-    text.lines().filter_map(parse_allowed_signer_line).collect()
-}
-
-fn parse_allowed_signer_line(line: &str) -> Option<EvaluatedSigner> {
-    let line = line.trim();
-    if line.is_empty() || line.starts_with('#') {
-        return None;
-    }
-    let (principals, rest) = line.split_once(char::is_whitespace)?;
-    let mut rest = rest.trim_start();
-    if !rest.starts_with("ssh-")
-        && !rest.starts_with("ecdsa-")
-        && !rest.starts_with("sk-")
-        && !rest.starts_with("ml-dsa-")
-    {
-        let (options, after) = split_options(rest)?;
-        for option in options {
-            let (name, value) = option.split_once('=').unwrap_or((option.as_str(), ""));
-            match name.to_ascii_lowercase().as_str() {
-                "cert-authority" => return None,
-                "namespaces" => {
-                    let value = value.trim_matches('"');
-                    if !value.split(',').any(|n| n.trim() == RELEASE_NAMESPACE) {
-                        return None;
-                    }
-                }
-                _ => {}
-            }
-        }
-        rest = after;
-    }
-    let key = ssh_key::PublicKey::from_openssh(rest).ok()?;
-    let principal = principals.split(',').find(|p| !p.is_empty())?.to_owned();
-    Some(EvaluatedSigner {
-        principal,
-        key,
-        revoked: false,
-        expired: false,
-        reason: String::new(),
-    })
-}
-
-fn split_options(text: &str) -> Option<(Vec<String>, &str)> {
-    let mut options = Vec::new();
-    let mut current = String::new();
-    let mut quoted = false;
-    for (at, c) in text.char_indices() {
-        match c {
-            '"' => {
-                quoted = !quoted;
-                current.push(c);
-            }
-            ',' if !quoted => options.push(std::mem::take(&mut current)),
-            c if c.is_whitespace() && !quoted => {
-                options.push(current);
-                return Some((options, text.get(at..)?.trim_start()));
-            }
-            c => current.push(c),
-        }
-    }
-    None
 }
 
 #[cfg(test)]
