@@ -22,11 +22,12 @@ use sw_kernel::{CapabilityName, DaemonIdentity, EffectFuture, Intent, IntentKey,
 use tokio::io::{AsyncRead, AsyncWrite};
 
 use super::host::{ParsedHost, strip_broad_cookie_domains};
-use super::proxy::{Change, Slot, WebProxy, bind};
+use super::proxy::{Change, Slot, State, WebProxy, bind};
 
 impl WebProxy {
     pub(crate) fn attach_peer_dialer(&self, dialer: Arc<dyn PeerDialer>) {
         let _ = self.peer_dialer.set(dialer);
+        self.sync_peer_ports();
     }
 
     pub(crate) fn attach_cloud_resolver(&self, resolver: Arc<dyn CloudResolver>) {
@@ -42,6 +43,36 @@ impl WebProxy {
         let port = self.mux_port_configured()?;
         let state = self.state();
         matches!(state.mux_slot, Some(Slot::Bound)).then_some(port)
+    }
+
+    /// Collects every direct-bind loopback port wanted by local machines and running replicated
+    /// Tailnet peer endpoints.
+    pub(super) fn wanted_ports(&self, state: &State) -> std::collections::BTreeSet<u16> {
+        let mut wanted: std::collections::BTreeSet<u16> = state
+            .known
+            .values()
+            .flat_map(|k| k.routes.iter().flatten().map(|r| r.port))
+            .collect();
+        if let Some(dialer) = self.peer_dialer.get() {
+            wanted.extend(
+                dialer
+                    .peer_endpoint_ports()
+                    .into_iter()
+                    .filter(|p| *p >= 1024),
+            );
+        }
+        wanted
+    }
+
+    /// Reconciles loopback port bindings against currently known local routes and replicated
+    /// running Tailnet peer endpoints without waiting for the next local machine poll.
+    pub(crate) fn sync_peer_ports(&self) {
+        if !self.serving() {
+            return;
+        }
+        let mut state = self.state();
+        let wanted = self.wanted_ports(&state);
+        self.reconcile(&mut state, &wanted);
     }
 
     /// Ensures loopback listeners are open on `port` for on-demand peer or cloud proxying.
@@ -93,6 +124,12 @@ pub(crate) trait PeerDialer: Send + Sync {
         None
     }
 
+    /// Returns the guest ports (`>= 1024`) currently advertised by running replicated peer
+    /// endpoints so `WebProxy` can bind direct loopback listeners without local VMs.
+    fn peer_endpoint_ports(&self) -> Vec<u16> {
+        Vec::new()
+    }
+
     /// Opens an authenticated `Upgrade: sw-tcp` stream to `(owner, machine, port)`.
     fn dial_peer(
         &self,
@@ -115,6 +152,10 @@ impl PeerDialer for FederationPeerDialer {
 
     fn endpoint_generation(&self, owner: &str, machine: &str, port: u16) -> Option<String> {
         self.0.peer_endpoint_generation(owner, machine, port)
+    }
+
+    fn peer_endpoint_ports(&self) -> Vec<u16> {
+        self.0.peer_endpoint_ports()
     }
 
     fn dial_peer(

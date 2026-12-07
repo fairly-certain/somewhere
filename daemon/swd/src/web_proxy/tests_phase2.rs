@@ -19,6 +19,7 @@ struct FakePeerDialer {
     owner_id: String,
     backend_port: u16,
     expected_generation: Option<String>,
+    peer_ports: Mutex<Vec<u16>>,
     calls: Mutex<Vec<DialCall>>,
 }
 
@@ -33,6 +34,10 @@ impl PeerDialer for FakePeerDialer {
         (owner == self.owner_id)
             .then(|| self.expected_generation.clone())
             .flatten()
+    }
+
+    fn peer_endpoint_ports(&self) -> Vec<u16> {
+        self.peer_ports.lock().unwrap().clone()
     }
 
     fn dial_peer(
@@ -127,6 +132,7 @@ async fn peer_tunnel_routes_sw_localhost_and_mux_hosts_with_cookie_guard() {
         owner_id: "dmn_linux".into(),
         backend_port: remote_port,
         expected_generation: Some("res_fc_int-remote:42".into()),
+        peer_ports: Mutex::new(Vec::new()),
         calls: Mutex::new(Vec::new()),
     });
     let (base, _, _) = world(Vec::new(), false);
@@ -296,6 +302,7 @@ async fn peer_and_cloud_upstreams_never_see_client_identity_headers_or_grant_cre
         owner_id: "dmn_linux".into(),
         backend_port: port,
         expected_generation: None,
+        peer_ports: Mutex::new(Vec::new()),
         calls: Mutex::new(Vec::new()),
     }));
     proxy.attach_cloud_resolver(Arc::new(FakeCloudResolver {
@@ -556,4 +563,83 @@ async fn stopped_machine_serves_wake_interstitial_on_get_without_waking_and_wake
     .await;
     assert!(ok_wake.starts_with("HTTP/1.1 303"), "{ok_wake}");
     assert_eq!(wake.started.lock().unwrap().as_slice(), &["int-stopped"]);
+}
+
+#[tokio::test]
+async fn peer_endpoint_ports_auto_bind_route_and_unbind_without_local_machines() {
+    // Fake remote guest backend.
+    let remote = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let backend_port = remote.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = remote.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let _ = s.read(&mut buf).await;
+                let body = "PEER_DIRECT_OK";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    // Reserve a free loopback port, then drop the probe so WebProxy can bind it directly.
+    let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let direct_port = probe.local_addr().unwrap().port();
+    drop(probe);
+
+    let dialer = Arc::new(FakePeerDialer {
+        peer_label: "actuallymaybe-linux".into(),
+        owner_id: "dmn_linux".into(),
+        backend_port,
+        expected_generation: Some("res_fc_int-9758:1".into()),
+        peer_ports: Mutex::new(vec![direct_port]),
+        calls: Mutex::new(Vec::new()),
+    });
+
+    // Zero local machines, serving enabled: peer ports must bind automatically and serve requests.
+    let (base, _, _) = world(Vec::new(), true);
+    let proxy = Arc::new(base.with_loopback_guests());
+    proxy
+        .serve_while(async {
+            proxy.attach_peer_dialer(dialer.clone());
+            assert!(
+                proxy.status().ports.contains(&direct_port),
+                "attach_peer_dialer must proactively bind running peer ports: {:?}",
+                proxy.status().ports
+            );
+
+            // Give the serving loop a beat to install the opened listener.
+            tokio::task::yield_now().await;
+            let addr = std::net::SocketAddr::from(([127, 0, 0, 1], direct_port));
+            let reply = raw_http(
+                addr,
+                &format!(
+                    "GET / HTTP/1.1\r\nHost: int-9758.actuallymaybe-linux.sw.localhost:{direct_port}\r\nConnection: close\r\n\r\n"
+                ),
+            )
+            .await;
+            assert!(reply.starts_with("HTTP/1.1 200 OK"), "{reply}");
+            assert!(reply.contains("PEER_DIRECT_OK"), "{reply}");
+
+            // Subsequent local settle with zero local machines must keep the peer port bound.
+            let status = proxy.refresh(&files(&[]), false).await;
+            assert!(
+                status.ports.contains(&direct_port),
+                "settle with zero local machines must keep running peer ports bound: {:?}",
+                status.ports
+            );
+
+            // Stopping the remote VM (no longer advertised) closes the direct listener cleanly.
+            dialer.peer_ports.lock().unwrap().clear();
+            let snap = proxy.ingress_snapshot("mac-local");
+            assert!(
+                !snap.ports.contains(&direct_port),
+                "stopped peer endpoint port must be closed on reconcile: {:?}",
+                snap.ports
+            );
+        })
+        .await;
 }

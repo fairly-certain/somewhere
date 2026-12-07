@@ -243,6 +243,42 @@ impl Federation {
         fallback
     }
 
+    /// Returns sorted distinct guest ports (`>= 1024`) currently advertised by running
+    /// replicated peer endpoints in folded `endpoints` Views so `WebProxy` can proactively
+    /// bind direct loopback listeners for `<machine>.<peer>.sw.localhost:<port>`.
+    pub fn peer_endpoint_ports(&self) -> Vec<u16> {
+        self.replicas.load();
+        let mut ports = std::collections::BTreeSet::new();
+        let per_replica = self.replicas.each(|replica| {
+            let (_, latest) = replica.fold().view("endpoints")?;
+            let mut found = Vec::new();
+            for (_, row, _) in latest.rows(Timestamp::UNIX_EPOCH) {
+                let running = row
+                    .current
+                    .get("state")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| s.eq_ignore_ascii_case("running"));
+                if !running {
+                    continue;
+                }
+                if let Some(port) = row
+                    .current
+                    .get("port")
+                    .and_then(Value::as_u64)
+                    .and_then(|p| u16::try_from(p).ok())
+                    .filter(|p| *p >= 1024)
+                {
+                    found.push(port);
+                }
+            }
+            Some(found)
+        });
+        for found in per_replica.into_iter().flatten() {
+            ports.extend(found);
+        }
+        ports.into_iter().collect()
+    }
+
     /// Slices one paged catalogue View directly from the cached merged snapshot in
     /// O(page_size) with O(1) omission accounting.
     pub fn catalogue_page(

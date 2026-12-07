@@ -332,6 +332,7 @@ impl WebProxy {
     /// Produces an abstract `IngressSnapshot` (zero hardcoded `.localhost` URL strings) for
     /// `ingress.observe.v1` and the `endpoints` View.
     pub(crate) fn ingress_snapshot(&self, authority: &str) -> IngressSnapshot {
+        self.sync_peer_ports();
         let state = self.state();
         let (mux_port, mux_conflict) = match (self.mux_port_configured(), &state.mux_slot) {
             (Some(port), Some(Slot::Bound)) => (Some(port), None),

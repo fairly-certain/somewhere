@@ -414,11 +414,7 @@ impl WebProxy {
         }
         state.duplicates = duplicates;
         state.unlisted = listing.failed.clone();
-        let wanted: BTreeSet<u16> = state
-            .known
-            .values()
-            .flat_map(|k| k.routes.iter().flatten().map(|r| r.port))
-            .collect();
+        let wanted = self.wanted_ports(&state);
         if self.serving {
             self.reconcile(&mut state, &wanted);
         }
@@ -426,7 +422,7 @@ impl WebProxy {
 
     /// Binds the wanted ports not yet bound, tries a conflicting one again, and closes the
     /// ones no machine wants.
-    fn reconcile(&self, state: &mut State, wanted: &BTreeSet<u16>) {
+    pub(super) fn reconcile(&self, state: &mut State, wanted: &BTreeSet<u16>) {
         for port in wanted {
             if state.slots.get(port) == Some(&Slot::Bound) {
                 continue;
