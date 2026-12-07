@@ -639,7 +639,10 @@ impl Api for Transport {
                 Err(refusal) => return refuse!(GetViewResponse, refusal),
             },
         };
-        let arguments = views::query_arguments(&query);
+        let mut arguments = views::query_arguments(&query);
+        if caller.all_contexts {
+            arguments.insert("all_contexts".into(), "true".into());
+        }
         if name == "daemon" {
             if let Err(refusal) =
                 views::validate_query_arguments(&self.daemon, "daemon", &arguments).await
@@ -752,7 +755,7 @@ impl Api for Transport {
             s.registry.clone(),
             s.config,
             Subject::All,
-            caller.context,
+            (!caller.all_contexts).then_some(caller.context),
             view,
             start,
         ))
@@ -805,7 +808,7 @@ impl Api for Transport {
                 s.registry.clone(),
                 s.config,
                 Subject::Operation(id),
-                caller.context,
+                Some(caller.context),
                 "operation".into(),
                 start,
             )),

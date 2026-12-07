@@ -130,6 +130,32 @@ fn derives_deduplicates_and_suppresses_issues_deterministically() {
 }
 
 #[test]
+fn machine_issues_preserve_owning_context_label() {
+    let input = IssuesInput {
+        local_daemon_id: "dmn_local".into(),
+        machines_rows: vec![json!({
+            "source": "firecracker",
+            "owner": "dmn_local",
+            "reachable": true,
+            "current": {
+                "host": "workstation",
+                "machine": "int-9758",
+                "provider_instance": "firecracker",
+                "context": "vsware",
+                "observed": "running",
+                "guest_update_available": true,
+                "fleet": {"name": "int-9758"}
+            }
+        })],
+        ..IssuesInput::default()
+    };
+    let issues = derive_issues(&input);
+    assert_eq!(issues.len(), 1);
+    assert_eq!(issues[0].context.as_deref(), Some("vsware"));
+    assert_eq!(issues[0].machine.as_deref(), Some("firecracker/int-9758"));
+}
+
+#[test]
 fn healthy_fleet_produces_zero_issues() {
     let input = IssuesInput {
         local_daemon_id: "dmn_local".into(),

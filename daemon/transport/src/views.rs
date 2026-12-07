@@ -256,12 +256,26 @@ pub async fn read(
     live: Option<&dyn crate::server::Readiness>,
 ) -> Result<Value, Refusal> {
     validate_query_arguments(daemon, &query.name, &query.arguments).await?;
+    let all_contexts = query
+        .arguments
+        .get("all_contexts")
+        .map(|raw| crate::context::parse_all_contexts_flag(raw))
+        .transpose()?
+        .unwrap_or(false);
+    if all_contexts && reader.delegation.is_some() {
+        return Err(Refusal::new(
+            Code::Failed,
+            crate::context::SW_REQUEST_CONTEXT,
+            "delegated runs cannot read Views across all contexts",
+        ));
+    }
     let page = if query.name == "export" {
         export_page(daemon, &query).await?
     } else if query.name == crate::issues::VIEW {
-        crate::issues::issues_page(daemon, reader, &query, live).await?
+        crate::issues::issues_page(daemon, reader, &query, live, all_contexts).await?
     } else {
         let mut arguments = query.arguments.clone();
+        arguments.remove("all_contexts");
         let refresh_now = arguments
             .remove("refresh")
             .map(|raw| parse_refresh_flag(&raw))
@@ -312,10 +326,12 @@ pub async fn read(
         if query.name == "peers" {
             crate::mapping::peers(&mut page);
         }
-        if matches!(
-            query.name.as_str(),
-            "machines" | "machine-summary" | "endpoints"
-        ) {
+        if !all_contexts
+            && matches!(
+                query.name.as_str(),
+                "machines" | "machine-summary" | "endpoints"
+            )
+        {
             filter_rows_for_context(&mut page.rows, &query.context);
         }
         page

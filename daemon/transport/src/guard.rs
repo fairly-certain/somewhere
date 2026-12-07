@@ -223,6 +223,7 @@ pub struct Caller {
     pub principal: Principal,
     pub peer: Peer,
     pub context: ContextId,
+    pub(crate) all_contexts: bool,
     pub(crate) socket: Option<SocketBuf>,
 }
 
@@ -284,6 +285,7 @@ pub async fn guard(
         principal: owner.principal.clone(),
         peer,
         context: ContextId::default(),
+        all_contexts: false,
         socket: connection.socket,
     });
     next.run(request).await.into_response()

@@ -216,7 +216,7 @@ async fn build_snapshot(
         read_view_rows(daemon, "updates", principal.clone()),
         read_view_rows(daemon, "decisions", principal.clone()),
         read_view_rows(daemon, "notifications", principal),
-        crate::issues::issues_page(daemon, &reader, &issues_query, live_readiness),
+        crate::issues::issues_page(daemon, &reader, &issues_query, live_readiness, true),
     );
     let issues = issues_res.map(|p| p.rows).unwrap_or_default();
     json!({
@@ -258,7 +258,7 @@ async fn api_events(State(state): State<Arc<UiState>>) -> Response {
         s.registry.clone(),
         s.config,
         Subject::All,
-        sw_kernel::ContextId::default(),
+        None,
         "updates".into(),
         start,
     );

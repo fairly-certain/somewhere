@@ -102,6 +102,7 @@ pub(super) fn collect_alert_issues(
             severity: normalize_severity(&a.severity, SEVERITY_CRITICAL).into(),
             host: None,
             machine: None,
+            context: None,
             title,
             detail: a.message,
             hint: non_empty(Some(&a.hint)),
@@ -145,6 +146,7 @@ pub(super) fn collect_readiness_issues(readiness_rows: &[Value], raw: &mut Vec<I
             host: None,
             machine: (subject != "daemon" && subject != "vpn" && subject != "machine")
                 .then(|| subject.to_owned()),
+            context: None,
             title,
             detail: detail.to_owned(),
             hint: extract_fix_hint(current.get("fix")),
@@ -192,6 +194,7 @@ pub(super) fn collect_provider_issues(input: &IssuesInput, raw: &mut Vec<IssueRo
             severity: SEVERITY_WARN.into(),
             host,
             machine: None,
+            context: None,
             title: format!("provider {instance}: {health}"),
             detail,
             hint: Some("sw provider list --refresh".into()),

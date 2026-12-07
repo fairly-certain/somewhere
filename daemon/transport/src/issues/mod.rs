@@ -49,6 +49,8 @@ pub struct IssueRow {
     pub host: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub machine: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context: Option<String>,
     pub title: String,
     pub detail: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -152,6 +154,7 @@ pub async fn issues_page(
     reader: &Reader,
     query: &Query,
     live: Option<&dyn crate::server::Readiness>,
+    all_contexts: bool,
 ) -> Result<ViewPage, Refusal> {
     let (
         mut machines_page,
@@ -171,7 +174,7 @@ pub async fn issues_page(
         read_optional_view(daemon, reader, &query.context, "peers"),
     );
 
-    if let Some(page) = machines_page.as_mut() {
+    if !all_contexts && let Some(page) = machines_page.as_mut() {
         crate::views::filter_rows_for_context(&mut page.rows, &query.context);
     }
     if let Some(page) = readiness_page.as_mut() {

@@ -22,6 +22,8 @@ use crate::guard::Caller;
 
 /// HTTP header naming the Context a request executes in.
 pub const CONTEXT_HEADER: &str = "X-Sw-Context";
+/// HTTP header allowing the human socket owner to read cross-context overviews.
+pub const ALL_CONTEXTS_HEADER: &str = "X-Sw-All-Contexts";
 
 /// Refusal reason for invalid or conflicting Context selectors.
 pub const SW_REQUEST_CONTEXT: Reason = Reason::new("SW_REQUEST_CONTEXT");
@@ -223,15 +225,33 @@ pub fn merge_context(
     resolve_and_validate_context(http, payload, session, None).map(|(ctx, _)| ctx)
 }
 
-/// Extracts and strips any `context=` parameter from `uri`'s query string so generated
-/// `#[serde(deny_unknown_fields)]` query extractors accept `?context=<id>` cleanly.
+/// Parses a boolean `all_contexts` selector (`true`/`1` or `false`/`0`).
+pub(crate) fn parse_all_contexts_flag(raw: &str) -> Result<bool, Refusal> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" => Ok(true),
+        "0" | "false" | "no" | "" => Ok(false),
+        other => Err(bad_context(format!(
+            "all_contexts must be true/false or 1/0, got {other:?}"
+        ))),
+    }
+}
+
+/// Extracts and strips `context=` and `all_contexts=` from `uri`'s query string so generated
+/// `#[serde(deny_unknown_fields)]` query extractors accept them cleanly.
 pub fn strip_query_context(
     uri: &axum::http::Uri,
 ) -> Result<(Option<String>, Option<axum::http::Uri>), Refusal> {
+    strip_query_context_and_all(uri).map(|(ctx, _, u)| (ctx, u))
+}
+
+fn strip_query_context_and_all(
+    uri: &axum::http::Uri,
+) -> Result<(Option<String>, bool, Option<axum::http::Uri>), Refusal> {
     let Some(raw_query) = uri.query() else {
-        return Ok((None, None));
+        return Ok((None, false, None));
     };
     let mut found: Option<String> = None;
+    let mut all_contexts = false;
     let mut kept: Vec<(String, String)> = Vec::new();
     let mut stripped = false;
     for (k, v) in form_urlencoded::parse(raw_query.as_bytes()) {
@@ -247,12 +267,15 @@ pub fn strip_query_context(
             } else {
                 found = Some(value);
             }
+        } else if k == "all_contexts" {
+            stripped = true;
+            all_contexts |= parse_all_contexts_flag(&v)?;
         } else {
             kept.push((k.into_owned(), v.into_owned()));
         }
     }
     if !stripped {
-        return Ok((None, None));
+        return Ok((None, false, None));
     }
     let path = uri.path();
     let target = if kept.is_empty() {
@@ -265,7 +288,7 @@ pub fn strip_query_context(
     let parsed = target
         .parse::<axum::http::Uri>()
         .map_err(|e| bad_context(format!("invalid URI after stripping context: {e}")))?;
-    Ok((found, Some(parsed)))
+    Ok((found, all_contexts, Some(parsed)))
 }
 
 fn is_intent_post(method: &Method, path: &str) -> bool {
@@ -300,16 +323,40 @@ pub(crate) async fn resolve_request_context_with_allowed(
             }
         },
     };
-    let (query_ctx, new_uri) = match strip_query_context(request.uri()) {
+    let header_all = match request.headers().get(ALL_CONTEXTS_HEADER) {
+        None => false,
+        Some(value) => match value.to_str().map(parse_all_contexts_flag) {
+            Ok(Ok(v)) => v,
+            Ok(Err(refusal)) => return errors::raw(StatusCode::BAD_REQUEST, &refusal),
+            Err(_) => {
+                return errors::raw(
+                    StatusCode::BAD_REQUEST,
+                    &bad_context(format!("{ALL_CONTEXTS_HEADER} must be valid ASCII/UTF-8")),
+                );
+            }
+        },
+    };
+    let (query_ctx, query_all, new_uri) = match strip_query_context_and_all(request.uri()) {
         Ok(res) => res,
         Err(refusal) => return errors::raw(StatusCode::BAD_REQUEST, &refusal),
     };
+    let all_contexts = header_all || query_all;
     if let Some(uri) = new_uri {
         *request.uri_mut() = uri;
     }
 
+    let intent_post = is_intent_post(request.method(), request.uri().path());
+    if all_contexts && intent_post {
+        return errors::raw(
+            StatusCode::BAD_REQUEST,
+            &bad_context(
+                "all_contexts is only valid for read Views and event streams, never Intents",
+            ),
+        );
+    }
+
     let mut body_ctx: Option<String> = None;
-    if is_intent_post(request.method(), request.uri().path()) {
+    if intent_post {
         let (parts, body) = request.into_parts();
         let bytes = match axum::body::to_bytes(body, MAX_INSPECT_BODY).await {
             Ok(bytes) => bytes,
@@ -356,8 +403,15 @@ pub(crate) async fn resolve_request_context_with_allowed(
     {
         return errors::raw(StatusCode::BAD_REQUEST, &refusal);
     }
+    if all_contexts && explicit.0.is_some() {
+        return errors::raw(
+            StatusCode::BAD_REQUEST,
+            &bad_context("all_contexts cannot be combined with an explicit context selector"),
+        );
+    }
     if let Some(caller) = request.extensions_mut().get_mut::<Caller>() {
         caller.context = resolved;
+        caller.all_contexts = all_contexts;
     }
     request.extensions_mut().insert(explicit);
     next.run(request).await

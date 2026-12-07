@@ -14,6 +14,7 @@ const COMMON_META_ARGS: &[&str] = &[
     "offset",
     "context",
     "_context",
+    "all_contexts",
     "freshness",
     "max_age",
     "wait",
@@ -299,6 +300,9 @@ pub async fn validate_query_arguments(
         && arguments
             .get("refresh")
             .is_none_or(|raw| parse_refresh_flag(raw).is_ok())
+        && arguments
+            .get("all_contexts")
+            .is_none_or(|raw| crate::context::parse_all_contexts_flag(raw).is_ok())
     {
         return Ok(());
     }

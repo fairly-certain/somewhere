@@ -186,7 +186,7 @@ struct Follower {
     frames: Arc<Frames>,
     config: StreamConfig,
     subject: Subject,
-    context: ContextId,
+    context: Option<ContextId>,
     view: String,
     position: Seq,
     ready: VecDeque<(Seq, Bytes)>,
@@ -216,6 +216,9 @@ impl Follower {
     /// positively identified default-context daemon system Operation). Unknown or failed
     /// lookups are NEVER cached as global and are suppressed to prevent cross-context leaks.
     async fn visible_in_context(&mut self, entry: &Entry) -> bool {
+        let Some(target_ctx) = self.context.as_ref() else {
+            return true;
+        };
         if let EntryBody::Accepted(accepted) = &entry.body {
             let is_global =
                 matches!(accepted.principal, Principal::Daemon(_)) && accepted.context.is_default();
@@ -223,12 +226,12 @@ impl Follower {
             if self.op_contexts.len() >= MAX_OP_CONTEXT_CACHE {
                 self.op_contexts.clear();
             }
-            let visible = info.1 || info.0 == self.context;
+            let visible = info.1 || &info.0 == target_ctx;
             self.op_contexts.insert(entry.operation, info);
             return visible;
         }
         if let Some((ctx, is_global)) = self.op_contexts.get(&entry.operation) {
-            return *is_global || *ctx == self.context;
+            return *is_global || ctx == target_ctx;
         }
         if entry.operation == self.daemon.info().lifetime {
             return true;
@@ -242,7 +245,7 @@ impl Follower {
         if self.op_contexts.len() >= MAX_OP_CONTEXT_CACHE {
             self.op_contexts.clear();
         }
-        let visible = looked.1 || looked.0 == self.context;
+        let visible = looked.1 || &looked.0 == target_ctx;
         self.op_contexts.insert(entry.operation, looked);
         visible
     }
@@ -592,7 +595,7 @@ pub(crate) fn body(
     registry: Arc<StreamRegistry>,
     config: StreamConfig,
     subject: Subject,
-    context: ContextId,
+    context: Option<ContextId>,
     view: String,
     start: Start,
 ) -> Body {
@@ -692,7 +695,7 @@ mod tests {
             frames: Arc::new(Frames::new()),
             config: StreamConfig::default(),
             subject: Subject::All,
-            context: personal,
+            context: Some(personal),
             view: "machines".into(),
             position: Seq::ZERO,
             ready: VecDeque::new(),
