@@ -25,6 +25,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 mod health;
+mod host_diag;
 #[cfg(test)]
 pub(crate) use health::memory_pressure_row;
 
@@ -588,7 +589,8 @@ impl Execute for Check {
                     retryable: false,
                 });
             }
-            let (schedules_reading, failing_schedules) = self.schedules().await;
+            let ((schedules_reading, failing_schedules), host_diag_readings) =
+                tokio::join!(self.schedules(), host_diag::readings(&self.daemon));
             let mut readings = vec![
                 self.heartbeat().await,
                 self.installed_build().await,
@@ -601,15 +603,14 @@ impl Execute for Check {
                 self.ownership().await,
                 self.host_services(),
             ];
+            readings.extend(host_diag_readings);
             // The broker's step is listed only where access.yaml names a destination.
             if let Some(health) = &self.broker {
-                let (holds, detail) = (health.up(), health.detail());
-                let detail = if holds {
-                    detail
-                } else if detail.is_empty() {
-                    "sw-broker has not started yet; swd starts it with the daemon and again when it exits.".into()
-                } else {
-                    format!("sw-broker is down and swd starts it again: {detail}")
+                let (holds, raw) = (health.up(), health.detail());
+                let detail = match (holds, raw.is_empty()) {
+                    (true, _) => raw,
+                    (false, true) => "sw-broker has not started yet; swd starts it with the daemon and again when it exits.".into(),
+                    (false, false) => format!("sw-broker is down and swd starts it again: {raw}"),
                 };
                 readings.push(Reading::plain("broker", holds, detail));
             }

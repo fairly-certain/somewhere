@@ -38,6 +38,7 @@ const DEFAULT_FOLDED_ARGS: &[&str] = &[
 fn view_specific_args(view: &str) -> &'static [&'static str] {
     match view {
         "daemon" | "decisions" | "generations" | "ownership" | "modules" | "compute-brief" => &[],
+        "issues" => &["severity", "category", "host", "machine"],
         "operation" | "resume" => &["operation"],
         "operations" => &["after_seq", "states", "limit"],
         "export" => &["operation", "format"],
@@ -301,7 +302,7 @@ pub async fn validate_query_arguments(
     {
         return Ok(());
     }
-    let is_known = matches!(view_name, "daemon" | "export" | "evidence")
+    let is_known = matches!(view_name, "daemon" | "issues" | "export" | "evidence")
         || daemon
             .views()
             .await

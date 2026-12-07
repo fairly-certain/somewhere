@@ -190,12 +190,35 @@ async fn read_view_rows(daemon: &Daemon, view: &str, principal: Option<Principal
         .collect()
 }
 
-async fn build_snapshot(daemon: &Daemon, principal: Option<Principal>) -> Value {
+async fn build_snapshot(
+    daemon: &Daemon,
+    principal: Option<Principal>,
+    live_readiness: Option<&dyn crate::server::Readiness>,
+) -> Value {
     let info = daemon.info();
-    let peers = read_view_rows(daemon, "peers", principal.clone()).await;
-    let updates = read_view_rows(daemon, "updates", principal.clone()).await;
-    let decisions = read_view_rows(daemon, "decisions", principal.clone()).await;
-    let notifications = read_view_rows(daemon, "notifications", principal).await;
+    let reader = crate::views::Reader {
+        principal: principal.clone().unwrap_or(Principal::Daemon(info.id)),
+        delegation: None,
+    };
+    let issues_query = crate::views::Query {
+        name: crate::issues::VIEW.into(),
+        operation: None,
+        arguments: BTreeMap::new(),
+        budget: Budget {
+            rows: Some(200),
+            bytes: Some(65_536),
+        },
+        offset: 0,
+        context: Default::default(),
+    };
+    let (peers, updates, decisions, notifications, issues_res) = tokio::join!(
+        read_view_rows(daemon, "peers", principal.clone()),
+        read_view_rows(daemon, "updates", principal.clone()),
+        read_view_rows(daemon, "decisions", principal.clone()),
+        read_view_rows(daemon, "notifications", principal),
+        crate::issues::issues_page(daemon, &reader, &issues_query, live_readiness),
+    );
+    let issues = issues_res.map(|p| p.rows).unwrap_or_default();
     json!({
         "daemon": {
             "id": info.id.to_string(),
@@ -207,15 +230,21 @@ async fn build_snapshot(daemon: &Daemon, principal: Option<Principal>) -> Value 
         "updates": updates,
         "decisions": decisions,
         "notifications": notifications,
+        "issues": issues,
     })
 }
 
 async fn socket_snapshot(State(daemon): State<Daemon>) -> impl IntoResponse {
-    axum::Json(build_snapshot(&daemon, None).await)
+    axum::Json(build_snapshot(&daemon, None, None).await)
 }
 
 async fn api_snapshot(State(state): State<Arc<UiState>>) -> impl IntoResponse {
-    let snap = build_snapshot(&state.transport.daemon, Some(state.owner.principal.clone())).await;
+    let snap = build_snapshot(
+        &state.transport.daemon,
+        Some(state.owner.principal.clone()),
+        state.transport.readiness(),
+    )
+    .await;
     axum::Json(snap)
 }
 

@@ -142,10 +142,11 @@ impl Transport {
     }
 }
 
-/// The Views [`app`] serves itself rather than the kernel: `GET /v1/views/daemon` and the
-/// MCP export's `sw://views/daemon`. A composition that serves the kernel through `app`
-/// names them in `KernelConfig::served_beside`, so a refusal lists them among the Views.
-pub const VIEWS: &[&str] = &["daemon"];
+/// The Views [`app`] serves itself rather than the kernel: `GET /v1/views/daemon`,
+/// `GET /v1/views/issues`, and their MCP exports (`sw://views/daemon`, `sw://views/issues`).
+/// A composition that serves the kernel through `app` names them in
+/// `KernelConfig::served_beside`, so a refusal lists them among the Views.
+pub const VIEWS: &[&str] = &["daemon", crate::issues::VIEW];
 
 /// The routes behind the guard, with every other path answered as unknown.
 pub fn app(transport: Transport, owner: Owner) -> Router {

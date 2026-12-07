@@ -165,7 +165,7 @@ fn arguments_digest(query: &Query) -> Result<sw_digest::Digest<sw_digest::Payloa
 /// Hides inventory rows explicitly tagged with a Context other than `context` so
 /// cross-context machines/endpoints never leak across Context boundaries, while
 /// keeping legacy untagged (`context: null`) rows visible.
-fn filter_rows_for_context(rows: &mut Vec<Value>, context: &ContextId) {
+pub(crate) fn filter_rows_for_context(rows: &mut Vec<Value>, context: &ContextId) {
     let want = context.as_str();
     rows.retain(|row| {
         let row_ctx = row
@@ -258,6 +258,8 @@ pub async fn read(
     validate_query_arguments(daemon, &query.name, &query.arguments).await?;
     let page = if query.name == "export" {
         export_page(daemon, &query).await?
+    } else if query.name == crate::issues::VIEW {
+        crate::issues::issues_page(daemon, reader, &query, live).await?
     } else {
         let mut arguments = query.arguments.clone();
         let refresh_now = arguments

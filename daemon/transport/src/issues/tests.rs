@@ -1,0 +1,166 @@
+use serde_json::json;
+use sw_kernel::{Coverage, CoverageStatus, Freshness};
+
+use super::*;
+
+#[test]
+fn derives_deduplicates_and_suppresses_issues_deterministically() {
+    let mut input = IssuesInput {
+        local_daemon_id: "dmn_local".into(),
+        machines_coverage: vec![
+            Coverage {
+                source: "dmn_peer_dead".into(),
+                status: CoverageStatus::Unavailable,
+                freshness: Freshness::Stale,
+                complete: false,
+                observed_at: None,
+                received_at: None,
+                detail: Some("No heartbeat for 180 s; showing last known rows.".into()),
+            },
+            Coverage {
+                source: "firecracker".into(),
+                status: CoverageStatus::Checked,
+                freshness: Freshness::Current,
+                complete: true,
+                observed_at: None,
+                received_at: None,
+                detail: None,
+            },
+        ],
+        machines_rows: vec![
+            json!({
+                "source": "dmn_peer_dead/apple",
+                "owner": "dmn_peer_dead",
+                "reachable": false,
+                "current": {
+                    "host": "mac-studio",
+                    "machine": "peer-vm",
+                    "provider_instance": "apple",
+                    "observed": "running",
+                    "guest_update_available": true,
+                    "fleet": {"name": "peer-vm", "stuck": true}
+                }
+            }),
+            json!({
+                "source": "firecracker",
+                "owner": "dmn_local",
+                "reachable": true,
+                "current": {
+                    "host": "workstation",
+                    "machine": "stuck-vm",
+                    "provider_instance": "firecracker",
+                    "observed": "starting",
+                    "guest_update_available": true,
+                    "fleet": {"name": "stuck-vm", "stuck": true, "stuck_for": "5m"}
+                }
+            }),
+            json!({
+                "source": "firecracker",
+                "owner": "dmn_local",
+                "reachable": true,
+                "current": {
+                    "host": "workstation",
+                    "machine": "orphan-vm",
+                    "provider_instance": "firecracker",
+                    "observed": "running",
+                    "fleet": {"name": "orphan-vm", "unaccounted": true}
+                }
+            }),
+        ],
+        hosts_rows: vec![json!({
+            "source": "firecracker",
+            "current": {
+                "name": "workstation",
+                "backend": "firecracker",
+                "warning": "1 machine stuck in a transitional state"
+            }
+        })],
+        notifications_rows: vec![json!({
+            "alert": true,
+            "rule": "untracked",
+            "subject": "firecracker/orphan-vm",
+            "reason": "SW_UNTRACKED_CLOUD_RESOURCES",
+            "message": "Untracked VM firecracker/orphan-vm running"
+        })],
+        readiness_rows: vec![
+            json!({
+                "subject": "daemon",
+                "step": "tailnet",
+                "holds": false,
+                "detail": "swd runs without --tailnet: it serves no peer route, so it enrolls no peer."
+            }),
+            json!({
+                "subject": "daemon",
+                "step": "clock sync",
+                "holds": false,
+                "detail": "System clock offset is 2.400s (chrony), exceeding the 1.0s tolerance.",
+                "fix": {"kind": "settings", "title": "Resync clock", "args": ["sudo timedatectl set-ntp true"]}
+            }),
+            json!({
+                "subject": "daemon",
+                "step": "disk headroom",
+                "holds": false,
+                "detail": "120 MiB free on the store's volume, below its 256 MiB floor.",
+                "fix": {"kind": "settings", "args": ["df -h /state"]}
+            }),
+        ],
+        ..IssuesInput::default()
+    };
+    input
+        .peer_names
+        .insert("dmn_peer_dead".into(), "mac-studio".into());
+
+    let issues = derive_issues(&input);
+    let ids: Vec<&str> = issues.iter().map(|i| i.id.as_str()).collect();
+
+    assert_eq!(issues[0].severity, SEVERITY_CRITICAL);
+    assert_eq!(issues[0].category, CATEGORY_ALERT);
+    assert_eq!(issues[1].severity, SEVERITY_CRITICAL);
+    assert_eq!(issues[1].id, "readiness:daemon:disk headroom");
+
+    assert!(ids.contains(&"host:dmn_peer_dead:error"));
+    assert!(ids.contains(&"machine:workstation@firecracker:firecracker/stuck-vm:stuck"));
+    assert!(ids.contains(&"readiness:daemon:clock sync"));
+
+    assert!(!ids.iter().any(|id| id.contains("peer-vm")));
+    assert!(!ids.iter().any(|id| id.contains("guest-update")));
+    assert!(!ids.iter().any(|id| id.contains("unaccounted")));
+    assert!(!ids.iter().any(|id| id.ends_with(":warning")));
+    assert!(!ids.iter().any(|id| id.contains("tailnet")));
+}
+
+#[test]
+fn healthy_fleet_produces_zero_issues() {
+    let input = IssuesInput {
+        local_daemon_id: "dmn_local".into(),
+        machines_coverage: vec![Coverage {
+            source: "firecracker".into(),
+            status: CoverageStatus::Checked,
+            freshness: Freshness::Current,
+            complete: true,
+            observed_at: None,
+            received_at: None,
+            detail: None,
+        }],
+        machines_rows: vec![json!({
+            "source": "firecracker",
+            "owner": "dmn_local",
+            "reachable": true,
+            "current": {
+                "host": "workstation",
+                "machine": "dev-1",
+                "provider_instance": "firecracker",
+                "observed": "running",
+                "fleet": {"name": "dev-1", "version_status": "current"}
+            }
+        })],
+        readiness_rows: vec![json!({
+            "subject": "daemon",
+            "step": "clock sync",
+            "holds": true,
+            "detail": "System clock synchronized via chrony."
+        })],
+        ..IssuesInput::default()
+    };
+    assert!(derive_issues(&input).is_empty());
+}

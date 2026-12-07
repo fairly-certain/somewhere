@@ -34,6 +34,7 @@ mod fast;
 #[cfg(any(test, feature = "fuzz"))]
 pub mod fuzz;
 pub mod guard;
+pub mod issues;
 pub mod mapping;
 pub mod mcp;
 pub mod output;
