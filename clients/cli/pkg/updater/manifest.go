@@ -112,6 +112,7 @@ func HostComponents(platform string) []ComponentSpec {
 		return []ComponentSpec{
 			{Name: "somewhere", IsGo: true},
 			{Name: "sw", IsGo: true},
+			{Name: "sw-netd", IsGo: true},
 			{Name: "sw-vpnd", IsGo: true},
 			{Name: "sw-machined", Privileged: true, IsGo: true},
 			{Name: "swd"},
@@ -124,6 +125,7 @@ func HostComponents(platform string) []ComponentSpec {
 		return []ComponentSpec{
 			{Name: "somewhere", IsGo: true},
 			{Name: "sw", IsGo: true},
+			{Name: "sw-netd", IsGo: true},
 			{Name: "sw-vpnd", IsGo: true},
 			{Name: "sw-machined", IsGo: true},
 			{Name: "swd"},
