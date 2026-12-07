@@ -274,6 +274,90 @@ async fn provision_seed_repository(
     })
 }
 
+/// POSIX shell script that refreshes every git repository under `$HOME/workspace` and
+/// `$HOME/stack` using an ephemeral SSH `ControlMaster` socket and bounded parallel workers.
+///
+/// The first repository runs serially to warm the SSH `ControlMaster` connection without a
+/// thundering herd; the remaining repositories run in parallel (`xargs -P 8`, falling back to
+/// serial execution when `xargs -P` is unavailable). The `EXIT` trap tears down any live mux
+/// masters before removing the temporary directory so the background `ControlPersist` helper
+/// never holds guest stdout/stderr open.
+pub(crate) const REFRESH_REPOSITORIES_SCRIPT: &str = r#"set -eu
+branch="$1"
+mux_base="${TMPDIR:-/tmp}"
+if [ "${#mux_base}" -gt 40 ]; then
+  mux_base="/tmp"
+fi
+mux_dir=$(mktemp -d "$mux_base/swr.XXXXXX")
+list_file=$(mktemp "${TMPDIR:-/tmp}/sw-refresh-repos.XXXXXX")
+cleanup() {
+  if command -v ssh >/dev/null 2>&1; then
+    for s in "$mux_dir"/*; do
+      [ -S "$s" ] && ssh -S "$s" -O exit _ </dev/null >/dev/null 2>&1 || true
+    done
+  fi
+  rm -rf "$mux_dir" "$list_file"
+}
+trap cleanup EXIT
+
+if [ -z "${GIT_SSH_COMMAND:-}" ] && command -v ssh >/dev/null 2>&1; then
+  export GIT_SSH_COMMAND="ssh -o ControlMaster=auto -o ControlPersist=30s -o ControlPath=$mux_dir/%C"
+fi
+
+refresh_one() {
+  repo="$1"
+  target="$2"
+  git -C "$repo" fetch --no-tags --prune origin </dev/null >/dev/null 2>&1 || true
+  git -C "$repo" checkout -q "$target" </dev/null >/dev/null 2>&1 \
+    || git -C "$repo" checkout -q -t "origin/$target" </dev/null >/dev/null 2>&1 \
+    || true
+  cur=$(git -C "$repo" rev-parse --abbrev-ref HEAD 2>/dev/null || true)
+  if [ -n "$cur" ] && [ "$cur" != "HEAD" ]; then
+    git -C "$repo" merge -q --ff-only "origin/$cur" </dev/null >/dev/null 2>&1 || true
+  fi
+}
+
+for root in "$HOME/workspace" "$HOME/stack"; do
+  [ -d "$root" ] || continue
+  find "$root" -maxdepth 4 -name .git -not -path '*/node_modules/*' >>"$list_file" 2>/dev/null || true
+done
+
+[ -s "$list_file" ] || exit 0
+
+first_gitdir=""
+IFS= read -r first_gitdir <"$list_file" || true
+if [ -n "$first_gitdir" ]; then
+  refresh_one "$(dirname "$first_gitdir")" "$branch"
+fi
+
+total_count=$(wc -l <"$list_file" | tr -d ' \t\n')
+[ "${total_count:-0}" -gt 1 ] || exit 0
+
+worker='
+  branch="$1"
+  shift
+  for gitdir in "$@"; do
+    repo=$(dirname "$gitdir")
+    git -C "$repo" fetch --no-tags --prune origin </dev/null >/dev/null 2>&1 || true
+    git -C "$repo" checkout -q "$branch" </dev/null >/dev/null 2>&1 \
+      || git -C "$repo" checkout -q -t "origin/$branch" </dev/null >/dev/null 2>&1 \
+      || true
+    cur=$(git -C "$repo" rev-parse --abbrev-ref HEAD 2>/dev/null || true)
+    if [ -n "$cur" ] && [ "$cur" != "HEAD" ]; then
+      git -C "$repo" merge -q --ff-only "origin/$cur" </dev/null >/dev/null 2>&1 || true
+    fi
+  done
+'
+
+if printf 'a\0' | xargs -0 -P 2 -n 1 true >/dev/null 2>&1; then
+  tail -n +2 "$list_file" | tr '\n' '\0' | xargs -0 -P 8 -n 1 sh -c "$worker" _ "$branch"
+else
+  tail -n +2 "$list_file" | while IFS= read -r gitdir; do
+    [ -n "$gitdir" ] || continue
+    refresh_one "$(dirname "$gitdir")" "$branch"
+  done
+fi"#;
+
 /// Runs `Stage::Repositories`.
 pub(crate) async fn run_repositories(
     executor: &dyn Executor,
@@ -285,22 +369,6 @@ pub(crate) async fn run_repositories(
     result.insert("machine".into(), json!(request.machine));
     if request.operation == LifecycleKind::Refresh {
         let branch = GuestProfile::branch_of(request);
-        let refresh_script = r#"set -eu
-branch="$1"
-for root in "$HOME/workspace" "$HOME/stack"; do
-  [ -d "$root" ] || continue
-  find "$root" -maxdepth 4 -name .git -not -path '*/node_modules/*' | while IFS= read -r gitdir; do
-    repo=$(dirname "$gitdir")
-    git -C "$repo" fetch --prune origin >/dev/null 2>&1 || true
-    git -C "$repo" checkout -q "$branch" 2>/dev/null \
-      || git -C "$repo" checkout -q -t "origin/$branch" 2>/dev/null \
-      || true
-    cur=$(git -C "$repo" rev-parse --abbrev-ref HEAD 2>/dev/null || true)
-    if [ -n "$cur" ] && [ "$cur" != "HEAD" ]; then
-      git -C "$repo" merge -q --ff-only "origin/$cur" >/dev/null 2>&1 || true
-    fi
-  done
-done"#;
         guest_io::run_checked(
             executor,
             op,
@@ -308,7 +376,7 @@ done"#;
             vec![
                 "sh".into(),
                 "-c".into(),
-                refresh_script.into(),
+                REFRESH_REPOSITORIES_SCRIPT.into(),
                 "refresh-repos".into(),
                 branch.clone(),
             ],
@@ -468,4 +536,122 @@ pub(crate) async fn lookup_repositories(
             result,
         },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+    use std::process::Command;
+
+    use super::REFRESH_REPOSITORIES_SCRIPT;
+
+    fn run_git(dir: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {:?} in {} failed: {}",
+            args,
+            dir.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    }
+
+    #[test]
+    fn refresh_repositories_script_updates_multiple_repos_and_cleans_up() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let home = root.path().join("home");
+        let tmp = root.path().join("tmp");
+        let stack = home.join("stack");
+        std::fs::create_dir_all(&stack).expect("create stack dir");
+        std::fs::create_dir_all(&tmp).expect("create tmp dir");
+
+        let mut expected_heads = Vec::new();
+        for idx in 0..4 {
+            let name = format!("repo-{idx}");
+            let bare = root.path().join(format!("{name}.git"));
+            let seed = root.path().join(format!("{name}-seed"));
+            let clone = stack.join(&name);
+
+            std::fs::create_dir_all(&bare).expect("create bare");
+            run_git(&bare, &["init", "--bare", "-b", "main"]);
+
+            std::fs::create_dir_all(&seed).expect("create seed");
+            run_git(&seed, &["init", "-b", "main"]);
+            run_git(
+                &seed,
+                &["remote", "add", "origin", bare.to_str().expect("utf8")],
+            );
+            std::fs::write(seed.join("file.txt"), format!("v1-{idx}\n")).expect("write v1");
+            run_git(&seed, &["add", "file.txt"]);
+            run_git(&seed, &["commit", "-m", "v1"]);
+            run_git(&seed, &["push", "-u", "origin", "main"]);
+
+            // Clone into guest stack at v1.
+            run_git(&stack, &["clone", bare.to_str().expect("utf8"), &name]);
+
+            // Advance origin on main, and add the ticket branch on repo-2.
+            if idx == 2 {
+                run_git(&seed, &["checkout", "-b", "INT-1234"]);
+                std::fs::write(seed.join("file.txt"), "ticket-v2\n").expect("write ticket");
+                run_git(&seed, &["add", "file.txt"]);
+                run_git(&seed, &["commit", "-m", "ticket"]);
+                run_git(&seed, &["push", "-u", "origin", "INT-1234"]);
+                let head = run_git(&seed, &["rev-parse", "HEAD"]);
+                expected_heads.push((clone, "INT-1234".to_owned(), head));
+            } else {
+                std::fs::write(seed.join("file.txt"), format!("v2-{idx}\n")).expect("write v2");
+                run_git(&seed, &["add", "file.txt"]);
+                run_git(&seed, &["commit", "-m", "v2"]);
+                run_git(&seed, &["push", "origin", "main"]);
+                let head = run_git(&seed, &["rev-parse", "HEAD"]);
+                expected_heads.push((clone, "main".to_owned(), head));
+            }
+        }
+
+        let status = Command::new("sh")
+            .args([
+                "-c",
+                REFRESH_REPOSITORIES_SCRIPT,
+                "refresh-repos",
+                "INT-1234",
+            ])
+            .env("HOME", &home)
+            .env("TMPDIR", &tmp)
+            .status()
+            .expect("run refresh script");
+        assert!(status.success(), "refresh script exited with {status}");
+
+        for (clone, want_branch, want_head) in expected_heads {
+            assert_eq!(
+                run_git(&clone, &["rev-parse", "--abbrev-ref", "HEAD"]),
+                want_branch,
+                "branch mismatch in {}",
+                clone.display()
+            );
+            assert_eq!(
+                run_git(&clone, &["rev-parse", "HEAD"]),
+                want_head,
+                "HEAD mismatch in {}",
+                clone.display()
+            );
+        }
+
+        let leftovers: Vec<_> = std::fs::read_dir(&tmp)
+            .expect("read tmp")
+            .filter_map(Result::ok)
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "expected no temp files left behind, found {leftovers:?}"
+        );
+    }
 }
