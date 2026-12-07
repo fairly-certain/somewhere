@@ -11,21 +11,33 @@
     "class": "unregistered",
     "hint": "Read the vpn View for profile and gateway status; sw vpn status shows it to the person."
   },
+  "SW_VPN_DNS_BYPASSED": {
+    "class": "unregistered",
+    "hint": "Run vpn.gateway.reconcile.v1 and vpn.gateway.verify.v1 (or sw vpn gateway verify) to restore Split DNS routing."
+  },
   "SW_VPN_FULL_TUNNEL_CONFLICT": {
     "class": "unregistered",
     "hint": "Switch the conflicting VPN profile via vpn.profile.upsert.v1 (routing_mode=split_gateway) or disconnect it via vpn.profile.disconnect.v1."
   },
   "SW_VPN_HELPER_UPGRADE_REQUIRED": {
     "class": "unregistered",
-    "hint": "Upgrade the privileged VPN helper with: sudo sw admin vpn multi-helper install."
+    "hint": "Upgrade the privileged VPN helper with: sudo sw vpn multi-helper install."
   },
   "SW_VPN_INVALID_DOMAIN": {
     "class": "unregistered",
-    "hint": "Supply a valid organisation domain suffix (not ts.net, a public suffix, .local/.arpa, or the VPN server hostname)."
+    "hint": "Retry vpn.profile.upsert.v1 or vpn.gateway.reconcile.v1 with a valid organisation domain suffix (not ts.net, a public suffix, .local/.arpa, or the VPN server hostname)."
   },
   "SW_VPN_NOT_CONNECTED": {
     "class": "unregistered",
     "hint": "Connect again with vpn.profile.connect.v1 (sw vpn connect <profile>) and a fresh code; the vpn View shows the state."
+  },
+  "SW_VPN_OS_DNS_HIJACKED": {
+    "class": "unregistered",
+    "hint": "Remove the competing OS resolver override, then run vpn.gateway.reconcile.v1 and vpn.gateway.verify.v1."
+  },
+  "SW_VPN_PUBLIC_DNS_HIJACKED": {
+    "class": "unregistered",
+    "hint": "Check configured profile domains via the vpn View and fix them with vpn.profile.upsert.v1, then run vpn.gateway.verify.v1."
   },
   "SW_VPN_ROUTE_UNAPPROVED": {
     "class": "unregistered",
@@ -38,5 +50,13 @@
   "SW_VPN_SPLIT_DNS_STALE": {
     "class": "unregistered",
     "hint": "Run vpn.gateway.reconcile.v1 (or sw vpn gateway reconcile) to update or clear stale Tailscale Split DNS routes."
+  },
+  "SW_VPN_SPLIT_DNS_UNOWNED_SKIPPED": {
+    "class": "unregistered",
+    "hint": "Inspect the vpn View or re-run vpn.gateway.reconcile.v1 with take_over=true if you intend to adopt that suffix."
+  },
+  "SW_VPN_TUNNEL_BLACKHOLE": {
+    "class": "unregistered",
+    "hint": "Inspect the vpn View and reconnect the profile with vpn.profile.connect.v1, then re-check with vpn.gateway.verify.v1."
   }
 }

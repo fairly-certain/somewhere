@@ -21,13 +21,23 @@ pub mod reason {
         /// A local full-tunnel VPN route is shadowing Tailscale while split-tunneling is enabled.
         SW_VPN_FULL_TUNNEL_CONFLICT => "Switch the conflicting VPN profile via vpn.profile.upsert.v1 (routing_mode=split_gateway) or disconnect it via vpn.profile.disconnect.v1.",
         /// The installed privileged multi-VPN helper speaks protocol v1 and must be upgraded to content-only v2.
-        SW_VPN_HELPER_UPGRADE_REQUIRED => "Upgrade the privileged VPN helper with: sudo sw admin vpn multi-helper install.",
+        SW_VPN_HELPER_UPGRADE_REQUIRED => "Upgrade the privileged VPN helper with: sudo sw vpn multi-helper install.",
         /// A Tailscale Split DNS domain is currently owned by another nameserver and was not adopted.
         SW_VPN_SPLIT_DNS_CONFLICT => "Inspect the existing Tailscale Split DNS entry or re-run vpn.gateway.reconcile.v1 with take_over=true to adopt it.",
         /// The local Split-Tunnel Gateway bridge is not ready (no active Tailscale IP yet).
         SW_VPN_BRIDGE_NOT_READY => "Wait for the local Split-Tunnel Gateway bridge to finish joining Tailscale, then run vpn.gateway.reconcile.v1 again.",
         /// A requested Split DNS domain suffix is reserved, single-label, public, or collides with the VPN server host.
-        SW_VPN_INVALID_DOMAIN => "Supply a valid organisation domain suffix (not ts.net, a public suffix, .local/.arpa, or the VPN server hostname).",
+        SW_VPN_INVALID_DOMAIN => "Retry vpn.profile.upsert.v1 or vpn.gateway.reconcile.v1 with a valid organisation domain suffix (not ts.net, a public suffix, .local/.arpa, or the VPN server hostname).",
+        /// Native OS DNS lookup for a configured corporate domain bypassed the gateway's synthetic prefix.
+        SW_VPN_DNS_BYPASSED => "Run vpn.gateway.reconcile.v1 and vpn.gateway.verify.v1 (or sw vpn gateway verify) to restore Split DNS routing.",
+        /// A competing OS resolver file (such as /etc/resolver/<domain>) shadows Tailscale Split DNS.
+        SW_VPN_OS_DNS_HIJACKED => "Remove the competing OS resolver override, then run vpn.gateway.reconcile.v1 and vpn.gateway.verify.v1.",
+        /// A public or non-VPN domain unexpectedly resolved into the synthetic VPN prefix.
+        SW_VPN_PUBLIC_DNS_HIJACKED => "Check configured profile domains via the vpn View and fix them with vpn.profile.upsert.v1, then run vpn.gateway.verify.v1.",
+        /// An unowned Tailscale Split DNS suffix was skipped rather than clobbered during reconcile.
+        SW_VPN_SPLIT_DNS_UNOWNED_SKIPPED => "Inspect the vpn View or re-run vpn.gateway.reconcile.v1 with take_over=true if you intend to adopt that suffix.",
+        /// The VPN tunnel established a route or synthetic address but live probe traffic timed out.
+        SW_VPN_TUNNEL_BLACKHOLE => "Inspect the vpn View and reconnect the profile with vpn.profile.connect.v1, then re-check with vpn.gateway.verify.v1.",
     }
 }
 
