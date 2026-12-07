@@ -59,18 +59,21 @@ type Issue struct {
 //   - An untracked-resource alert covering a machine suppresses a duplicate unaccounted row.
 //   - Version drift is suppressed on a stuck machine until the stuck state is resolved.
 func DeriveIssues(snapshot Snapshot, alerts []AlertInput) []Issue {
-	issues := make([]Issue, 0, len(alerts)+4)
+	var issues []Issue
 	var alertUntrackedSubjects map[string]struct{}
 	var seenMessages map[string]struct{}
+	var alertKeyCount map[string]int
 	if len(alerts) > 0 {
+		issues = make([]Issue, 0, len(alerts)+4)
 		alertUntrackedSubjects = make(map[string]struct{}, len(alerts))
 		seenMessages = make(map[string]struct{}, len(alerts))
-	}
-
-	alertKeyCount := make(map[string]int, len(alerts))
-	for _, alert := range alerts {
-		baseKey := cmpStr(strings.TrimSpace(alert.Code), "alert") + ":" + cmpStr(strings.TrimSpace(alert.Subject), "fleet")
-		alertKeyCount[baseKey]++
+		if len(alerts) > 1 {
+			alertKeyCount = make(map[string]int, len(alerts))
+			for _, alert := range alerts {
+				baseKey := cmpStr(strings.TrimSpace(alert.Code), "alert") + ":" + cmpStr(strings.TrimSpace(alert.Subject), "fleet")
+				alertKeyCount[baseKey]++
+			}
+		}
 	}
 
 	for _, alert := range alerts {
@@ -108,9 +111,9 @@ func DeriveIssues(snapshot Snapshot, alerts []AlertInput) []Issue {
 
 	for _, host := range snapshot.Hosts {
 		hostName := strings.TrimSpace(host.Name)
-		hostKey := hostIdentityKey(host)
-		hostLabel := hostDisplayLabel(host)
 		if hostHasFailure(host) {
+			hostKey := hostIdentityKey(host)
+			hostLabel := hostDisplayLabel(host)
 			detail := strings.TrimSpace(host.Error)
 			if detail == "" {
 				detail = cmpStr(statusLabel(host.Status), "host unavailable")
@@ -129,19 +132,29 @@ func DeriveIssues(snapshot Snapshot, alerts []AlertInput) []Issue {
 			continue
 		}
 
-		hasStuckMachine := false
-		for _, m := range host.Machines {
-			if m.Stuck {
-				hasStuckMachine = true
-				break
-			}
-		}
+		var hostKey, hostLabel string
+		var hostKeyReady, hostLabelReady bool
 
 		if warn := strings.TrimSpace(host.Warning); warn != "" {
+			hasStuckMachine := false
+			for _, m := range host.Machines {
+				if m.Stuck {
+					hasStuckMachine = true
+					break
+				}
+			}
 			lower := strings.ToLower(warn)
 			_, dupAlert := seenMessages[lower]
 			dupStuck := hasStuckMachine && strings.Contains(lower, "stuck in a transitional state")
 			if !dupAlert && !dupStuck {
+				if !hostKeyReady {
+					hostKey = hostIdentityKey(host)
+					hostKeyReady = true
+				}
+				if !hostLabelReady {
+					hostLabel = hostDisplayLabel(host)
+					hostLabelReady = true
+				}
 				issues = append(issues, Issue{
 					ID:       "host:" + hostKey + ":warning",
 					Category: IssueCategoryHost,
@@ -156,6 +169,14 @@ func DeriveIssues(snapshot Snapshot, alerts []AlertInput) []Issue {
 
 		if host.Resources != nil {
 			if warn := strings.TrimSpace(host.Resources.Warning); warn != "" {
+				if !hostKeyReady {
+					hostKey = hostIdentityKey(host)
+					hostKeyReady = true
+				}
+				if !hostLabelReady {
+					hostLabel = hostDisplayLabel(host)
+					hostLabelReady = true
+				}
 				issues = append(issues, Issue{
 					ID:       "host:" + hostKey + ":resources",
 					Category: IssueCategoryResource,
@@ -166,6 +187,14 @@ func DeriveIssues(snapshot Snapshot, alerts []AlertInput) []Issue {
 				})
 			}
 			if rtErr := strings.TrimSpace(host.Resources.RuntimeError); rtErr != "" {
+				if !hostKeyReady {
+					hostKey = hostIdentityKey(host)
+					hostKeyReady = true
+				}
+				if !hostLabelReady {
+					hostLabel = hostDisplayLabel(host)
+					hostLabelReady = true
+				}
 				issues = append(issues, Issue{
 					ID:       "host:" + hostKey + ":runtime",
 					Category: IssueCategoryResource,
@@ -183,6 +212,10 @@ func DeriveIssues(snapshot Snapshot, alerts []AlertInput) []Issue {
 			hasCLIDrift := (m.VersionStatus == "drift" || m.SwDrift) && !m.Stuck
 			if !m.Stuck && !m.Unaccounted && !hasHealthErr && !hasGuestUpdate && !hasCLIDrift {
 				continue
+			}
+			if !hostKeyReady {
+				hostKey = hostIdentityKey(host)
+				hostKeyReady = true
 			}
 			target := m.Target()
 			if m.Stuck {
