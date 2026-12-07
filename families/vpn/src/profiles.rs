@@ -76,6 +76,10 @@ pub struct LiveProfileStatus {
     #[serde(default)]
     pub attempt_id: String,
     #[serde(default)]
+    pub challenge_kind: String,
+    #[serde(default)]
+    pub challenge_url: String,
+    #[serde(default)]
     pub challenge_prompt: String,
     #[serde(default)]
     pub problem: String,

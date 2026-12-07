@@ -10,10 +10,10 @@ use sw_compute::{
 };
 use sw_core::{Composer, Daemon, DriverConfig, Open, Started, driver};
 use sw_family_vpn::{
-    GatewayHostSnapshot, GatewayPlacement, ProfileConnectRequest, ProfileUpsertRequest, Reach,
-    Settings, StoredProfileRow, VpnDriver, VpnGatewayController, VpnMfaMode, VpnPackBindingStatus,
-    VpnPackProfileSummary, VpnPackRuleSummary, VpnPackSource, VpnPackSummary, VpnProfileStore,
-    VpnRoutingMode, register,
+    GatewayHostSnapshot, GatewayPlacement, LiveProfileStatus, ProfileConnectRequest,
+    ProfileUpsertRequest, Reach, Settings, StoredProfileRow, VpnDriver, VpnGatewayController,
+    VpnMfaMode, VpnPackBindingStatus, VpnPackProfileSummary, VpnPackRuleSummary, VpnPackSource,
+    VpnPackSummary, VpnProfileStore, VpnRoutingMode, register,
 };
 use sw_kernel::policy::{Layer, LayerName, Policy, Saved, SavedPattern};
 use sw_kernel::{
@@ -44,6 +44,7 @@ type UpsertedSecretTuple = (Option<String>, Option<String>, Option<String>);
 #[derive(Debug, Default)]
 struct RecordingProfileStore {
     profiles: Mutex<BTreeMap<String, StoredProfileRow>>,
+    live_overrides: Mutex<BTreeMap<String, LiveProfileStatus>>,
     submitted_codes: Mutex<Vec<String>>,
     submitted_passwords: Mutex<Vec<String>>,
     upserted_secrets: Mutex<Vec<UpsertedSecretTuple>>,
@@ -203,6 +204,11 @@ impl VpnProfileStore for RecordingProfileStore {
             let map = self.profiles.lock().expect("lock");
             Ok((id, map.values().cloned().collect()))
         })
+    }
+
+    fn live_profile(&self, id: &str) -> EffectFuture<'_, Option<LiveProfileStatus>> {
+        let id = id.to_owned();
+        Box::pin(async move { self.live_overrides.lock().expect("lock").get(&id).cloned() })
     }
 }
 
@@ -533,6 +539,120 @@ async fn connect_falls_back_to_manual_code_entry_when_otp_binding_is_locked() {
         &["999888"]
     );
     assert!(!output.to_string().contains("999888"));
+}
+
+#[tokio::test]
+async fn connect_skips_auto_otp_for_passphrase_and_saml_challenges() {
+    for (profile_id, kind, url, manual_code) in [
+        (
+            "sso-vpn",
+            "saml_url",
+            "https://sso.corp.example/login",
+            "sso-token-1",
+        ),
+        ("key-vpn", "passphrase", "", "my-key-passphrase"),
+    ] {
+        let store = Arc::new(RecordingProfileStore::default());
+        store.live_overrides.lock().expect("lock").insert(
+            profile_id.into(),
+            LiveProfileStatus {
+                id: profile_id.into(),
+                driver: "openvpn".into(),
+                state: "needs_code".into(),
+                default: true,
+                endpoint: "vpn.corp.example:1194".into(),
+                addresses: Vec::new(),
+                domains: Vec::new(),
+                routes: Vec::new(),
+                pushed_dns: Vec::new(),
+                socks_addr: String::new(),
+                http_addr: String::new(),
+                mfa_mode: "auto".into(),
+                routing_mode: "split_gateway".into(),
+                attempt_id: "att-1".into(),
+                challenge_kind: kind.into(),
+                challenge_url: url.into(),
+                challenge_prompt: "Complete authentication".into(),
+                problem: String::new(),
+            },
+        );
+        let mut values = BTreeMap::new();
+        values.insert(
+            "work-vpn-otp".into(),
+            Ok((SecretKind::Otp, "654321".into())),
+        );
+        let (_dir, daemon) = open_rig(store.clone(), Arc::new(FakeSecretReader { values }));
+
+        let upsert_id = submit(
+            &daemon,
+            intent(
+                &format!("upsert-{profile_id}"),
+                "vpn.profile.upsert.v1",
+                json!({
+                    "id": profile_id,
+                    "driver": "openvpn",
+                    "otp_binding": "work-vpn-otp",
+                }),
+            ),
+        )
+        .await;
+        let (upsert_state, _) = wait_settled(&daemon, upsert_id).await;
+        assert_eq!(upsert_state, TerminalKind::Succeeded);
+
+        let connect_id = submit(
+            &daemon,
+            intent(
+                &format!("connect-{profile_id}"),
+                "vpn.profile.connect.v1",
+                json!({ "id": profile_id }),
+            ),
+        )
+        .await;
+
+        let mut changes = daemon.feed().changes();
+        let (attempt, purpose) = loop {
+            let read = daemon
+                .operation(connect_id)
+                .await
+                .expect("read")
+                .expect("recorded");
+            if let Some(state) = &read.record.interaction
+                && state.open()
+            {
+                break (state.attempt.get(), state.raised.purpose.clone());
+            }
+            changes.changed().await.expect("feed open");
+        };
+        assert!(
+            store.submitted_codes.lock().expect("lock").is_empty(),
+            "must not auto-submit TOTP for challenge_kind={kind}"
+        );
+        if !url.is_empty() {
+            assert!(
+                purpose.contains(url),
+                "expected SAML URL {url} in ask purpose, got: {purpose}"
+            );
+        }
+
+        daemon
+            .deliver(
+                connect_id,
+                OperationIntent::Answer {
+                    key: IntentKey::new(format!("attempt-{attempt}")).expect("key"),
+                    reply: None,
+                    code: Some(Secret::new(manual_code.into())),
+                },
+                person(),
+            )
+            .await
+            .expect("answer");
+        let (settled_state, _) = wait_settled(&daemon, connect_id).await;
+        assert_eq!(settled_state, TerminalKind::Succeeded);
+        assert_eq!(
+            store.submitted_codes.lock().expect("lock").as_slice(),
+            &[manual_code]
+        );
+    }
 }
 
 type SplitDnsPatchCall = (String, BTreeMap<String, Vec<String>>);

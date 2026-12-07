@@ -60,7 +60,8 @@ const INLINEABLE_DIRECTIVES: &[&str] = &[
 ];
 
 /// Strips disallowed desktop hooks/options, rewrites `auth-user-pass <file>` to bare
-/// `auth-user-pass`, and inlines companion PEM/key files relative to `base_dir` when present.
+/// `auth-user-pass`, strips `http-proxy-user-pass <file>`, and inlines companion PEM/key files
+/// relative to `base_dir` when present.
 #[must_use]
 pub fn sanitize_ovpn_for_v2_helper(raw: &str, base_dir: Option<&Path>) -> SanitizedOvpn {
     let normalized = raw.replace("\r\n", "\n");
@@ -71,7 +72,7 @@ pub fn sanitize_ovpn_for_v2_helper(raw: &str, base_dir: Option<&Path>) -> Saniti
     for raw_line in normalized.split('\n') {
         let trimmed = raw_line.trim();
         if let Some(ref block) = active_block {
-            if trimmed == format!("</{block}>") {
+            if is_closing_tag(trimmed, block) {
                 out.push(format!("</{block}>"));
                 active_block = None;
                 continue;
@@ -84,12 +85,7 @@ pub fn sanitize_ovpn_for_v2_helper(raw: &str, base_dir: Option<&Path>) -> Saniti
         if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
             continue;
         }
-        if trimmed.starts_with('<')
-            && trimmed.ends_with('>')
-            && !trimmed.starts_with("</")
-            && trimmed.len() > 2
-        {
-            let tag = trimmed[1..trimmed.len() - 1].trim().to_ascii_lowercase();
+        if let Some(tag) = parse_open_tag(trimmed) {
             active_block = Some(tag.clone());
             out.push(format!("<{tag}>"));
             continue;
@@ -104,9 +100,19 @@ pub fn sanitize_ovpn_for_v2_helper(raw: &str, base_dir: Option<&Path>) -> Saniti
             stripped.push(dir);
             continue;
         }
-        if dir == "auth-user-pass" && tokens.len() > 1 {
+        if dir == "auth-user-pass"
+            && tokens.len() > 1
+            && !tokens[1].eq_ignore_ascii_case("[[INLINE]]")
+        {
             stripped.push("auth-user-pass <file>".into());
             out.push("auth-user-pass".into());
+            continue;
+        }
+        if dir == "http-proxy-user-pass"
+            && tokens.len() > 1
+            && !tokens[1].eq_ignore_ascii_case("[[INLINE]]")
+        {
+            stripped.push("http-proxy-user-pass <file>".into());
             continue;
         }
         if INLINEABLE_DIRECTIVES.contains(&dir.as_str())
@@ -146,7 +152,25 @@ pub fn sanitize_ovpn_for_v2_helper(raw: &str, base_dir: Option<&Path>) -> Saniti
     SanitizedOvpn { content, stripped }
 }
 
-fn split_tokens(line: &str) -> Vec<String> {
+pub(crate) fn parse_open_tag(trimmed: &str) -> Option<String> {
+    let inner = trimmed.strip_prefix('<')?.strip_suffix('>')?.trim();
+    if inner.is_empty() || inner.starts_with('/') || inner.contains(['<', '>', ' ', '\t']) {
+        return None;
+    }
+    Some(inner.to_ascii_lowercase())
+}
+
+pub(crate) fn is_closing_tag(trimmed: &str, block: &str) -> bool {
+    let Some(inner) = trimmed.strip_prefix('<').and_then(|s| s.strip_suffix('>')) else {
+        return false;
+    };
+    let Some(rest) = inner.trim().strip_prefix('/') else {
+        return false;
+    };
+    rest.trim().eq_ignore_ascii_case(block)
+}
+
+pub(crate) fn split_tokens(line: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut cur = String::new();
     let mut quote: Option<char> = None;
@@ -220,5 +244,49 @@ AAAA
         );
         assert!(res.content.contains("<ca>\n-----BEGIN CERTIFICATE-----"));
         assert!(res.stripped.iter().any(|s| s == "script-security"));
+    }
+
+    #[test]
+    fn closes_uppercase_and_spaced_tags_and_strips_comments_and_proxy_creds() {
+        let raw = "\
+# full-line hash comment
+; full-line semicolon comment
+client
+<CA>
+-----BEGIN CERTIFICATE-----
+CA-BODY
+-----END CERTIFICATE-----
+</CA>
+< CERT >
+-----BEGIN CERTIFICATE-----
+CERT-BODY
+-----END CERTIFICATE-----
+</ CERT >
+script-security 2
+up /tmp/evil.sh
+http-proxy-user-pass /etc/proxy-creds.txt
+remote vpn.corp.example 1194
+";
+        let res = sanitize_ovpn_for_v2_helper(raw, None);
+        assert!(res.content.contains(
+            "<ca>\n-----BEGIN CERTIFICATE-----\nCA-BODY\n-----END CERTIFICATE-----\n</ca>"
+        ));
+        assert!(res.content.contains(
+            "<cert>\n-----BEGIN CERTIFICATE-----\nCERT-BODY\n-----END CERTIFICATE-----\n</cert>"
+        ));
+        assert!(!res.content.contains("script-security"));
+        assert!(!res.content.contains("/tmp/evil.sh"));
+        assert!(!res.content.contains("http-proxy-user-pass"));
+        assert!(!res.content.contains("/etc/proxy-creds.txt"));
+        assert!(!res.content.contains("full-line hash comment"));
+        assert!(!res.content.contains("full-line semicolon comment"));
+        assert!(res.content.contains("remote vpn.corp.example 1194"));
+        assert!(res.stripped.iter().any(|s| s == "script-security"));
+        assert!(res.stripped.iter().any(|s| s == "up"));
+        assert!(
+            res.stripped
+                .iter()
+                .any(|s| s == "http-proxy-user-pass <file>")
+        );
     }
 }

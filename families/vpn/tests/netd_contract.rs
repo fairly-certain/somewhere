@@ -203,6 +203,64 @@ fn split_ovpn_inlines_companion_key_and_fails_closed_on_unclosed_key() {
     let slipped = "client\n<KEY>\nSECRET\n</KEY>\nauth-user-pass /etc/secret-creds.txt\n";
     let err = split_ovpn_for_netd(slipped, None).expect_err("must reject auth-user-pass path");
     assert!(err.contains("SW_NET_SECRET_IN_CONFIG"), "got: {err}");
+
+    // Unclosed public tag (<ca>) must also fail closed with SW_NET_INVALID_ARGUMENT.
+    let unclosed_ca = "client\n<CA>\n-----BEGIN CERTIFICATE-----\nUNCLOSED\n";
+    let err = split_ovpn_for_netd(unclosed_ca, None).expect_err("unclosed <ca> must fail closed");
+    assert_eq!(
+        err,
+        "SW_NET_INVALID_ARGUMENT: unclosed inline <ca> block in OpenVPN config"
+    );
+}
+
+#[test]
+fn split_ovpn_normalizes_spaced_tags_extracts_inline_auth_and_blocks_proxy_creds() {
+    let raw = "\
+client
+dev tun
+remote vpn.corp.example 1194
+<CA>
+-----BEGIN CERTIFICATE-----
+CA-BODY
+-----END CERTIFICATE-----
+</CA>
+< key >
+SPACED-PRIVATE-KEY
+</ key >
+< auth-user-pass >
+alice
+secret
+</ auth-user-pass >
+<http-proxy-user-pass>
+proxyuser
+proxypass
+</http-proxy-user-pass>
+";
+    let (public, secrets) = split_ovpn_for_netd(raw, None).expect("split ovpn");
+    assert!(
+        public.contains(
+            "<ca>\n-----BEGIN CERTIFICATE-----\nCA-BODY\n-----END CERTIFICATE-----\n</ca>"
+        )
+    );
+    assert!(public.contains("\nauth-user-pass\n"));
+    assert!(!public.contains("SPACED-PRIVATE-KEY"));
+    assert!(!public.contains("<key>"));
+    assert!(!public.contains("alice"));
+    assert!(!public.contains("secret"));
+    assert!(!public.contains("proxyuser"));
+    assert!(!public.contains("proxypass"));
+    assert!(!public.contains("http-proxy-user-pass"));
+    assert_eq!(
+        secrets.get("ovpn_key").map(String::as_str),
+        Some("SPACED-PRIVATE-KEY")
+    );
+    assert_eq!(secrets.get("username").map(String::as_str), Some("alice"));
+    assert_eq!(secrets.get("password").map(String::as_str), Some("secret"));
+
+    // External http-proxy-user-pass <path> fails closed with SW_NET_POLICY_DENIED.
+    let with_proxy_file = "client\nhttp-proxy-user-pass /etc/proxy-creds.txt\n";
+    let err = split_ovpn_for_netd(with_proxy_file, None).expect_err("must reject proxy creds path");
+    assert!(err.contains("SW_NET_POLICY_DENIED"), "got: {err}");
 }
 
 #[test]
@@ -499,6 +557,10 @@ async fn netd_client_hello_upsert_connect_status_and_submit_code() {
     assert_eq!(live["lan-if"].driver, "host-interface");
     assert_eq!(live["lan-if"].state, "connecting");
     assert_eq!(live["guarded"].state, "disconnected");
+    assert_eq!(
+        live["guarded"].problem,
+        "disconnected_guarded (kill-switch active)"
+    );
 
     client
         .submit_code("corp/vpn 1", Some("att-77"), "123456", Some("idem-code-1"))
@@ -552,6 +614,7 @@ async fn netd_client_uplinks_dns_rules_delete_and_error_envelopes() {
                 "socket_path": "/run/sw-netd/uplinks/uplink-sbx-1.sock",
                 "allow_hosts": ["*.corp.internal"],
                 "allow_cidrs": ["10.0.0.0/8"],
+                "allow_diagnostic_addrs": ["10.0.0.53:53"],
                 "reject_quic": true
             }),
         ),
@@ -619,6 +682,7 @@ async fn netd_client_uplinks_dns_rules_delete_and_error_envelopes() {
                 profile_id: "work".into(),
                 allow_hosts: vec!["*.corp.internal".into()],
                 allow_cidrs: vec!["10.0.0.0/8".into()],
+                allow_diagnostic_addrs: vec!["10.0.0.53:53".into()],
                 reject_quic: true,
                 ttl_seconds: Some(3600),
             },
@@ -627,6 +691,7 @@ async fn netd_client_uplinks_dns_rules_delete_and_error_envelopes() {
         .await
         .expect("create uplink");
     assert_eq!(grant.uplink_id, "uplink-sbx-1");
+    assert_eq!(grant.allow_diagnostic_addrs, vec!["10.0.0.53:53"]);
     assert!(grant.reject_quic);
 
     let list = client.list_uplinks().await.expect("list uplinks");
@@ -641,12 +706,20 @@ async fn netd_client_uplinks_dns_rules_delete_and_error_envelopes() {
 
     let rev = client
         .replace_dns_rules(
-            &[NetdDnsRule {
-                suffix: "corp.internal".into(),
-                mode: "suffix".into(),
-                owner_profile_id: Some("work".into()),
-                priority: 100,
-            }],
+            &[
+                NetdDnsRule {
+                    suffix: "corp.internal".into(),
+                    mode: "suffix".into(),
+                    owner_profile_id: Some("work".into()),
+                    priority: 100,
+                },
+                NetdDnsRule {
+                    suffix: "*.corp.example".into(),
+                    mode: "suffix".into(),
+                    owner_profile_id: Some("work".into()),
+                    priority: 90,
+                },
+            ],
             Some(8),
         )
         .await
@@ -671,12 +744,20 @@ async fn netd_client_uplinks_dns_rules_delete_and_error_envelopes() {
     );
 
     let calls = http.calls();
+    assert_eq!(
+        calls[0].body.as_ref().expect("uplink body")["allow_diagnostic_addrs"],
+        json!(["10.0.0.53:53"])
+    );
     let dns_body = calls[4].body.as_ref().expect("dns body");
     assert_eq!(dns_body["expected_revision"], json!(8));
     assert_eq!(dns_body["rules"][0]["pattern"], json!("corp.internal"));
     assert_eq!(dns_body["rules"][0]["kind"], json!("suffix"));
     assert_eq!(dns_body["rules"][0]["profile_id"], json!("work"));
     assert_eq!(dns_body["rules"][0]["priority"], json!(100));
+    assert_eq!(dns_body["rules"][1]["pattern"], json!("*.corp.example"));
+    assert_eq!(dns_body["rules"][1]["kind"], json!("wildcard"));
+    assert_eq!(dns_body["rules"][1]["profile_id"], json!("work"));
+    assert_eq!(dns_body["rules"][1]["priority"], json!(90));
 }
 
 #[tokio::test]
@@ -750,4 +831,92 @@ async fn netd_client_submit_token_delete_and_disconnect() {
     assert_eq!(calls[2].path, "/v1/profiles/sso/disconnect");
     assert_eq!(calls[3].path, "/v1/profiles/sso?expected_revision=4");
     assert_eq!(calls[4].path, "/v1/profiles/sso");
+}
+
+#[tokio::test]
+async fn list_live_statuses_projects_error_pushed_dns_and_saml_challenge_url() {
+    let http = FakeUnixHttp::with_responses(vec![(
+        200,
+        json!({
+            "daemon_instance_id": "netd-inst-2",
+            "seq": 10,
+            "policy_rev": 2,
+            "dns_revision": 1,
+            "profiles": [
+                {
+                    "meta": {
+                        "id": "sso-vpn",
+                        "driver": "openconnect",
+                        "dns_servers": ["10.0.0.53"],
+                        "revision": 1
+                    },
+                    "state": "needs_auth",
+                    "attempt_id": "att-sso-1",
+                    "pushed_dns": ["10.99.0.53", "10.99.0.54"],
+                    "stats": {}
+                },
+                {
+                    "meta": {
+                        "id": "broken-vpn",
+                        "driver": "openvpn",
+                        "dns_servers": ["10.2.0.53"],
+                        "revision": 2
+                    },
+                    "state": "failed",
+                    "error": {
+                        "code": "SW_NET_AUTH_REQUIRED",
+                        "message": "bad certificate passphrase"
+                    },
+                    "stats": {}
+                },
+                {
+                    "meta": {
+                        "id": "guarded-vpn",
+                        "driver": "wireguard",
+                        "revision": 1
+                    },
+                    "state": "disconnected_guarded",
+                    "stats": {}
+                }
+            ],
+            "challenges": [
+                {
+                    "id": "ch-saml-1",
+                    "daemon_instance_id": "netd-inst-2",
+                    "profile_id": "sso-vpn",
+                    "attempt_id": "att-sso-1",
+                    "responder_uid": 1000,
+                    "kind": "saml_url",
+                    "prompt": "Complete SSO login in browser",
+                    "url": "https://sso.corp.example/login?req=42"
+                }
+            ],
+            "uplinks": [],
+            "gateway": {}
+        }),
+    )]);
+
+    let client = NetdClient::new(PathBuf::from("/tmp/sw-netd.sock"), http);
+    let live = client.list_live_statuses().await.expect("live statuses");
+
+    let sso = &live["sso-vpn"];
+    assert_eq!(sso.state, "needs_code");
+    assert_eq!(sso.pushed_dns, vec!["10.99.0.53", "10.99.0.54"]);
+    assert_eq!(sso.challenge_kind, "saml_url");
+    assert_eq!(sso.challenge_url, "https://sso.corp.example/login?req=42");
+    assert_eq!(
+        sso.challenge_prompt,
+        "Complete SSO login in browser (https://sso.corp.example/login?req=42)"
+    );
+
+    let broken = &live["broken-vpn"];
+    assert_eq!(broken.pushed_dns, vec!["10.2.0.53"]);
+    assert_eq!(
+        broken.problem,
+        "SW_NET_AUTH_REQUIRED: bad certificate passphrase"
+    );
+
+    let guarded = &live["guarded-vpn"];
+    assert_eq!(guarded.state, "disconnected");
+    assert_eq!(guarded.problem, "disconnected_guarded (kill-switch active)");
 }

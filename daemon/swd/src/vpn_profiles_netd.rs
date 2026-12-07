@@ -609,6 +609,7 @@ mod tests {
                         session_id: prev.as_ref().and_then(|p| p.session_id.clone()),
                         attempt_id: prev.as_ref().and_then(|p| p.attempt_id.clone()),
                         stats: json!({}),
+                        ..NetdProfileStatus::default()
                     };
                     st.profiles.insert(id.to_owned(), status.clone());
                     return Ok(ok_json(&status));

@@ -149,13 +149,29 @@ impl CidrPrefix {
     }
 }
 
-/// Validates and trims every route CIDR in `routes`.
+/// Normalizes a CIDR prefix (`10.0.0.0/8`, `fd00::/48`) or bare host IP (`10.0.0.1` ->
+/// `10.0.0.1/32`, `fd00::1` -> `fd00::1/128`), rejecting malformed prefixes and non-IP inputs.
+pub fn normalize_cidr_or_host_route(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if !trimmed.contains('/')
+        && let Ok(ip) = trimmed.parse::<std::net::IpAddr>()
+    {
+        return Ok(match ip {
+            std::net::IpAddr::V4(v4) => format!("{v4}/32"),
+            std::net::IpAddr::V6(v6) => format!("{v6}/128"),
+        });
+    }
+    CidrPrefix::parse(trimmed)?;
+    Ok(trimmed.to_owned())
+}
+
+/// Validates, trims, and normalizes every route CIDR or bare host IP in `routes`.
 pub fn validate_routes(routes: &[String]) -> Result<Vec<String>, String> {
     let mut out = Vec::with_capacity(routes.len());
     for raw in routes {
-        let trimmed = raw.trim();
-        CidrPrefix::parse(trimmed).map_err(|e| format!("invalid route CIDR {raw:?}: {e}"))?;
-        out.push(trimmed.to_owned());
+        let normalized = normalize_cidr_or_host_route(raw)
+            .map_err(|e| format!("invalid route CIDR {raw:?}: {e}"))?;
+        out.push(normalized);
     }
     Ok(out)
 }
@@ -298,5 +314,31 @@ mod tests {
         assert!(!p20a.contains(p20b));
         assert!(p15.contains(p16));
         assert!(p15.contains(p19));
+    }
+
+    #[test]
+    fn normalizes_bare_host_ips_and_validates_cidrs() {
+        assert_eq!(
+            normalize_cidr_or_host_route("10.0.0.1"),
+            Ok("10.0.0.1/32".into())
+        );
+        assert_eq!(
+            normalize_cidr_or_host_route(" fd00::1 "),
+            Ok("fd00::1/128".into())
+        );
+        assert_eq!(
+            normalize_cidr_or_host_route("10.20.0.0/16"),
+            Ok("10.20.0.0/16".into())
+        );
+        assert!(normalize_cidr_or_host_route("corp.example").is_err());
+        assert!(normalize_cidr_or_host_route("10.0.0.0/33").is_err());
+        assert_eq!(
+            validate_routes(&["10.0.0.1".into(), "fd00::1".into(), "10.20.0.0/16".into()]),
+            Ok(vec![
+                "10.0.0.1/32".into(),
+                "fd00::1/128".into(),
+                "10.20.0.0/16".into(),
+            ])
+        );
     }
 }

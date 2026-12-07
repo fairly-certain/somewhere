@@ -99,6 +99,19 @@ pub struct NetdUpsertProfileRequest {
     pub expected_revision: Option<u64>,
 }
 
+/// Structured error detail returned by `sw-netd` in error envelopes and [`NetdProfileStatus`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetdErrorBody {
+    #[serde(default)]
+    pub code: String,
+    #[serde(default)]
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_action: Option<String>,
+}
+
 /// Live session status paired with persistable [`NetdProfileMeta`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NetdProfileStatus {
@@ -109,6 +122,14 @@ pub struct NetdProfileStatus {
     pub session_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attempt_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<NetdErrorBody>,
+    #[serde(
+        default,
+        deserialize_with = "null_as_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub pushed_dns: Vec<String>,
     #[serde(default)]
     pub stats: Value,
 }
@@ -153,6 +174,12 @@ pub struct NetdUplinkGrant {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub allow_cidrs: Vec<String>,
+    #[serde(
+        default,
+        deserialize_with = "null_as_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub allow_diagnostic_addrs: Vec<String>,
     #[serde(default)]
     pub reject_quic: bool,
 }
@@ -175,6 +202,12 @@ pub struct NetdCreateUplinkRequest {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub allow_cidrs: Vec<String>,
+    #[serde(
+        default,
+        deserialize_with = "null_as_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub allow_diagnostic_addrs: Vec<String>,
     #[serde(default)]
     pub reject_quic: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -273,9 +306,52 @@ pub(crate) fn project_live_status(
         .or(preferred_attempt)
         .unwrap_or("")
         .to_owned();
-    let challenge_prompt = matched_challenge
-        .map(|c| c.prompt.clone())
+    let challenge_kind = matched_challenge
+        .map(|c| c.kind.clone())
         .unwrap_or_default();
+    let challenge_url = matched_challenge
+        .and_then(|c| c.url.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("")
+        .to_owned();
+    let challenge_prompt = match matched_challenge {
+        Some(ch) => {
+            let prompt = ch.prompt.trim();
+            if !challenge_url.is_empty() && !prompt.contains(challenge_url.as_str()) {
+                if prompt.is_empty() {
+                    challenge_url.clone()
+                } else {
+                    format!("{prompt} ({challenge_url})")
+                }
+            } else {
+                ch.prompt.clone()
+            }
+        }
+        None => String::new(),
+    };
+    let pushed_dns = if profile.pushed_dns.is_empty() {
+        meta.dns_servers
+    } else {
+        profile.pushed_dns
+    };
+    let mut problem = profile
+        .error
+        .map(|err| {
+            let code = err.code.trim();
+            let msg = err.message.trim();
+            if !code.is_empty() && !msg.is_empty() {
+                format!("{code}: {msg}")
+            } else if !msg.is_empty() {
+                msg.to_owned()
+            } else {
+                code.to_owned()
+            }
+        })
+        .unwrap_or_default();
+    if problem.is_empty() && profile.state == "disconnected_guarded" {
+        problem = "disconnected_guarded (kill-switch active)".to_owned();
+    }
 
     LiveProfileStatus {
         id: meta.id,
@@ -286,14 +362,16 @@ pub(crate) fn project_live_status(
         addresses: config_string_list(&meta.config, "local_addresses"),
         domains: meta.domains,
         routes: meta.routes,
-        pushed_dns: meta.dns_servers,
+        pushed_dns,
         socks_addr: config_str(&meta.config, "compat_socks_listen"),
         http_addr: config_str(&meta.config, "compat_http_listen"),
         mfa_mode: config_str(&meta.config, "mfa_mode"),
         routing_mode: config_str(&meta.config, "compat_routing_mode"),
         attempt_id,
+        challenge_kind,
+        challenge_url,
         challenge_prompt,
-        problem: String::new(),
+        problem,
     }
 }
 
@@ -352,7 +430,10 @@ pub(crate) fn select_challenge(
     }
 }
 
-pub(crate) fn normalize_dns_rule_kind(mode: &str) -> Option<&str> {
+pub(crate) fn normalize_dns_rule_kind<'a>(suffix: &str, mode: &'a str) -> Option<&'a str> {
+    if suffix.trim().starts_with("*.") {
+        return Some("wildcard");
+    }
     let trimmed = mode.trim();
     if trimmed.is_empty() {
         None
@@ -373,22 +454,11 @@ pub(crate) fn normalize_dns_rule_kind(mode: &str) -> Option<&str> {
 
 pub(crate) fn decode_error_envelope(status: u16, body: &[u8]) -> String {
     #[derive(Deserialize)]
-    struct NetErrorBody {
-        #[serde(default)]
-        code: String,
-        #[serde(default)]
-        message: String,
-        #[serde(default)]
-        profile_id: Option<String>,
-        #[serde(default)]
-        next_action: Option<String>,
-    }
-    #[derive(Deserialize)]
     struct Envelope {
-        error: NetErrorBody,
+        error: NetdErrorBody,
     }
 
-    let format_body = |err: NetErrorBody| -> String {
+    let format_body = |err: NetdErrorBody| -> String {
         let mut out = if let Some(pid) = err.profile_id.as_deref().filter(|s| !s.is_empty()) {
             format!("{} ({pid}): {}", err.code, err.message)
         } else {
@@ -407,7 +477,7 @@ pub(crate) fn decode_error_envelope(status: u16, body: &[u8]) -> String {
     {
         return format_body(env.error);
     }
-    if let Ok(direct) = serde_json::from_slice::<NetErrorBody>(body)
+    if let Ok(direct) = serde_json::from_slice::<NetdErrorBody>(body)
         && !direct.code.is_empty()
     {
         return format_body(direct);

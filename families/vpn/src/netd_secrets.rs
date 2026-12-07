@@ -13,7 +13,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::cidr::CidrPrefix;
-use crate::ovpn_sanitize::sanitize_ovpn_for_v2_helper;
+use crate::ovpn_sanitize::{
+    is_closing_tag, parse_open_tag, sanitize_ovpn_for_v2_helper, split_tokens,
+};
+
+pub use crate::cidr::normalize_cidr_or_host_route;
 
 const OVPN_SECRET_TAGS: &[(&str, &str)] = &[
     ("key", "ovpn_key"),
@@ -71,7 +75,9 @@ impl NetdWireGuardConfig {
 
         let mut allowed = Vec::new();
         for item in self.allowed_ips.iter().chain(extra_routes.iter()) {
-            push_unique_trimmed(&mut allowed, item);
+            let normalized =
+                normalize_cidr_or_host_route(item).unwrap_or_else(|_| item.trim().to_owned());
+            push_unique_trimmed(&mut allowed, &normalized);
         }
         if !allowed.is_empty() {
             map.insert("allowed_ips".into(), json!(allowed));
@@ -98,34 +104,87 @@ impl NetdWireGuardConfig {
     }
 }
 
+enum ActiveInlineBlock {
+    Secret(&'static str, &'static str, Vec<String>),
+    AuthUserPass(Vec<String>),
+    Drop(&'static str),
+}
+
 /// Sanitizes an OpenVPN `.ovpn` document and separates inline secret blocks from public config.
 ///
 /// Runs [`sanitize_ovpn_for_v2_helper`] first to strip desktop hooks and inline companion files
 /// relative to `base_dir`, then strips the six secret blocks (`<key>`, `<pkcs12>`, `<tls-auth>`,
-/// `<tls-crypt>`, `<tls-crypt-v2>`, `<secret>`) into the returned secret map while keeping public
-/// blocks (`<ca>`, `<cert>`, etc.) intact. Fails closed on unclosed inline secret blocks or
-/// standalone `auth-user-pass <path>` file arguments.
+/// `<tls-crypt>`, `<tls-crypt-v2>`, `<secret>`) and inline `<auth-user-pass>` credentials into the
+/// returned secret map, strips `<http-proxy-user-pass>` blocks, and keeps public blocks (`<ca>`,
+/// `<cert>`, etc.) intact. Fails closed on unclosed tags or external credential file arguments.
 pub fn split_ovpn_for_netd(
     raw: &str,
     base_dir: Option<&Path>,
 ) -> Result<(String, BTreeMap<String, String>), String> {
     let sanitized = sanitize_ovpn_for_v2_helper(raw, base_dir);
+    if sanitized
+        .stripped
+        .iter()
+        .any(|s| s == "auth-user-pass <file>")
+    {
+        return Err(
+            "SW_NET_SECRET_IN_CONFIG: auth-user-pass file argument is prohibited in OpenVPN config"
+                .into(),
+        );
+    }
+    if sanitized
+        .stripped
+        .iter()
+        .any(|s| s == "http-proxy-user-pass <file>")
+    {
+        return Err(
+            "SW_NET_POLICY_DENIED: http-proxy-user-pass file argument is prohibited in OpenVPN config"
+                .into(),
+        );
+    }
+
     let mut public_lines = Vec::new();
     let mut secrets = BTreeMap::new();
-    let mut active_secret: Option<(&'static str, &'static str, Vec<String>)> = None;
+    let mut active_inline: Option<ActiveInlineBlock> = None;
     let mut active_public_block: Option<String> = None;
+    let mut has_bare_auth_user_pass = false;
+    let mut saw_inline_auth_user_pass = false;
 
     for raw_line in sanitized.content.replace("\r\n", "\n").split('\n') {
         let trimmed = raw_line.trim();
-        if let Some((tag, secret_key, ref mut buf)) = active_secret {
-            if is_closing_tag(trimmed, tag) {
-                let value = buf.join("\n").trim().to_owned();
-                if !value.is_empty() {
-                    secrets.insert(secret_key.to_owned(), value);
+        if let Some(ref mut active) = active_inline {
+            match active {
+                ActiveInlineBlock::Secret(tag, secret_key, buf) => {
+                    if is_closing_tag(trimmed, tag) {
+                        let value = buf.join("\n").trim().to_owned();
+                        if !value.is_empty() {
+                            secrets.insert((*secret_key).to_owned(), value);
+                        }
+                        active_inline = None;
+                    } else {
+                        buf.push(raw_line.to_owned());
+                    }
                 }
-                active_secret = None;
-            } else {
-                buf.push(raw_line.to_owned());
+                ActiveInlineBlock::AuthUserPass(buf) => {
+                    if is_closing_tag(trimmed, "auth-user-pass") {
+                        saw_inline_auth_user_pass = true;
+                        if let Some(user) = buf.first().map(|s| s.trim()).filter(|s| !s.is_empty())
+                        {
+                            secrets.insert("username".into(), user.to_owned());
+                        }
+                        if let Some(pass) = buf.get(1).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                            secrets.insert("password".into(), pass.to_owned());
+                        }
+                        active_inline = None;
+                    } else {
+                        buf.push(raw_line.to_owned());
+                    }
+                }
+                ActiveInlineBlock::Drop(tag) => {
+                    if is_closing_tag(trimmed, tag) {
+                        active_inline = None;
+                    }
+                }
             }
             continue;
         }
@@ -142,7 +201,7 @@ pub fn split_ovpn_for_netd(
             }
         }
 
-        if trimmed.is_empty() {
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
             continue;
         }
 
@@ -150,7 +209,19 @@ pub fn split_ovpn_for_netd(
             if let Some(&(secret_tag, secret_key)) =
                 OVPN_SECRET_TAGS.iter().find(|&&(t, _)| t == tag)
             {
-                active_secret = Some((secret_tag, secret_key, Vec::new()));
+                active_inline = Some(ActiveInlineBlock::Secret(
+                    secret_tag,
+                    secret_key,
+                    Vec::new(),
+                ));
+                continue;
+            }
+            if tag == "auth-user-pass" {
+                active_inline = Some(ActiveInlineBlock::AuthUserPass(Vec::new()));
+                continue;
+            }
+            if tag == "http-proxy-user-pass" {
+                active_inline = Some(ActiveInlineBlock::Drop("http-proxy-user-pass"));
                 continue;
             }
             active_public_block = Some(tag.clone());
@@ -158,26 +229,52 @@ pub fn split_ovpn_for_netd(
             continue;
         }
 
-        if !trimmed.starts_with('#') && !trimmed.starts_with(';') {
-            let tokens = split_ovpn_tokens(trimmed);
-            if let Some(first) = tokens.first()
-                && first.eq_ignore_ascii_case("auth-user-pass")
-                && tokens.len() > 1
-            {
-                return Err(
-                    "SW_NET_SECRET_IN_CONFIG: auth-user-pass file argument is prohibited in OpenVPN config"
-                        .into(),
-                );
+        let tokens = split_tokens(trimmed);
+        if let Some(first) = tokens.first() {
+            if first.eq_ignore_ascii_case("auth-user-pass") {
+                if tokens.len() == 1 {
+                    has_bare_auth_user_pass = true;
+                } else if tokens[1].eq_ignore_ascii_case("[[INLINE]]") {
+                    saw_inline_auth_user_pass = true;
+                    continue;
+                } else {
+                    return Err(
+                        "SW_NET_SECRET_IN_CONFIG: auth-user-pass file argument is prohibited in OpenVPN config"
+                            .into(),
+                    );
+                }
+            } else if first.eq_ignore_ascii_case("http-proxy-user-pass") {
+                if tokens.len() > 1 && tokens[1].eq_ignore_ascii_case("[[INLINE]]") {
+                    continue;
+                }
+                if tokens.len() > 1 {
+                    return Err(
+                        "SW_NET_POLICY_DENIED: http-proxy-user-pass file argument is prohibited in OpenVPN config"
+                            .into(),
+                    );
+                }
             }
         }
 
         public_lines.push(raw_line.to_owned());
     }
 
-    if let Some((tag, _, _)) = active_secret {
+    if let Some(active) = active_inline {
+        let tag = match active {
+            ActiveInlineBlock::Secret(t, _, _) | ActiveInlineBlock::Drop(t) => t,
+            ActiveInlineBlock::AuthUserPass(_) => "auth-user-pass",
+        };
         return Err(format!(
             "SW_NET_INVALID_ARGUMENT: unclosed inline <{tag}> block in OpenVPN config"
         ));
+    }
+    if let Some(tag) = active_public_block {
+        return Err(format!(
+            "SW_NET_INVALID_ARGUMENT: unclosed inline <{tag}> block in OpenVPN config"
+        ));
+    }
+    if saw_inline_auth_user_pass && !has_bare_auth_user_pass {
+        public_lines.push("auth-user-pass".into());
     }
 
     let mut public = public_lines.join("\n");
@@ -319,10 +416,10 @@ fn parse_wg_peer_field(
         }
         "allowedips" => {
             for part in split_comma_list(val) {
-                CidrPrefix::parse(part).map_err(|e| {
+                let normalized = normalize_cidr_or_host_route(part).map_err(|e| {
                     format!("SW_NET_INVALID_ARGUMENT: invalid WireGuard AllowedIPs `{part}`: {e}")
                 })?;
-                cfg.allowed_ips.push(part.to_owned());
+                cfg.allowed_ips.push(normalized);
             }
         }
         "endpoint" => {
@@ -370,62 +467,4 @@ fn push_unique_trimmed(dst: &mut Vec<String>, item: &str) {
     if !trimmed.is_empty() && !dst.iter().any(|existing| existing == trimmed) {
         dst.push(trimmed.to_owned());
     }
-}
-
-fn parse_open_tag(trimmed: &str) -> Option<String> {
-    if trimmed.starts_with('<')
-        && trimmed.ends_with('>')
-        && !trimmed.starts_with("</")
-        && trimmed.len() > 2
-    {
-        let inner = trimmed[1..trimmed.len() - 1].trim();
-        if !inner.is_empty() && !inner.contains(['<', '>', ' ', '\t']) {
-            return Some(inner.to_ascii_lowercase());
-        }
-    }
-    None
-}
-
-fn is_closing_tag(trimmed: &str, tag: &str) -> bool {
-    if trimmed.starts_with("</") && trimmed.ends_with('>') && trimmed.len() > 3 {
-        let inner = trimmed[2..trimmed.len() - 1].trim();
-        return inner.eq_ignore_ascii_case(tag);
-    }
-    false
-}
-
-fn split_ovpn_tokens(line: &str) -> Vec<String> {
-    let mut tokens = Vec::new();
-    let mut cur = String::new();
-    let mut quote: Option<char> = None;
-    let mut chars = line.chars();
-    while let Some(c) = chars.next() {
-        match quote {
-            Some(q) => {
-                if c == q {
-                    quote = None;
-                } else if c == '\\' && q == '"' {
-                    if let Some(next) = chars.next() {
-                        cur.push(next);
-                    }
-                } else {
-                    cur.push(c);
-                }
-            }
-            None => match c {
-                '"' | '\'' => quote = Some(c),
-                ' ' | '\t' => {
-                    if !cur.is_empty() {
-                        tokens.push(std::mem::take(&mut cur));
-                    }
-                }
-                '#' | ';' => break,
-                _ => cur.push(c),
-            },
-        }
-    }
-    if !cur.is_empty() {
-        tokens.push(cur);
-    }
-    tokens
 }

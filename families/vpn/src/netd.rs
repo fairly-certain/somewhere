@@ -19,8 +19,8 @@ use crate::netd_types::{
 use crate::profiles::LiveProfileStatus;
 
 pub use crate::netd_types::{
-    NETD_PROTOCOL, NetdChallenge, NetdCreateUplinkRequest, NetdDnsRule, NetdGatewayStatus,
-    NetdHello, NetdProfileMeta, NetdProfileStatus, NetdStatus, NetdUplinkGrant,
+    NETD_PROTOCOL, NetdChallenge, NetdCreateUplinkRequest, NetdDnsRule, NetdErrorBody,
+    NetdGatewayStatus, NetdHello, NetdProfileMeta, NetdProfileStatus, NetdStatus, NetdUplinkGrant,
     NetdUpsertProfileRequest,
 };
 
@@ -323,7 +323,7 @@ impl NetdClient {
             .iter()
             .map(|r| WireDnsRule {
                 pattern: r.suffix.as_str(),
-                kind: normalize_dns_rule_kind(&r.mode),
+                kind: normalize_dns_rule_kind(&r.suffix, &r.mode),
                 profile_id: r.owner_profile_id.as_deref().unwrap_or(""),
                 priority: r.priority,
             })

@@ -64,11 +64,14 @@ pub use gateway_types::{
 pub use gateway_verify::GATEWAY_VERIFY;
 pub use mode::{ModeOptions, ProbeOutcome, TargetProber, TcpProber, VpnMode};
 pub use netd::{
-    NETD_PROTOCOL, NetdChallenge, NetdClient, NetdCreateUplinkRequest, NetdDnsRule,
+    NETD_PROTOCOL, NetdChallenge, NetdClient, NetdCreateUplinkRequest, NetdDnsRule, NetdErrorBody,
     NetdGatewayStatus, NetdHello, NetdProfileMeta, NetdProfileStatus, NetdStatus, NetdUplinkGrant,
     NetdUpsertProfileRequest,
 };
-pub use netd_secrets::{NetdWireGuardConfig, split_ovpn_for_netd, split_wireguard_for_netd};
+pub use netd_secrets::{
+    NetdWireGuardConfig, normalize_cidr_or_host_route, split_ovpn_for_netd,
+    split_wireguard_for_netd,
+};
 pub use pack_templates::{
     PACKS_OBSERVE, VpnPackBindingStatus, VpnPackProfileSummary, VpnPackRuleSummary, VpnPackSource,
     VpnPackSummary,

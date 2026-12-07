@@ -152,8 +152,20 @@ impl Interactive for ConnectProfile {
                     )));
                 }
                 "needs_code" => {
+                    let live = store.live_profile(&id).await;
+                    let challenge_kind = live
+                        .as_ref()
+                        .map(|l| l.challenge_kind.as_str())
+                        .unwrap_or("");
+                    let challenge_url = live.as_ref().map(|l| l.challenge_url.trim()).unwrap_or("");
+                    let allow_auto_otp = challenge_allows_auto_otp(
+                        challenge_kind,
+                        challenge_url,
+                        profile.challenge_prompt.as_deref(),
+                    );
                     let mut fallback_note = String::new();
-                    if !tried_otp_binding
+                    if allow_auto_otp
+                        && !tried_otp_binding
                         && let Some(binding) = profile.otp_binding.as_deref()
                         && let Some(secrets) = self.family.reach.secrets.as_ref()
                     {
@@ -194,6 +206,9 @@ impl Interactive for ConnectProfile {
                     let mut purpose = profile.challenge_prompt.clone().unwrap_or_else(|| {
                         format!("Enter the 2FA verification code for VPN '{}'.", profile.id)
                     });
+                    if !challenge_url.is_empty() && !purpose.contains(challenge_url) {
+                        purpose.push_str(&format!(" ({challenge_url})"));
+                    }
                     if !fallback_note.is_empty() {
                         purpose.push_str(&fallback_note);
                     }
@@ -246,5 +261,68 @@ impl Interactive for ConnectProfile {
                 }
             }
         }
+    }
+}
+
+/// Returns whether automatic `otp_binding` TOTP resolution is permitted for the active challenge.
+///
+/// Only empty, `"totp"`, `"otp"`, and `"token"` challenge kinds allow auto-OTP; `"passphrase"`,
+/// `"saml_url"`, and URL-bearing prompts require explicit interactive user input.
+pub(crate) fn challenge_allows_auto_otp(
+    challenge_kind: &str,
+    challenge_url: &str,
+    prompt: Option<&str>,
+) -> bool {
+    let kind = challenge_kind.trim();
+    if !kind.is_empty() {
+        return matches!(kind.to_ascii_lowercase().as_str(), "totp" | "otp" | "token");
+    }
+    if !challenge_url.trim().is_empty() {
+        return false;
+    }
+    if let Some(p) = prompt {
+        let lower = p.to_ascii_lowercase();
+        if lower.contains("https://") || lower.contains("http://") || lower.contains("passphrase") {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::challenge_allows_auto_otp;
+
+    #[test]
+    fn auto_otp_guard_allows_only_otp_kinds_and_refuses_passphrase_or_saml() {
+        assert!(challenge_allows_auto_otp("", "", Some("Enter 2FA code")));
+        assert!(challenge_allows_auto_otp("totp", "", Some("Enter code")));
+        assert!(challenge_allows_auto_otp("otp", "", Some("Enter code")));
+        assert!(challenge_allows_auto_otp("token", "", Some("Enter code")));
+        assert!(!challenge_allows_auto_otp(
+            "passphrase",
+            "",
+            Some("Enter private key passphrase")
+        ));
+        assert!(!challenge_allows_auto_otp(
+            "saml_url",
+            "https://sso.corp.example/login",
+            Some("Complete SSO")
+        ));
+        assert!(!challenge_allows_auto_otp(
+            "",
+            "https://sso.corp.example/login",
+            Some("Complete SSO")
+        ));
+        assert!(!challenge_allows_auto_otp(
+            "",
+            "",
+            Some("Complete SSO (https://sso.corp.example/login)")
+        ));
+        assert!(!challenge_allows_auto_otp(
+            "",
+            "",
+            Some("Enter Private Key Passphrase:")
+        ));
     }
 }

@@ -14,9 +14,11 @@ use sw_kernel_types::EffectFuture;
 use sw_verb::schema::{array, object, open, string};
 use sw_verb::schemars::JsonSchema;
 
-use crate::profiles::VpnDriver;
+use crate::profiles::{LiveProfileStatus, VpnDriver};
 
-pub use crate::cidr::{CidrPrefix, validate_routes, validate_synthetic_prefix};
+pub use crate::cidr::{
+    CidrPrefix, normalize_cidr_or_host_route, validate_routes, validate_synthetic_prefix,
+};
 
 /// How a VPN profile handles two-factor / multi-factor authentication on connect.
 #[derive(
@@ -210,12 +212,12 @@ pub fn parse_ovpn_config(content: &str) -> ParsedVpnConfig {
     out
 }
 
-/// Parses a WireGuard `.conf` file for endpoint, allowed CIDRs, DNS, and MTU hints.
+/// Parses a WireGuard `.conf` file for endpoint, allowed CIDRs, DNS, search domains, and MTU hints.
 #[must_use]
 pub fn parse_wireguard_config(content: &str) -> ParsedVpnConfig {
     let mut out = ParsedVpnConfig::default();
     for raw_line in content.lines() {
-        let line = raw_line.split('#').next().unwrap_or("").trim();
+        let line = raw_line.split(['#', ';']).next().unwrap_or("").trim();
         if line.is_empty() || line.starts_with('[') {
             continue;
         }
@@ -230,14 +232,27 @@ pub fn parse_wireguard_config(content: &str) -> ParsedVpnConfig {
             }
             "dns" => {
                 for item in val.split(',') {
-                    push_unique(&mut out.dns, item);
+                    let cleaned = item.trim();
+                    if cleaned.is_empty() {
+                        continue;
+                    }
+                    if cleaned.parse::<std::net::IpAddr>().is_ok() {
+                        push_unique(&mut out.dns, cleaned);
+                    } else {
+                        let domain = cleaned.trim_start_matches('~').trim_end_matches('.');
+                        if !domain.is_empty() {
+                            push_unique(&mut out.domains, domain);
+                        }
+                    }
                 }
             }
             "allowedips" => {
                 for item in val.split(',') {
                     let trimmed = item.trim();
                     if !trimmed.is_empty() && trimmed != "0.0.0.0/0" && trimmed != "::/0" {
-                        push_unique(&mut out.routes, trimmed);
+                        let normalized = normalize_cidr_or_host_route(trimmed)
+                            .unwrap_or_else(|_| trimmed.to_owned());
+                        push_unique(&mut out.routes, &normalized);
                     }
                 }
             }
@@ -502,6 +517,11 @@ pub trait VpnProfileStore: Send + Sync + fmt::Debug {
     fn discover(&self) -> EffectFuture<'_, Result<DiscoverProfilesResult, String>> {
         Box::pin(async { Ok((Vec::new(), Vec::new())) })
     }
+
+    /// Optional live status snapshot (including `challenge_kind` and `challenge_url`) for `id`.
+    fn live_profile(&self, _id: &str) -> EffectFuture<'_, Option<LiveProfileStatus>> {
+        Box::pin(async { None })
+    }
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -621,6 +641,28 @@ AllowedIPs = 10.66.0.0/16, 172.16.0.0/12, 0.0.0.0/0
         assert_eq!(parsed.dns, vec!["10.66.66.1", "1.1.1.1"]);
         assert_eq!(parsed.routes, vec!["10.66.0.0/16", "172.16.0.0/12"]);
         assert_eq!(parsed.mtu, Some(1420));
+    }
+
+    #[test]
+    fn parses_wireguard_dns_separating_ips_from_search_domains_and_normalizes_host_routes() {
+        let sample = r#"
+[Interface]
+PrivateKey = REDACTED
+Address = 10.1.0.2/24
+DNS = 10.1.0.53, corp.example, ~internal.example., fd00::53
+
+[Peer]
+PublicKey = PUB
+Endpoint = wg.corp.example:51820
+AllowedIPs = 10.0.0.1, fd00::1, 10.1.0.0/16
+"#;
+        let parsed = parse_wireguard_config(sample);
+        assert_eq!(parsed.dns, vec!["10.1.0.53", "fd00::53"]);
+        assert_eq!(parsed.domains, vec!["corp.example", "internal.example"]);
+        assert_eq!(
+            parsed.routes,
+            vec!["10.0.0.1/32", "fd00::1/128", "10.1.0.0/16"]
+        );
     }
 
     #[test]
