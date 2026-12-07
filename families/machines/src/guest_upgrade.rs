@@ -54,27 +54,33 @@ trap 'rm -f "$tmp"' EXIT
 cat > "$tmp"
 chmod 0755 "$tmp"
 "$tmp" --version >/dev/null
+if [ -n "$priv" ]; then $priv chown 0:0 "$tmp" 2>/dev/null || true; fi
 $priv mkdir -p "$dest_dir"
 $priv mv -f "$tmp" "$staged"
 if [ -e "$dest" ]; then $priv cp -p "$dest" "$prev"; fi
 printf '%s\n' "$deadline_s" > "$marker"
-(
-  sleep "$deadline_s"
-  if [ -f "$marker" ] && [ -x "$prev" ]; then
-    $priv cp -p "$prev" "${dest}.rb"
-    $priv mv -f "${dest}.rb" "$dest"
-    if command -v systemctl >/dev/null 2>&1; then
-      if systemctl is-active --quiet sw-guestd.service 2>/dev/null; then
-        $priv systemctl restart sw-guestd.service || true
+watchdog='sleep "$1"; if [ -f "$2" ] && [ -x "$3" ]; then cp -p "$3" "${4}.rb" && mv -f "${4}.rb" "$4"; if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet sw-guestd.service 2>/dev/null; then systemctl restart --no-block sw-guestd.service || true; fi; rm -f "$2"; fi'
+if command -v systemd-run >/dev/null 2>&1 && systemctl is-active --quiet sw-guestd.service 2>/dev/null; then
+  $priv systemd-run --quiet --no-block --collect -- sh -c "$watchdog" _ "$deadline_s" "$marker" "$prev" "$dest"
+else
+  (
+    sleep "$deadline_s"
+    if [ -f "$marker" ] && [ -x "$prev" ]; then
+      $priv cp -p "$prev" "${dest}.rb"
+      $priv mv -f "${dest}.rb" "$dest"
+      if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet sw-guestd.service 2>/dev/null; then
+        $priv systemctl restart --no-block sw-guestd.service || true
       fi
+      rm -f "$marker"
     fi
-    rm -f "$marker"
-  fi
-) </dev/null >/dev/null 2>&1 &
+  ) </dev/null >/dev/null 2>&1 &
+fi
 $priv mv -f "$staged" "$dest"
-if command -v systemctl >/dev/null 2>&1; then
-  if systemctl is-active --quiet sw-guestd.service 2>/dev/null; then
-    $priv systemctl restart sw-guestd.service
+if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet sw-guestd.service 2>/dev/null; then
+  if command -v systemd-run >/dev/null 2>&1; then
+    $priv systemd-run --quiet --no-block --collect -- systemctl restart sw-guestd.service
+  else
+    $priv systemctl restart --no-block sw-guestd.service
   fi
 fi"#;
 
@@ -94,13 +100,15 @@ tmp="${dest}.rb.$$"
 $priv cp -p "$prev" "$tmp"
 $priv chmod 0755 "$tmp"
 $priv mv -f "$tmp" "$dest"
-if command -v systemctl >/dev/null 2>&1; then
-  if systemctl is-active --quiet sw-guestd.service 2>/dev/null; then
-    $priv systemctl restart sw-guestd.service
-  fi
-fi
 rm -f "$marker"
-"$dest" --version"#;
+"$dest" --version
+if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet sw-guestd.service 2>/dev/null; then
+  if command -v systemd-run >/dev/null 2>&1; then
+    $priv systemd-run --quiet --no-block --collect -- systemctl restart sw-guestd.service
+  else
+    $priv systemctl restart --no-block sw-guestd.service
+  fi
+fi"#;
 
 fn trust_roots_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({"type": ["string", "object"]})
@@ -463,8 +471,21 @@ impl Verb for GuestUpgrade {
         )
         .await;
 
-        let failure = match swap_res {
-            Ok(_) => match verify_post_swap(
+        // Restarting sw-guestd.service can close the guest-control stream before the swap
+        // script's exit frame flushes (SW_PROVIDER_READ_FAILED); verify_post_swap proves
+        // whether the new daemon actually came up healthy.
+        let swap_proceed = match &swap_res {
+            Ok(_) => Ok(()),
+            Err(sw_compute::ProviderError::Failed { reason, .. })
+                if *reason == sw_compute::reason::SW_PROVIDER_READ_FAILED =>
+            {
+                Ok(())
+            }
+            Err(err) => Err(err.to_string()),
+        };
+
+        let failure = match swap_proceed {
+            Ok(()) => match verify_post_swap(
                 &*executor,
                 &op,
                 &clock,

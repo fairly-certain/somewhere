@@ -31,6 +31,7 @@ struct FakeGuest {
     initial_version: String,
     swapped_version: String,
     fail_post_swap: Mutex<bool>,
+    eof_on_swap: Mutex<bool>,
     current_version: Mutex<String>,
 }
 
@@ -42,6 +43,7 @@ impl FakeGuest {
             initial_version: initial_version.to_owned(),
             swapped_version: swapped_version.to_owned(),
             fail_post_swap: Mutex::new(false),
+            eof_on_swap: Mutex::new(false),
             current_version: Mutex::new(initial_version.to_owned()),
         }
     }
@@ -106,6 +108,14 @@ impl Executor for FakeGuest {
             }
         } else if cmd.contains(".staged") {
             *self.current_version.lock().expect("lock") = self.swapped_version.clone();
+            if *self.eof_on_swap.lock().expect("lock") {
+                return Box::pin(async move {
+                    Err(ProviderError::Failed {
+                        reason: sw_compute::reason::SW_PROVIDER_READ_FAILED,
+                        message: "guest control for m1: unexpected end of file".into(),
+                    })
+                });
+            }
             (0, Vec::new(), Vec::new())
         } else if cmd.contains("no previous sw-guestd") {
             *self.current_version.lock().expect("lock") = self.initial_version.clone();
@@ -522,6 +532,31 @@ async fn rejects_bad_manifest_sig_hash_and_swaps_preserving_boot_id_and_row_vers
         json!(false)
     );
 
+    // 5b. Guest-control EOF during sw-guestd restart still verifies post-swap and succeeds.
+    *held.current_version.lock().expect("lock") = "0.1.0".into();
+    *held.eof_on_swap.lock().expect("lock") = true;
+    let eof_call = DirectCall::new(
+        upgrade_decl,
+        OperationId::from_parts(ts, 7),
+        json!({
+            "machine": "firecracker/m1",
+            "manifest_json": manifest_raw,
+            "manifest_sig": good_sig,
+            "trust_roots": roots,
+            "binary": bin_path.display().to_string(),
+            "health_timeout_ms": 500,
+        }),
+    )
+    .expect("call");
+    let eof_out = upgrade_handler
+        .execute(eof_call.call())
+        .await
+        .expect("guest-control EOF during restart should recover via verify_post_swap");
+    assert_eq!(eof_out.output["upgraded"], json!(true));
+    assert_eq!(eof_out.output["to_version"], json!("0.2.0"));
+    assert_eq!(eof_out.output["boot_id"], json!("boot-preserve-42"));
+    *held.eof_on_swap.lock().expect("lock") = false;
+
     // 6. Post-swap failure auto-restores .previous and appends guest.upgrade.rolled_back NDJSON evidence.
     *held.current_version.lock().expect("lock") = "0.1.0".into();
     *held.fail_post_swap.lock().expect("lock") = true;
@@ -559,7 +594,10 @@ async fn rejects_bad_manifest_sig_hash_and_swaps_preserving_boot_id_and_row_vers
 fn swap_and_rollback_scripts_stage_in_tmp_elevate_when_needed_and_pass_sh_syntax() {
     assert!(SWAP_SCRIPT.contains("tmp=\"/tmp/sw-guestd.staged.$$\""));
     assert!(SWAP_SCRIPT.contains("priv=\"sudo -n\""));
+    assert!(SWAP_SCRIPT.contains("systemd-run --quiet --no-block --collect"));
+    assert!(SWAP_SCRIPT.contains("systemctl restart --no-block sw-guestd.service"));
     assert!(ROLLBACK_SCRIPT.contains("priv=\"sudo -n\""));
+    assert!(ROLLBACK_SCRIPT.contains("systemd-run --quiet --no-block --collect"));
     for (name, script) in [
         ("SWAP_SCRIPT", SWAP_SCRIPT),
         ("ROLLBACK_SCRIPT", ROLLBACK_SCRIPT),
