@@ -5,11 +5,14 @@ import (
 	"io"
 	"math"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/clierror"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/config"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/output"
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/updater"
 	"github.com/fairly-certain/somewhere/runtime/internal/backend"
 	"github.com/fairly-certain/somewhere/runtime/internal/baseinputs"
 	"github.com/fairly-certain/somewhere/runtime/internal/baserefresh"
@@ -42,6 +45,7 @@ func applicationBaseRefreshService(cfg config.Config, home string, progress io.W
 		InputDelivery: delivery,
 	}
 	if reuse {
+		settings.Companion = resolveSeedCompanion(settings.Companion)
 		generation := ""
 		if len(cfg.Firecracker.ImportedBaseGenerations) > 0 {
 			generation = cfg.Firecracker.ImportedBaseGenerations[0]
@@ -54,6 +58,36 @@ func applicationBaseRefreshService(cfg config.Config, home string, progress io.W
 		settings.CredentialFile = base.CredentialFile
 	}
 	return baserefresh.New(home, settings, progress)
+}
+
+// resolveSeedCompanion locates a verified sw/somewhere CLI binary for code-only
+// base refresh when [firecracker.base].companion is pinned to sw-machined (which
+// is required for public --refresh-db builds, whereas seed refresh installs the
+// CLI companion inside the guest).
+func resolveSeedCompanion(configured string) string {
+	platform := "linux-" + runtime.GOARCH
+	if configured != "" && updater.VerifyReleaseBinary(configured, platform) == nil {
+		return configured
+	}
+	candidates := make([]string, 0, 4)
+	if exe, err := os.Executable(); err == nil && exe != "" {
+		dir := filepath.Dir(exe)
+		candidates = append(candidates, filepath.Join(dir, "sw"), filepath.Join(dir, "somewhere"))
+	}
+	for _, name := range []string{"sw", "somewhere"} {
+		if path, err := exec.LookPath(name); err == nil && path != "" {
+			candidates = append(candidates, path)
+		}
+	}
+	for _, candidate := range candidates {
+		if abs, err := filepath.Abs(candidate); err == nil {
+			candidate = abs
+		}
+		if updater.VerifyReleaseBinary(candidate, platform) == nil {
+			return candidate
+		}
+	}
+	return configured
 }
 
 func baseResource(value int) uint32 {

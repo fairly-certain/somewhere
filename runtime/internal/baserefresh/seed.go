@@ -83,7 +83,7 @@ func newSeedIntent(ctx context.Context, settings Settings) (intent, error) {
 		return intent{}, err
 	}
 	if kind != "imported" || id != settings.Retained.GenerationID {
-		return intent{}, errors.New("code-only reuse requires the selected imported generation; public data reuse is unsupported")
+		return intent{}, errors.New("code-only reuse requires the selected imported generation; public data reuse is unsupported (rerun with --refresh-db to refresh a public application base)")
 	}
 	if _, err := selection.persistentConfiguration(); err != nil {
 		return intent{}, err

@@ -72,7 +72,8 @@ tmp_roots=$(mktemp)
 tmp_seen_repos=$(mktemp)
 tmp_raw=$(mktemp)
 tmp_err=$(mktemp)
-trap 'rm -f "$tmp_candidates" "$tmp_scan_roots" "$tmp_repos" "$tmp_roots" "$tmp_seen_repos" "$tmp_raw" "$tmp_err"' EXIT
+tmp_res_dir=$(mktemp -d)
+trap 'rm -rf "$tmp_candidates" "$tmp_scan_roots" "$tmp_repos" "$tmp_roots" "$tmp_seen_repos" "$tmp_raw" "$tmp_err" "$tmp_res_dir"' EXIT
 
 default_root="$1"
 shift
@@ -203,7 +204,8 @@ is_managed_entry() {
   fi
   sub="${entry#"$root_dir/"}"
   while IFS= read -r line; do
-    line=$(printf '%s' "$line" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
+    line="${line#"${line%%[![:space:]]*}"}"
+    line="${line%"${line##*[![:space:]]}"}"
     case "$line" in
       ""|\#*) continue ;;
     esac
@@ -281,81 +283,131 @@ while IFS= read -r root; do
 
   while IFS= read -r repo; do
     [ -n "$repo" ] || continue
-    seen_already=0
-    while IFS= read -r prev_repo; do
-      [ -n "$prev_repo" ] || continue
-      if [ "$repo" = "$prev_repo" ]; then
-        seen_already=1
-        break
-      fi
-    done < "$tmp_seen_repos"
-    [ "$seen_already" -eq 0 ] || continue
-    printf '%s\n' "$repo" >> "$tmp_seen_repos"
-
-    rel=$(display_path "$repo")
-    : > "$tmp_err"
-    if ! status_out=$(git -C "$repo" status --porcelain --untracked-files=all 2>"$tmp_err") || [ -s "$tmp_err" ]; then
-      add_uninspected "$rel" "git status failed while inspecting repository"
+    if grep -Fxq -- "$repo" "$tmp_seen_repos" 2>/dev/null; then
       continue
     fi
-    changed=0
-    if [ -n "$status_out" ]; then
-      changed=$(printf '%s\n' "$status_out" | wc -l | tr -d ' ')
-    fi
-    stashed=0
-    if git -C "$repo" rev-parse --verify refs/stash >/dev/null 2>&1; then
-      if ! stash_out=$(git -C "$repo" rev-list --walk-reflogs --count refs/stash 2>/dev/null); then
-        add_uninspected "$rel" "git rev-list failed while checking stashes"
-        continue
-      fi
-      stashed=$(printf '%s' "$stash_out" | tr -d ' \n')
-      [ -n "$stashed" ] || stashed=0
-    fi
-    unpushed=0
-    commit=""
-    if git -C "$repo" rev-parse --verify HEAD >/dev/null 2>&1; then
-      commit=$(git -C "$repo" rev-parse HEAD 2>/dev/null || true)
-    fi
-    has_branches=0
-    if [ -n "$(git -C "$repo" for-each-ref --format='%(refname)' refs/heads 2>/dev/null | head -n 1)" ]; then
-      has_branches=1
-    fi
-    if [ "$has_branches" -eq 1 ] || [ -n "$commit" ]; then
-      has_remotes=0
-      if [ -n "$(git -C "$repo" for-each-ref --format='%(refname)' refs/remotes 2>/dev/null | head -n 1)" ]; then
-        has_remotes=1
-      fi
-      if [ "$has_remotes" -eq 1 ]; then
-        if [ -n "$commit" ]; then
-          if ! unpushed_out=$(git -C "$repo" rev-list --count --branches HEAD --not --remotes 2>/dev/null); then
-            add_uninspected "$rel" "git rev-list failed while checking unpushed commits"
-            continue
-          fi
-        else
-          if ! unpushed_out=$(git -C "$repo" rev-list --count --branches --not --remotes 2>/dev/null); then
-            add_uninspected "$rel" "git rev-list failed while checking unpushed commits"
-            continue
-          fi
-        fi
-      else
-        if [ -n "$commit" ]; then
-          if ! unpushed_out=$(git -C "$repo" rev-list --count --branches HEAD 2>/dev/null); then
-            add_uninspected "$rel" "git rev-list failed while checking unpushed commits"
-            continue
-          fi
-        else
-          if ! unpushed_out=$(git -C "$repo" rev-list --count --branches 2>/dev/null); then
-            add_uninspected "$rel" "git rev-list failed while checking unpushed commits"
-            continue
-          fi
-        fi
-      fi
-      unpushed=$(printf '%s' "$unpushed_out" | tr -d ' \n')
-      [ -n "$unpushed" ] || unpushed=0
-    fi
-    add_repo "$rel" "$changed" "$unpushed" "$stashed" "$commit"
+    printf '%s\n' "$repo" >> "$tmp_seen_repos"
   done < "$tmp_roots"
 done < "$tmp_scan_roots"
+
+inspect_worker='
+  res_dir="$1"
+  home_dir="$2"
+  item="$3"
+  idx="${item%% *}"
+  repo="${item#* }"
+
+  case "$repo" in
+    "$home_dir") rel="." ;;
+    "$home_dir"/*) rel="${repo#"$home_dir/"}" ;;
+    *) rel="$repo" ;;
+  esac
+
+  json_escape() {
+    printf "%s" "$1" | sed -e "s/\\\\/\\\\\\\\/g" -e "s/\"/\\\\\"/g" -e "s/	/\\\\t/g" | tr "\n\r" "  "
+  }
+
+  write_uninspected() {
+    p=$(json_escape "$1")
+    d=$(json_escape "$2")
+    printf "{\"path\":\"%s\",\"detail\":\"%s\"}" "$p" "$d" > "$res_dir/$idx.err"
+  }
+
+  w_err="$res_dir/$idx.stderr"
+  : > "$w_err"
+  if ! status_out=$(git -C "$repo" status --porcelain --untracked-files=all 2>"$w_err") || [ -s "$w_err" ]; then
+    rm -f "$w_err"
+    write_uninspected "$rel" "git status failed while inspecting repository"
+    exit 0
+  fi
+  rm -f "$w_err"
+  changed=0
+  if [ -n "$status_out" ]; then
+    changed=$(printf "%s\n" "$status_out" | wc -l | tr -d " ")
+  fi
+  stashed=0
+  if git -C "$repo" rev-parse --verify refs/stash >/dev/null 2>&1; then
+    if ! stash_out=$(git -C "$repo" rev-list --walk-reflogs --count refs/stash 2>/dev/null); then
+      write_uninspected "$rel" "git rev-list failed while checking stashes"
+      exit 0
+    fi
+    stashed=$(printf "%s" "$stash_out" | tr -d " \n")
+    [ -n "$stashed" ] || stashed=0
+  fi
+  unpushed=0
+  commit=""
+  if git -C "$repo" rev-parse --verify HEAD >/dev/null 2>&1; then
+    commit=$(git -C "$repo" rev-parse HEAD 2>/dev/null || true)
+  fi
+  has_branches=0
+  if [ -n "$(git -C "$repo" for-each-ref --count=1 --format=x refs/heads 2>/dev/null)" ]; then
+    has_branches=1
+  fi
+  if [ "$has_branches" -eq 1 ] || [ -n "$commit" ]; then
+    has_remotes=0
+    if [ -n "$(git -C "$repo" for-each-ref --count=1 --format=x refs/remotes 2>/dev/null)" ]; then
+      has_remotes=1
+    fi
+    if [ "$has_remotes" -eq 1 ]; then
+      if [ -n "$commit" ]; then
+        if ! unpushed_out=$(git -C "$repo" rev-list --count --branches HEAD --not --remotes 2>/dev/null); then
+          write_uninspected "$rel" "git rev-list failed while checking unpushed commits"
+          exit 0
+        fi
+      else
+        if ! unpushed_out=$(git -C "$repo" rev-list --count --branches --not --remotes 2>/dev/null); then
+          write_uninspected "$rel" "git rev-list failed while checking unpushed commits"
+          exit 0
+        fi
+      fi
+    else
+      if [ -n "$commit" ]; then
+        if ! unpushed_out=$(git -C "$repo" rev-list --count --branches HEAD 2>/dev/null); then
+          write_uninspected "$rel" "git rev-list failed while checking unpushed commits"
+          exit 0
+        fi
+      else
+        if ! unpushed_out=$(git -C "$repo" rev-list --count --branches 2>/dev/null); then
+          write_uninspected "$rel" "git rev-list failed while checking unpushed commits"
+          exit 0
+        fi
+      fi
+    fi
+    unpushed=$(printf "%s" "$unpushed_out" | tr -d " \n")
+    [ -n "$unpushed" ] || unpushed=0
+  fi
+  p=$(json_escape "$rel")
+  cm=$(json_escape "$commit")
+  printf "{\"path\":\"%s\",\"present\":true,\"changed\":%s,\"unpushed\":%s,\"stashed\":%s,\"commit\":\"%s\"}" "$p" "$changed" "$unpushed" "$stashed" "$cm" > "$res_dir/$idx.repo"
+'
+
+if [ -s "$tmp_seen_repos" ]; then
+  if printf 'a\0' | xargs -0 -P 2 -n 1 true >/dev/null 2>&1; then
+    idx=0
+    while IFS= read -r repo; do
+      [ -n "$repo" ] || continue
+      idx=$((idx + 1))
+      printf '%06d %s\0' "$idx" "$repo"
+    done < "$tmp_seen_repos" | xargs -0 -P 8 -n 1 sh -c "$inspect_worker" _ "$tmp_res_dir" "$HOME"
+  else
+    idx=0
+    while IFS= read -r repo; do
+      [ -n "$repo" ] || continue
+      idx=$((idx + 1))
+      sh -c "$inspect_worker" _ "$tmp_res_dir" "$HOME" "$(printf '%06d %s' "$idx" "$repo")"
+    done < "$tmp_seen_repos"
+  fi
+  for f in "$tmp_res_dir"/*.repo; do
+    [ -f "$f" ] || continue
+    repos_json="${repos_json}${repos_sep}$(cat "$f")"
+    repos_sep=","
+  done
+  for f in "$tmp_res_dir"/*.err; do
+    [ -f "$f" ] || continue
+    uninspected_json="${uninspected_json}${uninspected_sep}$(cat "$f")"
+    uninspected_sep=","
+  done
+fi
 
 printf '{"repositories":[%s],"workspace_absent":false,"uninspected":[%s]}\n' "$repos_json" "$uninspected_json"
 `

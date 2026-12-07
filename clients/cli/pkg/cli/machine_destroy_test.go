@@ -2,7 +2,9 @@ package cli
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"os/exec"
@@ -816,5 +818,110 @@ func TestMachineDestroyCrossHostCollisionRefusesPeerTarget(t *testing.T) {
 	// Identical shared cloud sandbox (matching non-empty ExternalID) is not a collision.
 	if _, _, err := f.run(nil, "machine", "destroy", "boat/shared", "--host", "macbook", "--dry-run", "--yes", "--force"); err != nil {
 		t.Fatalf("destroy shared cloud sandbox with matching ExternalID failed: %v", err)
+	}
+}
+
+func TestMachineDestroyParallelMultiRepoProbeDeterministic(t *testing.T) {
+	t.Parallel()
+	guestHome := t.TempDir()
+	stackDir := filepath.Join(guestHome, "stack")
+	if err := os.MkdirAll(stackDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(stackDir, ".somewhere-managed"), []byte("  # comment\n  managed.txt  \n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(stackDir, "managed.txt"), []byte("ok\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	makePushedRepo := func(name string) string {
+		bare := filepath.Join(t.TempDir(), name+".git")
+		repo := filepath.Join(stackDir, name)
+		runGit := func(dir string, args ...string) {
+			t.Helper()
+			cmd := exec.Command("git", args...)
+			cmd.Dir = dir
+			cmd.Env = append(os.Environ(),
+				"GIT_AUTHOR_NAME=Test", "GIT_AUTHOR_EMAIL=test@example.com",
+				"GIT_COMMITTER_NAME=Test", "GIT_COMMITTER_EMAIL=test@example.com",
+			)
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("git %v in %s: %v\n%s", args, dir, err, out)
+			}
+		}
+		if err := os.MkdirAll(bare, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		runGit(bare, "init", "--bare", "-b", "main")
+		if err := os.MkdirAll(repo, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		runGit(repo, "init", "-b", "main")
+		runGit(repo, "remote", "add", "origin", bare)
+		if err := os.WriteFile(filepath.Join(repo, "README.md"), []byte("v1\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGit(repo, "add", "README.md")
+		runGit(repo, "commit", "-m", "init")
+		runGit(repo, "push", "-u", "origin", "main")
+		return repo
+	}
+
+	for i := range 4 {
+		makePushedRepo(fmt.Sprintf("clean-%02d", i))
+	}
+	dirtyRepo := makePushedRepo("dirty-01")
+	if err := os.WriteFile(filepath.Join(dirtyRepo, "untracked.txt"), []byte("x\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	unpushedRepo := makePushedRepo("unpushed-01")
+	if err := os.WriteFile(filepath.Join(unpushedRepo, "README.md"), []byte("v2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("git", "-C", unpushedRepo, "commit", "-am", "local")
+	cmd.Env = append(os.Environ(),
+		"GIT_AUTHOR_NAME=Test", "GIT_AUTHOR_EMAIL=test@example.com",
+		"GIT_COMMITTER_NAME=Test", "GIT_COMMITTER_EMAIL=test@example.com",
+	)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("commit unpushed: %v\n%s", err, out)
+	}
+
+	probe := exec.Command("sh", "-c", guestDestroyProbeScript, "destroy-probe", filepath.Join(guestHome, "__slash_workspace"))
+	probe.Env = append(os.Environ(), "HOME="+guestHome)
+	out, err := probe.CombinedOutput()
+	if err != nil {
+		t.Fatalf("guest destroy probe failed: %v\n%s", err, out)
+	}
+	var parsed guestDestroyProbe
+	if err := json.Unmarshal(bytes.TrimSpace(out), &parsed); err != nil {
+		t.Fatalf("parse probe output %q: %v", string(out), err)
+	}
+	if len(parsed.Uninspected) != 0 {
+		t.Fatalf("expected managed loose file to be omitted and 0 uninspected issues, got %+v", parsed.Uninspected)
+	}
+	wantOrder := []string{
+		"stack/clean-00",
+		"stack/clean-01",
+		"stack/clean-02",
+		"stack/clean-03",
+		"stack/dirty-01",
+		"stack/unpushed-01",
+	}
+	if len(parsed.Repositories) != len(wantOrder) {
+		t.Fatalf("got %d repos (%+v), want %d", len(parsed.Repositories), parsed.Repositories, len(wantOrder))
+	}
+	for i, wantPath := range wantOrder {
+		got := parsed.Repositories[i]
+		if got.Path != wantPath {
+			t.Fatalf("repo[%d].Path = %q, want %q (deterministic order)", i, got.Path, wantPath)
+		}
+		if wantPath == "stack/dirty-01" && got.Changed != 1 {
+			t.Fatalf("dirty-01 changed = %d, want 1", got.Changed)
+		}
+		if wantPath == "stack/unpushed-01" && got.Unpushed != 1 {
+			t.Fatalf("unpushed-01 unpushed = %d, want 1", got.Unpushed)
+		}
 	}
 }
