@@ -121,6 +121,10 @@ build-cross:
 	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 $(GO) -C clients/cli build -trimpath -ldflags '$(LDFLAGS)' -o "$(CURDIR)/dist/linux-amd64/sw" ./cmd/sw
 	CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 $(GO) -C runtime build -trimpath -ldflags '$(LDFLAGS)' -o "$(CURDIR)/dist/darwin-arm64/sw-machined" ./cmd/sw-machined
 	@if [ -n "$(SOMEWHERE_CODESIGN_IDENTITY)" ]; then codesign --force --sign "$(SOMEWHERE_CODESIGN_IDENTITY)" --identifier dev.fairlycertain.somewhere.sw-machined dist/darwin-arm64/sw-machined && codesign --verify --strict dist/darwin-arm64/sw-machined; fi
+	CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 $(GO) -C runtime build -trimpath -ldflags '$(LDFLAGS)' -o "$(CURDIR)/dist/darwin-arm64/sw-netd" ./cmd/sw-netd
+	@if [ -n "$(SOMEWHERE_CODESIGN_IDENTITY)" ]; then codesign --force --sign "$(SOMEWHERE_CODESIGN_IDENTITY)" --identifier dev.fairlycertain.somewhere.sw-netd dist/darwin-arm64/sw-netd && codesign --verify --strict dist/darwin-arm64/sw-netd; fi
+	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 $(GO) -C runtime build -trimpath -ldflags '$(LDFLAGS)' -o "$(CURDIR)/dist/linux-arm64/sw-netd" ./cmd/sw-netd
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 $(GO) -C runtime build -trimpath -ldflags '$(LDFLAGS)' -o "$(CURDIR)/dist/linux-amd64/sw-netd" ./cmd/sw-netd
 	CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 $(GO) -C runtime build -trimpath -ldflags '$(LDFLAGS)' -o "$(CURDIR)/dist/darwin-arm64/sw-vpnd" ./cmd/sw-vpnd
 	@if [ -n "$(SOMEWHERE_CODESIGN_IDENTITY)" ]; then codesign --force --sign "$(SOMEWHERE_CODESIGN_IDENTITY)" --identifier dev.fairlycertain.somewhere.sw-vpnd dist/darwin-arm64/sw-vpnd && codesign --verify --strict dist/darwin-arm64/sw-vpnd; fi
 	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 $(GO) -C runtime build -trimpath -ldflags '$(LDFLAGS)' -o "$(CURDIR)/dist/linux-arm64/sw-vpnd" ./cmd/sw-vpnd
@@ -197,6 +201,7 @@ install-local:
 	./dist/$$($(GO) env GOOS)-$$($(GO) env GOARCH)/somewhere update --from dist
 	@if [ "$$($(GO) env GOOS)" = darwin ]; then \
 		dir="$$(dirname "$$(command -v somewhere)")" && \
+		install -m 0755 dist/darwin-arm64/sw-netd "$$dir/sw-netd" && \
 		install -m 0755 dist/darwin-arm64/sw-vpnd "$$dir/sw-vpnd" && \
 		if [ -x dist/openvpn/openvpn ]; then install -m 0755 dist/openvpn/openvpn "$$dir/sw-openvpn"; fi; \
 	fi

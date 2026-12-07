@@ -660,6 +660,10 @@ func TestWiringCheckScheduledInSmokeForCrossLaneFiles(t *testing.T) {
 		"clients/cli/pkg/cli/registry_render.go",
 		"clients/cli/pkg/capability/names.gen.go",
 		"clients/cli/pkg/contract/contract.gen.go",
+		"clients/cli/pkg/updater/links.go",
+		"clients/cli/pkg/updater/manifest.go",
+		"tools/mk/go.mk",
+		"tools/scripts/render-homebrew-formula.sh",
 		"providers/compute/docker/src/socket.rs",
 		"providers/compute/boxlite/package.json",
 		"providers/compute/daytona/src/provider.ts",
@@ -701,6 +705,7 @@ func TestWiringCheckScheduledInSmokeForCrossLaneFiles(t *testing.T) {
 		"TestCLITimeoutFlagsAcceptDurations",
 		"TestCLIOpResultReadsHydrateSpilledArtifacts",
 		"TestVPNGatewayPrefixAndSocketParity",
+		"TestSwNetdPackagingParity",
 	} {
 		if !pattern.MatchString(name) {
 			t.Errorf("wiringCheckPattern does not run %s, so smoke never runs it", name)
@@ -744,5 +749,50 @@ func TestVPNGatewayPrefixAndSocketParity(t *testing.T) {
 		if !strings.Contains(string(rustVpn), sock) {
 			t.Errorf("daemon/swd/src/vpn.rs missing root socket %q", sock)
 		}
+	}
+}
+
+// TestSwNetdPackagingParity ensures the build rules (tools/mk/go.mk, checks lane) and the
+// updater (clients/cli/pkg/updater/{links,manifest}.go, interfaces lane) stay aligned on
+// shipping and linking sw-netd across darwin-arm64, linux-arm64, and linux-amd64.
+func TestSwNetdPackagingParity(t *testing.T) {
+	root := wiringRepoRoot(t)
+
+	goMkPath := filepath.Join(root, "tools", "mk", "go.mk")
+	goMkRaw, err := os.ReadFile(goMkPath) // #nosec G304 -- repo-relative test input.
+	if err != nil {
+		t.Fatalf("read %s: %v", goMkPath, err)
+	}
+	goMkLines := strings.Split(string(goMkRaw), "\n")
+	for _, wantOut := range []string{
+		"dist/darwin-arm64/sw-netd",
+		"dist/linux-arm64/sw-netd",
+		"dist/linux-amd64/sw-netd",
+	} {
+		matched := false
+		for _, line := range goMkLines {
+			if strings.Contains(line, wantOut) && strings.Contains(line, "./cmd/sw-netd") {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			t.Errorf("tools/mk/go.mk missing build-cross line compiling ./cmd/sw-netd into %s", wantOut)
+		}
+	}
+
+	linksPath := filepath.Join(root, "clients", "cli", "pkg", "updater", "links.go")
+	linksRaw, err := os.ReadFile(linksPath) // #nosec G304 -- repo-relative test input.
+	if err != nil {
+		t.Fatalf("read %s: %v", linksPath, err)
+	}
+	if !strings.Contains(string(linksRaw), `"sw-netd"`) {
+		t.Errorf("clients/cli/pkg/updater/links.go missing %q in companion symlink list", "sw-netd")
+	}
+
+	manifestPath := filepath.Join(root, "clients", "cli", "pkg", "updater", "manifest.go")
+	goComponents := extractSwitchCaseStrings(t, manifestPath, "IsGoComponent")
+	if !goComponents["sw-netd"] {
+		t.Errorf("clients/cli/pkg/updater/manifest.go IsGoComponent missing %q", "sw-netd")
 	}
 }

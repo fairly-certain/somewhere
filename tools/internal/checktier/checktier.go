@@ -1240,7 +1240,7 @@ func hasRustRule12File(changed []string) bool {
 	return false
 }
 
-const wiringCheckPattern = "^Test(DockerSocketFallbackParity|ComputeProviderPackageScriptsAndCLIWiring|ComputeProviderAllocatableLifecycleVerbCoupling|ComputeProviderSDKAndMockPortability|ComputeProviderUpstreamContractManifests|IngressAndNetworkProviderPackageScripts|TypeScriptPackagesHaveTsconfigCoverage|RecurringCapabilitiesNotSubmittedByCLI|CLITimeoutFlagsAcceptDurations|CLIOpResultReadsHydrateSpilledArtifacts|VPNGatewayPrefixAndSocketParity)$"
+const wiringCheckPattern = "^Test(DockerSocketFallbackParity|ComputeProviderPackageScriptsAndCLIWiring|ComputeProviderAllocatableLifecycleVerbCoupling|ComputeProviderSDKAndMockPortability|ComputeProviderUpstreamContractManifests|IngressAndNetworkProviderPackageScripts|TypeScriptPackagesHaveTsconfigCoverage|RecurringCapabilitiesNotSubmittedByCLI|CLITimeoutFlagsAcceptDurations|CLIOpResultReadsHydrateSpilledArtifacts|VPNGatewayPrefixAndSocketParity|SwNetdPackagingParity)$"
 
 // wiringChecks runs fast cross-lane parity tests whenever a change touches files whose
 // invariants span lanes (CLI init Docker discovery vs sw-kind-docker socket candidates;
@@ -1254,6 +1254,9 @@ func wiringChecks(b planner, in Inputs) {
 		if f == "clients/cli/pkg/cli/init_cmd.go" ||
 			f == "clients/cli/pkg/cli/machine.go" ||
 			f == "clients/cli/pkg/cli/provider.go" ||
+			f == "tools/mk/go.mk" ||
+			f == "tools/scripts/render-homebrew-formula.sh" ||
+			strings.HasPrefix(f, "clients/cli/pkg/updater/") ||
 			strings.HasPrefix(f, "providers/compute/") ||
 			strings.HasPrefix(f, "providers/ingress/") ||
 			strings.HasPrefix(f, "providers/network/") ||
