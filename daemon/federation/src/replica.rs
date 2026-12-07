@@ -32,10 +32,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
-use sw_kernel::replica::{ReplicaFold, Restored};
+use sw_kernel::replica::ReplicaFold;
 use sw_kernel::{Body, Code, ContextId, EffectError, OperationId, Reason, Registry, Seq};
 
-use crate::wire::{Frame, Page, SnapshotPage, Tombstone};
+use crate::wire::{Frame, Page, Tombstone};
 
 pub mod reason {
     use sw_kernel::Reason;
@@ -66,6 +66,7 @@ pub struct Staged {
     fold: ReplicaFold,
     generations: BTreeMap<String, u64>,
     heartbeat_at: Option<Timestamp>,
+    owned_resources: Vec<String>,
     proxied: Proxied,
     artifacts: ReplicaArtifacts,
     contexts: BTreeSet<ContextId>,
@@ -143,6 +144,8 @@ pub struct Stored {
 
 mod delta;
 pub use delta::SaveDelta;
+mod snapshot;
+use snapshot::heartbeat_owned_resources;
 
 /// One authority as this daemon replicates it.
 #[derive(Debug, Clone)]
@@ -157,6 +160,7 @@ pub struct Replica {
     fold_revision: u64,
     generations: BTreeMap<String, u64>,
     heartbeat_at: Option<Timestamp>,
+    owned_resources: Vec<String>,
     pub contact: Option<Timestamp>,
     pub dirty: Dirty,
     /// The position or heartbeat moved since the store last wrote it.
@@ -195,6 +199,7 @@ impl Replica {
             fold_revision: 0,
             generations: BTreeMap::new(),
             heartbeat_at: None,
+            owned_resources: Vec::new(),
             contact: None,
             dirty: Dirty::default(),
             moved: false,
@@ -238,6 +243,7 @@ impl Replica {
             fold_revision: 1,
             generations: stored.generations,
             heartbeat_at: stored.heartbeat_at,
+            owned_resources: Vec::new(),
             contact: stored.contact,
             dirty: Dirty::default(),
             moved: false,
@@ -294,6 +300,11 @@ impl Replica {
 
     pub fn heartbeat_at(&self) -> Option<Timestamp> {
         self.heartbeat_at
+    }
+
+    /// Resources this authority reported holding in its newest heartbeat.
+    pub fn owned_resources(&self) -> &[String] {
+        &self.owned_resources
     }
 
     pub fn epoch(&self) -> u64 {
@@ -534,10 +545,13 @@ impl Replica {
             }
         }
         if frame.capability.as_str() == heartbeat {
-            if matches!(frame.entry.body, Body::Result(_))
+            if let Body::Result(res) = &frame.entry.body
                 && self.heartbeat_at.is_none_or(|at| at < frame.entry.at)
             {
                 self.heartbeat_at = Some(frame.entry.at);
+                if let Some(owned) = heartbeat_owned_resources(res) {
+                    self.owned_resources = owned;
+                }
                 self.moved = true;
             }
             return Ok(());
@@ -596,112 +610,10 @@ impl Replica {
         }
         Ok(())
     }
-
-    /// Folds one page of a bounded snapshot, and answers whether the snapshot is whole and
-    /// replaced the replica.
-    pub fn snapshot(
-        &mut self,
-        page: SnapshotPage,
-        empty: &ReplicaFold,
-        me: &str,
-        heartbeat: &str,
-    ) -> Result<bool, EffectError> {
-        self.check(&page.origin, me)?;
-        if page.epoch < self.epoch {
-            self.position = Position::Unplaced;
-            return Err(self.stale("a snapshot", self.epoch, page.epoch));
-        }
-        let mut staged = match std::mem::replace(&mut self.position, Position::Unplaced) {
-            _ if page.offset == 0 => Box::new(Staged {
-                seq: page.seq,
-                epoch: page.epoch,
-                next: 0,
-                fold: empty.emptied(),
-                generations: BTreeMap::new(),
-                heartbeat_at: None,
-                proxied: Proxied::default(),
-                artifacts: ReplicaArtifacts::default(),
-                contexts: BTreeSet::new(),
-            }),
-            Position::Snapshotting(staged)
-                if staged.seq == page.seq && staged.next == page.offset =>
-            {
-                staged
-            }
-            _ => {
-                self.moved = true;
-                self.durable_meta_dirty = true;
-                return Err(refused(
-                    Code::Failed,
-                    reason::SW_REPLICA_SNAPSHOT,
-                    format!(
-                        "a snapshot page of {} at {} from {} does not follow the pages received; the next exchange starts again",
-                        self.origin, page.seq, page.offset
-                    ),
-                ));
-            }
-        };
-        for generation in &page.generations {
-            staged
-                .generations
-                .insert(generation.id.clone(), generation.generation);
-        }
-        for state in page.views {
-            if staged.fold.restore(state.clone()) == Restored::Unfolded {
-                tracing::warn!(origin = %self.origin, view = %state.view, "federation.replica: a View this build folds with another fold starts from the entries after the snapshot");
-            }
-        }
-        let page_artifacts =
-            artifacts::PageArtifactIndex::build_owned(&page.frames, &page.artifacts);
-        for frame in page.frames {
-            self.check(&frame.origin, me)?;
-            if frame.capability.as_str() == heartbeat {
-                if matches!(frame.entry.body, Body::Result(_)) {
-                    staged.heartbeat_at = staged.heartbeat_at.max(Some(frame.entry.at));
-                }
-                continue;
-            }
-            if let Body::Accepted(accepted) = &frame.entry.body {
-                staged.contexts.insert(accepted.context.clone());
-            }
-            let _ =
-                artifacts::ingest_frame_artifacts(&mut staged.artifacts, &frame, &page_artifacts);
-            staged.proxied.take(&frame.entry, me);
-            staged.fold.hold(frame.entry);
-        }
-        if page.next != 0 {
-            staged.next = page.next;
-            self.position = Position::Snapshotting(staged);
-            return Ok(false);
-        }
-        let Staged {
-            seq,
-            epoch,
-            fold,
-            generations,
-            heartbeat_at,
-            proxied,
-            artifacts,
-            contexts,
-            ..
-        } = *staged;
-        self.fold = fold;
-        self.fold_revision = self.fold_revision.wrapping_add(1);
-        self.proxied = proxied;
-        self.artifacts = artifacts;
-        self.contexts = contexts;
-        self.generations = generations;
-        self.heartbeat_at = heartbeat_at.or(self.heartbeat_at);
-        self.epoch = self.epoch.max(epoch);
-        self.build = Some(page.build);
-        self.position = Position::Following { seq };
-        self.dirty.reset = true;
-        self.moved = true;
-        self.durable_meta_dirty = true;
-        Ok(true)
-    }
 }
 
+#[cfg(test)]
+use crate::wire::SnapshotPage;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

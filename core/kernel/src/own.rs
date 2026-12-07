@@ -377,6 +377,25 @@ fn heartbeat(
     output.insert("daemon".into(), json!(core.daemon.to_string()));
     output.insert("epoch".into(), json!(core.epoch.get()));
     output.insert("build".into(), json!(core.config.build));
+    let mut owned_resources: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for op in core.records.values() {
+        if !crate::owner::is_owner(op) || op.settled() {
+            continue;
+        }
+        let Some(resource) = op.arguments.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        if matches!(
+            crate::owner::OwnerAt::of(core, crate::lease::ResourceKind::Resource, resource),
+            crate::owner::OwnerAt::Holding { owner, .. } if owner == op.id
+        ) {
+            owned_resources.insert(resource.to_owned());
+        }
+    }
+    output.insert(
+        "owned_resources".into(),
+        json!(owned_resources.into_iter().collect::<Vec<_>>()),
+    );
     let summary = format!(
         "{} at epoch {} runs {}.",
         core.daemon,

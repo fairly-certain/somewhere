@@ -279,6 +279,27 @@ impl Federation {
         ports.into_iter().collect()
     }
 
+    /// Returns resources currently reported as held by enrolled non-revoked peers in their
+    /// newest heartbeat (`resource -> owner_daemon_id`).
+    pub fn peer_owned_resources(&self) -> std::collections::BTreeMap<String, String> {
+        self.replicas.load();
+        let mut owned = std::collections::BTreeMap::new();
+        let per_replica = self.replicas.each(|replica| {
+            let list: Vec<(String, String)> = replica
+                .owned_resources()
+                .iter()
+                .map(|r| (r.clone(), replica.origin.clone()))
+                .collect();
+            (!list.is_empty()).then_some(list)
+        });
+        for list in per_replica.into_iter().flatten() {
+            for (resource, origin) in list {
+                owned.entry(resource).or_insert(origin);
+            }
+        }
+        owned
+    }
+
     /// Slices one paged catalogue View directly from the cached merged snapshot in
     /// O(page_size) with O(1) omission accounting.
     pub fn catalogue_page(
@@ -368,6 +389,10 @@ impl Catalogue for Federation {
 
     fn has_remote_rows(&self, view: &str) -> bool {
         VIEWS.contains(&view) && self.replicas.has_any()
+    }
+
+    fn peer_owned_resources(&self) -> std::collections::BTreeMap<String, String> {
+        Federation::peer_owned_resources(self)
     }
 
     fn relay(&self, owner: &str) -> Result<Arc<dyn OutputReader>, Refusal> {

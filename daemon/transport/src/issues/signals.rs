@@ -52,6 +52,7 @@ fn short_hash_hex(text: &str) -> String {
 
 pub(super) fn collect_alert_issues(
     notifications_rows: &[Value],
+    peer_owned_keys: &BTreeSet<String>,
     raw: &mut Vec<IssueRow>,
     seen_messages: &mut BTreeSet<String>,
     alert_untracked: &mut BTreeSet<String>,
@@ -94,7 +95,11 @@ pub(super) fn collect_alert_issues(
             seen_messages.insert(a.message.to_ascii_lowercase());
         }
         if a.code.to_ascii_uppercase().contains("UNTRACKED") && !a.subject.is_empty() {
-            alert_untracked.insert(a.subject.to_ascii_lowercase());
+            let subj_lc = a.subject.to_ascii_lowercase();
+            if peer_owned_keys.contains(&subj_lc) {
+                continue;
+            }
+            alert_untracked.insert(subj_lc);
         }
         raw.push(IssueRow {
             id,

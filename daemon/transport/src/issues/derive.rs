@@ -53,14 +53,73 @@ fn host_label_for_source(source: &str, peer_names: &BTreeMap<String, String>) ->
     }
 }
 
+fn build_peer_owned_keys(input: &IssuesInput) -> BTreeSet<String> {
+    let mut keys: BTreeSet<String> = input
+        .peer_owned
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if keys.is_empty() {
+        return keys;
+    }
+    // Expand peer-owned resource names with the matching remote peer machine row's IDs
+    // (e.g. `boat/ml-lab-base` -> `bx_242xz64c`) so local observations of the same cloud
+    // resource suppress duplicate "outside daemon ownership" warnings by either identifier.
+    for row in &input.machines_rows {
+        let owner = str_field(row, "owner");
+        if owner.is_empty() || owner == input.local_daemon_id {
+            continue;
+        }
+        let current = row.get("current").unwrap_or(row);
+        let fleet = current.get("fleet").unwrap_or(&Value::Null);
+        let name = match str_field(current, "machine") {
+            "" => str_field(fleet, "name"),
+            n => n,
+        };
+        let provider = match str_field(current, "provider_instance") {
+            "" => str_field(fleet, "provider"),
+            p => p,
+        };
+        let target = match str_field(fleet, "target") {
+            "" if !provider.is_empty() && !name.is_empty() && !name.contains('/') => {
+                format!("{provider}/{name}")
+            }
+            "" => name.to_owned(),
+            t => t.to_owned(),
+        };
+        let res_id = current
+            .get("resource")
+            .and_then(|r| r.get("id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        let ext_id = str_field(current, "external_id");
+        let candidates = [target.as_str(), name, res_id, ext_id];
+        if candidates
+            .iter()
+            .any(|c| !c.is_empty() && keys.contains(&c.to_ascii_lowercase()))
+        {
+            for c in candidates {
+                if !c.is_empty() {
+                    keys.insert(c.to_ascii_lowercase());
+                }
+            }
+        }
+    }
+    keys
+}
+
 /// Derives deduplicated, deterministically sorted [`IssueRow`]s from [`IssuesInput`].
 pub fn derive_issues(input: &IssuesInput) -> Vec<IssueRow> {
     let mut raw: Vec<IssueRow> = Vec::new();
     let mut seen_messages: BTreeSet<String> = BTreeSet::new();
     let mut alert_untracked: BTreeSet<String> = BTreeSet::new();
+    let peer_owned_keys = build_peer_owned_keys(input);
 
     collect_alert_issues(
         &input.notifications_rows,
+        &peer_owned_keys,
         &mut raw,
         &mut seen_messages,
         &mut alert_untracked,
@@ -92,6 +151,7 @@ pub fn derive_issues(input: &IssuesInput) -> Vec<IssueRow> {
         &failed_authorities,
         &failed_sources,
         &alert_untracked,
+        &peer_owned_keys,
         &mut raw,
     );
     collect_readiness_issues(&input.readiness_rows, &mut raw);
@@ -300,6 +360,7 @@ fn collect_machine_issues(
     failed_authorities: &BTreeSet<String>,
     failed_sources: &BTreeSet<String>,
     alert_untracked: &BTreeSet<String>,
+    peer_owned_keys: &BTreeSet<String>,
     raw: &mut Vec<IssueRow>,
 ) {
     for row in &input.machines_rows {
@@ -345,9 +406,17 @@ fn collect_machine_issues(
             .and_then(Value::as_str)
             .map(str::trim)
             .unwrap_or("");
-        let unaccounted = bool_field(fleet, "unaccounted")
-            || (!res_id.is_empty() && input.ownership_unaccounted.contains(res_id))
-            || (!target.is_empty() && input.ownership_unaccounted.contains(&target));
+        let ext_id = str_field(current, "external_id");
+        let is_local_row = owner.is_empty() || owner == input.local_daemon_id;
+        let owned_by_peer = (!res_id.is_empty()
+            && peer_owned_keys.contains(&res_id.to_ascii_lowercase()))
+            || (!ext_id.is_empty() && peer_owned_keys.contains(&ext_id.to_ascii_lowercase()))
+            || (!target.is_empty() && peer_owned_keys.contains(&target.to_ascii_lowercase()));
+        let unaccounted = !owned_by_peer
+            && (bool_field(fleet, "unaccounted")
+                || (is_local_row
+                    && ((!res_id.is_empty() && input.ownership_unaccounted.contains(res_id))
+                        || (!target.is_empty() && input.ownership_unaccounted.contains(&target)))));
         let health_err = if state.eq_ignore_ascii_case("running") {
             fleet
                 .get("health")

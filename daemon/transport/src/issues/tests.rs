@@ -190,3 +190,80 @@ fn healthy_fleet_produces_zero_issues() {
     };
     assert!(derive_issues(&input).is_empty());
 }
+
+#[test]
+fn peer_owned_cloud_resource_suppresses_local_unaccounted_and_never_leaks_to_remote_rows() {
+    let mut input = IssuesInput {
+        local_daemon_id: "dmn_mac".into(),
+        machines_rows: vec![
+            // Mac observes boat/ml-lab-base locally via shared Boat account (unaccounted on Mac).
+            json!({
+                "source": "boat",
+                "owner": "dmn_mac",
+                "reachable": true,
+                "current": {
+                    "host": "macbook",
+                    "machine": "boat/ml-lab-base",
+                    "provider_instance": "boat",
+                    "external_id": "bx_242xz64c",
+                    "resource": {"id": "bx_242xz64c", "generation": 1},
+                    "observed": "running",
+                    "fleet": {"name": "ml-lab-base", "provider": "boat"}
+                }
+            }),
+            // Linux peer replicates the same cloud sandbox that Linux owns.
+            json!({
+                "source": "dmn_linux/boat",
+                "owner": "dmn_linux",
+                "reachable": true,
+                "current": {
+                    "host": "actuallymaybe-linux",
+                    "machine": "boat/ml-lab-base",
+                    "provider_instance": "boat",
+                    "external_id": "bx_242xz64c",
+                    "resource": {"id": "bx_242xz64c", "generation": 1},
+                    "observed": "running",
+                    "fleet": {"name": "ml-lab-base", "provider": "boat"}
+                }
+            }),
+            // A genuinely unowned local cloud sandbox nobody owns must still warn.
+            json!({
+                "source": "boat",
+                "owner": "dmn_mac",
+                "reachable": true,
+                "current": {
+                    "host": "macbook",
+                    "machine": "boat/rogue-box",
+                    "provider_instance": "boat",
+                    "external_id": "bx_rogue",
+                    "resource": {"id": "bx_rogue", "generation": 1},
+                    "observed": "running",
+                    "fleet": {"name": "rogue-box", "provider": "boat"}
+                }
+            }),
+        ],
+        notifications_rows: vec![json!({
+            "alert": true,
+            "rule": "untracked",
+            "subject": "boat/ml-lab-base",
+            "reason": "SW_UNTRACKED_CLOUD_RESOURCES",
+            "message": "Untracked boat/ml-lab-base running"
+        })],
+        ..IssuesInput::default()
+    };
+    input.ownership_unaccounted.insert("bx_242xz64c".into());
+    input.ownership_unaccounted.insert("bx_rogue".into());
+    input.peer_owned.insert("boat/ml-lab-base".into());
+
+    let issues = derive_issues(&input);
+    let ids: Vec<&str> = issues.iter().map(|i| i.id.as_str()).collect();
+    assert!(
+        !ids.iter().any(|id| id.contains("ml-lab-base")),
+        "peer-owned boat/ml-lab-base must not trigger unaccounted or untracked alert: {issues:?}"
+    );
+    assert!(
+        ids.iter()
+            .any(|id| id.contains("boat/rogue-box:unaccounted")),
+        "genuinely unowned boat/rogue-box must still raise unaccounted warning: {issues:?}"
+    );
+}

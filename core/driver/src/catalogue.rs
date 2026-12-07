@@ -140,6 +140,11 @@ pub trait Catalogue: Send + Sync + fmt::Debug {
         true
     }
 
+    /// Resources currently confirmed-owned by enrolled federated peers (`resource -> owner_daemon_id`).
+    fn peer_owned_resources(&self) -> std::collections::BTreeMap<String, String> {
+        std::collections::BTreeMap::new()
+    }
+
     /// The reader of the raw output of the machines `owner` runs, relayed from it.
     fn relay(&self, owner: &str) -> Result<Arc<dyn OutputReader>, Refusal>;
 

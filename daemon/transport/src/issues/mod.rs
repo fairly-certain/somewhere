@@ -73,6 +73,8 @@ pub struct IssuesInput {
     pub notifications_rows: Vec<Value>,
     pub readiness_rows: Vec<Value>,
     pub ownership_unaccounted: BTreeSet<String>,
+    /// Resources currently confirmed-owned by enrolled federated peers (from peer heartbeats).
+    pub peer_owned: BTreeSet<String>,
     pub providers_rows: Vec<Value>,
     pub peer_names: BTreeMap<String, String>,
 }
@@ -213,6 +215,7 @@ pub async fn issues_page(
         notifications_rows: notifications_page.map(|p| p.rows).unwrap_or_default(),
         readiness_rows: readiness_page.map(|p| p.rows).unwrap_or_default(),
         ownership_unaccounted: extract_unaccounted(ownership_page.as_ref()),
+        peer_owned: daemon.peer_owned_resources().into_keys().collect(),
         providers_rows: providers_page.map(|p| p.rows).unwrap_or_default(),
         peer_names: extract_peer_names(peers_page.as_ref()),
     };
