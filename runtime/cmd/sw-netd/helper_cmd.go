@@ -16,6 +16,31 @@ import (
 // helperSystemOps allows unit tests to inject a mock helper.SystemOps without root execution.
 var helperSystemOps helper.SystemOps
 
+// legacyVPNDUnitPathFn returns the legacy sw-vpnd service path for targetOS (overridable in tests).
+var legacyVPNDUnitPathFn = defaultLegacyVPNDUnitPath
+
+func defaultLegacyVPNDUnitPath(targetOS string) string {
+	if targetOS == "darwin" {
+		return "/Library/LaunchDaemons/dev.fairlycertain.somewhere.multi-vpn.plist"
+	}
+	return "/etc/systemd/system/sw-vpnd-multi.service"
+}
+
+func checkLegacyVPNDConflict(targetOS string) error {
+	legacyPath := legacyVPNDUnitPathFn(targetOS)
+	if legacyPath == "" {
+		return nil
+	}
+	if _, err := os.Stat(legacyPath); err == nil {
+		return driver.NewError(
+			driver.ReasonConflict,
+			fmt.Sprintf("legacy sw-vpnd service %q is still installed and would contend for the compat control socket", legacyPath),
+			"run `sudo sw admin vpn multi-helper uninstall` first, or omit --compat-vpnd",
+		)
+	}
+	return nil
+}
+
 func runHelper(ctx context.Context, args []string, stdout io.Writer) error {
 	if len(args) == 0 {
 		return driver.NewError(driver.ReasonInvalidArgument, "helper subcommand required (plan|verify|install|uninstall)", "run sw-netd helper plan")
@@ -67,6 +92,11 @@ func runHelper(ctx context.Context, args []string, stdout io.Writer) error {
 				"dry_run": true,
 				"plan":    plan,
 			})
+		}
+		if req.CompatVPND {
+			if err := checkLegacyVPNDConflict(plan.TargetOS); err != nil {
+				return err
+			}
 		}
 		if helperSystemOps == nil && os.Geteuid() != 0 {
 			return driver.NewError(

@@ -99,7 +99,7 @@ require (
 )
 
 require (
-	github.com/fairly-certain/somewhere-net v0.1.0
+	github.com/fairly-certain/somewhere-net v0.1.1
 	github.com/fairly-certain/somewhere/clients/cli v0.0.0
 	github.com/quasilyte/go-ruleguard/dsl v0.3.23
 )

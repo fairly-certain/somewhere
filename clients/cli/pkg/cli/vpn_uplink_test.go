@@ -42,8 +42,10 @@ func TestVPNUplinkCreateListRevoke(t *testing.T) {
 	t.Parallel()
 
 	var (
-		mu      sync.Mutex
-		uplinks = map[string]netdUplinkGrant{}
+		mu            sync.Mutex
+		uplinks       = map[string]netdUplinkGrant{}
+		lastIdemKey   string
+		lastDiagAddrs []string
 	)
 
 	mux := http.NewServeMux()
@@ -58,18 +60,21 @@ func TestVPNUplinkCreateListRevoke(t *testing.T) {
 			id = "ul-generated-1"
 		}
 		grant := netdUplinkGrant{
-			ID:         id,
-			ProfileID:  req.ProfileID,
-			SocketPath: filepath.Join("/tmp", "uplinks", id, "uplink.sock"),
-			AllowHosts: req.AllowHosts,
-			AllowCIDRs: req.AllowCIDRs,
-			RejectQUIC: req.RejectQUIC,
-			CreatedAt:  time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC),
+			ID:                   id,
+			ProfileID:            req.ProfileID,
+			SocketPath:           filepath.Join("/tmp", "uplinks", id, "uplink.sock"),
+			AllowHosts:           req.AllowHosts,
+			AllowCIDRs:           req.AllowCIDRs,
+			AllowDiagnosticAddrs: req.AllowDiagnosticAddrs,
+			RejectQUIC:           req.RejectQUIC,
+			CreatedAt:            time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC),
 		}
 		if req.TTLSeconds > 0 {
 			grant.ExpiresAt = grant.CreatedAt.Add(time.Duration(req.TTLSeconds) * time.Second)
 		}
 		mu.Lock()
+		lastIdemKey = r.Header.Get("Idempotency-Key")
+		lastDiagAddrs = append([]string(nil), req.AllowDiagnosticAddrs...)
 		uplinks[id] = grant
 		mu.Unlock()
 
@@ -119,6 +124,7 @@ func TestVPNUplinkCreateListRevoke(t *testing.T) {
 		"--id", "ul-test-1",
 		"--allow-host", "*.corp.example",
 		"--allow-cidr", "10.20.0.0/16",
+		"--allow-diagnostic-addr", "10.20.0.53",
 		"--ttl", "120",
 		"--reject-quic",
 		"--socket", sock,
@@ -135,6 +141,16 @@ func TestVPNUplinkCreateListRevoke(t *testing.T) {
 	}
 	if len(created.AllowHosts) != 1 || created.AllowHosts[0] != "*.corp.example" {
 		t.Fatalf("unexpected allow_hosts: %v", created.AllowHosts)
+	}
+	mu.Lock()
+	gotIdem := lastIdemKey
+	gotDiag := append([]string(nil), lastDiagAddrs...)
+	mu.Unlock()
+	if len(gotIdem) != 32 {
+		t.Fatalf("expected 32-hex auto-generated Idempotency-Key, got %q", gotIdem)
+	}
+	if len(gotDiag) != 1 || gotDiag[0] != "10.20.0.53" {
+		t.Fatalf("expected allow_diagnostic_addrs=[10.20.0.53], got %v", gotDiag)
 	}
 
 	// 2. List (table output)
@@ -205,7 +221,25 @@ func TestFetchMultiVPNProfilesFallsBackToNetdStatusOn404(t *testing.T) {
 							"compat_routing_mode": "split_gateway",
 						},
 					},
-					"state": "connected",
+					"state": "needs_auth",
+					"error": map[string]any{
+						"code":    "SW_NET_AUTH_REQUIRED",
+						"message": "OTP code needed",
+					},
+				},
+				{
+					"meta": map[string]any{
+						"id":     "backup-wg",
+						"driver": "wireguard",
+					},
+					"state": "reconnecting",
+				},
+				{
+					"meta": map[string]any{
+						"id":     "guarded-wg",
+						"driver": "wireguard",
+					},
+					"state": "disconnected_guarded",
 				},
 			},
 		})
@@ -216,7 +250,35 @@ func TestFetchMultiVPNProfilesFallsBackToNetdStatusOn404(t *testing.T) {
 	if err != nil {
 		t.Fatalf("fetchMultiVPNProfiles fallback: %v", err)
 	}
-	if len(profiles) != 1 || profiles[0].ID != "corp-wg" || profiles[0].State != "connected" || !profiles[0].Default {
-		t.Fatalf("unexpected fallback profiles: %+v", profiles)
+	if len(profiles) != 3 {
+		t.Fatalf("expected 3 fallback profiles, got %d (%+v)", len(profiles), profiles)
+	}
+	if profiles[0].ID != "corp-wg" || profiles[0].State != "needs_code" || !profiles[0].Default || profiles[0].Problem != "SW_NET_AUTH_REQUIRED: OTP code needed" {
+		t.Fatalf("unexpected profile[0]: %+v", profiles[0])
+	}
+	if profiles[1].State != "connecting" {
+		t.Fatalf("expected reconnecting -> connecting, got %q", profiles[1].State)
+	}
+	if profiles[2].State != "disconnected" {
+		t.Fatalf("expected disconnected_guarded -> disconnected, got %q", profiles[2].State)
+	}
+}
+
+func TestDefaultNetdSocketPathPrefersExistingHomeFallback(t *testing.T) {
+	homeDir := t.TempDir()
+	xdgDir := t.TempDir()
+	t.Setenv("HOME", homeDir)
+	t.Setenv("XDG_STATE_HOME", xdgDir)
+
+	homeSock := filepath.Join(homeDir, ".local", "state", "somewhere", "netd", "control.sock")
+	if err := os.MkdirAll(filepath.Dir(homeSock), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(homeSock, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := defaultNetdSocketPath(); got != homeSock && got != "/run/somewhere/netd/control.sock" && got != "/var/run/somewhere/netd/control.sock" {
+		t.Fatalf("defaultNetdSocketPath() = %q, want %q", got, homeSock)
 	}
 }

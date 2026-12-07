@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -22,6 +23,11 @@ import (
 
 const compatEphemeralVaultSession = "compat-wg-ephemeral"
 
+type legacyHydrationResult struct {
+	HTTPProxy  string
+	SocksProxy string
+}
+
 func defaultLegacyVPNsConfigPath() string {
 	home, err := os.UserHomeDir()
 	if err != nil || strings.TrimSpace(home) == "" {
@@ -30,79 +36,101 @@ func defaultLegacyVPNsConfigPath() string {
 	return filepath.Join(home, ".config", "somewhere", "vpns.yaml")
 }
 
-func hydrateLegacyVPNsConfig(ctx context.Context, r *router.Router, cfg serveConfig, stderr io.Writer) error {
-	explicit := strings.TrimSpace(cfg.vpnsConfig) != ""
+func hydrateLegacyVPNsConfig(ctx context.Context, r *router.Router, cfg serveConfig, stderr io.Writer) (legacyHydrationResult, error) {
 	configPath := strings.TrimSpace(cfg.vpnsConfig)
 	if configPath == "" {
 		configPath = defaultLegacyVPNsConfigPath()
 		if configPath == "" {
-			return nil
+			return legacyHydrationResult{}, nil
 		}
 	}
 
 	raw, err := os.ReadFile(filepath.Clean(configPath)) // #nosec G304 -- non-root caller-supplied or default user vpns.yaml
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) && !explicit {
-			return nil
+		if errors.Is(err, os.ErrNotExist) {
+			return legacyHydrationResult{}, nil
 		}
-		return fmt.Errorf("read vpns config %q: %w", configPath, err)
+		return legacyHydrationResult{}, fmt.Errorf("read vpns config %q: %w", configPath, err)
 	}
 
 	var multiCfg multivpn.MultiConfig
 	if yamlErr := yaml.Unmarshal(raw, &multiCfg); yamlErr != nil {
 		if jsonErr := json.Unmarshal(raw, &multiCfg); jsonErr != nil {
-			return fmt.Errorf("parse vpns config %q: %w", configPath, yamlErr)
+			return legacyHydrationResult{}, fmt.Errorf("parse vpns config %q: %w", configPath, yamlErr)
 		}
 	}
 
-	existing := make(map[string]struct{})
+	yamlIDs := make(map[string]struct{}, len(multiCfg.Profiles))
+	for _, prof := range multiCfg.Profiles {
+		if id := strings.TrimSpace(prof.ID); id != "" {
+			yamlIDs[id] = struct{}{}
+		}
+	}
+
+	// Remove ghost profiles previously imported from vpns.yaml that were deleted
+	// from vpns.yaml so they never cause SW_NET_DNS_CONFLICT on restart.
+	existing := make(map[string]driver.ProfileMeta)
 	for _, p := range r.ListProfiles() {
-		existing[p.ID] = struct{}{}
+		if configBool(p.Config, metaKeyCompatFromVPNsYAML, false) {
+			if _, stillPresent := yamlIDs[p.ID]; !stillPresent {
+				_ = r.DeleteProfile(p.ID)
+				r.Vault().Delete(p.ID, compatEphemeralVaultSession)
+				continue
+			}
+		}
+		existing[p.ID] = p
 	}
 
 	for _, prof := range multiCfg.Profiles {
-		if _, exists := existing[prof.ID]; exists {
-			continue
-		}
 		isDefault := multiCfg.Default != "" && multiCfg.Default == prof.ID
 		meta, secrets, err := convertLegacyProfile(prof, isDefault)
 		if err != nil {
-			if !explicit {
-				if stderr != nil {
-					_, _ = fmt.Fprintf(stderr, "sw-netd: skipping legacy profile %q: %v\n", prof.ID, err)
-				}
-				continue
+			if stderr != nil {
+				_, _ = fmt.Fprintf(stderr, "sw-netd: skipping legacy profile %q: %v\n", prof.ID, err)
 			}
-			return fmt.Errorf("hydrate legacy profile %q: %w", prof.ID, err)
+			continue
 		}
 
-		if _, err := r.UpsertProfile(meta, nil); err != nil {
-			secrets.Zero()
-			if !explicit {
+		existingMeta, exists := existing[prof.ID]
+		if !exists {
+			if _, err := r.UpsertProfile(meta, nil); err != nil {
+				secrets.Zero()
 				if stderr != nil {
 					_, _ = fmt.Fprintf(stderr, "sw-netd: skipping legacy profile %q: %v\n", prof.ID, err)
 				}
 				continue
 			}
-			return fmt.Errorf("register legacy profile %q: %w", prof.ID, err)
+			existing[prof.ID] = meta
+		} else if configBool(existingMeta.Config, metaKeyCompatFromVPNsYAML, false) {
+			if _, err := r.UpsertProfile(meta, nil); err != nil && stderr != nil {
+				_, _ = fmt.Fprintf(stderr, "sw-netd: warning updating legacy profile %q: %v\n", prof.ID, err)
+			}
 		}
-		existing[prof.ID] = struct{}{}
 
 		if len(secrets.Values) > 0 {
 			if storeErr := r.Vault().Store(prof.ID, compatEphemeralVaultSession, secrets); storeErr != nil {
 				secrets.Zero()
-				return fmt.Errorf("store ephemeral secrets for %q: %w", prof.ID, storeErr)
+				if stderr != nil {
+					_, _ = fmt.Fprintf(stderr, "sw-netd: skipping secrets for legacy profile %q: %v\n", prof.ID, storeErr)
+				}
+				continue
 			}
 		}
 
 		if prof.Enabled && !cfg.noAutostart {
-			if _, connErr := r.Connect(ctx, prof.ID, cfg.ownerUID, secrets); connErr != nil && stderr != nil {
-				_, _ = fmt.Fprintf(stderr, "sw-netd: auto-connect profile %q failed: %v\n", prof.ID, connErr)
+			if st, ok := r.ProfileState(prof.ID); !ok || st != driver.StateConnected {
+				if _, connErr := r.Connect(ctx, prof.ID, cfg.ownerUID, secrets); connErr != nil && stderr != nil {
+					_, _ = fmt.Fprintf(stderr, "sw-netd: auto-connect profile %q failed: %v\n", prof.ID, connErr)
+				}
 			}
 		}
 		secrets.Zero()
 	}
-	return nil
+
+	return legacyHydrationResult{
+		HTTPProxy:  strings.TrimSpace(multiCfg.HTTPProxy),
+		SocksProxy: strings.TrimSpace(multiCfg.SocksProxy),
+	}, nil
 }
 
 func convertLegacyProfile(prof multivpn.ProfileConfig, isDefault bool) (driver.ProfileMeta, driver.SecretMaterial, error) {
@@ -137,7 +165,8 @@ func convertLegacyProfile(prof multivpn.ProfileConfig, isDefault bool) (driver.P
 	mtu := prof.MTU
 
 	configMap := map[string]any{
-		metaKeyCompatEnabled: prof.Enabled,
+		metaKeyCompatEnabled:      prof.Enabled,
+		metaKeyCompatFromVPNsYAML: true,
 	}
 	if isDefault {
 		configMap[metaKeyCompatDefault] = true
@@ -195,16 +224,35 @@ func convertLegacyProfile(prof multivpn.ProfileConfig, isDefault bool) (driver.P
 		}
 	case "openvpn":
 		rawOVPN := strings.TrimSpace(prof.OVPN)
-		if rawOVPN == "" && strings.TrimSpace(prof.ConfigFile) != "" {
-			data, err := os.ReadFile(filepath.Clean(prof.ConfigFile)) // #nosec G304 -- non-root legacy config_file
-			if err != nil {
-				secrets.Zero()
-				return driver.ProfileMeta{}, driver.SecretMaterial{}, fmt.Errorf("read openvpn config %q: %w", prof.ConfigFile, err)
+		baseDir := ""
+		if strings.TrimSpace(prof.ConfigFile) != "" {
+			cleanedCfg := filepath.Clean(prof.ConfigFile)
+			baseDir = filepath.Dir(cleanedCfg)
+			if rawOVPN == "" {
+				data, err := os.ReadFile(cleanedCfg) // #nosec G304 -- non-root legacy config_file
+				if err != nil {
+					secrets.Zero()
+					return driver.ProfileMeta{}, driver.SecretMaterial{}, fmt.Errorf("read openvpn config %q: %w", prof.ConfigFile, err)
+				}
+				rawOVPN = string(data)
 			}
-			rawOVPN = string(data)
 		}
 		if rawOVPN != "" {
-			configMap["ovpn"] = stripOpenVPNSecrets(rawOVPN, secrets.Values)
+			sanitized, err := stripOpenVPNSecrets(rawOVPN, baseDir, secrets.Values)
+			if err != nil {
+				secrets.Zero()
+				return driver.ProfileMeta{}, driver.SecretMaterial{}, err
+			}
+			configMap["ovpn"] = sanitized
+		}
+	case "openconnect":
+		if endpoint != "" {
+			if isLoopbackHostPort(endpoint) && !strings.Contains(endpoint, "://") {
+				configMap["socks_addr"] = endpoint
+				endpoint = ""
+			} else if !strings.Contains(endpoint, "://") {
+				endpoint = "https://" + endpoint
+			}
 		}
 	}
 
@@ -220,6 +268,18 @@ func convertLegacyProfile(prof multivpn.ProfileConfig, isDefault bool) (driver.P
 		Config:     configMap,
 	}
 	return meta, secrets, nil
+}
+
+func isLoopbackHostPort(raw string) bool {
+	host, port, err := net.SplitHostPort(strings.TrimSpace(raw))
+	if err != nil || host == "" || port == "" {
+		return false
+	}
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip, err := netip.ParseAddr(strings.Trim(host, "[]"))
+	return err == nil && ip.Unmap().IsLoopback()
 }
 
 func defaultModeForDriver(drv, protocol string) string {

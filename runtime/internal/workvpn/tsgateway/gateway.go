@@ -99,6 +99,14 @@ type TunnelRouter interface {
 	List() []multivpn.TunnelStatus
 }
 
+// HostTunnelRouter is an optional extension of TunnelRouter for routers that
+// enforce hostname-based allowlists when dialing a resolved destination IP
+// on behalf of an admitted corporate hostname.
+type HostTunnelRouter interface {
+	TunnelRouter
+	DialHostVia(ctx context.Context, profileID, host, network, address string) (net.Conn, error)
+}
+
 var _ TunnelRouter = (*multivpn.Manager)(nil)
 
 func isNilTunnelRouter(r TunnelRouter) bool {
@@ -332,6 +340,11 @@ func (b *Bridge) dialForHost(ctx context.Context, host, network, address string)
 		return nil, fmt.Errorf("%w: %q is not admitted by any active gateway domain", multivpn.ErrNoRoute, qname)
 	}
 	if pinned := strings.TrimSpace(b.opts.ProfileID); pinned != "" {
+		if qname != "" && address != dynamicDNSSentinelAddr {
+			if hr, ok := b.manager.(HostTunnelRouter); ok {
+				return hr.DialHostVia(ctx, pinned, qname, network, address)
+			}
+		}
 		return b.dialForOwner(ctx, pinned, network, address)
 	}
 	if qname == "" {
@@ -341,6 +354,11 @@ func (b *Bridge) dialForHost(ctx context.Context, host, network, address string)
 	ownerID, _, err := b.manager.Route(qname)
 	if err != nil {
 		return nil, err
+	}
+	if address != dynamicDNSSentinelAddr {
+		if hr, ok := b.manager.(HostTunnelRouter); ok {
+			return hr.DialHostVia(ctx, ownerID, qname, network, address)
+		}
 	}
 
 	return b.dialForOwner(ctx, ownerID, network, address)

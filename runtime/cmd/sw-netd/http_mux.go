@@ -1,0 +1,182 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"strings"
+	"sync"
+
+	"github.com/fairly-certain/somewhere-net/pkg/router"
+
+	"github.com/fairly-certain/somewhere/runtime/internal/multivpn"
+)
+
+// wrapNativeHandler mounts compat version & gateway lifecycle endpoints on sw-netd's
+// primary sw.net.v1 control socket while keeping POST /v1/gateway/reconcile,
+// POST /v1/gateway/verify, and all native sw.net.v1 routes on native.
+func wrapNativeHandler(native, compat http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/version":
+			compat.ServeHTTP(w, r)
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/gateway":
+			compat.ServeHTTP(w, r)
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/gateway/start":
+			compat.ServeHTTP(w, r)
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/gateway/stop":
+			compat.ServeHTTP(w, r)
+		default:
+			native.ServeHTTP(w, r)
+		}
+	})
+}
+
+// syncedCompatHandler keeps CompatHandler's in-memory default profile ID synchronized
+// with ProfileMeta.Config["compat_default"] in *router.Router.
+type syncedCompatHandler struct {
+	router *router.Router
+	inner  http.Handler
+}
+
+func newSyncedCompatHandler(r *router.Router, inner http.Handler) *syncedCompatHandler {
+	h := &syncedCompatHandler{
+		router: r,
+		inner:  inner,
+	}
+	if defID := explicitDefaultProfileID(r.ListProfiles()); defID != "" {
+		syncCompatDefaultToHandler(inner, defID)
+	}
+	return h
+}
+
+func (h *syncedCompatHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost || r.URL.Path != "/v1/control" {
+		h.inner.ServeHTTP(w, r)
+		return
+	}
+
+	rawBody, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+	if err != nil {
+		h.inner.ServeHTTP(w, r)
+		return
+	}
+	r.Body = io.NopCloser(bytes.NewReader(rawBody))
+
+	var ctrl struct {
+		Action string `json:"action"`
+		VPN    string `json:"vpn"`
+	}
+	_ = json.Unmarshal(rawBody, &ctrl)
+	clear(rawBody)
+
+	if ctrl.Action != "switch-default" {
+		h.inner.ServeHTTP(w, r)
+		return
+	}
+
+	rec := &statusCaptureWriter{ResponseWriter: w, status: http.StatusOK}
+	h.inner.ServeHTTP(rec, r)
+	if rec.status == http.StatusOK && strings.TrimSpace(ctrl.VPN) != "" {
+		persistDefaultProfileMeta(h.router, strings.TrimSpace(ctrl.VPN))
+	}
+}
+
+type statusCaptureWriter struct {
+	http.ResponseWriter
+	status int
+}
+
+func (w *statusCaptureWriter) WriteHeader(code int) {
+	w.status = code
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func syncCompatDefaultToHandler(compat http.Handler, profileID string) {
+	payload, err := json.Marshal(map[string]string{
+		"action": "switch-default",
+		"vpn":    profileID,
+	})
+	if err != nil {
+		return
+	}
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, "http://unix/v1/control", bytes.NewReader(payload))
+	if err != nil {
+		return
+	}
+	req.Header.Set("Content-Type", "application/json")
+	compat.ServeHTTP(&discardResponseWriter{hdr: make(http.Header)}, req)
+}
+
+func persistDefaultProfileMeta(r *router.Router, defaultID string) {
+	for _, p := range r.ListProfiles() {
+		wantDefault := p.ID == defaultID
+		curDefault := configBool(p.Config, metaKeyCompatDefault, false)
+		if curDefault == wantDefault {
+			continue
+		}
+		cfg := make(map[string]any, len(p.Config)+1)
+		for k, v := range p.Config {
+			cfg[k] = v
+		}
+		if wantDefault {
+			cfg[metaKeyCompatDefault] = true
+		} else {
+			delete(cfg, metaKeyCompatDefault)
+		}
+		p.Config = cfg
+		_, _ = r.UpsertProfile(p, nil)
+	}
+}
+
+type discardResponseWriter struct {
+	hdr http.Header
+}
+
+func (d *discardResponseWriter) Header() http.Header         { return d.hdr }
+func (d *discardResponseWriter) Write(p []byte) (int, error) { return len(p), nil }
+func (d *discardResponseWriter) WriteHeader(int)             {}
+
+func startTopLevelProxies(
+	ctx context.Context,
+	httpAddr, socksAddr string,
+	dial func(context.Context, string, string) (net.Conn, error),
+	wg *sync.WaitGroup,
+	errCh chan<- error,
+	cancel context.CancelFunc,
+) error {
+	var lc net.ListenConfig
+	if addr := strings.TrimSpace(httpAddr); addr != "" {
+		ln, err := lc.Listen(ctx, "tcp", addr)
+		if err != nil {
+			return fmt.Errorf("listen http proxy %q: %w", addr, err)
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := multivpn.ServeHTTPConnect(ctx, ln, dial); err != nil {
+				errCh <- err
+				cancel()
+			}
+		}()
+	}
+	if addr := strings.TrimSpace(socksAddr); addr != "" {
+		ln, err := lc.Listen(ctx, "tcp", addr)
+		if err != nil {
+			return fmt.Errorf("listen socks proxy %q: %w", addr, err)
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := multivpn.ServeSOCKS5(ctx, ln, dial); err != nil {
+				errCh <- err
+				cancel()
+			}
+		}()
+	}
+	return nil
+}

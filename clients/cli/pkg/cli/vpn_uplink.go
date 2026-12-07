@@ -3,6 +3,8 @@ package cli
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -20,24 +22,28 @@ import (
 	"github.com/spf13/cobra"
 )
 
+const netdUnreachableHint = "Connect a VPN profile with `sw vpn connect <profile>` or start `sw-netd serve`."
+
 type netdUplinkGrant struct {
-	ID         string    `json:"uplink_id" yaml:"uplink_id"`
-	ProfileID  string    `json:"profile_id" yaml:"profile_id"`
-	SocketPath string    `json:"socket_path" yaml:"socket_path"`
-	AllowHosts []string  `json:"allow_hosts,omitempty" yaml:"allow_hosts,omitempty"`
-	AllowCIDRs []string  `json:"allow_cidrs,omitempty" yaml:"allow_cidrs,omitempty"`
-	RejectQUIC bool      `json:"reject_quic,omitempty" yaml:"reject_quic,omitempty"`
-	CreatedAt  time.Time `json:"created_at" yaml:"created_at"`
-	ExpiresAt  time.Time `json:"expires_at,omitempty" yaml:"expires_at,omitempty"`
+	ID                   string    `json:"uplink_id" yaml:"uplink_id"`
+	ProfileID            string    `json:"profile_id" yaml:"profile_id"`
+	SocketPath           string    `json:"socket_path" yaml:"socket_path"`
+	AllowHosts           []string  `json:"allow_hosts,omitempty" yaml:"allow_hosts,omitempty"`
+	AllowCIDRs           []string  `json:"allow_cidrs,omitempty" yaml:"allow_cidrs,omitempty"`
+	AllowDiagnosticAddrs []string  `json:"allow_diagnostic_addrs,omitempty" yaml:"allow_diagnostic_addrs,omitempty"`
+	RejectQUIC           bool      `json:"reject_quic,omitempty" yaml:"reject_quic,omitempty"`
+	CreatedAt            time.Time `json:"created_at" yaml:"created_at"`
+	ExpiresAt            time.Time `json:"expires_at,omitempty" yaml:"expires_at,omitempty"`
 }
 
 type netdCreateUplinkRequest struct {
-	ID         string   `json:"uplink_id,omitempty"`
-	ProfileID  string   `json:"profile_id"`
-	AllowHosts []string `json:"allow_hosts,omitempty"`
-	AllowCIDRs []string `json:"allow_cidrs,omitempty"`
-	RejectQUIC bool     `json:"reject_quic,omitempty"`
-	TTLSeconds int      `json:"ttl_seconds,omitempty"`
+	ID                   string   `json:"uplink_id,omitempty"`
+	ProfileID            string   `json:"profile_id"`
+	AllowHosts           []string `json:"allow_hosts,omitempty"`
+	AllowCIDRs           []string `json:"allow_cidrs,omitempty"`
+	AllowDiagnosticAddrs []string `json:"allow_diagnostic_addrs,omitempty"`
+	RejectQUIC           bool     `json:"reject_quic,omitempty"`
+	TTLSeconds           int      `json:"ttl_seconds,omitempty"`
 }
 
 type netdRevokeUplinkResponse struct {
@@ -53,11 +59,24 @@ func defaultNetdSocketPath() string {
 	if _, err := os.Stat(rootSock); err == nil {
 		return rootSock
 	}
-	if xdg := strings.TrimSpace(os.Getenv("XDG_STATE_HOME")); xdg != "" {
-		return filepath.Join(xdg, "somewhere", "netd", "control.sock")
+	var xdgSock, homeSock string
+	if xdg := strings.TrimSpace(os.Getenv("XDG_STATE_HOME")); xdg != "" && filepath.IsAbs(xdg) {
+		xdgSock = filepath.Join(filepath.Clean(xdg), "somewhere", "netd", "control.sock")
+		if _, err := os.Stat(xdgSock); err == nil { // #nosec G703 -- absolute XDG_STATE_HOME socket path discovery
+			return xdgSock
+		}
 	}
 	if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
-		return filepath.Join(home, ".local", "state", "somewhere", "netd", "control.sock")
+		homeSock = filepath.Join(filepath.Clean(home), ".local", "state", "somewhere", "netd", "control.sock")
+		if _, err := os.Stat(homeSock); err == nil { // #nosec G703 -- user home state socket path discovery
+			return homeSock
+		}
+	}
+	if xdgSock != "" {
+		return xdgSock
+	}
+	if homeSock != "" {
+		return homeSock
 	}
 	return rootSock
 }
@@ -85,13 +104,15 @@ func (v *vpnOptions) uplinkCommand(options *globalOptions) *cobra.Command {
 
 func (v *vpnOptions) uplinkCreateCommand(options *globalOptions) *cobra.Command {
 	var (
-		profileID  string
-		uplinkID   string
-		allowHosts []string
-		allowCIDRs []string
-		ttlSeconds int
-		rejectQUIC bool
-		socketPath string
+		profileID            string
+		uplinkID             string
+		allowHosts           []string
+		allowCIDRs           []string
+		allowDiagnosticAddrs []string
+		idempotencyKey       string
+		ttlSeconds           int
+		rejectQUIC           bool
+		socketPath           string
 	)
 	cmd := &cobra.Command{
 		Use:         "create",
@@ -103,13 +124,14 @@ func (v *vpnOptions) uplinkCreateCommand(options *globalOptions) *cobra.Command 
 				return printRefusal(cmd, options.format, clierror.New("SW_NET_INVALID_ARGUMENT", "--profile is required"))
 			}
 			grant, err := createNetdUplink(cmd.Context(), resolveNetdSocketFlag(socketPath), netdCreateUplinkRequest{
-				ID:         strings.TrimSpace(uplinkID),
-				ProfileID:  strings.TrimSpace(profileID),
-				AllowHosts: allowHosts,
-				AllowCIDRs: allowCIDRs,
-				RejectQUIC: rejectQUIC,
-				TTLSeconds: ttlSeconds,
-			})
+				ID:                   strings.TrimSpace(uplinkID),
+				ProfileID:            strings.TrimSpace(profileID),
+				AllowHosts:           allowHosts,
+				AllowCIDRs:           allowCIDRs,
+				AllowDiagnosticAddrs: allowDiagnosticAddrs,
+				RejectQUIC:           rejectQUIC,
+				TTLSeconds:           ttlSeconds,
+			}, strings.TrimSpace(idempotencyKey))
 			if err != nil {
 				return printRefusal(cmd, options.format, err)
 			}
@@ -124,6 +146,8 @@ func (v *vpnOptions) uplinkCreateCommand(options *globalOptions) *cobra.Command 
 	cmd.Flags().StringVar(&uplinkID, "id", "", "Optional explicit uplink identifier")
 	cmd.Flags().StringArrayVar(&allowHosts, "allow-host", nil, "Allowed hostname pattern (repeatable, e.g. *.corp.example)")
 	cmd.Flags().StringArrayVar(&allowCIDRs, "allow-cidr", nil, "Allowed destination CIDR prefix (repeatable, e.g. 10.20.0.0/16)")
+	cmd.Flags().StringArrayVar(&allowDiagnosticAddrs, "allow-diagnostic-addr", nil, "Allowed non-loopback diagnostic IP address (repeatable)")
+	cmd.Flags().StringVar(&idempotencyKey, "idempotency-key", "", "Optional Idempotency-Key header for POST /v1/uplinks (defaults to a fresh 128-bit random hex key)")
 	cmd.Flags().IntVar(&ttlSeconds, "ttl", 0, "Optional uplink TTL in seconds")
 	cmd.Flags().BoolVar(&rejectQUIC, "reject-quic", false, "Reject UDP/443 (QUIC) traffic on this uplink")
 	cmd.Flags().StringVar(&socketPath, "socket", "", "sw-netd control.sock path (auto-discovered by default)")
@@ -207,7 +231,15 @@ func renderNetdUplinkTable(w io.Writer, grants []netdUplinkGrant) error {
 	return tw.Flush()
 }
 
-func createNetdUplink(ctx context.Context, socketPath string, reqBody netdCreateUplinkRequest) (netdUplinkGrant, error) {
+func newUplinkIdempotencyKey() string {
+	var buf [16]byte
+	if _, err := rand.Read(buf[:]); err != nil {
+		return fmt.Sprintf("ul-%d", time.Now().UnixNano())
+	}
+	return hex.EncodeToString(buf[:])
+}
+
+func createNetdUplink(ctx context.Context, socketPath string, reqBody netdCreateUplinkRequest, idempotencyKey string) (netdUplinkGrant, error) {
 	raw, err := json.Marshal(reqBody)
 	if err != nil {
 		return netdUplinkGrant{}, err
@@ -217,10 +249,15 @@ func createNetdUplink(ctx context.Context, socketPath string, reqBody netdCreate
 		return netdUplinkGrant{}, err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	key := strings.TrimSpace(idempotencyKey)
+	if key == "" {
+		key = newUplinkIdempotencyKey()
+	}
+	req.Header.Set("Idempotency-Key", key)
 	resp, err := multiVPNHTTPClient(socketPath).Do(req)
 	if err != nil {
 		return netdUplinkGrant{}, clierror.New("SW_NETD_UNREACHABLE", fmt.Sprintf("cannot reach sw-netd at %s: %v", socketPath, err)).
-			WithHint("Start sw-netd with `sw vpn multi-start` or pass --socket <path>.")
+			WithHint(netdUnreachableHint)
 	}
 	defer func() { _ = resp.Body.Close() }()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
@@ -245,7 +282,7 @@ func listNetdUplinks(ctx context.Context, socketPath string) ([]netdUplinkGrant,
 	resp, err := multiVPNHTTPClient(socketPath).Do(req)
 	if err != nil {
 		return nil, clierror.New("SW_NETD_UNREACHABLE", fmt.Sprintf("cannot reach sw-netd at %s: %v", socketPath, err)).
-			WithHint("Start sw-netd with `sw vpn multi-start` or pass --socket <path>.")
+			WithHint(netdUnreachableHint)
 	}
 	defer func() { _ = resp.Body.Close() }()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
@@ -272,7 +309,7 @@ func revokeNetdUplink(ctx context.Context, socketPath, uplinkID string) (netdRev
 	resp, err := multiVPNHTTPClient(socketPath).Do(req)
 	if err != nil {
 		return netdRevokeUplinkResponse{}, clierror.New("SW_NETD_UNREACHABLE", fmt.Sprintf("cannot reach sw-netd at %s: %v", socketPath, err)).
-			WithHint("Start sw-netd with `sw vpn multi-start` or pass --socket <path>.")
+			WithHint(netdUnreachableHint)
 	}
 	defer func() { _ = resp.Body.Close() }()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 64<<10))

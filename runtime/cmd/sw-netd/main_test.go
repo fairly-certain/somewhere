@@ -75,6 +75,9 @@ func TestDaemonNativeAndCompatLifecycle(t *testing.T) {
 	if len(hello.Drivers) < 6 {
 		t.Fatalf("expected >= 6 builtin drivers, got %d (%v)", len(hello.Drivers), hello.Drivers)
 	}
+	if tsCaps, ok := hello.Drivers["tailscale"]; !ok || tsCaps.Validation != driver.ValidationRealHandshake {
+		t.Fatalf("expected tailscale driver validation=%q, got %+v (present=%v)", driver.ValidationRealHandshake, tsCaps, ok)
+	}
 
 	// PUT /v1/profiles/corp
 	prof, err := client.UpsertProfile(ctx, netapi.UpsertProfileRequest{
@@ -316,7 +319,7 @@ profiles:
 	}
 
 	var stderr bytes.Buffer
-	err = hydrateLegacyVPNsConfig(context.Background(), r, serveConfig{
+	_, err = hydrateLegacyVPNsConfig(context.Background(), r, serveConfig{
 		vpnsConfig:  vpnsPath,
 		noAutostart: true,
 		ownerUID:    os.Geteuid(),

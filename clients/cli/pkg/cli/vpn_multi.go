@@ -356,6 +356,10 @@ func fetchNetdStatusProfiles(ctx context.Context, client *http.Client) ([]vpnPro
 				Config  map[string]any `json:"config,omitempty"`
 			} `json:"meta"`
 			State string `json:"state"`
+			Error *struct {
+				Code    string `json:"code"`
+				Message string `json:"message"`
+			} `json:"error,omitempty"`
 		} `json:"profiles"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
@@ -376,21 +380,46 @@ func fetchNetdStatusProfiles(ctx context.Context, client *http.Client) ([]vpnPro
 		socksAddr, _ := p.Meta.Config["compat_socks_listen"].(string)
 		httpAddr, _ := p.Meta.Config["compat_http_listen"].(string)
 		mfaMode, _ := p.Meta.Config["mfa_mode"].(string)
+		problem := ""
+		if p.Error != nil {
+			switch {
+			case p.Error.Code != "" && p.Error.Message != "":
+				problem = p.Error.Code + ": " + p.Error.Message
+			case p.Error.Message != "":
+				problem = p.Error.Message
+			default:
+				problem = p.Error.Code
+			}
+		}
 		out = append(out, vpnProfileRow{
 			ID:          p.Meta.ID,
 			Driver:      drv,
 			RoutingMode: routingMode,
 			Default:     isDefault,
-			State:       p.State,
+			State:       normalizeNetdProfileState(p.State),
 			Enabled:     enabled,
 			Domains:     p.Meta.Domains,
 			Routes:      p.Meta.Routes,
 			SocksAddr:   socksAddr,
 			HTTPAddr:    httpAddr,
 			MFAMode:     mfaMode,
+			Problem:     problem,
 		})
 	}
 	return out, nil
+}
+
+func normalizeNetdProfileState(state string) string {
+	switch state {
+	case "needs_auth":
+		return "needs_code"
+	case "reconnecting":
+		return "connecting"
+	case "disconnected_guarded":
+		return "disconnected"
+	default:
+		return state
+	}
 }
 
 func postMultiVPNControl(ctx context.Context, socketPath, action, vpn string) (map[string]any, error) {

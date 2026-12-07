@@ -21,18 +21,21 @@ type uplinkAdapter struct {
 	onRevoked atomic.Pointer[func(grant netapi.UplinkGrant, reason string)]
 }
 
-func newManagedUplinkAdapter(r *router.Router, runDir string) (*uplinkAdapter, error) {
+func newManagedUplinkAdapter(r *router.Router, runDir string, mgrCfg uplink.ManagerConfig) (*uplinkAdapter, error) {
 	a := &uplinkAdapter{}
-	mgr, err := uplink.NewManagerWithConfig(r, runDir, nil, uplink.ManagerConfig{
-		OnRevoke: func(g uplink.UplinkGrant, reason string) {
-			if reason != uplink.RevokeReasonExpired {
-				return
-			}
-			if fnPtr := a.onRevoked.Load(); fnPtr != nil && *fnPtr != nil {
-				(*fnPtr)(toNetAPIGrant(g), reason)
-			}
-		},
-	})
+	userOnRevoke := mgrCfg.OnRevoke
+	mgrCfg.OnRevoke = func(g uplink.UplinkGrant, reason string) {
+		if userOnRevoke != nil {
+			userOnRevoke(g, reason)
+		}
+		if reason != uplink.RevokeReasonExpired {
+			return
+		}
+		if fnPtr := a.onRevoked.Load(); fnPtr != nil && *fnPtr != nil {
+			(*fnPtr)(toNetAPIGrant(g), reason)
+		}
+	}
+	mgr, err := uplink.NewManagerWithConfig(r, runDir, nil, mgrCfg)
 	if err != nil {
 		return nil, err
 	}

@@ -2,7 +2,7 @@ package main
 
 import (
 	"context"
-	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
@@ -10,8 +10,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/fairly-certain/somewhere-net/pkg/dnsmux"
 	"github.com/fairly-certain/somewhere-net/pkg/driver"
-	"github.com/fairly-certain/somewhere-net/pkg/netapi"
 	"github.com/fairly-certain/somewhere-net/pkg/router"
 
 	"github.com/fairly-certain/somewhere/runtime/internal/multivpn"
@@ -19,21 +19,28 @@ import (
 )
 
 const (
-	metaKeyCompatRoutingMode = "compat_routing_mode"
-	metaKeyCompatEnabled     = "compat_enabled"
-	metaKeyCompatPriority    = "compat_priority"
-	metaKeyCompatDefault     = "compat_default"
-	metaKeyCompatSocksListen = "compat_socks_listen"
-	metaKeyCompatHTTPListen  = "compat_http_listen"
+	metaKeyCompatRoutingMode   = "compat_routing_mode"
+	metaKeyCompatEnabled       = "compat_enabled"
+	metaKeyCompatPriority      = "compat_priority"
+	metaKeyCompatDefault       = "compat_default"
+	metaKeyCompatSocksListen   = "compat_socks_listen"
+	metaKeyCompatHTTPListen    = "compat_http_listen"
+	metaKeyCompatGatewayRoutes = "compat_gateway_routes"
+	metaKeyCompatFromVPNsYAML  = "compat_from_vpns_yaml"
 )
 
-// routerTunnelAdapter adapts *router.Router to tsgateway.TunnelRouter so the
+var fallbackPublicDNSAddr = netip.MustParseAddr("9.9.9.9")
+
+// routerTunnelAdapter adapts *router.Router to tsgateway.HostTunnelRouter so the
 // optional Tailscale Split-Tunnel Gateway runs seamlessly inside sw-netd.
 type routerTunnelAdapter struct {
 	router *router.Router
 }
 
-var _ tsgateway.TunnelRouter = (*routerTunnelAdapter)(nil)
+var (
+	_ tsgateway.TunnelRouter     = (*routerTunnelAdapter)(nil)
+	_ tsgateway.HostTunnelRouter = (*routerTunnelAdapter)(nil)
+)
 
 func newRouterTunnelAdapter(r *router.Router) *routerTunnelAdapter {
 	return &routerTunnelAdapter{router: r}
@@ -46,13 +53,20 @@ func (a *routerTunnelAdapter) List() []multivpn.TunnelStatus {
 	out := make([]multivpn.TunnelStatus, 0, len(profiles))
 	for _, p := range profiles {
 		st, _ := a.router.ProfileState(p.ID)
-		routes := make([]string, 0, len(p.Routes))
-		for _, pfx := range p.Routes {
-			routes = append(routes, pfx.String())
-		}
 		dnsAddrs := make([]string, 0, len(p.DNSServers))
+		staticDNS := make(map[netip.Addr]struct{}, len(p.DNSServers))
 		for _, addr := range p.DNSServers {
-			dnsAddrs = append(dnsAddrs, addr.String())
+			u := addr.Unmap()
+			staticDNS[u] = struct{}{}
+			dnsAddrs = append(dnsAddrs, u.String())
+		}
+		var pushedDNS []string
+		for _, addr := range a.router.ProfileDNSServers(p.ID) {
+			u := addr.Unmap()
+			if _, dup := staticDNS[u]; dup {
+				continue
+			}
+			pushedDNS = append(pushedDNS, u.String())
 		}
 		drv := multivpn.DriverKind(p.Driver)
 		if p.Driver == "hostiface" {
@@ -67,9 +81,9 @@ func (a *routerTunnelAdapter) List() []multivpn.TunnelStatus {
 			RoutingMode: configString(p.Config, metaKeyCompatRoutingMode),
 			Endpoint:    p.Endpoint,
 			Domains:     append([]string(nil), p.Domains...),
-			Routes:      routes,
+			Routes:      filterGatewayRoutes(p),
 			DNS:         dnsAddrs,
-			PushedDNS:   dnsAddrs,
+			PushedDNS:   pushedDNS,
 			SocksAddr:   configString(p.Config, metaKeyCompatSocksListen),
 			HTTPAddr:    configString(p.Config, metaKeyCompatHTTPListen),
 			MFAMode:     configString(p.Config, "mfa_mode"),
@@ -157,23 +171,77 @@ func (a *routerTunnelAdapter) DialContext(ctx context.Context, network, address 
 }
 
 func (a *routerTunnelAdapter) DialVia(ctx context.Context, profileID, network, address string) (net.Conn, error) {
-	host, portStr, err := net.SplitHostPort(address)
+	targetHost, portNum, err := parseDialTarget(address)
 	if err != nil {
 		return nil, err
 	}
-	portNum, err := strconv.ParseUint(portStr, 10, 16)
-	if err != nil || portNum == 0 {
-		return nil, fmt.Errorf("invalid port in %q", address)
-	}
 	req := router.DialRequest{
-		Host:      strings.Trim(host, "[]"),
-		Port:      uint16(portNum),
+		Host:      targetHost,
+		Port:      portNum,
 		ProfileID: profileID,
 	}
+	if portNum == 53 {
+		if ip, parseErr := netip.ParseAddr(targetHost); parseErr == nil {
+			ip = ip.Unmap()
+			if a.isAllowedDNSUpstream(profileID, ip) {
+				req.AllowDiagnosticAddrs = []netip.Addr{ip}
+				req.AllowCIDRs = []netip.Prefix{netip.PrefixFrom(ip, ip.BitLen())}
+			}
+		}
+	}
+	return a.dialRequest(ctx, network, address, req)
+}
+
+// DialHostVia dials a resolved destination address on behalf of an admitted hostname,
+// enforcing profile AllowHosts before authorizing the resolved IP through Router.
+func (a *routerTunnelAdapter) DialHostVia(ctx context.Context, profileID, host, network, address string) (net.Conn, error) {
+	targetHost, portNum, err := parseDialTarget(address)
+	if err != nil {
+		return nil, err
+	}
+	meta, ok := a.router.GetProfile(profileID)
+	if !ok {
+		return nil, driver.NewError(driver.ReasonNotFound, fmt.Sprintf("profile %q not found", profileID), "")
+	}
+
+	qname := strings.ToLower(strings.Trim(strings.TrimSpace(host), "."))
+	if len(meta.AllowHosts) > 0 {
+		if !matchesAnyAllowHost(qname, meta.AllowHosts) {
+			return nil, driver.NewError(
+				driver.ReasonPolicyDenied,
+				fmt.Sprintf("hostname %q is not permitted by allow_hosts on profile %q", qname, profileID),
+				"update profile allow_hosts to permit this hostname",
+			)
+		}
+	}
+
+	req := router.DialRequest{
+		Host:      targetHost,
+		Port:      portNum,
+		ProfileID: profileID,
+	}
+	if len(meta.AllowHosts) > 0 {
+		req.AllowHosts = append([]string(nil), meta.AllowHosts...)
+		if ip, parseErr := netip.ParseAddr(targetHost); parseErr == nil {
+			ip = ip.Unmap()
+			req.AllowCIDRs = []netip.Prefix{netip.PrefixFrom(ip, ip.BitLen())}
+		}
+	}
+	return a.dialRequest(ctx, network, address, req)
+}
+
+func (a *routerTunnelAdapter) dialRequest(ctx context.Context, network, address string, req router.DialRequest) (net.Conn, error) {
 	switch strings.ToLower(strings.TrimSpace(network)) {
 	case "udp", "udp4", "udp6":
 		dg, err := a.router.AuthorizeAndDialUDP(ctx, req)
 		if err != nil {
+			if req.Port == 53 && isDriverUnsupported(err) {
+				tcpConn, tcpErr := a.router.AuthorizeAndDialTCP(ctx, req)
+				if tcpErr != nil {
+					return nil, tcpErr
+				}
+				return &rfc1035TCPDNSConn{Conn: tcpConn}, nil
+			}
 			return nil, err
 		}
 		return &datagramNetConn{dg: dg, remote: address}, nil
@@ -184,244 +252,61 @@ func (a *routerTunnelAdapter) DialVia(ctx context.Context, profileID, network, a
 	}
 }
 
-type datagramNetConn struct {
-	dg     driver.DatagramConn
-	remote string
-}
-
-func (c *datagramNetConn) Read(b []byte) (int, error) { return c.dg.ReadDatagram(b) }
-
-func (c *datagramNetConn) Write(b []byte) (int, error) {
-	if err := c.dg.WriteDatagram(b); err != nil {
-		return 0, err
-	}
-	return len(b), nil
-}
-
-func (c *datagramNetConn) Close() error                       { return c.dg.Close() }
-func (c *datagramNetConn) LocalAddr() net.Addr                { return staticUDPAddr("0.0.0.0:0") }
-func (c *datagramNetConn) RemoteAddr() net.Addr               { return staticUDPAddr(c.remote) }
-func (c *datagramNetConn) SetDeadline(t time.Time) error      { return c.dg.SetDeadline(t) }
-func (c *datagramNetConn) SetReadDeadline(t time.Time) error  { return c.dg.SetDeadline(t) }
-func (c *datagramNetConn) SetWriteDeadline(t time.Time) error { return c.dg.SetDeadline(t) }
-
-type staticUDPAddr string
-
-func (a staticUDPAddr) Network() string { return "udp" }
-func (a staticUDPAddr) String() string  { return string(a) }
-
-// tsGatewayBridgeHandler wraps *tsgateway.Manager to implement both netapi.GatewayHandler
-// (native sw.net.v1 /v1/gateway*) and netapi.CompatGatewayHandler (legacy --compat-vpnd /v1/gateway*).
-type tsGatewayBridgeHandler struct {
-	mgr    *tsgateway.Manager
-	router *router.Router
-}
-
-var (
-	_ netapi.GatewayHandler       = (*tsGatewayBridgeHandler)(nil)
-	_ netapi.CompatGatewayHandler = (*tsGatewayBridgeHandler)(nil)
-)
-
-func newTSGatewayBridgeHandler(mgr *tsgateway.Manager, r *router.Router) *tsGatewayBridgeHandler {
-	return &tsGatewayBridgeHandler{mgr: mgr, router: r}
-}
-
-func (h *tsGatewayBridgeHandler) Status() netapi.GatewayStatus {
-	st := h.mgr.Status()
-	state := "stopped"
-	verification := "unverified"
-	detail := st.LastError
-	switch {
-	case st.LastError != "":
-		verification = "failed"
-		if st.Enabled {
-			state = "degraded"
-		}
-	case st.Enabled && st.TailnetIP != "":
-		state = "running"
-		verification = "verified"
-		detail = st.TailnetIP
-	case st.Enabled:
-		state = "starting"
-		if st.AuthURL != "" {
-			detail = st.AuthURL
-		}
-	}
-	return netapi.GatewayStatus{
-		Enabled:      st.Enabled,
-		State:        state,
-		Placement:    string(st.Placement),
-		Verification: verification,
-		Detail:       detail,
-		UpdatedAt:    time.Now(),
-	}
-}
-
-func (h *tsGatewayBridgeHandler) Reconcile(ctx context.Context, req netapi.GatewayReconcileRequest) (netapi.GatewayStatus, error) {
-	if req.DryRun {
-		return h.Status(), nil
-	}
-	var startReq tsgateway.StartRequest
-	if len(req.Config) > 0 && string(req.Config) != "null" {
-		if err := json.Unmarshal(req.Config, &startReq); err != nil {
-			return h.Status(), driver.NewError(driver.ReasonInvalidArgument, fmt.Sprintf("invalid gateway reconcile config: %v", err), "supply valid gateway JSON config")
-		}
-	}
-	if req.ProfileID != "" && startReq.ProfileID == "" {
-		startReq.ProfileID = req.ProfileID
-	}
-	if _, err := h.mgr.Start(ctx, startReq); err != nil {
-		return h.Status(), err
-	}
-	return h.Status(), nil
-}
-
-func (h *tsGatewayBridgeHandler) Verify(_ context.Context) (netapi.GatewayVerifyResponse, error) {
-	st := h.mgr.Status()
-	checks := make([]netapi.GatewayVerifyCheck, 0, 2)
-
-	gwCheck := netapi.GatewayVerifyCheck{Name: "gateway_running", Status: "unverified", Detail: "gateway is stopped"}
-	switch {
-	case st.LastError != "":
-		gwCheck.Status = "fail"
-		gwCheck.Detail = st.LastError
-	case st.Enabled && st.TailnetIP != "":
-		gwCheck.Status = "pass"
-		gwCheck.Detail = fmt.Sprintf("tailnet_ip=%s hostname=%s", st.TailnetIP, st.Hostname)
-	case st.Enabled:
-		gwCheck.Status = "unverified"
-		gwCheck.Detail = "gateway starting; waiting for tailnet IP"
-	}
-	checks = append(checks, gwCheck)
-
-	connected := 0
-	for _, p := range h.router.ListProfiles() {
-		if ps, ok := h.router.ProfileState(p.ID); ok && ps == driver.StateConnected {
-			connected++
-		}
-	}
-	profCheck := netapi.GatewayVerifyCheck{Name: "connected_profiles", Status: "unverified", Detail: "no VPN profiles currently connected"}
-	if connected > 0 {
-		profCheck.Status = "pass"
-		profCheck.Detail = fmt.Sprintf("%d connected profile(s)", connected)
-	}
-	checks = append(checks, profCheck)
-
-	overall := "verified"
-	for _, c := range checks {
-		if c.Status == "fail" {
-			overall = "failed"
-			break
-		}
-		if c.Status != "pass" {
-			overall = "unverified"
-		}
-	}
-	return netapi.GatewayVerifyResponse{
-		Verification: overall,
-		Checks:       checks,
-		Detail:       gwCheck.Detail,
-		CheckedAt:    time.Now(),
-	}, nil
-}
-
-func (h *tsGatewayBridgeHandler) StatusAny() any {
-	return h.mgr.StatusAny()
-}
-
-func (h *tsGatewayBridgeHandler) StartJSON(ctx context.Context, raw json.RawMessage) (any, error) {
-	return h.mgr.StartJSON(ctx, raw)
-}
-
-func (h *tsGatewayBridgeHandler) StopAny() any {
-	return h.mgr.StopAny()
-}
-
-func mapDriverStateToMultiVPN(st driver.SessionState) multivpn.TunnelState {
-	switch st {
-	case driver.StateConnected:
-		return multivpn.StateConnected
-	case driver.StateConnecting, driver.StateReconnecting:
-		return multivpn.StateConnecting
-	case driver.StateNeedsAuth:
-		return multivpn.StateNeedsCode
-	case driver.StateFailed:
-		return multivpn.StateFailed
-	default:
-		return multivpn.StateDisconnected
-	}
-}
-
-func profileAdmitted(cfg map[string]any, st driver.SessionState) bool {
-	return configBool(cfg, metaKeyCompatEnabled, true) || st == driver.StateConnected
-}
-
-func pickDefaultProfileID(profiles []driver.ProfileMeta) string {
-	for _, p := range profiles {
-		if configBool(p.Config, metaKeyCompatDefault, false) {
-			return p.ID
-		}
-	}
-	if len(profiles) > 0 {
-		return profiles[0].ID
-	}
-	return ""
-}
-
-func betterProfile(a, b *driver.ProfileMeta) bool {
-	if b == nil {
+func (a *routerTunnelAdapter) isAllowedDNSUpstream(profileID string, ip netip.Addr) bool {
+	if ip == fallbackPublicDNSAddr {
 		return true
 	}
-	pa := configInt(a.Config, metaKeyCompatPriority)
-	pb := configInt(b.Config, metaKeyCompatPriority)
-	if pa != pb {
-		return pa > pb
+	if meta, ok := a.router.GetProfile(profileID); ok {
+		for _, srv := range meta.DNSServers {
+			if srv.Unmap() == ip {
+				return true
+			}
+		}
 	}
-	return a.ID < b.ID
+	for _, srv := range a.router.ProfileDNSServers(profileID) {
+		if srv.Unmap() == ip {
+			return true
+		}
+	}
+	return false
 }
 
-func normalizeDomainSuffix(raw string) string {
-	d := strings.ToLower(strings.TrimSpace(raw))
-	d = strings.TrimPrefix(d, "*.")
-	return strings.Trim(d, ".")
+func parseDialTarget(address string) (string, uint16, error) {
+	host, portStr, err := net.SplitHostPort(address)
+	if err != nil {
+		return "", 0, err
+	}
+	portNum, err := strconv.ParseUint(portStr, 10, 16)
+	if err != nil || portNum == 0 {
+		return "", 0, fmt.Errorf("invalid port in %q", address)
+	}
+	return strings.Trim(host, "[]"), uint16(portNum), nil
 }
 
-func domainSuffixMatch(host, suffix string) bool {
-	return host == suffix || strings.HasSuffix(host, "."+suffix)
+func isDriverUnsupported(err error) bool {
+	var ne *driver.NetError
+	return errors.As(err, &ne) && ne != nil && ne.Code == driver.ReasonDriverUnsupported
 }
 
-func configString(cfg map[string]any, key string) string {
-	if cfg == nil {
-		return ""
+func matchesAnyAllowHost(qname string, patterns []string) bool {
+	if qname == "" {
+		return false
 	}
-	if s, ok := cfg[key].(string); ok {
-		return s
+	for _, raw := range patterns {
+		pat := strings.TrimSpace(raw)
+		if pat == "" {
+			continue
+		}
+		if pat == "*" {
+			return true
+		}
+		if ok, err := dnsmux.MatchHostPattern(pat, qname); err == nil && ok {
+			return true
+		}
+		suffix := normalizeDomainSuffix(pat)
+		if suffix != "" && !strings.HasPrefix(strings.TrimSpace(pat), "*.") && domainSuffixMatch(qname, suffix) {
+			return true
+		}
 	}
-	return ""
-}
-
-func configBool(cfg map[string]any, key string, fallback bool) bool {
-	if cfg == nil {
-		return fallback
-	}
-	if b, ok := cfg[key].(bool); ok {
-		return b
-	}
-	return fallback
-}
-
-func configInt(cfg map[string]any, key string) int {
-	if cfg == nil {
-		return 0
-	}
-	switch v := cfg[key].(type) {
-	case int:
-		return v
-	case int64:
-		return int(v)
-	case float64:
-		return int(v)
-	default:
-		return 0
-	}
+	return false
 }
