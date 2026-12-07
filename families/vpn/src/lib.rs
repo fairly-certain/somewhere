@@ -27,6 +27,9 @@ mod gateway_reconcile_support;
 pub mod gateway_types;
 pub mod gateway_verify;
 pub mod mode;
+pub mod netd;
+pub mod netd_secrets;
+mod netd_types;
 mod observe;
 pub mod ovpn_sanitize;
 pub mod pack_templates;
@@ -60,6 +63,12 @@ pub use gateway_types::{
 };
 pub use gateway_verify::GATEWAY_VERIFY;
 pub use mode::{ModeOptions, ProbeOutcome, TargetProber, TcpProber, VpnMode};
+pub use netd::{
+    NETD_PROTOCOL, NetdChallenge, NetdClient, NetdCreateUplinkRequest, NetdDnsRule,
+    NetdGatewayStatus, NetdHello, NetdProfileMeta, NetdProfileStatus, NetdStatus, NetdUplinkGrant,
+    NetdUpsertProfileRequest,
+};
+pub use netd_secrets::{NetdWireGuardConfig, split_ovpn_for_netd, split_wireguard_for_netd};
 pub use pack_templates::{
     PACKS_OBSERVE, VpnPackBindingStatus, VpnPackProfileSummary, VpnPackRuleSummary, VpnPackSource,
     VpnPackSummary,
