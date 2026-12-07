@@ -284,6 +284,7 @@ func NewRootCommand(deps Dependencies) *cobra.Command {
 		newConnectCommand(options, daemon),
 		newHostCommand(options, daemon),
 		newDaemonCommand(options, daemon),
+		newDevicesCommand(options, daemon),
 		newOperationCommand(options, daemon),
 		newGenerationsCommand(options, daemon),
 		newOwnershipCommand(options, daemon),

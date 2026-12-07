@@ -72,6 +72,8 @@ type daemonClient struct {
 	contextName    string
 	// rawResults leaves a settled Result as the journal records it; see withRawResults.
 	rawResults bool
+	// headers are extra request headers every request carries; see withHeaders.
+	headers http.Header
 }
 
 type registryRows struct {
@@ -118,6 +120,23 @@ func (c daemonClient) withErrOut(w io.Writer) daemonClient {
 
 func (c daemonClient) withContext(name string) daemonClient {
 	c.contextName = strings.TrimSpace(name)
+	return c
+}
+
+// withHeaders returns a copy of the client whose every request also carries headers, such
+// as a delegated run's Sw-Delegation and Sw-Device-Scope. The API and Context headers the
+// client sets itself are not overridden.
+func (c daemonClient) withHeaders(headers http.Header) daemonClient {
+	merged := c.headers.Clone()
+	if merged == nil {
+		merged = http.Header{}
+	}
+	for key, values := range headers {
+		for _, value := range values {
+			merged.Add(key, value)
+		}
+	}
+	c.headers = merged
 	return c
 }
 
@@ -380,6 +399,11 @@ func (c daemonClient) sendWithParent(parentCtx, reqCtx context.Context, method, 
 	request, err := http.NewRequestWithContext(reqCtx, method, "http://forged"+path, reader) // #nosec G704 -- Unix-socket client bound strictly to local swd socket.
 	if err != nil {
 		return nil, err
+	}
+	for key, values := range c.headers {
+		for _, value := range values {
+			request.Header.Add(key, value)
+		}
 	}
 	request.Header.Set(contract.APIHeader, "1")
 	if c.contextName != "" && c.contextName != "default" && !requestHasContextSelector(path) {

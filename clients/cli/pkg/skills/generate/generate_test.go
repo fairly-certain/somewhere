@@ -768,8 +768,8 @@ func TestCommittedSkillsHaveNoStaleForgeOrBrokenViewReads(t *testing.T) {
 }
 
 func TestComputeIngressAndMachinesSkillsUseProgressiveSplitAndDomainCheatSheets(t *testing.T) {
-	if generate.Revision != "2026-12-04.1" {
-		t.Fatalf("Revision = %q, want 2026-12-04.1", generate.Revision)
+	if generate.Revision != "2026-12-07.1" {
+		t.Fatalf("Revision = %q, want 2026-12-07.1", generate.Revision)
 	}
 	reg := generate.Registry{
 		Generation: 5,
@@ -887,5 +887,53 @@ func TestComputeIngressAndMachinesSkillsUseProgressiveSplitAndDomainCheatSheets(
 	}
 	for _, p := range skills.Validate(set) {
 		t.Error(p)
+	}
+}
+
+func TestDaemonSkillCarriesReadOnlyDeviceDiagnostics(t *testing.T) {
+	reg := generate.Registry{
+		Generation: 5,
+		Rows: []generate.Row{
+			{
+				Capability: "readiness.check.daemon.v1",
+				Effect:     "repeatable_read",
+				Summary:    "Check swd's readiness.",
+				Selection:  generate.Selection{UseWhen: "swd is not ready."},
+				Example:    json.RawMessage(`{}`),
+				Schema:     json.RawMessage(`{"type":"object","properties":{}}`),
+			},
+			{
+				Capability: "machine.start.v1",
+				Effect:     "reconcilable_write",
+				Summary:    "Wake a stopped machine.",
+				Selection:  generate.Selection{UseWhen: "Starting a stopped machine."},
+				Example:    json.RawMessage(`{"machine":"firecracker/demo"}`),
+				Schema:     json.RawMessage(`{"type":"object","properties":{"machine":{"type":"string"}},"required":["machine"]}`),
+			},
+		},
+	}
+	files := generated(t, reg)
+	daemon := string(files["sw-daemon/SKILL.md"])
+	_, guide, ok := strings.Cut(daemon, "## Diagnose device seats (read-only)\n")
+	if !ok {
+		t.Fatalf("sw-daemon lacks the device diagnostics section:\n%s", daemon)
+	}
+	guide, _, _ = strings.Cut(guide, "\n## ")
+	for _, want := range []string{
+		"sw devices status -o json",
+		"sw devices status --delegation <dec_ID> -o json",
+		"device-diagnostics",
+		"SW_DEVICE_DELEGATION_FORBIDDEN",
+		"`idle` is a\n  peer with no recent traffic, not a relayed one: never report DERP fallback for it.",
+		"`tailscale_derp` is a DERP-relayed session",
+	} {
+		if !strings.Contains(guide, want) {
+			t.Errorf("sw-daemon device diagnostics lack %q:\n%s", want, guide)
+		}
+	}
+	for path, body := range files {
+		if !strings.HasPrefix(path, "sw-daemon/") && strings.Contains(string(body), "## Diagnose device seats") {
+			t.Errorf("%s carries the sw-daemon device diagnostics section", path)
+		}
 	}
 }

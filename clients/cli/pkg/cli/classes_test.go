@@ -98,6 +98,7 @@ var commandClasses = map[string]commandClass{
 	"dev status":                          classLocal,
 	"dev sync":                            classLocal,
 	"dev up":                              classLocal,
+	"devices status":                      classDaemon,
 	"doctor":                              classDaemon,
 	"down":                                classDaemon,
 	"env diff":                            classDaemon,
