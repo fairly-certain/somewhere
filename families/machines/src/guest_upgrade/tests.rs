@@ -554,3 +554,24 @@ async fn rejects_bad_manifest_sig_hash_and_swaps_preserving_boot_id_and_row_vers
     assert_eq!(pkt.target.as_deref(), Some("firecracker/m1"));
     assert!(pkt.rollback_ok);
 }
+
+#[test]
+fn swap_and_rollback_scripts_stage_in_tmp_elevate_when_needed_and_pass_sh_syntax() {
+    assert!(SWAP_SCRIPT.contains("tmp=\"/tmp/sw-guestd.staged.$$\""));
+    assert!(SWAP_SCRIPT.contains("priv=\"sudo -n\""));
+    assert!(ROLLBACK_SCRIPT.contains("priv=\"sudo -n\""));
+    for (name, script) in [
+        ("SWAP_SCRIPT", SWAP_SCRIPT),
+        ("ROLLBACK_SCRIPT", ROLLBACK_SCRIPT),
+    ] {
+        let out = std::process::Command::new("sh")
+            .args(["-n", "-c", script])
+            .output()
+            .expect("invoke sh -n");
+        assert!(
+            out.status.success(),
+            "{name} failed sh -n syntax check: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}

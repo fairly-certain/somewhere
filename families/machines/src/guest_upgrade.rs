@@ -37,51 +37,66 @@ const PROBE_SCRIPT: &str = "cat /proc/sys/kernel/random/boot_id 2>/dev/null || t
 
 const SWAP_SCRIPT: &str = r#"set -eu
 dest="/usr/local/libexec/sw-guestd"
+dest_dir="$(dirname "$dest")"
 staged="${dest}.staged"
 prev="${dest}.previous"
 marker="/tmp/.sw-guestd-upgrade.pending"
 deadline_s="${1:-10}"
-mkdir -p "$(dirname "$dest")"
+priv=""
+if [ ! -w "$dest_dir" ] 2>/dev/null || { [ -e "$dest" ] && [ ! -w "$dest" ]; }; then
+  if [ "$(id -u)" != "0" ] && command -v sudo >/dev/null 2>&1; then
+    priv="sudo -n"
+  fi
+fi
 umask 077
-tmp="${staged}.$$"
+tmp="/tmp/sw-guestd.staged.$$"
+trap 'rm -f "$tmp"' EXIT
 cat > "$tmp"
 chmod 0755 "$tmp"
 "$tmp" --version >/dev/null
-mv -f "$tmp" "$staged"
-if [ -e "$dest" ]; then cp -p "$dest" "$prev"; fi
+$priv mkdir -p "$dest_dir"
+$priv mv -f "$tmp" "$staged"
+if [ -e "$dest" ]; then $priv cp -p "$dest" "$prev"; fi
 printf '%s\n' "$deadline_s" > "$marker"
 (
   sleep "$deadline_s"
   if [ -f "$marker" ] && [ -x "$prev" ]; then
-    cp -p "$prev" "${dest}.rb"
-    mv -f "${dest}.rb" "$dest"
+    $priv cp -p "$prev" "${dest}.rb"
+    $priv mv -f "${dest}.rb" "$dest"
     if command -v systemctl >/dev/null 2>&1; then
       if systemctl is-active --quiet sw-guestd.service 2>/dev/null; then
-        systemctl restart sw-guestd.service || true
+        $priv systemctl restart sw-guestd.service || true
       fi
     fi
     rm -f "$marker"
   fi
 ) </dev/null >/dev/null 2>&1 &
-mv -f "$staged" "$dest"
+$priv mv -f "$staged" "$dest"
 if command -v systemctl >/dev/null 2>&1; then
   if systemctl is-active --quiet sw-guestd.service 2>/dev/null; then
-    systemctl restart sw-guestd.service
+    $priv systemctl restart sw-guestd.service
   fi
 fi"#;
 
 const ROLLBACK_SCRIPT: &str = r#"set -eu
 dest="/usr/local/libexec/sw-guestd"
+dest_dir="$(dirname "$dest")"
 prev="${dest}.previous"
 marker="/tmp/.sw-guestd-upgrade.pending"
+priv=""
+if [ ! -w "$dest_dir" ] 2>/dev/null || { [ -e "$dest" ] && [ ! -w "$dest" ]; }; then
+  if [ "$(id -u)" != "0" ] && command -v sudo >/dev/null 2>&1; then
+    priv="sudo -n"
+  fi
+fi
 test -x "$prev" || { echo "no previous sw-guestd to restore" >&2; exit 1; }
 tmp="${dest}.rb.$$"
-cp -p "$prev" "$tmp"
-chmod 0755 "$tmp"
-mv -f "$tmp" "$dest"
+$priv cp -p "$prev" "$tmp"
+$priv chmod 0755 "$tmp"
+$priv mv -f "$tmp" "$dest"
 if command -v systemctl >/dev/null 2>&1; then
   if systemctl is-active --quiet sw-guestd.service 2>/dev/null; then
-    systemctl restart sw-guestd.service
+    $priv systemctl restart sw-guestd.service
   fi
 fi
 rm -f "$marker"
