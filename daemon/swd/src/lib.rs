@@ -80,6 +80,7 @@ mod vpn_packs;
 pub mod vpn_profiles;
 mod vpn_profiles_helper;
 mod vpn_profiles_io;
+mod vpn_profiles_netd;
 pub mod web_proxy;
 
 pub use activity::MachineActivityTracker;

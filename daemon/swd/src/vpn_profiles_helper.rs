@@ -5,11 +5,14 @@ use std::path::PathBuf;
 use std::process::Stdio;
 
 use sw_compute::UnixHttp;
-use sw_family_vpn::{GatewayCapabilityCheck, HelperVersion, MultiGateway, VpnDriver};
+use sw_family_vpn::{
+    GatewayCapabilityCheck, HelperVersion, MultiGateway, ProfileConnectRequest, VpnDriver,
+};
 
 use crate::vpn_gateway_probes::HELPER_INSTALL_CMD;
 use crate::vpn_profiles::HostVpnProfileStore;
 use crate::vpn_profiles_io::{MultiConfigFile, StoredConfigProfile, read_auth_file};
+use crate::vpn_profiles_netd::ActiveVpnBackend;
 
 const EXPECTED_PHASE2_FEATURES: &[&str] = &["bound_egress", "event_self_heal"];
 
@@ -169,7 +172,15 @@ impl HostVpnProfileStore {
         stored: &StoredConfigProfile,
         make_default: bool,
     ) -> Result<(), String> {
-        let gw = self.active_gateway();
+        let gw = match self.probe_running_backend().await {
+            Some(ActiveVpnBackend::Netd(netd)) => {
+                return self
+                    .sync_netd_upsert(&netd, cfg, stored, make_default)
+                    .await;
+            }
+            Some(ActiveVpnBackend::LegacyMulti(gw)) => gw,
+            None => return Ok(()),
+        };
         let Ok(live) = gw.list().await else {
             return Ok(());
         };
@@ -217,7 +228,13 @@ impl HostVpnProfileStore {
         cfg: &MultiConfigFile,
         id: &str,
     ) -> Result<(), String> {
-        let gw = self.active_gateway();
+        let gw = match self.probe_running_backend().await {
+            Some(ActiveVpnBackend::Netd(netd)) => {
+                return self.sync_netd_default(&netd, cfg, id).await;
+            }
+            Some(ActiveVpnBackend::LegacyMulti(gw)) => gw,
+            None => return Ok(()),
+        };
         let Ok(live) = gw.list().await else {
             return Ok(());
         };
@@ -328,19 +345,63 @@ impl HostVpnProfileStore {
         Ok(())
     }
 
-    fn find_sw_vpnd(&self) -> Option<PathBuf> {
+    pub(crate) async fn connect_via_legacy_multi(
+        &self,
+        gw: &MultiGateway,
+        stored: &StoredConfigProfile,
+        req: &ProfileConnectRequest,
+    ) -> Result<(), String> {
+        if let Some(code) = req.code.as_deref() {
+            gw.submit_code(&req.id, req.attempt_id.as_deref(), code)
+                .await?;
+            return Ok(());
+        }
+        // Always verify protocol version & sync profile (v2 metadata-only upserts
+        // hot-apply without tearing down connected tunnels).
+        let live_map = gw.list().await.unwrap_or_default();
+        let keep_existing = live_map
+            .get(&req.id)
+            .is_some_and(|st| st.state == "connected" || st.state == "needs_code");
+        if !keep_existing {
+            self.push_profile_to_helper(gw, stored).await?;
+        }
+        let stored_auth = read_auth_file(stored.auth_file.as_deref());
+        let username = stored_auth
+            .as_ref()
+            .map(|a| a.username.as_str())
+            .filter(|s| !s.is_empty());
+        let password = req.password_override.as_deref().or_else(|| {
+            stored_auth
+                .as_ref()
+                .map(|a| a.password.as_str())
+                .filter(|s| !s.is_empty())
+        });
+        let passphrase = stored_auth
+            .as_ref()
+            .map(|a| a.passphrase.as_str())
+            .filter(|s| !s.is_empty());
+        gw.control_up_with_credentials(&req.id, username, password, passphrase)
+            .await?;
+        Ok(())
+    }
+
+    pub(crate) fn find_companion_binary(&self, name: &str) -> Option<PathBuf> {
         self.companion_dirs
             .iter()
-            .map(|d| d.join("sw-vpnd"))
+            .map(|d| d.join(name))
             .chain(std::iter::once(
-                self.home.join(".local").join("bin").join("sw-vpnd"),
+                self.home.join(".local").join("bin").join(name),
             ))
             .chain(std::env::var_os("PATH").into_iter().flat_map(|paths| {
                 std::env::split_paths(&paths)
-                    .map(|d| d.join("sw-vpnd"))
+                    .map(|d| d.join(name))
                     .collect::<Vec<_>>()
             }))
             .find(|p| p.is_file())
+    }
+
+    fn find_sw_vpnd(&self) -> Option<PathBuf> {
+        self.find_companion_binary("sw-vpnd")
     }
 
     #[expect(

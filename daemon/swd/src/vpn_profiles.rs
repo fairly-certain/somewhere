@@ -12,8 +12,8 @@ use std::sync::Arc;
 
 use sw_compute::Clock;
 use sw_family_vpn::{
-    LiveProfileStatus, MultiGateway, ProfileConnectRequest, ProfileUpsertRequest, StoredProfileRow,
-    VpnDriver, VpnMfaMode, VpnProfileStore, VpnRoutingMode, parse_ovpn_config,
+    LiveProfileStatus, MultiGateway, NetdClient, ProfileConnectRequest, ProfileUpsertRequest,
+    StoredProfileRow, VpnDriver, VpnMfaMode, VpnProfileStore, VpnRoutingMode, parse_ovpn_config,
     parse_wireguard_config, validate_profile_id,
 };
 use sw_kernel::EffectFuture;
@@ -22,14 +22,16 @@ use tokio::sync::Mutex;
 use crate::vpn_profiles_io::{
     MultiConfigFile, StoredConfigProfile, load_multi_config, read_auth_file, save_multi_config,
 };
+use crate::vpn_profiles_netd::ActiveVpnBackend;
 
-/// Local filesystem + `sw-vpnd multi` store for managed multi-VPN profiles.
+/// Local filesystem + `sw-netd` / `sw-vpnd multi` store for managed multi-VPN profiles.
 #[derive(Debug)]
 pub struct HostVpnProfileStore {
     pub(crate) home: PathBuf,
     pub(crate) vpns_yaml: PathBuf,
     pub(crate) state_dir: PathBuf,
     pub(crate) multi_gateway: MultiGateway,
+    pub(crate) netd_client: NetdClient,
     pub(crate) clock: Arc<dyn Clock>,
     pub(crate) companion_dirs: Vec<PathBuf>,
     pub(crate) declarative_profiles: Vec<StoredConfigProfile>,
@@ -55,6 +57,10 @@ impl HostVpnProfileStore {
                 socket,
                 http: Arc::new(crate::http::UnixClient),
             },
+            netd_client: NetdClient::new(
+                crate::vpn::user_netd_socket(home),
+                Arc::new(crate::http::UnixClient),
+            ),
             clock,
             companion_dirs,
             declarative_profiles: Vec::new(),
@@ -72,7 +78,7 @@ impl HostVpnProfileStore {
         self
     }
 
-    fn merged_profiles(&self, cfg: &MultiConfigFile) -> Vec<StoredConfigProfile> {
+    pub(crate) fn merged_profiles(&self, cfg: &MultiConfigFile) -> Vec<StoredConfigProfile> {
         let mut out = cfg.profiles.clone();
         for decl in &self.declarative_profiles {
             if !out.iter().any(|existing| existing.id == decl.id) {
@@ -82,7 +88,11 @@ impl HostVpnProfileStore {
         out
     }
 
-    fn find_profile(&self, cfg: &MultiConfigFile, id: &str) -> Option<StoredConfigProfile> {
+    pub(crate) fn find_profile(
+        &self,
+        cfg: &MultiConfigFile,
+        id: &str,
+    ) -> Option<StoredConfigProfile> {
         cfg.profiles
             .iter()
             .find(|p| p.id == id)
@@ -253,8 +263,7 @@ impl HostVpnProfileStore {
     }
 
     async fn list_rows(&self, cfg: &MultiConfigFile) -> Vec<StoredProfileRow> {
-        let live: BTreeMap<String, LiveProfileStatus> =
-            self.active_gateway().list().await.unwrap_or_default();
+        let live: BTreeMap<String, LiveProfileStatus> = self.fetch_live_statuses().await;
         let merged = self.merged_profiles(cfg);
         let live_default = live.values().find(|l| l.default).map(|l| l.id.as_str());
         let mut out: Vec<StoredProfileRow> = merged
@@ -521,7 +530,18 @@ impl VpnProfileStore for HostVpnProfileStore {
             }
             if existed {
                 self.save_file(&cfg)?;
-                let _ = self.active_gateway().control("remove", &id).await;
+                match self.probe_running_backend().await {
+                    Some(ActiveVpnBackend::Netd(netd)) => {
+                        let _ = netd.delete_profile(&id, None).await;
+                        if !cfg.default.is_empty() {
+                            let _ = self.sync_netd_default(&netd, &cfg, &cfg.default).await;
+                        }
+                    }
+                    Some(ActiveVpnBackend::LegacyMulti(gw)) => {
+                        let _ = gw.control("remove", &id).await;
+                    }
+                    None => {}
+                }
                 let dir = self.profile_dir(&id);
                 if dir.exists() {
                     let _ = std::fs::remove_dir_all(&dir);
@@ -541,38 +561,14 @@ impl VpnProfileStore for HostVpnProfileStore {
             let stored = self
                 .find_profile(&cfg, &req.id)
                 .ok_or_else(|| format!("unknown VPN profile {:?}", req.id))?;
-            let gw = self.ensure_multi_running().await?;
-
-            if let Some(code) = req.code.as_deref() {
-                gw.submit_code(&req.id, req.attempt_id.as_deref(), code)
-                    .await?;
-            } else {
-                // Always verify protocol version & sync profile (v2 metadata-only upserts
-                // hot-apply without tearing down connected tunnels).
-                let live_map = gw.list().await.unwrap_or_default();
-                let keep_existing = live_map
-                    .get(&req.id)
-                    .is_some_and(|st| st.state == "connected" || st.state == "needs_code");
-                if !keep_existing {
-                    self.push_profile_to_helper(&gw, &stored).await?;
+            let backend = self.ensure_backend_running().await?;
+            match backend {
+                ActiveVpnBackend::Netd(netd) => {
+                    self.connect_via_netd(&netd, &cfg, &stored, &req).await?;
                 }
-                let stored_auth = read_auth_file(stored.auth_file.as_deref());
-                let username = stored_auth
-                    .as_ref()
-                    .map(|a| a.username.as_str())
-                    .filter(|s| !s.is_empty());
-                let password = req.password_override.as_deref().or_else(|| {
-                    stored_auth
-                        .as_ref()
-                        .map(|a| a.password.as_str())
-                        .filter(|s| !s.is_empty())
-                });
-                let passphrase = stored_auth
-                    .as_ref()
-                    .map(|a| a.passphrase.as_str())
-                    .filter(|s| !s.is_empty());
-                gw.control_up_with_credentials(&req.id, username, password, passphrase)
-                    .await?;
+                ActiveVpnBackend::LegacyMulti(gw) => {
+                    self.connect_via_legacy_multi(&gw, &stored, &req).await?;
+                }
             }
 
             let rows = self.list_rows(&cfg).await;
@@ -592,7 +588,7 @@ impl VpnProfileStore for HostVpnProfileStore {
             let stored = self
                 .find_profile(&cfg, &id)
                 .ok_or_else(|| format!("unknown VPN profile {id:?}"))?;
-            let live = self.active_gateway().list().await.unwrap_or_default();
+            let live = self.fetch_live_statuses().await;
             Ok(self.to_row(&cfg, &stored, live.get(&id)))
         })
     }
@@ -607,9 +603,14 @@ impl VpnProfileStore for HostVpnProfileStore {
             let stored = self
                 .find_profile(&cfg, &id)
                 .ok_or_else(|| format!("unknown VPN profile {id:?}"))?;
-            let gw = self.active_gateway();
-            if gw.list().await.is_ok() {
-                let _ = gw.control("down", &id).await;
+            match self.probe_running_backend().await {
+                Some(ActiveVpnBackend::Netd(netd)) => {
+                    let _ = netd.disconnect_profile(&id, None, None).await;
+                }
+                Some(ActiveVpnBackend::LegacyMulti(gw)) => {
+                    let _ = gw.control("down", &id).await;
+                }
+                None => {}
             }
             let rows = self.list_rows(&cfg).await;
             let row = rows
