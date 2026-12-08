@@ -26,6 +26,7 @@
     )
 )]
 
+pub mod availability;
 pub mod code_role;
 pub mod docker_socket;
 pub mod faults;
@@ -60,6 +61,7 @@ pub mod ticket_role;
 pub mod vpn_pack_role;
 pub mod wire;
 
+pub use availability::{AvailabilityHandle, BundleAvailability, MAX_LINK_WAITERS};
 pub use refuse::Refuser;
 pub use remote::{Forbidden, Session};
 pub use remote_code::RemoteCodeHost;

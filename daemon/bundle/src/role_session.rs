@@ -26,6 +26,8 @@ use sw_kernel_types::OperationId;
 use tokio::sync::{OwnedSemaphorePermit, watch};
 use tokio::task::JoinSet;
 
+use crate::availability::{AvailabilityCell, AvailabilityHandle, LinkFailure, map_link_failure};
+
 use crate::frame::{CallError, Conn, Incoming};
 use crate::limit::{Busy, Calls, Limit, READ_WAIT};
 use crate::remote::{BUSY, End, Forbidden, LOOKUP_WAIT, NOT_RUNNING, WAKE_EVERY, Wake};
@@ -125,6 +127,7 @@ pub(crate) struct RoleShared {
     lookup_wait: Duration,
     call_timeout: Duration,
     link: watch::Sender<Option<RoleLink>>,
+    availability: Arc<AvailabilityCell>,
     pub(crate) flights: Mutex<HashMap<(u64, i64), RoleFlight>>,
     pub(crate) http_tasks: Mutex<JoinSet<()>>,
     epochs: AtomicU64,
@@ -221,6 +224,7 @@ impl RoleSession {
                 lookup_wait: options.lookup_wait,
                 call_timeout: options.call_timeout,
                 link,
+                availability: Arc::new(AvailabilityCell::new()),
                 flights: Mutex::default(),
                 http_tasks: Mutex::new(JoinSet::new()),
                 epochs: AtomicU64::new(0),
@@ -251,6 +255,10 @@ impl RoleSession {
             .map(|l| l.generation.clone())
     }
 
+    pub fn availability(&self) -> AvailabilityHandle {
+        self.shared.availability.handle()
+    }
+
     /// Registers a callback invoked when a call arrives while no process is serving.
     pub fn on_idle(&self, wake: Wake) {
         *lock(&self.shared.wake) = Some(wake);
@@ -278,6 +286,7 @@ impl RoleSession {
         broker_socket: Option<PathBuf>,
     ) -> u64 {
         let epoch = self.shared.epochs.fetch_add(1, Ordering::SeqCst) + 1;
+        let gen_label = generation.clone();
         let link = RoleLink {
             conn,
             limit,
@@ -288,6 +297,7 @@ impl RoleSession {
             broker_socket,
         };
         self.shared.link.send_replace(Some(link));
+        self.shared.availability.mark_serving(epoch, gen_label);
         epoch
     }
 
@@ -318,6 +328,7 @@ impl RoleSession {
                 false
             }
         });
+        self.shared.availability.mark_detached(epoch);
         let ended: Vec<RoleFlight> = {
             let mut flights = lock(&self.shared.flights);
             let keys: Vec<(u64, i64)> = flights
@@ -432,7 +443,7 @@ impl RoleShared {
     }
 
     fn wake(&self) {
-        if self.link.borrow().is_some() {
+        if self.link.borrow().is_some() || !self.availability.state().can_wake() {
             return;
         }
         let now = self.clock.awake();
@@ -449,22 +460,17 @@ impl RoleShared {
         }
     }
 
-    async fn link(&self, wait: Duration, after: Option<u64>) -> Option<RoleLink> {
-        let mut watching = self.link.subscribe();
-        let found = tokio::time::timeout(wait, async {
-            loop {
-                let current = watching.borrow_and_update().clone();
-                if let Some(link) = current.filter(|l| after.is_none_or(|a| l.epoch > a)) {
-                    return Some(link);
-                }
-                self.wake();
-                if watching.changed().await.is_err() {
-                    return None;
-                }
-            }
-        })
-        .await;
-        found.ok().flatten()
+    async fn link(&self, wait: Duration, after: Option<u64>) -> Result<RoleLink, LinkFailure> {
+        self.availability
+            .wait_for_link(
+                &self.link,
+                &self.bundle,
+                wait,
+                after,
+                |l| l.epoch,
+                || self.wake(),
+            )
+            .await
     }
 
     async fn call(
@@ -501,26 +507,17 @@ impl RoleShared {
         let mut retries = 0usize;
         loop {
             let left = budget.saturating_sub(self.clock.awake().saturating_sub(began));
-            let Some(link) = self.link(left, after).await else {
-                return Err(match (&class, after) {
-                    (RoleCallClass::Lookup { .. }, Some(_)) => ProviderError::Failed {
-                        reason: reason::SW_PROVIDER_READ_FAILED,
-                        message: format!(
-                            "the {} process ended during lookup and did not serve again within {} s",
-                            self.bundle,
-                            self.lookup_wait.as_secs()
-                        ),
-                    },
-                    _ => not_running(
-                        &action,
-                        format!(
-                            "no process of the {} bundle serves within {} s",
-                            self.bundle,
-                            left.as_secs()
-                        ),
-                    ),
-                });
-            };
+            let link = self.link(left, after).await.map_err(|failure| {
+                map_link_failure(
+                    failure,
+                    &self.bundle,
+                    &action,
+                    matches!(class, RoleCallClass::Lookup { .. }) && after.is_some(),
+                    self.lookup_wait,
+                    left,
+                    &self.availability,
+                )
+            })?;
             let permit_wait = budget.saturating_sub(self.clock.awake().saturating_sub(began));
             let permit = link
                 .limit

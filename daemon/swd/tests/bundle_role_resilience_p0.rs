@@ -127,13 +127,15 @@ for line in sys.stdin:
             time.sleep(60)
             continue
         raw = str(params.get("key_or_url") or params.get("key") or "").strip().upper()
+        if ":" in raw:
+            raw = raw.split(":", 1)[1]
         send({{"jsonrpc":"2.0","id":req_id,"result":{{"ticket":{{"source":"{kind}","id":raw,"canonical_key":"{kind}:" + raw,"web_url":"https://tracker.invalid/" + raw}}}}}})
     elif method in ("ticket.read", "tickets.read"):
         if HANG:
             time.sleep(60)
             continue
-        tid = str(params.get("id") or "").strip().upper()
-        send({{"jsonrpc":"2.0","id":req_id,"result":{{"ticket":{{"source":"{kind}","id":tid,"title":"Title for " + tid,"state":"Open","web_url":"https://tracker.invalid/" + tid}}}}}})
+        tid = str(params.get("ticket_id") or params.get("id") or "").strip().upper()
+        send({{"jsonrpc":"2.0","id":req_id,"result":{{"ticket":{{"source":"{kind}","id":tid,"canonical_key":"{kind}:" + tid,"title":"Title for " + tid,"state":"Open","revision":"1","web_url":"https://tracker.invalid/" + tid}}}}}})
     else:
         send({{"jsonrpc":"2.0","id":req_id,"error":{{"code":-32601,"message":"unknown " + method}}}})
 "#
@@ -302,7 +304,6 @@ async fn run_intent(
 /// Phase 0 / Test 1 (I1): A bundle whose start failed with `SW_EXTENSION_DIGEST` must cause
 /// `tickets.resolve.v1` to return within 2 s naming `SW_EXTENSION_DIGEST`, never hanging 15 s.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "bundle-role-resilience P0: un-ignore in Phase 1 (I1)"]
 async fn p0_i1_failed_start_digest_mismatch_fails_fast_within_two_seconds() {
     let dir = tempfile::tempdir().expect("tempdir");
     let bundles_dir = dir.path().join("bundles");
@@ -352,6 +353,140 @@ async fn p0_i1_failed_start_digest_mismatch_fails_fast_within_two_seconds() {
     assert!(
         payload.contains("SW_EXTENSION_DIGEST"),
         "I1: expected SW_EXTENSION_DIGEST in result, got {payload}"
+    );
+    started.daemon.stop();
+    let _ = started.thread.join();
+}
+
+/// Phase 1 (I1 / P1): An idle ticket bundle wakes automatically on first role call, answers
+/// all 8 concurrent callers with the live title, and submits exactly one start Operation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn p1_idle_ticket_role_wakes_once_under_concurrent_callers_and_answers() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bundles_dir = dir.path().join("bundles");
+    let (manifest_text, schemas_text) = ticket_pack_manifest("p1-wake", "youtrack", false);
+    let manifest_digest = sw_digest::digest::<sw_digest::Bundle>(&manifest_text).expect("digest");
+    let exe = ticket_pack_script("p1-wake", "youtrack", &manifest_digest.to_string(), false);
+    stage_bundle(&bundles_dir, "p1-wake", &manifest_text, &schemas_text, &exe);
+
+    let (started, _ext, _sock) = open_p0_daemon(dir.path(), &bundles_dir, false);
+    // Bundle is installed and idle (never started yet). Fire 8 concurrent resolves.
+    let mut set = tokio::task::JoinSet::new();
+    for i in 0..8 {
+        let daemon = started.daemon.clone();
+        set.spawn(async move {
+            run_intent(
+                &daemon,
+                &format!("wake-burst-{i}"),
+                "tickets.resolve.v1",
+                json!({"input": format!("youtrack:INT-{}", 9800 + i)}),
+                ContextId::default(),
+            )
+            .await
+        });
+    }
+    let mut resolved = 0usize;
+    while let Some(res) = set.join_next().await {
+        let op = res.expect("task");
+        assert!(
+            matches!(op.state, OperationState::Settled(Terminal::Succeeded)),
+            "concurrent wake resolve failed: {:?}",
+            op.state
+        );
+        let out = &op.result.as_ref().expect("result").output;
+        assert!(
+            out.get("title")
+                .and_then(Value::as_str)
+                .is_some_and(|t| t.starts_with("Title for INT-")),
+            "expected live title after wake, got {out:?}"
+        );
+        resolved += 1;
+    }
+    assert_eq!(resolved, 8);
+
+    // Single-owner wake (P1): `modules` View records generation == 1 (exactly one start).
+    let page = started
+        .daemon
+        .view(ViewRequest {
+            view: bundle::VIEW.into(),
+            ..ViewRequest::default()
+        })
+        .await
+        .expect("modules view");
+    let row = page
+        .rows
+        .iter()
+        .find(|r| r["bundle"] == "p1-wake")
+        .expect("p1-wake in modules view");
+    assert_eq!(row["state"], json!("ready"));
+    assert_eq!(
+        row["generation"],
+        json!(1),
+        "P1: 8 concurrent callers must trigger exactly one module start, got row={row:?}"
+    );
+    started.daemon.stop();
+    let _ = started.thread.join();
+}
+
+/// Phase 1 (I1): An explicitly stopped role bundle refuses immediately without auto-waking.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn p1_explicitly_stopped_role_refuses_immediately_without_auto_wake() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bundles_dir = dir.path().join("bundles");
+    let (manifest_text, schemas_text) = ticket_pack_manifest("p1-stop", "youtrack", false);
+    let manifest_digest = sw_digest::digest::<sw_digest::Bundle>(&manifest_text).expect("digest");
+    let exe = ticket_pack_script("p1-stop", "youtrack", &manifest_digest.to_string(), false);
+    stage_bundle(&bundles_dir, "p1-stop", &manifest_text, &schemas_text, &exe);
+
+    let (started, _ext, _sock) = open_p0_daemon(dir.path(), &bundles_dir, false);
+    let start_op = run_intent(
+        &started.daemon,
+        "start-before-stop",
+        bundle::START,
+        json!({"bundle": "p1-stop"}),
+        ContextId::default(),
+    )
+    .await;
+    assert!(matches!(
+        start_op.state,
+        OperationState::Settled(Terminal::Succeeded)
+    ));
+    let stop_op = run_intent(
+        &started.daemon,
+        "explicit-stop",
+        bundle::STOP,
+        json!({"bundle": "p1-stop"}),
+        ContextId::default(),
+    )
+    .await;
+    assert!(matches!(
+        stop_op.state,
+        OperationState::Settled(Terminal::Succeeded)
+    ));
+
+    let began = SystemClock.now();
+    let resolve_op = run_intent(
+        &started.daemon,
+        "resolve-stopped",
+        "tickets.resolve.v1",
+        json!({"input": "youtrack:INT-9722"}),
+        ContextId::default(),
+    )
+    .await;
+    let elapsed = SystemClock.now().duration_since(began);
+    assert!(
+        elapsed <= SignedDuration::from_secs(2),
+        "stopped role must refuse immediately, took {elapsed:?}"
+    );
+    let warn = resolve_op
+        .result
+        .as_ref()
+        .and_then(|r| r.output.get("lookup_warning"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    assert!(
+        warn.contains("stopped"),
+        "expected stopped refusal in lookup_warning, got {warn:?}"
     );
     started.daemon.stop();
     let _ = started.thread.join();

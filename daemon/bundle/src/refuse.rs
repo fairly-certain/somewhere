@@ -1,7 +1,6 @@
 //! [`Refuser`]: tells a provider [`Session`](crate::Session)'s waiting calls that no process
 //! will serve again, as when the daemon gives way and its module host starts no bundle.
 
-use std::sync::atomic::Ordering;
 use std::sync::{Arc, Weak};
 
 use crate::remote::Shared;
@@ -28,23 +27,10 @@ impl Refuser {
     /// "not running" now; a process that attaches again serves as before.
     pub fn refuse_waiting(&self) {
         if let Some(shared) = self.0.upgrade() {
-            shared.refusing.store(true, Ordering::SeqCst);
-            // Wakes every call waiting in `link` to read the flag.
+            shared.availability.mark_giving_way();
+            // Wakes every call waiting on `link` to observe the state change.
             shared.link.send_modify(|_| {});
         }
-    }
-}
-
-/// Why a call found no process of `shared`'s bundle to serve it within `left`.
-pub(crate) fn no_process(shared: &Shared, left: std::time::Duration) -> String {
-    let bundle = &shared.provider.bundle;
-    if shared.refusing.load(Ordering::SeqCst) {
-        format!("the daemon is giving way and starts no process of the {bundle} bundle again")
-    } else {
-        format!(
-            "no process of the {bundle} bundle serves within {} s",
-            left.as_secs()
-        )
     }
 }
 

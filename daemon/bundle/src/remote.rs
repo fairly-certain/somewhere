@@ -19,7 +19,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -37,6 +37,7 @@ use sw_compute::{
 use sw_kernel_types::{Disposition, EffectFuture, OperationId, Reason};
 use tokio::sync::{OwnedSemaphorePermit, watch};
 
+use crate::availability::{AvailabilityCell, AvailabilityHandle, LinkFailure, map_link_failure};
 pub use crate::docker_socket::Forbidden;
 use crate::docker_socket::{SocketResolutionError, resolve_allowed_socket};
 use crate::frame::{CallError, Conn, Detail, FAILED, Incoming, Listen, RpcError};
@@ -112,6 +113,7 @@ pub(crate) struct Shared {
     /// failure of its process passes the text rule (K4, [`crate::text`]).
     pub(crate) third_party: bool,
     pub(crate) link: watch::Sender<Option<Link>>,
+    pub(crate) availability: Arc<AvailabilityCell>,
     pub(crate) instances: Mutex<BTreeMap<InstanceId, Arc<Configured>>>,
     pub(crate) flights: Mutex<HashMap<(u64, i64), Flight>>,
     pub(crate) epochs: AtomicU64,
@@ -119,9 +121,6 @@ pub(crate) struct Shared {
     /// Asks the module host to start the bundle, and when it last asked.
     wake: Mutex<Option<Wake>>,
     pub(crate) woken: Mutex<Option<std::time::Instant>>,
-    /// Set when the module host will start no process again (the daemon gives way): a
-    /// call that finds none serving answers at once instead of waiting out its deadline.
-    pub(crate) refusing: AtomicBool,
 }
 
 /// The bundle's process as every instance of its kind reaches it.
@@ -178,13 +177,13 @@ impl Session {
                 forbidden,
                 third_party,
                 link,
+                availability: Arc::new(AvailabilityCell::new()),
                 instances: Mutex::default(),
                 flights: Mutex::default(),
                 epochs: AtomicU64::new(0),
                 handles: AtomicU64::new(0),
                 wake: Mutex::default(),
                 woken: Mutex::default(),
-                refusing: AtomicBool::new(false),
             }),
         }
     }
@@ -256,9 +255,14 @@ impl Session {
                 .await
                 .map_err(|e| e.to_string())?;
         }
-        self.shared.refusing.store(false, Ordering::SeqCst);
+        let gen_label = link.generation.clone();
         self.shared.link.send_replace(Some(link));
+        self.shared.availability.mark_serving(epoch, gen_label);
         Ok(epoch)
+    }
+
+    pub fn availability(&self) -> AvailabilityHandle {
+        self.shared.availability.handle()
     }
 
     /// Sets how a call that finds no process serving asks the module host to start the
@@ -297,6 +301,7 @@ impl Session {
                 false
             }
         });
+        self.shared.availability.mark_detached(epoch);
         let ended: Vec<Flight> = {
             let mut flights = lock(&self.shared.flights);
             let keys: Vec<(u64, i64)> = flights
@@ -537,7 +542,7 @@ impl Shared {
     /// Asks the module host to start the bundle, at most once each [`WAKE_EVERY`], when no
     /// process serves.
     fn wake(&self) {
-        if self.link.borrow().is_some() {
+        if self.link.borrow().is_some() || !self.availability.state().can_wake() {
             return;
         }
         #[expect(
@@ -559,26 +564,22 @@ impl Shared {
 
     /// A process that serves, of an epoch after `after`, waiting up to `wait` for one. It
     /// asks the module host each time it finds none, so a detach while it waits asks (F195).
+    #[cfg(test)]
     pub(crate) async fn link(&self, wait: Duration, after: Option<u64>) -> Option<Link> {
-        let mut watching = self.link.subscribe();
-        let found = tokio::time::timeout(wait, async {
-            loop {
-                let current = watching.borrow_and_update().clone();
-                if let Some(link) = current.filter(|l| after.is_none_or(|a| l.epoch > a)) {
-                    return Some(link);
-                }
-                if self.refusing.load(Ordering::SeqCst) {
-                    return None;
-                }
-                // Asks only when no process serves: a dead one still linked asks nothing.
-                self.wake();
-                if watching.changed().await.is_err() {
-                    return None;
-                }
-            }
-        })
-        .await;
-        found.ok().flatten()
+        self.link_checked(wait, after).await.ok()
+    }
+
+    async fn link_checked(&self, wait: Duration, after: Option<u64>) -> Result<Link, LinkFailure> {
+        self.availability
+            .wait_for_link(
+                &self.link,
+                &self.provider.bundle,
+                wait,
+                after,
+                |l| l.epoch,
+                || self.wake(),
+            )
+            .await
     }
 
     /// How long a call of `class` waits for a process and a place.
@@ -644,19 +645,17 @@ impl Shared {
                 Class::Lookup => LOOKUP_WAIT.saturating_sub(began.elapsed()),
                 _ => wait.saturating_sub(began.elapsed()),
             };
-            let Some(link) = self.link(left, after).await else {
-                return Err(match (&class, after) {
-                    (Class::Lookup, Some(_)) => ProviderError::Failed {
-                        reason: reason::SW_PROVIDER_READ_FAILED,
-                        message: format!(
-                            "the {} process ended while it looked up an attempt and did not serve again within {} s",
-                            self.provider.bundle,
-                            LOOKUP_WAIT.as_secs()
-                        ),
-                    },
-                    _ => not_running(&action, crate::refuse::no_process(self, left)),
-                });
-            };
+            let link = self.link_checked(left, after).await.map_err(|failure| {
+                map_link_failure(
+                    failure,
+                    &self.provider.bundle,
+                    &action,
+                    matches!(class, Class::Lookup) && after.is_some(),
+                    LOOKUP_WAIT,
+                    left,
+                    &self.availability,
+                )
+            })?;
             self.configure(&link, instance).await?;
             let until = began
                 + match class {

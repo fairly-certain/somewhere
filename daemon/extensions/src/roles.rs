@@ -10,6 +10,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, PoisonError, RwLock};
 
+use jiff::Timestamp;
 use sw_bundle::code_role::{CodeRole, DynCodeHost};
 use sw_bundle::ingress_role::{DynIngressProvider, IngressRole};
 use sw_bundle::registry_role::{DynArtifactRegistry, RegistryRole};
@@ -21,9 +22,13 @@ use sw_bundle::{
 };
 use sw_compute::UnixHttp;
 use sw_digest::{Bundle as BundleKind, Digest};
-use sw_kernel::ContextId;
+use sw_kernel::{ContextId, Reason};
 
 use crate::installed::{Installed, Trust};
+
+/// Hook binding a daemon single-owner idle wake onto every existing and newly created
+/// [`RoleSession`].
+pub(crate) type RoleWakeBinder = Arc<dyn Fn(&str, &ContextId, &RoleSession) + Send + Sync>;
 
 #[derive(Clone)]
 struct BundleRoleTemplate {
@@ -39,6 +44,7 @@ struct BundleRoleTemplate {
 #[derive(Default)]
 struct RoleState {
     http: Option<Arc<dyn UnixHttp>>,
+    wake_binder: Option<RoleWakeBinder>,
     templates: BTreeMap<String, BundleRoleTemplate>,
     sessions: BTreeMap<(String, ContextId), RoleSession>,
     tickets: BTreeMap<(String, ContextId), Arc<dyn DynTicketSource>>,
@@ -115,10 +121,63 @@ impl Roles {
         register_entry(&mut guard, installed, forbidden);
     }
 
-    /// Returns the [`RoleSession`] for `bundle` in `context` (creating a Context-scoped
-    /// session on demand for Context-isolated bundles so sibling Contexts never overwrite
-    /// each other's live link).
+    /// Registers `binder` to attach a single-owner idle wake callback to all existing and
+    /// future [`RoleSession`]s.
+    pub(crate) fn set_wake_binder(&self, binder: RoleWakeBinder) {
+        let mut guard = self.state.write().unwrap_or_else(PoisonError::into_inner);
+        for ((bundle, ctx), session) in &guard.sessions {
+            binder(bundle, ctx, session);
+        }
+        guard.wake_binder = Some(binder);
+    }
+
+    /// Marks the role session for `(bundle, context)` unavailable (epoch-fenced), waking any
+    /// callers waiting for a process to attach.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mark_unavailable_in(
+        &self,
+        bundle: &str,
+        context: &ContextId,
+        reason: Reason,
+        detail: Arc<str>,
+        generation: Option<String>,
+        since: Timestamp,
+        fenced_epoch: Option<u64>,
+    ) {
+        let guard = self.state.read().unwrap_or_else(PoisonError::into_inner);
+        let Some(key) = effective_key(&guard, bundle, context) else {
+            return;
+        };
+        if let Some(session) = guard.sessions.get(&key) {
+            session.availability().mark_unavailable(
+                reason,
+                detail,
+                generation,
+                since,
+                fenced_epoch,
+            );
+        }
+    }
+
+    /// Marks the role session for `(bundle, context)` explicitly stopped by an operator.
+    pub(crate) fn mark_stopped_in(&self, bundle: &str, context: &ContextId) {
+        let guard = self.state.read().unwrap_or_else(PoisonError::into_inner);
+        if let Some(key) = effective_key(&guard, bundle, context)
+            && let Some(session) = guard.sessions.get(&key)
+        {
+            session.availability().mark_stopped();
+        }
+    }
+
+    /// Returns the [`RoleSession`] for `bundle` in `context` (read-lock fast path when warm).
     pub fn session_in(&self, bundle: &str, context: &ContextId) -> Option<RoleSession> {
+        {
+            let guard = self.state.read().unwrap_or_else(PoisonError::into_inner);
+            let key = effective_key(&guard, bundle, context)?;
+            if let Some(session) = guard.sessions.get(&key) {
+                return Some(session.clone());
+            }
+        }
         let mut guard = self.state.write().unwrap_or_else(PoisonError::into_inner);
         ensure_context_entry(&mut guard, bundle, context)
     }
@@ -145,28 +204,22 @@ impl Roles {
         name: &str,
         context: &ContextId,
     ) -> Option<Arc<dyn DynTicketSource>> {
-        let mut guard = self.state.write().unwrap_or_else(PoisonError::into_inner);
-        let bundle_id = find_bundle_for(&guard, name, |t| {
-            t.ticket.as_ref().map(|r| r.describe.kind.as_str())
-        })?;
-        let key = effective_key(&guard, &bundle_id, context)?;
-        ensure_context_entry(&mut guard, &bundle_id, &key.1)?;
-        guard.tickets.get(&key).cloned()
+        self.lookup_named(
+            name,
+            context,
+            |t| t.ticket.as_ref().map(|r| r.describe.kind.as_str()),
+            |s, k| s.tickets.get(k).cloned(),
+        )
     }
 
     /// Returns a bundle-backed [`DynTicketSource`] scoped to `context`, preferring one whose
-    /// session is actively serving in `context`.
+    /// session is actively serving in `context` (read-lock fast path when warm).
     pub fn any_ticket_source_in(&self, context: &ContextId) -> Option<Arc<dyn DynTicketSource>> {
-        let mut guard = self.state.write().unwrap_or_else(PoisonError::into_inner);
-        let candidates: Vec<String> = guard
-            .templates
-            .iter()
-            .filter(|(_, t)| t.ticket.is_some())
-            .map(|(id, _)| id.clone())
-            .collect();
-        pick_in_context(&mut guard, &candidates, context, |s, k| {
-            s.tickets.get(k).cloned()
-        })
+        self.lookup_any(
+            context,
+            |t| t.ticket.is_some(),
+            |s, k| s.tickets.get(k).cloned(),
+        )
     }
 
     /// Looks up a bundle-backed [`DynCodeHost`] in the default Context by bundle ID or kind.
@@ -176,46 +229,38 @@ impl Roles {
 
     /// Looks up a bundle-backed [`DynCodeHost`] in `context` by bundle ID or role kind.
     pub fn code_host_in(&self, name: &str, context: &ContextId) -> Option<Arc<dyn DynCodeHost>> {
-        let mut guard = self.state.write().unwrap_or_else(PoisonError::into_inner);
-        let bundle_id = find_bundle_for(&guard, name, |t| {
-            t.code.as_ref().map(|r| r.describe.kind.as_str())
-        })?;
-        let key = effective_key(&guard, &bundle_id, context)?;
-        ensure_context_entry(&mut guard, &bundle_id, &key.1)?;
-        guard.code.get(&key).cloned()
+        self.lookup_named(
+            name,
+            context,
+            |t| t.code.as_ref().map(|r| r.describe.kind.as_str()),
+            |s, k| s.code.get(k).cloned(),
+        )
     }
 
     /// Returns a bundle-backed [`DynCodeHost`] scoped to `context`, preferring one whose
     /// session is actively serving in `context`.
     pub fn any_code_host_in(&self, context: &ContextId) -> Option<Arc<dyn DynCodeHost>> {
-        let mut guard = self.state.write().unwrap_or_else(PoisonError::into_inner);
-        let candidates: Vec<String> = guard
-            .templates
-            .iter()
-            .filter(|(_, t)| t.code.is_some())
-            .map(|(id, _)| id.clone())
-            .collect();
-        pick_in_context(&mut guard, &candidates, context, |s, k| {
-            s.code.get(k).cloned()
-        })
+        self.lookup_any(context, |t| t.code.is_some(), |s, k| s.code.get(k).cloned())
     }
 
     /// Returns a bundle-backed [`DynCodeHost`] scoped to `context` only when its session is
-    /// actively serving in `context`.
+    /// actively serving in `context` (read-lock fast path — zero allocations).
     pub fn serving_code_host_in(&self, context: &ContextId) -> Option<Arc<dyn DynCodeHost>> {
-        let mut guard = self.state.write().unwrap_or_else(PoisonError::into_inner);
-        let candidates: Vec<String> = guard
-            .templates
-            .iter()
-            .filter(|(_, t)| t.code.is_some())
-            .map(|(id, _)| id.clone())
-            .collect();
-        for id in &candidates {
-            if let Some(key) = effective_key(&guard, id, context) {
-                let _ = ensure_context_entry(&mut guard, id, &key.1);
-                if guard.sessions.get(&key).is_some_and(RoleSession::serving) {
-                    return guard.code.get(&key).cloned();
-                }
+        let guard = self.state.read().unwrap_or_else(PoisonError::into_inner);
+        for (id, tpl) in &guard.templates {
+            if tpl.code.is_none() {
+                continue;
+            }
+            let ctx = if tpl.context_isolated {
+                context.clone()
+            } else {
+                ContextId::default()
+            };
+            let key = (id.clone(), ctx);
+            if guard.sessions.get(&key).is_some_and(RoleSession::serving)
+                && let Some(host) = guard.code.get(&key)
+            {
+                return Some(Arc::clone(host));
             }
         }
         None
@@ -232,13 +277,12 @@ impl Roles {
         name: &str,
         context: &ContextId,
     ) -> Option<Arc<dyn DynArtifactRegistry>> {
-        let mut guard = self.state.write().unwrap_or_else(PoisonError::into_inner);
-        let bundle_id = find_bundle_for(&guard, name, |t| {
-            t.registry.as_ref().map(|r| r.describe.kind.as_str())
-        })?;
-        let key = effective_key(&guard, &bundle_id, context)?;
-        ensure_context_entry(&mut guard, &bundle_id, &key.1)?;
-        guard.registries.get(&key).cloned()
+        self.lookup_named(
+            name,
+            context,
+            |t| t.registry.as_ref().map(|r| r.describe.kind.as_str()),
+            |s, k| s.registries.get(k).cloned(),
+        )
     }
 
     /// Returns a bundle-backed [`DynArtifactRegistry`] scoped to `context`, preferring one whose
@@ -247,16 +291,11 @@ impl Roles {
         &self,
         context: &ContextId,
     ) -> Option<Arc<dyn DynArtifactRegistry>> {
-        let mut guard = self.state.write().unwrap_or_else(PoisonError::into_inner);
-        let candidates: Vec<String> = guard
-            .templates
-            .iter()
-            .filter(|(_, t)| t.registry.is_some())
-            .map(|(id, _)| id.clone())
-            .collect();
-        pick_in_context(&mut guard, &candidates, context, |s, k| {
-            s.registries.get(k).cloned()
-        })
+        self.lookup_any(
+            context,
+            |t| t.registry.is_some(),
+            |s, k| s.registries.get(k).cloned(),
+        )
     }
 
     /// Looks up a bundle-backed [`DynIngressProvider`] in the default Context by bundle ID or kind.
@@ -270,13 +309,82 @@ impl Roles {
         name: &str,
         context: &ContextId,
     ) -> Option<Arc<dyn DynIngressProvider>> {
+        self.lookup_named(
+            name,
+            context,
+            |t| t.ingress.as_ref().map(|r| r.describe.kind.as_str()),
+            |s, k| s.ingress.get(k).cloned(),
+        )
+    }
+
+    fn lookup_named<T>(
+        &self,
+        name: &str,
+        context: &ContextId,
+        kind_of: impl Fn(&BundleRoleTemplate) -> Option<&str>,
+        get: impl Fn(&RoleState, &(String, ContextId)) -> Option<T>,
+    ) -> Option<T> {
+        // Read-lock fast path (Performance Gate P1): zero write lock and zero adapter
+        // allocations on warm lookups.
+        {
+            let guard = self.state.read().unwrap_or_else(PoisonError::into_inner);
+            let bundle_id = find_bundle_for(&guard, name, &kind_of)?;
+            let key = effective_key(&guard, &bundle_id, context)?;
+            if let Some(found) = get(&guard, &key) {
+                return Some(found);
+            }
+        }
         let mut guard = self.state.write().unwrap_or_else(PoisonError::into_inner);
-        let bundle_id = find_bundle_for(&guard, name, |t| {
-            t.ingress.as_ref().map(|r| r.describe.kind.as_str())
-        })?;
+        let bundle_id = find_bundle_for(&guard, name, &kind_of)?;
         let key = effective_key(&guard, &bundle_id, context)?;
         ensure_context_entry(&mut guard, &bundle_id, &key.1)?;
-        guard.ingress.get(&key).cloned()
+        get(&guard, &key)
+    }
+
+    fn lookup_any<T>(
+        &self,
+        context: &ContextId,
+        has_role: impl Fn(&BundleRoleTemplate) -> bool,
+        get: impl Fn(&RoleState, &(String, ContextId)) -> Option<T>,
+    ) -> Option<T> {
+        // Read-lock fast path: check for an already-serving or warm entry without taking a
+        // write lock or allocating adapters.
+        let missing_first: Option<(String, ContextId)> = {
+            let guard = self.state.read().unwrap_or_else(PoisonError::into_inner);
+            let mut first_warm = None;
+            let mut first_missing = None;
+            for (id, tpl) in &guard.templates {
+                if !has_role(tpl) {
+                    continue;
+                }
+                let ctx = if tpl.context_isolated {
+                    context.clone()
+                } else {
+                    ContextId::default()
+                };
+                let key = (id.clone(), ctx);
+                if guard.sessions.get(&key).is_some_and(RoleSession::serving)
+                    && let Some(found) = get(&guard, &key)
+                {
+                    return Some(found);
+                }
+                if first_warm.is_none()
+                    && let Some(found) = get(&guard, &key)
+                {
+                    first_warm = Some(found);
+                } else if first_missing.is_none() && !guard.sessions.contains_key(&key) {
+                    first_missing = Some(key);
+                }
+            }
+            if let Some(found) = first_warm {
+                return Some(found);
+            }
+            first_missing
+        };
+        let (bundle_id, eff_ctx) = missing_first?;
+        let mut guard = self.state.write().unwrap_or_else(PoisonError::into_inner);
+        ensure_context_entry(&mut guard, &bundle_id, &eff_ctx)?;
+        get(&guard, &(bundle_id, eff_ctx))
     }
 }
 
@@ -311,28 +419,6 @@ fn effective_key(
     Some((bundle.to_owned(), ctx))
 }
 
-fn pick_in_context<T>(
-    state: &mut RoleState,
-    candidates: &[String],
-    context: &ContextId,
-    get: impl Fn(&RoleState, &(String, ContextId)) -> Option<T>,
-) -> Option<T> {
-    let mut keys = Vec::with_capacity(candidates.len());
-    for id in candidates {
-        if let Some(key) = effective_key(state, id, context) {
-            let _ = ensure_context_entry(state, id, &key.1);
-            keys.push(key);
-        }
-    }
-    if let Some(key) = keys
-        .iter()
-        .find(|k| state.sessions.get(*k).is_some_and(RoleSession::serving))
-    {
-        return get(state, key);
-    }
-    keys.first().and_then(|k| get(state, k))
-}
-
 fn ensure_context_entry(
     state: &mut RoleState,
     bundle: &str,
@@ -344,12 +430,14 @@ fn ensure_context_entry(
     } else {
         ContextId::default()
     };
-    let key = (bundle.to_owned(), effective_ctx);
+    let key = (bundle.to_owned(), effective_ctx.clone());
+    let mut created = false;
     let http = state.http.clone();
     let session = state
         .sessions
         .entry(key.clone())
         .or_insert_with(|| {
+            created = true;
             RoleSession::with_options(
                 bundle,
                 RoleSessionOptions {
@@ -361,7 +449,12 @@ fn ensure_context_entry(
             )
         })
         .clone();
-    install_adapters(state, &key, &tpl, &session);
+    if created {
+        if let Some(binder) = &state.wake_binder {
+            binder(bundle, &effective_ctx, &session);
+        }
+        install_adapters(state, &key, &tpl, &session);
+    }
     Some(session)
 }
 
@@ -469,7 +562,14 @@ fn register_entry(state: &mut RoleState, installed: &Installed, forbidden: &Forb
         contexts.push(ContextId::default());
     }
     for ctx in contexts {
-        let _ = ensure_context_entry(state, &id, &ctx);
+        if let Some(session) = ensure_context_entry(state, &id, &ctx) {
+            let effective_ctx = if tpl.context_isolated {
+                ctx.clone()
+            } else {
+                ContextId::default()
+            };
+            install_adapters(state, &(id.clone(), effective_ctx), &tpl, &session);
+        }
     }
 }
 
@@ -546,6 +646,24 @@ mod tests {
         assert!(
             !third_party(&roles),
             "the untrusted session outlived the upgrade"
+        );
+    }
+
+    /// Performance Gate P1: warm lookups take the read lock and reuse the exact same adapter
+    /// `Arc` without reallocating via `install_adapters`.
+    #[test]
+    fn warm_role_lookup_reuses_adapter_arc_without_reallocation() {
+        let forbidden = Forbidden::default();
+        let roles =
+            Roles::from_installed(&[installed(Trust::Trusted)], &BTreeMap::new(), forbidden);
+        let ctx = ContextId::default();
+        let first = roles.any_code_host_in(&ctx).expect("first lookup");
+        let second = roles.any_code_host_in(&ctx).expect("second lookup");
+        let named = roles.code_host_in("tier-git", &ctx).expect("named lookup");
+        assert!(Arc::ptr_eq(&first, &second), "warm any_* must reuse Arc");
+        assert!(
+            Arc::ptr_eq(&first, &named),
+            "warm named lookup must reuse Arc"
         );
     }
 }

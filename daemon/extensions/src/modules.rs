@@ -191,6 +191,8 @@ pub struct Modules {
     /// Active Protocol 2 pack role sessions (`ticket_role`, `code_role`, `registry_role`).
     pub(crate) roles: crate::roles::Roles,
     pub(crate) running: Mutex<BTreeMap<ProcessKey, Running>>,
+    pub(crate) last_failures:
+        Mutex<BTreeMap<(String, ContextId), crate::availability::StartFailure>>,
     restarts: Mutex<BTreeMap<ProcessKey, u32>>,
     /// Whether the working directories an earlier daemon process left were removed, which
     /// this process does before it spawns its first.
@@ -260,7 +262,7 @@ impl Modules {
             }
         }
         let context_generations = crate::lifecycle_ext::load_context_generations(&settings.work);
-        Ok(Arc::new_cyclic(|me| Modules {
+        let modules = Arc::new_cyclic(|me| Modules {
             me: me.clone(),
             settings,
             offered: RwLock::new(offered),
@@ -271,6 +273,7 @@ impl Modules {
             context_bundle_settings,
             roles,
             running: Mutex::default(),
+            last_failures: Mutex::default(),
             restarts: Mutex::default(),
             cleared: std::sync::Once::new(),
             slot,
@@ -281,7 +284,9 @@ impl Modules {
             grant_limit: Arc::new(tokio::sync::Semaphore::new(
                 crate::startup::STARTUP_CONCURRENCY,
             )),
-        }))
+        });
+        modules.bind_role_wakes();
+        Ok(modules)
     }
 
     pub(crate) fn spawn_task(&self, task: impl Future<Output = ()> + Send + 'static) {
@@ -423,7 +428,10 @@ impl Modules {
 
     /// The Generation a lifecycle Intent names: its explicit digest, its active (`.current`)
     /// Generation, or the only one offered.
-    fn offer_of(&self, arguments: &Arguments) -> Result<(Digest<BundleKind>, Offer), EffectError> {
+    pub(crate) fn offer_of(
+        &self,
+        arguments: &Arguments,
+    ) -> Result<(Digest<BundleKind>, Offer), EffectError> {
         let offered = self.offered_read();
         if let Some(text) = &arguments.digest {
             let digest: Digest<BundleKind> = text
@@ -815,18 +823,9 @@ impl Execute for Lifecycle {
             row.insert("bundle".into(), json!(arguments.bundle));
             let state = match self.change {
                 Change::Start => {
-                    let unpinned = arguments.digest.is_none();
-                    let (digest, offer) = modules.offer_of(&arguments)?;
-                    let (digest, offer, isolation) = modules
-                        .start_with_reload(digest, offer, start, &context, authority, unpinned)
-                        .await?;
-                    row.insert("version".into(), json!(offer.manifest.manifest.version));
-                    row.insert("digest".into(), json!(digest.to_string()));
-                    row.insert("host".into(), json!(offer.manifest.host().as_str()));
-                    if let Some(isolation) = isolation {
-                        row.insert("isolation".into(), isolation);
-                    }
-                    "ready"
+                    modules
+                        .run_start_lifecycle(&arguments, start, &context, authority, &mut row)
+                        .await?
                 }
                 Change::Drain => "draining",
                 Change::Stop => {
@@ -843,7 +842,9 @@ impl Execute for Lifecycle {
                             "failed"
                         }
                     } else {
-                        modules.stop_in_context(&arguments.bundle, &context).await
+                        let next = modules.stop_in_context(&arguments.bundle, &context).await;
+                        modules.mark_stopped_in_context(&arguments.bundle, &context);
+                        next
                     }
                 }
                 Change::Uninstall => {
@@ -965,6 +966,16 @@ pub(crate) async fn supervise(
             tracing::warn!(bundle = %bundle, %error, "the stop for an exit was refused");
             return;
         }
+    }
+    if matches!(supervision, Supervision::GivenUp) {
+        modules.record_start_failure(
+            &bundle,
+            &ctx,
+            Some(key.digest.to_string()),
+            reason.clone(),
+            detail.clone(),
+            None,
+        );
     }
     if let Supervision::Restarted(_) = supervision {
         // Never auto-respawn a delegated / caller-authority process as `Principal::Daemon`

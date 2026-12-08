@@ -262,89 +262,103 @@ impl Execute for TicketResolve {
                 })?;
 
             // Prefer a live bundle-backed `DynTicketSource` scoped to `call.context`.
+            let mut resolve_warning: Option<String> = None;
             if let Some(source) = self
                 .roles
                 .as_ref()
                 .and_then(|r| r.any_ticket_source_in(call.context))
-                && let Ok(ticket_ref) = source.resolve(&args.input).await
             {
-                let reference = Reference::new(ticket_ref.source.clone(), ticket_ref.id.clone())
-                    .map_err(|e| err_failed(sw_kernel::reason::SW_EFFECT_FAILED, e.to_string()))?;
-                let canonical = reference.canonical();
-                let mut cached = false;
-                let mut warning: Option<String> = None;
-                let snapshot = if let Some(hit) = self.snapshots.get_in(call.context, &canonical) {
-                    cached = true;
-                    Some(hit)
-                } else if args.fetch {
-                    match source.read(&ticket_ref.id).await {
-                        Ok(rec) => {
-                            let snap = ReferenceSnapshot {
-                                title: Some(rec.title),
-                                state: Some(rec.state),
-                                summary: None,
-                                url: rec.web_url.or_else(|| ticket_ref.web_url.clone()),
+                match source.resolve(&args.input).await {
+                    Ok(ticket_ref) => {
+                        let reference =
+                            Reference::new(ticket_ref.source.clone(), ticket_ref.id.clone())
+                                .map_err(|e| {
+                                    err_failed(sw_kernel::reason::SW_EFFECT_FAILED, e.to_string())
+                                })?;
+                        let canonical = reference.canonical();
+                        let mut cached = false;
+                        let mut warning: Option<String> = None;
+                        let snapshot =
+                            if let Some(hit) = self.snapshots.get_in(call.context, &canonical) {
+                                cached = true;
+                                Some(hit)
+                            } else if args.fetch {
+                                match source.read(&ticket_ref.id).await {
+                                    Ok(rec) => {
+                                        let snap = ReferenceSnapshot {
+                                            title: Some(rec.title),
+                                            state: Some(rec.state),
+                                            summary: None,
+                                            url: rec.web_url.or_else(|| ticket_ref.web_url.clone()),
+                                        };
+                                        self.snapshots.insert_in(
+                                            call.context,
+                                            canonical.clone(),
+                                            snap.clone(),
+                                        );
+                                        Some(snap)
+                                    }
+                                    Err(err) => {
+                                        warning = Some(err.to_string());
+                                        None
+                                    }
+                                }
+                            } else {
+                                None
                             };
-                            self.snapshots
-                                .insert_in(call.context, canonical.clone(), snap.clone());
-                            Some(snap)
+                        let mut output = Map::new();
+                        output.insert(
+                            "reference".into(),
+                            json!({
+                                "source": reference.source,
+                                "id": reference.id,
+                                "canonical": canonical,
+                                "aliases": Vec::<String>::new(),
+                            }),
+                        );
+                        let url = snapshot
+                            .as_ref()
+                            .and_then(|s| s.url.as_deref())
+                            .or(ticket_ref.web_url.as_deref())
+                            .filter(|u| !u.is_empty());
+                        if let Some(url) = url {
+                            output.insert("url".into(), json!(url));
                         }
-                        Err(err) => {
-                            warning = Some(err.to_string());
-                            None
+                        if let Some(snap) = &snapshot {
+                            if let Some(title) = &snap.title {
+                                output.insert("title".into(), json!(title));
+                            }
+                            if let Some(state) = &snap.state {
+                                output.insert("state".into(), json!(state));
+                            }
+                            if let Some(summary) = &snap.summary {
+                                output.insert("summary".into(), json!(summary));
+                            }
                         }
+                        output.insert("content".into(), json!("external"));
+                        output.insert("cached".into(), json!(cached));
+                        if let Some(warn) = warning {
+                            output.insert("lookup_warning".into(), json!(warn));
+                        }
+                        let summary = snapshot
+                            .as_ref()
+                            .and_then(|s| s.title.as_deref())
+                            .map_or_else(
+                                || format!("Resolved {canonical}."),
+                                |title| format!("Resolved {canonical}: {title}."),
+                            );
+                        return Ok(Receipt {
+                            provider: source.kind().to_owned(),
+                            native: json!({"canonical": canonical, "cached": cached, "role": source.kind()}),
+                            output,
+                            summary,
+                            resource_generation: None,
+                        });
                     }
-                } else {
-                    None
-                };
-                let mut output = Map::new();
-                output.insert(
-                    "reference".into(),
-                    json!({
-                        "source": reference.source,
-                        "id": reference.id,
-                        "canonical": canonical,
-                        "aliases": Vec::<String>::new(),
-                    }),
-                );
-                let url = snapshot
-                    .as_ref()
-                    .and_then(|s| s.url.as_deref())
-                    .or(ticket_ref.web_url.as_deref())
-                    .filter(|u| !u.is_empty());
-                if let Some(url) = url {
-                    output.insert("url".into(), json!(url));
-                }
-                if let Some(snap) = &snapshot {
-                    if let Some(title) = &snap.title {
-                        output.insert("title".into(), json!(title));
-                    }
-                    if let Some(state) = &snap.state {
-                        output.insert("state".into(), json!(state));
-                    }
-                    if let Some(summary) = &snap.summary {
-                        output.insert("summary".into(), json!(summary));
+                    Err(err) => {
+                        resolve_warning = Some(err.to_string());
                     }
                 }
-                output.insert("content".into(), json!("external"));
-                output.insert("cached".into(), json!(cached));
-                if let Some(warn) = warning {
-                    output.insert("lookup_warning".into(), json!(warn));
-                }
-                let summary = snapshot
-                    .as_ref()
-                    .and_then(|s| s.title.as_deref())
-                    .map_or_else(
-                        || format!("Resolved {canonical}."),
-                        |title| format!("Resolved {canonical}: {title}."),
-                    );
-                return Ok(Receipt {
-                    provider: source.kind().to_owned(),
-                    native: json!({"canonical": canonical, "cached": cached, "role": source.kind()}),
-                    output,
-                    summary,
-                    resource_generation: None,
-                });
             }
 
             let (reference, url) = normalize_ticket_input_with(&args.input, &self.settings)
@@ -385,6 +399,9 @@ impl Execute for TicketResolve {
             }
             output.insert("content".into(), json!("external"));
             output.insert("cached".into(), json!(cached));
+            if let Some(warn) = resolve_warning {
+                output.insert("lookup_warning".into(), json!(warn));
+            }
 
             let summary = snapshot
                 .as_ref()

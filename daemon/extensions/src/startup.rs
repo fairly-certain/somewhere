@@ -542,63 +542,16 @@ impl Modules {
         ));
     }
 
-    /// Registers `session`'s idle wake callback with a fresh Intent key sequence per wake.
+    /// Registers `session`'s single-owner idle wake callback.
     pub(crate) fn register_idle_wake(
         &self,
         session: &sw_bundle::Session,
         daemon: &Daemon,
         id: &str,
-        epoch: u64,
+        _epoch: u64,
         context: &ContextId,
     ) {
-        let (again, runtime, me) = (
-            daemon.clone(),
-            tokio::runtime::Handle::current(),
-            self.me.clone(),
-        );
-        let (bundle_id, ctx) = (id.to_owned(), context.clone());
-        let wake_seq = Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let refuser = session.refuser();
-        session.on_idle(Arc::new(move || {
-            let Some(modules) = me.upgrade() else {
-                return;
-            };
-            let seq = wake_seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-            let key = scoped_start_key(&format!("wake-{seq}"), &bundle_id, &ctx, epoch);
-            let digest = modules
-                .context_generation(&bundle_id, &ctx)
-                .filter(|d| modules.offered_read().contains_key(d))
-                .or_else(|| modules.active_digest(&bundle_id))
-                .map(|d| d.to_string());
-            let arguments = match digest {
-                Some(digest) => json!({"bundle": bundle_id, "digest": digest}),
-                None => json!({"bundle": bundle_id}),
-            };
-            let (daemon, bundle_id, ctx) = (again.clone(), bundle_id.clone(), ctx.clone());
-            let refuser = refuser.clone();
-            modules.spawn_task_on(&runtime, async move {
-                match crate::modules_submit::submit_unless_giving_way_in_context(
-                    &daemon,
-                    &key,
-                    bundle::START,
-                    arguments,
-                    ctx,
-                )
-                .await
-                {
-                    Ok(()) => {}
-                    // No process starts again before the daemon exits: the calls waiting
-                    // for one answer now, so give-way does not wait out each call's deadline.
-                    Err(crate::modules_submit::Refused::GivingWay) => {
-                        tracing::info!(bundle = %bundle_id, "the daemon gives way: the calls waiting for the provider bundle answer that it is not running");
-                        refuser.refuse_waiting();
-                    }
-                    Err(error) => {
-                        tracing::warn!(bundle = %bundle_id, %error, "the provider bundle's start for a waiting call was refused");
-                    }
-                }
-            });
-        }));
+        self.register_single_owner_provider_wake(session, daemon, id, context);
     }
 
     /// Spawns a background task that submits and settles each module start in `items` with

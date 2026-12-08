@@ -167,6 +167,17 @@ impl Execute for Invoke {
                             started_proc
                         }
                         None => {
+                            if let Some(failure) = modules.last_failure(&self.bundle, &context) {
+                                return Err(failed(
+                                    host::NOT_RUNNING,
+                                    format!(
+                                        "{} did not start ({}): {}",
+                                        installed.manifest.reference(),
+                                        failure.reason,
+                                        failure.detail
+                                    ),
+                                ));
+                            }
                             return Err(failed(
                                 host::NOT_RUNNING,
                                 format!(
