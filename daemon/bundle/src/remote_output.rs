@@ -30,6 +30,7 @@ pub(crate) struct RunOutput {
     class: Class,
     bundle: String,
     clock: Arc<dyn Clock>,
+    attempt: Option<Arc<sw_kernel_types::AttemptBudget>>,
     buffered: VecDeque<ExecChunk>,
     seq: u64,
     truncated: bool,
@@ -46,6 +47,7 @@ impl RunOutput {
         class: Class,
         bundle: String,
         clock: Arc<dyn Clock>,
+        attempt: Option<Arc<sw_kernel_types::AttemptBudget>>,
     ) -> Self {
         Self {
             output: Some(output),
@@ -54,6 +56,7 @@ impl RunOutput {
             class,
             bundle,
             clock,
+            attempt,
             buffered: VecDeque::new(),
             seq: 0,
             truncated: false,
@@ -63,9 +66,22 @@ impl RunOutput {
     }
 
     fn remaining_budget(&self) -> Option<SignedDuration> {
-        self.class
-            .deadline()
-            .map(|deadline| deadline.duration_since(self.clock.now()))
+        let explicit = match self.class.deadline() {
+            Some(deadline) if !self.clock.manual() => {
+                Some(deadline.duration_since(self.clock.now()))
+            }
+            _ => None,
+        };
+        let attempt = self.attempt.as_ref().map(|budget| {
+            let now = budget.now().unwrap_or_else(|| self.clock.now());
+            budget.remaining(now)
+        });
+        match (explicit, attempt) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
     }
 
     fn timeout_error(&mut self) -> ProviderError {
@@ -73,12 +89,22 @@ impl RunOutput {
         self.output = None;
         // Dropping `written` unanswered notifies the bundle subprocess to cancel the call.
         self.written = None;
-        ProviderError::Failed {
-            reason: reason::SW_PROVIDER_TIMEOUT,
-            message: format!(
-                "the {} command exceeded its execution deadline",
-                self.bundle
-            ),
+        match self.class.operation() {
+            Some(operation) => ProviderError::OutcomeUnknown {
+                action: self.class.action(),
+                operation,
+                cause: format!(
+                    "the {} command exceeded its execution deadline after dispatch",
+                    self.bundle
+                ),
+            },
+            None => ProviderError::Failed {
+                reason: reason::SW_PROVIDER_TIMEOUT,
+                message: format!(
+                    "the {} command exceeded its execution deadline",
+                    self.bundle
+                ),
+            },
         }
     }
 

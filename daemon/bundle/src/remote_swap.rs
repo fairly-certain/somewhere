@@ -120,11 +120,10 @@ impl Session {
         }
     }
 
-    /// Atomically flips the active link to the prepared candidate, returning the replaced
-    /// link's epoch (if one was active).
+    /// Atomically flips the active link and availability state to the prepared candidate,
+    /// returning the replaced link's epoch (if one was active).
     pub fn commit_swap(&self, prepared: PreparedSwap) -> Option<u64> {
-        let previous = self.shared.link.send_replace(Some(prepared.link));
-        *lock(&self.shared.woken) = None;
+        let previous = self.shared.publish_link(prepared.link).ok().flatten();
         previous.map(|l| l.epoch)
     }
 

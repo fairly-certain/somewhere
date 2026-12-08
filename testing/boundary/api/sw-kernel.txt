@@ -888,7 +888,6 @@ sw_kernel::bundle::Arguments.failure: Option<Failure>
 sw_kernel::bundle::Arguments: struct Arguments {}  #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq)]
 sw_kernel::bundle::Builtin: pub use sw_kernel::Builtin
 sw_kernel::bundle::Bundle: pub use sw_kernel::Bundle
-sw_kernel::bundle::BundleKind: pub use sw_digest::Bundle
 sw_kernel::bundle::BundleSource: pub use sw_kernel::BundleSource
 sw_kernel::bundle::Change: enum Change  #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 sw_kernel::bundle::Change: impl Change :: fn of(capability: &str) -> Option<Change>
@@ -897,7 +896,6 @@ sw_kernel::bundle::Change::Start: Start
 sw_kernel::bundle::Change::Stop: Stop
 sw_kernel::bundle::Change::Uninstall: Uninstall
 sw_kernel::bundle::DRAIN: const DRAIN: &str = "kernel.module.drain.v1"
-sw_kernel::bundle::Digest: pub use sw_digest::Digest
 sw_kernel::bundle::Failure.detail: String
 sw_kernel::bundle::Failure.reason: String
 sw_kernel::bundle::Failure.start: String

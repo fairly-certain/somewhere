@@ -193,6 +193,10 @@ pub struct Modules {
     pub(crate) running: Mutex<BTreeMap<ProcessKey, Running>>,
     pub(crate) last_failures:
         Mutex<BTreeMap<(String, ContextId), crate::availability::StartFailure>>,
+    pub(crate) stopped_contexts: Mutex<BTreeSet<(String, ContextId)>>,
+    pub(crate) wake_seq: std::sync::atomic::AtomicU64,
+    pub(crate) in_flight_wakes: Mutex<BTreeMap<(String, ContextId), String>>,
+    pub(crate) lazy_starts: Mutex<BTreeMap<ProcessKey, Arc<tokio::sync::Mutex<()>>>>,
     restarts: Mutex<BTreeMap<ProcessKey, u32>>,
     /// Whether the working directories an earlier daemon process left were removed, which
     /// this process does before it spawns its first.
@@ -274,6 +278,10 @@ impl Modules {
             roles,
             running: Mutex::default(),
             last_failures: Mutex::default(),
+            stopped_contexts: Mutex::default(),
+            wake_seq: std::sync::atomic::AtomicU64::new(0),
+            in_flight_wakes: Mutex::default(),
+            lazy_starts: Mutex::default(),
             restarts: Mutex::default(),
             cleared: std::sync::Once::new(),
             slot,
@@ -968,14 +976,8 @@ pub(crate) async fn supervise(
         }
     }
     if matches!(supervision, Supervision::GivenUp) {
-        modules.record_start_failure(
-            &bundle,
-            &ctx,
-            Some(key.digest.to_string()),
-            reason.clone(),
-            detail.clone(),
-            None,
-        );
+        let digest = Some(key.digest.to_string());
+        modules.record_start_failure(&bundle, &ctx, digest, reason.clone(), detail.clone(), None);
     }
     if let Supervision::Restarted(_) = supervision {
         // Never auto-respawn a delegated / caller-authority process as `Principal::Daemon`

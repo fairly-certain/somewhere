@@ -41,7 +41,7 @@ use std::sync::Arc;
 use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-pub use sw_digest::{Bundle as BundleKind, Digest};
+use sw_digest::{Bundle as BundleKind, Digest};
 
 use crate::effect::{Effect, Execute};
 use crate::entry::{Admitted, Body, NewEntry, ResultRecorded};
@@ -363,27 +363,21 @@ pub(crate) struct Modules {
 }
 
 /// Why a module refuses a new Intent for one of its capabilities.
-fn withheld(at: &ModuleAt, restarting: bool, capability: &str) -> Option<Refusal> {
+fn withheld(at: &ModuleAt, restarting: bool, cap: &str, suffix: &str) -> Option<Refusal> {
     let (reason, what) = match at {
         ModuleAt::Ready(_) if restarting => (
             reason::SW_MODULE_STARTING,
             "is starting again after the daemon restarted",
         ),
-        ModuleAt::Ready(_) => return None,
+        ModuleAt::Ready(_) | ModuleAt::Declared => return None,
         ModuleAt::Draining(_) => (reason::SW_MODULE_DRAINING, "is draining"),
         ModuleAt::Stopped(_) => (reason::SW_MODULE_STOPPED, "is stopped"),
         ModuleAt::Failed(_) => (reason::SW_MODULE_FAILED, "failed"),
-        ModuleAt::Declared => return None,
     };
     let bundle = at.loaded().map(Loaded::reference).unwrap_or_default();
-    Some(
-        Refusal::new(
-            Code::Failed,
-            reason,
-            format!("{capability} is not admitted: its module {bundle} {what}"),
-        )
-        .with_hint("Nothing ran. Start the module again with kernel.module.start.v1, or wait until the modules View shows it ready."),
-    )
+    let msg = format!("{cap} is not admitted: its module {bundle} {what}{suffix}");
+    let hint = "Nothing ran. Start the module again with kernel.module.start.v1, or wait until the modules View shows it ready.";
+    Some(Refusal::new(Code::Failed, reason, msg).with_hint(hint))
 }
 
 impl Modules {
@@ -447,11 +441,17 @@ impl Modules {
 
     /// The refusal a new Intent for `capability` meets while its module is withheld.
     pub(crate) fn withholding(&self, capability: &CapabilityName) -> Option<Refusal> {
-        let (module, loaded) = self.provider(capability)?;
+        let (m, l) = self.provider(capability)?;
+        let sfx = match (&m.at, m.reason.as_deref(), m.detail.as_deref()) {
+            (ModuleAt::Failed(_), Some(r), Some(d)) => format!(" ({r}): {d}"),
+            (ModuleAt::Failed(_), Some(r), None) => format!(" ({r})"),
+            _ => String::new(),
+        };
         withheld(
-            &module.at,
-            self.restarting.contains(&loaded.id),
+            &m.at,
+            self.restarting.contains(&l.id),
             capability.as_str(),
+            &sfx,
         )
     }
 
@@ -1166,13 +1166,16 @@ mod tests {
     #[test]
     fn a_withheld_module_refuses_with_its_reason() {
         let ready = ModuleAt::Ready(loaded("0.1.0"));
-        assert!(withheld(&ready, false, "ext.http.probe.v1").is_none());
-        let starting = withheld(&ready, true, "ext.http.probe.v1").unwrap();
+        assert!(withheld(&ready, false, "ext.http.probe.v1", "").is_none());
+        let starting = withheld(&ready, true, "ext.http.probe.v1", "").unwrap();
         assert_eq!(starting.reason, reason::SW_MODULE_STARTING);
-        let draining = withheld(&ready.clone().drained(), true, "ext.http.probe.v1").unwrap();
+        let draining = withheld(&ready.clone().drained(), true, "ext.http.probe.v1", "").unwrap();
         assert_eq!(draining.reason, reason::SW_MODULE_DRAINING);
         assert!(draining.message.contains("ext-connector@0.1.0"));
-        let stopped = withheld(&ready.drained().stopped(), false, "x.y.v1").unwrap();
+        let stopped = withheld(&ready.clone().drained().stopped(), false, "x.y.v1", "").unwrap();
         assert_eq!(stopped.reason, reason::SW_MODULE_STOPPED);
+        let failed = withheld(&ready.failed(), false, "x.y.v1", " (SW_EXTENSION_DIGEST)").unwrap();
+        assert_eq!(failed.reason, reason::SW_MODULE_FAILED);
+        assert!(failed.message.contains("SW_EXTENSION_DIGEST"));
     }
 }

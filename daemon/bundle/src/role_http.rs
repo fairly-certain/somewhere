@@ -379,6 +379,7 @@ pub(crate) async fn send_stream_parts(
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect();
+    let mut sent_any = false;
     for (seq, chunk) in stream.bytes.chunks(PART).enumerate() {
         let part = crate::wire::Part {
             call: None,
@@ -389,6 +390,11 @@ pub(crate) async fn send_stream_parts(
         };
         let remaining = budget.remaining_reply(clock, reply_started);
         if remaining.is_zero() {
+            if sent_any {
+                let _ = link
+                    .conn
+                    .notify(crate::wire::method::CANCEL, json!({"stream": token}));
+            }
             return Err(crate::role_session::not_running(
                 action,
                 format!(
@@ -403,14 +409,26 @@ pub(crate) async fn send_stream_parts(
         )
         .await
         {
-            Ok(Ok(())) => {}
+            Ok(Ok(())) => {
+                sent_any = true;
+            }
             Ok(Err(error)) => {
+                if sent_any {
+                    let _ = link
+                        .conn
+                        .notify(crate::wire::method::CANCEL, json!({"stream": token}));
+                }
                 return Err(crate::role_session::not_running(
                     action,
                     format!("its payload was not sent: {error}"),
                 ));
             }
             Err(_) => {
+                if sent_any {
+                    let _ = link
+                        .conn
+                        .notify(crate::wire::method::CANCEL, json!({"stream": token}));
+                }
                 return Err(crate::role_session::not_running(
                     action,
                     format!(

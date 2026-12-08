@@ -311,12 +311,19 @@ impl RoleServeState {
                 {
                     task.abort();
                 }
+                if let Some(stream) = notice.params["stream"].as_str() {
+                    lock(&self.streams).remove(stream);
+                }
             }
             method::REGISTRY_PUBLISH_PART => {
                 if let Ok(part) = serde_json::from_value::<Part>(notice.params)
                     && let Some(stream) = part.stream.clone()
                 {
-                    lock(&self.streams).entry(stream).or_default().push(part);
+                    crate::remote_exchange::stage_stream_part(
+                        &mut lock(&self.streams),
+                        stream,
+                        part,
+                    );
                 }
             }
             _ => {}

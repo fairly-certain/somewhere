@@ -362,7 +362,13 @@ impl Execute for TicketResolve {
             }
 
             let (reference, url) = normalize_ticket_input_with(&args.input, &self.settings)
-                .map_err(|msg| err_failed(sw_kernel::reason::SW_INTENT_ARGUMENTS, msg))?;
+                .map_err(|msg| {
+                    let detail = match &resolve_warning {
+                        Some(warn) => format!("{msg} (ticket role failed earlier: {warn})"),
+                        None => msg,
+                    };
+                    err_failed(sw_kernel::reason::SW_INTENT_ARGUMENTS, detail)
+                })?;
             let canonical = reference.canonical();
 
             let mut cached = false;

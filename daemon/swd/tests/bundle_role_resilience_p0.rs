@@ -370,23 +370,41 @@ async fn p1_idle_ticket_role_wakes_once_under_concurrent_callers_and_answers() {
     stage_bundle(&bundles_dir, "p1-wake", &manifest_text, &schemas_text, &exe);
 
     let (started, _ext, _sock) = open_p0_daemon(dir.path(), &bundles_dir, false);
-    // Bundle is installed and idle (never started yet). Fire 8 concurrent resolves.
-    let mut set = tokio::task::JoinSet::new();
-    for i in 0..8 {
+    // Bundle is installed and idle (never started yet). Fire 64 concurrent resolves,
+    // cancelling half while in flight to verify waiter cleanup and single-owner wake (P1/P2).
+    let mut active = tokio::task::JoinSet::new();
+    let mut cancelled = Vec::new();
+    for i in 0..64 {
         let daemon = started.daemon.clone();
-        set.spawn(async move {
-            run_intent(
-                &daemon,
-                &format!("wake-burst-{i}"),
-                "tickets.resolve.v1",
-                json!({"input": format!("youtrack:INT-{}", 9800 + i)}),
-                ContextId::default(),
-            )
-            .await
-        });
+        if i % 2 == 0 {
+            active.spawn(async move {
+                run_intent(
+                    &daemon,
+                    &format!("wake-burst-{i}"),
+                    "tickets.resolve.v1",
+                    json!({"input": format!("youtrack:INT-{}", 9800 + i)}),
+                    ContextId::default(),
+                )
+                .await
+            });
+        } else {
+            cancelled.push(tokio::spawn(async move {
+                run_intent(
+                    &daemon,
+                    &format!("wake-cancel-{i}"),
+                    "tickets.resolve.v1",
+                    json!({"input": format!("youtrack:INT-{}", 9800 + i)}),
+                    ContextId::default(),
+                )
+                .await
+            }));
+        }
+    }
+    for handle in cancelled {
+        handle.abort();
     }
     let mut resolved = 0usize;
-    while let Some(res) = set.join_next().await {
+    while let Some(res) = active.join_next().await {
         let op = res.expect("task");
         assert!(
             matches!(op.state, OperationState::Settled(Terminal::Succeeded)),
@@ -402,7 +420,7 @@ async fn p1_idle_ticket_role_wakes_once_under_concurrent_callers_and_answers() {
         );
         resolved += 1;
     }
-    assert_eq!(resolved, 8);
+    assert_eq!(resolved, 32);
 
     // Single-owner wake (P1): `modules` View records generation == 1 (exactly one start).
     let page = started
@@ -725,15 +743,16 @@ async fn p0_i7_ticket_snapshots_refresh_covers_non_default_contexts() {
         claim_op.result
     );
 
-    // Submit a recurring snapshot observation in default Context (matching `StartRead` today)
-    // and wait for its first sample (`result.is_some()`, since recurring reads stay live).
-    let observe_id = match started
+    // Submit recurring snapshot observations in default Context AND org-b Context:
+    // default Context's schedule MUST NOT touch org-b's claim (tenant isolation), while
+    // org-b's own schedule refreshes org-b's claim.
+    let default_obs_id = match started
         .daemon
         .submit(Intent {
             principal: "p0@host".parse::<Principal>().expect("principal"),
             delegation: None,
             parent: None,
-            key: IntentKey::new("observe-all").expect("key"),
+            key: IntentKey::new("observe-default").expect("key"),
             capability: CapabilityName::new("tickets.snapshots.observe.v1").expect("cap"),
             arguments: json!({}),
             expires: None,
@@ -741,33 +760,69 @@ async fn p0_i7_ticket_snapshots_refresh_covers_non_default_contexts() {
             context: ContextId::default(),
         })
         .await
-        .expect("submit observe")
+        .expect("submit default observe")
+    {
+        Submitted::Accepted { operation, .. } | Submitted::Existing { operation } => operation,
+        other => panic!("expected accepted, got {other:?}"),
+    };
+    let org_b_obs_id = match started
+        .daemon
+        .submit(Intent {
+            principal: "p0@host".parse::<Principal>().expect("principal"),
+            delegation: None,
+            parent: None,
+            key: IntentKey::new("observe-org-b").expect("key"),
+            capability: CapabilityName::new("tickets.snapshots.observe.v1").expect("cap"),
+            arguments: json!({}),
+            expires: None,
+            preconditions: Vec::new(),
+            context: ctx_b.clone(),
+        })
+        .await
+        .expect("submit org-b observe")
     {
         Submitted::Accepted { operation, .. } | Submitted::Existing { operation } => operation,
         other => panic!("expected accepted, got {other:?}"),
     };
     let mut changes = started.daemon.feed().changes();
-    let observe_op = loop {
+    let (default_op, org_b_op) = loop {
         changes.borrow_and_update();
-        if let Some(read) = started.daemon.operation(observe_id).await.expect("read op")
-            && read.record.result.is_some()
+        let d = started
+            .daemon
+            .operation(default_obs_id)
+            .await
+            .expect("read");
+        let b = started.daemon.operation(org_b_obs_id).await.expect("read");
+        if let (Some(d), Some(b)) = (d, b)
+            && d.record.result.is_some()
+            && b.record.result.is_some()
         {
-            break read.record;
+            break (d.record, b.record);
         }
         if changes.changed().await.is_err() {
-            panic!("feed closed before {observe_id} recorded a sample");
+            panic!("feed closed before schedules recorded samples");
         }
     };
-    let fetched = observe_op
+    let default_fetched = default_op
+        .result
+        .as_ref()
+        .and_then(|r| r.output.get("fetched"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    assert_eq!(
+        default_fetched, 0,
+        "I7: default Context schedule must leave org-b's claim alone"
+    );
+    let org_b_fetched = org_b_op
         .result
         .as_ref()
         .and_then(|r| r.output.get("fetched"))
         .and_then(Value::as_u64)
         .unwrap_or(0);
     assert!(
-        fetched >= 1,
-        "I7: expected non-default Context org-b claim to be refreshed, got output={:?}",
-        observe_op.result.as_ref().map(|r| &r.output)
+        org_b_fetched >= 1,
+        "I7: expected org-b's own schedule to refresh org-b's claim, got output={:?}",
+        org_b_op.result.as_ref().map(|r| &r.output)
     );
     started.daemon.stop();
     let _ = started.thread.join();

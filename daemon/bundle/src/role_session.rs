@@ -85,6 +85,7 @@ pub(crate) struct RoleShared {
     lookup_wait: Duration,
     call_timeout: Duration,
     link: watch::Sender<Option<RoleLink>>,
+    link_guard: Mutex<()>,
     availability: Arc<AvailabilityCell>,
     pub(crate) flights: Mutex<HashMap<(u64, i64), RoleFlight>>,
     pub(crate) http_tasks: Mutex<JoinSet<()>>,
@@ -182,6 +183,7 @@ impl RoleSession {
                 lookup_wait: options.lookup_wait,
                 call_timeout: options.call_timeout,
                 link,
+                link_guard: Mutex::new(()),
                 availability: Arc::new(AvailabilityCell::new()),
                 flights: Mutex::default(),
                 http_tasks: Mutex::new(JoinSet::new()),
@@ -254,8 +256,12 @@ impl RoleSession {
             end,
             broker_socket,
         };
-        self.shared.link.send_replace(Some(link));
-        self.shared.availability.mark_serving(epoch, gen_label);
+        {
+            let _guard = lock(&self.shared.link_guard);
+            self.shared.link.send_replace(Some(link));
+            *lock(&self.shared.woken) = None;
+            self.shared.availability.mark_serving(epoch, gen_label);
+        }
         epoch
     }
 
@@ -278,15 +284,18 @@ impl RoleSession {
 
     /// Stops serving through the link of `epoch` and closes all in-flight exchanges on it.
     pub fn detach(&self, epoch: u64) {
-        self.shared.link.send_if_modified(|link| {
-            if link.as_ref().is_some_and(|l| l.epoch == epoch) {
-                (*link, *lock(&self.shared.woken)) = (None, None);
-                true
-            } else {
-                false
-            }
-        });
-        self.shared.availability.mark_detached(epoch);
+        {
+            let _guard = lock(&self.shared.link_guard);
+            self.shared.link.send_if_modified(|link| {
+                if link.as_ref().is_some_and(|l| l.epoch == epoch) {
+                    (*link, *lock(&self.shared.woken)) = (None, None);
+                    true
+                } else {
+                    false
+                }
+            });
+            self.shared.availability.mark_detached(epoch);
+        }
         let ended: Vec<RoleFlight> = {
             let mut flights = lock(&self.shared.flights);
             let keys: Vec<(u64, i64)> = flights

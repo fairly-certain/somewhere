@@ -131,61 +131,19 @@ impl Execute for Invoke {
                     }
                 }
                 Behind::Installed(installed) => {
-                    let process = match modules.process(&proc_key) {
-                        Some(p) => p,
-                        None if offer.manifest.is_context_isolated()
-                            && modules.has_any_running(&self.digest) =>
-                        {
-                            let _ = {
-                                let _w =
-                                    self.wait_stage(&modules, self.capability.as_str(), "start");
-                                modules
-                                    .start(proc_key.clone(), &offer, operation, None)
-                                    .await
-                            }?;
-                            let started_proc = modules.process(&proc_key).ok_or_else(|| {
-                                failed(
-                                    host::NOT_RUNNING,
-                                    format!(
-                                        "{} has no process for context {}",
-                                        installed.manifest.reference(),
-                                        context.as_str()
-                                    ),
-                                )
-                            })?;
-                            if let Some(d) = delegation.clone()
-                                && let Some(daemon) = modules.slot.get()
-                                && let Ok(Some(read)) = daemon.operation(operation).await
-                            {
-                                *started_proc
-                                    .bound_authority
-                                    .lock()
-                                    .unwrap_or_else(PoisonError::into_inner) =
-                                    Some((read.record.principal, d));
-                            }
-                            started_proc
-                        }
-                        None => {
-                            if let Some(failure) = modules.last_failure(&self.bundle, &context) {
-                                return Err(failed(
-                                    host::NOT_RUNNING,
-                                    format!(
-                                        "{} did not start ({}): {}",
-                                        installed.manifest.reference(),
-                                        failure.reason,
-                                        failure.detail
-                                    ),
-                                ));
-                            }
-                            return Err(failed(
-                                host::NOT_RUNNING,
-                                format!(
-                                    "{} has no process: start its module",
-                                    installed.manifest.reference()
-                                ),
-                            ));
-                        }
-                    };
+                    let process = modules
+                        .resolve_process_for_invoke(
+                            &self.bundle,
+                            self.digest,
+                            &offer,
+                            installed,
+                            &proc_key,
+                            &context,
+                            operation,
+                            delegation.clone(),
+                            self.capability.as_str(),
+                        )
+                        .await?;
                     self.invoke(
                         &modules, &process, installed, owned, attempt, delegation, &context, latest,
                     )
@@ -240,6 +198,9 @@ impl Reconcilable for Invoke {
             let Ok(_permit) = permit_res else {
                 return Ok(unknown(json!({"status": "busy"})));
             };
+            if now_instant() >= deadline {
+                return Ok(unknown(json!({"status": "timeout"})));
+            }
             let params = json!({
                 "operation": operation.to_string(),
                 "attempt": {
@@ -290,6 +251,26 @@ impl Invoke {
         })
     }
 
+    fn timeout_effect_error(&self, installed: &Installed) -> EffectError {
+        let code =
+            match self.effect {
+                sw_kernel::EffectClass::NonReplayable
+                | sw_kernel::EffectClass::ReconcilableWrite => Code::OutcomeUnknown,
+                sw_kernel::EffectClass::RepeatableRead
+                | sw_kernel::EffectClass::IdempotentWrite => Code::Failed,
+            };
+        EffectError::new(
+            code,
+            host::TIMEOUT,
+            format!(
+                "{} of {} ran past its {} s timeout",
+                self.capability,
+                installed.manifest.reference(),
+                self.timeout.as_secs()
+            ),
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn invoke(
         &self,
@@ -310,6 +291,24 @@ impl Invoke {
             .remove(&operation);
         let (mut pending, mut asks, deadline, deadline_at, slot, call_token) = match parked {
             Some(parked) => {
+                if now_instant() >= parked.deadline {
+                    if self.during_effect {
+                        let _ = process.conn.notify(
+                            protocol::CANCEL,
+                            json!({"operation": operation.to_string()}),
+                        );
+                    }
+                    let _ = process
+                        .conn
+                        .answer(parked.ask, Ok(json!({"outcome": "failed", "attempt": ""})));
+                    process
+                        .active_calls
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .remove(&parked.call_token);
+                    process.transition(Supervision::timed_out);
+                    return Err(self.timeout_effect_error(installed));
+                }
                 let attempt_key = latest.as_ref().map(|r| r.attempt.key()).unwrap_or_default();
                 let answered = latest.as_ref().is_some_and(|r| r.answered);
                 let outcome = if answered { "answered" } else { "failed" };
@@ -364,6 +363,21 @@ impl Invoke {
                     deadline,
                 )
                 .await?;
+                if now_instant() >= deadline {
+                    process
+                        .active_calls
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .remove(&call_token);
+                    return Err(failed(
+                        host::NOT_RUNNING,
+                        format!(
+                            "{} deadline expired before {} was sent; nothing ran",
+                            installed.manifest.reference(),
+                            self.capability.as_str()
+                        ),
+                    ));
+                }
                 let (asks_tx, asks) = tokio::sync::mpsc::unbounded_channel();
                 process
                     .asking
@@ -460,22 +474,7 @@ impl Invoke {
             Err(_) => {
                 process.transition(Supervision::timed_out);
                 drop(guard);
-                let code = match self.effect {
-                    sw_kernel::EffectClass::NonReplayable
-                    | sw_kernel::EffectClass::ReconcilableWrite => Code::OutcomeUnknown,
-                    sw_kernel::EffectClass::RepeatableRead
-                    | sw_kernel::EffectClass::IdempotentWrite => Code::Failed,
-                };
-                Err(EffectError::new(
-                    code,
-                    host::TIMEOUT,
-                    format!(
-                        "{} of {} ran past its {} s timeout",
-                        self.capability,
-                        installed.manifest.reference(),
-                        self.timeout.as_secs()
-                    ),
-                ))
+                Err(self.timeout_effect_error(installed))
             }
         }
     }

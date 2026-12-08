@@ -112,6 +112,24 @@ impl AvailabilityHandle {
         self.0.try_begin_start(operation)
     }
 
+    /// Clears `Starting` back to `Idle` ONLY if `expected_op` is still the current start owner.
+    pub fn try_clear_starting(&self, expected_op: &str) -> bool {
+        self.0.try_clear_starting(expected_op)
+    }
+
+    /// Marks the session `Unavailable` ONLY if `expected_op` is still the current `Starting` owner.
+    pub fn mark_unavailable_if_owner(
+        &self,
+        expected_op: &str,
+        reason: Reason,
+        detail: impl Into<Arc<str>>,
+        generation: Option<String>,
+        since: Timestamp,
+    ) -> bool {
+        self.0
+            .mark_unavailable_if_owner(expected_op, reason, detail, generation, since)
+    }
+
     pub fn mark_unavailable(
         &self,
         reason: Reason,
@@ -215,9 +233,55 @@ impl AvailabilityCell {
         });
     }
 
+    /// Clears `Starting` back to `Idle` ONLY if `expected_op` is still the active start owner.
+    pub(crate) fn try_clear_starting(&self, expected_op: &str) -> bool {
+        let mut changed = false;
+        self.tx.send_if_modified(|cur| match cur {
+            BundleAvailability::Starting {
+                operation: Some(op),
+            } if op == expected_op => {
+                *cur = BundleAvailability::Idle;
+                changed = true;
+                true
+            }
+            _ => false,
+        });
+        changed
+    }
+
+    /// Marks `Unavailable` ONLY if `expected_op` is still the active `Starting` owner.
+    /// Never clobbers `Serving`, `Stopped`, `GivingWay`, or a newer start attempt.
+    pub(crate) fn mark_unavailable_if_owner(
+        &self,
+        expected_op: &str,
+        reason: Reason,
+        detail: impl Into<Arc<str>>,
+        generation: Option<String>,
+        since: Timestamp,
+    ) -> bool {
+        let detail: Arc<str> = detail.into();
+        let mut changed = false;
+        self.tx.send_if_modified(|cur| match cur {
+            BundleAvailability::Starting {
+                operation: Some(op),
+            } if op == expected_op => {
+                *cur = BundleAvailability::Unavailable {
+                    reason: reason.clone(),
+                    detail: Arc::clone(&detail),
+                    generation: generation.clone(),
+                    since,
+                };
+                changed = true;
+                true
+            }
+            _ => false,
+        });
+        changed
+    }
+
     /// Records a start or runtime failure, fenced so a late failure from an older start
     /// (`fenced_epoch = None`) or stale epoch (`fenced_epoch = Some(old)`) can never
-    /// clobber a currently `Serving` process or `GivingWay`.
+    /// clobber a currently `Serving` process, an explicit operator `Stopped`, or `GivingWay`.
     pub(crate) fn mark_unavailable(
         &self,
         reason: Reason,
@@ -229,7 +293,7 @@ impl AvailabilityCell {
         let detail: Arc<str> = detail.into();
         let mut changed = false;
         self.tx.send_if_modified(|cur| match cur {
-            BundleAvailability::GivingWay => false,
+            BundleAvailability::GivingWay | BundleAvailability::Stopped => false,
             BundleAvailability::Serving { epoch, .. } => {
                 if fenced_epoch.is_some_and(|e| e == *epoch) {
                     *cur = BundleAvailability::Unavailable {
@@ -246,8 +310,7 @@ impl AvailabilityCell {
             }
             BundleAvailability::Idle
             | BundleAvailability::Starting { .. }
-            | BundleAvailability::Unavailable { .. }
-            | BundleAvailability::Stopped => {
+            | BundleAvailability::Unavailable { .. } => {
                 let next = BundleAvailability::Unavailable {
                     reason: reason.clone(),
                     detail: Arc::clone(&detail),
@@ -424,11 +487,33 @@ impl CallBudget {
         }
     }
 
-    /// Whether an explicit deadline or active driver [`AttemptBudget`] bounds the reply wait.
-    pub(crate) fn has_reply_bound(&self) -> bool {
-        self.attempt.is_some()
-            || self.reply_cap.is_some()
-            || (self.explicit_deadline.is_some() && !self.manual_clock)
+    /// Clones the live driver [`sw_kernel_types::AttemptBudget`] when present.
+    pub(crate) fn attempt(&self) -> Option<Arc<sw_kernel_types::AttemptBudget>> {
+        self.attempt.clone()
+    }
+
+    /// Remaining post-send reply budget for a compute `Session` call, computed purely from the
+    /// live driver [`sw_kernel_types::AttemptBudget`] and any explicit call deadline — never
+    /// inheriting the shorter 30-second link-wait cap (`READ_WAIT`).
+    pub(crate) fn remaining_session_reply(
+        &self,
+        clock: &dyn sw_compute::Clock,
+    ) -> Option<Duration> {
+        let explicit = match self.explicit_deadline {
+            Some(deadline) if !self.manual_clock => Some(
+                Duration::try_from(deadline.duration_since(clock.now()))
+                    .unwrap_or(Duration::ZERO)
+                    .min(Duration::from_secs(600)),
+            ),
+            _ => None,
+        };
+        let attempt = self.attempt_remaining(clock);
+        match (explicit, attempt) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
     }
 
     /// Effective wall-clock deadline in `clock`'s frame for downstream `deps.http` flights.
@@ -586,5 +671,74 @@ mod tests {
         assert_eq!(cell.acquire_waiter().err(), Some(MAX_LINK_WAITERS));
         drop(guards);
         assert_eq!(cell.waiting_count(), 0);
+    }
+
+    #[test]
+    fn owner_checked_settlement_never_clobbers_newer_start_or_stopped() {
+        let cell = AvailabilityCell::new();
+        assert!(cell.try_begin_start(Some("wake-1".into())));
+
+        // Stale owner "wake-0" cannot clear or fail "wake-1".
+        assert!(!cell.try_clear_starting("wake-0"));
+        assert!(!cell.mark_unavailable_if_owner(
+            "wake-0",
+            Reason::new("SW_EXTENSION_DIGEST"),
+            "stale",
+            None,
+            Timestamp::UNIX_EPOCH,
+        ));
+        assert_eq!(
+            cell.state(),
+            BundleAvailability::Starting {
+                operation: Some("wake-1".into()),
+            }
+        );
+
+        // Operator stops while "wake-1" is in flight: late failure from "wake-1" must NOT
+        // overwrite Stopped.
+        cell.mark_stopped();
+        assert!(!cell.mark_unavailable_if_owner(
+            "wake-1",
+            Reason::new("SW_EXTENSION_DIGEST"),
+            "late",
+            None,
+            Timestamp::UNIX_EPOCH,
+        ));
+        assert!(!cell.mark_unavailable(
+            Reason::new("SW_EXTENSION_DIGEST"),
+            "unfenced late",
+            None,
+            Timestamp::UNIX_EPOCH,
+            None,
+        ));
+        assert_eq!(cell.state(), BundleAvailability::Stopped);
+    }
+
+    #[test]
+    fn session_reply_budget_ignores_link_wait_cap_under_long_attempt() {
+        let base = Timestamp::from_second(1_700_000_000).expect("ts");
+        let after_20s = Timestamp::from_second(1_700_000_020).expect("ts");
+        let clock = sw_compute::ManualClock::new(base);
+        let attempt = sw_kernel_types::AttemptBudget::with_clock(
+            base,
+            jiff::SignedDuration::from_secs(90),
+            Arc::new(move || after_20s),
+        );
+        let budget = CallBudget {
+            attempt: Some(attempt),
+            explicit_deadline: None,
+            started_awake: Duration::ZERO,
+            wait_cap: Duration::from_secs(30),
+            reply_cap: None,
+            manual_clock: true,
+        };
+        // Even after 20 s of link/configure under a 30 s link-wait cap, post-send reply gets
+        // the full remaining 70 s from the 90 s attempt (not 10 s!).
+        clock.advance(jiff::SignedDuration::from_secs(20));
+        assert_eq!(budget.remaining_wait(&clock), Duration::from_secs(10));
+        assert_eq!(
+            budget.remaining_session_reply(&clock),
+            Some(Duration::from_secs(70))
+        );
     }
 }

@@ -97,18 +97,16 @@ impl OperationContext {
     }
 
     /// The context of the effect the kernel handed its driver.
+    ///
+    /// Keeps the caller's explicit deadline separate from the live driver [`AttemptBudget`] so
+    /// host-sleep shifts (`ClockGap::Slept`) and driver-clock frames are never frozen into a
+    /// stale timestamp.
     pub fn of(call: &EffectCall<'_>, deadline: Option<Timestamp>) -> Self {
-        let effective = match (deadline, call.budget().map(|b| b.deadline())) {
-            (Some(explicit), Some(attempt)) => Some(explicit.min(attempt)),
-            (Some(explicit), None) => Some(explicit),
-            (None, Some(attempt)) => Some(attempt),
-            (None, None) => None,
-        };
         Self::new(
             *call.attempt,
             call.daemon.clone(),
             call.capability.clone(),
-            effective,
+            deadline,
         )
     }
 

@@ -4,7 +4,7 @@
 use std::collections::BTreeSet;
 use std::time::Duration;
 
-use jiff::{SignedDuration, Timestamp};
+use jiff::SignedDuration;
 use sw_kernel::{
     Attempt, Body, Code, Cursor, EffectDone, EffectError, EffectOutcome, Entry,
     FAILING_SCHEDULE_THRESHOLD, Kernel, OperationId, RequestKind, TerminalKind, WaitEvidence,
@@ -38,15 +38,16 @@ impl Gap {
 }
 
 /// Logs an outer effect expiry, including any pre-abort wait evidence captured on the attempt.
-pub(crate) fn log_expired(op: OperationId, wait: Option<&WaitEvidence>, now: Timestamp) {
-    if let Some(wait) = wait {
+pub(crate) fn log_expired(op: OperationId, wait: Option<&(WaitEvidence, SignedDuration)>) {
+    if let Some((wait, waited_awake)) = wait {
+        let waited_ms = u64::try_from(waited_awake.as_millis().max(0)).unwrap_or(u64::MAX);
         tracing::warn!(
             operation = %op,
             bundle = %wait.bundle,
             role = %wait.role,
             method = %wait.method,
             stage = %wait.stage,
-            waited_ms = wait.waited_ms(now),
+            waited_ms,
             "an effect ran past its timeout; its worker is given up"
         );
     } else {

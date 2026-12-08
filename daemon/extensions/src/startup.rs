@@ -553,10 +553,38 @@ impl Modules {
     ) {
         self.register_single_owner_provider_wake(session, daemon, id, context);
     }
+}
 
+type StartupItem = (String, String, Option<String>, ContextId);
+
+/// Interleaves startup items round-robin across `ContextId`s so a burst of slow bundles in
+/// one Context never starves another Context's startup permits (Performance Gate P1).
+pub(crate) fn interleave_by_context(items: Vec<StartupItem>) -> Vec<StartupItem> {
+    let mut by_ctx: BTreeMap<ContextId, std::collections::VecDeque<StartupItem>> = BTreeMap::new();
+    for item in items {
+        by_ctx.entry(item.3.clone()).or_default().push_back(item);
+    }
+    let mut ordered = Vec::new();
+    while !by_ctx.is_empty() {
+        let keys: Vec<ContextId> = by_ctx.keys().cloned().collect();
+        for ctx in keys {
+            if let Some(queue) = by_ctx.get_mut(&ctx) {
+                if let Some(item) = queue.pop_front() {
+                    ordered.push(item);
+                }
+                if queue.is_empty() {
+                    by_ctx.remove(&ctx);
+                }
+            }
+        }
+    }
+    ordered
+}
+
+impl Modules {
     /// Spawns a background task that submits and settles each module start in `items` with
-    /// at most [`STARTUP_CONCURRENCY`] starts in flight across all boot/restore waves, so
-    /// the caller returns immediately without blocking daemon readiness.
+    /// at most [`STARTUP_CONCURRENCY`] starts in flight across all boot/restore waves,
+    /// interleaving round-robin across Contexts so one hot Context cannot starve another.
     pub(crate) fn spawn_bounded_starts(
         &self,
         daemon: Daemon,
@@ -566,11 +594,12 @@ impl Modules {
         if items.is_empty() {
             return;
         }
+        let ordered = interleave_by_context(items);
         let me = self.me.clone();
         let limit = self.startup_limit.clone();
         self.spawn_task(async move {
             let mut in_flight = tokio::task::JoinSet::new();
-            for (id, key, digest, ctx) in items {
+            for (id, key, digest, ctx) in ordered {
                 if daemon.feed().is_closed() {
                     break;
                 }
@@ -704,5 +733,21 @@ mod tests {
                 .contains("SW_CONFIG_VALIDATION_FAILED"),
             "unexpected start error: {start_err}"
         );
+    }
+
+    #[test]
+    fn interleave_by_context_prevents_hot_context_from_starving_sibling() {
+        let a = ContextId::new("ctx-a").expect("ctx a");
+        let b = ContextId::new("ctx-b").expect("ctx b");
+        let items = vec![
+            ("a1".into(), "k1".into(), None, a.clone()),
+            ("a2".into(), "k2".into(), None, a.clone()),
+            ("a3".into(), "k3".into(), None, a.clone()),
+            ("b1".into(), "k4".into(), None, b.clone()),
+        ];
+        let ordered = interleave_by_context(items);
+        let ids: Vec<&str> = ordered.iter().map(|(id, _, _, _)| id.as_str()).collect();
+        // With STARTUP_CONCURRENCY = 2, `a1` and `b1` run in the first wave before `a2`/`a3`.
+        assert_eq!(ids, vec!["a1", "b1", "a2", "a3"]);
     }
 }

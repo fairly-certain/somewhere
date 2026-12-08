@@ -1,6 +1,7 @@
 //! Helper steps for compute [`crate::remote::Session`] RPC exchanges: bounded instance
 //! configuration, bounded stdin streaming, and bounded reply awaiting under [`CallBudget`].
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
@@ -14,7 +15,71 @@ use crate::frame::CallError;
 use crate::remote::{CONFIGURE_TIMEOUT, Class, Link, Shared, Written, lock, not_running};
 use crate::wire::{self, Bytes, PART, Part, WireStdin, method};
 
+/// Maximum concurrent partial upload streams retained by a subprocess before oldest-key
+/// eviction prevents abandoned uploads from accumulating unboundedly.
+const MAX_STAGED_STREAMS: usize = 16;
+
+/// Maximum aggregate bytes retained across all staged partial upload streams (128 MiB).
+const MAX_STAGED_STREAM_BYTES: usize = 128 << 20;
+
+/// Inserts a streamed upload chunk into `staged`, enforcing both stream-count and total-byte
+/// ceilings by evicting other streams when full so timed-out uploads never leak memory.
+pub(crate) fn stage_stream_part(
+    staged: &mut HashMap<String, Vec<Part>>,
+    stream: String,
+    part: Part,
+) {
+    let incoming_len = part.bytes.0.len();
+    if !staged.contains_key(&stream) {
+        while staged.len() >= MAX_STAGED_STREAMS {
+            let Some(victim) = staged.keys().min().cloned() else {
+                break;
+            };
+            staged.remove(&victim);
+        }
+    }
+    let total_bytes = |map: &HashMap<String, Vec<Part>>| -> usize {
+        map.values()
+            .flat_map(|parts| parts.iter())
+            .map(|p| p.bytes.0.len())
+            .sum()
+    };
+    while total_bytes(staged).saturating_add(incoming_len) > MAX_STAGED_STREAM_BYTES {
+        let Some(victim) = staged.keys().filter(|k| **k != stream).min().cloned() else {
+            break;
+        };
+        staged.remove(&victim);
+    }
+    if total_bytes(staged).saturating_add(incoming_len) <= MAX_STAGED_STREAM_BYTES {
+        staged.entry(stream).or_default().push(part);
+    }
+}
+
 impl Shared {
+    /// Atomically publishes `link` together with `availability = Serving` and clears `woken`
+    /// under `link_guard`, refusing any out-of-order publication whose epoch is older than the
+    /// currently serving link.
+    pub(crate) fn publish_link(&self, link: Link) -> Result<Option<Link>, String> {
+        let _guard = lock(&self.link_guard);
+        if self
+            .link
+            .borrow()
+            .as_ref()
+            .is_some_and(|cur| cur.epoch > link.epoch)
+        {
+            return Err(format!(
+                "link epoch {} superseded by newer active link",
+                link.epoch
+            ));
+        }
+        let epoch = link.epoch;
+        let gen_label = link.generation.clone();
+        let previous = self.link.send_replace(Some(link));
+        *lock(&self.woken) = None;
+        self.availability.mark_serving(epoch, gen_label);
+        Ok(previous)
+    }
+
     /// Configures `instance` on the process `link` reaches, unless it is already.
     pub(crate) async fn configure(
         &self,
@@ -110,6 +175,7 @@ impl Shared {
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect();
+        let mut sent_any = false;
         for (seq, part) in stdin.chunks(PART).enumerate() {
             let part = Part {
                 call: None,
@@ -120,6 +186,9 @@ impl Shared {
             };
             let send_left = budget.remaining_wait(clock);
             if send_left.is_zero() {
+                if sent_any {
+                    let _ = link.conn.notify(method::CANCEL, json!({"stream": token}));
+                }
                 return Err(not_running(
                     action,
                     format!("its input was not sent within {} ms", budget.reported_ms()),
@@ -131,14 +200,22 @@ impl Shared {
             )
             .await
             {
-                Ok(Ok(())) => {}
+                Ok(Ok(())) => {
+                    sent_any = true;
+                }
                 Ok(Err(error)) => {
+                    if sent_any {
+                        let _ = link.conn.notify(method::CANCEL, json!({"stream": token}));
+                    }
                     return Err(not_running(
                         action,
                         format!("its input was not sent: {error}"),
                     ));
                 }
                 Err(_) => {
+                    if sent_any {
+                        let _ = link.conn.notify(method::CANCEL, json!({"stream": token}));
+                    }
                     return Err(not_running(
                         action,
                         format!("its input was not sent within {} ms", budget.reported_ms()),
@@ -167,8 +244,7 @@ impl Shared {
     ) -> Result<Result<Value, CallError>, ProviderError> {
         let (clock, budget) = timing;
         let _w = self.wait_stage(method_name, "reply", clock);
-        let answer = if budget.has_reply_bound() {
-            let reply_left = budget.remaining_wait(clock);
+        let answer = if let Some(reply_left) = budget.remaining_session_reply(clock) {
             match tokio::time::timeout(reply_left, pending).await {
                 Ok(answer) => answer,
                 Err(_) => {
@@ -200,5 +276,32 @@ impl Shared {
         };
         written.done();
         Ok(answer)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stage_stream_part_evicts_oldest_streams_when_over_cap() {
+        let mut staged = HashMap::new();
+        for i in 0..(MAX_STAGED_STREAMS + 4) {
+            let key = format!("stream-{i:04}");
+            stage_stream_part(
+                &mut staged,
+                key.clone(),
+                Part {
+                    call: None,
+                    stream: Some(key),
+                    seq: 0,
+                    out: None,
+                    bytes: Bytes(vec![1, 2, 3]),
+                },
+            );
+        }
+        assert_eq!(staged.len(), MAX_STAGED_STREAMS);
+        assert!(!staged.contains_key("stream-0000"));
+        assert!(staged.contains_key(&format!("stream-{:04}", MAX_STAGED_STREAMS + 3)));
     }
 }

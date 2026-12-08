@@ -3,6 +3,7 @@
 //! Shares one wake/failure propagation mechanism across compute provider [`sw_bundle::Session`],
 //! role [`sw_bundle::RoleSession`], and capability [`crate::modules_invoke::Invoke`] surfaces.
 
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, PoisonError, Weak};
 use std::time::Duration;
 
@@ -13,7 +14,7 @@ use sw_core::Daemon;
 use sw_kernel::{ContextId, EffectError, Reason, bundle, current_attempt_budget};
 
 use crate::lifecycle_ext::scoped_start_key;
-use crate::modules::Modules;
+use crate::modules::{Modules, ProcessKey};
 use crate::modules_submit::{SettledOutcome, submit_settled_outcome_in_context};
 
 pub(crate) fn now_instant() -> tokio::time::Instant {
@@ -24,39 +25,166 @@ pub(crate) fn now_instant() -> tokio::time::Instant {
     tokio::time::Instant::now()
 }
 
-/// Computes `(instant_deadline, wall_deadline)` from the active driver [`sw_kernel::AttemptBudget`]
-/// when present (so bulkhead wait and host-sleep shifts apply), falling back to `fallback`
-/// outside a driver.
+/// Computes `(instant_deadline, wall_deadline)` from the same clamped remaining awake duration
+/// so the local timeout and wire `"deadline"` always agree.
 pub(crate) fn resolve_invoke_deadline(
     fallback: Duration,
     fallback_now: Timestamp,
 ) -> (tokio::time::Instant, Timestamp) {
     let began = now_instant();
-    if let Some(budget) = current_attempt_budget() {
+    let (now, rem) = if let Some(budget) = current_attempt_budget() {
         let now = budget.now().unwrap_or(fallback_now);
-        let rem = budget.remaining_duration(now).min(fallback);
-        return (began + rem, budget.deadline());
-    }
-    let deadline_at = fallback_now
-        .checked_add(SignedDuration::try_from(fallback).unwrap_or_default())
-        .unwrap_or(fallback_now);
-    (began + fallback, deadline_at)
+        (now, budget.remaining_duration(now).min(fallback))
+    } else {
+        (fallback_now, fallback)
+    };
+    let deadline_at = now
+        .checked_add(SignedDuration::try_from(rem).unwrap_or_default())
+        .unwrap_or(now);
+    (began + rem, deadline_at)
 }
 
 /// Last start or runtime failure recorded for a `(bundle, ContextId)` pair, read by
-/// capability [`crate::modules_invoke::Invoke`] when no live process exists.
+/// capability [`crate::modules_invoke::Invoke`] and newly created cold role sessions.
 #[derive(Debug, Clone)]
 pub(crate) struct StartFailure {
     pub(crate) reason: Reason,
     pub(crate) detail: Arc<str>,
+    pub(crate) generation: Option<String>,
+    pub(crate) since: Timestamp,
 }
 
 const WAKE_SETTLE_WAIT: Duration = Duration::from_secs(130);
 
 impl Modules {
+    /// Returns the per-`ProcessKey` lock serializing isolated lazy starts in `Invoke`.
+    pub(crate) fn lazy_start_lock(&self, key: &ProcessKey) -> Arc<tokio::sync::Mutex<()>> {
+        self.lazy_starts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(key.clone())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
+    /// Resolves (or safely lazy-starts for isolated siblings) the subprocess backing `Invoke`.
+    /// Never restarts an explicitly stopped Context or a previously failed Context, and
+    /// serializes concurrent lazy starts per `ProcessKey`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn resolve_process_for_invoke(
+        &self,
+        bundle: &str,
+        digest: sw_digest::Digest<sw_digest::Bundle>,
+        offer: &crate::modules::Offer,
+        installed: &crate::installed::Installed,
+        proc_key: &ProcessKey,
+        context: &ContextId,
+        operation: sw_kernel::OperationId,
+        delegation: Option<sw_kernel::Delegation>,
+        capability: &str,
+    ) -> Result<Arc<crate::host::Process>, EffectError> {
+        let isolated = offer.manifest.is_context_isolated();
+        if let Some(p) = self.process(proc_key) {
+            return Ok(p);
+        }
+        if self.is_stopped(bundle, context) {
+            return Err(crate::modules::failed(
+                crate::host::NOT_RUNNING,
+                format!(
+                    "{} is stopped in context {}; start its module explicitly",
+                    installed.manifest.reference(),
+                    context.as_str()
+                ),
+            ));
+        }
+        if let Some(failure) = self.last_failure(bundle, context, isolated) {
+            return Err(crate::modules::failed(
+                crate::host::NOT_RUNNING,
+                format!(
+                    "{} did not start ({}): {}",
+                    installed.manifest.reference(),
+                    failure.reason,
+                    failure.detail
+                ),
+            ));
+        }
+        if isolated && self.has_any_running(&digest) {
+            let start_lock = self.lazy_start_lock(proc_key);
+            let _start_guard = start_lock.lock().await;
+            if let Some(existing) = self.process(proc_key) {
+                return Ok(existing);
+            }
+            if self.is_stopped(bundle, context) {
+                return Err(crate::modules::failed(
+                    crate::host::NOT_RUNNING,
+                    format!(
+                        "{} is stopped in context {}; start its module explicitly",
+                        installed.manifest.reference(),
+                        context.as_str()
+                    ),
+                ));
+            }
+            let _ = {
+                let _w = sw_kernel::enter_wait_if_active(
+                    bundle,
+                    "capability",
+                    capability,
+                    "start",
+                    || (self.settings.now)(),
+                );
+                self.start(proc_key.clone(), offer, operation, None).await
+            }?;
+            let started_proc = self.process(proc_key).ok_or_else(|| {
+                crate::modules::failed(
+                    crate::host::NOT_RUNNING,
+                    format!(
+                        "{} has no process for context {}",
+                        installed.manifest.reference(),
+                        context.as_str()
+                    ),
+                )
+            })?;
+            if let Some(d) = delegation
+                && let Some(daemon) = self.slot.get()
+                && let Ok(Some(read)) = daemon.operation(operation).await
+            {
+                *started_proc
+                    .bound_authority
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner) = Some((read.record.principal, d));
+            }
+            return Ok(started_proc);
+        }
+        Err(crate::modules::failed(
+            crate::host::NOT_RUNNING,
+            format!(
+                "{} has no process: start its module",
+                installed.manifest.reference()
+            ),
+        ))
+    }
+
+    /// Whether `(bundle, context)` was explicitly stopped by an operator and has not since
+    /// received an explicit `kernel.module.start.v1`.
+    pub(crate) fn is_stopped(&self, bundle: &str, context: &ContextId) -> bool {
+        self.stopped_contexts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(&(bundle.to_owned(), context.clone()))
+    }
+
+    fn is_serving_in_context(&self, bundle: &str, context: &ContextId) -> bool {
+        self.roles.is_serving_in(bundle, context)
+            || self
+                .settings
+                .providers
+                .session_in(bundle, context)
+                .is_some_and(|s| s.serving())
+    }
+
     /// Records a start failure for `(bundle, context)` and propagates `Unavailable` to any
     /// matching role or compute session (epoch-fenced so a late failure never clobbers a
-    /// serving process).
+    /// serving process or explicit operator stop).
     pub(crate) fn record_start_failure(
         &self,
         bundle: &str,
@@ -66,6 +194,11 @@ impl Modules {
         detail: impl Into<Arc<str>>,
         fenced_epoch: Option<u64>,
     ) {
+        if fenced_epoch.is_none()
+            && (self.is_serving_in_context(bundle, context) || self.is_stopped(bundle, context))
+        {
+            return;
+        }
         let detail: Arc<str> = detail.into();
         let since = (self.settings.now)();
         {
@@ -78,6 +211,8 @@ impl Modules {
                 StartFailure {
                     reason: reason.clone(),
                     detail: Arc::clone(&detail),
+                    generation: generation.clone(),
+                    since,
                 },
             );
         }
@@ -127,21 +262,31 @@ impl Modules {
             .remove(&(bundle.to_owned(), context.clone()));
     }
 
-    /// Returns the last recorded start failure for `(bundle, context)`, falling back to the
-    /// default Context for non-isolated bundles.
-    pub(crate) fn last_failure(&self, bundle: &str, context: &ContextId) -> Option<StartFailure> {
+    /// Returns the last recorded start failure for `(bundle, context)`. Isolated bundles never
+    /// fall back to the default Context's failure record.
+    pub(crate) fn last_failure(
+        &self,
+        bundle: &str,
+        context: &ContextId,
+        context_isolated: bool,
+    ) -> Option<StartFailure> {
         let failures = self
             .last_failures
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        failures
-            .get(&(bundle.to_owned(), context.clone()))
-            .or_else(|| failures.get(&(bundle.to_owned(), ContextId::default())))
-            .cloned()
+        if let Some(hit) = failures.get(&(bundle.to_owned(), context.clone())) {
+            return Some(hit.clone());
+        }
+        if !context_isolated {
+            return failures
+                .get(&(bundle.to_owned(), ContextId::default()))
+                .cloned();
+        }
+        None
     }
 
     /// Executes a `kernel.module.start.v1` lifecycle transition with start-failure recording
-    /// and availability propagation.
+    /// and availability propagation. Only explicit start clears an operator `Stopped` state.
     pub(crate) async fn run_start_lifecycle(
         &self,
         arguments: &sw_kernel::bundle::Arguments,
@@ -150,6 +295,10 @@ impl Modules {
         authority: Option<String>,
         row: &mut serde_json::Map<String, serde_json::Value>,
     ) -> Result<&'static str, EffectError> {
+        self.stopped_contexts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&(arguments.bundle.clone(), context.clone()));
         let unpinned = arguments.digest.is_none();
         let (digest, offer) = match self.offer_of(arguments) {
             Ok(found) => found,
@@ -158,6 +307,12 @@ impl Modules {
                 return Err(err);
             }
         };
+        if !self.has_any_running(&digest) {
+            self.stopped_contexts
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .retain(|(b, _)| b != &arguments.bundle);
+        }
         let (digest, offer, isolation) = match self
             .start_with_reload(digest, offer, start, context, authority, unpinned)
             .await
@@ -181,16 +336,32 @@ impl Modules {
     }
 
     /// Marks `(bundle, context)` explicitly stopped by an operator so callers refuse
-    /// immediately and never auto-wake it.
+    /// immediately and never auto-wake it (including isolated capability invocations).
     pub(crate) fn mark_stopped_in_context(&self, bundle: &str, context: &ContextId) {
+        self.stopped_contexts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert((bundle.to_owned(), context.clone()));
         self.roles.mark_stopped_in(bundle, context);
         if let Some(session) = self.settings.providers.session_in(bundle, context) {
             session.availability().mark_stopped();
         }
     }
 
+    fn session_handles(&self, bundle: &str, context: &ContextId) -> Vec<AvailabilityHandle> {
+        let mut handles = Vec::new();
+        if let Some(role_avail) = self.roles.availability_in(bundle, context) {
+            handles.push(role_avail);
+        }
+        if let Some(session) = self.settings.providers.session_in(bundle, context) {
+            handles.push(session.availability());
+        }
+        handles
+    }
+
     /// Binds the single-owner idle wake callback onto every existing and future
-    /// [`sw_bundle::RoleSession`] managed by `self.roles`.
+    /// [`sw_bundle::RoleSession`] managed by `self.roles`, seeding cold sessions from any
+    /// already-recorded stop or failure state.
     pub(crate) fn bind_role_wakes(self: &Arc<Self>) {
         let weak: Weak<Modules> = Arc::downgrade(self);
         self.roles
@@ -199,12 +370,22 @@ impl Modules {
                     return;
                 };
                 let avail = session.availability();
+                if modules.is_stopped(bundle, ctx) {
+                    avail.mark_stopped();
+                } else if let Some(failure) = modules.last_failure(bundle, ctx, true) {
+                    avail.mark_unavailable(
+                        failure.reason,
+                        failure.detail,
+                        failure.generation,
+                        failure.since,
+                        None,
+                    );
+                }
                 let bundle_id = bundle.to_owned();
                 let context = ctx.clone();
                 let me = Arc::downgrade(&modules);
-                let wake_seq = Arc::new(std::sync::atomic::AtomicU64::new(0));
                 session.on_idle(Arc::new(move || {
-                    trigger_single_owner_wake(&me, &avail, &bundle_id, &context, &wake_seq);
+                    trigger_single_owner_wake(&me, &avail, &bundle_id, &context);
                 }));
             }));
     }
@@ -219,40 +400,67 @@ impl Modules {
     ) {
         let _ = daemon;
         let avail = session.availability();
+        if self.is_stopped(id, context) {
+            avail.mark_stopped();
+        } else if let Some(failure) = self.last_failure(id, context, true) {
+            avail.mark_unavailable(
+                failure.reason,
+                failure.detail,
+                failure.generation,
+                failure.since,
+                None,
+            );
+        }
         let bundle_id = id.to_owned();
         let ctx = context.clone();
         let me = self.me.clone();
-        let wake_seq = Arc::new(std::sync::atomic::AtomicU64::new(0));
         session.on_idle(Arc::new(move || {
-            trigger_single_owner_wake(&me, &avail, &bundle_id, &ctx, &wake_seq);
+            trigger_single_owner_wake(&me, &avail, &bundle_id, &ctx);
         }));
     }
 }
 
-/// Atomically claims the single in-flight wake slot for `(bundle_id, ctx)` and submits one
-/// `kernel.module.start.v1`, tracking its `OperationId` through settlement so failures and
-/// refusals immediately unblock every waiting call with the real reason.
+/// Atomically claims the single in-flight wake slot shared across all surfaces for
+/// `(bundle_id, ctx)` and submits one `kernel.module.start.v1`, settling with an owner check so
+/// a stale wake never overwrites a newer start or explicit stop.
 fn trigger_single_owner_wake(
     me: &Weak<Modules>,
-    avail: &AvailabilityHandle,
+    primary_avail: &AvailabilityHandle,
     bundle_id: &str,
     ctx: &ContextId,
-    wake_seq: &Arc<std::sync::atomic::AtomicU64>,
 ) {
     let Some(modules) = me.upgrade() else {
         return;
     };
+    if modules.is_stopped(bundle_id, ctx) {
+        primary_avail.mark_stopped();
+        return;
+    }
     let Some(daemon) = modules.slot.get().cloned() else {
         return;
     };
     let Ok(runtime) = tokio::runtime::Handle::try_current() else {
         return;
     };
-    let seq = wake_seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    let owner_key = (bundle_id.to_owned(), ctx.clone());
+    let seq = modules.wake_seq.fetch_add(1, Ordering::Relaxed) + 1;
     let epoch = daemon.info().epoch.get();
     let key = scoped_start_key(&format!("wake-{seq}"), bundle_id, ctx, epoch);
-    if !avail.try_begin_start(Some(key.clone())) {
-        return;
+    {
+        let mut wakes = modules
+            .in_flight_wakes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if wakes.contains_key(&owner_key) {
+            return;
+        }
+        if !primary_avail.try_begin_start(Some(key.clone())) {
+            return;
+        }
+        for handle in modules.session_handles(bundle_id, ctx) {
+            let _ = handle.try_begin_start(Some(key.clone()));
+        }
+        wakes.insert(owner_key.clone(), key.clone());
     }
     let digest = modules
         .context_generation(bundle_id, ctx)
@@ -263,7 +471,7 @@ fn trigger_single_owner_wake(
         Some(digest) => json!({"bundle": bundle_id, "digest": digest}),
         None => json!({"bundle": bundle_id}),
     };
-    let avail = avail.clone();
+    let primary_avail = primary_avail.clone();
     let bundle_id = bundle_id.to_owned();
     let ctx = ctx.clone();
     let weak = me.clone();
@@ -277,11 +485,31 @@ fn trigger_single_owner_wake(
             ctx.clone(),
         )
         .await;
+        let still_owner = weak.upgrade().is_some_and(|m| {
+            let mut wakes = m
+                .in_flight_wakes
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if wakes.get(&owner_key).is_some_and(|cur| cur == &key) {
+                wakes.remove(&owner_key);
+                true
+            } else {
+                false
+            }
+        });
+        let all_handles = weak
+            .upgrade()
+            .map(|m| m.session_handles(&bundle_id, &ctx))
+            .unwrap_or_default();
+        if !still_owner {
+            return;
+        }
         match outcome {
             SettledOutcome::Succeeded => {
-                // If attach did not occur (e.g. non-role compiled start), do not leave Starting.
-                if matches!(avail.state(), sw_bundle::BundleAvailability::Starting { .. }) {
-                    avail.mark_idle();
+                // Only clear Starting if we are still the active owner (never clobber a newer start).
+                primary_avail.try_clear_starting(&key);
+                for h in &all_handles {
+                    h.try_clear_starting(&key);
                 }
             }
             SettledOutcome::GivingWay => {
@@ -289,7 +517,10 @@ fn trigger_single_owner_wake(
                     bundle = %bundle_id,
                     "the daemon gives way: calls waiting for the bundle answer that it is not running"
                 );
-                avail.mark_giving_way();
+                primary_avail.mark_giving_way();
+                for h in &all_handles {
+                    h.mark_giving_way();
+                }
             }
             SettledOutcome::Failed { reason, message } => {
                 tracing::warn!(
@@ -302,8 +533,23 @@ fn trigger_single_owner_wake(
                     .upgrade()
                     .map(|m| (m.settings.now)())
                     .unwrap_or(Timestamp::UNIX_EPOCH);
-                avail.mark_unavailable(reason.clone(), message.as_str(), digest.clone(), now, None);
-                if let Some(m) = weak.upgrade() {
+                let updated = primary_avail.mark_unavailable_if_owner(
+                    &key,
+                    reason.clone(),
+                    message.as_str(),
+                    digest.clone(),
+                    now,
+                );
+                for h in &all_handles {
+                    h.mark_unavailable_if_owner(
+                        &key,
+                        reason.clone(),
+                        message.as_str(),
+                        digest.clone(),
+                        now,
+                    );
+                }
+                if updated && let Some(m) = weak.upgrade() {
                     m.record_start_failure(&bundle_id, &ctx, digest, reason, message, None);
                 }
             }
@@ -311,19 +557,12 @@ fn trigger_single_owner_wake(
                 tracing::warn!(
                     bundle = %bundle_id,
                     %message,
-                    "the bundle's wake start did not settle in time"
+                    "the bundle's wake start did not settle in time; clearing Starting owner"
                 );
-                let now = weak
-                    .upgrade()
-                    .map(|m| (m.settings.now)())
-                    .unwrap_or(Timestamp::UNIX_EPOCH);
-                avail.mark_unavailable(
-                    Reason::new("SW_MODULE_START_FAILED"),
-                    message,
-                    digest,
-                    now,
-                    None,
-                );
+                primary_avail.try_clear_starting(&key);
+                for h in &all_handles {
+                    h.try_clear_starting(&key);
+                }
             }
         }
     });
@@ -347,8 +586,27 @@ mod tests {
             "expected ~15s fallback, got {delta_fb:?}"
         );
 
-        // Inside an AttemptBudget where 4 s of a 15 s timeout elapsed in the bulkhead,
-        // remaining invoke budget is ~11 s and wall deadline matches the budget's deadline.
+        // Inside a 45 s driver budget (manifest 15 s + 30 s grace) where 4 s elapsed in the
+        // bulkhead, remaining is 41 s clamped to manifest 15 s -> BOTH inst and wall agree on 15 s!
+        let budget_grace = sw_kernel::AttemptBudget::with_clock(
+            base,
+            SignedDuration::from_secs(45),
+            Arc::new(move || after_bulkhead),
+        );
+        let (inst_g, wall_g) = sw_kernel::with_attempt_budget(budget_grace, async {
+            resolve_invoke_deadline(Duration::from_secs(15), base)
+        })
+        .await;
+        assert_eq!(
+            wall_g,
+            Timestamp::from_second(1_700_000_019).expect("ts"),
+            "wall deadline must match clamped 15 s remaining from after_bulkhead, not 45 s"
+        );
+        let delta_g = inst_g.saturating_duration_since(now_instant());
+        assert!(delta_g >= Duration::from_secs(14) && delta_g <= Duration::from_secs(15));
+
+        // Inside a 15 s AttemptBudget where 4 s elapsed in the bulkhead, both inst and wall
+        // reflect the 11 s remaining!
         let budget = sw_kernel::AttemptBudget::with_clock(
             base,
             SignedDuration::from_secs(15),

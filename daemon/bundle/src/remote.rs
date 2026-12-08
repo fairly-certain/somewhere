@@ -114,6 +114,7 @@ pub(crate) struct Shared {
     /// failure of its process passes the text rule (K4, [`crate::text`]).
     pub(crate) third_party: bool,
     pub(crate) link: watch::Sender<Option<Link>>,
+    pub(crate) link_guard: Mutex<()>,
     pub(crate) availability: Arc<AvailabilityCell>,
     pub(crate) instances: Mutex<BTreeMap<InstanceId, Arc<Configured>>>,
     pub(crate) flights: Mutex<HashMap<(u64, i64), Flight>>,
@@ -178,6 +179,7 @@ impl Session {
                 forbidden,
                 third_party,
                 link,
+                link_guard: Mutex::new(()),
                 availability: Arc::new(AvailabilityCell::new()),
                 instances: Mutex::default(),
                 flights: Mutex::default(),
@@ -256,9 +258,7 @@ impl Session {
                 .await
                 .map_err(|e| e.to_string())?;
         }
-        let gen_label = link.generation.clone();
-        self.shared.link.send_replace(Some(link));
-        self.shared.availability.mark_serving(epoch, gen_label);
+        self.shared.publish_link(link)?;
         Ok(epoch)
     }
 
@@ -293,16 +293,19 @@ impl Session {
 
     /// Stops serving through the link of `epoch`, as its process ended or stopped.
     pub fn detach(&self, epoch: u64) {
-        self.shared.link.send_if_modified(|link| {
-            if link.as_ref().is_some_and(|l| l.epoch == epoch) {
-                // The process an earlier ask started has ended: that ask throttles no other.
-                (*link, *lock(&self.shared.woken)) = (None, None);
-                true
-            } else {
-                false
-            }
-        });
-        self.shared.availability.mark_detached(epoch);
+        {
+            let _guard = lock(&self.shared.link_guard);
+            self.shared.link.send_if_modified(|link| {
+                if link.as_ref().is_some_and(|l| l.epoch == epoch) {
+                    // The process an earlier ask started has ended: that ask throttles no other.
+                    (*link, *lock(&self.shared.woken)) = (None, None);
+                    true
+                } else {
+                    false
+                }
+            });
+            self.shared.availability.mark_detached(epoch);
+        }
         let ended: Vec<Flight> = {
             let mut flights = lock(&self.shared.flights);
             let keys: Vec<(u64, i64)> = flights
@@ -732,6 +735,7 @@ impl Shared {
                         class,
                         self.provider.bundle.clone(),
                         clock,
+                        budget.attempt(),
                     )),
                 ));
             }
@@ -1391,6 +1395,80 @@ pub(crate) mod tests {
             asked.load(Ordering::SeqCst),
             1,
             "the waiters asked other than once"
+        );
+    }
+
+    #[tokio::test]
+    async fn commit_swap_updates_availability_and_old_detach_keeps_new_epoch_serving() {
+        let session = session();
+        let e1 = dead(&session).await;
+        assert_eq!(
+            session.availability().state(),
+            crate::BundleAvailability::Serving {
+                epoch: e1,
+                generation: "g".into(),
+            }
+        );
+
+        let (a, b) = tokio::io::duplex(64);
+        let (c, d) = tokio::io::duplex(64);
+        let (conn2, _inbox2) = Conn::open(BufReader::new(a), c);
+        drop((b, d));
+        let e2 = session.shared.epochs.fetch_add(1, Ordering::SeqCst) + 1;
+        let link2 = Link {
+            conn: conn2,
+            limit: Arc::new(Limit::new(1)),
+            generation: "g2".into(),
+            epoch: e2,
+            runtime: tokio::runtime::Handle::current(),
+            configured: Arc::default(),
+            end: None,
+        };
+        let prev = session
+            .shared
+            .publish_link(link2)
+            .expect("publish epoch 2")
+            .expect("replaced epoch 1");
+        assert_eq!(prev.epoch, e1);
+        assert_eq!(
+            session.availability().state(),
+            crate::BundleAvailability::Serving {
+                epoch: e2,
+                generation: "g2".into(),
+            }
+        );
+
+        // Old supervisor detaching epoch 1 MUST NOT downgrade availability to Idle!
+        session.detach(e1);
+        assert_eq!(
+            session.availability().state(),
+            crate::BundleAvailability::Serving {
+                epoch: e2,
+                generation: "g2".into(),
+            }
+        );
+
+        // Reverse-order attach with stale epoch 1 MUST be refused and never overwrite epoch 2.
+        let (a3, b3) = tokio::io::duplex(64);
+        let (c3, d3) = tokio::io::duplex(64);
+        let (conn_stale, _inbox_stale) = Conn::open(BufReader::new(a3), c3);
+        drop((b3, d3));
+        let stale = Link {
+            conn: conn_stale,
+            limit: Arc::new(Limit::new(1)),
+            generation: "g-stale".into(),
+            epoch: e1,
+            runtime: tokio::runtime::Handle::current(),
+            configured: Arc::default(),
+            end: None,
+        };
+        assert!(session.shared.publish_link(stale).is_err());
+        assert_eq!(
+            session.availability().state(),
+            crate::BundleAvailability::Serving {
+                epoch: e2,
+                generation: "g2".into(),
+            }
         );
     }
 }

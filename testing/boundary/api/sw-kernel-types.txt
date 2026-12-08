@@ -70,6 +70,7 @@ sw_kernel_types::AttemptBudget: impl AttemptBudget :: fn remaining_duration(&sel
 sw_kernel_types::AttemptBudget: impl AttemptBudget :: fn remaining_now(&self) -> Option<Duration>
 sw_kernel_types::AttemptBudget: impl AttemptBudget :: fn timeout(&self) -> SignedDuration
 sw_kernel_types::AttemptBudget: impl AttemptBudget :: fn wait_evidence(&self) -> Option<WaitEvidence>
+sw_kernel_types::AttemptBudget: impl AttemptBudget :: fn wait_waited_awake(&self, now: Timestamp) -> Option<(WaitEvidence, SignedDuration)>
 sw_kernel_types::AttemptBudget: impl AttemptBudget :: fn with_clock(dispatched_at: Timestamp, timeout: SignedDuration, clock: BudgetClock) -> Arc<Self>
 sw_kernel_types::AttemptBudget: impl fmt::Debug for AttemptBudget
 sw_kernel_types::AttemptBudget: struct AttemptBudget {..}

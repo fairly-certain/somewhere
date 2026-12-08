@@ -58,7 +58,8 @@ pub(crate) async fn submit_settled_outcome_in_context(
     let operation = match daemon.submit(intent).await {
         Ok(
             sw_kernel::Submitted::Accepted { operation, .. }
-            | sw_kernel::Submitted::Existing { operation },
+            | sw_kernel::Submitted::Existing { operation }
+            | sw_kernel::Submitted::Asked { operation, .. },
         ) => operation,
         Ok(other) => {
             return SettledOutcome::Failed {

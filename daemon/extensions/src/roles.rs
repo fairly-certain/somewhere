@@ -41,11 +41,21 @@ struct BundleRoleTemplate {
     context_isolated: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum RoleKindSlot {
+    Ticket,
+    Code,
+    Registry,
+    Ingress,
+}
+
 #[derive(Default)]
 struct RoleState {
     http: Option<Arc<dyn UnixHttp>>,
     wake_binder: Option<RoleWakeBinder>,
     templates: BTreeMap<String, BundleRoleTemplate>,
+    /// O(log N) `(role_slot, kind_name) -> bundle_id` index populated at register/refresh.
+    kind_index: BTreeMap<(RoleKindSlot, String), String>,
     sessions: BTreeMap<(String, ContextId), RoleSession>,
     tickets: BTreeMap<(String, ContextId), Arc<dyn DynTicketSource>>,
     code: BTreeMap<(String, ContextId), Arc<dyn DynCodeHost>>,
@@ -131,6 +141,25 @@ impl Roles {
         guard.wake_binder = Some(binder);
     }
 
+    /// Whether a role session for `(bundle, context)` currently has a live serving link.
+    pub(crate) fn is_serving_in(&self, bundle: &str, context: &ContextId) -> bool {
+        let guard = self.state.read().unwrap_or_else(PoisonError::into_inner);
+        effective_key(&guard, bundle, context)
+            .and_then(|key| guard.sessions.get(&key))
+            .is_some_and(RoleSession::serving)
+    }
+
+    /// Returns the [`sw_bundle::AvailabilityHandle`] for an already-created role session.
+    pub(crate) fn availability_in(
+        &self,
+        bundle: &str,
+        context: &ContextId,
+    ) -> Option<sw_bundle::AvailabilityHandle> {
+        let guard = self.state.read().unwrap_or_else(PoisonError::into_inner);
+        let key = effective_key(&guard, bundle, context)?;
+        guard.sessions.get(&key).map(RoleSession::availability)
+    }
+
     /// Marks the role session for `(bundle, context)` unavailable (epoch-fenced), waking any
     /// callers waiting for a process to attach.
     #[allow(clippy::too_many_arguments)]
@@ -205,9 +234,10 @@ impl Roles {
         context: &ContextId,
     ) -> Option<Arc<dyn DynTicketSource>> {
         self.lookup_named(
+            RoleKindSlot::Ticket,
             name,
             context,
-            |t| t.ticket.as_ref().map(|r| r.describe.kind.as_str()),
+            |t| t.ticket.is_some(),
             |s, k| s.tickets.get(k).cloned(),
         )
     }
@@ -230,9 +260,10 @@ impl Roles {
     /// Looks up a bundle-backed [`DynCodeHost`] in `context` by bundle ID or role kind.
     pub fn code_host_in(&self, name: &str, context: &ContextId) -> Option<Arc<dyn DynCodeHost>> {
         self.lookup_named(
+            RoleKindSlot::Code,
             name,
             context,
-            |t| t.code.as_ref().map(|r| r.describe.kind.as_str()),
+            |t| t.code.is_some(),
             |s, k| s.code.get(k).cloned(),
         )
     }
@@ -278,9 +309,10 @@ impl Roles {
         context: &ContextId,
     ) -> Option<Arc<dyn DynArtifactRegistry>> {
         self.lookup_named(
+            RoleKindSlot::Registry,
             name,
             context,
-            |t| t.registry.as_ref().map(|r| r.describe.kind.as_str()),
+            |t| t.registry.is_some(),
             |s, k| s.registries.get(k).cloned(),
         )
     }
@@ -310,32 +342,34 @@ impl Roles {
         context: &ContextId,
     ) -> Option<Arc<dyn DynIngressProvider>> {
         self.lookup_named(
+            RoleKindSlot::Ingress,
             name,
             context,
-            |t| t.ingress.as_ref().map(|r| r.describe.kind.as_str()),
+            |t| t.ingress.is_some(),
             |s, k| s.ingress.get(k).cloned(),
         )
     }
 
     fn lookup_named<T>(
         &self,
+        slot: RoleKindSlot,
         name: &str,
         context: &ContextId,
-        kind_of: impl Fn(&BundleRoleTemplate) -> Option<&str>,
+        has_role: impl Fn(&BundleRoleTemplate) -> bool,
         get: impl Fn(&RoleState, &(String, ContextId)) -> Option<T>,
     ) -> Option<T> {
-        // Read-lock fast path (Performance Gate P1): zero write lock and zero adapter
-        // allocations on warm lookups.
+        // Read-lock fast path (Performance Gate P1): O(log N) kind index, zero write lock,
+        // and zero adapter allocations on warm lookups.
         {
             let guard = self.state.read().unwrap_or_else(PoisonError::into_inner);
-            let bundle_id = find_bundle_for(&guard, name, &kind_of)?;
+            let bundle_id = find_bundle_for(&guard, slot, name, &has_role)?;
             let key = effective_key(&guard, &bundle_id, context)?;
             if let Some(found) = get(&guard, &key) {
                 return Some(found);
             }
         }
         let mut guard = self.state.write().unwrap_or_else(PoisonError::into_inner);
-        let bundle_id = find_bundle_for(&guard, name, &kind_of)?;
+        let bundle_id = find_bundle_for(&guard, slot, name, &has_role)?;
         let key = effective_key(&guard, &bundle_id, context)?;
         ensure_context_entry(&mut guard, &bundle_id, &key.1)?;
         get(&guard, &key)
@@ -390,19 +424,16 @@ impl Roles {
 
 fn find_bundle_for(
     state: &RoleState,
+    slot: RoleKindSlot,
     name: &str,
-    kind_of: impl Fn(&BundleRoleTemplate) -> Option<&str>,
+    has_role: impl Fn(&BundleRoleTemplate) -> bool,
 ) -> Option<String> {
     if let Some(tpl) = state.templates.get(name)
-        && kind_of(tpl).is_some()
+        && has_role(tpl)
     {
         return Some(name.to_owned());
     }
-    state
-        .templates
-        .iter()
-        .find(|(_, tpl)| kind_of(tpl) == Some(name))
-        .map(|(id, _)| id.clone())
+    state.kind_index.get(&(slot, name.to_owned())).cloned()
 }
 
 fn effective_key(
@@ -547,6 +578,28 @@ fn register_entry(state: &mut RoleState, installed: &Installed, forbidden: &Forb
         .get(&id)
         .is_some_and(|t| t.trust != installed.trust);
     state.templates.insert(id.clone(), tpl.clone());
+    state.kind_index.retain(|_, b| b != &id);
+    if let Some(r) = &tpl.ticket {
+        state
+            .kind_index
+            .insert((RoleKindSlot::Ticket, r.describe.kind.clone()), id.clone());
+    }
+    if let Some(r) = &tpl.code {
+        state
+            .kind_index
+            .insert((RoleKindSlot::Code, r.describe.kind.clone()), id.clone());
+    }
+    if let Some(r) = &tpl.registry {
+        state.kind_index.insert(
+            (RoleKindSlot::Registry, r.describe.kind.clone()),
+            id.clone(),
+        );
+    }
+    if let Some(r) = &tpl.ingress {
+        state
+            .kind_index
+            .insert((RoleKindSlot::Ingress, r.describe.kind.clone()), id.clone());
+    }
     let mut contexts: Vec<ContextId> = state
         .sessions
         .keys()
@@ -562,12 +615,17 @@ fn register_entry(state: &mut RoleState, installed: &Installed, forbidden: &Forb
         contexts.push(ContextId::default());
     }
     for ctx in contexts {
-        if let Some(session) = ensure_context_entry(state, &id, &ctx) {
-            let effective_ctx = if tpl.context_isolated {
-                ctx.clone()
-            } else {
-                ContextId::default()
-            };
+        let effective_ctx = if tpl.context_isolated {
+            ctx.clone()
+        } else {
+            ContextId::default()
+        };
+        let existed = state
+            .sessions
+            .contains_key(&(id.clone(), effective_ctx.clone()));
+        if let Some(session) = ensure_context_entry(state, &id, &ctx)
+            && existed
+        {
             install_adapters(state, &(id.clone(), effective_ctx), &tpl, &session);
         }
     }

@@ -53,9 +53,18 @@ impl WaitEvidence {
 }
 
 #[derive(Debug)]
+struct ActiveWait {
+    id: u64,
+    slept_at_start: SignedDuration,
+    evidence: WaitEvidence,
+}
+
+#[derive(Debug)]
 struct BudgetState {
     deadline: Timestamp,
-    wait: Option<WaitEvidence>,
+    slept: SignedDuration,
+    next_wait_id: u64,
+    waits: Vec<ActiveWait>,
 }
 
 /// One attempt's shared awake-time deadline and live pre-abort wait evidence slot.
@@ -73,7 +82,8 @@ impl fmt::Debug for AttemptBudget {
             .field("dispatched_at", &self.dispatched_at)
             .field("timeout", &self.timeout)
             .field("deadline", &state.deadline)
-            .field("wait", &state.wait)
+            .field("slept", &state.slept)
+            .field("wait", &state.waits.last().map(|w| &w.evidence))
             .finish()
     }
 }
@@ -88,7 +98,9 @@ impl AttemptBudget {
             clock: None,
             state: Mutex::new(BudgetState {
                 deadline,
-                wait: None,
+                slept: SignedDuration::ZERO,
+                next_wait_id: 0,
+                waits: Vec::new(),
             }),
         })
     }
@@ -107,7 +119,9 @@ impl AttemptBudget {
             clock: Some(clock),
             state: Mutex::new(BudgetState {
                 deadline,
-                wait: None,
+                slept: SignedDuration::ZERO,
+                next_wait_id: 0,
+                waits: Vec::new(),
             }),
         })
     }
@@ -136,6 +150,7 @@ impl AttemptBudget {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if span > SignedDuration::ZERO {
             state.deadline = state.deadline.checked_add(span).unwrap_or(state.deadline);
+            state.slept = state.slept.saturating_add(span);
         }
         state.deadline
     }
@@ -170,34 +185,59 @@ impl AttemptBudget {
         now >= self.deadline()
     }
 
-    /// Records `evidence` as the active wait stage and returns a guard that restores the
-    /// previous stage on drop.
+    /// Records `evidence` under a unique token and returns a guard that removes only its own
+    /// entry on drop, so overlapping or out-of-order concurrent calls never corrupt each other.
     pub fn enter_wait(self: &Arc<Self>, evidence: WaitEvidence) -> WaitGuard {
-        let previous = {
+        let id = {
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            state.wait.replace(evidence)
+            state.next_wait_id = state.next_wait_id.wrapping_add(1);
+            let id = state.next_wait_id;
+            let slept_at_start = state.slept;
+            state.waits.push(ActiveWait {
+                id,
+                slept_at_start,
+                evidence,
+            });
+            id
         };
         WaitGuard {
             budget: Some(Arc::clone(self)),
-            previous,
+            id,
         }
     }
 
-    /// Returns a snapshot of the active wait stage, if any.
+    /// Returns a snapshot of the most recent active wait stage, if any.
     pub fn wait_evidence(&self) -> Option<WaitEvidence> {
         self.state
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .wait
-            .clone()
+            .waits
+            .last()
+            .map(|w| w.evidence.clone())
+    }
+
+    /// Returns the most recent active wait stage together with awake wait duration at `now`
+    /// (excluding any host sleep recorded since that stage began).
+    pub fn wait_waited_awake(&self, now: Timestamp) -> Option<(WaitEvidence, SignedDuration)> {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let active = state.waits.last()?;
+        let slept_during = state.slept.saturating_sub(active.slept_at_start);
+        let raw = active.evidence.waited(now);
+        let awake = raw.saturating_sub(slept_during);
+        let awake = if awake < SignedDuration::ZERO {
+            SignedDuration::ZERO
+        } else {
+            awake
+        };
+        Some((active.evidence.clone(), awake))
     }
 }
 
-/// Restores the prior wait stage on drop (including cancellation or panic).
+/// Removes its own wait entry on drop (including cancellation, unwind, or out-of-order end).
 #[derive(Debug)]
 pub struct WaitGuard {
     budget: Option<Arc<AttemptBudget>>,
-    previous: Option<WaitEvidence>,
+    id: u64,
 }
 
 impl WaitGuard {
@@ -205,7 +245,7 @@ impl WaitGuard {
     pub fn none() -> Self {
         Self {
             budget: None,
-            previous: None,
+            id: 0,
         }
     }
 }
@@ -214,7 +254,9 @@ impl Drop for WaitGuard {
     fn drop(&mut self) {
         if let Some(budget) = self.budget.take() {
             let mut state = budget.state.lock().unwrap_or_else(PoisonError::into_inner);
-            state.wait = self.previous.take();
+            if let Some(pos) = state.waits.iter().rposition(|w| w.id == self.id) {
+                state.waits.remove(pos);
+            }
         }
     }
 }
@@ -312,8 +354,22 @@ mod tests {
 
     use super::*;
 
+    struct YieldOnce(bool);
+
+    impl Future for YieldOnce {
+        type Output = ();
+        fn poll(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<()> {
+            if self.0 {
+                Poll::Ready(())
+            } else {
+                self.0 = true;
+                Poll::Pending
+            }
+        }
+    }
+
     #[test]
-    fn budget_tracks_sleep_extension_remaining_and_nested_wait_evidence() {
+    fn budget_tracks_sleep_extension_awake_wait_and_overlapping_guards() {
         let base = Timestamp::from_second(1_700_000_000).unwrap();
         let now_secs = Arc::new(AtomicI64::new(1_700_000_000));
         let clock_secs = Arc::clone(&now_secs);
@@ -329,58 +385,82 @@ mod tests {
         now_secs.store(1_700_000_004, Ordering::SeqCst);
         assert_eq!(budget.remaining_now(), Some(Duration::from_secs(11)));
 
-        // Host sleep extends deadline by 60s.
-        let extended = budget.extend_for_sleep(SignedDuration::from_secs(60));
-        assert_eq!(extended, Timestamp::from_second(1_700_000_075).unwrap());
-        assert_eq!(budget.remaining_now(), Some(Duration::from_secs(71)));
-
-        let outer = budget.enter_wait(WaitEvidence {
+        let guard_a = budget.enter_wait(WaitEvidence {
             bundle: "vsware".into(),
             role: "ticket".into(),
             method: "ticket.resolve".into(),
             stage: "link".into(),
             started_at: Timestamp::from_second(1_700_000_004).unwrap(),
         });
-        assert_eq!(budget.wait_evidence().unwrap().stage, "link");
-        {
-            let _inner = budget.enter_wait(WaitEvidence {
-                bundle: "vsware".into(),
-                role: "ticket".into(),
-                method: "ticket.resolve".into(),
-                stage: "reply".into(),
-                started_at: Timestamp::from_second(1_700_000_006).unwrap(),
-            });
-            assert_eq!(budget.wait_evidence().unwrap().stage, "reply");
-            assert_eq!(
-                budget
-                    .wait_evidence()
-                    .unwrap()
-                    .waited_ms(Timestamp::from_second(1_700_000_009).unwrap()),
-                3_000
-            );
-        }
-        assert_eq!(budget.wait_evidence().unwrap().stage, "link");
-        drop(outer);
+        let guard_b = budget.enter_wait(WaitEvidence {
+            bundle: "vsware".into(),
+            role: "ticket".into(),
+            method: "ticket.read".into(),
+            stage: "reply".into(),
+            started_at: Timestamp::from_second(1_700_000_006).unwrap(),
+        });
+        // Host sleeps 60 s while guard_b is waiting; awake wait time must exclude the 60 s sleep.
+        let extended = budget.extend_for_sleep(SignedDuration::from_secs(60));
+        assert_eq!(extended, Timestamp::from_second(1_700_000_075).unwrap());
+        let (ev, awake_waited) = budget
+            .wait_waited_awake(Timestamp::from_second(1_700_000_069).unwrap())
+            .expect("active wait");
+        assert_eq!(ev.stage, "reply");
+        assert_eq!(awake_waited, SignedDuration::from_secs(3));
+
+        // Dropping guard_a BEFORE guard_b (out-of-order) must keep guard_b active and never
+        // resurrect guard_a when guard_b later drops.
+        drop(guard_a);
+        assert_eq!(budget.wait_evidence().unwrap().stage, "reply");
+        drop(guard_b);
         assert!(budget.wait_evidence().is_none());
     }
 
     #[test]
-    fn scoped_budget_future_installs_and_restores_thread_local_across_polls() {
+    fn scoped_budget_future_survives_yield_cross_thread_migration_and_panic_unwind() {
         let base = Timestamp::from_second(1_700_000_000).unwrap();
         let budget = AttemptBudget::new(base, SignedDuration::from_secs(10));
         assert!(current_attempt_budget().is_none());
 
-        let mut fut = with_attempt_budget(Arc::clone(&budget), async {
-            let active = current_attempt_budget().expect("scoped budget active inside future");
+        let mut fut = Box::pin(with_attempt_budget(Arc::clone(&budget), async move {
+            let active = current_attempt_budget().expect("budget active on poll 1");
             assert_eq!(active.timeout(), SignedDuration::from_secs(10));
             let _guard = enter_wait_if_active("pack", "ticket", "ticket.read", "reply", || base);
-            assert_eq!(active.wait_evidence().unwrap().stage, "reply");
+            YieldOnce(false).await;
+            let active2 = current_attempt_budget().expect("budget active after migration");
+            assert_eq!(active2.timeout(), SignedDuration::from_secs(10));
+            assert_eq!(active2.wait_evidence().unwrap().stage, "reply");
             42
-        });
+        }));
 
         let waker = Waker::noop();
         let mut cx = Context::from_waker(waker);
-        assert_eq!(Pin::new(&mut fut).poll(&mut cx), Poll::Ready(42));
+        assert_eq!(fut.as_mut().poll(&mut cx), Poll::Pending);
+        assert!(current_attempt_budget().is_none());
+        assert_eq!(budget.wait_evidence().unwrap().stage, "reply");
+
+        // Migrate the suspended future to another OS thread and poll to completion.
+        let out = std::thread::spawn(move || {
+            let waker = Waker::noop();
+            let mut cx = Context::from_waker(waker);
+            fut.as_mut().poll(&mut cx)
+        })
+        .join()
+        .expect("join thread");
+        assert_eq!(out, Poll::Ready(42));
+        assert!(budget.wait_evidence().is_none());
+
+        // Panic inside a polled future must restore TLS cleanly and drop WaitGuard.
+        let mut panicking = Box::pin(with_attempt_budget(Arc::clone(&budget), async move {
+            let _guard = enter_wait_if_active("pack", "ticket", "ticket.read", "send", || base);
+            panic!("boom");
+        }));
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let waker = Waker::noop();
+            let mut cx = Context::from_waker(waker);
+            let _ = panicking.as_mut().poll(&mut cx);
+        }));
+        assert!(caught.is_err());
         assert!(current_attempt_budget().is_none());
         assert!(budget.wait_evidence().is_none());
     }
