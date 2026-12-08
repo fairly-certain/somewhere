@@ -7,6 +7,7 @@
 
 mod awake;
 mod bulkhead;
+mod bundle_resilience_p0;
 mod driver;
 mod foundation;
 mod full;
