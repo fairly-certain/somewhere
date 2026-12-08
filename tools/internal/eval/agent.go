@@ -106,7 +106,7 @@ func (c MCPClient) rpc(ctx context.Context, method string, params map[string]any
 		} `json:"error"`
 	}
 	if err := json.Unmarshal(data, &out); err != nil {
-		return nil, fmt.Errorf("%s answered %d with %q", method, response.StatusCode, data) //nolint:gocritic // debt(cause): drops the RPC answer's decode error
+		return nil, fmt.Errorf("%s answered %d with %q: %w", method, response.StatusCode, data, err)
 	}
 	if out.Error != nil {
 		return nil, fmt.Errorf("%s: %s (%d)", method, out.Error.Message, out.Error.Code)

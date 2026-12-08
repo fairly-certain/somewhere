@@ -21,6 +21,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/atomicfile"
 )
 
 // Line is one measurement of one metric in one run.
@@ -423,7 +425,7 @@ func WriteThresholds(path string, th Thresholds) error {
 		buf.WriteByte('\n')
 	}
 	buf.WriteString("}\n")
-	return os.WriteFile(path, buf.Bytes(), 0o600) //nolint:forbidigo // debt(files): writes the scorecard thresholds file
+	return atomicfile.Write(path, buf.Bytes(), 0o644, 0o755)
 }
 
 // judged is the line of one key that a check holds to its limit, with every value the key's

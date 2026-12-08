@@ -214,7 +214,7 @@ func (r *Registry) selectMachineInputs(ctx context.Context, tx *sql.Tx, spec Mac
 		}
 		bundle, err := runtimeimage.ReadBundle(filepath.Join(r.directory, "artifacts", object), input.kind)
 		if err != nil {
-			return Machine{}, fmt.Errorf("%w: retained %s manifest cannot be checked", ErrDefinitionArtifacts, input.kind) //nolint:gocritic // debt(cause): drops the ReadBundle error of the retained manifest
+			return Machine{}, fmt.Errorf("%w: retained %s manifest cannot be checked: %w", ErrDefinitionArtifacts, input.kind, err)
 		}
 		description = bundle.Description()
 		if description.ManifestSHA256 != input.sha || description.Architecture != runtime.GOARCH {

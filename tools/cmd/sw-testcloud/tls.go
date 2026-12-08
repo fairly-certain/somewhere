@@ -16,6 +16,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/atomicfile"
 )
 
 // ensureTLS makes the cloud's root and its server certificate on the first start and loads
@@ -92,7 +94,7 @@ func makeCertificates(caPath, certPath, keyPath string) error {
 }
 
 func writePEM(path, kind string, der []byte, mode os.FileMode) error {
-	return os.WriteFile(path, pem.EncodeToMemory(&pem.Block{Type: kind, Bytes: der}), mode) //nolint:forbidigo // debt(files): writes the test cloud's PEM files with no fsync
+	return atomicfile.Write(path, pem.EncodeToMemory(&pem.Block{Type: kind, Bytes: der}), mode, 0o700)
 }
 
 // ensureToken writes a random bearer token on the first start and reads it on every start.
@@ -106,5 +108,5 @@ func ensureToken(dir string) (string, error) {
 		return "", err
 	}
 	token := "tc_" + hex.EncodeToString(raw)
-	return token, os.WriteFile(path, []byte(token+"\n"), 0o600) //nolint:forbidigo // debt(files): writes the test cloud's token with no fsync
+	return token, atomicfile.Write(path, []byte(token+"\n"), 0o600, 0o700)
 }

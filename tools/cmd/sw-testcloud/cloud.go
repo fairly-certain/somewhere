@@ -20,6 +20,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/atomicfile"
 )
 
 // keptFor is how long the cloud keeps a write's record under its Idempotency-Key.
@@ -100,11 +102,7 @@ func (c *cloud) save() error {
 	if err != nil {
 		return err
 	}
-	next := c.path + ".next"
-	if err := os.WriteFile(next, text, 0o600); err != nil { //nolint:forbidigo // debt(files): stages the test cloud's state with no fsync
-		return err
-	}
-	return os.Rename(next, c.path) //nolint:forbidigo // debt(files): hand-rolled rename of the test cloud's state, no fsync
+	return atomicfile.Write(c.path, text, 0o600, 0o700)
 }
 
 type failure struct {

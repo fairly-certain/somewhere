@@ -421,7 +421,7 @@ func (n nativeLauncher) Start(ctx context.Context, attempt LaunchAttempt) error 
 	}
 	_, err = n.runner.Run(ctx, runner.Command{Name: "/usr/bin/systemctl", Args: []string{"start", "--", attempt.Plan.UnitName}, Env: map[string]string{"LC_ALL": "C"}})
 	if err != nil {
-		return errors.New("unit activation result is uncertain") //nolint:gocritic // debt(cause): drops the systemctl start error of the unit
+		return fmt.Errorf("unit activation result is uncertain: %w", err)
 	}
 	return nil
 }

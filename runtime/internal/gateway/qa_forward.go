@@ -18,7 +18,7 @@ func (s Service) EnsureDatabaseForward(ctx context.Context) error {
 	forward := fmt.Sprintf("%s:%s:%d", s.databaseForwardAddress(), s.Config.DatabaseHost, s.Config.DatabasePort)
 	_, err := s.Runner.Run(ctx, runner.Command{Name: "ssh", Args: []string{"-S", s.socket(), "-O", "forward", "-L", forward, s.Config.MacSSHTarget}})
 	if err != nil {
-		return errors.New("the Somewhere gateway cannot bind the approved database forwarding destination") //nolint:gocritic // debt(cause): drops the ssh -O forward error
+		return fmt.Errorf("the Somewhere gateway cannot bind the approved database forwarding destination: %w", err)
 	}
 	return nil
 }

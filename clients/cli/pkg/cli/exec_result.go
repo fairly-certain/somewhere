@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/atomicfile"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/clierror"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/version"
 )
@@ -79,7 +80,7 @@ func writeExecResult(file string, record execResultRecord, warn func(string)) {
 		return
 	}
 	if file != "" {
-		if err := os.WriteFile(file, append(data, '\n'), 0o600); err != nil { //nolint:forbidigo // debt(files): writes the exec result file the caller named
+		if err := atomicfile.Write(file, append(data, '\n'), 0o600, 0o755); err != nil {
 			warn("sw: could not write the exec result to " + file + ": " + err.Error())
 		}
 	}

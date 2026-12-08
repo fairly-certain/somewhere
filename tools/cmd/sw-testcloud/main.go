@@ -25,6 +25,8 @@ import (
 	"path/filepath"
 	"syscall"
 	"time"
+
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/atomicfile"
 )
 
 func main() {
@@ -66,7 +68,7 @@ func run(args []string) error {
 	if err != nil {
 		return err
 	}
-	if err := os.WriteFile(filepath.Join(*dir, "address"), []byte(listener.Addr().String()+"\n"), 0o600); err != nil { //nolint:forbidigo // debt(files): the gate polls this address file and can read it half-written
+	if err := atomicfile.Write(filepath.Join(*dir, "address"), []byte(listener.Addr().String()+"\n"), 0o600, 0o700); err != nil {
 		return err
 	}
 	server := &http.Server{

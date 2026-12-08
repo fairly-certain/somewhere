@@ -280,7 +280,7 @@ func (o *operator) restoreBuildRoute(ctx context.Context, plan baseinputs.BuildP
 	}
 	service := gateway.New(runner.ExecRunner{}, o.intent.Settings.Gateway)
 	if err := service.HTTPProbe(ctx, plan.Spec.GuestSettings["network.proget_probe_url"], proxy); err != nil {
-		return errors.New("restore the original approved package route before resuming this base build") //nolint:gocritic // debt(cause): drops the package route HTTP probe error
+		return fmt.Errorf("restore the original approved package route before resuming this base build: %w", err)
 	}
 	return nil
 }

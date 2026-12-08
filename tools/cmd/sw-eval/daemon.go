@@ -22,6 +22,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/atomicfile"
 	"github.com/fairly-certain/somewhere/tools/internal/eval"
 )
 
@@ -217,7 +218,7 @@ func (s *scratch) write() error {
 		filepath.Join(configDir, "saved-approvals.yaml"):  savedApprovals,
 	}
 	for path, text := range files {
-		if err := os.WriteFile(path, []byte(text), 0o600); err != nil { //nolint:forbidigo // debt(files): writes the eval daemon's configuration files
+		if err := atomicfile.Write(path, []byte(text), 0o600, 0o700); err != nil {
 			return err
 		}
 	}

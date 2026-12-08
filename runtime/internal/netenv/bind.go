@@ -35,7 +35,7 @@ func BoundDialer(name string) func(ctx context.Context, network, address string)
 	return func(ctx context.Context, network, address string) (net.Conn, error) {
 		iface, err := net.InterfaceByName(name)
 		if err != nil {
-			return nil, fmt.Errorf("work tunnel %s is not available", name) //nolint:gocritic // debt(cause): preserves stable work-tunnel unavailability message
+			return nil, fmt.Errorf("work tunnel %s is not available: %w", name, err)
 		}
 		dialer := net.Dialer{Timeout: 10 * time.Second, Control: func(ctrlNet, ctrlAddr string, raw syscall.RawConn) error {
 			return bindInterface(ctrlNet, ctrlAddr, raw, iface)

@@ -149,7 +149,7 @@ func (n nativeIdentities) Create(ctx context.Context, identity HostIdentity) err
 	}
 	_, err = n.runner.Run(ctx, runner.Command{Name: "/usr/sbin/useradd", Args: []string{"--system", "--no-user-group", "--uid", strconv.FormatUint(uint64(identity.UID), 10), "--gid", strconv.FormatUint(uint64(identity.GID), 10), "--no-create-home", "--home-dir", "/nonexistent", "--shell", "/usr/sbin/nologin", "--password", "!", "--comment", identityMarker(identity), "--", identity.Name}, Env: map[string]string{"LC_ALL": "C"}})
 	if err != nil {
-		return errors.New("cannot create the reserved machine account; retain numeric allocation and matching group for retry") //nolint:gocritic // debt(cause): drops the useradd error
+		return fmt.Errorf("cannot create the reserved machine account; retain numeric allocation and matching group for retry: %w", err)
 	}
 	return nil
 }

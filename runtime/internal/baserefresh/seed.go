@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/assets"
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/atomicfile"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/runner"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/version"
 	"github.com/fairly-certain/somewhere/runtime/internal/baseinputs"
@@ -274,7 +275,7 @@ func (o *seedOperator) installBundle(ctx context.Context, c machined.GenerationC
 		return err
 	}
 	configuration := o.directory("guest-config.toml")
-	if err := os.WriteFile(configuration, []byte(o.intent.Settings.Retained.GuestDocument), 0o600); err != nil { //nolint:forbidigo // debt(files): writes the seed's guest-config.toml
+	if err := atomicfile.Write(configuration, []byte(o.intent.Settings.Retained.GuestDocument), 0o600, 0o700); err != nil {
 		return err
 	}
 	if err := o.client.PushFile(ctx, c.Machine.ID, configuration, home+"/.config/somewhere/config.toml", 0o600); err != nil {
@@ -300,7 +301,7 @@ func (o *seedOperator) installBundle(ctx context.Context, c machined.GenerationC
 		if err != nil {
 			return err
 		}
-		return os.WriteFile(target, data, 0o600) //nolint:forbidigo // debt(files): writes a seed bundle file
+		return atomicfile.Write(target, data, 0o600, 0o700)
 	}); err != nil {
 		return err
 	}

@@ -17,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/atomicfile"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/clierror"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/config"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/contract"
@@ -846,7 +847,7 @@ func copyDaemonCompanions(srcDir, dstDir string) error {
 		if err != nil {
 			return err
 		}
-		if err := os.WriteFile(dst, raw, 0o755); err != nil { /* #nosec G306 G703 -- executable companion beside forged in its versioned directory. */ //nolint:forbidigo // debt(files): mirrors forged's own unstaged binary install beside it
+		if err := atomicfile.Write(dst, raw, 0o755, 0o755); err != nil { // #nosec G306 G703 -- executable companion beside forged in its versioned directory.
 			return err
 		}
 	}
@@ -898,7 +899,7 @@ func (s daemonSetup) keep(ctx context.Context, path, buildVersion string) (strin
 		return "", err
 	}
 	defer func() { _ = os.RemoveAll(stage) }()
-	if err := os.WriteFile(filepath.Join(stage, "swd"), data, 0o755); err != nil { /* #nosec G306 G703 -- the executable build the owner offered, written under a fresh stage directory. */ //nolint:forbidigo // debt(files): writes the offered forged binary with no fsync before the directory rename
+	if err := atomicfile.Write(filepath.Join(stage, "swd"), data, 0o755, 0o755); err != nil { // #nosec G306 G703 -- the executable build the owner offered, written under a fresh stage directory.
 		return "", err
 	}
 	if err := copyDaemonCompanions(filepath.Dir(path), stage); err != nil {
@@ -1042,10 +1043,7 @@ WantedBy=default.target
 // writePrivateFile writes a file systemd --user reads as its owner, so with no group or
 // world bit, as the sleep schedule's units are written.
 func writePrivateFile(path, content string) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil { // #nosec G301 -- systemd's own unit directory.
-		return err
-	}
-	return os.WriteFile(path, []byte(content), 0o600) //nolint:forbidigo // debt(files): writes a private daemon file
+	return atomicfile.Write(path, []byte(content), 0o600, 0o755)
 }
 
 // hasExistingProviderConfig reports whether ~/.config/somewhere/config.{toml,yaml}

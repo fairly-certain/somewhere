@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"os"
@@ -246,7 +247,7 @@ func stopGroup(group int, grace time.Duration) {
 func guestCommand(ctx context.Context, request Request) (*exec.Cmd, error) {
 	account, err := user.Lookup(request.User)
 	if err != nil {
-		return nil, errors.New("guest login user is unavailable") //nolint:gocritic // debt(cause): drops the guest login user lookup error
+		return nil, fmt.Errorf("guest login user is unavailable: %w", err)
 	}
 	uid, err := strconv.ParseUint(account.Uid, 10, 32)
 	if err != nil {

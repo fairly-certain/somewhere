@@ -104,7 +104,7 @@ func checkRuntimeBuildNetwork(ctx context.Context, plan baseinputs.BuildPlan) er
 	}
 	service := gateway.New(runner.ExecRunner{}, gateway.Config{})
 	if err := service.HTTPProbe(ctx, plan.Spec.GuestSettings["network.proget_probe_url"], proxy); err != nil {
-		return errors.New("approved base build route cannot reach private packages; restore the Forge gateway before retrying") //nolint:gocritic // debt(cause): drops the private package route probe error
+		return fmt.Errorf("approved base build route cannot reach private packages; restore the Forge gateway before retrying: %w", err)
 	}
 	return nil
 }

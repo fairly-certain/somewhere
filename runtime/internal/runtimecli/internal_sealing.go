@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -47,7 +48,7 @@ func newInternalInspectSealingInputs() *cobra.Command {
 		decoder.DisallowUnknownFields()
 		var inputs baseseal.Inputs
 		if err := decoder.Decode(&inputs); err != nil {
-			return errors.New("invalid public sealing request") //nolint:gocritic // debt(cause): drops the sealing request decode error
+			return fmt.Errorf("invalid public sealing request: %w", err)
 		}
 		if err := decoder.Decode(new(any)); !errors.Is(err, io.EOF) {
 			return errors.New("invalid public sealing request")

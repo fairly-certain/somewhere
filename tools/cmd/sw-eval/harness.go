@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/atomicfile"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/capability"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/cli"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/config"
@@ -230,7 +231,7 @@ func (h harness) model(ctx context.Context, s *scratch, task eval.Task, surface,
 	var output bytes.Buffer
 	command.Stdout, command.Stderr = &output, &output
 	runErr := command.Run()
-	if err := os.WriteFile(filepath.Join(dir, "hook-output.txt"), output.Bytes(), 0o600); err != nil { //nolint:forbidigo // debt(files): writes the trial's hook output
+	if err := atomicfile.Write(filepath.Join(dir, "hook-output.txt"), output.Bytes(), 0o600, 0o700); err != nil {
 		return nil, err
 	}
 	data, err := os.ReadFile(reportPath) // #nosec G304 -- the report path the harness named.

@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/atomicfile"
 	"github.com/fairly-certain/somewhere/tools/internal/lane"
 )
 
@@ -205,11 +206,7 @@ func (s state) writeInProgress(p inProgress) error {
 	if err != nil {
 		return err
 	}
-	tmp := s.path(inProgressFile + ".tmp")
-	if err := os.WriteFile(tmp, append(data, '\n'), 0o600); err != nil { //nolint:forbidigo // debt(files): hand-rolled staging of the land queue's in-progress record
-		return err
-	}
-	return os.Rename(tmp, s.path(inProgressFile)) //nolint:forbidigo // debt(files): hand-rolled rename of the land queue's in-progress record
+	return atomicfile.Write(s.path(inProgressFile), append(data, '\n'), 0o600, 0o700)
 }
 
 // readInProgress reads land-in-progress.json; ok is false when there is none.

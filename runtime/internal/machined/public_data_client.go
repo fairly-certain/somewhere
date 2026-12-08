@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"slices"
@@ -106,7 +107,7 @@ func (c *Client) RunPublicData(ctx context.Context, id string, password func() (
 			boot = message.GuestBootID
 			value, err := password()
 			if err != nil {
-				return empty, errors.New("cannot resolve the selected temporary QA credential") //nolint:gocritic // debt(cause): drops the temporary QA credential lookup error
+				return empty, fmt.Errorf("cannot resolve the selected temporary QA credential: %w", err)
 			}
 			if basework.WriteDataCredential(stream, value) != nil || stream.CloseWrite() != nil {
 				return empty, errors.New("temporary QA credential delivery failed")

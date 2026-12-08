@@ -3,6 +3,7 @@ package machined
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"strconv"
 	"strings"
@@ -40,7 +41,7 @@ func (n nativeResolver) observe(ctx context.Context, plan NetworkResolverPlan, t
 	defer func() { _ = conn.Close() }()
 	account, err := n.runner.Run(ctx, runner.Command{Name: "/usr/bin/getent", Args: []string{"passwd", "systemd-resolve"}, Env: map[string]string{"LC_ALL": "C"}})
 	if err != nil {
-		return NetworkResolverObservation{}, errors.New("the host systemd-resolve service account is unavailable") //nolint:gocritic // debt(cause): drops the getent systemd-resolve error
+		return NetworkResolverObservation{}, fmt.Errorf("the host systemd-resolve service account is unavailable: %w", err)
 	}
 	fields := strings.Split(strings.TrimSpace(string(account.Stdout)), ":")
 	if len(fields) != 7 || fields[0] != "systemd-resolve" {

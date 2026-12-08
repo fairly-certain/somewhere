@@ -203,7 +203,7 @@ func (c *Client) do(request *http.Request, client *http.Client, target any) (err
 	if response.StatusCode != http.StatusOK {
 		var result apiError
 		if err := decoder.Decode(&result); err != nil {
-			return fmt.Errorf("host runtime returned HTTP %d", response.StatusCode) //nolint:gocritic // debt(cause): drops the host runtime response decode error
+			return fmt.Errorf("host runtime returned HTTP %d: %w", response.StatusCode, err)
 		}
 		return &RuntimeError{Status: response.StatusCode, Code: result.Code, Message: result.Message, Step: result.Step, Detail: result.Detail}
 	}
