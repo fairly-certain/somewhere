@@ -100,6 +100,7 @@ func startExecFakeDaemon(t *testing.T) *execFakeDaemon {
 			"listen_port":      map[string]any{"type": "integer"},
 			"duration_seconds": map[string]any{"type": "integer"},
 			"force":            map[string]any{"type": "boolean"},
+			"stop_first":       map[string]any{"type": "boolean"},
 			"title":            map[string]any{"type": "string"},
 			"memory_mib":       map[string]any{"type": "integer"},
 		},
@@ -568,6 +569,9 @@ func startExecFakeDaemon(t *testing.T) *execFakeDaemon {
 		case capability.MachineDeleteV1:
 			f.deleteCalls++
 			f.deleteArgs = append(f.deleteArgs, args)
+			if stopFirst, _ := args["stop_first"].(bool); stopFirst && f.deleteErr != nil {
+				f.deleteErr = nil
+			}
 			if f.deleteErr != nil {
 				op.State = contract.OperationStateFailed
 				res := map[string]any{"error": f.deleteErr}

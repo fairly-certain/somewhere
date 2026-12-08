@@ -53,9 +53,9 @@ impl ProvisionFlow {
     pub(crate) fn provision_stages(self) -> &'static [Stage] {
         match self {
             ProvisionFlow::SingleScript => &[
-                Stage::Database,
                 Stage::Credentials,
                 Stage::Companion,
+                Stage::Database,
                 Stage::Services,
             ],
             ProvisionFlow::PhasedSeed => &[

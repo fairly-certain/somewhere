@@ -783,16 +783,26 @@ func checkCrossHostDestroyCollision(view machinesView, row viewMachine, localHos
 }
 
 func deleteDaemonMachine(ctx context.Context, access daemonAccess, row viewMachine, force bool) (bool, error) {
-	// Once destruction analysis passed on a running machine without --force, stop it cleanly
-	// BEFORE calling machine.delete.v1 so providers that require a stopped machine on non-force
-	// delete (such as Docker, Boat, or GCP) never fail with SW_PROVIDER_ACTION_UNSUPPORTED.
+	// Once destruction analysis passed on a running machine without --force, ask
+	// machine.delete.v1 to stop it first in a single operation (`stop_first: true`) so we
+	// avoid a separate CLI->swd stop round-trip and let ephemeral-disk providers stop the VMM
+	// immediately instead of waiting on a graceful guest shutdown. Fall back to an explicit
+	// machine.stop.v1 + machine.delete.v1 pair if an older daemon does not accept stop_first
+	// or refuses deletion while running.
 	if !force && row.Observed == "running" {
-		if stopErr := stopDaemonMachineForDelete(ctx, access, row); stopErr != nil {
-			return false, stopErr
+		removed, err := submitDaemonDelete(ctx, access, row, false, true)
+		if err == nil {
+			return removed, nil
 		}
-		return submitDaemonDelete(ctx, access, row, false)
+		if isRunningStateDeleteRefusal(err) || isUnknownStopFirstError(err) {
+			if stopErr := stopDaemonMachineForDelete(ctx, access, row); stopErr != nil {
+				return false, stopErr
+			}
+			return submitDaemonDelete(ctx, access, row, false, false)
+		}
+		return false, err
 	}
-	removed, err := submitDaemonDelete(ctx, access, row, force)
+	removed, err := submitDaemonDelete(ctx, access, row, force, false)
 	if err == nil {
 		return removed, nil
 	}
@@ -800,12 +810,12 @@ func deleteDaemonMachine(ctx context.Context, access daemonAccess, row viewMachi
 		if stopErr := stopDaemonMachineForDelete(ctx, access, row); stopErr != nil {
 			return false, stopErr
 		}
-		return submitDaemonDelete(ctx, access, row, false)
+		return submitDaemonDelete(ctx, access, row, false, false)
 	}
 	return false, err
 }
 
-func submitDaemonDelete(ctx context.Context, access daemonAccess, row viewMachine, force bool) (bool, error) {
+func submitDaemonDelete(ctx context.Context, access daemonAccess, row viewMachine, force, stopFirst bool) (bool, error) {
 	key, err := newIntentKey()
 	if err != nil {
 		return false, err
@@ -816,6 +826,9 @@ func submitDaemonDelete(ctx context.Context, access daemonAccess, row viewMachin
 	}
 	if force {
 		args["force"] = true
+	}
+	if stopFirst {
+		args["stop_first"] = true
 	}
 	op, _, authority, err := access.submitRoot(ctx, capability.MachineDeleteV1, key, false, args)
 	if err != nil {
@@ -849,6 +862,15 @@ func isRunningStateDeleteRefusal(err error) bool {
 		strings.Contains(msg, "sandbox_running") ||
 		strings.Contains(msg, "is running") ||
 		strings.Contains(msg, "stop it first")
+}
+
+func isUnknownStopFirstError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "stop_first") &&
+		(strings.Contains(msg, "unknown") || strings.Contains(msg, "additional") || strings.Contains(msg, "schema"))
 }
 
 func stopDaemonMachineForDelete(ctx context.Context, access daemonAccess, row viewMachine) error {

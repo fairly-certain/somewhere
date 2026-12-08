@@ -73,6 +73,30 @@ fn is_shell_identifier(key: &str) -> bool {
     bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
+fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(n & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
 /// Drops assignments whose key is not a valid POSIX shell identifier so guest login shells
 /// never echo a secret line on syntax error.
 pub(crate) fn sanitise_env_bytes(raw: &[u8]) -> (Vec<u8>, Vec<String>) {
@@ -146,7 +170,7 @@ pub(crate) async fn run_credentials(
         });
     }
     let guest_home = profile.guest_home();
-    let mut pushed: Vec<String> = Vec::new();
+    let mut to_push: Vec<(String, String, u32, Vec<u8>)> = Vec::new();
     for file in default_credential_files(profile) {
         if file.agent && request.no_agent_credentials {
             continue;
@@ -168,17 +192,50 @@ pub(crate) async fn run_credentials(
             raw
         };
         let remote = format!("{guest_home}/{}", file.guest);
-        guest_io::push_file(
+        to_push.push((file.guest.to_owned(), remote, file.mode, bytes));
+    }
+    let mut pushed: Vec<String> = Vec::with_capacity(to_push.len());
+    if to_push.len() == 1 {
+        let (guest, remote, mode, bytes) = to_push.into_iter().next().expect("single item");
+        guest_io::push_file(executor, op, &request.machine, &remote, mode, bytes, true).await?;
+        pushed.push(guest);
+    } else if to_push.len() > 1 {
+        // Batch all credential files into one credential-channel exec using one base64-encoded
+        // line per file so pushing 5-6 files incurs one guest round-trip instead of six with zero
+        // stdin pipe buffering ambiguity.
+        let mut payload: Vec<u8> = Vec::new();
+        for (guest, remote, mode, bytes) in to_push {
+            use std::io::Write as _;
+            let encoded = encode_base64(&bytes);
+            let _ = writeln!(payload, "{mode:04o}\t{remote}\t{encoded}");
+            pushed.push(guest);
+        }
+        let batch_script = r#"set -eu
+umask 077
+while IFS="$(printf '\t')" read -r mode dest b64; do
+  [ -n "$dest" ] || continue
+  mkdir -p "$(dirname "$dest")"
+  tmp="${dest}.forge-tmp.$$"
+  if [ -n "$b64" ]; then
+    printf '%s' "$b64" | base64 -d > "$tmp"
+  else
+    : > "$tmp"
+  fi
+  chmod "$mode" "$tmp"
+  mv -f "$tmp" "$dest"
+done"#;
+        guest_io::run_checked(
             executor,
             op,
             &request.machine,
-            &remote,
-            file.mode,
-            bytes,
+            vec!["sh".to_owned(), "-c".to_owned(), batch_script.to_owned()],
+            std::collections::BTreeMap::new(),
+            Some(payload),
             true,
+            jiff::SignedDuration::from_mins(2),
+            "push credential files",
         )
         .await?;
-        pushed.push(file.guest.to_owned());
     }
     pushed.sort();
     if profile.flow == ProvisionFlow::PhasedSeed {
@@ -196,4 +253,19 @@ pub(crate) async fn run_credentials(
         ran: true,
         result,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::encode_base64;
+
+    #[test]
+    fn encode_base64_matches_rfc4648_vectors() {
+        assert_eq!(encode_base64(b""), "");
+        assert_eq!(encode_base64(b"f"), "Zg==");
+        assert_eq!(encode_base64(b"fo"), "Zm8=");
+        assert_eq!(encode_base64(b"foo"), "Zm9v");
+        assert_eq!(encode_base64(b"foobar"), "Zm9vYmFy");
+        assert_eq!(encode_base64(b"A=1\nB=2\n"), "QT0xCkI9Mgo=");
+    }
 }

@@ -136,8 +136,15 @@ if [ -x "$remote" ] && command -v sha256sum >/dev/null 2>&1; then
 fi
 exit 3"#;
 
-const COMPANION_LINK_AND_VERIFY_SCRIPT: &str = r#"remote="$1"
+const COMPANION_INSTALL_AND_VERIFY_SCRIPT: &str = r#"set -eu
+remote="$1"
 sw_link="$2"
+mkdir -p "$(dirname "$remote")"
+umask 077
+tmp="${remote}.forge-tmp.$$"
+cat > "$tmp"
+chmod 0755 "$tmp"
+mv -f "$tmp" "$remote"
 ln -sfn somewhere "$sw_link"
 exec "$remote" version -o json"#;
 
@@ -213,7 +220,6 @@ pub(crate) async fn run_companion(
     let (verify_stdout, status_word) = if match_probe.status == 0 {
         (match_probe.stdout, "current")
     } else {
-        guest_io::push_file(executor, op, &request.machine, &remote, 0o755, bytes, false).await?;
         let verify = guest_io::run_checked(
             executor,
             op,
@@ -221,16 +227,16 @@ pub(crate) async fn run_companion(
             vec![
                 "sh".into(),
                 "-c".into(),
-                COMPANION_LINK_AND_VERIFY_SCRIPT.into(),
-                "verify-companion".into(),
+                COMPANION_INSTALL_AND_VERIFY_SCRIPT.into(),
+                "install-companion".into(),
                 remote,
                 sw_link,
             ],
             BTreeMap::new(),
-            None,
+            Some(bytes),
             false,
-            SignedDuration::from_secs(30),
-            "link and verify installed Somewhere companion",
+            SignedDuration::from_mins(2),
+            "install, link, and verify Somewhere companion",
         )
         .await?;
         (verify.stdout, "synced")

@@ -513,13 +513,15 @@ impl Runtime {
         .await
     }
 
-    /// `POST /v1/machines/{id}/stop`, never forced: the guest shuts down first.
+    /// `POST /v1/machines/{id}/stop`: graceful guest shutdown when `force` is false, or
+    /// immediate VMM unit stop when `force` is true (used only when deleting a machine).
     pub async fn stop(
         &self,
         machine: &str,
+        force: bool,
         deadline: Option<Timestamp>,
     ) -> Result<StopReceipt, RuntimeError> {
-        let body = Self::body("stop", &StopRequest { force: false })?;
+        let body = Self::body("stop", &StopRequest { force })?;
         self.exchange(
             "stop",
             "POST",

@@ -116,13 +116,8 @@ func (r *Registry) accountCleanupParent(ctx context.Context, storageID string) (
 	return storage, network, files, held, attempts, nil
 }
 func (r *Registry) requireErasedMachineResources(ctx context.Context, storage MachineStorageCleanup, network MachineNetworkCleanup, files MachineFileCleanup, attempts []LaunchAttempt) error {
-	if len(files.Launches) != len(attempts) {
-		return ErrMachineDestruction
-	}
-	for i, set := range files.Launches {
-		if err := r.launcher.RemoveFiles(ctx, attempts[i], set); err != nil {
-			return err
-		}
+	if err := r.removeLaunchFilesAll(ctx, attempts, files.Launches); err != nil {
+		return err
 	}
 	if network.Lease != nil {
 		if err := r.network.InspectTapAbsent(ctx, *network.Lease); err != nil {

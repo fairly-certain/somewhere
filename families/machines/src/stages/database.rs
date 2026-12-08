@@ -12,17 +12,33 @@ use crate::stages::guest_io;
 use crate::stages::profile::GuestProfile;
 use crate::stages::{LifecycleRequest, Stage, StageReport};
 
-const PROBE_ATTEMPTS: usize = 30;
-const PROBE_DELAY: SignedDuration = SignedDuration::from_secs(2);
+const PROBE_ATTEMPTS: usize = 36;
+
+/// Stepped retry cadence totaling >60 s while waking in 150 ms right after boot when PostgreSQL
+/// is finishing startup instead of sleeping a flat 2 s on the very first retry.
+fn probe_delay(attempt: usize) -> SignedDuration {
+    match attempt {
+        0 => SignedDuration::from_millis(150),
+        1 => SignedDuration::from_millis(250),
+        2 => SignedDuration::from_millis(500),
+        3 => SignedDuration::from_secs(1),
+        _ => SignedDuration::from_secs(2),
+    }
+}
 
 const PROBE_SCRIPT: &str = r#"report() { printf '{"status":"%s"}\n' "$1"; }
 if ! command -v psql >/dev/null 2>&1; then report skipped; exit; fi
-if command -v systemctl >/dev/null 2>&1 && systemctl list-unit-files postgresql.service >/dev/null 2>&1; then
-  if ! sudo -n systemctl start postgresql >/dev/null 2>&1; then report postgres-start-failed; exit; fi
-fi
-if ! psql -qAt -v ON_ERROR_STOP=1 -c 'SELECT 1' >/dev/null 2>&1 && ! sudo -n -u postgres psql -qAt -v ON_ERROR_STOP=1 -c 'SELECT 1' >/dev/null 2>&1; then
-  report not-ready
-  exit
+check_pg() {
+  psql -qAt -v ON_ERROR_STOP=1 -c 'SELECT 1' >/dev/null 2>&1 || sudo -n -u postgres psql -qAt -v ON_ERROR_STOP=1 -c 'SELECT 1' >/dev/null 2>&1
+}
+if ! check_pg; then
+  if command -v systemctl >/dev/null 2>&1 && systemctl list-unit-files postgresql.service >/dev/null 2>&1; then
+    if ! sudo -n systemctl start postgresql >/dev/null 2>&1; then report postgres-start-failed; exit; fi
+  fi
+  if ! check_pg; then
+    report not-ready
+    exit
+  fi
 fi
 init_sql="$HOME/workspace/.somewhere/db-init.sql"
 if [ -f "$init_sql" ]; then
@@ -78,7 +94,7 @@ pub(crate) async fn validate_database(
             }
             "not-ready" => {
                 if attempt + 1 < PROBE_ATTEMPTS {
-                    profile.clock.sleep(PROBE_DELAY).await;
+                    profile.clock.sleep(probe_delay(attempt)).await;
                 }
             }
             other => {
@@ -124,4 +140,25 @@ pub(crate) async fn run_database(
         ran: true,
         result,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use jiff::SignedDuration;
+
+    use super::{PROBE_ATTEMPTS, probe_delay};
+
+    #[test]
+    fn probe_delay_starts_fast_and_preserves_sixty_second_budget() {
+        assert_eq!(probe_delay(0), SignedDuration::from_millis(150));
+        assert_eq!(probe_delay(1), SignedDuration::from_millis(250));
+        assert_eq!(probe_delay(2), SignedDuration::from_millis(500));
+        assert_eq!(probe_delay(3), SignedDuration::from_secs(1));
+        assert_eq!(probe_delay(4), SignedDuration::from_secs(2));
+        let total: SignedDuration = (0..PROBE_ATTEMPTS - 1).map(probe_delay).sum();
+        assert!(
+            total >= SignedDuration::from_secs(60),
+            "expected >= 60s total retry budget, got {total}"
+        );
+    }
 }

@@ -275,12 +275,15 @@ async fn provision_seed_repository(
 }
 
 /// POSIX shell script that refreshes every git repository under `$HOME/workspace` and
-/// `$HOME/stack` using an ephemeral SSH `ControlMaster` socket and bounded parallel workers.
+/// `$HOME/stack` using the host's local Git mirror when reachable and an ephemeral SSH
+/// `ControlMaster` socket with bounded parallel workers otherwise.
 ///
-/// The first repository runs serially to warm the SSH `ControlMaster` connection without a
-/// thundering herd; the remaining repositories run in parallel (`xargs -P 8`, falling back to
-/// serial execution when `xargs -P` is unavailable). The `EXIT` trap tears down any live mux
-/// masters before removing the temporary directory so the background `ControlPersist` helper
+/// When the host mirror is reachable and the target branch is a default branch (`master` or
+/// `main`), no upstream SSH connection is needed so every repository runs in parallel right away
+/// (`xargs -P 12`). Otherwise the first repository runs serially to warm the SSH `ControlMaster`
+/// connection without a thundering herd and the remaining repositories run in parallel (`xargs -P 8`,
+/// falling back to serial execution when `xargs -P` is unavailable). The `EXIT` trap tears down any
+/// live mux masters before removing the temporary directory so the background `ControlPersist` helper
 /// never holds guest stdout/stderr open.
 pub(crate) const REFRESH_REPOSITORIES_SCRIPT: &str = r#"set -eu
 branch="$1"
@@ -299,6 +302,18 @@ cleanup() {
   rm -rf "$mux_dir" "$list_file"
 }
 trap cleanup EXIT
+
+if [ -z "${SOMEWHERE_HOST_ALIAS:-}" ] && [ -r "$HOME/.config/somewhere/machine.env" ]; then
+  host_line=$(grep -m1 '^SOMEWHERE_HOST_ALIAS=' "$HOME/.config/somewhere/machine.env" 2>/dev/null || true)
+  host_val="${host_line#SOMEWHERE_HOST_ALIAS=}"
+  host_val="${host_val#\"}"
+  host_val="${host_val%\"}"
+  host_val="${host_val#\'}"
+  host_val="${host_val%\'}"
+  if [ -n "$host_val" ]; then
+    SOMEWHERE_HOST_ALIAS="$host_val"
+  fi
+fi
 
 if [ -z "${GIT_SSH_COMMAND:-}" ] && command -v ssh >/dev/null 2>&1; then
   export GIT_SSH_COMMAND="ssh -o ControlMaster=auto -o ControlPersist=30s -o ControlPath=$mux_dir/%C"
@@ -340,15 +355,27 @@ first_gitdir=""
 IFS= read -r first_gitdir <"$list_file" || true
 
 mirror_ok=0
-if [ -n "$mirror_base" ] && [ -n "$first_gitdir" ]; then
-  first_url=$(git -C "$(dirname "$first_gitdir")" remote get-url origin 2>/dev/null || true)
-  if first_rel=$(origin_rel "$first_url" 2>/dev/null) && [ -n "$first_rel" ]; then
-    if command -v timeout >/dev/null 2>&1; then
-      timeout 3 git ls-remote "$mirror_base/$first_rel" HEAD </dev/null >/dev/null 2>&1 && mirror_ok=1 || true
-    else
-      git ls-remote "$mirror_base/$first_rel" HEAD </dev/null >/dev/null 2>&1 && mirror_ok=1 || true
+if [ -n "$mirror_base" ]; then
+  probed=0
+  while IFS= read -r probe_gitdir; do
+    [ -n "$probe_gitdir" ] || continue
+    probe_url=$(git -C "$(dirname "$probe_gitdir")" remote get-url origin 2>/dev/null || true)
+    if probe_rel=$(origin_rel "$probe_url" 2>/dev/null) && [ -n "$probe_rel" ]; then
+      probed=$((probed + 1))
+      if command -v timeout >/dev/null 2>&1; then
+        if timeout 2 git ls-remote "$mirror_base/$probe_rel" HEAD </dev/null >/dev/null 2>&1; then
+          mirror_ok=1
+          break
+        fi
+      else
+        if git ls-remote "$mirror_base/$probe_rel" HEAD </dev/null >/dev/null 2>&1; then
+          mirror_ok=1
+          break
+        fi
+      fi
+      [ "$probed" -ge 3 ] && break
     fi
-  fi
+  done <"$list_file"
 fi
 
 worker='
@@ -368,11 +395,16 @@ worker='
   }
   for gitdir in "$@"; do
     repo=$(dirname "$gitdir")
+    cur=$(git -C "$repo" rev-parse --abbrev-ref HEAD 2>/dev/null || true)
     fetched_mirror=0
     if [ "$mirror_ok" = 1 ]; then
       url=$(git -C "$repo" remote get-url origin 2>/dev/null || true)
       if rel=$(origin_rel "$url" 2>/dev/null) && [ -n "$rel" ]; then
-        for d in master main; do
+        defaults="master main"
+        if [ "$cur" = main ]; then
+          defaults="main master"
+        fi
+        for d in $defaults; do
           if git -C "$repo" fetch -q --no-tags "$mirror_base/$rel" "+refs/heads/$d:refs/remotes/origin/$d" </dev/null >/dev/null 2>&1; then
             fetched_mirror=1
             break
@@ -391,15 +423,34 @@ worker='
     if [ "$fetched_mirror" = 0 ]; then
       git -C "$repo" fetch --no-tags --prune origin </dev/null >/dev/null 2>&1 || true
     fi
-    git -C "$repo" checkout -q "$branch" </dev/null >/dev/null 2>&1 \
-      || git -C "$repo" checkout -q -t "origin/$branch" </dev/null >/dev/null 2>&1 \
-      || true
-    cur=$(git -C "$repo" rev-parse --abbrev-ref HEAD 2>/dev/null || true)
+    if [ "$cur" != "$branch" ]; then
+      if git -C "$repo" checkout -q "$branch" </dev/null >/dev/null 2>&1 \
+        || git -C "$repo" checkout -q -t "origin/$branch" </dev/null >/dev/null 2>&1; then
+        cur="$branch"
+      fi
+    fi
     if [ -n "$cur" ] && [ "$cur" != "HEAD" ]; then
-      git -C "$repo" merge -q --ff-only "origin/$cur" </dev/null >/dev/null 2>&1 || true
+      head_oid=$(git -C "$repo" rev-parse -q --verify HEAD 2>/dev/null || true)
+      remote_oid=$(git -C "$repo" rev-parse -q --verify "refs/remotes/origin/$cur" 2>/dev/null || true)
+      if [ -n "$remote_oid" ] && [ "$head_oid" != "$remote_oid" ]; then
+        git -C "$repo" merge -q --ff-only "origin/$cur" </dev/null >/dev/null 2>&1 || true
+      fi
     fi
   done
 '
+
+# Mirror-only default-branch refreshes need no SSH ControlMaster warmup; fan out every repo at once.
+if [ "$mirror_ok" = 1 ] && { [ "$branch" = master ] || [ "$branch" = main ]; }; then
+  if printf 'a\0' | xargs -0 -P 2 -n 1 true >/dev/null 2>&1; then
+    tr '\n' '\0' <"$list_file" | xargs -0 -P 12 -n 1 sh -c "$worker" _ "$branch" "$mirror_ok" "$mirror_base"
+  else
+    while IFS= read -r gitdir; do
+      [ -n "$gitdir" ] || continue
+      sh -c "$worker" _ "$branch" "$mirror_ok" "$mirror_base" "$gitdir"
+    done <"$list_file"
+  fi
+  exit 0
+fi
 
 if [ -n "$first_gitdir" ]; then
   sh -c "$worker" _ "$branch" "$mirror_ok" "$mirror_base" "$first_gitdir"
@@ -417,6 +468,21 @@ else
   done
 fi"#;
 
+/// Environment passed into `REFRESH_REPOSITORIES_SCRIPT` so the guest reaches the host Git mirror
+/// directly instead of falling back to an unresolved default hostname and fetching over VPN SSH.
+pub(crate) fn refresh_environment(profile: &GuestProfile) -> BTreeMap<String, String> {
+    let mut env = BTreeMap::new();
+    if let Some(alias) = profile.host_alias.as_deref()
+        && !alias.is_empty()
+    {
+        env.insert("SOMEWHERE_HOST_ALIAS".into(), alias.to_owned());
+    }
+    if let Some(mirror) = profile.provision_env.get("SOMEWHERE_GIT_MIRROR") {
+        env.insert("SOMEWHERE_GIT_MIRROR".into(), mirror.clone());
+    }
+    env
+}
+
 /// Runs `Stage::Repositories`.
 pub(crate) async fn run_repositories(
     executor: &dyn Executor,
@@ -428,6 +494,7 @@ pub(crate) async fn run_repositories(
     result.insert("machine".into(), json!(request.machine));
     if request.operation == LifecycleKind::Refresh {
         let branch = GuestProfile::branch_of(request);
+        let env = refresh_environment(profile);
         guest_io::run_checked(
             executor,
             op,
@@ -439,7 +506,7 @@ pub(crate) async fn run_repositories(
                 "refresh-repos".into(),
                 branch.clone(),
             ],
-            BTreeMap::new(),
+            env,
             None,
             false,
             SignedDuration::from_mins(20),
@@ -712,5 +779,46 @@ mod tests {
             leftovers.is_empty(),
             "expected no temp files left behind, found {leftovers:?}"
         );
+    }
+
+    #[test]
+    fn refresh_environment_forwards_host_alias_and_git_mirror() {
+        let clock = std::sync::Arc::new(sw_compute::ManualClock::new(jiff::Timestamp::UNIX_EPOCH));
+        let mut profile = super::GuestProfile {
+            flow: super::ProvisionFlow::SingleScript,
+            backend_label: "firecracker".into(),
+            guest_user: "dev".into(),
+            home_dir: std::path::PathBuf::from("/tmp"),
+            env_file: std::path::PathBuf::from("/tmp/.env"),
+            gitlab_ssh_base_url: None,
+            host_alias: Some("172.30.240.1".into()),
+            base_image: None,
+            seeds_dir: None,
+            sw_version: "dev".into(),
+            sw_commit: "abc".into(),
+            base_refresh_program: None,
+            config_path: None,
+            process: None,
+            clock,
+            provision_env: std::collections::BTreeMap::from([
+                ("SOMEWHERE_GIT_MIRROR".into(), "git://172.30.240.1".into()),
+                ("UNRELATED".into(), "ignored".into()),
+            ]),
+            url_domain: None,
+        };
+        let env = super::refresh_environment(&profile);
+        assert_eq!(
+            env.get("SOMEWHERE_HOST_ALIAS").map(String::as_str),
+            Some("172.30.240.1")
+        );
+        assert_eq!(
+            env.get("SOMEWHERE_GIT_MIRROR").map(String::as_str),
+            Some("git://172.30.240.1")
+        );
+        assert!(!env.contains_key("UNRELATED"));
+
+        profile.host_alias = Some(String::new());
+        profile.provision_env.clear();
+        assert!(super::refresh_environment(&profile).is_empty());
     }
 }

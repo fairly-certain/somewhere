@@ -604,3 +604,171 @@ func (n nativeLauncher) RemoveFiles(ctx context.Context, a LaunchAttempt, set La
 	}
 	return n.requireInactiveFiles(ctx, a)
 }
+
+func (n nativeLauncher) requireInactiveUnitNoProc(ctx context.Context, a LaunchAttempt) error {
+	unit, _, err := n.retirementUnit(ctx, a)
+	if err != nil || unit.active {
+		return errors.Join(ErrMachineDestruction, err)
+	}
+	if _, err := retirementCgroup(launchUnitName(a)); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (n nativeLauncher) reloadRemovedUnits(ctx context.Context, unitNames []string) error {
+	if _, err := n.runner.Run(ctx, runner.Command{Name: "/usr/bin/systemctl", Args: []string{"daemon-reload"}, Env: map[string]string{"LC_ALL": "C"}}); err != nil {
+		return err
+	}
+	args := make([]string, 0, len(unitNames)+2)
+	args = append(args, "reset-failed", "--")
+	args = append(args, unitNames...)
+	_, _ = n.runner.Run(ctx, runner.Command{Name: "/usr/bin/systemctl", Args: args, Env: map[string]string{"LC_ALL": "C"}})
+	return nil
+}
+
+// RemoveFilesBatch removes launch units and jail files across every attempt of one machine
+// while amortizing `liveHostIdentityIDs` (/proc scan) and `systemctl daemon-reload` to one pass
+// instead of repeating them per launch attempt.
+func (n nativeLauncher) RemoveFilesBatch(ctx context.Context, attempts []LaunchAttempt, sets []LaunchFileCleanup) error {
+	if len(sets) != len(attempts) {
+		return ErrMachineDestruction
+	}
+	if len(sets) == 0 {
+		return nil
+	}
+	units, err := os.OpenRoot(launchUnitDirectory)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = units.Close() }()
+	mount, err := cleanupRootMount(units)
+	if err != nil {
+		return err
+	}
+
+	var liveIDs *identityAllocations
+	checkIdle := func(identity HostIdentity) error {
+		if identity.UID == 0 || identity.GID == 0 {
+			return ErrMachineDestruction
+		}
+		if liveIDs == nil {
+			ids, err := liveHostIdentityIDs(ctx)
+			if err != nil {
+				return err
+			}
+			liveIDs = &ids
+		}
+		if slices.Contains(liveIDs.UIDs, identity.UID) || slices.Contains(liveIDs.GIDs, identity.GID) {
+			return ErrMachineDestruction
+		}
+		return nil
+	}
+
+	missing := make([]bool, len(attempts))
+	var recoverReload []string
+	for i, a := range attempts {
+		set := sets[i]
+		if !unpreparedColdAttempt(a) {
+			if err := n.validate(a); err != nil {
+				return err
+			}
+		}
+		if validateLaunchFileCleanup(set) != nil || set.AttemptID != a.ID || set.MachineID != a.MachineID {
+			return ErrMachineDestruction
+		}
+		if unpreparedColdAttempt(a) && (set.Parent != nil || set.Unit != nil || len(set.Jail) != 0 || len(set.Retained) != 0) {
+			return ErrMachineDestruction
+		}
+		unit, err := inspectCleanupFile(ctx, units, launchUnitName(a), mount)
+		isMissing := errors.Is(err, os.ErrNotExist)
+		if err != nil && !isMissing {
+			return err
+		}
+		if !isMissing && (set.Unit == nil || !sameCleanupFile(unit, *set.Unit)) {
+			return ErrMachineDestruction
+		}
+		missing[i] = isMissing
+		inactiveErr := n.requireInactiveUnitNoProc(ctx, a)
+		if inactiveErr == nil && !unpreparedColdAttempt(a) {
+			inactiveErr = checkIdle(a.Plan.Identity)
+		}
+		if inactiveErr != nil {
+			if !isMissing || set.Unit == nil {
+				return inactiveErr
+			}
+			if err := checkIdle(a.Plan.Identity); err != nil {
+				return err
+			}
+			recoverReload = append(recoverReload, launchUnitName(a))
+		}
+	}
+	if len(recoverReload) > 0 {
+		if err := n.reloadRemovedUnits(ctx, recoverReload); err != nil {
+			return err
+		}
+		liveIDs = nil
+		for i, a := range attempts {
+			if err := n.requireInactiveUnitNoProc(ctx, a); err != nil {
+				return err
+			}
+			if !unpreparedColdAttempt(a) {
+				if err := checkIdle(a.Plan.Identity); err != nil {
+					return err
+				}
+			}
+			_ = i
+		}
+	}
+
+	for i, a := range attempts {
+		current, err := n.reviewJailFiles(ctx, a)
+		if err != nil {
+			return err
+		}
+		if err := compareCleanupRemainder(current, sets[i]); err != nil {
+			return err
+		}
+	}
+
+	var removedUnits []string
+	for i, a := range attempts {
+		set := sets[i]
+		if set.Unit != nil {
+			if err := removeCleanupFile(ctx, units, mount, *set.Unit); err != nil {
+				return err
+			}
+		}
+		if !missing[i] {
+			removedUnits = append(removedUnits, launchUnitName(a))
+		}
+	}
+	if len(removedUnits) > 0 {
+		if err := n.reloadRemovedUnits(ctx, removedUnits); err != nil {
+			return err
+		}
+	}
+
+	for i, a := range attempts {
+		if err := n.removeJailFiles(ctx, a, sets[i]); err != nil {
+			return err
+		}
+		if _, err := units.Lstat(launchUnitName(a)); !errors.Is(err, os.ErrNotExist) {
+			return errors.Join(ErrMachineDestruction, err)
+		}
+	}
+
+	// Single post-removal verification pass across every attempt.
+	liveIDs = nil
+	for _, a := range attempts {
+		if err := n.requireInactiveUnitNoProc(ctx, a); err != nil {
+			return err
+		}
+		if !unpreparedColdAttempt(a) {
+			if err := checkIdle(a.Plan.Identity); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}

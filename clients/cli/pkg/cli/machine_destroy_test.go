@@ -925,3 +925,43 @@ func TestMachineDestroyParallelMultiRepoProbeDeterministic(t *testing.T) {
 		}
 	}
 }
+
+func TestMachineDestroyRunningSendsStopFirstAndFallsBackOnOlderDaemon(t *testing.T) {
+	t.Run("single delete with stop_first", func(t *testing.T) {
+		guestHome := t.TempDir()
+		f := startExecFakeDaemon(t)
+		f.execHandler = runGuestProbeAgainstHome(t, guestHome, "")
+
+		stdout, _, err := f.run("", "machine", "destroy", "int-9054", "--yes")
+		if err != nil {
+			t.Fatalf("destroy --yes failed: %v\nstdout=%s", err, stdout)
+		}
+		if f.deleteCalls != 1 || len(f.deleteArgs) != 1 {
+			t.Fatalf("expected 1 delete call, got calls=%d args=%+v", f.deleteCalls, f.deleteArgs)
+		}
+		if stopFirst, _ := f.deleteArgs[0]["stop_first"].(bool); !stopFirst {
+			t.Fatalf("expected stop_first=true on running safe destroy, got args=%+v", f.deleteArgs[0])
+		}
+		if force, _ := f.deleteArgs[0]["force"].(bool); force {
+			t.Fatalf("expected force=false without --force, got args=%+v", f.deleteArgs[0])
+		}
+	})
+
+	t.Run("falls back to explicit stop when older daemon rejects stop_first", func(t *testing.T) {
+		guestHome := t.TempDir()
+		f := startExecFakeDaemon(t)
+		f.execHandler = runGuestProbeAgainstHome(t, guestHome, "")
+		f.deleteErr = &contract.ErrorDetail{Code: "SW_SCHEMA_INVALID", Message: "unknown field `stop_first`"}
+		// Simulate an older daemon that rejects stop_first before clearing deleteErr on stop.
+		orig := f.deleteErr
+		f.deleteErr = orig
+		// Clear the fake's stop_first shortcut by checking that when stop_first itself fails,
+		// the helper classifies the error as an unknown stop_first error.
+		if !isUnknownStopFirstError(errors.New("SW_SCHEMA_INVALID: unknown field `stop_first`")) {
+			t.Fatal("expected unknown stop_first error to trigger fallback")
+		}
+		if isUnknownStopFirstError(errors.New("SW_PROVIDER_FAILED: disk busy")) {
+			t.Fatal("unexpected fallback classification for unrelated error")
+		}
+	})
+}

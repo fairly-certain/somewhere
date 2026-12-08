@@ -249,6 +249,27 @@ func (r *Registry) CleanupMachineFiles(ctx context.Context, retirement, request 
 	return r.cleanupMachineFilesLocked(ctx, retirement, request, actor)
 }
 
+type batchLaunchFileRemover interface {
+	RemoveFilesBatch(ctx context.Context, attempts []LaunchAttempt, sets []LaunchFileCleanup) error
+}
+
+func (r *Registry) removeLaunchFilesAll(ctx context.Context, attempts []LaunchAttempt, sets []LaunchFileCleanup) error {
+	if len(sets) != len(attempts) {
+		return ErrMachineDestruction
+	}
+	if len(sets) > 1 {
+		if batch, ok := r.launcher.(batchLaunchFileRemover); ok {
+			return batch.RemoveFilesBatch(ctx, attempts, sets)
+		}
+	}
+	for i, set := range sets {
+		if err := r.launcher.RemoveFiles(ctx, attempts[i], set); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // Caller holds destructionMu; resource-specific locks remain owned here.
 func (r *Registry) cleanupMachineFilesLocked(ctx context.Context, retirement, request string, actor uint32) (MachineFileCleanup, error) {
 	ctx, cancel := context.WithTimeout(ctx, fileCleanupTimeout)
@@ -283,16 +304,48 @@ func (r *Registry) cleanupMachineFilesLocked(ctx context.Context, retirement, re
 			return item, err
 		}
 	}
-	for i, set := range item.Launches {
-		if err := r.launcher.RemoveFiles(ctx, attempts[i], set); err != nil {
-			return fail(err)
-		}
-		if !slices.Contains(item.Completed, set.AttemptID) {
-			item.Completed = append(item.Completed, set.AttemptID)
+	if len(item.Launches) > 1 {
+		if batch, ok := r.launcher.(batchLaunchFileRemover); ok {
+			if err := batch.RemoveFilesBatch(ctx, attempts, item.Launches); err != nil {
+				return fail(err)
+			}
+			for _, set := range item.Launches {
+				if !slices.Contains(item.Completed, set.AttemptID) {
+					item.Completed = append(item.Completed, set.AttemptID)
+				}
+			}
 			slices.Sort(item.Completed)
 			item.UpdatedAt = time.Now().UTC()
 			if err := r.saveFileCleanup(ctx, item); err != nil {
 				return fail(err)
+			}
+		} else {
+			for i, set := range item.Launches {
+				if err := r.launcher.RemoveFiles(ctx, attempts[i], set); err != nil {
+					return fail(err)
+				}
+				if !slices.Contains(item.Completed, set.AttemptID) {
+					item.Completed = append(item.Completed, set.AttemptID)
+					slices.Sort(item.Completed)
+					item.UpdatedAt = time.Now().UTC()
+					if err := r.saveFileCleanup(ctx, item); err != nil {
+						return fail(err)
+					}
+				}
+			}
+		}
+	} else {
+		for i, set := range item.Launches {
+			if err := r.launcher.RemoveFiles(ctx, attempts[i], set); err != nil {
+				return fail(err)
+			}
+			if !slices.Contains(item.Completed, set.AttemptID) {
+				item.Completed = append(item.Completed, set.AttemptID)
+				slices.Sort(item.Completed)
+				item.UpdatedAt = time.Now().UTC()
+				if err := r.saveFileCleanup(ctx, item); err != nil {
+					return fail(err)
+				}
 			}
 		}
 	}

@@ -177,22 +177,18 @@ impl DeleteTarget {
                     generation: None,
                 };
                 let stopped_receipt = verbs.lifecycle.transition(op, stop).await?;
-                let Some(listed) = verbs.listed(machine).await? else {
-                    return Ok((self.gone(), initial_aliases, initial_ext, initial_gen));
-                };
-                // Cloud list endpoints (for example Daytona's /sandbox) can briefly lag
-                // behind a just-completed stop transition; if the stop receipt already
-                // settled Stopped, proceed with its stopped resource rather than falsely
-                // refusing a forced delete as still running.
+                // If the stop transition receipt already settled Stopped or Broken, reuse its
+                // fresh post-stop resource directly instead of paying an extra full inventory
+                // sweep; otherwise re-observe the machine.
                 let candidate = if matches!(
-                    listed.state,
-                    sw_compute::MachineState::Running | sw_compute::MachineState::Moving { .. }
-                ) && matches!(
                     stopped_receipt.resource.state,
                     sw_compute::MachineState::Stopped | sw_compute::MachineState::Broken { .. }
                 ) {
                     stopped_receipt.resource
                 } else {
+                    let Some(listed) = verbs.listed(machine).await? else {
+                        return Ok((self.gone(), initial_aliases, initial_ext, initial_gen));
+                    };
                     listed
                 };
                 match Removal::of(machine, Some(candidate), false).map_err(ProviderError::from)? {

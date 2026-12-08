@@ -329,13 +329,8 @@ func (r *Registry) cleanupMachineStorageLocked(ctx context.Context, networkID, r
 		defer finish()
 		return item, errors.Join(ErrMachineDestruction, cause, r.saveStorageCleanup(cleanup, item))
 	}
-	if len(files.Launches) != len(attempts) {
-		return fail(ErrMachineDestruction)
-	}
-	for i, set := range files.Launches {
-		if err := r.launcher.RemoveFiles(ctx, attempts[i], set); err != nil {
-			return fail(err)
-		}
+	if err := r.removeLaunchFilesAll(ctx, attempts, files.Launches); err != nil {
+		return fail(err)
 	}
 	if network.Lease != nil {
 		if err := r.network.InspectTapAbsent(ctx, *network.Lease); err != nil {

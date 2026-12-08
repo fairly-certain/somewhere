@@ -320,7 +320,7 @@ fn the_client_reads_the_recorded_runtime_and_sends_its_protocol() {
     let request = "face0000000000000000000000000098";
     let started = now(runtime.start(SCRATCH, request, None)).expect("a start");
     assert_eq!(started.request_id, request);
-    let stopped = now(runtime.stop(SCRATCH, None)).expect("a stop");
+    let stopped = now(runtime.stop(SCRATCH, false, None)).expect("a stop");
     assert_eq!(stopped.machine_id, SCRATCH);
     let refused = now(runtime.start(
         "00000000000000000000000000000000",

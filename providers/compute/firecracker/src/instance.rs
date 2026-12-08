@@ -276,6 +276,16 @@ impl Firecracker {
         deadline: Option<Timestamp>,
     ) -> Result<Vec<Member>, RuntimeError> {
         let status = self.runtime.status(deadline).await?;
+        self.managed_with_status(&status, deadline).await
+    }
+
+    /// Same as [`Self::managed`], reusing an already-fetched `/v1/status` snapshot so callers
+    /// that just checked `runtime.known()` do not pay a duplicate `/v1/status` round-trip.
+    pub(crate) async fn managed_with_status(
+        &self,
+        status: &Status,
+        deadline: Option<Timestamp>,
+    ) -> Result<Vec<Member>, RuntimeError> {
         let observed = self.runtime.observations(deadline).await?;
         crate::guest_version::record(&self.guest_versions, &observed.machines, true);
         let clones = crate::clones_cache::load(
@@ -315,6 +325,20 @@ impl Firecracker {
     ) -> Result<Option<Member>, RuntimeError> {
         Ok(self
             .managed(deadline)
+            .await?
+            .into_iter()
+            .find(|m| m.observation.machine.spec.name == name))
+    }
+
+    /// Same as [`Self::find`], reusing an already-fetched `/v1/status` snapshot.
+    pub(crate) async fn find_with_status(
+        &self,
+        status: &Status,
+        name: &str,
+        deadline: Option<Timestamp>,
+    ) -> Result<Option<Member>, RuntimeError> {
+        Ok(self
+            .managed_with_status(status, deadline)
             .await?
             .into_iter()
             .find(|m| m.observation.machine.spec.name == name))
@@ -391,7 +415,7 @@ impl Firecracker {
         let Some(Member {
             observation: found, ..
         }) = self
-            .find(name, deadline)
+            .find_with_status(&status, name, deadline)
             .await
             .map_err(|e| before(&action, e))?
         else {
@@ -450,9 +474,17 @@ impl Firecracker {
             )
         } else {
             let _teardown = self.workspace.begin_teardown(&machine);
+            // A stop invoked on behalf of machine deletion tears down an ephemeral VM whose
+            // storage is about to be destroyed (dirty-tree safety analysis already passed or
+            // `--force` was set). Use `force: true` so sw-machined terminates the Firecracker
+            // unit immediately (~50 ms) instead of waiting ~4 s for graceful guest shutdown.
+            // Standalone `machine.stop.v1` always stays graceful (`force: false`).
+            let mut cap_parts = op.capability.as_str().split('.');
+            let force_stop =
+                cap_parts.next() == Some("machine") && cap_parts.next() == Some("delete");
             let stopped = self
                 .runtime
-                .stop(&machine, deadline)
+                .stop(&machine, force_stop, deadline)
                 .await
                 .map_err(|e| Self::effect(op, &action, name, e))?;
             let native = json!({
@@ -462,7 +494,7 @@ impl Firecracker {
             (found.state != "stopped", false, native)
         };
         let after = self
-            .find(name, deadline)
+            .find_with_status(&status, name, deadline)
             .await
             .map_err(|e| ProviderError::OutcomeUnknown {
                 action: action.clone(),
@@ -662,8 +694,8 @@ impl Inventory for Firecracker {
     ) -> EffectFuture<'_, Result<InventoryPage, ProviderError>> {
         Box::pin(async move {
             let read = async {
-                self.runtime.known(None).await?;
-                self.managed(None).await
+                let status = self.runtime.known(None).await?;
+                self.managed_with_status(&status, None).await
             };
             let managed = match read.await {
                 Ok(observed) => observed,
@@ -733,6 +765,7 @@ mod tests {
     #[derive(Debug)]
     struct StubRuntime {
         observations: Mutex<Value>,
+        stop_forces: Mutex<Vec<bool>>,
     }
 
     impl UnixHttp for StubRuntime {
@@ -752,6 +785,20 @@ mod tests {
                     .unwrap_or_else(PoisonError::into_inner)
                     .clone(),
                 ("GET", "/v1/generation-clones") => json!([]),
+                ("POST", path) if path.ends_with("/stop") => {
+                    let parsed: Value =
+                        serde_json::from_slice(request.body.as_deref().unwrap_or(b"{}"))
+                            .unwrap_or_else(|_| json!({}));
+                    let force = parsed["force"].as_bool().unwrap_or(false);
+                    self.stop_forces
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .push(force);
+                    let id = path
+                        .trim_start_matches("/v1/machines/")
+                        .trim_end_matches("/stop");
+                    json!({ "machine_id": id })
+                }
                 (method, path) => {
                     let message = format!("unexpected request: {method} {path}");
                     return Box::pin(async move {
@@ -833,6 +880,7 @@ mod tests {
                     obs_json(id_b, "int-0001", "stopped", None),
                 ]
             })),
+            stop_forces: Mutex::new(Vec::new()),
         });
         let fc = Firecracker {
             id: InstanceId::new("local").unwrap(),
@@ -892,5 +940,65 @@ mod tests {
         });
         let _ = poll_once(fc.managed(None)).expect("managed read after stop");
         assert_eq!(fc.observed_guest_version("int-0002"), None);
+    }
+
+    #[test]
+    fn stop_uses_graceful_for_stop_capability_and_force_for_delete_capability() {
+        let id = "face0000000000000000000000000078";
+        let clock = Arc::new(ManualClock::new("2026-11-07T16:30:00Z".parse().unwrap()));
+        let stub = Arc::new(StubRuntime {
+            observations: Mutex::new(json!({
+                "started_at": "2026-11-07T16:30:00Z",
+                "completed_at": "2026-11-07T16:30:00Z",
+                "machines": [obs_json(id, "int-0002", "running", None)]
+            })),
+            stop_forces: Mutex::new(Vec::new()),
+        });
+        let fc = Firecracker {
+            id: InstanceId::new("local").unwrap(),
+            runtime: Runtime::new(stub.clone(), PathBuf::from("/fake.sock"), clock.clone()),
+            clock: clock.clone() as Arc<dyn Clock>,
+            configured: BTreeSet::from([id.to_owned()]),
+            guest: GuestChannel {
+                socket: PathBuf::from("/fake.sock"),
+            },
+            generation: Mutex::new(None),
+            runtime_known: AtomicBool::new(false),
+            exec_ids: Mutex::new(HashMap::new()),
+            guest_versions: Mutex::new(HashMap::new()),
+            cached_clones: Mutex::new(None),
+            machine_metadata: Mutex::new(HashMap::new()),
+            metadata_path: None,
+            metadata_persist: None,
+            workspace: Arc::new(crate::pool::MuxPool::new(
+                Box::new(crate::pool::RuntimeDial {
+                    socket: PathBuf::from("/fake.sock"),
+                }),
+                clock.clone(),
+            )),
+        };
+        let make_op = |cap: &str, seed: u128| {
+            OperationContext::new(
+                sw_kernel_types::faults::attempt(
+                    sw_kernel_types::OperationId::from_parts(clock.now(), seed),
+                    sw_kernel_types::RestartCount::ZERO,
+                    1,
+                ),
+                sw_kernel_types::DaemonIdentity::alone(sw_kernel_types::DaemonId::from_parts(
+                    jiff::Timestamp::UNIX_EPOCH,
+                    1,
+                )),
+                sw_kernel_types::CapabilityName::new(cap).unwrap(),
+                None,
+            )
+        };
+        let req = TransitionRequest {
+            resource: "int-0002".into(),
+            action: LifecycleAction::Stop,
+            generation: None,
+        };
+        poll_once(fc.transition(&make_op("machine.stop.v1", 1), req.clone())).expect("stop");
+        poll_once(fc.transition(&make_op("machine.delete.v1", 2), req)).expect("delete stop");
+        assert_eq!(*stub.stop_forces.lock().unwrap(), vec![false, true]);
     }
 }

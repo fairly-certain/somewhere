@@ -181,13 +181,8 @@ func (r *Registry) cleanupMachineNetworkLocked(ctx context.Context, filesID, req
 	}
 	// Recheck current process and file absence, rather than trusting an earlier
 	// acknowledgement. No launch mutex is held over native checks.
-	if len(files.Launches) != len(attempts) {
-		return fail(ErrMachineDestruction)
-	}
-	for i, set := range files.Launches {
-		if err := r.launcher.RemoveFiles(ctx, attempts[i], set); err != nil {
-			return fail(err)
-		}
+	if err := r.removeLaunchFilesAll(ctx, attempts, files.Launches); err != nil {
+		return fail(err)
 	}
 	if item.Lease != nil {
 		if item.Stage == "ready" {

@@ -284,7 +284,7 @@ impl Firecracker {
                     self.bind(op, &action, &name, &spec, deadline).await?;
                 }
                 let after = self
-                    .find(&name, deadline)
+                    .find_with_status(&status, &name, deadline)
                     .await
                     .map_err(|e| ProviderError::OutcomeUnknown {
                         action: action.clone(),
@@ -325,8 +325,12 @@ impl Firecracker {
                         format!("{} lists no machine {id}", self.id),
                     ));
                 };
-                self.runtime.known(deadline).await.map_err(unread)?;
-                let Some(member) = self.find(name, deadline).await.map_err(unread)? else {
+                let status = self.runtime.known(deadline).await.map_err(unread)?;
+                let Some(member) = self
+                    .find_with_status(&status, name, deadline)
+                    .await
+                    .map_err(unread)?
+                else {
                     return Err(Self::refuse(
                         &action,
                         reason::SW_PROVIDER_TARGET_ABSENT,
