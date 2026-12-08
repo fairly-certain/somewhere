@@ -53,9 +53,9 @@ impl Verb for Outline {
     fn describe() -> Described {
         Described::new(
             "Extract compact structural symbol outlines (exports, types, interfaces, classes, functions, components, line ranges and sha256 digests) across files or a directory in a running machine.",
-            "Surveying a module or directory before reading full files: returns symbol skeletons, line ranges and sha256 digests across dozens of files in one fast call.",
+            "Surveying a module/dir for symbol skeletons, line ranges, and sha256 before reading full files.",
         )
-        .avoid_when("Reading full function bodies, which is workspace.read.v1.")
+        .avoid_when("Reading full bodies (use workspace.read.v1).")
         .prerequisite(RUNNING, None)
         .example(json!({
             "machine": "docker/dev-box",
@@ -66,28 +66,13 @@ impl Verb for Outline {
             &[
                 &SCOPE[..],
                 &[
-                    (
-                        "paths",
-                        "Explicit relative file paths to outline; omit to outline source files under path.",
-                    ),
-                    (
-                        "path",
-                        "Directory under the scope to outline when paths is empty (e.g. src/routes/billing).",
-                    ),
-                    ("depth", "Directory traversal depth when using path (default 4)."),
-                    ("max_files", "Maximum files to outline (default 30, max 60)."),
-                    (
-                        "include_imports",
-                        "Also list import/use lines per file (false by default).",
-                    ),
-                    (
-                        "exclude_tests",
-                        "Skip test/spec files (*.test.*, *.spec.*, __tests__/*) when outlining a directory (false by default).",
-                    ),
-                    (
-                        "exported_only",
-                        "Return only exported/public symbols for ultra-compact outlines (false by default).",
-                    ),
+                    ("paths", "Relative file paths to outline; omit to scan path."),
+                    ("path", "Subdir to scan when paths is empty."),
+                    ("depth", "Traversal depth for path (default 4)."),
+                    ("max_files", "Max files (default 30, max 60)."),
+                    ("include_imports", "Include import/use lines (default false)."),
+                    ("exclude_tests", "Skip test/spec files (default false)."),
+                    ("exported_only", "Only exported/public symbols (default false)."),
                 ],
             ]
             .concat(),

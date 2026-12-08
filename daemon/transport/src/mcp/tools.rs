@@ -19,7 +19,7 @@ use sw_kernel::{
 use super::asks::Ask;
 use super::progress;
 use super::results::{operation_link, text_block, tool_error};
-use super::schema::{bare, input_schema, third_party_schema};
+use super::schema::{bare, bare_output, input_schema, third_party_schema};
 use super::{
     META_DECISION, META_KEY, META_OPERATION, META_PAGE, Mcp, Profile, Request, RpcError,
     core_error, internal, operation_intent, text_of, workspace_text,
@@ -400,7 +400,7 @@ impl Mcp {
             "annotations": annotations(row),
         });
         if let Some(out) = output_schema(self.daemon.schema_by_digest(schema_out), row, profile) {
-            tool["outputSchema"] = bare(out);
+            tool["outputSchema"] = bare_output(out);
         }
         tool
     }

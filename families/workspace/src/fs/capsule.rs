@@ -83,18 +83,15 @@ impl Verb for Capsule {
     fn describe() -> Described {
         Described::new(
             "Orient in a running machine's checkout in one compact call: its ecosystems, package name, scripts and Makefile targets, the build, test, lint and format commands its manifests suggest, the project's .somewhere/agent-hints, and its top-level entries.",
-            "Starting work in an unfamiliar checkout, before reading source or choosing the commands to give workspace.run.v1 or a patch's verify.",
+            "Starting work in an unfamiliar checkout before reading source or choosing verify commands.",
         )
-        .avoid_when("Reading or searching source, which is workspace.read.v1, workspace.search.v1 or workspace.outline.v1.")
+        .avoid_when("Reading/searching source (use workspace.read/search/outline.v1).")
         .prerequisite(RUNNING, None)
         .example(json!({"machine": "firecracker/int-9313", "repository": "frontends/frontend"}))
         .arguments(
             &[
                 &SCOPE[..],
-                &[(
-                    "max_depth",
-                    "How deep to look for manifests and hints: 2 by default, 3 at most.",
-                )],
+                &[("max_depth", "Manifest/hint scan depth (default 2, max 3).")],
             ]
             .concat(),
         )

@@ -47,9 +47,9 @@ impl Verb for Patch {
     fn describe() -> Described {
         Described::new(
             "Apply several structured edits to files in a running machine all or not at all, as the workspace's one writer; workspace.revert.v1 undoes the step.",
-            "Editing guest source: exact replacements, line ranges, whole-file writes and deletes, guarded by each file's sha256 from workspace.read.v1.",
+            "Editing guest source (replace_exact, replace_range, write_file, delete_file) guarded by sha256 from workspace.read.v1.",
         )
-        .avoid_when("Running a formatter or codemod, which is workspace.run.v1 or workspace.edit.v1.")
+        .avoid_when("Formatters/codemods (use workspace.run.v1 or workspace.edit.v1).")
         .prerequisite(RUNNING, None)
         .example(json!({"machine": "firecracker/int-9313", "repository": "frontends/frontend",
             "edits": [{"path": "src/app.ts", "op": "replace_exact", "expected_sha256": "sha256:<from workspace.read.v1>",
@@ -58,36 +58,27 @@ impl Verb for Patch {
             &[
                 &SCOPE[..],
                 &[
-                    ("repositories", "Further repositories the workspace spans."),
+                    ("repositories", "Extra repositories in scope."),
                     (
                         "edits",
-                        "Structured edits (replace_exact, replace_range, write_file, delete_file; see item fields). Pass expected_sha256 to guard against stale reads, and optional expected_first_line/expected_last_line to anchor replace_range.",
+                        "Structured edits (replace_exact, replace_range, write_file, delete_file); guard with expected_sha256 and optional expected_first_line/expected_last_line.",
                     ),
-                    ("fsync", "Sync each file before it replaces the old one."),
-                    ("step", "A name for the step; the Intent key when absent."),
+                    ("fsync", "Fsync each file before replace."),
+                    ("step", "Step name (default: Intent key)."),
                     (
                         "verify",
-                        "Optional commands run concurrently right after the patch under the same writer Lease (any \"{touched}\" argv item expands to the patched file paths); each step accepts optional strip_ansi and omit_stderr_on_success overrides.",
+                        "Post-patch commands run concurrently under the writer Lease ({touched} expands to patched paths); per-step strip_ansi/omit_stderr_on_success overrides supported.",
                     ),
-                    (
-                        "strip_ansi",
-                        "True by default: strip ANSI escape codes and carriage-return progress redraws from verify stdout and stderr.",
-                    ),
-                    (
-                        "omit_stderr_on_success",
-                        "True by default: drop the stderr of a verify step that exits 0, keeping its stdout, while preserving stderr when verify fails.",
-                    ),
-                    (
-                        "revert_on_verify_failure",
-                        "When true and a verify step exits non-zero, automatically roll back the patched files from their pre-patch snapshots before releasing the Lease.",
-                    ),
+                    ("strip_ansi", "Strip ANSI/CR redraws from verify output (default true)."),
+                    ("omit_stderr_on_success", "Drop verify stderr on exit 0 (default true)."),
+                    ("revert_on_verify_failure", "Auto-rollback patched files if verify exits non-zero."),
                     (
                         "best_effort",
-                        "False by default: when true and the edits touch more than one file, apply each file's edits all or not at all on their own, answer the refused files in failed_edits, and commit one step of the files that changed.",
+                        "Apply multi-file edits per file, returning refused files in failed_edits (default false).",
                     ),
                     (
                         "refresh_digests_after_verify",
-                        "False by default: when true and verify passes, answer after_digests read after verify, so a formatter run as verify leaves usable expected_sha256 values.",
+                        "Re-read after_digests after passing verify (e.g. formatters; default false).",
                     ),
                 ],
             ]

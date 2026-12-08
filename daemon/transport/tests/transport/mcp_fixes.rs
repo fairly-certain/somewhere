@@ -1231,6 +1231,19 @@ async fn coding_profile_omits_structured_content_and_output_schema_for_all_works
             text.contains(snippet),
             "{cap} op path text missing {snippet:?}: {text}"
         );
+        // Under Profile::Coding, rendered workspace.* calls omit the redundant operation
+        // resource_link (~285 B); the op_ ID stays in content[0].text and _meta.
+        let coding_content = coding["result"]["content"].as_array().expect("content");
+        assert!(
+            coding_content
+                .iter()
+                .all(|block| block["type"] != "resource_link"),
+            "{cap} operation path under Profile::Coding must omit operation_link: {coding}"
+        );
+        assert!(
+            coding["result"]["_meta"]["dev.fairlycertain.somewhere/operation"].is_string(),
+            "{cap} operation path under Profile::Coding must retain operation ID in _meta: {coding}"
+        );
 
         let (status, full) = post_mcp(
             &op_rig,
@@ -1244,6 +1257,13 @@ async fn coding_profile_omits_structured_content_and_output_schema_for_all_works
         assert!(
             full["result"].get("structuredContent").is_some(),
             "{cap} operation path under Profile::All must keep structuredContent: {full}"
+        );
+        let full_content = full["result"]["content"].as_array().expect("content");
+        assert!(
+            full_content
+                .iter()
+                .any(|block| block["type"] == "resource_link"),
+            "{cap} operation path under Profile::All must keep operation_link: {full}"
         );
     }
 

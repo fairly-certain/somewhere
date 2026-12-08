@@ -354,7 +354,10 @@ impl Mcp {
                 "\nNext: note what you conclude on {id} with kernel.operation.note.v1."
             ));
         }
-        let mut content = vec![text_block(text), operation_link(id)];
+        let mut content = vec![text_block(text)];
+        if !omit_structured {
+            content.push(operation_link(id));
+        }
         content.extend(self.evidence_links(read));
         out["content"] = Value::Array(content);
         out["_meta"] = self.meta(meta);

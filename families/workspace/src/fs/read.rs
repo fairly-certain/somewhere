@@ -21,19 +21,13 @@ use crate::failure::WorkspaceFailure;
 pub(super) const SCOPE: [(&str, &str); 4] = [
     (
         "machine",
-        "As the machines View names it, such as apple/int-9313.",
+        "Target from machines View (e.g. apple/int-9313).",
     ),
-    (
-        "instance",
-        "The provider instance; the host's own when absent.",
-    ),
-    (
-        "repository",
-        "Its path under ~/stack, such as services/api.",
-    ),
+    ("instance", "Provider instance (default: local host)."),
+    ("repository", "Path under ~/stack (e.g. services/api)."),
     (
         "root",
-        "Instead of a repository, a directory under the home that paths are relative to, such as ~/work; the home when neither is named.",
+        "Dir under $HOME instead of repository (default: $HOME).",
     ),
 ];
 
@@ -309,7 +303,7 @@ impl Verb for Read {
     fn describe() -> Described {
         Described::new(
             "Read several files, or line ranges of them, in a running machine in one call, each with its SHA-256 digest.",
-            "Reading guest source before an edit: pass a file's sha256 to workspace.patch.v1 as expected_sha256.",
+            "Reading source before edits; pass sha256 to workspace.patch.v1 as expected_sha256.",
         )
         .prerequisite(RUNNING, None)
         .example(json!({"machine": "firecracker/int-9313", "repository": "frontends/frontend",
@@ -318,15 +312,15 @@ impl Verb for Read {
         .arguments(&arguments(&[
             (
                 "items",
-                "Files to read: path, and start_line and end_line, or byte_offset from a truncated item's next_byte_offset.",
+                "Files to read: path plus start_line/end_line or byte_offset.",
             ),
             (
                 "max_total_bytes",
-                "The batch's byte budget: 65536 by default, 131072 at most.",
+                "Batch byte budget (default 38912, max 131072).",
             ),
             (
                 "include_line_numbers",
-                "Prefix each line with its number and a tab.",
+                "Prefix lines with number and tab.",
             ),
         ]))
     }
@@ -351,20 +345,20 @@ impl Verb for Search {
     fn describe() -> Described {
         Described::new(
             "Search code in a running machine's checkout for a pattern, answering each match's path, line and text.",
-            "Finding a symbol or string in guest code instead of running rg through a shell.",
+            "Finding symbols or strings without shelling out to rg.",
         )
         .prerequisite(RUNNING, None)
         .example(json!({"machine": "firecracker/int-9313", "repository": "frontends/frontend",
             "pattern": "deriveDeskPhase", "literal": true, "globs": ["*.ts"]}))
         .arguments(&arguments(&[
-            ("pattern", "A regular expression, or a literal string with literal: true."),
-            ("path", "A directory under the scope to search; all of it by default."),
-            ("literal", "Match the pattern as written."),
-            ("case_sensitive", "True by default."),
-            ("globs", "Globs selecting the files searched, such as *.ts or !dist/**."),
-            ("max_matches", "The most matches to answer."),
-            ("context_lines", "Lines of context before and after each match."),
-            ("max_bytes", "The most bytes of matches to answer."),
+            ("pattern", "Regex, or literal string with literal: true."),
+            ("path", "Subdir to search (default: whole scope)."),
+            ("literal", "Match pattern literally."),
+            ("case_sensitive", "Default true."),
+            ("globs", "File filter globs (e.g. *.ts, !dist/**)."),
+            ("max_matches", "Max matches returned."),
+            ("context_lines", "Context lines around each match."),
+            ("max_bytes", "Max match bytes returned."),
         ]))
     }
 
@@ -388,17 +382,17 @@ impl Verb for List {
     fn describe() -> Described {
         Described::new(
             "List a directory in a running machine, with each entry's kind, size, mode and modification time.",
-            "Seeing what a guest directory holds instead of running ls or find through a shell.",
+            "Inspecting guest directories without ls or find.",
         )
         .prerequisite(RUNNING, None)
         .example(json!({"machine": "firecracker/int-9313", "repository": "frontends/frontend",
             "path": "src", "depth": 2}))
         .arguments(&arguments(&[
-            ("path", "The directory under the scope; the scope itself by default."),
-            ("depth", "How deep to walk: 1, the directory's own entries, by default."),
-            ("max_entries", "The most entries to answer."),
-            ("include_hidden", "True by default."),
-            ("skip", "Names never listed or entered: .git and node_modules by default."),
+            ("path", "Subdir to list (default: scope root)."),
+            ("depth", "Walk depth (default 1)."),
+            ("max_entries", "Max entries returned."),
+            ("include_hidden", "Default true."),
+            ("skip", "Names to skip (default: .git, node_modules)."),
         ]))
     }
 

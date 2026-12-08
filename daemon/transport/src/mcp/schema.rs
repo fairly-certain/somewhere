@@ -258,47 +258,75 @@ fn collapse_any_of(members: &mut serde_json::Map<String, Value>) {
 }
 
 /// A schema as a tool carries it: without the document metadata (`$schema`, `$id`,
-/// `capability`) or redundant `schemars` boilerplate (`additionalProperties: false`,
-/// `default: null`, Rust integer bit-width `format` annotations, verbose `oneOf`/`const`
-/// enums, and nullable `anyOf` wrappers) that a model does not need, while preserving full
-/// JSON Schema validation in the daemon's canonical registry.
+/// `capability`, `title`) or redundant `schemars` boilerplate (`additionalProperties: false`
+/// or `true`, `default: null`, Rust integer bit-width `format` annotations, verbose
+/// `oneOf`/`const` enums, and nullable `anyOf` wrappers) that a model does not need, while
+/// preserving full JSON Schema validation in the daemon's canonical registry.
 pub(super) fn bare(schema: Value) -> Value {
-    bare_schema(schema, true)
+    bare_schema(schema, true, false)
 }
 
-fn bare_schema_map(value: Value) -> Value {
+/// An output schema as a tool carries it: everything [`bare`] strips, plus output-irrelevant
+/// validation metadata (`default`, numeric/length/item bounds, `format`, `description`) that
+/// only describe input constraints or prose and never change the response object's shape.
+pub(super) fn bare_output(schema: Value) -> Value {
+    bare_schema(schema, true, true)
+}
+
+fn bare_schema_map(value: Value, output: bool) -> Value {
     match value {
         Value::Object(map) => Value::Object(
             map.into_iter()
-                .map(|(name, subschema)| (name, bare_schema(subschema, false)))
+                .map(|(name, subschema)| (name, bare_schema(subschema, false, output)))
                 .collect(),
         ),
         other => other,
     }
 }
 
-fn bare_schema_list(value: Value) -> Value {
+fn bare_schema_list(value: Value, output: bool) -> Value {
     match value {
-        Value::Array(items) => {
-            Value::Array(items.into_iter().map(|v| bare_schema(v, false)).collect())
-        }
+        Value::Array(items) => Value::Array(
+            items
+                .into_iter()
+                .map(|v| bare_schema(v, false, output))
+                .collect(),
+        ),
         other => other,
     }
 }
 
-fn bare_schema(schema: Value, top_level: bool) -> Value {
+fn bare_schema(schema: Value, top_level: bool, output: bool) -> Value {
     let Value::Object(map) = schema else {
         return schema;
     };
     let mut members = serde_json::Map::with_capacity(map.len());
     for (key, value) in map {
-        if matches!(key.as_str(), "$schema" | "$id") || (top_level && key == "capability") {
+        if matches!(key.as_str(), "$schema" | "$id" | "title") || (top_level && key == "capability")
+        {
             continue;
         }
-        if key == "additionalProperties" && value == Value::Bool(false) {
+        if key == "additionalProperties" && value.is_boolean() {
             continue;
         }
-        if key == "default" && value.is_null() {
+        if key == "default" && (output || value.is_null()) {
+            continue;
+        }
+        if output
+            && matches!(
+                key.as_str(),
+                "minimum"
+                    | "maximum"
+                    | "exclusiveMinimum"
+                    | "exclusiveMaximum"
+                    | "minLength"
+                    | "maxLength"
+                    | "minItems"
+                    | "maxItems"
+                    | "format"
+                    | "description"
+            )
+        {
             continue;
         }
         if key == "format"
@@ -310,9 +338,9 @@ fn bare_schema(schema: Value, top_level: bool) -> Value {
         }
         let next = match key.as_str() {
             "properties" | "patternProperties" | "$defs" | "definitions" | "dependentSchemas" => {
-                bare_schema_map(value)
+                bare_schema_map(value, output)
             }
-            "anyOf" | "oneOf" | "allOf" | "prefixItems" => bare_schema_list(value),
+            "anyOf" | "oneOf" | "allOf" | "prefixItems" => bare_schema_list(value, output),
             "items"
             | "additionalProperties"
             | "additionalItems"
@@ -321,7 +349,7 @@ fn bare_schema(schema: Value, top_level: bool) -> Value {
             | "then"
             | "else"
             | "contains"
-            | "propertyNames" => bare_schema(value, false),
+            | "propertyNames" => bare_schema(value, false, output),
             _ => value,
         };
         members.insert(key, next);
@@ -579,6 +607,61 @@ mod tests {
         assert_eq!(
             compacted["properties"]["matching_type_one_of"],
             json!({"type": "string", "enum": ["a", "b"]})
+        );
+    }
+
+    #[test]
+    fn bare_output_strips_validation_constraints_and_prose_while_preserving_shape() {
+        let output = json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "title": "VerifyOutput",
+            "type": "object",
+            "additionalProperties": true,
+            "required": ["ok", "count"],
+            "properties": {
+                "ok": {"type": "boolean", "default": false, "description": "Whether verify passed."},
+                "count": {"type": "integer", "minimum": 0, "maximum": 100, "format": "uint32"},
+                "checked_at": {"type": "string", "default": "", "format": "date-time"},
+                "title": {"type": "string", "minLength": 1},
+                "minimum": {"type": "integer", "minimum": 0},
+                "items": {
+                    "type": "array",
+                    "minItems": 0,
+                    "items": {
+                        "type": "object",
+                        "title": "Item",
+                        "properties": {
+                            "name": {"type": "string", "description": "Item name."}
+                        },
+                        "required": ["name"]
+                    }
+                }
+            }
+        });
+        let compacted = bare_output(output);
+        assert_eq!(
+            compacted,
+            json!({
+                "type": "object",
+                "required": ["ok", "count"],
+                "properties": {
+                    "ok": {"type": "boolean"},
+                    "count": {"type": "integer"},
+                    "checked_at": {"type": "string"},
+                    "title": {"type": "string"},
+                    "minimum": {"type": "integer"},
+                    "items": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "name": {"type": "string"}
+                            },
+                            "required": ["name"]
+                        }
+                    }
+                }
+            })
         );
     }
 }

@@ -240,9 +240,9 @@ impl Verb for Run {
     fn describe() -> Described {
         Described::new(
             "Run a command, or ordered or parallel steps such as typecheck, lint and test, in a running machine without a login shell, answering each step's exit code, clean output and time.",
-            "Building, testing or checking guest code; parallel: true runs independent verification steps concurrently, and exclusive_write: true keeps every other writer out while it runs.",
+            "Building, testing or checking code; parallel: true runs steps concurrently; exclusive_write: true holds writer Lease.",
         )
-        .avoid_when("Editing files, which is workspace.patch.v1: a run's changes cannot be reverted.")
+        .avoid_when("Editing files (use workspace.patch.v1, which can revert).")
         .prerequisite(RUNNING, None)
         .example(json!({"machine": "firecracker/int-9313", "repository": "frontends/frontend",
             "parallel": true,
@@ -251,41 +251,23 @@ impl Verb for Run {
             &[
                 &SCOPE[..],
                 &[
-                    ("repositories", "Further repositories the workspace spans."),
-                    ("command", "One argument vector to run, never a shell string."),
-                    (
-                        "steps",
-                        "Instead of command, steps: each a command, with env, timeout_seconds and a directory under the scope.",
-                    ),
-                    ("stop_on_error", "True by default: stop at the first step that fails (ignored when parallel is true)."),
-                    ("parallel", "False by default: when true, run all steps concurrently and return their results in input order."),
-                    ("strip_ansi", "True by default: strip ANSI escape codes and carriage-return progress redraws from stdout and stderr."),
-                    ("tail_lines", "Optional maximum trailing lines kept per stream on each step."),
-                    ("stdout_tail_lines", "Trailing stdout lines kept on each step; tail_lines when absent."),
-                    ("stderr_tail_lines", "Trailing stderr lines kept on each step; tail_lines when absent."),
-                    (
-                        "omit_stderr_on_success",
-                        "True by default: drop the stderr of a step that exits 0, keeping its stdout, so warnings from a passing step do not crowd the answer.",
-                    ),
-                    (
-                        "grep",
-                        "Optional case-insensitive substring filter (separate alternatives with '|', e.g. 'not ok|FAIL|Error') to keep only matching lines and surrounding context before tail capping.",
-                    ),
-                    (
-                        "context_lines",
-                        "Lines of context kept on each side of every grep match (default 2, max 20).",
-                    ),
-                    ("env", "Variables added to every step's environment."),
-                    (
-                        "secrets",
-                        "Map of ENV_VAR -> named secret binding (from sw://views/secrets_bindings) resolved on the host, injected into step env, and scrubbed from returned stdout/stderr.",
-                    ),
-                    ("timeout_seconds", "The whole run's limit: 600 by default, 1200 at most."),
-                    ("max_output_bytes", "Output kept per stream and step: 32768 by default."),
-                    (
-                        "exclusive_write",
-                        "Hold the workspace's writer Lease while it runs, as an edit does.",
-                    ),
+                    ("repositories", "Extra repositories in scope."),
+                    ("command", "Argv to run (not a shell string)."),
+                    ("steps", "Multiple steps (command, env, timeout_seconds, directory)."),
+                    ("stop_on_error", "Stop on first failure (default true; ignored when parallel)."),
+                    ("parallel", "Run steps concurrently, returning results in order (default false)."),
+                    ("strip_ansi", "Strip ANSI/CR redraws (default true)."),
+                    ("tail_lines", "Max trailing lines per stream per step."),
+                    ("stdout_tail_lines", "Max trailing stdout lines (default: tail_lines)."),
+                    ("stderr_tail_lines", "Max trailing stderr lines (default: tail_lines)."),
+                    ("omit_stderr_on_success", "Drop stderr on exit 0 (default true)."),
+                    ("grep", "Case-insensitive '|' filter keeping matching lines + context before tailing."),
+                    ("context_lines", "Context lines around grep matches (default 2, max 20)."),
+                    ("env", "Extra env vars for every step."),
+                    ("secrets", "ENV_VAR -> secret binding name (host-resolved, scrubbed from output)."),
+                    ("timeout_seconds", "Total timeout in seconds (default 600, max 1200)."),
+                    ("max_output_bytes", "Max bytes per stream/step (default 32768)."),
+                    ("exclusive_write", "Hold writer Lease while running."),
                 ],
             ]
             .concat(),

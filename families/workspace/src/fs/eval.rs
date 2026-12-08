@@ -105,9 +105,9 @@ impl Verb for Eval {
     fn describe() -> Described {
         Described::new(
             "Run a short JavaScript (Node.js) or Python Code-Mode script inside a running machine with a pre-loaded typed `ws` SDK (list, search, read, readMany, readMeta, outline, json, run, fs, path, and transactional write/replace when write: true).",
-            "Compressing multi-file exploration, structural analysis, or repetitive mechanical refactors into one fast call instead of 5-15 sequential read/search/patch round-trips.",
+            "Batching multi-file exploration or mechanical refactors into one call instead of 5-15 round-trips.",
         )
-        .avoid_when("Simple single-file reads (workspace.read.v1) or targeted hand-written edits where revertable workspace.patch.v1 steps are preferred.")
+        .avoid_when("Single reads (workspace.read.v1) or revertable edits (workspace.patch.v1).")
         .prerequisite(RUNNING, None)
         .example(json!({
             "machine": "docker/dev-box",
@@ -119,26 +119,17 @@ impl Verb for Eval {
             &[
                 &SCOPE[..],
                 &[
-                    ("repositories", "Further repositories the workspace spans."),
+                    ("repositories", "Extra repositories in scope."),
                     (
                         "code",
-                        "Script body: async JS with only `ws` in scope (`return value;`; `require(...)` other modules) or Python with `ws` (`ws.emit(value)`). With write: true, ws.write/ws.replace roll back on throw. Keep returned data under 24 KB.",
+                        "Async JS (`ws` in scope, `return val;`) or Python (`ws.emit(val)`). With write: true, writes roll back on throw. Keep return < 24 KB.",
                     ),
-                    ("language", "Runtime language: \"js\" (default, Node.js) or \"python\"."),
-                    (
-                        "write",
-                        "False by default (read-only). Set true to enable transactional ws.write/ws.replace under the workspace ExclusiveWrite Lease.",
-                    ),
-                    (
-                        "strip_ansi",
-                        "True by default: strip ANSI escape codes and carriage-return progress redraws from stdout and stderr.",
-                    ),
-                    (
-                        "omit_stderr_on_success",
-                        "False by default, since a script's stderr is its own console.error output: when true, drop stderr of a script that succeeds. A failing script's stderr is always kept.",
-                    ),
-                    ("timeout_seconds", "Script timeout in seconds (default 30, max 120)."),
-                    ("max_output_bytes", "Maximum stdout/stderr bytes kept before the inline limits of 8 KiB and 4 KiB (default 24576, at most 65536)."),
+                    ("language", "\"js\" (default) or \"python\"."),
+                    ("write", "Enable transactional ws.write/ws.replace under writer Lease (default false)."),
+                    ("strip_ansi", "Strip ANSI/CR redraws (default true)."),
+                    ("omit_stderr_on_success", "Drop stderr when script succeeds (default false)."),
+                    ("timeout_seconds", "Timeout in seconds (default 30, max 120)."),
+                    ("max_output_bytes", "Max stdout/stderr bytes (default 24576, max 65536)."),
                 ],
             ]
             .concat(),
