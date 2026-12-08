@@ -7,8 +7,16 @@ useDefault = true
 # `secrets.bind.v1` and `secrets.unbind.v1` exceed gitleaks's 3.5-bit entropy threshold on
 # `generic-api-key` because the identifier contains `secret` adjacent to `=` or `,`.
 [allowlist]
-description = "Allowlist exact generated secrets.* capability names (never weakens secret detection)"
+description = "Allowlist exact generated secrets.* capability names and synthetic unit-test fixtures (never weakens secret detection)"
+commits = [
+    # Archived WX-04 benchmark commit (self-signed localhost test PEM in tunnel_multiplex.rs / tunnel_bench.rs).
+    "b7df4bf008716400f60ca80546fe35157d5a900d",
+]
 regexTarget = "secret"
 regexes = [
     '''^secrets\.(bind|unbind)\.v1\.?$''',
+    # Dummy 0..f hex string used in status.rs redaction unit tests to prove session_binding_token is stripped.
+    '''0123456789abcdef0123456789abcdef''',
+    # Synthetic self-signed test key for `node.example.ts.net` in daemon/federation/src/listener.rs unit tests.
+    '''MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgiGtRgnvOpnkDHts4''',
 ]
