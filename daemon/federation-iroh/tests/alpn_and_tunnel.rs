@@ -1,3 +1,8 @@
+#![allow(
+    clippy::disallowed_methods,
+    reason = "tests: the ast-grep rule no-real-time-in-tests holds them to the time rule"
+)]
+
 mod common;
 
 use std::sync::Arc;

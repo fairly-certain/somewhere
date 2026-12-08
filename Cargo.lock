@@ -4753,6 +4753,8 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.1",
+ "sw-client-core",
+ "sw-client-remote",
  "sw-contract",
  "sw-core",
  "sw-federation",
