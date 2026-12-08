@@ -351,7 +351,11 @@ fn describe() -> Describe {
         avoid_when: Some(
             "A ticket branch pushed seconds ago: guests fetch it from GitLab directly when the mirror lacks it.".into(),
         ),
-        prerequisites: Vec::new(),
+        prerequisites: vec![sw_kernel::describe::Prerequisite {
+            name: "GitLab is reachable over SSH from this host (work VPN connected if required)"
+                .into(),
+            detail: None,
+        }],
         example: Some(json!({})),
         arguments: BTreeMap::new(),
         cli: None,

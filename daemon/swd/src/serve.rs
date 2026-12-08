@@ -997,7 +997,10 @@ async fn lifetime(
         .with_device_seats(serving.device_seats)
         .with_client_devices(serving.client_devices.clone())
         .with_shared_allowed_contexts(serving.allowed_contexts);
-    let app = sw_transport::app(workspace::serving(transport.clone(), serving.fast), serving.owner);
+    let app = sw_transport::app(
+        workspace::serving(transport.clone(), serving.fast),
+        serving.owner,
+    );
     // The peer routes on the tailnet listener, and the greetings of enrolled peers.
     if let Some(incoming) = peers.incoming {
         let federation = peers.federation.clone();
@@ -1007,7 +1010,14 @@ async fn lifetime(
             let _ = sw_federation::serve_gated(federation, incoming, peer_stop, peer_gate).await;
         });
     }
-    bootstrap::spawn_carriers(&mut background, &serving.log, peers.federation.clone(), serving.client_devices, transport, stopped.clone());
+    bootstrap::spawn_carriers(
+        &mut background,
+        &serving.log,
+        peers.federation.clone(),
+        serving.client_devices,
+        transport,
+        stopped.clone(),
+    );
     servers.spawn(async move {
         if let Err(e) = sw_transport::serve(listener, app, shutdown(stopped)).await {
             tracing::warn!(error = %e, "the socket's server ended with an error");

@@ -3,22 +3,22 @@
 Run a short JavaScript (Node.js) or Python Code-Mode script inside a running machine with a pre-loaded typed `ws` SDK (list, search, read, readMany, readMeta, outline, json, run, fs, path, and transactional write/replace when write: true).
 
 - Effect: non_replayable; holds a workspace Lease.
-- Use when: Compressing multi-file exploration, structural analysis, or repetitive mechanical refactors into one fast call instead of 5-15 sequential read/search/patch round-trips.
-- Avoid when: Simple single-file reads (workspace.read.v1) or targeted hand-written edits where revertable workspace.patch.v1 steps are preferred.
+- Use when: Batching multi-file exploration or mechanical refactors into one call instead of 5-15 round-trips.
+- Avoid when: Single reads (workspace.read.v1) or revertable edits (workspace.patch.v1).
 - Prerequisite, the machine is running.
 - Arguments:
-  - `code` string, required: Script body: async JS with only `ws` in scope (`return value;`; `require(...)` other modules) or Python with `ws` (`ws.emit(value)`). With write: true, ws.write/ws.replace roll back on throw. Keep returned data under 24 KB.
+  - `code` string, required: Async JS (`ws` in scope, `return val;`) or Python (`ws.emit(val)`). With write: true, writes roll back on throw. Keep return < 24 KB.
   - `machine` string, required
   - `instance` string
-  - `language` string: Runtime language: "js" (default, Node.js) or "python".
-  - `max_output_bytes` integer: Maximum stdout/stderr bytes kept before the inline limits of 8 KiB and 4 KiB (default 24576, at most 65536).
-  - `omit_stderr_on_success` boolean: False by default, since a script's stderr is its own console.error output: when true, drop stderr of a script that succeeds. A failing script's stderr is always kept.
+  - `language` string: "js" (default) or "python".
+  - `max_output_bytes` integer: Max stdout/stderr bytes (default 24576, max 65536).
+  - `omit_stderr_on_success` boolean: Drop stderr when script succeeds (default false).
   - `repositories` array
   - `repository` string
   - `root` string
-  - `strip_ansi` boolean: True by default: strip ANSI escape codes and carriage-return progress redraws from stdout and stderr.
-  - `timeout_seconds` integer: Script timeout in seconds (default 30, max 120).
-  - `write` boolean: False by default (read-only). Set true to enable transactional ws.write/ws.replace under the workspace ExclusiveWrite Lease.
+  - `strip_ansi` boolean: Strip ANSI/CR redraws (default true).
+  - `timeout_seconds` integer: Timeout in seconds (default 30, max 120).
+  - `write` boolean: Enable transactional ws.write/ws.replace under writer Lease (default false).
 
 ```sh
 sw mcp call workspace.eval.v1 '{"code":"const files = ws.list('\''src/routes/billing'\'', { ext: ['\''tsx'\''] }); return files.map(f => ws.outline(f.path));","language":"js","machine":"docker/dev-box","repository":"packages/web"}' --key <key>

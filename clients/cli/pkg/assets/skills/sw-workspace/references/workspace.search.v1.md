@@ -3,19 +3,19 @@
 Search code in a running machine's checkout for a pattern, answering each match's path, line and text.
 
 - Effect: repeatable_read; stateless fast-path read outside any Operation when policy allows (no Lease, no op_ ID; `_meta` carries `dev.fairlycertain.somewhere/fast: true`; falls back to an Operation when policy requires a Decision).
-- Use when: Finding a symbol or string in guest code instead of running rg through a shell.
+- Use when: Finding symbols or strings without shelling out to rg.
 - Prerequisite, the machine is running.
 - Arguments:
   - `machine` string, required
-  - `pattern` string, required: A regular expression, or a literal string with literal: true.
-  - `case_sensitive` boolean: True by default.
-  - `context_lines` integer: Lines of context before and after each match.
-  - `globs` array: Globs selecting the files searched, such as *.ts or !dist/**.
+  - `pattern` string, required: Regex, or literal string with literal: true.
+  - `case_sensitive` boolean: Default true.
+  - `context_lines` integer: Context lines around each match.
+  - `globs` array: File filter globs (e.g. *.ts, !dist/**).
   - `instance` string
-  - `literal` boolean: Match the pattern as written.
-  - `max_bytes` integer: The most bytes of matches to answer.
-  - `max_matches` integer: The most matches to answer.
-  - `path` string: A directory under the scope to search; all of it by default.
+  - `literal` boolean: Match pattern literally.
+  - `max_bytes` integer: Max match bytes returned.
+  - `max_matches` integer: Max matches returned.
+  - `path` string: Subdir to search (default: whole scope).
   - `repository` string
   - `root` string
 

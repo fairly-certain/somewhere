@@ -41,9 +41,9 @@ impl IrohCarrierConfig {
     /// Reads operator configuration from environment variables with safe sovereign defaults
     /// (`enabled = false`, `IrohRelayPolicy::Disabled`).
     pub fn from_env(state_dir: &Path) -> Result<Self, EndpointConfigError> {
-        let enabled = std::env::var(ENV_IROH_ENABLE)
-            .ok()
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+        let enabled = std::env::var(ENV_IROH_ENABLE).ok().is_some_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
+        });
         let relay_policy = match std::env::var(ENV_IROH_RELAYS) {
             Ok(raw) if !raw.trim().is_empty() => IrohRelayPolicy::parse_custom_list(&raw)?,
             _ => IrohRelayPolicy::Disabled,

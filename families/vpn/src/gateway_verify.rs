@@ -70,6 +70,10 @@ impl Verb for VerifyGateway {
             "Verify Tailscale OAuth scopes, ACL tag readiness, synthetic route approval, and local VPN helper v2 posture.",
             "Run live read-only capability checks before or after enabling Split-Tunnel Gateway sharing.",
         )
+        .prerequisite(
+            "Tailscale status is readable on this host (and an OAuth binding is set for API checks)",
+            None,
+        )
         .example(json!({}))
         .arguments(&[
             ("oauth_binding", "Optional secret binding name (defaults to `tailscale-dns-oauth`)."),

@@ -3,14 +3,14 @@
 Read several files, or line ranges of them, in a running machine in one call, each with its SHA-256 digest.
 
 - Effect: repeatable_read; stateless fast-path read outside any Operation when policy allows (no Lease, no op_ ID; `_meta` carries `dev.fairlycertain.somewhere/fast: true`; falls back to an Operation when policy requires a Decision).
-- Use when: Reading guest source before an edit: pass a file's sha256 to workspace.patch.v1 as expected_sha256.
+- Use when: Reading source before edits; pass sha256 to workspace.patch.v1 as expected_sha256.
 - Prerequisite, the machine is running.
 - Arguments:
-  - `items` array, required: Files to read: path, and start_line and end_line, or byte_offset from a truncated item's next_byte_offset.
+  - `items` array, required: Files to read: path plus start_line/end_line or byte_offset.
   - `machine` string, required
-  - `include_line_numbers` boolean: Prefix each line with its number and a tab.
+  - `include_line_numbers` boolean: Prefix lines with number and tab.
   - `instance` string
-  - `max_total_bytes` integer: The batch's byte budget: 65536 by default, 131072 at most.
+  - `max_total_bytes` integer: Batch byte budget (default 38912, max 131072).
   - `repository` string
   - `root` string
 

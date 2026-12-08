@@ -7,10 +7,10 @@ Combine another workspace's edits into this one; refused until a merge exists.
 - Prerequisite, the machine is running.
 - Arguments:
   - `from` array, required: The other workspace's repositories.
-  - `machine` string, required
-  - `repository` string, required
-  - `instance` string
-  - `repositories` array
+  - `machine` string, required: As the machines View names it, such as apple/int-9313.
+  - `repository` string, required: Its path under ~/stack, such as services/api.
+  - `instance` string: The provider instance; the host's own when absent.
+  - `repositories` array: Further repositories the workspace spans.
 
 ```sh
 sw mcp call workspace.combine.v1 '{"from":["frontend"],"machine":"apple/int-9313","repository":"services/api"}' --key <key>

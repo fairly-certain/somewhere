@@ -689,6 +689,10 @@ pub fn register(
         use_when: Some(
             "swd misbehaves, or before installing or relying on it: read sw://views/readiness?subject=daemon.".into(),
         ),
+        prerequisites: vec![sw_kernel::describe::Prerequisite {
+            name: "none; swd is running".into(),
+            detail: None,
+        }],
         example: Some(serde_json::json!({"subject": "daemon"})),
         arguments: sw_kernel::describe::arguments(&[(
             "subject",

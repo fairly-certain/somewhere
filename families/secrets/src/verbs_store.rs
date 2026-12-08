@@ -149,6 +149,10 @@ impl Verb for StoreSecret {
             "Save a Tailscale OAuth client secret or API credential directly into Keychain, Secret Service, 1Password, or env-file without placing secret bytes in Operation arguments or logs.",
         )
         .avoid_when("A delegated agent tries to invoke it — only a direct interactive person session may store secret material.")
+        .prerequisite(
+            "direct interactive person session and a configured writable secret provider",
+            None,
+        )
         .arguments(&[
             ("name", "Logical binding name (for example `tailscale-dns-oauth`)."),
             ("provider", "Optional writable secret provider ID (auto-selected if omitted)."),

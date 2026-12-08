@@ -555,7 +555,10 @@ pub fn register_with_roles(
             "Resolve a ticket key or URL before asserting an `implements` claim.".into(),
         ),
         avoid_when: None,
-        prerequisites: Vec::new(),
+        prerequisites: vec![sw_kernel::describe::Prerequisite {
+            name: "none for local canonical normalization; active Context ticket extension when fetch is true".into(),
+            detail: None,
+        }],
         example: Some(json!({"input": "acme:ACME-42", "fetch": false})),
         arguments: BTreeMap::from([
             ("input".into(), "Ticket key, reference, or URL.".into()),
