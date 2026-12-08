@@ -400,6 +400,7 @@ async fn stream_connector_and_0600_unix_bridge_parity_keepalive_and_uncertain_ou
         let mut buf = [0u8; 64];
         hang_stream.read(&mut buf)
     });
+    // ast-grep-ignore: no-real-time-in-test-files -- ok(time): lets OS reader thread enter blocking Read::read before interrupting
     tokio::time::sleep(Duration::from_millis(30)).await;
     interrupter.interrupt();
     let read_res = reader_thread.join().expect("reader thread joined");
@@ -571,6 +572,7 @@ async fn wifi_to_cellular_and_android_network_change_recovery_and_revocation_lat
         .expect("live connection before revoke");
     let accepts_before_revoke = server.accepted_conns.load(Ordering::SeqCst);
     server.revoke_all().await;
+    // ast-grep-ignore: no-real-timeout-in-test-files -- bound(timeout): QUIC APPLICATION_CLOSE frame arrives within 200 ms
     let close_reason = tokio::time::timeout(Duration::from_millis(200), live_conn.closed())
         .await
         .expect("revocation close frame must arrive promptly");

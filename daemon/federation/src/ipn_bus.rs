@@ -359,6 +359,7 @@ mod tests {
         assert!(bus.next_event().await.unwrap().unwrap().is_relevant());
         opened_rx.await.unwrap();
         drop(bus);
+        // ast-grep-ignore: no-real-timeout-in-tests -- bound(timeout): local Unix socket EOF after drop(bus)
         let read = tokio::time::timeout(std::time::Duration::from_secs(5), server)
             .await
             .expect("the connection closes once the stream is dropped")

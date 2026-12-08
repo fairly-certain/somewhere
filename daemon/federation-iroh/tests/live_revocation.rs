@@ -70,6 +70,7 @@ async fn revoking_peer_daemon_terminates_active_quic_tunnel_within_100ms_and_blo
     assert_eq!(&echo, b"ping-before-revoke");
 
     // Revoke the enrolled peer via real kernel.daemon.revoke.v1 while the tunnel is mid-flight!
+    // ast-grep-ignore: no-real-time-in-test-files -- ok(time): asserts real QUIC revocation latency < 100 ms
     let started = Instant::now();
     server.revoke_peer(&peer_daemon_id).await;
 
@@ -147,6 +148,7 @@ async fn revoking_client_device_terminates_active_sse_stream_within_100ms_and_bl
     assert_eq!(sse_stream.status().as_u16(), 200);
 
     // Revoke the client device while the SSE stream is actively open!
+    // ast-grep-ignore: no-real-time-in-test-files -- ok(time): asserts real QUIC revocation latency < 100 ms
     let started = Instant::now();
     let revoked = server
         .client_devices

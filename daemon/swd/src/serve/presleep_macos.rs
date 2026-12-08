@@ -365,6 +365,7 @@ mod tests {
             .await
             .expect("IORegisterForSystemPower registers");
         assert!(!running.thread.is_finished(), "the run loop is running");
+        // ast-grep-ignore: no-real-timeout-in-tests -- bound(timeout): CFRunLoopStop wakes the OS power thread
         let teardown = tokio::time::timeout(BOUND, running.shutdown())
             .await
             .expect("the run loop stops in bound")
@@ -385,6 +386,7 @@ mod tests {
         let mut tasks = tokio::task::JoinSet::new();
         tasks.spawn(monitor(tx, stop));
         stop_tx.send(true).expect("stop");
+        // ast-grep-ignore: no-real-timeout-in-tests -- bound(timeout): monitor exits once stop_tx fires
         tokio::time::timeout(BOUND, tasks.join_next())
             .await
             .expect("monitor ends in bound")

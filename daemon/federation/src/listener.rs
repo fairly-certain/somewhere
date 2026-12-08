@@ -862,6 +862,7 @@ ZS50cy5uZXQwCgYIKoZIzj0EAwIDSQAwRgIhAP+GnOOpyiHQHeZaftsHqv0EOW4g
 
     /// A generous limit for what must happen: these tests never wait on it when they pass.
     async fn within<F: std::future::Future>(f: F) -> F::Output {
+        // ast-grep-ignore: no-real-timeout-in-tests -- bound(timeout): generous ceiling for real loopback socket transitions
         tokio::time::timeout(Duration::from_secs(5), f)
             .await
             .expect("the listener did not get there within 5 s")
@@ -908,6 +909,7 @@ ZS50cy5uZXQwCgYIKoZIzj0EAwIDSQAwRgIhAP+GnOOpyiHQHeZaftsHqv0EOW4g
         mock.set_status(running("node.example.ts.net"));
         mock.notify(r#"{"State":6}"#);
         let mut state = listener.state.clone();
+        // ast-grep-ignore: no-real-timeout-in-tests -- bound(timeout): IPN bus notification wakes listener within 500 ms
         tokio::time::timeout(
             Duration::from_millis(500),
             state.wait_for(|s| matches!(s, ListenerState::Serving { .. })),
@@ -942,6 +944,7 @@ ZS50cy5uZXQwCgYIKoZIzj0EAwIDSQAwRgIhAP+GnOOpyiHQHeZaftsHqv0EOW4g
         mock.set_status(running("renamed.example.ts.net"));
         mock.notify(r#"{"NetMap":{"SelfNode":{}}}"#);
         let mut state = listener.state.clone();
+        // ast-grep-ignore: no-real-timeout-in-tests -- bound(timeout): IPN bus NetMap rename rebinds within 500 ms
         tokio::time::timeout(
             Duration::from_millis(500),
             state.wait_for(|s| s.url() == Some("https://renamed.example.ts.net:0/")),

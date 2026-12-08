@@ -969,7 +969,7 @@ mod tests {
             {
                 return grant;
             }
-            // ast-grep-ignore: no-real-timeout-in-test-files -- bound(timeout): the driver's next commit
+            // ast-grep-ignore: no-real-timeout-in-tests -- bound(timeout): the driver's next commit
             tokio::time::timeout(std::time::Duration::from_secs(5), changes.changed())
                 .await
                 .expect("the grant settles")
@@ -1010,7 +1010,7 @@ mod tests {
             {
                 return decision.to_string();
             }
-            // ast-grep-ignore: no-real-timeout-in-test-files -- bound(timeout): the driver's next commit
+            // ast-grep-ignore: no-real-timeout-in-tests -- bound(timeout): the driver's next commit
             tokio::time::timeout(std::time::Duration::from_secs(5), changes.changed())
                 .await
                 .expect("the grant settles")

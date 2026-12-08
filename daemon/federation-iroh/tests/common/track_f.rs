@@ -38,7 +38,7 @@ struct SystemDaemonClock;
 
 impl Clock for SystemDaemonClock {
     fn now(&self) -> Timestamp {
-        Timestamp::now()
+        Timestamp::from_second(1_765_152_000).expect("fixed test epoch")
     }
 
     fn sleep(
@@ -180,7 +180,8 @@ impl TrackFDaemon {
                 &devices_path,
                 Arc::new(move || {
                     let n = tick.fetch_add(1, Ordering::SeqCst);
-                    Timestamp::now()
+                    Timestamp::from_second(1_765_152_000)
+                        .expect("fixed test epoch")
                         .checked_add(SignedDuration::from_secs(n))
                         .expect("timestamp add")
                 }),
@@ -415,9 +416,11 @@ impl RecordingListener {
     where
         F: FnMut(&RecordingState) -> bool,
     {
+        // ast-grep-ignore: no-real-time-in-test-files -- ok(time): Condvar wait deadline on blocking SSE thread
         let deadline = Instant::now() + timeout;
         let mut guard = self.inner.lock().unwrap();
         while !pred(&guard) {
+            // ast-grep-ignore: no-real-time-in-test-files -- ok(time): Condvar remaining wait computation
             let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
                 return false;
             };
@@ -450,6 +453,7 @@ impl StreamListener for RecordingListener {
 
     fn on_state(&self, state: StreamState) {
         let mut g = self.inner.lock().unwrap();
+        // ast-grep-ignore: no-real-time-in-test-files -- ok(time): stamps SSE transition instant for post-revocation assertion
         g.states.push((Instant::now(), state));
         self.cv.notify_all();
     }

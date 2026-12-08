@@ -126,8 +126,11 @@ async fn track_f_uncertain_outcome_app_kill_relaunch_and_sse_cursor_resume_witho
     assert_eq!(uncertain.intent.state, IntentState::Sent);
     assert!(uncertain.operation.is_none());
 
+    // ast-grep-ignore: no-real-time-in-test-files -- ok(time): bounds driver thread settlement after real QUIC submission
     let settled_deadline = Instant::now() + Duration::from_secs(5);
+    // ast-grep-ignore: no-real-time-in-test-files -- ok(time): checks driver settlement deadline
     while daemon.exec_count.load(Ordering::SeqCst) < 2 && Instant::now() < settled_deadline {
+        // ast-grep-ignore: no-real-time-in-test-files -- ok(time): yields 10 ms while background driver thread commits
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert_eq!(daemon.exec_count.load(Ordering::SeqCst), 2);
@@ -321,6 +324,7 @@ async fn track_f_immediate_mobile_device_revocation_kills_active_sse_and_blocks_
         .expect("live sw-client/1 connection");
 
     // Revoke the mobile device in ClientDeviceStore while active SSE & API streams are open.
+    // ast-grep-ignore: no-real-time-in-test-files -- ok(time): asserts real QUIC revocation latency < 100 ms
     let revoked_at = Instant::now();
     let revoked = daemon
         .client_devices
@@ -329,6 +333,7 @@ async fn track_f_immediate_mobile_device_revocation_kills_active_sse_and_blocks_
     assert!(revoked.revoked_at.is_some());
 
     // 1. Underlying sw-client/1 QUIC connection closes with APP_ERR_REVOKED in < 100ms.
+    // ast-grep-ignore: no-real-timeout-in-test-files -- bound(timeout): active QUIC close frame within 100 ms
     let close_reason = tokio::time::timeout(Duration::from_millis(100), live_conn.closed())
         .await
         .expect("sw-client/1 connection must close within < 100ms on revocation");
