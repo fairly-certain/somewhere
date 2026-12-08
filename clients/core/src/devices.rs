@@ -281,6 +281,10 @@ pub(crate) fn fake_screen(op: &str, raw: &[u8]) -> serde_json::Value {
     } else {
         "view_only"
     };
+    let pin_scheme = body
+        .get("pin_scheme")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("spki_der_sha256_v2");
     let ctrl_cands = json!([{ "addr": "127.0.0.1:51000", "kind": "direct_lan" }]);
     let media_cands = json!([{ "addr": "127.0.0.1:51001", "kind": "direct_lan" }]);
     let host_pin = "0".repeat(64);
@@ -292,7 +296,7 @@ pub(crate) fn fake_screen(op: &str, raw: &[u8]) -> serde_json::Value {
         "answer": {
             "protocol_version": 2,
             "session_id": "screen-fake-01",
-            "pin_scheme": "cert_der_sha256_v1",
+            "pin_scheme": pin_scheme,
             "direction": "viewer_dials_host",
             "host_node_id": host_pin,
             "host_label": peer,
@@ -309,7 +313,7 @@ pub(crate) fn fake_screen(op: &str, raw: &[u8]) -> serde_json::Value {
             "session_id": "screen-fake-01",
             "host_label": peer,
             "host_node_id": "0".repeat(64),
-            "pin_scheme": "cert_der_sha256_v1",
+            "pin_scheme": pin_scheme,
             "direction": "viewer_dials_host",
             "permissions": perms,
             "control_candidates": [{ "addr": "127.0.0.1:51000", "kind": "direct_lan" }],
