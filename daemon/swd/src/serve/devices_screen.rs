@@ -52,11 +52,11 @@ impl Coordinator {
             if link.agent_owned {
                 stop_agent_screen_best_effort(&link.session_id).await;
             }
-            if self
+            if let Err(err) = self
                 .federation
                 .peer_seat_screen_stop(&link.daemon, Some(&link.session_id))
                 .await
-                .is_err()
+                && err.reason.as_str() != "SW_DEVICE_STOP_FORBIDDEN"
             {
                 still_pending.push(link);
             }
@@ -200,36 +200,51 @@ impl Coordinator {
         }
         let _host_guard = self.screen_host_lock.lock().await;
 
-        let matched_gen = {
+        let (has_hosted_slot, matched_gen) = {
             let guard = locked(&self.active_hosted_screen);
-            guard.as_ref().and_then(|link| {
+            let has_slot = guard.is_some();
+            let matched = guard.as_ref().and_then(|link| {
                 (link.daemon == caller.peer.daemon
                     && link.node == caller.peer.node
                     && link.session_id == session_id)
                     .then_some(link.generation)
-            })
+            });
+            (has_slot, matched)
         };
 
         // If swd restarted while plugged-in-agent kept hosting, reconcile against agent descriptor.
-        let reconciled = if matched_gen.is_none() {
-            self.agent_hosted_screen_session()
-                .await
-                .is_some_and(|(sid, peer_id)| {
-                    sid == session_id && peer_id.as_deref() == Some(caller.peer.daemon.as_str())
-                })
-        } else {
-            false
-        };
-
-        if matched_gen.is_none() && !reconciled {
-            return Err(fail(
-                Code::DecisionDenied,
-                "SW_DEVICE_STOP_FORBIDDEN",
-                format!(
-                    "peer {} does not own active screen-sharing session {session_id}",
-                    caller.peer.daemon
-                ),
-            ));
+        if matched_gen.is_none() {
+            if has_hosted_slot {
+                return Err(fail(
+                    Code::DecisionDenied,
+                    "SW_DEVICE_STOP_FORBIDDEN",
+                    format!(
+                        "peer {} does not own active screen-sharing session {session_id}",
+                        caller.peer.daemon
+                    ),
+                ));
+            }
+            match self.agent_hosted_screen_session().await {
+                Some((sid, peer_id))
+                    if sid == session_id
+                        && peer_id.as_deref() == Some(caller.peer.daemon.as_str()) => {}
+                Some(_) => {
+                    return Err(fail(
+                        Code::DecisionDenied,
+                        "SW_DEVICE_STOP_FORBIDDEN",
+                        format!(
+                            "peer {} does not own active screen-sharing session {session_id}",
+                            caller.peer.daemon
+                        ),
+                    ));
+                }
+                None => {
+                    return Ok(json!({
+                        "kind": "ok",
+                        "message": "Screen session already inactive",
+                    }));
+                }
+            }
         }
 
         let resp = call_local_agent(&json!({
@@ -262,11 +277,11 @@ impl Coordinator {
             if prev.agent_owned {
                 stop_agent_screen_best_effort(&prev.session_id).await;
             }
-            if self
+            if let Err(err) = self
                 .federation
                 .peer_seat_screen_stop(&prev.daemon, Some(&prev.session_id))
                 .await
-                .is_err()
+                && err.reason.as_str() != "SW_DEVICE_STOP_FORBIDDEN"
             {
                 self.enqueue_cleanup(prev.clone());
             }
@@ -475,26 +490,26 @@ impl Coordinator {
         let viewed = { locked(&self.active_viewed_screen).clone() };
         let hosted = { locked(&self.active_hosted_screen).clone() };
 
-        // Determine matching viewed session and matching hosted session BEFORE touching local agent!
+        // Determine matching hosted session and matching viewed session BEFORE touching local agent!
+        let stop_hosted = match (&peer, &session_id, &hosted) {
+            (Some(p), Some(s), Some(h)) if h.daemon == *p && h.session_id == *s => Some(h.clone()),
+            (Some(p), None, Some(h)) if h.daemon == *p => Some(h.clone()),
+            (None, Some(s), Some(h)) if h.session_id == *s => Some(h.clone()),
+            (None, None, Some(h)) => Some(h.clone()),
+            _ => None,
+        };
         let stop_viewed = match (&peer, &session_id, &viewed) {
             (Some(p), Some(s), Some(v)) if v.daemon == *p && v.session_id == *s => Some(v.clone()),
             (Some(p), None, Some(v)) if v.daemon == *p => Some(v.clone()),
             (None, Some(s), Some(v)) if v.session_id == *s => Some(v.clone()),
             (None, None, Some(v)) => Some(v.clone()),
-            (Some(p), Some(s), _) => Some(ViewedScreenLink {
+            (Some(p), Some(s), _) if stop_hosted.is_none() => Some(ViewedScreenLink {
                 daemon: p.clone(),
                 node: String::new(),
                 session_id: s.clone(),
                 agent_owned: false,
                 generation: 0,
             }),
-            _ => None,
-        };
-        let stop_hosted = match (&peer, &session_id, &hosted) {
-            (Some(p), Some(s), Some(h)) if h.daemon == *p && h.session_id == *s => Some(h.clone()),
-            (Some(p), None, Some(h)) if h.daemon == *p => Some(h.clone()),
-            (None, Some(s), Some(h)) if h.session_id == *s => Some(h.clone()),
-            (None, None, Some(h)) => Some(h.clone()),
             _ => None,
         };
 
@@ -554,6 +569,17 @@ impl Coordinator {
                     stopped_any = true;
                 }
                 Err(err) => {
+                    if err.reason.as_str() == "SW_DEVICE_STOP_FORBIDDEN" {
+                        let mut guard = locked(&self.active_viewed_screen);
+                        if guard.as_ref().is_some_and(|l| {
+                            l.generation == v.generation
+                                || (l.daemon == v.daemon
+                                    && l.session_id == v.session_id
+                                    && (v.node.is_empty() || l.node == v.node))
+                        }) {
+                            *guard = None;
+                        }
+                    }
                     return Err(fail(
                         err.code,
                         "SW_DEVICE_SCREEN_STOP_PARTIAL",
@@ -909,6 +935,23 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.code, Code::DecisionDenied);
         assert_eq!(err.reason.as_str(), "SW_DEVICE_STOP_FORBIDDEN");
+
+        // Once the hosted slot is cleared (no active hosted session), a trailing/duplicate stop
+        // from an authorized peer succeeds idempotently rather than raising DecisionDenied.
+        *coord.active_hosted_screen.lock().unwrap() = None;
+        let owner = PeerSeatCaller {
+            peer: test_peer("dmn_owner", "node-owner", None),
+            caller_login: Some("owner@example.com".into()),
+            local_login: Some("owner@example.com".into()),
+            caller_ip: None,
+        };
+        if coord.agent_hosted_screen_session().await.is_none() {
+            let ok = coord
+                .stop_screen_session_impl(owner, "screen-live".into())
+                .await
+                .expect("trailing stop when already inactive must succeed idempotently");
+            assert_eq!(ok["kind"], json!("ok"));
+        }
     }
 
     #[test]
