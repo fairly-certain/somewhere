@@ -2,6 +2,16 @@
 
 Somewhere can develop, compile, lint, and stress-test itself inside isolated local or remote sandboxes (`boat`, `exe`, `daytona`, `e2b`, `modal`, `vercel`, or local `firecracker`), keeping your host quiet while continuously exercising Somewhere's own lifecycle verbs (`machine.*`, `pool.*`, `placement.*`, `env.*`).
 
+## Route a build
+
+Run `sw compute brief` and `sw provider list` to see which remote instances are healthy and have included capacity. Match the build's architecture, memory and toolchain needs. A full-LTO release link can need more memory than the same project's CI build.
+
+- **Existing worktree binding.** Check `sw dev status` and use `sw dev run -- <build command>` to sync your edits and reuse the remote build cache. To make a new binding, pass a configured warm instance to `sw dev up --provider <instance>`. See [worktree bindings](#5-persistent-per-worktree-delta-sync-sandboxes-remote-devsh--sw-dev).
+- **Declared workload.** Preview with `sw offload run <workload> --mode remote --dry-run` and run with `--mode remote` when the placement fits. An ephemeral offload needs a self-contained command or a checkout already in the sandbox. Use a worktree binding to sync local source. `REMOTE=auto` can choose the host.
+- **Explicit sandbox.** If the workload tags do not match an available profile, or the initial sync is too large, create a fitting sandbox with `sw machine create <name> --instance <instance> --no-credentials`. For a committed revision, stage a Git archive with `sw machine cp`, then unpack and run the project's commands there with `sw fs run`. A Git archive carries tracked files at the selected revision. Use a synced checkout when the build needs working-tree changes or Git metadata. Provision the sandbox with the project's pinned toolchain and native build dependencies before starting the timer.
+
+Keep the same source and Cargo target paths across builds that reuse a compiler cache in the same isolated sandbox. For concurrent builds, give each writer its own build directory. Copy back the logs and required artifacts, then remove temporary sandboxes and verify their removal with `sw provider list --refresh`.
+
 ## 1. Provision a dev sandbox with `@somewhere/alchemy`
 
 [blueprints/somewhere-dev.env.ts](../../blueprints/somewhere-dev.env.ts) is a provider-agnostic blueprint that installs the repository's pinned Rust (`1.100.0` + `x86_64-unknown-linux-musl`, `cargo-nextest`, `cargo-deny`, `sccache`), Go (`1.26.11`, `golangci-lint`), Bun, `ast-grep`, and `typos` into any provider:
