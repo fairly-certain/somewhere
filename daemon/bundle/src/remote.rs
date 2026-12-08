@@ -26,7 +26,6 @@ use std::time::Duration;
 use jiff::{SignedDuration, Timestamp};
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
-use sha2::Digest as _;
 use sw_compute::{
     Action, AllocationPlan, AllocationReceipt, AllocationRequest, Allocator, CaptureId,
     CaptureReceipt, CaptureRequest, Captures, Clock, Constraints, Deps, ExportedCapture, Factory,
@@ -37,15 +36,17 @@ use sw_compute::{
 use sw_kernel_types::{Disposition, EffectFuture, OperationId, Reason};
 use tokio::sync::{OwnedSemaphorePermit, watch};
 
-use crate::availability::{AvailabilityCell, AvailabilityHandle, LinkFailure, map_link_failure};
+use crate::availability::{
+    AvailabilityCell, AvailabilityHandle, CallBudget, LinkFailure, map_link_failure,
+};
 pub use crate::docker_socket::Forbidden;
 use crate::docker_socket::{SocketResolutionError, resolve_allowed_socket};
 use crate::frame::{CallError, Conn, Detail, FAILED, Incoming, Listen, RpcError};
 use crate::limit::{Busy, Calls, Limit, READ_WAIT};
 use crate::role::{AllowedSocket, Provider};
 use crate::wire::{
-    self, Asked, Bytes, HTTP_LIMIT, PART, Part, WireDisposition, WireHttp, WireHttpAnswer,
-    WireLookup, WireOp, WirePart, WireProcessError, WireStdin, WireTransfer, method,
+    self, Asked, Bytes, HTTP_LIMIT, PART, WireDisposition, WireHttp, WireHttpAnswer, WireLookup,
+    WireOp, WirePart, WireProcessError, WireTransfer, method,
 };
 
 /// How long a lookup waits, in all, for the process to serve again after it died.
@@ -60,7 +61,7 @@ pub const BUSY: Reason = Reason::new("SW_EXTENSION_BUSY");
 
 /// One instance as the session configures it on each process, and serves its exchanges.
 pub(crate) struct Configured {
-    configuration: Value,
+    pub(crate) configuration: Value,
     pub(crate) http: Option<Arc<dyn UnixHttp>>,
     pub(crate) clock: Arc<dyn Clock>,
     pub(crate) sockets: Vec<AllowedSocket>,
@@ -91,17 +92,17 @@ pub const WAKE_EVERY: Duration = Duration::from_secs(2);
 
 /// The direction of a transfer handle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Direction {
+pub(crate) enum Direction {
     Upload,
     Download,
 }
 
 /// One call in flight, as the daemon serves the exchanges its process asks for.
 pub(crate) struct Flight {
-    instance: InstanceId,
-    deadline: Option<Timestamp>,
-    transfers: HashMap<String, (PathBuf, Direction)>,
-    rests: HashMap<String, VecDeque<Vec<u8>>>,
+    pub(crate) instance: InstanceId,
+    pub(crate) deadline: Option<Timestamp>,
+    pub(crate) transfers: HashMap<String, (PathBuf, Direction)>,
+    pub(crate) rests: HashMap<String, VecDeque<Vec<u8>>>,
     /// Set when the call ends: every exchange it still waits on answers that it ended.
     pub(crate) ended: watch::Sender<bool>,
 }
@@ -143,7 +144,7 @@ pub(crate) fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn not_running(action: &Action, why: impl std::fmt::Display) -> ProviderError {
+pub(crate) fn not_running(action: &Action, why: impl std::fmt::Display) -> ProviderError {
     ProviderRefusal::new(NOT_RUNNING, format!("{why}; nothing ran"))
         .action(action.clone())
         .into()
@@ -416,28 +417,28 @@ pub(crate) enum Class {
 }
 
 impl Class {
-    fn action(&self) -> Action {
+    pub(crate) fn action(&self) -> Action {
         match self {
             Class::Write { action, .. } => action.clone(),
             Class::Read | Class::Lookup => Action::INVENTORY,
         }
     }
 
-    fn calls(&self) -> Calls {
+    pub(crate) fn calls(&self) -> Calls {
         match self {
             Class::Lookup => Calls::Lookup,
             Class::Read | Class::Write { .. } => Calls::Verb,
         }
     }
 
-    fn operation(&self) -> Option<OperationId> {
+    pub(crate) fn operation(&self) -> Option<OperationId> {
         match self {
             Class::Write { operation, .. } => Some(*operation),
             Class::Read | Class::Lookup => None,
         }
     }
 
-    fn deadline(&self) -> Option<Timestamp> {
+    pub(crate) fn deadline(&self) -> Option<Timestamp> {
         match self {
             Class::Write { deadline, .. } => *deadline,
             Class::Read | Class::Lookup => None,
@@ -447,23 +448,28 @@ impl Class {
 
 /// A call written to the process and not yet answered. Dropped unanswered, it asks the
 /// process to cancel the call and forgets it.
-struct Written {
-    shared: Arc<Shared>,
-    link: Link,
-    id: i64,
-    answered: bool,
-    _permit: OwnedSemaphorePermit,
+pub(crate) struct Written {
+    pub(crate) shared: Arc<Shared>,
+    pub(crate) link: Link,
+    pub(crate) id: i64,
+    pub(crate) sent: bool,
+    pub(crate) answered: bool,
+    pub(crate) _permit: OwnedSemaphorePermit,
 }
 
 impl Written {
-    fn done(mut self) {
+    pub(crate) fn mark_sent(&mut self) {
+        self.sent = true;
+    }
+
+    pub(crate) fn done(mut self) {
         self.answered = true;
     }
 }
 
 impl Drop for Written {
     fn drop(&mut self) {
-        if !self.answered {
+        if self.sent && !self.answered {
             let _ = self
                 .link
                 .conn
@@ -477,66 +483,21 @@ impl Drop for Written {
 /// What a call sends: its method and parameters, its transfer handles, whether it listens
 /// for output, and the standard input it streams first.
 pub(crate) struct Request {
-    method: &'static str,
-    params: Map<String, Value>,
-    transfers: Vec<(String, PathBuf, Direction)>,
+    pub(crate) method: &'static str,
+    pub(crate) params: Map<String, Value>,
+    pub(crate) transfers: Vec<(String, PathBuf, Direction)>,
     pub(crate) output: bool,
     pub(crate) stdin: Option<Vec<u8>>,
 }
 
 /// A call's answer, and what it holds while a run's output still comes.
 pub(crate) struct Answered {
-    value: Value,
+    pub(crate) value: Value,
 }
 
 impl Shared {
     pub(crate) fn configured(&self, instance: &InstanceId) -> Option<Arc<Configured>> {
         lock(&self.instances).get(instance).cloned()
-    }
-
-    /// Configures `instance` on the process `link` reaches, unless it is already.
-    pub(crate) async fn configure(
-        &self,
-        link: &Link,
-        instance: &InstanceId,
-    ) -> Result<(), ProviderError> {
-        if lock(&link.configured).contains(instance) {
-            return Ok(());
-        }
-        let Some(configured) = self.configured(instance) else {
-            return Err(ProviderRefusal::new(
-                reason::SW_PROVIDER_CONFIGURATION,
-                format!("the {instance} instance is not configured in this daemon"),
-            )
-            .into());
-        };
-        let call = link.conn.call(
-            method::CONFIGURE,
-            json!({"instance": instance, "configuration": configured.configuration}),
-        );
-        match tokio::time::timeout(CONFIGURE_TIMEOUT, call).await {
-            Ok(Ok(_)) => {
-                lock(&link.configured).insert(instance.clone());
-                Ok(())
-            }
-            Ok(Err(CallError::Answered(error))) => {
-                Err(wire::read_failure(&error, None, &Action::CREATE))
-            }
-            Ok(Err(error)) => Err(not_running(
-                &Action::named("configure"),
-                format!(
-                    "the {} process did not configure {instance}: {error}",
-                    self.provider.bundle
-                ),
-            )),
-            Err(_) => Err(not_running(
-                &Action::named("configure"),
-                format!(
-                    "the {} process did not configure {instance} in time",
-                    self.provider.bundle
-                ),
-            )),
-        }
     }
 
     /// Asks the module host to start the bundle, at most once each [`WAKE_EVERY`], when no
@@ -569,7 +530,11 @@ impl Shared {
         self.link_checked(wait, after).await.ok()
     }
 
-    async fn link_checked(&self, wait: Duration, after: Option<u64>) -> Result<Link, LinkFailure> {
+    pub(crate) async fn link_checked(
+        &self,
+        wait: Duration,
+        after: Option<u64>,
+    ) -> Result<Link, LinkFailure> {
         self.availability
             .wait_for_link(
                 &self.link,
@@ -580,18 +545,6 @@ impl Shared {
                 || self.wake(),
             )
             .await
-    }
-
-    /// How long a call of `class` waits for a process and a place.
-    fn wait(&self, class: &Class, clock: &dyn Clock) -> Duration {
-        match class.deadline() {
-            Some(deadline) if !clock.manual() => deadline
-                .duration_since(clock.now())
-                .try_into()
-                .unwrap_or(Duration::ZERO)
-                .min(Duration::from_secs(600)),
-            _ => READ_WAIT,
-        }
     }
 
     /// Sends one call for `instance` and answers the process's answer, waiting for a
@@ -633,19 +586,19 @@ impl Shared {
     ) -> Result<(Answered, Option<RunOutput>), ProviderError> {
         let action = class.action();
         let clock = self.clock(instance);
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "debt(time): an exchange times itself on tokio's real clock"
-        )]
-        let began = tokio::time::Instant::now();
-        let wait = self.wait(&class, clock.as_ref());
+        let wait_cap = match class {
+            Class::Lookup => LOOKUP_WAIT,
+            Class::Read | Class::Write { .. } => READ_WAIT,
+        };
+        let budget = CallBudget::for_session(class.deadline(), wait_cap, clock.as_ref());
         let mut after = None;
         loop {
-            let left = match class {
-                Class::Lookup => LOOKUP_WAIT.saturating_sub(began.elapsed()),
-                _ => wait.saturating_sub(began.elapsed()),
-            };
-            let link = self.link_checked(left, after).await.map_err(|failure| {
+            let left = budget.remaining_wait(clock.as_ref());
+            let link = {
+                let _w = self.wait_stage(request.method, "link", clock.as_ref());
+                self.link_checked(left, after).await
+            }
+            .map_err(|failure| {
                 map_link_failure(
                     failure,
                     &self.provider.bundle,
@@ -656,36 +609,36 @@ impl Shared {
                     &self.availability,
                 )
             })?;
-            self.configure(&link, instance).await?;
-            let until = began
-                + match class {
-                    Class::Lookup => LOOKUP_WAIT,
-                    _ => wait,
-                };
-            let permit = link
-                .limit
-                .place(class.calls(), until)
-                .await
-                .map_err(|busy: Busy| {
-                    ProviderError::from(
-                        ProviderRefusal::new(
-                            BUSY,
-                            format!(
-                                "the {} bundle runs {} calls at once, and {busy}; nothing ran",
-                                self.provider.bundle,
-                                link.limit.in_flight()
-                            ),
-                        )
-                        .action(action.clone()),
+            let cfg_wait = CONFIGURE_TIMEOUT.min(budget.remaining_wait(clock.as_ref()));
+            {
+                let _w = self.wait_stage(request.method, "configure", clock.as_ref());
+                self.configure_within(&link, instance, cfg_wait).await?;
+            }
+            let permit_wait = budget.remaining_wait(clock.as_ref());
+            let permit = {
+                let _w = self.wait_stage(request.method, "permit", clock.as_ref());
+                link.limit.place_for(class.calls(), permit_wait).await
+            }
+            .map_err(|busy: Busy| {
+                ProviderError::from(
+                    ProviderRefusal::new(
+                        BUSY,
+                        format!(
+                            "the {} bundle runs {} calls at once, and {busy}; nothing ran",
+                            self.provider.bundle,
+                            link.limit.in_flight()
+                        ),
                     )
-                })?;
+                    .action(action.clone()),
+                )
+            })?;
             let id = link.conn.reserve();
             let (ended, _) = watch::channel(false);
             lock(&self.flights).insert(
                 (link.epoch, id),
                 Flight {
                     instance: instance.clone(),
-                    deadline: class.deadline(),
+                    deadline: budget.effective_deadline(clock.as_ref()),
                     transfers: request
                         .transfers
                         .iter()
@@ -699,58 +652,73 @@ impl Shared {
             params.insert("instance".into(), json!(instance));
             wire::attach_call_meta(&mut params, clock.as_ref(), class.operation());
             let output = request.output.then(|| link.conn.listen(&Listen::Call(id)));
-            let written = Written {
+            let mut written = Written {
                 shared: self.clone(),
                 link: link.clone(),
                 id,
+                sent: false,
                 answered: false,
                 _permit: permit,
             };
             if let Some(stdin) = &request.stdin {
-                let token = format!("stdin-{}-{id}", link.epoch);
-                let digest: String = sha2::Sha256::digest(stdin)
-                    .iter()
-                    .map(|b| format!("{b:02x}"))
-                    .collect();
-                for (seq, part) in stdin.chunks(PART).enumerate() {
-                    let part = Part {
-                        call: None,
-                        stream: Some(token.clone()),
-                        seq: seq as u64,
-                        out: None,
-                        bytes: Bytes(part.to_vec()),
-                    };
-                    let sent = link.conn.notify_waiting(method::STDIN, json!(part)).await;
-                    if let Err(error) = sent {
-                        return Err(not_running(
-                            &action,
-                            format!("its input was not sent: {error}"),
-                        ));
-                    }
-                }
-                params.insert(
-                    "stdin".into(),
-                    json!(WireStdin::Streamed {
-                        stream: token,
-                        bytes: stdin.len() as u64,
-                        sha256: digest,
-                    }),
-                );
+                let _w = self.wait_stage(request.method, "stream", clock.as_ref());
+                self.send_stdin_parts(
+                    &link,
+                    id,
+                    stdin,
+                    &mut params,
+                    (clock.as_ref(), &budget),
+                    &action,
+                )
+                .await?;
             }
-            let pending = match link
-                .conn
-                .call_as_waiting(id, request.method, Value::Object(params))
+            let send_left = budget.remaining_wait(clock.as_ref());
+            if send_left.is_zero() {
+                drop(written);
+                return Err(not_running(
+                    &action,
+                    format!(
+                        "the {} process did not accept {} within {} ms",
+                        self.provider.bundle,
+                        request.method,
+                        budget.reported_ms()
+                    ),
+                ));
+            }
+            let pending = {
+                let _w = self.wait_stage(request.method, "send", clock.as_ref());
+                tokio::time::timeout(
+                    send_left,
+                    link.conn
+                        .call_as_waiting(id, request.method, Value::Object(params)),
+                )
                 .await
-            {
-                Ok(pending) => pending,
-                Err(CallError::Ended(_)) if matches!(class, Class::Lookup) => {
+            };
+            let pending = match pending {
+                Ok(Ok(pending)) => {
+                    written.mark_sent();
+                    pending
+                }
+                Ok(Err(CallError::Ended(_))) if matches!(class, Class::Lookup) => {
                     after = Some(link.epoch);
                     continue;
                 }
-                Err(error) => {
+                Ok(Err(error)) => {
                     return Err(not_running(
                         &action,
                         format!("the {} process: {error}", self.provider.bundle),
+                    ));
+                }
+                Err(_) => {
+                    drop(written);
+                    return Err(not_running(
+                        &action,
+                        format!(
+                            "the {} process did not accept {} within {} ms",
+                            self.provider.bundle,
+                            request.method,
+                            budget.reported_ms()
+                        ),
                     ));
                 }
             };
@@ -767,11 +735,17 @@ impl Shared {
                     )),
                 ));
             }
-            let answer = pending.await;
-            written.done();
+            let answer = self
+                .await_reply(
+                    pending,
+                    written,
+                    &class,
+                    request.method,
+                    (clock.as_ref(), &budget),
+                )
+                .await?;
             match answer {
                 Ok(value) => return Ok((Answered { value }, None)),
-                // A failure the process reported is its text: a third party's passes the rule.
                 Err(CallError::Answered(error)) => {
                     let failure = wire::read_failure(&error, class.operation(), &action);
                     return Err(if self.third_party {
@@ -783,7 +757,11 @@ impl Shared {
                 Err(CallError::Ended(ended)) => match &class {
                     Class::Lookup => {
                         after = Some(link.epoch);
-                        tracing::warn!(bundle = %self.provider.bundle, %ended, "a lookup's process ended; the lookup waits for it to serve again");
+                        tracing::warn!(
+                            bundle = %self.provider.bundle,
+                            %ended,
+                            "a lookup's process ended; the lookup waits for it to serve again"
+                        );
                     }
                     Class::Read => {
                         return Err(ProviderError::Failed {

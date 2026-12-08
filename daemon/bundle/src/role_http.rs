@@ -317,19 +317,63 @@ async fn bounded<T>(
     }
 }
 
-/// Streams `stream.bytes` as `PART`-sized notifications under `reply_timeout` measured against
-/// `clock` from `call_started`, inserting the `WireArtifactBytes::Streamed` descriptor into
-/// `params`.
+/// How a role call behaves when its process ends after the request was written.
+#[derive(Debug, Clone)]
+pub(crate) enum RoleCallClass {
+    /// A read: mid-flight death returns `SW_PROVIDER_READ_FAILED`.
+    Read { action: sw_compute::Action },
+    /// A write: mid-flight death returns `OutcomeUnknown` and is never re-sent automatically.
+    Write {
+        action: sw_compute::Action,
+        operation: sw_kernel_types::OperationId,
+    },
+    /// A lookup: uses dedicated lookup permits and waits for a restarted process up to `lookup_wait`.
+    Lookup { action: sw_compute::Action },
+}
+
+impl RoleCallClass {
+    pub(crate) fn action(&self) -> sw_compute::Action {
+        match self {
+            Self::Read { action } | Self::Write { action, .. } | Self::Lookup { action } => {
+                action.clone()
+            }
+        }
+    }
+
+    pub(crate) fn calls(&self) -> crate::limit::Calls {
+        match self {
+            Self::Lookup { .. } => crate::limit::Calls::Lookup,
+            Self::Read { .. } | Self::Write { .. } => crate::limit::Calls::Verb,
+        }
+    }
+
+    pub(crate) fn operation(&self) -> Option<sw_kernel_types::OperationId> {
+        match self {
+            Self::Write { operation, .. } => Some(*operation),
+            Self::Read { .. } | Self::Lookup { .. } => None,
+        }
+    }
+}
+
+/// Optional streamed binary payload sent as chunk notifications before the request frame.
+pub(crate) struct StreamPayload<'a> {
+    pub(crate) part_method: &'static str,
+    pub(crate) field: &'static str,
+    pub(crate) bytes: &'a [u8],
+}
+
+/// Streams `stream.bytes` as `PART`-sized notifications under `budget` measured against
+/// `clock`, inserting the `WireArtifactBytes::Streamed` descriptor into `params`.
 pub(crate) async fn send_stream_parts(
     link: &RoleLink,
     id: i64,
-    stream: &crate::role_session::StreamPayload<'_>,
+    stream: &StreamPayload<'_>,
     params: &mut serde_json::Map<String, Value>,
-    timing: (&dyn Clock, Duration, Duration),
+    timing: (&dyn Clock, &crate::availability::CallBudget, Duration),
     action: &sw_compute::Action,
 ) -> Result<(), sw_compute::ProviderError> {
     use sha2::Digest as _;
-    let (clock, call_started, reply_timeout) = timing;
+    let (clock, budget, reply_started) = timing;
     let token = format!("role-stream-{}-{id}", link.epoch);
     let digest: String = sha2::Sha256::digest(stream.bytes)
         .iter()
@@ -343,7 +387,16 @@ pub(crate) async fn send_stream_parts(
             out: None,
             bytes: Bytes(chunk.to_vec()),
         };
-        let remaining = reply_timeout.saturating_sub(clock.awake().saturating_sub(call_started));
+        let remaining = budget.remaining_reply(clock, reply_started);
+        if remaining.is_zero() {
+            return Err(crate::role_session::not_running(
+                action,
+                format!(
+                    "its payload was not sent within {} ms",
+                    budget.reported_ms()
+                ),
+            ));
+        }
         match tokio::time::timeout(
             remaining,
             link.conn.notify_waiting(stream.part_method, json!(part)),
@@ -362,7 +415,7 @@ pub(crate) async fn send_stream_parts(
                     action,
                     format!(
                         "its payload was not sent within {} ms",
-                        reply_timeout.as_millis()
+                        budget.reported_ms()
                     ),
                 ));
             }

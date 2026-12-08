@@ -24,12 +24,12 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use jiff::{SignedDuration, Timestamp};
+use jiff::Timestamp;
 use sw_compute::{Clock, InstanceId};
 use sw_kernel::policy::Policy;
 use sw_kernel::{
-    Attempt, Code, EffectClass, EffectDone, EffectRequest, IdSource, Kernel, KernelConfig,
-    KernelError, OperationId, Recovery, Registry,
+    Attempt, AttemptBudget, Code, EffectClass, EffectDone, EffectRequest, IdSource, Kernel,
+    KernelConfig, KernelError, OperationId, Recovery, Registry, WaitEvidence,
 };
 use sw_kernel::{Refusal, Submitted};
 use tokio::runtime::Handle;
@@ -41,6 +41,7 @@ use crate::daemon::{Answered, Daemon, DaemonInfo, Input, Load, OperationRead, Sh
 use crate::error::{CoreError, reason};
 use crate::feed::Feed;
 use crate::held::{Answer, Held};
+use crate::observability::{Gap, log_expired};
 use crate::output::OutputReader;
 use crate::plan::Planner;
 
@@ -222,7 +223,7 @@ pub fn start(
         queued: AtomicUsize::new(0),
         capacity: config.queue,
         info,
-        registry: registry.clone(),
+        registry,
         load: Mutex::new(Load::default()),
         clock: clock.clone(),
         feed: Feed::new(Feed::CAPACITY),
@@ -237,7 +238,6 @@ pub fn start(
     });
     let driver = Driver {
         kernel,
-        registry,
         clock,
         runtime,
         config,
@@ -268,51 +268,17 @@ pub fn start(
 /// The longest the driver waits on its channel before it reads the wall clock again.
 const RECHECK: Duration = Duration::from_secs(15);
 
-/// How far the wall clock may drift from the monotonic clock across one wait before the
-/// driver takes it as a sleep or a clock set back.
-const GAP_TOLERANCE: SignedDuration = SignedDuration::from_secs(2);
-
-/// How the wall clock moved since the driver last read it, against the monotonic clock,
-/// which runs only while the host is awake. Read before each step and on each wait's end.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Gap {
-    /// The two clocks agree within [`GAP_TOLERANCE`].
-    Steady,
-    /// The wall clock ran `span` ahead: the host slept, or its clock was set forward. Wakes
-    /// due in the span are overdue and fire once at the next step, and every effect's
-    /// deadline moves by the span, since no effect ran during it.
-    Slept { span: SignedDuration },
-    /// The wall clock went back `span`: it was set back. A wake already fired stays fired,
-    /// since the log holds it; deadlines are left as they are and fall later.
-    WoundBack { span: SignedDuration },
-}
-
-impl Gap {
-    /// The gap when the wall clock moved `wall` while the monotonic clock moved `ran`.
-    fn of(wall: SignedDuration, ran: Duration) -> Gap {
-        let ran = SignedDuration::try_from(ran).unwrap_or(SignedDuration::MAX);
-        let drift = wall.saturating_sub(ran);
-        if drift > GAP_TOLERANCE {
-            Gap::Slept { span: drift }
-        } else if drift < -GAP_TOLERANCE {
-            Gap::WoundBack { span: drift.abs() }
-        } else {
-            Gap::Steady
-        }
-    }
-}
-
 /// An effect handed to the runtime.
 struct Running {
     attempt: Attempt,
     class: EffectClass,
     deadline: Timestamp,
+    budget: Arc<AttemptBudget>,
     abort: AbortHandle,
 }
 
 struct Driver {
     kernel: Kernel,
-    registry: Registry,
     clock: Arc<dyn Clock>,
     runtime: Handle,
     config: DriverConfig,
@@ -452,6 +418,7 @@ impl Driver {
                             .deadline
                             .checked_add(span)
                             .unwrap_or(running.deadline);
+                        running.budget.extend_for_sleep(span);
                     }
                     tracing::info!(
                         seconds = span.as_secs(),
@@ -597,13 +564,14 @@ impl Driver {
         }
     }
 
-    /// Hands `request` to the runtime under its bulkhead, with its capability's timeout.
-    fn spawn(&mut self, request: EffectRequest, now: Timestamp) {
-        let timeout = self
-            .registry
-            .get(&request.capability)
-            .map_or(SignedDuration::from_mins(10), |decl| decl.timeout);
+    /// Hands `request` to the runtime under its bulkhead, with the timeout pinned on
+    /// `EffectRequest.timeout` (covering both static and dynamically loaded capabilities).
+    fn spawn(&mut self, mut request: EffectRequest, now: Timestamp) {
+        let timeout = request.timeout;
         let deadline = now.checked_add(timeout).unwrap_or(now);
+        let clock = Arc::clone(&self.clock);
+        let budget = AttemptBudget::with_clock(now, timeout, Arc::new(move || clock.now()));
+        request.budget = Some(Arc::clone(&budget));
         let permits = self
             .bulkheads
             .entry((request.class, request.bulkhead.clone()))
@@ -612,6 +580,9 @@ impl Driver {
         let attempt = request.attempt;
         let kind = request.kind;
         let class = request.class;
+        let bulkhead = request.bulkhead.clone();
+        let capability = request.capability.to_string();
+        let task_budget = Arc::clone(&budget);
         let future = request.start();
         #[expect(
             clippy::disallowed_methods,
@@ -619,8 +590,18 @@ impl Driver {
         )]
         let effect = self.runtime.spawn(async move {
             // A closed semaphore is never closed here; without a permit the effect still
-            // runs rather than hangs.
-            let _permit = permits.acquire_owned().await.ok();
+            // runs rather than hangs. Bulkhead wait is charged against the same attempt
+            // deadline and recorded as pre-abort wait evidence.
+            let _permit = {
+                let _wait = task_budget.enter_wait(WaitEvidence {
+                    bundle: bulkhead,
+                    role: "driver".into(),
+                    method: capability,
+                    stage: "bulkhead".into(),
+                    started_at: now,
+                });
+                permits.acquire_owned().await.ok()
+            };
             future.await
         });
         let abort = effect.abort_handle();
@@ -646,6 +627,7 @@ impl Driver {
                 attempt,
                 class,
                 deadline,
+                budget,
                 abort,
             },
         );
@@ -662,8 +644,9 @@ impl Driver {
             .collect();
         for op in expired {
             if let Some(running) = self.running.remove(&op) {
+                let wait = running.budget.wait_evidence();
                 running.abort.abort();
-                tracing::warn!(operation = %op, "an effect ran past its timeout; its worker is given up");
+                log_expired(op, wait.as_ref(), now);
                 self.held
                     .offer(&mut self.kernel, Answer::Lost(running.attempt), now);
             }
@@ -714,6 +697,8 @@ impl Driver {
 
 #[cfg(test)]
 mod tests {
+    use jiff::SignedDuration;
+
     use super::*;
 
     #[test]

@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::attempt::Attempt;
+use crate::budget::{AttemptBudget, current_attempt_budget, with_attempt_budget};
 use crate::class::ProviderClass;
 use crate::context::ContextId;
 use crate::error::EffectError;
@@ -264,6 +265,13 @@ pub struct EffectCall<'a> {
     pub context: &'a ContextId,
 }
 
+impl EffectCall<'_> {
+    /// The active attempt's single awake budget, when running under a driver or scoped budget.
+    pub fn budget(&self) -> Option<Arc<AttemptBudget>> {
+        current_attempt_budget()
+    }
+}
+
 /// Runs an effect.
 pub trait Execute: Send + Sync + 'static {
     fn execute<'a>(
@@ -369,6 +377,8 @@ pub struct EffectRequest {
     /// How long the driver lets the run go before it gives the worker up: its
     /// capability's timeout.
     pub timeout: jiff::SignedDuration,
+    /// The shared awake-time attempt budget attached by the driver at dispatch, if any.
+    pub budget: Option<Arc<AttemptBudget>>,
 }
 
 impl fmt::Debug for EffectRequest {
@@ -399,7 +409,12 @@ impl EffectRequest {
     /// across polls: `forged`'s runtime spawns it, and the scenario world polls it again as
     /// its clock moves.
     pub fn start(self) -> EffectFuture<'static, EffectDone> {
-        Box::pin(async move { self.run().await })
+        let budget = self.budget.clone();
+        let fut = async move { self.run().await };
+        match budget {
+            Some(budget) => Box::pin(with_attempt_budget(budget, fut)),
+            None => Box::pin(fut),
+        }
     }
 
     /// The future that runs the request and answers with what the kernel takes back.
@@ -421,7 +436,8 @@ impl EffectRequest {
             context: &self.context,
         };
         let attempt = self.attempt;
-        match (&self.effect, self.kind) {
+        let budget = self.budget.clone();
+        let fut: EffectFuture<'_, EffectDone> = match (&self.effect, self.kind) {
             (Effect::ReconcilableWrite(handler), RequestKind::Reconcile) => {
                 let future = handler.reconcile(call);
                 Box::pin(async move {
@@ -454,6 +470,10 @@ impl EffectRequest {
                     }
                 })
             }
+        };
+        match budget {
+            Some(budget) => Box::pin(with_attempt_budget(budget, fut)),
+            None => fut,
         }
     }
 }

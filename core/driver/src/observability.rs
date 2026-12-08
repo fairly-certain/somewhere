@@ -2,11 +2,60 @@
 //! driver thread right after each kernel step commits (Phase 1 observability).
 
 use std::collections::BTreeSet;
+use std::time::Duration;
 
+use jiff::{SignedDuration, Timestamp};
 use sw_kernel::{
     Attempt, Body, Code, Cursor, EffectDone, EffectError, EffectOutcome, Entry,
-    FAILING_SCHEDULE_THRESHOLD, Kernel, OperationId, RequestKind, TerminalKind,
+    FAILING_SCHEDULE_THRESHOLD, Kernel, OperationId, RequestKind, TerminalKind, WaitEvidence,
 };
+
+/// How far the wall clock may drift from the monotonic clock across one wait before the
+/// driver takes it as a sleep or a clock set back.
+const GAP_TOLERANCE: SignedDuration = SignedDuration::from_secs(2);
+
+/// How the wall clock moved since the driver last read it, against the monotonic clock,
+/// which runs only while the host is awake.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Gap {
+    Steady,
+    Slept { span: SignedDuration },
+    WoundBack { span: SignedDuration },
+}
+
+impl Gap {
+    pub(crate) fn of(wall: SignedDuration, ran: Duration) -> Gap {
+        let ran = SignedDuration::try_from(ran).unwrap_or(SignedDuration::MAX);
+        let drift = wall.saturating_sub(ran);
+        if drift > GAP_TOLERANCE {
+            Gap::Slept { span: drift }
+        } else if drift < -GAP_TOLERANCE {
+            Gap::WoundBack { span: drift.abs() }
+        } else {
+            Gap::Steady
+        }
+    }
+}
+
+/// Logs an outer effect expiry, including any pre-abort wait evidence captured on the attempt.
+pub(crate) fn log_expired(op: OperationId, wait: Option<&WaitEvidence>, now: Timestamp) {
+    if let Some(wait) = wait {
+        tracing::warn!(
+            operation = %op,
+            bundle = %wait.bundle,
+            role = %wait.role,
+            method = %wait.method,
+            stage = %wait.stage,
+            waited_ms = wait.waited_ms(now),
+            "an effect ran past its timeout; its worker is given up"
+        );
+    } else {
+        tracing::warn!(
+            operation = %op,
+            "an effect ran past its timeout; its worker is given up"
+        );
+    }
+}
 
 /// The answer a panicking effect gives: its Operation ends `SW_EFFECT_PANICKED`.
 pub(crate) fn panicked(attempt: Attempt, kind: RequestKind, panic: &str) -> EffectDone {

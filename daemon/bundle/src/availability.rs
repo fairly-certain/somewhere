@@ -379,6 +379,128 @@ impl AvailabilityCell {
     }
 }
 
+/// Single awake-time budget shared across every phase of a bundle call (link wait,
+/// configure, concurrency permit, stream upload, send queue, and reply).
+pub(crate) struct CallBudget {
+    attempt: Option<Arc<sw_kernel_types::AttemptBudget>>,
+    explicit_deadline: Option<Timestamp>,
+    started_awake: Duration,
+    wait_cap: Duration,
+    reply_cap: Option<Duration>,
+    manual_clock: bool,
+}
+
+impl CallBudget {
+    /// Builds a budget for a compute `Session` call.
+    pub(crate) fn for_session(
+        explicit_deadline: Option<Timestamp>,
+        wait_cap: Duration,
+        clock: &dyn sw_compute::Clock,
+    ) -> Self {
+        Self {
+            attempt: sw_kernel_types::current_attempt_budget(),
+            explicit_deadline,
+            started_awake: clock.awake(),
+            wait_cap,
+            reply_cap: None,
+            manual_clock: clock.manual(),
+        }
+    }
+
+    /// Builds a budget for a `RoleSession` call, bounding pre-send waits by `wait_cap` and
+    /// send/reply by `reply_cap`, both clamped by any active driver [`AttemptBudget`].
+    pub(crate) fn for_role(
+        wait_cap: Duration,
+        reply_cap: Duration,
+        clock: &dyn sw_compute::Clock,
+    ) -> Self {
+        Self {
+            attempt: sw_kernel_types::current_attempt_budget(),
+            explicit_deadline: None,
+            started_awake: clock.awake(),
+            wait_cap,
+            reply_cap: Some(reply_cap),
+            manual_clock: clock.manual(),
+        }
+    }
+
+    /// Whether an explicit deadline or active driver [`AttemptBudget`] bounds the reply wait.
+    pub(crate) fn has_reply_bound(&self) -> bool {
+        self.attempt.is_some()
+            || self.reply_cap.is_some()
+            || (self.explicit_deadline.is_some() && !self.manual_clock)
+    }
+
+    /// Effective wall-clock deadline in `clock`'s frame for downstream `deps.http` flights.
+    pub(crate) fn effective_deadline(&self, clock: &dyn sw_compute::Clock) -> Option<Timestamp> {
+        let attempt_deadline = self.attempt_remaining(clock).and_then(|rem| {
+            clock
+                .now()
+                .checked_add(jiff::SignedDuration::try_from(rem).unwrap_or_default())
+                .ok()
+        });
+        match (self.explicit_deadline, attempt_deadline) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    }
+
+    fn attempt_remaining(&self, clock: &dyn sw_compute::Clock) -> Option<Duration> {
+        let budget = self.attempt.as_ref()?;
+        let now = budget.now().unwrap_or_else(|| clock.now());
+        Some(budget.remaining_duration(now))
+    }
+
+    /// Remaining awake budget for pre-send phases (link wait, configure, permit, stream, send).
+    pub(crate) fn remaining_wait(&self, clock: &dyn sw_compute::Clock) -> Duration {
+        let elapsed = clock.awake().saturating_sub(self.started_awake);
+        let mut left = match self.explicit_deadline {
+            Some(deadline) if !self.manual_clock => {
+                Duration::try_from(deadline.duration_since(clock.now()))
+                    .unwrap_or(Duration::ZERO)
+                    .min(Duration::from_secs(600))
+            }
+            _ => self.wait_cap.saturating_sub(elapsed),
+        };
+        if let Some(attempt_left) = self.attempt_remaining(clock) {
+            left = left.min(attempt_left);
+        }
+        left
+    }
+
+    /// Remaining awake budget for send + reply phases, clamped by both `reply_cap` (when set,
+    /// starting at `reply_started`) and any active driver [`AttemptBudget`] or explicit deadline.
+    pub(crate) fn remaining_reply(
+        &self,
+        clock: &dyn sw_compute::Clock,
+        reply_started: Duration,
+    ) -> Duration {
+        let mut left = match self.reply_cap {
+            Some(cap) => cap.saturating_sub(clock.awake().saturating_sub(reply_started)),
+            None => self.remaining_wait(clock),
+        };
+        if let Some(attempt_left) = self.attempt_remaining(clock) {
+            left = left.min(attempt_left);
+        }
+        left
+    }
+
+    /// Effective total milliseconds reported in timeout diagnostics.
+    pub(crate) fn reported_ms(&self) -> u128 {
+        if let Some(budget) = &self.attempt {
+            let attempt_ms = u128::try_from(budget.timeout().as_millis().max(0)).unwrap_or(0);
+            match self.reply_cap {
+                Some(cap) => attempt_ms.min(cap.as_millis()),
+                None => attempt_ms,
+            }
+        } else {
+            self.reply_cap.unwrap_or(self.wait_cap).as_millis()
+        }
+    }
+}
+
 /// Maps a [`LinkFailure`] into the standard [`sw_compute::ProviderError`] for `bundle`.
 pub(crate) fn map_link_failure(
     failure: LinkFailure,

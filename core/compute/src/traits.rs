@@ -98,11 +98,17 @@ impl OperationContext {
 
     /// The context of the effect the kernel handed its driver.
     pub fn of(call: &EffectCall<'_>, deadline: Option<Timestamp>) -> Self {
+        let effective = match (deadline, call.budget().map(|b| b.deadline())) {
+            (Some(explicit), Some(attempt)) => Some(explicit.min(attempt)),
+            (Some(explicit), None) => Some(explicit),
+            (None, Some(attempt)) => Some(attempt),
+            (None, None) => None,
+        };
         Self::new(
             *call.attempt,
             call.daemon.clone(),
             call.capability.clone(),
-            deadline,
+            effective,
         )
     }
 

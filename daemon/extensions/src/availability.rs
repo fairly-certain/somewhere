@@ -6,15 +6,42 @@
 use std::sync::{Arc, PoisonError, Weak};
 use std::time::Duration;
 
-use jiff::Timestamp;
+use jiff::{SignedDuration, Timestamp};
 use serde_json::json;
 use sw_bundle::AvailabilityHandle;
 use sw_core::Daemon;
-use sw_kernel::{ContextId, EffectError, Reason, bundle};
+use sw_kernel::{ContextId, EffectError, Reason, bundle, current_attempt_budget};
 
 use crate::lifecycle_ext::scoped_start_key;
 use crate::modules::Modules;
 use crate::modules_submit::{SettledOutcome, submit_settled_outcome_in_context};
+
+pub(crate) fn now_instant() -> tokio::time::Instant {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "debt(time): an invocation's deadline on tokio's real clock"
+    )]
+    tokio::time::Instant::now()
+}
+
+/// Computes `(instant_deadline, wall_deadline)` from the active driver [`sw_kernel::AttemptBudget`]
+/// when present (so bulkhead wait and host-sleep shifts apply), falling back to `fallback`
+/// outside a driver.
+pub(crate) fn resolve_invoke_deadline(
+    fallback: Duration,
+    fallback_now: Timestamp,
+) -> (tokio::time::Instant, Timestamp) {
+    let began = now_instant();
+    if let Some(budget) = current_attempt_budget() {
+        let now = budget.now().unwrap_or(fallback_now);
+        let rem = budget.remaining_duration(now).min(fallback);
+        return (began + rem, budget.deadline());
+    }
+    let deadline_at = fallback_now
+        .checked_add(SignedDuration::try_from(fallback).unwrap_or_default())
+        .unwrap_or(fallback_now);
+    (began + fallback, deadline_at)
+}
 
 /// Last start or runtime failure recorded for a `(bundle, ContextId)` pair, read by
 /// capability [`crate::modules_invoke::Invoke`] when no live process exists.
@@ -300,4 +327,42 @@ fn trigger_single_owner_wake(
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn p2_resolve_invoke_deadline_uses_attempt_budget_and_clamps_to_fallback() {
+        let base = Timestamp::from_second(1_700_000_000).expect("ts");
+        let after_bulkhead = Timestamp::from_second(1_700_000_004).expect("ts");
+
+        // Outside any AttemptBudget, falls back to declared timeout from fallback_now.
+        let (inst_fb, wall_fb) = resolve_invoke_deadline(Duration::from_secs(15), base);
+        assert_eq!(wall_fb, Timestamp::from_second(1_700_000_015).expect("ts"));
+        let delta_fb = inst_fb.saturating_duration_since(now_instant());
+        assert!(
+            delta_fb >= Duration::from_secs(14) && delta_fb <= Duration::from_secs(15),
+            "expected ~15s fallback, got {delta_fb:?}"
+        );
+
+        // Inside an AttemptBudget where 4 s of a 15 s timeout elapsed in the bulkhead,
+        // remaining invoke budget is ~11 s and wall deadline matches the budget's deadline.
+        let budget = sw_kernel::AttemptBudget::with_clock(
+            base,
+            SignedDuration::from_secs(15),
+            Arc::new(move || after_bulkhead),
+        );
+        let (inst_b, wall_b) = sw_kernel::with_attempt_budget(budget, async {
+            resolve_invoke_deadline(Duration::from_secs(15), base)
+        })
+        .await;
+        assert_eq!(wall_b, Timestamp::from_second(1_700_000_015).expect("ts"));
+        let delta = inst_b.saturating_duration_since(now_instant());
+        assert!(
+            delta >= Duration::from_secs(10) && delta <= Duration::from_secs(11),
+            "expected ~11s remaining after 4s bulkhead wait, got {delta:?}"
+        );
+    }
 }

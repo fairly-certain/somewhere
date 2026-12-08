@@ -86,6 +86,7 @@ sw_kernel::ArtifactRef.reference: EvidenceId
 sw_kernel::ArtifactRef: struct ArtifactRef {}  #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 sw_kernel::AsWritten: pub use sw_kernel_types::AsWritten
 sw_kernel::Attempt: pub use sw_kernel_types::Attempt
+sw_kernel::AttemptBudget: pub use sw_kernel_types::AttemptBudget
 sw_kernel::AttemptNo: pub use sw_kernel_types::AttemptNo
 sw_kernel::Await: pub use sw_kernel_types::Await
 sw_kernel::BUILTIN_VIEWS: const BUILTIN_VIEWS: &[&str] = &["operation", "operations", "decisions", "generations", crate::describe::VIEW, crate::resume::VIEW, crate::evidence::VIEW, "export", crate::ledger::VIEW]
@@ -111,6 +112,7 @@ sw_kernel::Buckets: impl Buckets :: fn row(&self, key: &BucketKey, now: Timestam
 sw_kernel::Buckets: impl Buckets :: fn take(&mut self, tx: &mut Txn<'_, Full>, key: &BucketKey, now: Timestamp, n: u32) -> Result<Result<(), Exhausted>, StoreError>
 sw_kernel::Buckets: struct Buckets {..}  #[derive(Clone, Debug, Default, PartialEq)]
 sw_kernel::Budget: pub use sw_kernel_types::Budget
+sw_kernel::BudgetClock: pub use sw_kernel_types::BudgetClock
 sw_kernel::Builtin.digest: Digest<BundleKind>
 sw_kernel::Builtin.reference: String
 sw_kernel::Builtin: struct Builtin {}  #[derive(Clone, Debug, Eq, PartialEq)]
@@ -779,6 +781,7 @@ sw_kernel::ScheduleState.recorded: Schedule
 sw_kernel::ScheduleState: struct ScheduleState {..}  #[derive(Clone, Debug, Eq, PartialEq)]
 sw_kernel::SchemaDoc: pub use sw_kernel_types::SchemaDoc
 sw_kernel::Scope: pub use sw_kernel_types::Scope
+sw_kernel::ScopedBudgetFuture: pub use sw_kernel_types::ScopedBudgetFuture
 sw_kernel::Secret: pub use sw_kernel_types::Secret
 sw_kernel::SecretPath: pub use sw_kernel_types::SecretPath
 sw_kernel::Seq: pub use sw_kernel_types::Seq
@@ -836,6 +839,8 @@ sw_kernel::Wait.policy: WaitPolicy
 sw_kernel::Wait.satisfied: BTreeSet<WaitSubject>
 sw_kernel::Wait.subjects: Vec<WaitSubject>
 sw_kernel::Wait: struct Wait {}  #[derive(Clone, Debug, Eq, PartialEq)]
+sw_kernel::WaitEvidence: pub use sw_kernel_types::WaitEvidence
+sw_kernel::WaitGuard: pub use sw_kernel_types::WaitGuard
 sw_kernel::WaitKind: pub use sw_kernel_types::WaitKind
 sw_kernel::WaitPolicy: pub use sw_kernel_types::WaitPolicy
 sw_kernel::WaitSubject: pub use sw_kernel_types::WaitSubject
@@ -883,6 +888,7 @@ sw_kernel::bundle::Arguments.failure: Option<Failure>
 sw_kernel::bundle::Arguments: struct Arguments {}  #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq)]
 sw_kernel::bundle::Builtin: pub use sw_kernel::Builtin
 sw_kernel::bundle::Bundle: pub use sw_kernel::Bundle
+sw_kernel::bundle::BundleKind: pub use sw_digest::Bundle
 sw_kernel::bundle::BundleSource: pub use sw_kernel::BundleSource
 sw_kernel::bundle::Change: enum Change  #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 sw_kernel::bundle::Change: impl Change :: fn of(capability: &str) -> Option<Change>
@@ -891,6 +897,7 @@ sw_kernel::bundle::Change::Start: Start
 sw_kernel::bundle::Change::Stop: Stop
 sw_kernel::bundle::Change::Uninstall: Uninstall
 sw_kernel::bundle::DRAIN: const DRAIN: &str = "kernel.module.drain.v1"
+sw_kernel::bundle::Digest: pub use sw_digest::Digest
 sw_kernel::bundle::Failure.detail: String
 sw_kernel::bundle::Failure.reason: String
 sw_kernel::bundle::Failure.start: String
@@ -929,6 +936,7 @@ sw_kernel::checkpoint::Unestablished::NoOwner: NoOwner
 sw_kernel::checkpoint::Unestablished::NotPaused: NotPaused
 sw_kernel::checkpoint::Unestablished::Unknown: Unknown(OperationId)
 sw_kernel::context: pub use sw_kernel_types::context
+sw_kernel::current_attempt_budget: pub use sw_kernel_types::current_attempt_budget
 sw_kernel::cut: pub use sw_kernel_types::cut
 sw_kernel::cut_prefix: pub use sw_kernel_types::cut_prefix
 sw_kernel::delegation: mod
@@ -1001,6 +1009,7 @@ sw_kernel::describe::arguments: pub use sw_kernel_types::describe::arguments
 sw_kernel::describe::kernel_schema_by_digest: fn kernel_schema_by_digest(digest: &str) -> Option<Value>
 sw_kernel::describe::operation_intent_digest: fn operation_intent_digest(capability: &str) -> Option<Digest<Schema>>
 sw_kernel::describe::operation_intents: fn operation_intents() -> Result<Vec<(&'static str, SchemaDoc, Describe)>, Refusal>
+sw_kernel::enter_wait_if_active: pub use sw_kernel_types::enter_wait_if_active
 sw_kernel::evidence: pub use sw_kernel_types::evidence
 sw_kernel::export: mod
 sw_kernel::export::Evidence.bytes: u64
@@ -1309,6 +1318,7 @@ sw_kernel::schedule::WhileFailing: pub use sw_kernel_types::schedule::WhileFaili
 sw_kernel::schedule::is_unchanged: pub use sw_kernel_types::schedule::is_unchanged
 sw_kernel::schema: pub use sw_kernel_types::schema
 sw_kernel::third_party: pub use sw_kernel_types::third_party
+sw_kernel::with_attempt_budget: pub use sw_kernel_types::with_attempt_budget
 sw_kernel::workspace: mod
 sw_kernel::workspace::CommittedStep: pub use sw_kernel_types::workspace::CommittedStep
 sw_kernel::workspace::HINTS: pub use sw_kernel_types::workspace::HINTS

@@ -1183,11 +1183,10 @@ impl Recorded {
             fences,
             effect: decl.effect.clone(),
             interaction,
-            children: if decl.composite.is_some() {
-                crate::composite::outcomes(core, tx, &record)?
-            } else {
-                Vec::new()
-            },
+            children: decl.composite.as_ref().map_or_else(
+                || Ok(Vec::new()),
+                |_| crate::composite::outcomes(core, tx, &record),
+            )?,
             key: record.key.clone(),
             accepted: record.accepted_at,
             leases,
@@ -1196,6 +1195,7 @@ impl Recorded {
             delegation: record.delegation.clone(),
             context: record.context.clone(),
             timeout: decl.timeout,
+            budget: None,
         };
         Ok(Ok(Running { request }))
     }

@@ -39,7 +39,7 @@ pub(crate) struct RunOutput {
 }
 
 impl RunOutput {
-    pub(super) fn new(
+    pub(crate) fn new(
         output: StreamReceiver,
         pending: Pin<Box<dyn Future<Output = Result<Value, CallError>> + Send>>,
         written: Written,

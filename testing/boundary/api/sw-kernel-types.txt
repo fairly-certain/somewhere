@@ -58,6 +58,21 @@ sw_kernel_types::Attempt.fence: Fence
 sw_kernel_types::Attempt.operation: OperationId
 sw_kernel_types::Attempt.restart: RestartCount
 sw_kernel_types::Attempt: struct Attempt {}  #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+sw_kernel_types::AttemptBudget: impl AttemptBudget :: fn deadline(&self) -> Timestamp
+sw_kernel_types::AttemptBudget: impl AttemptBudget :: fn dispatched_at(&self) -> Timestamp
+sw_kernel_types::AttemptBudget: impl AttemptBudget :: fn enter_wait(self: &Arc<Self>, evidence: WaitEvidence) -> WaitGuard
+sw_kernel_types::AttemptBudget: impl AttemptBudget :: fn expired(&self, now: Timestamp) -> bool
+sw_kernel_types::AttemptBudget: impl AttemptBudget :: fn extend_for_sleep(&self, span: SignedDuration) -> Timestamp
+sw_kernel_types::AttemptBudget: impl AttemptBudget :: fn new(dispatched_at: Timestamp, timeout: SignedDuration) -> Arc<Self>
+sw_kernel_types::AttemptBudget: impl AttemptBudget :: fn now(&self) -> Option<Timestamp>
+sw_kernel_types::AttemptBudget: impl AttemptBudget :: fn remaining(&self, now: Timestamp) -> SignedDuration
+sw_kernel_types::AttemptBudget: impl AttemptBudget :: fn remaining_duration(&self, now: Timestamp) -> Duration
+sw_kernel_types::AttemptBudget: impl AttemptBudget :: fn remaining_now(&self) -> Option<Duration>
+sw_kernel_types::AttemptBudget: impl AttemptBudget :: fn timeout(&self) -> SignedDuration
+sw_kernel_types::AttemptBudget: impl AttemptBudget :: fn wait_evidence(&self) -> Option<WaitEvidence>
+sw_kernel_types::AttemptBudget: impl AttemptBudget :: fn with_clock(dispatched_at: Timestamp, timeout: SignedDuration, clock: BudgetClock) -> Arc<Self>
+sw_kernel_types::AttemptBudget: impl fmt::Debug for AttemptBudget
+sw_kernel_types::AttemptBudget: struct AttemptBudget {..}
 sw_kernel_types::AttemptNo: impl AttemptNo :: const FIRST: AttemptNo = AttemptNo(NonZeroU32::MIN)
 sw_kernel_types::AttemptNo: impl AttemptNo :: fn get(self) -> u32
 sw_kernel_types::AttemptNo: impl AttemptNo :: fn key(self) -> String
@@ -91,6 +106,7 @@ sw_kernel_types::Budget.rows: Option<usize>
 sw_kernel_types::Budget: impl Budget :: const FLEET: Budget = Budget { rows: None, bytes: Some(16 <<10), }
 sw_kernel_types::Budget: impl Budget :: const PACKET: Budget = Budget { rows: None, bytes: Some(8 <<10), }
 sw_kernel_types::Budget: struct Budget {}  #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+sw_kernel_types::BudgetClock: type BudgetClock = Arc<dyn Fn() -> Timestamp + Send + Sync>
 sw_kernel_types::CLEANUP_KEY: const CLEANUP_KEY: &str = "cleanup"
 sw_kernel_types::Cancelled.arguments: &'a Value
 sw_kernel_types::Cancelled.children: &'a [crate::effect::ChildOutcome]
@@ -379,6 +395,7 @@ sw_kernel_types::EffectCall.leases: &'a [LeaseBinding]
 sw_kernel_types::EffectCall.missing: &'a [CapabilityName]
 sw_kernel_types::EffectCall.provider: &'a str
 sw_kernel_types::EffectCall.steps: &'a [CommittedStep]
+sw_kernel_types::EffectCall: impl EffectCall<'_> :: fn budget(&self) -> Option<Arc<AttemptBudget>>
 sw_kernel_types::EffectCall: struct EffectCall<'a> {}  #[derive(Clone, Copy, Debug)]
 sw_kernel_types::EffectClass: enum EffectClass  #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 sw_kernel_types::EffectClass: impl EffectClass :: fn as_str(self) -> &'static str
@@ -409,6 +426,7 @@ sw_kernel_types::EffectOutcome::Stepped: Stepped(Box<(Receipt, WorkspaceStep)>)
 sw_kernel_types::EffectRequest.accepted: jiff::Timestamp
 sw_kernel_types::EffectRequest.arguments: Value
 sw_kernel_types::EffectRequest.attempt: Attempt
+sw_kernel_types::EffectRequest.budget: Option<Arc<AttemptBudget>>
 sw_kernel_types::EffectRequest.bulkhead: String
 sw_kernel_types::EffectRequest.capability: CapabilityName
 sw_kernel_types::EffectRequest.children: Vec<ChildOutcome>
@@ -1125,6 +1143,10 @@ sw_kernel_types::Scope: impl Scope :: fn root_in(context: ContextId, principal: 
 sw_kernel_types::Scope: impl Scope :: fn storage_key(&self) -> String
 sw_kernel_types::Scope::Child: Child(OperationId)
 sw_kernel_types::Scope::Root: Root { context: ContextId, principal: Principal }
+sw_kernel_types::ScopedBudgetFuture: impl<F: Future> Future for ScopedBudgetFuture<F>
+sw_kernel_types::ScopedBudgetFuture: impl<F: Future> Future for ScopedBudgetFuture<F> :: type Output = F::Output
+sw_kernel_types::ScopedBudgetFuture: impl<F> fmt::Debug for ScopedBudgetFuture<F>
+sw_kernel_types::ScopedBudgetFuture: struct ScopedBudgetFuture<F> {..}
 sw_kernel_types::Secret: impl Secret :: fn expose(&self) -> &str
 sw_kernel_types::Secret: impl Secret :: fn is_empty(&self) -> bool
 sw_kernel_types::Secret: impl Secret :: fn len(&self) -> usize
@@ -1280,6 +1302,17 @@ sw_kernel_types::ViewUpdate.whole: bool
 sw_kernel_types::ViewUpdate: impl ViewUpdate :: fn rows(capability: CapabilityName, rows: impl Into<String>) -> Self
 sw_kernel_types::ViewUpdate: impl ViewUpdate :: fn whole(capability: CapabilityName, rows: impl Into<String>) -> Self
 sw_kernel_types::ViewUpdate: struct ViewUpdate {}  #[derive(Clone, Debug, Eq, PartialEq)]
+sw_kernel_types::WaitEvidence.bundle: String
+sw_kernel_types::WaitEvidence.method: String
+sw_kernel_types::WaitEvidence.role: String
+sw_kernel_types::WaitEvidence.stage: String
+sw_kernel_types::WaitEvidence.started_at: Timestamp
+sw_kernel_types::WaitEvidence: impl WaitEvidence :: fn waited(&self, now: Timestamp) -> SignedDuration
+sw_kernel_types::WaitEvidence: impl WaitEvidence :: fn waited_ms(&self, now: Timestamp) -> u64
+sw_kernel_types::WaitEvidence: struct WaitEvidence {}  #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+sw_kernel_types::WaitGuard: impl Drop for WaitGuard
+sw_kernel_types::WaitGuard: impl WaitGuard :: fn none() -> Self
+sw_kernel_types::WaitGuard: struct WaitGuard {..}  #[derive(Debug)]
 sw_kernel_types::WaitKind: enum WaitKind  #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 sw_kernel_types::WaitKind::Authority: Authority
 sw_kernel_types::WaitKind::Children: Children
@@ -1338,6 +1371,16 @@ sw_kernel_types::awake::Gaps: impl Gaps :: fn since(&self, since: Seq) -> Signed
 sw_kernel_types::awake::Gaps: impl Gaps :: fn since_time(&self, since: Timestamp) -> Vec<RecordedClockGap>
 sw_kernel_types::awake::Gaps: struct Gaps(..)  #[derive(Clone, Debug, Default)]
 sw_kernel_types::awake::RecordedClockGap: pub use sw_kernel_types::RecordedClockGap
+sw_kernel_types::budget: mod
+sw_kernel_types::budget: thread_local! invoked here; what it makes is not listed
+sw_kernel_types::budget::AttemptBudget: pub use sw_kernel_types::AttemptBudget
+sw_kernel_types::budget::BudgetClock: pub use sw_kernel_types::BudgetClock
+sw_kernel_types::budget::ScopedBudgetFuture: pub use sw_kernel_types::ScopedBudgetFuture
+sw_kernel_types::budget::WaitEvidence: pub use sw_kernel_types::WaitEvidence
+sw_kernel_types::budget::WaitGuard: pub use sw_kernel_types::WaitGuard
+sw_kernel_types::budget::current_attempt_budget: pub use sw_kernel_types::current_attempt_budget
+sw_kernel_types::budget::enter_wait_if_active: pub use sw_kernel_types::enter_wait_if_active
+sw_kernel_types::budget::with_attempt_budget: pub use sw_kernel_types::with_attempt_budget
 sw_kernel_types::canonical_value_len: fn canonical_value_len(value: &Value) -> usize
 sw_kernel_types::checkpoint: mod
 sw_kernel_types::checkpoint::Seal.boundary: Cursor
@@ -1351,6 +1394,7 @@ sw_kernel_types::class::ProviderClass: pub use sw_kernel_types::ProviderClass
 sw_kernel_types::context: mod
 sw_kernel_types::context::ContextId: pub use sw_kernel_types::ContextId
 sw_kernel_types::context::ContextIdError: pub use sw_kernel_types::ContextIdError
+sw_kernel_types::current_attempt_budget: fn current_attempt_budget() -> Option<Arc<AttemptBudget>>
 sw_kernel_types::cursor: mod
 sw_kernel_types::cursor::Cursor: pub use sw_kernel_types::Cursor
 sw_kernel_types::cursor::Epoch: pub use sw_kernel_types::Epoch
@@ -1402,6 +1446,7 @@ sw_kernel_types::effect::ReadAsPending: pub use sw_kernel_types::ReadAsPending
 sw_kernel_types::effect::Receipt: pub use sw_kernel_types::Receipt
 sw_kernel_types::effect::Reconcilable: pub use sw_kernel_types::Reconcilable
 sw_kernel_types::effect::RequestKind: pub use sw_kernel_types::RequestKind
+sw_kernel_types::enter_wait_if_active: fn enter_wait_if_active(bundle: impl Into<String>, role: impl Into<String>, method: impl Into<String>, stage: impl Into<String>, fallback_now: impl FnOnce() -> Timestamp) -> WaitGuard
 sw_kernel_types::evidence: mod
 sw_kernel_types::evidence::Artifact.body: Value
 sw_kernel_types::evidence::Artifact.content: Digest<Payload>
@@ -1868,6 +1913,7 @@ sw_kernel_types::wire::digest::serialize: fn serialize<K: DigestKind, S: Seriali
 sw_kernel_types::wire::opt_digest: mod
 sw_kernel_types::wire::opt_digest::deserialize: fn deserialize<'de, K: DigestKind, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Digest<K>>, D::Error>
 sw_kernel_types::wire::opt_digest::serialize: fn serialize<K: DigestKind, S: Serializer>(digest: &Option<Digest<K>>, serializer: S) -> Result<S::Ok, S::Error>
+sw_kernel_types::with_attempt_budget: fn with_attempt_budget<F: Future>(budget: Arc<AttemptBudget>, future: F) -> ScopedBudgetFuture<F>
 sw_kernel_types::workspace: mod
 sw_kernel_types::workspace::CommittedStep.snapshot: Option<Value>
 sw_kernel_types::workspace::CommittedStep.step: StepRecord

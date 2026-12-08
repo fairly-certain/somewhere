@@ -40,6 +40,7 @@ mod refuse;
 pub mod registry_role;
 pub mod remote;
 pub mod remote_code;
+mod remote_exchange;
 pub mod remote_ingress;
 pub mod remote_registry;
 mod remote_stdin;

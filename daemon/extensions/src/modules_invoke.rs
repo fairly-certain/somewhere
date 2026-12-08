@@ -12,8 +12,11 @@ use sw_kernel::{
     Attempt, Await, CapabilityName, Checked, Code, Delegation, Disposition, EffectCall,
     EffectError, EffectFuture, Execute, Interacted, InteractionKind, InteractionReply,
     InteractionRequest, Observation, OperationId, Place, Reason, Receipt, Reconcilable, SecretPath,
-    bundle, reason,
+    bundle, enter_wait_if_active, reason,
 };
+
+pub(crate) use crate::availability::now_instant;
+use crate::availability::resolve_invoke_deadline;
 
 use crate::compiled::{Answer, Call};
 use crate::host::{self, Asked, Parked, Process, Supervision};
@@ -25,14 +28,6 @@ use crate::modules_decl::{apply_spill, parse_reconcile_disposition};
 /// JSON-RPC method invoked on a subprocess bundle to reconcile an interrupted
 /// `EffectClass::ReconcilableWrite` attempt.
 pub(crate) const RECONCILE_METHOD: &str = "reconcile";
-
-pub(crate) fn now_instant() -> tokio::time::Instant {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "debt(time): an invocation's deadline on tokio's real clock"
-    )]
-    tokio::time::Instant::now()
-}
 
 /// A bundle capability's handler: its compiled code, or an invocation of its process.
 #[derive(Debug)]
@@ -141,9 +136,13 @@ impl Execute for Invoke {
                         None if offer.manifest.is_context_isolated()
                             && modules.has_any_running(&self.digest) =>
                         {
-                            let _ = modules
-                                .start(proc_key.clone(), &offer, operation, None)
-                                .await?;
+                            let _ = {
+                                let _w =
+                                    self.wait_stage(&modules, self.capability.as_str(), "start");
+                                modules
+                                    .start(proc_key.clone(), &offer, operation, None)
+                                    .await
+                            }?;
                             let started_proc = modules.process(&proc_key).ok_or_else(|| {
                                 failed(
                                     host::NOT_RUNNING,
@@ -229,16 +228,16 @@ impl Reconcilable for Invoke {
                 // Process died mid-write or is not running: never re-send a write.
                 return Ok(unknown(json!({"status": "process_unavailable"})));
             };
-            let deadline = now_instant() + self.timeout;
             let now = (modules.settings.now)();
-            let deadline_at = now
-                .checked_add(SignedDuration::try_from(self.timeout).unwrap_or_default())
-                .unwrap_or(now);
-            let Ok(_permit) = process
-                .limit
-                .place(sw_bundle::limit::Calls::Verb, deadline)
-                .await
-            else {
+            let (deadline, deadline_at) = resolve_invoke_deadline(self.timeout, now);
+            let permit_res = {
+                let _w = self.wait_stage(&modules, RECONCILE_METHOD, "permit");
+                process
+                    .limit
+                    .place(sw_bundle::limit::Calls::Verb, deadline)
+                    .await
+            };
+            let Ok(_permit) = permit_res else {
                 return Ok(unknown(json!({"status": "busy"})));
             };
             let params = json!({
@@ -253,9 +252,10 @@ impl Reconcilable for Invoke {
                 "context": context.as_str(),
                 "deadline": deadline_at.to_string(),
             });
-            let answer =
-                tokio::time::timeout_at(deadline, process.conn.call(RECONCILE_METHOD, params))
-                    .await;
+            let answer = {
+                let _w = self.wait_stage(&modules, RECONCILE_METHOD, "reconcile");
+                tokio::time::timeout_at(deadline, process.conn.call(RECONCILE_METHOD, params)).await
+            };
             match answer {
                 Ok(Ok(val)) => Ok(parse_reconcile_disposition(
                     &self.bundle,
@@ -284,6 +284,12 @@ impl Reconcilable for Invoke {
 }
 
 impl Invoke {
+    fn wait_stage(&self, modules: &Modules, method: &str, stage: &str) -> sw_kernel::WaitGuard {
+        enter_wait_if_active(&self.bundle, "capability", method, stage, || {
+            (modules.settings.now)()
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn invoke(
         &self,
@@ -322,30 +328,29 @@ impl Invoke {
             }
             None => {
                 let began = now_instant();
-                let deadline = began + self.timeout;
-                let deadline_at = call
-                    .now
-                    .checked_add(SignedDuration::try_from(self.timeout).unwrap_or_default())
-                    .unwrap_or(call.now);
+                let (deadline, deadline_at) = resolve_invoke_deadline(self.timeout, call.now);
                 let until = if self.read {
                     deadline.min(began + sw_bundle::limit::READ_WAIT)
                 } else {
                     deadline
                 };
-                let slot = process
-                    .limit
-                    .slot(sw_bundle::limit::Calls::Verb, until)
-                    .await
-                    .map_err(|busy| {
-                        failed(
-                            host::BUSY,
-                            format!(
-                                "{} runs {} invocations at once, and {busy}; nothing ran",
-                                installed.manifest.reference(),
-                                process.limit.in_flight()
-                            ),
-                        )
-                    })?;
+                let slot = {
+                    let _w = self.wait_stage(modules, self.capability.as_str(), "permit");
+                    process
+                        .limit
+                        .slot(sw_bundle::limit::Calls::Verb, until)
+                        .await
+                }
+                .map_err(|busy| {
+                    failed(
+                        host::BUSY,
+                        format!(
+                            "{} runs {} invocations at once, and {busy}; nothing ran",
+                            installed.manifest.reference(),
+                            process.limit.in_flight()
+                        ),
+                    )
+                })?;
                 let call_token = register_active_call(
                     modules,
                     process,
@@ -397,23 +402,26 @@ impl Invoke {
             call_token: Some(call_token.clone()),
             slot: Some(Arc::clone(&slot)),
         };
-        let outcome = tokio::time::timeout_at(deadline, async {
-            loop {
-                tokio::select! {
-                    answer = &mut pending => return Ok(answer),
-                    asked = asks.recv() => {
-                        let Some(asked) = asked else { continue };
-                        match self.request(&asked, deadline_at, (modules.settings.now)()) {
-                            Ok(request) => return Err((asked.id, request)),
-                            Err(why) => {
-                                let _ = process.conn.answer(asked.id, Err(invalid(&why)));
+        let outcome = {
+            let _w = self.wait_stage(modules, self.capability.as_str(), "reply");
+            tokio::time::timeout_at(deadline, async {
+                loop {
+                    tokio::select! {
+                        answer = &mut pending => return Ok(answer),
+                        asked = asks.recv() => {
+                            let Some(asked) = asked else { continue };
+                            match self.request(&asked, deadline_at, (modules.settings.now)()) {
+                                Ok(request) => return Err((asked.id, request)),
+                                Err(why) => {
+                                    let _ = process.conn.answer(asked.id, Err(invalid(&why)));
+                                }
                             }
                         }
                     }
                 }
-            }
-        })
-        .await;
+            })
+            .await
+        };
         match outcome {
             Ok(Ok(answer)) => {
                 guard.disarm_cancel();

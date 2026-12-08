@@ -22,15 +22,18 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
 use sw_compute::{Action, Clock, ProviderError, ProviderRefusal, SystemClock, UnixHttp, reason};
-use sw_kernel_types::OperationId;
+use sw_kernel_types::enter_wait_if_active;
 use tokio::sync::{OwnedSemaphorePermit, watch};
 use tokio::task::JoinSet;
 
-use crate::availability::{AvailabilityCell, AvailabilityHandle, LinkFailure, map_link_failure};
+use crate::availability::{
+    AvailabilityCell, AvailabilityHandle, CallBudget, LinkFailure, map_link_failure,
+};
 
 use crate::frame::{CallError, Conn, Incoming};
-use crate::limit::{Busy, Calls, Limit, READ_WAIT};
+use crate::limit::{Busy, Limit, READ_WAIT};
 use crate::remote::{BUSY, End, Forbidden, LOOKUP_WAIT, NOT_RUNNING, WAKE_EVERY, Wake};
+pub(crate) use crate::role_http::{RoleCallClass, StreamPayload};
 use crate::role_http::{reply_timeout_error, send_stream_parts, serve_http, serve_http_part};
 use crate::wire::{self, method};
 
@@ -53,51 +56,6 @@ fn decode<T: DeserializeOwned>(what: &str, value: Value) -> Result<T, ProviderEr
             "the process's answer to {what} does not decode: {e}"
         ))
     })
-}
-
-/// How a role call behaves when its process ends after the request was written.
-#[derive(Debug, Clone)]
-pub(crate) enum RoleCallClass {
-    /// A read: mid-flight death returns `SW_PROVIDER_READ_FAILED`.
-    Read { action: Action },
-    /// A write: mid-flight death returns `OutcomeUnknown` and is never re-sent automatically.
-    Write {
-        action: Action,
-        operation: OperationId,
-    },
-    /// A lookup: uses dedicated lookup permits and waits for a restarted process up to `lookup_wait`.
-    Lookup { action: Action },
-}
-
-impl RoleCallClass {
-    fn action(&self) -> Action {
-        match self {
-            Self::Read { action } | Self::Write { action, .. } | Self::Lookup { action } => {
-                action.clone()
-            }
-        }
-    }
-
-    fn calls(&self) -> Calls {
-        match self {
-            Self::Lookup { .. } => Calls::Lookup,
-            Self::Read { .. } | Self::Write { .. } => Calls::Verb,
-        }
-    }
-
-    fn operation(&self) -> Option<OperationId> {
-        match self {
-            Self::Write { operation, .. } => Some(*operation),
-            Self::Read { .. } | Self::Lookup { .. } => None,
-        }
-    }
-}
-
-/// Optional streamed binary payload sent as chunk notifications before the request frame.
-pub(crate) struct StreamPayload<'a> {
-    pub(crate) part_method: &'static str,
-    pub(crate) field: &'static str,
-    pub(crate) bytes: &'a [u8],
 }
 
 #[derive(Clone)]
@@ -460,6 +418,12 @@ impl RoleShared {
         }
     }
 
+    fn wait_stage(&self, method: &str, stage: &str) -> sw_kernel_types::WaitGuard {
+        enter_wait_if_active(self.bundle.as_str(), "role", method, stage, || {
+            self.clock.now()
+        })
+    }
+
     async fn link(&self, wait: Duration, after: Option<u64>) -> Result<RoleLink, LinkFailure> {
         self.availability
             .wait_for_link(
@@ -498,16 +462,20 @@ impl RoleShared {
         stream: Option<StreamPayload<'_>>,
     ) -> Result<Value, ProviderError> {
         let action = class.action();
-        let began = self.clock.awake();
-        let budget = match class {
+        let wait_cap = match class {
             RoleCallClass::Lookup { .. } => self.lookup_wait,
             RoleCallClass::Read { .. } | RoleCallClass::Write { .. } => self.read_wait,
         };
+        let budget = CallBudget::for_role(wait_cap, self.call_timeout, self.clock.as_ref());
         let mut after = None;
         let mut retries = 0usize;
         loop {
-            let left = budget.saturating_sub(self.clock.awake().saturating_sub(began));
-            let link = self.link(left, after).await.map_err(|failure| {
+            let left = budget.remaining_wait(self.clock.as_ref());
+            let link = {
+                let _w = self.wait_stage(method_name, "link");
+                self.link(left, after).await
+            }
+            .map_err(|failure| {
                 map_link_failure(
                     failure,
                     &self.bundle,
@@ -518,24 +486,24 @@ impl RoleShared {
                     &self.availability,
                 )
             })?;
-            let permit_wait = budget.saturating_sub(self.clock.awake().saturating_sub(began));
-            let permit = link
-                .limit
-                .place_for(class.calls(), permit_wait)
-                .await
-                .map_err(|busy: Busy| {
-                    ProviderError::from(
-                        ProviderRefusal::new(
-                            BUSY,
-                            format!(
-                                "the {} bundle runs {} calls at once, and {busy}; nothing ran",
-                                self.bundle,
-                                link.limit.in_flight()
-                            ),
-                        )
-                        .action(action.clone()),
+            let permit_wait = budget.remaining_wait(self.clock.as_ref());
+            let permit = {
+                let _w = self.wait_stage(method_name, "permit");
+                link.limit.place_for(class.calls(), permit_wait).await
+            }
+            .map_err(|busy: Busy| {
+                ProviderError::from(
+                    ProviderRefusal::new(
+                        BUSY,
+                        format!(
+                            "the {} bundle runs {} calls at once, and {busy}; nothing ran",
+                            self.bundle,
+                            link.limit.in_flight()
+                        ),
                     )
-                })?;
+                    .action(action.clone()),
+                )
+            })?;
             let id = link.conn.reserve();
             let (ended, _) = watch::channel(false);
             lock(&self.flights).insert(
@@ -555,28 +523,43 @@ impl RoleShared {
                 answered: false,
                 _permit: permit,
             };
-            let reply_timeout = self.call_timeout;
             let call_started = self.clock.awake();
-            let remaining =
-                || reply_timeout.saturating_sub(self.clock.awake().saturating_sub(call_started));
+            let reported_timeout =
+                Duration::from_millis(u64::try_from(budget.reported_ms()).unwrap_or(u64::MAX));
             if let Some(stream) = &stream {
+                let _w = self.wait_stage(method_name, "stream");
                 send_stream_parts(
                     &link,
                     id,
                     stream,
                     &mut params,
-                    (self.clock.as_ref(), call_started, reply_timeout),
+                    (self.clock.as_ref(), &budget, call_started),
                     &action,
                 )
                 .await?;
             }
-            let pending = match tokio::time::timeout(
-                remaining(),
-                link.conn
-                    .call_as_waiting(id, method_name, Value::Object(params)),
-            )
-            .await
-            {
+            let send_left = budget.remaining_reply(self.clock.as_ref(), call_started);
+            if send_left.is_zero() {
+                drop(written);
+                return Err(not_running(
+                    &action,
+                    format!(
+                        "the {} process did not accept {method_name} within {} ms",
+                        self.bundle,
+                        budget.reported_ms()
+                    ),
+                ));
+            }
+            let pending = {
+                let _w = self.wait_stage(method_name, "send");
+                tokio::time::timeout(
+                    send_left,
+                    link.conn
+                        .call_as_waiting(id, method_name, Value::Object(params)),
+                )
+                .await
+            };
+            let pending = match pending {
                 Ok(Ok(pending)) => {
                     written.mark_sent();
                     pending
@@ -610,12 +593,17 @@ impl RoleShared {
                         format!(
                             "the {} process did not accept {method_name} within {} ms",
                             self.bundle,
-                            reply_timeout.as_millis()
+                            budget.reported_ms()
                         ),
                     ));
                 }
             };
-            let answer = match tokio::time::timeout(remaining(), pending).await {
+            let reply_left = budget.remaining_reply(self.clock.as_ref(), call_started);
+            let answer = {
+                let _w = self.wait_stage(method_name, "reply");
+                tokio::time::timeout(reply_left, pending).await
+            };
+            let answer = match answer {
                 Ok(answer) => {
                     written.done();
                     answer
@@ -628,7 +616,7 @@ impl RoleShared {
                         &class,
                         &self.bundle,
                         method_name,
-                        reply_timeout,
+                        reported_timeout,
                         action,
                     ));
                 }

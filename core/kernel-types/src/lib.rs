@@ -28,6 +28,7 @@
 pub mod attempt;
 pub mod awake;
 mod bucket;
+pub mod budget;
 pub mod checkpoint;
 pub mod class;
 pub mod context;
@@ -74,6 +75,10 @@ pub const BULK_INLINE: usize = 2048;
 pub use attempt::{Attempt, AttemptNo, Fence, RestartCount, RestartLimit};
 pub use awake::{ClockGap, RecordedClockGap};
 pub use bucket::{Bucket, BucketKey, Exhausted, Rate};
+pub use budget::{
+    AttemptBudget, BudgetClock, ScopedBudgetFuture, WaitEvidence, WaitGuard,
+    current_attempt_budget, enter_wait_if_active, with_attempt_budget,
+};
 pub use class::{Chain, EmptyChain, ProviderClass};
 pub use context::{ContextId, ContextIdError};
 pub use cursor::{Cursor, Epoch, ParseCursorError, Seq};

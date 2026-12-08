@@ -1741,3 +1741,143 @@ async fn role_http_allows_broker_socket_under_state_dir_while_refusing_daemon_an
         "expected state_dir socket refusal, got {err_other}"
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn p2_single_attempt_budget_bounds_role_pre_send_and_post_send_write_and_read() {
+    let store = Arc::new(TicketStore::default());
+    let clock = Arc::new(ManualClock::new(
+        "2026-12-08T10:00:00Z".parse().expect("instant"),
+    ));
+    let session = RoleSession::with_options(
+        "ticket-budget-bundle",
+        RoleSessionOptions {
+            forbidden: Forbidden::default(),
+            clock: clock.clone(),
+            read_wait: Duration::from_secs(30),
+            lookup_wait: Duration::from_secs(30),
+            call_timeout: Duration::from_secs(30),
+            ..RoleSessionOptions::default()
+        },
+    );
+    let store_srv = store.clone();
+    let (_looped, _) = attach_served(&session, 4, None, move |r, w| {
+        serve_ticket(
+            FakeTicketKind {
+                store: store_srv,
+                deps: None,
+            },
+            r,
+            w,
+        )
+    })
+    .await;
+    let role = TicketRole {
+        bundle: "ticket-budget-bundle".into(),
+        describe: TicketDescribe {
+            kind: "fake-tickets".into(),
+            verbs: TicketVerb::ALL.to_vec(),
+            class: ProviderClass::EvidenceOnly,
+        },
+    };
+    let tickets = RemoteTicketSource::new(role, session);
+    let link_payload = TicketLink {
+        url: "https://git.example/mr/1".into(),
+        title: "MR 1".into(),
+    };
+
+    // 1. Pre-send expired AttemptBudget on a write MUST refuse as SW_EXTENSION_NOT_RUNNING
+    //    (nothing ran), NEVER OutcomeUnknown!
+    let expired_budget = sw_kernel_types::AttemptBudget::with_clock(
+        clock.now() - SignedDuration::from_secs(10),
+        SignedDuration::from_secs(5),
+        {
+            let c = clock.clone();
+            Arc::new(move || c.now())
+        },
+    );
+    let pre_err = sw_kernel_types::with_attempt_budget(
+        expired_budget,
+        tickets.link("op-pre-send", "INT-1", &link_payload),
+    )
+    .await
+    .expect_err("expired pre-send budget must fail");
+    assert!(
+        matches!(pre_err, ProviderError::Refused(ref r) if r.reason == NOT_RUNNING),
+        "pre-send timeout on write must be SW_EXTENSION_NOT_RUNNING, never OutcomeUnknown; got {pre_err:?}"
+    );
+    assert_eq!(
+        store.link_calls.load(Ordering::SeqCst),
+        0,
+        "expired pre-send budget must never send the write frame"
+    );
+
+    // 2. Post-send hanging write under a tight 150 ms AttemptBudget (while RoleSessionOptions
+    //    call_timeout is 30 s) MUST return OutcomeUnknown after ~150 ms virtual time and record
+    //    wait evidence while awaiting.
+    store.write_crash.hold_next.store(true, Ordering::SeqCst);
+    let write_budget = sw_kernel_types::AttemptBudget::with_clock(
+        clock.now(),
+        SignedDuration::from_millis(150),
+        {
+            let c = clock.clone();
+            Arc::new(move || c.now())
+        },
+    );
+    let tickets_write = tickets.clone();
+    let link_clone = link_payload.clone();
+    let write_task = tokio::spawn(sw_kernel_types::with_attempt_budget(
+        write_budget.clone(),
+        async move {
+            tickets_write
+                .link("op-post-send", "INT-2", &link_clone)
+                .await
+        },
+    ));
+    store.write_crash.entered.notified().await;
+    for _ in 0..10_000 {
+        if write_budget
+            .wait_evidence()
+            .as_ref()
+            .is_some_and(|e| e.stage == "reply")
+        {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    let ev = write_budget
+        .wait_evidence()
+        .expect("reply wait evidence must be recorded before timeout");
+    assert_eq!(ev.bundle, "ticket-budget-bundle");
+    assert_eq!(ev.stage, "reply");
+    assert_eq!(ev.method, "ticket.link");
+
+    let post_write_err = write_task
+        .await
+        .expect("joined")
+        .expect_err("hanging write must time out");
+    assert!(
+        matches!(post_write_err, ProviderError::OutcomeUnknown { .. }),
+        "post-send write timeout must return OutcomeUnknown, got {post_write_err:?}"
+    );
+    store.write_crash.release.add_permits(1);
+
+    // 3. Post-send hanging read under a tight 150 ms AttemptBudget MUST fail with
+    //    SW_PROVIDER_READ_FAILED (not 30 s).
+    store.read_crash.hold_next.store(true, Ordering::SeqCst);
+    let read_budget = sw_kernel_types::AttemptBudget::with_clock(
+        clock.now(),
+        SignedDuration::from_millis(150),
+        {
+            let c = clock.clone();
+            Arc::new(move || c.now())
+        },
+    );
+    let read_err = sw_kernel_types::with_attempt_budget(read_budget, tickets.read("INT-3"))
+        .await
+        .expect_err("hanging read must time out under AttemptBudget");
+    assert!(
+        matches!(read_err, ProviderError::Failed { ref reason, .. } if *reason == reason::SW_PROVIDER_READ_FAILED),
+        "post-send read timeout must fail SW_PROVIDER_READ_FAILED, got {read_err:?}"
+    );
+    store.read_crash.release.add_permits(1);
+}

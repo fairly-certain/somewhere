@@ -41,7 +41,7 @@ use std::sync::Arc;
 use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use sw_digest::{Bundle as BundleKind, Digest};
+pub use sw_digest::{Bundle as BundleKind, Digest};
 
 use crate::effect::{Effect, Execute};
 use crate::entry::{Admitted, Body, NewEntry, ResultRecorded};

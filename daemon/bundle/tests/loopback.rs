@@ -1201,3 +1201,71 @@ async fn a_silent_attached_terminal_observes_its_deadline() {
         matches!(chunk, Some(Err(ProviderError::Failed {reason, ..})) if reason == sw_compute::reason::SW_PROVIDER_TIMEOUT)
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn p2_compute_session_obeys_attempt_budget_across_pre_send_and_post_send_reply() {
+    let engine = Arc::new(Engine::default());
+    let (_session, built, _looped) = loopback(factory(), &role(), 2).await;
+    let inst = instance(built, engine.clone());
+    let allocator = inst.allocator.clone().expect("allocator");
+
+    // 1. Pre-send expired AttemptBudget on a compute write MUST refuse as SW_EXTENSION_NOT_RUNNING
+    //    (never OutcomeUnknown).
+    let now: jiff::Timestamp = "2026-12-08T10:00:00Z".parse().expect("ts");
+    let expired = sw_kernel_types::AttemptBudget::with_clock(
+        now - SignedDuration::from_secs(10),
+        SignedDuration::from_secs(5),
+        Arc::new(move || now),
+    );
+    let plan = allocator.plan(create("pre-expired")).expect("plan");
+    let pre_err = sw_kernel_types::with_attempt_budget(expired, allocator.apply(&op(40), plan))
+        .await
+        .expect_err("expired pre-send budget must refuse");
+    assert!(
+        matches!(pre_err, ProviderError::Refused(ref r) if r.reason == sw_bundle::remote::NOT_RUNNING),
+        "pre-send compute write timeout must refuse NOT_RUNNING, got {pre_err:?}"
+    );
+
+    // 2. Post-send hanging compute write under a 150 ms AttemptBudget MUST return OutcomeUnknown
+    //    and capture wait evidence (`stage == "reply"`).
+    engine
+        .holding
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let write_budget = sw_kernel_types::AttemptBudget::with_clock(
+        now,
+        SignedDuration::from_millis(150),
+        Arc::new(move || now),
+    );
+    let plan2 = allocator.plan(create("post-hang")).expect("plan");
+    let alloc_clone = allocator.clone();
+    let write_task = tokio::spawn(sw_kernel_types::with_attempt_budget(
+        write_budget.clone(),
+        async move { alloc_clone.apply(&op(41), plan2).await },
+    ));
+    engine.held.notified().await;
+    for _ in 0..10_000 {
+        if write_budget
+            .wait_evidence()
+            .as_ref()
+            .is_some_and(|e| e.stage == "reply")
+        {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    let ev = write_budget
+        .wait_evidence()
+        .expect("compute reply wait evidence must be recorded");
+    assert_eq!(ev.role, "compute");
+    assert_eq!(ev.stage, "reply");
+
+    let post_err = write_task
+        .await
+        .expect("joined")
+        .expect_err("hanging compute write must time out");
+    assert!(
+        matches!(post_err, ProviderError::OutcomeUnknown { .. }),
+        "post-send compute write timeout must return OutcomeUnknown, got {post_err:?}"
+    );
+    engine.hold.add_permits(1);
+}
