@@ -176,6 +176,8 @@ pub(crate) fn guest_profile(
         None,
         None,
         None,
+        None,
+        None,
         runner,
         clock,
     )
@@ -196,6 +198,10 @@ pub(crate) fn guest_profile_for_config(
     let context_cfg = resolved.as_ref().and_then(|r| r.config.as_ref());
     let global_gitlab = (!config.gitlab.ssh_base_url.trim().is_empty())
         .then_some(config.gitlab.ssh_base_url.as_str());
+    let global_gitlab_mirror =
+        (!config.gitlab.mirror_url.trim().is_empty()).then_some(config.gitlab.mirror_url.as_str());
+    let firecracker_host_address = (!config.firecracker.host_address.trim().is_empty())
+        .then_some(config.firecracker.host_address.as_str());
     guest_profile_for_context(
         kind,
         configuration,
@@ -204,6 +210,8 @@ pub(crate) fn guest_profile_for_config(
         context_name,
         context_cfg,
         global_gitlab,
+        global_gitlab_mirror,
+        firecracker_host_address,
         runner,
         clock,
     )
@@ -223,6 +231,8 @@ pub(crate) fn guest_profile_for_context(
     context_name: Option<&str>,
     context: Option<&sw_config::ContextConfig>,
     global_gitlab_ssh_base: Option<&str>,
+    global_gitlab_mirror_url: Option<&str>,
+    firecracker_host_address: Option<&str>,
     runner: Arc<dyn ProcessRunner>,
     clock: Arc<dyn Clock>,
 ) -> Option<GuestProfile> {
@@ -276,7 +286,13 @@ pub(crate) fn guest_profile_for_context(
                 .and_then(Value::as_str)
                 .map(str::to_owned)
                 .unwrap_or_else(default_user),
-            Some("172.31.240.1".to_owned()),
+            Some(
+                firecracker_host_address
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("172.31.240.1")
+                    .to_owned(),
+            ),
             None,
             None,
         ),
@@ -344,6 +360,13 @@ pub(crate) fn guest_profile_for_context(
     let stamp = crate::stamp::version("swd", crate::activation::ACTIVATION);
     let sw_version = stamp["version"].as_str().unwrap_or("dev").to_owned();
     let sw_commit = stamp["commit"].as_str().unwrap_or("").to_owned();
+    let mut provision_env = BTreeMap::new();
+    if let Some(mirror_url) = global_gitlab_mirror_url
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        provision_env.insert("SOMEWHERE_GIT_MIRROR".into(), mirror_url.to_owned());
+    }
     Some(GuestProfile {
         flow,
         backend_label: kind.to_owned(),
@@ -360,7 +383,7 @@ pub(crate) fn guest_profile_for_context(
         config_path: Some(cfg_override),
         process: Some(runner),
         clock,
-        provision_env: BTreeMap::new(),
+        provision_env,
         url_domain,
     })
 }
@@ -384,6 +407,8 @@ mod tests {
             Some("personal"),
             None,
             None,
+            None,
+            None,
             runner.clone(),
             clock.clone(),
         )
@@ -391,6 +416,7 @@ mod tests {
         assert_eq!(unconfigured.gitlab_ssh_base_url, None);
         assert_eq!(unconfigured.url_domain, None);
         assert_eq!(unconfigured.guest_user, "dev");
+        assert_eq!(unconfigured.host_alias.as_deref(), Some("172.31.240.1"));
         assert_eq!(
             unconfigured.env_file,
             PathBuf::from("/home/me/.config/somewhere/contexts/personal/secrets.env")
@@ -414,6 +440,8 @@ mod tests {
             Some("personal"),
             Some(&ctx_cfg),
             None,
+            Some("git://172.30.240.1"),
+            Some("172.30.240.1"),
             runner,
             clock,
         )
@@ -423,6 +451,14 @@ mod tests {
             Some("ssh://git@git.personal.dev:2222")
         );
         assert_eq!(overridden.guest_user, "alice");
+        assert_eq!(overridden.host_alias.as_deref(), Some("172.30.240.1"));
+        assert_eq!(
+            overridden
+                .provision_env
+                .get("SOMEWHERE_GIT_MIRROR")
+                .map(String::as_str),
+            Some("git://172.30.240.1")
+        );
         assert_eq!(overridden.url_domain.as_deref(), Some("dev.example.test"));
         assert_eq!(overridden.env_file, PathBuf::from("/home/me/personal.env"));
     }

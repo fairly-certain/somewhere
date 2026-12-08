@@ -293,6 +293,15 @@ pub struct Network {
 pub struct GitLab {
     #[serde(default)]
     pub ssh_base_url: String,
+    #[serde(default)]
+    pub mirror_url: String,
+}
+
+/// The CLI's `firecracker` section keys used by staged guest provisioning.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FirecrackerConfig {
+    #[serde(default)]
+    pub host_address: String,
 }
 
 /// The ID of the host's own instance.
@@ -327,6 +336,9 @@ pub struct Config {
     pub network: Network,
     /// The CLI's `gitlab` section, read the same way.
     pub gitlab: GitLab,
+    /// The CLI's `firecracker` section (`host_address`), read the same way.
+    #[serde(default)]
+    pub firecracker: FirecrackerConfig,
     /// Named bundle registries (`bundle_registries:` in `forge.yaml`).
     #[serde(default)]
     pub bundle_registries: BTreeMap<String, BundleRegistryConfig>,
@@ -610,7 +622,8 @@ pub fn load(path: &Path) -> Result<Config, ConfigError> {
             "network",
             &["ca_bundle_path", "propagate_proxy"],
         )?,
-        gitlab: cli_section(path, &document, "gitlab", &["ssh_base_url"])?,
+        gitlab: cli_section(path, &document, "gitlab", &["ssh_base_url", "mirror_url"])?,
+        firecracker: cli_section(path, &document, "firecracker", &["host_address"])?,
         bundle_registries,
         bundles: bundles_cfg,
         placement,

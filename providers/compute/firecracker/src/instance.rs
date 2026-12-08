@@ -474,17 +474,13 @@ impl Firecracker {
             )
         } else {
             let _teardown = self.workspace.begin_teardown(&machine);
-            // A stop invoked on behalf of machine deletion tears down an ephemeral VM whose
-            // storage is about to be destroyed (dirty-tree safety analysis already passed or
-            // `--force` was set). Use `force: true` so sw-machined terminates the Firecracker
-            // unit immediately (~50 ms) instead of waiting ~4 s for graceful guest shutdown.
-            // Standalone `machine.stop.v1` always stays graceful (`force: false`).
-            let mut cap_parts = op.capability.as_str().split('.');
-            let force_stop =
-                cap_parts.next() == Some("machine") && cap_parts.next() == Some("delete");
+            // Always use graceful stop (`force: false`) on Firecracker: `sw-machined`'s
+            // `force: true` invokes `systemctl stop` (SIGTERM), which Firecracker ignores until
+            // systemd's 10 s `TimeoutStopSec` expires, whereas graceful guest shutdown finishes
+            // in ~2-4 s.
             let stopped = self
                 .runtime
-                .stop(&machine, force_stop, deadline)
+                .stop(&machine, false, deadline)
                 .await
                 .map_err(|e| Self::effect(op, &action, name, e))?;
             let native = json!({
@@ -943,7 +939,7 @@ mod tests {
     }
 
     #[test]
-    fn stop_uses_graceful_for_stop_capability_and_force_for_delete_capability() {
+    fn stop_always_uses_graceful_stop_to_avoid_ten_second_sigterm_timeout() {
         let id = "face0000000000000000000000000078";
         let clock = Arc::new(ManualClock::new("2026-11-07T16:30:00Z".parse().unwrap()));
         let stub = Arc::new(StubRuntime {
@@ -999,6 +995,6 @@ mod tests {
         };
         poll_once(fc.transition(&make_op("machine.stop.v1", 1), req.clone())).expect("stop");
         poll_once(fc.transition(&make_op("machine.delete.v1", 2), req)).expect("delete stop");
-        assert_eq!(*stub.stop_forces.lock().unwrap(), vec![false, true]);
+        assert_eq!(*stub.stop_forces.lock().unwrap(), vec![false, false]);
     }
 }
