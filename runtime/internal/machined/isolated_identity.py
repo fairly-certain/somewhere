@@ -75,11 +75,18 @@ def prepare():
             units.append('postgresql@' + fields[0] + '-' + fields[1] + '.service')
     require(len(units) <= 80)
     library['install_gate'](identity_program, units)
-    for unit in units + [library['UNIT']]:
-        if run(['/usr/bin/systemctl', 'show', unit, '--property=LoadState', '--value']) == 'not-found':
-            continue
-        run(['/usr/bin/systemctl', 'stop', unit])
-        require(run(['/usr/bin/systemctl', 'show', unit, '--property=ActiveState', '--value']) in ('inactive', 'failed'))
+    all_units = units + [library['UNIT']]
+    states = library['show_units'](all_units, 'LoadState,ActiveState')
+    to_stop = [
+        unit for unit in all_units
+        if states[unit].get('LoadState') != 'not-found'
+        and states[unit].get('ActiveState') not in ('inactive', 'failed')
+    ]
+    if to_stop:
+        run(['/usr/bin/systemctl', 'stop', '--'] + to_stop)
+        after = library['show_units'](to_stop, 'ActiveState')
+        for unit in to_stop:
+            require(after[unit].get('ActiveState') in ('inactive', 'failed'))
     # Keep every retired generated file privately. A lost acknowledgement can
     # replay the same intent, including a rename interrupted part-way through.
     for path, retained_file in retained_value['files'].items():

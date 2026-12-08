@@ -209,11 +209,9 @@ func TestNativeStorageCleanupDeletesOnlyReviewedObjectsAndRecoversLostReply(t *t
 	native, plan, path := cleanupNativeFixture(t)
 	replies := cleanupNativeReplies(plan, path, true, true, "")
 	replies = append(replies, cleanupNativeReplies(plan, path, true, true, "")...)
-	replies = append(replies, cleanupNativeReplies(plan, path, true, true, "")...)
 	replies = append(replies, runner.FakeResult{}) // snapshot destroy
 	replies = append(replies, cleanupNativeReplies(plan, path, true, false, "")...)
 	replies = append(replies, runner.FakeResult{}) // root destroy
-	replies = append(replies, runner.FakeResult{}) // pool sync
 	replies = append(replies, cleanupNativeReplies(plan, path, false, false, "")...)
 	fake := &runner.Fake{Responses: replies}
 	native.storage.runner = fake
@@ -242,10 +240,6 @@ func TestNativeStorageCleanupDeletesOnlyReviewedObjectsAndRecoversLostReply(t *t
 		t.Fatal("deleted wrong objects or order", deletes)
 	}
 	replies = cleanupNativeReplies(plan, path, false, false, "")
-	for range 2 {
-		replies = append(replies, cleanupNativeReplies(plan, path, false, false, "")...)
-	}
-	replies = append(replies, runner.FakeResult{})
 	replies = append(replies, cleanupNativeReplies(plan, path, false, false, "")...)
 	fake = &runner.Fake{Responses: replies}
 	native.storage.runner = fake

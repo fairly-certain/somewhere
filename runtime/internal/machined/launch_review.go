@@ -217,8 +217,12 @@ StandardError=null
 `, machine.ID, jail, strings.Join(args, " "), exitCaptureCommand(directory, supervisor, reviewID), uint64(machine.Spec.CPUs)*100, uint64(machine.Spec.MemoryMiB)+vmmOverheadMiB, strings.Join(mapping.permissions, "\n"))
 	// Fixed paths are relative to the jail. Networking is deliberately absent
 	// until its owned lease and TAP are part of the durable start operation.
+	bootArgs := "console=ttyS0 reboot=k panic=1 pci=off root=/dev/vda rw init=/sbin/init"
+	if machine.Architecture == "amd64" {
+		bootArgs = "console=ttyS0 reboot=k panic=1 pci=off 8250.nr_uarts=0 i8042.nopnp root=/dev/vda rw init=/sbin/init"
+	}
 	boot := map[string]any{
-		"boot-source":    map[string]any{"kernel_image_path": "/kernel", "boot_args": "console=ttyS0 reboot=k panic=1 pci=off root=/dev/vda rw init=/sbin/init"},
+		"boot-source":    map[string]any{"kernel_image_path": "/kernel", "boot_args": bootArgs},
 		"machine-config": map[string]any{"vcpu_count": machine.Spec.CPUs, "mem_size_mib": machine.Spec.MemoryMiB, "smt": false},
 		"drives":         mapping.drives,
 		"vsock":          map[string]any{"guest_cid": machine.VSockCID, "uds_path": "/v.sock"},

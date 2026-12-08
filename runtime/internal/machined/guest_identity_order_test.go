@@ -30,6 +30,9 @@ files={}
 def write(path,data,mode,replace=False):
     files[path]=data.decode()
 def run(argv):
+    if '--property=LoadState,Requires,After' in argv and '--' in argv:
+        shown=argv[argv.index('--')+1:]
+        return '\n\n'.join('LoadState=not-found\nRequires=\nAfter=' for _ in shown)
     return 'not-found' if '--property=LoadState' in argv else ''
 namespace['write'],namespace['run']=write,run
 units=list(namespace['UNITS'])+['postgresql@16-main.service']

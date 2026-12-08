@@ -86,9 +86,6 @@ func (n nativeDisks) PrepareDataVolume(ctx context.Context, store StoragePool, v
 			return diskVolume{}, err
 		}
 	}
-	if _, err := n.storage.command(ctx, "zpool", "sync", n.storage.pool.name()); err != nil {
-		return diskVolume{}, err
-	}
 	return n.observeDataVolume(ctx, store, v)
 }
 

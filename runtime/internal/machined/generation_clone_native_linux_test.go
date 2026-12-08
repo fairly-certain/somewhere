@@ -97,7 +97,6 @@ func TestNativeGenerationClonesBindSourcesAndRecoverExactWritableDestinations(t 
 				data := dataVolumeFixture(store, root.MachineID)
 				data.ID, data.Stage, data.GUID, data.CloneSource = strings.Repeat("8", 32), "planned", "", origin
 				if role == "data" {
-					replies = append(replies, runner.FakeResult{})
 					replies = append(replies, sourceReplies()...)
 					replies = append(replies, diskPropertiesFixture(markers), dataVolumeProperties(store, data, map[string]string{"origin": actualOrigin}))
 				} else {

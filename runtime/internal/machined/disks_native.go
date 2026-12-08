@@ -391,16 +391,14 @@ func (n nativeDisks) GrowRoot(ctx context.Context, store StoragePool, template d
 	if observation.GUID != root.GUID || observation.Readonly || observation.Bytes < template.capacityBytes() || observation.Bytes > root.CapacityBytes {
 		return diskVolume{}, errors.New("refusing a different, read-only or oversized clone")
 	}
-	if observation.Bytes < root.CapacityBytes {
-		name, err := rootVolumeName(n.storage.pool, root)
-		if err != nil {
-			return diskVolume{}, err
-		}
-		if _, err := n.storage.command(ctx, "zfs", "set", fmt.Sprintf("volsize=%d", root.CapacityBytes), name); err != nil {
-			return diskVolume{}, err
-		}
+	if observation.Bytes == root.CapacityBytes {
+		return observation, nil
 	}
-	if _, err := n.storage.command(ctx, "zpool", "sync", n.storage.pool.name()); err != nil {
+	name, err := rootVolumeName(n.storage.pool, root)
+	if err != nil {
+		return diskVolume{}, err
+	}
+	if _, err := n.storage.command(ctx, "zfs", "set", fmt.Sprintf("volsize=%d", root.CapacityBytes), name); err != nil {
 		return diskVolume{}, err
 	}
 	return n.observeRoot(ctx, store, template, root)

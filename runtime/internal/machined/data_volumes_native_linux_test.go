@@ -49,7 +49,6 @@ func TestNativeDataVolumeCreationAndRecoveryBindOwnedIndependentStorage(t *testi
 					}
 					replies = append(replies, diskPropertiesFixture(map[string]string{"available": "8589934592"}), runner.FakeResult{})
 				}
-				replies = append(replies, runner.FakeResult{}) // pool sync
 			}
 			switch kind {
 			case "foreign-machine":
@@ -115,12 +114,10 @@ func TestNativeDataCleanupReviewsUnacknowledgedGUIDAndDeletesExactObjects(t *tes
 	v.Stage, v.GUID = "planned", ""
 	plan.DataVolumes = []DataVolume{v}
 	replies := dataCleanupReplies(plan, path, true, true)
-	for range 2 {
-		replies = append(replies, dataCleanupReplies(plan, path, true, true)...)
-	}
+	replies = append(replies, dataCleanupReplies(plan, path, true, true)...)
 	replies = append(replies, runner.FakeResult{}) // data destroy
 	replies = append(replies, dataCleanupReplies(plan, path, true, false)...)
-	replies = append(replies, runner.FakeResult{}, runner.FakeResult{}) // root destroy, pool sync
+	replies = append(replies, runner.FakeResult{}) // root destroy
 	replies = append(replies, dataCleanupReplies(plan, path, false, false)...)
 	fake := &runner.Fake{Responses: replies}
 	native.storage.runner = fake

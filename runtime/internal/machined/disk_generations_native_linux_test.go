@@ -178,13 +178,12 @@ func TestNativeDiskGenerationCleanupPinsUnacknowledgedSnapshotsAndRemovesChildre
 		t.Fatal("snapshot consumers were ignored")
 	}
 	order := []string{dataSnapshot, rootSnapshot, dataName, rootName}
-	replies := generationCleanupReplies(p, path, present, false)
+	var replies []runner.FakeResult
 	for _, name := range order {
 		replies = append(replies, generationCleanupReplies(p, path, present, false)...)
 		replies = append(replies, runner.FakeResult{})
 		delete(present, name)
 	}
-	replies = append(replies, runner.FakeResult{})
 	replies = append(replies, generationCleanupReplies(p, path, present, false)...)
 	fake = &runner.Fake{Responses: replies}
 	native.storage.runner = fake

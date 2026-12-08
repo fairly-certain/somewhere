@@ -185,8 +185,9 @@ func requireCleanupStorageRemainder(current, reviewed []StorageCleanupObject) er
 }
 
 func (n nativeDisks) RemoveStorageCleanup(ctx context.Context, p StorageCleanupPlan, reviewed []StorageCleanupObject) error {
-	// Recheck the complete graph before the first effect, then again before each
-	// object. A lost deletion reply is recovered by positive current absence.
+	// Recheck the complete graph before the first effect, then again after each
+	// deletion before the next object. A lost deletion reply is recovered by
+	// positive current absence.
 	current, err := n.ReviewStorageCleanup(ctx, p)
 	if err != nil {
 		return err
@@ -194,19 +195,25 @@ func (n nativeDisks) RemoveStorageCleanup(ctx context.Context, p StorageCleanupP
 	if err := requireCleanupStorageRemainder(current, reviewed); err != nil {
 		return err
 	}
+	stale := false
 	// Snapshots precede the volume. Every command names exactly one object and
-	// keeps native busy, dependent-clone and hold protections enabled.
+	// keeps native busy, dependent-clone and hold protections enabled. OpenZFS
+	// commits each destroy synchronously via dsl_sync_task before returning, and
+	// InspectStorageCleanupAbsent verifies positive absence across the pool.
 	for _, role := range []string{"checkpoint", "volume-checkpoint", "data", "root"} {
 		for _, object := range reviewed {
 			if object.Role != role {
 				continue
 			}
-			current, err := n.ReviewStorageCleanup(ctx, p)
-			if err != nil {
-				return err
-			}
-			if err := requireCleanupStorageRemainder(current, reviewed); err != nil {
-				return err
+			if stale {
+				current, err = n.ReviewStorageCleanup(ctx, p)
+				if err != nil {
+					return err
+				}
+				if err := requireCleanupStorageRemainder(current, reviewed); err != nil {
+					return err
+				}
+				stale = false
 			}
 			if !slices.ContainsFunc(current, func(o StorageCleanupObject) bool { return o.Name == object.Name }) {
 				continue
@@ -214,11 +221,7 @@ func (n nativeDisks) RemoveStorageCleanup(ctx context.Context, p StorageCleanupP
 			if _, err := n.storage.command(ctx, "zfs", "destroy", object.Name); err != nil {
 				return fmt.Errorf("checked storage removal: %w", err)
 			}
-		}
-	}
-	if p.Store != nil {
-		if _, err := n.storage.command(ctx, "zpool", "sync", n.storage.pool.name()); err != nil {
-			return err
+			stale = true
 		}
 	}
 	return n.InspectStorageCleanupAbsent(ctx, p)

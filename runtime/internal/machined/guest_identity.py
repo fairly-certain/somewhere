@@ -31,6 +31,18 @@ def run(argv):
     return subprocess.check_output(argv, env=ENV, stderr=subprocess.DEVNULL, timeout=30, text=True).strip()
 
 
+def show_units(units, props):
+    if not units:
+        return {}
+    raw = run(['/usr/bin/systemctl', 'show', '--property=' + props, '--'] + list(units))
+    blocks = [block for block in raw.split('\n\n') if block.strip()]
+    require(len(blocks) == len(units))
+    result = {}
+    for unit, block in zip(units, blocks):
+        result[unit] = dict(line.split('=', 1) for line in block.splitlines() if '=' in line)
+    return result
+
+
 def parent(path, create=False):
     fd = os.open('/', os.O_RDONLY | os.O_DIRECTORY)
     try:
@@ -179,11 +191,13 @@ def install_gate(program, units):
             content += '[Service]\nExecStartPre=!/usr/bin/python3 -I ' + SCRIPT + ' --check\n'
         replaced = write('/etc/systemd/system/' + unit + '.d/30-forge-identity.conf', content.encode(), 0o644, replace=True) or replaced
     run(['/usr/bin/systemctl', 'daemon-reload'])
+    states = show_units(units, 'LoadState,Requires,After')
     for unit in units:
-        if run(['/usr/bin/systemctl', 'show', unit, '--property=LoadState', '--value']) == 'not-found':
+        info = states[unit]
+        if info.get('LoadState') == 'not-found':
             continue
-        require(UNIT in run(['/usr/bin/systemctl', 'show', unit, '--property=Requires', '--value']).split())
-        require(UNIT in run(['/usr/bin/systemctl', 'show', unit, '--property=After', '--value']).split())
+        require(UNIT in info.get('Requires', '').split())
+        require(UNIT in info.get('After', '').split())
     if replaced:
         write(REPLANNED, b'', 0o600)
 
@@ -204,8 +218,9 @@ def start_check(units):
     # failure leaves the boot as systemd planned it, so it is never fatal.
     starts = ['sockets.target']
     try:
+        states = show_units(units, 'LoadState,UnitFileState,ActiveState')
         for unit in units:
-            state = dict(line.split('=', 1) for line in run(['/usr/bin/systemctl', 'show', unit, '--property=LoadState,UnitFileState,ActiveState']).splitlines() if '=' in line)
+            state = states[unit]
             if state.get('LoadState') == 'loaded' and state.get('UnitFileState') in ('enabled', 'enabled-runtime') and state.get('ActiveState') == 'inactive':
                 starts.append(unit)
         run(['/usr/bin/systemctl', 'start', '--no-block'] + starts)
@@ -227,8 +242,9 @@ def activate():
         require(json.loads(intent) == binding)
     if receipt is None:
         units = guarded_units()
+        states = show_units(units, 'ActiveState')
         for unit in units:
-            require(run(['/usr/bin/systemctl', 'show', unit, '--property=ActiveState', '--value']) in ('inactive', 'failed'))
+            require(states[unit].get('ActiveState') in ('inactive', 'failed'))
         if intent is None:
             for kind in ('rsa', 'ecdsa', 'ed25519'):
                 require(read('/etc/ssh/ssh_host_' + kind + '_key', 0o600, missing=True) is None)

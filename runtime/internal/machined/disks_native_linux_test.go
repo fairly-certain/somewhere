@@ -67,9 +67,6 @@ func TestNativeRootExpansionBindsGUIDAndNeverShrinksOrResets(t *testing.T) {
 			responses := diskParentFixture(store, path, "machines")
 			responses = append(responses, diskVolumeFixture(store, template, actualRoot, actualSize, scenario == "readonly"), diskSnapshotFixture(store, actualTemplate))
 			if scenario == "grow" {
-				responses = append(responses, runner.FakeResult{})
-			}
-			if scenario == "grow" || scenario == "already-grown" {
 				responses = append(responses, runner.FakeResult{}, diskVolumeFixture(store, template, root, root.CapacityBytes, false), diskSnapshotFixture(store, template))
 			}
 			fake := &runner.Fake{Responses: responses}

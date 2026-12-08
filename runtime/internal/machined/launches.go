@@ -451,7 +451,7 @@ func (r *Registry) waitLaunch(ctx context.Context, attempt LaunchAttempt, target
 		if err != nil && !errors.Is(err, ErrLaunchUnavailable) {
 			return attempt, err
 		}
-		timer := time.NewTimer(250 * time.Millisecond)
+		timer := time.NewTimer(50 * time.Millisecond)
 		select {
 		case <-ctx.Done():
 			timer.Stop()

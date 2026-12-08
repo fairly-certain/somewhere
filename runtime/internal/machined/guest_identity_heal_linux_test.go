@@ -40,6 +40,9 @@ def run(argv):
     calls.append(argv)
     if case=='failing-heal' and '--no-block' in argv:
         raise subprocess.CalledProcessError(1,argv)
+    if '--property=LoadState,Requires,After' in argv and '--' in argv:
+        shown=argv[argv.index('--')+1:]
+        return '\n\n'.join('LoadState=loaded\nRequires='+namespace['UNIT']+'\nAfter='+namespace['UNIT'] for _ in shown)
     if '--property=LoadState' in argv:
         return 'loaded'
     if '--property=Requires' in argv or '--property=After' in argv:
@@ -47,8 +50,12 @@ def run(argv):
     if '--property=ActiveState' in argv:
         return 'active'
     if '--property=LoadState,UnitFileState,ActiveState' in argv:
-        loaded,enabled,active=states.get(argv[2],('loaded','enabled','active'))
-        return 'LoadState='+loaded+'\nUnitFileState='+enabled+'\nActiveState='+active
+        shown=argv[argv.index('--')+1:] if '--' in argv else [argv[2]]
+        blocks=[]
+        for u in shown:
+            loaded,enabled,active=states.get(u,('loaded','enabled','active'))
+            blocks.append('LoadState='+loaded+'\nUnitFileState='+enabled+'\nActiveState='+active)
+        return '\n\n'.join(blocks)
     return ''
 namespace['parent'],namespace['read'],namespace['run']=parent,read,run
 units=list(namespace['UNITS'])

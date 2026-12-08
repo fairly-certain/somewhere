@@ -87,7 +87,7 @@ func TestLaunchReviewPreservesResourcesAndJailerProcessContract(t *testing.T) {
 	if err := json.Unmarshal(data, &boot); err != nil {
 		t.Fatal(err)
 	}
-	if boot.Machine.CPUs != 8 || boot.Machine.Memory != 12288 || boot.Machine.SMT || boot.Source.Kernel != "/kernel" || !strings.Contains(boot.Source.Args, "root=/dev/vda rw init=/sbin/init") || len(boot.Drives) != 1 || boot.Drives[0].Path != "/root.disk" || !boot.Drives[0].Root || boot.Drives[0].Readonly || boot.Drives[0].Cache != "Writeback" || boot.VSock.CID != 3 || boot.VSock.Path != "/v.sock" {
+	if boot.Machine.CPUs != 8 || boot.Machine.Memory != 12288 || boot.Machine.SMT || boot.Source.Kernel != "/kernel" || !strings.Contains(boot.Source.Args, "root=/dev/vda rw init=/sbin/init") || (machine.Architecture == "amd64" && !strings.Contains(boot.Source.Args, "8250.nr_uarts=0 i8042.nopnp")) || len(boot.Drives) != 1 || boot.Drives[0].Path != "/root.disk" || !boot.Drives[0].Root || boot.Drives[0].Readonly || boot.Drives[0].Cache != "Writeback" || boot.VSock.CID != 3 || boot.VSock.Path != "/v.sock" {
 		t.Fatalf("Firecracker 1.17 boot contract: %s", data)
 	}
 	for _, directory := range []string{"relative", "/var/lib/forge%H", "/var/lib/forge$USER", "/var/lib/forge space", "/var/lib/forge\nExecStart=/bin/true", "/var/lib/../forge", "/" + strings.Repeat("a", 100)} {
