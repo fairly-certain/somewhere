@@ -13,7 +13,7 @@ use std::sync::{Mutex, PoisonError};
 use jiff::{SignedDuration, Timestamp};
 
 use crate::client::{Runtime, RuntimeError};
-use crate::wire::{CloneStage, GenerationClone, Observation};
+use crate::wire::{GenerationClone, Observation};
 
 /// Returns cached clones when fresh and complete for `machines`, otherwise fetches
 /// `/v1/generation-clones` from `runtime` and updates the cache.
@@ -84,7 +84,7 @@ pub(crate) fn store(
     let mut pending_ids = BTreeSet::new();
     let mut covered_ids = BTreeSet::new();
     for clone in clones {
-        if clone.stage == CloneStage::Ready {
+        if clone.is_settled() {
             covered_ids.insert(clone.machine.id.clone());
         } else {
             pending_ids.insert(clone.machine.id.clone());
@@ -117,7 +117,7 @@ pub(crate) fn record_clone(cache: &Mutex<Option<CachedClones>>, clone: &Generati
     } else {
         cached.clones.push(clone.clone());
     }
-    if clone.stage == CloneStage::Ready {
+    if clone.is_settled() {
         cached.covered_ids.insert(clone.machine.id.clone());
     } else {
         cached.covered_ids.remove(&clone.machine.id);
@@ -256,5 +256,39 @@ mod tests {
 
         // If the evicted machine were somehow still observed active, it forces a miss.
         assert!(get(&cache, &configured, &[m1, m2], t0).is_none());
+    }
+
+    #[test]
+    fn failed_clone_with_error_code_is_settled_and_does_not_poison_cache() {
+        let cache = Mutex::new(None);
+        let configured = BTreeSet::new();
+        let t0: Timestamp = "2026-12-08T12:00:00Z".parse().unwrap();
+        let m_ready = obs("m-ready", "int-9709");
+        let m_failed = obs("m-failed", "sa-pool-local-cd76bc");
+        let c_ready = clone_rec("cl-ready", "m-ready", "ready");
+        let mut c_failed = clone_rec("cl-failed", "m-failed", "identity-preparing");
+        c_failed.error_code = Some("generation-clone-incomplete".into());
+
+        // An errored historical clone with a non-retired machine must not force a
+        // cache miss on every subsequent managed()/find() sweep (LC-10).
+        store(
+            &cache,
+            &[m_ready.clone(), m_failed.clone()],
+            &[c_ready, c_failed],
+            t0,
+        );
+        let hit = get(
+            &cache,
+            &configured,
+            &[m_ready.clone(), m_failed.clone()],
+            t0,
+        );
+        assert_eq!(hit.as_deref().map(<[_]>::len), Some(2));
+
+        // An active in-flight clone (no error_code) still forces a miss until it settles.
+        let m_live = obs("m-live", "bench-lc-1");
+        let c_live = clone_rec("cl-live", "m-live", "identity-preparing");
+        record_clone(&cache, &c_live);
+        assert!(get(&cache, &configured, &[m_ready, m_failed, m_live], t0).is_none());
     }
 }

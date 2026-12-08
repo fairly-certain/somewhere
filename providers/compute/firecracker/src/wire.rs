@@ -233,6 +233,9 @@ pub struct GenerationClone {
     /// The request the clone was made under.
     #[serde(default)]
     pub request: Option<CloneEcho>,
+    /// Present when a clone attempt failed and came to rest without reaching `ready`.
+    #[serde(default)]
+    pub error_code: Option<String>,
 }
 
 /// The request a generation clone records.
@@ -312,6 +315,16 @@ impl GenerationClone {
     /// The publication the clone was made from, none unless the record names one.
     pub fn publication(&self) -> Option<&str> {
         self.publication_id.as_deref().filter(|p| !p.is_empty())
+    }
+
+    /// Whether the clone record is at rest (either `ready` or failed with an `error_code`)
+    /// and will not advance on its own without a new clone request.
+    pub fn is_settled(&self) -> bool {
+        self.stage == CloneStage::Ready
+            || self
+                .error_code
+                .as_deref()
+                .is_some_and(|code| !code.is_empty())
     }
 }
 

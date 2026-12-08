@@ -187,7 +187,8 @@ impl Firecracker {
                 }
                 let ours = request_id(&op.attempt);
                 let observed = self.runtime.observations(deadline).await.map_err(unread)?;
-                let earlier = crate::clones_cache::load(
+                crate::guest_version::record(&self.guest_versions, &observed.machines, true);
+                let clones = crate::clones_cache::load(
                     &self.cached_clones,
                     &self.runtime,
                     &self.configured,
@@ -196,9 +197,11 @@ impl Firecracker {
                     deadline,
                 )
                 .await
-                .map_err(unread)?
-                .into_iter()
-                .find(|c| c.request.as_ref().is_some_and(|r| r.request_id == ours));
+                .map_err(unread)?;
+                let earlier = clones
+                    .iter()
+                    .find(|c| c.request.as_ref().is_some_and(|r| r.request_id == ours))
+                    .cloned();
                 let (clone, repeated) = match earlier {
                     Some(clone) if clone.machine.spec.name != name => {
                         return Err(Self::refuse(
@@ -213,7 +216,26 @@ impl Firecracker {
                     }
                     Some(clone) if clone.stage == CloneStage::Ready => (clone, true),
                     _ => {
-                        let found = self.find(&name, deadline).await.map_err(unread)?;
+                        let captures = if status.captures().is_ok() {
+                            self.runtime
+                                .captures(deadline)
+                                .await
+                                .map_err(unread)?
+                                .into_iter()
+                                .filter(|c| self.ours(c))
+                                .collect()
+                        } else {
+                            Vec::new()
+                        };
+                        let found = crate::members::with_copies(
+                            &self.configured,
+                            observed.machines,
+                            &clones,
+                            &captures,
+                        )
+                        .map_err(|e| unread(RuntimeError::Inconsistent(e)))?
+                        .into_iter()
+                        .find(|m| m.observation.machine.spec.name == name);
                         let standing = found.as_ref().map_or(Standing::Unlisted, |m| {
                             Standing::Listed(state(&m.observation.state))
                         });
@@ -251,7 +273,16 @@ impl Firecracker {
                         (made, false)
                     }
                 };
-                self.bind(op, &action, &name, &spec, deadline).await?;
+                if !repeated {
+                    if let Some(channel) = &spec.channel {
+                        self.runtime
+                            .bind_channel(&clone.machine.id, channel, deadline)
+                            .await
+                            .map_err(|e| Self::effect(op, &action, &name, e))?;
+                    }
+                } else {
+                    self.bind(op, &action, &name, &spec, deadline).await?;
+                }
                 let after = self
                     .find(&name, deadline)
                     .await
@@ -808,6 +839,91 @@ mod tests {
         assert!(
             matches!(del_rec, Disposition::Completed { .. }),
             "{del_rec:?}"
+        );
+    }
+
+    #[test]
+    fn allocate_and_delete_reuse_clones_cache_despite_failed_historical_clones() {
+        let clock = Arc::new(ManualClock::new("2026-12-08T12:00:00Z".parse().unwrap()));
+        let fake = FakeRuntime::with_base("11111111111111111111111111111111");
+        let failed_mid = "ffffffffffffffffffffffffffffffff";
+        fake.machines.lock().unwrap().insert(
+            failed_mid.into(),
+            json!({
+                "machine": {
+                    "id": failed_mid,
+                    "created_at": "2026-12-05T09:06:14Z",
+                    "architecture": "amd64",
+                    "guest_user": "dev",
+                    "spec": {"name": "sa-pool-local-stale", "purpose": "generation-clone"}
+                },
+                "state": "defined",
+                "desired": "stopped"
+            }),
+        );
+        fake.clones.lock().unwrap().push(json!({
+            "id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "stage": "identity-preparing",
+            "error_code": "generation-clone-incomplete",
+            "publication_id": "11111111111111111111111111111111",
+            "candidate_id": "22222222222222222222222222222222",
+            "source": {
+                "id": "33333333333333333333333333333333",
+                "seal_id": "44444444444444444444444444444444",
+                "machine": {"spec": {"image_sha256": "deadbeef"}}
+            },
+            "machine": {
+                "id": failed_mid,
+                "created_at": "2026-12-05T09:06:14Z",
+                "architecture": "amd64",
+                "guest_user": "dev",
+                "spec": {"name": "sa-pool-local-stale", "purpose": "generation-clone"}
+            }
+        }));
+        let provider = fc(fake.clone(), clock.clone());
+
+        // Warm the cache once via managed(); subsequent create + find + delete must not
+        // re-fetch /v1/generation-clones despite the failed historical clone (LC-10).
+        let initial = block(provider.managed(None)).unwrap();
+        assert!(initial.is_empty());
+
+        let create_req = AllocationRequest::Create {
+            name: Some("bench-lc-fast".into()),
+            spec: Spec {
+                cpus: Some(8),
+                memory_mib: Some(12288),
+                ..Spec::default()
+            },
+            purpose: None,
+            metadata: Default::default(),
+            ttl_seconds: None,
+            reap_action: None,
+            lease_until: None,
+        };
+        let plan = provider.plan(create_req).unwrap();
+        let create_op = op(&clock, 10);
+        let receipt = block(provider.apply(&create_op, plan)).unwrap();
+        assert_eq!(receipt.resource.name, "bench-lc-fast");
+
+        let del_plan = provider
+            .plan(AllocationRequest::Delete {
+                id: receipt.resource.id.clone(),
+                generation: receipt.resource.generation,
+            })
+            .unwrap();
+        let del_op = op(&clock, 11);
+        block(provider.apply(&del_op, del_plan)).unwrap();
+
+        let clone_gets = fake
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(m, p)| m == "GET" && p == "/v1/generation-clones")
+            .count();
+        assert_eq!(
+            clone_gets, 1,
+            "expected a single /v1/generation-clones fetch across warm + create + delete"
         );
     }
 }
