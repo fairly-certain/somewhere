@@ -21,6 +21,12 @@ for file in "${syntax_files[@]}"; do
 done
 if [ "$syntax_failed" -eq 0 ]; then pass "bash syntax (${#syntax_files[@]} scripts)"; else fail "bash syntax"; fi
 
+if ./tools/scripts/codesign_contract_test.sh >/dev/null; then
+  pass "macOS codesign and seat.sock identifier contract"
+else
+  fail "macOS codesign and seat.sock identifier contract"
+fi
+
 if command -v shellcheck >/dev/null 2>&1; then
   if shellcheck -x -e SC1090,SC1091 "${shell_files[@]}"; then pass "ShellCheck (Somewhere and embedded scripts)"; else fail "ShellCheck findings"; fi
 else

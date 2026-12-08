@@ -62,6 +62,7 @@ test-installer:
 	python3 tools/scripts/eval_opencode_hook_test.py
 	python3 tools/scripts/eval_vibe_hook_test.py
 	./tools/scripts/install_test.sh
+	./tools/scripts/codesign_contract_test.sh
 	./tools/scripts/git-hooks/pre-commit_test.sh
 	./tools/scripts/git-hooks/pre-push_test.sh
 	./tools/scripts/lib/portable_test.sh
@@ -105,12 +106,10 @@ build-machined:
 # SOMEWHERE_CODESIGN_IDENTITY (a codesigning identity from `security find-identity -v -p codesigning`)
 # signs the macOS build with a stable identity, so macOS keeps its Local Network permission across
 # updates and `Plugged-In Agent.app`'s release Team ID check accepts `swd` on `seat.sock`.
-# When undefined on Darwin, auto-detect the same certificate priority as the macOS app installers;
-# pass `SOMEWHERE_CODESIGN_IDENTITY=` explicitly to force an ad-hoc unsigned build.
+# When undefined, it is lazily auto-detected at first use via `detect-codesign-identity.sh` (matching
+# `GOFMT` and `SHELL_FILES`); pass `SOMEWHERE_CODESIGN_IDENTITY=` explicitly to force ad-hoc builds.
 ifeq ($(origin SOMEWHERE_CODESIGN_IDENTITY),undefined)
-ifeq ($(shell uname -s),Darwin)
-SOMEWHERE_CODESIGN_IDENTITY := $(shell bash ./tools/scripts/detect-codesign-identity.sh)
-endif
+SOMEWHERE_CODESIGN_IDENTITY = $(eval SOMEWHERE_CODESIGN_IDENTITY := $(shell bash ./tools/scripts/detect-codesign-identity.sh))$(SOMEWHERE_CODESIGN_IDENTITY)
 endif
 
 build-all: build-cross
