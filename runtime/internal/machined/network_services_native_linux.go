@@ -28,9 +28,9 @@ func nativeNetworkServices(directory string) networkServicesHost {
 }
 
 type networkServiceUnit struct {
-	loaded, pending, active bool
-	pid                     uint32
-	invocation              string
+	loaded, pending, active, needReload bool
+	pid                                 uint32
+	invocation                          string
 }
 
 func parseNetworkServiceUnit(data []byte, commandErr error, unitName string) (networkServiceUnit, error) {
@@ -80,10 +80,10 @@ func parseNetworkServiceUnit(data []byte, commandErr error, unitName string) (ne
 	if !active && !pending && pid != 0 {
 		return networkServiceUnit{}, errors.New("inactive network service retains a process")
 	}
-	return networkServiceUnit{loaded: true, pending: pending, active: active, pid: uint32(pid), invocation: invocation}, nil
+	return networkServiceUnit{loaded: true, pending: pending, active: active, needReload: properties["NeedDaemonReload"] == "yes", pid: uint32(pid), invocation: invocation}, nil
 }
 func (n nativeNetworkServiceHost) unit(ctx context.Context, plan NetworkServicePlan) (networkServiceUnit, error) {
-	result, err := n.runner.Run(ctx, runner.Command{Name: "/usr/bin/systemctl", Args: []string{"show", "--no-pager", "--property=LoadState,ActiveState,MainPID,InvocationID,ControlGroup,FragmentPath,DropInPaths,Job", "--", plan.UnitName}, Env: map[string]string{"LC_ALL": "C"}})
+	result, err := n.runner.Run(ctx, runner.Command{Name: "/usr/bin/systemctl", Args: []string{"show", "--no-pager", "--property=LoadState,ActiveState,MainPID,InvocationID,ControlGroup,FragmentPath,DropInPaths,Job,NeedDaemonReload", "--", plan.UnitName}, Env: map[string]string{"LC_ALL": "C"}})
 	return parseNetworkServiceUnit(result.Stdout, err, plan.UnitName)
 }
 func (n nativeNetworkServiceHost) systemctl(ctx context.Context, args ...string) error {
@@ -296,11 +296,15 @@ func (n nativeNetworkServiceHost) Ensure(ctx context.Context, plan NetworkServic
 	if err := n.prepareConfig(ctx, plan); err != nil {
 		return NetworkServiceObservation{}, err
 	}
-	if err := installLaunchFile(ctx, units, plan.UnitName, bytes.NewReader(data), bytesLaunchFile(data), 0, 0, 0600); err != nil {
-		return NetworkServiceObservation{}, err
+	if !unit.loaded {
+		if err := installLaunchFile(ctx, units, plan.UnitName, bytes.NewReader(data), bytesLaunchFile(data), 0, 0, 0600); err != nil {
+			return NetworkServiceObservation{}, err
+		}
 	}
-	if err := n.systemctl(ctx, "daemon-reload"); err != nil {
-		return NetworkServiceObservation{}, err
+	if !unit.loaded || unit.needReload {
+		if err := n.systemctl(ctx, "daemon-reload"); err != nil {
+			return NetworkServiceObservation{}, err
+		}
 	}
 	// A current generation survives manager restart without another activation.
 	// Pending jobs are observed first, rather than queued again.

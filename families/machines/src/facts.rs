@@ -337,7 +337,7 @@ while [ $# -gt 0 ]; do
 done
 if command -v python3 >/dev/null 2>&1; then
   exec python3 - "$repo" "$groups_csv" <<'PY'
-import datetime, json, os, re, shutil, socket, subprocess, sys
+import concurrent.futures, datetime, http.client, json, os, re, shutil, socket, subprocess, sys
 
 repo = sys.argv[1]
 groups_csv = sys.argv[2]
@@ -348,10 +348,17 @@ if "identity" not in selected:
 want = set(selected)
 home = os.path.expanduser("~")
 
-def run(cmd, cwd=None, timeout=5):
+NON_HTTP_PORTS = {22, 53, 1025, 3306, 5432, 6379}
+NON_HTTP_PROCS = {"postgres", "sshd", "systemd-resolve", "systemd-resolved", "dnsmasq"}
+
+def run(cmd, cwd=None, timeout=5, fallback_stderr=False):
     try:
-        p = subprocess.run(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=timeout)
-        return p.returncode, p.stdout.strip()
+        err_pipe = subprocess.PIPE if fallback_stderr else subprocess.DEVNULL
+        p = subprocess.run(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=err_pipe, text=True, timeout=timeout)
+        out = p.stdout.strip()
+        if not out and fallback_stderr and p.stderr:
+            out = p.stderr.strip()
+        return p.returncode, out
     except Exception:
         return 1, ""
 
@@ -362,61 +369,23 @@ if os.path.isfile("/proc/sys/kernel/random/boot_id"):
         boot_id = open("/proc/sys/kernel/random/boot_id", encoding="utf-8").read().strip()
     except Exception:
         pass
-if not boot_id:
-    rc, out = run(["sysctl", "-n", "kern.bootsessionuuid"])
-    if rc == 0:
-        boot_id = out
-sw_version = ""
-for cand in ("somewhere", "sw"):
-    path = shutil.which(cand)
-    if path:
-        rc, out = run([path, "--version"])
-        if rc == 0 and out:
-            sw_version = out.splitlines()[0].strip()
-            break
 
-checkout = None
-checkout_commit = ""
-if "checkout" in want and repo:
-    found = ""
-    for base in (os.path.join(home, "workspace"), os.path.join(home, "projects"), os.path.join(home, "stack"), home):
-        cand = os.path.join(base, repo)
-        if os.path.isdir(cand):
-            found = cand
-            break
-    if found and os.path.exists(os.path.join(found, ".git")):
-        _, branch = run(["git", "-C", found, "rev-parse", "--abbrev-ref", "HEAD"])
-        if branch == "HEAD":
-            branch = ""
-        _, commit = run(["git", "-C", found, "rev-parse", "--short", "HEAD"])
-        _, st = run(["git", "-C", found, "status", "--porcelain"])
-        changed = len([l for l in st.splitlines() if l.strip()]) if st else 0
-        checkout_commit = commit
-        checkout = {"path": repo, "present": True, "branch": branch, "commit": commit, "changed": changed}
-    else:
-        checkout = {"path": repo, "present": False, "branch": "", "commit": "", "changed": 0}
+def probe_sw_version():
+    for cand in ("somewhere", "sw"):
+        path = shutil.which(cand)
+        if path:
+            rc, out = run([path, "--version"])
+            if rc == 0 and out:
+                return out.splitlines()[0].strip()
+    return ""
 
-toolchain = []
-if "toolchain" in want:
-    for name, ver_args in (
-        ("git", ["--version"]),
-        ("node", ["--version"]),
-        ("npm", ["--version"]),
-        ("pnpm", ["--version"]),
-        ("python3", ["--version"]),
-        ("go", ["version"]),
-        ("rustc", ["--version"]),
-        ("cargo", ["--version"]),
-        ("java", ["-version"]),
-    ):
-        p = shutil.which(name)
-        if p:
-            _, out = run([p] + ver_args)
-            ver = out.splitlines()[0].strip() if out else ""
-            toolchain.append({"name": name, "login_path": p, "process_path": p, "version": ver})
+def probe_tool(name, path, ver_args):
+    _, out = run([path] + ver_args, fallback_stderr=True)
+    ver = out.splitlines()[0].strip() if out else ""
+    return {"name": name, "login_path": path, "process_path": path, "version": ver}
 
-components = []
-if "listeners" in want or "readiness" in want:
+def probe_listeners():
+    comps = []
     seen_ports = set()
     if shutil.which("ss"):
         rc, out = run(["ss", "-Htlpn"])
@@ -434,7 +403,7 @@ if "listeners" in want or "readiness" in want:
                 seen_ports.add(port)
                 pm = re.search(r'\(\("([^"]+)"', line)
                 cname = pm.group(1) if pm else f"tcp-{port}"
-                components.append({"name": cname, "port": port, "running": True})
+                comps.append({"name": cname, "port": port, "running": True})
     elif shutil.which("lsof"):
         rc, out = run(["lsof", "-nP", "-iTCP", "-sTCP:LISTEN"])
         if rc == 0:
@@ -449,28 +418,105 @@ if "listeners" in want or "readiness" in want:
                 if port in seen_ports:
                     continue
                 seen_ports.add(port)
-                components.append({"name": parts[0], "port": port, "running": True})
+                comps.append({"name": parts[0], "port": port, "running": True})
+    return comps
 
-readiness = []
-if "readiness" in want and shutil.which("curl"):
-    for comp in components[:8]:
-        port = comp["port"]
-        if port == 22:
-            continue
-        rc, code = run(["curl", "-s", "-o", "/dev/null", "-w", "%{http_code}", "--max-time", "1", f"http://127.0.0.1:{port}/health"])
-        status = int(code) if rc == 0 and code.isdigit() else 0
+def probe_http(comp):
+    port = comp["port"]
+    cname = comp["name"].lower()
+    if port in NON_HTTP_PORTS or cname in NON_HTTP_PROCS:
+        return None
+    conn = None
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=0.25)
+        conn.request("GET", "/health")
+        resp = conn.getresponse()
+        status = resp.status
         if status > 0:
-            readiness.append({"component": comp["name"], "port": port, "path": "/health", "status": status, "ready": 200 <= status < 400})
+            return {"component": comp["name"], "port": port, "path": "/health", "status": status, "ready": 200 <= status < 400}
+    except Exception:
+        pass
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+    return None
 
-database = {"known": False, "mode": "unknown", "ready": False}
-if "database" in want:
+def probe_database():
     if shutil.which("pg_isready"):
         rc, _ = run(["pg_isready", "-q"])
-        database = {"known": True, "mode": "local", "ready": rc == 0}
-    elif shutil.which("systemctl"):
-        rc, out = run(["systemctl", "is-active", "postgresql"])
+        return {"known": True, "mode": "local", "ready": rc == 0}
+    if shutil.which("systemctl"):
+        _, out = run(["systemctl", "is-active", "postgresql"])
         if out in ("active", "inactive", "failed"):
-            database = {"known": True, "mode": "local", "ready": out == "active"}
+            return {"known": True, "mode": "local", "ready": out == "active"}
+    return {"known": False, "mode": "unknown", "ready": False}
+
+with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+    boot_fut = None if boot_id else pool.submit(run, ["sysctl", "-n", "kern.bootsessionuuid"])
+    sw_fut = pool.submit(probe_sw_version)
+
+    checkout = None
+    checkout_commit = ""
+    git_futs = None
+    if "checkout" in want and repo:
+        found = ""
+        for base in (os.path.join(home, "workspace"), os.path.join(home, "projects"), os.path.join(home, "stack"), home):
+            cand = os.path.join(base, repo)
+            if os.path.isdir(cand):
+                found = cand
+                break
+        if found and os.path.exists(os.path.join(found, ".git")):
+            git_futs = (
+                pool.submit(run, ["git", "-C", found, "rev-parse", "--abbrev-ref", "HEAD"]),
+                pool.submit(run, ["git", "-C", found, "rev-parse", "--short", "HEAD"]),
+                pool.submit(run, ["git", "-C", found, "status", "--porcelain"]),
+            )
+        else:
+            checkout = {"path": repo, "present": False, "branch": "", "commit": "", "changed": 0}
+
+    tool_futs = []
+    if "toolchain" in want:
+        for name, ver_args in (
+            ("git", ["--version"]),
+            ("node", ["--version"]),
+            ("npm", ["--version"]),
+            ("pnpm", ["--version"]),
+            ("python3", ["--version"]),
+            ("go", ["version"]),
+            ("rustc", ["--version"]),
+            ("cargo", ["--version"]),
+            ("java", ["-version"]),
+        ):
+            p = shutil.which(name)
+            if p:
+                tool_futs.append(pool.submit(probe_tool, name, p, ver_args))
+
+    listeners_fut = pool.submit(probe_listeners) if ("listeners" in want or "readiness" in want) else None
+    db_fut = pool.submit(probe_database) if "database" in want else None
+
+    components = listeners_fut.result() if listeners_fut is not None else []
+    readiness_futs = [pool.submit(probe_http, comp) for comp in components[:8]] if "readiness" in want else []
+
+    if boot_fut is not None:
+        rc, out = boot_fut.result()
+        if rc == 0:
+            boot_id = out
+    sw_version = sw_fut.result()
+    if git_futs is not None:
+        _, branch = git_futs[0].result()
+        if branch == "HEAD":
+            branch = ""
+        _, commit = git_futs[1].result()
+        _, st = git_futs[2].result()
+        changed = len([l for l in st.splitlines() if l.strip()]) if st else 0
+        checkout_commit = commit
+        checkout = {"path": repo, "present": True, "branch": branch, "commit": commit, "changed": changed}
+    toolchain = [f.result() for f in tool_futs]
+    readiness = [r for r in (f.result() for f in readiness_futs) if r is not None]
+    database = db_fut.result() if db_fut is not None else {"known": False, "mode": "unknown", "ready": False}
 
 configuration = []
 if "configuration" in want:

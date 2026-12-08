@@ -414,6 +414,25 @@ impl Instances {
         op: &OperationContext,
         id: &InstanceId,
     ) -> Result<(Vec<MachineRow>, Value), EffectError> {
+        self.listing_inner(op, id, true).await
+    }
+
+    /// Same as [`Self::listing`], but skips synchronous `Idleness::Probed` (`BUSY_PROBE`) guest
+    /// round-trips across unrelated running machines (for example during post-delete refresh).
+    pub(crate) async fn listing_unprobed(
+        &self,
+        op: &OperationContext,
+        id: &InstanceId,
+    ) -> Result<(Vec<MachineRow>, Value), EffectError> {
+        self.listing_inner(op, id, false).await
+    }
+
+    async fn listing_inner(
+        &self,
+        op: &OperationContext,
+        id: &InstanceId,
+        probe_idleness: bool,
+    ) -> Result<(Vec<MachineRow>, Value), EffectError> {
         let served = self.by_id.get(id).ok_or_else(|| {
             refused(
                 reason::SW_MACHINE_INSTANCE_UNKNOWN,
@@ -426,9 +445,12 @@ impl Instances {
                 format!("the {id} instance keeps no inventory"),
             )
         })?;
-        let page = self
-            .observe_coalesced(op, id, served, &inventory, InventoryQuery::default())
-            .await?;
+        let page = if probe_idleness {
+            self.observe_coalesced(op, id, served, &inventory, InventoryQuery::default())
+                .await?
+        } else {
+            inventory.observe(InventoryQuery::default()).await?
+        };
         if !page.complete() {
             let detail = page
                 .coverage

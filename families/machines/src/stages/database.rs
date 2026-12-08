@@ -64,7 +64,7 @@ pub(crate) async fn validate_database(
     op: &OperationContext,
     machine: &str,
 ) -> Result<&'static str, ProviderError> {
-    let argv = vec!["bash".to_owned(), "-lc".to_owned(), PROBE_SCRIPT.to_owned()];
+    let argv = vec!["sh".to_owned(), "-c".to_owned(), PROBE_SCRIPT.to_owned()];
     for attempt in 0..PROBE_ATTEMPTS {
         let out = guest_io::run_checked(
             executor,

@@ -178,16 +178,13 @@ func (r *Registry) retirementAttempts(ctx context.Context, held MachineDestructi
 	if err != nil || !reflect.DeepEqual(generations, held.DiskGenerations) {
 		return nil, errors.Join(ErrMachineDestruction, err)
 	}
-	all, err := r.Launches(ctx)
+	all, err := r.machineLaunches(ctx, machine.ID)
 	if err != nil {
 		return nil, err
 	}
 	attempts := []LaunchAttempt{}
 	ids := []string{}
 	for _, a := range all {
-		if a.MachineID != machine.ID {
-			continue
-		}
 		if a.Plan.Spec != machine.Spec || r.preparations[a.ID] != nil {
 			return nil, ErrMachineDestruction
 		}

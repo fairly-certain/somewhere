@@ -172,14 +172,21 @@ func accountCleanupIdentity(item MachineAccountCleanup) HostIdentity {
 	}
 	return identity
 }
+
+type reviewedAccountRemover interface {
+	RemoveReviewedAccountCleanup(ctx context.Context, identity HostIdentity, reviewed AccountCleanupEvidence) error
+}
+
 func (r *Registry) CleanupMachineAccount(ctx context.Context, storageID, request string, actor uint32) (MachineAccountCleanup, error) {
 	r.destructionMu.Lock()
 	defer r.destructionMu.Unlock()
-	return r.cleanupMachineAccountLocked(ctx, storageID, request, actor)
+	return r.cleanupMachineAccountLocked(ctx, storageID, request, actor, false)
 }
 
 // Caller holds destructionMu; resource-specific locks remain owned here.
-func (r *Registry) cleanupMachineAccountLocked(ctx context.Context, storageID, request string, actor uint32) (MachineAccountCleanup, error) {
+// When priorVerified is true, the caller just verified launch files, TAP, and
+// storage absence in earlier stages without releasing destructionMu.
+func (r *Registry) cleanupMachineAccountLocked(ctx context.Context, storageID, request string, actor uint32, priorVerified bool) (MachineAccountCleanup, error) {
 	r.identityMu.Lock()
 	defer r.identityMu.Unlock()
 	ctx, cancel := context.WithTimeout(ctx, accountCleanupTimeout)
@@ -218,9 +225,14 @@ func (r *Registry) cleanupMachineAccountLocked(ctx context.Context, storageID, r
 		defer finish()
 		return item, errors.Join(ErrMachineDestruction, cause, r.saveAccountCleanup(cleanup, item))
 	}
-	if err := r.requireErasedMachineResources(ctx, storage, network, files, attempts); err != nil {
+	if priorVerified {
+		if err := r.storageCleanupRetention(ctx, storage.Plan); err != nil {
+			return fail(err)
+		}
+	} else if err := r.requireErasedMachineResources(ctx, storage, network, files, attempts); err != nil {
 		return fail(err)
 	}
+	justReviewed := false
 	if item.Stage == "reviewing" {
 		evidence, err := r.identities.ReviewAccountCleanup(ctx, item.Identity)
 		if err != nil {
@@ -230,9 +242,18 @@ func (r *Registry) cleanupMachineAccountLocked(ctx context.Context, storageID, r
 		if err := r.saveAccountCleanup(ctx, item); err != nil {
 			return item, err
 		}
+		justReviewed = true
 	}
 	if item.Stage == "ready" {
 		if err := r.identities.InspectAccountCleanupAbsent(ctx, accountCleanupIdentity(item)); err != nil {
+			return fail(err)
+		}
+	} else if justReviewed {
+		if fast, ok := r.identities.(reviewedAccountRemover); ok {
+			if err := fast.RemoveReviewedAccountCleanup(ctx, accountCleanupIdentity(item), *item.Evidence); err != nil {
+				return fail(err)
+			}
+		} else if err := r.identities.RemoveAccountCleanup(ctx, accountCleanupIdentity(item), *item.Evidence); err != nil {
 			return fail(err)
 		}
 	} else if err := r.identities.RemoveAccountCleanup(ctx, accountCleanupIdentity(item), *item.Evidence); err != nil {

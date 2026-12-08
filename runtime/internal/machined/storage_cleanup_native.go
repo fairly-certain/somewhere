@@ -195,6 +195,18 @@ func (n nativeDisks) RemoveStorageCleanup(ctx context.Context, p StorageCleanupP
 	if err := requireCleanupStorageRemainder(current, reviewed); err != nil {
 		return err
 	}
+	return n.removeReviewedStorage(ctx, p, current, reviewed)
+}
+
+// RemoveReviewedStorageCleanup removes objects immediately after ReviewStorageCleanup
+// succeeded under the same storage lock, avoiding a duplicate full-pool `zfs list`
+// sweep before the first deletion while still re-reviewing between multi-object
+// deletions and positively verifying absence afterward.
+func (n nativeDisks) RemoveReviewedStorageCleanup(ctx context.Context, p StorageCleanupPlan, reviewed []StorageCleanupObject) error {
+	return n.removeReviewedStorage(ctx, p, reviewed, reviewed)
+}
+
+func (n nativeDisks) removeReviewedStorage(ctx context.Context, p StorageCleanupPlan, current, reviewed []StorageCleanupObject) error {
 	stale := false
 	// Snapshots precede the volume. Every command names exactly one object and
 	// keeps native busy, dependent-clone and hold protections enabled. OpenZFS
@@ -206,6 +218,7 @@ func (n nativeDisks) RemoveStorageCleanup(ctx context.Context, p StorageCleanupP
 				continue
 			}
 			if stale {
+				var err error
 				current, err = n.ReviewStorageCleanup(ctx, p)
 				if err != nil {
 					return err

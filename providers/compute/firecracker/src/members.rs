@@ -234,6 +234,22 @@ pub(crate) fn absent_resource(name: &str) -> sw_compute::Resource {
     }
 }
 
+/// Resolves a single active observation against `configured` and `clones` without fetching
+/// every observation or capture. Returns `Ok(None)` when the machine is not directly listed as a
+/// published clone or configured import (for example a capture-restored copy), letting callers
+/// fall back to the full `with_copies` join.
+pub(crate) fn single_member(
+    configured: &BTreeSet<String>,
+    observation: Observation,
+    clones: &[GenerationClone],
+) -> Result<Option<Member>, Inconsistent> {
+    Ok(
+        published_and_configured(configured, &[observation], clones)?
+            .into_iter()
+            .next(),
+    )
+}
+
 fn published_and_configured(
     configured: &BTreeSet<String>,
     observations: &[Observation],

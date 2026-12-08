@@ -66,19 +66,19 @@ func (r *Registry) DestroyMachine(ctx context.Context, machine, request string, 
 	if err != nil {
 		return receipt, err
 	}
-	network, err := r.cleanupMachineNetworkLocked(ctx, files.ID, request, actor)
+	network, err := r.cleanupMachineNetworkLocked(ctx, files.ID, request, actor, true)
 	if err != nil {
 		return receipt, err
 	}
-	storage, err := r.cleanupMachineStorageLocked(ctx, network.ID, request, actor)
+	storage, err := r.cleanupMachineStorageLocked(ctx, network.ID, request, actor, true)
 	if err != nil {
 		return receipt, err
 	}
-	account, err := r.cleanupMachineAccountLocked(ctx, storage.ID, request, actor)
+	account, err := r.cleanupMachineAccountLocked(ctx, storage.ID, request, actor, true)
 	if err != nil {
 		return receipt, err
 	}
-	retired, err = r.retireMachineLocked(ctx, account.ID, request, actor)
+	retired, err = r.retireMachineLocked(ctx, account.ID, request, actor, true)
 	if err != nil {
 		return receipt, err
 	}

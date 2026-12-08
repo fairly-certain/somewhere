@@ -303,14 +303,20 @@ func (r *Registry) reserveStorageCleanup(ctx context.Context, networkID, request
 	return item, err
 }
 
+type reviewedStorageRemover interface {
+	RemoveReviewedStorageCleanup(ctx context.Context, p StorageCleanupPlan, reviewed []StorageCleanupObject) error
+}
+
 func (r *Registry) CleanupMachineStorage(ctx context.Context, networkID, request string, actor uint32) (MachineStorageCleanup, error) {
 	r.destructionMu.Lock()
 	defer r.destructionMu.Unlock()
-	return r.cleanupMachineStorageLocked(ctx, networkID, request, actor)
+	return r.cleanupMachineStorageLocked(ctx, networkID, request, actor, false)
 }
 
 // Caller holds destructionMu; resource-specific locks remain owned here.
-func (r *Registry) cleanupMachineStorageLocked(ctx context.Context, networkID, request string, actor uint32) (MachineStorageCleanup, error) {
+// When priorVerified is true, the caller just verified launch file and TAP
+// absence in earlier stages without releasing destructionMu.
+func (r *Registry) cleanupMachineStorageLocked(ctx context.Context, networkID, request string, actor uint32, priorVerified bool) (MachineStorageCleanup, error) {
 	r.storageMu.Lock()
 	defer r.storageMu.Unlock()
 	ctx, cancel := context.WithTimeout(ctx, storageCleanupTimeout)
@@ -329,12 +335,14 @@ func (r *Registry) cleanupMachineStorageLocked(ctx context.Context, networkID, r
 		defer finish()
 		return item, errors.Join(ErrMachineDestruction, cause, r.saveStorageCleanup(cleanup, item))
 	}
-	if err := r.removeLaunchFilesAll(ctx, attempts, files.Launches); err != nil {
-		return fail(err)
-	}
-	if network.Lease != nil {
-		if err := r.network.InspectTapAbsent(ctx, *network.Lease); err != nil {
+	if !priorVerified {
+		if err := r.removeLaunchFilesAll(ctx, attempts, files.Launches); err != nil {
 			return fail(err)
+		}
+		if network.Lease != nil {
+			if err := r.network.InspectTapAbsent(ctx, *network.Lease); err != nil {
+				return fail(err)
+			}
 		}
 	}
 	if err := r.storageCleanupRetention(ctx, item.Plan); err != nil {
@@ -345,6 +353,7 @@ func (r *Registry) cleanupMachineStorageLocked(ctx context.Context, networkID, r
 			return fail(err)
 		}
 	} else {
+		justReviewed := false
 		if item.Stage == "reviewing" {
 			objects, err := r.diskHost.ReviewStorageCleanup(ctx, item.Plan)
 			if err != nil {
@@ -354,8 +363,17 @@ func (r *Registry) cleanupMachineStorageLocked(ctx context.Context, networkID, r
 			if err := r.saveStorageCleanup(ctx, item); err != nil {
 				return item, err
 			}
+			justReviewed = true
 		}
-		if err := r.diskHost.RemoveStorageCleanup(ctx, item.Plan, item.Objects); err != nil {
+		if justReviewed {
+			if fast, ok := r.diskHost.(reviewedStorageRemover); ok {
+				if err := fast.RemoveReviewedStorageCleanup(ctx, item.Plan, item.Objects); err != nil {
+					return fail(err)
+				}
+			} else if err := r.diskHost.RemoveStorageCleanup(ctx, item.Plan, item.Objects); err != nil {
+				return fail(err)
+			}
+		} else if err := r.diskHost.RemoveStorageCleanup(ctx, item.Plan, item.Objects); err != nil {
 			return fail(err)
 		}
 	}

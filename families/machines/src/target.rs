@@ -47,15 +47,14 @@ impl Target {
                 format!("the {id} instance keeps no inventory to find {machine} in"),
             )
         })?;
-        let page = served
-            .observe(
-                op,
-                &inventory,
-                InventoryQuery {
-                    names: vec![name.name.clone()],
-                    ..InventoryQuery::default()
-                },
-            )
+        // Query inventory directly without `Idleness::Probed` (`BUSY_PROBE`): callers of
+        // `Target::resolve` (`facts.observe.v1`, `build.plan.v1`, `build.run.v1`) never read
+        // `resource.idle_since`, so running a synchronous guest vsock busy probe wastes a round-trip.
+        let page = inventory
+            .observe(InventoryQuery {
+                names: vec![name.name.clone()],
+                ..InventoryQuery::default()
+            })
             .await?;
         let qualified = format!("{}/{}", served.kind, name.name);
         let Some(resource) = page.find(&name.name).cloned() else {

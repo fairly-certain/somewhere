@@ -254,8 +254,9 @@ mod tests {
                         });
                     }
                 }
-            } else if request.argv.first().map(String::as_str) == Some("bash")
-                && request.argv.get(1).map(String::as_str) == Some("-lc")
+            } else if request.argv.first().map(String::as_str) == Some("sh")
+                && request.argv.get(1).map(String::as_str) == Some("-c")
+                && request.argv.get(2).is_some_and(|s| s.contains("check_pg"))
             {
                 let mut left = self.db_not_ready_left.lock().unwrap();
                 if *left > 0 {

@@ -367,7 +367,7 @@ impl GuestChannel {
 
 /// Whether an observation names a live (non-retired, non-destroyed) machine eligible for exec
 /// and workspace lookups.
-fn active_observation(obs: &Observation) -> bool {
+pub(crate) fn active_observation(obs: &Observation) -> bool {
     obs.retirement.is_none() && obs.state != "destroyed"
 }
 
@@ -405,6 +405,26 @@ impl Firecracker {
             .cloned()
     }
 
+    /// Records active `machine_name -> runtime_machine_id` mappings from observed machines so
+    /// subsequent single-machine lookups and `exec` calls hit `GET /v1/observations?machine=<id>`.
+    pub(crate) fn record_exec_ids(&self, observations: &[Observation]) {
+        let mut cache = self.exec_ids.lock().unwrap_or_else(PoisonError::into_inner);
+        for obs in observations {
+            if active_observation(obs) {
+                cache.insert(obs.machine.spec.name.clone(), obs.machine.id.clone());
+            }
+        }
+    }
+
+    /// Records a single `machine_name -> runtime_machine_id` mapping (for example right after
+    /// `clone_publication` creates a machine).
+    pub(crate) fn record_exec_id(&self, name: &str, machine_id: &str) {
+        self.exec_ids
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(name.to_owned(), machine_id.to_owned());
+    }
+
     /// Removes `name` from the `exec_ids` and `guest_versions` caches (for example on machine deletion).
     pub(crate) fn forget_exec_id(&self, name: &str) {
         self.exec_ids
@@ -415,6 +435,48 @@ impl Firecracker {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(name);
+    }
+
+    /// Single-machine fast path using `GET /v1/observations?machine=<id>` plus the warm
+    /// `clones_cache` snapshot, avoiding a full multi-machine `/v1/observations` + `/v1/captures`
+    /// sweep when the machine ID and clone provenance are already known. Falls back to
+    /// [`Self::find_with_status`] on any miss, retirement, name change, or capture-backed copy.
+    pub(crate) async fn find_single_with_status(
+        &self,
+        status: &crate::wire::Status,
+        name: &str,
+        known_id: Option<&str>,
+        deadline: Option<jiff::Timestamp>,
+    ) -> Result<Option<crate::members::Member>, RuntimeError> {
+        let candidate_id = known_id
+            .map(str::to_owned)
+            .or_else(|| self.cached_exec_id(name));
+        if let Some(id) = candidate_id {
+            match self.runtime.observation(&id, deadline).await {
+                Ok(Some(obs)) if obs.machine.spec.name == name && active_observation(&obs) => {
+                    crate::guest_version::record(
+                        &self.guest_versions,
+                        std::slice::from_ref(&obs),
+                        false,
+                    );
+                    if let Some(clones) = crate::clones_cache::get(
+                        &self.cached_clones,
+                        &self.configured,
+                        std::slice::from_ref(&obs),
+                        self.clock.now(),
+                    ) && let Ok(Some(member)) =
+                        crate::members::single_member(&self.configured, obs, &clones)
+                    {
+                        return Ok(Some(member));
+                    }
+                }
+                Ok(_) => {
+                    self.forget_exec_id(name);
+                }
+                Err(_) => {}
+            }
+        }
+        self.find_with_status(status, name, deadline).await
     }
 
     /// Fast single-machine observation for `Executor::run`: uses the cached runtime machine ID

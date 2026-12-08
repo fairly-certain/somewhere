@@ -252,6 +252,21 @@ func (n nativeIdentities) RemoveAccountCleanup(ctx context.Context, identity Hos
 	return n.InspectAccountCleanupAbsent(ctx, identity)
 }
 
+// RemoveReviewedAccountCleanup deletes reviewed host account records immediately
+// after ReviewAccountCleanup succeeded under the same identity lock, avoiding a
+// duplicate `/proc` and state-tree walk while still positively verifying absence
+// after `userdel`/`groupdel`.
+func (n nativeIdentities) RemoveReviewedAccountCleanup(ctx context.Context, identity HostIdentity, reviewed AccountCleanupEvidence) error {
+	if validateAccountCleanupEvidence(reviewed) != nil || identity.MachineID != reviewed.MachineID || identity.Name != reviewed.Name || identity.UID != 0 && (identity.UID != reviewed.UID || identity.GID != reviewed.GID) {
+		return ErrHostIdentity
+	}
+	identity.UID, identity.GID = reviewed.UID, reviewed.GID
+	if err := n.removeAccountRecords(ctx, identity, reviewed); err != nil {
+		return err
+	}
+	return n.InspectAccountCleanupAbsent(ctx, identity)
+}
+
 func (n nativeIdentities) InspectAccountCleanupAbsent(ctx context.Context, identity HostIdentity) error {
 	current, err := n.ReviewAccountCleanup(ctx, identity)
 	if err != nil {

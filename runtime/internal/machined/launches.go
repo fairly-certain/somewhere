@@ -140,6 +140,23 @@ func (r *Registry) Launches(ctx context.Context) ([]LaunchAttempt, error) {
 	return result, rows.Err()
 }
 
+func (r *Registry) machineLaunches(ctx context.Context, machineID string) ([]LaunchAttempt, error) {
+	rows, err := r.db.QueryContext(ctx, "SELECT "+launchColumns+" FROM launch_attempts WHERE machine_id=? ORDER BY id", machineID)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	result := []LaunchAttempt{}
+	for rows.Next() {
+		attempt, err := scanLaunch(rows)
+		if err != nil {
+			return nil, err
+		}
+		result = append(result, attempt)
+	}
+	return result, rows.Err()
+}
+
 // unfinishedLaunches reads the launches that have not reached a terminal stage,
 // at most one per machine. The supervisor reads these every five seconds; a
 // whole history of retained plans is tens of megabytes on a busy host.

@@ -106,7 +106,7 @@ impl Delete {
         target: &DeleteTarget,
     ) -> Option<Vec<crate::row::MachineRow>> {
         self.instances
-            .listing(op, &target.instance)
+            .listing_unprobed(op, &target.instance)
             .await
             .ok()
             .map(|(rows, _)| rows)

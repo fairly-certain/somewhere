@@ -188,6 +188,7 @@ impl Firecracker {
                 let ours = request_id(&op.attempt);
                 let observed = self.runtime.observations(deadline).await.map_err(unread)?;
                 crate::guest_version::record(&self.guest_versions, &observed.machines, true);
+                self.record_exec_ids(&observed.machines);
                 let clones = crate::clones_cache::load(
                     &self.cached_clones,
                     &self.runtime,
@@ -273,6 +274,7 @@ impl Firecracker {
                         (made, false)
                     }
                 };
+                self.record_exec_id(&name, &clone.machine.id);
                 if !repeated {
                     if let Some(channel) = &spec.channel {
                         self.runtime
@@ -284,7 +286,7 @@ impl Firecracker {
                     self.bind(op, &action, &name, &spec, deadline).await?;
                 }
                 let after = self
-                    .find_with_status(&status, &name, deadline)
+                    .find_single_with_status(&status, &name, Some(&clone.machine.id), deadline)
                     .await
                     .map_err(|e| ProviderError::OutcomeUnknown {
                         action: action.clone(),
@@ -327,7 +329,7 @@ impl Firecracker {
                 };
                 let status = self.runtime.known(deadline).await.map_err(unread)?;
                 let Some(member) = self
-                    .find_with_status(&status, name, deadline)
+                    .find_single_with_status(&status, name, None, deadline)
                     .await
                     .map_err(unread)?
                 else {

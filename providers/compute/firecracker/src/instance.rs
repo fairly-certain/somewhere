@@ -288,6 +288,7 @@ impl Firecracker {
     ) -> Result<Vec<Member>, RuntimeError> {
         let observed = self.runtime.observations(deadline).await?;
         crate::guest_version::record(&self.guest_versions, &observed.machines, true);
+        self.record_exec_ids(&observed.machines);
         let clones = crate::clones_cache::load(
             &self.cached_clones,
             &self.runtime,
@@ -415,7 +416,7 @@ impl Firecracker {
         let Some(Member {
             observation: found, ..
         }) = self
-            .find_with_status(&status, name, deadline)
+            .find_single_with_status(&status, name, None, deadline)
             .await
             .map_err(|e| before(&action, e))?
         else {
@@ -490,7 +491,7 @@ impl Firecracker {
             (found.state != "stopped", false, native)
         };
         let after = self
-            .find_with_status(&status, name, deadline)
+            .find_single_with_status(&status, name, Some(&machine), deadline)
             .await
             .map_err(|e| ProviderError::OutcomeUnknown {
                 action: action.clone(),
@@ -691,6 +692,13 @@ impl Inventory for Firecracker {
         Box::pin(async move {
             let read = async {
                 let status = self.runtime.known(None).await?;
+                if query.names.len() == 1 {
+                    return Ok(self
+                        .find_single_with_status(&status, &query.names[0], None, None)
+                        .await?
+                        .into_iter()
+                        .collect());
+                }
                 self.managed_with_status(&status, None).await
             };
             let managed = match read.await {

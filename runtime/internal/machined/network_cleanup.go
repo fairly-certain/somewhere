@@ -160,11 +160,13 @@ func (r *Registry) saveNetworkCleanup(ctx context.Context, item MachineNetworkCl
 func (r *Registry) CleanupMachineNetwork(ctx context.Context, filesID, request string, actor uint32) (MachineNetworkCleanup, error) {
 	r.destructionMu.Lock()
 	defer r.destructionMu.Unlock()
-	return r.cleanupMachineNetworkLocked(ctx, filesID, request, actor)
+	return r.cleanupMachineNetworkLocked(ctx, filesID, request, actor, false)
 }
 
 // Caller holds destructionMu; resource-specific locks remain owned here.
-func (r *Registry) cleanupMachineNetworkLocked(ctx context.Context, filesID, request string, actor uint32) (MachineNetworkCleanup, error) {
+// When priorVerified is true, the caller just verified launch file absence in
+// cleanupMachineFilesLocked without releasing destructionMu.
+func (r *Registry) cleanupMachineNetworkLocked(ctx context.Context, filesID, request string, actor uint32, priorVerified bool) (MachineNetworkCleanup, error) {
 	r.networkMu.Lock()
 	defer r.networkMu.Unlock()
 	ctx, cancel := context.WithTimeout(ctx, networkCleanupTimeout)
@@ -179,10 +181,12 @@ func (r *Registry) cleanupMachineNetworkLocked(ctx context.Context, filesID, req
 		defer finish()
 		return item, errors.Join(ErrMachineDestruction, cause, r.saveNetworkCleanup(cleanup, item))
 	}
-	// Recheck current process and file absence, rather than trusting an earlier
-	// acknowledgement. No launch mutex is held over native checks.
-	if err := r.removeLaunchFilesAll(ctx, attempts, files.Launches); err != nil {
-		return fail(err)
+	if !priorVerified {
+		// Recheck current process and file absence, rather than trusting an earlier
+		// acknowledgement. No launch mutex is held over native checks.
+		if err := r.removeLaunchFilesAll(ctx, attempts, files.Launches); err != nil {
+			return fail(err)
+		}
 	}
 	if item.Lease != nil {
 		if item.Stage == "ready" {

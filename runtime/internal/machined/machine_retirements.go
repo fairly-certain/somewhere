@@ -65,11 +65,13 @@ func (r *Registry) MachineRetirements(ctx context.Context) ([]MachineRetirement,
 func (r *Registry) RetireMachine(ctx context.Context, accountID, request string, actor uint32) (MachineRetirement, error) {
 	r.destructionMu.Lock()
 	defer r.destructionMu.Unlock()
-	return r.retireMachineLocked(ctx, accountID, request, actor)
+	return r.retireMachineLocked(ctx, accountID, request, actor, false)
 }
 
 // Caller holds destructionMu; resource-specific locks remain owned here.
-func (r *Registry) retireMachineLocked(ctx context.Context, accountID, request string, actor uint32) (MachineRetirement, error) {
+// When priorVerified is true, the caller just verified launch files, TAP,
+// storage, and account absence in earlier stages without releasing destructionMu.
+func (r *Registry) retireMachineLocked(ctx context.Context, accountID, request string, actor uint32, priorVerified bool) (MachineRetirement, error) {
 	r.identityMu.Lock()
 	defer r.identityMu.Unlock()
 	r.storageMu.Lock()
@@ -94,11 +96,17 @@ func (r *Registry) retireMachineLocked(ctx context.Context, accountID, request s
 	if err != nil || held.Machine.ID != account.MachineID {
 		return item, errors.Join(ErrMachineDestruction, err)
 	}
-	if err := r.requireErasedMachineResources(ctx, storage, network, files, attempts); err != nil {
-		return item, err
-	}
-	if err := r.identities.InspectAccountCleanupAbsent(ctx, accountCleanupIdentity(account)); err != nil {
-		return item, err
+	if priorVerified {
+		if err := r.storageCleanupRetention(ctx, storage.Plan); err != nil {
+			return item, err
+		}
+	} else {
+		if err := r.requireErasedMachineResources(ctx, storage, network, files, attempts); err != nil {
+			return item, err
+		}
+		if err := r.identities.InspectAccountCleanupAbsent(ctx, accountCleanupIdentity(account)); err != nil {
+			return item, err
+		}
 	}
 	id, err := newResourceID()
 	if err != nil {
