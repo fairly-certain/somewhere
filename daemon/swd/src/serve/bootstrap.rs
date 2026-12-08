@@ -371,12 +371,40 @@ pub(super) fn socket_owner(
 pub(super) fn client_devices(
     paths: &Paths,
     clock: &Arc<dyn sw_compute::Clock>,
-) -> Result<Arc<dyn sw_transport::ClientDevices>, SwdError> {
+) -> Result<Arc<sw_federation::ClientDeviceStore>, SwdError> {
     let clock = clock.clone();
     let path = sw_federation::client_devices::path_beside(&paths.store);
     let store = sw_federation::ClientDeviceStore::open(&path, Arc::new(move || clock.now()))
         .map_err(|e| SwdError::Failed(format!("the client device store: {e}")))?;
     Ok(Arc::new(store))
+}
+
+/// Spawns pre-sleep goodbye observation and, when compiled with `--features iroh` and
+/// explicitly enabled by operator config, the opt-in sovereign `iroh` carrier.
+#[allow(unused_variables)]
+pub(super) fn spawn_carriers(
+    background: &mut tokio::task::JoinSet<()>,
+    log_path: &std::path::Path,
+    federation: Arc<Federation>,
+    client_devices: Arc<sw_federation::ClientDeviceStore>,
+    transport: sw_transport::Transport,
+    stopped: tokio::sync::watch::Receiver<bool>,
+) {
+    super::devices::presleep::spawn(background, federation.clone(), stopped.clone());
+    #[cfg(feature = "iroh")]
+    {
+        let state_dir = log_path
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new("."));
+        crate::iroh_carrier::spawn_if_configured(
+            background,
+            state_dir,
+            federation,
+            client_devices,
+            transport,
+            stopped,
+        );
+    }
 }
 
 /// The person the socket's owner is: the user and this host's short name.

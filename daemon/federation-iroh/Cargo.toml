@@ -12,7 +12,7 @@ axum = { workspace = true, features = ["http1", "json", "tokio"] }
 bytes.workspace = true
 http-body-util.workspace = true
 hyper = { workspace = true, features = ["client", "http1", "server"] }
-hyper-util = { workspace = true, features = ["tokio"] }
+hyper-util = { workspace = true, features = ["service", "tokio"] }
 iroh.workspace = true
 jiff.workspace = true
 rustls.workspace = true

@@ -255,6 +255,7 @@ impl Revoke {
         let row = peers::revoke(&peers, daemon_id, now)?;
         federation.invalidate_peers_cache();
         federation.links.forget(daemon_id, now);
+        federation.notify_peer_revoked(daemon_id);
         Ok(receipt(&row, json!({}), format!("Revoked {daemon_id}.")))
     }
 }

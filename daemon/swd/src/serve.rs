@@ -902,7 +902,7 @@ struct Serving {
     terminals: Arc<crate::terminal::TerminalHub>,
     preview_urls: Arc<dyn sw_transport::PreviewUrls>,
     device_seats: Arc<dyn sw_transport::DeviceSeats>,
-    client_devices: Arc<dyn sw_transport::ClientDevices>,
+    client_devices: Arc<sw_federation::ClientDeviceStore>,
     /// The machine web proxy, which the lifetime serves beside the driver.
     web_proxy: Arc<crate::web_proxy::WebProxy>,
     /// The workspace family's reads, served outside any Operation.
@@ -989,15 +989,15 @@ async fn lifetime(
     // The contract's socket serves only once the control socket is bound, so a client that
     // reaches the daemon also reaches its control socket.
     let transport = Transport::new(daemon.clone())
-        .with_log(serving.log)
+        .with_log(serving.log.clone())
         .with_fleet(peers.federation.clone())
         .with_readiness(Arc::new(serving.readiness))
         .with_terminals(serving.terminals)
         .with_preview_urls(serving.preview_urls)
         .with_device_seats(serving.device_seats)
-        .with_client_devices(serving.client_devices)
+        .with_client_devices(serving.client_devices.clone())
         .with_shared_allowed_contexts(serving.allowed_contexts);
-    let app = sw_transport::app(workspace::serving(transport, serving.fast), serving.owner);
+    let app = sw_transport::app(workspace::serving(transport.clone(), serving.fast), serving.owner);
     // The peer routes on the tailnet listener, and the greetings of enrolled peers.
     if let Some(incoming) = peers.incoming {
         let federation = peers.federation.clone();
@@ -1007,7 +1007,7 @@ async fn lifetime(
             let _ = sw_federation::serve_gated(federation, incoming, peer_stop, peer_gate).await;
         });
     }
-    devices::presleep::spawn(&mut background, peers.federation.clone(), stopped.clone());
+    bootstrap::spawn_carriers(&mut background, &serving.log, peers.federation.clone(), serving.client_devices, transport, stopped.clone());
     servers.spawn(async move {
         if let Err(e) = sw_transport::serve(listener, app, shutdown(stopped)).await {
             tracing::warn!(error = %e, "the socket's server ended with an error");

@@ -63,10 +63,14 @@ pub type Now = Arc<dyn Fn() -> Timestamp + Send + Sync>;
 
 const COLUMNS: &str = "device_id, device_key, principal, login_or_owner_grant, allowed_contexts, device_label, enrolled_at, revoked_at";
 
+/// Callback invoked synchronously right after a client device revocation commits durably.
+pub type ClientDeviceRevokeHook = Arc<dyn Fn(&EnrolledClientDevice) + Send + Sync>;
+
 /// The enrolled client devices, durable in their own SQLite file.
 pub struct ClientDeviceStore {
     store: Mutex<Store>,
     now: Now,
+    revocation_hooks: Mutex<Vec<ClientDeviceRevokeHook>>,
 }
 
 impl std::fmt::Debug for ClientDeviceStore {
@@ -154,7 +158,16 @@ impl ClientDeviceStore {
         Ok(Self {
             store: Mutex::new(store),
             now,
+            revocation_hooks: Mutex::new(Vec::new()),
         })
+    }
+
+    /// Registers a hook called immediately after any client device revocation commits.
+    pub fn on_device_revoked(&self, hook: ClientDeviceRevokeHook) {
+        self.revocation_hooks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(hook);
     }
 
     fn with<T>(
@@ -295,7 +308,7 @@ impl ClientDeviceStore {
 
     fn revoke_where(&self, column: &str, value: &str) -> Result<EnrolledClientDevice, EffectError> {
         let now = (self.now)();
-        self.with(|tx| {
+        let device = self.with(|tx| {
             let Some(mut device) = select_one(tx, column, value).map_err(store_error)? else {
                 return Err(model::unknown(format!(
                     "no client device has {column} {value}"
@@ -310,7 +323,16 @@ impl ClientDeviceStore {
                 device.revoked_at = Some(now);
             }
             Ok(device)
-        })
+        })?;
+        let hooks = self
+            .revocation_hooks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        for hook in hooks {
+            hook(&device);
+        }
+        Ok(device)
     }
 }
 

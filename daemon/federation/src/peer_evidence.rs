@@ -229,12 +229,12 @@ async fn checked_session(
 impl PeerRoutes {
     /// The enrolled peer `evidence` proves, claiming `claimed`, with `role` when one is
     /// named. It asks no carrier anything: the evidence is the identity.
-    pub(crate) async fn enrolled_with_evidence(
+    pub async fn enrolled_with_evidence(
         &self,
         evidence: &PeerEvidence,
         claimed: Option<&wire::DaemonId>,
         role: Option<Role>,
-    ) -> Result<Peer, Refused> {
+    ) -> Result<Peer, (EffectError, Map<String, Value>)> {
         let claimed = claimed.ok_or_else(|| (missing_claim(), Map::new()))?;
         let session = checked_session(&self.federation, &evidence.identity(), claimed).await?;
         let refuse = |why, message: String| {

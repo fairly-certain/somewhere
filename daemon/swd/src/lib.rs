@@ -46,6 +46,8 @@ pub mod host_setup;
 mod host_tailscale;
 pub mod host_units;
 pub mod http;
+#[cfg(feature = "iroh")]
+pub mod iroh_carrier;
 pub mod limits;
 pub mod listen;
 pub mod log;

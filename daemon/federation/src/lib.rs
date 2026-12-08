@@ -26,6 +26,7 @@ pub mod authority;
 mod authority_dedupe;
 pub mod blobs;
 pub mod capabilities;
+pub mod carrier;
 pub mod catalogue;
 pub mod client;
 pub mod client_devices;
@@ -72,6 +73,7 @@ use sw_kernel::{Code, DaemonId, EffectError};
 use tokio::sync::watch;
 
 pub use blobs::{MAX_BLOB_BYTES, PeerBlobRelay, PeerBlobStore};
+pub use carrier::{RevokeHook, peer_app};
 pub use client::{PeerClient, PeerError};
 pub use client_devices::ClientDeviceStore;
 pub use crdt::{
@@ -209,6 +211,7 @@ pub struct Federation {
     lifecycle: presleep::Lifecycle,
     preview_backend: std::sync::OnceLock<Arc<dyn tunnel::PeerPreviewBackend>>,
     seat_backend: std::sync::OnceLock<Arc<dyn seat::PeerSeatBackend>>,
+    revocation_hooks: carrier::RevokeHooks,
 }
 
 impl Federation {
@@ -239,6 +242,7 @@ impl Federation {
             lifecycle: presleep::Lifecycle::default(),
             preview_backend: std::sync::OnceLock::new(),
             seat_backend: std::sync::OnceLock::new(),
+            revocation_hooks: carrier::RevokeHooks::default(),
         }
     }
 
@@ -677,17 +681,7 @@ pub async fn serve_gated(
             stop.clone(),
         ));
     }
-    let fed_for_evidence = federation.clone();
-    let mut app = sw_transport::peer_routes::peer_router(PeerRoutes::new(federation.clone()))
-        .merge(crdt::peer_sync_router(federation.clone()))
-        .merge(tunnel::peer_tunnel_router(federation.clone()))
-        .merge(seat::peer_seat_router(federation))
-        .fallback(unknown_route)
-        .layer(axum::middleware::from_fn(peer_context::with_peer_context))
-        .layer(axum::middleware::from_fn_with_state(
-            fed_for_evidence,
-            peer_evidence::inject_tailscale_evidence,
-        ));
+    let mut app = carrier::peer_app(federation);
     if let Some(gate) = gate {
         app = app.layer(axum::middleware::from_fn(
             move |request: axum::extract::Request, next: axum::middleware::Next| {
