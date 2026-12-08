@@ -186,13 +186,19 @@ impl Firecracker {
                     .into());
                 }
                 let ours = request_id(&op.attempt);
-                let earlier = self
-                    .runtime
-                    .generation_clones(deadline)
-                    .await
-                    .map_err(unread)?
-                    .into_iter()
-                    .find(|c| c.request.as_ref().is_some_and(|r| r.request_id == ours));
+                let observed = self.runtime.observations(deadline).await.map_err(unread)?;
+                let earlier = crate::clones_cache::load(
+                    &self.cached_clones,
+                    &self.runtime,
+                    &self.configured,
+                    &observed.machines,
+                    self.clock.now(),
+                    deadline,
+                )
+                .await
+                .map_err(unread)?
+                .into_iter()
+                .find(|c| c.request.as_ref().is_some_and(|r| r.request_id == ours));
                 let (clone, repeated) = match earlier {
                     Some(clone) if clone.machine.spec.name != name => {
                         return Err(Self::refuse(
@@ -328,7 +334,10 @@ impl Firecracker {
                     .map_err(|e| Self::effect(op, &action, name, e))?;
                 drop(teardown);
                 self.workspace.evict(&member.observation.machine.id);
-                crate::clones_cache::invalidate(&self.cached_clones);
+                crate::clones_cache::evict_machine(
+                    &self.cached_clones,
+                    &member.observation.machine.id,
+                );
                 self.forget_exec_id(name);
                 self.forget_machine_metadata(name)?;
                 Ok(AllocationReceipt {

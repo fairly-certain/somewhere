@@ -34,7 +34,9 @@ pub(crate) async fn load(
 }
 
 /// Maximum age of a cached `/v1/generation-clones` snapshot before refreshing.
-pub(crate) const CLONES_TTL: SignedDuration = SignedDuration::from_secs(30);
+/// Safe to keep warm across lifecycle flows because [`get`] misses immediately whenever
+/// `GET /v1/observations` reports any non-retired machine not yet covered by `covered_ids`.
+pub(crate) const CLONES_TTL: SignedDuration = SignedDuration::from_secs(300);
 
 /// Snapshot of `/v1/generation-clones` alongside the active machine IDs it covers.
 pub(crate) struct CachedClones {
@@ -120,6 +122,17 @@ pub(crate) fn record_clone(cache: &Mutex<Option<CachedClones>>, clone: &Generati
     } else {
         cached.covered_ids.remove(&clone.machine.id);
     }
+}
+
+/// Marks a retired machine as uncovered in the cached snapshot while retaining
+/// historical clone records (needed for provenance chains of forks) and keeping
+/// the cache warm for remaining active machines.
+pub(crate) fn evict_machine(cache: &Mutex<Option<CachedClones>>, machine_id: &str) {
+    let mut guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
+    let Some(cached) = guard.as_mut() else {
+        return;
+    };
+    cached.covered_ids.remove(machine_id);
 }
 
 /// Drops any cached `/v1/generation-clones` snapshot.
@@ -222,5 +235,26 @@ mod tests {
 
         store(&cache, std::slice::from_ref(&m1), &[pending], t0);
         assert!(get(&cache, &configured, &[m1], t0).is_none());
+    }
+
+    #[test]
+    fn evict_machine_drops_only_the_deleted_machine() {
+        let cache = Mutex::new(None);
+        let configured = BTreeSet::new();
+        let t0: Timestamp = "2026-12-07T21:00:00Z".parse().unwrap();
+        let m1 = obs("m1", "dev-1");
+        let m2 = obs("m2", "dev-2");
+        let c1 = clone_rec("cl-1", "m1", "ready");
+        let c2 = clone_rec("cl-2", "m2", "ready");
+
+        store(&cache, &[m1.clone(), m2.clone()], &[c1, c2], t0);
+        evict_machine(&cache, "m2");
+
+        // Remaining active machine stays a cache hit with historical provenance intact.
+        let hit = get(&cache, &configured, std::slice::from_ref(&m1), t0);
+        assert_eq!(hit.as_deref().map(<[_]>::len), Some(2));
+
+        // If the evicted machine were somehow still observed active, it forces a miss.
+        assert!(get(&cache, &configured, &[m1, m2], t0).is_none());
     }
 }
