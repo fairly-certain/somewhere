@@ -16,6 +16,7 @@ mod companion;
 mod credentials;
 mod database;
 pub(crate) mod guest_io;
+mod provision_steps;
 mod repositories;
 mod runner;
 mod services;
