@@ -1535,6 +1535,7 @@ const PLANNER_FORBIDDEN_KINDS: &[&str] = &[
     "ssh-forward",
     "ssh_forward",
     "tailscale",
+    "iroh",
     "wireguard",
     "firecracker",
     "apple",

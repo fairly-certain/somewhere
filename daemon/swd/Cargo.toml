@@ -36,6 +36,9 @@ required-features = ["harness"]
 # one. Rule 7 keeps it out of swd's default graph, and sw-boundary holds the two graphs
 # equal (the_harness_tests_build_the_harness_binarys_packages_once).
 harness = ["dep:sw-provider-fake", "sw-provider-fake/faults", "sw-kernel/faults", "tokio/test-util"]
+# Opt-in sovereign iroh 1.6 carrier (Track E / W4-03): disabled by default so standard swd
+# builds link zero iroh crates unless explicitly built with `--features iroh`.
+iroh = ["dep:sw-federation-iroh"]
 
 [dependencies]
 # The provider bundles' sessions and the daemon's own paths no deps.http request reaches (K2).
@@ -66,6 +69,7 @@ sw-family-vpn = { path = "../../families/vpn" }
 sw-family-work = { path = "../../families/work" }
 sw-family-workspace = { path = "../../families/workspace" }
 sw-federation = { path = "../../daemon/federation" }
+sw-federation-iroh = { path = "../../daemon/federation-iroh", optional = true }
 sw-kernel = { path = "../../core/kernel" }
 sw-names = { path = "../../core/names" }
 sw-provider-fake = { path = "../../testing/provider-fake", optional = true }

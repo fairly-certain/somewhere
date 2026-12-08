@@ -1,0 +1,27 @@
+[package]
+name = "sw-client-remote"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Async sovereign iroh 1.6 WAN bridge for mobile and non-Tailscale clients (ALPN sw-client/1, no fast-apple-datapath on iOS/App Store), feeding sw-client-core's runtime-free StreamConnector seam."
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+bytes.workspace = true
+iroh.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sw-client-core = { path = "../core" }
+thiserror.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
+tracing.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+noq-proto.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

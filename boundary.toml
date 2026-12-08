@@ -46,6 +46,9 @@ sw-contract-gen = []
 # real loop. Rule 3 forbids it, and every provider and family, as a normal edge.
 sw-core = ["sw-compose", "sw-compute", "sw-kernel", "sw-provider-fake"]
 sw-client-core = ["sw-contract", "sw-digest", "sw-names", "sw-store"]
+# Async sovereign iroh WAN bridge for mobile and non-Tailscale clients (Track F / W4-04):
+# sits outside [runtime_free] and feeds sw-client-core's synchronous StreamConnector seam.
+sw-client-remote = ["sw-client-core"]
 sw-digest = []
 # sw-core: module lifecycle is capabilities, which register through the compose seam;
 # sw-contract: the BundleManifest a bundle's manifest decodes as; sw-digest: a manifest's
@@ -91,6 +94,9 @@ sw-family-workspace = ["sw-claims", "sw-compose", "sw-compute", "sw-core", "sw-d
 # writes in synchronous=NORMAL transactions, off the kernel's one log writer (rust-r2.md, "Built
 # in R2 commit 18").
 sw-federation = ["sw-contract", "sw-core", "sw-kernel", "sw-store", "sw-transport"]
+# Opt-in sovereign iroh 1.6 carrier (Track E / W4-03): linked only by swd behind the `iroh`
+# feature, never by sw-federation, sw-client-core or somewhere-desktop.
+sw-federation-iroh = ["sw-contract", "sw-core", "sw-federation", "sw-kernel", "sw-store", "sw-transport"]
 # sw-power-loss is a development edge only: the identity through a power loss.
 sw-kernel = ["sw-digest", "sw-kernel-types", "sw-policy", "sw-power-loss", "sw-store"]
 # The kernel's pure vocabulary, contract, effect, lease and declaration types: runtime-free
@@ -142,7 +148,7 @@ sw-guestd = ["sw-guest-protocol"]
 # Test only: the daemon-wiring harness, a development edge of forged alone (phase 7, item G).
 # It drives the daemon through the client core, as decision 5 asks.
 sw-harness = ["sw-client-core"]
-swd = ["sw-broker", "sw-bundle", "sw-claims", "sw-compute", "sw-conditions", "sw-config", "sw-contract", "sw-core", "sw-digest", "sw-extensions", "sw-family-access", "sw-family-accounts", "sw-family-claims", "sw-family-compute", "sw-family-ingress", "sw-family-machines", "sw-family-network", "sw-family-pools", "sw-family-secrets", "sw-family-vpn", "sw-family-work", "sw-family-workspace", "sw-federation", "sw-harness", "sw-kernel", "sw-names", "sw-provider-apple", "sw-provider-fake", "sw-provider-firecracker", "sw-store", "sw-transport", "sw-verb"]
+swd = ["sw-broker", "sw-bundle", "sw-claims", "sw-compute", "sw-conditions", "sw-config", "sw-contract", "sw-core", "sw-digest", "sw-extensions", "sw-family-access", "sw-family-accounts", "sw-family-claims", "sw-family-compute", "sw-family-ingress", "sw-family-machines", "sw-family-network", "sw-family-pools", "sw-family-secrets", "sw-family-vpn", "sw-family-work", "sw-family-workspace", "sw-federation", "sw-federation-iroh", "sw-harness", "sw-kernel", "sw-names", "sw-provider-apple", "sw-provider-fake", "sw-provider-firecracker", "sw-store", "sw-transport", "sw-verb"]
 
 # Rule 6: only composition roots register. A provider or family crate is a normal
 # dependency of a root only; any crate may take one as a development dependency. An

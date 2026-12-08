@@ -1,0 +1,39 @@
+[package]
+name = "sw-federation-iroh"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Opt-in sovereign iroh 1.6 carrier for daemon enrolment (sw-hello/1), daemon federation & bounded QUIC peer tunnels (sw-peers/1), and enrolled remote clients (sw-client/1), linked only by swd behind the iroh feature."
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+axum = { workspace = true, features = ["http1", "json", "tokio"] }
+bytes.workspace = true
+http-body-util.workspace = true
+hyper = { workspace = true, features = ["client", "http1", "server"] }
+hyper-util = { workspace = true, features = ["tokio"] }
+iroh.workspace = true
+jiff.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+sw-contract = { path = "../../core/contract" }
+sw-core = { path = "../../core/driver" }
+sw-federation = { path = "../../daemon/federation" }
+sw-kernel = { path = "../../core/kernel" }
+sw-store = { path = "../../core/store" }
+sw-transport = { path = "../../daemon/transport" }
+thiserror.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "rt", "sync", "time"] }
+tracing.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+noq-proto.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
+
+[lints]
+workspace = true

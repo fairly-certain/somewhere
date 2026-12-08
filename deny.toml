@@ -20,6 +20,10 @@ ignore = [
     # Per RUSTSEC-2026-0620, 4.0.0–4.1.3 is affected only on nightly with `--cfg curve25519_dalek_backend=\"unstable_avx512\"`;
     # Somewhere builds on pinned stable Rust without that cfg, which is the advisory's documented immune configuration.
     { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek 4.1.3 via latest stable ssh-key 0.6.7; 4.x requires nightly unstable_avx512 cfg to trigger, and Somewhere builds on pinned stable" },
+    # chrono 0.4.45 reaches the lockfile only on Windows target edges through iroh 1.6.0 ->
+    # netwatch 0.20.3 -> wmi 0.18.4 inside the opt-in sw-federation-iroh and sw-client-remote
+    # carriers; Somewhere's own code uses jiff everywhere and never links chrono on Unix.
+    { id = "RUSTSEC-2026-0543", reason = "unmaintained chrono 0.4.45 on Windows-only netwatch 0.20.3 -> wmi 0.18.4 edge in opt-in iroh 1.6.0 carriers" },
 ]
 
 [licenses]
@@ -50,6 +54,16 @@ exceptions = [
     # macOS the verifier reads the system's roots. CDLA-Permissive-2.0 is a permissive data
     # licence; the exception names the one crate.
     { crate = "webpki-root-certs", allow = ["CDLA-Permissive-2.0"] },
+    # Mozilla's root certificates as data, reached by iroh-relay's client in the opt-in
+    # sw-federation-iroh and sw-client-remote carriers when verifying HTTPS connections to
+    # operator-configured custom relay servers (Track E / W4-03). Permissive data licence,
+    # scoped to the one crate.
+    { crate = "webpki-roots", allow = ["CDLA-Permissive-2.0"] },
+    # OSI-approved Unlicense (public domain dedication) on three wasm32-only WebSocket helpers
+    # in iroh-relay 1.6.0's target graph, which no Somewhere binary targets on Linux/macOS/iOS/Android.
+    { crate = "ws_stream_wasm", allow = ["Unlicense"] },
+    { crate = "async_io_stream", allow = ["Unlicense"] },
+    { crate = "pharos", allow = ["Unlicense"] },
     # MIT No Attribution, MIT without its notice clause and OSI approved, on one crate:
     # borrow-or-share, which jsonschema reaches through referencing and fluent-uri (R2 commit
     # 22, full schema validation at admission). The exception names the one crate.

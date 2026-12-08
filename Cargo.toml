@@ -10,6 +10,7 @@ resolver = "3"
 exclude = ["fuzz"]
 members = [
     "clients/core",
+    "clients/remote",
     "guest/sw-guestd",
     "guest/guest-protocol",
     "testing/boundary",
@@ -41,6 +42,7 @@ members = [
     "families/work",
     "families/workspace",
     "daemon/federation",
+    "daemon/federation-iroh",
     "daemon/swd",
     "core/kernel",
     "core/kernel-types",
@@ -73,6 +75,7 @@ publish = false
 anyhow = "=1.0.104" # context on errors in binaries and tests only; forge-boundary refuses it in a library
 axum = { version = "=0.8.9", default-features = false } # forge-transport: the HTTP server over the Unix socket, its extractors and server-sent events; each member names its features
 base64 = { version = "=0.23.1", default-features = false, features = ["std"] } # forge-transport: the MCP export's requestState and the Mcp-Name header's base64 form; forge-federation: the macOS Tailscale app's LocalAPI takes its same-user proof as HTTP basic authentication; already in the graph through hyper-util
+bytes = { version = "=1.12.1", default-features = false, features = ["std"] } # sw-federation-iroh & sw-client-remote: zero-copy QUIC stream chunks over iroh; already in the graph through hyper and axum
 form_urlencoded = "=1.2.3" # sw-transport: the query of a sw:// resource URI in the MCP export; already in the graph through axum and url 2.5.9
 futures-util = { version = "=0.3.34", default-features = false } # forge-transport: stream::unfold turns a stream's pull loop into the response body's Stream; already in the graph through axum
 hmac = "=0.13.0" # forge-family-accounts: HMAC-SHA256 for the Signature Version 4 key of the one AWS STS call; RustCrypto, on the digest 0.11 line sha2 0.11 uses
@@ -80,6 +83,8 @@ http-body-util = "=0.1.5" # forged: the bodies of hyper's client connections to 
 hyper = { version = "=1.12.0", default-features = false } # forged: the HTTP/1 client connection to sw-machined's private socket; axum serves on the same hyper; each member names its features
 hyper-util = { version = "=0.1.21", default-features = false } # forged: hyper's tokio IO adapter for a Unix stream
 insta = "=1.49.0" # dev only: snapshots of the journal of a real start and of the Decision trace, beside their fixtures
+iroh = { version = "=1.6.0", default-features = false, features = ["tls-aws-lc-rs"] } # sw-federation-iroh & sw-client-remote: opt-in sovereign QUIC hole-punching and custom-relay carrier on aws-lc-rs (zero ring, zero N0 presets, portmapper off, fast-apple-datapath off)
+noq-proto = { version = "=1.6.0", default-features = false, features = ["__rustls-post-quantum-test"] } # sw-federation-iroh & sw-client-remote: reads HandshakeData::negotiated_key_exchange_group in real PQ handshake tests; unifies onto iroh's noq-proto 1.6.0 without pulling ring
 jsonschema = { version = "=0.60.1", default-features = false } # forge-kernel: full JSON Schema 2020-12 validation at admission, compiled once per schema with every reference refused; no HTTP or file resolver, so the kernel stays runtime-free; 0.60.1 is the newest release two weeks old
 jiff = { version = "=0.2.38", features = ["serde"] } # instants with RFC 3339 in UTC: the contract's date-time, and later the kernel's clock
 lexopt = "=0.3.2" # forged's eleven flags, without a derive framework; no declared MSRV, builds on the floor
@@ -112,6 +117,7 @@ tracing-subscriber = { version = "=0.3.23", default-features = false, features =
 typify = { version = "=0.8.0", default-features = false } # forge-contract-gen: Rust types from the contract's JSON Schema; never linked into the daemon
 ulid = { version = "=3.0.0", default-features = false } # forge-kernel: prefixed Crockford ULIDs from the time and random bits the kernel is given
 uniffi = { version = "=0.32.2", default-features = false } # the client core's Swift bindings
+url = { version = "=2.5.9", default-features = false, features = ["std"] } # sw-federation-iroh & sw-client-remote: validated operator-configured custom relay URLs; already in the graph through reqwest and iroh
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
