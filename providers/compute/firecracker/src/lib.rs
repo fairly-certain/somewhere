@@ -56,6 +56,7 @@ mod members;
 mod metadata;
 mod pool;
 mod ready;
+mod reconcile;
 mod wire_fs;
 mod workspace_fs;
 pub use host::{
