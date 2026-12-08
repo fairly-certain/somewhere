@@ -96,11 +96,11 @@ fn every_rule_a_cfg_names_has_its_check() {
             ("ClientIntent", 10),
             ("CoreLifetime", 12),
             ("ObservationFlow", 7),
-            ("OperationFlow", 11),
+            ("OperationFlow", 12),
             ("TicketFlow", 7),
         ])
     );
-    assert_eq!(Rule::ALL.len(), 47);
+    assert_eq!(Rule::ALL.len(), 48);
 }
 
 /// Runs every file that runs, checking every rule after every step, and answers how much

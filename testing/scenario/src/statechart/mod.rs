@@ -150,6 +150,7 @@ rules! {
         RetryBound,
         ReconcilableOutcomeStands,
         KnownEffectClass,
+        TimedOutReadNeverRecovers,
     }
     TicketFlow {
         OrderedStages,
@@ -226,6 +227,9 @@ impl Rule {
                 operation::reconcilable_outcome_stands(input, &mut v)
             }
             Rule::KnownEffectClass => operation::known_effect_class(input, &mut v),
+            Rule::TimedOutReadNeverRecovers => {
+                operation::timed_out_read_never_recovers(input, &mut v)
+            }
             Rule::OrderedStages => ticket::ordered_stages(input, &mut v),
             Rule::WorkflowOwnsProvisioning => ticket::workflow_owns_provisioning(input, &mut v),
             Rule::CompleteBeforeVerification => ticket::complete_before_verification(input, &mut v),

@@ -645,10 +645,19 @@ impl Driver {
         for op in expired {
             if let Some(running) = self.running.remove(&op) {
                 let wait = running.budget.wait_waited_awake(now);
+                let waited = running.budget.timeout();
+                let wait_evidence = wait.as_ref().map(|(ev, _)| ev.clone());
                 running.abort.abort();
                 log_expired(op, wait.as_ref());
-                self.held
-                    .offer(&mut self.kernel, Answer::Lost(running.attempt), now);
+                self.held.offer(
+                    &mut self.kernel,
+                    Answer::TimedOut {
+                        attempt: running.attempt,
+                        waited,
+                        wait_evidence,
+                    },
+                    now,
+                );
             }
         }
     }

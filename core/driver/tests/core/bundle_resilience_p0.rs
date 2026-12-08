@@ -109,11 +109,7 @@ async fn submit_accepted(daemon: &Daemon, req: Intent) -> OperationId {
 /// settle `Failed` with `SW_EFFECT_TIMEOUT` and `restarts == 0` (never `Faulted` after 5
 /// restarts with `SW_RESTART_LIMIT`), while an `IdempotentWrite` control still restarts on
 /// expiry.
-///
-/// Fails today because `Driver::expire` (`core/driver/src/driver.rs:656-671`) maps every expiry
-/// to `Answer::Lost`, causing `RepeatableRead` to restart 5 times and fault.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "bundle-role-resilience P0: un-ignore in Phase 3 (I3)"]
 async fn p0_i3_expired_repeatable_read_fails_without_restart_amplification_while_write_restarts() {
     let dir = tempfile::tempdir().expect("tempdir");
     let clock = Arc::new(ManualClock::new(
@@ -359,4 +355,282 @@ async fn p2_bulkhead_queue_wait_reduces_inner_attempt_budget_and_sleep_extends_b
 
     started.daemon.stop();
     let _ = started.thread.join();
+}
+
+struct EvidenceHungRead {
+    entered: Arc<tokio::sync::Notify>,
+}
+
+impl Execute for EvidenceHungRead {
+    fn execute<'a>(
+        &'a self,
+        call: EffectCall<'a>,
+    ) -> EffectFuture<'a, Result<Receipt, EffectError>> {
+        let now = call
+            .budget()
+            .and_then(|b| b.now())
+            .unwrap_or_else(|| "2026-12-08T10:00:00Z".parse().expect("ts"));
+        Box::pin(async move {
+            let _wait =
+                sw_kernel::enter_wait_if_active("pack", "ticket", "ticket.read", "reply", || now);
+            self.entered.notify_one();
+            std::future::pending().await
+        })
+    }
+}
+
+/// Phase 3 (I3): Pre-abort `WaitEvidence` is preserved into the durable `SW_EFFECT_TIMEOUT`
+/// failure message when an active wait was recorded before `Driver::expire`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn p3_expired_read_surfaces_pre_abort_wait_evidence_in_error_message() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let clock = Arc::new(ManualClock::new(
+        "2026-12-08T10:00:00Z".parse().expect("instant"),
+    ));
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let mut composer = Composer::new();
+    composer.adapter("hung");
+
+    let mut cap = CapabilityDecl::new(
+        CapabilityName::new("p3.evidence.read.v1").expect("cap"),
+        SchemaDoc::parse(ANY).expect("schema"),
+        SchemaDoc::parse(ANY).expect("schema"),
+        Effect::RepeatableRead(Arc::new(EvidenceHungRead {
+            entered: Arc::clone(&entered),
+        })),
+        "hung",
+    );
+    cap.timeout = SignedDuration::from_secs(10);
+    composer.capability(cap);
+
+    let composition = composer.compose(1).expect("compose");
+    let started = driver::open(
+        &composition,
+        Open {
+            path: &dir.path().join("p3-ev.db"),
+            policy: policy(),
+            kernel: KernelConfig::default(),
+            ids: Box::new(RngIds::seeded(45)),
+            clock: clock.clone(),
+            runtime: tokio::runtime::Handle::current(),
+            driver: DriverConfig::default(),
+        },
+    )
+    .expect("open driver");
+
+    let id = submit_accepted(&started.daemon, intent("p3-ev-1", "p3.evidence.read.v1")).await;
+    entered.notified().await;
+    clock.advance(SignedDuration::from_secs(11));
+    started.daemon.tick();
+    wait_for_rest(&started.daemon).await;
+
+    let op = started
+        .daemon
+        .operation(id)
+        .await
+        .expect("op")
+        .expect("rec");
+    assert_eq!(op.record.restarts.get(), 0);
+    assert!(matches!(
+        op.record.state,
+        OperationState::Settled(Terminal::Failed(_))
+    ));
+    let err = op
+        .record
+        .result
+        .as_ref()
+        .and_then(|r| r.error.as_ref())
+        .expect("error");
+    assert_eq!(err.reason.as_str(), "SW_EFFECT_TIMEOUT");
+    assert!(
+        err.message.contains("pack:ticket:ticket.read (reply)"),
+        "expected WaitEvidence in error message, got: {}",
+        err.message
+    );
+
+    started.daemon.stop();
+    let _ = started.thread.join();
+}
+
+struct HangFirstThenSucceed {
+    calls: Arc<std::sync::atomic::AtomicUsize>,
+    first_entered: Arc<tokio::sync::Notify>,
+}
+
+impl Execute for HangFirstThenSucceed {
+    fn execute<'a>(
+        &'a self,
+        call: EffectCall<'a>,
+    ) -> EffectFuture<'a, Result<Receipt, EffectError>> {
+        let provider = call.provider.to_owned();
+        Box::pin(async move {
+            let n = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if n == 0 {
+                self.first_entered.notify_one();
+                std::future::pending().await
+            } else {
+                let mut output = serde_json::Map::new();
+                output.insert("sample".into(), json!(n + 1));
+                Ok(Receipt {
+                    provider,
+                    native: json!({"sample": n + 1}),
+                    output,
+                    summary: "ok".into(),
+                    resource_generation: None,
+                })
+            }
+        })
+    }
+}
+
+/// Phase 3 (I3): A recurring `RepeatableRead` sample that times out records a transient
+/// `SW_EFFECT_TIMEOUT` failure with zero restarts, keeps the schedule alive, succeeds on the
+/// next sample, and survives store reopen.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn p3_recurring_read_timeout_fails_only_sample_as_transient_and_schedules_next_run() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = dir.path().join("p3-recur.db");
+    let clock = Arc::new(ManualClock::new(
+        "2026-12-08T10:00:00Z".parse().expect("instant"),
+    ));
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let first_entered = Arc::new(tokio::sync::Notify::new());
+
+    let make_composition = |calls: Arc<std::sync::atomic::AtomicUsize>,
+                            first_entered: Arc<tokio::sync::Notify>| {
+        let mut composer = Composer::new();
+        composer.adapter("poll");
+        let mut cap = CapabilityDecl::new(
+            CapabilityName::new("p3.poll.read.v1").expect("cap"),
+            SchemaDoc::parse(ANY).expect("schema"),
+            SchemaDoc::parse(ANY).expect("schema"),
+            Effect::RepeatableRead(Arc::new(HangFirstThenSucceed {
+                calls,
+                first_entered,
+            })),
+            "poll",
+        );
+        cap.timeout = SignedDuration::from_secs(10);
+        cap.retention = sw_kernel::Retention::LatestOnly;
+        cap.schedule = Some(sw_kernel::Recurrence {
+            interval: SignedDuration::from_secs(30),
+            jitter: SignedDuration::ZERO,
+            while_failing: None,
+            source: Arc::new(|_| Ok("poll-src".into())),
+            budget: sw_kernel::SourceBudget {
+                capacity: 16,
+                refill: sw_kernel::Rate {
+                    tokens_per_hour: 3600.0,
+                },
+            },
+        });
+        composer.capability(cap);
+        composer.compose(1).expect("compose")
+    };
+
+    let composition = make_composition(Arc::clone(&calls), Arc::clone(&first_entered));
+    let started = driver::open(
+        &composition,
+        Open {
+            path: &db,
+            policy: policy(),
+            kernel: KernelConfig::default(),
+            ids: Box::new(RngIds::seeded(46)),
+            clock: clock.clone(),
+            runtime: tokio::runtime::Handle::current(),
+            driver: DriverConfig::default(),
+        },
+    )
+    .expect("open driver");
+
+    let id = submit_accepted(&started.daemon, intent("p3-poll-1", "p3.poll.read.v1")).await;
+    first_entered.notified().await;
+
+    // Sample 1 times out after 10 s -> transient failure, schedule stays open, zero restarts.
+    clock.advance(SignedDuration::from_secs(11));
+    started.daemon.tick();
+    wait_for_rest(&started.daemon).await;
+
+    let after_first = started
+        .daemon
+        .operation(id)
+        .await
+        .expect("op")
+        .expect("rec");
+    assert!(
+        !after_first.record.settled(),
+        "recurring read must stay alive after transient timeout"
+    );
+    assert_eq!(after_first.record.restarts.get(), 0);
+    let err = after_first
+        .record
+        .result
+        .as_ref()
+        .and_then(|r| r.error.as_ref())
+        .expect("sample 1 error");
+    assert_eq!(err.reason.as_str(), "SW_EFFECT_TIMEOUT");
+    assert_eq!(err.persistence, sw_kernel::reason::Persistence::Transient);
+    let sched = after_first.record.schedule.as_ref().expect("schedule");
+    assert_eq!(sched.consecutive_failures, 1);
+    assert!(sched.next_at.is_some());
+
+    // Advance past the 30 s recurrence interval -> sample 2 runs and succeeds.
+    clock.advance(SignedDuration::from_secs(31));
+    started.daemon.tick();
+    wait_for_rest(&started.daemon).await;
+
+    let after_second = started
+        .daemon
+        .operation(id)
+        .await
+        .expect("op")
+        .expect("rec");
+    assert!(!after_second.record.settled());
+    assert_eq!(after_second.record.restarts.get(), 0);
+    assert_eq!(
+        after_second.record.result.as_ref().expect("res").state,
+        sw_kernel::TerminalKind::Succeeded
+    );
+    assert_eq!(
+        after_second
+            .record
+            .schedule
+            .as_ref()
+            .expect("schedule")
+            .consecutive_failures,
+        0
+    );
+
+    started.daemon.stop();
+    let _ = started.thread.join();
+
+    // Reopen the store and verify the recurring schedule survived cleanly.
+    let composition2 = make_composition(Arc::clone(&calls), Arc::new(tokio::sync::Notify::new()));
+    let reopened = driver::open(
+        &composition2,
+        Open {
+            path: &db,
+            policy: policy(),
+            kernel: KernelConfig::default(),
+            ids: Box::new(RngIds::seeded(47)),
+            clock: clock.clone(),
+            runtime: tokio::runtime::Handle::current(),
+            driver: DriverConfig::default(),
+        },
+    )
+    .expect("reopen driver");
+    clock.advance(SignedDuration::from_secs(31));
+    reopened.daemon.tick();
+    wait_for_rest(&reopened.daemon).await;
+    let after_reopen = reopened
+        .daemon
+        .operation(id)
+        .await
+        .expect("op")
+        .expect("rec");
+    assert!(!after_reopen.record.settled());
+    assert!(calls.load(std::sync::atomic::Ordering::SeqCst) >= 3);
+
+    reopened.daemon.stop();
+    let _ = reopened.thread.join();
 }

@@ -281,6 +281,108 @@ pub(crate) fn fallback_conclude_refused_effect(
     crate::pipeline::conclude_or_defer_for_children(core, tx, operation, conclusion, now)
 }
 
+/// Timing context supplied when an attempt expired at the driver's awake deadline.
+#[derive(Debug, Clone)]
+pub(crate) struct TimeoutDetail {
+    pub(crate) waited: jiff::SignedDuration,
+    pub(crate) evidence: Option<sw_kernel_types::WaitEvidence>,
+    pub(crate) now: Timestamp,
+}
+
+/// Fences and releases the `Mode::Busy` claim matching `attempt.fence` (unless the planted
+/// `lost_worker_unfenced` fault is active), and for timed-out `RepeatableRead` attempts
+/// concludes the read atomically in the same transaction.
+pub(crate) fn apply_interrupted_attempt(
+    core: &mut Core,
+    tx: &mut Txn<'_, Full>,
+    attempt: crate::attempt::Attempt,
+    class: EffectClass,
+    last_entry: Option<EntryRef>,
+    timeout: Option<&TimeoutDetail>,
+    unfenced: bool,
+) -> Result<(), Abort> {
+    let claim = core
+        .leases
+        .holder(
+            crate::lease::ResourceKind::Busy,
+            &attempt.operation.to_string(),
+        )
+        .filter(|l| l.fence == attempt.fence)
+        .map(|l| l.id);
+    if let Some(claim) = claim
+        && !unfenced
+    {
+        core.leases.fence(tx, claim)?;
+        core.leases
+            .release(tx, claim, attempt.operation)?
+            .map_err(|e| Abort::Refused(Box::new(e.into())))?;
+    }
+    if let Some(t) = timeout
+        && class == EffectClass::RepeatableRead
+    {
+        conclude_timed_out_read(
+            core,
+            tx,
+            attempt.operation,
+            last_entry,
+            t.waited,
+            t.evidence.as_ref(),
+            t.now,
+        )?;
+    }
+    Ok(())
+}
+
+/// Concludes a timed-out `RepeatableRead` attempt as `Failed` with `SW_EFFECT_TIMEOUT`
+/// without entering restart recovery. Recurring reads classify the timeout as transient
+/// and schedule their next sample via `schedule::conclude_read`.
+pub(crate) fn conclude_timed_out_read(
+    core: &mut Core,
+    tx: &mut Txn<'_, Full>,
+    operation: OperationId,
+    last_entry: Option<EntryRef>,
+    waited: jiff::SignedDuration,
+    wait_evidence: Option<&sw_kernel_types::WaitEvidence>,
+    now: Timestamp,
+) -> Result<(), Abort> {
+    let waited_ms = waited.as_millis().max(0);
+    let raw = match wait_evidence {
+        Some(ev) => format!(
+            "read timed out after {waited_ms}ms while waiting on {}:{}:{} ({})",
+            ev.bundle, ev.role, ev.method, ev.stage
+        ),
+        None => format!("read timed out after {waited_ms}ms"),
+    };
+    let message = truncate_utf8(&raw, 512).to_owned();
+    let mut conclusion = Conclusion::failed(
+        TerminalKind::Failed,
+        Code::Failed,
+        crate::reason::SW_EFFECT_TIMEOUT,
+        message,
+    );
+    conclusion.last_entry = last_entry.or_else(|| {
+        core.retention
+            .last_begun
+            .get(&operation)
+            .map(|&seq| EntryRef {
+                seq,
+                kind: EntryKind::EffectBegun,
+            })
+    });
+    if let Some(record) = core.records.get(&operation).cloned()
+        && crate::schedule::recurs(&record)
+    {
+        let conclusion = crate::schedule::classify(core, conclusion);
+        if crate::schedule::read_outcome(conclusion.state, conclusion.error.as_ref()) {
+            return crate::schedule::conclude_read(core, tx, &record, conclusion, now);
+        }
+        return crate::pipeline::conclude_or_defer_for_children(
+            core, tx, operation, conclusion, now,
+        );
+    }
+    crate::pipeline::conclude_or_defer_for_children(core, tx, operation, conclusion, now)
+}
+
 impl Published {
     /// Stage 8, Settle: the Leases released and the settled entry. Every waiter on the
     /// settlement or on a released Lease is woken by an admitted entry the next step

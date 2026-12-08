@@ -142,6 +142,8 @@ reasons! {
     SW_EFFECT_INTERRUPTED => "Read sw://views/operation?operation=<op_ID> and the target's View to see what happened; it is never resent, so call again under a new key only once you know.",
     /// An effect handler failed.
     SW_EFFECT_FAILED => "Read sw://views/operation?operation=<op_ID> for its journal, and note what you conclude on it with kernel.operation.note.v1.",
+    /// An effect ran past its attempt timeout.
+    SW_EFFECT_TIMEOUT => "Read sw://views/operation?operation=<op_ID> for the wait stage where the attempt timed out, and retry once the underlying dependency responds.",
     /// An effect's answer for an attempt that is no longer running.
     SW_EFFECT_STALE => "Read sw://views/operation?operation=<op_ID> for its current attempt.",
     /// An undo of a capability that declares no compensation.
@@ -335,6 +337,7 @@ pub const CLASSES: &[Class] = &[
     permanent(SW_CEILING_UNKNOWN),
     // Unavailable, busy or waiting: the same call may pass later.
     transient(SW_EFFECT_FAILED),
+    transient(SW_EFFECT_TIMEOUT),
     transient(SW_PROCESS_LOSS),
     transient(SW_LEASE_HELD),
     transient(SW_BUDGET_EXHAUSTED),

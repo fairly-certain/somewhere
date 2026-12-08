@@ -348,6 +348,7 @@ sw_kernel::Kernel: impl Kernel :: fn delivered_evidence(&self, reference: Eviden
 sw_kernel::Kernel: impl Kernel :: fn describe(&self, principal: &Principal, capability: &str) -> Option<crate::describe::Describe>
 sw_kernel::Kernel: impl Kernel :: fn effect_done(&mut self, done: EffectDone, now: Timestamp) -> Result<(), KernelError>
 sw_kernel::Kernel: impl Kernel :: fn effect_lost(&mut self, attempt: Attempt) -> Result<(), KernelError>
+sw_kernel::Kernel: impl Kernel :: fn effect_timed_out(&mut self, attempt: Attempt, waited: SignedDuration, wait_evidence: Option<sw_kernel_types::WaitEvidence>, now: Timestamp) -> Result<(), KernelError>
 sw_kernel::Kernel: impl Kernel :: fn ephemeral_result(&self, id: OperationId) -> Option<&serde_json::Map<String, Value>>
 sw_kernel::Kernel: impl Kernel :: fn exhaust_budget(&mut self, key: &crate::bucket::BucketKey, now: Timestamp) -> Result<(), KernelError>  #[cfg(feature = "faults")]
 sw_kernel::Kernel: impl Kernel :: fn export(&self, operation: OperationId) -> Result<crate::export::Tree, Refusal>

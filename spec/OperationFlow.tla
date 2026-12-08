@@ -5,9 +5,9 @@ EXTENDS Naturals, Sequences
 \* One request, one resource and at most one child. Recovery retries at most once.
 TerminalResults == {"succeeded", "failed", "cancelled", "faulted", "outcome_unknown"}
 
-VARIABLES phase, allowed, lease, intent, begun, active, child, cancel, result, restarts, effect, retrySeen, cancelWaiting, resolved
+VARIABLES phase, allowed, lease, intent, begun, active, child, cancel, result, restarts, effect, retrySeen, cancelWaiting, resolved, timedOut
 
-vars == <<phase, allowed, lease, intent, begun, active, child, cancel, result, restarts, effect, retrySeen, cancelWaiting, resolved>>
+vars == <<phase, allowed, lease, intent, begun, active, child, cancel, result, restarts, effect, retrySeen, cancelWaiting, resolved, timedOut>>
 
 Init == phase = "request"
         /\ allowed = FALSE
@@ -25,99 +25,101 @@ Init == phase = "request"
         /\ cancelWaiting = FALSE
         \* History: a person's resolve released the Lease an unknown outcome kept.
         /\ resolved = FALSE
+        \* History: an attempt timed out via Driver::expire -> Kernel::effect_timed_out.
+        /\ timedOut = FALSE
 
 Refuse ==
     /\ phase = "request"
     /\ phase' = "refused"
-    /\ UNCHANGED <<allowed, lease, intent, begun, active, child, cancel, result, restarts, effect, retrySeen, cancelWaiting, resolved>>
+    /\ UNCHANGED <<allowed, lease, intent, begun, active, child, cancel, result, restarts, effect, retrySeen, cancelWaiting, resolved, timedOut>>
 
 Ask ==
     /\ phase = "request"
     /\ phase' = "approval"
     /\ intent' = TRUE
-    /\ UNCHANGED <<allowed, lease, begun, active, child, cancel, result, restarts, effect, retrySeen, cancelWaiting, resolved>>
+    /\ UNCHANGED <<allowed, lease, begun, active, child, cancel, result, restarts, effect, retrySeen, cancelWaiting, resolved, timedOut>>
 
 Allow ==
     /\ phase = "request"
     /\ phase' = "pin"
     /\ allowed' = TRUE
-    /\ UNCHANGED <<lease, intent, begun, active, child, cancel, result, restarts, effect, retrySeen, cancelWaiting, resolved>>
+    /\ UNCHANGED <<lease, intent, begun, active, child, cancel, result, restarts, effect, retrySeen, cancelWaiting, resolved, timedOut>>
 
 Approve ==
     /\ phase = "approval"
     /\ phase' = "pin"
     /\ allowed' = TRUE
-    /\ UNCHANGED <<lease, intent, begun, active, child, cancel, result, restarts, effect, retrySeen, cancelWaiting, resolved>>
+    /\ UNCHANGED <<lease, intent, begun, active, child, cancel, result, restarts, effect, retrySeen, cancelWaiting, resolved, timedOut>>
 
 RejectOrExpire ==
     /\ phase = "approval"
     /\ phase' = "result"
     /\ result' = "failed"
-    /\ UNCHANGED <<allowed, lease, intent, begun, active, child, cancel, restarts, effect, retrySeen, cancelWaiting, resolved>>
+    /\ UNCHANGED <<allowed, lease, intent, begun, active, child, cancel, restarts, effect, retrySeen, cancelWaiting, resolved, timedOut>>
 
 Acquire ==
     /\ phase = "pin"
     /\ phase' = "accepted"
     /\ lease' = TRUE
     /\ intent' = TRUE
-    /\ UNCHANGED <<allowed, begun, active, child, cancel, result, restarts, effect, retrySeen, cancelWaiting, resolved>>
+    /\ UNCHANGED <<allowed, begun, active, child, cancel, result, restarts, effect, retrySeen, cancelWaiting, resolved, timedOut>>
 
 LeaseHeld ==
     /\ phase = "pin"
     /\ phase' = "lease_wait"
     /\ intent' = TRUE
-    /\ UNCHANGED <<allowed, lease, begun, active, child, cancel, result, restarts, effect, retrySeen, cancelWaiting, resolved>>
+    /\ UNCHANGED <<allowed, lease, begun, active, child, cancel, result, restarts, effect, retrySeen, cancelWaiting, resolved, timedOut>>
 
 LeaseReleased ==
     /\ phase = "lease_wait"
     /\ phase' = "accepted"
     /\ lease' = TRUE
-    /\ UNCHANGED <<allowed, intent, begun, active, child, cancel, result, restarts, effect, retrySeen, cancelWaiting, resolved>>
+    /\ UNCHANGED <<allowed, intent, begun, active, child, cancel, result, restarts, effect, retrySeen, cancelWaiting, resolved, timedOut>>
 
 RetrySameKey ==
     /\ intent /\ ~retrySeen
     /\ retrySeen' = TRUE
-    /\ UNCHANGED <<phase, allowed, lease, intent, begun, active, child, cancel, result, restarts, effect, cancelWaiting, resolved>>
+    /\ UNCHANGED <<phase, allowed, lease, intent, begun, active, child, cancel, result, restarts, effect, cancelWaiting, resolved, timedOut>>
 
 Begin ==
     /\ phase = "accepted" /\ allowed /\ lease /\ intent
     /\ phase' = "running"
     /\ begun' = TRUE
     /\ active' = TRUE
-    /\ UNCHANGED <<allowed, lease, intent, child, cancel, result, restarts, effect, retrySeen, cancelWaiting, resolved>>
+    /\ UNCHANGED <<allowed, lease, intent, child, cancel, result, restarts, effect, retrySeen, cancelWaiting, resolved, timedOut>>
 
 WaitOnChild ==
     /\ phase = "running" /\ ~cancel
     /\ phase' = "dependency"
     /\ child' = TRUE
     /\ active' = FALSE
-    /\ UNCHANGED <<allowed, lease, intent, begun, cancel, result, restarts, effect, retrySeen, cancelWaiting, resolved>>
+    /\ UNCHANGED <<allowed, lease, intent, begun, cancel, result, restarts, effect, retrySeen, cancelWaiting, resolved, timedOut>>
 
 ChildReturns ==
     /\ phase = "dependency"
     /\ phase' = "running"
     /\ child' = FALSE
     /\ active' = TRUE
-    /\ UNCHANGED <<allowed, lease, intent, begun, cancel, result, restarts, effect, retrySeen, cancelWaiting, resolved>>
+    /\ UNCHANGED <<allowed, lease, intent, begun, cancel, result, restarts, effect, retrySeen, cancelWaiting, resolved, timedOut>>
 
 CancelBeforeEffect ==
     /\ phase \in {"approval", "pin", "lease_wait", "accepted"}
     /\ phase' = "result"
     /\ result' = "cancelled"
     /\ cancel' = TRUE
-    /\ UNCHANGED <<allowed, lease, intent, begun, active, child, restarts, effect, retrySeen, cancelWaiting, resolved>>
+    /\ UNCHANGED <<allowed, lease, intent, begun, active, child, restarts, effect, retrySeen, cancelWaiting, resolved, timedOut>>
 
 CancelWaitingParent ==
     /\ phase = "dependency"
     /\ phase' = "completing"
     /\ cancel' = TRUE
     /\ cancelWaiting' = TRUE
-    /\ UNCHANGED <<allowed, lease, intent, begun, active, child, result, restarts, effect, retrySeen, resolved>>
+    /\ UNCHANGED <<allowed, lease, intent, begun, active, child, result, restarts, effect, retrySeen, resolved, timedOut>>
 
 CancelInFlight ==
     /\ phase = "running" /\ ~cancel
     /\ cancel' = TRUE
-    /\ UNCHANGED <<phase, allowed, lease, intent, begun, active, child, result, restarts, effect, retrySeen, cancelWaiting, resolved>>
+    /\ UNCHANGED <<phase, allowed, lease, intent, begun, active, child, result, restarts, effect, retrySeen, cancelWaiting, resolved, timedOut>>
 
 \* An interruptible effect is stopped by the cancel and ends cancelled; a reconcilable
 \* write is never interrupted. Interruptibility is declared in the kernel
@@ -132,7 +134,7 @@ InterruptInFlight ==
     /\ phase' = "result"
     /\ active' = FALSE
     /\ result' = "cancelled"
-    /\ UNCHANGED <<allowed, lease, intent, begun, child, cancel, restarts, effect, retrySeen, cancelWaiting, resolved>>
+    /\ UNCHANGED <<allowed, lease, intent, begun, child, cancel, restarts, effect, retrySeen, cancelWaiting, resolved, timedOut>>
 
 \* A cancel accepted while the effect runs does not stop it: its result stands.
 EffectReturns ==
@@ -140,45 +142,58 @@ EffectReturns ==
     /\ phase' = "result"
     /\ active' = FALSE
     /\ result' = "succeeded"
-    /\ UNCHANGED <<allowed, lease, intent, begun, child, cancel, restarts, effect, retrySeen, cancelWaiting, resolved>>
+    /\ UNCHANGED <<allowed, lease, intent, begun, child, cancel, restarts, effect, retrySeen, cancelWaiting, resolved, timedOut>>
 
 EffectFails ==
     /\ phase = "running"
     /\ phase' = "result"
     /\ active' = FALSE
     /\ result' = "failed"
-    /\ UNCHANGED <<allowed, lease, intent, begun, child, cancel, restarts, effect, retrySeen, cancelWaiting, resolved>>
+    /\ UNCHANGED <<allowed, lease, intent, begun, child, cancel, restarts, effect, retrySeen, cancelWaiting, resolved, timedOut>>
 
 LoseWorker ==
     /\ phase = "running"
     /\ phase' = "recovery"
     /\ active' = FALSE
-    /\ UNCHANGED <<allowed, lease, intent, begun, child, cancel, result, restarts, effect, retrySeen, cancelWaiting, resolved>>
+    /\ UNCHANGED <<allowed, lease, intent, begun, child, cancel, result, restarts, effect, retrySeen, cancelWaiting, resolved, timedOut>>
+
+\* Attempt deadline expiry (Driver::expire -> Kernel::effect_timed_out): repeatable reads
+\* fail directly without restart amplification, while writes enter recovery unchanged.
+EffectTimedOut ==
+    /\ phase = "running"
+    /\ active' = FALSE
+    /\ timedOut' = TRUE
+    /\ IF effect = "repeatable_read"
+       THEN /\ phase' = "result"
+            /\ result' = "failed"
+       ELSE /\ phase' = "recovery"
+            /\ UNCHANGED result
+    /\ UNCHANGED <<allowed, lease, intent, begun, child, cancel, restarts, effect, retrySeen, cancelWaiting, resolved>>
 
 RecoverReplayable ==
     /\ phase = "recovery" /\ restarts = 0 /\ effect \in {"repeatable_read", "idempotent_write"}
     /\ phase' = "accepted"
     /\ restarts' = restarts + 1
-    /\ UNCHANGED <<allowed, lease, intent, begun, active, child, cancel, result, effect, retrySeen, cancelWaiting, resolved>>
+    /\ UNCHANGED <<allowed, lease, intent, begun, active, child, cancel, result, effect, retrySeen, cancelWaiting, resolved, timedOut>>
 
 RecoveryLimit ==
     /\ phase = "recovery" /\ restarts = 1
     /\ phase' = "result"
     /\ result' = "faulted"
-    /\ UNCHANGED <<allowed, lease, intent, begun, active, child, cancel, restarts, effect, retrySeen, cancelWaiting, resolved>>
+    /\ UNCHANGED <<allowed, lease, intent, begun, active, child, cancel, restarts, effect, retrySeen, cancelWaiting, resolved, timedOut>>
 
 \* A reconcilable write is never interrupted, so its looked-up outcome stands.
 RecoverReceipt ==
     /\ phase = "recovery" /\ effect = "reconcilable_write"
     /\ phase' = "result"
     /\ result' = "succeeded"
-    /\ UNCHANGED <<allowed, lease, intent, begun, active, child, cancel, restarts, effect, retrySeen, cancelWaiting, resolved>>
+    /\ UNCHANGED <<allowed, lease, intent, begun, active, child, cancel, restarts, effect, retrySeen, cancelWaiting, resolved, timedOut>>
 
 UnknownOutcome ==
     /\ phase = "recovery" /\ effect \in {"reconcilable_write", "non_replayable"}
     /\ phase' = "result"
     /\ result' = "outcome_unknown"
-    /\ UNCHANGED <<allowed, lease, intent, begun, active, child, cancel, restarts, effect, retrySeen, cancelWaiting, resolved>>
+    /\ UNCHANGED <<allowed, lease, intent, begun, active, child, cancel, restarts, effect, retrySeen, cancelWaiting, resolved, timedOut>>
 
 \* A non-replayable effect whose answer is lost on the way back is never run again: its
 \* outcome is unknown (the kernel records failed with the code outcome-unknown). An
@@ -188,7 +203,7 @@ AnswerLost ==
     /\ phase' = "result"
     /\ active' = FALSE
     /\ result' = "outcome_unknown"
-    /\ UNCHANGED <<allowed, lease, intent, begun, child, cancel, restarts, effect, retrySeen, cancelWaiting, resolved>>
+    /\ UNCHANGED <<allowed, lease, intent, begun, child, cancel, restarts, effect, retrySeen, cancelWaiting, resolved, timedOut>>
 
 \* A parent whose child's outcome is unknown takes that unknown (the kernel records failed
 \* with the code outcome-unknown, FORGE_CHILD_FAILED), so it keeps its own Lease.
@@ -197,19 +212,19 @@ ChildUnknown ==
     /\ phase' = "result"
     /\ child' = FALSE
     /\ result' = "outcome_unknown"
-    /\ UNCHANGED <<allowed, lease, intent, begun, active, cancel, restarts, effect, retrySeen, cancelWaiting, resolved>>
+    /\ UNCHANGED <<allowed, lease, intent, begun, active, cancel, restarts, effect, retrySeen, cancelWaiting, resolved, timedOut>>
 
 CancelledChildSettles ==
     /\ phase = "completing"
     /\ phase' = "result"
     /\ child' = FALSE
     /\ result' = "cancelled"
-    /\ UNCHANGED <<allowed, lease, intent, begun, active, cancel, restarts, effect, retrySeen, cancelWaiting, resolved>>
+    /\ UNCHANGED <<allowed, lease, intent, begun, active, cancel, restarts, effect, retrySeen, cancelWaiting, resolved, timedOut>>
 
 Publish ==
     /\ phase = "result"
     /\ phase' = "published"
-    /\ UNCHANGED <<allowed, lease, intent, begun, active, child, cancel, result, restarts, effect, retrySeen, cancelWaiting, resolved>>
+    /\ UNCHANGED <<allowed, lease, intent, begun, active, child, cancel, result, restarts, effect, retrySeen, cancelWaiting, resolved, timedOut>>
 
 \* An unknown keeps what it holds (F192): settling an Operation whose outcome is unknown
 \* keeps its Lease, its own or its owner's, until a person's resolve releases it.
@@ -217,7 +232,7 @@ Settle ==
     /\ phase = "published" /\ ~child
     /\ phase' = "settled"
     /\ lease' = (lease /\ result = "outcome_unknown")
-    /\ UNCHANGED <<allowed, intent, begun, active, child, cancel, result, restarts, effect, retrySeen, cancelWaiting, resolved>>
+    /\ UNCHANGED <<allowed, intent, begun, active, child, cancel, result, restarts, effect, retrySeen, cancelWaiting, resolved, timedOut>>
 
 \* A person resolves the unknown with evidence (kernel.resource.resolve.v1): the Lease goes.
 \* Nothing else releases it: not its expiry, not an abandon.
@@ -225,11 +240,11 @@ ResolveUnknown ==
     /\ phase = "settled" /\ result = "outcome_unknown" /\ lease
     /\ lease' = FALSE
     /\ resolved' = TRUE
-    /\ UNCHANGED <<phase, allowed, intent, begun, active, child, cancel, result, restarts, effect, retrySeen, cancelWaiting>>
+    /\ UNCHANGED <<phase, allowed, intent, begun, active, child, cancel, result, restarts, effect, retrySeen, cancelWaiting, timedOut>>
 
 Done ==
     /\ phase \in {"settled", "refused"}
-    /\ UNCHANGED <<phase, allowed, lease, intent, begun, active, child, cancel, result, restarts, effect, retrySeen, cancelWaiting, resolved>>
+    /\ UNCHANGED vars
 
 Next == Refuse
         \/ Ask
@@ -250,6 +265,7 @@ Next == Refuse
         \/ EffectReturns
         \/ EffectFails
         \/ LoseWorker
+        \/ EffectTimedOut
         \/ RecoverReplayable
         \/ RecoveryLimit
         \/ RecoverReceipt
@@ -290,5 +306,11 @@ ReconcilableOutcomeStands ==
     (effect = "reconcilable_write" /\ begun /\ result = "cancelled") => cancelWaiting
 
 KnownEffectClass == effect \in {"repeatable_read", "idempotent_write", "reconcilable_write", "non_replayable"}
+
+\* A repeatable read that expires via EffectTimedOut never enters recovery or restarts:
+\* it concludes failed directly and moves only through result -> published -> settled.
+TimedOutReadNeverRecovers ==
+    (timedOut /\ effect = "repeatable_read") =>
+        (phase \in {"result", "published", "settled"} /\ result = "failed")
 
 ====

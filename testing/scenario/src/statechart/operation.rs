@@ -430,3 +430,62 @@ pub(super) fn known_effect_class(input: &Input<'_>, v: &mut Out<'_>) {
         }
     }
 }
+
+/// `TimedOutReadNeverRecovers`: a repeatable read whose attempt timed out
+/// (`SW_EFFECT_TIMEOUT`) records `failed` directly and never enters restart recovery
+/// (no `effect_begun` or `resume` follows without an intervening `next_read` schedule).
+pub(super) fn timed_out_read_never_recovers(input: &Input<'_>, v: &mut Out<'_>) {
+    for journals in all(input) {
+        for j in journals.iter() {
+            if j.intent()
+                .is_none_or(|i| i.effect != EffectClass::RepeatableRead)
+            {
+                continue;
+            }
+            let mut timed_out_open = false;
+            for (_, e) in &j.entries {
+                match &e.body {
+                    Body::Result(r) => {
+                        v.saw();
+                        let is_timeout = r
+                            .error
+                            .as_ref()
+                            .is_some_and(|err| err.reason == sw_kernel::reason::SW_EFFECT_TIMEOUT);
+                        if is_timeout {
+                            if r.state != TerminalKind::Failed {
+                                v.fail(
+                                    journals.daemon,
+                                    Some(j.id),
+                                    Some(e.seq),
+                                    format!(
+                                        "{}, a repeatable read, timed out as {:?} instead of failed",
+                                        j.capability(),
+                                        r.state
+                                    ),
+                                );
+                            }
+                            timed_out_open = true;
+                        }
+                    }
+                    Body::Admitted(Admitted::NextRead { .. }) => {
+                        timed_out_open = false;
+                    }
+                    Body::EffectBegun(_) | Body::Admitted(Admitted::Resume { .. })
+                        if timed_out_open =>
+                    {
+                        v.fail(
+                            journals.daemon,
+                            Some(j.id),
+                            Some(e.seq),
+                            format!(
+                                "{}, a repeatable read, entered recovery after timing out",
+                                j.capability()
+                            ),
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}

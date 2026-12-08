@@ -39,7 +39,7 @@ use crate::error::{Code, KernelError, Refusal};
 use crate::fold::{Budget, Coverage, CoverageStatus, Freshness, KeyedLatest, ViewPage, cut};
 use crate::id::{DaemonId, DecisionId, Id, IdSource, OperationId, Prefix};
 use crate::intent::{Intent, OperationIntent, Scope};
-use crate::lease::{LeaseTable, Mode, ResourceKind};
+use crate::lease::{LeaseTable, Mode};
 use crate::lifetime;
 use crate::log::{LogReader, LogWriter, Tail, int};
 use crate::operation::{Operation, fold};
@@ -1909,43 +1909,45 @@ impl Kernel {
     /// effect class, counting the loss against the restart limit. Nothing is journaled: the
     /// next `effect_begun`, or the result at the limit, is the Operation's next entry.
     pub fn effect_lost(&mut self, attempt: Attempt) -> Result<(), KernelError> {
-        let operation = attempt.operation;
-        let matches = self
+        self.finish_interrupted(attempt, None)
+    }
+
+    /// An attempt ran past the driver's awake deadline. Fences and releases the busy claim
+    /// atomically: `RepeatableRead` settles `Failed` (`SW_EFFECT_TIMEOUT`) with zero restart
+    /// amplification (and recurring reads fail only this sample as transient); writes enter
+    /// recovery unchanged.
+    pub fn effect_timed_out(
+        &mut self,
+        attempt: Attempt,
+        waited: SignedDuration,
+        wait_evidence: Option<sw_kernel_types::WaitEvidence>,
+        now: Timestamp,
+    ) -> Result<(), KernelError> {
+        let timeout = crate::pipeline_settle::TimeoutDetail {
+            waited,
+            evidence: wait_evidence,
+            now,
+        };
+        self.finish_interrupted(attempt, Some(timeout))
+    }
+
+    fn finish_interrupted(
+        &mut self,
+        attempt: Attempt,
+        timeout: Option<crate::pipeline_settle::TimeoutDetail>,
+    ) -> Result<(), KernelError> {
+        let op = attempt.operation;
+        let Some(class) = self
             .core
             .running
-            .get(&operation)
-            .is_some_and(|r| r.request.attempt == attempt);
-        if !matches {
-            return Err(Refusal::new(
-                Code::Failed,
-                reason::SW_EFFECT_STALE,
-                format!("{operation} has no running attempt {attempt:?}"),
-            )
-            .into());
-        }
-        #[cfg(feature = "faults")]
-        let unfenced = self.core.config.faults.planted.lost_worker_unfenced;
-        #[cfg(not(feature = "faults"))]
-        let unfenced = false;
-        self.transact(|core, tx| {
-            let claim = core
-                .leases
-                .holder(ResourceKind::Busy, &operation.to_string())
-                .filter(|l| l.fence == attempt.fence)
-                .map(|l| l.id);
-            if let Some(claim) = claim
-                && !unfenced
-            {
-                core.leases.fence(tx, claim)?;
-                core.leases
-                    .release(tx, claim, operation)?
-                    .map_err(|e| Abort::Refused(Box::new(e.into())))?;
-            }
-            Ok(())
-        })?;
-        self.core.running.remove(&operation);
-        self.core.interrupted.insert(operation);
-        Ok(())
+            .get(&op)
+            .filter(|r| r.request.attempt == attempt)
+            .map(|r| r.request.class)
+        else {
+            let msg = format!("{op} has no running attempt {attempt:?}");
+            return Err(Refusal::new(Code::Failed, reason::SW_EFFECT_STALE, msg).into());
+        };
+        self.commit_interrupted(attempt, class, timeout)
     }
 
     /// Records how the wall clock moved apart from the host's awake time, as the driver

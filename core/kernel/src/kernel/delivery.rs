@@ -481,3 +481,38 @@ fn steer(
         operation: record.id,
     })
 }
+
+impl super::Kernel {
+    pub(super) fn commit_interrupted(
+        &mut self,
+        attempt: crate::attempt::Attempt,
+        class: crate::state::EffectClass,
+        timeout: Option<crate::pipeline_settle::TimeoutDetail>,
+    ) -> Result<(), crate::error::KernelError> {
+        let op = attempt.operation;
+        let last = super::last_begun(&self.core, op).map(|(seq, _)| EntryRef {
+            seq,
+            kind: EntryKind::EffectBegun,
+        });
+        #[cfg(feature = "faults")]
+        let unfenced = self.core.config.faults.planted.lost_worker_unfenced;
+        #[cfg(not(feature = "faults"))]
+        let unfenced = false;
+        self.transact(|core, tx| {
+            crate::pipeline_settle::apply_interrupted_attempt(
+                core,
+                tx,
+                attempt,
+                class,
+                last,
+                timeout.as_ref(),
+                unfenced,
+            )
+        })?;
+        self.core.running.remove(&op);
+        if !(timeout.is_some() && class == crate::state::EffectClass::RepeatableRead) {
+            self.core.interrupted.insert(op);
+        }
+        Ok(())
+    }
+}

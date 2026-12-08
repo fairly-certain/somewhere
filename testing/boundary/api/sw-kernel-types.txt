@@ -1668,7 +1668,7 @@ sw_kernel_types::principal::ProxyScope: pub use sw_kernel_types::ProxyScope
 sw_kernel_types::principal::TRANSFER: const TRANSFER: &str = "information.transfer"
 sw_kernel_types::reason: mod
 sw_kernel_types::reason::ALL: const ALL: &[Reason], made by reasons!
-sw_kernel_types::reason::CLASSES: const CLASSES: &[Class] = &[permanent(SW_ARGUMENTS_INVALID), permanent(SW_CAPABILITY_UNKNOWN), permanent(SW_INTENT_ARGUMENTS), permanent(SW_STEER_ARGUMENTS), permanent(SW_ENTRY_TOO_LARGE), permanent(SW_VIEW_UNKNOWN), permanent(SW_EVIDENCE_UNKNOWN), permanent(SW_EVIDENCE_SELECTOR), permanent(SW_OPERATION_UNKNOWN), permanent(SW_EXPORT_FORMAT), permanent(SW_DECISION_DENIED), permanent(SW_ACCESS_REVOKED), permanent(SW_DECISION_CEILING), permanent(SW_CEILING_UNKNOWN), transient(SW_EFFECT_FAILED), transient(SW_PROCESS_LOSS), transient(SW_LEASE_HELD), transient(SW_BUDGET_EXHAUSTED), transient(SW_SOURCE_BUDGET_EMPTY), transient(SW_DELEGATION_EXHAUSTED), transient(SW_DELEGATION_INACTIVE), transient(SW_DAEMON_GIVING_WAY), transient(SW_MODULE_STARTING), transient(SW_STORE), transient(SW_STORE_HEADROOM), transient(SW_CHECKPOINT_BOUNDARY), transient(SW_CHECKPOINT_COMPOSITE), transient(SW_CHECKPOINT_PINNED), transient(SW_RESTORE_UNESTABLISHED), permanent(SW_RESTORE_UNREADABLE), permanent(SW_CLAIM_WRITER_FORBIDDEN)]
+sw_kernel_types::reason::CLASSES: const CLASSES: &[Class] = &[permanent(SW_ARGUMENTS_INVALID), permanent(SW_CAPABILITY_UNKNOWN), permanent(SW_INTENT_ARGUMENTS), permanent(SW_STEER_ARGUMENTS), permanent(SW_ENTRY_TOO_LARGE), permanent(SW_VIEW_UNKNOWN), permanent(SW_EVIDENCE_UNKNOWN), permanent(SW_EVIDENCE_SELECTOR), permanent(SW_OPERATION_UNKNOWN), permanent(SW_EXPORT_FORMAT), permanent(SW_DECISION_DENIED), permanent(SW_ACCESS_REVOKED), permanent(SW_DECISION_CEILING), permanent(SW_CEILING_UNKNOWN), transient(SW_EFFECT_FAILED), transient(SW_EFFECT_TIMEOUT), transient(SW_PROCESS_LOSS), transient(SW_LEASE_HELD), transient(SW_BUDGET_EXHAUSTED), transient(SW_SOURCE_BUDGET_EMPTY), transient(SW_DELEGATION_EXHAUSTED), transient(SW_DELEGATION_INACTIVE), transient(SW_DAEMON_GIVING_WAY), transient(SW_MODULE_STARTING), transient(SW_STORE), transient(SW_STORE_HEADROOM), transient(SW_CHECKPOINT_BOUNDARY), transient(SW_CHECKPOINT_COMPOSITE), transient(SW_CHECKPOINT_PINNED), transient(SW_RESTORE_UNESTABLISHED), permanent(SW_RESTORE_UNREADABLE), permanent(SW_CLAIM_WRITER_FORBIDDEN)]
 sw_kernel_types::reason::Class.persistence: Persistence
 sw_kernel_types::reason::Class.reason: Reason
 sw_kernel_types::reason::Class: struct Class {}  #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1716,6 +1716,7 @@ sw_kernel_types::reason::SW_DELETE_RESURRECTED: const SW_DELETE_RESURRECTED: Rea
 sw_kernel_types::reason::SW_EFFECT_FAILED: const SW_EFFECT_FAILED: Reason, made by reasons!
 sw_kernel_types::reason::SW_EFFECT_INTERRUPTED: const SW_EFFECT_INTERRUPTED: Reason, made by reasons!
 sw_kernel_types::reason::SW_EFFECT_STALE: const SW_EFFECT_STALE: Reason, made by reasons!
+sw_kernel_types::reason::SW_EFFECT_TIMEOUT: const SW_EFFECT_TIMEOUT: Reason, made by reasons!
 sw_kernel_types::reason::SW_ENTRY_TOO_LARGE: const SW_ENTRY_TOO_LARGE: Reason, made by reasons!
 sw_kernel_types::reason::SW_ENTRY_UNKNOWN: const SW_ENTRY_UNKNOWN: Reason, made by reasons!
 sw_kernel_types::reason::SW_EVIDENCE_SELECTOR: const SW_EVIDENCE_SELECTOR: Reason, made by reasons!
