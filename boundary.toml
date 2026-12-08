@@ -96,7 +96,7 @@ sw-family-workspace = ["sw-claims", "sw-compose", "sw-compute", "sw-core", "sw-d
 sw-federation = ["sw-contract", "sw-core", "sw-kernel", "sw-store", "sw-transport"]
 # Opt-in sovereign iroh 1.6 carrier (Track E / W4-03): linked only by swd behind the `iroh`
 # feature, never by sw-federation, sw-client-core or somewhere-desktop.
-sw-federation-iroh = ["sw-contract", "sw-core", "sw-federation", "sw-kernel", "sw-store", "sw-transport"]
+sw-federation-iroh = ["sw-client-core", "sw-client-remote", "sw-contract", "sw-core", "sw-federation", "sw-kernel", "sw-store", "sw-transport"]
 # sw-power-loss is a development edge only: the identity through a power loss.
 sw-kernel = ["sw-digest", "sw-kernel-types", "sw-policy", "sw-power-loss", "sw-store"]
 # The kernel's pure vocabulary, contract, effect, lease and declaration types: runtime-free

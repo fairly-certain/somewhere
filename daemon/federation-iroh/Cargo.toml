@@ -32,6 +32,8 @@ url.workspace = true
 
 [dev-dependencies]
 noq-proto.workspace = true
+sw-client-core = { path = "../../clients/core" }
+sw-client-remote = { path = "../../clients/remote" }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
 
