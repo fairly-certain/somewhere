@@ -134,7 +134,7 @@ fn normalize_enum(
 }
 
 pub(crate) fn normalize_pin_scheme(raw: Option<&str>) -> Result<&'static str, EffectError> {
-    normalize_enum(raw, PIN_CERT_V1, &[PIN_CERT_V1, PIN_SPKI_V2], "pin_scheme")
+    normalize_enum(raw, PIN_SPKI_V2, &[PIN_CERT_V1, PIN_SPKI_V2], "pin_scheme")
 }
 
 pub(crate) fn normalize_screen_direction(raw: Option<&str>) -> Result<&'static str, EffectError> {
@@ -1265,7 +1265,11 @@ mod tests {
 
     #[test]
     fn enum_normalizers() {
-        assert_eq!(normalize_pin_scheme(None).unwrap(), "cert_der_sha256_v1");
+        assert_eq!(normalize_pin_scheme(None).unwrap(), "spki_der_sha256_v2");
+        assert_eq!(
+            normalize_pin_scheme(Some("cert_der_sha256_v1")).unwrap(),
+            "cert_der_sha256_v1"
+        );
         assert_eq!(
             normalize_pin_scheme(Some("SPKI_DER_SHA256_V2")).unwrap(),
             "spki_der_sha256_v2"
