@@ -28,6 +28,7 @@ mod health;
 mod host_diag;
 #[cfg(test)]
 pub(crate) use health::memory_pressure_row;
+use health::{launchd_disabled, lingering, runs_at_load, systemd_boundary, volume_fix};
 
 use jiff::SignedDuration;
 use serde_json::{Map, Value, json};
@@ -922,45 +923,6 @@ fn headroom_reading(headroom: &sw_kernel::Headroom, store: &Path) -> Reading {
         detail,
         fix,
     }
-}
-
-/// The command that shows the store's volume and its free space.
-fn volume_fix(dir: &Path) -> Value {
-    let command = format!("df -h {}", dir.display());
-    json!({"kind": "copy", "title": format!("Copy {command}"), "args": [command]})
-}
-
-/// What a systemd user service enabled at login covers, by whether the user lingers.
-fn systemd_boundary(lingering: bool) -> String {
-    if lingering {
-        "swd.service is enabled and lingering is on: systemd starts swd at boot and runs it while you are logged out.".into()
-    } else {
-        "swd.service is enabled: systemd starts swd at login and stops it at logout. Work that falls due while you are logged out runs once at your next login; lingering, which this check never turns on, would run it from boot.".into()
-    }
-}
-
-/// Whether systemd keeps this user's manager running without a login: the file
-/// `loginctl enable-linger` writes.
-fn lingering() -> bool {
-    std::env::var("USER")
-        .or_else(|_| std::env::var("LOGNAME"))
-        .is_ok_and(|user| Path::new("/var/lib/systemd/linger").join(user).exists())
-}
-
-/// Whether a launchd agent's plist starts the job when launchd loads it, at login.
-fn runs_at_load(plist: &str) -> bool {
-    plist
-        .split("<key>RunAtLoad</key>")
-        .nth(1)
-        .is_some_and(|rest| rest.trim_start().starts_with("<true/>"))
-}
-
-/// Whether `launchctl print-disabled` lists the daemon's agent as disabled.
-fn launchd_disabled(listing: &str) -> bool {
-    listing.lines().any(|line| {
-        line.contains("\"dev.fairlycertain.somewhere.swd\"")
-            && (line.contains("=> disabled") || line.contains("=> true"))
-    })
 }
 
 #[cfg(test)]

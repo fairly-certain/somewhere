@@ -976,16 +976,12 @@ async fn lifetime(
     let shutdown = |mut stopped: tokio::sync::watch::Receiver<bool>| async move {
         let _ = stopped.wait_for(|s| *s).await;
     };
-    if let (Some(router), Some(path)) = (extras.control(&daemon, clock), &flags.control) {
-        let listener = tokio::net::UnixListener::from_std(listen::bind(path)?)
-            .map_err(|e| SwdError::Socket(e.to_string()))?;
-        let stopped = stopped.clone();
-        servers.spawn(async move {
-            let _ = axum::serve(listener, router)
-                .with_graceful_shutdown(shutdown(stopped))
-                .await;
-        });
-    }
+    bundles::spawn_control_server(
+        &mut servers,
+        extras.control(&daemon, clock),
+        flags.control.as_deref(),
+        stopped.clone(),
+    )?;
     // The contract's socket serves only once the control socket is bound, so a client that
     // reaches the daemon also reaches its control socket.
     let transport = Transport::new(daemon.clone())
@@ -1030,17 +1026,7 @@ async fn lifetime(
     if let Some(b) = serving.brokered {
         background.spawn(b.run(daemon.clone()));
     }
-    // A module whose host held something when the daemon stopped is started again as the
-    // daemon's own, before anything is admitted for it.
-    if let Some(extensions) = reads.extensions {
-        let restored = extensions.restore(&daemon).await;
-        // Every provider bundle with a configured instance starts with the daemon,
-        // skipping `(bundle_id, ContextId)` pairs already scheduled by restore so pinned
-        // restored Generations take priority without duplicate unpinned starts.
-        extensions
-            .start_providers_excluding(&daemon, &restored)
-            .await;
-    }
+    bundles::restore_and_start(&daemon, reads.extensions).await;
     startup_intents::spawn(&mut background, serving.startup_intents, &daemon, recovery);
     // The web proxy serves until the driver exits, its tasks owned by this future.
     let exit = serving

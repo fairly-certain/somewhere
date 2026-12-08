@@ -251,12 +251,13 @@ pub(crate) fn follow(
     if stream.status != 200 {
         return Err(format!("GET {path}: {}", stream.status));
     }
-    let socket = stream.socket.try_clone().map_err(|e| e.to_string())?;
+    let interrupt = std::sync::Arc::new(stream.interrupt);
+    let watchdog_interrupt = std::sync::Arc::clone(&interrupt);
     let (stop, until) = channel::<()>();
     let watchdog = std::thread::spawn(move || {
         let fired = matches!(until.recv_timeout(bound), Err(RecvTimeoutError::Timeout));
         if fired {
-            let _ = socket.shutdown(std::net::Shutdown::Both);
+            watchdog_interrupt.interrupt();
         }
         fired
     });
@@ -277,7 +278,7 @@ pub(crate) fn follow(
     }
     let _ = stop.send(());
     let fired = watchdog.join().unwrap_or(true);
-    let _ = stream.socket.shutdown(std::net::Shutdown::Both);
+    interrupt.interrupt();
     found.ok_or_else(|| {
         if fired {
             format!("{what} did not settle within {bound:?}; its last entry: {last}")

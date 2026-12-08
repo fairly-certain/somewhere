@@ -267,6 +267,39 @@ pub(super) fn register_extensions(
     })
 }
 
+pub(super) fn spawn_control_server(
+    servers: &mut tokio::task::JoinSet<()>,
+    control: Option<axum::Router>,
+    path: Option<&std::path::Path>,
+    mut stopped: tokio::sync::watch::Receiver<bool>,
+) -> Result<(), SwdError> {
+    if let (Some(router), Some(path)) = (control, path) {
+        let listener = tokio::net::UnixListener::from_std(crate::listen::bind(path)?)
+            .map_err(|e| SwdError::Socket(e.to_string()))?;
+        servers.spawn(async move {
+            let _ = axum::serve(listener, router)
+                .with_graceful_shutdown(async move {
+                    let _ = stopped.wait_for(|s| *s).await;
+                })
+                .await;
+        });
+    }
+    Ok(())
+}
+
+/// Restores held modules and starts configured provider bundles excluding restored pairs.
+pub(super) async fn restore_and_start(
+    daemon: &sw_core::Daemon,
+    extensions: Option<&sw_extensions::Extensions>,
+) {
+    if let Some(extensions) = extensions {
+        let restored = extensions.restore(daemon).await;
+        extensions
+            .start_providers_excluding(daemon, &restored)
+            .await;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
