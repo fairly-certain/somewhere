@@ -13,7 +13,7 @@ Build and sign desktop releases in [Somewhere Desktop](https://github.com/fairly
 
 | Workflow | Channel | Trigger | Tag format | Notes |
 | --- | --- | --- | --- | --- |
-| [Canary workflow](../../.github/workflows/somewhere-canary.yml) | `canary` | Automatic on `main` push, or manual | `vX.Y.Z-canary.<run>.<sha>` | Full build and manifest signing |
+| [Canary workflow](../../.github/workflows/somewhere-canary.yml) | `canary` | Nightly at 02:23 UTC on the default branch, or manual | `vX.Y.Z-canary.<run>.<sha>` | Full build and manifest signing |
 | [Promote workflow](../../.github/workflows/somewhere-promote.yml) | `beta`, `stable` | Manual `workflow_dispatch` | `vX.Y.Z-beta.<n>` or `vX.Y.Z` | Zero-rebuild promotion from a verified release |
 | [Release workflow](../../.github/workflows/somewhere-release.yml) | `stable` | Push tag `vX.Y.Z`, or manual on tag ref | `vX.Y.Z` | Direct full rebuild from tagged commit |
 
