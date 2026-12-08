@@ -103,8 +103,16 @@ build-machined:
 	$(GO) -C runtime build -trimpath -ldflags '$(LDFLAGS)' -o "$(abspath $(MACHINED_BINARY))" ./cmd/sw-machined
 
 # SOMEWHERE_CODESIGN_IDENTITY (a codesigning identity from `security find-identity -v -p codesigning`)
-# signs the macOS build with a stable identity, so macOS keeps its Local Network
-# permission across updates; unset, the build stays ad-hoc signed.
+# signs the macOS build with a stable identity, so macOS keeps its Local Network permission across
+# updates and `Plugged-In Agent.app`'s release Team ID check accepts `swd` on `seat.sock`.
+# When undefined on Darwin, auto-detect the same certificate priority as the macOS app installers;
+# pass `SOMEWHERE_CODESIGN_IDENTITY=` explicitly to force an ad-hoc unsigned build.
+ifeq ($(origin SOMEWHERE_CODESIGN_IDENTITY),undefined)
+ifeq ($(shell uname -s),Darwin)
+SOMEWHERE_CODESIGN_IDENTITY := $(shell bash ./tools/scripts/detect-codesign-identity.sh)
+endif
+endif
+
 build-all: build-cross
 	$(MAKE) swd-dist
 	@if [ "$$($(GO) env GOOS)" = linux ]; then $(MAKE) guestd-dist; fi
