@@ -34,6 +34,21 @@ export interface MockDaytonaOptions {
   orgId?: string;
   omitFromList?: boolean;
   initialState?: "started" | "stopped";
+  organizationsStatus?: number;
+  orgUsage?: {
+    regionUsage?: Array<{
+      regionId: string;
+      sandboxClass?: string;
+      totalCpuQuota: number;
+      totalMemoryQuota: number;
+      totalDiskQuota: number;
+      currentCpuUsage: number;
+      currentMemoryUsage: number;
+      currentDiskUsage: number;
+    }>;
+    totalSnapshotQuota?: number;
+    currentSnapshotUsage?: number;
+  };
 }
 
 export interface RunningMockDaytona {
@@ -63,8 +78,43 @@ export async function startMockDaytona(certDir: string, port = 0, options?: Mock
     async handler(ctx) {
       const { method, path, jsonBody } = ctx;
 
+      const orgId = options?.orgId ?? "org_daytona_mock";
+
+      if (method === "GET" && path === "/api/api-keys/current") {
+        return ctx.send(200, {
+          name: "somewhere",
+          organizationId: orgId,
+          permissions: ["write:sandboxes", "write:snapshots", "delete:snapshots"],
+        });
+      }
+
       if (method === "GET" && path === "/api/organizations") {
-        return ctx.send(200, [{ id: options?.orgId ?? "org_daytona_mock", name: "Forge Mock Org" }]);
+        if (options?.organizationsStatus && options.organizationsStatus !== 200) {
+          return ctx.send(options.organizationsStatus, { message: "Invalid credentials" });
+        }
+        return ctx.send(200, [{ id: orgId, name: "Forge Mock Org" }]);
+      }
+
+      if (method === "GET" && path === `/api/organizations/${orgId}/usage`) {
+        return ctx.send(
+          200,
+          options?.orgUsage ?? {
+            regionUsage: [
+              {
+                regionId: "eu",
+                sandboxClass: "container",
+                totalCpuQuota: 10,
+                totalMemoryQuota: 10,
+                totalDiskQuota: 30,
+                currentCpuUsage: 0,
+                currentMemoryUsage: 0,
+                currentDiskUsage: 0,
+              },
+            ],
+            totalSnapshotQuota: 30,
+            currentSnapshotUsage: 0,
+          },
+        );
       }
 
       if (method === "GET" && path === "/api/sandbox") {

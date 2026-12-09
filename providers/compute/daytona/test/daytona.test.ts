@@ -93,8 +93,150 @@ describe("provider-daytona manifest, routing, and economics", () => {
       signal: new AbortController().signal,
     });
     expect(econ.billing_model).toBe("payg");
+    expect(econ.source).toBe("provider_default");
     expect(selectPriceTier(econ, 1024)?.running_usd_per_hour).toBe(DAYTONA_TIERS.small.rate);
     expect(formatEconomicsSummary(econ, 1024)).toContain("$0.067/h");
+  });
+
+  test("resolves organizationId via /api-keys/current (even when /organizations returns 401), reads live /usage quotas, and honours optional prepaid_credit_usd", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "daytona-econ-"));
+    const mock = await startMockDaytona(dir, 0, {
+      orgId: "org_live_key_123",
+      organizationsStatus: 401,
+      orgUsage: {
+        regionUsage: [
+          {
+            regionId: "eu",
+            sandboxClass: "container",
+            totalCpuQuota: 10,
+            totalMemoryQuota: 6,
+            totalDiskQuota: 30,
+            currentCpuUsage: 2,
+            currentMemoryUsage: 2,
+            currentDiskUsage: 5,
+          },
+        ],
+        totalSnapshotQuota: 30,
+        currentSnapshotUsage: 4,
+      },
+    });
+    try {
+      const app = createDaytonaProvider({
+        apiBase: mock.apiBase,
+        toolboxEuBase: mock.toolboxBase,
+        toolboxUsBase: mock.toolboxBase,
+      });
+      const realNet = {
+        async http(dest: string, req: { method: string; path: string; headers?: Record<string, string> }): Promise<HttpResponse> {
+          const base = dest === "daytona-api" ? mock.apiBase : mock.toolboxBase;
+          const resp = await fetch(`${base}${req.path}`, {
+            method: req.method,
+            headers: {
+              Authorization: `Bearer ${mock.token}`,
+              ...(req.headers ?? {}),
+            },
+            tls: { ca: Bun.file(mock.caPath) },
+          } as RequestInit);
+          const text = await resp.text();
+          return {
+            status: resp.status,
+            headers: [...resp.headers.entries()],
+            body: new TextEncoder().encode(text),
+            text: () => text,
+            json: <T>() => JSON.parse(text) as T,
+            header: (name: string) => resp.headers.get(name) ?? undefined,
+          };
+        },
+      } as unknown as Net;
+      const clock = { now: () => new Date("2026-12-09T22:00:00Z"), isManual: () => true };
+      const readCx = { instance: "daytona", clock, signal: new AbortController().signal };
+
+      const inst = await app.spec.configure({ region: "eu" }, { instance: "daytona", clock, net: realNet });
+      const identity = await inst.accountIdentity!(readCx);
+      expect(identity).toEqual({ kind: "daytona", accountId: "org_live_key_123" });
+
+      const econ = await inst.economics!(readCx);
+      expect(econ.source).toBe("api");
+      expect(econ.billing_model).toBe("payg");
+      expect(econ.allowance).toBeUndefined();
+      expect(econ.quotas?.can_start).toBe(true);
+      expect(econ.quotas?.saved_snapshots).toEqual({ used: 4, limit: 30, remaining: 26 });
+      expect(econ.tiers.find((t) => t.size === "large")?.available).toBe(false);
+      expect(econ.tiers.find((t) => t.size === "medium")?.available).toBe(true);
+      expect(econ.notes).toContain("eu quota 2/10 vCPU, 2/6 GiB RAM, 5/30 GiB disk");
+
+      const creditInst = await app.spec.configure(
+        { region: "eu", size: "small", prepaid_credit_usd: 199.49 },
+        { instance: "daytona", clock, net: realNet },
+      );
+      const creditEcon = await creditInst.economics!(readCx);
+      expect(creditEcon.billing_model).toBe("included_pool");
+      expect(creditEcon.allowance?.included_remaining_usd).toBe(199.49);
+      expect(creditEcon.notes).toContain("prepaid credit configured ($199.49)");
+    } finally {
+      await mock.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("marks can_start false when Daytona region CPU or memory quota is exhausted", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "daytona-quota-"));
+    const mock = await startMockDaytona(dir, 0, {
+      organizationsStatus: 401,
+      orgUsage: {
+        regionUsage: [
+          {
+            regionId: "eu",
+            sandboxClass: "container",
+            totalCpuQuota: 4,
+            totalMemoryQuota: 4,
+            totalDiskQuota: 30,
+            currentCpuUsage: 4,
+            currentMemoryUsage: 2,
+            currentDiskUsage: 5,
+          },
+        ],
+        totalSnapshotQuota: 30,
+        currentSnapshotUsage: 0,
+      },
+    });
+    try {
+      const app = createDaytonaProvider({
+        apiBase: mock.apiBase,
+        toolboxEuBase: mock.toolboxBase,
+        toolboxUsBase: mock.toolboxBase,
+      });
+      const realNet = {
+        async http(dest: string, req: { method: string; path: string; headers?: Record<string, string> }): Promise<HttpResponse> {
+          const base = dest === "daytona-api" ? mock.apiBase : mock.toolboxBase;
+          const resp = await fetch(`${base}${req.path}`, {
+            method: req.method,
+            headers: {
+              Authorization: `Bearer ${mock.token}`,
+              ...(req.headers ?? {}),
+            },
+            tls: { ca: Bun.file(mock.caPath) },
+          } as RequestInit);
+          const text = await resp.text();
+          return {
+            status: resp.status,
+            headers: [...resp.headers.entries()],
+            body: new TextEncoder().encode(text),
+            text: () => text,
+            json: <T>() => JSON.parse(text) as T,
+            header: (name: string) => resp.headers.get(name) ?? undefined,
+          };
+        },
+      } as unknown as Net;
+      const clock = { now: () => new Date("2026-12-09T22:00:00Z"), isManual: () => true };
+      const inst = await app.spec.configure({ region: "eu", size: "small" }, { instance: "daytona", clock, net: realNet });
+      const econ = await inst.economics!({ instance: "daytona", clock, signal: new AbortController().signal });
+      expect(econ.quotas?.can_start).toBe(false);
+      expect(econ.quotas?.start_blocked_reason).toContain("CPU quota exhausted");
+    } finally {
+      await mock.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   test("run() splits stdout and stderr cleanly over merged toolbox execute", async () => {

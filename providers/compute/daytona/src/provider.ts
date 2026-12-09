@@ -155,6 +155,27 @@ export interface DaytonaConfig {
   expose_ports?: number[];
   max_memory_mib?: number;
   benchmark_history_path?: string;
+  /** Optional user-declared prepaid Daytona credit balance in USD (Daytona's billing wallet is not exposed to API keys). */
+  prepaid_credit_usd?: number;
+}
+
+interface DaytonaRegionUsage {
+  regionId?: string;
+  sandboxClass?: string;
+  totalCpuQuota?: number;
+  totalMemoryQuota?: number;
+  totalDiskQuota?: number;
+  currentCpuUsage?: number;
+  currentMemoryUsage?: number;
+  currentDiskUsage?: number;
+}
+
+interface DaytonaOrgUsage {
+  regionUsage?: DaytonaRegionUsage[];
+  totalSnapshotQuota?: number;
+  currentSnapshotUsage?: number;
+  totalVolumeQuota?: number;
+  currentVolumeUsage?: number;
 }
 
 export interface DaytonaHostedPort {
@@ -323,6 +344,7 @@ class DaytonaInstance implements ComputeInstance {
   /** Name -> {id, toolbox destination} for sandboxes last seen running; a subset of `sandboxCache`. */
   private readonly runningCache = new Map<string, { id: string; dest: string }>();
   private readonly sandboxCache: EventualConsistencyCache<DaytonaSandbox, SandboxLookupContext>;
+  private cachedOrgId?: string;
 
   constructor(
     private readonly instanceId: string,
@@ -366,9 +388,27 @@ class DaytonaInstance implements ComputeInstance {
     });
   }
 
-  async accountIdentity(cx: ReadContext): Promise<AccountIdentity | undefined> {
+  private async resolveOrganizationId(signal?: AbortSignal): Promise<string | undefined> {
+    if (this.cachedOrgId) return this.cachedOrgId;
     try {
-      const res = await this.net.http(DEST_API, { method: "GET", path: "/organizations", timeoutMs: 10_000, signal: cx.signal });
+      const res = await this.net.http(DEST_API, { method: "GET", path: "/api-keys/current", timeoutMs: 10_000, signal });
+      if (res.status === 200) {
+        const raw = parseUpstreamJson<{ organizationId?: string }>(res, {
+          provider: "daytona",
+          action: "inventory",
+          isWrite: false,
+        });
+        const orgId = raw.organizationId?.trim();
+        if (orgId) {
+          this.cachedOrgId = orgId;
+          return orgId;
+        }
+      }
+    } catch {
+      // Fall back to /organizations below.
+    }
+    try {
+      const res = await this.net.http(DEST_API, { method: "GET", path: "/organizations", timeoutMs: 10_000, signal });
       if (res.status === 200) {
         const raw = parseUpstreamJson<Array<{ id?: string }> | { id?: string; items?: Array<{ id?: string }>; organizations?: Array<{ id?: string }> }>(res, {
           provider: "daytona",
@@ -377,11 +417,40 @@ class DaytonaInstance implements ComputeInstance {
         });
         const first = Array.isArray(raw) ? raw[0] : Array.isArray(raw.items) ? raw.items[0] : Array.isArray(raw.organizations) ? raw.organizations[0] : raw;
         const orgId = first?.id?.trim();
-        if (orgId) return { kind: "daytona", accountId: orgId };
+        if (orgId) {
+          this.cachedOrgId = orgId;
+          return orgId;
+        }
       }
     } catch {
-      // Fall back to non-secret endpoint + region identifier.
+      // Fall back to non-secret endpoint + region identifier in accountIdentity().
     }
+    return undefined;
+  }
+
+  private async fetchOrgUsage(orgId: string, signal?: AbortSignal): Promise<DaytonaOrgUsage | undefined> {
+    try {
+      const res = await this.net.http(DEST_API, {
+        method: "GET",
+        path: `/organizations/${encodeURIComponent(orgId)}/usage`,
+        headers: { "X-Daytona-Organization-ID": orgId },
+        timeoutMs: 10_000,
+        signal,
+      });
+      if (res.status !== 200) return undefined;
+      return parseUpstreamJson<DaytonaOrgUsage>(res, {
+        provider: "daytona",
+        action: "inventory",
+        isWrite: false,
+      });
+    } catch {
+      return undefined;
+    }
+  }
+
+  async accountIdentity(cx: ReadContext): Promise<AccountIdentity | undefined> {
+    const orgId = await this.resolveOrganizationId(cx.signal);
+    if (orgId) return { kind: "daytona", accountId: orgId };
     try {
       const host = new URL(this.apiBase).host;
       if (host) return { kind: "daytona", accountId: `${host}:${this.config.region ?? "eu"}` };
@@ -1516,27 +1585,108 @@ class DaytonaInstance implements ComputeInstance {
     } catch {
       // Static rate card fallback.
     }
+    const region = this.config.region ?? "eu";
+    const orgId = await this.resolveOrganizationId(cx.signal);
+    const orgUsage = orgId ? await this.fetchOrgUsage(orgId, cx.signal) : undefined;
+    const regionEntries = orgUsage?.regionUsage ?? [];
+    const regionUsage =
+      regionEntries.find((r) => r.regionId === region && r.sandboxClass === "container") ??
+      regionEntries.find((r) => r.regionId === region);
+
+    const cpuQuota = typeof regionUsage?.totalCpuQuota === "number" ? regionUsage.totalCpuQuota : undefined;
+    const cpuUsed = typeof regionUsage?.currentCpuUsage === "number" ? regionUsage.currentCpuUsage : 0;
+    const memQuota = typeof regionUsage?.totalMemoryQuota === "number" ? regionUsage.totalMemoryQuota : undefined;
+    const memUsed = typeof regionUsage?.currentMemoryUsage === "number" ? regionUsage.currentMemoryUsage : 0;
+    const diskQuota = typeof regionUsage?.totalDiskQuota === "number" ? regionUsage.totalDiskQuota : undefined;
+    const diskUsed = typeof regionUsage?.currentDiskUsage === "number" ? regionUsage.currentDiskUsage : 0;
+
     const allTiers: PriceTier[] = (Object.entries(DAYTONA_TIERS) as Array<[DaytonaSize, (typeof DAYTONA_TIERS)[DaytonaSize]]>).map(
-      ([size, spec]) => ({ size, vcpu: spec.vcpu, memory_mib: spec.memory_gib * 1024, running_usd_per_hour: spec.rate, stopped_usd_per_day: spec.stopped_day, available: true }),
+      ([size, spec]) => {
+        let unavailableReason: string | undefined;
+        if (cpuQuota !== undefined && cpuQuota > 0 && spec.vcpu > cpuQuota) {
+          unavailableReason = `requires ${spec.vcpu} vCPU (org ${region} quota ${cpuQuota} vCPU)`;
+        } else if (memQuota !== undefined && memQuota > 0 && spec.memory_gib > memQuota) {
+          unavailableReason = `requires ${spec.memory_gib} GiB RAM (org ${region} quota ${memQuota} GiB)`;
+        }
+        return {
+          size,
+          vcpu: spec.vcpu,
+          memory_mib: spec.memory_gib * 1024,
+          running_usd_per_hour: spec.rate,
+          stopped_usd_per_day: spec.stopped_day,
+          available: !unavailableReason,
+          ...(unavailableReason ? { unavailable_reason: unavailableReason } : {}),
+        };
+      },
     );
     const pinned = this.config.size ? allTiers.filter((t) => t.size === this.config.size) : allTiers;
+    const activeTiers = pinned.length > 0 ? pinned : allTiers;
+
+    let canStart = true;
+    let startBlockedReason: string | undefined;
+    if (regionUsage) {
+      const smallest = activeTiers.reduce((a, b) => (a.vcpu <= b.vcpu ? a : b));
+      const minMemGiB = smallest.memory_mib / 1024;
+      if (cpuQuota !== undefined && cpuQuota - cpuUsed < smallest.vcpu) {
+        canStart = false;
+        startBlockedReason = `${region} CPU quota exhausted (${cpuUsed}/${cpuQuota} vCPU)`;
+      } else if (memQuota !== undefined && memQuota - memUsed < minMemGiB) {
+        canStart = false;
+        startBlockedReason = `${region} memory quota exhausted (${memUsed}/${memQuota} GiB)`;
+      } else if (diskQuota !== undefined && diskQuota > 0 && diskQuota - diskUsed <= 0) {
+        canStart = false;
+        startBlockedReason = `${region} disk quota exhausted (${diskUsed}/${diskQuota} GiB)`;
+      }
+    }
+
+    const prepaidCredit =
+      typeof this.config.prepaid_credit_usd === "number" && Number.isFinite(this.config.prepaid_credit_usd) && this.config.prepaid_credit_usd > 0
+        ? Number(this.config.prepaid_credit_usd.toFixed(2))
+        : undefined;
+
     const notesParts: string[] = [];
     if (this.config.snapshot) notesParts.push(`from ${this.config.snapshot}`);
     if (this.config.auto_stop_minutes) notesParts.push(`ttl ${this.config.auto_stop_minutes}m`);
+    if (regionUsage && cpuQuota !== undefined && memQuota !== undefined && diskQuota !== undefined) {
+      notesParts.push(`${region} quota ${cpuUsed}/${cpuQuota} vCPU, ${memUsed}/${memQuota} GiB RAM, ${diskUsed}/${diskQuota} GiB disk`);
+    }
+    if (prepaidCredit !== undefined) {
+      notesParts.push(`prepaid credit configured ($${prepaidCredit.toFixed(2)})`);
+    }
     const bench = readBenchmarkNote(this.instanceId, { overridePath: this.config.benchmark_history_path, kind: "daytona" });
     if (bench) notesParts.push(bench);
-    notesParts.push("Daytona PAYG ($0.0504/vCPU-h + $0.0162/GiB-h; first 5 GiB disk free; $200 signup credit)");
+    notesParts.push(
+      orgUsage
+        ? "Live quotas from Daytona GET /organizations/{id}/usage ($0.0504/vCPU-h + $0.0162/GiB-h)"
+        : "Daytona PAYG ($0.0504/vCPU-h + $0.0162/GiB-h; first 5 GiB disk free)",
+    );
 
-    const region = this.config.region ?? "eu";
+    const hasSnapshotQuota = typeof orgUsage?.totalSnapshotQuota === "number" && orgUsage.totalSnapshotQuota > 0;
+    const snapUsed = typeof orgUsage?.currentSnapshotUsage === "number" ? orgUsage.currentSnapshotUsage : 0;
+
     return {
       currency: "USD",
-      billing_model: "payg",
-      source: "provider_default",
+      billing_model: prepaidCredit !== undefined ? "included_pool" : "payg",
+      source: orgUsage ? "api" : prepaidCredit !== undefined ? "config_override" : "provider_default",
       as_of: "2026-11-25",
       observed_at: cx.clock.now().toISOString(),
-      tiers: pinned.length > 0 ? pinned : allTiers,
+      tiers: activeTiers,
+      ...(prepaidCredit !== undefined ? { allowance: { included_remaining_usd: prepaidCredit } } : {}),
       data_locality: { region, residency: inferResidencyFromRegion(region) ?? "eu", jurisdiction: "us_entity" },
-      quotas: { active_sandboxes: { used: activeCount, limit: 100, remaining: Math.max(0, 100 - activeCount) }, can_start: true },
+      quotas: {
+        active_sandboxes: { used: activeCount, limit: 100, remaining: Math.max(0, 100 - activeCount) },
+        ...(hasSnapshotQuota
+          ? {
+              saved_snapshots: {
+                used: snapUsed,
+                limit: orgUsage!.totalSnapshotQuota!,
+                remaining: Math.max(0, orgUsage!.totalSnapshotQuota! - snapUsed),
+              },
+            }
+          : {}),
+        can_start: canStart,
+        ...(startBlockedReason ? { start_blocked_reason: startBlockedReason } : {}),
+      },
       notes: notesParts.join(" · "),
     };
   }
@@ -1637,6 +1787,7 @@ export function createDaytonaProvider(
         expose_ports: { type: "array", items: { type: "integer", minimum: 1, maximum: 65535 } },
         max_memory_mib: { type: "integer", minimum: 512, maximum: 65536 },
         benchmark_history_path: { type: "string", minLength: 1 },
+        prepaid_credit_usd: { type: "number", minimum: 0 },
       },
     },
     describe: {
