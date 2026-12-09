@@ -33,6 +33,7 @@ pub const CATEGORY_MACHINE: &str = "machine";
 pub const CATEGORY_DRIFT: &str = "drift";
 pub const CATEGORY_RESOURCE: &str = "resource";
 pub const CATEGORY_PROVIDER: &str = "provider";
+pub const CATEGORY_MODULE: &str = "module";
 pub const CATEGORY_DIAGNOSTIC: &str = "diagnostic";
 
 pub const SEVERITY_CRITICAL: &str = "critical";
@@ -76,6 +77,7 @@ pub struct IssuesInput {
     /// Resources currently confirmed-owned by enrolled federated peers (from peer heartbeats).
     pub peer_owned: BTreeSet<String>,
     pub providers_rows: Vec<Value>,
+    pub modules_rows: Vec<Value>,
     pub peer_names: BTreeMap<String, String>,
 }
 
@@ -165,6 +167,7 @@ pub async fn issues_page(
         mut readiness_page,
         ownership_page,
         providers_page,
+        mut modules_page,
         mut peers_page,
     ) = tokio::join!(
         read_optional_view(daemon, reader, &query.context, "machines"),
@@ -173,10 +176,14 @@ pub async fn issues_page(
         read_optional_view(daemon, reader, &query.context, "readiness"),
         read_optional_view(daemon, reader, &query.context, sw_kernel::ledger::VIEW),
         read_optional_view(daemon, reader, &query.context, "providers"),
+        read_optional_view(daemon, reader, &query.context, sw_kernel::bundle::VIEW),
         read_optional_view(daemon, reader, &query.context, "peers"),
     );
 
     if !all_contexts && let Some(page) = machines_page.as_mut() {
+        crate::views::filter_rows_for_context(&mut page.rows, &query.context);
+    }
+    if !all_contexts && let Some(page) = modules_page.as_mut() {
         crate::views::filter_rows_for_context(&mut page.rows, &query.context);
     }
     if let Some(page) = readiness_page.as_mut() {
@@ -217,6 +224,7 @@ pub async fn issues_page(
         ownership_unaccounted: extract_unaccounted(ownership_page.as_ref()),
         peer_owned: daemon.peer_owned_resources().into_keys().collect(),
         providers_rows: providers_page.map(|p| p.rows).unwrap_or_default(),
+        modules_rows: modules_page.map(|p| p.rows).unwrap_or_default(),
         peer_names: extract_peer_names(peers_page.as_ref()),
     };
 

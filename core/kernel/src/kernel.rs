@@ -3770,12 +3770,7 @@ fn view(core: &Core, request: ViewRequest, now: Timestamp) -> Result<ViewPage, R
             crate::ask::rows(core, &request.context),
             &request,
         ),
-        crate::bundle::VIEW if core.modules.enabled => page(
-            core,
-            crate::bundle::VIEW,
-            core.modules.rows(core.records.values(), &core.registry),
-            &request,
-        ),
+        crate::bundle::VIEW if core.modules.enabled => crate::bundle_view::page(core, &request),
         crate::describe::VIEW => crate::describe::page(core, &request, now),
         crate::resume::VIEW => crate::resume::page(core, &request),
         crate::notify::VIEW => match core.router.as_ref() {

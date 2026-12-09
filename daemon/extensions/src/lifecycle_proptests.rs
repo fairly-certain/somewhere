@@ -349,6 +349,7 @@ fn build_fixture(root: &Path, shared: &SharedBundles) -> Fixture {
         BTreeMap::new(),
         BTreeMap::new(),
         Roles::default(),
+        Vec::new(),
         DaemonSlot::default(),
     )
     .expect("new_with_runtime");

@@ -285,12 +285,26 @@ fn prepare_target_tmp_dir(
             && let Some(existing_exe) = reusable_exe.as_deref()
             && std::fs::hard_link(existing_exe, &to).is_ok()
         {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&to, std::fs::Permissions::from_mode(0o555));
             continue;
         }
         let bytes = std::fs::read(&from)
             .map_err(|e| failed(ROLLED_BACK, format!("read {}: {e}", from.display())))?;
         write_atomic(&to, &bytes)?;
-        let _ = std::fs::set_permissions(&to, meta.permissions());
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // Committed generation payload files are read-only (0o555 executable, 0o444 data)
+            // so accidental direct overwrites fail with EACCES while `.classes/` stays writable.
+            let mode = if Some(name.as_os_str()) == staged_exe_name
+                || (meta.permissions().mode() & 0o111) != 0
+            {
+                0o555
+            } else {
+                0o444
+            };
+            let _ = std::fs::set_permissions(&to, std::fs::Permissions::from_mode(mode));
+        }
     }
     Ok(())
 }

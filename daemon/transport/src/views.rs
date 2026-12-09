@@ -246,6 +246,25 @@ async fn export_page(daemon: &Daemon, query: &Query) -> Result<ViewPage, Refusal
     })
 }
 
+/// What the `readiness` View says at the moment it is read, beside what its checks last
+/// read. A check is a recurring read, and below the store's floor every recurring read holds
+/// (F51), so the composition brings the checklist to the moment of the read: a step its
+/// check cannot read while it fails, such as the store's disk headroom, and the age of every
+/// step that waits for room.
+pub trait Readiness: Send + Sync + std::fmt::Debug {
+    /// Brings `steps`, every readiness row as the contract writes it, to `now`.
+    fn at(&self, steps: &mut Vec<Value>, now: jiff::Timestamp);
+    /// Live checked-condition rows (`ConditionRow` JSON) for failed modules in `ctx`.
+    fn module_conditions(
+        &self,
+        _ctx: &sw_kernel::ContextId,
+        _all: bool,
+        _now: jiff::Timestamp,
+    ) -> Vec<Value> {
+        Vec::new()
+    }
+}
+
 /// Reads one View for `reader` and records the read on its grant when it is a run's. The
 /// answer is the View as the contract writes it, the `readiness` View brought to the moment
 /// of the read by `live` when the composition gives one.
@@ -329,6 +348,29 @@ pub async fn read(
                 live,
                 daemon.now(),
             );
+        }
+        if query.name == "conditions"
+            && let Some(live) = live
+        {
+            let extra = live.module_conditions(&query.context, all_contexts, daemon.now());
+            if !extra.is_empty() {
+                let mut seen: std::collections::BTreeSet<String> = page
+                    .rows
+                    .iter()
+                    .filter_map(|r| r.pointer("/condition/digest").and_then(Value::as_str))
+                    .map(str::to_owned)
+                    .collect();
+                for row in extra {
+                    let digest = row
+                        .pointer("/condition/digest")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    if digest.is_empty() || seen.insert(digest) {
+                        page.rows.push(row);
+                    }
+                }
+            }
         }
         if query.name == "peers" {
             crate::mapping::peers(&mut page);

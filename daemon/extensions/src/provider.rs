@@ -301,12 +301,21 @@ pub(crate) fn providers_from_roots(
     ceilings: &crate::scope::Ceilings,
 ) -> Providers {
     let loaded = installed::load_from_roots(roots, ceilings);
+    providers_from_loaded(&loaded, forbidden)
+}
+
+/// Builds [`Providers`] from an already-scanned [`installed::LoadedBundles`] snapshot so boot
+/// scans bundle roots once (`P5`).
+pub(crate) fn providers_from_loaded(
+    loaded: &installed::LoadedBundles,
+    forbidden: Forbidden,
+) -> Providers {
     let mut selected: BTreeMap<String, installed::Installed> = BTreeMap::new();
-    for inst in loaded.installed {
+    for inst in &loaded.installed {
         let id = inst.manifest.id().to_owned();
         let is_cur = loaded.current.get(&id) == Some(&inst.generation);
         if is_cur || !selected.contains_key(&id) {
-            selected.insert(id, inst);
+            selected.insert(id, inst.clone());
         }
     }
     let mut defaults = BTreeMap::new();

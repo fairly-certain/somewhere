@@ -6,8 +6,8 @@ use serde_json::Value;
 use sw_kernel::{CoverageStatus, Freshness};
 
 use super::signals::{
-    bool_field, collect_alert_issues, collect_provider_issues, collect_readiness_issues,
-    merge_issues, non_empty,
+    bool_field, collect_alert_issues, collect_module_issues, collect_provider_issues,
+    collect_readiness_issues, merge_issues, non_empty,
 };
 use super::{
     CATEGORY_DRIFT, CATEGORY_HOST, CATEGORY_MACHINE, CATEGORY_RESOURCE, IssueRow, IssuesInput,
@@ -156,6 +156,7 @@ pub fn derive_issues(input: &IssuesInput) -> Vec<IssueRow> {
     );
     collect_readiness_issues(&input.readiness_rows, &mut raw);
     collect_provider_issues(input, &mut raw);
+    collect_module_issues(&input.modules_rows, &mut raw);
 
     merge_issues(raw)
 }

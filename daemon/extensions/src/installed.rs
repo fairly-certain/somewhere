@@ -124,7 +124,7 @@ pub fn is_digest_dir_name(name: &str) -> bool {
 pub(crate) fn is_host_control_entry(name: &str) -> bool {
     matches!(
         name,
-        CURRENT | ".previous" | ".previous.next" | ".previous.old"
+        CURRENT | ".previous" | ".previous.next" | ".previous.old" | ".classes"
     ) || name.ends_with(".upgrade.tmp")
         || name.starts_with(".current.restore.")
         || name
@@ -615,7 +615,7 @@ pub fn load(dir: &Path) -> (Vec<Installed>, Vec<ExtensionError>) {
 }
 
 /// Result of scanning one or more bundle store roots in precedence order.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct LoadedBundles {
     /// Every valid installed bundle generation across all roots (deduped by generation digest).
     pub installed: Vec<Installed>,

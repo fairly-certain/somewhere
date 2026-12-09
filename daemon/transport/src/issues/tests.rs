@@ -267,3 +267,60 @@ fn peer_owned_cloud_resource_suppresses_local_unaccounted_and_never_leaks_to_rem
         "genuinely unowned boat/rogue-box must still raise unaccounted warning: {issues:?}"
     );
 }
+
+#[test]
+fn failed_module_rows_emit_remediation_issues_with_context_scoping() {
+    let input = IssuesInput {
+        modules_rows: vec![
+            json!({
+                "bundle": "vsware",
+                "state": "failed",
+                "context": "vsware",
+                "reason": "SW_EXTENSION_DIGEST",
+                "detail": "executable digest mismatch"
+            }),
+            json!({
+                "bundle": "third-party",
+                "state": "failed",
+                "reason": "SW_EXTENSION_SIGNATURE",
+                "detail": "signature verification failed"
+            }),
+            json!({
+                "bundle": "healthy-pack",
+                "state": "ready"
+            }),
+        ],
+        ..IssuesInput::default()
+    };
+    let issues = derive_issues(&input);
+    assert_eq!(
+        issues.len(),
+        2,
+        "only failed modules emit issues: {issues:?}"
+    );
+    let vs = issues
+        .iter()
+        .find(|i| i.id == "module:vsware:vsware:start-failed")
+        .expect("context-scoped vsware issue");
+    assert_eq!(vs.category, CATEGORY_MODULE);
+    assert_eq!(vs.context.as_deref(), Some("vsware"));
+    assert!(
+        vs.hint
+            .as_deref()
+            .is_some_and(|h| h.contains("sw admin bundle update vsware")),
+        "unexpected hint: {:?}",
+        vs.hint
+    );
+    let tp = issues
+        .iter()
+        .find(|i| i.id == "module:third-party:start-failed")
+        .expect("default-context signature issue");
+    assert!(tp.context.is_none());
+    assert!(
+        tp.hint
+            .as_deref()
+            .is_some_and(|h| h.contains("sw admin bundle install")),
+        "unexpected hint: {:?}",
+        tp.hint
+    );
+}

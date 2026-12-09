@@ -180,7 +180,9 @@ pub struct Modules {
     /// hot-upgrade so multi-generation stores select `.current` deterministically.
     pub(crate) active_generations: RwLock<BTreeMap<String, Digest<BundleKind>>>,
     /// Last started Generation per `(bundle_id, ContextId)`, persisted for exact restore.
-    pub(crate) context_generations: Mutex<BTreeMap<(String, ContextId), Digest<BundleKind>>>,
+    pub(crate) context_generations: crate::lifecycle_ext::ContextGenerations,
+    /// Boot-scan failure inventory and per-context failed-start input fingerprints (Phase 4).
+    pub(crate) repair: crate::repair::RepairState,
     /// Provider bundle IDs with a hot-upgrade currently in flight, preventing concurrent
     /// starts from racing with the swap.
     pub(crate) upgrading_bundles: Mutex<BTreeSet<String>>,
@@ -212,6 +214,7 @@ pub(crate) fn failed(reason: Reason, message: impl Into<String>) -> EffectError 
 }
 
 impl Modules {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new_with_runtime(
         mut settings: Settings,
         installed: Vec<Installed>,
@@ -219,6 +222,7 @@ impl Modules {
         bundle_settings: BTreeMap<String, Value>,
         context_bundle_settings: BTreeMap<ContextId, BTreeMap<String, Value>>,
         roles: crate::roles::Roles,
+        boot_failures: Vec<sw_kernel::bundle::BundleFailure>,
         slot: DaemonSlot,
     ) -> Result<Arc<Modules>, ExtensionError> {
         let claims = settings.claim_types.as_ref();
@@ -265,13 +269,20 @@ impl Modules {
                 return Err(ExtensionError::Duplicate(reference));
             }
         }
-        let context_generations = crate::lifecycle_ext::load_context_generations(&settings.work);
+        let context_generations = crate::lifecycle_ext::ContextGenerations::load(&settings.work);
+        let repair = crate::repair::RepairState::new(&settings.work, boot_failures);
+        let limit = || {
+            Arc::new(tokio::sync::Semaphore::new(
+                crate::startup::STARTUP_CONCURRENCY,
+            ))
+        };
         let modules = Arc::new_cyclic(|me| Modules {
             me: me.clone(),
             settings,
             offered: RwLock::new(offered),
             active_generations: RwLock::new(active_generations),
-            context_generations: Mutex::new(context_generations),
+            context_generations,
+            repair,
             upgrading_bundles: Mutex::default(),
             bundle_settings,
             context_bundle_settings,
@@ -286,12 +297,8 @@ impl Modules {
             cleared: std::sync::Once::new(),
             slot,
             tasks: Mutex::new(tokio::task::JoinSet::new()),
-            startup_limit: Arc::new(tokio::sync::Semaphore::new(
-                crate::startup::STARTUP_CONCURRENCY,
-            )),
-            grant_limit: Arc::new(tokio::sync::Semaphore::new(
-                crate::startup::STARTUP_CONCURRENCY,
-            )),
+            startup_limit: limit(),
+            grant_limit: limit(),
         });
         modules.bind_role_wakes();
         Ok(modules)
@@ -316,21 +323,8 @@ impl Modules {
     pub(crate) fn work(&self) -> std::path::PathBuf {
         let own = std::process::id().to_string();
         let work = &self.settings.work;
-        self.cleared.call_once(|| {
-            let Ok(entries) = std::fs::read_dir(work) else {
-                return;
-            };
-            for entry in entries.flatten() {
-                let name = entry.file_name();
-                let name = name.to_string_lossy();
-                if name == own || name.starts_with(crate::lifecycle_ext::CONTEXT_GENERATIONS_FILE) {
-                    continue;
-                }
-                if let Err(error) = std::fs::remove_dir_all(entry.path()) {
-                    tracing::warn!(path = %entry.path().display(), %error, "an earlier process's working directories were not removed");
-                }
-            }
-        });
+        self.cleared
+            .call_once(|| crate::repair::clear_stale_work_dirs(work, &own));
         work.join(own)
     }
 
@@ -791,6 +785,10 @@ impl BundleSource for Modules {
                 None
             }
         }
+    }
+
+    fn boot_failures(&self) -> Vec<sw_kernel::bundle::BundleFailure> {
+        self.collect_boot_failures()
     }
 }
 

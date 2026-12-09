@@ -584,7 +584,6 @@ async fn p0_i2_i6_hung_ticket_role_degrades_within_budget_with_unavailable_cover
 /// (reproducing the `m.last == None` drop at `core/kernel/src/bundle.rs:685`), `modules` View
 /// must still expose a `failed` row naming the bundle and reason.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "bundle-role-resilience P0: un-ignore in Phase 4 (I4)"]
 async fn p0_i4_failed_module_remains_visible_in_modules_view_after_digest_change() {
     let dir = tempfile::tempdir().expect("tempdir");
     let bundles_dir = dir.path().join("bundles");
@@ -649,7 +648,6 @@ async fn p0_i4_failed_module_remains_visible_in_modules_view_after_digest_change
 /// valid original bytes (same Generation digest) must allow `restore()` on reopen to bring the
 /// module back to `ready` with no manual start.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "bundle-role-resilience P0: un-ignore in Phase 4 (I5)"]
 async fn p0_i5_same_digest_repair_self_heals_on_restore() {
     let dir = tempfile::tempdir().expect("tempdir");
     let bundles_dir = dir.path().join("bundles");
@@ -693,6 +691,221 @@ async fn p0_i5_same_digest_repair_self_heals_on_restore() {
     );
     reopened.daemon.stop();
     let _ = reopened.thread.join();
+}
+
+/// Phase 4 (I5): An unchanged tampered bundle must spend ZERO restore retries on reopen.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn p4_unchanged_tampered_bundle_spends_zero_restore_retries() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bundles_dir = dir.path().join("bundles");
+    let (manifest_text, schemas_text) = ticket_pack_manifest("p4-no-retry", "youtrack", false);
+    let manifest_digest = sw_digest::digest::<sw_digest::Bundle>(&manifest_text).expect("digest");
+    let good_exe = ticket_pack_script(
+        "p4-no-retry",
+        "youtrack",
+        &manifest_digest.to_string(),
+        false,
+    );
+    let exe_path = stage_bundle(
+        &bundles_dir,
+        "p4-no-retry",
+        &manifest_text,
+        &schemas_text,
+        &good_exe,
+    );
+    std::fs::write(&exe_path, b"#!/bin/sh\necho bad\n").expect("tamper");
+
+    let (started, _ext, _sock) = open_p0_daemon(dir.path(), &bundles_dir, false);
+    let failed_op = run_intent(
+        &started.daemon,
+        "start-fail-unchanged",
+        bundle::START,
+        json!({"bundle": "p4-no-retry"}),
+        ContextId::default(),
+    )
+    .await;
+    assert!(matches!(
+        failed_op.state,
+        OperationState::Settled(Terminal::Failed(_))
+    ));
+    started.daemon.stop();
+    let _ = started.thread.join();
+
+    // Reopen WITHOUT repairing the tampered bytes -> restore() must schedule 0 retries.
+    let (reopened, ext2, _sock2) = open_p0_daemon(dir.path(), &bundles_dir, false);
+    let scheduled = ext2.restore(&reopened.daemon).await;
+    assert!(
+        !scheduled.iter().any(|(id, _)| id == "p4-no-retry"),
+        "I5: unchanged SW_EXTENSION_DIGEST bundle must consume zero retries, got {scheduled:?}"
+    );
+    reopened.daemon.stop();
+    let _ = reopened.thread.join();
+}
+
+/// Phase 4 (I4): An all-invalid boot bundle still constructs `Modules` and appears in `modules`
+/// View without leaking host paths; a Context B failure is visible in Context B's `modules`,
+/// `issues`, and `ConditionRow` while remaining completely invisible to Context A.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn p4_all_invalid_boot_bundle_visible_and_context_failure_opaque() {
+    // Part A: all-invalid boot bundle directory (zero valid bundles installed).
+    let dir_bad = tempfile::tempdir().expect("tempdir");
+    let bad_bundles = dir_bad.path().join("bundles");
+    std::fs::create_dir_all(bad_bundles.join("broken-pack")).expect("mkdir");
+    std::fs::write(
+        bad_bundles.join("broken-pack").join("manifest.json"),
+        b"{not json",
+    )
+    .expect("write bad manifest");
+
+    let (started_bad, _ext_bad, _sock_bad) = open_p0_daemon(dir_bad.path(), &bad_bundles, false);
+    let bad_page = started_bad
+        .daemon
+        .view(ViewRequest {
+            view: bundle::VIEW.into(),
+            ..ViewRequest::default()
+        })
+        .await
+        .expect("modules view must stay enabled when all bundles fail boot scan");
+    let bad_row = bad_page
+        .rows
+        .iter()
+        .find(|r| r["bundle"] == "broken-pack")
+        .expect("broken-pack must appear in modules View");
+    assert_eq!(bad_row["state"], json!("failed"));
+    assert_eq!(bad_row["boot_failure"], json!(true));
+    assert!(
+        !bad_row["detail"]
+            .as_str()
+            .unwrap_or("")
+            .contains(&bad_bundles.to_string_lossy().to_string()),
+        "raw host bundle root path must not leak in modules View: {bad_row:?}"
+    );
+    started_bad.daemon.stop();
+    let _ = started_bad.thread.join();
+
+    // Part B: Context B start failure is visible to Context B and invisible to Context A.
+    let dir_ctx = tempfile::tempdir().expect("tempdir");
+    let bundles_dir = dir_ctx.path().join("bundles");
+    let (manifest_text, schemas_text) = ticket_pack_manifest("ctx-b-pack", "youtrack", false);
+    let manifest_digest = sw_digest::digest::<sw_digest::Bundle>(&manifest_text).expect("digest");
+    let exe = ticket_pack_script(
+        "ctx-b-pack",
+        "youtrack",
+        &manifest_digest.to_string(),
+        false,
+    );
+    let exe_path = stage_bundle(
+        &bundles_dir,
+        "ctx-b-pack",
+        &manifest_text,
+        &schemas_text,
+        &exe,
+    );
+    std::fs::write(&exe_path, b"#!/bin/sh\necho bad\n").expect("tamper");
+
+    let (started, ext, _sock) = open_p0_daemon(dir_ctx.path(), &bundles_dir, false);
+    let ctx_a: ContextId = "ctx-a".parse().expect("ctx-a");
+    let ctx_b: ContextId = "ctx-b".parse().expect("ctx-b");
+    let failed_b = run_intent(
+        &started.daemon,
+        "start-fail-ctx-b",
+        bundle::START,
+        json!({"bundle": "ctx-b-pack"}),
+        ctx_b.clone(),
+    )
+    .await;
+    assert!(matches!(
+        failed_b.state,
+        OperationState::Settled(Terminal::Failed(_))
+    ));
+
+    let principal: Principal = "p4@host".parse().expect("principal");
+    let page_a = started
+        .daemon
+        .view(ViewRequest {
+            view: bundle::VIEW.into(),
+            principal: Some(principal.clone()),
+            context: ctx_a.clone(),
+            ..ViewRequest::default()
+        })
+        .await
+        .expect("modules view ctx-a");
+    assert!(
+        !page_a.rows.iter().any(|r| r["bundle"] == "ctx-b-pack"),
+        "I4 tenant opacity: Context A must not see Context B failure: {:?}",
+        page_a.rows
+    );
+
+    let page_b = started
+        .daemon
+        .view(ViewRequest {
+            view: bundle::VIEW.into(),
+            principal: Some(principal),
+            context: ctx_b.clone(),
+            ..ViewRequest::default()
+        })
+        .await
+        .expect("modules view ctx-b");
+    let row_b = page_b
+        .rows
+        .iter()
+        .find(|r| r["bundle"] == "ctx-b-pack")
+        .expect("Context B must see its own failed module");
+    assert_eq!(row_b["state"], json!("failed"));
+    assert_eq!(row_b["reason"], json!("SW_EXTENSION_DIGEST"));
+
+    // Verify `issues` View derivation emits module:ctx-b-pack:ctx-b:start-failed for Context B
+    // and nothing for Context A.
+    let issues_a = sw_transport::issues::derive_issues(&sw_transport::issues::IssuesInput {
+        modules_rows: page_a.rows,
+        ..Default::default()
+    });
+    assert!(issues_a.is_empty());
+    let issues_b = sw_transport::issues::derive_issues(&sw_transport::issues::IssuesInput {
+        modules_rows: page_b.rows,
+        ..Default::default()
+    });
+    assert!(
+        issues_b
+            .iter()
+            .any(|i| i.id == "module:ctx-b-pack:ctx-b:start-failed"
+                && i.hint
+                    .as_deref()
+                    .is_some_and(|h| h.contains("sw admin bundle update"))),
+        "expected module issue for ctx-b, got {issues_b:?}"
+    );
+
+    // Verify genuine ConditionRow projection via Live Readiness is scoped to Context B only.
+    let live = sw_swd_live(&dir_ctx.path().join("p0.db"), &ext, &started.daemon);
+    let conds_a =
+        sw_transport::Readiness::module_conditions(&live, &ctx_a, false, SystemClock.now());
+    assert!(
+        conds_a.is_empty(),
+        "Context A must see zero Context B conditions"
+    );
+    let conds_b =
+        sw_transport::Readiness::module_conditions(&live, &ctx_b, false, SystemClock.now());
+    assert_eq!(conds_b.len(), 1);
+    let parsed: sw_conditions::ConditionRow =
+        serde_json::from_value(conds_b[0].clone()).expect("genuine ConditionRow");
+    assert_eq!(parsed.holds, sw_conditions::Holds::False);
+    assert_eq!(parsed.scope, "ctx-b");
+    assert_eq!(parsed.observer.instance, "ctx-b-pack");
+
+    started.daemon.stop();
+    let _ = started.thread.join();
+}
+
+fn sw_swd_live(
+    store_path: &Path,
+    ext: &sw_extensions::Extensions,
+    daemon: &sw_core::Daemon,
+) -> swd::readiness::Live {
+    swd::readiness::Live::new(swd::readiness::Store {
+        path: store_path.to_path_buf(),
+        gauge: swd::space::gauge(),
+    })
+    .with_extensions(ext.clone(), daemon.info().id.to_string())
 }
 
 /// Phase 0 / Test 6 (I7): `tickets.snapshots.observe.v1` must refresh referenced tickets across

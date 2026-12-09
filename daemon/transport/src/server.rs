@@ -57,17 +57,7 @@ pub trait Fleet: Send + Sync + std::fmt::Debug {
     }
 }
 
-/// What the `readiness` View says at the moment it is read, beside what its checks last
-/// read. A check is a recurring read, and below the store's floor every recurring read holds
-/// (F51), so the composition brings the checklist to the moment of the read: a step its
-/// check cannot read while it fails, such as the store's disk headroom, and the age of every
-/// step that waits for room.
-pub trait Readiness: Send + Sync + std::fmt::Debug {
-    /// Brings `steps`, every readiness row as the contract writes it, to `now`.
-    fn at(&self, steps: &mut Vec<Value>, now: jiff::Timestamp);
-}
-
-pub use crate::views::heartbeat_at;
+pub use crate::views::{Readiness, heartbeat_at};
 
 /// What every stream of one transport shares: the encoded frames, the raw output slots and
 /// the bounds.

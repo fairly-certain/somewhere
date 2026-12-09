@@ -119,12 +119,32 @@ pub struct Offered {
     pub digest: Digest<BundleKind>,
 }
 
+/// A scoped bundle failure observed outside a succeeded lifecycle transition (such as a
+/// malformed boot-rejected install or a Context-scoped start refusal).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BundleFailure {
+    pub bundle: String,
+    pub context: Option<crate::context::ContextId>,
+    pub attempted_digest: Option<String>,
+    pub running_digest: Option<String>,
+    pub input_revision: Option<String>,
+    pub reason: Reason,
+    pub detail: String,
+    pub since: Timestamp,
+    pub attempts: u32,
+}
+
 /// The bundles this daemon can run: the compiled ones and the ones installed beside its
 /// configuration. A source builds a Generation's declarations when the kernel asks, at a
 /// start's admission and when its result is folded.
 pub trait BundleSource: Send + Sync + fmt::Debug {
     fn offered(&self) -> Vec<Offered>;
     fn bundle(&self, digest: &Digest<BundleKind>) -> Option<Bundle>;
+    /// Scoped boot-scan or runtime failure records surfaced in the `modules` View without
+    /// fabricating fake lifecycle `OperationId`s.
+    fn boot_failures(&self) -> Vec<BundleFailure> {
+        Vec::new()
+    }
 }
 
 /// The built-in bundle: the digest of the manifest the composition root generates from its
@@ -251,7 +271,7 @@ pub(crate) enum ModuleAt {
 }
 
 impl ModuleAt {
-    fn name(&self) -> &'static str {
+    pub(crate) fn name(&self) -> &'static str {
         match self {
             ModuleAt::Declared => "declared",
             ModuleAt::Ready(_) => "ready",
@@ -334,15 +354,19 @@ pub(crate) struct Listed {
 pub(crate) struct Module {
     pub(crate) at: ModuleAt,
     /// The Generation the row last named, kept once a module is uninstalled.
-    last: Option<Loaded>,
-    generation: u64,
-    registry: u64,
-    operation: OperationId,
-    changed_at: Timestamp,
-    previous: Option<Digest<BundleKind>>,
-    reason: Option<String>,
-    detail: Option<String>,
-    isolation: Option<Value>,
+    pub(crate) last: Option<Loaded>,
+    /// The Generation digest a failed start attempted, preserved even when no longer offered.
+    pub(crate) attempted_digest: Option<Digest<BundleKind>>,
+    /// Non-default Context scoping a Context-private module row; `None` for shared/default rows.
+    pub(crate) context: Option<crate::context::ContextId>,
+    pub(crate) generation: u64,
+    pub(crate) registry: u64,
+    pub(crate) operation: OperationId,
+    pub(crate) changed_at: Timestamp,
+    pub(crate) previous: Option<Digest<BundleKind>>,
+    pub(crate) reason: Option<String>,
+    pub(crate) detail: Option<String>,
+    pub(crate) isolation: Option<Value>,
 }
 
 /// Every module the log has changed, the Generations upgrades replaced, the registry moves
@@ -537,6 +561,8 @@ impl Modules {
         let mut module = module.unwrap_or(Module {
             at: ModuleAt::Declared,
             last: None,
+            attempted_digest: None,
+            context: None,
             generation: 0,
             registry: 0,
             operation: record.id,
@@ -546,6 +572,7 @@ impl Modules {
             detail: None,
             isolation: None,
         });
+        module.context = (!record.context.is_default()).then(|| record.context.clone());
         let restarting = self.restarting.remove(&id);
         let mut at_now = std::mem::replace(&mut module.at, ModuleAt::Declared);
         let mut moved = false;
@@ -581,6 +608,7 @@ impl Modules {
                             .get("module")
                             .and_then(|m| m.get("isolation"))
                             .cloned();
+                        module.attempted_digest = None;
                     }
                     _ => {
                         at_now = at_now.failed();
@@ -597,10 +625,23 @@ impl Modules {
                     at_now = at_now.failed();
                 }
                 // A first start that failed still names the Generation it tried, so the row
-                // says which.
+                // says which (even if that digest is later replaced on disk before reopen).
                 if module.last.is_none() {
                     module.last = self.attempted(&arguments);
                 }
+                module.attempted_digest = arguments
+                    .digest
+                    .as_deref()
+                    .and_then(|d| d.parse::<Digest<BundleKind>>().ok())
+                    .or_else(|| module.last.as_ref().map(|l| l.digest))
+                    .or_else(|| {
+                        self.source.as_ref().and_then(|s| {
+                            s.offered()
+                                .into_iter()
+                                .find(|o| o.id == id)
+                                .map(|o| o.digest)
+                        })
+                    });
                 if let Some(error) = &result.error {
                     module.reason = Some(error.reason.to_string());
                     module.detail = Some(error.message.clone());
@@ -673,68 +714,20 @@ impl Modules {
         source.bundle(&digest).map(Loaded::of)
     }
 
-    /// The `modules` View's rows, the contract's `ModuleRow`, keyed by bundle.
-    pub(crate) fn rows<'a>(
+    pub(crate) fn iter_rows(&self) -> impl Iterator<Item = (&String, &Module)> {
+        self.rows.iter()
+    }
+
+    pub(crate) fn is_restarting(&self, id: &str) -> bool {
+        self.restarting.contains(id)
+    }
+
+    pub(crate) fn is_capability_ready(
         &self,
-        records: impl Iterator<Item = &'a Operation> + Clone,
+        capability: &CapabilityName,
         registry: &Registry,
-    ) -> Vec<Value> {
-        self.rows
-            .iter()
-            .filter_map(|(id, m)| {
-                let last = m.last.as_ref()?;
-                let (version, digest, host, requires) =
-                    (&last.version, last.digest, last.host, &last.requires);
-                let capabilities: Vec<String> =
-                    last.decls.keys().map(ToString::to_string).collect();
-                let in_flight: Vec<String> = records
-                    .clone()
-                    .filter(|r| !r.settled() && r.pinned.bundle == Some(digest))
-                    .map(|r| r.id.to_string())
-                    .collect();
-                let missing: Vec<String> = requires
-                    .iter()
-                    .filter(|r| !self.ready(r, registry))
-                    .map(ToString::to_string)
-                    .collect();
-                let state = if self.restarting.contains(id) && matches!(m.at, ModuleAt::Ready(_)) {
-                    "starting"
-                } else {
-                    m.at.name()
-                };
-                let mut row = json!({
-                    "bundle": id,
-                    "version": version,
-                    "digest": digest.to_string(),
-                    "state": state,
-                    "generation": m.generation,
-                    "registry": m.registry,
-                    "host": host.as_str(),
-                    "capabilities": capabilities,
-                    "requires": requires.iter().map(ToString::to_string).collect::<Vec<_>>(),
-                    "operation": m.operation.to_string(),
-                    "changed_at": m.changed_at.to_string(),
-                });
-                if let Some(map) = row.as_object_mut() {
-                    for (name, value) in [
-                        ("missing", (!missing.is_empty()).then(|| json!(missing))),
-                        (
-                            "in_flight",
-                            (!in_flight.is_empty()).then(|| json!(in_flight)),
-                        ),
-                        ("previous", m.previous.map(|p| json!(p.to_string()))),
-                        ("reason", m.reason.as_ref().map(|r| json!(r))),
-                        ("detail", m.detail.as_ref().map(|d| json!(d))),
-                        ("isolation", m.isolation.clone()),
-                    ] {
-                        if let Some(value) = value {
-                            map.insert(name.into(), value);
-                        }
-                    }
-                }
-                Some(row)
-            })
-            .collect()
+    ) -> bool {
+        self.ready(capability, registry)
     }
 
     /// The modules the log leaves ready or draining whose host holds something, which the

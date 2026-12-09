@@ -6,8 +6,8 @@ use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 
 use super::{
-    CATEGORY_ALERT, CATEGORY_DIAGNOSTIC, CATEGORY_PROVIDER, CATEGORY_RESOURCE, IssueRow,
-    IssuesInput, SEVERITY_CRITICAL, SEVERITY_INFO, SEVERITY_WARN, str_field,
+    CATEGORY_ALERT, CATEGORY_DIAGNOSTIC, CATEGORY_MODULE, CATEGORY_PROVIDER, CATEGORY_RESOURCE,
+    IssueRow, IssuesInput, SEVERITY_CRITICAL, SEVERITY_INFO, SEVERITY_WARN, str_field,
 };
 
 const FLEET_ALERT_CODES: [&str; 3] = [
@@ -207,6 +207,69 @@ pub(super) fn collect_provider_issues(input: &IssuesInput, raw: &mut Vec<IssueRo
                 .get("reachable")
                 .and_then(Value::as_bool)
                 .unwrap_or(true),
+        });
+    }
+}
+
+fn module_remediation_hint(bundle: &str, reason: &str) -> String {
+    match reason {
+        "SW_EXTENSION_DIGEST" => format!(
+            "Reinstall or update {bundle} via `sw admin bundle update {bundle}` (never overwrite files under bundles/ directly)."
+        ),
+        "SW_EXTENSION_SIGNATURE" => format!(
+            "Re-sign or reinstall {bundle} with a trusted signer via `sw admin bundle install`."
+        ),
+        "SW_MANIFEST_UNTRUSTED" => format!(
+            "Adjust untrusted ceilings in config.toml or reinstall a trusted build of {bundle}."
+        ),
+        "SW_EXTENSION_INSTALL" => format!(
+            "Repair or remove the malformed install of {bundle} and reinstall via `sw admin bundle install`."
+        ),
+        _ => format!(
+            "Inspect `sw mcp read modules` and restart or update {bundle} via `sw admin bundle update {bundle}`."
+        ),
+    }
+}
+
+pub(super) fn collect_module_issues(modules_rows: &[Value], raw: &mut Vec<IssueRow>) {
+    for row in modules_rows {
+        let current = row.get("current").unwrap_or(row);
+        if str_field(current, "state") != "failed" {
+            continue;
+        }
+        let bundle = str_field(current, "bundle");
+        if bundle.is_empty() {
+            continue;
+        }
+        let ctx = str_field(current, "context");
+        let reason = str_field(current, "reason");
+        let detail = match (str_field(current, "detail"), reason) {
+            (d, r) if !d.is_empty() && !r.is_empty() && !d.contains(r) => format!("{r}: {d}"),
+            (d, _) if !d.is_empty() => d.to_owned(),
+            (_, r) if !r.is_empty() => format!("module failed ({r})"),
+            _ => "module failed to start".into(),
+        };
+        let id = if !ctx.is_empty() && ctx != "default" {
+            format!("module:{bundle}:{ctx}:start-failed")
+        } else {
+            format!("module:{bundle}:start-failed")
+        };
+        let title = if !reason.is_empty() {
+            format!("module {bundle}: start failed ({reason})")
+        } else {
+            format!("module {bundle}: start failed")
+        };
+        raw.push(IssueRow {
+            id,
+            category: CATEGORY_MODULE.into(),
+            severity: SEVERITY_WARN.into(),
+            host: None,
+            machine: None,
+            context: (!ctx.is_empty() && ctx != "default").then(|| ctx.to_owned()),
+            title,
+            detail,
+            hint: Some(module_remediation_hint(bundle, reason)),
+            stale: false,
         });
     }
 }

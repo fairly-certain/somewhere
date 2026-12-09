@@ -1,0 +1,593 @@
+//! Durable failure inventory, input-revision fingerprinting, same-digest repair detection,
+//! and enforcing per-`(bundle, ContextId)` repair token buckets (Phase 4: I4 / I5).
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::PoisonError;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use jiff::Timestamp;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::{Digest as _, Sha256};
+use sw_digest::{Bundle as BundleKind, Digest};
+use sw_kernel::bundle::BundleFailure;
+use sw_kernel::{ContextId, Reason};
+
+use crate::ExtensionError;
+use crate::installed::Installed;
+use crate::modules::{Behind, Modules};
+use crate::upgrade_stage::{sha256_hex, write_atomic_via};
+
+const FAILED_INPUTS_FILE: &str = "extensions-failed-inputs.json";
+pub(crate) const FAILED_INPUTS_DIR: &str = ".failed-inputs";
+
+/// Removes leftover per-PID working directories from earlier daemon processes while preserving
+/// durable sidecar directories (`.context-generations` and `.failed-inputs`).
+pub(crate) fn clear_stale_work_dirs(work: &Path, own_pid: &str) {
+    let Ok(entries) = std::fs::read_dir(work) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name == own_pid
+            || name.starts_with(crate::lifecycle_ext::CONTEXT_GENERATIONS_FILE)
+            || name == FAILED_INPUTS_DIR
+        {
+            continue;
+        }
+        if let Err(error) = std::fs::remove_dir_all(entry.path()) {
+            tracing::warn!(path = %entry.path().display(), %error, "an earlier process's working directories were not removed");
+        }
+    }
+}
+const REPAIR_BUCKET_CAPACITY: f64 = 3.0;
+const REPAIR_REFILL_PER_HOUR: f64 = 6.0;
+
+static FAILED_PERSIST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Persisted snapshot of the last failed start's inputs for a `(bundle, ContextId)` pair.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct FailedInputRecord {
+    pub(crate) generation: Option<String>,
+    pub(crate) input_revision: String,
+    pub(crate) reason: String,
+    pub(crate) attempts: u32,
+    pub(crate) since: String,
+}
+
+/// Per-`(bundle, ContextId)` enforcing repair token bucket for transient self-healing.
+#[derive(Debug, Clone)]
+pub(crate) struct RepairBucket {
+    capacity: f64,
+    refill_per_sec: f64,
+    tokens: f64,
+    last_refill: Option<Timestamp>,
+}
+
+impl Default for RepairBucket {
+    fn default() -> Self {
+        Self::new(REPAIR_BUCKET_CAPACITY, REPAIR_REFILL_PER_HOUR)
+    }
+}
+
+impl RepairBucket {
+    pub(crate) fn new(capacity: f64, refill_per_hour: f64) -> Self {
+        Self {
+            capacity: capacity.max(1.0),
+            refill_per_sec: (refill_per_hour / 3600.0).max(0.0),
+            tokens: capacity.max(1.0),
+            last_refill: None,
+        }
+    }
+
+    /// Consumes 1 repair token if available at `now` after refilling elapsed time.
+    pub(crate) fn try_take(&mut self, now: Timestamp) -> bool {
+        if let Some(prev) = self.last_refill {
+            let secs = (now.duration_since(prev).as_secs_f64()).max(0.0);
+            self.tokens = (self.tokens + secs * self.refill_per_sec).min(self.capacity);
+        }
+        self.last_refill = Some(now);
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn available_tokens(&self) -> f64 {
+        self.tokens
+    }
+}
+
+/// Computes a deterministic SHA-256 fingerprint over all mutable/reinstallable inputs of `inst`
+/// (including the actual on-disk executable bytes, trust, signer, conformance, and effective
+/// settings) so same-digest repairs are distinguished from unchanged tampered binaries.
+pub(crate) fn input_revision(inst: &Installed, settings: Option<&Value>) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(inst.generation.to_string().as_bytes());
+    hasher.update(b"\0");
+    match std::fs::read(&inst.executable) {
+        Ok(bytes) => hasher.update(sha256_hex(&bytes).as_bytes()),
+        Err(_) => hasher.update(b"missing"),
+    }
+    hasher.update(b"\0");
+    hasher.update(format!("{:?}", inst.trust).as_bytes());
+    hasher.update(b"\0");
+    if let Some(signer) = &inst.signer {
+        hasher.update(signer.as_bytes());
+    }
+    hasher.update(b"\0");
+    if let Some(conf) = &inst.conformance {
+        hasher.update(conf.as_bytes());
+    }
+    hasher.update(b"\0");
+    if let Some(val) = settings
+        && let Ok(text) = serde_json::to_string(val)
+    {
+        hasher.update(text.as_bytes());
+    }
+    let sum = hasher.finalize();
+    let hex: String = sum.iter().map(|b| format!("{b:02x}")).collect();
+    format!("sha256:{hex}")
+}
+
+/// Returns whether `inst.executable` currently exists on disk and its SHA-256 matches
+/// `inst.executable_sha256`.
+pub(crate) fn actual_executable_matches(inst: &Installed) -> bool {
+    std::fs::symlink_metadata(&inst.executable)
+        .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
+        && std::fs::read(&inst.executable)
+            .is_ok_and(|bytes| sha256_hex(&bytes) == inst.executable_sha256)
+}
+
+/// Whether `reason` is an unchanged deterministic refusal that must consume ZERO periodic
+/// retry budget unless the underlying bundle inputs changed.
+pub(crate) fn is_deterministic_refusal(reason: &str) -> bool {
+    matches!(
+        reason,
+        "SW_EXTENSION_DIGEST"
+            | "SW_EXTENSION_SIGNATURE"
+            | "SW_MANIFEST_UNTRUSTED"
+            | "SW_CONFIG_VALIDATION_FAILED"
+            | "SW_EXTENSION_INSTALL"
+    )
+}
+
+fn failed_inputs_path(work_dir: &Path) -> PathBuf {
+    if work_dir.file_name().and_then(|n| n.to_str()) == Some("extensions") {
+        work_dir.with_file_name(FAILED_INPUTS_FILE)
+    } else {
+        work_dir.join(".failed-inputs").join("state.json")
+    }
+}
+
+/// Durable store of failed bundle input revisions and enforcing repair token buckets.
+#[derive(Debug)]
+pub(crate) struct FailedInputStore {
+    work_dir: PathBuf,
+    records: Mutex<BTreeMap<(String, ContextId), FailedInputRecord>>,
+    buckets: Mutex<BTreeMap<(String, ContextId), RepairBucket>>,
+    persist_seq: AtomicU64,
+    persist_io: Mutex<()>,
+}
+
+impl FailedInputStore {
+    pub(crate) fn load(work_dir: &Path) -> Self {
+        let records = load_failed_inputs(work_dir);
+        Self {
+            work_dir: work_dir.to_path_buf(),
+            records: Mutex::new(records),
+            buckets: Mutex::default(),
+            persist_seq: AtomicU64::new(0),
+            persist_io: Mutex::new(()),
+        }
+    }
+
+    pub(crate) fn record_failure(
+        &self,
+        bundle: &str,
+        context: &ContextId,
+        generation: Option<String>,
+        input_rev: String,
+        reason: &str,
+        since: Timestamp,
+    ) -> u32 {
+        let (snapshot, seq, attempts) = {
+            let mut map = self.records.lock().unwrap_or_else(PoisonError::into_inner);
+            let key = (bundle.to_owned(), context.clone());
+            let attempts = map
+                .get(&key)
+                .map(|prev| prev.attempts.saturating_add(1))
+                .unwrap_or(1);
+            map.insert(
+                key,
+                FailedInputRecord {
+                    generation,
+                    input_revision: input_rev,
+                    reason: reason.to_owned(),
+                    attempts,
+                    since: since.to_string(),
+                },
+            );
+            let seq = self.persist_seq.fetch_add(1, Ordering::AcqRel) + 1;
+            (map.clone(), seq, attempts)
+        };
+        self.flush_snapshot(&snapshot, seq);
+        attempts
+    }
+
+    pub(crate) fn clear(&self, bundle: &str, context: &ContextId) {
+        let maybe = {
+            let mut map = self.records.lock().unwrap_or_else(PoisonError::into_inner);
+            if map.remove(&(bundle.to_owned(), context.clone())).is_none() {
+                None
+            } else {
+                let seq = self.persist_seq.fetch_add(1, Ordering::AcqRel) + 1;
+                Some((map.clone(), seq))
+            }
+        };
+        if let Some((snapshot, seq)) = maybe {
+            self.flush_snapshot(&snapshot, seq);
+        }
+    }
+
+    pub(crate) fn get(&self, bundle: &str, context: &ContextId) -> Option<FailedInputRecord> {
+        self.records
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&(bundle.to_owned(), context.clone()))
+            .cloned()
+    }
+}
+
+pub(crate) struct SelfHealCheck<'a> {
+    pub(crate) failed_digest: Option<&'a Digest<BundleKind>>,
+    pub(crate) failed_reason: Option<&'a str>,
+    pub(crate) offer_digest: &'a Digest<BundleKind>,
+    pub(crate) inst: Option<&'a Installed>,
+    pub(crate) settings: Option<&'a Value>,
+    pub(crate) now: Timestamp,
+}
+
+impl FailedInputStore {
+    pub(crate) fn should_self_heal(
+        &self,
+        bundle: &str,
+        context: &ContextId,
+        check: SelfHealCheck<'_>,
+    ) -> bool {
+        if check.failed_digest.is_some_and(|d| d != check.offer_digest) {
+            return true;
+        }
+        let reason_str = check.failed_reason.unwrap_or("");
+        if let Some(inst) = check.inst {
+            if reason_str == "SW_EXTENSION_DIGEST" {
+                return actual_executable_matches(inst);
+            }
+            let current_rev = input_revision(inst, check.settings);
+            if let Some(prev) = self.get(bundle, context) {
+                if prev.input_revision != current_rev {
+                    return true;
+                }
+            } else if !is_deterministic_refusal(reason_str) {
+                return self.take_repair_token(bundle, context, check.now);
+            }
+        }
+        if is_deterministic_refusal(reason_str) {
+            return false;
+        }
+        self.take_repair_token(bundle, context, check.now)
+    }
+
+    pub(crate) fn take_repair_token(
+        &self,
+        bundle: &str,
+        context: &ContextId,
+        now: Timestamp,
+    ) -> bool {
+        self.buckets
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry((bundle.to_owned(), context.clone()))
+            .or_default()
+            .try_take(now)
+    }
+
+    fn flush_snapshot(
+        &self,
+        snapshot: &BTreeMap<(String, ContextId), FailedInputRecord>,
+        seq: u64,
+    ) {
+        let _io = self
+            .persist_io
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if self.persist_seq.load(Ordering::Acquire) != seq {
+            return;
+        }
+        let mut nested: BTreeMap<&str, BTreeMap<&str, &FailedInputRecord>> = BTreeMap::new();
+        for ((bundle, ctx), rec) in snapshot {
+            nested
+                .entry(bundle.as_str())
+                .or_default()
+                .insert(ctx.as_str(), rec);
+        }
+        let Ok(bytes) = serde_json::to_vec(&nested) else {
+            return;
+        };
+        let path = failed_inputs_path(&self.work_dir);
+        if let Some(parent) = path.parent()
+            && std::fs::create_dir_all(parent).is_err()
+        {
+            return;
+        }
+        let write_id = FAILED_PERSIST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = path.with_extension(format!("tmp.{}.{write_id}", std::process::id()));
+        if let Err(err) = write_atomic_via(&path, &tmp, &bytes) {
+            tracing::debug!(path = %path.display(), %err, "failed_inputs.persist_skipped");
+        }
+    }
+}
+
+fn load_failed_inputs(work_dir: &Path) -> BTreeMap<(String, ContextId), FailedInputRecord> {
+    let path = failed_inputs_path(work_dir);
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return BTreeMap::new();
+    };
+    let Ok(raw) =
+        serde_json::from_str::<BTreeMap<String, BTreeMap<String, FailedInputRecord>>>(&text)
+    else {
+        return BTreeMap::new();
+    };
+    let mut out = BTreeMap::new();
+    for (bundle, by_ctx) in raw {
+        for (ctx_str, rec) in by_ctx {
+            if let Ok(ctx) = ctx_str.parse::<ContextId>() {
+                out.insert((bundle.clone(), ctx), rec);
+            }
+        }
+    }
+    out
+}
+
+/// Converts boot-scan [`ExtensionError`] problems into tenant-safe [`BundleFailure`] records,
+/// stripping raw host directory prefixes so Views never leak absolute host paths.
+pub(crate) fn sanitize_boot_problems(
+    roots: &[&Path],
+    problems: &[ExtensionError],
+    now: Timestamp,
+) -> Vec<BundleFailure> {
+    let mut out = Vec::with_capacity(problems.len());
+    for err in problems {
+        let (bundle, reason, detail) = match err {
+            ExtensionError::Installed { path, message } => {
+                let bundle = bundle_name_from_path(roots, Path::new(path));
+                let clean_msg = strip_roots(roots, message);
+                (bundle, Reason::new("SW_EXTENSION_INSTALL"), clean_msg)
+            }
+            ExtensionError::Manifest { reason, message } => {
+                let bundle = message
+                    .split_whitespace()
+                    .next()
+                    .and_then(|tok| tok.split('@').next())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("unknown")
+                    .to_owned();
+                let clean_msg = strip_roots(roots, message);
+                (bundle, Reason::new(reason), clean_msg)
+            }
+            ExtensionError::Duplicate(reference) => {
+                let bundle = reference.split('@').next().unwrap_or(reference).to_owned();
+                (
+                    bundle,
+                    Reason::new("SW_MODULE_STATE"),
+                    format!("{reference} is offered twice"),
+                )
+            }
+        };
+        out.push(BundleFailure {
+            bundle,
+            context: None,
+            attempted_digest: None,
+            running_digest: None,
+            input_revision: None,
+            reason,
+            detail,
+            since: now,
+            attempts: 1,
+        });
+    }
+    out
+}
+
+fn bundle_name_from_path(roots: &[&Path], path: &Path) -> String {
+    for root in roots {
+        if let Ok(rel) = path.strip_prefix(root)
+            && let Some(first) = rel.components().next()
+        {
+            let name = first.as_os_str().to_string_lossy();
+            if !name.is_empty() {
+                return name.into_owned();
+            }
+        }
+    }
+    path.parent()
+        .and_then(|p| p.file_name())
+        .or_else(|| path.file_name())
+        .map(|s| s.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "unknown".into())
+}
+
+fn strip_roots(roots: &[&Path], text: &str) -> String {
+    let mut cleaned = text.to_owned();
+    for root in roots {
+        let prefix = root.to_string_lossy();
+        if !prefix.is_empty() {
+            cleaned = cleaned.replace(&format!("{prefix}/"), "");
+            cleaned = cleaned.replace(prefix.as_ref(), "<bundles>");
+        }
+    }
+    cleaned
+}
+
+/// Failure inventory and repair state owned by [`Modules`].
+#[derive(Debug)]
+pub(crate) struct RepairState {
+    pub(crate) boot_failures: Vec<BundleFailure>,
+    pub(crate) failed_inputs: FailedInputStore,
+}
+
+impl RepairState {
+    pub(crate) fn new(work_dir: &Path, boot_failures: Vec<BundleFailure>) -> Self {
+        Self {
+            boot_failures,
+            failed_inputs: FailedInputStore::load(work_dir),
+        }
+    }
+}
+
+impl Modules {
+    /// Returns all sanitized boot-scan failures plus any active Context-scoped start failures
+    /// for surfacing through `BundleSource::boot_failures` (no raw host paths).
+    pub(crate) fn collect_boot_failures(&self) -> Vec<BundleFailure> {
+        let mut out = self.repair.boot_failures.clone();
+        let failures = self
+            .last_failures
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        for ((bundle, ctx), f) in failures.iter() {
+            let rec = self.repair.failed_inputs.get(bundle, ctx);
+            let running_digest = self
+                .running
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .keys()
+                .find(|k| {
+                    self.offered_read()
+                        .get(&k.digest)
+                        .is_some_and(|o| o.manifest.id() == bundle)
+                        && k.context.as_ref().unwrap_or(&ContextId::default()) == ctx
+                })
+                .map(|k| k.digest.to_string());
+            out.push(BundleFailure {
+                bundle: bundle.clone(),
+                context: (!ctx.is_default()).then(|| ctx.clone()),
+                attempted_digest: f.generation.clone(),
+                running_digest,
+                input_revision: rec.as_ref().map(|r| r.input_revision.clone()),
+                reason: f.reason.clone(),
+                detail: f.detail.to_string(),
+                since: f.since,
+                attempts: rec.as_ref().map_or(1, |r| r.attempts),
+            });
+        }
+        out
+    }
+
+    /// Computes and persists the failed-start input fingerprint for `(bundle, context)`.
+    pub(crate) fn record_failed_input_fingerprint(
+        &self,
+        bundle: &str,
+        context: &ContextId,
+        generation: Option<String>,
+        reason: &str,
+        since: Timestamp,
+    ) {
+        let inst = generation
+            .as_deref()
+            .and_then(|d| d.parse::<Digest<BundleKind>>().ok())
+            .or_else(|| self.active_digest(bundle))
+            .and_then(|d| self.offered_read().get(&d).cloned())
+            .and_then(|o| match o.code {
+                Behind::Installed(i) => Some(i),
+                Behind::Compiled { .. } => None,
+            });
+        let settings = self.settings_for(bundle, context);
+        let rev = inst
+            .as_ref()
+            .map(|i| input_revision(i, settings.as_ref()))
+            .unwrap_or_else(|| format!("gen:{}", generation.as_deref().unwrap_or("unknown")));
+        let _ = self
+            .repair
+            .failed_inputs
+            .record_failure(bundle, context, generation, rev, reason, since);
+    }
+
+    /// Evaluates whether a `failed` module row in `restore()` is eligible for self-healing
+    /// (new Generation, same-digest repair, changed inputs, or token-bucketed transient retry).
+    pub(crate) fn should_self_heal_failed(
+        &self,
+        bundle: &str,
+        context: &ContextId,
+        row_digest: &str,
+        row_reason: Option<&str>,
+        offer_digest: &Digest<BundleKind>,
+        offer: &crate::modules::Offer,
+    ) -> bool {
+        let failed_digest = row_digest.parse::<Digest<BundleKind>>().ok();
+        let inst = match &offer.code {
+            Behind::Installed(i) => Some(i),
+            Behind::Compiled { .. } => None,
+        };
+        let settings = self.settings_for(bundle, context);
+        let now = (self.settings.now)();
+        self.repair.failed_inputs.should_self_heal(
+            bundle,
+            context,
+            SelfHealCheck {
+                failed_digest: failed_digest.as_ref(),
+                failed_reason: row_reason,
+                offer_digest,
+                inst,
+                settings: settings.as_ref(),
+                now,
+            },
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repair_bucket_enforces_capacity_and_refills_over_time() {
+        let t0: Timestamp = "2026-12-08T10:00:00Z".parse().expect("ts");
+        let mut bucket = RepairBucket::new(2.0, 6.0); // 1 token per 10 min
+        assert!(bucket.try_take(t0));
+        assert!(bucket.try_take(t0));
+        assert!(!bucket.try_take(t0), "third immediate retry must be denied");
+        assert!(bucket.available_tokens() < 1.0);
+        let t1 = t0
+            .checked_add(jiff::SignedDuration::from_mins(11))
+            .expect("t1");
+        assert!(bucket.try_take(t1), "token must refill after 11 min");
+    }
+
+    #[test]
+    fn sanitize_boot_problems_strips_host_paths_and_extracts_bundle_id() {
+        let root = Path::new("/home/alice/.config/somewhere/bundles");
+        let problems = vec![ExtensionError::Installed {
+            path: "/home/alice/.config/somewhere/bundles/broken-pack/manifest.json".into(),
+            message:
+                "invalid JSON in /home/alice/.config/somewhere/bundles/broken-pack/manifest.json"
+                    .into(),
+        }];
+        let now: Timestamp = "2026-12-08T10:00:00Z".parse().expect("ts");
+        let failures = sanitize_boot_problems(&[root], &problems, now);
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0].bundle, "broken-pack");
+        assert_eq!(failures[0].reason.as_str(), "SW_EXTENSION_INSTALL");
+        assert!(
+            !failures[0].detail.contains("/home/alice"),
+            "host path leaked: {}",
+            failures[0].detail
+        );
+    }
+}

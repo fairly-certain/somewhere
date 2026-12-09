@@ -55,6 +55,7 @@ mod modules_submit;
 pub mod network;
 mod parked;
 pub mod provider;
+mod repair;
 pub mod roles;
 pub mod scope;
 pub mod signature;
@@ -169,6 +170,9 @@ pub struct RuntimeConfig {
     /// Optional pre-built [`Roles`] registry shared with composition-root consumers (`tickets`,
     /// `bundle_registry`, `code`). When `None`, built automatically from loaded bundles.
     pub roles: Option<Roles>,
+    /// Optional pre-scanned [`installed::LoadedBundles`] snapshot so boot scans bundle roots
+    /// once across `providers`, `roles`, and `Modules` (`P5`).
+    pub preloaded: Option<installed::LoadedBundles>,
 }
 
 /// The extensions as the composition registered them.
@@ -231,6 +235,11 @@ impl Extensions {
     pub fn notification_rules(&self) -> Vec<sw_kernel::NotificationRule> {
         self.modules.notification_rules()
     }
+
+    /// Scoped boot-scan and active runtime bundle failures (sanitized, no raw host paths).
+    pub fn module_failures(&self) -> Vec<sw_kernel::bundle::BundleFailure> {
+        self.modules.collect_boot_failures()
+    }
 }
 
 /// The provider bundles installed in `dir`, each as a factory and the session its
@@ -252,6 +261,15 @@ pub fn providers_from_roots(
     ceilings: &scope::Ceilings,
 ) -> Providers {
     provider::providers_from_roots(roots, forbidden, ceilings)
+}
+
+/// Builds [`Providers`] from a pre-scanned [`installed::LoadedBundles`] snapshot so boot scans
+/// bundle roots once (`P5`).
+pub fn providers_from_loaded(
+    loaded: &installed::LoadedBundles,
+    forbidden: sw_bundle::Forbidden,
+) -> Providers {
+    provider::providers_from_loaded(loaded, forbidden)
 }
 
 /// Registers the extensions: the lifecycle capabilities over the module host, and the
@@ -278,16 +296,19 @@ pub fn register_with_runtime(
         }
     }
     let root_refs: Vec<&Path> = root_bufs.iter().map(PathBuf::as_path).collect();
-    let loaded = installed::load_from_roots(&root_refs, &settings.ceilings);
+    let loaded = runtime
+        .preloaded
+        .unwrap_or_else(|| installed::load_from_roots(&root_refs, &settings.ceilings));
     let installed = loaded.installed;
     let current = loaded.current;
     let problems = loaded.problems;
     for problem in &problems {
         tracing::warn!(%problem, "an installed bundle does not load; it is skipped");
     }
-    if installed.is_empty() && settings.compiled.is_empty() {
+    if installed.is_empty() && settings.compiled.is_empty() && problems.is_empty() {
         return Ok(None);
     }
+    let boot_failures = repair::sanitize_boot_problems(&root_refs, &problems, (settings.now)());
     // Validate configured `[bundles.<id>].settings` and `[contexts.<ctx>.bundles.<id>].settings`
     // against every active bundle's `config_schema` before booting anything (fail closed).
     for inst in &installed {
@@ -319,6 +340,7 @@ pub fn register_with_runtime(
         runtime.bundle_settings,
         runtime.context_bundle_settings,
         roles,
+        boot_failures,
         composer.daemon(),
     )?;
     for (bundle, view) in modules.bundle_view_decls() {

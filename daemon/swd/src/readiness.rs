@@ -26,9 +26,11 @@ use std::sync::Arc;
 
 mod health;
 mod host_diag;
+mod module_conditions;
 #[cfg(test)]
 pub(crate) use health::memory_pressure_row;
 use health::{launchd_disabled, lingering, runs_at_load, systemd_boundary, volume_fix};
+pub(crate) use module_conditions::for_serve as live;
 
 use jiff::SignedDuration;
 use serde_json::{Map, Value, json};
@@ -105,6 +107,7 @@ const HEADROOM_ORDER: usize = 5;
 pub struct Live {
     store: Store,
     memory: Option<crate::memory::MemoryMonitor>,
+    modules: Option<(sw_extensions::Extensions, String)>,
 }
 
 impl Live {
@@ -112,12 +115,8 @@ impl Live {
         Live {
             store,
             memory: None,
+            modules: None,
         }
-    }
-
-    pub(crate) fn with_memory(mut self, memory: crate::memory::MemoryMonitor) -> Self {
-        self.memory = Some(memory);
-        self
     }
 }
 
@@ -126,6 +125,19 @@ impl sw_transport::Readiness for Live {
         let headroom = sw_kernel::Headroom::read(Some(&self.store.gauge), &self.store.path);
         bring_to(steps, &headroom, &self.store.path, now);
         health::apply_memory_pressure(steps, self.memory.as_ref(), now);
+    }
+
+    fn module_conditions(
+        &self,
+        ctx: &sw_kernel::ContextId,
+        all: bool,
+        now: jiff::Timestamp,
+    ) -> Vec<Value> {
+        let (ext, id) = match &self.modules {
+            Some((e, id)) => (Some(e), id.as_str()),
+            None => (None, "local"),
+        };
+        module_conditions::live_conditions(id, ext, ctx, all, now)
     }
 }
 

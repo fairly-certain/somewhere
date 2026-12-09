@@ -636,6 +636,7 @@ pub(crate) fn run_gate() {
                     )]),
                     context_bundle_settings: BTreeMap::new(),
                     roles: None,
+                    preloaded: None,
                 },
             )
             .expect_err("invalid runtime bundle settings must fail closed");
@@ -675,6 +676,7 @@ pub(crate) fn run_gate() {
                     bundle_settings: BTreeMap::from([(ACME_BUNDLE.into(), json!({}))]),
                     context_bundle_settings: BTreeMap::new(),
                     roles: None,
+                    preloaded: None,
                 },
             )
             .expect_err("empty `{}` bundle settings must fail required config_schema");
@@ -714,6 +716,7 @@ pub(crate) fn run_gate() {
                     bundle_settings: BTreeMap::new(),
                     context_bundle_settings: BTreeMap::new(),
                     roles: None,
+                    preloaded: None,
                 },
             )
             .expect_err("missing bundle settings block must fail required config_schema");
@@ -777,6 +780,7 @@ pub(crate) fn run_gate() {
                 BTreeMap::from([(ACME_BUNDLE.into(), json!({"org_slug": "acme-alpha"}))]),
             )]),
             roles: None,
+            preloaded: None,
         };
 
         let mut stock_policy = allow_policy(&["default", "alpha", "beta"]);

@@ -127,6 +127,7 @@ sw_kernel::Bundle.version: String
 sw_kernel::Bundle: impl Bundle :: fn reference(&self) -> String
 sw_kernel::Bundle: struct Bundle {}  #[derive(Clone, Debug)]
 sw_kernel::BundleSource: trait BundleSource: Send + Sync + fmt::Debug
+sw_kernel::BundleSource: trait item fn boot_failures(&self) -> Vec<BundleFailure> (provided)
 sw_kernel::BundleSource: trait item fn bundle(&self, digest: &Digest<BundleKind>) -> Option<Bundle>
 sw_kernel::BundleSource: trait item fn offered(&self) -> Vec<Offered>
 sw_kernel::CATALOGUE: const CATALOGUE: Catalogue = Catalogue::with_history(RECORDS, HISTORY)
@@ -889,6 +890,16 @@ sw_kernel::bundle::Arguments.failure: Option<Failure>
 sw_kernel::bundle::Arguments: struct Arguments {}  #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq)]
 sw_kernel::bundle::Builtin: pub use sw_kernel::Builtin
 sw_kernel::bundle::Bundle: pub use sw_kernel::Bundle
+sw_kernel::bundle::BundleFailure.attempted_digest: Option<String>
+sw_kernel::bundle::BundleFailure.attempts: u32
+sw_kernel::bundle::BundleFailure.bundle: String
+sw_kernel::bundle::BundleFailure.context: Option<crate::context::ContextId>
+sw_kernel::bundle::BundleFailure.detail: String
+sw_kernel::bundle::BundleFailure.input_revision: Option<String>
+sw_kernel::bundle::BundleFailure.reason: Reason
+sw_kernel::bundle::BundleFailure.running_digest: Option<String>
+sw_kernel::bundle::BundleFailure.since: Timestamp
+sw_kernel::bundle::BundleFailure: struct BundleFailure {}  #[derive(Clone, Debug, Eq, PartialEq)]
 sw_kernel::bundle::BundleSource: pub use sw_kernel::BundleSource
 sw_kernel::bundle::Change: enum Change  #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 sw_kernel::bundle::Change: impl Change :: fn of(capability: &str) -> Option<Change>

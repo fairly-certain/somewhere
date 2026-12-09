@@ -834,17 +834,14 @@ pub fn run(flags: &Flags, extras: &dyn Extras) -> Result<Exit, SwdError> {
     };
     let owner = bootstrap::socket_owner(&paths, extras)?;
     let memory = crate::memory::MemoryMonitor::new(crate::memory::DEFAULT_SOFT_RSS_MIB << 20);
+    let readiness = crate::readiness::live(&paths.store, &memory, &extensions, &started.daemon);
     let exit = runtime.block_on(lifetime(
         started,
         Serving {
             owner,
             listener,
             log,
-            readiness: crate::readiness::Live::new(crate::readiness::Store {
-                path: paths.store.clone(),
-                gauge: crate::space::gauge(),
-            })
-            .with_memory(memory.clone()),
+            readiness,
             memory,
             brokered,
             terminals,

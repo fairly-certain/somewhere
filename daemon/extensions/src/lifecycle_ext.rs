@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use sw_core::Daemon;
 use sw_digest::{Bundle as BundleKind, Digest};
@@ -151,47 +151,104 @@ impl Drop for UpgradeGuard {
     }
 }
 
+/// In-memory `(bundle_id, ContextId) -> Digest` map with lock-free-I/O atomic persistence
+/// (`P5`: disk writes run on a snapshot after dropping the in-memory map lock, serialized by
+/// `io` and coalesced by monotonic `seq`).
+#[derive(Debug)]
+pub(crate) struct ContextGenerations {
+    map: Mutex<BTreeMap<(String, ContextId), Digest<BundleKind>>>,
+    seq: AtomicU64,
+    io: Mutex<()>,
+}
+
+impl ContextGenerations {
+    pub(crate) fn load(work_dir: &Path) -> Self {
+        Self {
+            map: Mutex::new(load_context_generations(work_dir)),
+            seq: AtomicU64::new(0),
+            io: Mutex::new(()),
+        }
+    }
+
+    fn flush_if_latest(
+        &self,
+        work_dir: &Path,
+        snapshot: &BTreeMap<(String, ContextId), Digest<BundleKind>>,
+        seq: u64,
+    ) {
+        let _io = self.io.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.seq.load(Ordering::Acquire) != seq {
+            return;
+        }
+        persist_context_generations(work_dir, snapshot);
+    }
+}
+
 impl Modules {
-    /// Records the last started Generation digest for `(bundle, context)` and persists it
-    /// while holding the `context_generations` lock so concurrent updates never reorder on disk.
+    /// Records the last started Generation digest for `(bundle, context)` and persists a
+    /// snapshot outside the in-memory `context_generations` lock (`P5`).
     pub(crate) fn record_context_generation(
         &self,
         bundle: &str,
         context: &ContextId,
         digest: Digest<BundleKind>,
     ) {
-        let mut map = self
-            .context_generations
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        map.insert((bundle.to_owned(), context.clone()), digest);
-        persist_context_generations(&self.settings.work, &map);
+        let (snapshot, seq) = {
+            let mut map = self
+                .context_generations
+                .map
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            map.insert((bundle.to_owned(), context.clone()), digest);
+            let seq = self.context_generations.seq.fetch_add(1, Ordering::AcqRel) + 1;
+            (map.clone(), seq)
+        };
+        self.context_generations
+            .flush_if_latest(&self.settings.work, &snapshot, seq);
     }
 
     /// Removes the recorded Generation for `(bundle, context)` after an explicit context stop.
     pub(crate) fn forget_context_generation(&self, bundle: &str, context: &ContextId) {
-        let mut map = self
-            .context_generations
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if map.remove(&(bundle.to_owned(), context.clone())).is_none() {
-            return;
+        let maybe = {
+            let mut map = self
+                .context_generations
+                .map
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if map.remove(&(bundle.to_owned(), context.clone())).is_none() {
+                None
+            } else {
+                let seq = self.context_generations.seq.fetch_add(1, Ordering::AcqRel) + 1;
+                Some((map.clone(), seq))
+            }
+        };
+        if let Some((snapshot, seq)) = maybe {
+            self.context_generations
+                .flush_if_latest(&self.settings.work, &snapshot, seq);
         }
-        persist_context_generations(&self.settings.work, &map);
     }
 
     /// Removes all recorded per-Context Generations for `bundle` on uninstall.
     pub(crate) fn forget_bundle_generations(&self, bundle: &str) {
-        let mut map = self
-            .context_generations
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let before = map.len();
-        map.retain(|(b, _), _| b != bundle);
-        if map.len() == before {
-            return;
+        let maybe = {
+            let mut map = self
+                .context_generations
+                .map
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let before = map.len();
+            map.retain(|(b, _), _| b != bundle);
+            if map.len() == before {
+                None
+            } else {
+                let seq = self.context_generations.seq.fetch_add(1, Ordering::AcqRel) + 1;
+                Some((map.clone(), seq))
+            }
+        };
+        if let Some((snapshot, seq)) = maybe {
+            self.context_generations
+                .flush_if_latest(&self.settings.work, &snapshot, seq);
         }
-        persist_context_generations(&self.settings.work, &map);
     }
 
     /// Returns the last started Generation digest for `(bundle, context)`, if recorded.
@@ -201,6 +258,7 @@ impl Modules {
         context: &ContextId,
     ) -> Option<Digest<BundleKind>> {
         self.context_generations
+            .map
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get(&(bundle.to_owned(), context.clone()))
@@ -213,6 +271,7 @@ impl Modules {
         bundle: &str,
     ) -> Vec<(ContextId, Digest<BundleKind>)> {
         self.context_generations
+            .map
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .iter()
@@ -332,8 +391,12 @@ impl Modules {
         let Ok(page) = page else {
             return BTreeSet::new();
         };
+        let epoch = daemon.info().epoch.get();
         let mut pending = Vec::new();
         for row in &page.rows {
+            if row["boot_failure"].as_bool() == Some(true) {
+                continue;
+            }
             let (Some(id), Some(digest), Some(state)) = (
                 row["bundle"].as_str(),
                 row["digest"].as_str(),
@@ -341,22 +404,54 @@ impl Modules {
             ) else {
                 continue;
             };
-            let offer = digest
-                .parse::<Digest<BundleKind>>()
-                .ok()
-                .and_then(|d| self.offered_read().get(&d).cloned());
-            if !matches!(state, "starting" | "draining") {
-                continue;
+            if matches!(state, "starting" | "draining") {
+                let offer = digest
+                    .parse::<Digest<BundleKind>>()
+                    .ok()
+                    .and_then(|d| self.offered_read().get(&d).cloned());
+                let Some(offer) = offer else {
+                    tracing::warn!(bundle = %id, %digest, reason = %reason::SW_MODULE_UNKNOWN, "the module's Generation is not offered; its restore is skipped");
+                    continue;
+                };
+                if !offer.holds() {
+                    continue;
+                }
+                self.push_restore_targets(id, digest, &offer, epoch, &mut pending);
+            } else if state == "failed" {
+                let row_ctx = row["context"]
+                    .as_str()
+                    .and_then(|s| s.parse::<ContextId>().ok())
+                    .unwrap_or_default();
+                let chosen = self
+                    .active_digest(id)
+                    .or_else(|| digest.parse::<Digest<BundleKind>>().ok());
+                let Some(chosen_digest) = chosen else {
+                    continue;
+                };
+                let Some(offer) = self.offered_read().get(&chosen_digest).cloned() else {
+                    continue;
+                };
+                if !offer.holds() {
+                    continue;
+                }
+                if !self.should_self_heal_failed(
+                    id,
+                    &row_ctx,
+                    digest,
+                    row["reason"].as_str(),
+                    &chosen_digest,
+                    &offer,
+                ) {
+                    continue;
+                }
+                let chosen_str = chosen_digest.to_string();
+                if !row_ctx.is_default() {
+                    let key = scoped_start_key("restore", id, &row_ctx, epoch);
+                    pending.push((id.to_owned(), key, Some(chosen_str), row_ctx));
+                } else {
+                    self.push_restore_targets(id, &chosen_str, &offer, epoch, &mut pending);
+                }
             }
-            let Some(offer) = offer else {
-                tracing::warn!(bundle = %id, %digest, reason = %reason::SW_MODULE_UNKNOWN, "the module's Generation is not offered; its restore is skipped");
-                continue;
-            };
-            if !offer.holds() {
-                continue;
-            }
-            let epoch = daemon.info().epoch.get();
-            self.push_restore_targets(id, digest, &offer, epoch, &mut pending);
         }
         let scheduled: BTreeSet<(String, ContextId)> = pending
             .iter()

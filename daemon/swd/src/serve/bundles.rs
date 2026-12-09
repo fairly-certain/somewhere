@@ -22,6 +22,7 @@ pub(super) struct BundleSetup {
     pub(super) ceilings: sw_extensions::scope::Ceilings,
     pub(super) providers: sw_extensions::Providers,
     pub(super) roles: sw_extensions::Roles,
+    pub(super) preloaded: sw_extensions::installed::LoadedBundles,
     pub(super) bundle_destinations: bool,
 }
 
@@ -46,8 +47,9 @@ pub(super) fn prepare(paths: &Paths, config: &Config) -> BundleSetup {
         socket: Some(paths.socket.clone()),
         state: Some(paths.state.clone()),
     };
-    let providers = sw_extensions::providers_from_roots(&roots, forbidden.clone(), &ceilings);
+    // Single boot scan across all bundle roots (`P5`), reused by providers, roles, and Modules.
     let preloaded = sw_extensions::installed::load_from_roots(&roots, &ceilings);
+    let providers = sw_extensions::providers_from_loaded(&preloaded, forbidden.clone());
     let roles = sw_extensions::Roles::from_installed_with_http(
         &preloaded.installed,
         &preloaded.current,
@@ -65,6 +67,7 @@ pub(super) fn prepare(paths: &Paths, config: &Config) -> BundleSetup {
         ceilings,
         providers,
         roles,
+        preloaded,
         bundle_destinations,
     }
 }
@@ -253,6 +256,7 @@ pub(super) fn register_extensions(
             bundle_settings,
             context_bundle_settings,
             roles: Some(setup.roles),
+            preloaded: Some(setup.preloaded),
         },
     )
     .map_err(|e| match e {

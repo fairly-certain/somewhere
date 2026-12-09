@@ -201,6 +201,13 @@ impl Modules {
         }
         let detail: Arc<str> = detail.into();
         let since = (self.settings.now)();
+        self.record_failed_input_fingerprint(
+            bundle,
+            context,
+            generation.clone(),
+            reason.as_str(),
+            since,
+        );
         {
             let mut failures = self
                 .last_failures
@@ -260,6 +267,7 @@ impl Modules {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&(bundle.to_owned(), context.clone()));
+        self.repair.failed_inputs.clear(bundle, context);
     }
 
     /// Returns the last recorded start failure for `(bundle, context)`. Isolated bundles never

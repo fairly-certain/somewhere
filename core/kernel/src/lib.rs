@@ -44,6 +44,7 @@ pub mod approval;
 mod ask;
 mod bucket;
 pub mod bundle;
+mod bundle_view;
 mod catalogue;
 pub mod checkpoint;
 mod claims_fold;

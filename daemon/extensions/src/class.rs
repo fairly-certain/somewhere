@@ -60,27 +60,64 @@ pub struct Recorded {
     pub operation: String,
 }
 
-/// The class `class.json` in `dir` gives the Generation `generation`, and why: evidence
-/// only with no record, with another Generation's, or with one that does not read.
+/// Writable directory outside the immutable generation payload dir holding per-generation
+/// `class.json` approval records (`<bundle_root>/.classes/`).
+pub const CLASSES_DIR: &str = ".classes";
+
+fn bundle_root_of(dir: &Path) -> &Path {
+    if dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(crate::installed::is_digest_dir_name)
+        && let Some(parent) = dir.parent()
+    {
+        if parent.file_name().and_then(|n| n.to_str()) == Some("generations")
+            && let Some(grand) = parent.parent()
+        {
+            return grand;
+        }
+        return parent;
+    }
+    dir
+}
+
+fn sidecar_path(dir: &Path, generation: &str) -> Option<std::path::PathBuf> {
+    let hex = generation.strip_prefix("sha256:").unwrap_or(generation);
+    crate::installed::valid_sha256(hex).then(|| {
+        bundle_root_of(dir)
+            .join(CLASSES_DIR)
+            .join(format!("{hex}.json"))
+    })
+}
+
+fn latest_sidecar_path(dir: &Path) -> std::path::PathBuf {
+    bundle_root_of(dir).join(CLASSES_DIR).join("latest.json")
+}
+
+/// The class `class.json` gives the Generation `generation`, and why: evidence only with no
+/// record, with another Generation's, or with one that does not read.
 ///
-/// Accepts either a generation directory directly (`<bundles>/<id>/<sha256>` or flat
-/// `<bundles>/<id>`) or a bundle root `<bundles>/<id>` (looking up `<sha256>/class.json`
-/// when `dir/class.json` is absent or for another generation).
+/// Checks the writable sidecar `<bundle_root>/.classes/<sha256>.json` outside the immutable
+/// payload directory first, falling back to legacy in-dir `class.json` and `.classes/latest.json`.
 pub fn class_of(dir: &Path, generation: &str) -> (ProviderClass, String) {
     let hex = generation.strip_prefix("sha256:").unwrap_or(generation);
+    let sidecar = sidecar_path(dir, generation).and_then(|p| std::fs::read_to_string(p).ok());
     let direct = std::fs::read_to_string(dir.join(CLASS)).ok();
     let nested = crate::installed::valid_sha256(hex)
         .then(|| std::fs::read_to_string(dir.join(hex).join(CLASS)).ok())
         .flatten();
-    let text = match (direct, nested) {
-        (Some(d), Some(n)) => {
+    let latest = std::fs::read_to_string(latest_sidecar_path(dir)).ok();
+    let text = match (sidecar, direct, nested, latest) {
+        (Some(s), _, _, _) => s,
+        (None, Some(d), Some(n), _) => {
             let direct_matches =
                 serde_json::from_str::<Recorded>(&d).is_ok_and(|r| r.generation == generation);
             if direct_matches { d } else { n }
         }
-        (Some(d), None) => d,
-        (None, Some(n)) => n,
-        (None, None) => {
+        (None, Some(d), None, _) => d,
+        (None, None, Some(n), _) => n,
+        (None, None, None, Some(l)) => l,
+        (None, None, None, None) => {
             return (
                 ProviderClass::EvidenceOnly,
                 "evidence only: no person has raised it".into(),
@@ -253,17 +290,24 @@ fn check_report(installed: &Installed, report: &str) -> Result<(), EffectError> 
     }
 }
 
-/// Writes `class.json` in `dir` through a temporary file and a rename.
+/// Writes the class promotion record into `<bundle_root>/.classes/<sha256>.json` (outside
+/// the immutable generation payload directory) through a synced temporary file and atomic rename.
 fn write(dir: &Path, recorded: &Recorded) -> Result<(), EffectError> {
     let text = serde_json::to_string_pretty(recorded).map_err(|e| refuse(WRITE, e.to_string()))?;
-    let temporary = dir.join(format!("{CLASS}.tmp"));
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "debt(files): a bundle's class file, by temporary and rename without sync"
-    )]
-    std::fs::write(&temporary, text)
-        .and_then(|()| std::fs::rename(&temporary, dir.join(CLASS)))
-        .map_err(|e| refuse(WRITE, format!("{}: {e}", dir.join(CLASS).display())))
+    let target = sidecar_path(dir, &recorded.generation).unwrap_or_else(|| dir.join(CLASS));
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| refuse(WRITE, format!("{}: {e}", parent.display())))?;
+    }
+    let temporary = target.with_extension("json.tmp");
+    crate::upgrade_stage::write_atomic_via(&target, &temporary, text.as_bytes())
+        .map_err(|e| refuse(WRITE, format!("{}: {}", target.display(), e.message)))?;
+    let latest = latest_sidecar_path(dir);
+    if latest != target {
+        let latest_tmp = latest.with_extension("json.tmp");
+        let _ = crate::upgrade_stage::write_atomic_via(&latest, &latest_tmp, text.as_bytes());
+    }
+    Ok(())
 }
 
 impl Execute for Raise {
@@ -472,5 +516,51 @@ mod tests {
             "{}",
             refused.message
         );
+    }
+
+    #[test]
+    fn class_promotion_succeeds_when_generation_payload_files_are_read_only() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (dir, bundle, report) = installed(0, SHA);
+        let gen_hex = crate::installed::digest_dir_name(&bundle.generation);
+        let root = tempfile::tempdir().expect("bundle root");
+        let gen_dir = root.path().join(&gen_hex);
+        std::fs::create_dir_all(&gen_dir).expect("mkdir gen");
+        for entry in std::fs::read_dir(dir.path()).expect("readdir") {
+            let entry = entry.expect("entry");
+            let dst = gen_dir.join(entry.file_name());
+            std::fs::copy(entry.path(), &dst).expect("copy");
+            let mode = if entry.file_name() == "sw-kind-docker" {
+                0o555
+            } else {
+                0o444
+            };
+            std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(mode)).expect("chmod");
+        }
+        // Make the generation directory itself read-only too so any write inside it fails EACCES!
+        std::fs::set_permissions(&gen_dir, std::fs::Permissions::from_mode(0o555))
+            .expect("chmod gen dir");
+
+        // Direct overwrite of the read-only payload file must fail with PermissionDenied.
+        let overwrite = std::fs::write(gen_dir.join("sw-kind-docker"), b"tampered");
+        assert!(
+            overwrite
+                .as_ref()
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied),
+            "expected EACCES on direct payload overwrite, got {overwrite:?}"
+        );
+
+        let ro_bundle = crate::installed::read(&gen_dir).expect("read read-only bundle");
+        let raise = Raise::new(std::slice::from_ref(&ro_bundle));
+        let recorded = raise
+            .raise(&arguments(&ro_bundle, &report), "op_ro_raise".into())
+            .expect("class promotion must write outside immutable payload dir");
+        assert_eq!(recorded.class, "authoritative");
+        let (class, why) = class_of(&gen_dir, &ro_bundle.generation.to_string());
+        assert_eq!(class.name(), "authoritative", "{why}");
+
+        // Restore write permission so TempDir drops cleanly.
+        let _ = std::fs::set_permissions(&gen_dir, std::fs::Permissions::from_mode(0o755));
     }
 }
