@@ -725,7 +725,12 @@ func TestProviderLockAndOfflineRollbackStress(t *testing.T) {
 		})
 	}
 	wg.Go(func() {
-		_, err := rollbackBundleOffline(context.Background(), filepath.Join(cfgDir, "bundles"), cfgDir, cfgPath, config.Config{}, "demo-bundle")
+		stressCfg := config.Config{
+			Bundles: map[string]config.BundleDesiredConfig{
+				"demo-bundle": {Trust: "trusted"},
+			},
+		}
+		_, err := rollbackBundleOffline(context.Background(), filepath.Join(cfgDir, "bundles"), cfgDir, cfgPath, stressCfg, "demo-bundle")
 		if err != nil {
 			errs <- err
 		}
@@ -1259,5 +1264,135 @@ func TestOfflineBundleStoreSecurityCanonicalStateRootAndPointerValidation(t *tes
 	}
 	if _, err := os.Stat(filepath.Join(decoyDir, "bundles", "split-pack")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("decoy bundles dir beside moved socket must never be written (stat err=%v)", err)
+	}
+}
+
+func TestRound5SidecarRelativeSymlinkRollbackDowngradeAndFlatMigrationRetry(t *testing.T) {
+	// P0 #1: writeBundleClassSidecar MUST refuse a relative symlink inside the same bundles/ store.
+	storeDir := t.TempDir()
+	realBundle := filepath.Join(storeDir, "target-pack")
+	if err := os.MkdirAll(realBundle, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	relLinkBundle := filepath.Join(storeDir, "evil-pack")
+	if err := os.Symlink("target-pack", relLinkBundle); err != nil {
+		t.Fatal(err)
+	}
+	gen := "sha256:" + strings.Repeat("a", 64)
+	if err := writeBundleClassSidecar(relLinkBundle, gen, bundleClassRecord{
+		Generation: gen,
+		Class:      "authoritative",
+	}); reasonOf(err) != "SW_BUNDLE_INVALID" {
+		t.Fatalf("expected SW_BUNDLE_INVALID for relative in-store symlink, got err=%v", err)
+	}
+	if _, statErr := os.Stat(filepath.Join(realBundle, bundleClassesDir)); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("relative symlink sidecar write must never touch sibling target-pack/.classes (err=%v)", statErr)
+	}
+
+	// P1 #3: offline rollback to an unsigned formerly-trusted .previous under host downgrade
+	// to untrusted MUST fail with SW_EXTENSION_SIGNATURE and preserve .previous untouched.
+	keysDir := t.TempDir()
+	keygen(t, keysDir, "-q", "-t", "ed25519", "-N", "", "-C", "release", "-f", "release")
+	cfgDir := t.TempDir()
+	cfgPath := filepath.Join(cfgDir, "config.toml")
+	stateDir := t.TempDir()
+	stateSock := filepath.Join(stateDir, "sw-api.sock")
+	t.Setenv("SW_STATE_DIR", stateDir)
+	if err := os.WriteFile(cfgPath, []byte("[bundles.rb-pack]\ntrust = \"untrusted\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	opts := &globalOptions{configPath: cfgPath}
+	if err := signerAdd(io.Discard, opts, "release@example.com", filepath.Join(keysDir, "release.pub")); err != nil {
+		t.Fatal(err)
+	}
+	rbBundleDir := filepath.Join(stateDir, "bundles", "rb-pack")
+	prevDir := filepath.Join(rbBundleDir, bundlePreviousDir)
+	if err := os.MkdirAll(prevDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	signedV1 := makeSignedBundleFixture(t, keysDir, "release", "rb-pack", "1.0.0", "#!/bin/sh\necho v1\n", true)
+	unsignedInstall := []byte(fmt.Sprintf(`{"executable":"rb-pack","executable_sha256":%q,"trust":"trusted"}`, signedV1.exeSHA256))
+	_ = os.WriteFile(filepath.Join(prevDir, "manifest.json"), signedV1.manifestJSON, 0o600)
+	_ = os.WriteFile(filepath.Join(prevDir, "schemas.json"), signedV1.schemasJSON, 0o600)
+	_ = os.WriteFile(filepath.Join(prevDir, "install.json"), unsignedInstall, 0o600)
+	_ = os.WriteFile(filepath.Join(prevDir, "rb-pack"), signedV1.exeBytes, 0o700)
+
+	if _, err := runProviderCLI(t, cfgPath, stateSock, t.TempDir(), "provider", "rollback", "rb-pack", "--offline"); reasonOf(err) != "SW_EXTENSION_SIGNATURE" {
+		t.Fatalf("expected SW_EXTENSION_SIGNATURE for unsigned formerly-trusted .previous under untrusted host config, got err=%v", err)
+	}
+	if !fileExists(filepath.Join(prevDir, "manifest.json")) {
+		t.Fatalf("failed rollback MUST preserve .previous untouched")
+	}
+
+	// P1 #3: when host downgrades a signed bundle to untrusted, rollback clears surviving authoritative sidecar.
+	v1Hex, err := generationDigestHex(signedV1.generation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writeBundleClassSidecar(rbBundleDir, signedV1.generation, bundleClassRecord{
+		Generation: signedV1.generation,
+		Class:      "authoritative",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	signedInstall := []byte(fmt.Sprintf(`{"executable":"rb-pack","executable_sha256":%q,"trust":"trusted","signer":"release@example.com"}`, signedV1.exeSHA256))
+	_ = os.WriteFile(filepath.Join(prevDir, "install.json"), signedInstall, 0o600)
+	_ = os.WriteFile(filepath.Join(prevDir, bundleSignature), signedV1.bundleSig, 0o600)
+	if _, err := runProviderCLI(t, cfgPath, stateSock, t.TempDir(), "provider", "rollback", "rb-pack", "--offline"); err != nil {
+		t.Fatalf("signed rollback under host downgrade failed: %v", err)
+	}
+	if _, ok := readBundleClass(rbBundleDir, signedV1.generation); ok {
+		t.Fatalf("expected surviving authoritative sidecar for %s to be cleared on untrusted rollback", v1Hex)
+	}
+
+	// P1 #6: interrupted legacy flat migration (flat manifest.json + corrupt oldGenDir + no .current)
+	// MUST retry cleanly and repair oldGenDir (verifying retained dir's own install.json).
+	flatDir := filepath.Join(stateDir, "bundles", "flat-pack")
+	if err := os.MkdirAll(flatDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	flatV1 := makeSignedBundleFixture(t, keysDir, "release", "flat-pack", "1.0.0", "#!/bin/sh\necho flat-v1\n", true)
+	flatV2 := makeSignedBundleFixture(t, keysDir, "release", "flat-pack", "2.0.0", "#!/bin/sh\necho flat-v2\n", true)
+	flatV1Hex, err := generationDigestHex(flatV1.generation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	flatV1Install := []byte(fmt.Sprintf(`{"executable":"flat-pack","executable_sha256":%q,"trust":"untrusted","signer":"release@example.com"}`, flatV1.exeSHA256))
+	_ = os.WriteFile(filepath.Join(flatDir, "manifest.json"), flatV1.manifestJSON, 0o600)
+	_ = os.WriteFile(filepath.Join(flatDir, "schemas.json"), flatV1.schemasJSON, 0o600)
+	_ = os.WriteFile(filepath.Join(flatDir, "install.json"), flatV1Install, 0o600)
+	_ = os.WriteFile(filepath.Join(flatDir, "flat-pack"), flatV1.exeBytes, 0o700)
+	_ = os.WriteFile(filepath.Join(flatDir, bundleSignature), flatV1.bundleSig, 0o600)
+	// Simulate crash after writing a partial/corrupt oldGenDir (missing install.json) before .current.
+	corruptOldGen := filepath.Join(flatDir, flatV1Hex)
+	if err := os.MkdirAll(corruptOldGen, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(corruptOldGen, "manifest.json"), flatV1.manifestJSON, 0o600)
+	_ = os.WriteFile(filepath.Join(corruptOldGen, "schemas.json"), flatV1.schemasJSON, 0o600)
+	_ = os.WriteFile(filepath.Join(corruptOldGen, "flat-pack"), flatV1.exeBytes, 0o700)
+	_ = os.WriteFile(filepath.Join(corruptOldGen, bundleSignature), flatV1.bundleSig, 0o600)
+
+	flatV2Install := []byte(fmt.Sprintf(`{"executable":"flat-pack","executable_sha256":%q,"trust":"untrusted","signer":"release@example.com"}`, flatV2.exeSHA256))
+	if _, err := commitContentAddressedBundleWithSigners(
+		context.Background(),
+		filepath.Join(cfgDir, bundleSigners),
+		flatDir,
+		"flat-pack",
+		flatV2.generation,
+		"flat-pack",
+		map[string]bundleFileSpec{
+			"manifest.json": {data: flatV2.manifestJSON, mode: 0o444},
+			"schemas.json":  {data: flatV2.schemasJSON, mode: 0o444},
+			"install.json":  {data: flatV2Install, mode: 0o444},
+			"flat-pack":     {data: flatV2.exeBytes, mode: 0o555},
+			bundleSignature: {data: flatV2.bundleSig, mode: 0o444},
+		},
+		true,
+	); err != nil {
+		t.Fatalf("expected interrupted flat migration retry to succeed and repair oldGenDir, got err=%v", err)
+	}
+	if !fileExists(filepath.Join(corruptOldGen, "install.json")) {
+		t.Fatalf("expected repaired oldGenDir %s to contain install.json", corruptOldGen)
 	}
 }

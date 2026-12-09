@@ -1278,6 +1278,12 @@ func rollbackBundleOffline(ctx context.Context, bundlesRoot, cfgDir, cfgPath str
 		fromGen = &g
 	}
 
+	// Determine current host config trust tier (Option A) BEFORE validating .previous
+	// so a formerly trusted unsigned backup cannot be committed under a host downgrade
+	// to untrusted or consume .previous on refusal.
+	desired := cfg.Bundles[bundleID]
+	hostTrust := desired.EffectiveTrust()
+
 	prevMeta, err := readInstalledMetadataFromDir(previousDir, bundleID)
 	if err != nil {
 		return moduleUpgradeResult{}, clierror.New("SW_MODULE_UPGRADE_ROLLED_BACK", fmt.Sprintf(".previous invalid: %v", err)).WithCause(err)
@@ -1286,7 +1292,7 @@ func rollbackBundleOffline(ctx context.Context, bundlesRoot, cfgDir, cfgPath str
 	if err != nil {
 		return moduleUpgradeResult{}, clierror.New("SW_MODULE_UPGRADE_ROLLED_BACK", fmt.Sprintf(".previous invalid: %v", err)).WithCause(err)
 	}
-	if prevLocked.Signer != "" || prevLocked.Trust == "untrusted" {
+	if prevLocked.Signer != "" || prevLocked.Trust == "untrusted" || hostTrust == "untrusted" {
 		manifestBytes, err := os.ReadFile(filepath.Join(previousDir, "manifest.json")) // #nosec G304 -- .previous manifest.
 		if err != nil {
 			return moduleUpgradeResult{}, err
@@ -1308,10 +1314,6 @@ func rollbackBundleOffline(ctx context.Context, bundlesRoot, cfgDir, cfgPath str
 	if err != nil {
 		return moduleUpgradeResult{}, err
 	}
-	// Apply current host config trust tier (Option A) so rolling back to an older
-	// trusted .previous can never undo a host trust downgrade.
-	desired := cfg.Bundles[bundleID]
-	hostTrust := desired.EffectiveTrust()
 	prevLocked.Trust = hostTrust
 	installMap := map[string]any{}
 	if instSpec, ok := restoredFiles["install.json"]; ok {
@@ -1342,10 +1344,18 @@ func rollbackBundleOffline(ctx context.Context, bundlesRoot, cfgDir, cfgPath str
 	); err != nil {
 		return moduleUpgradeResult{}, err
 	}
-	if classSpec, ok := restoredFiles[bundleClassFile]; ok && hostTrust == "trusted" {
-		var c bundleClassRecord
-		if json.Unmarshal(classSpec.data, &c) == nil && c.Generation == prevLocked.BundleGeneration && c.Class != "" {
-			_ = writeBundleClassSidecar(bundleDir, prevLocked.BundleGeneration, c)
+	if hostTrust == "trusted" {
+		if classSpec, ok := restoredFiles[bundleClassFile]; ok {
+			var c bundleClassRecord
+			if json.Unmarshal(classSpec.data, &c) == nil && c.Generation == prevLocked.BundleGeneration && c.Class != "" {
+				_ = writeBundleClassSidecar(bundleDir, prevLocked.BundleGeneration, c)
+			}
+		}
+	} else {
+		// Remove any surviving authoritative sidecar for the restored generation so Rust
+		// provider boot cannot derive authoritative class after a host trust downgrade.
+		if err := clearBundleClassSidecar(bundleDir, prevLocked.BundleGeneration); err != nil {
+			return moduleUpgradeResult{}, err
 		}
 	}
 	removeDirForce(previousDir)

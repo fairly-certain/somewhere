@@ -14,6 +14,8 @@ import (
 	"strings"
 	"syscall"
 
+	"golang.org/x/sys/unix"
+
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/atomicfile"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/clierror"
 )
@@ -115,11 +117,11 @@ func dirExists(path string) bool {
 	return err == nil && info.Mode()&os.ModeSymlink == 0 && info.IsDir()
 }
 
-// isActiveBundleDirIntact verifies via os.OpenRoot that an active bundle payload
-// directory has intact manifest.json, schemas.json, executable bytes matching
-// install.json's sha256, and (when signed/untrusted) a cryptographically valid bundle.sig
-// verified against signersPath (when provided), so a damaged active payload is never
-// rotated over a healthy .previous backup.
+// isActiveBundleDirIntact verifies via os.OpenRoot that an active or retained bundle payload
+// directory has intact install.json (matching meta), manifest.json, schemas.json, executable
+// bytes matching install.json's sha256, and (when signed/untrusted) a cryptographically valid
+// bundle.sig verified against signersPath, so a damaged payload never clobbers .previous or
+// passes flat-migration retention checks.
 func isActiveBundleDirIntact(ctx context.Context, activeDir, bundleID string, meta installedBundleMetadata, requireSig bool, signersPath string) bool {
 	if validateExecutableName(meta.Executable) != nil || strings.TrimSpace(meta.ExecutableSHA256) == "" {
 		return false
@@ -129,6 +131,21 @@ func isActiveBundleDirIntact(ctx context.Context, activeDir, bundleID string, me
 		return false
 	}
 	defer func() { _ = root.Close() }()
+	installBytes, err := root.ReadFile("install.json")
+	if err != nil {
+		return false
+	}
+	var dirInstall bundleInstallRecord
+	if err := json.Unmarshal(installBytes, &dirInstall); err != nil {
+		return false
+	}
+	if dirInstall.Executable != meta.Executable ||
+		!strings.EqualFold(strings.TrimSpace(dirInstall.ExecutableSHA256), strings.TrimSpace(meta.ExecutableSHA256)) {
+		return false
+	}
+	if strings.TrimSpace(meta.Signer) != "" && strings.TrimSpace(dirInstall.Signer) != strings.TrimSpace(meta.Signer) {
+		return false
+	}
 	manifestBytes, err := root.ReadFile("manifest.json")
 	if err != nil {
 		return false
@@ -157,19 +174,18 @@ func isActiveBundleDirIntact(ctx context.Context, activeDir, bundleID string, me
 		if sigErr != nil || len(strings.TrimSpace(string(sigBytes))) == 0 {
 			return false
 		}
-		if strings.TrimSpace(signersPath) != "" {
-			stmt, stmtErr := bundleStatement(manifestBytes, schemasBytes, actualHex)
-			if stmtErr != nil {
-				return false
-			}
-			principal, verErr := verifyBundleBytes(ctx, activeDir, sigBytes, signersPath, stmt)
-			if verErr != nil {
-				return false
-			}
-			if meta.Signer != "" && principal != meta.Signer {
-				return false
-			}
-		} else if !strings.Contains(string(sigBytes), "BEGIN SSH SIGNATURE") {
+		if strings.TrimSpace(signersPath) == "" {
+			return false
+		}
+		stmt, stmtErr := bundleStatement(manifestBytes, schemasBytes, actualHex)
+		if stmtErr != nil {
+			return false
+		}
+		principal, verErr := verifyBundleBytes(ctx, activeDir, sigBytes, signersPath, stmt)
+		if verErr != nil {
+			return false
+		}
+		if meta.Signer != "" && principal != meta.Signer {
 			return false
 		}
 	}
@@ -312,11 +328,11 @@ func resolveActiveBundleDirChecked(bundleDir string) (string, bool, error) {
 	if !errors.Is(ptrStatErr, os.ErrNotExist) {
 		return "", false, clierror.New("SW_BUNDLE_POINTER_INVALID", fmt.Sprintf("stat %s", ptrPath)).WithCause(ptrStatErr)
 	}
-	if hasDigestSubdirs(bundleDir) {
-		return "", false, clierror.New("SW_BUNDLE_POINTER_INVALID", fmt.Sprintf("%s has content-addressed generations but is missing %s", bundleDir, bundleCurrentFile))
-	}
 	if fileExists(filepath.Join(bundleDir, "manifest.json")) {
 		return bundleDir, true, nil
+	}
+	if hasDigestSubdirs(bundleDir) {
+		return "", false, clierror.New("SW_BUNDLE_POINTER_INVALID", fmt.Sprintf("%s has content-addressed generations but is missing %s", bundleDir, bundleCurrentFile))
 	}
 	return bundleDir, false, nil
 }
@@ -407,51 +423,87 @@ func readBundleClass(bundleDir, genDigest string) (bundleClassRecord, bool) {
 	return bundleClassRecord{}, false
 }
 
-// writeFileAtomicInRoot atomically writes data to name inside an os.Root without following
-// symlinks or escaping the opened directory fd.
-func writeFileAtomicInRoot(root *os.Root, name string, data []byte, mode os.FileMode) error {
-	if info, err := root.Lstat(name); err == nil {
-		if info.Mode()&os.ModeSymlink != 0 || info.IsDir() {
-			return clierror.New("SW_BUNDLE_INVALID", fmt.Sprintf("bundle sidecar %q must be a regular file, not a symlink or directory", name))
+// openBundleClassesDirFD opens <storeDir>/<bundleBase>/.classes step-by-step using
+// fd-anchored O_DIRECTORY|O_NOFOLLOW opens so neither bundleBase nor .classes can be
+// redirected via any symlink (including relative symlinks inside the store directory).
+func openBundleClassesDirFD(bundleDir string, create bool) (int, error) {
+	cleanBundle := filepath.Clean(bundleDir)
+	bundleBase := filepath.Base(cleanBundle)
+	if err := validateBundleID(bundleBase); err != nil {
+		return -1, err
+	}
+	storeFD, err := unix.Open(filepath.Dir(cleanBundle), unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return -1, err
+	}
+	defer func() { _ = unix.Close(storeFD) }()
+
+	bundleFD, err := unix.Openat(storeFD, bundleBase, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		if errors.Is(err, syscall.ELOOP) || errors.Is(err, syscall.ENOTDIR) {
+			return -1, clierror.New("SW_BUNDLE_INVALID", fmt.Sprintf("refusing symlink or non-directory bundle path %s", cleanBundle)).WithCause(err)
 		}
-	} else if !errors.Is(err, os.ErrNotExist) {
+		return -1, err
+	}
+	defer func() { _ = unix.Close(bundleFD) }()
+
+	if create {
+		if mkErr := unix.Mkdirat(bundleFD, bundleClassesDir, 0o750); mkErr != nil && !errors.Is(mkErr, syscall.EEXIST) {
+			return -1, mkErr
+		}
+	}
+	classesFD, err := unix.Openat(bundleFD, bundleClassesDir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		if errors.Is(err, syscall.ELOOP) || errors.Is(err, syscall.ENOTDIR) {
+			return -1, clierror.New("SW_BUNDLE_INVALID", fmt.Sprintf("bundle path %q must be a real directory, not a symlink", filepath.Join(cleanBundle, bundleClassesDir))).WithCause(err)
+		}
+		return -1, err
+	}
+	return classesFD, nil
+}
+
+func writeFileAtomicAtDirFD(dirFD int, name string, data []byte, perm uint32) error {
+	var randBuf [8]byte
+	if _, err := rand.Read(randBuf[:]); err != nil {
 		return err
 	}
-	var nonce [8]byte
-	if _, err := rand.Read(nonce[:]); err != nil {
-		return err
-	}
-	tmp := fmt.Sprintf(".%s.sw-%s", filepath.Base(name), hex.EncodeToString(nonce[:]))
-	f, err := root.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
+	tmpName := fmt.Sprintf(".%s.tmp.%s", name, hex.EncodeToString(randBuf[:]))
+	fd, err := unix.Openat(dirFD, tmpName, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, perm)
 	if err != nil {
 		return err
 	}
-	defer func() { _ = root.Remove(tmp) }()
+	cleanup := func() {
+		_ = unix.Unlinkat(dirFD, tmpName, 0)
+	}
+	f := os.NewFile(uintptr(fd), tmpName)
 	if _, err := f.Write(data); err != nil {
 		_ = f.Close()
+		cleanup()
 		return err
 	}
 	if err := f.Sync(); err != nil {
 		_ = f.Close()
+		cleanup()
 		return err
 	}
 	if err := f.Close(); err != nil {
+		cleanup()
 		return err
 	}
-	return root.Rename(tmp, name)
+	if err := unix.Renameat(dirFD, tmpName, dirFD, name); err != nil {
+		cleanup()
+		return err
+	}
+	_ = unix.Fsync(dirFD)
+	return nil
 }
 
 // writeBundleClassSidecar atomically writes the mutable class promotion record
-// outside the immutable generation payload directory, anchored through an already-open
-// parent store os.Root -> bundle os.Root -> .classes os.Root (zero path-based TOCTOU).
+// outside the immutable generation payload directory using fd-anchored O_DIRECTORY|O_NOFOLLOW
+// opens (zero pathname TOCTOU and immune to relative symlinks within the store).
 func writeBundleClassSidecar(bundleDir, genDigest string, rec bundleClassRecord) error {
 	hexPart, err := generationDigestHex(genDigest)
 	if err != nil {
-		return err
-	}
-	cleanBundle := filepath.Clean(bundleDir)
-	bundleBase := filepath.Base(cleanBundle)
-	if err := validateBundleID(bundleBase); err != nil {
 		return err
 	}
 	bytes, err := json.MarshalIndent(rec, "", "  ")
@@ -459,41 +511,39 @@ func writeBundleClassSidecar(bundleDir, genDigest string, rec bundleClassRecord)
 		return err
 	}
 	bytes = append(bytes, '\n')
-	storeRoot, err := os.OpenRoot(filepath.Dir(cleanBundle))
+	classesFD, err := openBundleClassesDirFD(bundleDir, true)
 	if err != nil {
 		return err
 	}
-	defer func() { _ = storeRoot.Close() }()
-	if info, statErr := storeRoot.Lstat(bundleBase); statErr != nil {
-		return statErr
-	} else if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
-		return clierror.New("SW_BUNDLE_INVALID", fmt.Sprintf("refusing symlink bundle path %s", cleanBundle))
-	}
-	bundleRoot, err := storeRoot.OpenRoot(bundleBase)
-	if err != nil {
-		return clierror.New("SW_BUNDLE_INVALID", fmt.Sprintf("open bundle directory %q", cleanBundle)).WithCause(err)
-	}
-	defer func() { _ = bundleRoot.Close() }()
-	if info, statErr := bundleRoot.Lstat(bundleClassesDir); statErr == nil {
-		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
-			return clierror.New("SW_BUNDLE_INVALID", fmt.Sprintf("bundle path %q must be a real directory, not a symlink", filepath.Join(cleanBundle, bundleClassesDir)))
-		}
-	} else if errors.Is(statErr, os.ErrNotExist) {
-		if mkErr := bundleRoot.Mkdir(bundleClassesDir, 0o750); mkErr != nil && !errors.Is(mkErr, os.ErrExist) {
-			return mkErr
-		}
-	} else {
-		return statErr
-	}
-	classesRoot, err := bundleRoot.OpenRoot(bundleClassesDir)
-	if err != nil {
-		return clierror.New("SW_BUNDLE_INVALID", fmt.Sprintf("open bundle sidecar directory %q", filepath.Join(cleanBundle, bundleClassesDir))).WithCause(err)
-	}
-	defer func() { _ = classesRoot.Close() }()
-	if err := writeFileAtomicInRoot(classesRoot, hexPart+".json", bytes, 0o600); err != nil {
+	defer func() { _ = unix.Close(classesFD) }()
+	if err := writeFileAtomicAtDirFD(classesFD, hexPart+".json", bytes, 0o600); err != nil {
 		return err
 	}
-	return writeFileAtomicInRoot(classesRoot, bundleClassLatest, bytes, 0o600)
+	return writeFileAtomicAtDirFD(classesFD, bundleClassLatest, bytes, 0o600)
+}
+
+// clearBundleClassSidecar removes any surviving authoritative class sidecar for genDigest
+// (and latest.json) when host config downgrades a bundle out of trusted tier.
+func clearBundleClassSidecar(bundleDir, genDigest string) error {
+	hexPart, err := generationDigestHex(genDigest)
+	if err != nil {
+		return err
+	}
+	classesFD, err := openBundleClassesDirFD(bundleDir, false)
+	if err != nil {
+		if errors.Is(err, syscall.ENOENT) || errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	defer func() { _ = unix.Close(classesFD) }()
+	for _, name := range []string{hexPart + ".json", bundleClassLatest} {
+		if err := unix.Unlinkat(classesFD, name, 0); err != nil && !errors.Is(err, syscall.ENOENT) {
+			return err
+		}
+	}
+	_ = unix.Fsync(classesFD)
+	return nil
 }
 
 func payloadModeFor(name, exeName string, requested os.FileMode) os.FileMode {

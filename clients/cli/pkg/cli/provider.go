@@ -994,7 +994,16 @@ func installBuiltProviderBundleWithDaemon(out io.Writer, options *globalOptions,
 		bundlesLockMu.Unlock()
 		return lockErr
 	}
-	_, commitErr := commitContentAddressedBundle(into, manifest.Bundle, genDigest, name, stagedFiles, true)
+	_, commitErr := commitContentAddressedBundleWithSigners(
+		context.Background(),
+		filepath.Join(filepath.Dir(cfgPath), bundleSigners),
+		into,
+		manifest.Bundle,
+		genDigest,
+		name,
+		stagedFiles,
+		true,
+	)
 	unlockBundle()
 	bundlesLockMu.Unlock()
 	if commitErr != nil {
