@@ -513,7 +513,6 @@ async fn p1_explicitly_stopped_role_refuses_immediately_without_auto_wake() {
 /// Phase 0 / Test 2 (I2/I6): A hung ticket role must degrade within `tickets.resolve.v1`'s
 /// 15 s budget, returning a normalised reference, `coverage = unavailable`, and `lookup_warning`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "bundle-role-resilience P0: un-ignore in Phase 5 (I2/I6)"]
 async fn p0_i2_i6_hung_ticket_role_degrades_within_budget_with_unavailable_coverage() {
     let dir = tempfile::tempdir().expect("tempdir");
     let bundles_dir = dir.path().join("bundles");
@@ -911,7 +910,6 @@ fn sw_swd_live(
 /// Phase 0 / Test 6 (I7): `tickets.snapshots.observe.v1` must refresh referenced tickets across
 /// non-default Contexts rather than only `ContextId::default()`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "bundle-role-resilience P0: un-ignore in Phase 5 (I7)"]
 async fn p0_i7_ticket_snapshots_refresh_covers_non_default_contexts() {
     let dir = tempfile::tempdir().expect("tempdir");
     let bundles_dir = dir.path().join("bundles");

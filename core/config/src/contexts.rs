@@ -93,6 +93,12 @@ pub struct ContextIntegrationsConfig {
     pub env_file: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guest_user: Option<String>,
+    /// Explicit per-Context bare ticket prefix -> canonical source mappings (e.g. `INT` -> `youtrack`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub ticket_prefixes: BTreeMap<String, String>,
+    /// Explicit per-Context URL host -> canonical source mappings (e.g. `issues.example.test` -> `youtrack`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub ticket_hosts: BTreeMap<String, String>,
 }
 
 /// One named workspace context in `config.toml`'s `contexts` mapping.

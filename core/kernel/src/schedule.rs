@@ -701,21 +701,28 @@ pub(crate) fn trigger(
 }
 
 /// Triggers an early read of every recurring Operation whose capability is read again
-/// once an Operation of `settled` settles, as a readiness check is once the Operation that
-/// fixes its step settles.
+/// once an Operation of `settled` settles in `settled_context`.
+///
+/// Non-default Context schedules only wake for their own `ContextId`; capabilities declaring
+/// [`sw_kernel_types::TriggerScope::SameContext`] never fan out across Contexts even for the
+/// default Context (P4).
 pub(crate) fn fixed_by(
     core: &mut Core,
     tx: &mut Txn<'_, Full>,
     settled: &CapabilityName,
+    settled_context: &crate::context::ContextId,
     now: Timestamp,
 ) -> Result<(), Abort> {
     let due: Vec<Operation> = core
         .records
         .values()
         .filter(|r| {
-            core.registry
-                .get(&r.capability)
-                .is_some_and(|d| d.triggered_by.contains(settled))
+            core.registry.get(&r.capability).is_some_and(|d| {
+                d.triggered_by.contains(settled)
+                    && (&r.context == settled_context
+                        || (r.context.is_default()
+                            && d.trigger_scope == sw_kernel_types::TriggerScope::AnyContext))
+            })
         })
         .filter(|r| matches!(ReadAt::of(r), Some(ReadAt::Waiting | ReadAt::Reading)))
         .filter(|r| !core.pending_for(r.id))
@@ -784,6 +791,22 @@ mod tests {
         assert_eq!(
             (recorded.interval_seconds, recorded.jitter_seconds),
             (60, 10)
+        );
+        let ctx_a: crate::context::ContextId = "ctx-a".parse().unwrap();
+        let ctx_b: crate::context::ContextId = "ctx-b".parse().unwrap();
+        assert_eq!(
+            ok.recorded_in(&Value::Null, &ctx_a)
+                .unwrap()
+                .budget
+                .as_str(),
+            "source:gitlab/gitlab.test@ctx:ctx-a"
+        );
+        assert_eq!(
+            ok.recorded_in(&Value::Null, &ctx_b)
+                .unwrap()
+                .budget
+                .as_str(),
+            "source:gitlab/gitlab.test@ctx:ctx-b"
         );
     }
 

@@ -198,63 +198,63 @@ fn settle_refused_recorded_child(
             saved.push((op_id, prior));
         }
     }
-    let build_res =
-        (|| -> Result<(Vec<NewEntry>, Option<crate::principal::CapabilityName>), Abort> {
-            let mut entries = vec![
-                NewEntry::new(
-                    operation,
-                    now,
-                    Body::Result(ResultRecorded {
-                        state: TerminalKind::Failed,
-                        summary: refusal.message.clone(),
-                        artifacts: Vec::new(),
-                        error: Some(ResultError {
-                            code: refusal.code,
-                            reason: refusal.reason.clone(),
-                            message: refusal.message.clone(),
-                            chain: Vec::new(),
-                            persistence: Persistence::Transient,
-                        }),
-                        last_entry: None,
-                        sealed: None,
-                        output_artifact: None,
-                        diagnostic_artifact: None,
-                        output: serde_json::Map::new(),
-                    }),
-                )?,
-                NewEntry::new(
-                    operation,
-                    now,
-                    Body::Published(Published {
-                        views: vec!["operation".to_owned()],
-                    }),
-                )?,
-                NewEntry::new(
-                    operation,
-                    now,
-                    Body::Settled(Settled {
-                        leases_released: released,
-                        resource_generation: None,
-                    }),
-                )?,
-            ];
-            let mut cap = None;
-            if let Some(record) = core.records.get(&operation) {
-                cap = Some(record.capability.clone());
-                if crate::owner::abandoned(core, record, TerminalKind::Failed)
-                    && let Some(wake) = crate::owner::release(core, record, now)?
-                {
-                    entries.push(wake);
-                }
-            }
-            entries.extend(crate::wake::settled_resource_wakes(
-                core,
+    type SettledTarget = (crate::principal::CapabilityName, crate::context::ContextId);
+    let build_res = (|| -> Result<(Vec<NewEntry>, Option<SettledTarget>), Abort> {
+        let mut entries = vec![
+            NewEntry::new(
                 operation,
-                TerminalKind::Failed,
                 now,
-            )?);
-            Ok((entries, cap))
-        })();
+                Body::Result(ResultRecorded {
+                    state: TerminalKind::Failed,
+                    summary: refusal.message.clone(),
+                    artifacts: Vec::new(),
+                    error: Some(ResultError {
+                        code: refusal.code,
+                        reason: refusal.reason.clone(),
+                        message: refusal.message.clone(),
+                        chain: Vec::new(),
+                        persistence: Persistence::Transient,
+                    }),
+                    last_entry: None,
+                    sealed: None,
+                    output_artifact: None,
+                    diagnostic_artifact: None,
+                    output: serde_json::Map::new(),
+                }),
+            )?,
+            NewEntry::new(
+                operation,
+                now,
+                Body::Published(Published {
+                    views: vec!["operation".to_owned()],
+                }),
+            )?,
+            NewEntry::new(
+                operation,
+                now,
+                Body::Settled(Settled {
+                    leases_released: released,
+                    resource_generation: None,
+                }),
+            )?,
+        ];
+        let mut settled_info = None;
+        if let Some(record) = core.records.get(&operation) {
+            settled_info = Some((record.capability.clone(), record.context.clone()));
+            if crate::owner::abandoned(core, record, TerminalKind::Failed)
+                && let Some(wake) = crate::owner::release(core, record, now)?
+            {
+                entries.push(wake);
+            }
+        }
+        entries.extend(crate::wake::settled_resource_wakes(
+            core,
+            operation,
+            TerminalKind::Failed,
+            now,
+        )?);
+        Ok((entries, settled_info))
+    })();
     for (op_id, prior) in saved {
         match prior {
             Some(prev) => {
@@ -265,10 +265,10 @@ fn settle_refused_recorded_child(
             }
         }
     }
-    let (entries, cap) = build_res?;
+    let (entries, settled_info) = build_res?;
     core.append(tx, entries)?;
-    if let Some(cap) = cap {
-        crate::schedule::fixed_by(core, tx, &cap, now)?;
+    if let Some((cap, settled_ctx)) = settled_info {
+        crate::schedule::fixed_by(core, tx, &cap, &settled_ctx, now)?;
     }
     Ok(())
 }
@@ -369,6 +369,25 @@ impl crate::Kernel {
     /// [`crate::FAILING_SCHEDULE_THRESHOLD`].
     pub fn failing_schedules(&self) -> Vec<crate::FailingSchedule> {
         crate::schedule::failing(&self.core)
+    }
+
+    /// Live recurring Operations for `capability` owned by `principal` across all Contexts.
+    pub fn live_schedules_for(
+        &self,
+        capability: &crate::CapabilityName,
+        principal: &crate::Principal,
+    ) -> Vec<(crate::OperationId, crate::ContextId)> {
+        self.core
+            .records
+            .values()
+            .filter(|r| {
+                !r.settled()
+                    && r.schedule.is_some()
+                    && &r.capability == capability
+                    && &r.principal == principal
+            })
+            .map(|r| (r.id, r.context.clone()))
+            .collect()
     }
 
     /// Configures the in-memory settled Operation record window and enforces it immediately.

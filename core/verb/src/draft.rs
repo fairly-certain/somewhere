@@ -202,6 +202,7 @@ fn declaration(fixed: Fixed, options: Options) -> CapabilityDecl {
         timeout,
         schedule,
         triggered_by,
+        trigger_scope: sw_kernel_types::TriggerScope::AnyContext,
         follow_up,
         evidence,
         describe,

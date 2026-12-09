@@ -174,9 +174,9 @@ pub use sw_kernel_types::{
     RegistryError, Reply, RequestKind, ResourceAt, ResourceKind, ResourceRecord, ResourceRef,
     ResourceRows, RestartCount, RestartLimit, Retention, Reverse, ReverseFn, RngIds, RowPin, Said,
     Schedule, SchemaDoc, ScopedBudgetFuture, Secret, SecretPath, Seq, SizedRow, SourceBudget,
-    SourceRead, SourceRefused, Spec, Subject, Terminal, TerminalKind, Under, UndoRefused, Undone,
-    ViewArgument, ViewPage, ViewPartition, WaitEvidence, WaitGuard, WaitKind, WaitPolicy,
-    WaitSubject, WhenBusy, WhenBusyRefused, WhileFailing, canonical_value_len,
+    SourceRead, SourceRefused, Spec, Subject, Terminal, TerminalKind, TriggerScope, Under,
+    UndoRefused, Undone, ViewArgument, ViewPage, ViewPartition, WaitEvidence, WaitGuard, WaitKind,
+    WaitPolicy, WaitSubject, WhenBusy, WhenBusyRefused, WhileFailing, canonical_value_len,
     current_attempt_budget, cut, cut_prefix, enter_wait_if_active, fault_signature,
     redact_sensitive, row_is_unknown, with_attempt_budget,
 };

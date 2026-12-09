@@ -156,6 +156,7 @@ sw_kernel_types::CapabilityDecl.schedule: Option<crate::schedule::Recurrence>
 sw_kernel_types::CapabilityDecl.secret: bool
 sw_kernel_types::CapabilityDecl.steerable: Vec<String>
 sw_kernel_types::CapabilityDecl.timeout: SignedDuration
+sw_kernel_types::CapabilityDecl.trigger_scope: TriggerScope
 sw_kernel_types::CapabilityDecl.triggered_by: Vec<CapabilityName>
 sw_kernel_types::CapabilityDecl.when_busy: WhenBusy
 sw_kernel_types::CapabilityDecl: impl CapabilityDecl :: fn bulkhead_in(&self, arguments: &Value) -> String
@@ -1020,6 +1021,7 @@ sw_kernel_types::Recurrence: impl Recurrence :: fn check(&self, class: EffectCla
 sw_kernel_types::Recurrence: impl Recurrence :: fn holds(&self, state: TerminalKind, output: &Map<String, Value>) -> bool
 sw_kernel_types::Recurrence: impl Recurrence :: fn recorded(&self, arguments: &Value) -> Result<Schedule, SourceRefused>
 sw_kernel_types::Recurrence: impl Recurrence :: fn recorded_check(&self) -> Result<(), ScheduleError>
+sw_kernel_types::Recurrence: impl Recurrence :: fn recorded_in(&self, arguments: &Value, context: &crate::context::ContextId) -> Result<Schedule, SourceRefused>
 sw_kernel_types::Recurrence: impl fmt::Debug for Recurrence
 sw_kernel_types::Recurrence: struct Recurrence {}  #[derive(Clone)]
 sw_kernel_types::Refetch.arguments: Map<String, Value>
@@ -1231,6 +1233,9 @@ sw_kernel_types::TerminalKind::Failed: Failed
 sw_kernel_types::TerminalKind::Faulted: Faulted
 sw_kernel_types::TerminalKind::OutcomeUnknown: OutcomeUnknown
 sw_kernel_types::TerminalKind::Succeeded: Succeeded
+sw_kernel_types::TriggerScope: enum TriggerScope  #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+sw_kernel_types::TriggerScope::AnyContext: AnyContext
+sw_kernel_types::TriggerScope::SameContext: SameContext
 sw_kernel_types::Under.fence: Fence
 sw_kernel_types::Under.lease: LeaseId
 sw_kernel_types::Under: struct Under {}  #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]

@@ -480,3 +480,37 @@ pub(crate) fn reply_timeout_error(
         },
     }
 }
+
+/// Guard for an in-flight role call: sends `cancel` (only if the request frame was actually
+/// sent) and forgets the pending ID / releases the concurrency permit if dropped early.
+pub(crate) struct RoleWritten {
+    pub(crate) shared: Arc<RoleShared>,
+    pub(crate) link: RoleLink,
+    pub(crate) id: i64,
+    pub(crate) sent: bool,
+    pub(crate) answered: bool,
+    pub(crate) _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl RoleWritten {
+    pub(crate) fn mark_sent(&mut self) {
+        self.sent = true;
+    }
+
+    pub(crate) fn done(mut self) {
+        self.answered = true;
+    }
+}
+
+impl Drop for RoleWritten {
+    fn drop(&mut self) {
+        if self.sent && !self.answered {
+            let _ = self
+                .link
+                .conn
+                .notify(method::CANCEL, json!({"call": self.id}));
+        }
+        self.link.conn.forget(self.id);
+        self.shared.close(self.link.epoch, self.id);
+    }
+}

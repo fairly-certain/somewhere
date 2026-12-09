@@ -1,17 +1,29 @@
 //! The catalogue Views every federated daemon folds for its enrolled peers.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use sw_core::{Daemon, StartRead};
-use sw_kernel::{CapabilityName, FoldSpec, ViewDecl, ViewUpdate};
+use sw_kernel::{CapabilityName, ContextId, FoldSpec, ViewDecl, ViewUpdate};
 
 use super::composition_error;
 use crate::error::SwdError;
 
-/// Submits the daemon's one-shot startup reads and recurring schedules, logging each outcome.
-pub(super) async fn submit_startup_reads(
-    daemon: &Daemon,
-    at_start: &[StartRead],
-    schedules: &[StartRead],
-) {
+/// What the daemon reads as itself once its socket serves: the reads of each start, the
+/// recurring reads it follows, none under `--no-schedules`, and the modules it starts again.
+pub(super) struct Reads<'a> {
+    pub(super) at_start: &'a [StartRead],
+    pub(super) schedules: &'a [StartRead],
+    pub(super) schedule_contexts: &'a BTreeMap<String, ContextId>,
+    pub(super) extensions: Option<&'a sw_extensions::Extensions>,
+}
+
+/// Submits the daemon's one-shot startup reads and recurring schedules (honoring per-Context
+/// schedule bindings and cancelling orphaned per-Context ticket schedules for removed Contexts),
+/// logging each outcome.
+pub(super) async fn submit_startup_reads(daemon: &Daemon, reads: &Reads<'_>) {
+    let at_start = reads.at_start;
+    let schedules = reads.schedules;
+    let schedule_contexts = reads.schedule_contexts;
     for (name, answer) in daemon.submit_start_reads(at_start).await {
         match answer {
             Ok(submitted) => {
@@ -20,7 +32,26 @@ pub(super) async fn submit_startup_reads(
             Err(error) => tracing::warn!(read = %name, %error, "the start read was refused"),
         }
     }
-    for (name, answer) in daemon.submit_schedules(schedules).await {
+    if let Ok(ticket_cap) = CapabilityName::new(crate::tickets::SNAPSHOTS_OBSERVE_CAPABILITY) {
+        let active_ticket_contexts: BTreeSet<ContextId> = schedules
+            .iter()
+            .filter(|s| s.capability == ticket_cap)
+            .map(|s| schedule_contexts.get(&s.name).cloned().unwrap_or_default())
+            .collect();
+        let removed = daemon
+            .cancel_orphaned_context_schedules(&ticket_cap, &active_ticket_contexts)
+            .await;
+        if removed > 0 {
+            tracing::info!(
+                removed,
+                "daemon.schedule.orphaned_ticket_contexts_cancelled"
+            );
+        }
+    }
+    for (name, answer) in daemon
+        .submit_schedules_with_contexts(schedules, schedule_contexts)
+        .await
+    {
         match answer {
             Ok(submitted) => {
                 tracing::info!(schedule = %name, outcome = ?submitted, "daemon.schedule")

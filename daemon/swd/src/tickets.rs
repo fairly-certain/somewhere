@@ -1,54 +1,63 @@
 //! Track E2 ticket source snapshots and canonical `tickets.resolve.v1`
 //! (docs/proposals/forge/core-platform/edges.md, "Freshness" and "Phases: E2").
 //!
-//! Keeps an in-memory snapshot cache (`TicketSnapshots`) implementing
-//! [`sw_family_claims::ReferenceSnapshots`] so `machine-summary` and `work` walks enrich
-//! referenced tickets with `"content": "external"` titles without ever blocking on the network.
-//! Ticket resolution and live snapshot fetching delegate to the Context's registered
-//! `ticket_role` extension ([`sw_extensions::Roles`] / [`sw_bundle::ticket_role::DynTicketSource`]);
-//! when no ticket bundle is serving, `tickets.resolve.v1` still normalizes canonical
-//! `<source>:<id>` references and explicit Context-configured issue URLs without shelling out
-//! to any vendor CLI or hardcoding organisation defaults.
+//! Keeps a Context-partitioned in-memory snapshot cache ([`TicketSnapshots`]) with per-link
+//! Generation provenance implementing [`sw_family_claims::ReferenceSnapshots`]. Ticket resolution
+//! and live snapshot fetching route through Context-scoped `ticket_role` bundles
+//! ([`sw_extensions::Roles`] / [`sw_bundle::ticket_role::DynTicketSource`]) with explicit budget
+//! splitting, truthful coverage, and per-Context fair snapshot scheduling.
+
+mod observe;
+mod resolve;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 
 use jiff::SignedDuration;
-use serde::Deserialize;
-use serde_json::{Map, Value, json};
-use sw_claims::{ClaimObject, ClaimRow, Reference};
-use sw_core::{Composer, DaemonSlot, StartRead};
-use sw_family_claims::{ReferenceSnapshot, ReferenceSnapshots};
+use serde_json::json;
+use sw_claims::Reference;
+use sw_core::{Composer, StartRead};
 use sw_kernel::describe::{CliHint, Describe};
 use sw_kernel::{
-    Budget, CapabilityDecl, CapabilityName, ContextId, Effect, EffectCall, EffectError,
-    EffectFuture, Execute, Rate, Receipt, Recurrence, Retention, SchemaDoc, SourceBudget,
-    ViewRequest,
+    CapabilityDecl, CapabilityName, ContextId, Effect, Rate, Recurrence, Retention, SchemaDoc,
+    SourceBudget, TriggerScope,
 };
 
+pub use resolve::{
+    CachedTicketSnapshot, FieldProvenance, SNAPSHOT_FRESH_TTL, TicketCoverage, TicketSnapshots,
+};
+
+use observe::TicketSnapshotsObserve;
+use resolve::TicketResolve;
+
 use crate::SwdError;
-use crate::error::err_failed;
 
 pub const ADAPTER: &str = "tickets";
 pub const RESOLVE_CAPABILITY: &str = "tickets.resolve.v1"; // ast-grep-ignore: no-capability-literal-rust -- home(names): forged's ticket resolve verb
 pub const SNAPSHOTS_OBSERVE_CAPABILITY: &str = "tickets.snapshots.observe.v1"; // ast-grep-ignore: no-capability-literal-rust -- home(names): forged's ticket snapshot observer
 
 const OBSERVE_INTERVAL: SignedDuration = SignedDuration::from_mins(5);
-const MAX_TICKETS_PER_RUN: usize = 32;
+pub(crate) const MAX_TICKETS_PER_RUN: usize = 32;
 
 const RESOLVE_INPUT: &str = r#"{"type":"object","properties":{"input":{"type":"string","minLength":1,"description":"Ticket key (e.g. APP-42), canonical reference (<source>:<id>), or issue URL"},"fetch":{"type":"boolean","description":"Fetch and cache a fresh title/state snapshot from the Context's ticket extension when not cached (default true)"}},"required":["input"],"additionalProperties":false}"#;
-const RESOLVE_OUTPUT: &str = r#"{"type":"object","properties":{"reference":{"type":"object"},"url":{"type":"string"},"title":{"type":"string"},"state":{"type":"string"},"summary":{"type":"string"},"content":{"type":"string"},"cached":{"type":"boolean"},"lookup_warning":{"type":"string"}}}"#;
+const RESOLVE_OUTPUT: &str = r#"{"type":"object","properties":{"reference":{"type":"object"},"url":{"type":"string"},"title":{"type":"string"},"state":{"type":"string"},"summary":{"type":"string"},"content":{"type":"string"},"cached":{"type":"boolean"},"coverage":{"type":"string","enum":["checked","unchecked","stale","partial","unavailable"]},"observed_at":{"type":"string"},"provenance":{"type":"object"},"lookup_warning":{"type":"string"}}}"#;
 const OBSERVE_INPUT: &str = r#"{"type":"object","properties":{"tickets":{"type":"array","items":{"type":"string"},"description":"Optional explicit ticket inputs to refresh; when omitted, refreshes only tickets referenced in live claims"}},"additionalProperties":false}"#;
-const OBSERVE_OUTPUT: &str = r#"{"type":"object","properties":{"referenced":{"type":"integer"},"fetched":{"type":"integer"},"failed":{"type":"integer"},"snapshots":{"type":"array"}}}"#;
+const OBSERVE_OUTPUT: &str = r#"{"type":"object","properties":{"referenced":{"type":"integer"},"fetched":{"type":"integer"},"failed":{"type":"integer"},"coverage":{"type":"string","enum":["checked","unchecked","stale","partial","unavailable"]},"short_circuited":{"type":"integer"},"snapshots":{"type":"array"}}}"#;
 
-/// Context-scoped fallback URL settings for ticket reference normalization when no
-/// `ticket_role` bundle is serving.
+/// Context-scoped fallback URL, prefix, and host settings for ticket reference normalization
+/// when no `ticket_role` bundle is serving.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TicketSettings {
-    /// Active context name for diagnostic error messages.
+    /// Context name for diagnostic error messages.
     pub context: Option<String>,
     /// Explicit issue tracker base URL from `contexts.<name>.integrations.youtrack_base_url`.
     pub base_url: Option<String>,
+    /// Explicit bare ticket key prefix -> canonical source mappings (keys uppercased).
+    pub prefix_sources: BTreeMap<String, String>,
+    /// Explicit URL host -> canonical source mappings (keys lowercased).
+    pub host_sources: BTreeMap<String, String>,
+    /// Optional unambiguous default canonical source for bare `<PREFIX>-<NUM>` keys.
+    pub default_source: Option<String>,
 }
 
 impl TicketSettings {
@@ -56,13 +65,39 @@ impl TicketSettings {
         context: Option<&str>,
         integrations: Option<&sw_config::ContextIntegrationsConfig>,
     ) -> Self {
+        let base_url = integrations
+            .and_then(|i| {
+                i.youtrack_base_url
+                    .as_deref()
+                    .or(i.youtrack_server.as_deref())
+            })
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let mut prefix_sources = BTreeMap::new();
+        let mut host_sources = BTreeMap::new();
+        if let Some(i) = integrations {
+            for (k, v) in &i.ticket_prefixes {
+                let key = k.trim().to_ascii_uppercase();
+                let val = v.trim().to_ascii_lowercase();
+                if !key.is_empty() && !val.is_empty() {
+                    prefix_sources.insert(key, val);
+                }
+            }
+            for (k, v) in &i.ticket_hosts {
+                let key = k.trim().to_ascii_lowercase();
+                let val = v.trim().to_ascii_lowercase();
+                if !key.is_empty() && !val.is_empty() {
+                    host_sources.insert(key, val);
+                }
+            }
+        }
         Self {
             context: context.map(str::to_owned),
-            base_url: integrations
-                .and_then(|i| i.youtrack_base_url.as_deref())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned),
+            base_url,
+            prefix_sources,
+            host_sources,
+            default_source: None,
         }
     }
 
@@ -70,6 +105,70 @@ impl TicketSettings {
         self.base_url
             .as_deref()
             .is_some_and(|s| !s.trim().is_empty())
+            || !self.prefix_sources.is_empty()
+            || !self.host_sources.is_empty()
+            || self.default_source.is_some()
+    }
+}
+
+/// Per-`ContextId` registry of [`TicketSettings`] built from all configured Contexts so one
+/// Context's integrations never leak into another Context at composition or runtime (Phase 5).
+#[derive(Debug, Clone, Default)]
+pub struct TicketContextMap {
+    per_context: BTreeMap<ContextId, TicketSettings>,
+    known_contexts: BTreeSet<ContextId>,
+}
+
+impl TicketContextMap {
+    pub fn single(context: ContextId, settings: TicketSettings) -> Self {
+        let mut map = Self::default();
+        map.known_contexts.insert(context.clone());
+        map.per_context.insert(context, settings);
+        map
+    }
+
+    pub fn from_config(config: &sw_config::Config) -> Self {
+        let mut map = Self::default();
+        for (name, ctx_cfg) in &config.contexts {
+            let Ok(ctx_id) = name.parse::<ContextId>() else {
+                continue;
+            };
+            map.known_contexts.insert(ctx_id.clone());
+            let settings =
+                TicketSettings::from_context(Some(name.as_str()), ctx_cfg.integrations.as_ref());
+            if settings.is_configured() {
+                map.per_context.insert(ctx_id, settings);
+            }
+        }
+        map
+    }
+
+    /// Resolves [`TicketSettings`] strictly for `context` (never leaking another Context's config).
+    pub fn for_context(&self, context: &ContextId) -> TicketSettings {
+        self.per_context
+            .get(context)
+            .cloned()
+            .unwrap_or_else(|| TicketSettings {
+                context: Some(context.as_str().to_owned()),
+                ..TicketSettings::default()
+            })
+    }
+
+    /// Returns every [`ContextId`] that should run a recurring `tickets.snapshots.observe.v1`
+    /// schedule: any Context with ticket settings, plus all configured Contexts (and default)
+    /// when any `ticket_role` bundle is installed.
+    pub fn scheduled_contexts(&self, roles: Option<&sw_extensions::Roles>) -> BTreeSet<ContextId> {
+        let mut out: BTreeSet<ContextId> = self
+            .per_context
+            .iter()
+            .filter(|(_, s)| s.is_configured())
+            .map(|(c, _)| c.clone())
+            .collect();
+        if roles.is_some_and(sw_extensions::Roles::has_any_ticket_role) {
+            out.insert(ContextId::default());
+            out.extend(self.known_contexts.iter().cloned());
+        }
+        out
     }
 }
 
@@ -83,8 +182,8 @@ pub(crate) fn normalize_issue_base_url(base: &str) -> String {
 }
 
 /// Normalizes a canonical `<source>:<id>` reference, explicit `/issue/<KEY>` URL, or bare
-/// `<PREFIX>-<NUM>` key (when `settings.base_url` is explicitly configured). Never falls back
-/// to any organisation-specific host.
+/// `<PREFIX>-<NUM>` key using `settings`'s Context-scoped prefix/host mappings or explicit
+/// `base_url`. Never falls back to any organisation-specific host.
 pub fn normalize_ticket_input_with(
     raw: &str,
     settings: &TicketSettings,
@@ -99,6 +198,21 @@ pub fn normalize_ticket_input_with(
         let (prefix, tail) = rest
             .split_once("/issue/")
             .ok_or_else(|| format!("URL {trimmed:?} does not contain `/issue/<KEY>`"))?;
+        let host_full = prefix
+            .split('/')
+            .next()
+            .unwrap_or_default()
+            .split('@')
+            .next_back()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let host_no_port = host_full.split(':').next().unwrap_or(&host_full);
+        let mapped_source = settings
+            .host_sources
+            .get(&host_full)
+            .or_else(|| settings.host_sources.get(host_no_port))
+            .cloned()
+            .unwrap_or_else(|| "issue".to_owned());
         let candidate = tail.split(['/', '?', '#']).next().unwrap_or_default();
         let upper = validate_issue_key(candidate, raw)?;
         let canonical_url = format!("{scheme}://{prefix}/issue/{upper}");
@@ -106,7 +220,7 @@ pub fn normalize_ticket_input_with(
         if !aliases.iter().any(|a| a == &canonical_url) {
             aliases.push(canonical_url.clone());
         }
-        let reference = Reference::new("issue", upper)
+        let reference = Reference::new(mapped_source, upper)
             .map_err(|e| e.to_string())?
             .with_aliases(aliases);
         return Ok((reference, canonical_url));
@@ -133,25 +247,36 @@ pub fn normalize_ticket_input_with(
     }
 
     let upper = validate_issue_key(trimmed, raw)?;
-    let Some(base) = settings
+    let key_prefix = upper.split_once('-').map(|(p, _)| p).unwrap_or_default();
+    let explicit_source = settings
+        .prefix_sources
+        .get(key_prefix)
+        .or_else(|| settings.prefix_sources.get("*"))
+        .or(settings.default_source.as_ref())
+        .cloned();
+    let base = settings
         .base_url
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-    else {
+        .filter(|s| !s.is_empty());
+
+    let Some(source) = explicit_source.or_else(|| base.map(|_| "issue".to_owned())) else {
         return Err(format!(
-            "no ticket extension or base_url configured for context {:?}; install a ticket bundle or pass `<source>:<id>`",
+            "no ticket extension, prefix mapping, or base_url configured for context {:?}; install a ticket bundle or pass `<source>:<id>`",
             settings.context.as_deref().unwrap_or("default")
         ));
     };
-    let url = format!("{}{upper}", normalize_issue_base_url(base));
-    let reference = Reference::new("issue", upper)
-        .map_err(|e| e.to_string())?
-        .with_aliases(vec![url.clone()]);
+    let url = base
+        .map(|b| format!("{}{upper}", normalize_issue_base_url(b)))
+        .unwrap_or_default();
+    let mut reference = Reference::new(source, upper).map_err(|e| e.to_string())?;
+    if !url.is_empty() {
+        reference = reference.with_aliases(vec![url.clone()]);
+    }
     Ok((reference, url))
 }
 
-fn validate_issue_key(candidate: &str, raw: &str) -> Result<String, String> {
+pub(crate) fn validate_issue_key(candidate: &str, raw: &str) -> Result<String, String> {
     let upper = candidate.to_ascii_uppercase();
     let Some((prefix, digits)) = upper.split_once('-') else {
         return Err(format!(
@@ -173,392 +298,46 @@ fn validate_issue_key(candidate: &str, raw: &str) -> Result<String, String> {
     Ok(upper)
 }
 
-/// Thread-safe in-memory cache of resolved external ticket snapshots, partitioned by `ContextId`
-/// so resolved titles never leak across Contexts.
-#[derive(Debug, Default)]
-pub struct TicketSnapshots {
-    entries: RwLock<BTreeMap<(ContextId, String), ReferenceSnapshot>>,
-}
-
-impl TicketSnapshots {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn insert(&self, canonical: impl Into<String>, snapshot: ReferenceSnapshot) {
-        self.insert_in(&ContextId::default(), canonical, snapshot);
-    }
-
-    pub fn insert_in(
-        &self,
-        context: &ContextId,
-        canonical: impl Into<String>,
-        snapshot: ReferenceSnapshot,
-    ) {
-        if let Ok(mut guard) = self.entries.write() {
-            guard.insert((context.clone(), canonical.into()), snapshot);
-        }
-    }
-
-    pub fn get(&self, canonical: &str) -> Option<ReferenceSnapshot> {
-        self.get_in(&ContextId::default(), canonical)
-    }
-
-    pub fn get_in(&self, context: &ContextId, canonical: &str) -> Option<ReferenceSnapshot> {
-        self.entries
-            .read()
-            .ok()
-            .and_then(|guard| guard.get(&(context.clone(), canonical.to_owned())).cloned())
+/// Schedule name for `tickets.snapshots.observe.v1` in `context`.
+pub fn snapshot_schedule_name(context: &ContextId) -> String {
+    if context.is_default() {
+        "tickets-snapshots".into()
+    } else {
+        format!("tickets-snapshots-{context}")
     }
 }
 
-impl ReferenceSnapshots for TicketSnapshots {
-    fn resolve(&self, reference: &Reference) -> Option<ReferenceSnapshot> {
-        self.get(&reference.canonical())
-    }
-
-    fn resolve_in(&self, context: &ContextId, reference: &Reference) -> Option<ReferenceSnapshot> {
-        self.get_in(context, &reference.canonical())
-    }
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ResolveArgs {
-    input: String,
-    #[serde(default = "default_true")]
-    fetch: bool,
-}
-
-fn default_true() -> bool {
-    true
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ObserveArgs {
-    #[serde(default)]
-    tickets: Vec<String>,
-}
-
-struct TicketResolve {
-    snapshots: Arc<TicketSnapshots>,
-    settings: TicketSettings,
-    roles: Option<sw_extensions::Roles>,
-}
-
-impl Execute for TicketResolve {
-    fn execute<'a>(
-        &'a self,
-        call: EffectCall<'a>,
-    ) -> EffectFuture<'a, Result<Receipt, EffectError>> {
-        Box::pin(async move {
-            let args: ResolveArgs =
-                serde_json::from_value(call.arguments.clone()).map_err(|e| {
-                    err_failed(
-                        sw_kernel::reason::SW_INTENT_ARGUMENTS,
-                        format!("invalid {RESOLVE_CAPABILITY} arguments: {e}"),
-                    )
-                })?;
-
-            // Prefer a live bundle-backed `DynTicketSource` scoped to `call.context`.
-            let mut resolve_warning: Option<String> = None;
-            if let Some(source) = self
-                .roles
-                .as_ref()
-                .and_then(|r| r.any_ticket_source_in(call.context))
-            {
-                match source.resolve(&args.input).await {
-                    Ok(ticket_ref) => {
-                        let reference =
-                            Reference::new(ticket_ref.source.clone(), ticket_ref.id.clone())
-                                .map_err(|e| {
-                                    err_failed(sw_kernel::reason::SW_EFFECT_FAILED, e.to_string())
-                                })?;
-                        let canonical = reference.canonical();
-                        let mut cached = false;
-                        let mut warning: Option<String> = None;
-                        let snapshot =
-                            if let Some(hit) = self.snapshots.get_in(call.context, &canonical) {
-                                cached = true;
-                                Some(hit)
-                            } else if args.fetch {
-                                match source.read(&ticket_ref.id).await {
-                                    Ok(rec) => {
-                                        let snap = ReferenceSnapshot {
-                                            title: Some(rec.title),
-                                            state: Some(rec.state),
-                                            summary: None,
-                                            url: rec.web_url.or_else(|| ticket_ref.web_url.clone()),
-                                        };
-                                        self.snapshots.insert_in(
-                                            call.context,
-                                            canonical.clone(),
-                                            snap.clone(),
-                                        );
-                                        Some(snap)
-                                    }
-                                    Err(err) => {
-                                        warning = Some(err.to_string());
-                                        None
-                                    }
-                                }
-                            } else {
-                                None
-                            };
-                        let mut output = Map::new();
-                        output.insert(
-                            "reference".into(),
-                            json!({
-                                "source": reference.source,
-                                "id": reference.id,
-                                "canonical": canonical,
-                                "aliases": Vec::<String>::new(),
-                            }),
-                        );
-                        let url = snapshot
-                            .as_ref()
-                            .and_then(|s| s.url.as_deref())
-                            .or(ticket_ref.web_url.as_deref())
-                            .filter(|u| !u.is_empty());
-                        if let Some(url) = url {
-                            output.insert("url".into(), json!(url));
-                        }
-                        if let Some(snap) = &snapshot {
-                            if let Some(title) = &snap.title {
-                                output.insert("title".into(), json!(title));
-                            }
-                            if let Some(state) = &snap.state {
-                                output.insert("state".into(), json!(state));
-                            }
-                            if let Some(summary) = &snap.summary {
-                                output.insert("summary".into(), json!(summary));
-                            }
-                        }
-                        output.insert("content".into(), json!("external"));
-                        output.insert("cached".into(), json!(cached));
-                        if let Some(warn) = warning {
-                            output.insert("lookup_warning".into(), json!(warn));
-                        }
-                        let summary = snapshot
-                            .as_ref()
-                            .and_then(|s| s.title.as_deref())
-                            .map_or_else(
-                                || format!("Resolved {canonical}."),
-                                |title| format!("Resolved {canonical}: {title}."),
-                            );
-                        return Ok(Receipt {
-                            provider: source.kind().to_owned(),
-                            native: json!({"canonical": canonical, "cached": cached, "role": source.kind()}),
-                            output,
-                            summary,
-                            resource_generation: None,
-                        });
-                    }
-                    Err(err) => {
-                        resolve_warning = Some(err.to_string());
-                    }
-                }
-            }
-
-            let (reference, url) = normalize_ticket_input_with(&args.input, &self.settings)
-                .map_err(|msg| {
-                    let detail = match &resolve_warning {
-                        Some(warn) => format!("{msg} (ticket role failed earlier: {warn})"),
-                        None => msg,
-                    };
-                    err_failed(sw_kernel::reason::SW_INTENT_ARGUMENTS, detail)
-                })?;
-            let canonical = reference.canonical();
-
-            let mut cached = false;
-            let snapshot = if let Some(hit) = self.snapshots.get_in(call.context, &canonical) {
-                cached = true;
-                Some(hit)
-            } else {
-                None
-            };
-
-            let mut output = Map::new();
-            output.insert(
-                "reference".into(),
-                json!({
-                    "source": reference.source,
-                    "id": reference.id,
-                    "canonical": canonical,
-                    "aliases": reference.aliases,
-                }),
-            );
-            if !url.is_empty() {
-                output.insert("url".into(), json!(url));
-            }
-            if let Some(snap) = &snapshot {
-                if let Some(title) = &snap.title {
-                    output.insert("title".into(), json!(title));
-                }
-                if let Some(state) = &snap.state {
-                    output.insert("state".into(), json!(state));
-                }
-                if let Some(summary) = &snap.summary {
-                    output.insert("summary".into(), json!(summary));
-                }
-            }
-            output.insert("content".into(), json!("external"));
-            output.insert("cached".into(), json!(cached));
-            if let Some(warn) = resolve_warning {
-                output.insert("lookup_warning".into(), json!(warn));
-            }
-
-            let summary = snapshot
-                .as_ref()
-                .and_then(|s| s.title.as_deref())
-                .map_or_else(
-                    || format!("Resolved {canonical}."),
-                    |title| format!("Resolved {canonical}: {title}."),
-                );
-            Ok(Receipt {
-                provider: ADAPTER.into(),
-                native: json!({"canonical": canonical, "cached": cached}),
-                output,
-                summary,
-                resource_generation: None,
-            })
-        })
-    }
-}
-
-struct TicketSnapshotsObserve {
-    daemon: DaemonSlot,
-    snapshots: Arc<TicketSnapshots>,
-    roles: Option<sw_extensions::Roles>,
-}
-
-impl Execute for TicketSnapshotsObserve {
-    fn execute<'a>(
-        &'a self,
-        call: EffectCall<'a>,
-    ) -> EffectFuture<'a, Result<Receipt, EffectError>> {
-        Box::pin(async move {
-            let args: ObserveArgs =
-                serde_json::from_value(call.arguments.clone()).map_err(|e| {
-                    err_failed(
-                        sw_kernel::reason::SW_INTENT_ARGUMENTS,
-                        format!("invalid {SNAPSHOTS_OBSERVE_CAPABILITY} arguments: {e}"),
-                    )
-                })?;
-
-            let mut inputs = BTreeSet::new();
-            if !args.tickets.is_empty() {
-                for raw in &args.tickets {
-                    let trimmed = raw.trim();
-                    if !trimmed.is_empty() {
-                        inputs.insert(trimmed.to_owned());
-                    }
-                }
-            } else if let Some(daemon) = self.daemon.get()
-                && let Ok(page) = daemon
-                    .view(ViewRequest {
-                        view: "claims".into(),
-                        operation: None,
-                        budget: Budget::default(),
-                        offset: 0,
-                        principal: None,
-                        delegation: None,
-                        arguments: Default::default(),
-                        context: call.context.clone(),
-                    })
-                    .await
-            {
-                for row in &page.rows {
-                    let Some(current) = row.get("current") else {
-                        continue;
-                    };
-                    if let Ok(claim) = serde_json::from_value::<ClaimRow>(current.clone())
-                        && claim.is_live()
-                        && let ClaimObject::Reference(reference) = claim.object
-                    {
-                        inputs.insert(reference.canonical());
-                    }
-                }
-            }
-
-            let referenced = inputs.len();
-            let mut fetched = 0usize;
-            let mut failed = 0usize;
-            let mut snapshots_out = Vec::new();
-
-            if let Some(source) = self
-                .roles
-                .as_ref()
-                .and_then(|r| r.any_ticket_source_in(call.context))
-            {
-                for raw in inputs.into_iter().take(MAX_TICKETS_PER_RUN) {
-                    let Ok(ticket_ref) = source.resolve(&raw).await else {
-                        continue;
-                    };
-                    let Ok(reference) =
-                        Reference::new(ticket_ref.source.clone(), ticket_ref.id.clone())
-                    else {
-                        failed += 1;
-                        continue;
-                    };
-                    match source.read(&ticket_ref.id).await {
-                        Ok(rec) => {
-                            let canonical = reference.canonical();
-                            let snap = ReferenceSnapshot {
-                                title: Some(rec.title),
-                                state: Some(rec.state),
-                                summary: None,
-                                url: rec.web_url.or(ticket_ref.web_url),
-                            };
-                            self.snapshots
-                                .insert_in(call.context, canonical.clone(), snap.clone());
-                            fetched += 1;
-                            snapshots_out.push(json!({
-                                "ref": canonical,
-                                "title": snap.title,
-                                "state": snap.state,
-                                "url": snap.url,
-                                "content": "external",
-                            }));
-                        }
-                        Err(_) => {
-                            failed += 1;
-                        }
-                    }
-                }
-            }
-
-            let mut output = Map::new();
-            output.insert("referenced".into(), json!(referenced));
-            output.insert("fetched".into(), json!(fetched));
-            output.insert("failed".into(), json!(failed));
-            output.insert("snapshots".into(), Value::Array(snapshots_out));
-            Ok(Receipt {
-                provider: ADAPTER.into(),
-                native: json!({"referenced": referenced, "fetched": fetched, "failed": failed}),
-                output,
-                summary: format!(
-                    "Refreshed {fetched} of {referenced} referenced ticket snapshot(s) ({failed} failed)."
-                ),
-                resource_generation: None,
-            })
-        })
-    }
-}
-
-/// Registers `tickets.resolve.v1` and `tickets.snapshots.observe.v1` with explicit
-/// context/integration overrides and optional bundle-backed [`sw_extensions::Roles`].
+/// Registers `tickets.resolve.v1` and `tickets.snapshots.observe.v1` for a single Context
+/// (convenience wrapper kept for tests and single-Context callers).
 pub fn register_with_roles(
     composer: &mut Composer,
     follow: bool,
     settings: TicketSettings,
     roles: Option<sw_extensions::Roles>,
 ) -> Result<Arc<TicketSnapshots>, SwdError> {
+    let ctx = settings
+        .context
+        .as_deref()
+        .and_then(|c| c.parse::<ContextId>().ok())
+        .unwrap_or_default();
+    let contexts = TicketContextMap::single(ctx, settings);
+    register_for_contexts(composer, follow, contexts, roles)
+}
+
+/// Registers `tickets.resolve.v1` and `tickets.snapshots.observe.v1` with per-Context
+/// [`TicketContextMap`] resolution and per-Context recurring schedules (Phase 5).
+pub fn register_for_contexts(
+    composer: &mut Composer,
+    follow: bool,
+    contexts: TicketContextMap,
+    roles: Option<sw_extensions::Roles>,
+) -> Result<Arc<TicketSnapshots>, SwdError> {
     let bad = |e: &dyn std::fmt::Display| SwdError::Failed(format!("ticket capabilities: {e}"));
     composer.adapter(ADAPTER);
     let snapshots = Arc::new(TicketSnapshots::new());
     let daemon = composer.daemon();
+    let scheduled_contexts = contexts.scheduled_contexts(roles.as_ref());
+    let contexts = Arc::new(contexts);
 
     let mut resolve = CapabilityDecl::new(
         CapabilityName::new(RESOLVE_CAPABILITY).map_err(|e| bad(&e))?,
@@ -566,7 +345,7 @@ pub fn register_with_roles(
         SchemaDoc::parse(RESOLVE_OUTPUT).map_err(|e| bad(&e))?,
         Effect::RepeatableRead(Arc::new(TicketResolve {
             snapshots: snapshots.clone(),
-            settings,
+            contexts,
             roles: roles.clone(),
         })),
         ADAPTER,
@@ -599,15 +378,16 @@ pub fn register_with_roles(
     };
     composer.capability(resolve);
 
+    let observe_cap = CapabilityName::new(SNAPSHOTS_OBSERVE_CAPABILITY).map_err(|e| bad(&e))?;
     let mut observe = CapabilityDecl::new(
-        CapabilityName::new(SNAPSHOTS_OBSERVE_CAPABILITY).map_err(|e| bad(&e))?,
+        observe_cap.clone(),
         SchemaDoc::parse(OBSERVE_INPUT).map_err(|e| bad(&e))?,
         SchemaDoc::parse(OBSERVE_OUTPUT).map_err(|e| bad(&e))?,
-        Effect::RepeatableRead(Arc::new(TicketSnapshotsObserve {
+        Effect::RepeatableRead(Arc::new(TicketSnapshotsObserve::new(
             daemon,
-            snapshots: snapshots.clone(),
+            snapshots.clone(),
             roles,
-        })),
+        ))),
         ADAPTER,
     );
     observe.timeout = SignedDuration::from_mins(1);
@@ -632,6 +412,7 @@ pub fn register_with_roles(
     .into_iter()
     .filter_map(|c| CapabilityName::new(c).ok())
     .collect();
+    observe.trigger_scope = TriggerScope::SameContext;
     observe.describe = Describe {
         summary: "Refresh cached ticket snapshots for tickets referenced in live claims.".into(),
         use_when: Some(
@@ -646,11 +427,16 @@ pub fn register_with_roles(
     composer.capability(observe);
 
     if follow {
-        composer.follow(StartRead {
-            name: "tickets-snapshots".into(),
-            capability: CapabilityName::new(SNAPSHOTS_OBSERVE_CAPABILITY).map_err(|e| bad(&e))?,
-            arguments: json!({}),
-        });
+        for ctx in scheduled_contexts {
+            composer.follow_in(
+                ctx.clone(),
+                StartRead {
+                    name: snapshot_schedule_name(&ctx),
+                    capability: observe_cap.clone(),
+                    arguments: json!({}),
+                },
+            );
+        }
     }
 
     Ok(snapshots)
@@ -659,6 +445,7 @@ pub fn register_with_roles(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sw_family_claims::{ReferenceSnapshot, ReferenceSnapshots};
 
     #[test]
     fn normalizes_canonical_refs_urls_and_explicit_base_url() {
@@ -695,10 +482,50 @@ mod tests {
     }
 
     #[test]
+    fn per_context_prefix_and_host_mappings_normalize_without_cross_context_leak() {
+        let mut cfg = sw_config::Config::default();
+        cfg.contexts.insert(
+            "ctx-a".into(),
+            sw_config::ContextConfig {
+                integrations: Some(sw_config::ContextIntegrationsConfig {
+                    youtrack_base_url: Some("https://tracker-a.example.test".into()),
+                    ticket_prefixes: BTreeMap::from([("INT".into(), "youtrack".into())]),
+                    ticket_hosts: BTreeMap::from([(
+                        "tracker-a.example.test".into(),
+                        "youtrack".into(),
+                    )]),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+        cfg.contexts.insert("ctx-b".into(), Default::default());
+
+        let map = TicketContextMap::from_config(&cfg);
+        let ctx_a: ContextId = "ctx-a".parse().unwrap();
+        let ctx_b: ContextId = "ctx-b".parse().unwrap();
+
+        let (r_key, u_key) =
+            normalize_ticket_input_with("INT-9722", &map.for_context(&ctx_a)).expect("key");
+        assert_eq!(r_key.canonical(), "youtrack:INT-9722");
+        assert_eq!(u_key, "https://tracker-a.example.test/issue/INT-9722");
+
+        let (r_url, _) = normalize_ticket_input_with(
+            "https://tracker-a.example.test/issue/INT-9722",
+            &map.for_context(&ctx_a),
+        )
+        .expect("url");
+        assert_eq!(r_url.canonical(), "youtrack:INT-9722");
+
+        // Context B must NOT inherit Context A's mappings or base_url.
+        assert!(normalize_ticket_input_with("INT-9722", &map.for_context(&ctx_b)).is_err());
+    }
+
+    #[test]
     fn unconfigured_context_refuses_bare_ticket_keys_with_no_org_default() {
         let unconfigured = TicketSettings {
             context: Some("personal".into()),
-            base_url: None,
+            ..TicketSettings::default()
         };
         let err = normalize_ticket_input_with("APP-42", &unconfigured).unwrap_err();
         assert!(err.contains("personal"), "{err}");
@@ -723,6 +550,21 @@ mod tests {
             normalize_issue_base_url("https://issues.example.test/issue/"),
             "https://issues.example.test/issue/"
         );
+    }
+
+    #[test]
+    fn round_robin_window_covers_more_than_32_tickets_fairly() {
+        let all: BTreeSet<String> = (1..=45).map(|i| format!("acme:T-{i:03}")).collect();
+        let w1 = observe::select_round_robin_window(&all, None, 32);
+        assert_eq!(w1.len(), 32);
+        assert_eq!(w1.first().map(String::as_str), Some("acme:T-001"));
+        assert_eq!(w1.last().map(String::as_str), Some("acme:T-032"));
+
+        let w2 = observe::select_round_robin_window(&all, w1.last().map(String::as_str), 32);
+        assert_eq!(w2.len(), 32);
+        assert_eq!(w2.first().map(String::as_str), Some("acme:T-033"));
+        assert!(w2.contains(&"acme:T-045".to_owned()));
+        assert_eq!(w2.last().map(String::as_str), Some("acme:T-019"));
     }
 
     #[test]

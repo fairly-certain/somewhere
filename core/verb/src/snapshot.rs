@@ -56,6 +56,7 @@ pub fn declaration(decl: &CapabilityDecl) -> Value {
         timeout,
         schedule,
         triggered_by,
+        trigger_scope: _,
         follow_up,
         evidence,
         describe,

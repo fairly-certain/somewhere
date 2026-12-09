@@ -75,6 +75,7 @@ sw_core::Composition.packets: Vec<sw_kernel::PacketDecl>
 sw_core::Composition.planner: Option<Arc<dyn Planner>>
 sw_core::Composition.readiness: Vec<ReadinessStep>
 sw_core::Composition.registry: Registry
+sw_core::Composition.schedule_contexts: BTreeMap<String, sw_kernel::ContextId>
 sw_core::Composition.schedules: Vec<StartRead>
 sw_core::Composition.slot: DaemonSlot
 sw_core::Composition.views: Vec<ViewDecl>
@@ -84,6 +85,7 @@ sw_core::DAEMON_PROVIDER: pub use sw_compose::DAEMON_PROVIDER
 sw_core::Daemon: impl Daemon :: async fn ack_consumer_cursor(&self, context: ContextId, bundle: String, stream: String, seq: u64, cursor: Option<String>, reset: bool) -> Result<ConsumerCursor, CoreError>
 sw_core::Daemon: impl Daemon :: async fn artifacts_derived_from(&self, instance: String, object: String) -> Result<Vec<EvidenceId>, CoreError>
 sw_core::Daemon: impl Daemon :: async fn by_key(&self, scope: Scope, key: IntentKey) -> Result<Option<OperationId>, CoreError>
+sw_core::Daemon: impl Daemon :: async fn cancel_orphaned_context_schedules(&self, capability: &CapabilityName, active_contexts: &BTreeSet<ContextId>) -> usize
 sw_core::Daemon: impl Daemon :: async fn carried(&self, id: OperationId) -> Result<Option<(OperationId, sw_kernel::proxy::ProxiedRef, Value)>, CoreError>
 sw_core::Daemon: impl Daemon :: async fn carried_here(&self) -> Result<Vec<(OperationId, DaemonId)>, CoreError>
 sw_core::Daemon: impl Daemon :: async fn carry(&self, owner: &str, intent: Intent) -> Result<crate::Carried, CoreError>
@@ -128,6 +130,7 @@ sw_core::Daemon: impl Daemon :: async fn shed_settled_caches(&self, keep: usize)
 sw_core::Daemon: impl Daemon :: async fn submit(&self, intent: Intent) -> Result<Submitted, CoreError>
 sw_core::Daemon: impl Daemon :: async fn submit_read(&self, intent: Intent) -> Result<Answered, CoreError>
 sw_core::Daemon: impl Daemon :: async fn submit_schedules(&self, reads: &[crate::compose::StartRead]) -> Vec<(String, Result<Submitted, CoreError>)>
+sw_core::Daemon: impl Daemon :: async fn submit_schedules_with_contexts(&self, reads: &[crate::compose::StartRead], contexts: &BTreeMap<String, ContextId>) -> Vec<(String, Result<Submitted, CoreError>)>
 sw_core::Daemon: impl Daemon :: async fn submit_start_reads(&self, reads: &[crate::compose::StartRead]) -> Vec<(String, Result<Submitted, CoreError>)>
 sw_core::Daemon: impl Daemon :: async fn submit_with_cause(&self, intent: Intent, cause: sw_kernel::CausalLineage) -> Result<Submitted, CoreError>
 sw_core::Daemon: impl Daemon :: async fn upsert_notification_rules(&self, rules: Vec<NotificationRule>) -> Result<(), CoreError>

@@ -485,6 +485,17 @@ pub struct QualifiedBulkhead {
     pub instances: BTreeMap<String, String>,
 }
 
+/// Which Contexts' settled Operations may trigger a recurring capability via `triggered_by`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TriggerScope {
+    /// Host-wide default-Context observers may be triggered by Operations settling in any Context;
+    /// non-default Context schedules still only wake for their own Context.
+    #[default]
+    AnyContext,
+    /// Only Operations settling in the exact same `ContextId` wake this recurring schedule.
+    SameContext,
+}
+
 /// A capability declared once, in data and handler together.
 #[derive(Debug, Clone)]
 pub struct CapabilityDecl {
@@ -539,6 +550,8 @@ pub struct CapabilityDecl {
     /// recurring Operation of this one, as a readiness check reads again once the Operation
     /// that fixes its step settles.
     pub triggered_by: Vec<CapabilityName>,
+    /// Context isolation policy for `triggered_by` wakes (defaults to [`TriggerScope::AnyContext`]).
+    pub trigger_scope: TriggerScope,
     /// The children a recurring read's result asks for, dispatched after it is published.
     pub follow_up: Option<FollowUpDecl>,
     /// A succeeded result retains its whole output as evidence, the first artifact the
@@ -659,6 +672,7 @@ impl CapabilityDecl {
             timeout: SignedDuration::from_mins(10),
             schedule: None,
             triggered_by: Vec::new(),
+            trigger_scope: TriggerScope::AnyContext,
             follow_up: None,
             evidence: false,
             describe: crate::describe::Describe::default(),

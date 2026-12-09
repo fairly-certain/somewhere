@@ -11,7 +11,7 @@ use sw_compute::{
     SystemClock,
 };
 use sw_core::driver::{self, Open, Started};
-use sw_core::{Composer, Composition, Daemon, DriverConfig, Exit, StartRead};
+use sw_core::{Composer, Composition, Daemon, DriverConfig, Exit};
 use sw_federation::{Endpoint, Federation, Incoming};
 use sw_kernel::{KernelConfig, RngIds};
 use sw_transport::{Owner, Transport};
@@ -862,13 +862,14 @@ pub fn run(flags: &Flags, extras: &dyn Extras) -> Result<Exit, SwdError> {
             incoming,
             stop: tailnet_stopped,
         },
-        Reads {
+        catalogue::Reads {
             at_start: &composition.at_start,
             schedules: if flags.no_schedules {
                 &[]
             } else {
                 &composition.schedules[..]
             },
+            schedule_contexts: &composition.schedule_contexts,
             extensions: extensions.as_ref(),
         },
     ))?;
@@ -916,14 +917,6 @@ struct Peers {
     stop: tokio::sync::watch::Receiver<bool>,
 }
 
-/// What the daemon reads as itself once its socket serves: the reads of each start, the
-/// recurring reads it follows, none under `--no-schedules`, and the modules it starts again.
-struct Reads<'a> {
-    at_start: &'a [StartRead],
-    schedules: &'a [StartRead],
-    extensions: Option<&'a sw_extensions::Extensions>,
-}
-
 /// The lifetime: serve the socket, and the control socket for the harness, until the driver
 /// exits; a signal is the daemon's own give-way. Once the socket serves, the daemon submits
 /// its start reads as itself, so every start, the empty store's first among them, reads every
@@ -935,7 +928,7 @@ async fn lifetime(
     clock: &Arc<dyn Clock>,
     flags: &Flags,
     peers: Peers,
-    reads: Reads<'_>,
+    reads: catalogue::Reads<'_>,
 ) -> Result<Exit, SwdError> {
     let Started {
         daemon,
@@ -1016,7 +1009,7 @@ async fn lifetime(
         }
     });
     let signals = background.spawn(watcher);
-    catalogue::submit_startup_reads(&daemon, reads.at_start, reads.schedules).await;
+    catalogue::submit_startup_reads(&daemon, &reads).await;
     // Brokered access loads the grants the log holds, starts forge-broker and follows the
     // machines View for the sockets it opens.
     if let Some(b) = serving.brokered {

@@ -10,7 +10,7 @@ use serde_json::Value;
 use sw_bundle::code_role::CodeRole;
 use sw_bundle::ingress_role::IngressRole;
 use sw_bundle::registry_role::RegistryRole;
-use sw_bundle::ticket_role::TicketRole;
+use sw_bundle::ticket_role::{TicketMatchers, TicketRole};
 use sw_bundle::vpn_pack_role::VpnPackRole;
 use sw_kernel::describe::CliHint;
 use sw_kernel::notify::NotificationRule;
@@ -94,6 +94,7 @@ pub struct ManifestExtensions {
     pub views: Vec<ManifestView>,
     pub notifications: Vec<NotificationRule>,
     pub ticket_role: Option<TicketRole>,
+    pub ticket_matchers: TicketMatchers,
     pub code_role: Option<CodeRole>,
     pub registry_role: Option<RegistryRole>,
     pub ingress_role: Option<IngressRole>,
@@ -199,12 +200,14 @@ pub(crate) fn parse(
     let mut ext = ManifestExtensions::default();
 
     if let Some(val) = raw.get("ticket_role").filter(|v| !v.is_null()) {
-        ext.ticket_role = Some(TicketRole::read(bundle_id, val).map_err(|e| {
+        let (role, matchers) = TicketRole::read_with_matchers(bundle_id, val).map_err(|e| {
             refuse(
                 "SW_MANIFEST_INCOMPLETE",
                 format!("{reference}: ticket_role: {e}"),
             )
-        })?);
+        })?;
+        ext.ticket_role = Some(role);
+        ext.ticket_matchers = matchers;
     }
     if let Some(val) = raw.get("code_role").filter(|v| !v.is_null()) {
         ext.code_role = Some(CodeRole::read(bundle_id, val).map_err(|e| {
@@ -484,6 +487,11 @@ impl crate::manifest::Manifest {
     /// The ticket role the manifest declares, when it declares one.
     pub fn ticket_role(&self) -> Option<&TicketRole> {
         self.extensions.ticket_role.as_ref()
+    }
+
+    /// Versioned optional ticket routing matchers declared on `ticket_role`.
+    pub fn ticket_matchers(&self) -> &TicketMatchers {
+        &self.extensions.ticket_matchers
     }
 
     /// The code host role the manifest declares, when it declares one.

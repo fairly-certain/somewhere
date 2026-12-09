@@ -208,6 +208,7 @@ impl Composer {
             readiness: reg.readiness,
             at_start: reg.at_start,
             schedules: reg.schedules,
+            schedule_contexts: reg.schedule_contexts,
             notifications: reg.notifications,
             bundle_notifications: self.bundle_notifications,
             packets: reg.packets,
@@ -236,6 +237,8 @@ pub struct Composition {
     pub at_start: Vec<StartRead>,
     /// The recurring reads the daemon follows as itself.
     pub schedules: Vec<StartRead>,
+    /// Optional non-default Context bindings for entries in `schedules`, keyed by `StartRead.name`.
+    pub schedule_contexts: BTreeMap<String, sw_kernel::ContextId>,
     /// The notification rules of the `notifications` View.
     pub notifications: Vec<NotificationRule>,
     pub bundle_notifications: BTreeMap<String, String>,

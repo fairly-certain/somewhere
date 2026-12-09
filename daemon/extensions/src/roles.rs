@@ -7,6 +7,8 @@
 //! `(bundle_id, ContextId)` so starting a pack in `beta` never overwrites `alpha`'s live link;
 //! shared stateless bundles share the default Context session.
 
+mod routing;
+
 use std::collections::BTreeMap;
 use std::sync::{Arc, PoisonError, RwLock};
 
@@ -14,7 +16,7 @@ use jiff::Timestamp;
 use sw_bundle::code_role::{CodeRole, DynCodeHost};
 use sw_bundle::ingress_role::{DynIngressProvider, IngressRole};
 use sw_bundle::registry_role::{DynArtifactRegistry, RegistryRole};
-use sw_bundle::ticket_role::{DynTicketSource, TicketRole};
+use sw_bundle::ticket_role::{DynTicketSource, TicketMatchers, TicketRole};
 use sw_bundle::vpn_pack_role::VpnPackRole;
 use sw_bundle::{
     Forbidden, RemoteArtifactRegistry, RemoteCodeHost, RemoteIngressProvider, RemoteTicketSource,
@@ -33,6 +35,7 @@ pub(crate) type RoleWakeBinder = Arc<dyn Fn(&str, &ContextId, &RoleSession) + Se
 #[derive(Clone)]
 struct BundleRoleTemplate {
     ticket: Option<TicketRole>,
+    ticket_matchers: TicketMatchers,
     code: Option<CodeRole>,
     registry: Option<RegistryRole>,
     ingress: Option<IngressRole>,
@@ -499,7 +502,10 @@ fn install_adapters(
         Some(role) => {
             state.tickets.insert(
                 key.clone(),
-                Arc::new(RemoteTicketSource::new(role.clone(), session.clone())),
+                Arc::new(
+                    RemoteTicketSource::new(role.clone(), session.clone())
+                        .with_matchers(tpl.ticket_matchers.clone()),
+                ),
             );
         }
         None => {
@@ -543,6 +549,7 @@ fn install_adapters(
 
 fn register_entry(state: &mut RoleState, installed: &Installed, forbidden: &Forbidden) {
     let ticket = installed.manifest.ticket_role().cloned();
+    let ticket_matchers = installed.manifest.ticket_matchers().clone();
     let code = installed.manifest.code_role().cloned();
     let registry = installed.manifest.registry_role().cloned();
     let ingress = installed.manifest.ingress_role().cloned();
@@ -566,6 +573,7 @@ fn register_entry(state: &mut RoleState, installed: &Installed, forbidden: &Forb
     }
     let tpl = BundleRoleTemplate {
         ticket,
+        ticket_matchers,
         code,
         registry,
         ingress,

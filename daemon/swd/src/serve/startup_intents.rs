@@ -257,7 +257,8 @@ mod tests {
     use crate::flags::Flags;
     use crate::listen;
     use crate::serve::bootstrap::{Tailnet, build_runtime};
-    use crate::serve::{Composed, Extras, Paths, Peers, Reads, Serving, compose, lifetime};
+    use crate::serve::catalogue::Reads;
+    use crate::serve::{Composed, Extras, Paths, Peers, Serving, compose, lifetime};
 
     #[derive(Clone, Default)]
     struct HangingProvider {
@@ -486,6 +487,7 @@ mod tests {
         let socket_path = paths.socket.clone();
         let log_path = dir.path().join("swd.log");
         let exit = rt.block_on(async move {
+            let empty_schedule_contexts = std::collections::BTreeMap::new();
             let lifetime_fut = lifetime(
                 started,
                 Serving {
@@ -521,6 +523,7 @@ mod tests {
                 Reads {
                     at_start: &[],
                     schedules: &[],
+                    schedule_contexts: &empty_schedule_contexts,
                     extensions: extensions.as_ref(),
                 },
             );

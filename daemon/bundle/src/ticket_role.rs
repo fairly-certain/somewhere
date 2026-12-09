@@ -3,6 +3,7 @@
 //! `TicketRole` manifest member, and object-safe `DynTicketSource`.
 
 use std::future::Future;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -91,6 +92,145 @@ pub struct TicketDescribe {
     pub class: ProviderClass,
 }
 
+/// Per-link Generation provenance captured from the exact subprocess link that answered a role call.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CallProvenance {
+    pub bundle: String,
+    pub generation: String,
+}
+
+/// Optional versioned routing matchers declared on a `ticket_role` manifest member.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TicketMatchers {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub schemes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub key_prefixes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hosts: Vec<String>,
+}
+
+/// Result of matching a raw ticket input against a [`TicketRole`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TicketMatch {
+    /// Explicitly claimed by this role's declared scheme/prefix/host matcher (or canonical `<kind>:`).
+    Exact,
+    /// Role declares no explicit matchers and serves as a legacy default fallback.
+    LegacyDefault,
+    /// Role explicitly scopes matchers that do not cover this input.
+    NoMatch,
+}
+
+impl TicketMatchers {
+    pub fn is_empty(&self) -> bool {
+        self.version.is_none()
+            && self.schemes.is_empty()
+            && self.key_prefixes.is_empty()
+            && self.hosts.is_empty()
+    }
+
+    pub fn has_explicit_rules(&self) -> bool {
+        !self.schemes.is_empty() || !self.key_prefixes.is_empty() || !self.hosts.is_empty()
+    }
+
+    pub fn validate(&self) -> Result<(), RoleError> {
+        if let Some(v) = self.version
+            && v != 1
+        {
+            return Err(RoleError(format!(
+                "ticket role matcher_version must be 1, got {v}"
+            )));
+        }
+        check_matcher_list("schemes", &self.schemes)?;
+        check_matcher_list("key_prefixes", &self.key_prefixes)?;
+        check_matcher_list("hosts", &self.hosts)?;
+        Ok(())
+    }
+
+    pub fn matches_input(&self, kind: &str, raw: &str) -> TicketMatch {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return TicketMatch::NoMatch;
+        }
+        if let Some((scheme, rest)) = trimmed.split_once("://")
+            && matches!(scheme, "https" | "http")
+        {
+            let host = rest
+                .split(['/', '?', '#'])
+                .next()
+                .unwrap_or_default()
+                .split('@')
+                .next_back()
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            let host_no_port = host.split(':').next().unwrap_or(&host);
+            if self.hosts.iter().any(|h| {
+                let h = h.trim().to_ascii_lowercase();
+                h == host || h == host_no_port
+            }) {
+                return TicketMatch::Exact;
+            }
+            return if self.has_explicit_rules() {
+                TicketMatch::NoMatch
+            } else {
+                TicketMatch::LegacyDefault
+            };
+        }
+        if let Some((scheme, id)) = trimmed.split_once(':')
+            && !scheme.trim().is_empty()
+            && !id.trim().is_empty()
+        {
+            let scheme = scheme.trim();
+            if self.schemes.iter().any(|s| s.eq_ignore_ascii_case(scheme))
+                || (!self.has_explicit_rules() && kind.eq_ignore_ascii_case(scheme))
+            {
+                return TicketMatch::Exact;
+            }
+            return if self.has_explicit_rules() {
+                TicketMatch::NoMatch
+            } else {
+                TicketMatch::LegacyDefault
+            };
+        }
+        if let Some((prefix, digits)) = trimmed.split_once('-')
+            && !prefix.is_empty()
+            && !digits.is_empty()
+            && digits.bytes().all(|b| b.is_ascii_digit())
+            && self
+                .key_prefixes
+                .iter()
+                .any(|p| p.eq_ignore_ascii_case(prefix))
+        {
+            return TicketMatch::Exact;
+        }
+        if self.has_explicit_rules() {
+            TicketMatch::NoMatch
+        } else {
+            TicketMatch::LegacyDefault
+        }
+    }
+}
+
+fn check_matcher_list(field: &str, values: &[String]) -> Result<(), RoleError> {
+    let mut seen = std::collections::BTreeSet::new();
+    for raw in values {
+        let norm = raw.trim().to_ascii_lowercase();
+        if norm.is_empty() {
+            return Err(RoleError(format!(
+                "ticket role `{field}` has an empty entry"
+            )));
+        }
+        if !seen.insert(norm) {
+            return Err(RoleError(format!(
+                "ticket role `{field}` declares duplicate entry {raw:?}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Checked `ticket_role` manifest member for a ticket bundle.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TicketRole {
@@ -100,12 +240,29 @@ pub struct TicketRole {
 
 impl TicketRole {
     pub fn read(bundle: &str, value: &Value) -> Result<Self, RoleError> {
+        Self::read_with_matchers(bundle, value).map(|(role, _)| role)
+    }
+
+    /// Reads a `ticket_role` manifest member together with its versioned optional routing
+    /// [`TicketMatchers`].
+    pub fn read_with_matchers(
+        bundle: &str,
+        value: &Value,
+    ) -> Result<(Self, TicketMatchers), RoleError> {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Member {
             kind: String,
             verbs: Vec<TicketVerb>,
             class: String,
+            #[serde(default)]
+            matcher_version: Option<u32>,
+            #[serde(default)]
+            schemes: Vec<String>,
+            #[serde(default)]
+            key_prefixes: Vec<String>,
+            #[serde(default)]
+            hosts: Vec<String>,
         }
         let m: Member = serde_json::from_value(value.clone())
             .map_err(|e| RoleError(format!("ticket role manifest: {e}")))?;
@@ -123,10 +280,20 @@ impl TicketRole {
             class,
         };
         validate_ticket_describe(&describe)?;
-        Ok(Self {
-            bundle: bundle.to_owned(),
-            describe,
-        })
+        let matchers = TicketMatchers {
+            version: m.matcher_version,
+            schemes: m.schemes,
+            key_prefixes: m.key_prefixes,
+            hosts: m.hosts,
+        };
+        matchers.validate()?;
+        Ok((
+            Self {
+                bundle: bundle.to_owned(),
+                describe,
+            },
+            matchers,
+        ))
     }
 
     pub fn to_manifest_member(&self) -> Result<Value, RoleError> {
@@ -209,14 +376,44 @@ pub trait TicketKind: Send + Sync + 'static {
 /// Object-safe seam for families consuming any configured [`TicketKind`] without naming its vendor.
 pub trait DynTicketSource: Send + Sync + std::fmt::Debug {
     fn kind(&self) -> &str;
+    /// Optional owning bundle ID when backed by a Protocol 2 bundle subprocess.
+    fn bundle_id(&self) -> Option<&str> {
+        None
+    }
+    /// Optional declared [`TicketRole`] metadata.
+    fn ticket_role(&self) -> Option<&TicketRole> {
+        None
+    }
+    /// Optional versioned routing [`TicketMatchers`] declared on `ticket_role`.
+    fn ticket_matchers(&self) -> Option<&TicketMatchers> {
+        None
+    }
     fn resolve<'a>(
         &'a self,
         key_or_url: &'a str,
     ) -> EffectFuture<'a, Result<TicketRef, ProviderError>>;
+    /// Resolves `key_or_url` under an explicit per-call `budget`, returning the exact link
+    /// [`CallProvenance`] that answered when backed by a subprocess link.
+    fn resolve_with_provenance_budget<'a>(
+        &'a self,
+        key_or_url: &'a str,
+        _budget: Duration,
+    ) -> EffectFuture<'a, Result<(TicketRef, Option<CallProvenance>), ProviderError>> {
+        Box::pin(async move { self.resolve(key_or_url).await.map(|r| (r, None)) })
+    }
     fn read<'a>(
         &'a self,
         ticket_id: &'a str,
     ) -> EffectFuture<'a, Result<TicketRecord, ProviderError>>;
+    /// Reads `ticket_id` under an explicit per-call `budget`, returning the exact link
+    /// [`CallProvenance`] that answered when backed by a subprocess link.
+    fn read_with_provenance_budget<'a>(
+        &'a self,
+        ticket_id: &'a str,
+        _budget: Duration,
+    ) -> EffectFuture<'a, Result<(TicketRecord, Option<CallProvenance>), ProviderError>> {
+        Box::pin(async move { self.read(ticket_id).await.map(|r| (r, None)) })
+    }
     fn search<'a>(
         &'a self,
         query: &'a TicketSearchQuery,

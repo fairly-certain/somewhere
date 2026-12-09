@@ -470,13 +470,14 @@ impl Published {
             now,
         )?);
         core.append(tx, entries)?;
-        // A recurring read that this Operation's capability fixes reads again at once.
-        if let Some(cap) = core
+        // A recurring read that this Operation's capability fixes reads again at once,
+        // scoped to the settling Operation's Context (P4).
+        if let Some((cap, settled_ctx)) = core
             .records
             .get(&self.operation)
-            .map(|r| r.capability.clone())
+            .map(|r| (r.capability.clone(), r.context.clone()))
         {
-            crate::schedule::fixed_by(core, tx, &cap, now)?;
+            crate::schedule::fixed_by(core, tx, &cap, &settled_ctx, now)?;
         }
         Ok(())
     }

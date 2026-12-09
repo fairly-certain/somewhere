@@ -284,7 +284,7 @@ pub(crate) fn admit_with_cause(
     // fail every read alike.
     if let Some(schedule) = &decl.schedule {
         schedule
-            .recorded(&intent.arguments)
+            .recorded_in(&intent.arguments, &intent.context)
             .map_err(|refused| refuse(Code::Failed, refused.reason, refused.message))?;
     }
     if let Some(budget) = core.config.admission {
@@ -714,7 +714,7 @@ fn intent_recorded(
             schedule: decl
                 .schedule
                 .as_ref()
-                .and_then(|r| r.recorded(&intent.arguments).ok()),
+                .and_then(|r| r.recorded_in(&intent.arguments, &intent.context).ok()),
             owner,
         }),
     )?)

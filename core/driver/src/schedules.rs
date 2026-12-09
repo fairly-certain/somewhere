@@ -1,7 +1,10 @@
 //! Startup and recurring schedule submission on [`Daemon`].
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use sw_kernel::{
-    Intent, IntentKey, OperationIntent, Principal, Scope, Submitted, reason as kernel_reason,
+    CapabilityName, ContextId, Intent, IntentKey, OperationIntent, Principal, Scope, Submitted,
+    reason as kernel_reason,
 };
 
 use crate::daemon::Daemon;
@@ -30,17 +33,69 @@ impl Daemon {
         &self,
         reads: &[crate::compose::StartRead],
     ) -> Vec<(String, Result<Submitted, CoreError>)> {
+        self.submit_schedules_with_contexts(reads, &BTreeMap::new())
+            .await
+    }
+
+    /// Submits recurring reads, scoping each schedule whose name appears in `contexts` to its
+    /// configured [`ContextId`] (defaulting to [`ContextId::default()`] when omitted).
+    pub async fn submit_schedules_with_contexts(
+        &self,
+        reads: &[crate::compose::StartRead],
+        contexts: &BTreeMap<String, ContextId>,
+    ) -> Vec<(String, Result<Submitted, CoreError>)> {
         let mut answers = Vec::with_capacity(reads.len());
         for read in reads {
-            let answer = self.submit_live_schedule(read).await;
+            let context = contexts.get(&read.name).cloned().unwrap_or_default();
+            let answer = self.submit_live_schedule(read, context).await;
             answers.push((read.name.clone(), answer));
         }
         answers
     }
 
+    /// Cancels any live daemon-owned recurring schedules for `capability` whose `ContextId` is
+    /// no longer present in `active_contexts` (lifecycle cleanup on Context removal).
+    pub async fn cancel_orphaned_context_schedules(
+        &self,
+        capability: &CapabilityName,
+        active_contexts: &BTreeSet<ContextId>,
+    ) -> usize {
+        let principal = Principal::Daemon(self.shared.info.id);
+        let cap = capability.clone();
+        let owner = principal.clone();
+        let Ok(live) = self
+            .call(move |kernel, _| kernel.live_schedules_for(&cap, &owner))
+            .await
+        else {
+            return 0;
+        };
+        let mut cancelled = 0usize;
+        for (op_id, ctx) in live {
+            if active_contexts.contains(&ctx) {
+                continue;
+            }
+            let Ok(cancel_key) = IntentKey::new(format!("remove-ctx-{op_id}")) else {
+                continue;
+            };
+            if self
+                .deliver(
+                    op_id,
+                    OperationIntent::Cancel { key: cancel_key },
+                    principal.clone(),
+                )
+                .await
+                .is_ok()
+            {
+                cancelled += 1;
+            }
+        }
+        cancelled
+    }
+
     async fn submit_live_schedule(
         &self,
         read: &crate::compose::StartRead,
+        context: ContextId,
     ) -> Result<Submitted, CoreError> {
         const MAX_REPLACEMENTS: u32 = 1024;
         let principal = Principal::Daemon(self.shared.info.id);
@@ -64,7 +119,7 @@ impl Daemon {
                     arguments: read.arguments.clone(),
                     expires: None,
                     preconditions: Vec::new(),
-                    context: Default::default(),
+                    context: context.clone(),
                 })
                 .await
             {

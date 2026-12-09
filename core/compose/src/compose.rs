@@ -8,8 +8,8 @@ use std::sync::Arc;
 use serde_json::Value;
 use sw_compute::{Instance, InstanceId};
 use sw_kernel_types::{
-    CapabilityDecl, CapabilityName, NotificationRule, PacketDecl, RegistryError, ViewDecl,
-    ViewUpdate,
+    CapabilityDecl, CapabilityName, ContextId, NotificationRule, PacketDecl, RegistryError,
+    ViewDecl, ViewUpdate,
 };
 
 use crate::activity::ActivitySink;
@@ -82,6 +82,7 @@ pub struct Registered {
     pub readiness: Vec<ReadinessStep>,
     pub at_start: Vec<StartRead>,
     pub schedules: Vec<StartRead>,
+    pub schedule_contexts: BTreeMap<String, ContextId>,
     pub notifications: Vec<NotificationRule>,
     pub packets: Vec<PacketDecl>,
     pub family_slot: FamilyDaemonSlot,
@@ -103,6 +104,7 @@ pub struct FamilyRegistrar {
     readiness: Vec<ReadinessStep>,
     at_start: Vec<StartRead>,
     schedules: Vec<StartRead>,
+    schedule_contexts: BTreeMap<String, ContextId>,
     notifications: Vec<NotificationRule>,
     packets: Vec<PacketDecl>,
     slot: FamilyDaemonSlot,
@@ -132,6 +134,7 @@ impl FamilyRegistrar {
             readiness: self.readiness,
             at_start: self.at_start,
             schedules: self.schedules,
+            schedule_contexts: self.schedule_contexts,
             notifications: self.notifications,
             packets: self.packets,
             family_slot: self.slot,
@@ -252,6 +255,15 @@ impl FamilyRegistrar {
 
     /// A recurring read the daemon follows as itself.
     pub fn follow(&mut self, read: StartRead) -> &mut Self {
+        self.schedules.push(read);
+        self
+    }
+
+    /// A recurring read the daemon follows as itself inside a specific [`ContextId`].
+    pub fn follow_in(&mut self, context: ContextId, read: StartRead) -> &mut Self {
+        if !context.is_default() {
+            self.schedule_contexts.insert(read.name.clone(), context);
+        }
         self.schedules.push(read);
         self
     }

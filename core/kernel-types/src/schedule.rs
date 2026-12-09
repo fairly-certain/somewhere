@@ -149,9 +149,25 @@ impl Recurrence {
         Ok(())
     }
 
-    /// The schedule an Intent's entry records for `arguments`.
+    /// The schedule an Intent's entry records for `arguments` in the default Context.
     pub fn recorded(&self, arguments: &Value) -> Result<Schedule, SourceRefused> {
+        self.recorded_in(arguments, &crate::context::ContextId::default())
+    }
+
+    /// The schedule an Intent's entry records for `arguments` in `context`.
+    /// Non-default Contexts receive an isolated `source:<name>@ctx:<context>` bucket key so
+    /// one tenant's recurring schedule cannot starve another tenant's token bucket (P4).
+    pub fn recorded_in(
+        &self,
+        arguments: &Value,
+        context: &crate::context::ContextId,
+    ) -> Result<Schedule, SourceRefused> {
         let source = (self.source)(arguments)?;
+        let budget = if context.is_default() {
+            BucketKey::new(format!("source:{source}"))
+        } else {
+            BucketKey::new(format!("source:{source}@ctx:{context}"))
+        };
         Ok(Schedule {
             interval_seconds: whole_seconds(self.interval).unwrap_or(1),
             jitter_seconds: whole_seconds(self.jitter).unwrap_or(0),
@@ -159,7 +175,7 @@ impl Recurrence {
                 .while_failing
                 .as_ref()
                 .and_then(|f| whole_seconds(f.interval)),
-            budget: BucketKey::new(format!("source:{source}")),
+            budget,
         })
     }
 

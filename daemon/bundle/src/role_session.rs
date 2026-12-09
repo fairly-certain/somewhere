@@ -20,10 +20,10 @@ use std::time::Duration;
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
 use sw_compute::{Action, Clock, ProviderError, ProviderRefusal, SystemClock, UnixHttp, reason};
 use sw_kernel_types::enter_wait_if_active;
-use tokio::sync::{OwnedSemaphorePermit, watch};
+use tokio::sync::watch;
 use tokio::task::JoinSet;
 
 use crate::availability::{
@@ -34,7 +34,9 @@ use crate::frame::{CallError, Conn, Incoming};
 use crate::limit::{Busy, Limit, READ_WAIT};
 use crate::remote::{BUSY, End, Forbidden, LOOKUP_WAIT, NOT_RUNNING, WAKE_EVERY, Wake};
 pub(crate) use crate::role_http::{RoleCallClass, StreamPayload};
-use crate::role_http::{reply_timeout_error, send_stream_parts, serve_http, serve_http_part};
+use crate::role_http::{
+    RoleWritten, reply_timeout_error, send_stream_parts, serve_http, serve_http_part,
+};
 use crate::wire::{self, method};
 
 /// Maximum consecutive process deaths a single lookup will retry across before failing.
@@ -356,6 +358,21 @@ impl RoleSession {
         request: &Req,
         stream: Option<StreamPayload<'_>>,
     ) -> Result<Res, ProviderError> {
+        self.call_with_provenance_and_budget(method, class, request, stream, None)
+            .await
+            .map(|(res, _)| res)
+    }
+
+    /// Sends one typed request under an optional `budget_cap`, returning both the decoded
+    /// response and the exact [`crate::ticket_role::CallProvenance`] of the link that answered.
+    pub(crate) async fn call_with_provenance_and_budget<Req: Serialize, Res: DeserializeOwned>(
+        &self,
+        method: &'static str,
+        class: RoleCallClass,
+        request: &Req,
+        stream: Option<StreamPayload<'_>>,
+        budget_cap: Option<Duration>,
+    ) -> Result<(Res, crate::ticket_role::CallProvenance), ProviderError> {
         let value = serde_json::to_value(request).map_err(|e| {
             wire::protocol_error(format!("the request {method} does not encode: {e}"))
         })?;
@@ -363,47 +380,16 @@ impl RoleSession {
             Value::Object(map) => map,
             _ => Map::new(),
         };
-        let answered = self.shared.call(method, class, params, stream).await?;
-        decode(method, answered)
-    }
-}
-
-/// Guard for an in-flight role call: sends `cancel` (only if the request frame was actually
-/// sent) and forgets the pending ID / releases the concurrency permit if dropped early.
-struct RoleWritten {
-    shared: Arc<RoleShared>,
-    link: RoleLink,
-    id: i64,
-    sent: bool,
-    answered: bool,
-    _permit: OwnedSemaphorePermit,
-}
-
-impl RoleWritten {
-    fn mark_sent(&mut self) {
-        self.sent = true;
-    }
-
-    fn done(mut self) {
-        self.answered = true;
-    }
-}
-
-impl Drop for RoleWritten {
-    fn drop(&mut self) {
-        if self.sent && !self.answered {
-            let _ = self
-                .link
-                .conn
-                .notify(method::CANCEL, json!({"call": self.id}));
-        }
-        self.link.conn.forget(self.id);
-        self.shared.close(self.link.epoch, self.id);
+        let (answered, provenance) = self
+            .shared
+            .call(method, class, params, stream, budget_cap)
+            .await?;
+        Ok((decode(method, answered)?, provenance))
     }
 }
 
 impl RoleShared {
-    fn close(&self, epoch: u64, id: i64) {
+    pub(crate) fn close(&self, epoch: u64, id: i64) {
         if let Some(flight) = lock(&self.flights).remove(&(epoch, id)) {
             flight.ended.send_replace(true);
         }
@@ -452,15 +438,17 @@ impl RoleShared {
         class: RoleCallClass,
         base_params: Map<String, Value>,
         stream: Option<StreamPayload<'_>>,
-    ) -> Result<Value, ProviderError> {
-        let value = self
-            .exchange(method_name, class, base_params, stream)
+        budget_cap: Option<Duration>,
+    ) -> Result<(Value, crate::ticket_role::CallProvenance), ProviderError> {
+        let (value, provenance) = self
+            .exchange(method_name, class, base_params, stream, budget_cap)
             .await?;
-        if self.third_party {
-            crate::text::answer(&self.bundle, value)
+        let value = if self.third_party {
+            crate::text::answer(&self.bundle, value)?
         } else {
-            Ok(value)
-        }
+            value
+        };
+        Ok((value, provenance))
     }
 
     async fn exchange(
@@ -469,13 +457,16 @@ impl RoleShared {
         class: RoleCallClass,
         base_params: Map<String, Value>,
         stream: Option<StreamPayload<'_>>,
-    ) -> Result<Value, ProviderError> {
+        budget_cap: Option<Duration>,
+    ) -> Result<(Value, crate::ticket_role::CallProvenance), ProviderError> {
         let action = class.action();
         let wait_cap = match class {
             RoleCallClass::Lookup { .. } => self.lookup_wait,
             RoleCallClass::Read { .. } | RoleCallClass::Write { .. } => self.read_wait,
         };
-        let budget = CallBudget::for_role(wait_cap, self.call_timeout, self.clock.as_ref());
+        let effective_wait = budget_cap.map_or(wait_cap, |c| wait_cap.min(c));
+        let effective_reply = budget_cap.map_or(self.call_timeout, |c| self.call_timeout.min(c));
+        let budget = CallBudget::for_role(effective_wait, effective_reply, self.clock.as_ref());
         let mut after = None;
         let mut retries = 0usize;
         loop {
@@ -631,7 +622,15 @@ impl RoleShared {
                 }
             };
             match answer {
-                Ok(value) => return Ok(value),
+                Ok(value) => {
+                    return Ok((
+                        value,
+                        crate::ticket_role::CallProvenance {
+                            bundle: self.bundle.clone(),
+                            generation: link.generation.clone(),
+                        },
+                    ));
+                }
                 Err(CallError::Answered(error)) => {
                     let failure = wire::read_failure(&error, class.operation(), &action);
                     return Err(if self.third_party {

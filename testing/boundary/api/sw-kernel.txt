@@ -402,6 +402,7 @@ sw_kernel::Kernel: impl crate::Kernel :: fn clock_gaps_since(&self, since: jiff:
 sw_kernel::Kernel: impl crate::Kernel :: fn clock_moved_at(&mut self, gap: crate::awake::ClockGap, now: jiff::Timestamp)
 sw_kernel::Kernel: impl crate::Kernel :: fn failing_schedules(&self) -> Vec<crate::FailingSchedule>
 sw_kernel::Kernel: impl crate::Kernel :: fn last_clock_gap(&self) -> Option<crate::awake::ClockGap>
+sw_kernel::Kernel: impl crate::Kernel :: fn live_schedules_for(&self, capability: &crate::CapabilityName, principal: &crate::Principal) -> Vec<(crate::OperationId, crate::ContextId)>
 sw_kernel::Kernel: impl crate::Kernel :: fn replace_bundle_declarations(&mut self, bundle: &str, views: Vec<ViewDecl>, rules: Vec<crate::notify::NotificationRule>) -> Result<(), crate::KernelError>
 sw_kernel::Kernel: impl crate::Kernel :: fn set_settled_limit(&mut self, limit: usize)
 sw_kernel::Kernel: impl crate::Kernel :: fn settled_in_memory(&self) -> usize
@@ -821,6 +822,7 @@ sw_kernel::TerminalKind: pub use sw_kernel_types::TerminalKind
 sw_kernel::TooLarge.bytes: usize
 sw_kernel::TooLarge.kind: EntryKind
 sw_kernel::TooLarge: struct TooLarge {}  #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
+sw_kernel::TriggerScope: pub use sw_kernel_types::TriggerScope
 sw_kernel::Under: pub use sw_kernel_types::Under
 sw_kernel::UndoRefused: pub use sw_kernel_types::UndoRefused
 sw_kernel::Undone: pub use sw_kernel_types::Undone
