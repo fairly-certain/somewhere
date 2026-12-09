@@ -25,7 +25,10 @@ pub enum ConnectionSubject {
     /// Enrolled peer daemon on `sw-peers/1`.
     PeerDaemon { daemon_id: String },
     /// Enrolled remote/mobile client device on `sw-client/1`.
-    ClientDevice { device_id: String, device_key: String },
+    ClientDevice {
+        device_id: String,
+        device_key: String,
+    },
 }
 
 #[derive(Debug)]

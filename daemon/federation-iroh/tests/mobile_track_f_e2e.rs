@@ -140,7 +140,12 @@ async fn track_f_uncertain_outcome_app_kill_relaunch_and_sse_cursor_resume_witho
     bridge_1.shutdown().await;
 
     let note_3_op_id = daemon
-        .submit_local_note("desktop-note-3", "note-3", "from-desktop-while-killed", "work")
+        .submit_local_note(
+            "desktop-note-3",
+            "note-3",
+            "from-desktop-while-killed",
+            "work",
+        )
         .await;
     assert_eq!(daemon.exec_count.load(Ordering::SeqCst), 3);
 
@@ -150,12 +155,8 @@ async fn track_f_uncertain_outcome_app_kill_relaunch_and_sse_cursor_resume_witho
     let bridge_2 = IrohClientBridge::start_on_current(cfg_2)
         .await
         .expect("start relaunched mobile bridge #2");
-    let core_2 = Core::with_transport(
-        mobile_core_config(&client_db),
-        None,
-        bridge_2.connector(),
-    )
-    .expect("reopen mobile Core #2 against persisted SQLite DB");
+    let core_2 = Core::with_transport(mobile_core_config(&client_db), None, bridge_2.connector())
+        .expect("reopen mobile Core #2 against persisted SQLite DB");
     core_2
         .set_context(Some("work".into()))
         .expect("set work context on relaunched Core");

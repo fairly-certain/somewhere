@@ -352,14 +352,20 @@ async fn stream_connector_and_0600_unix_bridge_parity_keepalive_and_uncertain_ou
     ka_stream
         .set_read_timeout(Some(Duration::from_secs(5)))
         .expect("set read timeout");
-    let req_bytes = b"GET /v1/ping HTTP/1.1\r\nHost: forged\r\nX-Sw-API: 1\r\nConnection: keep-alive\r\n\r\n";
+    let req_bytes =
+        b"GET /v1/ping HTTP/1.1\r\nHost: forged\r\nX-Sw-API: 1\r\nConnection: keep-alive\r\n\r\n";
     for _ in 0..2 {
-        ka_stream.write_all(req_bytes).expect("write keep-alive GET");
+        ka_stream
+            .write_all(req_bytes)
+            .expect("write keep-alive GET");
         ka_stream.flush().expect("flush keep-alive GET");
         let mut resp = [0u8; 512];
         let n = ka_stream.read(&mut resp).expect("read keep-alive response");
         let text = String::from_utf8_lossy(&resp[..n]);
-        assert!(text.starts_with("HTTP/1.1 200 OK"), "unexpected response: {text}");
+        assert!(
+            text.starts_with("HTTP/1.1 200 OK"),
+            "unexpected response: {text}"
+        );
         assert!(
             sw_client_core::transport::ClientStream::idle_alive(&mut ka_stream),
             "keep-alive stream must remain idle_alive after flush and response"
@@ -393,7 +399,9 @@ async fn stream_connector_and_0600_unix_bridge_parity_keepalive_and_uncertain_ou
         .expect("connect hang stream");
     let interrupter = hang_stream.interrupter().expect("interrupter");
     hang_stream
-        .write_all(b"GET /v1/hang HTTP/1.1\r\nHost: forged\r\nX-Sw-API: 1\r\nConnection: close\r\n\r\n")
+        .write_all(
+            b"GET /v1/hang HTTP/1.1\r\nHost: forged\r\nX-Sw-API: 1\r\nConnection: close\r\n\r\n",
+        )
         .expect("write hang GET");
     hang_stream.flush().expect("flush hang GET");
     let reader_thread = std::thread::spawn(move || {
@@ -457,7 +465,10 @@ async fn stream_connector_and_0600_unix_bridge_parity_keepalive_and_uncertain_ou
     assert_eq!(unix_r2.body, r2.body);
 
     unix_bridge.shutdown().await;
-    assert!(!sock_path.exists(), "Unix socket must be unlinked on shutdown");
+    assert!(
+        !sock_path.exists(),
+        "Unix socket must be unlinked on shutdown"
+    );
 
     bridge.shutdown().await;
     server.shutdown().await;
@@ -593,7 +604,10 @@ async fn wifi_to_cellular_and_android_network_change_recovery_and_revocation_lat
         matches!(err, RemoteError::Revoked(_)),
         "expected RemoteError::Revoked, got {err:?}"
     );
-    assert!(bridge.is_revoked(), "bridge must latch revocation on APP_ERR_REVOKED");
+    assert!(
+        bridge.is_revoked(),
+        "bridge must latch revocation on APP_ERR_REVOKED"
+    );
 
     let conn_err = match connector.connect(Duration::from_secs(2)) {
         Ok(_) => panic!("connector must refuse immediately after revocation"),

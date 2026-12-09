@@ -26,12 +26,10 @@ impl EndpointHooks for NoopHooks {}
 #[tokio::test]
 async fn negotiates_x25519mlkem768_pq_kex_on_real_two_daemon_iroh_connection() {
     let server = common::TestDaemon::start(11, 128, None).await;
-    let client_ep = build_sovereign_endpoint::<NoopHooks>(
-        SovereignEndpointConfig::loopback_client(),
-        None,
-    )
-    .await
-    .expect("bind sovereign client endpoint");
+    let client_ep =
+        build_sovereign_endpoint::<NoopHooks>(SovereignEndpointConfig::loopback_client(), None)
+            .await
+            .expect("bind sovereign client endpoint");
 
     let conn = client_ep
         .connect(server.carrier().addr(), ALPN_SW_HELLO_V1)
@@ -158,12 +156,10 @@ async fn disables_and_rejects_0rtt_early_data_from_both_sovereign_and_foreign_cl
     let server_addr = server.carrier().addr();
 
     // Part A: Sovereign client (`max_tls_tickets(0)`) never caches 0-RTT tickets.
-    let sovereign_client = build_sovereign_endpoint::<NoopHooks>(
-        SovereignEndpointConfig::loopback_client(),
-        None,
-    )
-    .await
-    .expect("sovereign client");
+    let sovereign_client =
+        build_sovereign_endpoint::<NoopHooks>(SovereignEndpointConfig::loopback_client(), None)
+            .await
+            .expect("sovereign client");
     let first = sovereign_client
         .connect(server_addr.clone(), ALPN_SW_HELLO_V1)
         .await
@@ -323,12 +319,10 @@ async fn zero_external_egress_disabled_and_custom_canary_relay() {
     };
 
     // RelayMode::Disabled endpoint must report zero relay URLs and zero canary hits.
-    let disabled_ep = build_sovereign_endpoint::<NoopHooks>(
-        SovereignEndpointConfig::loopback_client(),
-        None,
-    )
-    .await
-    .expect("bind disabled endpoint");
+    let disabled_ep =
+        build_sovereign_endpoint::<NoopHooks>(SovereignEndpointConfig::loopback_client(), None)
+            .await
+            .expect("bind disabled endpoint");
     assert_eq!(
         disabled_ep.addr().relay_urls().count(),
         0,

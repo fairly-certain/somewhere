@@ -22,11 +22,7 @@ use rustls::crypto::aws_lc_rs::{self, kx_group};
 use crate::{ALL_ALPNS, ALPN_SW_CLIENT_V1, ALPN_SW_HELLO_V1, ALPN_SW_PEERS_V1};
 
 /// Public n0 domains refused by default under [`IrohRelayPolicy::Custom`].
-const FORBIDDEN_PUBLIC_N0_SUFFIXES: &[&str] = &[
-    "relay.iroh.network",
-    "iroh.network",
-    "iroh.link",
-];
+const FORBIDDEN_PUBLIC_N0_SUFFIXES: &[&str] = &["relay.iroh.network", "iroh.network", "iroh.link"];
 
 /// Default per-connection QUIC bidirectional stream ceiling.
 pub const DEFAULT_MAX_CONCURRENT_BIDI_STREAMS: u32 = 256;
@@ -49,10 +45,12 @@ impl IrohRelayPolicy {
     pub fn parse_custom_list(raw: &str) -> Result<Self, EndpointConfigError> {
         let mut urls = Vec::new();
         for part in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-            let url: RelayUrl = part.parse().map_err(|e| EndpointConfigError::InvalidRelayUrl {
-                url: part.to_owned(),
-                message: format!("{e}"),
-            })?;
+            let url: RelayUrl = part
+                .parse()
+                .map_err(|e| EndpointConfigError::InvalidRelayUrl {
+                    url: part.to_owned(),
+                    message: format!("{e}"),
+                })?;
             urls.push(url);
         }
         if urls.is_empty() {
@@ -315,12 +313,13 @@ where
     if !config.bind_addrs.is_empty() {
         builder = builder.clear_ip_transports();
         for addr in config.bind_addrs {
-            builder = builder
-                .bind_addr(addr)
-                .map_err(|e| EndpointConfigError::InvalidBindAddr {
-                    addr,
-                    message: e.to_string(),
-                })?;
+            builder =
+                builder
+                    .bind_addr(addr)
+                    .map_err(|e| EndpointConfigError::InvalidBindAddr {
+                        addr,
+                        message: e.to_string(),
+                    })?;
         }
     }
     if let Some(hooks) = hooks {

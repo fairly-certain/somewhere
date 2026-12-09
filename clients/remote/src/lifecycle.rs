@@ -140,7 +140,10 @@ async fn apply_network_event(
 ) {
     let next_family = event.transport_family();
     if !event.is_online() {
-        tracing::info!(?event, "mobile network lost; invalidating cached connection");
+        tracing::info!(
+            ?event,
+            "mobile network lost; invalidating cached connection"
+        );
         inner.invalidate_connection(b"mobile network lost").await;
         *previous_family = next_family;
         return;

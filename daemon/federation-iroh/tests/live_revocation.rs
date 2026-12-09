@@ -28,12 +28,10 @@ async fn revoking_peer_daemon_terminates_active_quic_tunnel_within_100ms_and_blo
     let server = common::TestDaemon::start(31, 128, Some(backend)).await;
     let server_addr = server.carrier().addr();
 
-    let peer_ep = build_sovereign_endpoint::<NoopHooks>(
-        SovereignEndpointConfig::loopback_client(),
-        None,
-    )
-    .await
-    .expect("peer endpoint");
+    let peer_ep =
+        build_sovereign_endpoint::<NoopHooks>(SovereignEndpointConfig::loopback_client(), None)
+            .await
+            .expect("peer endpoint");
     let peer_daemon_id = common::make_daemon_id(310);
     let peer = common::make_iroh_peer(
         &peer_daemon_id,
@@ -64,7 +62,10 @@ async fn revoking_peer_daemon_terminates_active_quic_tunnel_within_100ms_and_blo
     .await
     .expect("open live tunnel");
     tunnel.write_all(b"ECHO\n").await.expect("start echo");
-    tunnel.write_all(b"ping-before-revoke").await.expect("write ping");
+    tunnel
+        .write_all(b"ping-before-revoke")
+        .await
+        .expect("write ping");
     let mut echo = [0u8; 18];
     tunnel.read_exact(&mut echo).await.expect("read echo");
     assert_eq!(&echo, b"ping-before-revoke");
@@ -122,12 +123,10 @@ async fn revoking_client_device_terminates_active_sse_stream_within_100ms_and_bl
     let server = common::TestDaemon::start(32, 128, None).await;
     let server_addr = server.carrier().addr();
 
-    let client_ep = build_sovereign_endpoint::<NoopHooks>(
-        SovereignEndpointConfig::loopback_client(),
-        None,
-    )
-    .await
-    .expect("client endpoint");
+    let client_ep =
+        build_sovereign_endpoint::<NoopHooks>(SovereignEndpointConfig::loopback_client(), None)
+            .await
+            .expect("client endpoint");
     let device = server.enroll_client(client_ep.id(), &["work"]);
 
     let conn = client_ep
@@ -138,10 +137,7 @@ async fn revoking_client_device_terminates_active_sse_stream_within_100ms_and_bl
     // Open an active long-lived SSE stream (/v1/events).
     let mut sse_stream = open_http_stream(
         &conn,
-        common::http_get(
-            "/v1/events",
-            &[("X-Sw-API", "1"), ("X-Sw-Context", "work")],
-        ),
+        common::http_get("/v1/events", &[("X-Sw-API", "1"), ("X-Sw-Context", "work")]),
     )
     .await
     .expect("open SSE /v1/events");

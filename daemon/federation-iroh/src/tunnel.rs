@@ -103,7 +103,12 @@ impl QuicTunnelResponse {
     }
 
     fn from_refusal(status: StatusCode, refusal: &Refusal) -> Self {
-        Self::refused(status, refusal.code, &refusal.reason, refusal.message.clone())
+        Self::refused(
+            status,
+            refusal.code,
+            &refusal.reason,
+            refusal.message.clone(),
+        )
     }
 
     fn from_auth(auth: &AuthRefusal) -> Self {
@@ -151,8 +156,9 @@ impl PeerStreamQuotas {
     #[must_use]
     pub fn active_for(&self, peer: EndpointId) -> usize {
         let map = self.peers.lock().unwrap_or_else(PoisonError::into_inner);
-        map.get(&peer)
-            .map_or(0, |sem| self.max_per_peer.saturating_sub(sem.available_permits()))
+        map.get(&peer).map_or(0, |sem| {
+            self.max_per_peer.saturating_sub(sem.available_permits())
+        })
     }
 }
 
@@ -228,7 +234,11 @@ async fn read_framed_json<T: serde::de::DeserializeOwned>(
     serde_json::from_slice(&payload).map_err(|e| format!("invalid tunnel JSON header: {e}"))
 }
 
-async fn send_refusal_and_finish(mut send: SendStream, mut recv: RecvStream, resp: QuicTunnelResponse) {
+async fn send_refusal_and_finish(
+    mut send: SendStream,
+    mut recv: RecvStream,
+    resp: QuicTunnelResponse,
+) {
     let _ = write_framed_json(&mut send, None, &resp).await;
     let _ = send.finish();
     let _ = recv.stop(APP_ERR_PROTOCOL);
@@ -341,8 +351,12 @@ pub(crate) async fn handle_quic_tunnel_stream(
     {
         let refusal = Refusal::new(err.code, err.reason, err.message);
         let status = sw_transport::errors::status_of(&refusal);
-        send_refusal_and_finish(send, recv, QuicTunnelResponse::from_refusal(status, &refusal))
-            .await;
+        send_refusal_and_finish(
+            send,
+            recv,
+            QuicTunnelResponse::from_refusal(status, &refusal),
+        )
+        .await;
         return;
     }
 
@@ -382,8 +396,12 @@ pub(crate) async fn handle_quic_tunnel_stream(
         Err(err) => {
             let refusal = Refusal::new(err.code, err.reason, err.message);
             let status = sw_transport::errors::status_of(&refusal);
-            send_refusal_and_finish(send, recv, QuicTunnelResponse::from_refusal(status, &refusal))
-                .await;
+            send_refusal_and_finish(
+                send,
+                recv,
+                QuicTunnelResponse::from_refusal(status, &refusal),
+            )
+            .await;
             return;
         }
     };
@@ -396,8 +414,12 @@ pub(crate) async fn handle_quic_tunnel_stream(
     {
         let refusal = Refusal::new(err.code, err.reason, err.message);
         let status = sw_transport::errors::status_of(&refusal);
-        send_refusal_and_finish(send, recv, QuicTunnelResponse::from_refusal(status, &refusal))
-            .await;
+        send_refusal_and_finish(
+            send,
+            recv,
+            QuicTunnelResponse::from_refusal(status, &refusal),
+        )
+        .await;
         return;
     }
 
@@ -418,8 +440,12 @@ pub(crate) async fn handle_quic_tunnel_stream(
         Err(err) => {
             let refusal = Refusal::new(err.code, err.reason, err.message);
             let status = sw_transport::errors::status_of(&refusal);
-            send_refusal_and_finish(send, recv, QuicTunnelResponse::from_refusal(status, &refusal))
-                .await;
+            send_refusal_and_finish(
+                send,
+                recv,
+                QuicTunnelResponse::from_refusal(status, &refusal),
+            )
+            .await;
             return;
         }
     };

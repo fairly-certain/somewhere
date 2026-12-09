@@ -211,7 +211,12 @@ impl CarrierAuthorizer {
 
     /// Resolves the effective login or explicit owner-grant binding for `peer`.
     fn resolve_owner_binding(&self, peer: &Peer, remote_id: EndpointId) -> Option<String> {
-        if let Some(login) = peer.login.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(login) = peer
+            .login
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             return Some(login.to_owned());
         }
         if let Some(tag_grant) = peer.tags.iter().find_map(|tag| {
@@ -300,7 +305,12 @@ impl CarrierAuthorizer {
                 tags: Vec::new(),
                 host: remote_id.to_string(),
             };
-            match peers::session(&peers, &presented, Some(claimed), self.federation.clock_now()) {
+            match peers::session(
+                &peers,
+                &presented,
+                Some(claimed),
+                self.federation.clock_now(),
+            ) {
                 Session::Duplicate {
                     quarantine,
                     refusal,

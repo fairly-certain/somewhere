@@ -35,8 +35,8 @@ pub use endpoint::{
     IrohRelayPolicy, SovereignEndpointConfig, build_sovereign_endpoint, is_public_n0_domain,
     load_or_create_secret_key, pq_crypto_provider,
 };
-pub use iroh::SecretKey;
 pub use io::QuicBiStream;
+pub use iroh::SecretKey;
 pub use registry::{ConnectionRegistry, ConnectionSubject};
 pub use router::IrohCarrierRouter;
 pub use tunnel::{
@@ -91,8 +91,6 @@ pub fn iroh_device_key(id: EndpointId) -> String {
 #[must_use]
 pub fn iroh_endpoint_from_key(raw: &str) -> Option<EndpointId> {
     let trimmed = raw.trim();
-    let key = trimmed
-        .strip_prefix("iroh:")
-        .unwrap_or(trimmed);
+    let key = trimmed.strip_prefix("iroh:").unwrap_or(trimmed);
     key.parse().ok()
 }

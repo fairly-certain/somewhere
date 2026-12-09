@@ -240,7 +240,10 @@ impl TestDaemon {
             Effect::IdempotentWrite(Arc::new(RecordPeerExec)),
             "test",
         );
-        decl.publishes = vec![sw_federation::capabilities::PEERS_VIEW.into(), "operation".into()];
+        decl.publishes = vec![
+            sw_federation::capabilities::PEERS_VIEW.into(),
+            "operation".into(),
+        ];
         composer.capability(decl);
         composer.update(
             sw_federation::capabilities::PEERS_VIEW,
@@ -284,10 +287,13 @@ impl TestDaemon {
                 .map(|c| c.parse().expect("valid context"))
                 .collect(),
         ));
-        let transport = Transport::new(started.daemon.clone())
-            .with_fleet(Arc::clone(&fed) as Arc<dyn sw_transport::Fleet>)
-            .with_client_devices(Arc::clone(&client_devices) as Arc<dyn sw_transport::ClientDevices>)
-            .with_shared_allowed_contexts(allowed_contexts);
+        let transport =
+            Transport::new(started.daemon.clone())
+                .with_fleet(Arc::clone(&fed) as Arc<dyn sw_transport::Fleet>)
+                .with_client_devices(
+                    Arc::clone(&client_devices) as Arc<dyn sw_transport::ClientDevices>
+                )
+                .with_shared_allowed_contexts(allowed_contexts);
         let remote_client_router = sw_transport::remote_client_app(
             transport,
             Arc::clone(&client_devices) as Arc<dyn sw_transport::ClientDevices>,
@@ -334,7 +340,11 @@ impl TestDaemon {
             preconditions: Vec::new(),
             context: Default::default(),
         };
-        let submitted = self.daemon.submit(intent).await.expect("submit peer record");
+        let submitted = self
+            .daemon
+            .submit(intent)
+            .await
+            .expect("submit peer record");
         let op_id = submitted.operation();
         let settled = self.wait_operation_settled(op_id).await;
         assert_eq!(
@@ -502,13 +512,16 @@ pub async fn assert_rejected(
             match reason {
                 iroh::endpoint::ConnectionError::ApplicationClosed(app) => {
                     assert_eq!(
-                        app.error_code, expected_code,
+                        app.error_code,
+                        expected_code,
                         "{context}: expected QUIC error code {expected_code}, got {} ({:?})",
                         app.error_code,
                         String::from_utf8_lossy(&app.reason)
                     );
                 }
-                other => panic!("{context}: expected ApplicationClosed({expected_code}), got {other:?}"),
+                other => {
+                    panic!("{context}: expected ApplicationClosed({expected_code}), got {other:?}")
+                }
             }
         }
     }
