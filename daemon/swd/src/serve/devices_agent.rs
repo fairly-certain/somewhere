@@ -253,7 +253,13 @@ pub(super) fn summarize_descriptor(desc: &Value) -> Value {
         "readiness": desc.get("readiness").cloned().unwrap_or_else(|| json!("unavailable")),
     });
     if let (Some(perms), Some(obj)) = (os_permissions_of(desc), summary.as_object_mut()) {
-        obj.insert("os_permissions".to_owned(), perms.clone());
+        drop(obj.insert("os_permissions".to_owned(), perms.clone()));
+    }
+    if let (Some(sources), Some(obj)) = (
+        desc.get("sources").filter(|v| v.is_array()),
+        summary.as_object_mut(),
+    ) {
+        drop(obj.insert("sources".to_owned(), sources.clone()));
     }
     summary
 }
