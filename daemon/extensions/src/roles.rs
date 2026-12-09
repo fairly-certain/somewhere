@@ -150,6 +150,22 @@ impl Roles {
         register_entry(&mut guard, installed, forbidden, Some(target_context));
     }
 
+    /// Synchronizes the host-global `vpn_packs` table from an active generation change
+    /// (live upgrade/rollback), kept separate from Context-scoped pin restores so a sibling
+    /// Context pin never mutates global VPN pack availability.
+    pub fn sync_vpn_pack(&self, installed: &Installed) {
+        let mut guard = self.state.write().unwrap_or_else(PoisonError::into_inner);
+        let id = installed.manifest.id().to_owned();
+        match installed.manifest.vpn_pack_role().cloned() {
+            Some(role) => {
+                guard.vpn_packs.insert(id, role);
+            }
+            None => {
+                guard.vpn_packs.remove(&id);
+            }
+        }
+    }
+
     /// Registers `binder` to attach a single-owner idle wake callback to all existing and
     /// future [`RoleSession`]s.
     pub(crate) fn set_wake_binder(&self, binder: RoleWakeBinder) {

@@ -1518,21 +1518,77 @@ async fn round5_p1_8_9_restart_restores_pinned_v1_role_template_when_v2_renames_
         "unpinned ctx-v2 MUST see active v2 role kind after daemon restart"
     );
 
-    // Also verify `restore_pinned_roles_from_work` restores a pinned `v1` ticket role BEFORE
-    // `TicketContextMap::scheduled_contexts` computes initial boot schedules, so `ctx-v1` is
-    // scheduled at boot even before `register_with_runtime` runs!
-    let pre_loaded = installed::load_from_roots(&[bundles_dir.as_path()], &Default::default());
+    // Also verify `restore_pinned_roles_from_work` restores a pinned `v1` ticket role when active
+    // `v2` DROPS `ticket_role` completely: `scheduled_contexts` MUST omit `ctx-v1` BEFORE restore
+    // and MUST include `ctx-v1` AFTER `restore_pinned_roles_from_work`!
+    let drop_dir = tempfile::tempdir().expect("drop tempdir");
+    let drop_bundles = drop_dir.path().join("bundles");
+    let (drop_v1_m, drop_v1_s) = ticket_pack_manifest("drop-role-pack", "legacy-yt", true);
+    let drop_v1_dig = sw_digest::digest::<sw_digest::Bundle>(&drop_v1_m).expect("v1 dig");
+    let drop_v1_exe = ticket_pack_script(
+        "drop-role-pack",
+        "legacy-yt",
+        &drop_v1_dig.to_string(),
+        false,
+    );
+    stage_bundle(
+        &drop_bundles,
+        "drop-role-pack",
+        &drop_v1_m,
+        &drop_v1_s,
+        &drop_v1_exe,
+    );
+    let drop_v1_gen = format!(
+        "sha256:{}",
+        std::fs::read_to_string(drop_bundles.join("drop-role-pack").join(installed::CURRENT))
+            .expect("v1 .current")
+            .trim()
+    );
+    // Active v2 removes `ticket_role` completely (only keeps `code_role` so manifest is valid).
+    let mut drop_v2_val: Value = serde_json::from_str(&drop_v1_m).expect("parse v1");
+    drop_v2_val["version"] = json!("0.2.0");
+    drop_v2_val.as_object_mut().unwrap().remove("ticket_role");
+    drop_v2_val["code_role"] =
+        json!({"class": "evidence_only", "kind": "git", "verbs": ["resolve"]});
+    let drop_v2_m = serde_json::to_string_pretty(&drop_v2_val).expect("v2 json");
+    stage_bundle(
+        &drop_bundles,
+        "drop-role-pack",
+        &drop_v2_m,
+        &drop_v1_s,
+        &drop_v1_exe,
+    );
+    let drop_work = drop_dir.path().join("work");
+    let drop_pins = drop_work.join(".context-generations");
+    std::fs::create_dir_all(&drop_pins).expect("mkdir drop pins");
+    std::fs::write(
+        drop_pins.join("state.json"),
+        json!({"drop-role-pack": {"ctx-v1": drop_v1_gen}}).to_string(),
+    )
+    .expect("write drop pins");
+
+    let pre_loaded = installed::load_from_roots(&[drop_bundles.as_path()], &Default::default());
     let pre_roles = sw_extensions::Roles::from_installed_with_http(
         &pre_loaded.installed,
         &pre_loaded.current,
         sw_bundle::Forbidden::default(),
         None,
     );
+    let mut cfg = sw_config::Config::default();
+    cfg.contexts
+        .insert("ctx-v1".into(), sw_config::ContextConfig::default());
+    let ctx_map = swd::tickets::TicketContextMap::from_config(&cfg);
+    assert!(
+        !ctx_map
+            .scheduled_contexts(Some(&pre_roles))
+            .contains(&ctx_v1),
+        "before restoring pins, active v2 (no ticket_role) must NOT schedule ctx-v1"
+    );
     sw_extensions::restore_pinned_roles_from_work(
         &pre_roles,
         &pre_loaded.installed,
         &pre_loaded.current,
-        &work_dir,
+        &drop_work,
         &sw_bundle::Forbidden::default(),
     );
     assert_eq!(
@@ -1540,15 +1596,17 @@ async fn round5_p1_8_9_restart_restores_pinned_v1_role_template_when_v2_renames_
         vec!["legacy-yt".to_owned()],
         "restore_pinned_roles_from_work must restore ctx-v1 role before schedule calculation"
     );
-    let mut cfg = sw_config::Config::default();
-    cfg.contexts
-        .insert("ctx-v1".into(), sw_config::ContextConfig::default());
-    let ctx_map = swd::tickets::TicketContextMap::from_config(&cfg);
     assert!(
         ctx_map
             .scheduled_contexts(Some(&pre_roles))
             .contains(&ctx_v1),
-        "scheduled_contexts must include ctx-v1 once restore_pinned_roles_from_work has run"
+        "after restoring pins, scheduled_contexts MUST include ctx-v1"
+    );
+    assert!(
+        !ctx_map
+            .scheduled_contexts(Some(&pre_roles))
+            .contains(&ctx_v2),
+        "unpinned ctx-v2 must NOT inherit pinned v1 ticket role"
     );
 
     started.daemon.stop();
@@ -1589,7 +1647,8 @@ async fn round6_post_boot_corrupt_current_blocks_direct_implicit_wake() {
     .expect("corrupt .current post-boot");
 
     // Direct implicit wake MUST NOT pass the cached active digest as an explicit digest;
-    // it must run `reload_installed(unpinned = true)` and refuse the invalid `.current`.
+    // it must run `reload_installed(unpinned = true)` and refuse the invalid `.current` with
+    // `SW_BUNDLE_POINTER_INVALID`.
     let wake = run_intent(
         &started.daemon,
         "postboot-direct-wake",
@@ -1602,6 +1661,21 @@ async fn round6_post_boot_corrupt_current_blocks_direct_implicit_wake() {
     assert_ne!(
         out["coverage"], "checked",
         "post-boot corrupted .current MUST block direct implicit wake, got {out:?}"
+    );
+    let mods = started
+        .daemon
+        .view(ViewRequest {
+            view: bundle::VIEW.into(),
+            ..ViewRequest::default()
+        })
+        .await
+        .expect("modules view");
+    assert!(
+        mods.rows
+            .iter()
+            .any(|r| r["bundle"] == "postboot-ptr" && r["reason"] == "SW_BUNDLE_POINTER_INVALID"),
+        "direct implicit wake on post-boot corrupted .current must record SW_BUNDLE_POINTER_INVALID in modules View, got {:?}",
+        mods.rows
     );
 
     started.daemon.stop();

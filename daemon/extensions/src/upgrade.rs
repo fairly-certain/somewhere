@@ -511,6 +511,7 @@ async fn run_upgrade(
             socket: Some(settings.confine.socket.clone()),
             state: Some(settings.confine.state.clone()),
         };
+        modules.roles.sync_vpn_pack(&final_installed);
         modules
             .roles
             .refresh_bundle_in(&final_installed, &forbidden, context);

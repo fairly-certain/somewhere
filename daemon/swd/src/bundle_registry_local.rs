@@ -153,24 +153,56 @@ fn fetch_local_dir_fd(
     })
 }
 
-pub(super) fn fetch_local_dir(dir: &Path, reference: &str) -> Result<FetchedBundle, FetchError> {
-    let dir_fd = open(
-        dir,
+/// Opens `dir` without following a symlink at its final path component, even when `dir` ends
+/// with trailing slashes (e.g. `file:///tmp/link/`), by opening the parent directory first and
+/// using `openat(..., O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)` on the basename.
+fn open_dir_nofollow(dir: &Path, label: &str) -> Result<rustix::fd::OwnedFd, FetchError> {
+    // Strip trailing slashes via Path::components so `file:///tmp/link/` resolves basename `link`
+    // under parent `/tmp` instead of passing `link/` to open() (which would follow `link`).
+    let normalized: std::path::PathBuf = dir.components().collect();
+    if let (Some(parent), Some(name)) = (normalized.parent(), normalized.file_name())
+        && !parent.as_os_str().is_empty()
+    {
+        let parent_fd = open(
+            parent,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|e| FetchError::FetchFailed(format!("{}: {label}: {e}", dir.display())))?;
+        return openat(
+            &parent_fd,
+            name,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|e| {
+            FetchError::FetchFailed(format!(
+                "{}: {label} must be a real directory, not a symlink: {e}",
+                dir.display()
+            ))
+        });
+    }
+    open(
+        &normalized,
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::empty(),
     )
     .map_err(|e| {
         FetchError::FetchFailed(format!(
-            "{}: bundle source must be a real directory, not a symlink: {e}",
+            "{}: {label} must be a real directory, not a symlink: {e}",
             dir.display()
         ))
-    })?;
+    })
+}
+
+pub(super) fn fetch_local_dir(dir: &Path, reference: &str) -> Result<FetchedBundle, FetchError> {
+    let dir_fd = open_dir_nofollow(dir, "bundle source")?;
     fetch_local_dir_fd(dir_fd, dir, reference)
 }
 
 /// Opens `<base>/<bundle>` (and optional `<version>` subdir) strictly via descriptor-relative
-/// `O_DIRECTORY | O_NOFOLLOW` opens so neither `<base>`, `<bundle>`, nor `<version>` can follow
-/// a symlink outside the configured local registry.
+/// `O_DIRECTORY | O_NOFOLLOW` opens so neither `<base>` (even with a trailing slash), `<bundle>`,
+/// nor `<version>` can follow a symlink outside the configured local registry.
 pub(super) fn fetch_local_registry_dir(
     base: &Path,
     bundle: &str,
@@ -180,17 +212,7 @@ pub(super) fn fetch_local_registry_dir(
     if let Some(ver) = version {
         validate_local_bundle_filename(ver)?;
     }
-    let base_fd = open(
-        base,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    )
-    .map_err(|e| {
-        FetchError::FetchFailed(format!(
-            "{}: local registry root must be a real directory, not a symlink: {e}",
-            base.display()
-        ))
-    })?;
+    let base_fd = open_dir_nofollow(base, "local registry root")?;
     let bundle_display = base.join(bundle);
     let bundle_fd = openat(
         &base_fd,
@@ -248,26 +270,59 @@ mod tests {
         let symlink_root = dir.path().join("bundle-link");
         std::os::unix::fs::symlink(&bundle_dir, &symlink_root).expect("symlink root");
 
-        // Local registry traversal check: symlinked <bundle> component inside <base> MUST fail.
+        // Populate a complete valid bundle payload inside `outside_bundle/1.0.0/` so traversal
+        // WOULD succeed if any directory open followed a symlink!
         let outside_bundle = dir.path().join("escaped-bundle");
-        std::fs::create_dir_all(outside_bundle.join("1.0.0")).expect("mkdir escaped");
-        std::os::unix::fs::symlink(&outside_bundle, reg_base.join("linked-bundle"))
-            .expect("symlink bundle dir");
+        let outside_ver = outside_bundle.join("1.0.0");
+        std::fs::create_dir_all(&outside_ver).expect("mkdir escaped");
+        std::fs::write(
+            outside_ver.join(MANIFEST),
+            r#"{"bundle":"b","version":"1.0.0"}"#,
+        )
+        .expect("manifest");
+        std::fs::write(outside_ver.join(SCHEMAS), "{}").expect("schemas");
+        std::fs::write(outside_ver.join(INSTALL), r#"{"executable":"run"}"#).expect("install");
+        std::fs::write(outside_ver.join("run"), b"#!/bin/sh\n").expect("exe");
+
+        // 1. Symlinked local registry base WITH a trailing slash MUST fail at directory open!
+        let linked_base = dir.path().join("linked-registry");
+        std::os::unix::fs::symlink(&reg_base, &linked_base).expect("symlink base");
+        let linked_base_trailing = Path::new(&format!("{}/", linked_base.display())).to_path_buf();
+        let base_err = fetch_local_registry_dir(&linked_base_trailing, "bundle", None)
+            .expect_err("trailing-slash symlinked registry root MUST be refused");
         assert!(
-            fetch_local_registry_dir(&reg_base, "linked-bundle", Some("1.0.0")).is_err(),
-            "openat O_NOFOLLOW must refuse symlinked <bundle> component in versioned local registry"
-        );
-        // Symlinked <version> component inside real <bundle> MUST also fail.
-        std::os::unix::fs::symlink(&outside_bundle, bundle_dir.join("1.0.0"))
-            .expect("symlink version dir");
-        assert!(
-            fetch_local_registry_dir(&reg_base, "bundle", Some("1.0.0")).is_err(),
-            "openat O_NOFOLLOW must refuse symlinked <version> component in versioned local registry"
+            base_err.to_string().contains("not a symlink"),
+            "expected directory-open symlink refusal for trailing-slash base, got {base_err}"
         );
 
+        // 2. Symlinked <bundle> component pointing to a valid payload MUST fail at directory open!
+        std::os::unix::fs::symlink(&outside_bundle, reg_base.join("linked-bundle"))
+            .expect("symlink bundle dir");
+        let bundle_err = fetch_local_registry_dir(&reg_base, "linked-bundle", Some("1.0.0"))
+            .expect_err("openat O_NOFOLLOW must refuse symlinked <bundle> component");
         assert!(
-            fetch_local_dir(&symlink_root, "file://bundle-link").is_err(),
-            "O_NOFOLLOW|O_DIRECTORY must refuse symlinked bundle source directory"
+            bundle_err.to_string().contains("not a symlink"),
+            "expected directory-open symlink refusal for <bundle>, got {bundle_err}"
+        );
+
+        // 3. Symlinked <version> component pointing to a valid payload MUST fail at directory open!
+        std::os::unix::fs::symlink(&outside_ver, bundle_dir.join("1.0.0"))
+            .expect("symlink version dir");
+        let ver_err = fetch_local_registry_dir(&reg_base, "bundle", Some("1.0.0"))
+            .expect_err("openat O_NOFOLLOW must refuse symlinked <version> component");
+        assert!(
+            ver_err.to_string().contains("not a symlink"),
+            "expected directory-open symlink refusal for <version>, got {ver_err}"
+        );
+
+        // 4. Trailing-slash symlinked direct bundle dir MUST also fail at directory open!
+        let symlink_root_trailing =
+            Path::new(&format!("{}/", symlink_root.display())).to_path_buf();
+        let direct_err = fetch_local_dir(&symlink_root_trailing, "file://bundle-link/")
+            .expect_err("trailing-slash symlinked bundle dir must be refused");
+        assert!(
+            direct_err.to_string().contains("not a symlink"),
+            "expected directory-open symlink refusal for direct dir, got {direct_err}"
         );
         let dir_fd = open(
             &bundle_dir,
