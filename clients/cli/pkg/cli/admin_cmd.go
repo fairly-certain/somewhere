@@ -68,10 +68,10 @@ func newAdminBundleCommand(options *globalOptions, daemon daemonPaths) *cobra.Co
 	cmd.AddCommand(
 		newBundleInstallCommand(options, "Install a bundle beside ~/.config/somewhere/config.toml"),
 		newProviderSearchCommand(options),
-		newProviderOutdatedCommand(options),
+		newProviderOutdatedCommand(options, daemon),
 		newProviderUpdateCommand(options, daemon),
 		newProviderRollbackCommand(options, daemon),
-		newProviderLockCommand(options),
+		newProviderLockCommand(options, daemon),
 		newProviderSignCommand(),
 		newProviderSignerCommand(options),
 	)

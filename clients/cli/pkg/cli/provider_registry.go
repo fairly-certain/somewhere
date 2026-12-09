@@ -206,13 +206,13 @@ func newProviderSearchCommand(options *globalOptions) *cobra.Command {
 	return command
 }
 
-func newProviderOutdatedCommand(options *globalOptions) *cobra.Command {
+func newProviderOutdatedCommand(options *globalOptions, daemon daemonPaths) *cobra.Command {
 	return &cobra.Command{
 		Use:   "outdated",
 		Short: "Compare installed bundles and bundles.lock against configured registries",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			entries, err := providerOutdated(cmd.Context(), options)
+			entries, err := providerOutdated(cmd.Context(), options, daemon)
 			if err != nil {
 				return err
 			}
@@ -326,13 +326,13 @@ func newProviderRollbackCommand(options *globalOptions, daemon daemonPaths) *cob
 	return command
 }
 
-func newProviderLockCommand(options *globalOptions) *cobra.Command {
+func newProviderLockCommand(options *globalOptions, daemon daemonPaths) *cobra.Command {
 	return &cobra.Command{
 		Use:   "lock",
 		Short: "Inspect installed bundles and write deterministic bundles.lock beside ~/.config/somewhere/config.toml",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			report, err := providerLock(options)
+			report, err := providerLockWithDaemon(options, daemon)
 			if err != nil {
 				return err
 			}
@@ -613,12 +613,12 @@ func searchProGetRegistry(ctx context.Context, regName, rawURL string, desired m
 	return hits, nil
 }
 
-func providerOutdated(ctx context.Context, options *globalOptions) ([]bundleOutdatedEntry, error) {
-	cfgDir, err := configDir(options)
+func providerOutdated(ctx context.Context, options *globalOptions, daemon daemonPaths) ([]bundleOutdatedEntry, error) {
+	cfgPath, err := configFilePath(options)
 	if err != nil {
 		return nil, err
 	}
-	cfgPath, err := configFilePath(options)
+	roots, err := bundleReadRoots(options, daemon)
 	if err != nil {
 		return nil, err
 	}
@@ -627,7 +627,7 @@ func providerOutdated(ctx context.Context, options *globalOptions) ([]bundleOutd
 	if loaded, err := config.ReadBundlesLock(lockPath); err == nil {
 		lock = loaded
 	}
-	installedMap, err := scanInstalledBundles(cfgDir)
+	installedMap, err := scanInstalledBundlesInRoots(roots)
 	if err != nil {
 		return nil, err
 	}
@@ -732,9 +732,20 @@ func providerUpdate(cmd *cobra.Command, options *globalOptions, daemon daemonPat
 	if err != nil {
 		return nil, err
 	}
+	bundlesRoot, err := canonicalBundlesRoot(options, daemon)
+	if err != nil {
+		return nil, err
+	}
+	readRoots, err := bundleReadRoots(options, daemon)
+	if err != nil {
+		return nil, err
+	}
 
 	var targets []string
 	if req.Bundle != "" {
+		if err := validateBundleID(req.Bundle); err != nil {
+			return nil, err
+		}
 		targets = []string{req.Bundle}
 	} else {
 		for id := range options.config.Bundles {
@@ -742,7 +753,7 @@ func providerUpdate(cmd *cobra.Command, options *globalOptions, daemon daemonPat
 		}
 		sort.Strings(targets)
 		if len(targets) == 0 {
-			installedMap, scanErr := scanInstalledBundles(cfgDir)
+			installedMap, scanErr := scanInstalledBundlesInRoots(readRoots)
 			if scanErr != nil {
 				return nil, scanErr
 			}
@@ -770,15 +781,21 @@ func providerUpdate(cmd *cobra.Command, options *globalOptions, daemon daemonPat
 
 	results := make([]moduleUpgradeResult, 0, len(targets))
 	for _, id := range targets {
+		if err := validateBundleID(id); err != nil {
+			return nil, err
+		}
 		desired := options.config.Bundles[id]
 		registryName := firstNonEmpty(req.Registry, desired.Registry)
 		reference := firstNonEmpty(req.Ref, desired.Reference)
 		version := firstNonEmpty(req.Version, desired.Version)
 		trust := desired.Trust
 		if trust == "" {
-			if existing, readErr := readInstalledMetadata(filepath.Join(cfgDir, "bundles", id), id); readErr == nil {
-				trust = existing.Trust
-			} else {
+			if existingDir, dirErr := resolveExistingBundleDir(readRoots, id); dirErr == nil {
+				if existing, readErr := readInstalledMetadata(existingDir, id); readErr == nil {
+					trust = existing.Trust
+				}
+			}
+			if trust == "" {
 				trust = "untrusted"
 			}
 		}
@@ -808,14 +825,15 @@ func providerUpdate(cmd *cobra.Command, options *globalOptions, daemon daemonPat
 			if err != nil {
 				return nil, err
 			}
-			bundleDir := filepath.Join(cfgDir, "bundles", id)
-			if _, ok := resolveActiveBundleDir(bundleDir); ok {
-				if err := upsertBundleLockFromDir(cfgPath, bundleDir, id, registryName, reference); err != nil {
-					return nil, err
+			if bundleDir, dirErr := resolveExistingBundleDir(readRoots, id); dirErr == nil {
+				if _, ok := resolveActiveBundleDir(bundleDir); ok {
+					if err := upsertBundleLockFromDir(cfgPath, bundleDir, id, registryName, reference); err != nil {
+						return nil, err
+					}
 				}
 			}
 		} else {
-			res, err = updateBundleOffline(cmd.Context(), cfgDir, cfgPath, options.config, id, registryName, reference, version, trust, req.Promote)
+			res, err = updateBundleOffline(cmd.Context(), bundlesRoot, cfgDir, cfgPath, options.config, id, registryName, reference, version, trust, req.Promote)
 			if err != nil {
 				return nil, err
 			}
@@ -826,14 +844,22 @@ func providerUpdate(cmd *cobra.Command, options *globalOptions, daemon daemonPat
 }
 
 func providerRollback(cmd *cobra.Command, options *globalOptions, daemon daemonPaths, bundleID string, offline bool) (moduleUpgradeResult, error) {
-	if bundleID == "" {
-		return moduleUpgradeResult{}, clierror.New("SW_BUNDLE_INVALID", "bundle ID is required")
+	if err := validateBundleID(bundleID); err != nil {
+		return moduleUpgradeResult{}, err
 	}
 	cfgDir, err := configDir(options)
 	if err != nil {
 		return moduleUpgradeResult{}, err
 	}
 	cfgPath, err := configFilePath(options)
+	if err != nil {
+		return moduleUpgradeResult{}, err
+	}
+	bundlesRoot, err := canonicalBundlesRoot(options, daemon)
+	if err != nil {
+		return moduleUpgradeResult{}, err
+	}
+	readRoots, err := bundleReadRoots(options, daemon)
 	if err != nil {
 		return moduleUpgradeResult{}, err
 	}
@@ -848,11 +874,12 @@ func providerRollback(cmd *cobra.Command, options *globalOptions, daemon daemonP
 			if err != nil {
 				return moduleUpgradeResult{}, err
 			}
-			bundleDir := filepath.Join(cfgDir, "bundles", bundleID)
-			if _, ok := resolveActiveBundleDir(bundleDir); ok {
-				desired := options.config.Bundles[bundleID]
-				if err := upsertBundleLockFromDir(cfgPath, bundleDir, bundleID, desired.Registry, desired.Reference); err != nil {
-					return moduleUpgradeResult{}, err
+			if bundleDir, dirErr := resolveExistingBundleDir(readRoots, bundleID); dirErr == nil {
+				if _, ok := resolveActiveBundleDir(bundleDir); ok {
+					desired := options.config.Bundles[bundleID]
+					if err := upsertBundleLockFromDir(cfgPath, bundleDir, bundleID, desired.Registry, desired.Reference); err != nil {
+						return moduleUpgradeResult{}, err
+					}
 				}
 			}
 			return res, nil
@@ -861,15 +888,19 @@ func providerRollback(cmd *cobra.Command, options *globalOptions, daemon daemonP
 		}
 	}
 
-	return rollbackBundleOffline(cmd.Context(), cfgDir, cfgPath, options.config, bundleID)
+	return rollbackBundleOffline(cmd.Context(), bundlesRoot, cfgDir, cfgPath, options.config, bundleID)
 }
 
 func providerLock(options *globalOptions) (bundleLockReport, error) {
-	cfgDir, err := configDir(options)
+	return providerLockWithDaemon(options, daemonPaths{})
+}
+
+func providerLockWithDaemon(options *globalOptions, daemon daemonPaths) (bundleLockReport, error) {
+	cfgPath, err := configFilePath(options)
 	if err != nil {
 		return bundleLockReport{}, err
 	}
-	cfgPath, err := configFilePath(options)
+	roots, err := bundleReadRoots(options, daemon)
 	if err != nil {
 		return bundleLockReport{}, err
 	}
@@ -877,34 +908,51 @@ func providerLock(options *globalOptions) (bundleLockReport, error) {
 
 	bundlesLockMu.Lock()
 	defer bundlesLockMu.Unlock()
+	unlockLockFile, err := lockBundlesLockFile(lockPath)
+	if err != nil {
+		return bundleLockReport{}, err
+	}
+	defer unlockLockFile()
 
 	existing := config.NewBundlesLock()
 	if loaded, readErr := config.ReadBundlesLock(lockPath); readErr == nil {
 		existing = loaded
 	}
 
-	bundlesDir := filepath.Join(cfgDir, "bundles")
-	entries, err := os.ReadDir(bundlesDir)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return bundleLockReport{}, clierror.New("SW_BUNDLE_READ_FAILED", fmt.Sprintf("read %s", bundlesDir)).WithCause(err)
-	}
-
 	next := config.NewBundlesLock()
-	for _, entry := range entries {
-		if !entry.IsDir() || strings.HasPrefix(entry.Name(), ".") {
-			continue
-		}
-		id := entry.Name()
-		dir := filepath.Join(bundlesDir, id)
-		desired := options.config.Bundles[id]
-		prev := existing.Bundles[id]
-		reg := firstNonEmpty(desired.Registry, prev.Registry)
-		ref := firstNonEmpty(desired.Reference, prev.Reference)
-		locked, err := lockedBundleFromDir(dir, id, reg, ref)
+	for _, bundlesDir := range roots {
+		entries, err := os.ReadDir(bundlesDir)
 		if err != nil {
-			return bundleLockReport{}, err
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return bundleLockReport{}, clierror.New("SW_BUNDLE_READ_FAILED", fmt.Sprintf("read %s", bundlesDir)).WithCause(err)
 		}
-		next.Bundles[id] = locked
+		for _, entry := range entries {
+			if !entry.IsDir() || strings.HasPrefix(entry.Name(), ".") {
+				continue
+			}
+			id := entry.Name()
+			if _, already := next.Bundles[id]; already {
+				continue
+			}
+			if err := validateBundleID(id); err != nil {
+				continue
+			}
+			dir, err := safeBundleDir(bundlesDir, id)
+			if err != nil {
+				continue
+			}
+			desired := options.config.Bundles[id]
+			prev := existing.Bundles[id]
+			reg := firstNonEmpty(desired.Registry, prev.Registry)
+			ref := firstNonEmpty(desired.Reference, prev.Reference)
+			locked, err := lockedBundleFromDir(dir, id, reg, ref)
+			if err != nil {
+				return bundleLockReport{}, err
+			}
+			next.Bundles[id] = locked
+		}
 	}
 
 	if err := config.WriteBundlesLock(lockPath, next); err != nil {
@@ -960,11 +1008,14 @@ func isDaemonUnreachableErr(err error) bool {
 
 func updateBundleOffline(
 	ctx context.Context,
-	cfgDir, cfgPath string,
+	bundlesRoot, cfgDir, cfgPath string,
 	cfg config.Config,
 	bundleID, registryName, reference, version, trust string,
 	promote bool,
 ) (moduleUpgradeResult, error) {
+	if err := validateBundleID(bundleID); err != nil {
+		return moduleUpgradeResult{}, err
+	}
 	fetched, err := fetchBundleFromRegistry(ctx, cfg, bundleID, registryName, reference, version)
 	if err != nil {
 		return moduleUpgradeResult{}, err
@@ -979,6 +1030,9 @@ func updateBundleOffline(
 	}
 	if manifest.Bundle == "" || (bundleID != "" && manifest.Bundle != bundleID) {
 		return moduleUpgradeResult{}, clierror.New("SW_MODULE_UPGRADE_FETCH_FAILED", fmt.Sprintf("fetched manifest bundle %q does not match requested %q", manifest.Bundle, bundleID))
+	}
+	if err := validateExecutableName(fetched.ExecutableName); err != nil {
+		return moduleUpgradeResult{}, err
 	}
 	if manifest.Version == "" {
 		manifest.Version = fetched.Version
@@ -1004,17 +1058,9 @@ func updateBundleOffline(
 		return moduleUpgradeResult{}, clierror.New("SW_MODULE_UPGRADE_FETCH_FAILED", "compute bundle generation failed").WithCause(err)
 	}
 
-	bundleDir := filepath.Join(cfgDir, "bundles", bundleID)
-	var fromGen *string
-	var priorClass bundleClassRecord
-	hasPriorAuthoritative := false
-	if existing, err := lockedBundleFromDir(bundleDir, bundleID, registryName, reference); err == nil {
-		g := existing.BundleGeneration
-		fromGen = &g
-		if rec, ok := readBundleClass(bundleDir, g); ok && rec.Class == "authoritative" {
-			priorClass = rec
-			hasPriorAuthoritative = true
-		}
+	bundleDir, err := safeBundleDir(bundlesRoot, bundleID)
+	if err != nil {
+		return moduleUpgradeResult{}, err
 	}
 
 	statement, err := bundleStatement(fetched.ManifestJSON, fetched.SchemasJSON, fetched.ExecutableSHA256)
@@ -1073,14 +1119,6 @@ func updateBundleOffline(
 		}
 	}
 
-	canPromote := trust == "trusted" && sigVerified && hasPriorAuthoritative && conformanceOK
-	autoPromoted := canPromote
-	if promote && !canPromote {
-		return moduleUpgradeResult{}, clierror.New("SW_MODULE_UPGRADE_PROMOTION_REFUSED",
-			fmt.Sprintf("refusing authoritative promotion for %s: trust=%s, bundle_sig_verified=%v, prior_authoritative=%v, conformance=%s",
-				bundleID, trust, sigVerified, hasPriorAuthoritative, conformanceDetail))
-	}
-
 	installRec := bundleInstallRecord{
 		Executable:       fetched.ExecutableName,
 		ExecutableSHA256: fetched.ExecutableSHA256,
@@ -1109,6 +1147,49 @@ func updateBundleOffline(
 	if len(fetched.ConformanceSig) > 0 {
 		stagedFiles[bundleConformanceSig] = bundleFileSpec{data: fetched.ConformanceSig, mode: 0o444}
 	}
+
+	// Acquire the per-bundle interprocess lock BEFORE reading prior generation and promotion
+	// evidence so concurrent online/offline publishers cannot race on state or promotion.
+	bundlesLockMu.Lock()
+	defer bundlesLockMu.Unlock()
+	unlockBundle, err := lockBundleDir(bundleDir)
+	if err != nil {
+		return moduleUpgradeResult{}, err
+	}
+	defer unlockBundle()
+
+	var fromGen *string
+	var priorClass bundleClassRecord
+	hasPriorAuthoritative := false
+	priorSourceDir := bundleDir
+	if existing, readErr := lockedBundleFromDir(bundleDir, bundleID, registryName, reference); readErr == nil {
+		g := existing.BundleGeneration
+		fromGen = &g
+		if rec, ok := readBundleClass(bundleDir, g); ok && rec.Class == "authoritative" {
+			priorClass = rec
+			hasPriorAuthoritative = true
+		}
+	} else if legacyDir, legErr := safeBundleDir(filepath.Join(cfgDir, "bundles"), bundleID); legErr == nil && legacyDir != bundleDir {
+		if existing, legReadErr := lockedBundleFromDir(legacyDir, bundleID, registryName, reference); legReadErr == nil {
+			g := existing.BundleGeneration
+			fromGen = &g
+			priorSourceDir = legacyDir
+			if rec, ok := readBundleClass(legacyDir, g); ok && rec.Class == "authoritative" {
+				priorClass = rec
+				hasPriorAuthoritative = true
+			}
+		}
+	}
+	_ = priorSourceDir
+
+	canPromote := trust == "trusted" && sigVerified && hasPriorAuthoritative && conformanceOK
+	autoPromoted := canPromote
+	if promote && !canPromote {
+		return moduleUpgradeResult{}, clierror.New("SW_MODULE_UPGRADE_PROMOTION_REFUSED",
+			fmt.Sprintf("refusing authoritative promotion for %s: trust=%s, bundle_sig_verified=%v, prior_authoritative=%v, conformance=%s",
+				bundleID, trust, sigVerified, hasPriorAuthoritative, conformanceDetail))
+	}
+
 	finalClass := "evidence_only"
 	var promotedClass *bundleClassRecord
 	if autoPromoted {
@@ -1121,14 +1202,6 @@ func updateBundleOffline(
 		}
 		promotedClass = &classRec
 	}
-
-	bundlesLockMu.Lock()
-	defer bundlesLockMu.Unlock()
-	unlockBundle, err := lockBundleDir(bundleDir)
-	if err != nil {
-		return moduleUpgradeResult{}, err
-	}
-	defer unlockBundle()
 
 	previousPreserved, err := commitContentAddressedBundle(
 		bundleDir,
@@ -1187,11 +1260,17 @@ func updateBundleOffline(
 	}, nil
 }
 
-func rollbackBundleOffline(ctx context.Context, cfgDir, cfgPath string, cfg config.Config, bundleID string) (moduleUpgradeResult, error) {
+func rollbackBundleOffline(ctx context.Context, bundlesRoot, cfgDir, cfgPath string, cfg config.Config, bundleID string) (moduleUpgradeResult, error) {
+	if err := validateBundleID(bundleID); err != nil {
+		return moduleUpgradeResult{}, err
+	}
+	bundleDir, err := safeBundleDir(bundlesRoot, bundleID)
+	if err != nil {
+		return moduleUpgradeResult{}, err
+	}
 	bundlesLockMu.Lock()
 	defer bundlesLockMu.Unlock()
 
-	bundleDir := filepath.Join(cfgDir, "bundles", bundleID)
 	unlockBundle, err := lockBundleDir(bundleDir)
 	if err != nil {
 		return moduleUpgradeResult{}, err
@@ -1294,6 +1373,9 @@ func rollbackBundleOffline(ctx context.Context, cfgDir, cfgPath string, cfg conf
 }
 
 func readNonDotBundleFiles(dir string) (map[string]bundleFileSpec, error) {
+	if err := rejectSymlinkDir(dir); err != nil {
+		return nil, err
+	}
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return nil, err
@@ -1304,12 +1386,18 @@ func readNonDotBundleFiles(dir string) (map[string]bundleFileSpec, error) {
 		if strings.HasPrefix(name, ".") || entry.IsDir() {
 			continue
 		}
+		if err := validateExecutableName(name); err != nil {
+			return nil, err
+		}
 		path := filepath.Join(dir, name)
-		info, err := entry.Info()
+		info, err := os.Lstat(path)
 		if err != nil {
 			return nil, err
 		}
-		data, err := os.ReadFile(path) // #nosec G304 -- bundle file inside operator bundles dir.
+		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+			return nil, clierror.New("SW_BUNDLE_INVALID", fmt.Sprintf("refusing symlink or non-regular file %s in bundle directory", path))
+		}
+		data, err := os.ReadFile(path) // #nosec G304 -- validated regular file inside operator bundles dir.
 		if err != nil {
 			return nil, err
 		}
@@ -1327,6 +1415,12 @@ func upsertBundleLockFromDir(cfgPath, bundleDir, bundleID, registryName, referen
 	defer bundlesLockMu.Unlock()
 
 	lockPath := config.BundlesLockPathBeside(cfgPath)
+	unlockLockFile, err := lockBundlesLockFile(lockPath)
+	if err != nil {
+		return err
+	}
+	defer unlockLockFile()
+
 	existing := config.NewBundlesLock()
 	if loaded, readErr := config.ReadBundlesLock(lockPath); readErr == nil {
 		existing = loaded
@@ -1342,6 +1436,12 @@ func upsertBundleLockFromDir(cfgPath, bundleDir, bundleID, registryName, referen
 
 func upsertBundleLockEntryLocked(cfgPath, bundleID string, entry config.LockedBundle) error {
 	lockPath := config.BundlesLockPathBeside(cfgPath)
+	unlockLockFile, err := lockBundlesLockFile(lockPath)
+	if err != nil {
+		return err
+	}
+	defer unlockLockFile()
+
 	lock := config.NewBundlesLock()
 	if loaded, readErr := config.ReadBundlesLock(lockPath); readErr == nil {
 		lock = loaded
@@ -1350,23 +1450,31 @@ func upsertBundleLockEntryLocked(cfgPath, bundleID string, entry config.LockedBu
 	return config.WriteBundlesLock(lockPath, lock)
 }
 
-func scanInstalledBundles(cfgDir string) (map[string]config.LockedBundle, error) {
-	bundlesDir := filepath.Join(cfgDir, "bundles")
-	entries, err := os.ReadDir(bundlesDir)
-	if errors.Is(err, os.ErrNotExist) {
-		return map[string]config.LockedBundle{}, nil
-	}
-	if err != nil {
-		return nil, clierror.New("SW_BUNDLE_READ_FAILED", fmt.Sprintf("read %s", bundlesDir)).WithCause(err)
-	}
+func scanInstalledBundlesInRoots(roots []string) (map[string]config.LockedBundle, error) {
 	out := make(map[string]config.LockedBundle)
-	for _, entry := range entries {
-		if !entry.IsDir() || strings.HasPrefix(entry.Name(), ".") {
+	for _, bundlesDir := range roots {
+		entries, err := os.ReadDir(bundlesDir)
+		if errors.Is(err, os.ErrNotExist) {
 			continue
 		}
-		id := entry.Name()
-		if locked, readErr := lockedBundleFromDir(filepath.Join(bundlesDir, id), id, "", ""); readErr == nil {
-			out[id] = locked
+		if err != nil {
+			return nil, clierror.New("SW_BUNDLE_READ_FAILED", fmt.Sprintf("read %s", bundlesDir)).WithCause(err)
+		}
+		for _, entry := range entries {
+			if !entry.IsDir() || strings.HasPrefix(entry.Name(), ".") {
+				continue
+			}
+			id := entry.Name()
+			if _, exists := out[id]; exists {
+				continue
+			}
+			dir, err := safeBundleDir(bundlesDir, id)
+			if err != nil {
+				continue
+			}
+			if locked, readErr := lockedBundleFromDir(dir, id, "", ""); readErr == nil {
+				out[id] = locked
+			}
 		}
 	}
 	return out, nil
@@ -1432,7 +1540,13 @@ func readInstalledMetadataFromDir(dir, expectedID string) (installedBundleMetada
 }
 
 func lockedBundleFromDir(dir, id, registryName, reference string) (config.LockedBundle, error) {
-	resolved, _ := resolveActiveBundleDir(dir)
+	resolved, ok, err := resolveActiveBundleDirChecked(dir)
+	if err != nil {
+		return config.LockedBundle{}, err
+	}
+	if !ok {
+		return config.LockedBundle{}, clierror.New("SW_BUNDLE_READ_FAILED", fmt.Sprintf("no active bundle installed under %s", dir))
+	}
 	return lockedBundleFromPayloadDir(resolved, id, registryName, reference)
 }
 

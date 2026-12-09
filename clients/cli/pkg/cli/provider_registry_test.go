@@ -724,7 +724,7 @@ func TestProviderLockAndOfflineRollbackStress(t *testing.T) {
 		})
 	}
 	wg.Go(func() {
-		_, err := rollbackBundleOffline(context.Background(), cfgDir, cfgPath, config.Config{}, "demo-bundle")
+		_, err := rollbackBundleOffline(context.Background(), filepath.Join(cfgDir, "bundles"), cfgDir, cfgPath, config.Config{}, "demo-bundle")
 		if err != nil {
 			errs <- err
 		}
@@ -908,5 +908,176 @@ func TestOfflineUpdatePreservesOnlineSiblingPinAndEnforcesReadOnlyPayloads(t *te
 	}
 	if _, err := os.Stat(filepath.Join(v2DirInstalled, "manifest.json")); err != nil {
 		t.Fatalf("sibling v2 generation dir was removed by rollback: %v", err)
+	}
+}
+
+func TestOfflineBundleStoreSecurityCanonicalStateRootAndPointerValidation(t *testing.T) {
+	// P0: Reject empty, dot, and path-bearing bundle IDs before any filesystem mutation.
+	for _, bad := range []string{"", ".", "..", "../escape", "a/b", ".hidden", "BadUpper", "a\\b"} {
+		if err := validateBundleID(bad); err == nil {
+			t.Fatalf("expected validateBundleID(%q) to fail", bad)
+		}
+	}
+	if err := validateBundleID("vsware-somewhere-pack"); err != nil {
+		t.Fatalf("valid bundle ID rejected: %v", err)
+	}
+
+	// P0: Reject symlinked bundle directories and symlinked payload files on readNonDotBundleFiles.
+	root := t.TempDir()
+	outside := t.TempDir()
+	symlinkDir := filepath.Join(root, "evil-pack")
+	if err := os.Symlink(outside, symlinkDir); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := safeBundleDir(root, "evil-pack"); err == nil {
+		t.Fatal("expected symlinked bundle dir to be rejected")
+	}
+	payloadDir := filepath.Join(root, "good-pack")
+	if err := os.MkdirAll(payloadDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	secretPath := filepath.Join(outside, "secret.txt")
+	if err := os.WriteFile(secretPath, []byte("top-secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(secretPath, filepath.Join(payloadDir, "leaked.txt")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readNonDotBundleFiles(payloadDir); err == nil {
+		t.Fatal("expected readNonDotBundleFiles to reject symlink payload")
+	}
+
+	// P0: cleanLegacyFlatRootFiles deletes ONLY known bundle payload files, never arbitrary user files.
+	legacyDir := filepath.Join(root, "legacy-pack")
+	if err := os.MkdirAll(legacyDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(legacyDir, "manifest.json"), []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(legacyDir, "unrelated-note.txt"), []byte("keep me"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cleanLegacyFlatRootFiles(legacyDir, "legacy-exe")
+	if _, err := os.Stat(filepath.Join(legacyDir, "manifest.json")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected manifest.json removed, err=%v", err)
+	}
+	if _, err := os.Stat(filepath.Join(legacyDir, "unrelated-note.txt")); err != nil {
+		t.Fatalf("unrelated top-level file must NOT be deleted: %v", err)
+	}
+
+	// P2: Missing .current in a CAS directory with generation subdirs fails explicitly.
+	casDir := filepath.Join(root, "cas-pack")
+	genHex := strings.Repeat("a", 64)
+	if err := os.MkdirAll(filepath.Join(casDir, genHex), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(casDir, genHex, "manifest.json"), []byte("{}"), 0o444); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := resolveActiveBundleDirChecked(casDir); err == nil {
+		t.Fatal("expected missing .current in CAS dir to fail explicitly")
+	}
+
+	// P1: Split-root online (state/bundles) -> offline v2 writes to state/bundles (NOT config/bundles),
+	// so state/bundles precedence sees v2 while preserving v1 for sibling Contexts.
+	keysDir := t.TempDir()
+	keygen(t, keysDir, "-q", "-t", "ed25519", "-N", "", "-C", "release", "-f", "release")
+	v1 := makeSignedBundleFixture(t, keysDir, "release", "split-pack", "1.0.0", "#!/bin/sh\necho v1\n", true)
+	v2 := makeSignedBundleFixture(t, keysDir, "release", "split-pack", "2.0.0", "#!/bin/sh\necho v2\n", true)
+	v2Src := filepath.Join(t.TempDir(), "v2-src")
+	if err := os.MkdirAll(v2Src, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	for name, data := range map[string][]byte{
+		"manifest.json":      v2.manifestJSON,
+		"schemas.json":       v2.schemasJSON,
+		"split-pack":         v2.exeBytes,
+		bundleSignature:      v2.bundleSig,
+		conformanceFile:      v2.conformanceJSON,
+		bundleConformanceSig: v2.conformanceSig,
+	} {
+		mode := os.FileMode(0o600)
+		if name == "split-pack" {
+			mode = 0o700
+		}
+		if err := os.WriteFile(filepath.Join(v2Src, name), data, mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	cfgDir := t.TempDir()
+	stateDir := t.TempDir()
+	cfgPath := filepath.Join(cfgDir, "config.toml")
+	cfgTOML := fmt.Sprintf("[bundle_registries.local]\nkind = \"oci\"\nurl = \"file://%s\"\n\n[bundles.split-pack]\nregistry = \"local\"\nreference = \"file://%s\"\ntrust = \"trusted\"\n", filepath.Dir(v2Src), v2Src)
+	if err := os.WriteFile(cfgPath, []byte(cfgTOML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	opts := &globalOptions{configPath: cfgPath}
+	if err := signerAdd(io.Discard, opts, "release@example.com", filepath.Join(keysDir, "release.pub")); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate online Rust install of v1 in stateDir/bundles/split-pack/<v1Hex>/.
+	stateBundleDir := filepath.Join(stateDir, "bundles", "split-pack")
+	v1Hex, err := generationDigestHex(v1.generation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v1Install, _ := json.MarshalIndent(bundleInstallRecord{
+		Executable:       "split-pack",
+		ExecutableSHA256: v1.exeSHA256,
+		Trust:            "trusted",
+		Signer:           "release@example.com",
+		Conformance:      v1.conformanceDig,
+	}, "", "  ")
+	if err := writeImmutablePayloadDir(filepath.Join(stateBundleDir, v1Hex), "split-pack", map[string]bundleFileSpec{
+		"manifest.json":      {data: v1.manifestJSON, mode: 0o444},
+		"schemas.json":       {data: v1.schemasJSON, mode: 0o444},
+		"install.json":       {data: append(v1Install, '\n'), mode: 0o444},
+		"split-pack":         {data: v1.exeBytes, mode: 0o555},
+		bundleSignature:      {data: v1.bundleSig, mode: 0o444},
+		conformanceFile:      {data: v1.conformanceJSON, mode: 0o444},
+		bundleConformanceSig: {data: v1.conformanceSig, mode: 0o444},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(stateBundleDir, bundleCurrentFile), []byte(v1Hex), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	stateSock := filepath.Join(stateDir, "sw-api.sock")
+	out, err := runProviderCLI(t, cfgPath, stateSock, t.TempDir(), "provider", "update", "split-pack", "--ref", "file://"+v2Src, "--offline", "--yes", "-o", "json")
+	if err != nil {
+		t.Fatalf("offline split-root update failed: %v", err)
+	}
+	var res moduleUpgradeResult
+	if err := json.Unmarshal([]byte(out), &res); err != nil {
+		t.Fatalf("decode res: %v\n%s", err, out)
+	}
+	if res.ToGeneration != v2.generation {
+		t.Fatalf("ToGeneration = %q, want %q", res.ToGeneration, v2.generation)
+	}
+	v2Hex, err := generationDigestHex(v2.generation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cur, err := os.ReadFile(filepath.Join(stateBundleDir, bundleCurrentFile))
+	if err != nil || strings.TrimSpace(string(cur)) != v2Hex {
+		t.Fatalf("stateDir .current = %q (err=%v), want %q", string(cur), err, v2Hex)
+	}
+	if _, err := os.Stat(filepath.Join(stateBundleDir, v1Hex, "manifest.json")); err != nil {
+		t.Fatalf("sibling v1 generation must remain intact under stateDir: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(cfgDir, "bundles", "split-pack")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("offline update must write to stateDir/bundles, not cfgDir/bundles (stat err=%v)", err)
+	}
+	// provider lock with the same stateSock must report v2 from stateDir/bundles.
+	lockOut, err := runProviderCLI(t, cfgPath, stateSock, t.TempDir(), "provider", "lock", "-o", "json")
+	if err != nil {
+		t.Fatalf("provider lock failed: %v", err)
+	}
+	if !strings.Contains(lockOut, v2.generation) {
+		t.Fatalf("provider lock did not report v2 from stateDir/bundles: %s", lockOut)
 	}
 }

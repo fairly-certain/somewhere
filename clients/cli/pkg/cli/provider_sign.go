@@ -225,8 +225,21 @@ func providerInstallUntrusted(ctx context.Context, out io.Writer, options *globa
 	if err := json.Unmarshal(manifestText, &manifest); err != nil {
 		return err
 	}
-	into := filepath.Join(config, "bundles", manifest.Bundle)
+	if err := validateBundleID(manifest.Bundle); err != nil {
+		return err
+	}
+	bundlesRoot, err := canonicalBundlesRoot(options, daemonPaths{})
+	if err != nil {
+		return err
+	}
+	into, err := safeBundleDir(bundlesRoot, manifest.Bundle)
+	if err != nil {
+		return err
+	}
 	name := filepath.Base(executable)
+	if err := validateExecutableName(name); err != nil {
+		return err
+	}
 	record := map[string]any{"executable": name, "executable_sha256": sum, "trust": "untrusted", "signer": signer}
 	manifestDigest, err := kernel.DigestOf(json.RawMessage(manifestText))
 	if err != nil {
@@ -254,7 +267,14 @@ func providerInstallUntrusted(ctx context.Context, out io.Writer, options *globa
 	}
 	stagedFiles := make(map[string]bundleFileSpec, len(copies)+1)
 	for _, pair := range copies {
-		text, err := os.ReadFile(pair[0]) // #nosec G304 -- the bundle's own files.
+		info, statErr := os.Lstat(pair[0])
+		if statErr != nil {
+			return statErr
+		}
+		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+			return clierror.New("SW_BUNDLE_INVALID", fmt.Sprintf("refusing non-regular or symlink bundle source file %s", pair[0]))
+		}
+		text, err := os.ReadFile(pair[0]) // #nosec G304 -- validated regular file inside the bundle being installed.
 		if err != nil {
 			return err
 		}

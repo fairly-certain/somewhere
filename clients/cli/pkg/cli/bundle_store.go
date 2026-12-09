@@ -8,7 +8,6 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
-	"sync/atomic"
 	"syscall"
 
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/atomicfile"
@@ -21,8 +20,6 @@ const (
 	bundleClassLatest = "latest.json"
 	bundleLockFile    = ".lock"
 )
-
-var bundleStageSeq atomic.Uint64
 
 type bundleFileSpec struct {
 	data []byte
@@ -54,6 +51,141 @@ func isDigestDirName(name string) bool {
 	return false
 }
 
+// validateBundleID rejects empty, path-bearing, hidden, or non-identifier bundle IDs
+// before any filesystem operation touches a bundle root.
+func validateBundleID(bundleID string) error {
+	if bundleID == "" || len(bundleID) > 64 {
+		return clierror.New("SW_BUNDLE_INVALID", fmt.Sprintf("invalid bundle ID %q: must be 1..64 characters", bundleID))
+	}
+	if bundleID == "." || bundleID == ".." || strings.HasPrefix(bundleID, ".") {
+		return clierror.New("SW_BUNDLE_INVALID", fmt.Sprintf("invalid bundle ID %q: must not be dot-prefixed", bundleID))
+	}
+	if strings.ContainsAny(bundleID, `/\`) || filepath.Base(bundleID) != bundleID {
+		return clierror.New("SW_BUNDLE_INVALID", fmt.Sprintf("invalid bundle ID %q: must not contain path separators", bundleID))
+	}
+	for i := 0; i < len(bundleID); i++ {
+		c := bundleID[i]
+		isAlphaNum := (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+		if i == 0 {
+			if !isAlphaNum {
+				return clierror.New("SW_BUNDLE_INVALID", fmt.Sprintf("invalid bundle ID %q: must start with [a-z0-9]", bundleID))
+			}
+			continue
+		}
+		if !isAlphaNum && c != '-' && c != '_' && c != '.' {
+			return clierror.New("SW_BUNDLE_INVALID", fmt.Sprintf("invalid bundle ID %q: contains disallowed character %q", bundleID, c))
+		}
+	}
+	return nil
+}
+
+// validateExecutableName ensures a bundle executable filename is a single non-hidden
+// path segment with no separators or traversal.
+func validateExecutableName(name string) error {
+	if name == "" || name == "." || name == ".." || strings.HasPrefix(name, ".") || strings.ContainsAny(name, `/\`) || filepath.Base(name) != name {
+		return clierror.New("SW_BUNDLE_INVALID", fmt.Sprintf("invalid bundle executable name %q", name))
+	}
+	return nil
+}
+
+// rejectSymlinkDir fails when path exists and is a symlink or non-directory.
+func rejectSymlinkDir(path string) error {
+	info, err := os.Lstat(path) // #nosec G703 -- caller validates bundle root/ID containment before lstat.
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return clierror.New("SW_BUNDLE_WRITE_FAILED", fmt.Sprintf("stat %s", path)).WithCause(err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return clierror.New("SW_BUNDLE_INVALID", fmt.Sprintf("refusing symlink bundle path %s", path))
+	}
+	if !info.IsDir() {
+		return clierror.New("SW_BUNDLE_INVALID", fmt.Sprintf("bundle path %s is not a directory", path))
+	}
+	return nil
+}
+
+// safeBundleDir validates bundleID, anchors it strictly beneath bundlesRoot, and
+// refuses symlinked roots or target directories before any mutation.
+func safeBundleDir(bundlesRoot, bundleID string) (string, error) {
+	if err := validateBundleID(bundleID); err != nil {
+		return "", err
+	}
+	cleanRoot := filepath.Clean(bundlesRoot)
+	if err := rejectSymlinkDir(cleanRoot); err != nil {
+		return "", err
+	}
+	target := filepath.Join(cleanRoot, bundleID)
+	rel, err := filepath.Rel(cleanRoot, target)
+	if err != nil || rel != bundleID || strings.ContainsAny(rel, `/\`) {
+		return "", clierror.New("SW_BUNDLE_INVALID", fmt.Sprintf("bundle path %q escapes root %q", bundleID, cleanRoot))
+	}
+	if err := rejectSymlinkDir(target); err != nil {
+		return "", err
+	}
+	return target, nil
+}
+
+// canonicalBundlesRoot returns the single canonical writable bundle store root shared by
+// online swd upgrades (`paths.state/bundles`) and offline CLI publishes:
+//   - Beside an explicit daemon socket (`<dir(socket)>/bundles`) when set, matching swd's
+//     `paths.state` beside `sw-api.sock`.
+//   - Under `<dir(config)>/bundles` when an explicit `--config` path is used without a socket
+//     (e.g. isolated unit tests).
+//   - Otherwise `$HOME/.local/state/somewhere/bundles` matching `swd::serve::Paths::of`.
+func canonicalBundlesRoot(options *globalOptions, daemon daemonPaths) (string, error) {
+	if sock := strings.TrimSpace(daemon.socket); sock != "" {
+		return filepath.Join(filepath.Dir(sock), "bundles"), nil
+	}
+	if options != nil && strings.TrimSpace(options.configPath) != "" {
+		return filepath.Join(filepath.Dir(options.configPath), "bundles"), nil
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(home, ".local", "state", "somewhere", "bundles"), nil
+}
+
+// bundleReadRoots returns bundle roots in swd's exact boot precedence order:
+// canonical writable root (`state/bundles`) first, then legacy `config/bundles` when distinct.
+func bundleReadRoots(options *globalOptions, daemon daemonPaths) ([]string, error) {
+	primary, err := canonicalBundlesRoot(options, daemon)
+	if err != nil {
+		return nil, err
+	}
+	roots := []string{filepath.Clean(primary)}
+	if cfgDir, err := configDir(options); err == nil {
+		legacy := filepath.Clean(filepath.Join(cfgDir, "bundles"))
+		if legacy != roots[0] {
+			roots = append(roots, legacy)
+		}
+	}
+	return roots, nil
+}
+
+// resolveExistingBundleDir finds bundleID in swd's boot precedence order (`state/bundles`
+// before legacy `config/bundles`), falling back to the primary canonical path when absent.
+func resolveExistingBundleDir(roots []string, bundleID string) (string, error) {
+	if err := validateBundleID(bundleID); err != nil {
+		return "", err
+	}
+	for _, root := range roots {
+		candidate, err := safeBundleDir(root, bundleID)
+		if err != nil {
+			continue
+		}
+		if _, ok := resolveActiveBundleDir(candidate); ok {
+			return candidate, nil
+		}
+	}
+	if len(roots) == 0 {
+		return "", clierror.New("SW_BUNDLE_INVALID", "no bundle root available")
+	}
+	return safeBundleDir(roots[0], bundleID)
+}
+
 func generationDigestHex(genDigest string) (string, error) {
 	hexPart := strings.TrimPrefix(strings.TrimSpace(genDigest), "sha256:")
 	if !isLowerHex64(hexPart) {
@@ -62,33 +194,86 @@ func generationDigestHex(genDigest string) (string, error) {
 	return hexPart, nil
 }
 
-// resolveActiveBundleDir resolves <bundleDir> to its active generation payload
-// directory: <bundleDir>/<hex> when .current points to a valid content-addressed
-// generation directory, or flat <bundleDir> for legacy layouts.
-func resolveActiveBundleDir(bundleDir string) (string, bool) {
-	if raw, err := os.ReadFile(filepath.Join(bundleDir, bundleCurrentFile)); err == nil { // #nosec G304 -- bundle .current pointer beside config.
-		ptr := strings.TrimSpace(string(raw))
-		if isDigestDirName(ptr) {
-			candidate := filepath.Join(bundleDir, ptr)
-			if fileExists(filepath.Join(candidate, "manifest.json")) {
-				return candidate, true
-			}
+func hasDigestSubdirs(bundleDir string) bool {
+	entries, err := os.ReadDir(bundleDir)
+	if err != nil {
+		return false
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if strings.HasPrefix(name, ".") || !isDigestDirName(name) {
+			continue
+		}
+		if info, statErr := os.Lstat(filepath.Join(bundleDir, name)); statErr == nil && info.Mode()&os.ModeSymlink == 0 && info.IsDir() {
+			return true
 		}
 	}
-	if fileExists(filepath.Join(bundleDir, "manifest.json")) {
-		return bundleDir, true
-	}
-	return bundleDir, false
+	return false
 }
 
-// lockBundleDir takes an exclusive cross-process advisory flock on <bundleDir>/.lock.
-// The lock file is kept on disk so subsequent lockers always synchronize on the same inode.
-func lockBundleDir(bundleDir string) (func(), error) {
-	if err := os.MkdirAll(bundleDir, 0o750); err != nil {
-		return nil, clierror.New("SW_BUNDLE_WRITE_FAILED", fmt.Sprintf("create %s", bundleDir)).WithCause(err)
+// resolveActiveBundleDirChecked resolves <bundleDir> to its active generation payload
+// directory and returns an explicit error when a CAS store has a missing or invalid `.current`.
+func resolveActiveBundleDirChecked(bundleDir string) (string, bool, error) {
+	if err := rejectSymlinkDir(bundleDir); err != nil {
+		return "", false, err
 	}
-	lockPath := filepath.Join(bundleDir, bundleLockFile)
-	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600) // #nosec G304 -- bundle directory lock file.
+	ptrPath := filepath.Join(bundleDir, bundleCurrentFile)
+	ptrInfo, ptrStatErr := os.Lstat(ptrPath)
+	if ptrStatErr == nil {
+		if ptrInfo.Mode()&os.ModeSymlink != 0 {
+			return "", false, clierror.New("SW_BUNDLE_POINTER_INVALID", fmt.Sprintf("%s must not be a symlink", ptrPath))
+		}
+		raw, err := os.ReadFile(ptrPath) // #nosec G304 -- bundle .current pointer inside validated bundleDir.
+		if err != nil {
+			return "", false, clierror.New("SW_BUNDLE_POINTER_INVALID", fmt.Sprintf("read %s", ptrPath)).WithCause(err)
+		}
+		ptr := strings.TrimSpace(string(raw))
+		if !isDigestDirName(ptr) {
+			return "", false, clierror.New("SW_BUNDLE_POINTER_INVALID", fmt.Sprintf("%s contains invalid generation pointer %q", ptrPath, ptr))
+		}
+		candidate := filepath.Join(bundleDir, ptr)
+		if err := rejectSymlinkDir(candidate); err != nil {
+			return "", false, clierror.New("SW_BUNDLE_POINTER_INVALID", err.Error()).WithCause(err)
+		}
+		if !fileExists(filepath.Join(candidate, "manifest.json")) {
+			return "", false, clierror.New("SW_BUNDLE_POINTER_INVALID", fmt.Sprintf("%s points to missing generation %q", ptrPath, ptr))
+		}
+		return candidate, true, nil
+	}
+	if !errors.Is(ptrStatErr, os.ErrNotExist) {
+		return "", false, clierror.New("SW_BUNDLE_POINTER_INVALID", fmt.Sprintf("stat %s", ptrPath)).WithCause(ptrStatErr)
+	}
+	if hasDigestSubdirs(bundleDir) {
+		return "", false, clierror.New("SW_BUNDLE_POINTER_INVALID", fmt.Sprintf("%s has content-addressed generations but is missing %s", bundleDir, bundleCurrentFile))
+	}
+	if fileExists(filepath.Join(bundleDir, "manifest.json")) {
+		return bundleDir, true, nil
+	}
+	return bundleDir, false, nil
+}
+
+// resolveActiveBundleDir resolves <bundleDir> to its active generation payload
+// directory: <bundleDir>/<hex> when .current points to a valid content-addressed
+// generation directory, or flat <bundleDir> for legacy layouts. Returns (_, false)
+// when absent or when a CAS pointer is missing/invalid.
+func resolveActiveBundleDir(bundleDir string) (string, bool) {
+	resolved, ok, err := resolveActiveBundleDirChecked(bundleDir)
+	if err != nil || !ok {
+		return bundleDir, false
+	}
+	return resolved, true
+}
+
+func flockPath(lockPath string) (func(), error) {
+	parent := filepath.Dir(lockPath)
+	if err := os.MkdirAll(parent, 0o750); err != nil {
+		return nil, clierror.New("SW_BUNDLE_WRITE_FAILED", fmt.Sprintf("create %s", parent)).WithCause(err)
+	}
+	info, err := os.Lstat(lockPath)
+	if err == nil && info.Mode()&os.ModeSymlink != 0 {
+		return nil, clierror.New("SW_BUNDLE_INVALID", fmt.Sprintf("refusing symlink lock file %s", lockPath))
+	}
+	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600) // #nosec G304 -- advisory flock file.
 	if err != nil {
 		return nil, clierror.New("SW_BUNDLE_WRITE_FAILED", fmt.Sprintf("open %s", lockPath)).WithCause(err)
 	}
@@ -106,6 +291,24 @@ func lockBundleDir(bundleDir string) (func(), error) {
 		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
 		_ = f.Close()
 	}, nil
+}
+
+// lockBundleDir takes an exclusive cross-process advisory flock on <bundleDir>/.lock.
+// The lock file is kept on disk so subsequent lockers always synchronize on the same inode.
+func lockBundleDir(bundleDir string) (func(), error) {
+	if err := rejectSymlinkDir(bundleDir); err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(bundleDir, 0o750); err != nil {
+		return nil, clierror.New("SW_BUNDLE_WRITE_FAILED", fmt.Sprintf("create %s", bundleDir)).WithCause(err)
+	}
+	return flockPath(filepath.Join(bundleDir, bundleLockFile))
+}
+
+// lockBundlesLockFile takes an exclusive cross-process advisory flock on <lockPath>.lock
+// to serialize read-modify-write updates to the shared bundles.lock file across processes.
+func lockBundlesLockFile(lockPath string) (func(), error) {
+	return flockPath(lockPath + ".lock")
 }
 
 // readBundleClass loads a class promotion record for genDigest from the writable
@@ -194,6 +397,9 @@ func writeImmutablePayloadDir(dir, exeName string, files map[string]bundleFileSp
 		if name == bundleClassFile {
 			continue
 		}
+		if err := validateExecutableName(name); err != nil {
+			return err
+		}
 		names = append(names, name)
 	}
 	sort.Strings(names)
@@ -212,32 +418,53 @@ func writeImmutablePayloadDir(dir, exeName string, files map[string]bundleFileSp
 	return nil
 }
 
-// cleanLegacyFlatRootFiles removes only flat top-level bundle files left by pre-CAS installs.
-// It NEVER touches dot-prefixed entries (.current, .previous, .classes, .lock) or any
-// subdirectories (preserving all sibling <sha256> generation directories).
-func cleanLegacyFlatRootFiles(bundleDir string) {
-	entries, err := os.ReadDir(bundleDir)
-	if err != nil {
-		return
+// cleanLegacyFlatRootFiles removes ONLY known flat bundle payload files left by pre-CAS
+// installs after migrating to <bundleDir>/<sha256>/. It never touches dot-prefixed entries,
+// directories, symlinks, or unknown top-level files.
+func cleanLegacyFlatRootFiles(bundleDir string, knownExeNames ...string) {
+	allow := map[string]bool{
+		"manifest.json":      true,
+		"schemas.json":       true,
+		"install.json":       true,
+		bundleSignature:      true,
+		conformanceFile:      true,
+		bundleConformanceSig: true,
+		bundleClassFile:      true,
 	}
-	for _, entry := range entries {
-		name := entry.Name()
-		if strings.HasPrefix(name, ".") || entry.IsDir() || name != filepath.Base(name) {
+	for _, exe := range knownExeNames {
+		if validateExecutableName(exe) == nil {
+			allow[exe] = true
+		}
+	}
+	for name := range allow {
+		path := filepath.Join(bundleDir, name)
+		info, err := os.Lstat(path)
+		if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
 			continue
 		}
-		_ = os.Remove(filepath.Join(bundleDir, name)) // #nosec G703 -- validated single-segment file entry inside bundleDir.
+		_ = os.Remove(path) // #nosec G703 -- allowlisted legacy bundle payload file inside validated bundleDir.
 	}
 }
 
 // commitContentAddressedBundle atomically publishes files into <bundleDir>/<digestHex>/
 // with read-only payload permissions (0555/0444), preserves any sibling digest directories
 // (so sibling Context pins are never wiped), optionally updates .previous/, and swaps .current.
+// Uses `.<digestHex>.tmp` / `.<digestHex>.old` matching Rust sw-extensions recovery.
 // Caller must hold both bundlesLockMu and lockBundleDir(bundleDir).
 func commitContentAddressedBundle(
 	bundleDir, bundleID, genDigest, exeName string,
 	files map[string]bundleFileSpec,
 	preservePrevious bool,
 ) (bool, error) {
+	if err := validateBundleID(bundleID); err != nil {
+		return false, err
+	}
+	if err := validateExecutableName(exeName); err != nil {
+		return false, err
+	}
+	if err := rejectSymlinkDir(bundleDir); err != nil {
+		return false, err
+	}
 	digestHex, err := generationDigestHex(genDigest)
 	if err != nil {
 		return false, err
@@ -286,7 +513,7 @@ func commitContentAddressedBundle(
 				if oldHex, hexErr := generationDigestHex(activeGen); hexErr == nil && oldHex != digestHex {
 					oldGenDir := filepath.Join(bundleDir, oldHex)
 					if !fileExists(filepath.Join(oldGenDir, "manifest.json")) {
-						oldTmp := filepath.Join(bundleDir, fmt.Sprintf(".%s.migrate.%d", oldHex, os.Getpid()))
+						oldTmp := filepath.Join(bundleDir, fmt.Sprintf(".%s.tmp", oldHex))
 						removeDirForce(oldTmp)
 						if err := writeImmutablePayloadDir(oldTmp, activeExe, priorFiles); err == nil {
 							_ = renameBundleDir(oldTmp, oldGenDir)
@@ -301,9 +528,8 @@ func commitContentAddressedBundle(
 		}
 	}
 
-	// Stage new generation in a sibling temp directory so target stays untouched on error.
-	seq := bundleStageSeq.Add(1)
-	tmpDir := filepath.Join(bundleDir, fmt.Sprintf(".%s.tmp.%d.%d", digestHex, os.Getpid(), seq))
+	// Stage new generation under `.<digestHex>.tmp` (matching Rust installed.rs crash cleanup).
+	tmpDir := filepath.Join(bundleDir, fmt.Sprintf(".%s.tmp", digestHex))
 	removeDirForce(tmpDir)
 	if err := writeImmutablePayloadDir(tmpDir, exeName, files); err != nil {
 		removeDirForce(tmpDir)
@@ -335,9 +561,10 @@ func commitContentAddressedBundle(
 		}
 	}
 
-	// Atomically install tmpDir -> <bundleDir>/<digestHex>.
+	// Atomically install tmpDir -> <bundleDir>/<digestHex> using `.<digestHex>.old`
+	// so Rust `recover_interrupted_swap` can always restore on mid-swap crash.
 	targetDir := filepath.Join(bundleDir, digestHex)
-	targetOld := filepath.Join(bundleDir, fmt.Sprintf(".%s.old.%d.%d", digestHex, os.Getpid(), seq))
+	targetOld := filepath.Join(bundleDir, fmt.Sprintf(".%s.old", digestHex))
 	replacedTarget := false
 	if _, statErr := os.Lstat(targetDir); statErr == nil {
 		removeDirForce(targetOld)
@@ -390,6 +617,8 @@ func commitContentAddressedBundle(
 	if hadPrevOld {
 		removeDirForce(prevOld)
 	}
-	cleanLegacyFlatRootFiles(bundleDir)
+	if activeDir == bundleDir {
+		cleanLegacyFlatRootFiles(bundleDir, activeExe, exeName)
+	}
 	return previousPreserved, nil
 }

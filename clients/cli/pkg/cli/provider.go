@@ -122,10 +122,10 @@ func newProviderCommand(options *globalOptions, daemon daemonPaths) *cobra.Comma
 		newProviderSignCommand(),
 		newProviderSignerCommand(options),
 		newProviderSearchCommand(options),
-		newProviderOutdatedCommand(options),
+		newProviderOutdatedCommand(options, daemon),
 		newProviderUpdateCommand(options, daemon),
 		newProviderRollbackCommand(options, daemon),
-		newProviderLockCommand(options),
+		newProviderLockCommand(options, daemon),
 	)
 	return command
 }
