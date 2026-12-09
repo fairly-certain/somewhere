@@ -348,8 +348,8 @@ if "identity" not in selected:
 want = set(selected)
 home = os.path.expanduser("~")
 
-NON_HTTP_PORTS = {22, 53, 1025, 3306, 5432, 6379}
-NON_HTTP_PROCS = {"postgres", "sshd", "systemd-resolve", "systemd-resolved", "dnsmasq"}
+NON_HTTP_PORTS = {22, 53, 1025, 3306, 5432, 6379, 11211, 27017}
+NON_HTTP_PROCS = {"postgres", "sshd", "systemd-resolve", "systemd-resolved", "dnsmasq", "memcached", "redis-server", "mongod"}
 
 def run(cmd, cwd=None, timeout=5, fallback_stderr=False):
     try:
