@@ -18,6 +18,7 @@ import (
 
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/atomicfile"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/clierror"
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/kernel"
 )
 
 const (
@@ -119,10 +120,10 @@ func dirExists(path string) bool {
 
 // isActiveBundleDirIntact verifies via os.OpenRoot that an active or retained bundle payload
 // directory has intact install.json (matching meta), manifest.json, schemas.json, executable
-// bytes matching install.json's sha256, and (when signed/untrusted) a cryptographically valid
-// bundle.sig verified against signersPath, so a damaged payload never clobbers .previous or
-// passes flat-migration retention checks.
-func isActiveBundleDirIntact(ctx context.Context, activeDir, bundleID string, meta installedBundleMetadata, requireSig bool, signersPath string) bool {
+// bytes with execute bits matching install.json's sha256 and expectedGen, and (when
+// signed/untrusted) a cryptographically valid bundle.sig verified against signersPath, so a
+// damaged payload never clobbers .previous or passes flat-migration retention checks.
+func isActiveBundleDirIntact(ctx context.Context, activeDir, bundleID, expectedGen string, meta installedBundleMetadata, requireSig bool, signersPath string) bool {
 	if validateExecutableName(meta.Executable) != nil || strings.TrimSpace(meta.ExecutableSHA256) == "" {
 		return false
 	}
@@ -160,6 +161,10 @@ func isActiveBundleDirIntact(ctx context.Context, activeDir, bundleID string, me
 	if err != nil || !json.Valid(schemasBytes) {
 		return false
 	}
+	exeInfo, err := root.Stat(meta.Executable)
+	if err != nil || !exeInfo.Mode().IsRegular() || exeInfo.Mode()&0o111 == 0 {
+		return false
+	}
 	exeBytes, err := root.ReadFile(meta.Executable)
 	if err != nil {
 		return false
@@ -168,6 +173,16 @@ func isActiveBundleDirIntact(ctx context.Context, activeDir, bundleID string, me
 	actualHex := hex.EncodeToString(sum[:])
 	if actualHex != strings.ToLower(strings.TrimSpace(meta.ExecutableSHA256)) {
 		return false
+	}
+	if strings.TrimSpace(expectedGen) != "" {
+		manifestDigest, digErr := kernel.DigestOf(json.RawMessage(manifestBytes))
+		if digErr != nil {
+			return false
+		}
+		actualGen, genErr := computeBundleGeneration(string(manifestDigest), actualHex)
+		if genErr != nil || actualGen != expectedGen {
+			return false
+		}
 	}
 	if requireSig {
 		sigBytes, sigErr := root.ReadFile(bundleSignature)
@@ -693,7 +708,7 @@ func commitContentAddressedBundleWithSigners(
 			if existing, readErr := lockedBundleFromPayloadDir(activeDir, bundleID, "", ""); readErr == nil {
 				activeGen = existing.BundleGeneration
 				activeRequireSig = strings.TrimSpace(meta.Signer) != "" || meta.Trust == "untrusted"
-				activePayloadIntact = isActiveBundleDirIntact(ctx, activeDir, bundleID, meta, activeRequireSig, signersPath)
+				activePayloadIntact = isActiveBundleDirIntact(ctx, activeDir, bundleID, activeGen, meta, activeRequireSig, signersPath)
 			}
 		}
 	}
@@ -729,7 +744,7 @@ func commitContentAddressedBundleWithSigners(
 			if activeDir == bundleDir && activeGen != "" {
 				if oldHex, hexErr := generationDigestHex(activeGen); hexErr == nil && oldHex != digestHex {
 					oldGenDir := filepath.Join(bundleDir, oldHex)
-					if !isActiveBundleDirIntact(ctx, oldGenDir, bundleID, activeMeta, activeRequireSig, signersPath) {
+					if !isActiveBundleDirIntact(ctx, oldGenDir, bundleID, activeGen, activeMeta, activeRequireSig, signersPath) {
 						oldTmp := filepath.Join(bundleDir, fmt.Sprintf(".%s.tmp", oldHex))
 						removeDirForce(oldTmp)
 						if err := writeImmutablePayloadDir(oldTmp, activeExe, priorFiles); err != nil {

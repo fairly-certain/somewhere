@@ -1324,7 +1324,9 @@ func TestRound5SidecarRelativeSymlinkRollbackDowngradeAndFlatMigrationRetry(t *t
 		t.Fatalf("failed rollback MUST preserve .previous untouched")
 	}
 
-	// P1 #3: when host downgrades a signed bundle to untrusted, rollback clears surviving authoritative sidecar.
+	// P1 #3: when .previous records a mismatched signer, offline rollback MUST refuse with
+	// SW_EXTENSION_SIGNATURE and preserve .previous; when .previous has a valid signature
+	// with no recorded signer, rollback persists the verified principal into install.json.
 	v1Hex, err := generationDigestHex(signedV1.generation)
 	if err != nil {
 		t.Fatal(err)
@@ -1335,18 +1337,36 @@ func TestRound5SidecarRelativeSymlinkRollbackDowngradeAndFlatMigrationRetry(t *t
 	}); err != nil {
 		t.Fatal(err)
 	}
-	signedInstall := []byte(fmt.Sprintf(`{"executable":"rb-pack","executable_sha256":%q,"trust":"trusted","signer":"release@example.com"}`, signedV1.exeSHA256))
-	_ = os.WriteFile(filepath.Join(prevDir, "install.json"), signedInstall, 0o600)
+	mismatchedInstall := []byte(fmt.Sprintf(`{"executable":"rb-pack","executable_sha256":%q,"trust":"trusted","signer":"other@example.com"}`, signedV1.exeSHA256))
+	_ = os.WriteFile(filepath.Join(prevDir, "install.json"), mismatchedInstall, 0o600)
 	_ = os.WriteFile(filepath.Join(prevDir, bundleSignature), signedV1.bundleSig, 0o600)
+	if _, err := runProviderCLI(t, cfgPath, stateSock, t.TempDir(), "provider", "rollback", "rb-pack", "--offline"); reasonOf(err) != "SW_EXTENSION_SIGNATURE" {
+		t.Fatalf("expected SW_EXTENSION_SIGNATURE for mismatched .previous signer, got err=%v", err)
+	}
+	if !fileExists(filepath.Join(prevDir, "manifest.json")) {
+		t.Fatalf("mismatched signer refusal MUST preserve .previous untouched")
+	}
+
+	// Signed .previous without recorded signer under untrusted downgrade MUST record verified principal
+	// and clear any surviving authoritative sidecar.
+	noSignerInstall := []byte(fmt.Sprintf(`{"executable":"rb-pack","executable_sha256":%q,"trust":"trusted"}`, signedV1.exeSHA256))
+	_ = os.WriteFile(filepath.Join(prevDir, "install.json"), noSignerInstall, 0o600)
 	if _, err := runProviderCLI(t, cfgPath, stateSock, t.TempDir(), "provider", "rollback", "rb-pack", "--offline"); err != nil {
 		t.Fatalf("signed rollback under host downgrade failed: %v", err)
 	}
 	if _, ok := readBundleClass(rbBundleDir, signedV1.generation); ok {
 		t.Fatalf("expected surviving authoritative sidecar for %s to be cleared on untrusted rollback", v1Hex)
 	}
+	restoredMeta, err := readInstalledMetadataFromDir(filepath.Join(rbBundleDir, v1Hex), "rb-pack")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if restoredMeta.Signer != "release@example.com" || restoredMeta.Trust != "untrusted" {
+		t.Fatalf("expected rollback to persist verified signer and untrusted tier, got %+v", restoredMeta)
+	}
 
-	// P1 #6: interrupted legacy flat migration (flat manifest.json + corrupt oldGenDir + no .current)
-	// MUST retry cleanly and repair oldGenDir (verifying retained dir's own install.json).
+	// P1 #6: interrupted legacy flat migration (flat manifest.json + corrupt oldGenDir with
+	// stripped execute bits + no .current) MUST retry cleanly and repair oldGenDir to mode 0555.
 	flatDir := filepath.Join(stateDir, "bundles", "flat-pack")
 	if err := os.MkdirAll(flatDir, 0o750); err != nil {
 		t.Fatal(err)
@@ -1363,14 +1383,15 @@ func TestRound5SidecarRelativeSymlinkRollbackDowngradeAndFlatMigrationRetry(t *t
 	_ = os.WriteFile(filepath.Join(flatDir, "install.json"), flatV1Install, 0o600)
 	_ = os.WriteFile(filepath.Join(flatDir, "flat-pack"), flatV1.exeBytes, 0o700)
 	_ = os.WriteFile(filepath.Join(flatDir, bundleSignature), flatV1.bundleSig, 0o600)
-	// Simulate crash after writing a partial/corrupt oldGenDir (missing install.json) before .current.
+	// Simulate crash leaving an oldGenDir whose executable had its execute bits stripped (0444).
 	corruptOldGen := filepath.Join(flatDir, flatV1Hex)
 	if err := os.MkdirAll(corruptOldGen, 0o750); err != nil {
 		t.Fatal(err)
 	}
 	_ = os.WriteFile(filepath.Join(corruptOldGen, "manifest.json"), flatV1.manifestJSON, 0o600)
 	_ = os.WriteFile(filepath.Join(corruptOldGen, "schemas.json"), flatV1.schemasJSON, 0o600)
-	_ = os.WriteFile(filepath.Join(corruptOldGen, "flat-pack"), flatV1.exeBytes, 0o700)
+	_ = os.WriteFile(filepath.Join(corruptOldGen, "install.json"), flatV1Install, 0o600)
+	_ = os.WriteFile(filepath.Join(corruptOldGen, "flat-pack"), flatV1.exeBytes, 0o444)
 	_ = os.WriteFile(filepath.Join(corruptOldGen, bundleSignature), flatV1.bundleSig, 0o600)
 
 	flatV2Install := []byte(fmt.Sprintf(`{"executable":"flat-pack","executable_sha256":%q,"trust":"untrusted","signer":"release@example.com"}`, flatV2.exeSHA256))
@@ -1392,7 +1413,8 @@ func TestRound5SidecarRelativeSymlinkRollbackDowngradeAndFlatMigrationRetry(t *t
 	); err != nil {
 		t.Fatalf("expected interrupted flat migration retry to succeed and repair oldGenDir, got err=%v", err)
 	}
-	if !fileExists(filepath.Join(corruptOldGen, "install.json")) {
-		t.Fatalf("expected repaired oldGenDir %s to contain install.json", corruptOldGen)
+	repairedExeInfo, err := os.Stat(filepath.Join(corruptOldGen, "flat-pack"))
+	if err != nil || repairedExeInfo.Mode()&0o111 == 0 {
+		t.Fatalf("expected repaired oldGenDir executable to have execute bits restored (info=%v, err=%v)", repairedExeInfo, err)
 	}
 }

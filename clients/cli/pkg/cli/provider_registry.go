@@ -1292,6 +1292,7 @@ func rollbackBundleOffline(ctx context.Context, bundlesRoot, cfgDir, cfgPath str
 	if err != nil {
 		return moduleUpgradeResult{}, clierror.New("SW_MODULE_UPGRADE_ROLLED_BACK", fmt.Sprintf(".previous invalid: %v", err)).WithCause(err)
 	}
+	verifiedSigner := ""
 	if prevLocked.Signer != "" || prevLocked.Trust == "untrusted" || hostTrust == "untrusted" {
 		manifestBytes, err := os.ReadFile(filepath.Join(previousDir, "manifest.json")) // #nosec G304 -- .previous manifest.
 		if err != nil {
@@ -1305,9 +1306,17 @@ func rollbackBundleOffline(ctx context.Context, bundlesRoot, cfgDir, cfgPath str
 		if err != nil {
 			return moduleUpgradeResult{}, err
 		}
-		if _, sigErr := verifyBundle(ctx, previousDir, filepath.Join(cfgDir, bundleSigners), statement); sigErr != nil {
+		principal, sigErr := verifyBundle(ctx, previousDir, filepath.Join(cfgDir, bundleSigners), statement)
+		if sigErr != nil {
 			return moduleUpgradeResult{}, clierror.New("SW_EXTENSION_SIGNATURE", fmt.Sprintf(".previous signature invalid: %v", sigErr)).WithCause(sigErr)
 		}
+		if strings.TrimSpace(prevMeta.Signer) != "" && principal != strings.TrimSpace(prevMeta.Signer) {
+			return moduleUpgradeResult{}, clierror.New(
+				"SW_EXTENSION_SIGNATURE",
+				fmt.Sprintf(".previous signer %q does not match verified signature principal %q", prevMeta.Signer, principal),
+			)
+		}
+		verifiedSigner = principal
 	}
 
 	restoredFiles, err := readNonDotBundleFiles(previousDir)
@@ -1315,6 +1324,10 @@ func rollbackBundleOffline(ctx context.Context, bundlesRoot, cfgDir, cfgPath str
 		return moduleUpgradeResult{}, err
 	}
 	prevLocked.Trust = hostTrust
+	effectiveSigner := firstNonEmpty(verifiedSigner, prevMeta.Signer)
+	if effectiveSigner != "" {
+		prevLocked.Signer = effectiveSigner
+	}
 	installMap := map[string]any{}
 	if instSpec, ok := restoredFiles["install.json"]; ok {
 		if err := json.Unmarshal(instSpec.data, &installMap); err != nil {
@@ -1324,8 +1337,8 @@ func rollbackBundleOffline(ctx context.Context, bundlesRoot, cfgDir, cfgPath str
 	installMap["executable"] = prevMeta.Executable
 	installMap["executable_sha256"] = prevMeta.ExecutableSHA256
 	installMap["trust"] = hostTrust
-	if prevMeta.Signer != "" {
-		installMap["signer"] = prevMeta.Signer
+	if effectiveSigner != "" {
+		installMap["signer"] = effectiveSigner
 	}
 	installBytes, err := json.MarshalIndent(installMap, "", "  ")
 	if err != nil {
