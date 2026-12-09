@@ -219,7 +219,10 @@ fn local_projection(snapshot: &Snapshot, context: &Context) -> Value {
         );
     }
     if let Some(perms) = snapshot.local.as_ref().ok().and_then(os_permissions_of) {
-        local.insert("os_permissions".to_owned(), perms.clone());
+        drop(local.insert("os_permissions".to_owned(), perms.clone()));
+    }
+    if let Some(sources) = summary.get("sources").filter(|v| v.is_array()) {
+        drop(local.insert("sources".to_owned(), sources.clone()));
     }
     local.insert(
         "tailscale".to_owned(),
@@ -266,7 +269,10 @@ fn peer_projection(
     }
     out.insert("draining".to_owned(), json!(draining));
     if let Some(perms) = row.get("os_permissions").filter(|v| v.is_object()) {
-        out.insert("os_permissions".to_owned(), perms.clone());
+        drop(out.insert("os_permissions".to_owned(), perms.clone()));
+    }
+    if let Some(sources) = row.get("sources").filter(|v| v.is_array()) {
+        drop(out.insert("sources".to_owned(), sources.clone()));
     }
     let hints = route::diagnostic_remediation_hints(path, policy, tailscale_running, draining);
     out.insert(

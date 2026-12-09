@@ -278,7 +278,13 @@ impl DeviceSeats for Coordinator {
                     if let (Some(perms), Some(map)) =
                         (os_permissions_of(descriptor), obj.as_object_mut())
                     {
-                        map.insert("os_permissions".to_owned(), perms.clone());
+                        drop(map.insert("os_permissions".to_owned(), perms.clone()));
+                    }
+                    if let (Some(sources), Some(map)) = (
+                        summary.get("sources").filter(|v| v.is_array()),
+                        obj.as_object_mut(),
+                    ) {
+                        drop(map.insert("sources".to_owned(), sources.clone()));
                     }
                     obj
                 }

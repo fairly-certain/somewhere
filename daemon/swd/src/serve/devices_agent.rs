@@ -330,7 +330,13 @@ pub(super) fn peer_status_row(
                 summary.get("os_permissions").filter(|v| v.is_object()),
                 row.as_object_mut(),
             ) {
-                obj.insert("os_permissions".to_owned(), perms.clone());
+                drop(obj.insert("os_permissions".to_owned(), perms.clone()));
+            }
+            if let (Some(sources), Some(obj)) = (
+                summary.get("sources").filter(|v| v.is_array()),
+                row.as_object_mut(),
+            ) {
+                drop(obj.insert("sources".to_owned(), sources.clone()));
             }
             row
         }
