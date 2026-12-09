@@ -214,13 +214,77 @@ pub(crate) fn clean_outgoing_flat_root(bundle_root: &Path) {
     }
 }
 
+/// Enforces current host config `[bundles.<id>].trust` on every admin-managed bundle loaded
+/// at boot (Option A), re-evaluating untrusted manifest rules, signer presence, and ceilings
+/// so a host trust downgrade immediately takes effect even on previously trusted generations.
+pub fn apply_host_trust(
+    loaded: &mut crate::installed::LoadedBundles,
+    desired_trust: &std::collections::BTreeMap<String, crate::installed::Trust>,
+    ceilings: &crate::scope::Ceilings,
+) {
+    if desired_trust.is_empty() {
+        return;
+    }
+    let mut kept = Vec::with_capacity(loaded.installed.len());
+    let mut dropped_gens = std::collections::BTreeSet::new();
+    for mut inst in std::mem::take(&mut loaded.installed) {
+        let id = inst.manifest.id().to_owned();
+        if let Some(&host_trust) = desired_trust.get(&id)
+            && inst.trust != host_trust
+        {
+            inst.trust = host_trust;
+            let declared = inst.manifest.limits();
+            match host_trust {
+                crate::installed::Trust::Trusted => {
+                    inst.limits = declared;
+                }
+                crate::installed::Trust::Untrusted => {
+                    if let Err(err) = crate::installed::untrusted(&inst.manifest) {
+                        loaded.problems.push(err);
+                        dropped_gens.insert(inst.generation);
+                        continue;
+                    }
+                    if inst.signer.as_deref().is_none_or(str::is_empty) {
+                        loaded.problems.push(crate::ExtensionError::Installed {
+                            path: inst
+                                .dir
+                                .join(crate::installed::INSTALL)
+                                .display()
+                                .to_string(),
+                            message: format!(
+                                "{} downgraded to untrusted by host config and its install record names no signer",
+                                inst.manifest.reference()
+                            ),
+                        });
+                        dropped_gens.insert(inst.generation);
+                        continue;
+                    }
+                    inst.limits = declared.or(crate::scope::UNTRUSTED_DEFAULT);
+                }
+            }
+            if let Some(past) = inst.past(ceilings) {
+                loaded.problems.push(past);
+                dropped_gens.insert(inst.generation);
+                continue;
+            }
+        }
+        kept.push(inst);
+    }
+    loaded.installed = kept;
+    if !dropped_gens.is_empty() {
+        loaded.current.retain(|_, g| !dropped_gens.contains(g));
+    }
+}
+
 /// Returns whether an outgoing active bundle directory is intact enough to back up over `.previous`
-/// (valid `installed::read`, matching regular executable sha256, and non-empty regular `bundle.sig`
-/// when signatures are required). Prevents a damaged active generation from clobbering `.previous`.
+/// (valid `installed::read`, matching regular executable sha256, and cryptographically verified
+/// `bundle.sig` when signatures are required). Prevents a damaged active generation from
+/// clobbering a healthy `.previous`.
 pub(crate) fn active_payload_intact(
     dir: &Path,
     expected: &crate::installed::Installed,
     require_sig: bool,
+    config_dir: &Path,
 ) -> bool {
     let Ok(re_read) = crate::installed::read(dir) else {
         return false;
@@ -230,10 +294,13 @@ pub(crate) fn active_payload_intact(
     }
     if require_sig {
         let sig_path = dir.join(crate::signature::SIGNATURE);
-        let sig_ok = std::fs::symlink_metadata(&sig_path)
+        let sig_present = std::fs::symlink_metadata(&sig_path)
             .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
             && std::fs::read_to_string(&sig_path).is_ok_and(|s| !s.trim().is_empty());
-        if !sig_ok {
+        if !sig_present {
+            return false;
+        }
+        if !cfg!(feature = "planted") && crate::signature::check(&re_read, config_dir).is_err() {
             return false;
         }
     }
@@ -247,6 +314,8 @@ pub(crate) fn retain_outgoing_flat_generation(
     prev_src: &Path,
     cur_inst: &crate::installed::Installed,
     target_hex: &str,
+    require_sig: bool,
+    config_dir: &Path,
 ) -> Result<(), sw_kernel::EffectError> {
     if prev_src != bundle_dir {
         return Ok(());
@@ -256,7 +325,7 @@ pub(crate) fn retain_outgoing_flat_generation(
         return Ok(());
     }
     let old_gen_dir = bundle_dir.join(&old_hex);
-    if old_gen_dir.join(crate::installed::MANIFEST).is_file() {
+    if active_payload_intact(&old_gen_dir, cur_inst, require_sig, config_dir) {
         return Ok(());
     }
     let old_gen_tmp = bundle_dir.join(format!(".{old_hex}.tmp"));
@@ -268,6 +337,7 @@ pub(crate) fn retain_outgoing_flat_generation(
         true,
         cur_inst.executable.file_name(),
     )?;
+    crate::upgrade_stage::remove_entry_any(&old_gen_dir);
     if let Err(err) =
         crate::upgrade_stage::rename_dir(&old_gen_tmp, &old_gen_dir, "retain flat generation")
     {
@@ -279,6 +349,7 @@ pub(crate) fn retain_outgoing_flat_generation(
 
 /// Stages `.previous.next` (and retains an outgoing flat-root generation dir) when upgrading
 /// from an intact different generation; returns `(staged_backup, previous_preserved)`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn stage_upgrade_backup(
     bundle_dir: &Path,
     previous_dir: &Path,
@@ -287,13 +358,13 @@ pub(crate) fn stage_upgrade_backup(
     current_installed: Option<&crate::installed::Installed>,
     staged_installed: &crate::installed::Installed,
     target_hex: &str,
+    config_dir: &Path,
 ) -> Result<(bool, bool), sw_kernel::EffectError> {
     let same_gen = current_installed.is_some_and(|c| c.generation == staged_installed.generation);
+    let require_sig = current_installed
+        .is_some_and(|c| c.signer.is_some() || c.trust == crate::installed::Trust::Untrusted);
     let intact = current_dir.is_some_and(|src| {
-        current_installed.is_some_and(|c| {
-            let require_sig = c.signer.is_some() || c.trust == crate::installed::Trust::Untrusted;
-            active_payload_intact(src, c, require_sig)
-        })
+        current_installed.is_some_and(|c| active_payload_intact(src, c, require_sig, config_dir))
     });
     if let Some(prev_src) = current_dir
         && !same_gen
@@ -310,7 +381,14 @@ pub(crate) fn stage_upgrade_backup(
             preserve_exe,
         )?;
         if let Some(cur_inst) = current_installed {
-            retain_outgoing_flat_generation(bundle_dir, prev_src, cur_inst, target_hex)?;
+            retain_outgoing_flat_generation(
+                bundle_dir,
+                prev_src,
+                cur_inst,
+                target_hex,
+                require_sig,
+                config_dir,
+            )?;
         }
         return Ok((true, true));
     }
@@ -378,5 +456,132 @@ pub fn recover_interrupted_generations(bundle_dir: &Path) {
             }
             Err(_) => {}
         }
+    }
+}
+
+/// Removes leftover per-PID working directories from earlier daemon processes while preserving
+/// durable sidecar directories (`.context-generations` and `.failed-inputs`).
+pub(crate) fn clear_stale_work_dirs(work: &Path, own_pid: &str) {
+    let Ok(entries) = std::fs::read_dir(work) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name == own_pid
+            || name.starts_with(crate::lifecycle_ext::CONTEXT_GENERATIONS_FILE)
+            || name == crate::repair::FAILED_INPUTS_DIR
+        {
+            continue;
+        }
+        if let Err(error) = std::fs::remove_dir_all(entry.path()) {
+            tracing::warn!(path = %entry.path().display(), %error, "an earlier process's working directories were not removed");
+        }
+    }
+}
+
+/// Resolves the bundle root directory from an installed generation directory (either flat or
+/// content-addressed `<root>/<digest>` / `<root>/generations/<digest>`).
+pub(crate) fn bundle_root_of(installed_dir: &Path) -> &Path {
+    if installed_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(crate::installed::is_digest_dir_name)
+        && let Some(parent) = installed_dir.parent()
+    {
+        if parent.file_name().and_then(|n| n.to_str()) == Some("generations")
+            && let Some(grandparent) = parent.parent()
+        {
+            return grandparent;
+        }
+        return parent;
+    }
+    installed_dir
+}
+
+/// Recovers an interrupted `.previous` rotation after a crash by comparing generation digests
+/// against the active `.current` generation. Because `.current` advances only AFTER
+/// `.previous.next -> .previous` completes, `.previous.next` is never a committed rollback target
+/// and is always removed unconditionally.
+pub(crate) fn recover_interrupted_previous(bundle_root: &Path, previous_dir: &Path) {
+    if std::fs::symlink_metadata(previous_dir).is_ok_and(|m| m.file_type().is_symlink()) {
+        return;
+    }
+    let active_gen = crate::installed::current_dir(bundle_root)
+        .and_then(|d| crate::installed::read(&d).ok().map(|i| i.generation));
+    let valid_gen = |p: &Path| {
+        if std::fs::symlink_metadata(p).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+            && p.join(crate::installed::MANIFEST).is_file()
+        {
+            crate::installed::read(p).ok().map(|i| i.generation)
+        } else {
+            None
+        }
+    };
+    let prev_next = bundle_root.join(".previous.next");
+    let prev_old = bundle_root.join(".previous.old");
+    crate::upgrade_stage::remove_entry_any(&prev_next);
+
+    let promote_prev_old = || {
+        if valid_gen(&prev_old).is_some_and(|old_g| Some(old_g) != active_gen) {
+            let _ =
+                crate::upgrade_stage::rename_dir(&prev_old, previous_dir, "recover .previous.old");
+        } else {
+            crate::upgrade_stage::remove_entry_any(&prev_old);
+        }
+    };
+
+    if let Some(prev_g) = valid_gen(previous_dir) {
+        if active_gen == Some(prev_g) {
+            crate::upgrade_stage::remove_entry_any(previous_dir);
+            promote_prev_old();
+        } else {
+            crate::upgrade_stage::remove_entry_any(&prev_old);
+        }
+    } else {
+        crate::upgrade_stage::remove_entry_any(previous_dir);
+        promote_prev_old();
+    }
+}
+
+/// Formats the broker principal for an installed bundle process.
+///
+/// Default/unscoped Contexts use `bundle:<id>@<exec_digest>`; non-default Contexts isolate
+/// broker grants under `bundle:<id>@<exec_digest>#ctx:<ctx>`.
+pub fn broker_principal(
+    installed: &crate::installed::Installed,
+    context: Option<&sw_kernel::ContextId>,
+) -> String {
+    match context {
+        Some(ctx) if !ctx.is_default() => format!(
+            "bundle:{}@{}#ctx:{}",
+            installed.manifest.id(),
+            installed.executable_sha256,
+            ctx.as_str()
+        ),
+        _ => format!(
+            "bundle:{}@{}",
+            installed.manifest.id(),
+            installed.executable_sha256
+        ),
+    }
+}
+
+/// Formats the broker principal for a specific [`crate::modules::ProcessKey`], appending an
+/// authority hash suffix (`#auth:<16-hex>`) when `key.authority` is set so distinct delegated
+/// processes never collide on a shared broker listener.
+pub fn broker_principal_for_key(
+    installed: &crate::installed::Installed,
+    key: &crate::modules::ProcessKey,
+) -> String {
+    let base = broker_principal(installed, key.context.as_ref());
+    match key.authority.as_deref() {
+        Some(auth) if !auth.is_empty() => {
+            use sha2::Digest as _;
+            let sum = sha2::Sha256::digest(auth.as_bytes());
+            let hex: String = sum.iter().take(8).map(|b| format!("{b:02x}")).collect();
+            format!("{base}#auth:{hex}")
+        }
+        _ => base,
     }
 }

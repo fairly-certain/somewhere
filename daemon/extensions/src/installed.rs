@@ -310,7 +310,7 @@ pub(crate) fn generation_dir_intact(dir: &Path) -> bool {
     true
 }
 
-pub use crate::bundle_lock::recover_interrupted_generations;
+pub use crate::bundle_lock::{apply_host_trust, recover_interrupted_generations};
 
 fn is_real_dir(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
@@ -518,7 +518,7 @@ pub fn read(dir: &Path) -> Result<Installed, ExtensionError> {
 /// Refuses what an untrusted bundle's manifest may never ask for (provider-kinds-k4.md,
 /// decision 10): a Unix socket reached through `deps.http`, which is a local tool's and the
 /// first tier's, and a device.
-fn untrusted(manifest: &Manifest) -> Result<(), ExtensionError> {
+pub(crate) fn untrusted(manifest: &Manifest) -> Result<(), ExtensionError> {
     let reference = manifest.reference();
     let refuse = |message: String| ExtensionError::Manifest {
         reason: UNTRUSTED,
@@ -556,6 +556,9 @@ pub struct LoadedBundles {
     pub installed: Vec<Installed>,
     /// Active `.current` generation per bundle ID, respecting root precedence (earlier root wins).
     pub current: BTreeMap<String, Digest<BundleKind>>,
+    /// Bundle IDs whose `.current` pointer exists on disk but is invalid or dangling, so
+    /// unpinned starts MUST fail closed instead of implicitly picking a nested generation.
+    pub invalid_current: std::collections::BTreeSet<String>,
     /// Directories that failed validation or ceilings.
     pub problems: Vec<ExtensionError>,
 }
@@ -566,6 +569,7 @@ pub struct LoadedBundles {
 pub fn load_from_roots(roots: &[&Path], ceilings: &crate::scope::Ceilings) -> LoadedBundles {
     let mut loaded = Vec::new();
     let mut current: BTreeMap<String, Digest<BundleKind>> = BTreeMap::new();
+    let mut invalid_current = std::collections::BTreeSet::new();
     let mut seen_generations = std::collections::BTreeSet::new();
     let mut problems = Vec::new();
     for root in roots {
@@ -625,10 +629,19 @@ pub fn load_from_roots(roots: &[&Path], ceilings: &crate::scope::Ceilings) -> Lo
             {
                 cur_for_dir = Some((cur_inst.manifest.id().to_owned(), cur_inst.generation));
             }
+            let dir_bundle_name = bundle_dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(str::to_owned);
             if nested.is_empty() {
                 if std::fs::symlink_metadata(bundle_dir.join(CURRENT)).is_ok()
                     && cur_for_dir.is_none()
                 {
+                    if let Some(name) = dir_bundle_name
+                        && !current.contains_key(&name)
+                    {
+                        invalid_current.insert(name);
+                    }
                     problems.push(problem(
                         &bundle_dir.join(CURRENT),
                         "content-addressed bundle has an invalid or dangling .current pointer",
@@ -640,15 +653,28 @@ pub fn load_from_roots(roots: &[&Path], ceilings: &crate::scope::Ceilings) -> Lo
                 }
                 continue;
             }
+            let mut seen_ids = std::collections::BTreeSet::new();
             for gen_dir in nested {
-                push_one(&gen_dir);
+                if let Some((id, _)) = push_one(&gen_dir) {
+                    seen_ids.insert(id);
+                }
             }
-            if bundle_dir.join(MANIFEST).is_file() {
-                push_one(&bundle_dir);
+            if bundle_dir.join(MANIFEST).is_file()
+                && let Some((id, _)) = push_one(&bundle_dir)
+            {
+                seen_ids.insert(id);
             }
             if let Some((id, gen_id)) = cur_for_dir {
                 current.entry(id).or_insert(gen_id);
             } else if std::fs::symlink_metadata(bundle_dir.join(CURRENT)).is_ok() {
+                if let Some(name) = dir_bundle_name {
+                    seen_ids.insert(name);
+                }
+                for id in seen_ids {
+                    if !current.contains_key(&id) {
+                        invalid_current.insert(id);
+                    }
+                }
                 problems.push(problem(
                     &bundle_dir.join(CURRENT),
                     "content-addressed bundle has an invalid or dangling .current pointer",
@@ -659,6 +685,7 @@ pub fn load_from_roots(roots: &[&Path], ceilings: &crate::scope::Ceilings) -> Lo
     LoadedBundles {
         installed: loaded,
         current,
+        invalid_current,
         problems,
     }
 }

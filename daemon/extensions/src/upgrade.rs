@@ -288,7 +288,9 @@ async fn run_upgrade(
                 operation,
             )?
         }
-        UpgradeAction::Rollback => stage_rollback(&previous_dir, staging, settings, &args.bundle)?,
+        UpgradeAction::Rollback => {
+            stage_rollback(&previous_dir, staging, settings, &args.bundle, args.trust)?
+        }
     };
 
     if let Some(modules) = &modules

@@ -180,55 +180,7 @@ pub(crate) fn clean_flat_root(bundle_root: &Path) {
     crate::bundle_lock::clean_outgoing_flat_root(bundle_root);
 }
 
-/// Recovers an interrupted `.previous` rotation after a crash by comparing generation digests
-/// against the active `.current` generation. Because `.current` advances only AFTER
-/// `.previous.next -> .previous` completes, `.previous.next` is never a committed rollback target
-/// and is always removed unconditionally:
-/// - If `.previous` exists with the same generation as `.current`, an upgrade crashed after
-///   rotating `v2 -> .previous` and before publishing `v3 -> .current`: replace `.previous` with
-///   `.previous.old` (`v1`) iff `.previous.old` holds a valid generation distinct from `.current`.
-/// - If `.previous` is missing or invalid, promote `.previous.old` iff it holds a valid generation
-///   distinct from `.current`; otherwise discard `.previous.old`.
-pub(crate) fn recover_interrupted_previous(bundle_root: &Path, previous_dir: &Path) {
-    if std::fs::symlink_metadata(previous_dir).is_ok_and(|m| m.file_type().is_symlink()) {
-        return;
-    }
-    let active_gen = installed::current_dir(bundle_root)
-        .and_then(|d| installed::read(&d).ok().map(|i| i.generation));
-    let valid_gen = |p: &Path| {
-        if std::fs::symlink_metadata(p).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
-            && p.join(MANIFEST).is_file()
-        {
-            installed::read(p).ok().map(|i| i.generation)
-        } else {
-            None
-        }
-    };
-    let prev_next = bundle_root.join(".previous.next");
-    let prev_old = bundle_root.join(".previous.old");
-    // `.previous.next` is never a committed rollback target in any reachable crash state.
-    remove_entry_any(&prev_next);
-
-    let promote_prev_old = || {
-        if valid_gen(&prev_old).is_some_and(|old_g| Some(old_g) != active_gen) {
-            let _ = rename_dir(&prev_old, previous_dir, "recover .previous.old");
-        } else {
-            remove_entry_any(&prev_old);
-        }
-    };
-
-    if let Some(prev_g) = valid_gen(previous_dir) {
-        if active_gen == Some(prev_g) {
-            remove_entry_any(previous_dir);
-            promote_prev_old();
-        } else {
-            remove_entry_any(&prev_old);
-        }
-    } else {
-        remove_entry_any(previous_dir);
-        promote_prev_old();
-    }
-}
+pub(crate) use crate::bundle_lock::recover_interrupted_previous;
 
 pub(crate) fn verify_fetched_and_stage(
     settings: &UpgradeSettings,
@@ -579,7 +531,23 @@ pub(crate) fn stage_rollback(
     staging: &Path,
     settings: &UpgradeSettings,
     bundle: &str,
+    requested_trust: Option<Trust>,
 ) -> Result<(Installed, bool, Value), EffectError> {
+    let host_trust = settings
+        .desired_trust
+        .get(bundle)
+        .copied()
+        .unwrap_or(Trust::Untrusted);
+    if let Some(req) = requested_trust
+        && req != host_trust
+    {
+        return Err(failed(
+            ROLLED_BACK,
+            format!(
+                "requested trust {req:?} conflicts with host config trust {host_trust:?} for bundle {bundle}"
+            ),
+        ));
+    }
     if let Some(bundle_root) = previous_dir.parent() {
         recover_interrupted_previous(bundle_root, previous_dir);
     }
@@ -601,6 +569,25 @@ pub(crate) fn stage_rollback(
         ));
     }
     copy_dir_contents(previous_dir, staging, false)?;
+    // Apply current host config trust tier (Option A) before reading/validating staged rollback
+    // so rolling back to an older trusted .previous can never undo a host trust downgrade.
+    let install_path = staging.join(INSTALL);
+    let raw_install = std::fs::read_to_string(&install_path)
+        .map_err(|e| failed(ROLLED_BACK, format!(".previous install.json: {e}")))?;
+    let mut install_val: Value = serde_json::from_str(&raw_install)
+        .map_err(|e| failed(ROLLED_BACK, format!(".previous install.json invalid: {e}")))?;
+    if let Some(obj) = install_val.as_object_mut() {
+        obj.insert(
+            "trust".into(),
+            json!(match host_trust {
+                Trust::Trusted => "trusted",
+                Trust::Untrusted => "untrusted",
+            }),
+        );
+    }
+    let rewritten = serde_json::to_vec_pretty(&install_val)
+        .map_err(|e| failed(ROLLED_BACK, format!("serialize install.json: {e}")))?;
+    write_atomic(&install_path, &rewritten)?;
     let staged = installed::read(staging)
         .map_err(|e| failed(ROLLED_BACK, format!(".previous invalid: {e}")))?;
     if let Some(past) = staged.past(&settings.ceilings) {

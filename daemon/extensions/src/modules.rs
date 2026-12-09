@@ -87,41 +87,7 @@ impl ProcessKey {
     }
 }
 
-/// Formats the broker principal for an installed bundle process.
-///
-/// Default/unscoped Contexts use `bundle:<id>@<exec_digest>`; non-default Contexts isolate
-/// broker grants under `bundle:<id>@<exec_digest>#ctx:<ctx>`.
-pub fn broker_principal(installed: &Installed, context: Option<&ContextId>) -> String {
-    match context {
-        Some(ctx) if !ctx.is_default() => format!(
-            "bundle:{}@{}#ctx:{}",
-            installed.manifest.id(),
-            installed.executable_sha256,
-            ctx.as_str()
-        ),
-        _ => format!(
-            "bundle:{}@{}",
-            installed.manifest.id(),
-            installed.executable_sha256
-        ),
-    }
-}
-
-/// Formats the broker principal for a specific [`ProcessKey`], appending an authority hash
-/// suffix (`#auth:<16-hex>`) when `key.authority` is set so distinct delegated processes
-/// never collide on a shared broker listener.
-pub fn broker_principal_for_key(installed: &Installed, key: &ProcessKey) -> String {
-    let base = broker_principal(installed, key.context.as_ref());
-    match key.authority.as_deref() {
-        Some(auth) if !auth.is_empty() => {
-            use sha2::Digest as _;
-            let sum = sha2::Sha256::digest(auth.as_bytes());
-            let hex: String = sum.iter().take(8).map(|b| format!("{b:02x}")).collect();
-            format!("{base}#auth:{hex}")
-        }
-        _ => base,
-    }
-}
+pub use crate::bundle_lock::{broker_principal, broker_principal_for_key};
 
 /// The code behind one Generation.
 #[derive(Debug, Clone)]
@@ -179,6 +145,9 @@ pub struct Modules {
     /// Active `.current` Generation per bundle ID across roots, updated on boot, reload, and
     /// hot-upgrade so multi-generation stores select `.current` deterministically.
     pub(crate) active_generations: RwLock<BTreeMap<String, Digest<BundleKind>>>,
+    /// Bundle IDs whose `.current` pointer exists on disk but is invalid/dangling; unpinned
+    /// starts fail closed instead of implicitly selecting a nested generation (P1 #6).
+    pub(crate) invalid_current_bundles: RwLock<BTreeSet<String>>,
     /// Last started Generation per `(bundle_id, ContextId)`, persisted for exact restore.
     pub(crate) context_generations: crate::lifecycle_ext::ContextGenerations,
     /// Boot-scan failure inventory and per-context failed-start input fingerprints (Phase 4).
@@ -281,6 +250,7 @@ impl Modules {
             settings,
             offered: RwLock::new(offered),
             active_generations: RwLock::new(active_generations),
+            invalid_current_bundles: RwLock::default(),
             context_generations,
             repair,
             upgrading_bundles: Mutex::default(),
@@ -462,6 +432,20 @@ impl Modules {
                 .filter(|o| o.manifest.id() == arguments.bundle)
         {
             return Ok((active, offer.clone()));
+        }
+        if self
+            .invalid_current_bundles
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(&arguments.bundle)
+        {
+            return Err(failed(
+                Reason::new("SW_BUNDLE_POINTER_INVALID"),
+                format!(
+                    "{} has an invalid or dangling .current pointer; refusing implicit start",
+                    arguments.bundle
+                ),
+            ));
         }
         let mut of_bundle = offered
             .iter()

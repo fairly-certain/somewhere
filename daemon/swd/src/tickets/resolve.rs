@@ -264,9 +264,7 @@ pub(super) fn resolve_stage_budget(total_remaining: Duration) -> Duration {
 }
 
 pub(super) fn read_stage_budget(remaining_after_resolve: Duration) -> Duration {
-    let two_thirds = (remaining_after_resolve * 2) / 3;
-    let floor = MIN_STAGE_BUDGET.min(remaining_after_resolve);
-    two_thirds.max(floor).min(remaining_after_resolve)
+    (remaining_after_resolve * 2) / 3
 }
 
 /// Applies explicit Context-level prefix or host mappings BEFORE live routing so a legacy
@@ -432,7 +430,8 @@ impl Execute for TicketResolve {
                                 cov,
                                 observed_at,
                             );
-                            self.snapshots.insert_entry_in(
+                            self.contexts.insert_snapshot_if_active(
+                                &self.snapshots,
                                 call.context,
                                 canonical.clone(),
                                 fresh.clone(),

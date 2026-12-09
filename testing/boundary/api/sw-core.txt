@@ -85,7 +85,7 @@ sw_core::DAEMON_PROVIDER: pub use sw_compose::DAEMON_PROVIDER
 sw_core::Daemon: impl Daemon :: async fn ack_consumer_cursor(&self, context: ContextId, bundle: String, stream: String, seq: u64, cursor: Option<String>, reset: bool) -> Result<ConsumerCursor, CoreError>
 sw_core::Daemon: impl Daemon :: async fn artifacts_derived_from(&self, instance: String, object: String) -> Result<Vec<EvidenceId>, CoreError>
 sw_core::Daemon: impl Daemon :: async fn by_key(&self, scope: Scope, key: IntentKey) -> Result<Option<OperationId>, CoreError>
-sw_core::Daemon: impl Daemon :: async fn cancel_orphaned_context_schedules(&self, capability: &CapabilityName, active_contexts: &BTreeSet<ContextId>) -> usize
+sw_core::Daemon: impl Daemon :: async fn cancel_orphaned_context_schedules(&self, capability: &CapabilityName, active_contexts: &BTreeSet<ContextId>) -> Result<usize, String>
 sw_core::Daemon: impl Daemon :: async fn carried(&self, id: OperationId) -> Result<Option<(OperationId, sw_kernel::proxy::ProxiedRef, Value)>, CoreError>
 sw_core::Daemon: impl Daemon :: async fn carried_here(&self) -> Result<Vec<(OperationId, DaemonId)>, CoreError>
 sw_core::Daemon: impl Daemon :: async fn carry(&self, owner: &str, intent: Intent) -> Result<crate::Carried, CoreError>

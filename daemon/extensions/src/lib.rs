@@ -302,6 +302,7 @@ pub fn register_with_runtime(
         .unwrap_or_else(|| installed::load_from_roots(&root_refs, &settings.ceilings));
     let installed = loaded.installed;
     let current = loaded.current;
+    let invalid_current = loaded.invalid_current;
     let problems = loaded.problems;
     for problem in &problems {
         tracing::warn!(%problem, "an installed bundle does not load; it is skipped");
@@ -344,6 +345,7 @@ pub fn register_with_runtime(
         boot_failures,
         composer.daemon(),
     )?;
+    modules.set_invalid_current_bundles(invalid_current);
     for (bundle, view) in modules.bundle_view_decls() {
         if !composer.folds(&view.fold.view) {
             composer.fold_for_bundle(bundle, view);

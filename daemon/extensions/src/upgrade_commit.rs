@@ -468,6 +468,7 @@ pub(crate) async fn commit_generation_transactional(
                 ctx.current_installed,
                 ctx.staged_installed,
                 &target_hex,
+                &ctx.settings.config_dir,
             )?,
             UpgradeAction::Rollback => (false, false),
         };

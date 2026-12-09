@@ -48,7 +48,10 @@ pub(super) fn prepare(paths: &Paths, config: &Config) -> BundleSetup {
         state: Some(paths.state.clone()),
     };
     // Single boot scan across all bundle roots (`P5`), reused by providers, roles, and Modules.
-    let preloaded = sw_extensions::installed::load_from_roots(&roots, &ceilings);
+    // Enforce current host config `[bundles.<id>].trust` on all admin-managed bundles (Option A).
+    let mut preloaded = sw_extensions::installed::load_from_roots(&roots, &ceilings);
+    let desired_trust = crate::bundle_registry::desired_trust_map(config);
+    sw_extensions::installed::apply_host_trust(&mut preloaded, &desired_trust, &ceilings);
     let providers = sw_extensions::providers_from_loaded(&preloaded, forbidden.clone());
     let roles = sw_extensions::Roles::from_installed_with_http(
         &preloaded.installed,

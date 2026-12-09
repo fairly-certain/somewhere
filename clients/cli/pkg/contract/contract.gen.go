@@ -1533,6 +1533,27 @@ func (e MachineState) Valid() bool {
 	}
 }
 
+// Defines values for ModuleBootFailureRowHost.
+const (
+	ModuleBootFailureRowHostCompiled   ModuleBootFailureRowHost = "compiled"
+	ModuleBootFailureRowHostComponent  ModuleBootFailureRowHost = "component"
+	ModuleBootFailureRowHostSubprocess ModuleBootFailureRowHost = "subprocess"
+)
+
+// Valid indicates whether the value is a known member of the ModuleBootFailureRowHost enum.
+func (e ModuleBootFailureRowHost) Valid() bool {
+	switch e {
+	case ModuleBootFailureRowHostCompiled:
+		return true
+	case ModuleBootFailureRowHostComponent:
+		return true
+	case ModuleBootFailureRowHostSubprocess:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for ModuleIsolationEnforcement.
 const (
 	ModuleIsolationEnforcementEnforced ModuleIsolationEnforcement = "enforced"
@@ -4386,6 +4407,38 @@ type MachineResources struct {
 // Somewhere does not know; see provider_state.
 type MachineState string
 
+// ModuleBootFailureRow One synthetic failure row of the modules View emitted for an installed bundle that failed boot validation or start before any lifecycle Operation existed, or whose active start failure has no live lifecycle row. Omits operation and sets boot_failure=true.
+type ModuleBootFailureRow struct {
+	AttemptedDigest *string                  `json:"attempted_digest,omitempty"`
+	Attempts        int64                    `json:"attempts"`
+	BootFailure     bool                     `json:"boot_failure"`
+	Bundle          string                   `json:"bundle"`
+	Capabilities    []Capability             `json:"capabilities"`
+	ChangedAt       time.Time                `json:"changed_at"`
+	Context         *string                  `json:"context,omitempty"`
+	Detail          string                   `json:"detail"`
+	Digest          Digest                   `json:"digest"`
+	Generation      int64                    `json:"generation"`
+	Host            ModuleBootFailureRowHost `json:"host"`
+	InputRevision   *string                  `json:"input_revision,omitempty"`
+	Reason          string                   `json:"reason"`
+	Registry        int64                    `json:"registry"`
+	Requires        []Capability             `json:"requires"`
+	RunningDigest   *string                  `json:"running_digest,omitempty"`
+	Since           time.Time                `json:"since"`
+
+	// State declared: the bundle is known to this build and nothing of it is registered. resolving and
+	// starting are the start Operation's stages, in its journal. ready: registered and admitting
+	// Intents. draining: new Intents are refused and the Operations in flight finish on their pinned
+	// Generation. stopped: drained, registrations kept for recovery, nothing admitted. failed: a start
+	// or upgrade failed and was unwound; nothing it acquired remains.
+	State   ModuleState `json:"state"`
+	Version string      `json:"version"`
+}
+
+// ModuleBootFailureRowHost defines model for ModuleBootFailureRow.Host.
+type ModuleBootFailureRowHost string
+
 // ModuleIsolation What the host enforces of a subprocess module's grants, as the readiness checklist says it: enforced when every grant is, partial when some are only recorded. A subprocess is a crash boundary, not a sandbox; the host refuses to start an untrusted bundle, whose isolation it cannot enforce. Absent for a compiled module, which runs in the daemon.
 type ModuleIsolation struct {
 	Enforced    []string                   `json:"enforced"`
@@ -5916,6 +5969,24 @@ type StreamEventsParams struct {
 
 	// View The View a resnapshot frame names for the client to read again.
 	View *string `form:"view,omitempty" json:"view,omitempty"`
+}
+
+// SubmitIntentParams defines parameters for SubmitIntent.
+type SubmitIntentParams struct {
+	// HydrateMaxBytes Optional byte ceiling (0 to 16777216) for server-side hydration of a settled Operation's output_artifact and spilled bulk members into inline result.output. When omitted, raw output_artifact is preserved; when artifact bytes exceed this limit, output_artifact is left intact.
+	HydrateMaxBytes *int `form:"hydrate_max_bytes,omitempty" json:"hydrate_max_bytes,omitempty"`
+}
+
+// GetIntentParams defines parameters for GetIntent.
+type GetIntentParams struct {
+	// HydrateMaxBytes Optional byte ceiling (0 to 16777216) for server-side hydration of a settled Operation's output_artifact and spilled bulk members into inline result.output. When omitted, raw output_artifact is preserved; when artifact bytes exceed this limit, output_artifact is left intact.
+	HydrateMaxBytes *int `form:"hydrate_max_bytes,omitempty" json:"hydrate_max_bytes,omitempty"`
+}
+
+// GetOperationParams defines parameters for GetOperation.
+type GetOperationParams struct {
+	// HydrateMaxBytes Optional byte ceiling (0 to 16777216) for server-side hydration of a settled Operation's output_artifact and spilled bulk members into inline result.output. When omitted, raw output_artifact is preserved; when artifact bytes exceed this limit, output_artifact is left intact.
+	HydrateMaxBytes *int `form:"hydrate_max_bytes,omitempty" json:"hydrate_max_bytes,omitempty"`
 }
 
 // StreamOperationJournalParams defines parameters for StreamOperationJournal.

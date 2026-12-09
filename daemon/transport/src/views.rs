@@ -369,11 +369,13 @@ pub async fn read(
                     .and_then(Value::as_str)
                     .unwrap_or("SW_MODULE_FAILED");
                 let detail = cond
-                    .pointer("/evidence/detail")
+                    .pointer("/evidence/0/summary")
+                    .or_else(|| cond.pointer("/evidence/detail"))
                     .and_then(Value::as_str)
                     .unwrap_or("module failed");
                 let observed_at = cond
-                    .get("observed_at")
+                    .get("at")
+                    .or_else(|| cond.get("observed_at"))
                     .and_then(Value::as_str)
                     .map(str::to_owned)
                     .unwrap_or_else(|| daemon.now().to_string());

@@ -55,41 +55,56 @@ impl Daemon {
 
     /// Cancels any live daemon-owned recurring schedules for `capability` whose `ContextId` is
     /// no longer present in `active_contexts` (lifecycle cleanup on Context removal).
+    /// Returns an error if live schedule enumeration or any non-settled cancellation delivery fails.
     pub async fn cancel_orphaned_context_schedules(
         &self,
         capability: &CapabilityName,
         active_contexts: &BTreeSet<ContextId>,
-    ) -> usize {
+    ) -> Result<usize, String> {
         let principal = Principal::Daemon(self.shared.info.id);
         let cap = capability.clone();
         let owner = principal.clone();
-        let Ok(live) = self
+        let live = self
             .call(move |kernel, _| kernel.live_schedules_for(&cap, &owner))
             .await
-        else {
-            return 0;
-        };
+            .map_err(|e| format!("list live schedules for {capability}: {e}"))?;
         let mut cancelled = 0usize;
+        let mut errors = Vec::new();
         for (op_id, ctx) in live {
             if active_contexts.contains(&ctx) {
                 continue;
             }
-            let Ok(cancel_key) = IntentKey::new(format!("remove-ctx-{op_id}")) else {
-                continue;
-            };
-            if self
+            let cancel_key = IntentKey::new(format!("remove-ctx-{op_id}"))
+                .map_err(|e| format!("cancel key for {op_id}: {e}"))?;
+            match self
                 .deliver(
                     op_id,
                     OperationIntent::Cancel { key: cancel_key },
                     principal.clone(),
                 )
                 .await
-                .is_ok()
             {
-                cancelled += 1;
+                Ok(_) => cancelled += 1,
+                Err(err) => {
+                    let already_settled = self
+                        .operation(op_id)
+                        .await
+                        .ok()
+                        .flatten()
+                        .is_some_and(|op| op.record.settled());
+                    if !already_settled {
+                        errors.push(format!("{op_id} ({ctx}): {err}"));
+                    }
+                }
             }
         }
-        cancelled
+        if !errors.is_empty() {
+            return Err(format!(
+                "cancel orphaned {capability} schedules failed: {}",
+                errors.join("; ")
+            ));
+        }
+        Ok(cancelled)
     }
 
     async fn submit_live_schedule(

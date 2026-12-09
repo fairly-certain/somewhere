@@ -30,6 +30,20 @@ use crate::artifacts::registry::ProGetHttpRegistry;
 use crate::config::{self, Config};
 use crate::serve::Paths;
 
+pub(crate) fn desired_trust_map(config: &Config) -> BTreeMap<String, Trust> {
+    config
+        .bundles
+        .iter()
+        .map(|(id, cfg)| {
+            let t = match cfg.trust {
+                BundleTrust::Trusted => Trust::Trusted,
+                BundleTrust::Untrusted => Trust::Untrusted,
+            };
+            (id.clone(), t)
+        })
+        .collect()
+}
+
 /// Registers `kernel.module.upgrade.v1` on the `"forged"` adapter using [`OciBundleFetcher`],
 /// optionally wired with bundle-backed [`sw_extensions::Roles`] for `RegistryRole` lookups.
 pub(crate) fn register_with_roles(
@@ -51,17 +65,7 @@ pub(crate) fn register_with_roles(
         OciBundleFetcher::new(config.bundle_registries.clone(), config.bundles.clone())
             .with_roles(roles),
     );
-    let desired_trust = config
-        .bundles
-        .iter()
-        .map(|(id, cfg)| {
-            let t = match cfg.trust {
-                BundleTrust::Trusted => Trust::Trusted,
-                BundleTrust::Untrusted => Trust::Untrusted,
-            };
-            (id.clone(), t)
-        })
-        .collect();
+    let desired_trust = desired_trust_map(config);
     let settings = UpgradeSettings {
         bundles_dir,
         config_dir: config_dir.clone(),

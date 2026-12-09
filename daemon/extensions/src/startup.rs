@@ -104,22 +104,7 @@ struct Reloaded {
     replaced: Option<Digest<BundleKind>>,
 }
 
-fn bundle_root_of(installed_dir: &std::path::Path) -> &std::path::Path {
-    if installed_dir
-        .file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(crate::installed::is_digest_dir_name)
-        && let Some(parent) = installed_dir.parent()
-    {
-        if parent.file_name().and_then(|n| n.to_str()) == Some("generations")
-            && let Some(grandparent) = parent.parent()
-        {
-            return grandparent;
-        }
-        return parent;
-    }
-    installed_dir
-}
+use crate::bundle_lock::bundle_root_of;
 
 impl Modules {
     /// Starts a module for `kernel.module.start.v1`. When a stopped `Behind::Installed`
@@ -361,26 +346,39 @@ impl Modules {
             .copied()
     }
 
-    /// Returns the shared [`sw_bundle::RoleSession`] for `bundle` in `context` only when
-    /// `key` is an un-narrowed (`authority.is_none()`) process of the active Generation.
+    /// Returns the shared [`sw_bundle::RoleSession`] for `bundle` in `context` when `key` is
+    /// an un-narrowed (`authority.is_none()`) process matching either `context`'s pinned
+    /// generation or (when unpinned) the bundle-wide active generation.
     pub(crate) fn role_session_for(
         &self,
         bundle: &str,
         key: &ProcessKey,
         context: &ContextId,
     ) -> Option<sw_bundle::RoleSession> {
-        if key.authority.is_some()
-            || self
-                .active_generation_of(bundle)
-                .is_some_and(|d| d != key.digest)
-        {
+        let expected = self
+            .context_generation(bundle, context)
+            .or_else(|| self.active_generation_of(bundle));
+        if key.authority.is_some() || expected.is_some_and(|d| d != key.digest) {
             return None;
         }
         self.roles.session_in(bundle, context)
     }
 
-    /// Updates the active (`.current`) Generation digest for `bundle`.
+    /// Records bundle IDs whose boot `.current` pointer was invalid/dangling.
+    pub(crate) fn set_invalid_current_bundles(&self, ids: BTreeSet<String>) {
+        *self
+            .invalid_current_bundles
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = ids;
+    }
+
+    /// Updates the active (`.current`) Generation digest for `bundle` and clears any stale
+    /// invalid-pointer marker once a healthy `.current` is published.
     pub(crate) fn set_active_generation(&self, bundle: String, digest: Digest<BundleKind>) {
+        self.invalid_current_bundles
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&bundle);
         self.active_generations
             .write()
             .unwrap_or_else(PoisonError::into_inner)

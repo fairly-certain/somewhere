@@ -187,6 +187,56 @@ impl TicketContextStore {
         }
     }
 
+    /// Atomically swaps live config Contexts AND prunes removed Contexts' cached snapshots
+    /// under the store write lock so no concurrent observer/resolver can write after eviction.
+    pub fn reload_and_prune(
+        &self,
+        mut map: TicketContextMap,
+        snapshots: &TicketSnapshots,
+        active: &BTreeSet<ContextId>,
+    ) {
+        if let Ok(mut guard) = self.inner.write() {
+            for prev in guard
+                .known_contexts
+                .iter()
+                .chain(guard.removed_contexts.iter())
+            {
+                if !prev.is_default()
+                    && !map.known_contexts.contains(prev)
+                    && !map.per_context.contains_key(prev)
+                {
+                    map.removed_contexts.insert(prev.clone());
+                }
+            }
+            *guard = map;
+            snapshots.retain_contexts(active);
+        }
+    }
+
+    /// Atomically checks whether `context` is still active AND inserts `entry` into `snapshots`
+    /// while holding the store read lock, fencing in-flight writes against concurrent reload eviction.
+    pub fn insert_snapshot_if_active(
+        &self,
+        snapshots: &TicketSnapshots,
+        context: &ContextId,
+        key: String,
+        entry: CachedTicketSnapshot,
+    ) -> bool {
+        let Ok(guard) = self.inner.read() else {
+            return false;
+        };
+        let active = context.is_default()
+            || (!guard.removed_contexts.contains(context)
+                && (guard.known_contexts.contains(context)
+                    || guard.per_context.contains_key(context)
+                    || guard.known_contexts.iter().all(ContextId::is_default)));
+        if !active {
+            return false;
+        }
+        snapshots.insert_entry_in(context, key, entry);
+        true
+    }
+
     pub fn replace(&self, mut map: TicketContextMap) {
         if let Ok(mut guard) = self.inner.write() {
             for prev in guard
@@ -270,9 +320,16 @@ pub(crate) async fn reconcile_live_schedules(
             arguments: json!({}),
         });
     }
-    let _ = daemon
+    daemon
         .cancel_orphaned_context_schedules(&cap, &active)
-        .await;
+        .await
+        .map_err(|message| sw_kernel::EffectError {
+            code: sw_kernel::Code::Failed,
+            reason: sw_kernel::reason::SW_EFFECT_FAILED,
+            message,
+            chain: Vec::new(),
+            retryable: true,
+        })?;
     let results = daemon
         .submit_schedules_with_contexts(&schedules, &schedule_contexts)
         .await;

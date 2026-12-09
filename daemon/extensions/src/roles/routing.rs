@@ -117,6 +117,25 @@ pub(super) fn effective_template<'a>(
     state.templates.get(id)
 }
 
+fn template_matches_kind(
+    tpl: &super::BundleRoleTemplate,
+    slot: super::RoleKindSlot,
+    name: &str,
+) -> bool {
+    match slot {
+        super::RoleKindSlot::Ticket => tpl.ticket.as_ref().is_some_and(|r| r.describe.kind == name),
+        super::RoleKindSlot::Code => tpl.code.as_ref().is_some_and(|r| r.describe.kind == name),
+        super::RoleKindSlot::Registry => tpl
+            .registry
+            .as_ref()
+            .is_some_and(|r| r.describe.kind == name),
+        super::RoleKindSlot::Ingress => tpl
+            .ingress
+            .as_ref()
+            .is_some_and(|r| r.describe.kind == name),
+    }
+}
+
 pub(super) fn find_bundle_for(
     state: &super::RoleState,
     slot: super::RoleKindSlot,
@@ -130,7 +149,8 @@ pub(super) fn find_bundle_for(
         return Some(name.to_owned());
     }
     if let Some(id) = state.kind_index.get(&(slot, name.to_owned()))
-        && effective_template(state, id, context).is_some_and(&has_role)
+        && effective_template(state, id, context)
+            .is_some_and(|tpl| has_role(tpl) && template_matches_kind(tpl, slot, name))
     {
         return Some(id.clone());
     }
@@ -138,24 +158,7 @@ pub(super) fn find_bundle_for(
         let Some(tpl) = effective_template(state, &id, context) else {
             continue;
         };
-        if !has_role(tpl) {
-            continue;
-        }
-        let kind_matches = match slot {
-            super::RoleKindSlot::Ticket => {
-                tpl.ticket.as_ref().is_some_and(|r| r.describe.kind == name)
-            }
-            super::RoleKindSlot::Code => tpl.code.as_ref().is_some_and(|r| r.describe.kind == name),
-            super::RoleKindSlot::Registry => tpl
-                .registry
-                .as_ref()
-                .is_some_and(|r| r.describe.kind == name),
-            super::RoleKindSlot::Ingress => tpl
-                .ingress
-                .as_ref()
-                .is_some_and(|r| r.describe.kind == name),
-        };
-        if kind_matches {
+        if has_role(tpl) && template_matches_kind(tpl, slot, name) {
             return Some(id);
         }
     }

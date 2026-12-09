@@ -293,6 +293,24 @@ pub async fn issues_page(
             detail: Some("modules View unavailable when deriving issues".into()),
         });
     }
+    for (view_name, missing) in [
+        ("hosts", hosts_page.is_none()),
+        ("notifications", notifications_page.is_none()),
+        ("readiness", readiness_page.is_none()),
+        ("providers", providers_page.is_none()),
+    ] {
+        if missing {
+            coverage.push(Coverage {
+                source: view_name.to_owned(),
+                status: CoverageStatus::Unavailable,
+                freshness: Freshness::Current,
+                complete: false,
+                observed_at: None,
+                received_at: None,
+                detail: Some(format!("{view_name} View unavailable when deriving issues")),
+            });
+        }
+    }
 
     let input = IssuesInput {
         local_daemon_id: daemon.info().id.to_string(),

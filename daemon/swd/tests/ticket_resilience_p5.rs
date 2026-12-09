@@ -1067,7 +1067,8 @@ async fn p5_gate_p4_five_contexts_gt32_tickets_fairness_zero_cross_context_trigg
     let cancelled = started
         .daemon
         .cancel_orphaned_context_schedules(&cap, &active)
-        .await;
+        .await
+        .expect("cancel orphaned schedules");
     assert_eq!(cancelled, 1, "expected exactly ctx-5 schedule cancelled");
     let ctx5_id = schedule_ops["tickets-snapshots-ctx-5"];
     loop {
@@ -1286,14 +1287,25 @@ async fn p4_gate_p3_context_isolation_and_flat_bounded_modules_page() {
         }
     };
     seed_tenants(started.daemon.clone(), 0..5).await;
-    let median_1x =
+    let healthy_1x =
         measure_median_page(started.daemon.clone(), ctx_a.clone(), caller.clone()).await;
+    let failed_1x =
+        measure_median_page(started.daemon.clone(), ctx_b.clone(), caller.clone()).await;
     seed_tenants(started.daemon.clone(), 5..50).await;
-    let median_10x = measure_median_page(started.daemon.clone(), ctx_a.clone(), caller).await;
-    let bound = SignedDuration::from_millis((median_1x.as_millis() * 4 + 25).min(150) as i64);
+    let healthy_10x =
+        measure_median_page(started.daemon.clone(), ctx_a.clone(), caller.clone()).await;
+    let failed_10x = measure_median_page(started.daemon.clone(), ctx_b.clone(), caller).await;
+    let healthy_bound =
+        SignedDuration::from_millis((healthy_1x.as_millis() * 4 + 25).min(150) as i64);
     assert!(
-        median_10x <= bound && median_10x < SignedDuration::from_millis(150),
-        "P3: 10x tenant + failure-index growth median latency ({median_10x:?}) did not remain flat vs 1x ({median_1x:?})"
+        healthy_10x <= healthy_bound && healthy_10x < SignedDuration::from_millis(150),
+        "P3 (healthy ctx): 10x tenant + failure-index growth median latency ({healthy_10x:?}) did not remain flat vs 1x ({healthy_1x:?})"
+    );
+    let failed_bound =
+        SignedDuration::from_millis((failed_1x.as_millis() * 4 + 25).min(150) as i64);
+    assert!(
+        failed_10x <= failed_bound && failed_10x < SignedDuration::from_millis(150),
+        "P3 (failed ctx): 10x tenant + failure-index growth median latency ({failed_10x:?}) did not remain flat vs 1x ({failed_1x:?})"
     );
 
     started.daemon.stop();

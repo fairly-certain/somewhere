@@ -22,26 +22,7 @@ use crate::upgrade_stage::write_atomic_via;
 const FAILED_INPUTS_FILE: &str = "extensions-failed-inputs.json";
 pub(crate) const FAILED_INPUTS_DIR: &str = ".failed-inputs";
 
-/// Removes leftover per-PID working directories from earlier daemon processes while preserving
-/// durable sidecar directories (`.context-generations` and `.failed-inputs`).
-pub(crate) fn clear_stale_work_dirs(work: &Path, own_pid: &str) {
-    let Ok(entries) = std::fs::read_dir(work) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if name == own_pid
-            || name.starts_with(crate::lifecycle_ext::CONTEXT_GENERATIONS_FILE)
-            || name == FAILED_INPUTS_DIR
-        {
-            continue;
-        }
-        if let Err(error) = std::fs::remove_dir_all(entry.path()) {
-            tracing::warn!(path = %entry.path().display(), %error, "an earlier process's working directories were not removed");
-        }
-    }
-}
+pub(crate) use crate::bundle_lock::clear_stale_work_dirs;
 const REPAIR_BUCKET_CAPACITY: f64 = 3.0;
 const REPAIR_REFILL_PER_HOUR: f64 = 6.0;
 
@@ -532,32 +513,58 @@ impl Modules {
         if failures.is_empty() {
             return out;
         }
-        // Snapshot `offered` (digest -> bundle_id) first, then `running` keys — never nesting locks.
-        let digest_to_bundle: BTreeMap<Digest<BundleKind>, String> = self
-            .offered_read()
-            .iter()
-            .map(|(d, o)| (*d, o.manifest.id().to_owned()))
-            .collect();
-        let running_by_bundle_ctx: BTreeMap<(String, ContextId), String> = self
-            .running
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .keys()
-            .filter(|k| {
-                filter_ctx.is_none_or(|w| {
-                    k.context
-                        .as_ref()
-                        .map_or_else(|| w.is_default(), |c| c == w)
-                })
-            })
-            .filter_map(|k| {
-                let bundle = digest_to_bundle.get(&k.digest)?;
-                Some((
-                    (bundle.clone(), k.context.clone().unwrap_or_default()),
-                    k.digest.to_string(),
-                ))
-            })
-            .collect();
+        // For single-Context reads, only inspect offered digests belonging to the locally failed
+        // bundles and perform O(log R) point lookups in `running` — never scanning unrelated
+        // tenants' running processes (Gate P3).
+        let running_by_bundle_ctx: BTreeMap<(String, ContextId), String> =
+            if let Some(want) = filter_ctx {
+                let failed_bundles: std::collections::BTreeSet<&str> =
+                    failures.iter().map(|((b, _), _)| b.as_str()).collect();
+                let candidates: Vec<(String, Digest<BundleKind>)> = self
+                    .offered_read()
+                    .iter()
+                    .filter(|(_, o)| failed_bundles.contains(o.manifest.id()))
+                    .map(|(d, o)| (o.manifest.id().to_owned(), *d))
+                    .collect();
+                let running = self.running.lock().unwrap_or_else(PoisonError::into_inner);
+                let mut found = BTreeMap::new();
+                for (bundle, digest) in candidates {
+                    let key_scoped = crate::modules::ProcessKey {
+                        digest,
+                        context: Some(want.clone()),
+                        authority: None,
+                    };
+                    let key_default = want.is_default().then_some(crate::modules::ProcessKey {
+                        digest,
+                        context: None,
+                        authority: None,
+                    });
+                    if running.contains_key(&key_scoped)
+                        || key_default.is_some_and(|k| running.contains_key(&k))
+                    {
+                        found.insert((bundle, want.clone()), digest.to_string());
+                    }
+                }
+                found
+            } else {
+                let digest_to_bundle: BTreeMap<Digest<BundleKind>, String> = self
+                    .offered_read()
+                    .iter()
+                    .map(|(d, o)| (*d, o.manifest.id().to_owned()))
+                    .collect();
+                self.running
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .keys()
+                    .filter_map(|k| {
+                        let bundle = digest_to_bundle.get(&k.digest)?;
+                        Some((
+                            (bundle.clone(), k.context.clone().unwrap_or_default()),
+                            k.digest.to_string(),
+                        ))
+                    })
+                    .collect()
+            };
         for ((bundle, ctx), f) in failures {
             let rec = self.repair.failed_inputs.get(&bundle, &ctx);
             let running_digest = running_by_bundle_ctx

@@ -6236,6 +6236,88 @@ impl ::std::convert::TryFrom<::std::string::String> for MachineState {
         value.parse()
     }
 }
+///One synthetic failure row of the modules View emitted for an installed bundle that failed boot validation or start before any lifecycle Operation existed, or whose active start failure has no live lifecycle row. Omits operation and sets boot_failure=true.
+#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
+pub struct ModuleBootFailureRow {
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub attempted_digest: ::std::option::Option<::std::string::String>,
+    pub attempts: i64,
+    pub boot_failure: bool,
+    pub bundle: ::std::string::String,
+    pub capabilities: ::std::vec::Vec<Capability>,
+    pub changed_at: ::jiff::Timestamp,
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub context: ::std::option::Option<::std::string::String>,
+    pub detail: ::std::string::String,
+    pub digest: Digest,
+    pub generation: i64,
+    pub host: ModuleBootFailureRowHost,
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub input_revision: ::std::option::Option<::std::string::String>,
+    pub reason: ::std::string::String,
+    pub registry: i64,
+    pub requires: ::std::vec::Vec<Capability>,
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub running_digest: ::std::option::Option<::std::string::String>,
+    pub since: ::jiff::Timestamp,
+    pub state: ModuleState,
+    pub version: ::std::string::String,
+}
+///`ModuleBootFailureRowHost`
+#[derive(
+    ::serde::Deserialize,
+    ::serde::Serialize,
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    Hash,
+    Ord,
+    PartialEq,
+    PartialOrd,
+)]
+pub enum ModuleBootFailureRowHost {
+    #[serde(rename = "compiled")]
+    Compiled,
+    #[serde(rename = "subprocess")]
+    Subprocess,
+    #[serde(rename = "component")]
+    Component,
+}
+impl ::std::fmt::Display for ModuleBootFailureRowHost {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        match *self {
+            Self::Compiled => f.write_str("compiled"),
+            Self::Subprocess => f.write_str("subprocess"),
+            Self::Component => f.write_str("component"),
+        }
+    }
+}
+impl ::std::str::FromStr for ModuleBootFailureRowHost {
+    type Err = self::error::ConversionError;
+    fn from_str(value: &str) -> ::std::result::Result<Self, self::error::ConversionError> {
+        match value {
+            "compiled" => Ok(Self::Compiled),
+            "subprocess" => Ok(Self::Subprocess),
+            "component" => Ok(Self::Component),
+            _ => Err("invalid value".into()),
+        }
+    }
+}
+impl ::std::convert::TryFrom<&str> for ModuleBootFailureRowHost {
+    type Error = self::error::ConversionError;
+    fn try_from(value: &str) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+impl ::std::convert::TryFrom<::std::string::String> for ModuleBootFailureRowHost {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: ::std::string::String,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
 ///What the host enforces of a subprocess module's grants, as the readiness checklist says it: enforced when every grant is, partial when some are only recorded. A subprocess is a crash boundary, not a sandbox; the host refuses to start an untrusted bundle, whose isolation it cannot enforce. Absent for a compiled module, which runs in the daemon.
 #[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
 pub struct ModuleIsolation {

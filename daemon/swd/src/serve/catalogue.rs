@@ -41,14 +41,23 @@ pub(super) async fn submit_startup_reads(daemon: &Daemon, reads: &Reads<'_>) {
             .filter(|s| s.capability == ticket_cap)
             .map(|s| schedule_contexts.get(&s.name).cloned().unwrap_or_default())
             .collect();
-        let removed = daemon
+        match daemon
             .cancel_orphaned_context_schedules(&ticket_cap, &active_ticket_contexts)
-            .await;
-        if removed > 0 {
-            tracing::info!(
-                removed,
-                "daemon.schedule.orphaned_ticket_contexts_cancelled"
-            );
+            .await
+        {
+            Ok(removed) if removed > 0 => {
+                tracing::info!(
+                    removed,
+                    "daemon.schedule.orphaned_ticket_contexts_cancelled"
+                );
+            }
+            Ok(_) => {}
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    "daemon.schedule.orphaned_ticket_contexts_cancel_failed"
+                );
+            }
         }
     }
     for (name, answer) in daemon

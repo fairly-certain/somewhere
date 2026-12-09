@@ -421,6 +421,25 @@ async fn p1_idle_ticket_role_wakes_once_under_concurrent_callers_and_answers() {
             to_cancel_ids.push((i, operation));
         }
     }
+    // Wait until the role session records active pre-attach waiters before cancelling so
+    // Gate P2 proves waiters genuinely held slots and cancellation released every one of them.
+    let sess = ext
+        .roles()
+        .session_in("p1-wake", &ContextId::default())
+        .expect("role session");
+    let mut changes = started.daemon.feed().changes();
+    let waiters_before = loop {
+        let count = sess.availability().waiting_count();
+        if count >= 1 {
+            break count;
+        }
+        changes.borrow_and_update();
+        tokio::task::yield_now().await;
+    };
+    assert!(
+        waiters_before >= 1,
+        "Gate P2: expected live pre-attach waiters before cancellation"
+    );
     let mut cancel_delivered = 0usize;
     for (i, op_id) in &to_cancel_ids {
         match started
@@ -451,7 +470,6 @@ async fn p1_idle_ticket_role_wakes_once_under_concurrent_callers_and_answers() {
     }
     // Wait for cancelled operations BEFORE releasing the wake gate so cancellations are
     // deterministically exercised while waiters are held (never passing with 0 cancellations).
-    let mut changes = started.daemon.feed().changes();
     let mut cancelled_count = 0usize;
     let mut succeeded_before_cancel = 0usize;
     for (_, op_id) in &to_cancel_ids {
@@ -473,12 +491,15 @@ async fn p1_idle_ticket_role_wakes_once_under_concurrent_callers_and_answers() {
         }
     }
     assert_eq!(
-        cancelled_count + succeeded_before_cancel,
-        to_cancel_ids.len()
+        cancelled_count,
+        to_cancel_ids.len(),
+        "Gate P2: all {n} held calls must settle strictly as Cancelled (delivered={cancel_delivered}, succeeded={succeeded_before_cancel})",
+        n = to_cancel_ids.len()
     );
-    assert!(
-        cancel_delivered >= 1 && cancelled_count >= 1,
-        "Gate P2: expected deterministic in-flight cancellations, got delivered={cancel_delivered} cancelled={cancelled_count}"
+    assert_eq!(
+        sess.availability().waiting_count(),
+        0,
+        "Gate P2: cancelling all held waiters must release every waiter slot immediately before wake/stop"
     );
     // Now fire 32 concurrent callers into the waking bundle and release the startup gate so the
     // single owner completes wake (`generation == 1`) and answers all 32 callers with live titles.

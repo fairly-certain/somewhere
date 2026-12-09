@@ -281,7 +281,7 @@ paths:
         - name: name
           in: path
           required: true
-          description: "A View name the registry resolves. Kernel Views: machines, machine, operation, resume, readiness, build-record, decisions, generations, ownership, daemon, registry, notifications, evidence, export. The ownership View's rows are the OwnershipRow, one per resource the daemon owns or meets as unaccounted work, the ones that need a person first, and its scope counts the rows in each standing. The resume View of a composite Operation (operation) has one row: objective, completed, active, open, evidence, pinned, loaded_capabilities and notes, within the 8 KiB agent budget. The export View (operation, format) has one row, {format, revision, document}: the Operation tree's journal as an ATIF trajectory (atif) or an OTLP/JSON ExportTraceServiceRequest (otlp-json), the same bytes for the same tree, refused as budget-exceeded past bytes. The agent calls are these Views: Discover is registry with terms, domain or target; Describe is registry with capability; Observe is operation with operation, cursor and wait, whose rows are the Operation's journal entries after the cursor, none once the wait passes with the cursor unchanged; Read evidence is evidence with ref, selector and bytes, each read a fresh information-placement Decision, whose rows are the selected value's parts with their selectors. The providers catalogue View's rows hold the ProviderRow; the placements View's rows are the PlacementLedger; the modules View's rows are the ModuleRow, keyed by bundle. Observation Views: pipelines (rows hold the Pipeline), accounts (the Account) and aws (the AWSSession), each a keyed-latest fold of the daemon's recurring read whose arguments name that Operation; notifications rows are NotificationRow. The updates View folds the daemon's updates.check.v1 read and the thin clients' updates.client.register.v1 and updates.client.reload.v1 writes: its row keyed host is the UpdateStatusRow and each row keyed client:<client_id> is a ClientPresenceRow. Composed Views: namespace, whose rows are Observations of one environment/namespace with their contradictions."
+          description: "A View name the registry resolves. Kernel Views: machines, machine, operation, resume, readiness, build-record, decisions, generations, ownership, daemon, registry, notifications, evidence, export. The ownership View's rows are the OwnershipRow, one per resource the daemon owns or meets as unaccounted work, the ones that need a person first, and its scope counts the rows in each standing. The resume View of a composite Operation (operation) has one row: objective, completed, active, open, evidence, pinned, loaded_capabilities and notes, within the 8 KiB agent budget. The export View (operation, format) has one row, {format, revision, document}: the Operation tree's journal as an ATIF trajectory (atif) or an OTLP/JSON ExportTraceServiceRequest (otlp-json), the same bytes for the same tree, refused as budget-exceeded past bytes. The agent calls are these Views: Discover is registry with terms, domain or target; Describe is registry with capability; Observe is operation with operation, cursor and wait, whose rows are the Operation's journal entries after the cursor, none once the wait passes with the cursor unchanged; Read evidence is evidence with ref, selector and bytes, each read a fresh information-placement Decision, whose rows are the selected value's parts with their selectors. The providers catalogue View's rows hold the ProviderRow; the placements View's rows are the PlacementLedger; the modules View's rows are ModuleRow or ModuleBootFailureRow, keyed by bundle. Observation Views: pipelines (rows hold the Pipeline), accounts (the Account) and aws (the AWSSession), each a keyed-latest fold of the daemon's recurring read whose arguments name that Operation; notifications rows are NotificationRow. The updates View folds the daemon's updates.check.v1 read and the thin clients' updates.client.register.v1 and updates.client.reload.v1 writes: its row keyed host is the UpdateStatusRow and each row keyed client:<client_id> is a ClientPresenceRow. Composed Views: namespace, whose rows are Observations of one environment/namespace with their contradictions."
           schema: { type: string }
         - name: cursor
           in: query
@@ -3180,6 +3180,30 @@ components:
         isolation: { $ref: "#/components/schemas/ModuleIsolation" }
         operation: { $ref: "#/components/schemas/OperationID" }
         changed_at: { type: string, format: date-time }
+    ModuleBootFailureRow:
+      type: object
+      required: [bundle, version, digest, state, generation, registry, host, capabilities, requires, changed_at, reason, detail, since, attempts, boot_failure]
+      description: "One synthetic failure row of the modules View emitted for an installed bundle that failed boot validation or start before any lifecycle Operation existed, or whose active start failure has no live lifecycle row. Omits operation and sets boot_failure=true."
+      properties:
+        bundle: { type: string }
+        version: { type: string }
+        digest: { $ref: "#/components/schemas/Digest" }
+        state: { $ref: "#/components/schemas/ModuleState" }
+        generation: { type: integer, format: int64, minimum: 0 }
+        registry: { type: integer, format: int64 }
+        host: { type: string, enum: [compiled, subprocess, component] }
+        capabilities: { type: array, items: { $ref: "#/components/schemas/Capability" } }
+        requires: { type: array, items: { $ref: "#/components/schemas/Capability" } }
+        changed_at: { type: string, format: date-time }
+        reason: { type: string }
+        detail: { type: string }
+        since: { type: string, format: date-time }
+        attempts: { type: integer, format: int64, minimum: 0 }
+        boot_failure: { type: boolean }
+        context: { type: string }
+        attempted_digest: { type: string }
+        running_digest: { type: string }
+        input_revision: { type: string }
     ModuleIsolation:
       type: object
       required: [trust, enforcement, enforced, not_enforced]

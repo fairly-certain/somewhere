@@ -1660,6 +1660,37 @@ sw_contract::MachineState::Starting: Starting
 sw_contract::MachineState::Stopped: Stopped
 sw_contract::MachineState::Stopping: Stopping
 sw_contract::MachineState::Unknown: Unknown
+sw_contract::ModuleBootFailureRow.attempted_digest: ::std::option::Option<::std::string::String>
+sw_contract::ModuleBootFailureRow.attempts: i64
+sw_contract::ModuleBootFailureRow.boot_failure: bool
+sw_contract::ModuleBootFailureRow.bundle: ::std::string::String
+sw_contract::ModuleBootFailureRow.capabilities: ::std::vec::Vec<Capability>
+sw_contract::ModuleBootFailureRow.changed_at: ::jiff::Timestamp
+sw_contract::ModuleBootFailureRow.context: ::std::option::Option<::std::string::String>
+sw_contract::ModuleBootFailureRow.detail: ::std::string::String
+sw_contract::ModuleBootFailureRow.digest: Digest
+sw_contract::ModuleBootFailureRow.generation: i64
+sw_contract::ModuleBootFailureRow.host: ModuleBootFailureRowHost
+sw_contract::ModuleBootFailureRow.input_revision: ::std::option::Option<::std::string::String>
+sw_contract::ModuleBootFailureRow.reason: ::std::string::String
+sw_contract::ModuleBootFailureRow.registry: i64
+sw_contract::ModuleBootFailureRow.requires: ::std::vec::Vec<Capability>
+sw_contract::ModuleBootFailureRow.running_digest: ::std::option::Option<::std::string::String>
+sw_contract::ModuleBootFailureRow.since: ::jiff::Timestamp
+sw_contract::ModuleBootFailureRow.state: ModuleState
+sw_contract::ModuleBootFailureRow.version: ::std::string::String
+sw_contract::ModuleBootFailureRow: struct ModuleBootFailureRow {}  #[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
+sw_contract::ModuleBootFailureRowHost: enum ModuleBootFailureRowHost  #[derive(::serde::Deserialize, ::serde::Serialize, Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+sw_contract::ModuleBootFailureRowHost: impl ::std::convert::TryFrom<&str> for ModuleBootFailureRowHost
+sw_contract::ModuleBootFailureRowHost: impl ::std::convert::TryFrom<&str> for ModuleBootFailureRowHost :: type Error = self::error::ConversionError
+sw_contract::ModuleBootFailureRowHost: impl ::std::convert::TryFrom<::std::string::String> for ModuleBootFailureRowHost
+sw_contract::ModuleBootFailureRowHost: impl ::std::convert::TryFrom<::std::string::String> for ModuleBootFailureRowHost :: type Error = self::error::ConversionError
+sw_contract::ModuleBootFailureRowHost: impl ::std::fmt::Display for ModuleBootFailureRowHost
+sw_contract::ModuleBootFailureRowHost: impl ::std::str::FromStr for ModuleBootFailureRowHost
+sw_contract::ModuleBootFailureRowHost: impl ::std::str::FromStr for ModuleBootFailureRowHost :: type Err = self::error::ConversionError
+sw_contract::ModuleBootFailureRowHost::Compiled: Compiled
+sw_contract::ModuleBootFailureRowHost::Component: Component
+sw_contract::ModuleBootFailureRowHost::Subprocess: Subprocess
 sw_contract::ModuleIsolation.enforced: ::std::vec::Vec<::std::string::String>
 sw_contract::ModuleIsolation.enforcement: ModuleIsolationEnforcement
 sw_contract::ModuleIsolation.not_enforced: ::std::vec::Vec<::std::string::String>

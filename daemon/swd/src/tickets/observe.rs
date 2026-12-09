@@ -98,6 +98,9 @@ pub(super) struct TicketSnapshotsObserve {
     /// Per-Context claims-View discovery offset cursor so large claim sets (>200 pages or
     /// budget-yielded discovery) advance instead of restarting from offset 0 every run.
     pub(super) discovery_offsets: Mutex<BTreeMap<ContextId, usize>>,
+    /// Per-Context durable queue of discovered-but-unprocessed canonical ticket keys so
+    /// repeated discovery yields or 200-page caps never rescan page 0 or drop discovered tickets.
+    pub(super) pending_queue: Mutex<BTreeMap<ContextId, std::collections::VecDeque<String>>>,
     /// Host-wide admission cap preventing multi-Context refresh storms.
     pub(super) admission: Arc<Semaphore>,
 }
@@ -116,6 +119,7 @@ impl TicketSnapshotsObserve {
             roles,
             cursors: Mutex::new(BTreeMap::new()),
             discovery_offsets: Mutex::new(BTreeMap::new()),
+            pending_queue: Mutex::new(BTreeMap::new()),
             admission: Arc::new(Semaphore::new(HOST_SNAPSHOT_CONCURRENCY)),
         }
     }
@@ -208,6 +212,44 @@ impl TicketSnapshotsObserve {
             .unwrap_or_else(PoisonError::into_inner)
             .insert(context.clone(), key.to_owned());
     }
+
+    fn pop_pending_window(&self, context: &ContextId, limit: usize) -> Vec<String> {
+        let mut guard = self
+            .pending_queue
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let Some(q) = guard.get_mut(context) else {
+            return Vec::new();
+        };
+        let take = limit.min(q.len());
+        let out: Vec<String> = q.drain(..take).collect();
+        if q.is_empty() {
+            guard.remove(context);
+        }
+        out
+    }
+
+    fn pending_len(&self, context: &ContextId) -> usize {
+        self.pending_queue
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(context)
+            .map_or(0, std::collections::VecDeque::len)
+    }
+
+    fn requeue_front(&self, context: &ContextId, items: &[String]) {
+        if items.is_empty() {
+            return;
+        }
+        let mut guard = self
+            .pending_queue
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let q = guard.entry(context.clone()).or_default();
+        for item in items.iter().rev() {
+            q.push_front(item.clone());
+        }
+    }
 }
 
 /// Selects up to `limit` items from sorted `all`, starting strictly after `cursor` and wrapping
@@ -290,6 +332,14 @@ impl TicketSnapshotsObserve {
         // If this Context was removed via live config reload before its schedule cancelled,
         // skip immediately without fetching or repopulating cached snapshots.
         if !self.contexts.is_active_context(context) {
+            self.pending_queue
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(context);
+            self.discovery_offsets
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(context);
             let mut output = Map::new();
             output.insert("referenced".into(), json!(0));
             output.insert("fetched".into(), json!(0));
@@ -311,11 +361,56 @@ impl TicketSnapshotsObserve {
 
         // Collect claims BEFORE acquiring the host-wide tracker refresh permit so slow
         // local View walks never hold an external-tracker admission slot.
-        let (inputs, discovery_complete, next_discovery_offset, mut budget_yielded) = self
-            .collect_referenced_tickets(context, &args.tickets)
-            .await;
-        let referenced = inputs.len();
-        let window = self.select_fair_window(context, &inputs);
+        // Drain any already-queued discovered tickets first so repeated discovery yields or
+        // 200-page caps make guaranteed forward progress without rescanning offset 0.
+        let (window, referenced, discovery_complete, mut budget_yielded, from_queue) =
+            if !args.tickets.is_empty() {
+                let (inputs, complete, _, yielded) = self
+                    .collect_referenced_tickets(context, &args.tickets)
+                    .await;
+                let total = inputs.len();
+                let win = self.select_fair_window(context, &inputs);
+                (win, total, complete, yielded, false)
+            } else {
+                let queued_batch = self.pop_pending_window(context, MAX_TICKETS_PER_RUN);
+                if !queued_batch.is_empty() {
+                    let remaining_queued = self.pending_len(context);
+                    let has_more_pages = self
+                        .discovery_offsets
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .contains_key(context);
+                    let total = queued_batch.len() + remaining_queued;
+                    (queued_batch, total, !has_more_pages, false, true)
+                } else {
+                    let (inputs, complete, next_off, yielded) =
+                        self.collect_referenced_tickets(context, &[]).await;
+                    if complete {
+                        self.discovery_offsets
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .remove(context);
+                    } else if let Some(off) = next_off
+                        && !inputs.is_empty()
+                    {
+                        self.discovery_offsets
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .insert(context.clone(), off);
+                    }
+                    let total = inputs.len();
+                    let mut all: std::collections::VecDeque<String> = inputs.into_iter().collect();
+                    let take = MAX_TICKETS_PER_RUN.min(all.len());
+                    let win: Vec<String> = all.drain(..take).collect();
+                    if !all.is_empty() {
+                        self.pending_queue
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .insert(context.clone(), all);
+                    }
+                    (win, total, complete, yielded, true)
+                }
+            };
         let truncated_window = window.len() < referenced;
 
         let wait_budget = remaining_effect_budget().saturating_sub(YIELD_SAFETY_MARGIN);
@@ -350,13 +445,16 @@ impl TicketSnapshotsObserve {
         let mut broken_sources: BTreeSet<String> = BTreeSet::new();
 
         if let (Some(_permit), Some(roles)) = (permit, self.roles.as_ref()) {
-            for raw in &window {
+            for (idx, raw) in window.iter().enumerate() {
                 if !self.contexts.is_active_context(context) {
                     break;
                 }
                 let rem_total = remaining_effect_budget();
                 if rem_total <= YIELD_SAFETY_MARGIN {
                     budget_yielded = true;
+                    if from_queue {
+                        self.requeue_front(context, &window[idx..]);
+                    }
                     break;
                 }
                 attempted += 1;
@@ -429,9 +527,6 @@ impl TicketSnapshotsObserve {
                         .await
                     {
                         Ok((rec, read_prov)) => {
-                            if !self.contexts.is_active_context(context) {
-                                break;
-                            }
                             let observed_at = SystemClock.now();
                             let canonical = reference.canonical();
                             let cov = if rec.title.trim().is_empty() || rec.state.trim().is_empty()
@@ -458,11 +553,14 @@ impl TicketSnapshotsObserve {
                                 cov,
                                 observed_at,
                             );
-                            if !self.contexts.is_active_context(context) {
+                            if !self.contexts.insert_snapshot_if_active(
+                                &self.snapshots,
+                                context,
+                                canonical.clone(),
+                                entry,
+                            ) {
                                 break;
                             }
-                            self.snapshots
-                                .insert_entry_in(context, canonical.clone(), entry);
                             fetched += 1;
                             snapshots_out.push(json!({
                                 "ref": canonical,
@@ -488,24 +586,14 @@ impl TicketSnapshotsObserve {
                 // restart from ticket 0 and starve later tickets.
                 self.checkpoint_cursor(context, raw);
             }
-        } else if !budget_yielded {
+        } else if budget_yielded {
+            if from_queue && !window.is_empty() {
+                self.requeue_front(context, &window);
+            }
+        } else {
             unrouted = window.len();
         }
-        // Only advance `discovery_offsets` when the discovered batch was actually processed (or
-        // empty), so a discovery-time yield never skips unprocessed tickets.
-        if discovery_complete {
-            self.discovery_offsets
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .remove(context);
-        } else if let Some(next_off) = next_discovery_offset
-            && (attempted > 0 || window.is_empty())
-        {
-            self.discovery_offsets
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .insert(context.clone(), next_off);
-        }
+        let _ = attempted;
 
         let coverage = if !discovery_complete {
             if fetched > 0 {
@@ -615,5 +703,100 @@ mod tests {
         assert_eq!(receipt.output["skipped_removed_context"], json!(true));
         assert_eq!(receipt.output["fetched"], json!(0));
         assert!(snapshots.get_in(&removed_ctx, "youtrack:INT-42").is_none());
+    }
+
+    #[tokio::test]
+    async fn pending_queue_drains_all_tickets_across_runs_without_starving_on_yield() {
+        let store = TicketContextStore::default();
+        let obs = TicketSnapshotsObserve::new(
+            DaemonSlot::default(),
+            Arc::new(TicketSnapshots::default()),
+            store,
+            None,
+        );
+        let ctx = ContextId::default();
+        let seeded: std::collections::VecDeque<String> =
+            (1..=70).map(|i| format!("youtrack:INT-{i:03}")).collect();
+        obs.pending_queue
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(ctx.clone(), seeded);
+        // Simulate tight-budget yield before acquiring permit: popped 32 must be requeued at front.
+        let tight = AttemptBudget::new(SystemClock.now(), jiff::SignedDuration::from_secs(2));
+        let yielded = with_attempt_budget(
+            tight,
+            obs.run_observe(&ctx, ObserveArgs { tickets: vec![] }),
+        )
+        .await
+        .expect("yield");
+        assert_eq!(yielded.native["budget_yielded"], json!(true));
+        assert_eq!(
+            obs.pending_len(&ctx),
+            70,
+            "yield before permit must requeue popped window without dropping tickets"
+        );
+        // Now drain all 70 across 3 runs (32 + 32 + 6 = 70) without rescanning offset 0.
+        let r1 = obs
+            .run_observe(&ctx, ObserveArgs { tickets: vec![] })
+            .await
+            .expect("r1");
+        assert_eq!(r1.native["unrouted"], json!(32));
+        assert_eq!(obs.pending_len(&ctx), 38);
+        let r2 = obs
+            .run_observe(&ctx, ObserveArgs { tickets: vec![] })
+            .await
+            .expect("r2");
+        assert_eq!(r2.native["unrouted"], json!(32));
+        assert_eq!(obs.pending_len(&ctx), 6);
+        let r3 = obs
+            .run_observe(&ctx, ObserveArgs { tickets: vec![] })
+            .await
+            .expect("r3");
+        assert_eq!(r3.native["unrouted"], json!(6));
+        assert_eq!(obs.pending_len(&ctx), 0);
+    }
+
+    #[test]
+    fn reload_and_prune_fences_in_flight_snapshot_insert() {
+        let mut cfg = sw_config::Config::default();
+        cfg.contexts
+            .insert("kept".into(), sw_config::ContextConfig::default());
+        cfg.contexts
+            .insert("gone".into(), sw_config::ContextConfig::default());
+        let store = TicketContextStore::new(super::super::TicketContextMap::from_config(&cfg));
+        let snapshots = TicketSnapshots::default();
+        let gone: ContextId = "gone".parse().expect("ctx");
+        let entry = CachedTicketSnapshot::from_live_read(
+            ReferenceSnapshot {
+                title: Some("T".into()),
+                state: Some("Open".into()),
+                summary: None,
+                url: None,
+            },
+            None,
+            None,
+            TicketCoverage::Checked,
+            SystemClock.now(),
+        );
+        assert!(store.insert_snapshot_if_active(
+            &snapshots,
+            &gone,
+            "youtrack:INT-1".into(),
+            entry.clone()
+        ));
+        assert!(snapshots.get_in(&gone, "youtrack:INT-1").is_some());
+
+        cfg.contexts.remove("gone");
+        let next_map = super::super::TicketContextMap::from_config(&cfg);
+        let active: BTreeSet<ContextId> = ["kept".parse().expect("ctx")].into_iter().collect();
+        store.reload_and_prune(next_map, &snapshots, &active);
+        assert!(snapshots.get_in(&gone, "youtrack:INT-1").is_none());
+        assert!(!store.insert_snapshot_if_active(
+            &snapshots,
+            &gone,
+            "youtrack:INT-1".into(),
+            entry
+        ));
+        assert!(snapshots.get_in(&gone, "youtrack:INT-1").is_none());
     }
 }

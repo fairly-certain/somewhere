@@ -151,13 +151,24 @@ impl Paths {
         let home = std::env::var_os("HOME")
             .map(PathBuf::from)
             .ok_or_else(|| SwdError::Flags("HOME is not set".into()))?;
-        let state = home.join(".local").join("state").join("somewhere");
+        let default_state = std::env::var_os("SW_STATE_DIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".local").join("state").join("somewhere"));
         let socket = flags
             .socket
             .clone()
-            .unwrap_or_else(|| state.join("sw-api.sock"));
-        let store = flags.store.clone().unwrap_or_else(|| state.join("swd.db"));
-        let state = store.parent().map_or(state, Path::to_path_buf);
+            .unwrap_or_else(|| default_state.join("sw-api.sock"));
+        let store = flags
+            .store
+            .clone()
+            .or_else(|| {
+                std::env::var_os("SW_STORE")
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from)
+            })
+            .unwrap_or_else(|| default_state.join("swd.db"));
+        let state = store.parent().map_or(default_state, Path::to_path_buf);
         let config = config::path(flags.config.as_deref(), &home);
         Ok(Paths {
             home,

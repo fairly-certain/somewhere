@@ -263,8 +263,9 @@ impl ObserveContexts {
                     .keys()
                     .filter_map(|k| k.parse::<ContextId>().ok())
                     .collect();
-                hooks.store.replace(next_map);
-                hooks.snapshots.retain_contexts(&active);
+                hooks
+                    .store
+                    .reload_and_prune(next_map, &hooks.snapshots, &active);
                 if hooks.follow_schedules {
                     crate::tickets::reconcile_live_schedules(
                         &hooks.daemon,
