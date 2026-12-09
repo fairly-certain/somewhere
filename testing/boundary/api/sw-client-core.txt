@@ -65,6 +65,15 @@ sw_client_core::ClientStream: trait item fn idle_alive(&mut self) -> bool (provi
 sw_client_core::ClientStream: trait item fn interrupter(&self) -> io::Result<Interrupter>
 sw_client_core::ClientStream: trait item fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()>
 sw_client_core::ClientStream: trait item fn set_write_timeout(&self, timeout: Option<Duration>) -> io::Result<()>
+sw_client_core::ControllerKey: impl ControllerKey :: fn key_id(&self) -> &str
+sw_client_core::ControllerKey: impl ControllerKey :: fn new(signer: Arc<dyn P256Signer>) -> Result<Self, SeatAuthError>
+sw_client_core::ControllerKey: impl ControllerKey :: fn sign_b64(&self, message: &str) -> Result<String, SeatAuthError>
+sw_client_core::ControllerKey: impl ControllerKey :: fn sign_der(&self, message: &[u8]) -> Result<Vec<u8>, SeatAuthError>
+sw_client_core::ControllerKey: impl ControllerKey :: fn signer(&self) -> &Arc<dyn P256Signer>
+sw_client_core::ControllerKey: impl ControllerKey :: fn spki_b64(&self) -> String
+sw_client_core::ControllerKey: impl ControllerKey :: fn spki_der(&self) -> &[u8]
+sw_client_core::ControllerKey: impl std::fmt::Debug for ControllerKey
+sw_client_core::ControllerKey: struct ControllerKey {..}  #[derive(Clone)]
 sw_client_core::Core: impl Core :: fn abandon(&self, operation: String, consequence: String) -> Result<Submission>
 sw_client_core::Core: impl Core :: fn all_contexts(&self) -> bool
 sw_client_core::Core: impl Core :: fn answer(&self, operation: String, attempt: String, arguments: String) -> Result<Submission>
@@ -75,8 +84,17 @@ sw_client_core::Core: impl Core :: fn devices_focus(&self, remote: bool) -> Resu
 sw_client_core::Core: impl Core :: fn devices_permission(&self, kind: String) -> Result<String>
 sw_client_core::Core: impl Core :: fn devices_presleep(&self, action: String, reason: Option<String>) -> Result<String>
 sw_client_core::Core: impl Core :: fn devices_screen_start(&self, peer: String, source_mode: String, allow_input: bool, viewer_node_id: Option<String>) -> Result<String>
+sw_client_core::Core: impl Core :: fn devices_screen_start_seat(&self, start: SeatScreenStart) -> Result<String>
+sw_client_core::Core: impl Core :: fn devices_screen_start_signed_json(&self, params_json: String) -> Result<String>
 sw_client_core::Core: impl Core :: fn devices_screen_start_v2(&self, peer: String, source_mode: String, allow_input: bool, viewer_node_id: Option<String>, viewer_media_node_id: Option<String>, pin_scheme: Option<String>, direction: Option<String>) -> Result<String>
 sw_client_core::Core: impl Core :: fn devices_screen_stop(&self, peer: Option<String>, session_id: Option<String>) -> Result<String>
+sw_client_core::Core: impl Core :: fn devices_seat_grant_json(&self, req_json: String) -> Result<String>
+sw_client_core::Core: impl Core :: fn devices_seat_list_json(&self) -> Result<String>
+sw_client_core::Core: impl Core :: fn devices_seat_lockdown_json(&self, locked: bool) -> Result<String>
+sw_client_core::Core: impl Core :: fn devices_seat_lockdown_signed_json(&self, signed: SeatLockdownRequest) -> Result<String>
+sw_client_core::Core: impl Core :: fn devices_seat_pair_json(&self, req_json: String) -> Result<String>
+sw_client_core::Core: impl Core :: fn devices_seat_redeem_json(&self, req_json: String) -> Result<String>
+sw_client_core::Core: impl Core :: fn devices_seat_revoke_json(&self, req_json: String) -> Result<String>
 sw_client_core::Core: impl Core :: fn devices_seats_json(&self) -> Result<String>
 sw_client_core::Core: impl Core :: fn devices_share(&self, peer: String, edge: String, enable_clipboard: bool) -> Result<String>
 sw_client_core::Core: impl Core :: fn devices_status_json(&self) -> Result<String>
@@ -129,6 +147,7 @@ sw_client_core::CoreConfig.socket_path: String
 sw_client_core::CoreConfig.store_path: String
 sw_client_core::CoreConfig: struct CoreConfig {}  #[derive(Clone, Debug, Eq, PartialEq, uniffi::Record)]
 sw_client_core::CoreError: enum CoreError  #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error, uniffi::Error)]
+sw_client_core::CoreError: impl From<SeatAuthError> for crate::CoreError
 sw_client_core::CoreError: impl From<rusqlite::Error> for CoreError
 sw_client_core::CoreError: impl From<sw_digest::CanonicalError> for CoreError
 sw_client_core::CoreError: impl From<sw_store::StoreError> for CoreError
@@ -151,6 +170,10 @@ sw_client_core::DaemonInfo.epoch: Option<i64>
 sw_client_core::DaemonInfo.id: String
 sw_client_core::DaemonInfo.negotiated_ms: i64
 sw_client_core::DaemonInfo: struct DaemonInfo {}  #[derive(Clone, Debug, Eq, PartialEq, uniffi::Record)]
+sw_client_core::ExternalP256Signer: impl ExternalP256Signer :: fn new(public_key: &[u8], sign: Box<ExternalSignFn>) -> Result<Self, SeatAuthError>
+sw_client_core::ExternalP256Signer: impl P256Signer for ExternalP256Signer
+sw_client_core::ExternalP256Signer: impl std::fmt::Debug for ExternalP256Signer
+sw_client_core::ExternalP256Signer: struct ExternalP256Signer {..}
 sw_client_core::FleetConvergenceTree.clients: Vec<ClientPresence>
 sw_client_core::FleetConvergenceTree.cursor: Option<String>
 sw_client_core::FleetConvergenceTree.decisions: Vec<PendingDecision>
@@ -230,6 +253,13 @@ sw_client_core::Interrupter: impl Interrupter :: fn interrupt(&self)
 sw_client_core::Interrupter: impl Interrupter :: fn new(shutdown: impl Fn() + Send + Sync + 'static) -> Self
 sw_client_core::Interrupter: impl fmt::Debug for Interrupter
 sw_client_core::Interrupter: struct Interrupter(..)  #[derive(Clone)]
+sw_client_core::IrohMediaEndpoints.admission_token: Option<String>
+sw_client_core::IrohMediaEndpoints.relay_urls: Vec<String>
+sw_client_core::IrohMediaEndpoints.vi_endpoint_id: String
+sw_client_core::IrohMediaEndpoints.vo_endpoint_id: String
+sw_client_core::IrohMediaEndpoints: impl IrohMediaEndpoints :: fn validate(&self) -> Result<(), SeatAuthError>
+sw_client_core::IrohMediaEndpoints: impl std::fmt::Debug for IrohMediaEndpoints
+sw_client_core::IrohMediaEndpoints: struct IrohMediaEndpoints {}  #[derive(Clone, Default, Deserialize, Eq, PartialEq, Serialize, uniffi::Record)]
 sw_client_core::MACHINES_VIEW: const MACHINES_VIEW: &str = "machines"
 sw_client_core::OperationRecord.authority: Option<String>
 sw_client_core::OperationRecord.body: String
@@ -264,6 +294,9 @@ sw_client_core::OutputQuery.filter: Option<String>
 sw_client_core::OutputQuery.follow: bool
 sw_client_core::OutputQuery.since: Option<String>
 sw_client_core::OutputQuery: struct OutputQuery {}  #[derive(Clone, Debug, Eq, PartialEq, uniffi::Record)]
+sw_client_core::P256Signer: trait P256Signer: Send + Sync
+sw_client_core::P256Signer: trait item fn sign_prehash_or_msg(&self, message: &[u8]) -> Result<Vec<u8>, SeatAuthError>
+sw_client_core::P256Signer: trait item fn spki_der(&self) -> Result<Vec<u8>, SeatAuthError>
 sw_client_core::PEERS_VIEW: const PEERS_VIEW: &str = "peers"
 sw_client_core::PeerBundle.digest: Option<String>
 sw_client_core::PeerBundle.name: String
@@ -394,6 +427,14 @@ sw_client_core::Refusal.message: String
 sw_client_core::Refusal.reason: Option<String>
 sw_client_core::Refusal.status: u16
 sw_client_core::Refusal: struct Refusal {}  #[derive(Clone, Debug, Eq, PartialEq, uniffi::Record)]
+sw_client_core::RelayDescriptor.admission_token: Option<String>
+sw_client_core::RelayDescriptor.region: Option<String>
+sw_client_core::RelayDescriptor.urls: Vec<String>
+sw_client_core::RelayDescriptor: impl RelayDescriptor :: fn from_csv(raw: &str) -> Self
+sw_client_core::RelayDescriptor: impl RelayDescriptor :: fn is_disabled(&self) -> bool
+sw_client_core::RelayDescriptor: impl RelayDescriptor :: fn validate(&self, allow_insecure_loopback: bool) -> Result<(), SeatAuthError>
+sw_client_core::RelayDescriptor: impl std::fmt::Debug for RelayDescriptor
+sw_client_core::RelayDescriptor: struct RelayDescriptor {}  #[derive(Clone, Default, Deserialize, Eq, PartialEq, Serialize, uniffi::Record)]
 sw_client_core::RetryPolicy.base_ms: u64
 sw_client_core::RetryPolicy.cap_ms: u64
 sw_client_core::RetryPolicy.stable_ms: u64
@@ -421,6 +462,83 @@ sw_client_core::SandboxConvergenceNode.owner: Option<String>
 sw_client_core::SandboxConvergenceNode.provider: String
 sw_client_core::SandboxConvergenceNode.state: String
 sw_client_core::SandboxConvergenceNode: struct SandboxConvergenceNode {}  #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+sw_client_core::SeatAuthError: enum SeatAuthError  #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error, uniffi::Error)]
+sw_client_core::SeatAuthError::Invalid: Invalid { detail: String }
+sw_client_core::SeatAuthError::Key: Key { detail: String }
+sw_client_core::SeatAuthError::Signer: Signer { detail: String }
+sw_client_core::SeatAuthError::Sovereignty: Sovereignty { url: String, host: String }
+sw_client_core::SeatAuthError::Verify: Verify { detail: String }
+sw_client_core::SeatCapabilities.clipboard_read: bool
+sw_client_core::SeatCapabilities.clipboard_write: bool
+sw_client_core::SeatCapabilities.diagnostics_stress: bool
+sw_client_core::SeatCapabilities.input: bool
+sw_client_core::SeatCapabilities.view: bool
+sw_client_core::SeatCapabilities: impl SeatCapabilities :: fn caps_csv(&self) -> String
+sw_client_core::SeatCapabilities: impl SeatCapabilities :: fn from_csv(raw: &str) -> Result<Self, SeatAuthError>
+sw_client_core::SeatCapabilities: impl SeatCapabilities :: fn full() -> Self
+sw_client_core::SeatCapabilities: impl SeatCapabilities :: fn interactive() -> Self
+sw_client_core::SeatCapabilities: impl SeatCapabilities :: fn is_subset_of(&self, allowed: &Self) -> bool
+sw_client_core::SeatCapabilities: impl SeatCapabilities :: fn preset(name: &str) -> Result<Self, SeatAuthError>
+sw_client_core::SeatCapabilities: impl SeatCapabilities :: fn view_only() -> Self
+sw_client_core::SeatCapabilities: struct SeatCapabilities {}  #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize, uniffi::Record)]
+sw_client_core::SeatLockdownRequest.controller_spki_b64: String
+sw_client_core::SeatLockdownRequest.locked: bool
+sw_client_core::SeatLockdownRequest.signature_b64: String
+sw_client_core::SeatLockdownRequest.timestamp_unix_s: i64
+sw_client_core::SeatLockdownRequest: impl SeatLockdownRequest :: fn sign(key: &ControllerKey, timestamp_unix_s: i64) -> Result<Self, SeatAuthError>
+sw_client_core::SeatLockdownRequest: impl SeatLockdownRequest :: fn verify(&self) -> Result<(), SeatAuthError>
+sw_client_core::SeatLockdownRequest: struct SeatLockdownRequest {}  #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize, uniffi::Record)]
+sw_client_core::SeatPairRedeemRequest.controller_key_id: String
+sw_client_core::SeatPairRedeemRequest.controller_spki_b64: String
+sw_client_core::SeatPairRedeemRequest.label: String
+sw_client_core::SeatPairRedeemRequest.signature_b64: String
+sw_client_core::SeatPairRedeemRequest.timestamp_unix_s: i64
+sw_client_core::SeatPairRedeemRequest.token: String
+sw_client_core::SeatPairRedeemRequest: impl SeatPairRedeemRequest :: fn sign(key: &ControllerKey, token: &str, label: &str, timestamp_unix_s: i64) -> Result<Self, SeatAuthError>
+sw_client_core::SeatPairRedeemRequest: impl SeatPairRedeemRequest :: fn verify(&self) -> Result<(), SeatAuthError>
+sw_client_core::SeatPairRedeemRequest: struct SeatPairRedeemRequest {}  #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize, uniffi::Record)]
+sw_client_core::SeatPairUri.addrs: Vec<String>
+sw_client_core::SeatPairUri.daemon: String
+sw_client_core::SeatPairUri.iroh: Option<String>
+sw_client_core::SeatPairUri.relays: Vec<String>
+sw_client_core::SeatPairUri.tls_pin: Option<String>
+sw_client_core::SeatPairUri.token: String
+sw_client_core::SeatPairUri: impl SeatPairUri :: fn format(&self) -> String
+sw_client_core::SeatPairUri: impl SeatPairUri :: fn parse(raw: &str) -> Result<Self, SeatAuthError>
+sw_client_core::SeatPairUri: impl std::fmt::Debug for SeatPairUri
+sw_client_core::SeatPairUri: impl std::fmt::Display for SeatPairUri
+sw_client_core::SeatPairUri: struct SeatPairUri {}  #[derive(Clone, Default, Deserialize, Eq, PartialEq, Serialize, uniffi::Record)]
+sw_client_core::SeatScreenStart.interactive: bool
+sw_client_core::SeatScreenStart.seat_request: SeatSessionRequest
+sw_client_core::SeatScreenStart.source_mode: String
+sw_client_core::SeatScreenStart.target_daemon: String
+sw_client_core::SeatScreenStart.target_seat: String
+sw_client_core::SeatScreenStart.viewer_iroh: Option<IrohMediaEndpoints>
+sw_client_core::SeatScreenStart: struct SeatScreenStart {}  #[derive(Clone, Debug, Default, Eq, PartialEq, uniffi::Record)]
+sw_client_core::SeatSessionParams.issued_at_unix_s: i64
+sw_client_core::SeatSessionParams.requested_caps: SeatCapabilities
+sw_client_core::SeatSessionParams.target_daemon: String
+sw_client_core::SeatSessionParams.target_seat: String
+sw_client_core::SeatSessionParams.ttl_s: i64
+sw_client_core::SeatSessionParams.viewer_vi_pin: String
+sw_client_core::SeatSessionParams.viewer_vo_pin: String
+sw_client_core::SeatSessionParams: struct SeatSessionParams {}  #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize, uniffi::Record)]
+sw_client_core::SeatSessionRequest.controller_key_id: String
+sw_client_core::SeatSessionRequest.controller_spki_b64: String
+sw_client_core::SeatSessionRequest.expires_at_unix_s: i64
+sw_client_core::SeatSessionRequest.issued_at_unix_s: i64
+sw_client_core::SeatSessionRequest.nonce: String
+sw_client_core::SeatSessionRequest.requested_caps: SeatCapabilities
+sw_client_core::SeatSessionRequest.signature_b64: String
+sw_client_core::SeatSessionRequest.target_daemon: String
+sw_client_core::SeatSessionRequest.target_seat: String
+sw_client_core::SeatSessionRequest.version: u32
+sw_client_core::SeatSessionRequest.viewer_vi_pin: String
+sw_client_core::SeatSessionRequest.viewer_vo_pin: String
+sw_client_core::SeatSessionRequest: impl SeatSessionRequest :: fn sign(key: &ControllerKey, params: SeatSessionParams) -> Result<Self, SeatAuthError>
+sw_client_core::SeatSessionRequest: impl SeatSessionRequest :: fn signing_message(&self) -> String
+sw_client_core::SeatSessionRequest: impl SeatSessionRequest :: fn verify(&self, now_unix_s: Option<i64>) -> Result<(), SeatAuthError>
+sw_client_core::SeatSessionRequest: struct SeatSessionRequest {}  #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize, uniffi::Record)]
 sw_client_core::SkewDirection: enum SkewDirection  #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 sw_client_core::SkewDirection::Aligned: Aligned
 sw_client_core::SkewDirection::DaemonAhead: DaemonAhead
@@ -435,6 +553,12 @@ sw_client_core::SnoozeRow.snoozed_by: Option<String>
 sw_client_core::SnoozeRow.until: String
 sw_client_core::SnoozeRow: impl SnoozeRow :: fn is_active(&self, now_ms: i64) -> bool
 sw_client_core::SnoozeRow: struct SnoozeRow {}  #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+sw_client_core::SoftwareP256Identity: impl P256Signer for SoftwareP256Identity
+sw_client_core::SoftwareP256Identity: impl SoftwareP256Identity :: fn from_pkcs8_der(der: &[u8]) -> Result<Self, SeatAuthError>
+sw_client_core::SoftwareP256Identity: impl SoftwareP256Identity :: fn generate() -> Result<Self, SeatAuthError>
+sw_client_core::SoftwareP256Identity: impl SoftwareP256Identity :: fn to_pkcs8_der(&self) -> Result<Vec<u8>, SeatAuthError>
+sw_client_core::SoftwareP256Identity: impl std::fmt::Debug for SoftwareP256Identity
+sw_client_core::SoftwareP256Identity: struct SoftwareP256Identity {..}  #[derive(Clone)]
 sw_client_core::StreamConnector: trait StreamConnector: Send + Sync
 sw_client_core::StreamConnector: trait item fn connect(&self, timeout: Duration) -> io::Result<Box<dyn ClientStream>>
 sw_client_core::StreamConnector: trait item fn endpoint(&self) -> String
@@ -467,6 +591,14 @@ sw_client_core::Subscription: impl Subscription :: fn is_active(&self) -> bool
 sw_client_core::Subscription: struct Subscription {..}  #[derive(Debug, uniffi::Object)]
 sw_client_core::SystemClock: impl HostClock for SystemClock
 sw_client_core::SystemClock: struct SystemClock;  #[derive(Debug)]
+sw_client_core::TailnetBindHeaders.key_id: String
+sw_client_core::TailnetBindHeaders.signature_b64: String
+sw_client_core::TailnetBindHeaders.spki_b64: String
+sw_client_core::TailnetBindHeaders.timestamp_unix_s: i64
+sw_client_core::TailnetBindHeaders: impl TailnetBindHeaders :: fn sign(key: &ControllerKey, method: &str, path_and_query: &str, timestamp_unix_s: i64, exporter: &[u8]) -> Result<Self, SeatAuthError>
+sw_client_core::TailnetBindHeaders: impl TailnetBindHeaders :: fn to_headers(&self) -> Vec<(&'static str, String)>
+sw_client_core::TailnetBindHeaders: impl TailnetBindHeaders :: fn verify(&self, method: &str, path_and_query: &str, exporter: &[u8]) -> Result<(), SeatAuthError>
+sw_client_core::TailnetBindHeaders: struct TailnetBindHeaders {}  #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize, uniffi::Record)]
 sw_client_core::UnixStreamConnector: impl StreamConnector for UnixStreamConnector
 sw_client_core::UnixStreamConnector: impl UnixStreamConnector :: fn new(path: impl Into<std::path::PathBuf>) -> Self
 sw_client_core::UnixStreamConnector: struct UnixStreamConnector {..}  #[derive(Clone, Debug)]
@@ -584,8 +716,17 @@ sw_client_core::core::Inner: impl Inner :: fn devices_focus(&self, remote: bool)
 sw_client_core::core::Inner: impl Inner :: fn devices_permission(&self, kind: &str) -> Result<String>
 sw_client_core::core::Inner: impl Inner :: fn devices_presleep(&self, action: &str, reason: Option<&str>) -> Result<String>
 sw_client_core::core::Inner: impl Inner :: fn devices_screen_start(&self, peer: &str, source_mode: &str, allow_input: bool, viewer_node_id: Option<&str>) -> Result<String>
+sw_client_core::core::Inner: impl Inner :: fn devices_screen_start_seat(&self, start: &SeatScreenStart) -> Result<String>
+sw_client_core::core::Inner: impl Inner :: fn devices_screen_start_signed_json(&self, params_json: &str) -> Result<String>
 sw_client_core::core::Inner: impl Inner :: fn devices_screen_start_v2(&self, peer: &str, source_mode: &str, allow_input: bool, viewer_node_id: Option<&str>, viewer_media_node_id: Option<&str>, pin_scheme: Option<&str>, direction: Option<&str>) -> Result<String>
 sw_client_core::core::Inner: impl Inner :: fn devices_screen_stop(&self, peer: Option<&str>, session_id: Option<&str>) -> Result<String>
+sw_client_core::core::Inner: impl Inner :: fn devices_seat_grant_json(&self, req_json: &str) -> Result<String>
+sw_client_core::core::Inner: impl Inner :: fn devices_seat_list_json(&self) -> Result<String>
+sw_client_core::core::Inner: impl Inner :: fn devices_seat_lockdown_json(&self, locked: bool) -> Result<String>
+sw_client_core::core::Inner: impl Inner :: fn devices_seat_lockdown_signed_json(&self, signed: &SeatLockdownRequest) -> Result<String>
+sw_client_core::core::Inner: impl Inner :: fn devices_seat_pair_json(&self, req_json: &str) -> Result<String>
+sw_client_core::core::Inner: impl Inner :: fn devices_seat_redeem_json(&self, req_json: &str) -> Result<String>
+sw_client_core::core::Inner: impl Inner :: fn devices_seat_revoke_json(&self, req_json: &str) -> Result<String>
 sw_client_core::core::Inner: impl Inner :: fn devices_seats_json(&self) -> Result<String>
 sw_client_core::core::Inner: impl Inner :: fn devices_share(&self, peer: &str, edge: &str, enable_clipboard: bool) -> Result<String>
 sw_client_core::core::Inner: impl Inner :: fn devices_status_json(&self) -> Result<String>
@@ -871,6 +1012,54 @@ sw_client_core::runtime::Runtime: impl Runtime :: fn now_ms(&self) -> i64
 sw_client_core::runtime::Runtime: impl std::fmt::Debug for Runtime
 sw_client_core::runtime::Runtime: struct Runtime {}  #[derive(Clone)]
 sw_client_core::runtime::SystemClock: pub use sw_client_core::SystemClock
+sw_client_core::seat_auth: mod
+sw_client_core::seat_auth::ControllerKey: pub use sw_client_core::ControllerKey
+sw_client_core::seat_auth::ExternalP256Signer: pub use sw_client_core::ExternalP256Signer
+sw_client_core::seat_auth::ExternalSignFn: type ExternalSignFn = dyn Fn(&[u8]) -> Result<Vec<u8>, SeatAuthError> + Send + Sync
+sw_client_core::seat_auth::FORBIDDEN_PUBLIC_N0_SUFFIXES: const FORBIDDEN_PUBLIC_N0_SUFFIXES: [&str; 3] = ["iroh.network", "iroh.link", "n0.computer"]
+sw_client_core::seat_auth::HEADER_CLIENT_BIND_SIG: const HEADER_CLIENT_BIND_SIG: &str = "X-Sw-Client-Bind-Sig"
+sw_client_core::seat_auth::HEADER_CLIENT_KEY_ID: const HEADER_CLIENT_KEY_ID: &str = "X-Sw-Client-Key-Id"
+sw_client_core::seat_auth::HEADER_CLIENT_SPKI: const HEADER_CLIENT_SPKI: &str = "X-Sw-Client-Spki"
+sw_client_core::seat_auth::HEADER_CLIENT_TIMESTAMP: const HEADER_CLIENT_TIMESTAMP: &str = "X-Sw-Client-Timestamp"
+sw_client_core::seat_auth::IrohMediaEndpoints: pub use sw_client_core::IrohMediaEndpoints
+sw_client_core::seat_auth::P256Signer: pub use sw_client_core::P256Signer
+sw_client_core::seat_auth::RelayDescriptor: pub use sw_client_core::RelayDescriptor
+sw_client_core::seat_auth::SEAT_CAPABILITY_NAMES: const SEAT_CAPABILITY_NAMES: [&str; 5] = ["clipboard_read", "clipboard_write", "diagnostics_stress", "input", "view"]
+sw_client_core::seat_auth::SEAT_CLOCK_SKEW_S: const SEAT_CLOCK_SKEW_S: i64 = 30
+sw_client_core::seat_auth::SEAT_LOCKDOWN_DOMAIN: const SEAT_LOCKDOWN_DOMAIN: &str = "sw-seat-lockdown-v1"
+sw_client_core::seat_auth::SEAT_PAIR_DOMAIN: const SEAT_PAIR_DOMAIN: &str = "sw-seat-pair-v1"
+sw_client_core::seat_auth::SEAT_SESSION_DOMAIN: const SEAT_SESSION_DOMAIN: &str = "sw-seat-session-v1"
+sw_client_core::seat_auth::SEAT_SESSION_MAX_TTL_S: const SEAT_SESSION_MAX_TTL_S: i64 = 60
+sw_client_core::seat_auth::SEAT_SESSION_VERSION: const SEAT_SESSION_VERSION: u32 = 1
+sw_client_core::seat_auth::SeatAuthError: pub use sw_client_core::SeatAuthError
+sw_client_core::seat_auth::SeatCapabilities: pub use sw_client_core::SeatCapabilities
+sw_client_core::seat_auth::SeatLockdownRequest: pub use sw_client_core::SeatLockdownRequest
+sw_client_core::seat_auth::SeatPairRedeemRequest: pub use sw_client_core::SeatPairRedeemRequest
+sw_client_core::seat_auth::SeatPairUri: pub use sw_client_core::SeatPairUri
+sw_client_core::seat_auth::SeatSessionParams: pub use sw_client_core::SeatSessionParams
+sw_client_core::seat_auth::SeatSessionRequest: pub use sw_client_core::SeatSessionRequest
+sw_client_core::seat_auth::SoftwareP256Identity: pub use sw_client_core::SoftwareP256Identity
+sw_client_core::seat_auth::TAILNET_BIND_DOMAIN: const TAILNET_BIND_DOMAIN: &str = "sw-tailnet-bind-v1"
+sw_client_core::seat_auth::TAILNET_EXPORTER_LABEL: const TAILNET_EXPORTER_LABEL: &[u8] = b"EXPORTER-sw-tailnet-client-v1"
+sw_client_core::seat_auth::TailnetBindHeaders: pub use sw_client_core::TailnetBindHeaders
+sw_client_core::seat_auth::format_seat_pair_uri: fn format_seat_pair_uri(uri: SeatPairUri) -> String
+sw_client_core::seat_auth::is_public_n0_relay_host: fn is_public_n0_relay_host(host: &str) -> bool
+sw_client_core::seat_auth::key_id_from_spki: fn key_id_from_spki(spki_der: &[u8]) -> String
+sw_client_core::seat_auth::lowercase_hex: fn lowercase_hex(bytes: &[u8]) -> String
+sw_client_core::seat_auth::normalize_signature_der: fn normalize_signature_der(signature: &[u8]) -> Result<Vec<u8>, SeatAuthError>
+sw_client_core::seat_auth::normalize_spki_der: fn normalize_spki_der(public_key: &[u8]) -> Result<Vec<u8>, SeatAuthError>
+sw_client_core::seat_auth::pair_redeem_message: fn pair_redeem_message(token: &str, controller_key_id: &str, timestamp_unix_s: i64) -> String
+sw_client_core::seat_auth::parse_seat_pair_uri: fn parse_seat_pair_uri(uri: String) -> Result<SeatPairUri, SeatAuthError>
+sw_client_core::seat_auth::random_nonce_hex: fn random_nonce_hex() -> Result<String, SeatAuthError>
+sw_client_core::seat_auth::seat_caps_csv: fn seat_caps_csv(caps: SeatCapabilities) -> String
+sw_client_core::seat_auth::seat_key_id_from_public_key: fn seat_key_id_from_public_key(public_key: Vec<u8>) -> Result<String, SeatAuthError>
+sw_client_core::seat_auth::seat_lockdown_message: fn seat_lockdown_message(controller_key_id: &str, timestamp_unix_s: i64) -> String
+sw_client_core::seat_auth::sha256_hex: fn sha256_hex(bytes: &[u8]) -> String
+sw_client_core::seat_auth::tailnet_bind_message: fn tailnet_bind_message(method: &str, path_and_query: &str, timestamp_unix_s: i64, exporter: &[u8]) -> String
+sw_client_core::seat_auth::url_host: fn url_host(url: &str) -> Option<String>
+sw_client_core::seat_auth::validate_relay_descriptor: fn validate_relay_descriptor(relay: RelayDescriptor) -> Result<(), SeatAuthError>
+sw_client_core::seat_auth::verify_b64: fn verify_b64(controller_key_id: &str, spki_b64: &str, message: &str, signature_b64: &str) -> Result<(), SeatAuthError>
+sw_client_core::seat_auth::verify_signature: fn verify_signature(spki_der: &[u8], message: &[u8], signature: &[u8]) -> Result<(), SeatAuthError>
 sw_client_core::session: mod
 sw_client_core::session::Backoff: impl Backoff :: fn attempt(&self) -> u32
 sw_client_core::session::Backoff: impl Backoff :: fn failure(&mut self, now: i64, jitter: f64) -> Duration

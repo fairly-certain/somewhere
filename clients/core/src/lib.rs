@@ -32,6 +32,7 @@ pub mod output;
 mod pool;
 pub mod preview;
 pub mod runtime;
+pub mod seat_auth;
 pub mod session;
 pub mod sse;
 pub mod store;
@@ -52,6 +53,7 @@ pub use crate::core::{
     CancelStatus, CoreConfig, OperationRecord, Outcome, ReconcileReason, ReconcileResult, Refusal,
     StreamListener, StreamState, Submission, Subscription, ViewPage, default_config,
 };
+pub use crate::devices::SeatScreenStart;
 pub use crate::error::CoreError;
 pub use crate::fleet_convergence::{
     DECISIONS_VIEW, FleetConvergenceTree, MACHINES_VIEW, PEERS_VIEW, PeerBundle, PeerClaimV2,
@@ -63,6 +65,11 @@ pub use crate::fleet_convergence::{
 pub use crate::output::{OutputEnd, OutputListener, OutputQuery, RawOutput};
 pub use crate::preview::PreviewUrl;
 pub use crate::runtime::{HostClock, SystemClock};
+pub use crate::seat_auth::{
+    ControllerKey, ExternalP256Signer, IrohMediaEndpoints, P256Signer, RelayDescriptor,
+    SeatAuthError, SeatCapabilities, SeatLockdownRequest, SeatPairRedeemRequest, SeatPairUri,
+    SeatSessionParams, SeatSessionRequest, SoftwareP256Identity, TailnetBindHeaders,
+};
 pub use crate::session::RetryPolicy;
 pub use crate::sse::Frame;
 pub use crate::store::{DaemonInfo, IntentRecord, IntentState};

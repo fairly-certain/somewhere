@@ -9,7 +9,8 @@ use iroh::endpoint::{
     ConnectError, Connection, ConnectionError, Endpoint, RecvStream, SendStream, VarInt,
 };
 use iroh::{EndpointAddr, EndpointId};
-use sw_client_core::{Core, CoreConfig, ForeignStreamConnector};
+use sw_client_core::seat_auth::{ControllerKey, RelayDescriptor};
+use sw_client_core::{Core, CoreConfig, ForeignStreamConnector, HostClock};
 use tokio::sync::{Mutex as AsyncMutex, watch};
 use tokio::task::JoinSet;
 
@@ -23,6 +24,7 @@ use crate::connector::{IrohStreamConnector, block_on_handle};
 use crate::lifecycle::{
     MobileLifecycleHandle, MobileNetworkEvent, apply_immediate_network_event, run_lifecycle_loop,
 };
+use crate::tailnet_bind::TailnetBinding;
 #[cfg(unix)]
 use crate::unix_bridge::UnixSocketRemoteBridge;
 
@@ -255,6 +257,7 @@ pub struct IrohClientBridge {
     stop_tx: watch::Sender<bool>,
     tasks: Mutex<JoinSet<()>>,
     owned_runtime: Option<tokio::runtime::Runtime>,
+    binding: Option<TailnetBinding>,
 }
 
 impl std::fmt::Debug for IrohClientBridge {
@@ -262,6 +265,7 @@ impl std::fmt::Debug for IrohClientBridge {
         f.debug_struct("IrohClientBridge")
             .field("inner", &self.inner)
             .field("owns_runtime", &self.owned_runtime.is_some())
+            .field("binding", &self.binding)
             .finish_non_exhaustive()
     }
 }
@@ -286,6 +290,24 @@ impl IrohClientBridge {
         let mut bridge = handle.block_on(Self::start_with_runtime(config, handle.clone(), None))?;
         bridge.owned_runtime = Some(rt);
         Ok(bridge)
+    }
+
+    /// Starts an owned-runtime bridge to `target` over a sovereign [`RelayDescriptor`]: the
+    /// descriptor's URLs become the relay policy (public n0 domains refused) and are added to
+    /// the dial address, so a relay-only path works with address lookup cleared, and its
+    /// admission token rides every relay handshake.
+    pub fn start_owned_with_relay(
+        target: EndpointAddr,
+        relay: &RelayDescriptor,
+    ) -> Result<Self, RemoteError> {
+        let config = RemoteClientConfig::new(target).with_relay_descriptor(relay)?;
+        let mut config = config;
+        if let RemoteRelayPolicy::Custom(urls) = &config.relay_policy {
+            for url in urls {
+                config.target = config.target.clone().with_relay_url(url.clone());
+            }
+        }
+        Self::start_owned(config)
     }
 
     async fn start_with_runtime(
@@ -324,7 +346,26 @@ impl IrohClientBridge {
             stop_tx,
             tasks: Mutex::new(tasks),
             owned_runtime,
+            binding: None,
         })
+    }
+
+    /// Binds every request on every `sw-client/1` stream this bridge's connectors open to a
+    /// P-256 controller `key` (`X-Sw-Client-Key-Id`, `X-Sw-Client-Spki`,
+    /// `X-Sw-Client-Timestamp`, `X-Sw-Client-Bind-Sig` over the QUIC connection's
+    /// `EXPORTER-sw-tailnet-client-v1` keying material, empty context), timestamped by
+    /// `clock`. `swd` serves a controller enrolled by its P-256 key, not by this endpoint's
+    /// key, only on such bound requests.
+    #[must_use]
+    pub fn with_tailnet_binding(mut self, key: ControllerKey, clock: Arc<dyn HostClock>) -> Self {
+        self.binding = Some(TailnetBinding { key, clock });
+        self
+    }
+
+    /// The controller key requests are bound to, if any.
+    #[must_use]
+    pub fn controller_key(&self) -> Option<&ControllerKey> {
+        self.binding.as_ref().map(|b| &b.key)
     }
 
     /// The bound sovereign `iroh` endpoint.
@@ -426,6 +467,7 @@ impl IrohClientBridge {
         Arc::new(IrohStreamConnector::new(
             Arc::clone(&self.inner),
             self.handle.clone(),
+            self.binding.clone(),
         ))
     }
 

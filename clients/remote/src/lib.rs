@@ -26,11 +26,15 @@ mod app_store_guard {
     );
 }
 
+uniffi::setup_scaffolding!();
+
 pub mod config;
 pub mod connector;
 pub mod direct;
 pub mod endpoint;
+pub mod ffi;
 pub mod lifecycle;
+pub mod tailnet_bind;
 #[cfg(unix)]
 pub mod unix_bridge;
 
@@ -44,8 +48,12 @@ pub use config::{
 pub use connector::{IrohClientStream, IrohStreamConnector};
 pub use direct::{DirectHttpsConfig, DirectHttpsConnector, DirectHttpsStream, DirectTcpConnector};
 pub use endpoint::IrohClientBridge;
+pub use ffi::{
+    HardwareP256SignerFfi, RelayDescriptorFfi, RemoteFfiError, RemoteSomewhereController,
+};
 pub use iroh::{EndpointAddr, EndpointId, RelayUrl, SecretKey};
 pub use lifecycle::{DEFAULT_NETWORK_CHANGE_DEBOUNCE, MobileLifecycleHandle, MobileNetworkEvent};
+pub use tailnet_bind::TailnetBinding;
 #[cfg(unix)]
 pub use unix_bridge::UnixSocketRemoteBridge;
 

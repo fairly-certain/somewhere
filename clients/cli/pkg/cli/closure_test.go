@@ -43,6 +43,7 @@ var pureUIConsumerAllowlist = map[string]bool{
 	"pkg/guestinfo":                        true,
 	"pkg/kernel":                           true,
 	"pkg/output":                           true,
+	"pkg/qrterm":                           true,
 	"internal/progress":                    true,
 	"internal/reference":                   true,
 	"pkg/role":                             true,

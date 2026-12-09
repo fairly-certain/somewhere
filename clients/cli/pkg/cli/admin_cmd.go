@@ -18,7 +18,7 @@ func newAdminCommand(options *globalOptions, deps Dependencies, daemon daemonPat
 		GroupID: groupAdmin,
 		Short:   "Host, daemon, bundle, fleet, MCP, skills, claim, and plumbing administration",
 		Long: "Grouped administrative and plumbing commands kept off the 12-verb day-to-day CLI surface: " +
-			"daemon, bundle, host, devices, fleet, mcp, skills, claim, update, rollback, config, operation, view, " +
+			"daemon, bundle, host, devices, seat, fleet, mcp, skills, claim, update, rollback, config, operation, view, " +
 			"dashboard, access, accounts, ingress, pool, vpn, and gateway.",
 		Args: cobra.NoArgs,
 		Annotations: map[string]string{
@@ -32,6 +32,7 @@ func newAdminCommand(options *globalOptions, deps Dependencies, daemon daemonPat
 		newAdminBundleCommand(options, daemon),
 		newHostCommand(options, daemon),
 		newDevicesCommand(options, daemon),
+		newSeatCommand(options, daemon, deps.DevRunner),
 		newFleetCommand(options, deps.Fleet, daemon),
 		newMCPCommand(daemon),
 		newSkillsCommand(options, daemon),

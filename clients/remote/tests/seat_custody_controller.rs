@@ -1,0 +1,385 @@
+//! End-to-end Wave 6 seat custody over direct HTTPS with Tailnet dual evidence:
+//! [`RemoteSomewhereController`] dials a real rustls TLS 1.3 server pinned by SPKI, and the
+//! server recomputes `EXPORTER-sw-tailnet-client-v1` on its side of the session and verifies
+//! every request's `X-Sw-Client-*` binding headers, then the signed redeem and seat session
+//! bodies, as `swd` does.
+#![allow(
+    clippy::disallowed_methods,
+    clippy::unwrap_used,
+    reason = "tests: a real TLS listener on a std thread"
+)]
+
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::{Arc, Mutex};
+
+use base64::Engine as _;
+use p256::pkcs8::{DecodePrivateKey as _, EncodePublicKey as _};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use rustls::{ServerConfig, ServerConnection, StreamOwned};
+use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
+use sw_client_core::HostClock;
+use sw_client_core::seat_auth::{
+    SeatLockdownRequest, SeatPairRedeemRequest, SeatPairUri, SeatSessionRequest,
+    SoftwareP256Identity, TAILNET_EXPORTER_LABEL, TailnetBindHeaders,
+};
+use sw_client_remote::{RemoteFfiError, RemoteSomewhereController, pq_crypto_provider};
+
+/// The repository's one synthetic self-signed P-256 pair for `node.example.ts.net` (the
+/// tailnet listener's unit tests use it too; allowlisted in `.gitleaks.toml`). No key file
+/// is checked in.
+const PAIR_PEM: &str = "-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgiGtRgnvOpnkDHts4
+AsaRY8ZKu4GqmjKbPi07ctdpHXehRANCAAS74AG9Rvz+zLK/01rP/cuxv0b7Mhq1
+kSsI8g5L9HHEs+ltNhvQQtde32VCnOzjauhWDGE/XINsp3wz4Z+3j9B+
+-----END PRIVATE KEY-----
+-----BEGIN CERTIFICATE-----
+MIIBqzCCAVCgAwIBAgIUIQ2CJYUJcjFzktheow1LBsLYoH8wCgYIKoZIzj0EAwIw
+HjEcMBoGA1UEAwwTbm9kZS5leGFtcGxlLnRzLm5ldDAgFw0yNjEyMDcyMTQ4MDla
+GA8yMTI2MTExMzIxNDgwOVowHjEcMBoGA1UEAwwTbm9kZS5leGFtcGxlLnRzLm5l
+dDBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABLvgAb1G/P7Msr/TWs/9y7G/Rvsy
+GrWRKwjyDkv0ccSz6W02G9BC117fZUKc7ONq6FYMYT9cg2ynfDPhn7eP0H6jajBo
+MB0GA1UdDgQWBBRtY3lnLodX8gQXmQiBtalEqol91DAPBgNVHRMBAf8EBTADAQH/
+MDYGA1UdEQQvMC2CE25vZGUuZXhhbXBsZS50cy5uZXSCFnJlbmFtZWQuZXhhbXBs
+ZS50cy5uZXQwCgYIKoZIzj0EAwIDSQAwRgIhAP+GnOOpyiHQHeZaftsHqv0EOW4g
+9YoRfFysDOPVR2CzAiEA5nOTL2IeBYg3GWKZmRh/j8tdpxcaBBRoRotxQNiUNck=
+-----END CERTIFICATE-----
+";
+const NOW_MS: i64 = 1_796_832_000_250;
+
+/// The DER body of the PEM block labelled `label`.
+fn pem_block(label: &str) -> Vec<u8> {
+    let begin = format!("-----BEGIN {label}-----");
+    let end = format!("-----END {label}-----");
+    let body = PAIR_PEM
+        .split_once(&begin)
+        .and_then(|(_, rest)| rest.split_once(&end))
+        .map(|(body, _)| body.split_whitespace().collect::<String>())
+        .unwrap();
+    base64::engine::general_purpose::STANDARD
+        .decode(body)
+        .unwrap()
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The leaf certificate DER, its PKCS#8 key DER, and the SHA-256 pins of its SPKI and DER.
+fn fixture() -> (Vec<u8>, Vec<u8>, String, String) {
+    let cert = pem_block("CERTIFICATE");
+    let key = pem_block("PRIVATE KEY");
+    let spki = p256::SecretKey::from_pkcs8_der(&key)
+        .unwrap()
+        .public_key()
+        .to_public_key_der()
+        .unwrap();
+    let spki_pin = hex(&Sha256::digest(spki.as_bytes()));
+    let cert_pin = hex(&Sha256::digest(&cert));
+    (cert, key, spki_pin, cert_pin)
+}
+
+struct FixedClock;
+impl HostClock for FixedClock {
+    fn now_ms(&self) -> i64 {
+        NOW_MS
+    }
+    fn sleep_ms(&self, _ms: u64) {}
+}
+
+#[derive(Debug, Clone)]
+struct Seen {
+    method: String,
+    target: String,
+    body: Value,
+    bound_key_id: String,
+}
+
+fn header<'a>(head: &'a str, name: &str) -> Option<&'a str> {
+    head.split("\r\n")
+        .filter_map(|l| l.split_once(':'))
+        .find(|(k, _)| k.trim().eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.trim())
+}
+
+fn serve_one(tcp: TcpStream, config: Arc<ServerConfig>, seen: Arc<Mutex<Vec<Seen>>>) {
+    let mut conn = ServerConnection::new(config).unwrap();
+    let mut tcp = tcp;
+    while conn.is_handshaking() {
+        if conn.complete_io(&mut tcp).is_err() {
+            return;
+        }
+    }
+    let exporter = conn
+        .export_keying_material([0u8; 32], TAILNET_EXPORTER_LABEL, None)
+        .unwrap();
+    let mut tls = StreamOwned::new(conn, tcp);
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 4096];
+    loop {
+        let head_end = loop {
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+            match tls.read(&mut tmp) {
+                Ok(0) | Err(_) => return,
+                Ok(n) => buf.extend_from_slice(&tmp[..n]),
+            }
+        };
+        let head = String::from_utf8(buf[..head_end].to_vec()).unwrap();
+        let mut parts = head.lines().next().unwrap().split(' ');
+        let method = parts.next().unwrap().to_owned();
+        let target = parts.next().unwrap().to_owned();
+        let len: usize = header(&head, "Content-Length").map_or(0, |v| v.parse().unwrap());
+        while buf.len() < head_end + len {
+            match tls.read(&mut tmp) {
+                Ok(0) | Err(_) => return,
+                Ok(n) => buf.extend_from_slice(&tmp[..n]),
+            }
+        }
+        let body: Value =
+            serde_json::from_slice(&buf[head_end..head_end + len]).unwrap_or(Value::Null);
+        buf.drain(..head_end + len);
+
+        // The swd side of the dual evidence: the binding must verify against this session's
+        // exporter, and the timestamp is the controller clock's.
+        let bind = TailnetBindHeaders {
+            key_id: header(&head, "X-Sw-Client-Key-Id")
+                .unwrap_or_default()
+                .into(),
+            spki_b64: header(&head, "X-Sw-Client-Spki").unwrap_or_default().into(),
+            timestamp_unix_s: header(&head, "X-Sw-Client-Timestamp")
+                .and_then(|t| t.parse().ok())
+                .unwrap_or_default(),
+            signature_b64: header(&head, "X-Sw-Client-Bind-Sig")
+                .unwrap_or_default()
+                .into(),
+        };
+        let (status, answer) = match bind.verify(&method, &target, &exporter) {
+            Err(e) => (
+                401,
+                json!({ "error": { "code": "unauthenticated", "reason": "SW_TAILNET_BIND", "message": e.to_string() } }),
+            ),
+            Ok(()) => {
+                assert_eq!(bind.timestamp_unix_s, NOW_MS / 1000);
+                seen.lock().unwrap().push(Seen {
+                    method: method.clone(),
+                    target: target.clone(),
+                    body: body.clone(),
+                    bound_key_id: bind.key_id.clone(),
+                });
+                (200, answer_for(&method, &target, &body))
+            }
+        };
+        let mut answer = answer;
+        answer["contract_version"] = json!(sw_client_core::session::CONTRACT_VERSION);
+        let bytes = serde_json::to_vec(&answer).unwrap();
+        let reason = if status == 200 { "OK" } else { "Unauthorized" };
+        let head = format!(
+            "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+            bytes.len()
+        );
+        if tls.write_all(head.as_bytes()).is_err() || tls.write_all(&bytes).is_err() {
+            return;
+        }
+        let _ = tls.flush();
+    }
+}
+
+fn answer_for(method: &str, target: &str, body: &Value) -> Value {
+    match (method, target) {
+        ("GET", "/v1/devices/seats") => {
+            json!({ "local": { "daemon": "dmn_host", "is_self": true }, "peers": [] })
+        }
+        ("POST", "/v1/devices/seat/redeem") => {
+            let req: SeatPairRedeemRequest = serde_json::from_value(body.clone()).unwrap();
+            match req.verify() {
+                Ok(()) => {
+                    json!({ "redeemed": true, "grant_id": "grant_01", "principal": req.controller_key_id })
+                }
+                Err(e) => json!({ "redeemed": false, "error": e.to_string() }),
+            }
+        }
+        ("POST", "/v1/devices/screen/start") => {
+            let req: SeatSessionRequest =
+                serde_json::from_value(body["seat_request"].clone()).unwrap();
+            // swd's remote-client gate: the signed pins are the Seat v2 viewer node IDs.
+            let verified = req.verify(Some(NOW_MS / 1000)).is_ok()
+                && body["viewer_node_id"] == json!(req.viewer_vo_pin)
+                && body["viewer_media_node_id"] == json!(req.viewer_vi_pin)
+                && body["pin_scheme"] == json!("spki_der_sha256_v2")
+                && body["direction"] == json!("viewer_dials_host");
+            json!({ "session_id": "screen-seat-01", "seat_request_verified": verified, "seat": body["seat"] })
+        }
+        ("POST", "/v1/devices/seat/lockdown") => {
+            let signed: SeatLockdownRequest = serde_json::from_value(body.clone()).unwrap();
+            let verified = signed.verify().is_ok();
+            json!({ "locked": verified && signed.locked, "sessions_closed": 1, "leases_revoked": 2 })
+        }
+        ("POST", "/v1/devices/screen/stop") => json!({ "stopped_session_id": body["session_id"] }),
+        _ => json!({ "ok": true }),
+    }
+}
+
+fn start_server() -> (String, Arc<Mutex<Vec<Seen>>>) {
+    let (cert, key, _, _) = fixture();
+    let provider = pq_crypto_provider(false);
+    let config = ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![CertificateDer::from(cert)],
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key)),
+        )
+        .unwrap();
+    let config = Arc::new(config);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let seen_srv = Arc::clone(&seen);
+    std::thread::spawn(move || {
+        for tcp in listener.incoming().flatten() {
+            let config = Arc::clone(&config);
+            let seen = Arc::clone(&seen_srv);
+            std::thread::spawn(move || serve_one(tcp, config, seen));
+        }
+    });
+    (addr, seen)
+}
+
+fn controller(store: &tempfile::TempDir) -> Arc<RemoteSomewhereController> {
+    let c = RemoteSomewhereController::with_signer(
+        Arc::new(SoftwareP256Identity::generate().unwrap()),
+        Arc::new(FixedClock),
+    )
+    .unwrap();
+    c.set_store_dir(store.path().display().to_string());
+    c
+}
+
+#[test]
+fn pair_uri_redeem_then_signed_screen_start_and_lockdown_over_tailnet_binding() {
+    let (addr, seen) = start_server();
+    let store = tempfile::tempdir().unwrap();
+    let c = controller(&store);
+
+    // Zero-click pairing: the URI alone is enough to find, pin and bind the daemon.
+    let uri = SeatPairUri {
+        daemon: "dmn_host".into(),
+        token: "pair_tok_01".into(),
+        tls_pin: Some(fixture().2),
+        addrs: vec!["127.0.0.1:1".into(), addr.clone()],
+        iroh: None,
+        relays: vec![],
+    };
+    let redeemed: Value = serde_json::from_str(
+        &c.redeem_pair_uri(uri.format(), "Micheál's iPad".into())
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(redeemed["redeemed"], json!(true), "{redeemed}");
+    assert_eq!(redeemed["principal"], json!(c.controller_key_id()));
+    assert!(c.is_connected());
+
+    let seats: Value = serde_json::from_str(&c.list_seats_json().unwrap()).unwrap();
+    assert_eq!(seats["local"]["daemon"], json!("dmn_host"));
+
+    let viewer = json!({
+        "vo_endpoint_id": "vo-endpoint",
+        "vi_endpoint_id": "vi-endpoint",
+        "relay_urls": ["https://relay.example.org"],
+    })
+    .to_string();
+    let started: Value = serde_json::from_str(
+        &c.start_screen_signed_json(
+            "dmn_host".into(),
+            "host".into(),
+            "auto".into(),
+            true,
+            "vo-pin".into(),
+            "vi-pin".into(),
+            Some(viewer),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(started["seat_request_verified"], json!(true), "{started}");
+
+    let n0_viewer = json!({
+        "vo_endpoint_id": "vo", "vi_endpoint_id": "vi",
+        "relay_urls": ["https://euw1-1.relay.iroh.network"],
+    })
+    .to_string();
+    assert!(matches!(
+        c.start_screen_signed_json(
+            "dmn_host".into(),
+            "host".into(),
+            "auto".into(),
+            false,
+            "vo".into(),
+            "vi".into(),
+            Some(n0_viewer)
+        ),
+        Err(RemoteFfiError::Invalid { .. })
+    ));
+
+    let locked: Value = serde_json::from_str(&c.lockdown_seat_json().unwrap()).unwrap();
+    assert_eq!(locked["locked"], json!(true));
+    let stopped: Value =
+        serde_json::from_str(&c.stop_screen_json("screen-seat-01".into()).unwrap()).unwrap();
+    assert_eq!(stopped["stopped_session_id"], json!("screen-seat-01"));
+
+    let seen = seen.lock().unwrap().clone();
+    let routes: Vec<String> = seen
+        .iter()
+        .map(|s| format!("{} {}", s.method, s.target))
+        .collect();
+    assert_eq!(
+        routes,
+        [
+            "POST /v1/devices/seat/redeem",
+            "GET /v1/devices/seats",
+            "POST /v1/devices/screen/start",
+            "POST /v1/devices/seat/lockdown",
+            "POST /v1/devices/screen/stop",
+        ]
+    );
+    assert!(seen.iter().all(|s| s.bound_key_id == c.controller_key_id()));
+    let start = seen
+        .iter()
+        .find(|s| s.target == "/v1/devices/screen/start")
+        .unwrap();
+    assert_eq!(
+        start.body["seat_request"]["requested_caps"]["input"],
+        json!(true)
+    );
+    assert_eq!(
+        start.body["viewer_iroh"]["vo_endpoint_id"],
+        json!("vo-endpoint")
+    );
+    assert_eq!(start.body["source_mode"], json!("auto"));
+}
+
+#[test]
+fn certificate_pin_also_accepted_and_a_wrong_pin_never_reaches_the_daemon() {
+    let (addr, seen) = start_server();
+    let store = tempfile::tempdir().unwrap();
+
+    let by_cert = controller(&store);
+    by_cert
+        .connect_direct_https(addr.clone(), Some(fixture().3), Some("127.0.0.1".into()))
+        .unwrap();
+    by_cert.list_seats_json().unwrap();
+
+    let wrong = controller(&store);
+    wrong
+        .connect_direct_https(addr, Some("00".repeat(32)), None)
+        .unwrap();
+    assert!(matches!(
+        wrong.list_seats_json(),
+        Err(RemoteFfiError::Daemon { .. })
+    ));
+    assert_eq!(seen.lock().unwrap().len(), 1);
+}

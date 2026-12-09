@@ -24,7 +24,11 @@ use sw_client_core::transport::{
 };
 use sw_client_core::{Core, CoreConfig};
 
+use sw_client_core::seat_auth::{ControllerKey, TAILNET_EXPORTER_LABEL};
+use sw_client_core::{HostClock, SystemClock};
+
 use crate::config::{RemoteError, pq_crypto_provider};
+use crate::tailnet_bind::{RequestBinder, TailnetBinding, leaf_spki_der};
 
 /// Maps an [`io::Error`] into `sw-client-core`'s UniFFI [`StreamError`].
 pub(crate) fn io_to_stream_error(err: io::Error) -> StreamError {
@@ -121,8 +125,9 @@ pub struct DirectHttpsConfig {
     pub server_name: String,
     /// DER-encoded trust-anchor root certificates (ignored when `pinned_cert_der_sha256` is set).
     pub root_certs_der: Vec<Vec<u8>>,
-    /// Optional exact SHA-256 fingerprint of the peer leaf certificate's DER bytes, with full
-    /// TLS 1.2/1.3 handshake signature verification via `aws-lc-rs`.
+    /// Optional exact SHA-256 fingerprint of the peer leaf certificate's DER bytes, or of the
+    /// leaf's `SubjectPublicKeyInfo` DER (the pairing URI's `tls_pin`), with full TLS 1.2/1.3
+    /// handshake signature verification via `aws-lc-rs`.
     pub pinned_cert_der_sha256: Option<[u8; 32]>,
     /// If `true`, offer only `X25519MLKEM768` (default `false`: PQ preferred, classical fallback).
     pub require_pq_only: bool,
@@ -155,8 +160,10 @@ impl ServerCertVerifier for PinnedCertVerifier {
         _ocsp_response: &[u8],
         _now: UnixTime,
     ) -> Result<ServerCertVerified, rustls::Error> {
-        let digest = sha256_der(end_entity.as_ref());
-        if digest == self.expected_sha256 {
+        let leaf = end_entity.as_ref();
+        let spki_matches =
+            leaf_spki_der(leaf).is_some_and(|spki| sha256_der(spki) == self.expected_sha256);
+        if sha256_der(leaf) == self.expected_sha256 || spki_matches {
             Ok(ServerCertVerified::assertion())
         } else {
             Err(rustls::Error::InvalidCertificate(
@@ -219,6 +226,7 @@ pub struct DirectHttpsConnector {
     addr: String,
     server_name: ServerName<'static>,
     tls: Arc<ClientConfig>,
+    binding: Option<TailnetBinding>,
 }
 
 impl std::fmt::Debug for DirectHttpsConnector {
@@ -226,11 +234,34 @@ impl std::fmt::Debug for DirectHttpsConnector {
         f.debug_struct("DirectHttpsConnector")
             .field("addr", &self.addr)
             .field("server_name", &self.server_name)
+            .field("binding", &self.binding)
             .finish_non_exhaustive()
     }
 }
 
 impl DirectHttpsConnector {
+    /// Binds every request on every TLS 1.3 session this connector opens to `key` (Tailnet
+    /// dual evidence: `X-Sw-Client-Key-Id`, `X-Sw-Client-Spki`, `X-Sw-Client-Timestamp`,
+    /// `X-Sw-Client-Bind-Sig` over the `EXPORTER-sw-tailnet-client-v1` keying material),
+    /// timestamped by `clock`. A session that negotiates TLS 1.2 is refused.
+    #[must_use]
+    pub fn with_tailnet_binding(mut self, key: ControllerKey, clock: Arc<dyn HostClock>) -> Self {
+        self.binding = Some(TailnetBinding { key, clock });
+        self
+    }
+
+    /// As [`Self::with_tailnet_binding`] on the system clock.
+    #[must_use]
+    pub fn with_controller_key(self, key: ControllerKey) -> Self {
+        self.with_tailnet_binding(key, Arc::new(SystemClock))
+    }
+
+    /// The controller key requests are bound to, if any.
+    #[must_use]
+    pub fn controller_key(&self) -> Option<&ControllerKey> {
+        self.binding.as_ref().map(|b| &b.key)
+    }
+
     /// Builds a validated HTTPS connector. Fails closed unless either `root_certs_der` or
     /// `pinned_cert_der_sha256` is configured.
     pub fn new(config: DirectHttpsConfig) -> Result<Self, RemoteError> {
@@ -276,6 +307,7 @@ impl DirectHttpsConnector {
             addr: config.addr,
             server_name,
             tls: Arc::new(tls),
+            binding: None,
         })
     }
 
@@ -289,12 +321,14 @@ impl DirectHttpsConnector {
 /// Active TLS stream over a blocking [`TcpStream`] implementing [`ClientStream`].
 pub struct DirectHttpsStream {
     inner: StreamOwned<ClientConnection, TcpStream>,
+    binder: Option<RequestBinder>,
 }
 
 impl std::fmt::Debug for DirectHttpsStream {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DirectHttpsStream")
             .field("peer_addr", &self.inner.sock.peer_addr().ok())
+            .field("tailnet_bound", &self.binder.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -307,7 +341,14 @@ impl Read for DirectHttpsStream {
 
 impl Write for DirectHttpsStream {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.inner.write(buf)
+        match &mut self.binder {
+            None => self.inner.write(buf),
+            Some(binder) => {
+                let wire = binder.feed(buf)?;
+                self.inner.write_all(&wire)?;
+                Ok(buf.len())
+            }
+        }
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -363,8 +404,24 @@ impl StreamConnector for DirectHttpsConnector {
         while conn.is_handshaking() {
             conn.complete_io(&mut tcp)?;
         }
+        let binder = match &self.binding {
+            None => None,
+            Some(binding) => {
+                if conn.protocol_version() != Some(rustls::ProtocolVersion::TLSv1_3) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "Tailnet channel binding needs TLS 1.3",
+                    ));
+                }
+                let exporter = conn
+                    .export_keying_material([0u8; 32], TAILNET_EXPORTER_LABEL, None)
+                    .map_err(io::Error::other)?;
+                Some(RequestBinder::new(binding.clone(), exporter))
+            }
+        };
         Ok(Box::new(DirectHttpsStream {
             inner: StreamOwned::new(conn, tcp),
+            binder,
         }))
     }
 

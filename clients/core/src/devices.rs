@@ -5,8 +5,12 @@
 
 use serde_json::json;
 
+use crate::Core;
 use crate::core::Inner;
 use crate::error::{CoreError, Result};
+use crate::seat_auth::{
+    IrohMediaEndpoints, SeatLockdownRequest, SeatPairRedeemRequest, SeatSessionRequest,
+};
 
 impl Inner {
     /// Returns the raw JSON snapshot from `GET /v1/devices/seats` (`{ local, peers }`).
@@ -143,6 +147,224 @@ impl Inner {
             Some(body.as_bytes()),
             &[],
         )
+    }
+}
+
+/// The capture sources a seat screen session may ask for.
+const SEAT_SOURCE_MODES: [&str; 3] = ["auto", "display", "virtual"];
+
+/// A Wave 6 zero-trust screen start on one seat: the signed request travels with it, and
+/// the host's `swd` verifies it against the controller's grant before any offer is made.
+#[derive(Clone, Debug, Default, PartialEq, Eq, uniffi::Record)]
+pub struct SeatScreenStart {
+    /// The host daemon (`"local"` for this one).
+    pub target_daemon: String,
+    /// The seat on that daemon (`host`, or `machine:<name>`).
+    pub target_seat: String,
+    /// `auto`, `display` or `virtual`.
+    pub source_mode: String,
+    /// Whether the viewer drives input.
+    pub interactive: bool,
+    pub seat_request: SeatSessionRequest,
+    pub viewer_iroh: Option<IrohMediaEndpoints>,
+}
+
+/// The `POST /v1/devices/screen/start` body for a signed seat screen start.
+pub(crate) fn seat_screen_start_body(start: &SeatScreenStart) -> Result<serde_json::Value> {
+    let invalid = |detail: String| CoreError::Invalid { detail };
+    if start.target_daemon.trim().is_empty() || start.target_seat.trim().is_empty() {
+        return Err(invalid(
+            "target_daemon and target_seat must not be empty".into(),
+        ));
+    }
+    if !SEAT_SOURCE_MODES.contains(&start.source_mode.as_str()) {
+        return Err(invalid(format!(
+            "source_mode {:?} must be auto, display or virtual",
+            start.source_mode
+        )));
+    }
+    let req = &start.seat_request;
+    if req.target_daemon != start.target_daemon || req.target_seat != start.target_seat {
+        return Err(invalid(
+            "the signed seat request names a different daemon or seat".into(),
+        ));
+    }
+    if start.interactive && !req.requested_caps.input {
+        return Err(invalid(
+            "an interactive start needs a seat request that asks for input".into(),
+        ));
+    }
+    req.verify(None)?;
+    let mut payload = json!({
+        "peer": start.target_daemon,
+        "seat": start.target_seat,
+        "source_mode": start.source_mode,
+        "allow_input": start.interactive,
+        "permissions": if start.interactive { "interactive" } else { "view_only" },
+        "seat_request": req,
+    });
+    // The signed pins are the Seat v2 viewer node IDs `swd` holds an enrolled remote client to:
+    // the viewer dials the host, pinned to both its control and media keys.
+    if !req.viewer_vo_pin.trim().is_empty() && !req.viewer_vi_pin.trim().is_empty() {
+        payload["viewer_node_id"] = json!(req.viewer_vo_pin);
+        payload["viewer_media_node_id"] = json!(req.viewer_vi_pin);
+        payload["pin_scheme"] = json!("spki_der_sha256_v2");
+        payload["direction"] = json!("viewer_dials_host");
+    }
+    if let Some(viewer) = &start.viewer_iroh {
+        viewer.validate()?;
+        payload["viewer_iroh"] = json!(viewer);
+    }
+    Ok(payload)
+}
+
+/// Parses `raw` as a JSON object for a seat custody route.
+fn json_object(raw: &str, what: &str) -> Result<serde_json::Value> {
+    let value: serde_json::Value = serde_json::from_str(raw).map_err(|e| CoreError::Invalid {
+        detail: format!("{what} must be a JSON object: {e}"),
+    })?;
+    if !value.is_object() {
+        return Err(CoreError::Invalid {
+            detail: format!("{what} must be a JSON object"),
+        });
+    }
+    Ok(value)
+}
+
+impl Inner {
+    /// `GET /v1/devices/seat/list`: this host's seats, grants and lockdown state.
+    pub fn devices_seat_list_json(&self) -> Result<String> {
+        self.devices_call("GET", "/v1/devices/seat/list", None, &[])
+    }
+
+    /// `POST /v1/devices/seat/{op}` with a JSON object body.
+    fn devices_seat_post(&self, op: &str, body: &serde_json::Value) -> Result<String> {
+        let target = format!("/v1/devices/seat/{op}");
+        let body = body.to_string();
+        self.devices_call("POST", &target, Some(body.as_bytes()), &[])
+    }
+
+    /// `POST /v1/devices/seat/grant`: binds a `p256:` controller (or a daemon) to a seat.
+    pub fn devices_seat_grant_json(&self, req_json: &str) -> Result<String> {
+        self.devices_seat_post("grant", &json_object(req_json, "a seat grant")?)
+    }
+
+    /// `POST /v1/devices/seat/revoke`: revokes a grant by ID or principal.
+    pub fn devices_seat_revoke_json(&self, req_json: &str) -> Result<String> {
+        self.devices_seat_post("revoke", &json_object(req_json, "a seat revoke")?)
+    }
+
+    /// `POST /v1/devices/seat/pair`: mints a single-use `sw://pair?...` URI.
+    pub fn devices_seat_pair_json(&self, req_json: &str) -> Result<String> {
+        self.devices_seat_post("pair", &json_object(req_json, "a seat pair request")?)
+    }
+
+    /// `POST /v1/devices/seat/redeem`: redeems a pairing token with a signed body.
+    pub fn devices_seat_redeem_json(&self, req_json: &str) -> Result<String> {
+        let body = json_object(req_json, "a seat redeem")?;
+        if let Ok(signed) = serde_json::from_value::<SeatPairRedeemRequest>(body.clone()) {
+            signed.verify()?;
+        }
+        self.devices_seat_post("redeem", &body)
+    }
+
+    /// `POST /v1/devices/seat/lockdown` (`{"locked": locked}`): `true` tears down every
+    /// session and revokes every unattended lease; `false` clears the lockdown.
+    pub fn devices_seat_lockdown_json(&self, locked: bool) -> Result<String> {
+        self.devices_seat_post("lockdown", &json!({ "locked": locked }))
+    }
+
+    /// `POST /v1/devices/seat/lockdown` with a remote controller's signed engage.
+    pub fn devices_seat_lockdown_signed_json(
+        &self,
+        signed: &SeatLockdownRequest,
+    ) -> Result<String> {
+        signed.verify()?;
+        let body = serde_json::to_value(signed).map_err(|e| CoreError::Invalid {
+            detail: format!("the signed lockdown does not encode: {e}"),
+        })?;
+        self.devices_seat_post("lockdown", &body)
+    }
+
+    /// `POST /v1/devices/screen/start` with caller-built parameters that carry a signed
+    /// `seat_request`, checked here before it is sent.
+    pub fn devices_screen_start_signed_json(&self, params_json: &str) -> Result<String> {
+        let body = json_object(params_json, "signed screen start parameters")?;
+        let req = body.get("seat_request").ok_or_else(|| CoreError::Invalid {
+            detail: "signed screen start parameters need a seat_request".into(),
+        })?;
+        let req: SeatSessionRequest =
+            serde_json::from_value(req.clone()).map_err(|e| CoreError::Invalid {
+                detail: format!("seat_request is not a SeatSessionRequest: {e}"),
+            })?;
+        req.verify(None)?;
+        let body = body.to_string();
+        self.devices_call(
+            "POST",
+            "/v1/devices/screen/start",
+            Some(body.as_bytes()),
+            &[],
+        )
+    }
+
+    /// `POST /v1/devices/screen/start` for a signed seat screen start.
+    pub fn devices_screen_start_seat(&self, start: &SeatScreenStart) -> Result<String> {
+        let body = seat_screen_start_body(start)?.to_string();
+        self.devices_call(
+            "POST",
+            "/v1/devices/screen/start",
+            Some(body.as_bytes()),
+            &[],
+        )
+    }
+}
+
+#[uniffi::export]
+impl Core {
+    /// Lists this host's seats, grants and lockdown state (`GET /v1/devices/seat/list`).
+    pub fn devices_seat_list_json(&self) -> Result<String> {
+        self.inner.devices_seat_list_json()
+    }
+
+    /// Grants a controller or daemon a seat (`POST /v1/devices/seat/grant`).
+    pub fn devices_seat_grant_json(&self, req_json: String) -> Result<String> {
+        self.inner.devices_seat_grant_json(&req_json)
+    }
+
+    /// Revokes a seat grant (`POST /v1/devices/seat/revoke`).
+    pub fn devices_seat_revoke_json(&self, req_json: String) -> Result<String> {
+        self.inner.devices_seat_revoke_json(&req_json)
+    }
+
+    /// Mints a single-use pairing URI (`POST /v1/devices/seat/pair`).
+    pub fn devices_seat_pair_json(&self, req_json: String) -> Result<String> {
+        self.inner.devices_seat_pair_json(&req_json)
+    }
+
+    /// Redeems a pairing token with a signed body (`POST /v1/devices/seat/redeem`).
+    pub fn devices_seat_redeem_json(&self, req_json: String) -> Result<String> {
+        self.inner.devices_seat_redeem_json(&req_json)
+    }
+
+    /// Locks (`true`) or unlocks (`false`) every seat (`POST /v1/devices/seat/lockdown`).
+    pub fn devices_seat_lockdown_json(&self, locked: bool) -> Result<String> {
+        self.inner.devices_seat_lockdown_json(locked)
+    }
+
+    /// Engages the lockdown as a remote controller, with its signed `sw-seat-lockdown-v1`
+    /// body (`POST /v1/devices/seat/lockdown`).
+    pub fn devices_seat_lockdown_signed_json(&self, signed: SeatLockdownRequest) -> Result<String> {
+        self.inner.devices_seat_lockdown_signed_json(&signed)
+    }
+
+    /// Starts screen sharing with caller-built parameters carrying a signed `seat_request`.
+    pub fn devices_screen_start_signed_json(&self, params_json: String) -> Result<String> {
+        self.inner.devices_screen_start_signed_json(&params_json)
+    }
+
+    /// Starts screen sharing on one seat with a signed seat session request.
+    pub fn devices_screen_start_seat(&self, start: SeatScreenStart) -> Result<String> {
+        self.inner.devices_screen_start_seat(&start)
     }
 }
 
@@ -293,6 +515,30 @@ pub(crate) fn fake_screen(op: &str, raw: &[u8]) -> serde_json::Value {
     })
 }
 
+/// The fake daemon's `/v1/devices/seat/*` routes: each echoes its request as the daemon
+/// would project it.
+#[cfg(feature = "fake-daemon")]
+pub(crate) fn fake_seat(op: &str, raw: &[u8]) -> (u16, serde_json::Value) {
+    let request: serde_json::Value = serde_json::from_slice(raw).unwrap_or_else(|_| json!({}));
+    let body = match op {
+        "list" => json!({ "seats": [{ "seat": "host", "grants": [] }], "locked": false }),
+        "lockdown" => json!({
+            "locked": request.get("locked").and_then(serde_json::Value::as_bool).unwrap_or(true),
+            "sessions_closed": 0,
+            "leases_revoked": 0,
+        }),
+        "pair" => json!({
+            "pair_uri": "sw://pair?daemon=dmn_00000000000000000000000001&token=fake-token",
+            "expires_at_unix_s": 0,
+            "request": request,
+        }),
+        _ => json!({ "ok": true, "op": op, "request": request }),
+    };
+    let mut body = body;
+    body["contract_version"] = json!(crate::session::CONTRACT_VERSION);
+    (200, body)
+}
+
 #[cfg(feature = "fake-daemon")]
 fn fake_refusal(status: u16, code: &str, reason: &str, message: &str) -> (u16, serde_json::Value) {
     let body = json!({
@@ -420,4 +666,81 @@ pub(crate) fn fake_devices_presleep(
         "peers_failed": 0,
     });
     (200, body)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::seat_auth::{
+        ControllerKey, SeatCapabilities, SeatSessionParams, SoftwareP256Identity,
+    };
+
+    fn start(interactive: bool, caps: SeatCapabilities) -> SeatScreenStart {
+        let key = ControllerKey::new(Arc::new(SoftwareP256Identity::generate().unwrap())).unwrap();
+        let seat_request = SeatSessionRequest::sign(
+            &key,
+            SeatSessionParams {
+                target_daemon: "dmn_host".into(),
+                target_seat: "host".into(),
+                requested_caps: caps,
+                viewer_vo_pin: "vo".into(),
+                viewer_vi_pin: "vi".into(),
+                issued_at_unix_s: 1_796_832_000,
+                ttl_s: 60,
+            },
+        )
+        .unwrap();
+        SeatScreenStart {
+            target_daemon: "dmn_host".into(),
+            target_seat: "host".into(),
+            source_mode: "auto".into(),
+            interactive,
+            seat_request,
+            viewer_iroh: Some(IrohMediaEndpoints {
+                vo_endpoint_id: "vo-id".into(),
+                vi_endpoint_id: "vi-id".into(),
+                relay_urls: vec!["https://relay.example.org".into()],
+                admission_token: None,
+            }),
+        }
+    }
+
+    #[test]
+    fn seat_screen_start_body_carries_the_signed_request() {
+        let s = start(true, SeatCapabilities::interactive());
+        let body = seat_screen_start_body(&s).unwrap();
+        assert_eq!(body["peer"], "dmn_host");
+        assert_eq!(body["seat"], "host");
+        assert_eq!(body["permissions"], "interactive");
+        assert_eq!(body["seat_request"]["requested_caps"]["input"], true);
+        assert_eq!(body["viewer_iroh"]["vo_endpoint_id"], "vo-id");
+        assert_eq!(body["viewer_node_id"], "vo");
+        assert_eq!(body["viewer_media_node_id"], "vi");
+        assert_eq!(body["pin_scheme"], "spki_der_sha256_v2");
+        assert_eq!(body["direction"], "viewer_dials_host");
+        let back: SeatSessionRequest =
+            serde_json::from_value(body["seat_request"].clone()).unwrap();
+        back.verify(None).unwrap();
+    }
+
+    #[test]
+    fn seat_screen_start_body_refuses_mismatches() {
+        assert!(seat_screen_start_body(&start(true, SeatCapabilities::view_only())).is_err());
+        let mut other_seat = start(false, SeatCapabilities::view_only());
+        other_seat.target_seat = "machine:dev".into();
+        assert!(seat_screen_start_body(&other_seat).is_err());
+        let mut bad_mode = start(false, SeatCapabilities::view_only());
+        bad_mode.source_mode = "physical_display".into();
+        assert!(seat_screen_start_body(&bad_mode).is_err());
+        let mut n0 = start(false, SeatCapabilities::view_only());
+        if let Some(v) = n0.viewer_iroh.as_mut() {
+            v.relay_urls = vec!["https://euw1-1.relay.iroh.network".into()];
+        }
+        assert!(seat_screen_start_body(&n0).is_err());
+        let mut tampered = start(false, SeatCapabilities::view_only());
+        tampered.seat_request.nonce = "0".repeat(32);
+        assert!(seat_screen_start_body(&tampered).is_err());
+    }
 }

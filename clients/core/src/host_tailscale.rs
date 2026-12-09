@@ -46,6 +46,9 @@ pub(crate) fn fake_ephemeral_route(
         ("POST", ["v1", "devices", "screen", op @ ("start" | "stop")]) => {
             Some((200, crate::devices::fake_screen(op, body)))
         }
+        ("GET" | "POST", ["v1", "devices", "seat", op]) => {
+            Some(crate::devices::fake_seat(op, body))
+        }
         ("GET", ["v1", "devices", "status"]) => Some(crate::devices::fake_devices_status(headers)),
         ("POST", ["v1", "devices", "presleep"]) => {
             Some(crate::devices::fake_devices_presleep(headers, body))

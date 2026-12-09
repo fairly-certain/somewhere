@@ -18,17 +18,10 @@ use iroh::endpoint::{
 use iroh::{EndpointAddr, RelayMap, RelayMode, RelayUrl, SecretKey};
 use rustls::crypto::CryptoProvider;
 use rustls::crypto::aws_lc_rs::{self, kx_group};
+use sw_client_core::seat_auth::{RelayDescriptor, SeatAuthError, is_public_n0_relay_host};
 
 use crate::ALPN_SW_CLIENT_V1;
 use crate::lifecycle::DEFAULT_NETWORK_CHANGE_DEBOUNCE;
-
-/// Public n0 domains refused by default under [`RemoteRelayPolicy::Custom`].
-const FORBIDDEN_PUBLIC_N0_SUFFIXES: &[&str] = &[
-    "relay.iroh.network",
-    "iroh.network",
-    "iroh.link",
-    "n0.computer",
-];
 
 /// Default per-connection QUIC bidirectional stream ceiling for mobile clients.
 pub const DEFAULT_MAX_CONCURRENT_BIDI_STREAMS: u32 = 128;
@@ -67,11 +60,36 @@ impl RemoteRelayPolicy {
         }
     }
 
+    /// The policy a [`RelayDescriptor`] names, after the shared sovereignty check
+    /// (`*.iroh.network`, `*.iroh.link`, `*.n0.computer` refused; https only, or http to
+    /// loopback when `allow_insecure_loopback`). An empty descriptor is `Disabled`.
+    pub fn from_descriptor(
+        relay: &RelayDescriptor,
+        allow_insecure_loopback: bool,
+    ) -> Result<Self, RemoteError> {
+        relay
+            .validate(allow_insecure_loopback)
+            .map_err(|e| seat_auth_relay_error(e, relay))?;
+        Self::parse_custom_list(&relay.urls.join(","))
+    }
+
     /// Validates this policy and converts it into an `iroh` [`RelayMode`].
     pub fn into_relay_mode(
         &self,
         allow_public_n0_override: bool,
         allow_insecure_loopback: bool,
+    ) -> Result<RelayMode, RemoteError> {
+        self.into_relay_mode_with_token(allow_public_n0_override, allow_insecure_loopback, None)
+    }
+
+    /// As [`Self::into_relay_mode`], sending `admission_token` to every relay as
+    /// `Authorization: Bearer` on the relay's WebSocket upgrade (the operator's front door,
+    /// `fc-edge` or Caddy, checks it).
+    pub fn into_relay_mode_with_token(
+        &self,
+        allow_public_n0_override: bool,
+        allow_insecure_loopback: bool,
+        admission_token: Option<&str>,
     ) -> Result<RelayMode, RemoteError> {
         match self {
             Self::Disabled => Ok(RelayMode::Disabled),
@@ -82,23 +100,34 @@ impl RemoteRelayPolicy {
                 for url in urls {
                     validate_relay_url(url, allow_public_n0_override, allow_insecure_loopback)?;
                 }
-                Ok(RelayMode::Custom(RelayMap::from_iter(urls.iter().cloned())))
+                let map = RelayMap::from_iter(urls.iter().cloned());
+                Ok(RelayMode::Custom(match admission_token {
+                    Some(token) => map.with_auth_token(token),
+                    None => map,
+                }))
             }
         }
     }
 }
 
 /// Returns `true` if `host` belongs to a public n0 relay or discovery domain
-/// (`*.relay.iroh.network`, `*.iroh.network`, `*.iroh.link`, `*.n0.computer`).
+/// (`*.relay.iroh.network`, `*.iroh.network`, `*.iroh.link`, `*.n0.computer`): the one
+/// blocklist `sw-client-core`'s [`RelayDescriptor::validate`] enforces too.
 #[must_use]
 pub fn is_public_n0_domain(host: &str) -> bool {
-    let normalized = host.trim().trim_end_matches('.').to_ascii_lowercase();
-    FORBIDDEN_PUBLIC_N0_SUFFIXES.iter().any(|suffix| {
-        normalized == *suffix
-            || normalized
-                .strip_suffix(suffix)
-                .is_some_and(|prefix| prefix.ends_with('.'))
-    })
+    is_public_n0_relay_host(host)
+}
+
+fn seat_auth_relay_error(err: SeatAuthError, relay: &RelayDescriptor) -> RemoteError {
+    match err {
+        SeatAuthError::Sovereignty { url, host } => {
+            RemoteError::PublicN0RelayForbidden { url, host }
+        }
+        other => RemoteError::InvalidRelayUrl {
+            url: relay.urls.join(","),
+            message: other.to_string(),
+        },
+    }
 }
 
 fn is_loopback_host(host: &str) -> bool {
@@ -165,6 +194,10 @@ pub struct RemoteClientConfig {
     pub connect_timeout: Duration,
     /// Trailing-edge debounce window for native mobile network callbacks.
     pub network_change_debounce: Duration,
+    /// Bearer admission token sent to every configured relay (from a [`RelayDescriptor`]).
+    pub relay_admission_token: Option<String>,
+    /// The relay set's region label, for diagnostics.
+    pub relay_region: Option<String>,
 }
 
 impl std::fmt::Debug for RemoteClientConfig {
@@ -191,6 +224,11 @@ impl std::fmt::Debug for RemoteClientConfig {
             .field("keep_alive_interval", &self.keep_alive_interval)
             .field("connect_timeout", &self.connect_timeout)
             .field("network_change_debounce", &self.network_change_debounce)
+            .field(
+                "has_relay_admission_token",
+                &self.relay_admission_token.is_some(),
+            )
+            .field("relay_region", &self.relay_region)
             .finish()
     }
 }
@@ -213,6 +251,32 @@ impl RemoteClientConfig {
             keep_alive_interval: Some(DEFAULT_KEEP_ALIVE_INTERVAL),
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             network_change_debounce: DEFAULT_NETWORK_CHANGE_DEBOUNCE,
+            relay_admission_token: None,
+            relay_region: None,
+        }
+    }
+
+    /// Applies a sovereign [`RelayDescriptor`]: its URLs become the relay policy (refusing
+    /// public n0 domains), its admission token rides every relay handshake.
+    pub fn with_relay_descriptor(mut self, relay: &RelayDescriptor) -> Result<Self, RemoteError> {
+        self.relay_policy =
+            RemoteRelayPolicy::from_descriptor(relay, self.allow_insecure_loopback_relay)?;
+        self.relay_admission_token = relay.admission_token.clone();
+        self.relay_region = relay.region.clone();
+        Ok(self)
+    }
+
+    /// The relay set as a [`RelayDescriptor`].
+    #[must_use]
+    pub fn relay_descriptor(&self) -> RelayDescriptor {
+        let urls = match &self.relay_policy {
+            RemoteRelayPolicy::Disabled => Vec::new(),
+            RemoteRelayPolicy::Custom(urls) => urls.iter().map(ToString::to_string).collect(),
+        };
+        RelayDescriptor {
+            urls,
+            admission_token: self.relay_admission_token.clone(),
+            region: self.relay_region.clone(),
         }
     }
 
@@ -280,9 +344,10 @@ pub fn pq_crypto_provider(pq_only: bool) -> Arc<CryptoProvider> {
 /// [`Builder::empty`], enforcing zero n0 discovery/relays, `portmapper` disabled,
 /// `max_tls_tickets(0)` (no 0-RTT), and `X25519MLKEM768` first on `aws-lc-rs`.
 pub async fn build_mobile_endpoint(config: &RemoteClientConfig) -> Result<Endpoint, RemoteError> {
-    let relay_mode = config.relay_policy.into_relay_mode(
+    let relay_mode = config.relay_policy.into_relay_mode_with_token(
         config.allow_public_n0_override,
         config.allow_insecure_loopback_relay,
+        config.relay_admission_token.as_deref(),
     )?;
     let has_custom_relay = matches!(config.relay_policy, RemoteRelayPolicy::Custom(_));
 
@@ -370,6 +435,54 @@ mod tests {
             RemoteRelayPolicy::Custom(vec![http_url]).into_relay_mode(false, false),
             Err(RemoteError::InvalidRelayUrl { .. })
         ));
+    }
+
+    #[test]
+    fn relay_descriptor_drives_policy_token_and_blocklist() {
+        let target = EndpointAddr::new(SecretKey::from_bytes(&[5u8; 32]).public());
+        let relay = RelayDescriptor {
+            urls: vec!["https://relay-eu.corp.example.com".into()],
+            admission_token: Some("adm_123".into()),
+            region: Some("eu-west".into()),
+        };
+        let cfg = RemoteClientConfig::new(target.clone())
+            .with_relay_descriptor(&relay)
+            .expect("sovereign relay accepted");
+        assert!(matches!(cfg.relay_policy, RemoteRelayPolicy::Custom(ref u) if u.len() == 1));
+        assert_eq!(cfg.relay_admission_token.as_deref(), Some("adm_123"));
+        assert!(!format!("{cfg:?}").contains("adm_123"));
+        let back = cfg.relay_descriptor();
+        assert_eq!(back.admission_token, relay.admission_token);
+        assert_eq!(back.region, relay.region);
+        let mode = cfg
+            .relay_policy
+            .into_relay_mode_with_token(false, false, Some("adm_123"))
+            .expect("mode");
+        let RelayMode::Custom(map) = mode else {
+            panic!("custom relay mode expected");
+        };
+        let url: RelayUrl = "https://relay-eu.corp.example.com".parse().expect("url");
+        assert_eq!(
+            map.get(&url).and_then(|c| c.auth_token.clone()).as_deref(),
+            Some("adm_123")
+        );
+
+        for bad in [
+            "https://euw1-1.relay.iroh.network",
+            "https://relay.n0.computer",
+        ] {
+            let err = RemoteClientConfig::new(target.clone())
+                .with_relay_descriptor(&RelayDescriptor::from_csv(bad))
+                .expect_err("n0 refused");
+            assert!(
+                matches!(err, RemoteError::PublicN0RelayForbidden { .. }),
+                "{bad}: {err}"
+            );
+        }
+        let empty = RemoteClientConfig::new(target)
+            .with_relay_descriptor(&RelayDescriptor::default())
+            .expect("empty descriptor disables relays");
+        assert_eq!(empty.relay_policy, RemoteRelayPolicy::Disabled);
     }
 
     #[test]
