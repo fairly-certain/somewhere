@@ -1164,12 +1164,12 @@ func TestOfflineBundleStoreSecurityCanonicalStateRootAndPointerValidation(t *tes
 		t.Fatalf(".previous was corrupted during damaged-active repair: got %q, want v1 bytes", string(prevExe))
 	}
 
-	// P1 #6: missing bundle.sig in active v2 MUST also be treated as damaged so upgrading to v3
-	// never rotates the broken v2 over the intact v1 .previous backup.
+	// P1 #6: a damaged, non-empty bundle.sig in active v2 MUST fail cryptographic verification
+	// so upgrading to v3 never rotates the broken v2 over the intact v1 .previous backup.
 	if err := os.Chmod(filepath.Join(stateBundleDir, v2Hex, bundleSignature), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Remove(filepath.Join(stateBundleDir, v2Hex, bundleSignature)); err != nil {
+	if err := os.WriteFile(filepath.Join(stateBundleDir, v2Hex, bundleSignature), []byte("-----BEGIN SSH SIGNATURE-----\ncorrupted\n-----END SSH SIGNATURE-----\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	v3 := makeSignedBundleFixture(t, keysDir, "release", "split-pack", "0.3.0", "#!/bin/sh\necho v3\n", true)
@@ -1202,6 +1202,19 @@ func TestOfflineBundleStoreSecurityCanonicalStateRootAndPointerValidation(t *tes
 	}
 	if !bytes.Equal(prevAfterV3, v1.exeBytes) {
 		t.Fatalf(".previous was overwritten by sig-damaged v2: got %q, want v1 bytes", string(prevAfterV3))
+	}
+
+	// P1 #3: offline rollback to an older trusted .previous MUST apply current host config trust
+	// (omitted -> "untrusted"), never restoring the older "trusted" tier.
+	if _, err := runProviderCLI(t, cfgPath, stateSock, t.TempDir(), "provider", "rollback", "split-pack", "--offline"); err != nil {
+		t.Fatalf("offline rollback failed: %v", err)
+	}
+	rolledBackMeta, err := readInstalledMetadataFromDir(filepath.Join(stateBundleDir, v1Hex), "split-pack")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rolledBackMeta.Trust != "untrusted" {
+		t.Fatalf("expected rollback to enforce current host trust=untrusted, got %q", rolledBackMeta.Trust)
 	}
 
 	// P0 #1: file:// fetcher MUST refuse install.json executable path traversal before reading.

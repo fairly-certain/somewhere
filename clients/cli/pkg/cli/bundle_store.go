@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -116,9 +117,10 @@ func dirExists(path string) bool {
 
 // isActiveBundleDirIntact verifies via os.OpenRoot that an active bundle payload
 // directory has intact manifest.json, schemas.json, executable bytes matching
-// install.json's sha256, and (when signed/required) a non-empty bundle.sig so a
-// damaged active payload is never rotated over a healthy .previous backup.
-func isActiveBundleDirIntact(activeDir, bundleID string, meta installedBundleMetadata, requireSig bool) bool {
+// install.json's sha256, and (when signed/untrusted) a cryptographically valid bundle.sig
+// verified against signersPath (when provided), so a damaged active payload is never
+// rotated over a healthy .previous backup.
+func isActiveBundleDirIntact(ctx context.Context, activeDir, bundleID string, meta installedBundleMetadata, requireSig bool, signersPath string) bool {
 	if validateExecutableName(meta.Executable) != nil || strings.TrimSpace(meta.ExecutableSHA256) == "" {
 		return false
 	}
@@ -146,12 +148,28 @@ func isActiveBundleDirIntact(activeDir, bundleID string, meta installedBundleMet
 		return false
 	}
 	sum := sha256.Sum256(exeBytes)
-	if hex.EncodeToString(sum[:]) != strings.ToLower(strings.TrimSpace(meta.ExecutableSHA256)) {
+	actualHex := hex.EncodeToString(sum[:])
+	if actualHex != strings.ToLower(strings.TrimSpace(meta.ExecutableSHA256)) {
 		return false
 	}
 	if requireSig {
 		sigBytes, sigErr := root.ReadFile(bundleSignature)
 		if sigErr != nil || len(strings.TrimSpace(string(sigBytes))) == 0 {
+			return false
+		}
+		if strings.TrimSpace(signersPath) != "" {
+			stmt, stmtErr := bundleStatement(manifestBytes, schemasBytes, actualHex)
+			if stmtErr != nil {
+				return false
+			}
+			principal, verErr := verifyBundleBytes(ctx, activeDir, sigBytes, signersPath, stmt)
+			if verErr != nil {
+				return false
+			}
+			if meta.Signer != "" && principal != meta.Signer {
+				return false
+			}
+		} else if !strings.Contains(string(sigBytes), "BEGIN SSH SIGNATURE") {
 			return false
 		}
 	}
@@ -424,15 +442,16 @@ func writeFileAtomicInRoot(root *os.Root, name string, data []byte, mode os.File
 }
 
 // writeBundleClassSidecar atomically writes the mutable class promotion record
-// outside the immutable generation payload directory, confined strictly inside
-// os.OpenRoot(bundleDir)/.classes (eliminating path-based symlink TOCTOU).
+// outside the immutable generation payload directory, anchored through an already-open
+// parent store os.Root -> bundle os.Root -> .classes os.Root (zero path-based TOCTOU).
 func writeBundleClassSidecar(bundleDir, genDigest string, rec bundleClassRecord) error {
 	hexPart, err := generationDigestHex(genDigest)
 	if err != nil {
 		return err
 	}
 	cleanBundle := filepath.Clean(bundleDir)
-	if err := rejectSymlinkDir(cleanBundle); err != nil {
+	bundleBase := filepath.Base(cleanBundle)
+	if err := validateBundleID(bundleBase); err != nil {
 		return err
 	}
 	bytes, err := json.MarshalIndent(rec, "", "  ")
@@ -440,9 +459,19 @@ func writeBundleClassSidecar(bundleDir, genDigest string, rec bundleClassRecord)
 		return err
 	}
 	bytes = append(bytes, '\n')
-	bundleRoot, err := os.OpenRoot(cleanBundle)
+	storeRoot, err := os.OpenRoot(filepath.Dir(cleanBundle))
 	if err != nil {
 		return err
+	}
+	defer func() { _ = storeRoot.Close() }()
+	if info, statErr := storeRoot.Lstat(bundleBase); statErr != nil {
+		return statErr
+	} else if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return clierror.New("SW_BUNDLE_INVALID", fmt.Sprintf("refusing symlink bundle path %s", cleanBundle))
+	}
+	bundleRoot, err := storeRoot.OpenRoot(bundleBase)
+	if err != nil {
+		return clierror.New("SW_BUNDLE_INVALID", fmt.Sprintf("open bundle directory %q", cleanBundle)).WithCause(err)
 	}
 	defer func() { _ = bundleRoot.Close() }()
 	if info, statErr := bundleRoot.Lstat(bundleClassesDir); statErr == nil {
@@ -563,6 +592,24 @@ func commitContentAddressedBundle(
 	files map[string]bundleFileSpec,
 	preservePrevious bool,
 ) (bool, error) {
+	return commitContentAddressedBundleWithSigners(
+		context.Background(),
+		"",
+		bundleDir,
+		bundleID,
+		genDigest,
+		exeName,
+		files,
+		preservePrevious,
+	)
+}
+
+func commitContentAddressedBundleWithSigners(
+	ctx context.Context,
+	signersPath, bundleDir, bundleID, genDigest, exeName string,
+	files map[string]bundleFileSpec,
+	preservePrevious bool,
+) (bool, error) {
 	if err := validateBundleID(bundleID); err != nil {
 		return false, err
 	}
@@ -587,13 +634,16 @@ func commitContentAddressedBundle(
 	var activeGen string
 	var activeExe string
 	activePayloadIntact := false
+	var activeMeta installedBundleMetadata
+	var activeRequireSig bool
 	if hasActive {
 		if meta, metaErr := readInstalledMetadataFromDir(activeDir, bundleID); metaErr == nil {
+			activeMeta = meta
 			activeExe = meta.Executable
 			if existing, readErr := lockedBundleFromPayloadDir(activeDir, bundleID, "", ""); readErr == nil {
 				activeGen = existing.BundleGeneration
-				requireSig := len(files[bundleSignature].data) > 0 || strings.TrimSpace(meta.Signer) != ""
-				activePayloadIntact = isActiveBundleDirIntact(activeDir, bundleID, meta, requireSig)
+				activeRequireSig = strings.TrimSpace(meta.Signer) != "" || meta.Trust == "untrusted"
+				activePayloadIntact = isActiveBundleDirIntact(ctx, activeDir, bundleID, meta, activeRequireSig, signersPath)
 			}
 		}
 	}
@@ -629,13 +679,19 @@ func commitContentAddressedBundle(
 			if activeDir == bundleDir && activeGen != "" {
 				if oldHex, hexErr := generationDigestHex(activeGen); hexErr == nil && oldHex != digestHex {
 					oldGenDir := filepath.Join(bundleDir, oldHex)
-					if !fileExists(filepath.Join(oldGenDir, "manifest.json")) {
+					if !isActiveBundleDirIntact(ctx, oldGenDir, bundleID, activeMeta, activeRequireSig, signersPath) {
 						oldTmp := filepath.Join(bundleDir, fmt.Sprintf(".%s.tmp", oldHex))
 						removeDirForce(oldTmp)
-						if err := writeImmutablePayloadDir(oldTmp, activeExe, priorFiles); err == nil {
-							_ = renameBundleDir(oldTmp, oldGenDir)
-						} else {
+						if err := writeImmutablePayloadDir(oldTmp, activeExe, priorFiles); err != nil {
 							removeDirForce(oldTmp)
+							removeDirForce(prevNext)
+							return false, err
+						}
+						removeDirForce(oldGenDir)
+						if err := renameBundleDir(oldTmp, oldGenDir); err != nil {
+							removeDirForce(oldTmp)
+							removeDirForce(prevNext)
+							return false, err
 						}
 					}
 				}

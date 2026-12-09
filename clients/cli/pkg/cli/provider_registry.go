@@ -1191,7 +1191,9 @@ func updateBundleOffline(
 		promotedClass = &classRec
 	}
 
-	previousPreserved, err := commitContentAddressedBundle(
+	previousPreserved, err := commitContentAddressedBundleWithSigners(
+		ctx,
+		signersPath,
 		bundleDir,
 		bundleID,
 		genDigest,
@@ -1306,7 +1308,31 @@ func rollbackBundleOffline(ctx context.Context, bundlesRoot, cfgDir, cfgPath str
 	if err != nil {
 		return moduleUpgradeResult{}, err
 	}
-	if _, err := commitContentAddressedBundle(
+	// Apply current host config trust tier (Option A) so rolling back to an older
+	// trusted .previous can never undo a host trust downgrade.
+	desired := cfg.Bundles[bundleID]
+	hostTrust := desired.EffectiveTrust()
+	prevLocked.Trust = hostTrust
+	installMap := map[string]any{}
+	if instSpec, ok := restoredFiles["install.json"]; ok {
+		if err := json.Unmarshal(instSpec.data, &installMap); err != nil {
+			return moduleUpgradeResult{}, clierror.New("SW_MODULE_UPGRADE_ROLLED_BACK", fmt.Sprintf(".previous install.json invalid: %v", err)).WithCause(err)
+		}
+	}
+	installMap["executable"] = prevMeta.Executable
+	installMap["executable_sha256"] = prevMeta.ExecutableSHA256
+	installMap["trust"] = hostTrust
+	if prevMeta.Signer != "" {
+		installMap["signer"] = prevMeta.Signer
+	}
+	installBytes, err := json.MarshalIndent(installMap, "", "  ")
+	if err != nil {
+		return moduleUpgradeResult{}, err
+	}
+	restoredFiles["install.json"] = bundleFileSpec{data: append(installBytes, '\n'), mode: 0o444}
+	if _, err := commitContentAddressedBundleWithSigners(
+		ctx,
+		filepath.Join(cfgDir, bundleSigners),
 		bundleDir,
 		bundleID,
 		prevLocked.BundleGeneration,
@@ -1316,7 +1342,7 @@ func rollbackBundleOffline(ctx context.Context, bundlesRoot, cfgDir, cfgPath str
 	); err != nil {
 		return moduleUpgradeResult{}, err
 	}
-	if classSpec, ok := restoredFiles[bundleClassFile]; ok {
+	if classSpec, ok := restoredFiles[bundleClassFile]; ok && hostTrust == "trusted" {
 		var c bundleClassRecord
 		if json.Unmarshal(classSpec.data, &c) == nil && c.Generation == prevLocked.BundleGeneration && c.Class != "" {
 			_ = writeBundleClassSidecar(bundleDir, prevLocked.BundleGeneration, c)
@@ -1324,7 +1350,6 @@ func rollbackBundleOffline(ctx context.Context, bundlesRoot, cfgDir, cfgPath str
 	}
 	removeDirForce(previousDir)
 
-	desired := cfg.Bundles[bundleID]
 	existingLock := config.NewBundlesLock()
 	if loaded, readErr := config.ReadBundlesLock(config.BundlesLockPathBeside(cfgPath)); readErr == nil {
 		existingLock = loaded
@@ -1338,8 +1363,10 @@ func rollbackBundleOffline(ctx context.Context, bundlesRoot, cfgDir, cfgPath str
 	}
 
 	finalClass := "evidence_only"
-	if rec, ok := readBundleClass(bundleDir, prevLocked.BundleGeneration); ok && rec.Class == "authoritative" {
-		finalClass = "authoritative"
+	if hostTrust == "trusted" {
+		if rec, ok := readBundleClass(bundleDir, prevLocked.BundleGeneration); ok && rec.Class == "authoritative" {
+			finalClass = "authoritative"
+		}
 	}
 
 	return moduleUpgradeResult{

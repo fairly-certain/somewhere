@@ -399,7 +399,7 @@ func providerInstallUntrustedWithDaemon(ctx context.Context, out io.Writer, opti
 		bundlesLockMu.Unlock()
 		return lockErr
 	}
-	_, commitErr := commitContentAddressedBundle(into, snap.bundleID, snap.genDigest, snap.executableName, stagedFiles, true)
+	_, commitErr := commitContentAddressedBundleWithSigners(ctx, filepath.Join(config, bundleSigners), into, snap.bundleID, snap.genDigest, snap.executableName, stagedFiles, true)
 	unlockBundle()
 	bundlesLockMu.Unlock()
 	if commitErr != nil {
