@@ -1577,12 +1577,20 @@ async fn round5_p1_8_9_restart_restores_pinned_v1_role_template_when_v2_renames_
     let mut cfg = sw_config::Config::default();
     cfg.contexts
         .insert("ctx-v1".into(), sw_config::ContextConfig::default());
+    cfg.contexts
+        .insert("ctx-v2".into(), sw_config::ContextConfig::default());
     let ctx_map = swd::tickets::TicketContextMap::from_config(&cfg);
     assert!(
         !ctx_map
             .scheduled_contexts(Some(&pre_roles))
             .contains(&ctx_v1),
         "before restoring pins, active v2 (no ticket_role) must NOT schedule ctx-v1"
+    );
+    assert!(
+        !ctx_map
+            .scheduled_contexts(Some(&pre_roles))
+            .contains(&ctx_v2),
+        "before restoring pins, active v2 (no ticket_role) must NOT schedule configured sibling ctx-v2"
     );
     sw_extensions::restore_pinned_roles_from_work(
         &pre_roles,
@@ -1596,17 +1604,18 @@ async fn round5_p1_8_9_restart_restores_pinned_v1_role_template_when_v2_renames_
         vec!["legacy-yt".to_owned()],
         "restore_pinned_roles_from_work must restore ctx-v1 role before schedule calculation"
     );
+    let scheduled_after = ctx_map.scheduled_contexts(Some(&pre_roles));
     assert!(
-        ctx_map
-            .scheduled_contexts(Some(&pre_roles))
-            .contains(&ctx_v1),
+        scheduled_after.contains(&ctx_v1),
         "after restoring pins, scheduled_contexts MUST include ctx-v1"
     );
     assert!(
-        !ctx_map
-            .scheduled_contexts(Some(&pre_roles))
-            .contains(&ctx_v2),
-        "unpinned ctx-v2 must NOT inherit pinned v1 ticket role"
+        !scheduled_after.contains(&ctx_v2),
+        "configured sibling ctx-v2 (no ticket_role on v2, no explicit ticket settings) must NOT be scheduled"
+    );
+    assert!(
+        !scheduled_after.contains(&ContextId::default()),
+        "default Context (no ticket_role on v2, no explicit ticket settings) must NOT be scheduled"
     );
 
     started.daemon.stop();

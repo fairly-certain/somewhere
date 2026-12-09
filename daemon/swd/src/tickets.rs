@@ -156,8 +156,9 @@ impl TicketContextMap {
     }
 
     /// Returns every [`ContextId`] that should run a recurring `tickets.snapshots.observe.v1`
-    /// schedule: any Context with ticket settings, plus all configured Contexts (and default)
-    /// when any `ticket_role` bundle is installed.
+    /// schedule: any Context with explicit ticket settings, plus each configured Context (and
+    /// default) whose effective role templates include a `ticket_role` (so restoring one pinned
+    /// Context's ticket role never schedules unrelated siblings whose active generation dropped it).
     pub fn scheduled_contexts(&self, roles: Option<&sw_extensions::Roles>) -> BTreeSet<ContextId> {
         let mut out: BTreeSet<ContextId> = self
             .per_context
@@ -165,9 +166,14 @@ impl TicketContextMap {
             .filter(|(_, s)| s.is_configured())
             .map(|(c, _)| c.clone())
             .collect();
-        if roles.is_some_and(sw_extensions::Roles::has_any_ticket_role) {
-            out.insert(ContextId::default());
-            out.extend(self.known_contexts.iter().cloned());
+        if let Some(roles) = roles {
+            for ctx in
+                std::iter::once(ContextId::default()).chain(self.known_contexts.iter().cloned())
+            {
+                if !roles.ticket_role_kinds_in(&ctx).is_empty() {
+                    out.insert(ctx);
+                }
+            }
         }
         out
     }

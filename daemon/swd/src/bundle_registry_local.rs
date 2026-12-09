@@ -154,34 +154,12 @@ fn fetch_local_dir_fd(
 }
 
 /// Opens `dir` without following a symlink at its final path component, even when `dir` ends
-/// with trailing slashes (e.g. `file:///tmp/link/`), by opening the parent directory first and
-/// using `openat(..., O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)` on the basename.
+/// with trailing slashes (e.g. `file:///tmp/link/`), by stripping trailing slashes via
+/// `Path::components` and opening the normalized path directly with
+/// `O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` (preserving compatibility with
+/// searchable-only `0o111` parent directories).
 fn open_dir_nofollow(dir: &Path, label: &str) -> Result<rustix::fd::OwnedFd, FetchError> {
-    // Strip trailing slashes via Path::components so `file:///tmp/link/` resolves basename `link`
-    // under parent `/tmp` instead of passing `link/` to open() (which would follow `link`).
     let normalized: std::path::PathBuf = dir.components().collect();
-    if let (Some(parent), Some(name)) = (normalized.parent(), normalized.file_name())
-        && !parent.as_os_str().is_empty()
-    {
-        let parent_fd = open(
-            parent,
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-        .map_err(|e| FetchError::FetchFailed(format!("{}: {label}: {e}", dir.display())))?;
-        return openat(
-            &parent_fd,
-            name,
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-        .map_err(|e| {
-            FetchError::FetchFailed(format!(
-                "{}: {label} must be a real directory, not a symlink: {e}",
-                dir.display()
-            ))
-        });
-    }
     open(
         &normalized,
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
@@ -270,19 +248,44 @@ mod tests {
         let symlink_root = dir.path().join("bundle-link");
         std::os::unix::fs::symlink(&bundle_dir, &symlink_root).expect("symlink root");
 
-        // Populate a complete valid bundle payload inside `outside_bundle/1.0.0/` so traversal
-        // WOULD succeed if any directory open followed a symlink!
+        // Helper writing a complete, valid fetchable bundle payload into `dst`.
+        let write_valid_payload = |dst: &Path| {
+            let exe = b"#!/bin/sh\necho ok\n";
+            let exe_sha = sha256_hex(exe);
+            std::fs::create_dir_all(dst).expect("mkdir payload");
+            std::fs::write(dst.join(MANIFEST), r#"{"bundle":"b","version":"1.0.0"}"#)
+                .expect("manifest");
+            std::fs::write(dst.join(SCHEMAS), "{}").expect("schemas");
+            std::fs::write(
+                dst.join(INSTALL),
+                format!(
+                    r#"{{"executable":"run","executable_sha256":"{exe_sha}","trust":"trusted"}}"#
+                ),
+            )
+            .expect("install");
+            std::fs::write(dst.join("run"), exe).expect("exe");
+        };
+
+        // Populate complete valid payloads in BOTH `bundle_dir` and `outside_bundle/1.0.0/` so
+        // real-path fetches succeed AND every symlink test proves directory-open refusal!
+        write_valid_payload(&bundle_dir);
         let outside_bundle = dir.path().join("escaped-bundle");
         let outside_ver = outside_bundle.join("1.0.0");
-        std::fs::create_dir_all(&outside_ver).expect("mkdir escaped");
-        std::fs::write(
-            outside_ver.join(MANIFEST),
-            r#"{"bundle":"b","version":"1.0.0"}"#,
-        )
-        .expect("manifest");
-        std::fs::write(outside_ver.join(SCHEMAS), "{}").expect("schemas");
-        std::fs::write(outside_ver.join(INSTALL), r#"{"executable":"run"}"#).expect("install");
-        std::fs::write(outside_ver.join("run"), b"#!/bin/sh\n").expect("exe");
+        write_valid_payload(&outside_ver);
+
+        // Positive controls: real paths MUST fetch cleanly.
+        assert_eq!(
+            fetch_local_dir(&outside_ver, "file://real-ver")
+                .expect("real outside_ver must fetch")
+                .version,
+            "1.0.0"
+        );
+        assert_eq!(
+            fetch_local_registry_dir(&reg_base, "bundle", None)
+                .expect("real reg_base/bundle must fetch")
+                .version,
+            "1.0.0"
+        );
 
         // 1. Symlinked local registry base WITH a trailing slash MUST fail at directory open!
         let linked_base = dir.path().join("linked-registry");
