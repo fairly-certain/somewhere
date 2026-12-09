@@ -21,12 +21,15 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use iroh::endpoint::{Connection, ReadError, RecvStream, SendStream, VarInt, WriteError};
-use sw_client_core::transport::{ClientStream, Interrupter, StreamConnector};
+use sw_client_core::transport::{
+    ClientStream, ForeignStream, ForeignStreamConnector, Interrupter, StreamConnector, StreamError,
+};
 use tokio::io::AsyncWriteExt as _;
 use tokio::runtime::{Handle, RuntimeFlavor};
 use tokio::sync::watch;
 
 use crate::APP_ERR_REVOKED;
+use crate::direct::{ForeignStreamAdapter, io_to_stream_error};
 use crate::endpoint::{BridgeInner, RemoteError, RevocationLatch, revoked_reason_from_conn_error};
 
 /// Runs an async future synchronously on `handle`, safely using `block_in_place` if invoked
@@ -82,6 +85,18 @@ impl StreamConnector for IrohStreamConnector {
 
     fn endpoint(&self) -> String {
         self.inner.endpoint_label()
+    }
+}
+
+impl ForeignStreamConnector for IrohStreamConnector {
+    fn connect(&self, timeout_ms: u64) -> Result<Arc<dyn ForeignStream>, StreamError> {
+        let stream = StreamConnector::connect(self, Duration::from_millis(timeout_ms))
+            .map_err(io_to_stream_error)?;
+        Ok(Arc::new(ForeignStreamAdapter::new(stream)?))
+    }
+
+    fn endpoint(&self) -> String {
+        StreamConnector::endpoint(self)
     }
 }
 
@@ -364,11 +379,9 @@ impl Write for IrohClientStream {
             .unwrap_or_else(PoisonError::into_inner);
         block_on_handle(&self.handle, async {
             match timeout {
-                Some(dur) => tokio::time::timeout(dur, send.flush())
-                    .await
-                    .map_err(|_| {
-                        io::Error::new(io::ErrorKind::TimedOut, "QUIC stream flush timed out")
-                    })?,
+                Some(dur) => tokio::time::timeout(dur, send.flush()).await.map_err(|_| {
+                    io::Error::new(io::ErrorKind::TimedOut, "QUIC stream flush timed out")
+                })?,
                 None => send.flush().await,
             }
         })

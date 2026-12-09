@@ -7,17 +7,11 @@ use serde_json::json;
 
 use crate::core::Inner;
 use crate::error::{CoreError, Result};
-use crate::session;
 
 impl Inner {
     /// Returns the raw JSON snapshot from `GET /v1/devices/seats` (`{ local, peers }`).
     pub fn devices_seats_json(&self) -> Result<String> {
-        let (response, _) = self.session.json("GET", "/v1/devices/seats", None)?;
-        self.answered();
-        let value = session::answer(&response)?;
-        serde_json::to_string(&value).map_err(|e| CoreError::Protocol {
-            detail: format!("failed encoding devices seats snapshot: {e}"),
-        })
+        self.devices_call("GET", "/v1/devices/seats", None, &[])
     }
 
     /// Starts a 1-click mutually-pinned mouse & keyboard sharing session with `peer` on `edge`
@@ -34,14 +28,7 @@ impl Inner {
             "enable_clipboard": enable_clipboard,
         })
         .to_string();
-        let (response, _) =
-            self.session
-                .json("POST", "/v1/devices/share", Some(body.as_bytes()))?;
-        self.answered();
-        let value = session::answer(&response)?;
-        serde_json::to_string(&value).map_err(|e| CoreError::Protocol {
-            detail: format!("failed encoding devices share response: {e}"),
-        })
+        self.devices_call("POST", "/v1/devices/share", Some(body.as_bytes()), &[])
     }
 
     /// Stops any active device sharing session locally and signals the remote peer.
@@ -54,40 +41,19 @@ impl Inner {
             payload["session_id"] = json!(s);
         }
         let body = payload.to_string();
-        let (response, _) = self
-            .session
-            .json("POST", "/v1/devices/stop", Some(body.as_bytes()))?;
-        self.answered();
-        let value = session::answer(&response)?;
-        serde_json::to_string(&value).map_err(|e| CoreError::Protocol {
-            detail: format!("failed encoding devices stop response: {e}"),
-        })
+        self.devices_call("POST", "/v1/devices/stop", Some(body.as_bytes()), &[])
     }
 
     /// Routes focus to the remote peer (`remote = true`) or returns focus locally (`false`).
     pub fn devices_focus(&self, remote: bool) -> Result<String> {
         let body = json!({ "remote": remote }).to_string();
-        let (response, _) =
-            self.session
-                .json("POST", "/v1/devices/focus", Some(body.as_bytes()))?;
-        self.answered();
-        let value = session::answer(&response)?;
-        serde_json::to_string(&value).map_err(|e| CoreError::Protocol {
-            detail: format!("failed encoding devices focus response: {e}"),
-        })
+        self.devices_call("POST", "/v1/devices/focus", Some(body.as_bytes()), &[])
     }
 
     /// Asks the local `plugged-in-agent` to prompt/open settings for `kind` (or `"reveal"`).
     pub fn devices_permission(&self, kind: &str) -> Result<String> {
         let body = json!({ "kind": kind }).to_string();
-        let (response, _) =
-            self.session
-                .json("POST", "/v1/devices/permission", Some(body.as_bytes()))?;
-        self.answered();
-        let value = session::answer(&response)?;
-        serde_json::to_string(&value).map_err(|e| CoreError::Protocol {
-            detail: format!("failed encoding devices permission response: {e}"),
-        })
+        self.devices_call("POST", "/v1/devices/permission", Some(body.as_bytes()), &[])
     }
 
     /// Starts a 1-click mutually-pinned screen-sharing session with `peer` (`POST /v1/devices/screen/start`).
@@ -149,14 +115,12 @@ impl Inner {
             payload["direction"] = json!(dir);
         }
         let body = payload.to_string();
-        let (response, _) =
-            self.session
-                .json("POST", "/v1/devices/screen/start", Some(body.as_bytes()))?;
-        self.answered();
-        let value = session::answer(&response)?;
-        serde_json::to_string(&value).map_err(|e| CoreError::Protocol {
-            detail: format!("failed encoding devices screen start response: {e}"),
-        })
+        self.devices_call(
+            "POST",
+            "/v1/devices/screen/start",
+            Some(body.as_bytes()),
+            &[],
+        )
     }
 
     /// Stops an active screen-sharing session locally and on the remote peer (`POST /v1/devices/screen/stop`).
@@ -173,14 +137,12 @@ impl Inner {
             payload["session_id"] = json!(s);
         }
         let body = payload.to_string();
-        let (response, _) =
-            self.session
-                .json("POST", "/v1/devices/screen/stop", Some(body.as_bytes()))?;
-        self.answered();
-        let value = session::answer(&response)?;
-        serde_json::to_string(&value).map_err(|e| CoreError::Protocol {
-            detail: format!("failed encoding devices screen stop response: {e}"),
-        })
+        self.devices_call(
+            "POST",
+            "/v1/devices/screen/stop",
+            Some(body.as_bytes()),
+            &[],
+        )
     }
 }
 
@@ -189,6 +151,8 @@ pub(crate) const SCOPE_DIAGNOSTICS_READ: &str = "diagnostics:read";
 
 impl Inner {
     /// One devices call whose answer is a contract JSON body, re-encoded for the host.
+    /// Propagates the client's active Context (`X-Sw-Context`) so enrolled remote client devices
+    /// scoped to specific Contexts succeed cleanly alongside local socket callers.
     fn devices_call(
         &self,
         method: &str,
@@ -196,9 +160,13 @@ impl Inner {
         body: Option<&[u8]>,
         extra: &[(&str, &str)],
     ) -> Result<String> {
+        let ctx_owned = self.context_headers();
+        let mut headers: Vec<(&str, &str)> =
+            ctx_owned.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        headers.extend_from_slice(extra);
         let (_, value) = self
             .session
-            .json_with_headers(method, target, body, extra)?;
+            .json_with_headers(method, target, body, &headers)?;
         self.answered();
         serde_json::to_string(&value).map_err(|e| CoreError::Protocol {
             detail: format!("failed encoding the {target} answer: {e}"),

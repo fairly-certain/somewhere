@@ -28,6 +28,7 @@ mod app_store_guard {
 
 pub mod config;
 pub mod connector;
+pub mod direct;
 pub mod endpoint;
 pub mod lifecycle;
 #[cfg(unix)]
@@ -37,15 +38,14 @@ use iroh::endpoint::VarInt;
 
 pub use config::{
     DEFAULT_CONNECT_TIMEOUT, DEFAULT_KEEP_ALIVE_INTERVAL, DEFAULT_MAX_CONCURRENT_BIDI_STREAMS,
-    RemoteClientConfig, RemoteError, RemoteRelayPolicy, build_mobile_endpoint,
-    is_public_n0_domain, pq_crypto_provider,
+    RemoteClientConfig, RemoteError, RemoteRelayPolicy, build_mobile_endpoint, is_public_n0_domain,
+    pq_crypto_provider,
 };
 pub use connector::{IrohClientStream, IrohStreamConnector};
+pub use direct::{DirectHttpsConfig, DirectHttpsConnector, DirectHttpsStream, DirectTcpConnector};
 pub use endpoint::IrohClientBridge;
 pub use iroh::{EndpointAddr, EndpointId, RelayUrl, SecretKey};
-pub use lifecycle::{
-    DEFAULT_NETWORK_CHANGE_DEBOUNCE, MobileLifecycleHandle, MobileNetworkEvent,
-};
+pub use lifecycle::{DEFAULT_NETWORK_CHANGE_DEBOUNCE, MobileLifecycleHandle, MobileNetworkEvent};
 #[cfg(unix)]
 pub use unix_bridge::UnixSocketRemoteBridge;
 

@@ -9,21 +9,22 @@ use iroh::endpoint::{
     ConnectError, Connection, ConnectionError, Endpoint, RecvStream, SendStream, VarInt,
 };
 use iroh::{EndpointAddr, EndpointId};
+use sw_client_core::{Core, CoreConfig, ForeignStreamConnector};
 use tokio::sync::{Mutex as AsyncMutex, watch};
 use tokio::task::JoinSet;
 
+use crate::APP_ERR_REVOKED;
 pub use crate::config::{
     DEFAULT_CONNECT_TIMEOUT, DEFAULT_KEEP_ALIVE_INTERVAL, DEFAULT_MAX_CONCURRENT_BIDI_STREAMS,
-    RemoteClientConfig, RemoteError, RemoteRelayPolicy, build_mobile_endpoint,
-    is_public_n0_domain, pq_crypto_provider,
+    RemoteClientConfig, RemoteError, RemoteRelayPolicy, build_mobile_endpoint, is_public_n0_domain,
+    pq_crypto_provider,
 };
-use crate::connector::IrohStreamConnector;
+use crate::connector::{IrohStreamConnector, block_on_handle};
 use crate::lifecycle::{
     MobileLifecycleHandle, MobileNetworkEvent, apply_immediate_network_event, run_lifecycle_loop,
 };
 #[cfg(unix)]
 use crate::unix_bridge::UnixSocketRemoteBridge;
-use crate::APP_ERR_REVOKED;
 
 /// Shared latch set when `swd` closes or rejects a connection with `APP_ERR_REVOKED`.
 #[derive(Debug, Default)]
@@ -417,14 +418,29 @@ impl IrohClientBridge {
         self.inner.lifecycle.clone()
     }
 
-    /// Mints a synchronous [`IrohStreamConnector`] implementing
-    /// [`sw_client_core::transport::StreamConnector`].
+    /// Mints a synchronous [`IrohStreamConnector`] implementing both
+    /// [`sw_client_core::transport::StreamConnector`] and
+    /// [`sw_client_core::transport::ForeignStreamConnector`].
     #[must_use]
     pub fn connector(&self) -> Arc<IrohStreamConnector> {
         Arc::new(IrohStreamConnector::new(
             Arc::clone(&self.inner),
             self.handle.clone(),
         ))
+    }
+
+    /// Mints a UniFFI [`ForeignStreamConnector`] backed by this bridge, ready for
+    /// [`sw_client_core::Core::with_connector`] from Swift or Kotlin hosts.
+    #[must_use]
+    pub fn foreign_connector(&self) -> Arc<dyn ForeignStreamConnector> {
+        self.connector()
+    }
+
+    /// Instantiates a runtime-free [`sw_client_core::Core`] wired directly to this bridge's
+    /// `sw-client/1` QUIC connector.
+    pub fn open_core(&self, config: CoreConfig) -> Result<Arc<Core>, RemoteError> {
+        Core::with_transport(config, None, self.connector())
+            .map_err(|e| RemoteError::Core(Box::new(e)))
     }
 
     /// Binds a `0600` app-sandbox Unix domain socket inside a `0700` directory forwarding
@@ -441,6 +457,16 @@ impl IrohClientBridge {
             self.handle.clone(),
         )
         .await
+    }
+
+    /// Synchronous wrapper around [`Self::bind_unix_bridge`] for Swift/Kotlin/FFI callers
+    /// that started this bridge with [`Self::start_owned`].
+    #[cfg(unix)]
+    pub fn bind_unix_bridge_blocking(
+        &self,
+        socket_path: impl AsRef<Path>,
+    ) -> Result<UnixSocketRemoteBridge, RemoteError> {
+        block_on_handle(&self.handle, self.bind_unix_bridge(socket_path))
     }
 
     /// Gracefully stops background lifecycle tasks, closes cached connections, and shuts down

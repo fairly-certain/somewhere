@@ -115,12 +115,10 @@ fn validate_relay_url(
     allow_insecure_loopback: bool,
 ) -> Result<(), RemoteError> {
     let scheme = url.scheme();
-    let host = url
-        .host_str()
-        .ok_or_else(|| RemoteError::InvalidRelayUrl {
-            url: url.to_string(),
-            message: "relay URL must include a host".into(),
-        })?;
+    let host = url.host_str().ok_or_else(|| RemoteError::InvalidRelayUrl {
+        url: url.to_string(),
+        message: "relay URL must include a host".into(),
+    })?;
     match scheme {
         "https" => {}
         "http" if allow_insecure_loopback && is_loopback_host(host) => {}
@@ -256,6 +254,8 @@ pub enum RemoteError {
     StreamOpen(String),
     #[error("Unix socket bridge error: {0}")]
     UnixBridge(String),
+    #[error("sw-client-core initialization failed: {0}")]
+    Core(#[from] Box<sw_client_core::CoreError>),
 }
 
 /// Builds the `rustls` `aws-lc-rs` [`CryptoProvider`] with hybrid post-quantum

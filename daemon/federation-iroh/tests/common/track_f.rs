@@ -21,8 +21,8 @@ use sw_federation_iroh::{
 };
 use sw_kernel::{
     CapabilityDecl, CapabilityName, Code, ContextId, Effect, EffectCall, EffectError, EffectFuture,
-    Execute, FoldSpec, Intent, IntentKey, KernelConfig, OperationState, Principal, Receipt,
-    RngIds, SchemaDoc, Terminal, ViewDecl, ViewUpdate,
+    Execute, FoldSpec, Intent, IntentKey, KernelConfig, OperationState, Principal, Receipt, RngIds,
+    SchemaDoc, Terminal, ViewDecl, ViewUpdate,
 };
 use sw_transport::{EnrollClientDeviceRequest, EnrolledClientDevice, Transport};
 
@@ -116,6 +116,13 @@ pub struct TrackFDaemon {
 
 impl TrackFDaemon {
     pub async fn start(seed: u64) -> Self {
+        Self::start_with_seats(seed, None).await
+    }
+
+    pub async fn start_with_seats(
+        seed: u64,
+        device_seats: Option<Arc<dyn sw_transport::DeviceSeats>>,
+    ) -> Self {
         let dir = tempfile::tempdir().expect("tempdir");
         let mut composer = Composer::new();
         composer.adapter("test");
@@ -154,7 +161,9 @@ impl TrackFDaemon {
             note_cap.clone(),
             "/notes",
         );
-        notes_view.updates.push(ViewUpdate::rows(note_cap, "/notes"));
+        notes_view
+            .updates
+            .push(ViewUpdate::rows(note_cap, "/notes"));
         composer.fold(notes_view);
 
         let comp = composer.compose(1).expect("compose");
@@ -195,10 +204,25 @@ impl TrackFDaemon {
                 .map(|c| c.parse().expect("valid context"))
                 .collect(),
         ));
-        let transport = Transport::new(started.daemon.clone())
-            .with_fleet(Arc::clone(&fed) as Arc<dyn sw_transport::Fleet>)
-            .with_client_devices(Arc::clone(&client_devices) as Arc<dyn sw_transport::ClientDevices>)
-            .with_shared_allowed_contexts(allowed_contexts);
+        let mut transport =
+            Transport::new(started.daemon.clone())
+                .with_fleet(Arc::clone(&fed) as Arc<dyn sw_transport::Fleet>)
+                .with_client_devices(
+                    Arc::clone(&client_devices) as Arc<dyn sw_transport::ClientDevices>
+                )
+                .with_shared_allowed_contexts(allowed_contexts);
+        if let Some(seats) = device_seats {
+            let hook_seats = Arc::clone(&seats);
+            let rt = tokio::runtime::Handle::current();
+            client_devices.on_device_revoked(Arc::new(move |dev| {
+                let hook_seats = Arc::clone(&hook_seats);
+                let device_id = dev.device_id.clone();
+                rt.spawn(async move {
+                    let _ = hook_seats.revoke_client_device(device_id).await;
+                });
+            }));
+            transport = transport.with_device_seats(seats);
+        }
         let remote_client_router = sw_transport::remote_client_app(
             transport,
             Arc::clone(&client_devices) as Arc<dyn sw_transport::ClientDevices>,
@@ -252,7 +276,13 @@ impl TrackFDaemon {
             .expect("enroll mobile client device")
     }
 
-    pub async fn submit_local_note(&self, key: &str, id: &str, text: &str, context: &str) -> String {
+    pub async fn submit_local_note(
+        &self,
+        key: &str,
+        id: &str,
+        text: &str,
+        context: &str,
+    ) -> String {
         let intent = Intent {
             principal: Principal::Person("alice@example.com".into()),
             delegation: None,
@@ -271,7 +301,10 @@ impl TrackFDaemon {
             if let Ok(Some(read)) = self.daemon.operation(op_id).await
                 && matches!(read.record.state, OperationState::Settled(_))
             {
-                assert_eq!(read.record.state, OperationState::Settled(Terminal::Succeeded));
+                assert_eq!(
+                    read.record.state,
+                    OperationState::Settled(Terminal::Succeeded)
+                );
                 return op_id.to_string();
             }
             let _ = rx.changed().await;
