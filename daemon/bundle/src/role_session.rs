@@ -467,6 +467,7 @@ impl RoleShared {
         let effective_wait = budget_cap.map_or(wait_cap, |c| wait_cap.min(c));
         let effective_reply = budget_cap.map_or(self.call_timeout, |c| self.call_timeout.min(c));
         let budget = CallBudget::for_role(effective_wait, effective_reply, self.clock.as_ref());
+        let stage_started = self.clock.awake();
         let mut after = None;
         let mut retries = 0usize;
         loop {
@@ -523,7 +524,7 @@ impl RoleShared {
                 answered: false,
                 _permit: permit,
             };
-            let call_started = self.clock.awake();
+            let call_started = budget_cap.map_or_else(|| self.clock.awake(), |_| stage_started);
             let reported_timeout =
                 Duration::from_millis(u64::try_from(budget.reported_ms()).unwrap_or(u64::MAX));
             if let Some(stream) = &stream {

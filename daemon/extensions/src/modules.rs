@@ -301,6 +301,7 @@ impl Modules {
             grant_limit: limit(),
         });
         modules.bind_role_wakes();
+        modules.rehydrate_persisted_failures();
         Ok(modules)
     }
 

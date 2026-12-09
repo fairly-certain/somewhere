@@ -1,14 +1,14 @@
 //! `tickets.resolve.v1` execution, per-link Generation provenance cache, explicit
 //! 1/3–2/3 budget splitting, and truthful coverage reporting (Phase 5).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use sw_bundle::ticket_role::{CallProvenance, DynTicketSource};
+use sw_bundle::ticket_role::{CallProvenance, DynTicketSource, parse_http_url_host};
 use sw_claims::Reference;
 use sw_compute::{Clock, SystemClock};
 use sw_family_claims::{ReferenceSnapshot, ReferenceSnapshots};
@@ -16,8 +16,9 @@ use sw_kernel::{
     ContextId, EffectCall, EffectError, EffectFuture, Execute, Receipt, current_attempt_budget,
 };
 
+use super::observe::StageBudget;
 use super::{
-    ADAPTER, RESOLVE_CAPABILITY, TicketContextMap, TicketSettings, normalize_ticket_input_with,
+    ADAPTER, RESOLVE_CAPABILITY, TicketContextStore, TicketSettings, normalize_ticket_input_with,
     validate_issue_key,
 };
 use crate::error::err_failed;
@@ -68,14 +69,16 @@ pub struct FieldProvenance {
     pub observed_at: String,
 }
 
-/// Cached ticket snapshot carrying full per-link Generation provenance so a cached v1 title
-/// returned after a v2 `resolve` retains its v1 attribution.
+/// Cached ticket snapshot carrying full per-link Generation provenance and completeness so a
+/// cached v1 title returned after a v2 `resolve` retains v1 attribution and partial entries never
+/// get promoted to `checked` on cache hit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CachedTicketSnapshot {
     pub snapshot: ReferenceSnapshot,
     pub source_bundle: Option<String>,
     pub generation: Option<String>,
     pub observed_at: Timestamp,
+    pub coverage: TicketCoverage,
     pub field_provenance: BTreeMap<String, FieldProvenance>,
 }
 
@@ -85,33 +88,67 @@ impl CachedTicketSnapshot {
         provenance: Option<CallProvenance>,
         observed_at: Timestamp,
     ) -> Self {
-        let (source_bundle, generation) = match provenance {
+        let cov = if snapshot
+            .title
+            .as_deref()
+            .is_some_and(|t| !t.trim().is_empty())
+            && snapshot
+                .state
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+        {
+            TicketCoverage::Checked
+        } else {
+            TicketCoverage::Partial
+        };
+        Self::from_live_read(snapshot, provenance.clone(), provenance, cov, observed_at)
+    }
+
+    /// Builds a cached entry attributing `title`/`state`/`summary` to `read_prov` and `url` to
+    /// `url_prov` (preserving distinct `resolve` vs `read` provenance across a hot-swap).
+    pub fn from_live_read(
+        snapshot: ReferenceSnapshot,
+        read_prov: Option<CallProvenance>,
+        url_prov: Option<CallProvenance>,
+        coverage: TicketCoverage,
+        observed_at: Timestamp,
+    ) -> Self {
+        let (source_bundle, generation) = match read_prov {
             Some(p) => (Some(p.bundle), Some(p.generation)),
             None => (None, None),
         };
-        let fp = FieldProvenance {
+        let read_fp = FieldProvenance {
             source_bundle: source_bundle.clone(),
             generation: generation.clone(),
             observed_at: observed_at.to_string(),
         };
+        let url_fp = match url_prov {
+            Some(p) => FieldProvenance {
+                source_bundle: Some(p.bundle),
+                generation: Some(p.generation),
+                observed_at: observed_at.to_string(),
+            },
+            None => read_fp.clone(),
+        };
         let mut field_provenance = BTreeMap::new();
         if snapshot.title.is_some() {
-            field_provenance.insert("title".into(), fp.clone());
+            field_provenance.insert("title".into(), read_fp.clone());
         }
         if snapshot.state.is_some() {
-            field_provenance.insert("state".into(), fp.clone());
+            field_provenance.insert("state".into(), read_fp.clone());
         }
         if snapshot.url.is_some() {
-            field_provenance.insert("url".into(), fp.clone());
+            field_provenance.insert("url".into(), url_fp);
         }
         if snapshot.summary.is_some() {
-            field_provenance.insert("summary".into(), fp);
+            field_provenance.insert("summary".into(), read_fp);
         }
         Self {
             snapshot,
             source_bundle,
             generation,
             observed_at,
+            coverage,
             field_provenance,
         }
     }
@@ -176,6 +213,13 @@ impl TicketSnapshots {
             .ok()
             .and_then(|guard| guard.get(&(context.clone(), canonical.to_owned())).cloned())
     }
+
+    /// Evicts cached snapshots for any Context removed by live configuration reload.
+    pub fn retain_contexts(&self, active: &BTreeSet<ContextId>) {
+        if let Ok(mut guard) = self.entries.write() {
+            guard.retain(|(ctx, _), _| ctx.is_default() || active.contains(ctx));
+        }
+    }
 }
 
 impl ReferenceSnapshots for TicketSnapshots {
@@ -201,27 +245,66 @@ fn default_true() -> bool {
 }
 
 pub(super) fn remaining_effect_budget() -> Duration {
-    current_attempt_budget()
+    let raw = current_attempt_budget()
         .map(|b| {
             b.remaining_now()
                 .unwrap_or_else(|| b.remaining_duration(SystemClock.now()))
         })
-        .unwrap_or(DEFAULT_RESOLVE_TOTAL_BUDGET)
-        .saturating_sub(SAFETY_HEADROOM)
-        .max(MIN_STAGE_BUDGET)
+        .unwrap_or(DEFAULT_RESOLVE_TOTAL_BUDGET);
+    let after_headroom = raw.saturating_sub(SAFETY_HEADROOM);
+    if after_headroom.is_zero() {
+        raw.min(MIN_STAGE_BUDGET)
+    } else {
+        after_headroom
+    }
 }
 
 pub(super) fn resolve_stage_budget(total_remaining: Duration) -> Duration {
-    (total_remaining / 3).clamp(MIN_STAGE_BUDGET, MAX_RESOLVE_STAGE_BUDGET)
+    let third = total_remaining / 3;
+    let floor = MIN_STAGE_BUDGET.min(total_remaining);
+    third
+        .max(floor)
+        .min(MAX_RESOLVE_STAGE_BUDGET)
+        .min(total_remaining)
 }
 
 pub(super) fn read_stage_budget(remaining_after_resolve: Duration) -> Duration {
-    ((remaining_after_resolve * 2) / 3).max(MIN_STAGE_BUDGET)
+    let two_thirds = (remaining_after_resolve * 2) / 3;
+    let floor = MIN_STAGE_BUDGET.min(remaining_after_resolve);
+    two_thirds.max(floor).min(remaining_after_resolve)
+}
+
+/// Applies explicit Context-level prefix or host mappings BEFORE live routing so a legacy
+/// fallback resolver can never hijack a ticket explicitly mapped to another source.
+fn apply_explicit_context_binding(raw_input: &str, settings: &TicketSettings) -> String {
+    let trimmed = raw_input.trim();
+    if let Some((host_full, host_no_port)) = parse_http_url_host(trimmed)
+        && let Some(mapped) = settings
+            .host_sources
+            .get(&host_full)
+            .or_else(|| settings.host_sources.get(&host_no_port))
+        && let Some((_, tail)) = trimmed.split_once("/issue/")
+        && let Some(candidate) = tail.split(['/', '?', '#']).next()
+        && let Ok(upper) = validate_issue_key(candidate, trimmed)
+    {
+        return format!("{mapped}:{upper}");
+    }
+    if !trimmed.contains(':')
+        && let Ok(upper) = validate_issue_key(trimmed, trimmed)
+        && let Some((prefix, _)) = upper.split_once('-')
+        && let Some(mapped) = settings
+            .prefix_sources
+            .get(prefix)
+            .or_else(|| settings.prefix_sources.get("*"))
+    {
+        return format!("{mapped}:{upper}");
+    }
+    trimmed.to_owned()
 }
 
 pub(super) struct TicketResolve {
     pub(super) snapshots: Arc<TicketSnapshots>,
-    pub(super) contexts: Arc<TicketContextMap>,
+    pub(super) contexts: TicketContextStore,
     pub(super) roles: Option<sw_extensions::Roles>,
 }
 
@@ -240,16 +323,19 @@ impl Execute for TicketResolve {
                 })?;
 
             let mut ctx_settings = self.contexts.for_context(call.context);
+            let routing_input = apply_explicit_context_binding(&args.input, &ctx_settings);
             let routed = match self.roles.as_ref() {
                 Some(roles) => roles
-                    .route_ticket_sources_in(call.context, &args.input)
+                    .route_ticket_sources_in(call.context, &routing_input)
                     .map_err(|msg| err_failed(sw_kernel::reason::SW_INTENT_ARGUMENTS, msg))?,
                 None => Vec::new(),
             };
             enrich_settings_from_roles(&mut ctx_settings, &args.input, &routed);
 
+            // Share ONE awake stage budget across all resolve candidates so legacy
+            // fallbacks never renew the 1/3 resolve allowance.
             let total_remaining = remaining_effect_budget();
-            let resolve_budget = resolve_stage_budget(total_remaining);
+            let resolve_stage = StageBudget::start(resolve_stage_budget(total_remaining));
             let mut resolve_warnings: Vec<String> = Vec::new();
             let mut resolved_live: Option<(
                 Arc<dyn DynTicketSource>,
@@ -258,8 +344,13 @@ impl Execute for TicketResolve {
             )> = None;
 
             for source in &routed {
+                let stage_left = resolve_stage.remaining();
+                if stage_left.is_zero() {
+                    resolve_warnings.push("resolve stage budget exhausted".into());
+                    break;
+                }
                 match source
-                    .resolve_with_provenance_budget(&args.input, resolve_budget)
+                    .resolve_with_provenance_budget(&routing_input, stage_left)
                     .await
                 {
                     Ok((ticket_ref, prov)) => {
@@ -296,7 +387,7 @@ impl Execute for TicketResolve {
                     }
                 } else if let Some(hit) = cached_entry.as_ref().filter(|e| e.is_fresh(now)) {
                     cached = true;
-                    (Some(hit.clone()), TicketCoverage::Checked)
+                    (Some(hit.clone()), hit.coverage)
                 } else {
                     let read_budget = read_stage_budget(remaining_effect_budget());
                     match source
@@ -304,19 +395,30 @@ impl Execute for TicketResolve {
                         .await
                     {
                         Ok((rec, read_prov)) => {
+                            let observed_at = SystemClock.now();
                             let cov = if rec.title.trim().is_empty() || rec.state.trim().is_empty()
                             {
                                 TicketCoverage::Partial
                             } else {
                                 TicketCoverage::Checked
                             };
+                            let (url, url_prov) = match rec.web_url {
+                                Some(u) if !u.trim().is_empty() => (Some(u), read_prov.clone()),
+                                _ => (ticket_ref.web_url.clone(), resolve_prov.clone()),
+                            };
                             let snap = ReferenceSnapshot {
                                 title: Some(rec.title),
                                 state: Some(rec.state),
                                 summary: None,
-                                url: rec.web_url.or_else(|| ticket_ref.web_url.clone()),
+                                url,
                             };
-                            let fresh = CachedTicketSnapshot::from_snapshot(snap, read_prov, now);
+                            let fresh = CachedTicketSnapshot::from_live_read(
+                                snap,
+                                read_prov,
+                                url_prov,
+                                cov,
+                                observed_at,
+                            );
                             self.snapshots.insert_entry_in(
                                 call.context,
                                 canonical.clone(),

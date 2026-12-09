@@ -369,14 +369,17 @@ async fn p1_idle_ticket_role_wakes_once_under_concurrent_callers_and_answers() {
     let exe = ticket_pack_script("p1-wake", "youtrack", &manifest_digest.to_string(), false);
     stage_bundle(&bundles_dir, "p1-wake", &manifest_text, &schemas_text, &exe);
 
-    let (started, _ext, _sock) = open_p0_daemon(dir.path(), &bundles_dir, false);
-    // Bundle is installed and idle (never started yet). Fire 64 concurrent resolves,
-    // cancelling half while in flight to verify waiter cleanup and single-owner wake (P1/P2).
+    let (started, ext, _sock) = open_p0_daemon(dir.path(), &bundles_dir, false);
+    // Bundle is installed and idle (never started yet). Fire 64 concurrent resolves:
+    // submit 32 to completion and submit 32 admitted kernel Operations that are explicitly
+    // cancelled via `OperationIntent::Cancel` (P1/P2), then verify waiters/permits return
+    // cleanly to baseline.
     let mut active = tokio::task::JoinSet::new();
-    let mut cancelled = Vec::new();
+    let mut to_cancel_ids = Vec::with_capacity(32);
+    let caller: Principal = "p0@host".parse().expect("principal");
     for i in 0..64 {
-        let daemon = started.daemon.clone();
         if i % 2 == 0 {
+            let daemon = started.daemon.clone();
             active.spawn(async move {
                 run_intent(
                     &daemon,
@@ -388,20 +391,39 @@ async fn p1_idle_ticket_role_wakes_once_under_concurrent_callers_and_answers() {
                 .await
             });
         } else {
-            cancelled.push(tokio::spawn(async move {
-                run_intent(
-                    &daemon,
-                    &format!("wake-cancel-{i}"),
-                    "tickets.resolve.v1",
-                    json!({"input": format!("youtrack:INT-{}", 9800 + i)}),
-                    ContextId::default(),
-                )
+            let submitted = started
+                .daemon
+                .submit(Intent {
+                    principal: caller.clone(),
+                    delegation: None,
+                    parent: None,
+                    key: IntentKey::new(format!("wake-cancel-{i}")).expect("key"),
+                    capability: CapabilityName::new("tickets.resolve.v1").expect("cap"),
+                    arguments: json!({"input": format!("youtrack:INT-{}", 9800 + i)}),
+                    expires: None,
+                    preconditions: Vec::new(),
+                    context: ContextId::default(),
+                })
                 .await
-            }));
+                .expect("submit cancel target");
+            if let Submitted::Accepted { operation, .. } | Submitted::Existing { operation } =
+                submitted
+            {
+                to_cancel_ids.push((i, operation));
+            }
         }
     }
-    for handle in cancelled {
-        handle.abort();
+    for (i, op_id) in &to_cancel_ids {
+        let _ = started
+            .daemon
+            .deliver(
+                *op_id,
+                sw_kernel::OperationIntent::Cancel {
+                    key: IntentKey::new(format!("cancel-op-{i}")).expect("cancel key"),
+                },
+                caller.clone(),
+            )
+            .await;
     }
     let mut resolved = 0usize;
     while let Some(res) = active.join_next().await {
@@ -421,6 +443,24 @@ async fn p1_idle_ticket_role_wakes_once_under_concurrent_callers_and_answers() {
         resolved += 1;
     }
     assert_eq!(resolved, 32);
+    // Ensure every explicitly cancelled operation settled cleanly (no leaked waiters/permits).
+    let mut changes = started.daemon.feed().changes();
+    for (_, op_id) in &to_cancel_ids {
+        loop {
+            changes.borrow_and_update();
+            if started
+                .daemon
+                .operation(*op_id)
+                .await
+                .expect("op")
+                .is_some_and(|o| o.record.settled())
+            {
+                break;
+            }
+            changes.changed().await.expect("feed");
+        }
+    }
+    let _ = ext;
 
     // Single-owner wake (P1): `modules` View records generation == 1 (exactly one start).
     let page = started
@@ -688,6 +728,27 @@ async fn p0_i5_same_digest_repair_self_heals_on_restore() {
         scheduled.iter().any(|(id, _)| id == "p0-heal"),
         "I5: restore() must re-attempt failed bundle after same-digest repair (scheduled={scheduled:?})"
     );
+    // Wait until the restored start settles and `modules` View reports `ready`.
+    let mut changes = reopened.daemon.feed().changes();
+    loop {
+        changes.borrow_and_update();
+        let page = reopened
+            .daemon
+            .view(ViewRequest {
+                view: bundle::VIEW.into(),
+                ..ViewRequest::default()
+            })
+            .await
+            .expect("modules view");
+        if page
+            .rows
+            .iter()
+            .any(|r| r["bundle"] == "p0-heal" && r["state"] == "ready")
+        {
+            break;
+        }
+        changes.changed().await.expect("feed");
+    }
     reopened.daemon.stop();
     let _ = reopened.thread.join();
 }

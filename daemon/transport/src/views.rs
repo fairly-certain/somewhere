@@ -307,7 +307,7 @@ pub async fn read(
             .map(|raw| parse_refresh_flag(&raw))
             .transpose()?
             .unwrap_or(false);
-        let request = ViewRequest {
+        let mut request = ViewRequest {
             view: query.name.clone(),
             operation: query.operation,
             budget: query.budget,
@@ -337,11 +337,56 @@ pub async fn read(
                 )
                 .await;
         }
+        let extra_module_conditions = if matches!(query.name.as_str(), "conditions" | "readiness")
+            && let Some(live) = live
+        {
+            live.module_conditions(&query.context, all_contexts, daemon.now())
+        } else {
+            Vec::new()
+        };
+        let requested_offset = request.offset;
+        let requested_rows = request.budget.rows;
+        let merging_conditions = query.name == "conditions" && !extra_module_conditions.is_empty();
+        if merging_conditions {
+            request.offset = 0;
+            request.budget.rows = None;
+        }
         let mut page = daemon
             .catalogue_view(request)
             .await
             .map_err(|e| errors::refusal_of(&e))?;
         if query.name == "readiness" {
+            for cond in &extra_module_conditions {
+                let bundle = cond
+                    .pointer("/condition/arguments/bundle")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown");
+                let reason_code = cond
+                    .pointer("/condition/arguments/reason")
+                    .and_then(Value::as_str)
+                    .unwrap_or("SW_MODULE_FAILED");
+                let detail = cond
+                    .pointer("/evidence/detail")
+                    .and_then(Value::as_str)
+                    .unwrap_or("module failed");
+                let observed_at = cond
+                    .get("observed_at")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| daemon.now().to_string());
+                page.rows.push(serde_json::json!({
+                    "current": {
+                        "subject": "daemon",
+                        "step": format!("module:{bundle}"),
+                        "state": "failed",
+                        "order": 900,
+                        "reason": reason_code,
+                        "detail": detail,
+                    },
+                    "observed_at": observed_at,
+                    "freshness": "current",
+                }));
+            }
             crate::mapping::readiness(
                 &mut page,
                 query.arguments.get("subject").map(String::as_str),
@@ -349,28 +394,37 @@ pub async fn read(
                 daemon.now(),
             );
         }
-        if query.name == "conditions"
-            && let Some(live) = live
-        {
-            let extra = live.module_conditions(&query.context, all_contexts, daemon.now());
-            if !extra.is_empty() {
-                let mut seen: std::collections::BTreeSet<String> = page
-                    .rows
-                    .iter()
-                    .filter_map(|r| r.pointer("/condition/digest").and_then(Value::as_str))
-                    .map(str::to_owned)
-                    .collect();
-                for row in extra {
-                    let digest = row
-                        .pointer("/condition/digest")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_owned();
-                    if digest.is_empty() || seen.insert(digest) {
-                        page.rows.push(row);
-                    }
+        if merging_conditions {
+            let mut seen: std::collections::BTreeSet<String> = page
+                .rows
+                .iter()
+                .filter_map(|r| r.pointer("/condition/digest").and_then(Value::as_str))
+                .map(str::to_owned)
+                .collect();
+            for row in extra_module_conditions {
+                let digest = row
+                    .pointer("/condition/digest")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                if digest.is_empty() || seen.insert(digest) {
+                    page.rows.push(row);
                 }
             }
+            // Apply caller offset & row budget AFTER merging module conditions so bounded pages
+            // never exceed `budget.rows` or repeat rows across continuation pages.
+            let total = page.rows.len();
+            let start = requested_offset.min(total);
+            let limit = requested_rows.unwrap_or(usize::MAX);
+            let end = start.saturating_add(limit).min(total);
+            page.rows = page.rows[start..end].to_vec();
+            let omitted_rows = total.saturating_sub(end);
+            page.budget.rows = requested_rows;
+            page.omissions.rows = omitted_rows;
+            page.omissions.continuation = (omitted_rows > 0).then_some(sw_kernel::Continuation {
+                at: page.cursor,
+                offset: end,
+            });
         }
         if query.name == "peers" {
             crate::mapping::peers(&mut page);

@@ -522,7 +522,7 @@ mod tests {
                 },
                 Reads {
                     at_start: &[],
-                    schedules: &[],
+                    schedules: None,
                     schedule_contexts: &empty_schedule_contexts,
                     extensions: extensions.as_ref(),
                 },

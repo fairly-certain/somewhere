@@ -377,17 +377,25 @@ pub(crate) struct Modules {
     pub(crate) builtin: Option<Builtin>,
     // ast-grep-ignore: no-new-state-flag -- ok(flag): a configuration switch, set once
     pub(crate) enabled: bool,
-    rows: BTreeMap<String, Module>,
+    /// Lifecycle rows keyed by `(ContextId, bundle_id)` so Context A's `ready` state never
+    /// masks Context B's failure and `modules` View reads one Context in O(log N + k).
+    pub(crate) rows: BTreeMap<(crate::context::ContextId, String), Module>,
     /// Generations an upgrade or an uninstall replaced, whose handlers Operations pinned to
     /// them still run under.
-    replaced: BTreeMap<Digest<BundleKind>, Loaded>,
+    pub(crate) replaced: BTreeMap<Digest<BundleKind>, Loaded>,
     moves: u64,
-    /// Held modules found ready or draining at open, until a start settles in this epoch.
-    restarting: BTreeSet<String>,
+    /// Held `(ContextId, bundle_id)` rows found ready or draining at open, until a start
+    /// settles in this epoch.
+    pub(crate) restarting: BTreeSet<(crate::context::ContextId, String)>,
 }
 
 /// Why a module refuses a new Intent for one of its capabilities.
-fn withheld(at: &ModuleAt, restarting: bool, cap: &str, suffix: &str) -> Option<Refusal> {
+pub(crate) fn withheld(
+    at: &ModuleAt,
+    restarting: bool,
+    cap: &str,
+    suffix: &str,
+) -> Option<Refusal> {
     let (reason, what) = match at {
         ModuleAt::Ready(_) if restarting => (
             reason::SW_MODULE_STARTING,
@@ -420,19 +428,42 @@ impl Modules {
         registry.generation() + self.moves
     }
 
-    /// The loaded module that provides `capability`.
-    fn provider(&self, capability: &CapabilityName) -> Option<(&Module, &Loaded)> {
-        self.rows.values().find_map(|m| {
-            m.at.loaded()
-                .filter(|l| l.decls.contains_key(capability))
-                .map(|l| (m, l))
-        })
+    pub(crate) fn provider_in(
+        &self,
+        context: &crate::context::ContextId,
+        capability: &CapabilityName,
+    ) -> Option<(&crate::context::ContextId, &Module, &Loaded)> {
+        for (ctx, _, m) in self.rows_for_context(context) {
+            if let Some(l) = m.at.loaded().filter(|l| l.decls.contains_key(capability)) {
+                return Some((ctx, m, l));
+            }
+        }
+        let default_ctx = crate::context::ContextId::default();
+        let (mut ready_any, mut fallback_default, mut fallback_any) = (None, None, None);
+        for ((ctx, _), m) in &self.rows {
+            let Some(l) = m.at.loaded().filter(|l| l.decls.contains_key(capability)) else {
+                continue;
+            };
+            let is_ready = matches!(m.at, ModuleAt::Ready(_))
+                && !self.restarting.contains(&(ctx.clone(), l.id.clone()));
+            if is_ready && ctx == &default_ctx {
+                return Some((ctx, m, l));
+            }
+            if is_ready {
+                ready_any = ready_any.or(Some((ctx, m, l)));
+            } else if ctx == &default_ctx {
+                fallback_default = fallback_default.or(Some((ctx, m, l)));
+            } else {
+                fallback_any = fallback_any.or(Some((ctx, m, l)));
+            }
+        }
+        ready_any.or(fallback_default).or(fallback_any)
     }
 
     /// The declaration a new Intent for `capability` runs under, from a loaded module.
     pub(crate) fn current(&self, capability: &CapabilityName) -> Option<Arc<CapabilityDecl>> {
-        self.provider(capability)
-            .and_then(|(_, l)| l.decls.get(capability).cloned())
+        self.provider_in(&crate::context::ContextId::default(), capability)
+            .and_then(|(_, _, l)| l.decls.get(capability).cloned())
     }
 
     /// The declaration of `capability` in the Generation `digest`, loaded or replaced.
@@ -449,84 +480,37 @@ impl Modules {
             .and_then(|l| l.decls.get(capability).cloned())
     }
 
-    /// The bundle Generation an Operation of `capability` pins: its module's, the built-in
-    /// one's for the registry's own, none for a run's.
-    pub(crate) fn digest_of(
-        &self,
-        capability: &CapabilityName,
-        registry: &Registry,
-    ) -> Option<Digest<BundleKind>> {
-        match self.provider(capability) {
-            Some((_, l)) => Some(l.digest),
-            None if registry.get(capability).is_some() => self.builtin.as_ref().map(|b| b.digest),
-            None => None,
-        }
-    }
-
-    /// The refusal a new Intent for `capability` meets while its module is withheld.
-    pub(crate) fn withholding(&self, capability: &CapabilityName) -> Option<Refusal> {
-        let (m, l) = self.provider(capability)?;
-        let sfx = match (&m.at, m.reason.as_deref(), m.detail.as_deref()) {
-            (ModuleAt::Failed(_), Some(r), Some(d)) => format!(" ({r}): {d}"),
-            (ModuleAt::Failed(_), Some(r), None) => format!(" ({r})"),
-            _ => String::new(),
-        };
-        withheld(
-            &m.at,
-            self.restarting.contains(&l.id),
-            capability.as_str(),
-            &sfx,
-        )
-    }
-
-    /// Whether `capability` admits new Intents: the registry's own, or a ready module's.
-    fn ready(&self, capability: &CapabilityName, registry: &Registry) -> bool {
-        if registry.get(capability).is_some() {
-            return true;
-        }
-        self.provider(capability).is_some_and(|(m, l)| {
-            matches!(m.at, ModuleAt::Ready(_)) && !self.restarting.contains(&l.id)
-        })
-    }
-
-    /// The requirements of `capability`'s module that are not ready, for its handler.
-    pub(crate) fn missing(
-        &self,
-        capability: &CapabilityName,
-        registry: &Registry,
-    ) -> Vec<CapabilityName> {
-        let Some((_, loaded)) = self.provider(capability) else {
-            return Vec::new();
-        };
-        loaded
-            .requires
-            .iter()
-            .filter(|r| !self.ready(r, registry))
-            .cloned()
-            .collect()
-    }
-
-    /// Every loaded Generation's declarations, for Discover: the declaration, its bundle as
-    /// `id@version`, its host and the renderer it names.
     pub(crate) fn listed(&self) -> Vec<Listed> {
+        let mut seen: BTreeSet<CapabilityName> = BTreeSet::new();
         self.rows
             .values()
             .filter_map(|m| m.at.loaded())
-            .flat_map(|l| {
-                l.decls.values().map(|d| Listed {
-                    decl: d.clone(),
-                    reference: l.reference(),
-                    digest: l.digest,
-                    host: l.host,
-                    renderer: l.renderers.get(&d.name).cloned(),
-                })
+            .flat_map(|l| l.decls.values().map(move |d| (l, d)))
+            .filter(|(_, d)| seen.insert(d.name.clone()))
+            .map(|(l, d)| Listed {
+                decl: d.clone(),
+                reference: l.reference(),
+                digest: l.digest,
+                host: l.host,
+                renderer: l.renderers.get(&d.name).cloned(),
             })
             .collect()
     }
 
-    /// The module of `bundle` as a start would find it.
-    fn module(&self, bundle: &str) -> Option<&Module> {
-        self.rows.get(bundle)
+    /// The module of `bundle` in `context`, falling back to `default` (or any loaded row)
+    /// when `context` inherits a host-wide start.
+    fn module(&self, context: &crate::context::ContextId, bundle: &str) -> Option<&Module> {
+        if let Some(exact) = self.rows.get(&(context.clone(), bundle.to_owned())) {
+            return Some(exact);
+        }
+        let default_key = (crate::context::ContextId::default(), bundle.to_owned());
+        if let Some(def) = self.rows.get(&default_key) {
+            return Some(def);
+        }
+        self.rows
+            .iter()
+            .find(|((_, id), m)| id == bundle && m.at.loaded().is_some())
+            .map(|(_, m)| m)
     }
 
     /// Withholds every held module the log leaves ready or draining, as the daemon opens.
@@ -537,11 +521,11 @@ impl Modules {
             .filter(|(_, m)| {
                 matches!(m.at, ModuleAt::Ready(ref l) | ModuleAt::Draining(ref l) if l.holds)
             })
-            .map(|(id, _)| id.clone())
+            .map(|(key, _)| key.clone())
             .collect();
     }
 
-    /// Folds a lifecycle Operation's result into its module.
+    /// Folds a lifecycle Operation's result into its `(ContextId, bundle)` module row.
     pub(crate) fn apply(
         &mut self,
         record: &Operation,
@@ -557,12 +541,43 @@ impl Modules {
         };
         let succeeded = result.state == TerminalKind::Succeeded;
         let id = arguments.bundle.clone();
-        let module = self.rows.remove(&id);
+        let still_ready_stop = change == Change::Stop
+            && succeeded
+            && result
+                .output
+                .get("module")
+                .and_then(|m| m.get("state"))
+                .and_then(Value::as_str)
+                == Some("ready");
+        let own_key = (record.context.clone(), id.clone());
+        if still_ready_stop && !self.rows.contains_key(&own_key) {
+            return;
+        }
+        let default_key = (crate::context::ContextId::default(), id.clone());
+        let key = if !self.rows.contains_key(&own_key)
+            && matches!(change, Change::Drain | Change::Stop | Change::Uninstall)
+            && arguments.failure.is_none()
+            && self.rows.contains_key(&default_key)
+        {
+            default_key
+        } else {
+            own_key
+        };
+        let inherited_loaded = if !self.rows.contains_key(&key) && arguments.failure.is_some() {
+            self.module(&record.context, &id)
+                .and_then(|m| m.at.loaded())
+                .cloned()
+        } else {
+            None
+        };
+        let module = self.rows.remove(&key);
         let mut module = module.unwrap_or(Module {
-            at: ModuleAt::Declared,
+            at: inherited_loaded
+                .map(ModuleAt::Ready)
+                .unwrap_or(ModuleAt::Declared),
             last: None,
             attempted_digest: None,
-            context: None,
+            context: Some(key.0.clone()),
             generation: 0,
             registry: 0,
             operation: record.id,
@@ -572,8 +587,8 @@ impl Modules {
             detail: None,
             isolation: None,
         });
-        module.context = (!record.context.is_default()).then(|| record.context.clone());
-        let restarting = self.restarting.remove(&id);
+        module.context = Some(key.0.clone());
+        let restarting = self.restarting.remove(&key);
         let mut at_now = std::mem::replace(&mut module.at, ModuleAt::Declared);
         let mut moved = false;
         module.reason = None;
@@ -691,7 +706,7 @@ impl Modules {
         module.registry = self.generation(registry);
         module.operation = record.id;
         module.changed_at = at;
-        self.rows.insert(id, module);
+        self.rows.insert(key, module);
     }
 
     /// The Generation a start named: its digest, or the only one offered of its bundle.
@@ -714,12 +729,26 @@ impl Modules {
         source.bundle(&digest).map(Loaded::of)
     }
 
-    pub(crate) fn iter_rows(&self) -> impl Iterator<Item = (&String, &Module)> {
-        self.rows.iter()
+    pub(crate) fn iter_rows(
+        &self,
+    ) -> impl Iterator<Item = (&crate::context::ContextId, &String, &Module)> {
+        self.rows.iter().map(|((ctx, id), m)| (ctx, id, m))
     }
 
-    pub(crate) fn is_restarting(&self, id: &str) -> bool {
-        self.restarting.contains(id)
+    /// Iterates only module rows belonging to `context` in O(log N + k) via BTreeMap range scan.
+    pub(crate) fn rows_for_context<'a>(
+        &'a self,
+        context: &crate::context::ContextId,
+    ) -> impl Iterator<Item = (&'a crate::context::ContextId, &'a String, &'a Module)> {
+        let target = context.clone();
+        self.rows
+            .range((target.clone(), String::new())..)
+            .take_while(move |((ctx, _), _)| *ctx == target)
+            .map(|((ctx, id), m)| (ctx, id, m))
+    }
+
+    pub(crate) fn is_restarting(&self, context: &crate::context::ContextId, id: &str) -> bool {
+        self.restarting.contains(&(context.clone(), id.to_owned()))
     }
 
     pub(crate) fn is_capability_ready(
@@ -727,20 +756,20 @@ impl Modules {
         capability: &CapabilityName,
         registry: &Registry,
     ) -> bool {
-        self.ready(capability, registry)
+        self.ready_in(&crate::context::ContextId::default(), capability, registry)
     }
 
-    /// The modules the log leaves ready or draining whose host holds something, which the
-    /// composition starts again as the daemon opens.
     pub(crate) fn to_restart(&self) -> Vec<(String, Digest<BundleKind>)> {
         self.restarting
             .iter()
-            .filter_map(|id| {
+            .filter_map(|k| {
                 self.rows
-                    .get(id)
+                    .get(k)
                     .and_then(|m| m.at.loaded())
-                    .map(|l| (id.clone(), l.digest))
+                    .map(|l| (k.1.clone(), l.digest))
             })
+            .collect::<BTreeSet<_>>()
+            .into_iter()
             .collect()
     }
 }
@@ -749,44 +778,13 @@ fn refused(reason: Reason, message: String, hint: &str) -> Refusal {
     Refusal::new(Code::Failed, reason, message).with_hint(hint)
 }
 
-/// The Operations in flight pinned to `digest` whose capability is one of `names`.
-fn retaining<'a>(
-    records: impl Iterator<Item = &'a Operation>,
-    digest: &Digest<BundleKind>,
-    names: &BTreeSet<&CapabilityName>,
-) -> Vec<&'a Operation> {
-    records
-        .filter(|r| !r.settled() && r.pinned.bundle.as_ref() == Some(digest))
-        .filter(|r| names.contains(&r.capability))
-        .collect()
-}
-
-fn retained(reference: &str, held: &[&Operation]) -> Option<Refusal> {
-    if held.is_empty() {
-        return None;
-    }
-    let what = if held.len() == 1 {
-        "an Operation in flight needs".to_owned()
-    } else {
-        format!("{} Operations in flight need", held.len())
-    };
-    let capabilities: BTreeSet<&str> = held.iter().map(|r| r.capability.as_str()).collect();
-    let operations: Vec<String> = held.iter().map(|r| r.id.to_string()).collect();
-    Some(refused(
-        reason::SW_MODULE_RETAINED,
-        format!(
-            "{reference} cannot go: {what} its handler for {} ({})",
-            capabilities.into_iter().collect::<Vec<_>>().join(", "),
-            operations.join(", ")
-        ),
-        "Let them finish, or abandon them with the consequence they leave (kernel.operation.abandon.v1); then change the module.",
-    ))
-}
+use crate::bundle_view::{retained, retaining};
 
 /// The Generation a start names: its digest, the one loaded, or the only one offered.
 fn generation_of(
     modules: &Modules,
     source: &dyn BundleSource,
+    context: &crate::context::ContextId,
     arguments: &Arguments,
 ) -> Result<Bundle, Refusal> {
     let offered: Vec<Offered> = source
@@ -813,7 +811,7 @@ fn generation_of(
                 ))
             })?,
         None => match modules
-            .module(&arguments.bundle)
+            .module(context, &arguments.bundle)
             .and_then(|m| m.at.loaded())
         {
             Some(loaded) if offered.iter().any(|o| o.digest == loaded.digest) => loaded.digest,
@@ -868,7 +866,7 @@ pub(crate) fn admit<'a>(
             "this daemon runs no bundles",
         ));
     };
-    let module = modules.module(&arguments.bundle);
+    let module = modules.module(&intent.context, &arguments.bundle);
     let loaded = module.and_then(|m| m.at.loaded());
     let state = |want: &str| {
         refused(
@@ -883,12 +881,12 @@ pub(crate) fn admit<'a>(
     };
     match change {
         Change::Start => {
-            let bundle = generation_of(modules, source, &arguments)?;
+            let bundle = generation_of(modules, source, &intent.context, &arguments)?;
             let reference = bundle.reference();
             let missing: Vec<String> = bundle
                 .requires
                 .iter()
-                .filter(|r| !modules.ready(r, registry))
+                .filter(|r| !modules.ready_in(&intent.context, r, registry))
                 .map(ToString::to_string)
                 .collect();
             if !missing.is_empty() {
@@ -908,9 +906,9 @@ pub(crate) fn admit<'a>(
                     Some("this build".to_owned())
                 } else {
                     modules
-                        .provider(&decl.name)
-                        .filter(|(_, l)| l.id != bundle.id)
-                        .map(|(_, l)| l.reference())
+                        .provider_in(&intent.context, &decl.name)
+                        .filter(|(_, _, l)| l.id != bundle.id)
+                        .map(|(_, _, l)| l.reference())
                 };
                 if let Some(held_by) = held_by {
                     return Err(refused(

@@ -54,6 +54,8 @@ pub(crate) struct FailedInputRecord {
     pub(crate) generation: Option<String>,
     pub(crate) input_revision: String,
     pub(crate) reason: String,
+    #[serde(default)]
+    pub(crate) detail: String,
     pub(crate) attempts: u32,
     pub(crate) since: String,
 }
@@ -188,6 +190,7 @@ impl FailedInputStore {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn record_failure(
         &self,
         bundle: &str,
@@ -195,6 +198,7 @@ impl FailedInputStore {
         generation: Option<String>,
         input_rev: String,
         reason: &str,
+        detail: &str,
         since: Timestamp,
     ) -> u32 {
         let (snapshot, seq, attempts) = {
@@ -210,6 +214,7 @@ impl FailedInputStore {
                     generation,
                     input_revision: input_rev,
                     reason: reason.to_owned(),
+                    detail: detail.to_owned(),
                     attempts,
                     since: since.to_string(),
                 },
@@ -242,6 +247,15 @@ impl FailedInputStore {
             .unwrap_or_else(PoisonError::into_inner)
             .get(&(bundle.to_owned(), context.clone()))
             .cloned()
+    }
+
+    pub(crate) fn snapshot_records(&self) -> Vec<((String, ContextId), FailedInputRecord)> {
+        self.records
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
     }
 }
 
@@ -453,35 +467,119 @@ impl RepairState {
 }
 
 impl Modules {
-    /// Returns all sanitized boot-scan failures plus any active Context-scoped start failures
-    /// for surfacing through `BundleSource::boot_failures` (no raw host paths).
-    pub(crate) fn collect_boot_failures(&self) -> Vec<BundleFailure> {
-        let mut out = self.repair.boot_failures.clone();
-        let failures = self
-            .last_failures
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        for ((bundle, ctx), f) in failures.iter() {
-            let rec = self.repair.failed_inputs.get(bundle, ctx);
-            let running_digest = self
-                .running
+    /// Rehydrates persisted deterministic start failures into `last_failures` and
+    /// `BundleAvailability` on reopen when on-disk inputs remain unchanged, so conditions,
+    /// `modules` View, and role availability survive restarts without triggering retry storms.
+    pub(crate) fn rehydrate_persisted_failures(&self) {
+        for ((bundle, ctx), rec) in self.repair.failed_inputs.snapshot_records() {
+            let Some(chosen_digest) = self.active_digest(&bundle).or_else(|| {
+                rec.generation
+                    .as_deref()
+                    .and_then(|d| d.parse::<Digest<BundleKind>>().ok())
+            }) else {
+                continue;
+            };
+            let Some(offer) = self.offered_read().get(&chosen_digest).cloned() else {
+                continue;
+            };
+            if self.should_self_heal_failed(
+                &bundle,
+                &ctx,
+                rec.generation.as_deref().unwrap_or(""),
+                Some(rec.reason.as_str()),
+                &chosen_digest,
+                &offer,
+            ) {
+                continue;
+            }
+            let since = rec
+                .since
+                .parse::<Timestamp>()
+                .unwrap_or_else(|_| (self.settings.now)());
+            let detail: std::sync::Arc<str> = if rec.detail.is_empty() {
+                format!("{bundle} failed with {}", rec.reason).into()
+            } else {
+                rec.detail.clone().into()
+            };
+            let reason = Reason::read(rec.reason.clone());
+            self.last_failures
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .keys()
-                .find(|k| {
-                    self.offered_read()
-                        .get(&k.digest)
-                        .is_some_and(|o| o.manifest.id() == bundle)
-                        && k.context.as_ref().unwrap_or(&ContextId::default()) == ctx
-                })
-                .map(|k| k.digest.to_string());
+                .insert(
+                    (bundle.clone(), ctx.clone()),
+                    crate::availability::StartFailure {
+                        reason: reason.clone(),
+                        detail: std::sync::Arc::clone(&detail),
+                        generation: rec.generation.clone(),
+                        since,
+                    },
+                );
+            self.roles.mark_unavailable_in(
+                &bundle,
+                &ctx,
+                reason.clone(),
+                std::sync::Arc::clone(&detail),
+                rec.generation.clone(),
+                since,
+                None,
+            );
+            if let Some(session) = self.settings.providers.session_in(&bundle, &ctx) {
+                session.availability().mark_unavailable(
+                    reason,
+                    detail,
+                    rec.generation.clone(),
+                    since,
+                    None,
+                );
+            }
+        }
+    }
+
+    /// Returns all sanitized boot-scan failures plus any active Context-scoped start failures
+    /// for surfacing through `BundleSource::boot_failures` (no raw host paths).
+    /// Takes snapshots sequentially without nested locks (avoiding any `running` <-> `offered`
+    /// lock-order inversion).
+    pub(crate) fn collect_boot_failures(&self) -> Vec<BundleFailure> {
+        let mut out = self.repair.boot_failures.clone();
+        // Snapshot `offered` (digest -> bundle_id) first, then `running` keys, then `last_failures`
+        // — never nesting locks.
+        let digest_to_bundle: BTreeMap<Digest<BundleKind>, String> = self
+            .offered_read()
+            .iter()
+            .map(|(d, o)| (*d, o.manifest.id().to_owned()))
+            .collect();
+        let running_by_bundle_ctx: BTreeMap<(String, ContextId), String> = self
+            .running
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .keys()
+            .filter_map(|k| {
+                let bundle = digest_to_bundle.get(&k.digest)?;
+                let ctx = k.context.clone().unwrap_or_default();
+                Some(((bundle.clone(), ctx), k.digest.to_string()))
+            })
+            .collect();
+        let failures: Vec<_> = self
+            .last_failures
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        for ((bundle, ctx), f) in failures {
+            let rec = self.repair.failed_inputs.get(&bundle, &ctx);
+            let running_digest = running_by_bundle_ctx
+                .get(&(bundle.clone(), ctx.clone()))
+                .cloned();
             out.push(BundleFailure {
-                bundle: bundle.clone(),
-                context: (!ctx.is_default()).then(|| ctx.clone()),
-                attempted_digest: f.generation.clone(),
+                bundle,
+                // Always `Some(ctx)` (including `Some(default)`) so default-Context failures
+                // are strictly distinct from host-global (`None`) boot-scan failures.
+                context: Some(ctx),
+                attempted_digest: f.generation,
                 running_digest,
                 input_revision: rec.as_ref().map(|r| r.input_revision.clone()),
-                reason: f.reason.clone(),
+                reason: f.reason,
                 detail: f.detail.to_string(),
                 since: f.since,
                 attempts: rec.as_ref().map_or(1, |r| r.attempts),
@@ -497,6 +595,7 @@ impl Modules {
         context: &ContextId,
         generation: Option<String>,
         reason: &str,
+        detail: &str,
         since: Timestamp,
     ) {
         let inst = generation
@@ -516,7 +615,7 @@ impl Modules {
         let _ = self
             .repair
             .failed_inputs
-            .record_failure(bundle, context, generation, rev, reason, since);
+            .record_failure(bundle, context, generation, rev, reason, detail, since);
     }
 
     /// Evaluates whether a `failed` module row in `restore()` is eligible for self-healing

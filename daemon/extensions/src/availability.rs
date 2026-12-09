@@ -206,6 +206,7 @@ impl Modules {
             context,
             generation.clone(),
             reason.as_str(),
+            &detail,
             since,
         );
         {

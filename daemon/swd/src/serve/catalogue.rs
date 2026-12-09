@@ -9,20 +9,20 @@ use super::composition_error;
 use crate::error::SwdError;
 
 /// What the daemon reads as itself once its socket serves: the reads of each start, the
-/// recurring reads it follows, none under `--no-schedules`, and the modules it starts again.
+/// recurring reads it follows (`None` under `--no-schedules`, which also skips orphan schedule
+/// reconciliation so existing durable schedules are preserved), and the modules it starts again.
 pub(super) struct Reads<'a> {
     pub(super) at_start: &'a [StartRead],
-    pub(super) schedules: &'a [StartRead],
+    pub(super) schedules: Option<&'a [StartRead]>,
     pub(super) schedule_contexts: &'a BTreeMap<String, ContextId>,
     pub(super) extensions: Option<&'a sw_extensions::Extensions>,
 }
 
 /// Submits the daemon's one-shot startup reads and recurring schedules (honoring per-Context
-/// schedule bindings and cancelling orphaned per-Context ticket schedules for removed Contexts),
-/// logging each outcome.
+/// schedule bindings and cancelling orphaned per-Context ticket schedules for removed Contexts
+/// only when schedule management is enabled), logging each outcome.
 pub(super) async fn submit_startup_reads(daemon: &Daemon, reads: &Reads<'_>) {
     let at_start = reads.at_start;
-    let schedules = reads.schedules;
     let schedule_contexts = reads.schedule_contexts;
     for (name, answer) in daemon.submit_start_reads(at_start).await {
         match answer {
@@ -32,6 +32,9 @@ pub(super) async fn submit_startup_reads(daemon: &Daemon, reads: &Reads<'_>) {
             Err(error) => tracing::warn!(read = %name, %error, "the start read was refused"),
         }
     }
+    let Some(schedules) = reads.schedules else {
+        return;
+    };
     if let Ok(ticket_cap) = CapabilityName::new(crate::tickets::SNAPSHOTS_OBSERVE_CAPABILITY) {
         let active_ticket_contexts: BTreeSet<ContextId> = schedules
             .iter()

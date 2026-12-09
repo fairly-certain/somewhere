@@ -36,6 +36,7 @@ use sw_core::{Composer, Daemon};
 use sw_kernel::{Builtin, BundleSource, ContextId, ModuleHandlers, Registry};
 
 mod availability;
+mod bundle_lock;
 pub mod class;
 pub mod compiled;
 pub mod confine;

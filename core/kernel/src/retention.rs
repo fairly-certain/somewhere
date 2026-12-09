@@ -95,6 +95,16 @@ pub(crate) struct RetentionState {
     /// Resident `Core::records` ordered by `(record.last_seq, op_id)` for O(log N + k) tail
     /// range scans in the `operations` View without iterating all 1,024 resident records.
     pub(crate) by_last_seq: BTreeSet<(Seq, OperationId)>,
+    /// Live (unsettled) Operations indexed by `(pinned_bundle_digest, context)` so the
+    /// `modules` View reads Context-scoped `in_flight` ops in O(log N) without scanning
+    /// retained settled history (P3).
+    pub(crate) live_by_bundle: BTreeMap<
+        (
+            sw_digest::Digest<sw_digest::Bundle>,
+            crate::context::ContextId,
+        ),
+        BTreeSet<OperationId>,
+    >,
 }
 
 impl RetentionState {
@@ -114,6 +124,7 @@ impl RetentionState {
             last_seq: Seq::ZERO,
             evicted_max_seq: Seq::ZERO,
             by_last_seq: BTreeSet::new(),
+            live_by_bundle: BTreeMap::new(),
         }
     }
 
@@ -124,26 +135,38 @@ impl RetentionState {
 }
 
 impl Core {
-    /// Inserts `record` for `id` into `Core::records`, keeping `retention.by_last_seq` in sync.
+    /// Inserts `record` for `id` into `Core::records`, keeping `by_last_seq` and `live_by_bundle` in sync.
     pub(crate) fn insert_record(
         &mut self,
         id: OperationId,
         record: Operation,
     ) -> Option<Operation> {
         let new_seq = record.last_seq;
+        let new_live = (!record.settled())
+            .then(|| record.pinned.bundle.map(|d| (d, record.context.clone())))
+            .flatten();
         let prior = self.records.insert(id, record);
         if let Some(ref old) = prior {
             self.retention.by_last_seq.remove(&(old.last_seq, id));
+            crate::bundle_view::untrack_live_bundle(&mut self.retention, id, old);
         }
         self.retention.by_last_seq.insert((new_seq, id));
+        if let Some(key) = new_live {
+            self.retention
+                .live_by_bundle
+                .entry(key)
+                .or_default()
+                .insert(id);
+        }
         prior
     }
 
-    /// Removes `id` from `Core::records`, keeping `retention.by_last_seq` in sync.
+    /// Removes `id` from `Core::records`, keeping `by_last_seq` and `live_by_bundle` in sync.
     pub(crate) fn remove_record(&mut self, id: OperationId) -> Option<Operation> {
         let removed = self.records.remove(&id);
         if let Some(ref old) = removed {
             self.retention.by_last_seq.remove(&(old.last_seq, id));
+            crate::bundle_view::untrack_live_bundle(&mut self.retention, id, old);
         }
         removed
     }

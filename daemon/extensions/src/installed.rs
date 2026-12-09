@@ -323,21 +323,19 @@ pub fn recover_interrupted_generations(bundle_dir: &Path) {
         let Some(name_str) = name.to_str() else {
             continue;
         };
-        if let Some(stem) = name_str
-            .strip_prefix('.')
-            .and_then(|s| s.strip_suffix(".tmp"))
+        if let Some(rest) = name_str.strip_prefix('.')
+            && let Some((stem, suffix)) = rest.split_once('.')
             && is_digest_dir_name(stem)
+            && (suffix == "tmp" || suffix.starts_with("tmp."))
         {
             crate::upgrade_stage::remove_entry_any(&entry.path());
             continue;
         }
-        let Some(stem) = name_str
-            .strip_prefix('.')
-            .and_then(|s| s.strip_suffix(".old"))
+        let Some((stem, suffix)) = name_str.strip_prefix('.').and_then(|r| r.split_once('.'))
         else {
             continue;
         };
-        if !is_digest_dir_name(stem) {
+        if !(suffix == "old" || suffix.starts_with("old.")) || !is_digest_dir_name(stem) {
             continue;
         }
         let stashed = entry.path();
@@ -457,8 +455,10 @@ fn resolve_current_pointer_dir(bundle_dir: &Path) -> Option<PathBuf> {
 /// Active generation directory inside `<bundles_dir>/<bundle_id>/`:
 /// 1. `.current` pointer (symlink or file naming a direct `<hex>` or nested `generations/<hex>`
 ///    digest subdirectory contained strictly inside `bundle_dir`),
-/// 2. Legacy flat `<bundles_dir>/<bundle_id>/` when it holds `manifest.json` directly,
-/// 3. Otherwise the last sorted digest subdirectory containing `manifest.json`.
+/// 2. Legacy flat `<bundles_dir>/<bundle_id>/` when it holds `manifest.json` directly.
+///
+/// Never silently picks an arbitrary digest directory when a CAS store has a missing or
+/// corrupt `.current` pointer.
 pub fn current_dir(bundle_dir: &Path) -> Option<PathBuf> {
     if let Some(resolved) = resolve_current_pointer_dir(bundle_dir) {
         return Some(resolved);
@@ -466,10 +466,7 @@ pub fn current_dir(bundle_dir: &Path) -> Option<PathBuf> {
     if bundle_dir.join(MANIFEST).is_file() {
         return Some(bundle_dir.to_path_buf());
     }
-    digest_subdirs(bundle_dir)
-        .into_iter()
-        .rev()
-        .find(|d| d.join(MANIFEST).is_file())
+    None
 }
 
 /// The Generation of a bundle whose manifest has the digest `manifest` and whose executable
@@ -696,6 +693,11 @@ pub fn load_from_roots(roots: &[&Path], ceilings: &crate::scope::Ceilings) -> Lo
             }
             if let Some((id, gen_id)) = cur_for_dir {
                 current.entry(id).or_insert(gen_id);
+            } else if std::fs::symlink_metadata(bundle_dir.join(CURRENT)).is_ok() {
+                problems.push(problem(
+                    &bundle_dir.join(CURRENT),
+                    "content-addressed bundle has an invalid or dangling .current pointer",
+                ));
             }
         }
     }

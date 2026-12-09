@@ -618,17 +618,20 @@ async fn wait_for_provider_keys(
         if expected.iter().all(|k| keys.contains(k)) {
             return;
         }
-        if let Ok(page) = daemon
-            .view(sw_kernel::ViewRequest {
-                view: "modules".into(),
-                ..Default::default()
-            })
-            .await
-            && let Some(failed) = page.rows.iter().find(|r| {
-                r["bundle"].as_str() == Some(BUNDLE_ID) && r["state"].as_str() == Some("failed")
-            })
-        {
-            panic!("provider bundle failed to start: {failed}");
+        for key in expected {
+            if let Ok(page) = daemon
+                .view(sw_kernel::ViewRequest {
+                    view: "modules".into(),
+                    context: key.context.clone().unwrap_or_default(),
+                    ..Default::default()
+                })
+                .await
+                && let Some(failed) = page.rows.iter().find(|r| {
+                    r["bundle"].as_str() == Some(BUNDLE_ID) && r["state"].as_str() == Some("failed")
+                })
+            {
+                panic!("provider bundle failed to start: {failed}");
+            }
         }
         assert!(
             changes.changed().await.is_ok(),
@@ -1423,6 +1426,7 @@ item = "CLOUD_TOKEN"
     let modules_after_cross_failure = daemon
         .view(sw_kernel::ViewRequest {
             view: "modules".into(),
+            context: work.clone(),
             ..Default::default()
         })
         .await
@@ -1467,6 +1471,7 @@ item = "CLOUD_TOKEN"
     let modules_view = daemon
         .view(sw_kernel::ViewRequest {
             view: "modules".into(),
+            context: work.clone(),
             ..Default::default()
         })
         .await

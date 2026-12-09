@@ -158,7 +158,8 @@ LoseWorker ==
     /\ UNCHANGED <<allowed, lease, intent, begun, child, cancel, result, restarts, effect, retrySeen, cancelWaiting, resolved, timedOut>>
 
 \* Attempt deadline expiry (Driver::expire -> Kernel::effect_timed_out): repeatable reads
-\* fail directly without restart amplification, while writes enter recovery unchanged.
+\* fail directly without restart amplification (or defer durably in timeout_wait until live
+\* children settle, surviving crash/reopen without replay), while writes enter recovery unchanged.
 EffectTimedOut ==
     /\ phase = "running"
     /\ active' = FALSE
@@ -169,6 +170,28 @@ EffectTimedOut ==
        ELSE /\ phase' = "recovery"
             /\ UNCHANGED result
     /\ UNCHANGED <<allowed, lease, intent, begun, child, cancel, restarts, effect, retrySeen, cancelWaiting, resolved>>
+
+EffectTimedOutWithChild ==
+    /\ phase = "running" /\ effect = "repeatable_read"
+    /\ phase' = "timeout_wait"
+    /\ active' = FALSE
+    /\ child' = TRUE
+    /\ timedOut' = TRUE
+    /\ UNCHANGED <<allowed, lease, intent, begun, cancel, result, restarts, effect, retrySeen, cancelWaiting, resolved>>
+
+TimedOutChildSettles ==
+    /\ phase = "timeout_wait"
+    /\ phase' = "result"
+    /\ child' = FALSE
+    /\ result' = "failed"
+    /\ UNCHANGED <<allowed, lease, intent, begun, active, cancel, restarts, effect, retrySeen, cancelWaiting, resolved, timedOut>>
+
+TimedOutChildUnknown ==
+    /\ phase = "timeout_wait"
+    /\ phase' = "result"
+    /\ child' = FALSE
+    /\ result' = "outcome_unknown"
+    /\ UNCHANGED <<allowed, lease, intent, begun, active, cancel, restarts, effect, retrySeen, cancelWaiting, resolved, timedOut>>
 
 RecoverReplayable ==
     /\ phase = "recovery" /\ restarts = 0 /\ effect \in {"repeatable_read", "idempotent_write"}
@@ -266,6 +289,9 @@ Next == Refuse
         \/ EffectFails
         \/ LoseWorker
         \/ EffectTimedOut
+        \/ EffectTimedOutWithChild
+        \/ TimedOutChildSettles
+        \/ TimedOutChildUnknown
         \/ RecoverReplayable
         \/ RecoveryLimit
         \/ RecoverReceipt
@@ -308,9 +334,12 @@ ReconcilableOutcomeStands ==
 KnownEffectClass == effect \in {"repeatable_read", "idempotent_write", "reconcilable_write", "non_replayable"}
 
 \* A repeatable read that expires via EffectTimedOut never enters recovery or restarts:
-\* it concludes failed directly and moves only through result -> published -> settled.
+\* it concludes failed directly (or waits durably in timeout_wait until its child settles,
+\* surviving crash/reopen without replay) and moves only through result -> published -> settled.
 TimedOutReadNeverRecovers ==
     (timedOut /\ effect = "repeatable_read") =>
-        (phase \in {"result", "published", "settled"} /\ result = "failed")
+        (phase \in {"timeout_wait", "result", "published", "settled"}
+         /\ (phase = "timeout_wait" => (~active /\ child /\ result = "none"))
+         /\ (phase # "timeout_wait" => result \in {"failed", "outcome_unknown"}))
 
 ====

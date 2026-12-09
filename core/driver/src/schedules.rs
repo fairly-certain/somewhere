@@ -127,7 +127,7 @@ impl Daemon {
                 Err(CoreError::Refused(refusal))
                     if refusal.reason == kernel_reason::SW_INTENT_PAYLOAD_MISMATCH =>
                 {
-                    self.cancel_superseded_schedule(&principal, &key, &raw_key)
+                    self.cancel_superseded_schedule(&principal, &context, &key, &raw_key)
                         .await;
                     continue;
                 }
@@ -161,11 +161,15 @@ impl Daemon {
     async fn cancel_superseded_schedule(
         &self,
         principal: &Principal,
+        context: &ContextId,
         key: &IntentKey,
         raw_key: &str,
     ) {
         let Ok(Some(old_id)) = self
-            .by_key(Scope::root(principal.clone()), key.clone())
+            .by_key(
+                Scope::root_in(context.clone(), principal.clone()),
+                key.clone(),
+            )
             .await
         else {
             return;

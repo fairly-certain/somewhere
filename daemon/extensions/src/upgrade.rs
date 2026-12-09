@@ -250,7 +250,8 @@ async fn run_upgrade(
         .or_else(|| lookup_modules(&settings.bundles_dir, &settings.config_dir));
     let bundle_dir = settings.bundles_dir.join(&args.bundle);
     let previous_dir = bundle_dir.join(PREVIOUS_DIR);
-    let current_dir = installed::current_dir(&bundle_dir);
+    let current_dir = crate::bundle_lock::checked_current_dir(&bundle_dir)
+        .map_err(|msg| failed(ROLLED_BACK, msg))?;
     let from_dir = current_dir.as_deref().unwrap_or(&bundle_dir);
     let current_installed = current_dir.as_deref().and_then(|d| installed::read(d).ok());
     let from_generation = current_installed.as_ref().map(|i| i.generation.to_string());
@@ -554,7 +555,9 @@ async fn run_upgrade(
             socket: Some(settings.confine.socket.clone()),
             state: Some(settings.confine.state.clone()),
         };
-        modules.roles.refresh_bundle(&final_installed, &forbidden);
+        modules
+            .roles
+            .refresh_bundle_in(&final_installed, &forbidden, context);
         modules
             .settings
             .providers

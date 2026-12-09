@@ -789,6 +789,28 @@ async fn p5_gate_p4_five_contexts_gt32_tickets_fairness_zero_cross_context_trigg
             OperationState::Settled(Terminal::Succeeded)
         ));
     }
+    // Populate comparable ticket claims in ctx-2..ctx-5 too (Gate P4 multi-Context load).
+    for (idx, name) in ctx_names[1..].iter().enumerate() {
+        let ctx: ContextId = name.parse().expect("ctx");
+        for j in 1..=4 {
+            let op = run_intent(
+                &started.daemon,
+                &format!("claim-{name}-{j}"),
+                "claims.assert.v1",
+                json!({
+                    "subject": format!("res_{name}_{j}"),
+                    "type": "implements",
+                    "object": {"kind": "reference", "source": "youtrack", "id": format!("INT-{}", 500 + idx * 10 + j)}
+                }),
+                ctx.clone(),
+            )
+            .await;
+            assert!(matches!(
+                op.state,
+                OperationState::Settled(Terminal::Succeeded)
+            ));
+        }
+    }
 
     let submitted = started
         .daemon
@@ -874,6 +896,35 @@ async fn p5_gate_p4_five_contexts_gt32_tickets_fairness_zero_cross_context_trigg
         snapshots.get_in(&ctx_1, "youtrack:INT-033").is_none(),
         "ticket 33 waits for run 2 cursor advance"
     );
+    // Verify ctx-2..ctx-5 also refreshed all 4 of their referenced tickets on run 1.
+    for (idx, name) in ctx_names[1..].iter().enumerate() {
+        let ctx: ContextId = name.parse().expect("ctx");
+        for j in 1..=4 {
+            let key = format!("youtrack:INT-{}", 500 + idx * 10 + j);
+            assert!(
+                snapshots.get_in(&ctx, &key).is_some(),
+                "{name} must refresh {key} on run 1"
+            );
+        }
+    }
+
+    // Default-Context trigger must also dispatch 0 triggers into ctx-1..ctx-5 (SameContext).
+    let default_trigger = run_intent(
+        &started.daemon,
+        "claim-trigger-default",
+        "claims.assert.v1",
+        json!({
+            "subject": "res_default_trigger",
+            "type": "implements",
+            "object": {"kind": "reference", "source": "youtrack", "id": "INT-999"}
+        }),
+        ContextId::default(),
+    )
+    .await;
+    assert!(matches!(
+        default_trigger.state,
+        OperationState::Settled(Terminal::Succeeded)
+    ));
 
     let trigger_op = run_intent(
         &started.daemon,
@@ -982,6 +1033,172 @@ async fn p5_gate_p4_five_contexts_gt32_tickets_fairness_zero_cross_context_trigg
             .expect("exists");
         assert!(!op.record.settled(), "{name} schedule must remain live");
     }
+
+    started.daemon.stop();
+    let _ = started.thread.join();
+}
+
+/// Gate P3 & Context isolation regression:
+/// - Context A `ready` never masks Context B's failed start in `modules` View.
+/// - Default-Context failures never leak to named Contexts.
+/// - Bounded `modules` View page time stays flat as unrelated settled history grows 10x.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn p4_gate_p3_context_isolation_and_flat_bounded_modules_page() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bundles_dir = dir.path().join("bundles");
+    let (m_text, s_text) =
+        manifest_with_matchers("p3-iso", "youtrack", &["youtrack"], &["INT"], true);
+    let m_dig = sw_digest::digest::<sw_digest::Bundle>(&m_text).expect("digest");
+    let exe = ticket_script("p3-iso", "youtrack", &m_dig.to_string(), "IsoTitle");
+    let exe_path = stage_bundle(&bundles_dir, "p3-iso", &m_text, &s_text, &exe);
+
+    let cfg = sw_config::Config::default();
+    let contexts = swd::tickets::TicketContextMap::from_config(&cfg);
+    let (started, _ext, _comp, _snaps, _sock) =
+        open_p5_daemon(dir.path(), &bundles_dir, contexts, false);
+
+    let ctx_a: ContextId = "ctx-a".parse().expect("ctx-a");
+    let ctx_b: ContextId = "ctx-b".parse().expect("ctx-b");
+    let caller: Principal = "user@host".parse().expect("caller");
+
+    // Start succeeds in ctx-a.
+    let ok_a = run_intent(
+        &started.daemon,
+        "p3-start-a",
+        bundle::START,
+        json!({"bundle": "p3-iso"}),
+        ctx_a.clone(),
+    )
+    .await;
+    assert!(matches!(
+        ok_a.state,
+        OperationState::Settled(Terminal::Succeeded)
+    ));
+
+    // Tamper executable so starts in ctx-b and default Context fail with SW_EXTENSION_DIGEST.
+    std::fs::write(&exe_path, b"#!/bin/sh\necho bad\n").expect("tamper");
+    let fail_b = run_intent(
+        &started.daemon,
+        "p3-start-b",
+        bundle::START,
+        json!({"bundle": "p3-iso"}),
+        ctx_b.clone(),
+    )
+    .await;
+    assert!(matches!(
+        fail_b.state,
+        OperationState::Settled(Terminal::Failed(_))
+    ));
+    let fail_def = run_intent(
+        &started.daemon,
+        "p3-start-default",
+        bundle::START,
+        json!({"bundle": "p3-iso"}),
+        ContextId::default(),
+    )
+    .await;
+    assert!(matches!(
+        fail_def.state,
+        OperationState::Settled(Terminal::Failed(_))
+    ));
+
+    // ctx-a sees `ready` and does NOT see ctx-b or default failures.
+    let page_a = started
+        .daemon
+        .view(sw_kernel::ViewRequest {
+            view: bundle::VIEW.into(),
+            context: ctx_a.clone(),
+            principal: Some(caller.clone()),
+            ..Default::default()
+        })
+        .await
+        .expect("view ctx-a");
+    assert_eq!(
+        page_a.rows.len(),
+        1,
+        "ctx-a should see only its own row: {:?}",
+        page_a.rows
+    );
+    assert_eq!(page_a.rows[0]["state"], "ready");
+
+    // ctx-b sees `failed` — NOT masked by ctx-a's `ready`!
+    let page_b = started
+        .daemon
+        .view(sw_kernel::ViewRequest {
+            view: bundle::VIEW.into(),
+            context: ctx_b.clone(),
+            principal: Some(caller.clone()),
+            ..Default::default()
+        })
+        .await
+        .expect("view ctx-b");
+    assert_eq!(
+        page_b.rows.len(),
+        1,
+        "ctx-b should see only its own failed row: {:?}",
+        page_b.rows
+    );
+    assert_eq!(page_b.rows[0]["state"], "failed");
+    assert_eq!(page_b.rows[0]["reason"], "SW_EXTENSION_DIGEST");
+
+    // Unrelated ctx-c sees ZERO rows (default-Context failure must NOT leak to named Contexts!).
+    let ctx_c: ContextId = "ctx-c".parse().expect("ctx-c");
+    let page_c = started
+        .daemon
+        .view(sw_kernel::ViewRequest {
+            view: bundle::VIEW.into(),
+            context: ctx_c.clone(),
+            principal: Some(caller.clone()),
+            ..Default::default()
+        })
+        .await
+        .expect("view ctx-c");
+    assert!(
+        page_c.rows.is_empty(),
+        "named ctx-c must not see default-Context or sibling failures: {:?}",
+        page_c.rows
+    );
+
+    // P3 bounded page check under 10x unrelated settled history records.
+    for i in 0..100 {
+        let op = run_intent(
+            &started.daemon,
+            &format!("p3-hist-{i}"),
+            "claims.assert.v1",
+            json!({
+                "subject": format!("res_hist_{i}"),
+                "type": "implements",
+                "object": {"kind": "reference", "source": "youtrack", "id": format!("INT-{i}")}
+            }),
+            ctx_c.clone(),
+        )
+        .await;
+        assert!(matches!(
+            op.state,
+            OperationState::Settled(Terminal::Succeeded)
+        ));
+    }
+    let t0 = SystemClock.now();
+    let bounded = started
+        .daemon
+        .view(sw_kernel::ViewRequest {
+            view: bundle::VIEW.into(),
+            context: ctx_a.clone(),
+            principal: Some(caller),
+            budget: sw_kernel::Budget {
+                rows: Some(10),
+                bytes: None,
+            },
+            ..Default::default()
+        })
+        .await
+        .expect("bounded view");
+    let elapsed = SystemClock.now().duration_since(t0);
+    assert_eq!(bounded.rows.len(), 1);
+    assert!(
+        elapsed < SignedDuration::from_millis(250),
+        "P3: bounded modules View page took {elapsed:?}"
+    );
 
     started.daemon.stop();
     let _ = started.thread.join();

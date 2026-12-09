@@ -23,6 +23,12 @@ pub(crate) const BORROWER_WAIT_PURPOSE: &str = "waiting for sibling borrower to 
 /// children to settle before publishing its result and releasing its exclusive Leases.
 pub(crate) const SPAWNED_CHILDREN_WAIT_PURPOSE: &str = "waiting for spawned children to settle";
 
+/// Durable purpose marker on `Admitted::Wait` when a timed-out parent (`SW_EFFECT_TIMEOUT`)
+/// defers its conclusion until live spawned children settle, so a crash + reopen cannot
+/// replay the timed-out read once those children finish.
+pub(crate) const TIMED_OUT_CHILDREN_WAIT_PURPOSE: &str =
+    "waiting for spawned children to settle after effect timeout";
+
 /// Wait entry on a sibling borrower's settlement (`operation:<sib>:settled`).
 pub(crate) fn borrower_wait(
     operation: OperationId,
@@ -50,9 +56,10 @@ pub(crate) fn borrower_wait(
 pub(crate) const MAX_CHILD_WAIT_SUBJECTS: usize = 32;
 
 /// Wait entry holding a parent Operation open until a bounded batch of live spawned children settles.
-pub(crate) fn spawned_children_wait(
+pub(crate) fn spawned_children_wait_with_purpose(
     operation: OperationId,
     children: Vec<OperationId>,
+    purpose: &str,
     now: Timestamp,
 ) -> Result<NewEntry, Abort> {
     Ok(NewEntry::new(
@@ -69,7 +76,7 @@ pub(crate) fn spawned_children_wait(
             ask: None,
             interaction: None,
             deadline: None,
-            purpose: Some(SPAWNED_CHILDREN_WAIT_PURPOSE.to_owned()),
+            purpose: Some(purpose.to_owned()),
         }),
     )?)
 }
@@ -281,37 +288,45 @@ pub(crate) fn child_unknown_conclusion(
     }
 }
 
-/// Whether `record` was waiting on `SPAWNED_CHILDREN_WAIT_PURPOSE` across a daemon crash and
-/// therefore has no in-memory pending conclusion once woken.
-pub(crate) fn crashed_waiting_on_children(core: &Core, record: &Operation) -> bool {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CrashedChildWaitKind {
+    NonReplayableInterrupted,
+    EffectTimedOut,
+}
+
+fn crashed_waiting_on_children_kind(
+    core: &Core,
+    record: &Operation,
+) -> Option<CrashedChildWaitKind> {
     if !record.awaiting || record.waiting.is_some() || record.result.is_some() {
-        return false;
+        return None;
     }
     if core.pending_conclusions.contains_key(&record.id) {
-        return false;
+        return None;
     }
-    let last_wait_is_spawned = core.journals.get(&record.id).is_some_and(|journal| {
-        journal
-            .iter()
-            .rev()
-            .find_map(|e| match &e.body {
-                Body::Admitted(Admitted_::Wait { purpose, .. }) => {
-                    Some(purpose.as_deref() == Some(SPAWNED_CHILDREN_WAIT_PURPOSE))
-                }
-                Body::Accepted(_)
-                | Body::Intent(_)
-                | Body::Admitted(_)
-                | Body::EffectBegun(_)
-                | Body::Receipt(_)
-                | Body::Result(_)
-                | Body::Published(_)
-                | Body::Settled(_)
-                | Body::Note(_)
-                | Body::Resnapshot(_) => None,
-            })
-            .unwrap_or(false)
-    });
-    last_wait_is_spawned && record.effect == EffectClass::NonReplayable
+    let last_purpose = core.journals.get(&record.id).and_then(|journal| {
+        journal.iter().rev().find_map(|e| match &e.body {
+            Body::Admitted(Admitted_::Wait { purpose, .. }) => purpose.as_deref(),
+            Body::Accepted(_)
+            | Body::Intent(_)
+            | Body::Admitted(_)
+            | Body::EffectBegun(_)
+            | Body::Receipt(_)
+            | Body::Result(_)
+            | Body::Published(_)
+            | Body::Settled(_)
+            | Body::Note(_)
+            | Body::Resnapshot(_) => None,
+        })
+    })?;
+    if last_purpose == TIMED_OUT_CHILDREN_WAIT_PURPOSE {
+        return Some(CrashedChildWaitKind::EffectTimedOut);
+    }
+    if last_purpose == SPAWNED_CHILDREN_WAIT_PURPOSE && record.effect == EffectClass::NonReplayable
+    {
+        return Some(CrashedChildWaitKind::NonReplayableInterrupted);
+    }
+    None
 }
 
 /// Computes the borrowed ancestor Leases whose Generation should advance to `generation` when
@@ -431,7 +446,16 @@ pub(crate) fn conclude_or_defer_for_children(
     {
         let live = live_children_of(core, &record);
         if !live.is_empty() {
-            let wait = spawned_children_wait(operation, live, now)?;
+            let purpose = if conclusion
+                .error
+                .as_ref()
+                .is_some_and(|e| e.reason == reason::SW_EFFECT_TIMEOUT)
+            {
+                TIMED_OUT_CHILDREN_WAIT_PURPOSE
+            } else {
+                SPAWNED_CHILDREN_WAIT_PURPOSE
+            };
+            let wait = spawned_children_wait_with_purpose(operation, live, purpose, now)?;
             core.append(tx, vec![wait])?;
             core.pending_conclusions.insert(operation, conclusion);
             return Ok(());
@@ -448,53 +472,73 @@ pub(crate) fn step_pending_conclusion(
     now: Timestamp,
 ) -> Result<bool, Abort> {
     let op = record.id;
-    if !core.pending_conclusions.contains_key(&op) {
+    let Some(pending) = core.pending_conclusions.get(&op).cloned() else {
         return Ok(false);
-    }
+    };
     let live = live_children_of(core, record);
     if !live.is_empty() {
-        let wait = spawned_children_wait(op, live, now)?;
+        let purpose = if pending
+            .error
+            .as_ref()
+            .is_some_and(|e| e.reason == reason::SW_EFFECT_TIMEOUT)
+        {
+            TIMED_OUT_CHILDREN_WAIT_PURPOSE
+        } else {
+            SPAWNED_CHILDREN_WAIT_PURPOSE
+        };
+        let wait = spawned_children_wait_with_purpose(op, live, purpose, now)?;
         core.append(tx, vec![wait])?;
         return Ok(true);
     }
-    if let Some(conclusion) = core.pending_conclusions.get(&op).cloned() {
-        core.conclude(tx, op, conclusion, now)?;
-        core.pending_conclusions.remove(&op);
-    }
+    core.conclude(tx, op, pending, now)?;
+    core.pending_conclusions.remove(&op);
     Ok(true)
 }
 
-/// Handles a non-replayable parent woken from `SPAWNED_CHILDREN_WAIT_PURPOSE` after a crash.
+/// Handles a parent woken from a deferred child-settlement wait after a daemon crash (either a
+/// non-replayable parent or a timed-out effect whose deferred `SW_EFFECT_TIMEOUT` was journaled).
 pub(crate) fn step_crashed_waiting_on_children(
     core: &mut Core,
     tx: &mut sw_store::Txn<'_, sw_store::Full>,
     record: &Operation,
     now: Timestamp,
 ) -> Result<bool, Abort> {
-    if !crashed_waiting_on_children(core, record) {
+    let Some(kind) = crashed_waiting_on_children_kind(core, record) else {
         return Ok(false);
-    }
+    };
     let op = record.id;
     let live = live_children_of(core, record);
     if !live.is_empty() {
-        let wait = spawned_children_wait(op, live, now)?;
+        let purpose = match kind {
+            CrashedChildWaitKind::EffectTimedOut => TIMED_OUT_CHILDREN_WAIT_PURPOSE,
+            CrashedChildWaitKind::NonReplayableInterrupted => SPAWNED_CHILDREN_WAIT_PURPOSE,
+        };
+        let wait = spawned_children_wait_with_purpose(op, live, purpose, now)?;
         core.append(tx, vec![wait])?;
         return Ok(true);
     }
     let ended = if has_unknown_descendant(core, op) {
         child_unknown_conclusion(core, op, None)
     } else {
-        let mut interrupted = Conclusion::failed(
-            TerminalKind::Failed,
-            Code::OutcomeUnknown,
-            reason::SW_EFFECT_INTERRUPTED,
-            "a process loss interrupted a non-replayable parent while waiting on spawned children",
-        );
-        interrupted.last_entry = crate::kernel::last_begun(core, op).map(|(seq, _)| EntryRef {
+        let mut concluded = match kind {
+            CrashedChildWaitKind::EffectTimedOut => Conclusion::failed(
+                TerminalKind::Failed,
+                Code::Failed,
+                reason::SW_EFFECT_TIMEOUT,
+                "effect timed out while waiting on spawned children",
+            ),
+            CrashedChildWaitKind::NonReplayableInterrupted => Conclusion::failed(
+                TerminalKind::Failed,
+                Code::OutcomeUnknown,
+                reason::SW_EFFECT_INTERRUPTED,
+                "a process loss interrupted a non-replayable parent while waiting on spawned children",
+            ),
+        };
+        concluded.last_entry = crate::kernel::last_begun(core, op).map(|(seq, _)| EntryRef {
             seq,
             kind: EntryKind::EffectBegun,
         });
-        interrupted
+        concluded
     };
     core.conclude(tx, op, ended, now)?;
     Ok(true)

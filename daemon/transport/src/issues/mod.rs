@@ -88,6 +88,48 @@ pub(super) fn str_field<'a>(obj: &'a Value, key: &str) -> &'a str {
         .unwrap_or("")
 }
 
+async fn read_optional_view_all(
+    daemon: &Daemon,
+    reader: &Reader,
+    context: &sw_kernel::ContextId,
+    name: &str,
+) -> Option<ViewPage> {
+    const MAX_PAGES: usize = 16;
+    let mut offset = 0usize;
+    let mut merged: Option<ViewPage> = None;
+    for _ in 0..MAX_PAGES {
+        let req = ViewRequest {
+            view: name.into(),
+            operation: None,
+            budget: Budget {
+                rows: Some(1024),
+                bytes: Some(2 << 20),
+            },
+            offset,
+            principal: Some(reader.principal.clone()),
+            delegation: reader.delegation.clone(),
+            arguments: BTreeMap::new(),
+            context: context.clone(),
+        };
+        let page = daemon.catalogue_view(req).await.ok()?;
+        let next_offset = page
+            .omissions
+            .continuation
+            .as_ref()
+            .map(|c| c.offset)
+            .filter(|&o| o > offset);
+        match &mut merged {
+            None => merged = Some(page),
+            Some(acc) => acc.rows.extend(page.rows),
+        }
+        match next_offset {
+            Some(next) => offset = next,
+            None => break,
+        }
+    }
+    merged
+}
+
 async fn read_optional_view(
     daemon: &Daemon,
     reader: &Reader,
@@ -176,7 +218,7 @@ pub async fn issues_page(
         read_optional_view(daemon, reader, &query.context, "readiness"),
         read_optional_view(daemon, reader, &query.context, sw_kernel::ledger::VIEW),
         read_optional_view(daemon, reader, &query.context, "providers"),
-        read_optional_view(daemon, reader, &query.context, sw_kernel::bundle::VIEW),
+        read_optional_view_all(daemon, reader, &query.context, sw_kernel::bundle::VIEW),
         read_optional_view(daemon, reader, &query.context, "peers"),
     );
 
@@ -199,7 +241,7 @@ pub async fn issues_page(
         .or_else(|| readiness_page.as_ref().map(|p| p.cursor))
         .unwrap_or(crate::stream::now(daemon).await);
 
-    let coverage = machines_page
+    let mut coverage = machines_page
         .as_ref()
         .map(|p| p.coverage.clone())
         .unwrap_or_else(|| {
@@ -213,6 +255,17 @@ pub async fn issues_page(
                 detail: None,
             }]
         });
+    if modules_page.is_none() {
+        coverage.push(Coverage {
+            source: sw_kernel::bundle::VIEW.to_owned(),
+            status: CoverageStatus::Unavailable,
+            freshness: Freshness::Current,
+            complete: false,
+            observed_at: None,
+            received_at: None,
+            detail: Some("modules View unavailable when deriving issues".into()),
+        });
+    }
 
     let input = IssuesInput {
         local_daemon_id: daemon.info().id.to_string(),

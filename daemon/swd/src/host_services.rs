@@ -118,15 +118,23 @@ pub(crate) fn register(
     redact_ingress_grant_result(composer);
     crate::bases::register(composer, runner.clone())?;
     crate::host_setup::register(composer, runner)?;
-    let ticket_contexts = crate::tickets::TicketContextMap::from_config(config);
-    let ticket_snapshots = crate::tickets::register_for_contexts(
+    let ticket_contexts = crate::tickets::TicketContextStore::new(
+        crate::tickets::TicketContextMap::from_config(config),
+    );
+    let ticket_snapshots = crate::tickets::register_for_context_store(
         composer,
         follow_mirrors,
-        ticket_contexts,
+        ticket_contexts.clone(),
         Some(roles.clone()),
     )?;
     let allowed_contexts = sw_transport::AllowedContexts::new(crate::contexts::allowed_set(config));
-    crate::contexts::register(composer, paths, config, allowed_contexts.clone())?;
+    crate::contexts::register_with_tickets(
+        composer,
+        paths,
+        config,
+        allowed_contexts.clone(),
+        Some((ticket_contexts, ticket_snapshots.clone())),
+    )?;
     crate::bundle_registry::register_with_roles(
         composer,
         paths,

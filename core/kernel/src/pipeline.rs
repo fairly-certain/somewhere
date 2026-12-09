@@ -228,7 +228,7 @@ pub(crate) fn admit_with_cause(
     )
     .map_err(|r| Abort::Refused(Box::new(r)))?;
     if intent.parent.is_none()
-        && let Some(refusal) = core.modules.withholding(&intent.capability)
+        && let Some(refusal) = core.modules.withheld_for(&intent)
     {
         return Err(Abort::Refused(Box::new(refusal)));
     }
@@ -498,7 +498,7 @@ pub(crate) fn current(
     Generations {
         registry: Some(core.registry_generation()),
         run_registry,
-        bundle: core.modules.digest_of(&decl.name, &core.registry),
+        bundle: core.modules.digest_of(context, &decl.name, &core.registry),
         schema_in: Some(decl.input.digest()),
         schema_out: Some(decl.output.digest()),
         recovery: crate::revision::revision(decl, arguments).ok(),
@@ -1191,7 +1191,7 @@ impl Recorded {
             accepted: record.accepted_at,
             leases,
             steps,
-            missing: core.modules.missing(&record.capability, &core.registry),
+            missing: core.modules.missing_for(&record, &core.registry),
             delegation: record.delegation.clone(),
             context: record.context.clone(),
             timeout: decl.timeout,

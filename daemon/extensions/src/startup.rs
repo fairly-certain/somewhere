@@ -479,6 +479,20 @@ impl Modules {
             if already_scheduled.contains(&(id.clone(), ctx.clone())) {
                 continue;
             }
+            if let Some(rec) = self.repair.failed_inputs.get(&id, &ctx)
+                && let Some(chosen_digest) = self.active_digest(&id)
+                && let Some(offer) = self.offered_read().get(&chosen_digest).cloned()
+                && !self.should_self_heal_failed(
+                    &id,
+                    &ctx,
+                    rec.generation.as_deref().unwrap_or(""),
+                    Some(rec.reason.as_str()),
+                    &chosen_digest,
+                    &offer,
+                )
+            {
+                continue;
+            }
             let key = scoped_start_key("provider", &id, &ctx, epoch);
             pending.push((id, key, None, ctx));
         }

@@ -123,6 +123,39 @@ pub enum TicketMatch {
     NoMatch,
 }
 
+/// Parses an HTTP/HTTPS URL's authority host (case-insensitive scheme, IPv6-safe bracketed
+/// host/port splitting), returning `(host_with_port_lower, host_without_port_lower)`.
+pub fn parse_http_url_host(raw: &str) -> Option<(String, String)> {
+    let trimmed = raw.trim();
+    let (scheme, rest) = trimmed.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("https") && !scheme.eq_ignore_ascii_case("http") {
+        return None;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let host_port = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, h)| h)
+        .to_ascii_lowercase();
+    if host_port.is_empty() {
+        return None;
+    }
+    let host_no_port = if let Some(rest_v6) = host_port.strip_prefix('[') {
+        if let Some((addr, _)) = rest_v6.split_once(']') {
+            format!("[{addr}]")
+        } else {
+            host_port.clone()
+        }
+    } else if let Some((h, port)) = host_port.rsplit_once(':')
+        && !h.contains(':')
+        && port.bytes().all(|b| b.is_ascii_digit())
+    {
+        h.to_owned()
+    } else {
+        host_port.clone()
+    };
+    Some((host_port, host_no_port))
+}
+
 impl TicketMatchers {
     pub fn is_empty(&self) -> bool {
         self.version.is_none()
@@ -133,6 +166,24 @@ impl TicketMatchers {
 
     pub fn has_explicit_rules(&self) -> bool {
         !self.schemes.is_empty() || !self.key_prefixes.is_empty() || !self.hosts.is_empty()
+    }
+
+    pub fn normalize(&mut self) {
+        self.schemes = self
+            .schemes
+            .iter()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .collect();
+        self.key_prefixes = self
+            .key_prefixes
+            .iter()
+            .map(|p| p.trim().to_ascii_uppercase())
+            .collect();
+        self.hosts = self
+            .hosts
+            .iter()
+            .map(|h| h.trim().to_ascii_lowercase())
+            .collect();
     }
 
     pub fn validate(&self) -> Result<(), RoleError> {
@@ -154,18 +205,7 @@ impl TicketMatchers {
         if trimmed.is_empty() {
             return TicketMatch::NoMatch;
         }
-        if let Some((scheme, rest)) = trimmed.split_once("://")
-            && matches!(scheme, "https" | "http")
-        {
-            let host = rest
-                .split(['/', '?', '#'])
-                .next()
-                .unwrap_or_default()
-                .split('@')
-                .next_back()
-                .unwrap_or_default()
-                .to_ascii_lowercase();
-            let host_no_port = host.split(':').next().unwrap_or(&host);
+        if let Some((host, host_no_port)) = parse_http_url_host(trimmed) {
             if self.hosts.iter().any(|h| {
                 let h = h.trim().to_ascii_lowercase();
                 h == host || h == host_no_port
@@ -280,13 +320,14 @@ impl TicketRole {
             class,
         };
         validate_ticket_describe(&describe)?;
-        let matchers = TicketMatchers {
+        let mut matchers = TicketMatchers {
             version: m.matcher_version,
             schemes: m.schemes,
             key_prefixes: m.key_prefixes,
             hosts: m.hosts,
         };
         matchers.validate()?;
+        matchers.normalize();
         Ok((
             Self {
                 bundle: bundle.to_owned(),

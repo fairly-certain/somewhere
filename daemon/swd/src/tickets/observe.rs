@@ -1,10 +1,12 @@
 //! Fair, Context-scoped `tickets.snapshots.observe.v1` execution (Phase 5 / P4):
-//! - Paginates through all `claims` View pages in `call.context` (lifting the offset-0 ceiling).
-//! - Maintains a per-Context round-robin fairness cursor so >32 referenced tickets all get
-//!   refreshed across runs instead of starving tickets 33+.
+//! - Paginates through bounded `claims` View pages in `call.context` (lifting the offset-0
+//!   ceiling without unbounded page materialization).
+//! - Maintains a per-Context round-robin fairness cursor checkpointed incrementally per
+//!   attempted ticket, and yields a clean `partial` result before operation deadline expiry so
+//!   slow sources never starve later tickets.
 //! - Enforces a host-wide admission concurrency cap across Contexts.
-//! - Short-circuits broken/unavailable sources (`SW_EXTENSION_NOT_RUNNING`, digest/signature
-//!   refusals, stopped) per source without aborting healthy sibling sources in the same Context.
+//! - Short-circuits broken/unavailable sources by typed `ProviderError::reason()` without
+//!   aborting healthy sibling sources in the same Context.
 //! - Preserves last-known cached entries on source failure (per `ObservationFlow.tla`) and
 //!   reports truthful `coverage`.
 
@@ -27,6 +29,43 @@ use super::resolve::{
     CachedTicketSnapshot, TicketCoverage, TicketSnapshots, read_stage_budget,
     remaining_effect_budget, resolve_stage_budget,
 };
+
+pub(super) struct StageBudget {
+    budget: Duration,
+    start_remaining: Option<Duration>,
+    started_at: jiff::Timestamp,
+}
+
+impl StageBudget {
+    fn raw_remaining() -> Option<Duration> {
+        sw_kernel::current_attempt_budget().map(|b| {
+            b.remaining_now()
+                .unwrap_or_else(|| b.remaining_duration(SystemClock.now()))
+        })
+    }
+
+    pub(super) fn start(budget: Duration) -> Self {
+        Self {
+            budget,
+            start_remaining: Self::raw_remaining(),
+            started_at: SystemClock.now(),
+        }
+    }
+
+    pub(super) fn remaining(&self) -> Duration {
+        let elapsed = match (self.start_remaining, Self::raw_remaining()) {
+            (Some(start), Some(cur)) => start.saturating_sub(cur),
+            _ => Duration::from_millis(
+                SystemClock
+                    .now()
+                    .duration_since(self.started_at)
+                    .as_millis()
+                    .max(0) as u64,
+            ),
+        };
+        self.budget.saturating_sub(elapsed)
+    }
+}
 use super::{ADAPTER, MAX_TICKETS_PER_RUN, SNAPSHOTS_OBSERVE_CAPABILITY};
 use crate::error::err_failed;
 
@@ -34,7 +73,13 @@ use crate::error::err_failed;
 const HOST_SNAPSHOT_CONCURRENCY: usize = 3;
 /// Safety cap on `claims` View pages walked per run.
 const MAX_CLAIMS_PAGES: usize = 200;
+/// Bounded `claims` View page size so multi-tenant claim tables paginate instead of materializing
+/// everything in one call.
+const CLAIMS_PAGE_ROWS: usize = 256;
+const CLAIMS_PAGE_BYTES: usize = 512 * 1024;
 const PER_TICKET_MAX_BUDGET: Duration = Duration::from_secs(6);
+/// Reserve before operation deadline so a slow window yields cleanly and preserves cursor progress.
+const YIELD_SAFETY_MARGIN: Duration = Duration::from_secs(3);
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -47,7 +92,7 @@ pub(super) struct TicketSnapshotsObserve {
     pub(super) daemon: DaemonSlot,
     pub(super) snapshots: Arc<TicketSnapshots>,
     pub(super) roles: Option<sw_extensions::Roles>,
-    /// Per-Context round-robin fairness cursor (last canonical ticket key refreshed).
+    /// Per-Context round-robin fairness cursor (last canonical ticket key attempted).
     pub(super) cursors: Mutex<BTreeMap<ContextId, String>>,
     /// Host-wide admission cap preventing multi-Context refresh storms.
     pub(super) admission: Arc<Semaphore>,
@@ -72,7 +117,7 @@ impl TicketSnapshotsObserve {
         &self,
         context: &ContextId,
         explicit: &[String],
-    ) -> BTreeSet<String> {
+    ) -> (BTreeSet<String>, bool) {
         let mut inputs = BTreeSet::new();
         if !explicit.is_empty() {
             for raw in explicit {
@@ -81,10 +126,10 @@ impl TicketSnapshotsObserve {
                     inputs.insert(trimmed.to_owned());
                 }
             }
-            return inputs;
+            return (inputs, true);
         }
         let Some(daemon) = self.daemon.get() else {
-            return inputs;
+            return (inputs, false);
         };
         let mut offset = 0usize;
         for _ in 0..MAX_CLAIMS_PAGES {
@@ -92,7 +137,10 @@ impl TicketSnapshotsObserve {
                 .view(ViewRequest {
                     view: "claims".into(),
                     operation: None,
-                    budget: Budget::default(),
+                    budget: Budget {
+                        rows: Some(CLAIMS_PAGE_ROWS),
+                        bytes: Some(CLAIMS_PAGE_BYTES),
+                    },
                     offset,
                     principal: None,
                     delegation: None,
@@ -101,7 +149,7 @@ impl TicketSnapshotsObserve {
                 })
                 .await
             else {
-                break;
+                return (inputs, false);
             };
             for row in &page.rows {
                 let Some(current) = row.get("current") else {
@@ -116,10 +164,10 @@ impl TicketSnapshotsObserve {
             }
             match page.omissions.continuation {
                 Some(cont) if cont.offset > offset => offset = cont.offset,
-                _ => break,
+                _ => return (inputs, true),
             }
         }
-        inputs
+        (inputs, false)
     }
 
     fn select_fair_window(&self, context: &ContextId, all: &BTreeSet<String>) -> Vec<String> {
@@ -134,13 +182,11 @@ impl TicketSnapshotsObserve {
         )
     }
 
-    fn advance_cursor(&self, context: &ContextId, window: &[String]) {
-        if let Some(last) = window.last() {
-            self.cursors
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .insert(context.clone(), last.clone());
-        }
+    fn checkpoint_cursor(&self, context: &ContextId, key: &str) {
+        self.cursors
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(context.clone(), key.to_owned());
     }
 }
 
@@ -167,12 +213,17 @@ pub(super) fn select_round_robin_window(
     out
 }
 
+/// Matches ONLY typed `ProviderError::reason()` codes so incidental error messages from a
+/// healthy source can never suppress subsequent tickets.
 fn should_short_circuit_source(err: &ProviderError) -> bool {
-    let text = err.to_string();
-    text.contains("SW_EXTENSION_NOT_RUNNING")
-        || text.contains("SW_EXTENSION_DIGEST")
-        || text.contains("SW_EXTENSION_SIGNATURE")
-        || text.contains("explicitly stopped")
+    matches!(
+        err.reason().as_str(),
+        "SW_EXTENSION_NOT_RUNNING"
+            | "SW_EXTENSION_DIGEST"
+            | "SW_EXTENSION_SIGNATURE"
+            | "SW_MODULE_STOPPED"
+            | "SW_MODULE_FAILED"
+    )
 }
 
 impl Execute for TicketSnapshotsObserve {
@@ -189,7 +240,15 @@ impl Execute for TicketSnapshotsObserve {
                     )
                 })?;
 
-            // Enforce host-wide admission cap across concurrent Context schedules.
+            // Collect claims BEFORE acquiring the host-wide tracker refresh permit so slow
+            // local View walks never hold an external-tracker admission slot.
+            let (inputs, discovery_complete) = self
+                .collect_referenced_tickets(call.context, &args.tickets)
+                .await;
+            let referenced = inputs.len();
+            let window = self.select_fair_window(call.context, &inputs);
+            let truncated_window = window.len() < referenced;
+
             let _permit = self.admission.acquire().await.map_err(|_| {
                 err_failed(
                     sw_kernel::reason::SW_EFFECT_FAILED,
@@ -197,55 +256,68 @@ impl Execute for TicketSnapshotsObserve {
                 )
             })?;
 
-            let inputs = self
-                .collect_referenced_tickets(call.context, &args.tickets)
-                .await;
-            let referenced = inputs.len();
-            let window = self.select_fair_window(call.context, &inputs);
             let mut fetched = 0usize;
             let mut failed = 0usize;
+            let mut unrouted = 0usize;
+            let mut partial_records = 0usize;
             let mut short_circuited = 0usize;
+            let mut budget_yielded = false;
             let mut snapshots_out = Vec::new();
             let mut broken_sources: BTreeSet<String> = BTreeSet::new();
 
             if let Some(roles) = self.roles.as_ref() {
                 for raw in &window {
-                    let ticket_budget = remaining_effect_budget().min(PER_TICKET_MAX_BUDGET);
-                    let resolve_budget = resolve_stage_budget(ticket_budget);
+                    let rem_total = remaining_effect_budget();
+                    if rem_total <= YIELD_SAFETY_MARGIN {
+                        budget_yielded = true;
+                        break;
+                    }
+                    let ticket_budget = rem_total
+                        .saturating_sub(YIELD_SAFETY_MARGIN)
+                        .min(PER_TICKET_MAX_BUDGET);
+                    let resolve_stage = StageBudget::start(resolve_stage_budget(ticket_budget));
+
                     let routed = match roles.route_ticket_sources_in(call.context, raw) {
                         Ok(list) => list,
                         Err(_) => {
                             failed += 1;
+                            self.checkpoint_cursor(call.context, raw);
                             continue;
                         }
                     };
                     if routed.is_empty() {
+                        unrouted += 1;
+                        self.checkpoint_cursor(call.context, raw);
                         continue;
                     }
                     let mut answered = false;
                     let mut tried_any = false;
+                    let mut saw_short_circuit = false;
                     for source in routed {
+                        let stage_left = resolve_stage.remaining();
+                        if stage_left.is_zero() {
+                            break;
+                        }
                         let source_key = source
                             .bundle_id()
                             .unwrap_or_else(|| source.kind())
                             .to_owned();
                         if broken_sources.contains(&source_key) {
                             short_circuited += 1;
+                            saw_short_circuit = true;
                             continue;
                         }
                         tried_any = true;
-                        let ticket_ref = match source
-                            .resolve_with_provenance_budget(raw, resolve_budget)
-                            .await
-                        {
-                            Ok((r, _)) => r,
-                            Err(err) => {
-                                if should_short_circuit_source(&err) {
-                                    broken_sources.insert(source_key);
+                        let (ticket_ref, resolve_prov) =
+                            match source.resolve_with_provenance_budget(raw, stage_left).await {
+                                Ok(pair) => pair,
+                                Err(err) => {
+                                    if should_short_circuit_source(&err) {
+                                        broken_sources.insert(source_key);
+                                    }
+                                    continue;
                                 }
-                                continue;
-                            }
-                        };
+                            };
                         let Ok(reference) =
                             Reference::new(ticket_ref.source.clone(), ticket_ref.id.clone())
                         else {
@@ -253,24 +325,41 @@ impl Execute for TicketSnapshotsObserve {
                             answered = true;
                             break;
                         };
-                        let read_budget =
-                            read_stage_budget(remaining_effect_budget().min(PER_TICKET_MAX_BUDGET));
+                        let read_budget = read_stage_budget(
+                            remaining_effect_budget()
+                                .saturating_sub(YIELD_SAFETY_MARGIN)
+                                .min(PER_TICKET_MAX_BUDGET),
+                        );
                         match source
                             .read_with_provenance_budget(&ticket_ref.id, read_budget)
                             .await
                         {
                             Ok((rec, read_prov)) => {
+                                let observed_at = SystemClock.now();
                                 let canonical = reference.canonical();
+                                let cov =
+                                    if rec.title.trim().is_empty() || rec.state.trim().is_empty() {
+                                        partial_records += 1;
+                                        TicketCoverage::Partial
+                                    } else {
+                                        TicketCoverage::Checked
+                                    };
+                                let (url, url_prov) = match rec.web_url {
+                                    Some(u) if !u.trim().is_empty() => (Some(u), read_prov.clone()),
+                                    _ => (ticket_ref.web_url.clone(), resolve_prov.clone()),
+                                };
                                 let snap = ReferenceSnapshot {
                                     title: Some(rec.title),
                                     state: Some(rec.state),
                                     summary: None,
-                                    url: rec.web_url.or(ticket_ref.web_url),
+                                    url,
                                 };
-                                let entry = CachedTicketSnapshot::from_snapshot(
+                                let entry = CachedTicketSnapshot::from_live_read(
                                     snap.clone(),
                                     read_prov,
-                                    SystemClock.now(),
+                                    url_prov,
+                                    cov,
+                                    observed_at,
                                 );
                                 self.snapshots.insert_entry_in(
                                     call.context,
@@ -295,14 +384,32 @@ impl Execute for TicketSnapshotsObserve {
                             }
                         }
                     }
-                    if !answered && (tried_any || short_circuited > 0) {
+                    if !answered && (tried_any || saw_short_circuit) {
                         failed += 1;
                     }
+                    // Checkpoint per attempted ticket so mid-window yields or timeouts never
+                    // restart from ticket 0 and starve later tickets.
+                    self.checkpoint_cursor(call.context, raw);
                 }
+            } else {
+                unrouted = window.len();
             }
 
-            self.advance_cursor(call.context, &window);
-            let coverage = if referenced == 0 || (failed == 0 && broken_sources.is_empty()) {
+            let coverage = if !discovery_complete {
+                if fetched > 0 {
+                    TicketCoverage::Partial
+                } else {
+                    TicketCoverage::Unavailable
+                }
+            } else if referenced == 0
+                || (fetched == referenced
+                    && failed == 0
+                    && unrouted == 0
+                    && !truncated_window
+                    && !budget_yielded
+                    && partial_records == 0
+                    && broken_sources.is_empty())
+            {
                 TicketCoverage::Checked
             } else if fetched > 0 {
                 TicketCoverage::Partial
@@ -325,6 +432,9 @@ impl Execute for TicketSnapshotsObserve {
                     "referenced": referenced,
                     "fetched": fetched,
                     "failed": failed,
+                    "unrouted": unrouted,
+                    "discovery_complete": discovery_complete,
+                    "budget_yielded": budget_yielded,
                     "coverage": coverage.as_str(),
                     "short_circuited": short_circuited,
                 }),

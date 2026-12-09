@@ -172,6 +172,41 @@ impl TicketContextMap {
     }
 }
 
+/// Live-reloadable handle over [`TicketContextMap`] shared between `tickets.resolve.v1` and
+/// `host.contexts.observe.v1` so Context config updates take effect immediately without restart.
+#[derive(Debug, Clone, Default)]
+pub struct TicketContextStore {
+    inner: Arc<std::sync::RwLock<TicketContextMap>>,
+}
+
+impl TicketContextStore {
+    pub fn new(map: TicketContextMap) -> Self {
+        Self {
+            inner: Arc::new(std::sync::RwLock::new(map)),
+        }
+    }
+
+    pub fn replace(&self, map: TicketContextMap) {
+        if let Ok(mut guard) = self.inner.write() {
+            *guard = map;
+        }
+    }
+
+    pub fn for_context(&self, context: &ContextId) -> TicketSettings {
+        self.inner
+            .read()
+            .map(|g| g.for_context(context))
+            .unwrap_or_default()
+    }
+
+    pub fn scheduled_contexts(&self, roles: Option<&sw_extensions::Roles>) -> BTreeSet<ContextId> {
+        self.inner
+            .read()
+            .map(|g| g.scheduled_contexts(roles))
+            .unwrap_or_default()
+    }
+}
+
 pub(crate) fn normalize_issue_base_url(base: &str) -> String {
     let trimmed = base.trim_end_matches('/');
     if trimmed.ends_with("/issue") {
@@ -193,29 +228,23 @@ pub fn normalize_ticket_input_with(
         return Err("ticket input must not be empty".into());
     }
     if let Some((scheme, rest)) = trimmed.split_once("://")
-        && matches!(scheme, "https" | "http")
+        && (scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http"))
     {
         let (prefix, tail) = rest
             .split_once("/issue/")
             .ok_or_else(|| format!("URL {trimmed:?} does not contain `/issue/<KEY>`"))?;
-        let host_full = prefix
-            .split('/')
-            .next()
-            .unwrap_or_default()
-            .split('@')
-            .next_back()
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        let host_no_port = host_full.split(':').next().unwrap_or(&host_full);
+        let (host_full, host_no_port) = sw_bundle::ticket_role::parse_http_url_host(trimmed)
+            .unwrap_or_else(|| (String::new(), String::new()));
         let mapped_source = settings
             .host_sources
             .get(&host_full)
-            .or_else(|| settings.host_sources.get(host_no_port))
+            .or_else(|| settings.host_sources.get(&host_no_port))
             .cloned()
             .unwrap_or_else(|| "issue".to_owned());
         let candidate = tail.split(['/', '?', '#']).next().unwrap_or_default();
         let upper = validate_issue_key(candidate, raw)?;
-        let canonical_url = format!("{scheme}://{prefix}/issue/{upper}");
+        let scheme_lower = scheme.to_ascii_lowercase();
+        let canonical_url = format!("{scheme_lower}://{prefix}/issue/{upper}");
         let mut aliases = vec![trimmed.to_owned()];
         if !aliases.iter().any(|a| a == &canonical_url) {
             aliases.push(canonical_url.clone());
@@ -332,12 +361,22 @@ pub fn register_for_contexts(
     contexts: TicketContextMap,
     roles: Option<sw_extensions::Roles>,
 ) -> Result<Arc<TicketSnapshots>, SwdError> {
+    register_for_context_store(composer, follow, TicketContextStore::new(contexts), roles)
+}
+
+/// Registers `tickets.resolve.v1` and `tickets.snapshots.observe.v1` backed by a live-reloadable
+/// [`TicketContextStore`].
+pub fn register_for_context_store(
+    composer: &mut Composer,
+    follow: bool,
+    contexts: TicketContextStore,
+    roles: Option<sw_extensions::Roles>,
+) -> Result<Arc<TicketSnapshots>, SwdError> {
     let bad = |e: &dyn std::fmt::Display| SwdError::Failed(format!("ticket capabilities: {e}"));
     composer.adapter(ADAPTER);
     let snapshots = Arc::new(TicketSnapshots::new());
     let daemon = composer.daemon();
     let scheduled_contexts = contexts.scheduled_contexts(roles.as_ref());
-    let contexts = Arc::new(contexts);
 
     let mut resolve = CapabilityDecl::new(
         CapabilityName::new(RESOLVE_CAPABILITY).map_err(|e| bad(&e))?,

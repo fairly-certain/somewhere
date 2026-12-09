@@ -1,29 +1,175 @@
 //! Paginated, Context-scoped `modules` View projection (`P3`, `I4`).
 //!
-//! Builds the `in_flight` index once per page over unsettled Operations (eliminating the
-//! `O(modules * operations)` rescan), filters by caller `ContextId` and paginates *before*
-//! JSON expansion, preserves `failed` lifecycle rows even when `m.last == None`, and merges
-//! scoped boot/inventory [`BundleFailure`] records without fabricating fake `OperationId`s.
+//! Reads only the caller's Context slice from `Modules` (`O(log N + k)` via `BTreeMap::range`),
+//! looks up Context-scoped `in_flight` Operations from `Core::retention.live_by_bundle` (`O(log N)`
+//! per page row, zero scan of retained settled history), distinguishes host-global (`context = None`)
+//! vs Context-scoped (`context = Some(ctx)`, including `Some(default)`) failures, preserves `failed`
+//! rows when `m.last == None`, and keeps every emitted row aligned with `ModuleRow`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use serde_json::{Value, json};
-use sw_digest::{Bundle as BundleKind, Digest};
+use sw_digest::Digest;
 
-use crate::bundle::{BundleFailure, Loaded, Module, ModuleAt, Modules, Offered, VIEW};
+use crate::bundle::{BundleFailure, Loaded, Module, ModuleAt, Modules, Offered, VIEW, withheld};
 use crate::context::ContextId;
 use crate::error::{Code, Refusal};
 use crate::fold::{Continuation, Coverage, CoverageStatus, Freshness, Omissions, ViewPage};
+use crate::id::OperationId;
 use crate::kernel::{Core, ViewRequest};
 use crate::operation::Operation;
-use crate::principal::Principal;
+use crate::principal::{CapabilityName, Principal};
 use crate::reason;
 use crate::registry::Registry;
+use crate::retention::RetentionState;
+
+impl Modules {
+    pub(crate) fn digest_of(
+        &self,
+        context: &ContextId,
+        capability: &CapabilityName,
+        registry: &Registry,
+    ) -> Option<Digest<sw_digest::Bundle>> {
+        match self.provider_in(context, capability) {
+            Some((_, _, l)) => Some(l.digest),
+            None if registry.get(capability).is_some() => self.builtin.as_ref().map(|b| b.digest),
+            None => None,
+        }
+    }
+
+    pub(crate) fn withholding_in(
+        &self,
+        context: &ContextId,
+        capability: &CapabilityName,
+    ) -> Option<Refusal> {
+        let (ctx, m, l) = self.provider_in(context, capability)?;
+        let sfx = match (&m.at, m.reason.as_deref(), m.detail.as_deref()) {
+            (ModuleAt::Failed(_), Some(r), Some(d)) => format!(" ({r}): {d}"),
+            (ModuleAt::Failed(_), Some(r), None) => format!(" ({r})"),
+            _ => String::new(),
+        };
+        withheld(
+            &m.at,
+            self.restarting.contains(&(ctx.clone(), l.id.clone())),
+            capability.as_str(),
+            &sfx,
+        )
+    }
+
+    pub(crate) fn withheld_for(&self, intent: &crate::intent::Intent) -> Option<Refusal> {
+        self.withholding_in(&intent.context, &intent.capability)
+    }
+
+    pub(crate) fn withholding(&self, capability: &CapabilityName) -> Option<Refusal> {
+        self.withholding_in(&ContextId::default(), capability)
+    }
+
+    pub(crate) fn ready_in(
+        &self,
+        context: &ContextId,
+        capability: &CapabilityName,
+        registry: &Registry,
+    ) -> bool {
+        registry.get(capability).is_some()
+            || self
+                .provider_in(context, capability)
+                .is_some_and(|(ctx, m, l)| {
+                    matches!(m.at, ModuleAt::Ready(_))
+                        && !self.restarting.contains(&(ctx.clone(), l.id.clone()))
+                })
+    }
+
+    pub(crate) fn missing_for(
+        &self,
+        record: &Operation,
+        registry: &Registry,
+    ) -> Vec<CapabilityName> {
+        let Some((_, _, loaded)) = self.provider_in(&record.context, &record.capability) else {
+            return Vec::new();
+        };
+        loaded
+            .requires
+            .iter()
+            .filter(|r| !self.ready_in(&record.context, r, registry))
+            .cloned()
+            .collect()
+    }
+}
+
+pub(crate) fn untrack_live_bundle(
+    retention: &mut RetentionState,
+    id: OperationId,
+    old: &Operation,
+) {
+    if !old.settled()
+        && let Some(d) = old.pinned.bundle
+        && let Some(set) = retention.live_by_bundle.get_mut(&(d, old.context.clone()))
+    {
+        set.remove(&id);
+        if set.is_empty() {
+            retention.live_by_bundle.remove(&(d, old.context.clone()));
+        }
+    }
+}
+
+pub(crate) fn live_ops_for_bundle(
+    retention: &RetentionState,
+    digest: &sw_digest::Digest<sw_digest::Bundle>,
+    context: &ContextId,
+) -> Vec<String> {
+    retention
+        .live_by_bundle
+        .get(&(*digest, context.clone()))
+        .map(|ids| ids.iter().map(ToString::to_string).collect())
+        .unwrap_or_default()
+}
+
+pub(crate) fn retaining<'a>(
+    records: impl Iterator<Item = &'a Operation>,
+    digest: &sw_digest::Digest<sw_digest::Bundle>,
+    names: &BTreeSet<&CapabilityName>,
+) -> Vec<&'a Operation> {
+    records
+        .filter(|r| !r.settled() && r.pinned.bundle.as_ref() == Some(digest))
+        .filter(|r| names.contains(&r.capability))
+        .collect()
+}
+
+pub(crate) fn retained(reference: &str, held: &[&Operation]) -> Option<Refusal> {
+    if held.is_empty() {
+        return None;
+    }
+    let what = if held.len() == 1 {
+        "an Operation in flight needs".to_owned()
+    } else {
+        format!("{} Operations in flight need", held.len())
+    };
+    let capabilities: BTreeSet<&str> = held.iter().map(|r| r.capability.as_str()).collect();
+    let operations: Vec<String> = held.iter().map(|r| r.id.to_string()).collect();
+    Some(
+        Refusal::new(
+            Code::Failed,
+            reason::SW_MODULE_RETAINED,
+            format!(
+                "{reference} cannot go: {what} its handler for {} ({})",
+                capabilities.into_iter().collect::<Vec<_>>().join(", "),
+                operations.join(", ")
+            ),
+        )
+        .with_hint(
+            "Let them finish, or abandon them with the consequence they leave (kernel.operation.abandon.v1); then change the module.",
+        ),
+    )
+}
 
 const ZERO_DIGEST: &str = "sha256:0000000000000000000000000000000000000000000000000000000000000000";
 
 enum Entry<'a> {
-    Lifecycle { id: &'a str, module: &'a Module },
+    Lifecycle {
+        ctx: &'a ContextId,
+        id: &'a str,
+        module: &'a Module,
+    },
     Failure(&'a BundleFailure),
 }
 
@@ -31,6 +177,11 @@ fn is_daemon_all_contexts(request: &ViewRequest) -> bool {
     request.context.is_default() && matches!(request.principal, None | Some(Principal::Daemon(_)))
 }
 
+/// Visibility rule for `modules` View rows:
+/// - `row_ctx == None`: host-global boot/install failure (visible to all Contexts).
+/// - `row_ctx == Some(ctx)`: Context-scoped row/failure (visible ONLY to callers in `ctx`,
+///   including `Some(ContextId::default())` which is NOT visible to named Contexts; daemon
+///   enumeration sees all Contexts).
 fn visible_in_context(row_ctx: Option<&ContextId>, request: &ViewRequest) -> bool {
     if is_daemon_all_contexts(request) {
         return true;
@@ -41,8 +192,8 @@ fn visible_in_context(row_ctx: Option<&ContextId>, request: &ViewRequest) -> boo
     }
 }
 
-/// Serves the `modules` View with single-pass `in_flight` indexing, pre-expansion Context
-/// filtering, and pre-expansion row pagination.
+/// Serves the `modules` View with O(log N + k) Context slicing, O(log N) Context-scoped
+/// `in_flight` lookups from `retention.live_by_bundle`, and pre-expansion pagination.
 pub(crate) fn page(core: &Core, request: &ViewRequest) -> Result<ViewPage, Refusal> {
     let fold: Digest<sw_digest::Fold> =
         sw_digest::digest(&json!({"view": VIEW, "builtin": true}).to_string())
@@ -55,46 +206,49 @@ pub(crate) fn page(core: &Core, request: &ViewRequest) -> Result<ViewPage, Refus
         .map(|s| s.boot_failures())
         .unwrap_or_default();
 
-    // 1. Filter by Context and lifecycle visibility BEFORE any JSON expansion or op scan.
+    // 1. Collect ONLY rows visible to this Context BEFORE pagination or JSON expansion.
     let mut visible: Vec<Entry<'_>> = Vec::new();
-    let mut lifecycle_keys: BTreeSet<(String, Option<ContextId>)> = BTreeSet::new();
-    for (id, module) in core.modules.iter_rows() {
-        let has_row = module.last.is_some() || matches!(module.at, ModuleAt::Failed(_));
-        if !has_row || !visible_in_context(module.context.as_ref(), request) {
-            continue;
+    let mut lifecycle_keys: BTreeSet<(String, ContextId)> = BTreeSet::new();
+    let all_contexts = is_daemon_all_contexts(request);
+    if all_contexts {
+        for (ctx, id, module) in core.modules.iter_rows() {
+            let has_row = module.last.is_some() || matches!(module.at, ModuleAt::Failed(_));
+            if !has_row {
+                continue;
+            }
+            lifecycle_keys.insert((id.to_owned(), ctx.clone()));
+            visible.push(Entry::Lifecycle { ctx, id, module });
         }
-        lifecycle_keys.insert((id.to_owned(), module.context.clone()));
-        visible.push(Entry::Lifecycle { id, module });
+    } else {
+        for (ctx, id, module) in core.modules.rows_for_context(&request.context) {
+            let has_row = module.last.is_some() || matches!(module.at, ModuleAt::Failed(_));
+            if !has_row {
+                continue;
+            }
+            lifecycle_keys.insert((id.to_owned(), ctx.clone()));
+            visible.push(Entry::Lifecycle { ctx, id, module });
+        }
     }
     for failure in &boot_failures {
         if !visible_in_context(failure.context.as_ref(), request) {
             continue;
         }
-        if lifecycle_keys.contains(&(failure.bundle.clone(), failure.context.clone()))
-            || (failure.context.is_none()
-                && lifecycle_keys.iter().any(|(b, _)| b == &failure.bundle))
-        {
+        let already_in_lifecycle = match &failure.context {
+            Some(ctx) => lifecycle_keys.contains(&(failure.bundle.clone(), ctx.clone())),
+            None => lifecycle_keys.contains(&(failure.bundle.clone(), request.context.clone())),
+        };
+        if already_in_lifecycle {
             continue;
         }
         visible.push(Entry::Failure(failure));
     }
 
-    // 2. Paginate offset + row limit BEFORE expanding JSON or scanning in-flight Operations.
+    // 2. Paginate offset + row limit BEFORE expanding JSON.
     let total = visible.len();
     let offset = request.offset.min(total);
     let max_rows = request.budget.rows.unwrap_or(usize::MAX);
     let window_end = offset.saturating_add(max_rows).min(total);
     let window = visible.get(offset..window_end).unwrap_or(&[]);
-
-    // 3. Single-pass `in_flight` index covering ONLY digests present in this page window.
-    let window_digests: BTreeSet<Digest<BundleKind>> = window
-        .iter()
-        .filter_map(|e| match e {
-            Entry::Lifecycle { module, .. } => module.last.as_ref().map(|l| l.digest),
-            Entry::Failure(_) => None,
-        })
-        .collect();
-    let in_flight = build_in_flight_index(core.records.values(), &window_digests);
 
     let offered: Vec<Offered> = if window.iter().any(|e| {
         matches!(
@@ -111,21 +265,16 @@ pub(crate) fn page(core: &Core, request: &ViewRequest) -> Result<ViewPage, Refus
         Vec::new()
     };
 
-    // 4. Expand ONLY the paginated window while honoring byte budget.
+    // 3. Expand ONLY the paginated window while honoring byte budget.
     let max_bytes = request.budget.bytes.unwrap_or(usize::MAX);
     let mut rows = Vec::with_capacity(window.len());
     let mut used_bytes = 0usize;
     let mut kept = 0usize;
     for entry in window {
         let val = match entry {
-            Entry::Lifecycle { id, module } => format_lifecycle_row(
-                &core.modules,
-                &core.registry,
-                id,
-                module,
-                &in_flight,
-                &offered,
-            ),
+            Entry::Lifecycle { ctx, id, module } => {
+                format_lifecycle_row(core, ctx, id, module, &offered)
+            }
             Entry::Failure(failure) => format_failure_row(failure),
         };
         let approx = sw_digest::canonical_len(&val.to_string()).unwrap_or(usize::MAX / 2);
@@ -177,37 +326,15 @@ pub(crate) fn page(core: &Core, request: &ViewRequest) -> Result<ViewPage, Refus
     })
 }
 
-fn build_in_flight_index<'a>(
-    records: impl Iterator<Item = &'a Operation>,
-    wanted: &BTreeSet<Digest<BundleKind>>,
-) -> BTreeMap<Digest<BundleKind>, Vec<String>> {
-    let mut index: BTreeMap<Digest<BundleKind>, Vec<String>> = BTreeMap::new();
-    if wanted.is_empty() {
-        return index;
-    }
-    for r in records {
-        if r.settled() {
-            continue;
-        }
-        if let Some(digest) = r.pinned.bundle
-            && wanted.contains(&digest)
-        {
-            index.entry(digest).or_default().push(r.id.to_string());
-        }
-    }
-    index
-}
-
 fn format_lifecycle_row(
-    modules: &Modules,
-    registry: &Registry,
+    core: &Core,
+    ctx: &ContextId,
     id: &str,
     m: &Module,
-    in_flight_map: &BTreeMap<Digest<BundleKind>, Vec<String>>,
     offered: &[Offered],
 ) -> Value {
     if let Some(last) = m.last.as_ref() {
-        format_loaded_row(modules, registry, id, m, last, in_flight_map)
+        format_loaded_row(core, ctx, id, m, last)
     } else {
         let fallback_offer = offered.iter().find(|o| o.id == id);
         let version = fallback_offer
@@ -241,7 +368,7 @@ fn format_lifecycle_row(
                 ("reason", m.reason.as_ref().map(|r| json!(r))),
                 ("detail", m.detail.as_ref().map(|d| json!(d))),
                 ("isolation", m.isolation.clone()),
-                ("context", m.context.as_ref().map(|c| json!(c.as_str()))),
+                ("context", (!ctx.is_default()).then(|| json!(ctx.as_str()))),
             ] {
                 if let Some(value) = value {
                     map.insert(name.into(), value);
@@ -252,23 +379,18 @@ fn format_lifecycle_row(
     }
 }
 
-fn format_loaded_row(
-    modules: &Modules,
-    registry: &Registry,
-    id: &str,
-    m: &Module,
-    last: &Loaded,
-    in_flight_map: &BTreeMap<Digest<BundleKind>, Vec<String>>,
-) -> Value {
+fn format_loaded_row(core: &Core, ctx: &ContextId, id: &str, m: &Module, last: &Loaded) -> Value {
+    let modules: &Modules = &core.modules;
+    let registry: &Registry = &core.registry;
     let capabilities: Vec<String> = last.decls.keys().map(ToString::to_string).collect();
-    let in_flight = in_flight_map.get(&last.digest);
+    let in_flight = live_ops_for_bundle(&core.retention, &last.digest, ctx);
     let missing: Vec<String> = last
         .requires
         .iter()
         .filter(|r| !modules.is_capability_ready(r, registry))
         .map(ToString::to_string)
         .collect();
-    let state = if modules.is_restarting(id) && matches!(m.at, ModuleAt::Ready(_)) {
+    let state = if modules.is_restarting(ctx, id) && matches!(m.at, ModuleAt::Ready(_)) {
         "starting"
     } else {
         m.at.name()
@@ -291,7 +413,7 @@ fn format_loaded_row(
             ("missing", (!missing.is_empty()).then(|| json!(missing))),
             (
                 "in_flight",
-                in_flight.filter(|v| !v.is_empty()).map(|v| json!(v)),
+                (!in_flight.is_empty()).then(|| json!(in_flight)),
             ),
             ("previous", m.previous.map(|p| json!(p.to_string()))),
             (
@@ -301,7 +423,7 @@ fn format_loaded_row(
             ("reason", m.reason.as_ref().map(|r| json!(r))),
             ("detail", m.detail.as_ref().map(|d| json!(d))),
             ("isolation", m.isolation.clone()),
-            ("context", m.context.as_ref().map(|c| json!(c.as_str()))),
+            ("context", (!ctx.is_default()).then(|| json!(ctx.as_str()))),
         ] {
             if let Some(value) = value {
                 map.insert(name.into(), value);
@@ -312,9 +434,22 @@ fn format_loaded_row(
 }
 
 fn format_failure_row(f: &BundleFailure) -> Value {
+    let digest = f
+        .attempted_digest
+        .as_deref()
+        .filter(|d| d.starts_with("sha256:"))
+        .unwrap_or(ZERO_DIGEST);
     let mut row = json!({
         "bundle": f.bundle,
+        "version": "unknown",
+        "digest": digest,
         "state": "failed",
+        "generation": 0,
+        "registry": 0,
+        "host": "subprocess",
+        "capabilities": [],
+        "requires": [],
+        "changed_at": f.since.to_string(),
         "reason": f.reason.as_str(),
         "detail": f.detail,
         "since": f.since.to_string(),
@@ -323,7 +458,13 @@ fn format_failure_row(f: &BundleFailure) -> Value {
     });
     if let Some(map) = row.as_object_mut() {
         for (name, value) in [
-            ("context", f.context.as_ref().map(|c| json!(c.as_str()))),
+            (
+                "context",
+                f.context
+                    .as_ref()
+                    .filter(|c| !c.is_default())
+                    .map(|c| json!(c.as_str())),
+            ),
             (
                 "attempted_digest",
                 f.attempted_digest.as_ref().map(|d| json!(d)),
@@ -351,51 +492,70 @@ mod tests {
     use jiff::Timestamp;
 
     #[test]
-    fn context_visibility_enforces_tenant_opacity_for_callers_and_allows_daemon_enumeration() {
+    fn context_visibility_enforces_tenant_opacity_for_default_and_named_contexts() {
         let ctx_a: ContextId = "ctx-a".parse().expect("ctx-a");
         let ctx_b: ContextId = "ctx-b".parse().expect("ctx-b");
         let caller: Principal = "user@host".parse().expect("caller");
 
         let req_a = ViewRequest {
             view: VIEW.into(),
-            principal: Some(caller.clone()),
             context: ctx_a.clone(),
+            principal: Some(caller.clone()),
             ..ViewRequest::default()
         };
-        assert!(visible_in_context(None, &req_a));
-        assert!(visible_in_context(Some(&ctx_a), &req_a));
-        assert!(
-            !visible_in_context(Some(&ctx_b), &req_a),
-            "Context A must never see Context B module rows"
-        );
-
-        let daemon_req = ViewRequest {
+        let req_default = ViewRequest {
             view: VIEW.into(),
-            principal: None,
             context: ContextId::default(),
+            principal: Some(caller),
             ..ViewRequest::default()
         };
-        assert!(visible_in_context(Some(&ctx_a), &daemon_req));
-        assert!(visible_in_context(Some(&ctx_b), &daemon_req));
+        let req_daemon = ViewRequest {
+            view: VIEW.into(),
+            context: ContextId::default(),
+            principal: None,
+            ..ViewRequest::default()
+        };
+
+        // Host-global boot failure (None) is visible to all Contexts.
+        assert!(visible_in_context(None, &req_a));
+        assert!(visible_in_context(None, &req_default));
+        // Default-Context failure (Some(default)) is visible ONLY to default & daemon, NOT ctx-a!
+        assert!(visible_in_context(
+            Some(&ContextId::default()),
+            &req_default
+        ));
+        assert!(!visible_in_context(Some(&ContextId::default()), &req_a));
+        assert!(visible_in_context(Some(&ContextId::default()), &req_daemon));
+        // Named Context A failure is visible ONLY to ctx-a & daemon, NOT default or ctx-b!
+        assert!(visible_in_context(Some(&ctx_a), &req_a));
+        assert!(!visible_in_context(Some(&ctx_a), &req_default));
+        assert!(!visible_in_context(Some(&ctx_b), &req_a));
+        assert!(visible_in_context(Some(&ctx_b), &req_daemon));
     }
 
     #[test]
-    fn failure_row_does_not_fabricate_fake_operation_id() {
-        let row = format_failure_row(&BundleFailure {
+    fn format_failure_row_includes_required_module_row_fields_and_metadata() {
+        let f = BundleFailure {
             bundle: "broken-pack".into(),
-            context: Some("ctx-b".parse().expect("ctx")),
-            reason: reason::SW_MODULE_FAILED,
-            detail: "bad json".into(),
-            since: Timestamp::UNIX_EPOCH,
-            attempts: 1,
-            attempted_digest: None,
+            context: Some("ctx-a".parse().expect("ctx")),
+            attempted_digest: Some(ZERO_DIGEST.into()),
             running_digest: None,
             input_revision: Some("sha256:abc".into()),
-        });
-        assert_eq!(row["bundle"], json!("broken-pack"));
-        assert_eq!(row["state"], json!("failed"));
-        assert_eq!(row["boot_failure"], json!(true));
-        assert_eq!(row["context"], json!("ctx-b"));
+            reason: crate::Reason::new("SW_EXTENSION_DIGEST"),
+            detail: "executable sha256 mismatch".into(),
+            since: Timestamp::UNIX_EPOCH,
+            attempts: 2,
+        };
+        let row = format_failure_row(&f);
+        assert_eq!(row["bundle"], "broken-pack");
+        assert_eq!(row["version"], "unknown");
+        assert_eq!(row["digest"], ZERO_DIGEST);
+        assert_eq!(row["state"], "failed");
+        assert_eq!(row["host"], "subprocess");
+        assert_eq!(row["boot_failure"], true);
+        assert_eq!(row["reason"], "SW_EXTENSION_DIGEST");
+        assert_eq!(row["context"], "ctx-a");
+        assert_eq!(row["attempts"], 2);
         assert!(row.get("operation").is_none());
     }
 }

@@ -634,3 +634,236 @@ async fn p3_recurring_read_timeout_fails_only_sample_as_transient_and_schedules_
     reopened.daemon.stop();
     let _ = reopened.thread.join();
 }
+
+/// Phase 3 crash-recovery regression: a one-shot `RepeatableRead` that times out while holding a
+/// live non-background child durably records `TIMED_OUT_CHILDREN_WAIT_PURPOSE`; after daemon crash
+/// and reopen, waking when the child settles concludes `SW_EFFECT_TIMEOUT` without replaying.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn p3_timed_out_read_with_live_child_survives_crash_without_replay() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct ParentRead {
+        daemon: sw_core::DaemonSlot,
+        calls: Arc<AtomicUsize>,
+        spawned: Arc<tokio::sync::Notify>,
+    }
+    impl Execute for ParentRead {
+        fn execute<'a>(
+            &'a self,
+            call: EffectCall<'a>,
+        ) -> EffectFuture<'a, Result<Receipt, EffectError>> {
+            Box::pin(async move {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                let daemon = self.daemon.get().expect("daemon");
+                let _ = daemon
+                    .submit(Intent {
+                        principal: "p0@host".parse().expect("principal"),
+                        delegation: None,
+                        parent: Some(call.attempt.operation),
+                        key: IntentKey::new("p3-child-1").expect("key"),
+                        capability: CapabilityName::new("p3.child.read.v1").expect("cap"),
+                        arguments: json!({}),
+                        expires: None,
+                        preconditions: Vec::new(),
+                        context: call.context.clone(),
+                    })
+                    .await
+                    .expect("submit child");
+                self.spawned.notify_one();
+                std::future::pending().await
+            })
+        }
+    }
+
+    struct ChildRead {
+        allow_finish: Arc<std::sync::atomic::AtomicBool>,
+        entered: Arc<tokio::sync::Notify>,
+    }
+    impl Execute for ChildRead {
+        fn execute<'a>(
+            &'a self,
+            call: EffectCall<'a>,
+        ) -> EffectFuture<'a, Result<Receipt, EffectError>> {
+            let provider = call.provider.to_owned();
+            Box::pin(async move {
+                self.entered.notify_one();
+                if self.allow_finish.load(Ordering::SeqCst) {
+                    Ok(Receipt {
+                        provider,
+                        native: json!({"ok": true}),
+                        output: serde_json::Map::new(),
+                        summary: "ok".into(),
+                        resource_generation: None,
+                    })
+                } else {
+                    std::future::pending().await
+                }
+            })
+        }
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = dir.path().join("p3-timeout-child.db");
+    let clock = Arc::new(ManualClock::new(
+        "2026-12-08T10:00:00Z".parse().expect("instant"),
+    ));
+    let parent_calls = Arc::new(AtomicUsize::new(0));
+    let parent_spawned = Arc::new(tokio::sync::Notify::new());
+    let child_entered = Arc::new(tokio::sync::Notify::new());
+    let allow_child_finish = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+    let make_comp = |calls: Arc<AtomicUsize>,
+                     spawned: Arc<tokio::sync::Notify>,
+                     entered: Arc<tokio::sync::Notify>,
+                     allow: Arc<std::sync::atomic::AtomicBool>| {
+        let mut composer = Composer::new();
+        composer.adapter("p3child");
+        let daemon_slot = composer.daemon();
+        let mut parent_cap = CapabilityDecl::new(
+            CapabilityName::new("p3.parent.read.v1").expect("cap"),
+            SchemaDoc::parse(ANY).expect("schema"),
+            SchemaDoc::parse(ANY).expect("schema"),
+            Effect::RepeatableRead(Arc::new(ParentRead {
+                daemon: daemon_slot,
+                calls,
+                spawned,
+            })),
+            "p3child",
+        );
+        parent_cap.timeout = SignedDuration::from_secs(10);
+        composer.capability(parent_cap);
+
+        let mut child_cap = CapabilityDecl::new(
+            CapabilityName::new("p3.child.read.v1").expect("cap"),
+            SchemaDoc::parse(ANY).expect("schema"),
+            SchemaDoc::parse(ANY).expect("schema"),
+            Effect::RepeatableRead(Arc::new(ChildRead {
+                allow_finish: allow,
+                entered,
+            })),
+            "p3child",
+        );
+        child_cap.timeout = SignedDuration::from_secs(60);
+        composer.capability(child_cap);
+        composer.compose(1).expect("compose")
+    };
+
+    let comp1 = make_comp(
+        Arc::clone(&parent_calls),
+        Arc::clone(&parent_spawned),
+        Arc::clone(&child_entered),
+        Arc::clone(&allow_child_finish),
+    );
+    let started = driver::open(
+        &comp1,
+        Open {
+            path: &db,
+            policy: policy(),
+            kernel: KernelConfig::default(),
+            ids: Box::new(RngIds::seeded(48)),
+            clock: clock.clone(),
+            runtime: tokio::runtime::Handle::current(),
+            driver: DriverConfig::default(),
+        },
+    )
+    .expect("open");
+
+    let Submitted::Accepted {
+        operation: parent_id,
+        ..
+    } = started
+        .daemon
+        .submit(intent("p3-parent-crash-1", "p3.parent.read.v1"))
+        .await
+        .expect("submit parent")
+    else {
+        panic!("expected accepted");
+    };
+    parent_spawned.notified().await;
+    child_entered.notified().await;
+
+    // Expire parent while child is still live -> parent records durable TIMED_OUT_CHILDREN_WAIT_PURPOSE.
+    clock.advance(SignedDuration::from_secs(11));
+    started.daemon.tick();
+    let mut changes = started.daemon.feed().changes();
+    loop {
+        changes.borrow_and_update();
+        let op = started
+            .daemon
+            .operation(parent_id)
+            .await
+            .expect("op")
+            .expect("rec");
+        if op.record.waiting.is_some() && !op.record.effect_open {
+            break;
+        }
+        changes.changed().await.expect("feed");
+    }
+
+    // Crash / stop daemon before child settles, wiping volatile `pending_conclusions`.
+    started.daemon.stop();
+    let _ = started.thread.join();
+
+    // Reopen with child allowed to finish -> child runs and settles, waking parent.
+    allow_child_finish.store(true, Ordering::SeqCst);
+    let comp2 = make_comp(
+        Arc::clone(&parent_calls),
+        Arc::new(tokio::sync::Notify::new()),
+        Arc::new(tokio::sync::Notify::new()),
+        Arc::clone(&allow_child_finish),
+    );
+    let reopened = driver::open(
+        &comp2,
+        Open {
+            path: &db,
+            policy: policy(),
+            kernel: KernelConfig::default(),
+            ids: Box::new(RngIds::seeded(49)),
+            clock: clock.clone(),
+            runtime: tokio::runtime::Handle::current(),
+            driver: DriverConfig::default(),
+        },
+    )
+    .expect("reopen");
+
+    let mut changes2 = reopened.daemon.feed().changes();
+    // Advance manual clock so the crashed child's recovery backoff fires immediately.
+    clock.advance(SignedDuration::from_secs(10));
+    reopened.daemon.tick();
+    loop {
+        changes2.borrow_and_update();
+        let op = reopened
+            .daemon
+            .operation(parent_id)
+            .await
+            .expect("op")
+            .expect("rec");
+        if op.record.settled() {
+            assert!(
+                matches!(
+                    op.record.state,
+                    OperationState::Settled(Terminal::Failed(_))
+                ),
+                "expected Failed after crash-recovered timeout, got {:?}",
+                op.record.state
+            );
+            let err = op
+                .record
+                .result
+                .as_ref()
+                .and_then(|r| r.error.as_ref())
+                .expect("timeout error");
+            assert_eq!(err.reason, sw_kernel::reason::SW_EFFECT_TIMEOUT);
+            assert_eq!(
+                parent_calls.load(Ordering::SeqCst),
+                1,
+                "timed-out RepeatableRead must NOT replay after crash/reopen"
+            );
+            break;
+        }
+        changes2.changed().await.expect("feed");
+    }
+
+    reopened.daemon.stop();
+    let _ = reopened.thread.join();
+}

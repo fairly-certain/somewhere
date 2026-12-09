@@ -120,7 +120,7 @@ impl Roles {
             }
         }
         for inst in by_bundle.into_values() {
-            register_entry(&mut state, inst, &forbidden);
+            register_entry(&mut state, inst, &forbidden, None);
         }
         Self {
             state: Arc::new(RwLock::new(state)),
@@ -131,7 +131,19 @@ impl Roles {
     /// preserving any existing per-Context [`RoleSession`]s for the bundle ID.
     pub fn refresh_bundle(&self, installed: &Installed, forbidden: &Forbidden) {
         let mut guard = self.state.write().unwrap_or_else(PoisonError::into_inner);
-        register_entry(&mut guard, installed, forbidden);
+        register_entry(&mut guard, installed, forbidden, None);
+    }
+
+    /// Refreshes role adapters for `installed` targeting `target_context`, keeping sibling
+    /// Contexts actively serving an older pinned generation bound to their own matchers.
+    pub fn refresh_bundle_in(
+        &self,
+        installed: &Installed,
+        forbidden: &Forbidden,
+        target_context: &ContextId,
+    ) {
+        let mut guard = self.state.write().unwrap_or_else(PoisonError::into_inner);
+        register_entry(&mut guard, installed, forbidden, Some(target_context));
     }
 
     /// Registers `binder` to attach a single-owner idle wake callback to all existing and
@@ -547,7 +559,12 @@ fn install_adapters(
     }
 }
 
-fn register_entry(state: &mut RoleState, installed: &Installed, forbidden: &Forbidden) {
+fn register_entry(
+    state: &mut RoleState,
+    installed: &Installed,
+    forbidden: &Forbidden,
+    target_context: Option<&ContextId>,
+) {
     let ticket = installed.manifest.ticket_role().cloned();
     let ticket_matchers = installed.manifest.ticket_matchers().clone();
     let code = installed.manifest.code_role().cloned();
@@ -633,7 +650,12 @@ fn register_entry(state: &mut RoleState, installed: &Installed, forbidden: &Forb
             .contains_key(&(id.clone(), effective_ctx.clone()));
         if let Some(session) = ensure_context_entry(state, &id, &ctx)
             && existed
+            && (trust_changed
+                || target_context.is_some_and(|t| t == &effective_ctx)
+                || !session.serving())
         {
+            // Never overwrite adapters/matchers of a sibling Context actively serving an older
+            // pinned generation; its adapters refresh when that Context upgrades/reattaches.
             install_adapters(state, &(id.clone(), effective_ctx), &tpl, &session);
         }
     }

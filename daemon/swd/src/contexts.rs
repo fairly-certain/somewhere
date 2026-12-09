@@ -191,6 +191,10 @@ struct ObserveContexts {
     config_path: PathBuf,
     fallback_config: Config,
     allowed_contexts: sw_transport::AllowedContexts,
+    tickets: Option<(
+        crate::tickets::TicketContextStore,
+        Arc<crate::tickets::TicketSnapshots>,
+    )>,
 }
 
 fn context_row(
@@ -247,6 +251,16 @@ impl ObserveContexts {
                 retryable: false,
             })?;
             self.allowed_contexts.replace(allowed_set(&loaded));
+            if let Some((store, snapshots)) = &self.tickets {
+                let next_map = crate::tickets::TicketContextMap::from_config(&loaded);
+                let active: BTreeSet<ContextId> = loaded
+                    .contexts
+                    .keys()
+                    .filter_map(|k| k.parse::<ContextId>().ok())
+                    .collect();
+                store.replace(next_map);
+                snapshots.retain_contexts(&active);
+            }
             loaded
         } else {
             self.fallback_config.clone()
@@ -587,12 +601,17 @@ pub(crate) async fn read_broker_view(daemon: &sw_core::Daemon, name: &str) -> Ve
 }
 
 /// Registers `host.contexts.observe.v1` and the `contexts` View on adapter `"forged"`,
-/// updating `allowed_contexts` whenever `config.toml` is re-read from disk.
-pub(crate) fn register(
+/// updating `allowed_contexts` (and live ticket Context config/cache when attached) whenever
+/// `config.toml` is re-read from disk.
+pub(crate) fn register_with_tickets(
     composer: &mut Composer,
     paths: &Paths,
     config: &Config,
     allowed_contexts: sw_transport::AllowedContexts,
+    tickets: Option<(
+        crate::tickets::TicketContextStore,
+        Arc<crate::tickets::TicketSnapshots>,
+    )>,
 ) -> Result<(), SwdError> {
     let bad = |e: &dyn std::fmt::Display| SwdError::Failed(format!("the contexts View: {e}"));
     let cap_name = CapabilityName::new(CAPABILITY).map_err(|e| bad(&e))?;
@@ -604,6 +623,7 @@ pub(crate) fn register(
             config_path: paths.config.clone(),
             fallback_config: config.clone(),
             allowed_contexts,
+            tickets,
         })),
         sw_core::DAEMON_PROVIDER,
     );
@@ -681,6 +701,7 @@ contexts:
             config_path: cfg_path.clone(),
             fallback_config: cfg,
             allowed_contexts: allowed.clone(),
+            tickets: None,
         };
         let receipt = obs.observe(None, &ContextId::default()).expect("observe");
         assert_eq!(receipt.output["active"], json!("personal"));
@@ -719,6 +740,7 @@ contexts:
             config_path: dir.path().join("missing.yaml"),
             fallback_config: Config::default(),
             allowed_contexts: sw_transport::AllowedContexts::default(),
+            tickets: None,
         };
         let receipt = obs.observe(None, &ContextId::default()).expect("observe");
         assert_eq!(receipt.output["active"], json!("default"));

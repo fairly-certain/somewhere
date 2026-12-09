@@ -864,11 +864,7 @@ pub fn run(flags: &Flags, extras: &dyn Extras) -> Result<Exit, SwdError> {
         },
         catalogue::Reads {
             at_start: &composition.at_start,
-            schedules: if flags.no_schedules {
-                &[]
-            } else {
-                &composition.schedules[..]
-            },
+            schedules: (!flags.no_schedules).then_some(&composition.schedules[..]),
             schedule_contexts: &composition.schedule_contexts,
             extensions: extensions.as_ref(),
         },

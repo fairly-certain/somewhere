@@ -161,6 +161,7 @@ fn verified_unchanged_target(
     }
     let mut expected_entries = BTreeSet::new();
     expected_entries.insert(exe_name.to_os_string());
+    let mut present_metadata = Vec::new();
     for name in TRACKED_METADATA_FILES {
         let src = staging.join(name);
         let dst = target_dir.join(name);
@@ -180,6 +181,7 @@ fn verified_unchanged_target(
                 match (std::fs::read(&src), std::fs::read(&dst)) {
                     (Ok(a), Ok(b)) if a == b => {
                         expected_entries.insert(OsString::from(name));
+                        present_metadata.push(dst);
                     }
                     _ => return false,
                 }
@@ -215,7 +217,7 @@ fn verified_unchanged_target(
             return false;
         }
     }
-    true
+    crate::bundle_lock::enforce_target_readonly(&inst.executable, &present_metadata)
 }
 
 fn verified_existing_executable(target_dir: &Path, expected_sha256: &str) -> Option<PathBuf> {
@@ -285,26 +287,17 @@ fn prepare_target_tmp_dir(
             && let Some(existing_exe) = reusable_exe.as_deref()
             && std::fs::hard_link(existing_exe, &to).is_ok()
         {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&to, std::fs::Permissions::from_mode(0o555));
+            crate::bundle_lock::set_payload_readonly(&to, true)
+                .map_err(|e| failed(ROLLED_BACK, format!("chmod {}: {e}", to.display())))?;
             continue;
         }
         let bytes = std::fs::read(&from)
             .map_err(|e| failed(ROLLED_BACK, format!("read {}: {e}", from.display())))?;
         write_atomic(&to, &bytes)?;
-        {
-            use std::os::unix::fs::PermissionsExt;
-            // Committed generation payload files are read-only (0o555 executable, 0o444 data)
-            // so accidental direct overwrites fail with EACCES while `.classes/` stays writable.
-            let mode = if Some(name.as_os_str()) == staged_exe_name
-                || (meta.permissions().mode() & 0o111) != 0
-            {
-                0o555
-            } else {
-                0o444
-            };
-            let _ = std::fs::set_permissions(&to, std::fs::Permissions::from_mode(mode));
-        }
+        let is_exe = Some(name.as_os_str()) == staged_exe_name
+            || (std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o111) != 0;
+        crate::bundle_lock::set_payload_readonly(&to, is_exe)
+            .map_err(|e| failed(ROLLED_BACK, format!("chmod {}: {e}", to.display())))?;
     }
     Ok(())
 }
@@ -459,6 +452,14 @@ pub(crate) async fn commit_generation_transactional(
     let target_hex = installed::digest_dir_name(&ctx.staged_installed.generation);
     let target_tmp = ctx.bundle_dir.join(format!(".{target_hex}.tmp"));
     let disk_and_claims = (|| -> Result<CommittedGeneration, EffectError> {
+        // Acquire the same `<bundle_dir>/.lock` cross-process advisory flock used by the
+        // offline Go publisher before mutating generations or `.current`.
+        let _bundle_lock = crate::bundle_lock::lock_bundle_dir(ctx.bundle_dir).map_err(|e| {
+            failed(
+                ROLLED_BACK,
+                format!("lock {}: {e}", ctx.bundle_dir.display()),
+            )
+        })?;
         // Step 1: Recover interrupted generations/previous and stage `.previous.next` backup
         // (for Upgrade), UNLESS reapplying the same active generation (preserving `.previous`).
         installed::recover_interrupted_generations(ctx.bundle_dir);
