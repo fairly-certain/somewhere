@@ -20,21 +20,40 @@ use tokio::task::JoinSet;
 
 const ENV_IROH_ENABLE: &str = "SW_IROH_ENABLE";
 const ENV_IROH_RELAYS: &str = "SW_IROH_RELAYS";
+const ENV_IROH_RELAY_TOKEN: &str = "SW_IROH_RELAY_TOKEN";
 const ENV_IROH_BIND_ADDR: &str = "SW_IROH_BIND_ADDR";
 
 /// Operator-supplied runtime settings for the opt-in sovereign `iroh` carrier.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct IrohCarrierConfig {
     /// Whether the operator explicitly enabled the `iroh` carrier (default `false`).
     pub enabled: bool,
     /// Relay policy (`Disabled` by default; public n0 relay domains refused).
     pub relay_policy: IrohRelayPolicy,
+    /// Optional Bearer admission token sent to custom relays (`SW_IROH_RELAY_TOKEN`).
+    pub relay_admission_token: Option<String>,
     /// Optional explicit UDP bind addresses.
     pub bind_addrs: Vec<SocketAddr>,
     /// Persistent `0600` Ed25519 node secret key file beside `swd.db`.
     pub key_path: PathBuf,
     /// Maximum concurrent QUIC tunnel streams per enrolled peer.
     pub max_streams_per_peer: usize,
+}
+
+impl std::fmt::Debug for IrohCarrierConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IrohCarrierConfig")
+            .field("enabled", &self.enabled)
+            .field("relay_policy", &self.relay_policy)
+            .field(
+                "relay_admission_token",
+                &self.relay_admission_token.as_ref().map(|_| "<redacted>"),
+            )
+            .field("bind_addrs", &self.bind_addrs)
+            .field("key_path", &self.key_path)
+            .field("max_streams_per_peer", &self.max_streams_per_peer)
+            .finish()
+    }
 }
 
 impl IrohCarrierConfig {
@@ -60,9 +79,14 @@ impl IrohCarrierConfig {
                 bind_addrs.push(addr);
             }
         }
+        let relay_admission_token = std::env::var(ENV_IROH_RELAY_TOKEN)
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
         Ok(Self {
             enabled,
             relay_policy,
+            relay_admission_token,
             bind_addrs,
             key_path: state_dir.join("swd.iroh.key"),
             max_streams_per_peer: DEFAULT_MAX_STREAMS_PER_PEER,
@@ -117,6 +141,7 @@ pub(crate) fn spawn_if_configured(
             endpoint: SovereignEndpointConfig {
                 secret_key: Some(secret_key),
                 relay_policy: config.relay_policy,
+                relay_admission_token: config.relay_admission_token,
                 bind_addrs: config.bind_addrs,
                 ..SovereignEndpointConfig::default()
             },

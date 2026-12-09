@@ -22,7 +22,12 @@ use rustls::crypto::aws_lc_rs::{self, kx_group};
 use crate::{ALL_ALPNS, ALPN_SW_CLIENT_V1, ALPN_SW_HELLO_V1, ALPN_SW_PEERS_V1};
 
 /// Public n0 domains refused by default under [`IrohRelayPolicy::Custom`].
-const FORBIDDEN_PUBLIC_N0_SUFFIXES: &[&str] = &["relay.iroh.network", "iroh.network", "iroh.link"];
+const FORBIDDEN_PUBLIC_N0_SUFFIXES: &[&str] = &[
+    "relay.iroh.network",
+    "iroh.network",
+    "iroh.link",
+    "n0.computer",
+];
 
 /// Default per-connection QUIC bidirectional stream ceiling.
 pub const DEFAULT_MAX_CONCURRENT_BIDI_STREAMS: u32 = 256;
@@ -66,6 +71,17 @@ impl IrohRelayPolicy {
         allow_public_n0_override: bool,
         allow_insecure_loopback: bool,
     ) -> Result<RelayMode, EndpointConfigError> {
+        self.into_relay_mode_with_token(allow_public_n0_override, allow_insecure_loopback, None)
+    }
+
+    /// Validates the policy and returns the corresponding [`RelayMode`], attaching an optional
+    /// Bearer admission token (`SW_IROH_RELAY_TOKEN`) to custom relays.
+    pub fn into_relay_mode_with_token(
+        &self,
+        allow_public_n0_override: bool,
+        allow_insecure_loopback: bool,
+        admission_token: Option<&str>,
+    ) -> Result<RelayMode, EndpointConfigError> {
         match self {
             Self::Disabled => Ok(RelayMode::Disabled),
             Self::Custom(urls) => {
@@ -75,7 +91,11 @@ impl IrohRelayPolicy {
                 for url in urls {
                     validate_relay_url(url, allow_public_n0_override, allow_insecure_loopback)?;
                 }
-                Ok(RelayMode::Custom(RelayMap::from_iter(urls.iter().cloned())))
+                let map = RelayMap::from_iter(urls.iter().cloned());
+                Ok(RelayMode::Custom(match admission_token {
+                    Some(token) if !token.trim().is_empty() => map.with_auth_token(token.trim()),
+                    _ => map,
+                }))
             }
         }
     }
@@ -139,6 +159,8 @@ pub struct SovereignEndpointConfig {
     pub secret_key: Option<SecretKey>,
     /// Operator relay policy (defaults to [`IrohRelayPolicy::Disabled`]).
     pub relay_policy: IrohRelayPolicy,
+    /// Optional Bearer admission token presented to custom sovereign relays (`SW_IROH_RELAY_TOKEN`).
+    pub relay_admission_token: Option<String>,
     /// Explicit override for tests/ops to allow public n0 relay domains (default `false`).
     pub allow_public_n0_override: bool,
     /// Explicit test override allowing `http://` loopback relay canaries (default `false`).
@@ -163,6 +185,10 @@ impl std::fmt::Debug for SovereignEndpointConfig {
                 &self.secret_key.as_ref().map(|k| k.public().to_string()),
             )
             .field("relay_policy", &self.relay_policy)
+            .field(
+                "relay_admission_token",
+                &self.relay_admission_token.as_ref().map(|_| "<redacted>"),
+            )
             .field("allow_public_n0_override", &self.allow_public_n0_override)
             .field(
                 "allow_insecure_loopback_relay",
@@ -185,6 +211,7 @@ impl Default for SovereignEndpointConfig {
         Self {
             secret_key: None,
             relay_policy: IrohRelayPolicy::Disabled,
+            relay_admission_token: None,
             allow_public_n0_override: false,
             allow_insecure_loopback_relay: false,
             bind_addrs: Vec::new(),
@@ -276,9 +303,10 @@ pub async fn build_sovereign_endpoint<H>(
 where
     H: EndpointHooks + 'static,
 {
-    let relay_mode = config.relay_policy.into_relay_mode(
+    let relay_mode = config.relay_policy.into_relay_mode_with_token(
         config.allow_public_n0_override,
         config.allow_insecure_loopback_relay,
+        config.relay_admission_token.as_deref(),
     )?;
     let has_custom_relay = matches!(config.relay_policy, IrohRelayPolicy::Custom(_));
 
