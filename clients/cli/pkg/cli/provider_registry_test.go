@@ -1417,4 +1417,61 @@ func TestRound5SidecarRelativeSymlinkRollbackDowngradeAndFlatMigrationRetry(t *t
 	if err != nil || repairedExeInfo.Mode()&0o111 == 0 {
 		t.Fatalf("expected repaired oldGenDir executable to have execute bits restored (info=%v, err=%v)", repairedExeInfo, err)
 	}
+
+	// P1 #6: self-consistent payload placed under a mismatched CAS directory name named by
+	// .current MUST NOT be considered intact and MUST preserve existing .previous on upgrade.
+	mismatchDir := filepath.Join(stateDir, "bundles", "mismatch-pack")
+	misV1 := makeSignedBundleFixture(t, keysDir, "release", "mismatch-pack", "1.0.0", "#!/bin/sh\necho mis-v1\n", true)
+	misV2 := makeSignedBundleFixture(t, keysDir, "release", "mismatch-pack", "2.0.0", "#!/bin/sh\necho mis-v2\n", true)
+	misV3 := makeSignedBundleFixture(t, keysDir, "release", "mismatch-pack", "3.0.0", "#!/bin/sh\necho mis-v3\n", true)
+	wrongHex := strings.Repeat("b", 64)
+	misV1Install := []byte(fmt.Sprintf(`{"executable":"mismatch-pack","executable_sha256":%q,"trust":"untrusted","signer":"release@example.com"}`, misV1.exeSHA256))
+	misV2Install := []byte(fmt.Sprintf(`{"executable":"mismatch-pack","executable_sha256":%q,"trust":"untrusted","signer":"release@example.com"}`, misV2.exeSHA256))
+	misV3Install := []byte(fmt.Sprintf(`{"executable":"mismatch-pack","executable_sha256":%q,"trust":"untrusted","signer":"release@example.com"}`, misV3.exeSHA256))
+	if err := writeImmutablePayloadDir(filepath.Join(mismatchDir, bundlePreviousDir), "mismatch-pack", map[string]bundleFileSpec{
+		"manifest.json": {data: misV1.manifestJSON, mode: 0o444},
+		"schemas.json":  {data: misV1.schemasJSON, mode: 0o444},
+		"install.json":  {data: misV1Install, mode: 0o444},
+		"mismatch-pack": {data: misV1.exeBytes, mode: 0o555},
+		bundleSignature: {data: misV1.bundleSig, mode: 0o444},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeImmutablePayloadDir(filepath.Join(mismatchDir, wrongHex), "mismatch-pack", map[string]bundleFileSpec{
+		"manifest.json": {data: misV2.manifestJSON, mode: 0o444},
+		"schemas.json":  {data: misV2.schemasJSON, mode: 0o444},
+		"install.json":  {data: misV2Install, mode: 0o444},
+		"mismatch-pack": {data: misV2.exeBytes, mode: 0o555},
+		bundleSignature: {data: misV2.bundleSig, mode: 0o444},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(mismatchDir, bundleCurrentFile), []byte(wrongHex), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := commitContentAddressedBundleWithSigners(
+		context.Background(),
+		filepath.Join(cfgDir, bundleSigners),
+		mismatchDir,
+		"mismatch-pack",
+		misV3.generation,
+		"mismatch-pack",
+		map[string]bundleFileSpec{
+			"manifest.json": {data: misV3.manifestJSON, mode: 0o444},
+			"schemas.json":  {data: misV3.schemasJSON, mode: 0o444},
+			"install.json":  {data: misV3Install, mode: 0o444},
+			"mismatch-pack": {data: misV3.exeBytes, mode: 0o555},
+			bundleSignature: {data: misV3.bundleSig, mode: 0o444},
+		},
+		true,
+	); err != nil {
+		t.Fatalf("upgrade over mismatched-digest CAS dir failed: %v", err)
+	}
+	preservedPrevExe, err := os.ReadFile(filepath.Join(mismatchDir, bundlePreviousDir, "mismatch-pack"))
+	if err != nil {
+		t.Fatalf("expected .previous executable to remain intact: %v", err)
+	}
+	if !bytes.Equal(preservedPrevExe, misV1.exeBytes) {
+		t.Fatalf("mismatched-digest active CAS payload clobbered .previous: got %q, want v1 bytes", string(preservedPrevExe))
+	}
 }

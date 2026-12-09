@@ -707,8 +707,14 @@ func commitContentAddressedBundleWithSigners(
 			activeExe = meta.Executable
 			if existing, readErr := lockedBundleFromPayloadDir(activeDir, bundleID, "", ""); readErr == nil {
 				activeGen = existing.BundleGeneration
+				expectedActiveGen := activeGen
+				if activeDir != bundleDir {
+					// Content-addressed active dir MUST match the digest named by .current,
+					// not merely be self-consistent under a mismatched directory name.
+					expectedActiveGen = "sha256:" + filepath.Base(activeDir)
+				}
 				activeRequireSig = strings.TrimSpace(meta.Signer) != "" || meta.Trust == "untrusted"
-				activePayloadIntact = isActiveBundleDirIntact(ctx, activeDir, bundleID, activeGen, meta, activeRequireSig, signersPath)
+				activePayloadIntact = isActiveBundleDirIntact(ctx, activeDir, bundleID, expectedActiveGen, meta, activeRequireSig, signersPath)
 			}
 		}
 	}
