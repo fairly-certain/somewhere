@@ -195,15 +195,164 @@ func verifyBundle(ctx context.Context, dir, signers string, statement []byte) (s
 	return principal, nil
 }
 
-// providerInstallUntrusted copies the prebuilt, signed bundle in dir into bundles/<bundle>/
-// beside forge.yaml with trust untrusted. Forge never builds a third party's source
-// (provider-kinds-k4.md, decision 5). The last conformance report in dir/forge-conform counts
-// when it ran the same executable: it is copied as conformance.json and its digest recorded.
+type prebuiltBundleSnapshot struct {
+	bundleID         string
+	executableName   string
+	executableSHA256 string
+	manifestDigest   string
+	genDigest        string
+	statement        []byte
+	manifestBytes    []byte
+	schemasBytes     []byte
+	executableBytes  []byte
+	signatureBytes   []byte
+	conformanceBytes []byte
+	conformanceDig   string
+}
+
+func readRegularBundleFile(path string) ([]byte, error) {
+	info, err := os.Lstat(path) // #nosec G703 -- validated regular file inside the bundle being installed.
+	if err != nil {
+		return nil, err
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return nil, clierror.New("SW_BUNDLE_INVALID", fmt.Sprintf("refusing non-regular or symlink bundle source file %s", path))
+	}
+	return os.ReadFile(path) // #nosec G304 -- validated regular file inside the bundle being installed.
+}
+
+// readPrebuiltBundleSnapshot reads every file of a prebuilt bundle ONCE into memory (rejecting
+// symlinks and non-regular files) so signature verification and CAS publication operate on the
+// exact same immutable byte snapshot without TOCTOU reopens.
+func readPrebuiltBundleSnapshot(dir string) (prebuiltBundleSnapshot, error) {
+	executable, err := bundleExecutable(dir)
+	if err != nil {
+		return prebuiltBundleSnapshot{}, err
+	}
+	name := filepath.Base(executable)
+	if err := validateExecutableName(name); err != nil {
+		return prebuiltBundleSnapshot{}, err
+	}
+	exeBytes, err := readRegularBundleFile(executable)
+	if err != nil {
+		return prebuiltBundleSnapshot{}, err
+	}
+	sumArr := sha256.Sum256(exeBytes)
+	sum := hex.EncodeToString(sumArr[:])
+
+	manifestBytes, err := readRegularBundleFile(filepath.Join(dir, "manifest.json"))
+	if err != nil {
+		return prebuiltBundleSnapshot{}, err
+	}
+	var manifest struct {
+		Bundle string `json:"bundle"`
+	}
+	if err := json.Unmarshal(manifestBytes, &manifest); err != nil {
+		return prebuiltBundleSnapshot{}, err
+	}
+	if err := validateBundleID(manifest.Bundle); err != nil {
+		return prebuiltBundleSnapshot{}, err
+	}
+	schemasBytes, err := readRegularBundleFile(filepath.Join(dir, "schemas.json"))
+	if err != nil {
+		return prebuiltBundleSnapshot{}, err
+	}
+	sigBytes, sigErr := readRegularBundleFile(filepath.Join(dir, bundleSignature))
+	if sigErr != nil {
+		if errors.Is(sigErr, os.ErrNotExist) {
+			return prebuiltBundleSnapshot{}, clierror.New("SW_EXTENSION_SIGNATURE", fmt.Sprintf("%s has no %s: a third party's bundle arrives signed", dir, bundleSignature))
+		}
+		return prebuiltBundleSnapshot{}, sigErr
+	}
+	statement, err := bundleStatement(manifestBytes, schemasBytes, sum)
+	if err != nil {
+		return prebuiltBundleSnapshot{}, err
+	}
+	manifestDigest, err := kernel.DigestOf(json.RawMessage(manifestBytes))
+	if err != nil {
+		return prebuiltBundleSnapshot{}, err
+	}
+	genDigest, err := computeBundleGeneration(string(manifestDigest), sum)
+	if err != nil {
+		return prebuiltBundleSnapshot{}, err
+	}
+	snap := prebuiltBundleSnapshot{
+		bundleID:         manifest.Bundle,
+		executableName:   name,
+		executableSHA256: sum,
+		manifestDigest:   string(manifestDigest),
+		genDigest:        genDigest,
+		statement:        statement,
+		manifestBytes:    manifestBytes,
+		schemasBytes:     schemasBytes,
+		executableBytes:  exeBytes,
+		signatureBytes:   sigBytes,
+	}
+	confPath := filepath.Join(dir, "sw-conform", "report.json")
+	if text, confErr := readRegularBundleFile(confPath); confErr == nil {
+		var report struct {
+			ExecutableSHA256 string `json:"executable_sha256"`
+		}
+		if json.Unmarshal(text, &report) == nil && report.ExecutableSHA256 == sum {
+			digest := sha256.Sum256(text)
+			snap.conformanceBytes = text
+			snap.conformanceDig = "sha256:" + hex.EncodeToString(digest[:])
+		}
+	}
+	return snap, nil
+}
+
+// verifyBundleBytes checks an in-memory bundle.sig against signers and statement using a private
+// temporary signature file so source directories are never re-read during verification.
+func verifyBundleBytes(ctx context.Context, label string, sigBytes []byte, signers string, statement []byte) (string, error) {
+	if len(sigBytes) == 0 {
+		return "", clierror.New("SW_EXTENSION_SIGNATURE", fmt.Sprintf("%s has no %s: a third party's bundle arrives signed", label, bundleSignature))
+	}
+	if _, err := os.Stat(signers); err != nil {
+		return "", clierror.New("SW_EXTENSION_SIGNATURE", fmt.Sprintf("there is no %s; add its publisher with sw provider signer add", signers))
+	}
+	work, err := os.MkdirTemp("", "sw-verify-")
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = os.RemoveAll(work) }()
+	sigPath := filepath.Join(work, bundleSignature)
+	if err := atomicfile.Write(sigPath, sigBytes, 0o600, 0o700); err != nil {
+		return "", err
+	}
+	r := runner.ExecRunner{}
+	found, err := r.Run(ctx, runner.Command{
+		Name: "ssh-keygen",
+		Args: []string{"-Y", "find-principals", "-s", sigPath, "-f", signers},
+	})
+	if err != nil {
+		return "", clierror.New("SW_EXTENSION_SIGNATURE", fmt.Sprintf("no signer in %s holds the key %s was signed with", signers, label))
+	}
+	principal := strings.TrimSpace(strings.SplitN(string(found.Stdout), "\n", 2)[0])
+	var verifyOut bytes.Buffer
+	if _, err := r.Run(ctx, runner.Command{
+		Name:   "ssh-keygen",
+		Args:   []string{"-Y", "verify", "-f", signers, "-I", principal, "-n", bundleNamespace, "-s", sigPath},
+		Stdin:  bytes.NewReader(statement),
+		Stdout: &verifyOut,
+		Stderr: &verifyOut,
+	}); err != nil {
+		return "", clierror.New("SW_EXTENSION_SIGNATURE", fmt.Sprintf("the signature of %s does not hold for its files: %s", label, strings.TrimSpace(verifyOut.String())))
+	}
+	return principal, nil
+}
+
+// providerInstallUntrusted copies the prebuilt, signed bundle in dir into the canonical bundles
+// store with trust untrusted.
 func providerInstallUntrusted(ctx context.Context, out io.Writer, options *globalOptions, dir string) error {
+	return providerInstallUntrustedWithDaemon(ctx, out, options, daemonPaths{}, dir)
+}
+
+func providerInstallUntrustedWithDaemon(ctx context.Context, out io.Writer, options *globalOptions, daemon daemonPaths, dir string) error {
 	if _, err := os.Stat(filepath.Join(dir, "Cargo.toml")); err == nil {
 		return clierror.New("SW_BUNDLE_PREBUILT", fmt.Sprintf("%s is a package's source; an untrusted bundle is installed prebuilt and signed, never built here", dir))
 	}
-	statement, executable, sum, err := statementOf(dir)
+	snap, err := readPrebuiltBundleSnapshot(dir)
 	if err != nil {
 		return err
 	}
@@ -211,78 +360,33 @@ func providerInstallUntrusted(ctx context.Context, out io.Writer, options *globa
 	if err != nil {
 		return err
 	}
-	signer, err := verifyBundle(ctx, dir, filepath.Join(config, bundleSigners), statement)
+	signer, err := verifyBundleBytes(ctx, dir, snap.signatureBytes, filepath.Join(config, bundleSigners), snap.statement)
 	if err != nil {
 		return err
 	}
-	var manifest struct {
-		Bundle string `json:"bundle"`
-	}
-	manifestText, err := os.ReadFile(filepath.Join(dir, "manifest.json")) // #nosec G304 -- the bundle being installed.
+	bundlesRoot, err := canonicalBundlesRoot(options, daemon)
 	if err != nil {
 		return err
 	}
-	if err := json.Unmarshal(manifestText, &manifest); err != nil {
-		return err
-	}
-	if err := validateBundleID(manifest.Bundle); err != nil {
-		return err
-	}
-	bundlesRoot, err := canonicalBundlesRoot(options, daemonPaths{})
+	into, err := safeBundleDir(bundlesRoot, snap.bundleID)
 	if err != nil {
 		return err
 	}
-	into, err := safeBundleDir(bundlesRoot, manifest.Bundle)
-	if err != nil {
-		return err
+	record := map[string]any{
+		"executable":        snap.executableName,
+		"executable_sha256": snap.executableSHA256,
+		"trust":             "untrusted",
+		"signer":            signer,
 	}
-	name := filepath.Base(executable)
-	if err := validateExecutableName(name); err != nil {
-		return err
+	stagedFiles := map[string]bundleFileSpec{
+		"manifest.json":     {data: snap.manifestBytes, mode: 0o444},
+		"schemas.json":      {data: snap.schemasBytes, mode: 0o444},
+		bundleSignature:     {data: snap.signatureBytes, mode: 0o444},
+		snap.executableName: {data: snap.executableBytes, mode: 0o555},
 	}
-	record := map[string]any{"executable": name, "executable_sha256": sum, "trust": "untrusted", "signer": signer}
-	manifestDigest, err := kernel.DigestOf(json.RawMessage(manifestText))
-	if err != nil {
-		return err
-	}
-	genDigest, err := computeBundleGeneration(string(manifestDigest), sum)
-	if err != nil {
-		return err
-	}
-	copies := [][2]string{
-		{filepath.Join(dir, "manifest.json"), "manifest.json"},
-		{filepath.Join(dir, "schemas.json"), "schemas.json"},
-		{filepath.Join(dir, bundleSignature), bundleSignature},
-		{executable, name},
-	}
-	if text, err := os.ReadFile(filepath.Join(dir, "sw-conform", "report.json")); err == nil { // #nosec G304 -- the bundle's own report.
-		var report struct {
-			ExecutableSHA256 string `json:"executable_sha256"`
-		}
-		if json.Unmarshal(text, &report) == nil && report.ExecutableSHA256 == sum {
-			digest := sha256.Sum256(text)
-			record["conformance"] = "sha256:" + hex.EncodeToString(digest[:])
-			copies = append(copies, [2]string{filepath.Join(dir, "sw-conform", "report.json"), conformanceFile})
-		}
-	}
-	stagedFiles := make(map[string]bundleFileSpec, len(copies)+1)
-	for _, pair := range copies {
-		info, statErr := os.Lstat(pair[0])
-		if statErr != nil {
-			return statErr
-		}
-		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
-			return clierror.New("SW_BUNDLE_INVALID", fmt.Sprintf("refusing non-regular or symlink bundle source file %s", pair[0]))
-		}
-		text, err := os.ReadFile(pair[0]) // #nosec G304 -- validated regular file inside the bundle being installed.
-		if err != nil {
-			return err
-		}
-		mode := os.FileMode(0o444)
-		if pair[1] == name {
-			mode = 0o555
-		}
-		stagedFiles[pair[1]] = bundleFileSpec{data: text, mode: mode}
+	if snap.conformanceDig != "" {
+		record["conformance"] = snap.conformanceDig
+		stagedFiles[conformanceFile] = bundleFileSpec{data: snap.conformanceBytes, mode: 0o444}
 	}
 	installText, err := json.MarshalIndent(record, "", "  ")
 	if err != nil {
@@ -295,13 +399,13 @@ func providerInstallUntrusted(ctx context.Context, out io.Writer, options *globa
 		bundlesLockMu.Unlock()
 		return lockErr
 	}
-	_, commitErr := commitContentAddressedBundle(into, manifest.Bundle, genDigest, name, stagedFiles, true)
+	_, commitErr := commitContentAddressedBundle(into, snap.bundleID, snap.genDigest, snap.executableName, stagedFiles, true)
 	unlockBundle()
 	bundlesLockMu.Unlock()
 	if commitErr != nil {
 		return commitErr
 	}
-	_, _ = fmt.Fprintf(out, "Installed %s untrusted, signed by %s, into %s; swd runs it in the second tier's box from its next start.\n", manifest.Bundle, signer, into)
+	_, _ = fmt.Fprintf(out, "Installed %s untrusted, signed by %s, into %s; swd runs it in the second tier's box from its next start.\n", snap.bundleID, signer, into)
 	if _, ok := record["conformance"]; !ok {
 		_, _ = fmt.Fprintln(out, "No conformance report of this build was found: its class stays evidence-only until a passing report is recorded and a person raises it with module.class.v1.")
 	}

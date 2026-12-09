@@ -34,6 +34,8 @@ type FleetFactory func(config.Config) (FleetService, error)
 // are persisted in before they are sent.
 type daemonPaths struct {
 	socket          string
+	store           string
+	stateDir        string
 	intents         string
 	contextName     string
 	explicitContext string

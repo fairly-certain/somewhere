@@ -118,7 +118,7 @@ func newProviderCommand(options *globalOptions, daemon daemonPaths) *cobra.Comma
 		newProviderBenchCommand(options),
 		newCommand,
 		conformCommand,
-		newBundleInstallCommand(options, "Install a provider kind's bundle beside ~/.config/somewhere/config.toml, served from swd's next start"),
+		newBundleInstallCommand(options, daemon, "Install a provider kind's bundle into the canonical bundles store, served from swd's next start"),
 		newProviderSignCommand(),
 		newProviderSignerCommand(options),
 		newProviderSearchCommand(options),
@@ -131,7 +131,7 @@ func newProviderCommand(options *globalOptions, daemon daemonPaths) *cobra.Comma
 }
 
 // newBundleInstallCommand is install, under both sw provider and sw admin bundle.
-func newBundleInstallCommand(options *globalOptions, short string) *cobra.Command {
+func newBundleInstallCommand(options *globalOptions, daemon daemonPaths, short string) *cobra.Command {
 	var instance string
 	var untrusted, allowDestinations bool
 	command := &cobra.Command{
@@ -139,7 +139,7 @@ func newBundleInstallCommand(options *globalOptions, short string) *cobra.Comman
 		Short: short,
 		Args:  cobra.MaximumNArgs(1),
 		Long: "Builds the kind, writes its manifest and copies the executable, manifest.json and schemas.json into\n" +
-			"bundles/<bundle>/ beside ~/.config/somewhere/config.toml, with install.json recording the executable's SHA-256 and the digest of the\n" +
+			"the canonical bundles/<bundle>/ store, with install.json recording the executable's SHA-256 and the digest of the\n" +
 			"last conformance report of the same build, when there is one. When --instance is set, also registers the instance\n" +
 			"in ~/.config/somewhere/config.toml (preserving existing instances). When --allow-destinations is set and the bundle\n" +
 			"names destinations, adds the statement that lets swd grant them to policy.yaml beside config.toml. swd serves the\n" +
@@ -153,9 +153,9 @@ func newBundleInstallCommand(options *globalOptions, short string) *cobra.Comman
 				if allowDestinations {
 					return clierror.New("SW_ARGUMENTS_INVALID", "--allow-destinations installs a policy statement for a bundle built here; review an untrusted bundle's destinations and write its statement in policy.yaml yourself")
 				}
-				return providerInstallUntrusted(cmd.Context(), cmd.OutOrStdout(), options, dir)
+				return providerInstallUntrustedWithDaemon(cmd.Context(), cmd.OutOrStdout(), options, daemon, dir)
 			}
-			return providerInstall(cmd.Context(), cmd.OutOrStdout(), cmd.ErrOrStderr(), options, dir, instance, allowDestinations)
+			return providerInstallWithDaemon(cmd.Context(), cmd.OutOrStdout(), cmd.ErrOrStderr(), options, daemon, dir, instance, allowDestinations)
 		},
 	}
 	command.Flags().StringVar(&instance, "instance", "", "An instance ID to register in ~/.config/somewhere/config.toml's instances list")
@@ -899,17 +899,21 @@ func resolveProviderConfigPath(options *globalOptions) (string, error) {
 	return config.GlobalPath(home), nil
 }
 
-func providerInstall(ctx context.Context, out, errOut io.Writer, options *globalOptions, dir, instance string, allowDestinations bool) error {
+func providerInstallWithDaemon(ctx context.Context, out, errOut io.Writer, options *globalOptions, daemon daemonPaths, dir, instance string, allowDestinations bool) error {
 	executable, bundle, err := buildKind(ctx, errOut, dir)
 	if err != nil {
 		return err
 	}
-	return installBuiltProviderBundle(out, options, dir, executable, bundle, instance, allowDestinations)
+	return installBuiltProviderBundleWithDaemon(out, options, daemon, dir, executable, bundle, instance, allowDestinations)
 }
 
 // installBuiltProviderBundle installs the built kind from dir: its executable and the bundle
 // directory its manifest was written to.
 func installBuiltProviderBundle(out io.Writer, options *globalOptions, dir, executable, bundle, instance string, allowDestinations bool) error {
+	return installBuiltProviderBundleWithDaemon(out, options, daemonPaths{}, dir, executable, bundle, instance, allowDestinations)
+}
+
+func installBuiltProviderBundleWithDaemon(out io.Writer, options *globalOptions, daemon daemonPaths, dir, executable, bundle, instance string, allowDestinations bool) error {
 	manifestText, err := os.ReadFile(filepath.Join(bundle, "manifest.json")) // #nosec G304 -- written by the kind just now.
 	if err != nil {
 		return err
@@ -924,11 +928,25 @@ func installBuiltProviderBundle(out io.Writer, options *globalOptions, dir, exec
 	if err := json.Unmarshal(manifestText, &manifest); err != nil {
 		return err
 	}
+	if err := validateBundleID(manifest.Bundle); err != nil {
+		return err
+	}
+	name := filepath.Base(executable)
+	if err := validateExecutableName(name); err != nil {
+		return err
+	}
 	cfgPath, err := resolveProviderConfigPath(options)
 	if err != nil {
 		return err
 	}
-	into := filepath.Join(filepath.Dir(cfgPath), "bundles", manifest.Bundle)
+	bundlesRoot, err := canonicalBundlesRoot(options, daemon)
+	if err != nil {
+		return err
+	}
+	into, err := safeBundleDir(bundlesRoot, manifest.Bundle)
+	if err != nil {
+		return err
+	}
 	sum, err := sha256File(executable)
 	if err != nil {
 		return err
@@ -949,7 +967,6 @@ func installBuiltProviderBundle(out io.Writer, options *globalOptions, dir, exec
 	if err != nil {
 		return err
 	}
-	name := filepath.Base(executable)
 	stagedFiles := map[string]bundleFileSpec{
 		"manifest.json": {data: manifestText, mode: 0o444},
 		"schemas.json":  {data: schemasText, mode: 0o444},

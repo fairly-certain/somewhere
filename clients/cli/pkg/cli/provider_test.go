@@ -827,7 +827,7 @@ func assertGrantStatements(t *testing.T, text []byte, count int) {
 }
 
 func TestBundleInstallRefusesAllowDestinationsForUntrustedBundles(t *testing.T) {
-	command := newBundleInstallCommand(&globalOptions{}, "install")
+	command := newBundleInstallCommand(&globalOptions{}, daemonPaths{}, "install")
 	command.SetArgs([]string{t.TempDir(), "--untrusted", "--allow-destinations"})
 	command.SetOut(io.Discard)
 	command.SetErr(io.Discard)

@@ -788,17 +788,7 @@ func providerUpdate(cmd *cobra.Command, options *globalOptions, daemon daemonPat
 		registryName := firstNonEmpty(req.Registry, desired.Registry)
 		reference := firstNonEmpty(req.Ref, desired.Reference)
 		version := firstNonEmpty(req.Version, desired.Version)
-		trust := desired.Trust
-		if trust == "" {
-			if existingDir, dirErr := resolveExistingBundleDir(readRoots, id); dirErr == nil {
-				if existing, readErr := readInstalledMetadata(existingDir, id); readErr == nil {
-					trust = existing.Trust
-				}
-			}
-			if trust == "" {
-				trust = "untrusted"
-			}
-		}
+		trust := desired.EffectiveTrust()
 
 		var res moduleUpgradeResult
 		if daemonOnline {
@@ -1076,29 +1066,27 @@ func updateBundleOffline(
 
 	signersPath := filepath.Join(cfgDir, bundleSigners)
 	verifiedSigner := fetched.Signer
-	sigVerified := false
-	if len(fetched.BundleSig) > 0 {
-		if err := atomicfile.Write(filepath.Join(stagingDir, bundleSignature), fetched.BundleSig, 0o600, 0o750); err != nil {
-			return moduleUpgradeResult{}, err
-		}
-		principal, sigErr := verifyBundle(ctx, stagingDir, signersPath, statement)
-		if sigErr != nil {
-			if promote {
-				return moduleUpgradeResult{}, clierror.New("SW_MODULE_UPGRADE_PROMOTION_REFUSED", sigErr.Error()).WithCause(sigErr)
-			}
-			return moduleUpgradeResult{}, sigErr
-		}
-		sigVerified = true
-		if verifiedSigner == "" {
-			verifiedSigner = principal
-		} else if verifiedSigner != principal {
-			return moduleUpgradeResult{}, clierror.New("SW_EXTENSION_SIGNATURE", fmt.Sprintf("bundle.sig signer %q does not match recorded %q", principal, verifiedSigner))
-		}
-	} else if trust == "untrusted" {
+	if len(fetched.BundleSig) == 0 {
 		if promote {
-			return moduleUpgradeResult{}, clierror.New("SW_MODULE_UPGRADE_PROMOTION_REFUSED", "untrusted bundle is missing bundle.sig")
+			return moduleUpgradeResult{}, clierror.New("SW_MODULE_UPGRADE_PROMOTION_REFUSED", "bundle is missing bundle.sig")
 		}
-		return moduleUpgradeResult{}, clierror.New("SW_EXTENSION_SIGNATURE", "untrusted bundle is missing bundle.sig")
+		return moduleUpgradeResult{}, clierror.New("SW_EXTENSION_SIGNATURE", "bundle is missing bundle.sig")
+	}
+	if err := atomicfile.Write(filepath.Join(stagingDir, bundleSignature), fetched.BundleSig, 0o600, 0o750); err != nil {
+		return moduleUpgradeResult{}, err
+	}
+	principal, sigErr := verifyBundle(ctx, stagingDir, signersPath, statement)
+	if sigErr != nil {
+		if promote {
+			return moduleUpgradeResult{}, clierror.New("SW_MODULE_UPGRADE_PROMOTION_REFUSED", sigErr.Error()).WithCause(sigErr)
+		}
+		return moduleUpgradeResult{}, sigErr
+	}
+	sigVerified := true
+	if verifiedSigner == "" {
+		verifiedSigner = principal
+	} else if verifiedSigner != principal {
+		return moduleUpgradeResult{}, clierror.New("SW_EXTENSION_SIGNATURE", fmt.Sprintf("bundle.sig signer %q does not match recorded %q", principal, verifiedSigner))
 	}
 
 	conformanceDigest := ""
@@ -1487,11 +1475,6 @@ type installedBundleMetadata struct {
 	ConformanceDigest string
 	Executable        string
 	ExecutableSHA256  string
-}
-
-func readInstalledMetadata(dir, expectedID string) (installedBundleMetadata, error) {
-	resolved, _ := resolveActiveBundleDir(dir)
-	return readInstalledMetadataFromDir(resolved, expectedID)
 }
 
 func readInstalledMetadataFromDir(dir, expectedID string) (installedBundleMetadata, error) {

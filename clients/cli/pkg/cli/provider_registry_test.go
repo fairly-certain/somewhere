@@ -947,7 +947,23 @@ func TestOfflineBundleStoreSecurityCanonicalStateRootAndPointerValidation(t *tes
 		t.Fatal("expected readNonDotBundleFiles to reject symlink payload")
 	}
 
-	// P0: cleanLegacyFlatRootFiles deletes ONLY known bundle payload files, never arbitrary user files.
+	// P0: writeBundleClassSidecar refuses a symlinked .classes directory escaping bundleDir.
+	sidecarBundle := filepath.Join(root, "sidecar-pack")
+	if err := os.MkdirAll(sidecarBundle, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(sidecarBundle, bundleClassesDir)); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeBundleClassSidecar(sidecarBundle, "sha256:"+strings.Repeat("b", 64), bundleClassRecord{
+		Class:      "authoritative",
+		Generation: "sha256:" + strings.Repeat("b", 64),
+		Chain:      []string{"operator"},
+	}); err == nil {
+		t.Fatal("expected writeBundleClassSidecar to refuse symlinked .classes directory")
+	}
+
+	// P0: cleanLegacyFlatRootFiles deletes ONLY known outgoing bundle payload files, never arbitrary user files.
 	legacyDir := filepath.Join(root, "legacy-pack")
 	if err := os.MkdirAll(legacyDir, 0o750); err != nil {
 		t.Fatal(err)
@@ -966,7 +982,8 @@ func TestOfflineBundleStoreSecurityCanonicalStateRootAndPointerValidation(t *tes
 		t.Fatalf("unrelated top-level file must NOT be deleted: %v", err)
 	}
 
-	// P2: Missing .current in a CAS directory with generation subdirs fails explicitly.
+	// P1/P2: Missing .current in a CAS directory with generation subdirs fails explicitly AND
+	// commitContentAddressedBundle refuses to overwrite corrupt/missing .current.
 	casDir := filepath.Join(root, "cas-pack")
 	genHex := strings.Repeat("a", 64)
 	if err := os.MkdirAll(filepath.Join(casDir, genHex), 0o750); err != nil {
@@ -977,6 +994,12 @@ func TestOfflineBundleStoreSecurityCanonicalStateRootAndPointerValidation(t *tes
 	}
 	if _, _, err := resolveActiveBundleDirChecked(casDir); err == nil {
 		t.Fatal("expected missing .current in CAS dir to fail explicitly")
+	}
+	if _, err := commitContentAddressedBundle(casDir, "cas-pack", "sha256:"+genHex, "cas-pack", map[string]bundleFileSpec{
+		"manifest.json": {data: []byte("{}"), mode: 0o444},
+		"cas-pack":      {data: []byte("#!/bin/sh\n"), mode: 0o555},
+	}, true); reasonOf(err) != "SW_BUNDLE_POINTER_INVALID" {
+		t.Fatalf("expected commitContentAddressedBundle to fail closed on missing .current, got err=%v", err)
 	}
 
 	// P1: Split-root online (state/bundles) -> offline v2 writes to state/bundles (NOT config/bundles),
@@ -1079,5 +1102,76 @@ func TestOfflineBundleStoreSecurityCanonicalStateRootAndPointerValidation(t *tes
 	}
 	if !strings.Contains(lockOut, v2.generation) {
 		t.Fatalf("provider lock did not report v2 from stateDir/bundles: %s", lockOut)
+	}
+
+	// P1 #3 (Option 1): unsigned update MUST be refused with SW_EXTENSION_SIGNATURE even when
+	// config.toml explicitly sets trust = "trusted".
+	unsignedSrc := filepath.Join(t.TempDir(), "v2-unsigned")
+	if err := os.MkdirAll(unsignedSrc, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	for name, data := range map[string][]byte{
+		"manifest.json": v2.manifestJSON,
+		"schemas.json":  v2.schemasJSON,
+		"split-pack":    v2.exeBytes,
+	} {
+		mode := os.FileMode(0o600)
+		if name == "split-pack" {
+			mode = 0o700
+		}
+		if err := os.WriteFile(filepath.Join(unsignedSrc, name), data, mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := runProviderCLI(t, cfgPath, stateSock, t.TempDir(), "provider", "update", "split-pack", "--ref", "file://"+unsignedSrc, "--offline", "--yes"); reasonOf(err) != "SW_EXTENSION_SIGNATURE" {
+		t.Fatalf("expected SW_EXTENSION_SIGNATURE for unsigned trusted update, got err=%v", err)
+	}
+
+	// P1 #3 (Option 1): omitting trust in config.toml MUST default to "untrusted" (never inherit
+	// "trusted" from the installed on-disk install.json).
+	cfgOmittedTrust := fmt.Sprintf("[bundle_registries.local]\nkind = \"oci\"\nurl = \"file://%s\"\n\n[bundles.split-pack]\nregistry = \"local\"\nreference = \"file://%s\"\n", filepath.Dir(v2Src), v2Src)
+	if err := os.WriteFile(cfgPath, []byte(cfgOmittedTrust), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runProviderCLI(t, cfgPath, stateSock, t.TempDir(), "provider", "update", "split-pack", "--ref", "file://"+v2Src, "--offline", "--yes"); err != nil {
+		t.Fatalf("signed update with omitted config trust failed: %v", err)
+	}
+	metaAfterOmitted, err := readInstalledMetadataFromDir(filepath.Join(stateBundleDir, v2Hex), "split-pack")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if metaAfterOmitted.Trust != "untrusted" {
+		t.Fatalf("expected omitted config trust to write trust=untrusted, got %q", metaAfterOmitted.Trust)
+	}
+
+	// P1 #6: repairing a damaged active v2 payload MUST preserve the valid v1 .previous rollback
+	// intact instead of overwriting .previous with damaged v2 bytes.
+	if err := os.Chmod(filepath.Join(stateBundleDir, v2Hex, "split-pack"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(stateBundleDir, v2Hex, "split-pack"), []byte("corrupted!"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runProviderCLI(t, cfgPath, stateSock, t.TempDir(), "provider", "update", "split-pack", "--ref", "file://"+v2Src, "--offline", "--yes"); err != nil {
+		t.Fatalf("same-digest repair of damaged active payload failed: %v", err)
+	}
+	prevExe, err := os.ReadFile(filepath.Join(stateBundleDir, bundlePreviousDir, "split-pack"))
+	if err != nil {
+		t.Fatalf("expected .previous executable to remain intact: %v", err)
+	}
+	if !bytes.Equal(prevExe, v1.exeBytes) {
+		t.Fatalf(".previous was corrupted during damaged-active repair: got %q, want v1 bytes", string(prevExe))
+	}
+
+	// P1 #4: moving --socket independently of --store resolves to store's state/bundles (not socket dir).
+	movedSock := filepath.Join(t.TempDir(), "moved-sw-api.sock")
+	customStore := filepath.Join(t.TempDir(), "custom-state", "swd.db")
+	gotRoot, err := canonicalBundlesRoot(&globalOptions{configPath: cfgPath}, daemonPaths{socket: movedSock, store: customStore})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantRoot := filepath.Join(filepath.Dir(customStore), "bundles")
+	if gotRoot != wantRoot {
+		t.Fatalf("canonicalBundlesRoot with independent store = %q, want %q", gotRoot, wantRoot)
 	}
 }
