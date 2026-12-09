@@ -162,6 +162,26 @@ pub(super) fn register_upgrade(
     clock: Arc<dyn sw_compute::Clock>,
     fetcher: Arc<dyn BundleFetcher>,
 ) {
+    register_upgrade_with_trust(
+        composer,
+        ext,
+        dirs,
+        confine,
+        clock,
+        fetcher,
+        sw_extensions::installed::Trust::Trusted,
+    );
+}
+
+pub(super) fn register_upgrade_with_trust(
+    composer: &mut sw_core::Composer,
+    ext: &sw_extensions::Extensions,
+    dirs: [&Path; 3],
+    confine: sw_extensions::confine::Confine,
+    clock: Arc<dyn sw_compute::Clock>,
+    fetcher: Arc<dyn BundleFetcher>,
+    trust: sw_extensions::installed::Trust,
+) {
     let [bundles_dir, config_dir, work_dir] = dirs;
     composer.adapter("swd");
     let daemon_slot = composer.daemon();
@@ -172,10 +192,7 @@ pub(super) fn register_upgrade(
             work_dir: work_dir.to_path_buf(),
             fetcher: crate::auto_sign_fetcher(config_dir.to_path_buf(), fetcher),
             providers: Default::default(),
-            desired_trust: BTreeMap::from([(
-                TX_BUNDLE.into(),
-                sw_extensions::installed::Trust::Trusted,
-            )]),
+            desired_trust: BTreeMap::from([(TX_BUNDLE.into(), trust)]),
             ceilings: Default::default(),
             kill_group: Arc::new(crate::kill_group),
             confine,

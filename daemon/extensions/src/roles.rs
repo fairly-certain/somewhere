@@ -57,6 +57,10 @@ struct RoleState {
     http: Option<Arc<dyn UnixHttp>>,
     wake_binder: Option<RoleWakeBinder>,
     templates: BTreeMap<String, BundleRoleTemplate>,
+    /// Per-Context template overrides (`Some(tpl)`) and scoped-removal tombstones (`None`)
+    /// so upgrading or removing a bundle in one Context never leaks into or recreates adapters
+    /// for sibling Contexts (Phase 5 / P1 #9).
+    context_templates: BTreeMap<(String, ContextId), Option<BundleRoleTemplate>>,
     /// O(log N) `(role_slot, kind_name) -> bundle_id` index populated at register/refresh.
     kind_index: BTreeMap<(RoleKindSlot, String), String>,
     sessions: BTreeMap<(String, ContextId), RoleSession>,
@@ -377,14 +381,14 @@ impl Roles {
         // and zero adapter allocations on warm lookups.
         {
             let guard = self.state.read().unwrap_or_else(PoisonError::into_inner);
-            let bundle_id = find_bundle_for(&guard, slot, name, &has_role)?;
+            let bundle_id = routing::find_bundle_for(&guard, slot, name, context, &has_role)?;
             let key = effective_key(&guard, &bundle_id, context)?;
             if let Some(found) = get(&guard, &key) {
                 return Some(found);
             }
         }
         let mut guard = self.state.write().unwrap_or_else(PoisonError::into_inner);
-        let bundle_id = find_bundle_for(&guard, slot, name, &has_role)?;
+        let bundle_id = routing::find_bundle_for(&guard, slot, name, context, &has_role)?;
         let key = effective_key(&guard, &bundle_id, context)?;
         ensure_context_entry(&mut guard, &bundle_id, &key.1)?;
         get(&guard, &key)
@@ -402,7 +406,10 @@ impl Roles {
             let guard = self.state.read().unwrap_or_else(PoisonError::into_inner);
             let mut first_warm = None;
             let mut first_missing = None;
-            for (id, tpl) in &guard.templates {
+            for id in routing::known_bundle_ids(&guard) {
+                let Some(tpl) = routing::effective_template(&guard, &id, context) else {
+                    continue;
+                };
                 if !has_role(tpl) {
                     continue;
                 }
@@ -411,7 +418,7 @@ impl Roles {
                 } else {
                     ContextId::default()
                 };
-                let key = (id.clone(), ctx);
+                let key = (id, ctx);
                 if guard.sessions.get(&key).is_some_and(RoleSession::serving)
                     && let Some(found) = get(&guard, &key)
                 {
@@ -437,26 +444,12 @@ impl Roles {
     }
 }
 
-fn find_bundle_for(
-    state: &RoleState,
-    slot: RoleKindSlot,
-    name: &str,
-    has_role: impl Fn(&BundleRoleTemplate) -> bool,
-) -> Option<String> {
-    if let Some(tpl) = state.templates.get(name)
-        && has_role(tpl)
-    {
-        return Some(name.to_owned());
-    }
-    state.kind_index.get(&(slot, name.to_owned())).cloned()
-}
-
 fn effective_key(
     state: &RoleState,
     bundle: &str,
     context: &ContextId,
 ) -> Option<(String, ContextId)> {
-    let tpl = state.templates.get(bundle)?;
+    let tpl = routing::effective_template(state, bundle, context)?;
     let ctx = if tpl.context_isolated {
         context.clone()
     } else {
@@ -470,7 +463,7 @@ fn ensure_context_entry(
     bundle: &str,
     context: &ContextId,
 ) -> Option<RoleSession> {
-    let tpl = state.templates.get(bundle)?.clone();
+    let tpl = routing::effective_template(state, bundle, context)?.clone();
     let effective_ctx = if tpl.context_isolated {
         context.clone()
     } else {
@@ -594,12 +587,7 @@ fn register_entry(
         forbidden: forbidden.clone(),
         context_isolated: installed.manifest.is_context_isolated(),
     };
-    let trust_changed = state
-        .templates
-        .get(&id)
-        .is_some_and(|t| t.trust != installed.trust);
-    state.templates.insert(id.clone(), tpl.clone());
-    state.kind_index.retain(|_, b| b != &id);
+    let trust_changed = routing::record_role_template(state, &id, &tpl, target_context);
     if let Some(r) = &tpl.ticket {
         state
             .kind_index

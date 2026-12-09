@@ -124,7 +124,7 @@ impl TicketSnapshotsObserve {
         &self,
         context: &ContextId,
         explicit: &[String],
-    ) -> (BTreeSet<String>, bool, bool) {
+    ) -> (BTreeSet<String>, bool, Option<usize>, bool) {
         let mut inputs = BTreeSet::new();
         if !explicit.is_empty() {
             for raw in explicit {
@@ -133,10 +133,10 @@ impl TicketSnapshotsObserve {
                     inputs.insert(trimmed.to_owned());
                 }
             }
-            return (inputs, true, false);
+            return (inputs, true, None, false);
         }
         let Some(daemon) = self.daemon.get() else {
-            return (inputs, false, false);
+            return (inputs, false, None, false);
         };
         let mut offset = self
             .discovery_offsets
@@ -147,11 +147,9 @@ impl TicketSnapshotsObserve {
             .unwrap_or(0);
         for _ in 0..MAX_CLAIMS_PAGES {
             if remaining_effect_budget() <= YIELD_SAFETY_MARGIN {
-                self.discovery_offsets
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .insert(context.clone(), offset);
-                return (inputs, false, true);
+                // Do NOT advance `discovery_offsets` yet — caller only commits `Some(offset)`
+                // if the already-collected `inputs` are actually processed.
+                return (inputs, false, Some(offset), true);
             }
             let Ok(page) = daemon
                 .view(ViewRequest {
@@ -169,7 +167,7 @@ impl TicketSnapshotsObserve {
                 })
                 .await
             else {
-                return (inputs, false, false);
+                return (inputs, false, None, false);
             };
             for row in &page.rows {
                 let Some(current) = row.get("current") else {
@@ -185,19 +183,11 @@ impl TicketSnapshotsObserve {
             match page.omissions.continuation {
                 Some(cont) if cont.offset > offset => offset = cont.offset,
                 _ => {
-                    self.discovery_offsets
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .remove(context);
-                    return (inputs, true, false);
+                    return (inputs, true, None, false);
                 }
             }
         }
-        self.discovery_offsets
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(context.clone(), offset);
-        (inputs, false, false)
+        (inputs, false, Some(offset), false)
     }
 
     fn select_fair_window(&self, context: &ContextId, all: &BTreeSet<String>) -> Vec<String> {
@@ -241,6 +231,23 @@ pub(super) fn select_round_robin_window(
         out.push(items[(start + i) % items.len()].clone());
     }
     out
+}
+
+fn explicit_source_prefix(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    let (scheme, rest) = trimmed.split_once(':')?;
+    let s = scheme.trim();
+    if s.is_empty()
+        || rest.trim().is_empty()
+        || s.eq_ignore_ascii_case("http")
+        || s.eq_ignore_ascii_case("https")
+        || !s
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return None;
+    }
+    Some(s)
 }
 
 /// Matches ONLY typed `ProviderError::reason()` codes so incidental error messages from a
@@ -304,7 +311,7 @@ impl TicketSnapshotsObserve {
 
         // Collect claims BEFORE acquiring the host-wide tracker refresh permit so slow
         // local View walks never hold an external-tracker admission slot.
-        let (inputs, discovery_complete, mut budget_yielded) = self
+        let (inputs, discovery_complete, next_discovery_offset, mut budget_yielded) = self
             .collect_referenced_tickets(context, &args.tickets)
             .await;
         let referenced = inputs.len();
@@ -312,6 +319,7 @@ impl TicketSnapshotsObserve {
         let truncated_window = window.len() < referenced;
 
         let wait_budget = remaining_effect_budget().saturating_sub(YIELD_SAFETY_MARGIN);
+        let mut semaphore_timed_out = false;
         let permit = if wait_budget.is_zero() || budget_yielded {
             budget_yielded = true;
             None
@@ -326,6 +334,7 @@ impl TicketSnapshotsObserve {
                 }
                 Err(_) => {
                     budget_yielded = true;
+                    semaphore_timed_out = true;
                     None
                 }
             }
@@ -336,16 +345,21 @@ impl TicketSnapshotsObserve {
         let mut unrouted = 0usize;
         let mut partial_records = 0usize;
         let mut short_circuited = 0usize;
+        let mut attempted = 0usize;
         let mut snapshots_out = Vec::new();
         let mut broken_sources: BTreeSet<String> = BTreeSet::new();
 
         if let (Some(_permit), Some(roles)) = (permit, self.roles.as_ref()) {
             for raw in &window {
+                if !self.contexts.is_active_context(context) {
+                    break;
+                }
                 let rem_total = remaining_effect_budget();
                 if rem_total <= YIELD_SAFETY_MARGIN {
                     budget_yielded = true;
                     break;
                 }
+                attempted += 1;
                 let ticket_budget = rem_total
                     .saturating_sub(YIELD_SAFETY_MARGIN)
                     .min(PER_TICKET_MAX_BUDGET);
@@ -364,6 +378,7 @@ impl TicketSnapshotsObserve {
                     self.checkpoint_cursor(context, raw);
                     continue;
                 }
+                let expected_source = explicit_source_prefix(raw);
                 let mut answered = false;
                 let mut tried_any = false;
                 let mut saw_short_circuit = false;
@@ -392,6 +407,11 @@ impl TicketSnapshotsObserve {
                                 continue;
                             }
                         };
+                    if let Some(want_src) = expected_source
+                        && !ticket_ref.source.eq_ignore_ascii_case(want_src)
+                    {
+                        continue;
+                    }
                     let Ok(reference) =
                         Reference::new(ticket_ref.source.clone(), ticket_ref.id.clone())
                     else {
@@ -409,6 +429,9 @@ impl TicketSnapshotsObserve {
                         .await
                     {
                         Ok((rec, read_prov)) => {
+                            if !self.contexts.is_active_context(context) {
+                                break;
+                            }
                             let observed_at = SystemClock.now();
                             let canonical = reference.canonical();
                             let cov = if rec.title.trim().is_empty() || rec.state.trim().is_empty()
@@ -435,6 +458,9 @@ impl TicketSnapshotsObserve {
                                 cov,
                                 observed_at,
                             );
+                            if !self.contexts.is_active_context(context) {
+                                break;
+                            }
                             self.snapshots
                                 .insert_entry_in(context, canonical.clone(), entry);
                             fetched += 1;
@@ -464,6 +490,21 @@ impl TicketSnapshotsObserve {
             }
         } else if !budget_yielded {
             unrouted = window.len();
+        }
+        // Only advance `discovery_offsets` when the discovered batch was actually processed (or
+        // empty), so a discovery-time yield never skips unprocessed tickets.
+        if discovery_complete {
+            self.discovery_offsets
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(context);
+        } else if let Some(next_off) = next_discovery_offset
+            && (attempted > 0 || window.is_empty())
+        {
+            self.discovery_offsets
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(context.clone(), next_off);
         }
 
         let coverage = if !discovery_complete {
@@ -506,6 +547,7 @@ impl TicketSnapshotsObserve {
                 "unrouted": unrouted,
                 "discovery_complete": discovery_complete,
                 "budget_yielded": budget_yielded,
+                "semaphore_timed_out": semaphore_timed_out,
                 "coverage": coverage.as_str(),
                 "short_circuited": short_circuited,
             }),
@@ -538,7 +580,10 @@ mod tests {
             .acquire_many(HOST_SNAPSHOT_CONCURRENCY as u32)
             .await
             .expect("hold permits");
-        let budget = AttemptBudget::new(SystemClock.now(), jiff::SignedDuration::from_secs(2));
+        // Use a budget > SAFETY_HEADROOM (1s) + YIELD_SAFETY_MARGIN (3s) so wait_budget is
+        // positive (~120ms) and run_observe actually enters tokio::time::timeout(admission.acquire()).
+        let budget =
+            AttemptBudget::new(SystemClock.now(), jiff::SignedDuration::from_millis(4_120));
         let args = ObserveArgs {
             tickets: vec!["youtrack:INT-1".into(), "youtrack:INT-2".into()],
         };
@@ -546,6 +591,7 @@ mod tests {
             .await
             .expect("budget yield must return clean receipt");
         assert_eq!(receipt.native["budget_yielded"], json!(true));
+        assert_eq!(receipt.native["semaphore_timed_out"], json!(true));
         assert_eq!(receipt.output["coverage"], json!("unavailable"));
     }
 

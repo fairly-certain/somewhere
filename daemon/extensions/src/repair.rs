@@ -224,6 +224,7 @@ pub(crate) struct SelfHealCheck<'a> {
     pub(crate) offer_digest: &'a Digest<BundleKind>,
     pub(crate) inst: Option<&'a Installed>,
     pub(crate) settings: Option<&'a Value>,
+    pub(crate) config_dir: &'a Path,
     pub(crate) now: Timestamp,
     pub(crate) consume_token: bool,
 }
@@ -243,7 +244,7 @@ impl FailedInputStore {
             if reason_str == "SW_EXTENSION_DIGEST" {
                 return actual_executable_matches(inst);
             }
-            let current_rev = input_revision(inst, check.settings);
+            let current_rev = input_revision(inst, check.settings, check.config_dir);
             if let Some(prev) = self.get(bundle, context) {
                 if prev.input_revision != current_rev {
                     return true;
@@ -436,16 +437,18 @@ impl Modules {
     /// `modules` View, and role availability survive restarts without triggering retry storms.
     pub(crate) fn rehydrate_persisted_failures(&self) {
         for ((bundle, ctx), rec) in self.repair.failed_inputs.snapshot_records() {
-            // Prefer the failed Context's own persisted Generation or Context pin before
-            // falling back to bundle-wide active digest.
-            let pinned = rec
-                .generation
-                .as_deref()
-                .and_then(|d| d.parse::<Digest<BundleKind>>().ok())
+            // Prefer a newly selected Context pin or upgraded active generation over a stale
+            // persisted failure generation so pinning/upgrading immediately resets old refusals.
+            let pinned = self
+                .context_generation(&bundle, &ctx)
                 .filter(|d| self.offered_read().contains_key(d));
-            let Some(chosen_digest) = pinned
-                .or_else(|| self.context_generation(&bundle, &ctx))
-                .or_else(|| self.active_digest(&bundle))
+            let Some(chosen_digest) =
+                pinned.or_else(|| self.active_digest(&bundle)).or_else(|| {
+                    rec.generation
+                        .as_deref()
+                        .and_then(|d| d.parse::<Digest<BundleKind>>().ok())
+                        .filter(|d| self.offered_read().contains_key(d))
+                })
             else {
                 continue;
             };
@@ -476,8 +479,10 @@ impl Modules {
             self.last_failures
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
+                .entry(ctx.clone())
+                .or_default()
                 .insert(
-                    (bundle.clone(), ctx.clone()),
+                    bundle.clone(),
                     crate::availability::StartFailure {
                         reason: reason.clone(),
                         detail: std::sync::Arc::clone(&detail),
@@ -523,15 +528,7 @@ impl Modules {
             })
             .cloned()
             .collect();
-        // Fast path: inspect `last_failures` first without taking `offered` or `running` locks.
-        let failures: Vec<_> = self
-            .last_failures
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .iter()
-            .filter(|((_, ctx), _)| filter_ctx.is_none_or(|want| ctx == want))
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
+        let failures = self.snapshot_failures_for(filter_ctx);
         if failures.is_empty() {
             return out;
         }
@@ -547,16 +544,18 @@ impl Modules {
             .unwrap_or_else(PoisonError::into_inner)
             .keys()
             .filter(|k| {
-                filter_ctx.is_none_or(|want| {
+                filter_ctx.is_none_or(|w| {
                     k.context
                         .as_ref()
-                        .map_or_else(|| want.is_default(), |c| c == want)
+                        .map_or_else(|| w.is_default(), |c| c == w)
                 })
             })
             .filter_map(|k| {
                 let bundle = digest_to_bundle.get(&k.digest)?;
-                let ctx = k.context.clone().unwrap_or_default();
-                Some(((bundle.clone(), ctx), k.digest.to_string()))
+                Some((
+                    (bundle.clone(), k.context.clone().unwrap_or_default()),
+                    k.digest.to_string(),
+                ))
             })
             .collect();
         for ((bundle, ctx), f) in failures {
@@ -603,7 +602,7 @@ impl Modules {
         let settings = self.settings_for(bundle, context);
         let rev = inst
             .as_ref()
-            .map(|i| input_revision(i, settings.as_ref()))
+            .map(|i| input_revision(i, settings.as_ref(), &self.settings.confine.config))
             .unwrap_or_else(|| format!("gen:{}", generation.as_deref().unwrap_or("unknown")));
         let _ = self
             .repair
@@ -640,6 +639,7 @@ impl Modules {
                 offer_digest,
                 inst,
                 settings: settings.as_ref(),
+                config_dir: &self.settings.confine.config,
                 now,
                 consume_token,
             },

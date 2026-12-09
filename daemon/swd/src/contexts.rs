@@ -271,7 +271,7 @@ impl ObserveContexts {
                         &hooks.store,
                         hooks.roles.as_ref(),
                     )
-                    .await;
+                    .await?;
                 }
             }
             loaded

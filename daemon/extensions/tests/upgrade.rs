@@ -1122,7 +1122,7 @@ async fn test_promotion_gating_and_digest_mismatch() {
                 now: Arc::new(move || clock.now()),
                 providers,
                 daemon: daemon_slot,
-                desired_trust: BTreeMap::new(),
+                desired_trust: BTreeMap::from([(PROVIDER_BUNDLE.into(), Trust::Trusted)]),
                 probe_timeout: Duration::from_secs(5),
                 default_drain_timeout: Duration::from_secs(2),
                 fetcher: fetcher.clone(),
@@ -1208,18 +1208,18 @@ async fn test_promotion_gating_and_digest_mismatch() {
         "SW_MODULE_UPGRADE_DIGEST_MISMATCH"
     );
 
-    // 4a. Untrusted bundle refuses promote_authoritative=true
+    // 4a. Caller cannot override host config trust tier via request args.
     fetcher.set(Ok(payload.clone()));
-    let untrusted_refused = submit_upgrade(
+    let trust_conflict = submit_upgrade(
         &daemon,
-        "up-untrusted-refuse",
+        "up-trust-conflict",
         json!({"bundle": PROVIDER_BUNDLE, "trust": "untrusted", "promote_authoritative": true}),
     )
     .await;
-    assert_eq!(untrusted_refused["state"], "failed", "{untrusted_refused}");
+    assert_eq!(trust_conflict["state"], "failed", "{trust_conflict}");
     assert_eq!(
-        untrusted_refused["error"]["reason"],
-        "SW_MODULE_UPGRADE_PROMOTION_REFUSED"
+        trust_conflict["error"]["reason"],
+        "SW_MODULE_UPGRADE_ROLLED_BACK"
     );
 
     // 4b. Trusted bundle with tampered conformance refuses promote_authoritative=true

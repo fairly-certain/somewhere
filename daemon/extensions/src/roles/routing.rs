@@ -11,21 +11,23 @@ use super::{Roles, ensure_context_entry};
 impl Roles {
     /// Whether any installed bundle declares a `ticket_role`.
     pub fn has_any_ticket_role(&self) -> bool {
-        self.state
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .templates
-            .values()
-            .any(|t| t.ticket.is_some())
+        let guard = self.state.read().unwrap_or_else(PoisonError::into_inner);
+        guard.templates.values().any(|t| t.ticket.is_some())
+            || guard
+                .context_templates
+                .values()
+                .any(|o| o.as_ref().is_some_and(|t| t.ticket.is_some()))
     }
 
     /// Returns the distinct declared `ticket_role` kinds visible in `context`.
-    pub fn ticket_role_kinds_in(&self, _context: &ContextId) -> Vec<String> {
+    pub fn ticket_role_kinds_in(&self, context: &ContextId) -> Vec<String> {
         let guard = self.state.read().unwrap_or_else(PoisonError::into_inner);
-        let mut kinds: Vec<String> = guard
-            .templates
-            .values()
-            .filter_map(|t| t.ticket.as_ref().map(|r| r.describe.kind.clone()))
+        let mut kinds: Vec<String> = known_bundle_ids(&guard)
+            .into_iter()
+            .filter_map(|id| {
+                effective_template(&guard, &id, context)
+                    .and_then(|t| t.ticket.as_ref().map(|r| r.describe.kind.clone()))
+            })
             .collect();
         kinds.sort();
         kinds.dedup();
@@ -39,7 +41,10 @@ impl Roles {
         let missing: Vec<(String, ContextId)> = {
             let guard = self.state.read().unwrap_or_else(PoisonError::into_inner);
             let mut missing = Vec::new();
-            for (id, tpl) in &guard.templates {
+            for id in known_bundle_ids(&guard) {
+                let Some(tpl) = effective_template(&guard, &id, context) else {
+                    continue;
+                };
                 if tpl.ticket.is_none() {
                     continue;
                 }
@@ -48,7 +53,7 @@ impl Roles {
                 } else {
                     ContextId::default()
                 };
-                let key = (id.clone(), eff_ctx);
+                let key = (id, eff_ctx);
                 if !guard.tickets.contains_key(&key) {
                     missing.push(key);
                 }
@@ -64,7 +69,10 @@ impl Roles {
         let guard = self.state.read().unwrap_or_else(PoisonError::into_inner);
         let mut serving = Vec::new();
         let mut other = Vec::new();
-        for (id, tpl) in &guard.templates {
+        for id in known_bundle_ids(&guard) {
+            let Some(tpl) = effective_template(&guard, &id, context) else {
+                continue;
+            };
             if tpl.ticket.is_none() {
                 continue;
             }
@@ -73,7 +81,7 @@ impl Roles {
             } else {
                 ContextId::default()
             };
-            let key = (id.clone(), eff_ctx);
+            let key = (id, eff_ctx);
             if let Some(src) = guard.tickets.get(&key) {
                 if guard.sessions.get(&key).is_some_and(RoleSession::serving) {
                     serving.push(Arc::clone(src));
@@ -85,6 +93,118 @@ impl Roles {
         serving.extend(other);
         serving
     }
+}
+
+pub(super) fn known_bundle_ids(state: &super::RoleState) -> Vec<String> {
+    let mut ids: std::collections::BTreeSet<String> = state.templates.keys().cloned().collect();
+    for (b, _) in state.context_templates.keys() {
+        ids.insert(b.clone());
+    }
+    ids.into_iter().collect()
+}
+
+pub(super) fn effective_template<'a>(
+    state: &'a super::RoleState,
+    id: &str,
+    context: &ContextId,
+) -> Option<&'a super::BundleRoleTemplate> {
+    if let Some(override_opt) = state
+        .context_templates
+        .get(&(id.to_owned(), context.clone()))
+    {
+        return override_opt.as_ref();
+    }
+    state.templates.get(id)
+}
+
+pub(super) fn find_bundle_for(
+    state: &super::RoleState,
+    slot: super::RoleKindSlot,
+    name: &str,
+    context: &ContextId,
+    has_role: impl Fn(&super::BundleRoleTemplate) -> bool,
+) -> Option<String> {
+    if let Some(tpl) = effective_template(state, name, context)
+        && has_role(tpl)
+    {
+        return Some(name.to_owned());
+    }
+    if let Some(id) = state.kind_index.get(&(slot, name.to_owned()))
+        && effective_template(state, id, context).is_some_and(&has_role)
+    {
+        return Some(id.clone());
+    }
+    for id in known_bundle_ids(state) {
+        let Some(tpl) = effective_template(state, &id, context) else {
+            continue;
+        };
+        if !has_role(tpl) {
+            continue;
+        }
+        let kind_matches = match slot {
+            super::RoleKindSlot::Ticket => {
+                tpl.ticket.as_ref().is_some_and(|r| r.describe.kind == name)
+            }
+            super::RoleKindSlot::Code => tpl.code.as_ref().is_some_and(|r| r.describe.kind == name),
+            super::RoleKindSlot::Registry => tpl
+                .registry
+                .as_ref()
+                .is_some_and(|r| r.describe.kind == name),
+            super::RoleKindSlot::Ingress => tpl
+                .ingress
+                .as_ref()
+                .is_some_and(|r| r.describe.kind == name),
+        };
+        if kind_matches {
+            return Some(id);
+        }
+    }
+    None
+}
+
+pub(super) fn record_role_template(
+    state: &mut super::RoleState,
+    id: &str,
+    tpl: &super::BundleRoleTemplate,
+    target_context: Option<&ContextId>,
+) -> bool {
+    let prev_tpl = target_context
+        .and_then(|t| effective_template(state, id, t).cloned())
+        .or_else(|| state.templates.get(id).cloned());
+    let trust_changed = prev_tpl.as_ref().is_some_and(|t| t.trust != tpl.trust);
+    if let Some(target_ctx) = target_context {
+        let target_eff = if tpl.context_isolated {
+            target_ctx.clone()
+        } else {
+            ContextId::default()
+        };
+        if let Some(global_tpl) = state.templates.get(id).cloned() {
+            let sibling_ctxs: Vec<ContextId> = state
+                .sessions
+                .keys()
+                .filter(|(b, c)| b == id && c != &target_eff)
+                .map(|(_, c)| c.clone())
+                .collect();
+            for sib in sibling_ctxs {
+                state
+                    .context_templates
+                    .entry((id.to_owned(), sib))
+                    .or_insert_with(|| Some(global_tpl.clone()));
+            }
+        }
+        state
+            .context_templates
+            .insert((id.to_owned(), target_eff), Some(tpl.clone()));
+        state
+            .templates
+            .entry(id.to_owned())
+            .or_insert_with(|| tpl.clone());
+    } else {
+        state.context_templates.retain(|(b, _), _| b != id);
+        state.templates.insert(id.to_owned(), tpl.clone());
+        state.kind_index.retain(|_, b| b != id);
+    }
+    trust_changed
 }
 
 pub(super) fn clear_bundle_adapters(
@@ -99,15 +219,22 @@ pub(super) fn clear_bundle_adapters(
         state.registries.remove(&key);
         state.ingress.remove(&key);
         state.sessions.remove(&key);
+        // Tombstone `(id, target_ctx)` so surviving global templates for sibling Contexts
+        // can never recreate adapters in the removed target Context.
+        state.context_templates.insert(key, None);
         let still_used = state.tickets.keys().any(|(b, _)| b == id)
             || state.code.keys().any(|(b, _)| b == id)
             || state.registries.keys().any(|(b, _)| b == id)
             || state.ingress.keys().any(|(b, _)| b == id);
         if !still_used {
             state.templates.remove(id);
+            state.context_templates.retain(|(b, _), _| b != id);
+            state.kind_index.retain(|_, b| b != id);
         }
     } else {
         state.templates.remove(id);
+        state.context_templates.retain(|(b, _), _| b != id);
+        state.kind_index.retain(|_, b| b != id);
         state.tickets.retain(|(b, _), _| b != id);
         state.code.retain(|(b, _), _| b != id);
         state.registries.retain(|(b, _), _| b != id);

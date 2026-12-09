@@ -377,7 +377,7 @@ pub async fn read(
                     .and_then(Value::as_str)
                     .map(str::to_owned)
                     .unwrap_or_else(|| daemon.now().to_string());
-                page.rows.push(serde_json::json!({
+                let synth = serde_json::json!({
                     "current": {
                         "subject": "daemon",
                         "step": format!("module:{bundle}"),
@@ -388,7 +388,10 @@ pub async fn read(
                     },
                     "observed_at": observed_at,
                     "freshness": "current",
-                }));
+                });
+                if readiness_row_matches_args(&synth["current"], &query.arguments) {
+                    page.rows.push(synth);
+                }
             }
             crate::mapping::readiness(
                 &mut page,
@@ -476,20 +479,62 @@ pub async fn record(
         .map_err(|e| errors::refusal_of(&e))
 }
 
-fn condition_row_matches_args(row: &Value, args: &BTreeMap<String, String>) -> bool {
+fn is_view_meta_arg(key: &str) -> bool {
+    matches!(
+        key,
+        "fields"
+            | "freshness"
+            | "max_age"
+            | "wait"
+            | "refresh"
+            | "context"
+            | "all_contexts"
+            | "offset"
+            | "limit"
+            | "budget_rows"
+            | "budget_bytes"
+            | "cursor"
+            | "since"
+            | "at"
+    )
+}
+
+fn readiness_row_matches_args(current: &Value, args: &BTreeMap<String, String>) -> bool {
     for (k, v) in args {
-        if v.is_empty() || matches!(k.as_str(), "fields" | "freshness" | "max_age" | "wait") {
+        if v.is_empty() || is_view_meta_arg(k) {
             continue;
         }
         let field = match k.as_str() {
-            "key" => row
-                .get("key")
-                .or_else(|| row.pointer("/condition/digest"))
+            "subject" => current.get("subject").and_then(Value::as_str),
+            "step" => current.get("step").and_then(Value::as_str),
+            "state" | "status" => current.get("state").and_then(Value::as_str),
+            "reason" => current.get("reason").and_then(Value::as_str),
+            other => current.get(other).and_then(Value::as_str),
+        };
+        if !field.is_some_and(|got| got.eq_ignore_ascii_case(v)) {
+            return false;
+        }
+    }
+    true
+}
+
+fn condition_row_matches_args(row: &Value, args: &BTreeMap<String, String>) -> bool {
+    for (k, v) in args {
+        if v.is_empty() || is_view_meta_arg(k) {
+            continue;
+        }
+        let field = match k.as_str() {
+            "key" | "digest" => row
+                .pointer("/condition/digest")
+                .or_else(|| row.get("key"))
                 .and_then(Value::as_str),
-            "kind" => row.pointer("/condition/kind").and_then(Value::as_str),
+            "type" | "condition_type" | "kind" => row
+                .pointer("/condition/type")
+                .or_else(|| row.pointer("/condition/kind"))
+                .and_then(Value::as_str),
             "subject" => row
-                .pointer("/condition/arguments/bundle")
-                .or_else(|| row.pointer("/subject"))
+                .pointer("/condition/arguments/subject")
+                .or_else(|| row.get("subject"))
                 .and_then(Value::as_str),
             "bundle" => row
                 .pointer("/condition/arguments/bundle")
@@ -497,11 +542,14 @@ fn condition_row_matches_args(row: &Value, args: &BTreeMap<String, String>) -> b
             "reason" => row
                 .pointer("/condition/arguments/reason")
                 .and_then(Value::as_str),
-            "state" | "status" => row.get("state").and_then(Value::as_str),
-            "severity" => row.get("severity").and_then(Value::as_str),
+            "scope" => row
+                .get("scope")
+                .or_else(|| row.pointer("/condition/scope"))
+                .and_then(Value::as_str),
+            "holds" => row.get("holds").and_then(Value::as_str),
             other => row
-                .get(other)
-                .or_else(|| row.pointer(&format!("/condition/arguments/{other}")))
+                .pointer(&format!("/condition/arguments/{other}"))
+                .or_else(|| row.get(other))
                 .and_then(Value::as_str),
         };
         if !field.is_some_and(|got| got.eq_ignore_ascii_case(v)) {
@@ -523,11 +571,9 @@ fn paginate_merged_page(
     let max_bytes = requested_bytes.unwrap_or(usize::MAX);
     let mut kept = Vec::new();
     let mut used_bytes = 0usize;
-    let mut byte_capped = false;
     for row in page.rows.iter().skip(start).take(max_rows) {
         let size = serde_json::to_vec(row).map_or(0, |b| b.len());
         if !kept.is_empty() && used_bytes.saturating_add(size) > max_bytes {
-            byte_capped = true;
             break;
         }
         used_bytes = used_bytes.saturating_add(size);
@@ -535,7 +581,7 @@ fn paginate_merged_page(
     }
     let end = start + kept.len();
     let omitted_rows = total.saturating_sub(end);
-    let omitted_bytes = if byte_capped && omitted_rows > 0 {
+    let omitted_bytes = if omitted_rows > 0 {
         page.rows
             .iter()
             .skip(end)

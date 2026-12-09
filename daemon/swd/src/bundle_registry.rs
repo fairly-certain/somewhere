@@ -17,7 +17,7 @@ use sw_compute::Clock;
 use sw_config::{BundleDesiredConfig, BundleRegistryConfig, BundleRegistryKind, BundleTrust};
 use sw_core::Composer;
 use sw_extensions::confine::Confine;
-use sw_extensions::installed::{self, INSTALL, MANIFEST, SCHEMAS, Trust};
+use sw_extensions::installed::{INSTALL, MANIFEST, SCHEMAS, Trust};
 use sw_extensions::provider::Providers;
 use sw_extensions::signature::{CONFORMANCE_SIGNATURE, SIGNATURE};
 use sw_extensions::upgrade::{
@@ -454,49 +454,11 @@ fn parse_oci_reference(registry_url: &str, reference: &str) -> (String, String, 
     (base, without_host.to_owned(), "latest".to_owned())
 }
 
+#[path = "bundle_registry_local.rs"]
+mod local;
+
 fn fetch_local_dir(dir: &Path, reference: &str) -> Result<FetchedBundle, FetchError> {
-    let read_str = |name: &str| -> Result<String, FetchError> {
-        std::fs::read_to_string(dir.join(name))
-            .map_err(|e| FetchError::FetchFailed(format!("{}: {e}", dir.join(name).display())))
-    };
-    let manifest_json = read_str(MANIFEST)?;
-    let schemas_json = read_str(SCHEMAS)?;
-    let mut executable_name = None;
-    let mut signer = None;
-    if let Ok(install_str) = std::fs::read_to_string(dir.join(INSTALL)) {
-        let install: installed::Install = serde_json::from_str(&install_str)
-            .map_err(|e| FetchError::FetchFailed(format!("install.json: {e}")))?;
-        executable_name = Some(install.executable);
-        signer = install.signer;
-    }
-    let exe_name = executable_name.ok_or_else(|| {
-        FetchError::FetchFailed(format!(
-            "{}: missing install.json executable",
-            dir.display()
-        ))
-    })?;
-    let executable_bytes = std::fs::read(dir.join(&exe_name))
-        .map_err(|e| FetchError::FetchFailed(format!("{}: {e}", dir.join(&exe_name).display())))?;
-    let executable_sha256 = sha256_hex(&executable_bytes);
-    let parsed_manifest: serde_json::Value = serde_json::from_str(&manifest_json)
-        .map_err(|e| FetchError::FetchFailed(format!("manifest.json: {e}")))?;
-    let version = parsed_manifest["version"]
-        .as_str()
-        .unwrap_or("0.0.0")
-        .to_owned();
-    Ok(FetchedBundle {
-        manifest_json,
-        schemas_json,
-        executable_name: exe_name,
-        executable_sha256,
-        executable_bytes,
-        bundle_sig: std::fs::read_to_string(dir.join(SIGNATURE)).ok(),
-        conformance_json: std::fs::read_to_string(dir.join(sw_extensions::class::CONFORMANCE)).ok(),
-        conformance_sig: std::fs::read_to_string(dir.join(CONFORMANCE_SIGNATURE)).ok(),
-        signer,
-        version,
-        resolved_reference: Some(reference.to_owned()),
-    })
+    local::fetch_local_dir(dir, reference)
 }
 
 fn assemble_fetched_files(

@@ -194,7 +194,7 @@ pub struct Modules {
     pub(crate) roles: crate::roles::Roles,
     pub(crate) running: Mutex<BTreeMap<ProcessKey, Running>>,
     pub(crate) last_failures:
-        Mutex<BTreeMap<(String, ContextId), crate::availability::StartFailure>>,
+        Mutex<BTreeMap<ContextId, BTreeMap<String, crate::availability::StartFailure>>>,
     pub(crate) stopped_contexts: Mutex<BTreeSet<(String, ContextId)>>,
     pub(crate) wake_seq: std::sync::atomic::AtomicU64,
     pub(crate) in_flight_wakes: Mutex<BTreeMap<(String, ContextId), String>>,

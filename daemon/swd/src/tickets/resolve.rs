@@ -260,11 +260,7 @@ pub(super) fn remaining_effect_budget() -> Duration {
 }
 
 pub(super) fn resolve_stage_budget(total_remaining: Duration) -> Duration {
-    let third = total_remaining / 3;
-    third
-        .min(MAX_RESOLVE_STAGE_BUDGET)
-        .min(total_remaining)
-        .max(Duration::from_millis(1).min(total_remaining))
+    (total_remaining / 3).min(MAX_RESOLVE_STAGE_BUDGET)
 }
 
 pub(super) fn read_stage_budget(remaining_after_resolve: Duration) -> Duration {

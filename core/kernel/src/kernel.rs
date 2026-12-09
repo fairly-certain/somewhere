@@ -539,16 +539,6 @@ impl Core {
             })
     }
 
-    /// The declaration an Operation of `capability` by `principal` runs under: the shared
-    /// registry's, or the run's own while its grant lives.
-    pub(crate) fn decl_of(
-        &self,
-        capability: &CapabilityName,
-        principal: &Principal,
-    ) -> Option<std::sync::Arc<crate::registry::CapabilityDecl>> {
-        self.decl_of_in(&crate::context::ContextId::default(), capability, principal)
-    }
-
     /// The declaration an Operation runs under: the Generation of the bundle it pinned,
     /// loaded or replaced since, else what [`Core::decl_of_in`] finds.
     pub(crate) fn decl_for(

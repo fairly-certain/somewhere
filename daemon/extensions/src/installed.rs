@@ -234,7 +234,7 @@ fn all_entries_readable_non_symlinks(dir: &Path) -> bool {
 /// non-symlink file or subdirectory, matching executable SHA-256, readable `bundle.sig` when
 /// signed/untrusted outside `planted`, matching `conformance.json` digest when recorded, and
 /// valid `class.json` for this generation when present) so discarding `.<digest>.old` is safe.
-fn generation_dir_intact(dir: &Path) -> bool {
+pub(crate) fn generation_dir_intact(dir: &Path) -> bool {
     if !is_real_dir(dir) || !all_entries_readable_non_symlinks(dir) {
         return false;
     }
@@ -310,64 +310,7 @@ fn generation_dir_intact(dir: &Path) -> bool {
     true
 }
 
-/// Recovers any content-addressed generation directory stashed at `.<digest>.old` (and removes
-/// leftover `.<digest>.tmp` staging directories) using `.current` and full metadata verification
-/// to distinguish committed vs. uncommitted or damaged swaps after an interrupted upgrade crash.
-pub fn recover_interrupted_generations(bundle_dir: &Path) {
-    let Ok(entries) = std::fs::read_dir(bundle_dir) else {
-        return;
-    };
-    let active_dir = resolve_current_pointer_dir(bundle_dir);
-    for entry in entries.filter_map(Result::ok) {
-        let name = entry.file_name();
-        let Some(name_str) = name.to_str() else {
-            continue;
-        };
-        if let Some(rest) = name_str.strip_prefix('.')
-            && let Some((stem, suffix)) = rest.split_once('.')
-            && is_digest_dir_name(stem)
-            && (suffix == "tmp" || suffix.starts_with("tmp."))
-        {
-            crate::upgrade_stage::remove_entry_any(&entry.path());
-            continue;
-        }
-        let Some((stem, suffix)) = name_str.strip_prefix('.').and_then(|r| r.split_once('.'))
-        else {
-            continue;
-        };
-        if !(suffix == "old" || suffix.starts_with("old.")) || !is_digest_dir_name(stem) {
-            continue;
-        }
-        let stashed = entry.path();
-        let dest = bundle_dir.join(stem);
-        match std::fs::symlink_metadata(&dest) {
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                let _ =
-                    crate::upgrade_stage::rename_dir(&stashed, &dest, "recover stashed generation");
-            }
-            Ok(_) => {
-                let is_active = active_dir
-                    .as_ref()
-                    .zip(std::fs::canonicalize(&dest).ok())
-                    .is_some_and(|(a, d)| *a == d);
-                if (is_active && generation_dir_intact(&dest))
-                    || (generation_dir_intact(&dest)
-                        && (!is_real_dir(&stashed) || !stashed.join(MANIFEST).is_file()))
-                {
-                    crate::upgrade_stage::remove_entry_any(&stashed);
-                } else {
-                    crate::upgrade_stage::remove_entry_any(&dest);
-                    let _ = crate::upgrade_stage::rename_dir(
-                        &stashed,
-                        &dest,
-                        "recover stashed generation",
-                    );
-                }
-            }
-            Err(_) => {}
-        }
-    }
-}
+pub use crate::bundle_lock::recover_interrupted_generations;
 
 fn is_real_dir(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
@@ -419,7 +362,7 @@ fn is_contained_digest_subdir(canon_root: &Path, candidate: &Path) -> Option<Pat
     Some(resolved)
 }
 
-fn resolve_current_pointer_dir(bundle_dir: &Path) -> Option<PathBuf> {
+pub(crate) fn resolve_current_pointer_dir(bundle_dir: &Path) -> Option<PathBuf> {
     let canon_root = std::fs::canonicalize(bundle_dir).ok()?;
     let pointer = bundle_dir.join(CURRENT);
     let meta = std::fs::symlink_metadata(&pointer).ok()?;
@@ -643,7 +586,15 @@ pub fn load_from_roots(roots: &[&Path], ceilings: &crate::scope::Ceilings) -> Lo
             .collect();
         dirs.sort();
         for bundle_dir in dirs {
-            crate::bundle_lock::locked_recover_generations(&bundle_dir);
+            if let Err(err) = crate::bundle_lock::locked_recover_generations(&bundle_dir) {
+                problems.push(problem(
+                    &bundle_dir,
+                    format!(
+                        "cannot lock bundle directory for interrupted-generation recovery: {err}"
+                    ),
+                ));
+                continue;
+            }
             let mut push_one = |candidate: &Path| -> Option<(String, Digest<BundleKind>)> {
                 match read(candidate) {
                     Ok(installed) => match installed.past(ceilings) {
@@ -675,6 +626,15 @@ pub fn load_from_roots(roots: &[&Path], ceilings: &crate::scope::Ceilings) -> Lo
                 cur_for_dir = Some((cur_inst.manifest.id().to_owned(), cur_inst.generation));
             }
             if nested.is_empty() {
+                if std::fs::symlink_metadata(bundle_dir.join(CURRENT)).is_ok()
+                    && cur_for_dir.is_none()
+                {
+                    problems.push(problem(
+                        &bundle_dir.join(CURRENT),
+                        "content-addressed bundle has an invalid or dangling .current pointer",
+                    ));
+                    continue;
+                }
                 if let Some((id, gen_id)) = push_one(&bundle_dir) {
                     current.entry(id).or_insert(gen_id);
                 }

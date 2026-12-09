@@ -89,7 +89,7 @@ pub(crate) fn check_host_invoke_lease(
     context: &ContextId,
     principal: &Principal,
 ) -> Result<(), String> {
-    let Some(decl) = core.decl_of(capability, principal) else {
+    let Some(decl) = core.decl_of_in(context, capability, principal) else {
         return Ok(());
     };
     if decl.class() == EffectClass::RepeatableRead {

@@ -99,12 +99,27 @@ fn ticket_pack_manifest(bundle_id: &str, kind: &str, context_isolated: bool) -> 
 }
 
 fn ticket_pack_script(bundle_id: &str, kind: &str, manifest_digest: &str, hang: bool) -> Vec<u8> {
+    ticket_pack_script_with_gate(bundle_id, kind, manifest_digest, hang, None)
+}
+
+fn ticket_pack_script_with_gate(
+    bundle_id: &str,
+    kind: &str,
+    manifest_digest: &str,
+    hang: bool,
+    hello_gate_file: Option<&Path>,
+) -> Vec<u8> {
     let hang_py = if hang { "True" } else { "False" };
+    let gate_py = match hello_gate_file {
+        Some(p) => format!("{:?}", p.to_string_lossy().as_ref()),
+        None => "None".to_owned(),
+    };
     format!(
         r#"#!/usr/bin/env python3
-import json, sys, time
+import json, os, sys, time
 BUNDLE_DIGEST = "{manifest_digest}"
 HANG = {hang_py}
+GATE_FILE = {gate_py}
 def send(obj):
     sys.stdout.write(json.dumps(obj, separators=(",", ":")) + "\n")
     sys.stdout.flush()
@@ -119,6 +134,9 @@ for line in sys.stdin:
     method = msg.get("method", "")
     params = msg.get("params") or {{}}
     if method == "hello":
+        if GATE_FILE is not None:
+            while not os.path.exists(GATE_FILE):
+                time.sleep(0.02)
         send({{"jsonrpc":"2.0","id":req_id,"result":{{"protocol":2,"bundle":BUNDLE_DIGEST,"capabilities":[],"ticket_role":{{"kind":"{kind}","verbs":["read","resolve"]}}}}}})
     elif method == "probe":
         send({{"jsonrpc":"2.0","id":req_id,"result":{{"ready":True,"bundle":"{bundle_id}","version":"0.1.0"}}}})
@@ -366,51 +384,41 @@ async fn p1_idle_ticket_role_wakes_once_under_concurrent_callers_and_answers() {
     let bundles_dir = dir.path().join("bundles");
     let (manifest_text, schemas_text) = ticket_pack_manifest("p1-wake", "youtrack", false);
     let manifest_digest = sw_digest::digest::<sw_digest::Bundle>(&manifest_text).expect("digest");
-    let exe = ticket_pack_script("p1-wake", "youtrack", &manifest_digest.to_string(), false);
+    let release_gate = dir.path().join("wake-release");
+    let exe = ticket_pack_script_with_gate(
+        "p1-wake",
+        "youtrack",
+        &manifest_digest.to_string(),
+        false,
+        Some(&release_gate),
+    );
     stage_bundle(&bundles_dir, "p1-wake", &manifest_text, &schemas_text, &exe);
 
     let (started, ext, _sock) = open_p0_daemon(dir.path(), &bundles_dir, false);
-    // Bundle is installed and idle (never started yet). Fire 64 concurrent resolves:
-    // submit 32 to completion and submit 32 admitted kernel Operations that are explicitly
-    // cancelled via `OperationIntent::Cancel` (P1/P2), then verify waiters/permits return
-    // cleanly to baseline.
-    let mut active = tokio::task::JoinSet::new();
-    let mut to_cancel_ids = Vec::with_capacity(32);
+    // Bundle is installed and idle (never started yet). First submit 16 concurrent calls while
+    // `p1-wake` is held on `release_gate` during startup, explicitly cancel them via
+    // `OperationIntent::Cancel`, and confirm deterministic in-flight cancellations (`>= 1`).
+    let mut to_cancel_ids = Vec::with_capacity(16);
     let caller: Principal = "p0@host".parse().expect("principal");
-    for i in 0..64 {
-        if i % 2 == 0 {
-            let daemon = started.daemon.clone();
-            active.spawn(async move {
-                run_intent(
-                    &daemon,
-                    &format!("wake-burst-{i}"),
-                    "tickets.resolve.v1",
-                    json!({"input": format!("youtrack:INT-{}", 9800 + i)}),
-                    ContextId::default(),
-                )
-                .await
-            });
-        } else {
-            let submitted = started
-                .daemon
-                .submit(Intent {
-                    principal: caller.clone(),
-                    delegation: None,
-                    parent: None,
-                    key: IntentKey::new(format!("wake-cancel-{i}")).expect("key"),
-                    capability: CapabilityName::new("tickets.resolve.v1").expect("cap"),
-                    arguments: json!({"input": format!("youtrack:INT-{}", 9800 + i)}),
-                    expires: None,
-                    preconditions: Vec::new(),
-                    context: ContextId::default(),
-                })
-                .await
-                .expect("submit cancel target");
-            if let Submitted::Accepted { operation, .. } | Submitted::Existing { operation } =
-                submitted
-            {
-                to_cancel_ids.push((i, operation));
-            }
+    for i in 0..16 {
+        let submitted = started
+            .daemon
+            .submit(Intent {
+                principal: caller.clone(),
+                delegation: None,
+                parent: None,
+                key: IntentKey::new(format!("wake-cancel-{i}")).expect("key"),
+                capability: CapabilityName::new("tickets.resolve.v1").expect("cap"),
+                arguments: json!({"input": format!("youtrack:INT-{}", 9800 + i)}),
+                expires: None,
+                preconditions: Vec::new(),
+                context: ContextId::default(),
+            })
+            .await
+            .expect("submit cancel target");
+        if let Submitted::Accepted { operation, .. } | Submitted::Existing { operation } = submitted
+        {
+            to_cancel_ids.push((i, operation));
         }
     }
     let mut cancel_delivered = 0usize;
@@ -441,26 +449,8 @@ async fn p1_idle_ticket_role_wakes_once_under_concurrent_callers_and_answers() {
             }
         }
     }
-    let mut resolved = 0usize;
-    while let Some(res) = active.join_next().await {
-        let op = res.expect("task");
-        assert!(
-            matches!(op.state, OperationState::Settled(Terminal::Succeeded)),
-            "concurrent wake resolve failed: {:?}",
-            op.state
-        );
-        let out = &op.result.as_ref().expect("result").output;
-        assert!(
-            out.get("title")
-                .and_then(Value::as_str)
-                .is_some_and(|t| t.starts_with("Title for INT-")),
-            "expected live title after wake, got {out:?}"
-        );
-        resolved += 1;
-    }
-    assert_eq!(resolved, 32);
-    // Gate P2: assert every cancelled op settled strictly as Cancelled or Succeeded (never
-    // Failed/Unknown), and verify full session/process teardown on stop.
+    // Wait for cancelled operations BEFORE releasing the wake gate so cancellations are
+    // deterministically exercised while waiters are held (never passing with 0 cancellations).
     let mut changes = started.daemon.feed().changes();
     let mut cancelled_count = 0usize;
     let mut succeeded_before_cancel = 0usize;
@@ -487,9 +477,45 @@ async fn p1_idle_ticket_role_wakes_once_under_concurrent_callers_and_answers() {
         to_cancel_ids.len()
     );
     assert!(
-        cancel_delivered > 0 || succeeded_before_cancel == to_cancel_ids.len(),
-        "expected cancel delivery or prior completion"
+        cancel_delivered >= 1 && cancelled_count >= 1,
+        "Gate P2: expected deterministic in-flight cancellations, got delivered={cancel_delivered} cancelled={cancelled_count}"
     );
+    // Now fire 32 concurrent callers into the waking bundle and release the startup gate so the
+    // single owner completes wake (`generation == 1`) and answers all 32 callers with live titles.
+    let mut active = tokio::task::JoinSet::new();
+    for i in 0..32 {
+        let daemon = started.daemon.clone();
+        active.spawn(async move {
+            run_intent(
+                &daemon,
+                &format!("wake-burst-{i}"),
+                "tickets.resolve.v1",
+                json!({"input": format!("youtrack:INT-{}", 9900 + i)}),
+                ContextId::default(),
+            )
+            .await
+        });
+    }
+    std::fs::write(&release_gate, b"go\n").expect("release gate");
+
+    let mut resolved = 0usize;
+    while let Some(res) = active.join_next().await {
+        let op = res.expect("task");
+        assert!(
+            matches!(op.state, OperationState::Settled(Terminal::Succeeded)),
+            "concurrent wake resolve failed: {:?}",
+            op.state
+        );
+        let out = &op.result.as_ref().expect("result").output;
+        assert!(
+            out.get("title")
+                .and_then(Value::as_str)
+                .is_some_and(|t| t.starts_with("Title for INT-")),
+            "expected live title after wake, got {out:?}"
+        );
+        resolved += 1;
+    }
+    assert_eq!(resolved, 32);
 
     // Single-owner wake (P1): `modules` View records generation == 1 (exactly one start).
     let page = started
@@ -528,6 +554,27 @@ async fn p1_idle_ticket_role_wakes_once_under_concurrent_callers_and_answers() {
         ext.modules().process_keys().is_empty(),
         "Gate P2: expected zero lingering bundle processes after stop, got {:?}",
         ext.modules().process_keys()
+    );
+    let sess = ext
+        .roles()
+        .session_in("p1-wake", &ContextId::default())
+        .expect("role session");
+    assert!(
+        !sess.serving(),
+        "Gate P2: stopped role session must detach its serving link"
+    );
+    assert!(
+        matches!(
+            sess.availability().state(),
+            sw_bundle::BundleAvailability::Stopped
+        ),
+        "Gate P2: stopped role session availability must be Stopped, got {:?}",
+        sess.availability().state()
+    );
+    assert_eq!(
+        sess.availability().waiting_count(),
+        0,
+        "Gate P2: expected zero leaked availability waiters after cancel + stop"
     );
     started.daemon.stop();
     let _ = started.thread.join();

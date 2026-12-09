@@ -276,10 +276,22 @@ pub(crate) fn verify_fetched_and_stage(
         write_atomic(&staging.join(CONFORMANCE_SIGNATURE), conf_sig.as_bytes())?;
     }
 
-    let trust = args
-        .trust
-        .or_else(|| settings.desired_trust.get(&args.bundle).copied())
+    let trust = settings
+        .desired_trust
+        .get(&args.bundle)
+        .copied()
         .unwrap_or(Trust::Untrusted);
+    if let Some(requested_trust) = args.trust
+        && requested_trust != trust
+    {
+        return Err(failed(
+            ROLLED_BACK,
+            format!(
+                "requested trust {requested_trust:?} conflicts with host config trust {trust:?} for bundle {}",
+                args.bundle
+            ),
+        ));
+    }
 
     let schemas: BTreeMap<String, Value> = serde_json::from_str(&fetched.schemas_json)
         .map_err(|e| failed(FETCH_FAILED, format!("schemas.json: {e}")))?;

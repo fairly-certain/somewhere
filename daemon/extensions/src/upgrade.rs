@@ -208,7 +208,7 @@ pub fn declaration(
             ("reference", "Optional OCI/mirror/file reference overriding desired config."),
             ("version", "Optional target version."),
             ("digest", "Optional expected bundle_generation sha256:<64-hex>."),
-            ("trust", "Optional trust tier override (trusted or untrusted)."),
+            ("trust", "Optional expected trust tier; must match [bundles.<id>].trust in host config (omitted defaults to untrusted)."),
             ("promote_authoritative", "Request authoritative class promotion; refused unless trusted + signed + passing signed conformance."),
             ("drain_timeout_ms", "Maximum milliseconds to drain in-flight RPCs before aborting swap."),
         ]),

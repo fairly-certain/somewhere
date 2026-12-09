@@ -267,13 +267,13 @@ pub async fn issues_page(
         .map(|p| p.coverage.clone())
         .unwrap_or_else(|| {
             vec![Coverage {
-                source: daemon.info().id.to_string(),
-                status: CoverageStatus::Checked,
+                source: "machines".to_owned(),
+                status: CoverageStatus::Unavailable,
                 freshness: Freshness::Current,
-                complete: true,
+                complete: false,
                 observed_at: None,
                 received_at: None,
-                detail: None,
+                detail: Some("machines View unavailable when deriving issues".into()),
             }]
         });
     if let Some(mp) = &modules_page {

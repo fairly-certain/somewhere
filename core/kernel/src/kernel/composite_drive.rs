@@ -325,7 +325,7 @@ fn record_refused_wait_for_child(
     refusal: &Refusal,
     now: Timestamp,
 ) -> Result<OperationId, Abort> {
-    let decl = core.decl_of(&intent.capability, &intent.principal);
+    let decl = core.decl_of_in(&intent.context, &intent.capability, &intent.principal);
     if let Some(redact) = decl.as_ref().and_then(|d| d.redact.as_ref()) {
         (redact.0)(&mut intent.arguments);
     }

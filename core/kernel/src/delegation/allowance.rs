@@ -62,7 +62,7 @@ pub(crate) fn admit_intent_delegation(
 ) -> Result<(), Abort> {
     if intent.delegation.as_ref().is_none_or(|d| d.proxy.is_some())
         || core
-            .decl_of(&intent.capability, &intent.principal)
+            .decl_of_in(&intent.context, &intent.capability, &intent.principal)
             .is_none()
     {
         return Ok(());

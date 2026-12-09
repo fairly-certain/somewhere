@@ -246,13 +246,18 @@ pub(crate) async fn reconcile_live_schedules(
     daemon: &sw_core::DaemonSlot,
     store: &TicketContextStore,
     roles: Option<&sw_extensions::Roles>,
-) {
+) -> Result<(), sw_kernel::EffectError> {
     let Some(daemon) = daemon.get().cloned() else {
-        return;
+        return Ok(());
     };
-    let Ok(cap) = CapabilityName::new(SNAPSHOTS_OBSERVE_CAPABILITY) else {
-        return;
-    };
+    let cap =
+        CapabilityName::new(SNAPSHOTS_OBSERVE_CAPABILITY).map_err(|e| sw_kernel::EffectError {
+            code: sw_kernel::Code::Failed,
+            reason: sw_kernel::reason::SW_EFFECT_FAILED,
+            message: format!("invalid schedule capability: {e}"),
+            chain: Vec::new(),
+            retryable: true,
+        })?;
     let active = store.scheduled_contexts(roles);
     let mut schedules = Vec::with_capacity(active.len());
     let mut schedule_contexts = BTreeMap::new();
@@ -268,9 +273,32 @@ pub(crate) async fn reconcile_live_schedules(
     let _ = daemon
         .cancel_orphaned_context_schedules(&cap, &active)
         .await;
-    let _ = daemon
+    let results = daemon
         .submit_schedules_with_contexts(&schedules, &schedule_contexts)
         .await;
+    let mut errors = Vec::new();
+    for (name, res) in results {
+        match res {
+            Ok(sw_kernel::Submitted::Accepted { .. } | sw_kernel::Submitted::Existing { .. }) => {}
+            Ok(other) => {
+                errors.push(format!("{name}: unexpected schedule submit {other:?}"));
+            }
+            Err(e) => errors.push(format!("{name}: {e}")),
+        }
+    }
+    if !errors.is_empty() {
+        return Err(sw_kernel::EffectError {
+            code: sw_kernel::Code::Failed,
+            reason: sw_kernel::reason::SW_EFFECT_FAILED,
+            message: format!(
+                "reconcile ticket snapshot schedules failed: {}",
+                errors.join("; ")
+            ),
+            chain: Vec::new(),
+            retryable: true,
+        });
+    }
+    Ok(())
 }
 
 pub(crate) fn normalize_issue_base_url(base: &str) -> String {
@@ -456,6 +484,7 @@ pub fn register_for_context_store(
         ADAPTER,
     );
     resolve.timeout = SignedDuration::from_secs(15);
+    resolve.interruptible = true;
     resolve.describe = Describe {
         summary: "Normalize a ticket key, reference, or URL and cache its snapshot.".into(),
         use_when: Some(
@@ -497,6 +526,7 @@ pub fn register_for_context_store(
         ADAPTER,
     );
     observe.timeout = SignedDuration::from_mins(1);
+    observe.interruptible = true;
     observe.retention = Retention::LatestOnly;
     observe.schedule = Some(Recurrence {
         interval: OBSERVE_INTERVAL,

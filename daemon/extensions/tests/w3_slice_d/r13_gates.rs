@@ -766,13 +766,14 @@ pub(crate) fn run_reinstall_signed_trust_update_and_rollback_gate() {
             allow_policy(&["default"]),
             Vec::new(),
             |composer, ext, bdir, cdir, wdir, confine, clock| {
-                register_upgrade(
+                super::r12_gates::register_upgrade_with_trust(
                     composer,
                     ext,
                     [bdir, cdir, wdir],
                     confine,
                     clock,
                     Arc::clone(&fetcher),
+                    Trust::Untrusted,
                 );
             },
         )

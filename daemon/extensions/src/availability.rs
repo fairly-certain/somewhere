@@ -214,8 +214,8 @@ impl Modules {
                 .last_failures
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            failures.insert(
-                (bundle.to_owned(), context.clone()),
+            failures.entry(context.clone()).or_default().insert(
+                bundle.to_owned(),
                 StartFailure {
                     reason: reason.clone(),
                     detail: Arc::clone(&detail),
@@ -264,10 +264,17 @@ impl Modules {
 
     /// Clears any recorded start failure for `(bundle, context)` once a process is serving.
     pub(crate) fn clear_start_failure(&self, bundle: &str, context: &ContextId) {
-        self.last_failures
+        let mut guard = self
+            .last_failures
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&(bundle.to_owned(), context.clone()));
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(by_bundle) = guard.get_mut(context) {
+            by_bundle.remove(bundle);
+            if by_bundle.is_empty() {
+                guard.remove(context);
+            }
+        }
+        drop(guard);
         self.repair.failed_inputs.clear(bundle, context);
     }
 
@@ -283,15 +290,44 @@ impl Modules {
             .last_failures
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if let Some(hit) = failures.get(&(bundle.to_owned(), context.clone())) {
+        if let Some(hit) = failures.get(context).and_then(|m| m.get(bundle)) {
             return Some(hit.clone());
         }
         if !context_isolated {
             return failures
-                .get(&(bundle.to_owned(), ContextId::default()))
+                .get(&ContextId::default())
+                .and_then(|m| m.get(bundle))
                 .cloned();
         }
         None
+    }
+
+    /// O(log C) snapshot of active start failures for `filter_ctx` (or all Contexts when `None`).
+    pub(crate) fn snapshot_failures_for(
+        &self,
+        filter_ctx: Option<&ContextId>,
+    ) -> Vec<((String, ContextId), StartFailure)> {
+        let guard = self
+            .last_failures
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        match filter_ctx {
+            Some(want) => guard
+                .get(want)
+                .map(|m| {
+                    m.iter()
+                        .map(|(b, f)| ((b.clone(), want.clone()), f.clone()))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            None => guard
+                .iter()
+                .flat_map(|(c, m)| {
+                    m.iter()
+                        .map(move |(b, f)| ((b.clone(), c.clone()), f.clone()))
+                })
+                .collect(),
+        }
     }
 
     /// Executes a `kernel.module.start.v1` lifecycle transition with start-failure recording

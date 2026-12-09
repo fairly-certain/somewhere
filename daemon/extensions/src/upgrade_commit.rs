@@ -459,29 +459,17 @@ pub(crate) async fn commit_generation_transactional(
         installed::recover_interrupted_generations(ctx.bundle_dir);
         recover_interrupted_previous(ctx.bundle_dir, ctx.previous_dir);
 
-        let mut staged_backup = false;
-        let same_generation_reapply = ctx
-            .current_installed
-            .is_some_and(|cur| cur.generation == ctx.staged_installed.generation);
-        let previous_preserved = match ctx.action {
-            UpgradeAction::Upgrade => {
-                if let Some(prev_src) = ctx.current_dir
-                    && !same_generation_reapply
-                {
-                    remove_entry_any(&prev_next);
-                    let skip_digest_dirs = prev_src == ctx.bundle_dir;
-                    let preserve_exe = ctx.current_installed.and_then(|i| i.executable.file_name());
-                    copy_dir_filtered(prev_src, &prev_next, true, skip_digest_dirs, preserve_exe)?;
-                    staged_backup = true;
-                    true
-                } else {
-                    std::fs::symlink_metadata(ctx.previous_dir)
-                        .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
-                        && installed::read(ctx.previous_dir)
-                            .is_ok_and(|prev| prev.generation != ctx.staged_installed.generation)
-                }
-            }
-            UpgradeAction::Rollback => false,
+        let (staged_backup, previous_preserved) = match ctx.action {
+            UpgradeAction::Upgrade => crate::bundle_lock::stage_upgrade_backup(
+                ctx.bundle_dir,
+                ctx.previous_dir,
+                &prev_next,
+                ctx.current_dir,
+                ctx.current_installed,
+                ctx.staged_installed,
+                &target_hex,
+            )?,
+            UpgradeAction::Rollback => (false, false),
         };
 
         // Step 2: Prepare and verify `.<target_hex>.tmp` (unless `<target_hex>` is already
