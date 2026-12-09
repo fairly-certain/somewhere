@@ -155,6 +155,8 @@ async fn p0_i3_expired_repeatable_read_fails_without_restart_amplification_while
 
     let read_id = submit_accepted(&started.daemon, intent("p0-read-1", "p0.hung.read.v1")).await;
     let write_id = submit_accepted(&started.daemon, intent("p0-write-1", "p0.hung.write.v1")).await;
+    // Wait until both submitted operations are Live(Running) at t=0 before advancing the clock.
+    wait_for_rest(&started.daemon).await;
 
     // Advance past one 15 s attempt timeout.
     clock.advance(SignedDuration::from_secs(16));

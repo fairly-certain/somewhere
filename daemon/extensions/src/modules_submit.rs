@@ -375,21 +375,37 @@ impl crate::modules::Modules {
         {
             running.remove(old);
         }
+        let desired_trust = self
+            .desired_trust
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
         let mut removed_old = None;
         if let Some(old) = old_key
             && old.digest != new_digest
         {
             let old_still_running = running.keys().any(|k| k.digest == old.digest);
-            if let Some(surviving) =
+            if let Some(mut surviving) =
                 crate::installed::find_generation_installed(bundle_dir, &old.digest)
             {
-                offered.insert(
-                    old.digest,
-                    crate::modules::Offer {
-                        manifest: surviving.manifest.clone(),
-                        code: crate::modules::Behind::Installed(surviving),
-                    },
-                );
+                if crate::bundle_lock::apply_host_trust_one(
+                    &mut surviving,
+                    &desired_trust,
+                    &self.settings.ceilings,
+                )
+                .is_ok()
+                {
+                    offered.insert(
+                        old.digest,
+                        crate::modules::Offer {
+                            manifest: surviving.manifest.clone(),
+                            code: crate::modules::Behind::Installed(surviving),
+                        },
+                    );
+                } else {
+                    offered.remove(&old.digest);
+                    removed_old = Some(old.digest);
+                }
             } else if !old_still_running
                 && !offered.get(&old.digest).is_some_and(|offer| {
                     matches!(

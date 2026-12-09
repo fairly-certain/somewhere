@@ -513,9 +513,9 @@ impl Modules {
         if failures.is_empty() {
             return out;
         }
-        // For single-Context reads, look up ONLY the locally failed bundles' digests via the
-        // O(log B) `offered_by_bundle` index and perform O(log R) point lookups in `running` —
-        // never scanning unrelated offered generations or unrelated tenants' processes (Gate P3).
+        // For single-Context reads, look up ONLY the locally failed bundles' retained digests via
+        // the `offered_by_bundle` index (`O(boot_failures + k_failed * (log B + g_bundle * log R))`)
+        // — never scanning unrelated offered bundles or unrelated tenants' processes (Gate P3).
         let running_by_bundle_ctx: BTreeMap<(String, ContextId), String> =
             if let Some(want) = filter_ctx {
                 let mut candidates: Vec<(String, Digest<BundleKind>)> = Vec::new();

@@ -57,8 +57,17 @@ pub(super) fn prepare(paths: &Paths, config: &Config) -> BundleSetup {
     let roles = sw_extensions::Roles::from_installed_with_http(
         &preloaded.installed,
         &preloaded.current,
-        forbidden,
+        forbidden.clone(),
         Some(Arc::new(crate::http::UnixClient)),
+    );
+    // Restore Context-scoped pinned role templates BEFORE `tickets::register_with_roles` computes
+    // scheduled Contexts so a Context whose only ticket source is pinned `v1` is scheduled at boot.
+    sw_extensions::restore_pinned_roles_from_work(
+        &roles,
+        &preloaded.installed,
+        &preloaded.current,
+        &paths.state.join("extensions"),
+        &forbidden,
     );
     let bundle_destinations = preloaded
         .installed

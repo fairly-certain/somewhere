@@ -246,6 +246,29 @@ impl Extensions {
     }
 }
 
+/// Restores Context-scoped role templates onto `roles` from persisted `context_generations`
+/// pins under `work_dir` BEFORE schedule calculation or routing is exposed (P1 #8/#9), so
+/// contexts whose only ticket role comes from a pinned `v1` generation are scheduled at boot
+/// even when active `v2` dropped or renamed that role.
+pub fn restore_pinned_roles_from_work(
+    roles: &Roles,
+    installed: &[installed::Installed],
+    current: &BTreeMap<String, sw_digest::Digest<sw_digest::Bundle>>,
+    work_dir: &Path,
+    forbidden: &sw_bundle::Forbidden,
+) {
+    let by_digest: BTreeMap<sw_digest::Digest<sw_digest::Bundle>, &installed::Installed> =
+        installed.iter().map(|i| (i.generation, i)).collect();
+    for ((bundle, ctx), pinned_digest) in lifecycle_ext::load_context_generations(work_dir) {
+        if current.get(&bundle) == Some(&pinned_digest) {
+            continue;
+        }
+        if let Some(inst) = by_digest.get(&pinned_digest) {
+            roles.refresh_bundle_in(inst, forbidden, &ctx);
+        }
+    }
+}
+
 /// The provider bundles installed in `dir`, each as a factory and the session its
 /// instances reach its process through. The composition root registers each factory before
 /// it configures the instances, and hands the result to [`register`] in [`Settings`].

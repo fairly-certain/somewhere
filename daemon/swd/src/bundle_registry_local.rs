@@ -107,18 +107,11 @@ fn read_local_bundle_string_required(
     })
 }
 
-pub(super) fn fetch_local_dir(dir: &Path, reference: &str) -> Result<FetchedBundle, FetchError> {
-    let dir_fd = open(
-        dir,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    )
-    .map_err(|e| {
-        FetchError::FetchFailed(format!(
-            "{}: bundle source must be a real directory, not a symlink: {e}",
-            dir.display()
-        ))
-    })?;
+fn fetch_local_dir_fd(
+    dir_fd: rustix::fd::OwnedFd,
+    dir: &Path,
+    reference: &str,
+) -> Result<FetchedBundle, FetchError> {
     let fd = std::os::fd::AsFd::as_fd(&dir_fd);
     let manifest_json = read_local_bundle_string_required(fd, dir, MANIFEST)?;
     let schemas_json = read_local_bundle_string_required(fd, dir, SCHEMAS)?;
@@ -160,6 +153,82 @@ pub(super) fn fetch_local_dir(dir: &Path, reference: &str) -> Result<FetchedBund
     })
 }
 
+pub(super) fn fetch_local_dir(dir: &Path, reference: &str) -> Result<FetchedBundle, FetchError> {
+    let dir_fd = open(
+        dir,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| {
+        FetchError::FetchFailed(format!(
+            "{}: bundle source must be a real directory, not a symlink: {e}",
+            dir.display()
+        ))
+    })?;
+    fetch_local_dir_fd(dir_fd, dir, reference)
+}
+
+/// Opens `<base>/<bundle>` (and optional `<version>` subdir) strictly via descriptor-relative
+/// `O_DIRECTORY | O_NOFOLLOW` opens so neither `<base>`, `<bundle>`, nor `<version>` can follow
+/// a symlink outside the configured local registry.
+pub(super) fn fetch_local_registry_dir(
+    base: &Path,
+    bundle: &str,
+    version: Option<&str>,
+) -> Result<FetchedBundle, FetchError> {
+    validate_local_bundle_filename(bundle)?;
+    if let Some(ver) = version {
+        validate_local_bundle_filename(ver)?;
+    }
+    let base_fd = open(
+        base,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| {
+        FetchError::FetchFailed(format!(
+            "{}: local registry root must be a real directory, not a symlink: {e}",
+            base.display()
+        ))
+    })?;
+    let bundle_display = base.join(bundle);
+    let bundle_fd = openat(
+        &base_fd,
+        bundle,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| {
+        FetchError::FetchFailed(format!(
+            "{}: bundle directory must be a real directory, not a symlink: {e}",
+            bundle_display.display()
+        ))
+    })?;
+    if let Some(ver) = version {
+        let ver_display = bundle_display.join(ver);
+        match openat(
+            &bundle_fd,
+            ver,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(ver_fd) => {
+                let reference = format!("file://{}", ver_display.display());
+                return fetch_local_dir_fd(ver_fd, &ver_display, &reference);
+            }
+            Err(Errno::NOENT) => {}
+            Err(e) => {
+                return Err(FetchError::FetchFailed(format!(
+                    "{}: version directory must be a real directory, not a symlink: {e}",
+                    ver_display.display()
+                )));
+            }
+        }
+    }
+    let reference = format!("file://{}", bundle_display.display());
+    fetch_local_dir_fd(bundle_fd, &bundle_display, &reference)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -170,13 +239,31 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let outside = dir.path().join("secret.txt");
         std::fs::write(&outside, b"secret-data").expect("write outside");
-        let bundle_dir = dir.path().join("bundle");
+        let reg_base = dir.path().join("registry");
+        let bundle_dir = reg_base.join("bundle");
         std::fs::create_dir_all(&bundle_dir).expect("mkdir bundle");
         std::fs::write(bundle_dir.join("ok.txt"), b"hello").expect("write ok");
         std::os::unix::fs::symlink(&outside, bundle_dir.join("link.txt")).expect("symlink");
         std::fs::create_dir_all(bundle_dir.join("subdir")).expect("mkdir subdir");
         let symlink_root = dir.path().join("bundle-link");
         std::os::unix::fs::symlink(&bundle_dir, &symlink_root).expect("symlink root");
+
+        // Local registry traversal check: symlinked <bundle> component inside <base> MUST fail.
+        let outside_bundle = dir.path().join("escaped-bundle");
+        std::fs::create_dir_all(outside_bundle.join("1.0.0")).expect("mkdir escaped");
+        std::os::unix::fs::symlink(&outside_bundle, reg_base.join("linked-bundle"))
+            .expect("symlink bundle dir");
+        assert!(
+            fetch_local_registry_dir(&reg_base, "linked-bundle", Some("1.0.0")).is_err(),
+            "openat O_NOFOLLOW must refuse symlinked <bundle> component in versioned local registry"
+        );
+        // Symlinked <version> component inside real <bundle> MUST also fail.
+        std::os::unix::fs::symlink(&outside_bundle, bundle_dir.join("1.0.0"))
+            .expect("symlink version dir");
+        assert!(
+            fetch_local_registry_dir(&reg_base, "bundle", Some("1.0.0")).is_err(),
+            "openat O_NOFOLLOW must refuse symlinked <version> component in versioned local registry"
+        );
 
         assert!(
             fetch_local_dir(&symlink_root, "file://bundle-link").is_err(),
@@ -205,11 +292,12 @@ mod tests {
             read_local_bundle_bytes_required(fd, &bundle_dir, "../secret.txt").is_err(),
             "path traversal filename must be refused"
         );
-        // Non-blocking FIFO check: creating a named pipe must fail fast instead of blocking.
+        // Portable POSIX FIFO check (works on both Linux and macOS without platform-gated mknodat).
         let fifo_path = bundle_dir.join("pipe.txt");
-        rustix::fs::mknodat(fd, "pipe.txt", FileType::Fifo, Mode::RUSR | Mode::WUSR, 0)
-            .expect("create fifo");
-        assert!(fifo_path.exists());
+        let mut mkfifo = std::process::Command::new("mkfifo");
+        mkfifo.arg(&fifo_path);
+        let out = crate::output_std(&mut mkfifo).expect("mkfifo");
+        assert!(out.status.success(), "mkfifo failed: {:?}", out.status);
         assert!(
             read_local_bundle_bytes_required(fd, &bundle_dir, "pipe.txt").is_err(),
             "O_NONBLOCK + fstat RegularFile must reject FIFO without blocking"

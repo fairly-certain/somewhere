@@ -507,10 +507,12 @@ fn trigger_single_owner_wake(
         }
         wakes.insert(owner_key.clone(), key.clone());
     }
+    // Pass an explicit digest ONLY for a genuine Context pin; unpinned wakes omit `digest` so
+    // `offer_of` and `reload_installed(unpinned = true)` always check live on-disk `.current`
+    // (failing closed if `.current` was corrupted after boot).
     let digest = modules
         .context_generation(bundle_id, ctx)
         .filter(|d| modules.offered_read().contains_key(d))
-        .or_else(|| modules.active_digest(bundle_id))
         .map(|d| d.to_string());
     let arguments = match &digest {
         Some(digest) => json!({"bundle": bundle_id, "digest": digest}),

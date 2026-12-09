@@ -565,12 +565,16 @@ fn register_entry(
     let ingress = installed.manifest.ingress_role().cloned();
     let vpn_pack = installed.manifest.vpn_pack_role().cloned();
     let id = installed.manifest.id().to_owned();
-    match vpn_pack {
-        Some(role) => {
-            state.vpn_packs.insert(id.clone(), role);
-        }
-        None => {
-            state.vpn_packs.remove(&id);
+    // Only the global active generation owns the host-global `vpn_packs` table; Context-scoped
+    // pin restores/refreshes must never mutate what other Contexts see.
+    if target_context.is_none() {
+        match vpn_pack {
+            Some(role) => {
+                state.vpn_packs.insert(id.clone(), role);
+            }
+            None => {
+                state.vpn_packs.remove(&id);
+            }
         }
     }
     if ticket.is_none() && code.is_none() && registry.is_none() && ingress.is_none() {

@@ -1518,6 +1518,92 @@ async fn round5_p1_8_9_restart_restores_pinned_v1_role_template_when_v2_renames_
         "unpinned ctx-v2 MUST see active v2 role kind after daemon restart"
     );
 
+    // Also verify `restore_pinned_roles_from_work` restores a pinned `v1` ticket role BEFORE
+    // `TicketContextMap::scheduled_contexts` computes initial boot schedules, so `ctx-v1` is
+    // scheduled at boot even before `register_with_runtime` runs!
+    let pre_loaded = installed::load_from_roots(&[bundles_dir.as_path()], &Default::default());
+    let pre_roles = sw_extensions::Roles::from_installed_with_http(
+        &pre_loaded.installed,
+        &pre_loaded.current,
+        sw_bundle::Forbidden::default(),
+        None,
+    );
+    sw_extensions::restore_pinned_roles_from_work(
+        &pre_roles,
+        &pre_loaded.installed,
+        &pre_loaded.current,
+        &work_dir,
+        &sw_bundle::Forbidden::default(),
+    );
+    assert_eq!(
+        pre_roles.ticket_role_kinds_in(&ctx_v1),
+        vec!["legacy-yt".to_owned()],
+        "restore_pinned_roles_from_work must restore ctx-v1 role before schedule calculation"
+    );
+    let mut cfg = sw_config::Config::default();
+    cfg.contexts
+        .insert("ctx-v1".into(), sw_config::ContextConfig::default());
+    let ctx_map = swd::tickets::TicketContextMap::from_config(&cfg);
+    assert!(
+        ctx_map
+            .scheduled_contexts(Some(&pre_roles))
+            .contains(&ctx_v1),
+        "scheduled_contexts must include ctx-v1 once restore_pinned_roles_from_work has run"
+    );
+
+    started.daemon.stop();
+    let _ = started.thread.join();
+}
+
+/// P1 #6 post-boot regression: corrupting `.current` AFTER a healthy daemon boot MUST block a
+/// direct unpinned implicit wake (`tickets.resolve.v1` with NO preceding `kernel.module.start.v1`),
+/// proving unpinned wakes omit cached active digests and hit the live on-disk `.current` check.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn round6_post_boot_corrupt_current_blocks_direct_implicit_wake() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bundles_dir = dir.path().join("bundles");
+    let (manifest_text, schemas_text) = ticket_pack_manifest("postboot-ptr", "youtrack", false);
+    let manifest_digest = sw_digest::digest::<sw_digest::Bundle>(&manifest_text).expect("digest");
+    let exe = ticket_pack_script(
+        "postboot-ptr",
+        "youtrack",
+        &manifest_digest.to_string(),
+        false,
+    );
+    stage_bundle(
+        &bundles_dir,
+        "postboot-ptr",
+        &manifest_text,
+        &schemas_text,
+        &exe,
+    );
+
+    // Boot cleanly while `.current` is completely healthy.
+    let (started, _ext, _sock) = open_p0_daemon(dir.path(), &bundles_dir, false);
+
+    // Corrupt `.current` on disk AFTER boot — without calling `kernel.module.start.v1` first.
+    std::fs::write(
+        bundles_dir.join("postboot-ptr").join(installed::CURRENT),
+        "deadbeef\n",
+    )
+    .expect("corrupt .current post-boot");
+
+    // Direct implicit wake MUST NOT pass the cached active digest as an explicit digest;
+    // it must run `reload_installed(unpinned = true)` and refuse the invalid `.current`.
+    let wake = run_intent(
+        &started.daemon,
+        "postboot-direct-wake",
+        "tickets.resolve.v1",
+        json!({"input": "youtrack:INT-88"}),
+        ContextId::default(),
+    )
+    .await;
+    let out = &wake.result.as_ref().expect("result").output;
+    assert_ne!(
+        out["coverage"], "checked",
+        "post-boot corrupted .current MUST block direct implicit wake, got {out:?}"
+    );
+
     started.daemon.stop();
     let _ = started.thread.join();
 }

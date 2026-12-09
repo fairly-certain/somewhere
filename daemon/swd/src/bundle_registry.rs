@@ -182,11 +182,7 @@ impl OciBundleFetcher {
         match reg.kind {
             BundleRegistryKind::Local => {
                 let base = reg.url.strip_prefix("file://").unwrap_or(&reg.url);
-                let dir = match (&version, Path::new(base).join(&req.bundle)) {
-                    (Some(ver), b) if b.join(ver).is_dir() => b.join(ver),
-                    (_, b) => b,
-                };
-                fetch_local_dir(&dir, &format!("file://{}", dir.display()))
+                local::fetch_local_registry_dir(Path::new(base), &req.bundle, version.as_deref())
             }
             BundleRegistryKind::Oci => {
                 let target_ref = reference.unwrap_or_else(|| {
