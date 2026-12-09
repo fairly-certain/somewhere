@@ -167,8 +167,11 @@ func writeSeatAnswer(cmd *cobra.Command, options *globalOptions, answer map[stri
 		return encodeOutput(out, options.format, answer)
 	case output.JSONL:
 		return encodeOutput(out, jsonForStream(options.format), answer)
+	case output.Table, output.Quiet:
+		return human(out)
+	default:
+		return human(out)
 	}
-	return human(out)
 }
 
 func newSeatListCommand(options *globalOptions, daemon daemonPaths) *cobra.Command {
@@ -435,7 +438,7 @@ func writeSeatPair(w io.Writer, rawURI string, uri seatPairURI, answer, req map[
 }
 
 func newSeatLockdownCommand(options *globalOptions, daemon daemonPaths) *cobra.Command {
-	var clear bool
+	var clearLockdown bool
 	cmd := &cobra.Command{
 		Use:   "lockdown",
 		Short: "End every seat session and revoke every unattended lease now (--clear to lift)",
@@ -446,12 +449,12 @@ is re-enrolled.`,
 		Args:        cobra.NoArgs,
 		Annotations: seatAnnotations,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			answer, err := seatCall(cmd, daemon, http.MethodPost, seatLockdownPath, map[string]any{"locked": !clear})
+			answer, err := seatCall(cmd, daemon, http.MethodPost, seatLockdownPath, map[string]any{"locked": !clearLockdown})
 			if err != nil {
 				return printRefusal(cmd, options.format, err)
 			}
 			return writeSeatAnswer(cmd, options, answer, func(w io.Writer) error {
-				if clear {
+				if clearLockdown {
 					_, err := fmt.Fprintln(w, "Seat lockdown cleared")
 					return err
 				}
@@ -461,7 +464,7 @@ is re-enrolled.`,
 			})
 		},
 	}
-	cmd.Flags().BoolVar(&clear, "clear", false, "Lift the lockdown")
+	cmd.Flags().BoolVar(&clearLockdown, "clear", false, "Lift the lockdown")
 	return cmd
 }
 

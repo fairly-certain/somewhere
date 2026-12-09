@@ -204,6 +204,7 @@ func redeemSeatPair(ctx context.Context, uri seatPairURI, body map[string]any) (
 			continue
 		}
 		answer, err := readSeatRedeemAnswer(resp)
+		_ = resp.Body.Close()
 		if err != nil {
 			return nil, err
 		}
