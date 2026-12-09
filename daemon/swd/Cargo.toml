@@ -88,8 +88,10 @@ jiff.workspace = true
 lexopt.workspace = true
 # Socket activation's descriptors and launchd call, and killing a process group.
 libc.workspace = true
+p256.workspace = true
 rand.workspace = true
 reqwest.workspace = true
+rusqlite.workspace = true
 rustix = { workspace = true, features = ["system"] }
 serde.workspace = true
 serde-saphyr.workspace = true

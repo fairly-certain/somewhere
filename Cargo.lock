@@ -802,6 +802,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e7c1832837b905bbfb5101e07cc24c8deddf52f93225eee6ead5f4d63d53ddcb"
 dependencies = [
  "const-oid 0.9.6",
+ "pem-rfc7468 0.7.0",
  "zeroize",
 ]
 
@@ -995,6 +996,7 @@ dependencies = [
  "ff",
  "generic-array",
  "group",
+ "pem-rfc7468 0.7.0",
  "pkcs8 0.10.2",
  "rand_core 0.6.4",
  "sec1",
@@ -4186,7 +4188,7 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 
 [[package]]
 name = "sw-boundary"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "prettyplease",
@@ -4198,7 +4200,7 @@ dependencies = [
 
 [[package]]
 name = "sw-broker"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "http-body-util",
  "hyper",
@@ -4215,7 +4217,7 @@ dependencies = [
 
 [[package]]
 name = "sw-bundle"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.23.1",
  "jiff",
@@ -4234,7 +4236,7 @@ dependencies = [
 
 [[package]]
 name = "sw-claims"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "jiff",
  "serde",
@@ -4246,8 +4248,10 @@ dependencies = [
 
 [[package]]
 name = "sw-client-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
+ "base64 0.23.1",
+ "p256",
  "rand 0.10.1",
  "rusqlite",
  "serde",
@@ -4266,25 +4270,29 @@ dependencies = [
 
 [[package]]
 name = "sw-client-remote"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
+ "base64 0.23.1",
  "bytes",
  "iroh",
  "noq-proto",
+ "p256",
  "rustls",
  "serde",
  "serde_json",
+ "sha2 0.11.1",
  "sw-client-core",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+ "uniffi",
  "url",
 ]
 
 [[package]]
 name = "sw-compose"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "jiff",
  "serde_json",
@@ -4295,7 +4303,7 @@ dependencies = [
 
 [[package]]
 name = "sw-compute"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "jiff",
  "proptest",
@@ -4308,7 +4316,7 @@ dependencies = [
 
 [[package]]
 name = "sw-conditions"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "jiff",
  "jsonschema",
@@ -4325,7 +4333,7 @@ dependencies = [
 
 [[package]]
 name = "sw-config"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "jiff",
  "serde",
@@ -4339,7 +4347,7 @@ dependencies = [
 
 [[package]]
 name = "sw-conform"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -4362,7 +4370,7 @@ dependencies = [
 
 [[package]]
 name = "sw-conformance"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "jiff",
  "serde_json",
@@ -4377,7 +4385,7 @@ dependencies = [
 
 [[package]]
 name = "sw-contract"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "jiff",
@@ -4389,7 +4397,7 @@ dependencies = [
 
 [[package]]
 name = "sw-contract-gen"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "prettyplease",
@@ -4403,7 +4411,7 @@ dependencies = [
 
 [[package]]
 name = "sw-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "jiff",
  "serde_json",
@@ -4419,7 +4427,7 @@ dependencies = [
 
 [[package]]
 name = "sw-digest"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -4429,7 +4437,7 @@ dependencies = [
 
 [[package]]
 name = "sw-extensions"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "jiff",
  "serde",
@@ -4453,7 +4461,7 @@ dependencies = [
 
 [[package]]
 name = "sw-family-access"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.23.1",
  "jiff",
@@ -4473,7 +4481,7 @@ dependencies = [
 
 [[package]]
 name = "sw-family-accounts"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "hmac 0.13.0",
  "jiff",
@@ -4495,7 +4503,7 @@ dependencies = [
 
 [[package]]
 name = "sw-family-claims"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "jiff",
  "serde",
@@ -4518,7 +4526,7 @@ dependencies = [
 
 [[package]]
 name = "sw-family-compute"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "jiff",
  "proptest",
@@ -4539,7 +4547,7 @@ dependencies = [
 
 [[package]]
 name = "sw-family-ingress"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "jiff",
  "proptest",
@@ -4555,7 +4563,7 @@ dependencies = [
 
 [[package]]
 name = "sw-family-machines"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "jiff",
  "proptest",
@@ -4582,7 +4590,7 @@ dependencies = [
 
 [[package]]
 name = "sw-family-network"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "jiff",
  "proptest",
@@ -4604,7 +4612,7 @@ dependencies = [
 
 [[package]]
 name = "sw-family-pools"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "jiff",
  "serde",
@@ -4623,7 +4631,7 @@ dependencies = [
 
 [[package]]
 name = "sw-family-secrets"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "jiff",
  "serde",
@@ -4643,7 +4651,7 @@ dependencies = [
 
 [[package]]
 name = "sw-family-vpn"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "jiff",
  "serde",
@@ -4661,7 +4669,7 @@ dependencies = [
 
 [[package]]
 name = "sw-family-work"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "jiff",
  "serde",
@@ -4685,7 +4693,7 @@ dependencies = [
 
 [[package]]
 name = "sw-family-workspace"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.23.1",
  "jiff",
@@ -4709,7 +4717,7 @@ dependencies = [
 
 [[package]]
 name = "sw-federation"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "axum",
  "base64 0.23.1",
@@ -4717,6 +4725,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "jiff",
+ "p256",
  "proptest",
  "rand 0.10.1",
  "reqwest",
@@ -4739,7 +4748,7 @@ dependencies = [
 
 [[package]]
 name = "sw-federation-iroh"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "axum",
  "bytes",
@@ -4770,11 +4779,11 @@ dependencies = [
 
 [[package]]
 name = "sw-guest-protocol"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "sw-guestd"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "libc",
  "rustix",
@@ -4783,7 +4792,7 @@ dependencies = [
 
 [[package]]
 name = "sw-harness"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde_json",
  "sw-client-core",
@@ -4791,7 +4800,7 @@ dependencies = [
 
 [[package]]
 name = "sw-kernel"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "insta",
  "jiff",
@@ -4810,7 +4819,7 @@ dependencies = [
 
 [[package]]
 name = "sw-kernel-types"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "jiff",
  "jsonschema",
@@ -4825,11 +4834,11 @@ dependencies = [
 
 [[package]]
 name = "sw-names"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "sw-policy"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "insta",
  "jiff",
@@ -4844,7 +4853,7 @@ dependencies = [
 
 [[package]]
 name = "sw-power-loss"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "rusqlite",
  "tempfile",
@@ -4853,7 +4862,7 @@ dependencies = [
 
 [[package]]
 name = "sw-provider-apple"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "jiff",
  "serde",
@@ -4868,7 +4877,7 @@ dependencies = [
 
 [[package]]
 name = "sw-provider-docker"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "http-body-util",
  "hyper",
@@ -4890,7 +4899,7 @@ dependencies = [
 
 [[package]]
 name = "sw-provider-fake"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "jiff",
  "serde",
@@ -4905,7 +4914,7 @@ dependencies = [
 
 [[package]]
 name = "sw-provider-firecracker"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "jiff",
  "serde",
@@ -4920,7 +4929,7 @@ dependencies = [
 
 [[package]]
 name = "sw-scenario"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "jiff",
  "proptest",
@@ -4946,7 +4955,7 @@ dependencies = [
 
 [[package]]
 name = "sw-sdk"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "http-body-util",
  "hyper",
@@ -4966,7 +4975,7 @@ dependencies = [
 
 [[package]]
 name = "sw-store"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "jiff",
  "rusqlite",
@@ -4980,13 +4989,14 @@ dependencies = [
 
 [[package]]
 name = "sw-transport"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "axum",
  "base64 0.23.1",
  "form_urlencoded",
  "futures-util",
  "jiff",
+ "p256",
  "percent-encoding",
  "rustix",
  "serde",
@@ -5009,7 +5019,7 @@ dependencies = [
 
 [[package]]
 name = "sw-verb"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "jiff",
  "schemars 1.2.3",
@@ -5022,7 +5032,7 @@ dependencies = [
 
 [[package]]
 name = "swd"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "axum",
  "base64 0.23.1",
@@ -5033,9 +5043,11 @@ dependencies = [
  "jiff",
  "lexopt",
  "libc",
+ "p256",
  "proptest",
  "rand 0.10.1",
  "reqwest",
+ "rusqlite",
  "rustix",
  "serde",
  "serde-saphyr",

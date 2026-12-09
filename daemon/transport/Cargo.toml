@@ -23,6 +23,7 @@ sw-names = { path = "../../core/names" }
 form_urlencoded.workspace = true
 futures-util.workspace = true
 jiff.workspace = true
+p256.workspace = true
 percent-encoding.workspace = true
 rustix = { workspace = true, features = ["net"] }
 serde.workspace = true
