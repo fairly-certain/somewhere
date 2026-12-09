@@ -43,6 +43,21 @@ struct MobileCustodySeats {
     next_id: Mutex<u32>,
 }
 
+impl MobileCustodySeats {
+    /// Records a live session owned by `device_id`, as the coordinator does once a signed
+    /// start passes its target-local grant.
+    fn seed_session(&self, device_id: &str) -> String {
+        let mut n = self.next_id.lock().unwrap();
+        *n += 1;
+        let sid = format!("screen-e2e-{}", *n);
+        self.sessions
+            .lock()
+            .unwrap()
+            .insert(sid.clone(), Some(device_id.to_owned()));
+        sid
+    }
+}
+
 impl DeviceSeats for MobileCustodySeats {
     fn seats(&self, remote_client: bool) -> EffectFuture<'_, Result<Value, EffectError>> {
         Box::pin(async move {
@@ -248,24 +263,33 @@ async fn enrolled_mobile_core_drives_local_screen_custody_and_revocation_over_ir
         "unexpected pinless start error: {pinless_err:?}"
     );
 
-    // 3. Valid v2 self-target start succeeds and records iPad as session owner.
-    let started: Value = serde_json::from_str(
-        &ipad_core
-            .devices_screen_start_v2(
-                "local".into(),
-                "display".into(),
-                true,
-                Some("a".repeat(64)),
-                Some("b".repeat(64)),
-                Some("spki_der_sha256_v2".into()),
-                Some("viewer_dials_host".into()),
-            )
-            .expect("v2 screen start"),
-    )
-    .expect("json");
-    assert_eq!(started["self_target"], json!(true));
-    assert_eq!(started["owner_client_device_id"], json!(ipad_dev.device_id));
-    let sid = started["session_id"].as_str().expect("sid").to_owned();
+    // 3. G2 over iroh: a pinned v2 start without a signed seat_request by the device's own
+    //    hardware key is refused before the coordinator sees it.
+    let unsigned_err = ipad_core
+        .devices_screen_start_v2(
+            "local".into(),
+            "display".into(),
+            true,
+            Some("a".repeat(64)),
+            Some("b".repeat(64)),
+            Some("spki_der_sha256_v2".into()),
+            Some("viewer_dials_host".into()),
+        )
+        .expect_err("an unsigned v2 start must be refused for a remote client");
+    assert!(
+        matches!(
+            unsigned_err,
+            CoreError::Refused {
+                status: 403,
+                ref reason,
+                ..
+            } if reason.as_deref() == Some("SW_SEAT_REQUEST_REQUIRED")
+        ),
+        "unexpected unsigned start error: {unsigned_err:?}"
+    );
+    assert!(seats.sessions.lock().unwrap().is_empty());
+    // The custody steps below act on a session the coordinator recorded as iPad's.
+    let sid = seats.seed_session(&ipad_dev.device_id);
 
     // 4. Enrolled Android device cannot stop iPad's session (403 SW_CLIENT_DEVICE_FORBIDDEN).
     let mut android_cfg = RemoteClientConfig::loopback(daemon.carrier().addr());
@@ -314,22 +338,8 @@ async fn enrolled_mobile_core_drives_local_screen_custody_and_revocation_over_ir
     .expect("json");
     assert_eq!(stopped["stopped"], json!(sid));
 
-    // 6. Start a fresh session, then revoke iPad: QUIC closes AND screen session is torn down!
-    let started2: Value = serde_json::from_str(
-        &ipad_unix_core
-            .devices_screen_start_v2(
-                "local".into(),
-                "virtual".into(),
-                true,
-                Some("a".repeat(64)),
-                Some("b".repeat(64)),
-                Some("spki_der_sha256_v2".into()),
-                Some("viewer_dials_host".into()),
-            )
-            .expect("second screen start"),
-    )
-    .expect("json");
-    let sid2 = started2["session_id"].as_str().expect("sid2").to_owned();
+    // 6. With a fresh iPad session live, revoke iPad: QUIC closes AND the session is torn down!
+    let sid2 = seats.seed_session(&ipad_dev.device_id);
     assert!(seats.sessions.lock().unwrap().contains_key(&sid2));
 
     let notified = seats.revoked_notify.notified();

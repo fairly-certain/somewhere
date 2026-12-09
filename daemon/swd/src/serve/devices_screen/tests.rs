@@ -28,6 +28,19 @@ fn test_peer(daemon: &str, node: &str, address: Option<&str>) -> Peer {
     .expect("peer fixture")
 }
 
+/// G1: a peer reaches this host's seat only through an explicit target-local daemon grant.
+pub(super) async fn grant_daemon(coord: &Coordinator, daemon: &str) {
+    let req = sw_transport::seat_wire::SeatGrantRequest {
+        principal_kind: "daemon".into(),
+        principal_id: daemon.into(),
+        ..Default::default()
+    };
+    coord
+        .seat_admin_impl(sw_transport::seat_wire::SeatAdminOp::Grant(req))
+        .await
+        .expect("daemon grant");
+}
+
 pub(super) fn test_coordinator(home: &std::path::Path) -> Coordinator {
     let composer = sw_core::Composer::new();
     let fed = Arc::new(Federation::new(
@@ -88,6 +101,7 @@ fn v2_offer(direction: &str, token: &str) -> serde_json::Value {
 async fn accept_screen_offer_rejects_v1_offers() {
     let dir = tempfile::tempdir().expect("tempdir");
     let coord = test_coordinator(dir.path());
+    grant_daemon(&coord, "dmn_viewer").await;
     let v1 = json!({
         "protocol_version": 1,
         "session_id": "screen-v1",
@@ -107,6 +121,7 @@ async fn accept_screen_offer_rejects_v1_offers() {
 async fn host_dials_viewer_offer_cannot_steer_host_at_metadata_or_loopback() {
     let dir = tempfile::tempdir().expect("tempdir");
     let coord = test_coordinator(dir.path());
+    grant_daemon(&coord, "dmn_viewer").await;
     let mut offer = v2_offer("host_dials_viewer", &"f".repeat(32));
     offer["control_candidates"] = json!([{ "addr": "169.254.169.254:80", "kind": "direct_lan" }]);
     offer["media_candidates"] = json!([{ "addr": "127.0.0.1:5001", "kind": "direct_lan" }]);
@@ -122,6 +137,7 @@ async fn host_dials_viewer_offer_cannot_steer_host_at_metadata_or_loopback() {
 async fn accept_screen_offer_requires_a_well_formed_binding_token() {
     let dir = tempfile::tempdir().expect("tempdir");
     let coord = test_coordinator(dir.path());
+    grant_daemon(&coord, "dmn_viewer").await;
     for token in [
         json!("not-hex"),
         json!("ab".repeat(17)),
@@ -237,6 +253,7 @@ fn hosted_and_viewed_slots_do_not_overwrite_each_other() {
         session_id: "screen-host-b".into(),
         viewer_node_id: "d".repeat(64),
         owner_client_device_id: None,
+        controller_key_id: None,
         generation: 2,
         pending: false,
     });
@@ -272,6 +289,7 @@ async fn peer_scoped_stop_for_unrelated_peer_is_side_effect_free() {
         session_id: "screen-host-a".into(),
         viewer_node_id: "e".repeat(64),
         owner_client_device_id: None,
+        controller_key_id: None,
         generation: 1,
         pending: false,
     });
@@ -306,19 +324,22 @@ async fn accept_screen_offer_refuses_unauthorized_caller() {
         .await
         .unwrap_err();
     assert_eq!(err.code, Code::DecisionDenied);
-    assert_eq!(err.reason.as_str(), "SW_DEVICE_GRANT_REQUIRED");
+    assert_eq!(err.reason.as_str(), "SW_SEAT_GRANT_REQUIRED");
 }
 
 #[tokio::test]
 async fn stop_screen_session_enforces_exact_ownership() {
     let dir = tempfile::tempdir().expect("tempdir");
     let coord = test_coordinator(dir.path());
+    grant_daemon(&coord, "dmn_owner").await;
+    grant_daemon(&coord, "dmn_other").await;
     *coord.active_hosted_screen.lock().unwrap() = Some(HostedScreenLink {
         daemon: "dmn_owner".into(),
         node: "node-owner".into(),
         session_id: "screen-live".into(),
         viewer_node_id: "a".repeat(64),
         owner_client_device_id: None,
+        controller_key_id: None,
         generation: 1,
         pending: false,
     });
@@ -348,6 +369,59 @@ async fn stop_screen_session_enforces_exact_ownership() {
             .await
             .expect("trailing stop when already inactive must succeed idempotently");
         assert_eq!(ok["kind"], json!("ok"));
+    }
+}
+
+#[tokio::test]
+async fn a_relay_that_owns_the_exact_g2_session_stops_it_without_a_daemon_grant() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let coord = test_coordinator(dir.path());
+    let relay = |node: &str| PeerSeatCaller {
+        peer: test_peer("dmn_relay", node, None),
+        caller_login: Some("owner@example.com".into()),
+        local_login: Some("owner@example.com".into()),
+        caller_ip: None,
+    };
+    // No hosted session and no grant: the relay proves nothing and is refused.
+    if coord.agent_hosted_screen_session().await.is_none() {
+        let err = coord
+            .stop_screen_session_impl(relay("node-relay"), "screen-g2".into())
+            .await
+            .unwrap_err();
+        assert_eq!(err.reason.as_str(), "SW_SEAT_GRANT_REQUIRED");
+    }
+    // A controller's signed request admitted the session the relay carried (G2).
+    *coord.active_hosted_screen.lock().unwrap() = Some(HostedScreenLink {
+        daemon: "dmn_relay".into(),
+        node: "node-relay".into(),
+        session_id: "screen-g2".into(),
+        viewer_node_id: "a".repeat(64),
+        owner_client_device_id: None,
+        controller_key_id: Some(format!("p256:{}", "b".repeat(64))),
+        generation: 7,
+        pending: false,
+    });
+    // The relay's other node, or another session ID, does not own it.
+    let err = coord
+        .stop_screen_session_impl(relay("node-other"), "screen-g2".into())
+        .await
+        .unwrap_err();
+    assert_eq!(err.reason.as_str(), "SW_DEVICE_STOP_FORBIDDEN");
+    let err = coord
+        .stop_screen_session_impl(relay("node-relay"), "screen-other".into())
+        .await
+        .unwrap_err();
+    assert_eq!(err.reason.as_str(), "SW_DEVICE_STOP_FORBIDDEN");
+    // The exact owner passes authorization; only the (absent) agent can fail the stop now.
+    match coord
+        .stop_screen_session_impl(relay("node-relay"), "screen-g2".into())
+        .await
+    {
+        Ok(_) => assert!(coord.active_hosted_screen.lock().unwrap().is_none()),
+        Err(err) => {
+            assert_ne!(err.reason.as_str(), "SW_SEAT_GRANT_REQUIRED");
+            assert_ne!(err.reason.as_str(), "SW_DEVICE_STOP_FORBIDDEN");
+        }
     }
 }
 

@@ -569,8 +569,9 @@ pub(crate) fn validate_screen_offer(
     let token = normalize_binding_token(required_str(offer, "session_binding_token")?)?;
     let expires = offer.get("expires_at_unix_s").and_then(Value::as_u64);
     let expires_at_unix_s = expires.ok_or_else(|| protocol_err("invalid expires_at_unix_s"))?;
-
-    sanitize_seat_candidates(offer, peer, verified_ts_ips, direction == HOST_DIALS_VIEWER)?;
+    let iroh = super::seat_iroh::sanitize_iroh_field(offer)?;
+    let dials = direction == HOST_DIALS_VIEWER && iroh.is_none();
+    sanitize_seat_candidates(offer, peer, verified_ts_ips, dials)?;
     put(
         offer,
         vec![
@@ -648,8 +649,9 @@ pub(crate) fn validate_screen_answer(
             .is_none_or(Value::is_null),
         format!("peer {peer_label} echoed session_binding_token in its answer"),
     )?;
-
-    sanitize_seat_candidates(answer, peer, verified_ts_ips, expected == VIEWER_DIALS_HOST)?;
+    let iroh = super::seat_iroh::sanitize_iroh_field(answer)?;
+    let dials = expected == VIEWER_DIALS_HOST && iroh.is_none();
+    sanitize_seat_candidates(answer, peer, verified_ts_ips, dials)?;
     put(
         answer,
         vec![
@@ -689,9 +691,13 @@ pub(crate) fn build_viewer_session_grant(
         "session_binding_token": normalize_binding_token(session_binding_token)?,
         "expires_at_unix_s": expires_at_unix_s,
     });
+    let iroh = answer.get("iroh").filter(|v| !v.is_null()).cloned();
     put(
         &mut grant,
-        vec![("host_media_node_id", host_media_node_id.map(|m| json!(m)))],
+        vec![
+            ("host_media_node_id", host_media_node_id.map(|m| json!(m))),
+            ("iroh", iroh),
+        ],
     )?;
     Ok(grant)
 }

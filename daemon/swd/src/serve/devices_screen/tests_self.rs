@@ -8,6 +8,7 @@ use sw_transport::{DeviceSeats, ScreenStartParams};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixListener;
 
+use super::super::devices::seat_tests;
 use super::tests::test_coordinator;
 
 /// Real `0600` Unix-socket mock `plugged-in-agent` for deterministic parallel-safe screen tests.
@@ -138,7 +139,48 @@ impl Drop for MockSeatAgent {
     }
 }
 
+/// The deterministic hardware controller seed each test client device signs with.
+fn controller_seed(owner_id: &str) -> u8 {
+    match owner_id {
+        "cdv_ipad" => 31,
+        "cdv_android" => 32,
+        _ => 33,
+    }
+}
+
+/// G2: an enrolled remote client device views this host only through a target-local device
+/// grant for its own P-256 key.
+async fn grant_client_devices(coord: &super::super::devices::Coordinator) {
+    for owner in ["cdv_ipad", "cdv_android"] {
+        let (_, spki, key_id) = seat_tests::controller(controller_seed(owner));
+        let mut req = seat_tests::device_grant(
+            &key_id,
+            sw_transport::seat_wire::SeatCapabilities::VIEW_AND_INPUT,
+            "personal",
+        );
+        req.principal_spki_b64 = Some(spki);
+        coord
+            .seat_admin_impl(sw_transport::seat_wire::SeatAdminOp::Grant(req))
+            .await
+            .expect("device grant");
+    }
+}
+
 fn remote_self_params(peer: &str, owner_id: Option<&str>) -> ScreenStartParams {
+    let signed = owner_id.map(|owner| {
+        let now = seat_tests::T0
+            .parse::<jiff::Timestamp>()
+            .expect("ts")
+            .as_second();
+        let nonce = crate::serve::devices_agent::generate_session_id("");
+        seat_tests::seat_request(
+            controller_seed(owner),
+            "local",
+            now,
+            &nonce,
+            sw_transport::seat_wire::SeatCapabilities::VIEW_AND_INPUT,
+        )
+    });
     ScreenStartParams {
         peer: peer.into(),
         source_mode: "display".into(),
@@ -148,9 +190,10 @@ fn remote_self_params(peer: &str, owner_id: Option<&str>) -> ScreenStartParams {
         pin_scheme: Some("spki_der_sha256_v2".into()),
         direction: Some("viewer_dials_host".into()),
         permissions: Some("interactive".into()),
-        control_candidates: Vec::new(),
-        media_candidates: Vec::new(),
         owner_client_device_id: owner_id.map(str::to_owned),
+        controller_key_id: signed.as_ref().map(|r| r.controller_key_id.clone()),
+        seat_request: signed,
+        ..ScreenStartParams::default()
     }
 }
 
@@ -173,6 +216,7 @@ async fn self_target_local_screen_grant_sanitizes_endpoints_and_enforces_ownersh
     )
     .await;
     let coord = test_coordinator(dir.path()).with_seat_socket(agent.sock_path.clone());
+    grant_client_devices(&coord).await;
 
     // 1. Self-target without client-owned v2 pins fails closed before talking to the agent.
     let err = coord
@@ -312,6 +356,7 @@ async fn self_target_rejects_loopback_only_for_remote_client_but_allows_local_ca
     )
     .await;
     let coord = test_coordinator(dir.path()).with_seat_socket(agent.sock_path.clone());
+    grant_client_devices(&coord).await;
 
     // Remote client MUST fail closed with SW_DEVICE_SEAT_NO_CANDIDATES and roll back agent session!
     let err = coord

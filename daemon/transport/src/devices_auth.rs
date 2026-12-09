@@ -36,6 +36,8 @@ pub const DIAGNOSTIC_DELEGATION_CEILINGS: &[&str] = &[
 pub const DEVICES_STATUS_VIEW: &str = "devices.status";
 
 pub(crate) const DELEGATION_FORBIDDEN: &str = "SW_DEVICE_DELEGATION_FORBIDDEN";
+/// A remote screen start without a signed seat request by the client device's own key.
+pub(crate) const SW_SEAT_REQUEST_REQUIRED: Reason = Reason::new("SW_SEAT_REQUEST_REQUIRED");
 
 const REMOTE_REQUIRED_PIN_SCHEME: &str = "spki_der_sha256_v2";
 const REMOTE_REQUIRED_DIRECTION: &str = "viewer_dials_host";
@@ -47,6 +49,8 @@ pub(crate) const REMOTE_ALLOWED_DEVICE_PATHS: &[&str] = &[
     "/v1/devices/status",
     "/v1/devices/screen/start",
     "/v1/devices/screen/stop",
+    crate::devices_seat::SEAT_LOCKDOWN_PATH,
+    crate::devices_seat::SEAT_REDEEM_PATH,
 ];
 
 /// Whether `path` is one of the scoped screen-viewer or roster `/v1/devices/*` endpoints
@@ -102,6 +106,7 @@ pub(crate) fn names_diagnostics_scope(headers: &HeaderMap) -> bool {
 pub(crate) fn validate_remote_screen_start(
     caller: &Caller,
     params: &ScreenStartParams,
+    enrolled_controller: &dyn Fn(&str) -> bool,
 ) -> Option<Response> {
     if !caller.is_remote_client() {
         return None;
@@ -147,6 +152,39 @@ pub(crate) fn validate_remote_screen_start(
             SW_CLIENT_DEVICE_FORBIDDEN,
             format!(
                 "enrolled remote client devices must request direction {REMOTE_REQUIRED_DIRECTION:?}"
+            ),
+        ));
+    }
+    validate_remote_seat_request(caller, params, enrolled_controller)
+}
+
+/// Closes the confused-deputy relay (G2): an enrolled remote client device must present a
+/// signed `seat_request` by the very key it authenticated with, so a relaying daemon can never
+/// start a session on another host in its own name. The target verifies the signature.
+/// A device enrolled under a legacy carrier key (`tailscale:` or `iroh:`) may instead present a
+/// request by a P-256 controller whose SPKI this host has enrolled in a seat grant.
+fn validate_remote_seat_request(
+    caller: &Caller,
+    params: &ScreenStartParams,
+    enrolled_controller: &dyn Fn(&str) -> bool,
+) -> Option<Response> {
+    let device_key = caller.remote_client().map(|rc| rc.device_key.as_str())?;
+    let Some(request) = params.seat_request.as_ref() else {
+        return Some(forbidden(
+            SW_SEAT_REQUEST_REQUIRED,
+            "enrolled remote client devices must present a signed seat_request (SeatSessionRequest v1)",
+        ));
+    };
+    let claimed = request.claimed_key_id();
+    let own_key = claimed.as_deref() == Some(device_key);
+    let legacy_device = !crate::seat_crypto::is_key_id(device_key);
+    let enrolled = legacy_device && claimed.as_deref().is_some_and(enrolled_controller);
+    if !own_key && !enrolled {
+        return Some(forbidden(
+            SW_SEAT_REQUEST_REQUIRED,
+            format!(
+                "the seat_request's controller_key_id {:?} is not this client device's key {device_key}",
+                request.controller_key_id
             ),
         ));
     }

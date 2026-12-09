@@ -232,6 +232,7 @@ impl TrackFDaemon {
             CarrierOptions {
                 endpoint: SovereignEndpointConfig::loopback_server(),
                 max_streams_per_peer: 128,
+                ..CarrierOptions::default()
             },
             Arc::clone(&fed),
             Some(Arc::clone(&client_devices)),

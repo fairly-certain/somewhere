@@ -250,6 +250,9 @@ mod tests {
             "/v1/devices/focus",
             "/v1/devices/permission",
             "/v1/devices/presleep",
+            "/v1/devices/seat/list",
+            "/v1/devices/seat/grant",
+            "/v1/devices/seat/pair",
             "/v1/host/tailscale/status",
             "/v1/client-devices",
             "/v1/client-devices/enroll",
@@ -266,6 +269,8 @@ mod tests {
             "/v1/devices/status",
             "/v1/devices/screen/start",
             "/v1/devices/screen/stop",
+            "/v1/devices/seat/lockdown",
+            "/v1/devices/seat/redeem",
             "/v1/devicesx/share",
         ] {
             assert!(!local_only(path), "{path}");

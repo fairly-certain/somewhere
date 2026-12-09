@@ -47,6 +47,7 @@ fn sanitize_self_candidates(
     answer: &mut Value,
     own_ts_ips: &[IpAddr],
     allow_loopback: bool,
+    has_iroh: bool,
 ) -> Result<(), EffectError> {
     require_protocol_version(answer, SCREEN_PROTOCOL_VERSION, SCREEN_PROTOCOL_VERSION)?;
     ensure(
@@ -73,7 +74,8 @@ fn sanitize_self_candidates(
     synthesize_tailscale(&mut control, &media, &allowed_ts);
     synthesize_tailscale(&mut media, &control, &allowed_ts);
 
-    if control.is_empty() || media.is_empty() {
+    // A valid `iroh` block carries the session off-LAN, so it needs no LAN candidate.
+    if (control.is_empty() || media.is_empty()) && !has_iroh {
         let (c, m) = (control.len(), media.len());
         return Err(fail(
             Code::Failed,
@@ -145,7 +147,8 @@ pub(crate) fn validate_self_screen_answer(
         format!("local host {host_label} echoed session_binding_token in its answer"),
     )?;
 
-    sanitize_self_candidates(answer, own_ts_ips, allow_loopback)?;
+    let iroh = super::seat_iroh::sanitize_iroh_field(answer)?;
+    sanitize_self_candidates(answer, own_ts_ips, allow_loopback, iroh.is_some())?;
     put(
         answer,
         vec![

@@ -1,0 +1,481 @@
+//! `/v1/devices/seat/*` for [`Coordinator`]: grant administration, single-use headless
+//! pairing and redemption, and emergency lockdown with immediate session teardown.
+
+use std::collections::BTreeSet;
+
+use serde_json::{Value, json};
+use sw_kernel::{Code, ContextId, EffectError};
+use sw_transport::EnrollClientDeviceRequest;
+use sw_transport::seat_crypto::{self, ControllerKey, MAX_SIGNED_TIMESTAMP_AGE_S};
+use sw_transport::seat_wire::{
+    SeatAdminOp, SeatCapabilities, SeatGrantRequest, SeatPairRequest, SeatRedeemRequest,
+    SeatRevokeRequest,
+};
+
+use super::Coordinator;
+use super::arb::{SeatDirection, stop_local_session};
+use super::seat_model::{
+    self, EPHEMERAL_DEFAULT_TTL_S, PAIR_DEFAULT_TTL_S, PAIR_MAX_TTL_S, PrincipalKind,
+    SeatAccessGrant, args,
+};
+use super::seat_store::PairTerms;
+use crate::serve::devices_agent::{fail, generate_session_id, locked};
+
+const MAX_LABEL_LEN: usize = 128;
+
+fn label_of(raw: Option<&str>, fallback: &str) -> Result<String, EffectError> {
+    let label = raw.map_or(fallback, str::trim);
+    if label.is_empty() || label.len() > MAX_LABEL_LEN || label.chars().any(char::is_control) {
+        return Err(args(format!(
+            "label must be 1..={MAX_LABEL_LEN} printable characters"
+        )));
+    }
+    Ok(label.to_owned())
+}
+
+/// A URI query value, percent-encoded but for RFC 3986 unreserved characters and `,`.
+fn q(value: &str) -> String {
+    use std::fmt::Write as _;
+    value
+        .bytes()
+        .fold(String::with_capacity(value.len()), |mut out, b| {
+            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b',') {
+                out.push(char::from(b));
+            } else {
+                let _ = write!(out, "%{b:02X}");
+            }
+            out
+        })
+}
+
+impl Coordinator {
+    pub(crate) async fn seat_admin_impl(&self, op: SeatAdminOp) -> Result<Value, EffectError> {
+        match op {
+            SeatAdminOp::List => self.seat_list(),
+            SeatAdminOp::Grant(req) => self.seat_grant(req),
+            SeatAdminOp::Revoke(req) => self.seat_revoke(req).await,
+            SeatAdminOp::Pair(req) => self.seat_pair(req).await,
+            SeatAdminOp::Lockdown {
+                locked,
+                controller_key_id,
+            } => self.seat_lockdown(locked, controller_key_id).await,
+            SeatAdminOp::Redeem(req) => self.seat_redeem(req).await,
+        }
+    }
+
+    fn seat_list(&self) -> Result<Value, EffectError> {
+        let now = self.now_s();
+        let grants: Vec<Value> = self
+            .seat
+            .store
+            .list()?
+            .iter()
+            .map(|g| g.to_json(now))
+            .collect();
+        let locked_down = self.seat.store.is_locked_down();
+        Ok(json!({
+            "locked": locked_down,
+            "locked_down": locked_down,
+            "grants": grants,
+            "relay_descriptor": self.seat.relay,
+        }))
+    }
+
+    fn seat_grant(&self, req: SeatGrantRequest) -> Result<Value, EffectError> {
+        let kind = PrincipalKind::parse(&req.principal_kind)?;
+        let principal_id = seat_model::normalize_principal(kind, &req.principal_id)?;
+        let spki = match (kind, req.principal_spki_b64.as_deref()) {
+            (PrincipalKind::Device, Some(spki)) => {
+                let key = ControllerKey::from_spki_b64(spki).map_err(|e| args(e.to_string()))?;
+                key.expect_key_id(&principal_id)
+                    .map_err(|e| args(e.to_string()))?;
+                Some(spki.trim().to_owned())
+            }
+            (PrincipalKind::Daemon, Some(_)) => {
+                return Err(args("a daemon principal takes no principal_spki_b64"));
+            }
+            (_, None) => None,
+        };
+        let now = self.now_s();
+        let grant = self.build_grant(
+            kind,
+            principal_id,
+            spki,
+            label_of(req.label.as_deref(), "seat grant")?,
+            GrantTerms {
+                target_seat: req.target_seat.as_deref(),
+                capabilities: SeatCapabilities::resolve(
+                    req.capabilities,
+                    req.caps_preset.as_deref(),
+                )
+                .map_err(args)?,
+                presence: req.presence.as_deref(),
+                context_kind: req.context_kind.as_deref(),
+                ttl_s: req.ttl_s,
+            },
+            now,
+        )?;
+        let grant = self.seat.store.upsert(grant)?;
+        Ok(json!({ "grant_id": grant.grant_id, "grant": grant.to_json(now) }))
+    }
+
+    fn build_grant(
+        &self,
+        kind: PrincipalKind,
+        principal_id: String,
+        principal_spki_b64: Option<String>,
+        label: String,
+        terms: GrantTerms<'_>,
+        now: i64,
+    ) -> Result<SeatAccessGrant, EffectError> {
+        let presence = seat_model::normalize_presence(terms.presence)?;
+        let (context_kind, inactivity_ttl_s) =
+            seat_model::normalize_context_kind(terms.context_kind)?;
+        let ttl = match (terms.ttl_s, presence) {
+            (Some(ttl), _) if ttl <= 0 => return Err(args("ttl_s must be positive")),
+            (Some(ttl), _) => Some(ttl),
+            (None, "ephemeral") => Some(EPHEMERAL_DEFAULT_TTL_S),
+            (None, _) => None,
+        };
+        let capabilities = terms
+            .capabilities
+            .unwrap_or(SeatCapabilities::VIEW_AND_INPUT);
+        if !capabilities.view {
+            return Err(args("a seat grant must hold the view capability"));
+        }
+        Ok(SeatAccessGrant {
+            grant_id: seat_model::new_grant_id(),
+            principal_kind: kind,
+            principal_id,
+            principal_spki_b64,
+            label,
+            target_seat: seat_model::normalize_seat(terms.target_seat)?,
+            capabilities,
+            presence: presence.to_owned(),
+            context_kind: context_kind.to_owned(),
+            created_at_unix_s: now,
+            last_authenticated_unix_s: now,
+            inactivity_ttl_s,
+            hard_expires_at_unix_s: ttl.map(|t| now.saturating_add(t)),
+            revoked_at_unix_s: None,
+        })
+    }
+
+    async fn seat_revoke(&self, req: SeatRevokeRequest) -> Result<Value, EffectError> {
+        let now = self.now_s();
+        let principal = req
+            .principal_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty());
+        let grant_id = req
+            .grant_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|g| !g.is_empty());
+        let revoked = self.seat.store.revoke(grant_id, principal, now)?;
+        for grant in &revoked {
+            self.teardown_principal(grant.principal_kind, &grant.principal_id)
+                .await;
+        }
+        let rows: Vec<Value> = revoked.iter().map(|g| g.to_json(now)).collect();
+        Ok(json!({ "revoked": rows }))
+    }
+
+    async fn seat_pair(&self, req: SeatPairRequest) -> Result<Value, EffectError> {
+        let ttl = req.ttl_s.unwrap_or(PAIR_DEFAULT_TTL_S);
+        if !(1..=PAIR_MAX_TTL_S).contains(&ttl) {
+            return Err(args(format!("ttl_s must be 1..={PAIR_MAX_TTL_S} seconds")));
+        }
+        let capabilities = SeatCapabilities::resolve(req.capabilities, req.caps_preset.as_deref())
+            .map_err(args)?
+            .unwrap_or(SeatCapabilities::VIEW_AND_INPUT);
+        if !capabilities.view {
+            return Err(args("a pairing must grant the view capability"));
+        }
+        let terms = PairTerms {
+            target_seat: seat_model::normalize_seat(req.target_seat.as_deref())?,
+            capabilities,
+            presence: seat_model::normalize_presence(req.presence.as_deref())?.to_owned(),
+            context_kind: seat_model::normalize_context_kind(req.context_kind.as_deref())?
+                .0
+                .to_owned(),
+        };
+        let now = self.now_s();
+        let expires_at = now.saturating_add(ttl);
+        let token = generate_session_id("");
+        self.seat
+            .store
+            .add_pair_token(&token, &terms, now, expires_at)?;
+        let daemon_id = self.own_daemon_id_str();
+        let tailnet_addrs = self.tailnet_pair_addrs().await;
+        let tls_pin = self.federation.tailnet_tls_spki_sha256();
+        let iroh = self.seat.iroh_endpoint.get().cloned();
+        let relays = &self.seat.relay;
+        let pair_uri = format!(
+            "sw://pair?daemon={}&token={token}&tls_pin={}&addrs={}&iroh={}&relays={}",
+            q(&daemon_id),
+            q(tls_pin.as_deref().unwrap_or("")),
+            q(&tailnet_addrs.join(",")),
+            q(iroh.as_deref().unwrap_or("")),
+            q(&relays.urls.join(",")),
+        );
+        Ok(json!({
+            "pair_uri": pair_uri,
+            "token": token,
+            "expires_at_unix_s": expires_at,
+            "daemon_id": daemon_id,
+            "tailnet_addrs": tailnet_addrs,
+            "swd_tls_spki_sha256": tls_pin,
+            "iroh_endpoint_id": iroh,
+            "relay_descriptor": relays,
+        }))
+    }
+
+    /// The `host:port` routes a pairing URI names: each of the node's Tailscale addresses at
+    /// the tailnet listener's bound port, so a controller dials them as they are. None while
+    /// the listener is not serving.
+    async fn tailnet_pair_addrs(&self) -> Vec<String> {
+        let sw_federation::ListenerState::Serving { addresses, .. } =
+            self.federation.listener().state()
+        else {
+            return Vec::new();
+        };
+        let Some(port) = addresses.first().map(std::net::SocketAddr::port) else {
+            return Vec::new();
+        };
+        let ips: Vec<std::net::IpAddr> = match self.federation.tailscale_status(false).await {
+            Ok(status) => status.addresses(),
+            Err(_) => addresses.iter().map(std::net::SocketAddr::ip).collect(),
+        };
+        pair_addrs(&ips, port)
+    }
+
+    async fn seat_lockdown(
+        &self,
+        locked_down: bool,
+        controller_key_id: Option<String>,
+    ) -> Result<Value, EffectError> {
+        let now = self.now_s();
+        if let Some(key_id) = &controller_key_id {
+            // Transport admits only a signed engage; the controller must also hold authority
+            // here: an unattended, diagnostics or interactive grant (ADR-006 section 3).
+            let authority = locked_down
+                && self.seat.store.list()?.iter().any(|g| {
+                    g.principal_kind == PrincipalKind::Device
+                        && g.principal_id == *key_id
+                        && g.is_active(now)
+                        && (g.capabilities.diagnostics_stress
+                            || g.capabilities.input
+                            || g.presence == "standing_unattended")
+                });
+            if !authority {
+                return Err(fail(
+                    Code::DecisionDenied,
+                    seat_model::SW_SEAT_GRANT_REQUIRED,
+                    format!("controller {key_id} holds no seat authority to engage lockdown"),
+                ));
+            }
+        }
+        self.seat.store.set_locked_down(locked_down)?;
+        let (sessions_closed, leases_revoked) = if locked_down {
+            let revoked = self.seat.store.revoke_unattended(now)?;
+            tracing::warn!(by = ?controller_key_id, leases_revoked = revoked, "seat.lockdown: engaged; tearing down every seat session");
+            (self.teardown_all_sessions().await, revoked)
+        } else {
+            tracing::info!("seat.lockdown: cleared on the local socket");
+            (0, 0)
+        };
+        Ok(json!({
+            "locked": locked_down,
+            "locked_down": locked_down,
+            "sessions_closed": sessions_closed,
+            "leases_revoked": leases_revoked,
+        }))
+    }
+
+    async fn seat_redeem(&self, req: SeatRedeemRequest) -> Result<Value, EffectError> {
+        let denied = |reason: &'static str, msg: String| fail(Code::DecisionDenied, reason, msg);
+        let key = ControllerKey::from_spki_b64(&req.controller_spki_b64)
+            .map_err(|e| denied("SW_SEAT_REQUEST_SIGNATURE", e.to_string()))?;
+        let now = self.now_s();
+        if !seat_crypto::fresh(now, req.timestamp_unix_s, MAX_SIGNED_TIMESTAMP_AGE_S) {
+            return Err(denied(
+                "SW_SEAT_REQUEST_EXPIRED",
+                "the redemption timestamp is stale".into(),
+            ));
+        }
+        if let Some(claimed) = req.controller_key_id.as_deref() {
+            key.expect_key_id(claimed)
+                .map_err(|e| denied("SW_SEAT_REQUEST_SIGNATURE", e.to_string()))?;
+        }
+        // The signature covers the token exactly as the controller sent it; only the store's
+        // lookup folds case.
+        let token = req.token.trim();
+        let message = seat_crypto::seat_pair_message(token, &key.key_id, req.timestamp_unix_s);
+        key.verify(message.as_bytes(), &req.signature_b64)
+            .map_err(|e| denied("SW_SEAT_REQUEST_SIGNATURE", e.to_string()))?;
+        let token = token.to_ascii_lowercase();
+        let label = label_of(Some(&req.label), "")?;
+        let Some((devices, owner)) = self.seat.client_devices.get().cloned() else {
+            return Err(fail(
+                Code::Failed,
+                "SW_DEVICE_SEAT_UNSUPPORTED",
+                "this daemon has no client device store attached to enrol a controller into",
+            ));
+        };
+        let spki = req.controller_spki_b64.trim().to_owned();
+        let key_id = key.key_id.clone();
+        let grant = self.seat.store.redeem_pair_token(&token, now, |terms| {
+            let ephemeral = terms.presence == "ephemeral";
+            let inactivity_ttl_s = seat_model::normalize_context_kind(Some(&terms.context_kind))
+                .map_or(seat_model::PERSONAL_INACTIVITY_TTL_S, |(_, ttl)| ttl);
+            SeatAccessGrant {
+                grant_id: seat_model::new_grant_id(),
+                principal_kind: PrincipalKind::Device,
+                principal_id: key_id.clone(),
+                principal_spki_b64: Some(spki),
+                label: label.clone(),
+                target_seat: terms.target_seat,
+                capabilities: terms.capabilities,
+                presence: terms.presence,
+                context_kind: terms.context_kind,
+                created_at_unix_s: now,
+                last_authenticated_unix_s: now,
+                inactivity_ttl_s,
+                hard_expires_at_unix_s: ephemeral
+                    .then(|| now.saturating_add(EPHEMERAL_DEFAULT_TTL_S)),
+                revoked_at_unix_s: None,
+            }
+        })?;
+        let enrolled = match devices.lookup_by_key(&key_id).await? {
+            Some(existing) if existing.is_active() => Ok(existing),
+            _ => {
+                let contexts: BTreeSet<ContextId> = ContextId::new("default")
+                    .map(|c| BTreeSet::from([c]))
+                    .map_err(|e| args(e.to_string()))?;
+                devices
+                    .enroll(EnrollClientDeviceRequest {
+                        device_id: None,
+                        device_key: key_id.clone(),
+                        principal: Some(owner),
+                        login_or_owner_grant: format!("owner_grant:seat-pair:{}", grant.grant_id),
+                        allowed_contexts: contexts,
+                        device_label: label,
+                    })
+                    .await
+            }
+        };
+        let enrolled = match enrolled {
+            Ok(e) => e,
+            Err(err) => {
+                let _ = self.seat.store.revoke(Some(&grant.grant_id), None, now);
+                return Err(err);
+            }
+        };
+        tracing::info!(controller = %key_id, grant = %grant.grant_id, device = %enrolled.device_id, "seat.pair: controller redeemed its pairing token");
+        Ok(json!({
+            "grant_id": grant.grant_id,
+            "controller_key_id": key_id,
+            "client_device_id": enrolled.device_id,
+            "daemon_id": self.own_daemon_id_str(),
+            "relay_descriptor": self.seat.relay,
+        }))
+    }
+
+    /// Ends every hosted session a revoked principal holds, and an inbound KVM link from a
+    /// revoked daemon, at once.
+    pub(crate) async fn teardown_principal(&self, kind: PrincipalKind, principal_id: &str) {
+        let _host_guard = self.screen_host_lock.lock().await;
+        let hosted = locked(&self.active_hosted_screen)
+            .clone()
+            .filter(|l| match kind {
+                PrincipalKind::Device => l.controller_key_id.as_deref() == Some(principal_id),
+                PrincipalKind::Daemon => {
+                    l.daemon == principal_id && l.owner_client_device_id.is_none()
+                }
+            });
+        if let Some(link) = hosted {
+            self.stop_agent_screen_best_effort(&link.session_id).await;
+            self.clear_hosted_if_gen(link.generation);
+        }
+        if kind == PrincipalKind::Daemon
+            && let Some(link) = self.arbiter.snapshot()
+            && link.direction == SeatDirection::Inbound
+            && link.peer_daemon == principal_id
+        {
+            stop_local_session(&link.session_id).await;
+            let _ = self.arbiter.clear_if_session(&link.session_id);
+        }
+    }
+
+    /// Lockdown: ends every hosted and viewed screen session and the KVM link, at once.
+    /// Answers how many sessions it closed.
+    pub(crate) async fn teardown_all_sessions(&self) -> usize {
+        let _view_guard = self.screen_view_lock.lock().await;
+        let _host_guard = self.screen_host_lock.lock().await;
+        let mut closed = 0;
+        let hosted = locked(&self.active_hosted_screen).take();
+        if let Some(link) = hosted {
+            self.stop_agent_screen_best_effort(&link.session_id).await;
+            closed += 1;
+        }
+        let viewed = locked(&self.active_viewed_screen).take();
+        if let Some(link) = viewed {
+            closed += 1;
+            if link.agent_owned {
+                self.stop_agent_screen_best_effort(&link.session_id).await;
+            }
+            if self
+                .federation
+                .peer_seat_screen_stop(&link.daemon, Some(&link.session_id))
+                .await
+                .is_err()
+            {
+                self.enqueue_cleanup(link);
+            }
+        }
+        if let Some(link) = self.arbiter.snapshot() {
+            stop_local_session(&link.session_id).await;
+            if link.direction == SeatDirection::Outbound {
+                let _ = self
+                    .federation
+                    .peer_seat_stop(&link.peer_daemon, Some(&link.session_id))
+                    .await;
+            }
+            let _ = self.arbiter.clear_if_session(&link.session_id);
+            closed += 1;
+        }
+        closed
+    }
+}
+
+/// Each address at `port`, as a dialable `host:port` (`100.64.1.10:7443`, `[fd7a::1]:7443`).
+fn pair_addrs(ips: &[std::net::IpAddr], port: u16) -> Vec<String> {
+    ips.iter()
+        .map(|ip| std::net::SocketAddr::new(*ip, port).to_string())
+        .collect()
+}
+
+/// The terms a grant request or a pairing names.
+struct GrantTerms<'a> {
+    target_seat: Option<&'a str>,
+    capabilities: Option<SeatCapabilities>,
+    presence: Option<&'a str>,
+    context_kind: Option<&'a str>,
+    ttl_s: Option<i64>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pair_addrs_carry_the_listener_port() {
+        let ips = ["100.64.1.10".parse().unwrap(), "fd7a::1".parse().unwrap()];
+        assert_eq!(
+            pair_addrs(&ips, 7443),
+            ["100.64.1.10:7443", "[fd7a::1]:7443"]
+        );
+    }
+}

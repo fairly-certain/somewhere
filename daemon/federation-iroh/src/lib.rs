@@ -17,6 +17,7 @@ pub mod carrier;
 pub mod client;
 pub mod endpoint;
 mod io;
+pub mod p256_client;
 pub mod registry;
 pub mod router;
 pub mod tunnel;
@@ -37,6 +38,7 @@ pub use endpoint::{
 };
 pub use io::QuicBiStream;
 pub use iroh::SecretKey;
+pub use p256_client::P256ClientMode;
 pub use registry::{ConnectionRegistry, ConnectionSubject};
 pub use router::IrohCarrierRouter;
 pub use tunnel::{

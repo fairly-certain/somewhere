@@ -995,21 +995,20 @@ async fn lifetime(
         .with_shared_allowed_contexts(serving.allowed_contexts);
     let app = sw_transport::app(
         workspace::serving(transport.clone(), serving.fast),
-        serving.owner,
+        serving.owner.clone(),
     );
-    // The peer routes on the tailnet listener, and the greetings of enrolled peers.
-    if let Some(incoming) = peers.incoming {
-        let federation = peers.federation.clone();
-        let peer_stop = peers.stop.clone();
-        let peer_gate = extras.peer_gate();
-        background.spawn(async move {
-            let _ = sw_federation::serve_gated(federation, incoming, peer_stop, peer_gate).await;
-        });
-    }
+    // The peer routes and enrolled client devices on the tailnet listener, and the carriers.
     bootstrap::spawn_carriers(
         &mut background,
         &serving.log,
-        peers.federation.clone(),
+        bootstrap::TailnetServing {
+            federation: peers.federation.clone(),
+            incoming: peers.incoming,
+            stop: peers.stop.clone(),
+            gate: extras.peer_gate(),
+            owner: serving.owner.principal.clone(),
+            clock: clock.clone(),
+        },
         serving.client_devices,
         transport,
         stopped.clone(),

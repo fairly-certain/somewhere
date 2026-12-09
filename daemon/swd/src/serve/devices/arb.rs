@@ -13,7 +13,7 @@ use sw_federation::{Peer, PeerSeatCaller};
 use sw_kernel::{Code, EffectError};
 
 use super::{Coordinator, sanitize};
-use crate::serve::devices_agent::{call_local_agent, fail, peer_display_name};
+use crate::serve::devices_agent::{call_local_agent, fail};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SeatDirection {
@@ -353,18 +353,8 @@ impl Coordinator {
         modifier_policy: String,
         switch_direction: bool,
     ) -> Result<Value, EffectError> {
-        if !self.is_authorized_caller(&caller) {
-            let label = peer_display_name(&caller.peer);
-            return Err(fail(
-                Code::DecisionDenied,
-                "SW_DEVICE_GRANT_REQUIRED",
-                format!(
-                    "peer {label} ({}) is not under the same Tailscale login and has no explicit input-control grant in {}",
-                    caller.peer.daemon,
-                    self.grants_path.display()
-                ),
-            ));
-        }
+        // G1: only a target-local daemon grant holding `input` admits a KVM offer.
+        let _grant = self.admit_kvm_offer(&caller)?;
         let session_id = offer
             .get("session_id")
             .and_then(Value::as_str)

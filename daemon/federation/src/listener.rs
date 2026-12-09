@@ -231,6 +231,7 @@ impl axum::serve::Listener for Incoming {
 #[derive(Debug, Clone)]
 pub struct Listener {
     state: watch::Receiver<ListenerState>,
+    certificates: Option<Arc<Certificates>>,
     _lifecycle: Option<Arc<Mutex<JoinSet<()>>>>,
 }
 
@@ -240,6 +241,7 @@ impl Listener {
         let (_, state) = watch::channel(ListenerState::Off);
         Self {
             state,
+            certificates: None,
             _lifecycle: None,
         }
     }
@@ -259,6 +261,7 @@ impl Listener {
     ) -> (Self, Incoming) {
         let (state_tx, state) = watch::channel(ListenerState::Waiting(Waiting::Starting));
         let (sender, receiver) = mpsc::channel(64);
+        let certificates = Arc::new(Certificates::default());
         let mut tasks = JoinSet::new();
         tasks.spawn(lifecycle(
             Driver {
@@ -266,7 +269,7 @@ impl Listener {
                 port,
                 state: state_tx,
                 sender,
-                certificates: Arc::new(Certificates::default()),
+                certificates: certificates.clone(),
                 bound: None,
                 retry_at: None,
                 timers,
@@ -277,6 +280,7 @@ impl Listener {
         (
             Self {
                 state,
+                certificates: Some(certificates),
                 _lifecycle: Some(lifecycle.clone()),
             },
             Incoming {
@@ -284,6 +288,11 @@ impl Listener {
                 _lifecycle: lifecycle,
             },
         )
+    }
+
+    /// The SHA-256 of the served certificate's public key, once the listener holds one.
+    pub fn tls_spki_sha256(&self) -> Option<String> {
+        self.certificates.as_ref()?.spki_sha256()
     }
 
     /// Where the listener stands now.

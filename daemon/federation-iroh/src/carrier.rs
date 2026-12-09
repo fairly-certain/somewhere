@@ -12,6 +12,7 @@ use tokio::task::JoinSet;
 
 use crate::auth::{CarrierAuthorizer, PeerOwnerGrants};
 use crate::endpoint::{EndpointConfigError, SovereignEndpointConfig, build_sovereign_endpoint};
+use crate::p256_client::P256ClientMode;
 use crate::registry::ConnectionRegistry;
 use crate::router::IrohCarrierRouter;
 use crate::tunnel::{DEFAULT_MAX_STREAMS_PER_PEER, PeerStreamQuotas};
@@ -43,6 +44,8 @@ pub struct CarrierOptions {
     pub endpoint: SovereignEndpointConfig,
     /// Per-peer concurrent QUIC tunnel stream quota (defaults to `128`).
     pub max_streams_per_peer: usize,
+    /// Serve hardware-anchored P-256 controllers on `sw-client/1` (off by default).
+    pub p256_clients: Option<P256ClientMode>,
 }
 
 impl Default for CarrierOptions {
@@ -50,6 +53,7 @@ impl Default for CarrierOptions {
         Self {
             endpoint: SovereignEndpointConfig::default(),
             max_streams_per_peer: DEFAULT_MAX_STREAMS_PER_PEER,
+            p256_clients: None,
         }
     }
 }
@@ -69,11 +73,14 @@ impl IrohCarrier {
             .map(|store| Arc::clone(store) as Arc<dyn ClientDevices>);
         let registry = Arc::new(ConnectionRegistry::new());
         let quotas = Arc::new(PeerStreamQuotas::new(options.max_streams_per_peer));
-        let authorizer = Arc::new(CarrierAuthorizer::new(
-            Arc::clone(&federation),
-            client_devices,
-            Arc::clone(&owner_grants),
-        ));
+        let authorizer = Arc::new(
+            CarrierAuthorizer::new(
+                Arc::clone(&federation),
+                client_devices,
+                Arc::clone(&owner_grants),
+            )
+            .with_p256_clients(options.p256_clients.is_some()),
+        );
 
         // Wire synchronous instant revocation callbacks before accepting any connection.
         {
@@ -108,7 +115,8 @@ impl IrohCarrier {
             Arc::clone(&quotas),
             peer_router,
             remote_client_router,
-        );
+        )
+        .with_p256_clients(options.p256_clients);
 
         let (stop_tx, stop_rx) = watch::channel(false);
         let mut tasks = JoinSet::new();

@@ -254,6 +254,46 @@ pub const HINTS: &[Hint] = &[
         "Read the peers View to check Tailscale connectivity between both daemons, then retry the same call with the same key.",
     ),
     hint(
+        "SW_SEAT_GRANT_REQUIRED",
+        "On the target host's local socket, grant the peer or pair the controller (sw admin seat grant, sw admin seat pair); sw daemon status shows the host's seat state.",
+    ),
+    hint(
+        "SW_SEAT_LOCKDOWN_ACTIVE",
+        "The host's seats are locked down; clear the lockdown on that host's local socket, then check sw daemon status.",
+    ),
+    hint(
+        "SW_SEAT_CAPABILITY_DENIED",
+        "Ask for view-only access, or widen the controller's seat grant on the host; sw daemon status shows the host's seat state.",
+    ),
+    hint(
+        "SW_SEAT_REQUEST_REQUIRED",
+        "Sign a SeatSessionRequest with the client device's own P-256 key and send it as seat_request, then retry the same call with the same key.",
+    ),
+    hint(
+        "SW_SEAT_REQUEST_INVALID",
+        "Sign a fresh SeatSessionRequest naming this daemon, its seat and the viewer's pins, then retry the same call with the same key.",
+    ),
+    hint(
+        "SW_SEAT_REQUEST_SIGNATURE",
+        "Sign the canonical message with the controller key the request names, then retry the same call with the same key.",
+    ),
+    hint(
+        "SW_SEAT_REQUEST_EXPIRED",
+        "Check both clocks, sign a fresh request valid for at most 60 seconds, then retry the same call with the same key.",
+    ),
+    hint(
+        "SW_SEAT_REQUEST_REPLAYED",
+        "Sign a fresh request with a new nonce, then retry the same call with the same key.",
+    ),
+    hint(
+        "SW_SEAT_PAIR_TOKEN",
+        "Pairing tokens redeem once and expire; ask the host's owner for a fresh pairing, and check sw daemon status on the host.",
+    ),
+    hint(
+        "SW_SEAT_STORE",
+        "Check sw daemon status and the permissions of swd.seat-grants.db in the daemon's state directory.",
+    ),
+    hint(
         "SW_DEVICE_SEAT_UNAVAILABLE",
         "Check sw daemon status and start the local plugged-in-agent service, then retry the same call with the same key.",
     ),

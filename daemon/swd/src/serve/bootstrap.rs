@@ -413,21 +413,70 @@ pub(super) fn wire_client_device_revocation(
     });
 }
 
+/// The tailnet listener's half of the lifetime: its federation, the connections it accepts
+/// under `--tailnet`, and the person a redeemed controller is enrolled for.
+pub(super) struct TailnetServing {
+    pub(super) federation: Arc<Federation>,
+    pub(super) incoming: Option<Incoming>,
+    pub(super) stop: tokio::sync::watch::Receiver<bool>,
+    pub(super) gate: Option<sw_federation::PeerGate>,
+    pub(super) owner: Principal,
+    pub(super) clock: Arc<dyn sw_compute::Clock>,
+}
+
+/// Serves the peer routes and, beside them, enrolled client devices under dual evidence (G3)
+/// on the tailnet listener, and greets enrolled peers. The client app is set before the
+/// listener serves its first request.
+fn serve_tailnet(
+    background: &mut tokio::task::JoinSet<()>,
+    tailnet: TailnetServing,
+    client_devices: &Arc<sw_federation::ClientDeviceStore>,
+    transport: &sw_transport::Transport,
+) {
+    let Some(incoming) = tailnet.incoming else {
+        return;
+    };
+    let federation = tailnet.federation.clone();
+    if let Some(device_seats) = transport.device_seats() {
+        let devices: Arc<dyn sw_transport::ClientDevices> = client_devices.clone();
+        let clock = tailnet.clock.clone();
+        federation.set_tailnet_client_app(sw_federation::tailnet_clients::TailnetClientApp {
+            client: sw_transport::remote_client_app(transport.clone(), devices),
+            redeem: sw_transport::seat_redeem_app(transport),
+            spki: Arc::new(move |key_id: &str| device_seats.controller_spki(key_id)),
+            now: Arc::new(move || clock.now().as_second()),
+        });
+    }
+    let (stop, gate) = (tailnet.stop, tailnet.gate);
+    background.spawn(async move {
+        let _ = sw_federation::serve_gated(federation, incoming, stop, gate).await;
+    });
+}
+
 /// Spawns pre-sleep goodbye observation and, when compiled with `--features iroh` and
 /// explicitly enabled by operator config, the opt-in sovereign `iroh` carrier.
 #[allow(unused_variables)]
 pub(super) fn spawn_carriers(
     background: &mut tokio::task::JoinSet<()>,
     log_path: &std::path::Path,
-    federation: Arc<Federation>,
+    tailnet: TailnetServing,
     client_devices: Arc<sw_federation::ClientDeviceStore>,
     transport: sw_transport::Transport,
     stopped: tokio::sync::watch::Receiver<bool>,
 ) {
+    let federation = tailnet.federation.clone();
+    #[cfg(feature = "iroh")]
+    let clock = tailnet.clock.clone();
     super::devices::presleep::spawn(background, federation.clone(), stopped.clone());
     if let Some(device_seats) = transport.device_seats() {
+        let devices: Arc<dyn sw_transport::ClientDevices> = client_devices.clone();
+        device_seats.attach(sw_transport::SeatAttachment::ClientDevices(
+            devices,
+            tailnet.owner.clone(),
+        ));
         wire_client_device_revocation(background, &client_devices, device_seats, stopped.clone());
     }
+    serve_tailnet(background, tailnet, &client_devices, &transport);
     #[cfg(feature = "iroh")]
     {
         let state_dir = log_path
@@ -439,6 +488,7 @@ pub(super) fn spawn_carriers(
             federation,
             client_devices,
             transport,
+            clock,
             stopped,
         );
     }

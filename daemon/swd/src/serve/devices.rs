@@ -17,6 +17,15 @@ pub(super) mod route;
 pub(super) mod presleep;
 pub(super) mod sanitize;
 pub(super) mod sanitize_self;
+pub(super) mod seat_admin;
+pub(super) mod seat_authz;
+pub(super) mod seat_iroh;
+pub(super) mod seat_model;
+pub(super) mod seat_store;
+#[cfg(test)]
+pub(super) mod seat_tests;
+#[cfg(test)]
+mod seat_tests_flows;
 pub(super) mod status;
 
 use std::collections::BTreeMap;
@@ -28,14 +37,15 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use sw_compute::Clock;
 use sw_federation::{Federation, PeerSeatBackend, PeerSeatCaller};
-use sw_kernel::{Code, EffectError, EffectFuture};
-use sw_transport::{DeviceSeats, ScreenStartParams};
+use sw_kernel::{EffectError, EffectFuture};
+use sw_transport::seat_wire::SeatAdminOp;
+use sw_transport::{DeviceSeats, ScreenStartParams, SeatAttachment};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::time::Instant;
 
 use super::devices_agent::{
     HostedScreenLink, ViewedScreenLink, call_local_agent, call_local_agent_at,
-    derive_modifier_policy, fail, generate_session_id, locked, normalize_edge, os_permissions_of,
+    derive_modifier_policy, generate_session_id, locked, normalize_edge, os_permissions_of,
     peer_display_name, sanitize_remote_descriptor, select_enrolled_peer, summarize_descriptor,
 };
 
@@ -50,7 +60,6 @@ pub(super) struct Coordinator {
     pub(super) federation: Arc<Federation>,
     pub(super) clock: Arc<dyn Clock>,
     edges_path: PathBuf,
-    pub(super) grants_path: PathBuf,
     edges: Mutex<BTreeMap<String, String>>,
     arbiter: arb::DirectionArbiter,
     remediation_policy: route::RemediationPolicy,
@@ -62,6 +71,8 @@ pub(super) struct Coordinator {
     pub(super) screen_host_lock: AsyncMutex<()>,
     pub(super) screen_view_lock: AsyncMutex<()>,
     pub(super) seat_socket_override: Option<PathBuf>,
+    /// Target-local seat access grants, the request nonce cache and the sovereign relays.
+    pub(crate) seat: seat_authz::SeatGate,
 }
 
 impl Coordinator {
@@ -72,11 +83,14 @@ impl Coordinator {
             .ok()
             .and_then(|s| serde_json::from_str::<BTreeMap<String, String>>(&s).ok())
             .unwrap_or_default();
+        let now = clock.now().as_second();
+        let store =
+            seat_store::SeatGrantStore::open(&home.join("swd.seat-grants.db"), &grants_path, now);
+        let seat = seat_authz::SeatGate::new(store, seat_model::relay_descriptor_from_env());
         Self {
             federation,
             clock,
             edges_path,
-            grants_path,
             edges: Mutex::new(edges),
             arbiter: arb::DirectionArbiter::new(),
             remediation_policy: route::RemediationPolicy::from_env(),
@@ -88,6 +102,7 @@ impl Coordinator {
             screen_host_lock: AsyncMutex::new(()),
             screen_view_lock: AsyncMutex::new(()),
             seat_socket_override: None,
+            seat,
         }
     }
 
@@ -138,25 +153,6 @@ impl Coordinator {
         if let Ok(bytes) = serde_json::to_vec_pretty(&snapshot) {
             drop(sw_store::durable::replace(&self.edges_path, &bytes));
         }
-    }
-
-    fn has_explicit_grant(&self, daemon_id: &str) -> bool {
-        std::fs::read_to_string(&self.grants_path)
-            .ok()
-            .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
-            .is_some_and(|list| list.iter().any(|id| id == daemon_id))
-    }
-
-    pub(super) fn is_authorized_caller(&self, caller: &PeerSeatCaller) -> bool {
-        if let (Some(remote_login), Some(local_login)) = (
-            caller.caller_login.as_deref(),
-            caller.local_login.as_deref(),
-        ) && !remote_login.is_empty()
-            && remote_login.eq_ignore_ascii_case(local_login)
-        {
-            return true;
-        }
-        self.has_explicit_grant(&caller.peer.daemon)
     }
 
     /// Mac → Mac keeps physical modifiers while Mac → Linux swaps Cmd/Ctrl.
@@ -211,13 +207,9 @@ impl PeerSeatBackend for Coordinator {
     ) -> EffectFuture<'_, Result<Value, EffectError>> {
         Box::pin(async move {
             if !self.is_authorized_caller(&caller) {
-                return Err(fail(
-                    Code::DecisionDenied,
-                    "SW_DEVICE_GRANT_REQUIRED",
-                    format!(
-                        "peer {} is not authorized to stop this seat",
-                        caller.peer.daemon
-                    ),
+                return Err(seat_model::grant_required(
+                    &format!("peer daemon {}", caller.peer.daemon),
+                    seat_model::HOST_SEAT,
                 ));
             }
             // Fenced by owner and session: a late stop from a losing session changes nothing.
@@ -315,7 +307,12 @@ impl DeviceSeats for Coordinator {
                     row
                 })
                 .collect();
-            let mut out = json!({ "local": local, "peers": peers });
+            let mut out = json!({
+                "local": local,
+                "peers": peers,
+                "seat_locked_down": self.seat.store.is_locked_down(),
+                "relay_descriptor": self.seat.relay,
+            });
             if let Some(err_msg) = snapshot.peers_error
                 && let Some(obj) = out.as_object_mut()
             {
@@ -538,6 +535,25 @@ impl DeviceSeats for Coordinator {
         reason: Option<String>,
     ) -> EffectFuture<'_, Result<Value, EffectError>> {
         Box::pin(self.presleep_impl(action, reason))
+    }
+
+    fn seat_admin(&self, op: SeatAdminOp) -> EffectFuture<'_, Result<Value, EffectError>> {
+        Box::pin(self.seat_admin_impl(op))
+    }
+
+    fn controller_spki(&self, key_id: &str) -> Option<String> {
+        self.seat.store.spki_for(key_id)
+    }
+
+    fn attach(&self, attachment: SeatAttachment) {
+        match attachment {
+            SeatAttachment::ClientDevices(devices, owner) => {
+                let _ = self.seat.client_devices.set((devices, owner));
+            }
+            SeatAttachment::IrohEndpoint(id) => {
+                let _ = self.seat.iroh_endpoint.set(id);
+            }
+        }
     }
 }
 

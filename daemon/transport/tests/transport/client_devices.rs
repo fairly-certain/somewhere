@@ -841,7 +841,16 @@ struct CustodySeats {
     next_id: Mutex<u32>,
 }
 
+/// The one P-256 controller the custody host has enrolled in a seat grant.
+fn enrolled_controller_key() -> String {
+    format!("p256:{}", "3".repeat(64))
+}
+
 impl sw_transport::DeviceSeats for CustodySeats {
+    fn controller_spki(&self, key_id: &str) -> Option<String> {
+        (key_id == enrolled_controller_key()).then(|| "AAAA".to_owned())
+    }
+
     fn seats(&self, remote_client: bool) -> EffectFuture<'_, Result<Value, EffectError>> {
         Box::pin(async move {
             Ok(json!({
@@ -980,7 +989,9 @@ impl sw_transport::DeviceSeats for CustodySeats {
 async fn enrolled_remote_device_screen_custody_invariants_and_revocation() {
     let seats = Arc::new(CustodySeats::default());
     let rig = start_with_seats(Some(seats.clone())).await;
-    let ipad = enroll(&rig, "tailscale:nIPad", &["work"]).await;
+    // A hardware-anchored P-256 controller key: only such a key can sign a seat request.
+    let ipad_key = format!("p256:{}", "1".repeat(64));
+    let ipad = enroll(&rig, &ipad_key, &["work"]).await;
     let ipad_id = ipad["device_id"].as_str().expect("ipad id").to_owned();
     let android = enroll(&rig, "tailscale:nAndroid", &["work"]).await;
     let android_id = android["device_id"]
@@ -1005,7 +1016,7 @@ async fn enrolled_remote_device_screen_custody_invariants_and_revocation() {
         .to_owned();
 
     // Enrolled iPad can read seats and diagnostics status in its enrolled context.
-    rig.present("tailscale:nIPad", Some(LOGIN));
+    rig.present(&ipad_key, Some(LOGIN));
     let (status, roster) = remote(&rig, "GET", "/v1/devices/seats", &work, None).await;
     assert_eq!(status, 200, "{roster}");
     assert_eq!(roster["local"]["remote_client"], json!(true));
@@ -1057,6 +1068,9 @@ async fn enrolled_remote_device_screen_custody_invariants_and_revocation() {
         "/v1/devices/focus",
         "/v1/devices/permission",
         "/v1/devices/presleep",
+        "/v1/devices/seat/grant",
+        "/v1/devices/seat/revoke",
+        "/v1/devices/seat/pair",
     ] {
         let (status, refused) = remote(&rig, "POST", path, &work, Some(&empty)).await;
         assert_eq!(
@@ -1065,6 +1079,28 @@ async fn enrolled_remote_device_screen_custody_invariants_and_revocation() {
             "{path}: {refused}"
         );
     }
+
+    // A remote client never clears a lockdown, and engages one only signed by its own key.
+    for body in [json!({ "locked": false }), json!({ "locked": true })] {
+        let (status, refused) = remote(
+            &rig,
+            "POST",
+            "/v1/devices/seat/lockdown",
+            &work,
+            Some(&body),
+        )
+        .await;
+        assert_eq!(
+            (status, reason(&refused)),
+            (403, "SW_CLIENT_DEVICE_FORBIDDEN"),
+            "{body}: {refused}"
+        );
+    }
+    let (status, refused) = remote(&rig, "GET", "/v1/devices/seat/list", &work, None).await;
+    assert_eq!(
+        (status, reason(&refused)),
+        (403, "SW_CLIENT_DEVICE_FORBIDDEN")
+    );
 
     // Screen start from remote client MUST provide both v2 pins, spki_der_sha256_v2, and viewer_dials_host.
     let ctrl_pin = "a".repeat(64);
@@ -1131,8 +1167,25 @@ async fn enrolled_remote_device_screen_custody_invariants_and_revocation() {
         );
     }
 
-    // Valid v2 self-target screen start succeeds and binds owner_client_device_id to iPad.
-    let valid_v2 = json!({
+    // A well-formed v2 start without a signed seat_request by the device's own key is the
+    // confused-deputy shape (G2) and is refused before the coordinator sees it.
+    let seat_request = |key: &str| {
+        json!({
+            "version": 1,
+            "controller_key_id": key,
+            "controller_spki_b64": "AAAA",
+            "target_daemon": "local",
+            "target_seat": "host",
+            "requested_caps": { "view": true, "input": true },
+            "viewer_vo_pin": ctrl_pin,
+            "viewer_vi_pin": media_pin,
+            "nonce": "c".repeat(32),
+            "issued_at_unix_s": 1_796_840_000,
+            "expires_at_unix_s": 1_796_840_060,
+            "signature_b64": "AAAA",
+        })
+    };
+    let mut valid_v2 = json!({
         "peer": "local",
         "source_mode": "display",
         "allow_input": true,
@@ -1141,6 +1194,31 @@ async fn enrolled_remote_device_screen_custody_invariants_and_revocation() {
         "pin_scheme": "spki_der_sha256_v2",
         "direction": "viewer_dials_host",
     });
+    for request in [
+        None,
+        Some(seat_request(&format!("p256:{}", "2".repeat(64)))),
+    ] {
+        let mut unsigned = valid_v2.clone();
+        if let Some(request) = request {
+            unsigned["seat_request"] = request;
+        }
+        let (status, refused) = remote(
+            &rig,
+            "POST",
+            "/v1/devices/screen/start",
+            &work,
+            Some(&unsigned),
+        )
+        .await;
+        assert_eq!(
+            (status, reason(&refused)),
+            (403, "SW_SEAT_REQUEST_REQUIRED"),
+            "{refused}"
+        );
+    }
+
+    // Valid v2 self-target screen start succeeds and binds owner_client_device_id to iPad.
+    valid_v2["seat_request"] = seat_request(&ipad_key);
     let (status, started) = remote(
         &rig,
         "POST",
@@ -1152,6 +1230,36 @@ async fn enrolled_remote_device_screen_custody_invariants_and_revocation() {
     assert_eq!(status, 200, "{started}");
     assert_eq!(started["owner_client_device_id"], json!(ipad_id));
     let ipad_sid = started["session_id"].as_str().expect("ipad sid").to_owned();
+
+    // A device enrolled under a legacy carrier key (Android, `tailscale:`) may present a
+    // request by a P-256 controller this host enrolled; the target verifies its signature.
+    rig.present("tailscale:nAndroid", Some(LOGIN));
+    let mut by_enrolled = valid_v2.clone();
+    by_enrolled["seat_request"] = seat_request(&enrolled_controller_key());
+    let (status, android_started) = remote(
+        &rig,
+        "POST",
+        "/v1/devices/screen/start",
+        &work,
+        Some(&by_enrolled),
+    )
+    .await;
+    assert_eq!(status, 200, "{android_started}");
+    assert_eq!(android_started["owner_client_device_id"], json!(android_id));
+    let android_sid = android_started["session_id"]
+        .as_str()
+        .expect("sid")
+        .to_owned();
+    let (status, _) = remote(
+        &rig,
+        "POST",
+        "/v1/devices/screen/stop",
+        &work,
+        Some(&json!({ "session_id": android_sid })),
+    )
+    .await;
+    assert_eq!(status, 200);
+    rig.present(&ipad_key, Some(LOGIN));
 
     // iPad cannot stop without session_id, nor stop the local desktop's session.
     let (status, refused) =
@@ -1190,7 +1298,7 @@ async fn enrolled_remote_device_screen_custody_invariants_and_revocation() {
     );
 
     // iPad CAN stop its own session cleanly.
-    rig.present("tailscale:nIPad", Some(LOGIN));
+    rig.present(&ipad_key, Some(LOGIN));
     let (status, stopped) = remote(
         &rig,
         "POST",

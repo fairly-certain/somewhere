@@ -78,6 +78,7 @@ pub(crate) fn spawn_if_configured(
     federation: Arc<Federation>,
     client_devices: Arc<ClientDeviceStore>,
     transport: Transport,
+    clock: Arc<dyn sw_compute::Clock>,
     mut stopped: watch::Receiver<bool>,
 ) {
     let config = match IrohCarrierConfig::from_env(state_dir) {
@@ -101,6 +102,15 @@ pub(crate) fn spawn_if_configured(
         };
         let client_devices_dyn: Arc<dyn ClientDevices> =
             Arc::clone(&client_devices) as Arc<dyn ClientDevices>;
+        let device_seats = transport.device_seats();
+        // Hardware-anchored P-256 controllers redeem a pairing and prove their key per request.
+        let p256_clients = device_seats
+            .clone()
+            .map(|seats| sw_federation_iroh::P256ClientMode {
+                redeem: sw_transport::seat_redeem_app(&transport),
+                spki: Arc::new(move |key_id: &str| seats.controller_spki(key_id)),
+                now: Arc::new(move || clock.now().as_second()),
+            });
         let remote_client_router = sw_transport::remote_client_app(transport, client_devices_dyn);
         let owner_grants = Arc::new(PeerOwnerGrants::new());
         let options = CarrierOptions {
@@ -111,6 +121,7 @@ pub(crate) fn spawn_if_configured(
                 ..SovereignEndpointConfig::default()
             },
             max_streams_per_peer: config.max_streams_per_peer,
+            p256_clients,
         };
         let carrier = match IrohCarrier::start(
             options,
@@ -131,6 +142,11 @@ pub(crate) fn spawn_if_configured(
             endpoint_id = %carrier.endpoint_id(),
             "iroh.carrier_started"
         );
+        if let Some(seats) = device_seats {
+            seats.attach(sw_transport::SeatAttachment::IrohEndpoint(
+                carrier.endpoint_id().to_string(),
+            ));
+        }
         let _ = stopped.wait_for(|s| *s).await;
         carrier.shutdown().await;
     });

@@ -372,10 +372,14 @@ pub(super) fn normalize_screen_source_mode(raw: &str) -> Result<&'static str, Ef
         "display" => Ok("display"),
         "virtual" => Ok("virtual"),
         "synthetic" => Ok("synthetic"),
+        // The host picks: its display when one is attached, else a virtual one.
+        "auto" => Ok("auto"),
         other => Err(fail(
             Code::Failed,
             "SW_INTENT_ARGUMENTS",
-            format!("invalid screen source_mode {other:?} (expected display|virtual|synthetic)"),
+            format!(
+                "invalid screen source_mode {other:?} (expected auto|display|virtual|synthetic)"
+            ),
         )),
     }
 }
@@ -470,6 +474,8 @@ pub(super) struct HostedScreenLink {
     pub(super) session_id: String,
     pub(super) viewer_node_id: String,
     pub(super) owner_client_device_id: Option<String>,
+    /// The verified P-256 controller whose grant admitted this session, if a device's.
+    pub(super) controller_key_id: Option<String>,
     pub(super) generation: u64,
     pub(super) pending: bool,
 }

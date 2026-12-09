@@ -33,6 +33,7 @@ use crate::devices_auth::{
 };
 use crate::errors;
 use crate::guard::Caller;
+use crate::seat_wire::{IrohMediaEndpointsWire, SeatAdminOp, SeatSessionRequestWire};
 use crate::server::Transport;
 use crate::views;
 
@@ -53,6 +54,14 @@ pub struct ScreenStartParams {
     /// Populated exclusively by transport from `Caller::remote_client().device_id`;
     /// `None` for the local socket owner. Never parsed from client JSON.
     pub owner_client_device_id: Option<String>,
+    /// The seat asked for: `host` (the default) or `machine:<provider>/<name>`.
+    pub seat: Option<String>,
+    /// The controller's signed request; required of an enrolled remote client device.
+    pub seat_request: Option<SeatSessionRequestWire>,
+    /// The viewer's `iroh` media endpoints for an off-LAN, off-tailnet session.
+    pub viewer_iroh: Option<IrohMediaEndpointsWire>,
+    /// Populated exclusively by transport from `Caller::remote_client().device_key`.
+    pub controller_key_id: Option<String>,
 }
 
 /// Composition-root hook backing `/v1/devices/*`.
@@ -112,6 +121,42 @@ pub trait DeviceSeats: Send + Sync + std::fmt::Debug {
     /// Whether a run under a grant with `ceiling` may read the diagnostic projection.
     fn allows_delegated_diagnostics(&self, ceiling: &str) -> bool {
         is_diagnostic_delegation_ceiling(ceiling)
+    }
+
+    /// Seat access administration, pairing and lockdown (`/v1/devices/seat/*`).
+    fn seat_admin(&self, op: SeatAdminOp) -> EffectFuture<'_, Result<Value, EffectError>> {
+        drop(op);
+        Box::pin(async { Err(crate::devices_seat::unsupported()) })
+    }
+
+    /// The enrolled SubjectPublicKeyInfo (Base64) of the controller `key_id`, if any.
+    fn controller_spki(&self, key_id: &str) -> Option<String> {
+        let _ = key_id;
+        None
+    }
+
+    /// Hands the coordinator what the composition root wires after it: the client devices a
+    /// redemption enrols into, and the carriers' identities a pairing URI names.
+    fn attach(&self, attachment: SeatAttachment) {
+        drop(attachment);
+    }
+}
+
+/// What [`DeviceSeats::attach`] hands the coordinator.
+#[derive(Clone)]
+pub enum SeatAttachment {
+    /// The client device store a redemption enrols into, and the person it enrols for.
+    ClientDevices(Arc<dyn crate::ClientDevices>, sw_kernel::Principal),
+    /// This daemon's `iroh` endpoint ID, once the sovereign carrier binds.
+    IrohEndpoint(String),
+}
+
+impl std::fmt::Debug for SeatAttachment {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ClientDevices(_, p) => write!(f, "ClientDevices({p})"),
+            Self::IrohEndpoint(id) => write!(f, "IrohEndpoint({id})"),
+        }
     }
 }
 
@@ -177,8 +222,8 @@ struct PermissionRequest {
 #[serde(deny_unknown_fields)]
 struct ScreenStartRequest {
     peer: String,
-    #[serde(default = "default_display_source")]
-    source_mode: String,
+    #[serde(default)]
+    source_mode: Option<String>,
     #[serde(default)]
     allow_input: bool,
     #[serde(default)]
@@ -195,13 +240,19 @@ struct ScreenStartRequest {
     control_candidates: Vec<Value>,
     #[serde(default)]
     media_candidates: Vec<Value>,
+    #[serde(default)]
+    seat: Option<String>,
+    #[serde(default)]
+    seat_request: Option<SeatSessionRequestWire>,
+    #[serde(default)]
+    viewer_iroh: Option<IrohMediaEndpointsWire>,
 }
 
 impl From<ScreenStartRequest> for ScreenStartParams {
     fn from(req: ScreenStartRequest) -> Self {
         Self {
             peer: req.peer,
-            source_mode: req.source_mode,
+            source_mode: req.source_mode.unwrap_or_else(default_display_source),
             allow_input: req.allow_input,
             viewer_node_id: req.viewer_node_id,
             viewer_media_node_id: req.viewer_media_node_id,
@@ -211,6 +262,10 @@ impl From<ScreenStartRequest> for ScreenStartParams {
             control_candidates: req.control_candidates,
             media_candidates: req.media_candidates,
             owner_client_device_id: None,
+            seat: req.seat,
+            seat_request: req.seat_request,
+            viewer_iroh: req.viewer_iroh,
+            controller_key_id: None,
         }
     }
 }
@@ -398,14 +453,34 @@ async fn post_screen_start(
         Ok(r) => r,
         Err(e) => return bad_request(format!("invalid device screen start request: {e}")),
     };
+    // A remote client that names no source mode gets `auto`: the host picks display or virtual.
+    let omitted_source = req.source_mode.is_none();
     let mut params = ScreenStartParams::from(req);
-    if let Some(resp) = validate_remote_screen_start(&caller, &params) {
+    if omitted_source && caller.is_remote_client() {
+        "auto".clone_into(&mut params.source_mode);
+    }
+    let seats = routes.device_seats.clone();
+    let enrolled = move |key: &str| {
+        seats
+            .as_ref()
+            .is_some_and(|s| s.controller_spki(key).is_some())
+    };
+    if let Some(resp) = validate_remote_screen_start(&caller, &params, &enrolled) {
         return resp;
     }
     let Some(device_seats) = &routes.device_seats else {
         return not_configured();
     };
     params.owner_client_device_id = caller.remote_client().map(|rc| rc.device_id.clone());
+    // The controller key the target verifies: the device's own, or the enrolled P-256 key a
+    // legacy-keyed device presented a request from.
+    params.controller_key_id = caller.remote_client().and_then(|rc| {
+        let claimed = params
+            .seat_request
+            .as_ref()
+            .and_then(|r| r.claimed_key_id());
+        claimed.or_else(|| Some(rc.device_key.clone()))
+    });
     match device_seats.screen_start(params).await {
         Ok(val) => ok_json(val),
         Err(err) => refusal_response(&routes.daemon, err),
@@ -600,8 +675,9 @@ pub(crate) fn router(daemon: Daemon, device_seats: Option<Arc<dyn DeviceSeats>>)
         .route("/v1/devices/status", get(get_status))
         .route("/v1/devices/screen/start", post(post_screen_start))
         .route("/v1/devices/screen/stop", post(post_screen_stop))
-        .with_state(routes);
-    local_only.merge(screen_and_roster)
+        .with_state(routes.clone());
+    let seat = crate::devices_seat::router(routes.daemon.clone(), routes.device_seats.clone());
+    local_only.merge(screen_and_roster).merge(seat)
 }
 
 #[cfg(test)]
@@ -645,7 +721,7 @@ mod tests {
         let req: ScreenStartRequest =
             serde_json::from_str(r#"{"peer":"dmn_peer1"}"#).expect("defaults");
         assert_eq!(req.peer, "dmn_peer1");
-        assert_eq!(req.source_mode, "display");
+        assert!(req.source_mode.is_none());
         assert!(!req.allow_input);
         assert!(req.viewer_node_id.is_none());
 
@@ -653,7 +729,7 @@ mod tests {
             r#"{"peer":"dmn_peer1","source_mode":"virtual","allow_input":true,"viewer_node_id":"abcd"}"#,
         )
         .expect("full");
-        assert_eq!(full.source_mode, "virtual");
+        assert_eq!(full.source_mode.as_deref(), Some("virtual"));
         assert!(full.allow_input);
         assert_eq!(full.viewer_node_id.as_deref(), Some("abcd"));
 

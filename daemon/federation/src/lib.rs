@@ -54,6 +54,7 @@ pub mod seat;
 mod server;
 pub mod store;
 pub mod sync;
+pub mod tailnet_clients;
 mod tls;
 pub mod tunnel;
 mod tunnel_client;
@@ -63,10 +64,8 @@ pub mod wire;
 pub use hints::HINTS;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::SocketAddr;
 use std::sync::Arc;
 
-use axum::serve::ListenerExt as _;
 use jiff::{SignedDuration, Timestamp};
 use sw_core::{Composer, Daemon, DaemonSlot};
 use sw_kernel::{Code, DaemonId, EffectError};
@@ -212,6 +211,7 @@ pub struct Federation {
     preview_backend: std::sync::OnceLock<Arc<dyn tunnel::PeerPreviewBackend>>,
     seat_backend: std::sync::OnceLock<Arc<dyn seat::PeerSeatBackend>>,
     revocation_hooks: carrier::RevokeHooks,
+    tailnet_clients: std::sync::OnceLock<tailnet_clients::TailnetClientApp>,
 }
 
 impl Federation {
@@ -243,7 +243,19 @@ impl Federation {
             preview_backend: std::sync::OnceLock::new(),
             seat_backend: std::sync::OnceLock::new(),
             revocation_hooks: carrier::RevokeHooks::default(),
+            tailnet_clients: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Serves enrolled client devices on the tailnet listener beside the peer routes (G3);
+    /// set before [`serve`] starts, once.
+    pub fn set_tailnet_client_app(&self, app: tailnet_clients::TailnetClientApp) {
+        let _ = self.tailnet_clients.set(app);
+    }
+
+    /// The SHA-256 of the tailnet listener's certificate public key, while it holds one.
+    pub fn tailnet_tls_spki_sha256(&self) -> Option<String> {
+        self.listener.tls_spki_sha256()
     }
 
     /// Attaches the composition-root preview & TCP tunnel backend served on `/v1/peers/preview`
@@ -681,7 +693,8 @@ pub async fn serve_gated(
             stop.clone(),
         ));
     }
-    let mut app = carrier::peer_app(federation);
+    let clients = federation.tailnet_clients.get().cloned();
+    let mut app = carrier::peer_app_with_clients(federation, clients);
     if let Some(gate) = gate {
         app = app.layer(axum::middleware::from_fn(
             move |request: axum::extract::Request, next: axum::middleware::Next| {
@@ -693,10 +706,11 @@ pub async fn serve_gated(
             },
         ));
     }
+    let app = app.layer(axum::middleware::from_fn(tailnet_clients::bind_connection));
     let mut stopped = stop;
     let served = axum::serve(
-        incoming.tap_io(|_| {}),
-        app.into_make_service_with_connect_info::<SocketAddr>(),
+        incoming,
+        app.into_make_service_with_connect_info::<tailnet_clients::TailnetConnection>(),
     )
     .with_graceful_shutdown(async move {
         let _ = stopped.wait_for(|s| *s).await;

@@ -30,6 +30,7 @@ pub mod client_devices;
 pub mod context;
 mod devices;
 mod devices_auth;
+pub mod devices_seat;
 pub mod errors;
 pub mod export;
 pub mod extract;
@@ -46,6 +47,8 @@ pub mod peer_routes;
 mod preview;
 pub mod remote_client;
 pub mod routes;
+pub mod seat_crypto;
+pub mod seat_wire;
 mod server;
 mod server_ops;
 pub mod stream;
@@ -60,8 +63,9 @@ pub use client_devices::{ClientDevices, EnrollClientDeviceRequest, EnrolledClien
 pub use context::{AllowedContexts, CONTEXT_HEADER, ExplicitContext};
 pub use devices::{
     DEVICES_STATUS_VIEW, DIAGNOSTIC_DELEGATION_CEILINGS, DeviceSeats, HEADER_DEVICE_SCOPE,
-    SCOPE_DIAGNOSTICS_READ, ScreenStartParams, is_diagnostic_delegation_ceiling,
+    SCOPE_DIAGNOSTICS_READ, ScreenStartParams, SeatAttachment, is_diagnostic_delegation_ceiling,
 };
+pub use devices_seat::seat_redeem_app;
 pub use fast::{FastAnswer, FastCall, FastReads};
 pub use guard::{Caller, Connection, Owner, Peer, RemoteClient};
 pub use host_tailscale::HostTailscale;

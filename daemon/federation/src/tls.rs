@@ -45,6 +45,16 @@ pub(crate) struct Certificates {
 }
 
 impl Certificates {
+    /// The lowercase hex SHA-256 of the served certificate's SubjectPublicKeyInfo DER: the
+    /// pin a pairing URI hands a controller (`tls_pin`).
+    pub(crate) fn spki_sha256(&self) -> Option<String> {
+        use sha2::Digest as _;
+        let current = self.current.read().ok()?.clone()?;
+        let spki = current.key.public_key()?;
+        let digest = sha2::Sha256::digest(spki.as_ref());
+        Some(digest.iter().map(|b| format!("{b:02x}")).collect())
+    }
+
     /// Replaces the certificate new handshakes are given.
     pub(crate) fn set(&self, key: CertifiedKey) {
         if let Ok(mut current) = self.current.write() {

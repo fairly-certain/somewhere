@@ -20,7 +20,7 @@ use sw_kernel::{Code, EffectError};
 
 use super::devices::Coordinator;
 use super::devices::sanitize;
-use super::devices_agent::{HostedScreenLink, ViewedScreenLink, fail, locked, peer_display_name};
+use super::devices_agent::{HostedScreenLink, ViewedScreenLink, fail, locked};
 
 impl Coordinator {
     pub(super) async fn stop_agent_screen_best_effort(&self, session_id: &str) {
@@ -142,18 +142,16 @@ impl Coordinator {
         caller: PeerSeatCaller,
         mut offer: Value,
     ) -> Result<Value, EffectError> {
-        if !self.is_authorized_caller(&caller) {
-            let label = peer_display_name(&caller.peer);
-            return Err(fail(
-                Code::DecisionDenied,
-                "SW_DEVICE_GRANT_REQUIRED",
-                format!(
-                    "peer {label} ({}) is not under the same Tailscale login and has no explicit screen-sharing grant in {}",
-                    caller.peer.daemon,
-                    self.grants_path.display()
-                ),
-            ));
-        }
+        // G1 + G2: a target-local grant (the controller's own, when it signed a request, or
+        // the relaying daemon's) admits the offer; the same login no longer does.
+        let admission = self.admit_screen_offer(&caller, &mut offer)?;
+        tracing::info!(
+            peer = %caller.peer.daemon,
+            grant = %admission.grant.grant_id,
+            controller = ?admission.controller_key_id,
+            input = admission.effective.input,
+            "seat.screen: offer admitted by a target-local grant"
+        );
         // Fail closed before plugged-in-agent sees the offer: under `host_dials_viewer` the
         // host dials these candidates, so loopback or metadata addresses must never survive.
         let more = self.federation.peer_tailscale_ips(&caller.peer).await;
@@ -202,6 +200,7 @@ impl Coordinator {
                 session_id: session_id.clone(),
                 viewer_node_id: viewer_pin,
                 owner_client_device_id: None,
+                controller_key_id: admission.controller_key_id.clone(),
                 generation,
                 pending: true,
             });
@@ -244,16 +243,9 @@ impl Coordinator {
         caller: PeerSeatCaller,
         session_id: String,
     ) -> Result<Value, EffectError> {
-        if !self.is_authorized_caller(&caller) {
-            return Err(fail(
-                Code::DecisionDenied,
-                "SW_DEVICE_GRANT_REQUIRED",
-                format!(
-                    "peer {} is not authorized to stop this screen-sharing session",
-                    caller.peer.daemon
-                ),
-            ));
-        }
+        // Exact ownership of the live session is proof enough to stop it: a relaying daemon
+        // that carried a controller's signed request (G2) holds no daemon grant of its own
+        // here. A caller that owns nothing still needs an explicit daemon grant.
         let _host_guard = self.screen_host_lock.lock().await;
 
         let (has_hosted_slot, matched_gen) = {
@@ -296,6 +288,12 @@ impl Coordinator {
                     ));
                 }
                 None => {
+                    if !self.is_authorized_caller(&caller) {
+                        return Err(super::devices::seat_model::grant_required(
+                            &format!("peer daemon {}", caller.peer.daemon),
+                            super::devices::seat_model::HOST_SEAT,
+                        ));
+                    }
                     return Ok(json!({
                         "kind": "ok",
                         "message": "Screen session already inactive",

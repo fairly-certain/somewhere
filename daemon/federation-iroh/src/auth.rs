@@ -171,6 +171,8 @@ pub struct CarrierAuthorizer {
     federation: Arc<Federation>,
     client_devices: Option<Arc<dyn ClientDevices>>,
     owner_grants: Arc<PeerOwnerGrants>,
+    /// Admit an unenrolled `sw-client/1` endpoint whose requests prove a P-256 controller.
+    p256_clients: bool,
 }
 
 impl std::fmt::Debug for CarrierAuthorizer {
@@ -194,7 +196,16 @@ impl CarrierAuthorizer {
             federation,
             client_devices,
             owner_grants,
+            p256_clients: false,
         }
+    }
+
+    /// Admits `sw-client/1` endpoints that are not themselves enrolled, so P-256 controllers
+    /// can redeem a pairing and prove their key per request ([`crate::p256_client`]).
+    #[must_use]
+    pub fn with_p256_clients(mut self, enabled: bool) -> Self {
+        self.p256_clients = enabled;
+        self
     }
 
     /// Returns the underlying federation handle.
@@ -484,6 +495,13 @@ impl EndpointHooks for CarrierAuthorizer {
         } else if alpn == ALPN_SW_CLIENT_V1 {
             match self.authorize_client_stream(remote_id, None).await {
                 Ok(_) => AfterHandshakeOutcome::Accept,
+                Err(refusal)
+                    if self.p256_clients
+                        && refusal.reason
+                            == sw_transport::client_devices::SW_CLIENT_DEVICE_UNKNOWN =>
+                {
+                    AfterHandshakeOutcome::Accept
+                }
                 Err(refusal) => refusal.into_handshake_reject(),
             }
         } else {

@@ -304,6 +304,7 @@ impl TestDaemon {
             CarrierOptions {
                 endpoint: SovereignEndpointConfig::loopback_server(),
                 max_streams_per_peer,
+                ..CarrierOptions::default()
             },
             Arc::clone(&fed),
             Some(Arc::clone(&client_devices)),

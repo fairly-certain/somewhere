@@ -10,6 +10,8 @@ use super::super::devices::sanitize::{
     self, DirectScreenOfferParams, HOST_DIALS_VIEWER, VIEWER_DIALS_HOST,
 };
 use super::super::devices::sanitize_self;
+use super::super::devices::seat_authz::SeatAdmission;
+use super::super::devices::{seat_iroh, seat_model};
 use super::super::devices_agent::{
     HostedScreenLink, ScreenSpec, ViewedScreenLink, agent_screen_offer, fail, generate_session_id,
     locked, peer_display_name, select_enrolled_peer,
@@ -35,9 +37,22 @@ impl Coordinator {
         params: ScreenStartParams,
     ) -> Result<Value, EffectError> {
         let spec = ScreenSpec::parse(&params)?;
+        let seat = seat_model::normalize_seat(params.seat.as_deref())?;
+        let viewer_iroh = params
+            .viewer_iroh
+            .as_ref()
+            .map(seat_iroh::sanitize_iroh)
+            .transpose()
+            .map_err(|e| seat_model::args(e.message))?;
+        let viewer_iroh = viewer_iroh.map(|i| serde_json::to_value(i).unwrap_or(Value::Null));
         if self.is_self_target(&params.peer) {
-            return self.screen_start_self_impl(params, spec).await;
+            return self
+                .screen_start_self_impl(params, spec, &seat, viewer_iroh)
+                .await;
         }
+        // G2: a remote client device's session is relayed only with its own signed request,
+        // which the target verifies against its own grants.
+        let relayed_request = self.relayed_seat_request(&params)?;
 
         let _view_guard = self.screen_view_lock.lock().await;
         let agent_owned = spec.viewer_node_id.is_none();
@@ -85,9 +100,18 @@ impl Coordinator {
 
         let peer_label = peer_display_name(&target);
         let session_id = generate_session_id("screen-");
-        let (offer, binding_token, expires_at_unix_s) = self
+        let (mut offer, binding_token, expires_at_unix_s) = self
             .prepare_screen_offer(&session_id, &target.daemon, &peer_label, &spec, &params)
             .await?;
+        if let Some(obj) = offer.as_object_mut() {
+            drop(obj.insert("seat".into(), json!(seat)));
+            if let Some(request) = relayed_request {
+                drop(obj.insert("seat_request".into(), request));
+            }
+            if let Some(iroh) = viewer_iroh {
+                drop(obj.insert(seat_iroh::IROH_FIELD.into(), iroh));
+            }
+        }
 
         let peer_answer = match self
             .federation
@@ -189,7 +213,9 @@ impl Coordinator {
     async fn screen_start_self_impl(
         &self,
         params: ScreenStartParams,
-        spec: ScreenSpec,
+        mut spec: ScreenSpec,
+        seat: &str,
+        viewer_iroh: Option<Value>,
     ) -> Result<Value, EffectError> {
         let Some(viewer_node_id) = spec.viewer_node_id.as_deref() else {
             return Err(fail(
@@ -214,6 +240,16 @@ impl Coordinator {
                     spec.direction
                 ),
             ));
+        }
+
+        // A remote controller device reaches this host's own seat only through its own signed
+        // request and an active device grant here; the grant clamps its input.
+        let admission = self.admit_self_target(&params, &spec, seat)?;
+        if let Some(admission) = &admission
+            && !admission.effective.input
+        {
+            spec.allow_input = false;
+            spec.permissions = "view_only";
         }
 
         let _host_guard = self.screen_host_lock.lock().await;
@@ -252,7 +288,7 @@ impl Coordinator {
             .map_or_else(|| local_label.clone(), |id| format!("client:{id}"));
         let session_id = generate_session_id("screen-");
         let now_unix_s = u64::try_from(self.clock.now().as_second()).unwrap_or(0);
-        let (offer, binding_token) =
+        let (mut offer, binding_token) =
             sanitize::build_direct_screen_offer(&DirectScreenOfferParams {
                 session_id: &session_id,
                 viewer_node_id,
@@ -267,6 +303,9 @@ impl Coordinator {
                 media_candidates: &[],
                 now_unix_s,
             });
+        if let (Some(iroh), Some(obj)) = (viewer_iroh, offer.as_object_mut()) {
+            drop(obj.insert(seat_iroh::IROH_FIELD.into(), iroh));
+        }
         let expires_at_unix_s = now_unix_s.saturating_add(sanitize::SCREEN_OFFER_TTL_SECS);
 
         let generation = self.next_screen_generation();
@@ -282,6 +321,7 @@ impl Coordinator {
                 session_id: session_id.clone(),
                 viewer_node_id: viewer_node_id.to_owned(),
                 owner_client_device_id: params.owner_client_device_id.clone(),
+                controller_key_id: admission.and_then(|a| a.controller_key_id),
                 generation,
                 pending: true,
             });
@@ -360,6 +400,78 @@ impl Coordinator {
             "viewer_grant": viewer_grant,
             "message": format!("Screen sharing ready with {local_label}"),
         }))
+    }
+
+    /// The signed request a remote client device's relayed session carries, refused when
+    /// absent, when it names another key than the device's own, or while this host is locked
+    /// down. A local caller relays none and the target holds this daemon to its own grant.
+    fn relayed_seat_request(
+        &self,
+        params: &ScreenStartParams,
+    ) -> Result<Option<Value>, EffectError> {
+        if params.owner_client_device_id.is_none() && params.controller_key_id.is_none() {
+            return Ok(params
+                .seat_request
+                .as_ref()
+                .and_then(|r| serde_json::to_value(r).ok()));
+        }
+        if self.seat.store.is_locked_down() {
+            return Err(seat_model::lockdown_active());
+        }
+        let request = params.seat_request.as_ref().ok_or_else(|| {
+            fail(
+                Code::DecisionDenied,
+                "SW_SEAT_REQUEST_REQUIRED",
+                "a remote client device's session needs its signed seat_request",
+            )
+        })?;
+        if request.claimed_key_id() != params.controller_key_id {
+            return Err(fail(
+                Code::DecisionDenied,
+                "SW_SEAT_REQUEST_REQUIRED",
+                "the seat_request is signed by another key than the client device's own",
+            ));
+        }
+        serde_json::to_value(request)
+            .map(Some)
+            .map_err(|e| fail(Code::Failed, "SW_SEAT_REQUEST_INVALID", e.to_string()))
+    }
+
+    /// A remote client's self-target admission; `None` for the local socket's owner.
+    fn admit_self_target(
+        &self,
+        params: &ScreenStartParams,
+        spec: &ScreenSpec,
+        seat: &str,
+    ) -> Result<Option<SeatAdmission>, EffectError> {
+        if params.owner_client_device_id.is_none() && params.controller_key_id.is_none() {
+            return Ok(None);
+        }
+        let request = params.seat_request.as_ref().ok_or_else(|| {
+            fail(
+                Code::DecisionDenied,
+                "SW_SEAT_REQUEST_REQUIRED",
+                "a remote client device needs its signed seat_request to view this host",
+            )
+        })?;
+        if params.controller_key_id.is_some()
+            && request.claimed_key_id() != params.controller_key_id
+        {
+            return Err(fail(
+                Code::DecisionDenied,
+                "SW_SEAT_REQUEST_REQUIRED",
+                "the seat_request is signed by another key than the client device's own",
+            ));
+        }
+        self.admit_device_request(
+            request,
+            seat,
+            spec.viewer_node_id.as_deref(),
+            spec.viewer_media_node_id.as_deref(),
+            params.permissions.as_deref(),
+            true,
+        )
+        .map(Some)
     }
 
     async fn rollback_started_view(

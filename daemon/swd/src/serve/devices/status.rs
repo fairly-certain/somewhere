@@ -127,7 +127,15 @@ impl Coordinator {
             policy: self.remediation_policy,
             draining_peers,
         };
-        Ok(project(&snapshot, &context))
+        let mut out = project(&snapshot, &context);
+        if let Some(obj) = out.as_object_mut() {
+            drop(obj.insert(
+                "seat_locked_down".into(),
+                json!(self.seat.store.is_locked_down()),
+            ));
+            drop(obj.insert("relay_descriptor".into(), json!(self.seat.relay)));
+        }
+        Ok(out)
     }
 
     /// `POST /v1/devices/presleep`: a best-effort goodbye to every enrolled peer, or a wake.

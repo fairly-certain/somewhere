@@ -63,12 +63,25 @@ impl RevokeHooks {
 /// verified identity; requests without one fall back to Tailscale `LocalApi::whois` via
 /// `ConnectInfo<SocketAddr>`.
 pub fn peer_app(federation: Arc<Federation>) -> Router {
+    peer_app_with_clients(federation, None)
+}
+
+/// [`peer_app`], with the tailnet listener's client devices served as its fallback (G3) under
+/// the same `whois` evidence layer.
+pub(crate) fn peer_app_with_clients(
+    federation: Arc<Federation>,
+    clients: Option<crate::tailnet_clients::TailnetClientApp>,
+) -> Router {
     let fed_for_evidence = federation.clone();
-    sw_transport::peer_routes::peer_router(PeerRoutes::new(federation.clone()))
+    let routes = sw_transport::peer_routes::peer_router(PeerRoutes::new(federation.clone()))
         .merge(crdt::peer_sync_router(federation.clone()))
         .merge(tunnel::peer_tunnel_router(federation.clone()))
-        .merge(seat::peer_seat_router(federation))
-        .fallback(crate::unknown_route)
+        .merge(seat::peer_seat_router(federation));
+    let routes = match clients {
+        Some(clients) => routes.fallback_service(crate::tailnet_clients::client_router(clients)),
+        None => routes.fallback(crate::unknown_route),
+    };
+    routes
         .layer(axum::middleware::from_fn(peer_context::with_peer_context))
         .layer(axum::middleware::from_fn_with_state(
             fed_for_evidence,

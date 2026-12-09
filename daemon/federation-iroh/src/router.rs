@@ -36,6 +36,7 @@ use tokio::task::JoinSet;
 
 use crate::auth::CarrierAuthorizer;
 use crate::io::QuicBiStream;
+use crate::p256_client::{P256ClientMode, serve_p256_client_http_stream};
 use crate::registry::{ConnectionRegistry, ConnectionSubject};
 use crate::tunnel::{PeerStreamQuotas, TUNNEL_STREAM_MAGIC, handle_quic_tunnel_stream};
 use crate::{
@@ -44,7 +45,8 @@ use crate::{
 };
 
 const STREAM_PEEK_TIMEOUT: Duration = Duration::from_secs(5);
-const SYNTHETIC_REMOTE_ADDR: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+pub(crate) const SYNTHETIC_REMOTE_ADDR: SocketAddr =
+    SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
 
 /// Serves incoming `iroh` connections across `sw-hello/1`, `sw-peers/1`, and `sw-client/1`
 /// until `stop` becomes `true`.
@@ -55,6 +57,7 @@ pub struct IrohCarrierRouter {
     quotas: Arc<PeerStreamQuotas>,
     peer_router: Router,
     remote_client_router: Option<Router>,
+    p256_clients: Option<P256ClientMode>,
 }
 
 impl std::fmt::Debug for IrohCarrierRouter {
@@ -86,7 +89,22 @@ impl IrohCarrierRouter {
             quotas,
             peer_router,
             remote_client_router,
+            p256_clients: None,
         }
+    }
+
+    /// Serves P-256 controllers on `sw-client/1` whose endpoint is not itself enrolled: the
+    /// pairing redemption, and requests channel-bound to the connection's TLS exporter.
+    #[must_use]
+    pub fn with_p256_clients(mut self, mode: Option<P256ClientMode>) -> Self {
+        self.p256_clients = mode;
+        self
+    }
+
+    /// Whether a refused `sw-client/1` endpoint may still speak as a P-256 controller.
+    fn p256_fallback(&self, refusal: &crate::auth::AuthRefusal) -> bool {
+        self.p256_clients.is_some()
+            && refusal.reason == sw_transport::client_devices::SW_CLIENT_DEVICE_UNKNOWN
     }
 
     /// Runs the accept loop on `endpoint` until `stop` signals `true` or the endpoint closes.
@@ -194,6 +212,11 @@ impl IrohCarrierRouter {
                     device_id: device.device_id,
                     device_key: device.device_key,
                 },
+                // Each request proves its controller key; the guard looks it up every time.
+                Err(refusal) if self.p256_fallback(&refusal) => ConnectionSubject::ClientDevice {
+                    device_id: format!("p256-controller:{remote_id}"),
+                    device_key: String::new(),
+                },
                 Err(refusal) => {
                     conn.close(refusal.quic_code, refusal.message.as_bytes());
                     return;
@@ -204,6 +227,15 @@ impl IrohCarrierRouter {
             return;
         };
 
+        let mut exported = [0u8; 32];
+        let exporter = conn
+            .export_keying_material(
+                &mut exported,
+                sw_transport::seat_crypto::TAILNET_EXPORTER_LABEL,
+                &[],
+            )
+            .ok()
+            .map(|()| exported);
         let cancel_rx = self.registry.register(&conn, subject);
         let mut loop_cancel = cancel_rx.clone();
         let mut streams = JoinSet::new();
@@ -222,8 +254,8 @@ impl IrohCarrierRouter {
                             &alpn,
                             remote_id,
                             remote_addr,
-                            send,
-                            recv,
+                            exporter,
+                            (send, recv),
                             stream_cancel,
                         )
                         .await;
@@ -255,8 +287,8 @@ impl IrohCarrierRouter {
                                 &alpn,
                                 remote_id,
                                 remote_addr,
-                                send,
-                                recv,
+                                exporter,
+                                (send, recv),
                                 stream_cancel,
                             )
                             .await;
@@ -275,8 +307,8 @@ impl IrohCarrierRouter {
         alpn: &[u8],
         remote_id: EndpointId,
         remote_addr: Option<SocketAddr>,
-        mut send: SendStream,
-        mut recv: RecvStream,
+        exporter: Option<[u8; 32]>,
+        (mut send, mut recv): (SendStream, RecvStream),
         cancel_rx: watch::Receiver<bool>,
     ) {
         if alpn == ALPN_SW_HELLO_V1 {
@@ -341,7 +373,7 @@ impl IrohCarrierRouter {
                 }
             }
         } else if alpn == ALPN_SW_CLIENT_V1 {
-            let Some(remote_client_router) = self.remote_client_router else {
+            let Some(remote_client_router) = self.remote_client_router.clone() else {
                 let _ = send.reset(APP_ERR_UNAUTHORIZED);
                 let _ = recv.stop(APP_ERR_UNAUTHORIZED);
                 return;
@@ -351,6 +383,20 @@ impl IrohCarrierRouter {
                 .authorize_client_stream(remote_id, remote_addr)
                 .await
             {
+                if self.p256_fallback(&refusal)
+                    && let Some(mode) = self.p256_clients.clone()
+                {
+                    serve_p256_client_http_stream(
+                        QuicBiStream::new(send, recv),
+                        remote_addr,
+                        exporter,
+                        mode,
+                        remote_client_router,
+                        cancel_rx,
+                    )
+                    .await;
+                    return;
+                }
                 let _ = send.reset(refusal.quic_code);
                 let _ = recv.stop(refusal.quic_code);
                 return;
@@ -381,7 +427,7 @@ fn direct_remote_addr(conn: &Connection) -> Option<SocketAddr> {
     })
 }
 
-async fn call_axum(router: Router, request: Request<Body>) -> Response {
+pub(crate) async fn call_axum(router: Router, request: Request<Body>) -> Response {
     let svc = TowerToHyperService::new(router);
     match svc.call(request).await {
         Ok(response) => response,
