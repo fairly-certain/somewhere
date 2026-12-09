@@ -23,6 +23,7 @@ pub(super) struct BundleSetup {
     pub(super) providers: sw_extensions::Providers,
     pub(super) roles: sw_extensions::Roles,
     pub(super) preloaded: sw_extensions::installed::LoadedBundles,
+    pub(super) desired_trust: BTreeMap<String, sw_extensions::installed::Trust>,
     pub(super) bundle_destinations: bool,
 }
 
@@ -71,6 +72,7 @@ pub(super) fn prepare(paths: &Paths, config: &Config) -> BundleSetup {
         providers,
         roles,
         preloaded,
+        desired_trust,
         bundle_destinations,
     }
 }
@@ -260,6 +262,7 @@ pub(super) fn register_extensions(
             context_bundle_settings,
             roles: Some(setup.roles),
             preloaded: Some(setup.preloaded),
+            desired_trust: setup.desired_trust,
         },
     )
     .map_err(|e| match e {

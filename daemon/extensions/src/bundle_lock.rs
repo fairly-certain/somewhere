@@ -214,6 +214,52 @@ pub(crate) fn clean_outgoing_flat_root(bundle_root: &Path) {
     }
 }
 
+/// Enforces current host config `[bundles.<id>].trust` on a single `Installed` record
+/// (Option A), re-evaluating untrusted manifest rules, signer presence, and ceilings.
+/// Used both at boot (`apply_host_trust`) and on cold-start disk reloads (`startup.rs`).
+pub(crate) fn apply_host_trust_one(
+    inst: &mut crate::installed::Installed,
+    desired_trust: &std::collections::BTreeMap<String, crate::installed::Trust>,
+    ceilings: &crate::scope::Ceilings,
+) -> Result<(), crate::ExtensionError> {
+    if desired_trust.is_empty() {
+        return Ok(());
+    }
+    let id = inst.manifest.id();
+    if let Some(&host_trust) = desired_trust.get(id)
+        && inst.trust != host_trust
+    {
+        inst.trust = host_trust;
+        let declared = inst.manifest.limits();
+        match host_trust {
+            crate::installed::Trust::Trusted => {
+                inst.limits = declared;
+            }
+            crate::installed::Trust::Untrusted => {
+                crate::installed::untrusted(&inst.manifest)?;
+                if inst.signer.as_deref().is_none_or(str::is_empty) {
+                    return Err(crate::ExtensionError::Installed {
+                        path: inst
+                            .dir
+                            .join(crate::installed::INSTALL)
+                            .display()
+                            .to_string(),
+                        message: format!(
+                            "{} downgraded to untrusted by host config and its install record names no signer",
+                            inst.manifest.reference()
+                        ),
+                    });
+                }
+                inst.limits = declared.or(crate::scope::UNTRUSTED_DEFAULT);
+            }
+        }
+        if let Some(past) = inst.past(ceilings) {
+            return Err(past);
+        }
+    }
+    Ok(())
+}
+
 /// Enforces current host config `[bundles.<id>].trust` on every admin-managed bundle loaded
 /// at boot (Option A), re-evaluating untrusted manifest rules, signer presence, and ceilings
 /// so a host trust downgrade immediately takes effect even on previously trusted generations.
@@ -228,45 +274,10 @@ pub fn apply_host_trust(
     let mut kept = Vec::with_capacity(loaded.installed.len());
     let mut dropped_gens = std::collections::BTreeSet::new();
     for mut inst in std::mem::take(&mut loaded.installed) {
-        let id = inst.manifest.id().to_owned();
-        if let Some(&host_trust) = desired_trust.get(&id)
-            && inst.trust != host_trust
-        {
-            inst.trust = host_trust;
-            let declared = inst.manifest.limits();
-            match host_trust {
-                crate::installed::Trust::Trusted => {
-                    inst.limits = declared;
-                }
-                crate::installed::Trust::Untrusted => {
-                    if let Err(err) = crate::installed::untrusted(&inst.manifest) {
-                        loaded.problems.push(err);
-                        dropped_gens.insert(inst.generation);
-                        continue;
-                    }
-                    if inst.signer.as_deref().is_none_or(str::is_empty) {
-                        loaded.problems.push(crate::ExtensionError::Installed {
-                            path: inst
-                                .dir
-                                .join(crate::installed::INSTALL)
-                                .display()
-                                .to_string(),
-                            message: format!(
-                                "{} downgraded to untrusted by host config and its install record names no signer",
-                                inst.manifest.reference()
-                            ),
-                        });
-                        dropped_gens.insert(inst.generation);
-                        continue;
-                    }
-                    inst.limits = declared.or(crate::scope::UNTRUSTED_DEFAULT);
-                }
-            }
-            if let Some(past) = inst.past(ceilings) {
-                loaded.problems.push(past);
-                dropped_gens.insert(inst.generation);
-                continue;
-            }
+        if let Err(err) = apply_host_trust_one(&mut inst, desired_trust, ceilings) {
+            loaded.problems.push(err);
+            dropped_gens.insert(inst.generation);
+            continue;
         }
         kept.push(inst);
     }

@@ -20,57 +20,7 @@ use crate::manifest::Manifest;
 use crate::modules::{self, Behind, Modules, Offer, ProcessKey, Running};
 use crate::modules_decl;
 
-/// Merges global `[bundles.<id>].settings` with a Context override (shallow object merge;
-/// Context keys win).
-pub(crate) fn merge_settings(global: Option<&Value>, ctx: Option<&Value>) -> Option<Value> {
-    match (global, ctx) {
-        (None, None) => None,
-        (Some(g), None) => Some(g.clone()),
-        (None, Some(c)) => Some(c.clone()),
-        (Some(Value::Object(g)), Some(Value::Object(c))) => {
-            let mut merged = g.clone();
-            for (k, v) in c {
-                merged.insert(k.clone(), v.clone());
-            }
-            Some(Value::Object(merged))
-        }
-        (Some(_), Some(c)) => Some(c.clone()),
-    }
-}
-
-/// Validates configured global and Context-scoped settings (including effective `{}` when
-/// `manifest` declares `config_schema` and no `[bundles.<id>]` block is configured) against
-/// its `config_schema`, failing closed with `SW_CONFIG_VALIDATION_FAILED`.
-pub(crate) fn validate_configured_settings(
-    manifest: &Manifest,
-    global: &BTreeMap<String, Value>,
-    per_context: &BTreeMap<ContextId, BTreeMap<String, Value>>,
-) -> Result<(), ExtensionError> {
-    let id = manifest.id();
-    let global_val = global.get(id);
-    let default_ctx = ContextId::default();
-    let any_ctx_configured = per_context.values().any(|m| m.contains_key(id));
-    if let Some(val) = global_val {
-        let default_override = per_context.get(&default_ctx).and_then(|m| m.get(id));
-        if let Some(merged) = merge_settings(Some(val), default_override) {
-            manifest.validate_settings(&merged)?;
-        }
-    } else if !any_ctx_configured && manifest.config_schema().is_some() {
-        manifest.validate_settings(&json!({}))?;
-    }
-    for (ctx, ctx_map) in per_context {
-        if let Some(ctx_val) = ctx_map.get(id) {
-            if let Some(merged) = merge_settings(global_val, Some(ctx_val)) {
-                manifest.validate_settings(&merged)?;
-            }
-        } else if let Some(val) = global_val
-            && *ctx != default_ctx
-        {
-            manifest.validate_settings(val)?;
-        }
-    }
-    Ok(())
-}
+pub(crate) use crate::modules_submit::{merge_settings, validate_configured_settings};
 
 /// Maximum number of modules started concurrently during background boot/restore, and
 /// maximum number of modules granting destinations at once.
@@ -171,11 +121,23 @@ impl Modules {
         };
         let target_dir = if unpinned {
             let root = bundle_root_of(&installed.dir);
-            crate::installed::current_dir(root).unwrap_or_else(|| installed.dir.clone())
+            if let Some(cur) = crate::installed::current_dir(root) {
+                cur
+            } else if std::fs::symlink_metadata(root.join(crate::installed::CURRENT)).is_ok() {
+                return Err(modules::failed(
+                    Reason::new("SW_BUNDLE_POINTER_INVALID"),
+                    format!(
+                        "existing {} pointer is unreadable or invalid; refusing to start",
+                        root.join(crate::installed::CURRENT).display()
+                    ),
+                ));
+            } else {
+                installed.dir.clone()
+            }
         } else {
             installed.dir.clone()
         };
-        let fresh = crate::installed::read(&target_dir).map_err(extension_error)?;
+        let mut fresh = crate::installed::read(&target_dir).map_err(extension_error)?;
         if fresh.manifest.id() != installed.manifest.id() {
             return Err(modules::failed(
                 Reason::new("SW_MODULE_START_FAILED"),
@@ -187,6 +149,17 @@ impl Modules {
                 ),
             ));
         }
+        let desired_trust = self
+            .desired_trust
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        crate::bundle_lock::apply_host_trust_one(
+            &mut fresh,
+            &desired_trust,
+            &self.settings.ceilings,
+        )
+        .map_err(extension_error)?;
         if let Some(past) = fresh.past(&self.settings.ceilings) {
             return Err(extension_error(past));
         }
@@ -266,12 +239,14 @@ impl Modules {
                         }
                     }));
             offered.insert(key.digest, offer.clone());
-            if old_digest != key.digest && !keep_old {
+            let removed_old = old_digest != key.digest && !keep_old;
+            if removed_old {
                 offered.remove(&old_digest);
             }
             running.insert(key.clone(), Running::Process(process));
             drop(running);
             drop(offered);
+            self.index_offered_digest(bundle_id, key.digest, removed_old.then_some(old_digest));
             self.set_active_generation(bundle_id.to_owned(), key.digest);
             self.record_context_generation(bundle_id, &ctx_for_record, key.digest);
             if let Behind::Installed(inst) = &offer.code {
@@ -314,6 +289,14 @@ impl Modules {
     /// Returns the active (`.current`) Generation digest for `bundle`, or the sole offered
     /// Generation if only one exists.
     pub(crate) fn active_digest(&self, bundle: &str) -> Option<Digest<BundleKind>> {
+        if self
+            .invalid_current_bundles
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(bundle)
+        {
+            return None;
+        }
         let offered = self.offered_read();
         if let Some(d) = self
             .active_generations

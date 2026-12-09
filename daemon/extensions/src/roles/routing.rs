@@ -198,10 +198,6 @@ pub(super) fn record_role_template(
         state
             .context_templates
             .insert((id.to_owned(), target_eff), Some(tpl.clone()));
-        state
-            .templates
-            .entry(id.to_owned())
-            .or_insert_with(|| tpl.clone());
     } else {
         state.context_templates.retain(|(b, _), _| b != id);
         state.templates.insert(id.to_owned(), tpl.clone());

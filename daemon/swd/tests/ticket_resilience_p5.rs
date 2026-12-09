@@ -1116,6 +1116,16 @@ async fn p4_gate_p3_context_isolation_and_flat_bounded_modules_page() {
     let m_dig = sw_digest::digest::<sw_digest::Bundle>(&m_text).expect("digest");
     let exe = ticket_script("p3-iso", "youtrack", &m_dig.to_string(), "IsoTitle");
     let exe_path = stage_bundle(&bundles_dir, "p3-iso", &m_text, &s_text, &exe);
+    // Also stage 50 distinct unrelated bundles (with tampered executables) so Gate P3 exercises
+    // BOTH 10x tenant/failure growth AND 50+ offered generations in the `offered_by_bundle` index!
+    for idx in 0..50 {
+        let extra_id = format!("p3-extra-{idx}");
+        let (em, es) = manifest_with_matchers(&extra_id, "youtrack", &["youtrack"], &["EXT"], true);
+        let ed = sw_digest::digest::<sw_digest::Bundle>(&em).expect("extra digest");
+        let eexe = ticket_script(&extra_id, "youtrack", &ed.to_string(), "ExtraTitle");
+        let epath = stage_bundle(&bundles_dir, &extra_id, &em, &es, &eexe);
+        std::fs::write(&epath, b"#!/bin/sh\necho bad-extra\n").expect("tamper extra");
+    }
 
     let cfg = sw_config::Config::default();
     let contexts = swd::tickets::TicketContextMap::from_config(&cfg);
@@ -1253,12 +1263,12 @@ async fn p4_gate_p3_context_isolation_and_flat_bounded_modules_page() {
     let seed_tenants = |daemon: sw_core::Daemon, range: std::ops::Range<usize>| async move {
         for t in range {
             let tenant_ctx: ContextId = format!("tenant-{t}").parse().expect("tenant ctx");
-            // Populate unrelated Context's failure index entry (executable is already tampered).
+            // Populate unrelated Context's failure index entry on its own distinct offered bundle.
             let fail_t = run_intent(
                 &daemon,
                 &format!("p3-fail-t{t}"),
                 bundle::START,
-                json!({"bundle": "p3-iso"}),
+                json!({"bundle": format!("p3-extra-{t}")}),
                 tenant_ctx.clone(),
             )
             .await;

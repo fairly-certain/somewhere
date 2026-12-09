@@ -92,7 +92,7 @@ p256.workspace = true
 rand.workspace = true
 reqwest.workspace = true
 rusqlite.workspace = true
-rustix = { workspace = true, features = ["system"] }
+rustix = { workspace = true, features = ["system", "fs"] }
 serde.workspace = true
 serde-saphyr.workspace = true
 serde_json.workspace = true

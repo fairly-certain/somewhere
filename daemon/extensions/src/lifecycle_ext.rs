@@ -182,6 +182,15 @@ impl ContextGenerations {
         }
         persist_context_generations(work_dir, snapshot);
     }
+
+    pub(crate) fn snapshot(&self) -> Vec<((String, ContextId), Digest<BundleKind>)> {
+        self.map
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .map(|(k, v)| (k.clone(), *v))
+            .collect()
+    }
 }
 
 impl Modules {

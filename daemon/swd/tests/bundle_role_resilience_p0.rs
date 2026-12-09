@@ -92,7 +92,7 @@ fn ticket_pack_manifest(bundle_id: &str, kind: &str, context_isolated: bool) -> 
         "provides": []
     });
     if context_isolated {
-        manifest["isolation"] = json!("per_context");
+        manifest["host_permissions"] = json!({"views": ["claims"], "capabilities": []});
     }
     let manifest_text = serde_json::to_string_pretty(&manifest).expect("manifest");
     (manifest_text, schemas_text)
@@ -195,6 +195,37 @@ fn open_p0_daemon(
     bundles_dir: &Path,
     follow_tickets: bool,
 ) -> (Started, Extensions, tokio::net::UnixListener) {
+    open_p0_daemon_with_opts(
+        root,
+        bundles_dir,
+        follow_tickets,
+        RuntimeConfig::default(),
+        DriverConfig::default(),
+    )
+}
+
+fn open_p0_daemon_with_runtime(
+    root: &Path,
+    bundles_dir: &Path,
+    follow_tickets: bool,
+    runtime_cfg: RuntimeConfig,
+) -> (Started, Extensions, tokio::net::UnixListener) {
+    open_p0_daemon_with_opts(
+        root,
+        bundles_dir,
+        follow_tickets,
+        runtime_cfg,
+        DriverConfig::default(),
+    )
+}
+
+fn open_p0_daemon_with_opts(
+    root: &Path,
+    bundles_dir: &Path,
+    follow_tickets: bool,
+    runtime_cfg: RuntimeConfig,
+    driver_cfg: DriverConfig,
+) -> (Started, Extensions, tokio::net::UnixListener) {
     let state_dir = root.join("state");
     let work_dir = state_dir.join("work");
     let config_dir = root.join("config");
@@ -229,7 +260,7 @@ fn open_p0_daemon(
             ceilings: Default::default(),
             claim_types: None,
         },
-        RuntimeConfig::default(),
+        runtime_cfg,
     )
     .expect("register extensions")
     .expect("extensions active");
@@ -273,7 +304,7 @@ fn open_p0_daemon(
             ids: Box::new(RngIds::from_system()),
             clock,
             runtime: tokio::runtime::Handle::current(),
-            driver: DriverConfig::default(),
+            driver: driver_cfg,
         },
     )
     .expect("open driver");
@@ -394,11 +425,26 @@ async fn p1_idle_ticket_role_wakes_once_under_concurrent_callers_and_answers() {
     );
     stage_bundle(&bundles_dir, "p1-wake", &manifest_text, &schemas_text, &exe);
 
-    let (started, ext, _sock) = open_p0_daemon(dir.path(), &bundles_dir, false);
-    // Bundle is installed and idle (never started yet). First submit 16 concurrent calls while
-    // `p1-wake` is held on `release_gate` during startup, explicitly cancel them via
-    // `OperationIntent::Cancel`, and confirm deterministic in-flight cancellations (`>= 1`).
-    let mut to_cancel_ids = Vec::with_capacity(16);
+    // Raise driver bulkhead to 16 so all 16 cohort callers enter `BundleAvailability` waiters
+    // simultaneously before half (8) are cancelled and half (8) survive to answer on wake.
+    let (started, ext, _sock) = open_p0_daemon_with_opts(
+        dir.path(),
+        &bundles_dir,
+        false,
+        RuntimeConfig::default(),
+        DriverConfig {
+            bulkhead: 16,
+            ..DriverConfig::default()
+        },
+    );
+    // Bundle is installed and idle (never started yet). Submit ONE simultaneous cohort of 16
+    // concurrent callers while `p1-wake` is held on `release_gate` during startup:
+    // - Wait (bounded) until all 16 callers hold pre-attach waiter slots,
+    // - Cancel HALF the waiting cohort (8 callers) while the other 8 survivors stay waiting,
+    // - Assert all 8 cancelled callers settle as Cancelled AND waiting_count() drops to 8,
+    // - Release `release_gate` and assert all 8 surviving callers from that SAME cohort succeed
+    //   with live titles, waiting_count() drops to 0, and only ONE startup occurred (`generation == 1`).
+    let mut cohort_ids = Vec::with_capacity(16);
     let caller: Principal = "p0@host".parse().expect("principal");
     for i in 0..16 {
         let submitted = started
@@ -407,7 +453,7 @@ async fn p1_idle_ticket_role_wakes_once_under_concurrent_callers_and_answers() {
                 principal: caller.clone(),
                 delegation: None,
                 parent: None,
-                key: IntentKey::new(format!("wake-cancel-{i}")).expect("key"),
+                key: IntentKey::new(format!("wake-cohort-{i}")).expect("key"),
                 capability: CapabilityName::new("tickets.resolve.v1").expect("cap"),
                 arguments: json!({"input": format!("youtrack:INT-{}", 9800 + i)}),
                 expires: None,
@@ -415,33 +461,43 @@ async fn p1_idle_ticket_role_wakes_once_under_concurrent_callers_and_answers() {
                 context: ContextId::default(),
             })
             .await
-            .expect("submit cancel target");
+            .expect("submit cohort call");
         if let Submitted::Accepted { operation, .. } | Submitted::Existing { operation } = submitted
         {
-            to_cancel_ids.push((i, operation));
+            cohort_ids.push((i, operation));
         }
     }
-    // Wait until the role session records active pre-attach waiters before cancelling so
-    // Gate P2 proves waiters genuinely held slots and cancellation released every one of them.
+    assert_eq!(cohort_ids.len(), 16, "expected 16 cohort operations");
+    let (to_cancel_ids, survivor_ids) = cohort_ids.split_at(8);
+
+    // Bounded wait until all 16 simultaneous cohort callers hold pre-attach waiter slots.
     let sess = ext
         .roles()
         .session_in("p1-wake", &ContextId::default())
         .expect("role session");
     let mut changes = started.daemon.feed().changes();
+    let deadline = SystemClock
+        .now()
+        .checked_add(SignedDuration::from_secs(10))
+        .expect("deadline");
     let waiters_before = loop {
         let count = sess.availability().waiting_count();
-        if count >= 1 {
+        if count >= 16 {
             break count;
         }
+        assert!(
+            SystemClock.now() < deadline,
+            "Gate P2: timed out waiting for 16 simultaneous waiters (observed {count})"
+        );
         changes.borrow_and_update();
         tokio::task::yield_now().await;
     };
-    assert!(
-        waiters_before >= 1,
-        "Gate P2: expected live pre-attach waiters before cancellation"
+    assert_eq!(
+        waiters_before, 16,
+        "Gate P2: expected all 16 cohort callers waiting before cancelling half"
     );
     let mut cancel_delivered = 0usize;
-    for (i, op_id) in &to_cancel_ids {
+    for (i, op_id) in to_cancel_ids {
         match started
             .daemon
             .deliver(
@@ -468,63 +524,56 @@ async fn p1_idle_ticket_role_wakes_once_under_concurrent_callers_and_answers() {
             }
         }
     }
-    // Wait for cancelled operations BEFORE releasing the wake gate so cancellations are
-    // deterministically exercised while waiters are held (never passing with 0 cancellations).
+    // Wait for the cancelled half BEFORE releasing the wake gate so cancellations are
+    // deterministically exercised while the surviving half remains waiting.
     let mut cancelled_count = 0usize;
-    let mut succeeded_before_cancel = 0usize;
-    for (_, op_id) in &to_cancel_ids {
+    for (_, op_id) in to_cancel_ids {
         loop {
             changes.borrow_and_update();
             if let Some(op) = started.daemon.operation(*op_id).await.expect("op")
                 && op.record.settled()
             {
-                match op.record.state {
-                    OperationState::Settled(Terminal::Cancelled) => cancelled_count += 1,
-                    OperationState::Settled(Terminal::Succeeded) => succeeded_before_cancel += 1,
-                    other => {
-                        panic!("unexpected terminal state for cancelled op {op_id}: {other:?}")
-                    }
-                }
+                assert!(
+                    matches!(
+                        op.record.state,
+                        OperationState::Settled(Terminal::Cancelled)
+                    ),
+                    "Gate P2: expected Cancelled for doomed cohort op {op_id}, got {:?}",
+                    op.record.state
+                );
+                cancelled_count += 1;
                 break;
             }
             changes.changed().await.expect("feed");
         }
     }
     assert_eq!(
-        cancelled_count,
-        to_cancel_ids.len(),
-        "Gate P2: all {n} held calls must settle strictly as Cancelled (delivered={cancel_delivered}, succeeded={succeeded_before_cancel})",
-        n = to_cancel_ids.len()
+        cancelled_count, 8,
+        "Gate P2: all 8 cancelled callers must settle strictly as Cancelled (delivered={cancel_delivered})"
     );
     assert_eq!(
         sess.availability().waiting_count(),
-        0,
-        "Gate P2: cancelling all held waiters must release every waiter slot immediately before wake/stop"
+        8,
+        "Gate P2: cancelling half of the 16-caller cohort must leave exactly 8 waiting survivors"
     );
-    // Now fire 32 concurrent callers into the waking bundle and release the startup gate so the
-    // single owner completes wake (`generation == 1`) and answers all 32 callers with live titles.
-    let mut active = tokio::task::JoinSet::new();
-    for i in 0..32 {
-        let daemon = started.daemon.clone();
-        active.spawn(async move {
-            run_intent(
-                &daemon,
-                &format!("wake-burst-{i}"),
-                "tickets.resolve.v1",
-                json!({"input": format!("youtrack:INT-{}", 9900 + i)}),
-                ContextId::default(),
-            )
-            .await
-        });
-    }
+    // Release the startup gate so the single owner completes wake (`generation == 1`) and
+    // answers all 8 surviving callers from that SAME waiting cohort with live titles.
     std::fs::write(&release_gate, b"go\n").expect("release gate");
 
     let mut resolved = 0usize;
-    while let Some(res) = active.join_next().await {
-        let op = res.expect("task");
+    for (_, op_id) in survivor_ids {
+        let op = loop {
+            changes.borrow_and_update();
+            if let Some(op) = started.daemon.operation(*op_id).await.expect("op")
+                && op.record.settled()
+            {
+                break op.record;
+            }
+            changes.changed().await.expect("feed");
+        };
         assert!(
             matches!(op.state, OperationState::Settled(Terminal::Succeeded)),
-            "concurrent wake resolve failed: {:?}",
+            "Gate P2: surviving cohort caller failed: {:?}",
             op.state
         );
         let out = &op.result.as_ref().expect("result").output;
@@ -536,7 +585,12 @@ async fn p1_idle_ticket_role_wakes_once_under_concurrent_callers_and_answers() {
         );
         resolved += 1;
     }
-    assert_eq!(resolved, 32);
+    assert_eq!(resolved, 8);
+    assert_eq!(
+        sess.availability().waiting_count(),
+        0,
+        "Gate P2: all surviving waiters must release cleanly after wake succeeds"
+    );
 
     // Single-owner wake (P1): `modules` View records generation == 1 (exactly one start).
     let page = started
@@ -1211,6 +1265,259 @@ async fn p0_i7_ticket_snapshots_refresh_covers_non_default_contexts() {
         "I7: expected org-b's own schedule to refresh org-b's claim, got output={:?}",
         org_b_op.result.as_ref().map(|r| &r.output)
     );
+    started.daemon.stop();
+    let _ = started.thread.join();
+}
+
+/// P0 #3 regression: downgrading `[bundles.<id>].trust` to `untrusted` in host config MUST be
+/// enforced on BOTH boot AND cold-start `reload_installed` (never re-escalating back to `trusted`
+/// when `install.json` on disk still says `"trust": "trusted"`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn round5_p0_3_host_trust_downgrade_enforced_across_boot_and_cold_start_reload() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bundles_dir = dir.path().join("bundles");
+    let (manifest_text, schemas_text) = ticket_pack_manifest("downgraded-pack", "youtrack", false);
+    let manifest_digest = sw_digest::digest::<sw_digest::Bundle>(&manifest_text).expect("digest");
+    let exe = ticket_pack_script(
+        "downgraded-pack",
+        "youtrack",
+        &manifest_digest.to_string(),
+        false,
+    );
+    let exe_path = stage_bundle(
+        &bundles_dir,
+        "downgraded-pack",
+        &manifest_text,
+        &schemas_text,
+        &exe,
+    );
+    // Keep on-disk install.json claiming trust="trusted" with a signer (simulating a bundle that
+    // was previously trusted before host config downgraded it to untrusted).
+    let gen_dir = exe_path.parent().expect("gen dir");
+    let exe_sha: String = sha2::Sha256::digest(&exe)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    std::fs::write(
+        gen_dir.join(installed::INSTALL),
+        json!({
+            "executable": "downgraded-pack",
+            "executable_sha256": exe_sha,
+            "trust": "trusted",
+            "signer": "release@example.com"
+        })
+        .to_string(),
+    )
+    .expect("rewrite install.json");
+
+    let desired_trust =
+        BTreeMap::from([("downgraded-pack".to_owned(), installed::Trust::Untrusted)]);
+    let ceilings = Default::default();
+    let mut preloaded = installed::load_from_roots(&[bundles_dir.as_path()], &ceilings);
+    installed::apply_host_trust(&mut preloaded, &desired_trust, &ceilings);
+    assert_eq!(preloaded.installed.len(), 1);
+    assert_eq!(
+        preloaded.installed[0].trust,
+        installed::Trust::Untrusted,
+        "boot must downgrade in-memory trust to Untrusted"
+    );
+
+    let (started, _ext, _sock) = open_p0_daemon_with_runtime(
+        dir.path(),
+        &bundles_dir,
+        false,
+        RuntimeConfig {
+            preloaded: Some(preloaded),
+            desired_trust,
+            ..RuntimeConfig::default()
+        },
+    );
+
+    // Cold-start MUST NOT re-read `"trust": "trusted"` from disk and launch without signature
+    // verification! Because no valid bundle.sig/allowed_signers exists, untrusted launch MUST
+    // fail closed with SW_EXTENSION_SIGNATURE.
+    let start_op = run_intent(
+        &started.daemon,
+        "downgraded-cold-start",
+        bundle::START,
+        json!({"bundle": "downgraded-pack"}),
+        ContextId::default(),
+    )
+    .await;
+    match start_op.state {
+        OperationState::Settled(Terminal::Failed(ref err)) => {
+            assert_eq!(
+                err.as_str(),
+                "SW_EXTENSION_SIGNATURE",
+                "cold-start after host downgrade must enforce Untrusted signature check, got {err:?}"
+            );
+        }
+        other => panic!(
+            "cold-start of host-downgraded bundle without valid signature MUST fail closed, got {other:?}"
+        ),
+    }
+
+    started.daemon.stop();
+    let _ = started.thread.join();
+}
+
+/// P1 #6 regression: an invalid `.current` in the higher-priority bundle root MUST block
+/// implicit wake AND unpinned start (`SW_BUNDLE_POINTER_INVALID`) even when a sole nested digest
+/// directory exists AND even when a lower-priority root has a valid `.current`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn round5_p1_6_invalid_current_blocks_implicit_wake_and_lower_priority_root() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let primary_root = dir.path().join("state-bundles");
+    let fallback_root = dir.path().join("config-bundles");
+    let (manifest_text, schemas_text) = ticket_pack_manifest("ptr-pack", "youtrack", false);
+    let manifest_digest = sw_digest::digest::<sw_digest::Bundle>(&manifest_text).expect("digest");
+    let exe = ticket_pack_script("ptr-pack", "youtrack", &manifest_digest.to_string(), false);
+    stage_bundle(
+        &primary_root,
+        "ptr-pack",
+        &manifest_text,
+        &schemas_text,
+        &exe,
+    );
+    stage_bundle(
+        &fallback_root,
+        "ptr-pack",
+        &manifest_text,
+        &schemas_text,
+        &exe,
+    );
+    // Corrupt `.current` in the higher-priority root.
+    std::fs::write(
+        primary_root.join("ptr-pack").join(installed::CURRENT),
+        "deadbeef\n",
+    )
+    .expect("corrupt .current");
+
+    let ceilings = Default::default();
+    let loaded = installed::load_from_roots(
+        &[primary_root.as_path(), fallback_root.as_path()],
+        &ceilings,
+    );
+    assert!(
+        loaded.invalid_current.contains("ptr-pack"),
+        "invalid_current must record ptr-pack"
+    );
+    assert!(
+        !loaded.current.contains_key("ptr-pack"),
+        "lower-priority root must NOT populate current for ptr-pack after higher-priority invalid .current"
+    );
+
+    let (started, _ext, _sock) = open_p0_daemon_with_runtime(
+        dir.path(),
+        &primary_root,
+        false,
+        RuntimeConfig {
+            extra_installed: vec![fallback_root],
+            ..RuntimeConfig::default()
+        },
+    );
+
+    // 1. Direct unpinned start MUST fail closed with SW_BUNDLE_POINTER_INVALID.
+    let unpinned = run_intent(
+        &started.daemon,
+        "ptr-unpinned-start",
+        bundle::START,
+        json!({"bundle": "ptr-pack"}),
+        ContextId::default(),
+    )
+    .await;
+    match unpinned.state {
+        OperationState::Settled(Terminal::Failed(ref err)) => {
+            assert_eq!(err.as_str(), "SW_BUNDLE_POINTER_INVALID");
+        }
+        other => panic!("expected SW_BUNDLE_POINTER_INVALID on unpinned start, got {other:?}"),
+    }
+
+    // 2. Implicit wake via `tickets.resolve.v1` MUST NOT bypass invalid `.current` by resolving
+    //    the sole offered digest as an explicit digest.
+    let wake = run_intent(
+        &started.daemon,
+        "ptr-implicit-wake",
+        "tickets.resolve.v1",
+        json!({"input": "youtrack:INT-77"}),
+        ContextId::default(),
+    )
+    .await;
+    let out = &wake.result.as_ref().expect("result").output;
+    assert_ne!(
+        out["coverage"], "checked",
+        "implicit wake must never start a bundle with invalid .current, got {out:?}"
+    );
+
+    started.daemon.stop();
+    let _ = started.thread.join();
+}
+
+/// P1 #8/#9 regression: restarting a daemon with a persisted Context pin to `v1` restores `v1`'s
+/// Context-scoped role template BEFORE routing is exposed, even when active `v2` renamed or
+/// dropped `v1`'s role, without leaking `v1`'s template to unpinned sibling Contexts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn round5_p1_8_9_restart_restores_pinned_v1_role_template_when_v2_renames_role() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bundles_dir = dir.path().join("bundles");
+    let (v1_manifest, v1_schemas) = ticket_pack_manifest("pin-role-pack", "legacy-yt", true);
+    let (v2_manifest, v2_schemas) = ticket_pack_manifest("pin-role-pack", "new-linear", true);
+    let v1_digest = sw_digest::digest::<sw_digest::Bundle>(&v1_manifest).expect("v1 digest");
+    let v2_digest = sw_digest::digest::<sw_digest::Bundle>(&v2_manifest).expect("v2 digest");
+    let v1_exe = ticket_pack_script("pin-role-pack", "legacy-yt", &v1_digest.to_string(), false);
+    let v2_exe = ticket_pack_script("pin-role-pack", "new-linear", &v2_digest.to_string(), false);
+    // Stage v1 then v2 so both content-addressed generation dirs coexist and `.current` points to v2.
+    stage_bundle(
+        &bundles_dir,
+        "pin-role-pack",
+        &v1_manifest,
+        &v1_schemas,
+        &v1_exe,
+    );
+    let v1_gen = format!(
+        "sha256:{}",
+        std::fs::read_to_string(bundles_dir.join("pin-role-pack").join(installed::CURRENT))
+            .expect("read v1 .current")
+            .trim()
+    );
+    stage_bundle(
+        &bundles_dir,
+        "pin-role-pack",
+        &v2_manifest,
+        &v2_schemas,
+        &v2_exe,
+    );
+
+    // Pre-persist `context_generations` pinning `ctx-v1` to `v1_gen` (simulating a daemon restart).
+    let work_dir = dir.path().join("state").join("work");
+    let pin_dir = work_dir.join(".context-generations");
+    std::fs::create_dir_all(&pin_dir).expect("mkdir pins");
+    std::fs::write(
+        pin_dir.join("state.json"),
+        json!({
+            "pin-role-pack": {
+                "ctx-v1": v1_gen
+            }
+        })
+        .to_string(),
+    )
+    .expect("write context-generations pin");
+
+    let (started, ext, _sock) = open_p0_daemon(dir.path(), &bundles_dir, false);
+    let ctx_v1: ContextId = "ctx-v1".parse().expect("ctx-v1");
+    let ctx_v2: ContextId = "ctx-v2".parse().expect("ctx-v2");
+
+    assert_eq!(
+        ext.roles().ticket_role_kinds_in(&ctx_v1),
+        vec!["legacy-yt".to_owned()],
+        "pinned ctx-v1 MUST see its restored v1 role kind after daemon restart"
+    );
+    assert_eq!(
+        ext.roles().ticket_role_kinds_in(&ctx_v2),
+        vec!["new-linear".to_owned()],
+        "unpinned ctx-v2 MUST see active v2 role kind after daemon restart"
+    );
+
     started.daemon.stop();
     let _ = started.thread.join();
 }

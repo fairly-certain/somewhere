@@ -648,7 +648,9 @@ pub fn load_from_roots(roots: &[&Path], ceilings: &crate::scope::Ceilings) -> Lo
                     ));
                     continue;
                 }
-                if let Some((id, gen_id)) = push_one(&bundle_dir) {
+                if let Some((id, gen_id)) = push_one(&bundle_dir)
+                    && !invalid_current.contains(&id)
+                {
                     current.entry(id).or_insert(gen_id);
                 }
                 continue;
@@ -665,7 +667,9 @@ pub fn load_from_roots(roots: &[&Path], ceilings: &crate::scope::Ceilings) -> Lo
                 seen_ids.insert(id);
             }
             if let Some((id, gen_id)) = cur_for_dir {
-                current.entry(id).or_insert(gen_id);
+                if !invalid_current.contains(&id) {
+                    current.entry(id).or_insert(gen_id);
+                }
             } else if std::fs::symlink_metadata(bundle_dir.join(CURRENT)).is_ok() {
                 if let Some(name) = dir_bundle_name {
                     seen_ids.insert(name);

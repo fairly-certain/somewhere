@@ -98,9 +98,13 @@ pub(super) struct TicketSnapshotsObserve {
     /// Per-Context claims-View discovery offset cursor so large claim sets (>200 pages or
     /// budget-yielded discovery) advance instead of restarting from offset 0 every run.
     pub(super) discovery_offsets: Mutex<BTreeMap<ContextId, usize>>,
-    /// Per-Context durable queue of discovered-but-unprocessed canonical ticket keys so
+    /// Per-Context in-memory queue of discovered-but-unprocessed canonical ticket keys so
     /// repeated discovery yields or 200-page caps never rescan page 0 or drop discovered tickets.
     pub(super) pending_queue: Mutex<BTreeMap<ContextId, std::collections::VecDeque<String>>>,
+    /// Maximum claims pages walked per observe run (defaults to `MAX_CLAIMS_PAGES`).
+    pub(super) max_claims_pages: usize,
+    /// Rows requested per claims View page (defaults to `CLAIMS_PAGE_ROWS`).
+    pub(super) claims_page_rows: usize,
     /// Host-wide admission cap preventing multi-Context refresh storms.
     pub(super) admission: Arc<Semaphore>,
 }
@@ -120,6 +124,8 @@ impl TicketSnapshotsObserve {
             cursors: Mutex::new(BTreeMap::new()),
             discovery_offsets: Mutex::new(BTreeMap::new()),
             pending_queue: Mutex::new(BTreeMap::new()),
+            max_claims_pages: MAX_CLAIMS_PAGES,
+            claims_page_rows: CLAIMS_PAGE_ROWS,
             admission: Arc::new(Semaphore::new(HOST_SNAPSHOT_CONCURRENCY)),
         }
     }
@@ -149,7 +155,7 @@ impl TicketSnapshotsObserve {
             .get(context)
             .copied()
             .unwrap_or(0);
-        for _ in 0..MAX_CLAIMS_PAGES {
+        for _ in 0..self.max_claims_pages {
             if remaining_effect_budget() <= YIELD_SAFETY_MARGIN {
                 // Do NOT advance `discovery_offsets` yet — caller only commits `Some(offset)`
                 // if the already-collected `inputs` are actually processed.
@@ -160,7 +166,7 @@ impl TicketSnapshotsObserve {
                     view: "claims".into(),
                     operation: None,
                     budget: Budget {
-                        rows: Some(CLAIMS_PAGE_ROWS),
+                        rows: Some(self.claims_page_rows),
                         bytes: Some(CLAIMS_PAGE_BYTES),
                     },
                     offset,
@@ -390,9 +396,7 @@ impl TicketSnapshotsObserve {
                             .lock()
                             .unwrap_or_else(PoisonError::into_inner)
                             .remove(context);
-                    } else if let Some(off) = next_off
-                        && !inputs.is_empty()
-                    {
+                    } else if let Some(off) = next_off {
                         self.discovery_offsets
                             .lock()
                             .unwrap_or_else(PoisonError::into_inner)
@@ -798,5 +802,194 @@ mod tests {
             entry
         ));
         assert!(snapshots.get_in(&gone, "youtrack:INT-1").is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn empty_filtered_discovery_window_advances_offset_and_discovers_later_page_tickets() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut composer = sw_core::Composer::new();
+        let slot = composer.daemon();
+        let claim_types = sw_claims::ClaimTypeRegistry::new();
+        claim_types
+            .register_type(sw_claims::ClaimType {
+                name: "note".into(),
+                version: 1,
+                subject_kind: "resource".into(),
+                object: sw_claims::ObjectKind::Value {
+                    schema: json!({"type": "string"}),
+                },
+                cardinality: sw_claims::Cardinality::Many,
+                role: sw_claims::Role::About,
+                derived: false,
+                corroborates: None,
+                stale: sw_claims::StaleRule::Never,
+                display: sw_claims::DisplayHint::default(),
+                arguments_schema: None,
+            })
+            .expect("note type");
+        claim_types
+            .register_type(sw_claims::ClaimType {
+                name: "implements".into(),
+                version: 1,
+                subject_kind: "resource".into(),
+                object: sw_claims::ObjectKind::Reference { source: None },
+                cardinality: sw_claims::Cardinality::Many,
+                role: sw_claims::Role::About,
+                derived: false,
+                corroborates: None,
+                stale: sw_claims::StaleRule::Never,
+                display: sw_claims::DisplayHint::default(),
+                arguments_schema: None,
+            })
+            .expect("implements type");
+        let snapshots = Arc::new(TicketSnapshots::default());
+        sw_family_claims::register(&mut composer, claim_types, snapshots.clone()).expect("claims");
+        let comp = composer.compose(1).expect("compose");
+        let yaml = "layer: user\nversion: 1\nstatements:\n  - {id: allow-all, when: {action: ['*']}, effect: allow}\n";
+        let policy = sw_kernel::policy::Policy {
+            layers: vec![sw_kernel::policy::Layer::parse("test", yaml).expect("policy")],
+            ceilings: BTreeMap::new(),
+            saved: sw_kernel::policy::Saved::new("test", Vec::new()).expect("saved"),
+            evaluator: sw_digest::digest(r#"{"evaluator":"observe-empty-window"}"#)
+                .expect("digest"),
+        };
+        let started = sw_core::driver::open(
+            &comp,
+            sw_core::driver::Open {
+                path: &dir.path().join("swd.db"),
+                policy,
+                kernel: sw_kernel::KernelConfig::default(),
+                driver: sw_core::DriverConfig::default(),
+                ids: Box::new(sw_kernel::RngIds::from_system()),
+                clock: Arc::new(SystemClock),
+                runtime: tokio::runtime::Handle::current(),
+            },
+        )
+        .expect("open daemon");
+
+        let caller: sw_kernel::Principal = "obs@host".parse().expect("principal");
+        let ctx = ContextId::default();
+        // Assert 25 non-reference claims (filling page 1 of 20 rows completely with 0 tickets)
+        // followed by 3 real ticket reference claims on page 2.
+        for i in 0..25 {
+            let sub = started
+                .daemon
+                .submit(sw_kernel::Intent {
+                    principal: caller.clone(),
+                    delegation: None,
+                    parent: None,
+                    key: sw_kernel::IntentKey::new(format!("nonref-{i:03}")).expect("key"),
+                    capability: sw_kernel::CapabilityName::new("claims.assert.v1").expect("cap"),
+                    arguments: json!({
+                        "subject": format!("res_000_{i:03}"),
+                        "type": "note",
+                        "object": {"kind": "value", "value": format!("note-{i}")}
+                    }),
+                    expires: None,
+                    preconditions: Vec::new(),
+                    context: ctx.clone(),
+                })
+                .await
+                .expect("submit nonref");
+            let op_id = match sub {
+                sw_kernel::Submitted::Accepted { operation, .. }
+                | sw_kernel::Submitted::Existing { operation } => operation,
+                other => panic!("unexpected submit: {other:?}"),
+            };
+            let mut changes = started.daemon.feed().changes();
+            loop {
+                changes.borrow_and_update();
+                if let Some(op) = started.daemon.operation(op_id).await.expect("op")
+                    && op.record.settled()
+                {
+                    break;
+                }
+                changes.changed().await.expect("feed");
+            }
+        }
+        for i in 1..=3 {
+            let sub = started
+                .daemon
+                .submit(sw_kernel::Intent {
+                    principal: caller.clone(),
+                    delegation: None,
+                    parent: None,
+                    key: sw_kernel::IntentKey::new(format!("ref-{i:03}")).expect("key"),
+                    capability: sw_kernel::CapabilityName::new("claims.assert.v1").expect("cap"),
+                    arguments: json!({
+                        "subject": format!("zzz_ref_{i:03}"),
+                        "type": "implements",
+                        "object": {"kind": "reference", "source": "youtrack", "id": format!("EMP-{i}")}
+                    }),
+                    expires: None,
+                    preconditions: Vec::new(),
+                    context: ctx.clone(),
+                })
+                .await
+                .expect("submit ref");
+            let op_id = match sub {
+                sw_kernel::Submitted::Accepted { operation, .. }
+                | sw_kernel::Submitted::Existing { operation } => operation,
+                other => panic!("unexpected submit: {other:?}"),
+            };
+            let mut changes = started.daemon.feed().changes();
+            loop {
+                changes.borrow_and_update();
+                if let Some(op) = started.daemon.operation(op_id).await.expect("op")
+                    && op.record.settled()
+                {
+                    break;
+                }
+                changes.changed().await.expect("feed");
+            }
+        }
+
+        let mut obs =
+            TicketSnapshotsObserve::new(slot, snapshots, TicketContextStore::default(), None);
+        // Cap to 1 claims page of 20 rows per run so run 1 walks ONLY non-reference rows on page 1.
+        obs.max_claims_pages = 1;
+        obs.claims_page_rows = 20;
+
+        let run1 = obs
+            .run_observe(&ctx, ObserveArgs { tickets: vec![] })
+            .await
+            .expect("run 1");
+        assert_eq!(
+            run1.output["referenced"],
+            json!(0),
+            "page 1 has 0 reference claims"
+        );
+        let saved_off = obs
+            .discovery_offsets
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&ctx)
+            .copied();
+        assert!(
+            saved_off.is_some_and(|off| off >= 20),
+            "empty filtered claims window MUST advance discovery_offsets instead of repeating offset 0: {saved_off:?}"
+        );
+
+        // Run 2 MUST resume at offset >= 20, discover all 3 reference claims on page 2, and
+        // clear discovery_offsets on completion!
+        let run2 = obs
+            .run_observe(&ctx, ObserveArgs { tickets: vec![] })
+            .await
+            .expect("run 2");
+        assert_eq!(
+            run2.output["referenced"],
+            json!(3),
+            "run 2 must discover all 3 page-2 tickets after empty page-1 window"
+        );
+        assert!(
+            !obs.discovery_offsets
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .contains_key(&ctx),
+            "completed discovery must clear discovery_offsets"
+        );
+
+        started.daemon.stop();
+        let _ = started.thread.join();
     }
 }

@@ -590,6 +590,15 @@ pub(crate) fn stage_rollback(
     write_atomic(&install_path, &rewritten)?;
     let staged = installed::read(staging)
         .map_err(|e| failed(ROLLED_BACK, format!(".previous invalid: {e}")))?;
+    if staged.manifest.id() != bundle {
+        return Err(failed(
+            ROLLED_BACK,
+            format!(
+                ".previous declares bundle {}, expected {bundle}",
+                staged.manifest.id()
+            ),
+        ));
+    }
     if let Some(past) = staged.past(&settings.ceilings) {
         return Err(failed(ROLLED_BACK, past.to_string()));
     }

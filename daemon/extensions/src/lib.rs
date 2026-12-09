@@ -174,6 +174,9 @@ pub struct RuntimeConfig {
     /// Optional pre-scanned [`installed::LoadedBundles`] snapshot so boot scans bundle roots
     /// once across `providers`, `roles`, and `Modules` (`P5`).
     pub preloaded: Option<installed::LoadedBundles>,
+    /// Current host config `[bundles.<id>].trust` tiers enforced on boot AND every cold-start
+    /// reload so a host downgrade cannot be undone by an older on-disk `install.json` (Option A).
+    pub desired_trust: BTreeMap<String, installed::Trust>,
 }
 
 /// The extensions as the composition registered them.
@@ -334,7 +337,7 @@ pub fn register_with_runtime(
     };
     let roles = runtime
         .roles
-        .unwrap_or_else(|| Roles::from_installed(&installed, &current, forbidden));
+        .unwrap_or_else(|| Roles::from_installed(&installed, &current, forbidden.clone()));
     let modules = Modules::new_with_runtime(
         settings,
         installed,
@@ -346,6 +349,8 @@ pub fn register_with_runtime(
         composer.daemon(),
     )?;
     modules.set_invalid_current_bundles(invalid_current);
+    modules.set_desired_trust(runtime.desired_trust);
+    modules.restore_pinned_role_templates(&forbidden);
     for (bundle, view) in modules.bundle_view_decls() {
         if !composer.folds(&view.fold.view) {
             composer.fold_for_bundle(bundle, view);

@@ -142,12 +142,15 @@ pub struct Modules {
     pub(crate) me: Weak<Modules>,
     pub(crate) settings: Settings,
     pub(crate) offered: RwLock<BTreeMap<Digest<BundleKind>, Offer>>,
+    pub(crate) offered_by_bundle: RwLock<BTreeMap<String, BTreeSet<Digest<BundleKind>>>>,
     /// Active `.current` Generation per bundle ID across roots, updated on boot, reload, and
     /// hot-upgrade so multi-generation stores select `.current` deterministically.
     pub(crate) active_generations: RwLock<BTreeMap<String, Digest<BundleKind>>>,
     /// Bundle IDs whose `.current` pointer exists on disk but is invalid/dangling; unpinned
     /// starts fail closed instead of implicitly selecting a nested generation (P1 #6).
     pub(crate) invalid_current_bundles: RwLock<BTreeSet<String>>,
+    /// Host config `[bundles.<id>].trust` tiers enforced on boot and cold-start reloads (Option A).
+    pub(crate) desired_trust: RwLock<BTreeMap<String, crate::installed::Trust>>,
     /// Last started Generation per `(bundle_id, ContextId)`, persisted for exact restore.
     pub(crate) context_generations: crate::lifecycle_ext::ContextGenerations,
     /// Boot-scan failure inventory and per-context failed-start input fingerprints (Phase 4).
@@ -238,6 +241,13 @@ impl Modules {
                 return Err(ExtensionError::Duplicate(reference));
             }
         }
+        let mut offered_by_bundle: BTreeMap<String, BTreeSet<Digest<BundleKind>>> = BTreeMap::new();
+        for (digest, offer) in &offered {
+            offered_by_bundle
+                .entry(offer.manifest.id().to_owned())
+                .or_default()
+                .insert(*digest);
+        }
         let context_generations = crate::lifecycle_ext::ContextGenerations::load(&settings.work);
         let repair = crate::repair::RepairState::new(&settings.work, boot_failures);
         let limit = || {
@@ -249,8 +259,10 @@ impl Modules {
             me: me.clone(),
             settings,
             offered: RwLock::new(offered),
+            offered_by_bundle: RwLock::new(offered_by_bundle),
             active_generations: RwLock::new(active_generations),
             invalid_current_bundles: RwLock::default(),
+            desired_trust: RwLock::default(),
             context_generations,
             repair,
             upgrading_bundles: Mutex::default(),
@@ -421,18 +433,6 @@ impl Modules {
                     )
                 });
         }
-        if let Some(active) = self
-            .active_generations
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&arguments.bundle)
-            .copied()
-            && let Some(offer) = offered
-                .get(&active)
-                .filter(|o| o.manifest.id() == arguments.bundle)
-        {
-            return Ok((active, offer.clone()));
-        }
         if self
             .invalid_current_bundles
             .read()
@@ -446,6 +446,18 @@ impl Modules {
                     arguments.bundle
                 ),
             ));
+        }
+        if let Some(active) = self
+            .active_generations
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&arguments.bundle)
+            .copied()
+            && let Some(offer) = offered
+                .get(&active)
+                .filter(|o| o.manifest.id() == arguments.bundle)
+        {
+            return Ok((active, offer.clone()));
         }
         let mut of_bundle = offered
             .iter()

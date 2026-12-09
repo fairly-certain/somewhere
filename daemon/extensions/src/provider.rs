@@ -212,8 +212,14 @@ impl Providers {
             guard.templates.remove(&id);
             return;
         };
-        let (class, why) =
-            crate::class::class_of(&installed.dir, &installed.generation.to_string());
+        let (class, why) = if installed.trust == crate::installed::Trust::Trusted {
+            crate::class::class_of(&installed.dir, &installed.generation.to_string())
+        } else {
+            (
+                sw_kernel::ProviderClass::EvidenceOnly,
+                "untrusted host tier caps provider class to evidence_only".to_owned(),
+            )
+        };
         tracing::info!(bundle = %id, class = class.name(), %why, "provider.class");
         provider.class = class;
         guard.templates.insert(
@@ -327,8 +333,14 @@ pub(crate) fn providers_from_loaded(
         let id = installed.manifest.id().to_owned();
         // A person's raise holds for the build it names only (K4): any other build of the
         // bundle is evidence only.
-        let (class, why) =
-            crate::class::class_of(&installed.dir, &installed.generation.to_string());
+        let (class, why) = if installed.trust == crate::installed::Trust::Trusted {
+            crate::class::class_of(&installed.dir, &installed.generation.to_string())
+        } else {
+            (
+                sw_kernel::ProviderClass::EvidenceOnly,
+                "untrusted host tier caps provider class to evidence_only".to_owned(),
+            )
+        };
         tracing::info!(bundle = %id, class = class.name(), %why, "provider.class");
         provider.class = class;
         let template = ProviderTemplate {
