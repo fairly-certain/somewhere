@@ -174,31 +174,10 @@ pub(crate) fn remove_entry_any(path: &Path) {
     };
 }
 
-/// Removes legacy flat files directly under `bundle_root`, preserving hidden entries (such as
-/// `.previous` and `.current`) and sibling `<sha256>/` content-addressed generation directories.
+/// Removes ONLY known outgoing legacy flat-install payload files directly under `bundle_root`,
+/// never touching unrelated operator files, symlinks, hidden entries, or subdirectories.
 pub(crate) fn clean_flat_root(bundle_root: &Path) {
-    let Ok(entries) = std::fs::read_dir(bundle_root) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let name_str = name.to_str();
-        if name_str.is_some_and(|n| n.starts_with('.')) {
-            continue;
-        }
-        let p = entry.path();
-        if p.is_dir()
-            && (name_str == Some("generations")
-                || name_str.is_some_and(installed::is_digest_dir_name))
-        {
-            continue;
-        }
-        let _ = if p.is_dir() {
-            std::fs::remove_dir_all(&p)
-        } else {
-            std::fs::remove_file(&p)
-        };
-    }
+    crate::bundle_lock::clean_outgoing_flat_root(bundle_root);
 }
 
 /// Recovers an interrupted `.previous` rotation after a crash by comparing generation digests
@@ -300,7 +279,6 @@ pub(crate) fn verify_fetched_and_stage(
     let trust = args
         .trust
         .or_else(|| settings.desired_trust.get(&args.bundle).copied())
-        .or_else(|| installed::read(from_dir).ok().map(|i| i.trust))
         .unwrap_or(Trust::Untrusted);
 
     let schemas: BTreeMap<String, Value> = serde_json::from_str(&fetched.schemas_json)
@@ -331,8 +309,7 @@ pub(crate) fn verify_fetched_and_stage(
     let mut verified_signer = (fetched.bundle_sig.is_some() || cfg!(feature = "planted"))
         .then(|| fetched.signer.clone())
         .flatten();
-    let mut sig_verified = false;
-    if let Some(sig_text) = &fetched.bundle_sig {
+    let sig_verified = if let Some(sig_text) = &fetched.bundle_sig {
         let roots = signature::signers_path(&settings.config_dir);
         let trusted = signature::signers(&std::fs::read_to_string(&roots).unwrap_or_default());
         let plat = crate::manifest::platform();
@@ -350,7 +327,6 @@ pub(crate) fn verify_fetched_and_stage(
         .map_err(|e| failed(FETCH_FAILED, e.to_string()))?;
         match signature::verify(stmt.as_bytes(), sig_text, &trusted, &roots) {
             Ok(principals) => {
-                sig_verified = true;
                 if let Some(recorded) = &verified_signer
                     && !principals.contains(recorded)
                 {
@@ -370,6 +346,7 @@ pub(crate) fn verify_fetched_and_stage(
                 if verified_signer.is_none() {
                     verified_signer = principals.into_iter().next();
                 }
+                true
             }
             Err(why) => {
                 let reason = if args.promote_authoritative == Some(true) {
@@ -383,14 +360,14 @@ pub(crate) fn verify_fetched_and_stage(
                 ));
             }
         }
-    } else if trust == Trust::Untrusted {
+    } else {
         let reason = if args.promote_authoritative == Some(true) {
             PROMOTION_REFUSED
         } else {
             signature::REASON
         };
-        return Err(failed(reason, "untrusted bundle is missing bundle.sig"));
-    }
+        return Err(failed(reason, "bundle is missing bundle.sig"));
+    };
 
     write_install(
         staging,

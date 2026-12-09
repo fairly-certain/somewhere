@@ -170,9 +170,12 @@ pub(super) fn register_upgrade(
             bundles_dir: bundles_dir.to_path_buf(),
             config_dir: config_dir.to_path_buf(),
             work_dir: work_dir.to_path_buf(),
-            fetcher,
+            fetcher: crate::auto_sign_fetcher(config_dir.to_path_buf(), fetcher),
             providers: Default::default(),
-            desired_trust: BTreeMap::new(),
+            desired_trust: BTreeMap::from([(
+                TX_BUNDLE.into(),
+                sw_extensions::installed::Trust::Trusted,
+            )]),
             ceilings: Default::default(),
             kill_group: Arc::new(crate::kill_group),
             confine,
@@ -524,7 +527,22 @@ pub(crate) fn run_reuse_verified_generation_and_startup_recovery_gate() {
         let gen1 = installed::generation(&m1_dig.parse().expect("digest"), &e1_sha).expect("gen1");
         let v1_hex = installed::digest_dir_name(&gen1);
         let gen1_dir = bundle_dir.join(&v1_hex);
+        let mut v1_fetched = fetched_tx("1.0.0", m1_text.clone(), s1_text.clone(), e1_bytes.clone());
+        crate::sign_fetched_if_unsigned(&tmp.path().join("config"), &mut v1_fetched);
         write_tx_dir(&gen1_dir, &m1_text, &s1_text, &e1_bytes, &e1_sha);
+        std::fs::write(
+            gen1_dir.join(sw_extensions::signature::SIGNATURE),
+            v1_fetched.bundle_sig.as_deref().expect("sig"),
+        )
+        .expect("write v1 sig");
+        std::fs::write(
+            gen1_dir.join(installed::INSTALL),
+            format!(
+                "{{\n  \"executable\": \"{TX_BUNDLE}\",\n  \"executable_sha256\": \"{e1_sha}\",\n  \"trust\": \"trusted\",\n  \"signer\": \"{}\"\n}}",
+                v1_fetched.signer.as_deref().expect("signer")
+            ),
+        )
+        .expect("write signed v1 install");
         std::fs::write(bundle_dir.join(installed::CURRENT), &v1_hex).expect("write .current");
         let original_v1_ino = std::fs::metadata(&gen1_dir).expect("stat gen1").ino();
 
@@ -532,7 +550,7 @@ pub(crate) fn run_reuse_verified_generation_and_startup_recovery_gate() {
             build_tx_bundle_parts("2.0.0", "v2-reuse-view", None, &self_exe);
         let fetcher: Arc<dyn BundleFetcher> = Arc::new(QueueFetcher(Mutex::new(VecDeque::from([
             fetched_tx("2.0.0", m2_text, s2_text, e2_bytes),
-            fetched_tx("1.0.0", m1_text.clone(), s1_text.clone(), e1_bytes.clone()),
+            v1_fetched,
         ]))));
 
         let default_ctx = ContextId::default();

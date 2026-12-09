@@ -817,7 +817,10 @@ pub(crate) fn run_gate() {
                             desired_trust: BTreeMap::from([(ACME_BUNDLE.into(), Trust::Trusted)]),
                             probe_timeout: Duration::from_secs(5),
                             default_drain_timeout: Duration::from_secs(2),
-                            fetcher: Arc::clone(&fetcher),
+                            fetcher: crate::auto_sign_fetcher(
+                                config_dir.to_path_buf(),
+                                Arc::clone(&fetcher),
+                            ),
                             modules: Some(ext.modules().clone()),
                         },
                         "swd",

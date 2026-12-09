@@ -24,6 +24,28 @@ use crate::registry::Registry;
 use crate::retention::RetentionState;
 
 impl Modules {
+    pub(crate) fn current_in(
+        &self,
+        context: &ContextId,
+        capability: &CapabilityName,
+    ) -> Option<std::sync::Arc<crate::registry::CapabilityDecl>> {
+        self.provider_in(context, capability)
+            .and_then(|(_, _, l)| l.decls.get(capability).cloned())
+    }
+
+    pub(crate) fn current(
+        &self,
+        capability: &CapabilityName,
+    ) -> Option<std::sync::Arc<crate::registry::CapabilityDecl>> {
+        self.current_in(&ContextId::default(), capability)
+            .or_else(|| {
+                self.rows
+                    .values()
+                    .filter_map(|m| m.at.loaded())
+                    .find_map(|l| l.decls.get(capability).cloned())
+            })
+    }
+
     pub(crate) fn digest_of(
         &self,
         context: &ContextId,
@@ -199,17 +221,17 @@ pub(crate) fn page(core: &Core, request: &ViewRequest) -> Result<ViewPage, Refus
         sw_digest::digest(&json!({"view": VIEW, "builtin": true}).to_string())
             .map_err(|e| Refusal::new(Code::Failed, reason::SW_VIEW_UNKNOWN, e.to_string()))?;
     let cur = crate::kernel::cursor(core);
+    let all_contexts = is_daemon_all_contexts(request);
     let boot_failures: Vec<BundleFailure> = core
         .modules
         .source
         .as_ref()
-        .map(|s| s.boot_failures())
+        .map(|s| s.boot_failures_for_context((!all_contexts).then_some(&request.context)))
         .unwrap_or_default();
 
     // 1. Collect ONLY rows visible to this Context BEFORE pagination or JSON expansion.
     let mut visible: Vec<Entry<'_>> = Vec::new();
     let mut lifecycle_keys: BTreeSet<(String, ContextId)> = BTreeSet::new();
-    let all_contexts = is_daemon_all_contexts(request);
     if all_contexts {
         for (ctx, id, module) in core.modules.iter_rows() {
             let has_row = module.last.is_some() || matches!(module.at, ModuleAt::Failed(_));

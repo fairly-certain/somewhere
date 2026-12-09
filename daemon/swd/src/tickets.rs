@@ -117,6 +117,7 @@ impl TicketSettings {
 pub struct TicketContextMap {
     per_context: BTreeMap<ContextId, TicketSettings>,
     known_contexts: BTreeSet<ContextId>,
+    removed_contexts: BTreeSet<ContextId>,
 }
 
 impl TicketContextMap {
@@ -186,8 +187,20 @@ impl TicketContextStore {
         }
     }
 
-    pub fn replace(&self, map: TicketContextMap) {
+    pub fn replace(&self, mut map: TicketContextMap) {
         if let Ok(mut guard) = self.inner.write() {
+            for prev in guard
+                .known_contexts
+                .iter()
+                .chain(guard.removed_contexts.iter())
+            {
+                if !prev.is_default()
+                    && !map.known_contexts.contains(prev)
+                    && !map.per_context.contains_key(prev)
+                {
+                    map.removed_contexts.insert(prev.clone());
+                }
+            }
             *guard = map;
         }
     }
@@ -205,6 +218,59 @@ impl TicketContextStore {
             .map(|g| g.scheduled_contexts(roles))
             .unwrap_or_default()
     }
+
+    /// Returns whether `context` is currently active in the live config (default Context is
+    /// always active; ad-hoc named Contexts remain active when no named Contexts are configured
+    /// unless they were explicitly removed by a live config reload).
+    pub fn is_active_context(&self, context: &ContextId) -> bool {
+        self.inner
+            .read()
+            .map(|g| {
+                if context.is_default() {
+                    return true;
+                }
+                if g.removed_contexts.contains(context) {
+                    return false;
+                }
+                g.known_contexts.contains(context)
+                    || g.per_context.contains_key(context)
+                    || g.known_contexts.iter().all(ContextId::is_default)
+            })
+            .unwrap_or(true)
+    }
+}
+
+/// Reconciles recurring `tickets.snapshots.observe.v1` schedules after a live `config.toml`
+/// reload: cancels removed Contexts' schedules and submits schedules for newly added Contexts.
+pub(crate) async fn reconcile_live_schedules(
+    daemon: &sw_core::DaemonSlot,
+    store: &TicketContextStore,
+    roles: Option<&sw_extensions::Roles>,
+) {
+    let Some(daemon) = daemon.get().cloned() else {
+        return;
+    };
+    let Ok(cap) = CapabilityName::new(SNAPSHOTS_OBSERVE_CAPABILITY) else {
+        return;
+    };
+    let active = store.scheduled_contexts(roles);
+    let mut schedules = Vec::with_capacity(active.len());
+    let mut schedule_contexts = BTreeMap::new();
+    for ctx in &active {
+        let name = snapshot_schedule_name(ctx);
+        schedule_contexts.insert(name.clone(), ctx.clone());
+        schedules.push(StartRead {
+            name,
+            capability: cap.clone(),
+            arguments: json!({}),
+        });
+    }
+    let _ = daemon
+        .cancel_orphaned_context_schedules(&cap, &active)
+        .await;
+    let _ = daemon
+        .submit_schedules_with_contexts(&schedules, &schedule_contexts)
+        .await;
 }
 
 pub(crate) fn normalize_issue_base_url(base: &str) -> String {
@@ -384,7 +450,7 @@ pub fn register_for_context_store(
         SchemaDoc::parse(RESOLVE_OUTPUT).map_err(|e| bad(&e))?,
         Effect::RepeatableRead(Arc::new(TicketResolve {
             snapshots: snapshots.clone(),
-            contexts,
+            contexts: contexts.clone(),
             roles: roles.clone(),
         })),
         ADAPTER,
@@ -425,6 +491,7 @@ pub fn register_for_context_store(
         Effect::RepeatableRead(Arc::new(TicketSnapshotsObserve::new(
             daemon,
             snapshots.clone(),
+            contexts,
             roles,
         ))),
         ADAPTER,

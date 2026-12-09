@@ -239,7 +239,7 @@ impl Extensions {
 
     /// Scoped boot-scan and active runtime bundle failures (sanitized, no raw host paths).
     pub fn module_failures(&self) -> Vec<sw_kernel::bundle::BundleFailure> {
-        self.modules.collect_boot_failures()
+        self.modules.collect_boot_failures_for(None)
     }
 }
 

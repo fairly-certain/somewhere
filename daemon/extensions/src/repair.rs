@@ -10,7 +10,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sha2::{Digest as _, Sha256};
 use sw_digest::{Bundle as BundleKind, Digest};
 use sw_kernel::bundle::BundleFailure;
 use sw_kernel::{ContextId, Reason};
@@ -18,7 +17,7 @@ use sw_kernel::{ContextId, Reason};
 use crate::ExtensionError;
 use crate::installed::Installed;
 use crate::modules::{Behind, Modules};
-use crate::upgrade_stage::{sha256_hex, write_atomic_via};
+use crate::upgrade_stage::write_atomic_via;
 
 const FAILED_INPUTS_FILE: &str = "extensions-failed-inputs.json";
 pub(crate) const FAILED_INPUTS_DIR: &str = ".failed-inputs";
@@ -85,6 +84,16 @@ impl RepairBucket {
         }
     }
 
+    /// Returns whether at least 1 repair token is available at `now` without consuming it.
+    pub(crate) fn peek_available(&self, now: Timestamp) -> bool {
+        let mut tokens = self.tokens;
+        if let Some(prev) = self.last_refill {
+            let secs = (now.duration_since(prev).as_secs_f64()).max(0.0);
+            tokens = (tokens + secs * self.refill_per_sec).min(self.capacity);
+        }
+        tokens >= 1.0
+    }
+
     /// Consumes 1 repair token if available at `now` after refilling elapsed time.
     pub(crate) fn try_take(&mut self, now: Timestamp) -> bool {
         if let Some(prev) = self.last_refill {
@@ -106,59 +115,9 @@ impl RepairBucket {
     }
 }
 
-/// Computes a deterministic SHA-256 fingerprint over all mutable/reinstallable inputs of `inst`
-/// (including the actual on-disk executable bytes, trust, signer, conformance, and effective
-/// settings) so same-digest repairs are distinguished from unchanged tampered binaries.
-pub(crate) fn input_revision(inst: &Installed, settings: Option<&Value>) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(inst.generation.to_string().as_bytes());
-    hasher.update(b"\0");
-    match std::fs::read(&inst.executable) {
-        Ok(bytes) => hasher.update(sha256_hex(&bytes).as_bytes()),
-        Err(_) => hasher.update(b"missing"),
-    }
-    hasher.update(b"\0");
-    hasher.update(format!("{:?}", inst.trust).as_bytes());
-    hasher.update(b"\0");
-    if let Some(signer) = &inst.signer {
-        hasher.update(signer.as_bytes());
-    }
-    hasher.update(b"\0");
-    if let Some(conf) = &inst.conformance {
-        hasher.update(conf.as_bytes());
-    }
-    hasher.update(b"\0");
-    if let Some(val) = settings
-        && let Ok(text) = serde_json::to_string(val)
-    {
-        hasher.update(text.as_bytes());
-    }
-    let sum = hasher.finalize();
-    let hex: String = sum.iter().map(|b| format!("{b:02x}")).collect();
-    format!("sha256:{hex}")
-}
-
-/// Returns whether `inst.executable` currently exists on disk and its SHA-256 matches
-/// `inst.executable_sha256`.
-pub(crate) fn actual_executable_matches(inst: &Installed) -> bool {
-    std::fs::symlink_metadata(&inst.executable)
-        .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
-        && std::fs::read(&inst.executable)
-            .is_ok_and(|bytes| sha256_hex(&bytes) == inst.executable_sha256)
-}
-
-/// Whether `reason` is an unchanged deterministic refusal that must consume ZERO periodic
-/// retry budget unless the underlying bundle inputs changed.
-pub(crate) fn is_deterministic_refusal(reason: &str) -> bool {
-    matches!(
-        reason,
-        "SW_EXTENSION_DIGEST"
-            | "SW_EXTENSION_SIGNATURE"
-            | "SW_MANIFEST_UNTRUSTED"
-            | "SW_CONFIG_VALIDATION_FAILED"
-            | "SW_EXTENSION_INSTALL"
-    )
-}
+pub(crate) use crate::bundle_lock::{
+    actual_executable_matches, input_revision, is_deterministic_refusal,
+};
 
 fn failed_inputs_path(work_dir: &Path) -> PathBuf {
     if work_dir.file_name().and_then(|n| n.to_str()) == Some("extensions") {
@@ -266,6 +225,7 @@ pub(crate) struct SelfHealCheck<'a> {
     pub(crate) inst: Option<&'a Installed>,
     pub(crate) settings: Option<&'a Value>,
     pub(crate) now: Timestamp,
+    pub(crate) consume_token: bool,
 }
 
 impl FailedInputStore {
@@ -289,27 +249,31 @@ impl FailedInputStore {
                     return true;
                 }
             } else if !is_deterministic_refusal(reason_str) {
-                return self.take_repair_token(bundle, context, check.now);
+                return self.check_repair_token(bundle, context, check.now, check.consume_token);
             }
         }
         if is_deterministic_refusal(reason_str) {
             return false;
         }
-        self.take_repair_token(bundle, context, check.now)
+        self.check_repair_token(bundle, context, check.now, check.consume_token)
     }
 
-    pub(crate) fn take_repair_token(
+    fn check_repair_token(
         &self,
         bundle: &str,
         context: &ContextId,
         now: Timestamp,
+        consume: bool,
     ) -> bool {
-        self.buckets
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+        let mut guard = self.buckets.lock().unwrap_or_else(PoisonError::into_inner);
+        let bucket = guard
             .entry((bundle.to_owned(), context.clone()))
-            .or_default()
-            .try_take(now)
+            .or_default();
+        if consume {
+            bucket.try_take(now)
+        } else {
+            bucket.peek_available(now)
+        }
     }
 
     fn flush_snapshot(
@@ -472,11 +436,17 @@ impl Modules {
     /// `modules` View, and role availability survive restarts without triggering retry storms.
     pub(crate) fn rehydrate_persisted_failures(&self) {
         for ((bundle, ctx), rec) in self.repair.failed_inputs.snapshot_records() {
-            let Some(chosen_digest) = self.active_digest(&bundle).or_else(|| {
-                rec.generation
-                    .as_deref()
-                    .and_then(|d| d.parse::<Digest<BundleKind>>().ok())
-            }) else {
+            // Prefer the failed Context's own persisted Generation or Context pin before
+            // falling back to bundle-wide active digest.
+            let pinned = rec
+                .generation
+                .as_deref()
+                .and_then(|d| d.parse::<Digest<BundleKind>>().ok())
+                .filter(|d| self.offered_read().contains_key(d));
+            let Some(chosen_digest) = pinned
+                .or_else(|| self.context_generation(&bundle, &ctx))
+                .or_else(|| self.active_digest(&bundle))
+            else {
                 continue;
             };
             let Some(offer) = self.offered_read().get(&chosen_digest).cloned() else {
@@ -489,6 +459,7 @@ impl Modules {
                 Some(rec.reason.as_str()),
                 &chosen_digest,
                 &offer,
+                false,
             ) {
                 continue;
             }
@@ -535,14 +506,36 @@ impl Modules {
         }
     }
 
-    /// Returns all sanitized boot-scan failures plus any active Context-scoped start failures
-    /// for surfacing through `BundleSource::boot_failures` (no raw host paths).
-    /// Takes snapshots sequentially without nested locks (avoiding any `running` <-> `offered`
-    /// lock-order inversion).
-    pub(crate) fn collect_boot_failures(&self) -> Vec<BundleFailure> {
-        let mut out = self.repair.boot_failures.clone();
-        // Snapshot `offered` (digest -> bundle_id) first, then `running` keys, then `last_failures`
-        // — never nesting locks.
+    /// Returns sanitized boot-scan failures plus active Context-scoped start failures.
+    /// When `filter_ctx` is `Some(ctx)`, skips host-wide `offered` and `running` scans entirely
+    /// whenever `ctx` has no active start failures, and preserves strict lock ordering when it does.
+    pub(crate) fn collect_boot_failures_for(
+        &self,
+        filter_ctx: Option<&ContextId>,
+    ) -> Vec<BundleFailure> {
+        let mut out: Vec<BundleFailure> = self
+            .repair
+            .boot_failures
+            .iter()
+            .filter(|f| {
+                filter_ctx
+                    .is_none_or(|want| f.context.is_none() || f.context.as_ref() == Some(want))
+            })
+            .cloned()
+            .collect();
+        // Fast path: inspect `last_failures` first without taking `offered` or `running` locks.
+        let failures: Vec<_> = self
+            .last_failures
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter(|((_, ctx), _)| filter_ctx.is_none_or(|want| ctx == want))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        if failures.is_empty() {
+            return out;
+        }
+        // Snapshot `offered` (digest -> bundle_id) first, then `running` keys — never nesting locks.
         let digest_to_bundle: BTreeMap<Digest<BundleKind>, String> = self
             .offered_read()
             .iter()
@@ -553,18 +546,18 @@ impl Modules {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .keys()
+            .filter(|k| {
+                filter_ctx.is_none_or(|want| {
+                    k.context
+                        .as_ref()
+                        .map_or_else(|| want.is_default(), |c| c == want)
+                })
+            })
             .filter_map(|k| {
                 let bundle = digest_to_bundle.get(&k.digest)?;
                 let ctx = k.context.clone().unwrap_or_default();
                 Some(((bundle.clone(), ctx), k.digest.to_string()))
             })
-            .collect();
-        let failures: Vec<_> = self
-            .last_failures
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
         for ((bundle, ctx), f) in failures {
             let rec = self.repair.failed_inputs.get(&bundle, &ctx);
@@ -618,8 +611,9 @@ impl Modules {
             .record_failure(bundle, context, generation, rev, reason, detail, since);
     }
 
-    /// Evaluates whether a `failed` module row in `restore()` is eligible for self-healing
-    /// (new Generation, same-digest repair, changed inputs, or token-bucketed transient retry).
+    /// Evaluates whether a `failed` module row is eligible for self-healing; consumes a
+    /// transient retry token only when `consume_token` is `true` (at actual submission time).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn should_self_heal_failed(
         &self,
         bundle: &str,
@@ -628,6 +622,7 @@ impl Modules {
         row_reason: Option<&str>,
         offer_digest: &Digest<BundleKind>,
         offer: &crate::modules::Offer,
+        consume_token: bool,
     ) -> bool {
         let failed_digest = row_digest.parse::<Digest<BundleKind>>().ok();
         let inst = match &offer.code {
@@ -646,6 +641,7 @@ impl Modules {
                 inst,
                 settings: settings.as_ref(),
                 now,
+                consume_token,
             },
         )
     }

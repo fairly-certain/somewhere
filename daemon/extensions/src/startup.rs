@@ -480,7 +480,13 @@ impl Modules {
                 continue;
             }
             if let Some(rec) = self.repair.failed_inputs.get(&id, &ctx)
-                && let Some(chosen_digest) = self.active_digest(&id)
+                && let Some(chosen_digest) = rec
+                    .generation
+                    .as_deref()
+                    .and_then(|d| d.parse::<Digest<BundleKind>>().ok())
+                    .filter(|d| self.offered_read().contains_key(d))
+                    .or_else(|| self.context_generation(&id, &ctx))
+                    .or_else(|| self.active_digest(&id))
                 && let Some(offer) = self.offered_read().get(&chosen_digest).cloned()
                 && !self.should_self_heal_failed(
                     &id,
@@ -489,6 +495,7 @@ impl Modules {
                     Some(rec.reason.as_str()),
                     &chosen_digest,
                     &offer,
+                    true,
                 )
             {
                 continue;

@@ -789,7 +789,14 @@ impl BundleSource for Modules {
     }
 
     fn boot_failures(&self) -> Vec<sw_kernel::bundle::BundleFailure> {
-        self.collect_boot_failures()
+        self.collect_boot_failures_for(None)
+    }
+
+    fn boot_failures_for_context(
+        &self,
+        context: Option<&ContextId>,
+    ) -> Vec<sw_kernel::bundle::BundleFailure> {
+        self.collect_boot_failures_for(context)
     }
 }
 

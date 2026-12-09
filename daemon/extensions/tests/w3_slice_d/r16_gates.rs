@@ -201,8 +201,9 @@ pub(crate) fn run_upgrade_tmp_named_executable_backup_and_rollback_gate() {
         );
         let v2_inst = installed::read(&bundle_dir.join(&v2_hex)).expect("read v2");
         assert_eq!(
-            v2_inst.signer, None,
-            "unverified signer without bundle.sig must not be persisted to install.json"
+            v2_inst.signer.as_deref(),
+            Some("test-publisher@example"),
+            "spoofed unverified signer must never be persisted; only verified bundle.sig signer counts"
         );
         let previous_dir = bundle_dir.join(".previous");
         assert!(

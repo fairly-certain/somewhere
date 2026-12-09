@@ -97,6 +97,7 @@ async fn read_optional_view_all(
     const MAX_PAGES: usize = 16;
     let mut offset = 0usize;
     let mut merged: Option<ViewPage> = None;
+    let mut truncated = false;
     for _ in 0..MAX_PAGES {
         let req = ViewRequest {
             view: name.into(),
@@ -120,12 +121,32 @@ async fn read_optional_view_all(
             .filter(|&o| o > offset);
         match &mut merged {
             None => merged = Some(page),
-            Some(acc) => acc.rows.extend(page.rows),
+            Some(acc) => {
+                acc.rows.extend(page.rows);
+                acc.omissions = page.omissions;
+            }
         }
         match next_offset {
-            Some(next) => offset = next,
-            None => break,
+            Some(next) => {
+                offset = next;
+                truncated = true;
+            }
+            None => {
+                truncated = false;
+                break;
+            }
         }
+    }
+    if truncated && let Some(acc) = &mut merged {
+        acc.coverage.push(Coverage {
+            source: name.into(),
+            status: CoverageStatus::Checked,
+            freshness: Freshness::Current,
+            complete: false,
+            observed_at: None,
+            received_at: None,
+            detail: Some(format!("{name} view exceeded {MAX_PAGES}-page scan cap")),
+        });
     }
     merged
 }
@@ -255,7 +276,13 @@ pub async fn issues_page(
                 detail: None,
             }]
         });
-    if modules_page.is_none() {
+    if let Some(mp) = &modules_page {
+        for cov in &mp.coverage {
+            if !cov.complete || cov.status != CoverageStatus::Checked {
+                coverage.push(cov.clone());
+            }
+        }
+    } else {
         coverage.push(Coverage {
             source: sw_kernel::bundle::VIEW.to_owned(),
             status: CoverageStatus::Unavailable,

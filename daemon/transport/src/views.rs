@@ -346,10 +346,13 @@ pub async fn read(
         };
         let requested_offset = request.offset;
         let requested_rows = request.budget.rows;
+        let requested_bytes = request.budget.bytes;
         let merging_conditions = query.name == "conditions" && !extra_module_conditions.is_empty();
-        if merging_conditions {
+        let merging_readiness = query.name == "readiness" && !extra_module_conditions.is_empty();
+        if merging_conditions || merging_readiness {
             request.offset = 0;
             request.budget.rows = None;
+            request.budget.bytes = None;
         }
         let mut page = daemon
             .catalogue_view(request)
@@ -393,6 +396,9 @@ pub async fn read(
                 live,
                 daemon.now(),
             );
+            if merging_readiness {
+                paginate_merged_page(&mut page, requested_offset, requested_rows, requested_bytes);
+            }
         }
         if merging_conditions {
             let mut seen: std::collections::BTreeSet<String> = page
@@ -402,6 +408,9 @@ pub async fn read(
                 .map(str::to_owned)
                 .collect();
             for row in extra_module_conditions {
+                if !condition_row_matches_args(&row, &query.arguments) {
+                    continue;
+                }
                 let digest = row
                     .pointer("/condition/digest")
                     .and_then(Value::as_str)
@@ -411,20 +420,7 @@ pub async fn read(
                     page.rows.push(row);
                 }
             }
-            // Apply caller offset & row budget AFTER merging module conditions so bounded pages
-            // never exceed `budget.rows` or repeat rows across continuation pages.
-            let total = page.rows.len();
-            let start = requested_offset.min(total);
-            let limit = requested_rows.unwrap_or(usize::MAX);
-            let end = start.saturating_add(limit).min(total);
-            page.rows = page.rows[start..end].to_vec();
-            let omitted_rows = total.saturating_sub(end);
-            page.budget.rows = requested_rows;
-            page.omissions.rows = omitted_rows;
-            page.omissions.continuation = (omitted_rows > 0).then_some(sw_kernel::Continuation {
-                at: page.cursor,
-                offset: end,
-            });
+            paginate_merged_page(&mut page, requested_offset, requested_rows, requested_bytes);
         }
         if query.name == "peers" {
             crate::mapping::peers(&mut page);
@@ -478,6 +474,86 @@ pub async fn record(
         .record_read(read)
         .await
         .map_err(|e| errors::refusal_of(&e))
+}
+
+fn condition_row_matches_args(row: &Value, args: &BTreeMap<String, String>) -> bool {
+    for (k, v) in args {
+        if v.is_empty() || matches!(k.as_str(), "fields" | "freshness" | "max_age" | "wait") {
+            continue;
+        }
+        let field = match k.as_str() {
+            "key" => row
+                .get("key")
+                .or_else(|| row.pointer("/condition/digest"))
+                .and_then(Value::as_str),
+            "kind" => row.pointer("/condition/kind").and_then(Value::as_str),
+            "subject" => row
+                .pointer("/condition/arguments/bundle")
+                .or_else(|| row.pointer("/subject"))
+                .and_then(Value::as_str),
+            "bundle" => row
+                .pointer("/condition/arguments/bundle")
+                .and_then(Value::as_str),
+            "reason" => row
+                .pointer("/condition/arguments/reason")
+                .and_then(Value::as_str),
+            "state" | "status" => row.get("state").and_then(Value::as_str),
+            "severity" => row.get("severity").and_then(Value::as_str),
+            other => row
+                .get(other)
+                .or_else(|| row.pointer(&format!("/condition/arguments/{other}")))
+                .and_then(Value::as_str),
+        };
+        if !field.is_some_and(|got| got.eq_ignore_ascii_case(v)) {
+            return false;
+        }
+    }
+    true
+}
+
+fn paginate_merged_page(
+    page: &mut sw_kernel::ViewPage,
+    requested_offset: usize,
+    requested_rows: Option<usize>,
+    requested_bytes: Option<usize>,
+) {
+    let total = page.rows.len();
+    let start = requested_offset.min(total);
+    let max_rows = requested_rows.unwrap_or(usize::MAX);
+    let max_bytes = requested_bytes.unwrap_or(usize::MAX);
+    let mut kept = Vec::new();
+    let mut used_bytes = 0usize;
+    let mut byte_capped = false;
+    for row in page.rows.iter().skip(start).take(max_rows) {
+        let size = serde_json::to_vec(row).map_or(0, |b| b.len());
+        if !kept.is_empty() && used_bytes.saturating_add(size) > max_bytes {
+            byte_capped = true;
+            break;
+        }
+        used_bytes = used_bytes.saturating_add(size);
+        kept.push(row.clone());
+    }
+    let end = start + kept.len();
+    let omitted_rows = total.saturating_sub(end);
+    let omitted_bytes = if byte_capped && omitted_rows > 0 {
+        page.rows
+            .iter()
+            .skip(end)
+            .map(|r| serde_json::to_vec(r).map_or(0, |b| b.len()))
+            .sum::<usize>()
+            .max(1)
+    } else {
+        0
+    };
+    page.rows = kept;
+    page.budget.rows = requested_rows;
+    page.budget.bytes = requested_bytes;
+    page.omissions.rows = omitted_rows;
+    page.omissions.bytes = omitted_bytes;
+    page.omissions.continuation = (omitted_rows > 0).then_some(sw_kernel::Continuation {
+        at: page.cursor,
+        offset: end,
+    });
 }
 
 #[cfg(test)]

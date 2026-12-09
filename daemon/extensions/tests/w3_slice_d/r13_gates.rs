@@ -1042,7 +1042,11 @@ pub(crate) fn run_nested_boot_orphan_cleanup_and_untrusted_to_trusted_sync_gate(
 
         let persisted = installed::read(&gen1_dir).expect("read persisted v1");
         assert_eq!(persisted.trust, Trust::Trusted);
-        assert_eq!(persisted.signer, None, "old signer must be cleared");
+        assert_eq!(
+            persisted.signer.as_deref(),
+            Some("test-publisher@example"),
+            "old signer must be replaced by the newly verified signer"
+        );
         assert_eq!(
             persisted.conformance.as_deref(),
             Some(expected_conformance.as_str()),
@@ -1052,9 +1056,12 @@ pub(crate) fn run_nested_boot_orphan_cleanup_and_untrusted_to_trusted_sync_gate(
             gen1_dir.join(sw_extensions::class::CONFORMANCE).is_file(),
             "conformance.json must be synced into reused <v1_hex>/"
         );
-        assert!(
-            !gen1_dir.join(signature::SIGNATURE).exists(),
-            "stale bundle.sig must be removed for exact 5-file parity with staging"
+        let synced_sig =
+            std::fs::read_to_string(gen1_dir.join(signature::SIGNATURE)).expect("synced bundle.sig");
+        assert_ne!(
+            synced_sig.trim(),
+            "stale-old-sig",
+            "stale bundle.sig must be replaced by verified signature"
         );
         assert_eq!(
             std::fs::metadata(&v1_exe).expect("stat v1 exe after").ino(),

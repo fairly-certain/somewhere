@@ -12,7 +12,7 @@
 
 use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -287,6 +287,125 @@ fn run_network_bundle(version: &str) -> i32 {
 }
 
 // --- Test Harness & Fetcher ------------------------------------------------------------
+
+#[derive(Debug)]
+struct AutoSignFetcher {
+    config_dir: PathBuf,
+    inner: Arc<dyn BundleFetcher>,
+}
+
+pub(crate) fn test_signing_key() -> &'static (tempfile::TempDir, PathBuf, String) {
+    static KEY: std::sync::OnceLock<(tempfile::TempDir, PathBuf, String)> =
+        std::sync::OnceLock::new();
+    KEY.get_or_init(|| {
+        let dir = tempfile::Builder::new()
+            .prefix("sw-test-key-")
+            .tempdir_in("/tmp")
+            .expect("key tempdir");
+        let priv_key = dir.path().join("key");
+        let out = std::process::Command::new("ssh-keygen")
+            .args([
+                "-q",
+                "-t",
+                "ed25519",
+                "-N",
+                "",
+                "-C",
+                "test-pub",
+                "-f",
+                priv_key.to_str().expect("utf8"),
+            ])
+            .output()
+            .expect("ssh-keygen");
+        assert!(out.status.success(), "ssh-keygen: {out:?}");
+        let pub_key = std::fs::read_to_string(dir.path().join("key.pub")).expect("pub");
+        (dir, priv_key, pub_key)
+    })
+}
+
+pub(crate) fn sign_fetched_if_unsigned(config_dir: &Path, fetched: &mut FetchedBundle) {
+    if fetched.bundle_sig.is_some() {
+        return;
+    }
+    let (_, priv_key, pub_key) = test_signing_key();
+    let signer = "test-publisher@example";
+    let signers_path = sw_extensions::signature::signers_path(config_dir);
+    let _ = std::fs::create_dir_all(config_dir);
+    let line = format!(
+        "{signer} namespaces=\"{}\" {pub_key}",
+        sw_extensions::signature::NAMESPACE
+    );
+    let existing = std::fs::read_to_string(&signers_path).unwrap_or_default();
+    if !existing.contains(pub_key.trim()) {
+        let _ = std::fs::write(&signers_path, format!("{existing}{line}"));
+    }
+    let Ok(schemas) = serde_json::from_str::<BTreeMap<String, Value>>(&fetched.schemas_json) else {
+        return;
+    };
+    let Ok(manifest) = manifest::Manifest::read(&fetched.manifest_json, &schemas) else {
+        return;
+    };
+    let Ok(schemas_dig) = sw_extensions::signature::schemas_digest(&fetched.schemas_json) else {
+        return;
+    };
+    let plat = manifest::platform();
+    let Ok(stmt) = sw_extensions::signature::Statement {
+        bundle: manifest.id(),
+        version: &manifest.manifest.version,
+        platform: &plat,
+        manifest: manifest.digest.to_string(),
+        schemas: schemas_dig,
+        executable_sha256: &fetched.executable_sha256,
+    }
+    .text() else {
+        return;
+    };
+    let work = tempfile::Builder::new()
+        .prefix("sw-sign-")
+        .tempdir_in("/tmp")
+        .expect("sign tmp");
+    let stmt_path = work.path().join("stmt");
+    std::fs::write(&stmt_path, stmt).expect("write stmt");
+    let out = std::process::Command::new("ssh-keygen")
+        .args([
+            "-q",
+            "-Y",
+            "sign",
+            "-f",
+            priv_key.to_str().expect("utf8"),
+            "-n",
+            sw_extensions::signature::NAMESPACE,
+            stmt_path.to_str().expect("utf8"),
+        ])
+        .output()
+        .expect("ssh-keygen sign");
+    assert!(out.status.success(), "ssh-keygen sign: {out:?}");
+    let sig = std::fs::read_to_string(work.path().join("stmt.sig")).expect("read sig");
+    fetched.bundle_sig = Some(sig);
+    fetched.signer = Some(signer.to_owned());
+}
+
+impl BundleFetcher for AutoSignFetcher {
+    fn fetch<'a>(
+        &'a self,
+        request: &'a FetchRequest,
+    ) -> EffectFuture<'a, Result<FetchedBundle, FetchError>> {
+        let fut = self.inner.fetch(request);
+        let cfg = self.config_dir.clone();
+        Box::pin(async move {
+            let mut res = fut.await?;
+            sign_fetched_if_unsigned(&cfg, &mut res);
+            Ok(res)
+        })
+    }
+}
+
+pub(crate) fn auto_sign_fetcher(
+    config_dir: PathBuf,
+    inner: Arc<dyn BundleFetcher>,
+) -> Arc<dyn BundleFetcher> {
+    Arc::new(AutoSignFetcher { config_dir, inner })
+}
 
 #[derive(Debug, Default)]
 struct MockFetcher {
@@ -583,7 +702,7 @@ async fn test_live_provider_hotswap_and_faulty_rollback() {
                 desired_trust: BTreeMap::from([(PROVIDER_BUNDLE.into(), Trust::Trusted)]),
                 probe_timeout: Duration::from_secs(5),
                 default_drain_timeout: Duration::from_secs(2),
-                fetcher: fetcher.clone(),
+                fetcher: auto_sign_fetcher(config.clone(), fetcher.clone()),
                 modules: Some(extensions.modules().clone()),
             },
             "swd",
@@ -761,7 +880,7 @@ async fn test_live_network_role_hotswap_and_rollback() {
                 desired_trust: BTreeMap::from([(NETWORK_BUNDLE.into(), Trust::Trusted)]),
                 probe_timeout: Duration::from_secs(5),
                 default_drain_timeout: Duration::from_secs(2),
-                fetcher: fetcher.clone(),
+                fetcher: auto_sign_fetcher(config.clone(), fetcher.clone()),
                 modules: Some(extensions.modules().clone()),
             },
             "swd",

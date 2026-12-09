@@ -261,11 +261,10 @@ pub(super) fn remaining_effect_budget() -> Duration {
 
 pub(super) fn resolve_stage_budget(total_remaining: Duration) -> Duration {
     let third = total_remaining / 3;
-    let floor = MIN_STAGE_BUDGET.min(total_remaining);
     third
-        .max(floor)
         .min(MAX_RESOLVE_STAGE_BUDGET)
         .min(total_remaining)
+        .max(Duration::from_millis(1).min(total_remaining))
 }
 
 pub(super) fn read_stage_budget(remaining_after_resolve: Duration) -> Duration {
@@ -343,6 +342,14 @@ impl Execute for TicketResolve {
                 Option<CallProvenance>,
             )> = None;
 
+            let explicit_expected_source = routing_input.split_once(':').and_then(|(s, r)| {
+                let s = s.trim();
+                (!s.is_empty()
+                    && !r.trim().is_empty()
+                    && !s.eq_ignore_ascii_case("http")
+                    && !s.eq_ignore_ascii_case("https"))
+                .then(|| s.to_ascii_lowercase())
+            });
             for source in &routed {
                 let stage_left = resolve_stage.remaining();
                 if stage_left.is_zero() {
@@ -354,6 +361,16 @@ impl Execute for TicketResolve {
                     .await
                 {
                     Ok((ticket_ref, prov)) => {
+                        if let Some(want) = &explicit_expected_source
+                            && !ticket_ref.source.eq_ignore_ascii_case(want)
+                        {
+                            let label = source.bundle_id().unwrap_or_else(|| source.kind());
+                            resolve_warnings.push(format!(
+                                "{label}: returned source {:?} for explicit binding {:?}",
+                                ticket_ref.source, want
+                            ));
+                            continue;
+                        }
                         resolved_live = Some((Arc::clone(source), ticket_ref, prov));
                         break;
                     }
@@ -475,7 +492,7 @@ impl Execute for TicketResolve {
                 (Some(hit), None, true) => (
                     true,
                     if hit.is_fresh(now) {
-                        TicketCoverage::Checked
+                        hit.coverage
                     } else {
                         TicketCoverage::Stale
                     },

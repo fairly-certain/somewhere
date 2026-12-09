@@ -523,6 +523,22 @@ impl Core {
         self.absorb_entry(cursor, entry, artifact);
     }
 
+    /// The declaration an Operation of `capability` by `principal` in `context` runs under.
+    pub(crate) fn decl_of_in(
+        &self,
+        context: &crate::context::ContextId,
+        capability: &CapabilityName,
+        principal: &Principal,
+    ) -> Option<std::sync::Arc<crate::registry::CapabilityDecl>> {
+        self.registry
+            .get(capability)
+            .cloned()
+            .or_else(|| self.modules.current_in(context, capability))
+            .or_else(|| {
+                crate::delegation::run_decl(self, principal, capability).map(|(decl, _)| decl)
+            })
+    }
+
     /// The declaration an Operation of `capability` by `principal` runs under: the shared
     /// registry's, or the run's own while its grant lives.
     pub(crate) fn decl_of(
@@ -530,17 +546,11 @@ impl Core {
         capability: &CapabilityName,
         principal: &Principal,
     ) -> Option<std::sync::Arc<crate::registry::CapabilityDecl>> {
-        self.registry
-            .get(capability)
-            .cloned()
-            .or_else(|| self.modules.current(capability))
-            .or_else(|| {
-                crate::delegation::run_decl(self, principal, capability).map(|(decl, _)| decl)
-            })
+        self.decl_of_in(&crate::context::ContextId::default(), capability, principal)
     }
 
     /// The declaration an Operation runs under: the Generation of the bundle it pinned,
-    /// loaded or replaced since, else what [`Core::decl_of`] finds.
+    /// loaded or replaced since, else what [`Core::decl_of_in`] finds.
     pub(crate) fn decl_for(
         &self,
         record: &Operation,
@@ -550,7 +560,7 @@ impl Core {
             .bundle
             .as_ref()
             .and_then(|digest| self.modules.pinned(&record.capability, digest))
-            .or_else(|| self.decl_of(&record.capability, &record.principal))
+            .or_else(|| self.decl_of_in(&record.context, &record.capability, &record.principal))
     }
 
     /// The registry Generation: the composition's, moved by each bundle loaded or

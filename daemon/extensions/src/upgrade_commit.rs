@@ -452,14 +452,8 @@ pub(crate) async fn commit_generation_transactional(
     let target_hex = installed::digest_dir_name(&ctx.staged_installed.generation);
     let target_tmp = ctx.bundle_dir.join(format!(".{target_hex}.tmp"));
     let disk_and_claims = (|| -> Result<CommittedGeneration, EffectError> {
-        // Acquire the same `<bundle_dir>/.lock` cross-process advisory flock used by the
-        // offline Go publisher before mutating generations or `.current`.
-        let _bundle_lock = crate::bundle_lock::lock_bundle_dir(ctx.bundle_dir).map_err(|e| {
-            failed(
-                ROLLED_BACK,
-                format!("lock {}: {e}", ctx.bundle_dir.display()),
-            )
-        })?;
+        // Caller (`run_upgrade`) already holds `<bundle_dir>/.lock` across prior-state reads,
+        // staging, commit, and error rollback cleanup.
         // Step 1: Recover interrupted generations/previous and stage `.previous.next` backup
         // (for Upgrade), UNLESS reapplying the same active generation (preserving `.previous`).
         installed::recover_interrupted_generations(ctx.bundle_dir);

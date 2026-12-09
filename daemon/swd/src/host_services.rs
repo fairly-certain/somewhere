@@ -128,12 +128,19 @@ pub(crate) fn register(
         Some(roles.clone()),
     )?;
     let allowed_contexts = sw_transport::AllowedContexts::new(crate::contexts::allowed_set(config));
+    let daemon_slot = composer.daemon();
     crate::contexts::register_with_tickets(
         composer,
         paths,
         config,
         allowed_contexts.clone(),
-        Some((ticket_contexts, ticket_snapshots.clone())),
+        Some(crate::contexts::TicketReloadHooks {
+            store: ticket_contexts,
+            snapshots: ticket_snapshots.clone(),
+            roles: Some(roles.clone()),
+            daemon: daemon_slot,
+            follow_schedules: follow_mirrors,
+        }),
     )?;
     crate::bundle_registry::register_with_roles(
         composer,

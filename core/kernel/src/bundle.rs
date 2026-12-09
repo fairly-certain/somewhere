@@ -145,6 +145,13 @@ pub trait BundleSource: Send + Sync + fmt::Debug {
     fn boot_failures(&self) -> Vec<BundleFailure> {
         Vec::new()
     }
+    /// Context-scoped failure lookup so single-Context `modules` View reads avoid host-wide scans.
+    fn boot_failures_for_context(
+        &self,
+        _context: Option<&crate::context::ContextId>,
+    ) -> Vec<BundleFailure> {
+        self.boot_failures()
+    }
 }
 
 /// The built-in bundle: the digest of the manifest the composition root generates from its
@@ -433,37 +440,41 @@ impl Modules {
         context: &crate::context::ContextId,
         capability: &CapabilityName,
     ) -> Option<(&crate::context::ContextId, &Module, &Loaded)> {
+        // 1. Exact Context match wins unconditionally so Context A's state/Generation never
+        //    masks Context B's state/Generation.
         for (ctx, _, m) in self.rows_for_context(context) {
             if let Some(l) = m.at.loaded().filter(|l| l.decls.contains_key(capability)) {
                 return Some((ctx, m, l));
             }
         }
-        let default_ctx = crate::context::ContextId::default();
-        let (mut ready_any, mut fallback_default, mut fallback_any) = (None, None, None);
+        // 2. If `context` has no explicit row, inherit host-default (`ContextId::default()`).
+        if !context.is_default() {
+            let default_ctx = crate::context::ContextId::default();
+            for (ctx, _, m) in self.rows_for_context(&default_ctx) {
+                if let Some(l) = m.at.loaded().filter(|l| l.decls.contains_key(capability)) {
+                    return Some((ctx, m, l));
+                }
+            }
+        }
+        // 3. When neither `context` nor `default` has a row, allow fallback ONLY if all ready
+        //    siblings agree on one unambiguous Generation (never pick an arbitrary sibling).
+        let mut unique: Option<(&crate::context::ContextId, &Module, &Loaded)> = None;
         for ((ctx, _), m) in &self.rows {
             let Some(l) = m.at.loaded().filter(|l| l.decls.contains_key(capability)) else {
                 continue;
             };
-            let is_ready = matches!(m.at, ModuleAt::Ready(_))
-                && !self.restarting.contains(&(ctx.clone(), l.id.clone()));
-            if is_ready && ctx == &default_ctx {
-                return Some((ctx, m, l));
+            if !matches!(m.at, ModuleAt::Ready(_))
+                || self.restarting.contains(&(ctx.clone(), l.id.clone()))
+            {
+                continue;
             }
-            if is_ready {
-                ready_any = ready_any.or(Some((ctx, m, l)));
-            } else if ctx == &default_ctx {
-                fallback_default = fallback_default.or(Some((ctx, m, l)));
-            } else {
-                fallback_any = fallback_any.or(Some((ctx, m, l)));
+            match unique {
+                None => unique = Some((ctx, m, l)),
+                Some((_, _, prev)) if prev.digest == l.digest => {}
+                Some(_) => return None,
             }
         }
-        ready_any.or(fallback_default).or(fallback_any)
-    }
-
-    /// The declaration a new Intent for `capability` runs under, from a loaded module.
-    pub(crate) fn current(&self, capability: &CapabilityName) -> Option<Arc<CapabilityDecl>> {
-        self.provider_in(&crate::context::ContextId::default(), capability)
-            .and_then(|(_, _, l)| l.decls.get(capability).cloned())
+        unique
     }
 
     /// The declaration of `capability` in the Generation `digest`, loaded or replaced.

@@ -452,21 +452,16 @@ fn resolve_current_pointer_dir(bundle_dir: &Path) -> Option<PathBuf> {
     None
 }
 
-/// Active generation directory inside `<bundles_dir>/<bundle_id>/`:
-/// 1. `.current` pointer (symlink or file naming a direct `<hex>` or nested `generations/<hex>`
-///    digest subdirectory contained strictly inside `bundle_dir`),
-/// 2. Legacy flat `<bundles_dir>/<bundle_id>/` when it holds `manifest.json` directly.
-///
-/// Never silently picks an arbitrary digest directory when a CAS store has a missing or
-/// corrupt `.current` pointer.
+/// Active generation directory: `.current` pointer (returning `None` if present on disk but
+/// invalid/dangling/unreadable), else legacy flat `manifest.json`.
 pub fn current_dir(bundle_dir: &Path) -> Option<PathBuf> {
-    if let Some(resolved) = resolve_current_pointer_dir(bundle_dir) {
-        return Some(resolved);
+    if std::fs::symlink_metadata(bundle_dir.join(CURRENT)).is_ok() {
+        return resolve_current_pointer_dir(bundle_dir);
     }
-    if bundle_dir.join(MANIFEST).is_file() {
-        return Some(bundle_dir.to_path_buf());
-    }
-    None
+    bundle_dir
+        .join(MANIFEST)
+        .is_file()
+        .then(|| bundle_dir.to_path_buf())
 }
 
 /// The Generation of a bundle whose manifest has the digest `manifest` and whose executable
@@ -648,7 +643,7 @@ pub fn load_from_roots(roots: &[&Path], ceilings: &crate::scope::Ceilings) -> Lo
             .collect();
         dirs.sort();
         for bundle_dir in dirs {
-            recover_interrupted_generations(&bundle_dir);
+            crate::bundle_lock::locked_recover_generations(&bundle_dir);
             let mut push_one = |candidate: &Path| -> Option<(String, Digest<BundleKind>)> {
                 match read(candidate) {
                     Ok(installed) => match installed.past(ceilings) {

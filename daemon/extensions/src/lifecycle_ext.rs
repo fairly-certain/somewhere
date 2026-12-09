@@ -392,7 +392,55 @@ impl Modules {
             return BTreeSet::new();
         };
         let epoch = daemon.info().epoch.get();
+        // Pass 1: record every `(bundle, context)` currently failed and suppressed so a healthy
+        // sibling Context's restart row can NEVER re-submit an unchanged failed Context.
+        let mut suppressed_failed: std::collections::BTreeSet<(String, ContextId)> =
+            std::collections::BTreeSet::new();
+        for row in &page.rows {
+            if row["boot_failure"].as_bool() == Some(true)
+                || row["state"].as_str() != Some("failed")
+            {
+                continue;
+            }
+            let (Some(id), Some(digest)) = (row["bundle"].as_str(), row["digest"].as_str()) else {
+                continue;
+            };
+            let row_ctx = row["context"]
+                .as_str()
+                .and_then(|s| s.parse::<ContextId>().ok())
+                .unwrap_or_default();
+            let chosen = self
+                .context_generation(id, &row_ctx)
+                .filter(|d| self.offered_read().contains_key(d))
+                .or_else(|| self.active_digest(id))
+                .or_else(|| digest.parse::<Digest<BundleKind>>().ok());
+            if let Some(chosen_digest) = chosen
+                && let Some(offer) = self.offered_read().get(&chosen_digest).cloned()
+                && !self.should_self_heal_failed(
+                    id,
+                    &row_ctx,
+                    digest,
+                    row["reason"].as_str(),
+                    &chosen_digest,
+                    &offer,
+                    false,
+                )
+            {
+                suppressed_failed.insert((id.to_owned(), row_ctx));
+            }
+        }
+
         let mut pending = Vec::new();
+        let mut scheduled_keys: std::collections::BTreeSet<(String, ContextId)> =
+            std::collections::BTreeSet::new();
+        let mut push_dedup = |id: String, key: String, dig: Option<String>, ctx: ContextId| {
+            if suppressed_failed.contains(&(id.clone(), ctx.clone())) {
+                return;
+            }
+            if scheduled_keys.insert((id.clone(), ctx.clone())) {
+                pending.push((id, key, dig, ctx));
+            }
+        };
         for row in &page.rows {
             if row["boot_failure"].as_bool() == Some(true) {
                 continue;
@@ -404,6 +452,10 @@ impl Modules {
             ) else {
                 continue;
             };
+            let row_ctx = row["context"]
+                .as_str()
+                .and_then(|s| s.parse::<ContextId>().ok())
+                .unwrap_or_default();
             if matches!(state, "starting" | "draining") {
                 let offer = digest
                     .parse::<Digest<BundleKind>>()
@@ -416,14 +468,25 @@ impl Modules {
                 if !offer.holds() {
                     continue;
                 }
-                self.push_restore_targets(id, digest, &offer, epoch, &mut pending);
+                if !row_ctx.is_default() {
+                    let chosen = self
+                        .context_generation(id, &row_ctx)
+                        .filter(|d| self.offered_read().contains_key(d))
+                        .map_or_else(|| digest.to_owned(), |d| d.to_string());
+                    let key = scoped_start_key("restore", id, &row_ctx, epoch);
+                    push_dedup(id.to_owned(), key, Some(chosen), row_ctx);
+                } else {
+                    let mut expanded = Vec::new();
+                    self.push_restore_targets(id, digest, &offer, epoch, &mut expanded);
+                    for (b, k, d, c) in expanded {
+                        push_dedup(b, k, d, c);
+                    }
+                }
             } else if state == "failed" {
-                let row_ctx = row["context"]
-                    .as_str()
-                    .and_then(|s| s.parse::<ContextId>().ok())
-                    .unwrap_or_default();
                 let chosen = self
-                    .active_digest(id)
+                    .context_generation(id, &row_ctx)
+                    .filter(|d| self.offered_read().contains_key(d))
+                    .or_else(|| self.active_digest(id))
                     .or_else(|| digest.parse::<Digest<BundleKind>>().ok());
                 let Some(chosen_digest) = chosen else {
                     continue;
@@ -441,15 +504,20 @@ impl Modules {
                     row["reason"].as_str(),
                     &chosen_digest,
                     &offer,
+                    true,
                 ) {
                     continue;
                 }
                 let chosen_str = chosen_digest.to_string();
                 if !row_ctx.is_default() {
                     let key = scoped_start_key("restore", id, &row_ctx, epoch);
-                    pending.push((id.to_owned(), key, Some(chosen_str), row_ctx));
+                    push_dedup(id.to_owned(), key, Some(chosen_str), row_ctx);
                 } else {
-                    self.push_restore_targets(id, &chosen_str, &offer, epoch, &mut pending);
+                    let mut expanded = Vec::new();
+                    self.push_restore_targets(id, &chosen_str, &offer, epoch, &mut expanded);
+                    for (b, k, d, c) in expanded {
+                        push_dedup(b, k, d, c);
+                    }
                 }
             }
         }

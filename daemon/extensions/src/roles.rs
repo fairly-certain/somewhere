@@ -581,11 +581,7 @@ fn register_entry(
         }
     }
     if ticket.is_none() && code.is_none() && registry.is_none() && ingress.is_none() {
-        state.templates.remove(&id);
-        state.tickets.retain(|(b, _), _| b != &id);
-        state.code.retain(|(b, _), _| b != &id);
-        state.registries.retain(|(b, _), _| b != &id);
-        state.ingress.retain(|(b, _), _| b != &id);
+        routing::clear_bundle_adapters(state, &id, target_context);
         return;
     }
     let tpl = BundleRoleTemplate {
@@ -632,12 +628,26 @@ fn register_entry(
         .map(|(_, c)| c.clone())
         .collect();
     // A hot upgrade that changes the trust tier must not keep sessions built for the old one:
-    // each holds the old `third_party` flag, so they go and are rebuilt below.
+    // scope session invalidation to `target_context` when upgrading a single Context so sibling
+    // pinned Contexts keep their older generation's sessions and adapters untouched.
     if trust_changed {
-        state.sessions.retain(|(b, _), _| b != &id);
+        if let Some(target_ctx) = target_context {
+            let key_ctx = if tpl.context_isolated {
+                target_ctx.clone()
+            } else {
+                ContextId::default()
+            };
+            state.sessions.remove(&(id.clone(), key_ctx));
+        } else {
+            state.sessions.retain(|(b, _), _| b != &id);
+        }
     }
     if contexts.is_empty() {
-        contexts.push(ContextId::default());
+        contexts.push(target_context.cloned().unwrap_or_default());
+    } else if let Some(target_ctx) = target_context
+        && !contexts.contains(target_ctx)
+    {
+        contexts.push(target_ctx.clone());
     }
     for ctx in contexts {
         let effective_ctx = if tpl.context_isolated {
@@ -645,17 +655,26 @@ fn register_entry(
         } else {
             ContextId::default()
         };
+        let target_effective = target_context.map(|t| {
+            if tpl.context_isolated {
+                t.clone()
+            } else {
+                ContextId::default()
+            }
+        });
+        let should_refresh = match &target_effective {
+            Some(t) => t == &effective_ctx,
+            None => true,
+        };
+        if !should_refresh {
+            continue;
+        }
         let existed = state
             .sessions
             .contains_key(&(id.clone(), effective_ctx.clone()));
         if let Some(session) = ensure_context_entry(state, &id, &ctx)
-            && existed
-            && (trust_changed
-                || target_context.is_some_and(|t| t == &effective_ctx)
-                || !session.serving())
+            && (existed || target_effective.is_some())
         {
-            // Never overwrite adapters/matchers of a sibling Context actively serving an older
-            // pinned generation; its adapters refresh when that Context upgrades/reattaches.
             install_adapters(state, &(id.clone(), effective_ctx), &tpl, &session);
         }
     }

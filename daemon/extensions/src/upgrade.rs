@@ -250,7 +250,7 @@ async fn run_upgrade(
         .or_else(|| lookup_modules(&settings.bundles_dir, &settings.config_dir));
     let bundle_dir = settings.bundles_dir.join(&args.bundle);
     let previous_dir = bundle_dir.join(PREVIOUS_DIR);
-    let current_dir = crate::bundle_lock::checked_current_dir(&bundle_dir)
+    let (_bundle_lock, current_dir) = crate::bundle_lock::lock_and_check_current(&bundle_dir)
         .map_err(|msg| failed(ROLLED_BACK, msg))?;
     let from_dir = current_dir.as_deref().unwrap_or(&bundle_dir);
     let current_installed = current_dir.as_deref().and_then(|d| installed::read(d).ok());

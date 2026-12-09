@@ -26,6 +26,126 @@ use sw_kernel::{
     Principal, RngIds, Submitted,
 };
 
+pub(crate) fn auto_sign_fetcher(
+    config_dir: PathBuf,
+    inner: Arc<dyn sw_extensions::upgrade::BundleFetcher>,
+) -> Arc<dyn sw_extensions::upgrade::BundleFetcher> {
+    #[derive(Debug)]
+    struct AutoSign {
+        config_dir: PathBuf,
+        inner: Arc<dyn sw_extensions::upgrade::BundleFetcher>,
+    }
+    impl sw_extensions::upgrade::BundleFetcher for AutoSign {
+        fn fetch<'a>(
+            &'a self,
+            request: &'a sw_extensions::upgrade::FetchRequest,
+        ) -> sw_kernel::EffectFuture<
+            'a,
+            Result<sw_extensions::upgrade::FetchedBundle, sw_extensions::upgrade::FetchError>,
+        > {
+            let fut = self.inner.fetch(request);
+            let cfg = self.config_dir.clone();
+            Box::pin(async move {
+                let mut fetched = fut.await?;
+                sign_fetched_if_unsigned(&cfg, &mut fetched);
+                Ok(fetched)
+            })
+        }
+    }
+    Arc::new(AutoSign { config_dir, inner })
+}
+
+pub(crate) fn sign_fetched_if_unsigned(
+    config_dir: &Path,
+    fetched: &mut sw_extensions::upgrade::FetchedBundle,
+) {
+    if fetched.bundle_sig.is_some() {
+        return;
+    }
+    static KEY: std::sync::OnceLock<(tempfile::TempDir, PathBuf, String)> =
+        std::sync::OnceLock::new();
+    let (_, priv_key, pub_key) = KEY.get_or_init(|| {
+        let dir = tempfile::Builder::new()
+            .prefix("sw-w3d-key-")
+            .tempdir_in("/tmp")
+            .expect("key tempdir");
+        let priv_key = dir.path().join("key");
+        let out = std::process::Command::new("ssh-keygen")
+            .args([
+                "-q",
+                "-t",
+                "ed25519",
+                "-N",
+                "",
+                "-C",
+                "w3d-pub",
+                "-f",
+                priv_key.to_str().expect("utf8"),
+            ])
+            .output()
+            .expect("ssh-keygen");
+        assert!(out.status.success(), "ssh-keygen: {out:?}");
+        let pub_key = std::fs::read_to_string(dir.path().join("key.pub")).expect("pub");
+        (dir, priv_key, pub_key)
+    });
+    let signer = "test-publisher@example";
+    let signers_path = sw_extensions::signature::signers_path(config_dir);
+    let _ = std::fs::create_dir_all(config_dir);
+    let line = format!(
+        "{signer} namespaces=\"{}\" {pub_key}",
+        sw_extensions::signature::NAMESPACE
+    );
+    let existing = std::fs::read_to_string(&signers_path).unwrap_or_default();
+    if !existing.contains(pub_key.trim()) {
+        let _ = std::fs::write(&signers_path, format!("{existing}{line}"));
+    }
+    let Ok(schemas) = serde_json::from_str::<BTreeMap<String, Value>>(&fetched.schemas_json) else {
+        return;
+    };
+    let Ok(manifest) = sw_extensions::manifest::Manifest::read(&fetched.manifest_json, &schemas)
+    else {
+        return;
+    };
+    let Ok(schemas_dig) = sw_extensions::signature::schemas_digest(&fetched.schemas_json) else {
+        return;
+    };
+    let plat = sw_extensions::manifest::platform();
+    let Ok(stmt) = sw_extensions::signature::Statement {
+        bundle: manifest.id(),
+        version: &manifest.manifest.version,
+        platform: &plat,
+        manifest: manifest.digest.to_string(),
+        schemas: schemas_dig,
+        executable_sha256: &fetched.executable_sha256,
+    }
+    .text() else {
+        return;
+    };
+    let work = tempfile::Builder::new()
+        .prefix("sw-w3d-sign-")
+        .tempdir_in("/tmp")
+        .expect("sign tmp");
+    let stmt_path = work.path().join("stmt");
+    std::fs::write(&stmt_path, stmt).expect("write stmt");
+    let out = std::process::Command::new("ssh-keygen")
+        .args([
+            "-q",
+            "-Y",
+            "sign",
+            "-f",
+            priv_key.to_str().expect("utf8"),
+            "-n",
+            sw_extensions::signature::NAMESPACE,
+            stmt_path.to_str().expect("utf8"),
+        ])
+        .output()
+        .expect("ssh-keygen sign");
+    assert!(out.status.success(), "ssh-keygen sign: {out:?}");
+    let sig = std::fs::read_to_string(work.path().join("stmt.sig")).expect("read sig");
+    fetched.bundle_sig = Some(sig);
+    fetched.signer = Some(signer.to_owned());
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(String::as_str) == Some("--w3d-observer") {

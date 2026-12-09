@@ -413,8 +413,9 @@ async fn p1_idle_ticket_role_wakes_once_under_concurrent_callers_and_answers() {
             }
         }
     }
+    let mut cancel_delivered = 0usize;
     for (i, op_id) in &to_cancel_ids {
-        let _ = started
+        match started
             .daemon
             .deliver(
                 *op_id,
@@ -423,7 +424,22 @@ async fn p1_idle_ticket_role_wakes_once_under_concurrent_callers_and_answers() {
                 },
                 caller.clone(),
             )
-            .await;
+            .await
+        {
+            Ok(_) => cancel_delivered += 1,
+            Err(err) => {
+                let op = started
+                    .daemon
+                    .operation(*op_id)
+                    .await
+                    .expect("op")
+                    .expect("exists");
+                assert!(
+                    op.record.settled(),
+                    "cancel delivery for live op {op_id} failed unexpectedly: {err:?}"
+                );
+            }
+        }
     }
     let mut resolved = 0usize;
     while let Some(res) = active.join_next().await {
@@ -443,24 +459,37 @@ async fn p1_idle_ticket_role_wakes_once_under_concurrent_callers_and_answers() {
         resolved += 1;
     }
     assert_eq!(resolved, 32);
-    // Ensure every explicitly cancelled operation settled cleanly (no leaked waiters/permits).
+    // Gate P2: assert every cancelled op settled strictly as Cancelled or Succeeded (never
+    // Failed/Unknown), and verify full session/process teardown on stop.
     let mut changes = started.daemon.feed().changes();
+    let mut cancelled_count = 0usize;
+    let mut succeeded_before_cancel = 0usize;
     for (_, op_id) in &to_cancel_ids {
         loop {
             changes.borrow_and_update();
-            if started
-                .daemon
-                .operation(*op_id)
-                .await
-                .expect("op")
-                .is_some_and(|o| o.record.settled())
+            if let Some(op) = started.daemon.operation(*op_id).await.expect("op")
+                && op.record.settled()
             {
+                match op.record.state {
+                    OperationState::Settled(Terminal::Cancelled) => cancelled_count += 1,
+                    OperationState::Settled(Terminal::Succeeded) => succeeded_before_cancel += 1,
+                    other => {
+                        panic!("unexpected terminal state for cancelled op {op_id}: {other:?}")
+                    }
+                }
                 break;
             }
             changes.changed().await.expect("feed");
         }
     }
-    let _ = ext;
+    assert_eq!(
+        cancelled_count + succeeded_before_cancel,
+        to_cancel_ids.len()
+    );
+    assert!(
+        cancel_delivered > 0 || succeeded_before_cancel == to_cancel_ids.len(),
+        "expected cancel delivery or prior completion"
+    );
 
     // Single-owner wake (P1): `modules` View records generation == 1 (exactly one start).
     let page = started
@@ -480,7 +509,25 @@ async fn p1_idle_ticket_role_wakes_once_under_concurrent_callers_and_answers() {
     assert_eq!(
         row["generation"],
         json!(1),
-        "P1: 8 concurrent callers must trigger exactly one module start, got row={row:?}"
+        "P1: concurrent callers must trigger exactly one module start, got row={row:?}"
+    );
+    // Gate P2 teardown: stop the role bundle and confirm zero lingering processes/sessions.
+    let stop_op = run_intent(
+        &started.daemon,
+        "p2-stop-p1-wake",
+        bundle::STOP,
+        json!({"bundle": "p1-wake"}),
+        ContextId::default(),
+    )
+    .await;
+    assert!(matches!(
+        stop_op.state,
+        OperationState::Settled(Terminal::Succeeded)
+    ));
+    assert!(
+        ext.modules().process_keys().is_empty(),
+        "Gate P2: expected zero lingering bundle processes after stop, got {:?}",
+        ext.modules().process_keys()
     );
     started.daemon.stop();
     let _ = started.thread.join();

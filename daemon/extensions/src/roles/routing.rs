@@ -85,16 +85,66 @@ impl Roles {
         serving.extend(other);
         serving
     }
+}
 
+pub(super) fn clear_bundle_adapters(
+    state: &mut super::RoleState,
+    id: &str,
+    target_context: Option<&ContextId>,
+) {
+    if let Some(target_ctx) = target_context {
+        let key = (id.to_owned(), target_ctx.clone());
+        state.tickets.remove(&key);
+        state.code.remove(&key);
+        state.registries.remove(&key);
+        state.ingress.remove(&key);
+        state.sessions.remove(&key);
+        let still_used = state.tickets.keys().any(|(b, _)| b == id)
+            || state.code.keys().any(|(b, _)| b == id)
+            || state.registries.keys().any(|(b, _)| b == id)
+            || state.ingress.keys().any(|(b, _)| b == id);
+        if !still_used {
+            state.templates.remove(id);
+        }
+    } else {
+        state.templates.remove(id);
+        state.tickets.retain(|(b, _), _| b != id);
+        state.code.retain(|(b, _), _| b != id);
+        state.registries.retain(|(b, _), _| b != id);
+        state.ingress.retain(|(b, _), _| b != id);
+    }
+}
+
+fn explicit_source_scheme(input: &str) -> Option<&str> {
+    let trimmed = input.trim();
+    let (scheme, rest) = trimmed.split_once(':')?;
+    let s = scheme.trim();
+    if s.is_empty()
+        || rest.trim().is_empty()
+        || s.eq_ignore_ascii_case("http")
+        || s.eq_ignore_ascii_case("https")
+        || !s
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return None;
+    }
+    Some(s)
+}
+
+impl Roles {
     /// Routes `input` across all `ticket_role` bundles in `context` using versioned optional
     /// matchers (`schemes`, `key_prefixes`, `hosts`) with explicit collision refusal and legacy
     /// default fallback so a healthy resolver is never masked by an unrelated broken one.
+    /// When `input` names an explicit `<source>:<id>` scheme, unrelated legacy resolvers are
+    /// NEVER returned as fallbacks.
     pub fn route_ticket_sources_in(
         &self,
         context: &ContextId,
         input: &str,
     ) -> Result<Vec<Arc<dyn DynTicketSource>>, String> {
         let all = self.ticket_sources_in(context);
+        let explicit_scheme = explicit_source_scheme(input);
         let mut exact = Vec::new();
         let mut legacy = Vec::new();
         for src in all {
@@ -103,7 +153,15 @@ impl Roles {
                 .map(|m| m.matches_input(src.kind(), input))
             {
                 Some(TicketMatch::Exact) => exact.push(src),
-                Some(TicketMatch::LegacyDefault) | None => legacy.push(src),
+                Some(TicketMatch::LegacyDefault) | None => {
+                    if let Some(scheme) = explicit_scheme {
+                        if src.kind().eq_ignore_ascii_case(scheme) {
+                            exact.push(src);
+                        }
+                    } else {
+                        legacy.push(src);
+                    }
+                }
                 Some(TicketMatch::NoMatch) => {}
             }
         }
@@ -120,6 +178,9 @@ impl Roles {
         }
         if !exact.is_empty() {
             return Ok(exact);
+        }
+        if explicit_scheme.is_some() {
+            return Ok(Vec::new());
         }
         Ok(legacy)
     }

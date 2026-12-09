@@ -179,7 +179,7 @@ pub(crate) fn admit_with_cause(
             .retryable(),
         )));
     }
-    let Some(decl) = core.decl_of(&intent.capability, &intent.principal) else {
+    let Some(decl) = core.decl_of_in(&intent.context, &intent.capability, &intent.principal) else {
         return Err(Abort::Refused(Box::new(
             Refusal::new(
                 Code::UnknownCapability,

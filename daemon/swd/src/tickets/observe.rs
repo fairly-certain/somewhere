@@ -66,7 +66,7 @@ impl StageBudget {
         self.budget.saturating_sub(elapsed)
     }
 }
-use super::{ADAPTER, MAX_TICKETS_PER_RUN, SNAPSHOTS_OBSERVE_CAPABILITY};
+use super::{ADAPTER, MAX_TICKETS_PER_RUN, SNAPSHOTS_OBSERVE_CAPABILITY, TicketContextStore};
 use crate::error::err_failed;
 
 /// Host-wide maximum concurrent `tickets.snapshots.observe.v1` refreshes across all Contexts.
@@ -91,9 +91,13 @@ struct ObserveArgs {
 pub(super) struct TicketSnapshotsObserve {
     pub(super) daemon: DaemonSlot,
     pub(super) snapshots: Arc<TicketSnapshots>,
+    pub(super) contexts: TicketContextStore,
     pub(super) roles: Option<sw_extensions::Roles>,
     /// Per-Context round-robin fairness cursor (last canonical ticket key attempted).
     pub(super) cursors: Mutex<BTreeMap<ContextId, String>>,
+    /// Per-Context claims-View discovery offset cursor so large claim sets (>200 pages or
+    /// budget-yielded discovery) advance instead of restarting from offset 0 every run.
+    pub(super) discovery_offsets: Mutex<BTreeMap<ContextId, usize>>,
     /// Host-wide admission cap preventing multi-Context refresh storms.
     pub(super) admission: Arc<Semaphore>,
 }
@@ -102,13 +106,16 @@ impl TicketSnapshotsObserve {
     pub(super) fn new(
         daemon: DaemonSlot,
         snapshots: Arc<TicketSnapshots>,
+        contexts: TicketContextStore,
         roles: Option<sw_extensions::Roles>,
     ) -> Self {
         Self {
             daemon,
             snapshots,
+            contexts,
             roles,
             cursors: Mutex::new(BTreeMap::new()),
+            discovery_offsets: Mutex::new(BTreeMap::new()),
             admission: Arc::new(Semaphore::new(HOST_SNAPSHOT_CONCURRENCY)),
         }
     }
@@ -117,7 +124,7 @@ impl TicketSnapshotsObserve {
         &self,
         context: &ContextId,
         explicit: &[String],
-    ) -> (BTreeSet<String>, bool) {
+    ) -> (BTreeSet<String>, bool, bool) {
         let mut inputs = BTreeSet::new();
         if !explicit.is_empty() {
             for raw in explicit {
@@ -126,13 +133,26 @@ impl TicketSnapshotsObserve {
                     inputs.insert(trimmed.to_owned());
                 }
             }
-            return (inputs, true);
+            return (inputs, true, false);
         }
         let Some(daemon) = self.daemon.get() else {
-            return (inputs, false);
+            return (inputs, false, false);
         };
-        let mut offset = 0usize;
+        let mut offset = self
+            .discovery_offsets
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(context)
+            .copied()
+            .unwrap_or(0);
         for _ in 0..MAX_CLAIMS_PAGES {
+            if remaining_effect_budget() <= YIELD_SAFETY_MARGIN {
+                self.discovery_offsets
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert(context.clone(), offset);
+                return (inputs, false, true);
+            }
             let Ok(page) = daemon
                 .view(ViewRequest {
                     view: "claims".into(),
@@ -149,7 +169,7 @@ impl TicketSnapshotsObserve {
                 })
                 .await
             else {
-                return (inputs, false);
+                return (inputs, false, false);
             };
             for row in &page.rows {
                 let Some(current) = row.get("current") else {
@@ -164,10 +184,20 @@ impl TicketSnapshotsObserve {
             }
             match page.omissions.continuation {
                 Some(cont) if cont.offset > offset => offset = cont.offset,
-                _ => return (inputs, true),
+                _ => {
+                    self.discovery_offsets
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .remove(context);
+                    return (inputs, true, false);
+                }
             }
         }
-        (inputs, false)
+        self.discovery_offsets
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(context.clone(), offset);
+        (inputs, false, false)
     }
 
     fn select_fair_window(&self, context: &ContextId, all: &BTreeSet<String>) -> Vec<String> {
@@ -239,211 +269,305 @@ impl Execute for TicketSnapshotsObserve {
                         format!("invalid {SNAPSHOTS_OBSERVE_CAPABILITY} arguments: {e}"),
                     )
                 })?;
+            self.run_observe(call.context, args).await
+        })
+    }
+}
 
-            // Collect claims BEFORE acquiring the host-wide tracker refresh permit so slow
-            // local View walks never hold an external-tracker admission slot.
-            let (inputs, discovery_complete) = self
-                .collect_referenced_tickets(call.context, &args.tickets)
-                .await;
-            let referenced = inputs.len();
-            let window = self.select_fair_window(call.context, &inputs);
-            let truncated_window = window.len() < referenced;
+impl TicketSnapshotsObserve {
+    async fn run_observe(
+        &self,
+        context: &ContextId,
+        args: ObserveArgs,
+    ) -> Result<Receipt, EffectError> {
+        // If this Context was removed via live config reload before its schedule cancelled,
+        // skip immediately without fetching or repopulating cached snapshots.
+        if !self.contexts.is_active_context(context) {
+            let mut output = Map::new();
+            output.insert("referenced".into(), json!(0));
+            output.insert("fetched".into(), json!(0));
+            output.insert("failed".into(), json!(0));
+            output.insert("coverage".into(), json!(TicketCoverage::Checked.as_str()));
+            output.insert("snapshots".into(), Value::Array(Vec::new()));
+            output.insert("skipped_removed_context".into(), json!(true));
+            return Ok(Receipt {
+                provider: ADAPTER.into(),
+                native: json!({"skipped_removed_context": true}),
+                output,
+                summary: format!(
+                    "Skipped ticket snapshot refresh for removed context {:?}.",
+                    context.as_str()
+                ),
+                resource_generation: None,
+            });
+        }
 
-            let _permit = self.admission.acquire().await.map_err(|_| {
-                err_failed(
-                    sw_kernel::reason::SW_EFFECT_FAILED,
-                    "ticket snapshot admission semaphore closed".to_string(),
-                )
-            })?;
+        // Collect claims BEFORE acquiring the host-wide tracker refresh permit so slow
+        // local View walks never hold an external-tracker admission slot.
+        let (inputs, discovery_complete, mut budget_yielded) = self
+            .collect_referenced_tickets(context, &args.tickets)
+            .await;
+        let referenced = inputs.len();
+        let window = self.select_fair_window(context, &inputs);
+        let truncated_window = window.len() < referenced;
 
-            let mut fetched = 0usize;
-            let mut failed = 0usize;
-            let mut unrouted = 0usize;
-            let mut partial_records = 0usize;
-            let mut short_circuited = 0usize;
-            let mut budget_yielded = false;
-            let mut snapshots_out = Vec::new();
-            let mut broken_sources: BTreeSet<String> = BTreeSet::new();
+        let wait_budget = remaining_effect_budget().saturating_sub(YIELD_SAFETY_MARGIN);
+        let permit = if wait_budget.is_zero() || budget_yielded {
+            budget_yielded = true;
+            None
+        } else {
+            match tokio::time::timeout(wait_budget, self.admission.acquire()).await {
+                Ok(Ok(p)) => Some(p),
+                Ok(Err(_)) => {
+                    return Err(err_failed(
+                        sw_kernel::reason::SW_EFFECT_FAILED,
+                        "ticket snapshot admission semaphore closed".to_string(),
+                    ));
+                }
+                Err(_) => {
+                    budget_yielded = true;
+                    None
+                }
+            }
+        };
 
-            if let Some(roles) = self.roles.as_ref() {
-                for raw in &window {
-                    let rem_total = remaining_effect_budget();
-                    if rem_total <= YIELD_SAFETY_MARGIN {
-                        budget_yielded = true;
-                        break;
-                    }
-                    let ticket_budget = rem_total
-                        .saturating_sub(YIELD_SAFETY_MARGIN)
-                        .min(PER_TICKET_MAX_BUDGET);
-                    let resolve_stage = StageBudget::start(resolve_stage_budget(ticket_budget));
+        let mut fetched = 0usize;
+        let mut failed = 0usize;
+        let mut unrouted = 0usize;
+        let mut partial_records = 0usize;
+        let mut short_circuited = 0usize;
+        let mut snapshots_out = Vec::new();
+        let mut broken_sources: BTreeSet<String> = BTreeSet::new();
 
-                    let routed = match roles.route_ticket_sources_in(call.context, raw) {
-                        Ok(list) => list,
-                        Err(_) => {
-                            failed += 1;
-                            self.checkpoint_cursor(call.context, raw);
-                            continue;
-                        }
-                    };
-                    if routed.is_empty() {
-                        unrouted += 1;
-                        self.checkpoint_cursor(call.context, raw);
+        if let (Some(_permit), Some(roles)) = (permit, self.roles.as_ref()) {
+            for raw in &window {
+                let rem_total = remaining_effect_budget();
+                if rem_total <= YIELD_SAFETY_MARGIN {
+                    budget_yielded = true;
+                    break;
+                }
+                let ticket_budget = rem_total
+                    .saturating_sub(YIELD_SAFETY_MARGIN)
+                    .min(PER_TICKET_MAX_BUDGET);
+                let resolve_stage = StageBudget::start(resolve_stage_budget(ticket_budget));
+
+                let routed = match roles.route_ticket_sources_in(context, raw) {
+                    Ok(list) => list,
+                    Err(_) => {
+                        failed += 1;
+                        self.checkpoint_cursor(context, raw);
                         continue;
                     }
-                    let mut answered = false;
-                    let mut tried_any = false;
-                    let mut saw_short_circuit = false;
-                    for source in routed {
-                        let stage_left = resolve_stage.remaining();
-                        if stage_left.is_zero() {
-                            break;
-                        }
-                        let source_key = source
-                            .bundle_id()
-                            .unwrap_or_else(|| source.kind())
-                            .to_owned();
-                        if broken_sources.contains(&source_key) {
-                            short_circuited += 1;
-                            saw_short_circuit = true;
-                            continue;
-                        }
-                        tried_any = true;
-                        let (ticket_ref, resolve_prov) =
-                            match source.resolve_with_provenance_budget(raw, stage_left).await {
-                                Ok(pair) => pair,
-                                Err(err) => {
-                                    if should_short_circuit_source(&err) {
-                                        broken_sources.insert(source_key);
-                                    }
-                                    continue;
-                                }
-                            };
-                        let Ok(reference) =
-                            Reference::new(ticket_ref.source.clone(), ticket_ref.id.clone())
-                        else {
-                            failed += 1;
-                            answered = true;
-                            break;
-                        };
-                        let read_budget = read_stage_budget(
-                            remaining_effect_budget()
-                                .saturating_sub(YIELD_SAFETY_MARGIN)
-                                .min(PER_TICKET_MAX_BUDGET),
-                        );
-                        match source
-                            .read_with_provenance_budget(&ticket_ref.id, read_budget)
-                            .await
-                        {
-                            Ok((rec, read_prov)) => {
-                                let observed_at = SystemClock.now();
-                                let canonical = reference.canonical();
-                                let cov =
-                                    if rec.title.trim().is_empty() || rec.state.trim().is_empty() {
-                                        partial_records += 1;
-                                        TicketCoverage::Partial
-                                    } else {
-                                        TicketCoverage::Checked
-                                    };
-                                let (url, url_prov) = match rec.web_url {
-                                    Some(u) if !u.trim().is_empty() => (Some(u), read_prov.clone()),
-                                    _ => (ticket_ref.web_url.clone(), resolve_prov.clone()),
-                                };
-                                let snap = ReferenceSnapshot {
-                                    title: Some(rec.title),
-                                    state: Some(rec.state),
-                                    summary: None,
-                                    url,
-                                };
-                                let entry = CachedTicketSnapshot::from_live_read(
-                                    snap.clone(),
-                                    read_prov,
-                                    url_prov,
-                                    cov,
-                                    observed_at,
-                                );
-                                self.snapshots.insert_entry_in(
-                                    call.context,
-                                    canonical.clone(),
-                                    entry,
-                                );
-                                fetched += 1;
-                                snapshots_out.push(json!({
-                                    "ref": canonical,
-                                    "title": snap.title,
-                                    "state": snap.state,
-                                    "url": snap.url,
-                                    "content": "external",
-                                }));
-                                answered = true;
-                                break;
-                            }
+                };
+                if routed.is_empty() {
+                    unrouted += 1;
+                    self.checkpoint_cursor(context, raw);
+                    continue;
+                }
+                let mut answered = false;
+                let mut tried_any = false;
+                let mut saw_short_circuit = false;
+                for source in routed {
+                    let stage_left = resolve_stage.remaining();
+                    if stage_left.is_zero() {
+                        break;
+                    }
+                    let source_key = source
+                        .bundle_id()
+                        .unwrap_or_else(|| source.kind())
+                        .to_owned();
+                    if broken_sources.contains(&source_key) {
+                        short_circuited += 1;
+                        saw_short_circuit = true;
+                        continue;
+                    }
+                    tried_any = true;
+                    let (ticket_ref, resolve_prov) =
+                        match source.resolve_with_provenance_budget(raw, stage_left).await {
+                            Ok(pair) => pair,
                             Err(err) => {
                                 if should_short_circuit_source(&err) {
                                     broken_sources.insert(source_key);
                                 }
+                                continue;
+                            }
+                        };
+                    let Ok(reference) =
+                        Reference::new(ticket_ref.source.clone(), ticket_ref.id.clone())
+                    else {
+                        failed += 1;
+                        answered = true;
+                        break;
+                    };
+                    let read_budget = read_stage_budget(
+                        remaining_effect_budget()
+                            .saturating_sub(YIELD_SAFETY_MARGIN)
+                            .min(PER_TICKET_MAX_BUDGET),
+                    );
+                    match source
+                        .read_with_provenance_budget(&ticket_ref.id, read_budget)
+                        .await
+                    {
+                        Ok((rec, read_prov)) => {
+                            let observed_at = SystemClock.now();
+                            let canonical = reference.canonical();
+                            let cov = if rec.title.trim().is_empty() || rec.state.trim().is_empty()
+                            {
+                                partial_records += 1;
+                                TicketCoverage::Partial
+                            } else {
+                                TicketCoverage::Checked
+                            };
+                            let (url, url_prov) = match rec.web_url {
+                                Some(u) if !u.trim().is_empty() => (Some(u), read_prov.clone()),
+                                _ => (ticket_ref.web_url.clone(), resolve_prov.clone()),
+                            };
+                            let snap = ReferenceSnapshot {
+                                title: Some(rec.title),
+                                state: Some(rec.state),
+                                summary: None,
+                                url,
+                            };
+                            let entry = CachedTicketSnapshot::from_live_read(
+                                snap.clone(),
+                                read_prov,
+                                url_prov,
+                                cov,
+                                observed_at,
+                            );
+                            self.snapshots
+                                .insert_entry_in(context, canonical.clone(), entry);
+                            fetched += 1;
+                            snapshots_out.push(json!({
+                                "ref": canonical,
+                                "title": snap.title,
+                                "state": snap.state,
+                                "url": snap.url,
+                                "content": "external",
+                            }));
+                            answered = true;
+                            break;
+                        }
+                        Err(err) => {
+                            if should_short_circuit_source(&err) {
+                                broken_sources.insert(source_key);
                             }
                         }
                     }
-                    if !answered && (tried_any || saw_short_circuit) {
-                        failed += 1;
-                    }
-                    // Checkpoint per attempted ticket so mid-window yields or timeouts never
-                    // restart from ticket 0 and starve later tickets.
-                    self.checkpoint_cursor(call.context, raw);
                 }
-            } else {
-                unrouted = window.len();
+                if !answered && (tried_any || saw_short_circuit) {
+                    failed += 1;
+                }
+                // Checkpoint per attempted ticket so mid-window yields or timeouts never
+                // restart from ticket 0 and starve later tickets.
+                self.checkpoint_cursor(context, raw);
             }
+        } else if !budget_yielded {
+            unrouted = window.len();
+        }
 
-            let coverage = if !discovery_complete {
-                if fetched > 0 {
-                    TicketCoverage::Partial
-                } else {
-                    TicketCoverage::Unavailable
-                }
-            } else if referenced == 0
-                || (fetched == referenced
-                    && failed == 0
-                    && unrouted == 0
-                    && !truncated_window
-                    && !budget_yielded
-                    && partial_records == 0
-                    && broken_sources.is_empty())
-            {
-                TicketCoverage::Checked
-            } else if fetched > 0 {
+        let coverage = if !discovery_complete {
+            if fetched > 0 {
                 TicketCoverage::Partial
             } else {
                 TicketCoverage::Unavailable
-            };
-
-            let mut output = Map::new();
-            output.insert("referenced".into(), json!(referenced));
-            output.insert("fetched".into(), json!(fetched));
-            output.insert("failed".into(), json!(failed));
-            output.insert("coverage".into(), json!(coverage.as_str()));
-            output.insert("snapshots".into(), Value::Array(snapshots_out));
-            if short_circuited > 0 {
-                output.insert("short_circuited".into(), json!(short_circuited));
             }
-            Ok(Receipt {
-                provider: ADAPTER.into(),
-                native: json!({
-                    "referenced": referenced,
-                    "fetched": fetched,
-                    "failed": failed,
-                    "unrouted": unrouted,
-                    "discovery_complete": discovery_complete,
-                    "budget_yielded": budget_yielded,
-                    "coverage": coverage.as_str(),
-                    "short_circuited": short_circuited,
-                }),
-                output,
-                summary: format!(
-                    "Refreshed {fetched} of {referenced} referenced ticket snapshot(s) ({failed} failed)."
-                ),
-                resource_generation: None,
-            })
+        } else if referenced == 0
+            || (fetched == referenced
+                && failed == 0
+                && unrouted == 0
+                && !truncated_window
+                && !budget_yielded
+                && partial_records == 0
+                && broken_sources.is_empty())
+        {
+            TicketCoverage::Checked
+        } else if fetched > 0 {
+            TicketCoverage::Partial
+        } else {
+            TicketCoverage::Unavailable
+        };
+
+        let mut output = Map::new();
+        output.insert("referenced".into(), json!(referenced));
+        output.insert("fetched".into(), json!(fetched));
+        output.insert("failed".into(), json!(failed));
+        output.insert("coverage".into(), json!(coverage.as_str()));
+        output.insert("snapshots".into(), Value::Array(snapshots_out));
+        if short_circuited > 0 {
+            output.insert("short_circuited".into(), json!(short_circuited));
+        }
+        Ok(Receipt {
+            provider: ADAPTER.into(),
+            native: json!({
+                "referenced": referenced,
+                "fetched": fetched,
+                "failed": failed,
+                "unrouted": unrouted,
+                "discovery_complete": discovery_complete,
+                "budget_yielded": budget_yielded,
+                "coverage": coverage.as_str(),
+                "short_circuited": short_circuited,
+            }),
+            output,
+            summary: format!(
+                "Refreshed {fetched} of {referenced} referenced ticket snapshot(s) ({failed} failed)."
+            ),
+            resource_generation: None,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sw_kernel::{AttemptBudget, with_attempt_budget};
+
+    #[tokio::test]
+    async fn tight_budget_yields_cleanly_before_semaphore_or_source_timeout() {
+        let store = TicketContextStore::default();
+        let obs = TicketSnapshotsObserve::new(
+            DaemonSlot::default(),
+            Arc::new(TicketSnapshots::default()),
+            store,
+            None,
+        );
+        // Exhaust all semaphore permits so an unbounded acquire() would hang forever.
+        let _held = obs
+            .admission
+            .acquire_many(HOST_SNAPSHOT_CONCURRENCY as u32)
+            .await
+            .expect("hold permits");
+        let budget = AttemptBudget::new(SystemClock.now(), jiff::SignedDuration::from_secs(2));
+        let args = ObserveArgs {
+            tickets: vec!["youtrack:INT-1".into(), "youtrack:INT-2".into()],
+        };
+        let receipt = with_attempt_budget(budget, obs.run_observe(&ContextId::default(), args))
+            .await
+            .expect("budget yield must return clean receipt");
+        assert_eq!(receipt.native["budget_yielded"], json!(true));
+        assert_eq!(receipt.output["coverage"], json!("unavailable"));
+    }
+
+    #[tokio::test]
+    async fn removed_context_skips_observe_without_repopulating_snapshots() {
+        let mut cfg = sw_config::Config::default();
+        cfg.contexts
+            .insert("kept".into(), sw_config::ContextConfig::default());
+        let store = TicketContextStore::new(super::super::TicketContextMap::from_config(&cfg));
+        let snapshots = Arc::new(TicketSnapshots::default());
+        let obs =
+            TicketSnapshotsObserve::new(DaemonSlot::default(), snapshots.clone(), store, None);
+        let args = ObserveArgs {
+            tickets: vec!["youtrack:INT-42".into()],
+        };
+        let removed_ctx: ContextId = "removed".parse().expect("ctx");
+        let receipt = obs
+            .run_observe(&removed_ctx, args)
+            .await
+            .expect("skip removed context");
+        assert_eq!(receipt.output["skipped_removed_context"], json!(true));
+        assert_eq!(receipt.output["fetched"], json!(0));
+        assert!(snapshots.get_in(&removed_ctx, "youtrack:INT-42").is_none());
     }
 }

@@ -187,14 +187,19 @@ struct ObserveArgs {
     cwd: Option<String>,
 }
 
+pub(crate) struct TicketReloadHooks {
+    pub(crate) store: crate::tickets::TicketContextStore,
+    pub(crate) snapshots: Arc<crate::tickets::TicketSnapshots>,
+    pub(crate) roles: Option<sw_extensions::Roles>,
+    pub(crate) daemon: sw_core::DaemonSlot,
+    pub(crate) follow_schedules: bool,
+}
+
 struct ObserveContexts {
     config_path: PathBuf,
     fallback_config: Config,
     allowed_contexts: sw_transport::AllowedContexts,
-    tickets: Option<(
-        crate::tickets::TicketContextStore,
-        Arc<crate::tickets::TicketSnapshots>,
-    )>,
+    tickets: Option<TicketReloadHooks>,
 }
 
 fn context_row(
@@ -237,7 +242,7 @@ fn context_row(
 }
 
 impl ObserveContexts {
-    fn observe(
+    async fn observe(
         &self,
         cwd: Option<&Path>,
         call_context: &ContextId,
@@ -251,15 +256,23 @@ impl ObserveContexts {
                 retryable: false,
             })?;
             self.allowed_contexts.replace(allowed_set(&loaded));
-            if let Some((store, snapshots)) = &self.tickets {
+            if let Some(hooks) = &self.tickets {
                 let next_map = crate::tickets::TicketContextMap::from_config(&loaded);
                 let active: BTreeSet<ContextId> = loaded
                     .contexts
                     .keys()
                     .filter_map(|k| k.parse::<ContextId>().ok())
                     .collect();
-                store.replace(next_map);
-                snapshots.retain_contexts(&active);
+                hooks.store.replace(next_map);
+                hooks.snapshots.retain_contexts(&active);
+                if hooks.follow_schedules {
+                    crate::tickets::reconcile_live_schedules(
+                        &hooks.daemon,
+                        &hooks.store,
+                        hooks.roles.as_ref(),
+                    )
+                    .await;
+                }
             }
             loaded
         } else {
@@ -339,7 +352,7 @@ impl Execute for ObserveContexts {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(PathBuf::from);
-            self.observe(cwd.as_deref(), call.context)
+            self.observe(cwd.as_deref(), call.context).await
         })
     }
 }
@@ -608,10 +621,7 @@ pub(crate) fn register_with_tickets(
     paths: &Paths,
     config: &Config,
     allowed_contexts: sw_transport::AllowedContexts,
-    tickets: Option<(
-        crate::tickets::TicketContextStore,
-        Arc<crate::tickets::TicketSnapshots>,
-    )>,
+    tickets: Option<TicketReloadHooks>,
 ) -> Result<(), SwdError> {
     let bad = |e: &dyn std::fmt::Display| SwdError::Failed(format!("the contexts View: {e}"));
     let cap_name = CapabilityName::new(CAPABILITY).map_err(|e| bad(&e))?;
@@ -668,8 +678,8 @@ mod tests {
         )
     }
 
-    #[test]
-    fn observe_contexts_lists_configured_contexts_and_marks_active() {
+    #[tokio::test]
+    async fn observe_contexts_lists_configured_contexts_and_marks_active() {
         let dir = tempfile::tempdir().unwrap();
         let cfg_path = dir.path().join("forge.yaml");
         std::fs::write(
@@ -703,7 +713,10 @@ contexts:
             allowed_contexts: allowed.clone(),
             tickets: None,
         };
-        let receipt = obs.observe(None, &ContextId::default()).expect("observe");
+        let receipt = obs
+            .observe(None, &ContextId::default())
+            .await
+            .expect("observe");
         assert_eq!(receipt.output["active"], json!("personal"));
         let rows = receipt.output["contexts"].as_array().unwrap();
         assert_eq!(rows.len(), 2);
@@ -726,6 +739,7 @@ contexts:
         .unwrap();
         let _ = obs
             .observe(None, &ContextId::default())
+            .await
             .expect("re-observe");
         let snap2 = allowed.snapshot().expect("updated allowed set");
         assert!(!snap2.contains(&"work".parse().unwrap()));
@@ -733,8 +747,8 @@ contexts:
         assert!(snap2.contains(&ContextId::default()));
     }
 
-    #[test]
-    fn observe_contexts_emits_implicit_default_when_unconfigured() {
+    #[tokio::test]
+    async fn observe_contexts_emits_implicit_default_when_unconfigured() {
         let dir = tempfile::tempdir().unwrap();
         let obs = ObserveContexts {
             config_path: dir.path().join("missing.yaml"),
@@ -742,7 +756,10 @@ contexts:
             allowed_contexts: sw_transport::AllowedContexts::default(),
             tickets: None,
         };
-        let receipt = obs.observe(None, &ContextId::default()).expect("observe");
+        let receipt = obs
+            .observe(None, &ContextId::default())
+            .await
+            .expect("observe");
         assert_eq!(receipt.output["active"], json!("default"));
         let rows = receipt.output["contexts"].as_array().unwrap();
         assert_eq!(rows.len(), 1);

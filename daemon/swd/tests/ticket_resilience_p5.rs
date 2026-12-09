@@ -770,14 +770,16 @@ async fn p5_gate_p4_five_contexts_gt32_tickets_fairness_zero_cross_context_trigg
         OperationState::Settled(Terminal::Succeeded)
     ));
 
+    // Gate P4: seed 264 claims in ctx-1 (>256 claims-View page boundary!) so discovery MUST
+    // paginate across multiple bounded claims pages and round-robin fairness advances cleanly.
     let ctx_1: ContextId = "ctx-1".parse().expect("ctx-1");
-    for i in 1..=40 {
+    for i in 1..=264 {
         let op = run_intent(
             &started.daemon,
-            &format!("claim-40-{i:02}"),
+            &format!("claim-264-{i:03}"),
             "claims.assert.v1",
             json!({
-                "subject": format!("res_{i:02}"),
+                "subject": format!("res_{i:03}"),
                 "type": "implements",
                 "object": {"kind": "reference", "source": "youtrack", "id": format!("INT-{i:03}")}
             }),
@@ -881,7 +883,7 @@ async fn p5_gate_p4_five_contexts_gt32_tickets_fairness_zero_cross_context_trigg
         }
         changes.changed().await.expect("feed");
     }
-    let cached_after_run1: usize = (1..=40)
+    let cached_after_run1: usize = (1..=264)
         .filter(|i| {
             snapshots
                 .get_in(&ctx_1, &format!("youtrack:INT-{i:03}"))
@@ -890,7 +892,25 @@ async fn p5_gate_p4_five_contexts_gt32_tickets_fairness_zero_cross_context_trigg
         .count();
     assert_eq!(
         cached_after_run1, 32,
-        "first run in ctx-1 should cache first 32 of 40 tickets"
+        "first run in ctx-1 should cache first 32 of 264 tickets"
+    );
+    // Verify the `claims` View for ctx-1 genuinely spans >1 page of 256 rows (Gate P4 pagination).
+    let claims_p1 = started
+        .daemon
+        .view(sw_kernel::ViewRequest {
+            view: "claims".into(),
+            context: ctx_1.clone(),
+            budget: sw_kernel::Budget {
+                rows: Some(256),
+                bytes: Some(512 * 1024),
+            },
+            ..Default::default()
+        })
+        .await
+        .expect("claims page 1");
+    assert!(
+        claims_p1.omissions.continuation.is_some(),
+        "Gate P4: ctx-1 claims must span >1 256-row page"
     );
     assert!(
         snapshots.get_in(&ctx_1, "youtrack:INT-033").is_none(),
@@ -908,7 +928,8 @@ async fn p5_gate_p4_five_contexts_gt32_tickets_fairness_zero_cross_context_trigg
         }
     }
 
-    // Default-Context trigger must also dispatch 0 triggers into ctx-1..ctx-5 (SameContext).
+    // Gate P4 independent cross-Context trigger check: assert a default-Context claim FIRST and
+    // verify BEFORE triggering ctx-1 that ctx-1..ctx-5 received ZERO triggers from default!
     let default_trigger = run_intent(
         &started.daemon,
         "claim-trigger-default",
@@ -925,6 +946,20 @@ async fn p5_gate_p4_five_contexts_gt32_tickets_fairness_zero_cross_context_trigg
         default_trigger.state,
         OperationState::Settled(Terminal::Succeeded)
     ));
+    for name in ctx_names {
+        let op_id = schedule_ops[&format!("tickets-snapshots-{name}")];
+        let op = started
+            .daemon
+            .operation(op_id)
+            .await
+            .expect("op")
+            .expect("exists");
+        assert_eq!(
+            schedule_triggers(&op),
+            0,
+            "default-Context claim must dispatch 0 triggers to {name} (checked before ctx-1 trigger)"
+        );
+    }
 
     let trigger_op = run_intent(
         &started.daemon,
@@ -933,7 +968,7 @@ async fn p5_gate_p4_five_contexts_gt32_tickets_fairness_zero_cross_context_trigg
         json!({
             "subject": "res_trigger",
             "type": "implements",
-            "object": {"kind": "reference", "source": "youtrack", "id": "INT-040"}
+            "object": {"kind": "reference", "source": "youtrack", "id": "INT-264"}
         }),
         ctx_1.clone(),
     )
@@ -959,7 +994,7 @@ async fn p5_gate_p4_five_contexts_gt32_tickets_fairness_zero_cross_context_trigg
         changes.changed().await.expect("feed");
     }
 
-    let cached_after_run2: usize = (1..=40)
+    let cached_after_run2: usize = (1..=264)
         .filter(|i| {
             snapshots
                 .get_in(&ctx_1, &format!("youtrack:INT-{i:03}"))
@@ -967,8 +1002,13 @@ async fn p5_gate_p4_five_contexts_gt32_tickets_fairness_zero_cross_context_trigg
         })
         .count();
     assert_eq!(
-        cached_after_run2, 40,
-        "fairness cursor must advance across all 40 tickets across 2 runs"
+        cached_after_run2, 64,
+        "fairness cursor must advance cleanly from 32 to 64 across 264 paginated claims"
+    );
+    assert!(
+        snapshots.get_in(&ctx_1, "youtrack:INT-033").is_some()
+            && snapshots.get_in(&ctx_1, "youtrack:INT-064").is_some(),
+        "run 2 must advance into tickets 33..=64"
     );
 
     for name in &ctx_names[1..] {
@@ -1159,8 +1199,27 @@ async fn p4_gate_p3_context_isolation_and_flat_bounded_modules_page() {
         page_c.rows
     );
 
-    // P3 bounded page check under 10x unrelated settled history records.
-    for i in 0..100 {
+    // Gate P3 flat-scaling check: compare bounded `modules` View page latency at 1x (50 ops)
+    // vs 10x (500 unrelated settled ops in ctx-c), proving O(log N + k) flat scaling.
+    let measure_modules_page = |daemon: sw_core::Daemon, ctx: ContextId, who: Principal| async move {
+        let start = SystemClock.now();
+        let page = daemon
+            .view(sw_kernel::ViewRequest {
+                view: bundle::VIEW.into(),
+                context: ctx,
+                principal: Some(who),
+                budget: sw_kernel::Budget {
+                    rows: Some(10),
+                    bytes: None,
+                },
+                ..Default::default()
+            })
+            .await
+            .expect("bounded view");
+        assert_eq!(page.rows.len(), 1);
+        SystemClock.now().duration_since(start)
+    };
+    for i in 0..50 {
         let op = run_intent(
             &started.daemon,
             &format!("p3-hist-{i}"),
@@ -1178,26 +1237,31 @@ async fn p4_gate_p3_context_isolation_and_flat_bounded_modules_page() {
             OperationState::Settled(Terminal::Succeeded)
         ));
     }
-    let t0 = SystemClock.now();
-    let bounded = started
-        .daemon
-        .view(sw_kernel::ViewRequest {
-            view: bundle::VIEW.into(),
-            context: ctx_a.clone(),
-            principal: Some(caller),
-            budget: sw_kernel::Budget {
-                rows: Some(10),
-                bytes: None,
-            },
-            ..Default::default()
-        })
-        .await
-        .expect("bounded view");
-    let elapsed = SystemClock.now().duration_since(t0);
-    assert_eq!(bounded.rows.len(), 1);
+    let elapsed_1x =
+        measure_modules_page(started.daemon.clone(), ctx_a.clone(), caller.clone()).await;
+    for i in 50..500 {
+        let op = run_intent(
+            &started.daemon,
+            &format!("p3-hist-{i}"),
+            "claims.assert.v1",
+            json!({
+                "subject": format!("res_hist_{i}"),
+                "type": "implements",
+                "object": {"kind": "reference", "source": "youtrack", "id": format!("INT-{i}")}
+            }),
+            ctx_c.clone(),
+        )
+        .await;
+        assert!(matches!(
+            op.state,
+            OperationState::Settled(Terminal::Succeeded)
+        ));
+    }
+    let elapsed_10x = measure_modules_page(started.daemon.clone(), ctx_a.clone(), caller).await;
+    let bound = SignedDuration::from_millis((elapsed_1x.as_millis() * 4 + 25).min(150) as i64);
     assert!(
-        elapsed < SignedDuration::from_millis(250),
-        "P3: bounded modules View page took {elapsed:?}"
+        elapsed_10x <= bound && elapsed_10x < SignedDuration::from_millis(150),
+        "P3: 10x unrelated history latency ({elapsed_10x:?}) did not remain flat vs 1x ({elapsed_1x:?})"
     );
 
     started.daemon.stop();
