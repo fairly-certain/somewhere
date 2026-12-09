@@ -226,11 +226,16 @@ func providerInstallUntrusted(ctx context.Context, out io.Writer, options *globa
 		return err
 	}
 	into := filepath.Join(config, "bundles", manifest.Bundle)
-	if err := os.MkdirAll(into, 0o750); err != nil {
-		return err
-	}
 	name := filepath.Base(executable)
 	record := map[string]any{"executable": name, "executable_sha256": sum, "trust": "untrusted", "signer": signer}
+	manifestDigest, err := kernel.DigestOf(json.RawMessage(manifestText))
+	if err != nil {
+		return err
+	}
+	genDigest, err := computeBundleGeneration(string(manifestDigest), sum)
+	if err != nil {
+		return err
+	}
 	copies := [][2]string{
 		{filepath.Join(dir, "manifest.json"), "manifest.json"},
 		{filepath.Join(dir, "schemas.json"), "schemas.json"},
@@ -247,25 +252,34 @@ func providerInstallUntrusted(ctx context.Context, out io.Writer, options *globa
 			copies = append(copies, [2]string{filepath.Join(dir, "sw-conform", "report.json"), conformanceFile})
 		}
 	}
+	stagedFiles := make(map[string]bundleFileSpec, len(copies)+1)
 	for _, pair := range copies {
 		text, err := os.ReadFile(pair[0]) // #nosec G304 -- the bundle's own files.
 		if err != nil {
 			return err
 		}
-		mode := os.FileMode(0o600)
+		mode := os.FileMode(0o444)
 		if pair[1] == name {
-			mode = 0o700
+			mode = 0o555
 		}
-		if err := atomicfile.Write(filepath.Join(into, pair[1]), text, mode, 0o750); err != nil {
-			return err
-		}
+		stagedFiles[pair[1]] = bundleFileSpec{data: text, mode: mode}
 	}
 	installText, err := json.MarshalIndent(record, "", "  ")
 	if err != nil {
 		return err
 	}
-	if err := atomicfile.Write(filepath.Join(into, "install.json"), append(installText, '\n'), 0o600, 0o750); err != nil {
-		return err
+	stagedFiles["install.json"] = bundleFileSpec{data: append(installText, '\n'), mode: 0o444}
+	bundlesLockMu.Lock()
+	unlockBundle, lockErr := lockBundleDir(into)
+	if lockErr != nil {
+		bundlesLockMu.Unlock()
+		return lockErr
+	}
+	_, commitErr := commitContentAddressedBundle(into, manifest.Bundle, genDigest, name, stagedFiles, true)
+	unlockBundle()
+	bundlesLockMu.Unlock()
+	if commitErr != nil {
+		return commitErr
 	}
 	_, _ = fmt.Fprintf(out, "Installed %s untrusted, signed by %s, into %s; swd runs it in the second tier's box from its next start.\n", manifest.Bundle, signer, into)
 	if _, ok := record["conformance"]; !ok {

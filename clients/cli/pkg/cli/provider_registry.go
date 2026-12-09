@@ -809,7 +809,7 @@ func providerUpdate(cmd *cobra.Command, options *globalOptions, daemon daemonPat
 				return nil, err
 			}
 			bundleDir := filepath.Join(cfgDir, "bundles", id)
-			if fileExists(filepath.Join(bundleDir, "manifest.json")) {
+			if _, ok := resolveActiveBundleDir(bundleDir); ok {
 				if err := upsertBundleLockFromDir(cfgPath, bundleDir, id, registryName, reference); err != nil {
 					return nil, err
 				}
@@ -849,7 +849,7 @@ func providerRollback(cmd *cobra.Command, options *globalOptions, daemon daemonP
 				return moduleUpgradeResult{}, err
 			}
 			bundleDir := filepath.Join(cfgDir, "bundles", bundleID)
-			if fileExists(filepath.Join(bundleDir, "manifest.json")) {
+			if _, ok := resolveActiveBundleDir(bundleDir); ok {
 				desired := options.config.Bundles[bundleID]
 				if err := upsertBundleLockFromDir(cfgPath, bundleDir, bundleID, desired.Registry, desired.Reference); err != nil {
 					return moduleUpgradeResult{}, err
@@ -1011,10 +1011,9 @@ func updateBundleOffline(
 	if existing, err := lockedBundleFromDir(bundleDir, bundleID, registryName, reference); err == nil {
 		g := existing.BundleGeneration
 		fromGen = &g
-		if classText, err := os.ReadFile(filepath.Join(bundleDir, bundleClassFile)); err == nil { // #nosec G304 -- bundle class.json beside forge.yaml.
-			if json.Unmarshal(classText, &priorClass) == nil && priorClass.Class == "authoritative" && priorClass.Generation == g {
-				hasPriorAuthoritative = true
-			}
+		if rec, ok := readBundleClass(bundleDir, g); ok && rec.Class == "authoritative" {
+			priorClass = rec
+			hasPriorAuthoritative = true
 		}
 	}
 
@@ -1095,34 +1094,23 @@ func updateBundleOffline(
 	}
 	installBytes = append(installBytes, '\n')
 
-	stagedFiles := map[string]struct {
-		data []byte
-		mode os.FileMode
-	}{
-		"manifest.json":        {data: fetched.ManifestJSON, mode: 0o600},
-		"schemas.json":         {data: fetched.SchemasJSON, mode: 0o600},
-		"install.json":         {data: installBytes, mode: 0o600},
-		fetched.ExecutableName: {data: fetched.ExecutableBytes, mode: 0o700},
+	stagedFiles := map[string]bundleFileSpec{
+		"manifest.json":        {data: fetched.ManifestJSON, mode: 0o444},
+		"schemas.json":         {data: fetched.SchemasJSON, mode: 0o444},
+		"install.json":         {data: installBytes, mode: 0o444},
+		fetched.ExecutableName: {data: fetched.ExecutableBytes, mode: 0o555},
 	}
 	if len(fetched.BundleSig) > 0 {
-		stagedFiles[bundleSignature] = struct {
-			data []byte
-			mode os.FileMode
-		}{data: fetched.BundleSig, mode: 0o600}
+		stagedFiles[bundleSignature] = bundleFileSpec{data: fetched.BundleSig, mode: 0o444}
 	}
 	if len(fetched.ConformanceJSON) > 0 {
-		stagedFiles[conformanceFile] = struct {
-			data []byte
-			mode os.FileMode
-		}{data: fetched.ConformanceJSON, mode: 0o600}
+		stagedFiles[conformanceFile] = bundleFileSpec{data: fetched.ConformanceJSON, mode: 0o444}
 	}
 	if len(fetched.ConformanceSig) > 0 {
-		stagedFiles[bundleConformanceSig] = struct {
-			data []byte
-			mode os.FileMode
-		}{data: fetched.ConformanceSig, mode: 0o600}
+		stagedFiles[bundleConformanceSig] = bundleFileSpec{data: fetched.ConformanceSig, mode: 0o444}
 	}
 	finalClass := "evidence_only"
+	var promotedClass *bundleClassRecord
 	if autoPromoted {
 		finalClass = "authoritative"
 		classRec := bundleClassRecord{
@@ -1131,29 +1119,32 @@ func updateBundleOffline(
 			Chain:      priorClass.Chain,
 			Report:     conformanceDigest,
 		}
-		classBytes, err := json.MarshalIndent(classRec, "", "  ")
-		if err != nil {
-			return moduleUpgradeResult{}, err
-		}
-		stagedFiles[bundleClassFile] = struct {
-			data []byte
-			mode os.FileMode
-		}{data: append(classBytes, '\n'), mode: 0o600}
+		promotedClass = &classRec
 	}
 
 	bundlesLockMu.Lock()
 	defer bundlesLockMu.Unlock()
+	unlockBundle, err := lockBundleDir(bundleDir)
+	if err != nil {
+		return moduleUpgradeResult{}, err
+	}
+	defer unlockBundle()
 
-	previousPreserved := false
-	if fileExists(filepath.Join(bundleDir, "manifest.json")) {
-		if err := backupCurrentBundleToPrevious(bundleDir); err != nil {
+	previousPreserved, err := commitContentAddressedBundle(
+		bundleDir,
+		bundleID,
+		genDigest,
+		fetched.ExecutableName,
+		stagedFiles,
+		true,
+	)
+	if err != nil {
+		return moduleUpgradeResult{}, err
+	}
+	if promotedClass != nil {
+		if err := writeBundleClassSidecar(bundleDir, genDigest, *promotedClass); err != nil {
 			return moduleUpgradeResult{}, err
 		}
-		previousPreserved = true
-	}
-
-	if err := replaceBundleDirFiles(bundleDir, stagedFiles); err != nil {
-		return moduleUpgradeResult{}, err
 	}
 
 	resolvedRef := firstNonEmpty(reference, fetched.ResolvedReference)
@@ -1201,6 +1192,12 @@ func rollbackBundleOffline(ctx context.Context, cfgDir, cfgPath string, cfg conf
 	defer bundlesLockMu.Unlock()
 
 	bundleDir := filepath.Join(cfgDir, "bundles", bundleID)
+	unlockBundle, err := lockBundleDir(bundleDir)
+	if err != nil {
+		return moduleUpgradeResult{}, err
+	}
+	defer unlockBundle()
+
 	previousDir := filepath.Join(bundleDir, bundlePreviousDir)
 	if !fileExists(filepath.Join(previousDir, "manifest.json")) {
 		return moduleUpgradeResult{}, clierror.New("SW_MODULE_UPGRADE_NO_PREVIOUS", fmt.Sprintf("%s has no .previous generation to roll back to", bundleID))
@@ -1212,7 +1209,11 @@ func rollbackBundleOffline(ctx context.Context, cfgDir, cfgPath string, cfg conf
 		fromGen = &g
 	}
 
-	prevLocked, err := lockedBundleFromDir(previousDir, bundleID, "", "")
+	prevMeta, err := readInstalledMetadataFromDir(previousDir, bundleID)
+	if err != nil {
+		return moduleUpgradeResult{}, clierror.New("SW_MODULE_UPGRADE_ROLLED_BACK", fmt.Sprintf(".previous invalid: %v", err)).WithCause(err)
+	}
+	prevLocked, err := lockedBundleFromPayloadDir(previousDir, bundleID, "", "")
 	if err != nil {
 		return moduleUpgradeResult{}, clierror.New("SW_MODULE_UPGRADE_ROLLED_BACK", fmt.Sprintf(".previous invalid: %v", err)).WithCause(err)
 	}
@@ -1238,12 +1239,23 @@ func rollbackBundleOffline(ctx context.Context, cfgDir, cfgPath string, cfg conf
 	if err != nil {
 		return moduleUpgradeResult{}, err
 	}
-	if err := replaceBundleDirFiles(bundleDir, restoredFiles); err != nil {
+	if _, err := commitContentAddressedBundle(
+		bundleDir,
+		bundleID,
+		prevLocked.BundleGeneration,
+		prevMeta.Executable,
+		restoredFiles,
+		false,
+	); err != nil {
 		return moduleUpgradeResult{}, err
 	}
-	if err := os.RemoveAll(previousDir); err != nil {
-		return moduleUpgradeResult{}, err
+	if classSpec, ok := restoredFiles[bundleClassFile]; ok {
+		var c bundleClassRecord
+		if json.Unmarshal(classSpec.data, &c) == nil && c.Generation == prevLocked.BundleGeneration && c.Class != "" {
+			_ = writeBundleClassSidecar(bundleDir, prevLocked.BundleGeneration, c)
+		}
 	}
+	removeDirForce(previousDir)
 
 	desired := cfg.Bundles[bundleID]
 	existingLock := config.NewBundlesLock()
@@ -1259,11 +1271,8 @@ func rollbackBundleOffline(ctx context.Context, cfgDir, cfgPath string, cfg conf
 	}
 
 	finalClass := "evidence_only"
-	if classText, err := os.ReadFile(filepath.Join(bundleDir, bundleClassFile)); err == nil { // #nosec G304 -- restored class.json.
-		var c bundleClassRecord
-		if json.Unmarshal(classText, &c) == nil && c.Class == "authoritative" && c.Generation == prevLocked.BundleGeneration {
-			finalClass = "authoritative"
-		}
+	if rec, ok := readBundleClass(bundleDir, prevLocked.BundleGeneration); ok && rec.Class == "authoritative" {
+		finalClass = "authoritative"
 	}
 
 	return moduleUpgradeResult{
@@ -1284,27 +1293,12 @@ func rollbackBundleOffline(ctx context.Context, cfgDir, cfgPath string, cfg conf
 	}, nil
 }
 
-func backupCurrentBundleToPrevious(bundleDir string) error {
-	files, err := readNonDotBundleFiles(bundleDir)
-	if err != nil {
-		return err
-	}
-	previousDir := filepath.Join(bundleDir, bundlePreviousDir)
-	return replaceBundleDirFiles(previousDir, files)
-}
-
-func readNonDotBundleFiles(dir string) (map[string]struct {
-	data []byte
-	mode os.FileMode
-}, error) {
+func readNonDotBundleFiles(dir string) (map[string]bundleFileSpec, error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return nil, err
 	}
-	files := make(map[string]struct {
-		data []byte
-		mode os.FileMode
-	}, len(entries))
+	files := make(map[string]bundleFileSpec, len(entries))
 	for _, entry := range entries {
 		name := entry.Name()
 		if strings.HasPrefix(name, ".") || entry.IsDir() {
@@ -1321,46 +1315,11 @@ func readNonDotBundleFiles(dir string) (map[string]struct {
 		}
 		mode := info.Mode().Perm()
 		if mode == 0 {
-			mode = 0o600
+			mode = 0o444
 		}
-		files[name] = struct {
-			data []byte
-			mode os.FileMode
-		}{data: data, mode: mode}
+		files[name] = bundleFileSpec{data: data, mode: mode}
 	}
 	return files, nil
-}
-
-func replaceBundleDirFiles(dir string, files map[string]struct {
-	data []byte
-	mode os.FileMode
-}) error {
-	if err := os.MkdirAll(dir, 0o750); err != nil {
-		return err
-	}
-	if entries, err := os.ReadDir(dir); err == nil {
-		for _, entry := range entries {
-			name := entry.Name()
-			if strings.HasPrefix(name, ".") {
-				continue
-			}
-			if _, keep := files[name]; !keep {
-				_ = os.RemoveAll(filepath.Join(dir, name))
-			}
-		}
-	}
-	names := make([]string, 0, len(files))
-	for name := range files {
-		names = append(names, name)
-	}
-	sort.Strings(names)
-	for _, name := range names {
-		item := files[name]
-		if err := atomicfile.Write(filepath.Join(dir, name), item.data, item.mode, 0o750); err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 func upsertBundleLockFromDir(cfgPath, bundleDir, bundleID, registryName, reference string) error {
@@ -1423,6 +1382,11 @@ type installedBundleMetadata struct {
 }
 
 func readInstalledMetadata(dir, expectedID string) (installedBundleMetadata, error) {
+	resolved, _ := resolveActiveBundleDir(dir)
+	return readInstalledMetadataFromDir(resolved, expectedID)
+}
+
+func readInstalledMetadataFromDir(dir, expectedID string) (installedBundleMetadata, error) {
 	manifestBytes, err := os.ReadFile(filepath.Join(dir, "manifest.json")) // #nosec G304 -- installed bundle manifest.
 	if err != nil {
 		return installedBundleMetadata{}, err
@@ -1468,7 +1432,12 @@ func readInstalledMetadata(dir, expectedID string) (installedBundleMetadata, err
 }
 
 func lockedBundleFromDir(dir, id, registryName, reference string) (config.LockedBundle, error) {
-	meta, err := readInstalledMetadata(dir, id)
+	resolved, _ := resolveActiveBundleDir(dir)
+	return lockedBundleFromPayloadDir(resolved, id, registryName, reference)
+}
+
+func lockedBundleFromPayloadDir(dir, id, registryName, reference string) (config.LockedBundle, error) {
+	meta, err := readInstalledMetadataFromDir(dir, id)
 	if err != nil {
 		return config.LockedBundle{}, err
 	}

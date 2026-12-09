@@ -34,6 +34,7 @@ const (
 	IssueCategoryDrift      = fleetview.IssueCategoryDrift
 	IssueCategoryResource   = fleetview.IssueCategoryResource
 	IssueCategoryProvider   = fleetview.IssueCategoryProvider
+	IssueCategoryModule     = fleetview.IssueCategoryModule
 	IssueCategoryDiagnostic = fleetview.IssueCategoryDiagnostic
 	SeverityCritical        = fleetview.SeverityCritical
 	SeverityWarn            = fleetview.SeverityWarn

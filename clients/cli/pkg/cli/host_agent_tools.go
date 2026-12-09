@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/assets"
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/atomicfile"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/clierror"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/output"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/runner"
@@ -143,7 +144,7 @@ func stageHostAgentTools() (string, error) {
 	for _, name := range []string{"sync-agent-tools.sh", "sync-agent-tools.py", "chrome-devtools-mcp.sh", "toolchain.sh", "sw-offload-hook.sh"} {
 		data, readErr := assets.ProvisionBundle.ReadFile("provision/guest/" + name)
 		if readErr == nil {
-			readErr = os.WriteFile(filepath.Join(directory, name), data, 0o600) //nolint:forbidigo // ok(files): stages a host agent tool in a fresh temporary directory
+			readErr = atomicfile.Write(filepath.Join(directory, name), data, 0o600, 0o750)
 		}
 		if readErr != nil {
 			_ = os.RemoveAll(directory)

@@ -440,7 +440,11 @@ bundles:
 
 	// 4. Failure mode (a): tampered blob SHA-256 mismatch refused cleanly BEFORE modifying installed bundle or bundles.lock.
 	bundleDir := filepath.Join(cfgDir, "bundles", "forge-doctor")
-	beforeExe, err := os.ReadFile(filepath.Join(bundleDir, "forge-doctor"))
+	activeV1Dir, ok := resolveActiveBundleDir(bundleDir)
+	if !ok {
+		t.Fatalf("expected active generation dir under %s", bundleDir)
+	}
+	beforeExe, err := os.ReadFile(filepath.Join(activeV1Dir, "forge-doctor"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -452,7 +456,8 @@ bundles:
 	if reasonOf(err) != "SW_MODULE_UPGRADE_DIGEST_MISMATCH" {
 		t.Fatalf("tampered blob err=%v, want SW_MODULE_UPGRADE_DIGEST_MISMATCH", err)
 	}
-	afterExe, _ := os.ReadFile(filepath.Join(bundleDir, "forge-doctor"))
+	afterActiveDir, _ := resolveActiveBundleDir(bundleDir)
+	afterExe, _ := os.ReadFile(filepath.Join(afterActiveDir, "forge-doctor"))
 	afterLock, _ := os.ReadFile(lockPath)
 	if !bytes.Equal(beforeExe, afterExe) || !bytes.Equal(beforeLock, afterLock) {
 		t.Fatal("tampered update modified installed executable or bundles.lock")
@@ -740,5 +745,168 @@ func TestProviderLockAndOfflineRollbackStress(t *testing.T) {
 	}
 	if _, ok := lock.Bundles["demo-bundle"]; !ok {
 		t.Fatalf("demo-bundle missing from bundles.lock: %+v", lock)
+	}
+}
+
+// TestOfflineUpdatePreservesOnlineSiblingPinAndEnforcesReadOnlyPayloads verifies Phase 4 (I5):
+// online content-addressed v1 (<id>/<v1Hex>/ + .current) followed by offline v2 update:
+//   - stages v2 into <id>/<v2Hex>/ with read-only payload files (0555 exec / 0444 data)
+//   - atomically swaps .current -> v2Hex
+//   - preserves <id>/<v1Hex>/ intact so sibling Context pins survive daemon restart
+//   - writes promoted class.json outside the immutable payload directory (.classes/<v2Hex>.json)
+//   - refreshes bundles.lock consistently on content-addressed layouts.
+func TestOfflineUpdatePreservesOnlineSiblingPinAndEnforcesReadOnlyPayloads(t *testing.T) {
+	keysDir := t.TempDir()
+	keygen(t, keysDir, "-q", "-t", "ed25519", "-N", "", "-f", filepath.Join(keysDir, "release"))
+
+	v1 := makeSignedBundleFixture(t, keysDir, "release", "acme-pack", "0.1.0", "#!/bin/sh\necho v1\n", true)
+	v2 := makeSignedBundleFixture(t, keysDir, "release", "acme-pack", "0.2.0", "#!/bin/sh\necho v2\n", true)
+
+	localRoot := t.TempDir()
+	v2Dir := filepath.Join(localRoot, "v2")
+	if err := os.MkdirAll(v2Dir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	for name, data := range map[string][]byte{
+		"manifest.json":      v2.manifestJSON,
+		"schemas.json":       v2.schemasJSON,
+		"acme-pack":          v2.exeBytes,
+		bundleSignature:      v2.bundleSig,
+		conformanceFile:      v2.conformanceJSON,
+		bundleConformanceSig: v2.conformanceSig,
+	} {
+		mode := os.FileMode(0o600)
+		if name == "acme-pack" {
+			mode = 0o700
+		}
+		if err := os.WriteFile(filepath.Join(v2Dir, name), data, mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	cfgDir := t.TempDir()
+	cfgPath := filepath.Join(cfgDir, "forge.yaml")
+	forgeYAML := fmt.Sprintf("bundle_registries:\n  local:\n    kind: oci\n    url: file://%s\nbundles:\n  acme-pack:\n    registry: local\n    reference: file://%s\n    trust: trusted\n", localRoot, v2Dir)
+	if err := os.WriteFile(cfgPath, []byte(forgeYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	opts := &globalOptions{configPath: cfgPath}
+	if err := signerAdd(io.Discard, opts, "release@example.com", filepath.Join(keysDir, "release.pub")); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate an existing online Rust install of v1 under bundles/acme-pack/<v1Hex>/ + .current.
+	bundleDir := filepath.Join(cfgDir, "bundles", "acme-pack")
+	v1Hex, err := generationDigestHex(v1.generation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v1Dir := filepath.Join(bundleDir, v1Hex)
+	v1Install, _ := json.MarshalIndent(bundleInstallRecord{
+		Executable:       "acme-pack",
+		ExecutableSHA256: v1.exeSHA256,
+		Trust:            "trusted",
+		Signer:           "release@example.com",
+		Conformance:      v1.conformanceDig,
+	}, "", "  ")
+	if err := writeImmutablePayloadDir(v1Dir, "acme-pack", map[string]bundleFileSpec{
+		"manifest.json":      {data: v1.manifestJSON, mode: 0o444},
+		"schemas.json":       {data: v1.schemasJSON, mode: 0o444},
+		"install.json":       {data: append(v1Install, '\n'), mode: 0o444},
+		"acme-pack":          {data: v1.exeBytes, mode: 0o555},
+		bundleSignature:      {data: v1.bundleSig, mode: 0o444},
+		conformanceFile:      {data: v1.conformanceJSON, mode: 0o444},
+		bundleConformanceSig: {data: v1.conformanceSig, mode: 0o444},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bundleDir, bundleCurrentFile), []byte(v1Hex), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeBundleClassSidecar(bundleDir, v1.generation, bundleClassRecord{
+		Class:      "authoritative",
+		Generation: v1.generation,
+		Chain:      []string{"operator", "supervisor"},
+		Report:     v1.conformanceDig,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify bundles.lock refresh works on content-addressed v1 layout.
+	if err := upsertBundleLockFromDir(cfgPath, bundleDir, "acme-pack", "local", "file://"+v2Dir); err != nil {
+		t.Fatalf("upsertBundleLockFromDir on CAS v1: %v", err)
+	}
+	lockV1, err := config.ReadBundlesLock(config.BundlesLockPathBeside(cfgPath))
+	if err != nil || lockV1.Bundles["acme-pack"].BundleGeneration != v1.generation {
+		t.Fatalf("lockV1 = %+v, err=%v", lockV1, err)
+	}
+
+	// Run offline update to v2 with --promote.
+	missingSock := filepath.Join(cfgDir, "missing.sock")
+	out, err := runProviderCLI(t, cfgPath, missingSock, t.TempDir(), "provider", "update", "acme-pack", "--ref", "file://"+v2Dir, "--promote", "--offline", "--yes", "-o", "json")
+	if err != nil {
+		t.Fatalf("offline update v2: %v", err)
+	}
+	var res moduleUpgradeResult
+	if err := json.Unmarshal([]byte(out), &res); err != nil {
+		t.Fatalf("decode res: %v\n%s", err, out)
+	}
+	if res.ToGeneration != v2.generation || res.Class != "authoritative" || !res.PreviousPreserved {
+		t.Fatalf("unexpected v2 result: %+v", res)
+	}
+
+	// 1. .current now points to v2Hex.
+	v2Hex, err := generationDigestHex(v2.generation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	curBytes, err := os.ReadFile(filepath.Join(bundleDir, bundleCurrentFile))
+	if err != nil || strings.TrimSpace(string(curBytes)) != v2Hex {
+		t.Fatalf(".current = %q (err=%v), want %q", string(curBytes), err, v2Hex)
+	}
+
+	// 2. Sibling v1 digest directory MUST remain intact (never wiped by offline update).
+	if _, err := os.Stat(filepath.Join(v1Dir, "manifest.json")); err != nil {
+		t.Fatalf("sibling v1 generation directory was wiped: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(v1Dir, "acme-pack")); err != nil {
+		t.Fatalf("sibling v1 executable was wiped: %v", err)
+	}
+
+	// 3. v2 payload files are read-only (0555 exec / 0444 data), and class.json lives in .classes/.
+	v2DirInstalled := filepath.Join(bundleDir, v2Hex)
+	exeInfo, err := os.Stat(filepath.Join(v2DirInstalled, "acme-pack"))
+	if err != nil || exeInfo.Mode().Perm() != 0o555 {
+		t.Fatalf("v2 executable mode = %o (err=%v), want 0555", exeInfo.Mode().Perm(), err)
+	}
+	manInfo, err := os.Stat(filepath.Join(v2DirInstalled, "manifest.json"))
+	if err != nil || manInfo.Mode().Perm() != 0o444 {
+		t.Fatalf("v2 manifest.json mode = %o (err=%v), want 0444", manInfo.Mode().Perm(), err)
+	}
+	if _, err := os.Stat(filepath.Join(v2DirInstalled, bundleClassFile)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("mutable class.json must not live inside immutable payload dir, stat err=%v", err)
+	}
+	if rec, ok := readBundleClass(bundleDir, v2.generation); !ok || rec.Class != "authoritative" {
+		t.Fatalf("expected authoritative class sidecar for v2, got %+v ok=%v", rec, ok)
+	}
+
+	// 4. Offline rollback restores .current -> v1Hex while keeping v2Hex intact too.
+	rbOut, err := runProviderCLI(t, cfgPath, missingSock, t.TempDir(), "provider", "rollback", "acme-pack", "--offline", "-o", "json")
+	if err != nil {
+		t.Fatalf("offline rollback: %v", err)
+	}
+	var rbRes moduleUpgradeResult
+	if err := json.Unmarshal([]byte(rbOut), &rbRes); err != nil {
+		t.Fatal(err)
+	}
+	if !rbRes.RolledBack || rbRes.ToGeneration != v1.generation || rbRes.Class != "authoritative" {
+		t.Fatalf("unexpected rollback result: %+v", rbRes)
+	}
+	curAfterRB, err := os.ReadFile(filepath.Join(bundleDir, bundleCurrentFile))
+	if err != nil || strings.TrimSpace(string(curAfterRB)) != v1Hex {
+		t.Fatalf(".current after rollback = %q (err=%v), want %q", string(curAfterRB), err, v1Hex)
+	}
+	if _, err := os.Stat(filepath.Join(v2DirInstalled, "manifest.json")); err != nil {
+		t.Fatalf("sibling v2 generation dir was removed by rollback: %v", err)
 	}
 }

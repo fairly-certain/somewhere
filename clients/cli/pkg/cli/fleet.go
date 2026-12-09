@@ -710,6 +710,7 @@ func formatIssueCategoryCounts(issues []dashboard.FleetIssue) string {
 		dashboard.IssueCategoryDrift,
 		dashboard.IssueCategoryResource,
 		dashboard.IssueCategoryProvider,
+		dashboard.IssueCategoryModule,
 		dashboard.IssueCategoryDiagnostic,
 	}
 	counts := make(map[dashboard.FleetIssueCategory]int, len(order))

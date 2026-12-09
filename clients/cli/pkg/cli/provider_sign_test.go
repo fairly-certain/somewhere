@@ -88,7 +88,11 @@ func TestASignedPrebuiltBundleInstallsUntrustedAndAChangedOneDoesNot(t *testing.
 	if err := providerInstallUntrusted(t.Context(), &out, options, bundle); err != nil {
 		t.Fatal(err)
 	}
-	installed := filepath.Join(config, "bundles", "forge-test-connector")
+	installedRoot := filepath.Join(config, "bundles", "forge-test-connector")
+	installed, ok := resolveActiveBundleDir(installedRoot)
+	if !ok {
+		t.Fatalf("expected active generation dir under %s", installedRoot)
+	}
 	var record map[string]any
 	text, err := os.ReadFile(filepath.Join(installed, "install.json")) // #nosec G304 -- the test's own file.
 	if err != nil || json.Unmarshal(text, &record) != nil {

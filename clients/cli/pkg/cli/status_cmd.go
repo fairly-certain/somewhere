@@ -137,10 +137,12 @@ func collectStatusReport(ctx context.Context, access daemonAccess, refresh, allC
 		alerts       []fleetAlert
 		daemonIssues []dashboard.FleetIssue
 		issuesOK     bool
+		moduleRows   []moduleStatusRow
+		modulesErr   error
 		wg           sync.WaitGroup
 	)
 
-	wg.Add(7)
+	wg.Add(8)
 	go func() {
 		defer wg.Done()
 		machines, machinesErr = access.machinesWithOptions(ctx, opts)
@@ -169,10 +171,17 @@ func collectStatusReport(ctx context.Context, access daemonAccess, refresh, allC
 		defer wg.Done()
 		daemonIssues, issuesOK = access.fleetIssuesWithOptions(ctx, opts)
 	}()
+	go func() {
+		defer wg.Done()
+		moduleRows, modulesErr = readModulesView(ctx, access, allContexts)
+	}()
 	wg.Wait()
 
 	if machinesErr != nil {
 		return statusReport{}, machinesErr
+	}
+	if modulesErr != nil && !isViewUnknownErr(modulesErr) {
+		report.Warnings = append(report.Warnings, fmt.Sprintf("modules view unavailable: %v", refusedAt(modulesErr)))
 	}
 	if providersErr != nil && !isViewUnknownErr(providersErr) {
 		report.Warnings = append(report.Warnings, fmt.Sprintf("providers view unavailable: %v", refusedAt(providersErr)))
@@ -247,11 +256,11 @@ func collectStatusReport(ctx context.Context, access daemonAccess, refresh, allC
 		}
 		sort.Strings(report.Peers)
 	}
-	report.Issues = deriveStatusIssues(machines, statusRows, access.localHost, report, alerts, daemonIssues, issuesOK)
+	report.Issues = deriveStatusIssues(machines, statusRows, access.localHost, report, alerts, daemonIssues, issuesOK, moduleRows)
 	return report, nil
 }
 
-func deriveStatusIssues(machines machinesView, dedupedRows []viewMachine, localHost string, report statusReport, alerts []fleetAlert, daemonIssues []dashboard.FleetIssue, issuesOK bool) []dashboard.FleetIssue {
+func deriveStatusIssues(machines machinesView, dedupedRows []viewMachine, localHost string, report statusReport, alerts []fleetAlert, daemonIssues []dashboard.FleetIssue, issuesOK bool, moduleRows []moduleStatusRow) []dashboard.FleetIssue {
 	var base []dashboard.FleetIssue
 	if issuesOK {
 		base = daemonIssues
@@ -262,6 +271,7 @@ func deriveStatusIssues(machines machinesView, dedupedRows []viewMachine, localH
 		base = dashboard.DeriveFleetIssues(snap, toFleetAlertInputs(alerts))
 	}
 	var extra []dashboard.FleetIssue
+	extra = append(extra, deriveFailedModuleIssues(moduleRows)...)
 	if report.HostPressure != nil && !isNominalHostPressure(report.HostPressure) {
 		sev := dashboard.SeverityWarn
 		band := strings.ToLower(strings.TrimSpace(report.HostPressure.Band))

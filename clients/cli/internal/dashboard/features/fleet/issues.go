@@ -18,6 +18,7 @@ const (
 	IssueCategoryDrift      IssueCategory = "drift"
 	IssueCategoryResource   IssueCategory = "resource"
 	IssueCategoryProvider   IssueCategory = "provider"
+	IssueCategoryModule     IssueCategory = "module"
 	IssueCategoryDiagnostic IssueCategory = "diagnostic"
 )
 

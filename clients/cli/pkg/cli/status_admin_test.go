@@ -311,3 +311,69 @@ func TestDoctorPrintsPucaNoteWhenFaultsAndPucaMounted(t *testing.T) {
 		t.Fatalf("expected 1-line puca note on non-trivial fault, got:\n%s", stdout.String())
 	}
 }
+
+func TestStatusSurfacesFailedModulesInAttentionWithRemediationHint(t *testing.T) {
+	f := startTwelveVerbFakeDaemon(t)
+	f.views["machines"] = []map[string]any{}
+	f.views["modules"] = []map[string]any{
+		{
+			"bundle":  "acme-pack",
+			"state":   "failed",
+			"reason":  "SW_EXTENSION_DIGEST",
+			"detail":  "executable sha256 mismatch",
+			"context": "vsware",
+		},
+		{
+			"bundle": "healthy-pack",
+			"state":  "running",
+		},
+	}
+
+	stdout, _, err := f.run(nil, "status")
+	if err != nil {
+		t.Fatalf("status failed: %v", err)
+	}
+	for _, want := range []string{
+		"Attention (1):",
+		"bundle acme-pack failed to start",
+		"SW_EXTENSION_DIGEST",
+		"sw admin bundle update acme-pack --offline --yes",
+	} {
+		if !strings.Contains(stdout, want) {
+			t.Fatalf("status output missing %q:\n%s", want, stdout)
+		}
+	}
+	if strings.Contains(stdout, "healthy-pack") {
+		t.Fatalf("healthy module should not appear in Attention:\n%s", stdout)
+	}
+
+	// Verify deduplication when daemon issues View already emits the exact same module issue ID.
+	f.views["issues"] = []map[string]any{
+		{
+			"id":       "module:acme-pack:vsware:start-failed",
+			"category": "module",
+			"severity": "warn",
+			"context":  "vsware",
+			"title":    "bundle acme-pack failed to start",
+			"detail":   "SW_EXTENSION_DIGEST: executable sha256 mismatch",
+			"hint":     "reinstall or repair acme-pack: sw admin bundle update acme-pack --offline --yes",
+		},
+	}
+	jsonOut, _, err := f.run(nil, "status", "-o", "json")
+	if err != nil {
+		t.Fatalf("status -o json failed: %v", err)
+	}
+	var report statusReport
+	if err := json.Unmarshal([]byte(jsonOut), &report); err != nil {
+		t.Fatalf("decode status json: %v\n%s", err, jsonOut)
+	}
+	count := 0
+	for _, issue := range report.Issues {
+		if issue.ID == "module:acme-pack:vsware:start-failed" {
+			count++
+		}
+	}
+	if count != 1 {
+		t.Fatalf("expected deduplicated module issue count=1, got %d: %+v", count, report.Issues)
+	}
+}

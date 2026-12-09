@@ -227,3 +227,57 @@ func TestDoctorPrintsSingleOSAccurateDaemonNotInstalledMessageOnCleanHome(t *tes
 		}
 	}
 }
+
+func TestDoctorSurfacesFailedModulesInReadinessChecks(t *testing.T) {
+	f := startTwelveVerbFakeDaemon(t)
+	f.views["machines"] = []map[string]any{}
+	f.views["modules"] = []map[string]any{
+		{
+			"bundle":       "broken-pack",
+			"state":        "failed",
+			"reason":       "SW_EXTENSION_MANIFEST",
+			"detail":       "manifest.json: invalid JSON",
+			"boot_failure": true,
+		},
+		{
+			"bundle":  "tampered-pack",
+			"state":   "failed",
+			"reason":  "SW_EXTENSION_DIGEST",
+			"detail":  "executable sha256 mismatch",
+			"context": "org-b",
+		},
+	}
+
+	access := daemonAccess{client: newDaemonClient(f.socket)}
+	res, err := collectDaemonDoctor(context.Background(), access, "workstation", "dev", role.Host)
+	if err != nil {
+		t.Fatalf("collectDaemonDoctor: %v", err)
+	}
+	if !doctorHasNonTrivialFault(res) {
+		t.Fatalf("expected failed modules to trigger doctorHasNonTrivialFault")
+	}
+
+	foundBroken := false
+	foundTampered := false
+	for _, check := range res.HostChecks {
+		if check.Subject == "module" && check.Name == "broken-pack" && check.Level == "fail" && strings.Contains(check.Message, "SW_EXTENSION_MANIFEST") {
+			foundBroken = true
+		}
+		if check.Subject == "module" && check.Name == "tampered-pack [org-b]" && check.Level == "fail" && strings.Contains(check.Fix, "sw admin bundle update tampered-pack") {
+			foundTampered = true
+		}
+	}
+	if !foundBroken || !foundTampered {
+		t.Fatalf("expected failed module checks in doctor HostChecks, got: %+v", res.HostChecks)
+	}
+
+	out, _, err := f.run(nil, "doctor")
+	if err != nil {
+		t.Fatalf("doctor command: %v", err)
+	}
+	for _, want := range []string{"module/broken-pack", "SW_EXTENSION_MANIFEST", "module/tampered-pack [org-b]", "sw admin bundle update tampered-pack"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("doctor output missing %q:\n%s", want, out)
+		}
+	}
+}

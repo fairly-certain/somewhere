@@ -153,6 +153,8 @@ ceiling, and the read is recorded on it.`,
 				return encodeOutput(out, jsonForStream(options.format), status)
 			case output.Quiet:
 				return writeDevicesQuiet(out, status)
+			case output.Table:
+				return writeDevicesStatus(out, status)
 			}
 			return writeDevicesStatus(out, status)
 		},

@@ -100,16 +100,22 @@ func collectDaemonDoctor(ctx context.Context, access daemonAccess, localHost, ho
 	var (
 		checks       []cliHostCheck
 		readinessErr error
+		moduleChecks []cliHostCheck
+		modulesErr   error
 		view         machinesView
 		machinesErr  error
 		awsStatuses  []awsStatus
 		awsErr       error
 		wg           sync.WaitGroup
 	)
-	wg.Add(3)
+	wg.Add(4)
 	go func() {
 		defer wg.Done()
 		checks, readinessErr = doctorReadinessChecks(ctx, access)
+	}()
+	go func() {
+		defer wg.Done()
+		moduleChecks, modulesErr = doctorModuleChecks(ctx, access)
 	}()
 	go func() {
 		defer wg.Done()
@@ -131,6 +137,11 @@ func collectDaemonDoctor(ctx context.Context, access daemonAccess, localHost, ho
 		result.HostChecks = append(result.HostChecks, checks...)
 	} else if !isViewUnknownErr(readinessErr) && !isDaemonNotInstalledErr(readinessErr) {
 		result.Warnings = append(result.Warnings, fmt.Sprintf("readiness view unavailable: %v", refusedAt(readinessErr)))
+	}
+	if modulesErr == nil {
+		result.HostChecks = append(result.HostChecks, moduleChecks...)
+	} else if !isViewUnknownErr(modulesErr) && !isDaemonNotInstalledErr(modulesErr) {
+		result.Warnings = append(result.Warnings, fmt.Sprintf("modules view unavailable: %v", refusedAt(modulesErr)))
 	}
 	if home, err := os.UserHomeDir(); err == nil {
 		if check, ok := doctorAgentSkillsCheck(home); ok {

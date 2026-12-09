@@ -23,6 +23,7 @@ import (
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/atomicfile"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/clierror"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/config"
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/kernel"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/output"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/runner"
 )
@@ -928,31 +929,31 @@ func installBuiltProviderBundle(out io.Writer, options *globalOptions, dir, exec
 		return err
 	}
 	into := filepath.Join(filepath.Dir(cfgPath), "bundles", manifest.Bundle)
-	if err := os.MkdirAll(into, 0o750); err != nil {
-		return err
-	}
 	sum, err := sha256File(executable)
 	if err != nil {
 		return err
 	}
-	name := filepath.Base(executable)
-	copies := map[string]string{
-		filepath.Join(bundle, "manifest.json"): filepath.Join(into, "manifest.json"),
-		filepath.Join(bundle, "schemas.json"):  filepath.Join(into, "schemas.json"),
-		executable:                             filepath.Join(into, name),
+	schemasText, err := os.ReadFile(filepath.Join(bundle, "schemas.json")) // #nosec G304 -- the kind's own build outputs.
+	if err != nil {
+		return err
 	}
-	for from, to := range copies {
-		text, err := os.ReadFile(from) // #nosec G304 -- the kind's own build outputs.
-		if err != nil {
-			return err
-		}
-		mode := os.FileMode(0o600)
-		if from == executable {
-			mode = 0o700
-		}
-		if err := atomicfile.Write(to, text, mode, 0o750); err != nil {
-			return err
-		}
+	exeBytes, err := os.ReadFile(executable) // #nosec G304 -- the kind's own build outputs.
+	if err != nil {
+		return err
+	}
+	manifestDigest, err := kernel.DigestOf(json.RawMessage(manifestText))
+	if err != nil {
+		return err
+	}
+	genDigest, err := computeBundleGeneration(string(manifestDigest), sum)
+	if err != nil {
+		return err
+	}
+	name := filepath.Base(executable)
+	stagedFiles := map[string]bundleFileSpec{
+		"manifest.json": {data: manifestText, mode: 0o444},
+		"schemas.json":  {data: schemasText, mode: 0o444},
+		name:            {data: exeBytes, mode: 0o555},
 	}
 	record := map[string]any{"executable": name, "executable_sha256": sum, "trust": "trusted"}
 	// The last conformance report counts only when it ran the same executable.
@@ -964,17 +965,25 @@ func installBuiltProviderBundle(out io.Writer, options *globalOptions, dir, exec
 			digest := sha256.Sum256(text)
 			record["conformance"] = "sha256:" + hex.EncodeToString(digest[:])
 			// swd reads the report itself when a person raises the kind's class (K4).
-			if err := atomicfile.Write(filepath.Join(into, conformanceFile), text, 0o600, 0o750); err != nil {
-				return err
-			}
+			stagedFiles[conformanceFile] = bundleFileSpec{data: text, mode: 0o444}
 		}
 	}
 	installText, err := json.MarshalIndent(record, "", "  ")
 	if err != nil {
 		return err
 	}
-	if err := atomicfile.Write(filepath.Join(into, "install.json"), append(installText, '\n'), 0o600, 0o750); err != nil {
-		return err
+	stagedFiles["install.json"] = bundleFileSpec{data: append(installText, '\n'), mode: 0o444}
+	bundlesLockMu.Lock()
+	unlockBundle, lockErr := lockBundleDir(into)
+	if lockErr != nil {
+		bundlesLockMu.Unlock()
+		return lockErr
+	}
+	_, commitErr := commitContentAddressedBundle(into, manifest.Bundle, genDigest, name, stagedFiles, true)
+	unlockBundle()
+	bundlesLockMu.Unlock()
+	if commitErr != nil {
+		return commitErr
 	}
 	_, _ = fmt.Fprintf(out, "Installed %s into %s; swd serves the %s kind from its next start.\n", manifest.Bundle, into, manifest.Provider.Kind)
 	if _, ok := record["conformance"]; !ok {
@@ -1079,7 +1088,8 @@ func hasInstalledProviderBundle(configDir, kind string) bool {
 			continue
 		}
 		dirName := entry.Name()
-		manifestPath := filepath.Join(bundlesDir, dirName, "manifest.json")
+		activeDir, _ := resolveActiveBundleDir(filepath.Join(bundlesDir, dirName))
+		manifestPath := filepath.Join(activeDir, "manifest.json")
 		if data, readErr := os.ReadFile(manifestPath); readErr == nil { // #nosec G304 -- installed bundle manifest under configDir/bundles.
 			var manifest struct {
 				Bundle   string `json:"bundle"`
