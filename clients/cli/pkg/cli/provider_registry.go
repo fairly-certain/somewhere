@@ -1957,18 +1957,23 @@ func fetchProGetBundle(ctx context.Context, baseURL, bundleID, version string) (
 }
 
 func fetchLocalBundleDir(dir, reference string) (fetchedBundleArtifact, error) {
-	manifestBytes, err := os.ReadFile(filepath.Join(dir, "manifest.json")) // #nosec G304 -- local bundle manifest.
+	dirRoot, err := os.OpenRoot(dir)
+	if err != nil {
+		return fetchedBundleArtifact{}, clierror.New("SW_MODULE_UPGRADE_FETCH_FAILED", fmt.Sprintf("open %s", dir)).WithCause(err)
+	}
+	defer func() { _ = dirRoot.Close() }()
+	manifestBytes, err := dirRoot.ReadFile("manifest.json")
 	if err != nil {
 		return fetchedBundleArtifact{}, clierror.New("SW_MODULE_UPGRADE_FETCH_FAILED", fmt.Sprintf("read %s/manifest.json", dir)).WithCause(err)
 	}
-	schemasBytes, err := os.ReadFile(filepath.Join(dir, "schemas.json")) // #nosec G304 -- local bundle schemas.
+	schemasBytes, err := dirRoot.ReadFile("schemas.json")
 	if err != nil {
 		return fetchedBundleArtifact{}, clierror.New("SW_MODULE_UPGRADE_FETCH_FAILED", fmt.Sprintf("read %s/schemas.json", dir)).WithCause(err)
 	}
 	exeName := ""
 	expectedSHA := ""
 	signer := ""
-	if instText, err := os.ReadFile(filepath.Join(dir, "install.json")); err == nil { // #nosec G304 -- local bundle install.json.
+	if instText, err := dirRoot.ReadFile("install.json"); err == nil {
 		var inst bundleInstallRecord
 		if err := json.Unmarshal(instText, &inst); err != nil {
 			return fetchedBundleArtifact{}, clierror.New("SW_MODULE_UPGRADE_FETCH_FAILED", "invalid install.json").WithCause(err)
@@ -1984,7 +1989,10 @@ func fetchLocalBundleDir(dir, reference string) (fetchedBundleArtifact, error) {
 		}
 		exeName = filepath.Base(exePath)
 	}
-	exeBytes, err := os.ReadFile(filepath.Join(dir, exeName)) // #nosec G304 -- local bundle executable.
+	if err := validateExecutableName(exeName); err != nil {
+		return fetchedBundleArtifact{}, clierror.New("SW_MODULE_UPGRADE_FETCH_FAILED", fmt.Sprintf("invalid executable name %q in %s", exeName, dir)).WithCause(err)
+	}
+	exeBytes, err := dirRoot.ReadFile(exeName)
 	if err != nil {
 		return fetchedBundleArtifact{}, clierror.New("SW_MODULE_UPGRADE_FETCH_FAILED", fmt.Sprintf("read %s/%s", dir, exeName)).WithCause(err)
 	}
@@ -1999,7 +2007,7 @@ func fetchLocalBundleDir(dir, reference string) (fetchedBundleArtifact, error) {
 		exeName:         exeBytes,
 	}
 	for _, opt := range []string{bundleSignature, conformanceFile, bundleConformanceSig} {
-		if b, err := os.ReadFile(filepath.Join(dir, opt)); err == nil { // #nosec G304 -- optional local bundle file.
+		if b, err := dirRoot.ReadFile(opt); err == nil {
 			files[opt] = b
 		}
 	}

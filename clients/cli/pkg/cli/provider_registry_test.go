@@ -301,6 +301,7 @@ func runProviderCLI(t *testing.T, cfgPath, socket, intents string, args ...strin
 		Out:          &out,
 		ErrOut:       &errBuf,
 		DaemonSocket: socket,
+		StateDir:     filepath.Dir(socket),
 		IntentDir:    intents,
 	})
 	fullArgs := append([]string{"--config", cfgPath}, args...)
@@ -1163,15 +1164,87 @@ func TestOfflineBundleStoreSecurityCanonicalStateRootAndPointerValidation(t *tes
 		t.Fatalf(".previous was corrupted during damaged-active repair: got %q, want v1 bytes", string(prevExe))
 	}
 
-	// P1 #4: moving --socket independently of --store resolves to store's state/bundles (not socket dir).
-	movedSock := filepath.Join(t.TempDir(), "moved-sw-api.sock")
-	customStore := filepath.Join(t.TempDir(), "custom-state", "swd.db")
-	gotRoot, err := canonicalBundlesRoot(&globalOptions{configPath: cfgPath}, daemonPaths{socket: movedSock, store: customStore})
-	if err != nil {
+	// P1 #6: missing bundle.sig in active v2 MUST also be treated as damaged so upgrading to v3
+	// never rotates the broken v2 over the intact v1 .previous backup.
+	if err := os.Chmod(filepath.Join(stateBundleDir, v2Hex, bundleSignature), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	wantRoot := filepath.Join(filepath.Dir(customStore), "bundles")
-	if gotRoot != wantRoot {
-		t.Fatalf("canonicalBundlesRoot with independent store = %q, want %q", gotRoot, wantRoot)
+	if err := os.Remove(filepath.Join(stateBundleDir, v2Hex, bundleSignature)); err != nil {
+		t.Fatal(err)
+	}
+	v3 := makeSignedBundleFixture(t, keysDir, "release", "split-pack", "0.3.0", "#!/bin/sh\necho v3\n", true)
+	v3Src := filepath.Join(t.TempDir(), "v3-src")
+	if err := os.MkdirAll(v3Src, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	for name, data := range map[string][]byte{
+		"manifest.json":      v3.manifestJSON,
+		"schemas.json":       v3.schemasJSON,
+		"split-pack":         v3.exeBytes,
+		bundleSignature:      v3.bundleSig,
+		conformanceFile:      v3.conformanceJSON,
+		bundleConformanceSig: v3.conformanceSig,
+	} {
+		mode := os.FileMode(0o600)
+		if name == "split-pack" {
+			mode = 0o700
+		}
+		if err := os.WriteFile(filepath.Join(v3Src, name), data, mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := runProviderCLI(t, cfgPath, stateSock, t.TempDir(), "provider", "update", "split-pack", "--ref", "file://"+v3Src, "--offline", "--yes"); err != nil {
+		t.Fatalf("update over signature-damaged v2 to v3 failed: %v", err)
+	}
+	prevAfterV3, err := os.ReadFile(filepath.Join(stateBundleDir, bundlePreviousDir, "split-pack"))
+	if err != nil {
+		t.Fatalf("expected .previous executable to remain v1 after v3 over sig-damaged v2: %v", err)
+	}
+	if !bytes.Equal(prevAfterV3, v1.exeBytes) {
+		t.Fatalf(".previous was overwritten by sig-damaged v2: got %q, want v1 bytes", string(prevAfterV3))
+	}
+
+	// P0 #1: file:// fetcher MUST refuse install.json executable path traversal before reading.
+	evilParent := t.TempDir()
+	if err := os.WriteFile(filepath.Join(evilParent, "escape.txt"), []byte("secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	evilSrc := filepath.Join(evilParent, "evil-bundle")
+	if err := os.MkdirAll(evilSrc, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(evilSrc, "manifest.json"), v3.manifestJSON, 0o600)
+	_ = os.WriteFile(filepath.Join(evilSrc, "schemas.json"), v3.schemasJSON, 0o600)
+	_ = os.WriteFile(filepath.Join(evilSrc, "install.json"), []byte(`{"executable":"../escape.txt"}`), 0o600)
+	if _, err := runProviderCLI(t, cfgPath, stateSock, t.TempDir(), "provider", "update", "split-pack", "--ref", "file://"+evilSrc, "--offline", "--yes"); reasonOf(err) != "SW_MODULE_UPGRADE_FETCH_FAILED" {
+		t.Fatalf("expected SW_MODULE_UPGRADE_FETCH_FAILED for path-traversal install.json executable, got err=%v", err)
+	}
+
+	// P1 #4: moving --socket beside a decoy bundles/ dir NEVER redirects NewRootCommand away from DaemonStore/SW_STORE.
+	decoyDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(decoyDir, "bundles"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	movedSock := filepath.Join(decoyDir, "moved-sw-api.sock")
+	customState := t.TempDir()
+	customStore := filepath.Join(customState, "swd.db")
+	var outBuf, errBuf bytes.Buffer
+	cmd := NewRootCommand(Dependencies{
+		In:           nilReader{},
+		Out:          &outBuf,
+		ErrOut:       &errBuf,
+		DaemonSocket: movedSock,
+		DaemonStore:  customStore,
+		IntentDir:    t.TempDir(),
+	})
+	cmd.SetArgs([]string{"--config", cfgPath, "provider", "update", "split-pack", "--ref", "file://" + v3Src, "--offline", "--yes", "-o", "json"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("NewRootCommand update with moved socket + custom DaemonStore failed: %v\nstderr=%s", err, errBuf.String())
+	}
+	if _, err := os.Stat(filepath.Join(customState, "bundles", "split-pack", bundleCurrentFile)); err != nil {
+		t.Fatalf("expected customState/bundles/split-pack/.current to exist: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(decoyDir, "bundles", "split-pack")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("decoy bundles dir beside moved socket must never be written (stat err=%v)", err)
 	}
 }

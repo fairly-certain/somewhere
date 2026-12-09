@@ -51,10 +51,12 @@ type Dependencies struct {
 	Updater       UpdateService
 	Machine       MachineService
 	Fleet         FleetFactory
-	// DaemonSocket is forged's socket, contract.DefaultSocket when empty; IntentDir is
-	// where root Intents are persisted before they are sent, intents/ in the state
-	// directory when empty. Tests point both at a daemon of their own.
+	// DaemonSocket is forged's socket, contract.DefaultSocket when empty; DaemonStore and
+	// StateDir mirror swd's --store / state directory; IntentDir is where root Intents are
+	// persisted before they are sent, intents/ in the state directory when empty.
 	DaemonSocket string
+	DaemonStore  string
+	StateDir     string
 	IntentDir    string
 	// MountRegistry attaches dynamic Cobra commands derived from forged's registry View
 	// and CliHint metadata (cli.md, phase G1). RegistryCachePath overrides the default
@@ -189,6 +191,8 @@ func NewRootCommand(deps Dependencies) *cobra.Command {
 	options := &globalOptions{}
 	daemon := daemonPaths{
 		socket:          deps.DaemonSocket,
+		store:           firstNonEmpty(deps.DaemonStore, os.Getenv("SW_STORE")),
+		stateDir:        firstNonEmpty(deps.StateDir, os.Getenv("SW_STATE_DIR")),
 		intents:         deps.IntentDir,
 		explicitContext: strings.TrimSpace(deps.ContextName),
 		options:         options,

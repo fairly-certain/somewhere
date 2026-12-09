@@ -947,10 +947,6 @@ func installBuiltProviderBundleWithDaemon(out io.Writer, options *globalOptions,
 	if err != nil {
 		return err
 	}
-	sum, err := sha256File(executable)
-	if err != nil {
-		return err
-	}
 	schemasText, err := os.ReadFile(filepath.Join(bundle, "schemas.json")) // #nosec G304 -- the kind's own build outputs.
 	if err != nil {
 		return err
@@ -959,6 +955,8 @@ func installBuiltProviderBundleWithDaemon(out io.Writer, options *globalOptions,
 	if err != nil {
 		return err
 	}
+	exeHash := sha256.Sum256(exeBytes)
+	sum := hex.EncodeToString(exeHash[:])
 	manifestDigest, err := kernel.DigestOf(json.RawMessage(manifestText))
 	if err != nil {
 		return err

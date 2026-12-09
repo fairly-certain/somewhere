@@ -65,6 +65,8 @@ func TestASignedPrebuiltBundleInstallsUntrustedAndAChangedOneDoesNot(t *testing.
 	keygen(t, keys, "-q", "-t", "ed25519", "-N", "", "-C", "stranger", "-f", "stranger")
 	options := &globalOptions{configPath: filepath.Join(t.TempDir(), "forge.yaml")}
 	config := filepath.Dir(options.configPath)
+	stateDir := t.TempDir()
+	t.Setenv("SW_STATE_DIR", stateDir)
 
 	bundle := prebuilt(t)
 	if err := providerSign(t.Context(), io.Discard, bundle, filepath.Join(keys, "acme")); err != nil {
@@ -88,7 +90,7 @@ func TestASignedPrebuiltBundleInstallsUntrustedAndAChangedOneDoesNot(t *testing.
 	if err := providerInstallUntrusted(t.Context(), &out, options, bundle); err != nil {
 		t.Fatal(err)
 	}
-	installedRoot := filepath.Join(config, "bundles", "forge-test-connector")
+	installedRoot := filepath.Join(stateDir, "bundles", "forge-test-connector")
 	installed, ok := resolveActiveBundleDir(installedRoot)
 	if !ok {
 		t.Fatalf("expected active generation dir under %s", installedRoot)
