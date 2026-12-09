@@ -29,6 +29,7 @@ pub mod acp;
 pub mod client_devices;
 pub mod context;
 mod devices;
+mod devices_auth;
 pub mod errors;
 pub mod export;
 pub mod extract;

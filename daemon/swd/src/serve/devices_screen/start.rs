@@ -1,0 +1,449 @@
+//! Outgoing screen-sharing start flows: both self-targeted (`peer == "local"` / own daemon
+//! ID / local hostname) and federated remote peers.
+
+use serde_json::{Value, json};
+use sw_kernel::{Code, EffectError};
+use sw_transport::ScreenStartParams;
+
+use super::super::devices::Coordinator;
+use super::super::devices::sanitize::{
+    self, DirectScreenOfferParams, HOST_DIALS_VIEWER, VIEWER_DIALS_HOST,
+};
+use super::super::devices::sanitize_self;
+use super::super::devices_agent::{
+    HostedScreenLink, ScreenSpec, ViewedScreenLink, agent_screen_offer, fail, generate_session_id,
+    locked, peer_display_name, select_enrolled_peer,
+};
+
+impl Coordinator {
+    /// Whether `peer_query` targets this local host directly (`"local"`, this daemon's own ID,
+    /// or this machine's short host name).
+    pub(super) fn is_self_target(&self, peer_query: &str) -> bool {
+        let trimmed = peer_query.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let own_daemon = self.own_daemon_id_str();
+        let host_name = crate::config::short_host_name();
+        trimmed.eq_ignore_ascii_case("local")
+            || trimmed == own_daemon
+            || (!host_name.is_empty() && trimmed.eq_ignore_ascii_case(&host_name))
+    }
+
+    pub(in super::super) async fn screen_start_impl(
+        &self,
+        params: ScreenStartParams,
+    ) -> Result<Value, EffectError> {
+        let spec = ScreenSpec::parse(&params)?;
+        if self.is_self_target(&params.peer) {
+            return self.screen_start_self_impl(params, spec).await;
+        }
+
+        let _view_guard = self.screen_view_lock.lock().await;
+        let agent_owned = spec.viewer_node_id.is_none();
+
+        self.drain_pending_screen_cleanups().await;
+
+        let remote_peers = self.federation.enrolled_remote_peers().await?;
+        let target = select_enrolled_peer(remote_peers, &params.peer)?;
+
+        // Cleanly stop only a prior *viewed* session owned by the same caller (or local owner).
+        // A remote client device may never clobber the local desktop's or another device's view.
+        let prior_viewed = { locked(&self.active_viewed_screen).clone() };
+        if let Some(prev) = prior_viewed {
+            if params.owner_client_device_id.is_some()
+                && prev.owner_client_device_id != params.owner_client_device_id
+            {
+                return Err(fail(
+                    Code::Failed,
+                    "SW_DEVICE_SEAT_BUSY",
+                    format!(
+                        "screen sharing session ({}) is already active for another viewer",
+                        prev.session_id
+                    ),
+                ));
+            }
+            if prev.agent_owned {
+                self.stop_agent_screen_best_effort(&prev.session_id).await;
+            }
+            if let Err(err) = self
+                .federation
+                .peer_seat_screen_stop(&prev.daemon, Some(&prev.session_id))
+                .await
+                && err.reason.as_str() != "SW_DEVICE_STOP_FORBIDDEN"
+            {
+                self.enqueue_cleanup(prev.clone());
+            }
+            let mut guard = locked(&self.active_viewed_screen);
+            if guard
+                .as_ref()
+                .is_some_and(|l| l.generation == prev.generation)
+            {
+                *guard = None;
+            }
+        }
+
+        let peer_label = peer_display_name(&target);
+        let session_id = generate_session_id("screen-");
+        let (offer, binding_token, expires_at_unix_s) = self
+            .prepare_screen_offer(&session_id, &target.daemon, &peer_label, &spec, &params)
+            .await?;
+
+        let peer_answer = match self
+            .federation
+            .peer_seat_screen_offer(&target.daemon, offer)
+            .await
+        {
+            Ok(ans) => ans,
+            Err(err) => {
+                if agent_owned {
+                    self.stop_agent_screen_best_effort(&session_id).await;
+                }
+                return Err(err);
+            }
+        };
+        let more = self.federation.peer_tailscale_ips(&target).await;
+        let verified_ts_ips = sanitize::merge_ips(Some(peer_answer.remote_ip), more);
+        let mut answer = peer_answer.answer;
+        let ready = answer.get("readiness").and_then(Value::as_str) == Some("ready");
+        let checked = sanitize::validate_screen_answer(
+            &mut answer,
+            &session_id,
+            spec.direction,
+            &target,
+            &peer_label,
+            &verified_ts_ips,
+        );
+        let grant = match checked {
+            Err(err) => Err(err),
+            Ok(()) if agent_owned => self
+                .call_agent(&json!({
+                    "op": "commit_screen_viewer",
+                    "session_id": session_id,
+                    "answer": answer,
+                }))
+                .await
+                .and_then(|commit| match commit.get("viewer_grant") {
+                    Some(grant) => Ok(grant.clone()),
+                    None => sanitize::build_viewer_session_grant(
+                        &answer,
+                        &peer_label,
+                        &binding_token,
+                        expires_at_unix_s,
+                    ),
+                }),
+            Ok(()) => sanitize::build_viewer_session_grant(
+                &answer,
+                &peer_label,
+                &binding_token,
+                expires_at_unix_s,
+            ),
+        };
+        let viewer_grant = match grant {
+            Ok(grant) => grant,
+            Err(err) => {
+                // A host that never got ready holds nothing to stop.
+                if ready {
+                    self.rollback_started_view(
+                        &target.daemon,
+                        &target.node,
+                        &session_id,
+                        params.owner_client_device_id.clone(),
+                        agent_owned,
+                    )
+                    .await;
+                } else if agent_owned {
+                    self.stop_agent_screen_best_effort(&session_id).await;
+                }
+                return Err(err);
+            }
+        };
+
+        self.invalidate_peer_cache(&target.daemon);
+        let generation = self.next_screen_generation();
+        {
+            let mut active = locked(&self.active_viewed_screen);
+            *active = Some(ViewedScreenLink {
+                daemon: target.daemon.clone(),
+                node: target.node.clone(),
+                session_id: session_id.clone(),
+                owner_client_device_id: params.owner_client_device_id,
+                agent_owned,
+                generation,
+            });
+        }
+
+        Ok(json!({
+            "session_id": session_id,
+            "peer": target.daemon,
+            "peer_label": peer_label,
+            "answer": answer,
+            "viewer_grant": viewer_grant,
+            "message": format!("Screen sharing ready with {peer_label}"),
+        }))
+    }
+
+    /// Serves this local host's own screen directly to a client-pinned Seat v2 viewer (for
+    /// example an enrolled iPad or Android device connecting to Mac's `swd` and requesting
+    /// `peer = "local"`).
+    async fn screen_start_self_impl(
+        &self,
+        params: ScreenStartParams,
+        spec: ScreenSpec,
+    ) -> Result<Value, EffectError> {
+        let Some(viewer_node_id) = spec.viewer_node_id.as_deref() else {
+            return Err(fail(
+                Code::Failed,
+                "SW_INTENT_ARGUMENTS",
+                "self-targeted screen sharing requires client-owned viewer_node_id and viewer_media_node_id",
+            ));
+        };
+        let Some(viewer_media_node_id) = spec.viewer_media_node_id.as_deref() else {
+            return Err(fail(
+                Code::Failed,
+                "SW_INTENT_ARGUMENTS",
+                "self-targeted screen sharing requires client-owned viewer_media_node_id",
+            ));
+        };
+        if spec.direction != VIEWER_DIALS_HOST {
+            return Err(fail(
+                Code::Failed,
+                "SW_INTENT_ARGUMENTS",
+                format!(
+                    "self-targeted screen sharing requires direction {VIEWER_DIALS_HOST:?} (got {:?})",
+                    spec.direction
+                ),
+            ));
+        }
+
+        let _host_guard = self.screen_host_lock.lock().await;
+
+        let existing = { locked(&self.active_hosted_screen).clone() };
+        if let Some(prev) = existing {
+            let can_replace = params.owner_client_device_id.is_none()
+                || prev.owner_client_device_id == params.owner_client_device_id;
+            if can_replace {
+                self.stop_agent_screen_best_effort(&prev.session_id).await;
+                self.clear_hosted_if_gen(prev.generation);
+            } else {
+                let still_live = self
+                    .agent_hosted_screen_session()
+                    .await
+                    .is_some_and(|(sid, _)| sid == prev.session_id);
+                if still_live || prev.pending {
+                    return Err(fail(
+                        Code::Failed,
+                        "SW_DEVICE_SEAT_BUSY",
+                        format!(
+                            "screen sharing session ({}) is already active for another peer",
+                            prev.session_id
+                        ),
+                    ));
+                }
+                self.clear_hosted_if_gen(prev.generation);
+            }
+        }
+
+        let own_daemon = self.own_daemon_id_str();
+        let local_label = crate::config::short_host_name();
+        let viewer_label = params
+            .owner_client_device_id
+            .as_deref()
+            .map_or_else(|| local_label.clone(), |id| format!("client:{id}"));
+        let session_id = generate_session_id("screen-");
+        let now_unix_s = u64::try_from(self.clock.now().as_second()).unwrap_or(0);
+        let (offer, binding_token) =
+            sanitize::build_direct_screen_offer(&DirectScreenOfferParams {
+                session_id: &session_id,
+                viewer_node_id,
+                viewer_media_node_id: Some(viewer_media_node_id),
+                viewer_label: &viewer_label,
+                source_mode: spec.source_mode,
+                pin_scheme: spec.pin_scheme,
+                direction: VIEWER_DIALS_HOST,
+                permissions: spec.permissions,
+                allow_input: spec.allow_input,
+                control_candidates: &[],
+                media_candidates: &[],
+                now_unix_s,
+            });
+        let expires_at_unix_s = now_unix_s.saturating_add(sanitize::SCREEN_OFFER_TTL_SECS);
+
+        let generation = self.next_screen_generation();
+        let owner_node = params
+            .owner_client_device_id
+            .clone()
+            .unwrap_or_else(|| "local".to_owned());
+        {
+            let mut active = locked(&self.active_hosted_screen);
+            *active = Some(HostedScreenLink {
+                daemon: own_daemon.clone(),
+                node: owner_node,
+                session_id: session_id.clone(),
+                viewer_node_id: viewer_node_id.to_owned(),
+                owner_client_device_id: params.owner_client_device_id.clone(),
+                generation,
+                pending: true,
+            });
+        }
+
+        let resp = match self
+            .call_agent(&json!({
+                "op": "accept_screen_offer",
+                "offer": offer,
+                "peer_daemon_id": own_daemon,
+            }))
+            .await
+        {
+            Ok(r) => r,
+            Err(err) => {
+                self.clear_hosted_if_gen(generation);
+                return Err(err);
+            }
+        };
+
+        let mut answer = resp.get("answer").cloned().unwrap_or(resp);
+        if let Some(obj) = answer.as_object_mut() {
+            let _ = obj.remove("session_binding_token");
+        }
+        let ready = answer.get("readiness").and_then(Value::as_str) == Some("ready");
+        let own_ts_ips = self
+            .federation
+            .tailscale_status(false)
+            .await
+            .map(|s| s.addresses())
+            .unwrap_or_default();
+        // Remote clients must never receive loopback (127.0.0.1 / ::1) candidates.
+        let allow_loopback = params.owner_client_device_id.is_none();
+        let validated = sanitize_self::validate_self_screen_answer(
+            &mut answer,
+            &session_id,
+            &local_label,
+            &own_ts_ips,
+            allow_loopback,
+        )
+        .and_then(|()| {
+            sanitize::build_viewer_session_grant(
+                &answer,
+                &local_label,
+                &binding_token,
+                expires_at_unix_s,
+            )
+        });
+
+        let viewer_grant = match validated {
+            Ok(grant) => grant,
+            Err(err) => {
+                if ready {
+                    self.stop_agent_screen_best_effort(&session_id).await;
+                }
+                self.clear_hosted_if_gen(generation);
+                return Err(err);
+            }
+        };
+
+        {
+            let mut active = locked(&self.active_hosted_screen);
+            if let Some(ref mut link) = *active
+                && link.generation == generation
+            {
+                link.pending = false;
+            }
+        }
+
+        Ok(json!({
+            "session_id": session_id,
+            "peer": own_daemon,
+            "peer_label": local_label,
+            "self_target": true,
+            "answer": answer,
+            "viewer_grant": viewer_grant,
+            "message": format!("Screen sharing ready with {local_label}"),
+        }))
+    }
+
+    async fn rollback_started_view(
+        &self,
+        daemon: &str,
+        node: &str,
+        session_id: &str,
+        owner_client_device_id: Option<String>,
+        agent_owned: bool,
+    ) {
+        if agent_owned {
+            self.stop_agent_screen_best_effort(session_id).await;
+        }
+        if self
+            .federation
+            .peer_seat_screen_stop(daemon, Some(session_id))
+            .await
+            .is_err()
+        {
+            self.enqueue_cleanup(ViewedScreenLink {
+                daemon: daemon.to_owned(),
+                node: node.to_owned(),
+                session_id: session_id.to_owned(),
+                owner_client_device_id,
+                agent_owned,
+                generation: 0,
+            });
+        }
+    }
+
+    /// The v2 offer, its `session_binding_token` and expiry: built here for a client-owned
+    /// viewer, or prepared by the local agent when it owns the viewer identity.
+    async fn prepare_screen_offer(
+        &self,
+        session_id: &str,
+        peer_daemon_id: &str,
+        peer_label: &str,
+        spec: &ScreenSpec,
+        params: &ScreenStartParams,
+    ) -> Result<(Value, String, u64), EffectError> {
+        let now_unix_s = u64::try_from(self.clock.now().as_second()).unwrap_or(0);
+        if let Some(viewer_node_id) = spec.viewer_node_id.as_deref() {
+            let (control, media) = if spec.direction == HOST_DIALS_VIEWER {
+                let own = self.federation.tailscale_status(false).await;
+                let own = own.map(|s| s.addresses()).unwrap_or_default();
+                let (c, m) = (&params.control_candidates, &params.media_candidates);
+                sanitize::sanitize_local_candidates(c, m, &own)?
+            } else {
+                (Vec::new(), Vec::new())
+            };
+            let (offer, token) = sanitize::build_direct_screen_offer(&DirectScreenOfferParams {
+                session_id,
+                viewer_node_id,
+                viewer_media_node_id: spec.viewer_media_node_id.as_deref(),
+                viewer_label: &crate::config::short_host_name(),
+                source_mode: spec.source_mode,
+                pin_scheme: spec.pin_scheme,
+                direction: spec.direction,
+                permissions: spec.permissions,
+                allow_input: spec.allow_input,
+                control_candidates: &control,
+                media_candidates: &media,
+                now_unix_s,
+            });
+            let expires = now_unix_s.saturating_add(sanitize::SCREEN_OFFER_TTL_SECS);
+            return Ok((offer, token, expires));
+        }
+        let prep = self
+            .call_agent(&json!({
+                "op": "prepare_screen_viewer",
+                "session_id": session_id,
+                "peer_daemon_id": peer_daemon_id,
+                "peer_label": peer_label,
+                "source_mode": spec.source_mode,
+                "allow_input": spec.allow_input,
+                "direction": spec.direction,
+                "pin_scheme": spec.pin_scheme,
+                "permissions": spec.permissions,
+            }))
+            .await?;
+        let parsed = agent_screen_offer(&prep);
+        if parsed.is_err() {
+            self.stop_agent_screen_best_effort(session_id).await;
+        }
+        parsed
+    }
+}

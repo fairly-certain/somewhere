@@ -45,22 +45,28 @@ pub struct RemoteClientEvidence {
     pub remote_addr: Option<SocketAddr>,
 }
 
-/// The path prefixes a client device never reaches: daemon peers, the host's seats and
-/// Tailscale node, and client device administration.
-const LOCAL_ONLY: &[&str] = &[
-    "/v1/peers",
-    "/v1/devices",
-    "/v1/host/tailscale",
-    "/v1/client-devices",
-];
+/// The path prefixes a client device never reaches: daemon peers, the host's Tailscale node,
+/// and client device administration. Host-local KVM routes under `/v1/devices/*` are also
+/// refused, while scoped screen-viewer and roster routes (`seats`, `status`, `screen/start`,
+/// `screen/stop`) pass to [`crate::devices::router`] where fail-closed custody checks apply.
+const LOCAL_ONLY: &[&str] = &["/v1/peers", "/v1/host/tailscale", "/v1/client-devices"];
 
-/// Whether `path` is one of the local-only route families, or the `client_devices` View.
+/// Whether `path` is one of the local-only route families, or the `client_devices` View, or a
+/// host-local KVM mutation/admin route under `/v1/devices`.
 fn local_only(path: &str) -> bool {
-    path == "/v1/views/client_devices"
-        || LOCAL_ONLY.iter().any(|prefix| {
-            path.strip_prefix(prefix)
-                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
-        })
+    if path == "/v1/views/client_devices" {
+        return true;
+    }
+    if path
+        .strip_prefix("/v1/devices")
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    {
+        return !crate::devices_auth::is_remote_allowed_device_path(path);
+    }
+    LOCAL_ONLY.iter().any(|prefix| {
+        path.strip_prefix(prefix)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    })
 }
 
 async fn refuse_local_only(request: Request) -> Response {
@@ -159,8 +165,11 @@ pub async fn remote_client_guard(
 /// `ConnectInfo<Connection>`, only the carrier's [`RemoteClientEvidence`].
 pub fn remote_client_app(transport: Transport, client_devices: Arc<dyn ClientDevices>) -> Router {
     let allowed = transport.allowed_contexts.clone();
-    let mut app =
-        routes::router(transport).route("/v1/views/client_devices", any(refuse_local_only));
+    let devices = crate::devices::router(transport.daemon.clone(), transport.device_seats.clone());
+    let mut app = routes::router(transport)
+        .merge(devices)
+        .route("/v1/devices", any(refuse_local_only))
+        .route("/v1/views/client_devices", any(refuse_local_only));
     for prefix in LOCAL_ONLY {
         app = app
             .route(prefix, any(refuse_local_only))
@@ -235,7 +244,12 @@ mod tests {
             "/v1/peers",
             "/v1/peers/hello",
             "/v1/peers/replicate",
+            "/v1/devices",
             "/v1/devices/share",
+            "/v1/devices/stop",
+            "/v1/devices/focus",
+            "/v1/devices/permission",
+            "/v1/devices/presleep",
             "/v1/host/tailscale/status",
             "/v1/client-devices",
             "/v1/client-devices/enroll",
@@ -248,6 +262,10 @@ mod tests {
             "/v1/views/machines",
             "/v1/intents",
             "/v1/events",
+            "/v1/devices/seats",
+            "/v1/devices/status",
+            "/v1/devices/screen/start",
+            "/v1/devices/screen/stop",
             "/v1/devicesx/share",
         ] {
             assert!(!local_only(path), "{path}");

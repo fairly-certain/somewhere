@@ -169,8 +169,11 @@ pub fn app(transport: Transport, owner: Owner) -> Router {
     let host_tailscale =
         crate::host_tailscale::router(transport.daemon.clone(), transport.host_tailscale.clone());
     let ui = crate::ui::socket_router(transport.daemon.clone());
-    let clients =
-        crate::client_devices::router(transport.daemon.clone(), transport.client_devices());
+    let clients = crate::client_devices::router(
+        transport.daemon.clone(),
+        transport.client_devices(),
+        transport.device_seats.clone(),
+    );
     let app = routes::router(transport)
         .merge(crate::mcp::router(Arc::new(mcp)))
         .merge(fast)

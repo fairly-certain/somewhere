@@ -268,6 +268,7 @@ fn answer(mut body: Value) -> Response {
 struct Routes {
     daemon: Daemon,
     devices: Option<Arc<dyn ClientDevices>>,
+    device_seats: Option<Arc<dyn crate::devices::DeviceSeats>>,
 }
 
 fn not_configured() -> Response {
@@ -360,7 +361,21 @@ async fn revoke(
         _ => return effect_refused(invalid("name exactly one of device_id or device_key")),
     };
     match devices.revoke(&device_id).await {
-        Ok(device) => answer(json!({ "device": device })),
+        Ok(device) => {
+            if let Some(device_seats) = &routes.device_seats
+                && let Err(err) = device_seats
+                    .revoke_client_device(device.device_id.clone())
+                    .await
+            {
+                tracing::warn!(
+                    device_id = %device.device_id,
+                    reason = %err.reason,
+                    error = %err.message,
+                    "client_devices.revoke: active screen session teardown failed"
+                );
+            }
+            answer(json!({ "device": device }))
+        }
         Err(error) => effect_refused(error),
     }
 }
@@ -458,12 +473,20 @@ async fn page(routes: &Routes, query: &crate::routes::GetViewQuery) -> Result<Va
 
 /// The local socket's client device routes: the administrative routes and the View. Every
 /// route also refuses a remote client, in case a composition mounts it elsewhere.
-pub(crate) fn router(daemon: Daemon, devices: Option<Arc<dyn ClientDevices>>) -> Router {
+pub(crate) fn router(
+    daemon: Daemon,
+    devices: Option<Arc<dyn ClientDevices>>,
+    device_seats: Option<Arc<dyn crate::devices::DeviceSeats>>,
+) -> Router {
     Router::new()
         .route("/v1/client-devices", get(list))
         .route("/v1/client-devices/enroll", post(enroll))
         .route("/v1/client-devices/revoke", post(revoke))
         .route(&format!("/v1/views/{VIEW}"), get(view))
-        .with_state(Arc::new(Routes { daemon, devices }))
+        .with_state(Arc::new(Routes {
+            daemon,
+            devices,
+            device_seats,
+        }))
         .route_layer(axum::middleware::from_fn(refuse_remote_clients))
 }

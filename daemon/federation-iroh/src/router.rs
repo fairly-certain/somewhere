@@ -7,8 +7,9 @@
 //! 2. Per-stream AND per-HTTP-request re-authorization against live `peers_now_cached`
 //!    (`sw-hello/1`, `sw-peers/1`) or uncached [`ClientDevices`] (`sw-client/1`).
 //! 3. `sw-hello/1` serves ONLY `GET /v1/peers/hello` (every other route returns `403`).
-//! 4. `sw-client/1` serves ONLY `remote_client_app` (never `/v1/peers/*`, `/v1/devices/*`,
-//!    `/v1/host/tailscale/*`, `/v1/client-devices/*`, or `/v1/views/client_devices`).
+//! 4. `sw-client/1` serves ONLY `remote_client_app` (never `/v1/peers/*`, host-local KVM routes
+//!    under `/v1/devices/{share,stop,focus,permission,presleep}`, `/v1/host/tailscale/*`,
+//!    `/v1/client-devices/*`, or `/v1/views/client_devices`).
 //! 5. Every active connection is registered in [`ConnectionRegistry`]; revocation immediately
 //!    cancels active HTTP/SSE/tunnel streams and calls `conn.close()`.
 
@@ -59,7 +60,10 @@ pub struct IrohCarrierRouter {
 impl std::fmt::Debug for IrohCarrierRouter {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("IrohCarrierRouter")
-            .field("has_remote_client_router", &self.remote_client_router.is_some())
+            .field(
+                "has_remote_client_router",
+                &self.remote_client_router.is_some(),
+            )
             .field("max_streams_per_peer", &self.quotas.max_per_peer())
             .finish_non_exhaustive()
     }
@@ -305,11 +309,8 @@ impl IrohCarrierRouter {
                 return;
             }
             let mut prefix = [0u8; 4];
-            let read_res = tokio::time::timeout(
-                STREAM_PEEK_TIMEOUT,
-                recv.read_exact(&mut prefix),
-            )
-            .await;
+            let read_res =
+                tokio::time::timeout(STREAM_PEEK_TIMEOUT, recv.read_exact(&mut prefix)).await;
             match read_res {
                 Ok(Ok(())) if &prefix == TUNNEL_STREAM_MAGIC => {
                     handle_quic_tunnel_stream(
@@ -412,7 +413,10 @@ async fn serve_hello_http_stream(
                     &refusal,
                 ));
             }
-            let evidence = match authorizer.authorize_hello_stream(remote_id, remote_addr).await {
+            let evidence = match authorizer
+                .authorize_hello_stream(remote_id, remote_addr)
+                .await
+            {
                 Ok(ev) => ev,
                 Err(refusal) => return Ok(refusal.into_http_response()),
             };

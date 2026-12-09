@@ -172,6 +172,10 @@ impl Rig {
 }
 
 async fn start() -> Rig {
+    start_with_seats(None).await
+}
+
+async fn start_with_seats(device_seats: Option<Arc<dyn sw_transport::DeviceSeats>>) -> Rig {
     let dir = tempfile::tempdir().expect("tempdir");
     let uid = std::fs::metadata(dir.path()).expect("meta").uid();
     let mut composer = Composer::new();
@@ -200,7 +204,10 @@ async fn start() -> Rig {
     )
     .expect("open");
     let devices: Arc<dyn ClientDevices> = Arc::new(Memory::default());
-    let transport = Transport::new(started.daemon.clone()).with_client_devices(devices.clone());
+    let mut transport = Transport::new(started.daemon.clone()).with_client_devices(devices.clone());
+    if let Some(seats) = device_seats {
+        transport = transport.with_device_seats(seats);
+    }
 
     let socket = dir.path().join("sw-cd.sock");
     let local = app(
@@ -513,17 +520,14 @@ async fn an_enrolled_device_reads_submits_and_streams_only_in_its_contexts() {
         );
     }
 
-    // The host's seats and Tailscale node, client device administration and the daemon peer
-    // routes are never served to a client device.
+    // The host's local KVM/admin routes, Tailscale node, client device administration and
+    // daemon peer routes are never served to a client device.
     let local_only = [
         ("POST", "/v1/devices/share"),
         ("POST", "/v1/devices/stop"),
         ("POST", "/v1/devices/focus"),
         ("POST", "/v1/devices/permission"),
-        ("POST", "/v1/devices/screen/start"),
-        ("POST", "/v1/devices/screen/stop"),
         ("POST", "/v1/devices/presleep"),
-        ("GET", "/v1/devices/seats"),
         ("GET", "/v1/host/tailscale/status"),
         ("POST", "/v1/client-devices/enroll"),
         ("POST", "/v1/client-devices/revoke"),
@@ -543,6 +547,30 @@ async fn an_enrolled_device_reads_submits_and_streams_only_in_its_contexts() {
             "SW_CLIENT_DEVICE_FORBIDDEN",
             "{method} {path}"
         );
+    }
+    // Screen start without client-owned v2 pins and screen stop without session_id fail closed.
+    let (status, refused) = remote(
+        &rig,
+        "POST",
+        "/v1/devices/screen/start",
+        &work,
+        Some(&json!({"peer": "local"})),
+    )
+    .await;
+    assert_eq!(
+        (status, reason(&refused)),
+        (403, "SW_CLIENT_DEVICE_FORBIDDEN")
+    );
+    let (status, refused) =
+        remote(&rig, "POST", "/v1/devices/screen/stop", &work, Some(&empty)).await;
+    assert_eq!(
+        (status, reason(&refused)),
+        (403, "SW_CLIENT_DEVICE_FORBIDDEN")
+    );
+    // Without a device seat coordinator attached, permitted roster/status routes answer 501.
+    for path in ["/v1/devices/seats", "/v1/devices/status"] {
+        let (status, answer) = remote(&rig, "GET", path, &work, None).await;
+        assert_eq!(status, 501, "{path}: {answer}");
     }
     // Nothing above enrolled another device.
     let (_, listed) = local(&rig.socket, "GET", "/v1/client-devices", &[], None).await;
@@ -803,4 +831,432 @@ async fn the_local_socket_works_as_before() {
     // The kernel lists the View among those served beside it.
     let contexts: BTreeSet<&str> = sw_transport::VIEWS.iter().copied().collect();
     assert!(contexts.contains("client_devices"));
+}
+
+/// Stateful DeviceSeats test double enforcing per-session client device ownership and revocation.
+#[derive(Debug, Default)]
+struct CustodySeats {
+    sessions: Mutex<BTreeMap<String, Option<String>>>,
+    revoked_devices: Mutex<Vec<String>>,
+    next_id: Mutex<u32>,
+}
+
+impl sw_transport::DeviceSeats for CustodySeats {
+    fn seats(&self, remote_client: bool) -> EffectFuture<'_, Result<Value, EffectError>> {
+        Box::pin(async move {
+            Ok(json!({
+                "local": {
+                    "daemon": "dmn_local",
+                    "display_name": "Mac",
+                    "peer": "local",
+                    "is_self": true,
+                    "agent_running": true,
+                    "remote_client": remote_client,
+                },
+                "peers": [{ "daemon": "dmn_maybe", "display_name": "maybe", "reachable": true }],
+            }))
+        })
+    }
+
+    fn share(
+        &self,
+        _peer: String,
+        _edge: String,
+        _enable_clipboard: bool,
+        _switch_direction: bool,
+    ) -> EffectFuture<'_, Result<Value, EffectError>> {
+        Box::pin(async { Ok(json!({ "ok": true })) })
+    }
+
+    fn stop(
+        &self,
+        _peer: Option<String>,
+        _session_id: Option<String>,
+    ) -> EffectFuture<'_, Result<Value, EffectError>> {
+        Box::pin(async { Ok(json!({ "ok": true })) })
+    }
+
+    fn focus(&self, _remote: bool) -> EffectFuture<'_, Result<Value, EffectError>> {
+        Box::pin(async { Ok(json!({ "ok": true })) })
+    }
+
+    fn permission(&self, _kind: String) -> EffectFuture<'_, Result<Value, EffectError>> {
+        Box::pin(async { Ok(json!({ "ok": true })) })
+    }
+
+    fn screen_start(
+        &self,
+        params: sw_transport::ScreenStartParams,
+    ) -> EffectFuture<'_, Result<Value, EffectError>> {
+        let mut n = self.next_id.lock().expect("lock");
+        *n += 1;
+        let sid = format!("screen-{}", *n);
+        self.sessions
+            .lock()
+            .expect("lock")
+            .insert(sid.clone(), params.owner_client_device_id.clone());
+        Box::pin(async move {
+            Ok(json!({
+                "session_id": sid,
+                "peer": params.peer,
+                "owner_client_device_id": params.owner_client_device_id,
+                "pin_scheme": params.pin_scheme,
+                "direction": params.direction,
+            }))
+        })
+    }
+
+    fn screen_stop(
+        &self,
+        _peer: Option<String>,
+        session_id: Option<String>,
+        caller_client_device_id: Option<String>,
+    ) -> EffectFuture<'_, Result<Value, EffectError>> {
+        let res = {
+            let mut sessions = self.sessions.lock().expect("lock");
+            match (caller_client_device_id, session_id) {
+                (Some(caller_id), Some(sid)) => match sessions.get(&sid) {
+                    Some(Some(owner)) if owner == &caller_id => {
+                        sessions.remove(&sid);
+                        Ok(json!({ "stopped": sid }))
+                    }
+                    _ => Err(EffectError::new(
+                        sw_kernel::Code::DecisionDenied,
+                        cd::SW_CLIENT_DEVICE_FORBIDDEN,
+                        format!("client device {caller_id} does not own screen session {sid}"),
+                    )),
+                },
+                (Some(caller_id), None) => Err(EffectError::new(
+                    sw_kernel::Code::DecisionDenied,
+                    cd::SW_CLIENT_DEVICE_FORBIDDEN,
+                    format!("client device {caller_id} must specify session_id"),
+                )),
+                (None, Some(sid)) => {
+                    sessions.remove(&sid);
+                    Ok(json!({ "stopped": sid }))
+                }
+                (None, None) => {
+                    sessions.clear();
+                    Ok(json!({ "stopped": "all" }))
+                }
+            }
+        };
+        Box::pin(async move { res })
+    }
+
+    fn revoke_client_device(&self, device_id: String) -> EffectFuture<'_, Result<(), EffectError>> {
+        self.revoked_devices
+            .lock()
+            .expect("lock")
+            .push(device_id.clone());
+        self.sessions
+            .lock()
+            .expect("lock")
+            .retain(|_, owner| owner.as_deref() != Some(device_id.as_str()));
+        Box::pin(async { Ok(()) })
+    }
+
+    fn status(&self, delegated: bool) -> EffectFuture<'_, Result<Value, EffectError>> {
+        Box::pin(async move {
+            Ok(json!({
+                "scope": sw_transport::SCOPE_DIAGNOSTICS_READ,
+                "delegated": delegated,
+                "local": { "daemon": "dmn_local", "agent_running": true },
+                "peers": [],
+            }))
+        })
+    }
+
+    fn presleep(
+        &self,
+        action: String,
+        _reason: Option<String>,
+    ) -> EffectFuture<'_, Result<Value, EffectError>> {
+        Box::pin(async move { Ok(json!({ "action": action })) })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn enrolled_remote_device_screen_custody_invariants_and_revocation() {
+    let seats = Arc::new(CustodySeats::default());
+    let rig = start_with_seats(Some(seats.clone())).await;
+    let ipad = enroll(&rig, "tailscale:nIPad", &["work"]).await;
+    let ipad_id = ipad["device_id"].as_str().expect("ipad id").to_owned();
+    let android = enroll(&rig, "tailscale:nAndroid", &["work"]).await;
+    let android_id = android["device_id"]
+        .as_str()
+        .expect("android id")
+        .to_owned();
+    let work = [("X-Sw-Context", "work")];
+
+    // Local desktop starts a session (owner_client_device_id == None).
+    let (status, local_started) = local(
+        &rig.socket,
+        "POST",
+        "/v1/devices/screen/start",
+        &[],
+        Some(&json!({ "peer": "dmn_maybe" })),
+    )
+    .await;
+    assert_eq!(status, 200, "{local_started}");
+    let local_sid = local_started["session_id"]
+        .as_str()
+        .expect("local sid")
+        .to_owned();
+
+    // Enrolled iPad can read seats and diagnostics status in its enrolled context.
+    rig.present("tailscale:nIPad", Some(LOGIN));
+    let (status, roster) = remote(&rig, "GET", "/v1/devices/seats", &work, None).await;
+    assert_eq!(status, 200, "{roster}");
+    assert_eq!(roster["local"]["remote_client"], json!(true));
+    assert_eq!(roster["local"]["peer"], json!("local"));
+
+    let (status, diag) = remote(&rig, "GET", "/v1/devices/status", &work, None).await;
+    assert_eq!(status, 200, "{diag}");
+    assert_eq!(diag["delegated"], json!(false));
+
+    // Delegated runs via a remote client are refused on EVERY /v1/devices/* route including status.
+    let delegated_headers = [
+        ("X-Sw-Context", "work"),
+        ("Sw-Delegation", "dec_01JBQ8K3N2Z5X7Y9W1V385T7R9"),
+        ("Sw-Device-Scope", "diagnostics:read"),
+    ];
+    for (method, path, body) in [
+        ("GET", "/v1/devices/seats", None),
+        ("GET", "/v1/devices/status", None),
+        (
+            "POST",
+            "/v1/devices/screen/start",
+            Some(json!({
+                "peer": "local",
+                "viewer_node_id": "a".repeat(64),
+                "viewer_media_node_id": "b".repeat(64),
+                "pin_scheme": "spki_der_sha256_v2",
+                "direction": "viewer_dials_host",
+            })),
+        ),
+        (
+            "POST",
+            "/v1/devices/screen/stop",
+            Some(json!({ "session_id": local_sid })),
+        ),
+    ] {
+        let (status, refused) = remote(&rig, method, path, &delegated_headers, body.as_ref()).await;
+        assert_eq!(
+            (status, reason(&refused)),
+            (403, "SW_DEVICE_DELEGATION_FORBIDDEN"),
+            "{method} {path}: {refused}"
+        );
+    }
+
+    // Host-local KVM & admin endpoints remain strictly 403 SW_CLIENT_DEVICE_FORBIDDEN.
+    let empty = json!({});
+    for path in [
+        "/v1/devices/share",
+        "/v1/devices/stop",
+        "/v1/devices/focus",
+        "/v1/devices/permission",
+        "/v1/devices/presleep",
+    ] {
+        let (status, refused) = remote(&rig, "POST", path, &work, Some(&empty)).await;
+        assert_eq!(
+            (status, reason(&refused)),
+            (403, "SW_CLIENT_DEVICE_FORBIDDEN"),
+            "{path}: {refused}"
+        );
+    }
+
+    // Screen start from remote client MUST provide both v2 pins, spki_der_sha256_v2, and viewer_dials_host.
+    let ctrl_pin = "a".repeat(64);
+    let media_pin = "b".repeat(64);
+    let invalid_starts = [
+        // Missing viewer_node_id (would trigger agent_owned window on host)
+        json!({
+            "peer": "local",
+            "viewer_media_node_id": media_pin,
+            "pin_scheme": "spki_der_sha256_v2",
+            "direction": "viewer_dials_host",
+        }),
+        // Missing viewer_media_node_id
+        json!({
+            "peer": "local",
+            "viewer_node_id": ctrl_pin,
+            "pin_scheme": "spki_der_sha256_v2",
+            "direction": "viewer_dials_host",
+        }),
+        // Missing pin_scheme
+        json!({
+            "peer": "local",
+            "viewer_node_id": ctrl_pin,
+            "viewer_media_node_id": media_pin,
+            "direction": "viewer_dials_host",
+        }),
+        // Legacy v1 pin_scheme
+        json!({
+            "peer": "local",
+            "viewer_node_id": ctrl_pin,
+            "viewer_media_node_id": media_pin,
+            "pin_scheme": "cert_der_sha256_v1",
+            "direction": "viewer_dials_host",
+        }),
+        // Missing direction
+        json!({
+            "peer": "local",
+            "viewer_node_id": ctrl_pin,
+            "viewer_media_node_id": media_pin,
+            "pin_scheme": "spki_der_sha256_v2",
+        }),
+        // Forbidden host_dials_viewer direction
+        json!({
+            "peer": "local",
+            "viewer_node_id": ctrl_pin,
+            "viewer_media_node_id": media_pin,
+            "pin_scheme": "spki_der_sha256_v2",
+            "direction": "host_dials_viewer",
+        }),
+    ];
+    for payload in invalid_starts {
+        let (status, refused) = remote(
+            &rig,
+            "POST",
+            "/v1/devices/screen/start",
+            &work,
+            Some(&payload),
+        )
+        .await;
+        assert_eq!(
+            (status, reason(&refused)),
+            (403, "SW_CLIENT_DEVICE_FORBIDDEN"),
+            "{payload}: {refused}"
+        );
+    }
+
+    // Valid v2 self-target screen start succeeds and binds owner_client_device_id to iPad.
+    let valid_v2 = json!({
+        "peer": "local",
+        "source_mode": "display",
+        "allow_input": true,
+        "viewer_node_id": ctrl_pin,
+        "viewer_media_node_id": media_pin,
+        "pin_scheme": "spki_der_sha256_v2",
+        "direction": "viewer_dials_host",
+    });
+    let (status, started) = remote(
+        &rig,
+        "POST",
+        "/v1/devices/screen/start",
+        &work,
+        Some(&valid_v2),
+    )
+    .await;
+    assert_eq!(status, 200, "{started}");
+    assert_eq!(started["owner_client_device_id"], json!(ipad_id));
+    let ipad_sid = started["session_id"].as_str().expect("ipad sid").to_owned();
+
+    // iPad cannot stop without session_id, nor stop the local desktop's session.
+    let (status, refused) =
+        remote(&rig, "POST", "/v1/devices/screen/stop", &work, Some(&empty)).await;
+    assert_eq!(
+        (status, reason(&refused)),
+        (403, "SW_CLIENT_DEVICE_FORBIDDEN")
+    );
+    let (status, refused) = remote(
+        &rig,
+        "POST",
+        "/v1/devices/screen/stop",
+        &work,
+        Some(&json!({ "session_id": local_sid })),
+    )
+    .await;
+    assert_eq!(
+        (status, reason(&refused)),
+        (403, "SW_CLIENT_DEVICE_FORBIDDEN")
+    );
+
+    // Android cannot stop iPad's session!
+    rig.present("tailscale:nAndroid", Some(LOGIN));
+    let (status, refused) = remote(
+        &rig,
+        "POST",
+        "/v1/devices/screen/stop",
+        &work,
+        Some(&json!({ "session_id": ipad_sid })),
+    )
+    .await;
+    assert_eq!(
+        (status, reason(&refused)),
+        (403, "SW_CLIENT_DEVICE_FORBIDDEN"),
+        "android ({android_id}) must not stop ipad's session: {refused}"
+    );
+
+    // iPad CAN stop its own session cleanly.
+    rig.present("tailscale:nIPad", Some(LOGIN));
+    let (status, stopped) = remote(
+        &rig,
+        "POST",
+        "/v1/devices/screen/stop",
+        &work,
+        Some(&json!({ "session_id": ipad_sid })),
+    )
+    .await;
+    assert_eq!(status, 200, "{stopped}");
+
+    // Start a fresh iPad session and then revoke iPad: revocation must immediately tear down its screen session.
+    let (status, started2) = remote(
+        &rig,
+        "POST",
+        "/v1/devices/screen/start",
+        &work,
+        Some(&valid_v2),
+    )
+    .await;
+    assert_eq!(status, 200, "{started2}");
+    let ipad_sid2 = started2["session_id"]
+        .as_str()
+        .expect("ipad sid 2")
+        .to_owned();
+    assert!(
+        seats
+            .sessions
+            .lock()
+            .expect("lock")
+            .contains_key(&ipad_sid2)
+    );
+
+    let (status, revoked) = local(
+        &rig.socket,
+        "POST",
+        "/v1/client-devices/revoke",
+        &[],
+        Some(&json!({ "device_id": ipad_id })),
+    )
+    .await;
+    assert_eq!(status, 200, "{revoked}");
+    assert_eq!(
+        seats.revoked_devices.lock().expect("lock").as_slice(),
+        std::slice::from_ref(&ipad_id)
+    );
+    assert!(
+        !seats
+            .sessions
+            .lock()
+            .expect("lock")
+            .contains_key(&ipad_sid2),
+        "revocation must tear down the revoked device's active screen session"
+    );
+    assert!(
+        seats
+            .sessions
+            .lock()
+            .expect("lock")
+            .contains_key(&local_sid),
+        "revoking iPad must not disturb the local desktop's session"
+    );
+
+    // Revoked iPad is immediately refused on subsequent /v1/devices/* calls.
+    let (status, refused) = remote(&rig, "GET", "/v1/devices/seats", &work, None).await;
+    assert_eq!(
+        (status, reason(&refused)),
+        (403, "SW_CLIENT_DEVICE_REVOKED")
+    );
 }

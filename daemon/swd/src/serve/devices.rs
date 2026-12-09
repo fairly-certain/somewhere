@@ -16,6 +16,7 @@ pub(super) mod route;
 #[path = "presleep.rs"]
 pub(super) mod presleep;
 pub(super) mod sanitize;
+pub(super) mod sanitize_self;
 pub(super) mod status;
 
 use std::collections::BTreeMap;
@@ -33,9 +34,9 @@ use tokio::sync::Mutex as AsyncMutex;
 use tokio::time::Instant;
 
 use super::devices_agent::{
-    HostedScreenLink, ViewedScreenLink, call_local_agent, derive_modifier_policy, fail,
-    generate_session_id, locked, normalize_edge, peer_display_name, select_enrolled_peer,
-    summarize_descriptor,
+    HostedScreenLink, ViewedScreenLink, call_local_agent, call_local_agent_at,
+    derive_modifier_policy, fail, generate_session_id, locked, normalize_edge, os_permissions_of,
+    peer_display_name, sanitize_remote_descriptor, select_enrolled_peer, summarize_descriptor,
 };
 
 const PEER_STATUS_TIMEOUT: Duration = Duration::from_secs(3);
@@ -60,6 +61,7 @@ pub(super) struct Coordinator {
     peer_cache: Mutex<BTreeMap<String, (Instant, Value)>>,
     pub(super) screen_host_lock: AsyncMutex<()>,
     pub(super) screen_view_lock: AsyncMutex<()>,
+    pub(super) seat_socket_override: Option<PathBuf>,
 }
 
 impl Coordinator {
@@ -85,14 +87,25 @@ impl Coordinator {
             peer_cache: Mutex::new(BTreeMap::new()),
             screen_host_lock: AsyncMutex::new(()),
             screen_view_lock: AsyncMutex::new(()),
+            seat_socket_override: None,
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_seat_socket(mut self, path: PathBuf) -> Self {
+        self.seat_socket_override = Some(path);
+        self
+    }
+
+    pub(super) async fn call_agent(&self, req: &Value) -> Result<Value, EffectError> {
+        call_local_agent_at(self.seat_socket_override.as_deref(), req).await
     }
 
     pub(super) fn next_screen_generation(&self) -> u64 {
         self.next_screen_gen.fetch_add(1, Ordering::Relaxed)
     }
 
-    fn own_daemon_id_str(&self) -> String {
+    pub(super) fn own_daemon_id_str(&self) -> String {
         self.federation
             .own_daemon_id()
             .map_or_else(crate::config::short_host_name, |id| id.to_string())
@@ -239,12 +252,56 @@ impl PeerSeatBackend for Coordinator {
 }
 
 impl DeviceSeats for Coordinator {
-    fn seats(&self) -> EffectFuture<'_, Result<Value, EffectError>> {
+    fn seats(&self, remote_client: bool) -> EffectFuture<'_, Result<Value, EffectError>> {
         Box::pin(async move {
             let snapshot = self.snapshot().await;
+            let own_daemon = self.own_daemon_id_str();
+            let host_name = crate::config::short_host_name();
             let local = match &snapshot.local {
-                Ok(descriptor) => json!({ "agent_running": true, "descriptor": descriptor }),
-                Err(error) => json!({ "agent_running": false, "error": error }),
+                Ok(descriptor) => {
+                    let summary = summarize_descriptor(descriptor);
+                    let display_name = descriptor
+                        .get("host_label")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map_or_else(|| host_name.clone(), str::to_owned);
+                    let safe_descriptor = if remote_client {
+                        sanitize_remote_descriptor(descriptor)
+                    } else {
+                        descriptor.clone()
+                    };
+                    let mut obj = json!({
+                        "daemon": own_daemon,
+                        "display_name": display_name,
+                        "peer": "local",
+                        "is_self": true,
+                        "agent_running": true,
+                        "readiness": summary.get("readiness").cloned().unwrap_or_else(|| json!("unavailable")),
+                        "os": summary.get("os").cloned().unwrap_or_else(|| json!(std::env::consts::OS)),
+                        "form_factor": summary.get("form_factor").cloned().unwrap_or_else(|| json!("desktop")),
+                        "roles": summary.get("roles").cloned().unwrap_or_else(|| json!([])),
+                        "descriptor": safe_descriptor,
+                    });
+                    if let (Some(perms), Some(map)) =
+                        (os_permissions_of(descriptor), obj.as_object_mut())
+                    {
+                        map.insert("os_permissions".to_owned(), perms.clone());
+                    }
+                    obj
+                }
+                Err(error) => json!({
+                    "daemon": own_daemon,
+                    "display_name": host_name,
+                    "peer": "local",
+                    "is_self": true,
+                    "agent_running": false,
+                    "readiness": "unavailable",
+                    "os": std::env::consts::OS,
+                    "form_factor": "desktop",
+                    "roles": [],
+                    "error": error,
+                }),
             };
             let descriptor = snapshot.local.as_ref().ok();
             let peers: Vec<Value> = snapshot
@@ -459,8 +516,16 @@ impl DeviceSeats for Coordinator {
         &self,
         peer: Option<String>,
         session_id: Option<String>,
+        caller_client_device_id: Option<String>,
     ) -> EffectFuture<'_, Result<Value, EffectError>> {
-        Box::pin(self.screen_stop_impl(peer, session_id))
+        Box::pin(self.screen_stop_impl(peer, session_id, caller_client_device_id))
+    }
+
+    fn revoke_client_device(&self, device_id: String) -> EffectFuture<'_, Result<(), EffectError>> {
+        Box::pin(async move {
+            self.revoke_client_device_screens(&device_id).await;
+            Ok(())
+        })
     }
 
     fn status(&self, delegated: bool) -> EffectFuture<'_, Result<Value, EffectError>> {

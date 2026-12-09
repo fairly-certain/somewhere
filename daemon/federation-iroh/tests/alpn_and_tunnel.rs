@@ -27,12 +27,10 @@ async fn sw_hello_answers_unenrolled_refuses_non_hello_and_refuses_revoked() {
     let server = common::TestDaemon::start(21, 128, None).await;
     let server_addr = server.carrier().addr();
 
-    let unenrolled = build_sovereign_endpoint::<NoopHooks>(
-        SovereignEndpointConfig::loopback_client(),
-        None,
-    )
-    .await
-    .expect("bind unenrolled client");
+    let unenrolled =
+        build_sovereign_endpoint::<NoopHooks>(SovereignEndpointConfig::loopback_client(), None)
+            .await
+            .expect("bind unenrolled client");
 
     // 1. Unenrolled node gets 200 OK on GET /v1/peers/hello.
     let conn = unenrolled
@@ -90,12 +88,10 @@ async fn sw_peers_enforces_standing_quarantine_owner_grant_and_multiplexed_quic_
     let server_addr = server.carrier().addr();
 
     // 1. Unenrolled node is rejected on sw-peers/1.
-    let stranger = build_sovereign_endpoint::<NoopHooks>(
-        SovereignEndpointConfig::loopback_client(),
-        None,
-    )
-    .await
-    .expect("stranger endpoint");
+    let stranger =
+        build_sovereign_endpoint::<NoopHooks>(SovereignEndpointConfig::loopback_client(), None)
+            .await
+            .expect("stranger endpoint");
     common::assert_rejected(
         &stranger,
         server_addr.clone(),
@@ -104,16 +100,20 @@ async fn sw_peers_enforces_standing_quarantine_owner_grant_and_multiplexed_quic_
         "unenrolled peer on sw-peers/1",
     )
     .await;
-    assert_eq!(server.carrier().registry().active_for_endpoint(stranger.id()), 0);
+    assert_eq!(
+        server
+            .carrier()
+            .registry()
+            .active_for_endpoint(stranger.id()),
+        0
+    );
     stranger.close().await;
 
     // 2. Quarantined-only node is rejected on sw-peers/1.
-    let quarantined_ep = build_sovereign_endpoint::<NoopHooks>(
-        SovereignEndpointConfig::loopback_client(),
-        None,
-    )
-    .await
-    .expect("quarantined endpoint");
+    let quarantined_ep =
+        build_sovereign_endpoint::<NoopHooks>(SovereignEndpointConfig::loopback_client(), None)
+            .await
+            .expect("quarantined endpoint");
     let mut quarantined_row = common::make_iroh_peer(
         &common::make_daemon_id(221),
         quarantined_ep.id(),
@@ -147,12 +147,10 @@ async fn sw_peers_enforces_standing_quarantine_owner_grant_and_multiplexed_quic_
     quarantined_ep.close().await;
 
     // 3. Enrolled iroh peer with login = None and NO explicit owner_grant fails closed.
-    let peer_ep = build_sovereign_endpoint::<NoopHooks>(
-        SovereignEndpointConfig::loopback_client(),
-        None,
-    )
-    .await
-    .expect("enrolled peer endpoint");
+    let peer_ep =
+        build_sovereign_endpoint::<NoopHooks>(SovereignEndpointConfig::loopback_client(), None)
+            .await
+            .expect("enrolled peer endpoint");
     let peer_daemon_id = common::make_daemon_id(222);
     let peer_without_login = common::make_iroh_peer(
         &peer_daemon_id,
@@ -179,7 +177,13 @@ async fn sw_peers_enforces_standing_quarantine_owner_grant_and_multiplexed_quic_
         .connect(server_addr.clone(), ALPN_SW_PEERS_V1)
         .await
         .expect("enrolled peer with owner_grant connects on sw-peers/1");
-    assert_eq!(server.carrier().registry().active_for_endpoint(peer_ep.id()), 1);
+    assert_eq!(
+        server
+            .carrier()
+            .registry()
+            .active_for_endpoint(peer_ep.id()),
+        1
+    );
 
     // 5. HTTP/1.1 peer route over sw-peers/1 works with verified PeerEvidence.
     let hello = send_http_request(
@@ -192,12 +196,10 @@ async fn sw_peers_enforces_standing_quarantine_owner_grant_and_multiplexed_quic_
 
     // 6. Duplicate claim triggers 409 SW_IDENTITY_DUPLICATE.
     let other_daemon_id = common::make_daemon_id(223);
-    let other_ep = build_sovereign_endpoint::<NoopHooks>(
-        SovereignEndpointConfig::loopback_client(),
-        None,
-    )
-    .await
-    .expect("other peer");
+    let other_ep =
+        build_sovereign_endpoint::<NoopHooks>(SovereignEndpointConfig::loopback_client(), None)
+            .await
+            .expect("other peer");
     let other_peer = common::make_iroh_peer(
         &other_daemon_id,
         other_ep.id(),
@@ -288,10 +290,7 @@ async fn sw_peers_enforces_standing_quarantine_owner_grant_and_multiplexed_quic_
             )
             .await
             .expect("open echo tunnel");
-            stream
-                .write_all(b"ECHO\n")
-                .await
-                .expect("write ECHO cmd");
+            stream.write_all(b"ECHO\n").await.expect("write ECHO cmd");
             for round in 0..8usize {
                 let frame = format!("ws-{ws_idx}-ping-{round:04}");
                 stream
@@ -312,7 +311,10 @@ async fn sw_peers_enforces_standing_quarantine_owner_grant_and_multiplexed_quic_
         res.expect("multiplexed tunnel task succeeded");
     }
     assert_eq!(
-        server.carrier().registry().active_for_endpoint(peer_ep.id()),
+        server
+            .carrier()
+            .registry()
+            .active_for_endpoint(peer_ep.id()),
         1,
         "all 24 streams must multiplex over exactly 1 QUIC connection"
     );
@@ -331,12 +333,10 @@ async fn sw_peers_enforces_per_peer_concurrent_stream_quota() {
     let server = common::TestDaemon::start(23, 3, Some(backend)).await;
     let server_addr = server.carrier().addr();
 
-    let peer_ep = build_sovereign_endpoint::<NoopHooks>(
-        SovereignEndpointConfig::loopback_client(),
-        None,
-    )
-    .await
-    .expect("peer endpoint");
+    let peer_ep =
+        build_sovereign_endpoint::<NoopHooks>(SovereignEndpointConfig::loopback_client(), None)
+            .await
+            .expect("peer endpoint");
     let peer_daemon_id = common::make_daemon_id(230);
     let peer = common::make_iroh_peer(
         &peer_daemon_id,
@@ -408,12 +408,10 @@ async fn sw_client_serves_enrolled_device_and_isolates_daemon_admin_routes() {
     let server_addr = server.carrier().addr();
 
     // 1. Unenrolled client device is rejected in after_handshake.
-    let client_ep = build_sovereign_endpoint::<NoopHooks>(
-        SovereignEndpointConfig::loopback_client(),
-        None,
-    )
-    .await
-    .expect("client endpoint");
+    let client_ep =
+        build_sovereign_endpoint::<NoopHooks>(SovereignEndpointConfig::loopback_client(), None)
+            .await
+            .expect("client endpoint");
     common::assert_rejected(
         &client_ep,
         server_addr.clone(),
@@ -478,11 +476,15 @@ async fn sw_client_serves_enrolled_device_and_isolates_daemon_admin_routes() {
     );
     drop(sse_resp);
 
-    // 4. Local-only / daemon / admin routes are strictly isolated (403).
+    // 4. Local-only / daemon / admin / host-KVM routes are strictly isolated (403).
     for forbidden_path in [
         "/v1/peers/hello",
         "/v1/peers/replicate",
-        "/v1/devices/status",
+        "/v1/devices/share",
+        "/v1/devices/stop",
+        "/v1/devices/focus",
+        "/v1/devices/permission",
+        "/v1/devices/presleep",
         "/v1/host/tailscale/status",
         "/v1/client-devices",
         "/v1/views/client_devices",

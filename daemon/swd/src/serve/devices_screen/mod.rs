@@ -1,0 +1,318 @@
+//! Federated and self-targeted screen-sharing control-plane helpers for
+//! [`super::devices::Coordinator`].
+//!
+//! Keeps `swd` strictly a signaling control plane: validates offers/answers, enforces
+//! caller authorization, per-client-device session ownership, and separate hosted vs viewed
+//! session slots, sanitizes QUIC candidates against WhoIs-verified Tailscale IPs, and
+//! coordinates start/stop/revocation with local `plugged-in-agent` and `sw-federation`.
+//! Zero video or QUIC packets pass through `swd`.
+
+mod start;
+mod stop;
+#[cfg(test)]
+mod tests;
+#[cfg(test)]
+mod tests_self;
+
+use serde_json::{Value, json};
+use sw_federation::PeerSeatCaller;
+use sw_kernel::{Code, EffectError};
+
+use super::devices::Coordinator;
+use super::devices::sanitize;
+use super::devices_agent::{HostedScreenLink, ViewedScreenLink, fail, locked, peer_display_name};
+
+impl Coordinator {
+    pub(super) async fn stop_agent_screen_best_effort(&self, session_id: &str) {
+        let _ = self
+            .call_agent(&json!({
+                "op": "stop_screen_session",
+                "session_id": session_id,
+            }))
+            .await;
+    }
+
+    pub(super) async fn agent_hosted_screen_session(&self) -> Option<(String, Option<String>)> {
+        let resp = self.call_agent(&json!({ "op": "status" })).await.ok()?;
+        let desc = resp.get("descriptor").unwrap_or(&resp);
+        let active = desc.get("active_screen_session")?;
+        if active.get("role").and_then(Value::as_str) != Some("host") {
+            return None;
+        }
+        let sid = active.get("session_id").and_then(Value::as_str)?.to_owned();
+        let peer_id = active
+            .get("peer_daemon_id")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        Some((sid, peer_id))
+    }
+
+    pub(super) async fn drain_pending_screen_cleanups(&self) {
+        let batch = {
+            let mut q = locked(&self.pending_screen_cleanups);
+            std::mem::take(&mut *q)
+        };
+        let mut still_pending = Vec::new();
+        for link in batch {
+            if link.agent_owned {
+                self.stop_agent_screen_best_effort(&link.session_id).await;
+            }
+            if let Err(err) = self
+                .federation
+                .peer_seat_screen_stop(&link.daemon, Some(&link.session_id))
+                .await
+                && err.reason.as_str() != "SW_DEVICE_STOP_FORBIDDEN"
+            {
+                still_pending.push(link);
+            }
+        }
+        if !still_pending.is_empty() {
+            let mut q = locked(&self.pending_screen_cleanups);
+            q.extend(still_pending);
+        }
+    }
+
+    pub(super) fn enqueue_cleanup(&self, link: ViewedScreenLink) {
+        let mut q = locked(&self.pending_screen_cleanups);
+        if !q
+            .iter()
+            .any(|l| l.daemon == link.daemon && l.session_id == link.session_id)
+        {
+            q.push(link);
+        }
+    }
+
+    pub(super) fn clear_hosted_if_gen(&self, generation: u64) {
+        let mut guard = locked(&self.active_hosted_screen);
+        if guard.as_ref().is_some_and(|l| l.generation == generation) {
+            *guard = None;
+        }
+    }
+
+    /// Immediately tears down any active hosted or viewed screen session owned by a revoked
+    /// enrolled client device so media ceases and any held input keys release at once.
+    pub(super) async fn revoke_client_device_screens(&self, device_id: &str) {
+        let _view_guard = self.screen_view_lock.lock().await;
+        let _host_guard = self.screen_host_lock.lock().await;
+
+        let hosted = {
+            let guard = locked(&self.active_hosted_screen);
+            guard
+                .as_ref()
+                .filter(|l| l.owner_client_device_id.as_deref() == Some(device_id))
+                .cloned()
+        };
+        if let Some(link) = hosted {
+            self.stop_agent_screen_best_effort(&link.session_id).await;
+            self.clear_hosted_if_gen(link.generation);
+        }
+
+        let viewed = {
+            let guard = locked(&self.active_viewed_screen);
+            guard
+                .as_ref()
+                .filter(|l| l.owner_client_device_id.as_deref() == Some(device_id))
+                .cloned()
+        };
+        if let Some(link) = viewed {
+            if link.agent_owned {
+                self.stop_agent_screen_best_effort(&link.session_id).await;
+            }
+            self.invalidate_peer_cache(&link.daemon);
+            if let Err(err) = self
+                .federation
+                .peer_seat_screen_stop(&link.daemon, Some(&link.session_id))
+                .await
+                && err.reason.as_str() != "SW_DEVICE_STOP_FORBIDDEN"
+            {
+                self.enqueue_cleanup(link.clone());
+            }
+            let mut guard = locked(&self.active_viewed_screen);
+            if guard
+                .as_ref()
+                .is_some_and(|l| l.generation == link.generation)
+            {
+                *guard = None;
+            }
+        }
+    }
+
+    pub(super) async fn accept_screen_offer_impl(
+        &self,
+        caller: PeerSeatCaller,
+        mut offer: Value,
+    ) -> Result<Value, EffectError> {
+        if !self.is_authorized_caller(&caller) {
+            let label = peer_display_name(&caller.peer);
+            return Err(fail(
+                Code::DecisionDenied,
+                "SW_DEVICE_GRANT_REQUIRED",
+                format!(
+                    "peer {label} ({}) is not under the same Tailscale login and has no explicit screen-sharing grant in {}",
+                    caller.peer.daemon,
+                    self.grants_path.display()
+                ),
+            ));
+        }
+        // Fail closed before plugged-in-agent sees the offer: under `host_dials_viewer` the
+        // host dials these candidates, so loopback or metadata addresses must never survive.
+        let more = self.federation.peer_tailscale_ips(&caller.peer).await;
+        let verified_ts_ips = sanitize::merge_ips(caller.caller_ip, more);
+        let validated =
+            sanitize::validate_screen_offer(&mut offer, &caller.peer, &verified_ts_ips)?;
+        let session_id = validated.session_id;
+        let viewer_pin = validated.viewer_node_id;
+
+        let _host_guard = self.screen_host_lock.lock().await;
+
+        // Reconcile existing hosted slot atomically before talking to plugged-in-agent.
+        let existing = { locked(&self.active_hosted_screen).clone() };
+        if let Some(prev) = existing {
+            let same_owner = prev.owner_client_device_id.is_none()
+                && prev.daemon == caller.peer.daemon
+                && prev.node == caller.peer.node
+                && prev.session_id == session_id
+                && prev.viewer_node_id == viewer_pin;
+            if !same_owner {
+                // Check if the previous hosted session already disconnected in the agent.
+                let still_live = self
+                    .agent_hosted_screen_session()
+                    .await
+                    .is_some_and(|(sid, _)| sid == prev.session_id);
+                if still_live || prev.pending {
+                    return Err(fail(
+                        Code::Failed,
+                        "SW_DEVICE_SEAT_BUSY",
+                        format!(
+                            "screen sharing session ({}) is already active for another peer",
+                            prev.session_id
+                        ),
+                    ));
+                }
+                self.clear_hosted_if_gen(prev.generation);
+            }
+        }
+
+        let generation = self.next_screen_generation();
+        {
+            let mut active = locked(&self.active_hosted_screen);
+            *active = Some(HostedScreenLink {
+                daemon: caller.peer.daemon.clone(),
+                node: caller.peer.node.clone(),
+                session_id: session_id.clone(),
+                viewer_node_id: viewer_pin,
+                owner_client_device_id: None,
+                generation,
+                pending: true,
+            });
+        }
+
+        let resp = match self
+            .call_agent(&json!({
+                "op": "accept_screen_offer",
+                "offer": offer,
+                "peer_daemon_id": caller.peer.daemon,
+            }))
+            .await
+        {
+            Ok(r) => r,
+            Err(err) => {
+                self.clear_hosted_if_gen(generation);
+                return Err(err);
+            }
+        };
+        let mut answer = resp.get("answer").cloned().unwrap_or(resp);
+        // ADR-004 §1: the binding token is never echoed inside a `ScreenShareAnswer`.
+        if let Some(obj) = answer.as_object_mut() {
+            let _ = obj.remove("session_binding_token");
+        }
+        if answer.get("readiness").and_then(Value::as_str) == Some("ready") {
+            let mut active = locked(&self.active_hosted_screen);
+            if let Some(ref mut link) = *active
+                && link.generation == generation
+            {
+                link.pending = false;
+            }
+        } else {
+            self.clear_hosted_if_gen(generation);
+        }
+        Ok(answer)
+    }
+
+    pub(super) async fn stop_screen_session_impl(
+        &self,
+        caller: PeerSeatCaller,
+        session_id: String,
+    ) -> Result<Value, EffectError> {
+        if !self.is_authorized_caller(&caller) {
+            return Err(fail(
+                Code::DecisionDenied,
+                "SW_DEVICE_GRANT_REQUIRED",
+                format!(
+                    "peer {} is not authorized to stop this screen-sharing session",
+                    caller.peer.daemon
+                ),
+            ));
+        }
+        let _host_guard = self.screen_host_lock.lock().await;
+
+        let (has_hosted_slot, matched_gen) = {
+            let guard = locked(&self.active_hosted_screen);
+            let has_slot = guard.is_some();
+            let matched = guard.as_ref().and_then(|link| {
+                (link.owner_client_device_id.is_none()
+                    && link.daemon == caller.peer.daemon
+                    && link.node == caller.peer.node
+                    && link.session_id == session_id)
+                    .then_some(link.generation)
+            });
+            (has_slot, matched)
+        };
+
+        // If swd restarted while plugged-in-agent kept hosting, reconcile against agent descriptor.
+        if matched_gen.is_none() {
+            if has_hosted_slot {
+                return Err(fail(
+                    Code::DecisionDenied,
+                    "SW_DEVICE_STOP_FORBIDDEN",
+                    format!(
+                        "peer {} does not own active screen-sharing session {session_id}",
+                        caller.peer.daemon
+                    ),
+                ));
+            }
+            match self.agent_hosted_screen_session().await {
+                Some((sid, peer_id))
+                    if sid == session_id
+                        && peer_id.as_deref() == Some(caller.peer.daemon.as_str()) => {}
+                Some(_) => {
+                    return Err(fail(
+                        Code::DecisionDenied,
+                        "SW_DEVICE_STOP_FORBIDDEN",
+                        format!(
+                            "peer {} does not own active screen-sharing session {session_id}",
+                            caller.peer.daemon
+                        ),
+                    ));
+                }
+                None => {
+                    return Ok(json!({
+                        "kind": "ok",
+                        "message": "Screen session already inactive",
+                    }));
+                }
+            }
+        }
+
+        let resp = self
+            .call_agent(&json!({
+                "op": "stop_screen_session",
+                "session_id": session_id,
+            }))
+            .await?;
+        if let Some(generation) = matched_gen {
+            self.clear_hosted_if_gen(generation);
+        }
+        Ok(resp)
+    }
+}

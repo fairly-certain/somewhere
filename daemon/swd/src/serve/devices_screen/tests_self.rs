@@ -1,0 +1,349 @@
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use serde_json::{Value, json};
+use sw_kernel::Code;
+use sw_transport::{DeviceSeats, ScreenStartParams};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::UnixListener;
+
+use super::tests::test_coordinator;
+
+/// Real `0600` Unix-socket mock `plugged-in-agent` for deterministic parallel-safe screen tests.
+struct MockSeatAgent {
+    sock_path: PathBuf,
+    recorded_ops: Arc<Mutex<Vec<Value>>>,
+    active_host_session: Arc<Mutex<Option<(String, String)>>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl MockSeatAgent {
+    async fn start(dir: &std::path::Path, control_cands: Value, media_cands: Value) -> Self {
+        let sock_path = dir.join("seat.sock");
+        let listener = UnixListener::bind(&sock_path).expect("bind mock seat.sock");
+        std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600))
+            .expect("chmod 0600");
+        let recorded_ops = Arc::new(Mutex::new(Vec::new()));
+        let active_host_session = Arc::new(Mutex::new(None::<(String, String)>));
+
+        let ops_ref = Arc::clone(&recorded_ops);
+        let active_ref = Arc::clone(&active_host_session);
+        let sock_str = sock_path.display().to_string();
+        let task = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let ops = Arc::clone(&ops_ref);
+                let active = Arc::clone(&active_ref);
+                let ctrl = control_cands.clone();
+                let media = media_cands.clone();
+                let sock_str = sock_str.clone();
+                tokio::spawn(async move {
+                    let (read_half, mut write_half) = stream.split();
+                    let mut reader = BufReader::new(read_half);
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let req: Value = serde_json::from_str(line.trim()).unwrap_or(Value::Null);
+                    ops.lock().unwrap().push(req.clone());
+                    let op = req.get("op").and_then(Value::as_str).unwrap_or("");
+                    let reply = match op {
+                        "status" => {
+                            let active_entry =
+                                active.lock().unwrap().as_ref().map(|(sid, peer)| {
+                                    json!({
+                                        "role": "host",
+                                        "session_id": sid,
+                                        "peer_daemon_id": peer,
+                                        "session_binding_token": "secret-token-must-redact",
+                                    })
+                                });
+                            let mut desc = json!({
+                                "protocol_version": 2,
+                                "os": std::env::consts::OS,
+                                "form_factor": "desktop",
+                                "roles": ["host", "viewer", "screen_source"],
+                                "readiness": "ready",
+                                "host_label": "Studio Mac",
+                                "os_permissions": { "screen_recording": "granted" },
+                                "socket_path": sock_str,
+                                "session_binding_token": "top-secret-must-redact",
+                            });
+                            if let Some(a) = active_entry {
+                                desc["active_screen_session"] = a;
+                            }
+                            json!({ "kind": "ok", "descriptor": desc })
+                        }
+                        "accept_screen_offer" => {
+                            let offer = req.get("offer").cloned().unwrap_or(Value::Null);
+                            let sid = offer["session_id"]
+                                .as_str()
+                                .unwrap_or("screen-x")
+                                .to_owned();
+                            let peer = req["peer_daemon_id"].as_str().unwrap_or("local").to_owned();
+                            let allow_input = offer["allow_input"].as_bool().unwrap_or(false);
+                            let perms = offer["permissions"].as_str().unwrap_or(if allow_input {
+                                "interactive"
+                            } else {
+                                "view_only"
+                            });
+                            *active.lock().unwrap() = Some((sid.clone(), peer));
+                            json!({
+                                "kind": "ok",
+                                "answer": {
+                                    "protocol_version": 2,
+                                    "session_id": sid,
+                                    "readiness": "ready",
+                                    "host_node_id": "1".repeat(64),
+                                    "host_media_node_id": "2".repeat(64),
+                                    "pin_scheme": "spki_der_sha256_v2",
+                                    "direction": "viewer_dials_host",
+                                    "allow_input": allow_input,
+                                    "permissions": perms,
+                                    "control_candidates": ctrl,
+                                    "media_candidates": media,
+                                    "session_binding_token": "must-be-stripped-by-swd",
+                                }
+                            })
+                        }
+                        "stop_screen_session" => {
+                            *active.lock().unwrap() = None;
+                            json!({ "kind": "ok", "message": "stopped" })
+                        }
+                        _ => json!({ "kind": "error", "code": "unknown_op", "message": op }),
+                    };
+                    let mut out = serde_json::to_vec(&reply).unwrap();
+                    out.push(b'\n');
+                    let _ = write_half.write_all(&out).await;
+                    let _ = write_half.flush().await;
+                });
+            }
+        });
+        Self {
+            sock_path,
+            recorded_ops,
+            active_host_session,
+            task,
+        }
+    }
+
+    fn ops(&self) -> Vec<Value> {
+        self.recorded_ops.lock().unwrap().clone()
+    }
+}
+
+impl Drop for MockSeatAgent {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+fn remote_self_params(peer: &str, owner_id: Option<&str>) -> ScreenStartParams {
+    ScreenStartParams {
+        peer: peer.into(),
+        source_mode: "display".into(),
+        allow_input: true,
+        viewer_node_id: Some("a".repeat(64)),
+        viewer_media_node_id: Some("b".repeat(64)),
+        pin_scheme: Some("spki_der_sha256_v2".into()),
+        direction: Some("viewer_dials_host".into()),
+        permissions: Some("interactive".into()),
+        control_candidates: Vec::new(),
+        media_candidates: Vec::new(),
+        owner_client_device_id: owner_id.map(str::to_owned),
+    }
+}
+
+#[tokio::test]
+async fn self_target_local_screen_grant_sanitizes_endpoints_and_enforces_ownership_and_revocation()
+{
+    let dir = tempfile::tempdir().expect("tempdir");
+    // Mock local agent returns BOTH loopback (must be stripped for remote clients!) and DirectLan.
+    let agent = MockSeatAgent::start(
+        dir.path(),
+        json!([
+            { "addr": "127.0.0.1:51000", "kind": "direct_lan" },
+            { "addr": "192.168.1.42:51000", "kind": "direct_lan" },
+            { "addr": "169.254.169.254:51000", "kind": "direct_lan" }
+        ]),
+        json!([
+            { "addr": "[::1]:51001", "kind": "direct_lan" },
+            { "addr": "192.168.1.42:51001", "kind": "direct_lan" }
+        ]),
+    )
+    .await;
+    let coord = test_coordinator(dir.path()).with_seat_socket(agent.sock_path.clone());
+
+    // 1. Self-target without client-owned v2 pins fails closed before talking to the agent.
+    let err = coord
+        .screen_start_impl(ScreenStartParams {
+            peer: "local".into(),
+            source_mode: "display".into(),
+            ..ScreenStartParams::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.reason.as_str(), "SW_INTENT_ARGUMENTS");
+    assert!(agent.ops().is_empty());
+
+    // 2. Enrolled iPad starts self-target screen session via peer = "local".
+    let started = coord
+        .screen_start_impl(remote_self_params("local", Some("cdv_ipad")))
+        .await
+        .expect("self-target v2 start succeeds");
+    assert_eq!(started["self_target"], json!(true));
+    let sid = started["session_id"].as_str().expect("sid").to_owned();
+    assert!(sid.starts_with("screen-"));
+
+    // Answer must NOT echo session_binding_token, and must strip 127.0.0.1, ::1, and metadata IPs!
+    assert!(started["answer"].get("session_binding_token").is_none());
+    let ctrl_cands = started["viewer_grant"]["control_candidates"]
+        .as_array()
+        .expect("control candidates");
+    let media_cands = started["viewer_grant"]["media_candidates"]
+        .as_array()
+        .expect("media candidates");
+    assert_eq!(
+        ctrl_cands,
+        &vec![json!({ "addr": "192.168.1.42:51000", "kind": "direct_lan" })]
+    );
+    assert_eq!(
+        media_cands,
+        &vec![json!({ "addr": "192.168.1.42:51001", "kind": "direct_lan" })]
+    );
+    let token = started["viewer_grant"]["session_binding_token"]
+        .as_str()
+        .expect("32-hex binding token");
+    assert_eq!(token.len(), 32);
+    assert!(token.bytes().all(|b| b.is_ascii_hexdigit()));
+    assert_eq!(
+        started["viewer_grant"]["host_node_id"],
+        json!("1".repeat(64))
+    );
+    assert_eq!(
+        started["viewer_grant"]["host_media_node_id"],
+        json!("2".repeat(64))
+    );
+
+    // Active hosted slot records owner_client_device_id == Some("cdv_ipad").
+    {
+        let active = coord.active_hosted_screen.lock().unwrap();
+        let link = active.as_ref().expect("active hosted link");
+        assert_eq!(link.session_id, sid);
+        assert_eq!(link.owner_client_device_id.as_deref(), Some("cdv_ipad"));
+        assert!(!link.pending);
+    }
+
+    // 3. Another enrolled device (Android) cannot clobber iPad's live hosted screen session!
+    let busy = coord
+        .screen_start_impl(remote_self_params("local", Some("cdv_android")))
+        .await
+        .unwrap_err();
+    assert_eq!(busy.reason.as_str(), "SW_DEVICE_SEAT_BUSY");
+
+    // 4. Android cannot stop iPad's session (403 SW_CLIENT_DEVICE_FORBIDDEN).
+    let forbidden = coord
+        .screen_stop_impl(
+            Some("local".into()),
+            Some(sid.clone()),
+            Some("cdv_android".into()),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(forbidden.code, Code::DecisionDenied);
+    assert_eq!(forbidden.reason.as_str(), "SW_CLIENT_DEVICE_FORBIDDEN");
+
+    // 5. GET /v1/devices/seats exposes local host cleanly and redacts secrets for remote clients.
+    let remote_seats = coord.seats(true).await.expect("remote seats");
+    assert_eq!(remote_seats["local"]["peer"], json!("local"));
+    assert_eq!(remote_seats["local"]["is_self"], json!(true));
+    assert_eq!(remote_seats["local"]["display_name"], json!("Studio Mac"));
+    assert_eq!(remote_seats["local"]["readiness"], json!("ready"));
+    let remote_text = remote_seats.to_string();
+    assert!(!remote_text.contains("socket_path"), "{remote_text}");
+    assert!(!remote_text.contains("must-redact"), "{remote_text}");
+
+    // 6. iPad CAN stop its own session by peer = "local" + session_id.
+    let stopped = coord
+        .screen_stop_impl(
+            Some("local".into()),
+            Some(sid.clone()),
+            Some("cdv_ipad".into()),
+        )
+        .await
+        .expect("owner stop succeeds");
+    assert_eq!(stopped["message"], json!("Screen sharing stopped cleanly"));
+    assert!(coord.active_hosted_screen.lock().unwrap().is_none());
+
+    // 7. Self-target also works by own daemon ID, and revocation immediately tears down the
+    //    active screen session on plugged-in-agent!
+    let own_id = coord.own_daemon_id_str();
+    let started2 = coord
+        .screen_start_impl(remote_self_params(&own_id, Some("cdv_ipad")))
+        .await
+        .expect("self-target by own daemon id succeeds");
+    let sid2 = started2["session_id"].as_str().expect("sid2").to_owned();
+    assert!(agent.active_host_session.lock().unwrap().is_some());
+
+    // Revoking an unrelated device leaves iPad's session intact.
+    coord.revoke_client_device_screens("cdv_other").await;
+    assert!(coord.active_hosted_screen.lock().unwrap().is_some());
+
+    // Revoking iPad immediately calls stop_screen_session on the local agent and clears the slot!
+    coord.revoke_client_device_screens("cdv_ipad").await;
+    assert!(coord.active_hosted_screen.lock().unwrap().is_none());
+    assert!(agent.active_host_session.lock().unwrap().is_none());
+    assert!(
+        agent.ops().iter().any(|op| {
+            op.get("op").and_then(Value::as_str) == Some("stop_screen_session")
+                && op.get("session_id").and_then(Value::as_str) == Some(sid2.as_str())
+        }),
+        "revocation must dispatch stop_screen_session for {sid2}"
+    );
+}
+
+#[tokio::test]
+async fn self_target_rejects_loopback_only_for_remote_client_but_allows_local_caller() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let agent = MockSeatAgent::start(
+        dir.path(),
+        json!([{ "addr": "127.0.0.1:52000", "kind": "direct_lan" }]),
+        json!([{ "addr": "127.0.0.1:52001", "kind": "direct_lan" }]),
+    )
+    .await;
+    let coord = test_coordinator(dir.path()).with_seat_socket(agent.sock_path.clone());
+
+    // Remote client MUST fail closed with SW_DEVICE_SEAT_NO_CANDIDATES and roll back agent session!
+    let err = coord
+        .screen_start_impl(remote_self_params("local", Some("cdv_ipad")))
+        .await
+        .unwrap_err();
+    assert_eq!(err.reason.as_str(), "SW_DEVICE_SEAT_NO_CANDIDATES");
+    assert!(coord.active_hosted_screen.lock().unwrap().is_none());
+    assert!(agent.active_host_session.lock().unwrap().is_none());
+
+    // Local socket caller on the same machine CAN use loopback fallback for local self-testing.
+    let local_ok = coord
+        .screen_start_impl(remote_self_params("local", None))
+        .await
+        .expect("local caller loopback self-target succeeds");
+    assert_eq!(
+        local_ok["viewer_grant"]["control_candidates"],
+        json!([{ "addr": "127.0.0.1:52000", "kind": "direct_lan" }])
+    );
+    let local_sid = local_ok["session_id"]
+        .as_str()
+        .expect("local sid")
+        .to_owned();
+
+    // Remote client cannot stop the local caller's session!
+    let refused = coord
+        .screen_stop_impl(
+            Some("local".into()),
+            Some(local_sid),
+            Some("cdv_ipad".into()),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(refused.reason.as_str(), "SW_CLIENT_DEVICE_FORBIDDEN");
+}

@@ -2,7 +2,7 @@
 //! Seat v2 candidate sanitizing and screen offer/answer handling live in `devices/sanitize.rs`.
 
 use std::os::unix::fs::MetadataExt as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -75,12 +75,25 @@ fn default_seat_socket_path() -> Option<PathBuf> {
 }
 
 pub(super) async fn call_local_agent(req: &Value) -> Result<Value, EffectError> {
-    let Some(sock_path) = default_seat_socket_path() else {
-        return Err(fail(
-            Code::Failed,
-            "SW_DEVICE_AGENT_UNAVAILABLE",
-            "could not determine plugged-in-agent seat.sock path",
-        ));
+    call_local_agent_at(None, req).await
+}
+
+pub(super) async fn call_local_agent_at(
+    sock_override: Option<&Path>,
+    req: &Value,
+) -> Result<Value, EffectError> {
+    let sock_path = match sock_override {
+        Some(p) => p.to_path_buf(),
+        None => match default_seat_socket_path() {
+            Some(p) => p,
+            None => {
+                return Err(fail(
+                    Code::Failed,
+                    "SW_DEVICE_AGENT_UNAVAILABLE",
+                    "could not determine plugged-in-agent seat.sock path",
+                ));
+            }
+        },
     };
     let io_fut = async {
         let meta = std::fs::symlink_metadata(&sock_path).map_err(|e| {
@@ -456,6 +469,7 @@ pub(super) struct HostedScreenLink {
     pub(super) node: String,
     pub(super) session_id: String,
     pub(super) viewer_node_id: String,
+    pub(super) owner_client_device_id: Option<String>,
     pub(super) generation: u64,
     pub(super) pending: bool,
 }
@@ -465,6 +479,23 @@ pub(super) struct ViewedScreenLink {
     pub(super) daemon: String,
     pub(super) node: String,
     pub(super) session_id: String,
+    pub(super) owner_client_device_id: Option<String>,
     pub(super) agent_owned: bool,
     pub(super) generation: u64,
+}
+
+/// Strips host-local socket paths and binding tokens from a descriptor before returning it to
+/// an enrolled remote client device on `GET /v1/devices/seats`.
+pub(super) fn sanitize_remote_descriptor(desc: &Value) -> Value {
+    let mut out = desc.clone();
+    if let Some(obj) = out.as_object_mut() {
+        let _ = obj.remove("socket_path");
+        let _ = obj.remove("session_binding_token");
+        for nested in ["active_session", "active_screen_session"] {
+            if let Some(inner) = obj.get_mut(nested).and_then(Value::as_object_mut) {
+                let _ = inner.remove("session_binding_token");
+            }
+        }
+    }
+    out
 }

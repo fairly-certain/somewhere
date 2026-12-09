@@ -18,8 +18,7 @@ use tokio::sync::Semaphore;
 use tokio::time::Instant;
 
 use super::super::devices_agent::{
-    call_local_agent, locked, os_permissions_of, peer_display_name, peer_status_row,
-    summarize_descriptor,
+    locked, os_permissions_of, peer_display_name, peer_status_row, summarize_descriptor,
 };
 use super::route::{self, NetworkPath, RemediationPolicy};
 use super::{Coordinator, MAX_CONCURRENT_PEER_PROBES, PEER_STATUS_CACHE_TTL, PEER_STATUS_TIMEOUT};
@@ -53,7 +52,8 @@ impl Coordinator {
     /// Probes the local agent and every enrolled peer (cached for [`PEER_STATUS_CACHE_TTL`],
     /// at most [`MAX_CONCURRENT_PEER_PROBES`] at once), then `tailscaled` once.
     pub(super) async fn snapshot(&self) -> Snapshot {
-        let local = call_local_agent(&json!({ "op": "status" }))
+        let local = self
+            .call_agent(&json!({ "op": "status" }))
             .await
             .map(|resp| resp.get("descriptor").cloned().unwrap_or(resp))
             .map_err(|err| err.message);

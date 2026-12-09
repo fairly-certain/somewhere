@@ -379,6 +379,40 @@ pub(super) fn client_devices(
     Ok(Arc::new(store))
 }
 
+/// Wires immediate active-screen teardown whenever an enrolled client device is revoked
+/// directly in `ClientDeviceStore` (in addition to the synchronous HTTP revoke handler),
+/// running teardown on a supervised task owned by `background`.
+pub(super) fn wire_client_device_revocation(
+    background: &mut tokio::task::JoinSet<()>,
+    client_devices: &sw_federation::ClientDeviceStore,
+    device_seats: Arc<dyn sw_transport::DeviceSeats>,
+    mut stopped: tokio::sync::watch::Receiver<bool>,
+) {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    client_devices.on_device_revoked(Arc::new(move |dev| {
+        let _ = tx.send(dev.device_id.clone());
+    }));
+    background.spawn(async move {
+        loop {
+            let device_id = tokio::select! {
+                _ = stopped.wait_for(|s| *s) => break,
+                id = rx.recv() => match id {
+                    Some(id) => id,
+                    None => break,
+                },
+            };
+            if let Err(err) = device_seats.revoke_client_device(device_id.clone()).await {
+                tracing::warn!(
+                    %device_id,
+                    reason = %err.reason,
+                    error = %err.message,
+                    "client_devices.on_device_revoked: screen teardown failed"
+                );
+            }
+        }
+    });
+}
+
 /// Spawns pre-sleep goodbye observation and, when compiled with `--features iroh` and
 /// explicitly enabled by operator config, the opt-in sovereign `iroh` carrier.
 #[allow(unused_variables)]
@@ -391,6 +425,9 @@ pub(super) fn spawn_carriers(
     stopped: tokio::sync::watch::Receiver<bool>,
 ) {
     super::devices::presleep::spawn(background, federation.clone(), stopped.clone());
+    if let Some(device_seats) = transport.device_seats() {
+        wire_client_device_revocation(background, &client_devices, device_seats, stopped.clone());
+    }
     #[cfg(feature = "iroh")]
     {
         let state_dir = log_path

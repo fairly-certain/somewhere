@@ -1,0 +1,159 @@
+//! Self-target Seat Wire Protocol v2 answer validation and candidate sanitization
+//! (`peer == "local"` / own daemon ID / local hostname).
+//!
+//! Kept beside `sanitize.rs` so `sanitize.rs` stays under Rule 12's 600-line ceiling while
+//! sharing the exact same fail-closed candidate parser, Tailscale synthesis, and IP allowlists.
+
+use std::net::IpAddr;
+
+use serde_json::{Value, json};
+use sw_kernel::{Code, EffectError};
+
+use crate::serve::devices_agent::fail;
+
+use super::sanitize::{
+    Cand, CandKind, MAX_VALIDATED_CANDIDATES, NO_CANDIDATES, SCREEN_PROTOCOL_VERSION,
+    VIEWER_DIALS_HOST, candidates_json, ensure, is_allowed_direct_lan_ip, is_link_local,
+    is_tailscale_ip, node_ids, normalize_pin_scheme, normalize_screen_direction,
+    parse_candidate_list, put, require_protocol_version, required_session_id, screen_permission_of,
+    str_field, synthesize_tailscale,
+};
+
+fn admit_self_candidates(raw: Vec<Cand>, allowed_ts: &[IpAddr], allow_loopback: bool) -> Vec<Cand> {
+    let mut kept: Vec<Cand> = raw
+        .into_iter()
+        .filter(|(addr, kind)| match kind {
+            CandKind::Tailscale => is_tailscale_ip(addr.ip()) && allowed_ts.contains(&addr.ip()),
+            CandKind::DirectLan => {
+                is_allowed_direct_lan_ip(addr.ip()) || (allow_loopback && addr.ip().is_loopback())
+            }
+        })
+        .collect();
+    // Rank non-loopback LAN/Tailscale first, link-local next, and loopback last.
+    kept.sort_by_key(|(addr, kind)| {
+        if addr.ip().is_loopback() {
+            2u8
+        } else if *kind == CandKind::DirectLan && is_link_local(addr.ip()) {
+            1u8
+        } else {
+            0u8
+        }
+    });
+    kept.truncate(MAX_VALIDATED_CANDIDATES);
+    kept
+}
+
+fn sanitize_self_candidates(
+    answer: &mut Value,
+    own_ts_ips: &[IpAddr],
+    allow_loopback: bool,
+) -> Result<(), EffectError> {
+    require_protocol_version(answer, SCREEN_PROTOCOL_VERSION, SCREEN_PROTOCOL_VERSION)?;
+    ensure(
+        answer.get("candidates").is_none_or(Value::is_null),
+        "legacy `candidates` is not accepted on seat protocol v2",
+    )?;
+    let control_raw = parse_candidate_list(answer, "control_candidates")?;
+    let media_raw = parse_candidate_list(answer, "media_candidates")?;
+    let shared = control_raw
+        .iter()
+        .find(|(c, _)| media_raw.iter().any(|(m, _)| m == c));
+    ensure(
+        shared.is_none(),
+        format!("{shared:?} appears in both control_candidates and media_candidates"),
+    )?;
+
+    let allowed_ts: Vec<IpAddr> = own_ts_ips
+        .iter()
+        .copied()
+        .filter(|ip| is_tailscale_ip(*ip))
+        .collect();
+    let mut control = admit_self_candidates(control_raw, &allowed_ts, allow_loopback);
+    let mut media = admit_self_candidates(media_raw, &allowed_ts, allow_loopback);
+    synthesize_tailscale(&mut control, &media, &allowed_ts);
+    synthesize_tailscale(&mut media, &control, &allowed_ts);
+
+    if control.is_empty() || media.is_empty() {
+        let (c, m) = (control.len(), media.len());
+        return Err(fail(
+            Code::Failed,
+            NO_CANDIDATES,
+            format!(
+                "no dialable local host candidates survived sanitization (control {c}, media {m})"
+            ),
+        ));
+    }
+    put(
+        answer,
+        vec![
+            ("control_candidates", Some(candidates_json(&control))),
+            ("media_candidates", Some(candidates_json(&media))),
+        ],
+    )
+}
+
+/// Validates and sanitizes the local `plugged-in-agent`'s v2 answer for a self-targeted
+/// (`peer == "local"`) screen session. When `allow_loopback` is `false` (always for enrolled
+/// remote client devices), `127.0.0.1` and `::1` are stripped so a mobile device never receives
+/// an undialable loopback endpoint.
+pub(crate) fn validate_self_screen_answer(
+    answer: &mut Value,
+    expected_session_id: &str,
+    host_label: &str,
+    own_ts_ips: &[IpAddr],
+    allow_loopback: bool,
+) -> Result<(), EffectError> {
+    match answer
+        .get("readiness")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+    {
+        "ready" => {}
+        "needs_consent" => {
+            return Err(fail(
+                Code::Failed,
+                "SW_DEVICE_PERMISSION_REQUIRED",
+                format!("local host {host_label} needs Screen Recording permission first"),
+            ));
+        }
+        other => {
+            return Err(fail(
+                Code::AuthorityUnavailable,
+                "SW_DEVICE_SEAT_UNAVAILABLE",
+                format!("local host {host_label} screen seat is not ready ({other:?})"),
+            ));
+        }
+    }
+    require_protocol_version(answer, SCREEN_PROTOCOL_VERSION, SCREEN_PROTOCOL_VERSION)?;
+    ensure(
+        required_session_id(answer)? == expected_session_id,
+        format!("local host {host_label} answered a different session_id"),
+    )?;
+    let (host_node_id, host_media_node_id) =
+        node_ids(answer, "host_node_id", "host_media_node_id")?;
+    let pin_scheme = normalize_pin_scheme(str_field(answer, "pin_scheme")?)?;
+    let direction = normalize_screen_direction(str_field(answer, "direction")?)?;
+    ensure(
+        direction == VIEWER_DIALS_HOST,
+        format!("local self-target answered direction {direction} (expected {VIEWER_DIALS_HOST})"),
+    )?;
+    let permissions = screen_permission_of(answer)?;
+    ensure(
+        answer
+            .get("session_binding_token")
+            .is_none_or(Value::is_null),
+        format!("local host {host_label} echoed session_binding_token in its answer"),
+    )?;
+
+    sanitize_self_candidates(answer, own_ts_ips, allow_loopback)?;
+    put(
+        answer,
+        vec![
+            ("host_node_id", Some(json!(host_node_id))),
+            ("host_media_node_id", host_media_node_id.map(|m| json!(m))),
+            ("pin_scheme", Some(json!(pin_scheme))),
+            ("direction", Some(json!(direction))),
+            ("permissions", Some(json!(permissions))),
+        ],
+    )
+}

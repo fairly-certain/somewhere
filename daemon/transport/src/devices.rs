@@ -23,36 +23,18 @@ use serde_json::{Value, json};
 use sw_core::Daemon;
 use sw_kernel::{Code, EffectError, EffectFuture, Reason, Refusal};
 
+pub use crate::devices_auth::{
+    DEVICES_STATUS_VIEW, DIAGNOSTIC_DELEGATION_CEILINGS, HEADER_DEVICE_SCOPE,
+    SCOPE_DIAGNOSTICS_READ, is_diagnostic_delegation_ceiling,
+};
+use crate::devices_auth::{
+    delegation_forbidden, names_diagnostics_scope, refuse_if_delegated,
+    validate_remote_screen_start, validate_remote_screen_stop,
+};
 use crate::errors;
 use crate::guard::Caller;
 use crate::server::Transport;
 use crate::views;
-
-/// The request header naming a delegated run's device scope.
-pub const HEADER_DEVICE_SCOPE: &str = "Sw-Device-Scope";
-/// The only device scope a delegated run may name: read-only seat diagnostics.
-pub const SCOPE_DIAGNOSTICS_READ: &str = "diagnostics:read";
-/// Grant ceilings that permit a delegated run to read `GET /v1/devices/status`.
-pub const DIAGNOSTIC_DELEGATION_CEILINGS: &[&str] = &[
-    "device-diagnostics",
-    "devices-diagnostics",
-    "devices.status.read",
-    "devices:status:read",
-];
-/// The View name a delegated diagnostics read is recorded under on its grant.
-pub const DEVICES_STATUS_VIEW: &str = "devices.status";
-
-const DELEGATION_FORBIDDEN: &str = "SW_DEVICE_DELEGATION_FORBIDDEN";
-
-/// Whether `ceiling` names a read-only device diagnostics ceiling (trimmed, ASCII
-/// case-insensitive).
-#[must_use]
-pub fn is_diagnostic_delegation_ceiling(ceiling: &str) -> bool {
-    let trimmed = ceiling.trim();
-    DIAGNOSTIC_DELEGATION_CEILINGS
-        .iter()
-        .any(|allowed| trimmed.eq_ignore_ascii_case(allowed))
-}
 
 /// `POST /v1/devices/screen/start` arguments, Seat Wire Protocol v2 (ADR-004 `W1-07a`).
 /// Every v2 field is optional so a v1 caller's JSON keeps working.
@@ -68,11 +50,16 @@ pub struct ScreenStartParams {
     pub permissions: Option<String>,
     pub control_candidates: Vec<Value>,
     pub media_candidates: Vec<Value>,
+    /// Populated exclusively by transport from `Caller::remote_client().device_id`;
+    /// `None` for the local socket owner. Never parsed from client JSON.
+    pub owner_client_device_id: Option<String>,
 }
 
 /// Composition-root hook backing `/v1/devices/*`.
 pub trait DeviceSeats: Send + Sync + std::fmt::Debug {
-    fn seats(&self) -> EffectFuture<'_, Result<Value, EffectError>>;
+    /// Lists local and federated seats; `remote_client` is true when called by an enrolled
+    /// remote client device so host-local secrets (e.g. `socket_path`) can be omitted.
+    fn seats(&self, remote_client: bool) -> EffectFuture<'_, Result<Value, EffectError>>;
 
     fn share(
         &self,
@@ -101,7 +88,16 @@ pub trait DeviceSeats: Send + Sync + std::fmt::Debug {
         &self,
         peer: Option<String>,
         session_id: Option<String>,
+        caller_client_device_id: Option<String>,
     ) -> EffectFuture<'_, Result<Value, EffectError>>;
+
+    /// Immediately tears down any active screen session owned by a revoked client device.
+    fn revoke_client_device(
+        &self,
+        _device_id: String,
+    ) -> EffectFuture<'_, Result<(), EffectError>> {
+        Box::pin(async { Ok(()) })
+    }
 
     /// The read-only diagnostic projection; `delegated` is true for a run's read.
     fn status(&self, delegated: bool) -> EffectFuture<'_, Result<Value, EffectError>>;
@@ -126,12 +122,18 @@ impl Transport {
         self.device_seats = Some(device_seats);
         self
     }
+
+    /// The Plugged-In device seat coordinator, when the composition attached one.
+    #[must_use]
+    pub fn device_seats(&self) -> Option<Arc<dyn DeviceSeats>> {
+        self.device_seats.clone()
+    }
 }
 
 #[derive(Debug)]
 struct Routes {
     daemon: Daemon,
-    device_seats: Arc<dyn DeviceSeats>,
+    device_seats: Option<Arc<dyn DeviceSeats>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -208,6 +210,7 @@ impl From<ScreenStartRequest> for ScreenStartParams {
             permissions: req.permissions,
             control_candidates: req.control_candidates,
             media_candidates: req.media_candidates,
+            owner_client_device_id: None,
         }
     }
 }
@@ -250,34 +253,6 @@ fn bad_request(msg: impl Into<String>) -> Response {
     errors::raw(StatusCode::BAD_REQUEST, &refusal)
 }
 
-fn delegation_forbidden(message: impl Into<String>, hint: &str) -> Response {
-    let refusal = Refusal::new(
-        Code::DecisionDenied,
-        Reason::new(DELEGATION_FORBIDDEN),
-        message.into(),
-    )
-    .with_hint(hint.to_owned());
-    errors::raw(StatusCode::FORBIDDEN, &refusal)
-}
-
-/// Every route but `GET /v1/devices/status` refuses a delegated run, whatever scope or
-/// grant it presents.
-fn refuse_if_delegated(headers: &HeaderMap) -> Option<Response> {
-    headers.contains_key(crate::mcp::HEADER_DELEGATION).then(|| {
-        delegation_forbidden(
-            "delegated agent runs cannot control or enumerate physical device seats",
-            "A delegated run may only read GET /v1/devices/status with Sw-Device-Scope: diagnostics:read under a device-diagnostics grant.",
-        )
-    })
-}
-
-fn names_diagnostics_scope(headers: &HeaderMap) -> bool {
-    headers
-        .get(HEADER_DEVICE_SCOPE)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|s| s.trim().eq_ignore_ascii_case(SCOPE_DIAGNOSTICS_READ))
-}
-
 fn ok_json(mut val: Value) -> Response {
     match val.as_object_mut() {
         Some(obj) => {
@@ -298,11 +273,18 @@ fn ok_json(mut val: Value) -> Response {
     }
 }
 
-async fn get_seats(State(routes): State<Arc<Routes>>, headers: HeaderMap) -> Response {
+async fn get_seats(
+    State(routes): State<Arc<Routes>>,
+    Extension(caller): Extension<Caller>,
+    headers: HeaderMap,
+) -> Response {
     if let Some(resp) = refuse_if_delegated(&headers) {
         return resp;
     }
-    match routes.device_seats.seats().await {
+    let Some(device_seats) = &routes.device_seats else {
+        return not_configured();
+    };
+    match device_seats.seats(caller.is_remote_client()).await {
         Ok(val) => ok_json(val),
         Err(err) => refusal_response(&routes.daemon, err),
     }
@@ -316,12 +298,14 @@ async fn post_share(
     if let Some(resp) = refuse_if_delegated(&headers) {
         return resp;
     }
+    let Some(device_seats) = &routes.device_seats else {
+        return not_configured();
+    };
     let req: ShareRequest = match serde_json::from_slice(&body) {
         Ok(r) => r,
         Err(e) => return bad_request(format!("invalid device share request: {e}")),
     };
-    match routes
-        .device_seats
+    match device_seats
         .share(
             req.peer,
             req.edge,
@@ -339,6 +323,9 @@ async fn post_stop(State(routes): State<Arc<Routes>>, headers: HeaderMap, body: 
     if let Some(resp) = refuse_if_delegated(&headers) {
         return resp;
     }
+    let Some(device_seats) = &routes.device_seats else {
+        return not_configured();
+    };
     let req: StopRequest = if body.is_empty() {
         StopRequest {
             peer: None,
@@ -350,7 +337,7 @@ async fn post_stop(State(routes): State<Arc<Routes>>, headers: HeaderMap, body: 
             Err(e) => return bad_request(format!("invalid device stop request: {e}")),
         }
     };
-    match routes.device_seats.stop(req.peer, req.session_id).await {
+    match device_seats.stop(req.peer, req.session_id).await {
         Ok(val) => ok_json(val),
         Err(err) => refusal_response(&routes.daemon, err),
     }
@@ -364,11 +351,14 @@ async fn post_focus(
     if let Some(resp) = refuse_if_delegated(&headers) {
         return resp;
     }
+    let Some(device_seats) = &routes.device_seats else {
+        return not_configured();
+    };
     let req: FocusRequest = match serde_json::from_slice(&body) {
         Ok(r) => r,
         Err(e) => return bad_request(format!("invalid device focus request: {e}")),
     };
-    match routes.device_seats.focus(req.remote).await {
+    match device_seats.focus(req.remote).await {
         Ok(val) => ok_json(val),
         Err(err) => refusal_response(&routes.daemon, err),
     }
@@ -382,11 +372,14 @@ async fn post_permission(
     if let Some(resp) = refuse_if_delegated(&headers) {
         return resp;
     }
+    let Some(device_seats) = &routes.device_seats else {
+        return not_configured();
+    };
     let req: PermissionRequest = match serde_json::from_slice(&body) {
         Ok(r) => r,
         Err(e) => return bad_request(format!("invalid device permission request: {e}")),
     };
-    match routes.device_seats.permission(req.kind).await {
+    match device_seats.permission(req.kind).await {
         Ok(val) => ok_json(val),
         Err(err) => refusal_response(&routes.daemon, err),
     }
@@ -394,6 +387,7 @@ async fn post_permission(
 
 async fn post_screen_start(
     State(routes): State<Arc<Routes>>,
+    Extension(caller): Extension<Caller>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
@@ -404,7 +398,15 @@ async fn post_screen_start(
         Ok(r) => r,
         Err(e) => return bad_request(format!("invalid device screen start request: {e}")),
     };
-    match routes.device_seats.screen_start(req.into()).await {
+    let mut params = ScreenStartParams::from(req);
+    if let Some(resp) = validate_remote_screen_start(&caller, &params) {
+        return resp;
+    }
+    let Some(device_seats) = &routes.device_seats else {
+        return not_configured();
+    };
+    params.owner_client_device_id = caller.remote_client().map(|rc| rc.device_id.clone());
+    match device_seats.screen_start(params).await {
         Ok(val) => ok_json(val),
         Err(err) => refusal_response(&routes.daemon, err),
     }
@@ -412,6 +414,7 @@ async fn post_screen_start(
 
 async fn post_screen_stop(
     State(routes): State<Arc<Routes>>,
+    Extension(caller): Extension<Caller>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
@@ -429,9 +432,15 @@ async fn post_screen_stop(
             Err(e) => return bad_request(format!("invalid device screen stop request: {e}")),
         }
     };
-    match routes
-        .device_seats
-        .screen_stop(req.peer, req.session_id)
+    if let Some(resp) = validate_remote_screen_stop(&caller, req.session_id.as_deref()) {
+        return resp;
+    }
+    let Some(device_seats) = &routes.device_seats else {
+        return not_configured();
+    };
+    let owner_id = caller.remote_client().map(|rc| rc.device_id.clone());
+    match device_seats
+        .screen_stop(req.peer, req.session_id, owner_id)
         .await
     {
         Ok(val) => ok_json(val),
@@ -439,20 +448,32 @@ async fn post_screen_stop(
     }
 }
 
-/// `GET /v1/devices/status`: the read-only diagnostic projection. A direct local caller
-/// reads it as itself; a delegated run must name `Sw-Device-Scope: diagnostics:read`,
-/// present a grant that holds for the caller, and hold a diagnostics ceiling. Anything else
-/// fails closed with `403` and never falls back to the non-delegated read.
+/// `GET /v1/devices/status`: the read-only diagnostic projection. A direct local caller or
+/// enrolled remote client reads it as itself; a local delegated run must name
+/// `Sw-Device-Scope: diagnostics:read`, present a grant that holds for the caller, and hold a
+/// diagnostics ceiling. Remote clients carrying `Sw-Delegation` are refused outright with `403`.
 async fn get_status(
     State(routes): State<Arc<Routes>>,
     Extension(caller): Extension<Caller>,
     headers: HeaderMap,
 ) -> Response {
     let Some(raw) = headers.get(crate::mcp::HEADER_DELEGATION) else {
-        return match routes.device_seats.status(false).await {
+        let Some(device_seats) = &routes.device_seats else {
+            return not_configured();
+        };
+        return match device_seats.status(false).await {
             Ok(val) => ok_json(val),
             Err(err) => refusal_response(&routes.daemon, err),
         };
+    };
+    if caller.is_remote_client() {
+        return delegation_forbidden(
+            "delegated agent runs cannot read device status through a remote client device",
+            "Omit Sw-Delegation for an enrolled client device read, or read locally under a device-diagnostics grant.",
+        );
+    }
+    let Some(device_seats) = &routes.device_seats else {
+        return not_configured();
     };
     let Some(granted_by) = raw.to_str().ok().map(str::trim).filter(|s| !s.is_empty()) else {
         return delegation_forbidden(
@@ -476,10 +497,7 @@ async fn get_status(
             "Name the grant's Decision (dec_…) in Sw-Delegation.",
         );
     };
-    if !routes
-        .device_seats
-        .allows_delegated_diagnostics(&delegation.ceiling)
-    {
+    if !device_seats.allows_delegated_diagnostics(&delegation.ceiling) {
         return delegation_forbidden(
             format!(
                 "the grant's ceiling {:?} does not permit read-only device diagnostics",
@@ -488,7 +506,7 @@ async fn get_status(
             "The person grants a run the device-diagnostics ceiling with sw agent grant.",
         );
     }
-    let val = match routes.device_seats.status(true).await {
+    let val = match device_seats.status(true).await {
         Ok(val) => val,
         Err(err) => return refusal_response(&routes.daemon, err),
     };
@@ -527,6 +545,9 @@ async fn post_presleep(
     if let Some(resp) = refuse_if_delegated(&headers) {
         return resp;
     }
+    let Some(device_seats) = &routes.device_seats else {
+        return not_configured();
+    };
     let req: PresleepRequest = if body.iter().all(u8::is_ascii_whitespace) {
         PresleepRequest::default()
     } else {
@@ -541,17 +562,13 @@ async fn post_presleep(
             req.action.unwrap_or_default()
         ));
     };
-    match routes
-        .device_seats
-        .presleep(action.to_owned(), req.reason)
-        .await
-    {
+    match device_seats.presleep(action.to_owned(), req.reason).await {
         Ok(val) => ok_json(val),
         Err(err) => refusal_response(&routes.daemon, err),
     }
 }
 
-async fn not_configured() -> Response {
+fn not_configured() -> Response {
     let refusal = Refusal::new(
         Code::Failed,
         Reason::new("SW_DEVICE_SEAT_UNSUPPORTED"),
@@ -560,46 +577,37 @@ async fn not_configured() -> Response {
     errors::raw(StatusCode::NOT_IMPLEMENTED, &refusal)
 }
 
-/// The routes, every one refused to a remote client device: they act on this host alone.
+/// Device routes: host-local KVM mutation and admin endpoints stay strictly local-socket-only,
+/// while screen-viewer and roster endpoints enforce fail-closed authorization for both local
+/// callers and enrolled remote client devices.
 pub(crate) fn router(daemon: Daemon, device_seats: Option<Arc<dyn DeviceSeats>>) -> Router {
-    local_routes(daemon, device_seats).route_layer(axum::middleware::from_fn(
-        crate::client_devices::refuse_remote_clients,
-    ))
-}
-
-fn local_routes(daemon: Daemon, device_seats: Option<Arc<dyn DeviceSeats>>) -> Router {
-    let Some(device_seats) = device_seats else {
-        return Router::new()
-            .route("/v1/devices/seats", get(not_configured))
-            .route("/v1/devices/share", post(not_configured))
-            .route("/v1/devices/stop", post(not_configured))
-            .route("/v1/devices/focus", post(not_configured))
-            .route("/v1/devices/permission", post(not_configured))
-            .route("/v1/devices/screen/start", post(not_configured))
-            .route("/v1/devices/screen/stop", post(not_configured))
-            .route("/v1/devices/status", get(not_configured))
-            .route("/v1/devices/presleep", post(not_configured));
-    };
     let routes = Arc::new(Routes {
         daemon,
         device_seats,
     });
-    Router::new()
-        .route("/v1/devices/seats", get(get_seats))
+    let local_only = Router::new()
         .route("/v1/devices/share", post(post_share))
         .route("/v1/devices/stop", post(post_stop))
         .route("/v1/devices/focus", post(post_focus))
         .route("/v1/devices/permission", post(post_permission))
+        .route("/v1/devices/presleep", post(post_presleep))
+        .with_state(routes.clone())
+        .route_layer(axum::middleware::from_fn(
+            crate::client_devices::refuse_remote_clients,
+        ));
+    let screen_and_roster = Router::new()
+        .route("/v1/devices/seats", get(get_seats))
+        .route("/v1/devices/status", get(get_status))
         .route("/v1/devices/screen/start", post(post_screen_start))
         .route("/v1/devices/screen/stop", post(post_screen_stop))
-        .route("/v1/devices/status", get(get_status))
-        .route("/v1/devices/presleep", post(post_presleep))
-        .with_state(routes)
+        .with_state(routes);
+    local_only.merge(screen_and_roster)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::devices_auth::DELEGATION_FORBIDDEN;
     use axum::body::to_bytes;
 
     #[tokio::test]
@@ -718,8 +726,10 @@ mod tests {
     struct StubDeviceSeats;
 
     impl DeviceSeats for StubDeviceSeats {
-        fn seats(&self) -> EffectFuture<'_, Result<Value, EffectError>> {
-            Box::pin(async { Ok(json!({ "local": {}, "peers": [] })) })
+        fn seats(&self, remote_client: bool) -> EffectFuture<'_, Result<Value, EffectError>> {
+            Box::pin(async move {
+                Ok(json!({ "local": { "remote_client": remote_client }, "peers": [] }))
+            })
         }
         fn share(
             &self,
@@ -753,8 +763,10 @@ mod tests {
                     "source_mode": params.source_mode,
                     "allow_input": params.allow_input,
                     "viewer_node_id": params.viewer_node_id,
+                    "viewer_media_node_id": params.viewer_media_node_id,
                     "direction": params.direction,
                     "media_candidates": params.media_candidates,
+                    "owner_client_device_id": params.owner_client_device_id,
                 }))
             })
         }
@@ -762,11 +774,13 @@ mod tests {
             &self,
             peer: Option<String>,
             session_id: Option<String>,
+            caller_client_device_id: Option<String>,
         ) -> EffectFuture<'_, Result<Value, EffectError>> {
             Box::pin(async move {
                 Ok(json!({
                     "peer": peer,
                     "session_id": session_id,
+                    "caller_client_device_id": caller_client_device_id,
                 }))
             })
         }
@@ -811,7 +825,7 @@ mod tests {
         .expect("open daemon");
         let routes = Arc::new(Routes {
             daemon: started.daemon.clone(),
-            device_seats: Arc::new(StubDeviceSeats),
+            device_seats: Some(Arc::new(StubDeviceSeats)),
         });
 
         let mut delegated = HeaderMap::new();
@@ -823,6 +837,7 @@ mod tests {
         // Delegated request to /v1/devices/screen/start must be refused with 403.
         let resp = post_screen_start(
             State(routes.clone()),
+            Extension(caller()),
             delegated.clone(),
             Bytes::from_static(br#"{"peer":"dmn_peer"}"#),
         )
@@ -830,12 +845,19 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);
 
         // Delegated request to /v1/devices/screen/stop must be refused with 403.
-        let resp = post_screen_stop(State(routes.clone()), delegated, Bytes::new()).await;
+        let resp = post_screen_stop(
+            State(routes.clone()),
+            Extension(caller()),
+            delegated,
+            Bytes::new(),
+        )
+        .await;
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);
 
         // Non-delegated /v1/devices/screen/start succeeds with defaults applied.
         let resp = post_screen_start(
             State(routes.clone()),
+            Extension(caller()),
             HeaderMap::new(),
             Bytes::from_static(br#"{"peer":"dmn_peer"}"#),
         )
@@ -850,6 +872,7 @@ mod tests {
         // Invalid JSON body to screen/start returns 400.
         let resp = post_screen_start(
             State(routes.clone()),
+            Extension(caller()),
             HeaderMap::new(),
             Bytes::from_static(br#"{"peer":123}"#),
         )
@@ -857,12 +880,18 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 
         // Non-delegated /v1/devices/screen/stop accepts an empty body.
-        let resp = post_screen_stop(State(routes), HeaderMap::new(), Bytes::new()).await;
+        let resp = post_screen_stop(
+            State(routes),
+            Extension(caller()),
+            HeaderMap::new(),
+            Bytes::new(),
+        )
+        .await;
         assert_eq!(resp.status(), StatusCode::OK);
 
         // Unconfigured handler returns 501.
         let _unconfigured = router(started.daemon, None);
-        assert_eq!(not_configured().await.status(), StatusCode::NOT_IMPLEMENTED);
+        assert_eq!(not_configured().status(), StatusCode::NOT_IMPLEMENTED);
     }
 
     #[test]
@@ -931,7 +960,7 @@ mod tests {
         .expect("open daemon");
         let routes = Arc::new(Routes {
             daemon: started.daemon.clone(),
-            device_seats: Arc::new(StubDeviceSeats),
+            device_seats: Some(Arc::new(StubDeviceSeats)),
         });
         Rig {
             _dir: dir,
@@ -1142,7 +1171,7 @@ mod tests {
         let r = || State(rig.routes.clone());
         let share = Bytes::from_static(br#"{"peer":"dmn_peer","edge":"left"}"#);
         let refused = [
-            ("seats", get_seats(r(), full()).await),
+            ("seats", get_seats(r(), Extension(caller()), full()).await),
             ("share", post_share(r(), full(), share).await),
             ("stop", post_stop(r(), full(), Bytes::new()).await),
             (
@@ -1155,11 +1184,17 @@ mod tests {
             ),
             (
                 "screen/start",
-                post_screen_start(r(), full(), Bytes::from_static(br#"{"peer":"dmn_peer"}"#)).await,
+                post_screen_start(
+                    r(),
+                    Extension(caller()),
+                    full(),
+                    Bytes::from_static(br#"{"peer":"dmn_peer"}"#),
+                )
+                .await,
             ),
             (
                 "screen/stop",
-                post_screen_stop(r(), full(), Bytes::new()).await,
+                post_screen_stop(r(), Extension(caller()), full(), Bytes::new()).await,
             ),
             ("presleep", post_presleep(r(), full(), Bytes::new()).await),
         ];
@@ -1269,6 +1304,6 @@ mod tests {
         }
         // The unconfigured router still answers 501 for both new routes' handler.
         let _unconfigured = router(rig.daemon.clone(), None);
-        assert_eq!(not_configured().await.status(), StatusCode::NOT_IMPLEMENTED);
+        assert_eq!(not_configured().status(), StatusCode::NOT_IMPLEMENTED);
     }
 }

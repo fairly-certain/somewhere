@@ -24,7 +24,7 @@ const MAX_RAW_CANDIDATES: usize = 64;
 const MAX_SESSION_ID_LEN: usize = 128;
 
 const PROTOCOL: &str = "SW_DEVICE_SEAT_PROTOCOL";
-const NO_CANDIDATES: &str = "SW_DEVICE_SEAT_NO_CANDIDATES";
+pub(super) const NO_CANDIDATES: &str = "SW_DEVICE_SEAT_NO_CANDIDATES";
 
 const PIN_CERT_V1: &str = "cert_der_sha256_v1";
 const PIN_SPKI_V2: &str = "spki_der_sha256_v2";
@@ -42,7 +42,7 @@ fn protocol_err(message: impl Into<String>) -> EffectError {
 }
 
 /// `Err(SW_DEVICE_SEAT_PROTOCOL)` unless `ok`.
-fn ensure(ok: bool, message: impl Into<String>) -> Result<(), EffectError> {
+pub(super) fn ensure(ok: bool, message: impl Into<String>) -> Result<(), EffectError> {
     if ok {
         Ok(())
     } else {
@@ -102,7 +102,7 @@ pub(crate) fn is_allowed_direct_lan_ip(ip: IpAddr) -> bool {
     }
 }
 
-fn is_link_local(ip: IpAddr) -> bool {
+pub(super) fn is_link_local(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => v4.is_link_local(),
         IpAddr::V6(v6) => (v6.segments()[0] & 0xffc0) == 0xfe80,
@@ -180,7 +180,7 @@ pub(crate) fn normalize_node_id_hex(raw: &str, field: &str) -> Result<String, Ef
     normalize_hex(raw, 64, field)
 }
 
-fn str_field<'v>(msg: &'v Value, key: &str) -> Result<Option<&'v str>, EffectError> {
+pub(super) fn str_field<'v>(msg: &'v Value, key: &str) -> Result<Option<&'v str>, EffectError> {
     match msg.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(s)) => Ok(Some(s.as_str())),
@@ -201,7 +201,7 @@ fn bool_field(msg: &Value, key: &str) -> Result<bool, EffectError> {
 }
 
 /// A required 64-hex node ID and its optional media-leg sibling, both lowercased.
-fn node_ids(
+pub(super) fn node_ids(
     msg: &Value,
     field: &str,
     media: &str,
@@ -211,7 +211,7 @@ fn node_ids(
     Ok((id, media_id.transpose()?))
 }
 
-fn required_session_id(msg: &Value) -> Result<&str, EffectError> {
+pub(super) fn required_session_id(msg: &Value) -> Result<&str, EffectError> {
     let raw = required_str(msg, "session_id")?;
     let ok = !raw.is_empty()
         && raw.len() <= MAX_SESSION_ID_LEN
@@ -225,7 +225,7 @@ fn required_session_id(msg: &Value) -> Result<&str, EffectError> {
     Ok(raw)
 }
 
-fn require_protocol_version(msg: &Value, min: u64, max: u64) -> Result<(), EffectError> {
+pub(super) fn require_protocol_version(msg: &Value, min: u64, max: u64) -> Result<(), EffectError> {
     let got = msg.get("protocol_version").and_then(Value::as_u64);
     ensure(
         got.is_some_and(|v| (min..=max).contains(&v)),
@@ -239,7 +239,7 @@ fn object_mut(msg: &mut Value) -> Result<&mut Map<String, Value>, EffectError> {
 }
 
 /// Writes normalized fields back; `None` values are left untouched.
-fn put(msg: &mut Value, fields: Vec<(&str, Option<Value>)>) -> Result<(), EffectError> {
+pub(super) fn put(msg: &mut Value, fields: Vec<(&str, Option<Value>)>) -> Result<(), EffectError> {
     let obj = object_mut(msg)?;
     for (key, value) in fields {
         if let Some(value) = value {
@@ -251,7 +251,7 @@ fn put(msg: &mut Value, fields: Vec<(&str, Option<Value>)>) -> Result<(), Effect
 
 /// The v2 answer's screen scope: a string, or absent to derive it from `allow_input`. Host OS
 /// permissions live in `os_permissions`, so an object here fails closed.
-fn screen_permission_of(msg: &Value) -> Result<&'static str, EffectError> {
+pub(super) fn screen_permission_of(msg: &Value) -> Result<&'static str, EffectError> {
     let allow_input = bool_field(msg, "allow_input")?;
     match msg.get("permissions") {
         Some(Value::String(s)) => normalize_screen_permission(Some(s), allow_input),
@@ -265,12 +265,12 @@ fn screen_permission_of(msg: &Value) -> Result<&'static str, EffectError> {
 // ---------------------------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CandKind {
+pub(super) enum CandKind {
     DirectLan,
     Tailscale,
 }
 
-type Cand = (SocketAddr, CandKind);
+pub(super) type Cand = (SocketAddr, CandKind);
 
 fn parse_peer_ip(raw: &str) -> Option<IpAddr> {
     let s = raw.trim();
@@ -314,7 +314,7 @@ pub(crate) fn merge_ips(first: Option<IpAddr>, more: Vec<IpAddr>) -> Vec<IpAddr>
 }
 
 /// Parses one role list strictly. Absent or `null` is empty; anything malformed fails closed.
-fn parse_candidate_list(msg: &Value, key: &str) -> Result<Vec<Cand>, EffectError> {
+pub(super) fn parse_candidate_list(msg: &Value, key: &str) -> Result<Vec<Cand>, EffectError> {
     let arr = match msg.get(key) {
         None | Some(Value::Null) => return Ok(Vec::new()),
         Some(Value::Array(arr)) => arr,
@@ -377,7 +377,7 @@ fn admit_candidates(raw: Vec<Cand>, allowed_ts: &[IpAddr]) -> Vec<Cand> {
 
 /// Appends a verified Tailscale candidate on the port of the first *kept* candidate, never on
 /// the port of a dropped one, and never colliding with the other role's list.
-fn synthesize_tailscale(kept: &mut Vec<Cand>, other: &[Cand], allowed_ts: &[IpAddr]) {
+pub(super) fn synthesize_tailscale(kept: &mut Vec<Cand>, other: &[Cand], allowed_ts: &[IpAddr]) {
     let has_ts = kept.iter().any(|(_, k)| *k == CandKind::Tailscale);
     let (Some(&ts_ip), Some(&(first, _))) = (allowed_ts.first(), kept.first()) else {
         return;
@@ -389,7 +389,7 @@ fn synthesize_tailscale(kept: &mut Vec<Cand>, other: &[Cand], allowed_ts: &[IpAd
     }
 }
 
-fn candidates_json(cands: &[Cand]) -> Value {
+pub(super) fn candidates_json(cands: &[Cand]) -> Value {
     let kind = |k: CandKind| {
         if k == CandKind::Tailscale {
             "tailscale"
