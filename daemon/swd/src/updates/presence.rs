@@ -120,6 +120,29 @@ impl ClientPresenceStore {
             .collect()
     }
 
+    /// Whether any thin client is registered: `fleet.converge.v1`'s last wave asks each one
+    /// to reload.
+    pub(crate) fn has_clients(&self) -> bool {
+        !self.lock().clients.is_empty()
+    }
+
+    /// Registers a thin client as `updates.client.register.v1` would (tests outside this
+    /// module).
+    #[cfg(test)]
+    pub(crate) fn register_test_client(&self, client_id: &str, now: Timestamp) {
+        self.register(
+            Registration {
+                client_id: client_id.to_owned(),
+                client_kind: "desktop".into(),
+                version: "v0.46.0".into(),
+                platform: "linux-amd64".into(),
+                update_driver: "self".into(),
+                api_version: None,
+            },
+            now,
+        );
+    }
+
     /// Marks every registered thin client to reload.
     pub(crate) fn reload_all(
         &self,

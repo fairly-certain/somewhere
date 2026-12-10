@@ -239,13 +239,15 @@ async fn verify_canary(
     trip_circuit_breaker(run, progress, 0, canary, &why).await
 }
 
-/// Whether any wave after the canary's would run: they must not advance past a canary whose
-/// release is not verified active.
-fn later_waves(plan: &WavePlan, canary: &str) -> bool {
+/// Whether any wave after the canary's would act: they must not advance past a canary whose
+/// release is not verified active. Wave 5 asks every registered client to reload onto the
+/// release, so a registered client is a later wave too.
+fn later_waves(plan: &WavePlan, canary: &str, clients: &ClientPresenceStore) -> bool {
     !plan.gateways.is_empty()
         || plan.hosts.iter().any(|h| h != canary)
         || !plan.bundles.is_empty()
         || !plan.sandboxes.is_empty()
+        || clients.has_clients()
 }
 
 async fn trip_circuit_breaker(
@@ -334,7 +336,7 @@ pub(crate) async fn execute_waves(
     // A canary that is only staged here gives no health signal before the later waves run:
     // they would advance past a release nothing has run yet.
     if let Some(canary) = &plan.canary_host
-        && later_waves(plan, canary)
+        && later_waves(plan, canary, clients)
         && executor.activates_after_run(canary).await
     {
         return Err(failed_err(
@@ -348,7 +350,7 @@ pub(crate) async fn execute_waves(
     // Wave 0: Canary host, verified active before any later wave runs.
     if let Some(canary) = &plan.canary_host {
         let detail = run_step(&run, &mut p, 0, canary, StepKind::Host(canary)).await?;
-        if later_waves(plan, canary) {
+        if later_waves(plan, canary, clients) {
             verify_canary(&run, &p, canary, detail).await?;
         }
     }
@@ -536,6 +538,29 @@ mod tests {
         .await
         .expect("this host alone converges");
         assert_eq!(report.activation["activation"], "scheduled_detached");
+        // Alone but with a connected client: Wave 5 would reload it before this host's
+        // release is verified active.
+        clients.register_test_client("desk-1", w.clock.now());
+        let mut client_ctx = ctx.clone();
+        client_ctx.run = "op_client_canary".into();
+        let launched = w.launcher.launched.lock().unwrap().len();
+        let err = execute_waves(
+            &w.executor,
+            &state,
+            &clients,
+            clock,
+            &client_ctx,
+            &plan("local", vec!["local".into()]),
+        )
+        .await
+        .expect_err("a connected client is a later wave");
+        assert_eq!(err.reason, reason::SW_CONVERGE_LOCAL_CANARY_UNVERIFIED);
+        assert_eq!(
+            w.launcher.launched.lock().unwrap().len(),
+            launched,
+            "refused before any wave: no activation was scheduled and no client reloaded"
+        );
+        let clients = Arc::new(ClientPresenceStore::new(sw_contract::CONTRACT_VERSION));
         // A peer canary whose row advertises the staged release as running releases the
         // later waves.
         w.dispatch.views.lock().unwrap().insert(
