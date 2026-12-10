@@ -3,6 +3,7 @@
 //! wake-on-reconnect, full-jitter backoff over injectable `Clock`, and circuit-breaking
 //! auto-rollback with verbatim `fleet.converge.halted` evidence & notification.
 
+mod checks;
 pub mod context;
 pub mod deferred;
 mod describe;

@@ -405,4 +405,7 @@ pub(crate) mod fakes;
 mod tests;
 
 #[cfg(test)]
+mod tests_activation;
+
+#[cfg(test)]
 mod tests_lifecycle;

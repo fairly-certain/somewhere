@@ -23,10 +23,11 @@ use crate::modules::{self, Modules, ProcessKey, Running};
 use crate::provider::Providers;
 use crate::scope::Ceilings;
 use crate::upgrade_commit::{CommitContext, CommittedGeneration, commit_generation_transactional};
+use crate::upgrade_rollback::stage_rollback;
 pub(crate) use crate::upgrade_stage::register_modules;
 use crate::upgrade_stage::{
-    StagingDir, drain_old, failed, lookup_modules, rolled_back_error, stage_rollback,
-    submit_upgrade_start, verify_fetched_and_stage,
+    StagingDir, drain_old, failed, lookup_modules, rolled_back_error, submit_upgrade_start,
+    verify_fetched_and_stage,
 };
 use crate::{ExtensionError, KillGroup, Now};
 

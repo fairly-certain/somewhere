@@ -63,6 +63,7 @@ pub mod signature;
 mod startup;
 pub mod upgrade;
 mod upgrade_commit;
+mod upgrade_rollback;
 mod upgrade_stage;
 
 pub use hints::HINTS;
