@@ -408,6 +408,14 @@ impl ConvergenceExecutor for LiveConvergenceExecutor {
             })
         })
     }
+
+    fn has_in_flight_activations(&self) -> bool {
+        !self.activations.in_flight().is_empty()
+    }
+
+    fn reconcile_activations_now(&self) -> Value {
+        self.reconcile_activations()
+    }
 }
 
 #[cfg(test)]

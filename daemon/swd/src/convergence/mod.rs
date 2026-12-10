@@ -10,6 +10,7 @@ mod describe;
 mod guard;
 pub mod handlers;
 pub mod live;
+pub mod peer_release;
 pub mod reconnect;
 pub mod waves;
 
@@ -226,6 +227,16 @@ pub trait ConvergenceExecutor: Send + Sync + std::fmt::Debug {
     /// crash) and reconciles its detached activations again. Answers what it did.
     fn recover(&self) -> EffectFuture<'_, Value> {
         Box::pin(async { Value::Null })
+    }
+
+    /// Whether detached local activations are still in flight waiting for updater exit.
+    fn has_in_flight_activations(&self) -> bool {
+        false
+    }
+
+    /// Re-checks in-flight detached activations against the current release and updater log.
+    fn reconcile_activations_now(&self) -> Value {
+        Value::Null
     }
 
     /// Runs when a wave halts or a step times out: the live executor cancels the children of

@@ -93,6 +93,7 @@ pub struct ConvergenceState {
     deferred_path: Mutex<Option<PathBuf>>,
     pending_halts: Mutex<Vec<StepContext>>,
     halt_requested: tokio::sync::Notify,
+    peer_release: Mutex<Option<super::peer_release::PeerReleasePublisher>>,
 }
 
 impl ConvergenceState {
@@ -133,6 +134,20 @@ impl ConvergenceState {
             .evidence_path
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = path;
+    }
+
+    pub(crate) fn set_peer_release(&self, publisher: super::peer_release::PeerReleasePublisher) {
+        *self
+            .peer_release
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(publisher);
+    }
+
+    pub(crate) fn peer_release(&self) -> Option<super::peer_release::PeerReleasePublisher> {
+        self.peer_release
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// Writes the deferred targets to disk when the state is durable.

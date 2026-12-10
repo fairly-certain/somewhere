@@ -5,11 +5,15 @@
 //! quarantine first.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
+use jiff::SignedDuration;
 use serde_json::Value;
+use sw_compute::Clock;
 use sw_core::Daemon;
 use sw_kernel::{Budget, ViewRequest};
 
+use super::peer_release::PeerReleasePublisher;
 use super::{ConvergenceState, Woke};
 use crate::updates::ConvergenceHooks;
 
@@ -87,13 +91,29 @@ pub(crate) async fn wake_waiting(hooks: &ConvergenceHooks, state: &ConvergenceSt
     }
 }
 
-/// Follows `daemon` until it stops, replaying deferred targets when a peer reconnects.
-pub async fn run(hooks: ConvergenceHooks, daemon: Daemon) {
+/// Poll cadence while a local detached activation or `update-state.json` apply is in flight.
+const ACTIVATION_POLL_INTERVAL: SignedDuration = SignedDuration::from_secs(2);
+
+async fn wait_activation_poll(armed: bool, clock: &Arc<dyn Clock>) {
+    if armed {
+        clock.sleep(ACTIVATION_POLL_INTERVAL).await;
+    } else {
+        std::future::pending::<()>().await;
+    }
+}
+
+/// Follows `daemon` until it stops, replaying deferred targets when a peer reconnects and
+/// reconciling in-flight local activations so `PeerClaim` v2 advertises verified digests.
+pub async fn run(hooks: ConvergenceHooks, daemon: Daemon, clock: Arc<dyn Clock>) {
     // Children a run left behind when the driver aborted it or the daemon stopped are
     // cancelled before anything else converges.
     let recovered = hooks.executor.recover().await;
     if !recovered.is_null() {
         tracing::info!(%recovered, "fleet.converge: recovered at start");
+    }
+    let peer_release = hooks.state.peer_release();
+    if let Some(publisher) = &peer_release {
+        publisher.publish();
     }
     let state = hooks.state.clone();
     let mut changes = daemon.feed().changes();
@@ -108,6 +128,10 @@ pub async fn run(hooks: ConvergenceHooks, daemon: Daemon) {
                 wake_waiting(&hooks, &state).await;
             }
         }
+        let poll_armed = hooks.executor.has_in_flight_activations()
+            || peer_release
+                .as_ref()
+                .is_some_and(PeerReleasePublisher::has_pending_update_state);
         // A run stopped before it returned (the driver aborted or cancelled it) queued its
         // halt: it is run here, under this daemon-owned task.
         tokio::select! {
@@ -118,6 +142,15 @@ pub async fn run(hooks: ConvergenceHooks, daemon: Daemon) {
             }
             () = state.halt_requested() => {
                 state.run_pending_halts(hooks.executor.as_ref()).await;
+            }
+            () = wait_activation_poll(poll_armed, &clock) => {
+                let settled = hooks.executor.reconcile_activations_now();
+                if settled.as_array().is_some_and(|rows| !rows.is_empty()) {
+                    tracing::info!(%settled, "fleet.converge: reconciled detached activation");
+                }
+                if let Some(publisher) = &peer_release {
+                    publisher.publish();
+                }
             }
         }
     }

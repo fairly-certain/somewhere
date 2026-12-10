@@ -604,6 +604,7 @@ fn compose(
         // The catalogue Views, which a replica folds whether or not this daemon runs machines.
         catalogue::views()?,
     ));
+    crate::convergence::peer_release::attach(&convergence.state, &federation, paths, config);
     web_proxy.attach_peer_dialer(Arc::new(crate::web_proxy::FederationPeerDialer(
         federation.clone(),
     )));
@@ -1018,10 +1019,12 @@ async fn lifetime(
     if let Some(b) = serving.brokered {
         background.spawn(b.run(daemon.clone()));
     }
-    // Wake-on-reconnect replays the targets fleet.converge.v1 deferred, as peers answer again.
+    // Wake-on-reconnect replays the targets fleet.converge.v1 deferred, as peers answer again,
+    // and reconciles in-flight detached activations to publish verified PeerClaim v2 digests.
     background.spawn(crate::convergence::reconnect::run(
         serving.convergence,
         daemon.clone(),
+        clock.clone(),
     ));
     bundles::restore_and_start(&daemon, reads.extensions).await;
     startup_intents::spawn(&mut background, serving.startup_intents, &daemon, recovery);
