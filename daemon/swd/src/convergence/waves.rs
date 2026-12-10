@@ -178,8 +178,10 @@ async fn run_step(
             return Ok(());
         }
         TargetOutcome::DeferredOffline { reason: why } if plan.defer_offline => {
+            // Held until the run settles: no reconnect may replay it (or finish the run)
+            // while the run still executes.
             let item = DeferredTarget {
-                key: format!("{wave}:{target}"),
+                key: DeferredTarget::key_of(&run.ctx.run, wave, target),
                 wave: wave.to_owned(),
                 target: target.to_owned(),
                 target_version: plan.target_version.clone(),
@@ -188,6 +190,9 @@ async fn run_step(
                 reason: why,
                 deferred_at: run.clock.now(),
                 step: Some(run.ctx.persisted()),
+                run: run.ctx.run.clone(),
+                held: true,
+                executor: run.executor.executor_kind().to_owned(),
             };
             match run.state.defer(item.clone()) {
                 Ok(()) => {
@@ -222,9 +227,12 @@ async fn trip_circuit_breaker(
         .executor
         .rollback_target(&step_ctx, wave, target, target_version)
         .await;
-    // Children still running (a step past its bound, an ask) are withdrawn, and an
-    // activation staged for the run is discarded.
+    // Children still running (a step past its bound, an ask) are withdrawn, an activation
+    // staged for the run is discarded, and the run's held deferrals are dropped.
     let halted = run.executor.halt(run.ctx).await;
+    if let Err(e) = run.state.discard_run(&run.ctx.run) {
+        tracing::warn!(%e, "fleet.converge: a halted run's deferrals were not discarded");
+    }
     let (rollback_ok, rollback_detail) = match rollback {
         Ok(()) => (true, "rolled back cleanly".to_owned()),
         Err(detail) => (false, detail),
@@ -347,6 +355,15 @@ pub(crate) async fn execute_waves(
             ),
         ));
     }
+    // The run settled successfully: its deferrals may now be replayed on reconnect.
+    state.publish_run(&ctx.run).map_err(|e| {
+        failed_err(
+            reason::SW_CONVERGE_STATE_UNWRITTEN,
+            format!(
+                "every wave converged, but its deferred targets were not published for wake on reconnect ({e}); converge them again"
+            ),
+        )
+    })?;
 
     Ok(WaveExecutionReport {
         target_version: plan.target_version.clone(),
@@ -413,11 +430,59 @@ mod tests {
         assert_eq!(
             woke,
             vec![(
-                "hosts_bundles:host-3".to_owned(),
+                DeferredTarget::key_of(&ctx.run, "hosts_bundles", "host-3"),
                 crate::convergence::Woke::Converged
             )]
         );
         assert!(state.deferred_list().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_halted_runs_deferrals_are_dropped_and_never_replayed() {
+        let w = world(
+            FakeDispatch::default()
+                .with_peer("host-2", "dmn_peer2")
+                .with_peer("host-3", "dmn_peer3"),
+        );
+        w.dispatch.script(
+            sw_names::HOST_UPGRADE_V1,
+            "dmn_peer2",
+            vec![Dispatched::Unreachable {
+                message: "asleep".into(),
+            }],
+        );
+        w.dispatch.script(
+            sw_names::HOST_UPGRADE_V1,
+            "dmn_peer3",
+            vec![Dispatched::Failed {
+                reason: "SW_UPDATE_HEALTH_GATE_FAILED".into(),
+                message: "unhealthy".into(),
+            }],
+        );
+        let state = ConvergenceState::new();
+        let clients = Arc::new(ClientPresenceStore::new(sw_contract::CONTRACT_VERSION));
+        let plan = WavePlan {
+            target_version: "v0.47.0".into(),
+            manifest_digest: None,
+            canary_host: None,
+            gateways: Vec::new(),
+            hosts: vec!["host-2".into(), "host-3".into()],
+            bundles: Vec::new(),
+            sandboxes: Vec::new(),
+            batch_size: 2,
+            defer_offline: true,
+            max_retries: 0,
+        };
+        let clock: &dyn Clock = w.clock.as_ref();
+        let ctx = crate::convergence::context::test_context();
+        execute_waves(&w.executor, &state, &clients, clock, &ctx, &plan)
+            .await
+            .expect_err("host-3 halts the run");
+        assert!(
+            state.deferred_list().is_empty(),
+            "host-2's deferral was held and is dropped with the halt"
+        );
+        assert!(state.waiting_targets().is_empty());
     }
 
     #[tokio::test]

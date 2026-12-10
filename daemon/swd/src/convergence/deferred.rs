@@ -5,6 +5,15 @@
 //! which the daemon's reconnect watcher calls on a `peers` View change). Every replay first
 //! reads the [`QuarantineStore`]: a release quarantined since it was deferred is never
 //! replayed, and the target stays deferred with the quarantine named.
+//!
+//! A record is keyed by its run, wave and target ([`DeferredTarget::key_of`]), so a newer run's
+//! deferral of the same target is never overwritten or removed by an older one's replay. A
+//! run's deferrals are written `held` while it executes, so no replay can act on them (or
+//! finish the run) before it settles: the run publishes them when it succeeds
+//! ([`ConvergenceState::publish_run`]) and discards them when it halts
+//! ([`ConvergenceState::discard_run`]). A record names the executor kind that deferred it, and
+//! only an executor of that kind replays it: a simulated executor never consumes a live
+//! deferral.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -30,9 +39,36 @@ pub struct DeferredTarget {
     pub wake_on_reconnect: bool,
     pub reason: String,
     pub deferred_at: Timestamp,
-    /// The run's caller and channel ([`StepContext::persisted`]), so a replay acts for them.
+    /// The run's caller, delegation and channel ([`StepContext::persisted`]), so a replay
+    /// acts for them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub step: Option<Value>,
+    /// The run that deferred it; a record written before runs were named has none.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub run: String,
+    /// Written while its run still executes: not replayed until the run settles and
+    /// publishes it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub held: bool,
+    /// The executor kind that deferred it (`live`, `simulated`); only that kind replays it.
+    /// A record written before kinds were named is a live one.
+    #[serde(default = "live_kind")]
+    pub executor: String,
+}
+
+fn live_kind() -> String {
+    "live".to_owned()
+}
+
+impl DeferredTarget {
+    /// The record key of `target` in `run`'s `wave`.
+    pub fn key_of(run: &str, wave: &str, target: &str) -> String {
+        format!("{run}/{wave}:{}", target.to_ascii_lowercase())
+    }
+
+    fn replayable(&self) -> bool {
+        self.wake_on_reconnect && !self.held
+    }
 }
 
 /// What a wake did with one deferred target.
@@ -129,14 +165,14 @@ impl ConvergenceState {
             .collect()
     }
 
-    /// The names of the targets waiting on a reconnect.
+    /// The names of the targets waiting on a reconnect: a held record waits on its run.
     pub fn waiting_targets(&self) -> Vec<String> {
         let mut names: Vec<String> = self
             .deferred
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .values()
-            .filter(|d| d.wake_on_reconnect)
+            .filter(|d| d.replayable())
             .map(|d| d.target.clone())
             .collect();
         names.sort();
@@ -144,10 +180,43 @@ impl ConvergenceState {
         names
     }
 
-    fn settle(&self, key: &str) -> Result<(), String> {
+    /// Makes `run`'s held deferrals replayable, now that the run settled successfully.
+    pub fn publish_run(&self, run: &str) -> Result<(), String> {
         let mut guard = self.deferred.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.remove(key);
+        let mut changed = false;
+        for item in guard.values_mut().filter(|d| d.held && d.run == run) {
+            item.held = false;
+            changed = true;
+        }
+        if changed {
+            self.persist(&guard)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Drops `run`'s held deferrals: the run halted, so nothing of it is replayed.
+    pub fn discard_run(&self, run: &str) -> Result<(), String> {
+        let mut guard = self.deferred.lock().unwrap_or_else(PoisonError::into_inner);
+        let before = guard.len();
+        guard.retain(|_, d| !(d.held && d.run == run));
+        if guard.len() == before {
+            return Ok(());
+        }
         self.persist(&guard)
+    }
+
+    /// Removes exactly the record that was replayed: the same key, run and deferral time, so
+    /// a newer deferral written since is kept.
+    fn settle(&self, replayed: &DeferredTarget) -> Result<(), String> {
+        let mut guard = self.deferred.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard.get(&replayed.key).is_some_and(|held| {
+            held.run == replayed.run && held.deferred_at == replayed.deferred_at
+        }) {
+            guard.remove(&replayed.key);
+            return self.persist(&guard);
+        }
+        Ok(())
     }
 
     pub fn halted_evidence(&self) -> Vec<Value> {
@@ -186,25 +255,28 @@ impl ConvergenceState {
         }
     }
 
-    /// Replays the deferred `wake_on_reconnect` targets named `target_name` now that it
-    /// answers again. Each replay first reads `quarantines`: a quarantined release is never
-    /// replayed. A converged target is no longer deferred; any other stays.
+    /// Replays the published `wake_on_reconnect` targets named `target_name` that
+    /// `executor`'s kind deferred, now that it answers again. Each replay first reads
+    /// `quarantines`: a quarantined release is never replayed. A converged target is no
+    /// longer deferred, and only its own staged activation is started; any other stays.
     pub async fn wake_reconnected(
         &self,
         executor: &dyn ConvergenceExecutor,
         quarantines: &QuarantineStore,
         target_name: &str,
     ) -> Vec<(String, Woke)> {
+        let kind = executor.executor_kind();
         let matching: Vec<DeferredTarget> = self
             .deferred
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .values()
-            .filter(|d| d.wake_on_reconnect && d.target.eq_ignore_ascii_case(target_name))
+            .filter(|d| {
+                d.replayable() && d.executor == kind && d.target.eq_ignore_ascii_case(target_name)
+            })
             .cloned()
             .collect();
         let mut results = Vec::new();
-        let mut converged_in: Option<StepContext> = None;
         // The durable store is the authority: read again before any replay, failing closed.
         let durable = quarantines.reload();
         for item in matching {
@@ -238,6 +310,22 @@ impl ConvergenceState {
                 ));
                 continue;
             };
+            // A grant that ended is never widened to the principal acting alone; one revoked
+            // before its expiry is refused where the replay is admitted (here, and by the
+            // federation proxy for a peer).
+            if executor
+                .now()
+                .is_some_and(|now| ctx.delegation_expired(now))
+            {
+                results.push((
+                    item.key,
+                    Woke::StillDeferred(format!(
+                        "the grant {} acted under has expired; grant the run again, then converge the target",
+                        ctx.principal
+                    )),
+                ));
+                continue;
+            }
             let digest = item.manifest_digest.as_deref();
             let (target, version) = (item.target.as_str(), item.target_version.as_str());
             let outcome = match item.wave.as_str() {
@@ -262,9 +350,12 @@ impl ConvergenceState {
                 },
             };
             let woke = match outcome {
-                TargetOutcome::Succeeded { .. } => match self.settle(&item.key) {
+                TargetOutcome::Succeeded { .. } => match self.settle(&item) {
                     Ok(()) => {
-                        converged_in = Some(ctx);
+                        // Only this target's own staged activation starts: the rest of its
+                        // run, and its rollback records, are not this replay's.
+                        let finished = executor.finish_target(&ctx, target).await;
+                        tracing::info!(target_name, %finished, "fleet.converge: wake-on-reconnect replay finished");
                         Woke::Converged
                     }
                     Err(e) => Woke::StillDeferred(format!(
@@ -281,11 +372,6 @@ impl ConvergenceState {
             };
             results.push((item.key, woke));
         }
-        if let Some(ctx) = converged_in {
-            // A replayed local host was staged; its detached activation starts now.
-            let finished = executor.finish(&ctx).await;
-            tracing::info!(target_name, %finished, "fleet.converge: wake-on-reconnect replay finished");
-        }
         results
     }
 }
@@ -300,7 +386,7 @@ mod tests {
 
     fn deferred(target: &str, version: &str, step: Option<Value>) -> DeferredTarget {
         DeferredTarget {
-            key: format!("hosts_bundles:{target}"),
+            key: DeferredTarget::key_of("op_test_run", "hosts_bundles", target),
             wave: "hosts_bundles".into(),
             target: target.into(),
             target_version: version.into(),
@@ -309,6 +395,9 @@ mod tests {
             reason: "asleep".into(),
             deferred_at: t0(),
             step,
+            run: "op_test_run".into(),
+            held: false,
+            executor: "live".into(),
         }
     }
 
@@ -329,7 +418,13 @@ mod tests {
         let woke = state
             .wake_reconnected(&w.executor, &w.quarantines, "host-3")
             .await;
-        assert_eq!(woke, vec![("hosts_bundles:host-3".into(), Woke::Converged)]);
+        assert_eq!(
+            woke,
+            vec![(
+                DeferredTarget::key_of("op_test_run", "hosts_bundles", "host-3"),
+                Woke::Converged
+            )]
+        );
         let calls = w.dispatch.calls_to(sw_names::HOST_UPGRADE_V1);
         assert_eq!(calls[0].ctx.principal, caller.principal);
         assert_eq!(
@@ -372,7 +467,7 @@ mod tests {
         assert_eq!(
             woke,
             vec![(
-                "hosts_bundles:host-3".into(),
+                DeferredTarget::key_of("op_test_run", "hosts_bundles", "host-3"),
                 Woke::Quarantined("halted at canary".into())
             )]
         );
@@ -486,6 +581,161 @@ mod tests {
             .await;
         assert!(matches!(&woke[0].1, Woke::StillDeferred(why) if why.contains("no caller")));
         assert_eq!(state.deferred_list().len(), 2);
+    }
+
+    fn of_run(run: &str, target: &str, held: bool) -> DeferredTarget {
+        let mut ctx = test_context();
+        ctx.run = run.into();
+        DeferredTarget {
+            key: DeferredTarget::key_of(run, "hosts_bundles", target),
+            run: run.into(),
+            held,
+            step: Some(ctx.persisted()),
+            ..deferred(target, "v0.47.0", None)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_running_runs_deferral_is_held_until_it_settles() {
+        let state = ConvergenceState::new();
+        state.defer(of_run("op_a", "host-3", true)).unwrap();
+        assert!(
+            state.waiting_targets().is_empty(),
+            "a held deferral waits on its run"
+        );
+        let w = world(FakeDispatch::default().with_peer("host-3", "dmn_peer3"));
+        assert!(
+            state
+                .wake_reconnected(&w.executor, &w.quarantines, "host-3")
+                .await
+                .is_empty()
+        );
+        assert!(w.dispatch.calls().is_empty(), "nothing replayed mid-run");
+
+        state.publish_run("op_a").unwrap();
+        assert_eq!(state.waiting_targets(), vec!["host-3"]);
+
+        state.defer(of_run("op_b", "host-4", true)).unwrap();
+        state.discard_run("op_b").unwrap();
+        assert_eq!(
+            state.deferred_list().len(),
+            1,
+            "a halted run's held deferral is dropped, a published one kept"
+        );
+        state.discard_run("op_a").unwrap();
+        assert_eq!(state.deferred_list().len(), 1, "a published one is kept");
+    }
+
+    #[tokio::test]
+    async fn a_replay_finishes_only_its_own_target_and_keeps_newer_deferrals() {
+        let w = world(FakeDispatch::default().with_peer("host-3", "dmn_peer3"));
+        // The same run staged this host, which has not been activated yet.
+        let mut run = test_context();
+        run.run = "op_a".into();
+        let staged = w
+            .executor
+            .upgrade_host(&run.step("canary", 0), "local", "v0.47.0", None, false)
+            .await;
+        assert!(
+            matches!(staged, TargetOutcome::Succeeded { .. }),
+            "{staged:?}"
+        );
+
+        let state = ConvergenceState::new();
+        state.defer(of_run("op_a", "host-3", false)).unwrap();
+        // A newer run deferred the same target and still runs.
+        state.defer(of_run("op_b", "host-3", true)).unwrap();
+        let woke = state
+            .wake_reconnected(&w.executor, &w.quarantines, "host-3")
+            .await;
+        assert_eq!(
+            woke,
+            vec![(
+                DeferredTarget::key_of("op_a", "hosts_bundles", "host-3"),
+                Woke::Converged
+            )]
+        );
+        assert!(
+            w.launcher.launched.lock().unwrap().is_empty(),
+            "the replay never launches the rest of its run's activations"
+        );
+        assert_eq!(
+            w.executor
+                .pending_activation("op_a", "local")
+                .unwrap()
+                .state,
+            "staged_pending_activation"
+        );
+        let left = state.deferred_list();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].run, "op_b", "the newer deferral is kept");
+    }
+
+    #[tokio::test]
+    async fn a_simulated_executor_never_consumes_a_live_deferral() {
+        let state = ConvergenceState::new();
+        state.defer(of_run("op_a", "host-3", false)).unwrap();
+        let simulated = crate::convergence::DefaultConvergenceExecutor {
+            experimental_enabled: true,
+        };
+        let quarantines = QuarantineStore::new();
+        assert!(
+            state
+                .wake_reconnected(&simulated, &quarantines, "host-3")
+                .await
+                .is_empty()
+        );
+        assert_eq!(state.deferred_list().len(), 1, "the live deferral is kept");
+        // A record from before kinds were named reads as live.
+        let old: DeferredTarget = serde_json::from_value(serde_json::json!({
+            "key": "hosts_bundles:host-3", "wave": "hosts_bundles", "target": "host-3",
+            "target_version": "v0.47.0", "wake_on_reconnect": true, "reason": "asleep",
+            "deferred_at": t0(),
+        }))
+        .unwrap();
+        assert_eq!(old.executor, "live");
+        assert!(!old.held);
+    }
+
+    #[tokio::test]
+    async fn a_replay_under_an_expired_grant_stays_deferred() {
+        let mut ctx = test_context();
+        ctx.principal = sw_kernel::Principal::Agent {
+            harness: "claude".into(),
+            run: "run-1".into(),
+        };
+        ctx.delegation = Some(sw_kernel::Delegation {
+            for_person: sw_kernel::Principal::Person("example@local".into()),
+            ceiling: "converge".into(),
+            expires: "2026-12-10T10:00:00Z".parse().unwrap(),
+            granted_by: sw_kernel::DecisionId::from_parts(t0(), 7),
+            proxy: None,
+            compute_allowance: None,
+        });
+        let state = ConvergenceState::new();
+        let item = deferred("host-3", "v0.47.0", Some(ctx.persisted()));
+        state.defer(item.clone()).unwrap();
+        let w = world(FakeDispatch::default().with_peer("host-3", "dmn_peer3"));
+        // While the grant is in force the replay carries it.
+        let woke = state
+            .wake_reconnected(&w.executor, &w.quarantines, "host-3")
+            .await;
+        assert_eq!(woke[0].1, Woke::Converged);
+        let calls = w.dispatch.calls_to(sw_names::HOST_UPGRADE_V1);
+        assert_eq!(calls[0].ctx.delegation, ctx.delegation);
+
+        // Once it ended, the replay is refused rather than run as the agent alone.
+        state.defer(item).unwrap();
+        w.clock.set("2026-12-10T10:00:00Z".parse().unwrap());
+        let woke = state
+            .wake_reconnected(&w.executor, &w.quarantines, "host-3")
+            .await;
+        assert!(
+            matches!(&woke[0].1, Woke::StillDeferred(why) if why.contains("expired")),
+            "{woke:?}"
+        );
+        assert_eq!(w.dispatch.calls_to(sw_names::HOST_UPGRADE_V1).len(), 1);
+        assert_eq!(state.deferred_list().len(), 1);
     }
 
     #[test]

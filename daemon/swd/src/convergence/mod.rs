@@ -164,6 +164,23 @@ pub trait ConvergenceExecutor: Send + Sync + std::fmt::Debug {
         Box::pin(async { None })
     }
 
+    /// Runs when a deferred `target` of `ctx`'s run converged on reconnect: the live executor
+    /// starts only that target's staged activation and leaves the rest of the run (its other
+    /// activations and rollback records) alone. Answers what it scheduled.
+    fn finish_target<'a>(
+        &'a self,
+        ctx: &'a StepContext,
+        target: &'a str,
+    ) -> EffectFuture<'a, Value> {
+        let _ = (ctx, target);
+        Box::pin(async { Value::Null })
+    }
+
+    /// The executor's clock, when it has one: a replay refuses a grant that ended by it.
+    fn now(&self) -> Option<jiff::Timestamp> {
+        None
+    }
+
     /// Runs when a wave halts or a step times out: the live executor cancels the children of
     /// `ctx`'s Operation still running, and drops a local activation it staged for the run.
     /// Answers what it cancelled.

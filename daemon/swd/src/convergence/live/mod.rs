@@ -349,7 +349,19 @@ impl ConvergenceExecutor for LiveConvergenceExecutor {
     }
 
     fn finish<'a>(&'a self, ctx: &'a StepContext) -> EffectFuture<'a, Value> {
-        Box::pin(self.finish_run(ctx))
+        Box::pin(self.finish_run(ctx, None))
+    }
+
+    fn finish_target<'a>(
+        &'a self,
+        ctx: &'a StepContext,
+        target: &'a str,
+    ) -> EffectFuture<'a, Value> {
+        Box::pin(self.finish_run(ctx, Some(target)))
+    }
+
+    fn now(&self) -> Option<jiff::Timestamp> {
+        Some(self.clock.now())
     }
 
     fn halt<'a>(&'a self, ctx: &'a StepContext) -> EffectFuture<'a, Value> {

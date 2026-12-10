@@ -133,28 +133,46 @@ impl StepContext {
         format!("{head}{tail}")
     }
 
-    /// The members a deferred target keeps to replay this step after a restart, without the
-    /// delegation, whose grant may have ended by then: a replay under a delegated run is
-    /// refused until the run is granted again.
+    /// The members a deferred target keeps to replay this step after a restart, the
+    /// caller's delegation among them: a replay is admitted (here, and by the federation
+    /// proxy) only while that grant is still in force, and is refused once it expired or was
+    /// revoked, never widened to the principal acting alone.
     pub fn persisted(&self) -> Value {
-        serde_json::json!({
+        let mut persisted = serde_json::json!({
             "run": self.run,
             "principal": self.principal.to_string(),
             "context": self.context.as_str(),
             "channel": self.channel,
-        })
+        });
+        if let Some(delegation) = &self.delegation
+            && let Ok(d) = serde_json::to_value(delegation)
+        {
+            persisted["delegation"] = d;
+        }
+        persisted
+    }
+
+    /// Whether the delegation this context acts under has expired at `now`.
+    pub fn delegation_expired(&self, now: jiff::Timestamp) -> bool {
+        self.delegation.as_ref().is_some_and(|d| d.expires <= now)
     }
 
     /// The context a persisted step replays in: a root (no parent) under its run's caller.
+    /// A delegation that no longer reads is no context at all: the replay is refused rather
+    /// than run as the principal without it.
     pub fn replayed(persisted: &Value, wave: &str) -> Option<Self> {
         let text = |k: &str| persisted.get(k).and_then(Value::as_str);
         let principal = text("principal")?.parse::<Principal>().ok()?;
         let context = ContextId::new(text("context")?).ok()?;
+        let delegation = match persisted.get("delegation").filter(|d| !d.is_null()) {
+            None => None,
+            Some(d) => Some(serde_json::from_value::<Delegation>(d.clone()).ok()?),
+        };
         Some(Self {
             parent: None,
             run: text("run")?.to_owned(),
             principal,
-            delegation: None,
+            delegation,
             context,
             channel: text("channel").map(str::to_owned),
             wave: wave.to_owned(),
@@ -218,5 +236,38 @@ mod tests {
         assert_eq!(back.channel.as_deref(), Some("beta"));
         assert_eq!(back.wave, "sandboxes");
         assert!(StepContext::replayed(&serde_json::json!({}), "x").is_none());
+    }
+
+    #[test]
+    fn a_persisted_step_keeps_its_callers_delegation_and_knows_when_it_ends() {
+        let at = |s: &str| s.parse::<jiff::Timestamp>().unwrap();
+        let mut ctx = test_context();
+        ctx.principal = Principal::Agent {
+            harness: "claude".into(),
+            run: "run-1".into(),
+        };
+        ctx.delegation = Some(Delegation {
+            for_person: Principal::Person("example@local".into()),
+            ceiling: "converge".into(),
+            expires: at("2026-12-10T10:00:00Z"),
+            granted_by: sw_kernel::DecisionId::from_parts(at("2026-12-10T09:00:00Z"), 7),
+            proxy: None,
+            compute_allowance: None,
+        });
+        let back = StepContext::replayed(&ctx.persisted(), "hosts_bundles").expect("replays");
+        assert_eq!(back.principal, ctx.principal);
+        assert_eq!(
+            back.delegation, ctx.delegation,
+            "the grant travels with the replay"
+        );
+        assert!(!back.delegation_expired(at("2026-12-10T09:30:00Z")));
+        assert!(back.delegation_expired(at("2026-12-10T10:00:00Z")));
+
+        let mut broken = ctx.persisted();
+        broken["delegation"] = serde_json::json!({"kind": "nonsense"});
+        assert!(
+            StepContext::replayed(&broken, "x").is_none(),
+            "an unreadable grant never replays as the bare principal"
+        );
     }
 }

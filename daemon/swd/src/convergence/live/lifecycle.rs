@@ -232,11 +232,19 @@ impl LiveConvergenceExecutor {
     }
 
     /// Launches the detached activation of every release this run staged here, now that its
-    /// steps all succeeded, and clears the run's rollback records.
-    pub(super) async fn finish_run(&self, ctx: &StepContext) -> Value {
+    /// steps all succeeded, and clears the run's rollback records. With `only`, the replay of
+    /// one deferred target: only that target's activation and records, never the rest of
+    /// the run's.
+    pub(super) async fn finish_run(&self, ctx: &StepContext, only: Option<&str>) -> Value {
         let mut activations = Vec::new();
         let mut failed = false;
-        for pending in self.activations.staged_in(&ctx.run) {
+        let ours = |target: &str| only.is_none_or(|t| t.eq_ignore_ascii_case(target));
+        for pending in self
+            .activations
+            .staged_in(&ctx.run)
+            .into_iter()
+            .filter(|p| ours(&p.target))
+        {
             let log = self.activations.log_path(&ctx.run);
             let unit = format!(
                 "sw-activate-{}",
@@ -274,6 +282,7 @@ impl LiveConvergenceExecutor {
         if !failed {
             for applied in self.journal.list() {
                 if applied.run == ctx.run
+                    && ours(&applied.target)
                     && let Err(e) =
                         self.journal
                             .compensated(&applied.run, &applied.wave, &applied.target)
