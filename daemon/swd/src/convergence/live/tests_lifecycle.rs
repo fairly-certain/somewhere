@@ -272,7 +272,7 @@ async fn rollback_discards_only_this_runs_staged_release_and_reports_failures() 
         sw_names::RELEASE_QUARANTINE_V1,
         "v0.48.0",
         vec![Dispatched::Failed {
-            reason: "SW_POLICY_DENIED".into(),
+            reason: reason::SW_CONVERGE_ARGUMENTS.as_str().into(),
             message: "no".into(),
         }],
     );
