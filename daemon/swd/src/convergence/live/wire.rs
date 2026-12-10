@@ -19,7 +19,12 @@ pub(crate) fn resolve_in(rows: &[Value], target: &str) -> Option<Route> {
         return None;
     }
     for row in rows {
-        let peer = row.get("current").unwrap_or(row);
+        // The kernel's row keeps the peer under `current.peer` (the transport unwraps it for
+        // clients); an unwrapped row is read as it is.
+        let peer = row
+            .pointer("/current/peer")
+            .or_else(|| row.get("current"))
+            .unwrap_or(row);
         let text = |k: &str| peer.get(k).and_then(Value::as_str).unwrap_or_default();
         let host = text("address")
             .split([':', '.'])
@@ -200,7 +205,21 @@ mod tests {
             json!({"key": "dmn_a", "current": {"daemon": "dmn_a", "display_name": "Studio", "address": "studio.tail1234.ts.net:7443"}}),
             json!({"key": "dmn_r", "current": {"daemon": "dmn_r", "display_name": "old", "revoked_at": "2026-12-01T00:00:00Z"}}),
             json!({"key": "quarantine:n:dmn_a", "current": {"daemon": "dmn_q", "display_name": "evil", "quarantined": {"presented": "x"}}}),
+            json!({"key": "dmn_k", "current": {"peer": {"daemon": "dmn_k", "display_name": "forge-k.fake.ts.net", "address": "forge-k.fake.ts.net"}}}),
         ];
+        assert_eq!(
+            resolve_in(&rows, "dmn_k"),
+            Some(Route::Peer {
+                daemon: "dmn_k".into()
+            }),
+            "a kernel row nests the peer under current.peer"
+        );
+        assert_eq!(
+            resolve_in(&rows, "forge-k"),
+            Some(Route::Peer {
+                daemon: "dmn_k".into()
+            })
+        );
         assert_eq!(resolve_in(&rows, "ws-1"), Some(Route::Local));
         let peer = Some(Route::Peer {
             daemon: "dmn_a".into(),

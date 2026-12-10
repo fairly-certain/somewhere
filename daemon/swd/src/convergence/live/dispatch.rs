@@ -94,8 +94,10 @@ impl DaemonDispatch {
         let Some(daemon) = self.daemon.get() else {
             return Vec::new();
         };
+        // The catalogue serves the federation's Views (`peers`) and replicated rows
+        // (`machines`), as the transport does; without one it is the kernel's View.
         let page = daemon
-            .view(ViewRequest {
+            .catalogue_view(ViewRequest {
                 view: view.into(),
                 operation: None,
                 budget: Budget {
@@ -140,12 +142,16 @@ impl DaemonDispatch {
         }
     }
 
+    /// Follows a carried child. The owner's answer names its state but never its output,
+    /// which only the replicated journal holds: a success is read from the replica, so the
+    /// step sees what the child answered; past the deadline a known success has no output.
     async fn settle_remote(
         &self,
         operation: OperationId,
         deadline: Timestamp,
     ) -> Option<Dispatched> {
         let daemon = self.daemon.get()?;
+        let mut succeeded = false;
         loop {
             match daemon.remote(operation).await {
                 Some(Remote::Replicated { read, .. }) => {
@@ -155,15 +161,17 @@ impl DaemonDispatch {
                 }
                 Some(Remote::Answered {
                     operation: wire, ..
-                }) => {
-                    if let Some(done) = settled_wire(&wire) {
-                        return Some(done);
-                    }
-                }
+                }) => match settled_wire(&wire) {
+                    Some(Dispatched::Succeeded { .. }) => succeeded = true,
+                    Some(done) => return Some(done),
+                    None => {}
+                },
                 None => {}
             }
             if self.clock.now() >= deadline {
-                return None;
+                return succeeded.then_some(Dispatched::Succeeded {
+                    output: Value::Null,
+                });
             }
             self.clock.sleep(POLL).await;
         }
@@ -313,7 +321,10 @@ impl FleetDispatch for DaemonDispatch {
                     Ok(c) => c,
                     Err(e) => return from_core(e),
                 };
-                if let Some(done) = settled_wire(&carried.operation) {
+                // A success is followed to the replica for its output; anything else holds.
+                if let Some(done) = settled_wire(&carried.operation)
+                    && !matches!(done, Dispatched::Succeeded { .. })
+                {
                     return done;
                 }
                 let Some(id) = carried

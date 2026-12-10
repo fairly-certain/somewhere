@@ -22,7 +22,11 @@ pub(crate) fn reachability(rows: &[Value]) -> BTreeMap<String, bool> {
                 .get("key")
                 .or_else(|| current.get("daemon"))
                 .and_then(Value::as_str)?;
-            let reachable = current.get("reachable").and_then(Value::as_bool)?;
+            // The catalogue labels each owner's row beside `current`.
+            let reachable = row
+                .get("reachable")
+                .or_else(|| current.get("reachable"))
+                .and_then(Value::as_bool)?;
             Some((key.to_owned(), reachable))
         })
         .collect()
@@ -42,7 +46,7 @@ pub(crate) fn reconnected(
 
 async fn daemon_rows(daemon: &Daemon) -> Vec<Value> {
     daemon
-        .view(ViewRequest {
+        .catalogue_view(ViewRequest {
             view: "daemon".into(),
             operation: None,
             budget: Budget {
@@ -117,7 +121,7 @@ mod tests {
             json!({"key": "dmn_b", "current": {"reachable": true}}),
         ]);
         let now = reachability(&[
-            json!({"key": "dmn_a", "current": {"reachable": true}}),
+            json!({"key": "dmn_a", "current": {}, "reachable": true}),
             json!({"key": "dmn_b", "current": {"reachable": true}}),
             json!({"key": "dmn_c", "current": {"reachable": true}}),
             json!({"key": "dmn_d", "current": {"reachable": false}}),
