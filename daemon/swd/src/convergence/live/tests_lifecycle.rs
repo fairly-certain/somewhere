@@ -200,6 +200,30 @@ async fn a_sandbox_resolves_through_one_row_in_the_callers_context_before_any_bi
     assert!(matches!(out, TargetOutcome::Succeeded { .. }), "{out:?}");
 }
 
+/// Two instances of one provider kind each run a machine of the same name: the row the
+/// caller selected (by its resource ID) names its instance, and `guest.upgrade.v1` is sent
+/// that exact instance, never the first of the kind.
+#[tokio::test]
+async fn a_sandbox_is_upgraded_on_the_exact_instance_its_row_names() {
+    let w = world(FakeDispatch::default().with_rows(
+        "machines",
+        vec![
+            json!({"machine": "firecracker/sb", "provider_instance": "fc-a", "resource": {"id": "res-a"}, "platform": "linux-amd64"}),
+            json!({"machine": "firecracker/sb", "provider_instance": "fc-b", "resource": {"id": "res-b"}, "platform": "linux-amd64"}),
+        ],
+    ));
+    *w.releases.staged.lock().unwrap() = Some(artifacts(DIGEST, "linux-amd64"));
+    let out = w
+        .executor
+        .upgrade_sandbox(&ctx(), "res-b", "v0.47.0", None)
+        .await;
+    assert!(matches!(out, TargetOutcome::Succeeded { .. }), "{out:?}");
+    let calls = w.dispatch.calls_to(sw_names::GUEST_UPGRADE_V1);
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].arguments["machine"], "firecracker/sb");
+    assert_eq!(calls[0].arguments["instance"], "fc-b");
+}
+
 #[tokio::test]
 async fn sandboxes_upgrade_from_this_hosts_release_for_their_own_platform_and_channel() {
     let w = world(sandboxes());

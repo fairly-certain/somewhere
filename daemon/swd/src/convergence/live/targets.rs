@@ -203,9 +203,13 @@ impl LiveConvergenceExecutor {
                 "sandbox {machine} is owned by peer {owner}: this host never sends its own guest agent path or architecture to another host; converge {owner}'s host and upgrade the sandbox there"
             )));
         }
+        // The exact instance the row names, so a second instance of the same kind is never
+        // the one upgraded.
+        let instance = text(row, "provider_instance").filter(|i| !i.is_empty());
         match text(row, "platform").filter(|p| !p.is_empty() && p != "unknown") {
             Some(p) if GUEST_PLATFORMS.contains(&p.as_str()) => Ok(Sandbox {
                 machine,
+                instance,
                 platform: p,
             }),
             Some(p) => Err(refuse(format!(
@@ -225,7 +229,11 @@ impl LiveConvergenceExecutor {
         pinned: Option<&str>,
     ) -> TargetOutcome {
         let guest = sw_names::GUEST_UPGRADE_V1;
-        let Sandbox { machine, platform } = match self.sandbox_row(ctx, sandbox).await {
+        let Sandbox {
+            machine,
+            instance,
+            platform,
+        } = match self.sandbox_row(ctx, sandbox).await {
             Ok(row) => row,
             Err(refused) => return refused,
         };
@@ -273,13 +281,16 @@ impl LiveConvergenceExecutor {
                 ),
             };
         }
-        let args = json!({
+        let mut args = json!({
             "machine": machine,
             "target_version": version,
             "manifest_json": artifacts.manifest_json,
             "manifest_sig": artifacts.manifest_sig,
             "binary": artifacts.guest_binary.display().to_string(),
         });
+        if let Some(instance) = &instance {
+            args["instance"] = json!(instance);
+        }
         let outcome = self
             .carry(ctx, &Route::Local, guest, args, &machine, version)
             .await;
@@ -297,8 +308,10 @@ impl LiveConvergenceExecutor {
     }
 }
 
-/// The sandbox a `machines` row names, and the guest platform it runs.
+/// The sandbox a `machines` row names, the provider instance it runs on, and the guest
+/// platform it runs.
 struct Sandbox {
     machine: String,
+    instance: Option<String>,
     platform: String,
 }
