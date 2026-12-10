@@ -298,13 +298,12 @@ impl Manifest {
                 ));
             }
         }
+        // A role kind counts only through the canonical registry, so a new kind reaches the
+        // host with its `RoleKind` variant and conformance matrix entry (Phase 7).
         let has_role = m.provider.is_some()
-            || m.network_role.is_some()
-            || self.extensions.ticket_role.is_some()
-            || self.extensions.code_role.is_some()
-            || self.extensions.registry_role.is_some()
-            || self.extensions.ingress_role.is_some()
-            || self.extensions.vpn_pack_role.is_some();
+            || crate::roles::RoleKind::ALL
+                .into_iter()
+                .any(|kind| kind.declared_by(self));
         let has_surface = !m.provides.is_empty()
             || !m.claim_types.is_empty()
             || !m.named_walks.is_empty()

@@ -70,7 +70,7 @@ pub use hints::HINTS;
 pub use compiled::{Answer, Call, Compiled, CompiledHandler, Held, StartHook};
 pub use modules::{Modules, ProcessKey, broker_principal, broker_principal_for_key};
 pub use provider::Providers;
-pub use roles::Roles;
+pub use roles::{REGISTERED_ROLE_KINDS, RoleKind, Roles};
 
 /// Why the extensions cannot be composed or a bundle cannot be read.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]

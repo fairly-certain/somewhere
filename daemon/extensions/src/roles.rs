@@ -7,7 +7,10 @@
 //! `(bundle_id, ContextId)` so starting a pack in `beta` never overwrites `alpha`'s live link;
 //! shared stateless bundles share the default Context session.
 
+mod kinds;
 mod routing;
+
+pub use kinds::{REGISTERED_ROLE_KINDS, RoleKind};
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, PoisonError, RwLock};
