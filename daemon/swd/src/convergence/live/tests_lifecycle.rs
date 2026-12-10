@@ -115,50 +115,82 @@ fn artifacts(digest: &str, platform: &str) -> ReleaseArtifacts {
         guest_binary: PathBuf::from(format!("/h/releases/v0.47.0/{platform}/sw-guestd")),
         manifest_digest: digest.to_owned(),
         platform: platform.to_owned(),
+        channel: Some("beta".into()),
     }
 }
 
+fn sandboxes() -> FakeDispatch {
+    FakeDispatch::default().with_rows(
+        "machines",
+        vec![
+            json!({"machine": "fc/arm-sb", "platform": "linux-arm64"}),
+            json!({"machine": "fc/odd-sb", "platform": "linux-riscv64"}),
+            json!({"machine": "fc/remote-sb", "platform": "linux-amd64", "owner": "dmn_peer2"}),
+            json!({"machine": "fc/mine-sb", "platform": "linux-amd64", "owner": "dmn_me"}),
+            json!({"machine": "fc/noplat-sb", "platform": "unknown"}),
+            json!({"machine": "fc/dup", "platform": "linux-amd64"}),
+            json!({"machine": "docker/dup", "platform": "linux-amd64"}),
+            json!({"machine": "fc/work-sb", "platform": "linux-amd64", "context": "work"}),
+        ],
+    )
+}
+
+/// A sandbox resolves through exactly one `machines` row in the caller's Context, which
+/// gives both its owner and its platform; every refusal comes before any release or binary
+/// is read, and a missing platform is never taken to be this host's.
 #[tokio::test]
-async fn sandboxes_upgrade_from_this_hosts_release_for_their_own_platform() {
-    let w = world(
-        FakeDispatch::default()
-            .with_owner("fc/remote-sb", "dmn_peer2")
-            .with_rows(
-                "machines",
-                vec![
-                    json!({"machine": "fc/arm-sb", "platform": "linux-arm64"}),
-                    json!({"machine": "fc/odd-sb", "platform": "linux-riscv64"}),
-                ],
-            ),
+async fn a_sandbox_resolves_through_one_row_in_the_callers_context_before_any_binary() {
+    let w = world(sandboxes());
+    *w.releases.staged.lock().unwrap() = Some(artifacts(DIGEST, "linux-amd64"));
+    for (sandbox, why) in [
+        ("fc/sb-1", "no machine named"),
+        ("fc/remote-sb", "dmn_peer2"),
+        ("fc/odd-sb", "linux-riscv64"),
+        ("fc/noplat-sb", "names no platform"),
+        ("dup", "names 2 machines"),
+        ("fc/work-sb", "no machine named"),
+    ] {
+        let out = w
+            .executor
+            .upgrade_sandbox(&ctx(), sandbox, "v0.47.0", None)
+            .await;
+        let TargetOutcome::Failed { reason: r, message } = &out else {
+            panic!("{sandbox}: {out:?}");
+        };
+        assert_eq!(*r, reason::SW_CONVERGE_TARGET_UNSUPPORTED, "{sandbox}");
+        assert!(message.contains(why), "{sandbox}: {message}");
+    }
+    assert!(
+        w.releases.asked_platform.lock().unwrap().is_empty(),
+        "no release was read for a refused sandbox"
     );
+    assert!(w.dispatch.calls().is_empty());
+
+    // In its own Context, the work sandbox resolves.
+    let mut work = ctx();
+    work.context = sw_kernel::ContextId::new("work").unwrap();
     let out = w
         .executor
-        .upgrade_sandbox(&ctx(), "fc/sb-1", "v0.47.0", None)
+        .upgrade_sandbox(&work, "fc/work-sb", "v0.47.0", None)
+        .await;
+    assert!(matches!(out, TargetOutcome::Succeeded { .. }), "{out:?}");
+    // A row this daemon labels as its own is local.
+    let out = w
+        .executor
+        .upgrade_sandbox(&ctx(), "fc/mine-sb", "v0.47.0", None)
+        .await;
+    assert!(matches!(out, TargetOutcome::Succeeded { .. }), "{out:?}");
+}
+
+#[tokio::test]
+async fn sandboxes_upgrade_from_this_hosts_release_for_their_own_platform_and_channel() {
+    let w = world(sandboxes());
+    let out = w
+        .executor
+        .upgrade_sandbox(&ctx(), "fc/arm-sb", "v0.47.0", None)
         .await;
     assert!(
         failed_with(&out, reason::SW_CONVERGE_RELEASE_MISSING),
-        "{out:?}"
-    );
-
-    // A sandbox another daemon owns is never sent this host's path.
-    let out = w
-        .executor
-        .upgrade_sandbox(&ctx(), "fc/remote-sb", "v0.47.0", None)
-        .await;
-    assert!(
-        failed_with(&out, reason::SW_CONVERGE_TARGET_UNSUPPORTED),
-        "{out:?}"
-    );
-    let TargetOutcome::Failed { message, .. } = &out else {
-        unreachable!()
-    };
-    assert!(message.contains("dmn_peer2"), "{message}");
-    let out = w
-        .executor
-        .upgrade_sandbox(&ctx(), "fc/odd-sb", "v0.47.0", None)
-        .await;
-    assert!(
-        failed_with(&out, reason::SW_CONVERGE_TARGET_UNSUPPORTED),
         "{out:?}"
     );
 
@@ -171,17 +203,43 @@ async fn sandboxes_upgrade_from_this_hosts_release_for_their_own_platform() {
         failed_with(&out, reason::SW_HOST_UPGRADE_DIGEST_MISMATCH),
         "{out:?}"
     );
+
+    // A release signed for another channel than the run's is never sent.
+    let mut stable = artifacts(DIGEST, "linux-arm64");
+    stable.channel = Some("stable".into());
+    *w.releases.staged.lock().unwrap() = Some(stable);
+    let out = w
+        .executor
+        .upgrade_sandbox(&ctx(), "fc/arm-sb", "v0.47.0", Some(DIGEST))
+        .await;
+    assert!(
+        failed_with(&out, reason::SW_HOST_UPGRADE_CHANNEL_MISMATCH),
+        "{out:?}"
+    );
+    // A `local` channel is refused before any release is read.
+    let asked = w.releases.asked_platform.lock().unwrap().len();
+    let local = ctx().with_channel(Some("local".into()));
+    let out = w
+        .executor
+        .upgrade_sandbox(&local, "fc/arm-sb", "v0.47.0", None)
+        .await;
+    assert!(
+        failed_with(&out, reason::SW_CONVERGE_TARGET_UNSUPPORTED),
+        "{out:?}"
+    );
+    assert_eq!(w.releases.asked_platform.lock().unwrap().len(), asked);
     assert!(w.dispatch.calls().is_empty());
 
     *w.releases.staged.lock().unwrap() = Some(artifacts(DIGEST, "linux-arm64"));
     let out = w
         .executor
-        .upgrade_sandbox(&ctx(), "fc/arm-sb", "v0.47.0", Some(DIGEST))
+        .upgrade_sandbox(&ctx(), "arm-sb", "v0.47.0", Some(DIGEST))
         .await;
     let TargetOutcome::Succeeded { detail } = out else {
         panic!("{out:?}");
     };
     assert_eq!(detail["manifest_digest"], DIGEST);
+    assert_eq!(detail["channel"], "beta");
     assert_eq!(
         w.releases.asked_platform.lock().unwrap().last().unwrap(),
         "linux-arm64",
@@ -189,6 +247,10 @@ async fn sandboxes_upgrade_from_this_hosts_release_for_their_own_platform() {
     );
     let calls = w.dispatch.calls_to(sw_names::GUEST_UPGRADE_V1);
     assert_eq!(calls[0].route, Route::Local);
+    assert_eq!(
+        calls[0].arguments["machine"], "fc/arm-sb",
+        "the bare name is sent as the one row names it"
+    );
     assert_eq!(
         calls[0].arguments["binary"],
         "/h/releases/v0.47.0/linux-arm64/sw-guestd"

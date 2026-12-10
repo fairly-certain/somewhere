@@ -480,7 +480,7 @@ async fn live_bundle_sync_dispatches_a_nested_kernel_module_upgrade() {
 }
 
 #[tokio::test]
-async fn live_fleet_converge_halts_on_an_unstaged_sandbox_and_quarantines_the_release() {
+async fn live_fleet_converge_halts_on_an_unknown_sandbox_and_quarantines_the_release() {
     let d = compose("live-fleet", 903, LIVE).await;
     let (kind, reason, op) = d
         .submit(
@@ -488,7 +488,7 @@ async fn live_fleet_converge_halts_on_an_unstaged_sandbox_and_quarantines_the_re
             "live-fleet-converge",
             json!({
                 "target_version": "v0.47.0",
-                "canary_host": "local",
+                "hosts": ["local"],
                 "sandboxes": ["fake/sb-1"],
             }),
         )
@@ -497,9 +497,12 @@ async fn live_fleet_converge_halts_on_an_unstaged_sandbox_and_quarantines_the_re
     assert_eq!(reason.as_deref(), Some("SW_CONVERGE_HALTED"));
     let message = error_message(&op);
     assert!(message.contains("wave 3 (sandboxes)"), "{message}");
-    assert!(message.contains("not staged"), "{message}");
+    assert!(
+        message.contains("no machine named fake/sb-1"),
+        "a sandbox no machines row names is refused before any release is read: {message}"
+    );
 
-    // The canary was staged before the sandbox wave halted, and its activation was
+    // This host was staged before the sandbox wave halted, and its activation was
     // discarded: nothing was launched, so this daemon never restarted mid-run.
     assert_eq!(d.runner.updater_calls().len(), 1);
     assert!(d.runner.updater_calls()[0].contains(&"--stage-only".to_owned()));
@@ -538,6 +541,38 @@ async fn live_fleet_converge_halts_on_an_unstaged_sandbox_and_quarantines_the_re
         .await;
     assert_eq!(kind, TerminalKind::Failed);
     assert_eq!(reason.as_deref(), Some("SW_RELEASE_QUARANTINED"));
+}
+
+#[tokio::test]
+async fn live_fleet_converge_refuses_a_local_channel_before_any_wave() {
+    let d = compose("live-channel", 905, LIVE).await;
+    let (kind, reason, op) = d
+        .submit(
+            names::FLEET_CONVERGE_V1,
+            "live-fleet-local-channel",
+            json!({
+                "target_version": "v0.47.0",
+                "channel": "local",
+                "sandboxes": ["fake/sb-1"],
+            }),
+        )
+        .await;
+    assert_eq!(kind, TerminalKind::Failed);
+    assert_eq!(
+        reason.as_deref(),
+        Some("SW_CONVERGE_TARGET_UNSUPPORTED"),
+        "{}",
+        error_message(&op)
+    );
+    assert!(error_message(&op).contains("channel local"));
+    assert!(d.runner.updater_calls().is_empty());
+    let rows = d.rows("updates").await;
+    assert!(
+        !rows
+            .iter()
+            .any(|r| r.get("key").and_then(Value::as_str) == Some("quarantine:v0.47.0")),
+        "no wave ran, so nothing halted or was quarantined"
+    );
 }
 
 #[tokio::test]

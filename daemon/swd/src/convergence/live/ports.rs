@@ -51,15 +51,12 @@ pub trait FleetDispatch: Send + Sync + fmt::Debug {
     /// Whether this daemon registered `capability`.
     fn has_capability(&self, capability: &str) -> bool;
 
-    /// The peer daemon that owns the machine `capability` with `arguments` acts on, by the
-    /// catalogue; none when this daemon owns it or knows no other owner.
-    fn owner_of<'a>(
-        &'a self,
-        capability: &'a str,
-        arguments: &'a Value,
-    ) -> EffectFuture<'a, Option<String>>;
+    /// This daemon's own ID, which a `machines` row it owns may name as its `owner`; none when
+    /// the daemon is not running (a test).
+    fn local_daemon(&self) -> Option<String>;
 
-    /// The rows of the View `view` on this daemon, each its `current` member when it has one.
+    /// The rows of the View `view` on this daemon, each its `current` member when it has one,
+    /// with the row's catalogue labels (`key`, `owner`) beside its members when it has none.
     fn view_rows<'a>(&'a self, view: &'a str) -> EffectFuture<'a, Vec<Value>>;
 
     /// Submits `capability` with `arguments` under `key` along `route` as `ctx`'s caller and
@@ -120,12 +117,14 @@ pub trait HostUpdater: Send + Sync + fmt::Debug {
 pub trait ReleaseLocator: Send + Sync + fmt::Debug {
     /// The staged release `version` with the guest agent for `platform` (`linux-amd64`,
     /// `linux-arm64`). Its digest is always hashed from the manifest bytes found; a `pinned`
-    /// digest skips every candidate whose manifest does not hash to it.
+    /// digest skips every candidate whose manifest does not hash to it, and a `channel` every
+    /// candidate whose signed manifest names another channel.
     fn artifacts(
         &self,
         version: &str,
         platform: &str,
         pinned: Option<&str>,
+        channel: Option<&str>,
     ) -> Result<ReleaseArtifacts, String>;
 
     /// The `release-manifest.json` text committed in `release_dir`.

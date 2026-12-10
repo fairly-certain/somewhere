@@ -455,6 +455,10 @@ impl Execute for FleetConverge {
             let ctx = StepContext::of_call(&self.daemon, &call)
                 .await
                 .with_channel(args.channel.clone());
+            // Checked before any wave: a sandbox-only run would otherwise never check it.
+            if let Some(why) = self.executor.refuse_channel(&ctx) {
+                return Err(failed_err(reason::SW_CONVERGE_TARGET_UNSUPPORTED, why));
+            }
             let report = execute_waves(
                 self.executor.as_ref(),
                 &self.state,

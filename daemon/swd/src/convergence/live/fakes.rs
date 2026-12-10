@@ -47,8 +47,6 @@ pub(crate) struct Call {
 pub(crate) struct FakeDispatch {
     pub(crate) routes: Mutex<BTreeMap<String, Route>>,
     pub(crate) capabilities: Mutex<BTreeSet<String>>,
-    /// Machines another daemon owns, by name.
-    pub(crate) owners: Mutex<BTreeMap<String, String>>,
     /// View rows by View name.
     pub(crate) views: Mutex<BTreeMap<String, Vec<Value>>>,
     /// Scripted settlements by `(capability, target)`, else success echoing the arguments
@@ -74,14 +72,6 @@ impl FakeDispatch {
             .lock()
             .unwrap()
             .insert(capability.to_owned());
-        self
-    }
-
-    pub(crate) fn with_owner(self, machine: &str, daemon: &str) -> Self {
-        self.owners
-            .lock()
-            .unwrap()
-            .insert(machine.to_owned(), daemon.to_owned());
         self
     }
 
@@ -126,15 +116,8 @@ impl FleetDispatch for FakeDispatch {
         self.capabilities.lock().unwrap().contains(capability)
     }
 
-    fn owner_of<'a>(
-        &'a self,
-        _capability: &'a str,
-        arguments: &'a Value,
-    ) -> EffectFuture<'a, Option<String>> {
-        Box::pin(async move {
-            let machine = arguments.get("machine").and_then(Value::as_str)?;
-            self.owners.lock().unwrap().get(machine).cloned()
-        })
+    fn local_daemon(&self) -> Option<String> {
+        Some("dmn_me".to_owned())
     }
 
     fn view_rows<'a>(&'a self, view: &'a str) -> EffectFuture<'a, Vec<Value>> {
@@ -264,6 +247,7 @@ impl ReleaseLocator for FakeReleases {
         version: &str,
         platform: &str,
         pinned: Option<&str>,
+        channel: Option<&str>,
     ) -> Result<ReleaseArtifacts, String> {
         self.asked_platform
             .lock()
@@ -280,6 +264,14 @@ impl ReleaseLocator for FakeReleases {
         {
             return Err(format!(
                 "no staged release {version} has the pinned manifest digest {p}"
+            ));
+        }
+        if let Some(want) = channel
+            && staged.channel.as_deref() != Some(want)
+        {
+            return Err(format!(
+                "release {version} {} than the requested {want}",
+                super::releases::CHANNEL_MISMATCH
             ));
         }
         Ok(staged)

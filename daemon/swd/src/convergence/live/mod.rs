@@ -360,6 +360,14 @@ impl ConvergenceExecutor for LiveConvergenceExecutor {
         Box::pin(self.finish_run(ctx, Some(target)))
     }
 
+    fn refuse_channel(&self, ctx: &StepContext) -> Option<String> {
+        match self.channel_for(ctx) {
+            Ok(_) => None,
+            Err(TargetOutcome::Failed { message, .. }) => Some(message),
+            Err(other) => Some(format!("{other:?}")),
+        }
+    }
+
     fn now(&self) -> Option<jiff::Timestamp> {
         Some(self.clock.now())
     }

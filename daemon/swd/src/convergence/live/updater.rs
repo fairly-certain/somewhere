@@ -229,6 +229,8 @@ pub struct ReleaseArtifacts {
     pub manifest_digest: String,
     /// The platform the guest agent was built for (`linux-amd64`, `linux-arm64`).
     pub platform: String,
+    /// The channel the signed manifest names (`stable`, `beta`, `canary`).
+    pub channel: Option<String>,
 }
 
 #[cfg(test)]

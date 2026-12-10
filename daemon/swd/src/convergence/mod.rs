@@ -176,6 +176,13 @@ pub trait ConvergenceExecutor: Send + Sync + std::fmt::Debug {
         Box::pin(async { Value::Null })
     }
 
+    /// Why the channel `ctx` follows cannot be converged (`local`, or a name `sw update`
+    /// does not follow), checked before any wave starts; none when it can.
+    fn refuse_channel(&self, ctx: &StepContext) -> Option<String> {
+        let _ = ctx;
+        None
+    }
+
     /// The executor's clock, when it has one: a replay refuses a grant that ended by it.
     fn now(&self) -> Option<jiff::Timestamp> {
         None

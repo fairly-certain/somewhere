@@ -5,15 +5,16 @@
 //!   generation, given only by a standalone `bundle.sync.v1`: a fleet run never forwards the
 //!   host release's manifest digest as one.
 //! - A sandbox upgrades through `guest.upgrade.v1` with this host's staged release, built for
-//!   the sandbox's own platform (the `machines` View's `platform`). A sandbox another daemon
-//!   owns is refused: this host never sends its own filesystem path or architecture to
-//!   another host, whose own convergence stages and upgrades its guests.
+//!   the sandbox's own platform and signed for the run's channel. The one `machines` row that
+//!   names it in the caller's Context gives both its owner and its platform: a sandbox another
+//!   daemon owns, or one whose platform is unknown, is refused before any binary is read. This
+//!   host never sends its own filesystem path or architecture to another host, whose own
+//!   convergence stages and upgrades its guests.
 
 use serde_json::{Map, Value, json};
 
 use super::journal::{Applied, Change};
-use super::releases::host_guest_platform;
-use super::{LiveConvergenceExecutor, Route};
+use super::{LiveConvergenceExecutor, Route, releases};
 use crate::convergence::{StepContext, TargetOutcome, reason};
 
 /// The journal and route name of a bundle, apart from any host of the same name.
@@ -140,28 +141,74 @@ impl LiveConvergenceExecutor {
         TargetOutcome::Succeeded { detail }
     }
 
-    /// The platform of `sandbox`'s guest, from its `machines` row; this host's when the row
-    /// names none, as a local guest runs this host's architecture.
-    async fn guest_platform(&self, sandbox: &str) -> Result<String, TargetOutcome> {
+    /// The one `machines` row that names `sandbox` in the caller's Context: its machine name,
+    /// resource ID or key exactly, or a bare name that one `<provider>/<name>` ends with. Its
+    /// owner and its guest platform are read from that same row. A missing or ambiguous match,
+    /// a row another daemon owns, or a platform no release carries a guest agent for is
+    /// refused here, before any release or binary is read; a missing platform is never taken
+    /// to be this host's.
+    async fn sandbox_row(
+        &self,
+        ctx: &StepContext,
+        sandbox: &str,
+    ) -> Result<Sandbox, TargetOutcome> {
+        let refuse = |message: String| TargetOutcome::Failed {
+            reason: reason::SW_CONVERGE_TARGET_UNSUPPORTED,
+            message,
+        };
+        let context = ctx.context.as_str();
         let rows = self.dispatch.view_rows("machines").await;
-        let named = rows.iter().find(|row| {
-            row.get("machine")
-                .and_then(Value::as_str)
-                .is_some_and(|m| m.eq_ignore_ascii_case(sandbox))
-        });
-        let platform = named
-            .and_then(|row| row.get("platform"))
-            .and_then(Value::as_str)
-            .filter(|p| !p.is_empty() && *p != "unknown");
-        match platform {
-            None => Ok(host_guest_platform().to_owned()),
-            Some(p) if GUEST_PLATFORMS.contains(&p) => Ok(p.to_owned()),
-            Some(p) => Err(TargetOutcome::Failed {
-                reason: reason::SW_CONVERGE_TARGET_UNSUPPORTED,
-                message: format!(
-                    "sandbox {sandbox} runs {p}, for which no release carries a guest agent"
-                ),
+        let text = |row: &Value, k: &str| row.get(k).and_then(Value::as_str).map(str::to_owned);
+        let bare = !sandbox.contains('/');
+        let named: Vec<&Value> = rows
+            .iter()
+            .filter(|row| text(row, "context").as_deref().unwrap_or("default") == context)
+            .filter(|row| {
+                let machine = text(row, "machine");
+                machine.as_deref() == Some(sandbox)
+                    || text(row, "key").as_deref() == Some(sandbox)
+                    || row.pointer("/resource/id").and_then(Value::as_str) == Some(sandbox)
+                    || (bare
+                        && machine
+                            .as_deref()
+                            .is_some_and(|m| m.ends_with(&format!("/{sandbox}"))))
+            })
+            .collect();
+        let row = match named.as_slice() {
+            [] => {
+                return Err(refuse(format!(
+                    "no machine named {sandbox} in Context {context}; read sw://views/machines and name it as provider/name"
+                )));
+            }
+            [row] => *row,
+            many => {
+                let names: Vec<String> = many.iter().filter_map(|r| text(r, "machine")).collect();
+                return Err(refuse(format!(
+                    "{sandbox} names {} machines in Context {context} ({}); name one as provider/name",
+                    many.len(),
+                    names.join(", ")
+                )));
+            }
+        };
+        let machine = text(row, "machine").unwrap_or_else(|| sandbox.to_owned());
+        if let Some(owner) = text(row, "owner")
+            && self.dispatch.local_daemon().as_deref() != Some(owner.as_str())
+        {
+            return Err(refuse(format!(
+                "sandbox {machine} is owned by peer {owner}: this host never sends its own guest agent path or architecture to another host; converge {owner}'s host and upgrade the sandbox there"
+            )));
+        }
+        match text(row, "platform").filter(|p| !p.is_empty() && p != "unknown") {
+            Some(p) if GUEST_PLATFORMS.contains(&p.as_str()) => Ok(Sandbox {
+                machine,
+                platform: p,
             }),
+            Some(p) => Err(refuse(format!(
+                "sandbox {machine} runs {p}, for which no release carries a guest agent"
+            ))),
+            None => Err(refuse(format!(
+                "the machines View names no platform for sandbox {machine}, so its guest agent cannot be chosen; refresh it with machine.refresh.v1"
+            ))),
         }
     }
 
@@ -173,27 +220,31 @@ impl LiveConvergenceExecutor {
         pinned: Option<&str>,
     ) -> TargetOutcome {
         let guest = sw_names::GUEST_UPGRADE_V1;
-        if let Some(owner) = self
-            .dispatch
-            .owner_of(guest, &json!({"machine": sandbox}))
-            .await
-        {
-            return TargetOutcome::Failed {
-                reason: reason::SW_CONVERGE_TARGET_UNSUPPORTED,
-                message: format!(
-                    "sandbox {sandbox} is owned by peer {owner}: this host never sends its own guest agent path or architecture to another host; converge {owner}'s host to {version} and upgrade the sandbox there"
-                ),
-            };
-        }
-        let platform = match self.guest_platform(sandbox).await {
-            Ok(p) => p,
+        let Sandbox { machine, platform } = match self.sandbox_row(ctx, sandbox).await {
+            Ok(row) => row,
             Err(refused) => return refused,
         };
-        let artifacts = match self.releases.artifacts(version, &platform, pinned) {
+        // The release's signed channel must be the one the run follows.
+        let channel = match self.channel_for(ctx) {
+            Ok(c) => c,
+            Err(refused) => return refused,
+        };
+        let artifacts = match self.releases.artifacts(
+            version,
+            &platform,
+            pinned,
+            channel.as_deref(),
+        ) {
             Ok(a) => a,
             Err(why) if pinned.is_some() && why.contains("pinned manifest digest") => {
                 return TargetOutcome::Failed {
                     reason: reason::SW_HOST_UPGRADE_DIGEST_MISMATCH,
+                    message: why,
+                };
+            }
+            Err(why) if why.contains(releases::CHANNEL_MISMATCH) => {
+                return TargetOutcome::Failed {
+                    reason: reason::SW_HOST_UPGRADE_CHANNEL_MISMATCH,
                     message: why,
                 };
             }
@@ -206,25 +257,43 @@ impl LiveConvergenceExecutor {
                 };
             }
         };
+        if let Some(want) = channel.as_deref()
+            && artifacts.channel.as_deref() != Some(want)
+        {
+            return TargetOutcome::Failed {
+                reason: reason::SW_HOST_UPGRADE_CHANNEL_MISMATCH,
+                message: format!(
+                    "release {version} is signed for the {:?} channel, not the requested {want}; nothing was sent to {machine}",
+                    artifacts.channel
+                ),
+            };
+        }
         let args = json!({
-            "machine": sandbox,
+            "machine": machine,
             "target_version": version,
             "manifest_json": artifacts.manifest_json,
             "manifest_sig": artifacts.manifest_sig,
             "binary": artifacts.guest_binary.display().to_string(),
         });
         let outcome = self
-            .carry(ctx, &Route::Local, guest, args, sandbox, version)
+            .carry(ctx, &Route::Local, guest, args, &machine, version)
             .await;
         match outcome {
             TargetOutcome::Succeeded { mut detail } => {
                 if let Some(map) = detail.as_object_mut() {
                     map.insert("manifest_digest".into(), json!(artifacts.manifest_digest));
                     map.insert("platform".into(), json!(artifacts.platform));
+                    map.insert("channel".into(), json!(artifacts.channel));
                 }
                 TargetOutcome::Succeeded { detail }
             }
             other => other,
         }
     }
+}
+
+/// The sandbox a `machines` row names, and the guest platform it runs.
+struct Sandbox {
+    machine: String,
+    platform: String,
 }

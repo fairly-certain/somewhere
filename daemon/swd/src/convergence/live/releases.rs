@@ -39,14 +39,8 @@ pub(crate) fn same_version(a: &str, b: &str) -> bool {
     a.trim_start_matches('v') == b.trim_start_matches('v')
 }
 
-/// The Linux platform a guest on this host runs by default: this host's architecture.
-pub fn host_guest_platform() -> &'static str {
-    if cfg!(target_arch = "aarch64") {
-        "linux-arm64"
-    } else {
-        "linux-amd64"
-    }
-}
+/// The words a locator's refusal names when a staged release is signed for another channel.
+pub(crate) const CHANNEL_MISMATCH: &str = "is signed for another channel";
 
 /// Finds releases the host updater committed under `~/.local/share/somewhere`.
 #[derive(Debug, Clone)]
@@ -105,15 +99,23 @@ impl ReleaseLocator for StagedReleaseLocator {
         version: &str,
         platform: &str,
         pinned: Option<&str>,
+        channel: Option<&str>,
     ) -> Result<ReleaseArtifacts, String> {
         let mut mismatched = Vec::new();
+        let mut other_channels = Vec::new();
         for dir in self.candidates(version) {
             let Ok(manifest_json) = std::fs::read_to_string(dir.join("release-manifest.json"))
             else {
                 continue;
             };
-            let (named, _) = manifest_identity(&manifest_json);
+            let (named, named_channel) = manifest_identity(&manifest_json);
             if !named.is_some_and(|v| same_version(&v, version)) {
+                continue;
+            }
+            if let Some(want) = channel
+                && named_channel.as_deref() != Some(want)
+            {
+                other_channels.push(format!("{} names {named_channel:?}", dir.display()));
                 continue;
             }
             let digest = manifest_digest(&manifest_json)?;
@@ -135,6 +137,7 @@ impl ReleaseLocator for StagedReleaseLocator {
                 guest_binary,
                 manifest_digest: digest,
                 platform: platform.to_owned(),
+                channel: named_channel,
             });
         }
         if let Some(expected) = pinned
@@ -143,6 +146,14 @@ impl ReleaseLocator for StagedReleaseLocator {
             return Err(format!(
                 "no staged release {version} has the pinned manifest digest {expected}: {}",
                 mismatched.join("; ")
+            ));
+        }
+        if let Some(want) = channel
+            && !other_channels.is_empty()
+        {
+            return Err(format!(
+                "release {version} {CHANNEL_MISMATCH} than the requested {want}: {}",
+                other_channels.join("; ")
             ));
         }
         Err(format!(
@@ -203,7 +214,9 @@ mod tests {
         )
         .unwrap();
         let locator = StagedReleaseLocator::at(root.clone());
-        let found = locator.artifacts("0.47.0", "linux-amd64", None).unwrap();
+        let found = locator
+            .artifacts("0.47.0", "linux-amd64", None, Some("stable"))
+            .unwrap();
         assert_eq!(found.manifest_digest, real);
         assert_eq!(found.platform, "linux-amd64");
         assert_eq!(
@@ -215,25 +228,35 @@ mod tests {
         std::fs::remove_file(root.join("staged.json")).unwrap();
         assert_eq!(
             locator
-                .artifacts("v0.47.0", "linux-amd64", Some(&real))
+                .artifacts("v0.47.0", "linux-amd64", Some(&real), None)
                 .unwrap()
                 .manifest_digest,
             real
         );
         let other = "sha256:2222222222222222222222222222222222222222222222222222222222222222";
         let err = locator
-            .artifacts("v0.47.0", "linux-amd64", Some(other))
+            .artifacts("v0.47.0", "linux-amd64", Some(other), None)
             .unwrap_err();
         assert!(err.contains("pinned manifest digest"), "{err}");
 
         // The guest agent is chosen by the target's platform, never assumed.
         assert!(
             locator
-                .artifacts("v0.47.0", "linux-arm64", None)
+                .artifacts("v0.47.0", "linux-arm64", None, None)
                 .unwrap_err()
                 .contains("linux-arm64/sw-guestd")
         );
-        assert!(locator.artifacts("v0.48.0", "linux-amd64", None).is_err());
+        assert!(
+            locator
+                .artifacts("v0.48.0", "linux-amd64", None, None)
+                .is_err()
+        );
+        assert_eq!(found.channel.as_deref(), Some("stable"));
+        // The manifest's signed channel must be the requested one.
+        let err = locator
+            .artifacts("v0.47.0", "linux-amd64", None, Some("beta"))
+            .unwrap_err();
+        assert!(err.contains(CHANNEL_MISMATCH), "{err}");
         assert_eq!(
             locator.manifest_at(staged.to_str().unwrap()).unwrap(),
             MANIFEST

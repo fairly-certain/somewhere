@@ -264,16 +264,8 @@ impl FleetDispatch for DaemonDispatch {
         daemon.registry().get(&name).is_some()
     }
 
-    fn owner_of<'a>(
-        &'a self,
-        capability: &'a str,
-        arguments: &'a Value,
-    ) -> sw_kernel::EffectFuture<'a, Option<String>> {
-        Box::pin(async move {
-            let daemon = self.daemon.get()?;
-            let name = CapabilityName::new(capability).ok()?;
-            daemon.owner_of_call(&name, arguments).await
-        })
+    fn local_daemon(&self) -> Option<String> {
+        self.daemon.get().map(|d| d.info().id.to_string())
     }
 
     fn view_rows<'a>(&'a self, view: &'a str) -> sw_kernel::EffectFuture<'a, Vec<Value>> {
@@ -281,7 +273,22 @@ impl FleetDispatch for DaemonDispatch {
             self.rows(view)
                 .await
                 .into_iter()
-                .map(|row| row.get("current").cloned().unwrap_or(row))
+                .map(|row| {
+                    let Some(mut current) = row.get("current").cloned() else {
+                        return row;
+                    };
+                    // The catalogue labels a row's owner (and its key) beside its value.
+                    if let Some(members) = current.as_object_mut() {
+                        for label in ["key", "owner"] {
+                            if let Some(v) = row.get(label).filter(|v| !v.is_null())
+                                && !members.contains_key(label)
+                            {
+                                members.insert(label.into(), v.clone());
+                            }
+                        }
+                    }
+                    current
+                })
                 .collect()
         })
     }
