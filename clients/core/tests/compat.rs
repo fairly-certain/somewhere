@@ -107,6 +107,24 @@ fn golden_compat_fixtures_decode_leniently_across_n_minus_1_n_and_n_plus_1() {
                     let host = snap.host.expect("updates fixture has host row");
                     assert_eq!(host.key, "host");
                     assert_eq!(snap.clients.len(), 1);
+                    if entry.file != "v8-view-updates.json" {
+                        // v9 (N) and v10 (N+1) carry the multi-platform desktop catalog entry.
+                        let desktop = &host.clients["somewhere-desktop"];
+                        assert_eq!(desktop.rollout_percent, Some(50));
+                        assert!(desktop.targets.len() >= 6, "{:?}", desktop.targets.keys());
+                        let linux = desktop.download("linux-x64").expect("linux-x64 target");
+                        assert!(linux.signature_url.is_some());
+                        let arm = desktop.download("linux-arm64").expect("linux-arm64 target");
+                        assert!(
+                            arm.signature_url.is_some_and(|u| u.ends_with(".sig")),
+                            "linux-arm64-sig names the signature"
+                        );
+                        assert!(desktop.download("macos-arm64-dmg").is_some());
+                        assert!(desktop.download("windows-x64").is_some());
+                        assert_eq!(host.clients["mac-app"].targets.len(), 0);
+                    } else {
+                        assert!(!host.clients.contains_key("somewhere-desktop"));
+                    }
                     if entry.file == "v10-view-updates-extra.json" {
                         assert_eq!(host.channel, UpdateChannel::Unknown("nightly".into()));
                         assert_eq!(host.state, UpdateState::Unknown("paused_v9".into()));

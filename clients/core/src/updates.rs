@@ -191,6 +191,9 @@ impl<'de> Deserialize<'de> for UpdateState {
 }
 
 /// One thin client's release in the manifest's `clients` catalog (`UpdateClientCatalogEntry`).
+///
+/// `archive` / `archive_sha256` name the primary download every daemon understands; a
+/// multi-platform client such as `somewhere-desktop` also carries per-platform `targets`.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UpdateClientCatalogEntry {
@@ -202,6 +205,110 @@ pub struct UpdateClientCatalogEntry {
     pub archive_sha256: String,
     pub appcast: Option<String>,
     pub min_daemon_api: Option<u64>,
+    /// Per-platform downloads by target (`macos-arm64`, `macos-arm64-dmg`, `linux-x64`,
+    /// `linux-x64-sig`, `linux-arm64`, `windows-x64`, ...). Unreadable targets are skipped.
+    #[serde(
+        deserialize_with = "deserialize_lenient_targets",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub targets: BTreeMap<String, UpdateClientTarget>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notes_url: Option<String>,
+    /// Whether a client older than `version` must update before it keeps working.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub required: Option<bool>,
+    /// The share of clients, 0 to 100, offered this release; all when absent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rollout_percent: Option<u64>,
+}
+
+/// One platform's download of a thin client release (`UpdateClientTarget`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UpdateClientTarget {
+    #[serde(deserialize_with = "default_on_null")]
+    pub url: String,
+    #[serde(deserialize_with = "default_on_null")]
+    pub sha256: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
+    /// A detached signature over the download, such as an Ed25519 `.sig`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sig_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sig_sha256: Option<String>,
+}
+
+/// A verified download and its detached signature, when the catalog names one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClientDownload {
+    /// The catalog target key the download came from, such as `linux-x64`.
+    pub target: String,
+    pub url: String,
+    pub sha256: String,
+    pub size: Option<u64>,
+    pub signature_url: Option<String>,
+    pub signature_sha256: Option<String>,
+}
+
+impl UpdateClientCatalogEntry {
+    /// The download for `target` (such as `linux-x64`): its own `sig_url`, else the
+    /// `<target>-sig` entry's URL and digest, names the signature.
+    pub fn download(&self, target: &str) -> Option<ClientDownload> {
+        let main = self.targets.get(target).filter(|t| !t.url.is_empty())?;
+        let sig = self.targets.get(&format!("{target}-sig"));
+        Some(ClientDownload {
+            target: target.to_owned(),
+            url: main.url.clone(),
+            sha256: main.sha256.clone(),
+            size: main.size,
+            signature_url: main
+                .sig_url
+                .clone()
+                .or_else(|| sig.map(|s| s.url.clone()).filter(|u| !u.is_empty())),
+            signature_sha256: main
+                .sig_sha256
+                .clone()
+                .or_else(|| sig.map(|s| s.sha256.clone()).filter(|d| !d.is_empty())),
+        })
+    }
+
+    /// Whether `client_id` falls inside `rollout_percent`: a stable FNV-1a bucket of the ID,
+    /// 0 to 99, below the share. Absent means every client; 0 means none.
+    pub fn in_rollout(&self, client_id: &str) -> bool {
+        let Some(percent) = self.rollout_percent else {
+            return true;
+        };
+        rollout_bucket(client_id) < percent.min(100)
+    }
+}
+
+/// The 0-99 rollout bucket of `client_id` (64-bit FNV-1a over its UTF-8 bytes, mod 100).
+pub fn rollout_bucket(client_id: &str) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in client_id.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash % 100
+}
+
+fn deserialize_lenient_targets<'de, D>(
+    deserializer: D,
+) -> std::result::Result<BTreeMap<String, UpdateClientTarget>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let raw: Option<BTreeMap<String, Value>> = Option::deserialize(deserializer)?;
+    Ok(raw
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|(k, v)| {
+            serde_json::from_value::<UpdateClientTarget>(v)
+                .ok()
+                .map(|t| (k, t))
+        })
+        .collect())
 }
 
 /// An error carried on the host's `UpdateStatusRow`.
@@ -924,21 +1031,23 @@ mod tests {
                 let args = &intent["arguments"];
                 let mut guard = state.lock().unwrap();
                 guard.submitted.push(intent.clone());
-                guard.registered_client = Some(json!({
-                    "key": format!("client:{}", args["client_id"].as_str().unwrap()),
-                    "kind": "client",
-                    "client_id": args["client_id"],
-                    "client_kind": args["client_kind"],
-                    "version": args["version"],
-                    "platform": args["platform"],
-                    "update_driver": args["update_driver"],
-                    "compatible": true,
-                    "reload_requested": false,
-                    "last_seen": "2026-11-25T21:05:00Z",
-                    "available_version": "0.43.0"
-                }));
+                if args.get("client_id").is_some() {
+                    guard.registered_client = Some(json!({
+                        "key": format!("client:{}", args["client_id"].as_str().unwrap()),
+                        "kind": "client",
+                        "client_id": args["client_id"],
+                        "client_kind": args["client_kind"],
+                        "version": args["version"],
+                        "platform": args["platform"],
+                        "update_driver": args["update_driver"],
+                        "compatible": true,
+                        "reload_requested": false,
+                        "last_seen": "2026-11-25T21:05:00Z",
+                        "available_version": "0.43.0"
+                    }));
+                }
                 let mut op = op_sample.clone();
-                op["capability"] = json!(sw_names::UPDATES_CLIENT_REGISTER_V1);
+                op["capability"] = intent["capability"].clone();
                 op["arguments"] = args.clone();
                 op["intent"]["key"] = intent["key"].clone();
                 (202, vec![("Sw-Intent-Outcome", "new")], op)
@@ -1042,5 +1151,83 @@ mod tests {
             guard.submitted[0]["arguments"]["api_version"],
             CONTRACT_VERSION
         );
+        drop(guard);
+
+        // A typed request missing its required member is refused before anything is sent.
+        assert!(matches!(
+            core.submit_host_upgrade(&crate::HostUpgradeRequest::new(" "), None),
+            Err(CoreError::Invalid { .. })
+        ));
+        assert!(matches!(
+            core.quarantine_release(&crate::ReleaseQuarantineRequest::new("v1", ""), None),
+            Err(CoreError::Invalid { .. })
+        ));
+        assert_eq!(server.state.lock().unwrap().submitted.len(), 1);
+    }
+
+    #[test]
+    fn a_desktop_catalog_entry_reads_targets_downloads_and_rollout() {
+        let entry: UpdateClientCatalogEntry = serde_json::from_value(json!({
+            "version": "0.9.0",
+            "archive": "d-linux-x64.tar.zst",
+            "archive_sha256": "b".repeat(64),
+            "rollout_percent": 50,
+            "required": true,
+            "notes_url": "https://example.invalid/notes",
+            "targets": {
+                "linux-x64": {"url": "https://example.invalid/d-linux-x64.tar.zst", "sha256": "b".repeat(64), "size": 39},
+                "linux-x64-sig": {"url": "https://example.invalid/d-linux-x64.tar.zst.sig", "sha256": "e".repeat(64)},
+                "macos-arm64": {"url": "https://example.invalid/d.zip", "sha256": "f".repeat(64), "sig_url": "https://example.invalid/d.zip.sig", "future": 1},
+                "broken": "not an object"
+            },
+            "future_member": {"x": 1}
+        }))
+        .unwrap();
+        assert_eq!(entry.targets.len(), 3, "an unreadable target is skipped");
+        assert_eq!(entry.required, Some(true));
+
+        let linux = entry.download("linux-x64").unwrap();
+        assert_eq!(linux.size, Some(39));
+        assert_eq!(
+            linux.signature_url.as_deref(),
+            Some("https://example.invalid/d-linux-x64.tar.zst.sig"),
+            "the <target>-sig entry names the signature"
+        );
+        assert_eq!(linux.signature_sha256, Some("e".repeat(64)));
+        let mac = entry.download("macos-arm64").unwrap();
+        assert_eq!(
+            mac.signature_url.as_deref(),
+            Some("https://example.invalid/d.zip.sig")
+        );
+        assert!(entry.download("windows-x64").is_none());
+
+        // Rollout buckets are stable and split the population.
+        assert_eq!(rollout_bucket("desktop-1"), rollout_bucket("desktop-1"));
+        let inside = (0..1000)
+            .filter(|i| entry.in_rollout(&format!("client-{i}")))
+            .count();
+        assert!(
+            (400..600).contains(&inside),
+            "{inside} of 1000 in a 50% rollout"
+        );
+        let everyone = UpdateClientCatalogEntry::default();
+        assert!(everyone.in_rollout("anyone"));
+        let nobody = UpdateClientCatalogEntry {
+            rollout_percent: Some(0),
+            ..UpdateClientCatalogEntry::default()
+        };
+        assert!(!nobody.in_rollout("anyone"));
+
+        // N-1: an entry without the newer members writes none of them back.
+        let old = UpdateClientCatalogEntry {
+            version: "0.43.0".into(),
+            archive: "ForgeMac.zip".into(),
+            archive_sha256: "a".repeat(64),
+            ..UpdateClientCatalogEntry::default()
+        };
+        let written = serde_json::to_value(&old).unwrap();
+        for absent in ["targets", "notes_url", "required", "rollout_percent"] {
+            assert!(written.get(absent).is_none(), "{absent} written: {written}");
+        }
     }
 }

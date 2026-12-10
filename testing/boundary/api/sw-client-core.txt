@@ -29,6 +29,13 @@ sw_client_core::CancelStatus.operation: Option<OperationRecord>
 sw_client_core::CancelStatus.outcome: Outcome
 sw_client_core::CancelStatus.refusal: Option<Refusal>
 sw_client_core::CancelStatus: struct CancelStatus {}  #[derive(Clone, Debug, Eq, PartialEq, uniffi::Record)]
+sw_client_core::ClientDownload.sha256: String
+sw_client_core::ClientDownload.signature_sha256: Option<String>
+sw_client_core::ClientDownload.signature_url: Option<String>
+sw_client_core::ClientDownload.size: Option<u64>
+sw_client_core::ClientDownload.target: String
+sw_client_core::ClientDownload.url: String
+sw_client_core::ClientDownload: struct ClientDownload {}  #[derive(Clone, Debug, Eq, PartialEq)]
 sw_client_core::ClientPresence.available_version: Option<String>
 sw_client_core::ClientPresence.client_id: String
 sw_client_core::ClientPresence.client_kind: String
@@ -116,16 +123,21 @@ sw_client_core::Core: impl Core :: fn operation_raw(&self, id: String) -> Result
 sw_client_core::Core: impl Core :: fn output(&self, machine: String, query: OutputQuery, listener: Arc<dyn OutputListener>) -> Result<Arc<RawOutput>>
 sw_client_core::Core: impl Core :: fn preview_url(&self, machine: String, port: u16, instance: Option<String>) -> Result<PreviewUrl>
 sw_client_core::Core: impl Core :: fn probe(&self) -> Result<DaemonInfo>
+sw_client_core::Core: impl Core :: fn quarantine_release(&self, request: &ReleaseQuarantineRequest, key: Option<String>) -> Result<Submission>
 sw_client_core::Core: impl Core :: fn reconcile(&self) -> Result<Vec<ReconcileResult>>
 sw_client_core::Core: impl Core :: fn register_presence(&self, presence: ClientPresenceInput) -> Result<UpdatesSnapshot>
 sw_client_core::Core: impl Core :: fn save_draft(&self, capability: String, arguments: String, key: Option<String>) -> Result<IntentRecord>
 sw_client_core::Core: impl Core :: fn set_all_contexts(&self, enabled: bool)
 sw_client_core::Core: impl Core :: fn set_context(&self, context: Option<String>) -> Result<()>
+sw_client_core::Core: impl Core :: fn snooze_decision(&self, request: &SnoozeDecisionRequest, key: Option<String>) -> Result<Submission>
 sw_client_core::Core: impl Core :: fn submit(&self, capability: String, arguments: String, key: Option<String>) -> Result<Submission>
+sw_client_core::Core: impl Core :: fn submit_fleet_converge(&self, request: &FleetConvergeRequest, key: Option<String>) -> Result<Submission>
+sw_client_core::Core: impl Core :: fn submit_host_upgrade(&self, request: &HostUpgradeRequest, key: Option<String>) -> Result<Submission>
 sw_client_core::Core: impl Core :: fn submit_in_context(&self, capability: String, arguments: String, key: Option<String>, context: Option<String>) -> Result<Submission>
 sw_client_core::Core: impl Core :: fn subscribe(&self, view: String, from_cursor: Option<String>, listener: Arc<dyn StreamListener>) -> Arc<Subscription>
 sw_client_core::Core: impl Core :: fn trigger(&self, operation: String) -> Result<Submission>
 sw_client_core::Core: impl Core :: fn undo(&self, operation: String) -> Result<Submission>
+sw_client_core::Core: impl Core :: fn updates_convergence_snapshot(&self) -> Result<UpdatesConvergenceSnapshot>
 sw_client_core::Core: impl Core :: fn updates_snapshot(&self, channel: Option<&str>) -> Result<UpdatesSnapshot>
 sw_client_core::Core: impl Core :: fn view(&self, name: String, cursor: Option<String>, rows: Option<u32>, bytes: Option<u32>) -> Result<ViewPage>
 sw_client_core::Core: impl Core :: fn view_of(&self, name: String, subject: String, cursor: Option<String>, rows: Option<u32>, bytes: Option<u32>) -> Result<ViewPage>
@@ -174,6 +186,23 @@ sw_client_core::ExternalP256Signer: impl ExternalP256Signer :: fn new(public_key
 sw_client_core::ExternalP256Signer: impl P256Signer for ExternalP256Signer
 sw_client_core::ExternalP256Signer: impl std::fmt::Debug for ExternalP256Signer
 sw_client_core::ExternalP256Signer: struct ExternalP256Signer {..}
+sw_client_core::FleetConvergeRequest.allow_quarantined: bool
+sw_client_core::FleetConvergeRequest.batch_size: Option<u32>
+sw_client_core::FleetConvergeRequest.bundles: Vec<String>
+sw_client_core::FleetConvergeRequest.canary_host: Option<String>
+sw_client_core::FleetConvergeRequest.channel: Option<String>
+sw_client_core::FleetConvergeRequest.defer_offline: Option<bool>
+sw_client_core::FleetConvergeRequest.gateways: Vec<String>
+sw_client_core::FleetConvergeRequest.hosts: Vec<String>
+sw_client_core::FleetConvergeRequest.manifest_digest: Option<String>
+sw_client_core::FleetConvergeRequest.max_retries: Option<u32>
+sw_client_core::FleetConvergeRequest.sandboxes: Vec<String>
+sw_client_core::FleetConvergeRequest.target_version: String
+sw_client_core::FleetConvergeRequest: impl FleetConvergeRequest :: const CAPABILITY: &'static str = sw_names::FLEET_CONVERGE_V1
+sw_client_core::FleetConvergeRequest: impl FleetConvergeRequest :: fn arguments(&self) -> Value
+sw_client_core::FleetConvergeRequest: impl FleetConvergeRequest :: fn intent_body(&self) -> Value
+sw_client_core::FleetConvergeRequest: impl FleetConvergeRequest :: fn new(target_version: impl Into<String>) -> Self
+sw_client_core::FleetConvergeRequest: struct FleetConvergeRequest {}  #[derive(Clone, Debug, Default, Eq, PartialEq)]
 sw_client_core::FleetConvergenceTree.clients: Vec<ClientPresence>
 sw_client_core::FleetConvergenceTree.cursor: Option<String>
 sw_client_core::FleetConvergenceTree.decisions: Vec<PendingDecision>
@@ -225,6 +254,17 @@ sw_client_core::HostUpdateStatus.staged_version: Option<String>
 sw_client_core::HostUpdateStatus.state: UpdateState
 sw_client_core::HostUpdateStatus.update_available: bool
 sw_client_core::HostUpdateStatus: struct HostUpdateStatus {}  #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+sw_client_core::HostUpgradeRequest.allow_quarantined: bool
+sw_client_core::HostUpgradeRequest.channel: Option<String>
+sw_client_core::HostUpgradeRequest.dry_run: bool
+sw_client_core::HostUpgradeRequest.host: Option<String>
+sw_client_core::HostUpgradeRequest.manifest_digest: Option<String>
+sw_client_core::HostUpgradeRequest.target_version: String
+sw_client_core::HostUpgradeRequest: impl HostUpgradeRequest :: const CAPABILITY: &'static str = sw_names::HOST_UPGRADE_V1
+sw_client_core::HostUpgradeRequest: impl HostUpgradeRequest :: fn arguments(&self) -> Value
+sw_client_core::HostUpgradeRequest: impl HostUpgradeRequest :: fn intent_body(&self) -> Value
+sw_client_core::HostUpgradeRequest: impl HostUpgradeRequest :: fn new(target_version: impl Into<String>) -> Self
+sw_client_core::HostUpgradeRequest: struct HostUpgradeRequest {}  #[derive(Clone, Debug, Default, Eq, PartialEq)]
 sw_client_core::IntentRecord.arguments: String
 sw_client_core::IntentRecord.authority: String
 sw_client_core::IntentRecord.capability: String
@@ -435,6 +475,15 @@ sw_client_core::RelayDescriptor: impl RelayDescriptor :: fn is_disabled(&self) -
 sw_client_core::RelayDescriptor: impl RelayDescriptor :: fn validate(&self, allow_insecure_loopback: bool) -> Result<(), SeatAuthError>
 sw_client_core::RelayDescriptor: impl std::fmt::Debug for RelayDescriptor
 sw_client_core::RelayDescriptor: struct RelayDescriptor {}  #[derive(Clone, Default, Deserialize, Eq, PartialEq, Serialize, uniffi::Record)]
+sw_client_core::ReleaseQuarantineRequest.clear: bool
+sw_client_core::ReleaseQuarantineRequest.manifest_digest: Option<String>
+sw_client_core::ReleaseQuarantineRequest.reason: String
+sw_client_core::ReleaseQuarantineRequest.version: String
+sw_client_core::ReleaseQuarantineRequest: impl ReleaseQuarantineRequest :: const CAPABILITY: &'static str = sw_names::RELEASE_QUARANTINE_V1
+sw_client_core::ReleaseQuarantineRequest: impl ReleaseQuarantineRequest :: fn arguments(&self) -> Value
+sw_client_core::ReleaseQuarantineRequest: impl ReleaseQuarantineRequest :: fn intent_body(&self) -> Value
+sw_client_core::ReleaseQuarantineRequest: impl ReleaseQuarantineRequest :: fn new(version: impl Into<String>, reason: impl Into<String>) -> Self
+sw_client_core::ReleaseQuarantineRequest: struct ReleaseQuarantineRequest {}  #[derive(Clone, Debug, Default, Eq, PartialEq)]
 sw_client_core::RetryPolicy.base_ms: u64
 sw_client_core::RetryPolicy.cap_ms: u64
 sw_client_core::RetryPolicy.stable_ms: u64
@@ -544,6 +593,13 @@ sw_client_core::SkewDirection::Aligned: Aligned
 sw_client_core::SkewDirection::DaemonAhead: DaemonAhead
 sw_client_core::SkewDirection::DaemonBehind: DaemonBehind
 sw_client_core::SkewDirection::Incompatible: Incompatible
+sw_client_core::SnoozeDecisionRequest.duration_seconds: Option<u64>
+sw_client_core::SnoozeDecisionRequest.operation: String
+sw_client_core::SnoozeDecisionRequest.reason: Option<String>
+sw_client_core::SnoozeDecisionRequest: impl SnoozeDecisionRequest :: const CAPABILITY: &'static str = sw_names::UPDATES_DECISION_SNOOZE_V1
+sw_client_core::SnoozeDecisionRequest: impl SnoozeDecisionRequest :: fn arguments(&self) -> Value
+sw_client_core::SnoozeDecisionRequest: impl SnoozeDecisionRequest :: fn intent_body(&self) -> Value
+sw_client_core::SnoozeDecisionRequest: struct SnoozeDecisionRequest {}  #[derive(Clone, Debug, Default, Eq, PartialEq)]
 sw_client_core::SnoozeRow.key: String
 sw_client_core::SnoozeRow.kind: String
 sw_client_core::SnoozeRow.operation: String
@@ -617,8 +673,20 @@ sw_client_core::UpdateClientCatalogEntry.appcast: Option<String>
 sw_client_core::UpdateClientCatalogEntry.archive: String
 sw_client_core::UpdateClientCatalogEntry.archive_sha256: String
 sw_client_core::UpdateClientCatalogEntry.min_daemon_api: Option<u64>
+sw_client_core::UpdateClientCatalogEntry.notes_url: Option<String>
+sw_client_core::UpdateClientCatalogEntry.required: Option<bool>
+sw_client_core::UpdateClientCatalogEntry.rollout_percent: Option<u64>
+sw_client_core::UpdateClientCatalogEntry.targets: BTreeMap<String, UpdateClientTarget>
 sw_client_core::UpdateClientCatalogEntry.version: String
+sw_client_core::UpdateClientCatalogEntry: impl UpdateClientCatalogEntry :: fn download(&self, target: &str) -> Option<ClientDownload>
+sw_client_core::UpdateClientCatalogEntry: impl UpdateClientCatalogEntry :: fn in_rollout(&self, client_id: &str) -> bool
 sw_client_core::UpdateClientCatalogEntry: struct UpdateClientCatalogEntry {}  #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+sw_client_core::UpdateClientTarget.sha256: String
+sw_client_core::UpdateClientTarget.sig_sha256: Option<String>
+sw_client_core::UpdateClientTarget.sig_url: Option<String>
+sw_client_core::UpdateClientTarget.size: Option<u64>
+sw_client_core::UpdateClientTarget.url: String
+sw_client_core::UpdateClientTarget: struct UpdateClientTarget {}  #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 sw_client_core::UpdateState: enum UpdateState  #[derive(Clone, Debug, Eq, PartialEq)]
 sw_client_core::UpdateState: impl Default for UpdateState
 sw_client_core::UpdateState: impl Serialize for UpdateState
@@ -998,6 +1066,7 @@ sw_client_core::output::spawn: fn spawn(inner: Arc<Inner>, machine: String, quer
 sw_client_core::parse_reload_signal: fn parse_reload_signal(payload: &str) -> Option<ClientReloadSignal>
 sw_client_core::preview: mod
 sw_client_core::preview::PreviewUrl: pub use sw_client_core::PreviewUrl
+sw_client_core::rollout_bucket: fn rollout_bucket(client_id: &str) -> u64
 sw_client_core::runtime: mod
 sw_client_core::runtime::HostClock: pub use sw_client_core::HostClock
 sw_client_core::runtime::Jitter: trait Jitter: Send + Sync
@@ -1135,8 +1204,14 @@ sw_client_core::transport::Interrupter: pub use sw_client_core::Interrupter
 sw_client_core::transport::StreamConnector: pub use sw_client_core::StreamConnector
 sw_client_core::transport::StreamError: pub use sw_client_core::StreamError
 sw_client_core::transport::UnixStreamConnector: pub use sw_client_core::UnixStreamConnector
+sw_client_core::update_requests: mod
+sw_client_core::update_requests::FleetConvergeRequest: pub use sw_client_core::FleetConvergeRequest
+sw_client_core::update_requests::HostUpgradeRequest: pub use sw_client_core::HostUpgradeRequest
+sw_client_core::update_requests::ReleaseQuarantineRequest: pub use sw_client_core::ReleaseQuarantineRequest
+sw_client_core::update_requests::SnoozeDecisionRequest: pub use sw_client_core::SnoozeDecisionRequest
 sw_client_core::updates: mod
 sw_client_core::updates::CLIENT_RELOAD_REQUESTED: const CLIENT_RELOAD_REQUESTED: &str = "client.reload_requested"
+sw_client_core::updates::ClientDownload: pub use sw_client_core::ClientDownload
 sw_client_core::updates::ClientPresence: pub use sw_client_core::ClientPresence
 sw_client_core::updates::ClientPresenceInput: pub use sw_client_core::ClientPresenceInput
 sw_client_core::updates::ClientReloadSignal: pub use sw_client_core::ClientReloadSignal
@@ -1144,10 +1219,12 @@ sw_client_core::updates::HostUpdateStatus: pub use sw_client_core::HostUpdateSta
 sw_client_core::updates::UPDATES_VIEW: const UPDATES_VIEW: &str = "updates"
 sw_client_core::updates::UpdateChannel: pub use sw_client_core::UpdateChannel
 sw_client_core::updates::UpdateClientCatalogEntry: pub use sw_client_core::UpdateClientCatalogEntry
+sw_client_core::updates::UpdateClientTarget: pub use sw_client_core::UpdateClientTarget
 sw_client_core::updates::UpdateState: pub use sw_client_core::UpdateState
 sw_client_core::updates::UpdateStatusError: pub use sw_client_core::UpdateStatusError
 sw_client_core::updates::UpdatesSnapshot: pub use sw_client_core::UpdatesSnapshot
 sw_client_core::updates::parse_reload_signal: pub use sw_client_core::parse_reload_signal
+sw_client_core::updates::rollout_bucket: pub use sw_client_core::rollout_bucket
 sw_client_core::views: mod
 sw_client_core::views::REGISTRY: const REGISTRY: &str = "registry"
 sw_client_core::views::Target: enum Target  #[derive(Clone, Debug)]
