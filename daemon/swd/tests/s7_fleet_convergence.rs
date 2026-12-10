@@ -94,6 +94,10 @@ struct FakeConvergenceExecutor {
     fail_targets: Mutex<BTreeMap<String, String>>,
     offline_targets: Mutex<BTreeSet<String>>,
     retry_once_targets: Mutex<BTreeSet<String>>,
+    /// Hosts whose step never answers, as a child stuck waiting would.
+    hang_targets: Mutex<BTreeSet<String>>,
+    /// The runs halted.
+    halts: Mutex<Vec<String>>,
 }
 
 impl FakeConvergenceExecutor {
@@ -190,6 +194,14 @@ impl FakeConvergenceExecutor {
 }
 
 impl swd::convergence::ConvergenceExecutor for FakeConvergenceExecutor {
+    fn halt<'a>(&'a self, ctx: &'a swd::convergence::StepContext) -> EffectFuture<'a, Value> {
+        self.halts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(ctx.run.clone());
+        Box::pin(async { Value::Null })
+    }
+
     fn upgrade_host<'a>(
         &'a self,
         _ctx: &'a swd::convergence::StepContext,
@@ -198,6 +210,14 @@ impl swd::convergence::ConvergenceExecutor for FakeConvergenceExecutor {
         _manifest_digest: Option<&'a str>,
         _dry_run: bool,
     ) -> EffectFuture<'a, swd::convergence::TargetOutcome> {
+        if self
+            .hang_targets
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(host)
+        {
+            return Box::pin(std::future::pending());
+        }
         let wave = if self.calls_snapshot().is_empty() {
             "canary"
         } else {
@@ -1250,6 +1270,98 @@ async fn unix_request(
         .to_bytes()
         .to_vec();
     (status, body)
+}
+
+/// A step that never answers does not outlive the run: fleet.converge.v1 halts at its own
+/// deadline, inside the driver's bound, cancelling its children and dropping its held
+/// deferrals; a bundle.sync.v1 that fails halts its children too.
+#[tokio::test]
+async fn s7_8_a_stuck_run_is_halted_at_its_deadline_and_a_failed_sync_halts() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let clock = Arc::new(ManualClock::new(t0()));
+    let (exec, _, state, hooks) = new_hooks(None);
+    exec.hang_targets
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert("host-stuck".into());
+    exec.set_offline("host-away", true);
+    exec.set_fail("acme-core", "registry refused");
+    let (_, started, _) =
+        compose_daemon(dir.path(), "stuck", 81, &clock, allow_all_policy(), hooks).await;
+
+    let accepted = started
+        .daemon
+        .submit(Intent {
+            principal: Principal::Person("example@local".into()),
+            delegation: None,
+            parent: None,
+            key: IntentKey::new("s7-8-stuck").expect("key"),
+            capability: CapabilityName::new(names::FLEET_CONVERGE_V1).expect("cap"),
+            arguments: json!({
+                "target_version": "0.47.0",
+                "hosts": ["host-away", "host-stuck"],
+                "defer_offline": true,
+            }),
+            expires: None,
+            preconditions: Vec::new(),
+            context: Default::default(),
+        })
+        .await
+        .expect("submit");
+    let op_id = accepted.operation();
+    let mut settled = None;
+    for _ in 0..4_000 {
+        if let Some(op) = started.daemon.operation(op_id).await.expect("op")
+            && let OperationState::Settled(terminal) = &op.record.state
+        {
+            settled = Some((terminal.clone(), op));
+            break;
+        }
+        clock.advance(SignedDuration::from_secs(1));
+        tokio::task::yield_now().await;
+    }
+    let (terminal, op) = settled.expect("the stuck run settled");
+    let message = op
+        .journal
+        .iter()
+        .rev()
+        .find_map(|e| match &e.body {
+            sw_kernel::Body::Result(r) => r.error.as_ref().map(|e| e.message.clone()),
+            _ => None,
+        })
+        .unwrap_or_default();
+    assert!(
+        matches!(&terminal, Terminal::Failed(r) if r.as_str() == "SW_CONVERGE_DISPATCH_TIMEOUT"),
+        "{terminal:?}: {message}"
+    );
+    assert!(message.contains("was halted"), "{message}");
+    assert_eq!(
+        *exec.halts.lock().unwrap_or_else(PoisonError::into_inner),
+        vec![op_id.to_string()],
+        "the run halted once, at its own deadline"
+    );
+    assert!(
+        state.deferred_list().is_empty(),
+        "the stuck run's held deferral of host-away was dropped"
+    );
+
+    let (kind, reason, op) = submit_and_settle(
+        &started,
+        &clock,
+        names::BUNDLE_SYNC_V1,
+        "s7-8-sync",
+        json!({"bundle": "acme-core", "version": "1.2.0"}),
+    )
+    .await;
+    assert_eq!(kind, TerminalKind::Failed);
+    assert_eq!(reason.as_deref(), Some("SW_BUNDLE_SYNC_FAILED"));
+    assert!(
+        exec.halts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(&op.record.id.to_string()),
+        "a failed bundle.sync.v1 withdrew its children"
+    );
 }
 
 #[tokio::test]

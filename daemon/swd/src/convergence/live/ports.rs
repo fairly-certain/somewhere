@@ -74,6 +74,12 @@ pub trait FleetDispatch: Send + Sync + fmt::Debug {
     /// Cancels the children of `ctx`'s Operation that have not settled, here or at their
     /// owner, and answers the Operations it asked to cancel.
     fn cancel_children<'a>(&'a self, ctx: &'a StepContext) -> EffectFuture<'a, Vec<String>>;
+
+    /// Cancels the recorded children of runs that are no longer running (aborted, or stopped
+    /// by a crash), at a start. Answers the Operations it cancelled.
+    fn recover_children(&self) -> EffectFuture<'_, Vec<String>> {
+        Box::pin(async { Vec::new() })
+    }
 }
 
 /// One run of the host updater.

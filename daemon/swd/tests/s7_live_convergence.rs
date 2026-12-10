@@ -188,6 +188,7 @@ impl swd::serve::Extras for LiveExtras {
 
 struct Daemon {
     started: Started,
+    hooks: swd::updates::ConvergenceHooks,
     clock: Arc<ManualClock>,
     runner: Arc<FakeUpdaterRunner>,
     home: PathBuf,
@@ -195,8 +196,20 @@ struct Daemon {
 }
 
 async fn compose(name: &str, seed: u64, updates_yaml: &str) -> Daemon {
+    compose_with(name, seed, updates_yaml, |_| ()).await
+}
+
+/// [`compose`], after `before` has prepared the daemon's home (state a previous start left).
+async fn compose_with(
+    name: &str,
+    seed: u64,
+    updates_yaml: &str,
+    before: impl FnOnce(&std::path::Path),
+) -> Daemon {
     let dir = tempfile::tempdir().expect("tempdir");
     let home = dir.path().join(name);
+    std::fs::create_dir_all(&home).expect("home");
+    before(&home);
     let config_dir = home.join(".config").join("somewhere");
     let state_dir = home.join(".local").join("state").join("somewhere");
     let bin_dir = home.join(".local").join("bin");
@@ -252,6 +265,7 @@ async fn compose(name: &str, seed: u64, updates_yaml: &str) -> Daemon {
     .expect("open driver");
     Daemon {
         started,
+        hooks: composed.convergence.clone(),
         clock,
         runner,
         home,
@@ -574,6 +588,51 @@ async fn live_fleet_converge_refuses_a_local_channel_before_any_wave() {
             .iter()
             .any(|r| r.get("key").and_then(Value::as_str) == Some("quarantine:v0.47.0")),
         "no wave ran, so nothing halted or was quarantined"
+    );
+}
+
+/// The children a previous start's run left recorded (the driver aborted it, or the daemon
+/// stopped) are recovered at the next start: one that settled, or that this daemon does not
+/// know, is forgotten; one whose cancellation cannot be delivered stays recorded.
+#[tokio::test]
+async fn a_start_recovers_the_children_an_aborted_run_left_behind() {
+    let at = t0();
+    let parent = sw_kernel::OperationId::from_parts(at, 1).to_string();
+    let gone = sw_kernel::OperationId::from_parts(at, 2).to_string();
+    let away = sw_kernel::OperationId::from_parts(at, 3).to_string();
+    let caller = json!({"run": parent, "principal": "example@local", "context": "default"});
+    let ledger = json!({
+        parent.clone(): [
+            {"operation": gone, "caller": caller},
+            {"operation": away, "owner": "dmn_unreachable", "caller": caller},
+        ]
+    });
+    let d = compose_with("live-recover", 906, LIVE, |home| {
+        let dir = home.join(".local/state/somewhere/convergence");
+        std::fs::create_dir_all(&dir).expect("state");
+        std::fs::write(dir.join("active_children.json"), ledger.to_string()).expect("ledger");
+    })
+    .await;
+    let recovered = d.hooks.executor.recover().await;
+    assert_eq!(recovered["cancelled_children"], json!([]), "{recovered}");
+    let left: Value = serde_json::from_str(
+        &std::fs::read_to_string(
+            d.home
+                .join(".local/state/somewhere/convergence/active_children.json"),
+        )
+        .expect("ledger"),
+    )
+    .expect("reads");
+    let ops: Vec<&str> = left[&parent]
+        .as_array()
+        .expect("the run's children")
+        .iter()
+        .filter_map(|c| c["operation"].as_str())
+        .collect();
+    assert_eq!(
+        ops,
+        vec![away.as_str()],
+        "the unknown child is forgotten; the undelivered one is kept: {left}"
     );
 }
 

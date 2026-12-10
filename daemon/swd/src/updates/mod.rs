@@ -302,7 +302,10 @@ pub fn default_hooks(
     };
     let program = live::ProcessHostUpdater::discover(home);
     let ports = live::LivePorts {
-        dispatch: Arc::new(live::DaemonDispatch::new(composer.daemon(), clock.clone())),
+        dispatch: Arc::new(
+            live::DaemonDispatch::durable(composer.daemon(), clock.clone(), &dir)
+                .map_err(unreadable)?,
+        ),
         updater: Arc::new(live::ProcessHostUpdater::new(
             runner.clone(),
             program.clone(),

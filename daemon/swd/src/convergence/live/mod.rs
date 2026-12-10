@@ -26,6 +26,7 @@
 //! `pending_privileged` detail naming the command a person runs.
 
 pub mod activation;
+mod children;
 pub mod dispatch;
 mod host;
 pub mod journal;
@@ -385,6 +386,15 @@ impl ConvergenceExecutor for LiveConvergenceExecutor {
 
     fn halt<'a>(&'a self, ctx: &'a StepContext) -> EffectFuture<'a, Value> {
         Box::pin(self.halt_run(ctx))
+    }
+
+    fn recover(&self) -> EffectFuture<'_, Value> {
+        Box::pin(async move {
+            json!({
+                "cancelled_children": self.dispatch.recover_children().await,
+                "activations": self.reconcile_activations(),
+            })
+        })
     }
 }
 

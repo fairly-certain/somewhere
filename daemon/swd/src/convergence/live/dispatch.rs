@@ -5,13 +5,16 @@
 //! federation proxy (`Daemon::carry`), which carries a person or a delegated run and refuses
 //! a root daemon principal.
 //!
-//! Every child that has not settled is tracked by its parent, so a step that runs past its
-//! bound, or a wave that halts, cancels it here or at its owner rather than leaving it to
-//! change the target after the run gave up on it.
+//! Every child that has not settled is tracked by its run, durably and before the step waits
+//! on it ([`super::children`]), so a step that runs past its bound, a wave that halts, a run
+//! the driver aborts at its capability's bound, or a crash cancels it here or at its owner
+//! rather than leaving it to change the target after the run gave up on it. A timed-out child
+//! stays tracked until its cancellation is delivered or it settled; the next start recovers
+//! the children of runs that are no longer running ([`DaemonDispatch::recover`]).
 
-use std::collections::BTreeMap;
 use std::fmt;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::path::Path;
+use std::sync::Arc;
 
 use jiff::{SignedDuration, Timestamp};
 use serde_json::{Value, json};
@@ -21,6 +24,7 @@ use sw_kernel::{
     Budget, CapabilityName, Intent, IntentKey, OperationId, OperationIntent, Submitted, ViewRequest,
 };
 
+use super::children::{Child, ChildLedger};
 pub(crate) use super::wire::resolve_in;
 use super::wire::{failed, from_core, settled, settled_wire, stopped, timed_out};
 use super::{Dispatched, FleetDispatch, Route};
@@ -44,7 +48,7 @@ pub struct DaemonDispatch {
     clock: Arc<dyn Clock>,
     settle_timeout: SignedDuration,
     /// The children that have not settled, by the run whose step submitted them.
-    live: Mutex<BTreeMap<String, Vec<Live>>>,
+    children: ChildLedger,
 }
 
 impl fmt::Debug for DaemonDispatch {
@@ -61,8 +65,17 @@ impl DaemonDispatch {
             daemon,
             clock,
             settle_timeout: DEFAULT_SETTLE_TIMEOUT,
-            live: Mutex::default(),
+            children: ChildLedger::default(),
         }
+    }
+
+    /// A dispatcher whose unsettled children are kept in `dir/active_children.json`,
+    /// reloading what a previous start left there for [`Self::recover`].
+    pub fn durable(daemon: DaemonSlot, clock: Arc<dyn Clock>, dir: &Path) -> Result<Self, String> {
+        Ok(Self {
+            children: ChildLedger::durable(dir)?,
+            ..Self::new(daemon, clock)
+        })
     }
 
     #[must_use]
@@ -71,23 +84,97 @@ impl DaemonDispatch {
         self
     }
 
-    fn track(&self, run: &str, child: Live) {
-        self.live
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .entry(run.to_owned())
-            .or_default()
-            .push(child);
+    /// Records `child` of `ctx`'s run durably before anything waits on it. When it cannot be
+    /// recorded, it is cancelled at once and the step fails: a crash would orphan it.
+    async fn track(&self, daemon: &Daemon, ctx: &StepContext, child: &Live) -> Option<Dispatched> {
+        let record = Child {
+            operation: child.operation.to_string(),
+            owner: child.owner.clone(),
+            caller: ctx.persisted(),
+        };
+        let Err(e) = self.children.track(&ctx.run, record) else {
+            return None;
+        };
+        let cancelled = self.cancel(daemon, ctx, child).await;
+        Some(Dispatched::Failed {
+            reason: reason::SW_CONVERGE_STATE_UNWRITTEN.as_str().to_owned(),
+            message: format!(
+                "child {} was not recorded durably ({e}), so it was cancelled (delivered: {cancelled})",
+                child.operation
+            ),
+        })
     }
 
     fn untrack(&self, run: &str, operation: OperationId) {
-        let mut live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(children) = live.get_mut(run) {
-            children.retain(|c| c.operation != operation);
-            if children.is_empty() {
-                live.remove(run);
+        self.children.untrack(run, &operation.to_string());
+    }
+
+    /// Whether `child` has settled, here or as its owner last answered.
+    async fn settled_now(&self, daemon: &Daemon, child: &Live) -> bool {
+        match &child.owner {
+            // An Operation this daemon does not know cannot still change anything.
+            None => match daemon.operation(child.operation).await {
+                Ok(Some(read)) => settled(&read).is_some(),
+                Ok(None) => true,
+                Err(_) => false,
+            },
+            Some(_) => match daemon.remote(child.operation).await {
+                Some(Remote::Replicated { read, .. }) => settled(&read).is_some(),
+                Some(Remote::Answered { operation, .. }) => settled_wire(&operation)
+                    .is_some_and(|d| !matches!(d, Dispatched::AwaitingDecision { .. })),
+                None => false,
+            },
+        }
+    }
+
+    /// Cancels `child` of `run` as `ctx`'s caller, and forgets it once the cancellation was
+    /// delivered or it settled: one that is neither stays recorded for the next attempt.
+    async fn withdraw(&self, daemon: &Daemon, ctx: &StepContext, run: &str, child: &Live) -> bool {
+        if self.settled_now(daemon, child).await {
+            self.untrack(run, child.operation);
+            return false;
+        }
+        if self.cancel(daemon, ctx, child).await {
+            self.untrack(run, child.operation);
+            return true;
+        }
+        tracing::warn!(operation = %child.operation, owner = ?child.owner, "fleet.converge: a live child could not be cancelled; it stays recorded");
+        false
+    }
+
+    /// Cancels the recorded children of every run that is no longer running (a run the
+    /// driver aborted, or one a crash stopped), and forgets those that settled. Answers the
+    /// Operations it cancelled.
+    pub async fn recover(&self) -> Vec<String> {
+        let Some(daemon) = self.daemon.get() else {
+            return Vec::new();
+        };
+        let mut cancelled = Vec::new();
+        for (run, child) in self.children.all() {
+            let Ok(operation) = child.operation.parse::<OperationId>() else {
+                self.children.untrack(&run, &child.operation);
+                continue;
+            };
+            // A run still running halts or finishes its own children.
+            if let Ok(parent) = run.parse::<OperationId>()
+                && let Ok(Some(read)) = daemon.operation(parent).await
+                && !matches!(read.record.state, sw_kernel::OperationState::Settled(_))
+            {
+                continue;
+            }
+            let Some(ctx) = StepContext::replayed(&child.caller, "recover") else {
+                tracing::warn!(%run, operation = %child.operation, "fleet.converge: an orphaned child names no caller to cancel it as");
+                continue;
+            };
+            let live = Live {
+                operation,
+                owner: child.owner.clone(),
+            };
+            if self.withdraw(daemon, &ctx, &run, &live).await {
+                cancelled.push(child.operation.clone());
             }
         }
+        cancelled
     }
 
     async fn rows(&self, view: &str) -> Vec<Value> {
@@ -217,7 +304,8 @@ impl DaemonDispatch {
         }
     }
 
-    /// Follows `child` until it settles or `deadline` passes; past it, cancels the child.
+    /// Follows `child`, recorded first, until it settles or `deadline` passes; past it,
+    /// cancels the child, which stays recorded until the cancellation was delivered.
     async fn follow(
         &self,
         daemon: &Daemon,
@@ -225,23 +313,25 @@ impl DaemonDispatch {
         child: Live,
         deadline: Timestamp,
     ) -> Dispatched {
-        self.track(&ctx.run, child.clone());
+        if let Some(refused) = self.track(daemon, ctx, &child).await {
+            return refused;
+        }
         let settled = match child.owner {
             None => self.settle_local(child.operation, deadline).await,
             Some(_) => self.settle_remote(child.operation, deadline).await,
         };
-        let done = match settled {
-            Some(done) => done,
+        match settled {
+            // A child waiting on a person stays tracked, so a halt withdraws its ask.
+            Some(done @ Dispatched::AwaitingDecision { .. }) => done,
+            Some(done) => {
+                self.untrack(&ctx.run, child.operation);
+                done
+            }
             None => {
-                let cancelled = self.cancel(daemon, ctx, &child).await;
+                let cancelled = self.withdraw(daemon, ctx, &ctx.run, &child).await;
                 timed_out(child.operation, cancelled)
             }
-        };
-        // A child waiting on a person stays tracked, so a halt withdraws its ask.
-        if !matches!(done, Dispatched::AwaitingDecision { .. }) {
-            self.untrack(&ctx.run, child.operation);
         }
-        done
     }
 }
 
@@ -350,8 +440,7 @@ impl FleetDispatch for DaemonDispatch {
                 match settled_wire(&carried.operation) {
                     // Tracked before it is answered, so a halt withdraws the ask at its owner.
                     Some(done @ Dispatched::AwaitingDecision { .. }) => {
-                        self.track(&ctx.run, child);
-                        return done;
+                        return self.track(daemon, ctx, &child).await.unwrap_or(done);
                     }
                     // The owner's authenticated answer names the output: it holds as it is.
                     Some(Dispatched::Succeeded { output }) if !output.is_null() => {
@@ -366,16 +455,15 @@ impl FleetDispatch for DaemonDispatch {
             match daemon.submit(intent).await {
                 Ok(Submitted::Asked { operation, .. }) => {
                     // Tracked, so a halt withdraws the ask rather than leaving it pending.
-                    self.track(
-                        &ctx.run,
-                        Live {
-                            operation,
-                            owner: None,
-                        },
-                    );
-                    Dispatched::AwaitingDecision {
-                        operation: operation.to_string(),
-                    }
+                    let child = Live {
+                        operation,
+                        owner: None,
+                    };
+                    self.track(daemon, ctx, &child)
+                        .await
+                        .unwrap_or(Dispatched::AwaitingDecision {
+                            operation: operation.to_string(),
+                        })
                 }
                 Ok(submitted) => {
                     let child = Live {
@@ -397,21 +485,25 @@ impl FleetDispatch for DaemonDispatch {
             let Some(daemon) = self.daemon.get() else {
                 return Vec::new();
             };
-            let children = self
-                .live
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .remove(&ctx.run)
-                .unwrap_or_default();
             let mut cancelled = Vec::new();
-            for child in children {
-                if self.cancel(daemon, ctx, &child).await {
-                    cancelled.push(child.operation.to_string());
-                } else {
-                    tracing::warn!(operation = %child.operation, owner = ?child.owner, "fleet.converge: a live child could not be cancelled");
+            for child in self.children.of_run(&ctx.run) {
+                let Ok(operation) = child.operation.parse::<OperationId>() else {
+                    self.children.untrack(&ctx.run, &child.operation);
+                    continue;
+                };
+                let live = Live {
+                    operation,
+                    owner: child.owner,
+                };
+                if self.withdraw(daemon, ctx, &ctx.run, &live).await {
+                    cancelled.push(child.operation);
                 }
             }
             cancelled
         })
+    }
+
+    fn recover_children(&self) -> sw_kernel::EffectFuture<'_, Vec<String>> {
+        Box::pin(self.recover())
     }
 }

@@ -6,6 +6,7 @@
 pub mod context;
 pub mod deferred;
 mod describe;
+mod guard;
 pub mod handlers;
 pub mod live;
 pub mod reconnect;
@@ -197,6 +198,13 @@ pub trait ConvergenceExecutor: Send + Sync + std::fmt::Debug {
     /// The executor's clock, when it has one: a replay refuses a grant that ended by it.
     fn now(&self) -> Option<jiff::Timestamp> {
         None
+    }
+
+    /// Runs once as the daemon starts serving: the live executor cancels the recorded
+    /// children of runs that are no longer running (aborted at their bound, or stopped by a
+    /// crash) and reconciles its detached activations again. Answers what it did.
+    fn recover(&self) -> EffectFuture<'_, Value> {
+        Box::pin(async { Value::Null })
     }
 
     /// Runs when a wave halts or a step times out: the live executor cancels the children of

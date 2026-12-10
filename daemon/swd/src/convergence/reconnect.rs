@@ -89,6 +89,12 @@ pub(crate) async fn wake_waiting(hooks: &ConvergenceHooks, state: &ConvergenceSt
 
 /// Follows `daemon` until it stops, replaying deferred targets when a peer reconnects.
 pub async fn run(hooks: ConvergenceHooks, daemon: Daemon) {
+    // Children a run left behind when the driver aborted it or the daemon stopped are
+    // cancelled before anything else converges.
+    let recovered = hooks.executor.recover().await;
+    if !recovered.is_null() {
+        tracing::info!(%recovered, "fleet.converge: recovered at start");
+    }
     let state = hooks.state.clone();
     let mut changes = daemon.feed().changes();
     let mut seen: BTreeMap<String, bool> = BTreeMap::new();

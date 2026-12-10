@@ -14,6 +14,7 @@ use sw_kernel::{
 };
 
 use super::describe::{describe_bundle_sync, describe_fleet_converge, describe_host_upgrade};
+use super::guard::{HaltOnDrop, within};
 use super::waves::{WavePlan, execute_waves};
 use super::{
     ConvergenceExecutor, ConvergenceState, StepContext, TargetOutcome, Verb, failed_err, reason,
@@ -29,6 +30,12 @@ const BUNDLE_SYNC_OUTPUT: &str = r#"{"type":"object","properties":{"bundle":{"ty
 
 const FLEET_CONVERGE_INPUT: &str = r#"{"type":"object","additionalProperties":false,"required":["target_version"],"properties":{"target_version":{"type":"string","minLength":1,"maxLength":128},"channel":{"type":"string","enum":["stable","beta","canary","local"]},"manifest_digest":{"type":"string","maxLength":128},"canary_host":{"type":"string","maxLength":128},"gateways":{"type":"array","items":{"type":"string"}},"hosts":{"type":"array","items":{"type":"string"}},"bundles":{"type":"array","items":{"type":"string"}},"sandboxes":{"type":"array","items":{"type":"string"}},"batch_size":{"type":"integer","minimum":1,"maximum":100},"defer_offline":{"type":"boolean"},"allow_quarantined":{"type":"boolean"},"max_retries":{"type":"integer","minimum":0,"maximum":10}}}"#;
 const FLEET_CONVERGE_OUTPUT: &str = r#"{"type":"object","properties":{"target_version":{"type":"string"},"waves_completed":{"type":"array"},"converged_targets":{"type":"array"},"deferred_targets":{"type":"array"},"clients_reloaded":{"type":"integer"},"retries_performed":{"type":"integer"},"activation":{"type":"object"},"rows":{"type":"array"}}}"#;
+
+/// How long `host.upgrade.v1` and `bundle.sync.v1` run before they halt and answer why:
+/// inside their 5-minute bound, so the driver never aborts them first.
+const HOST_BOUND: SignedDuration = SignedDuration::from_secs(270);
+/// How long `fleet.converge.v1` runs before it halts and answers why: inside its 15 minutes.
+const FLEET_BOUND: SignedDuration = SignedDuration::from_secs(870);
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -207,6 +214,8 @@ impl Execute for HostUpgrade {
                 .await
                 .with_channel(args.channel.clone())
                 .step(Self::NAME, 0);
+            let guard = HaltOnDrop::new(self.executor.clone(), ctx.clone(), None);
+            let answer = within(self.clock.as_ref(), HOST_BOUND, async {
             let outcome = self
                 .executor
                 .upgrade_host(
@@ -321,6 +330,24 @@ impl Execute for HostUpgrade {
                 ),
                 resource_generation: None,
             })
+            })
+            .await;
+            match answer {
+                Some(answer) => {
+                    guard.disarm();
+                    answer
+                }
+                None => {
+                    let halted = guard.halt().await;
+                    Err(failed_err(
+                        reason::SW_CONVERGE_DISPATCH_TIMEOUT,
+                        format!(
+                            "host.upgrade.v1 did not finish within {:#} and was halted: {halted}",
+                            HOST_BOUND
+                        ),
+                    ))
+                }
+            }
         })
     }
 }
@@ -353,6 +380,8 @@ impl Execute for BundleSync {
             let ctx = StepContext::of_call(&self.daemon, &call)
                 .await
                 .step(Self::NAME, 0);
+            let guard = HaltOnDrop::new(self.executor.clone(), ctx.clone(), None);
+            let answer = within(self.clock.as_ref(), HOST_BOUND, async {
             match self
                 .executor
                 .sync_bundle(
@@ -413,10 +442,32 @@ impl Execute for BundleSync {
                 }
                 TargetOutcome::DeferredOffline { reason: why }
                 | TargetOutcome::RetryableError { message: why, .. }
-                | TargetOutcome::Failed { message: why, .. } => Err(failed_err(
-                    reason::SW_BUNDLE_SYNC_FAILED,
-                    format!("bundle {} sync failed: {why}", args.bundle),
-                )),
+                | TargetOutcome::Failed { message: why, .. } => {
+                    // A child waiting on a person, or past its bound, is withdrawn.
+                    let halted = self.executor.halt(&ctx).await;
+                    Err(failed_err(
+                        reason::SW_BUNDLE_SYNC_FAILED,
+                        format!("bundle {} sync failed: {why} (halted: {halted})", args.bundle),
+                    ))
+                }
+            }
+            })
+            .await;
+            match answer {
+                Some(answer) => {
+                    guard.disarm();
+                    answer
+                }
+                None => {
+                    let halted = guard.halt().await;
+                    Err(failed_err(
+                        reason::SW_CONVERGE_DISPATCH_TIMEOUT,
+                        format!(
+                            "bundle.sync.v1 did not finish within {:#} and was halted: {halted}",
+                            HOST_BOUND
+                        ),
+                    ))
+                }
             }
         })
     }
@@ -476,6 +527,9 @@ impl Execute for FleetConverge {
             if let Some(why) = self.executor.refuse_channel(&ctx) {
                 return Err(failed_err(reason::SW_CONVERGE_TARGET_UNSUPPORTED, why));
             }
+            let guard =
+                HaltOnDrop::new(self.executor.clone(), ctx.clone(), Some(self.state.clone()));
+            let answer = within(self.clock.as_ref(), FLEET_BOUND, async {
             let report = execute_waves(
                 self.executor.as_ref(),
                 &self.state,
@@ -521,6 +575,24 @@ impl Execute for FleetConverge {
                 summary,
                 resource_generation: None,
             })
+            })
+            .await;
+            match answer {
+                Some(answer) => {
+                    guard.disarm();
+                    answer
+                }
+                None => {
+                    let halted = guard.halt().await;
+                    Err(failed_err(
+                        reason::SW_CONVERGE_DISPATCH_TIMEOUT,
+                        format!(
+                            "fleet.converge.v1 did not finish within {:#} and was halted: {halted}",
+                            FLEET_BOUND
+                        ),
+                    ))
+                }
+            }
         })
     }
 }
