@@ -92,6 +92,12 @@ type InstallOptions struct {
 	WaitForDrain bool `json:"wait_for_drain,omitempty" yaml:"wait_for_drain,omitempty"`
 	// IfIdle stages the release and applies it only when the host is idle.
 	IfIdle bool `json:"if_idle,omitempty" yaml:"if_idle,omitempty"`
+	// Staged activates the release already committed at this directory under releases/
+	// instead of resolving and downloading one (InstallStaged).
+	Staged string `json:"staged,omitempty" yaml:"staged,omitempty"`
+	// ExpectManifestDigest refuses, before anything changes, a release whose canonical
+	// manifest digest is not this sha256:<hex>.
+	ExpectManifestDigest string `json:"expect_manifest_digest,omitempty" yaml:"expect_manifest_digest,omitempty"`
 }
 
 // Source resolves and downloads authenticated release assets.
@@ -224,6 +230,9 @@ func (m *Manager) InstallWithOptions(ctx context.Context, opts InstallOptions) (
 	if opts.From != "" {
 		return m.InstallLocalWithOptions(ctx, opts.From, opts)
 	}
+	if opts.Staged != "" {
+		return m.InstallStaged(ctx, opts)
+	}
 	if err := m.validate(); err != nil {
 		return Result{}, err
 	}
@@ -262,6 +271,9 @@ func (m *Manager) InstallWithOptions(ctx context.Context, opts InstallOptions) (
 	if verified.Manifest.Version != release.Version {
 		return Result{}, clierror.New("SW_UPDATE_MANIFEST_INVALID",
 			fmt.Sprintf("manifest version %q does not match resolved release %q", verified.Manifest.Version, release.Version))
+	}
+	if err := checkPinned(verified, opts.ExpectManifestDigest, opts.Channel); err != nil {
+		return Result{}, err
 	}
 
 	if twoPhase {
