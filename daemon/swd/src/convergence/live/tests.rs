@@ -1,85 +1,235 @@
-//! Unit tests for the live convergence executor over fake dispatch, updater and releases.
+//! Unit tests for the live convergence executor over fake dispatch, updater, releases and
+//! activation launcher.
+#![allow(
+    clippy::disallowed_methods,
+    reason = "tests: fixture files are written straight to a temporary directory"
+)]
 
-use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use serde_json::json;
 use sw_kernel::Reason;
 
+use super::activation::{SCHEDULED, STAGED};
 use super::fakes::*;
 use super::*;
-use crate::convergence::{TargetOutcome, reason};
+use crate::convergence::context::test_context;
+use crate::convergence::{StepContext, TargetOutcome, reason};
+
+fn ctx() -> StepContext {
+    test_context().step("canary", 0)
+}
+
+fn failed_with(out: &TargetOutcome, want: Reason) -> bool {
+    matches!(out, TargetOutcome::Failed { reason, .. } if *reason == want)
+}
 
 #[tokio::test]
-async fn local_host_runs_the_host_updater_with_drain_and_daemon_apply() {
+async fn a_local_host_is_only_staged_in_its_step_and_activated_detached_after() {
     let w = world(FakeDispatch::default());
+    let ctx = ctx();
     let out = w
         .executor
-        .upgrade_host("WS-1", "v0.47.0", None, false)
+        .upgrade_host(&ctx, "WS-1", "v0.47.0", None, false)
         .await;
     let TargetOutcome::Succeeded { detail } = out else {
         panic!("expected success, got {out:?}");
     };
     assert_eq!(detail["route"]["kind"], "local");
-    assert_eq!(detail["dry_run"], false);
+    assert_eq!(detail["activation"], STAGED);
+    assert_eq!(detail["executor"], "live");
+    assert_eq!(detail["manifest_digest"], staged_digest("v0.47.0", "beta"));
     let requests = w.updater.requests.lock().unwrap().clone();
     assert_eq!(
         requests,
         vec![HostUpdateRequest {
             version: "v0.47.0".into(),
             channel: Some("beta".into()),
-            stage_only: false,
-            apply_daemon: true,
-        }]
+            stage_only: true,
+            apply_daemon: false,
+            expect_manifest_digest: None,
+        }],
+        "the step never applies, drains or restarts swd itself"
     );
+    assert!(w.launcher.launched.lock().unwrap().is_empty());
+    let pending = w
+        .executor
+        .pending_activation(&ctx.run, "WS-1")
+        .expect("checkpointed");
+    assert_eq!(pending.state, STAGED);
+
+    let finished = w.executor.finish(&ctx).await;
+    assert_eq!(finished["activation"], SCHEDULED, "{finished}");
+    let launched = w.launcher.launched.lock().unwrap().clone();
+    assert_eq!(launched.len(), 1);
+    let (program, args, unit) = &launched[0];
+    assert_eq!(program, &PathBuf::from("/home/u/.local/bin/sw"));
+    let digest = staged_digest("v0.47.0", "beta");
+    assert_eq!(
+        args,
+        &[
+            "update",
+            "--staged",
+            "/rel/v0.47.0",
+            "--expect-manifest-digest",
+            digest.as_str(),
+            "--version",
+            "v0.47.0",
+            "--wait-for-drain",
+            "--output",
+            "json",
+            "--apply-daemon",
+            "--channel",
+            "beta"
+        ]
+    );
+    assert!(unit.starts_with("sw-activate-"), "{unit}");
+    assert!(!args.iter().any(|a| a.contains("sudo")));
+    assert_eq!(
+        w.executor
+            .pending_activation(&ctx.run, "ws-1")
+            .unwrap()
+            .state,
+        SCHEDULED
+    );
+    // A second finish launches nothing more.
+    assert_eq!(w.executor.finish(&ctx).await["activation"], "none");
+    assert_eq!(w.launcher.launched.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_dry_run_stages_and_checks_only() {
+    let w = world(FakeDispatch::default());
+    let ctx = ctx();
+    let out = w
+        .executor
+        .upgrade_host(&ctx, "local", "v0.47.0", None, true)
+        .await;
+    let TargetOutcome::Succeeded { detail } = out else {
+        panic!("{out:?}");
+    };
+    assert_eq!(detail["activation"], "none");
+    assert!(w.executor.pending_activation(&ctx.run, "local").is_none());
+    assert_eq!(w.executor.finish(&ctx).await["activation"], "none");
+    assert!(w.launcher.launched.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_pinned_digest_is_checked_on_the_staged_manifest_bytes_before_any_checkpoint() {
+    let w = world(FakeDispatch::default());
+    let ctx = ctx();
+    let real = staged_digest("v0.47.0", "beta");
+
+    let out = w
+        .executor
+        .upgrade_host(&ctx, "local", "v0.47.0", Some(OTHER), false)
+        .await;
     assert!(
-        w.dispatch.calls().is_empty(),
-        "a local host is never carried"
+        failed_with(&out, reason::SW_HOST_UPGRADE_DIGEST_MISMATCH),
+        "{out:?}"
+    );
+    let TargetOutcome::Failed { message, .. } = &out else {
+        unreachable!()
+    };
+    assert!(message.contains("nothing was applied"), "{message}");
+    assert_eq!(
+        w.updater.requests.lock().unwrap()[0]
+            .expect_manifest_digest
+            .as_deref(),
+        Some(OTHER),
+        "the updater is pinned too"
+    );
+    assert!(w.executor.pending_activation(&ctx.run, "local").is_none());
+
+    // The updater's own claim must agree with the bytes.
+    *w.updater.reported_digest.lock().unwrap() = Some(OTHER.into());
+    let out = w
+        .executor
+        .upgrade_host(&ctx, "local", "v0.47.0", Some(&real), false)
+        .await;
+    assert!(
+        failed_with(&out, reason::SW_HOST_UPGRADE_DIGEST_MISMATCH),
+        "{out:?}"
+    );
+    *w.updater.reported_digest.lock().unwrap() = None;
+
+    // A release that cannot be read back fails closed.
+    *w.updater.no_release_dir.lock().unwrap() = true;
+    let out = w
+        .executor
+        .upgrade_host(&ctx, "local", "v0.47.0", Some(&real), false)
+        .await;
+    assert!(
+        failed_with(&out, reason::SW_HOST_UPGRADE_DIGEST_MISMATCH),
+        "{out:?}"
+    );
+    *w.updater.no_release_dir.lock().unwrap() = false;
+    assert!(w.executor.pending_activation(&ctx.run, "local").is_none());
+
+    let out = w
+        .executor
+        .upgrade_host(&ctx, "local", "v0.47.0", Some(&real), false)
+        .await;
+    assert!(matches!(out, TargetOutcome::Succeeded { .. }), "{out:?}");
+    assert_eq!(
+        w.executor
+            .pending_activation(&ctx.run, "local")
+            .unwrap()
+            .manifest_digest,
+        real
     );
 }
 
 #[tokio::test]
-async fn local_dry_run_only_stages_and_never_applies() {
-    let w = world(FakeDispatch::default());
+async fn the_requested_channel_is_followed_checked_and_carried() {
+    let w = world(FakeDispatch::default().with_peer("host-2", "dmn_peer2"));
+    let canary = ctx().with_channel(Some("canary".into()));
+    // The staged manifest says beta: a canary request refuses it.
     let out = w
         .executor
-        .upgrade_host("local", "v0.47.0", None, true)
+        .upgrade_host(&canary, "local", "v0.47.0", None, false)
+        .await;
+    assert!(
+        failed_with(&out, reason::SW_HOST_UPGRADE_CHANNEL_MISMATCH),
+        "{out:?}"
+    );
+    assert_eq!(
+        w.updater.requests.lock().unwrap()[0].channel.as_deref(),
+        Some("canary"),
+        "the request overrides the configured beta"
+    );
+    *w.releases.channel.lock().unwrap() = Some("canary".into());
+    let out = w
+        .executor
+        .upgrade_host(&canary, "local", "v0.47.0", None, false)
         .await;
     assert!(matches!(out, TargetOutcome::Succeeded { .. }), "{out:?}");
-    let requests = w.updater.requests.lock().unwrap().clone();
-    assert_eq!(requests.len(), 1);
-    assert!(requests[0].stage_only);
-    assert!(!requests[0].apply_daemon, "--stage-only never applies swd");
-}
 
-#[tokio::test]
-async fn a_pinned_digest_is_checked_on_the_staged_copy_before_applying() {
-    let w = world(FakeDispatch::default());
-    *w.updater.digest.lock().unwrap() = Some(OTHER.into());
+    let local = ctx().with_channel(Some("local".into()));
+    let before = w.updater.requests.lock().unwrap().len();
     let out = w
         .executor
-        .upgrade_host("local", "v0.47.0", Some(DIGEST), false)
+        .upgrade_host(&local, "local", "v0.47.0", None, false)
         .await;
-    match out {
-        TargetOutcome::Failed { reason: r, message } => {
-            assert_eq!(r, reason::SW_HOST_UPGRADE_DIGEST_MISMATCH);
-            assert!(message.contains("nothing was applied"), "{message}");
-        }
-        other => panic!("expected digest mismatch, got {other:?}"),
-    }
-    let requests = w.updater.requests.lock().unwrap().clone();
-    assert_eq!(requests.len(), 1, "only the stage ran");
-    assert!(requests[0].stage_only);
+    assert!(
+        failed_with(&out, reason::SW_CONVERGE_TARGET_UNSUPPORTED),
+        "{out:?}"
+    );
+    assert_eq!(
+        w.updater.requests.lock().unwrap().len(),
+        before,
+        "never staged"
+    );
 
-    *w.updater.digest.lock().unwrap() = Some(DIGEST.into());
     let out = w
         .executor
-        .upgrade_host("local", "v0.47.0", Some(DIGEST), false)
+        .upgrade_host(&canary, "host-2", "v0.47.0", None, false)
         .await;
     assert!(matches!(out, TargetOutcome::Succeeded { .. }), "{out:?}");
-    let requests = w.updater.requests.lock().unwrap().clone();
-    assert_eq!(requests.len(), 3, "stage, then apply");
-    assert!(!requests[2].stage_only);
+    assert_eq!(
+        w.dispatch.calls_to(sw_names::HOST_UPGRADE_V1)[0].arguments["channel"],
+        "canary"
+    );
 }
 
 #[tokio::test]
@@ -88,7 +238,7 @@ async fn pending_privileged_succeeds_with_the_hint_and_never_escalates() {
     *w.updater.pending_privileged.lock().unwrap() = true;
     let TargetOutcome::Succeeded { detail } = w
         .executor
-        .upgrade_host("local", "v0.47.0", None, false)
+        .upgrade_host(&ctx(), "local", "v0.47.0", None, false)
         .await
     else {
         panic!("expected success");
@@ -106,7 +256,7 @@ async fn updater_failures_keep_their_reason_and_retryability() {
     *w.updater.fail_with.lock().unwrap() = Some(("SW_UPDATE_DOWNLOAD_FAILED".into(), true));
     let out = w
         .executor
-        .upgrade_host("local", "v0.47.0", None, false)
+        .upgrade_host(&ctx(), "local", "v0.47.0", None, false)
         .await;
     assert_eq!(
         out,
@@ -118,7 +268,7 @@ async fn updater_failures_keep_their_reason_and_retryability() {
     *w.updater.fail_with.lock().unwrap() = Some(("SW_UPDATE_SIGNER_REVOKED".into(), false));
     let out = w
         .executor
-        .upgrade_host("local", "v0.47.0", None, false)
+        .upgrade_host(&ctx(), "local", "v0.47.0", None, false)
         .await;
     assert!(
         matches!(&out, TargetOutcome::Failed { reason, .. } if reason.as_str() == "SW_UPDATE_SIGNER_REVOKED"),
@@ -127,11 +277,12 @@ async fn updater_failures_keep_their_reason_and_retryability() {
 }
 
 #[tokio::test]
-async fn a_remote_peer_host_is_sent_host_upgrade_without_a_host_name() {
+async fn a_peer_host_is_sent_host_upgrade_as_the_caller_with_a_deterministic_key() {
     let w = world(FakeDispatch::default().with_peer("host-2", "dmn_peer2"));
+    let ctx = ctx();
     let out = w
         .executor
-        .upgrade_host("host-2", "v0.47.0", Some(DIGEST), false)
+        .upgrade_host(&ctx, "host-2", "v0.47.0", Some(DIGEST), false)
         .await;
     let TargetOutcome::Succeeded { detail } = out else {
         panic!("expected success, got {out:?}");
@@ -143,21 +294,73 @@ async fn a_remote_peer_host_is_sent_host_upgrade_without_a_host_name() {
     let calls = w.dispatch.calls_to(sw_names::HOST_UPGRADE_V1);
     assert_eq!(calls.len(), 1);
     assert_eq!(
-        calls[0].route,
-        Route::Peer {
-            daemon: "dmn_peer2".into()
-        }
-    );
-    assert_eq!(
         calls[0].arguments,
         json!({"target_version": "v0.47.0", "manifest_digest": DIGEST})
     );
+    assert_eq!(calls[0].ctx.principal, ctx.principal, "as the caller");
+    assert_eq!(calls[0].ctx.run, ctx.run);
     assert!(calls[0].key.len() <= sw_kernel::IntentKey::MAX);
     assert!(w.updater.requests.lock().unwrap().is_empty());
+
+    // The same attempt names the same Intent again; the next attempt a new one.
+    w.executor
+        .upgrade_host(&ctx, "host-2", "v0.47.0", Some(DIGEST), false)
+        .await;
+    w.executor
+        .upgrade_host(
+            &ctx.step("canary", 1),
+            "host-2",
+            "v0.47.0",
+            Some(DIGEST),
+            false,
+        )
+        .await;
+    let keys: Vec<String> = w
+        .dispatch
+        .calls_to(sw_names::HOST_UPGRADE_V1)
+        .into_iter()
+        .map(|c| c.key)
+        .collect();
+    assert_eq!(keys[0], keys[1], "a retry of the same attempt reconciles");
+    assert_ne!(keys[1], keys[2]);
 }
 
 #[tokio::test]
-async fn an_unreachable_peer_defers_and_a_transient_one_retries() {
+async fn a_peer_success_without_live_evidence_is_refused() {
+    let w = world(FakeDispatch::default().with_peer("host-2", "dmn_peer2"));
+    let simulated = Dispatched::Succeeded {
+        output: json!({"host": "host-2", "upgraded": true}),
+    };
+    let declared_simulated = Dispatched::Succeeded {
+        output: json!({"executor": "simulated", "manifest_digest": DIGEST}),
+    };
+    let wrong_digest = Dispatched::Succeeded {
+        output: json!({"executor": "live", "manifest_digest": OTHER}),
+    };
+    let no_digest = Dispatched::Succeeded {
+        output: json!({"executor": "live"}),
+    };
+    w.dispatch.script(
+        sw_names::HOST_UPGRADE_V1,
+        "dmn_peer2",
+        vec![simulated, declared_simulated, wrong_digest, no_digest],
+    );
+    for want in [
+        reason::SW_CONVERGE_PEER_NOT_LIVE,
+        reason::SW_CONVERGE_PEER_NOT_LIVE,
+        reason::SW_HOST_UPGRADE_DIGEST_MISMATCH,
+        reason::SW_CONVERGE_PEER_NOT_LIVE,
+    ] {
+        let out = w
+            .executor
+            .upgrade_host(&ctx(), "host-2", "v0.47.0", Some(DIGEST), false)
+            .await;
+        assert!(failed_with(&out, want), "{out:?}");
+    }
+}
+
+#[tokio::test]
+async fn an_unreachable_peer_defers_a_transient_one_retries_and_an_ask_fails() {
     let w = world(FakeDispatch::default().with_peer("host-2", "dmn_peer2"));
     w.dispatch.script(
         sw_names::HOST_UPGRADE_V1,
@@ -177,7 +380,7 @@ async fn an_unreachable_peer_defers_and_a_transient_one_retries() {
     );
     let out = w
         .executor
-        .upgrade_host("host-2", "v0.47.0", None, false)
+        .upgrade_host(&ctx(), "host-2", "v0.47.0", None, false)
         .await;
     assert!(
         matches!(&out, TargetOutcome::DeferredOffline { reason } if reason.contains("unreachable")),
@@ -185,7 +388,7 @@ async fn an_unreachable_peer_defers_and_a_transient_one_retries() {
     );
     let out = w
         .executor
-        .upgrade_host("host-2", "v0.47.0", None, false)
+        .upgrade_host(&ctx(), "host-2", "v0.47.0", None, false)
         .await;
     assert!(
         matches!(&out, TargetOutcome::RetryableError { reason, .. } if reason.as_str() == "SW_DAEMON_BUSY"),
@@ -193,14 +396,12 @@ async fn an_unreachable_peer_defers_and_a_transient_one_retries() {
     );
     let out = w
         .executor
-        .upgrade_host("host-2", "v0.47.0", None, false)
+        .upgrade_host(&ctx(), "host-2", "v0.47.0", None, false)
         .await;
     assert!(
-        matches!(&out, TargetOutcome::Failed { reason: r, .. } if *r == reason::SW_CONVERGE_APPROVAL_REQUIRED),
+        failed_with(&out, reason::SW_CONVERGE_APPROVAL_REQUIRED),
         "{out:?}"
     );
-    let keys: BTreeSet<String> = w.dispatch.calls().into_iter().map(|c| c.key).collect();
-    assert_eq!(keys.len(), 3, "each attempt gets its own Intent key");
 }
 
 #[tokio::test]
@@ -208,7 +409,7 @@ async fn an_unknown_host_fails_naming_the_peers_view() {
     let w = world(FakeDispatch::default());
     let out = w
         .executor
-        .upgrade_host("ghost", "v0.47.0", None, false)
+        .upgrade_host(&ctx(), "ghost", "v0.47.0", None, false)
         .await;
     assert!(
         matches!(&out, TargetOutcome::Failed { reason: r, message } if *r == reason::SW_CONVERGE_TARGET_UNKNOWN && message.contains("peers")),
@@ -217,7 +418,7 @@ async fn an_unknown_host_fails_naming_the_peers_view() {
 }
 
 #[tokio::test]
-async fn gateways_use_a_pack_gateway_upgrade_when_registered() {
+async fn gateways_use_a_pack_gateway_upgrade_or_converge_through_their_host() {
     let w = world(
         FakeDispatch::default()
             .with_peer("gw-1", "dmn_gw1")
@@ -225,259 +426,37 @@ async fn gateways_use_a_pack_gateway_upgrade_when_registered() {
     );
     let out = w
         .executor
-        .upgrade_gateway("gw-1", "v0.47.0", Some(DIGEST))
+        .upgrade_gateway(&ctx(), "gw-1", "v0.47.0", Some(DIGEST))
         .await;
     assert!(matches!(out, TargetOutcome::Succeeded { .. }), "{out:?}");
     let calls = w.dispatch.calls_to(GATEWAY_UPGRADE);
-    assert_eq!(calls.len(), 1);
     assert_eq!(
         calls[0].route,
         Route::Peer {
             daemon: "dmn_gw1".into()
         }
     );
-    assert_eq!(calls[0].arguments["gateway"], "gw-1");
     assert_eq!(calls[0].arguments["manifest_digest"], DIGEST);
 
-    // Unknown to the peers View, the pack's capability still runs here.
+    let w = world(FakeDispatch::default().with_peer("gw-1", "dmn_gw1"));
     let out = w
         .executor
-        .upgrade_gateway("gw-cloud", "v0.47.0", None)
+        .upgrade_gateway(&ctx(), "gw-1", "v0.47.0", None)
         .await;
-    assert!(matches!(out, TargetOutcome::Succeeded { .. }), "{out:?}");
-    assert_eq!(w.dispatch.calls_to(GATEWAY_UPGRADE)[1].route, Route::Local);
-}
-
-#[tokio::test]
-async fn without_a_gateway_capability_a_gateway_converges_through_its_host() {
-    let w = world(FakeDispatch::default().with_peer("gw-1", "dmn_gw1"));
-    let out = w.executor.upgrade_gateway("gw-1", "v0.47.0", None).await;
     assert!(matches!(out, TargetOutcome::Succeeded { .. }), "{out:?}");
     assert_eq!(w.dispatch.calls_to(sw_names::HOST_UPGRADE_V1).len(), 1);
-
-    let out = w.executor.upgrade_gateway("ws-1", "v0.47.0", None).await;
-    assert!(matches!(out, TargetOutcome::Succeeded { .. }), "{out:?}");
-    assert_eq!(w.updater.requests.lock().unwrap().len(), 1);
-
     let out = w
         .executor
-        .upgrade_gateway("gw-unknown", "v0.47.0", None)
-        .await;
-    assert!(
-        matches!(&out, TargetOutcome::Failed { reason: r, .. } if *r == reason::SW_CONVERGE_UNSUPPORTED),
-        "{out:?}"
-    );
-}
-
-#[tokio::test]
-async fn bundles_upgrade_here_or_sync_on_the_target_peer() {
-    let w = world(
-        FakeDispatch::default()
-            .with_peer("host-2", "dmn_peer2")
-            .with_capability(sw_names::KERNEL_MODULE_UPGRADE_V1),
-    );
-    let out = w
-        .executor
-        .sync_bundle("acme-core", Some("1.2.0"), Some(DIGEST), None, false)
+        .upgrade_gateway(&ctx(), "ws-1", "v0.47.0", None)
         .await;
     assert!(matches!(out, TargetOutcome::Succeeded { .. }), "{out:?}");
-    let local = w.dispatch.calls_to(sw_names::KERNEL_MODULE_UPGRADE_V1);
-    assert_eq!(local.len(), 1);
-    assert_eq!(local[0].route, Route::Local);
-    assert_eq!(
-        local[0].arguments,
-        json!({"bundle": "acme-core", "action": "upgrade", "version": "1.2.0", "digest": DIGEST})
-    );
-
+    assert!(w.updater.requests.lock().unwrap()[0].stage_only);
     let out = w
         .executor
-        .sync_bundle("acme-core", Some("1.2.0"), None, Some("host-2"), true)
-        .await;
-    assert!(matches!(out, TargetOutcome::Succeeded { .. }), "{out:?}");
-    let remote = w.dispatch.calls_to(sw_names::BUNDLE_SYNC_V1);
-    assert_eq!(remote.len(), 1);
-    assert_eq!(
-        remote[0].route,
-        Route::Peer {
-            daemon: "dmn_peer2".into()
-        }
-    );
-    assert_eq!(
-        remote[0].arguments,
-        json!({"bundle": "acme-core", "version": "1.2.0", "dry_run": true}),
-        "the peer syncs for itself: no target_host"
-    );
-
-    // A local dry run checks the capability is there and changes nothing.
-    let before = w.dispatch.calls().len();
-    let out = w
-        .executor
-        .sync_bundle("acme-core", Some("1.2.0"), None, Some("local"), true)
-        .await;
-    assert!(matches!(out, TargetOutcome::Succeeded { .. }), "{out:?}");
-    assert_eq!(w.dispatch.calls().len(), before);
-
-    let out = w
-        .executor
-        .sync_bundle("acme-core", None, None, Some("ghost"), false)
+        .upgrade_gateway(&ctx(), "gw-unknown", "v0.47.0", None)
         .await;
     assert!(
-        matches!(&out, TargetOutcome::Failed { reason: r, .. } if *r == reason::SW_CONVERGE_TARGET_UNKNOWN),
+        failed_with(&out, reason::SW_CONVERGE_UNSUPPORTED),
         "{out:?}"
-    );
-}
-
-#[tokio::test]
-async fn bundle_sync_without_kernel_module_upgrade_fails_unsupported() {
-    let w = world(FakeDispatch::default());
-    let out = w
-        .executor
-        .sync_bundle("acme-core", Some("1.2.0"), None, None, false)
-        .await;
-    assert!(
-        matches!(&out, TargetOutcome::Failed { reason: r, .. } if *r == reason::SW_CONVERGE_UNSUPPORTED),
-        "{out:?}"
-    );
-}
-
-fn artifacts(digest: Option<&str>) -> ReleaseArtifacts {
-    ReleaseArtifacts {
-        manifest_json: r#"{"version":"v0.47.0"}"#.into(),
-        manifest_sig: "-----BEGIN SSH SIGNATURE-----".into(),
-        guest_binary: PathBuf::from("/h/releases/v0.47.0/linux-amd64/sw-guestd"),
-        manifest_digest: digest.map(str::to_owned),
-    }
-}
-
-#[tokio::test]
-async fn sandboxes_upgrade_guestd_from_the_staged_release() {
-    let w = world(FakeDispatch::default());
-    let out = w.executor.upgrade_sandbox("fc/sb-1", "v0.47.0", None).await;
-    assert!(
-        matches!(&out, TargetOutcome::Failed { reason: r, .. } if *r == reason::SW_CONVERGE_RELEASE_MISSING),
-        "{out:?}"
-    );
-
-    *w.releases.staged.lock().unwrap() = Some(artifacts(Some(OTHER)));
-    let out = w
-        .executor
-        .upgrade_sandbox("fc/sb-1", "v0.47.0", Some(DIGEST))
-        .await;
-    assert!(
-        matches!(&out, TargetOutcome::Failed { reason: r, .. } if *r == reason::SW_HOST_UPGRADE_DIGEST_MISMATCH),
-        "{out:?}"
-    );
-    assert!(w.dispatch.calls().is_empty());
-
-    *w.releases.staged.lock().unwrap() = Some(artifacts(Some(DIGEST)));
-    let out = w
-        .executor
-        .upgrade_sandbox("fc/sb-1", "v0.47.0", Some(DIGEST))
-        .await;
-    assert!(matches!(out, TargetOutcome::Succeeded { .. }), "{out:?}");
-    let calls = w.dispatch.calls_to(sw_names::GUEST_UPGRADE_V1);
-    assert_eq!(calls.len(), 1);
-    assert_eq!(calls[0].route, Route::Local);
-    assert_eq!(calls[0].arguments["machine"], "fc/sb-1");
-    assert_eq!(calls[0].arguments["target_version"], "v0.47.0");
-    assert_eq!(
-        calls[0].arguments["binary"],
-        "/h/releases/v0.47.0/linux-amd64/sw-guestd"
-    );
-    assert!(calls[0].arguments["manifest_sig"].is_string());
-}
-
-#[tokio::test]
-async fn rollback_quarantines_and_undoes_only_what_it_applied_here() {
-    let w = world(
-        FakeDispatch::default()
-            .with_peer("host-2", "dmn_peer2")
-            .with_capability(sw_names::RELEASE_QUARANTINE_V1),
-    );
-    // Nothing applied yet: quarantined, but no host is swapped back.
-    let r = w
-        .executor
-        .rollback_target("canary", "local", "v0.47.0")
-        .await;
-    assert_eq!(r, Ok(()));
-    assert_eq!(*w.updater.rollbacks.lock().unwrap(), 0);
-    let q = w.quarantines.active("v0.47.0").expect("quarantined");
-    assert!(q.reason.contains("canary"), "{}", q.reason);
-    let folded = w.dispatch.calls_to(sw_names::RELEASE_QUARANTINE_V1);
-    assert_eq!(folded.len(), 1);
-    assert_eq!(folded[0].arguments["version"], "v0.47.0");
-
-    // Applied here: rolled back once, and not again.
-    let out = w
-        .executor
-        .upgrade_host("local", "v0.47.0", None, false)
-        .await;
-    assert!(matches!(out, TargetOutcome::Succeeded { .. }));
-    assert_eq!(
-        w.executor
-            .rollback_target("canary", "local", "v0.47.0")
-            .await,
-        Ok(())
-    );
-    assert_eq!(*w.updater.rollbacks.lock().unwrap(), 1);
-    assert_eq!(
-        w.executor
-            .rollback_target("canary", "local", "v0.47.0")
-            .await,
-        Ok(())
-    );
-    assert_eq!(*w.updater.rollbacks.lock().unwrap(), 1);
-
-    // A peer cannot be rolled back from here: structured detail, release still quarantined.
-    let err = w
-        .executor
-        .rollback_target("hosts_bundles", "host-2", "v0.47.0")
-        .await
-        .expect_err("a peer cannot roll back remotely");
-    assert!(
-        err.starts_with(reason::SW_CONVERGE_ROLLBACK_UNSUPPORTED.as_str()),
-        "{err}"
-    );
-    assert!(err.contains("dmn_peer2"), "{err}");
-
-    // Sandboxes roll back inside guest.upgrade.v1 itself.
-    assert_eq!(
-        w.executor
-            .rollback_target("sandboxes", "fc/sb-1", "v0.47.0")
-            .await,
-        Ok(())
-    );
-}
-
-#[tokio::test]
-async fn bundle_rollback_runs_only_for_a_bundle_upgraded_here() {
-    let w = world(FakeDispatch::default().with_capability(sw_names::KERNEL_MODULE_UPGRADE_V1));
-    assert_eq!(
-        w.executor
-            .rollback_target("hosts_bundles", "acme-core", "v0.47.0")
-            .await,
-        Ok(())
-    );
-    assert!(
-        w.dispatch
-            .calls_to(sw_names::KERNEL_MODULE_UPGRADE_V1)
-            .is_empty()
-    );
-    let out = w
-        .executor
-        .sync_bundle("acme-core", Some("v0.47.0"), None, None, false)
-        .await;
-    assert!(matches!(out, TargetOutcome::Succeeded { .. }));
-    assert_eq!(
-        w.executor
-            .rollback_target("hosts_bundles", "acme-core", "v0.47.0")
-            .await,
-        Ok(())
-    );
-    let calls = w.dispatch.calls_to(sw_names::KERNEL_MODULE_UPGRADE_V1);
-    assert_eq!(calls.len(), 2);
-    assert_eq!(
-        calls[1].arguments,
-        json!({"bundle": "acme-core", "action": "rollback"})
     );
 }

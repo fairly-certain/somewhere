@@ -2,15 +2,20 @@
 //! (`updates.experimental_convergence` and `updates.live_convergence` both true), with no
 //! injected hooks. Proves, on one composed daemon over a fake process runner:
 //!
-//! 1. `host.upgrade.v1` for this host runs `sw update --version <v> --output json
-//!    --wait-for-drain --apply-daemon`, and a dry run only `--stage-only`; neither runs `sudo`.
+//! 1. `host.upgrade.v1` for this host only stages inside its Operation
+//!    (`sw update --version <v> --output json --stage-only --channel stable`), checks the
+//!    staged manifest's canonical digest, and once the step succeeded launches the activation
+//!    detached through `/bin/sh` (`sw update --staged <dir> --expect-manifest-digest <d>
+//!    --wait-for-drain --apply-daemon`): `swd` never runs a drain or restart of itself inside
+//!    the step, and nothing runs `sudo`. The checkpoint is on disk as `scheduled_detached`.
 //! 2. A host that is neither this one nor an enrolled peer fails `SW_HOST_UPGRADE_FAILED`
 //!    naming `SW_CONVERGE_TARGET_UNKNOWN`'s cause, and the updater never runs.
 //! 3. `bundle.sync.v1` dispatches a real nested `kernel.module.upgrade.v1` Operation on the same
-//!    daemon, whose own failure comes back through the convergence verb.
+//!    daemon, as the caller, whose own failure comes back through the convergence verb.
 //! 4. `fleet.converge.v1` with a sandbox whose release is not staged halts at Wave 3, records
-//!    `fleet.converge.halted` evidence, and the rollback quarantines the release in the
-//!    `updates` View through a nested `release.quarantine.v1`.
+//!    `fleet.converge.halted` evidence, discards the canary's staged activation (nothing is
+//!    launched), and the rollback quarantines the release in the `updates` View through a
+//!    nested `release.quarantine.v1`, durably.
 //! 5. `live_convergence` without `experimental_convergence` still fails closed.
 #![allow(
     clippy::disallowed_methods,
@@ -18,6 +23,7 @@
 )]
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use jiff::{SignedDuration, Timestamp};
@@ -31,6 +37,7 @@ use sw_kernel::{
     RngIds, Terminal, TerminalKind, ViewRequest,
 };
 use sw_names as names;
+use swd::convergence::live::releases::manifest_digest;
 
 fn t0() -> Timestamp {
     Timestamp::from_second(1_795_000_000).expect("valid timestamp")
@@ -50,10 +57,18 @@ fn allow_all_policy() -> Policy {
     }
 }
 
-/// Answers `sw update` and `sw rollback` as the Go updater would; refuses anything else.
+/// The manifest the fake updater stages for `version`.
+fn manifest(version: &str) -> String {
+    json!({"channel": "stable", "schema_version": 2, "version": version}).to_string()
+}
+
+/// Answers `sw update` and `sw rollback` as the Go updater would, committing the staged
+/// release's manifest under the home's `releases/`; records the detached activation's
+/// `/bin/sh` launch; refuses anything else.
 #[derive(Debug, Default)]
 struct FakeUpdaterRunner {
     seen: Mutex<Vec<ProcessRequest>>,
+    share: Mutex<Option<PathBuf>>,
 }
 
 impl FakeUpdaterRunner {
@@ -66,6 +81,35 @@ impl FakeUpdaterRunner {
             .map(|r| r.args.clone())
             .collect()
     }
+
+    /// The `sw` arguments of each detached activation launched through `/bin/sh`.
+    fn launches(&self) -> Vec<Vec<String>> {
+        self.seen
+            .lock()
+            .expect("lock")
+            .iter()
+            .filter(|r| r.program.as_path() == std::path::Path::new("/bin/sh"))
+            .map(|r| r.args[5..].to_vec())
+            .collect()
+    }
+
+    fn stage(&self, version: &str) -> Value {
+        let text = manifest(version);
+        let digest = manifest_digest(&text).expect("digest");
+        let share = self.share.lock().expect("lock").clone().expect("home");
+        let dir = share
+            .join("releases")
+            .join(format!("{version}-{}", &digest[7..19]));
+        std::fs::create_dir_all(&dir).expect("release dir");
+        std::fs::write(dir.join("release-manifest.json"), &text).expect("manifest");
+        json!({
+            "version": version,
+            "active_path": "/fake/.local/bin/sw",
+            "manifest_digest": digest,
+            "release_dir": dir,
+            "staged": true,
+        })
+    }
 }
 
 impl ProcessRunner for FakeUpdaterRunner {
@@ -74,27 +118,33 @@ impl ProcessRunner for FakeUpdaterRunner {
         request: ProcessRequest,
     ) -> EffectFuture<'_, Result<ProcessOutput, ProcessError>> {
         let is_updater = request.program.ends_with("sw");
+        let is_launch = request.program.as_path() == std::path::Path::new("/bin/sh");
         let args = request.args.clone();
         self.seen.lock().expect("lock").push(request);
-        Box::pin(async move {
-            if !is_updater {
-                return Err(ProcessError::Spawn {
-                    program: "fake".into(),
-                    message: "no such program in this test".into(),
-                });
-            }
+        let staged = is_updater.then(|| {
             let version = args
                 .iter()
                 .position(|a| a == "--version")
                 .and_then(|i| args.get(i + 1))
                 .cloned()
                 .unwrap_or_default();
-            let stdout = json!({
-                "version": version,
-                "active_path": "/fake/.local/bin/sw",
-                "manifest_digest": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
-                "staged": args.iter().any(|a| a == "--stage-only"),
-            });
+            self.stage(&version)
+        });
+        Box::pin(async move {
+            if is_launch {
+                return Ok(ProcessOutput {
+                    status: 0,
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                    truncated: 0,
+                });
+            }
+            let Some(stdout) = staged else {
+                return Err(ProcessError::Spawn {
+                    program: "fake".into(),
+                    message: "no such program in this test".into(),
+                });
+            };
             Ok(ProcessOutput {
                 status: 0,
                 stdout: stdout.to_string().into_bytes(),
@@ -140,6 +190,7 @@ struct Daemon {
     started: Started,
     clock: Arc<ManualClock>,
     runner: Arc<FakeUpdaterRunner>,
+    home: PathBuf,
     _dir: tempfile::TempDir,
 }
 
@@ -172,6 +223,7 @@ async fn compose(name: &str, seed: u64, updates_yaml: &str) -> Daemon {
     let clock = Arc::new(ManualClock::new(t0()));
     let dyn_clock: Arc<dyn Clock> = clock.clone();
     let runner = Arc::new(FakeUpdaterRunner::default());
+    *runner.share.lock().expect("lock") = Some(home.join(".local").join("share").join("somewhere"));
     let composed = swd::serve::compose_offline(
         &LiveExtras {
             runner: runner.clone(),
@@ -202,6 +254,7 @@ async fn compose(name: &str, seed: u64, updates_yaml: &str) -> Daemon {
         started,
         clock,
         runner,
+        home,
         _dir: dir,
     }
 }
@@ -259,6 +312,18 @@ impl Daemon {
             .into_iter()
             .map(|row| row.get("current").cloned().unwrap_or(row))
             .collect()
+    }
+}
+
+impl Daemon {
+    /// The activation checkpoints this daemon kept on disk.
+    fn activations(&self) -> Value {
+        let path = self
+            .home
+            .join(".local/state/somewhere/convergence/activations.json");
+        std::fs::read_to_string(&path)
+            .map(|t| serde_json::from_str(&t).expect("activations.json reads"))
+            .unwrap_or(Value::Null)
     }
 }
 
@@ -320,34 +385,55 @@ async fn live_host_upgrade_runs_the_host_updater_for_this_host_only() {
     );
     assert_eq!(output(&op)["upgraded"], json!(true));
 
+    let out = output(&op);
+    assert_eq!(out["executor"], json!("live"));
+    assert_eq!(out["activation"], json!("scheduled_detached"));
+    let digest = manifest_digest(&manifest("v0.47.0")).expect("digest");
+    assert_eq!(out["manifest_digest"], json!(digest));
+
+    let stage = vec![
+        "update",
+        "--version",
+        "v0.47.0",
+        "--output",
+        "json",
+        "--stage-only",
+        "--channel",
+        "stable",
+    ];
     let calls = d.runner.updater_calls();
     assert_eq!(
         calls,
-        vec![
-            vec![
-                "update",
-                "--version",
-                "v0.47.0",
-                "--output",
-                "json",
-                "--stage-only",
-                "--channel",
-                "stable"
-            ],
-            vec![
-                "update",
-                "--version",
-                "v0.47.0",
-                "--output",
-                "json",
-                "--wait-for-drain",
-                "--apply-daemon",
-                "--channel",
-                "stable"
-            ],
-        ]
+        vec![stage.clone(), stage],
+        "inside the step the updater only ever stages: no drain, no swd restart"
     );
     assert!(calls.iter().flatten().all(|a| a != "sudo"));
+
+    // The activation was launched detached, of exactly the verified staged directory.
+    let launches = d.runner.launches();
+    assert_eq!(launches.len(), 1, "{launches:?}");
+    let launch = &launches[0];
+    assert!(launch[0].ends_with("sw"), "{launch:?}");
+    assert_eq!(launch[1..3], ["update", "--staged"]);
+    assert!(
+        launch[3].contains(&format!("v0.47.0-{}", &digest[7..19])),
+        "{launch:?}"
+    );
+    assert_eq!(
+        launch[4..6],
+        ["--expect-manifest-digest".to_owned(), digest.clone()]
+    );
+    assert!(launch.iter().any(|a| a == "--wait-for-drain"));
+    assert!(launch.iter().any(|a| a == "--apply-daemon"));
+    assert!(launch.iter().all(|a| a != "sudo"));
+    let checkpoints = d.activations();
+    let states: Vec<&str> = checkpoints
+        .as_object()
+        .expect("checkpoints")
+        .values()
+        .filter_map(|c| c["state"].as_str())
+        .collect();
+    assert_eq!(states, vec!["scheduled_detached"]);
 
     let (kind, reason, op) = d
         .submit(
@@ -368,6 +454,7 @@ async fn live_host_upgrade_runs_the_host_updater_for_this_host_only() {
         2,
         "an unknown host never runs the updater"
     );
+    assert_eq!(d.runner.launches().len(), 1);
 }
 
 #[tokio::test]
@@ -412,8 +499,27 @@ async fn live_fleet_converge_halts_on_an_unstaged_sandbox_and_quarantines_the_re
     assert!(message.contains("wave 3 (sandboxes)"), "{message}");
     assert!(message.contains("not staged"), "{message}");
 
-    // The canary upgraded through the updater before the sandbox wave halted.
+    // The canary was staged before the sandbox wave halted, and its activation was
+    // discarded: nothing was launched, so this daemon never restarted mid-run.
     assert_eq!(d.runner.updater_calls().len(), 1);
+    assert!(d.runner.updater_calls()[0].contains(&"--stage-only".to_owned()));
+    assert!(d.runner.launches().is_empty());
+    let checkpoints = d.activations();
+    let states: Vec<&str> = checkpoints
+        .as_object()
+        .expect("checkpoints")
+        .values()
+        .filter_map(|c| c["state"].as_str())
+        .collect();
+    assert_eq!(states, vec!["discarded"]);
+    let quarantine_file = d
+        .home
+        .join(".local/state/somewhere/convergence/quarantine.json");
+    assert!(
+        std::fs::read_to_string(&quarantine_file)
+            .expect("the quarantine is on disk")
+            .contains("v0.47.0")
+    );
 
     let rows = d.rows("updates").await;
     let quarantine = rows

@@ -1,0 +1,129 @@
+//! Wake-on-reconnect: the daemon's lifetime runs [`run`], which follows the `daemon` View and
+//! replays the targets `defer_offline` set aside ([`ConvergenceState::wake_reconnected`]) when
+//! an enrolled peer that was not answering answers again. The deferred targets are on disk,
+//! so a target deferred before a restart is replayed after it; every replay rechecks the
+//! quarantine first.
+
+use std::collections::BTreeMap;
+
+use serde_json::Value;
+use sw_core::Daemon;
+use sw_kernel::{Budget, ViewRequest};
+
+use super::{ConvergenceState, Woke};
+use crate::updates::ConvergenceHooks;
+
+/// Each peer's `reachable` in the `daemon` View, by daemon ID; this daemon's own row too.
+pub(crate) fn reachability(rows: &[Value]) -> BTreeMap<String, bool> {
+    rows.iter()
+        .filter_map(|row| {
+            let current = row.get("current").unwrap_or(row);
+            let key = row
+                .get("key")
+                .or_else(|| current.get("daemon"))
+                .and_then(Value::as_str)?;
+            let reachable = current.get("reachable").and_then(Value::as_bool)?;
+            Some((key.to_owned(), reachable))
+        })
+        .collect()
+}
+
+/// The daemons that answer in `now` and did not in `before`: an unknown one counts, so a peer
+/// already answering when the watcher starts wakes what a previous start deferred.
+pub(crate) fn reconnected(
+    before: &BTreeMap<String, bool>,
+    now: &BTreeMap<String, bool>,
+) -> Vec<String> {
+    now.iter()
+        .filter(|(id, up)| **up && before.get(*id) != Some(&true))
+        .map(|(id, _)| id.clone())
+        .collect()
+}
+
+async fn daemon_rows(daemon: &Daemon) -> Vec<Value> {
+    daemon
+        .view(ViewRequest {
+            view: "daemon".into(),
+            operation: None,
+            budget: Budget {
+                rows: None,
+                bytes: None,
+            },
+            offset: 0,
+            principal: None,
+            delegation: None,
+            arguments: Default::default(),
+            context: Default::default(),
+        })
+        .await
+        .map(|p| p.rows)
+        .unwrap_or_default()
+}
+
+/// Replays every waiting target once: the executor resolves each to its owner and defers
+/// again any that still does not answer.
+pub(crate) async fn wake_waiting(hooks: &ConvergenceHooks, state: &ConvergenceState) {
+    for target in state.waiting_targets() {
+        let woke = state
+            .wake_reconnected(hooks.executor.as_ref(), &hooks.quarantines, &target)
+            .await;
+        for (key, how) in woke {
+            match how {
+                Woke::Converged => {
+                    tracing::info!(%key, "fleet.converge: a deferred target converged on reconnect");
+                }
+                Woke::StillDeferred(why) => {
+                    tracing::info!(%key, %why, "fleet.converge: a deferred target stays deferred");
+                }
+                Woke::Quarantined(why) => {
+                    tracing::warn!(%key, %why, "fleet.converge: a deferred target's release is quarantined; not replayed");
+                }
+            }
+        }
+    }
+}
+
+/// Follows `daemon` until it stops, replaying deferred targets when a peer reconnects.
+pub async fn run(hooks: ConvergenceHooks, daemon: Daemon) {
+    let state = hooks.state.clone();
+    let mut changes = daemon.feed().changes();
+    let mut seen: BTreeMap<String, bool> = BTreeMap::new();
+    loop {
+        if !state.waiting_targets().is_empty() {
+            let now = reachability(&daemon_rows(&daemon).await);
+            let back = reconnected(&seen, &now);
+            seen = now;
+            if !back.is_empty() {
+                tracing::info!(peers = ?back, "fleet.converge: peers reconnected; replaying deferred targets");
+                wake_waiting(&hooks, &state).await;
+            }
+        }
+        if changes.changed().await.is_err() || daemon.feed().is_closed() {
+            break;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn a_peer_that_answers_again_or_first_is_reconnected() {
+        let before = reachability(&[
+            json!({"key": "dmn_a", "current": {"reachable": false}}),
+            json!({"key": "dmn_b", "current": {"reachable": true}}),
+        ]);
+        let now = reachability(&[
+            json!({"key": "dmn_a", "current": {"reachable": true}}),
+            json!({"key": "dmn_b", "current": {"reachable": true}}),
+            json!({"key": "dmn_c", "current": {"reachable": true}}),
+            json!({"key": "dmn_d", "current": {"reachable": false}}),
+            json!({"key": "dmn_e", "current": {}}),
+        ]);
+        assert_eq!(reconnected(&before, &now), vec!["dmn_a", "dmn_c"]);
+        assert!(reconnected(&now, &now).is_empty());
+    }
+}

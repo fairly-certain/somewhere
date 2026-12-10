@@ -192,6 +192,7 @@ impl FakeConvergenceExecutor {
 impl swd::convergence::ConvergenceExecutor for FakeConvergenceExecutor {
     fn upgrade_host<'a>(
         &'a self,
+        _ctx: &'a swd::convergence::StepContext,
         host: &'a str,
         target_version: &'a str,
         _manifest_digest: Option<&'a str>,
@@ -213,6 +214,7 @@ impl swd::convergence::ConvergenceExecutor for FakeConvergenceExecutor {
 
     fn upgrade_gateway<'a>(
         &'a self,
+        _ctx: &'a swd::convergence::StepContext,
         gateway: &'a str,
         target_version: &'a str,
         _manifest_digest: Option<&'a str>,
@@ -228,6 +230,7 @@ impl swd::convergence::ConvergenceExecutor for FakeConvergenceExecutor {
 
     fn sync_bundle<'a>(
         &'a self,
+        _ctx: &'a swd::convergence::StepContext,
         bundle: &'a str,
         version: Option<&'a str>,
         _digest: Option<&'a str>,
@@ -246,6 +249,7 @@ impl swd::convergence::ConvergenceExecutor for FakeConvergenceExecutor {
 
     fn upgrade_sandbox<'a>(
         &'a self,
+        _ctx: &'a swd::convergence::StepContext,
         sandbox: &'a str,
         target_version: &'a str,
         _manifest_digest: Option<&'a str>,
@@ -261,6 +265,7 @@ impl swd::convergence::ConvergenceExecutor for FakeConvergenceExecutor {
 
     fn rollback_target<'a>(
         &'a self,
+        _ctx: &'a swd::convergence::StepContext,
         wave: &'a str,
         target: &'a str,
         target_version: &'a str,
@@ -884,9 +889,19 @@ async fn s7_2_ui_approval_converges_five_waves_offline_deferral_clients_and_snoo
     assert!(deferred[0].wake_on_reconnect);
     exec.set_offline("sb-offline", false);
     let woke = conv_state
-        .wake_reconnected(exec.as_ref(), "sb-offline")
+        .wake_reconnected(
+            exec.as_ref(),
+            &swd::updates::QuarantineStore::new(),
+            "sb-offline",
+        )
         .await;
-    assert_eq!(woke, vec![("sandboxes:sb-offline".to_owned(), true)]);
+    assert_eq!(
+        woke,
+        vec![(
+            "sandboxes:sb-offline".to_owned(),
+            swd::convergence::Woke::Converged
+        )]
+    );
     assert!(conv_state.deferred_list().is_empty());
 
     let updates_before = view_rows(&started, "updates").await;
@@ -1512,15 +1527,29 @@ async fn s7_7_default_composition_fails_closed_until_experimental_convergence_en
     // Defense-in-depth: DefaultConvergenceExecutor::default() reports disabled and refuses all 4 step methods.
     let disabled_exec = DefaultConvergenceExecutor::default();
     assert!(!disabled_exec.is_enabled());
+    let ctx = swd::convergence::StepContext {
+        parent: None,
+        run: "op_disabled".into(),
+        principal: sw_kernel::Principal::Person("example@local".into()),
+        delegation: None,
+        context: Default::default(),
+        channel: None,
+        wave: String::new(),
+        attempt: 0,
+    };
     for outcome in [
         disabled_exec
-            .upgrade_host("h1", "0.47.0", None, false)
+            .upgrade_host(&ctx, "h1", "0.47.0", None, false)
             .await,
-        disabled_exec.upgrade_gateway("gw1", "0.47.0", None).await,
         disabled_exec
-            .sync_bundle("b1", Some("0.47.0"), None, None, false)
+            .upgrade_gateway(&ctx, "gw1", "0.47.0", None)
             .await,
-        disabled_exec.upgrade_sandbox("sb1", "0.47.0", None).await,
+        disabled_exec
+            .sync_bundle(&ctx, "b1", Some("0.47.0"), None, None, false)
+            .await,
+        disabled_exec
+            .upgrade_sandbox(&ctx, "sb1", "0.47.0", None)
+            .await,
     ] {
         match outcome {
             TargetOutcome::Failed { reason, .. } => {

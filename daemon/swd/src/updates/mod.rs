@@ -250,6 +250,7 @@ pub fn register(
         None,
         Arc::new(crate::process::Runner),
     )
+    .map(|_| ())
 }
 
 /// The convergence hooks a composition with no injected ones gets, by `updates` in
@@ -261,26 +262,32 @@ pub fn register(
 ///   which changes nothing on any target.
 /// - both `experimental_convergence` and `live_convergence` true: the
 ///   [`crate::convergence::live::LiveConvergenceExecutor`], which upgrades real targets.
+///
+/// Its quarantines, deferred targets, activation checkpoints and rollback records are kept
+/// under `~/.local/state/somewhere/convergence`, so they outlive a restart.
 pub fn default_hooks(
     composer: &Composer,
     config: &Config,
     home: &Path,
     clock: Arc<dyn Clock>,
     runner: Arc<dyn sw_compute::ProcessRunner>,
-) -> ConvergenceHooks {
+) -> Result<ConvergenceHooks, SwdError> {
     use crate::convergence::live;
 
-    let quarantines = Arc::new(QuarantineStore::new());
-    let state = Arc::new(crate::convergence::ConvergenceState::new());
+    let dir = live::state_dir(home);
+    let unreadable = |e: String| SwdError::Failed(format!("convergence state: {e}"));
+    let quarantines =
+        Arc::new(QuarantineStore::durable(dir.join("quarantine.json")).map_err(unreadable)?);
+    let state = Arc::new(crate::convergence::ConvergenceState::durable(&dir).map_err(unreadable)?);
     let experimental = config.updates.experimental_convergence();
     if !config.updates.live_convergence() {
-        return ConvergenceHooks {
+        return Ok(ConvergenceHooks {
             quarantines,
             executor: Arc::new(crate::convergence::DefaultConvergenceExecutor {
                 experimental_enabled: experimental,
             }),
             state,
-        };
+        });
     }
     let mut local_names = vec!["local".to_owned(), crate::config::short_host_name()];
     if let Some(name) = config.fleet.local_name.as_deref().map(str::trim)
@@ -293,27 +300,31 @@ pub fn default_hooks(
         channel: config.updates.channel().ok().map(str::to_owned),
         apply_daemon: true,
     };
-    let dispatch = Arc::new(live::DaemonDispatch::new(composer.daemon(), clock.clone()));
-    let updater = Arc::new(live::ProcessHostUpdater::new(
-        runner,
-        live::ProcessHostUpdater::discover(home),
-    ));
-    let releases = Arc::new(live::StagedReleaseLocator::under(home));
-    ConvergenceHooks {
-        quarantines: quarantines.clone(),
-        executor: Arc::new(live::LiveConvergenceExecutor::new(
-            settings,
-            dispatch,
-            updater,
-            releases,
-            quarantines,
-            clock,
+    let program = live::ProcessHostUpdater::discover(home);
+    let ports = live::LivePorts {
+        dispatch: Arc::new(live::DaemonDispatch::new(composer.daemon(), clock.clone())),
+        updater: Arc::new(live::ProcessHostUpdater::new(
+            runner.clone(),
+            program.clone(),
         )),
+        releases: Arc::new(live::StagedReleaseLocator::under(home)),
+        quarantines: quarantines.clone(),
+        clock,
+        activation: Arc::new(live::ProcessActivationLauncher::new(runner)),
+        program,
+        state_dir: Some(dir),
+    };
+    let executor = live::LiveConvergenceExecutor::new(settings, ports).map_err(unreadable)?;
+    Ok(ConvergenceHooks {
+        quarantines,
+        executor: Arc::new(executor),
         state,
-    }
+    })
 }
 
 /// [`register`] with optional injected convergence hooks; none composes [`default_hooks`].
+/// Answers the hooks it registered, whose deferred targets the daemon's reconnect watcher
+/// replays ([`crate::convergence::reconnect::run`]).
 pub fn register_with_hooks(
     composer: &mut Composer,
     config: &Config,
@@ -322,7 +333,7 @@ pub fn register_with_hooks(
     follow: bool,
     hooks: Option<ConvergenceHooks>,
     runner: Arc<dyn sw_compute::ProcessRunner>,
-) -> Result<(), SwdError> {
+) -> Result<ConvergenceHooks, SwdError> {
     let settings = settings(config, follow)?;
     let manifest_url = config
         .updates
@@ -334,18 +345,21 @@ pub fn register_with_hooks(
         .map(str::to_owned);
     let source: Arc<dyn UpdateSource> =
         Arc::new(LocalSource::under(home, manifest_url, Arc::new(HttpFetch)));
-    let hooks =
-        hooks.unwrap_or_else(|| default_hooks(composer, config, home, clock.clone(), runner));
+    let hooks = match hooks {
+        Some(hooks) => hooks,
+        None => default_hooks(composer, config, home, clock.clone(), runner)?,
+    };
     register_with_convergence(
         composer,
         settings,
         source,
         home,
         clock,
-        hooks.quarantines,
-        hooks.executor,
-        hooks.state,
-    )
+        hooks.quarantines.clone(),
+        hooks.executor.clone(),
+        hooks.state.clone(),
+    )?;
+    Ok(hooks)
 }
 
 /// [`register`] with the source the tests inject.

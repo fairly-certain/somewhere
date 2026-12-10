@@ -1,6 +1,7 @@
 //! Fakes for the live executor's ports, shared by its unit tests and the wave engine's.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use jiff::Timestamp;
@@ -8,11 +9,28 @@ use serde_json::{Value, json};
 use sw_compute::ManualClock;
 use sw_kernel::EffectFuture;
 
+use super::releases::manifest_digest;
 use super::*;
+use crate::convergence::StepContext;
 use crate::updates::QuarantineStore;
 
 pub(crate) fn t0() -> Timestamp {
     "2026-12-10T09:00:00Z".parse().unwrap()
+}
+
+pub(crate) const DIGEST: &str =
+    "sha256:1111111111111111111111111111111111111111111111111111111111111111";
+pub(crate) const OTHER: &str =
+    "sha256:2222222222222222222222222222222222222222222222222222222222222222";
+
+/// The manifest the fake updater stages for `version` on `channel`.
+pub(crate) fn manifest(version: &str, channel: &str) -> String {
+    json!({"channel": channel, "schema_version": 2, "version": version}).to_string()
+}
+
+/// The canonical digest of [`manifest`].
+pub(crate) fn staged_digest(version: &str, channel: &str) -> String {
+    manifest_digest(&manifest(version, channel)).unwrap()
 }
 
 #[derive(Debug, Clone)]
@@ -21,6 +39,7 @@ pub(crate) struct Call {
     pub(crate) capability: String,
     pub(crate) arguments: Value,
     pub(crate) key: String,
+    pub(crate) ctx: StepContext,
 }
 
 /// A fleet of named routes, registered capabilities and scripted settlements.
@@ -28,9 +47,15 @@ pub(crate) struct Call {
 pub(crate) struct FakeDispatch {
     pub(crate) routes: Mutex<BTreeMap<String, Route>>,
     pub(crate) capabilities: Mutex<BTreeSet<String>>,
-    /// Scripted settlements by `(capability, target)`, else success echoing the arguments.
+    /// Machines another daemon owns, by name.
+    pub(crate) owners: Mutex<BTreeMap<String, String>>,
+    /// View rows by View name.
+    pub(crate) views: Mutex<BTreeMap<String, Vec<Value>>>,
+    /// Scripted settlements by `(capability, target)`, else success echoing the arguments
+    /// (a peer's `host.upgrade.v1` echoes them with live evidence).
     pub(crate) scripted: Mutex<BTreeMap<(String, String), Vec<Dispatched>>>,
     pub(crate) calls: Mutex<Vec<Call>>,
+    pub(crate) cancelled: Mutex<Vec<String>>,
 }
 
 impl FakeDispatch {
@@ -49,6 +74,19 @@ impl FakeDispatch {
             .lock()
             .unwrap()
             .insert(capability.to_owned());
+        self
+    }
+
+    pub(crate) fn with_owner(self, machine: &str, daemon: &str) -> Self {
+        self.owners
+            .lock()
+            .unwrap()
+            .insert(machine.to_owned(), daemon.to_owned());
+        self
+    }
+
+    pub(crate) fn with_rows(self, view: &str, rows: Vec<Value>) -> Self {
+        self.views.lock().unwrap().insert(view.to_owned(), rows);
         self
     }
 
@@ -88,16 +126,41 @@ impl FleetDispatch for FakeDispatch {
         self.capabilities.lock().unwrap().contains(capability)
     }
 
+    fn owner_of<'a>(
+        &'a self,
+        _capability: &'a str,
+        arguments: &'a Value,
+    ) -> EffectFuture<'a, Option<String>> {
+        Box::pin(async move {
+            let machine = arguments.get("machine").and_then(Value::as_str)?;
+            self.owners.lock().unwrap().get(machine).cloned()
+        })
+    }
+
+    fn view_rows<'a>(&'a self, view: &'a str) -> EffectFuture<'a, Vec<Value>> {
+        Box::pin(async move {
+            self.views
+                .lock()
+                .unwrap()
+                .get(view)
+                .cloned()
+                .unwrap_or_default()
+        })
+    }
+
     fn dispatch<'a>(
         &'a self,
+        ctx: &'a StepContext,
         route: &'a Route,
         capability: &'a str,
         arguments: Value,
         key: String,
     ) -> EffectFuture<'a, Dispatched> {
         Box::pin(async move {
+            let peer_host =
+                matches!(route, Route::Peer { .. }) && capability == sw_names::HOST_UPGRADE_V1;
             let target = match route {
-                Route::Peer { daemon } if capability == sw_names::HOST_UPGRADE_V1 => daemon.clone(),
+                Route::Peer { daemon } if peer_host => daemon.clone(),
                 _ => target_of(&arguments),
             };
             self.calls.lock().unwrap().push(Call {
@@ -105,6 +168,7 @@ impl FleetDispatch for FakeDispatch {
                 capability: capability.to_owned(),
                 arguments: arguments.clone(),
                 key,
+                ctx: ctx.clone(),
             });
             let mut scripted = self.scripted.lock().unwrap();
             if let Some(queue) = scripted.get_mut(&(capability.to_owned(), target))
@@ -112,7 +176,23 @@ impl FleetDispatch for FakeDispatch {
             {
                 return queue.remove(0);
             }
-            Dispatched::Succeeded { output: arguments }
+            let mut output = arguments;
+            if peer_host {
+                let digest = output
+                    .get("manifest_digest")
+                    .cloned()
+                    .unwrap_or_else(|| json!(DIGEST));
+                output["executor"] = json!("live");
+                output["manifest_digest"] = digest;
+            }
+            Dispatched::Succeeded { output }
+        })
+    }
+
+    fn cancel_children<'a>(&'a self, ctx: &'a StepContext) -> EffectFuture<'a, Vec<String>> {
+        Box::pin(async move {
+            self.cancelled.lock().unwrap().push(ctx.run.clone());
+            Vec::new()
         })
     }
 }
@@ -121,9 +201,12 @@ impl FleetDispatch for FakeDispatch {
 pub(crate) struct FakeUpdater {
     pub(crate) requests: Mutex<Vec<HostUpdateRequest>>,
     pub(crate) rollbacks: Mutex<u32>,
-    pub(crate) digest: Mutex<Option<String>>,
+    /// The digest the updater reports, when it reports one other than the manifest's.
+    pub(crate) reported_digest: Mutex<Option<String>>,
     pub(crate) pending_privileged: Mutex<bool>,
     pub(crate) fail_with: Mutex<Option<(String, bool)>>,
+    /// Leaves `release_dir` out of the answer, as an older updater would.
+    pub(crate) no_release_dir: Mutex<bool>,
 }
 
 impl HostUpdater for FakeUpdater {
@@ -142,10 +225,13 @@ impl HostUpdater for FakeUpdater {
                 "active_path": "/home/u/.local/bin/sw",
                 "staged": request.stage_only,
             });
-            if let Some(d) = self.digest.lock().unwrap().clone() {
+            if !*self.no_release_dir.lock().unwrap() {
+                result["release_dir"] = json!(format!("/rel/{}", request.version));
+            }
+            if let Some(d) = self.reported_digest.lock().unwrap().clone() {
                 result["manifest_digest"] = json!(d);
             }
-            if *self.pending_privileged.lock().unwrap() && !request.stage_only {
+            if *self.pending_privileged.lock().unwrap() {
                 result["pending_privileged"] = json!(true);
                 result["privileged_hint"] = json!("sudo somewhere update finalize-privileged");
             }
@@ -166,15 +252,82 @@ impl HostUpdater for FakeUpdater {
 #[derive(Debug, Default)]
 pub(crate) struct FakeReleases {
     pub(crate) staged: Mutex<Option<ReleaseArtifacts>>,
+    /// The channel the staged manifests name.
+    pub(crate) channel: Mutex<Option<String>>,
+    pub(crate) current: Mutex<Option<String>>,
+    pub(crate) asked_platform: Mutex<Vec<String>>,
 }
 
 impl ReleaseLocator for FakeReleases {
-    fn artifacts(&self, version: &str) -> Result<ReleaseArtifacts, String> {
-        self.staged
+    fn artifacts(
+        &self,
+        version: &str,
+        platform: &str,
+        pinned: Option<&str>,
+    ) -> Result<ReleaseArtifacts, String> {
+        self.asked_platform
+            .lock()
+            .unwrap()
+            .push(platform.to_owned());
+        let staged = self
+            .staged
             .lock()
             .unwrap()
             .clone()
-            .ok_or_else(|| format!("no release {version}"))
+            .ok_or_else(|| format!("no release {version}"))?;
+        if let Some(p) = pinned
+            && p != staged.manifest_digest
+        {
+            return Err(format!(
+                "no staged release {version} has the pinned manifest digest {p}"
+            ));
+        }
+        Ok(staged)
+    }
+
+    fn manifest_at(&self, release_dir: &str) -> Result<String, String> {
+        let version = release_dir
+            .strip_prefix("/rel/")
+            .ok_or_else(|| format!("{release_dir} is not staged"))?;
+        let channel = self
+            .channel
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(|| "beta".into());
+        Ok(manifest(version, &channel))
+    }
+
+    fn current_digest(&self) -> Option<String> {
+        self.current.lock().unwrap().clone()
+    }
+}
+
+/// Records each launch instead of starting anything.
+#[derive(Debug, Default)]
+pub(crate) struct FakeLauncher {
+    pub(crate) launched: Mutex<Vec<(PathBuf, Vec<String>, String)>>,
+    pub(crate) fail: Mutex<bool>,
+}
+
+impl ActivationLauncher for FakeLauncher {
+    fn launch<'a>(
+        &'a self,
+        program: &'a Path,
+        args: Vec<String>,
+        _log: &'a Path,
+        unit: &'a str,
+    ) -> EffectFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            if *self.fail.lock().unwrap() {
+                return Err("scripted launch failure".into());
+            }
+            self.launched
+                .lock()
+                .unwrap()
+                .push((program.to_owned(), args, unit.to_owned()));
+            Ok(())
+        })
     }
 }
 
@@ -184,14 +337,20 @@ pub(crate) struct World {
     pub(crate) updater: Arc<FakeUpdater>,
     pub(crate) releases: Arc<FakeReleases>,
     pub(crate) quarantines: Arc<QuarantineStore>,
+    pub(crate) launcher: Arc<FakeLauncher>,
     pub(crate) clock: Arc<ManualClock>,
 }
 
 pub(crate) fn world(dispatch: FakeDispatch) -> World {
+    world_in(dispatch, None)
+}
+
+pub(crate) fn world_in(dispatch: FakeDispatch, state_dir: Option<PathBuf>) -> World {
     let dispatch = Arc::new(dispatch);
     let updater = Arc::new(FakeUpdater::default());
     let releases = Arc::new(FakeReleases::default());
     let quarantines = Arc::new(QuarantineStore::new());
+    let launcher = Arc::new(FakeLauncher::default());
     let clock = Arc::new(ManualClock::new(t0()));
     let executor = LiveConvergenceExecutor::new(
         LiveSettings {
@@ -199,23 +358,25 @@ pub(crate) fn world(dispatch: FakeDispatch) -> World {
             channel: Some("beta".into()),
             apply_daemon: true,
         },
-        dispatch.clone(),
-        updater.clone(),
-        releases.clone(),
-        quarantines.clone(),
-        clock.clone(),
-    );
+        LivePorts {
+            dispatch: dispatch.clone(),
+            updater: updater.clone(),
+            releases: releases.clone(),
+            quarantines: quarantines.clone(),
+            clock: clock.clone(),
+            activation: launcher.clone(),
+            program: PathBuf::from("/home/u/.local/bin/sw"),
+            state_dir,
+        },
+    )
+    .expect("executor");
     World {
         executor,
         dispatch,
         updater,
         releases,
         quarantines,
+        launcher,
         clock,
     }
 }
-
-pub(crate) const DIGEST: &str =
-    "sha256:1111111111111111111111111111111111111111111111111111111111111111";
-pub(crate) const OTHER: &str =
-    "sha256:2222222222222222222222222222222222222222222222222222222222222222";

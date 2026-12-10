@@ -1,9 +1,12 @@
-//! The process-backed [`HostUpdater`] (`sw update`, `sw rollback`) and the
-//! [`StagedReleaseLocator`] that finds a staged release's signed manifest and guest agent.
+//! The process-backed [`HostUpdater`] (`sw update`, `sw rollback`).
 //!
 //! The updater runs as this daemon's own user with no standard input, under a bounded
 //! deadline that kills its process group. It never runs `sudo`: a release whose root-owned
 //! helper changed reports `pending_privileged`, which the executor passes on.
+//!
+//! Inside a convergence step it only ever stages (`--stage-only`), within
+//! [`STAGE_TIMEOUT`], well inside the 5-minute capability bound: applying a release restarts
+//! `swd`, so it is never run inside the step (see [`super::activation`]).
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -14,12 +17,15 @@ use serde_json::Value;
 use sw_compute::{ProcessError, ProcessRequest, ProcessRunner};
 use sw_kernel::EffectFuture;
 
-use super::{HostUpdateOutcome, HostUpdateRequest, HostUpdater, ReleaseLocator};
+use super::{HostUpdateOutcome, HostUpdateRequest, HostUpdater};
 use crate::convergence::reason;
 
-/// How long one `sw update` run may take: its own drain wait is 5 minutes, plus the download
-/// and the daemon's health gate.
-pub const DEFAULT_UPDATE_TIMEOUT: SignedDuration = SignedDuration::from_mins(12);
+/// How long one `sw update --stage-only` run may take inside a convergence step: the
+/// download and verification, kept well inside the step's 5-minute capability bound so the
+/// step settles with its own answer rather than the kernel's timeout.
+pub const STAGE_TIMEOUT: SignedDuration = SignedDuration::from_mins(4);
+/// How long any other updater run may take (a rollback).
+pub const DEFAULT_UPDATE_TIMEOUT: SignedDuration = SignedDuration::from_mins(4);
 const OUTPUT_CAP: usize = 256 << 10;
 
 /// The channels `sw update --channel` accepts.
@@ -79,6 +85,11 @@ impl ProcessHostUpdater {
             .and_then(|exe| Some(exe.parent()?.join("sw")))
             .filter(|p| p.is_file())
             .unwrap_or_else(|| PathBuf::from("sw"))
+    }
+
+    /// The `sw` this updater runs, which the detached activation runs too.
+    pub fn program(&self) -> &Path {
+        &self.program
     }
 
     async fn run(&self, args: Vec<String>) -> HostUpdateOutcome {
@@ -156,7 +167,16 @@ pub(crate) fn update_args(request: &HostUpdateRequest) -> Vec<String> {
         args.push("--channel".to_owned());
         args.push(channel.to_owned());
     }
+    if let Some(digest) = &request.expect_manifest_digest {
+        args.push("--expect-manifest-digest".to_owned());
+        args.push(digest.clone());
+    }
     args
+}
+
+/// Whether `sw update --channel` accepts `channel`.
+pub(crate) fn is_updater_channel(channel: &str) -> bool {
+    UPDATER_CHANNELS.contains(&channel)
 }
 
 /// The `SW_*` code and message the updater wrote: its JSON error, or the first code in text.
@@ -205,111 +225,10 @@ pub struct ReleaseArtifacts {
     pub manifest_json: String,
     pub manifest_sig: String,
     pub guest_binary: PathBuf,
-    /// The digest the host updater recorded for the staged release, when it did.
-    pub manifest_digest: Option<String>,
-}
-
-/// Finds releases the host updater committed under `~/.local/share/somewhere`.
-#[derive(Debug, Clone)]
-pub struct StagedReleaseLocator {
-    root: PathBuf,
-    platform: &'static str,
-}
-
-impl StagedReleaseLocator {
-    /// Releases under `home`, with the guest agent built for this host's architecture.
-    pub fn under(home: &Path) -> Self {
-        Self {
-            root: home.join(".local").join("share").join("somewhere"),
-            platform: guest_platform(),
-        }
-    }
-
-    pub fn at(root: PathBuf, platform: &'static str) -> Self {
-        Self { root, platform }
-    }
-
-    /// The release directories that may hold `version`: `staged.json`'s, `current`, then
-    /// every `releases/<version>*` directory, newest name last.
-    fn candidates(&self, version: &str) -> Vec<(PathBuf, Option<String>)> {
-        let mut out = Vec::new();
-        if let Ok(text) = std::fs::read_to_string(self.root.join("staged.json"))
-            && let Ok(staged) = serde_json::from_str::<Value>(&text)
-            && same_version(
-                staged.get("version").and_then(Value::as_str).unwrap_or(""),
-                version,
-            )
-            && let Some(path) = staged.get("path").and_then(Value::as_str)
-        {
-            let digest = staged
-                .get("manifest_digest")
-                .and_then(Value::as_str)
-                .map(str::to_owned);
-            out.push((PathBuf::from(path), digest));
-        }
-        out.push((self.root.join("current"), None));
-        if let Ok(entries) = std::fs::read_dir(self.root.join("releases")) {
-            let bare = version.trim_start_matches('v');
-            let mut dirs: Vec<PathBuf> = entries
-                .flatten()
-                .map(|e| e.path())
-                .filter(|p| {
-                    p.file_name()
-                        .and_then(|n| n.to_str())
-                        .is_some_and(|n| n.trim_start_matches('v').starts_with(bare))
-                })
-                .collect();
-            dirs.sort();
-            out.extend(dirs.into_iter().map(|d| (d, None)));
-        }
-        out
-    }
-}
-
-impl ReleaseLocator for StagedReleaseLocator {
-    fn artifacts(&self, version: &str) -> Result<ReleaseArtifacts, String> {
-        for (dir, digest) in self.candidates(version) {
-            let Ok(manifest_json) = std::fs::read_to_string(dir.join("release-manifest.json"))
-            else {
-                continue;
-            };
-            let named = serde_json::from_str::<Value>(&manifest_json)
-                .ok()
-                .and_then(|m| m.get("version").and_then(Value::as_str).map(str::to_owned));
-            if !named.is_some_and(|v| same_version(&v, version)) {
-                continue;
-            }
-            let manifest_sig = std::fs::read_to_string(dir.join("release-manifest.sig"))
-                .map_err(|e| format!("{} has no release-manifest.sig: {e}", dir.display()))?;
-            let guest_binary = dir.join(self.platform).join("sw-guestd");
-            if !guest_binary.is_file() {
-                return Err(format!("{} is missing", guest_binary.display()));
-            }
-            return Ok(ReleaseArtifacts {
-                manifest_json,
-                manifest_sig,
-                guest_binary,
-                manifest_digest: digest,
-            });
-        }
-        Err(format!(
-            "no release {version} under {}",
-            self.root.join("releases").display()
-        ))
-    }
-}
-
-fn same_version(a: &str, b: &str) -> bool {
-    a.trim_start_matches('v') == b.trim_start_matches('v')
-}
-
-/// The Linux platform a guest on this host runs.
-fn guest_platform() -> &'static str {
-    if cfg!(target_arch = "aarch64") {
-        "linux-arm64"
-    } else {
-        "linux-amd64"
-    }
+    /// The canonical digest hashed from `manifest_json` itself.
+    pub manifest_digest: String,
+    /// The platform the guest agent was built for (`linux-amd64`, `linux-arm64`).
+    pub platform: String,
 }
 
 #[cfg(test)]
@@ -321,7 +240,6 @@ mod tests {
 
     use std::sync::Mutex;
 
-    use serde_json::json;
     use sw_compute::ProcessOutput;
 
     use super::*;
@@ -334,6 +252,7 @@ mod tests {
             channel: Some("canary".into()),
             stage_only: false,
             apply_daemon: true,
+            expect_manifest_digest: None,
         };
         assert_eq!(
             update_args(&base),
@@ -353,6 +272,7 @@ mod tests {
             stage_only: true,
             apply_daemon: false,
             channel: Some("local".into()),
+            expect_manifest_digest: Some(DIGEST.into()),
             ..base
         };
         assert_eq!(
@@ -363,7 +283,9 @@ mod tests {
                 "v0.47.0",
                 "--output",
                 "json",
-                "--stage-only"
+                "--stage-only",
+                "--expect-manifest-digest",
+                DIGEST
             ]
         );
         assert!(!update_args(&staged).iter().any(|a| a.contains("sudo")));
@@ -416,6 +338,7 @@ mod tests {
             channel: None,
             stage_only: true,
             apply_daemon: false,
+            expect_manifest_digest: None,
         };
         let out = updater.update(&request).await;
         assert!(
@@ -468,43 +391,5 @@ mod tests {
                 ..
             }
         ));
-    }
-
-    #[test]
-    fn the_staged_release_locator_reads_staged_json_and_the_platform_binary() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("share");
-        let release = root.join("releases").join("v0.47.0-0123456789ab");
-        std::fs::create_dir_all(release.join("linux-amd64")).unwrap();
-        std::fs::write(
-            release.join("release-manifest.json"),
-            r#"{"schema_version":2,"version":"v0.47.0","channel":"stable"}"#,
-        )
-        .unwrap();
-        std::fs::write(release.join("release-manifest.sig"), "SIG").unwrap();
-        std::fs::write(release.join("linux-amd64").join("sw-guestd"), b"\x7fELF").unwrap();
-        std::fs::write(
-            root.join("staged.json"),
-            json!({"version": "v0.47.0", "path": release, "manifest_digest": DIGEST}).to_string(),
-        )
-        .unwrap();
-
-        let locator = StagedReleaseLocator::at(root.clone(), "linux-amd64");
-        let found = locator.artifacts("0.47.0").expect("found");
-        assert_eq!(found.manifest_sig, "SIG");
-        assert_eq!(found.manifest_digest.as_deref(), Some(DIGEST));
-        assert_eq!(
-            found.guest_binary,
-            release.join("linux-amd64").join("sw-guestd")
-        );
-
-        // Without staged.json the releases/ directory is scanned and no digest is claimed.
-        std::fs::remove_file(root.join("staged.json")).unwrap();
-        let found = locator.artifacts("v0.47.0").expect("found by scan");
-        assert_eq!(found.manifest_digest, None);
-
-        assert!(locator.artifacts("v0.48.0").is_err());
-        let arm = StagedReleaseLocator::at(root, "linux-arm64");
-        assert!(arm.artifacts("v0.47.0").unwrap_err().contains("sw-guestd"));
     }
 }

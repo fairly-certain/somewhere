@@ -3,6 +3,7 @@
 //! refuse deploying toxic releases (`SW_RELEASE_QUARANTINED`).
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use jiff::{SignedDuration, Timestamp};
@@ -32,10 +33,12 @@ pub struct QuarantineEntry {
     pub updated_at: Timestamp,
 }
 
-/// Shared quarantine registry read by `host.upgrade.v1` and `fleet.converge.v1`.
+/// Shared quarantine registry read by `host.upgrade.v1` and `fleet.converge.v1`, kept in a
+/// file when [`QuarantineStore::durable`] made it, so a quarantine outlives a restart.
 #[derive(Debug, Default)]
 pub struct QuarantineStore {
     entries: Mutex<BTreeMap<String, QuarantineEntry>>,
+    path: Option<PathBuf>,
 }
 
 impl QuarantineStore {
@@ -43,12 +46,45 @@ impl QuarantineStore {
         Self::default()
     }
 
+    /// A store kept in `path`, reloading the quarantines a previous start recorded.
+    pub fn durable(path: PathBuf) -> Result<Self, String> {
+        let entries = match std::fs::read(&path) {
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .map_err(|e| format!("{} does not read: {e}", path.display()))?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        };
+        Ok(Self {
+            entries: Mutex::new(entries),
+            path: Some(path),
+        })
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, QuarantineEntry>> {
         self.entries.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Records `entry`, and writes the store when it is durable: an error means the
+    /// quarantine holds only until this daemon stops, which the caller must report.
+    pub fn try_set(&self, entry: QuarantineEntry) -> Result<(), String> {
+        let mut entries = self.lock();
+        entries.insert(entry.version.clone(), entry);
+        let Some(path) = &self.path else {
+            return Ok(());
+        };
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        }
+        let bytes = serde_json::to_vec_pretty(&*entries).map_err(|e| e.to_string())?;
+        sw_store::durable::replace(path, &bytes).map_err(|e| format!("{}: {e}", path.display()))
+    }
+
+    /// [`QuarantineStore::try_set`] for `release.quarantine.v1`, whose own Operation journal
+    /// and `updates` View row already keep the quarantine: a file write that fails is logged.
     pub fn set(&self, entry: QuarantineEntry) {
-        self.lock().insert(entry.version.clone(), entry);
+        if let Err(e) = self.try_set(entry) {
+            tracing::warn!(%e, "release.quarantine: the quarantine file was not written");
+        }
     }
 
     pub fn active(&self, version: &str) -> Option<QuarantineEntry> {

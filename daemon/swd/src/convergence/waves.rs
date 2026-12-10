@@ -10,8 +10,8 @@ use sw_compute::Clock;
 use sw_kernel::{Code, EffectError};
 
 use super::{
-    CONVERGE_EVIDENCE_KIND, ConvergenceExecutor, ConvergenceState, DeferredTarget, TargetOutcome,
-    failed_err, reason,
+    CONVERGE_EVIDENCE_KIND, ConvergenceExecutor, ConvergenceState, DeferredTarget, StepContext,
+    TargetOutcome, failed_err, reason,
 };
 use crate::updates::ClientPresenceStore;
 
@@ -72,6 +72,8 @@ pub struct WaveExecutionReport {
     pub deferred_targets: Vec<DeferredTarget>,
     pub clients_reloaded: usize,
     pub retries_performed: u32,
+    /// What the run's finish scheduled: the detached activation of a local host it staged.
+    pub activation: serde_json::Value,
     #[serde(skip_serializing)]
     pub reload_rows: Vec<serde_json::Value>,
 }
@@ -83,32 +85,36 @@ enum StepKind<'a> {
     Sandbox(&'a str),
 }
 
+/// Runs one step with full-jitter retries. Each attempt is its own step context, so its
+/// Intent key is deterministic per attempt: a lost answer for an attempt reconciles with that
+/// attempt's Operation, and the next attempt names a new one. A bundle is never sent the host
+/// release's manifest digest, which is not its generation.
 async fn dispatch_with_backoff(
-    executor: &dyn ConvergenceExecutor,
-    clock: &dyn Clock,
+    run: &Run<'_>,
+    wave: &str,
     step: &StepKind<'_>,
-    version: &str,
-    digest: Option<&str>,
-    max_retries: u32,
     retries_total: &mut u32,
 ) -> TargetOutcome {
+    let (executor, clock) = (run.executor, run.clock);
+    let version = run.plan.target_version.as_str();
+    let digest = run.plan.manifest_digest.as_deref();
+    let max_retries = run.plan.max_retries;
     let mut attempt = 0u32;
     loop {
+        let step_ctx = run.ctx.step(wave, attempt);
+        let ctx = &step_ctx;
         let outcome = match *step {
-            StepKind::Host(h) => executor.upgrade_host(h, version, digest, false).await,
-            StepKind::Gateway(g) => executor.upgrade_gateway(g, version, digest).await,
+            StepKind::Host(h) => executor.upgrade_host(ctx, h, version, digest, false).await,
+            StepKind::Gateway(g) => executor.upgrade_gateway(ctx, g, version, digest).await,
             StepKind::Bundle(b) => {
                 executor
-                    .sync_bundle(b, Some(version), digest, None, false)
+                    .sync_bundle(ctx, b, Some(version), None, None, false)
                     .await
             }
-            StepKind::Sandbox(s) => executor.upgrade_sandbox(s, version, digest).await,
+            StepKind::Sandbox(s) => executor.upgrade_sandbox(ctx, s, version, digest).await,
         };
         match outcome {
-            TargetOutcome::RetryableError {
-                reason: r,
-                message: msg,
-            } if attempt < max_retries => {
+            TargetOutcome::RetryableError { .. } if attempt < max_retries => {
                 let delay = full_jitter_delay_ms(
                     attempt,
                     DEFAULT_BASE_BACKOFF_MS,
@@ -117,10 +123,13 @@ async fn dispatch_with_backoff(
                 );
                 *retries_total = retries_total.saturating_add(1);
                 if delay > 0 {
-                    clock.sleep(SignedDuration::from_millis(delay as i64)).await;
+                    clock
+                        .sleep(SignedDuration::from_millis(
+                            i64::try_from(delay).unwrap_or(i64::MAX),
+                        ))
+                        .await;
                 }
                 attempt += 1;
-                let _ = (r, msg);
             }
             TargetOutcome::RetryableError { reason: r, message } => {
                 return TargetOutcome::Failed { reason: r, message };
@@ -130,40 +139,43 @@ async fn dispatch_with_backoff(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+/// The run's shared inputs, read by every step.
+struct Run<'r> {
+    executor: &'r dyn ConvergenceExecutor,
+    state: &'r ConvergenceState,
+    clock: &'r dyn Clock,
+    ctx: &'r StepContext,
+    plan: &'r WavePlan,
+}
+
+/// The run's progress so far.
+#[derive(Default)]
+struct Progress {
+    waves_completed: Vec<String>,
+    converged: Vec<TargetProgress>,
+    deferred: Vec<DeferredTarget>,
+    retries_total: u32,
+}
+
 async fn run_step(
-    executor: &dyn ConvergenceExecutor,
-    state: &ConvergenceState,
-    clock: &dyn Clock,
+    run: &Run<'_>,
+    progress: &mut Progress,
     wave_idx: usize,
-    wave: &str,
     target: &str,
     step: StepKind<'_>,
-    plan: &WavePlan,
-    waves_completed: &[String],
-    converged: &mut Vec<TargetProgress>,
-    deferred: &mut Vec<DeferredTarget>,
-    retries_total: &mut u32,
 ) -> Result<(), EffectError> {
-    let outcome = dispatch_with_backoff(
-        executor,
-        clock,
-        &step,
-        &plan.target_version,
-        plan.manifest_digest.as_deref(),
-        plan.max_retries,
-        retries_total,
-    )
-    .await;
-    match outcome {
+    let wave = WAVES[wave_idx];
+    let plan = run.plan;
+    let outcome = dispatch_with_backoff(run, wave, &step, &mut progress.retries_total).await;
+    let why = match outcome {
         TargetOutcome::Succeeded { detail } => {
-            converged.push(TargetProgress {
+            progress.converged.push(TargetProgress {
                 wave: wave.to_owned(),
                 target: target.to_owned(),
                 status: "succeeded".into(),
                 detail: Some(detail.to_string()),
             });
-            Ok(())
+            return Ok(());
         }
         TargetOutcome::DeferredOffline { reason: why } if plan.defer_offline => {
             let item = DeferredTarget {
@@ -174,81 +186,45 @@ async fn run_step(
                 manifest_digest: plan.manifest_digest.clone(),
                 wake_on_reconnect: true,
                 reason: why,
-                deferred_at: clock.now(),
+                deferred_at: run.clock.now(),
+                step: Some(run.ctx.persisted()),
             };
-            state.defer(item.clone());
-            deferred.push(item);
-            Ok(())
+            match run.state.defer(item.clone()) {
+                Ok(()) => {
+                    progress.deferred.push(item);
+                    return Ok(());
+                }
+                Err(e) => format!(
+                    "target {target} is offline and its deferral was not written durably ({e}), so it would not be woken after a restart"
+                ),
+            }
         }
-        TargetOutcome::DeferredOffline { reason: why } => {
-            trip_circuit_breaker(
-                executor,
-                state,
-                clock,
-                wave_idx,
-                wave,
-                target,
-                &plan.target_version,
-                plan.manifest_digest.as_deref(),
-                reason::SW_CONVERGE_HALTED,
-                &format!("target {target} offline: {why}"),
-                waves_completed,
-            )
-            .await
+        TargetOutcome::DeferredOffline { reason: why } => format!("target {target} offline: {why}"),
+        TargetOutcome::Failed { message, .. } | TargetOutcome::RetryableError { message, .. } => {
+            message
         }
-        TargetOutcome::Failed {
-            reason: _err_reason,
-            message,
-        } => {
-            trip_circuit_breaker(
-                executor,
-                state,
-                clock,
-                wave_idx,
-                wave,
-                target,
-                &plan.target_version,
-                plan.manifest_digest.as_deref(),
-                reason::SW_CONVERGE_HALTED,
-                &message,
-                waves_completed,
-            )
-            .await
-        }
-        TargetOutcome::RetryableError { message, .. } => {
-            trip_circuit_breaker(
-                executor,
-                state,
-                clock,
-                wave_idx,
-                wave,
-                target,
-                &plan.target_version,
-                plan.manifest_digest.as_deref(),
-                reason::SW_CONVERGE_HALTED,
-                &message,
-                waves_completed,
-            )
-            .await
-        }
-    }
+    };
+    trip_circuit_breaker(run, progress, wave_idx, target, &why).await
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn trip_circuit_breaker(
-    executor: &dyn ConvergenceExecutor,
-    state: &ConvergenceState,
-    clock: &dyn Clock,
+    run: &Run<'_>,
+    progress: &Progress,
     wave_idx: usize,
-    wave: &str,
     target: &str,
-    target_version: &str,
-    manifest_digest: Option<&str>,
-    _err_reason: sw_kernel::Reason,
     error_message: &str,
-    waves_completed: &[String],
 ) -> Result<(), EffectError> {
-    let rollback = executor.rollback_target(wave, target, target_version).await;
+    let wave = WAVES[wave_idx];
+    let target_version = run.plan.target_version.as_str();
+    let manifest_digest = run.plan.manifest_digest.as_deref();
+    let step_ctx = run.ctx.step(wave, 0);
+    let rollback = run
+        .executor
+        .rollback_target(&step_ctx, wave, target, target_version)
+        .await;
+    // Children still running (a step past its bound, an ask) are withdrawn, and an
+    // activation staged for the run is discarded.
+    let halted = run.executor.halt(run.ctx).await;
     let (rollback_ok, rollback_detail) = match rollback {
         Ok(()) => (true, "rolled back cleanly".to_owned()),
         Err(detail) => (false, detail),
@@ -271,14 +247,15 @@ async fn trip_circuit_breaker(
         "error": error_message,
         "rollback_ok": rollback_ok,
         "rollback_detail": rollback_detail,
-        "waves_completed": waves_completed,
+        "halt": halted,
+        "waves_completed": progress.waves_completed,
         "root_condition": repair.root_condition,
         "generation": repair.generation,
         "remaining_repair_budget": repair.remaining_repair_budget,
         "permitted_next_actions": repair.permitted_next_actions,
-        "at": clock.now(),
+        "at": run.clock.now(),
     });
-    state.record_halted(evidence);
+    run.state.record_halted(evidence);
     Err(EffectError {
         code: Code::Failed,
         reason: reason::SW_CONVERGE_HALTED,
@@ -290,120 +267,58 @@ async fn trip_circuit_breaker(
     })
 }
 
+/// Runs the five waves for `ctx`'s caller. This host is only staged during its wave; its
+/// detached activation is scheduled by the executor's finish once every other wave
+/// succeeded, so `swd` never restarts in the middle of the run.
 pub(crate) async fn execute_waves(
     executor: &dyn ConvergenceExecutor,
     state: &ConvergenceState,
     clients: &Arc<ClientPresenceStore>,
     clock: &dyn Clock,
+    ctx: &StepContext,
     plan: &WavePlan,
 ) -> Result<WaveExecutionReport, EffectError> {
-    let mut waves_completed = Vec::new();
-    let mut converged = Vec::new();
-    let mut deferred = Vec::new();
-    let mut retries_total = 0u32;
+    let run = Run {
+        executor,
+        state,
+        clock,
+        ctx,
+        plan,
+    };
+    let mut p = Progress::default();
 
     // Wave 0: Canary host
     if let Some(canary) = &plan.canary_host {
-        run_step(
-            executor,
-            state,
-            clock,
-            0,
-            WAVES[0],
-            canary,
-            StepKind::Host(canary),
-            plan,
-            &waves_completed,
-            &mut converged,
-            &mut deferred,
-            &mut retries_total,
-        )
-        .await?;
+        run_step(&run, &mut p, 0, canary, StepKind::Host(canary)).await?;
     }
-    waves_completed.push(WAVES[0].to_owned());
+    p.waves_completed.push(WAVES[0].to_owned());
 
     // Wave 1: Cloud VPN gateways
     for gw in &plan.gateways {
-        run_step(
-            executor,
-            state,
-            clock,
-            1,
-            WAVES[1],
-            gw,
-            StepKind::Gateway(gw),
-            plan,
-            &waves_completed,
-            &mut converged,
-            &mut deferred,
-            &mut retries_total,
-        )
-        .await?;
+        run_step(&run, &mut p, 1, gw, StepKind::Gateway(gw)).await?;
     }
-    waves_completed.push(WAVES[1].to_owned());
+    p.waves_completed.push(WAVES[1].to_owned());
 
     // Wave 2: Remaining hosts and OCI bundles
     for host in &plan.hosts {
         if plan.canary_host.as_deref() == Some(host.as_str()) {
             continue;
         }
-        run_step(
-            executor,
-            state,
-            clock,
-            2,
-            WAVES[2],
-            host,
-            StepKind::Host(host),
-            plan,
-            &waves_completed,
-            &mut converged,
-            &mut deferred,
-            &mut retries_total,
-        )
-        .await?;
+        run_step(&run, &mut p, 2, host, StepKind::Host(host)).await?;
     }
     for bundle in &plan.bundles {
-        run_step(
-            executor,
-            state,
-            clock,
-            2,
-            WAVES[2],
-            bundle,
-            StepKind::Bundle(bundle),
-            plan,
-            &waves_completed,
-            &mut converged,
-            &mut deferred,
-            &mut retries_total,
-        )
-        .await?;
+        run_step(&run, &mut p, 2, bundle, StepKind::Bundle(bundle)).await?;
     }
-    waves_completed.push(WAVES[2].to_owned());
+    p.waves_completed.push(WAVES[2].to_owned());
 
     // Wave 3: Running sandboxes in bounded batches of `batch_size`
     let batch_size = plan.batch_size.max(1);
     for chunk in plan.sandboxes.chunks(batch_size) {
         for sandbox in chunk {
-            run_step(
-                executor,
-                state,
-                clock,
-                3,
-                WAVES[3],
-                sandbox,
-                StepKind::Sandbox(sandbox),
-                plan,
-                &waves_completed,
-                &mut converged,
-                &mut deferred,
-                &mut retries_total,
-            )
-            .await?;
+            run_step(&run, &mut p, 3, sandbox, StepKind::Sandbox(sandbox)).await?;
         }
     }
-    waves_completed.push(WAVES[3].to_owned());
+    p.waves_completed.push(WAVES[3].to_owned());
 
     // Wave 4: Connected thin clients reload
     let reload_rows = clients
@@ -417,15 +332,30 @@ pub(crate) async fn execute_waves(
         .into_iter()
         .map(serde_json::Value::Object)
         .collect();
-    waves_completed.push(WAVES[4].to_owned());
+    p.waves_completed.push(WAVES[4].to_owned());
+
+    let activation = executor.finish(ctx).await;
+    if activation
+        .get("activation_failed")
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
+    {
+        return Err(failed_err(
+            reason::SW_HOST_UPGRADE_FAILED,
+            format!(
+                "every wave converged, but this host's staged release could not be scheduled for activation: {activation}"
+            ),
+        ));
+    }
 
     Ok(WaveExecutionReport {
         target_version: plan.target_version.clone(),
-        waves_completed,
-        converged_targets: converged,
-        deferred_targets: deferred,
+        waves_completed: p.waves_completed,
+        converged_targets: p.converged,
+        deferred_targets: p.deferred,
         clients_reloaded: reload_count,
-        retries_performed: retries_total,
+        retries_performed: p.retries_total,
+        activation,
         reload_rows: reload_values,
     })
 }
@@ -467,7 +397,8 @@ mod tests {
             max_retries: 0,
         };
         let clock: &dyn Clock = w.clock.as_ref();
-        let report = execute_waves(&w.executor, &state, &clients, clock, &plan)
+        let ctx = crate::convergence::context::test_context();
+        let report = execute_waves(&w.executor, &state, &clients, clock, &ctx, &plan)
             .await
             .expect("converges");
         assert_eq!(report.waves_completed.len(), 5);
@@ -476,8 +407,16 @@ mod tests {
         assert_eq!(report.deferred_targets[0].target, "host-3");
         assert!(report.deferred_targets[0].wake_on_reconnect);
 
-        let woke = state.wake_reconnected(&w.executor, "host-3").await;
-        assert_eq!(woke, vec![("hosts_bundles:host-3".to_owned(), true)]);
+        let woke = state
+            .wake_reconnected(&w.executor, &w.quarantines, "host-3")
+            .await;
+        assert_eq!(
+            woke,
+            vec![(
+                "hosts_bundles:host-3".to_owned(),
+                crate::convergence::Woke::Converged
+            )]
+        );
         assert!(state.deferred_list().is_empty());
     }
 
@@ -511,7 +450,8 @@ mod tests {
             max_retries: 0,
         };
         let clock: &dyn Clock = w.clock.as_ref();
-        let err = execute_waves(&w.executor, &state, &clients, clock, &plan)
+        let ctx = crate::convergence::context::test_context();
+        let err = execute_waves(&w.executor, &state, &clients, clock, &ctx, &plan)
             .await
             .expect_err("halts");
         assert_eq!(err.reason, reason::SW_CONVERGE_HALTED);

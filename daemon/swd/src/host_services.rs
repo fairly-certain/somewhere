@@ -15,6 +15,8 @@ pub(crate) struct HostServices {
     pub(crate) web_proxy: Arc<crate::web_proxy::WebProxy>,
     pub(crate) ticket_snapshots: Arc<crate::tickets::TicketSnapshots>,
     pub(crate) allowed_contexts: sw_transport::AllowedContexts,
+    /// The convergence hooks registered, whose deferred targets the lifetime replays.
+    pub(crate) convergence: crate::updates::ConvergenceHooks,
 }
 
 pub(crate) fn register(
@@ -150,7 +152,7 @@ pub(crate) fn register(
         clock.clone(),
         Some(roles),
     )?;
-    crate::updates::register_with_hooks(
+    let convergence = crate::updates::register_with_hooks(
         composer,
         config,
         &paths.home,
@@ -163,6 +165,7 @@ pub(crate) fn register(
         web_proxy,
         ticket_snapshots,
         allowed_contexts,
+        convergence,
     })
 }
 

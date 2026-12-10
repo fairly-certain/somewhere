@@ -1,6 +1,6 @@
 //! The ports the live executor drives: where a target runs ([`Route`]), how a dispatched
-//! capability settled ([`Dispatched`]), and the dispatch, host-updater and release-locator
-//! seams the daemon and the tests fill.
+//! capability settled ([`Dispatched`]), and the dispatch, host-updater, release-locator and
+//! activation seams the daemon and the tests fill.
 
 use std::fmt;
 
@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use sw_kernel::{EffectFuture, Reason};
 
 use super::ReleaseArtifacts;
-use crate::convergence::{TargetOutcome, reason};
+use crate::convergence::{StepContext, TargetOutcome, reason};
 
 /// Where a convergence target runs.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,15 +51,32 @@ pub trait FleetDispatch: Send + Sync + fmt::Debug {
     /// Whether this daemon registered `capability`.
     fn has_capability(&self, capability: &str) -> bool;
 
-    /// Submits `capability` with `arguments` under `key` along `route` and waits until it
-    /// settles, within the dispatcher's own bound.
+    /// The peer daemon that owns the machine `capability` with `arguments` acts on, by the
+    /// catalogue; none when this daemon owns it or knows no other owner.
+    fn owner_of<'a>(
+        &'a self,
+        capability: &'a str,
+        arguments: &'a Value,
+    ) -> EffectFuture<'a, Option<String>>;
+
+    /// The rows of the View `view` on this daemon, each its `current` member when it has one.
+    fn view_rows<'a>(&'a self, view: &'a str) -> EffectFuture<'a, Vec<Value>>;
+
+    /// Submits `capability` with `arguments` under `key` along `route` as `ctx`'s caller and
+    /// as a child of its Operation, and waits until it settles within the dispatcher's own
+    /// bound. A step that does not settle in time is cancelled before it is reported.
     fn dispatch<'a>(
         &'a self,
+        ctx: &'a StepContext,
         route: &'a Route,
         capability: &'a str,
         arguments: Value,
         key: String,
     ) -> EffectFuture<'a, Dispatched>;
+
+    /// Cancels the children of `ctx`'s Operation that have not settled, here or at their
+    /// owner, and answers the Operations it asked to cancel.
+    fn cancel_children<'a>(&'a self, ctx: &'a StepContext) -> EffectFuture<'a, Vec<String>>;
 }
 
 /// One run of the host updater.
@@ -72,6 +89,9 @@ pub struct HostUpdateRequest {
     pub stage_only: bool,
     /// Apply the release's `swd` and reconcile supervisors with its health gate.
     pub apply_daemon: bool,
+    /// Refuse a release whose canonical manifest digest is not this one, before anything is
+    /// committed (`--expect-manifest-digest`).
+    pub expect_manifest_digest: Option<String>,
 }
 
 /// What the host updater did.
@@ -95,9 +115,37 @@ pub trait HostUpdater: Send + Sync + fmt::Debug {
     fn rollback(&self) -> EffectFuture<'_, HostUpdateOutcome>;
 }
 
-/// Finds a release's signed manifest and guest agent on this host for `guest.upgrade.v1`.
+/// Finds a release's signed manifest and guest agent on this host for `guest.upgrade.v1`,
+/// and reads a staged release's manifest.
 pub trait ReleaseLocator: Send + Sync + fmt::Debug {
-    fn artifacts(&self, version: &str) -> Result<ReleaseArtifacts, String>;
+    /// The staged release `version` with the guest agent for `platform` (`linux-amd64`,
+    /// `linux-arm64`). Its digest is always hashed from the manifest bytes found; a `pinned`
+    /// digest skips every candidate whose manifest does not hash to it.
+    fn artifacts(
+        &self,
+        version: &str,
+        platform: &str,
+        pinned: Option<&str>,
+    ) -> Result<ReleaseArtifacts, String>;
+
+    /// The `release-manifest.json` text committed in `release_dir`.
+    fn manifest_at(&self, release_dir: &str) -> Result<String, String>;
+
+    /// The canonical digest of the release that is current on this host, when one is.
+    fn current_digest(&self) -> Option<String>;
+}
+
+/// Starts the detached activation of a staged release, outside the Operation that staged it.
+pub trait ActivationLauncher: Send + Sync + fmt::Debug {
+    /// Starts `program` with `args` in its own session, its output appended to `log`, and
+    /// answers once it is started, never waiting for it to finish.
+    fn launch<'a>(
+        &'a self,
+        program: &'a std::path::Path,
+        args: Vec<String>,
+        log: &'a std::path::Path,
+        unit: &'a str,
+    ) -> EffectFuture<'a, Result<(), String>>;
 }
 
 /// Maps a dispatched capability's settlement to a convergence outcome.

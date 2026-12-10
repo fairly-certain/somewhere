@@ -214,6 +214,22 @@ pub const HINTS: &[Hint] = &[
         "Read sw://views/updates for the quarantined release and the halted wave, then roll the named target back on its own host.",
     ),
     hint(
+        "SW_CONVERGE_PEER_NOT_LIVE",
+        "Read sw://views/peers for the peer's build, enable updates.live_convergence on that peer, then call fleet.converge.v1 again.",
+    ),
+    hint(
+        "SW_CONVERGE_STATE_UNWRITTEN",
+        "Read sw://views/updates for the release, free space under ~/.local/state/somewhere/convergence, then call release.quarantine.v1 again.",
+    ),
+    hint(
+        "SW_CONVERGE_TARGET_UNSUPPORTED",
+        "Read sw://views/machines for the target's owner and platform, then converge it from its owning host on a stable, beta or canary channel.",
+    ),
+    hint(
+        "SW_HOST_UPGRADE_CHANNEL_MISMATCH",
+        "Read sw://views/updates for the release's channel, then call host.upgrade.v1 with that channel or another release.",
+    ),
+    hint(
         "SW_HOST_UPGRADE_DIGEST_MISMATCH",
         "Read sw://views/updates for the release's manifest_digest, then call host.upgrade.v1 with that digest or quarantine it with release.quarantine.v1.",
     ),
