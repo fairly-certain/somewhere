@@ -686,6 +686,7 @@ sw_client_core::UpdateClientTarget.sig_sha256: Option<String>
 sw_client_core::UpdateClientTarget.sig_url: Option<String>
 sw_client_core::UpdateClientTarget.size: Option<u64>
 sw_client_core::UpdateClientTarget.url: String
+sw_client_core::UpdateClientTarget: impl UpdateClientTarget :: fn validate(&self) -> Result<(), String>
 sw_client_core::UpdateClientTarget: struct UpdateClientTarget {}  #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 sw_client_core::UpdateState: enum UpdateState  #[derive(Clone, Debug, Eq, PartialEq)]
 sw_client_core::UpdateState: impl Default for UpdateState
