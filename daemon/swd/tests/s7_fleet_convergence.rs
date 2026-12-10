@@ -888,6 +888,13 @@ async fn s7_2_ui_approval_converges_five_waves_offline_deferral_clients_and_snoo
     assert_eq!(deferred.len(), 1);
     assert_eq!(deferred[0].target, "sb-offline");
     assert!(deferred[0].wake_on_reconnect);
+    assert!(
+        !deferred[0].held,
+        "the run settled, so its deferral was published"
+    );
+    // Keyed by its run, wave and target, so another run's deferral of it is its own record.
+    let key = swd::convergence::DeferredTarget::key_of(&deferred[0].run, "sandboxes", "sb-offline");
+    assert_eq!(deferred[0].key, key);
     exec.set_offline("sb-offline", false);
     let woke = conv_state
         .wake_reconnected(
@@ -896,13 +903,7 @@ async fn s7_2_ui_approval_converges_five_waves_offline_deferral_clients_and_snoo
             "sb-offline",
         )
         .await;
-    assert_eq!(
-        woke,
-        vec![(
-            "sandboxes:sb-offline".to_owned(),
-            swd::convergence::Woke::Converged
-        )]
-    );
+    assert_eq!(woke, vec![(key, swd::convergence::Woke::Converged)]);
     assert!(conv_state.deferred_list().is_empty());
 
     let updates_before = view_rows(&started, "updates").await;
