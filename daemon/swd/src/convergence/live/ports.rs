@@ -5,7 +5,7 @@
 use std::fmt;
 
 use serde_json::{Value, json};
-use sw_kernel::{EffectFuture, Reason};
+use sw_kernel::{ContextId, EffectFuture, Reason};
 
 use super::ReleaseArtifacts;
 use crate::convergence::{StepContext, TargetOutcome, reason};
@@ -57,8 +57,13 @@ pub trait FleetDispatch: Send + Sync + fmt::Debug {
 
     /// The rows of the View `view` on this daemon, each its `current` member when it has one,
     /// with the row's catalogue labels (`key`, `owner`) beside its members when it has none.
-    /// An error when the View cannot be read: a caller that guards on it fails closed.
-    fn view_rows<'a>(&'a self, view: &'a str) -> EffectFuture<'a, Result<Vec<Value>, String>>;
+    /// The rows are those of `context`, as the kernel folds each Context apart. An error
+    /// when the View cannot be read: a caller that guards on it fails closed.
+    fn view_rows<'a>(
+        &'a self,
+        view: &'a str,
+        context: &'a ContextId,
+    ) -> EffectFuture<'a, Result<Vec<Value>, String>>;
 
     /// Submits `capability` with `arguments` under `key` along `route` as `ctx`'s caller and
     /// as a child of its Operation, and waits until it settles within the dispatcher's own

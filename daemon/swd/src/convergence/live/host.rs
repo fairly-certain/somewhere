@@ -319,7 +319,11 @@ impl LiveConvergenceExecutor {
         let deadline = start.checked_add(CANARY_SETTLE).unwrap_or(start);
         loop {
             // An unreadable View is read again until the settle wait ends.
-            let rows = self.dispatch.view_rows("peers").await.unwrap_or_default();
+            let rows = self
+                .dispatch
+                .view_rows("peers", &sw_kernel::ContextId::default())
+                .await
+                .unwrap_or_default();
             let running = peer_release_digest(&rows, &daemon);
             if running
                 .as_deref()

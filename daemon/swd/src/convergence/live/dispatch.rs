@@ -21,7 +21,8 @@ use serde_json::{Value, json};
 use sw_compute::Clock;
 use sw_core::{Daemon, DaemonSlot, Remote};
 use sw_kernel::{
-    Budget, CapabilityName, Intent, IntentKey, OperationId, OperationIntent, Submitted, ViewRequest,
+    Budget, CapabilityName, ContextId, Intent, IntentKey, OperationId, OperationIntent, Submitted,
+    ViewRequest,
 };
 
 use super::children::{Child, ChildLedger};
@@ -177,7 +178,7 @@ impl DaemonDispatch {
         cancelled
     }
 
-    async fn rows(&self, view: &str) -> Result<Vec<Value>, String> {
+    async fn rows(&self, view: &str, context: &ContextId) -> Result<Vec<Value>, String> {
         let Some(daemon) = self.daemon.get() else {
             return Err(format!(
                 "the {view} View cannot be read: the daemon is not running"
@@ -197,7 +198,7 @@ impl DaemonDispatch {
                 principal: None,
                 delegation: None,
                 arguments: Default::default(),
-                context: Default::default(),
+                context: context.clone(),
             })
             .await;
         page.map(|p| p.rows)
@@ -346,7 +347,8 @@ impl FleetDispatch for DaemonDispatch {
             if target.eq_ignore_ascii_case(&daemon.info().id.to_string()) {
                 return Some(Route::Local);
             }
-            resolve_in(&self.rows("peers").await.unwrap_or_default(), target)
+            let rows = self.rows("peers", &ContextId::default()).await;
+            resolve_in(&rows.unwrap_or_default(), target)
         })
     }
 
@@ -364,10 +366,11 @@ impl FleetDispatch for DaemonDispatch {
     fn view_rows<'a>(
         &'a self,
         view: &'a str,
+        context: &'a ContextId,
     ) -> sw_kernel::EffectFuture<'a, Result<Vec<Value>, String>> {
         Box::pin(async move {
             Ok(self
-                .rows(view)
+                .rows(view, context)
                 .await?
                 .into_iter()
                 .map(|row| {

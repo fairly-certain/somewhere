@@ -49,6 +49,8 @@ pub(crate) struct FakeDispatch {
     pub(crate) capabilities: Mutex<BTreeSet<String>>,
     /// View rows by View name.
     pub(crate) views: Mutex<BTreeMap<String, Vec<Value>>>,
+    /// View rows of a Context other than the default one, by View name and Context.
+    pub(crate) context_views: Mutex<BTreeMap<(String, String), Vec<Value>>>,
     /// Views whose read fails.
     pub(crate) unreadable: Mutex<BTreeSet<String>>,
     /// Scripted settlements by `(capability, target)`, else success echoing the arguments
@@ -79,6 +81,16 @@ impl FakeDispatch {
 
     pub(crate) fn with_rows(self, view: &str, rows: Vec<Value>) -> Self {
         self.views.lock().unwrap().insert(view.to_owned(), rows);
+        self
+    }
+
+    /// Rows of `view` as the kernel folds them for `context`, a Context other than the
+    /// default one.
+    pub(crate) fn with_rows_in(self, view: &str, context: &str, rows: Vec<Value>) -> Self {
+        self.context_views
+            .lock()
+            .unwrap()
+            .insert((view.to_owned(), context.to_owned()), rows);
         self
     }
 
@@ -122,10 +134,23 @@ impl FleetDispatch for FakeDispatch {
         Some("dmn_me".to_owned())
     }
 
-    fn view_rows<'a>(&'a self, view: &'a str) -> EffectFuture<'a, Result<Vec<Value>, String>> {
+    fn view_rows<'a>(
+        &'a self,
+        view: &'a str,
+        context: &'a sw_kernel::ContextId,
+    ) -> EffectFuture<'a, Result<Vec<Value>, String>> {
         Box::pin(async move {
             if self.unreadable.lock().unwrap().contains(view) {
                 return Err(format!("the {view} View cannot be read: scripted"));
+            }
+            if !context.is_default() {
+                return Ok(self
+                    .context_views
+                    .lock()
+                    .unwrap()
+                    .get(&(view.to_owned(), context.as_str().to_owned()))
+                    .cloned()
+                    .unwrap_or_default());
             }
             Ok(self
                 .views

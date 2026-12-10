@@ -119,19 +119,27 @@ fn artifacts(digest: &str, platform: &str) -> ReleaseArtifacts {
 }
 
 fn sandboxes() -> FakeDispatch {
-    FakeDispatch::default().with_rows(
-        "machines",
-        vec![
-            json!({"machine": "fc/arm-sb", "platform": "linux-arm64"}),
-            json!({"machine": "fc/odd-sb", "platform": "linux-riscv64"}),
-            json!({"machine": "fc/remote-sb", "platform": "linux-amd64", "owner": "dmn_peer2"}),
-            json!({"machine": "fc/mine-sb", "platform": "linux-amd64", "owner": "dmn_me"}),
-            json!({"machine": "fc/noplat-sb", "platform": "unknown"}),
-            json!({"machine": "fc/dup", "platform": "linux-amd64"}),
-            json!({"machine": "docker/dup", "platform": "linux-amd64"}),
-            json!({"machine": "fc/work-sb", "platform": "linux-amd64", "context": "work"}),
-        ],
-    )
+    FakeDispatch::default()
+        .with_rows_in(
+            "machines",
+            "work",
+            vec![
+                json!({"machine": "fc/work-sb", "platform": "linux-amd64"}),
+                json!({"machine": "fc/home-sb", "platform": "linux-amd64", "context": "home"}),
+            ],
+        )
+        .with_rows(
+            "machines",
+            vec![
+                json!({"machine": "fc/arm-sb", "platform": "linux-arm64"}),
+                json!({"machine": "fc/odd-sb", "platform": "linux-riscv64"}),
+                json!({"machine": "fc/remote-sb", "platform": "linux-amd64", "owner": "dmn_peer2"}),
+                json!({"machine": "fc/mine-sb", "platform": "linux-amd64", "owner": "dmn_me"}),
+                json!({"machine": "fc/noplat-sb", "platform": "unknown"}),
+                json!({"machine": "fc/dup", "platform": "linux-amd64"}),
+                json!({"machine": "docker/dup", "platform": "linux-amd64"}),
+            ],
+        )
 }
 
 /// A sandbox resolves through exactly one `machines` row in the caller's Context, which
@@ -165,7 +173,8 @@ async fn a_sandbox_resolves_through_one_row_in_the_callers_context_before_any_bi
     );
     assert!(w.dispatch.calls().is_empty());
 
-    // In its own Context, the work sandbox resolves.
+    // In its own Context, read from that Context's fold, the work sandbox resolves; a
+    // default-Context machine does not.
     let mut work = ctx();
     work.context = sw_kernel::ContextId::new("work").unwrap();
     let out = w
@@ -173,6 +182,16 @@ async fn a_sandbox_resolves_through_one_row_in_the_callers_context_before_any_bi
         .upgrade_sandbox(&work, "fc/work-sb", "v0.47.0", None)
         .await;
     assert!(matches!(out, TargetOutcome::Succeeded { .. }), "{out:?}");
+    for other in ["fc/arm-sb", "fc/home-sb"] {
+        let out = w
+            .executor
+            .upgrade_sandbox(&work, other, "v0.47.0", None)
+            .await;
+        assert!(
+            matches!(&out, TargetOutcome::Failed { message, .. } if message.contains("no machine named")),
+            "{other}: {out:?}"
+        );
+    }
     // A row this daemon labels as its own is local.
     let out = w
         .executor

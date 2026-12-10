@@ -340,7 +340,7 @@ impl ConvergenceExecutor for LiveConvergenceExecutor {
         Box::pin(async move {
             Ok(self
                 .dispatch
-                .view_rows(crate::updates::VIEW)
+                .view_rows(crate::updates::VIEW, &sw_kernel::ContextId::default())
                 .await?
                 .iter()
                 .find(|row| {

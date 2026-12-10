@@ -141,7 +141,8 @@ impl LiveConvergenceExecutor {
         TargetOutcome::Succeeded { detail }
     }
 
-    /// The one `machines` row that names `sandbox` in the caller's Context: its machine name,
+    /// The one `machines` row that names `sandbox` in the caller's Context, read from that
+    /// Context's fold (a row that labels another Context is never taken): its machine name,
     /// resource ID or key exactly, or a bare name that one `<provider>/<name>` ends with. Its
     /// owner and its guest platform are read from that same row. A missing or ambiguous match,
     /// a row another daemon owns, or a platform no release carries a guest agent for is
@@ -159,14 +160,14 @@ impl LiveConvergenceExecutor {
         let context = ctx.context.as_str();
         let rows = self
             .dispatch
-            .view_rows("machines")
+            .view_rows("machines", &ctx.context)
             .await
             .map_err(|e| refuse(format!("{e}; sandbox {sandbox} cannot be resolved")))?;
         let text = |row: &Value, k: &str| row.get(k).and_then(Value::as_str).map(str::to_owned);
         let bare = !sandbox.contains('/');
         let named: Vec<&Value> = rows
             .iter()
-            .filter(|row| text(row, "context").as_deref().unwrap_or("default") == context)
+            .filter(|row| text(row, "context").is_none_or(|c| c == context))
             .filter(|row| {
                 let machine = text(row, "machine");
                 machine.as_deref() == Some(sandbox)
