@@ -167,10 +167,14 @@ pub trait ConvergenceExecutor: Send + Sync + std::fmt::Debug {
 
     /// The quarantine the `updates` View holds for `version`, when it holds one: a replay
     /// reads it beside the durable store, so a release quarantined elsewhere (a peer's fold,
-    /// a person's `release.quarantine.v1`) is never replayed. Answers its reason.
-    fn quarantined_in_view<'a>(&'a self, version: &'a str) -> EffectFuture<'a, Option<String>> {
+    /// a person's `release.quarantine.v1`) is never replayed. Answers its reason, or an error
+    /// when the View cannot be read, on which a replay fails closed.
+    fn quarantined_in_view<'a>(
+        &'a self,
+        version: &'a str,
+    ) -> EffectFuture<'a, Result<Option<String>, String>> {
         let _ = version;
-        Box::pin(async { None })
+        Box::pin(async { Ok(None) })
     }
 
     /// Runs when a deferred `target` of `ctx`'s run converged on reconnect: the live executor

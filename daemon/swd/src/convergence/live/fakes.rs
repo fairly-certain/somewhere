@@ -49,6 +49,8 @@ pub(crate) struct FakeDispatch {
     pub(crate) capabilities: Mutex<BTreeSet<String>>,
     /// View rows by View name.
     pub(crate) views: Mutex<BTreeMap<String, Vec<Value>>>,
+    /// Views whose read fails.
+    pub(crate) unreadable: Mutex<BTreeSet<String>>,
     /// Scripted settlements by `(capability, target)`, else success echoing the arguments
     /// (a peer's `host.upgrade.v1` echoes them with live evidence).
     pub(crate) scripted: Mutex<BTreeMap<(String, String), Vec<Dispatched>>>,
@@ -120,14 +122,18 @@ impl FleetDispatch for FakeDispatch {
         Some("dmn_me".to_owned())
     }
 
-    fn view_rows<'a>(&'a self, view: &'a str) -> EffectFuture<'a, Vec<Value>> {
+    fn view_rows<'a>(&'a self, view: &'a str) -> EffectFuture<'a, Result<Vec<Value>, String>> {
         Box::pin(async move {
-            self.views
+            if self.unreadable.lock().unwrap().contains(view) {
+                return Err(format!("the {view} View cannot be read: scripted"));
+            }
+            Ok(self
+                .views
                 .lock()
                 .unwrap()
                 .get(view)
                 .cloned()
-                .unwrap_or_default()
+                .unwrap_or_default())
         })
     }
 

@@ -177,9 +177,11 @@ impl DaemonDispatch {
         cancelled
     }
 
-    async fn rows(&self, view: &str) -> Vec<Value> {
+    async fn rows(&self, view: &str) -> Result<Vec<Value>, String> {
         let Some(daemon) = self.daemon.get() else {
-            return Vec::new();
+            return Err(format!(
+                "the {view} View cannot be read: the daemon is not running"
+            ));
         };
         // The catalogue serves the federation's Views (`peers`) and replicated rows
         // (`machines`), as the transport does; without one it is the kernel's View.
@@ -198,7 +200,8 @@ impl DaemonDispatch {
                 context: Default::default(),
             })
             .await;
-        page.map(|p| p.rows).unwrap_or_default()
+        page.map(|p| p.rows)
+            .map_err(|e| format!("the {view} View cannot be read: {e}"))
     }
 
     async fn settle_local(
@@ -343,7 +346,7 @@ impl FleetDispatch for DaemonDispatch {
             if target.eq_ignore_ascii_case(&daemon.info().id.to_string()) {
                 return Some(Route::Local);
             }
-            resolve_in(&self.rows("peers").await, target)
+            resolve_in(&self.rows("peers").await.unwrap_or_default(), target)
         })
     }
 
@@ -358,10 +361,14 @@ impl FleetDispatch for DaemonDispatch {
         self.daemon.get().map(|d| d.info().id.to_string())
     }
 
-    fn view_rows<'a>(&'a self, view: &'a str) -> sw_kernel::EffectFuture<'a, Vec<Value>> {
+    fn view_rows<'a>(
+        &'a self,
+        view: &'a str,
+    ) -> sw_kernel::EffectFuture<'a, Result<Vec<Value>, String>> {
         Box::pin(async move {
-            self.rows(view)
-                .await
+            Ok(self
+                .rows(view)
+                .await?
                 .into_iter()
                 .map(|row| {
                     let Some(mut current) = row.get("current").cloned() else {
@@ -379,7 +386,7 @@ impl FleetDispatch for DaemonDispatch {
                     }
                     current
                 })
-                .collect()
+                .collect())
         })
     }
 

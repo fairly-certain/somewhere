@@ -346,9 +346,22 @@ impl ConvergenceState {
                 results.push((item.key, Woke::Quarantined(entry.reason)));
                 continue;
             }
-            if let Some(why) = executor.quarantined_in_view(&item.target_version).await {
-                results.push((item.key, Woke::Quarantined(why)));
-                continue;
+            match executor.quarantined_in_view(&item.target_version).await {
+                Ok(None) => {}
+                Ok(Some(why)) => {
+                    results.push((item.key, Woke::Quarantined(why)));
+                    continue;
+                }
+                // A quarantine this replay cannot read may still hold: fail closed.
+                Err(e) => {
+                    results.push((
+                        item.key,
+                        Woke::StillDeferred(format!(
+                            "{e}, so no release is replayed until its quarantines can be read"
+                        )),
+                    ));
+                    continue;
+                }
             }
             let Some(ctx) = item
                 .step
@@ -841,6 +854,34 @@ mod tests {
             "the failed publish made nothing replayable"
         );
         assert!(state.deferred_list()[0].held);
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_updates_view_blocks_the_replay() {
+        let state = ConvergenceState::new();
+        state
+            .defer(deferred(
+                "host-3",
+                "v0.47.0",
+                Some(test_context().persisted()),
+            ))
+            .unwrap();
+        let dispatch = FakeDispatch::default().with_peer("host-3", "dmn_peer3");
+        dispatch
+            .unreadable
+            .lock()
+            .unwrap()
+            .insert(crate::updates::VIEW.to_owned());
+        let w = world(dispatch);
+        let woke = state
+            .wake_reconnected(&w.executor, &w.quarantines, "host-3")
+            .await;
+        assert!(
+            matches!(&woke[0].1, Woke::StillDeferred(why) if why.contains("cannot be read")),
+            "{woke:?}"
+        );
+        assert!(w.dispatch.calls().is_empty(), "nothing was replayed");
+        assert_eq!(state.deferred_list().len(), 1, "it stays deferred");
     }
 
     #[tokio::test]

@@ -57,7 +57,8 @@ pub trait FleetDispatch: Send + Sync + fmt::Debug {
 
     /// The rows of the View `view` on this daemon, each its `current` member when it has one,
     /// with the row's catalogue labels (`key`, `owner`) beside its members when it has none.
-    fn view_rows<'a>(&'a self, view: &'a str) -> EffectFuture<'a, Vec<Value>>;
+    /// An error when the View cannot be read: a caller that guards on it fails closed.
+    fn view_rows<'a>(&'a self, view: &'a str) -> EffectFuture<'a, Result<Vec<Value>, String>>;
 
     /// Submits `capability` with `arguments` under `key` along `route` as `ctx`'s caller and
     /// as a child of its Operation, and waits until it settles within the dispatcher's own

@@ -116,7 +116,11 @@ impl LiveConvergenceExecutor {
     /// is ever restored.
     async fn revert_bundle(&self, ctx: &StepContext, applied: &Applied) -> Result<(), String> {
         let bundle = applied.target.trim_start_matches("bundle:");
-        let rows = self.dispatch.view_rows("modules").await;
+        let rows = self.dispatch.view_rows("modules").await.map_err(|e| {
+            format!(
+                "{e}; bundle {bundle}'s active generation cannot be checked, so it was not rolled back"
+            )
+        })?;
         let rows: Vec<&Value> = rows
             .iter()
             .filter(|r| r.get("bundle").and_then(Value::as_str) == Some(bundle))

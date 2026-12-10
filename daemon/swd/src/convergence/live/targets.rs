@@ -157,7 +157,11 @@ impl LiveConvergenceExecutor {
             message,
         };
         let context = ctx.context.as_str();
-        let rows = self.dispatch.view_rows("machines").await;
+        let rows = self
+            .dispatch
+            .view_rows("machines")
+            .await
+            .map_err(|e| refuse(format!("{e}; sandbox {sandbox} cannot be resolved")))?;
         let text = |row: &Value, k: &str| row.get(k).and_then(Value::as_str).map(str::to_owned);
         let bare = !sandbox.contains('/');
         let named: Vec<&Value> = rows
