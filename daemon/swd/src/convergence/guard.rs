@@ -48,11 +48,14 @@ impl HaltOnDrop {
         }
     }
 
-    /// Halts the run now, awaited, and disarms.
+    /// Halts the run now, awaited, and disarms only once the halt finished: a halt the
+    /// driver aborts part way (its bound passed while the halt still cancels children) drops
+    /// the guard armed, so the unfinished halt is queued for the reconnect task.
     pub(crate) async fn halt(mut self) -> serde_json::Value {
-        self.armed = false;
         self.discard_deferrals();
-        self.executor.halt(&self.ctx).await
+        let answer = self.executor.halt(&self.ctx).await;
+        self.armed = false;
+        answer
     }
 }
 
@@ -91,9 +94,9 @@ mod tests {
     use crate::convergence::context::test_context;
     use crate::convergence::{DeferredTarget, TargetOutcome};
 
-    /// Records the runs it halted.
+    /// Records the runs it halted; a slow one never finishes a halt.
     #[derive(Debug, Default)]
-    struct Halts(Mutex<Vec<String>>);
+    struct Halts(Mutex<Vec<String>>, bool);
 
     impl ConvergenceExecutor for Halts {
         fn upgrade_host<'a>(
@@ -147,6 +150,9 @@ mod tests {
         }
         fn halt<'a>(&'a self, ctx: &'a StepContext) -> EffectFuture<'a, Value> {
             self.0.lock().unwrap().push(ctx.run.clone());
+            if self.1 {
+                return Box::pin(std::future::pending());
+            }
             Box::pin(async { json!({"cancelled": []}) })
         }
     }
@@ -207,6 +213,40 @@ mod tests {
         // A run that returned on its own is not halted again.
         HaltOnDrop::new(executor.clone(), ctx, state.clone()).disarm();
         assert!(state.run_pending_halts(executor.as_ref()).await.is_empty());
+    }
+
+    /// A halt the driver aborts before it finished (its bound passed while the halt still
+    /// cancels children) leaves the guard armed, so the halt is queued for the reconnect task.
+    #[tokio::test]
+    async fn an_aborted_halt_is_still_queued() {
+        let halts = Arc::new(Halts(Mutex::default(), true));
+        let state = Arc::new(ConvergenceState::new());
+        let ctx = test_context();
+        let executor: Arc<dyn ConvergenceExecutor> = halts.clone();
+        {
+            let halting = HaltOnDrop::new(executor.clone(), ctx.clone(), state.clone()).halt();
+            tokio::pin!(halting);
+            tokio::select! {
+                biased;
+                _ = &mut halting => panic!("the slow halt never finishes"),
+                () = std::future::ready(()) => {}
+            }
+        }
+        tokio::select! {
+            biased;
+            () = state.halt_requested() => {}
+            () = std::future::ready(()) => panic!("the unfinished halt was queued"),
+        }
+
+        // A halt that finished is not queued again.
+        let fast: Arc<dyn ConvergenceExecutor> = Arc::new(Halts::default());
+        HaltOnDrop::new(fast, ctx, state.clone()).halt().await;
+        let state_pending = state.run_pending_halts(&Halts::default()).await;
+        assert_eq!(
+            state_pending.len(),
+            1,
+            "only the aborted halt: {state_pending:?}"
+        );
     }
 
     #[tokio::test]
