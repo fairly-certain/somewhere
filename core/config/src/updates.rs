@@ -25,6 +25,7 @@ pub const KEYS: &[&str] = &[
     "check_interval",
     "idle_auto_apply",
     "experimental_convergence",
+    "live_convergence",
 ];
 
 /// `updates`.
@@ -40,6 +41,8 @@ pub struct Updates {
     pub idle_auto_apply: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub experimental_convergence: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_convergence: Option<bool>,
 }
 
 impl Updates {
@@ -114,6 +117,14 @@ impl Updates {
         self.experimental_convergence.unwrap_or(false)
     }
 
+    /// Whether convergence runs live: hosts through the host updater and enrolled peers,
+    /// gateways, bundles and sandboxes through their own capabilities. Only together with
+    /// [`Self::experimental_convergence`]; on its own it changes nothing, so convergence still
+    /// fails closed.
+    pub fn live_convergence(&self) -> bool {
+        self.experimental_convergence() && self.live_convergence.unwrap_or(false)
+    }
+
     /// Every value read, so a mistake is refused when the file is loaded.
     pub fn validate(&self) -> Result<(), ConfigError> {
         self.channel()?;
@@ -152,6 +163,33 @@ mod tests {
         };
         assert!(enabled.experimental_convergence());
         assert_eq!(enabled.validate(), Ok(()));
+    }
+
+    #[test]
+    fn live_convergence_needs_experimental_convergence_too() {
+        assert!(KEYS.contains(&"live_convergence"));
+        assert!(!Updates::default().live_convergence());
+        let alone = Updates {
+            live_convergence: Some(true),
+            ..Updates::default()
+        };
+        assert!(
+            !alone.live_convergence(),
+            "live alone must stay fail-closed"
+        );
+        let both = Updates {
+            experimental_convergence: Some(true),
+            live_convergence: Some(true),
+            ..Updates::default()
+        };
+        assert!(both.live_convergence());
+        let simulated = Updates {
+            experimental_convergence: Some(true),
+            live_convergence: Some(false),
+            ..Updates::default()
+        };
+        assert!(!simulated.live_convergence());
+        assert_eq!(both.validate(), Ok(()));
     }
 
     #[test]
