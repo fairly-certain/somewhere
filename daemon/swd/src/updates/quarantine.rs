@@ -64,27 +64,61 @@ impl QuarantineStore {
         self.entries.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Records `entry`, and writes the store when it is durable: an error means the
-    /// quarantine holds only until this daemon stops, which the caller must report.
-    pub fn try_set(&self, entry: QuarantineEntry) -> Result<(), String> {
-        let mut entries = self.lock();
-        entries.insert(entry.version.clone(), entry);
+    fn write(&self, entries: &BTreeMap<String, QuarantineEntry>) -> Result<(), String> {
         let Some(path) = &self.path else {
             return Ok(());
         };
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         }
-        let bytes = serde_json::to_vec_pretty(&*entries).map_err(|e| e.to_string())?;
+        let bytes = serde_json::to_vec_pretty(entries).map_err(|e| e.to_string())?;
         sw_store::durable::replace(path, &bytes).map_err(|e| format!("{}: {e}", path.display()))
     }
 
-    /// [`QuarantineStore::try_set`] for `release.quarantine.v1`, whose own Operation journal
-    /// and `updates` View row already keep the quarantine: a file write that fails is logged.
-    pub fn set(&self, entry: QuarantineEntry) {
-        if let Err(e) = self.try_set(entry) {
-            tracing::warn!(%e, "release.quarantine: the quarantine file was not written");
+    /// Records `entry`, and writes the store when it is durable. An error means the change
+    /// did not reach the disk, which the caller must report: a quarantine still holds here
+    /// until this daemon stops (refusing is the safe side), and a clear is not applied at all.
+    pub fn try_set(&self, entry: QuarantineEntry) -> Result<(), String> {
+        let mut entries = self.lock();
+        let mut next = entries.clone();
+        next.insert(entry.version.clone(), entry.clone());
+        match self.write(&next) {
+            Ok(()) => {
+                *entries = next;
+                Ok(())
+            }
+            Err(e) => {
+                if entry.quarantined {
+                    entries.insert(entry.version.clone(), entry);
+                }
+                Err(e)
+            }
         }
+    }
+
+    /// Reads the durable store again and folds in every entry newer than the one held here,
+    /// so a quarantine recorded on disk (by another start, or one this process lost track
+    /// of) is honoured. An unreadable file is an error: the caller fails closed.
+    pub fn reload(&self) -> Result<(), String> {
+        let Some(path) = &self.path else {
+            return Ok(());
+        };
+        let disk: BTreeMap<String, QuarantineEntry> = match std::fs::read(path) {
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .map_err(|e| format!("{} does not read: {e}", path.display()))?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        };
+        let mut entries = self.lock();
+        for (version, entry) in disk {
+            let newer = entries
+                .get(&version)
+                .is_none_or(|held| held.updated_at < entry.updated_at);
+            if newer {
+                entries.insert(version, entry);
+            }
+        }
+        Ok(())
     }
 
     pub fn active(&self, version: &str) -> Option<QuarantineEntry> {
@@ -158,7 +192,17 @@ impl ReleaseQuarantine {
             quarantined,
             updated_at: now,
         };
-        self.store.set(entry);
+        // The Operation succeeds only once the quarantine is on disk: a success the next
+        // start would forget is no quarantine at all.
+        self.store.try_set(entry).map_err(|e| {
+            EffectError::new(
+                Code::Failed,
+                crate::convergence::reason::SW_CONVERGE_STATE_UNWRITTEN,
+                format!(
+                    "release {version}'s quarantine was not written durably, so it would not outlive a restart: {e}"
+                ),
+            )
+        })?;
 
         let key = format!("quarantine:{version}");
         let row = json!({
@@ -260,4 +304,97 @@ pub(super) fn register(
     decl.publishes = vec![super::VIEW.into(), "operation".into()];
     composer.daemon_capability(decl);
     Ok(name)
+}
+
+#[cfg(test)]
+mod tests {
+    use sw_compute::ManualClock;
+
+    use super::*;
+
+    fn at(s: &str) -> Timestamp {
+        s.parse().unwrap()
+    }
+
+    fn entry(version: &str, quarantined: bool, when: &str) -> QuarantineEntry {
+        QuarantineEntry {
+            version: version.into(),
+            manifest_digest: None,
+            reason: "halted".into(),
+            quarantined,
+            updated_at: at(when),
+        }
+    }
+
+    #[test]
+    fn a_quarantine_that_does_not_reach_the_disk_fails_the_operation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("quarantine.json");
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "tests: the quarantine file is blocked by a directory"
+        )]
+        std::fs::create_dir_all(&path).unwrap();
+        let store = Arc::new(QuarantineStore::durable(dir.path().join("q.json")).unwrap());
+        let blocked = Arc::new(QuarantineStore {
+            entries: Mutex::default(),
+            path: Some(path),
+        });
+        let verb = ReleaseQuarantine {
+            store: blocked.clone(),
+            clock: Arc::new(ManualClock::new(at("2026-12-10T09:00:00Z"))),
+        };
+        let err = verb
+            .execute_sync(&json!({"version": "v0.47.0", "reason": "toxic"}))
+            .expect_err("an unwritten quarantine is not a success");
+        assert_eq!(
+            err.reason,
+            crate::convergence::reason::SW_CONVERGE_STATE_UNWRITTEN
+        );
+        assert!(
+            blocked.active("v0.47.0").is_some(),
+            "it still refuses here until this daemon stops"
+        );
+        // A clear that does not reach the disk is not applied either.
+        assert!(
+            blocked
+                .try_set(entry("v0.47.0", false, "2026-12-10T10:00:00Z"))
+                .is_err()
+        );
+        assert!(blocked.active("v0.47.0").is_some());
+
+        let verb = ReleaseQuarantine {
+            store: store.clone(),
+            clock: Arc::new(ManualClock::new(at("2026-12-10T09:00:00Z"))),
+        };
+        verb.execute_sync(&json!({"version": "v0.47.0", "reason": "toxic"}))
+            .expect("written");
+        assert!(
+            QuarantineStore::durable(dir.path().join("q.json"))
+                .unwrap()
+                .active("v0.47.0")
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn a_reload_folds_in_newer_quarantines_from_the_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("quarantine.json");
+        let held = QuarantineStore::durable(path.clone()).unwrap();
+        held.try_set(entry("v0.46.0", true, "2026-12-10T09:00:00Z"))
+            .unwrap();
+        // Another writer records a quarantine and clears an older one on disk.
+        let other = QuarantineStore::durable(path).unwrap();
+        other
+            .try_set(entry("v0.47.0", true, "2026-12-10T09:30:00Z"))
+            .unwrap();
+        other
+            .try_set(entry("v0.46.0", false, "2026-12-10T10:00:00Z"))
+            .unwrap();
+        assert!(held.active("v0.47.0").is_none());
+        held.reload().unwrap();
+        assert!(held.active("v0.47.0").is_some());
+        assert!(held.active("v0.46.0").is_none(), "the newer clear wins");
+    }
 }

@@ -156,6 +156,14 @@ pub trait ConvergenceExecutor: Send + Sync + std::fmt::Debug {
         Box::pin(async { Value::Null })
     }
 
+    /// The quarantine the `updates` View holds for `version`, when it holds one: a replay
+    /// reads it beside the durable store, so a release quarantined elsewhere (a peer's fold,
+    /// a person's `release.quarantine.v1`) is never replayed. Answers its reason.
+    fn quarantined_in_view<'a>(&'a self, version: &'a str) -> EffectFuture<'a, Option<String>> {
+        let _ = version;
+        Box::pin(async { None })
+    }
+
     /// Runs when a wave halts or a step times out: the live executor cancels the children of
     /// `ctx`'s Operation still running, and drops a local activation it staged for the run.
     /// Answers what it cancelled.

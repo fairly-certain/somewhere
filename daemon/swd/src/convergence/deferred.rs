@@ -205,9 +205,24 @@ impl ConvergenceState {
             .collect();
         let mut results = Vec::new();
         let mut converged_in: Option<StepContext> = None;
+        // The durable store is the authority: read again before any replay, failing closed.
+        let durable = quarantines.reload();
         for item in matching {
+            if let Err(e) = &durable {
+                results.push((
+                    item.key,
+                    Woke::StillDeferred(format!(
+                        "the durable quarantine store does not read ({e}), so no release is replayed"
+                    )),
+                ));
+                continue;
+            }
             if let Some(entry) = quarantines.active(&item.target_version) {
                 results.push((item.key, Woke::Quarantined(entry.reason)));
+                continue;
+            }
+            if let Some(why) = executor.quarantined_in_view(&item.target_version).await {
+                results.push((item.key, Woke::Quarantined(why)));
                 continue;
             }
             let Some(ctx) = item
@@ -342,13 +357,15 @@ mod tests {
             ))
             .unwrap();
         let w = world(FakeDispatch::default().with_peer("host-3", "dmn_peer3"));
-        w.quarantines.set(QuarantineEntry {
-            version: "v0.47.0".into(),
-            manifest_digest: None,
-            reason: "halted at canary".into(),
-            quarantined: true,
-            updated_at: t0(),
-        });
+        w.quarantines
+            .try_set(QuarantineEntry {
+                version: "v0.47.0".into(),
+                manifest_digest: None,
+                reason: "halted at canary".into(),
+                quarantined: true,
+                updated_at: t0(),
+            })
+            .unwrap();
         let woke = state
             .wake_reconnected(&w.executor, &w.quarantines, "host-3")
             .await;
@@ -361,6 +378,80 @@ mod tests {
         );
         assert!(w.dispatch.calls().is_empty());
         assert_eq!(state.deferred_list().len(), 1, "it stays deferred");
+    }
+
+    #[tokio::test]
+    async fn a_release_quarantined_on_disk_or_in_the_updates_view_is_never_replayed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("quarantine.json");
+        let state = ConvergenceState::new();
+        state
+            .defer(deferred(
+                "host-3",
+                "v0.47.0",
+                Some(test_context().persisted()),
+            ))
+            .unwrap();
+        let held = QuarantineStore::durable(path.clone()).unwrap();
+        // Another start recorded the quarantine on disk after this store loaded.
+        QuarantineStore::durable(path)
+            .unwrap()
+            .try_set(QuarantineEntry {
+                version: "v0.47.0".into(),
+                manifest_digest: None,
+                reason: "halted on disk".into(),
+                quarantined: true,
+                updated_at: t0(),
+            })
+            .unwrap();
+        let w = world(FakeDispatch::default().with_peer("host-3", "dmn_peer3"));
+        let woke = state.wake_reconnected(&w.executor, &held, "host-3").await;
+        assert!(
+            matches!(&woke[0].1, Woke::Quarantined(why) if why == "halted on disk"),
+            "{woke:?}"
+        );
+
+        // Only the updates View holds it (a peer's fold): still never replayed.
+        let w = world(
+            FakeDispatch::default()
+                .with_peer("host-3", "dmn_peer3")
+                .with_rows(
+                    crate::updates::VIEW,
+                    vec![serde_json::json!({"kind": "quarantine", "version": "0.47.0", "quarantined": true, "reason": "folded by a peer"})],
+                ),
+        );
+        let woke = state
+            .wake_reconnected(&w.executor, &w.quarantines, "host-3")
+            .await;
+        assert!(
+            matches!(&woke[0].1, Woke::Quarantined(why) if why == "folded by a peer"),
+            "{woke:?}"
+        );
+        assert!(w.dispatch.calls().is_empty());
+
+        // An unreadable durable store fails closed.
+        let bad = dir.path().join("bad.json");
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "tests: a quarantine file that does not read"
+        )]
+        std::fs::write(&bad, b"not json").unwrap();
+        let unreadable = QuarantineStore::durable(dir.path().join("fresh.json")).unwrap();
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "tests: the store's file is corrupted after it loaded"
+        )]
+        std::fs::copy(&bad, dir.path().join("fresh.json")).unwrap();
+        let w = world(FakeDispatch::default().with_peer("host-3", "dmn_peer3"));
+        let woke = state
+            .wake_reconnected(&w.executor, &unreadable, "host-3")
+            .await;
+        assert!(
+            matches!(&woke[0].1, Woke::StillDeferred(why) if why.contains("does not read")),
+            "{woke:?}"
+        );
+        assert!(w.dispatch.calls().is_empty());
+        assert_eq!(state.deferred_list().len(), 1);
     }
 
     #[tokio::test]

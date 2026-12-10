@@ -325,6 +325,29 @@ impl ConvergenceExecutor for LiveConvergenceExecutor {
         Box::pin(self.rollback(ctx, wave, target, target_version))
     }
 
+    fn quarantined_in_view<'a>(&'a self, version: &'a str) -> EffectFuture<'a, Option<String>> {
+        Box::pin(async move {
+            self.dispatch
+                .view_rows(crate::updates::VIEW)
+                .await
+                .iter()
+                .find(|row| {
+                    row.get("kind").and_then(Value::as_str) == Some("quarantine")
+                        && row
+                            .get("version")
+                            .and_then(Value::as_str)
+                            .is_some_and(|v| releases::same_version(v, version))
+                        && row.get("quarantined").and_then(Value::as_bool) == Some(true)
+                })
+                .map(|row| {
+                    row.get("reason")
+                        .and_then(Value::as_str)
+                        .unwrap_or("quarantined in the updates View")
+                        .to_owned()
+                })
+        })
+    }
+
     fn finish<'a>(&'a self, ctx: &'a StepContext) -> EffectFuture<'a, Value> {
         Box::pin(self.finish_run(ctx))
     }
