@@ -357,11 +357,13 @@ func StartPairWith(tb testing.TB, configA, configB string) *Pair {
 }
 
 // PairSide is what one daemon of a Pair starts with beside the pair's own: more of
-// forge.yaml, its saved approvals in place of the pair's, and files under its home.
+// forge.yaml, its saved approvals in place of the pair's, and files and executables under
+// its home.
 type PairSide struct {
-	Config    string
-	Approvals *string
-	Files     map[string]string
+	Config      string
+	Approvals   *string
+	Files       map[string]string
+	Executables map[string]string
 }
 
 // StartPairSides is StartPair with each side's own configuration, approvals and files.
@@ -377,10 +379,11 @@ func StartPairSides(tb testing.TB, a, b PairSide) *Pair {
 			approvals = *side.Approvals
 		}
 		h := Start(tb, Options{
-			Config:    fmt.Sprintf("fleet:\n  local_name: %s\n  port: %d\n", strings.Split(node.Name, ".")[0], node.Port) + side.Config,
-			Approvals: &approvals,
-			Files:     side.Files,
-			Args:      []string{"--tailnet", "--localapi", api.Socket, "--peer-roots", tailnet.Roots},
+			Config:      fmt.Sprintf("fleet:\n  local_name: %s\n  port: %d\n", strings.Split(node.Name, ".")[0], node.Port) + side.Config,
+			Approvals:   &approvals,
+			Files:       side.Files,
+			Executables: side.Executables,
+			Args:        []string{"--tailnet", "--localapi", api.Socket, "--peer-roots", tailnet.Roots},
 		})
 		return h, api
 	}
