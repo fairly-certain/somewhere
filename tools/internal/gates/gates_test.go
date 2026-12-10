@@ -232,7 +232,7 @@ func optimisedBinaryReportsItsBuildAndRegistry(t *testing.T, forged, profile str
 		"network":        {"network.verify.v1"},
 		"pipelines":      {"pipelines.observe.v1"},
 		"pools":          {"pool.borrow.v1", "pool.fill.read.v1", "pool.fill.v1", "pool.grants.read.v1", "pool.observe.v1", "pool.reset.v1", "pool.return.v1"},
-		"secrets":        {"secrets.bind.v1", "secrets.bindings.observe.v1", "secrets.provider.delete.v1", "secrets.provider.items.v1", "secrets.provider.upsert.v1", "secrets.providers.observe.v1", "secrets.run.v1", "secrets.test.v1", "secrets.unbind.v1"},
+		"secrets":        {"secrets.bind.v1", "secrets.bindings.observe.v1", "secrets.provider.delete.v1", "secrets.provider.items.v1", "secrets.provider.upsert.v1", "secrets.providers.observe.v1", "secrets.run.v1", "secrets.store.v1", "secrets.test.v1", "secrets.unbind.v1"},
 		"tickets":        {"tickets.resolve.v1", "tickets.snapshots.observe.v1"},
 		"vpn":            vpn,
 		"work":           {"plan.apply.v1", "work.cleanup.v1", "work.cleanup.verify.v1", "work.continue.v1", "work.finish.v1", "work.plan.v1", "work.project.approve.v1", "work.start.v1"},

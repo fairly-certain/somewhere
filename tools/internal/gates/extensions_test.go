@@ -577,11 +577,16 @@ func TestAConnectorThatCrashesStallsFloodsOrExitsInHelloFailsOnlyItsOwnOperation
 
 	// An untrusted bundle installs prebuilt and signed (K4 phase 2), and runs in the second
 	// tier's box; live-untrusted proves that box. The connector's install record names no
-	// signer, so it does not load: no module of it is offered, and the log says why.
+	// signer, so it does not load: Phase 4 (I4) records a durable boot_failure row in the
+	// modules View with state=failed, reason=SW_EXTENSION_INSTALL and zero capabilities,
+	// never offering or starting the bundle, and the log says why.
 	t.Run("untrusted", func(t *testing.T) {
 		h := bundleHarness(t, &connector{mode: testconn.Serve, trust: "untrusted", address: address}, "")
-		if row := moduleRow(t, h, testconn.Bundle); row != nil {
-			t.Fatalf("an unsigned untrusted bundle was offered: %v", row)
+		row := moduleRow(t, h, testconn.Bundle)
+		caps, _ := row["capabilities"].([]any)
+		if row == nil || row["boot_failure"] != true || row["state"] != "failed" ||
+			row["reason"] != "SW_EXTENSION_INSTALL" || len(caps) != 0 {
+			t.Fatalf("an unsigned untrusted bundle must appear only as a failed boot_failure with no capabilities: %v", row)
 		}
 		var text []byte
 		if !wait.ForEvery(10*time.Second, 100*time.Millisecond, func() bool {
@@ -688,14 +693,18 @@ func settledAt(t *testing.T, h *gates.Harness, id string) time.Time {
 
 // A bundle whose manifest names a secret is refused when the daemon reads it,
 // SW_MANIFEST_SECRET (K3, F143): a bundle holds no secret, and secret.redeem is gone, so
-// it is never offered and never starts. A process serving another manifest than the one
-// installed is refused at hello; nothing of either runs.
+// it is never offered and never starts — Phase 4 (I4) records it in the modules View only
+// as a failed boot_failure row with zero capabilities. A process serving another manifest
+// than the one installed is refused at hello; nothing of either runs.
 func TestABundleThatNamesASecretIsNeverOfferedAndHelloChecksTheManifest(t *testing.T) {
 	address := statusServer(t)
 	named := testconn.Options{Secrets: []string{"accounts:test-token"}}
 	none := bundleHarness(t, &connector{mode: testconn.Serve, loaded: named, address: address}, "")
-	if row := moduleRow(t, none, testconn.Bundle); row != nil {
-		t.Fatalf("a bundle that names a secret is offered: %v", row)
+	row := moduleRow(t, none, testconn.Bundle)
+	caps, _ := row["capabilities"].([]any)
+	if row == nil || row["boot_failure"] != true || row["state"] != "failed" ||
+		row["reason"] != "SW_MANIFEST_SECRET" || len(caps) != 0 {
+		t.Fatalf("a bundle that names a secret must appear only as a failed boot_failure with no capabilities: %v", row)
 	}
 	other := bundleHarness(t, &connector{mode: testconn.Serve, loaded: testconn.Options{TimeoutSeconds: 5}, served: &testconn.Options{}, address: address}, "")
 	op, row := change(t, other, "kernel.module.start.v1", "start-connector", testconn.Bundle)

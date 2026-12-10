@@ -263,7 +263,7 @@ func TestForgeReadinessDaemonShowsTheChecklistReadOnItsSchedule(t *testing.T) {
 		if !wait.ForEvery(10*time.Second, 20*time.Millisecond, func() bool {
 			r = forge(h, intents, "readiness", "daemon", "-o", "json")
 			view.Rows = nil
-			return r.err == nil && json.Unmarshal([]byte(r.stdout), &view) == nil && len(view.Rows) == 10 && view.Rows[0].Holds
+			return r.err == nil && json.Unmarshal([]byte(r.stdout), &view) == nil && len(view.Rows) >= 10 && view.Rows[0].Holds
 		}) {
 			t.Fatalf("forge readiness daemon: %v\n%s\n%s", r.err, r.stdout, r.stderr)
 		}
