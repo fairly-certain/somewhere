@@ -21,7 +21,7 @@ use serde_json::Value;
 use sw_federation::{Federation, PeerRelease};
 
 use super::live::activation::{
-    ACTIVATION_FAILED, Activations, LAUNCH_FAILED, LAUNCHING, SCHEDULED,
+    ACTIVATED, ACTIVATION_FAILED, Activations, LAUNCH_FAILED, LAUNCHING, SCHEDULED,
 };
 use super::live::releases::{manifest_digest, manifest_identity};
 
@@ -54,7 +54,12 @@ fn read_updater_state(home: &Path) -> Result<Option<String>, ()> {
     match std::fs::read_to_string(&path) {
         Ok(text) => {
             let val = serde_json::from_str::<Value>(&text).map_err(|_| ())?;
-            Ok(val.get("state").and_then(Value::as_str).map(str::to_owned))
+            let state = val
+                .get("state")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .ok_or(())?;
+            Ok(Some(state.to_owned()))
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(_) => Err(()),
@@ -86,9 +91,11 @@ pub fn has_in_progress_update_state(home: &Path) -> bool {
 ///   `launch_failed`).
 fn activation_blocks_digest(conv_dir: &Path, digest: &str) -> bool {
     let Ok(store) = Activations::durable(conv_dir) else {
-        return conv_dir.join("activations.json").exists();
+        // Activations::durable already treats NotFound as an empty store, so any Err is a
+        // real permission/I/O/parse failure and must fail closed.
+        return true;
     };
-    let mut matching: Vec<_> = store
+    let matching: Vec<_> = store
         .all()
         .into_iter()
         .filter(|p| p.manifest_digest.eq_ignore_ascii_case(digest))
@@ -99,8 +106,16 @@ fn activation_blocks_digest(conv_dir: &Path, digest: &str) -> bool {
     {
         return true;
     }
-    matching.sort_by(|a, b| a.recorded_at.cmp(&b.recorded_at).then(a.run.cmp(&b.run)));
-    matching
+    // Only a later ACTIVATED clears an earlier failure; a later STAGED or DISCARDED must
+    // never hide an earlier ACTIVATION_FAILED / LAUNCH_FAILED.
+    let mut outcomes: Vec<_> = matching
+        .into_iter()
+        .filter(|p| {
+            p.state == ACTIVATED || p.state == ACTIVATION_FAILED || p.state == LAUNCH_FAILED
+        })
+        .collect();
+    outcomes.sort_by(|a, b| a.recorded_at.cmp(&b.recorded_at).then(a.run.cmp(&b.run)));
+    outcomes
         .last()
         .is_some_and(|p| p.state == ACTIVATION_FAILED || p.state == LAUNCH_FAILED)
 }
@@ -293,6 +308,21 @@ mod tests {
         assert!(!has_in_progress_update_state(&home));
         std::fs::remove_file(&state_file).unwrap();
 
+        // Malformed update-state.json ({} or {"state":null}) fails closed.
+        std::fs::write(&state_file, r#"{}"#).unwrap();
+        assert!(
+            current_peer_release(&home, &conv_dir, "0.46.0", "stable")
+                .manifest_digest
+                .is_none()
+        );
+        std::fs::write(&state_file, r#"{"state":null}"#).unwrap();
+        assert!(
+            current_peer_release(&home, &conv_dir, "0.46.0", "stable")
+                .manifest_digest
+                .is_none()
+        );
+        std::fs::remove_file(&state_file).unwrap();
+
         // Unreadable update-state.json (directory at file path) fails closed.
         std::fs::create_dir_all(&state_file).unwrap();
         assert!(
@@ -316,6 +346,21 @@ mod tests {
         // A failed activation checkpoint ALSO blocks digest even after update-state.json cleared.
         store
             .settle("op_1", "local", ACTIVATION_FAILED, Some("exit 1".into()))
+            .unwrap();
+        assert!(
+            current_peer_release(&home, &conv_dir, "0.46.0", "stable")
+                .manifest_digest
+                .is_none()
+        );
+
+        // A later staged or discarded checkpoint must NOT hide an earlier activation_failed.
+        store
+            .record(checkpoint(
+                "op_1b",
+                &expected,
+                crate::convergence::live::activation::DISCARDED,
+                15,
+            ))
             .unwrap();
         assert!(
             current_peer_release(&home, &conv_dir, "0.46.0", "stable")

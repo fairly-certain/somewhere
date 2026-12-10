@@ -81,6 +81,16 @@ impl Federation {
                 ),
             ));
         }
+        if hello.claim.daemon.to_string() != peer.daemon {
+            return Err(unanswered(
+                owner,
+                capability,
+                &format!(
+                    "hello answered as {}, not the enrolled {}",
+                    *hello.claim.daemon, peer.daemon
+                ),
+            ));
+        }
         Ok(hello.v2.release)
     }
 }

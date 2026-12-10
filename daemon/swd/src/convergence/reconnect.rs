@@ -143,8 +143,17 @@ pub async fn run(hooks: ConvergenceHooks, daemon: Daemon, clock: Arc<dyn Clock>)
                 let now = clock.now();
                 now.checked_add(ACTIVATION_POLL_INTERVAL).unwrap_or(now)
             });
-        } else {
-            next_poll_at = None;
+        } else if next_poll_at.take().is_some() {
+            // An in-progress apply/activation settled before the timer fired (e.g. a feed
+            // wakeup arrived first): reconcile and publish the final verified state now so
+            // `/hello` never stays stale until restart.
+            let settled = hooks.executor.reconcile_activations_now();
+            if settled.as_array().is_some_and(|rows| !rows.is_empty()) {
+                tracing::info!(%settled, "fleet.converge: reconciled detached activation");
+            }
+            if let Some(publisher) = &peer_release {
+                publisher.publish();
+            }
         }
         // A run stopped before it returned (the driver aborted or cancelled it) queued its
         // halt: it is run here, under this daemon-owned task.
