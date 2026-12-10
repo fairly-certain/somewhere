@@ -348,11 +348,13 @@ async fn bundle_rollback_verifies_the_active_version_and_keeps_a_failed_record()
         Ok(()),
         "nothing upgraded in this run"
     );
+    let g1 = format!("sha256:{}", "1".repeat(64));
+    let g2 = format!("sha256:{}", "2".repeat(64));
     w.dispatch.script(
         sw_names::KERNEL_MODULE_UPGRADE_V1,
         "acme-core",
         vec![Dispatched::Succeeded {
-            output: json!({"bundle": "acme-core", "version": "1.2.0", "from_generation": "g1", "to_generation": "g2"}),
+            output: json!({"bundle": "acme-core", "version": "1.2.0", "from_generation": g1, "to_generation": g2}),
         }],
     );
     let out = w
@@ -364,7 +366,7 @@ async fn bundle_rollback_verifies_the_active_version_and_keeps_a_failed_record()
     // Another release is active now: not reverted, and the record is kept for a retry.
     w.dispatch.views.lock().unwrap().insert(
         "modules".into(),
-        vec![json!({"bundle": "acme-core", "version": "1.3.0"})],
+        vec![json!({"bundle": "acme-core", "version": "1.3.0", "digest": format!("sha256:{}", "3".repeat(64))})],
     );
     let err = w
         .executor
@@ -372,6 +374,17 @@ async fn bundle_rollback_verifies_the_active_version_and_keeps_a_failed_record()
         .await
         .expect_err("not the version this run applied");
     assert!(err.contains("1.3.0"), "{err}");
+    // The same version string under another generation is not this run's either.
+    w.dispatch.views.lock().unwrap().insert(
+        "modules".into(),
+        vec![json!({"bundle": "acme-core", "version": "1.2.0", "digest": format!("sha256:{}", "4".repeat(64))})],
+    );
+    let err = w
+        .executor
+        .rollback_target(&run, "hosts_bundles", "acme-core", "v0.47.0")
+        .await
+        .expect_err("the exact generation decides, not the version");
+    assert!(err.contains("SW_CONVERGE_ROLLBACK_UNSUPPORTED"), "{err}");
     let kept = journal::RollbackJournal::durable(dir.path()).unwrap();
     let record = kept
         .get(&run.run, "hosts_bundles", "bundle:acme-core")
@@ -380,7 +393,7 @@ async fn bundle_rollback_verifies_the_active_version_and_keeps_a_failed_record()
 
     w.dispatch.views.lock().unwrap().insert(
         "modules".into(),
-        vec![json!({"bundle": "acme-core", "version": "1.2.0"})],
+        vec![json!({"bundle": "acme-core", "version": "1.2.0", "digest": g2})],
     );
     assert_eq!(
         w.executor
@@ -391,7 +404,8 @@ async fn bundle_rollback_verifies_the_active_version_and_keeps_a_failed_record()
     let calls = w.dispatch.calls_to(sw_names::KERNEL_MODULE_UPGRADE_V1);
     assert_eq!(
         calls.last().unwrap().arguments,
-        json!({"bundle": "acme-core", "action": "rollback"})
+        json!({"bundle": "acme-core", "action": "rollback", "expected_generation": g2, "target_generation": g1}),
+        "the module rollback is pinned to both generations the run recorded"
     );
     let after = journal::RollbackJournal::durable(dir.path()).unwrap();
     assert!(

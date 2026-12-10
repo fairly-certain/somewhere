@@ -964,14 +964,43 @@ async fn test_live_network_role_hotswap_and_rollback() {
             .any(|r| r["bundle"] == NETWORK_BUNDLE && r["version"] == "0.2.0")
     );
 
-    // Roll back to v1
+    // A pinned rollback checks both generations under the bundle lock: another active
+    // generation, or another .previous than the target, refuses and changes nothing.
+    let v1 = up["output"]["from_generation"]
+        .as_str()
+        .expect("v1")
+        .to_owned();
+    let v2 = up["output"]["to_generation"]
+        .as_str()
+        .expect("v2")
+        .to_owned();
+    let elsewhere = format!("sha256:{}", "e".repeat(64));
+    for (key, expected, target) in [
+        ("net-rb-pin-active", elsewhere.as_str(), v1.as_str()),
+        ("net-rb-pin-target", v2.as_str(), elsewhere.as_str()),
+    ] {
+        let refused = submit_upgrade(
+            &daemon,
+            key,
+            json!({"bundle": NETWORK_BUNDLE, "action": "rollback", "expected_generation": expected, "target_generation": target}),
+        )
+        .await;
+        assert_eq!(refused["state"], "failed", "{refused}");
+        assert_eq!(
+            refused["error"]["reason"], "SW_MODULE_UPGRADE_GENERATION_CHANGED",
+            "{refused}"
+        );
+    }
+
+    // Roll back to v1, pinned to exactly the generations the upgrade recorded
     let rb = submit_upgrade(
         &daemon,
         "net-rb-1",
-        json!({"bundle": NETWORK_BUNDLE, "action": "rollback"}),
+        json!({"bundle": NETWORK_BUNDLE, "action": "rollback", "expected_generation": v2, "target_generation": v1}),
     )
     .await;
     assert_eq!(rb["state"], "succeeded", "{rb}");
+    assert_eq!(rb["output"]["to_generation"], v1.as_str());
     assert_eq!(rb["output"]["version"], "0.1.0");
     assert_eq!(rb["output"]["rolled_back"], true);
     assert_eq!(rb["output"]["previous_preserved"], false);

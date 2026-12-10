@@ -526,13 +526,39 @@ pub(crate) async fn drain_old(
     Ok(())
 }
 
+/// Refuses a pinned rollback whose active generation, read under the bundle lock, is not
+/// `expected_generation`: another run changed the bundle since the pin was taken.
+fn check_active_generation(
+    bundle: &str,
+    expected: Option<&str>,
+    active: Option<&str>,
+) -> Result<(), EffectError> {
+    match expected {
+        Some(want) if active != Some(want) => Err(failed(
+            crate::upgrade::GENERATION_CHANGED,
+            format!(
+                "{bundle} is at generation {}, not the expected {want}; it is not rolled back",
+                active.unwrap_or("none")
+            ),
+        )),
+        _ => Ok(()),
+    }
+}
+
 pub(crate) fn stage_rollback(
     previous_dir: &Path,
     staging: &Path,
     settings: &UpgradeSettings,
-    bundle: &str,
-    requested_trust: Option<Trust>,
+    args: &crate::upgrade::UpgradeArgs,
+    active_generation: Option<&str>,
 ) -> Result<(Installed, bool, Value), EffectError> {
+    let bundle = args.bundle.as_str();
+    let requested_trust = args.trust;
+    check_active_generation(
+        bundle,
+        args.expected_generation.as_deref(),
+        active_generation,
+    )?;
     let host_trust = settings
         .desired_trust
         .get(bundle)
@@ -596,6 +622,19 @@ pub(crate) fn stage_rollback(
             format!(
                 ".previous declares bundle {}, expected {bundle}",
                 staged.manifest.id()
+            ),
+        ));
+    }
+    // A pinned rollback restores exactly its target generation, never whatever `.previous`
+    // happens to hold.
+    if let Some(want) = args.target_generation.as_deref()
+        && staged.generation.to_string() != want
+    {
+        return Err(failed(
+            crate::upgrade::GENERATION_CHANGED,
+            format!(
+                "{bundle}'s .previous is generation {}, not the target {want}; it is not rolled back",
+                staged.generation
             ),
         ));
     }

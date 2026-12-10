@@ -42,8 +42,10 @@ pub const PROMOTION_REFUSED: Reason = Reason::new("SW_MODULE_UPGRADE_PROMOTION_R
 pub const ROLLED_BACK: Reason = Reason::new("SW_MODULE_UPGRADE_ROLLED_BACK");
 pub const NO_PREVIOUS: Reason = Reason::new("SW_MODULE_UPGRADE_NO_PREVIOUS");
 pub const DRAIN_TIMEOUT: Reason = Reason::new("SW_MODULE_UPGRADE_DRAIN_TIMEOUT");
+/// A pinned rollback found another active or previous generation than the one it names.
+pub const GENERATION_CHANGED: Reason = Reason::new("SW_MODULE_UPGRADE_GENERATION_CHANGED");
 
-const INPUT_SCHEMA: &str = r#"{"type":"object","additionalProperties":false,"required":["bundle"],"properties":{"bundle":{"type":"string","pattern":"^[a-z][a-z0-9-]*$"},"action":{"type":"string","enum":["upgrade","rollback"],"default":"upgrade"},"registry":{"type":"string"},"reference":{"type":"string"},"version":{"type":"string"},"digest":{"type":"string","pattern":"^sha256:[0-9a-f]{64}$"},"trust":{"type":"string","enum":["trusted","untrusted"]},"promote_authoritative":{"type":"boolean"},"drain_timeout_ms":{"type":"integer","minimum":0,"maximum":600000}}}"#;
+const INPUT_SCHEMA: &str = r#"{"type":"object","additionalProperties":false,"required":["bundle"],"properties":{"bundle":{"type":"string","pattern":"^[a-z][a-z0-9-]*$"},"action":{"type":"string","enum":["upgrade","rollback"],"default":"upgrade"},"registry":{"type":"string"},"reference":{"type":"string"},"version":{"type":"string"},"digest":{"type":"string","pattern":"^sha256:[0-9a-f]{64}$"},"trust":{"type":"string","enum":["trusted","untrusted"]},"promote_authoritative":{"type":"boolean"},"drain_timeout_ms":{"type":"integer","minimum":0,"maximum":600000},"expected_generation":{"type":"string","pattern":"^sha256:[0-9a-f]{64}$"},"target_generation":{"type":"string","pattern":"^sha256:[0-9a-f]{64}$"}}}"#;
 const OUTPUT_SCHEMA: &str = r#"{"type":"object","required":["bundle","action","to_generation","version","trust","class","auto_promoted","previous_preserved","rolled_back","evidence"],"properties":{"bundle":{"type":"string"},"action":{"type":"string"},"from_generation":{"type":["string","null"]},"to_generation":{"type":"string"},"version":{"type":"string"},"trust":{"type":"string"},"class":{"type":"string"},"auto_promoted":{"type":"boolean"},"previous_preserved":{"type":"boolean"},"rolled_back":{"type":"boolean"},"evidence":{"type":"object"}}}"#;
 
 /// Request passed to [`BundleFetcher::fetch`].
@@ -156,6 +158,12 @@ pub(crate) struct UpgradeArgs {
     pub(crate) promote_authoritative: Option<bool>,
     #[serde(default)]
     drain_timeout_ms: Option<u64>,
+    /// A rollback's pin: the generation that must be active when it runs.
+    #[serde(default)]
+    pub(crate) expected_generation: Option<String>,
+    /// A rollback's pin: the generation it must restore.
+    #[serde(default)]
+    pub(crate) target_generation: Option<String>,
 }
 
 /// Builds the [`CapabilityDecl`] for `kernel.module.upgrade.v1` registered on `adapter`.
@@ -211,6 +219,8 @@ pub fn declaration(
             ("trust", "Optional expected trust tier; must match [bundles.<id>].trust in host config (omitted defaults to untrusted)."),
             ("promote_authoritative", "Request authoritative class promotion; refused unless trusted + signed + passing signed conformance."),
             ("drain_timeout_ms", "Maximum milliseconds to drain in-flight RPCs before aborting swap."),
+            ("expected_generation", "Rollback only: the sha256:<64-hex> generation that must be active, checked under the bundle lock; another refuses."),
+            ("target_generation", "Rollback only: the sha256:<64-hex> generation to restore; a .previous of another generation refuses."),
         ]),
         cli: None,
     };
@@ -288,9 +298,13 @@ async fn run_upgrade(
                 operation,
             )?
         }
-        UpgradeAction::Rollback => {
-            stage_rollback(&previous_dir, staging, settings, &args.bundle, args.trust)?
-        }
+        UpgradeAction::Rollback => stage_rollback(
+            &previous_dir,
+            staging,
+            settings,
+            &args,
+            from_generation.as_deref(),
+        )?,
     };
 
     if let Some(modules) = &modules

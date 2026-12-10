@@ -110,20 +110,51 @@ impl LiveConvergenceExecutor {
         }
     }
 
+    /// Rolls `applied`'s bundle back to exactly the generation it replaced, pinned to the
+    /// generation this run applied: the module rollback checks both under the bundle lock, so
+    /// a generation another run applied since is never reverted, and only `from_generation`
+    /// is ever restored.
     async fn revert_bundle(&self, ctx: &StepContext, applied: &Applied) -> Result<(), String> {
         let bundle = applied.target.trim_start_matches("bundle:");
         let rows = self.dispatch.view_rows("modules").await;
-        let active = rows
+        let rows: Vec<&Value> = rows
             .iter()
-            .find(|r| r.get("bundle").and_then(Value::as_str) == Some(bundle))
-            .and_then(|r| r.get("version"))
-            .and_then(Value::as_str);
-        if active != Some(applied.after_version.as_str()) {
+            .filter(|r| r.get("bundle").and_then(Value::as_str) == Some(bundle))
+            .collect();
+        let text = |r: &Value, k: &str| r.get(k).and_then(Value::as_str).map(str::to_owned);
+        let ours = match applied.after_digest.as_deref() {
+            // The exact generation this run applied, not just a version string.
+            Some(generation) => rows
+                .iter()
+                .any(|r| text(r, "digest").as_deref() == Some(generation)),
+            None => rows
+                .iter()
+                .any(|r| text(r, "version").as_deref() == Some(applied.after_version.as_str())),
+        };
+        if !ours {
+            let active: Vec<String> = rows
+                .iter()
+                .map(|r| {
+                    format!(
+                        "{} ({})",
+                        text(r, "version").unwrap_or_default(),
+                        text(r, "digest").unwrap_or_default()
+                    )
+                })
+                .collect();
             return Err(format!(
-                "{}: bundle {bundle} is at {active:?}, not the {} this run applied; it is not reverted",
+                "{}: bundle {bundle} is at {active:?}, not the {} ({:?}) this run applied; it is not reverted",
                 reason::SW_CONVERGE_ROLLBACK_UNSUPPORTED,
-                applied.after_version
+                applied.after_version,
+                applied.after_digest
             ));
+        }
+        let mut args = json!({"bundle": bundle, "action": "rollback"});
+        if let Some(expected) = &applied.after_digest {
+            args["expected_generation"] = json!(expected);
+        }
+        if let Some(target) = &applied.before_digest {
+            args["target_generation"] = json!(target);
         }
         let key = ctx.key("rollback", &applied.target, &applied.after_version);
         match self
@@ -132,7 +163,7 @@ impl LiveConvergenceExecutor {
                 ctx,
                 &Route::Local,
                 sw_names::KERNEL_MODULE_UPGRADE_V1,
-                json!({"bundle": bundle, "action": "rollback"}),
+                args,
                 key,
             )
             .await
