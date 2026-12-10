@@ -10,8 +10,20 @@ extend-exclude = ["target/", "clients/core/target/", "guest/sw-guestd/target/", 
 # Timestamped Forge job IDs use a six-character hexadecimal suffix.
 # Kernel IDs (op_, ev_, dec_, dmn_ and the rest) carry a 26-character Crockford base32 ULID,
 # as the evaluation baseline's exported trajectories record them.
-# ASCII-armored PGP public keys contain arbitrary base64 character pairs ("BA") that trigger typos.
-extend-ignore-re = ["[0-9a-f]{7,}", "[0-9]{8}T[0-9]{6}Z-[0-9a-f]{6}", "\\b[a-z]{2,4}_[0-9A-HJKMNP-TV-Z]{26}\\b", "(?s)-----BEGIN PGP PUBLIC KEY BLOCK-----.*?-----END PGP PUBLIC KEY BLOCK-----"]
+# ASCII-armored PGP/PEM blocks contain arbitrary base64 character pairs ("BA", "MIGH", "UE") that trigger typos.
+# RFC 4648 base64 test vector `b"fo"`, seat arbitration test session ID `kvm_ba`, and probe_script's `nd` (node dir) var.
+extend-ignore-re = [
+    "[0-9a-f]{7,}",
+    "[0-9]{8}T[0-9]{6}Z-[0-9a-f]{6}",
+    "\\b[a-z]{2,4}_[0-9A-HJKMNP-TV-Z]{26}\\b",
+    "(?s)-----BEGIN (?:PGP PUBLIC KEY BLOCK|PRIVATE KEY|CERTIFICATE)-----.*?-----END (?:PGP PUBLIC KEY BLOCK|PRIVATE KEY|CERTIFICATE)-----",
+    "b\"fo\"",
+    "\\bkvm_ba\\b",
+]
+
+[type.rust.extend-identifiers]
+# Short variable name for the mise node installation directory in probe_script.rs.
+nd = "nd"
 
 [default.extend-identifiers]
 # e2fsprogs' real filesystem creation command, not the word "make".
