@@ -121,11 +121,9 @@ pub(crate) fn is_https_url(url: &str) -> bool {
         let Some((inside, after)) = literal.split_once(']') else {
             return false;
         };
-        if inside.is_empty()
-            || !inside
-                .chars()
-                .all(|c| c.is_ascii_hexdigit() || c == ':' || c == '.')
-        {
+        // A bracketed host is an IPv6 address, parsed as one: a literal of the right
+        // characters but no address (`[dead]`, nine groups) is refused.
+        if inside.parse::<std::net::Ipv6Addr>().is_err() {
             return false;
         }
         match after {
@@ -423,6 +421,7 @@ mod tests {
             "https://example.invalid:8443/d?x=1#f",
             "https://a-b.example.invalid",
             "https://[2001:db8::1]:443/d",
+            "https://[::ffff:192.0.2.1]/d",
             "https://127.0.0.1/d",
         ] {
             assert!(is_https_url(good), "{good}");
@@ -445,6 +444,8 @@ mod tests {
             "https://[]/d",
             "https://[::1/d",
             "https://[::1]x/d",
+            "https://[dead]/file",
+            "https://[1:2:3:4:5:6:7:8:9]/file",
             "HTTPS://example.invalid/d",
             "http://example.invalid/d",
             "ftp://example.invalid/d",
