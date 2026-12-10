@@ -36,6 +36,7 @@ var notDomains = map[string]string{
 	"internal/dashboard":        "adapter: the web dashboard",
 	"internal/tui":              "adapter: terminal pickers",
 	"pkg/output":                "adapter: command output",
+	"pkg/qrterm":                "adapter: terminal QR code rendering for sw admin seat pair",
 	"pkg/clierror":              "adapter: command-line errors",
 	"pkg/guestinfo":             "adapter: pure org-neutral guest observation DTOs and rendering helpers",
 	"internal/routes":           "adapter: pure org-neutral guest web-route DTOs and merging helpers",
