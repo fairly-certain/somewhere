@@ -904,6 +904,59 @@ func TestTargetedRunsCompatCheckForContractAndCompatChanges(t *testing.T) {
 	}
 }
 
+// A change to a crate the bundle conformance matrix exercises runs sw-conform's
+// bundle_conformance_matrix in targeted, once however many reach it; a change to sw-conform
+// runs it with the crate's own tests; smoke and unrelated changes never run it
+// (bundle-role-call-resilience-plan.md, Phase 7).
+func TestTargetedRunsTheBundleConformanceMatrix(t *testing.T) {
+	crates := append(slices.Clone(testCrates),
+		Crate{Name: "sw-contract", Dir: "core/contract", Lib: true},
+		Crate{Name: "sw-bundle", Dir: "daemon/bundle", Lib: true},
+		Crate{Name: "sw-extensions", Dir: "daemon/extensions", Lib: true, Deps: []string{"sw-contract", "sw-bundle"}},
+		Crate{Name: "sw-conformance", Dir: "testing/conformance", Lib: true},
+		Crate{Name: "sw-conform", Dir: "testing/conform", Deps: []string{"sw-conformance", "sw-extensions", "sw-bundle"}},
+	)
+	plan := func(tier Tier, changed ...string) Plan {
+		return Choose(tier, Inputs{Base: "base", Changed: changed, Crates: crates, Packages: testPackages, GOOS: "linux",
+			Tools: Tools{GolangciLint: "v2", Typos: "1", AstGrep: "0.51.1", Shellcheck: true}})
+	}
+	const matrix = "tools/scripts/rust-test.sh --locked -p sw-conform --test bundle_conformance_matrix"
+	runs := func(p Plan) int {
+		n := 0
+		for _, cmd := range commands(p) {
+			if strings.HasSuffix(cmd, matrix) {
+				n++
+			}
+		}
+		return n
+	}
+	for _, changed := range []string{
+		"daemon/bundle/src/lib.rs",
+		"daemon/extensions/src/roles/kinds.rs",
+		"daemon/extensions/src/manifest.rs",
+		"daemon/extensions/tests/security.rs",
+		"daemon/swd/src/main.rs",
+		"testing/conformance/src/bundle_matrix.rs",
+	} {
+		if n := runs(plan(Targeted, changed)); n != 1 {
+			t.Errorf("targeted for %s runs the bundle conformance matrix %d times, want once: %q", changed, n, commands(plan(Targeted, changed)))
+		}
+		hasNot(t, plan(Smoke, changed), "bundle_conformance_matrix")
+	}
+	if n := runs(plan(Targeted, "daemon/bundle/src/lib.rs", "daemon/extensions/src/roles/kinds.rs", "testing/conformance/src/bundle_matrix.rs")); n != 1 {
+		t.Errorf("three crates reaching the matrix run it %d times, want once", n)
+	}
+	// sw-conform's own tests hold the matrix: no second run.
+	own := plan(Targeted, "testing/conform/tests/bundle_conformance_matrix.rs")
+	has(t, own, "tools/scripts/rust-test.sh --locked -p sw-conform")
+	if n := runs(own); n != 0 {
+		t.Errorf("a change to sw-conform runs the matrix on its own %d times besides the crate's tests, want 0", n)
+	}
+	for _, unrelated := range []string{"core/digest/src/lib.rs", "docs/contributing/gates.md", "families/pools/src/lib.rs"} {
+		hasNot(t, plan(Targeted, unrelated), "bundle_conformance_matrix")
+	}
+}
+
 func TestSmokeOmitsLibFlagForBinOnlyReverseDependants(t *testing.T) {
 	crates := []Crate{
 		{Name: "sw-conformance", Dir: "testing/conformance", Lib: true},

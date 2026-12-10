@@ -85,6 +85,16 @@ var wiringCrates = []string{"swd", "sw-harness"}
 // wiringRows are the flags of the wiring rows' run.
 var wiringRows = []string{"--features", "harness", "--test", "harness"}
 
+// bundleMatrixCrates are the crates a change to which runs sw-conform's bundle conformance
+// matrix in targeted (bundle-role-call-resilience-plan.md, Phase 7): the matrix drives every
+// Bundle Protocol 2 surface through the bundle host (sw-bundle), the extension host and its
+// role registry (sw-extensions) and the matrix's own cases (sw-conformance), and swd wires
+// them. About 1 s once built. A change to sw-conform runs the matrix with its own tests.
+var bundleMatrixCrates = []string{"sw-bundle", "sw-extensions", "swd", "sw-conformance"}
+
+// bundleMatrixRun is the matrix's run: its flags after cargo test --locked.
+var bundleMatrixRun = []string{"-p", "sw-conform", "--test", "bundle_conformance_matrix"}
+
 var crateTargets = map[string]Target{
 	"sw-kernel": {Why: "the power-loss sweep over the kernel's commits", Sweep: everyFile, Kill: []string{All}, Make: []string{"rust-boundary"},
 		Tests: [][]string{{"-p", "sw-scenario", "--features", "faults", "--test", "storage_loss"}}},

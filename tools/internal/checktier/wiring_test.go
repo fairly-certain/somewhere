@@ -678,6 +678,11 @@ func TestWiringCheckScheduledInSmokeForCrossLaneFiles(t *testing.T) {
 		"sdk/ts/provider-sdk/src/index.ts",
 		"families/ingress/src/lib.rs",
 		"daemon/swd/src/web_proxy/mod.rs",
+		// The bundle role registry and the conformance matrix it is held to (Phase 7).
+		"daemon/extensions/src/roles/kinds.rs",
+		"daemon/extensions/src/roles.rs",
+		"daemon/extensions/src/manifest.rs",
+		"testing/conformance/src/bundle_matrix.rs",
 	} {
 		plan := Choose(Smoke, Inputs{
 			Base:    "main",
@@ -711,6 +716,7 @@ func TestWiringCheckScheduledInSmokeForCrossLaneFiles(t *testing.T) {
 		"TestCLIOpResultReadsHydrateSpilledArtifacts",
 		"TestVPNGatewayPrefixAndSocketParity",
 		"TestSwNetdPackagingParity",
+		"TestBundleRoleConformanceMatrixParity",
 	} {
 		if !pattern.MatchString(name) {
 			t.Errorf("wiringCheckPattern does not run %s, so smoke never runs it", name)
@@ -954,4 +960,368 @@ func extractHostComponentNamesByPlatform(t *testing.T, path string) map[string]m
 		})
 	}
 	return byPlatform
+}
+
+// The files TestBundleRoleConformanceMatrixParity reads, relative to the repository root.
+const (
+	roleKindsFile      = "daemon/extensions/src/roles/kinds.rs"
+	bundleMatrixFile   = "testing/conformance/src/bundle_matrix.rs"
+	extensionsManifest = "daemon/extensions/src/manifest.rs"
+)
+
+// TestBundleRoleConformanceMatrixParity holds the extension host's registered bundle role kinds
+// (REGISTERED_ROLE_KINDS and RoleKind in daemon/extensions/src/roles/kinds.rs, core lane) to
+// the bundle conformance matrix (BUNDLE_CONFORMANCE_MATRIX in
+// testing/conformance/src/bundle_matrix.rs): every registered kind has exactly one matrix
+// entry, and the manifest checker (daemon/extensions/src/manifest.rs) counts a role only
+// through RoleKind::ALL, so no kind reaches the host around the registry
+// (bundle-role-call-resilience-plan.md, Phase 7). sw-conform's bundle_conformance_matrix test
+// holds the same parity in Rust; this guard runs in smoke without building it.
+func TestBundleRoleConformanceMatrixParity(t *testing.T) {
+	root := wiringRepoRoot(t)
+	read := func(rel string) string {
+		t.Helper()
+		raw, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(rel))) // #nosec G304 -- repo-relative test input.
+		if err != nil {
+			t.Fatalf("read %s: %v", rel, err)
+		}
+		return string(raw)
+	}
+	for _, problem := range checkBundleRoleMatrixParity(read(roleKindsFile), read(bundleMatrixFile), read(extensionsManifest)) {
+		t.Error(problem)
+	}
+}
+
+// TestBundleRoleConformanceMatrixParity_RejectsDummyRole proves the guard fails when a role
+// kind is registered without a conformance matrix entry, registered twice, left in the matrix
+// after its kind is gone, or detected in manifest.rs around RoleKind::ALL.
+func TestBundleRoleConformanceMatrixParity_RejectsDummyRole(t *testing.T) {
+	const kinds = `
+pub const REGISTERED_ROLE_KINDS: &[&str] = &[
+    "ticket_role",
+    // A comment naming "commented_role" is not a kind.
+    "vpn_pack_role",
+];
+pub enum RoleKind { Ticket, VpnPack }
+impl RoleKind {
+    pub const ALL: [RoleKind; 2] = [RoleKind::Ticket, RoleKind::VpnPack];
+    pub const fn manifest_key(self) -> &'static str {
+        match self {
+            RoleKind::Ticket => "ticket_role",
+            RoleKind::VpnPack => "vpn_pack_role",
+        }
+    }
+}
+`
+	const matrix = `
+impl BundleSurface {
+    pub const fn manifest_key(self) -> &'static str {
+        match self {
+            BundleSurface::Ticket => "ticket_role",
+            BundleSurface::Compute => "provider",
+        }
+    }
+}
+pub const BUNDLE_CONFORMANCE_MATRIX: &[MatrixEntry] = &[
+    exercised(BundleSurface::Ticket),
+    exercised(BundleSurface::Compute),
+    MatrixEntry {
+        manifest_key: "vpn_pack_role",
+        coverage: Coverage::Declarative { reason: "no [process] is called" },
+        host_faults: &[],
+        pack_behaviour: &[],
+    },
+];
+`
+	const manifest = `
+        let has_role = m.provider.is_some()
+            || crate::roles::RoleKind::ALL
+                .into_iter()
+                .any(|kind| kind.declared_by(self));
+`
+	if problems := checkBundleRoleMatrixParity(kinds, matrix, manifest); len(problems) > 0 {
+		t.Fatalf("the fixture is consistent, got %q", problems)
+	}
+	dummy := strings.Replace(kinds, `"vpn_pack_role",
+];`, `"vpn_pack_role",
+    "dummy_role",
+];`, 1)
+	dummy = strings.Replace(dummy, `RoleKind::VpnPack => "vpn_pack_role",`, `RoleKind::VpnPack => "vpn_pack_role",
+            RoleKind::Dummy => "dummy_role",`, 1)
+	dummy = strings.Replace(dummy, `[RoleKind::Ticket, RoleKind::VpnPack]`, `[RoleKind::Ticket, RoleKind::VpnPack, RoleKind::Dummy]`, 1)
+	for _, tc := range []struct {
+		name, kinds, matrix, manifest, want string
+	}{
+		{"a dummy role kind without a matrix entry", dummy, matrix, manifest,
+			`role kind "dummy_role" is registered in ` + roleKindsFile + ` but has no BUNDLE_CONFORMANCE_MATRIX entry`},
+		{"a role kind registered twice", strings.Replace(kinds, `"ticket_role",`, `"ticket_role",
+    "ticket_role",`, 1), matrix, manifest, `role kind "ticket_role" is registered twice`},
+		{"a matrix entry listed twice", kinds, strings.Replace(matrix, `exercised(BundleSurface::Ticket),`, `exercised(BundleSurface::Ticket),
+    exercised(BundleSurface::Ticket),`, 1), manifest, `"ticket_role" has 2 BUNDLE_CONFORMANCE_MATRIX entries`},
+		{"a matrix role entry whose kind is gone", kinds, strings.Replace(matrix, `manifest_key: "vpn_pack_role"`, `manifest_key: "old_role"`, 1), manifest,
+			`BUNDLE_CONFORMANCE_MATRIX covers "old_role", which ` + roleKindsFile + ` does not register`},
+		{"a registry entry that RoleKind does not name", strings.Replace(kinds, `"ticket_role",`, `"ticket_role",
+    "dummy_role",`, 1), strings.Replace(matrix, `exercised(BundleSurface::Compute),`, `exercised(BundleSurface::Compute),
+    MatrixEntry { manifest_key: "dummy_role" },`, 1), manifest,
+			`REGISTERED_ROLE_KINDS is ["ticket_role" "dummy_role" "vpn_pack_role"], but RoleKind::ALL's manifest keys are ["ticket_role" "vpn_pack_role"]`},
+		{"a role detected around the registry", kinds, matrix,
+			strings.Replace(manifest, `m.provider.is_some()`, `m.provider.is_some() || self.dummy_role().is_some()`, 1),
+			`detects roles around the registry (dummy_role)`},
+		{"role detection that skips RoleKind::ALL", kinds, matrix, `let has_role = m.provider.is_some();`,
+			`does not count roles through RoleKind::ALL and declared_by`},
+		{"no registry at all", "", matrix, manifest, `no REGISTERED_ROLE_KINDS array`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			problems := checkBundleRoleMatrixParity(tc.kinds, tc.matrix, tc.manifest)
+			if !slices.ContainsFunc(problems, func(p string) bool { return strings.Contains(p, tc.want) }) {
+				t.Errorf("want a problem containing %q, got %q", tc.want, problems)
+			}
+		})
+	}
+}
+
+var (
+	rustStringLiteral  = regexp.MustCompile(`"((?:[^"\\]|\\.)*)"`)
+	roleKindArm        = regexp.MustCompile(`RoleKind::(\w+)\s*=>\s*"([^"]+)"`)
+	roleKindVariant    = regexp.MustCompile(`RoleKind::(\w+)`)
+	bundleSurfaceArm   = regexp.MustCompile(`BundleSurface::(\w+)\s*=>\s*"([^"]+)"`)
+	matrixExercised    = regexp.MustCompile(`exercised\(\s*BundleSurface::(\w+)\s*\)`)
+	matrixManifestKey  = regexp.MustCompile(`manifest_key:\s*"([^"]+)"`)
+	roleMemberIdent    = regexp.MustCompile(`\b\w+_role\b`)
+	hasRoleDeclaration = regexp.MustCompile(`\blet\s+has_role\s*=`)
+)
+
+// checkBundleRoleMatrixParity answers what breaks the parity between the registered role kinds
+// (kinds, the text of roles/kinds.rs), the conformance matrix (matrix, bundle_matrix.rs) and
+// the manifest checker's role detection (manifest, manifest.rs). It reads the Rust text with
+// comments removed and brackets balanced, so formatting and comments do not move it.
+func checkBundleRoleMatrixParity(kinds, matrix, manifest string) []string {
+	kinds, matrix, manifest = stripRustComments(kinds), stripRustComments(matrix), stripRustComments(manifest)
+	var problems []string
+
+	// The registry: REGISTERED_ROLE_KINDS, held equal to RoleKind::ALL through its manifest keys.
+	registryBody, ok := rustDelimited(kinds, "pub const REGISTERED_ROLE_KINDS", '[', ']', "= &")
+	if !ok {
+		return []string{roleKindsFile + " has no REGISTERED_ROLE_KINDS array: update TestBundleRoleConformanceMatrixParity with the registry's new shape"}
+	}
+	var registered []string
+	for _, m := range rustStringLiteral.FindAllStringSubmatch(registryBody, -1) {
+		registered = append(registered, m[1])
+	}
+	if len(registered) == 0 {
+		problems = append(problems, roleKindsFile+": REGISTERED_ROLE_KINDS lists no role kind")
+	}
+	seen := map[string]bool{}
+	for _, kind := range registered {
+		if seen[kind] {
+			problems = append(problems, fmt.Sprintf("role kind %q is registered twice in %s", kind, roleKindsFile))
+		}
+		seen[kind] = true
+	}
+	allBody, okAll := rustDelimited(kinds, "pub const ALL", '[', ']', "= ")
+	keyBody, okKey := rustDelimited(kinds, "pub const fn manifest_key", '{', '}', "")
+	if !okAll || !okKey {
+		problems = append(problems, roleKindsFile+" has no RoleKind::ALL or RoleKind::manifest_key: update TestBundleRoleConformanceMatrixParity with the registry's new shape")
+	} else {
+		keyOf := map[string]string{}
+		for _, m := range roleKindArm.FindAllStringSubmatch(keyBody, -1) {
+			keyOf[m[1]] = m[2]
+		}
+		var fromAll []string
+		for _, m := range roleKindVariant.FindAllStringSubmatch(allBody, -1) {
+			key, named := keyOf[m[1]]
+			if !named {
+				problems = append(problems, fmt.Sprintf("RoleKind::%s is in RoleKind::ALL but RoleKind::manifest_key names no key for it", m[1]))
+				continue
+			}
+			fromAll = append(fromAll, key)
+		}
+		if !slices.Equal(registered, fromAll) {
+			problems = append(problems, fmt.Sprintf("REGISTERED_ROLE_KINDS is %q, but RoleKind::ALL's manifest keys are %q: keep them one list in one order", registered, fromAll))
+		}
+	}
+
+	// The matrix: each exercised surface's key through BundleSurface::manifest_key, and each
+	// declarative entry's own manifest_key.
+	surfaceBody, ok := rustDelimited(matrix, "pub const fn manifest_key", '{', '}', "")
+	if !ok {
+		return append(problems, bundleMatrixFile+" has no BundleSurface::manifest_key: update TestBundleRoleConformanceMatrixParity with the matrix's new shape")
+	}
+	surfaceKey := map[string]string{}
+	for _, m := range bundleSurfaceArm.FindAllStringSubmatch(surfaceBody, -1) {
+		surfaceKey[m[1]] = m[2]
+	}
+	matrixBody, ok := rustDelimited(matrix, "pub const BUNDLE_CONFORMANCE_MATRIX", '[', ']', "= &")
+	if !ok {
+		return append(problems, bundleMatrixFile+" has no BUNDLE_CONFORMANCE_MATRIX array: update TestBundleRoleConformanceMatrixParity with the matrix's new shape")
+	}
+	entries := map[string]int{}
+	var order []string
+	note := func(key string) {
+		if entries[key] == 0 {
+			order = append(order, key)
+		}
+		entries[key]++
+	}
+	for _, m := range matrixExercised.FindAllStringSubmatch(matrixBody, -1) {
+		key, named := surfaceKey[m[1]]
+		if !named {
+			problems = append(problems, fmt.Sprintf("BUNDLE_CONFORMANCE_MATRIX exercises BundleSurface::%s, which BundleSurface::manifest_key names no key for", m[1]))
+			continue
+		}
+		note(key)
+	}
+	for _, m := range matrixManifestKey.FindAllStringSubmatch(matrixBody, -1) {
+		note(m[1])
+	}
+	if len(order) == 0 {
+		problems = append(problems, bundleMatrixFile+": BUNDLE_CONFORMANCE_MATRIX has no entry")
+	}
+	for _, key := range order {
+		if n := entries[key]; n > 1 {
+			problems = append(problems, fmt.Sprintf("%q has %d BUNDLE_CONFORMANCE_MATRIX entries in %s; want one", key, n, bundleMatrixFile))
+		}
+		// provider and provides are the compute and capability surfaces, not role kinds; a
+		// *_role entry with no registered kind is a stale row.
+		if strings.HasSuffix(key, "_role") && !seen[key] {
+			problems = append(problems, fmt.Sprintf("BUNDLE_CONFORMANCE_MATRIX covers %q, which %s does not register: remove the row or register the kind", key, roleKindsFile))
+		}
+	}
+	for _, kind := range registered {
+		if entries[kind] == 0 {
+			problems = append(problems, fmt.Sprintf("role kind %q is registered in %s but has no BUNDLE_CONFORMANCE_MATRIX entry in %s: add one (exercised or declarative)", kind, roleKindsFile, bundleMatrixFile))
+		}
+	}
+
+	// The manifest checker counts a bundle's role only through the registry.
+	loc := hasRoleDeclaration.FindStringIndex(manifest)
+	if loc == nil {
+		return append(problems, extensionsManifest+" no longer computes has_role: update TestBundleRoleConformanceMatrixParity with where role detection lives now")
+	}
+	end := rustStatementEnd(manifest, loc[1])
+	statement := manifest[loc[1]:end]
+	if !strings.Contains(statement, "RoleKind::ALL") || !strings.Contains(statement, "declared_by") {
+		problems = append(problems, fmt.Sprintf("%s: has_role does not count roles through RoleKind::ALL and declared_by: %s", extensionsManifest, strings.Join(strings.Fields(statement), " ")))
+	}
+	if bypass := roleMemberIdent.FindAllString(statement, -1); len(bypass) > 0 {
+		problems = append(problems, fmt.Sprintf("%s: has_role detects roles around the registry (%s): add a RoleKind variant and count it through RoleKind::ALL", extensionsManifest, strings.Join(bypass, ", ")))
+	}
+	return problems
+}
+
+// stripRustComments removes // and /* */ comments from Rust text, leaving string literals
+// whole and each newline in place, and writes a quote character literal as '_' so the
+// scanners after it never read one as a string's start.
+func stripRustComments(src string) string {
+	var out strings.Builder
+	out.Grow(len(src))
+	inString := false
+	for i := 0; i < len(src); i++ {
+		c := src[i]
+		switch {
+		case inString:
+			out.WriteByte(c)
+			if c == '\\' && i+1 < len(src) {
+				i++
+				out.WriteByte(src[i])
+			} else if c == '"' {
+				inString = false
+			}
+		case strings.HasPrefix(src[i:], `'"'`), strings.HasPrefix(src[i:], `'\"'`):
+			// A quote character literal opens no string: it reads as '_' downstream.
+			out.WriteString("'_'")
+			i += strings.IndexByte(src[i+1:], '\'') + 1
+		case c == '"':
+			inString = true
+			out.WriteByte(c)
+		case strings.HasPrefix(src[i:], "//"):
+			for i < len(src) && src[i] != '\n' {
+				i++
+			}
+			if i < len(src) {
+				out.WriteByte('\n')
+			}
+		case strings.HasPrefix(src[i:], "/*"):
+			end := strings.Index(src[i+2:], "*/")
+			if end < 0 {
+				return out.String()
+			}
+			out.WriteString(strings.Repeat("\n", strings.Count(src[i:i+2+end+2], "\n")))
+			i += 2 + end + 1
+		default:
+			out.WriteByte(c)
+		}
+	}
+	return out.String()
+}
+
+// rustDelimited answers the text between the opener that follows anchor (after the first
+// occurrence of lead, when lead is not empty) and its balanced closer, skipping string
+// literals. The source must be comment-free.
+func rustDelimited(src, anchor string, opener, closer byte, lead string) (string, bool) {
+	at := strings.Index(src, anchor)
+	if at < 0 {
+		return "", false
+	}
+	rest := src[at+len(anchor):]
+	if lead != "" {
+		l := strings.Index(rest, lead)
+		if l < 0 {
+			return "", false
+		}
+		rest = rest[l+len(lead):]
+	}
+	start := strings.IndexByte(rest, opener)
+	if start < 0 {
+		return "", false
+	}
+	depth, inString := 0, false
+	for i := start; i < len(rest); i++ {
+		c := rest[i]
+		switch {
+		case inString:
+			switch c {
+			case '\\':
+				i++
+			case '"':
+				inString = false
+			}
+		case c == '"':
+			inString = true
+		case c == opener:
+			depth++
+		case c == closer:
+			if depth--; depth == 0 {
+				return rest[start+1 : i], true
+			}
+		}
+	}
+	return "", false
+}
+
+// rustStatementEnd answers the index of the ; that ends the statement starting at from, at
+// bracket depth zero, skipping string literals; or the end of src.
+func rustStatementEnd(src string, from int) int {
+	depth, inString := 0, false
+	for i := from; i < len(src); i++ {
+		c := src[i]
+		switch {
+		case inString:
+			switch c {
+			case '\\':
+				i++
+			case '"':
+				inString = false
+			}
+		case c == '"':
+			inString = true
+		case c == '(' || c == '[' || c == '{':
+			depth++
+		case c == ')' || c == ']' || c == '}':
+			depth--
+		case c == ';' && depth == 0:
+			return i
+		}
+	}
+	return len(src)
 }

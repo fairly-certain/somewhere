@@ -1240,18 +1240,30 @@ func hasRustRule12File(changed []string) bool {
 	return false
 }
 
-const wiringCheckPattern = "^Test(DockerSocketFallbackParity|ComputeProviderPackageScriptsAndCLIWiring|ComputeProviderAllocatableLifecycleVerbCoupling|ComputeProviderSDKAndMockPortability|ComputeProviderUpstreamContractManifests|IngressAndNetworkProviderPackageScripts|TypeScriptPackagesHaveTsconfigCoverage|RecurringCapabilitiesNotSubmittedByCLI|CLITimeoutFlagsAcceptDurations|CLIOpResultReadsHydrateSpilledArtifacts|VPNGatewayPrefixAndSocketParity|SwNetdPackagingParity)$"
+const wiringCheckPattern = "^Test(DockerSocketFallbackParity|ComputeProviderPackageScriptsAndCLIWiring|ComputeProviderAllocatableLifecycleVerbCoupling|ComputeProviderSDKAndMockPortability|ComputeProviderUpstreamContractManifests|IngressAndNetworkProviderPackageScripts|TypeScriptPackagesHaveTsconfigCoverage|RecurringCapabilitiesNotSubmittedByCLI|CLITimeoutFlagsAcceptDurations|CLIOpResultReadsHydrateSpilledArtifacts|VPNGatewayPrefixAndSocketParity|SwNetdPackagingParity|BundleRoleConformanceMatrixParity)$"
+
+// bundleRoleParityFiles are the files TestBundleRoleConformanceMatrixParity reads or that hold
+// the role registry it guards (bundle-role-call-resilience-plan.md, Phase 7): a change to any
+// runs the wiring checks in smoke.
+var bundleRoleParityFiles = []string{
+	"daemon/extensions/src/roles/kinds.rs",
+	"daemon/extensions/src/roles.rs",
+	"daemon/extensions/src/manifest.rs",
+	"testing/conformance/src/bundle_matrix.rs",
+}
 
 // wiringChecks runs fast cross-lane parity tests whenever a change touches files whose
 // invariants span lanes (CLI init Docker discovery vs sw-kind-docker socket candidates;
 // compute/ingress/network provider bundles, SDK imports, and mock portability vs CLI metadata;
 // TypeScript package tsconfig coverage; recurring Rust capabilities vs CLI root-intent
-// submission), and the CLI's two downward-only ratchets (cli_ratchet_test.go): no new numeric
+// submission; the extension host's registered bundle role kinds vs the bundle conformance
+// matrix), and the CLI's two downward-only ratchets (cli_ratchet_test.go): no new numeric
 // --timeout flag, and no new read of an Operation's Result that no hydration covers.
 func wiringChecks(b planner, in Inputs) {
 	var matched []string
 	for _, f := range in.Changed {
-		if f == "clients/cli/pkg/cli/init_cmd.go" ||
+		if slices.Contains(bundleRoleParityFiles, f) ||
+			f == "clients/cli/pkg/cli/init_cmd.go" ||
 			f == "clients/cli/pkg/cli/machine.go" ||
 			f == "clients/cli/pkg/cli/provider.go" ||
 			f == "tools/mk/go.mk" ||
@@ -1275,12 +1287,12 @@ func wiringChecks(b planner, in Inputs) {
 	if len(matched) == 0 {
 		return
 	}
-	b.say("Wiring: %s changed: cross-lane Docker socket, compute provider, and recurring-capability wiring checks, and the CLI's timeout-flag and Result-hydration ratchets", listed(matched))
+	b.say("Wiring: %s changed: cross-lane Docker socket, compute provider, recurring-capability and bundle role matrix wiring checks, and the CLI's timeout-flag and Result-hydration ratchets", listed(matched))
 	b.add(Step{
 		Group:      Go,
 		Concurrent: true,
 		Dir:        "tools",
-		Why:        "cross-lane Docker socket parity, compute provider wiring, recurring-capability CLI guard, and the CLI's timeout-flag and Result-hydration ratchets",
+		Why:        "cross-lane Docker socket parity, compute provider wiring, recurring-capability CLI guard, bundle role kinds vs the conformance matrix, and the CLI's timeout-flag and Result-hydration ratchets",
 		Args:       []string{"go", "test", "./internal/checktier", "-run", wiringCheckPattern},
 	})
 }
@@ -1424,6 +1436,7 @@ func targeted(b planner, in Inputs, c change, changed []string) {
 		}
 		place(t, name)
 	}
+	bundleMatrix(b, changed)
 	for _, name := range sortedRules(c.rules) {
 		place(rulesByName[name].target, name)
 	}
@@ -1542,6 +1555,21 @@ func targeted(b planner, in Inputs, c change, changed []string) {
 	} else {
 		b.say("Live gates: not run; each needs the owner's permission, and the kill gate resumes the scenarios that passed before")
 	}
+}
+
+// bundleMatrix runs sw-conform's bundle conformance matrix when a changed crate is one it
+// exercises (bundleMatrixCrates). A changed sw-conform runs it with the crate's own tests.
+func bundleMatrix(b planner, changed []string) {
+	if slices.Contains(changed, "sw-conform") {
+		return
+	}
+	who := slices.DeleteFunc(slices.Clone(changed), func(n string) bool { return !slices.Contains(bundleMatrixCrates, n) })
+	if len(who) == 0 {
+		return
+	}
+	b.say("Bundle matrix: %s reach the bundle conformance matrix: sw-conform's bundle_conformance_matrix over every Bundle Protocol 2 surface, about 1 s", listed(who))
+	b.add(Step{Group: Rust, Why: "the bundle conformance matrix: host faults and pack behaviour across every role surface",
+		Args: RustTestCommand(nil, bundleMatrixRun, nil)})
 }
 
 // namesReach names what in the change reaches the generated capability names: a changed crate
