@@ -59,10 +59,13 @@
     )
 )]
 
+pub mod bundle_matrix;
 mod cycle1_invariants;
 mod dogfood;
 mod drive;
+pub mod host_faults;
 pub mod network;
+pub mod pack_behaviour;
 pub mod roles;
 mod sdk_contract;
 mod terminal;
