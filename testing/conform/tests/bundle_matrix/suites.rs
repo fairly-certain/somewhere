@@ -148,8 +148,7 @@ impl HostFaultSuite for Harness {
         running.received(1).await?;
         let began = host::awake();
         running.kill();
-        // ast-grep-ignore: no-real-timeout-in-test-files -- bound(timeout): the killed call's end
-        let result = tokio::time::timeout(PATIENT * 2, call)
+        let result = host::bounded(PATIENT * 2, call)
             .await
             .map_err(|_| "the call hung after its process was killed".to_owned())?
             .map_err(|e| format!("the call panicked: {e}"))?;

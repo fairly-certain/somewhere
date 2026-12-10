@@ -110,8 +110,7 @@ impl Running {
     /// The next frame the pack reported, waiting at most `limit` for it.
     pub(crate) async fn event(&self, limit: Duration) -> Result<Event, String> {
         let mut events = self.events.lock().await;
-        // ast-grep-ignore: no-real-timeout-in-test-files -- bound(timeout): the pack's next frame on its pipe
-        match tokio::time::timeout(limit, events.recv()).await {
+        match bounded(limit, events.recv()).await {
             Ok(Some(e)) => Ok(e),
             Ok(None) => Err("the pack's pipe ended".into()),
             Err(_) => Err(format!("the pack reported nothing within {limit:?}")),
@@ -380,10 +379,9 @@ impl Client {
                 context,
             } => {
                 let budget = invoke_budget();
-                // ast-grep-ignore: no-real-time-in-test-files -- debt(time): the module host's invoke deadline on tokio's clock, as modules_invoke reads it
-                let until = tokio::time::Instant::now() + budget;
+
                 let _place = limit
-                    .place(Calls::Verb, until)
+                    .place_for(Calls::Verb, budget)
                     .await
                     .map_err(|b| format!("SW_EXTENSION_BUSY: {b:?}"))?;
                 let n = OPERATIONS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -402,8 +400,8 @@ impl Client {
                 if let Some(c) = context {
                     params["context"] = json!(c);
                 }
-                // ast-grep-ignore: no-real-timeout-in-test-files -- ok(timeout): the module host's own invoke deadline, which the slow-call case measures on the real clock
-                match tokio::time::timeout_at(until, conn.call(frame::INVOKE, params)).await {
+                // The module host's own invoke deadline: the call ends when its budget does.
+                match bounded(budget, conn.call(frame::INVOKE, params)).await {
                     Ok(Ok(v)) => v["label"]
                         .as_str()
                         .map(str::to_owned)
@@ -526,6 +524,18 @@ pub(crate) async fn within<F: std::future::Future>(budget: Duration, f: F) -> F:
         f,
     )
     .await
+}
+
+/// `f`'s output, or `Err` once `limit` passes on the host's [`Clock`] first.
+pub(crate) async fn bounded<F: std::future::Future>(
+    limit: Duration,
+    f: F,
+) -> Result<F::Output, Duration> {
+    let span = jiff::SignedDuration::try_from(limit).unwrap_or_default();
+    tokio::select! {
+        out = f => Ok(out),
+        () = SystemClock.sleep(span) => Err(limit),
+    }
 }
 
 /// How long since `began`, on the awake clock.
