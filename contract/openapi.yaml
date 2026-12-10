@@ -3337,6 +3337,23 @@ components:
         archive_sha256: { type: string, pattern: "^[0-9a-f]{64}$" }
         appcast: { type: string }
         min_daemon_api: { type: integer, minimum: 0, description: The lowest contract_version a daemon must serve for this client release. }
+        targets:
+          type: object
+          description: "Per-platform downloads of this release by target, such as macos-arm64, macos-arm64-dmg, linux-x64, linux-x64-sig, linux-arm64 or windows-x64. Absent from a single-archive client; archive and archive_sha256 still name its primary download."
+          additionalProperties: { $ref: "#/components/schemas/UpdateClientTarget" }
+        notes_url: { type: string, description: The release notes a client shows before it updates. }
+        required: { type: boolean, description: Whether a client older than version must update before it keeps working. }
+        rollout_percent: { type: integer, minimum: 0, maximum: 100, description: "The share of clients, by a stable hash of client_id, offered this release; all of them when absent." }
+    UpdateClientTarget:
+      type: object
+      description: "One platform's download of a thin client release in the clients catalog."
+      required: [url, sha256]
+      properties:
+        url: { type: string }
+        sha256: { type: string, pattern: "^[0-9a-f]{64}$" }
+        size: { type: integer, minimum: 0 }
+        sig_url: { type: string, description: "A detached signature over the download, such as an Ed25519 .sig." }
+        sig_sha256: { type: string, pattern: "^[0-9a-f]{64}$" }
     UpdateStatusRow:
       type: object
       description: "The host's release row of the updates View, keyed host: the channel checked, the running and newest versions, the host updater's state and the thin clients' catalog."

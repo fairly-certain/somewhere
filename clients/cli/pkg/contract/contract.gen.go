@@ -5684,8 +5684,31 @@ type UpdateClientCatalogEntry struct {
 	ArchiveSha256 string  `json:"archive_sha256"`
 
 	// MinDaemonAPI The lowest contract_version a daemon must serve for this client release.
-	MinDaemonAPI *int   `json:"min_daemon_api,omitempty"`
-	Version      string `json:"version"`
+	MinDaemonAPI *int `json:"min_daemon_api,omitempty"`
+
+	// NotesURL The release notes a client shows before it updates.
+	NotesURL *string `json:"notes_url,omitempty"`
+
+	// Required Whether a client older than version must update before it keeps working.
+	Required *bool `json:"required,omitempty"`
+
+	// RolloutPercent The share of clients, by a stable hash of client_id, offered this release; all of them when absent.
+	RolloutPercent *int `json:"rollout_percent,omitempty"`
+
+	// Targets Per-platform downloads of this release by target, such as macos-arm64, macos-arm64-dmg, linux-x64, linux-x64-sig, linux-arm64 or windows-x64. Absent from a single-archive client; archive and archive_sha256 still name its primary download.
+	Targets *map[string]UpdateClientTarget `json:"targets,omitempty"`
+	Version string                         `json:"version"`
+}
+
+// UpdateClientTarget One platform's download of a thin client release in the clients catalog.
+type UpdateClientTarget struct {
+	Sha256    string  `json:"sha256"`
+	SigSha256 *string `json:"sig_sha256,omitempty"`
+
+	// SigURL A detached signature over the download, such as an Ed25519 .sig.
+	SigURL *string `json:"sig_url,omitempty"`
+	Size   *int    `json:"size,omitempty"`
+	URL    string  `json:"url"`
 }
 
 // UpdateState Where the host's update stands: up_to_date, available (a newer release on the channel), staging and staged (the host updater is unpacking or has unpacked it beside the current release), waiting_for_drain (it waits for running Operations to settle), applying, rolled_back (the health gate restored the previous release) or error.

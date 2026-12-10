@@ -363,6 +363,7 @@ mod tests {
                 archive_sha256: "a".repeat(64),
                 appcast: None,
                 min_daemon_api,
+                ..ClientRelease::default()
             },
         )])
     }

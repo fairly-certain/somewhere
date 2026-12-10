@@ -34,7 +34,9 @@ use sw_kernel::{
     SchemaDoc, SourceBudget, ViewDecl, ViewUpdate,
 };
 
-pub use self::check::{ClientRelease, Fetch, HttpFetch, LocalSource, Observed, UpdateSource};
+pub use self::check::{
+    ClientRelease, ClientReleaseTarget, Fetch, HttpFetch, LocalSource, Observed, UpdateSource,
+};
 pub use self::presence::{ClientPresence, ClientPresenceStore};
 pub use self::quarantine::{QuarantineEntry, QuarantineStore};
 pub use self::repair::{PermittedNextAction, RepairMetadata, convergence_halted_metadata};
