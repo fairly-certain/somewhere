@@ -172,6 +172,18 @@ pub enum CacheOpening {
     Converted,
 }
 
+/// Exclusive advisory lock on `<name>.lock`. Unlocks explicitly on drop so a sibling thread's
+/// `fork`->`execve` window (holding a transient duplicate FD of the same open file description)
+/// never delays lock release after `Store` drops.
+#[derive(Debug)]
+struct StoreLock(File);
+
+impl Drop for StoreLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 /// One store: its writer connection and the advisory lock it holds.
 #[derive(Debug)]
 pub struct Store {
@@ -181,8 +193,8 @@ pub struct Store {
     synchronous: &'static str,
     /// What measures the store's volume, when anything does.
     gauge: Option<Gauge>,
-    /// Held for the store's life; dropping it releases the lock.
-    _lock: File,
+    /// Held for the store's life; declared last so `writer` closes before the lock unlocks.
+    _lock: StoreLock,
 }
 
 impl Store {
@@ -265,7 +277,7 @@ impl Store {
         Ok((store, opening))
     }
 
-    fn open_writer(path: &Path, lock: File, creating: bool) -> Result<Self, StoreError> {
+    fn open_writer(path: &Path, lock: StoreLock, creating: bool) -> Result<Self, StoreError> {
         #[expect(
             clippy::disallowed_methods,
             reason = "home(files): the store opens its writer connection"
@@ -491,7 +503,7 @@ pub enum Contents {
 }
 
 /// `<name>.lock` beside the database, locked exclusively.
-fn lock(path: &Path) -> Result<File, StoreError> {
+fn lock(path: &Path) -> Result<StoreLock, StoreError> {
     let lock_path = sibling(path, ".lock");
     #[expect(
         clippy::disallowed_methods,
@@ -504,7 +516,7 @@ fn lock(path: &Path) -> Result<File, StoreError> {
         .open(&lock_path)
         .map_err(|e| StoreError::io(&lock_path, e))?;
     match file.try_lock() {
-        Ok(()) => Ok(file),
+        Ok(()) => Ok(StoreLock(file)),
         Err(std::fs::TryLockError::WouldBlock) => Err(StoreError::Locked { lock: lock_path }),
         Err(std::fs::TryLockError::Error(e)) => Err(StoreError::io(&lock_path, e)),
     }
@@ -664,4 +676,22 @@ fn rename_aside(path: &Path) -> Result<PathBuf, StoreError> {
     durable::remove(&sibling(path, "-journal"))?;
     durable::rename(path, &aside)?;
     Ok(aside)
+}
+
+#[cfg(test)]
+mod lock_tests {
+    use super::*;
+
+    #[test]
+    fn store_lock_unlocks_on_drop_even_if_duplicate_fd_exists() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = dir.path().join("test.db");
+        let guard = lock(&db).expect("initial lock");
+        let dup = guard.0.try_clone().expect("duplicate fd");
+        assert!(matches!(lock(&db), Err(StoreError::Locked { .. })));
+        drop(guard);
+        let relocked = lock(&db).expect("lock released despite duplicate fd");
+        drop(relocked);
+        drop(dup);
+    }
 }
