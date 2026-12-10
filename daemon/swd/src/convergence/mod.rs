@@ -117,12 +117,17 @@ pub trait ConvergenceExecutor: Send + Sync + std::fmt::Debug {
         manifest_digest: Option<&'a str>,
     ) -> EffectFuture<'a, TargetOutcome>;
 
+    /// Syncs `bundle`, here or on `target_host`. `trust`, when given, is the caller's
+    /// required trust tier (`trusted` or `untrusted`), forwarded to the capability that
+    /// applies it, which refuses a tier the host's configuration does not give the bundle.
+    #[allow(clippy::too_many_arguments)]
     fn sync_bundle<'a>(
         &'a self,
         ctx: &'a StepContext,
         bundle: &'a str,
         version: Option<&'a str>,
         digest: Option<&'a str>,
+        trust: Option<&'a str>,
         target_host: Option<&'a str>,
         dry_run: bool,
     ) -> EffectFuture<'a, TargetOutcome>;
@@ -233,6 +238,7 @@ impl ConvergenceExecutor for DefaultConvergenceExecutor {
         bundle: &'a str,
         version: Option<&'a str>,
         digest: Option<&'a str>,
+        trust: Option<&'a str>,
         target_host: Option<&'a str>,
         dry_run: bool,
     ) -> EffectFuture<'a, TargetOutcome> {
@@ -245,6 +251,7 @@ impl ConvergenceExecutor for DefaultConvergenceExecutor {
                     "bundle": bundle,
                     "version": version,
                     "digest": digest,
+                    "trust": trust,
                     "target_host": target_host,
                     "dry_run": dry_run,
                 }),

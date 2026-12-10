@@ -25,7 +25,7 @@ const HOST_UPGRADE_INPUT: &str = r#"{"type":"object","additionalProperties":fals
 const HOST_UPGRADE_OUTPUT: &str = r#"{"type":"object","properties":{"host":{"type":"string"},"target_version":{"type":"string"},"upgraded":{"type":"boolean"},"dry_run":{"type":"boolean"},"executor":{"type":"string","enum":["live","simulated"]},"manifest_digest":{"type":"string"},"activation":{"type":"string"},"pending_privileged":{"type":"boolean"},"rows":{"type":"array"}}}"#;
 
 const BUNDLE_SYNC_INPUT: &str = r#"{"type":"object","additionalProperties":false,"required":["bundle"],"properties":{"bundle":{"type":"string","minLength":1,"maxLength":128},"version":{"type":"string","maxLength":128},"digest":{"type":"string","maxLength":128},"target_host":{"type":"string","maxLength":128},"trust":{"type":"string","enum":["trusted","untrusted"]},"dry_run":{"type":"boolean"}}}"#;
-const BUNDLE_SYNC_OUTPUT: &str = r#"{"type":"object","properties":{"bundle":{"type":"string"},"synced":{"type":"boolean"},"dry_run":{"type":"boolean"},"rows":{"type":"array"}}}"#;
+const BUNDLE_SYNC_OUTPUT: &str = r#"{"type":"object","properties":{"bundle":{"type":"string"},"synced":{"type":"boolean"},"dry_run":{"type":"boolean"},"trust":{"type":"string","enum":["trusted","untrusted"]},"rows":{"type":"array"}}}"#;
 
 const FLEET_CONVERGE_INPUT: &str = r#"{"type":"object","additionalProperties":false,"required":["target_version"],"properties":{"target_version":{"type":"string","minLength":1,"maxLength":128},"channel":{"type":"string","enum":["stable","beta","canary","local"]},"manifest_digest":{"type":"string","maxLength":128},"canary_host":{"type":"string","maxLength":128},"gateways":{"type":"array","items":{"type":"string"}},"hosts":{"type":"array","items":{"type":"string"}},"bundles":{"type":"array","items":{"type":"string"}},"sandboxes":{"type":"array","items":{"type":"string"}},"batch_size":{"type":"integer","minimum":1,"maximum":100},"defer_offline":{"type":"boolean"},"allow_quarantined":{"type":"boolean"},"max_retries":{"type":"integer","minimum":0,"maximum":10}}}"#;
 const FLEET_CONVERGE_OUTPUT: &str = r#"{"type":"object","properties":{"target_version":{"type":"string"},"waves_completed":{"type":"array"},"converged_targets":{"type":"array"},"deferred_targets":{"type":"array"},"clients_reloaded":{"type":"integer"},"retries_performed":{"type":"integer"},"activation":{"type":"object"},"rows":{"type":"array"}}}"#;
@@ -343,12 +343,29 @@ impl Execute for BundleSync {
                     &args.bundle,
                     args.version.as_deref(),
                     args.digest.as_deref(),
+                    args.trust.as_deref(),
                     args.target_host.as_deref(),
                     dry_run,
                 )
                 .await
             {
                 TargetOutcome::Succeeded { detail } => {
+                    // The tier the applying capability reports it verified and applied; a dry
+                    // run applies none.
+                    let applied = evidence(&detail, "trust")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    if let (Some(want), Some(got)) = (args.trust.as_deref(), applied.as_deref())
+                        && want != got
+                    {
+                        return Err(failed_err(
+                            reason::SW_BUNDLE_SYNC_FAILED,
+                            format!(
+                                "bundle {} was applied with trust {got}, not the requested {want}",
+                                args.bundle
+                            ),
+                        ));
+                    }
                     let now = self.clock.now();
                     let row = json!({
                         "key": format!("bundle:{}", args.bundle),
@@ -356,7 +373,8 @@ impl Execute for BundleSync {
                         "bundle": args.bundle,
                         "version": args.version,
                         "digest": args.digest,
-                        "trust": args.trust,
+                        "trust": applied,
+                        "trust_requested": args.trust,
                         "dry_run": dry_run,
                         "updated_at": now,
                     });
@@ -364,6 +382,9 @@ impl Execute for BundleSync {
                     output.insert("bundle".into(), json!(args.bundle));
                     output.insert("synced".into(), json!(!dry_run));
                     output.insert("dry_run".into(), json!(dry_run));
+                    if let Some(t) = &applied {
+                        output.insert("trust".into(), json!(t));
+                    }
                     output.insert("rows".into(), json!([row]));
                     Ok(Receipt {
                         provider: sw_core::DAEMON_PROVIDER.into(),

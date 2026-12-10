@@ -288,10 +288,21 @@ impl ConvergenceExecutor for LiveConvergenceExecutor {
         bundle: &'a str,
         version: Option<&'a str>,
         digest: Option<&'a str>,
+        trust: Option<&'a str>,
         target_host: Option<&'a str>,
         dry_run: bool,
     ) -> EffectFuture<'a, TargetOutcome> {
-        Box::pin(self.sync_bundle_step(ctx, bundle, version, digest, target_host, dry_run))
+        Box::pin(self.sync_bundle_step(
+            ctx,
+            targets::BundleStep {
+                bundle,
+                version,
+                digest,
+                trust,
+                target_host,
+                dry_run,
+            },
+        ))
     }
 
     fn upgrade_sandbox<'a>(

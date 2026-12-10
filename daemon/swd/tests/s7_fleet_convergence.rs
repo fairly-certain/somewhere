@@ -234,6 +234,7 @@ impl swd::convergence::ConvergenceExecutor for FakeConvergenceExecutor {
         bundle: &'a str,
         version: Option<&'a str>,
         _digest: Option<&'a str>,
+        _trust: Option<&'a str>,
         _target_host: Option<&'a str>,
         _dry_run: bool,
     ) -> EffectFuture<'a, swd::convergence::TargetOutcome> {
@@ -1545,7 +1546,7 @@ async fn s7_7_default_composition_fails_closed_until_experimental_convergence_en
             .upgrade_gateway(&ctx, "gw1", "0.47.0", None)
             .await,
         disabled_exec
-            .sync_bundle(&ctx, "b1", Some("0.47.0"), None, None, false)
+            .sync_bundle(&ctx, "b1", Some("0.47.0"), None, None, None, false)
             .await,
         disabled_exec
             .upgrade_sandbox(&ctx, "sb1", "0.47.0", None)

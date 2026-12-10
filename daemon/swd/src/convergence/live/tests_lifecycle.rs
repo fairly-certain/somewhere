@@ -39,6 +39,7 @@ async fn bundles_upgrade_here_or_sync_on_the_target_peer() {
             "acme-core",
             Some("1.2.0"),
             Some(DIGEST),
+            Some("trusted"),
             None,
             false,
         )
@@ -47,8 +48,8 @@ async fn bundles_upgrade_here_or_sync_on_the_target_peer() {
     let local = w.dispatch.calls_to(sw_names::KERNEL_MODULE_UPGRADE_V1);
     assert_eq!(
         local[0].arguments,
-        json!({"bundle": "acme-core", "action": "upgrade", "version": "1.2.0", "digest": DIGEST}),
-        "a standalone bundle.sync.v1 passes the bundle's own digest"
+        json!({"bundle": "acme-core", "action": "upgrade", "version": "1.2.0", "digest": DIGEST, "trust": "trusted"}),
+        "a standalone bundle.sync.v1 passes the bundle's own digest and the caller's trust tier"
     );
 
     let out = w
@@ -58,6 +59,7 @@ async fn bundles_upgrade_here_or_sync_on_the_target_peer() {
             "acme-core",
             Some("1.2.0"),
             None,
+            Some("untrusted"),
             Some("host-2"),
             true,
         )
@@ -66,8 +68,8 @@ async fn bundles_upgrade_here_or_sync_on_the_target_peer() {
     let remote = w.dispatch.calls_to(sw_names::BUNDLE_SYNC_V1);
     assert_eq!(
         remote[0].arguments,
-        json!({"bundle": "acme-core", "version": "1.2.0", "dry_run": true}),
-        "the peer syncs for itself: no target_host"
+        json!({"bundle": "acme-core", "version": "1.2.0", "trust": "untrusted", "dry_run": true}),
+        "the peer syncs for itself under the caller's trust tier: no target_host"
     );
 
     let before = w.dispatch.calls().len();
@@ -78,6 +80,7 @@ async fn bundles_upgrade_here_or_sync_on_the_target_peer() {
             "acme-core",
             Some("1.2.0"),
             None,
+            None,
             Some("local"),
             true,
         )
@@ -87,7 +90,7 @@ async fn bundles_upgrade_here_or_sync_on_the_target_peer() {
 
     let out = w
         .executor
-        .sync_bundle(&ctx(), "acme-core", None, None, Some("ghost"), false)
+        .sync_bundle(&ctx(), "acme-core", None, None, None, Some("ghost"), false)
         .await;
     assert!(
         failed_with(&out, reason::SW_CONVERGE_TARGET_UNKNOWN),
@@ -97,7 +100,7 @@ async fn bundles_upgrade_here_or_sync_on_the_target_peer() {
     let w = world(FakeDispatch::default());
     let out = w
         .executor
-        .sync_bundle(&ctx(), "acme-core", Some("1.2.0"), None, None, false)
+        .sync_bundle(&ctx(), "acme-core", Some("1.2.0"), None, None, None, false)
         .await;
     assert!(
         failed_with(&out, reason::SW_CONVERGE_UNSUPPORTED),
@@ -354,7 +357,7 @@ async fn bundle_rollback_verifies_the_active_version_and_keeps_a_failed_record()
     );
     let out = w
         .executor
-        .sync_bundle(&run, "acme-core", Some("v0.47.0"), None, None, false)
+        .sync_bundle(&run, "acme-core", Some("v0.47.0"), None, None, None, false)
         .await;
     assert!(matches!(out, TargetOutcome::Succeeded { .. }), "{out:?}");
 

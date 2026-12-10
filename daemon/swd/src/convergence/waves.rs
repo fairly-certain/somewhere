@@ -108,7 +108,7 @@ async fn dispatch_with_backoff(
             StepKind::Gateway(g) => executor.upgrade_gateway(ctx, g, version, digest).await,
             StepKind::Bundle(b) => {
                 executor
-                    .sync_bundle(ctx, b, Some(version), None, None, false)
+                    .sync_bundle(ctx, b, Some(version), None, None, None, false)
                     .await
             }
             StepKind::Sandbox(s) => executor.upgrade_sandbox(ctx, s, version, digest).await,

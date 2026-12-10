@@ -24,16 +24,32 @@ pub(super) fn bundle_key(bundle: &str) -> String {
 /// The guest platforms a staged release carries an agent for.
 const GUEST_PLATFORMS: &[&str] = &["linux-amd64", "linux-arm64"];
 
+/// What a bundle step syncs: the bundle, its version, its own expected generation, the
+/// caller's required trust tier, the peer it syncs on, and whether it only checks.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct BundleStep<'a> {
+    pub(super) bundle: &'a str,
+    pub(super) version: Option<&'a str>,
+    pub(super) digest: Option<&'a str>,
+    pub(super) trust: Option<&'a str>,
+    pub(super) target_host: Option<&'a str>,
+    pub(super) dry_run: bool,
+}
+
 impl LiveConvergenceExecutor {
     pub(super) async fn sync_bundle_step(
         &self,
         ctx: &StepContext,
-        bundle: &str,
-        version: Option<&str>,
-        digest: Option<&str>,
-        target_host: Option<&str>,
-        dry_run: bool,
+        step: BundleStep<'_>,
     ) -> TargetOutcome {
+        let BundleStep {
+            bundle,
+            version,
+            digest,
+            trust,
+            target_host,
+            dry_run,
+        } = step;
         let label = version.unwrap_or("latest");
         let route = match target_host.map(str::trim).filter(|h| !h.is_empty()) {
             None => Route::Local,
@@ -49,6 +65,11 @@ impl LiveConvergenceExecutor {
         }
         if let Some(d) = digest {
             args.insert("digest".into(), json!(d));
+        }
+        // The capability that applies the bundle checks the requested tier against the
+        // host's configured one and refuses a conflict (`kernel.module.upgrade.v1`).
+        if let Some(t) = trust {
+            args.insert("trust".into(), json!(t));
         }
         if let Route::Peer { .. } = route {
             if dry_run {
@@ -73,6 +94,7 @@ impl LiveConvergenceExecutor {
                     "bundle": bundle,
                     "version": version,
                     "digest": digest,
+                    "trust_requested": trust,
                     "route": Route::Local.as_json(),
                     "dry_run": true,
                     "capability": upgrade,
