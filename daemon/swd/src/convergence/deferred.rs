@@ -82,13 +82,17 @@ pub enum Woke {
     Quarantined(String),
 }
 
-/// Shared convergence state: deferred offline targets and `fleet.converge.halted` evidence.
+/// Shared convergence state: deferred offline targets, `fleet.converge.halted` evidence, and
+/// the halts of runs stopped before they returned, which the daemon's reconnect watcher runs
+/// ([`ConvergenceState::run_pending_halts`]).
 #[derive(Debug, Default)]
 pub struct ConvergenceState {
     deferred: Mutex<BTreeMap<String, DeferredTarget>>,
     halted_evidence: Mutex<Vec<Value>>,
     evidence_path: Mutex<Option<PathBuf>>,
     deferred_path: Mutex<Option<PathBuf>>,
+    pending_halts: Mutex<Vec<StepContext>>,
+    halt_requested: tokio::sync::Notify,
 }
 
 impl ConvergenceState {
@@ -217,6 +221,39 @@ impl ConvergenceState {
             return self.persist(&guard);
         }
         Ok(())
+    }
+
+    /// Asks for `ctx`'s run to be halted: a run whose future was dropped before it returned
+    /// (the driver aborted or cancelled it) cannot await its own halt.
+    pub(crate) fn request_halt(&self, ctx: StepContext) {
+        self.pending_halts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(ctx);
+        self.halt_requested.notify_one();
+    }
+
+    /// Resolves once a halt was requested since the last [`Self::run_pending_halts`].
+    pub(crate) async fn halt_requested(&self) {
+        self.halt_requested.notified().await;
+    }
+
+    /// Halts every run whose halt was requested: its children still running are cancelled
+    /// and the activations it staged discarded. Answers the runs it halted.
+    pub async fn run_pending_halts(&self, executor: &dyn ConvergenceExecutor) -> Vec<String> {
+        let pending = std::mem::take(
+            &mut *self
+                .pending_halts
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+        let mut halted = Vec::new();
+        for ctx in pending {
+            let answer = executor.halt(&ctx).await;
+            tracing::warn!(run = %ctx.run, %answer, "fleet.converge: a run stopped before it returned was halted");
+            halted.push(ctx.run);
+        }
+        halted
     }
 
     pub fn halted_evidence(&self) -> Vec<Value> {

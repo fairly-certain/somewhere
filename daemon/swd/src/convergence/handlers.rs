@@ -103,6 +103,7 @@ pub(crate) struct HostUpgrade {
     quarantines: Arc<QuarantineStore>,
     clock: Arc<dyn Clock>,
     executor: Arc<dyn ConvergenceExecutor>,
+    state: Arc<ConvergenceState>,
 }
 
 impl Verb for HostUpgrade {
@@ -136,7 +137,7 @@ impl Execute for HostUpgrade {
                 .await
                 .with_channel(args.channel.clone())
                 .step(Self::NAME, 0);
-            let guard = HaltOnDrop::new(self.executor.clone(), ctx.clone(), None);
+            let guard = HaltOnDrop::new(self.executor.clone(), ctx.clone(), self.state.clone());
             let answer = within(self.clock.as_ref(), HOST_BOUND, async {
             let outcome = self
                 .executor
@@ -278,6 +279,7 @@ pub(crate) struct BundleSync {
     daemon: DaemonSlot,
     clock: Arc<dyn Clock>,
     executor: Arc<dyn ConvergenceExecutor>,
+    state: Arc<ConvergenceState>,
 }
 
 impl Verb for BundleSync {
@@ -302,7 +304,7 @@ impl Execute for BundleSync {
             let ctx = StepContext::of_call(&self.daemon, &call)
                 .await
                 .step(Self::NAME, 0);
-            let guard = HaltOnDrop::new(self.executor.clone(), ctx.clone(), None);
+            let guard = HaltOnDrop::new(self.executor.clone(), ctx.clone(), self.state.clone());
             let answer = within(self.clock.as_ref(), HOST_BOUND, async {
             match self
                 .executor
@@ -449,8 +451,7 @@ impl Execute for FleetConverge {
             if let Some(why) = self.executor.refuse_channel(&ctx) {
                 return Err(failed_err(reason::SW_CONVERGE_TARGET_UNSUPPORTED, why));
             }
-            let guard =
-                HaltOnDrop::new(self.executor.clone(), ctx.clone(), Some(self.state.clone()));
+            let guard = HaltOnDrop::new(self.executor.clone(), ctx.clone(), self.state.clone());
             let answer = within(self.clock.as_ref(), FLEET_BOUND, async {
             let report = execute_waves(
                 self.executor.as_ref(),
@@ -539,6 +540,7 @@ pub(super) fn register_all(
             quarantines: quarantines.clone(),
             clock: clock.clone(),
             executor: executor.clone(),
+            state: state.clone(),
         })),
         sw_core::DAEMON_PROVIDER,
     );
@@ -555,6 +557,7 @@ pub(super) fn register_all(
             daemon: daemon.clone(),
             clock: clock.clone(),
             executor: executor.clone(),
+            state: state.clone(),
         })),
         sw_core::DAEMON_PROVIDER,
     );

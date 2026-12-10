@@ -1,7 +1,8 @@
 //! What stops a convergence Operation from leaving children behind when it does not return
-//! normally: [`HaltOnDrop`], which halts the run when its future is dropped (the driver aborts
-//! an effect past its capability's bound, or cancels it), and [`within`], the run's own
-//! deadline inside that bound, so it halts and answers why before the driver gives up on it.
+//! normally: [`HaltOnDrop`], which asks for the run's halt when its future is dropped (the
+//! driver aborts an effect past its capability's bound, or cancels it), and [`within`], the
+//! run's own deadline inside that bound, so it halts and answers why before the driver gives
+//! up on it.
 
 use std::future::Future;
 use std::sync::Arc;
@@ -11,13 +12,14 @@ use sw_compute::Clock;
 
 use super::{ConvergenceExecutor, ConvergenceState, StepContext};
 
-/// Halts `ctx`'s run when dropped while armed: its children still running are cancelled
-/// (durably recorded, so a crash leaves them to the next start's recovery), the activations
-/// it staged are discarded, and its held deferrals dropped.
+/// Halts `ctx`'s run unless disarmed. Dropped while armed, it drops the run's held deferrals
+/// at once and queues its halt on the [`ConvergenceState`], which the daemon's reconnect
+/// watcher runs: its children still running are cancelled (each recorded durably, so a crash
+/// first leaves them to the next start's recovery) and the activations it staged discarded.
 pub(crate) struct HaltOnDrop {
     executor: Arc<dyn ConvergenceExecutor>,
     ctx: StepContext,
-    state: Option<Arc<ConvergenceState>>,
+    state: Arc<ConvergenceState>,
     armed: bool,
 }
 
@@ -25,7 +27,7 @@ impl HaltOnDrop {
     pub(crate) fn new(
         executor: Arc<dyn ConvergenceExecutor>,
         ctx: StepContext,
-        state: Option<Arc<ConvergenceState>>,
+        state: Arc<ConvergenceState>,
     ) -> Self {
         Self {
             executor,
@@ -40,14 +42,16 @@ impl HaltOnDrop {
         self.armed = false;
     }
 
+    fn discard_deferrals(&self) {
+        if let Err(e) = self.state.discard_run(&self.ctx.run) {
+            tracing::warn!(%e, "fleet.converge: a stopped run's deferrals were not discarded");
+        }
+    }
+
     /// Halts the run now, awaited, and disarms.
     pub(crate) async fn halt(mut self) -> serde_json::Value {
         self.armed = false;
-        if let Some(state) = &self.state
-            && let Err(e) = state.discard_run(&self.ctx.run)
-        {
-            tracing::warn!(%e, "fleet.converge: a stopped run's deferrals were not discarded");
-        }
+        self.discard_deferrals();
         self.executor.halt(&self.ctx).await
     }
 }
@@ -57,26 +61,8 @@ impl Drop for HaltOnDrop {
         if !self.armed {
             return;
         }
-        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-            tracing::warn!(run = %self.ctx.run, "fleet.converge: a dropped run could not be halted; the next start recovers its children");
-            return;
-        };
-        let executor = self.executor.clone();
-        let ctx = self.ctx.clone();
-        let state = self.state.clone();
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "debt(spawn): a dropped run's halt outlives the future that owned it; it only cancels and discards"
-        )]
-        runtime.spawn(async move {
-            if let Some(state) = &state
-                && let Err(e) = state.discard_run(&ctx.run)
-            {
-                tracing::warn!(%e, "fleet.converge: a dropped run's deferrals were not discarded");
-            }
-            let halted = executor.halt(&ctx).await;
-            tracing::warn!(run = %ctx.run, %halted, "fleet.converge: a run stopped before it returned was halted");
-        });
+        self.discard_deferrals();
+        self.state.request_halt(self.ctx.clone());
     }
 }
 
@@ -183,7 +169,7 @@ mod tests {
     }
 
     /// A run whose future is dropped mid-step (the driver's abort at its bound) is halted:
-    /// its children cancelled and its held deferrals dropped.
+    /// its held deferrals dropped at once, its children cancelled by the queued halt.
     #[tokio::test]
     async fn a_dropped_run_is_halted() {
         let halts = Arc::new(Halts::default());
@@ -191,36 +177,36 @@ mod tests {
         let ctx = test_context();
         state.defer(held(&ctx.run)).unwrap();
         let executor: Arc<dyn ConvergenceExecutor> = halts.clone();
-        let run = {
-            let executor = executor.clone();
-            let ctx = ctx.clone();
-            let state = state.clone();
-            async move {
-                let _guard = HaltOnDrop::new(executor.clone(), ctx.clone(), Some(state));
+        {
+            let run = async {
+                let _guard = HaltOnDrop::new(executor.clone(), ctx.clone(), state.clone());
                 executor
                     .upgrade_host(&ctx, "host-2", "v0.47.0", None, false)
                     .await
+            };
+            tokio::pin!(run);
+            // Polled once, so it stands inside its step, then dropped as the driver does.
+            tokio::select! {
+                biased;
+                _ = &mut run => panic!("the step never answers"),
+                () = std::future::ready(()) => {}
             }
-        };
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "debt(spawn): the test aborts the run as the driver does"
-        )]
-        let task = tokio::spawn(run);
-        tokio::task::yield_now().await;
-        task.abort();
-        let _ = task.await;
-        for _ in 0..10 {
-            tokio::task::yield_now().await;
         }
-        assert_eq!(*halts.0.lock().unwrap(), vec![ctx.run.clone()]);
         assert!(state.deferred_list().is_empty());
+        tokio::select! {
+            biased;
+            () = state.halt_requested() => {}
+            () = std::future::ready(()) => panic!("the halt was requested"),
+        }
+        assert_eq!(
+            state.run_pending_halts(executor.as_ref()).await,
+            vec![ctx.run.clone()]
+        );
+        assert_eq!(*halts.0.lock().unwrap(), vec![ctx.run.clone()]);
 
         // A run that returned on its own is not halted again.
-        let guard = HaltOnDrop::new(executor, ctx, None);
-        guard.disarm();
-        tokio::task::yield_now().await;
-        assert_eq!(halts.0.lock().unwrap().len(), 1);
+        HaltOnDrop::new(executor.clone(), ctx, state.clone()).disarm();
+        assert!(state.run_pending_halts(executor.as_ref()).await.is_empty());
     }
 
     #[tokio::test]

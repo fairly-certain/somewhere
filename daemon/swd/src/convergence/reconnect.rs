@@ -108,8 +108,17 @@ pub async fn run(hooks: ConvergenceHooks, daemon: Daemon) {
                 wake_waiting(&hooks, &state).await;
             }
         }
-        if changes.changed().await.is_err() || daemon.feed().is_closed() {
-            break;
+        // A run stopped before it returned (the driver aborted or cancelled it) queued its
+        // halt: it is run here, under this daemon-owned task.
+        tokio::select! {
+            changed = changes.changed() => {
+                if changed.is_err() || daemon.feed().is_closed() {
+                    break;
+                }
+            }
+            () = state.halt_requested() => {
+                state.run_pending_halts(hooks.executor.as_ref()).await;
+            }
         }
     }
 }
