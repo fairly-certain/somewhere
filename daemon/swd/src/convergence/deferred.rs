@@ -152,12 +152,31 @@ impl ConvergenceState {
         sw_store::durable::replace(&path, &bytes).map_err(|e| format!("{}: {e}", path.display()))
     }
 
+    /// Applies `change` to a copy of the deferred targets, writes the copy to disk when the
+    /// state is durable and `change` changed anything, and only then makes it the state: a
+    /// failed write leaves memory as the disk has it, so nothing becomes replayable (or is
+    /// dropped) in memory that a restart would not see.
+    fn commit(
+        &self,
+        change: impl FnOnce(&mut BTreeMap<String, DeferredTarget>) -> bool,
+    ) -> Result<(), String> {
+        let mut guard = self.deferred.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut next = guard.clone();
+        if !change(&mut next) {
+            return Ok(());
+        }
+        self.persist(&next)?;
+        *guard = next;
+        Ok(())
+    }
+
     /// Defers `item`, durably when the state is durable: an error means it would not
     /// survive a restart, which the caller reports rather than claiming the deferral.
     pub fn defer(&self, item: DeferredTarget) -> Result<(), String> {
-        let mut guard = self.deferred.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.insert(item.key.clone(), item);
-        self.persist(&guard)
+        self.commit(|deferred| {
+            deferred.insert(item.key.clone(), item);
+            true
+        })
     }
 
     pub fn deferred_list(&self) -> Vec<DeferredTarget> {
@@ -184,43 +203,40 @@ impl ConvergenceState {
         names
     }
 
-    /// Makes `run`'s held deferrals replayable, now that the run settled successfully.
+    /// Makes `run`'s held deferrals replayable, now that the run settled successfully. They
+    /// become replayable in memory only once that is on disk.
     pub fn publish_run(&self, run: &str) -> Result<(), String> {
-        let mut guard = self.deferred.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut changed = false;
-        for item in guard.values_mut().filter(|d| d.held && d.run == run) {
-            item.held = false;
-            changed = true;
-        }
-        if changed {
-            self.persist(&guard)
-        } else {
-            Ok(())
-        }
+        self.commit(|deferred| {
+            let mut changed = false;
+            for item in deferred.values_mut().filter(|d| d.held && d.run == run) {
+                item.held = false;
+                changed = true;
+            }
+            changed
+        })
     }
 
     /// Drops `run`'s held deferrals: the run halted, so nothing of it is replayed.
     pub fn discard_run(&self, run: &str) -> Result<(), String> {
-        let mut guard = self.deferred.lock().unwrap_or_else(PoisonError::into_inner);
-        let before = guard.len();
-        guard.retain(|_, d| !(d.held && d.run == run));
-        if guard.len() == before {
-            return Ok(());
-        }
-        self.persist(&guard)
+        self.commit(|deferred| {
+            let before = deferred.len();
+            deferred.retain(|_, d| !(d.held && d.run == run));
+            deferred.len() != before
+        })
     }
 
     /// Removes exactly the record that was replayed: the same key, run and deferral time, so
     /// a newer deferral written since is kept.
     fn settle(&self, replayed: &DeferredTarget) -> Result<(), String> {
-        let mut guard = self.deferred.lock().unwrap_or_else(PoisonError::into_inner);
-        if guard.get(&replayed.key).is_some_and(|held| {
-            held.run == replayed.run && held.deferred_at == replayed.deferred_at
-        }) {
-            guard.remove(&replayed.key);
-            return self.persist(&guard);
-        }
-        Ok(())
+        self.commit(|deferred| {
+            let same = deferred.get(&replayed.key).is_some_and(|held| {
+                held.run == replayed.run && held.deferred_at == replayed.deferred_at
+            });
+            if same {
+                deferred.remove(&replayed.key);
+            }
+            same
+        })
     }
 
     /// Asks for `ctx`'s run to be halted: a run whose future was dropped before it returned
@@ -785,5 +801,35 @@ mod tests {
         )]
         std::fs::create_dir_all(dir.path().join("deferred.json")).unwrap();
         assert!(state.defer(deferred("host-3", "v0.47.0", None)).is_err());
+        assert!(
+            state.deferred_list().is_empty(),
+            "a deferral not on disk is not in memory either"
+        );
+    }
+
+    #[test]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "tests: the deferral file is swapped for a directory to fail its write"
+    )]
+    fn a_publish_that_cannot_be_written_leaves_nothing_replayable_in_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = ConvergenceState::durable(dir.path()).unwrap();
+        let mut item = deferred("host-3", "v0.47.0", Some(test_context().persisted()));
+        item.held = true;
+        state.defer(item).unwrap();
+        assert!(
+            state.waiting_targets().is_empty(),
+            "held while the run runs"
+        );
+        let file = dir.path().join("deferred.json");
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir_all(&file).unwrap();
+        assert!(state.publish_run("op_test_run").is_err());
+        assert!(
+            state.waiting_targets().is_empty(),
+            "the failed publish made nothing replayable"
+        );
+        assert!(state.deferred_list()[0].held);
     }
 }

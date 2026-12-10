@@ -313,6 +313,15 @@ async fn trip_circuit_breaker(
     })
 }
 
+/// Drops the held deferrals of a run that fails after its waves, so none is left behind
+/// for a replay the run never released.
+fn abandon(state: &ConvergenceState, ctx: &StepContext, err: EffectError) -> EffectError {
+    if let Err(e) = state.discard_run(&ctx.run) {
+        tracing::warn!(%e, run = %ctx.run, "fleet.converge: a failed run's deferrals were not discarded");
+    }
+    err
+}
+
 /// Runs the five waves for `ctx`'s caller. This host is only staged during its wave; its
 /// detached activation is scheduled by the executor's finish once every other wave
 /// succeeded, so `swd` never restarts in the middle of the run.
@@ -389,7 +398,13 @@ pub(crate) async fn execute_waves(
             &format!("fleet converged to {}", plan.target_version),
             Some(&plan.target_version),
         )
-        .map_err(|e| failed_err(reason::SW_CONVERGE_HALTED, e.to_string()))?;
+        .map_err(|e| {
+            abandon(
+                state,
+                ctx,
+                failed_err(reason::SW_CONVERGE_HALTED, e.to_string()),
+            )
+        })?;
     let reload_count = reload_rows.len();
     let reload_values = reload_rows
         .into_iter()
@@ -403,19 +418,27 @@ pub(crate) async fn execute_waves(
         .and_then(serde_json::Value::as_bool)
         == Some(true)
     {
-        return Err(failed_err(
-            reason::SW_HOST_UPGRADE_FAILED,
-            format!(
-                "every wave converged, but this host's staged release could not be scheduled for activation: {activation}"
+        return Err(abandon(
+            state,
+            ctx,
+            failed_err(
+                reason::SW_HOST_UPGRADE_FAILED,
+                format!(
+                    "every wave converged, but this host's staged release could not be scheduled for activation: {activation}"
+                ),
             ),
         ));
     }
-    // The run settled successfully: its deferrals may now be replayed on reconnect.
+    // Every wave settled without error: only now may its deferrals be replayed on reconnect.
     state.publish_run(&ctx.run).map_err(|e| {
-        failed_err(
-            reason::SW_CONVERGE_STATE_UNWRITTEN,
-            format!(
-                "every wave converged, but its deferred targets were not published for wake on reconnect ({e}); converge them again"
+        abandon(
+            state,
+            ctx,
+            failed_err(
+                reason::SW_CONVERGE_STATE_UNWRITTEN,
+                format!(
+                    "every wave converged, but its deferred targets were not published for wake on reconnect ({e}); converge them again"
+                ),
             ),
         )
     })?;
