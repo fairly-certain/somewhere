@@ -163,15 +163,19 @@ var crateTargets = map[string]Target{
 	"sw-provider-firecracker": {Why: "the published clones the inventory leaves out (F128)",
 		Tests: [][]string{{"-p", "sw-provider-firecracker", "--test", "kind", "--", "published_clone_the_runtime_observes"}},
 		Live:  []string{"SOMEWHERE_FIRECRACKER_LIVE=1 make live-firecracker-kill"}},
-	"sw-contract":       {Make: []string{"rust-contract-check", "contract-check", "compat-check", "rust-boundary"}, Gates: true},
-	"sw-config":         {},
-	"sw-contract-gen":   {Make: []string{"rust-contract-check"}},
-	"sw-boundary":       {Make: []string{"rust-boundary"}},
-	"sw-conform":        {},
-	"sw-conformance":    {Kill: bundleRows},
-	"sw-client-core":    {Make: []string{"client-core", "compat-check"}},
-	"sw-guestd":         {Make: []string{"guestd-rust"}},
-	"sw-guest-protocol": {Make: []string{"guestd-rust"}},
+	"sw-contract":     {Make: []string{"rust-contract-check", "contract-check", "compat-check", "rust-boundary"}, Gates: true},
+	"sw-config":       {},
+	"sw-contract-gen": {Make: []string{"rust-contract-check"}},
+	"sw-boundary":     {Make: []string{"rust-boundary"}},
+	"sw-conform":      {},
+	"sw-conformance":  {Kill: bundleRows},
+	"sw-client-core":  {Make: []string{"client-core", "compat-check"}},
+	// The opt-in iroh WAN bridge and carrier: their own tests run when they change, and swd
+	// links the carrier only behind its iroh feature.
+	"sw-client-remote":   {},
+	"sw-federation-iroh": {},
+	"sw-guestd":          {Make: []string{"guestd-rust"}},
+	"sw-guest-protocol":  {Make: []string{"guestd-rust"}},
 	// The generated capability-name constants; targeted runs names-check for any change that
 	// reaches swd's registry too (namesReach).
 	"sw-names": {Make: []string{"names-check"}},

@@ -207,12 +207,13 @@ var (
 	reRustConstLiteral = regexp.MustCompile(`(?m)\bconst\s+([A-Z0-9_]+)\s*:\s*&(?:'static\s+)?str\s*=\s*"([a-z0-9][a-z0-9._-]+\.v[0-9]+)"`)
 	reRustVerbImplName = regexp.MustCompile(`(?s)impl\s+Verb\s+for\s+([A-Za-z0-9_]+)\s*\{[^}]*const\s+NAME\s*:\s*&'static\s+str\s*=\s*"([a-z0-9][a-z0-9._-]+\.v[0-9]+)"`)
 	reRustConstAlias   = regexp.MustCompile(`(?m)\bconst\s+([A-Z0-9_]+)\s*:\s*&str\s*=\s*([A-Za-z0-9_:]+)\s*;`)
-	reFollowBlock      = regexp.MustCompile(`(?s)composer\.follow\s*\(\s*StartRead\s*\{([^}]*)\}`)
-	reCapabilityExpr   = regexp.MustCompile(`capability\s*:\s*([^,\n]+)`)
-	reIdentArg         = regexp.MustCompile(`(?:CapabilityName::new|name)\s*\(\s*([A-Z0-9_]+)\s*\)`)
-	reOpPollBranch     = regexp.MustCompile(`matches!\s*\(\s*op\s*,\s*Op::([A-Za-z0-9_]+)\s*\)`)
-	reSpecTuple        = regexp.MustCompile(`(?s)\(\s*([A-Z0-9_]+)\s*,\s*Op::([A-Za-z0-9_]+)`)
-	reLetNameBinding   = regexp.MustCompile(`(?m)let\s+([a-z0-9_]+)\s*=\s*CapabilityName::new\s*\(\s*([A-Z0-9_]+)\s*\)`)
+	// composer.follow(StartRead { .. }) and composer.follow_in(context, StartRead { .. }).
+	reFollowBlock    = regexp.MustCompile(`(?s)composer\.follow(?:_in)?\s*\([^;{]*?StartRead\s*\{([^}]*)\}`)
+	reCapabilityExpr = regexp.MustCompile(`capability\s*:\s*([^,\n]+)`)
+	reIdentArg       = regexp.MustCompile(`(?:CapabilityName::new|name)\s*\(\s*([A-Z0-9_]+)\s*\)`)
+	reOpPollBranch   = regexp.MustCompile(`matches!\s*\(\s*op\s*,\s*Op::([A-Za-z0-9_]+)\s*\)`)
+	reSpecTuple      = regexp.MustCompile(`(?s)\(\s*([A-Z0-9_]+)\s*,\s*Op::([A-Za-z0-9_]+)`)
+	reLetNameBinding = regexp.MustCompile(`(?m)let\s+([a-z0-9_]+)\s*=\s*CapabilityName::new\s*\(\s*([A-Z0-9_]+)\s*\)`)
 )
 
 func loadRustGeneratedNames(t *testing.T, root string) map[string]string {
@@ -283,7 +284,7 @@ func extractRustRecurringCapabilities(path, src string, swNames map[string]strin
 				continue
 			}
 		}
-		if capName, ok := localVars[expr]; ok {
+		if capName, ok := localVars[strings.TrimSuffix(expr, ".clone()")]; ok {
 			found[capName] = true
 			continue
 		}
