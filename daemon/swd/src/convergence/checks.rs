@@ -90,3 +90,74 @@ pub(super) fn evidence<'v>(detail: &'v Value, member: &str) -> Option<&'v Value>
         .or_else(|| detail.pointer(&format!("/output/{member}")))
         .filter(|v| !v.is_null())
 }
+
+/// The trust tier a `bundle.sync.v1` step reports it applied, checked against the one the
+/// caller requested. A non-dry-run sync with a requested tier counts only when the applying
+/// capability (or the peer's receipt) explicitly names that same tier: an omitted tier is
+/// refused as a mismatched one is, so a peer that does not say what it applied never counts
+/// as synced. A dry run applies none.
+pub(super) fn applied_trust(
+    bundle: &str,
+    requested: Option<&str>,
+    detail: &Value,
+    dry_run: bool,
+) -> Result<Option<String>, EffectError> {
+    let applied = evidence(detail, "trust")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let Some(want) = requested.filter(|_| !dry_run) else {
+        return Ok(applied);
+    };
+    match applied.as_deref() {
+        Some(got) if got == want => Ok(applied),
+        Some(got) => Err(failed_err(
+            reason::SW_BUNDLE_SYNC_FAILED,
+            format!("bundle {bundle} was applied with trust {got}, not the requested {want}"),
+        )),
+        None => Err(failed_err(
+            reason::SW_BUNDLE_SYNC_FAILED,
+            format!(
+                "bundle {bundle}'s sync did not report the trust tier it applied, so the requested {want} is not verified; it does not count as synced"
+            ),
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn a_requested_trust_tier_must_be_reported_explicitly() {
+        let peer = |trust: Option<&str>| json!({"output": {"bundle": "acme", "trust": trust}});
+        let ok = applied_trust("acme", Some("trusted"), &peer(Some("trusted")), false);
+        assert_eq!(ok.unwrap().as_deref(), Some("trusted"));
+        let omitted = applied_trust("acme", Some("trusted"), &peer(None), false).unwrap_err();
+        assert_eq!(omitted.reason, reason::SW_BUNDLE_SYNC_FAILED);
+        assert!(
+            omitted.message.contains("did not report"),
+            "{}",
+            omitted.message
+        );
+        let mismatched =
+            applied_trust("acme", Some("trusted"), &peer(Some("untrusted")), false).unwrap_err();
+        assert!(
+            mismatched.message.contains("untrusted"),
+            "{}",
+            mismatched.message
+        );
+        // A dry run applies no tier, and a sync that requested none takes what it applied.
+        assert_eq!(
+            applied_trust("acme", Some("trusted"), &peer(None), true).unwrap(),
+            None
+        );
+        assert_eq!(
+            applied_trust("acme", None, &peer(Some("untrusted")), false)
+                .unwrap()
+                .as_deref(),
+            Some("untrusted")
+        );
+    }
+}

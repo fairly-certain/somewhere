@@ -13,7 +13,7 @@ use sw_kernel::{
     Receipt, SchemaDoc,
 };
 
-use super::checks::{ensure_enabled, ensure_not_quarantined, evidence};
+use super::checks::{applied_trust, ensure_enabled, ensure_not_quarantined, evidence};
 use super::describe::{describe_bundle_sync, describe_fleet_converge, describe_host_upgrade};
 use super::guard::{HaltOnDrop, within};
 use super::waves::{WavePlan, execute_waves};
@@ -306,75 +306,66 @@ impl Execute for BundleSync {
                 .step(Self::NAME, 0);
             let guard = HaltOnDrop::new(self.executor.clone(), ctx.clone(), self.state.clone());
             let answer = within(self.clock.as_ref(), HOST_BOUND, async {
-            match self
-                .executor
-                .sync_bundle(
-                    &ctx,
-                    &args.bundle,
-                    args.version.as_deref(),
-                    args.digest.as_deref(),
-                    args.trust.as_deref(),
-                    args.target_host.as_deref(),
-                    dry_run,
-                )
-                .await
-            {
-                TargetOutcome::Succeeded { detail } => {
-                    // The tier the applying capability reports it verified and applied; a dry
-                    // run applies none.
-                    let applied = evidence(&detail, "trust")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned);
-                    if let (Some(want), Some(got)) = (args.trust.as_deref(), applied.as_deref())
-                        && want != got
-                    {
-                        return Err(failed_err(
+                match self
+                    .executor
+                    .sync_bundle(
+                        &ctx,
+                        &args.bundle,
+                        args.version.as_deref(),
+                        args.digest.as_deref(),
+                        args.trust.as_deref(),
+                        args.target_host.as_deref(),
+                        dry_run,
+                    )
+                    .await
+                {
+                    TargetOutcome::Succeeded { detail } => {
+                        // The tier the applying capability reports it verified and applied, which
+                        // must be the requested one, named explicitly; a dry run applies none.
+                        let applied =
+                            applied_trust(&args.bundle, args.trust.as_deref(), &detail, dry_run)?;
+                        let now = self.clock.now();
+                        let row = json!({
+                            "key": format!("bundle:{}", args.bundle),
+                            "kind": "bundle_sync",
+                            "bundle": args.bundle,
+                            "version": args.version,
+                            "digest": args.digest,
+                            "trust": applied,
+                            "trust_requested": args.trust,
+                            "dry_run": dry_run,
+                            "updated_at": now,
+                        });
+                        let mut output = serde_json::Map::new();
+                        output.insert("bundle".into(), json!(args.bundle));
+                        output.insert("synced".into(), json!(!dry_run));
+                        output.insert("dry_run".into(), json!(dry_run));
+                        if let Some(t) = &applied {
+                            output.insert("trust".into(), json!(t));
+                        }
+                        output.insert("rows".into(), json!([row]));
+                        Ok(Receipt {
+                            provider: sw_core::DAEMON_PROVIDER.into(),
+                            native: detail,
+                            output,
+                            summary: format!("Synced bundle {}.", args.bundle),
+                            resource_generation: None,
+                        })
+                    }
+                    TargetOutcome::DeferredOffline { reason: why }
+                    | TargetOutcome::RetryableError { message: why, .. }
+                    | TargetOutcome::Failed { message: why, .. } => {
+                        // A child waiting on a person, or past its bound, is withdrawn.
+                        let halted = self.executor.halt(&ctx).await;
+                        Err(failed_err(
                             reason::SW_BUNDLE_SYNC_FAILED,
                             format!(
-                                "bundle {} was applied with trust {got}, not the requested {want}",
+                                "bundle {} sync failed: {why} (halted: {halted})",
                                 args.bundle
                             ),
-                        ));
+                        ))
                     }
-                    let now = self.clock.now();
-                    let row = json!({
-                        "key": format!("bundle:{}", args.bundle),
-                        "kind": "bundle_sync",
-                        "bundle": args.bundle,
-                        "version": args.version,
-                        "digest": args.digest,
-                        "trust": applied,
-                        "trust_requested": args.trust,
-                        "dry_run": dry_run,
-                        "updated_at": now,
-                    });
-                    let mut output = serde_json::Map::new();
-                    output.insert("bundle".into(), json!(args.bundle));
-                    output.insert("synced".into(), json!(!dry_run));
-                    output.insert("dry_run".into(), json!(dry_run));
-                    if let Some(t) = &applied {
-                        output.insert("trust".into(), json!(t));
-                    }
-                    output.insert("rows".into(), json!([row]));
-                    Ok(Receipt {
-                        provider: sw_core::DAEMON_PROVIDER.into(),
-                        native: detail,
-                        output,
-                        summary: format!("Synced bundle {}.", args.bundle),
-                        resource_generation: None,
-                    })
                 }
-                TargetOutcome::DeferredOffline { reason: why }
-                | TargetOutcome::RetryableError { message: why, .. }
-                | TargetOutcome::Failed { message: why, .. } => {
-                    // A child waiting on a person, or past its bound, is withdrawn.
-                    let halted = self.executor.halt(&ctx).await;
-                    Err(failed_err(
-                        reason::SW_BUNDLE_SYNC_FAILED,
-                        format!("bundle {} sync failed: {why} (halted: {halted})", args.bundle),
-                    ))
-                }
-            }
             })
             .await;
             match answer {
