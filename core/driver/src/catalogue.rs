@@ -116,6 +116,12 @@ impl Remote {
 /// A remote read in flight.
 pub type RemoteFuture<'a> = Pin<Box<dyn Future<Output = Option<Remote>> + Send + 'a>>;
 
+/// A lookup by key in flight: the Operation, as the contract writes it, that the owner
+/// admitted for the key; none when the owner answered that the key names none; a refusal
+/// when the owner could not be asked.
+pub type KeyedFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<Option<Value>, Refusal>> + Send + 'a>>;
+
 /// The other authorities this daemon replicates: their rows in the catalogue Views, and the
 /// raw output of the machines they own.
 pub trait Catalogue: Send + Sync + fmt::Debug {
@@ -175,6 +181,20 @@ pub trait Catalogue: Send + Sync + fmt::Debug {
     fn remote<'a>(&'a self, daemon: &'a Daemon, id: OperationId) -> RemoteFuture<'a> {
         let _ = (daemon, id);
         Box::pin(async { None })
+    }
+
+    /// The Operation `owner` admitted for `intent`'s key, parent, principal and Context, as
+    /// [`Catalogue::carry`] would have carried it there, found without carrying anything:
+    /// what a caller that lost the owner's answer cancels. A catalogue that carries nothing
+    /// knows none.
+    fn carried_at_owner<'a>(
+        &'a self,
+        daemon: &'a Daemon,
+        owner: &'a str,
+        intent: &'a Intent,
+    ) -> KeyedFuture<'a> {
+        let _ = (daemon, owner, intent);
+        Box::pin(async { Ok(None) })
     }
 }
 

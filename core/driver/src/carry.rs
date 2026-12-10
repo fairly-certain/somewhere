@@ -100,6 +100,23 @@ impl Daemon {
         self.shared.catalogue.clone()?.remote(self, id).await
     }
 
+    /// The Operation `owner` admitted for `intent`'s key, found without carrying anything
+    /// (crate::Catalogue::carried_at_owner): none when the owner names none, or when this
+    /// daemon carries nothing to another daemon.
+    pub async fn carried_at_owner(
+        &self,
+        owner: &str,
+        intent: &Intent,
+    ) -> Result<Option<Value>, CoreError> {
+        let Some(catalogue) = self.shared.catalogue.clone() else {
+            return Ok(None);
+        };
+        catalogue
+            .carried_at_owner(self, owner, intent)
+            .await
+            .map_err(|r| self.refused(r))
+    }
+
     /// The ceiling check of `intent` under its delegation here
     /// (sw_kernel::Kernel::ceiling_of).
     pub async fn ceiling_of(

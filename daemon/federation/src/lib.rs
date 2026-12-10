@@ -46,6 +46,7 @@ pub mod peer_evidence;
 pub mod peers;
 pub mod presleep;
 pub mod proxy;
+mod proxy_keyed;
 mod proxy_wire;
 pub mod reaper;
 pub mod rebuild;

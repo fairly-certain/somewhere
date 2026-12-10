@@ -104,7 +104,7 @@ fn core_refusal(error: &sw_core::CoreError) -> Refusal {
 }
 
 /// The refusal of a carry the owner did not answer: authority-unavailable, naming it.
-fn unanswered(owner: &str, capability: &str, error: &dyn std::fmt::Display) -> Refusal {
+pub(crate) fn unanswered(owner: &str, capability: &str, error: &dyn std::fmt::Display) -> Refusal {
     let mut r = refusal(
         Code::AuthorityUnavailable,
         reason::SW_RELAY_OWNER_UNAVAILABLE,
@@ -234,7 +234,11 @@ impl Federation {
     }
 
     /// The enrolled authority `owner` and the address it is reached at.
-    fn owner_peer(&self, owner: &str, capability: &str) -> Result<(Peer, String), Refusal> {
+    pub(crate) fn owner_peer(
+        &self,
+        owner: &str,
+        capability: &str,
+    ) -> Result<(Peer, String), Refusal> {
         let peer = self
             .links
             .peer(owner)
