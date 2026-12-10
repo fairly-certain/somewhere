@@ -403,18 +403,28 @@ impl ConvergenceState {
                 },
             };
             let woke = match outcome {
-                TargetOutcome::Succeeded { .. } => match self.settle(&item) {
-                    Ok(()) => {
-                        // Only this target's own staged activation starts: the rest of its
-                        // run, and its rollback records, are not this replay's.
-                        let finished = executor.finish_target(&ctx, target).await;
-                        tracing::info!(target_name, %finished, "fleet.converge: wake-on-reconnect replay finished");
-                        Woke::Converged
+                TargetOutcome::Succeeded { .. } => {
+                    // Only this target's own staged activation starts: the rest of its run,
+                    // and its rollback records, are not this replay's. The deferral is
+                    // removed only once that finished without failing.
+                    let finished = executor.finish_target(&ctx, target).await;
+                    if finished.get("activation_failed").and_then(Value::as_bool) == Some(true) {
+                        tracing::warn!(target_name, %finished, "fleet.converge: a wake-on-reconnect replay's activation failed");
+                        Woke::StillDeferred(format!(
+                            "converged, but its staged activation failed, so it stays deferred: {finished}"
+                        ))
+                    } else {
+                        match self.settle(&item) {
+                            Ok(()) => {
+                                tracing::info!(target_name, %finished, "fleet.converge: wake-on-reconnect replay finished");
+                                Woke::Converged
+                            }
+                            Err(e) => Woke::StillDeferred(format!(
+                                "converged, but the deferral record was not cleared: {e}"
+                            )),
+                        }
                     }
-                    Err(e) => Woke::StillDeferred(format!(
-                        "converged, but the deferral record was not cleared: {e}"
-                    )),
-                },
+                }
                 TargetOutcome::DeferredOffline { reason }
                 | TargetOutcome::RetryableError {
                     message: reason, ..
@@ -831,5 +841,28 @@ mod tests {
             "the failed publish made nothing replayable"
         );
         assert!(state.deferred_list()[0].held);
+    }
+
+    #[tokio::test]
+    async fn a_replay_whose_activation_fails_stays_deferred() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = ConvergenceState::new();
+        let mut item = deferred("local", "v0.47.0", Some(test_context().persisted()));
+        item.key = DeferredTarget::key_of("op_test_run", "hosts_bundles", "local");
+        state.defer(item).unwrap();
+        let w = crate::convergence::live::fakes::world_in(
+            FakeDispatch::default(),
+            Some(dir.path().to_path_buf()),
+        );
+        *w.launcher.fail.lock().unwrap() = true;
+        let woke = state
+            .wake_reconnected(&w.executor, &w.quarantines, "local")
+            .await;
+        assert!(
+            matches!(&woke[0].1, Woke::StillDeferred(why) if why.contains("activation failed")),
+            "{woke:?}"
+        );
+        assert_eq!(state.deferred_list().len(), 1, "the deferral is kept");
+        assert_eq!(state.waiting_targets(), vec!["local"]);
     }
 }
