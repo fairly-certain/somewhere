@@ -79,6 +79,9 @@ pub mod reason {
     /// gives no live health signal before the later waves would run.
     pub const SW_CONVERGE_LOCAL_CANARY_UNVERIFIED: Reason =
         Reason::new("SW_CONVERGE_LOCAL_CANARY_UNVERIFIED");
+    /// The canary's step succeeded, but its release was not verified active within the
+    /// settle wait, so the later waves are not released.
+    pub const SW_CONVERGE_CANARY_UNVERIFIED: Reason = Reason::new("SW_CONVERGE_CANARY_UNVERIFIED");
 }
 
 /// Result of dispatching one convergence target step.
@@ -187,6 +190,19 @@ pub trait ConvergenceExecutor: Send + Sync + std::fmt::Debug {
     fn activates_after_run<'a>(&'a self, host: &'a str) -> EffectFuture<'a, bool> {
         let _ = host;
         Box::pin(async { false })
+    }
+
+    /// Verifies that canary `host`, whose step succeeded with `detail`, runs the release
+    /// before later waves depend on it: the live executor accepts a receipt that says the
+    /// release is active, else waits a bounded time for the peer to advertise it, and fails
+    /// otherwise. A simulated executor has nothing more to check.
+    fn verify_canary<'a>(
+        &'a self,
+        host: &'a str,
+        detail: Value,
+    ) -> EffectFuture<'a, TargetOutcome> {
+        let _ = host;
+        Box::pin(async move { TargetOutcome::Succeeded { detail } })
     }
 
     /// Why the channel `ctx` follows cannot be converged (`local`, or a name `sw update`

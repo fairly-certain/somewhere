@@ -2,15 +2,22 @@
 //! [`super::activation`]), and a peer host is sent `host.upgrade.v1` as the caller, whose
 //! answer must carry live evidence.
 
+use jiff::SignedDuration;
 use serde_json::{Map, Value, json};
 use sw_kernel::Reason;
 
-use super::activation::{PendingActivation, STAGED};
+use super::activation::{ACTIVATED, PendingActivation, STAGED};
 use super::journal::{Applied, Change};
 use super::releases::{manifest_digest, manifest_identity, same_version};
 use super::updater::is_updater_channel;
+use super::wire::peer_release_digest;
 use super::{HostUpdateOutcome, HostUpdateRequest, LiveConvergenceExecutor, Route};
 use crate::convergence::{StepContext, TargetOutcome, reason};
+
+/// How long a peer canary may take to advertise its activated release before the later
+/// waves are refused: inside the run's bound, leaving room for the waves after it.
+pub(super) const CANARY_SETTLE: SignedDuration = SignedDuration::from_mins(3);
+const CANARY_POLL: SignedDuration = SignedDuration::from_secs(5);
 
 /// What the step verified about the release it staged.
 struct Staged {
@@ -269,6 +276,70 @@ impl LiveConvergenceExecutor {
             )
             .await;
         live_evidence(outcome, target, pinned)
+    }
+
+    /// A canary counts before the later waves only once its release is verified active: its
+    /// receipt says so (`upgraded`, or `activation: "activated"`), or, for a peer that only
+    /// scheduled its activation (`scheduled_detached`), its `peers` row advertises the staged
+    /// manifest digest as its running release within [`CANARY_SETTLE`]. Anything else fails
+    /// closed, so no later wave runs past a release nothing has run.
+    pub(super) async fn verify_canary_step(&self, host: &str, detail: Value) -> TargetOutcome {
+        let output = detail.get("output").unwrap_or(&detail);
+        if output.get("upgraded").and_then(Value::as_bool) == Some(true)
+            || output.get("activation").and_then(Value::as_str) == Some(ACTIVATED)
+        {
+            return TargetOutcome::Succeeded { detail };
+        }
+        let activation = output
+            .get("activation")
+            .and_then(Value::as_str)
+            .unwrap_or("none")
+            .to_owned();
+        let Some(digest) = output
+            .get("manifest_digest")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+        else {
+            return fail(
+                reason::SW_CONVERGE_CANARY_UNVERIFIED,
+                format!(
+                    "canary {host} answered activation {activation} without the manifest digest it staged, so its release cannot be verified active; the later waves were not run"
+                ),
+            );
+        };
+        let Some(Route::Peer { daemon }) = self.route(host).await else {
+            return fail(
+                reason::SW_CONVERGE_CANARY_UNVERIFIED,
+                format!(
+                    "canary {host} answered activation {activation} and is not an enrolled peer whose running release can be read; the later waves were not run"
+                ),
+            );
+        };
+        let start = self.clock.now();
+        let deadline = start.checked_add(CANARY_SETTLE).unwrap_or(start);
+        loop {
+            let rows = self.dispatch.view_rows("peers").await;
+            let running = peer_release_digest(&rows, &daemon);
+            if running
+                .as_deref()
+                .is_some_and(|d| d.eq_ignore_ascii_case(&digest))
+            {
+                let mut detail = detail;
+                if let Some(map) = detail.as_object_mut() {
+                    map.insert("canary_verified".into(), json!("peer_release_current"));
+                }
+                return TargetOutcome::Succeeded { detail };
+            }
+            if self.clock.now() >= deadline {
+                return fail(
+                    reason::SW_CONVERGE_CANARY_UNVERIFIED,
+                    format!(
+                        "canary {host} answered activation {activation}, and within {CANARY_SETTLE:#} its peer row did not advertise release {digest} as running (it advertises {running:?}); the later waves were not run"
+                    ),
+                );
+            }
+            self.clock.sleep(CANARY_POLL).await;
+        }
     }
 }
 

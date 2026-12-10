@@ -167,6 +167,11 @@ impl FleetDispatch for FakeDispatch {
                     .unwrap_or_else(|| json!(DIGEST));
                 output["executor"] = json!("live");
                 output["manifest_digest"] = digest;
+                // A live peer stages and schedules its activation; it is not yet running.
+                if output.get("dry_run").and_then(Value::as_bool) != Some(true) {
+                    output["upgraded"] = json!(false);
+                    output["activation"] = json!("scheduled_detached");
+                }
             }
             Dispatched::Succeeded { output }
         })

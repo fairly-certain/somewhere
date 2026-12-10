@@ -372,6 +372,14 @@ impl ConvergenceExecutor for LiveConvergenceExecutor {
         Box::pin(async move { matches!(self.route(host).await, Some(Route::Local)) })
     }
 
+    fn verify_canary<'a>(
+        &'a self,
+        host: &'a str,
+        detail: Value,
+    ) -> EffectFuture<'a, TargetOutcome> {
+        Box::pin(self.verify_canary_step(host, detail))
+    }
+
     fn refuse_channel(&self, ctx: &StepContext) -> Option<String> {
         match self.channel_for(ctx) {
             Ok(_) => None,

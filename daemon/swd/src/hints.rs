@@ -226,6 +226,10 @@ pub const HINTS: &[Hint] = &[
         "Read sw://views/peers for an enrolled peer to name as canary_host, or call host.upgrade.v1 for this host alone, then call fleet.converge.v1 again.",
     ),
     hint(
+        "SW_CONVERGE_CANARY_UNVERIFIED",
+        "Read sw://views/peers for the canary's release and sw://views/updates on the canary, then call fleet.converge.v1 again once it runs the release.",
+    ),
+    hint(
         "SW_CONVERGE_TARGET_UNSUPPORTED",
         "Read sw://views/machines for the target's owner and platform, then converge it from its owning host on a stable, beta or canary channel.",
     ),

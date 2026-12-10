@@ -163,7 +163,7 @@ async fn run_step(
     wave_idx: usize,
     target: &str,
     step: StepKind<'_>,
-) -> Result<(), EffectError> {
+) -> Result<Option<serde_json::Value>, EffectError> {
     let wave = WAVES[wave_idx];
     let plan = run.plan;
     let outcome = dispatch_with_backoff(run, wave, &step, &mut progress.retries_total).await;
@@ -175,7 +175,7 @@ async fn run_step(
                 status: "succeeded".into(),
                 detail: Some(detail.to_string()),
             });
-            return Ok(());
+            return Ok(Some(detail));
         }
         TargetOutcome::DeferredOffline { reason: why } if plan.defer_offline => {
             // Held until the run settles: no reconnect may replay it (or finish the run)
@@ -197,7 +197,7 @@ async fn run_step(
             match run.state.defer(item.clone()) {
                 Ok(()) => {
                     progress.deferred.push(item);
-                    return Ok(());
+                    return Ok(None);
                 }
                 Err(e) => format!(
                     "target {target} is offline and its deferral was not written durably ({e}), so it would not be woken after a restart"
@@ -209,7 +209,43 @@ async fn run_step(
             message
         }
     };
-    trip_circuit_breaker(run, progress, wave_idx, target, &why).await
+    trip_circuit_breaker(run, progress, wave_idx, target, &why)
+        .await
+        .map(|()| None)
+}
+
+/// Releases the later waves only past a canary whose release is verified active
+/// ([`ConvergenceExecutor::verify_canary`]); a canary deferred offline, or one that only
+/// scheduled its activation and never showed it running, halts the run at Wave 0.
+async fn verify_canary(
+    run: &Run<'_>,
+    progress: &Progress,
+    canary: &str,
+    detail: Option<serde_json::Value>,
+) -> Result<(), EffectError> {
+    let why = match detail {
+        None => format!(
+            "canary {canary} is offline and its step was deferred, so it cannot prove the release healthy before the later waves"
+        ),
+        Some(detail) => match run.executor.verify_canary(canary, detail).await {
+            TargetOutcome::Succeeded { .. } => return Ok(()),
+            TargetOutcome::DeferredOffline { reason: why } => {
+                format!("canary {canary} could not be verified: {why}")
+            }
+            TargetOutcome::Failed { message, .. }
+            | TargetOutcome::RetryableError { message, .. } => message,
+        },
+    };
+    trip_circuit_breaker(run, progress, 0, canary, &why).await
+}
+
+/// Whether any wave after the canary's would run: they must not advance past a canary whose
+/// release is not verified active.
+fn later_waves(plan: &WavePlan, canary: &str) -> bool {
+    !plan.gateways.is_empty()
+        || plan.hosts.iter().any(|h| h != canary)
+        || !plan.bundles.is_empty()
+        || !plan.sandboxes.is_empty()
 }
 
 async fn trip_circuit_breaker(
@@ -297,24 +333,24 @@ pub(crate) async fn execute_waves(
 
     // A canary that is only staged here gives no health signal before the later waves run:
     // they would advance past a release nothing has run yet.
-    if let Some(canary) = &plan.canary_host {
-        let later = !plan.gateways.is_empty()
-            || plan.hosts.iter().any(|h| h != canary)
-            || !plan.bundles.is_empty()
-            || !plan.sandboxes.is_empty();
-        if later && executor.activates_after_run(canary).await {
-            return Err(failed_err(
-                reason::SW_CONVERGE_LOCAL_CANARY_UNVERIFIED,
-                format!(
-                    "canary {canary} is this host, whose release activates only after the run returns, so it cannot prove the release healthy before the later waves; name an enrolled peer as canary_host, or converge this host alone first"
-                ),
-            ));
-        }
+    if let Some(canary) = &plan.canary_host
+        && later_waves(plan, canary)
+        && executor.activates_after_run(canary).await
+    {
+        return Err(failed_err(
+            reason::SW_CONVERGE_LOCAL_CANARY_UNVERIFIED,
+            format!(
+                "canary {canary} is this host, whose release activates only after the run returns, so it cannot prove the release healthy before the later waves; name an enrolled peer as canary_host, or converge this host alone first"
+            ),
+        ));
     }
 
-    // Wave 0: Canary host
+    // Wave 0: Canary host, verified active before any later wave runs.
     if let Some(canary) = &plan.canary_host {
-        run_step(&run, &mut p, 0, canary, StepKind::Host(canary)).await?;
+        let detail = run_step(&run, &mut p, 0, canary, StepKind::Host(canary)).await?;
+        if later_waves(plan, canary) {
+            verify_canary(&run, &p, canary, detail).await?;
+        }
     }
     p.waves_completed.push(WAVES[0].to_owned());
 
@@ -399,8 +435,8 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
-    use crate::convergence::live::Dispatched;
     use crate::convergence::live::fakes::{FakeDispatch, world};
+    use crate::convergence::live::{Dispatched, Route};
 
     #[tokio::test]
     async fn waves_defer_an_offline_peer_and_converge_it_on_reconnect() {
@@ -500,7 +536,12 @@ mod tests {
         .await
         .expect("this host alone converges");
         assert_eq!(report.activation["activation"], "scheduled_detached");
-        // A peer canary answers with live evidence before the later waves.
+        // A peer canary whose row advertises the staged release as running releases the
+        // later waves.
+        w.dispatch.views.lock().unwrap().insert(
+            "peers".into(),
+            vec![serde_json::json!({"daemon": "dmn_peer2", "release": {"version": "v0.47.0", "manifest_digest": crate::convergence::live::fakes::DIGEST}})],
+        );
         let mut peer_ctx = ctx.clone();
         peer_ctx.run = "op_peer_canary".into();
         execute_waves(
@@ -513,6 +554,69 @@ mod tests {
         )
         .await
         .expect("a peer canary is allowed");
+    }
+
+    #[tokio::test]
+    async fn a_peer_canary_only_scheduled_never_releases_the_later_waves() {
+        let w = world(
+            FakeDispatch::default()
+                .with_peer("host-2", "dmn_peer2")
+                .with_peer("host-3", "dmn_peer3"),
+        );
+        // The peer advertises its old release: its activation never showed it running.
+        w.dispatch.views.lock().unwrap().insert(
+            "peers".into(),
+            vec![serde_json::json!({"daemon": "dmn_peer2", "release": {"version": "v0.46.0", "manifest_digest": crate::convergence::live::fakes::OTHER}})],
+        );
+        let state = ConvergenceState::new();
+        let clients = Arc::new(ClientPresenceStore::new(sw_contract::CONTRACT_VERSION));
+        let plan = WavePlan {
+            target_version: "v0.47.0".into(),
+            manifest_digest: None,
+            canary_host: Some("host-2".into()),
+            gateways: Vec::new(),
+            hosts: vec!["host-2".into(), "host-3".into()],
+            bundles: Vec::new(),
+            sandboxes: Vec::new(),
+            batch_size: 2,
+            defer_offline: false,
+            max_retries: 0,
+        };
+        let clock: &dyn Clock = w.clock.as_ref();
+        let ctx = crate::convergence::context::test_context();
+        let run = execute_waves(&w.executor, &state, &clients, clock, &ctx, &plan);
+        let advance = async {
+            loop {
+                tokio::task::yield_now().await;
+                w.clock.advance(SignedDuration::from_secs(5));
+            }
+        };
+        let err = tokio::select! {
+            r = run => r.expect_err("an unverified canary halts the run"),
+            () = advance => unreachable!(),
+        };
+        assert_eq!(err.reason, reason::SW_CONVERGE_HALTED);
+        assert!(
+            err.message.contains("scheduled_detached"),
+            "{}",
+            err.message
+        );
+        let evidence = state.halted_evidence();
+        assert_eq!(evidence[0]["wave"], "canary");
+        assert_eq!(evidence[0]["failed_target"], "host-2");
+        let upgraded: Vec<_> = w
+            .dispatch
+            .calls_to(sw_names::HOST_UPGRADE_V1)
+            .into_iter()
+            .map(|c| c.route)
+            .collect();
+        assert_eq!(
+            upgraded,
+            vec![Route::Peer {
+                daemon: "dmn_peer2".into()
+            }],
+            "host-3 in Wave 2 never ran"
+        );
     }
 
     #[tokio::test]

@@ -52,6 +52,21 @@ pub(crate) fn resolve_in(rows: &[Value], target: &str) -> Option<Route> {
     None
 }
 
+/// The manifest digest of the release the `peers` row of `daemon` advertises as running,
+/// when it advertises one.
+pub(crate) fn peer_release_digest(rows: &[Value], daemon: &str) -> Option<String> {
+    rows.iter()
+        .map(|row| {
+            row.pointer("/current/peer")
+                .or_else(|| row.get("current"))
+                .unwrap_or(row)
+        })
+        .find(|peer| peer.get("daemon").and_then(Value::as_str) == Some(daemon))
+        .and_then(|peer| peer.pointer("/release/manifest_digest"))
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+}
+
 pub(crate) fn settled(read: &OperationRead) -> Option<Dispatched> {
     let OperationState::Settled(terminal) = &read.record.state else {
         return None;
