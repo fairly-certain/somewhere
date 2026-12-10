@@ -10,10 +10,13 @@
 //! own trust roots. A matching `sig_sha256` proves only that the signature file arrived intact.
 //!
 //! Rollout eligibility ([`UpdateClientCatalogEntry::in_rollout`]) follows the same rule as the
-//! daemon's `updates` View (`swd::updates::presence`): `required` always offers the release;
-//! otherwise an absent `rollout_percent` offers it to everyone, `0` to no one, `1..=100` to the
-//! clients whose stable FNV-1a bucket is below it, and a value over 100 is invalid and offers it
-//! to no one rather than to everyone.
+//! daemon's `updates` View (`swd::updates::presence`): a `rollout_percent` over 100 is invalid
+//! and offers the release to no one, `required` or not; otherwise `required` always offers it,
+//! an absent `rollout_percent` offers it to everyone, `0` to no one, and `1..=100` to the
+//! clients whose stable FNV-1a bucket is below it.
+//!
+//! A `<target>-sig` companion entry that is present but invalid refuses `<target>` itself, so
+//! a signed download never reads as an unsigned one.
 
 use std::collections::BTreeMap;
 
@@ -96,13 +99,69 @@ pub struct ClientDownload {
     pub signature_sha256: Option<String>,
 }
 
-/// Whether `url` is an `https://` URL with a host and no whitespace or control characters.
+/// Whether `url` is an `https://` URL with a real host: the scheme exactly `https://`, an
+/// authority with no userinfo, a host of DNS labels or a bracketed IPv6 literal, an optional
+/// port of 1 to 65535 digits' value, and no whitespace, control character or backslash
+/// anywhere. `https://:443/file`, `https://user@host/` and `https://host:/` are refused.
 pub(crate) fn is_https_url(url: &str) -> bool {
     let Some(rest) = url.strip_prefix("https://") else {
         return false;
     };
-    let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    !host.is_empty() && !url.chars().any(|c| c.is_whitespace() || c.is_control())
+    if url
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || c == '\\')
+    {
+        return false;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if authority.contains('@') {
+        return false;
+    }
+    let (host, port) = if let Some(literal) = authority.strip_prefix('[') {
+        let Some((inside, after)) = literal.split_once(']') else {
+            return false;
+        };
+        if inside.is_empty()
+            || !inside
+                .chars()
+                .all(|c| c.is_ascii_hexdigit() || c == ':' || c == '.')
+        {
+            return false;
+        }
+        match after {
+            "" => (inside, None),
+            port => match port.strip_prefix(':') {
+                Some(port) => (inside, Some(port)),
+                None => return false,
+            },
+        }
+    } else {
+        match authority.rsplit_once(':') {
+            Some((host, port)) => (host, Some(port)),
+            None => (authority, None),
+        }
+    };
+    if let Some(port) = port
+        && !(!port.is_empty()
+            && port.len() <= 5
+            && port.bytes().all(|b| b.is_ascii_digit())
+            && port.parse::<u32>().is_ok_and(|p| (1..=65_535).contains(&p)))
+    {
+        return false;
+    }
+    if authority.starts_with('[') {
+        return true;
+    }
+    !host.is_empty()
+        && host.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
 }
 
 /// Whether `digest` is a SHA-256 written as 64 lowercase hex digits.
@@ -176,10 +235,16 @@ impl UpdateClientCatalogEntry {
         })
     }
 
-    /// Whether `client_id` is offered this release. `required` always is; otherwise an
-    /// absent `rollout_percent` offers it to every client, `0` to none, `1..=100` to the clients
-    /// whose [`rollout_bucket`] is below it, and a value over 100 is invalid: none.
+    /// Whether `client_id` is offered this release. A `rollout_percent` over 100 is invalid
+    /// and offers it to no one, even a `required` release; otherwise `required` always is,
+    /// an absent `rollout_percent` offers it to every client, `0` to none, and `1..=100` to the
+    /// clients whose [`rollout_bucket`] is below it.
     pub fn in_rollout(&self, client_id: &str) -> bool {
+        // An invalid percentage is refused before `required` is read, as the daemon's check
+        // leaves such an entry out of its catalog whatever `required` says.
+        if self.rollout_percent.is_some_and(|p| p > 100) {
+            return false;
+        }
         if self.required == Some(true) {
             return true;
         }
@@ -208,16 +273,27 @@ where
     D: Deserializer<'de>,
 {
     let raw: Option<BTreeMap<String, Value>> = Option::deserialize(deserializer)?;
-    Ok(raw
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|(k, v)| {
-            serde_json::from_value::<UpdateClientTarget>(v)
-                .ok()
-                .filter(|t| t.validate().is_ok())
-                .map(|t| (k, t))
-        })
-        .collect())
+    let mut valid = BTreeMap::new();
+    let mut invalid = Vec::new();
+    for (key, value) in raw.unwrap_or_default() {
+        match serde_json::from_value::<UpdateClientTarget>(value)
+            .ok()
+            .filter(|t| t.validate().is_ok())
+        {
+            Some(target) => {
+                valid.insert(key, target);
+            }
+            None => invalid.push(key),
+        }
+    }
+    // A `<target>-sig` companion that is present but invalid refuses `<target>` too: dropping
+    // only the companion would make a signed download read as an unsigned one.
+    for key in invalid {
+        if let Some(base) = key.strip_suffix("-sig") {
+            valid.remove(base);
+        }
+    }
+    Ok(valid)
 }
 
 fn deserialize_https_or_none<'de, D>(
@@ -300,23 +376,23 @@ mod tests {
                 "sig-http": {"url": "https://example.invalid/d", "sha256": hex('a'), "sig_url": "http://example.invalid/d.sig", "sig_sha256": hex('b')},
                 "ok": {"url": "https://example.invalid/d", "sha256": hex('a')},
                 "ok-companion": {"url": "https://example.invalid/d", "sha256": hex('a')},
-                "ok-companion-sig": {"url": "http://example.invalid/d.sig", "sha256": hex('b')}
+                "ok-companion-sig": {"url": "http://example.invalid/d.sig", "sha256": hex('b')},
+                "unreadable-companion": {"url": "https://example.invalid/d", "sha256": hex('a')},
+                "unreadable-companion-sig": "not an object"
             }
         }))
         .unwrap();
         assert_eq!(entry.notes_url, None, "a non-https notes URL is dropped");
         assert_eq!(
             entry.targets.keys().collect::<Vec<_>>(),
-            vec!["ok", "ok-companion"],
-            "only fully valid targets are kept"
+            vec!["ok"],
+            "only fully valid targets whose companions are valid are kept"
         );
         assert!(entry.download("ok").is_some());
         assert!(entry.download("no-sha").is_none());
-        // A companion that is present but invalid was dropped as it was read, so the target
-        // carries no signature rather than an unchecked one.
-        let companion = entry.download("ok-companion").unwrap();
-        assert_eq!(companion.signature_url, None);
-        assert_eq!(companion.signature_sha256, None);
+        // A companion that is present but invalid refuses its target: it never reads as an
+        // unsigned download.
+        assert!(entry.download("ok-companion").is_none());
 
         // Built by hand past the reader, an invalid companion refuses the download.
         let mut by_hand = entry.clone();
@@ -338,6 +414,43 @@ mod tests {
             .unwrap_err()
             .contains("sha256")
         );
+    }
+
+    #[test]
+    fn a_url_needs_a_real_https_host_and_nothing_hidden_in_its_authority() {
+        for good in [
+            "https://example.invalid/d",
+            "https://example.invalid:8443/d?x=1#f",
+            "https://a-b.example.invalid",
+            "https://[2001:db8::1]:443/d",
+            "https://127.0.0.1/d",
+        ] {
+            assert!(is_https_url(good), "{good}");
+        }
+        for bad in [
+            "https://:443/file",
+            "https:///d",
+            "https://",
+            "https://user@example.invalid/d",
+            "https://user:pw@example.invalid/d",
+            "https://example.invalid:/d",
+            "https://example.invalid:0/d",
+            "https://example.invalid:65536/d",
+            "https://example.invalid:44a/d",
+            "https://exa mple.invalid/d",
+            "https://example.invalid/d\u{7}",
+            "https://example.invalid\\@evil.invalid/d",
+            "https://-bad.example.invalid/d",
+            "https://bad..example.invalid/d",
+            "https://[]/d",
+            "https://[::1/d",
+            "https://[::1]x/d",
+            "HTTPS://example.invalid/d",
+            "http://example.invalid/d",
+            "ftp://example.invalid/d",
+        ] {
+            assert!(!is_https_url(bad), "{bad}");
+        }
     }
 
     /// The precedence the daemon's `updates` View applies too
@@ -368,7 +481,8 @@ mod tests {
             (None, Some(101), false),
             (None, Some(u64::MAX), false),
             (Some(true), Some(0), true),
-            (Some(true), Some(101), true),
+            (Some(true), Some(101), false),
+            (Some(true), Some(u64::MAX), false),
             (Some(false), Some(0), false),
         ];
         for (required, percent, offered) in cases {

@@ -208,11 +208,14 @@ impl ClientPresenceStore {
 }
 
 /// Whether `client_id` is offered `release`, by the precedence `sw-client-core`'s
-/// `UpdateClientCatalogEntry::in_rollout` applies too: `required` always is; otherwise an
-/// absent `rollout_percent` offers it to every client, `0` to none, `1..=100` to the clients
-/// whose [`rollout_bucket`] is below it, and anything over 100 (which the check already
-/// leaves out of the catalog) to none.
+/// `UpdateClientCatalogEntry::in_rollout` applies too: a `rollout_percent` over 100 (which the
+/// check already leaves out of the catalog) is invalid and offers it to no one, `required` or
+/// not; otherwise `required` always is, an absent `rollout_percent` offers it to every client,
+/// `0` to none, and `1..=100` to the clients whose [`rollout_bucket`] is below it.
 pub(super) fn in_rollout(release: &ClientRelease, client_id: &str) -> bool {
+    if release.rollout_percent.is_some_and(|p| p > 100) {
+        return false;
+    }
     if release.required == Some(true) {
         return true;
     }
@@ -443,6 +446,7 @@ mod tests {
             (None, Some(100), true),
             (None, Some(101), false),
             (Some(true), Some(0), true),
+            (Some(true), Some(101), false),
             (Some(false), Some(0), false),
         ];
         for (required, percent, offered) in cases {

@@ -649,7 +649,7 @@ mod tests {
                 "windows-x64":{"url":"https://example.invalid/d-0.9.0-windows-x64.msi","sha256":"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"}
             }},
         "future-client":{"version":"1.0.0","targets":{}},
-        "over-rolled":{"version":"1.0.0","archive":"x.zip","archive_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","rollout_percent":140}
+        "over-rolled":{"version":"1.0.0","archive":"x.zip","archive_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","required":true,"rollout_percent":101}
     }}"#;
 
     // A multi-platform desktop client carries its per-platform targets, notes, required flag
