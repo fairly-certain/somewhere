@@ -78,10 +78,30 @@ async fn a_restart_finds_an_activation_verified_current_and_retires_its_records(
     let dir = tempfile::tempdir().unwrap();
     let run = ctx();
     let digest = launched_in(dir.path(), &run).await;
+    // Current, but the updater has not exited: its health gate may yet roll it back.
+    let log = dir.path().join("activation-op-test-run.log");
+    std::fs::write(&log, "switched current\nwaiting for daemon health\n").unwrap();
     let w = world_at(
         FakeDispatch::default(),
         Some(dir.path().to_path_buf()),
-        Some(digest),
+        Some(digest.clone()),
+    );
+    let pending = w.executor.pending_activation(&run.run, "local").unwrap();
+    assert_eq!(pending.state, SCHEDULED, "{pending:?}");
+    assert!(
+        w.executor
+            .journal
+            .get(&run.run, "canary", "local")
+            .is_some(),
+        "an unfinished activation keeps its rollback record"
+    );
+    drop(w);
+    // Current and the updater exited 0: activated, records retired.
+    std::fs::write(&log, "switched current\nhealthy\nsw-activate-exit 0\n").unwrap();
+    let w = world_at(
+        FakeDispatch::default(),
+        Some(dir.path().to_path_buf()),
+        Some(digest.clone()),
     );
     let pending = w.executor.pending_activation(&run.run, "local").unwrap();
     assert_eq!(pending.state, ACTIVATED, "{pending:?}");
