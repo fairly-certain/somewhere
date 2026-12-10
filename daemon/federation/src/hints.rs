@@ -161,4 +161,8 @@ pub const HINTS: &[Hint] = &[
         "SW_INGRESS_HOP_LIMIT",
         "Read the endpoints View for the machine's owning authority and open the peer tunnel directly against that authority.",
     ),
+    hint(
+        "SW_CLIENT_DEVICE_STORE",
+        "Check sw daemon status and the permissions of swd.client-devices.db beside swd.db, then retry the same call with the same key.",
+    ),
 ];

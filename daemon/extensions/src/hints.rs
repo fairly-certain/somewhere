@@ -145,4 +145,12 @@ pub const HINTS: &[Hint] = &[
         "SW_MODULE_UPGRADE_DRAIN_TIMEOUT",
         "Wait for in-flight operations to finish in the modules View, or raise drain_timeout_ms and retry the same call with the same key.",
     ),
+    hint(
+        "SW_BUNDLE_POINTER_INVALID",
+        "Read the modules View: the bundle's .current pointer is unreadable or dangling, so swd will not guess a generation; repoint or remove it, or install the bundle again with sw provider install.",
+    ),
+    hint(
+        "SW_EXTENSION_INSTALL",
+        "Read the modules View for the malformed install the message names; remove that bundle's directory beside config.toml and install it again with sw provider install.",
+    ),
 ];

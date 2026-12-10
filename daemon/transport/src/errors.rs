@@ -138,6 +138,30 @@ pub const HINTS: &[Hint] = &[
         "SW_TERMINAL_UNAVAILABLE",
         "Check sw daemon status and retry machine.exec.v1 once the daemon terminal hub is enabled.",
     ),
+    hint(
+        "SW_CLIENT_DEVICE_UNKNOWN",
+        "Read the client_devices View on the host for the enrolled device keys; the host's owner enrols this device over the local socket, then retry the same call with the same key.",
+    ),
+    hint(
+        "SW_CLIENT_DEVICE_REVOKED",
+        "Read the client_devices View on the host: its owner revoked this device, and only enrolling it again over the host's local socket restores it.",
+    ),
+    hint(
+        "SW_CLIENT_DEVICE_CONTEXT_FORBIDDEN",
+        "Read the client_devices View for the Contexts this device is enrolled for; call in one of them, or the host's owner enrols it again with the Context it needs.",
+    ),
+    hint(
+        "SW_CLIENT_DEVICE_FORBIDDEN",
+        "Only the socket's owner reaches this route, never a client device or a delegated run: the owner calls it on the host's local socket, and the client_devices View lists the enrolled devices.",
+    ),
+    hint(
+        "SW_CLIENT_DEVICE_INVALID",
+        "Read the client_devices View for the record the request conflicts with, fix the field the message names, then send the enrolment or revocation again.",
+    ),
+    hint(
+        "SW_CLIENT_DEVICE_UNSUPPORTED",
+        "This daemon has no client device store attached: read the daemon View for its build, and send the call to an swd that serves the client_devices View.",
+    ),
 ];
 
 /// `refusal` with its reason's next action when the site that raised it named none, from

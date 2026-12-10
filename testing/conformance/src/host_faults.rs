@@ -19,7 +19,7 @@ pub const DIGEST_REASON: &str = "SW_EXTENSION_DIGEST";
 /// The reason a start takes when a bundle's signature does not hold.
 pub const SIGNATURE_REASON: &str = "SW_EXTENSION_SIGNATURE";
 /// The reason an authoritative promotion takes when its signature does not hold.
-pub const PROMOTION_REASON: &str = "SW_PROMOTION_REFUSED";
+pub const PROMOTION_REASON: &str = "SW_MODULE_UPGRADE_PROMOTION_REFUSED";
 /// I1: how long a refused start, or a call to a bundle that cannot serve, may take.
 pub const FAST_REFUSAL: Duration = Duration::from_secs(1);
 /// How long a call may take to fail once its process is killed.
@@ -283,7 +283,7 @@ mod tests {
         assert!(check_signature_refusal(&one).is_err());
         let two = vec![
             refusal("SW_EXTENSION_SIGNATURE"),
-            refusal("SW_PROMOTION_REFUSED"),
+            refusal("SW_MODULE_UPGRADE_PROMOTION_REFUSED"),
         ];
         assert_eq!(check_signature_refusal(&two), Ok(()));
     }

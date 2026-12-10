@@ -313,6 +313,22 @@ pub const HINTS: &[Hint] = &[
         "SW_PEER_AMBIGUOUS",
         "Read the peers View for each enrolled peer's unique daemon ID and pass that daemon ID instead of a shared display name.",
     ),
+    hint(
+        "SW_DEVICE_REVERSE_CONTROL_ACTIVE",
+        "Read the peers View: that peer already controls this seat. Wait for its session to end, or share again with switch_direction set to take the seat over.",
+    ),
+    hint(
+        "SW_PEER_HELLO_ONLY",
+        "sw-hello/1 answers only GET /v1/peers/hello; send other peer calls over sw-peers/1 once the peers View shows the daemon enrolled.",
+    ),
+    hint(
+        "SW_PEER_OWNER_GRANT_REQUIRED",
+        "Read the peers View: this iroh peer has no tailnet login and no owner grant. The person enrols it over the tailnet with sw daemon enroll, then retry the same call with the same key.",
+    ),
+    hint(
+        "SW_TUNNEL_QUOTA_EXCEEDED",
+        "The peer already holds its most concurrent sw-peers/1 tunnel streams; retry the same call with the same key once one of them ends.",
+    ),
 ];
 
 /// Every reason list the composition adds beside the kernel's and core's, which `Composer`

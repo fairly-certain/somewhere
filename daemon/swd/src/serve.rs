@@ -1201,6 +1201,7 @@ mod next_actions {
     /// The forge commands a hint may name, each a top-level command of the Go CLI
     /// (`forge --help`); a hint names the person's command only where an agent cannot act.
     const COMMANDS: &[&str] = &[
+        "admin",
         "agent",
         "aws",
         "compute",
@@ -1219,8 +1220,17 @@ mod next_actions {
         "vpn",
     ];
 
-    /// Names that look like reasons and are not: the sweep's kill, which no shipped build has.
-    const NOT_REASONS: &[&str] = &["SW_KILLED"];
+    /// Names that look like reasons and are not: the sweep's kill, which no shipped build has,
+    /// and the environment variables swd reads.
+    const NOT_REASONS: &[&str] = &[
+        "SW_KILLED",
+        "SW_STATE_DIR",
+        "SW_IROH_BIND_ADDR",
+        "SW_IROH_ENABLE",
+        "SW_IROH_RELAYS",
+        "SW_IROH_RELAY_REGION",
+        "SW_IROH_RELAY_TOKEN",
+    ];
 
     /// The crates that answer no caller: the scenario runner and the boundary test.
     const NOT_SERVED: &[&str] = &["scenario", "boundary", "contract-gen"];
