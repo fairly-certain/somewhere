@@ -421,6 +421,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_pinned_run_never_sends_the_host_manifest_digest_to_a_bundle() {
+        use crate::convergence::live::fakes::{DIGEST, staged_digest};
+        let w = world(
+            FakeDispatch::default()
+                .with_peer("host-2", "dmn_peer2")
+                .with_capability(sw_names::KERNEL_MODULE_UPGRADE_V1),
+        );
+        let state = ConvergenceState::new();
+        let clients = Arc::new(ClientPresenceStore::new(sw_contract::CONTRACT_VERSION));
+        let pinned = staged_digest("v0.47.0", "beta");
+        let plan = WavePlan {
+            target_version: "v0.47.0".into(),
+            manifest_digest: Some(pinned.clone()),
+            canary_host: Some("local".into()),
+            gateways: Vec::new(),
+            hosts: Vec::new(),
+            bundles: vec!["acme-core".into()],
+            sandboxes: Vec::new(),
+            batch_size: 2,
+            defer_offline: false,
+            max_retries: 0,
+        };
+        let clock: &dyn Clock = w.clock.as_ref();
+        let ctx = crate::convergence::context::test_context();
+        let report = execute_waves(&w.executor, &state, &clients, clock, &ctx, &plan)
+            .await
+            .expect("converges");
+        let bundle = w.dispatch.calls_to(sw_names::KERNEL_MODULE_UPGRADE_V1);
+        assert_eq!(bundle.len(), 1);
+        assert!(
+            bundle[0].arguments.get("digest").is_none(),
+            "the host release digest is not a bundle generation: {}",
+            bundle[0].arguments
+        );
+        assert_ne!(pinned, DIGEST);
+        // The local canary was only staged, and its activation scheduled at the end.
+        assert_eq!(report.activation["activation"], "scheduled_detached");
+        assert_eq!(w.launcher.launched.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
     async fn a_failed_peer_wave_halts_quarantines_and_reports_why_it_cannot_roll_back() {
         let w = world(
             FakeDispatch::default()
