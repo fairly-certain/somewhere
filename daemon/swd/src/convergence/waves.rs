@@ -429,3 +429,105 @@ pub(crate) async fn execute_waves(
         reload_rows: reload_values,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::convergence::live::Dispatched;
+    use crate::convergence::live::fakes::{FakeDispatch, world};
+
+    #[tokio::test]
+    async fn waves_defer_an_offline_peer_and_converge_it_on_reconnect() {
+        let w = world(
+            FakeDispatch::default()
+                .with_peer("host-2", "dmn_peer2")
+                .with_peer("host-3", "dmn_peer3"),
+        );
+        w.dispatch.script(
+            sw_names::HOST_UPGRADE_V1,
+            "dmn_peer3",
+            vec![Dispatched::Unreachable {
+                message: "asleep".into(),
+            }],
+        );
+        let state = ConvergenceState::new();
+        let clients = Arc::new(ClientPresenceStore::new(sw_contract::CONTRACT_VERSION));
+        let plan = WavePlan {
+            target_version: "v0.47.0".into(),
+            manifest_digest: None,
+            canary_host: Some("local".into()),
+            gateways: Vec::new(),
+            hosts: vec!["host-2".into(), "host-3".into()],
+            bundles: Vec::new(),
+            sandboxes: Vec::new(),
+            batch_size: 2,
+            defer_offline: true,
+            max_retries: 0,
+        };
+        let clock: &dyn Clock = w.clock.as_ref();
+        let report = execute_waves(&w.executor, &state, &clients, clock, &plan)
+            .await
+            .expect("converges");
+        assert_eq!(report.waves_completed.len(), 5);
+        assert_eq!(report.converged_targets.len(), 2, "local canary and host-2");
+        assert_eq!(report.deferred_targets.len(), 1);
+        assert_eq!(report.deferred_targets[0].target, "host-3");
+        assert!(report.deferred_targets[0].wake_on_reconnect);
+
+        let woke = state.wake_reconnected(&w.executor, "host-3").await;
+        assert_eq!(woke, vec![("hosts_bundles:host-3".to_owned(), true)]);
+        assert!(state.deferred_list().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_failed_peer_wave_halts_quarantines_and_reports_why_it_cannot_roll_back() {
+        let w = world(
+            FakeDispatch::default()
+                .with_peer("host-2", "dmn_peer2")
+                .with_capability(sw_names::RELEASE_QUARANTINE_V1),
+        );
+        w.dispatch.script(
+            sw_names::HOST_UPGRADE_V1,
+            "dmn_peer2",
+            vec![Dispatched::Failed {
+                reason: "SW_UPDATE_HEALTH_GATE_FAILED".into(),
+                message: "swd did not answer /v1/health".into(),
+            }],
+        );
+        let state = ConvergenceState::new();
+        let clients = Arc::new(ClientPresenceStore::new(sw_contract::CONTRACT_VERSION));
+        let plan = WavePlan {
+            target_version: "v0.47.0".into(),
+            manifest_digest: None,
+            canary_host: Some("local".into()),
+            gateways: Vec::new(),
+            hosts: vec!["host-2".into()],
+            bundles: Vec::new(),
+            sandboxes: Vec::new(),
+            batch_size: 2,
+            defer_offline: false,
+            max_retries: 0,
+        };
+        let clock: &dyn Clock = w.clock.as_ref();
+        let err = execute_waves(&w.executor, &state, &clients, clock, &plan)
+            .await
+            .expect_err("halts");
+        assert_eq!(err.reason, reason::SW_CONVERGE_HALTED);
+        let evidence = state.halted_evidence();
+        assert_eq!(evidence.len(), 1);
+        assert_eq!(evidence[0]["failed_target"], "host-2");
+        assert_eq!(
+            evidence[0]["rollback_ok"], false,
+            "a peer cannot roll back remotely"
+        );
+        assert!(
+            evidence[0]["rollback_detail"]
+                .as_str()
+                .unwrap()
+                .contains("SW_CONVERGE_ROLLBACK_UNSUPPORTED")
+        );
+        assert!(w.quarantines.active("v0.47.0").is_some());
+    }
+}

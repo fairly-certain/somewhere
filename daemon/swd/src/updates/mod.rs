@@ -239,10 +239,79 @@ pub fn register(
     clock: Arc<dyn Clock>,
     follow: bool,
 ) -> Result<(), SwdError> {
-    register_with_hooks(composer, config, home, clock, follow, None)
+    register_with_hooks(
+        composer,
+        config,
+        home,
+        clock,
+        follow,
+        None,
+        Arc::new(crate::process::Runner),
+    )
 }
 
-/// [`register`] with optional injected convergence hooks.
+/// The convergence hooks a composition with no injected ones gets, by `updates` in
+/// `config.toml`:
+///
+/// - `experimental_convergence` unset or false: every convergence verb fails closed
+///   (`SW_CONVERGE_DISABLED`), whatever `live_convergence` says.
+/// - `experimental_convergence: true` alone: the simulated [`crate::convergence::DefaultConvergenceExecutor`],
+///   which changes nothing on any target.
+/// - both `experimental_convergence` and `live_convergence` true: the
+///   [`crate::convergence::live::LiveConvergenceExecutor`], which upgrades real targets.
+pub fn default_hooks(
+    composer: &Composer,
+    config: &Config,
+    home: &Path,
+    clock: Arc<dyn Clock>,
+    runner: Arc<dyn sw_compute::ProcessRunner>,
+) -> ConvergenceHooks {
+    use crate::convergence::live;
+
+    let quarantines = Arc::new(QuarantineStore::new());
+    let state = Arc::new(crate::convergence::ConvergenceState::new());
+    let experimental = config.updates.experimental_convergence();
+    if !config.updates.live_convergence() {
+        return ConvergenceHooks {
+            quarantines,
+            executor: Arc::new(crate::convergence::DefaultConvergenceExecutor {
+                experimental_enabled: experimental,
+            }),
+            state,
+        };
+    }
+    let mut local_names = vec!["local".to_owned(), crate::config::short_host_name()];
+    if let Some(name) = config.fleet.local_name.as_deref().map(str::trim)
+        && !name.is_empty()
+    {
+        local_names.push(name.to_owned());
+    }
+    let settings = live::LiveSettings {
+        local_names,
+        channel: config.updates.channel().ok().map(str::to_owned),
+        apply_daemon: true,
+    };
+    let dispatch = Arc::new(live::DaemonDispatch::new(composer.daemon(), clock.clone()));
+    let updater = Arc::new(live::ProcessHostUpdater::new(
+        runner,
+        live::ProcessHostUpdater::discover(home),
+    ));
+    let releases = Arc::new(live::StagedReleaseLocator::under(home));
+    ConvergenceHooks {
+        quarantines: quarantines.clone(),
+        executor: Arc::new(live::LiveConvergenceExecutor::new(
+            settings,
+            dispatch,
+            updater,
+            releases,
+            quarantines,
+            clock,
+        )),
+        state,
+    }
+}
+
+/// [`register`] with optional injected convergence hooks; none composes [`default_hooks`].
 pub fn register_with_hooks(
     composer: &mut Composer,
     config: &Config,
@@ -250,6 +319,7 @@ pub fn register_with_hooks(
     clock: Arc<dyn Clock>,
     follow: bool,
     hooks: Option<ConvergenceHooks>,
+    runner: Arc<dyn sw_compute::ProcessRunner>,
 ) -> Result<(), SwdError> {
     let settings = settings(config, follow)?;
     let manifest_url = config
@@ -262,13 +332,8 @@ pub fn register_with_hooks(
         .map(str::to_owned);
     let source: Arc<dyn UpdateSource> =
         Arc::new(LocalSource::under(home, manifest_url, Arc::new(HttpFetch)));
-    let hooks = hooks.unwrap_or_else(|| ConvergenceHooks {
-        quarantines: Arc::new(QuarantineStore::new()),
-        executor: Arc::new(crate::convergence::DefaultConvergenceExecutor {
-            experimental_enabled: config.updates.experimental_convergence(),
-        }),
-        state: Arc::new(crate::convergence::ConvergenceState::new()),
-    });
+    let hooks =
+        hooks.unwrap_or_else(|| default_hooks(composer, config, home, clock.clone(), runner));
     register_with_convergence(
         composer,
         settings,

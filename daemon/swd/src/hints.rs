@@ -190,6 +190,38 @@ pub const HINTS: &[Hint] = &[
         "Read sw://views/updates for the host upgrade failure and retry host.upgrade.v1 or run updates.gc.v1 if space is low.",
     ),
     hint(
+        "SW_CONVERGE_TARGET_UNKNOWN",
+        "Read sw://views/peers for the enrolled peers' names, then call fleet.converge.v1 again naming only them or this host.",
+    ),
+    hint(
+        "SW_CONVERGE_UNSUPPORTED",
+        "Read sw://views/registry for the upgrade capabilities this daemon registers, then call fleet.converge.v1 without that target.",
+    ),
+    hint(
+        "SW_CONVERGE_RELEASE_MISSING",
+        "Read sw://views/updates for the staged release, stage target_version with host.upgrade.v1 and dry_run, then call fleet.converge.v1 again.",
+    ),
+    hint(
+        "SW_CONVERGE_APPROVAL_REQUIRED",
+        "Read the decisions View for the waiting step, answer it with kernel.operation.answer.v1, then call fleet.converge.v1 again.",
+    ),
+    hint(
+        "SW_CONVERGE_DISPATCH_TIMEOUT",
+        "Read sw://views/updates and sw://views/peers for the slow target, then retry the same call with the same key.",
+    ),
+    hint(
+        "SW_CONVERGE_ROLLBACK_UNSUPPORTED",
+        "Read sw://views/updates for the quarantined release and the halted wave, then roll the named target back on its own host.",
+    ),
+    hint(
+        "SW_HOST_UPGRADE_DIGEST_MISMATCH",
+        "Read sw://views/updates for the release's manifest_digest, then call host.upgrade.v1 with that digest or quarantine it with release.quarantine.v1.",
+    ),
+    hint(
+        "SW_HOST_UPGRADE_DEFERRED",
+        "Read sw://views/updates for the pinned Operations, then retry the same call with the same key once they settle.",
+    ),
+    hint(
         "SW_BUNDLE_SYNC_FAILED",
         "Read sw://views/modules and sw://views/updates for the bundle sync failure, then retry bundle.sync.v1.",
     ),

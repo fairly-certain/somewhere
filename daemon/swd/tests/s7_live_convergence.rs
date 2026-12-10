@@ -1,0 +1,450 @@
+//! Phase 1B: the live convergence executor composed from configuration
+//! (`updates.experimental_convergence` and `updates.live_convergence` both true), with no
+//! injected hooks. Proves, on one composed daemon over a fake process runner:
+//!
+//! 1. `host.upgrade.v1` for this host runs `sw update --version <v> --output json
+//!    --wait-for-drain --apply-daemon`, and a dry run only `--stage-only`; neither runs `sudo`.
+//! 2. A host that is neither this one nor an enrolled peer fails `SW_HOST_UPGRADE_FAILED`
+//!    naming `SW_CONVERGE_TARGET_UNKNOWN`'s cause, and the updater never runs.
+//! 3. `bundle.sync.v1` dispatches a real nested `kernel.module.upgrade.v1` Operation on the same
+//!    daemon, whose own failure comes back through the convergence verb.
+//! 4. `fleet.converge.v1` with a sandbox whose release is not staged halts at Wave 3, records
+//!    `fleet.converge.halted` evidence, and the rollback quarantines the release in the
+//!    `updates` View through a nested `release.quarantine.v1`.
+//! 5. `live_convergence` without `experimental_convergence` still fails closed.
+#![allow(
+    clippy::disallowed_methods,
+    reason = "tests: the ast-grep rule no-real-time-in-tests holds them to the time rule"
+)]
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+
+use jiff::{SignedDuration, Timestamp};
+use serde_json::{Value, json};
+use sw_compute::{Clock, ManualClock, ProcessError, ProcessOutput, ProcessRequest, ProcessRunner};
+use sw_core::driver::{self, Open, Started};
+use sw_core::{DriverConfig, OperationRead};
+use sw_kernel::policy::{Layer, Policy, Saved};
+use sw_kernel::{
+    Body, CapabilityName, EffectFuture, Intent, IntentKey, KernelConfig, OperationState, Principal,
+    RngIds, Terminal, TerminalKind, ViewRequest,
+};
+use sw_names as names;
+
+fn t0() -> Timestamp {
+    Timestamp::from_second(1_795_000_000).expect("valid timestamp")
+}
+
+fn allow_all_policy() -> Policy {
+    let layer = Layer::parse(
+        "default",
+        "layer: default\nversion: 1\nstatements:\n  - {id: allow-all, when: {action: ['*']}, effect: allow}\n",
+    )
+    .expect("parse layer");
+    Policy {
+        layers: vec![layer],
+        ceilings: BTreeMap::new(),
+        saved: Saved::new("test", Vec::new()).expect("saved"),
+        evaluator: sw_digest::digest(r#"{"evaluator":"s7-live-test"}"#).expect("digest"),
+    }
+}
+
+/// Answers `sw update` and `sw rollback` as the Go updater would; refuses anything else.
+#[derive(Debug, Default)]
+struct FakeUpdaterRunner {
+    seen: Mutex<Vec<ProcessRequest>>,
+}
+
+impl FakeUpdaterRunner {
+    fn updater_calls(&self) -> Vec<Vec<String>> {
+        self.seen
+            .lock()
+            .expect("lock")
+            .iter()
+            .filter(|r| r.program.ends_with("sw"))
+            .map(|r| r.args.clone())
+            .collect()
+    }
+}
+
+impl ProcessRunner for FakeUpdaterRunner {
+    fn run(
+        &self,
+        request: ProcessRequest,
+    ) -> EffectFuture<'_, Result<ProcessOutput, ProcessError>> {
+        let is_updater = request.program.ends_with("sw");
+        let args = request.args.clone();
+        self.seen.lock().expect("lock").push(request);
+        Box::pin(async move {
+            if !is_updater {
+                return Err(ProcessError::Spawn {
+                    program: "fake".into(),
+                    message: "no such program in this test".into(),
+                });
+            }
+            let version = args
+                .iter()
+                .position(|a| a == "--version")
+                .and_then(|i| args.get(i + 1))
+                .cloned()
+                .unwrap_or_default();
+            let stdout = json!({
+                "version": version,
+                "active_path": "/fake/.local/bin/sw",
+                "manifest_digest": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+                "staged": args.iter().any(|a| a == "--stage-only"),
+            });
+            Ok(ProcessOutput {
+                status: 0,
+                stdout: stdout.to_string().into_bytes(),
+                stderr: Vec::new(),
+                truncated: 0,
+            })
+        })
+    }
+}
+
+struct LiveExtras {
+    runner: Arc<FakeUpdaterRunner>,
+}
+
+impl swd::serve::Extras for LiveExtras {
+    fn command(&self) -> &'static str {
+        "forged"
+    }
+    fn follow_mirrors(&self) -> bool {
+        false
+    }
+    fn follow_vpn(&self, _: bool) -> bool {
+        false
+    }
+    fn observe_accounts_at_start(&self) -> bool {
+        false
+    }
+    fn follow_aws_session(&self, _: bool) -> bool {
+        false
+    }
+    fn vpn_family(&self) -> bool {
+        false
+    }
+    fn serve_web_proxy(&self) -> bool {
+        false
+    }
+    fn process_runner(&self) -> Arc<dyn ProcessRunner> {
+        self.runner.clone()
+    }
+}
+
+struct Daemon {
+    started: Started,
+    clock: Arc<ManualClock>,
+    runner: Arc<FakeUpdaterRunner>,
+    _dir: tempfile::TempDir,
+}
+
+async fn compose(name: &str, seed: u64, updates_yaml: &str) -> Daemon {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let home = dir.path().join(name);
+    let config_dir = home.join(".config").join("somewhere");
+    let state_dir = home.join(".local").join("state").join("somewhere");
+    let bin_dir = home.join(".local").join("bin");
+    for d in [&config_dir, &state_dir, &bin_dir] {
+        std::fs::create_dir_all(d).expect("dir");
+    }
+    // The updater the live executor discovers: ~/.local/bin/sw.
+    std::fs::write(bin_dir.join("sw"), "#!/bin/sh\n").expect("sw");
+    let config_path = config_dir.join("forge.yaml");
+    std::fs::write(
+        &config_path,
+        format!("fleet:\n  local_name: {name}\n{updates_yaml}"),
+    )
+    .expect("write cfg");
+    let config = swd::config::load(&config_path).expect("load cfg");
+    let paths = swd::serve::Paths {
+        home: home.clone(),
+        config: config_path,
+        store: state_dir.join("swd.db"),
+        state: state_dir.clone(),
+        socket: state_dir.join("forged.sock"),
+        control: None,
+    };
+    let clock = Arc::new(ManualClock::new(t0()));
+    let dyn_clock: Arc<dyn Clock> = clock.clone();
+    let runner = Arc::new(FakeUpdaterRunner::default());
+    let composed = swd::serve::compose_offline(
+        &LiveExtras {
+            runner: runner.clone(),
+        },
+        &dyn_clock,
+        &config,
+        &paths,
+        swd::readiness::Running {
+            activated: false,
+            schedules: false,
+        },
+    )
+    .expect("compose_offline");
+    let started = driver::open(
+        &composed.composition,
+        Open {
+            path: &paths.store,
+            policy: allow_all_policy(),
+            kernel: KernelConfig::default(),
+            ids: Box::new(RngIds::seeded(seed)),
+            clock: dyn_clock,
+            runtime: tokio::runtime::Handle::current(),
+            driver: DriverConfig::default(),
+        },
+    )
+    .expect("open driver");
+    Daemon {
+        started,
+        clock,
+        runner,
+        _dir: dir,
+    }
+}
+
+impl Daemon {
+    async fn submit(
+        &self,
+        cap: &str,
+        key: &str,
+        arguments: Value,
+    ) -> (TerminalKind, Option<String>, OperationRead) {
+        let accepted = self
+            .started
+            .daemon
+            .submit(Intent {
+                principal: Principal::Person("example@local".into()),
+                delegation: None,
+                parent: None,
+                key: IntentKey::new(key).expect("key"),
+                capability: CapabilityName::new(cap).expect("cap"),
+                arguments,
+                expires: None,
+                preconditions: Vec::new(),
+                context: Default::default(),
+            })
+            .await
+            .expect("submit");
+        let op_id = accepted.operation();
+        for _ in 0..40_000 {
+            if let Some(op) = self.started.daemon.operation(op_id).await.expect("op")
+                && let OperationState::Settled(terminal) = &op.record.state
+            {
+                let reason = match terminal {
+                    Terminal::Failed(r) | Terminal::Faulted(r) => Some(r.to_string()),
+                    _ => None,
+                };
+                return (terminal.kind(), reason, op);
+            }
+            self.clock.advance(SignedDuration::from_millis(50));
+            tokio::task::yield_now().await;
+        }
+        panic!("operation {op_id} never settled");
+    }
+
+    async fn rows(&self, view: &str) -> Vec<Value> {
+        self.started
+            .daemon
+            .catalogue_view(ViewRequest {
+                view: view.to_owned(),
+                ..ViewRequest::default()
+            })
+            .await
+            .expect("view")
+            .rows
+            .into_iter()
+            .map(|row| row.get("current").cloned().unwrap_or(row))
+            .collect()
+    }
+}
+
+fn error_message(op: &OperationRead) -> String {
+    op.journal
+        .iter()
+        .rev()
+        .find_map(|e| match &e.body {
+            Body::Result(r) => r.error.as_ref().map(|e| e.message.clone()),
+            _ => None,
+        })
+        .unwrap_or_default()
+}
+
+fn output(op: &OperationRead) -> serde_json::Map<String, Value> {
+    op.journal
+        .iter()
+        .rev()
+        .find_map(|e| match &e.body {
+            Body::Result(r) => Some(r.output.clone()),
+            _ => None,
+        })
+        .unwrap_or_default()
+}
+
+const LIVE: &str = "updates:\n  experimental_convergence: true\n  live_convergence: true\n";
+
+#[tokio::test]
+async fn live_host_upgrade_runs_the_host_updater_for_this_host_only() {
+    let d = compose("live-host", 901, LIVE).await;
+
+    let (kind, reason, op) = d
+        .submit(
+            names::HOST_UPGRADE_V1,
+            "live-host-dry",
+            json!({"target_version": "v0.47.0", "host": "live-host", "dry_run": true}),
+        )
+        .await;
+    assert_eq!(
+        kind,
+        TerminalKind::Succeeded,
+        "{reason:?}: {}",
+        error_message(&op)
+    );
+    assert_eq!(output(&op)["upgraded"], json!(false));
+
+    let (kind, reason, op) = d
+        .submit(
+            names::HOST_UPGRADE_V1,
+            "live-host-apply",
+            json!({"target_version": "v0.47.0", "host": "local"}),
+        )
+        .await;
+    assert_eq!(
+        kind,
+        TerminalKind::Succeeded,
+        "{reason:?}: {}",
+        error_message(&op)
+    );
+    assert_eq!(output(&op)["upgraded"], json!(true));
+
+    let calls = d.runner.updater_calls();
+    assert_eq!(
+        calls,
+        vec![
+            vec![
+                "update",
+                "--version",
+                "v0.47.0",
+                "--output",
+                "json",
+                "--stage-only",
+                "--channel",
+                "stable"
+            ],
+            vec![
+                "update",
+                "--version",
+                "v0.47.0",
+                "--output",
+                "json",
+                "--wait-for-drain",
+                "--apply-daemon",
+                "--channel",
+                "stable"
+            ],
+        ]
+    );
+    assert!(calls.iter().flatten().all(|a| a != "sudo"));
+
+    let (kind, reason, op) = d
+        .submit(
+            names::HOST_UPGRADE_V1,
+            "live-host-ghost",
+            json!({"target_version": "v0.47.0", "host": "ghost-host"}),
+        )
+        .await;
+    assert_eq!(kind, TerminalKind::Failed);
+    assert_eq!(reason.as_deref(), Some("SW_HOST_UPGRADE_FAILED"));
+    assert!(
+        error_message(&op).contains("neither this host nor an enrolled peer"),
+        "{}",
+        error_message(&op)
+    );
+    assert_eq!(
+        d.runner.updater_calls().len(),
+        2,
+        "an unknown host never runs the updater"
+    );
+}
+
+#[tokio::test]
+async fn live_bundle_sync_dispatches_a_nested_kernel_module_upgrade() {
+    let d = compose("live-bundle", 902, LIVE).await;
+    let (kind, reason, op) = d
+        .submit(
+            names::BUNDLE_SYNC_V1,
+            "live-bundle-sync",
+            json!({"bundle": "acme-core", "version": "1.2.0"}),
+        )
+        .await;
+    // No registry serves acme-core here, so the nested upgrade fails, and its failure comes
+    // back through bundle.sync.v1: the dispatch reached the real capability and settled.
+    assert_eq!(kind, TerminalKind::Failed);
+    assert_eq!(reason.as_deref(), Some("SW_BUNDLE_SYNC_FAILED"));
+    let message = error_message(&op);
+    assert!(
+        message.contains(names::KERNEL_MODULE_UPGRADE_V1),
+        "the nested capability is named: {message}"
+    );
+    assert!(d.runner.updater_calls().is_empty());
+}
+
+#[tokio::test]
+async fn live_fleet_converge_halts_on_an_unstaged_sandbox_and_quarantines_the_release() {
+    let d = compose("live-fleet", 903, LIVE).await;
+    let (kind, reason, op) = d
+        .submit(
+            names::FLEET_CONVERGE_V1,
+            "live-fleet-converge",
+            json!({
+                "target_version": "v0.47.0",
+                "canary_host": "local",
+                "sandboxes": ["fake/sb-1"],
+            }),
+        )
+        .await;
+    assert_eq!(kind, TerminalKind::Failed, "{}", error_message(&op));
+    assert_eq!(reason.as_deref(), Some("SW_CONVERGE_HALTED"));
+    let message = error_message(&op);
+    assert!(message.contains("wave 3 (sandboxes)"), "{message}");
+    assert!(message.contains("not staged"), "{message}");
+
+    // The canary upgraded through the updater before the sandbox wave halted.
+    assert_eq!(d.runner.updater_calls().len(), 1);
+
+    let rows = d.rows("updates").await;
+    let quarantine = rows
+        .iter()
+        .find(|r| r.get("key").and_then(Value::as_str) == Some("quarantine:v0.47.0"))
+        .unwrap_or_else(|| panic!("quarantine row folded by the rollback: {rows:?}"));
+    assert_eq!(quarantine["quarantined"], json!(true));
+
+    // The quarantine now refuses another attempt at the same release.
+    let (kind, reason, _) = d
+        .submit(
+            names::FLEET_CONVERGE_V1,
+            "live-fleet-converge-again",
+            json!({"target_version": "v0.47.0", "canary_host": "local"}),
+        )
+        .await;
+    assert_eq!(kind, TerminalKind::Failed);
+    assert_eq!(reason.as_deref(), Some("SW_RELEASE_QUARANTINED"));
+}
+
+#[tokio::test]
+async fn live_convergence_alone_still_fails_closed() {
+    let d = compose("live-alone", 904, "updates:\n  live_convergence: true\n").await;
+    let (kind, reason, _) = d
+        .submit(
+            names::HOST_UPGRADE_V1,
+            "live-alone-host",
+            json!({"target_version": "v0.47.0", "host": "local"}),
+        )
+        .await;
+    assert_eq!(kind, TerminalKind::Failed);
+    assert_eq!(reason.as_deref(), Some("SW_CONVERGE_DISABLED"));
+    assert!(d.runner.updater_calls().is_empty());
+}

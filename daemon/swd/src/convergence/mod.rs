@@ -4,6 +4,7 @@
 //! auto-rollback with verbatim `fleet.converge.halted` evidence & notification.
 
 pub mod handlers;
+pub mod live;
 pub mod waves;
 
 use std::collections::BTreeMap;
@@ -40,6 +41,24 @@ pub mod reason {
     pub const SW_CONVERGE_DISABLED: Reason = Reason::new("SW_CONVERGE_DISABLED");
     pub const SW_HOST_UPGRADE_FAILED: Reason = Reason::new("SW_HOST_UPGRADE_FAILED");
     pub const SW_BUNDLE_SYNC_FAILED: Reason = Reason::new("SW_BUNDLE_SYNC_FAILED");
+    /// A target is neither this host nor an enrolled peer.
+    pub const SW_CONVERGE_TARGET_UNKNOWN: Reason = Reason::new("SW_CONVERGE_TARGET_UNKNOWN");
+    /// No capability on this daemon can converge the target.
+    pub const SW_CONVERGE_UNSUPPORTED: Reason = Reason::new("SW_CONVERGE_UNSUPPORTED");
+    /// The release's signed manifest or guest agent is not staged on this host.
+    pub const SW_CONVERGE_RELEASE_MISSING: Reason = Reason::new("SW_CONVERGE_RELEASE_MISSING");
+    /// A dispatched step waits on a person's decision.
+    pub const SW_CONVERGE_APPROVAL_REQUIRED: Reason = Reason::new("SW_CONVERGE_APPROVAL_REQUIRED");
+    /// A dispatched step did not settle within the executor's bound.
+    pub const SW_CONVERGE_DISPATCH_TIMEOUT: Reason = Reason::new("SW_CONVERGE_DISPATCH_TIMEOUT");
+    /// A target cannot roll back by itself; its release stays quarantined.
+    pub const SW_CONVERGE_ROLLBACK_UNSUPPORTED: Reason =
+        Reason::new("SW_CONVERGE_ROLLBACK_UNSUPPORTED");
+    /// The staged or applied release's manifest digest is not the pinned one.
+    pub const SW_HOST_UPGRADE_DIGEST_MISMATCH: Reason =
+        Reason::new("SW_HOST_UPGRADE_DIGEST_MISMATCH");
+    /// The host updater staged the release and deferred applying it.
+    pub const SW_HOST_UPGRADE_DEFERRED: Reason = Reason::new("SW_HOST_UPGRADE_DEFERRED");
 }
 
 /// Result of dispatching one convergence target step.

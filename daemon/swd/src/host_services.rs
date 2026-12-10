@@ -117,6 +117,7 @@ pub(crate) fn register(
     .map_err(|e| SwdError::Failed(format!("the ingress family: {e}")))?;
     redact_ingress_grant_result(composer);
     crate::bases::register(composer, runner.clone())?;
+    let runner_for_updates = runner.clone();
     crate::host_setup::register(composer, runner)?;
     let ticket_contexts = crate::tickets::TicketContextStore::new(
         crate::tickets::TicketContextMap::from_config(config),
@@ -156,6 +157,7 @@ pub(crate) fn register(
         clock,
         follow_mirrors,
         convergence_hooks,
+        runner_for_updates,
     )?;
     Ok(HostServices {
         web_proxy,
