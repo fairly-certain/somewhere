@@ -85,7 +85,42 @@ pub(crate) fn settled(read: &OperationRead) -> Option<Dispatched> {
     })
 }
 
+/// The members of a wire `result` that are its envelope, not the capability's output: the
+/// transport writes the output's own members flat beside them (`daemon/transport` mapping).
+const RESULT_ENVELOPE: &[&str] = &[
+    "state",
+    "summary",
+    "artifacts",
+    "error",
+    "last_entry",
+    "sealed",
+    "output_artifact",
+    "diagnostic_artifact",
+];
+
+/// The output a wire Operation's `result` carries: its `output` member when it has one, else
+/// the members the transport wrote flat beside the envelope; none when it carries nothing.
+pub(crate) fn wire_output(op: &Value) -> Option<Value> {
+    let result = op.get("result").filter(|r| !r.is_null());
+    if let Some(output) = result
+        .and_then(|r| r.get("output"))
+        .or_else(|| op.get("output"))
+        .filter(|o| !o.is_null())
+    {
+        return Some(output.clone());
+    }
+    let members: serde_json::Map<String, Value> = result
+        .and_then(Value::as_object)?
+        .iter()
+        .filter(|(k, _)| !RESULT_ENVELOPE.contains(&k.as_str()))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    (!members.is_empty()).then_some(Value::Object(members))
+}
+
 /// A wire Operation (the contract's `Operation`) that has settled, as its authority answered it.
+/// A success carries the output its `result` holds ([`wire_output`]); an Operation waiting on a
+/// person names its `interaction` (the transport's member), or an older `ask`.
 pub(crate) fn settled_wire(op: &Value) -> Option<Dispatched> {
     let state = op.get("state").and_then(Value::as_str)?;
     let error = op
@@ -106,13 +141,12 @@ pub(crate) fn settled_wire(op: &Value) -> Option<Dispatched> {
             .unwrap_or(state)
             .to_owned()
     };
+    let waits_on_a_person = ["interaction", "ask"]
+        .iter()
+        .any(|k| op.get(*k).is_some_and(|a| !a.is_null()));
     match state {
         "succeeded" => Some(Dispatched::Succeeded {
-            output: op
-                .pointer("/result/output")
-                .or_else(|| op.get("output"))
-                .cloned()
-                .unwrap_or(Value::Null),
+            output: wire_output(op).unwrap_or(Value::Null),
         }),
         "failed" | "faulted" | "cancelled" => Some(Dispatched::Failed {
             reason: reason_of(reason::SW_CONVERGE_HALTED.as_str()),
@@ -122,15 +156,13 @@ pub(crate) fn settled_wire(op: &Value) -> Option<Dispatched> {
             reason: reason_of(reason::SW_CONVERGE_DISPATCH_TIMEOUT.as_str()),
             message: message(),
         }),
-        "waiting" if op.get("ask").is_some_and(|a| !a.is_null()) => {
-            Some(Dispatched::AwaitingDecision {
-                operation: op
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned(),
-            })
-        }
+        "waiting" if waits_on_a_person => Some(Dispatched::AwaitingDecision {
+            operation: op
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+        }),
         _ => None,
     }
 }
@@ -238,6 +270,52 @@ mod tests {
             "quarantined claims are not routed"
         );
         assert_eq!(resolve_in(&rows, ""), None);
+    }
+
+    /// The transport writes a success's output flat under `result` beside its envelope, and a
+    /// wait on a person under `interaction` (daemon/transport/src/mapping.rs).
+    #[test]
+    fn the_transports_result_and_interaction_members_decode() {
+        let flat = json!({
+            "id": "op_1",
+            "state": "succeeded",
+            "result": {
+                "summary": "Host upgraded.",
+                "artifacts": [],
+                "executor": "live",
+                "manifest_digest": "sha256:11",
+                "activation": "scheduled_detached"
+            }
+        });
+        assert_eq!(
+            settled_wire(&flat),
+            Some(Dispatched::Succeeded {
+                output: json!({"executor": "live", "manifest_digest": "sha256:11", "activation": "scheduled_detached"})
+            })
+        );
+        assert_eq!(
+            settled_wire(&json!({"id": "op_1", "state": "succeeded", "result": {"summary": "s"}})),
+            Some(Dispatched::Succeeded {
+                output: Value::Null
+            }),
+            "an envelope alone carries no output"
+        );
+        assert_eq!(
+            settled_wire(&json!({
+                "id": "op_2",
+                "state": "waiting",
+                "waiting": {"on": "interaction"},
+                "interaction": {"kind": "approval", "prompt": "upgrade?"}
+            })),
+            Some(Dispatched::AwaitingDecision {
+                operation: "op_2".into()
+            })
+        );
+        assert_eq!(
+            settled_wire(&json!({"id": "op_3", "state": "waiting", "waiting": {"on": "time"}})),
+            None,
+            "a wait on time is not a person's decision"
+        );
     }
 
     #[test]

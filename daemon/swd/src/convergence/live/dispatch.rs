@@ -142,9 +142,10 @@ impl DaemonDispatch {
         }
     }
 
-    /// Follows a carried child. The owner's answer names its state but never its output,
-    /// which only the replicated journal holds: a success is read from the replica, so the
-    /// step sees what the child answered; past the deadline a known success has no output.
+    /// Follows a carried child. The owner's authenticated answer carries its output under
+    /// `result` ([`super::wire::wire_output`]): a success that names its output is taken as it
+    /// is, without waiting for the replicated journal; one that names none is followed to the
+    /// replica for it, and past the deadline the known success is kept rather than discarded.
     async fn settle_remote(
         &self,
         operation: OperationId,
@@ -162,6 +163,9 @@ impl DaemonDispatch {
                 Some(Remote::Answered {
                     operation: wire, ..
                 }) => match settled_wire(&wire) {
+                    Some(Dispatched::Succeeded { output }) if !output.is_null() => {
+                        return Some(Dispatched::Succeeded { output });
+                    }
                     Some(Dispatched::Succeeded { .. }) => succeeded = true,
                     Some(done) => return Some(done),
                     None => {}
@@ -321,12 +325,6 @@ impl FleetDispatch for DaemonDispatch {
                     Ok(c) => c,
                     Err(e) => return from_core(e),
                 };
-                // A success is followed to the replica for its output; anything else holds.
-                if let Some(done) = settled_wire(&carried.operation)
-                    && !matches!(done, Dispatched::Succeeded { .. })
-                {
-                    return done;
-                }
                 let Some(id) = carried
                     .operation
                     .get("id")
@@ -342,6 +340,20 @@ impl FleetDispatch for DaemonDispatch {
                     operation: id,
                     owner: Some(owner),
                 };
+                match settled_wire(&carried.operation) {
+                    // Tracked before it is answered, so a halt withdraws the ask at its owner.
+                    Some(done @ Dispatched::AwaitingDecision { .. }) => {
+                        self.track(&ctx.run, child);
+                        return done;
+                    }
+                    // The owner's authenticated answer names the output: it holds as it is.
+                    Some(Dispatched::Succeeded { output }) if !output.is_null() => {
+                        return Dispatched::Succeeded { output };
+                    }
+                    // A success with no output is followed to the replica for it.
+                    Some(Dispatched::Succeeded { .. }) | None => {}
+                    Some(done) => return done,
+                }
                 return self.follow(daemon, ctx, child, deadline).await;
             }
             match daemon.submit(intent).await {
