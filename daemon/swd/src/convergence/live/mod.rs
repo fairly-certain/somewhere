@@ -60,9 +60,14 @@ pub use self::updater::{ProcessHostUpdater, ReleaseArtifacts};
 use super::{ConvergenceExecutor, StepContext, TargetOutcome, reason};
 use crate::updates::QuarantineStore;
 
+struct GatewayUpgrade;
+impl super::Verb for GatewayUpgrade {
+    const NAME: &'static str = "vpn.gateway.upgrade.v1";
+}
+
 /// The capability a pack may register to upgrade a VPN gateway in place. The built-in one was
 /// retired in Phase 3; without it a gateway converges through its host's release.
-pub const GATEWAY_UPGRADE: &str = "vpn.gateway.upgrade.v1"; // ast-grep-ignore: no-capability-literal-rust -- home(names): pack-supplied verb, not registered by this build
+pub const GATEWAY_UPGRADE: &str = <GatewayUpgrade as super::Verb>::NAME;
 
 /// Settings the composition root reads from `config.toml`.
 #[derive(Debug, Clone)]
