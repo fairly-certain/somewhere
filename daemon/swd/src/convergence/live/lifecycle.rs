@@ -4,7 +4,7 @@
 
 use serde_json::{Value, json};
 
-use super::activation::{DISCARDED, SCHEDULED, STAGED};
+use super::activation::{DISCARDED, LAUNCH_FAILED, LAUNCHING, SCHEDULED, STAGED};
 use super::journal::{Applied, Change};
 use super::targets::bundle_key;
 use super::{Dispatched, HostUpdateOutcome, LiveConvergenceExecutor, Route};
@@ -232,9 +232,12 @@ impl LiveConvergenceExecutor {
     }
 
     /// Launches the detached activation of every release this run staged here, now that its
-    /// steps all succeeded, and clears the run's rollback records. With `only`, the replay of
-    /// one deferred target: only that target's activation and records, never the rest of
-    /// the run's.
+    /// steps all succeeded. Each launch records its intent (`launching_detached`) durably
+    /// before it starts, then `scheduled_detached` once it started or `launch_failed`, so a
+    /// crash mid-launch is reconciled at the next start. A staged host's rollback record is
+    /// kept until reconciliation verifies the release current; a bundle's, applied and
+    /// verified in its step, is cleared. With `only`, the replay of one deferred target:
+    /// only that target's activation and records, never the rest of the run's.
     pub(super) async fn finish_run(&self, ctx: &StepContext, only: Option<&str>) -> Value {
         let mut activations = Vec::new();
         let mut failed = false;
@@ -250,18 +253,46 @@ impl LiveConvergenceExecutor {
                 "sw-activate-{}",
                 ctx.key("activate", &pending.target, &pending.version)
             );
-            let launched = self
-                .activation
-                .launch(&self.program, pending.args(), &log, &unit)
-                .await
-                .and_then(|()| {
-                    self.activations.set_state(
-                        &pending.run,
-                        &pending.target,
-                        SCHEDULED,
-                        Some(log.display().to_string()),
-                    )
-                });
+            let logged = Some(log.display().to_string());
+            let launched = match self.activations.set_state(
+                &pending.run,
+                &pending.target,
+                LAUNCHING,
+                logged.clone(),
+            ) {
+                // Without its intent on disk, a launch a crash interrupted could not be told
+                // apart from one never made: nothing is launched.
+                Err(e) => Err(format!(
+                    "{}: the activation's launch was not recorded, so it was not started: {e}",
+                    reason::SW_CONVERGE_STATE_UNWRITTEN
+                )),
+                Ok(()) => match self
+                    .activation
+                    .launch(&self.program, pending.args(), &log, &unit)
+                    .await
+                {
+                    Ok(()) => self
+                        .activations
+                        .set_state(&pending.run, &pending.target, SCHEDULED, None)
+                        .map_err(|e| {
+                            format!(
+                                "the activation started, but its checkpoint still says launching ({e}); the next start reconciles it"
+                            )
+                        })
+                        .map(|()| SCHEDULED),
+                    Err(e) => {
+                        if let Err(w) = self.activations.settle(
+                            &pending.run,
+                            &pending.target,
+                            LAUNCH_FAILED,
+                            Some(e.clone()),
+                        ) {
+                            tracing::warn!(%w, "fleet.converge: a failed launch was not recorded");
+                        }
+                        Err(e)
+                    }
+                },
+            };
             let mut row = json!({
                 "target": pending.target,
                 "version": pending.version,
@@ -270,31 +301,30 @@ impl LiveConvergenceExecutor {
                 "log": log.display().to_string(),
             });
             match launched {
-                Ok(()) => row["activation"] = json!(SCHEDULED),
+                Ok(state) => row["activation"] = json!(state),
                 Err(e) => {
                     failed = true;
-                    row["activation"] = json!(STAGED);
+                    row["activation"] = json!(LAUNCH_FAILED);
                     row["error"] = json!(e);
                 }
             }
             activations.push(row);
         }
-        if !failed {
-            for applied in self.journal.list() {
-                if applied.run == ctx.run
-                    && ours(&applied.target)
-                    && let Err(e) =
-                        self.journal
-                            .compensated(&applied.run, &applied.wave, &applied.target)
-                {
-                    tracing::warn!(%e, "fleet.converge: a finished run's rollback record was not cleared");
-                }
+        for applied in self.journal.list() {
+            if applied.run == ctx.run
+                && applied.change == Change::Bundle
+                && ours(&applied.target)
+                && let Err(e) =
+                    self.journal
+                        .compensated(&applied.run, &applied.wave, &applied.target)
+            {
+                tracing::warn!(%e, "fleet.converge: a finished run's bundle record was not cleared");
             }
         }
         let activation = match (activations.is_empty(), failed) {
             (true, _) => "none",
             (false, false) => SCHEDULED,
-            (false, true) => STAGED,
+            (false, true) => LAUNCH_FAILED,
         };
         json!({
             "activation": activation,

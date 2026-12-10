@@ -203,6 +203,7 @@ impl LiveConvergenceExecutor {
             state: STAGED.to_owned(),
             recorded_at: now,
             log: None,
+            detail: None,
         };
         let before_digest = self.releases.current_digest();
         let recorded = self.activations.record(pending).and_then(|()| {

@@ -73,6 +73,10 @@ pub mod reason {
         Reason::new("SW_HOST_UPGRADE_CHANNEL_MISMATCH");
     /// A quarantine or rollback record could not be written durably.
     pub const SW_CONVERGE_STATE_UNWRITTEN: Reason = Reason::new("SW_CONVERGE_STATE_UNWRITTEN");
+    /// This host is the canary, but its release activates only after the run returns, so it
+    /// gives no live health signal before the later waves would run.
+    pub const SW_CONVERGE_LOCAL_CANARY_UNVERIFIED: Reason =
+        Reason::new("SW_CONVERGE_LOCAL_CANARY_UNVERIFIED");
 }
 
 /// Result of dispatching one convergence target step.
@@ -174,6 +178,13 @@ pub trait ConvergenceExecutor: Send + Sync + std::fmt::Debug {
     ) -> EffectFuture<'a, Value> {
         let _ = (ctx, target);
         Box::pin(async { Value::Null })
+    }
+
+    /// Whether `host` is only staged in its step and activated after the run returns (this
+    /// host, for the live executor): as a canary it proves nothing before later waves run.
+    fn activates_after_run<'a>(&'a self, host: &'a str) -> EffectFuture<'a, bool> {
+        let _ = host;
+        Box::pin(async { false })
     }
 
     /// Why the channel `ctx` follows cannot be converged (`local`, or a name `sw update`

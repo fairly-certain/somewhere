@@ -10,16 +10,25 @@
 //!    records a [`PendingActivation`] checkpoint in `activations.json`, durably, with state
 //!    `staged_pending_activation`. Its outcome says `activation: "staged_pending_activation"`.
 //! 2. When every step of the run succeeded, [`crate::convergence::ConvergenceExecutor::finish`]
-//!    launches the activation detached, in its own session (and, under systemd, its own
-//!    transient unit, outside `swd`'s cgroup, which `systemctl stop` would kill):
+//!    records the intent to launch (`launching_detached`) durably first, then launches the
+//!    activation detached, in its own session (and, under systemd, its own transient unit,
+//!    outside `swd`'s cgroup, which `systemctl stop` would kill):
 //!    `sw update --staged <release dir> --expect-manifest-digest <digest> --version <v>
 //!    --wait-for-drain [--apply-daemon] [--channel <c>]`. The checkpoint becomes
-//!    `scheduled_detached` and the Operation returns, so the drain the activation waits for
-//!    includes it. `--staged` activates exactly the verified directory; nothing is downloaded.
+//!    `scheduled_detached` once it started (`launch_failed` if it did not) and the Operation
+//!    returns, so the drain the activation waits for includes it. `--staged` activates
+//!    exactly the verified directory; nothing is downloaded.
 //! 3. A halted run discards its pending checkpoints ([`crate::convergence::ConvergenceExecutor::halt`]):
 //!    nothing was made current, so nothing needs undoing.
+//! 4. Each start reconciles the checkpoints still `launching_detached` or `scheduled_detached`
+//!    ([`super::LiveConvergenceExecutor::reconcile_activations`]): one whose digest is the
+//!    current release's is `activated`, and only then are its rollback records retired; one
+//!    whose activation exited (its log's last `sw-activate-exit` line) without making it
+//!    current, or whose launch never started, is `activation_failed`, its rollback records
+//!    kept. One still running stays as it is until the next start.
 //!
-//! The activation's own output is appended to `activation-<run>.log` beside the checkpoint.
+//! The activation's own output, and its exit status, are appended to `activation-<run>.log`
+//! beside the checkpoint.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -44,16 +53,37 @@ pub struct PendingActivation {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channel: Option<String>,
     pub apply_daemon: bool,
-    /// `staged_pending_activation`, `scheduled_detached` or `discarded`.
+    /// `staged_pending_activation`, `launching_detached`, `scheduled_detached`,
+    /// `launch_failed`, `activated`, `activation_failed` or `discarded`.
     pub state: String,
     pub recorded_at: Timestamp,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub log: Option<String>,
+    /// Why a launch or activation failed, or what reconciliation found.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
 }
 
 pub const STAGED: &str = "staged_pending_activation";
+/// The launch is about to start: recorded before it, so a crash mid-launch is reconciled.
+pub const LAUNCHING: &str = "launching_detached";
 pub const SCHEDULED: &str = "scheduled_detached";
+pub const LAUNCH_FAILED: &str = "launch_failed";
+/// The release is current on this host: verified, not assumed.
+pub const ACTIVATED: &str = "activated";
+pub const ACTIVATION_FAILED: &str = "activation_failed";
 pub const DISCARDED: &str = "discarded";
+
+/// The line [`DETACH_SCRIPT`] appends to the log once the activation exits.
+pub const EXIT_MARKER: &str = "sw-activate-exit ";
+
+/// The exit status the last [`EXIT_MARKER`] line of `log` names; none while it runs.
+pub fn exit_status(log: &str) -> Option<i32> {
+    log.lines()
+        .rev()
+        .find_map(|l| l.trim().strip_prefix(EXIT_MARKER.trim_end()))
+        .and_then(|code| code.trim().parse().ok())
+}
 
 impl PendingActivation {
     /// The `sw update` arguments that activate exactly this staged release.
@@ -147,6 +177,33 @@ impl Activations {
         self.lock().get(&record_key(run, target)).cloned()
     }
 
+    /// Every checkpoint whose activation was launched (or was about to be) and is not yet
+    /// known to have made its release current or failed.
+    pub fn in_flight(&self) -> Vec<PendingActivation> {
+        self.lock()
+            .values()
+            .filter(|p| p.state == LAUNCHING || p.state == SCHEDULED)
+            .cloned()
+            .collect()
+    }
+
+    /// Sets the state of `target`'s checkpoint in `run` with what was found, durably.
+    pub fn settle(
+        &self,
+        run: &str,
+        target: &str,
+        state: &str,
+        detail: Option<String>,
+    ) -> Result<(), String> {
+        let mut records = self.lock();
+        let Some(record) = records.get_mut(&record_key(run, target)) else {
+            return Err(format!("no checkpoint of {target} in {run}"));
+        };
+        record.state = state.to_owned();
+        record.detail = detail;
+        self.write(&records)
+    }
+
     /// The checkpoints of `run` still waiting to be launched.
     pub fn staged_in(&self, run: &str) -> Vec<PendingActivation> {
         self.lock()
@@ -176,18 +233,23 @@ impl Activations {
     }
 }
 
+/// The command the detached shell runs: the activation, its output appended to the log
+/// (`$0`), then an [`EXIT_MARKER`] line with its exit status, which the next start reads.
+pub const MARKED_RUN: &str = r#""$@" >>"$0" 2>&1 </dev/null; echo "sw-activate-exit $?" >>"$0""#;
+
 /// The shell script that starts the activation detached and returns at once. Under systemd
 /// (`INVOCATION_ID` set, `systemd-run` present) it starts in its own transient user unit,
 /// outside `swd`'s cgroup; otherwise in its own session (`setsid`), else `nohup`. Its
-/// arguments are `<log> <unit> <program> <args>...`.
-pub const DETACH_SCRIPT: &str = r#"log=$1; unit=$2; shift 2
+/// arguments are `<log> <unit> <marked run> <program> <args>...`, the marked run being
+/// [`MARKED_RUN`].
+pub const DETACH_SCRIPT: &str = r#"log=$1; unit=$2; run=$3; shift 3
 if [ -n "${INVOCATION_ID:-}" ] && command -v systemd-run >/dev/null 2>&1; then
-  exec systemd-run --user --collect --quiet --unit="$unit" -- /bin/sh -c 'exec "$@" >>"$0" 2>&1 </dev/null' "$log" "$@"
+  exec systemd-run --user --collect --quiet --unit="$unit" -- /bin/sh -c "$run" "$log" "$@"
 fi
 if command -v setsid >/dev/null 2>&1; then
-  setsid "$@" >>"$log" 2>&1 </dev/null &
+  setsid /bin/sh -c "$run" "$log" "$@" >/dev/null 2>&1 </dev/null &
 else
-  nohup "$@" >>"$log" 2>&1 </dev/null &
+  nohup /bin/sh -c "$run" "$log" "$@" >/dev/null 2>&1 </dev/null &
 fi
 "#;
 
@@ -212,6 +274,7 @@ impl ProcessActivationLauncher {
             "sw-activate".to_owned(),
             log.display().to_string(),
             unit.to_owned(),
+            MARKED_RUN.to_owned(),
             program.display().to_string(),
         ];
         sh.extend(args);
@@ -264,7 +327,38 @@ mod tests {
             state: STAGED.into(),
             recorded_at: super::super::fakes::t0(),
             log: None,
+            detail: None,
         }
+    }
+
+    /// What the detached shell runs appends the activation's output, then its exit status.
+    #[tokio::test]
+    async fn the_marked_run_appends_the_activations_exit_status_to_its_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("activation.log");
+        let out = crate::process::Runner
+            .run(ProcessRequest {
+                program: PathBuf::from("/bin/sh"),
+                args: vec![
+                    "-c".into(),
+                    MARKED_RUN.into(),
+                    log.display().to_string(),
+                    "/bin/sh".into(),
+                    "-c".into(),
+                    "echo staged; exit 3".into(),
+                ],
+                stdin: None,
+                timeout: jiff::SignedDuration::from_secs(30),
+                output_cap: 4096,
+            })
+            .await
+            .expect("ran");
+        assert_eq!(out.status, 0);
+        let text = std::fs::read_to_string(&log).unwrap();
+        assert!(text.starts_with("staged\n"), "{text}");
+        assert_eq!(exit_status(&text), Some(3), "{text}");
+        assert_eq!(exit_status("x\nsw-activate-exit 0\n"), Some(0));
+        assert_eq!(exit_status("still running\n"), None);
     }
 
     #[test]
@@ -300,10 +394,11 @@ mod tests {
         assert_eq!(request.args[0], "-c");
         assert!(request.args[1].contains("setsid") && request.args[1].contains("systemd-run"));
         assert_eq!(
-            &request.args[3..6],
+            &request.args[3..7],
             [
                 "/state/activation-op-1.log",
                 "sw-activate-op-1",
+                MARKED_RUN,
                 "/h/.local/bin/sw"
             ]
         );

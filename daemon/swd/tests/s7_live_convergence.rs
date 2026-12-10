@@ -89,7 +89,7 @@ impl FakeUpdaterRunner {
             .expect("lock")
             .iter()
             .filter(|r| r.program.as_path() == std::path::Path::new("/bin/sh"))
-            .map(|r| r.args[5..].to_vec())
+            .map(|r| r.args[6..].to_vec())
             .collect()
     }
 
@@ -383,11 +383,13 @@ async fn live_host_upgrade_runs_the_host_updater_for_this_host_only() {
         "{reason:?}: {}",
         error_message(&op)
     );
-    assert_eq!(output(&op)["upgraded"], json!(true));
+    // Staged and scheduled is not upgraded: only a verified activation is.
+    assert_eq!(output(&op)["upgraded"], json!(false));
 
     let out = output(&op);
     assert_eq!(out["executor"], json!("live"));
     assert_eq!(out["activation"], json!("scheduled_detached"));
+    assert_eq!(out["rows"][0]["state"], json!("activation_pending"));
     let digest = manifest_digest(&manifest("v0.47.0")).expect("digest");
     assert_eq!(out["manifest_digest"], json!(digest));
 

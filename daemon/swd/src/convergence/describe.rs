@@ -84,7 +84,7 @@ pub(super) fn describe_fleet_converge() -> Describe {
             ("target_version", "Target release version for the fleet."),
             ("channel", "Release channel (stable, beta, canary, local)."),
             ("manifest_digest", "Optional sha256:<64-hex> manifest digest."),
-            ("canary_host", "Wave 0 canary host."),
+            ("canary_host", "Wave 0 canary host: an enrolled peer. This host is refused as canary when later waves follow, as its release activates only after the run."),
             ("gateways", "Wave 1 cloud VPN gateways."),
             ("hosts", "Wave 2 remaining hosts."),
             ("bundles", "Wave 2 OCI bundles to sync."),

@@ -222,6 +222,10 @@ pub const HINTS: &[Hint] = &[
         "Read sw://views/updates for the release, free space under ~/.local/state/somewhere/convergence, then call release.quarantine.v1 again.",
     ),
     hint(
+        "SW_CONVERGE_LOCAL_CANARY_UNVERIFIED",
+        "Read sw://views/peers for an enrolled peer to name as canary_host, or call host.upgrade.v1 for this host alone, then call fleet.converge.v1 again.",
+    ),
+    hint(
         "SW_CONVERGE_TARGET_UNSUPPORTED",
         "Read sw://views/machines for the target's owner and platform, then converge it from its owning host on a stable, beta or canary channel.",
     ),

@@ -300,6 +300,9 @@ impl ReleaseLocator for FakeReleases {
 pub(crate) struct FakeLauncher {
     pub(crate) launched: Mutex<Vec<(PathBuf, Vec<String>, String)>>,
     pub(crate) fail: Mutex<bool>,
+    /// A state directory whose `activations.json` each launch reads as it starts.
+    pub(crate) observe: Mutex<Option<PathBuf>>,
+    pub(crate) observed: Mutex<Vec<String>>,
 }
 
 impl ActivationLauncher for FakeLauncher {
@@ -311,6 +314,11 @@ impl ActivationLauncher for FakeLauncher {
         unit: &'a str,
     ) -> EffectFuture<'a, Result<(), String>> {
         Box::pin(async move {
+            if let Some(dir) = self.observe.lock().unwrap().clone() {
+                let on_disk =
+                    std::fs::read_to_string(dir.join("activations.json")).unwrap_or_default();
+                self.observed.lock().unwrap().push(on_disk);
+            }
             if *self.fail.lock().unwrap() {
                 return Err("scripted launch failure".into());
             }
@@ -338,9 +346,19 @@ pub(crate) fn world(dispatch: FakeDispatch) -> World {
 }
 
 pub(crate) fn world_in(dispatch: FakeDispatch, state_dir: Option<PathBuf>) -> World {
+    world_at(dispatch, state_dir, None)
+}
+
+/// A world whose host runs the release `current` from the start, as a restart finds it.
+pub(crate) fn world_at(
+    dispatch: FakeDispatch,
+    state_dir: Option<PathBuf>,
+    current: Option<String>,
+) -> World {
     let dispatch = Arc::new(dispatch);
     let updater = Arc::new(FakeUpdater::default());
     let releases = Arc::new(FakeReleases::default());
+    *releases.current.lock().unwrap() = current;
     let quarantines = Arc::new(QuarantineStore::new());
     let launcher = Arc::new(FakeLauncher::default());
     let clock = Arc::new(ManualClock::new(t0()));

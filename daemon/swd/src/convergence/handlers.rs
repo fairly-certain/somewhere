@@ -262,6 +262,19 @@ impl Execute for HostUpgrade {
             let manifest_digest = evidence(&detail, "manifest_digest").cloned();
             let pending_privileged =
                 evidence(&detail, "pending_privileged").and_then(Value::as_bool) == Some(true);
+            // `upgraded` is true only once the release is verified current. A live step that
+            // staged it and scheduled its activation says so through `activation` with
+            // `upgraded: false`; an executor that names no activation (a simulated one, or a
+            // pack's gateway verb) answers as before.
+            let upgraded = !dry_run
+                && activation
+                    .as_deref()
+                    .is_none_or(|a| a == super::live::activation::ACTIVATED);
+            let state = match (dry_run, upgraded) {
+                (true, _) => "verified",
+                (false, true) => "upgraded",
+                (false, false) => "activation_pending",
+            };
             let now = self.clock.now();
             let row = json!({
                 "key": format!("host:{host}"),
@@ -270,7 +283,7 @@ impl Execute for HostUpgrade {
                 "target_version": args.target_version,
                 "channel": args.channel,
                 "dry_run": dry_run,
-                "state": if dry_run { "verified" } else { "upgraded" },
+                "state": state,
                 "activation": activation,
                 "manifest_digest": manifest_digest,
                 "updated_at": now,
@@ -278,7 +291,7 @@ impl Execute for HostUpgrade {
             let mut output = serde_json::Map::new();
             output.insert("host".into(), json!(host));
             output.insert("target_version".into(), json!(args.target_version));
-            output.insert("upgraded".into(), json!(!dry_run));
+            output.insert("upgraded".into(), json!(upgraded));
             output.insert("dry_run".into(), json!(dry_run));
             output.insert("executor".into(), json!(self.executor.executor_kind()));
             if let Some(d) = manifest_digest {
@@ -295,7 +308,11 @@ impl Execute for HostUpgrade {
                 output,
                 summary: format!(
                     "Host {host} {} target {}{}.",
-                    if dry_run { "verified" } else { "upgraded to" },
+                    match state {
+                        "verified" => "verified",
+                        "upgraded" => "upgraded to",
+                        _ => "staged",
+                    },
                     args.target_version,
                     activation
                         .as_deref()

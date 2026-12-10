@@ -31,6 +31,7 @@ mod host;
 pub mod journal;
 mod lifecycle;
 mod ports;
+mod reconcile;
 pub mod releases;
 mod targets;
 pub mod updater;
@@ -123,13 +124,14 @@ impl fmt::Debug for LiveConvergenceExecutor {
 
 impl LiveConvergenceExecutor {
     /// The executor, reloading the checkpoints and rollback records a previous start kept
-    /// under `ports.state_dir`.
+    /// under `ports.state_dir`, and reconciling the activations it launched
+    /// ([`Self::reconcile_activations`]).
     pub fn new(settings: LiveSettings, ports: LivePorts) -> Result<Self, String> {
         let (activations, journal) = match &ports.state_dir {
             Some(dir) => (Activations::durable(dir)?, RollbackJournal::durable(dir)?),
             None => (Activations::default(), RollbackJournal::default()),
         };
-        Ok(Self {
+        let executor = Self {
             settings,
             dispatch: ports.dispatch,
             updater: ports.updater,
@@ -140,7 +142,12 @@ impl LiveConvergenceExecutor {
             program: ports.program,
             activations,
             journal,
-        })
+        };
+        let reconciled = executor.reconcile_activations();
+        if reconciled.as_array().is_some_and(|r| !r.is_empty()) {
+            tracing::info!(%reconciled, "fleet.converge: reconciled detached activations at start");
+        }
+        Ok(executor)
     }
 
     /// The checkpoint of `target`'s staged release in `run`, when it staged one.
@@ -358,6 +365,10 @@ impl ConvergenceExecutor for LiveConvergenceExecutor {
         target: &'a str,
     ) -> EffectFuture<'a, Value> {
         Box::pin(self.finish_run(ctx, Some(target)))
+    }
+
+    fn activates_after_run<'a>(&'a self, host: &'a str) -> EffectFuture<'a, bool> {
+        Box::pin(async move { matches!(self.route(host).await, Some(Route::Local)) })
     }
 
     fn refuse_channel(&self, ctx: &StepContext) -> Option<String> {

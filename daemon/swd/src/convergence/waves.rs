@@ -295,6 +295,23 @@ pub(crate) async fn execute_waves(
     };
     let mut p = Progress::default();
 
+    // A canary that is only staged here gives no health signal before the later waves run:
+    // they would advance past a release nothing has run yet.
+    if let Some(canary) = &plan.canary_host {
+        let later = !plan.gateways.is_empty()
+            || plan.hosts.iter().any(|h| h != canary)
+            || !plan.bundles.is_empty()
+            || !plan.sandboxes.is_empty();
+        if later && executor.activates_after_run(canary).await {
+            return Err(failed_err(
+                reason::SW_CONVERGE_LOCAL_CANARY_UNVERIFIED,
+                format!(
+                    "canary {canary} is this host, whose release activates only after the run returns, so it cannot prove the release healthy before the later waves; name an enrolled peer as canary_host, or converge this host alone first"
+                ),
+            ));
+        }
+    }
+
     // Wave 0: Canary host
     if let Some(canary) = &plan.canary_host {
         run_step(&run, &mut p, 0, canary, StepKind::Host(canary)).await?;
@@ -404,9 +421,9 @@ mod tests {
         let plan = WavePlan {
             target_version: "v0.47.0".into(),
             manifest_digest: None,
-            canary_host: Some("local".into()),
+            canary_host: None,
             gateways: Vec::new(),
-            hosts: vec!["host-2".into(), "host-3".into()],
+            hosts: vec!["local".into(), "host-2".into(), "host-3".into()],
             bundles: Vec::new(),
             sandboxes: Vec::new(),
             batch_size: 2,
@@ -419,7 +436,7 @@ mod tests {
             .await
             .expect("converges");
         assert_eq!(report.waves_completed.len(), 5);
-        assert_eq!(report.converged_targets.len(), 2, "local canary and host-2");
+        assert_eq!(report.converged_targets.len(), 2, "this host and host-2");
         assert_eq!(report.deferred_targets.len(), 1);
         assert_eq!(report.deferred_targets[0].target, "host-3");
         assert!(report.deferred_targets[0].wake_on_reconnect);
@@ -435,6 +452,67 @@ mod tests {
             )]
         );
         assert!(state.deferred_list().is_empty());
+    }
+
+    #[tokio::test]
+    async fn this_host_as_canary_is_refused_before_later_waves_it_cannot_vouch_for() {
+        let w = world(FakeDispatch::default().with_peer("host-2", "dmn_peer2"));
+        let state = ConvergenceState::new();
+        let clients = Arc::new(ClientPresenceStore::new(sw_contract::CONTRACT_VERSION));
+        let plan = |canary: &str, hosts: Vec<String>| WavePlan {
+            target_version: "v0.47.0".into(),
+            manifest_digest: None,
+            canary_host: Some(canary.into()),
+            gateways: Vec::new(),
+            hosts,
+            bundles: Vec::new(),
+            sandboxes: Vec::new(),
+            batch_size: 2,
+            defer_offline: false,
+            max_retries: 0,
+        };
+        let clock: &dyn Clock = w.clock.as_ref();
+        let ctx = crate::convergence::context::test_context();
+        let err = execute_waves(
+            &w.executor,
+            &state,
+            &clients,
+            clock,
+            &ctx,
+            &plan("ws-1", vec!["ws-1".into(), "host-2".into()]),
+        )
+        .await
+        .expect_err("a staged-only canary proves nothing before wave 2");
+        assert_eq!(err.reason, reason::SW_CONVERGE_LOCAL_CANARY_UNVERIFIED);
+        assert!(w.updater.requests.lock().unwrap().is_empty());
+        assert!(w.dispatch.calls().is_empty(), "no wave ran");
+        assert!(state.halted_evidence().is_empty(), "refused, not halted");
+
+        // Alone, this host may be its own canary: no later wave depends on it.
+        let report = execute_waves(
+            &w.executor,
+            &state,
+            &clients,
+            clock,
+            &ctx,
+            &plan("local", vec!["local".into()]),
+        )
+        .await
+        .expect("this host alone converges");
+        assert_eq!(report.activation["activation"], "scheduled_detached");
+        // A peer canary answers with live evidence before the later waves.
+        let mut peer_ctx = ctx.clone();
+        peer_ctx.run = "op_peer_canary".into();
+        execute_waves(
+            &w.executor,
+            &state,
+            &clients,
+            clock,
+            &peer_ctx,
+            &plan("host-2", vec!["local".into(), "host-2".into()]),
+        )
+        .await
+        .expect("a peer canary is allowed");
     }
 
     #[tokio::test]
@@ -499,9 +577,9 @@ mod tests {
         let plan = WavePlan {
             target_version: "v0.47.0".into(),
             manifest_digest: Some(pinned.clone()),
-            canary_host: Some("local".into()),
+            canary_host: None,
             gateways: Vec::new(),
-            hosts: Vec::new(),
+            hosts: vec!["local".into()],
             bundles: vec!["acme-core".into()],
             sandboxes: Vec::new(),
             batch_size: 2,
@@ -521,7 +599,7 @@ mod tests {
             bundle[0].arguments
         );
         assert_ne!(pinned, DIGEST);
-        // The local canary was only staged, and its activation scheduled at the end.
+        // This host was only staged, and its activation scheduled at the end.
         assert_eq!(report.activation["activation"], "scheduled_detached");
         assert_eq!(w.launcher.launched.lock().unwrap().len(), 1);
     }
@@ -546,9 +624,9 @@ mod tests {
         let plan = WavePlan {
             target_version: "v0.47.0".into(),
             manifest_digest: None,
-            canary_host: Some("local".into()),
+            canary_host: None,
             gateways: Vec::new(),
-            hosts: vec!["host-2".into()],
+            hosts: vec!["local".into(), "host-2".into()],
             bundles: Vec::new(),
             sandboxes: Vec::new(),
             batch_size: 2,
