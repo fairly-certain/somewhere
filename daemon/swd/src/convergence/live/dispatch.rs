@@ -36,6 +36,36 @@ use crate::convergence::{StepContext, reason};
 pub const DEFAULT_SETTLE_TIMEOUT: SignedDuration = SignedDuration::from_mins(4);
 const POLL: SignedDuration = SignedDuration::from_millis(250);
 
+/// What a lookup by key at a pending child's owner found.
+#[derive(Debug, PartialEq)]
+enum Pending {
+    /// The owner names no Operation for the key: nothing was admitted.
+    Never,
+    /// The owner could not be asked, or its answer does not read: why.
+    Unknown(String),
+    /// The Operation the owner admitted for the key.
+    Found(OperationId),
+}
+
+fn pending_found(found: Result<Option<Value>, sw_core::CoreError>) -> Pending {
+    match found {
+        Ok(None) => Pending::Never,
+        Ok(Some(operation)) => operation
+            .get("id")
+            .and_then(Value::as_str)
+            .and_then(|id| id.parse::<OperationId>().ok())
+            .map_or_else(
+                || {
+                    Pending::Unknown(format!(
+                        "the owner named an Operation with no ID: {operation}"
+                    ))
+                },
+                Pending::Found,
+            ),
+        Err(e) => Pending::Unknown(e.to_string()),
+    }
+}
+
 /// A child that has not settled: its Operation and the daemon that owns it, when another.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Live {
@@ -92,6 +122,9 @@ impl DaemonDispatch {
             operation: child.operation.to_string(),
             owner: child.owner.clone(),
             caller: ctx.persisted(),
+            key: None,
+            capability: None,
+            parent: None,
         };
         let Err(e) = self.children.track(&ctx.run, record) else {
             return None;
@@ -104,6 +137,66 @@ impl DaemonDispatch {
                 child.operation
             ),
         })
+    }
+
+    /// Finds a child recorded before it was carried ([`Child::pending`]) by its key at its
+    /// owner, as `ctx`'s caller. Its Operation once the owner names one, recorded in place of
+    /// the pending record; the record is dropped when the owner names none, as nothing was
+    /// admitted; none, keeping the record, when the owner cannot be asked.
+    async fn resolve_pending(
+        &self,
+        daemon: &Daemon,
+        ctx: &StepContext,
+        run: &str,
+        child: &Child,
+    ) -> Option<Live> {
+        let (Some(owner), Some(key)) = (&child.owner, &child.key) else {
+            tracing::warn!(%run, "fleet.converge: a pending child names no owner or key; it stays recorded");
+            return None;
+        };
+        let intent = (|| {
+            Some(Intent {
+                principal: ctx.principal.clone(),
+                delegation: ctx.delegation.clone(),
+                parent: match &child.parent {
+                    Some(p) => Some(p.parse::<OperationId>().ok()?),
+                    None => None,
+                },
+                key: IntentKey::new(key.clone()).ok()?,
+                capability: CapabilityName::new(child.capability.clone()?).ok()?,
+                arguments: Value::Null,
+                expires: None,
+                preconditions: Vec::new(),
+                context: ctx.context.clone(),
+            })
+        })();
+        let Some(intent) = intent else {
+            tracing::warn!(%run, %key, "fleet.converge: a pending child's record does not read; it stays recorded");
+            return None;
+        };
+        match pending_found(daemon.carried_at_owner(owner, &intent).await) {
+            Pending::Never => {
+                self.children.untrack_key(run, key);
+                None
+            }
+            Pending::Unknown(why) => {
+                tracing::warn!(%run, %key, %owner, %why, "fleet.converge: a pending child could not be looked up; it stays recorded");
+                None
+            }
+            Pending::Found(operation) => {
+                let resolved = Child {
+                    operation: operation.to_string(),
+                    ..child.clone()
+                };
+                if let Err(e) = self.children.track(run, resolved) {
+                    tracing::warn!(%e, %run, %key, "fleet.converge: a resolved child's record was not written");
+                }
+                Some(Live {
+                    operation,
+                    owner: Some(owner.clone()),
+                })
+            }
+        }
     }
 
     fn untrack(&self, run: &str, operation: OperationId) {
@@ -152,10 +245,6 @@ impl DaemonDispatch {
         };
         let mut cancelled = Vec::new();
         for (run, child) in self.children.all() {
-            let Ok(operation) = child.operation.parse::<OperationId>() else {
-                self.children.untrack(&run, &child.operation);
-                continue;
-            };
             // A run still running halts or finishes its own children.
             if let Ok(parent) = run.parse::<OperationId>()
                 && let Ok(Some(read)) = daemon.operation(parent).await
@@ -167,15 +256,36 @@ impl DaemonDispatch {
                 tracing::warn!(%run, operation = %child.operation, "fleet.converge: an orphaned child names no caller to cancel it as");
                 continue;
             };
-            let live = Live {
-                operation,
-                owner: child.owner.clone(),
+            let Some(live) = self.live_of(daemon, &ctx, &run, &child).await else {
+                continue;
             };
             if self.withdraw(daemon, &ctx, &run, &live).await {
-                cancelled.push(child.operation.clone());
+                cancelled.push(live.operation.to_string());
             }
         }
         cancelled
+    }
+
+    /// The Operation a recorded child names, a pending one resolved at its owner first. None
+    /// when there is nothing to cancel yet (a record that does not read is dropped).
+    async fn live_of(
+        &self,
+        daemon: &Daemon,
+        ctx: &StepContext,
+        run: &str,
+        child: &Child,
+    ) -> Option<Live> {
+        if child.pending() {
+            return self.resolve_pending(daemon, ctx, run, child).await;
+        }
+        let Ok(operation) = child.operation.parse::<OperationId>() else {
+            self.children.untrack(run, &child.operation);
+            return None;
+        };
+        Some(Live {
+            operation,
+            owner: child.owner.clone(),
+        })
     }
 
     async fn rows(&self, view: &str, context: &ContextId) -> Result<Vec<Value>, String> {
@@ -428,9 +538,36 @@ impl FleetDispatch for DaemonDispatch {
             };
             let deadline = self.clock.now() + self.settle_timeout;
             if let Some(owner) = owner {
+                // Recorded by its key before it is carried: an answer lost after the owner
+                // admitted it (a deadline, an abort, a crash) still leaves it to cancel.
+                let key = intent.key.as_str().to_owned();
+                let pending = Child {
+                    operation: String::new(),
+                    owner: Some(owner.clone()),
+                    caller: ctx.persisted(),
+                    key: Some(key.clone()),
+                    capability: Some(intent.capability.to_string()),
+                    parent: intent.parent.map(|p| p.to_string()),
+                };
+                if let Err(e) = self.children.track(&ctx.run, pending) {
+                    return Dispatched::Failed {
+                        reason: reason::SW_CONVERGE_STATE_UNWRITTEN.as_str().to_owned(),
+                        message: format!(
+                            "{capability} was not carried to {owner}: its record was not written durably ({e})"
+                        ),
+                    };
+                }
                 let carried = match daemon.carry(&owner, intent).await {
                     Ok(c) => c,
-                    Err(e) => return from_core(e),
+                    Err(e) => {
+                        let out = from_core(e);
+                        // A refusal admitted nothing; an owner that did not answer may have
+                        // admitted it, so its record stays for the halt or recovery.
+                        if matches!(out, Dispatched::Failed { .. }) {
+                            self.children.untrack_key(&ctx.run, &key);
+                        }
+                        return out;
+                    }
                 };
                 let Some(id) = carried
                     .operation
@@ -438,6 +575,7 @@ impl FleetDispatch for DaemonDispatch {
                     .and_then(Value::as_str)
                     .and_then(|id| id.parse::<OperationId>().ok())
                 else {
+                    // Kept by its key: the halt or recovery finds it at its owner.
                     return Dispatched::Failed {
                         reason: reason::SW_CONVERGE_HALTED.as_str().to_owned(),
                         message: format!("{owner} answered an Operation with no ID"),
@@ -447,18 +585,25 @@ impl FleetDispatch for DaemonDispatch {
                     operation: id,
                     owner: Some(owner),
                 };
+                // Known by its Operation now: that record replaces the pending one.
+                if let Some(refused) = self.track(daemon, ctx, &child).await {
+                    return refused;
+                }
+                self.children.untrack_key(&ctx.run, &key);
                 match settled_wire(&carried.operation) {
-                    // Tracked before it is answered, so a halt withdraws the ask at its owner.
-                    Some(done @ Dispatched::AwaitingDecision { .. }) => {
-                        return self.track(daemon, ctx, &child).await.unwrap_or(done);
-                    }
+                    // Tracked, so a halt withdraws the ask at its owner.
+                    Some(done @ Dispatched::AwaitingDecision { .. }) => return done,
                     // The owner's authenticated answer names the output: it holds as it is.
                     Some(Dispatched::Succeeded { output }) if !output.is_null() => {
+                        self.untrack(&ctx.run, id);
                         return Dispatched::Succeeded { output };
                     }
                     // A success with no output is followed to the replica for it.
                     Some(Dispatched::Succeeded { .. }) | None => {}
-                    Some(done) => return done,
+                    Some(done) => {
+                        self.untrack(&ctx.run, id);
+                        return done;
+                    }
                 }
                 return self.follow(daemon, ctx, child, deadline).await;
             }
@@ -497,16 +642,11 @@ impl FleetDispatch for DaemonDispatch {
             };
             let mut cancelled = Vec::new();
             for child in self.children.of_run(&ctx.run) {
-                let Ok(operation) = child.operation.parse::<OperationId>() else {
-                    self.children.untrack(&ctx.run, &child.operation);
+                let Some(live) = self.live_of(daemon, ctx, &ctx.run, &child).await else {
                     continue;
                 };
-                let live = Live {
-                    operation,
-                    owner: child.owner,
-                };
                 if self.withdraw(daemon, ctx, &ctx.run, &live).await {
-                    cancelled.push(child.operation);
+                    cancelled.push(live.operation.to_string());
                 }
             }
             cancelled
@@ -515,5 +655,34 @@ impl FleetDispatch for DaemonDispatch {
 
     fn recover_children(&self) -> sw_kernel::EffectFuture<'_, Vec<String>> {
         Box::pin(self.recover())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A child recorded before it was carried is resolved by its key at its owner: dropped
+    /// when the owner admitted nothing, cancelled by its Operation when it did, and kept
+    /// recorded when the owner cannot be asked.
+    #[test]
+    fn a_pending_child_resolves_by_its_owners_answer_to_its_key() {
+        assert_eq!(pending_found(Ok(None)), Pending::Never);
+        let id = "op_01JBQB3C4D5E6F7G8H9J0K1M2N";
+        assert_eq!(
+            pending_found(Ok(Some(json!({"id": id, "state": "running"})))),
+            Pending::Found(id.parse().unwrap())
+        );
+        assert!(matches!(
+            pending_found(Ok(Some(json!({"state": "running"})))),
+            Pending::Unknown(_)
+        ));
+        let unreachable = sw_core::CoreError::Failed {
+            reason: "SW_RELAY_OWNER_UNAVAILABLE".into(),
+            message: "it did not answer".into(),
+        };
+        assert!(
+            matches!(pending_found(Err(unreachable)), Pending::Unknown(why) if why.contains("did not answer"))
+        );
     }
 }

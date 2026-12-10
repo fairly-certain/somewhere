@@ -6,6 +6,12 @@
 //! capability's bound, or a crash) leaves a record that cancels it: the run's halt here, or
 //! the next start's recovery ([`super::DaemonDispatch`]). A record is removed only once its
 //! child settled or its cancellation was delivered.
+//!
+//! A child carried to a peer is recorded **before** it is carried, by its deterministic
+//! Intent key, with no Operation yet ([`Child::pending`]): an answer lost to a deadline or a
+//! crash after the peer admitted it still leaves a record, which the halt or recovery
+//! resolves by its key at the peer and cancels. Once the peer answers, the pending record is
+//! replaced by the child's Operation.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -17,7 +23,8 @@ use serde_json::Value;
 /// One child that has not settled.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Child {
-    /// Its Operation's ID.
+    /// Its Operation's ID; empty while it is [`Child::pending`].
+    #[serde(default)]
     pub(crate) operation: String,
     /// The daemon that owns it, when another.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -26,6 +33,23 @@ pub(crate) struct Child {
     /// its cancellation acts for.
     #[serde(default)]
     pub(crate) caller: Value,
+    /// The Intent key it was carried under, kept while its Operation is not known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) key: Option<String>,
+    /// The capability it was carried as, to find it by its key at its owner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) capability: Option<String>,
+    /// The Operation it was carried as a child of, which scopes its key at its owner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) parent: Option<String>,
+}
+
+impl Child {
+    /// Whether it was recorded before it was carried and its owner's answer never came: it
+    /// is found by its key at its owner.
+    pub(crate) fn pending(&self) -> bool {
+        self.operation.is_empty()
+    }
 }
 
 /// The ledger of [`Child`] records, by run.
@@ -66,20 +90,39 @@ impl ChildLedger {
         sw_store::durable::replace(path, &bytes).map_err(|e| format!("{}: {e}", path.display()))
     }
 
-    /// Records `child` of `run`, durably; an error means a crash would orphan it.
+    /// Records `child` of `run`, durably; an error means a crash would orphan it. A child
+    /// known by its Operation replaces the pending record of its key.
     pub(crate) fn track(&self, run: &str, child: Child) -> Result<(), String> {
         let mut live = self.lock();
         let children = live.entry(run.to_owned()).or_default();
-        children.retain(|c| c.operation != child.operation);
+        children.retain(|c| {
+            let same_operation = !c.pending() && c.operation == child.operation;
+            let same_key = c.pending() && child.key.is_some() && c.key == child.key;
+            !(same_operation || same_key)
+        });
         children.push(child);
         self.write(&live)
+    }
+
+    /// Removes the pending record of `key` in `run`: its owner answered, or refused it.
+    pub(crate) fn untrack_key(&self, run: &str, key: &str) {
+        let mut live = self.lock();
+        if let Some(children) = live.get_mut(run) {
+            children.retain(|c| !(c.pending() && c.key.as_deref() == Some(key)));
+            if children.is_empty() {
+                live.remove(run);
+            }
+        }
+        if let Err(e) = self.write(&live) {
+            tracing::warn!(%e, "fleet.converge: an answered child's pending record was not cleared");
+        }
     }
 
     /// Removes `operation` of `run` once it settled or its cancellation was delivered.
     pub(crate) fn untrack(&self, run: &str, operation: &str) {
         let mut live = self.lock();
         if let Some(children) = live.get_mut(run) {
-            children.retain(|c| c.operation != operation);
+            children.retain(|c| c.pending() || c.operation != operation);
             if children.is_empty() {
                 live.remove(run);
             }
@@ -112,7 +155,56 @@ mod tests {
             operation: op.into(),
             owner: Some("dmn_peer2".into()),
             caller: serde_json::json!({"principal": "example@local"}),
+            key: None,
+            capability: None,
+            parent: None,
         }
+    }
+
+    fn pending(key: &str) -> Child {
+        Child {
+            key: Some(key.into()),
+            capability: Some("host.upgrade.v1".into()),
+            parent: Some("op_a".into()),
+            ..child("")
+        }
+    }
+
+    /// A carried child is on disk by its key before it is carried, so a crash or an abort
+    /// that loses the owner's answer still leaves it to be found and cancelled; once its
+    /// Operation is known, that record replaces the pending one.
+    #[test]
+    fn a_carried_child_is_recorded_by_its_key_before_its_operation_is_known() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = ChildLedger::durable(dir.path()).unwrap();
+        ledger.track("op_a", pending("host-r-1")).unwrap();
+        ledger.track("op_a", pending("host-r-2")).unwrap();
+        let reloaded = ChildLedger::durable(dir.path()).unwrap();
+        let recorded = reloaded.of_run("op_a");
+        assert_eq!(recorded.len(), 2, "both survive a crash");
+        assert!(recorded.iter().all(Child::pending));
+        assert_eq!(recorded[0].key.as_deref(), Some("host-r-1"));
+
+        // Resolved by its key: the Operation's record replaces the pending one.
+        reloaded
+            .track(
+                "op_a",
+                Child {
+                    operation: "op_peer_1".into(),
+                    ..pending("host-r-1")
+                },
+            )
+            .unwrap();
+        let after = ChildLedger::durable(dir.path()).unwrap().of_run("op_a");
+        assert_eq!(after.len(), 2);
+        assert!(after.iter().any(|c| c.operation == "op_peer_1"));
+        // Untracking an Operation never removes a pending record, and the pending one
+        // goes once its owner answered.
+        reloaded.untrack("op_a", "");
+        assert_eq!(reloaded.of_run("op_a").len(), 2);
+        reloaded.untrack_key("op_a", "host-r-2");
+        reloaded.untrack("op_a", "op_peer_1");
+        assert!(ChildLedger::durable(dir.path()).unwrap().all().is_empty());
     }
 
     #[test]
