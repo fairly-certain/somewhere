@@ -40,17 +40,47 @@ impl Federation {
             )
             .await
             .map_err(|e| unanswered(owner, &capability, &e))?;
-        match found {
-            None => Ok(None),
-            Some(found) if found.identity.node == peer.node => Ok(Some(found.body)),
-            Some(found) => Err(unanswered(
+        if found.identity.node != peer.node {
+            return Err(unanswered(
                 owner,
                 &capability,
                 &format!(
                     "it was answered by tailscale:{}, not the enrolled tailscale:{}",
                     found.identity.node, peer.node
                 ),
-            )),
+            ));
         }
+        Ok(found.body)
+    }
+
+    /// Queries `owner`'s live `/v1/peers/hello` endpoint, verifies its Tailscale node
+    /// identity, and returns its currently advertised [`crate::PeerRelease`] metadata.
+    pub async fn live_peer_release(
+        &self,
+        daemon: &Daemon,
+        owner: &str,
+    ) -> Result<Option<crate::PeerRelease>, Refusal> {
+        let capability = "peer hello";
+        let (peer, address) = self.owner_peer(owner, capability)?;
+        let node = self
+            .node()
+            .map_err(|e| unanswered(owner, capability, &e.message))?;
+        let me = daemon.info().id.to_string();
+        let hello = node
+            .client
+            .hello(&address, Some(&me), RELAY_TIMEOUT)
+            .await
+            .map_err(|e| unanswered(owner, capability, &e))?;
+        if hello.identity.node != peer.node {
+            return Err(unanswered(
+                owner,
+                capability,
+                &format!(
+                    "hello was answered by tailscale:{}, not the enrolled tailscale:{}",
+                    hello.identity.node, peer.node
+                ),
+            ));
+        }
+        Ok(hello.v2.release)
     }
 }

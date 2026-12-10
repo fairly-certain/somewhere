@@ -239,6 +239,11 @@ pub trait ConvergenceExecutor: Send + Sync + std::fmt::Debug {
         Value::Null
     }
 
+    /// Attaches the live federation handle so canary verification queries peer `/hello`.
+    fn attach_federation(&self, federation: Arc<sw_federation::Federation>) {
+        let _ = federation;
+    }
+
     /// Runs when a wave halts or a step times out: the live executor cancels the children of
     /// `ctx`'s Operation still running, and drops a local activation it staged for the run.
     /// Answers what it cancelled.

@@ -318,13 +318,20 @@ impl LiveConvergenceExecutor {
         let start = self.clock.now();
         let deadline = start.checked_add(CANARY_SETTLE).unwrap_or(start);
         loop {
-            // An unreadable View is read again until the settle wait ends.
-            let rows = self
-                .dispatch
-                .view_rows("peers", &sw_kernel::ContextId::default())
-                .await
-                .unwrap_or_default();
-            let running = peer_release_digest(&rows, &daemon);
+            // Prefer the peer's live `/v1/peers/hello` release claim over the `peers` View's
+            // enrolment snapshot; fall back to `peers` rows only when running without a live
+            // federation (unit tests).
+            let running = match self.dispatch.live_peer_release_digest(&daemon).await {
+                Some(live_digest) => live_digest,
+                None => {
+                    let rows = self
+                        .dispatch
+                        .view_rows("peers", &sw_kernel::ContextId::default())
+                        .await
+                        .unwrap_or_default();
+                    peer_release_digest(&rows, &daemon)
+                }
+            };
             if running
                 .as_deref()
                 .is_some_and(|d| d.eq_ignore_ascii_case(&digest))

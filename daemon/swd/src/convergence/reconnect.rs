@@ -94,11 +94,15 @@ pub(crate) async fn wake_waiting(hooks: &ConvergenceHooks, state: &ConvergenceSt
 /// Poll cadence while a local detached activation or `update-state.json` apply is in flight.
 const ACTIVATION_POLL_INTERVAL: SignedDuration = SignedDuration::from_secs(2);
 
-async fn wait_activation_poll(armed: bool, clock: &Arc<dyn Clock>) {
-    if armed {
-        clock.sleep(ACTIVATION_POLL_INTERVAL).await;
-    } else {
-        std::future::pending::<()>().await;
+async fn wait_until(target: Option<jiff::Timestamp>, clock: &Arc<dyn Clock>) {
+    match target {
+        Some(deadline) => {
+            let remaining = deadline.duration_since(clock.now());
+            if remaining > SignedDuration::ZERO {
+                clock.sleep(remaining).await;
+            }
+        }
+        None => std::future::pending::<()>().await,
     }
 }
 
@@ -118,6 +122,8 @@ pub async fn run(hooks: ConvergenceHooks, daemon: Daemon, clock: Arc<dyn Clock>)
     let state = hooks.state.clone();
     let mut changes = daemon.feed().changes();
     let mut seen: BTreeMap<String, bool> = BTreeMap::new();
+    // Persisted across feed wakeups so heavy feed traffic cannot starve activation settlement.
+    let mut next_poll_at: Option<jiff::Timestamp> = None;
     loop {
         if !state.waiting_targets().is_empty() {
             let now = reachability(&daemon_rows(&daemon).await);
@@ -131,7 +137,15 @@ pub async fn run(hooks: ConvergenceHooks, daemon: Daemon, clock: Arc<dyn Clock>)
         let poll_armed = hooks.executor.has_in_flight_activations()
             || peer_release
                 .as_ref()
-                .is_some_and(PeerReleasePublisher::has_pending_update_state);
+                .is_some_and(PeerReleasePublisher::has_in_progress_update_state);
+        if poll_armed {
+            next_poll_at.get_or_insert_with(|| {
+                let now = clock.now();
+                now.checked_add(ACTIVATION_POLL_INTERVAL).unwrap_or(now)
+            });
+        } else {
+            next_poll_at = None;
+        }
         // A run stopped before it returned (the driver aborted or cancelled it) queued its
         // halt: it is run here, under this daemon-owned task.
         tokio::select! {
@@ -143,7 +157,8 @@ pub async fn run(hooks: ConvergenceHooks, daemon: Daemon, clock: Arc<dyn Clock>)
             () = state.halt_requested() => {
                 state.run_pending_halts(hooks.executor.as_ref()).await;
             }
-            () = wait_activation_poll(poll_armed, &clock) => {
+            () = wait_until(next_poll_at, &clock) => {
+                next_poll_at = None;
                 let settled = hooks.executor.reconcile_activations_now();
                 if settled.as_array().is_some_and(|rows| !rows.is_empty()) {
                     tracing::info!(%settled, "fleet.converge: reconciled detached activation");

@@ -187,6 +187,11 @@ impl Activations {
             .collect()
     }
 
+    /// Every recorded checkpoint across all states.
+    pub fn all(&self) -> Vec<PendingActivation> {
+        self.lock().values().cloned().collect()
+    }
+
     /// Sets the state of `target`'s checkpoint in `run` with what was found, durably.
     pub fn settle(
         &self,

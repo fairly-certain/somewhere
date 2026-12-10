@@ -457,9 +457,35 @@ impl PeerClient {
         body: Option<Vec<u8>>,
         limit: Duration,
     ) -> Result<Raw, PeerError> {
-        let ok = &[200, 202, 204];
+        self.send_accepted(
+            method,
+            address,
+            path,
+            claim,
+            headers,
+            body,
+            limit,
+            &[200, 202, 204],
+        )
+        .await
+    }
+
+    /// One request to a peer route accepting `accepted` statuses, returning the verified
+    /// `tailscaled` peer identity alongside the raw status and body.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn send_accepted(
+        &self,
+        method: reqwest::Method,
+        address: &str,
+        path: &str,
+        claim: Option<&str>,
+        headers: &[(&str, &str)],
+        body: Option<Vec<u8>>,
+        limit: Duration,
+        accepted: &[u16],
+    ) -> Result<Raw, PeerError> {
         let (url, response, remote, identity) = self
-            .open(method, address, path, claim, headers, body, limit, ok)
+            .open(method, address, path, claim, headers, body, limit, accepted)
             .await?;
         let status = response.status().as_u16();
         let body = response.bytes().await.map_err(|e| PeerError::Unreachable {

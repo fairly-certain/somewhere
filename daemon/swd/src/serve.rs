@@ -604,7 +604,7 @@ fn compose(
         // The catalogue Views, which a replica folds whether or not this daemon runs machines.
         catalogue::views()?,
     ));
-    crate::convergence::peer_release::attach(&convergence.state, &federation, paths, config);
+    crate::convergence::peer_release::attach(&convergence, &federation, paths, config);
     web_proxy.attach_peer_dialer(Arc::new(crate::web_proxy::FederationPeerDialer(
         federation.clone(),
     )));

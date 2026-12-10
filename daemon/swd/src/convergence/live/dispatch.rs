@@ -80,6 +80,8 @@ pub struct DaemonDispatch {
     settle_timeout: SignedDuration,
     /// The children that have not settled, by the run whose step submitted them.
     children: ChildLedger,
+    /// Live federation handle for querying a peer's live `/v1/peers/hello` release claim.
+    federation: std::sync::OnceLock<Arc<sw_federation::Federation>>,
 }
 
 impl fmt::Debug for DaemonDispatch {
@@ -97,6 +99,7 @@ impl DaemonDispatch {
             clock,
             settle_timeout: DEFAULT_SETTLE_TIMEOUT,
             children: ChildLedger::default(),
+            federation: std::sync::OnceLock::new(),
         }
     }
 
@@ -149,6 +152,7 @@ impl DaemonDispatch {
         ctx: &StepContext,
         run: &str,
         child: &Child,
+        may_drop_missing: bool,
     ) -> Option<Live> {
         let (Some(owner), Some(key)) = (&child.owner, &child.key) else {
             tracing::warn!(%run, "fleet.converge: a pending child names no owner or key; it stays recorded");
@@ -176,7 +180,13 @@ impl DaemonDispatch {
         };
         match pending_found(daemon.carried_at_owner(owner, &intent).await) {
             Pending::Never => {
-                self.children.untrack_key(run, key);
+                if may_drop_missing {
+                    self.children.untrack_key(run, key);
+                } else {
+                    // During an active halt, the original `carry` could still be in flight
+                    // to the owner: keep the record so recovery can cancel it if admitted.
+                    tracing::warn!(%run, %key, %owner, "fleet.converge: a pending child was not yet at its owner during halt; keeping record for recovery");
+                }
                 None
             }
             Pending::Unknown(why) => {
@@ -256,7 +266,7 @@ impl DaemonDispatch {
                 tracing::warn!(%run, operation = %child.operation, "fleet.converge: an orphaned child names no caller to cancel it as");
                 continue;
             };
-            let Some(live) = self.live_of(daemon, &ctx, &run, &child).await else {
+            let Some(live) = self.live_of(daemon, &ctx, &run, &child, true).await else {
                 continue;
             };
             if self.withdraw(daemon, &ctx, &run, &live).await {
@@ -274,9 +284,12 @@ impl DaemonDispatch {
         ctx: &StepContext,
         run: &str,
         child: &Child,
+        may_drop_missing: bool,
     ) -> Option<Live> {
         if child.pending() {
-            return self.resolve_pending(daemon, ctx, run, child).await;
+            return self
+                .resolve_pending(daemon, ctx, run, child, may_drop_missing)
+                .await;
         }
         let Ok(operation) = child.operation.parse::<OperationId>() else {
             self.children.untrack(run, &child.operation);
@@ -642,7 +655,7 @@ impl FleetDispatch for DaemonDispatch {
             };
             let mut cancelled = Vec::new();
             for child in self.children.of_run(&ctx.run) {
-                let Some(live) = self.live_of(daemon, ctx, &ctx.run, &child).await else {
+                let Some(live) = self.live_of(daemon, ctx, &ctx.run, &child, false).await else {
                     continue;
                 };
                 if self.withdraw(daemon, ctx, &ctx.run, &live).await {
@@ -655,6 +668,26 @@ impl FleetDispatch for DaemonDispatch {
 
     fn recover_children(&self) -> sw_kernel::EffectFuture<'_, Vec<String>> {
         Box::pin(self.recover())
+    }
+
+    fn attach_federation(&self, federation: Arc<sw_federation::Federation>) {
+        let _ = self.federation.set(federation);
+    }
+
+    fn live_peer_release_digest<'a>(
+        &'a self,
+        peer_daemon: &'a str,
+    ) -> sw_kernel::EffectFuture<'a, Option<Option<String>>> {
+        Box::pin(async move {
+            let federation = self.federation.get()?;
+            let daemon = self.daemon.get()?;
+            let release = federation
+                .live_peer_release(daemon, peer_daemon)
+                .await
+                .ok()
+                .flatten();
+            Some(release.and_then(|r| r.manifest_digest))
+        })
     }
 }
 

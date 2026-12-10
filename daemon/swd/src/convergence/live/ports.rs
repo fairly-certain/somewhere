@@ -86,6 +86,23 @@ pub trait FleetDispatch: Send + Sync + fmt::Debug {
     fn recover_children(&self) -> EffectFuture<'_, Vec<String>> {
         Box::pin(async { Vec::new() })
     }
+
+    /// Attaches the live federation handle so canary verification can query a peer's live
+    /// `/v1/peers/hello` instead of a stale enrolment snapshot.
+    fn attach_federation(&self, federation: std::sync::Arc<sw_federation::Federation>) {
+        let _ = federation;
+    }
+
+    /// Queries `daemon`'s live `/v1/peers/hello` for its currently advertised manifest digest.
+    /// Returns `Some(digest)` when a live federation answered (do not fall back to the stale
+    /// `peers` View), or `None` when running without a live federation (unit tests).
+    fn live_peer_release_digest<'a>(
+        &'a self,
+        daemon: &'a str,
+    ) -> EffectFuture<'a, Option<Option<String>>> {
+        let _ = daemon;
+        Box::pin(async { None })
+    }
 }
 
 /// One run of the host updater.

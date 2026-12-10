@@ -19,10 +19,11 @@ pub(crate) fn resolve_in(rows: &[Value], target: &str) -> Option<Route> {
         return None;
     }
     for row in rows {
-        // The kernel's row keeps the peer under `current.peer` (the transport unwraps it for
-        // clients); an unwrapped row is read as it is.
+        // The kernel's row keeps the peer under `current.peer`; `view_rows` unwraps
+        // `current` leaving `{key, peer}`; a flat row is read as it is.
         let peer = row
             .pointer("/current/peer")
+            .or_else(|| row.get("peer"))
             .or_else(|| row.get("current"))
             .unwrap_or(row);
         let text = |k: &str| peer.get(k).and_then(Value::as_str).unwrap_or_default();
@@ -58,6 +59,7 @@ pub(crate) fn peer_release_digest(rows: &[Value], daemon: &str) -> Option<String
     rows.iter()
         .map(|row| {
             row.pointer("/current/peer")
+                .or_else(|| row.get("peer"))
                 .or_else(|| row.get("current"))
                 .unwrap_or(row)
         })
@@ -376,5 +378,27 @@ mod tests {
         assert!(matches!(from_refusal(&busy), Dispatched::Transient { .. }));
         let denied = Refusal::new(Code::Failed, Reason::new("SW_POLICY_DENIED"), "no");
         assert!(matches!(from_refusal(&denied), Dispatched::Failed { .. }));
+    }
+
+    #[test]
+    fn peer_release_digest_reads_unwrapped_peer_rows_from_view_rows() {
+        let rows = vec![json!({
+            "key": "dmn_b",
+            "peer": {
+                "daemon": "dmn_b",
+                "display_name": "studio",
+                "release": {"version": "v0.47.0", "manifest_digest": "sha256:abc"}
+            }
+        })];
+        assert_eq!(
+            resolve_in(&rows, "studio"),
+            Some(Route::Peer {
+                daemon: "dmn_b".into()
+            })
+        );
+        assert_eq!(
+            peer_release_digest(&rows, "dmn_b").as_deref(),
+            Some("sha256:abc")
+        );
     }
 }

@@ -416,6 +416,10 @@ impl ConvergenceExecutor for LiveConvergenceExecutor {
     fn reconcile_activations_now(&self) -> Value {
         self.reconcile_activations()
     }
+
+    fn attach_federation(&self, federation: Arc<sw_federation::Federation>) {
+        self.dispatch.attach_federation(federation);
+    }
 }
 
 #[cfg(test)]

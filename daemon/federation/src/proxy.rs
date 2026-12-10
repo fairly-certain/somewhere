@@ -561,11 +561,12 @@ impl Federation {
                 RELAY_TIMEOUT,
             )
             .await
-            .ok()??;
+            .ok()?;
+        let body = found.body?;
         (found.identity.node == peer.node).then_some(Remote::Answered {
             authority: ran.authority,
             context,
-            operation: found.body,
+            operation: body,
         })
     }
 
@@ -778,17 +779,19 @@ impl Federation {
             )
             .await
         {
-            Ok(None) => Found::Absent,
-            Ok(Some(found)) if found.identity.node != peer.node => Found::Unreachable(format!(
+            Ok(found) if found.identity.node != peer.node => Found::Unreachable(format!(
                 "{address} was answered by tailscale:{}, not the enrolled tailscale:{}",
                 found.identity.node, peer.node
             )),
-            Ok(Some(found)) if settled(&found.body) => Found::Settled(Box::new(found.body)),
-            Ok(Some(found)) => match ran_of(&found.body) {
-                Some(ran) => Found::Open {
-                    operation: ran.operation,
+            Ok(found) => match found.body {
+                None => Found::Absent,
+                Some(body) if settled(&body) => Found::Settled(Box::new(body)),
+                Some(body) => match ran_of(&body) {
+                    Some(ran) => Found::Open {
+                        operation: ran.operation,
+                    },
+                    None => Found::Unreachable("the authority's answer names no Operation".into()),
                 },
-                None => Found::Unreachable("the authority's answer names no Operation".into()),
             },
             Err(e) => Found::Unreachable(e.to_string()),
         }
