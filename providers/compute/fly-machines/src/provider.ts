@@ -166,7 +166,7 @@ class FlyMachines implements ComputeInstance {
     if (machine.state === "destroyed") return undefined;
     if (version !== enrolledVersion) throw this.changed("inventory", id);
     const newest = machine.events?.[0]?.timestamp;
-    if (!Number.isSafeInteger(newest) || newest <= 0) {
+    if (newest === undefined || !Number.isSafeInteger(newest) || newest <= 0) {
       throw new Refusal(Reason.SW_PROVIDER_READ_FAILED, `Fly returned no current event timestamp for ${id}`);
     }
     return { ...machine, version };
