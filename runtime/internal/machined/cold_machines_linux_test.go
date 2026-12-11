@@ -370,3 +370,29 @@ func TestColdAdmissionDistinguishesMemoryFromUnavailableObservation(t *testing.T
 		})
 	}
 }
+
+func TestColdWakeAfterHostRebootRefusesBeforeReserving(t *testing.T) {
+	t.Parallel()
+	r, machine, host, network, _, _, _ := networkedCanaryRegistry(t)
+	defer func() { _ = r.Close() }()
+	client := registryTestClient(t, r)
+	defer client.Close()
+	network.boot = testNetworkBoot
+	host.admissionBoot = network.boot
+	_, err := client.StartMachine(t.Context(), machine.ID, strings.Repeat("a", 32))
+	var refusal *RuntimeError
+	if !errors.As(err, &refusal) || refusal.Status != 409 || refusal.Code != "network-recovery-required" || !strings.Contains(refusal.Message, "host boot changed") {
+		t.Fatalf("want actionable pre-activation refusal, got %v", err)
+	}
+	attempts, err := r.Launches(t.Context())
+	if err != nil || len(attempts) != 0 || host.activations != 0 {
+		t.Fatalf("start reserved or activated on a stale network: %v, %v", attempts, err)
+	}
+	if _, err := r.InitialiseNetwork(t.Context(), NetworkRequest{}, 123); err != nil {
+		t.Fatal(err)
+	}
+	launch, err := client.StartMachine(t.Context(), machine.ID, strings.Repeat("b", 32))
+	if err != nil || launch.Stage != "running" || host.activations != 1 {
+		t.Fatalf("wake after network recovery: %s, %v, activations %d", launch.Stage, err, host.activations)
+	}
+}

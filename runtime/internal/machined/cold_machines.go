@@ -7,6 +7,8 @@ import (
 	"time"
 )
 
+var errColdNetworkEpoch = fmt.Errorf("%w: host boot changed; recover the owned network with sw-machined host runtime network init --apply before waking the machine", ErrNetworkUnavailable)
+
 type MachineBootReceipt struct {
 	Machine        Machine       `json:"machine" yaml:"machine"`
 	Launch         LaunchAttempt `json:"launch" yaml:"launch"`
@@ -128,7 +130,8 @@ func (r *Registry) reserveColdBoot(ctx context.Context, machine Machine, request
 	if flight := r.preparations[attempt.ID]; flight != nil {
 		return attempt, flight, false, nil
 	}
-	if err := r.coldHostSetup(ctx, machine); err != nil {
+	networkBoot, err := r.coldHostSetup(ctx, machine)
+	if err != nil {
 		return LaunchAttempt{}, nil, false, err
 	}
 	bootID, err := r.admitLaunch(ctx, machine.Spec, reservations)
@@ -136,6 +139,11 @@ func (r *Registry) reserveColdBoot(ctx context.Context, machine Machine, request
 		return LaunchAttempt{}, nil, false, fmt.Errorf("%w: %w", ErrLaunchUnavailable, err)
 	}
 	if attempt.ID == "" {
+		// Network inventory survives host reboots. Its ready stage can describe
+		// a previous boot whose bridge and TAPs no longer exist.
+		if networkBoot != bootID {
+			return LaunchAttempt{}, nil, false, errColdNetworkEpoch
+		}
 		id, err := newResourceID()
 		if err != nil {
 			return LaunchAttempt{}, nil, false, err
@@ -158,25 +166,25 @@ func (r *Registry) reserveColdBoot(ctx context.Context, machine Machine, request
 	return attempt, flight, true, nil
 }
 
-func (r *Registry) coldHostSetup(ctx context.Context, machine Machine) error {
+func (r *Registry) coldHostSetup(ctx context.Context, machine Machine) (string, error) {
 	if machine.Spec.Name == "host" || machine.Spec.Name == "gateway" {
-		return ErrNetworkRequest
+		return "", ErrNetworkRequest
 	}
 	store, err := r.storageRecord(ctx)
 	if err != nil {
-		return err
+		return "", err
 	}
 	if store == nil || store.Stage != "ready" {
-		return fmt.Errorf("%w: initialise the owned pool first", ErrStorageUnavailable)
+		return "", fmt.Errorf("%w: initialise the owned pool first", ErrStorageUnavailable)
 	}
 	inventory, err := r.NetworkInventory(ctx)
 	if err != nil {
-		return err
+		return "", err
 	}
 	if inventory.Topology == nil || inventory.Topology.Stage != "topology-ready" || inventory.Service == nil || inventory.Firewall == nil || inventory.Resolver == nil {
-		return fmt.Errorf("%w: initialise the shared network, firewall, DHCP/DNS and host DNS route first", ErrNetworkUnavailable)
+		return "", fmt.Errorf("%w: initialise the shared network, firewall, DHCP/DNS and host DNS route first", ErrNetworkUnavailable)
 	}
-	return nil
+	return inventory.Topology.HostBootID, nil
 }
 
 func (r *Registry) runColdPreparation(ctx context.Context, machine Machine, attempt LaunchAttempt, flight *coldPreparation, actor uint32) error {
@@ -231,7 +239,7 @@ func (r *Registry) prepareColdInputs(ctx context.Context, machine Machine, attem
 	if err := ctx.Err(); err != nil {
 		return LaunchReview{}, err
 	}
-	if err := r.coldHostSetup(ctx, machine); err != nil {
+	if _, err := r.coldHostSetup(ctx, machine); err != nil {
 		return LaunchReview{}, err
 	}
 	if _, err := r.prepareHostIdentityLocked(ctx, machine.ID, actor); err != nil {

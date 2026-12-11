@@ -54,6 +54,10 @@ func registerColdMachineRoutes(mux *http.ServeMux, registry *Registry) {
 			case "stop":
 				result, err = registry.StopMachine(request.Context(), request.PathValue("id"), stop.Force, actor)
 			}
+			if action == "start" && errors.Is(err, errColdNetworkEpoch) {
+				writeJSON(w, http.StatusConflict, apiError{Code: "network-recovery-required", Message: err.Error()})
+				return
+			}
 			if err != nil && action == "stop" {
 				writeMachineStopError(w, err)
 				return
