@@ -8,6 +8,7 @@ Somewhere manages multiple simultaneous VPN profiles (`OpenVPN`, `WireGuard`, `O
 | --- | --- |
 | Install the hardened v2 privileged helper (once per host) | `sudo "$HOME/.local/bin/sw" admin vpn multi-helper install` |
 | Inspect privileged helper status, features, and restore errors | `sw admin vpn multi-helper status` |
+| Set up or edit a profile and verify code access | `sw vpn setup [profile-or-path]` |
 | Discover existing local VPN profiles (Viscosity, WireGuard, Downloads) | `sw vpn discover` |
 | Import a `.ovpn` or WireGuard `.conf` profile | `sw vpn import <file> [--id <name>]` |
 | List configured VPN profiles and live states | `sw vpn list` |
@@ -36,6 +37,25 @@ sudo "$HOME/.local/bin/sw" admin vpn multi-helper install
   - On Linux, the installer inspects ELF dependencies statically (`PT_INTERP`, `DT_RPATH`, `DT_RUNPATH`, recursive `DT_NEEDED`) without invoking `ldd`.
   - On macOS, build the statically linked bundled OpenVPN via `make openvpn` (`tools/scripts/build-openvpn.sh`) and pass `--openvpn-sha256 <hex>` when installing a user-built binary, or pass `--accept-user-writable-openvpn` to acknowledge Homebrew's non-root dylibs (`sw vpn gateway verify` continues to surface the warning).
 - **Bound egress & self-healing:** every direct OpenVPN socket is bound to the tunnel interface (`IP_BOUND_IF` / `IPV6_BOUND_IF` on macOS, `SO_BINDTODEVICE` on Linux), direct hostname dials resolve strictly through bound tunnel DNS without falling back to host DNS or `/etc/hosts`, and an event-driven route monitor repairs profile-owned scoped routes after host sleep/wake with exponential backoff and a circuit breaker without touching unrelated OS DNS.
+
+### Set up a VPN and verification codes
+
+In Desktop, open VPN and add or edit a profile. In a terminal, run `sw vpn setup` to see existing and discovered profiles. You can also use `sw vpn setup ~/Downloads/work.ovpn` to import a file or `sw vpn setup work` to change the code source for an existing profile. For a new profile, enter the domains to route through the VPN. Sharing those domains over Tailscale is a separate step.
+
+For OpenVPN or OpenConnect, choose how to answer a verification challenge.
+
+- **Enter manually** asks for a fresh code when required. Saving this choice removes the automatic code link from the VPN profile.
+- **1Password app** uses the `op` CLI on the machine running `swd`. Enable **Settings → Developer → Integrate with 1Password CLI** in 1Password. You may need to unlock the app or approve a prompt on that machine.
+- **Service account** requires an approved service account with read access to a restricted vault. Configure `OP_SERVICE_ACCOUNT_TOKEN` in the daemon's environment before setup. A token set only in a terminal does not configure a running daemon. Keep the token out of the wizard and command arguments. The daemon cannot use local approval while that token is set.
+- **Saved code source** reuses an existing OTP binding and its access policy.
+
+For a new 1Password link, choose the vault and login item that already generates the VPN code. Allowing automatic requests saves a binding in Secrets with policy `allow`. It remains there even if you leave setup before saving the VPN. Verify access, then save or connect. Verification returns a status without displaying the code. If automatic lookup fails during a connection, Somewhere asks for manual entry. A browser sign-in or private key passphrase still needs its own response.
+
+### Stop or retry a connection
+
+Cancel a pending connection in Desktop. While the CLI follows a connection, press Ctrl-C once to detach and again within two seconds to request cancellation. An established tunnel stays up until you disconnect it.
+
+On macOS, the updated `sw-vpnd multi` helper checks for an IPv4 host route to a single UDP OpenVPN server that uses the default network interface and gateway. Such a route can keep an old source address after a network change. In split or proxy mode with `nobind`, the helper checks the current source address and binds the temporary client configuration to it when possible. It leaves the host routing table and saved profile alone. Reconnect after a network change to run the check again. This applies to the multi-VPN helper, not the separate `sw-netd` driver.
 
 ## 2. Configure Tailscale ACL Tag & OAuth Client (Once per Tailnet)
 
