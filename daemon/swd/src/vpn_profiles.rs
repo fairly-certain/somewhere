@@ -39,6 +39,7 @@ pub struct HostVpnProfileStore {
     write_lock: Mutex<()>,
     connect_owners: Arc<Mutex<BTreeMap<String, sw_kernel::OperationId>>>,
     connect_runtime: std::sync::OnceLock<tokio::runtime::Handle>,
+    connect_tasks: std::sync::Mutex<tokio::task::JoinSet<()>>,
 }
 
 impl HostVpnProfileStore {
@@ -70,6 +71,7 @@ impl HostVpnProfileStore {
             write_lock: Mutex::new(()),
             connect_owners: Arc::default(),
             connect_runtime: std::sync::OnceLock::new(),
+            connect_tasks: std::sync::Mutex::default(),
         }
     }
 
@@ -264,6 +266,24 @@ impl HostVpnProfileStore {
         crate::approvals::replace_private(&auth_path, raw.as_bytes())
             .map_err(|e| format!("save credentials {}: {e}", auth_path.display()))?;
         Ok(Some(auth_path.display().to_string()))
+    }
+
+    // The store owns starts and cleanup even after an individual connect future is dropped.
+    fn track_connection_task(
+        &self,
+        runtime: &tokio::runtime::Handle,
+        task: impl Future<Output = ()> + Send + 'static,
+    ) {
+        let mut tasks = self
+            .connect_tasks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while let Some(done) = tasks.try_join_next() {
+            if let Err(error) = done {
+                tracing::warn!(%error, "VPN helper task stopped");
+            }
+        }
+        tasks.spawn_on(task, runtime);
     }
 
     pub(crate) async fn finish_connection(
@@ -615,18 +635,22 @@ impl VpnProfileStore for HostVpnProfileStore {
         req: ProfileConnectRequest,
     ) -> EffectFuture<'static, Result<(StoredProfileRow, Vec<StoredProfileRow>), String>> {
         Box::pin(async move {
-            self.connect_runtime
+            let runtime = self
+                .connect_runtime
                 .get_or_init(tokio::runtime::Handle::current);
             // Keep the helper transaction serialized until its reply even when the driver
             // drops the polling future. Cleanup must not overtake an in-flight start.
             let mut owners = self.connect_owners.clone().lock_owned().await;
             owners.insert(req.id.clone(), operation);
-            tokio::spawn(async move {
+            let (send, receive) = tokio::sync::oneshot::channel();
+            let store = self.clone();
+            self.track_connection_task(runtime, async move {
                 let _guard = owners;
-                self.connect(req).await
-            })
-            .await
-            .map_err(|_| "VPN helper start task stopped".to_owned())?
+                let _ = send.send(store.connect(req).await);
+            });
+            receive
+                .await
+                .map_err(|_| "VPN helper start task stopped".to_owned())?
         })
     }
 
@@ -635,9 +659,10 @@ impl VpnProfileStore for HostVpnProfileStore {
         operation: sw_kernel::OperationId,
         state: sw_kernel::TerminalKind,
     ) {
-        if let Some(runtime) = self.connect_runtime.get().cloned() {
-            runtime.spawn(async move {
-                self.finish_connection(operation, state).await;
+        if let Some(runtime) = self.connect_runtime.get() {
+            let store = self.clone();
+            self.track_connection_task(runtime, async move {
+                store.finish_connection(operation, state).await;
             });
         }
     }
