@@ -2,6 +2,7 @@
 //! ID / local hostname) and federated remote peers.
 
 use serde_json::{Value, json};
+use sw_federation::{Peer, PeerSeatAnswer};
 use sw_kernel::{Code, EffectError};
 use sw_transport::ScreenStartParams;
 
@@ -16,6 +17,22 @@ use super::super::devices_agent::{
     HostedScreenLink, ScreenSpec, ViewedScreenLink, agent_screen_offer, fail, generate_session_id,
     locked, peer_display_name, select_enrolled_peer,
 };
+
+/// Cancellation can drop the offer future or the rollback itself. Keep the original
+/// identity until the view is registered or the peer has acknowledged its stop.
+struct PendingView<'a> {
+    coordinator: &'a Coordinator,
+    link: ViewedScreenLink,
+    armed: bool,
+}
+
+impl Drop for PendingView<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.coordinator.enqueue_cleanup(self.link.clone());
+        }
+    }
+}
 
 impl Coordinator {
     /// Whether `peer_query` targets this local host directly (`"local"`, this daemon's own ID,
@@ -113,90 +130,96 @@ impl Coordinator {
             }
         }
 
-        let peer_answer = match self
-            .federation
-            .peer_seat_screen_offer(&target.daemon, offer)
-            .await
-        {
-            Ok(ans) => ans,
-            Err(err) => {
-                if agent_owned {
-                    self.stop_agent_screen_best_effort(&session_id).await;
-                }
-                return Err(err);
-            }
+        let link = ViewedScreenLink {
+            daemon: target.daemon.clone(),
+            node: target.node.clone(),
+            session_id,
+            owner_client_device_id: params.owner_client_device_id,
+            agent_owned,
+            generation: self.next_screen_generation(),
         };
-        let more = self.federation.peer_tailscale_ips(&target).await;
-        let verified_ts_ips = sanitize::merge_ips(Some(peer_answer.remote_ip), more);
-        let mut answer = peer_answer.answer;
-        let ready = answer.get("readiness").and_then(Value::as_str) == Some("ready");
-        let checked = sanitize::validate_screen_answer(
-            &mut answer,
-            &session_id,
-            spec.direction,
+        self.finish_remote_view(
             &target,
-            &peer_label,
-            &verified_ts_ips,
-        );
-        let grant = match checked {
-            Err(err) => Err(err),
-            Ok(()) if agent_owned => self
-                .call_agent(&json!({
+            link,
+            spec.direction,
+            &binding_token,
+            expires_at_unix_s,
+            self.federation
+                .peer_seat_screen_offer(&target.daemon, offer),
+        )
+        .await
+    }
+
+    pub(super) async fn finish_remote_view(
+        &self,
+        target: &Peer,
+        link: ViewedScreenLink,
+        direction: &str,
+        binding_token: &str,
+        expires_at_unix_s: u64,
+        reply: impl Future<Output = Result<PeerSeatAnswer, EffectError>>,
+    ) -> Result<Value, EffectError> {
+        // Once sent, neither a transport error nor an untrusted readiness field can
+        // establish that the host did not start capture.
+        let mut pending = PendingView {
+            coordinator: self,
+            link,
+            armed: true,
+        };
+        let session_id = &pending.link.session_id;
+        let peer_label = peer_display_name(target);
+        let exchange = async {
+            let peer_answer = reply.await?;
+            let more = self.federation.peer_tailscale_ips(target).await;
+            let verified_ts_ips = sanitize::merge_ips(Some(peer_answer.remote_ip), more);
+            let mut answer = peer_answer.answer;
+            sanitize::validate_screen_answer(
+                &mut answer,
+                session_id,
+                direction,
+                target,
+                &peer_label,
+                &verified_ts_ips,
+            )?;
+            let commit = if pending.link.agent_owned {
+                self.call_agent(&json!({
                     "op": "commit_screen_viewer",
                     "session_id": session_id,
                     "answer": answer,
                 }))
-                .await
-                .and_then(|commit| match commit.get("viewer_grant") {
-                    Some(grant) => Ok(grant.clone()),
-                    None => sanitize::build_viewer_session_grant(
-                        &answer,
-                        &peer_label,
-                        &binding_token,
-                        expires_at_unix_s,
-                    ),
-                }),
-            Ok(()) => sanitize::build_viewer_session_grant(
-                &answer,
-                &peer_label,
-                &binding_token,
-                expires_at_unix_s,
-            ),
-        };
-        let viewer_grant = match grant {
-            Ok(grant) => grant,
+                .await?
+            } else {
+                Value::Null
+            };
+            let grant = match commit.get("viewer_grant") {
+                Some(grant) => grant.clone(),
+                None => sanitize::build_viewer_session_grant(
+                    &answer,
+                    &peer_label,
+                    binding_token,
+                    expires_at_unix_s,
+                )?,
+            };
+            Ok((answer, grant))
+        }
+        .await;
+        let (answer, viewer_grant) = match exchange {
+            Ok(pair) => pair,
             Err(err) => {
-                // A host that never got ready holds nothing to stop.
-                if ready {
-                    self.rollback_started_view(
-                        &target.daemon,
-                        &target.node,
-                        &session_id,
-                        params.owner_client_device_id.clone(),
-                        agent_owned,
-                    )
-                    .await;
-                } else if agent_owned {
-                    self.stop_agent_screen_best_effort(&session_id).await;
+                if pending.link.agent_owned {
+                    self.stop_agent_screen_best_effort(session_id).await;
                 }
+                pending.armed = matches!(
+                    self.federation.peer_seat_screen_stop(&pending.link.daemon, Some(session_id)).await,
+                    Err(stop) if stop.reason.as_str() != "SW_DEVICE_STOP_FORBIDDEN"
+                );
                 return Err(err);
             }
         };
 
         self.invalidate_peer_cache(&target.daemon);
-        let generation = self.next_screen_generation();
-        {
-            let mut active = locked(&self.active_viewed_screen);
-            *active = Some(ViewedScreenLink {
-                daemon: target.daemon.clone(),
-                node: target.node.clone(),
-                session_id: session_id.clone(),
-                owner_client_device_id: params.owner_client_device_id,
-                agent_owned,
-                generation,
-            });
-        }
-
+        *locked(&self.active_viewed_screen) = Some(pending.link.clone());
+        pending.armed = false;
         Ok(json!({
             "session_id": session_id,
             "peer": target.daemon,
@@ -474,34 +497,6 @@ impl Coordinator {
         .map(Some)
     }
 
-    async fn rollback_started_view(
-        &self,
-        daemon: &str,
-        node: &str,
-        session_id: &str,
-        owner_client_device_id: Option<String>,
-        agent_owned: bool,
-    ) {
-        if agent_owned {
-            self.stop_agent_screen_best_effort(session_id).await;
-        }
-        if self
-            .federation
-            .peer_seat_screen_stop(daemon, Some(session_id))
-            .await
-            .is_err()
-        {
-            self.enqueue_cleanup(ViewedScreenLink {
-                daemon: daemon.to_owned(),
-                node: node.to_owned(),
-                session_id: session_id.to_owned(),
-                owner_client_device_id,
-                agent_owned,
-                generation: 0,
-            });
-        }
-    }
-
     /// The v2 offer, its `session_binding_token` and expiry: built here for a client-owned
     /// viewer, or prepared by the local agent when it owns the viewer identity.
     async fn prepare_screen_offer(
@@ -552,7 +547,16 @@ impl Coordinator {
                 "permissions": spec.permissions,
             }))
             .await?;
-        let parsed = agent_screen_offer(&prep);
+        let parsed = agent_screen_offer(&prep).and_then(|prepared| {
+            if prepared.0.get("session_id").and_then(Value::as_str) != Some(session_id) {
+                return Err(fail(
+                    Code::Failed,
+                    "SW_DEVICE_SEAT_PROTOCOL",
+                    "local agent prepared a different screen session".to_owned(),
+                ));
+            }
+            Ok(prepared)
+        });
         if parsed.is_err() {
             self.stop_agent_screen_best_effort(session_id).await;
         }

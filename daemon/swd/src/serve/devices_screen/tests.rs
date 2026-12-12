@@ -450,3 +450,98 @@ fn peer_status_row_includes_roles_when_reachable_and_empty_when_offline() {
     );
     assert_eq!(offline["roles"], json!([]));
 }
+
+#[tokio::test]
+async fn ambiguous_screen_start_retries_only_the_accepted_offer() {
+    for (source, fault) in [
+        ("synthetic", "lost"),
+        ("display", "malformed"),
+        ("synthetic", "cancelled"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let coord = test_coordinator(dir.path());
+        let target = test_peer("dmn_host", "node-host", None);
+        let link = ViewedScreenLink {
+            daemon: target.daemon.clone(),
+            node: target.node.clone(),
+            session_id: crate::serve::devices_agent::generate_session_id("screen-"),
+            owner_client_device_id: Some("tablet".into()),
+            agent_owned: false,
+            generation: coord.next_screen_generation(),
+        };
+        let (mut offer, token) =
+            sanitize::build_direct_screen_offer(&sanitize::DirectScreenOfferParams {
+                session_id: &link.session_id,
+                viewer_node_id: &"a".repeat(64),
+                viewer_media_node_id: Some(&"b".repeat(64)),
+                viewer_label: "tablet",
+                source_mode: source,
+                pin_scheme: "spki_der_sha256_v2",
+                direction: "viewer_dials_host",
+                permissions: "view_only",
+                allow_input: false,
+                control_candidates: &[],
+                media_candidates: &[],
+                now_unix_s: 1_800_000_000,
+            });
+        let expires = offer["expires_at_unix_s"].as_u64().unwrap();
+        let mut accepted = None;
+        let reply = async {
+            let viewer = test_peer("dmn_viewer", "node-viewer", None);
+            accepted = Some(sanitize::validate_screen_offer(&mut offer, &viewer, &[]).unwrap());
+            match fault {
+                "lost" => Err(fail(
+                    Code::AuthorityUnavailable,
+                    "SW_PEER_OFFLINE",
+                    "lost reply",
+                )),
+                "cancelled" => std::future::pending().await,
+                _ => Ok(sw_federation::PeerSeatAnswer {
+                    answer: json!({"session_id": "screen-unrelated"}),
+                    remote_ip: IpAddr::V4(Ipv4Addr::new(100, 64, 1, 9)),
+                }),
+            }
+        };
+        let start = coord.finish_remote_view(
+            &target,
+            link.clone(),
+            "viewer_dials_host",
+            &token,
+            expires,
+            reply,
+        );
+        if fault == "cancelled" {
+            tokio::select! {
+                biased;
+                _ = start => panic!("offer should still be pending"),
+                () = std::future::ready(()) => {}
+            }
+        } else {
+            let err = start.await.unwrap_err();
+            assert_eq!(
+                err.reason.as_str(),
+                if fault == "lost" {
+                    "SW_PEER_OFFLINE"
+                } else {
+                    "SW_DEVICE_SEAT_UNAVAILABLE"
+                }
+            );
+        }
+        // Federation is offline, so even the compensating stop cannot be delivered.
+        assert!(locked(&coord.active_viewed_screen).is_none());
+        let accepted = accepted.unwrap();
+        {
+            let queue = locked(&coord.pending_screen_cleanups);
+            assert_eq!(queue.len(), 1);
+            let retry = &queue[0];
+            assert_eq!(retry.session_id, accepted.session_id);
+            assert_eq!(retry.daemon, target.daemon);
+            assert_eq!(retry.node, target.node);
+            assert_eq!(retry.owner_client_device_id.as_deref(), Some("tablet"));
+            assert!(!retry.agent_owned);
+        }
+        coord.enqueue_cleanup(link);
+        coord.drain_pending_screen_cleanups().await;
+        assert_eq!(locked(&coord.pending_screen_cleanups).len(), 1);
+    }
+}
