@@ -145,6 +145,8 @@ credential values remain in private AWS files.
 | `updates.manifest_url` | string | `` | `SOMEWHERE_UPDATES_MANIFEST_URL` | host | next invocation, and swd when it next starts | https:// or file:/// URL of the release mirror or manifest the updater and swd read; empty uses the channel's GitHub release. |
 | `updates.check_interval` | string | `` | `SOMEWHERE_UPDATES_CHECK_INTERVAL` | host | next invocation, and swd when it next starts | How often swd checks for an update, as a duration such as 15m (the default, at least a minute); 0 turns the check off. |
 | `updates.idle_auto_apply` | boolean | `false` | `SOMEWHERE_UPDATES_IDLE_AUTO_APPLY` | host | next invocation, and swd when it next starts | Let the host updater apply a staged release once the daemon is idle, with no interactive session or live VPN sign-in; off by default. |
+| `updates.experimental_convergence` | boolean | `false` | `SOMEWHERE_UPDATES_EXPERIMENTAL_CONVERGENCE` | host | next invocation, and swd when it next starts | Enable the fleet convergence verbs (host.upgrade.v1, fleet.converge.v1, release.quarantine.v1) on this host; off by default. |
+| `updates.live_convergence` | boolean | `false` | `SOMEWHERE_UPDATES_LIVE_CONVERGENCE` | host | next invocation, and swd when it next starts | Use the live five-wave fleet convergence executor instead of dry-run when updates.experimental_convergence is also true; off by default. |
 <!-- settings:end -->
 
 ## Merge rules

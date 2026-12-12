@@ -158,3 +158,9 @@ updates:
   # Apply a staged release once the daemon is idle, with no interactive session or live VPN
   # sign-in.
   idle_auto_apply: false
+  # Enable the fleet convergence verbs (host.upgrade.v1, fleet.converge.v1, release.quarantine.v1)
+  # on this host.
+  experimental_convergence: false
+  # Use the live five-wave fleet convergence executor instead of dry-run when
+  # updates.experimental_convergence is also true.
+  live_convergence: false

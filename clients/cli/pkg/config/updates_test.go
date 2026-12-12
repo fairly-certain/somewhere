@@ -14,8 +14,8 @@ func TestUpdatesDefaultsAndValidation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if interval, err := cfg.Updates.CheckIntervalDuration(); err != nil || interval != 15*time.Minute || cfg.Updates.IdleAutoApply {
-		t.Fatalf("defaults: interval=%v err=%v idle=%t", interval, err, cfg.Updates.IdleAutoApply)
+	if interval, err := cfg.Updates.CheckIntervalDuration(); err != nil || interval != 15*time.Minute || cfg.Updates.IdleAutoApply || cfg.Updates.ExperimentalConvergence || cfg.Updates.LiveConvergence {
+		t.Fatalf("defaults: interval=%v err=%v idle=%t exp=%t live=%t", interval, err, cfg.Updates.IdleAutoApply, cfg.Updates.ExperimentalConvergence, cfg.Updates.LiveConvergence)
 	}
 	for _, c := range []struct {
 		name, value string
@@ -30,6 +30,8 @@ func TestUpdatesDefaultsAndValidation(t *testing.T) {
 		{"SOMEWHERE_UPDATES_CHECK_INTERVAL", "1h", true},
 		{"SOMEWHERE_UPDATES_CHECK_INTERVAL", "30s", false},
 		{"SOMEWHERE_UPDATES_CHECK_INTERVAL", "often", false},
+		{"SOMEWHERE_UPDATES_EXPERIMENTAL_CONVERGENCE", "true", true},
+		{"SOMEWHERE_UPDATES_LIVE_CONVERGENCE", "true", true},
 	} {
 		if _, err := load(map[string]string{c.name: c.value}); (err == nil) != c.ok {
 			t.Errorf("%s=%q: err=%v", c.name, c.value, err)

@@ -90,6 +90,11 @@ type Updates struct {
 	CheckInterval string `yaml:"check_interval" json:"check_interval"`
 	// IdleAutoApply lets the host updater apply a staged release once the daemon is idle.
 	IdleAutoApply bool `yaml:"idle_auto_apply" json:"idle_auto_apply"`
+	// ExperimentalConvergence enables the fleet convergence verbs on this host.
+	ExperimentalConvergence bool `yaml:"experimental_convergence" json:"experimental_convergence"`
+	// LiveConvergence switches fleet convergence from dry-run to the live five-wave executor
+	// when ExperimentalConvergence is also enabled.
+	LiveConvergence bool `yaml:"live_convergence" json:"live_convergence"`
 }
 
 // CheckIntervalDuration parses Updates.CheckInterval: 15m when empty, 0 when the check is

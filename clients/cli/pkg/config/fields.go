@@ -385,4 +385,10 @@ var fieldTable = []Field{
 	{Key: "updates.idle_auto_apply", Env: "SOMEWHERE_UPDATES_IDLE_AUTO_APPLY", Scope: ScopeHost, Applies: AppliesNextRunAndDaemon,
 		Description: "Let the host updater apply a staged release once the daemon is idle, with no interactive session or live VPN sign-in; off by default.",
 		ptr:         func(c *Config) any { return &c.Updates.IdleAutoApply }},
+	{Key: "updates.experimental_convergence", Env: "SOMEWHERE_UPDATES_EXPERIMENTAL_CONVERGENCE", Scope: ScopeHost, Applies: AppliesNextRunAndDaemon,
+		Description: "Enable the fleet convergence verbs (host.upgrade.v1, fleet.converge.v1, release.quarantine.v1) on this host; off by default.",
+		ptr:         func(c *Config) any { return &c.Updates.ExperimentalConvergence }},
+	{Key: "updates.live_convergence", Env: "SOMEWHERE_UPDATES_LIVE_CONVERGENCE", Scope: ScopeHost, Applies: AppliesNextRunAndDaemon,
+		Description: "Use the live five-wave fleet convergence executor instead of dry-run when updates.experimental_convergence is also true; off by default.",
+		ptr:         func(c *Config) any { return &c.Updates.LiveConvergence }},
 }

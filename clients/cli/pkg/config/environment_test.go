@@ -44,6 +44,8 @@ func environmentCases() []environmentCase {
 		s("SOMEWHERE_UPDATES_MANIFEST_URL", "https://mirror.example.test/forge", func(c Config) string { return c.Updates.ManifestURL }),
 		s("SOMEWHERE_UPDATES_CHECK_INTERVAL", "30m", func(c Config) string { return c.Updates.CheckInterval }),
 		s("SOMEWHERE_UPDATES_IDLE_AUTO_APPLY", "true", func(c Config) string { return fmt.Sprint(c.Updates.IdleAutoApply) }),
+		s("SOMEWHERE_UPDATES_EXPERIMENTAL_CONVERGENCE", "true", func(c Config) string { return fmt.Sprint(c.Updates.ExperimentalConvergence) }),
+		s("SOMEWHERE_UPDATES_LIVE_CONVERGENCE", "true", func(c Config) string { return fmt.Sprint(c.Updates.LiveConvergence) }),
 		s("SOMEWHERE_VPN_MODE", "external", func(c Config) string { return c.VPN.Mode }),
 		s("SOMEWHERE_VPN_PLACEMENT", "native", func(c Config) string { return c.VPN.Placement }),
 		s("SOMEWHERE_VPN_REMOTE_TARGET", "gw.example.ts.net", func(c Config) string { return c.VPN.RemoteTarget }),
