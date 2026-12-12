@@ -306,6 +306,7 @@ var commandClasses = map[string]commandClass{
 	"vpn multi-helper uninstall":          classLocal,
 	"vpn multi-start":                     classLocal,
 	"vpn packs":                           classDaemon,
+	"vpn setup":                           classDaemon,
 	"vpn share off":                       classDaemon,
 	"vpn share on":                        classDaemon,
 	"vpn share verify":                    classDaemon,
