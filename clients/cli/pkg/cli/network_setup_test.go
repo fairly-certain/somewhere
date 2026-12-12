@@ -15,7 +15,8 @@ import (
 
 func TestNetworkSetupExplainsDeclinedAndUnavailableDevices(t *testing.T) {
 	for _, code := range []string{"SW_DECISION_REJECTED", "SW_PEER_HELLO", "SW_PEER_HELLO_TIMEOUT"} {
-		original := clierror.New(code, "internal detail").WithHint("internal hint").WithOperation("op_test")
+		original := clierror.New(code, "internal detail").WithHint("internal hint").
+			WithOperation("op_test").WithCause(errors.New("internal detail"))
 		var got *clierror.Error
 		if !errors.As(networkSetupError("mac.example", original), &got) || got.Code != code || got.Operation != "op_test" || !strings.Contains(got.Message, "mac.example") ||
 			strings.Contains(got.Error(), "internal") || strings.Contains(got.Hint, "Tailscale") != (code != "SW_DECISION_REJECTED") {

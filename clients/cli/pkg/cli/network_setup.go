@@ -307,7 +307,8 @@ func connectNetworkPeer(cmd *cobra.Command, access daemonAccess, local, role str
 	return err
 }
 
-// Keep the refusal code, operation and original cause for diagnostics.
+// Keep the refusal code and operation for diagnostics. The CLI prints a
+// differing cause verbatim, so don't append the internal refusal to the review.
 func networkSetupError(device string, err error) error {
 	var failure *clierror.Error
 	if !errors.As(err, &failure) {
@@ -324,6 +325,7 @@ func networkSetupError(device string, err error) error {
 	default:
 		return err
 	}
+	out.Cause = nil
 	return &out
 }
 
