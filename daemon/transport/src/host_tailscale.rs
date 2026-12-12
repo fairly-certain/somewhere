@@ -20,7 +20,11 @@ use crate::server::Transport;
 
 /// Composition-root hook backing `/v1/host/tailscale/*`.
 pub trait HostTailscale: Send + Sync + std::fmt::Debug {
-    fn status(&self) -> EffectFuture<'_, Result<Value, EffectError>>;
+    fn status(
+        &self,
+        daemon: Daemon,
+        scope: sw_kernel::Scope,
+    ) -> EffectFuture<'_, Result<Value, EffectError>>;
     fn reauth(&self) -> EffectFuture<'_, Result<Value, EffectError>>;
 }
 
@@ -81,11 +85,20 @@ fn ok_json(mut val: Value) -> Response {
     }
 }
 
-async fn get_status(State(routes): State<Arc<Routes>>, headers: HeaderMap) -> Response {
+async fn get_status(
+    State(routes): State<Arc<Routes>>,
+    axum::Extension(caller): axum::Extension<crate::Caller>,
+    headers: HeaderMap,
+) -> Response {
     if let Some(resp) = refuse_if_delegated(&headers) {
         return resp;
     }
-    match routes.host_tailscale.status().await {
+    let scope = sw_kernel::Scope::root_in(caller.context, caller.principal);
+    match routes
+        .host_tailscale
+        .status(routes.daemon.clone(), scope)
+        .await
+    {
         Ok(val) => ok_json(val),
         Err(err) => refusal_response(&routes.daemon, err),
     }

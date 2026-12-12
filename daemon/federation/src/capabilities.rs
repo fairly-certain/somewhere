@@ -32,7 +32,7 @@ pub const REVOKE: &str = sw_kernel::proxy::REVOKE;
 pub const QUARANTINE: &str = sw_kernel::proxy::QUARANTINE;
 pub const PEERS_VIEW: &str = "peers";
 
-const ENROLL_INPUT: &str = r#"{"type":"object","required":["roles"],"additionalProperties":false,"properties":{"peer":{"type":"string"},"roles":{"type":"array","items":{"type":"string","enum":["authority","catalogue"]}},"identity":{"type":"string","enum":["new"]},"display_name":{"type":"string"}}}"#;
+const ENROLL_INPUT: &str = r#"{"type":"object","required":["roles"],"additionalProperties":false,"properties":{"peer":{"type":"string"},"roles":{"type":"array","items":{"type":"string","enum":["authority","catalogue"]}},"identity":{"type":"string","enum":["new"]},"selection":{"type":"object","additionalProperties":false,"required":["local_node_id","node_id"],"properties":{"local_node_id":{"type":"string"},"node_id":{"type":"string"}}},"display_name":{"type":"string"}}}"#;
 const REVOKE_INPUT: &str = r#"{"type":"object","required":["daemon"],"additionalProperties":false,"properties":{"daemon":{"type":"string"}}}"#;
 const QUARANTINE_INPUT: &str = r#"{"type":"object","required":["claim","presented"],"additionalProperties":false,"properties":{"claim":{"type":"object"},"presented":{"type":"object"}}}"#;
 const OUTPUT: &str =
@@ -81,7 +81,7 @@ pub(crate) async fn peers_now_cached(
 }
 
 /// The rows of the `peers` View now, read through the daemon (cursor-cached).
-pub(crate) async fn peers_now(federation: &Federation) -> Result<Vec<Peer>, EffectError> {
+pub async fn peers_now(federation: &Federation) -> Result<Vec<Peer>, EffectError> {
     Ok(peers_now_cached(federation).await?.1.as_ref().clone())
 }
 
@@ -145,6 +145,27 @@ fn roles(row: &Peer) -> String {
         .join(" and ")
 }
 
+fn verify_selection(
+    selected: &peers::Selection,
+    local: &PeerIdentity,
+    remote: &PeerIdentity,
+    known: &[Peer],
+) -> Result<(), EffectError> {
+    if !peers::nodes_match(&selected.local_node_id, &local.node)
+        || !peers::nodes_match(&selected.node_id, &remote.node)
+        || known
+            .iter()
+            .any(|row| peers::nodes_match(&row.node, &remote.node))
+    {
+        return Err(failed(
+            Code::DecisionDenied,
+            reason::SW_ENROLL_CLAIM,
+            "The selected devices or their trust changed. Refresh device setup before connecting.",
+        ));
+    }
+    Ok(())
+}
+
 struct Enroll {
     federation: Arc<Federation>,
 }
@@ -162,6 +183,15 @@ impl Enroll {
                 (federation.claim().await?, identity, true)
             }
             Some(address) => {
+                if let Some(selected) = &arguments.selection
+                    && !peers::nodes_match(&selected.local_node_id, &node.identity().await?.node)
+                {
+                    return Err(failed(
+                        Code::DecisionDenied,
+                        reason::SW_ENROLL_CLAIM,
+                        "The local Tailscale account changed. Refresh device setup.",
+                    ));
+                }
                 let hello = node
                     .client
                     .hello(address, None, crate::client::HELLO_TIMEOUT)
@@ -195,6 +225,9 @@ impl Enroll {
             }
         };
         let peers = peers_now(federation).await?;
+        if let Some(selected) = &arguments.selection {
+            verify_selection(selected, &node.identity().await?, &presented, &peers)?;
+        }
         let now = daemon.now();
         match peers::bind(&peers, &claim, &presented, &arguments, fresh, this, now)? {
             Bound::Enrolled(row) => {
@@ -359,6 +392,10 @@ fn describe(name: &str) -> Describe {
                 ),
                 ("identity", "new to bind only a daemon ID nobody holds yet."),
                 (
+                    "selection",
+                    "Optional local_node_id and node_id from device setup, checked against the live Tailscale identities.",
+                ),
+                (
                     "display_name",
                     "A name people read; it is not the daemon's identity.",
                 ),
@@ -463,4 +500,39 @@ pub(crate) fn register(
     }
     composer.fold(view);
     Ok(())
+}
+
+#[cfg(test)]
+mod selection_tests {
+    use super::*;
+
+    #[test]
+    fn setup_checks_both_ends_and_never_reactivates_revoked_trust() {
+        let selection = json!({"local_node_id": "nA", "node_id": "nB"});
+        let mut args = json!({"peer":"linux.example.ts.net", "roles":["authority"],
+            "identity":"new", "selection":selection});
+        let (parsed, _) = EnrollArguments::parse(&args).unwrap();
+        let selected = parsed.selection.unwrap();
+        let identity = |node: &str| PeerIdentity {
+            node: node.into(),
+            ..Default::default()
+        };
+        let local = identity("nA");
+        let remote = identity("tailscale:nB");
+        assert!(verify_selection(&selected, &local, &remote, &[]).is_ok());
+        assert!(verify_selection(&selected, &identity("nC"), &remote, &[]).is_err());
+        assert!(verify_selection(&selected, &local, &identity("nC"), &[]).is_err());
+        assert!(verify_selection(&selected, &local, &identity("iroh:nB"), &[]).is_err());
+        let revoked: Peer = serde_json::from_value(json!({
+            "daemon":"dmn_b", "epoch":1, "node":"nB", "roles":["authority"],
+            "enrolled_at":"2026-01-01T00:00:00Z", "revoked_at":"2026-01-02T00:00:00Z"
+        }))
+        .unwrap();
+        assert!(verify_selection(&selected, &local, &remote, &[revoked]).is_err());
+        args["identity"] = Value::Null;
+        assert!(EnrollArguments::parse(&args).is_err());
+        args["identity"] = json!("new");
+        args["peer"] = Value::Null;
+        assert!(EnrollArguments::parse(&args).is_err());
+    }
 }

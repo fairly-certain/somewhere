@@ -120,8 +120,10 @@ pub(super) fn register(
 pub(super) fn serving(
     transport: Transport,
     fast: Option<Arc<dyn sw_transport::FastReads>>,
+    federation: &Arc<sw_federation::Federation>,
 ) -> Transport {
-    let transport = transport.with_host_tailscale(crate::host_tailscale::adapter());
+    let transport =
+        transport.with_host_tailscale(crate::host_tailscale::adapter(federation.clone()));
     match fast {
         Some(fast) => transport.with_fast_reads(fast),
         None => transport,

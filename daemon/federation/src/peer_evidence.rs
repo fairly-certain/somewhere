@@ -327,6 +327,8 @@ pub(crate) fn hello_failed(error: PeerError) -> EffectError {
 
 #[cfg(test)]
 mod tests {
+    mod network_setup;
+
     use std::collections::BTreeMap;
 
     use axum::http::StatusCode;
@@ -433,6 +435,12 @@ mod tests {
 
     impl World {
         async fn open() -> Self {
+            let world = Self::empty(77).await;
+            world.seed();
+            world
+        }
+
+        async fn empty(seed: u64) -> Self {
             let dir = tempfile::tempdir().unwrap();
             let mut composer = Composer::new();
             composer.adapter("test");
@@ -450,7 +458,7 @@ mod tests {
                     path: &dir.path().join("fed.db"),
                     policy: allow_all(),
                     kernel: KernelConfig::default(),
-                    ids: Box::new(RngIds::seeded(77)),
+                    ids: Box::new(RngIds::seeded(seed)),
                     clock: Arc::new(FixedClock(ts())),
                     runtime: tokio::runtime::Handle::current(),
                     driver: DriverConfig::default(),
@@ -466,7 +474,9 @@ mod tests {
             // A View read goes through the driver after its startup records, so the
             // cursor the seeded rows are cached at stays the newest.
             let _ = peers_now(&world.fed).await;
-            world.seed();
+            world
+                .fed
+                .store_peers(world.daemon.feed().newest(), Vec::new());
             world
         }
 
@@ -663,14 +673,7 @@ mod tests {
     /// The peer routes behind the carrier middleware, with `evidence`, when given, attached
     /// by an outer carrier layer, served over plain HTTP on loopback.
     async fn serve(world: &World, evidence: Option<PeerEvidence>) -> String {
-        let fed = world.fed.clone();
-        let mut app = sw_transport::peer_routes::peer_router(PeerRoutes::new(fed.clone()))
-            .merge(crate::seat::peer_seat_router(fed.clone()))
-            .merge(crate::crdt::peer_sync_router(fed.clone()))
-            .layer(axum::middleware::from_fn_with_state(
-                fed,
-                inject_tailscale_evidence,
-            ));
+        let mut app = crate::carrier::peer_app(world.fed.clone());
         if let Some(evidence) = evidence {
             app = app.layer(axum::middleware::from_fn(
                 move |mut request: Request, next: Next| {

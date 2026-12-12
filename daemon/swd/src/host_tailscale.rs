@@ -4,6 +4,8 @@
 //! local TCP + same-user proof) via [`sw_federation::localapi::LocalApi`]. Never persists
 //! ephemeral `AuthURL` login links to disk or the Operation journal.
 
+mod setup;
+
 use std::sync::Arc;
 
 use jiff::SignedDuration;
@@ -19,14 +21,16 @@ const REAUTH_POLL_INTERVAL: SignedDuration = SignedDuration::from_millis(200);
 
 #[derive(Debug)]
 struct LocalHostTailscale {
+    federation: Option<Arc<sw_federation::Federation>>,
     endpoint_override: Option<Endpoint>,
     clock: Arc<dyn Clock>,
     poll_interval: SignedDuration,
     poll_attempts: usize,
 }
 
-pub(crate) fn adapter() -> Arc<dyn HostTailscale> {
+pub(crate) fn adapter(federation: Arc<sw_federation::Federation>) -> Arc<dyn HostTailscale> {
     Arc::new(LocalHostTailscale {
+        federation: (std::env::var("SW_NETWORK_SETUP").as_deref() != Ok("0")).then_some(federation),
         endpoint_override: None,
         clock: Arc::new(SystemClock),
         poll_interval: REAUTH_POLL_INTERVAL,
@@ -140,12 +144,23 @@ fn status_payload(status: &Status, auth_url: Option<&str>) -> Value {
 }
 
 impl HostTailscale for LocalHostTailscale {
-    fn status(&self) -> EffectFuture<'_, Result<Value, EffectError>> {
+    fn status(
+        &self,
+        daemon: sw_core::Daemon,
+        scope: sw_kernel::Scope,
+    ) -> EffectFuture<'_, Result<Value, EffectError>> {
         Box::pin(async move {
             let api = self.discover()?;
-            let status = api.status(false).await.map_err(map_localapi_error)?;
-            let auth = validated_https_url(&status.auth_url).map(str::to_owned);
-            Ok(status_payload(&status, auth.as_deref()))
+            let status = api
+                .status(self.federation.is_some())
+                .await
+                .map_err(map_localapi_error)?;
+            let mut out = status_payload(&status, Some(&status.auth_url));
+            if let Some(federation) = &self.federation {
+                out["network_setup"] =
+                    setup::observe(federation, &status, self.clock.now(), &daemon, &scope).await;
+            }
+            Ok(out)
         })
     }
 
@@ -256,6 +271,7 @@ mod tests {
         )
         .await;
         let adapter = LocalHostTailscale {
+            federation: None,
             endpoint_override: Some(ep),
             clock: Arc::new(SystemClock),
             poll_interval: SignedDuration::from_millis(5),
@@ -281,6 +297,7 @@ mod tests {
     async fn reauth_maps_403_to_operator_required_and_rejects_non_https_url() {
         let (_dir1, ep1, _) = spawn_mock_localapi("HTTP/1.1 403 Forbidden", "").await;
         let denied = LocalHostTailscale {
+            federation: None,
             endpoint_override: Some(ep1),
             clock: Arc::new(SystemClock),
             poll_interval: SignedDuration::from_millis(5),
@@ -292,6 +309,7 @@ mod tests {
         let (_dir2, ep2, _) =
             spawn_mock_localapi("HTTP/1.1 204 No Content", "javascript:alert(1)").await;
         let bad_url = LocalHostTailscale {
+            federation: None,
             endpoint_override: Some(ep2),
             clock: Arc::new(SystemClock),
             poll_interval: SignedDuration::from_millis(5),

@@ -54,6 +54,7 @@ pub mod log;
 pub mod machine_host;
 mod memory;
 pub mod mirror;
+mod network_policy;
 pub mod network_work;
 pub mod notify;
 pub mod output;

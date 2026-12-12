@@ -989,7 +989,7 @@ async fn lifetime(
         .with_client_devices(serving.client_devices.clone())
         .with_shared_allowed_contexts(serving.allowed_contexts);
     let app = sw_transport::app(
-        workspace::serving(transport.clone(), serving.fast),
+        workspace::serving(transport.clone(), serving.fast, &peers.federation),
         serving.owner.clone(),
     );
     // The peer routes and enrolled client devices on the tailnet listener, and the carriers.

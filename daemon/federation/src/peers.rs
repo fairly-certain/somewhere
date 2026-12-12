@@ -252,6 +252,14 @@ pub fn standing<'a>(peers: &'a [Peer], daemon: &str) -> (Standing, Option<&'a Pe
         .unwrap_or((Standing::Unknown, None))
 }
 
+/// Pins a choice from the local setup screen. Neither ID is identity evidence.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Selection {
+    pub local_node_id: String,
+    pub node_id: String,
+}
+
 /// The arguments of `kernel.daemon.enroll.v1`: the tailnet address of the peer to enrol,
 /// none to enrol this daemon itself, the roles the person approves, a display name, and
 /// `identity: new` to bind only an ID nobody holds.
@@ -263,6 +271,7 @@ pub struct EnrollArguments {
     pub roles: Vec<Role>,
     #[serde(default)]
     pub identity: Option<String>,
+    pub selection: Option<Selection>,
     #[serde(default)]
     pub display_name: Option<String>,
 }
@@ -298,6 +307,15 @@ impl EnrollArguments {
             return Err(bad(
                 "the peer's address is empty or has surrounding space".into()
             ));
+        }
+        if let Some(selected) = &a.selection
+            && (a.peer.is_none()
+                || fresh != Fresh::New
+                || selected.local_node_id.is_empty()
+                || selected.node_id.is_empty()
+                || selected.node_id == selected.local_node_id)
+        {
+            return Err(bad("select two distinct nodes for a new peer".into()));
         }
         Ok((a, fresh))
     }
@@ -629,6 +647,7 @@ mod tests {
             peer: peer.map(str::to_owned),
             roles: vec![Role::Catalogue, Role::Authority, Role::Catalogue],
             identity: None,
+            selection: None,
             display_name: None,
         }
     }

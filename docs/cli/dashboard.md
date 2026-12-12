@@ -3,6 +3,38 @@
 `sw fleet` and `sw dashboard` show every development machine across the hosts you work from: the Mac
 (Apple container) and any Linux host (Firecracker) whose daemon is enrolled with this one over the tailnet.
 
+## Connect two devices over Tailscale
+
+Start Somewhere with Tailscale signed in on both computers. The installed daemon normally
+runs with `--tailnet`. If it cannot serve HTTPS, check `sw readiness daemon` and your
+tailnet certificate settings. Seeing a device in Tailscale only proves it is listed there.
+To turn off device discovery and setup on this host, set `SW_NETWORK_SETUP=0` in the
+daemon environment and restart it. Existing enrolments and manual commands still work.
+
+1. On the computer where you want to see the fleet, run `sw network setup` or open
+   **Devices → Connect a device** in Somewhere Desktop. Choose the computer running the
+   workspaces. Confirm that you trust it to supply fleet information (the authority role).
+2. On the computer running the workspaces, run `sw network setup --allow-catalogue` and select
+   the first computer, or choose **Allow fleet access** in Desktop. This lets that computer
+   read your fleet. Either role lets the peer request private previews and tunnels subject to
+   the host's access checks. Screen viewing and control have separate permissions.
+3. Refresh on the first computer. Run `sw network setup --status` and `sw fleet` to see
+   whether fleet information has arrived. Test a known private preview separately.
+   A successful greeting alone cannot verify access to a service.
+
+Use `sw network setup --peer <node-id>` to select one device. JSON and non-interactive
+setup only report current state. `sw doctor` can suggest setup without starting it.
+If both computers chose the authority role, check `sw daemon peers` on the sharing computer.
+To replace the viewer's role, run `sw daemon enroll --peer <viewer-tailnet-name> --role catalogue`
+there after confirming the name. Specify both roles explicitly to keep both directions.
+To withdraw trust, use `sw daemon revoke <daemon-id>` on each host that granted it.
+
+If both devices are online and you need an administrator to review network access, run
+`sw network setup --peer <node-id> --request-access`. This prints a review request for
+one TCP direction. Check addresses, port and existing rules before using the enclosed
+`grant` in the tailnet policy. Keep the request private. It contains device identifiers and
+addresses. It never writes policy, enables a relay or grants access on the other host.
+
 ## Developer workbench
 
 Machine names open feature-specific home screens with service controls, repository/database
