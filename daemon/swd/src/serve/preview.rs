@@ -173,7 +173,7 @@ impl PreviewUrls for Adapter {
                         if self.web_proxy.serving()
                             && let Some(peer_label) = self.federation.peer_short_name(&owner).await
                         {
-                            if self.web_proxy.ensure_port(port) {
+                            if self.web_proxy.peer_port_bound(port) {
                                 return Ok(PreviewUrlAnswer {
                                     machine: peer.machine,
                                     provider: peer.provider,

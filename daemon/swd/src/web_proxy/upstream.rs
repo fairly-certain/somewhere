@@ -80,7 +80,17 @@ impl WebProxy {
         self.reconcile(&mut state, &wanted);
     }
 
-    /// Ensures loopback listeners are open on `port` for on-demand peer or cloud proxying.
+    /// Only advertise direct peer links backed by a running endpoint. Reconciliation
+    /// closes on-demand listeners, so other ports need the mux or a dedicated tunnel.
+    pub(crate) fn peer_port_bound(&self, port: u16) -> bool {
+        matches!(self.state().slots.get(&port), Some(Slot::Bound))
+            && self
+                .peer_dialer
+                .get()
+                .is_some_and(|dialer| dialer.peer_endpoint_ports().contains(&port))
+    }
+
+    /// Ensures loopback listeners are open on `port` for on-demand cloud proxying.
     /// Returns true if `port` is bound (or already bound), false if reserved/unserving/in use.
     pub(crate) fn ensure_port(&self, port: u16) -> bool {
         if !self.serving() || port < 1024 || self.reserved.contains_key(&port) {

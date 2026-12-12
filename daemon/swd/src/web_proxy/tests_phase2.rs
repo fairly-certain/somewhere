@@ -618,6 +618,7 @@ async fn peer_endpoint_ports_auto_bind_route_and_unbind_without_local_machines()
                 "serve() must proactively bind running peer ports: {:?}",
                 proxy.status().ports
             );
+            assert!(proxy.peer_port_bound(direct_port));
             tokio::task::yield_now().await;
             let addr = std::net::SocketAddr::from(([127, 0, 0, 1], direct_port));
             let reply = raw_http(
@@ -640,6 +641,8 @@ async fn peer_endpoint_ports_auto_bind_route_and_unbind_without_local_machines()
 
             // Stopping the remote VM (no longer advertised) closes the direct listener cleanly.
             dialer.peer_ports.lock().unwrap().clear();
+            // Even while the socket is still open, the next refresh will close it.
+            assert!(!proxy.peer_port_bound(direct_port));
             let snap = proxy.ingress_snapshot("mac-local");
             assert!(
                 !snap.ports.contains(&direct_port),
