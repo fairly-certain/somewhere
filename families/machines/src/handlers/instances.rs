@@ -495,3 +495,63 @@ impl Instances {
         Ok((reconciled.rows, json!(page.coverage)))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::freshness::FreshnessHandles;
+
+    fn served(kind: &str) -> Served {
+        Served {
+            kind: ProviderKind::new(kind).expect("kind"),
+            class: ProviderClass::EvidenceOnly,
+            inventory: None,
+            lifecycle: None,
+            provisioning: crate::provisioning::Provisioning::None,
+            ready: None,
+            guest: None,
+            idleness: Idleness::Reported,
+            captures: None,
+            executor: None,
+            preview: None,
+            channel: false,
+            restores: None,
+            data_locality: None,
+            cost: None,
+            economics: None,
+        }
+    }
+
+    /// Two instances of one kind: a write that names its instance (as `fleet.converge.v1`'s
+    /// `guest.upgrade.v1` does from the selected `machines` row) targets exactly that one, not
+    /// the first instance of the kind its machine name is qualified with.
+    #[test]
+    fn a_named_instance_is_targeted_exactly_among_two_of_one_kind() {
+        let by_id: BTreeMap<InstanceId, Served> = ["fc-a", "fc-b"]
+            .into_iter()
+            .map(|id| (InstanceId::new(id).expect("id"), served("firecracker")))
+            .collect();
+        let instances = Instances {
+            host: InstanceId::new("fc-a").expect("id"),
+            host_name: "local".into(),
+            by_id,
+            daemon: sw_core::Composer::new().family_daemon(),
+            freshness: Arc::new(InventoryFreshness::new(FreshnessHandles::default())),
+            target_guestd_version: None,
+            guestd_versions: Mutex::new(BTreeMap::new()),
+            machine_contexts: Mutex::new(Instances::load_machine_contexts(None)),
+            machine_contexts_path: None,
+        };
+        let (id, _, name) = instances
+            .target("firecracker/sb", Some("fc-b"))
+            .expect("target");
+        assert_eq!(id.as_str(), "fc-b");
+        assert_eq!(name.name, "sb");
+        let (first, _, _) = instances.target("firecracker/sb", None).expect("target");
+        assert_eq!(
+            first.as_str(),
+            "fc-a",
+            "without the instance, the first of the kind is taken"
+        );
+    }
+}

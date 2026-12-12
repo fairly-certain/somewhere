@@ -13,6 +13,12 @@ use crate::Core;
 use crate::core::{Outcome, ViewPage};
 use crate::error::{CoreError, Result};
 
+mod catalog;
+
+pub use self::catalog::{
+    ClientDownload, UpdateClientCatalogEntry, UpdateClientTarget, rollout_bucket,
+};
+
 /// The `updates` View name.
 pub const UPDATES_VIEW: &str = "updates";
 
@@ -188,20 +194,6 @@ impl<'de> Deserialize<'de> for UpdateState {
             None => Self::default(),
         })
     }
-}
-
-/// One thin client's release in the manifest's `clients` catalog (`UpdateClientCatalogEntry`).
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(default)]
-pub struct UpdateClientCatalogEntry {
-    #[serde(deserialize_with = "default_on_null")]
-    pub version: String,
-    #[serde(deserialize_with = "default_on_null")]
-    pub archive: String,
-    #[serde(deserialize_with = "default_on_null")]
-    pub archive_sha256: String,
-    pub appcast: Option<String>,
-    pub min_daemon_api: Option<u64>,
 }
 
 /// An error carried on the host's `UpdateStatusRow`.
@@ -924,21 +916,23 @@ mod tests {
                 let args = &intent["arguments"];
                 let mut guard = state.lock().unwrap();
                 guard.submitted.push(intent.clone());
-                guard.registered_client = Some(json!({
-                    "key": format!("client:{}", args["client_id"].as_str().unwrap()),
-                    "kind": "client",
-                    "client_id": args["client_id"],
-                    "client_kind": args["client_kind"],
-                    "version": args["version"],
-                    "platform": args["platform"],
-                    "update_driver": args["update_driver"],
-                    "compatible": true,
-                    "reload_requested": false,
-                    "last_seen": "2026-11-25T21:05:00Z",
-                    "available_version": "0.43.0"
-                }));
+                if args.get("client_id").is_some() {
+                    guard.registered_client = Some(json!({
+                        "key": format!("client:{}", args["client_id"].as_str().unwrap()),
+                        "kind": "client",
+                        "client_id": args["client_id"],
+                        "client_kind": args["client_kind"],
+                        "version": args["version"],
+                        "platform": args["platform"],
+                        "update_driver": args["update_driver"],
+                        "compatible": true,
+                        "reload_requested": false,
+                        "last_seen": "2026-11-25T21:05:00Z",
+                        "available_version": "0.43.0"
+                    }));
+                }
                 let mut op = op_sample.clone();
-                op["capability"] = json!(sw_names::UPDATES_CLIENT_REGISTER_V1);
+                op["capability"] = intent["capability"].clone();
                 op["arguments"] = args.clone();
                 op["intent"]["key"] = intent["key"].clone();
                 (202, vec![("Sw-Intent-Outcome", "new")], op)
@@ -1042,5 +1036,17 @@ mod tests {
             guard.submitted[0]["arguments"]["api_version"],
             CONTRACT_VERSION
         );
+        drop(guard);
+
+        // A typed request missing its required member is refused before anything is sent.
+        assert!(matches!(
+            core.submit_host_upgrade(&crate::HostUpgradeRequest::new(" "), None),
+            Err(CoreError::Invalid { .. })
+        ));
+        assert!(matches!(
+            core.quarantine_release(&crate::ReleaseQuarantineRequest::new("v1", ""), None),
+            Err(CoreError::Invalid { .. })
+        ));
+        assert_eq!(server.state.lock().unwrap().submitted.len(), 1);
     }
 }

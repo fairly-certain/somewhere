@@ -9893,6 +9893,21 @@ pub struct UpdateClientCatalogEntry {
     ///The lowest contract_version a daemon must serve for this client release.
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
     pub min_daemon_api: ::std::option::Option<u64>,
+    ///The release notes a client shows before it updates.
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub notes_url: ::std::option::Option<::std::string::String>,
+    ///Whether a client older than version must update before it keeps working.
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub required: ::std::option::Option<bool>,
+    ///The share of clients, by a stable hash of client_id, offered this release; all of them when absent.
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub rollout_percent: ::std::option::Option<i64>,
+    ///Per-platform downloads of this release by target, such as macos-arm64, macos-arm64-dmg, linux-x64, linux-x64-sig, linux-arm64 or windows-x64. Absent from a single-archive client; archive and archive_sha256 still name its primary download.
+    #[serde(
+        default,
+        skip_serializing_if = ":: std :: collections :: HashMap::is_empty"
+    )]
+    pub targets: ::std::collections::HashMap<::std::string::String, UpdateClientTarget>,
     pub version: ::std::string::String,
 }
 ///`UpdateClientCatalogEntryArchiveSha256`
@@ -9936,6 +9951,123 @@ impl ::std::convert::TryFrom<::std::string::String> for UpdateClientCatalogEntry
     }
 }
 impl<'de> ::serde::Deserialize<'de> for UpdateClientCatalogEntryArchiveSha256 {
+    fn deserialize<D>(deserializer: D) -> ::std::result::Result<Self, D::Error>
+    where
+        D: ::serde::Deserializer<'de>,
+    {
+        ::std::string::String::deserialize(deserializer)?
+            .parse()
+            .map_err(|e: self::error::ConversionError| {
+                <D::Error as ::serde::de::Error>::custom(e.to_string())
+            })
+    }
+}
+///One platform's download of a thin client release in the clients catalog.
+#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
+pub struct UpdateClientTarget {
+    pub sha256: UpdateClientTargetSha256,
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub sig_sha256: ::std::option::Option<UpdateClientTargetSigSha256>,
+    ///A detached signature over the download, such as an Ed25519 .sig.
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub sig_url: ::std::option::Option<::std::string::String>,
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub size: ::std::option::Option<u64>,
+    pub url: ::std::string::String,
+}
+///`UpdateClientTargetSha256`
+#[derive(::serde::Serialize, Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[serde(transparent)]
+pub struct UpdateClientTargetSha256(::std::string::String);
+impl ::std::ops::Deref for UpdateClientTargetSha256 {
+    type Target = ::std::string::String;
+    fn deref(&self) -> &::std::string::String {
+        &self.0
+    }
+}
+impl ::std::convert::From<UpdateClientTargetSha256> for ::std::string::String {
+    fn from(value: UpdateClientTargetSha256) -> Self {
+        value.0
+    }
+}
+impl ::std::str::FromStr for UpdateClientTargetSha256 {
+    type Err = self::error::ConversionError;
+    fn from_str(value: &str) -> ::std::result::Result<Self, self::error::ConversionError> {
+        static PATTERN: ::std::sync::LazyLock<::regress::Regex> =
+            ::std::sync::LazyLock::new(|| ::regress::Regex::new("^[0-9a-f]{64}$").unwrap());
+        if PATTERN.find(value).is_none() {
+            return Err("doesn't match pattern \"^[0-9a-f]{64}$\"".into());
+        }
+        Ok(Self(value.to_string()))
+    }
+}
+impl ::std::convert::TryFrom<&str> for UpdateClientTargetSha256 {
+    type Error = self::error::ConversionError;
+    fn try_from(value: &str) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+impl ::std::convert::TryFrom<::std::string::String> for UpdateClientTargetSha256 {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: ::std::string::String,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+impl<'de> ::serde::Deserialize<'de> for UpdateClientTargetSha256 {
+    fn deserialize<D>(deserializer: D) -> ::std::result::Result<Self, D::Error>
+    where
+        D: ::serde::Deserializer<'de>,
+    {
+        ::std::string::String::deserialize(deserializer)?
+            .parse()
+            .map_err(|e: self::error::ConversionError| {
+                <D::Error as ::serde::de::Error>::custom(e.to_string())
+            })
+    }
+}
+///`UpdateClientTargetSigSha256`
+#[derive(::serde::Serialize, Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[serde(transparent)]
+pub struct UpdateClientTargetSigSha256(::std::string::String);
+impl ::std::ops::Deref for UpdateClientTargetSigSha256 {
+    type Target = ::std::string::String;
+    fn deref(&self) -> &::std::string::String {
+        &self.0
+    }
+}
+impl ::std::convert::From<UpdateClientTargetSigSha256> for ::std::string::String {
+    fn from(value: UpdateClientTargetSigSha256) -> Self {
+        value.0
+    }
+}
+impl ::std::str::FromStr for UpdateClientTargetSigSha256 {
+    type Err = self::error::ConversionError;
+    fn from_str(value: &str) -> ::std::result::Result<Self, self::error::ConversionError> {
+        static PATTERN: ::std::sync::LazyLock<::regress::Regex> =
+            ::std::sync::LazyLock::new(|| ::regress::Regex::new("^[0-9a-f]{64}$").unwrap());
+        if PATTERN.find(value).is_none() {
+            return Err("doesn't match pattern \"^[0-9a-f]{64}$\"".into());
+        }
+        Ok(Self(value.to_string()))
+    }
+}
+impl ::std::convert::TryFrom<&str> for UpdateClientTargetSigSha256 {
+    type Error = self::error::ConversionError;
+    fn try_from(value: &str) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+impl ::std::convert::TryFrom<::std::string::String> for UpdateClientTargetSigSha256 {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: ::std::string::String,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+impl<'de> ::serde::Deserialize<'de> for UpdateClientTargetSigSha256 {
     fn deserialize<D>(deserializer: D) -> ::std::result::Result<Self, D::Error>
     where
         D: ::serde::Deserializer<'de>,

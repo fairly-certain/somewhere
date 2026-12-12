@@ -34,6 +34,46 @@
             "archive_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             "min_daemon_api": 9,
             "version": "0.43.0"
+          },
+          "somewhere-desktop": {
+            "archive": "somewhere-desktop-0.9.0-linux-x64.tar.zst",
+            "archive_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "min_daemon_api": 9,
+            "notes_url": "https://example.invalid/somewhere-desktop/notes/0.9.0",
+            "required": false,
+            "rollout_percent": 50,
+            "targets": {
+              "linux-arm64": {
+                "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+                "size": 38500000,
+                "url": "https://example.invalid/somewhere-desktop-0.9.0-linux-arm64.tar.zst"
+              },
+              "linux-arm64-sig": {
+                "sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+                "url": "https://example.invalid/somewhere-desktop-0.9.0-linux-arm64.tar.zst.sig"
+              },
+              "linux-x64": {
+                "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                "sig_sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+                "sig_url": "https://example.invalid/somewhere-desktop-0.9.0-linux-x64.tar.zst.sig",
+                "size": 39000000,
+                "url": "https://example.invalid/somewhere-desktop-0.9.0-linux-x64.tar.zst"
+              },
+              "macos-arm64": {
+                "sha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+                "size": 41000000,
+                "url": "https://example.invalid/somewhere-desktop-0.9.0-macos-arm64.zip"
+              },
+              "macos-arm64-dmg": {
+                "sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+                "url": "https://example.invalid/somewhere-desktop-0.9.0-macos-arm64.dmg"
+              },
+              "windows-x64": {
+                "sha256": "2222222222222222222222222222222222222222222222222222222222222222",
+                "url": "https://example.invalid/somewhere-desktop-0.9.0-windows-x64.msi"
+              }
+            },
+            "version": "0.9.0"
           }
         },
         "current_version": "v0.42.0",

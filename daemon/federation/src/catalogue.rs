@@ -425,6 +425,15 @@ impl Catalogue for Federation {
     ) -> sw_core::RemoteFuture<'a> {
         Box::pin(self.remote_operation(daemon, id))
     }
+
+    fn carried_at_owner<'a>(
+        &'a self,
+        daemon: &'a Daemon,
+        owner: &'a str,
+        intent: &'a sw_kernel::Intent,
+    ) -> sw_core::KeyedFuture<'a> {
+        Box::pin(self.find_carried_at_owner(daemon, owner, intent))
+    }
 }
 
 /// How long one relayed batch may take, the owner's read included.

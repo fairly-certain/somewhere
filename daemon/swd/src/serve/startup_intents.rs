@@ -427,6 +427,7 @@ mod tests {
             pressure,
             startup_intents,
             allowed_contexts,
+            convergence,
         } = compose(
             &extras,
             &clock,
@@ -511,6 +512,7 @@ mod tests {
                     pressure,
                     startup_intents,
                     allowed_contexts,
+                    convergence,
                 },
                 &extras,
                 &clock,

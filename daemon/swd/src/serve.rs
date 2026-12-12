@@ -240,6 +240,8 @@ pub struct Composed {
     pressure: Arc<crate::host_pressure::HostPressureTracker>,
     pub(crate) startup_intents: Option<startup_intents::StartupIntents>,
     pub allowed_contexts: sw_transport::AllowedContexts,
+    /// The convergence hooks, whose deferred targets the lifetime replays on reconnect.
+    pub convergence: crate::updates::ConvergenceHooks,
 }
 
 /// Composes `forged` without joining a tailnet (for offline/integration tests).
@@ -553,6 +555,7 @@ fn compose(
         web_proxy,
         ticket_snapshots,
         allowed_contexts,
+        convergence,
     } = crate::host_services::register(
         &mut composer,
         mirror_runner,
@@ -601,6 +604,7 @@ fn compose(
         // The catalogue Views, which a replica folds whether or not this daemon runs machines.
         catalogue::views()?,
     ));
+    crate::convergence::peer_release::attach(&convergence, &federation, paths, config);
     web_proxy.attach_peer_dialer(Arc::new(crate::web_proxy::FederationPeerDialer(
         federation.clone(),
     )));
@@ -673,6 +677,7 @@ fn compose(
         pressure,
         startup_intents: startup_intents::snapshot(startup_intents_slot.get().cloned())?,
         allowed_contexts,
+        convergence,
     })
 }
 
@@ -777,6 +782,7 @@ pub fn run(flags: &Flags, extras: &dyn Extras) -> Result<Exit, SwdError> {
         pressure,
         startup_intents,
         allowed_contexts,
+        convergence,
     } = compose(extras, &clock, &config, &paths, running, tailnet)?;
     // A daemon that runs bundles pins the built-in bundle's Generation on every Operation
     // of a registered capability; one that runs none keeps its tuple as it was.
@@ -853,6 +859,7 @@ pub fn run(flags: &Flags, extras: &dyn Extras) -> Result<Exit, SwdError> {
             pressure,
             startup_intents,
             allowed_contexts,
+            convergence,
         },
         extras,
         &clock,
@@ -904,6 +911,7 @@ struct Serving {
     pressure: Arc<crate::host_pressure::HostPressureTracker>,
     startup_intents: Option<startup_intents::StartupIntents>,
     allowed_contexts: sw_transport::AllowedContexts,
+    convergence: crate::updates::ConvergenceHooks,
 }
 
 /// The federation and, under `--tailnet`, the connections its listener accepts.
@@ -1011,6 +1019,13 @@ async fn lifetime(
     if let Some(b) = serving.brokered {
         background.spawn(b.run(daemon.clone()));
     }
+    // Wake-on-reconnect replays the targets fleet.converge.v1 deferred, as peers answer again,
+    // and reconciles in-flight detached activations to publish verified PeerClaim v2 digests.
+    background.spawn(crate::convergence::reconnect::run(
+        serving.convergence,
+        daemon.clone(),
+        clock.clone(),
+    ));
     bundles::restore_and_start(&daemon, reads.extensions).await;
     startup_intents::spawn(&mut background, serving.startup_intents, &daemon, recovery);
     // The web proxy serves until the driver exits, its tasks owned by this future.

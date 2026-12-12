@@ -3,15 +3,20 @@
 //! wake-on-reconnect, full-jitter backoff over injectable `Clock`, and circuit-breaking
 //! auto-rollback with verbatim `fleet.converge.halted` evidence & notification.
 
+mod checks;
+pub mod context;
+pub mod deferred;
+mod describe;
+mod guard;
 pub mod handlers;
+pub mod live;
+pub mod peer_release;
+pub mod reconnect;
 pub mod waves;
 
-use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 
-use jiff::{SignedDuration, Timestamp};
-use serde::{Deserialize, Serialize};
+use jiff::SignedDuration;
 use serde_json::{Map, Value, json};
 use sw_compute::Clock;
 use sw_core::{Composer, DaemonSlot};
@@ -20,6 +25,8 @@ use sw_kernel::{
     RuleSource, Side,
 };
 
+pub use self::context::StepContext;
+pub use self::deferred::{ConvergenceState, DeferredTarget, Woke};
 use crate::SwdError;
 use crate::updates::{ClientPresenceStore, QuarantineStore};
 
@@ -40,6 +47,42 @@ pub mod reason {
     pub const SW_CONVERGE_DISABLED: Reason = Reason::new("SW_CONVERGE_DISABLED");
     pub const SW_HOST_UPGRADE_FAILED: Reason = Reason::new("SW_HOST_UPGRADE_FAILED");
     pub const SW_BUNDLE_SYNC_FAILED: Reason = Reason::new("SW_BUNDLE_SYNC_FAILED");
+    /// A target is neither this host nor an enrolled peer.
+    pub const SW_CONVERGE_TARGET_UNKNOWN: Reason = Reason::new("SW_CONVERGE_TARGET_UNKNOWN");
+    /// No capability on this daemon can converge the target.
+    pub const SW_CONVERGE_UNSUPPORTED: Reason = Reason::new("SW_CONVERGE_UNSUPPORTED");
+    /// The release's signed manifest or guest agent is not staged on this host.
+    pub const SW_CONVERGE_RELEASE_MISSING: Reason = Reason::new("SW_CONVERGE_RELEASE_MISSING");
+    /// A dispatched step waits on a person's decision.
+    pub const SW_CONVERGE_APPROVAL_REQUIRED: Reason = Reason::new("SW_CONVERGE_APPROVAL_REQUIRED");
+    /// A dispatched step did not settle within the executor's bound.
+    pub const SW_CONVERGE_DISPATCH_TIMEOUT: Reason = Reason::new("SW_CONVERGE_DISPATCH_TIMEOUT");
+    /// A target cannot roll back by itself; its release stays quarantined.
+    pub const SW_CONVERGE_ROLLBACK_UNSUPPORTED: Reason =
+        Reason::new("SW_CONVERGE_ROLLBACK_UNSUPPORTED");
+    /// The staged or applied release's manifest digest is not the pinned one.
+    pub const SW_HOST_UPGRADE_DIGEST_MISMATCH: Reason =
+        Reason::new("SW_HOST_UPGRADE_DIGEST_MISMATCH");
+    /// The host updater staged the release and deferred applying it.
+    pub const SW_HOST_UPGRADE_DEFERRED: Reason = Reason::new("SW_HOST_UPGRADE_DEFERRED");
+    /// A pinned digest or channel cannot be checked, or the target cannot be upgraded this
+    /// way (a `local` channel, a remote owner's guest agent).
+    pub const SW_CONVERGE_TARGET_UNSUPPORTED: Reason =
+        Reason::new("SW_CONVERGE_TARGET_UNSUPPORTED");
+    /// A peer answered a live upgrade without live evidence (a simulated executor).
+    pub const SW_CONVERGE_PEER_NOT_LIVE: Reason = Reason::new("SW_CONVERGE_PEER_NOT_LIVE");
+    /// The release's signed manifest names another channel than the one requested.
+    pub const SW_HOST_UPGRADE_CHANNEL_MISMATCH: Reason =
+        Reason::new("SW_HOST_UPGRADE_CHANNEL_MISMATCH");
+    /// A quarantine or rollback record could not be written durably.
+    pub const SW_CONVERGE_STATE_UNWRITTEN: Reason = Reason::new("SW_CONVERGE_STATE_UNWRITTEN");
+    /// This host is the canary, but its release activates only after the run returns, so it
+    /// gives no live health signal before the later waves would run.
+    pub const SW_CONVERGE_LOCAL_CANARY_UNVERIFIED: Reason =
+        Reason::new("SW_CONVERGE_LOCAL_CANARY_UNVERIFIED");
+    /// The canary's step succeeded, but its release was not verified active within the
+    /// settle wait, so the later waves are not released.
+    pub const SW_CONVERGE_CANARY_UNVERIFIED: Reason = Reason::new("SW_CONVERGE_CANARY_UNVERIFIED");
 }
 
 /// Result of dispatching one convergence target step.
@@ -52,13 +95,24 @@ pub enum TargetOutcome {
 }
 
 /// Pluggable execution backend for Stage 7 convergence waves (real daemon or test harness).
+///
+/// Every step takes the [`StepContext`] of the Operation it runs in, so what it submits acts
+/// for that Operation's caller, as its child, under deterministic keys.
 pub trait ConvergenceExecutor: Send + Sync + std::fmt::Debug {
     fn is_enabled(&self) -> bool {
         true
     }
 
+    /// `live` for an executor that changes real targets; `simulated` for one that only
+    /// answers. `host.upgrade.v1` reports it, and a coordinator refuses a peer's success that
+    /// is not `live`.
+    fn executor_kind(&self) -> &'static str {
+        "simulated"
+    }
+
     fn upgrade_host<'a>(
         &'a self,
+        ctx: &'a StepContext,
         host: &'a str,
         target_version: &'a str,
         manifest_digest: Option<&'a str>,
@@ -67,22 +121,30 @@ pub trait ConvergenceExecutor: Send + Sync + std::fmt::Debug {
 
     fn upgrade_gateway<'a>(
         &'a self,
+        ctx: &'a StepContext,
         gateway: &'a str,
         target_version: &'a str,
         manifest_digest: Option<&'a str>,
     ) -> EffectFuture<'a, TargetOutcome>;
 
+    /// Syncs `bundle`, here or on `target_host`. `trust`, when given, is the caller's
+    /// required trust tier (`trusted` or `untrusted`), forwarded to the capability that
+    /// applies it, which refuses a tier the host's configuration does not give the bundle.
+    #[allow(clippy::too_many_arguments)]
     fn sync_bundle<'a>(
         &'a self,
+        ctx: &'a StepContext,
         bundle: &'a str,
         version: Option<&'a str>,
         digest: Option<&'a str>,
+        trust: Option<&'a str>,
         target_host: Option<&'a str>,
         dry_run: bool,
     ) -> EffectFuture<'a, TargetOutcome>;
 
     fn upgrade_sandbox<'a>(
         &'a self,
+        ctx: &'a StepContext,
         sandbox: &'a str,
         target_version: &'a str,
         manifest_digest: Option<&'a str>,
@@ -90,10 +152,105 @@ pub trait ConvergenceExecutor: Send + Sync + std::fmt::Debug {
 
     fn rollback_target<'a>(
         &'a self,
+        ctx: &'a StepContext,
         wave: &'a str,
         target: &'a str,
         target_version: &'a str,
     ) -> EffectFuture<'a, Result<(), String>>;
+
+    /// Runs once the run's steps all succeeded, before its Operation returns: the live
+    /// executor schedules the detached activation of a local host it staged here, so `swd`
+    /// never restarts itself inside the Operation. Answers what it scheduled.
+    fn finish<'a>(&'a self, ctx: &'a StepContext) -> EffectFuture<'a, Value> {
+        let _ = ctx;
+        Box::pin(async { Value::Null })
+    }
+
+    /// The quarantine the `updates` View holds for `version`, when it holds one: a replay
+    /// reads it beside the durable store, so a release quarantined elsewhere (a peer's fold,
+    /// a person's `release.quarantine.v1`) is never replayed. Answers its reason, or an error
+    /// when the View cannot be read, on which a replay fails closed.
+    fn quarantined_in_view<'a>(
+        &'a self,
+        version: &'a str,
+    ) -> EffectFuture<'a, Result<Option<String>, String>> {
+        let _ = version;
+        Box::pin(async { Ok(None) })
+    }
+
+    /// Runs when a deferred `target` of `ctx`'s run converged on reconnect: the live executor
+    /// starts only that target's staged activation and leaves the rest of the run (its other
+    /// activations and rollback records) alone. Answers what it scheduled.
+    fn finish_target<'a>(
+        &'a self,
+        ctx: &'a StepContext,
+        target: &'a str,
+    ) -> EffectFuture<'a, Value> {
+        let _ = (ctx, target);
+        Box::pin(async { Value::Null })
+    }
+
+    /// Whether `host` is only staged in its step and activated after the run returns (this
+    /// host, for the live executor): as a canary it proves nothing before later waves run.
+    fn activates_after_run<'a>(&'a self, host: &'a str) -> EffectFuture<'a, bool> {
+        let _ = host;
+        Box::pin(async { false })
+    }
+
+    /// Verifies that canary `host`, whose step succeeded with `detail`, runs the release
+    /// before later waves depend on it: the live executor accepts a receipt that says the
+    /// release is active, else waits a bounded time for the peer to advertise it, and fails
+    /// otherwise. A simulated executor has nothing more to check.
+    fn verify_canary<'a>(
+        &'a self,
+        host: &'a str,
+        detail: Value,
+    ) -> EffectFuture<'a, TargetOutcome> {
+        let _ = host;
+        Box::pin(async move { TargetOutcome::Succeeded { detail } })
+    }
+
+    /// Why the channel `ctx` follows cannot be converged (`local`, or a name `sw update`
+    /// does not follow), checked before any wave starts; none when it can.
+    fn refuse_channel(&self, ctx: &StepContext) -> Option<String> {
+        let _ = ctx;
+        None
+    }
+
+    /// The executor's clock, when it has one: a replay refuses a grant that ended by it.
+    fn now(&self) -> Option<jiff::Timestamp> {
+        None
+    }
+
+    /// Runs once as the daemon starts serving: the live executor cancels the recorded
+    /// children of runs that are no longer running (aborted at their bound, or stopped by a
+    /// crash) and reconciles its detached activations again. Answers what it did.
+    fn recover(&self) -> EffectFuture<'_, Value> {
+        Box::pin(async { Value::Null })
+    }
+
+    /// Whether detached local activations are still in flight waiting for updater exit.
+    fn has_in_flight_activations(&self) -> bool {
+        false
+    }
+
+    /// Re-checks in-flight detached activations against the current release and updater log.
+    fn reconcile_activations_now(&self) -> Value {
+        Value::Null
+    }
+
+    /// Attaches the live federation handle so canary verification queries peer `/hello`.
+    fn attach_federation(&self, federation: Arc<sw_federation::Federation>) {
+        let _ = federation;
+    }
+
+    /// Runs when a wave halts or a step times out: the live executor cancels the children of
+    /// `ctx`'s Operation still running, and drops a local activation it staged for the run.
+    /// Answers what it cancelled.
+    fn halt<'a>(&'a self, ctx: &'a StepContext) -> EffectFuture<'a, Value> {
+        let _ = ctx;
+        Box::pin(async { Value::Null })
+    }
 }
 
 /// Default local/in-process executor wired when no custom harness executor is injected.
@@ -121,6 +278,7 @@ impl ConvergenceExecutor for DefaultConvergenceExecutor {
 
     fn upgrade_host<'a>(
         &'a self,
+        _ctx: &'a StepContext,
         host: &'a str,
         target_version: &'a str,
         manifest_digest: Option<&'a str>,
@@ -143,6 +301,7 @@ impl ConvergenceExecutor for DefaultConvergenceExecutor {
 
     fn upgrade_gateway<'a>(
         &'a self,
+        _ctx: &'a StepContext,
         gateway: &'a str,
         target_version: &'a str,
         manifest_digest: Option<&'a str>,
@@ -163,9 +322,11 @@ impl ConvergenceExecutor for DefaultConvergenceExecutor {
 
     fn sync_bundle<'a>(
         &'a self,
+        _ctx: &'a StepContext,
         bundle: &'a str,
         version: Option<&'a str>,
         digest: Option<&'a str>,
+        trust: Option<&'a str>,
         target_host: Option<&'a str>,
         dry_run: bool,
     ) -> EffectFuture<'a, TargetOutcome> {
@@ -178,6 +339,7 @@ impl ConvergenceExecutor for DefaultConvergenceExecutor {
                     "bundle": bundle,
                     "version": version,
                     "digest": digest,
+                    "trust": trust,
                     "target_host": target_host,
                     "dry_run": dry_run,
                 }),
@@ -187,6 +349,7 @@ impl ConvergenceExecutor for DefaultConvergenceExecutor {
 
     fn upgrade_sandbox<'a>(
         &'a self,
+        _ctx: &'a StepContext,
         sandbox: &'a str,
         target_version: &'a str,
         manifest_digest: Option<&'a str>,
@@ -207,161 +370,12 @@ impl ConvergenceExecutor for DefaultConvergenceExecutor {
 
     fn rollback_target<'a>(
         &'a self,
+        _ctx: &'a StepContext,
         _wave: &'a str,
         _target: &'a str,
         _target_version: &'a str,
     ) -> EffectFuture<'a, Result<(), String>> {
         Box::pin(async { Ok(()) })
-    }
-}
-
-/// Offline target deferred with `wake_on_reconnect` for automatic convergence on reconnect.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DeferredTarget {
-    pub key: String,
-    pub wave: String,
-    pub target: String,
-    pub target_version: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub manifest_digest: Option<String>,
-    pub wake_on_reconnect: bool,
-    pub reason: String,
-    pub deferred_at: Timestamp,
-}
-
-/// Shared convergence state: deferred offline targets and `fleet.converge.halted` evidence.
-#[derive(Debug, Default)]
-pub struct ConvergenceState {
-    deferred: Mutex<BTreeMap<String, DeferredTarget>>,
-    halted_evidence: Mutex<Vec<Value>>,
-    evidence_path: Mutex<Option<PathBuf>>,
-}
-
-impl ConvergenceState {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn with_evidence_path(path: impl AsRef<Path>) -> Self {
-        Self {
-            deferred: Mutex::default(),
-            halted_evidence: Mutex::default(),
-            evidence_path: Mutex::new(Some(path.as_ref().to_path_buf())),
-        }
-    }
-
-    pub fn set_evidence_path(&self, path: Option<PathBuf>) {
-        if let Ok(mut guard) = self.evidence_path.lock() {
-            *guard = path;
-        }
-    }
-
-    pub fn defer(&self, item: DeferredTarget) {
-        self.deferred
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(item.key.clone(), item);
-    }
-
-    pub fn deferred_list(&self) -> Vec<DeferredTarget> {
-        self.deferred
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .values()
-            .cloned()
-            .collect()
-    }
-
-    pub fn halted_evidence(&self) -> Vec<Value> {
-        self.halted_evidence
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
-    }
-
-    pub(crate) fn record_halted(&self, record: Value) {
-        self.halted_evidence
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(record.clone());
-        let path = self
-            .evidence_path
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
-        if let Some(path) = path {
-            if let Some(parent) = path.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            if let Ok(line) = serde_json::to_string(&record) {
-                let mut buf = std::fs::read(&path).unwrap_or_default();
-                if !buf.is_empty() && !buf.ends_with(b"\n") {
-                    buf.push(b'\n');
-                }
-                buf.extend_from_slice(line.as_bytes());
-                buf.push(b'\n');
-                let _ = sw_store::durable::replace(&path, &buf);
-            }
-        }
-    }
-
-    /// Replays deferred `wake_on_reconnect` targets matching `target_name` once it reconnects.
-    pub async fn wake_reconnected(
-        &self,
-        executor: &dyn ConvergenceExecutor,
-        target_name: &str,
-    ) -> Vec<(String, bool)> {
-        let matching: Vec<DeferredTarget> = {
-            let guard = self.deferred.lock().unwrap_or_else(PoisonError::into_inner);
-            guard
-                .values()
-                .filter(|d| d.wake_on_reconnect && d.target == target_name)
-                .cloned()
-                .collect()
-        };
-        let mut results = Vec::new();
-        for item in matching {
-            let outcome = match item.wave.as_str() {
-                "canary" | "hosts_bundles" => {
-                    executor
-                        .upgrade_host(
-                            &item.target,
-                            &item.target_version,
-                            item.manifest_digest.as_deref(),
-                            false,
-                        )
-                        .await
-                }
-                "gateways" => {
-                    executor
-                        .upgrade_gateway(
-                            &item.target,
-                            &item.target_version,
-                            item.manifest_digest.as_deref(),
-                        )
-                        .await
-                }
-                "sandboxes" => {
-                    executor
-                        .upgrade_sandbox(
-                            &item.target,
-                            &item.target_version,
-                            item.manifest_digest.as_deref(),
-                        )
-                        .await
-                }
-                _ => continue,
-            };
-            let ok = matches!(outcome, TargetOutcome::Succeeded { .. });
-            if ok {
-                self.deferred
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .remove(&item.key);
-            }
-            results.push((item.key, ok));
-        }
-        results
     }
 }
 

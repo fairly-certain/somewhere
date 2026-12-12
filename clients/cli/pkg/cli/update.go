@@ -17,7 +17,7 @@ import (
 
 func newUpdateCommand(options *globalOptions, service UpdateService) *cobra.Command {
 	var check, applyDaemon, stageOnly, waitForDrain, ifIdle bool
-	var requested, from, signers, channel, mirrorURL string
+	var requested, from, signers, channel, mirrorURL, staged, expectDigest string
 	command := &cobra.Command{
 		Use:         "update",
 		Short:       "Check for or install a verified Somewhere release",
@@ -29,6 +29,12 @@ func newUpdateCommand(options *globalOptions, service UpdateService) *cobra.Comm
 			}
 			if from != "" && (channel != "" || mirrorURL != "") {
 				return clierror.New("SW_UPDATE_FLAGS_CONFLICT", "--from installs a local build and cannot be combined with --channel or --mirror-url")
+			}
+			if staged != "" && (from != "" || check || stageOnly || mirrorURL != "") {
+				return clierror.New("SW_UPDATE_FLAGS_CONFLICT", "--staged activates a release already committed here, so it cannot be combined with --from, --check, --stage-only or --mirror-url")
+			}
+			if expectDigest != "" && (from != "" || check) {
+				return clierror.New("SW_UPDATE_FLAGS_CONFLICT", "--expect-manifest-digest pins a signed release, so it cannot be combined with --from or --check")
 			}
 			if stageOnly && (waitForDrain || ifIdle) {
 				return clierror.New("SW_UPDATE_FLAGS_CONFLICT", "--stage-only never applies a release, so it cannot be combined with --wait-for-drain or --if-idle")
@@ -44,6 +50,7 @@ func newUpdateCommand(options *globalOptions, service UpdateService) *cobra.Comm
 			opts := updater.InstallOptions{
 				Version: requested, From: from, ApplyDaemon: applyDaemon, SignersPath: signers,
 				Channel: channel, MirrorURL: mirrorURL, StageOnly: stageOnly, WaitForDrain: waitForDrain, IfIdle: ifIdle,
+				Staged: staged, ExpectManifestDigest: expectDigest,
 			}
 			if check {
 				var status updater.Status
@@ -65,10 +72,10 @@ func newUpdateCommand(options *globalOptions, service UpdateService) *cobra.Comm
 
 			var result updater.Result
 			var err error
-			if withOpts, ok := service.(UpdateWithOptionsService); ok && (applyDaemon || signers != "" || channel != "" || mirrorURL != "" || stageOnly || waitForDrain || ifIdle) {
+			if withOpts, ok := service.(UpdateWithOptionsService); ok && (applyDaemon || signers != "" || channel != "" || mirrorURL != "" || stageOnly || waitForDrain || ifIdle || staged != "" || expectDigest != "") {
 				result, err = withOpts.InstallWithOptions(cmd.Context(), opts)
-			} else if channel != "" || mirrorURL != "" || stageOnly || waitForDrain || ifIdle {
-				return clierror.New("SW_UPDATE_INTERNAL", "this updater does not support update channels, mirrors, staging, draining or idle-aware apply")
+			} else if channel != "" || mirrorURL != "" || stageOnly || waitForDrain || ifIdle || staged != "" || expectDigest != "" {
+				return clierror.New("SW_UPDATE_INTERNAL", "this updater does not support update channels, mirrors, staging, staged activation, digest pins, draining or idle-aware apply")
 			} else if from != "" {
 				result, err = service.InstallLocal(cmd.Context(), from)
 			} else {
@@ -92,6 +99,8 @@ func newUpdateCommand(options *globalOptions, service UpdateService) *cobra.Comm
 	command.Flags().BoolVar(&stageOnly, "stage-only", false, "Verify and commit the release under releases/ without making it current")
 	command.Flags().BoolVar(&waitForDrain, "wait-for-drain", false, "When Operations pin the running swd build, wait for them to finish, then resume the update")
 	command.Flags().BoolVar(&ifIdle, "if-idle", false, "Stage the release and apply it only when no interactive session or live VPN sign-in is active")
+	command.Flags().StringVar(&staged, "staged", "", "Activate the release already committed at this releases/ directory, from its own signed manifest, without downloading")
+	command.Flags().StringVar(&expectDigest, "expect-manifest-digest", "", "Refuse, before changing anything, a release whose canonical manifest digest is not this sha256:<hex>")
 	command.Flags().StringVar(&mirrorURL, "mirror-url", "", "Read releases from this https:// mirror serving channels/<channel>.json instead of GitHub")
 	command.AddCommand(newUpdateFinalizePrivilegedCommand(options, service))
 	return command

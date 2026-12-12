@@ -19,7 +19,7 @@
 - [Somewhere configuration (`sw config show|explain`)](config.md)
 - Host release updates (`sw update`):
   - Check or apply verified releases over HTTPS (no `gh` CLI required): `sw update --check [--channel stable|beta|canary]`, `sw update [--channel canary] [--apply-daemon]`.
-  - Background staging and drain-safe apply: `sw update --stage-only`, `--wait-for-drain` (auto-resumes when `SW_GENERATION_PINNED` Operations settle), `--if-idle` (defers while an interactive session or VPN sign-in is active).
+  - Background staging and drain-safe apply: `sw update --stage-only`, `--wait-for-drain` (auto-resumes when `SW_GENERATION_PINNED` Operations settle), `--if-idle` (defers while an interactive session or VPN sign-in is active). `--expect-manifest-digest sha256:<hex>` refuses any release whose canonical manifest digest differs before anything changes, and `--staged <releases/dir>` activates a release already committed there without downloading it again (what `swd`'s live convergence runs after its step returns).
   - Local dev install: `make dev-install` (stages `dist/` and runs `sw update --from dist --apply-daemon`).
   - Privileged helpers: skipped automatically when `binary_sha256` is unchanged; run `sudo sw update finalize-privileged` when prompted.
 

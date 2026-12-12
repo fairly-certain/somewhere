@@ -76,6 +76,8 @@ sudo sw update finalize-privileged
 
 For multi-host fleet rollouts across canary host, gateways, hosts/bundles, sandboxes, and clients, trigger convergence (`fleet.converge.v1`) from the Web UI or Desktop app Updates view.
 
+With `updates.experimental_convergence` and `updates.live_convergence` both on, the coordinating daemon only stages its own release inside the rollout (`sw update --stage-only --expect-manifest-digest`), checks the staged manifest's canonical digest and channel, and records a checkpoint in `~/.local/state/somewhere/convergence/activations.json`. Once every wave succeeds, it launches `sw update --staged <dir> --expect-manifest-digest <digest> --wait-for-drain --apply-daemon` detached (its own systemd user unit, or its own session), after the Operation returns, so `swd` never restarts itself mid-rollout. A halted rollout discards the checkpoint. Peers are sent `host.upgrade.v1` as the person who started the rollout, and count only when they answer with `executor: "live"` and the pinned digest. Targets deferred with `defer_offline` are kept in `deferred.json` beside it and replayed, after a quarantine check, when their peer answers again.
+
 ## Verification
 
 Check that the release workflow succeeded and published all required manifests and signatures:

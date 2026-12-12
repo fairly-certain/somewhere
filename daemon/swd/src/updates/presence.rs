@@ -120,6 +120,29 @@ impl ClientPresenceStore {
             .collect()
     }
 
+    /// Whether any thin client is registered: `fleet.converge.v1`'s last wave asks each one
+    /// to reload.
+    pub(crate) fn has_clients(&self) -> bool {
+        !self.lock().clients.is_empty()
+    }
+
+    /// Registers a thin client as `updates.client.register.v1` would (tests outside this
+    /// module).
+    #[cfg(test)]
+    pub(crate) fn register_test_client(&self, client_id: &str, now: Timestamp) {
+        self.register(
+            Registration {
+                client_id: client_id.to_owned(),
+                client_kind: "desktop".into(),
+                version: "v0.46.0".into(),
+                platform: "linux-amd64".into(),
+                update_driver: "self".into(),
+                api_version: None,
+            },
+            now,
+        );
+    }
+
     /// Marks every registered thin client to reload.
     pub(crate) fn reload_all(
         &self,
@@ -176,7 +199,8 @@ impl ClientPresenceStore {
         let r = &presence.registration;
         let compatible = r.api_version.is_none_or(|v| v == self.daemon_api);
         let available = catalog.get(&r.client_kind).filter(|release| {
-            release.min_daemon_api.is_none_or(|m| m <= self.daemon_api)
+            in_rollout(release, &r.client_id)
+                && release.min_daemon_api.is_none_or(|m| m <= self.daemon_api)
                 && matches!(
                     (version::client(&release.version), version::client(&r.version)),
                     (Some(a), Some(b)) if a.compare(&b) == Some(std::cmp::Ordering::Greater)
@@ -204,6 +228,36 @@ impl ClientPresenceStore {
         }
         row
     }
+}
+
+/// Whether `client_id` is offered `release`, by the precedence `sw-client-core`'s
+/// `UpdateClientCatalogEntry::in_rollout` applies too: a `rollout_percent` over 100 (which the
+/// check already leaves out of the catalog) is invalid and offers it to no one, `required` or
+/// not; otherwise `required` always is, an absent `rollout_percent` offers it to every client,
+/// `0` to none, and `1..=100` to the clients whose [`rollout_bucket`] is below it.
+pub(super) fn in_rollout(release: &ClientRelease, client_id: &str) -> bool {
+    if release.rollout_percent.is_some_and(|p| p > 100) {
+        return false;
+    }
+    if release.required == Some(true) {
+        return true;
+    }
+    match release.rollout_percent {
+        None => true,
+        Some(percent @ 1..=100) => rollout_bucket(client_id) < u64::from(percent),
+        Some(_) => false,
+    }
+}
+
+/// The 0-99 rollout bucket of `client_id`: 64-bit FNV-1a over its UTF-8 bytes, mod 100, as
+/// `sw_client_core::rollout_bucket` computes it.
+pub(super) fn rollout_bucket(client_id: &str) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in client_id.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash % 100
 }
 
 fn rows_receipt(rows: Vec<Map<String, Value>>, summary: String) -> Receipt {
@@ -363,6 +417,7 @@ mod tests {
                 archive_sha256: "a".repeat(64),
                 appcast: None,
                 min_daemon_api,
+                ..ClientRelease::default()
             },
         )])
     }
@@ -387,6 +442,58 @@ mod tests {
         let old = store.register(mac("c", "0.42.0", Some(7)), now());
         assert_eq!(old["compatible"], false);
         assert!(old.get("available_version").is_none());
+    }
+
+    /// The vector `sw-client-core`'s `rollout_precedence_and_buckets_match_the_shared_vector`
+    /// checks too, so the daemon and its clients offer a release to the same clients.
+    #[test]
+    fn rollout_matches_the_client_core_vector() {
+        for (id, bucket) in [
+            ("client-0", 15),
+            ("client-1", 4),
+            ("desktop-1", 37),
+            ("", 37),
+        ] {
+            assert_eq!(rollout_bucket(id), bucket, "{id}");
+        }
+        let release = |required: Option<bool>, percent: Option<u8>| ClientRelease {
+            required,
+            rollout_percent: percent,
+            ..ClientRelease::default()
+        };
+        let cases = [
+            (None, None, true),
+            (None, Some(0), false),
+            (None, Some(37), false),
+            (None, Some(38), true),
+            (None, Some(100), true),
+            (None, Some(101), false),
+            (Some(true), Some(0), true),
+            (Some(true), Some(101), false),
+            (Some(false), Some(0), false),
+        ];
+        for (required, percent, offered) in cases {
+            assert_eq!(
+                in_rollout(&release(required, percent), "desktop-1"),
+                offered,
+                "required={required:?} rollout_percent={percent:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_zero_percent_rollout_offers_nothing_unless_the_release_is_required() {
+        let store = ClientPresenceStore::new(8);
+        let mut catalog = release("0.43.0", Some(8));
+        catalog.get_mut("mac-app").unwrap().rollout_percent = Some(0);
+        store.set_catalog(catalog.clone());
+        let row = store.register(mac("a", "0.42.0", Some(8)), now());
+        assert!(row.get("available_version").is_none(), "{row:?}");
+
+        catalog.get_mut("mac-app").unwrap().required = Some(true);
+        store.set_catalog(catalog);
+        let row = store.register(mac("a", "0.42.0", Some(8)), now());
+        assert_eq!(row["available_version"], "0.43.0");
     }
 
     // Failure mode: a reload naming a client that never registered is refused, not a silent

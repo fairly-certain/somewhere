@@ -2734,6 +2734,10 @@ sw_contract::UpdateClientCatalogEntry.appcast: ::std::option::Option<::std::stri
 sw_contract::UpdateClientCatalogEntry.archive: ::std::string::String
 sw_contract::UpdateClientCatalogEntry.archive_sha256: UpdateClientCatalogEntryArchiveSha256
 sw_contract::UpdateClientCatalogEntry.min_daemon_api: ::std::option::Option<u64>
+sw_contract::UpdateClientCatalogEntry.notes_url: ::std::option::Option<::std::string::String>
+sw_contract::UpdateClientCatalogEntry.required: ::std::option::Option<bool>
+sw_contract::UpdateClientCatalogEntry.rollout_percent: ::std::option::Option<i64>
+sw_contract::UpdateClientCatalogEntry.targets: ::std::collections::HashMap<::std::string::String, UpdateClientTarget>
 sw_contract::UpdateClientCatalogEntry.version: ::std::string::String
 sw_contract::UpdateClientCatalogEntry: struct UpdateClientCatalogEntry {}  #[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
 sw_contract::UpdateClientCatalogEntryArchiveSha256: impl ::std::convert::TryFrom<&str> for UpdateClientCatalogEntryArchiveSha256
@@ -2746,6 +2750,32 @@ sw_contract::UpdateClientCatalogEntryArchiveSha256: impl ::std::str::FromStr for
 sw_contract::UpdateClientCatalogEntryArchiveSha256: impl ::std::str::FromStr for UpdateClientCatalogEntryArchiveSha256 :: type Err = self::error::ConversionError
 sw_contract::UpdateClientCatalogEntryArchiveSha256: impl<'de> ::serde::Deserialize<'de> for UpdateClientCatalogEntryArchiveSha256
 sw_contract::UpdateClientCatalogEntryArchiveSha256: struct UpdateClientCatalogEntryArchiveSha256(..)  #[derive(::serde::Serialize, Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+sw_contract::UpdateClientTarget.sha256: UpdateClientTargetSha256
+sw_contract::UpdateClientTarget.sig_sha256: ::std::option::Option<UpdateClientTargetSigSha256>
+sw_contract::UpdateClientTarget.sig_url: ::std::option::Option<::std::string::String>
+sw_contract::UpdateClientTarget.size: ::std::option::Option<u64>
+sw_contract::UpdateClientTarget.url: ::std::string::String
+sw_contract::UpdateClientTarget: struct UpdateClientTarget {}  #[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
+sw_contract::UpdateClientTargetSha256: impl ::std::convert::TryFrom<&str> for UpdateClientTargetSha256
+sw_contract::UpdateClientTargetSha256: impl ::std::convert::TryFrom<&str> for UpdateClientTargetSha256 :: type Error = self::error::ConversionError
+sw_contract::UpdateClientTargetSha256: impl ::std::convert::TryFrom<::std::string::String> for UpdateClientTargetSha256
+sw_contract::UpdateClientTargetSha256: impl ::std::convert::TryFrom<::std::string::String> for UpdateClientTargetSha256 :: type Error = self::error::ConversionError
+sw_contract::UpdateClientTargetSha256: impl ::std::ops::Deref for UpdateClientTargetSha256
+sw_contract::UpdateClientTargetSha256: impl ::std::ops::Deref for UpdateClientTargetSha256 :: type Target = ::std::string::String
+sw_contract::UpdateClientTargetSha256: impl ::std::str::FromStr for UpdateClientTargetSha256
+sw_contract::UpdateClientTargetSha256: impl ::std::str::FromStr for UpdateClientTargetSha256 :: type Err = self::error::ConversionError
+sw_contract::UpdateClientTargetSha256: impl<'de> ::serde::Deserialize<'de> for UpdateClientTargetSha256
+sw_contract::UpdateClientTargetSha256: struct UpdateClientTargetSha256(..)  #[derive(::serde::Serialize, Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+sw_contract::UpdateClientTargetSigSha256: impl ::std::convert::TryFrom<&str> for UpdateClientTargetSigSha256
+sw_contract::UpdateClientTargetSigSha256: impl ::std::convert::TryFrom<&str> for UpdateClientTargetSigSha256 :: type Error = self::error::ConversionError
+sw_contract::UpdateClientTargetSigSha256: impl ::std::convert::TryFrom<::std::string::String> for UpdateClientTargetSigSha256
+sw_contract::UpdateClientTargetSigSha256: impl ::std::convert::TryFrom<::std::string::String> for UpdateClientTargetSigSha256 :: type Error = self::error::ConversionError
+sw_contract::UpdateClientTargetSigSha256: impl ::std::ops::Deref for UpdateClientTargetSigSha256
+sw_contract::UpdateClientTargetSigSha256: impl ::std::ops::Deref for UpdateClientTargetSigSha256 :: type Target = ::std::string::String
+sw_contract::UpdateClientTargetSigSha256: impl ::std::str::FromStr for UpdateClientTargetSigSha256
+sw_contract::UpdateClientTargetSigSha256: impl ::std::str::FromStr for UpdateClientTargetSigSha256 :: type Err = self::error::ConversionError
+sw_contract::UpdateClientTargetSigSha256: impl<'de> ::serde::Deserialize<'de> for UpdateClientTargetSigSha256
+sw_contract::UpdateClientTargetSigSha256: struct UpdateClientTargetSigSha256(..)  #[derive(::serde::Serialize, Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 sw_contract::UpdateState: enum UpdateState  #[derive(::serde::Deserialize, ::serde::Serialize, Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 sw_contract::UpdateState: impl ::std::convert::TryFrom<&str> for UpdateState
 sw_contract::UpdateState: impl ::std::convert::TryFrom<&str> for UpdateState :: type Error = self::error::ConversionError

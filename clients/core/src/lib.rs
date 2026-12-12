@@ -37,6 +37,7 @@ pub mod session;
 pub mod sse;
 pub mod store;
 pub mod transport;
+pub mod update_requests;
 pub mod updates;
 pub mod views;
 
@@ -77,9 +78,13 @@ pub use crate::transport::{
     ClientStream, ForeignConnector, ForeignStream, ForeignStreamConnector, Interrupter,
     StreamConnector, StreamError, UnixStreamConnector,
 };
+pub use crate::update_requests::{
+    FleetConvergeRequest, HostUpgradeRequest, ReleaseQuarantineRequest, SnoozeDecisionRequest,
+};
 pub use crate::updates::{
-    ClientPresence, ClientPresenceInput, ClientReloadSignal, HostUpdateStatus, UpdateChannel,
-    UpdateClientCatalogEntry, UpdateState, UpdateStatusError, UpdatesSnapshot, parse_reload_signal,
+    ClientDownload, ClientPresence, ClientPresenceInput, ClientReloadSignal, HostUpdateStatus,
+    UpdateChannel, UpdateClientCatalogEntry, UpdateClientTarget, UpdateState, UpdateStatusError,
+    UpdatesSnapshot, parse_reload_signal, rollout_bucket,
 };
 pub use crate::views::ViewRows;
 

@@ -132,7 +132,12 @@ impl UpdateSource for LocalSource {
 }
 
 /// One thin client's release in the manifest's `clients` catalog.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// `archive` and `archive_sha256` stay required: an N-1 daemon reads every entry strictly, so a
+/// multi-platform client such as `somewhere-desktop` still names one primary archive beside its
+/// per-platform `targets`. Every newer member is optional and omitted when absent, so an N-1
+/// client reading the View sees the entry it always did.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClientRelease {
     pub version: String,
     pub archive: String,
@@ -141,6 +146,33 @@ pub struct ClientRelease {
     pub appcast: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_daemon_api: Option<u32>,
+    /// Per-platform downloads by target, such as `macos-arm64`, `macos-arm64-dmg`,
+    /// `linux-x64`, `linux-x64-sig`, `linux-arm64` or `windows-x64`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub targets: BTreeMap<String, ClientReleaseTarget>,
+    /// The release notes a client shows before it updates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes_url: Option<String>,
+    /// Whether a client older than `version` must update before it keeps working.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub required: Option<bool>,
+    /// The share of clients, 0 to 100, offered this release; all of them when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rollout_percent: Option<u8>,
+}
+
+/// One platform's download of a thin client release.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClientReleaseTarget {
+    pub url: String,
+    pub sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
+    /// A detached signature over the download, such as an Ed25519 `.sig`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sig_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sig_sha256: Option<String>,
 }
 
 /// The members of `release-manifest.json` the check reads; any other is ignored, so a newer
@@ -150,8 +182,27 @@ struct Manifest {
     schema_version: u32,
     version: String,
     channel: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "readable_clients")]
     clients: BTreeMap<String, ClientRelease>,
+}
+
+/// The catalog's entries this build reads: an entry a newer manifest writes in a shape it
+/// does not know (or a `rollout_percent` over 100) is left out rather than failing the host's
+/// whole row.
+fn readable_clients<'de, D>(deserializer: D) -> Result<BTreeMap<String, ClientRelease>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = Option::<BTreeMap<String, Value>>::deserialize(deserializer)?.unwrap_or_default();
+    Ok(raw
+        .into_iter()
+        .filter_map(|(kind, value)| {
+            serde_json::from_value::<ClientRelease>(value)
+                .ok()
+                .filter(|r| r.rollout_percent.is_none_or(|p| p <= 100))
+                .map(|r| (kind, r))
+        })
+        .collect())
 }
 
 /// `staged.json`: the release the host updater unpacked beside the current one.
@@ -584,6 +635,83 @@ mod tests {
             receipt.summary.contains("v0.43.0 is the newest"),
             "{}",
             receipt.summary
+        );
+    }
+
+    const DESKTOP_MANIFEST: &str = r#"{"schema_version":2,"version":"v0.47.0","channel":"stable","clients":{
+        "mac-app":{"version":"0.47.0","archive":"ForgeMac-0.47.0.zip","archive_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+        "somewhere-desktop":{"version":"0.9.0","archive":"somewhere-desktop-0.9.0-linux-x64.tar.zst","archive_sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "min_daemon_api":9,"notes_url":"https://example.invalid/notes/0.9.0","required":false,"rollout_percent":25,
+            "targets":{
+                "macos-arm64":{"url":"https://example.invalid/d-0.9.0-macos-arm64.zip","size":41000000,"sha256":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"},
+                "macos-arm64-dmg":{"url":"https://example.invalid/d-0.9.0.dmg","sha256":"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"},
+                "linux-x64":{"url":"https://example.invalid/d-0.9.0-linux-x64.tar.zst","size":39000000,"sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","sig_url":"https://example.invalid/d-0.9.0-linux-x64.tar.zst.sig","sig_sha256":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee","future_delta_url":"ignored"},
+                "windows-x64":{"url":"https://example.invalid/d-0.9.0-windows-x64.msi","sha256":"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"}
+            }},
+        "future-client":{"version":"1.0.0","targets":{}},
+        "over-rolled":{"version":"1.0.0","archive":"x.zip","archive_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","required":true,"rollout_percent":101}
+    }}"#;
+
+    // A multi-platform desktop client carries its per-platform targets, notes, required flag
+    // and rollout share into the host row; an entry this build cannot read is left out without
+    // costing the rest of the catalog.
+    #[test]
+    fn a_multi_platform_desktop_entry_reads_with_its_targets_and_unreadable_entries_drop() {
+        let (row, catalog) = host_row(
+            Channel::Stable,
+            "v0.46.0",
+            observed(Some(DESKTOP_MANIFEST)),
+            now(),
+        );
+        assert_eq!(row["state"], "available");
+        assert!(row.get("error").is_none(), "{row:?}");
+        assert_eq!(
+            catalog.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["mac-app", "somewhere-desktop"]
+        );
+        let desktop = &catalog["somewhere-desktop"];
+        assert_eq!(desktop.rollout_percent, Some(25));
+        assert_eq!(desktop.required, Some(false));
+        assert_eq!(desktop.targets.len(), 4);
+        let linux = &desktop.targets["linux-x64"];
+        assert_eq!(linux.size, Some(39_000_000));
+        assert!(
+            linux
+                .sig_url
+                .as_deref()
+                .is_some_and(|u| u.ends_with(".sig"))
+        );
+        let shown = &row["clients"]["somewhere-desktop"];
+        assert_eq!(
+            shown["targets"]["macos-arm64-dmg"]["url"],
+            "https://example.invalid/d-0.9.0.dmg"
+        );
+        assert_eq!(shown["notes_url"], "https://example.invalid/notes/0.9.0");
+        assert!(
+            shown["targets"]["linux-x64"]
+                .get("future_delta_url")
+                .is_none(),
+            "unknown target members are not echoed"
+        );
+    }
+
+    // N-1: a catalog entry with none of the newer members is written exactly as before, with
+    // no empty targets or null members an older client would trip on.
+    #[test]
+    fn a_single_archive_entry_serialises_as_it_did_before_targets() {
+        let (row, _) = host_row(Channel::Stable, "v0.42.0", observed(Some(MANIFEST)), now());
+        let entry = row["clients"]["mac-app"].as_object().expect("entry");
+        let mut keys: Vec<&str> = entry.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "appcast",
+                "archive",
+                "archive_sha256",
+                "min_daemon_api",
+                "version"
+            ]
         );
     }
 }

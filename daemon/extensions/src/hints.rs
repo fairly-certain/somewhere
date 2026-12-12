@@ -142,6 +142,10 @@ pub const HINTS: &[Hint] = &[
         "Read the modules View; no .previous generation exists to roll back to, so install or upgrade with kernel.module.upgrade.v1.",
     ),
     hint(
+        "SW_MODULE_UPGRADE_GENERATION_CHANGED",
+        "Read the modules View for the bundle's active digest, then roll back with that expected_generation or leave the newer generation in place.",
+    ),
+    hint(
         "SW_MODULE_UPGRADE_DRAIN_TIMEOUT",
         "Wait for in-flight operations to finish in the modules View, or raise drain_timeout_ms and retry the same call with the same key.",
     ),

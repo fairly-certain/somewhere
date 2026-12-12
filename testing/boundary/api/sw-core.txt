@@ -33,6 +33,7 @@ sw_core::Carried.operation: Value
 sw_core::Carried: struct Carried {}  #[derive(Clone, Debug, PartialEq)]
 sw_core::CarryFuture: type CarryFuture<'a> = Pin<Box<dyn Future<Output = Result<Carried, Refusal>> + Send + 'a>>
 sw_core::Catalogue: trait Catalogue: Send + Sync + fmt::Debug
+sw_core::Catalogue: trait item fn carried_at_owner<'a>(&'a self, daemon: &'a Daemon, owner: &'a str, intent: &'a Intent) -> KeyedFuture<'a> (provided)
 sw_core::Catalogue: trait item fn carry<'a>(&'a self, daemon: &'a Daemon, owner: &'a str, intent: Intent) -> CarryFuture<'a> (provided)
 sw_core::Catalogue: trait item fn has_remote_rows(&self, _view: &str) -> bool (provided)
 sw_core::Catalogue: trait item fn part<'a>(&'a self, daemon: &'a Daemon, view: &'a str, now: Timestamp) -> PartFuture<'a>
@@ -87,6 +88,7 @@ sw_core::Daemon: impl Daemon :: async fn artifacts_derived_from(&self, instance:
 sw_core::Daemon: impl Daemon :: async fn by_key(&self, scope: Scope, key: IntentKey) -> Result<Option<OperationId>, CoreError>
 sw_core::Daemon: impl Daemon :: async fn cancel_orphaned_context_schedules(&self, capability: &CapabilityName, active_contexts: &BTreeSet<ContextId>) -> Result<usize, String>
 sw_core::Daemon: impl Daemon :: async fn carried(&self, id: OperationId) -> Result<Option<(OperationId, sw_kernel::proxy::ProxiedRef, Value)>, CoreError>
+sw_core::Daemon: impl Daemon :: async fn carried_at_owner(&self, owner: &str, intent: &Intent) -> Result<Option<Value>, CoreError>
 sw_core::Daemon: impl Daemon :: async fn carried_here(&self) -> Result<Vec<(OperationId, DaemonId)>, CoreError>
 sw_core::Daemon: impl Daemon :: async fn carry(&self, owner: &str, intent: Intent) -> Result<crate::Carried, CoreError>
 sw_core::Daemon: impl Daemon :: async fn catalogue_view(&self, request: ViewRequest) -> Result<ViewPage, CoreError>
@@ -180,6 +182,7 @@ sw_core::Feed: struct Feed {..}  #[derive(Debug)]
 sw_core::Follow: enum Follow  #[derive(Clone, Debug, PartialEq)]
 sw_core::Follow::Behind: Behind
 sw_core::Follow::Entries: Entries { entries: Vec<Arc<Committed>>, pending: usize }
+sw_core::KeyedFuture: type KeyedFuture<'a> = Pin<Box<dyn Future<Output = Result<Option<Value>, Refusal>> + Send + 'a>>
 sw_core::Load.in_flight: BTreeMap<String, usize>
 sw_core::Load.queue_depth: usize
 sw_core::Load.steps: Steps

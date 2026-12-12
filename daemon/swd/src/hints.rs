@@ -190,6 +190,62 @@ pub const HINTS: &[Hint] = &[
         "Read sw://views/updates for the host upgrade failure and retry host.upgrade.v1 or run updates.gc.v1 if space is low.",
     ),
     hint(
+        "SW_CONVERGE_TARGET_UNKNOWN",
+        "Read sw://views/peers for the enrolled peers' names, then call fleet.converge.v1 again naming only them or this host.",
+    ),
+    hint(
+        "SW_CONVERGE_UNSUPPORTED",
+        "Read sw://views/registry for the upgrade capabilities this daemon registers, then call fleet.converge.v1 without that target.",
+    ),
+    hint(
+        "SW_CONVERGE_RELEASE_MISSING",
+        "Read sw://views/updates for the staged release, stage target_version with host.upgrade.v1 and dry_run, then call fleet.converge.v1 again.",
+    ),
+    hint(
+        "SW_CONVERGE_APPROVAL_REQUIRED",
+        "Read the decisions View for the waiting step, answer it with kernel.operation.answer.v1, then call fleet.converge.v1 again.",
+    ),
+    hint(
+        "SW_CONVERGE_DISPATCH_TIMEOUT",
+        "Read sw://views/updates and sw://views/peers for the slow target, then retry the same call with the same key.",
+    ),
+    hint(
+        "SW_CONVERGE_ROLLBACK_UNSUPPORTED",
+        "Read sw://views/updates for the quarantined release and the halted wave, then roll the named target back on its own host.",
+    ),
+    hint(
+        "SW_CONVERGE_PEER_NOT_LIVE",
+        "Read sw://views/peers for the peer's build, enable updates.live_convergence on that peer, then call fleet.converge.v1 again.",
+    ),
+    hint(
+        "SW_CONVERGE_STATE_UNWRITTEN",
+        "Read sw://views/updates for the release, free space under ~/.local/state/somewhere/convergence, then call release.quarantine.v1 again.",
+    ),
+    hint(
+        "SW_CONVERGE_LOCAL_CANARY_UNVERIFIED",
+        "Read sw://views/peers for an enrolled peer to name as canary_host, or call host.upgrade.v1 for this host alone, then call fleet.converge.v1 again.",
+    ),
+    hint(
+        "SW_CONVERGE_CANARY_UNVERIFIED",
+        "Read sw://views/peers for the canary's release and sw://views/updates on the canary, then call fleet.converge.v1 again once it runs the release.",
+    ),
+    hint(
+        "SW_CONVERGE_TARGET_UNSUPPORTED",
+        "Read sw://views/machines for the target's owner and platform, then converge it from its owning host on a stable, beta or canary channel.",
+    ),
+    hint(
+        "SW_HOST_UPGRADE_CHANNEL_MISMATCH",
+        "Read sw://views/updates for the release's channel, then call host.upgrade.v1 with that channel or another release.",
+    ),
+    hint(
+        "SW_HOST_UPGRADE_DIGEST_MISMATCH",
+        "Read sw://views/updates for the release's manifest_digest, then call host.upgrade.v1 with that digest or quarantine it with release.quarantine.v1.",
+    ),
+    hint(
+        "SW_HOST_UPGRADE_DEFERRED",
+        "Read sw://views/updates for the pinned Operations, then retry the same call with the same key once they settle.",
+    ),
+    hint(
         "SW_BUNDLE_SYNC_FAILED",
         "Read sw://views/modules and sw://views/updates for the bundle sync failure, then retry bundle.sync.v1.",
     ),

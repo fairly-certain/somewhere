@@ -82,7 +82,7 @@ impl PeerClient {
         parent: Option<&str>,
         principal: &str,
         limit: Duration,
-    ) -> Result<Option<Answer<serde_json::Value>>, PeerError> {
+    ) -> Result<Answer<Option<serde_json::Value>>, PeerError> {
         self.get_intent_in_context(
             address,
             claim,
@@ -96,6 +96,7 @@ impl PeerClient {
     }
 
     /// The Operation this daemon carried to `address` under `key` in `context`.
+    /// Accepts 404 so the responder's Tailscale identity is verified even on absence.
     #[allow(clippy::too_many_arguments)]
     pub async fn get_intent_in_context(
         &self,
@@ -106,7 +107,7 @@ impl PeerClient {
         principal: &str,
         context: &sw_kernel::ContextId,
         limit: Duration,
-    ) -> Result<Option<Answer<serde_json::Value>>, PeerError> {
+    ) -> Result<Answer<Option<serde_json::Value>>, PeerError> {
         let mut path = format!(
             "/v1/peers/intents/{}?principal={}",
             query_value(key),
@@ -120,8 +121,8 @@ impl PeerClient {
         } else {
             vec![(sw_transport::CONTEXT_HEADER, context.as_str())]
         };
-        match self
-            .send(
+        let answer = self
+            .send_accepted(
                 reqwest::Method::GET,
                 address,
                 &path,
@@ -129,15 +130,17 @@ impl PeerClient {
                 &headers,
                 None,
                 limit,
+                &[200, 202, 204, 404],
             )
-            .await
-        {
-            Ok(answer) => Ok(Some(Answer {
-                body: answer.decode()?,
-                identity: answer.identity,
-            })),
-            Err(PeerError::Refused { status: 404, .. }) => Ok(None),
-            Err(e) => Err(e),
-        }
+            .await?;
+        let body = if answer.status == 404 {
+            None
+        } else {
+            Some(answer.decode()?)
+        };
+        Ok(Answer {
+            body,
+            identity: answer.identity,
+        })
     }
 }
