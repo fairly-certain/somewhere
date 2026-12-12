@@ -41,10 +41,14 @@ func TestEnvDiffRunsStarterBlueprintWithJSONOutput(t *testing.T) {
 	}
 
 	stateDir := t.TempDir()
+	// Even a dry run reads provider costs. Keep this test independent of a live swd.
+	f := startTwelveVerbFakeDaemon(t)
 	var out, errOut bytes.Buffer
 	root := NewRootCommand(Dependencies{
-		Out:    &out,
-		ErrOut: &errOut,
+		DaemonSocket: f.socket,
+		IntentDir:    f.intentsDir,
+		Out:          &out,
+		ErrOut:       &errOut,
 	})
 	root.SetArgs([]string{
 		"env", "diff", starter,
