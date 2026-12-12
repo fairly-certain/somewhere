@@ -741,6 +741,9 @@ func TestMachineDestroyInspectAndForwardSupportHostFlag(t *testing.T) {
 	if _, _, err := f.run(nil, "machine", "forward", "dev", "8080", "--host", "macbook", "--no-wait", "-o", "json"); errorCode(err) != "SW_FORWARD_REMOTE_PEER" {
 		t.Fatalf("machine forward dev --host macbook = %v, want SW_FORWARD_REMOTE_PEER", err)
 	}
+	if _, _, err := f.run(nil, "open", "8080", "--machine", "dev", "--host", "macbook", "--forward", "--no-wait", "-o", "json"); errorCode(err) != "SW_FORWARD_REMOTE_PEER" {
+		t.Fatalf("open --forward dev --host macbook = %v, want SW_FORWARD_REMOTE_PEER", err)
+	}
 	if len(f.submitted) != 1 {
 		t.Fatalf("peer forward refusal must not submit an operation, got submitted=%+v", f.submitted)
 	}

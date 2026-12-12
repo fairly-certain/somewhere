@@ -170,6 +170,11 @@ func executeOpenForward(
 	key string,
 	noWait bool,
 ) error {
+	if !isLocalMachineRow(row) {
+		return printRefusal(cmd, options.format, clierror.New("SW_FORWARD_REMOTE_PEER",
+			fmt.Sprintf("Cannot forward %s from another computer.", row.Machine)).
+			WithHint("Run sw open without --forward for a private preview, or start the forward on the computer running this workspace."))
+	}
 	payload := map[string]any{
 		"machine":    row.Machine,
 		"guest_port": guestPort,

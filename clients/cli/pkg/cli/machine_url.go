@@ -119,11 +119,20 @@ func newMachineURL(options *globalOptions, daemon daemonPaths) *cobra.Command {
 }
 
 func resolveServerPreviewURL(ctx context.Context, client daemonClient, row viewMachine, port int, wantToken bool) (machineURLResult, string, bool, error) {
-	reqBody, err := json.Marshal(map[string]any{
+	args := map[string]any{
 		"machine":  row.Machine,
 		"port":     port,
 		"instance": row.ProviderInstance,
-	})
+	}
+	// Instance names (especially "local") can be identical on different hosts.
+	// Keep the selected catalogue owner even when the user omitted --host.
+	if !isLocalMachineRow(row) {
+		if !authorityEntry(row.Owner) || !strings.HasPrefix(row.Source, row.Owner+"/") {
+			return machineURLResult{}, "", false, clierror.New("SW_FLEET_HOST_INVALID", "Cannot verify which host owns this workspace. Refresh the fleet and try again.")
+		}
+		args["owner"] = row.Owner
+	}
+	reqBody, err := json.Marshal(args)
 	if err != nil {
 		return machineURLResult{}, "", false, err
 	}
@@ -145,12 +154,15 @@ func resolveServerPreviewURL(ctx context.Context, client daemonClient, row viewM
 	if err != nil {
 		// Fall back to local View synthesis ONLY when the daemon lacks /v1/preview/url.
 		// Propagate real daemon refusals (such as HTTP 422 SW_MACHINE_NOT_RUNNING) directly.
-		if status == http.StatusNotFound || status == http.StatusMethodNotAllowed || status == http.StatusNotImplemented {
+		if isLocalMachineRow(row) && (status == http.StatusNotFound || status == http.StatusMethodNotAllowed || status == http.StatusNotImplemented) {
 			return machineURLResult{}, "", false, nil
 		}
 		return machineURLResult{}, "", false, refusedAt(err)
 	}
 	if status == http.StatusNotFound || status == http.StatusMethodNotAllowed || status == http.StatusNotImplemented || strings.TrimSpace(env.Preview.URL) == "" {
+		if !isLocalMachineRow(row) {
+			return machineURLResult{}, "", false, clierror.New("SW_FLEET_HOST_INVALID", "The selected host did not return a preview URL. Check its connection and version.")
+		}
 		return machineURLResult{}, "", false, nil
 	}
 	p := env.Preview
