@@ -61,8 +61,39 @@ type devicesLocal struct {
 	FormFactor    string           `json:"form_factor"`
 	Roles         []string         `json:"roles"`
 	OSPermissions map[string]any   `json:"os_permissions,omitempty"`
+	Sources       []devicesSource  `json:"sources,omitzero"`
 	Tailscale     devicesTailscale `json:"tailscale"`
 	Error         string           `json:"error,omitempty"`
+}
+
+// A nil slice means the host did not report sources. Preserve an explicit
+// empty list and distinguish an absent token flag from false.
+type devicesSource struct {
+	Mode           string `json:"mode,omitempty"`
+	Readiness      string `json:"readiness,omitempty"`
+	TokenPersisted *bool  `json:"token_persisted,omitempty"`
+}
+
+func formatDeviceSources(sources []devicesSource) string {
+	if sources == nil {
+		return "unknown"
+	}
+	if len(sources) == 0 {
+		return "none reported"
+	}
+	rows := make([]string, 0, len(sources))
+	for _, source := range sources {
+		token := "unknown"
+		if source.TokenPersisted != nil {
+			token = yesNo(*source.TokenPersisted)
+		}
+		row := fmt.Sprintf("%s=%s (saved token=%s)", cmpOr(source.Mode, "unknown"), cmpOr(source.Readiness, "unknown"), token)
+		if source.TokenPersisted != nil && *source.TokenPersisted {
+			row += " [capture unverified]"
+		}
+		rows = append(rows, row)
+	}
+	return strings.Join(rows, ", ")
 }
 
 type devicesTailscale struct {
@@ -82,6 +113,7 @@ type devicesPeer struct {
 	FormFactor       string               `json:"form_factor"`
 	Roles            []string             `json:"roles"`
 	OSPermissions    map[string]any       `json:"os_permissions,omitempty"`
+	Sources          []devicesSource      `json:"sources,omitzero"`
 	NetworkPath      devicesNetworkPath   `json:"network_path"`
 	NetworkPathKind  string               `json:"network_path_kind"`
 	RemediationHints []devicesRemediation `json:"remediation_hints"`
@@ -193,6 +225,7 @@ func writeDevicesStatus(out io.Writer, status devicesStatus) error {
 	var b strings.Builder
 	fmt.Fprintf(&b, "Local: %s (%s/%s) readiness=%s agent=%s draining=%s tailscale=%s\n",
 		orDash(local.Daemon), orDash(local.OS), orDash(local.FormFactor), orDash(local.Readiness), agent, yesNo(local.Draining), tailscale)
+	fmt.Fprintf(&b, "  Reported sources: %s\n", formatDeviceSources(local.Sources))
 	if missing := missingPermissions(local.OSPermissions); len(missing) > 0 {
 		fmt.Fprintf(&b, "  Missing OS permissions: %s\n", strings.Join(missing, ", "))
 	}
@@ -235,6 +268,7 @@ func writeDevicesStatus(out io.Writer, status devicesStatus) error {
 	b.Reset()
 	for _, p := range status.Peers {
 		name := cmpOr(p.DisplayName, p.Daemon)
+		fmt.Fprintf(&b, "\nReported sources for %s: %s\n", name, formatDeviceSources(p.Sources))
 		if p.Error != "" {
 			fmt.Fprintf(&b, "\n%s is unreachable: %s\n", name, p.Error)
 		}

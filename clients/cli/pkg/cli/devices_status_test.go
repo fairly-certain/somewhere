@@ -21,6 +21,7 @@ const devicesStatusFixture = `{
   "policy": { "allow_router_portmapping_hints": false },
   "local": {
     "daemon": "dmn_local",
+    "sources": [{"mode":"display","readiness":"ready","token_persisted":false},{"mode":"virtual","readiness":"ready","token_persisted":false}],
     "draining": false,
     "agent_running": true,
     "readiness": "ready",
@@ -33,16 +34,19 @@ const devicesStatusFixture = `{
   "peers": [
     {
       "daemon": "dmn_lan", "display_name": "desk", "reachable": true, "draining": false, "agent_running": true,
+      "sources": [{"mode":"display","readiness":"ready","token_persisted":true},{"mode":"virtual","readiness":"needs_consent","token_persisted":false}],
       "readiness": "ready", "os": "linux", "form_factor": "desktop", "roles": ["input_sink"],
       "network_path": { "kind": "direct_lan" }, "network_path_kind": "direct_lan", "remediation_hints": []
     },
     {
       "daemon": "dmn_direct", "display_name": "studio", "reachable": true, "draining": false, "agent_running": true,
+      "sources": [],
       "readiness": "ready", "os": "macos", "form_factor": "laptop", "roles": ["input_sink"],
       "network_path": { "kind": "tailscale_direct" }, "network_path_kind": "tailscale_direct", "remediation_hints": []
     },
     {
       "daemon": "dmn_relay", "display_name": "office", "reachable": true, "draining": false, "agent_running": true,
+      "sources": [{"mode":"display"},{"mode":"virtual","readiness":"unknown"}],
       "readiness": "ready", "os": "windows", "form_factor": "desktop", "roles": ["input_sink"],
       "network_path": { "kind": "tailscale_peer_relay" }, "network_path_kind": "tailscale_peer_relay", "remediation_hints": []
     },
@@ -150,6 +154,11 @@ func TestDevicesStatusHumanFormatsEveryRouteTruthfully(t *testing.T) {
 		"Local: dmn_local (macos/desktop) readiness=ready agent=running draining=no tailscale=Running",
 		"Missing OS permissions: screen_recording=denied",
 		"Tailscale health: Some peers are relayed",
+		"Reported sources: display=ready (saved token=no), virtual=ready (saved token=no)",
+		"Reported sources for desk: display=ready (saved token=yes) [capture unverified], virtual=needs_consent (saved token=no)",
+		"Reported sources for studio: none reported",
+		"Reported sources for office: display=unknown (saved token=unknown), virtual=unknown (saved token=unknown)",
+		"Reported sources for attic: unknown",
 		"PEER", "DAEMON", "ROUTE", "READINESS", "DRAINING", "OS",
 		"direct_lan", "tailscale_direct", "tailscale_peer_relay", "tailscale_derp (lhr)", "idle", "unavailable",
 		"Remediation for maybe (tailscale_derp (lhr)):",
