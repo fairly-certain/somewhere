@@ -492,7 +492,7 @@ pub(super) struct HostedScreenLink {
     pub(super) pending: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(super) struct ViewedScreenLink {
     pub(super) daemon: String,
     pub(super) node: String,

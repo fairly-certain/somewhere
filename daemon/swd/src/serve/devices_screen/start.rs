@@ -74,8 +74,6 @@ impl Coordinator {
         let _view_guard = self.screen_view_lock.lock().await;
         let agent_owned = spec.viewer_node_id.is_none();
 
-        self.drain_pending_screen_cleanups().await;
-
         let remote_peers = self.federation.enrolled_remote_peers().await?;
         let target = select_enrolled_peer(remote_peers, &params.peer)?;
 
@@ -95,17 +93,7 @@ impl Coordinator {
                     ),
                 ));
             }
-            if prev.agent_owned {
-                self.stop_agent_screen_best_effort(&prev.session_id).await;
-            }
-            if let Err(err) = self
-                .federation
-                .peer_seat_screen_stop(&prev.daemon, Some(&prev.session_id))
-                .await
-                && err.reason.as_str() != "SW_DEVICE_STOP_FORBIDDEN"
-            {
-                self.enqueue_cleanup(prev.clone());
-            }
+            let _ = self.stop_viewed_link(&prev).await;
             let mut guard = locked(&self.active_viewed_screen);
             if guard
                 .as_ref()
@@ -161,6 +149,14 @@ impl Coordinator {
     ) -> Result<Value, EffectError> {
         // Once sent, neither a transport error nor an untrusted readiness field can
         // establish that the host did not start capture.
+        // Persist before polling the offer. Drop handles cancellation in this
+        // process, while the seat store covers a crash before Drop can run.
+        if let Err(error) = self.seat.store.save_screen_cleanup(&link) {
+            if link.agent_owned {
+                self.stop_agent_screen_best_effort(&link.session_id).await;
+            }
+            return Err(error);
+        }
         let mut pending = PendingView {
             coordinator: self,
             link,
@@ -200,19 +196,16 @@ impl Coordinator {
                     expires_at_unix_s,
                 )?,
             };
+            self.seat.store.clear_screen_cleanup(&pending.link)?;
             Ok((answer, grant))
         }
         .await;
         let (answer, viewer_grant) = match exchange {
             Ok(pair) => pair,
             Err(err) => {
-                if pending.link.agent_owned {
-                    self.stop_agent_screen_best_effort(session_id).await;
-                }
-                pending.armed = matches!(
-                    self.federation.peer_seat_screen_stop(&pending.link.daemon, Some(session_id)).await,
-                    Err(stop) if stop.reason.as_str() != "SW_DEVICE_STOP_FORBIDDEN"
-                );
+                self.enqueue_cleanup(pending.link.clone());
+                pending.armed = false;
+                let _ = self.send_screen_stop(&pending.link).await;
                 return Err(err);
             }
         };

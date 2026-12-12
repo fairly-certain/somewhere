@@ -15,6 +15,7 @@ use super::tests::test_coordinator;
 struct MockSeatAgent {
     sock_path: PathBuf,
     recorded_ops: Arc<Mutex<Vec<Value>>>,
+    received: Arc<tokio::sync::Notify>,
     active_host_session: Arc<Mutex<Option<(String, String)>>>,
     task: tokio::task::JoinHandle<()>,
 }
@@ -28,12 +29,15 @@ impl MockSeatAgent {
         let recorded_ops = Arc::new(Mutex::new(Vec::new()));
         let active_host_session = Arc::new(Mutex::new(None::<(String, String)>));
 
+        let received = Arc::new(tokio::sync::Notify::new());
+        let notify = received.clone();
         let ops_ref = Arc::clone(&recorded_ops);
         let active_ref = Arc::clone(&active_host_session);
         let sock_str = sock_path.display().to_string();
         let task = tokio::spawn(async move {
             while let Ok((mut stream, _)) = listener.accept().await {
                 let ops = Arc::clone(&ops_ref);
+                let notify = notify.clone();
                 let active = Arc::clone(&active_ref);
                 let ctrl = control_cands.clone();
                 let media = media_cands.clone();
@@ -47,6 +51,7 @@ impl MockSeatAgent {
                     }
                     let req: Value = serde_json::from_str(line.trim()).unwrap_or(Value::Null);
                     ops.lock().unwrap().push(req.clone());
+                    notify.notify_one();
                     let op = req.get("op").and_then(Value::as_str).unwrap_or("");
                     let reply = match op {
                         "status" => {
@@ -123,6 +128,7 @@ impl MockSeatAgent {
         Self {
             sock_path,
             recorded_ops,
+            received,
             active_host_session,
             task,
         }
@@ -391,4 +397,47 @@ async fn self_target_rejects_loopback_only_for_remote_client_but_allows_local_ca
         .await
         .unwrap_err();
     assert_eq!(refused.reason.as_str(), "SW_CLIENT_DEVICE_FORBIDDEN");
+}
+
+#[tokio::test(start_paused = true)]
+async fn restart_worker_retries_one_exact_agent_stop_and_shuts_down() {
+    let dir = tempfile::tempdir().unwrap();
+    let agent = MockSeatAgent::start(dir.path(), json!([]), json!([])).await;
+    let coord = test_coordinator(dir.path());
+    for id in ["screen-a", "screen-b"] {
+        coord
+            .seat
+            .store
+            .save_screen_cleanup(&super::ViewedScreenLink {
+                daemon: "dmn_host".into(),
+                node: "node-host".into(),
+                session_id: id.into(),
+                owner_client_device_id: None,
+                agent_owned: true,
+                generation: coord.next_screen_generation(),
+            })
+            .unwrap();
+    }
+    drop(coord);
+    let coord = Arc::new(test_coordinator(dir.path()).with_seat_socket(agent.sock_path.clone()));
+    let mut tasks = tokio::task::JoinSet::new();
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    super::super::devices::retry_screen_cleanups(&mut tasks, &coord, &stopped);
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        agent.received.notified().await;
+        let _guard = coord.screen_view_lock.lock().await;
+        stop.send(true).unwrap();
+    })
+    .await
+    .unwrap();
+    tasks.join_next().await.unwrap().unwrap();
+    assert_eq!(
+        agent.ops(),
+        [json!({"op":"stop_screen_session","session_id":"screen-a"})]
+    );
+    assert_eq!(
+        coord.pending_screen_cleanups.lock().unwrap()[0].session_id,
+        "screen-b"
+    );
+    assert_eq!(coord.seat.store.pending_screen_cleanups().unwrap().len(), 2);
 }

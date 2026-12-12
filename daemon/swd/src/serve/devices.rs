@@ -86,6 +86,10 @@ impl Coordinator {
         let now = clock.now().as_second();
         let store =
             seat_store::SeatGrantStore::open(&home.join("swd.seat-grants.db"), &grants_path, now);
+        let pending = store.pending_screen_cleanups().unwrap_or_else(|error| {
+            tracing::warn!(error = %error.message, "seat.screen: could not restore pending stops");
+            Vec::new()
+        });
         let seat = seat_authz::SeatGate::new(store, seat_model::relay_descriptor_from_env());
         Self {
             federation,
@@ -96,7 +100,7 @@ impl Coordinator {
             remediation_policy: route::RemediationPolicy::from_env(),
             active_hosted_screen: Mutex::new(None),
             active_viewed_screen: Mutex::new(None),
-            pending_screen_cleanups: Mutex::new(Vec::new()),
+            pending_screen_cleanups: Mutex::new(pending),
             next_screen_gen: AtomicU64::new(1),
             peer_cache: Mutex::new(BTreeMap::new()),
             screen_host_lock: AsyncMutex::new(()),
@@ -567,8 +571,34 @@ pub(super) fn adapter(
     federation: Arc<Federation>,
     home: &Path,
     clock: Arc<dyn Clock>,
-) -> Arc<dyn DeviceSeats> {
+) -> Arc<Coordinator> {
     let coordinator = Arc::new(Coordinator::new(federation.clone(), home, clock));
     federation.set_seat_backend(coordinator.clone());
     coordinator
+}
+
+pub(super) fn retry_screen_cleanups(
+    background: &mut tokio::task::JoinSet<()>,
+    coordinator: &Arc<Coordinator>,
+    stopped: &tokio::sync::watch::Receiver<bool>,
+) {
+    let coordinator = coordinator.clone();
+    let mut stopped = stopped.clone();
+    background.spawn(async move {
+        loop {
+            tokio::select! {
+                _ = stopped.wait_for(|requested| *requested) => break,
+                _ = async {
+                    {
+                        let _view_guard = coordinator.screen_view_lock.lock().await;
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(3),
+                            coordinator.retry_one_screen_cleanup(),
+                        ).await;
+                    }
+                    coordinator.clock.sleep(jiff::SignedDuration::from_secs(10)).await;
+                } => {}
+            }
+        }
+    });
 }

@@ -20,8 +20,6 @@ impl Coordinator {
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty());
 
-        self.drain_pending_screen_cleanups().await;
-
         let viewed = { locked(&self.active_viewed_screen).clone() };
         let hosted = { locked(&self.active_hosted_screen).clone() };
         let own_daemon = self.own_daemon_id_str();
@@ -162,7 +160,18 @@ impl Coordinator {
         Ok(json!({ "message": message }))
     }
 
-    async fn stop_viewed_link(&self, v: &ViewedScreenLink) -> Result<(), EffectError> {
+    pub(in super::super) async fn stop_viewed_link(
+        &self,
+        v: &ViewedScreenLink,
+    ) -> Result<(), EffectError> {
+        if let Err(error) = self.seat.store.save_screen_cleanup(v) {
+            tracing::warn!(error = %error.message, "seat.screen: retrying stop in memory only");
+        }
+        self.enqueue_cleanup(v.clone());
+        self.send_screen_stop(v).await
+    }
+
+    pub(super) async fn send_screen_stop(&self, v: &ViewedScreenLink) -> Result<(), EffectError> {
         if v.agent_owned {
             self.stop_agent_screen_best_effort(&v.session_id).await;
         }
@@ -173,28 +182,12 @@ impl Coordinator {
             .await
         {
             Ok(_) => {
-                let mut guard = locked(&self.active_viewed_screen);
-                if guard.as_ref().is_some_and(|l| {
-                    l.generation == v.generation
-                        || (l.daemon == v.daemon
-                            && l.session_id == v.session_id
-                            && (v.node.is_empty() || l.node == v.node))
-                }) {
-                    *guard = None;
-                }
+                self.acknowledge_screen_cleanup(v);
                 Ok(())
             }
             Err(err) => {
                 if err.reason.as_str() == "SW_DEVICE_STOP_FORBIDDEN" {
-                    let mut guard = locked(&self.active_viewed_screen);
-                    if guard.as_ref().is_some_and(|l| {
-                        l.generation == v.generation
-                            || (l.daemon == v.daemon
-                                && l.session_id == v.session_id
-                                && (v.node.is_empty() || l.node == v.node))
-                    }) {
-                        *guard = None;
-                    }
+                    self.acknowledge_screen_cleanup(v);
                 }
                 Err(fail(
                     err.code,

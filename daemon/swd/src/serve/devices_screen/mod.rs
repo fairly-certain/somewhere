@@ -22,6 +22,10 @@ use super::devices::Coordinator;
 use super::devices::sanitize;
 use super::devices_agent::{HostedScreenLink, ViewedScreenLink, fail, locked};
 
+fn same_cleanup(left: &ViewedScreenLink, right: &ViewedScreenLink) -> bool {
+    left.daemon == right.daemon && left.session_id == right.session_id
+}
+
 impl Coordinator {
     pub(super) async fn stop_agent_screen_best_effort(&self, session_id: &str) {
         let _ = self
@@ -47,38 +51,39 @@ impl Coordinator {
         Some((sid, peer_id))
     }
 
-    pub(super) async fn drain_pending_screen_cleanups(&self) {
-        let batch = {
-            let mut q = locked(&self.pending_screen_cleanups);
-            std::mem::take(&mut *q)
+    // The view lock serializes offers, explicit stops and retries. Rotate before
+    // awaiting so a timeout neither loses the stop nor starves the next peer.
+    pub(super) async fn retry_one_screen_cleanup(&self) {
+        let link = {
+            let mut queue = locked(&self.pending_screen_cleanups);
+            let Some(link) = queue.first().cloned() else {
+                return;
+            };
+            queue.rotate_left(1);
+            link
         };
-        let mut still_pending = Vec::new();
-        for link in batch {
-            if link.agent_owned {
-                self.stop_agent_screen_best_effort(&link.session_id).await;
-            }
-            if let Err(err) = self
-                .federation
-                .peer_seat_screen_stop(&link.daemon, Some(&link.session_id))
-                .await
-                && err.reason.as_str() != "SW_DEVICE_STOP_FORBIDDEN"
-            {
-                still_pending.push(link);
-            }
+        if link.daemon.trim().is_empty() || link.session_id.trim().is_empty() {
+            return;
         }
-        if !still_pending.is_empty() {
-            let mut q = locked(&self.pending_screen_cleanups);
-            q.extend(still_pending);
-        }
+        let _ = self.send_screen_stop(&link).await;
     }
 
     pub(super) fn enqueue_cleanup(&self, link: ViewedScreenLink) {
-        let mut q = locked(&self.pending_screen_cleanups);
-        if !q
-            .iter()
-            .any(|l| l.daemon == link.daemon && l.session_id == link.session_id)
-        {
-            q.push(link);
+        let mut queue = locked(&self.pending_screen_cleanups);
+        if !queue.iter().any(|entry| same_cleanup(entry, &link)) {
+            queue.push(link);
+        }
+    }
+
+    fn acknowledge_screen_cleanup(&self, link: &ViewedScreenLink) {
+        if let Err(error) = self.seat.store.clear_screen_cleanup(link) {
+            tracing::warn!(error = %error.message, "seat.screen: could not acknowledge pending stop");
+        } else {
+            locked(&self.pending_screen_cleanups).retain(|entry| !same_cleanup(entry, link));
+        }
+        let mut viewed = locked(&self.active_viewed_screen);
+        if viewed.as_ref().is_some_and(|entry| entry == link) {
+            *viewed = None;
         }
     }
 
@@ -115,18 +120,7 @@ impl Coordinator {
                 .cloned()
         };
         if let Some(link) = viewed {
-            if link.agent_owned {
-                self.stop_agent_screen_best_effort(&link.session_id).await;
-            }
-            self.invalidate_peer_cache(&link.daemon);
-            if let Err(err) = self
-                .federation
-                .peer_seat_screen_stop(&link.daemon, Some(&link.session_id))
-                .await
-                && err.reason.as_str() != "SW_DEVICE_STOP_FORBIDDEN"
-            {
-                self.enqueue_cleanup(link.clone());
-            }
+            let _ = self.stop_viewed_link(&link).await;
             let mut guard = locked(&self.active_viewed_screen);
             if guard
                 .as_ref()

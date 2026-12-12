@@ -457,6 +457,7 @@ async fn ambiguous_screen_start_retries_only_the_accepted_offer() {
         ("synthetic", "lost"),
         ("display", "malformed"),
         ("synthetic", "cancelled"),
+        ("display", "ready"),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let coord = test_coordinator(dir.path());
@@ -487,6 +488,10 @@ async fn ambiguous_screen_start_retries_only_the_accepted_offer() {
         let expires = offer["expires_at_unix_s"].as_u64().unwrap();
         let mut accepted = None;
         let reply = async {
+            assert_eq!(
+                coord.seat.store.pending_screen_cleanups().unwrap(),
+                std::slice::from_ref(&link)
+            );
             let viewer = test_peer("dmn_viewer", "node-viewer", None);
             accepted = Some(sanitize::validate_screen_offer(&mut offer, &viewer, &[]).unwrap());
             match fault {
@@ -496,6 +501,16 @@ async fn ambiguous_screen_start_retries_only_the_accepted_offer() {
                     "lost reply",
                 )),
                 "cancelled" => std::future::pending().await,
+                "ready" => Ok(sw_federation::PeerSeatAnswer {
+                    answer: json!({
+                        "protocol_version": 2, "readiness": "ready", "session_id": link.session_id,
+                        "host_node_id": "c".repeat(64), "pin_scheme": "spki_der_sha256_v2",
+                        "direction": "viewer_dials_host", "permissions": "view_only",
+                        "control_candidates": [{"addr":"192.168.1.5:41000","kind":"direct_lan"}],
+                        "media_candidates": [{"addr":"192.168.1.5:41001","kind":"direct_lan"}],
+                    }),
+                    remote_ip: IpAddr::V4(Ipv4Addr::new(100, 64, 1, 9)),
+                }),
                 _ => Ok(sw_federation::PeerSeatAnswer {
                     answer: json!({"session_id": "screen-unrelated"}),
                     remote_ip: IpAddr::V4(Ipv4Addr::new(100, 64, 1, 9)),
@@ -510,6 +525,13 @@ async fn ambiguous_screen_start_retries_only_the_accepted_offer() {
             expires,
             reply,
         );
+        if fault == "ready" {
+            start.await.unwrap();
+            assert_eq!(*locked(&coord.active_viewed_screen), Some(link));
+            drop(coord);
+            assert!(locked(&test_coordinator(dir.path()).pending_screen_cleanups).is_empty());
+            continue;
+        }
         if fault == "cancelled" {
             tokio::select! {
                 biased;
@@ -541,7 +563,58 @@ async fn ambiguous_screen_start_retries_only_the_accepted_offer() {
             assert!(!retry.agent_owned);
         }
         coord.enqueue_cleanup(link);
-        coord.drain_pending_screen_cleanups().await;
+        drop(coord);
+        let coord = test_coordinator(dir.path());
+        assert_eq!(
+            locked(&coord.pending_screen_cleanups)[0].session_id,
+            accepted.session_id
+        );
+        coord.retry_one_screen_cleanup().await;
         assert_eq!(locked(&coord.pending_screen_cleanups).len(), 1);
     }
+}
+
+#[tokio::test]
+async fn failed_remote_stop_survives_restart_without_claiming_a_new_view() {
+    let dir = tempfile::tempdir().unwrap();
+    let coord = test_coordinator(dir.path());
+    let peer = "dmn_01JBQ6F1A3C5E7G9J173N5P7R9";
+    for _ in 0..2 {
+        let error = coord
+            .screen_stop_impl(Some(peer.into()), Some("screen-old".into()), None)
+            .await
+            .unwrap_err();
+        assert_eq!(error.reason.as_str(), "SW_DEVICE_SCREEN_STOP_PARTIAL");
+    }
+    drop(coord);
+
+    let coord = test_coordinator(dir.path());
+    let pending = locked(&coord.pending_screen_cleanups).clone();
+    assert_eq!(pending.len(), 1);
+    let old = &pending[0];
+    assert_eq!(
+        (old.daemon.as_str(), old.session_id.as_str()),
+        (peer, "screen-old")
+    );
+    let newer = ViewedScreenLink {
+        session_id: "screen-new".into(),
+        owner_client_device_id: Some("owner".into()),
+        ..old.clone()
+    };
+    *locked(&coord.active_viewed_screen) = Some(newer.clone());
+    let error = coord
+        .screen_stop_impl(
+            Some(peer.into()),
+            Some("screen-old".into()),
+            Some("owner".into()),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.reason.as_str(), "SW_CLIENT_DEVICE_FORBIDDEN");
+    coord.retry_one_screen_cleanup().await;
+    assert_eq!(coord.seat.store.pending_screen_cleanups().unwrap(), pending);
+    coord.acknowledge_screen_cleanup(old);
+    assert_eq!(*locked(&coord.active_viewed_screen), Some(newer));
+    drop(coord);
+    assert!(locked(&test_coordinator(dir.path()).pending_screen_cleanups).is_empty());
 }

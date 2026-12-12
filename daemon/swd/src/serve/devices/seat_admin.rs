@@ -423,17 +423,7 @@ impl Coordinator {
         let viewed = locked(&self.active_viewed_screen).take();
         if let Some(link) = viewed {
             closed += 1;
-            if link.agent_owned {
-                self.stop_agent_screen_best_effort(&link.session_id).await;
-            }
-            if self
-                .federation
-                .peer_seat_screen_stop(&link.daemon, Some(&link.session_id))
-                .await
-                .is_err()
-            {
-                self.enqueue_cleanup(link);
-            }
+            let _ = self.stop_viewed_link(&link).await;
         }
         if let Some(link) = self.arbiter.snapshot() {
             stop_local_session(&link.session_id).await;

@@ -234,7 +234,7 @@ pub struct Composed {
     pub brokered: Option<Arc<crate::access::Brokered>>,
     terminals: Arc<crate::terminal::TerminalHub>,
     preview_urls: Arc<dyn sw_transport::PreviewUrls>,
-    device_seats: Arc<dyn sw_transport::DeviceSeats>,
+    device_seats: Arc<devices::Coordinator>,
     web_proxy: Arc<crate::web_proxy::WebProxy>,
     pub fast: Option<Arc<dyn sw_transport::FastReads>>,
     pressure: Arc<crate::host_pressure::HostPressureTracker>,
@@ -902,7 +902,7 @@ struct Serving {
     brokered: Option<Arc<crate::access::Brokered>>,
     terminals: Arc<crate::terminal::TerminalHub>,
     preview_urls: Arc<dyn sw_transport::PreviewUrls>,
-    device_seats: Arc<dyn sw_transport::DeviceSeats>,
+    device_seats: Arc<devices::Coordinator>,
     client_devices: Arc<sw_federation::ClientDeviceStore>,
     /// The machine web proxy, which the lifetime serves beside the driver.
     web_proxy: Arc<crate::web_proxy::WebProxy>,
@@ -953,6 +953,7 @@ async fn lifetime(
     let (stop, stopped) = tokio::sync::watch::channel(false);
     let mut servers = tokio::task::JoinSet::new();
     let mut background = tokio::task::JoinSet::new();
+    devices::retry_screen_cleanups(&mut background, &serving.device_seats, &stopped);
     background.spawn(crate::memory::return_freed_pages());
     spawn_memory_monitor(
         &mut background,
