@@ -59,7 +59,7 @@ func (v *vpnOptions) guideSetup(cmd *cobra.Command, g vpnGuide, args []string) e
 	if err != nil {
 		return err
 	}
-	target := ""
+	var target string
 	if len(args) > 0 {
 		target = strings.TrimSpace(args[0])
 	} else {
@@ -170,7 +170,7 @@ func (v *vpnOptions) guideSetup(cmd *cobra.Command, g vpnGuide, args []string) e
 func readVPNSetupPassword(out io.Writer) ([]byte, error) {
 	tty, err := os.OpenFile("/dev/tty", os.O_RDWR, 0)
 	if err != nil {
-		return nil, errors.New("open a terminal to enter the VPN password privately")
+		return nil, fmt.Errorf("open a terminal to enter the VPN password privately: %w", err)
 	}
 	defer func() { _ = tty.Close() }()
 	_, _ = fmt.Fprint(out, "VPN password (saved privately on this host, optional): ")
