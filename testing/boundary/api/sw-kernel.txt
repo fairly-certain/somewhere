@@ -372,6 +372,7 @@ sw_kernel::Kernel: impl Kernel :: fn operations(&self) -> impl Iterator<Item = &
 sw_kernel::Kernel: impl Kernel :: fn owed(&self, now: Timestamp) -> BTreeSet<Wake>  #[cfg(any(test, feature = "faults"))]
 sw_kernel::Kernel: impl Kernel :: fn policy(&self) -> &Policy
 sw_kernel::Kernel: impl Kernel :: fn preview(&self, principal: &Principal, delegation: Option<&Delegation>, capability: &CapabilityName, arguments: &Value, now: Timestamp) -> Result<(Effect, EffectClass), Refusal>
+sw_kernel::Kernel: impl Kernel :: fn preview_in(&self, principal: &Principal, delegation: Option<&Delegation>, capability: &CapabilityName, arguments: &Value, context: crate::context::ContextId, now: Timestamp) -> Result<(Effect, EffectClass), Refusal>
 sw_kernel::Kernel: impl Kernel :: fn proxied(&self, record: OperationId) -> Vec<crate::proxy::ProxiedRef>
 sw_kernel::Kernel: impl Kernel :: fn read(&mut self, request: ViewRequest, now: Timestamp) -> Result<ViewPage, Refusal>
 sw_kernel::Kernel: impl Kernel :: fn read_consumer_cursor(&self, context: &ContextId, bundle: &str, stream: &str) -> Result<Option<ConsumerCursor>, KernelError>

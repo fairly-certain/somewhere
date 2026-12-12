@@ -116,6 +116,7 @@ sw_core::Daemon: impl Daemon :: async fn owner_of(&self, intent: &Intent) -> Opt
 sw_core::Daemon: impl Daemon :: async fn owner_of_call(&self, capability: &sw_kernel::CapabilityName, arguments: &Value) -> Option<String>
 sw_core::Daemon: impl Daemon :: async fn plan_placement(&self, requirements: Value) -> Result<Value, CoreError>
 sw_core::Daemon: impl Daemon :: async fn preview(&self, principal: sw_kernel::Principal, delegation: Option<sw_kernel::Delegation>, capability: sw_kernel::CapabilityName, arguments: Value) -> Result<(sw_kernel::policy::Effect, sw_kernel::EffectClass), CoreError>
+sw_core::Daemon: impl Daemon :: async fn preview_in(&self, principal: sw_kernel::Principal, delegation: Option<sw_kernel::Delegation>, capability: sw_kernel::CapabilityName, arguments: Value, context: sw_kernel::ContextId) -> Result<(sw_kernel::policy::Effect, sw_kernel::EffectClass), CoreError>
 sw_core::Daemon: impl Daemon :: async fn read_consumer_cursor(&self, context: ContextId, bundle: String, stream: String) -> Result<Option<ConsumerCursor>, CoreError>
 sw_core::Daemon: impl Daemon :: async fn record_proxied(&self, record: OperationId, ran: sw_kernel::proxy::ProxiedRef) -> Result<(), CoreError>
 sw_core::Daemon: impl Daemon :: async fn record_read(&self, read: Read) -> Result<(), CoreError>
