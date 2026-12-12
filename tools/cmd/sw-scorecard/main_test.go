@@ -101,11 +101,9 @@ var (
 	}
 )
 
-// The repository's thresholds hold the Mac's measured lines to the Mac's own limits, and they
-// pass, each line naming the limit and its finding. The same lines on Linux are held to
-// Linux's limits, its own on disk for three (F173), and six fail, as they did on the Mac
-// before F165. A line's own OS decides over --host, which names the host of lines that record none.
-func TestTheMacsMeasuredLinesPassOnTheMacAndFailOnLinux(t *testing.T) {
+// The original F165 runs now miss the tighter Darwin S8 intent limit. Linux
+// rejects six metrics. A recorded OS takes precedence over the --host fallback.
+func TestMacMeasurementsUseTheRecordedHostOrFallback(t *testing.T) {
 	const thresholds = "../../testdata/scorecard/thresholds.json"
 	write := func(values map[string]float64, goos string) string {
 		t.Helper()
@@ -128,12 +126,13 @@ func TestTheMacsMeasuredLinesPassOnTheMacAndFailOnLinux(t *testing.T) {
 		return run([]string{"check", "--thresholds", thresholds, "--host", host, "--commit", "5c237786", file}, &out, &out), out.String()
 	}
 	for name, values := range map[string]map[string]float64{"idle": macIdle, "busy": macBusy} {
-		code, out := check("darwin", write(values, ""))
-		if code != 0 || strings.Count(out, "darwin's own limit (F165)") != len(values) || strings.Contains(out, "fail") {
-			t.Errorf("the Mac's %s run on the Mac: exit %d\n%s", name, code, out)
-		}
-		if code, out := check("linux", write(values, "darwin")); code != 0 || strings.Contains(out, "fail") {
-			t.Errorf("the Mac's %s run, recorded as darwin, checked on Linux: exit %d\n%s", name, code, out)
+		for host, recorded := range map[string]string{"darwin": "", "linux": "darwin"} {
+			code, out := check(host, write(values, recorded))
+			if code != 1 || strings.Count(out, "darwin's own limit (F165)") != len(values) ||
+				!strings.Contains(out, "1 metric(s) regressed") ||
+				!strings.Contains(out, "fail      p7.transport.s8_intent_acceptance@quick") {
+				t.Errorf("Mac %s run with --host %s and recorded OS %q: exit %d\\n%s", name, host, recorded, code, out)
+			}
 		}
 	}
 	code, out := check("linux", write(macIdle, ""))
