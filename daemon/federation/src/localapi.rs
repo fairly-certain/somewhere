@@ -594,6 +594,10 @@ impl LocalApi {
             Endpoint::Macos(shared) => {
                 // Resolve before every send (including bus reconnects), never replay a write.
                 let shared = shared.clone();
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "send_method immediately joins the read-only port and proof lookup"
+                )]
                 let (port, token) =
                     tokio::task::spawn_blocking(move || Endpoint::read_macos(&shared))
                         .await
