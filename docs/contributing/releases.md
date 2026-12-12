@@ -4,9 +4,9 @@ Somewhere builds, signs, and publishes releases through three GitHub Actions wor
 
 ## Prerequisites
 
-- **Self-hosted runners online:** the Linux (`amd64`) and macOS (`arm64`, which also cross-compiles and verifies `linux/arm64` in an Apple container) runners must be awake and connected, with the Mac login keychain unlocked ([runners](github-actions-runner.md)).
+- The [Blacksmith runners](github-actions-runner.md) must be enabled for the repository.
 - **Release manifest signing secret:** `SOMEWHERE_RELEASE_SIGNING_KEY` must be configured in repository secrets so `release-manifest.json` can be signed with `ssh-keygen -Y sign` in the `sw-release` namespace.
-- **macOS executable signing variable:** `SOMEWHERE_CODESIGN_IDENTITY` must be configured in repository variables (`dev.fairlycertain.somewhere.<binary>`).
+- Set `APPLE_DEVELOPER_ID_CERT` (base64 PKCS#12 including the private key) and `APPLE_DEVELOPER_ID_CERT_PASSWORD` as repository secrets. Set the repository variable `SOMEWHERE_CODESIGN_IDENTITY` to the matching certificate name or fingerprint. The hosted Mac uses a temporary keychain.
 Build and sign desktop releases in [Somewhere Desktop](https://github.com/fairly-certain/somewhere-desktop).
 
 ## Channels and workflows

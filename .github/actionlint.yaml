@@ -1,5 +1,8 @@
-# Custom labels of the repository's self-hosted runners (docs/contributing/github-actions-runner.md).
 self-hosted-runner:
   labels:
-    - somewhere-linux
-    - somewhere-macos
+    - blacksmith-2vcpu-ubuntu-2404
+    - blacksmith-4vcpu-ubuntu-2404
+    - blacksmith-8vcpu-ubuntu-2404
+    - blacksmith-16vcpu-ubuntu-2404
+    - blacksmith-8vcpu-ubuntu-2404-arm
+    - blacksmith-6vcpu-macos-15

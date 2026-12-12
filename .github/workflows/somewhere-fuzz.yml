@@ -28,15 +28,11 @@ env:
 jobs:
   go-fuzz:
     if: github.event_name == 'schedule' || !inputs.mutants
-    runs-on: [self-hosted, Linux, X64, somewhere-linux]
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     steps:
-      # set-safe-directory: false on every checkout: the runners are self-hosted and the runner's
-      # user owns the checkout, so git needs no safe.directory, and the action's copy of the
-      # owner's ~/.gitconfig, a relative symbolic link, dangles, which logged an error in every job.
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-          set-safe-directory: false
       - uses: actions/setup-go@v7
         with:
           go-version-file: clients/cli/go.mod
@@ -45,6 +41,10 @@ jobs:
             runtime/go.sum
             tools/go.sum
           cache: false
+      - name: Download pinned private Go module
+        env:
+          SOMEWHERE_NET_READ_KEY: ${{ secrets.SOMEWHERE_NET_READ_KEY }}
+        run: bash .github/scripts/download-net.sh
       - name: Fuzz every target
         env:
           FUZZTIME: ${{ inputs.fuzztime || '2m' }}
@@ -62,13 +62,16 @@ jobs:
 
   rust-fuzz:
     if: github.event_name == 'schedule' || !inputs.mutants
-    runs-on: [self-hosted, Linux, X64, somewhere-linux]
+    runs-on: blacksmith-8vcpu-ubuntu-2404
     timeout-minutes: 60
     steps:
+      - name: Install Linux build tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends mold
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-          set-safe-directory: false
       - name: Install nightly and cargo-fuzz
         run: |
           rustup toolchain install nightly --profile minimal
@@ -85,18 +88,20 @@ jobs:
 
   mutants:
     if: github.event_name == 'workflow_dispatch' && inputs.mutants
-    runs-on: [self-hosted, Linux, X64, somewhere-linux]
-    # About 3,200 mutants. On 17 November 2026 a trial of 81 took 6 minutes with 4 jobs on the
-    # host at load 8, about 3.8 hours for the whole crate. The runner's service has
-    # CPUQuota=400% (F174), so the job runs 2 mutants at once and may take twice as long.
+    runs-on: blacksmith-8vcpu-ubuntu-2404
     timeout-minutes: 720
     steps:
+      - name: Install Linux build tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends mold
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-          set-safe-directory: false
       # Pinned by commit: zizmor requires it for actions outside actions/*.
       - uses: dtolnay/rust-toolchain@d5e4d57b030548f435d0befec15ff413a2c60eff # 1.100.0
+        with:
+          toolchain: "1.100.0"
       - uses: actions/setup-go@v7
         with:
           go-version-file: clients/cli/go.mod
@@ -105,6 +110,7 @@ jobs:
             runtime/go.sum
             tools/go.sum
           cache: false
+      - run: cargo install --locked cargo-nextest --version 0.9.152
       - name: Mutants of sw-kernel
         run: make mutants-kernel MUTANTS_JOBS=2 MUTANTS_JOBSERVER_TASKS=4
       - name: Keep the report and the missed mutants

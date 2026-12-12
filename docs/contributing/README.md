@@ -8,7 +8,7 @@ work. This applies to work in this repository and in ticket VMs. Do not push unl
 
 - [Documentation](documentation.md) covers guide ownership and guest delivery.
 - [Host sweep](host-sweep.md) covers installed tools and caches. Use the [environment drift audit](env-drift-audit.md) for inconsistencies in the repository and the [toolchain audit](toolchain-drift-audit.md) for version and support checks.
-- [GitHub Actions runners](github-actions-runner.md) covers self-hosted CI maintenance.
+- [GitHub Actions runners](github-actions-runner.md) covers hosted CI and credentials.
 
 ## Verification
 

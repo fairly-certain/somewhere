@@ -15,21 +15,17 @@ env:
   GOPRIVATE: github.com/fairly-certain/*
 
 jobs:
-  # The runner's service runs with CPUQuota=400%, CPUWeight=20 and Nice=10, so the job
-  # declares itself the throttled runner, and every line records it (F174).
   full:
-    runs-on: [self-hosted, Linux, X64, somewhere-linux]
+    runs-on: blacksmith-8vcpu-ubuntu-2404
     timeout-minutes: 120
-    env:
-      SOMEWHERE_SCORECARD_RUNNER: throttled
     steps:
-      # set-safe-directory: false on every checkout: the runners are self-hosted and the runner's
-      # user owns the checkout, so git needs no safe.directory, and the action's copy of the
-      # owner's ~/.gitconfig, a relative symbolic link, dangles, which logged an error in every job.
+      - name: Install Linux build tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends mold
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-          set-safe-directory: false
       - uses: actions/setup-go@v7
         with:
           go-version-file: clients/cli/go.mod
@@ -38,6 +34,9 @@ jobs:
             runtime/go.sum
             tools/go.sum
           cache: false
+      - uses: dtolnay/rust-toolchain@d5e4d57b030548f435d0befec15ff413a2c60eff # 1.100.0
+        with:
+          toolchain: "1.100.0"
       - name: Full P7 measurements
         run: make p7
       - name: Scorecard against the thresholds
@@ -55,13 +54,16 @@ jobs:
   # which the hook reads). Without them the job is skipped, never passed.
   eval-model:
     if: vars.SOMEWHERE_EVAL_HOOK != ''
-    runs-on: [self-hosted, Linux, X64, somewhere-linux]
+    runs-on: blacksmith-8vcpu-ubuntu-2404
     timeout-minutes: 120
     steps:
+      - name: Install Linux build tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends mold
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-          set-safe-directory: false
       - uses: actions/setup-go@v7
         with:
           go-version-file: clients/cli/go.mod
@@ -70,6 +72,9 @@ jobs:
             runtime/go.sum
             tools/go.sum
           cache: false
+      - uses: dtolnay/rust-toolchain@d5e4d57b030548f435d0befec15ff413a2c60eff # 1.100.0
+        with:
+          toolchain: "1.100.0"
       - name: Agent evaluation with the model hook
         env:
           SOMEWHERE_EVAL_HOOK: ${{ vars.SOMEWHERE_EVAL_HOOK }}

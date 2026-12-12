@@ -20,17 +20,18 @@ env:
 
 jobs:
   verify:
-    runs-on: [self-hosted, Linux, X64, somewhere-linux]
+    runs-on: blacksmith-8vcpu-ubuntu-2404
     outputs:
       tag: ${{ steps.version.outputs.tag }}
     steps:
-      # set-safe-directory: false on every checkout: the runners are self-hosted and the runner's
-      # user owns the checkout, so git needs no safe.directory, and the action's copy of the
-      # owner's ~/.gitconfig, a relative symbolic link, dangles, which logged an error in every job.
+      - name: Install Linux build tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends mold musl-tools zsh
+          command -v uvx >/dev/null || pipx install uv
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-          set-safe-directory: false
           ref: ${{ github.sha }}
           fetch-depth: 0
       - uses: actions/setup-go@v7
@@ -41,6 +42,13 @@ jobs:
             runtime/go.sum
             tools/go.sum
           cache: false
+      - uses: dtolnay/rust-toolchain@d5e4d57b030548f435d0befec15ff413a2c60eff # 1.100.0
+        with:
+          toolchain: "1.100.0"
+      - name: Download pinned private Go module
+        env:
+          SOMEWHERE_NET_READ_KEY: ${{ secrets.SOMEWHERE_NET_READ_KEY }}
+        run: bash .github/scripts/download-net.sh
       - name: Compute and validate canary version
         id: version
         env:
@@ -63,11 +71,17 @@ jobs:
           canary_tag="${base_version}-canary.${RUN_NUMBER}.${short_sha}"
           [[ "${canary_tag}" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-canary\.(0|[1-9][0-9]*)\.[0-9a-f]{7,40}$ ]]
           printf 'tag=%s\n' "${canary_tag}" >>"${GITHUB_OUTPUT}"
-      - name: Install blueprint workspace dependencies
+      - name: Check hosted signing configuration before drafting
+        env:
+          CONFIGURED: ${{ vars.SOMEWHERE_CODESIGN_IDENTITY != '' && vars.SOMEWHERE_CODESIGN_IDENTITY != '-' && secrets.APPLE_DEVELOPER_ID_CERT != '' && secrets.APPLE_DEVELOPER_ID_CERT_PASSWORD != '' }}
         run: |
-          export PATH="$HOME/.bun/bin:$PATH"
-          bun install --frozen-lockfile
-          printf '%s\n' "$HOME/.bun/bin" >> "$GITHUB_PATH"
+          [[ "$CONFIGURED" == true ]] || { echo "::error::Configure the macOS certificate and identity per docs/contributing/releases.md"; exit 1; }
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.3
+          no-cache: true
+      - name: Install blueprint workspace dependencies
+        run: bun install --frozen-lockfile
       - run: make fmt tidy-check test-race vet lint workflow-lint workflow-audit shell-syntax shellcheck secret-scan vulncheck
         env:
           TMPDIR: /var/tmp
@@ -77,7 +91,7 @@ jobs:
   # Only the jobs that write to the release hold contents: write.
   draft:
     needs: verify
-    runs-on: [self-hosted, Linux, X64, somewhere-linux]
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     permissions:
       contents: write
     env:
@@ -110,27 +124,26 @@ jobs:
       TAG: ${{ needs.verify.outputs.tag }}
     strategy:
       matrix:
-        # The Linux host cannot execute arm64, so the Mac cross-compiles linux/arm64
-        # and verifies it in an Apple container.
         include:
-          - runner: [self-hosted, macOS, ARM64, somewhere-macos]
+          - runner: blacksmith-6vcpu-macos-15
             goos: darwin
             goarch: arm64
-            run: ""
-          - runner: [self-hosted, macOS, ARM64, somewhere-macos]
+          - runner: blacksmith-8vcpu-ubuntu-2404-arm
             goos: linux
             goarch: arm64
-            run: container run --rm -v "${PWD}/dist/linux-arm64:/x" ubuntu:24.04
-          - runner: [self-hosted, Linux, X64, somewhere-linux]
+          - runner: blacksmith-8vcpu-ubuntu-2404
             goos: linux
             goarch: amd64
-            run: ""
     runs-on: ${{ matrix.runner }}
     steps:
+      - name: Install Linux build tools
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends musl-tools
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-          set-safe-directory: false
           ref: ${{ github.sha }}
       - uses: actions/setup-go@v7
         with:
@@ -140,6 +153,10 @@ jobs:
             runtime/go.sum
             tools/go.sum
           cache: false
+      - name: Download pinned private Go module
+        env:
+          SOMEWHERE_NET_READ_KEY: ${{ secrets.SOMEWHERE_NET_READ_KEY }}
+        run: bash .github/scripts/download-net.sh
       - name: Build native Go binaries
         env:
           MATRIX_GOOS: ${{ matrix.goos }}
@@ -166,48 +183,42 @@ jobs:
               -o "${PWD}/${out_dir}/${bin}" "./cmd/${bin}"
           done
       - uses: dtolnay/rust-toolchain@d5e4d57b030548f435d0befec15ff413a2c60eff # 1.100.0
+        with:
+          toolchain: "1.100.0"
       - name: Build Rust host binaries
         # RUSTC_WRAPPER empty keeps sccache out of the shipped build so every crate compiles cleanly.
         env:
           RUSTC_WRAPPER: ""
           MATRIX_GOOS: ${{ matrix.goos }}
           MATRIX_GOARCH: ${{ matrix.goarch }}
-          MATRIX_RUN: ${{ matrix.run }}
         run: |
           out_dir="dist/${MATRIX_GOOS}-${MATRIX_GOARCH}"
-          if [ -n "${MATRIX_RUN}" ]; then
-            tools/scripts/linux-arm64-rust-container.sh \
-              cargo build -p swd -p sw-broker -p sw-conform --locked --profile dist --config .cargo/dist.toml --bin swd --bin sw-broker --bin sw-conform --target-dir target/linux-arm64
-            for bin in swd sw-broker sw-conform; do
-              install -m 0755 "target/linux-arm64/dist/${bin}" "${out_dir}/${bin}"
-            done
-          else
-            SOMEWHERE_VERSION="${TAG}" SOMEWHERE_COMMIT="${COMMIT}" SOMEWHERE_BUILD_DATE="${BUILD_DATE}" \
-              cargo build -p swd -p sw-broker -p sw-conform --locked --profile dist --config .cargo/dist.toml --bin swd --bin sw-broker --bin sw-conform
-            for bin in swd sw-broker sw-conform; do
-              install -m 0755 "target/dist/${bin}" "${out_dir}/${bin}"
-            done
-          fi
+          SOMEWHERE_VERSION="${TAG}" SOMEWHERE_COMMIT="${COMMIT}" SOMEWHERE_BUILD_DATE="${BUILD_DATE}" \
+            cargo build -p swd -p sw-broker -p sw-conform --locked --profile dist --config .cargo/dist.toml --bin swd --bin sw-broker --bin sw-conform
+          for bin in swd sw-broker sw-conform; do
+            install -m 0755 "target/dist/${bin}" "${out_dir}/${bin}"
+          done
       - name: Build Linux guest control agent and Docker provider
         if: matrix.goos == 'linux'
         env:
           RUSTC_WRAPPER: ""
           MATRIX_GOARCH: ${{ matrix.goarch }}
-          MATRIX_RUN: ${{ matrix.run }}
         run: |
+          guest_target="$(uname -m)-unknown-linux-musl"
+          rustup target add "$guest_target"
           out="dist/linux-${MATRIX_GOARCH}/sw-guestd"
-          if [ -n "${MATRIX_RUN}" ]; then
-            tools/scripts/linux-arm64-rust-container.sh \
-              sh -c 'cargo build -p sw-provider-docker --locked --profile dist --config .cargo/dist.toml --bin sw-kind-docker --target-dir target/linux-arm64 && rustup target add aarch64-unknown-linux-musl && cargo build -p sw-guestd --locked --profile dist --target aarch64-unknown-linux-musl --bin sw-guestd --target-dir target/linux-arm64'
-            install -m 0755 target/linux-arm64/dist/sw-kind-docker "dist/linux-${MATRIX_GOARCH}/sw-kind-docker"
-            install -m 0755 target/linux-arm64/aarch64-unknown-linux-musl/dist/sw-guestd "${out}"
-          else
-            SOMEWHERE_VERSION="${TAG}" SOMEWHERE_COMMIT="${COMMIT}" SOMEWHERE_BUILD_DATE="${BUILD_DATE}" \
-              cargo build -p sw-guestd --locked --profile dist --target x86_64-unknown-linux-musl --bin sw-guestd
-            cargo build -p sw-provider-docker --locked --profile dist --config .cargo/dist.toml --bin sw-kind-docker
-            install -m 0755 target/dist/sw-kind-docker "dist/linux-${MATRIX_GOARCH}/sw-kind-docker"
-            install -m 0755 target/x86_64-unknown-linux-musl/dist/sw-guestd "${out}"
-          fi
+          SOMEWHERE_VERSION="${TAG}" SOMEWHERE_COMMIT="${COMMIT}" SOMEWHERE_BUILD_DATE="${BUILD_DATE}" \
+            cargo build -p sw-guestd --locked --profile dist --target "$guest_target" --bin sw-guestd
+          cargo build -p sw-provider-docker --locked --profile dist --config .cargo/dist.toml --bin sw-kind-docker
+          install -m 0755 target/dist/sw-kind-docker "dist/linux-${MATRIX_GOARCH}/sw-kind-docker"
+          install -m 0755 "target/$guest_target/dist/sw-guestd" "${out}"
+      - name: Import macOS signing identity
+        if: runner.os == 'macOS'
+        env:
+          CERT: ${{ secrets.APPLE_DEVELOPER_ID_CERT }}
+          CERT_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_CERT_PASSWORD }}
+          IDENTITY: ${{ vars.SOMEWHERE_CODESIGN_IDENTITY }}
+        run: bash .github/scripts/signing-keychain.sh
       # A stable signature keeps the macOS Local Network permission across updates.
       - name: Sign macOS executables
         if: matrix.goos == 'darwin'
@@ -222,17 +233,15 @@ jobs:
             codesign --verify --strict "${bin}"
             codesign --display --verbose=2 "${bin}" 2>&1 | grep -F "Identifier=${ident}"
           done
+      - name: Remove signing keychain
+        if: always() && runner.os == 'macOS'
+        run: bash .github/scripts/signing-keychain.sh cleanup
       - name: Verify release identity
         env:
           MATRIX_GOOS: ${{ matrix.goos }}
           MATRIX_GOARCH: ${{ matrix.goarch }}
-          MATRIX_RUN: ${{ matrix.run }}
         run: |
-          if [ -n "${MATRIX_RUN}" ]; then
-            payload="$(container run --rm -v "${PWD}/dist/linux-arm64:/x" ubuntu:24.04 /x/somewhere version --output json)"
-          else
-            payload="$("./dist/${MATRIX_GOOS}-${MATRIX_GOARCH}/somewhere" version --output json)"
-          fi
+          payload="$("./dist/${MATRIX_GOOS}-${MATRIX_GOARCH}/somewhere" version --output json)"
           jq -e \
             --arg version "${TAG}" \
             --arg commit "${COMMIT}" \
@@ -245,13 +254,8 @@ jobs:
         env:
           MATRIX_GOOS: ${{ matrix.goos }}
           MATRIX_GOARCH: ${{ matrix.goarch }}
-          MATRIX_RUN: ${{ matrix.run }}
         run: |
-          if [ -n "${MATRIX_RUN}" ]; then
-            payload="$(container run --rm -v "${PWD}/dist/linux-arm64:/x" ubuntu:24.04 /x/swd --version)"
-          else
-            payload="$("./dist/${MATRIX_GOOS}-${MATRIX_GOARCH}/swd" --version)"
-          fi
+          payload="$("./dist/${MATRIX_GOOS}-${MATRIX_GOARCH}/swd" --version)"
           jq -e \
             --arg version "${TAG}" \
             --arg commit "${COMMIT}" \
@@ -264,13 +268,8 @@ jobs:
         env:
           MATRIX_GOOS: ${{ matrix.goos }}
           MATRIX_GOARCH: ${{ matrix.goarch }}
-          MATRIX_RUN: ${{ matrix.run }}
         run: |
-          if [ -n "${MATRIX_RUN}" ]; then
-            payload="$(container run --rm -v "${PWD}/dist/linux-arm64:/x" ubuntu:24.04 /x/sw-machined version --output json)"
-          else
-            payload="$("./dist/${MATRIX_GOOS}-${MATRIX_GOARCH}/sw-machined" version --output json)"
-          fi
+          payload="$("./dist/${MATRIX_GOOS}-${MATRIX_GOARCH}/sw-machined" version --output json)"
           jq -e \
             --arg version "${TAG}" \
             --arg commit "${COMMIT}" \
@@ -283,25 +282,15 @@ jobs:
         env:
           MATRIX_GOOS: ${{ matrix.goos }}
           MATRIX_GOARCH: ${{ matrix.goarch }}
-          MATRIX_RUN: ${{ matrix.run }}
         run: |
-          if [ -n "${MATRIX_RUN}" ]; then
-            payload="$(container run --rm -v "${PWD}/dist/linux-arm64:/x" ubuntu:24.04 /x/sw-netd version)"
-          else
-            payload="$("./dist/${MATRIX_GOOS}-${MATRIX_GOARCH}/sw-netd" version)"
-          fi
+          payload="$("./dist/${MATRIX_GOOS}-${MATRIX_GOARCH}/sw-netd" version)"
           grep -Fx "sw-netd sw.net.v1 (${MATRIX_GOOS}/${MATRIX_GOARCH})" <<<"$payload"
       - name: Verify VPN daemon identity
         env:
           MATRIX_GOOS: ${{ matrix.goos }}
           MATRIX_GOARCH: ${{ matrix.goarch }}
-          MATRIX_RUN: ${{ matrix.run }}
         run: |
-          if [ -n "${MATRIX_RUN}" ]; then
-            payload="$(container run --rm -v "${PWD}/dist/linux-arm64:/x" ubuntu:24.04 /x/sw-vpnd version)"
-          else
-            payload="$("./dist/${MATRIX_GOOS}-${MATRIX_GOARCH}/sw-vpnd" version)"
-          fi
+          payload="$("./dist/${MATRIX_GOOS}-${MATRIX_GOARCH}/sw-vpnd" version)"
           jq -e \
             --arg version "${TAG}" \
             --arg commit "${COMMIT}" \
@@ -311,13 +300,8 @@ jobs:
         if: matrix.goos == 'linux'
         env:
           MATRIX_GOARCH: ${{ matrix.goarch }}
-          MATRIX_RUN: ${{ matrix.run }}
         run: |
-          if [ -n "${MATRIX_RUN}" ]; then
-            payload="$(container run --rm -v "${PWD}/dist/linux-arm64:/x" ubuntu:24.04 /x/sw-guestd --version)"
-          else
-            payload="$("./dist/linux-${MATRIX_GOARCH}/sw-guestd" --version)"
-          fi
+          payload="$("./dist/linux-${MATRIX_GOARCH}/sw-guestd" --version)"
           jq -e \
             --arg version "${TAG}" \
             --arg commit "${COMMIT}" \
@@ -329,13 +313,8 @@ jobs:
         if: matrix.goos == 'linux'
         env:
           MATRIX_GOARCH: ${{ matrix.goarch }}
-          MATRIX_RUN: ${{ matrix.run }}
         run: |
-          if [ -n "${MATRIX_RUN}" ]; then
-            payload="$(container run --rm -v "${PWD}/dist/linux-arm64:/x" ubuntu:24.04 /x/sw-machined host runtime release-info --output json)"
-          else
-            payload="$("./dist/linux-${MATRIX_GOARCH}/sw-machined" host runtime release-info --output json)"
-          fi
+          payload="$("./dist/linux-${MATRIX_GOARCH}/sw-machined" host runtime release-info --output json)"
           if command -v sha256sum >/dev/null 2>&1; then
             installer_sha="$(sha256sum clients/cli/pkg/assets/host/install-runtime-linux.sh)"
             prerequisites_sha="$(sha256sum clients/cli/pkg/assets/host/prerequisites-linux.sh)"
@@ -394,12 +373,11 @@ jobs:
       contents: write
     env:
       TAG: ${{ needs.verify.outputs.tag }}
-    runs-on: [self-hosted, Linux, X64, somewhere-linux]
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     steps:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-          set-safe-directory: false
           ref: ${{ github.sha }}
       - uses: actions/setup-go@v7
         with:
