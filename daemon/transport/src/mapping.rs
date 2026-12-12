@@ -218,6 +218,21 @@ pub fn view(page: &ViewPage) -> Result<wire::View, serde_json::Error> {
     serde_json::from_value(Value::Object(members))
 }
 
+/// Keep the same contract checks on page metadata, but move the already
+/// decoded row objects into the response instead of rebuilding their JSON trees.
+pub(crate) fn into_view(mut page: ViewPage) -> Result<wire::View, serde_json::Error> {
+    let rows = std::mem::take(&mut page.rows);
+    let mut wire = view(&page)?;
+    wire.rows = rows
+        .into_iter()
+        .map(|row| match row {
+            Value::Object(object) => Ok(object),
+            other => serde_json::from_value(other),
+        })
+        .collect::<Result<_, _>>()?;
+    Ok(wire)
+}
+
 /// The `readiness` View as a client reads it: each row the step as its check last read
 /// it, with when it was checked and how fresh that is, rather than the keyed-latest
 /// wrapper, brought to `now` by `live` when the composition gives one; only `subject`'s rows
@@ -746,6 +761,41 @@ pub fn operation_intent_of(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn moving_rows_preserves_the_contract_and_rejects_non_objects() {
+        let spec = sw_kernel::FoldSpec {
+            view: "machines".into(),
+            key: "/key".into(),
+            replace: true,
+            stale_seconds: None,
+            unavailable_seconds: None,
+        };
+        let cursor = Cursor {
+            authority: sw_kernel::DaemonId::from_parts(Timestamp::UNIX_EPOCH, 1),
+            epoch: sw_kernel::Epoch::new(1),
+            seq: sw_kernel::Seq::ZERO,
+        };
+        let mut page = sw_kernel::KeyedLatest::<String, Value>::new(spec.spec())
+            .view(
+                &spec,
+                cursor,
+                sw_kernel::Budget::default(),
+                0,
+                Timestamp::UNIX_EPOCH,
+            )
+            .expect("a page");
+        page.rows = vec![
+            json!({"key": "a", "nested": [1, null]}),
+            json!({"key": "b"}),
+        ];
+        assert_eq!(
+            json!(into_view(page.clone()).expect("owned view")),
+            json!(view(&page).expect("borrowed view"))
+        );
+        page.rows.push(json!(42));
+        assert!(into_view(page).is_err());
+    }
 
     /// A step the composition reads at the moment of the read, as forged reads the disk
     /// headroom (F51).

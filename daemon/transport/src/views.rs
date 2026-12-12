@@ -274,6 +274,24 @@ pub async fn read(
     query: Query,
     live: Option<&dyn crate::server::Readiness>,
 ) -> Result<Value, Refusal> {
+    serde_json::to_value(read_wire(daemon, reader, query, live).await?).map_err(view_error)
+}
+
+fn view_error(error: serde_json::Error) -> Refusal {
+    Refusal::new(
+        Code::Failed,
+        Reason::new("SW_DAEMON_ERROR"),
+        error.to_string(),
+    )
+}
+
+/// HTTP can return the typed response directly. Only MCP needs a JSON value.
+pub(crate) async fn read_wire(
+    daemon: &Daemon,
+    reader: &Reader,
+    query: Query,
+    live: Option<&dyn crate::server::Readiness>,
+) -> Result<sw_contract::View, Refusal> {
     validate_query_arguments(daemon, &query.name, &query.arguments).await?;
     let all_contexts = query
         .arguments
@@ -440,17 +458,16 @@ pub async fn read(
         }
         page
     };
-    let wire = crate::mapping::view(&page)
-        .and_then(serde_json::to_value)
-        .map_err(|e| Refusal::new(Code::Failed, Reason::new("SW_DAEMON_ERROR"), e.to_string()))?;
+    let cursor = page.cursor;
+    let wire = crate::mapping::into_view(page).map_err(view_error)?;
     if let Some(delegation) = &reader.delegation {
         record(
             daemon,
             reader,
             delegation,
             &query,
-            wire.to_string().len(),
-            page.cursor,
+            serde_json::to_vec(&wire).map_err(view_error)?.len(),
+            cursor,
         )
         .await?;
     }

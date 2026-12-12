@@ -51,14 +51,15 @@ func fleetAuthority(resources int) func(int) string {
 	}
 }
 
-// page is one page of a View as the rig reads it.
+// Decode every page, including the cursor and omission count. The rig counts
+// row and coverage objects without building a map for each nested field.
 type page struct {
-	Rows      []map[string]any `json:"rows"`
+	Rows      []struct{} `json:"rows"`
 	Omissions struct {
 		Rows         int     `json:"rows"`
 		Continuation *string `json:"continuation"`
 	} `json:"omissions"`
-	Coverage []map[string]any `json:"coverage"`
+	Coverage []struct{} `json:"coverage"`
 }
 
 // readView reads path at bytes a page, every page when every is set, and answers the rows

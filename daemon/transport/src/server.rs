@@ -671,11 +671,8 @@ impl Api for Transport {
             offset,
             context: caller.context.clone(),
         };
-        match views::read(&self.daemon, &reader, read, self.readiness()).await {
-            Ok(view) => match serde_json::from_value::<wire::View>(view) {
-                Ok(view) => GetViewResponse::Status200(Box::new(view)),
-                Err(error) => GetViewResponse::Raw(Box::new(unmapped(error))),
-            },
+        match views::read_wire(&self.daemon, &reader, read, self.readiness()).await {
+            Ok(view) => GetViewResponse::Status200(Box::new(view)),
             Err(refusal) => refuse!(GetViewResponse, refusal),
         }
     }
