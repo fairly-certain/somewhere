@@ -214,6 +214,7 @@ var commandClasses = map[string]commandClass{
 	"mcp evidence":                        classDaemon,
 	"mcp read":                            classDaemon,
 	"mcp serve":                           classDaemon,
+	"network setup":                       classDaemon,
 	"offload advise":                      classDaemon,
 	"offload down":                        classLocal,
 	"offload overlay":                     classDaemon,

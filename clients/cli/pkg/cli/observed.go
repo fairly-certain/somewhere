@@ -319,12 +319,23 @@ var openTerminal = func() (io.ReadCloser, bool) {
 // the same way: this daemon relays the answer to the daemon that holds the Operation,
 // which saves an always reply's approval in its own saved approvals.
 func askInTerminal(cmd *cobra.Command, client daemonClient, op contract.Operation, attempt string) error {
-	if isNonInteractiveCmd(cmd) {
+	return askInTerminalWithSave(cmd, client, op, attempt, true)
+}
+
+func askInTerminalWithSave(cmd *cobra.Command, client daemonClient, op contract.Operation, attempt string, allowSave bool) error {
+	pending := func() error {
+		if !allowSave {
+			return clierror.New("SW_APPROVAL_REQUIRED", "Device setup needs your approval.").WithOperation(op.ID).
+				WithHint("Review this operation in Somewhere and approve it once or reject it.")
+		}
 		return errAskPending(op, attempt, hintContextFor(cmd, client))
+	}
+	if isNonInteractiveCmd(cmd) {
+		return pending()
 	}
 	tty, ok := openTerminal()
 	if !ok {
-		return errAskPending(op, attempt, hintContextFor(cmd, client))
+		return pending()
 	}
 	defer func() { _ = tty.Close() }()
 	stderr := cmd.ErrOrStderr()
@@ -332,7 +343,7 @@ func askInTerminal(cmd *cobra.Command, client daemonClient, op contract.Operatio
 	summary := ""
 	if row, found := client.askRow(cmd.Context(), op.ID, attempt); found {
 		summary = strings.TrimSpace(row.Summary)
-		if row.SavePattern != nil && slices.Contains(row.Replies, "always") {
+		if allowSave && row.SavePattern != nil && slices.Contains(row.Replies, "always") {
 			saves = *row.SavePattern
 		}
 	}

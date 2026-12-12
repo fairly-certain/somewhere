@@ -28,6 +28,7 @@ type cliHostCheck struct {
 }
 
 type cliVersionDriftResult struct {
+	NetworkSetup   string              `json:"network_setup,omitempty" yaml:"network_setup,omitempty"`
 	HostVersion    string              `json:"host_version" yaml:"host_version"`
 	Backend        string              `json:"backend,omitempty" yaml:"backend,omitempty"`
 	BackendFrom    string              `json:"backend_source,omitempty" yaml:"backend_source,omitempty"`

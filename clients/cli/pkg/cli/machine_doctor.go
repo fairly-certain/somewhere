@@ -108,7 +108,11 @@ func collectDaemonDoctor(ctx context.Context, access daemonAccess, localHost, ho
 		awsErr       error
 		wg           sync.WaitGroup
 	)
-	wg.Add(4)
+	wg.Add(5)
+	go func() {
+		defer wg.Done()
+		result.NetworkSetup = doctorNetworkSetup(ctx, access.client)
+	}()
 	go func() {
 		defer wg.Done()
 		checks, readinessErr = doctorReadinessChecks(ctx, access)
@@ -438,6 +442,9 @@ func renderMachineDoctor(cmd *cobra.Command, options *globalOptions, result cliV
 		return encodeOutput(cmd.OutOrStdout(), options.format, result)
 	}
 	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "host Somewhere: %s (role: %s, backend: %s%s)\n", result.HostVersion, result.Role, orDash(result.Backend), gatewaySuffix(result.Gateway))
+	if result.NetworkSetup != "" {
+		_, _ = fmt.Fprintln(cmd.OutOrStdout(), "  "+result.NetworkSetup)
+	}
 	okCount := 0
 	infoCount := 0
 	unknownCount := 0

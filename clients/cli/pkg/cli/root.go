@@ -265,6 +265,7 @@ func NewRootCommand(deps Dependencies) *cobra.Command {
 
 	// Single visible plumbing group.
 	root.AddCommand(newAdminCommand(options, deps, daemon, info))
+	root.AddCommand(newNetworkCommand(options, daemon))
 
 	// Standard CLI utilities.
 	root.AddCommand(newVersionCommand(options, info))
@@ -371,6 +372,13 @@ func shouldSkipRegistryMount(root *cobra.Command, deps Dependencies) bool {
 		return false
 	}
 	first := positionals[0]
+	// Network setup is built in, but verify and other network commands come from the registry.
+	if first == "network" {
+		return len(positionals) > 1 && positionals[1] == "setup"
+	}
+	if first == "help" && len(positionals) > 1 && positionals[1] == "network" {
+		return len(positionals) > 2 && positionals[2] == "setup"
+	}
 	if strings.HasPrefix(first, "__complete") {
 		return false
 	}
