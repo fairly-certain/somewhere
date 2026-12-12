@@ -30,7 +30,8 @@ struct LocalHostTailscale {
 
 pub(crate) fn adapter(federation: Arc<sw_federation::Federation>) -> Arc<dyn HostTailscale> {
     Arc::new(LocalHostTailscale {
-        federation: (std::env::var("SW_NETWORK_SETUP").as_deref() != Ok("0")).then_some(federation),
+        federation: (std::env::var("SOMEWHERE_NETWORK_SETUP").as_deref() != Ok("0"))
+            .then_some(federation),
         endpoint_override: None,
         clock: Arc::new(SystemClock),
         poll_interval: REAUTH_POLL_INTERVAL,

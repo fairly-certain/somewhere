@@ -8,7 +8,7 @@
 Start Somewhere with Tailscale signed in on both computers. The installed daemon normally
 runs with `--tailnet`. If it cannot serve HTTPS, check `sw readiness daemon` and your
 tailnet certificate settings. Seeing a device in Tailscale only proves it is listed there.
-To turn off device discovery and setup on this host, set `SW_NETWORK_SETUP=0` in the
+To turn off device discovery and setup on this host, set `SOMEWHERE_NETWORK_SETUP=0` in the
 daemon environment and restart it. Existing enrolments and manual commands still work.
 
 1. On the computer where you want to see the fleet, run `sw network setup` or open
