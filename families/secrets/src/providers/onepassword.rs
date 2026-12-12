@@ -22,6 +22,23 @@ pub(crate) struct OnePasswordProvider {
     clock: Arc<dyn Clock>,
 }
 
+// The CLI selects its identity from the daemon environment. A desktop sign-in
+// must never make an incomplete service-account setup appear to work.
+fn auth_problem(mode: Option<&str>, token: bool, connect: bool) -> Option<&'static str> {
+    match mode {
+        Some("service-account" | "desktop-biometric") if connect => Some(
+            "Remove OP_CONNECT_HOST and OP_CONNECT_TOKEN from swd before using this sign-in method.",
+        ),
+        Some("service-account") if !token => {
+            Some("Set OP_SERVICE_ACCOUNT_TOKEN in the swd environment for unattended access.")
+        }
+        Some("desktop-biometric") if token => {
+            Some("Remove OP_SERVICE_ACCOUNT_TOKEN from swd to use local approval.")
+        }
+        _ => None,
+    }
+}
+
 impl OnePasswordProvider {
     pub(crate) fn new(
         id: String,
@@ -34,6 +51,22 @@ impl OnePasswordProvider {
             config,
             runner,
             clock,
+        }
+    }
+
+    fn check_auth(&self) -> Result<(), SecretError> {
+        let present = |name| std::env::var_os(name).is_some_and(|v| !v.is_empty());
+        let message = auth_problem(
+            self.config.auth_mode.as_deref(),
+            present("OP_SERVICE_ACCOUNT_TOKEN"),
+            present("OP_CONNECT_HOST") || present("OP_CONNECT_TOKEN"),
+        );
+        match message {
+            None => Ok(()),
+            Some(message) => Err(SecretError::ProviderUnavailable {
+                provider: self.id.clone(),
+                message: message.to_owned(),
+            }),
         }
     }
 
@@ -183,7 +216,8 @@ impl SecretProvider for OnePasswordProvider {
             read: true,
             write: true,
             supports_otp: true,
-            biometric: cfg!(target_os = "macos"),
+            biometric: cfg!(target_os = "macos")
+                && self.config.auth_mode.as_deref() != Some("service-account"),
             list_items: true,
         }
     }
@@ -196,35 +230,29 @@ impl SecretProvider for OnePasswordProvider {
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
-            // Service-account auth mode uses `OP_SERVICE_ACCOUNT_TOKEN` directly; verify via
-            // `op vault list` without requiring local desktop accounts.
-            if self.config.auth_mode.as_deref() == Some("service-account")
-                && std::env::var_os("OP_SERVICE_ACCOUNT_TOKEN").is_none_or(|v| v.is_empty())
-            {
+            if let Err(error) = self.check_auth() {
                 return ProviderHealth {
                     id: self.id.clone(),
                     kind: self.kind().into(),
                     state: ProviderState::Unauthenticated,
                     capabilities: self.capabilities(),
                     vault: self.config.vault.clone(),
-                    detail: Some("OP_SERVICE_ACCOUNT_TOKEN is not set in swd's environment.".into()),
-                    remediation: Some(
-                        "Export OP_SERVICE_ACCOUNT_TOKEN for swd or switch auth mode to desktop-biometric."
-                            .into(),
-                    ),
+                    detail: Some(error.to_string()),
+                    remediation: Some(error.to_string()),
                 };
             }
-
+            let service = self.config.auth_mode.as_deref() == Some("service-account");
             // `op account list --format=json` verifies CLI integration and configured accounts
             // without failing lazily like `op whoami` under desktop app integration, and without
             // triggering repeated Touch ID prompts during background refreshes.
             let args = vec![
-                "account".into(),
+                if service { "vault" } else { "account" }.into(),
                 "list".into(),
                 "--format".into(),
                 "json".into(),
             ];
             let (state, detail, remediation) = match self.runner.run(req("op", args)).await {
+                Ok(out) if service && out.status == 0 => (ProviderState::Ready, None, None),
                 Ok(out) if out.status == 0 => {
                     match serde_json::from_slice::<Vec<OpAccount>>(&out.stdout) {
                         Ok(accounts) if accounts.is_empty() => (
@@ -265,7 +293,22 @@ impl SecretProvider for OnePasswordProvider {
                         Err(_) => (ProviderState::Ready, None, None),
                     }
                 }
+                Ok(_) if service => (
+                    ProviderState::Unauthenticated,
+                    Some("1Password could not list vaults for this service account.".into()),
+                    Some("Check the service account token and its vault access, then retry.".into()),
+                ),
                 Ok(out) => classify_op_stderr(first_stderr_line(&out), configured_account),
+                Err(ProcessError::Spawn { .. }) if service => (
+                    ProviderState::MissingCli,
+                    Some("Cannot start the 1Password CLI.".into()),
+                    Some("Install the 1Password CLI and make op available to swd.".into()),
+                ),
+                Err(_) if service => (
+                    ProviderState::Error,
+                    Some("The service account check failed.".into()),
+                    Some("Check connectivity and vault access, then retry.".into()),
+                ),
                 Err(ProcessError::Spawn { .. }) => (
                     ProviderState::MissingCli,
                     Some("`op` CLI is not installed on PATH".into()),
@@ -299,6 +342,7 @@ impl SecretProvider for OnePasswordProvider {
         binding: &'a SecretBindingConfig,
     ) -> EffectFuture<'a, Result<ResolvedSecret, SecretError>> {
         Box::pin(async move {
+            self.check_auth()?;
             let mut args = vec!["item".into(), "get".into(), binding.item.clone()];
             if let Some(vault) = self.effective_vault(binding) {
                 args.extend(["--vault".into(), vault.to_owned()]);
@@ -356,6 +400,7 @@ impl SecretProvider for OnePasswordProvider {
         query: Option<&'a str>,
     ) -> EffectFuture<'a, Result<Vec<SecretItemMeta>, SecretError>> {
         Box::pin(async move {
+            self.check_auth()?;
             #[derive(Deserialize)]
             struct Summary {
                 #[serde(default)]
@@ -617,4 +662,14 @@ fn extract_op_secret(
         ttl_seconds: None,
         username,
     })
+}
+
+#[test]
+fn explicit_auth_modes_cannot_silently_switch_identity() {
+    assert!(auth_problem(Some("service-account"), false, false).is_some());
+    assert!(auth_problem(Some("service-account"), true, true).is_some());
+    assert!(auth_problem(Some("desktop-biometric"), true, false).is_some());
+    assert_eq!(auth_problem(Some("service-account"), true, false), None);
+    assert_eq!(auth_problem(Some("desktop-biometric"), false, false), None);
+    assert_eq!(auth_problem(None, true, false), None);
 }
