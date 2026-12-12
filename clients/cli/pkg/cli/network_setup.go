@@ -265,12 +265,19 @@ func connectNetworkPeer(cmd *cobra.Command, access daemonAccess, local, role str
 		return err
 	}
 	if !terminal(op.State) {
+		review := fmt.Sprintf("This computer will trust %s for fleet information until you revoke access.", selected.DNSName)
+		if role == "catalogue" {
+			review = fmt.Sprintf("%s will be able to read this computer's fleet information until you revoke access.", selected.DNSName)
+		}
 		op, err = followWithTwoStageInterrupt(ctx, cmd, access.client, op.ID, authority, nil,
 			func(waiting contract.Operation, attempt string, interaction *contract.Interaction) error {
-				if interaction != nil {
-					return clierror.New("SW_NETWORK_INTERACTION_UNEXPECTED", "Expected a device approval.").WithOperation(waiting.ID)
+				// The follower also surfaces child asks. Only the exact enrollment
+				// submitted above may be approved under this device's review.
+				if interaction != nil || waiting.ID != op.ID || waiting.Capability != capabilityEnroll ||
+					(waiting.Arguments != nil && !intentArgumentsMatch(waiting.Arguments, selected.Enroll.Arguments)) {
+					return clierror.New("SW_NETWORK_INTERACTION_UNEXPECTED", "Expected approval for the selected device.").WithOperation(waiting.ID)
 				}
-				return askInTerminalWithSave(cmd, access.client, waiting, attempt, false)
+				return askInTerminalWithReview(cmd, access.client, waiting, attempt, review)
 			})
 		if err != nil {
 			return refusedAt(err)

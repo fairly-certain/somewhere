@@ -58,6 +58,10 @@ type twelveVerbFakeDaemon struct {
 	intentHook             func(in contract.Intent) (contract.OperationState, map[string]any)
 }
 
+func twelveVerbOperationID(submission int) string {
+	return fmt.Sprintf("op_01J000000000000000000%04d", submission)
+}
+
 func startTwelveVerbFakeDaemon(t *testing.T) *twelveVerbFakeDaemon {
 	t.Helper()
 	dir, err := os.MkdirTemp("/tmp", "forge-12v-")
@@ -273,7 +277,7 @@ func startTwelveVerbFakeDaemon(t *testing.T) *twelveVerbFakeDaemon {
 
 		f.mu.Lock()
 		f.submitted = append(f.submitted, in)
-		opID := fmt.Sprintf("op_01J000000000000000000%04d", len(f.submitted))
+		opID := twelveVerbOperationID(len(f.submitted))
 		state := contract.OperationStateSucceeded
 		res := f.opResult
 		if in.Capability == capability.MachineExecV1 {

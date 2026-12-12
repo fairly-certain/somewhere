@@ -319,12 +319,14 @@ var openTerminal = func() (io.ReadCloser, bool) {
 // the same way: this daemon relays the answer to the daemon that holds the Operation,
 // which saves an always reply's approval in its own saved approvals.
 func askInTerminal(cmd *cobra.Command, client daemonClient, op contract.Operation, attempt string) error {
-	return askInTerminalWithSave(cmd, client, op, attempt, true)
+	return askInTerminalWithReview(cmd, client, op, attempt, "")
 }
 
-func askInTerminalWithSave(cmd *cobra.Command, client daemonClient, op contract.Operation, attempt string, allowSave bool) error {
+// A caller-supplied review describes a single pinned device setup. Never offer to
+// save a broader approval or replace this review with the generic decision summary.
+func askInTerminalWithReview(cmd *cobra.Command, client daemonClient, op contract.Operation, attempt, review string) error {
 	pending := func() error {
-		if !allowSave {
+		if review != "" {
 			return clierror.New("SW_APPROVAL_REQUIRED", "Device setup needs your approval.").WithOperation(op.ID).
 				WithHint("Review this operation in Somewhere and approve it once or reject it.")
 		}
@@ -340,11 +342,13 @@ func askInTerminalWithSave(cmd *cobra.Command, client daemonClient, op contract.
 	defer func() { _ = tty.Close() }()
 	stderr := cmd.ErrOrStderr()
 	saves := ""
-	summary := ""
-	if row, found := client.askRow(cmd.Context(), op.ID, attempt); found {
-		summary = strings.TrimSpace(row.Summary)
-		if allowSave && row.SavePattern != nil && slices.Contains(row.Replies, "always") {
-			saves = *row.SavePattern
+	summary := review
+	if review == "" {
+		if row, found := client.askRow(cmd.Context(), op.ID, attempt); found {
+			summary = strings.TrimSpace(row.Summary)
+			if row.SavePattern != nil && slices.Contains(row.Replies, "always") {
+				saves = *row.SavePattern
+			}
 		}
 	}
 	if summary != "" {
@@ -353,9 +357,12 @@ func askInTerminalWithSave(cmd *cobra.Command, client daemonClient, op contract.
 	reader := bufio.NewReader(tty)
 	var reply string
 	for {
-		if saves == "" {
+		switch {
+		case review != "":
+			_, _ = fmt.Fprint(stderr, "sw: Approve this connection? [y/N] ")
+		case saves == "":
 			_, _ = fmt.Fprintf(stderr, "sw: swd asks before it runs %s. Allow it once? [y/N] ", op.Capability)
-		} else {
+		default:
 			_, _ = fmt.Fprintf(stderr, "sw: swd asks before it runs %s.\nsw: always saves the approval %s.\nsw: Allow it once, or always? [y/a/N] ", op.Capability, saves)
 		}
 		line, readErr := reader.ReadString('\n')

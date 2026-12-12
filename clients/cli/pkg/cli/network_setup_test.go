@@ -1,15 +1,14 @@
 package cli
 
 import (
-	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
 	"testing"
 
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/contract"
-	"github.com/spf13/cobra"
 )
 
 func networkFixture(t *testing.T, mutate func(map[string]any)) *twelveVerbFakeDaemon {
@@ -57,7 +56,7 @@ func networkFixture(t *testing.T, mutate func(map[string]any)) *twelveVerbFakeDa
 	return f
 }
 
-func networkTTY(t *testing.T, answer string) {
+func networkTTY(t *testing.T, answer string, next ...string) {
 	t.Helper()
 	old := openTerminal
 	t.Cleanup(func() { openTerminal = old })
@@ -65,7 +64,11 @@ func networkTTY(t *testing.T, answer string) {
 		if answer == "" {
 			t.Fatal("unexpected prompt")
 		}
-		return io.NopCloser(strings.NewReader(answer + "\n")), true
+		input := strings.NewReader(answer + "\n")
+		if len(next) > 0 {
+			answer, next = next[0], next[1:]
+		}
+		return io.NopCloser(input), true
 	}
 	t.Setenv("SOMEWHERE_NON_INTERACTIVE", "")
 }
@@ -183,31 +186,86 @@ func TestNetworkSetupChecksSelectionAfterPrompt(t *testing.T) {
 	}
 }
 
-func TestNetworkSetupDeclinesPersistentApproval(t *testing.T) {
-	networkTTY(t, "a\ny")
-	f := networkFixture(t, nil)
+// Route the first submission through a real wait event. The daemon offers a
+// persistent grant and its generic summary echoes the internal capability.
+func networkApprovalWait(f *twelveVerbFakeDaemon, change func(*contract.Operation)) <-chan string {
+	id := twelveVerbOperationID(1)
 	f.enableCapability(answerCapability)
+	f.intentHook = func(contract.Intent) (contract.OperationState, map[string]any) {
+		return contract.OperationStateWaiting, nil
+	}
 	f.views["decisions"] = []map[string]any{{
-		"operation": "op_enroll", "answer_key": "attempt-1", "summary": "Trust Linux",
+		"operation": id, "answer_key": "attempt-1", "summary": capabilityEnroll + ".",
 		"replies": []string{"once", "reject", "always"}, "save_pattern": "enroll every device",
 	}}
 	sent := make(chan string, 1)
 	mux := f.server.Handler.(*http.ServeMux)
-	mux.HandleFunc("POST /v1/operations/op_enroll/intents", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("GET /v1/operations/"+id+"/events", func(w http.ResponseWriter, _ *http.Request) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		w.Header().Set("Content-Type", "text/event-stream")
+		op := f.opOutcomes[id]
+		if op.State == contract.OperationStateWaiting {
+			op.Arguments = &f.submitted[0].Arguments
+			if change != nil {
+				change(&op)
+			}
+			f.opOutcomes[id] = op
+			_, _ = fmt.Fprintf(w, "id: c1\nevent: admitted\ndata: {\"kind\":\"admitted\",\"intent\":\"wait\",\"subjects\":[{\"subject\":\"attempt:%s/attempt-1\"}]}\n\n", id)
+			return
+		}
+		_, _ = io.WriteString(w, "id: c2\nevent: settled\ndata: {}\n\n")
+	})
+	mux.HandleFunc("POST /v1/operations/"+id+"/intents", func(w http.ResponseWriter, r *http.Request) {
 		var in contract.Intent
 		_ = json.NewDecoder(r.Body).Decode(&in)
 		reply, _ := in.Arguments["reply"].(string)
 		sent <- reply
+		f.mu.Lock()
+		f.opOutcomes[id] = contract.Operation{ID: id, Capability: capabilityEnroll, State: contract.OperationStateSucceeded, Result: &f.opResult}
+		f.mu.Unlock()
 		f.writeJSON(w, http.StatusAccepted, map[string]any{})
 	})
-	var out bytes.Buffer
-	cmd := &cobra.Command{Use: "setup"}
-	cmd.SetContext(t.Context())
-	cmd.SetErr(&out)
-	if err := askInTerminalWithSave(cmd, newDaemonClient(f.socket), contract.Operation{ID: "op_enroll", Capability: capabilityEnroll}, "attempt-1", false); err != nil {
-		t.Fatal(err)
+	return sent
+}
+
+func TestNetworkSetupDeclinesPersistentApproval(t *testing.T) {
+	for _, tc := range []struct {
+		role, review string
+	}{
+		{"authority", "This computer will trust linux.ts.net for fleet information"},
+		{"catalogue", "linux.ts.net will be able to read this computer's fleet information"},
+	} {
+		t.Run(tc.role, func(t *testing.T) {
+			networkTTY(t, "y", "a\ny")
+			f := networkFixture(t, nil)
+			sent := networkApprovalWait(f, nil)
+			args := []string{"network", "setup", "--peer", "nLinux"}
+			if tc.role == "catalogue" {
+				args = append(args, "--allow-catalogue")
+			}
+			stdout, stderr, err := f.run(nil, args...)
+			if err != nil || len(sent) != 1 || <-sent != "once" || !strings.Contains(stderr, tc.review) ||
+				!strings.Contains(stderr, "Approve this connection? [y/N]") || strings.Contains(stdout+stderr, capabilityEnroll) ||
+				strings.Contains(stderr, "always") || strings.Contains(stderr, "enroll every device") {
+				t.Fatalf("unexpected approval: %s %s %v", stdout, stderr, err)
+			}
+		})
 	}
-	if reply := <-sent; reply != "once" || !strings.Contains(out.String(), "Trust Linux") || strings.Contains(out.String(), "always") {
-		t.Fatalf("unexpected approval %q: %s", reply, out.String())
+}
+
+func TestNetworkSetupRejectsUnrelatedApproval(t *testing.T) {
+	for _, change := range []func(*contract.Operation){
+		func(op *contract.Operation) { op.ID = "op_child" },
+		func(op *contract.Operation) { op.Capability = "machine.start.v1" },
+		func(op *contract.Operation) { (*op.Arguments)["peer"] = "other.ts.net" },
+	} {
+		networkTTY(t, "y", "")
+		f := networkFixture(t, nil)
+		sent := networkApprovalWait(f, change)
+		_, stderr, err := f.run(nil, "network", "setup", "--peer", "nLinux")
+		if err == nil || len(sent) != 0 || !strings.Contains(err.Error(), "SW_NETWORK_INTERACTION_UNEXPECTED") {
+			t.Fatalf("unexpected approval: %s %v", stderr, err)
+		}
 	}
 }
