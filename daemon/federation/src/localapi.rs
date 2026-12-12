@@ -60,7 +60,9 @@ const LIMIT: usize = 4 << 20;
 pub enum Endpoint {
     /// `tailscaled`'s Unix socket.
     Socket(PathBuf),
-    /// The macOS app's local port and its same-user proof.
+    /// The app republishes its port and proof here whenever it restarts.
+    Macos(PathBuf),
+    /// A fixed local port and same-user proof, e.g. for a harness.
     Tcp { port: u16, token: String },
 }
 
@@ -68,6 +70,7 @@ impl std::fmt::Debug for Endpoint {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Endpoint::Socket(path) => f.debug_tuple("Socket").field(path).finish(),
+            Endpoint::Macos(shared) => f.debug_tuple("Macos").field(shared).finish(),
             // The token is a credential: never printed.
             Endpoint::Tcp { port, .. } => f.debug_struct("Tcp").field("port", port).finish(),
         }
@@ -78,6 +81,9 @@ impl std::fmt::Display for Endpoint {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Endpoint::Socket(path) => write!(f, "{}", path.display()),
+            Endpoint::Macos(shared) => {
+                write!(f, "{}/ipnport (the Tailscale app)", shared.display())
+            }
             Endpoint::Tcp { port, .. } => write!(f, "127.0.0.1:{port} (the Tailscale app)"),
         }
     }
@@ -113,25 +119,34 @@ impl Endpoint {
     /// The LocalAPI of this host: the macOS app's port and proof where the app publishes
     /// them, otherwise the first Linux socket that exists.
     pub fn discover() -> Result<Endpoint, LocalApiError> {
-        if let Some(found) = Self::macos(Path::new(MACOS_SHARED))? {
-            return Ok(found);
+        Self::discover_at(Path::new(MACOS_SHARED))
+    }
+
+    fn discover_at(shared: &Path) -> Result<Endpoint, LocalApiError> {
+        if shared.join("ipnport").is_symlink() {
+            return Ok(Self::Macos(shared.into()));
         }
-        LINUX_SOCKETS
-            .iter()
-            .map(PathBuf::from)
-            .find(|p| p.exists())
-            .map(Endpoint::Socket)
-            .ok_or_else(|| {
-                LocalApiError::NotFound(format!(
-                    "neither {} nor {}/ipnport exists; is Tailscale running?",
-                    LINUX_SOCKETS.join(" nor "),
-                    MACOS_SHARED
-                ))
-            })
+        let socket = LINUX_SOCKETS.iter().map(PathBuf::from).find(|p| p.exists());
+        if let Some(socket) = socket {
+            return Ok(Self::Socket(socket));
+        }
+        // swd may start while the app is down. Keep watching its publication directory.
+        if cfg!(target_os = "macos") {
+            return Ok(Self::Macos(shared.into()));
+        }
+        Err(LocalApiError::NotFound(format!(
+            "neither {} nor {}/ipnport exists; is Tailscale running?",
+            LINUX_SOCKETS.join(" nor "),
+            MACOS_SHARED
+        )))
     }
 
     /// The macOS app's port and proof under `shared`, when it publishes them.
     pub fn macos(shared: &Path) -> Result<Option<Endpoint>, LocalApiError> {
+        Ok(Self::read_macos(shared)?.map(|(port, token)| Self::Tcp { port, token }))
+    }
+
+    fn read_macos(shared: &Path) -> Result<Option<(u16, String)>, LocalApiError> {
         let Ok(port) = std::fs::read_link(shared.join("ipnport")) else {
             return Ok(None);
         };
@@ -158,10 +173,7 @@ impl Endpoint {
                 proof.display()
             )));
         }
-        Ok(Some(Endpoint::Tcp {
-            port: parsed,
-            token,
-        }))
+        Ok(Some((parsed, token)))
     }
 }
 
@@ -550,30 +562,46 @@ impl LocalApi {
         let mut request = hyper::Request::builder()
             .method(method)
             .uri(path)
-            .header(hyper::header::HOST, HOST);
+            .header(hyper::header::HOST, HOST)
+            .body(Empty::new())
+            .map_err(|e| self.unreachable(&e))?;
         let mut driver = JoinSet::new();
+        let mut tcp = async |port: u16, token: &str| {
+            let credentials = base64::engine::general_purpose::STANDARD.encode(format!(":{token}"));
+            let mut auth = hyper::header::HeaderValue::from_str(&format!("Basic {credentials}"))
+                .map_err(|e| self.unreachable(&e))?;
+            auth.set_sensitive(true);
+            request
+                .headers_mut()
+                .insert(hyper::header::AUTHORIZATION, auth);
+            let stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .map_err(|e| self.unreachable(&e))?;
+            handshake(stream, &mut driver)
+                .await
+                .map_err(|e| self.unreachable(&e))
+        };
         let mut sender = match &self.endpoint {
             Endpoint::Socket(socket) => {
                 let stream = tokio::net::UnixStream::connect(socket)
                     .await
                     .map_err(|e| self.unreachable(&e))?;
-                handshake(stream, &mut driver).await
-            }
-            Endpoint::Tcp { port, token } => {
-                let credentials =
-                    base64::engine::general_purpose::STANDARD.encode(format!(":{token}"));
-                request =
-                    request.header(hyper::header::AUTHORIZATION, format!("Basic {credentials}"));
-                let stream = tokio::net::TcpStream::connect(("127.0.0.1", *port))
+                handshake(stream, &mut driver)
                     .await
-                    .map_err(|e| self.unreachable(&e))?;
-                handshake(stream, &mut driver).await
+                    .map_err(|e| self.unreachable(&e))?
             }
-        }
-        .map_err(|e| self.unreachable(&e))?;
-        let request = request
-            .body(Empty::new())
-            .map_err(|e| self.unreachable(&e))?;
+            Endpoint::Tcp { port, token } => tcp(*port, token).await?,
+            Endpoint::Macos(shared) => {
+                // Resolve before every send (including bus reconnects), never replay a write.
+                let shared = shared.clone();
+                let (port, token) =
+                    tokio::task::spawn_blocking(move || Endpoint::read_macos(&shared))
+                        .await
+                        .map_err(|e| self.unreachable(&e))??
+                        .ok_or_else(|| LocalApiError::NotFound(self.endpoint.to_string()))?;
+                tcp(port, &token).await?
+            }
+        };
         let response = sender
             .send_request(request)
             .await
@@ -948,3 +976,7 @@ mod tests {
         assert_eq!(peers["nodekey:legacy"].protocol, None);
     }
 }
+
+#[cfg(test)]
+#[path = "localapi_rotation_tests.rs"]
+mod rotation_tests;
