@@ -98,7 +98,7 @@ impl Coordinator {
     /// enrolled client device so media ceases and any held input keys release at once.
     pub(super) async fn revoke_client_device_screens(&self, device_id: &str) {
         let _view_guard = self.screen_view_lock.lock().await;
-        let _host_guard = self.screen_host_lock.lock().await;
+        let host_guard = self.screen_host_lock.lock().await;
 
         let hosted = {
             let guard = locked(&self.active_hosted_screen);
@@ -112,6 +112,7 @@ impl Coordinator {
             self.clear_hosted_if_gen(link.generation);
         }
 
+        drop(host_guard);
         let viewed = {
             let guard = locked(&self.active_viewed_screen);
             guard

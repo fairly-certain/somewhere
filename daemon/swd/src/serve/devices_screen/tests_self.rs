@@ -441,3 +441,65 @@ async fn restart_worker_retries_one_exact_agent_stop_and_shuts_down() {
     );
     assert_eq!(coord.seat.store.pending_screen_cleanups().unwrap().len(), 2);
 }
+
+#[tokio::test]
+async fn reciprocal_screen_stops_can_cross_without_blocking_the_host() {
+    let dir = tempfile::tempdir().unwrap();
+    let agent = MockSeatAgent::start(dir.path(), json!([]), json!([])).await;
+    let coord = test_coordinator(dir.path()).with_seat_socket(agent.sock_path.clone());
+    let caller = || super::tests::owner_caller("dmn_peer");
+    let peer = caller().peer;
+    *coord.active_hosted_screen.lock().unwrap() = Some(super::HostedScreenLink {
+        daemon: peer.daemon.clone(),
+        node: peer.node.clone(),
+        session_id: "screen-in".into(),
+        viewer_node_id: "a".repeat(64),
+        owner_client_device_id: None,
+        controller_key_id: None,
+        generation: coord.next_screen_generation(),
+        pending: false,
+    });
+    let view = super::ViewedScreenLink {
+        daemon: peer.daemon.clone(),
+        node: peer.node,
+        session_id: "screen-out".into(),
+        owner_client_device_id: None,
+        agent_owned: true,
+        generation: coord.next_screen_generation(),
+    };
+    *coord.active_viewed_screen.lock().unwrap() = Some(view.clone());
+
+    // Suspend the outgoing stop at local viewer cleanup, before the federation RPC.
+    // The other daemon can be in exactly the same state when its stop arrives.
+    let mut outgoing = std::pin::pin!(coord.screen_stop_impl(
+        Some(peer.daemon),
+        Some(view.session_id.clone()),
+        None,
+    ));
+    tokio::select! {
+        biased;
+        () = agent.received.notified() => {}
+        result = &mut outgoing => panic!("unexpected early stop: {result:?}"),
+    }
+    assert_eq!(agent.ops()[0]["session_id"], view.session_id);
+    assert!(coord.active_hosted_screen.lock().unwrap().is_some());
+    // A mismatched ID must be refused immediately, without waiting for either agent.
+    let wrong = tokio::select! {
+        biased;
+        result = coord.stop_screen_session_impl(caller(), view.session_id.clone()) => result.unwrap_err(),
+        () = std::future::ready(()) => panic!("incoming stop blocked on our own outgoing stop"),
+    };
+    assert_eq!(wrong.reason.as_str(), "SW_DEVICE_STOP_FORBIDDEN");
+    coord
+        .stop_screen_session_impl(caller(), "screen-in".into())
+        .await
+        .unwrap();
+    assert_eq!(agent.ops()[1]["session_id"], "screen-in");
+    assert!(coord.active_hosted_screen.lock().unwrap().is_none());
+    assert_eq!(
+        *coord.active_viewed_screen.lock().unwrap(),
+        Some(view.clone())
+    );
+    coord.acknowledge_screen_cleanup(&view);
+    assert!(coord.active_viewed_screen.lock().unwrap().is_none());
+}

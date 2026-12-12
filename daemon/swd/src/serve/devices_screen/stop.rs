@@ -14,7 +14,7 @@ impl Coordinator {
         caller_client_device_id: Option<String>,
     ) -> Result<Value, EffectError> {
         let _view_guard = self.screen_view_lock.lock().await;
-        let _host_guard = self.screen_host_lock.lock().await;
+        let host_guard = self.screen_host_lock.lock().await;
         let peer = peer.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
         let session_id = session_id
             .map(|s| s.trim().to_owned())
@@ -70,6 +70,7 @@ impl Coordinator {
                     .await?;
                 self.clear_hosted_if_gen(h.generation);
             }
+            drop(host_guard);
             if let Some(v) = owned_viewed {
                 self.stop_viewed_link(v).await?;
             }
@@ -146,6 +147,8 @@ impl Coordinator {
             }
         }
 
+        // A reciprocal stop needs our host lock while we wait for the peer.
+        drop(host_guard);
         // 2. Stop matching outgoing viewed session (remote host + agent-owned local viewer).
         if let Some(ref v) = stop_viewed {
             self.stop_viewed_link(v).await?;

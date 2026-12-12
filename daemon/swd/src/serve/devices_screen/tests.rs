@@ -75,7 +75,7 @@ fn screen_source_mode_and_node_id_validation() {
     assert!(normalize_node_id_hex(&"z".repeat(64), "viewer_node_id").is_err());
 }
 
-fn owner_caller(daemon: &str) -> PeerSeatCaller {
+pub(super) fn owner_caller(daemon: &str) -> PeerSeatCaller {
     PeerSeatCaller {
         peer: test_peer(daemon, "node-viewer", None),
         caller_login: Some("owner@example.com".into()),

@@ -413,13 +413,14 @@ impl Coordinator {
     /// Answers how many sessions it closed.
     pub(crate) async fn teardown_all_sessions(&self) -> usize {
         let _view_guard = self.screen_view_lock.lock().await;
-        let _host_guard = self.screen_host_lock.lock().await;
+        let host_guard = self.screen_host_lock.lock().await;
         let mut closed = 0;
         let hosted = locked(&self.active_hosted_screen).take();
         if let Some(link) = hosted {
             self.stop_agent_screen_best_effort(&link.session_id).await;
             closed += 1;
         }
+        drop(host_guard);
         let viewed = locked(&self.active_viewed_screen).take();
         if let Some(link) = viewed {
             closed += 1;
