@@ -5,6 +5,7 @@ Read the guide matching your task. Return to the [documentation index](../README
 ## Everyday machine workflows
 
 - [Host operations and resource diagnosis](operations.md)
+- [Choosing branch state and forking a stopped machine](branching.md)
 - [Guest diagnostic tools](guest-diagnostics.md)
 - [Linux developer workbench](linux-dev-experience.md)
 
