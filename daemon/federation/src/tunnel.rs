@@ -381,26 +381,6 @@ pub(crate) fn peer_error_to_effect(owner: &str, err: PeerError) -> EffectError {
 }
 
 impl Federation {
-    /// Returns the enrolled remote peer daemon ID that owns `machine` in this daemon's
-    /// federated `machines` catalogue, if another daemon owns it.
-    pub async fn owner_of_machine_url(
-        &self,
-        capability: sw_kernel::CapabilityName,
-        machine: &str,
-        port: u16,
-        instance: Option<&str>,
-    ) -> Option<String> {
-        let daemon = self.daemon().ok()?;
-        let mut args = serde_json::json!({
-            "machine": machine,
-            "port": port,
-        });
-        if let Some(inst) = instance.filter(|s| !s.trim().is_empty()) {
-            args["instance"] = serde_json::Value::String(inst.to_owned());
-        }
-        daemon.owner_of_call(&capability, &args).await
-    }
-
     pub(crate) async fn enrolled_peer_target(
         &self,
         owner: &str,
@@ -450,6 +430,16 @@ impl Federation {
                     "{owner} was answered by tailscale:{}, not enrolled tailscale:{}",
                     answer.identity.node, peer.node
                 ),
+            ));
+        }
+        if answer.body.port != port
+            || answer.body.machine != machine
+            || instance.is_some_and(|id| id != answer.body.provider_instance)
+        {
+            return Err(peers::failed(
+                Code::AuthorityUnavailable,
+                reason::SW_PEER_IDENTITY,
+                "The peer answered for a different preview target.",
             ));
         }
         Ok(answer.body)

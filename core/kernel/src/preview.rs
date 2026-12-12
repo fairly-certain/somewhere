@@ -56,6 +56,26 @@ impl Kernel {
         arguments: &Value,
         now: Timestamp,
     ) -> Result<(Effect, EffectClass), Refusal> {
+        self.preview_in(
+            principal,
+            delegation,
+            capability,
+            arguments,
+            Default::default(),
+            now,
+        )
+    }
+
+    /// As [`Self::preview`], evaluating the resource and policy in the caller's Context.
+    pub fn preview_in(
+        &self,
+        principal: &Principal,
+        delegation: Option<&Delegation>,
+        capability: &CapabilityName,
+        arguments: &Value,
+        context: crate::context::ContextId,
+        now: Timestamp,
+    ) -> Result<(Effect, EffectClass), Refusal> {
         let core = &self.core;
         let decl = core.registry.get(capability).ok_or_else(|| {
             Refusal::new(
@@ -95,7 +115,6 @@ impl Kernel {
                 .into());
             }
         }
-        let context = crate::context::ContextId::default();
         let question = Question {
             principal: principal.clone(),
             delegation: delegation.cloned(),

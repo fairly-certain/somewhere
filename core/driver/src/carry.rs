@@ -137,12 +137,32 @@ impl Daemon {
         capability: sw_kernel::CapabilityName,
         arguments: Value,
     ) -> Result<(sw_kernel::policy::Effect, sw_kernel::EffectClass), CoreError> {
+        self.preview_in(
+            principal,
+            delegation,
+            capability,
+            arguments,
+            Default::default(),
+        )
+        .await
+    }
+
+    /// Evaluates a non-journaled read in the same Context as its target lookup.
+    pub async fn preview_in(
+        &self,
+        principal: sw_kernel::Principal,
+        delegation: Option<sw_kernel::Delegation>,
+        capability: sw_kernel::CapabilityName,
+        arguments: Value,
+        context: sw_kernel::ContextId,
+    ) -> Result<(sw_kernel::policy::Effect, sw_kernel::EffectClass), CoreError> {
         self.call(move |kernel, now| {
-            kernel.preview(
+            kernel.preview_in(
                 &principal,
                 delegation.as_ref(),
                 &capability,
                 &arguments,
+                context,
                 now,
             )
         })

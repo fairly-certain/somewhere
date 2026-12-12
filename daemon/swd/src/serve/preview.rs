@@ -1,10 +1,9 @@
 //! Bridges `forge-family-machines`'s [`PreviewUrlSlot`] with `forge-transport`'s [`PreviewUrls`]
 //! and `forge-federation`'s [`PeerPreviewBackend`] + [`PeerTunnelHub`].
 //!
-//! Resolution order for local `POST /v1/preview/url`:
-//! 1. Local provider instances on this daemon (`PreviewUrlSlot::resolve`).
-//! 2. If another enrolled Tailnet peer owns the machine (e.g. a Linux host running Firecracker
-//!    VMs or a remote cloud provider), query `POST /v1/peers/preview` over Tailscale:
+//! The transport checks the selected owner against the caller's scoped machines View.
+//! Unpinned and locally owned machines use `PreviewUrlSlot::resolve`. A peer selection
+//! goes straight to `POST /v1/peers/preview` over Tailscale:
 //!    - For host-routable VMs on the peer (`has_tcp_target = true`), open or reuse a local
 //!      loopback tunnel (`127.0.0.1:<ephemeral>`) via `PeerTunnelHub` streaming over
 //!      `GET /v1/peers/tunnel` (`Upgrade: sw-tcp`) straight into the remote VM.
@@ -16,7 +15,7 @@ use std::sync::Arc;
 use jiff::Timestamp;
 use sw_family_machines::PreviewUrlSlot;
 use sw_federation::{Federation, PeerPreviewAnswer, PeerPreviewBackend};
-use sw_kernel::{CapabilityName, DaemonIdentity, EffectError, EffectFuture};
+use sw_kernel::{DaemonId, DaemonIdentity, EffectError, EffectFuture};
 use sw_transport::{PreviewUrlAnswer, PreviewUrls};
 
 use crate::web_proxy::WebProxy;
@@ -92,16 +91,17 @@ impl PreviewUrls for Adapter {
         machine: String,
         port: u16,
         instance: Option<String>,
+        peer: Option<DaemonId>,
         daemon: DaemonIdentity,
         now: Timestamp,
     ) -> EffectFuture<'_, Result<PreviewUrlAnswer, EffectError>> {
         Box::pin(async move {
-            match self
-                .slot
-                .resolve(&machine, port, instance.as_deref(), daemon, now)
-                .await
-            {
-                Ok(resolved) => {
+            match peer {
+                None => {
+                    let resolved = self
+                        .slot
+                        .resolve(&machine, port, instance.as_deref(), daemon, now)
+                        .await?;
                     let r = resolved.result;
                     // Header-authenticated cloud previews (e.g. Daytona, E2B) cannot carry
                     // custom auth headers from a browser URL; front them through local
@@ -158,17 +158,8 @@ impl PreviewUrls for Adapter {
                         access: r.access,
                     })
                 }
-                Err(local_err) => {
-                    let Ok(cap) = CapabilityName::new(sw_names::MACHINE_URL_V1) else {
-                        return Err(local_err);
-                    };
-                    let Some(owner) = self
-                        .federation
-                        .owner_of_machine_url(cap, &machine, port, instance.as_deref())
-                        .await
-                    else {
-                        return Err(local_err);
-                    };
+                Some(owner) => {
+                    let owner = owner.to_string();
                     let peer = self
                         .federation
                         .peer_preview(&owner, &machine, port, instance.as_deref())

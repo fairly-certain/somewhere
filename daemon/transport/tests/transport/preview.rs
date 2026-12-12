@@ -73,6 +73,7 @@ impl PreviewUrls for FakePreviewUrls {
         machine: String,
         port: u16,
         instance: Option<String>,
+        peer: Option<sw_kernel::DaemonId>,
         _daemon: DaemonIdentity,
         _now: Timestamp,
     ) -> EffectFuture<'_, Result<PreviewUrlAnswer, EffectError>> {
@@ -82,7 +83,7 @@ impl PreviewUrls for FakePreviewUrls {
                 machine,
                 provider: "boat".into(),
                 provider_instance: instance.unwrap_or_else(|| "boat-dev".into()),
-                external_id: Some("sbx_123".into()),
+                external_id: Some(peer.map_or_else(|| "sbx_123".into(), |id| id.to_string())),
                 port,
                 url: format!("https://sbx-{port}.boat.dev"),
                 launch_url: Some(format!("https://sbx-{port}.boat.dev/?_token=ephemeral_tok")),
@@ -91,6 +92,37 @@ impl PreviewUrls for FakePreviewUrls {
                 access: "token_url".into(),
             })
         })
+    }
+}
+
+const PEER: &str = "dmn_01JBQ8K3N2Z5X7Y9W1V385T7R9";
+const OTHER: &str = "dmn_01JBQ8K3N2Z5X7Y9W1V385T7R8";
+
+#[derive(Debug)]
+struct Fleet;
+
+impl sw_core::Catalogue for Fleet {
+    fn part<'a>(&'a self, _: &'a Daemon, view: &'a str, _: Timestamp) -> sw_core::PartFuture<'a> {
+        Box::pin(async move {
+            (view == "machines").then(|| sw_core::Part {
+                rows: [PEER, OTHER].map(|owner| json!({
+                    "owner": owner,
+                    "current": {"machine":"firecracker/sample","provider_instance":"local","context":"work"}
+                })).into(),
+                fold: Some(sw_kernel::FoldSpec {
+                    view: view.into(),
+                    key: "/machine".into(),
+                    replace: true,
+                    stale_seconds: None,
+                    unavailable_seconds: None,
+                }),
+                ..Default::default()
+            })
+        })
+    }
+
+    fn relay(&self, _: &str) -> Result<Arc<dyn sw_core::OutputReader>, sw_kernel::Refusal> {
+        unreachable!("previews do not relay machine output")
     }
 }
 
@@ -108,16 +140,21 @@ async fn rig(allow_url: bool) -> Rig {
     let durable = Arc::new(DurableUrl::default());
     let mut composer = Composer::new();
     composer.adapter("fake");
-    let decl = CapabilityDecl::new(
+    composer.catalogue(Arc::new(Fleet));
+    let mut decl = CapabilityDecl::new(
         CapabilityName::new(sw_names::MACHINE_URL_V1).expect("cap"),
         SchemaDoc::parse(
-            r#"{"type":"object","properties":{"machine":{"type":"string"},"port":{"type":"integer"},"instance":{"type":"string"}},"required":["machine","port"]}"#,
+            r#"{"type":"object","properties":{"machine":{"type":"string"},"port":{"type":"integer"},"instance":{"type":"string"}},"required":["machine","port"],"additionalProperties":false}"#,
         )
         .expect("in"),
         SchemaDoc::parse(r#"{"type":"object"}"#).expect("out"),
         Effect::RepeatableRead(durable.clone()),
         "fake",
     );
+    // machine.url.v1 uses a derived canonical machine, not a JSON pointer.
+    decl.resource = Some(sw_kernel::ResourceAt::Derived(sw_kernel::DeriveLease(
+        Arc::new(|args, _| args["machine"].as_str().map(str::to_owned)),
+    )));
     composer.capability(decl);
     let comp = composer.compose(1).expect("compose");
     let clock = Arc::new(ManualClock::new(
@@ -284,6 +321,40 @@ async fn person_receives_ephemeral_launch_url_without_logging_and_delegated_agen
     );
     assert_eq!(last(&rig.daemon).await, after_grant);
     assert_eq!(rig.preview.0.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pinned_preview_uses_only_the_selected_owner_and_context() {
+    let rig = rig(true).await;
+    let before = last(&rig.daemon).await;
+    let path = "/v1/preview/url";
+    let work = "X-Sw-Context: work\r\n";
+    let mut request = json!({"machine":"firecracker/sample","port":9809,"instance":"local"});
+    let (status, local) = post(&rig.socket, path, work, &request).await;
+    assert_eq!(status, 200, "{local}");
+    assert_eq!(local["preview"]["external_id"], "sbx_123");
+    for owner in [OTHER, PEER] {
+        request["owner"] = json!(owner);
+        let (status, answer) = post(&rig.socket, path, work, &request).await;
+        assert_eq!(status, 200, "{answer}");
+        assert_eq!(answer["preview"]["external_id"], owner);
+        assert_eq!(answer["preview"]["port"], 9809);
+    }
+    for (header, field, value) in [
+        ("", "owner", PEER),
+        (work, "owner", "dmn_01JBQ8K3N2Z5X7Y9W1V385T7R7"),
+        (work, "machine", "apple/sample"),
+        (work, "instance", "other"),
+    ] {
+        let mut invalid = request.clone();
+        invalid[field] = json!(value);
+        let (status, denied) = post(&rig.socket, path, header, &invalid).await;
+        assert_eq!(status, 422, "{denied}");
+        assert_eq!(denied["error"]["reason"], "SW_TARGET_UNKNOWN");
+    }
+    assert_eq!(rig.preview.0.load(Ordering::SeqCst), 3);
+    assert_eq!(rig.durable.0.load(Ordering::SeqCst), 0);
+    assert_eq!(last(&rig.daemon).await, before);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

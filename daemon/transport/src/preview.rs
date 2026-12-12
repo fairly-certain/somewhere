@@ -20,7 +20,8 @@ use serde_json::{Value, json};
 use sw_core::Daemon;
 use sw_kernel::policy::Effect;
 use sw_kernel::{
-    CapabilityName, Code, DaemonIdentity, EffectClass, EffectError, EffectFuture, Reason, Refusal,
+    Budget, CapabilityName, Code, ContextId, DaemonId, DaemonIdentity, EffectClass, EffectError,
+    EffectFuture, Reason, Refusal, ViewRequest,
 };
 
 use crate::errors;
@@ -55,6 +56,7 @@ pub trait PreviewUrls: Send + Sync + std::fmt::Debug {
         machine: String,
         port: u16,
         instance: Option<String>,
+        peer: Option<DaemonId>,
         daemon: DaemonIdentity,
         now: Timestamp,
     ) -> EffectFuture<'_, Result<PreviewUrlAnswer, EffectError>>;
@@ -82,6 +84,57 @@ struct PreviewRequest {
     port: u16,
     #[serde(default)]
     instance: Option<String>,
+    /// An owner selected from the machines View. Omission retains local resolution.
+    #[serde(default)]
+    owner: Option<DaemonId>,
+}
+
+/// Never infer a different owner from a failed local lookup. The catalogue can change
+/// between the client's host selection and this read, and two hosts may have the same VM.
+async fn selected_peer(
+    daemon: &Daemon,
+    reader: &views::Reader,
+    context: &ContextId,
+    req: &PreviewRequest,
+) -> Result<Option<DaemonId>, Refusal> {
+    let Some(owner) = req.owner else {
+        return Ok(None);
+    };
+    let mut page = daemon
+        .catalogue_view(ViewRequest {
+            view: "machines".into(),
+            operation: None,
+            budget: Budget {
+                rows: None,
+                bytes: None,
+            },
+            offset: 0,
+            principal: Some(reader.principal.clone()),
+            delegation: reader.delegation.clone(),
+            arguments: Default::default(),
+            context: context.clone(),
+        })
+        .await
+        .map_err(|e| errors::refusal_of(&e))?;
+    views::filter_rows_for_context(&mut page.rows, context);
+    let local = daemon.info().id;
+    let owner_id = owner.to_string();
+    let matches = page.rows.iter().filter(|row| {
+        let current = &row["current"];
+        row.get("owner")
+            .or_else(|| current.get("owner"))
+            .map_or(owner == local, |id| id.as_str() == Some(owner_id.as_str()))
+            && current["machine"].as_str() == Some(req.machine.as_str())
+            && current["provider_instance"].as_str() == req.instance.as_deref()
+    });
+    if matches.take(2).count() != 1 {
+        return Err(Refusal::new(
+            Code::Failed,
+            sw_core::reason::SW_TARGET_UNKNOWN,
+            "The selected host and machine no longer match the fleet. Refresh the fleet and try again.",
+        ));
+    }
+    Ok((owner != local).then_some(owner))
 }
 
 fn refusal_of(daemon: &Daemon, error: EffectError) -> Refusal {
@@ -99,7 +152,7 @@ async fn post_preview_url(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let arguments: Value = match serde_json::from_slice(&body) {
+    let mut arguments: Value = match serde_json::from_slice(&body) {
         Ok(value @ Value::Object(_)) => value,
         _ => {
             let refusal = Refusal::new(
@@ -121,6 +174,10 @@ async fn post_preview_url(
             return errors::raw(StatusCode::BAD_REQUEST, &refusal);
         }
     };
+    // The owner is routing metadata. Preserve the exact arguments the capability checks.
+    if let Value::Object(map) = &mut arguments {
+        map.remove("owner");
+    }
     let delegation = headers
         .get(crate::mcp::HEADER_DELEGATION)
         .and_then(|v| v.to_str().ok());
@@ -141,11 +198,12 @@ async fn post_preview_url(
     };
     match routes
         .daemon
-        .preview(
+        .preview_in(
             reader.principal.clone(),
             reader.delegation.clone(),
             cap_name,
             arguments,
+            caller.context.clone(),
         )
         .await
     {
@@ -164,11 +222,15 @@ async fn post_preview_url(
         }
     }
 
+    let peer = match selected_peer(&routes.daemon, &reader, &caller.context, &req).await {
+        Ok(peer) => peer,
+        Err(refusal) => return errors::raw(StatusCode::UNPROCESSABLE_ENTITY, &refusal),
+    };
     let daemon_id = DaemonIdentity::alone(routes.daemon.info().id);
     let now = routes.daemon.now();
     match routes
         .preview_urls
-        .resolve(req.machine, req.port, req.instance, daemon_id, now)
+        .resolve(req.machine, req.port, req.instance, peer, daemon_id, now)
         .await
     {
         Ok(mut answer) => {
