@@ -37,8 +37,11 @@ fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 fn kill_group(pid: u32) {
+    if pid <= 1 {
+        return;
+    }
     let _ = Command::new("kill")
-        .args(["-9", &format!("-{pid}")])
+        .args(["-9", "--", &format!("-{pid}")])
         .status();
 }
 

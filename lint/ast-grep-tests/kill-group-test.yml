@@ -1,0 +1,7 @@
+id: explicit-kill-group-operand
+valid:
+  - 'fn f() { Command::new("kill").args(["-KILL", "--", &format!("-{group}")]); }'
+  - 'fn f() { Command::new("kill").args(["-0", &pid.to_string()]); }'
+invalid:
+  - 'fn f() { Command::new("kill").args(["-9", &format!("-{pid}")]); }'
+  - 'fn f() { std::process::Command::new("kill").args(["-KILL", &format!("-{group}")]); }'

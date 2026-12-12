@@ -1,0 +1,11 @@
+id: explicit-kill-group-operand
+language: rust
+severity: error
+message: Put -- before the negative process group ID so kill cannot parse its digits as signal options.
+rule:
+  pattern: $COMMAND.args([$SIGNAL, &$GROUP])
+constraints:
+  COMMAND:
+    regex: 'Command::new\("kill"\)$'
+  GROUP:
+    regex: '^format!\("-'

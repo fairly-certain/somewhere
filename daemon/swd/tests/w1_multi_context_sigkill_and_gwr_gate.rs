@@ -1333,7 +1333,7 @@ impl ProcessCleanupGuard {
     }
 
     fn track_pid(&mut self, pid: u64) {
-        if pid > 0 {
+        if pid > 1 && i32::try_from(pid).is_ok() {
             self.pids.push(pid);
         }
     }
@@ -1351,7 +1351,7 @@ impl Drop for ProcessCleanupGuard {
         }
         for &pid in &self.pids {
             let _ = Command::new("kill")
-                .args(["-KILL", &format!("-{pid}")])
+                .args(["-KILL", "--", &format!("-{pid}")])
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .status();

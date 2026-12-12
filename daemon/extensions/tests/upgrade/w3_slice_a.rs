@@ -228,8 +228,11 @@ fn policy() -> Policy {
 }
 
 fn kill_group(group: u32) {
+    if group <= 1 {
+        return;
+    }
     let _ = std::process::Command::new("kill")
-        .args(["-KILL", &format!("-{group}")])
+        .args(["-KILL", "--", &format!("-{group}")])
         .status();
 }
 

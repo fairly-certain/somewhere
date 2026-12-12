@@ -602,8 +602,11 @@ async fn a_lookup_waits_for_the_restarted_process_and_the_kernel_settles_the_cre
             work: state.join("extensions"),
             now: Arc::new(move || reading.now()),
             kill_group: Arc::new(|group| {
+                if group <= 1 {
+                    return;
+                }
                 let _ = std::process::Command::new("kill")
-                    .args(["-KILL", &format!("-{group}")])
+                    .args(["-KILL", "--", &format!("-{group}")])
                     .status();
             }),
             brokering: Some(broker.clone()),
