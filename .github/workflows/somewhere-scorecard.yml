@@ -1,11 +1,11 @@
 name: Somewhere scorecard
 
-# The full P7 measurements at the plan's sizes, nightly on the Linux runner, checked against
+# The full P7 measurements at the plan's sizes, weekly on the Linux runner, checked against
 # the ratcheted thresholds (docs/contributing/gates.md, Q4). The run's
 # lines are kept as an artifact; a ratchet commit adds them to the scorecard history.
 on:
   schedule:
-    - cron: "0 2 * * *"
+    - cron: "17 2 * * 3"
   workflow_dispatch:
 
 permissions:
