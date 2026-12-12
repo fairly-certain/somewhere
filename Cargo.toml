@@ -115,7 +115,7 @@ tokio = { version = "=1.53.3", default-features = false } # the runtime, on the 
 toml = "=1.1.8" # forge-boundary reads boundary.toml and the member manifests
 tracing = "=0.1.44" # the logging facade; only binaries install a subscriber
 tracing-subscriber = { version = "=0.3.23", default-features = false, features = ["fmt", "std"] } # forged.log, levelled and timestamped; only forged installs a subscriber
-typify = { version = "=0.8.0", default-features = false } # forge-contract-gen: Rust types from the contract's JSON Schema; never linked into the daemon
+typify = { version = "=0.10.2", default-features = false } # forge-contract-gen: Rust types from the contract's JSON Schema; never linked into the daemon
 ulid = { version = "=3.0.0", default-features = false } # forge-kernel: prefixed Crockford ULIDs from the time and random bits the kernel is given
 uniffi = { version = "=0.32.2", default-features = false } # the client core's Swift bindings
 url = { version = "=2.5.9", default-features = false, features = ["std"] } # sw-federation-iroh & sw-client-remote: validated operator-configured custom relay URLs; already in the graph through reqwest and iroh
