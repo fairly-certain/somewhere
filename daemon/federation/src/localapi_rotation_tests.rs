@@ -73,8 +73,7 @@ async fn bus(api: &LocalApi, listener: &TcpListener, proof: &str) {
 
 #[tokio::test]
 async fn discovered_client_follows_port_and_proof_across_restarts() {
-    // ast-grep-ignore: no-real-timeout-in-test-files -- bound(timeout): loopback accepts across app restarts
-    tokio::time::timeout(TIMEOUT, async {
+    crate::test_support::loopback(TIMEOUT, async {
         let dir = tempfile::tempdir().unwrap();
         let shared = dir.path();
         let first = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -102,6 +101,5 @@ async fn discovered_client_follows_port_and_proof_across_restarts() {
         bus(&api, &second, "restarted").await;
         status(&api, &second, "restarted").await;
     })
-    .await
-    .unwrap();
+    .await;
 }

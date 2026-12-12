@@ -871,10 +871,7 @@ ZS50cy5uZXQwCgYIKoZIzj0EAwIDSQAwRgIhAP+GnOOpyiHQHeZaftsHqv0EOW4g
 
     /// A generous limit for what must happen: these tests never wait on it when they pass.
     async fn within<F: std::future::Future>(f: F) -> F::Output {
-        // ast-grep-ignore: no-real-timeout-in-tests -- bound(timeout): generous ceiling for real loopback socket transitions
-        tokio::time::timeout(Duration::from_secs(5), f)
-            .await
-            .expect("the listener did not get there within 5 s")
+        crate::test_support::loopback(Duration::from_secs(5), f).await
     }
 
     /// Timers that never fire within a test unless the test shortens one.

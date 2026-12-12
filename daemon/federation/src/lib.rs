@@ -732,3 +732,16 @@ async fn unknown_route() -> axum::response::Response {
         ),
     )
 }
+
+#[cfg(test)]
+mod test_support {
+    use std::time::Duration;
+
+    /// Bound a real socket exchange if a peer never arrives. Passing tests never wait out the limit.
+    pub(crate) async fn loopback<F: Future>(limit: Duration, exchange: F) -> F::Output {
+        // ast-grep-ignore: no-real-timeout-in-tests -- bound(timeout): real loopback socket transitions
+        tokio::time::timeout(limit, exchange)
+            .await
+            .unwrap_or_else(|_| panic!("loopback exchange exceeded {limit:?}"))
+    }
+}
