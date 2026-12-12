@@ -33,9 +33,7 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.suite || 'Automatic' }}
   cancel-in-progress: true
 
-# Ubuntu 26.04 mounts /tmp as a RAM-backed tmpfs (30 GiB on the Linux runner), below
-# the 64 GiB host headroom the native storage tests require. /var/tmp is on disk on
-# both runners.
+# Keep storage tests on disk.
 env:
   TMPDIR: /var/tmp
   GOPRIVATE: github.com/fairly-certain/*
@@ -43,20 +41,20 @@ env:
 jobs:
   quick:
     if: github.event_name == 'workflow_dispatch' && inputs.suite == 'Quick'
-    runs-on: [self-hosted, Linux, X64, somewhere-linux]
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 10
     steps:
-      # set-safe-directory: false on every checkout: the runners are self-hosted and the runner's
-      # user owns the checkout, so git needs no safe.directory, and the action's copy of the
-      # owner's ~/.gitconfig, a relative symbolic link, dangles, which logged an error in every job.
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-          set-safe-directory: false
       - uses: actions/setup-go@v7
         with:
           go-version-file: clients/cli/go.mod
           cache: false
+      - name: Download pinned private Go module
+        env:
+          SOMEWHERE_NET_READ_KEY: ${{ secrets.SOMEWHERE_NET_READ_KEY }}
+        run: bash .github/scripts/download-net.sh
       - name: Quick checks
         run: make quick
 
@@ -66,7 +64,7 @@ jobs:
   # run everything.
   changes:
     if: github.event_name != 'workflow_dispatch' || inputs.suite == 'Full'
-    runs-on: [self-hosted, Linux, X64, somewhere-linux]
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     outputs:
       code: ${{ steps.scope.outputs.code || steps.base.outputs.code }}
       mac: ${{ steps.scope.outputs.mac || steps.base.outputs.mac }}
@@ -74,7 +72,6 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-          set-safe-directory: false
           fetch-depth: 0
       - name: Find the base commit
         id: base
@@ -106,6 +103,8 @@ jobs:
       # requires it for actions outside actions/*.
       - uses: dtolnay/rust-toolchain@d5e4d57b030548f435d0befec15ff413a2c60eff # 1.100.0
         if: steps.base.outputs.base != ''
+        with:
+          toolchain: "1.100.0"
       - name: Classify the change with sw-checks
         id: scope
         if: steps.base.outputs.base != ''
@@ -116,12 +115,16 @@ jobs:
   documentation:
     needs: changes
     if: needs.changes.outputs.code == 'false'
-    runs-on: [self-hosted, Linux, X64, somewhere-linux]
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     steps:
+      - name: Install Linux build tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends zsh shellcheck
+          command -v uvx >/dev/null || pipx install uv
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-          set-safe-directory: false
       - name: Documentation links and spelling
         run: make doc-links spellcheck
 
@@ -129,17 +132,20 @@ jobs:
     needs: changes
     if: needs.changes.outputs.code == 'true'
     strategy:
-      # A sleeping Mac must not cancel the Linux build, the primary gate.
       fail-fast: false
       matrix:
         # The Mac leg runs unless the change is documents or Rust crates with no code for macOS.
         os: ${{ fromJSON(needs.changes.outputs.mac == 'true' && '["linux","macos"]' || '["linux"]') }}
-    runs-on: ${{ matrix.os == 'macos' && fromJSON('["self-hosted","macOS","ARM64","somewhere-macos"]') || fromJSON('["self-hosted","Linux","X64","somewhere-linux"]') }}
+    runs-on: ${{ matrix.os == 'macos' && 'blacksmith-6vcpu-macos-15' || 'blacksmith-8vcpu-ubuntu-2404' }}
     steps:
+      - name: Install Linux build tools
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends mold musl-tools zsh
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-          set-safe-directory: false
       - uses: actions/setup-go@v7
         with:
           go-version-file: clients/cli/go.mod
@@ -147,9 +153,11 @@ jobs:
             clients/cli/go.sum
             runtime/go.sum
             tools/go.sum
-          # Both runners are self-hosted, which keep no Actions cache. A literal false also keeps a
-          # tag-triggered run from restoring a cache another ref could have written.
           cache: false
+      - name: Download pinned private Go module
+        env:
+          SOMEWHERE_NET_READ_KEY: ${{ secrets.SOMEWHERE_NET_READ_KEY }}
+        run: bash .github/scripts/download-net.sh
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: 1.4.3
@@ -157,6 +165,8 @@ jobs:
       - name: Install blueprint workspace dependencies
         run: bun install --frozen-lockfile
       - uses: dtolnay/rust-toolchain@d5e4d57b030548f435d0befec15ff413a2c60eff # 1.100.0
+        with:
+          toolchain: "1.100.0"
       - name: TypeScript provider tests on macOS
         # The SDK exercises four process-group timeout paths in a single test.
         if: runner.os == 'macOS'
@@ -170,7 +180,6 @@ jobs:
       - name: Formatting
         run: make fmt
       - name: Unit tests with race detector
-        # Go's default of 10 minutes leaves no margin on the throttled runners (F176, F180).
         run: make test-race
       - name: Installer integration test
         run: make test-installer
@@ -178,6 +187,13 @@ jobs:
         run: make vet
       - name: Cross-compile supported binaries
         run: make build-cross
+      - name: Import macOS signing identity
+        if: runner.os == 'macOS'
+        env:
+          CERT: ${{ secrets.APPLE_DEVELOPER_ID_CERT }}
+          CERT_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_CERT_PASSWORD }}
+          IDENTITY: ${{ vars.SOMEWHERE_CODESIGN_IDENTITY }}
+        run: bash .github/scripts/signing-keychain.sh
       # swd as shipped, with link-time optimisation: 27 to 41 minutes on the Mac. It proves
       # the release build, so it runs for a release tag, or when the run is started with
       # release_build. Every run still compiles and tests swd in the rust job.
@@ -197,6 +213,9 @@ jobs:
           test -n "${SOMEWHERE_CODESIGN_IDENTITY}" || { echo "::error::set the SOMEWHERE_CODESIGN_IDENTITY repository variable"; exit 1; }
           make build-cross
           codesign --display --verbose=2 dist/darwin-arm64/somewhere 2>&1 | grep -F 'Identifier=dev.fairlycertain.somewhere'
+      - name: Remove signing keychain
+        if: always() && runner.os == 'macOS'
+        run: bash .github/scripts/signing-keychain.sh cleanup
       - name: Smoke test the native Linux release binary
         if: runner.os == 'Linux'
         run: |
@@ -208,19 +227,20 @@ jobs:
   rust:
     needs: changes
     if: needs.changes.outputs.code == 'true'
-    runs-on: [self-hosted, Linux, X64, somewhere-linux]
-    # The runner is throttled: on 15 November 2026 "make rust" took 25.5 minutes and the
-    # 30 minute limit cancelled the forged gates 4.5 minutes in; they took 9.3 minutes on
-    # 13 November. 60 minutes holds both steps with margin.
+    runs-on: blacksmith-16vcpu-ubuntu-2404
     timeout-minutes: 60
     steps:
+      - name: Install Linux build tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends mold musl-tools zsh
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-          set-safe-directory: false
       # Pinned by commit: zizmor requires it for actions outside actions/*.
       - uses: dtolnay/rust-toolchain@d5e4d57b030548f435d0befec15ff413a2c60eff # 1.100.0
         with:
+          toolchain: "1.100.0"
           components: rustfmt, clippy
       - uses: actions/setup-node@v6
         with:
@@ -256,16 +276,20 @@ jobs:
   client-core:
     needs: changes
     if: needs.changes.outputs.code == 'true'
-    runs-on: [self-hosted, Linux, X64, somewhere-linux]
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 20
     steps:
+      - name: Install Linux build tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends mold
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-          set-safe-directory: false
       # Pinned by commit: zizmor requires it for actions outside actions/*.
       - uses: dtolnay/rust-toolchain@d5e4d57b030548f435d0befec15ff413a2c60eff # 1.100.0
         with:
+          toolchain: "1.100.0"
           components: rustfmt, clippy
       - name: Rust client core
         run: make client-core
@@ -275,16 +299,20 @@ jobs:
   guestd-rust:
     needs: changes
     if: needs.changes.outputs.code == 'true'
-    runs-on: [self-hosted, Linux, X64, somewhere-linux]
+    runs-on: blacksmith-8vcpu-ubuntu-2404
     timeout-minutes: 20
     steps:
+      - name: Install Linux build tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends mold musl-tools zsh
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-          set-safe-directory: false
       # Pinned by commit: zizmor requires it for actions outside actions/*.
       - uses: dtolnay/rust-toolchain@d5e4d57b030548f435d0befec15ff413a2c60eff # 1.100.0
         with:
+          toolchain: "1.100.0"
           components: rustfmt, clippy
           targets: x86_64-unknown-linux-musl
       - uses: actions/setup-go@v7
@@ -300,21 +328,19 @@ jobs:
 
   # The quick P7 measurements write the scorecard and fail on a missed plan target; the
   # scorecard check then fails a metric past its ratcheted limit (quality-loop.md, Q4).
-  # The runner's service runs with CPUQuota=400%, CPUWeight=20 and Nice=10, so the job
-  # declares itself the throttled runner: every line records it with the cgroup's CPU quota,
-  # and the lines the throttle moves are held to that runner's own limits (F174).
   scorecard:
     needs: changes
     if: needs.changes.outputs.code == 'true'
-    runs-on: [self-hosted, Linux, X64, somewhere-linux]
+    runs-on: blacksmith-8vcpu-ubuntu-2404
     timeout-minutes: 50
-    env:
-      SOMEWHERE_SCORECARD_RUNNER: throttled
     steps:
+      - name: Install Linux build tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends mold
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-          set-safe-directory: false
       - uses: actions/setup-go@v7
         with:
           go-version-file: clients/cli/go.mod
@@ -323,11 +349,9 @@ jobs:
             runtime/go.sum
             tools/go.sum
           cache: false
-      # The runner is also a workstation, and agents and the Firecracker runtime load it. The
-      # limits were taken on a quiet host, so the measurements wait for one, for up to twenty
-      # minutes. This runner takes one job at a time, so the workflow's other jobs are not it.
-      - name: Wait for a quiet host
-        run: tools/scripts/wait-quiet-host.sh
+      - uses: dtolnay/rust-toolchain@d5e4d57b030548f435d0befec15ff413a2c60eff # 1.100.0
+        with:
+          toolchain: "1.100.0"
       - name: Quick P7 measurements
         run: make p7-quick
       - name: Scripted agent evaluation
@@ -347,12 +371,16 @@ jobs:
   lint:
     needs: changes
     if: needs.changes.outputs.code == 'true'
-    runs-on: [self-hosted, Linux, X64, somewhere-linux]
+    runs-on: blacksmith-8vcpu-ubuntu-2404
     steps:
+      - name: Install Linux build tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends zsh shellcheck
+          command -v uvx >/dev/null || pipx install uv
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-          set-safe-directory: false
           fetch-depth: 0
       - uses: actions/setup-go@v7
         with:
@@ -362,6 +390,10 @@ jobs:
             runtime/go.sum
             tools/go.sum
           cache: false
+      - name: Download pinned private Go module
+        env:
+          SOMEWHERE_NET_READ_KEY: ${{ secrets.SOMEWHERE_NET_READ_KEY }}
+        run: bash .github/scripts/download-net.sh
       - name: Lint
         run: make lint
       - name: Dependency manifest drift

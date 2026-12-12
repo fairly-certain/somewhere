@@ -29,7 +29,7 @@ concurrency:
 # Zero-rebuild promotion: downloads, verifies, re-signs, and republishes verified digests.
 jobs:
   promote:
-    runs-on: [self-hosted, Linux, X64, somewhere-linux]
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     permissions:
       contents: write
     env:
@@ -41,7 +41,6 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-          set-safe-directory: false
           ref: ${{ github.sha }}
       - name: Validate promotion inputs
         env:

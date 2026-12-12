@@ -10,26 +10,32 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-// Exercise both workflows' Linux ARM64 branches without a Mac. The container stub
-// checks the qualified budget at the process boundary, before Cargo would start.
-func TestReleaseARM64RustContainerBudget(t *testing.T) {
+// Execute the native ARM64 recipes with a simulated runner and no compiler on PATH.
+func TestReleaseARM64NativeBuild(t *testing.T) {
 	bin := t.TempDir()
-	for stub, command := range map[string]string{"bash": "bash", "install": "true"} {
-		path, err := exec.LookPath(command)
-		if err != nil {
+	for stub, body := range map[string]string{
+		"uname":   "echo aarch64",
+		"rustup":  "echo rustup \"$@\"",
+		"cargo":   "echo cargo \"$@\"",
+		"install": "echo install \"$@\"",
+	} {
+		if err := os.WriteFile(filepath.Join(bin, stub), []byte("#!/bin/sh\n"+body+"\n"), 0o700); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.Symlink(path, filepath.Join(bin, stub)); err != nil {
-			t.Fatal(err)
-		}
-	}
-	// Capture each argument on its own line. No compiler is on the child's PATH.
-	if err := os.WriteFile(filepath.Join(bin, "container"), []byte("#!/bin/sh\nprintf '%s\\n' \"$@\"\n"), 0o700); err != nil {
-		t.Fatal(err)
 	}
 	for _, channel := range []string{"canary", "release"} {
 		var workflow struct {
 			Jobs map[string]struct {
+				RunsOn   string `yaml:"runs-on"`
+				Strategy struct {
+					Matrix struct {
+						Include []struct {
+							Runner string `yaml:"runner"`
+							Goos   string `yaml:"goos"`
+							Goarch string `yaml:"goarch"`
+						} `yaml:"include"`
+					} `yaml:"matrix"`
+				} `yaml:"strategy"`
 				Steps []struct {
 					Name string `yaml:"name"`
 					Run  string `yaml:"run"`
@@ -43,31 +49,35 @@ func TestReleaseARM64RustContainerBudget(t *testing.T) {
 		if err := yaml.Unmarshal(data, &workflow); err != nil {
 			t.Fatal(err)
 		}
-		matrix := strings.NewReplacer("${{ matrix.run }}", "container", "${{ matrix.goos }}", "linux", "${{ matrix.goarch }}", "arm64")
-		var builds int
-		for _, step := range workflow.Jobs["build"].Steps {
+		build := workflow.Jobs["build"]
+		var arm int
+		for _, row := range build.Strategy.Matrix.Include {
+			if row.Goos == "linux" && row.Goarch == "arm64" && strings.HasSuffix(row.Runner, "-ubuntu-2404-arm") {
+				arm++
+			}
+		}
+		if arm != 1 || build.RunsOn != "${{ matrix.runner }}" {
+			t.Errorf("%s must run linux/arm64 once on native ARM", channel)
+		}
+		matrix := strings.NewReplacer("${{ matrix.goos }}", "linux", "${{ matrix.goarch }}", "arm64")
+		var log strings.Builder
+		for _, step := range build.Steps {
 			if !strings.Contains(step.Run, "cargo build") {
 				continue
 			}
-			builds++
-			t.Run(channel+"/"+step.Name, func(t *testing.T) {
-				cmd := exec.Command("bash", "-eu", "-c", matrix.Replace(step.Run)) // #nosec G204 -- committed release recipe, with local command stubs.
-				cmd.Dir = repositoryRoot()
-				cmd.Env = []string{"PATH=" + bin, "MATRIX_RUN=container", "MATRIX_GOOS=linux", "MATRIX_GOARCH=arm64",
-					"TAG=test", "COMMIT=test", "BUILD_DATE=test"}
-				output, err := cmd.CombinedOutput()
-				if err != nil {
-					t.Fatalf("release build VM: %v\n%s", err, output)
-				}
-				for _, setting := range []string{"--memory\n12g", "--cpus\n4", "-e\nCARGO_BUILD_JOBS=1"} {
-					if !strings.Contains("\n"+string(output), "\n"+setting+"\n") {
-						t.Errorf("release VM missing %q in container arguments", setting)
-					}
-				}
-			})
+			cmd := exec.Command("bash", "-eu", "-c", matrix.Replace(step.Run)) // #nosec G204 -- committed release recipe, with local command stubs.
+			cmd.Dir = repositoryRoot()
+			cmd.Env = []string{"PATH=" + bin, "MATRIX_GOOS=linux", "MATRIX_GOARCH=arm64", "TAG=test", "COMMIT=test", "BUILD_DATE=test"}
+			output, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("%s/%s: %v\n%s", channel, step.Name, err, output)
+			}
+			log.Write(output)
 		}
-		if builds != 2 {
-			t.Errorf("%s checked %d Rust build steps, want host and guest", channel, builds)
+		for _, want := range []string{"rustup target add aarch64-unknown-linux-musl", "--target aarch64-unknown-linux-musl", "target/aarch64-unknown-linux-musl/dist/sw-guestd dist/linux-arm64/sw-guestd", "target/dist/sw-kind-docker dist/linux-arm64/sw-kind-docker", "target/dist/swd dist/linux-arm64/swd"} {
+			if !strings.Contains(log.String(), want) {
+				t.Errorf("%s missing %q in build:\n%s", channel, want, log.String())
+			}
 		}
 	}
 }
