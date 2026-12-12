@@ -35,6 +35,7 @@ func newVPNCommand(options *globalOptions, daemon daemonPaths) *cobra.Command {
 		v.switchDefaultCommand(options),
 		v.discoverCommand(options),
 		v.importCommand(options),
+		v.setupCommand(),
 		v.domainsCommand(options),
 		v.shareCommand(options),
 		v.gatewayCommand(options),
@@ -378,7 +379,7 @@ func (v *vpnOptions) connectProfileThroughDaemon(cmd *cobra.Command, daemon daem
 		}
 	}
 	codes := 0
-	settled, err := client.followAnsweringPlan(ctx, id, authority, nil, func(op contract.Operation, attempt string, interaction *contract.Interaction) error {
+	settled, err := followWithTwoStageInterrupt(ctx, cmd, client, id, authority, nil, func(op contract.Operation, attempt string, interaction *contract.Interaction) error {
 		if interaction == nil {
 			return v.answerAsk(cmd, client, op, attempt, source)
 		}
