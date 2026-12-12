@@ -61,7 +61,8 @@ func TestMachineTitleSetsTitleThroughForged(t *testing.T) {
 
 func TestMachineSyncRepoNeedsFromAndReportsTheSync(t *testing.T) {
 	stubRepoManifest(t, testRepoManifest)
-	f := startExecFakeDaemon(t)
+	home := t.TempDir()
+	f := runGuestShellFake(t, home, nil, nil)
 	var gotFrom, gotGuestDir string
 	prev := syncRepoRunner
 	syncRepoRunner = func(_ context.Context, _ runner.Runner, from, guestDir, _ string, _ func(context.Context, runner.Command) (runner.Result, error), _ func(context.Context, string, string, os.FileMode) error) (cliRepoSyncResult, error) {
@@ -73,7 +74,7 @@ func TestMachineSyncRepoNeedsFromAndReportsTheSync(t *testing.T) {
 		t.Fatalf("sync without --from ran: err=%v from=%q", err, gotFrom)
 	}
 	stdout, _, err := f.run("", "machine", "sync-repo", "int-9054", "frontend", "--from", "/tmp/worktree")
-	if err != nil || stdout != "int-9054 frontends/frontend: INT-9054 at 0123456789 (new commits bundled); 2 files copied, 1 deleted\n" || gotFrom != "/tmp/worktree" || gotGuestDir != "/home/dev/stack/frontends/frontend" {
+	if err != nil || stdout != "int-9054 frontends/frontend: INT-9054 at 0123456789 (new commits bundled); 2 files copied, 1 deleted\n" || gotFrom != "/tmp/worktree" || gotGuestDir != home+"/stack/frontends/frontend" {
 		t.Fatalf("stdout=%q err=%v from=%q guestDir=%q", stdout, err, gotFrom, gotGuestDir)
 	}
 }

@@ -30,7 +30,7 @@ func newMachineSyncRepo(options *globalOptions, daemon daemonPaths) *cobra.Comma
 		Use:   "sync-repo <name> <repository> --from <host checkout>",
 		Short: "Copy a host checkout's branch and uncommitted files into a machine repository through swd",
 		Long: `Makes the machine's repository match a checkout on this computer through swd, such as a worktree whose branch was never
-pushed: the branch's new commits travel as a git bundle and are checked out (fast-forward only), then uncommitted
+pushed: the branch's new commits travel in a self-contained Git pack and are checked out (fast-forward only), then uncommitted
 and untracked files are copied and deleted files removed. Ignored files, such as node_modules and .env, are never
 copied. Run it again after more edits; it replaces what the last sync copied. It refuses when the machine's copy
 has changes made inside the machine, or commits the host branch lacks, and names them.`,
@@ -60,8 +60,6 @@ has changes made inside the machine, or commits the host branch lacks, and names
 			if err != nil {
 				return err
 			}
-			guestDir := path.Join("/home/dev/stack", entry.Path)
-			bundle := path.Join("/home/dev/.cache/somewhere", "sync-"+path.Base(guestDir)+".bundle")
 			guestExec := func(ctx context.Context, command runner.Command) (runner.Result, error) {
 				stdin := ""
 				if command.Stdin != nil {
@@ -78,6 +76,9 @@ has changes made inside the machine, or commits the host branch lacks, and names
 				if execErr != nil {
 					return res, execErr
 				}
+				if execRes.Truncated {
+					return res, errors.New("guest command output was truncated")
+				}
 				if execRes.Status != 0 {
 					return res, fmt.Errorf("guest command exited %d: %s", execRes.Status, strings.TrimSpace(execRes.Stderr))
 				}
@@ -86,7 +87,14 @@ has changes made inside the machine, or commits the host branch lacks, and names
 			guestPush := func(ctx context.Context, local, remote string, mode os.FileMode) error {
 				return pushFileViaDaemonExec(ctx, access, localHost, row.Machine, local, remote, mode)
 			}
-			result, err := syncRepoRunner(cmd.Context(), runner.ExecRunner{}, absFrom, guestDir, bundle, guestExec, guestPush)
+			login, err := guestExec(cmd.Context(), runner.Command{Name: "printenv", Args: []string{"HOME"}})
+			home := strings.TrimSuffix(string(login.Stdout), "\n")
+			if err != nil || !path.IsAbs(home) || path.Clean(home) != home || strings.ContainsAny(home, "\r\n") {
+				return clierror.New("SW_REPO_SYNC_FAILED", "cannot resolve the guest home directory").WithCause(err)
+			}
+			guestDir := path.Join(home, "stack", entry.Path)
+			cache := path.Join(home, ".cache/somewhere")
+			result, err := syncRepoRunner(cmd.Context(), runner.ExecRunner{}, absFrom, guestDir, cache, guestExec, guestPush)
 			if err != nil {
 				return err
 			}
@@ -115,12 +123,12 @@ has changes made inside the machine, or commits the host branch lacks, and names
 func syncRepoWithTransport(
 	ctx context.Context,
 	host runner.Runner,
-	from, guestDir, bundle string,
+	from, guestDir, cache string,
 	guest func(context.Context, runner.Command) (runner.Result, error),
 	push func(ctx context.Context, local, remote string, mode os.FileMode) error,
 ) (cliRepoSyncResult, error) {
 	return (cliRepoSyncer{
-		host: host, from: from, guestDir: guestDir, bundle: bundle, guest: guest, push: push,
+		host: host, from: from, guestDir: guestDir, cache: cache, guest: guest, push: push,
 	}).sync(ctx)
 }
 
@@ -130,7 +138,7 @@ type cliRepoSyncer struct {
 	push     func(ctx context.Context, local, remote string, mode os.FileMode) error
 	from     string
 	guestDir string
-	bundle   string
+	cache    string
 }
 
 func (r cliRepoSyncer) hostGit(ctx context.Context, args ...string) (string, error) {
@@ -139,8 +147,16 @@ func (r cliRepoSyncer) hostGit(ctx context.Context, args ...string) (string, err
 }
 
 func (r cliRepoSyncer) guestGit(ctx context.Context, args ...string) (string, error) {
-	result, err := r.guest(ctx, runner.Command{Name: "git", Args: append([]string{"-C", r.guestDir}, args...)})
+	result, err := r.guest(ctx, r.gitCommand(args...))
 	return strings.TrimSpace(string(result.Stdout)), err
+}
+
+// Older Git versions ignore GIT_NO_LAZY_FETCH. Deny transports too so
+// probing for a missing object can never depend on the guest's origin.
+func (r cliRepoSyncer) gitCommand(args ...string) runner.Command {
+	return runner.Command{Name: "env", Args: append([]string{
+		"GIT_NO_LAZY_FETCH=1", "GIT_ALLOW_PROTOCOL=", "git", "-C", r.guestDir,
+	}, args...)}
 }
 
 func (r cliRepoSyncer) sync(ctx context.Context) (cliRepoSyncResult, error) {
@@ -171,10 +187,13 @@ func (r cliRepoSyncer) sync(ctx context.Context) (cliRepoSyncResult, error) {
 	}
 
 	if _, err := r.guestGit(ctx, "cat-file", "-e", head+"^{commit}"); err != nil {
-		if err := r.sendBundle(ctx, branch); err != nil {
+		if err := r.sendCommits(ctx, head); err != nil {
 			return result, err
 		}
 		result.Bundled = true
+	}
+	if err := r.fillMissingBlobs(ctx, head); err != nil {
+		return result, err
 	}
 	if _, err := r.guestGit(ctx, "checkout", "-q", "-B", branch, head); err != nil {
 		return result, clierror.New("SW_REPO_SYNC_FAILED", "cannot check out "+branch+" in the guest").WithCause(err)
@@ -188,18 +207,12 @@ func (r cliRepoSyncer) sync(ctx context.Context) (cliRepoSyncResult, error) {
 	return result, nil
 }
 
-func (r cliRepoSyncer) sendBundle(ctx context.Context, branch string) error {
+func (r cliRepoSyncer) sendCommits(ctx context.Context, head string) error {
 	tips, err := r.guestGit(ctx, "for-each-ref", "--format=%(objectname)", "refs/heads", "refs/remotes")
 	if err != nil {
 		return clierror.New("SW_REPO_SYNC_FAILED", "cannot list the guest's branches").WithCause(err)
 	}
-	local, err := os.CreateTemp("", "sw-sync-*.bundle")
-	if err != nil {
-		return err
-	}
-	_ = local.Close()
-	defer func() { _ = os.Remove(local.Name()) }()
-	args := []string{"bundle", "create", local.Name(), "refs/heads/" + branch}
+	revisions := []string{head}
 	seen := map[string]bool{}
 	for _, tip := range strings.Fields(tips) {
 		if seen[tip] {
@@ -207,25 +220,76 @@ func (r cliRepoSyncer) sendBundle(ctx context.Context, branch string) error {
 		}
 		seen[tip] = true
 		if _, err := r.hostGit(ctx, "cat-file", "-e", tip+"^{commit}"); err == nil {
-			args = append(args, "^"+tip)
+			revisions = append(revisions, "^"+tip)
 		}
 	}
-	if _, err := r.hostGit(ctx, args...); err != nil {
-		return clierror.New("SW_REPO_SYNC_FAILED", "cannot bundle "+branch).WithCause(err)
+	return r.sendPack(ctx, revisions, "--revs")
+}
+
+// A blobless guest can already have the target commit or its ancestors
+// without having every blob in the checkout. Ask only about this tree.
+func (r cliRepoSyncer) fillMissingBlobs(ctx context.Context, head string) error {
+	const missing = `export GIT_NO_LAZY_FETCH=1 GIT_ALLOW_PROTOCOL=
+objects=$(git -C "$1" rev-list --objects --no-object-names --no-walk --missing=print "$2") || exit 1
+printf '%s\n' "$objects" | sed -n 's/^?//p'`
+	result, err := r.guest(ctx, runner.Command{Name: "sh", Args: []string{"-c", missing, "sync", r.guestDir, head}})
+	if err != nil {
+		return clierror.New("SW_REPO_SYNC_FAILED", "cannot inspect the guest checkout objects").WithCause(err)
 	}
-	if err := r.push(ctx, local.Name(), r.bundle, 0o600); err != nil {
-		return clierror.New("SW_REPO_SYNC_FAILED", "cannot copy the bundle into the guest").WithCause(err)
+	ids := strings.Fields(string(result.Stdout))
+	if len(ids) == 0 {
+		return nil
 	}
-	_, fetchErr := r.guestGit(ctx, "fetch", "-q", r.bundle, "refs/heads/"+branch)
-	_, _ = r.guest(ctx, runner.Command{Name: "rm", Args: []string{"-f", "--", r.bundle}})
-	if fetchErr != nil {
-		return clierror.New("SW_REPO_SYNC_FAILED", "the guest could not fetch the bundle").WithCause(fetchErr)
+	// Never let a guest request an arbitrary object from the host.
+	tree, err := r.hostGit(ctx, "ls-tree", "-r", "--format=%(objectname)", head)
+	if err != nil {
+		return clierror.New("SW_REPO_SYNC_FAILED", "cannot list host checkout objects").WithCause(err)
+	}
+	allowed := make(map[string]bool)
+	for id := range strings.SplitSeq(tree, "\n") {
+		allowed[id] = true
+	}
+	for _, id := range ids {
+		if !allowed[id] {
+			return clierror.New("SW_REPO_SYNC_FAILED", "guest requested an object outside the host checkout")
+		}
+	}
+	return r.sendPack(ctx, ids)
+}
+
+// A normal (non-thin) pack keeps every delta base inside the transfer.
+// index-pack installs objects without moving refs before checkout succeeds.
+func (r cliRepoSyncer) sendPack(ctx context.Context, objects []string, options ...string) error {
+	local, err := os.CreateTemp("", "sw-sync-*.pack")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = os.Remove(local.Name()) }()
+	_, packErr := r.host.Run(ctx, runner.Command{
+		Name: "git", Args: append([]string{"-C", r.from, "pack-objects", "--stdout"}, options...),
+		Stdin: strings.NewReader(strings.Join(objects, "\n") + "\n"), Stdout: local,
+	})
+	if err := errors.Join(packErr, local.Close()); err != nil {
+		return clierror.New("SW_REPO_SYNC_FAILED", "cannot pack the host objects").WithCause(err)
+	}
+	remote := path.Join(r.cache, filepath.Base(local.Name()))
+	if err := r.push(ctx, local.Name(), remote, 0o600); err != nil {
+		_, _ = r.guest(ctx, runner.Command{Name: "rm", Args: []string{"-f", "--", remote}})
+		return clierror.New("SW_REPO_SYNC_FAILED", "cannot copy the pack into the guest").WithCause(err)
+	}
+	// Unlink the staging file once open, even if indexing fails or gets interrupted.
+	const unpack = `set -e
+exec < "$2"
+rm -f -- "$2"
+GIT_NO_LAZY_FETCH=1 GIT_ALLOW_PROTOCOL= git -C "$1" index-pack --stdin`
+	if _, err := r.guest(ctx, runner.Command{Name: "sh", Args: []string{"-c", unpack, "sync", r.guestDir, remote}}); err != nil {
+		return clierror.New("SW_REPO_SYNC_FAILED", "the guest could not index the pack").WithCause(err)
 	}
 	return nil
 }
 
 func (r cliRepoSyncer) clearPreviousSync(ctx context.Context, manifest string) error {
-	status, err := r.guest(ctx, runner.Command{Name: "git", Args: []string{"-C", r.guestDir, "status", "--porcelain=v1", "-z", "--untracked-files=all"}})
+	status, err := r.guest(ctx, r.gitCommand("status", "--porcelain=v1", "-z", "--untracked-files=all"))
 	if err != nil {
 		return clierror.New("SW_REPO_SYNC_FAILED", "cannot read the guest repository "+r.guestDir).WithCause(err)
 	}
