@@ -43,6 +43,8 @@ type UpsertedSecretTuple = (Option<String>, Option<String>, Option<String>);
 
 #[derive(Debug, Default)]
 struct RecordingProfileStore {
+    started: tokio::sync::Notify,
+    settled: Mutex<Vec<(OperationId, TerminalKind)>>,
     profiles: Mutex<BTreeMap<String, StoredProfileRow>>,
     live_overrides: Mutex<BTreeMap<String, LiveProfileStatus>>,
     submitted_codes: Mutex<Vec<String>>,
@@ -51,6 +53,9 @@ struct RecordingProfileStore {
 }
 
 impl VpnProfileStore for RecordingProfileStore {
+    fn connect_settled(self: Arc<Self>, operation: OperationId, state: TerminalKind) {
+        self.settled.lock().expect("lock").push((operation, state));
+    }
     fn list(&self) -> EffectFuture<'_, Result<Vec<StoredProfileRow>, String>> {
         Box::pin(async move {
             Ok(self
@@ -151,7 +156,10 @@ impl VpnProfileStore for RecordingProfileStore {
             let entry = map
                 .get_mut(&req.id)
                 .ok_or_else(|| format!("unknown VPN profile {:?}", req.id))?;
-            if let Some(code) = req.code {
+            if req.id == "stalled" {
+                entry.state = "connecting".into();
+                self.started.notify_one();
+            } else if let Some(code) = req.code {
                 self.submitted_codes.lock().expect("lock").push(code);
                 entry.state = "connected".into();
                 entry.attempt_id = None;
@@ -1123,4 +1131,137 @@ async fn gateway_reconcile_test_oauth_verifies_binding_without_mutating() {
     assert_eq!(state, TerminalKind::Succeeded);
     assert_eq!(result["oauth_test"]["ok"], json!(false));
     assert!(gw.patches.lock().expect("lock").is_empty());
+}
+
+#[tokio::test]
+async fn cancel_interrupts_a_stalled_connect_without_advancing_the_clock() {
+    let store = Arc::new(RecordingProfileStore::default());
+    let (_dir, daemon) = open_rig(
+        store.clone(),
+        Arc::new(FakeSecretReader {
+            values: BTreeMap::new(),
+        }),
+    );
+    let upsert = submit(
+        &daemon,
+        intent(
+            "add-stalled",
+            "vpn.profile.upsert.v1",
+            json!({"id":"stalled", "driver":"openvpn"}),
+        ),
+    )
+    .await;
+    assert_eq!(
+        wait_settled(&daemon, upsert).await.0,
+        TerminalKind::Succeeded
+    );
+    let id = submit(
+        &daemon,
+        intent(
+            "connect-stalled",
+            "vpn.profile.connect.v1",
+            json!({"id":"stalled"}),
+        ),
+    )
+    .await;
+    store.started.notified().await;
+    daemon
+        .deliver(
+            id,
+            OperationIntent::Cancel {
+                key: IntentKey::new("cancel-stalled").expect("key"),
+            },
+            person(),
+        )
+        .await
+        .expect("cancel");
+    assert_eq!(wait_settled(&daemon, id).await.0, TerminalKind::Cancelled);
+    assert!(
+        store
+            .settled
+            .lock()
+            .expect("lock")
+            .contains(&(id, TerminalKind::Cancelled))
+    );
+    let next = submit(
+        &daemon,
+        intent(
+            "retry-stalled",
+            "vpn.profile.connect.v1",
+            json!({"id":"stalled"}),
+        ),
+    )
+    .await;
+    store.started.notified().await;
+    daemon
+        .deliver(
+            next,
+            OperationIntent::Cancel {
+                key: IntentKey::new("cancel-retry").expect("key"),
+            },
+            person(),
+        )
+        .await
+        .expect("cancel");
+    assert_eq!(wait_settled(&daemon, next).await.0, TerminalKind::Cancelled);
+}
+
+#[tokio::test]
+async fn cancel_while_waiting_for_a_code_notifies_the_profile_store() {
+    let store = Arc::new(RecordingProfileStore::default());
+    let (_dir, daemon) = open_rig(
+        store.clone(),
+        Arc::new(FakeSecretReader {
+            values: BTreeMap::new(),
+        }),
+    );
+    let upsert = submit(
+        &daemon,
+        intent(
+            "add-prompt",
+            "vpn.profile.upsert.v1",
+            json!({"id":"work","driver":"openvpn"}),
+        ),
+    )
+    .await;
+    assert_eq!(
+        wait_settled(&daemon, upsert).await.0,
+        TerminalKind::Succeeded
+    );
+    let id = submit(
+        &daemon,
+        intent(
+            "connect-prompt",
+            "vpn.profile.connect.v1",
+            json!({"id":"work"}),
+        ),
+    )
+    .await;
+    let mut changes = daemon.feed().changes();
+    loop {
+        let read = daemon.operation(id).await.expect("read").expect("recorded");
+        if read.record.interaction.as_ref().is_some_and(|i| i.open()) {
+            break;
+        }
+        changes.changed().await.expect("feed open");
+    }
+    daemon
+        .deliver(
+            id,
+            OperationIntent::Cancel {
+                key: IntentKey::new("cancel-prompt").expect("key"),
+            },
+            person(),
+        )
+        .await
+        .expect("cancel");
+    assert_eq!(wait_settled(&daemon, id).await.0, TerminalKind::Cancelled);
+    assert!(
+        store
+            .settled
+            .lock()
+            .expect("lock")
+            .contains(&(id, TerminalKind::Cancelled))
+    );
+    assert!(store.submitted_codes.lock().expect("lock").is_empty());
 }

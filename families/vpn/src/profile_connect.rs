@@ -132,7 +132,11 @@ impl Interactive for ConnectProfile {
                 }
             }
         };
-        let (mut profile, mut profiles) = store.connect(req).await.map_err(VpnFailure::Local)?;
+        let (mut profile, mut profiles) = store
+            .clone()
+            .connect_for(call.attempt.operation, req)
+            .await
+            .map_err(VpnFailure::Local)?;
         let deadline = self.family.reach.clock.now() + CONNECT_LIMIT;
         let mut tried_otp_binding = latest.is_some();
         loop {
@@ -183,12 +187,16 @@ impl Interactive for ConnectProfile {
                                 drop(secret);
                                 if !code.is_empty() {
                                     (profile, profiles) = store
-                                        .connect(ProfileConnectRequest {
-                                            id: id.clone(),
-                                            attempt_id: profile.attempt_id.clone(),
-                                            code: Some(code),
-                                            password_override: None,
-                                        })
+                                        .clone()
+                                        .connect_for(
+                                            call.attempt.operation,
+                                            ProfileConnectRequest {
+                                                id: id.clone(),
+                                                attempt_id: profile.attempt_id.clone(),
+                                                code: Some(code),
+                                                password_override: None,
+                                            },
+                                        )
                                         .await
                                         .map_err(VpnFailure::Control)?;
                                     continue;
@@ -287,6 +295,20 @@ pub(crate) fn challenge_allows_auto_otp(
         }
     }
     true
+}
+
+/// Settlements include cancellation while parked on an MFA prompt, when no effect is running.
+#[derive(Debug)]
+pub(crate) struct ConnectSettlement(pub(crate) Arc<dyn VpnProfileStore>);
+
+impl sw_compose::ActivitySink for ConnectSettlement {
+    fn on_operation_activity(&self, event: &sw_compose::OperationActivity) {
+        if event.capability.as_str() == ConnectProfile::NAME
+            && let sw_compose::ActivityPhase::Settled(state) = event.phase
+        {
+            self.0.clone().connect_settled(event.operation, state);
+        }
+    }
 }
 
 #[cfg(test)]

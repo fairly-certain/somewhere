@@ -181,7 +181,7 @@
     "follow_up": false,
     "input": "sha256:edf9aab1fda640465c91e2a89ac6059b04e1f643957c3dd8e010e8075b5c5f95",
     "instance": null,
-    "interruptible": false,
+    "interruptible": true,
     "leases": [
       "LeaseDecl { kind: Workflow, mode: Owner, on: Fixed(\"vpn-profile-connect\"), ttl: 15m, names: \"\", waits: false, owned: false }"
     ],

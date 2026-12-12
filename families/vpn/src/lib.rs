@@ -249,6 +249,9 @@ fn register_inner(
     condition_emitter: Option<Arc<dyn ConditionEmitter>>,
 ) -> Result<(), RegisterError> {
     let mode = options.mode;
+    if let Some(store) = &reach.profile_store {
+        composer.activity_sink(Arc::new(profile_connect::ConnectSettlement(store.clone())));
+    }
     let publish_conditions = condition_emitter.is_some();
     let family = Arc::new(Family {
         reach,

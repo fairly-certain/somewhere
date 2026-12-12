@@ -485,7 +485,7 @@ pub type DiscoverProfilesResult = (
 
 /// Host composition-root store managing `~/.config/somewhere/vpns.yaml`, `0600` imported
 /// `.ovpn`/`.conf`/auth files, and live `sw-vpnd multi` lifecycle.
-pub trait VpnProfileStore: Send + Sync + fmt::Debug {
+pub trait VpnProfileStore: 'static + Send + Sync + fmt::Debug {
     fn list(&self) -> EffectFuture<'_, Result<Vec<StoredProfileRow>, String>>;
 
     fn upsert(
@@ -499,6 +499,23 @@ pub trait VpnProfileStore: Send + Sync + fmt::Debug {
         &self,
         req: ProfileConnectRequest,
     ) -> EffectFuture<'_, Result<(StoredProfileRow, Vec<StoredProfileRow>), String>>;
+
+    /// Associate helper work with its operation across retries and code prompts.
+    fn connect_for(
+        self: std::sync::Arc<Self>,
+        _operation: sw_kernel_types::OperationId,
+        req: ProfileConnectRequest,
+    ) -> EffectFuture<'static, Result<(StoredProfileRow, Vec<StoredProfileRow>), String>> {
+        Box::pin(async move { self.connect(req).await })
+    }
+
+    /// Called on the driver's settlement path. Implementations must not block the driver.
+    fn connect_settled(
+        self: std::sync::Arc<Self>,
+        _operation: sw_kernel_types::OperationId,
+        _state: sw_kernel_types::TerminalKind,
+    ) {
+    }
 
     fn poll_profile(&self, id: &str) -> EffectFuture<'_, Result<StoredProfileRow, String>>;
 

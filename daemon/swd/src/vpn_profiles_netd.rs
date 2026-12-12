@@ -1416,6 +1416,54 @@ profiles:
     }
 
     #[tokio::test]
+    async fn cancellation_only_stops_the_current_pending_tunnel() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let http = Arc::new(FakeNetdHttp::with_challenge_for("mfa-vpn"));
+        let mut store = HostVpnProfileStore::new(dir.path(), Arc::new(FixedClock), Vec::new());
+        store.netd_client = NetdClient::new(dir.path().join("netd.sock"), http);
+        let store = Arc::new(store);
+        let first = "op_01J00000000000000000000001".parse().expect("id");
+        let retry = "op_01J00000000000000000000002".parse().expect("id");
+        for (id, expected) in [("mfa-vpn", "needs_code"), ("direct-vpn", "connected")] {
+            let mut profile = blank_upsert(id);
+            profile.driver = Some(VpnDriver::OpenVpn);
+            profile.target = Some("vpn.test:1194".into());
+            store.upsert(profile).await.expect("upsert");
+            for operation in [first, retry] {
+                store
+                    .clone()
+                    .connect_for(
+                        operation,
+                        ProfileConnectRequest {
+                            id: id.into(),
+                            code: None,
+                            attempt_id: None,
+                            password_override: None,
+                        },
+                    )
+                    .await
+                    .expect("connect");
+            }
+            store
+                .finish_connection(first, sw_kernel::TerminalKind::Cancelled)
+                .await;
+            assert_eq!(
+                store.poll_profile(id).await.expect("status").state,
+                expected
+            );
+            store
+                .finish_connection(retry, sw_kernel::TerminalKind::Cancelled)
+                .await;
+            let state = store.poll_profile(id).await.expect("status").state;
+            if id == "direct-vpn" {
+                assert_eq!(state, "connected");
+            } else {
+                assert!(matches!(state.as_str(), "off" | "disconnected"));
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn connect_via_netd_is_idempotent_when_connected_or_needs_code() {
         let dir = tempfile::tempdir().expect("tempdir");
         let netd_http = Arc::new(FakeNetdHttp::with_challenge_for("mfa-vpn"));

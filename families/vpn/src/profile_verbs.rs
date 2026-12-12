@@ -570,6 +570,7 @@ pub(crate) fn register_profiles(
             ADAPTER,
         )
         .options(|o| {
+            o.interruptible = true;
             o.timeout = CONNECT_LIMIT + SignedDuration::from_mins(1);
             o.leases = workflow("vpn-profile-connect", CODE_EXPIRY + CONNECT_LIMIT);
             o.publishes = vec![VPN_VIEW.into(), "operation".into()];

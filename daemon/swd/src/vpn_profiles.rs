@@ -37,6 +37,8 @@ pub struct HostVpnProfileStore {
     pub(crate) declarative_profiles: Vec<StoredConfigProfile>,
     pub(crate) allow_host_root_socket: bool,
     write_lock: Mutex<()>,
+    connect_owners: Arc<Mutex<BTreeMap<String, sw_kernel::OperationId>>>,
+    connect_runtime: std::sync::OnceLock<tokio::runtime::Handle>,
 }
 
 impl HostVpnProfileStore {
@@ -66,6 +68,8 @@ impl HostVpnProfileStore {
             declarative_profiles: Vec::new(),
             allow_host_root_socket: !cfg!(test),
             write_lock: Mutex::new(()),
+            connect_owners: Arc::default(),
+            connect_runtime: std::sync::OnceLock::new(),
         }
     }
 
@@ -260,6 +264,30 @@ impl HostVpnProfileStore {
         crate::approvals::replace_private(&auth_path, raw.as_bytes())
             .map_err(|e| format!("save credentials {}: {e}", auth_path.display()))?;
         Ok(Some(auth_path.display().to_string()))
+    }
+
+    pub(crate) async fn finish_connection(
+        &self,
+        operation: sw_kernel::OperationId,
+        state: sw_kernel::TerminalKind,
+    ) {
+        let mut owners = self.connect_owners.lock().await;
+        let Some(id) = owners
+            .iter()
+            .find_map(|(id, owner)| (*owner == operation).then(|| id.clone()))
+        else {
+            return;
+        };
+        owners.remove(&id);
+        if state != sw_kernel::TerminalKind::Succeeded
+            && self
+                .live_profile(&id)
+                .await
+                .is_some_and(|p| matches!(p.state.as_str(), "connecting" | "needs_code"))
+            && let Err(error) = self.disconnect_via_backend(&id).await
+        {
+            tracing::warn!(%operation, profile = %id, %error, "could not stop pending VPN connection");
+        }
     }
 
     async fn list_rows(&self, cfg: &MultiConfigFile) -> Vec<StoredProfileRow> {
@@ -579,6 +607,39 @@ impl VpnProfileStore for HostVpnProfileStore {
                 .unwrap_or_else(|| self.to_row(&cfg, &stored, None));
             Ok((row, rows))
         })
+    }
+
+    fn connect_for(
+        self: Arc<Self>,
+        operation: sw_kernel::OperationId,
+        req: ProfileConnectRequest,
+    ) -> EffectFuture<'static, Result<(StoredProfileRow, Vec<StoredProfileRow>), String>> {
+        Box::pin(async move {
+            self.connect_runtime
+                .get_or_init(tokio::runtime::Handle::current);
+            // Keep the helper transaction serialized until its reply even when the driver
+            // drops the polling future. Cleanup must not overtake an in-flight start.
+            let mut owners = self.connect_owners.clone().lock_owned().await;
+            owners.insert(req.id.clone(), operation);
+            tokio::spawn(async move {
+                let _guard = owners;
+                self.connect(req).await
+            })
+            .await
+            .map_err(|_| "VPN helper start task stopped".to_owned())?
+        })
+    }
+
+    fn connect_settled(
+        self: Arc<Self>,
+        operation: sw_kernel::OperationId,
+        state: sw_kernel::TerminalKind,
+    ) {
+        if let Some(runtime) = self.connect_runtime.get().cloned() {
+            runtime.spawn(async move {
+                self.finish_connection(operation, state).await;
+            });
+        }
     }
 
     fn poll_profile(&self, id: &str) -> EffectFuture<'_, Result<StoredProfileRow, String>> {
