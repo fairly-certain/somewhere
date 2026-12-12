@@ -453,6 +453,7 @@ func prepareOpenVPNRuntimeConfigFromText(
 	}
 	lines := strings.Split(text, "\n")
 	hasDataCiphers := false
+	remote, nobind, proto := -1, -1, ""
 	hasRouteNoPull := false
 	existingPullFilters := map[string]bool{}
 	inBlock := false
@@ -474,7 +475,18 @@ func prepareOpenVPNRuntimeConfigFromText(
 			continue
 		}
 		switch strings.ToLower(fields[0]) {
+		case "proto":
+			if len(fields) > 1 {
+				proto = fields[1]
+			}
+		case "nobind":
+			nobind = i
 		case "remote":
+			if remote == -1 {
+				remote = i
+			} else {
+				remote = -2
+			}
 			if len(fields) >= 2 && net.ParseIP(fields[1]) == nil {
 				if ip, resErr := resolve(ctx, fields[1]); resErr == nil && ip != "" && ip != fields[1] {
 					fields[1] = ip
@@ -500,6 +512,9 @@ func prepareOpenVPNRuntimeConfigFromText(
 				lines[i] = "# stripped by somewhere (" + mode + "): " + trimmed
 			}
 		}
+	}
+	if runtime.GOOS == "darwin" && mode != RoutingFullTunnel {
+		bindVPNSource(lines, remote, nobind, proto, func(ip netip.Addr) netip.Addr { return darwinVPNSource(ctx, ip) })
 	}
 	if !hasDataCiphers {
 		lines = append(lines, "data-ciphers AES-256-GCM:AES-128-GCM:CHACHA20-POLY1305")
