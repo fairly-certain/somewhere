@@ -3,6 +3,7 @@ package cli
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -280,14 +281,14 @@ func connectNetworkPeer(cmd *cobra.Command, access daemonAccess, local, role str
 				return askInTerminalWithReview(cmd, access.client, waiting, attempt, review)
 			})
 		if err != nil {
-			return refusedAt(err)
+			return networkSetupError(selected.DNSName, refusedAt(err))
 		}
 	}
 	var result struct {
 		Peer contract.Peer `json:"peer"`
 	}
 	if err := settledResult(op, &result); err != nil {
-		return err
+		return networkSetupError(selected.DNSName, err)
 	}
 	fresh, err := readNetworkSetup(ctx, access.client)
 	if err != nil {
@@ -304,6 +305,26 @@ func connectNetworkPeer(cmd *cobra.Command, access daemonAccess, local, role str
 	}
 	_, err = fmt.Fprintf(cmd.OutOrStdout(), "%s  %s\n", peer.DNSName, peer.Message)
 	return err
+}
+
+// Keep the refusal code, operation and original cause for diagnostics.
+func networkSetupError(device string, err error) error {
+	var failure *clierror.Error
+	if !errors.As(err, &failure) {
+		return err
+	}
+	out := *failure
+	switch out.Code {
+	case "SW_DECISION_REJECTED":
+		out.Message = fmt.Sprintf("Connection to %s declined.", device)
+		out.Hint = ""
+	case "SW_PEER_HELLO", "SW_PEER_HELLO_TIMEOUT":
+		out.Message = fmt.Sprintf("Could not confirm the connection to %s.", device)
+		out.Hint = "Check that Somewhere is running on the other computer and both devices are connected to Tailscale. Then retry sw network setup."
+	default:
+		return err
+	}
+	return &out
 }
 
 // A missing setup projection on older daemons should never affect normal Doctor

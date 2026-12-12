@@ -2,14 +2,31 @@ package cli
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"strings"
 	"testing"
 
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/clierror"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/contract"
 )
+
+func TestNetworkSetupExplainsDeclinedAndUnavailableDevices(t *testing.T) {
+	for _, code := range []string{"SW_DECISION_REJECTED", "SW_PEER_HELLO", "SW_PEER_HELLO_TIMEOUT"} {
+		original := clierror.New(code, "internal detail").WithHint("internal hint").WithOperation("op_test")
+		var got *clierror.Error
+		if !errors.As(networkSetupError("mac.example", original), &got) || got.Code != code || got.Operation != "op_test" || !strings.Contains(got.Message, "mac.example") ||
+			strings.Contains(got.Error(), "internal") || strings.Contains(got.Hint, "Tailscale") != (code != "SW_DECISION_REJECTED") {
+			t.Fatalf("%s: unexpected setup failure: %v", code, got)
+		}
+	}
+	other := clierror.New("SW_PEER_IDENTITY", "identity mismatch")
+	if !errors.Is(networkSetupError("mac.example", other), other) {
+		t.Fatal("identity refusal must reach the caller unchanged")
+	}
+}
 
 func networkFixture(t *testing.T, mutate func(map[string]any)) *twelveVerbFakeDaemon {
 	t.Helper()
