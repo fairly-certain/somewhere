@@ -76,12 +76,13 @@ type mobileManifest struct {
 
 type mobileResult struct {
 	mobileManifest `yaml:",inline"`
-	Action         string `json:"action" yaml:"action"`
-	StateFile      string `json:"state_file" yaml:"state_file"`
-	DryRun         bool   `json:"dry_run" yaml:"dry_run"`
-	Refresh        bool   `json:"refresh,omitempty" yaml:"refresh,omitempty"`
-	Build          bool   `json:"build,omitempty" yaml:"build,omitempty"`
-	APKHash        string `json:"apk_sha256,omitempty" yaml:"apk_sha256,omitempty"`
+	AlreadyAbsent  []string `json:"already_absent,omitempty" yaml:"already_absent,omitempty"`
+	Action         string   `json:"action" yaml:"action"`
+	StateFile      string   `json:"state_file" yaml:"state_file"`
+	DryRun         bool     `json:"dry_run" yaml:"dry_run"`
+	Refresh        bool     `json:"refresh,omitempty" yaml:"refresh,omitempty"`
+	Build          bool     `json:"build,omitempty" yaml:"build,omitempty"`
+	APKHash        string   `json:"apk_sha256,omitempty" yaml:"apk_sha256,omitempty"`
 }
 
 type mobileCLI struct {
@@ -97,6 +98,7 @@ func newMobileCommand(options *globalOptions, daemon daemonPaths, r runner.Runne
 	m := mobileCLI{options, daemon, r}
 	cmd := &cobra.Command{Use: "mobile", Short: "Manage headless Android emulators and iOS Simulators for this worktree", Args: cobra.NoArgs, Annotations: devCommandAnnotations()}
 	cmd.AddCommand(m.upCommand(), m.sessionsCommand("status"), m.sessionsCommand("down"), m.sessionsCommand("pull-apk"), m.snapshotCommand())
+	m.addResilienceCommands(cmd)
 	return cmd
 }
 
@@ -162,6 +164,12 @@ func (m mobileCLI) render(cmd *cobra.Command, res mobileResult) error {
 		return err
 	}
 	for _, s := range res.Sessions {
+		if slices.Contains(res.AlreadyAbsent, s.Target) {
+			if _, err := fmt.Fprintf(cmd.OutOrStdout(), "action=down target=%s already absent\n", s.Target); err != nil {
+				return err
+			}
+			continue
+		}
 		e := s.Emulators[0]
 		if s.Platform == "ios" {
 			if _, err := fmt.Fprintf(cmd.OutOrStdout(), "action=%s dry_run=%t target=%s platform=ios state=%s serial=%s boot_id=%s package=%s controller=%s updated_at=%s\n", res.Action, res.DryRun, s.Target, e.State, e.Serial, e.BootID, e.AppPackage, e.Controller, e.UpdatedAt.Format(time.RFC3339)); err != nil {
@@ -221,7 +229,12 @@ func (m mobileCLI) sessionsCommand(action string) *cobra.Command {
 						}
 						selected[i].Emulators = []mobileEmulator{stopped}
 					} else if err := m.destroy(cmd, s); err != nil {
-						return err
+						switch cliErrorCode(refusedAt(err)) {
+						case "SW_RESOURCE_UNKNOWN", "SW_MACHINE_NOT_FOUND":
+							res.AlreadyAbsent = append(res.AlreadyAbsent, s.Target)
+						default:
+							return err
+						}
 					}
 					st.Sessions = slices.DeleteFunc(st.Sessions, func(item mobileSession) bool { return item.Target == s.Target })
 				} else {

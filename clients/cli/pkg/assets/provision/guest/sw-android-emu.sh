@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# One AVD per isolated guest. Only stdout is the contract array.
+# One AVD per isolated guest. Keep diagnostics separate from the emulators.json array.
 set -euo pipefail
 umask 077
 export ANDROID_HOME=${ANDROID_HOME:-/opt/sw-android/sdk}
@@ -70,13 +70,18 @@ package=
 digest=
 revision=
 state=stopped
-publish() {
-    local controller=idle tmp stream=null
+read_controller() {
+    controller=idle
     if [[ $state == ready ]]; then controller=agent; fi
     if [[ -f $fence ]] && jq -e --arg boot "$boot_id" \
         '.controller=="human" and (.boot_id==null or .boot_id==$boot)' "$fence" >/dev/null; then
         controller=human
     fi
+}
+
+publish() {
+    local controller tmp stream=null
+    read_controller
     if bridge_running; then stream=27183; fi
     tmp=$(mktemp "$state_file.XXXXXX")
     jq -n --arg boot "$boot_id" --arg state "$state" --arg controller "$controller" \
@@ -89,20 +94,25 @@ publish() {
 }
 
 probe() {
+    local transport name completed
     state=booting
     boot_id=
-    if [[ $(device get-state 2>/dev/null || true) != device ]]; then
+    if ! transport=$(device get-state 2>/dev/null) || [[ $transport != device ]]; then
         if [[ ! -f $dir/pid ]]; then state=stopped
         elif ! kill -0 "$(<"$dir/pid")" 2>/dev/null; then state=degraded
         fi
         return
     fi
-    [[ $(device emu avd name | sed -n '1p') == "$avd" ]] || fail "foreign device on $serial"
+    if ! name=$(device emu avd name | sed -n '1p') || [[ $name != "$avd" ]]; then
+        [[ ${1:-} == liveness ]] || fail "foreign device on $serial"
+        state=degraded
+        return
+    fi
     state=adb_ready
-    boot_id=$(device shell getprop sys.boot_id || true)
-    if [[ -z $boot_id ]]; then boot_id=$(device shell cat /proc/sys/kernel/random/boot_id || true); fi
+    boot_id=$(device shell getprop sys.boot_id) || boot_id=
+    if [[ -z $boot_id ]]; then boot_id=$(device shell cat /proc/sys/kernel/random/boot_id) || boot_id=; fi
     if [[ ! $boot_id =~ ^[a-zA-Z0-9._-]+$ ]]; then boot_id=; fi
-    if [[ -n $boot_id && $(device shell getprop sys.boot_completed) == 1 ]] &&
+    if [[ -n $boot_id ]] && completed=$(device shell getprop sys.boot_completed) && [[ $completed == 1 ]] &&
         device shell pm path android | grep -q '^package:'; then
         state=ready
     fi
@@ -133,7 +143,251 @@ restore_app() {
     fi
 }
 
+routes_file="$dir/routes.json"
+routes='[]'
+load_routes() {
+    [[ -e $routes_file || -L $routes_file ]] || return 0
+    [[ -f $routes_file && ! -L $routes_file && -O $routes_file ]] || fail "unsafe route file"
+    routes=$(jq -ces '
+        def port: type=="number" and floor==. and .>=1 and .<=65535;
+        select(length==1) | .[0] | select(type=="array" and
+            (length == (unique_by(.remote_port) | length)) and
+            all(.[]; (.remote_port|port) and (.local_port|port) and
+                (.boot_id|type=="string" and length>0) and
+                (.owner|type=="string" and length>0) and (.updated_at|type=="string")))' \
+        "$routes_file") || fail "invalid route file"
+}
+
+save_routes() {
+    local tmp
+    tmp=$(mktemp "$routes_file.XXXXXX")
+    printf '%s\n' "$routes" >"$tmp"
+    mv -fT "$tmp" "$routes_file"
+}
+
+check_port() {
+    [[ $1 =~ ^[1-9][0-9]{0,4}$ && $1 -le 65535 ]] || fail "expected TCP port 1..65535"
+}
+
+require_boot() {
+    probe
+    [[ $state == ready ]] || fail "device not ready"
+    [[ -z $1 || $boot_id == "$1" ]] || fail "boot changed"
+}
+
+require_route_boot() {
+    load_routes
+    jq -e --arg boot "$boot_id" 'all(.[]; .boot_id==$boot)' <<<"$routes" >/dev/null ||
+        fail "boot changed since reverse routes were recorded"
+}
+
+# adb prints [transport] remote local. Keep non-TCP destinations too: those
+# ports are occupied. An unreadable list is never evidence of a free port.
+live=
+read_mappings() {
+    local listing
+    listing=$(device reverse --list) || return 1
+    live=$(awk 'NF >= 2 && $(NF-1) ~ /^tcp:/ {print $(NF-1), $NF}' <<<"$listing")
+}
+
+destination() {
+    awk -v remote="tcp:$1" '$1 == remote {print $2}' <<<"$live"
+}
+
+route_report() {
+    local report=$1
+    jq -n --arg serial "$serial" --arg boot "$boot_id" --argjson routes "$report" \
+        '{serial:$serial,boot_id:$boot,routes:$routes}'
+}
+
+add_route() {
+    local remote=$1 port=$2 owner=$4 existing current record
+    check_port "$remote"
+    check_port "$port"
+    require_boot "$3"
+    require_route_boot
+    read_mappings || fail "cannot list reverse mappings"
+    current=$(destination "$remote")
+    existing=$(jq -c --argjson r "$remote" '.[] | select(.remote_port==$r)' <<<"$routes")
+    if [[ -n $current && ( $current != "tcp:$port" || -z $existing ) ]]; then
+        fail "route conflict: tcp:$remote already maps to $current"
+    fi
+    if [[ -n $existing ]]; then
+        jq -e --arg o "$owner" --argjson p "$port" \
+            '.owner==$o and .local_port==$p' <<<"$existing" >/dev/null ||
+            fail "route conflict: owner or local port changed for tcp:$remote"
+    fi
+    record=$(jq -cn --argjson r "$remote" --argjson p "$port" --arg b "$boot_id" \
+        --arg o "$owner" --arg now "$(date -u +%FT%TZ)" \
+        '{remote_port:$r,local_port:$p,boot_id:$b,owner:$o,updated_at:$now}')
+    if [[ -z $current ]]; then
+        require_boot "$boot_id"
+        device reverse --no-rebind "tcp:$remote" "tcp:$port" >&2 || fail "cannot bind tcp:$remote without replacing another route"
+    fi
+    routes=$(jq -c --argjson row "$record" 'map(select(.remote_port!=$row.remote_port)) + [$row]' <<<"$routes")
+    save_routes
+    route_report "$(jq -c '[. + {active:true,status:"ok"}]' <<<"$record")"
+}
+
+remove_route() {
+    local remote=$1 record current port
+    check_port "$remote"
+    load_routes
+    record=$(jq -ce --argjson r "$remote" '.[] | select(.remote_port==$r)' <<<"$routes") ||
+        fail "route tcp:$remote is not owned"
+    require_boot "$2"
+    [[ $(jq -r '.boot_id' <<<"$record") == "$boot_id" ]] || fail "boot changed since route was recorded"
+    read_mappings || fail "cannot list reverse mappings"
+    current=$(destination "$remote")
+    port=$(jq -r '.local_port' <<<"$record")
+    if [[ -n $current ]]; then
+        [[ $current == "tcp:$port" ]] || fail "route conflict: tcp:$remote now maps to $current"
+        require_boot "$boot_id"
+        device reverse --remove "tcp:$remote" >&2
+    fi
+    routes=$(jq -c --argjson r "$remote" 'map(select(.remote_port!=$r))' <<<"$routes")
+    save_routes
+    route_report "$(jq -c '[. + {active:false,status:"removed"}]' <<<"$record")"
+}
+
+# Liveness and recovery report the same ownership checks. Only recovery
+# may fill a missing mapping, and only after checking every recorded boot.
+inspect_routes() {
+    local action=$1 available=false remote port current status reason conflict rows recorded
+    if [[ $routes == '[]' ]]; then echo '[]'; return; fi
+    if [[ $state == ready || $state == adb_ready ]] && read_mappings; then available=true; fi
+    rows=$(jq -r '.[] | [.remote_port,.local_port,.boot_id] | @tsv' <<<"$routes")
+    while read -r remote port recorded; do
+        status=blocked
+        conflict=
+        reason=
+        current=$(destination "$remote")
+        if [[ $available == false ]]; then
+            reason="reverse mappings unavailable"
+        elif [[ $recorded != "$boot_id" ]]; then
+            reason="boot changed"
+        elif [[ $current == "tcp:$port" ]]; then
+            status=ok
+        elif [[ -n $current ]]; then
+            conflict="tcp:$remote maps to $current"
+            reason=$conflict
+        elif [[ $action == liveness ]]; then
+            reason="route missing"
+        else
+            # The emulator can reboot independently of the helper's lock.
+            require_boot "$recorded" </dev/null
+            if device reverse --no-rebind "tcp:$remote" "tcp:$port" </dev/null >&2; then
+                status=restored
+            else
+                reason="adb reverse --no-rebind failed for tcp:$remote"
+            fi
+        fi
+        jq -cn --arg status "$status" --arg reason "$reason" --arg conflict "$conflict" \
+            '{active:($status!="blocked"),status:$status}
+             + (if $reason!="" then {reason:$reason} else {} end)
+             + (if $conflict!="" then {conflict:$conflict} else {} end)'
+    done <<<"$rows" | jq -cs --argjson routes "$routes" \
+        '[range(length) as $i | $routes[$i] + .[$i]]'
+}
+
+stop_routes() {
+    local rows remote port
+    load_routes
+    [[ -n $boot_id && $routes != '[]' ]] || return 0
+    rows=$(jq -r --arg boot "$boot_id" '.[] | select(.boot_id==$boot) | [.remote_port,.local_port] | @tsv' <<<"$routes")
+    [[ -n $rows ]] || return 0
+    while read -r remote port; do
+        read_mappings || fail "cannot list reverse mappings"
+        if [[ $(destination "$remote") == "tcp:$port" ]]; then
+            device reverse --remove "tcp:$remote" >&2
+        fi
+    done <<<"$rows"
+}
+
+recover() {
+    local report running=false restarted=false
+    require_boot "$1"
+    require_route_boot
+    report=$(inspect_routes recover)
+    require_boot "$boot_id"
+    restore_app
+    if ! bridge_running && [[ -x $bridge ]]; then
+        start_bridge
+        restarted=true
+    fi
+    if bridge_running; then running=true; fi
+    publish
+    route_report "$report" | jq --argjson running "$running" --argjson restarted "$restarted" \
+        '. + {bridge_running:$running,bridge_restarted:$restarted}'
+}
+
+foreground() {
+    local dump service
+    for service in activity window; do
+        if [[ $service == activity ]]; then
+            dump=$(device shell dumpsys activity activities) || continue
+        else
+            dump=$(device shell dumpsys window) || continue
+        fi
+        if awk '
+            /[Rr]esumedActivity|mCurrentFocus|mFocusedApp/ &&
+            match($0, /[[:alnum:]_.$]+\/[[:alnum:]_.$]+/) && !found {
+                print substr($0,RSTART,RLENGTH); found=1
+            }
+            END {exit !found}' <<<"$dump"; then return; fi
+    done
+}
+
+liveness() {
+    local controller transport=false boot=false input=false running=false activity='' screen='' report
+    probe liveness
+    read_controller
+    if bridge_running; then running=true; fi
+    if [[ $state == ready || $state == adb_ready ]]; then
+        transport=true
+        if device shell dumpsys input | grep -Ei 'input (manager|reader|dispatcher)' >/dev/null; then input=true; fi
+        activity=$(foreground) || activity=
+    fi
+    if [[ $state == ready ]]; then
+        boot=true
+        # The text device wrapper strips CR bytes and would corrupt a PNG.
+        if screen=$(timeout 10 adb -s "$serial" exec-out screencap -p 9>&- | sha256sum); then
+            screen=${screen%% *}
+            if [[ $screen == e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 ]]; then screen=; fi
+        else
+            screen=
+        fi
+    fi
+    load_routes
+    report=$(inspect_routes liveness)
+    route_report "$report" | jq --arg state "$state" --arg controller "$controller" \
+        --arg now "$(date -u +%FT%TZ)" --argjson transport "$transport" --argjson boot "$boot" \
+        --argjson input "$input" --arg activity "$activity" --arg screen "$screen" --argjson running "$running" \
+        '. + {state:$state,controller:$controller,checked_at:$now,transport_ok:$transport,
+              boot_ok:$boot,input_probe_ok:$input,foreground_activity:$activity,
+              screen_sha256:$screen,bridge_running:$running}'
+}
+
 case ${1:-status} in
+    liveness)
+        liveness
+        exit 0
+        ;;
+    route-add)
+        fence_check
+        add_route "${2:-}" "${3:-}" "${4:-}" "${5:-agent}"
+        exit 0
+        ;;
+    route-remove)
+        fence_check
+        remove_route "${2:-}" "${3:-}"
+        exit 0
+        ;;
+    recover)
+        fence_check
+        recover "${2:-}"
+        exit 0
+        ;;
     fence-check)
         fence_check
         exit 0
@@ -198,6 +452,7 @@ case ${1:-status} in
     stop)
         fence_check
         probe
+        stop_routes
         stop_bridge
         if [[ $state == ready || $state == adb_ready ]]; then
             device emu kill >&2
@@ -212,9 +467,10 @@ case ${1:-status} in
             done
             rm -f "$dir/pid"
         fi
+        rm -f "$routes_file"
         state=stopped
         publish
         ;;
-    *) fail "usage: sw-android-emu.sh start|status|stop|fence-check|agent-device ARGS...|install APK SHA256 [BOOT_ID [JS_REVISION]]" ;;
+    *) fail "usage: sw-android-emu.sh start|status|stop|liveness|recover [BOOT_ID]|route-add REMOTE LOCAL [BOOT_ID [OWNER]]|route-remove REMOTE [BOOT_ID]|fence-check|agent-device ARGS...|install APK SHA256 [BOOT_ID [JS_REVISION]]" ;;
 esac
 cat "$state_file"

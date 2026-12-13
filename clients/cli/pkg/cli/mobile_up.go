@@ -359,6 +359,13 @@ func (m mobileCLI) machine(cmd *cobra.Command, target string) (viewMachine, erro
 	if err != nil {
 		return viewMachine{}, err
 	}
+	// A stale or incomplete provider view cannot confirm either identity or
+	// absence. Older daemons may omit coverage altogether.
+	coverage, covered := view.coverage[provider]
+	if read.Cursor == "" || (!covered && len(read.Coverage) != 0) ||
+		(covered && (coverage.Status != contract.CoverageEntryStatusChecked || coverage.Freshness != contract.CoverageEntryFreshnessCurrent)) {
+		return viewMachine{}, clierror.New("SW_MOBILE_BINDING", "cannot confirm current machine inventory for "+provider)
+	}
 	var matched []viewMachine
 	for _, r := range view.rows {
 		if !strings.Contains(r.Source, "/") && r.ProviderInstance == provider && r.Fleet.Name == name {
