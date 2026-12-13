@@ -213,13 +213,7 @@ pub fn view(page: &ViewPage) -> Result<wire::View, serde_json::Error> {
         Value::Object(members) => members,
         _ => Map::new(),
     };
-    if page.view == "machines"
-        && let Some(rows) = members.get_mut("rows").and_then(Value::as_array_mut)
-    {
-        rows.iter_mut()
-            .filter_map(Value::as_object_mut)
-            .for_each(crate::emulators::project);
-    }
+    crate::emulators::project_page(&page.view, &mut members);
     members.insert("contract_version".into(), json!(wire::CONTRACT_VERSION));
     members.entry("contradictions").or_insert_with(|| json!([]));
     serde_json::from_value(Value::Object(members))
@@ -232,15 +226,7 @@ pub(crate) fn into_view(mut page: ViewPage) -> Result<wire::View, serde_json::Er
     let mut wire = view(&page)?;
     wire.rows = rows
         .into_iter()
-        .map(|row| match row {
-            Value::Object(mut object) => {
-                if page.view == "machines" {
-                    crate::emulators::project(&mut object);
-                }
-                Ok(object)
-            }
-            other => serde_json::from_value(other),
-        })
+        .map(|row| crate::emulators::project_row(&page.view, row))
         .collect::<Result<_, _>>()?;
     Ok(wire)
 }
@@ -805,19 +791,6 @@ mod tests {
             json!(into_view(page.clone()).expect("owned view")),
             json!(view(&page).expect("borrowed view"))
         );
-        let device = json!({"id":"emu-1", "platform":"android", "serial":"emulator-5554",
-            "boot_id":"boot-id", "state":"ready", "headless":true, "controller":"idle", "adb_port":5555});
-        page.rows[0]["current"] =
-            json!({"machine":"boat/a", "metadata":{"sw.emulators":json!([device]).to_string()}});
-        page.rows[1]["current"] = json!({"machine":"boat/b", "emulators":[device]});
-        let projected = into_view(page.clone()).expect("owned machines");
-        assert_eq!(
-            json!(projected),
-            json!(view(&page).expect("borrowed machines"))
-        );
-        for row in projected.rows {
-            assert_eq!(row["current"]["emulators"], json!([device]));
-        }
         page.rows.push(json!(42));
         assert!(into_view(page).is_err());
     }

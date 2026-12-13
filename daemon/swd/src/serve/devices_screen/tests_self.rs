@@ -503,3 +503,28 @@ async fn reciprocal_screen_stops_can_cross_without_blocking_the_host() {
     coord.acknowledge_screen_cleanup(&view);
     assert!(coord.active_viewed_screen.lock().unwrap().is_none());
 }
+
+#[test]
+fn offer_has_candidates_skips_empty_and_keeps_non_empty_or_malformed() {
+    assert!(!super::offer_has_candidates(&json!({})));
+    assert!(!super::offer_has_candidates(&json!({
+        "control_candidates": [],
+        "media_candidates": [],
+    })));
+    assert!(!super::offer_has_candidates(&json!({
+        "control_candidates": null,
+        "media_candidates": [],
+    })));
+    assert!(super::offer_has_candidates(&json!({
+        "control_candidates": [{ "addr": "100.64.0.2:41000", "kind": "tailscale" }],
+        "media_candidates": [],
+    })));
+    assert!(super::offer_has_candidates(&json!({
+        "control_candidates": [],
+        "media_candidates": [{ "addr": "100.64.0.2:41001", "kind": "tailscale" }],
+    })));
+    assert!(super::offer_has_candidates(&json!({
+        "control_candidates": "malformed",
+        "media_candidates": [],
+    })));
+}

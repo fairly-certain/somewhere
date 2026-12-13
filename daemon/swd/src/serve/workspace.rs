@@ -129,3 +129,42 @@ pub(super) fn serving(
         None => transport,
     }
 }
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "packs sw_family_machines::Settings out of serve.rs"
+)]
+pub(super) fn machine_settings(
+    config: &sw_config::Config,
+    managed_guests: std::collections::BTreeSet<sw_compute::InstanceId>,
+    idle_probe: std::collections::BTreeSet<sw_compute::InstanceId>,
+    programs: std::collections::BTreeMap<sw_compute::InstanceId, sw_family_machines::Program>,
+    profiles: std::collections::BTreeMap<sw_compute::InstanceId, sw_family_machines::GuestProfile>,
+    brokered: Option<&Arc<crate::access::Brokered>>,
+    brokering: bool,
+    terminals: Arc<crate::terminal::TerminalHub>,
+    forwards: Arc<crate::forward::TcpForwarder>,
+    runner: Arc<dyn sw_compute::ProcessRunner>,
+) -> Result<sw_family_machines::Settings, sw_config::ConfigError> {
+    Ok(sw_family_machines::Settings {
+        host: config
+            .fleet
+            .local_name
+            .clone()
+            .unwrap_or_else(crate::config::short_host_name),
+        idle_timeout: config.machines.idle_timeout()?,
+        managed_guests,
+        idle_probe,
+        programs,
+        profiles,
+        channels: brokered
+            .filter(|_| brokering)
+            .map(|b| Arc::new(b.dirs.clone()) as _),
+        terminals: Some(terminals),
+        forwarder: Some(forwards),
+        resizer: Some(Arc::new(crate::machine_host::HostResizer::new(
+            runner,
+            std::collections::BTreeSet::from(["base".to_owned()]),
+        ))),
+    })
+}

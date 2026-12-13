@@ -67,13 +67,14 @@ pub use devices::{
     SCOPE_DIAGNOSTICS_READ, ScreenStartParams, SeatAttachment, is_diagnostic_delegation_ceiling,
 };
 pub use devices_seat::seat_redeem_app;
+pub use emulators::ForwardBindings;
 pub use fast::{FastAnswer, FastCall, FastReads};
 pub use guard::{Caller, Connection, Owner, Peer, RemoteClient};
 pub use host_tailscale::HostTailscale;
 pub use preview::{PreviewUrlAnswer, PreviewUrls};
 pub use remote_client::{RemoteClientEvidence, remote_client_app, serve_remote_tcp};
 pub use routes::{Api, ROUTES};
-pub use server::{Fleet, ForwardBindings, Readiness, Transport, VIEWS, app, heartbeat_at, serve};
+pub use server::{Fleet, Readiness, Transport, VIEWS, app, heartbeat_at, serve};
 pub use stream::StreamConfig;
 pub use stream_metrics::{LoadMetrics, MAX_LAG_BYTES, StreamMetrics};
 pub use terminal::{TerminalHost, TerminalStream};

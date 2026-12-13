@@ -36,7 +36,7 @@ pub struct Transport {
     /// reach it reads where to look from the last answer rather than assuming a path.
     log: Option<std::path::PathBuf>,
     fleet: Option<Arc<dyn Fleet>>,
-    forwards: Option<Arc<dyn ForwardBindings>>,
+    pub(crate) forwards: Option<Arc<dyn crate::ForwardBindings>>,
     readiness: Option<Arc<dyn Readiness>>,
     terminals: Option<Arc<dyn TerminalHost>>,
     pub(crate) fast: Option<Arc<dyn crate::fast::FastReads>>,
@@ -45,12 +45,6 @@ pub struct Transport {
     pub(crate) host_tailscale: Option<Arc<dyn crate::host_tailscale::HostTailscale>>,
     pub(crate) allowed_contexts: crate::context::AllowedContexts,
     pub(crate) client_devices: Option<Arc<dyn crate::client_devices::ClientDevices>>,
-}
-
-/// Live loopback bindings. The operation receipt is only written once the listener closes.
-pub trait ForwardBindings: Send + Sync + std::fmt::Debug {
-    /// Address and whether the upstream accepts raw TCP.
-    fn binding(&self, id: OperationId) -> Option<(std::net::SocketAddr, bool)>;
 }
 
 /// The other daemons this daemon knows, as rows of its `daemon` View: the federation's
@@ -109,12 +103,6 @@ impl Transport {
             allowed_contexts: crate::context::AllowedContexts::default(),
             client_devices: None,
         }
-    }
-
-    #[must_use]
-    pub fn with_forwards(mut self, forwards: Arc<dyn ForwardBindings>) -> Self {
-        self.forwards = Some(forwards);
-        self
     }
 
     /// The routes naming `log` as the daemon's log in its daemon View.
@@ -517,17 +505,8 @@ impl Api for Transport {
             Err(refusal) => return refuse!(GetOperationResponse, refusal),
         };
         match self.read(id, &caller.context, hydrate_max_bytes).await {
-            Ok(mut wire) => {
-                // A loopback address belongs to this host only. Never advertise it through a peer.
-                if caller.remote_client.is_none()
-                    && !wire.cancel_requested
-                    && let Some((addr, tcp)) = self.forwards.as_ref().and_then(|f| f.binding(id))
-                {
-                    wire.result.insert("listen_host".into(), json!(addr.ip()));
-                    wire.result.insert("listen_port".into(), json!(addr.port()));
-                    wire.result.insert("raw_tcp".into(), json!(tcp));
-                }
-                GetOperationResponse::Status200(Box::new(wire))
+            Ok(wire) => {
+                GetOperationResponse::Status200(Box::new(self.with_live_forward(&caller, id, wire)))
             }
             Err(Ok(refusal)) if refusal.reason == kernel_reason::SW_OPERATION_UNKNOWN => {
                 match self.remote(id, &caller.context).await {

@@ -1,6 +1,67 @@
 //! Project emulator observations after the local and federated folds have merged.
 //! Consume the opaque metadata tag so the unvalidated payload never accompanies the row.
-use serde_json::{Map, Value};
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use serde_json::{Map, Value, json};
+use sw_contract as wire;
+use sw_kernel::OperationId;
+
+use crate::guard::Caller;
+
+/// Live loopback bindings. The operation receipt is only written once the listener closes.
+pub trait ForwardBindings: Send + Sync + std::fmt::Debug {
+    /// Address and whether the upstream accepts raw TCP.
+    fn binding(&self, id: OperationId) -> Option<(SocketAddr, bool)>;
+}
+
+impl crate::Transport {
+    #[must_use]
+    pub fn with_forwards(mut self, forwards: Arc<dyn ForwardBindings>) -> Self {
+        self.forwards = Some(forwards);
+        self
+    }
+
+    pub(crate) fn with_live_forward(
+        &self,
+        caller: &Caller,
+        id: OperationId,
+        mut wire: wire::Operation,
+    ) -> wire::Operation {
+        // A loopback address belongs to this host only. Never advertise it through a peer.
+        if caller.remote_client.is_none()
+            && !wire.cancel_requested
+            && let Some((addr, tcp)) = self.forwards.as_ref().and_then(|f| f.binding(id))
+        {
+            wire.result.insert("listen_host".into(), json!(addr.ip()));
+            wire.result.insert("listen_port".into(), json!(addr.port()));
+            wire.result.insert("raw_tcp".into(), json!(tcp));
+        }
+        wire
+    }
+}
+
+pub(crate) fn project_row(view: &str, row: Value) -> Result<Map<String, Value>, serde_json::Error> {
+    match row {
+        Value::Object(mut object) => {
+            if view == "machines" {
+                project(&mut object);
+            }
+            Ok(object)
+        }
+        other => serde_json::from_value(other),
+    }
+}
+
+pub(crate) fn project_page(view: &str, members: &mut Map<String, Value>) {
+    if view == "machines"
+        && let Some(rows) = members.get_mut("rows").and_then(Value::as_array_mut)
+    {
+        rows.iter_mut()
+            .filter_map(Value::as_object_mut)
+            .for_each(project);
+    }
+}
 
 pub(crate) fn project(row: &mut Map<String, Value>) {
     for slot in ["current", "previous"] {
@@ -176,5 +237,43 @@ mod tests {
         let mut row = json!({"key":"a","current":{"machine":"boat/a","metadata":{"sw.emulators":json!([booting]).to_string()}}});
         project(row.as_object_mut().unwrap());
         assert_eq!(row["current"]["emulators"], json!([booting]));
+    }
+
+    #[test]
+    fn machines_view_mapping_projects_local_and_peer_emulators() {
+        let spec = sw_kernel::FoldSpec {
+            view: "machines".into(),
+            key: "/key".into(),
+            replace: true,
+            stale_seconds: None,
+            unavailable_seconds: None,
+        };
+        let cursor = sw_kernel::Cursor {
+            authority: sw_kernel::DaemonId::from_parts(jiff::Timestamp::UNIX_EPOCH, 1),
+            epoch: sw_kernel::Epoch::new(1),
+            seq: sw_kernel::Seq::ZERO,
+        };
+        let mut page = sw_kernel::KeyedLatest::<String, Value>::new(spec.spec())
+            .view(
+                &spec,
+                cursor,
+                sw_kernel::Budget::default(),
+                0,
+                jiff::Timestamp::UNIX_EPOCH,
+            )
+            .expect("a page");
+        let device = emulator();
+        page.rows = vec![
+            json!({"key": "a", "current": {"machine": "boat/a", "metadata": {"sw.emulators": json!([device]).to_string()}}}),
+            json!({"key": "b", "current": {"machine": "boat/b", "emulators": [device]}}),
+        ];
+        let projected = crate::mapping::into_view(page.clone()).expect("owned machines");
+        assert_eq!(
+            json!(projected),
+            json!(crate::mapping::view(&page).expect("borrowed machines"))
+        );
+        for row in projected.rows {
+            assert_eq!(row["current"]["emulators"], json!([device]));
+        }
     }
 }

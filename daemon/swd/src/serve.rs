@@ -430,28 +430,18 @@ fn compose(
     });
     let terminals = Arc::new(crate::terminal::TerminalHub::new());
     let forwards = Arc::new(crate::forward::TcpForwarder::new(clock.clone()));
-    let settings = sw_family_machines::Settings {
-        host: config
-            .fleet
-            .local_name
-            .clone()
-            .unwrap_or_else(crate::config::short_host_name),
-        idle_timeout: config.machines.idle_timeout()?,
-        managed_guests: managed_guests.clone(),
+    let settings = workspace::machine_settings(
+        config,
+        managed_guests.clone(),
         idle_probe,
         programs,
         profiles,
-        channels: brokered
-            .as_ref()
-            .filter(|_| brokering)
-            .map(|b| Arc::new(b.dirs.clone()) as _),
-        terminals: Some(terminals.clone()),
-        forwarder: Some(forwards.clone()),
-        resizer: Some(Arc::new(crate::machine_host::HostResizer::new(
-            runner.clone(),
-            std::collections::BTreeSet::from(["base".to_owned()]),
-        ))),
-    };
+        brokered.as_ref(),
+        brokering,
+        terminals.clone(),
+        forwards.clone(),
+        runner.clone(),
+    )?;
     let machine_ctx = crate::contexts::machine_context_options(config_path, config);
     let guest_upgrade =
         extras.guest_upgrade_options(crate::contexts::machine_guest_upgrade_options());
