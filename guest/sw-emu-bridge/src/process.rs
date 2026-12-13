@@ -1,7 +1,7 @@
 //! The bridge owns its long-running children. Short simulator commands
 //! must also finish if CoreSimulator or the input driver stops responding.
 use std::io::{self, Read};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::thread;
 use std::time::Duration;
 
@@ -15,6 +15,24 @@ pub(crate) fn command(name: &str) -> Command {
     cmd
 }
 
+fn wait(child: &mut Child) -> io::Result<ExitStatus> {
+    for _ in 0..800 {
+        if let Some(status) = child.try_wait()? {
+            return Ok(status);
+        }
+        thread::park_timeout(Duration::from_millis(10));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    Err(io::ErrorKind::TimedOut.into())
+}
+
+// No output pipe for commands whose descendants might outlive them and
+// keep the reader alive, particularly during control-fence cleanup.
+pub(crate) fn status(cmd: &mut Command) -> io::Result<ExitStatus> {
+    wait(&mut cmd.stdout(Stdio::null()).stderr(Stdio::null()).spawn()?)
+}
+
 pub(crate) fn output(cmd: &mut Command) -> io::Result<Vec<u8>> {
     let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
     let pipe = child.stdout.take().expect("piped");
@@ -24,17 +42,9 @@ pub(crate) fn output(cmd: &mut Command) -> io::Result<Vec<u8>> {
             pipe.take(16 * 1024 * 1024).read_to_end(&mut data)?;
             Ok(data)
         });
-        for _ in 0..800 {
-            if let Some(status) = child.try_wait()? {
-                if !status.success() {
-                    return Err(io::Error::other("simulator command failed"));
-                }
-                return reader.join().expect("output reader");
-            }
-            thread::park_timeout(Duration::from_millis(10));
+        if !wait(&mut child)?.success() {
+            return Err(io::Error::other("simulator command failed"));
         }
-        let _ = child.kill();
-        let _ = child.wait();
-        Err(io::ErrorKind::TimedOut.into())
+        reader.join().expect("output reader")
     })
 }

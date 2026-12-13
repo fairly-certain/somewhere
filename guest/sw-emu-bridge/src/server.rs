@@ -23,7 +23,7 @@ struct Bridge<'s> {
 
 enum Sink {
     Device(scrcpy::Server),
-    Simulator,
+    Simulator(ios::Session),
     Test(File),
 }
 
@@ -34,13 +34,21 @@ struct Control {
     fence: Fence,
 }
 
+impl Drop for Control {
+    fn drop(&mut self) {
+        if let Sink::Simulator(session) = &self.sink {
+            session.close(&self.fence);
+        }
+    }
+}
+
 impl Control {
     fn send(&mut self, input: Input, display: Display) -> io::Result<()> {
         self.fence.valid()?;
         let w: &mut dyn Write = match &mut self.sink {
             Sink::Device(server) => &mut server.socket,
             Sink::Test(file) => file,
-            Sink::Simulator => return ios::inject(&self.fence, input, display),
+            Sink::Simulator(session) => return session.inject(&self.fence, input, display),
         };
         scrcpy::inject(w, input, display)
     }
@@ -55,7 +63,7 @@ impl<'s> Bridge<'s> {
         let sink = if let Some(test) = &self.synthetic {
             Sink::Test(test.input.try_clone().map_err(|_| Status::Unavailable)?)
         } else if self.guest.platform == "ios" {
-            Sink::Simulator
+            Sink::Simulator(ios::Session::Unbound)
         } else {
             Sink::Device(
                 scrcpy::Server::start(&self.guest.serial, true, &req.boot)

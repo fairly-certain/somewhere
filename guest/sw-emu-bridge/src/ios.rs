@@ -1,7 +1,7 @@
 //! Headless CoreSimulator capture. One persistent encoder per shared video.
-use crate::fence::{Fence, Guest};
+use crate::fence::Guest;
 use crate::process::{command, output};
-use crate::protocol::{Display, Input, Request, invalid};
+use crate::protocol::{Display, Request, invalid};
 use serde_json::Value;
 use std::env;
 use std::io::{self, Write};
@@ -10,6 +10,9 @@ use std::process::{Child, ChildStdout, Stdio};
 use std::sync::mpsc::Receiver;
 use std::thread::{Scope, ScopedJoinHandle};
 use std::time::Duration;
+
+mod input;
+pub(crate) use input::Session;
 
 pub(crate) fn valid_udid(id: &str) -> bool {
     id.len() == 36
@@ -55,39 +58,6 @@ pub(crate) fn has_input() -> bool {
                 .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
         })
     })
-}
-
-pub(crate) fn inject(fence: &Fence, input: Input, display: Display) -> io::Result<()> {
-    let serial = fence.check_ios_boot()?;
-    let mut cmd = command("agent-device");
-    cmd.args(["--platform", "ios", "--udid", serial]);
-    match input {
-        Input::Touch(0, x, y) => {
-            let pixel =
-                |v: u16, size: u16| (u32::from(v) * u32::from(size - 1) / 65535).to_string();
-            cmd.args(["press", &pixel(x, display.width), &pixel(y, display.height)]);
-        }
-        Input::Key(0, 3) => {
-            cmd.arg("home");
-        }
-        Input::Key(0, 4 | 111) => {
-            cmd.args(["keyboard", "dismiss"]);
-        }
-        Input::Key(0, 66) => {
-            cmd.args(["keyboard", "enter"]);
-        }
-        Input::Key(0, 67) => {
-            cmd.args(["type", "\u{8}"]);
-        }
-        Input::Text(text) => {
-            // Keep leading dashes in the payload, never in the tool's options.
-            cmd.args(["type", "--", &text]);
-        }
-        // A press includes release. Ignore moves, key-up and unmapped keys.
-        _ => return Ok(()),
-    }
-    output(&mut cmd)?;
-    Ok(())
 }
 
 fn screenshot(dir: &std::path::Path, serial: &str) -> io::Result<Vec<u8>> {
