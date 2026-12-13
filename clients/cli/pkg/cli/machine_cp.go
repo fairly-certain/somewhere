@@ -242,7 +242,7 @@ func pullFileViaDaemonExec(ctx context.Context, access daemonAccess, localHost, 
 	}
 	sum := sha256.Sum256(decoded)
 	gotSHA := hex.EncodeToString(sum[:])
-	if wantSHA != "" && gotSHA != wantSHA {
+	if gotSHA != wantSHA {
 		return 0, "", clierror.New("SW_CP_CHECKSUM_MISMATCH", fmt.Sprintf("downloaded file checksum mismatch: got %s want %s", gotSHA, wantSHA))
 	}
 	if err := atomicfile.Write(localPath, decoded, 0o644, 0o755); err != nil {

@@ -1,5 +1,22 @@
 # Reference `.somewhere/workloads.yaml` manifest for Android / Gradle mobile repositories.
 # Copy to `.somewhere/workloads.yaml` at your Android repository root.
+#
+# Plan a fresh image from a clean x86_64 Debian/Ubuntu builder with nested KVM,
+# passwordless sudo and first-boot machine ID and SSH host key regeneration.
+# Running the plan accepts the Android SDK licences. The first boot of each
+# clone generates its own Android identity, ADB keys and Quick Boot state.
+#   sw mobile snapshot --instance boat-android-emu --base-instance boat --dry-run
+# Set the profile's from value to the returned new_snapshot and tag it android-emu.
+# The CLI leaves provider configuration unchanged. Check allowance before running.
+#
+# Export local branches or omit --branches to sync tracked and non-ignored files.
+# Check the source for secrets first. Use --apk ./client.apk for a prebuilt app.
+#   sw mobile up --branches main,fix --build-cmd './gradlew :app:assembleDebug -PreactNativeArchitectures=x86_64' --dry-run
+#   sw mobile status --refresh -o json
+#   sw mobile pull-apk --target <instance>/<name> --dest ./dist/
+#   sw mobile down --dry-run
+# Remove --dry-run to apply a plan. Down deletes the selected sandboxes and
+# their guest files. Without --target it deletes the whole worktree group.
 version: 1
 repo_dir: /workspace/android-app
 preserve_paths:
@@ -7,6 +24,30 @@ preserve_paths:
   - build
   - app/build
 workloads:
+  android-debug-apk:
+    description: Build the x86_64 debug client for the Android 15 emulator
+    command: ./gradlew :app:assembleDebug -PreactNativeArchitectures=x86_64
+    memory_mib: 16384
+    tags: [android]
+    shape: long_build
+    estimated_duration_secs: 180
+    artifacts:
+      - app/build/outputs/apk/debug/*.apk
+    pull_dest: ./dist/
+    prefer_remote: true
+
+  # Use a profile tagged android-emu with the sealed Android 15 image and
+  # nested KVM. The guest refuses software emulation without writable /dev/kvm.
+  # For a persistent session use sw mobile up --provider boat-android-emu.
+  android-emu:
+    description: Start the headless sw-android-15 AVD and report Android boot readiness
+    command: /usr/local/bin/sw-android-emu.sh start
+    memory_mib: 8192
+    tags: [android-emu]
+    shape: burst_cpu
+    estimated_duration_secs: 120
+    prefer_remote: true
+
   android-apk:
     description: Build release Android APK with warm Gradle cache and pull back APK artifacts
     command: ./gradlew assembleRelease

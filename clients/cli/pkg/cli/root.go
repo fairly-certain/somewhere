@@ -266,6 +266,7 @@ func NewRootCommand(deps Dependencies) *cobra.Command {
 	// Single visible plumbing group.
 	root.AddCommand(newAdminCommand(options, deps, daemon, info))
 	root.AddCommand(newNetworkCommand(options, daemon))
+	root.AddCommand(newMobileCommand(options, daemon, deps.DevRunner))
 
 	// Standard CLI utilities.
 	root.AddCommand(newVersionCommand(options, info))

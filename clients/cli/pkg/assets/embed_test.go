@@ -36,6 +36,8 @@ func TestProvisionBundleContainsCanonicalEntrypoints(t *testing.T) {
 		"provision-apple.sh",
 		"provision.sh",
 		"refresh-default-repo.sh",
+		"sw-android-emu.sh",
+		"sw-android-provision.sh",
 		"sw-guestd.service",
 		"sw-offload-hook.sh",
 		"sync-agent-tools.py",

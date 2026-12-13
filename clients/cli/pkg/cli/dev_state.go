@@ -422,10 +422,15 @@ func resolveDevDefaultProvider(cmd *cobra.Command, daemon daemonPaths) string {
 	return selectDevDefaultProvider(rows)
 }
 
-func deleteMachineViaDaemon(cmd *cobra.Command, daemon daemonPaths, target string) error {
-	_, err := submitSimpleOperation[map[string]any](cmd, daemon, capability.MachineDeleteV1, map[string]any{
+func deleteMachineViaDaemon(cmd *cobra.Command, daemon daemonPaths, target string, generation ...int64) error {
+	args := map[string]any{
 		"machine": target,
 		"force":   true,
-	})
+	}
+	if len(generation) == 1 {
+		args["instance"], _ = splitTargetProvider(target)
+		args["resource_generation"] = generation[0]
+	}
+	_, err := submitSimpleOperation[map[string]any](cmd, daemon, capability.MachineDeleteV1, args)
 	return err
 }

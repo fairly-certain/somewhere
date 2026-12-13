@@ -1,0 +1,414 @@
+package cli
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path"
+	"path/filepath"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/fairly-certain/somewhere/clients/cli/internal/edgeio"
+	"github.com/fairly-certain/somewhere/clients/cli/internal/reference"
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/capability"
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/clierror"
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/contract"
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/runner"
+	"github.com/spf13/cobra"
+)
+
+type mobileUpFlags struct {
+	provider, prefix, branch, branches, repoDir, apk, build, buildAPK string
+	count                                                             int
+	dry, allowPayg                                                    bool
+}
+
+func (m mobileCLI) upCommand() *cobra.Command {
+	var f mobileUpFlags
+	cmd := &cobra.Command{
+		Use:         "up",
+		Short:       "Launch 1–10 Android 15 sandboxes from a KVM-enabled image",
+		Args:        cobra.NoArgs,
+		Annotations: devCommandAnnotations(),
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			if f.branches != "" && !cmd.Flags().Changed("count") {
+				f.count = len(strings.Split(f.branches, ","))
+			}
+			return m.up(cmd, f)
+		},
+	}
+	flags := cmd.Flags()
+	flags.StringVar(&f.provider, "provider", mobileDefaultProvider, "KVM-enabled Android image instance")
+	flags.IntVar(&f.count, "count", 1, "Sandbox count (defaults to the number of --branches)")
+	flags.StringVar(&f.prefix, "name-prefix", "android", "Lowercase sandbox prefix")
+	flags.StringVar(&f.branch, "branch", "", "Local Git branch to export to every sandbox (default: current worktree)")
+	flags.StringVar(&f.branches, "branches", "", "Comma-separated local branches, one per sandbox")
+	flags.StringVar(&f.repoDir, "repo-dir", "", "Guest checkout path (default: ~/workspace/<repo>)")
+	flags.StringVar(&f.apk, "apk", "", "Prebuilt local APK to upload, verify and install")
+	flags.StringVar(&f.build, "build-cmd", "", "Guest shell command to build and install a debug APK")
+	flags.StringVar(&f.buildAPK, "build-apk", mobileDefaultAPK, "APK produced by --build-cmd, relative to --repo-dir")
+	flags.BoolVar(&f.dry, "dry-run", false, "Print the plan without contacting swd or writing a binding")
+	flags.BoolVar(&f.allowPayg, "allow-payg", false, "Allow a paid or unpriced instance")
+	cmd.MarkFlagsMutuallyExclusive("branch", "branches")
+	cmd.MarkFlagsMutuallyExclusive("apk", "build-cmd")
+	return cmd
+}
+
+func validateMobileProvider(instance string) error {
+	if !mobileProfile.MatchString(instance) {
+		return clierror.New("SW_USAGE", "invalid mobile provider instance: "+instance)
+	}
+	kind, _, _ := strings.Cut(strings.ToLower(instance), "-")
+	switch kind {
+	case "daytona", "modal", "vercel", "e2b", "apple", "direct":
+		return clierror.New("SW_MOBILE_KVM", instance+" cannot supply an isolated x86_64 Android guest with /dev/kvm. Use a KVM-enabled Boat, GCP or local Linux profile.")
+	}
+	return nil
+}
+
+func (m mobileCLI) preflight(cmd *cobra.Command, provider string, allowPayg bool) error {
+	access, err := m.daemon.open(cmd)
+	if err != nil {
+		return err
+	}
+	rows, err := readProviderRows(cmd.Context(), access)
+	if err != nil {
+		return err
+	}
+	for _, row := range rows {
+		if row.Instance != provider {
+			continue
+		}
+		if err := validateMobileProvider(row.Kind); err != nil {
+			return err
+		}
+		switch row.Kind {
+		case "boat", "gcp":
+		default:
+			if row.Tags == nil || !slices.Contains(*row.Tags, "kvm") {
+				return clierror.New("SW_MOBILE_KVM", "provider kind "+row.Kind+" requires a KVM-capable profile tagged kvm")
+			}
+		}
+		if !isStartableProviderRow(row) || isIncludedPoolExhausted(row) {
+			return clierror.New("SW_MOBILE_PROVIDER", "provider is unhealthy or exhausted: "+provider)
+		}
+		if !allowPayg && (row.Economics == nil || (row.Economics.BillingModel != contract.ProviderEconomicsBillingModelLocalFree && row.Economics.BillingModel != contract.ProviderEconomicsBillingModelIncludedPool)) {
+			return clierror.New("SW_MOBILE_PROVIDER", "paid or unpriced instance "+provider+" requires --allow-payg")
+		}
+		return nil
+	}
+	return clierror.New("SW_MOBILE_PROVIDER", "no configured instance "+provider+" in the providers view")
+}
+
+func (f mobileUpFlags) plan(root string) (mobileManifest, error) {
+	st := mobileManifest{Worktree: root}
+	if err := validateMobileProvider(f.provider); err != nil {
+		return st, err
+	}
+	if f.count < 1 || f.count > 10 {
+		return st, clierror.New("SW_USAGE", "--count must be between 1 and 10")
+	}
+	branches := strings.Split(f.branches, ",")
+	if f.branches != "" && len(branches) != f.count {
+		return st, clierror.New("SW_USAGE", "--branches must name exactly one branch per sandbox")
+	}
+	dir := orDefault(f.repoDir, defaultDevRepoDir(root))
+	if (!path.IsAbs(dir) && !strings.HasPrefix(dir, "~/")) || dir == "/" || path.Clean(dir) != dir || !filepath.IsLocal(f.buildAPK) || !strings.HasSuffix(f.buildAPK, ".apk") {
+		return st, clierror.New("SW_USAGE", "use a clean absolute or ~/ guest directory and a relative --build-apk path ending in .apk")
+	}
+	now := time.Now().UTC()
+	nonce := randomUploadNonce()
+	for i := range f.count {
+		branch := strings.TrimSpace(f.branch)
+		if f.branches != "" {
+			branch = strings.TrimSpace(branches[i])
+		}
+		if (f.branch != "" || f.branches != "") && !reference.SafeBranch(branch) {
+			return st, clierror.New("SW_USAGE", "invalid Git branch: "+branch)
+		}
+		name := fmt.Sprintf("%s-swm-%s-%d", f.prefix, nonce, i+1)
+		if !mobileName.MatchString(name) || isDevSandboxName(name) {
+			return st, clierror.New("SW_USAGE", "use a lowercase --name-prefix starting with a letter, up to 35 letters, digits or dashes, outside dev GC prefixes")
+		}
+		apk := path.Join(dir, f.buildAPK)
+		if f.apk != "" {
+			apk = "~/sw-mobile/app.apk"
+		}
+		emu := mobileEmulator{ID: "emu-5554", Platform: "android", Serial: "emulator-5554", Headless: true, State: "booting", Controller: "idle", ADBPort: 5555, UpdatedAt: now}
+		st.Sessions = append(st.Sessions, mobileSession{Target: f.provider + "/" + name, Provider: f.provider, Branch: branch, RepoDir: dir, APKPath: apk, CreatedAt: now, Emulators: []mobileEmulator{emu}})
+	}
+	return st, nil
+}
+
+func (m mobileCLI) up(cmd *cobra.Command, f mobileUpFlags) error {
+	root, gitDir, _, err := resolveGitContext(cmd.Context(), m.runner)
+	if err != nil {
+		return err
+	}
+	plan, err := f.plan(root)
+	if err != nil {
+		return err
+	}
+	file := filepath.Join(gitDir, mobileStateFile)
+	res := mobileResult{mobileManifest: plan, StateFile: file, DryRun: f.dry, Action: "up", Build: f.build != ""}
+	var apk []byte
+	if f.apk != "" {
+		apk, err = os.ReadFile(f.apk)
+		if err != nil {
+			return err
+		}
+		if len(apk) == 0 {
+			return clierror.New("SW_USAGE", "empty APK")
+		}
+		res.APKHash = sha256HexBytes(apk)
+	}
+	if f.dry {
+		return m.render(cmd, res)
+	}
+	unlock, err := flockPath(file + ".lock")
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	st, err := loadMobileManifest(file, root)
+	if err != nil {
+		return err
+	}
+	if len(st.Sessions) > 0 {
+		return clierror.New("SW_MOBILE_BOUND", "run sw mobile down before starting another group in this worktree")
+	}
+	if err = m.preflight(cmd, f.provider, f.allowPayg); err != nil {
+		return err
+	}
+	// A later failure must not strand earlier members. Persist after every
+	// create and removal so a failed cleanup remains visible to mobile down.
+	rollback := func(cause error) error {
+		for i := len(st.Sessions) - 1; i >= 0; i-- {
+			s := st.Sessions[i]
+			if delErr := m.destroy(cmd, s); delErr != nil {
+				cause = errors.Join(cause, fmt.Errorf("cleanup unconfirmed for %s: %w", s.Target, delErr))
+				continue
+			}
+			st.Sessions = slices.Delete(st.Sessions, i, i+1)
+			cause = errors.Join(cause, st.save(file))
+		}
+		return cause
+	}
+	var data []byte
+	for i := range plan.Sessions {
+		s := &plan.Sessions[i]
+		if i == 0 || s.Branch != plan.Sessions[i-1].Branch {
+			data, err = m.archive(cmd, root, s.Branch)
+			if err != nil {
+				return rollback(err)
+			}
+		}
+		s.SourceSHA = sha256HexBytes(data)
+		if err = m.create(cmd, s); err != nil {
+			return rollback(err)
+		}
+		st.Sessions = plan.Sessions[:i+1]
+		if err = st.save(file); err == nil {
+			err = m.prepare(cmd, s, data, apk, f.build)
+		}
+		if err != nil {
+			return rollback(fmt.Errorf("setting up %s: %w", s.Target, err))
+		}
+		if err = st.save(file); err != nil {
+			return rollback(err)
+		}
+	}
+	return m.render(cmd, res)
+}
+
+// Branch exports never check out files over the user's working tree. Uncommitted
+// work includes untracked files unless ignored. Use the same Git pathspecs
+// for both, excluding common Android signing and local credential files.
+func (m mobileCLI) archive(cmd *cobra.Command, root, branch string) ([]byte, error) {
+	paths := []string{"--", "."}
+	for _, name := range []string{"*.jks", "*.keystore", "local.properties", ".env", ".env.*", ".npmrc", ".netrc", ".git-credentials"} {
+		paths = append(paths, ":(exclude,glob)**/"+name)
+	}
+	if branch != "" {
+		result, err := m.runner.Run(cmd.Context(), runner.Command{Name: "git", Dir: root, Args: append([]string{"archive", "--format=tar.gz", "refs/heads/" + branch}, paths...)})
+		if err != nil {
+			return nil, fmt.Errorf("export local branch %s: %w", branch, err)
+		}
+		return result.Stdout, nil
+	}
+	result, err := m.runner.Run(cmd.Context(), runner.Command{Name: "git", Dir: root, Args: append([]string{"ls-files", "-z", "--cached", "--others", "--exclude-standard"}, paths...)})
+	if err != nil {
+		return nil, fmt.Errorf("list mobile sources: %w", err)
+	}
+	var files []string
+	for rel := range strings.SplitSeq(string(result.Stdout), "\x00") {
+		if rel == "" {
+			continue
+		}
+		if strings.TrimSpace(rel) != rel {
+			return nil, fmt.Errorf("cannot safely archive filename %q", rel)
+		}
+		info, statErr := os.Lstat(filepath.Join(root, rel))
+		if errors.Is(statErr, os.ErrNotExist) {
+			continue
+		}
+		if statErr != nil {
+			return nil, statErr
+		}
+		if !info.IsDir() {
+			files = append(files, rel)
+		}
+	}
+	if len(files) == 0 {
+		return nil, clierror.New("SW_MOBILE_SYNC", "no files to sync from "+root)
+	}
+	var buf bytes.Buffer
+	if _, err := edgeio.PackFiles(&buf, root, files); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+func (m mobileCLI) create(cmd *cobra.Command, s *mobileSession) error {
+	_, err := submitSimpleOperation[map[string]any](cmd, m.daemon, capability.MachineCreateV1, map[string]any{
+		"machine": s.Target, "instance": s.Provider, "no_credentials": true,
+	})
+	if err != nil {
+		return fmt.Errorf("creating %s (check the operation before retrying): %w", s.Target, err)
+	}
+	row, err := m.machine(cmd, s.Target)
+	if err != nil {
+		return fmt.Errorf("created %s but cannot verify its identity, inspect before cleanup: %w", s.Target, err)
+	}
+	s.ResourceID, s.ExternalID, s.Generation = row.Resource.ID, row.ExternalID, row.Resource.Generation
+	return nil
+}
+
+func (m mobileCLI) machine(cmd *cobra.Command, target string) (viewMachine, error) {
+	access, err := m.daemon.open(cmd)
+	if err != nil {
+		return viewMachine{}, err
+	}
+	provider, name := splitTargetProvider(target)
+	read, err := access.client.viewWithArgs(cmd.Context(), "machines", map[string]string{"machine": name, "max_age": "0", "wait": "15"})
+	if err != nil {
+		return viewMachine{}, err
+	}
+	view, err := newMachinesView(read, nil, nil)
+	if err != nil {
+		return viewMachine{}, err
+	}
+	row, err := view.resolve(target, "", localHostName(m.options.config))
+	if err != nil {
+		return row, err
+	}
+	if row.ProviderInstance != provider || row.Resource.ID == "" || row.Fleet.Name != name || (row.OwnerFreshness != "" && row.OwnerFreshness != "current") {
+		return row, clierror.New("SW_MOBILE_BINDING", "unverified machine identity for "+target)
+	}
+	return row, nil
+}
+
+func (m mobileCLI) checkBinding(cmd *cobra.Command, s mobileSession) error {
+	row, err := m.machine(cmd, s.Target)
+	if err != nil {
+		return err
+	}
+	if row.Resource.ID != s.ResourceID || row.ExternalID != s.ExternalID || row.Resource.Generation != s.Generation {
+		return clierror.New("SW_MOBILE_BINDING", "machine identity or generation changed for "+s.Target)
+	}
+	return nil
+}
+
+func (m mobileCLI) destroy(cmd *cobra.Command, s mobileSession) error {
+	if err := m.checkBinding(cmd, s); err != nil {
+		return err
+	}
+	return deleteMachineViaDaemon(cmd, m.daemon, s.Target, s.Generation)
+}
+
+func (m mobileCLI) exec(cmd *cobra.Command, target string, args ...string) (string, error) {
+	access, err := m.daemon.open(cmd)
+	if err != nil {
+		return "", err
+	}
+	out, err := runDaemonExec(cmd.Context(), access, daemonExecRequest{Machine: target, LocalHost: localHostName(m.options.config), Argv: args, TimeoutSeconds: 1800})
+	if err != nil {
+		return "", err
+	}
+	if out.Status != 0 {
+		return "", clierror.New("SW_MOBILE_GUEST", fmt.Sprintf("%s exited %d: %s", target, out.Status, strings.TrimSpace(out.Stderr)))
+	}
+	return strings.TrimSpace(out.Stdout), nil
+}
+
+func (m mobileCLI) upload(cmd *cobra.Command, target, dst string, data []byte) error {
+	access, err := m.daemon.open(cmd)
+	if err != nil {
+		return err
+	}
+	return pushFileBytesViaDaemonExec(cmd.Context(), access, localHostName(m.options.config), target, data, dst, 0o600, sha256HexBytes(data), 0)
+}
+
+func (m mobileCLI) emulator(cmd *cobra.Command, target, action string, args ...string) (mobileEmulator, error) {
+	var rows []mobileEmulator
+	argv := append([]string{mobileHelper, action}, args...)
+	out, err := m.exec(cmd, target, argv...)
+	if err != nil {
+		return mobileEmulator{}, err
+	}
+	if err = json.Unmarshal([]byte(out), &rows); err != nil || len(rows) != 1 {
+		return mobileEmulator{}, clierror.New("SW_MOBILE_GUEST", "expected one emulator on "+target)
+	}
+	e := rows[0]
+	if e.Platform != "android" || e.Serial != "emulator-5554" || e.ID != "emu-5554" || !e.Headless || e.ADBPort != 5555 || e.UpdatedAt.IsZero() ||
+		!slices.Contains([]string{"ready", "booting", "adb_ready", "degraded", "stopped"}, e.State) || !slices.Contains([]string{"agent", "idle", "human"}, e.Controller) ||
+		(e.State == "ready" && e.BootID == "") || (action != "status" && e.State != "ready") {
+		return e, clierror.New("SW_MOBILE_GUEST", "invalid emulator identity or readiness on "+target)
+	}
+	return e, nil
+}
+
+func (m mobileCLI) prepare(cmd *cobra.Command, s *mobileSession, data, apk []byte, build string) error {
+	e, err := m.emulator(cmd, s.Target, "start")
+	if err != nil {
+		return err
+	}
+	s.Emulators[0] = e
+	if err = m.upload(cmd, s.Target, "~/sw-mobile/source.tar.gz", data); err != nil {
+		return err
+	}
+	script := "set -euo pipefail\nsource /etc/profile.d/sw-android.sh\nmkdir -p " + shellQuoteRemotePath(s.RepoDir) + "\ncd " + shellQuoteRemotePath(s.RepoDir) + `
+tar -xzf "$HOME/sw-mobile/source.tar.gz"
+rm "$HOME/sw-mobile/source.tar.gz"
+` + build
+	if _, err = m.exec(cmd, s.Target, "bash", "-c", script); err != nil {
+		return err
+	}
+	if build == "" && len(apk) == 0 {
+		return nil
+	}
+	digest := sha256HexBytes(apk)
+	if len(apk) > 0 {
+		if err = m.upload(cmd, s.Target, s.APKPath, apk); err != nil {
+			return err
+		}
+	} else {
+		digest, err = m.exec(cmd, s.Target, "bash", "-o", "pipefail", "-c", "sha256sum < "+shellQuoteRemotePath(s.APKPath)+" | cut -d ' ' -f1")
+		if err != nil {
+			return err
+		}
+	}
+	installed, err := m.emulator(cmd, s.Target, "install", s.APKPath, digest, e.BootID)
+	if err != nil {
+		return err
+	}
+	if installed.BootID != e.BootID || installed.APKHash != digest || installed.AppPackage == "" {
+		return clierror.New("SW_MOBILE_APK", "installed APK digest, package or boot ID mismatch")
+	}
+	s.Emulators[0] = installed
+	return nil
+}
