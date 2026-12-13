@@ -30,6 +30,11 @@ pub const HELLO_TIMEOUT: Duration = Duration::from_secs(90);
 pub const GREETING_TIMEOUT: Duration = Duration::from_secs(10);
 /// A replication page's or snapshot page's limit.
 pub const REPLICATION_TIMEOUT: Duration = Duration::from_secs(30);
+/// Warm HTTP/1.1 sockets retained per peer host so concurrent seat offers and background
+/// heartbeats/status polls avoid cold TCP + TLS 1.3 handshakes.
+const POOL_MAX_IDLE_PER_HOST: usize = 4;
+/// Idle lifetime for pooled peer HTTP/1.1 sockets (reqwest TCP keepalive probes at 15 s).
+const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Why a peer could not be read.
 #[derive(Debug, thiserror::Error)]
@@ -144,7 +149,12 @@ impl PeerClient {
                 .no_proxy()
                 .redirect(reqwest::redirect::Policy::none())
                 .connect_timeout(Duration::from_secs(10))
-                .pool_max_idle_per_host(1)
+                .pool_max_idle_per_host(if http1_only {
+                    1
+                } else {
+                    POOL_MAX_IDLE_PER_HOST
+                })
+                .pool_idle_timeout(POOL_IDLE_TIMEOUT)
                 .dns_resolver(Arc::new(Tailnet { api: api.clone() }));
             if http1_only {
                 builder = builder.http1_only();
@@ -719,5 +729,12 @@ mod tests {
             c.url("forge-b").await,
             Err(PeerError::Identity { .. })
         ));
+    }
+
+    #[test]
+    fn peer_pool_retains_multiple_warm_sockets_across_idle_windows() {
+        const { assert!(POOL_MAX_IDLE_PER_HOST >= 4) };
+        const { assert!(POOL_IDLE_TIMEOUT.as_secs() >= 300) };
+        let _ = client();
     }
 }

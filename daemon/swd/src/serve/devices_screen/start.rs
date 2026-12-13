@@ -165,8 +165,11 @@ impl Coordinator {
         let session_id = &pending.link.session_id;
         let peer_label = peer_display_name(target);
         let exchange = async {
-            let peer_answer = reply.await?;
-            let more = self.federation.peer_tailscale_ips(target).await;
+            // Overlap the local tailscaled peer-IP lookup with the remote HTTPS offer RTT;
+            // `try_join!` cancels the lookup immediately if the offer fails.
+            let peer_ips = self.federation.peer_tailscale_ips(target);
+            let (peer_answer, more) =
+                tokio::try_join!(reply, async move { Ok::<_, EffectError>(peer_ips.await) },)?;
             let verified_ts_ips = sanitize::merge_ips(Some(peer_answer.remote_ip), more);
             let mut answer = peer_answer.answer;
             sanitize::validate_screen_answer(

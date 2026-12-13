@@ -26,6 +26,20 @@ fn same_cleanup(left: &ViewedScreenLink, right: &ViewedScreenLink) -> bool {
     left.daemon == right.daemon && left.session_id == right.session_id
 }
 
+/// Whether `offer` carries any `control_candidates` or `media_candidates` (or non-array
+/// malformed values) that need Tailscale peer-IP allowlist resolution before validation.
+/// Standard `viewer_dials_host` offers carry empty arrays, so skipping the local `tailscaled`
+/// full-status lookup avoids a serial LocalAPI round-trip on the receiving host.
+pub(super) fn offer_has_candidates(offer: &Value) -> bool {
+    ["control_candidates", "media_candidates"]
+        .into_iter()
+        .any(|key| match offer.get(key) {
+            None | Some(Value::Null) => false,
+            Some(Value::Array(items)) => !items.is_empty(),
+            Some(_) => true,
+        })
+}
+
 impl Coordinator {
     pub(super) async fn stop_agent_screen_best_effort(&self, session_id: &str) {
         let _ = self
@@ -149,7 +163,11 @@ impl Coordinator {
         );
         // Fail closed before plugged-in-agent sees the offer: under `host_dials_viewer` the
         // host dials these candidates, so loopback or metadata addresses must never survive.
-        let more = self.federation.peer_tailscale_ips(&caller.peer).await;
+        let more = if offer_has_candidates(&offer) {
+            self.federation.peer_tailscale_ips(&caller.peer).await
+        } else {
+            Vec::new()
+        };
         let verified_ts_ips = sanitize::merge_ips(caller.caller_ip, more);
         let validated =
             sanitize::validate_screen_offer(&mut offer, &caller.peer, &verified_ts_ips)?;

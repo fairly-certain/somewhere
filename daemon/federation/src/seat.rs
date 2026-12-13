@@ -167,7 +167,8 @@ async fn handle_peer_seat_status(
 }
 
 /// The enrolled caller of a seat route, from the evidence its carrier proved: its login and
-/// address come from that evidence, never from a second `whois`.
+/// address come from that evidence, never from a second `whois`. Target-local seat grants
+/// (G1/G2) do not consult `local_login`, so avoid a serial LocalAPI `status` round-trip here.
 async fn resolve_seat_caller(
     fed: &Arc<Federation>,
     remote: SocketAddr,
@@ -175,14 +176,10 @@ async fn resolve_seat_caller(
     headers: &HeaderMap,
 ) -> Result<PeerSeatCaller, EffectError> {
     let (peer, evidence) = authenticate(fed, evidence, remote, headers, None).await?;
-    let local_login = match fed.node() {
-        Ok(node) => node.identity().await.ok().and_then(|id| id.login),
-        Err(_) => None,
-    };
     Ok(PeerSeatCaller {
         peer,
         caller_login: evidence.caller_login(),
-        local_login,
+        local_login: None,
         caller_ip: evidence.remote_addr().map(|a| a.ip()),
     })
 }

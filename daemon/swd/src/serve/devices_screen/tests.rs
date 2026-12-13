@@ -618,3 +618,28 @@ async fn failed_remote_stop_survives_restart_without_claiming_a_new_view() {
     drop(coord);
     assert!(locked(&test_coordinator(dir.path()).pending_screen_cleanups).is_empty());
 }
+
+#[test]
+fn offer_has_candidates_skips_empty_and_keeps_non_empty_or_malformed() {
+    assert!(!offer_has_candidates(&json!({})));
+    assert!(!offer_has_candidates(&json!({
+        "control_candidates": [],
+        "media_candidates": [],
+    })));
+    assert!(!offer_has_candidates(&json!({
+        "control_candidates": null,
+        "media_candidates": [],
+    })));
+    assert!(offer_has_candidates(&json!({
+        "control_candidates": [{ "addr": "100.64.0.2:41000", "kind": "tailscale" }],
+        "media_candidates": [],
+    })));
+    assert!(offer_has_candidates(&json!({
+        "control_candidates": [],
+        "media_candidates": [{ "addr": "100.64.0.2:41001", "kind": "tailscale" }],
+    })));
+    assert!(offer_has_candidates(&json!({
+        "control_candidates": "malformed",
+        "media_candidates": [],
+    })));
+}
