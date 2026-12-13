@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/capability"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/contract"
 )
 
@@ -163,5 +164,191 @@ func TestMobileReconcileDown(t *testing.T) {
 	f.run(t, "down")
 	if _, err := os.Stat(filepath.Join(st.Worktree, ".git", mobileStateFile)); !errors.Is(err, os.ErrNotExist) || len(f.sent) != before {
 		t.Fatalf("down did not reconcile locally: %v", err)
+	}
+}
+
+func TestMobileCreateJournal(t *testing.T) {
+	root, _ := initDevTestRepo(t)
+	t.Chdir(root)
+	file := filepath.Join(root, ".git", mobileStateFile)
+	f := mobileDaemon(t)
+	var before mobileSession
+	handler := f.extraHandler
+	f.extraHandler = func(w http.ResponseWriter, r *http.Request) bool {
+		if r.Method == http.MethodPost && r.URL.Path == "/v1/intents" && before.Target == "" {
+			st, err := loadMobileManifest(file, root)
+			if err != nil || len(st.Sessions) != 1 {
+				t.Errorf("no journal before submit: %+v %v", st, err)
+			} else {
+				before = st.Sessions[0]
+			}
+		}
+		return handler(w, r)
+	}
+	settle := f.flatResult
+	f.flatResult = func(op *contract.Operation) (map[string]any, bool) {
+		st, err := loadMobileManifest(file, root)
+		if err != nil || len(st.Sessions) != 1 || !st.Sessions[0].Pending {
+			t.Errorf("missing pending entry during %s: %+v %v", op.Capability, st, err)
+		} else if op.Capability == capability.MachineCreateV1 {
+			if st.Sessions[0].CreateOperationID != op.ID || st.Sessions[0].ResourceID != "" {
+				t.Errorf("operation not recorded before follow: %+v", st)
+			}
+		} else if st.Sessions[0].ResourceID == "" {
+			t.Errorf("no identity during prepare: %+v", st)
+		}
+		return settle(op)
+	}
+	f.run(t, "up", "--provider", "boat")
+	sent := f.sent[0]
+	if !before.Pending || before.ResourceID != "" || before.CreateOperationID != "" || before.Target != sent.Arguments["machine"] ||
+		before.CreateIntentKey != "mobile-create-"+sha256HexBytes([]byte(before.Target)) || sent.Key != before.CreateIntentKey || !intentKeyPattern.MatchString(sent.Key) {
+		t.Fatalf("journal before submit: %+v, intent %+v", before, sent)
+	}
+	st, err := loadMobileManifest(file, root)
+	if err != nil || len(st.Sessions) != 1 || st.Sessions[0].Pending || st.Sessions[0].CreateIntentKey != sent.Key ||
+		st.Sessions[0].CreateOperationID != f.keys[sent.Key] || st.Sessions[0].Emulators[0].BootID == "" {
+		t.Fatalf("completed journal: %+v %v", st, err)
+	}
+}
+
+func TestMobileInterruptedCreate(t *testing.T) {
+	root, _ := initDevTestRepo(t)
+	t.Chdir(root)
+	file := filepath.Join(root, ".git", mobileStateFile)
+	f := mobileDaemon(t)
+	handler := f.extraHandler
+	f.extraHandler = func(w http.ResponseWriter, r *http.Request) bool {
+		if r.URL.Path == "/v1/views/machines" {
+			f.refuse(w, http.StatusServiceUnavailable, contract.ErrorCodeFailed, "SW_VIEW_UNAVAILABLE", "interrupted", nil)
+			return true
+		}
+		return handler(w, r)
+	}
+	f.rejected(t, "cannot verify", "up", "--provider", "boat")
+	f.extraHandler = handler
+	st, err := loadMobileManifest(file, root)
+	if err != nil || len(st.Sessions) != 1 || len(f.sent) != 1 {
+		t.Fatalf("lost interrupted create: %+v %v", st, err)
+	}
+	s := st.Sessions[0]
+	if !s.Pending || s.ResourceID != "" || s.CreateOperationID == "" || s.CreateIntentKey != f.sent[0].Key {
+		t.Fatalf("interrupted session: %+v", s)
+	}
+	f.rejected(t, "mobile down", "up", "--provider", "boat")
+	before, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for format, marker := range map[string]string{"json": `"pending": true`, "yaml": "pending: true", "table": "pending=true create_intent_key=" + s.CreateIntentKey + " create_op=" + s.CreateOperationID} {
+		out := f.run(t, "status", "-o", format)
+		if !strings.Contains(out, marker) || !strings.Contains(out, s.CreateOperationID) || !strings.Contains(out, "sw mobile down --target "+s.Target) {
+			t.Errorf("%s status: %s", format, out)
+		}
+	}
+	if after, err := os.ReadFile(file); err != nil || string(after) != string(before) || len(f.sent) != 1 {
+		t.Fatalf("status changed pending state: %s %v", after, err)
+	}
+	// Simulate losing the submit reply. Reconciliation must find the
+	// operation by key and never submit a second create.
+	st.Sessions[0].CreateOperationID = ""
+	if err := st.save(file); err != nil {
+		t.Fatal(err)
+	}
+	f.ops[s.CreateOperationID].State = contract.OperationStateRunning
+	f.rejected(t, "unresolved", "down")
+	f.ops[s.CreateOperationID].State = contract.OperationStateSucceeded
+	var down mobileResult
+	out := f.run(t, "down")
+	if err := json.Unmarshal([]byte(out), &down); err != nil || len(down.Sessions) != 1 || len(down.AlreadyAbsent) != 0 ||
+		down.Sessions[0].ResourceID != "resource-"+f.created[0] || down.Sessions[0].ExternalID != "id-"+f.created[0] ||
+		down.Sessions[0].CreateOperationID != s.CreateOperationID || down.Sessions[0].Generation != f.generation {
+		t.Fatalf("reconciled identity: %s %v", out, err)
+	}
+	if len(f.sent) != 2 || f.sent[1].Capability != capability.MachineDeleteV1 || f.sent[1].Arguments["machine"] != s.Target {
+		t.Fatalf("operations: %+v", f.sent)
+	}
+	if _, err := os.Stat(file); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("journal retained: %v", err)
+	}
+}
+
+func TestMobilePendingAbsenceRequiresCoverage(t *testing.T) {
+	root, _ := initDevTestRepo(t)
+	t.Chdir(root)
+	file := filepath.Join(root, ".git", mobileStateFile)
+	f := mobileDaemon(t)
+	st, err := (mobileUpFlags{provider: "boat", prefix: "demo", count: 1, buildAPK: mobileDefaultAPK}).plan(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &st.Sessions[0]
+	s.Pending, s.CreateIntentKey = true, mobileCreateKey(s.Target)
+	if err := st.save(file); err != nil {
+		t.Fatal(err)
+	}
+	handler := f.extraHandler
+	for _, fault := range []string{"stale", "missing", "incomplete", "unknown"} {
+		f.extraHandler = func(w http.ResponseWriter, r *http.Request) bool {
+			if r.URL.Path != "/v1/views/machines" {
+				return handler(w, r)
+			}
+			var coverage []any
+			switch fault {
+			case "stale":
+				coverage = []any{map[string]any{"source": "boat", "status": "checked", "freshness": "stale"}}
+			case "incomplete":
+				coverage = []any{map[string]any{"source": "other", "status": "checked", "freshness": "current"}}
+			case "unknown":
+				f.refuse(w, http.StatusNotFound, contract.ErrorCodeFailed, "SW_MACHINE_NOT_FOUND", "no inventory", nil)
+				return true
+			}
+			f.write(w, http.StatusOK, map[string]any{"cursor": f.authority + ":1:1", "coverage": coverage, "rows": []any{}})
+			return true
+		}
+		f.rejected(t, "cannot confirm", "down")
+		if got, err := loadMobileManifest(file, root); err != nil || len(got.Sessions) != 1 || !got.Sessions[0].Pending || got.Sessions[0].CreateIntentKey != s.CreateIntentKey {
+			t.Fatalf("%s: lost pending session: %+v %v", fault, got, err)
+		}
+	}
+	f.extraHandler = handler
+	var down mobileResult
+	out := f.run(t, "down")
+	if err := json.Unmarshal([]byte(out), &down); err != nil || !slices.Equal(down.AlreadyAbsent, []string{s.Target}) || len(f.sent) != 0 {
+		t.Fatalf("absent: %s %v", out, err)
+	}
+	if _, err := os.Stat(file); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("journal retained: %v", err)
+	}
+}
+
+func TestMobilePendingReplacement(t *testing.T) {
+	f, st := boundAndroid(t)
+	original := st.Sessions[0]
+	s := &st.Sessions[0]
+	s.Pending, s.ResourceID, s.ExternalID, s.Generation = true, "", "", 0
+	if err := st.save(st.StateFile); err != nil {
+		t.Fatal(err)
+	}
+	before := len(f.sent)
+	handler := f.extraHandler
+	reads := 0
+	f.extraHandler = func(w http.ResponseWriter, r *http.Request) bool {
+		if r.URL.Path == "/v1/views/machines" {
+			reads++
+			if reads == 2 {
+				f.generation++
+			}
+		}
+		return handler(w, r)
+	}
+	// Replace the VM after the first observation but before delete.
+	f.rejected(t, "generation", "down", "--target", s.Target)
+	f.rejected(t, "generation", "status", "--refresh", "--target", s.Target)
+	f.rejected(t, "generation", "down", "--target", s.Target)
+	got, err := loadMobileManifest(st.StateFile, st.Worktree)
+	if err != nil || len(got.Sessions) != 2 || !got.Sessions[0].Pending || got.Sessions[0].Generation != original.Generation ||
+		got.Sessions[0].ResourceID != original.ResourceID || got.Sessions[0].ExternalID != original.ExternalID || len(f.sent) != before {
+		t.Fatalf("lost or replaced the verified binding: %+v %v", got, err)
 	}
 }

@@ -122,7 +122,8 @@ func mobileDaemon(t *testing.T) *mobileFake {
 					"resource": map[string]any{"id": "resource-" + name, "generation": f.generation}, "fleet": map[string]any{"name": name, "provider": "boat"},
 				}})
 			}
-			f.write(w, http.StatusOK, map[string]any{"cursor": f.authority + ":1:1", "coverage": []any{}, "rows": rows})
+			coverage := []any{map[string]any{"source": "boat", "status": "checked", "freshness": "current"}}
+			f.write(w, http.StatusOK, map[string]any{"cursor": f.authority + ":1:1", "coverage": coverage, "rows": rows})
 			return true
 		default:
 			return false
@@ -327,7 +328,7 @@ func TestMobileWorkloads(t *testing.T) {
 }
 
 func TestMobileGuest(t *testing.T) {
-	for _, name := range []string{"bash", "jq", "timeout", "flock", "sha256sum"} {
+	for _, name := range []string{"bash", "jq", "timeout", "flock", "sha256sum", "unzip"} {
 		if _, err := exec.LookPath(name); err != nil {
 			t.Skip(name + " unavailable")
 		}
@@ -372,8 +373,9 @@ esac
 	write("aapt", `#!/bin/bash
 echo "package: name='com.example.app'"
 `)
-	write("test.apk", "payload")
-	digest := sha256HexBytes([]byte("payload"))
+	apk := testAndroidAPK(t)
+	write("test.apk", string(apk))
+	digest := sha256HexBytes(apk)
 	run := func(stage, boot string, args ...string) ([]byte, error) {
 		cmd := exec.Command("bash", append([]string{filepath.Join(home, args[0])}, args[1:]...)...)
 		cmd.Env = []string{"PATH=" + home + ":" + os.Getenv("PATH"), "HOME=" + home, "ANDROID_HOME=" + home, "XDG_RUNTIME_DIR=" + home, "STAGE=" + stage, "BOOT=" + boot, "SHA=" + digest}

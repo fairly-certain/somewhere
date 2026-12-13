@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"archive/zip"
 	"bytes"
 	"encoding/json"
 	"errors"
@@ -8,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -17,10 +19,11 @@ import (
 const androidState = ".local/state/sw-android/"
 
 type androidGuest struct {
-	t     *testing.T
-	home  string
-	boot  string
-	fault string
+	t              *testing.T
+	home           string
+	boot           string
+	fault          string
+	recoverTimeout string
 }
 
 func newAndroidGuest(t *testing.T) *androidGuest {
@@ -33,7 +36,7 @@ func newAndroidGuest(t *testing.T) *androidGuest {
 			t.Skip(name + " unavailable")
 		}
 	}
-	g := &androidGuest{t: t, home: t.TempDir(), boot: "boot-1"}
+	g := &androidGuest{t: t, home: t.TempDir(), boot: "boot-1", recoverTimeout: "2"}
 	script, err := assets.ProvisionBundle.ReadFile("provision/guest/sw-android-emu.sh")
 	if err != nil {
 		t.Fatal(err)
@@ -41,14 +44,28 @@ func newAndroidGuest(t *testing.T) *androidGuest {
 	g.write("helper", strings.NewReplacer("/run/somewhere", g.home+"/missing-run", "/usr/local/bin/sw-emu-bridge", g.home+"/sw-emu-bridge", "/dev/kvm", g.home+"/missing-kvm").Replace(string(script)))
 	g.write("emulator", "#!/bin/bash\nexit 9\n")
 	g.write("mappings", "")
+	g.write("calls", "")
+	g.write("aapt", "#!/bin/bash\necho \"package: name='com.demo'\"\n")
 	g.write("adb", `#!/bin/bash
 set -eu
-[[ $1 == -s && $2 == emulator-5554 ]]
-shift 2
+if [[ $* != "reconnect offline" ]]; then
+    [[ $1 == -s && $2 == emulator-5554 ]]
+    shift 2
+fi
 if flock -n "$HOME/.local/state/sw-android/lock" true; then exit 90; fi
 echo "$*" >>"$HOME/calls"
 case "$*" in
-    get-state) [[ $FAULT != offline ]] && echo device ;;
+    get-state)
+        if [[ $FAULT == offline || -e $HOME/dropped ]]; then echo offline; else echo device; fi ;;
+    "reconnect offline") touch "$HOME/reconnecting" ;;
+    wait-for-device)
+        [[ -f $HOME/reconnecting ]] || exit 7
+        if [[ $FAULT == offline ]]; then exec sleep 10; fi
+        if [[ $FAULT == replaced ]]; then touch "$HOME/rebooted"; fi
+        rm -f "$HOME/dropped" ;;
+    "install -r "*) sha256sum <"$3" >"$HOME/installed" ;;
+    "shell pm path com.demo") echo package:/data/app/base.apk ;;
+    "shell sha256sum /data/app/base.apk") cat "$HOME/installed" ;;
     "emu avd name") if [[ $FAULT == foreign ]]; then echo other; else echo sw-android-15; fi ;;
     "shell getprop sys.boot_id") if [[ -e $HOME/rebooted ]]; then echo boot-2; else echo "$BOOT"; fi ;;
     "shell getprop sys.boot_completed") echo 1 ;;
@@ -93,6 +110,7 @@ func (g *androidGuest) run(wantError string, args ...string) []byte {
 	g.t.Helper()
 	cmd := exec.Command("bash", append([]string{filepath.Join(g.home, "helper")}, args...)...)
 	cmd.Env = []string{"HOME=" + g.home, "ANDROID_HOME=" + g.home, "XDG_RUNTIME_DIR=" + g.home, "PATH=" + g.home + ":" + os.Getenv("PATH"), "BOOT=" + g.boot, "FAULT=" + g.fault}
+	cmd.Env = append(cmd.Env, "SW_ANDROID_RECOVER_TIMEOUT_SECONDS="+g.recoverTimeout)
 	out, err := cmd.Output()
 	var exit *exec.ExitError
 	if wantError != "" {
@@ -204,6 +222,103 @@ func TestMobileAndroidRebootDuringRecovery(t *testing.T) {
 	g.run("boot changed", "recover", g.boot)
 	if strings.Contains(g.read("calls"), "--no-rebind") || g.read("mappings") != "" {
 		t.Fatal("restored a route onto a replacement boot")
+	}
+}
+
+func TestMobileAndroidReconnect(t *testing.T) {
+	for _, tt := range []struct{ fault, expected, wantError string }{
+		{"", "boot-1", ""},
+		{"replaced", "boot-1", "boot changed"},
+		{"replaced", "boot-2", "boot changed since reverse routes were recorded"},
+		{"foreign", "boot-1", "foreign device"},
+		{"offline", "boot-1", "ADB transport did not recover"},
+	} {
+		t.Run(tt.fault+"-"+tt.expected, func(t *testing.T) {
+			g := newAndroidGuest(t)
+			g.report("route-add", "8081", "8888", g.boot, "demo")
+			g.write("mappings", "")
+			g.write("calls", "")
+			g.write("dropped", "")
+			g.run("device not ready", "recover", tt.expected)
+			if strings.Contains(g.read("calls"), "reconnect") {
+				t.Fatal("attempted reconnect without a live emulator PID")
+			}
+			g.write(androidState+"pid", strconv.Itoa(os.Getpid()))
+			g.fault = tt.fault
+			if tt.fault == "offline" {
+				g.recoverTimeout = "0.3"
+			}
+			if tt.wantError == "" {
+				r := g.report("recover", tt.expected)
+				if r.BootID != g.boot || len(r.Routes) != 1 || r.Routes[0].Status != "restored" || g.read("mappings") != "host tcp:8081 tcp:8888\n" {
+					t.Fatalf("recovery: %+v", r)
+				}
+			} else {
+				g.run(tt.wantError, "recover", tt.expected)
+				if strings.Contains(g.read("calls"), "--no-rebind") || g.read("mappings") != "" {
+					t.Fatal("restored a route without re-verifying the device")
+				}
+			}
+			if !strings.Contains(g.read("calls"), "reconnect offline\nwait-for-device") {
+				t.Fatalf("missing reconnect: %s", g.read("calls"))
+			}
+		})
+	}
+}
+
+func testAndroidAPK(t *testing.T, abis ...string) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	w := zip.NewWriter(&buf)
+	files := []string{"AndroidManifest.xml", "classes.dex"}
+	for _, abi := range abis {
+		files = append(files, "lib/"+abi+"/libdemo.so")
+	}
+	for _, name := range files {
+		f, err := w.CreateHeader(&zip.FileHeader{Name: name, Method: zip.Store})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.Write([]byte("payload")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func TestMobileAndroidInstallPreflight(t *testing.T) {
+	if _, err := exec.LookPath("unzip"); err != nil {
+		t.Skip("unzip unavailable")
+	}
+	pure := testAndroidAPK(t)
+	for _, tt := range []struct {
+		name      string
+		apk       []byte
+		wantError string
+	}{
+		{"java", pure, ""},
+		{"x86_64", testAndroidAPK(t, "x86_64"), ""},
+		{"universal", testAndroidAPK(t, "arm64-v8a", "x86_64"), ""},
+		{"arm64", testAndroidAPK(t, "arm64-v8a"), "arm64-v8a. x86_64 is required for sw-android-15"},
+		{"multiple", testAndroidAPK(t, "x86", "arm64-v8a"), "arm64-v8a, x86. x86_64 is required"},
+		{"truncated", pure[:len(pure)-8], "corrupt or unreadable APK"},
+		{"crc", bytes.Replace(pure, []byte("payload"), []byte("damaged"), 1), "corrupt or unreadable APK"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			g := newAndroidGuest(t)
+			g.write("input.apk", string(tt.apk))
+			digest := sha256HexBytes(tt.apk)
+			out := g.run(tt.wantError, "install", "~/input.apk", digest, g.boot)
+			if installed := strings.Contains(g.read("calls"), "install -r "); installed != (tt.wantError == "") {
+				t.Fatalf("unexpected install calls: %s", g.read("calls"))
+			}
+			if tt.wantError == "" && !bytes.Contains(out, []byte(digest)) {
+				t.Fatalf("missing digest: %s", out)
+			}
+		})
 	}
 }
 

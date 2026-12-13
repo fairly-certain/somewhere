@@ -93,13 +93,20 @@ publish() {
     mv -fT "$tmp" "$state_file"
 }
 
+emulator_running() {
+    local pid
+    [[ -f $dir/pid ]] || return 1
+    pid=$(<"$dir/pid")
+    [[ $pid =~ ^[1-9][0-9]*$ ]] && kill -0 "$pid" 2>/dev/null
+}
+
 probe() {
     local transport name completed
     state=booting
     boot_id=
     if ! transport=$(device get-state 2>/dev/null) || [[ $transport != device ]]; then
         if [[ ! -f $dir/pid ]]; then state=stopped
-        elif ! kill -0 "$(<"$dir/pid")" 2>/dev/null; then state=degraded
+        elif ! emulator_running; then state=degraded
         fi
         return
     fi
@@ -115,6 +122,17 @@ probe() {
     if [[ -n $boot_id ]] && completed=$(device shell getprop sys.boot_completed) && [[ $completed == 1 ]] &&
         device shell pm path android | grep -q '^package:'; then
         state=ready
+    fi
+}
+
+check_apk() {
+    local apk=$1 abis
+    # Listing the central directory alone misses damaged entry data.
+    unzip -tqq "$apk" </dev/null >&2 || fail "corrupt or unreadable APK archive"
+    abis=$(unzip -Z1 "$apk" | awk -F/ 'NF==3 && $1=="lib" && $2!="" && $3~/\.so$/ {print $2}' | sort -u) ||
+        fail "cannot inspect APK archive"
+    if [[ -n $abis ]] && ! grep -Fxq x86_64 <<<"$abis"; then
+        fail "APK ABIs: ${abis//$'\n'/, }. x86_64 is required for $avd"
     fi
 }
 
@@ -169,10 +187,14 @@ check_port() {
     [[ $1 =~ ^[1-9][0-9]{0,4}$ && $1 -le 65535 ]] || fail "expected TCP port 1..65535"
 }
 
+check_boot() {
+    [[ -z $1 || -z $boot_id || $boot_id == "$1" ]] || fail "boot changed"
+    [[ $state == ready ]] || fail "device not ready"
+}
+
 require_boot() {
     probe
-    [[ $state == ready ]] || fail "device not ready"
-    [[ -z $1 || $boot_id == "$1" ]] || fail "boot changed"
+    check_boot "$1"
 }
 
 require_route_boot() {
@@ -304,9 +326,33 @@ stop_routes() {
     done <<<"$rows"
 }
 
+reconnect_transport() {
+    local limit=${SW_ANDROID_RECOVER_TIMEOUT_SECONDS:-15}
+    [[ $limit =~ ^([1-9][0-9]*|0\.[0-9]*[1-9][0-9]*)$ ]] || fail "invalid ADB reconnect timeout"
+    # Bound the entire loop, including a stalled reconnect. Keep each adb
+    # in the outer timeout's process group so it cannot outlive this attempt.
+    if ! timeout --signal=KILL "$limit" bash -s -- "$serial" "$(<"$dir/pid")" 9>&- >/dev/null 2>&1 <<'EOF'
+while kill -0 "$2" 2>/dev/null; do
+    timeout --foreground 5 adb reconnect offline
+    timeout --foreground 5 adb -s "$1" wait-for-device
+    if transport=$(timeout --foreground 5 adb -s "$1" get-state) && [[ $transport == device ]]; then exit 0; fi
+    sleep 0.2
+done </dev/null
+exit 1
+EOF
+    then
+        fail "ADB transport did not recover for $serial"
+    fi
+}
+
 recover() {
     local report running=false restarted=false
-    require_boot "$1"
+    probe
+    if [[ $state == booting ]]; then
+        reconnect_transport
+        probe
+    fi
+    check_boot "$1"
     require_route_boot
     report=$(inspect_routes recover)
     require_boot "$boot_id"
@@ -435,6 +481,7 @@ case ${1:-status} in
         if [[ $apk == \~/* ]]; then apk="$HOME/${apk#\~/}"; fi
         expected=${3:?expected APK SHA-256}
         [[ $expected =~ ^[0-9a-f]{64}$ && $(sha256sum <"$apk") == "$expected  -" ]] || fail "APK SHA-256 mismatch"
+        check_apk "$apk"
         app=$(aapt dump badging "$apk" | sed -n "s/^package: name='\([^']*\)'.*/\1/p")
         [[ $app =~ ^[a-zA-Z0-9_.]+$ ]] || fail "invalid APK package"
         probe

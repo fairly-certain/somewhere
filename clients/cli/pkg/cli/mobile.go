@@ -54,19 +54,23 @@ func (e mobileEmulator) MarshalJSON() ([]byte, error) {
 }
 
 type mobileSession struct {
-	Platform   string           `json:"platform" yaml:"platform"`
-	IOSOwner   string           `json:"ios_owner,omitempty" yaml:"ios_owner,omitempty"`
-	Target     string           `json:"target" yaml:"target"`
-	Provider   string           `json:"provider" yaml:"provider"`
-	RepoDir    string           `json:"repo_dir" yaml:"repo_dir"`
-	Branch     string           `json:"branch,omitempty" yaml:"branch,omitempty"`
-	SourceSHA  string           `json:"source_sha256,omitempty" yaml:"source_sha256,omitempty"`
-	APKPath    string           `json:"apk_path" yaml:"apk_path"`
-	CreatedAt  time.Time        `json:"created_at" yaml:"created_at"`
-	ResourceID string           `json:"resource_id,omitempty" yaml:"resource_id,omitempty"`
-	ExternalID string           `json:"external_id,omitempty" yaml:"external_id,omitempty"`
-	Generation int64            `json:"generation" yaml:"generation"`
-	Emulators  []mobileEmulator `json:"emulators" yaml:"emulators"`
+	Platform          string           `json:"platform" yaml:"platform"`
+	IOSOwner          string           `json:"ios_owner,omitempty" yaml:"ios_owner,omitempty"`
+	Target            string           `json:"target" yaml:"target"`
+	Provider          string           `json:"provider" yaml:"provider"`
+	RepoDir           string           `json:"repo_dir" yaml:"repo_dir"`
+	Branch            string           `json:"branch,omitempty" yaml:"branch,omitempty"`
+	SourceSHA         string           `json:"source_sha256,omitempty" yaml:"source_sha256,omitempty"`
+	APKPath           string           `json:"apk_path" yaml:"apk_path"`
+	CreatedAt         time.Time        `json:"created_at" yaml:"created_at"`
+	Pending           bool             `json:"pending,omitempty" yaml:"pending,omitempty"`
+	CreateIntentKey   string           `json:"create_intent_key,omitempty" yaml:"create_intent_key,omitempty"`
+	CreateOperationID string           `json:"create_operation_id,omitempty" yaml:"create_operation_id,omitempty"`
+	NextAction        string           `json:"next_action,omitempty" yaml:"next_action,omitempty"`
+	ResourceID        string           `json:"resource_id,omitempty" yaml:"resource_id,omitempty"`
+	ExternalID        string           `json:"external_id,omitempty" yaml:"external_id,omitempty"`
+	Generation        int64            `json:"generation" yaml:"generation"`
+	Emulators         []mobileEmulator `json:"emulators" yaml:"emulators"`
 }
 
 type mobileManifest struct {
@@ -153,6 +157,13 @@ func (st mobileManifest) save(file string) error {
 }
 
 func (m mobileCLI) render(cmd *cobra.Command, res mobileResult) error {
+	if res.Action == "status" {
+		for i, s := range res.Sessions {
+			if s.Pending {
+				res.Sessions[i].NextAction = "sw mobile down --target " + s.Target
+			}
+		}
+	}
 	if structured(m.options.format) {
 		return encodeOutput(cmd.OutOrStdout(), m.options.format, res)
 	}
@@ -171,6 +182,13 @@ func (m mobileCLI) render(cmd *cobra.Command, res mobileResult) error {
 			continue
 		}
 		e := s.Emulators[0]
+		if res.Action == "status" && s.Pending {
+			if _, err := fmt.Fprintf(cmd.OutOrStdout(), "action=status target=%s pending=true create_intent_key=%s create_op=%s next_action=%q\n",
+				s.Target, s.CreateIntentKey, orDefault(s.CreateOperationID, "unknown"), s.NextAction); err != nil {
+				return err
+			}
+			continue
+		}
 		if s.Platform == "ios" {
 			if _, err := fmt.Fprintf(cmd.OutOrStdout(), "action=%s dry_run=%t target=%s platform=ios state=%s serial=%s boot_id=%s package=%s controller=%s updated_at=%s\n", res.Action, res.DryRun, s.Target, e.State, e.Serial, e.BootID, e.AppPackage, e.Controller, e.UpdatedAt.Format(time.RFC3339)); err != nil {
 				return err
@@ -221,6 +239,25 @@ func (m mobileCLI) sessionsCommand(action string) *cobra.Command {
 		res := mobileResult{Action: action, DryRun: dry, StateFile: file, Refresh: refresh && !dry, mobileManifest: mobileManifest{root, selected}}
 		if !dry && (refresh || action == "down") {
 			for i, s := range selected {
+				if s.Platform == "android" && s.Pending && s.ResourceID == "" {
+					found, err := m.reconcileCreate(cmd, &s)
+					if err != nil {
+						return err
+					}
+					selected[i] = s
+					if found {
+						// Pin the verified identity before attempting deletion. A
+						// retry must never adopt a replacement with the same name.
+						j := slices.IndexFunc(st.Sessions, func(item mobileSession) bool { return item.Target == s.Target })
+						st.Sessions[j] = s
+						if err := st.save(file); err != nil {
+							return err
+						}
+					}
+					if refresh {
+						continue
+					}
+				}
 				if action == "down" {
 					if s.Platform == "ios" {
 						stopped, err := m.runIOS(cmd, &s, "stop", false)
@@ -228,6 +265,8 @@ func (m mobileCLI) sessionsCommand(action string) *cobra.Command {
 							return err
 						}
 						selected[i].Emulators = []mobileEmulator{stopped}
+					} else if s.Pending && s.ResourceID == "" {
+						res.AlreadyAbsent = append(res.AlreadyAbsent, s.Target)
 					} else if err := m.destroy(cmd, s); err != nil {
 						switch cliErrorCode(refusedAt(err)) {
 						case "SW_RESOURCE_UNKNOWN", "SW_MACHINE_NOT_FOUND":

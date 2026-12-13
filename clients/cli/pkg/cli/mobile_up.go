@@ -215,11 +215,14 @@ func (m mobileCLI) up(cmd *cobra.Command, f mobileUpFlags) error {
 	if err = m.preflight(cmd, f.provider, f.allowPayg); err != nil {
 		return err
 	}
-	// A later failure must not strand earlier members. Persist after every
-	// create and removal so a failed cleanup remains visible to mobile down.
+	// A failed submit or follow can leave a create in flight. Keep that
+	// journal entry for down and roll back only verified machines.
 	rollback := func(cause error) error {
 		for i := len(st.Sessions) - 1; i >= 0; i-- {
 			s := st.Sessions[i]
+			if s.ResourceID == "" {
+				continue
+			}
 			if delErr := m.destroy(cmd, s); delErr != nil {
 				cause = errors.Join(cause, fmt.Errorf("cleanup unconfirmed for %s: %w", s.Target, delErr))
 				continue
@@ -239,16 +242,23 @@ func (m mobileCLI) up(cmd *cobra.Command, f mobileUpFlags) error {
 			}
 		}
 		s.SourceSHA = sha256HexBytes(data)
-		if err = m.create(cmd, s); err != nil {
+		s.Pending = true
+		s.CreateIntentKey = mobileCreateKey(s.Target)
+		st.Sessions = plan.Sessions[:i+1]
+		if err = st.save(file); err != nil {
+			st.Sessions = st.Sessions[:i]
 			return rollback(err)
 		}
-		st.Sessions = plan.Sessions[:i+1]
+		if err = m.create(cmd, s, func() error { return st.save(file) }); err != nil {
+			return rollback(err)
+		}
 		if err = st.save(file); err == nil {
 			err = m.prepare(cmd, s, data, apk, f.build)
 		}
 		if err != nil {
 			return rollback(fmt.Errorf("setting up %s: %w", s.Target, err))
 		}
+		s.Pending = false
 		if err = st.save(file); err != nil {
 			return rollback(err)
 		}
@@ -304,12 +314,47 @@ func (m mobileCLI) archive(cmd *cobra.Command, root, branch string) ([]byte, err
 	return buf.Bytes(), nil
 }
 
-func (m mobileCLI) create(cmd *cobra.Command, s *mobileSession) error {
-	_, err := submitSimpleOperation[map[string]any](cmd, m.daemon, capability.MachineCreateV1, map[string]any{
+func mobileCreateKey(target string) string {
+	// Intent keys double as filenames. Qualified targets contain a slash.
+	return "mobile-create-" + sha256HexBytes([]byte(target))
+}
+
+func (s mobileSession) createArgs() map[string]any {
+	return map[string]any{
 		"machine": s.Target, "instance": s.Provider, "no_credentials": true,
-	})
+	}
+}
+
+func (m mobileCLI) create(cmd *cobra.Command, s *mobileSession, record func() error) error {
+	access, err := m.daemon.open(cmd)
 	if err != nil {
-		return fmt.Errorf("creating %s (check the operation before retrying): %w", s.Target, err)
+		return err
+	}
+	key := s.CreateIntentKey
+	if key == "" {
+		key, err = newIntentKey()
+		if err != nil {
+			return err
+		}
+	}
+	op, _, authority, err := access.submitRoot(cmd.Context(), capability.MachineCreateV1, key, s.CreateIntentKey != "", s.createArgs())
+	if err != nil {
+		return fmt.Errorf("creating %s (check the operation before retrying): %w", s.Target, refusedAt(err))
+	}
+	s.CreateOperationID = op.ID
+	if record != nil {
+		if err := record(); err != nil {
+			return err
+		}
+	}
+	if !terminal(op.State) {
+		op, err = followWithApproval(cmd.Context(), cmd, access.client, op.ID, authority, nil)
+		if err != nil {
+			return refusedAt(err)
+		}
+	}
+	if op.State != contract.OperationStateSucceeded {
+		return operationFailureError(op)
 	}
 	row, err := m.waitMachine(cmd, s.Target, "")
 	if err != nil {
@@ -323,7 +368,7 @@ func (m mobileCLI) waitMachine(cmd *cobra.Command, target, wantObserved string) 
 	var row viewMachine
 	var err error
 	for attempt := range 6 {
-		row, err = m.machine(cmd, target)
+		row, err = m.machine(cmd, target, false)
 		if err == nil && (wantObserved == "" || row.Observed == wantObserved) {
 			return row, nil
 		}
@@ -343,7 +388,7 @@ func (m mobileCLI) waitMachine(cmd *cobra.Command, target, wantObserved string) 
 	return row, err
 }
 
-func (m mobileCLI) machine(cmd *cobra.Command, target string) (viewMachine, error) {
+func (m mobileCLI) machine(cmd *cobra.Command, target string, requireCoverage bool) (viewMachine, error) {
 	access, err := m.daemon.open(cmd)
 	if err != nil {
 		return viewMachine{}, err
@@ -353,6 +398,9 @@ func (m mobileCLI) machine(cmd *cobra.Command, target string) (viewMachine, erro
 	// qualified `<kind>/<name>` values (which can also differ from instance names).
 	read, err := access.client.viewWithArgs(cmd.Context(), "machines", map[string]string{"max_age": "0", "wait": "15"})
 	if err != nil {
+		if requireCoverage {
+			return viewMachine{}, clierror.New("SW_MOBILE_BINDING", "cannot confirm current machine inventory for "+provider).WithCause(err)
+		}
 		return viewMachine{}, err
 	}
 	view, err := newMachinesView(read, nil, nil)
@@ -362,7 +410,7 @@ func (m mobileCLI) machine(cmd *cobra.Command, target string) (viewMachine, erro
 	// A stale or incomplete provider view cannot confirm either identity or
 	// absence. Older daemons may omit coverage altogether.
 	coverage, covered := view.coverage[provider]
-	if read.Cursor == "" || (!covered && len(read.Coverage) != 0) ||
+	if read.Cursor == "" || (!covered && (requireCoverage || len(read.Coverage) != 0)) ||
 		(covered && (coverage.Status != contract.CoverageEntryStatusChecked || coverage.Freshness != contract.CoverageEntryFreshnessCurrent)) {
 		return viewMachine{}, clierror.New("SW_MOBILE_BINDING", "cannot confirm current machine inventory for "+provider)
 	}
@@ -386,7 +434,7 @@ func (m mobileCLI) machine(cmd *cobra.Command, target string) (viewMachine, erro
 }
 
 func (m mobileCLI) checkBinding(cmd *cobra.Command, s mobileSession) error {
-	row, err := m.machine(cmd, s.Target)
+	row, err := m.machine(cmd, s.Target, s.Pending)
 	if err != nil {
 		return err
 	}
@@ -394,6 +442,41 @@ func (m mobileCLI) checkBinding(cmd *cobra.Command, s mobileSession) error {
 		return clierror.New("SW_MOBILE_BINDING", "machine identity or generation changed for "+s.Target)
 	}
 	return nil
+}
+
+// A current but empty inventory is not proof of absence while the daemon
+// is still creating the machine. Look up the original intent without sending it.
+func (m mobileCLI) reconcileCreate(cmd *cobra.Command, s *mobileSession) (bool, error) {
+	access, err := m.daemon.open(cmd)
+	if err != nil {
+		return false, err
+	}
+	key := orDefault(s.CreateIntentKey, mobileCreateKey(s.Target))
+	op, found, err := access.client.lookup(cmd.Context(), key)
+	if err != nil {
+		return false, err
+	}
+	if found {
+		if op.Capability != capability.MachineCreateV1 || !intentArgumentsMatch(op.Arguments, s.createArgs()) ||
+			(s.CreateOperationID != "" && s.CreateOperationID != op.ID) {
+			return false, errIntentKeyUsed(key, op)
+		}
+		if !terminal(op.State) || op.State == contract.OperationStateOutcomeUnknown {
+			return false, clierror.New("SW_MOBILE_BINDING", "create operation "+op.ID+" is unresolved for "+s.Target)
+		}
+		s.CreateOperationID = op.ID
+	}
+	row, err := m.machine(cmd, s.Target, true)
+	if err != nil {
+		switch cliErrorCode(err) {
+		case "SW_RESOURCE_UNKNOWN", "SW_MACHINE_NOT_FOUND":
+			return false, nil
+		default:
+			return false, err
+		}
+	}
+	s.ResourceID, s.ExternalID, s.Generation = row.Resource.ID, row.ExternalID, row.Resource.Generation
+	return true, nil
 }
 
 func (m mobileCLI) refreshMobile(cmd *cobra.Command, s mobileSession) (mobileEmulator, error) {

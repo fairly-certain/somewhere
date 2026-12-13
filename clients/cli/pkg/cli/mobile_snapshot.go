@@ -90,7 +90,7 @@ func (m mobileCLI) snapshotCommand() *cobra.Command {
 
 func (m mobileCLI) snapshot(cmd *cobra.Command, res *mobileSnapshot, bridge []byte) (err error) {
 	s := mobileSession{Target: res.TempTarget, Provider: res.BaseInstance}
-	if err = m.create(cmd, &s); err != nil {
+	if err = m.create(cmd, &s, nil); err != nil {
 		return err
 	}
 	defer func() {
