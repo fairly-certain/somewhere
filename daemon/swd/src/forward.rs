@@ -6,8 +6,11 @@
 //! providers supplying [`UpstreamHttp`], authentication headers and session cookies live
 //! strictly in daemon memory and are never persisted to receipts or the Operation journal.
 
+use std::collections::BTreeMap;
 use std::convert::Infallible;
+use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -42,15 +45,38 @@ const HOP_BY_HOP: &[&str] = &[
     "content-length",
 ];
 
+type Bindings = BTreeMap<OperationId, (SocketAddr, bool)>;
+
 /// Real TCP + remote HTTPS port forwarder bound in `forged`.
 #[derive(Debug, Clone)]
 pub struct TcpForwarder {
     clock: Arc<dyn Clock>,
+    bindings: Arc<Mutex<Bindings>>,
 }
 
 impl TcpForwarder {
     pub fn new(clock: Arc<dyn Clock>) -> Self {
-        Self { clock }
+        Self {
+            clock,
+            bindings: Arc::default(),
+        }
+    }
+}
+
+impl sw_transport::ForwardBindings for TcpForwarder {
+    fn binding(&self, id: OperationId) -> Option<(SocketAddr, bool)> {
+        self.bindings.lock().ok()?.get(&id).copied()
+    }
+}
+
+// The listener and its advertised address have the same lifetime, including cancellation.
+struct Binding<'a>(&'a TcpForwarder, OperationId);
+
+impl Drop for Binding<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut bindings) = self.0.bindings.lock() {
+            bindings.remove(&self.1);
+        }
     }
 }
 
@@ -354,7 +380,7 @@ async fn proxy_http_request(
 impl PortForwarder for TcpForwarder {
     fn forward<'a>(
         &'a self,
-        _operation: OperationId,
+        operation: OperationId,
         spec: ForwardSpec,
     ) -> EffectFuture<'a, Result<ForwardReport, EffectError>> {
         Box::pin(async move {
@@ -415,6 +441,16 @@ impl PortForwarder for TcpForwarder {
                 })
             } else {
                 drop(pool_tx);
+                None
+            };
+
+            let _binding = if let Ok(addr) = listener.local_addr()
+                && addr.ip().is_loopback()
+                && let Ok(mut bindings) = self.bindings.lock()
+            {
+                bindings.insert(operation, (addr, http_state.is_none()));
+                Some(Binding(self, operation))
+            } else {
                 None
             };
 
@@ -493,6 +529,30 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::*;
+
+    #[tokio::test]
+    async fn ephemeral_forward_advertises_only_while_bound() {
+        use sw_transport::ForwardBindings as _;
+        let forwarder = TcpForwarder::new(Arc::new(sw_compute::SystemClock));
+        let operation = "op_01J00000000000000000000002".parse().unwrap();
+        let mut forward = forwarder.forward(
+            operation,
+            ForwardSpec {
+                listen_host: "127.0.0.1".into(),
+                listen_port: 0,
+                target_host: "127.0.0.1".into(),
+                target_port: 5555,
+                duration: None,
+                upstream_http: None,
+            },
+        );
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(forward.as_mut().poll(&mut context).is_pending());
+        let (addr, tcp) = forwarder.binding(operation).expect("live listener");
+        assert!(tcp && addr.ip().is_loopback() && addr.port() != 0);
+        drop(forward);
+        assert!(forwarder.binding(operation).is_none());
+    }
 
     #[tokio::test]
     async fn forwards_loopback_tcp_traffic_until_duration_expires() {

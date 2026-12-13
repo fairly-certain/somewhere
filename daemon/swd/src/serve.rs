@@ -233,6 +233,7 @@ pub struct Composed {
     pub federation: Arc<Federation>,
     pub brokered: Option<Arc<crate::access::Brokered>>,
     terminals: Arc<crate::terminal::TerminalHub>,
+    forwards: Arc<crate::forward::TcpForwarder>,
     preview_urls: Arc<dyn sw_transport::PreviewUrls>,
     device_seats: Arc<devices::Coordinator>,
     web_proxy: Arc<crate::web_proxy::WebProxy>,
@@ -428,6 +429,7 @@ fn compose(
         )
     });
     let terminals = Arc::new(crate::terminal::TerminalHub::new());
+    let forwards = Arc::new(crate::forward::TcpForwarder::new(clock.clone()));
     let settings = sw_family_machines::Settings {
         host: config
             .fleet
@@ -444,7 +446,7 @@ fn compose(
             .filter(|_| brokering)
             .map(|b| Arc::new(b.dirs.clone()) as _),
         terminals: Some(terminals.clone()),
-        forwarder: Some(Arc::new(crate::forward::TcpForwarder::new(clock.clone()))),
+        forwarder: Some(forwards.clone()),
         resizer: Some(Arc::new(crate::machine_host::HostResizer::new(
             runner.clone(),
             std::collections::BTreeSet::from(["base".to_owned()]),
@@ -670,6 +672,7 @@ fn compose(
         federation,
         brokered,
         terminals,
+        forwards,
         preview_urls,
         device_seats,
         web_proxy,
@@ -775,6 +778,7 @@ pub fn run(flags: &Flags, extras: &dyn Extras) -> Result<Exit, SwdError> {
         federation,
         brokered,
         terminals,
+        forwards,
         preview_urls,
         device_seats,
         web_proxy,
@@ -851,6 +855,7 @@ pub fn run(flags: &Flags, extras: &dyn Extras) -> Result<Exit, SwdError> {
             memory,
             brokered,
             terminals,
+            forwards,
             preview_urls,
             device_seats,
             client_devices: bootstrap::client_devices(&paths, &clock)?,
@@ -901,6 +906,7 @@ struct Serving {
     /// names a destination.
     brokered: Option<Arc<crate::access::Brokered>>,
     terminals: Arc<crate::terminal::TerminalHub>,
+    forwards: Arc<crate::forward::TcpForwarder>,
     preview_urls: Arc<dyn sw_transport::PreviewUrls>,
     device_seats: Arc<devices::Coordinator>,
     client_devices: Arc<sw_federation::ClientDeviceStore>,
@@ -984,6 +990,7 @@ async fn lifetime(
         .with_fleet(peers.federation.clone())
         .with_readiness(Arc::new(serving.readiness))
         .with_terminals(serving.terminals)
+        .with_forwards(serving.forwards)
         .with_preview_urls(serving.preview_urls)
         .with_device_seats(serving.device_seats)
         .with_client_devices(serving.client_devices.clone())

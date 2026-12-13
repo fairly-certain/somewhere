@@ -84,6 +84,7 @@ const MACHINE: Columns = Columns {
         "metadata.sw.context",
         "metadata.sw.attempt",
         "metadata.sw.managed",
+        "emulators",
     ],
     quiet: &[],
 };
@@ -278,6 +279,17 @@ fn fold_row(out: &mut String, row: &Map<String, Value>, fold: &Fold, local: Opti
     let mut line = match row.get("current").and_then(Value::as_object) {
         Some(current) => {
             let mut line = pairs(current, columns);
+            if fold.source_is_instance
+                && let Some(items) = current.get("emulators").and_then(Value::as_array)
+                && !items.is_empty()
+            {
+                let states = items
+                    .iter()
+                    .map(|item| item["state"].as_str().unwrap_or("?"))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let _ = write!(line, " emulators={} ({states})", items.len());
+            }
             // The row key names the resource when the record's own target is not it.
             if columns
                 .lead
@@ -702,6 +714,16 @@ mod tests {
         let out = read_answer(page, profile, meta());
         let text = out["content"][0]["text"].as_str().expect("text").to_owned();
         (out.to_string().len(), text, out)
+    }
+
+    #[test]
+    fn machines_summarise_attached_emulators() {
+        let mut machines = page("machines");
+        machines["rows"][0]["current"]["emulators"] =
+            json!([{"state":"ready"},{"state":"booting"}]);
+        let text = render(&machines).expect("machines render");
+        assert!(text.contains("emulators=2 (ready,booting)"));
+        assert!(!text.contains("emulators=["));
     }
 
     const VIEWS: [&str; 4] = ["compute-brief", "machines", "operations", "endpoints"];

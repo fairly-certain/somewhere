@@ -420,6 +420,7 @@ mod tests {
             federation,
             brokered,
             terminals,
+            forwards,
             preview_urls,
             device_seats,
             web_proxy,
@@ -503,6 +504,7 @@ mod tests {
                     memory,
                     brokered,
                     terminals,
+                    forwards,
                     preview_urls,
                     device_seats,
                     client_devices: crate::serve::bootstrap::client_devices(&paths, &clock)
