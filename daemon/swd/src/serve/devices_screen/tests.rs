@@ -11,7 +11,7 @@ use super::*;
 use crate::serve::devices::sanitize;
 use crate::serve::devices_agent::{
     HostedScreenLink, ScreenSpec, ViewedScreenLink, agent_screen_offer, fail,
-    normalize_node_id_hex, normalize_screen_source_mode, peer_status_row,
+    normalize_node_id_hex, normalize_screen_source_mode,
 };
 
 pub(super) fn test_peer(daemon: &str, node: &str, address: Option<&str>) -> Peer {
@@ -84,7 +84,7 @@ pub(super) fn owner_caller(daemon: &str) -> PeerSeatCaller {
     }
 }
 
-fn v2_offer(direction: &str, token: &str) -> serde_json::Value {
+pub(super) fn v2_offer(direction: &str, token: &str) -> serde_json::Value {
     json!({
         "protocol_version": 2,
         "session_id": "screen-v2",
@@ -357,39 +357,31 @@ async fn stop_screen_session_enforces_exact_ownership() {
     assert_eq!(err.reason.as_str(), "SW_DEVICE_STOP_FORBIDDEN");
 
     *coord.active_hosted_screen.lock().unwrap() = None;
-    let owner = PeerSeatCaller {
-        peer: test_peer("dmn_owner", "node-owner", None),
-        caller_login: Some("owner@example.com".into()),
-        local_login: Some("owner@example.com".into()),
-        caller_ip: None,
-    };
-    if coord.agent_hosted_screen_session().await.is_none() {
-        let ok = coord
-            .stop_screen_session_impl(owner, "screen-live".into())
-            .await
-            .expect("trailing stop when already inactive must succeed idempotently");
-        assert_eq!(ok["kind"], json!("ok"));
-    }
+    let agent = super::tests_self::MockSeatAgent::start(dir.path(), json!([]), json!([])).await;
+    let coord = coord.with_seat_socket(agent.sock_path.clone());
+    let ok = coord
+        .stop_screen_session_impl(owner_caller("dmn_owner"), "screen-live".into())
+        .await
+        .expect("verified inactive stop is idempotent");
+    assert_eq!(ok["kind"], json!("ok"));
 }
 
 #[tokio::test]
 async fn a_relay_that_owns_the_exact_g2_session_stops_it_without_a_daemon_grant() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let coord = test_coordinator(dir.path());
+    let agent = super::tests_self::MockSeatAgent::start(dir.path(), json!([]), json!([])).await;
+    let coord = test_coordinator(dir.path()).with_seat_socket(agent.sock_path.clone());
     let relay = |node: &str| PeerSeatCaller {
         peer: test_peer("dmn_relay", node, None),
         caller_login: Some("owner@example.com".into()),
         local_login: Some("owner@example.com".into()),
         caller_ip: None,
     };
-    // No hosted session and no grant: the relay proves nothing and is refused.
-    if coord.agent_hosted_screen_session().await.is_none() {
-        let err = coord
-            .stop_screen_session_impl(relay("node-relay"), "screen-g2".into())
-            .await
-            .unwrap_err();
-        assert_eq!(err.reason.as_str(), "SW_SEAT_GRANT_REQUIRED");
-    }
+    let err = coord
+        .stop_screen_session_impl(relay("node-relay"), "screen-g2".into())
+        .await
+        .unwrap_err();
+    assert_eq!(err.reason.as_str(), "SW_SEAT_GRANT_REQUIRED");
     // A controller's signed request admitted the session the relay carried (G2).
     *coord.active_hosted_screen.lock().unwrap() = Some(HostedScreenLink {
         daemon: "dmn_relay".into(),
@@ -412,43 +404,11 @@ async fn a_relay_that_owns_the_exact_g2_session_stops_it_without_a_daemon_grant(
         .await
         .unwrap_err();
     assert_eq!(err.reason.as_str(), "SW_DEVICE_STOP_FORBIDDEN");
-    // The exact owner passes authorization; only the (absent) agent can fail the stop now.
-    match coord
+    coord
         .stop_screen_session_impl(relay("node-relay"), "screen-g2".into())
         .await
-    {
-        Ok(_) => assert!(coord.active_hosted_screen.lock().unwrap().is_none()),
-        Err(err) => {
-            assert_ne!(err.reason.as_str(), "SW_SEAT_GRANT_REQUIRED");
-            assert_ne!(err.reason.as_str(), "SW_DEVICE_STOP_FORBIDDEN");
-        }
-    }
-}
-
-#[test]
-fn peer_status_row_includes_roles_when_reachable_and_empty_when_offline() {
-    let summary = json!({
-        "readiness": "ready",
-        "os": "linux",
-        "form_factor": "desktop",
-        "roles": ["input_source", "input_sink", "screen_source", "screen_sink"],
-    });
-    let online = peer_status_row("dmn_linux", "maybe", "left", Ok(Ok(summary)));
-    assert_eq!(
-        online["roles"],
-        json!(["input_source", "input_sink", "screen_source", "screen_sink"])
-    );
-    let offline = peer_status_row(
-        "dmn_linux",
-        "maybe",
-        "left",
-        Ok(Err(fail(
-            Code::AuthorityUnavailable,
-            "SW_PEER_OFFLINE",
-            "timeout",
-        ))),
-    );
-    assert_eq!(offline["roles"], json!([]));
+        .unwrap();
+    assert!(coord.active_hosted_screen.lock().unwrap().is_none());
 }
 
 #[tokio::test]

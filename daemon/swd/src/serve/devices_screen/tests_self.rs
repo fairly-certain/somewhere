@@ -16,10 +16,19 @@ use super::tests::test_coordinator;
 
 #[derive(Clone, Copy)]
 enum StatusFault {
+    Role(&'static str),
     FailClosed,
     MalformedJson,
     Eof,
     Delay(Duration),
+}
+
+#[derive(Clone, Copy, Default)]
+enum AcceptMode {
+    #[default]
+    PublishImmediately,
+    PublishAfterHold,
+    Reject,
 }
 
 #[derive(Default)]
@@ -28,11 +37,15 @@ struct AgentState {
     stop_calls: Mutex<Vec<Option<String>>>,
     faults_acknowledged: AtomicU64,
     status_fault: Mutex<Option<StatusFault>>,
+    accept_mode: Mutex<AcceptMode>,
+    hold_accept: Mutex<Option<Arc<tokio::sync::Notify>>>,
+    published: tokio::sync::Notify,
+    hold_stop: Mutex<Option<Arc<tokio::sync::Notify>>>,
 }
 
 /// Real `0600` Unix-socket mock `plugged-in-agent` for deterministic parallel-safe screen tests.
-struct MockSeatAgent {
-    sock_path: PathBuf,
+pub(super) struct MockSeatAgent {
+    pub(super) sock_path: PathBuf,
     recorded_ops: Arc<Mutex<Vec<Value>>>,
     received: Arc<tokio::sync::Notify>,
     state: Arc<AgentState>,
@@ -40,7 +53,7 @@ struct MockSeatAgent {
 }
 
 impl MockSeatAgent {
-    async fn start(dir: &Path, control_cands: Value, media_cands: Value) -> Self {
+    pub(super) async fn start(dir: &Path, control_cands: Value, media_cands: Value) -> Self {
         let sock_path = dir.join("seat.sock");
         let listener = UnixListener::bind(&sock_path).expect("bind mock seat.sock");
         std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600))
@@ -77,6 +90,9 @@ impl MockSeatAgent {
                             let fault = *state.status_fault.lock().unwrap();
                             if let Some(fault) = fault {
                                 match fault {
+                                    StatusFault::Role(_) => {
+                                        state.faults_acknowledged.fetch_add(1, Ordering::SeqCst);
+                                    }
                                     StatusFault::Eof => {
                                         state.faults_acknowledged.fetch_add(1, Ordering::SeqCst);
                                         return;
@@ -125,10 +141,19 @@ impl MockSeatAgent {
                             });
                             if let Some(a) = active_entry {
                                 desc["active_screen_session"] = a;
+                                if let Some(StatusFault::Role(role)) = fault {
+                                    desc["active_screen_session"]["role"] = json!(role);
+                                }
                             }
                             json!({ "kind": "ok", "descriptor": desc })
                         }
                         "accept_screen_offer" => {
+                            let mode = *state.accept_mode.lock().unwrap();
+                            if matches!(mode, AcceptMode::Reject) {
+                                let error = b"{\"kind\":\"error\",\"code\":\"busy\"}\n";
+                                let _ = write_half.write_all(error).await;
+                                return;
+                            }
                             let offer = req.get("offer").cloned().unwrap_or(Value::Null);
                             let sid = offer["session_id"]
                                 .as_str()
@@ -141,11 +166,21 @@ impl MockSeatAgent {
                             } else {
                                 "view_only"
                             });
+                            let mut hold = state.hold_accept.lock().unwrap().clone();
+                            if matches!(mode, AcceptMode::PublishAfterHold)
+                                && let Some(gate) = hold.take()
+                            {
+                                gate.notified().await;
+                            }
                             let _ = state
                                 .active_hosted_sessions
                                 .lock()
                                 .unwrap()
                                 .insert(sid.clone(), peer);
+                            state.published.notify_one();
+                            if let Some(hold) = hold {
+                                hold.notified().await;
+                            }
                             json!({
                                 "kind": "ok",
                                 "answer": {
@@ -167,6 +202,10 @@ impl MockSeatAgent {
                         "stop_screen_session" => {
                             let sid = req["session_id"].as_str().map(str::to_owned);
                             state.stop_calls.lock().unwrap().push(sid.clone());
+                            let hold = state.hold_stop.lock().unwrap().clone();
+                            if let Some(hold) = hold {
+                                hold.notified().await;
+                            }
                             let mut active = state.active_hosted_sessions.lock().unwrap();
                             if let Some(sid) = sid {
                                 let _ = active.remove(&sid);
@@ -536,7 +575,7 @@ async fn reciprocal_screen_stops_can_cross_without_blocking_the_host() {
     };
     *coord.active_viewed_screen.lock().unwrap() = Some(view.clone());
 
-    // Suspend the outgoing stop at local viewer cleanup, before the federation RPC.
+    // Suspend the outgoing stop while its local viewer cleanup is pending.
     // The other daemon can be in exactly the same state when its stop arrives.
     let mut outgoing = std::pin::pin!(coord.screen_stop_impl(
         Some(peer.daemon),
@@ -571,30 +610,8 @@ async fn reciprocal_screen_stops_can_cross_without_blocking_the_host() {
     assert!(coord.active_viewed_screen.lock().unwrap().is_none());
 }
 
-#[test]
-fn offer_has_candidates_skips_empty_and_keeps_non_empty_or_malformed() {
-    assert!(!super::offer_has_candidates(&json!({})));
-    assert!(!super::offer_has_candidates(&json!({
-        "control_candidates": [],
-        "media_candidates": [],
-    })));
-    assert!(!super::offer_has_candidates(&json!({
-        "control_candidates": null,
-        "media_candidates": [],
-    })));
-    assert!(super::offer_has_candidates(&json!({
-        "control_candidates": [{ "addr": "100.64.0.2:41000", "kind": "tailscale" }],
-        "media_candidates": [],
-    })));
-    assert!(super::offer_has_candidates(&json!({
-        "control_candidates": [],
-        "media_candidates": [{ "addr": "100.64.0.2:41001", "kind": "tailscale" }],
-    })));
-    assert!(super::offer_has_candidates(&json!({
-        "control_candidates": "malformed",
-        "media_candidates": [],
-    })));
-}
-
 #[path = "tests_phase0.rs"]
 mod phase0;
+
+#[path = "tests_phase1.rs"]
+mod phase1;

@@ -63,12 +63,13 @@ pub(super) struct Coordinator {
     edges: Mutex<BTreeMap<String, String>>,
     arbiter: arb::DirectionArbiter,
     remediation_policy: route::RemediationPolicy,
-    pub(super) active_hosted_screen: Mutex<Option<HostedScreenLink>>,
+    pub(super) active_hosted_screen: Arc<Mutex<Option<HostedScreenLink>>>,
+    pub(super) host_rollbacks: Mutex<tokio::task::JoinSet<()>>,
     pub(super) active_viewed_screen: Mutex<Option<ViewedScreenLink>>,
     pub(super) pending_screen_cleanups: Mutex<Vec<ViewedScreenLink>>,
     next_screen_gen: AtomicU64,
     peer_cache: Mutex<BTreeMap<String, (Instant, Value)>>,
-    pub(super) screen_host_lock: AsyncMutex<()>,
+    pub(super) screen_host_lock: Arc<AsyncMutex<()>>,
     pub(super) screen_view_lock: AsyncMutex<()>,
     pub(super) seat_socket_override: Option<PathBuf>,
     /// Target-local seat access grants, the request nonce cache and the sovereign relays.
@@ -98,12 +99,13 @@ impl Coordinator {
             edges: Mutex::new(edges),
             arbiter: arb::DirectionArbiter::new(),
             remediation_policy: route::RemediationPolicy::from_env(),
-            active_hosted_screen: Mutex::new(None),
+            active_hosted_screen: Arc::default(),
+            host_rollbacks: Mutex::default(),
             active_viewed_screen: Mutex::new(None),
             pending_screen_cleanups: Mutex::new(pending),
             next_screen_gen: AtomicU64::new(1),
             peer_cache: Mutex::new(BTreeMap::new()),
-            screen_host_lock: AsyncMutex::new(()),
+            screen_host_lock: Arc::default(),
             screen_view_lock: AsyncMutex::new(()),
             seat_socket_override: None,
             seat,
@@ -577,6 +579,9 @@ pub(super) fn adapter(
     coordinator
 }
 
+pub(super) const SCREEN_CLEANUP_TIMEOUT: Duration =
+    sw_federation::seat::SEAT_STOP_TIMEOUT.saturating_add(Duration::from_secs(2));
+
 pub(super) fn retry_screen_cleanups(
     background: &mut tokio::task::JoinSet<()>,
     coordinator: &Arc<Coordinator>,
@@ -592,7 +597,7 @@ pub(super) fn retry_screen_cleanups(
                     {
                         let _view_guard = coordinator.screen_view_lock.lock().await;
                         let _ = tokio::time::timeout(
-                            Duration::from_secs(3),
+                            SCREEN_CLEANUP_TIMEOUT,
                             coordinator.retry_one_screen_cleanup(),
                         ).await;
                     }

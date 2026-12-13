@@ -1,7 +1,9 @@
 //! Screen-sharing stop flows for local desktop callers and scoped enrolled remote clients.
 
+use std::time::Duration;
+
 use serde_json::{Value, json};
-use sw_kernel::{Code, EffectError};
+use sw_kernel::{Code, EffectError, Reason};
 
 use super::super::devices::Coordinator;
 use super::super::devices_agent::{ViewedScreenLink, fail, locked};
@@ -14,7 +16,8 @@ impl Coordinator {
         caller_client_device_id: Option<String>,
     ) -> Result<Value, EffectError> {
         let _view_guard = self.screen_view_lock.lock().await;
-        let host_guard = self.screen_host_lock.lock().await;
+        // Snapshot synchronously so a busy host cannot stall outgoing cleanup.
+        // stop_matching_screens revalidates the generation under the host lock.
         let peer = peer.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
         let session_id = session_id
             .map(|s| s.trim().to_owned())
@@ -61,19 +64,13 @@ impl Coordinator {
                     ),
                 ));
             }
-            if let Some(h) = owned_hosted {
-                let _ = self
-                    .call_agent(&json!({
-                        "op": "stop_screen_session",
-                        "session_id": h.session_id,
-                    }))
-                    .await?;
-                self.clear_hosted_if_gen(h.generation);
-            }
-            drop(host_guard);
-            if let Some(v) = owned_viewed {
-                self.stop_viewed_link(v).await?;
-            }
+            self.stop_matching_screens(
+                owned_hosted,
+                owned_viewed.map(|v| self.stop_viewed_link(v)),
+                false,
+                None,
+            )
+            .await?;
             return Ok(json!({ "message": "Screen sharing stopped cleanly" }));
         }
 
@@ -120,40 +117,17 @@ impl Coordinator {
             }));
         }
 
-        let mut stopped_any = false;
-        // 1. Stop matching hosted (or wildcard/session_id-scoped local) session on plugged-in-agent.
-        if let Some(ref h) = stop_hosted {
-            let _ = self
-                .call_agent(&json!({
-                    "op": "stop_screen_session",
-                    "session_id": h.session_id,
-                }))
-                .await?;
-            self.clear_hosted_if_gen(h.generation);
-            stopped_any = true;
-        } else if peer.is_none() {
-            // Wildcard stop or session_id-only stop (e.g. host stopped after swd restart).
-            match self
-                .call_agent(&json!({
-                    "op": "stop_screen_session",
-                    "session_id": session_id,
-                }))
-                .await
-            {
-                Ok(_) => stopped_any = true,
-                Err(e) if e.reason.as_str() == "SW_DEVICE_AGENT_UNAVAILABLE" => {}
-                Err(_e) if stop_viewed.is_some() => {}
-                Err(e) => return Err(e),
-            }
-        }
-
-        // A reciprocal stop needs our host lock while we wait for the peer.
-        drop(host_guard);
-        // 2. Stop matching outgoing viewed session (remote host + agent-owned local viewer).
-        if let Some(ref v) = stop_viewed {
-            self.stop_viewed_link(v).await?;
-            stopped_any = true;
-        }
+        let stopped_any = self
+            .stop_matching_screens(
+                stop_hosted.as_ref(),
+                stop_viewed.as_ref().map(|v| self.stop_viewed_link(v)),
+                peer.is_none()
+                    && !stop_viewed
+                        .as_ref()
+                        .is_some_and(|v| v.agent_owned && session_id.is_some()),
+                session_id.as_deref(),
+            )
+            .await?;
 
         let message = if stopped_any {
             "Screen sharing stopped cleanly"
@@ -161,6 +135,66 @@ impl Coordinator {
             "No active screen-sharing session"
         };
         Ok(json!({ "message": message }))
+    }
+
+    // Both branches run under the view lock. Only local IPC takes the host lock,
+    // so a hung peer cannot delay a local stop or block a reciprocal request.
+    pub(super) async fn stop_matching_screens(
+        &self,
+        hosted: Option<&super::HostedScreenLink>,
+        viewed: Option<impl Future<Output = Result<(), EffectError>>>,
+        local_fallback: bool,
+        session_id: Option<&str>,
+    ) -> Result<bool, EffectError> {
+        let has_view = viewed.is_some();
+        let remote = async {
+            if let Some(stop) = viewed {
+                stop.await?;
+            }
+            Ok(())
+        };
+        let local = self.stop_local_screen(hosted, has_view, local_fallback, session_id);
+        let (remote, local) = tokio::join!(biased; remote, local);
+        let stopped = local?;
+        remote.map(|()| has_view || stopped)
+    }
+
+    async fn stop_local_screen(
+        &self,
+        hosted: Option<&super::HostedScreenLink>,
+        has_view: bool,
+        local_fallback: bool,
+        session_id: Option<&str>,
+    ) -> Result<bool, EffectError> {
+        if hosted.is_none() && !local_fallback {
+            return Ok(false);
+        }
+        let _guard = self.screen_host_lock.lock().await;
+        let current = locked(&self.active_hosted_screen)
+            .as_ref()
+            .map(|h| h.generation);
+        if current != hosted.map(|h| h.generation) {
+            return Ok(false);
+        }
+        let sid = hosted.map(|h| h.session_id.as_str()).or(session_id);
+        match self
+            .call_agent(&json!({"op":"stop_screen_session","session_id":sid}))
+            .await
+        {
+            Ok(_) => {
+                if let Some(h) = hosted {
+                    self.clear_hosted_if_gen(h.generation);
+                }
+                Ok(true)
+            }
+            Err(e)
+                if hosted.is_none()
+                    && (has_view || e.reason.as_str() == "SW_DEVICE_AGENT_UNAVAILABLE") =>
+            {
+                Ok(false)
+            }
+            Err(e) => Err(e),
+        }
     }
 
     pub(in super::super) async fn stop_viewed_link(
@@ -175,15 +209,40 @@ impl Coordinator {
     }
 
     pub(super) async fn send_screen_stop(&self, v: &ViewedScreenLink) -> Result<(), EffectError> {
-        if v.agent_owned {
-            self.stop_agent_screen_best_effort(&v.session_id).await;
-        }
         self.invalidate_peer_cache(&v.daemon);
-        match self
-            .federation
-            .peer_seat_screen_stop(&v.daemon, Some(&v.session_id))
-            .await
-        {
+        self.send_screen_stop_with(
+            v,
+            self.federation
+                .peer_seat_screen_stop(&v.daemon, Some(&v.session_id)),
+        )
+        .await
+    }
+
+    pub(super) async fn send_screen_stop_with(
+        &self,
+        v: &ViewedScreenLink,
+        remote: impl Future<Output = Result<Value, EffectError>>,
+    ) -> Result<(), EffectError> {
+        let local = async {
+            if v.agent_owned {
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    self.stop_agent_screen_best_effort(&v.session_id),
+                )
+                .await;
+            }
+        };
+        let remote = async { self.finish_remote_stop(v, remote.await) };
+        let (result, ()) = tokio::join!(biased; remote, local);
+        result
+    }
+
+    pub(super) fn finish_remote_stop(
+        &self,
+        v: &ViewedScreenLink,
+        reply: Result<Value, EffectError>,
+    ) -> Result<(), EffectError> {
+        match reply {
             Ok(_) => {
                 self.acknowledge_screen_cleanup(v);
                 Ok(())
@@ -192,13 +251,16 @@ impl Coordinator {
                 if err.reason.as_str() == "SW_DEVICE_STOP_FORBIDDEN" {
                     self.acknowledge_screen_cleanup(v);
                 }
-                Err(fail(
+                // Preserve the public partial-stop contract and the underlying
+                // distinction between a missing enrolment and a transient outage.
+                Err(EffectError::from_source(
                     err.code,
-                    "SW_DEVICE_SCREEN_STOP_PARTIAL",
+                    Reason::new("SW_DEVICE_SCREEN_STOP_PARTIAL"),
                     format!(
                         "remote screen-sharing stop failed for {} ({}): {}",
                         v.daemon, v.session_id, err.message
                     ),
+                    &err,
                 ))
             }
         }

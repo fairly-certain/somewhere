@@ -380,24 +380,51 @@ pub(crate) fn peer_error_to_effect(owner: &str, err: PeerError) -> EffectError {
     }
 }
 
+fn enrolled_target(
+    view: Result<Vec<Peer>, EffectError>,
+    owner: &str,
+    unknown: Reason,
+) -> Result<Peer, EffectError> {
+    // A failed View read gives no evidence that the peer is absent.
+    let peers = view.map_err(|err| EffectError {
+        code: Code::AuthorityUnavailable,
+        reason: reason::SW_PEER_UNREACHABLE,
+        retryable: true,
+        ..err
+    })?;
+    if let (peers::Standing::Enrolled, Some(peer)) = peers::standing(&peers, owner) {
+        return Ok(peer.clone());
+    }
+    let reason = if peers.iter().any(|p| p.daemon == owner) {
+        reason::SW_PEER_UNREACHABLE
+    } else {
+        unknown
+    };
+    Err(peers::failed(
+        Code::AuthorityUnavailable,
+        reason,
+        format!("{owner} is not an enrolled peer on this daemon"),
+    ))
+}
+
 impl Federation {
     pub(crate) async fn enrolled_peer_target(
         &self,
         owner: &str,
     ) -> Result<(Peer, String, String), EffectError> {
+        self.enrolled_peer_target_with_reason(owner, reason::SW_PEER_UNREACHABLE)
+            .await
+    }
+
+    pub(crate) async fn enrolled_peer_target_with_reason(
+        &self,
+        owner: &str,
+        unknown: Reason,
+    ) -> Result<(Peer, String, String), EffectError> {
         let daemon = self.daemon()?;
         let _ = self.node()?;
-        let peers = crate::capabilities::peers_now(self).await?;
-        let peer = match peers::standing(&peers, owner) {
-            (peers::Standing::Enrolled, Some(peer)) if peer.quarantined.is_none() => peer.clone(),
-            _ => {
-                return Err(peers::failed(
-                    Code::AuthorityUnavailable,
-                    reason::SW_PEER_UNREACHABLE,
-                    format!("{owner} is not an enrolled peer on this daemon"),
-                ));
-            }
-        };
+        let view = crate::capabilities::peers_now(self).await;
+        let peer = enrolled_target(view, owner, unknown)?;
         let address = crate::sync::address_of(&peer)?;
         Ok((peer, address, daemon.info().id.to_string()))
     }
@@ -611,6 +638,37 @@ impl PeerTunnelHub {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_peers_view_is_retryable_even_when_the_view_reports_unknown() {
+        let failure = peers::failed(
+            Code::Failed,
+            reason::SW_PEER_UNKNOWN,
+            "the peers View: offline",
+        );
+        let err = enrolled_target(Err(failure), "peer", reason::SW_PEER_UNKNOWN).unwrap_err();
+        assert_eq!(err.reason, reason::SW_PEER_UNREACHABLE);
+        assert_eq!(err.code, Code::AuthorityUnavailable);
+        assert!(err.retryable);
+    }
+
+    #[test]
+    fn only_a_missing_seat_target_is_unknown() {
+        let missing = enrolled_target(Ok(vec![]), "missing", reason::SW_PEER_UNKNOWN).unwrap_err();
+        assert_eq!(missing.reason, reason::SW_PEER_UNKNOWN);
+        let legacy =
+            enrolled_target(Ok(vec![]), "missing", reason::SW_PEER_UNREACHABLE).unwrap_err();
+        assert_eq!(legacy.reason, reason::SW_PEER_UNREACHABLE);
+        let timeout = peer_error_to_effect(
+            "offline",
+            PeerError::Timeout {
+                address: "peer.test".into(),
+                limit: crate::seat::SEAT_STOP_TIMEOUT,
+            },
+        );
+        assert_eq!(timeout.reason, reason::SW_PEER_UNREACHABLE);
+        assert!(timeout.retryable);
+    }
 
     #[test]
     fn parses_tunnel_query_and_percent_decodes_machine() {

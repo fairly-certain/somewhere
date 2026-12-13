@@ -187,7 +187,7 @@ pub(super) async fn call_local_agent_at(
                 "plugged-in-agent closed connection without replying",
             ));
         }
-        let resp: Value = serde_json::from_str(line.trim()).map_err(|e| {
+        let mut resp: Value = serde_json::from_str(line.trim()).map_err(|e| {
             fail(
                 Code::Failed,
                 "SW_DEVICE_SEAT_PROTOCOL",
@@ -208,6 +208,14 @@ pub(super) async fn call_local_agent_at(
                 _ => "SW_DEVICE_SEAT_ERROR",
             };
             return Err(fail(Code::Failed, reason, msg));
+        }
+        // Local seat listings expose the full descriptor as well as a summary.
+        if req["op"] == "status" {
+            if let Some(desc) = resp.get_mut("descriptor") {
+                ScreenCapabilities::advertise(desc);
+            } else if resp.get("protocol_version").is_some() {
+                ScreenCapabilities::advertise(&mut resp);
+            }
         }
         Ok(resp)
     };
@@ -244,6 +252,41 @@ pub(super) fn os_permissions_of(desc: &Value) -> Option<&Value> {
         .or_else(|| desc.get("permissions").filter(|v| v.is_object()))
 }
 
+/// Additive metadata on the existing JSON offer, answer and status objects.
+/// swd implements typed stops. Media features such as key_state_snapshot_v1
+/// are advertised only when the local agent actually offers them.
+#[derive(Debug, Default, serde::Deserialize, serde::Serialize)]
+pub(super) struct ScreenCapabilities {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    capabilities: Vec<String>,
+}
+
+impl ScreenCapabilities {
+    fn read(value: &Value) -> Self {
+        serde::Deserialize::deserialize(value).unwrap_or_default()
+    }
+
+    pub(super) fn advertise(value: &mut Value) {
+        let mut features = Self::read(value);
+        features.add_local_stop(value);
+    }
+
+    fn add_local_stop(&mut self, out: &mut Value) {
+        if !self.capabilities.iter().any(|name| name == "typed_stop_v1") {
+            self.capabilities.push("typed_stop_v1".into());
+        }
+        self.write_to(out);
+    }
+
+    fn write_to(&self, out: &mut Value) {
+        if let Some(obj) = out.as_object_mut()
+            && let Value::Object(fields) = json!(self)
+        {
+            obj.extend(fields);
+        }
+    }
+}
+
 pub(super) fn summarize_descriptor(desc: &Value) -> Value {
     let mut summary = json!({
         "protocol_version": desc.get("protocol_version").cloned().unwrap_or_else(|| json!(1)),
@@ -261,6 +304,7 @@ pub(super) fn summarize_descriptor(desc: &Value) -> Value {
     ) {
         drop(obj.insert("sources".to_owned(), sources.clone()));
     }
+    ScreenCapabilities::read(desc).add_local_stop(&mut summary);
     summary
 }
 
@@ -338,6 +382,7 @@ pub(super) fn peer_status_row(
             ) {
                 drop(obj.insert("sources".to_owned(), sources.clone()));
             }
+            ScreenCapabilities::read(&summary).write_to(&mut row);
             row
         }
         Ok(Err(err)) => unreachable_peer_row(daemon, display_name, remembered_edge, &err.message),

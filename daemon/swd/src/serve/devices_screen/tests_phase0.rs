@@ -135,22 +135,43 @@ impl ScreenPair {
         assert_eq!(rows.as_slice(), std::slice::from_ref(&self.link));
         let retry = &rows[0];
 
-        // Deliver that retry in process. There is no injectable federation stop RPC;
-        // mirror send_screen_stop's terminal replies (`stop.rs:187-194`) and use the real
-        // acknowledgement. Note: because this mirrors the current viewer predicate directly,
-        // F-01's red control flips green when host `stop_screen_session_impl` returns a
-        // non-`SW_DEVICE_STOP_FORBIDDEN` `Err` (a viewer-only predicate fix needs its own test).
+        // Deliver in process and exercise the real viewer acknowledgement predicate.
         let reply = self
             .host
             .stop_screen_session_impl(owner_caller(VIEWER), retry.session_id.clone())
             .await;
-        if reply.is_ok()
-            || matches!(&reply, Err(err) if err.reason.as_str() == "SW_DEVICE_STOP_FORBIDDEN")
-        {
-            self.viewer.acknowledge_screen_cleanup(retry);
-        }
+        let _ = self.viewer.finish_remote_stop(retry, reply.clone());
         reply
     }
+}
+
+#[tokio::test]
+async fn pending_offer_cannot_discard_cleanup_for_a_different_live_host() {
+    let pair = ScreenPair::start().await;
+    // The agent still hosts A while swd has an unconfirmed reservation for B.
+    {
+        let mut slot = pair.host.active_hosted_screen.lock().unwrap();
+        let pending = slot.as_mut().unwrap();
+        pending.generation = pair.host.next_screen_generation();
+        pending.session_id = "screen-pending".into();
+        pending.pending = true;
+    }
+    *pair.agent.state.status_fault.lock().unwrap() = Some(StatusFault::Eof);
+    let err = pair.stop().await.unwrap_err();
+    assert_eq!(err.reason.as_str(), "SW_DEVICE_AGENT_IO");
+    assert_eq!(
+        durable_cleanups(pair.viewer_home.path()).as_slice(),
+        std::slice::from_ref(&pair.link)
+    );
+    assert_eq!(pair.agent.active_count(), 1);
+
+    *pair.agent.state.status_fault.lock().unwrap() = None;
+    pair.stop().await.expect("agent confirms the live owner");
+    assert_eq!(pair.agent.active_count(), 0);
+    assert!(durable_cleanups(pair.viewer_home.path()).is_empty());
+    let slot = pair.host.active_hosted_screen.lock().unwrap();
+    assert_eq!(slot.as_ref().unwrap().session_id, "screen-pending");
+    assert!(slot.as_ref().unwrap().pending);
 }
 
 #[tokio::test]
@@ -225,14 +246,12 @@ async fn phase0_healthy_lockdown_without_restart_stops_agent() {
     );
 }
 
-// Phase 0 red control for F-01 (A02): pins the exact bug assertion so wrong-reason panics
-// (including unfired faults or setup errors) fail CI. Remove `#[should_panic]` in Phase 1.
 #[tokio::test]
-#[should_panic(expected = "live agent lost its cleanup")]
 async fn phase0_red_f01_agent_eof_must_not_delete_viewer_cleanup() {
     let pair = ScreenPair::start().await.restart_host();
     *pair.agent.state.status_fault.lock().unwrap() = Some(StatusFault::Eof);
-    let reply = pair.stop().await;
+    let reply = pair.stop().await.unwrap_err();
+    assert_eq!(reply.reason.as_str(), "SW_DEVICE_AGENT_IO");
     assert!(
         pair.agent.acknowledgements() >= 1,
         "unknown: status fault never fired"
@@ -243,6 +262,33 @@ async fn phase0_red_f01_agent_eof_must_not_delete_viewer_cleanup() {
         [pair.link],
         "live agent lost its cleanup after {reply:?}"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn unverified_agent_status_retains_cleanup_across_viewer_restart() {
+    for (fault, reason) in [
+        (StatusFault::MalformedJson, "SW_DEVICE_SEAT_PROTOCOL"),
+        (StatusFault::FailClosed, "SW_DEVICE_SEAT_ERROR"),
+        (StatusFault::Role("bogus"), "SW_DEVICE_SEAT_PROTOCOL"),
+        (
+            StatusFault::Delay(Duration::from_secs(30)),
+            "SW_DEVICE_AGENT_TIMEOUT",
+        ),
+    ] {
+        let pair = ScreenPair::start().await.restart_host();
+        *pair.agent.state.status_fault.lock().unwrap() = Some(fault);
+        let err = pair.stop().await.unwrap_err();
+        assert_eq!(err.reason.as_str(), reason);
+        assert_eq!(pair.agent.ops().last().unwrap()["op"], "status");
+        assert_eq!(pair.agent.active_count(), 1);
+        assert!(pair.agent.state.stop_calls.lock().unwrap().is_empty());
+        drop(pair.viewer);
+        let restarted = test_coordinator(pair.viewer_home.path());
+        assert_eq!(
+            *restarted.pending_screen_cleanups.lock().unwrap(),
+            [pair.link]
+        );
+    }
 }
 
 // Phase 0 red control for F-11 (A03): pins the exact bug assertion so wrong-reason panics

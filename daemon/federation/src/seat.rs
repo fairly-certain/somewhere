@@ -34,7 +34,7 @@ use crate::{Federation, PeerEvidence};
 
 const SEAT_STATUS_TIMEOUT: Duration = Duration::from_secs(3);
 const SEAT_OFFER_TIMEOUT: Duration = Duration::from_secs(12);
-const SEAT_STOP_TIMEOUT: Duration = Duration::from_secs(6);
+pub const SEAT_STOP_TIMEOUT: Duration = Duration::from_secs(6);
 
 /// Request body for `POST /v1/peers/seat/offer`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -424,6 +424,16 @@ impl PeerClient {
 }
 
 impl Federation {
+    // Only absence from a successfully read peer view proves the daemon is unknown.
+    // Preview and tunnel callers retain their historical unreachable reason.
+    async fn enrolled_seat_target(
+        &self,
+        owner: &str,
+    ) -> Result<(Peer, String, String), EffectError> {
+        self.enrolled_peer_target_with_reason(owner, reason::SW_PEER_UNKNOWN)
+            .await
+    }
+
     /// Lists all enrolled, non-quarantined remote peers known to this daemon.
     pub async fn enrolled_remote_peers(&self) -> Result<Vec<Peer>, EffectError> {
         let daemon = self.daemon()?;
@@ -451,7 +461,7 @@ impl Federation {
 
     /// Queries an enrolled remote peer's Plugged-In seat status over Tailscale.
     pub async fn peer_seat_status(&self, owner: &str) -> Result<Value, EffectError> {
-        let (peer, address, claim) = self.enrolled_peer_target(owner).await?;
+        let (peer, address, claim) = self.enrolled_seat_target(owner).await?;
         let node = self.node()?;
         let answer = node
             .client
@@ -527,7 +537,7 @@ impl Federation {
         modifier_policy: &str,
         switch_direction: bool,
     ) -> Result<PeerSeatAnswer, EffectError> {
-        let (peer, address, claim) = self.enrolled_peer_target(owner).await?;
+        let (peer, address, claim) = self.enrolled_seat_target(owner).await?;
         let node = self.node()?;
         let mut payload = json!({
             "offer": offer,
@@ -560,7 +570,7 @@ impl Federation {
         owner: &str,
         session_id: Option<&str>,
     ) -> Result<Value, EffectError> {
-        let (peer, address, claim) = self.enrolled_peer_target(owner).await?;
+        let (peer, address, claim) = self.enrolled_seat_target(owner).await?;
         let node = self.node()?;
         let payload = json!({ "session_id": session_id });
         let answer = node
@@ -585,7 +595,7 @@ impl Federation {
         owner: &str,
         offer: Value,
     ) -> Result<PeerSeatAnswer, EffectError> {
-        let (peer, address, claim) = self.enrolled_peer_target(owner).await?;
+        let (peer, address, claim) = self.enrolled_seat_target(owner).await?;
         let node = self.node()?;
         let (answer, remote_ip) = node
             .client
@@ -605,7 +615,7 @@ impl Federation {
         owner: &str,
         session_id: Option<&str>,
     ) -> Result<Value, EffectError> {
-        let (peer, address, claim) = self.enrolled_peer_target(owner).await?;
+        let (peer, address, claim) = self.enrolled_seat_target(owner).await?;
         let node = self.node()?;
         let answer = node
             .client

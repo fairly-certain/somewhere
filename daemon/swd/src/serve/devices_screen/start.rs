@@ -14,9 +14,10 @@ use super::super::devices::sanitize_self;
 use super::super::devices::seat_authz::SeatAdmission;
 use super::super::devices::{seat_iroh, seat_model};
 use super::super::devices_agent::{
-    HostedScreenLink, ScreenSpec, ViewedScreenLink, agent_screen_offer, fail, generate_session_id,
-    locked, peer_display_name, select_enrolled_peer,
+    HostedScreenLink, ScreenCapabilities, ScreenSpec, ViewedScreenLink, agent_screen_offer, fail,
+    generate_session_id, locked, peer_display_name, select_enrolled_peer,
 };
+use super::PendingHostGuard;
 
 /// Cancellation can drop the offer future or the rollback itself. Keep the original
 /// identity until the view is registered or the peer has acknowledged its stop.
@@ -108,6 +109,7 @@ impl Coordinator {
         let (mut offer, binding_token, expires_at_unix_s) = self
             .prepare_screen_offer(&session_id, &target.daemon, &peer_label, &spec, &params)
             .await?;
+        ScreenCapabilities::advertise(&mut offer);
         if let Some(obj) = offer.as_object_mut() {
             drop(obj.insert("seat".into(), json!(seat)));
             if let Some(request) = relayed_request {
@@ -271,31 +273,24 @@ impl Coordinator {
             spec.permissions = "view_only";
         }
 
-        let _host_guard = self.screen_host_lock.lock().await;
+        let own_ts_ips = self
+            .federation
+            .tailscale_status(false)
+            .await
+            .map(|s| s.addresses())
+            .unwrap_or_default();
+        let host_guard = self.screen_host_lock.clone().lock_owned().await;
 
         let existing = { locked(&self.active_hosted_screen).clone() };
         if let Some(prev) = existing {
             let can_replace = params.owner_client_device_id.is_none()
                 || prev.owner_client_device_id == params.owner_client_device_id;
             if can_replace {
-                self.stop_agent_screen_best_effort(&prev.session_id).await;
+                self.call_agent(&json!({"op":"stop_screen_session", "session_id":prev.session_id}))
+                    .await?;
                 self.clear_hosted_if_gen(prev.generation);
             } else {
-                let still_live = self
-                    .agent_hosted_screen_session()
-                    .await
-                    .is_some_and(|(sid, _)| sid == prev.session_id);
-                if still_live || prev.pending {
-                    return Err(fail(
-                        Code::Failed,
-                        "SW_DEVICE_SEAT_BUSY",
-                        format!(
-                            "screen sharing session ({}) is already active for another peer",
-                            prev.session_id
-                        ),
-                    ));
-                }
-                self.clear_hosted_if_gen(prev.generation);
+                self.reconcile_previous_host(&prev).await?;
             }
         }
 
@@ -322,56 +317,30 @@ impl Coordinator {
                 media_candidates: &[],
                 now_unix_s,
             });
+        ScreenCapabilities::advertise(&mut offer);
         if let (Some(iroh), Some(obj)) = (viewer_iroh, offer.as_object_mut()) {
             drop(obj.insert(seat_iroh::IROH_FIELD.into(), iroh));
         }
         let expires_at_unix_s = now_unix_s.saturating_add(sanitize::SCREEN_OFFER_TTL_SECS);
 
-        let generation = self.next_screen_generation();
-        let owner_node = params
-            .owner_client_device_id
-            .clone()
-            .unwrap_or_else(|| "local".to_owned());
-        {
-            let mut active = locked(&self.active_hosted_screen);
-            *active = Some(HostedScreenLink {
+        let mut pending = PendingHostGuard::new(
+            self,
+            host_guard,
+            HostedScreenLink {
                 daemon: own_daemon.clone(),
-                node: owner_node,
+                node: params
+                    .owner_client_device_id
+                    .clone()
+                    .unwrap_or_else(|| "local".to_owned()),
                 session_id: session_id.clone(),
                 viewer_node_id: viewer_node_id.to_owned(),
                 owner_client_device_id: params.owner_client_device_id.clone(),
                 controller_key_id: admission.and_then(|a| a.controller_key_id),
-                generation,
+                generation: self.next_screen_generation(),
                 pending: true,
-            });
-        }
-
-        let resp = match self
-            .call_agent(&json!({
-                "op": "accept_screen_offer",
-                "offer": offer,
-                "peer_daemon_id": own_daemon,
-            }))
-            .await
-        {
-            Ok(r) => r,
-            Err(err) => {
-                self.clear_hosted_if_gen(generation);
-                return Err(err);
-            }
-        };
-
-        let mut answer = resp.get("answer").cloned().unwrap_or(resp);
-        if let Some(obj) = answer.as_object_mut() {
-            let _ = obj.remove("session_binding_token");
-        }
-        let ready = answer.get("readiness").and_then(Value::as_str) == Some("ready");
-        let own_ts_ips = self
-            .federation
-            .tailscale_status(false)
-            .await
-            .map(|s| s.addresses())
-            .unwrap_or_default();
+            },
+        );
+        let mut answer = pending.accept(offer, &own_daemon).await?;
         // Remote clients must never receive loopback (127.0.0.1 / ::1) candidates.
         let allow_loopback = params.owner_client_device_id.is_none();
         let validated = sanitize_self::validate_self_screen_answer(
@@ -393,22 +362,11 @@ impl Coordinator {
         let viewer_grant = match validated {
             Ok(grant) => grant,
             Err(err) => {
-                if ready {
-                    self.stop_agent_screen_best_effort(&session_id).await;
-                }
-                self.clear_hosted_if_gen(generation);
+                pending.rollback().await;
                 return Err(err);
             }
         };
-
-        {
-            let mut active = locked(&self.active_hosted_screen);
-            if let Some(ref mut link) = *active
-                && link.generation == generation
-            {
-                link.pending = false;
-            }
-        }
+        pending.commit();
 
         Ok(json!({
             "session_id": session_id,
