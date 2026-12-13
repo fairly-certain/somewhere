@@ -84,6 +84,9 @@ func TestLaunchdAgentRecordsItsFingerprintAndLeavesAnUnchangedAgentAlone(t *test
 	if err != nil {
 		t.Fatal(err)
 	}
+	if !strings.Contains(string(content), "<key>ProcessType</key>\n\t<string>Interactive</string>") {
+		t.Fatalf("launchd plist must declare Interactive ProcessType to avoid utility QoS clamping:\n%s", content)
+	}
 	if got := (launchdAgent{h.setup}).fingerprint(content); got != recorded {
 		t.Fatalf("recorded %s, current %s", recorded, got)
 	}

@@ -357,6 +357,8 @@ func (a launchdAgent) plist() ([]byte, error) {
 			<integer>384</integer>
 		</dict>
 	</dict>
+	<key>ProcessType</key>
+	<string>Interactive</string>
 	<key>RunAtLoad</key>
 	<true/>
 	<key>KeepAlive</key>
