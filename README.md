@@ -84,7 +84,7 @@ Somewhere bundles 11 Agent Skills generated from `swd`'s Describe View: `sw-work
 
 ## Documentation
 
-The [documentation index](docs/README.md) covers the CLI, machine setup, and agent workflows. The [architecture index](docs/architecture/README.md) covers the kernel, client interfaces, and SDKs. Maintainers work on proposals, plans, and ideas in the private [Somewhere planning repository](https://github.com/fairly-certain/somewhere-internal).
+The [documentation index](docs/README.md) covers the CLI, machine setup, and agent workflows. The [architecture index](docs/architecture/README.md) covers the kernel, client interfaces, and SDKs. Maintainers work on proposals, plans, and ideas in the private [Somewhere planning index](https://github.com/fairly-certain/fairly-certain-internal/tree/main/products/somewhere).
 
 See the [contribution terms](CONTRIBUTING.md), [security policy](SECURITY.md), and [trademark guidance](TRADEMARKS.md).
 

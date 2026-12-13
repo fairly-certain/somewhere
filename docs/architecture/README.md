@@ -14,4 +14,4 @@ Start with the subsystem you need to understand. For commands and host procedure
 | Experimental provider | [Browser unkernel](../../providers/compute/browser-unkernel/README.md) |
 | Verification and outstanding findings | [Checks and gates](../contributing/gates.md), [state models](../../spec/README.md), [structural lint](../../lint/ast-grep/README.md), [scenarios](../proposals/forge/core-platform/scenarios.md), [findings](../proposals/forge/core-platform/findings.md) |
 
-Several public design records and verification inputs retain their original paths under `docs/proposals/forge/core-platform`. The private [planning index](https://github.com/fairly-certain/somewhere-internal) is the place to edit future proposals, delivery plans, and ideas.
+Several public design records and verification inputs retain their original paths under `docs/proposals/forge/core-platform`. The private [planning index](https://github.com/fairly-certain/fairly-certain-internal/tree/main/products/somewhere) is the place to edit future proposals, delivery plans, and ideas.

@@ -32,4 +32,4 @@ Start with the [quickstart](../README.md#quickstart) to install Somewhere and ru
 
 ## Proposals, plans and ideas
 
-Maintainers edit these in the private [Somewhere planning repository](https://github.com/fairly-certain/somewhere-internal), which also holds internal reviews and qualification evidence.
+Maintainers edit these in the private [Somewhere planning index](https://github.com/fairly-certain/fairly-certain-internal/tree/main/products/somewhere), which also holds internal reviews and qualification evidence.
