@@ -431,7 +431,7 @@ fn alert_hint(code: &str, row: &Value) -> String {
     }
     match code {
         "SW_UNTRACKED_CLOUD_RESOURCES" => {
-            "Run `sw ownership` or `sw provider list --refresh` to adopt or destroy untracked resources."
+            "Run `sw provider list --refresh` to refresh counts and `sw ownership` to inspect unmatched resources."
                 .into()
         }
         "SW_BILLING_UNMANAGEABLE" => {

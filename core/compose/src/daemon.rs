@@ -88,6 +88,10 @@ pub trait DaemonHandle: Send + Sync + fmt::Debug {
     ) -> ComposeFuture<'a, Result<ViewPage, CoreError>> {
         self.view(request)
     }
+    /// Resource owners reported by the enrolled daemons in their latest heartbeats.
+    fn peer_owned_resources(&self) -> BTreeMap<String, String> {
+        BTreeMap::new()
+    }
     fn by_key<'a>(
         &'a self,
         scope: Scope,
@@ -147,6 +151,10 @@ impl FamilyDaemon {
 
     pub async fn catalogue_view(&self, request: ViewRequest) -> Result<ViewPage, CoreError> {
         self.0.catalogue_view(request).await
+    }
+
+    pub fn peer_owned_resources(&self) -> BTreeMap<String, String> {
+        self.0.peer_owned_resources()
     }
 
     pub async fn by_key(

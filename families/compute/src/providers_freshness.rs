@@ -305,6 +305,7 @@ fn alert_state_firing(alert: &ProviderAlert, kind: &str) -> Value {
 pub(crate) fn reconcile_samples(
     freshness: &ProviderFreshnessTracker,
     samples: Vec<InstanceSample>,
+    peer_running_by_scope: BTreeMap<String, u64>,
 ) -> ObserveOutput {
     let mut tracker = lock(&freshness.state);
     let mut effective_running = BTreeMap::new();
@@ -332,7 +333,7 @@ pub(crate) fn reconcile_samples(
     }
 
     let mut scope_for_instance = BTreeMap::new();
-    let mut running_by_scope = BTreeMap::new();
+    let mut running_by_scope = peer_running_by_scope;
     for sample in &samples {
         let scope = sample
             .row
@@ -435,7 +436,7 @@ pub(crate) fn reconcile_samples(
                     used: Some(used),
                     delta: Some(delta),
                     message: format!(
-                        "Provider {} reports {used} active sandboxes vs {known_scope} tracked locally ({delta} untracked across {consecutive} consecutive cycles).",
+                        "Provider {} reports {used} active sandboxes vs {known_scope} tracked across the fleet ({delta} untracked across {consecutive} consecutive cycles).",
                         sample.id
                     ),
                 };

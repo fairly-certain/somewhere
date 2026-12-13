@@ -168,6 +168,10 @@ impl DaemonHandle for Daemon {
         Box::pin(Daemon::catalogue_view(self, request))
     }
 
+    fn peer_owned_resources(&self) -> std::collections::BTreeMap<String, String> {
+        Daemon::peer_owned_resources(self)
+    }
+
     fn by_key<'a>(
         &'a self,
         scope: Scope,

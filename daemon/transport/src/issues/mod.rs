@@ -293,8 +293,9 @@ pub async fn issues_page(
             detail: Some("modules View unavailable when deriving issues".into()),
         });
     }
+    // `hosts` is an optional legacy projection. Current daemons expose provider and
+    // peer coverage through their registered views.
     for (view_name, missing) in [
-        ("hosts", hosts_page.is_none()),
         ("notifications", notifications_page.is_none()),
         ("readiness", readiness_page.is_none()),
         ("providers", providers_page.is_none()),

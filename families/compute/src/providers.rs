@@ -3,7 +3,7 @@
 //! live economics, plus Wave 1b zero-churn canonical hashing (excluding `observed_at`),
 //! quota-change piggyback follow-ups, and untracked/auth alerting.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::{Future, poll_fn};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -194,6 +194,87 @@ fn row_belongs_to_instance(row: &Value, instance_id: &str) -> bool {
             .pointer("/current/provider_instance")
             .and_then(Value::as_str)
             == Some(instance_id)
+}
+
+fn current_replica(row: &Value) -> bool {
+    row.get("reachable").and_then(Value::as_bool) == Some(true)
+        && row.get("owner_freshness").and_then(Value::as_str) == Some("current")
+        && row.get("freshness").and_then(Value::as_str) == Some("current")
+}
+
+fn native_resource_id(row: &Value) -> Option<&str> {
+    row.pointer("/current/external_id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .or_else(|| resource_id(row))
+        .filter(|id| !id.is_empty())
+}
+
+fn known_peer_running_by_scope(
+    local_provider_scopes: &BTreeMap<&str, &str>,
+    local_machines: &[Value],
+    peer_machines: &[Value],
+    peer_providers: &[Value],
+    peer_owned: &BTreeMap<String, String>,
+) -> BTreeMap<String, u64> {
+    let remote_scopes: BTreeMap<_, _> = peer_providers
+        .iter()
+        .filter(|row| current_replica(row))
+        .filter_map(|row| {
+            let owner = row.get("owner")?.as_str()?;
+            let instance = row.pointer("/current/instance")?.as_str()?;
+            let scope = row.pointer("/current/economics/account_scope")?.as_str()?;
+            Some(((owner, instance), scope))
+        })
+        .collect();
+    let mut counted = BTreeSet::new();
+    for row in local_machines
+        .iter()
+        .filter(|row| is_running_machine_row(row))
+    {
+        if let Some(native) = native_resource_id(row) {
+            for (&instance, &scope) in local_provider_scopes {
+                if row_belongs_to_instance(row, instance) {
+                    counted.insert((scope, native));
+                }
+            }
+        }
+    }
+    let local_accounts: BTreeSet<_> = local_provider_scopes.values().copied().collect();
+    let mut by_scope = BTreeMap::new();
+    for row in peer_machines
+        .iter()
+        .filter(|row| current_replica(row) && is_running_machine_row(row))
+    {
+        let Some((owner, instance, machine, native)) = (|| {
+            Some((
+                row.get("owner")?.as_str()?,
+                row.pointer("/current/provider_instance")?.as_str()?,
+                row.pointer("/current/machine")?.as_str()?,
+                native_resource_id(row)?,
+            ))
+        })() else {
+            continue;
+        };
+        let Some(&scope) = remote_scopes.get(&(owner, instance)) else {
+            continue;
+        };
+        // A shared account can report the same sandbox through multiple daemons or aliases.
+        // Require an ownership heartbeat from the row's owner and deduplicate by native ID.
+        if local_accounts.contains(scope)
+            && [native, machine, resource_id(row).unwrap_or_default()]
+                .iter()
+                .any(|id| peer_owned.get(*id).is_some_and(|daemon| daemon == owner))
+            && counted.insert((scope, native))
+        {
+            *by_scope.entry(scope.to_owned()).or_insert(0) += 1;
+        }
+    }
+    by_scope
+}
+
+fn resource_id(row: &Value) -> Option<&str> {
+    row.pointer("/current/resource/id").and_then(Value::as_str)
 }
 
 /// `providers.observe.v1`'s handler.
@@ -461,7 +542,35 @@ impl Observe {
             })
             .collect();
         let samples = join_all(futures).await;
-        Ok(reconcile_samples(&self.family.freshness, samples))
+        let peer_owned = daemon.peer_owned_resources();
+        let mut peer_running = BTreeMap::new();
+        if !peer_owned.is_empty()
+            && let MachinesViewRead::Page(local_machines) = &machines
+        {
+            let scopes = samples
+                .iter()
+                .filter_map(|sample| {
+                    let scope = sample.row.economics.as_ref()?.account_scope.as_deref()?;
+                    Some((sample.id.as_str(), scope))
+                })
+                .collect();
+            if let Ok(all_machines) = daemon.catalogue_view(view(crate::MACHINES_VIEW)).await
+                && let Ok(all_providers) = daemon.catalogue_view(view(crate::PROVIDERS_VIEW)).await
+            {
+                peer_running = known_peer_running_by_scope(
+                    &scopes,
+                    &local_machines.rows,
+                    &all_machines.rows,
+                    &all_providers.rows,
+                    &peer_owned,
+                );
+            }
+        }
+        Ok(reconcile_samples(
+            &self.family.freshness,
+            samples,
+            peer_running,
+        ))
     }
 }
 
@@ -520,6 +629,49 @@ impl Verb for Observe {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_quota_counts_only_distinct_running_resources_owned_by_current_account_peers() {
+        let scopes = BTreeMap::from([("boat", "account-a")]);
+        let owned = BTreeMap::from([
+            ("boat/overlap".into(), "dmn_peer".into()),
+            ("boat/tracked".into(), "dmn_peer".into()),
+            ("boat/stale".into(), "dmn_peer".into()),
+            ("boat/other".into(), "dmn_other".into()),
+        ]);
+        let provider = |owner, scope| {
+            json!({
+                "owner": owner, "reachable": true, "owner_freshness": "current", "freshness": "current",
+                "current": {"instance": "boat", "economics": {"account_scope": scope}}
+            })
+        };
+        let running = |owner, name, id, freshness| {
+            json!({
+                "owner": owner, "reachable": true, "owner_freshness": freshness, "freshness": "current",
+                "current": {"provider_instance": "boat", "machine": name, "external_id": id, "observed": "running"}
+            })
+        };
+        let overlap = running("dmn_peer", "boat/overlap", "bx_1", "current");
+        let tracked = running("dmn_peer", "boat/tracked", "bx_2", "current");
+        let count = known_peer_running_by_scope(
+            &scopes,
+            std::slice::from_ref(&overlap),
+            &[
+                overlap.clone(),
+                tracked.clone(),
+                tracked,
+                running("dmn_peer", "boat/rogue", "bx_3", "current"),
+                running("dmn_peer", "boat/stale", "bx_4", "stale"),
+                running("dmn_other", "boat/other", "bx_5", "current"),
+            ],
+            &[
+                provider("dmn_peer", "account-a"),
+                provider("dmn_other", "account-b"),
+            ],
+            &owned,
+        );
+        assert_eq!(count, BTreeMap::from([("account-a".into(), 1)]));
+    }
 
     fn coverage(status: CoverageStatus, freshness: Freshness, complete: bool) -> Coverage {
         Coverage {
@@ -688,7 +840,7 @@ mod tests {
             auth_error: None,
             economics_stale: true,
         };
-        let out = reconcile_samples(&tracker, vec![sample]);
+        let out = reconcile_samples(&tracker, vec![sample], BTreeMap::new());
         assert!(
             out.quota_mismatches.is_empty(),
             "stale cached economics must not trigger quota mismatches: {:?}",
