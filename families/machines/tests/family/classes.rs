@@ -758,10 +758,27 @@ const ENTRIES: &[Entry] = &[
 
 const EMULATOR_READ: &[(&str, &str)] = &[(
     r#"
-file=/run/somewhere/emulators.json
-if test -f "$file" && test ! -L "$file" && test -r "$file"; then
-    head -c 32769 "$file"
-fi
+uid=$(id -u)
+for file in \
+    /run/somewhere/emulators.json \
+    "${XDG_RUNTIME_DIR:+$XDG_RUNTIME_DIR/somewhere-emulators.json}" \
+    "${XDG_RUNTIME_DIR:+$XDG_RUNTIME_DIR/emulators.json}" \
+    "$HOME/.local/state/somewhere/emulators.json" \
+    /tmp/somewhere-emulators.json
+do
+    case "$file" in
+        /*) ;;
+        *) continue ;;
+    esac
+    if test -f "$file" && test ! -L "$file" && test -r "$file"; then
+        if [ "$file" = /tmp/somewhere-emulators.json ]; then
+            owner=$(stat -c %u "$file" 2>/dev/null || stat -f %u "$file" 2>/dev/null || echo "")
+            [ "$owner" = "$uid" ] || continue
+        fi
+        head -c 32769 "$file"
+        exit 0
+    fi
+done
 "#,
     "only checks the guest state file and reads a bounded prefix",
 )];
