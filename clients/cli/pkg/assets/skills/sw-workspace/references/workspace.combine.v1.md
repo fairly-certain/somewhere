@@ -10,7 +10,7 @@ Combine another workspace's edits into this one; refused until a merge exists.
   - `machine` string, required: As the machines View names it, such as apple/int-9313.
   - `repository` string, required: Its path under ~/stack, such as services/api.
   - `instance` string: The provider instance; the host's own when absent.
-  - `repositories` array: Further repositories the workspace spans.
+  - `repositories` array
 
 ```sh
 sw mcp call workspace.combine.v1 '{"from":["frontend"],"machine":"apple/int-9313","repository":"services/api"}' --key <key>

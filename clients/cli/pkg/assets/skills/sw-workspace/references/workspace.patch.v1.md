@@ -14,7 +14,7 @@ Apply several structured edits to files in a running machine all or not at all, 
   - `instance` string
   - `omit_stderr_on_success` boolean: Drop verify stderr on exit 0 (default true).
   - `refresh_digests_after_verify` boolean: Re-read after_digests after passing verify (e.g. formatters; default false).
-  - `repositories` array
+  - `repositories` array: Extra repositories in scope.
   - `repository` string
   - `revert_on_verify_failure` boolean: Auto-rollback patched files if verify exits non-zero.
   - `root` string

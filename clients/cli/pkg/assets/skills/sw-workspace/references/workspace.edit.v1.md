@@ -10,7 +10,7 @@ Run one edit command in a checkout as its one writer; the touched files are snap
   - `machine` string, required: As the machines View names it, such as apple/int-9313.
   - `repository` string, required: Its path under ~/stack, such as services/api.
   - `instance` string: The provider instance; the host's own when absent.
-  - `repositories` array: Further repositories the workspace spans.
+  - `repositories` array
   - `step` string: A name for the step; the Intent key when absent.
 
 ```sh

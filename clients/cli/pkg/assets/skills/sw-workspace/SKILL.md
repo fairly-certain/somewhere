@@ -59,7 +59,7 @@ before you run the command.
 
 - `instance`: Provider instance (default: local host).
 - `machine`: Target from machines View (e.g. apple/int-9313).
-- `repositories`: Extra repositories in scope.
+- `repositories`: Further repositories the workspace spans.
 - `repository`: Path under ~/stack (e.g. services/api).
 - `root`: Dir under $HOME instead of repository (default: $HOME).
 

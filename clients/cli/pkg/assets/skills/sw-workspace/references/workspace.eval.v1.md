@@ -13,7 +13,7 @@ Run a short JavaScript (Node.js) or Python Code-Mode script inside a running mac
   - `language` string: "js" (default) or "python".
   - `max_output_bytes` integer: Max stdout/stderr bytes (default 24576, max 65536).
   - `omit_stderr_on_success` boolean: Drop stderr when script succeeds (default false).
-  - `repositories` array
+  - `repositories` array: Extra repositories in scope.
   - `repository` string
   - `root` string
   - `strip_ansi` boolean: Strip ANSI/CR redraws (default true).
