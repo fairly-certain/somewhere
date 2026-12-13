@@ -3,7 +3,7 @@ use crate::protocol::{self, Display, Frame, Input, Request, Status};
 use crate::video::{Subscription, Video};
 use crate::{ios, scrcpy};
 use std::fs::File;
-use std::io::{self, Write};
+use std::io;
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::{Arc, Mutex, Weak};
 use std::thread;
@@ -45,12 +45,11 @@ impl Drop for Control {
 impl Control {
     fn send(&mut self, input: Input, display: Display) -> io::Result<()> {
         self.fence.valid()?;
-        let w: &mut dyn Write = match &mut self.sink {
-            Sink::Device(server) => &mut server.socket,
-            Sink::Test(file) => file,
-            Sink::Simulator(session) => return session.inject(&self.fence, input, display),
-        };
-        scrcpy::inject(w, input, display)
+        match &mut self.sink {
+            Sink::Device(server) => server.send(&self.fence, input, display),
+            Sink::Test(file) => scrcpy::inject(file, input, display),
+            Sink::Simulator(session) => session.inject(&self.fence, input, display),
+        }
     }
 }
 

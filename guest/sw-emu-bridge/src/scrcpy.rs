@@ -1,5 +1,6 @@
 //! scrcpy-server 3.3.1. A separate control-only instance uses raw display
 //! coordinates, so the shared video instance must run at native resolution.
+use crate::fence::Fence;
 use crate::process::command;
 use crate::protocol::{Display, Frame, Input, MAX_FRAME, invalid, read};
 use std::io::{self, Read, Write};
@@ -9,11 +10,12 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 const TIMEOUT: Duration = Duration::from_secs(8);
+const MOVE_RECHECK_LIMIT: u8 = 32;
 
-fn adb(serial: &str, bounded: bool) -> Command {
-    let mut cmd = if bounded {
+fn adb(serial: &str, limit: Option<&str>) -> Command {
+    let mut cmd = if let Some(seconds) = limit {
         let mut timeout = command("timeout");
-        timeout.args(["-k", "1", "8", "adb"]);
+        timeout.args(["-k", "1", seconds, "adb"]);
         timeout
     } else {
         command("adb")
@@ -23,7 +25,7 @@ fn adb(serial: &str, bounded: bool) -> Command {
 }
 
 fn run(serial: &str, args: &[&str]) -> io::Result<String> {
-    let output = adb(serial, true).args(args).output()?;
+    let output = adb(serial, Some("8")).args(args).output()?;
     if !output.status.success() {
         return Err(io::Error::other("guest adb failed"));
     }
@@ -44,6 +46,31 @@ pub(crate) fn check_boot(serial: &str, expected: &str) -> io::Result<()> {
 pub(crate) struct Server {
     child: Child,
     pub socket: TcpStream,
+    _jar: Jar,
+    moves_since_check: Option<u8>,
+}
+
+// Own the remote file from push onwards, including failed starts. Server::drop
+// closes the socket and reaps the child before this field is dropped.
+struct Jar {
+    serial: String,
+    path: String,
+}
+
+impl Drop for Jar {
+    fn drop(&mut self) {
+        // Keep fence restoration bounded even with an offline device. Don't
+        // capture pipes that a surviving adb descendant could hold open.
+        let _ = adb(&self.serial, Some("1"))
+            .args(["shell", "rm", "-f", &self.path])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+fn needs_boot_check(input: &Input, moves: Option<u8>) -> bool {
+    !matches!(input, Input::Touch(1, ..)) || moves.is_none_or(|n| n >= MOVE_RECHECK_LIMIT)
 }
 
 struct Forward<'a>(&'a str, String);
@@ -59,10 +86,13 @@ impl Server {
     pub(crate) fn start(serial: &str, control: bool, boot: &str) -> io::Result<Self> {
         static NEXT: AtomicU32 = AtomicU32::new(1);
         let id = (std::process::id() << 12 ^ NEXT.fetch_add(1, Ordering::Relaxed)) & 0x7fff_ffff;
-        let jar = format!("/data/local/tmp/sw-scrcpy-{id:08x}.jar");
+        let jar = Jar {
+            serial: serial.into(),
+            path: format!("/data/local/tmp/sw-scrcpy-{id:08x}.jar"),
+        };
         run(
             serial,
-            &["push", "/usr/local/share/scrcpy/scrcpy-server", &jar],
+            &["push", "/usr/local/share/scrcpy/scrcpy-server", &jar.path],
         )?;
         let port = run(
             serial,
@@ -76,10 +106,10 @@ impl Server {
         .map_err(|_| invalid())?;
         // Remove the listener as soon as the one private socket is connected.
         let _forward = Forward(serial, format!("tcp:{port}"));
-        let mut child = adb(serial, false)
+        let mut child = adb(serial, None)
             .args([
                 "shell",
-                &format!("CLASSPATH={jar}"),
+                &format!("CLASSPATH={}", jar.path),
                 "app_process",
                 "/",
                 "com.genymobile.scrcpy.Server",
@@ -98,7 +128,12 @@ impl Server {
             .spawn()?;
         match connect(port, &mut child) {
             Ok(socket) => {
-                let server = Self { socket, child };
+                let server = Self {
+                    socket,
+                    child,
+                    _jar: jar,
+                    moves_since_check: None,
+                };
                 check_boot(serial, boot)?;
                 Ok(server)
             }
@@ -108,6 +143,30 @@ impl Server {
                 Err(e)
             }
         }
+    }
+
+    fn ensure_running(&mut self) -> io::Result<()> {
+        if self.child.try_wait()?.is_some() {
+            return Err(io::Error::other("scrcpy-server exited"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn send(&mut self, fence: &Fence, input: Input, display: Display) -> io::Result<()> {
+        self.ensure_running()?;
+        if needs_boot_check(&input, self.moves_since_check) {
+            fence.check_android_boot()?;
+            self.moves_since_check = Some(0);
+            self.ensure_running()?;
+        } else if let Some(moves) = &mut self.moves_since_check {
+            *moves = moves.saturating_add(1);
+        }
+        if let Err(e) = inject(&mut self.socket, input, display) {
+            // A partial write is never safe to retry, even on the same boot.
+            fence.check_android_boot()?;
+            return Err(e);
+        }
+        Ok(())
     }
 }
 
@@ -222,6 +281,23 @@ pub(crate) fn inject(w: &mut dyn Write, input: Input, display: Display) -> io::R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_moves_can_reuse_a_recent_boot_check() {
+        let movement = Input::Touch(1, 0, 0);
+        assert!(needs_boot_check(&movement, None));
+        assert!(!needs_boot_check(&movement, Some(MOVE_RECHECK_LIMIT - 1)));
+        assert!(needs_boot_check(&movement, Some(MOVE_RECHECK_LIMIT)));
+        for input in [
+            Input::Touch(0, 0, 0),
+            Input::Touch(2, 0, 0),
+            Input::Key(0, 4),
+            Input::Text("x".into()),
+        ] {
+            assert!(needs_boot_check(&input, Some(0)));
+        }
+    }
+
     #[test]
     fn v3_header_and_packets() -> io::Result<()> {
         let display = header(&mut &b"h265\0\0\x04\x38\0\0\x09\x60"[..])?;

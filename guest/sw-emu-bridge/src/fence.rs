@@ -100,6 +100,11 @@ impl Guest {
 }
 
 impl Fence {
+    pub(crate) fn check_android_boot(&self) -> io::Result<()> {
+        crate::scrcpy::check_boot(&self.guest.serial, &self.boot)?;
+        self.valid()
+    }
+
     pub(crate) fn check_ios_boot(&self) -> io::Result<&str> {
         crate::ios::check_boot(&self.guest, &self.boot)?;
         self.valid()?;

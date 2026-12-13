@@ -1,0 +1,18 @@
+#!/bin/sh
+[ "$1 $2" = "-s emulator-5554" ] || exit 1
+shift 2
+echo "$*" >>"$HOME/calls"
+case "$*" in
+    'shell getprop sys.boot_id')
+        if [ -f "$HOME/rebooted" ]; then echo boot2; else echo boot1; fi ;;
+    'push /usr/local/share/scrcpy/scrcpy-server '*) : >"$HOME/${3##*/}" ;;
+    'shell rm -f /data/local/tmp/sw-scrcpy-'*.jar)
+        if [ -f "$HOME/offline" ]; then exit 1; fi
+        if [ -f "$HOME/stalled" ]; then exec sleep 15; fi
+        rm -f "$HOME/${4##*/}" ;;
+    'forward tcp:0 localabstract:scrcpy_'*) echo "$PORT" ;;
+    'forward --remove tcp:'*) ;;
+    'shell CLASSPATH='*'control=true video=false') echo $$ >"$HOME/control.pid"; exec sleep 15 ;;
+    'shell CLASSPATH='*) exec sleep 15 ;;
+    *) exit 2 ;;
+esac

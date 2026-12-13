@@ -68,24 +68,10 @@ impl Bridge {
             }
         }
         if let Some(port) = adb {
-            let script = home.path().join("adb");
-            fs::write(
-                &script,
-                r#"#!/bin/sh
-[ "$1 $2" = "-s emulator-5554" ] || exit 1
-shift 2
-echo "$*" >>"$HOME/calls"
-case "$*" in
-    'shell getprop sys.boot_id') echo boot1 ;;
-    'push /usr/local/share/scrcpy/scrcpy-server '*) ;;
-    'forward tcp:0 localabstract:scrcpy_'*) echo "$PORT" ;;
-    'forward --remove tcp:'*) ;;
-    'shell CLASSPATH='*) exec sleep 15 ;;
-    *) exit 2 ;;
-esac
-"#,
-            )?;
-            fs::set_permissions(&script, fs::Permissions::from_mode(0o700))?;
+            // Use one immutable executable across concurrent mock devices.
+            let adb = fs::canonicalize("tests/stream/adb")?;
+            assert_ne!(adb.metadata()?.permissions().mode() & 0o111, 0);
+            std::os::unix::fs::symlink(adb, home.path().join("adb"))?;
             cmd.env("PORT", port.to_string())
                 .env("PATH", format!("{}:/usr/bin:/bin", home.path().display()));
         } else if synthetic {
@@ -268,29 +254,39 @@ fn replacement_boot_rejects_stale_input_and_cleanup() -> io::Result<()> {
     Ok(())
 }
 
-#[test]
-fn private_adb_starts_control_only_after_grant() -> io::Result<()> {
+#[path = "stream/android.rs"]
+mod android;
+
+fn android_bridge() -> io::Result<(Bridge, TcpListener)> {
     let listener = TcpListener::bind("127.0.0.1:0")?;
     listener.set_nonblocking(true)?;
     let b = Bridge::launch(false, Some(listener.local_addr()?.port()), false, false)?;
-    let connect = |mode| {
-        std::thread::scope(|scope| -> io::Result<_> {
-            let client = scope.spawn(|| b.connect(mode, "boot1", 0));
-            let mut backend = None;
-            eventually(|| {
-                backend = listener.accept().ok();
-                backend.is_some()
-            });
-            let (mut socket, _) = backend.expect("private scrcpy socket");
-            socket.set_nonblocking(false)?;
-            socket.set_read_timeout(Some(Duration::from_secs(2)))?;
-            socket.write_all(&[0])?;
-            if mode == 0 {
-                socket.write_all(b"h264\0\0\x04\x38\0\0\x07\x80")?;
-            }
-            Ok((client.join().expect("handshake")?, socket))
-        })
-    };
+    Ok((b, listener))
+}
+
+fn connect_adb(b: &Bridge, listener: &TcpListener, mode: u8) -> io::Result<(TcpStream, TcpStream)> {
+    std::thread::scope(|scope| -> io::Result<_> {
+        let client = scope.spawn(|| b.connect(mode, "boot1", 0));
+        let mut backend = None;
+        eventually(|| {
+            backend = listener.accept().ok();
+            backend.is_some()
+        });
+        let (mut socket, _) = backend.expect("private scrcpy socket");
+        socket.set_nonblocking(false)?;
+        socket.set_read_timeout(Some(Duration::from_secs(2)))?;
+        socket.write_all(&[0])?;
+        if mode == 0 {
+            socket.write_all(b"h264\0\0\x04\x38\0\0\x07\x80")?;
+        }
+        Ok((client.join().expect("handshake")?, socket))
+    })
+}
+
+#[test]
+fn private_adb_starts_control_only_after_grant() -> io::Result<()> {
+    let (b, listener) = android_bridge()?;
+    let connect = |mode| connect_adb(&b, &listener, mode);
     let calls = b.home.path().join("calls");
     assert!(!calls.exists());
     let (mut observer, mut video) = connect(0)?;
@@ -305,7 +301,20 @@ fn private_adb_starts_control_only_after_grant() -> io::Result<()> {
     let log = fs::read_to_string(&calls)?;
     assert_eq!(log.matches("control=true video=false").count(), 1);
     assert_eq!(log.matches("forward --remove").count(), 2);
-    assert!(!log.contains("5555"));
+    assert!(
+        !log.split_whitespace()
+            .any(|arg| arg == "5555" || arg.ends_with(":5555"))
+    );
+    let jars: Vec<_> = log
+        .lines()
+        .filter_map(|s| {
+            s.strip_prefix("push /usr/local/share/scrcpy/scrcpy-server /data/local/tmp/")
+        })
+        .map(|name| b.home.path().join(name))
+        .collect();
+    assert_eq!(jars.len(), 2);
+    assert_ne!(jars[0], jars[1]);
+    assert!(jars.iter().all(|jar| jar.is_file()));
     human.write_all(&[0x11, 1, 0, 0, 0, 4])?;
     let mut key = [0; 14];
     control.read_exact(&mut key)?;
@@ -313,6 +322,8 @@ fn private_adb_starts_control_only_after_grant() -> io::Result<()> {
     human.write_all(&[0x13])?;
     state(&mut observer, "agent")?;
     assert_eq!(control.read(&mut [0])?, 0);
+    assert!(!jars[1].exists());
+    assert!(jars[0].is_file());
     refused(human, 0x12)?;
     // The same encoder serves raw and WebSocket subscribers. Exercise both
     // extended WebSocket lengths at the exact framing boundaries.
@@ -328,6 +339,7 @@ fn private_adb_starts_control_only_after_grant() -> io::Result<()> {
     drop(ws);
     drop(observer);
     assert_eq!(video.read(&mut [0])?, 0);
+    eventually(|| !jars[0].exists());
     Ok(())
 }
 
