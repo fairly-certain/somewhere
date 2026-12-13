@@ -66,7 +66,7 @@ A tokio timeout in a Rust test is marked too: `bound(timeout)` when it bounds an
 `debt(timeout)` or `ok(timeout)` when the test expects it to run out, which is a real wait of
 its whole duration ([the counts](gates.md#the-scorecard-and-its-ratchets)).
 
-A timing test runs only in a quiet tier: `make p7-quick`, `make p7` and the nightly run, the
+A timing test runs only in a quiet tier: `make p7-quick`, `make p7` and the weekly run, the
 live gates, and `make dev-loop-measures`. Smoke and `targeted` never run one at its measured size,
 because a busy host fails it (F170, F172, F174). At the smoke size the P7 rigs record nothing
 and fail no target.
