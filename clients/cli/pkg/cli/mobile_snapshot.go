@@ -3,6 +3,7 @@ package cli
 import (
 	"errors"
 	"fmt"
+	"os"
 
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/assets"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/capability"
@@ -25,6 +26,7 @@ type mobileSnapshot struct {
 func (m mobileCLI) snapshotCommand() *cobra.Command {
 	var res mobileSnapshot
 	var allowPayg bool
+	var bridgePath string
 	cmd := &cobra.Command{
 		Use: "snapshot", Short: "Build an Android 15 image and print its capture ID without editing config",
 		Long: "Use a clean disposable x86_64 Debian/Ubuntu base with KVM and root or passwordless sudo. Running this command accepts the Android SDK licences on the builder. The image contains no checkout or booted device.",
@@ -44,12 +46,25 @@ func (m mobileCLI) snapshotCommand() *cobra.Command {
 				"machine.delete.v1 " + res.TempTarget,
 				"Report the capture for " + res.Instance + " (configuration unchanged)",
 			}
+			if bridgePath != "" {
+				res.Steps[1] += " with sw-emu-bridge"
+			}
 			var err error
 			if !res.DryRun {
+				var bridge []byte
+				if bridgePath != "" {
+					bridge, err = os.ReadFile(bridgePath)
+					if err != nil {
+						return fmt.Errorf("read sw-emu-bridge: %w", err)
+					}
+					if len(bridge) == 0 {
+						return clierror.New("SW_MOBILE_SNAPSHOT", "empty sw-emu-bridge binary")
+					}
+				}
 				if err = m.preflight(cmd, res.BaseInstance, allowPayg); err != nil {
 					return err
 				}
-				err = m.snapshot(cmd, &res)
+				err = m.snapshot(cmd, &res, bridge)
 			}
 			if structured(m.options.format) {
 				return errors.Join(err, encodeOutput(cmd.OutOrStdout(), m.options.format, res))
@@ -67,12 +82,13 @@ func (m mobileCLI) snapshotCommand() *cobra.Command {
 		}}
 	cmd.Flags().StringVar(&res.Instance, "instance", mobileDefaultProvider, "Android image profile to report")
 	cmd.Flags().StringVar(&res.BaseInstance, "base-instance", "boat", "Clean KVM-capable builder profile")
+	cmd.Flags().StringVar(&bridgePath, "bridge", "", "Optional Linux x86_64 sw-emu-bridge binary to install for native viewing")
 	cmd.Flags().BoolVar(&res.DryRun, "dry-run", false, "Print the plan without contacting swd")
 	cmd.Flags().BoolVar(&allowPayg, "allow-payg", false, "Allow a paid or unpriced builder")
 	return cmd
 }
 
-func (m mobileCLI) snapshot(cmd *cobra.Command, res *mobileSnapshot) (err error) {
+func (m mobileCLI) snapshot(cmd *cobra.Command, res *mobileSnapshot, bridge []byte) (err error) {
 	s := mobileSession{Target: res.TempTarget, Provider: res.BaseInstance}
 	if err = m.create(cmd, &s); err != nil {
 		return err
@@ -83,6 +99,11 @@ func (m mobileCLI) snapshot(cmd *cobra.Command, res *mobileSnapshot) (err error)
 		err = errors.Join(err, delErr)
 	}()
 	dir := "/tmp/" + randomUploadNonce()
+	if len(bridge) != 0 {
+		if err = m.upload(cmd, s.Target, dir+"/sw-emu-bridge", bridge); err != nil {
+			return err
+		}
+	}
 	for _, name := range []string{"sw-android-provision.sh", "sw-android-emu.sh"} {
 		data, readErr := assets.ProvisionBundle.ReadFile("provision/guest/" + name)
 		if readErr != nil {
@@ -94,7 +115,7 @@ func (m mobileCLI) snapshot(cmd *cobra.Command, res *mobileSnapshot) (err error)
 	}
 	if _, err = m.exec(cmd, s.Target, "bash", "-c", `set -e
 bash "$1/sw-android-provision.sh" --seal-disposable
-rm -f "$1/sw-android-provision.sh" "$1/sw-android-emu.sh"
+rm -f "$1/sw-android-provision.sh" "$1/sw-android-emu.sh" "$1/sw-emu-bridge"
 rmdir "$1"`, "--", dir); err != nil {
 		return err
 	}

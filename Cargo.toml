@@ -12,6 +12,7 @@ members = [
     "clients/core",
     "clients/remote",
     "guest/sw-guestd",
+    "guest/sw-emu-bridge",
     "guest/guest-protocol",
     "testing/boundary",
     "testing/harness",

@@ -13,7 +13,7 @@ use std::net::Shutdown;
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
@@ -120,17 +120,12 @@ fn spawn(user: &str) -> Result<Arc<Worker>, Failure> {
     let (ours, theirs) = UnixStream::pair().map_err(unavailable)?;
     ours.set_write_timeout(Some(WRITE_DEADLINE))
         .map_err(unavailable)?;
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "home(process): the agent starts its own workspace worker"
-    )]
-    let mut command = Command::new("/proc/self/exe");
+    let mut command = crate::command::clean_command("/proc/self/exe");
     command.arg("--worker");
     for base in crate::path_guard::test_bases() {
         command.arg("--allow-root").arg(base);
     }
     command
-        .env_clear()
         .env("HOME", &account.home)
         .env("USER", &account.username)
         .env("LOGNAME", &account.username)

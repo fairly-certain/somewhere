@@ -190,7 +190,8 @@ func TestMobileLifecycle(t *testing.T) {
 	if first.SourceSHA == "" || first.Emulators[0].APKHash != f.digest || first.Generation != 5 {
 		t.Fatalf("session: %+v", first)
 	}
-	if out = f.run(t, "status", "--refresh"); !strings.Contains(out, "boot-1") {
+	f.ready = strings.Replace(f.ready, `"stream_port":null`, `"stream_port":27183`, 1)
+	if out = f.run(t, "status", "--refresh"); !strings.Contains(out, "boot-1") || !strings.Contains(out, "27183") {
 		t.Fatalf("refresh: %s", out)
 	}
 	dest := t.TempDir()
@@ -280,6 +281,18 @@ func TestMobileSnapshot(t *testing.T) {
 	}
 }
 
+func TestMobileSnapshotWithBridge(t *testing.T) {
+	f := mobileDaemon(t)
+	bridge := filepath.Join(t.TempDir(), "sw-emu-bridge")
+	if err := os.WriteFile(bridge, []byte("test guest executable"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	out := f.run(t, "snapshot", "--bridge", bridge)
+	if !strings.Contains(out, "sw-emu-bridge") || len(f.sent) != 9 {
+		t.Fatalf("expected one additional bridge upload: %s (%d operations)", out, len(f.sent))
+	}
+}
+
 func TestMobileEmulatorContract(t *testing.T) {
 	var rows []mobileEmulator
 	if err := json.Unmarshal([]byte(mobileFixture), &rows); err != nil {
@@ -309,13 +322,18 @@ func TestMobileGuest(t *testing.T) {
 		}
 	}
 	home := t.TempDir()
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, name := range []string{"sw-android-provision.sh", "sw-android-emu.sh"} {
 		src, err := assets.ProvisionBundle.ReadFile("provision/guest/" + name)
 		if err != nil {
 			t.Fatal(err)
 		}
 		// Redirect both absolute system paths. Never use host KVM, ADB or runtime state.
-		script := strings.NewReplacer("/dev/kvm", home+"/missing-kvm", "/run/somewhere", home+"/missing-run").Replace(string(src))
+		script := strings.NewReplacer("/dev/kvm", home+"/missing-kvm", "/run/somewhere", home+"/missing-run",
+			"/usr/local/bin/sw-emu-bridge", executable).Replace(string(src))
 		if err = os.WriteFile(filepath.Join(home, name), []byte(script), 0o700); err != nil {
 			t.Fatal(err)
 		}
@@ -382,8 +400,29 @@ echo "package: name='com.example.app'"
 	if got := probe("ready", "boot1", "install", "~/test.apk", digest, "boot1", "js1"); got.APKHash != digest || got.JSRevision != "js1" || got.AppPackage != "com.example.app" {
 		t.Fatalf("install: %+v", got)
 	}
-	if got := probe("ready", "boot1", "status"); got.APKHash != digest {
+	if got := probe("ready", "boot1", "status"); got.APKHash != digest || got.StreamPort != nil {
 		t.Fatalf("lost app: %+v", got)
+	}
+	if _, err := run("ready", "boot1", "sw-android-emu.sh", "fence-check"); err != nil {
+		t.Fatal(err)
+	}
+	const dir = ".local/state/sw-android/"
+	write(dir+"control-fence.json", `{"controller":"human","boot_id":"boot1"}`)
+	write(dir+"bridge.pid", strconv.Itoa(os.Getpid()))
+	write(dir+"bridge.ready", "127.0.0.1:27183")
+	if got := probe("ready", "boot1", "status"); got.Controller != "human" || got.StreamPort == nil || *got.StreamPort != 27183 {
+		t.Fatalf("missing active takeover: %+v", got)
+	}
+	for _, args := range [][]string{{"fence-check"}, {"install", "~/test.apk", digest, "boot1"}, {"agent-device", "tap", "1", "1"}} {
+		var exit *exec.ExitError
+		if _, err := run("ready", "boot1", append([]string{"sw-android-emu.sh"}, args...)...); !errors.As(err, &exit) || !bytes.Contains(exit.Stderr, []byte("human control")) {
+			t.Fatalf("missing fence for %v: %v", args, err)
+		}
+	}
+	for _, name := range []string{"bridge.pid", "bridge.ready", "control-fence.json"} {
+		if err := os.Remove(filepath.Join(home, dir, name)); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if got := probe("ready", "boot2", "status"); got.APKHash != "" || got.JSRevision != "" {
 		t.Fatalf("stale app: %+v", got)

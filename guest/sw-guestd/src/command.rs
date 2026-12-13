@@ -13,6 +13,18 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 
+/// Both request commands and workspace workers start without the root
+/// agent's environment. Each caller supplies the target user's environment.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "home(process): the guest's command and worker runner"
+)]
+pub(crate) fn clean_command(program: &str) -> Command {
+    let mut command = Command::new(program);
+    command.env_clear();
+    command
+}
+
 pub(crate) struct Prepared {
     program: String,
     argv: Vec<String>,
@@ -381,12 +393,7 @@ impl Prepared {
         let image = Image::new(program, argv, environment);
         let credential = self.credential.clone();
         let terminal = matches!(mode, Mode::Terminal);
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "home(process): the guest's command runner"
-        )]
-        let mut command = Command::new(&self.program);
-        command.env_clear();
+        let mut command = clean_command(&self.program);
         let [stdin, stdout, stderr] = stdio;
         command.stdin(stdin).stdout(stdout).stderr(stderr);
         // SAFETY: the closure runs in the forked child before exec. It calls only async-signal-safe

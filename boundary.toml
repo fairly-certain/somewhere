@@ -145,6 +145,7 @@ sw-verb = ["sw-kernel", "sw-kernel-types"]
 # dependencies and runtime-free, shared by sw-guestd and sw-provider-firecracker.
 sw-guest-protocol = []
 sw-guestd = ["sw-guest-protocol"]
+sw-emu-bridge = []
 # Test only: the daemon-wiring harness, a development edge of forged alone (phase 7, item G).
 # It drives the daemon through the client core, as decision 5 asks.
 sw-harness = ["sw-client-core"]

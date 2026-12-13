@@ -4437,6 +4437,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "sw-emu-bridge"
+version = "0.2.0"
+dependencies = [
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "sw-extensions"
 version = "0.2.0"
 dependencies = [

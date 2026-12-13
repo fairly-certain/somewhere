@@ -57,6 +57,16 @@ as_root install -Dm644 "$tmp/scrcpy-server" /usr/local/share/scrcpy/scrcpy-serve
 npm --cache "$tmp/npm" install -g --prefix /opt/sw-android --no-audit --no-fund node@22 agent-device@0.21.44
 agent-device --version
 as_root install -m755 "$(dirname "$0")/sw-android-emu.sh" /usr/local/bin/sw-android-emu.sh
+if [[ -f $(dirname "$0")/sw-emu-bridge ]]; then
+    as_root install -m755 "$(dirname "$0")/sw-emu-bridge" /usr/local/bin/sw-emu-bridge
+    /usr/local/bin/sw-emu-bridge --version
+    mv /opt/sw-android/bin/agent-device /opt/sw-android/bin/agent-device-real
+    cat >/opt/sw-android/bin/agent-device <<'WRAPPER'
+#!/usr/bin/env bash
+exec /usr/local/bin/sw-android-emu.sh agent-device "$@"
+WRAPPER
+    chmod 755 /opt/sw-android/bin/agent-device
+fi
 cat >"$tmp/android.sh" <<'PROFILE'
 export ANDROID_HOME=/opt/sw-android/sdk
 export PATH="$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$ANDROID_HOME/cmdline-tools/latest/bin:/opt/sw-android/bin:$PATH"

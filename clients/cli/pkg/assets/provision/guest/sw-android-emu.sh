@@ -17,20 +17,72 @@ fi
 
 fail() { echo "sw-android-emu: $*" >&2; exit 1; }
 device() { timeout 10 adb -s "$serial" "$@" 9>&- | tr -d '\r'; }
+bridge=/usr/local/bin/sw-emu-bridge
+fence="$dir/control-fence.json"
+bridge_running() {
+    local pid
+    [[ -f $dir/bridge.pid && -f $dir/bridge.ready ]] || return 1
+    pid=$(<"$dir/bridge.pid")
+    [[ $pid =~ ^[1-9][0-9]*$ && /proc/$pid/exe -ef $bridge &&
+        $(<"$dir/bridge.ready") == 127.0.0.1:27183 ]]
+}
+
+start_bridge() {
+    [[ -x $bridge ]] || return 0
+    if bridge_running; then return; fi
+    rm -f "$dir/bridge.ready"
+    nohup "$bridge" --state-file "$state_file" --ready-file "$dir/bridge.ready" \
+        </dev/null >"$dir/bridge.log" 2>&1 9>&- &
+    local pid=$!
+    echo "$pid" >"$dir/bridge.pid"
+    for _ in {1..100}; do
+        if bridge_running; then return; fi
+        kill -0 "$pid" 2>/dev/null || break
+        sleep 0.05
+    done
+    if [[ /proc/$pid/exe -ef $bridge ]]; then kill "$pid" || true; fi
+    fail "bridge failed to listen; see $dir/bridge.log"
+}
+
+stop_bridge() {
+    if bridge_running; then
+        local pid
+        pid=$(<"$dir/bridge.pid")
+        kill "$pid"
+        for _ in {1..100}; do
+            if ! bridge_running; then break; fi
+            sleep 0.05
+        done
+        if bridge_running; then fail "bridge did not exit"; fi
+    fi
+    rm -f "$dir/bridge.ready" "$dir/bridge.pid"
+}
+
+# Keep fd 9 locked until the agent action finishes. The bridge takes this
+# same lock to grant or return control. An unreadable fence fails closed.
+fence_check() {
+    [[ ! -e $fence && ! -L $fence ]] || fail "human control active; release control first"
+}
+
 boot_id=
 package=
 digest=
 revision=
 state=stopped
 publish() {
-    local controller=idle tmp
+    local controller=idle tmp stream=null
     if [[ $state == ready ]]; then controller=agent; fi
+    if [[ -f $fence ]] && jq -e --arg boot "$boot_id" \
+        '.controller=="human" and (.boot_id==null or .boot_id==$boot)' "$fence" >/dev/null; then
+        controller=human
+    fi
+    if bridge_running; then stream=27183; fi
     tmp=$(mktemp "$state_file.XXXXXX")
     jq -n --arg boot "$boot_id" --arg state "$state" --arg controller "$controller" \
         --arg package "$package" --arg digest "$digest" --arg revision "$revision" \
-        --arg now "$(date -u +%FT%TZ)" \
+        --arg now "$(date -u +%FT%TZ)" --argjson stream "$stream" \
         '[{id:"emu-5554",platform:"android",serial:"emulator-5554",boot_id:$boot,
-           state:$state,headless:true,controller:$controller,adb_port:5555,stream_port:null,
+           state:$state,headless:true,controller:$controller,adb_port:5555,stream_port:$stream,
            app_package:$package,apk_sha256:$digest,js_revision:$revision,updated_at:$now}]' >"$tmp"
     mv -fT "$tmp" "$state_file"
 }
@@ -81,7 +133,18 @@ restore_app() {
 }
 
 case ${1:-status} in
+    fence-check)
+        fence_check
+        exit 0
+        ;;
+    agent-device)
+        fence_check
+        shift
+        /opt/sw-android/bin/agent-device-real "$@" 9>&-
+        exit $?
+        ;;
     start)
+        fence_check
         [[ -c /dev/kvm && -r /dev/kvm && -w /dev/kvm ]] || fail "accessible /dev/kvm required; enable nested KVM"
         emulator -accel-check >&2 || fail "KVM acceleration unavailable"
         probe
@@ -103,6 +166,8 @@ case ${1:-status} in
             fi
             sleep 2
         done
+        start_bridge
+        publish
         ;;
     status)
         probe
@@ -110,6 +175,7 @@ case ${1:-status} in
         publish
         ;;
     install)
+        fence_check
         apk=${2:?expected APK path}
         if [[ $apk == \~/* ]]; then apk="$HOME/${apk#\~/}"; fi
         expected=${3:?expected APK SHA-256}
@@ -129,7 +195,9 @@ case ${1:-status} in
         publish
         ;;
     stop)
+        fence_check
         probe
+        stop_bridge
         if [[ $state == ready || $state == adb_ready ]]; then
             device emu kill >&2
         elif [[ $state == booting ]]; then
@@ -146,6 +214,6 @@ case ${1:-status} in
         state=stopped
         publish
         ;;
-    *) fail "usage: sw-android-emu.sh start|status|stop|install APK SHA256 [BOOT_ID [JS_REVISION]]" ;;
+    *) fail "usage: sw-android-emu.sh start|status|stop|fence-check|agent-device ARGS...|install APK SHA256 [BOOT_ID [JS_REVISION]]" ;;
 esac
 cat "$state_file"

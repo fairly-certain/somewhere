@@ -365,6 +365,7 @@ func (m mobileCLI) emulator(cmd *cobra.Command, target, action string, args ...s
 	}
 	e := rows[0]
 	if e.Platform != "android" || e.Serial != "emulator-5554" || e.ID != "emu-5554" || !e.Headless || e.ADBPort != 5555 || e.UpdatedAt.IsZero() ||
+		(e.StreamPort != nil && *e.StreamPort != 27183) ||
 		!slices.Contains([]string{"ready", "booting", "adb_ready", "degraded", "stopped"}, e.State) || !slices.Contains([]string{"agent", "idle", "human"}, e.Controller) ||
 		(e.State == "ready" && e.BootID == "") || (action != "status" && e.State != "ready") {
 		return e, clierror.New("SW_MOBILE_GUEST", "invalid emulator identity or readiness on "+target)
