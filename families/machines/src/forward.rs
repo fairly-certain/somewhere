@@ -19,6 +19,7 @@ use crate::RegisterError;
 pub use crate::emulators::SimulatorStream;
 use crate::handlers::{Instances, refused};
 use crate::reason;
+use crate::row::MachineName;
 use crate::verb::{Failure, ran};
 
 /// The capability name.
@@ -40,6 +41,15 @@ pub struct UpstreamHttp {
     pub cookie_exchange_url: Option<String>,
 }
 
+/// Destination resolved by the owning daemon for each authenticated peer tunnel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerForwardTarget {
+    pub owner: String,
+    pub machine: String,
+    pub instance: Option<String>,
+    pub port: u16,
+}
+
 /// Parameters for one host-to-guest TCP or remote HTTP(S) forward.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ForwardSpec {
@@ -52,6 +62,7 @@ pub struct ForwardSpec {
     pub upstream_http: Option<UpstreamHttp>,
     /// Revalidate a host simulator stream before each new connection.
     pub simulator: Option<SimulatorStream>,
+    pub peer: Option<PeerForwardTarget>,
 }
 
 /// Summary reported when a port forward finishes.
@@ -83,13 +94,17 @@ pub trait PortForwarder: Send + Sync + std::fmt::Debug {
 pub struct ForwardArguments {
     /// Machine name (`provider/name` or bare name on the host's instance).
     pub machine: String,
+    /// Owning daemon ID from the machines View for a federated machine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "String")]
+    pub owner: Option<String>,
     /// Guest TCP port to forward to (1..=65535).
     pub guest_port: u16,
     /// Loopback host address to bind (`127.0.0.1`, `::1`, or `localhost`; default `127.0.0.1`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
     pub listen_host: Option<String>,
-    /// Local port to bind (0 selects an ephemeral port; defaults to `guest_port`).
+    /// Local port to bind (0 selects an ephemeral port; defaults to 0 for peers and host simulators, otherwise `guest_port`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "u16")]
     pub listen_port: Option<u16>,
@@ -239,9 +254,10 @@ impl Verb for Forward {
         }))
         .arguments(&[
             ("machine", "Its provider/name, as the machines View names it."),
+            ("owner", "Owning daemon ID from the machines View for a federated machine."),
             ("guest_port", "Guest TCP port to forward to (1..=65535)."),
             ("listen_host", "Loopback host address to bind (127.0.0.1, ::1, or localhost; defaults to 127.0.0.1)."),
-            ("listen_port", "Local port to bind (0 selects an ephemeral port; defaults to guest_port)."),
+            ("listen_port", "Local port to bind (0 selects an ephemeral port; defaults to 0 for peers and host simulators, otherwise guest_port)."),
             ("duration_seconds", "Optional lifetime in seconds; when absent, holds until the Operation is cancelled."),
             ("instance", "The provider instance ID; the host's own when absent."),
         ])
@@ -286,6 +302,35 @@ impl Verb for Forward {
             )
             .into());
         };
+        let duration = input
+            .duration_seconds
+            .map(|s| SignedDuration::from_secs(i64::try_from(s.clamp(1, 86_400)).unwrap_or(60)));
+        if let Some(owner) = input
+            .owner
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty() && *id != call.daemon.id.to_string())
+        {
+            MachineName::parse(&input.machine)
+                .map_err(|e| refused(reason::SW_MACHINE_NAME_INVALID, e.to_string()))?;
+            let spec = ForwardSpec {
+                listen_host,
+                listen_port: input.listen_port.unwrap_or(0),
+                target_host: owner.to_owned(),
+                target_port: input.guest_port,
+                duration,
+                upstream_http: None,
+                simulator: None,
+                peer: Some(PeerForwardTarget {
+                    owner: owner.to_owned(),
+                    machine: input.machine.clone(),
+                    instance: input.instance,
+                    port: input.guest_port,
+                }),
+            };
+            let report = forwarder.forward(call.attempt.operation, spec).await?;
+            return settled(input.machine, owner, report);
+        }
         let (id, served, name) = self
             .instances
             .target(&input.machine, input.instance.as_deref())?;
@@ -304,53 +349,54 @@ impl Verb for Forward {
             .await?
         };
 
-        let duration = input
-            .duration_seconds
-            .map(|s| SignedDuration::from_secs(i64::try_from(s.clamp(1, 86_400)).unwrap_or(60)));
-        let report = forwarder
-            .forward(
-                call.attempt.operation,
-                ForwardSpec {
-                    listen_host,
-                    // A host simulator already occupies the guest port on loopback.
-                    listen_port: input.listen_port.unwrap_or(if simulator.is_some() {
-                        0
-                    } else {
-                        input.guest_port
-                    }),
-                    simulator,
-                    target_host,
-                    target_port: input.guest_port,
-                    duration,
-                    upstream_http,
-                },
-            )
-            .await?;
-
-        let result = ForwardResult {
-            machine: qualified.clone(),
-            listen_host: report.listen_host.clone(),
-            listen_port: report.listen_port,
-            target_host: report.target_host.clone(),
-            guest_port: report.target_port,
-            connections: report.connections,
+        let spec = ForwardSpec {
+            listen_host,
+            // A host simulator already occupies the guest port on loopback.
+            listen_port: input.listen_port.unwrap_or(if simulator.is_some() {
+                0
+            } else {
+                input.guest_port
+            }),
+            simulator,
+            target_host,
+            target_port: input.guest_port,
+            duration,
+            upstream_http,
+            peer: None,
         };
-        let summary = format!(
-            "Forwarded {}:{} to {qualified} ({}:{}) across {} connection(s).",
-            report.listen_host,
-            report.listen_port,
-            report.target_host,
-            report.target_port,
-            report.connections
-        );
-        let native = json!({
-            "machine": qualified,
-            "listen": format!("{}:{}", report.listen_host, report.listen_port),
-            "target": format!("{}:{}", report.target_host, report.target_port),
-            "connections": report.connections,
-        });
-        ran(result, native, summary, None, id.as_str())
+        let report = forwarder.forward(call.attempt.operation, spec).await?;
+        settled(qualified, id.as_str(), report)
     }
+}
+
+fn settled(
+    qualified: String,
+    provider: &str,
+    report: ForwardReport,
+) -> Result<Ran<ForwardResult>, Failure> {
+    let result = ForwardResult {
+        machine: qualified.clone(),
+        listen_host: report.listen_host.clone(),
+        listen_port: report.listen_port,
+        target_host: report.target_host.clone(),
+        guest_port: report.target_port,
+        connections: report.connections,
+    };
+    let summary = format!(
+        "Forwarded {}:{} to {qualified} ({}:{}) across {} connection(s).",
+        report.listen_host,
+        report.listen_port,
+        report.target_host,
+        report.target_port,
+        report.connections
+    );
+    let native = json!({
+        "machine": qualified,
+        "listen": format!("{}:{}", report.listen_host, report.listen_port),
+        "target": format!("{}:{}", report.target_host, report.target_port),
+        "connections": report.connections,
+    });
+    ran(result, native, summary, None, provider)
 }
 
 pub(crate) fn register(

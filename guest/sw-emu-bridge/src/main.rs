@@ -15,6 +15,7 @@ mod protocol;
 mod scrcpy;
 mod server;
 mod video;
+mod ws;
 
 use std::env;
 use std::fs;

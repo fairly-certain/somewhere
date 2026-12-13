@@ -597,6 +597,7 @@ fn compose(
         catalogue::views()?,
     ));
     crate::convergence::peer_release::attach(&convergence, &federation, paths, config);
+    forwards.attach_peer_dialer(federation.clone());
     web_proxy.attach_peer_dialer(Arc::new(crate::web_proxy::FederationPeerDialer(
         federation.clone(),
     )));

@@ -1203,12 +1203,12 @@
         }
       }
     },
-    "describe": "Describe { summary: \"Forward a local loopback TCP port to a port inside a running machine until the Operation is cancelled.\", use_when: Some(\"Never directly: invoked by sw machine forward for temporary loopback TCP access.\"), avoid_when: Some(\"The machine is stopped; start it with machine.start.v1 first.\"), prerequisites: [], example: Some(Object {\"guest_port\": Number(8080), \"listen_port\": Number(18080), \"machine\": String(\"firecracker/int-9313\")}), arguments: {\"duration_seconds\": \"Optional lifetime in seconds; when absent, holds until the Operation is cancelled.\", \"guest_port\": \"Guest TCP port to forward to (1..=65535).\", \"instance\": \"The provider instance ID; the host's own when absent.\", \"listen_host\": \"Loopback host address to bind (127.0.0.1, ::1, or localhost; defaults to 127.0.0.1).\", \"listen_port\": \"Local port to bind (0 selects an ephemeral port; defaults to guest_port).\", \"machine\": \"Its provider/name, as the machines View names it.\"}, cli: Some(CliHint { path: Some([\"machine\", \"forward\"]), positional: [\"machine\", \"guest_port\"], columns: [] }) }",
+    "describe": "Describe { summary: \"Forward a local loopback TCP port to a port inside a running machine until the Operation is cancelled.\", use_when: Some(\"Never directly: invoked by sw machine forward for temporary loopback TCP access.\"), avoid_when: Some(\"The machine is stopped; start it with machine.start.v1 first.\"), prerequisites: [], example: Some(Object {\"guest_port\": Number(8080), \"listen_port\": Number(18080), \"machine\": String(\"firecracker/int-9313\")}), arguments: {\"duration_seconds\": \"Optional lifetime in seconds; when absent, holds until the Operation is cancelled.\", \"guest_port\": \"Guest TCP port to forward to (1..=65535).\", \"instance\": \"The provider instance ID; the host's own when absent.\", \"listen_host\": \"Loopback host address to bind (127.0.0.1, ::1, or localhost; defaults to 127.0.0.1).\", \"listen_port\": \"Local port to bind (0 selects an ephemeral port; defaults to 0 for peers and host simulators, otherwise guest_port).\", \"machine\": \"Its provider/name, as the machines View names it.\", \"owner\": \"Owning daemon ID from the machines View for a federated machine.\"}, cli: Some(CliHint { path: Some([\"machine\", \"forward\"]), positional: [\"machine\", \"guest_port\"], columns: [] }) }",
     "effect": "non_replayable",
     "evidence": false,
     "fixed_resources": [],
     "follow_up": false,
-    "input": "sha256:5a40f0638384e6fab4a14acb80a3616c7adf46dfdfe5652354129897e5c52cdd",
+    "input": "sha256:5e2a70358fbd60c99eddbf083962c7077b18f4d449b6c3005d29879cf8ec1956",
     "instance": null,
     "interruptible": true,
     "leases": [],

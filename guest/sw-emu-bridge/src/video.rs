@@ -204,7 +204,7 @@ pub(crate) struct Subscription<'s> {
 }
 
 impl Subscription<'_> {
-    pub(crate) fn write(&mut self, mut socket: &TcpStream) -> io::Result<()> {
+    pub(crate) fn write(&mut self, mut socket: impl Write) -> io::Result<()> {
         for frame in &self.initial {
             frame.write(&mut socket)?;
         }

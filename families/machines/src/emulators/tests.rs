@@ -383,8 +383,7 @@ async fn forward_uses_raw_loopback_and_never_falls_back_to_inventory() {
     let fleet = instances("apple", Some(path.clone()), vec![], None);
     let forward = Forward::new(fleet, Some(capture.clone()));
     let op = op();
-    let run = async |port| {
-        let arguments = json!({"machine":"apple/ios-sim", "guest_port":port});
+    let run = async |arguments: Value| {
         let call = EffectCall {
             attempt: &op.attempt,
             daemon: &op.daemon,
@@ -405,15 +404,51 @@ async fn forward_uses_raw_loopback_and_never_falls_back_to_inventory() {
             .run(serde_json::from_value(arguments.clone()).unwrap(), call)
             .await
     };
-    let _ = run(27183).await.unwrap();
+    let local = json!({"machine":"apple/ios-sim", "guest_port":27183});
+    let _ = run(local.clone()).await.unwrap();
     let spec = capture.0.lock().unwrap().take().unwrap();
     assert_eq!(spec.target_host, "127.0.0.1");
     assert_eq!(spec.target_port, 27183);
     assert_eq!(spec.listen_port, 0);
     assert!(spec.upstream_http.is_none());
-    assert!(run(8080).await.is_err());
+    assert!(spec.peer.is_none());
+    assert!(
+        run(json!({"machine":"apple/ios-sim", "guest_port":8080}))
+            .await
+            .is_err()
+    );
     std::fs::remove_file(path).unwrap();
     assert!(!spec.simulator.unwrap().allows(27183));
-    assert!(run(27183).await.is_err());
+    assert!(run(local.clone()).await.is_err());
+    let mut remote = local;
+    for owner in [op.daemon.id.to_string(), "   ".to_owned()] {
+        remote["owner"] = json!(owner);
+        assert!(run(remote.clone()).await.is_err());
+    }
+    remote["owner"] = json!("  peer  ");
+    remote["instance"] = json!("mac-only");
+    for (field, bad) in [
+        ("machine", json!("apple/bad/name")),
+        ("listen_host", json!("0.0.0.0")),
+        ("guest_port", json!(0)),
+    ] {
+        let mut invalid = remote.clone();
+        invalid[field] = bad;
+        assert!(run(invalid).await.is_err());
+    }
     assert!(capture.0.lock().unwrap().is_none());
+    let _ = run(remote).await.unwrap();
+    let spec = capture.0.lock().unwrap().take().unwrap();
+    assert_eq!(spec.target_host, "peer");
+    assert_eq!(spec.listen_port, 0);
+    assert!(spec.simulator.is_none() && spec.upstream_http.is_none());
+    assert_eq!(
+        spec.peer,
+        Some(crate::PeerForwardTarget {
+            owner: "peer".into(),
+            machine: "apple/ios-sim".into(),
+            instance: Some("mac-only".into()),
+            port: 27183,
+        })
+    );
 }

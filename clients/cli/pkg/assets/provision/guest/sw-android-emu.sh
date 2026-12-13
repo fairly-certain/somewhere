@@ -20,18 +20,19 @@ device() { timeout 10 adb -s "$serial" "$@" 9>&- | tr -d '\r'; }
 bridge=/usr/local/bin/sw-emu-bridge
 fence="$dir/control-fence.json"
 bridge_running() {
-    local pid
+    local pid address
     [[ -f $dir/bridge.pid && -f $dir/bridge.ready ]] || return 1
     pid=$(<"$dir/bridge.pid")
+    address=$(<"$dir/bridge.ready")
     [[ $pid =~ ^[1-9][0-9]*$ && /proc/$pid/exe -ef $bridge &&
-        $(<"$dir/bridge.ready") == 127.0.0.1:27183 ]]
+        ( $address == 0.0.0.0:27183 || $address == 127.0.0.1:27183 ) ]]
 }
 
 start_bridge() {
     [[ -x $bridge ]] || return 0
     if bridge_running; then return; fi
     rm -f "$dir/bridge.ready"
-    nohup "$bridge" --state-file "$state_file" --ready-file "$dir/bridge.ready" \
+    nohup "$bridge" --listen 0.0.0.0:27183 --state-file "$state_file" --ready-file "$dir/bridge.ready" \
         </dev/null >"$dir/bridge.log" 2>&1 9>&- &
     local pid=$!
     echo "$pid" >"$dir/bridge.pid"

@@ -143,7 +143,7 @@ impl<'s> Bridge<'s> {
 
     fn read_controls(
         &self,
-        mut socket: &TcpStream,
+        mut socket: impl io::Read,
         req: &Request,
         video: &Video,
         control: &mut Option<Control>,
@@ -159,16 +159,17 @@ impl<'s> Bridge<'s> {
         }
     }
 
-    fn client(&self, mut socket: TcpStream, scope: &'s thread::Scope<'s, '_>) -> io::Result<()> {
+    fn client(&self, socket: TcpStream, scope: &'s thread::Scope<'s, '_>) -> io::Result<()> {
         socket.set_read_timeout(Some(Duration::from_secs(5)))?;
         socket.set_write_timeout(Some(Duration::from_secs(2)))?;
         socket.set_nodelay(true)?;
-        let req = protocol::request(&mut socket)?;
+        let (mut reader, mut writer) = crate::ws::split(&socket)?;
+        let req = protocol::request(&mut reader)?;
         let (mut sub, mut control) = match self.join(&req, &socket, scope) {
             Ok(session) => session,
             Err(status) => {
                 return protocol::reply(
-                    &mut socket,
+                    &mut writer,
                     status,
                     false,
                     Display {
@@ -183,16 +184,16 @@ impl<'s> Bridge<'s> {
         let id = sub.id;
         let display = video.display;
         let result = (|| {
-            protocol::reply(&mut socket, Status::Ok, control.is_some(), display)?;
+            protocol::reply(&mut writer, Status::Ok, control.is_some(), display)?;
             let name = self.guest.check(&req).map_err(|_| protocol::invalid())?;
-            Frame::state(display, &name).write(&mut socket)?;
+            Frame::state(display, &name).write(&mut writer)?;
             socket.set_read_timeout(None)?;
             thread::scope(|scope| {
                 scope.spawn(|| {
-                    let _ = sub.write(&socket);
+                    let _ = sub.write(&mut writer);
                     let _ = socket.shutdown(Shutdown::Both);
                 });
-                let result = self.read_controls(&socket, &req, &video, &mut control);
+                let result = self.read_controls(reader, &req, &video, &mut control);
                 let _ = socket.shutdown(Shutdown::Both);
                 video.unsubscribe(id);
                 result

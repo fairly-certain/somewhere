@@ -110,7 +110,7 @@ pub mod url;
 mod verb;
 
 pub use exec::TerminalSink;
-pub use forward::{ForwardReport, ForwardSpec, PortForwarder, UpstreamHttp};
+pub use forward::{ForwardReport, ForwardSpec, PeerForwardTarget, PortForwarder, UpstreamHttp};
 pub use freshness::{
     ACTIVE_INTERVAL_SECS, ACTIVE_JITTER_SECS, FreshnessHandles, InFlightTransition,
     InventoryFlightKey, InventoryFreshness, MOVING_BACKOFF_STEPS_SECS, MachineActivityStore,

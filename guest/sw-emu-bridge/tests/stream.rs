@@ -144,7 +144,7 @@ impl Drop for Bridge {
     }
 }
 
-fn frame(s: &mut TcpStream, kind: u8) -> io::Result<Vec<u8>> {
+fn frame(s: &mut impl Read, kind: u8) -> io::Result<Vec<u8>> {
     for _ in 0..50 {
         let mut h = [0; 13];
         s.read_exact(&mut h)?;
@@ -159,7 +159,7 @@ fn frame(s: &mut TcpStream, kind: u8) -> io::Result<Vec<u8>> {
     panic!("missing frame {kind}");
 }
 
-fn state(s: &mut TcpStream, expected: &str) -> io::Result<()> {
+fn state(s: &mut impl Read, expected: &str) -> io::Result<()> {
     let msg: Value = serde_json::from_slice(&frame(s, 4)?)?;
     assert_eq!(
         msg,
@@ -314,6 +314,18 @@ fn private_adb_starts_control_only_after_grant() -> io::Result<()> {
     state(&mut observer, "agent")?;
     assert_eq!(control.read(&mut [0])?, 0);
     refused(human, 0x12)?;
+    // The same encoder serves raw and WebSocket subscribers. Exercise both
+    // extended WebSocket lengths at the exact framing boundaries.
+    let mut ws = WebSocket::connect(&b, 0, "boot1", 0)?;
+    for size in [125u32, 126, 65535, 65536] {
+        let data = vec![0x42; size as usize];
+        video.write_all(&(1u64 << 62).to_be_bytes())?;
+        video.write_all(&size.to_be_bytes())?;
+        video.write_all(&data)?;
+        assert_eq!(frame(&mut ws, 2)?, data);
+        assert_eq!(frame(&mut observer, 2)?, data);
+    }
+    drop(ws);
     drop(observer);
     assert_eq!(video.read(&mut [0])?, 0);
     Ok(())
@@ -444,5 +456,200 @@ echo "$*" >>"$HOME/actions"
     drop(observer);
     #[cfg(target_os = "linux")]
     eventually(|| !std::path::Path::new(&format!("/proc/{pid}")).exists());
+    Ok(())
+}
+
+const UPGRADE: &str = concat!(
+    "GET /sw-emu-stream HTTP/1.1\r\nHost: localhost\r\n",
+    "Upgrade: WebSocket\r\nConnection: keep-alive, UpGrAdE\r\n",
+    "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: ",
+    // Official RFC 6455 section 4.2.2 example nonce ("the sample nonce").
+    "dGhlIHNhbXBsZSB",
+    "ub25jZQ==\r\n\r\n",
+);
+
+struct WebSocket {
+    stream: TcpStream,
+    remaining: usize,
+}
+
+impl WebSocket {
+    fn http(b: &Bridge, request: &str, status: &str) -> io::Result<Self> {
+        let mut stream = TcpStream::connect(fs::read_to_string(b.home.path().join("ready"))?)?;
+        stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+        stream.set_nodelay(true)?;
+        stream.write_all(request.as_bytes())?;
+        let mut response = Vec::new();
+        while !response.ends_with(b"\r\n\r\n") {
+            let mut byte = [0];
+            stream.read_exact(&mut byte)?;
+            response.push(byte[0]);
+        }
+        let response = String::from_utf8(response).expect("HTTP response headers");
+        assert!(
+            response.starts_with(&format!("HTTP/1.1 {status}\r\n")),
+            "{response}"
+        );
+        if status.starts_with("101") {
+            assert!(response.contains("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n"));
+        }
+        Ok(Self {
+            stream,
+            remaining: 0,
+        })
+    }
+
+    fn send(&mut self, tag: u8, data: &[u8]) -> io::Result<()> {
+        assert!(data.len() <= 125);
+        let mask = [0x33, 0x66, 0x99, 0xcc];
+        let mut bytes = vec![tag, 128 | data.len() as u8];
+        bytes.extend(mask);
+        bytes.extend(data.iter().enumerate().map(|(i, b)| b ^ mask[i % 4]));
+        self.stream.write_all(&bytes)
+    }
+
+    fn connect(b: &Bridge, mode: u8, boot: &str, status: u8) -> io::Result<Self> {
+        let mut ws = Self::http(b, UPGRADE, "101 Switching Protocols")?;
+        ws.send(0x02, b"SW")?;
+        ws.send(0x89, b"hi")?;
+        let mut pong = [0; 4];
+        ws.stream.read_exact(&mut pong)?;
+        assert_eq!(&pong, b"\x8a\x02hi");
+        ws.send(0x8a, b"ok")?;
+        let mut tail = vec![b'E', b'M', 1, mode, 0, boot.len() as u8];
+        tail.extend(boot.as_bytes());
+        ws.send(0x80, &tail)?;
+        let mut reply = [0; 12];
+        ws.read_exact(&mut reply)?;
+        assert_eq!(&reply[..5], b"SWEM\x01");
+        assert_eq!(reply[5], status);
+        assert_eq!(reply[6], if status == 0 { mode } else { 0 });
+        Ok(ws)
+    }
+
+    fn disconnected(&mut self) -> io::Result<()> {
+        for _ in 0..64 {
+            match self.stream.read(&mut [0; 1024]) {
+                Ok(0) => return Ok(()),
+                Err(e) if e.kind() == io::ErrorKind::ConnectionReset => return Ok(()),
+                Err(e) => return Err(e),
+                _ => {}
+            }
+        }
+        panic!("continued streaming after refusal");
+    }
+}
+
+impl Read for WebSocket {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.remaining == 0 {
+            let mut header = [0; 2];
+            self.stream.read_exact(&mut header)?;
+            assert_eq!(header[0], 0x82);
+            assert_eq!(header[1] & 128, 0, "masked server frame");
+            self.remaining = match header[1] {
+                126 => {
+                    let mut size = [0; 2];
+                    self.stream.read_exact(&mut size)?;
+                    let n = u16::from_be_bytes(size);
+                    assert!(n >= 126);
+                    usize::from(n)
+                }
+                127 => {
+                    let mut size = [0; 8];
+                    self.stream.read_exact(&mut size)?;
+                    let n = u64::from_be_bytes(size);
+                    assert!((65536..=4_194_304).contains(&n));
+                    n as usize
+                }
+                n => usize::from(n),
+            };
+        }
+        let n = self.remaining.min(buf.len());
+        self.stream.read_exact(&mut buf[..n])?;
+        self.remaining -= n;
+        Ok(n)
+    }
+}
+
+#[test]
+fn websocket_viewers_receive_video_but_cannot_inject() -> io::Result<()> {
+    let b = Bridge::start(true)?;
+    WebSocket::connect(&b, 0, "old", 1)?;
+    WebSocket::connect(&b, 1, "boot1", 2)?;
+    assert!(fs::read(b.dir.join("encoder.log"))?.is_empty());
+    let mut viewer = WebSocket::connect(&b, 0, "boot1", 0)?;
+    state(&mut viewer, "agent")?;
+    for kind in 1..=3 {
+        assert!(frame(&mut viewer, kind)?.starts_with(&[0, 0, 0, 1]));
+    }
+    viewer.send(0x82, &[0x10])?;
+    viewer.disconnected()?;
+    b.controller("agent")?;
+    assert!(fs::read(b.dir.join("input.bin"))?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn websocket_takeover_shares_the_raw_control_fence() -> io::Result<()> {
+    let b = Bridge::start(false)?;
+    let mut viewer = WebSocket::connect(&b, 0, "boot1", 0)?;
+    state(&mut viewer, "agent")?;
+    let mut human = WebSocket::connect(&b, 1, "boot1", 0)?;
+    state(&mut viewer, "human")?;
+    b.controller("human")?;
+    b.connect(1, "boot1", 3)?;
+    WebSocket::connect(&b, 1, "boot1", 3)?;
+    human.send(0x82, &[0x11, 0, 0, 0, 0, 66, 0x13])?;
+    state(&mut viewer, "agent")?;
+    b.controller("agent")?;
+    let captured = fs::read(b.dir.join("input.bin"))?;
+    assert_eq!(&captured[..6], &[0, 0, 0, 0, 0, 66]);
+    human.send(0x82, &[0x10])?;
+    human.disconnected()?;
+    assert_eq!(fs::read(b.dir.join("input.bin"))?, captured);
+    let mut next = WebSocket::connect(&b, 1, "boot1", 0)?;
+    state(&mut viewer, "human")?;
+    next.send(0x88, &[])?;
+    state(&mut viewer, "agent")?;
+    b.controller("agent")
+}
+
+#[test]
+fn websocket_rejects_bad_upgrades_and_frames_before_join() -> io::Result<()> {
+    let b = Bridge::start(false)?;
+    WebSocket::http(&b, &UPGRADE.replace("/sw-emu-stream", "/"), "404 Not Found")?;
+    for (query, status) in [
+        ("?_generation=123", "101 Switching Protocols"),
+        ("?other=1", "404 Not Found"),
+        ("?_generation=1&other=1", "404 Not Found"),
+    ] {
+        let request = UPGRADE.replace(" HTTP/1.1", &format!("{query} HTTP/1.1"));
+        WebSocket::http(&b, &request, status)?;
+    }
+    for bad in [
+        UPGRADE.replace("HTTP/1.1", "HTTP/1.0"),
+        UPGRADE.replace("WebSocket\r", "h2c\r"),
+        UPGRADE.replace("UpGrAdE", "no-upgrade"),
+        UPGRADE.replace("13\r", "12\r"),
+        UPGRADE.replace("ZQ==", "ZR=="),
+        UPGRADE.replace("Host:", &format!("X: {}\r\nHost:", "a".repeat(8192))),
+    ] {
+        WebSocket::http(&b, &bad, "400 Bad Request")?;
+    }
+    for bytes in [
+        &[0x82, 0][..],                        // unmasked
+        &[0x80, 128, 1, 2, 3, 4],              // orphan continuation
+        &[0x81, 128, 1, 2, 3, 4],              // text
+        &[0x09, 128],                          // fragmented ping
+        &[0x82, 254, 0, 4],                    // non-minimal length
+        &[0x82, 255, 0, 0, 0, 0, 0, 80, 0, 1], // 5 MiB + 1
+    ] {
+        let mut ws = WebSocket::http(&b, UPGRADE, "101 Switching Protocols")?;
+        ws.stream.write_all(bytes)?;
+        ws.disconnected()?;
+    }
+    b.controller("agent")?;
+    assert!(fs::read(b.dir.join("encoder.log"))?.is_empty());
     Ok(())
 }

@@ -420,9 +420,11 @@ echo "package: name='com.example.app'"
 	const dir = ".local/state/sw-android/"
 	write(dir+"control-fence.json", `{"controller":"human","boot_id":"boot1"}`)
 	write(dir+"bridge.pid", strconv.Itoa(os.Getpid()))
-	write(dir+"bridge.ready", "127.0.0.1:27183")
-	if got := probe("ready", "boot1", "status"); got.Controller != "human" || got.StreamPort == nil || *got.StreamPort != 27183 {
-		t.Fatalf("missing active takeover: %+v", got)
+	for _, address := range []string{"127.0.0.1:27183", "0.0.0.0:27183"} {
+		write(dir+"bridge.ready", address)
+		if got := probe("ready", "boot1", "status"); got.Controller != "human" || got.StreamPort == nil || *got.StreamPort != 27183 {
+			t.Fatalf("missing active takeover: %+v", got)
+		}
 	}
 	for _, args := range [][]string{{"fence-check"}, {"install", "~/test.apk", digest, "boot1"}, {"agent-device", "tap", "1", "1"}} {
 		var exit *exec.ExitError

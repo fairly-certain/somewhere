@@ -9,11 +9,11 @@
 use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::net::SocketAddr;
-use std::sync::Arc;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
+use crate::web_proxy::BoxStream;
 use futures_util::StreamExt as _;
 use futures_util::future::BoxFuture;
 use futures_util::stream::FuturesUnordered;
@@ -25,7 +25,9 @@ use hyper::service::service_fn;
 use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use sw_compute::Clock;
-use sw_family_machines::{ForwardReport, ForwardSpec, PortForwarder, UpstreamHttp};
+use sw_family_machines::{
+    ForwardReport, ForwardSpec, PeerForwardTarget, PortForwarder, UpstreamHttp,
+};
 use sw_kernel::{Code, EffectError, EffectFuture, OperationId, Reason};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
@@ -47,11 +49,38 @@ const HOP_BY_HOP: &[&str] = &[
 
 type Bindings = BTreeMap<OperationId, (SocketAddr, bool)>;
 
+pub(crate) trait PeerTunnelDialer: Send + Sync + std::fmt::Debug {
+    fn open_peer_tunnel<'a>(
+        &'a self,
+        peer: &'a PeerForwardTarget,
+    ) -> EffectFuture<'a, Result<BoxStream, EffectError>>;
+}
+
+impl PeerTunnelDialer for sw_federation::Federation {
+    fn open_peer_tunnel<'a>(
+        &'a self,
+        peer: &'a PeerForwardTarget,
+    ) -> EffectFuture<'a, Result<BoxStream, EffectError>> {
+        Box::pin(async move {
+            let stream = self
+                .open_peer_tunnel(
+                    &peer.owner,
+                    &peer.machine,
+                    peer.port,
+                    peer.instance.as_deref(),
+                )
+                .await?;
+            Ok(Box::pin(stream) as BoxStream)
+        })
+    }
+}
+
 /// Real TCP + remote HTTPS port forwarder bound in `forged`.
 #[derive(Debug, Clone)]
 pub struct TcpForwarder {
     clock: Arc<dyn Clock>,
     bindings: Arc<Mutex<Bindings>>,
+    dialer: Arc<OnceLock<Arc<dyn PeerTunnelDialer>>>,
 }
 
 impl TcpForwarder {
@@ -59,7 +88,12 @@ impl TcpForwarder {
         Self {
             clock,
             bindings: Arc::default(),
+            dialer: Arc::default(),
         }
+    }
+
+    pub(crate) fn attach_peer_dialer(&self, dialer: Arc<dyn PeerTunnelDialer>) {
+        self.dialer.set(dialer).expect("peer dialer attached once");
     }
 }
 
@@ -384,8 +418,20 @@ impl PortForwarder for TcpForwarder {
         spec: ForwardSpec,
     ) -> EffectFuture<'a, Result<ForwardReport, EffectError>> {
         Box::pin(async move {
+            let peer = if let Some(target) = spec.peer {
+                let dialer = self.dialer.get().ok_or_else(|| EffectError {
+                    code: Code::Failed,
+                    reason: FORWARD_FAILED,
+                    message: "peer forwarding requires an attached federation dialer".into(),
+                    chain: Vec::new(),
+                    retryable: false,
+                })?;
+                Some((dialer.clone(), target))
+            } else {
+                None
+            };
             let bind_addr = format!("{}:{}", spec.listen_host, spec.listen_port);
-            let listener = TcpListener::bind(&bind_addr)
+            let listener = TcpListener::bind((spec.listen_host.as_str(), spec.listen_port))
                 .await
                 .map_err(|e| EffectError {
                     code: Code::Failed,
@@ -400,7 +446,7 @@ impl PortForwarder for TcpForwarder {
                 .unwrap_or(spec.listen_port);
 
             let (pool_tx, mut pool_rx) = mpsc::unbounded_channel::<BoxFuture<'static, ()>>();
-            let http_state = if let Some(upstream) = spec.upstream_http {
+            let http_state = if let (None, Some(upstream)) = (&peer, spec.upstream_http) {
                 let client = reqwest::Client::builder()
                     .redirect(reqwest::redirect::Policy::none())
                     .connect_timeout(Duration::from_secs(10))
@@ -470,10 +516,15 @@ impl PortForwarder for TcpForwarder {
                                     break;
                                 }
                                 connections = connections.saturating_add(1);
+                                let peer = peer.clone();
                                 let http = http_state.clone();
                                 let target = target_addr.clone();
                                 active.push(Box::pin(async move {
-                                    if let Some(state) = http {
+                                    if let Some((dialer, target)) = peer {
+                                        if let Ok(mut tunnel) = dialer.open_peer_tunnel(&target).await {
+                                            let _ = tokio::io::copy_bidirectional(&mut inbound, &mut tunnel).await;
+                                        }
+                                    } else if let Some(state) = http {
                                         let io = TokioIo::new(inbound);
                                         let service = service_fn(move |req| {
                                             proxy_http_request(req, state.clone())
@@ -533,6 +584,89 @@ mod tests {
 
     use super::*;
 
+    #[derive(Debug)]
+    struct MockPeer(mpsc::UnboundedSender<tokio::io::DuplexStream>);
+
+    impl PeerTunnelDialer for MockPeer {
+        fn open_peer_tunnel<'a>(
+            &'a self,
+            peer: &'a PeerForwardTarget,
+        ) -> EffectFuture<'a, Result<BoxStream, EffectError>> {
+            Box::pin(async move {
+                assert_eq!(peer.owner, "mac");
+                assert_eq!(peer.machine, "apple/ios-sim");
+                assert_eq!(peer.instance.as_deref(), Some("local"));
+                assert_eq!(peer.port, 27183);
+                let (client, server) = tokio::io::duplex(128);
+                self.0.send(server).unwrap();
+                Ok(Box::pin(client) as BoxStream)
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn peer_forward_scopes_listener_and_bidirectional_tunnels_to_operation() {
+        use sw_transport::ForwardBindings as _;
+        let forwarder = TcpForwarder::new(Arc::new(sw_compute::SystemClock));
+        let operation = "op_01J00000000000000000000003".parse().unwrap();
+        let spec = ForwardSpec {
+            listen_host: "127.0.0.1".into(),
+            listen_port: 0,
+            target_host: "mac".into(),
+            target_port: 27183,
+            duration: None,
+            simulator: None,
+            upstream_http: None,
+            peer: Some(PeerForwardTarget {
+                owner: "mac".into(),
+                machine: "apple/ios-sim".into(),
+                instance: Some("local".into()),
+                port: 27183,
+            }),
+        };
+        let err = forwarder
+            .forward(operation, spec.clone())
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("federation"));
+        assert!(forwarder.binding(operation).is_none());
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        forwarder.attach_peer_dialer(Arc::new(MockPeer(tx)));
+        let mut forward = forwarder.forward(operation, spec);
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(forward.as_mut().poll(&mut context).is_pending());
+        let (addr, raw_tcp) = forwarder.binding(operation).unwrap();
+        assert!(raw_tcp && addr.ip().is_loopback() && addr.port() != 0);
+
+        let exchange = async {
+            let mut client = TcpStream::connect(addr).await.unwrap();
+            let mut peer = rx.recv().await.unwrap();
+            client.write_all(b"SWEM").await.unwrap();
+            let mut bytes = [0; 4];
+            peer.read_exact(&mut bytes).await.unwrap();
+            assert_eq!(&bytes, b"SWEM");
+            peer.write_all(b"back").await.unwrap();
+            client.read_exact(&mut bytes).await.unwrap();
+            assert_eq!(&bytes, b"back");
+            (client, peer)
+        };
+        let (mut client, mut peer) = tokio::select! {
+            result = &mut forward => panic!("early exit: {result:?}"),
+            pair = exchange => pair,
+        };
+        drop(forward);
+        assert!(forwarder.binding(operation).is_none());
+        assert!(TcpStream::connect(addr).await.is_err());
+        assert_eq!(
+            client.read_u8().await.unwrap_err().kind(),
+            std::io::ErrorKind::UnexpectedEof
+        );
+        assert_eq!(
+            peer.read_u8().await.unwrap_err().kind(),
+            std::io::ErrorKind::UnexpectedEof
+        );
+    }
+
     #[tokio::test]
     async fn ephemeral_forward_advertises_only_while_bound() {
         use sw_transport::ForwardBindings as _;
@@ -547,6 +681,7 @@ mod tests {
                 target_port: 5555,
                 duration: None,
                 simulator: None,
+                peer: None,
                 upstream_http: None,
             },
         );
@@ -584,6 +719,7 @@ mod tests {
                 target_port: backend_port,
                 duration: Some(jiff::SignedDuration::from_millis(300)),
                 simulator: None,
+                peer: None,
                 upstream_http: None,
             },
         );
@@ -658,6 +794,7 @@ mod tests {
                 target_port: 30000,
                 duration: Some(jiff::SignedDuration::from_millis(500)),
                 simulator: None,
+                peer: None,
                 upstream_http: Some(UpstreamHttp {
                     url: upstream_url,
                     headers,
@@ -760,6 +897,7 @@ mod tests {
                 target_port: 5173,
                 duration: Some(jiff::SignedDuration::from_millis(800)),
                 simulator: None,
+                peer: None,
                 upstream_http: Some(UpstreamHttp {
                     url: upstream_url,
                     headers,
@@ -900,6 +1038,7 @@ mod tests {
                     target_port: 30000,
                     duration: Some(jiff::SignedDuration::from_millis(500)),
                     simulator: None,
+                    peer: None,
                     upstream_http: Some(UpstreamHttp {
                         url: upstream_url,
                         headers: BTreeMap::new(),
@@ -1004,6 +1143,7 @@ mod tests {
                     target_port: 30000,
                     duration: Some(jiff::SignedDuration::from_millis(800)),
                     simulator: None,
+                    peer: None,
                     upstream_http: Some(UpstreamHttp {
                         url: upstream_url,
                         headers: BTreeMap::new(),
@@ -1124,6 +1264,7 @@ mod tests {
                     target_port: 30000,
                     duration: Some(jiff::SignedDuration::from_millis(800)),
                     simulator: None,
+                    peer: None,
                     upstream_http: Some(UpstreamHttp {
                         url: upstream_url,
                         headers: BTreeMap::new(),
@@ -1229,6 +1370,7 @@ mod tests {
                     target_port: 30000,
                     duration: Some(jiff::SignedDuration::from_millis(600)),
                     simulator: None,
+                    peer: None,
                     upstream_http: Some(UpstreamHttp {
                         url: upstream_url,
                         headers: BTreeMap::new(),

@@ -145,8 +145,8 @@
   },
   {
     "class": "non_replayable",
-    "input": "{\"additionalProperties\":false,\"properties\":{\"duration_seconds\":{\"format\":\"uint64\",\"minimum\":0,\"type\":\"integer\"},\"guest_port\":{\"format\":\"uint16\",\"maximum\":65535,\"minimum\":0,\"type\":\"integer\"},\"instance\":{\"type\":\"string\"},\"listen_host\":{\"type\":\"string\"},\"listen_port\":{\"format\":\"uint16\",\"maximum\":65535,\"minimum\":0,\"type\":\"integer\"},\"machine\":{\"type\":\"string\"}},\"required\":[\"machine\",\"guest_port\"],\"type\":\"object\"}",
-    "input_digest": "sha256:5a40f0638384e6fab4a14acb80a3616c7adf46dfdfe5652354129897e5c52cdd",
+    "input": "{\"additionalProperties\":false,\"properties\":{\"duration_seconds\":{\"format\":\"uint64\",\"minimum\":0,\"type\":\"integer\"},\"guest_port\":{\"format\":\"uint16\",\"maximum\":65535,\"minimum\":0,\"type\":\"integer\"},\"instance\":{\"type\":\"string\"},\"listen_host\":{\"type\":\"string\"},\"listen_port\":{\"format\":\"uint16\",\"maximum\":65535,\"minimum\":0,\"type\":\"integer\"},\"machine\":{\"type\":\"string\"},\"owner\":{\"type\":\"string\"}},\"required\":[\"machine\",\"guest_port\"],\"type\":\"object\"}",
+    "input_digest": "sha256:5e2a70358fbd60c99eddbf083962c7077b18f4d449b6c3005d29879cf8ec1956",
     "name": "machine.forward.v1",
     "output": "{\"properties\":{\"connections\":{\"format\":\"uint64\",\"minimum\":0,\"type\":\"integer\"},\"guest_port\":{\"format\":\"uint16\",\"maximum\":65535,\"minimum\":0,\"type\":\"integer\"},\"listen_host\":{\"type\":\"string\"},\"listen_port\":{\"format\":\"uint16\",\"maximum\":65535,\"minimum\":0,\"type\":\"integer\"},\"machine\":{\"type\":\"string\"},\"target_host\":{\"type\":\"string\"}},\"required\":[\"machine\",\"listen_host\",\"listen_port\",\"target_host\",\"guest_port\",\"connections\"],\"type\":\"object\"}",
     "output_digest": "sha256:363f2426962361f2a9de2b04e2266aa3ab11e2f83576671ccd0a8c36a6b5f685"

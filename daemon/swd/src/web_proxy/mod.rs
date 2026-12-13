@@ -59,7 +59,9 @@ pub use legacy::retire;
 pub(crate) use persona::{PERSONAS_CONFIG_FILE, PersonaManager};
 pub use proxy::WebProxy;
 pub(crate) use share::{HostShareBackend, ShareManager};
-pub(crate) use upstream::{DaemonWakeController, FederationPeerDialer, PreviewCloudResolver};
+pub(crate) use upstream::{
+    BoxStream, DaemonWakeController, FederationPeerDialer, PreviewCloudResolver,
+};
 
 use crate::SwdError;
 
