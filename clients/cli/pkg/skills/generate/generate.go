@@ -672,7 +672,7 @@ func (s skill) shared() map[string]string {
 	shared := map[string]string{}
 	for name, meanings := range counts {
 		for meaning, n := range meanings {
-			if n >= Shared && (shared[name] == "" || n > meanings[shared[name]]) {
+			if n >= Shared && (shared[name] == "" || n > meanings[shared[name]] || (n == meanings[shared[name]] && meaning < shared[name])) {
 				shared[name] = meaning
 			}
 		}

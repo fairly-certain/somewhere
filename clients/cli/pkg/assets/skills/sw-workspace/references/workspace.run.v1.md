@@ -17,7 +17,7 @@ Run a command, or ordered or parallel steps such as typecheck, lint and test, in
   - `max_output_bytes` integer: Max bytes per stream/step (default 32768).
   - `omit_stderr_on_success` boolean: Drop stderr on exit 0 (default true).
   - `parallel` boolean: Run steps concurrently, returning results in order (default false).
-  - `repositories` array: Extra repositories in scope.
+  - `repositories` array
   - `repository` string
   - `root` string
   - `secrets` object: ENV_VAR -> secret binding name (host-resolved, scrubbed from output).

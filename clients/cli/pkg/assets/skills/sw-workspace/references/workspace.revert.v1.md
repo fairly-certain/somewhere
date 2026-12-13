@@ -9,7 +9,7 @@ Restore only the files one edit's or patch's step touched.
   - `machine` string, required: As the machines View names it, such as apple/int-9313.
   - `operation` string, required: The edit or patch Operation to revert.
   - `instance` string: The provider instance; the host's own when absent.
-  - `repositories` array
+  - `repositories` array: Further repositories the workspace spans.
   - `repository` string: Its path under ~/stack, such as services/api.
   - `root` string: Instead of the repository, the directory under the home a patch named, such as ~/work.
 
