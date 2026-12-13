@@ -30,6 +30,9 @@ nd = "nd"
 mke2fs = "mke2fs"
 
 [default.extend-words]
+# CoreSimulator's unique device identifier and the agent-device --udid flag.
+UDID = "UDID"
+udid = "udid"
 # Quoted Irish school terminology in localisation guidance.
 dalta = "dalta"
 # Management information system abbreviation, not a misspelling of "mid" or "mix".

@@ -1,6 +1,6 @@
 //! One encoder per boot. Viewers never block the encoder or one another.
 use crate::protocol::{Display, Frame, MAX_FRAME};
-use crate::scrcpy;
+use crate::{annexb, fence::Guest, ios, scrcpy};
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{self, Write};
@@ -72,6 +72,7 @@ pub(crate) struct Video<'s> {
     pub boot: String,
     bus: Arc<Mutex<Broadcast>>,
     server: Option<scrcpy::Server>,
+    encoder: Option<ios::Encoder<'s>>,
     stop: mpsc::Sender<()>,
     reader: Option<ScopedJoinHandle<'s, ()>>,
 }
@@ -79,13 +80,14 @@ pub(crate) struct Video<'s> {
 impl<'s> Video<'s> {
     pub(crate) fn start(
         scope: &'s Scope<'s, '_>,
+        guest: &Guest,
         boot: &str,
         synthetic: Option<&File>,
     ) -> io::Result<Self> {
         let bus = Arc::new(Mutex::new(Broadcast::default()));
         let target = Arc::clone(&bus);
         let (stop, rx) = mpsc::channel();
-        let (display, server, reader) = if let Some(log) = synthetic {
+        let (display, server, encoder, reader) = if let Some(log) = synthetic {
             let mut log = log.try_clone()?;
             writeln!(log, "start")?;
             let reader = scope.spawn(move || {
@@ -122,10 +124,20 @@ impl<'s> Video<'s> {
                     height: 1920,
                 },
                 None,
+                None,
                 reader,
             )
+        } else if guest.platform == "ios" {
+            let (encoder, display, out) = ios::Encoder::start(scope, guest, boot, rx)?;
+            let reader = scope.spawn(move || {
+                let _ = annexb::stream(out, display.codec, |frame| {
+                    target.lock().expect("broadcast").send(frame);
+                });
+                target.lock().expect("broadcast").stop();
+            });
+            (display, None, Some(encoder), reader)
         } else {
-            let mut server = scrcpy::Server::start(false, boot)?;
+            let mut server = scrcpy::Server::start(&guest.serial, false, boot)?;
             let display = scrcpy::header(&mut server.socket)?;
             let mut socket = server.socket.try_clone()?;
             socket.set_read_timeout(None)?;
@@ -135,13 +147,14 @@ impl<'s> Video<'s> {
                 }
                 target.lock().expect("broadcast").stop();
             });
-            (display, Some(server), reader)
+            (display, Some(server), None, reader)
         };
         Ok(Self {
             display,
             boot: boot.into(),
             bus,
             server,
+            encoder,
             stop,
             reader: Some(reader),
         })
@@ -176,6 +189,7 @@ impl Drop for Video<'_> {
     fn drop(&mut self) {
         let _ = self.stop.send(());
         drop(self.server.take());
+        drop(self.encoder.take());
         if let Some(reader) = self.reader.take() {
             let _ = reader.join();
         }

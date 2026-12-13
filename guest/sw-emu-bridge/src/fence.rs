@@ -6,15 +6,18 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use tempfile::NamedTempFile;
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct Guest {
     pub state: PathBuf,
     pub dir: PathBuf,
+    pub platform: &'static str,
+    pub serial: String,
+    pub codec: u8,
 }
 
 #[derive(Debug)]
 pub(crate) struct Fence {
-    state: PathBuf,
+    guest: Guest,
     file: PathBuf,
     boot: String,
     previous: String,
@@ -38,20 +41,20 @@ fn lock(dir: &Path) -> io::Result<File> {
     Ok(file)
 }
 
-fn load(path: &Path) -> io::Result<Value> {
-    let state: Value = serde_json::from_slice(&fs::read(path)?)?;
-    if state.as_array().is_none_or(|rows| rows.len() != 1)
-        || state[0]["serial"] != "emulator-5554"
-        || state[0]["platform"] != "android"
-    {
-        return Err(invalid());
-    }
-    Ok(state)
-}
-
 impl Guest {
+    fn load(&self) -> io::Result<Value> {
+        let state: Value = serde_json::from_slice(&fs::read(&self.state)?)?;
+        if state.as_array().is_none_or(|rows| rows.len() != 1)
+            || state[0]["serial"] != self.serial
+            || state[0]["platform"] != self.platform
+        {
+            return Err(invalid());
+        }
+        Ok(state)
+    }
+
     pub(crate) fn check(&self, req: &Request) -> Result<String, Status> {
-        let state = load(&self.state).map_err(|_| Status::Unavailable)?;
+        let state = self.load().map_err(|_| Status::Unavailable)?;
         let ready = state[0]["state"] == "ready";
         if (ready && req.boot.is_empty())
             || (!req.boot.is_empty() && state[0]["boot_id"] != req.boot)
@@ -71,10 +74,15 @@ impl Guest {
         let _lock = lock(&self.dir).map_err(|_| Status::Unavailable)?;
         let previous = self.check(req)?;
         let file = self.dir.join("control-fence.json");
-        if previous == "human" || file.try_exists().map_err(|_| Status::Unavailable)? {
+        let occupied = match file.symlink_metadata() {
+            Ok(_) => true,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+            Err(_) => return Err(Status::Unavailable),
+        };
+        if previous == "human" || occupied {
             return Err(Status::Busy);
         }
-        let mut state = load(&self.state).map_err(|_| Status::Unavailable)?;
+        let mut state = self.load().map_err(|_| Status::Unavailable)?;
         let record = json!({"controller":"human","boot_id":req.boot, "pid":std::process::id()});
         publish(&file, record.to_string().as_bytes()).map_err(|_| Status::Unavailable)?;
         state[0]["controller"] = json!("human");
@@ -83,7 +91,7 @@ impl Guest {
             return Err(Status::Unavailable);
         }
         Ok(Fence {
-            state: self.state.clone(),
+            guest: self.clone(),
             file,
             boot: req.boot.clone(),
             previous,
@@ -92,8 +100,14 @@ impl Guest {
 }
 
 impl Fence {
+    pub(crate) fn check_ios_boot(&self) -> io::Result<&str> {
+        crate::ios::check_boot(&self.guest, &self.boot)?;
+        self.valid()?;
+        Ok(&self.guest.serial)
+    }
+
     pub(crate) fn valid(&self) -> io::Result<()> {
-        let state = load(&self.state)?;
+        let state = self.guest.load()?;
         if state[0]["boot_id"] != self.boot
             || state[0]["state"] != "ready"
             || state[0]["controller"] != "human"
@@ -112,10 +126,10 @@ impl Fence {
     fn restore(&self) -> io::Result<()> {
         let _lock = lock(self.file.parent().ok_or_else(invalid)?)?;
         if self.owned()? {
-            let mut state = load(&self.state)?;
+            let mut state = self.guest.load()?;
             if state[0]["boot_id"] == self.boot && state[0]["controller"] == "human" {
                 state[0]["controller"] = json!(self.previous);
-                publish(&self.state, state.to_string().as_bytes())?;
+                publish(&self.guest.state, state.to_string().as_bytes())?;
             }
             fs::remove_file(&self.file)?;
         }

@@ -41,7 +41,21 @@ type mobileEmulator struct {
 	UpdatedAt  time.Time `json:"updated_at" yaml:"updated_at"`
 }
 
+// The machines view accepts a missing port as null. Zero is not a TCP port.
+func (e mobileEmulator) MarshalJSON() ([]byte, error) {
+	type fields mobileEmulator
+	if e.Platform == "ios" && e.ADBPort == 0 {
+		return json.Marshal(struct {
+			fields
+			ADBPort *int `json:"adb_port"`
+		}{fields: fields(e)})
+	}
+	return json.Marshal(fields(e))
+}
+
 type mobileSession struct {
+	Platform   string           `json:"platform" yaml:"platform"`
+	IOSOwner   string           `json:"ios_owner,omitempty" yaml:"ios_owner,omitempty"`
 	Target     string           `json:"target" yaml:"target"`
 	Provider   string           `json:"provider" yaml:"provider"`
 	RepoDir    string           `json:"repo_dir" yaml:"repo_dir"`
@@ -81,7 +95,7 @@ func newMobileCommand(options *globalOptions, daemon daemonPaths, r runner.Runne
 		r = runner.ExecRunner{}
 	}
 	m := mobileCLI{options, daemon, r}
-	cmd := &cobra.Command{Use: "mobile", Short: "Manage isolated headless Android 15 emulators for this worktree", Args: cobra.NoArgs, Annotations: devCommandAnnotations()}
+	cmd := &cobra.Command{Use: "mobile", Short: "Manage headless Android emulators and iOS Simulators for this worktree", Args: cobra.NoArgs, Annotations: devCommandAnnotations()}
 	cmd.AddCommand(m.upCommand(), m.sessionsCommand("status"), m.sessionsCommand("down"), m.sessionsCommand("pull-apk"), m.snapshotCommand())
 	return cmd
 }
@@ -105,9 +119,16 @@ func loadMobileManifest(file, root string) (mobileManifest, error) {
 		return st, clierror.New("SW_MOBILE_BINDING", "mobile manifest belongs to a different worktree")
 	}
 	seen := map[string]bool{}
-	for _, s := range st.Sessions {
+	for i, s := range st.Sessions {
+		// Pre-platform manifests were Android-only.
+		if s.Platform == "" {
+			s.Platform = "android"
+			st.Sessions[i] = s
+		}
 		provider, name := splitTargetProvider(s.Target)
-		if !mobileProfile.MatchString(provider) || provider != s.Provider || !mobileName.MatchString(name) || s.Target != provider+"/"+name || seen[s.Target] || len(s.Emulators) != 1 {
+		if !mobileProfile.MatchString(provider) || provider != s.Provider || !mobileName.MatchString(name) || s.Target != provider+"/"+name || seen[s.Target] || len(s.Emulators) != 1 ||
+			(s.Platform != "ios" && s.Platform != "android") || s.Platform != s.Emulators[0].Platform ||
+			(s.Platform == "ios" && (s.IOSOwner == "" || !validIOSBinding(s.Emulators[0]))) {
 			return st, clierror.New("SW_MOBILE_BINDING", "invalid or duplicate mobile session in "+file)
 		}
 		seen[s.Target] = true
@@ -142,6 +163,12 @@ func (m mobileCLI) render(cmd *cobra.Command, res mobileResult) error {
 	}
 	for _, s := range res.Sessions {
 		e := s.Emulators[0]
+		if s.Platform == "ios" {
+			if _, err := fmt.Fprintf(cmd.OutOrStdout(), "action=%s dry_run=%t target=%s platform=ios state=%s serial=%s boot_id=%s package=%s controller=%s updated_at=%s\n", res.Action, res.DryRun, s.Target, e.State, e.Serial, e.BootID, e.AppPackage, e.Controller, e.UpdatedAt.Format(time.RFC3339)); err != nil {
+				return err
+			}
+			continue
+		}
 		if _, err := fmt.Fprintf(cmd.OutOrStdout(), "action=%s dry_run=%t target=%s branch=%s repo_dir=%s state=%s serial=%s boot_id=%s package=%s apk_sha256=%s controller=%s updated_at=%s\n",
 			res.Action, res.DryRun, s.Target, orDefault(s.Branch, "(worktree)"), s.RepoDir, e.State, e.Serial, e.BootID, e.AppPackage, cmpOr(e.APKHash, res.APKHash), e.Controller, e.UpdatedAt.Format(time.RFC3339)); err != nil {
 			return err
@@ -187,15 +214,18 @@ func (m mobileCLI) sessionsCommand(action string) *cobra.Command {
 		if !dry && (refresh || action == "down") {
 			for i, s := range selected {
 				if action == "down" {
-					if err := m.destroy(cmd, s); err != nil {
+					if s.Platform == "ios" {
+						stopped, err := m.runIOS(cmd, &s, "stop", false)
+						if err != nil {
+							return err
+						}
+						selected[i].Emulators = []mobileEmulator{stopped}
+					} else if err := m.destroy(cmd, s); err != nil {
 						return err
 					}
 					st.Sessions = slices.DeleteFunc(st.Sessions, func(item mobileSession) bool { return item.Target == s.Target })
 				} else {
-					if err := m.checkBinding(cmd, s); err != nil {
-						return err
-					}
-					emu, err := m.emulator(cmd, s.Target, "status")
+					emu, err := m.refreshMobile(cmd, s)
 					if err != nil {
 						return err
 					}
@@ -219,10 +249,10 @@ func (m mobileCLI) sessionsCommand(action string) *cobra.Command {
 	cmd.Flags().BoolVar(&dry, "dry-run", false, "Read the local manifest only")
 	switch action {
 	case "status":
-		cmd.Short = "Show last recorded Android devices and app digests"
+		cmd.Short = "Show last recorded mobile devices and app digests"
 		cmd.Flags().BoolVar(&refresh, "refresh", false, "Check machine identities and probe each guest")
 	case "down":
-		cmd.Short = "Destroy selected mobile sandboxes owned by this worktree"
+		cmd.Short = "Stop bound iOS Simulators or destroy Android sandboxes owned by this worktree"
 	case "pull-apk":
 		cmd.Short = "Download a SHA-256 verified APK from a mobile sandbox"
 		cmd.Flags().StringVar(&apk, "apk", "", "Guest APK path (default: session APK)")
@@ -232,6 +262,9 @@ func (m mobileCLI) sessionsCommand(action string) *cobra.Command {
 }
 
 func (m mobileCLI) pull(cmd *cobra.Command, s mobileSession, apk, dest string, dry bool) error {
+	if s.Platform == "ios" {
+		return clierror.New("SW_USAGE", "pull-apk requires an Android session")
+	}
 	src := orDefault(apk, s.APKPath)
 	if !strings.HasSuffix(src, ".apk") || strings.TrimSpace(dest) == "" {
 		return clierror.New("SW_USAGE", "expected an .apk path and a destination directory")

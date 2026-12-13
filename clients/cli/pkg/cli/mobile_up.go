@@ -22,27 +22,39 @@ import (
 )
 
 type mobileUpFlags struct {
-	provider, prefix, branch, branches, repoDir, apk, build, buildAPK string
-	count                                                             int
-	dry, allowPayg                                                    bool
+	platform, provider, prefix, branch, branches, repoDir, apk, build, buildAPK string
+	count                                                                       int
+	dry, allowPayg                                                              bool
 }
 
 func (m mobileCLI) upCommand() *cobra.Command {
 	var f mobileUpFlags
 	cmd := &cobra.Command{
 		Use:         "up",
-		Short:       "Launch 1–10 Android 15 sandboxes from a KVM-enabled image",
+		Short:       "Launch Android 15 sandboxes or a headless iOS Simulator on a Mac",
 		Args:        cobra.NoArgs,
 		Annotations: devCommandAnnotations(),
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if f.branches != "" && !cmd.Flags().Changed("count") {
 				f.count = len(strings.Split(f.branches, ","))
 			}
+			if f.platform == "ios" {
+				if !cmd.Flags().Changed("provider") {
+					f.provider = "local"
+				}
+				if !cmd.Flags().Changed("name-prefix") {
+					f.prefix = "ios"
+				}
+				if cmd.Flags().Changed("build-apk") {
+					return clierror.New("SW_USAGE", "--build-apk requires Android")
+				}
+			}
 			return m.up(cmd, f)
 		},
 	}
 	flags := cmd.Flags()
-	flags.StringVar(&f.provider, "provider", mobileDefaultProvider, "KVM-enabled Android image instance")
+	flags.StringVar(&f.platform, "platform", "android", "Device platform (android or ios)")
+	flags.StringVar(&f.provider, "provider", mobileDefaultProvider, "KVM image instance, or Mac provider instance (default local for iOS) or enrolled Mac peer name over SSH")
 	flags.IntVar(&f.count, "count", 1, "Sandbox count (defaults to the number of --branches)")
 	flags.StringVar(&f.prefix, "name-prefix", "android", "Lowercase sandbox prefix")
 	flags.StringVar(&f.branch, "branch", "", "Local Git branch to export to every sandbox (default: current worktree)")
@@ -64,7 +76,7 @@ func validateMobileProvider(instance string) error {
 	}
 	kind, _, _ := strings.Cut(strings.ToLower(instance), "-")
 	switch kind {
-	case "daytona", "modal", "vercel", "e2b", "apple", "direct":
+	case "daytona", "modal", "vercel", "e2b", "apple", "macos", "direct":
 		return clierror.New("SW_MOBILE_KVM", instance+" cannot supply an isolated x86_64 Android guest with /dev/kvm. Use a KVM-enabled Boat, GCP or local Linux profile.")
 	}
 	return nil
@@ -93,20 +105,32 @@ func (m mobileCLI) preflight(cmd *cobra.Command, provider string, allowPayg bool
 				return clierror.New("SW_MOBILE_KVM", "provider kind "+row.Kind+" requires a KVM-capable profile tagged kvm")
 			}
 		}
-		if !isStartableProviderRow(row) || isIncludedPoolExhausted(row) {
-			return clierror.New("SW_MOBILE_PROVIDER", "provider is unhealthy or exhausted: "+provider)
-		}
-		if !allowPayg && (row.Economics == nil || (row.Economics.BillingModel != contract.ProviderEconomicsBillingModelLocalFree && row.Economics.BillingModel != contract.ProviderEconomicsBillingModelIncludedPool)) {
-			return clierror.New("SW_MOBILE_PROVIDER", "paid or unpriced instance "+provider+" requires --allow-payg")
-		}
-		return nil
+		return checkMobileCapacity(row, allowPayg)
 	}
 	return clierror.New("SW_MOBILE_PROVIDER", "no configured instance "+provider+" in the providers view")
 }
 
+func checkMobileCapacity(row contract.ProviderRow, allowPayg bool) error {
+	provider := row.Instance
+	if !isStartableProviderRow(row) || isIncludedPoolExhausted(row) {
+		return clierror.New("SW_MOBILE_PROVIDER", "provider is unhealthy or exhausted: "+provider)
+	}
+	if !allowPayg && (row.Economics == nil || (row.Economics.BillingModel != contract.ProviderEconomicsBillingModelLocalFree && row.Economics.BillingModel != contract.ProviderEconomicsBillingModelIncludedPool)) {
+		return clierror.New("SW_MOBILE_PROVIDER", "paid or unpriced instance "+provider+" requires --allow-payg")
+	}
+	return nil
+}
+
 func (f mobileUpFlags) plan(root string) (mobileManifest, error) {
 	st := mobileManifest{Worktree: root}
-	if err := validateMobileProvider(f.provider); err != nil {
+	f.platform = orDefault(f.platform, "android")
+	if f.platform == "ios" {
+		if err := f.validateIOSPlan(); err != nil {
+			return st, err
+		}
+	} else if f.platform != "android" {
+		return st, clierror.New("SW_USAGE", "--platform must be android or ios")
+	} else if err := validateMobileProvider(f.provider); err != nil {
 		return st, err
 	}
 	if f.count < 1 || f.count > 10 {
@@ -117,7 +141,7 @@ func (f mobileUpFlags) plan(root string) (mobileManifest, error) {
 		return st, clierror.New("SW_USAGE", "--branches must name exactly one branch per sandbox")
 	}
 	dir := orDefault(f.repoDir, defaultDevRepoDir(root))
-	if (!path.IsAbs(dir) && !strings.HasPrefix(dir, "~/")) || dir == "/" || path.Clean(dir) != dir || !filepath.IsLocal(f.buildAPK) || !strings.HasSuffix(f.buildAPK, ".apk") {
+	if (!path.IsAbs(dir) && !strings.HasPrefix(dir, "~/")) || dir == "/" || path.Clean(dir) != dir || (f.platform == "android" && (!filepath.IsLocal(f.buildAPK) || !strings.HasSuffix(f.buildAPK, ".apk"))) {
 		return st, clierror.New("SW_USAGE", "use a clean absolute or ~/ guest directory and a relative --build-apk path ending in .apk")
 	}
 	now := time.Now().UTC()
@@ -139,7 +163,11 @@ func (f mobileUpFlags) plan(root string) (mobileManifest, error) {
 			apk = "~/sw-mobile/app.apk"
 		}
 		emu := mobileEmulator{ID: "emu-5554", Platform: "android", Serial: "emulator-5554", Headless: true, State: "booting", Controller: "idle", ADBPort: 5555, UpdatedAt: now}
-		st.Sessions = append(st.Sessions, mobileSession{Target: f.provider + "/" + name, Provider: f.provider, Branch: branch, RepoDir: dir, APKPath: apk, CreatedAt: now, Emulators: []mobileEmulator{emu}})
+		if f.platform == "ios" {
+			apk, dir = "", ""
+			emu = mobileEmulator{ID: "sw-ios-sim", Platform: "ios", Headless: true, State: "booting", Controller: "idle", UpdatedAt: now}
+		}
+		st.Sessions = append(st.Sessions, mobileSession{Platform: f.platform, Target: f.provider + "/" + name, Provider: f.provider, Branch: branch, RepoDir: dir, APKPath: apk, CreatedAt: now, Emulators: []mobileEmulator{emu}})
 	}
 	return st, nil
 }
@@ -180,6 +208,9 @@ func (m mobileCLI) up(cmd *cobra.Command, f mobileUpFlags) error {
 	}
 	if len(st.Sessions) > 0 {
 		return clierror.New("SW_MOBILE_BOUND", "run sw mobile down before starting another group in this worktree")
+	}
+	if f.platform == "ios" {
+		return m.startIOS(cmd, res, f.allowPayg)
 	}
 	if err = m.preflight(cmd, f.provider, f.allowPayg); err != nil {
 		return err
@@ -323,6 +354,16 @@ func (m mobileCLI) checkBinding(cmd *cobra.Command, s mobileSession) error {
 	return nil
 }
 
+func (m mobileCLI) refreshMobile(cmd *cobra.Command, s mobileSession) (mobileEmulator, error) {
+	if s.Platform == "ios" {
+		return m.runIOS(cmd, &s, "status", false)
+	}
+	if err := m.checkBinding(cmd, s); err != nil {
+		return mobileEmulator{}, err
+	}
+	return m.emulator(cmd, s.Target, "status")
+}
+
 func (m mobileCLI) destroy(cmd *cobra.Command, s mobileSession) error {
 	if err := m.checkBinding(cmd, s); err != nil {
 		return err
@@ -354,20 +395,28 @@ func (m mobileCLI) upload(cmd *cobra.Command, target, dst string, data []byte) e
 }
 
 func (m mobileCLI) emulator(cmd *cobra.Command, target, action string, args ...string) (mobileEmulator, error) {
-	var rows []mobileEmulator
 	argv := append([]string{mobileHelper, action}, args...)
 	out, err := m.exec(cmd, target, argv...)
 	if err != nil {
 		return mobileEmulator{}, err
 	}
-	if err = json.Unmarshal([]byte(out), &rows); err != nil || len(rows) != 1 {
+	return decodeMobile(out, target, action, "android")
+}
+
+func decodeMobile(out, target, action, platform string) (mobileEmulator, error) {
+	var rows []mobileEmulator
+	if err := json.Unmarshal([]byte(out), &rows); err != nil || len(rows) != 1 {
 		return mobileEmulator{}, clierror.New("SW_MOBILE_GUEST", "expected one emulator on "+target)
 	}
 	e := rows[0]
-	if e.Platform != "android" || e.Serial != "emulator-5554" || e.ID != "emu-5554" || !e.Headless || e.ADBPort != 5555 || e.UpdatedAt.IsZero() ||
+	valid := e.Serial == "emulator-5554" && e.ID == "emu-5554" && e.ADBPort == 5555
+	if platform == "ios" {
+		valid = validIOSBinding(e)
+	}
+	if e.Platform != platform || !valid || !e.Headless || e.UpdatedAt.IsZero() ||
 		(e.StreamPort != nil && *e.StreamPort != 27183) ||
 		!slices.Contains([]string{"ready", "booting", "adb_ready", "degraded", "stopped"}, e.State) || !slices.Contains([]string{"agent", "idle", "human"}, e.Controller) ||
-		(e.State == "ready" && e.BootID == "") || (action != "status" && e.State != "ready") {
+		(e.State == "ready" && e.BootID == "") || (action == "stop" && e.State != "stopped") || (action != "status" && action != "stop" && e.State != "ready") {
 		return e, clierror.New("SW_MOBILE_GUEST", "invalid emulator identity or readiness on "+target)
 	}
 	return e, nil

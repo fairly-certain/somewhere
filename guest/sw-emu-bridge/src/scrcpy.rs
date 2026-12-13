@@ -1,5 +1,6 @@
 //! scrcpy-server 3.3.1. A separate control-only instance uses raw display
 //! coordinates, so the shared video instance must run at native resolution.
+use crate::process::command;
 use crate::protocol::{Display, Frame, Input, MAX_FRAME, invalid, read};
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream};
@@ -7,37 +8,32 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
-const SERIAL: &str = "emulator-5554";
 const TIMEOUT: Duration = Duration::from_secs(8);
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "home(process): bounded guest adb commands and owned scrcpy child"
-)]
-fn adb(bounded: bool) -> Command {
+fn adb(serial: &str, bounded: bool) -> Command {
     let mut cmd = if bounded {
-        let mut timeout = Command::new("timeout");
+        let mut timeout = command("timeout");
         timeout.args(["-k", "1", "8", "adb"]);
         timeout
     } else {
-        Command::new("adb")
+        command("adb")
     };
-    cmd.args(["-s", SERIAL]).stdin(Stdio::null());
+    cmd.args(["-s", serial]).stdin(Stdio::null());
     cmd
 }
 
-fn run(args: &[&str]) -> io::Result<String> {
-    let output = adb(true).args(args).output()?;
+fn run(serial: &str, args: &[&str]) -> io::Result<String> {
+    let output = adb(serial, true).args(args).output()?;
     if !output.status.success() {
         return Err(io::Error::other("guest adb failed"));
     }
     Ok(String::from_utf8_lossy(&output.stdout).trim().into())
 }
 
-pub(crate) fn check_boot(expected: &str) -> io::Result<()> {
-    let mut id = run(&["shell", "getprop", "sys.boot_id"])?;
+pub(crate) fn check_boot(serial: &str, expected: &str) -> io::Result<()> {
+    let mut id = run(serial, &["shell", "getprop", "sys.boot_id"])?;
     if id.is_empty() {
-        id = run(&["shell", "cat", "/proc/sys/kernel/random/boot_id"])?;
+        id = run(serial, &["shell", "cat", "/proc/sys/kernel/random/boot_id"])?;
     }
     if expected.is_empty() || id != expected {
         return Err(invalid());
@@ -50,31 +46,37 @@ pub(crate) struct Server {
     pub socket: TcpStream,
 }
 
-struct Forward(String);
-impl Drop for Forward {
+struct Forward<'a>(&'a str, String);
+impl Drop for Forward<'_> {
     fn drop(&mut self) {
-        if let Err(e) = run(&["forward", "--remove", &self.0]) {
+        if let Err(e) = run(self.0, &["forward", "--remove", &self.1]) {
             eprintln!("could not remove scrcpy forward: {e}");
         }
     }
 }
 
 impl Server {
-    pub(crate) fn start(control: bool, boot: &str) -> io::Result<Self> {
+    pub(crate) fn start(serial: &str, control: bool, boot: &str) -> io::Result<Self> {
         static NEXT: AtomicU32 = AtomicU32::new(1);
         let id = (std::process::id() << 12 ^ NEXT.fetch_add(1, Ordering::Relaxed)) & 0x7fff_ffff;
         let jar = format!("/data/local/tmp/sw-scrcpy-{id:08x}.jar");
-        run(&["push", "/usr/local/share/scrcpy/scrcpy-server", &jar])?;
-        let port = run(&[
-            "forward",
-            "tcp:0",
-            &format!("localabstract:scrcpy_{id:08x}"),
-        ])?
+        run(
+            serial,
+            &["push", "/usr/local/share/scrcpy/scrcpy-server", &jar],
+        )?;
+        let port = run(
+            serial,
+            &[
+                "forward",
+                "tcp:0",
+                &format!("localabstract:scrcpy_{id:08x}"),
+            ],
+        )?
         .parse::<u16>()
         .map_err(|_| invalid())?;
         // Remove the listener as soon as the one private socket is connected.
-        let _forward = Forward(format!("tcp:{port}"));
-        let mut child = adb(false)
+        let _forward = Forward(serial, format!("tcp:{port}"));
+        let mut child = adb(serial, false)
             .args([
                 "shell",
                 &format!("CLASSPATH={jar}"),
@@ -97,7 +99,7 @@ impl Server {
         match connect(port, &mut child) {
             Ok(socket) => {
                 let server = Self { socket, child };
-                check_boot(boot)?;
+                check_boot(serial, boot)?;
                 Ok(server)
             }
             Err(e) => {

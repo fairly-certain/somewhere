@@ -39,6 +39,7 @@ func TestProvisionBundleContainsCanonicalEntrypoints(t *testing.T) {
 		"sw-android-emu.sh",
 		"sw-android-provision.sh",
 		"sw-guestd.service",
+		"sw-ios-sim.sh",
 		"sw-offload-hook.sh",
 		"sync-agent-tools.py",
 		"sync-agent-tools.sh",

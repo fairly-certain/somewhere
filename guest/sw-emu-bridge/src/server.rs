@@ -1,7 +1,7 @@
 use crate::fence::{Fence, Guest};
 use crate::protocol::{self, Display, Frame, Input, Request, Status};
-use crate::scrcpy;
 use crate::video::{Subscription, Video};
+use crate::{ios, scrcpy};
 use std::fs::File;
 use std::io::{self, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
@@ -23,6 +23,7 @@ struct Bridge<'s> {
 
 enum Sink {
     Device(scrcpy::Server),
+    Simulator,
     Test(File),
 }
 
@@ -39,6 +40,7 @@ impl Control {
         let w: &mut dyn Write = match &mut self.sink {
             Sink::Device(server) => &mut server.socket,
             Sink::Test(file) => file,
+            Sink::Simulator => return ios::inject(&self.fence, input, display),
         };
         scrcpy::inject(w, input, display)
     }
@@ -52,8 +54,13 @@ impl<'s> Bridge<'s> {
         let fence = self.guest.acquire(req)?;
         let sink = if let Some(test) = &self.synthetic {
             Sink::Test(test.input.try_clone().map_err(|_| Status::Unavailable)?)
+        } else if self.guest.platform == "ios" {
+            Sink::Simulator
         } else {
-            Sink::Device(scrcpy::Server::start(true, &req.boot).map_err(|_| Status::Unavailable)?)
+            Sink::Device(
+                scrcpy::Server::start(&self.guest.serial, true, &req.boot)
+                    .map_err(|_| Status::Unavailable)?,
+            )
         };
         Ok(Some(Control { sink, fence }))
     }
@@ -72,7 +79,15 @@ impl<'s> Bridge<'s> {
             return Err(Status::Busy);
         }
         if self.synthetic.is_none() {
-            scrcpy::check_boot(&req.boot).map_err(|e| {
+            let boot = if self.guest.platform == "ios" {
+                if req.interactive && !ios::has_input() {
+                    return Err(Status::InputRefused);
+                }
+                ios::check_boot(&self.guest, &req.boot)
+            } else {
+                scrcpy::check_boot(&self.guest.serial, &req.boot)
+            };
+            boot.map_err(|e| {
                 if e.kind() == io::ErrorKind::InvalidData {
                     Status::BootMismatch
                 } else {
@@ -91,6 +106,7 @@ impl<'s> Bridge<'s> {
                 let video = Arc::new(
                     Video::start(
                         scope,
+                        &self.guest,
                         &req.boot,
                         self.synthetic.as_ref().map(|test| &test.log),
                     )

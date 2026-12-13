@@ -13,6 +13,8 @@ use std::process::{Child, Command};
 use std::time::Duration;
 use tempfile::TempDir;
 
+const UDID: &str = "01234567-89AB-CDEF-0123-456789ABCDEF";
+
 struct Bridge {
     child: Child,
     home: TempDir,
@@ -32,16 +34,21 @@ fn eventually(mut condition: impl FnMut() -> bool) {
 
 impl Bridge {
     fn start(only: bool) -> io::Result<Self> {
-        Self::launch(only, None)
+        Self::launch(only, None, false, true)
     }
 
-    fn launch(only: bool, adb: Option<u16>) -> io::Result<Self> {
+    fn launch(only: bool, adb: Option<u16>, ios: bool, synthetic: bool) -> io::Result<Self> {
         let home = tempfile::tempdir()?;
-        let dir = home.path().join(".local/state/sw-android");
+        let (platform, serial) = if ios {
+            ("ios", UDID)
+        } else {
+            ("android", "emulator-5554")
+        };
+        let dir = home.path().join(format!(".local/state/sw-{platform}"));
         let state = home.path().join("emulators.json");
         fs::write(
             &state,
-            json!([{"serial":"emulator-5554","platform":"android",
+            json!([{"serial":serial,"platform":platform,
             "state":"ready","boot_id":"boot1","controller":"agent","app_package":"test.app"}])
             .to_string(),
         )?;
@@ -54,6 +61,12 @@ impl Bridge {
             .arg(&state)
             .arg("--ready-file")
             .arg(&ready);
+        if ios {
+            cmd.args(["--platform", "ios"]);
+            if synthetic {
+                cmd.args(["--serial", UDID]);
+            }
+        }
         if let Some(port) = adb {
             let script = home.path().join("adb");
             fs::write(
@@ -75,7 +88,7 @@ esac
             fs::set_permissions(&script, fs::Permissions::from_mode(0o700))?;
             cmd.env("PORT", port.to_string())
                 .env("PATH", format!("{}:/usr/bin:/bin", home.path().display()));
-        } else {
+        } else if synthetic {
             cmd.arg("--synthetic");
         }
         if only {
@@ -259,7 +272,7 @@ fn replacement_boot_rejects_stale_input_and_cleanup() -> io::Result<()> {
 fn private_adb_starts_control_only_after_grant() -> io::Result<()> {
     let listener = TcpListener::bind("127.0.0.1:0")?;
     listener.set_nonblocking(true)?;
-    let b = Bridge::launch(false, Some(listener.local_addr()?.port()))?;
+    let b = Bridge::launch(false, Some(listener.local_addr()?.port()), false, false)?;
     let connect = |mode| {
         std::thread::scope(|scope| -> io::Result<_> {
             let client = scope.spawn(|| b.connect(mode, "boot1", 0));
@@ -303,5 +316,132 @@ fn private_adb_starts_control_only_after_grant() -> io::Result<()> {
     refused(human, 0x12)?;
     drop(observer);
     assert_eq!(video.read(&mut [0])?, 0);
+    Ok(())
+}
+
+#[test]
+fn ios_synthetic_takeover_and_observers() -> io::Result<()> {
+    let only = Bridge::launch(true, None, true, true)?;
+    only.connect(1, "boot1", 2)?;
+    assert!(fs::read(only.dir.join("encoder.log"))?.is_empty());
+    let b = Bridge::launch(false, None, true, true)?;
+    let log = b.dir.join("encoder.log");
+    b.connect(0, "old", 1)?;
+    assert!(fs::read(&log)?.is_empty());
+    let mut observer = b.connect(0, "boot1", 0)?;
+    state(&mut observer, "agent")?;
+    refused(b.connect(0, "boot1", 0)?, 0x12)?;
+    let mut human = b.connect(1, "boot1", 0)?;
+    state(&mut observer, "human")?;
+    b.controller("human")?;
+    b.connect(1, "boot1", 3)?;
+    human.write_all(&[0x11, 0, 0, 0, 0, 3, 0x13])?;
+    state(&mut observer, "agent")?;
+    b.controller("agent")?;
+    assert!(!fs::read(b.dir.join("input.bin"))?.is_empty());
+    refused(human, 0x10)?;
+    frame(&mut observer, 3)?;
+    assert_eq!(fs::read_to_string(&log)?, "start\n");
+    drop(observer);
+    eventually(|| fs::read_to_string(&log).is_ok_and(|s| s == "start\nstop\n"));
+    Ok(())
+}
+
+#[test]
+fn ios_tools_are_pinned_to_the_boot_and_stop_with_the_last_viewer() -> io::Result<()> {
+    // Omit --serial to exercise state-file discovery.
+    let b = Bridge::launch(false, None, true, false)?;
+    let script = |name: &str, body: &str| -> io::Result<()> {
+        let path = b.home.path().join(name);
+        fs::write(&path, body)?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+    };
+    script(
+        "xcrun",
+        r#"#!/bin/sh
+case "$*" in
+    "simctl list devices -j")
+        state=Booted
+        if [ -f "$HOME/off" ]; then state=Shutdown; fi
+        echo "{\"devices\":{\"iOS\":[{\"udid\":\"01234567-89AB-CDEF-0123-456789ABCDEF\",\"state\":\"$state\"}]}}" ;;
+    "simctl io 01234567-89AB-CDEF-0123-456789ABCDEF screenshot --type=jpeg --mask=ignored -")
+        printf '\377\330\377\300\000\007\010\007\200\004\070\377\331' ;;
+    *) exit 2 ;;
+esac
+"#,
+    )?;
+    script(
+        "ffmpeg",
+        r#"#!/usr/bin/perl
+open my $f, ">>", "$ENV{HOME}/ffmpeg.log" or die;
+print $f "$$ @ARGV\n";
+close $f;
+$| = 1;
+while (read STDIN, my $jpeg, 13) {
+    print "\0\0\1\x09\0\0\1\x67\0\0\1\x68\0\0\1\x65\0\0\1\x09\0\0\1\x41";
+}
+"#,
+    )?;
+    let log = b.home.path().join("ffmpeg.log");
+    b.connect(1, "boot1", 2)?;
+    let off = b.home.path().join("off");
+    fs::write(&off, "")?;
+    b.connect(0, "boot1", 1)?;
+    fs::remove_file(&off)?;
+    let saved = b.dir.join("boot");
+    fs::write(
+        &saved,
+        json!({"serial":UDID,"boot_id":"boot1","stamp":"previous"}).to_string(),
+    )?;
+    b.connect(0, "boot1", 1)?;
+    fs::remove_file(saved)?;
+    assert!(!log.exists());
+    let mut observer = b.connect(0, "boot1", 0)?;
+    assert_eq!(
+        frame(&mut observer, 1)?,
+        [0, 0, 0, 1, 0x67, 0, 0, 0, 1, 0x68]
+    );
+    assert_eq!(frame(&mut observer, 2)?, [0, 0, 0, 1, 0x65]);
+    assert_eq!(frame(&mut observer, 3)?, [0, 0, 0, 1, 0x41]);
+    script(
+        "agent-device",
+        r#"#!/bin/sh
+[ -f "$HOME/.local/state/sw-ios/control-fence.json" ] || exit 3
+echo "$*" >>"$HOME/actions"
+"#,
+    )?;
+    let mut human = b.connect(1, "boot1", 0)?;
+    state(&mut observer, "human")?;
+    human.write_all(&[0x10, 0, 255, 255, 0, 0, 0x10, 2, 255, 255, 0, 0])?;
+    for key in [3, 111, 66, 67] {
+        human.write_all(&[0x11, 0, 0, 0, 0, key])?;
+    }
+    human.write_all(&[0x12, 0, 3, b'-', b'h', b'i', 0x13])?;
+    state(&mut observer, "agent")?;
+    b.controller("agent")?;
+    let actions = fs::read_to_string(b.home.path().join("actions"))?;
+    let expected = [
+        "press 1079 0",
+        "home",
+        "keyboard dismiss",
+        "keyboard enter",
+        "type \u{8}",
+        "type -- -hi",
+    ];
+    assert_eq!(
+        actions,
+        expected
+            .map(|a| format!("--platform ios --udid {UDID} {a}\n"))
+            .concat()
+    );
+    drop(human);
+    let logged = fs::read_to_string(log)?;
+    assert_eq!(logged.lines().count(), 1);
+    assert!(logged.contains("libx264"));
+    #[cfg(target_os = "linux")]
+    let pid = logged.split_whitespace().next().unwrap();
+    drop(observer);
+    #[cfg(target_os = "linux")]
+    eventually(|| !std::path::Path::new(&format!("/proc/{pid}")).exists());
     Ok(())
 }
