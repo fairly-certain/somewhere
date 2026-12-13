@@ -90,7 +90,10 @@ pub(crate) fn inject(fence: &Fence, input: Input, display: Display) -> io::Resul
     Ok(())
 }
 
-fn screenshot(serial: &str) -> io::Result<Vec<u8>> {
+fn screenshot(dir: &std::path::Path, serial: &str) -> io::Result<Vec<u8>> {
+    // CoreSimulator treats `-` as a literal filename rather than stdout.
+    let file = tempfile::NamedTempFile::new_in(dir)?;
+    let path = file.path().to_str().ok_or_else(invalid)?;
     output(command("xcrun").args([
         "simctl",
         "io",
@@ -98,8 +101,9 @@ fn screenshot(serial: &str) -> io::Result<Vec<u8>> {
         "screenshot",
         "--type=jpeg",
         "--mask=ignored",
-        "-",
-    ]))
+        path,
+    ]))?;
+    std::fs::read(file.path())
 }
 
 // Read the frame dimensions directly from the first JPEG start-of-frame
@@ -144,7 +148,7 @@ impl<'s> Encoder<'s> {
         boot: &str,
         stop: Receiver<()>,
     ) -> io::Result<(Self, Display, ChildStdout)> {
-        let mut frame = screenshot(&guest.serial)?;
+        let mut frame = screenshot(&guest.dir, &guest.serial)?;
         let screen = display(&frame, guest.codec)?;
         let mut cmd = command("ffmpeg");
         cmd.args([
@@ -196,7 +200,7 @@ impl<'s> Encoder<'s> {
                 if stop.recv_timeout(Duration::from_millis(33)).is_ok() {
                     break;
                 }
-                let Ok(next) = screenshot(&guest.serial) else {
+                let Ok(next) = screenshot(&guest.dir, &guest.serial) else {
                     break;
                 };
                 if !display(&next, screen.codec)

@@ -364,8 +364,9 @@ case "$*" in
         state=Booted
         if [ -f "$HOME/off" ]; then state=Shutdown; fi
         echo "{\"devices\":{\"iOS\":[{\"udid\":\"01234567-89AB-CDEF-0123-456789ABCDEF\",\"state\":\"$state\"}]}}" ;;
-    "simctl io 01234567-89AB-CDEF-0123-456789ABCDEF screenshot --type=jpeg --mask=ignored -")
-        printf '\377\330\377\300\000\007\010\007\200\004\070\377\331' ;;
+    "simctl io 01234567-89AB-CDEF-0123-456789ABCDEF screenshot --type=jpeg --mask=ignored "*)
+        [ "$7" != "-" ] || exit 4
+        printf '\377\330\377\300\000\007\010\007\200\004\070\377\331' >"$7" ;;
     *) exit 2 ;;
 esac
 "#,
