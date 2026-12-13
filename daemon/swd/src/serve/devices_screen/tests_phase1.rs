@@ -106,7 +106,11 @@ async fn remote_stop_has_its_full_deadline_even_with_a_stuck_local_viewer() {
         agent_owned: true,
         generation: coord.next_screen_generation(),
     };
-    coord.seat.store.save_screen_cleanup(&link).unwrap();
+    coord
+        .seat
+        .store
+        .record_cleanup(&link, coord.now_s(), None)
+        .unwrap();
     coord.enqueue_cleanup(link.clone());
     let (dispatch, mut dispatched) = tokio::sync::oneshot::channel();
     let remote = async {
@@ -255,7 +259,7 @@ async fn cancelled_or_timed_out_accept_stops_only_its_host() {
         let mut start = Box::pin(start_host(&coord, local));
         tokio::select! {
             biased;
-            () = agent.received.notified() => {}
+            () = agent.state.published.notified() => {}
             result = &mut start => panic!("early accept: {result:?}"),
         }
         let link = locked(&coord.active_hosted_screen).clone().unwrap();

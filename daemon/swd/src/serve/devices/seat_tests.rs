@@ -403,3 +403,49 @@ fn org_grants_lapse_after_thirty_idle_days() {
         .unwrap_err();
     assert_eq!(err.reason.as_str(), "SW_SEAT_GRANT_REQUIRED");
 }
+
+#[test]
+fn legacy_cleanup_upgrade_preserves_grants_and_rollback_reader() {
+    use crate::serve::devices_agent::ViewedScreenLink;
+    let dir = tempfile::tempdir().unwrap();
+    sw_store::durable::replace(&dir.path().join("device_grants.json"), br#"["dmn_legacy"]"#)
+        .unwrap();
+    let (coord, _) = coordinator(dir.path());
+    let grants = coord.seat.store.list().unwrap();
+    assert_eq!(grants.len(), 1);
+    drop(coord);
+    let link = ViewedScreenLink {
+        daemon: "dmn_host".into(),
+        node: "node-host".into(),
+        session_id: "screen-old".into(),
+        owner_client_device_id: None,
+        agent_owned: true,
+        generation: 7,
+    };
+    let db = rusqlite::Connection::open(dir.path().join("swd.seat-grants.db")).unwrap();
+    db.execute(
+        "INSERT INTO seat_state (key,value) VALUES ('screen-cleanup:8:dmn_host/screen-old',?1)",
+        [serde_json::to_string(&link).unwrap()],
+    )
+    .unwrap();
+    let (coord, _) = coordinator(dir.path());
+    assert_eq!(coord.seat.store.list().unwrap(), grants);
+    assert_eq!(
+        coord.seat.store.pending_screen_cleanups().unwrap(),
+        std::slice::from_ref(&link)
+    );
+    assert!(coord.seat.store.hosted().unwrap().is_none());
+    let raw: String = db
+        .query_row(
+            "SELECT value FROM seat_state WHERE key GLOB 'screen-cleanup:*'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let upgraded: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(upgraded["created_at"], coord.now_s());
+    assert_eq!(
+        serde_json::from_str::<ViewedScreenLink>(&raw).unwrap(),
+        link
+    );
+}

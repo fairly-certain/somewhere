@@ -1,18 +1,16 @@
+use super::super::devices::seat_tests;
+use super::tests::test_coordinator;
+use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-
-use serde_json::{Value, json};
 use sw_kernel::Code;
 use sw_transport::{DeviceSeats, ScreenStartParams};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixListener;
-
-use super::super::devices::seat_tests;
-use super::tests::test_coordinator;
 
 #[derive(Clone, Copy)]
 enum StatusFault {
@@ -35,6 +33,7 @@ enum AcceptMode {
 struct AgentState {
     active_hosted_sessions: Mutex<BTreeMap<String, String>>,
     stop_calls: Mutex<Vec<Option<String>>>,
+    fail_next_stop: std::sync::atomic::AtomicBool,
     faults_acknowledged: AtomicU64,
     status_fault: Mutex<Option<StatusFault>>,
     accept_mode: Mutex<AcceptMode>,
@@ -44,7 +43,7 @@ struct AgentState {
 }
 
 /// Real `0600` Unix-socket mock `plugged-in-agent` for deterministic parallel-safe screen tests.
-pub(super) struct MockSeatAgent {
+pub(in crate::serve) struct MockSeatAgent {
     pub(super) sock_path: PathBuf,
     recorded_ops: Arc<Mutex<Vec<Value>>>,
     received: Arc<tokio::sync::Notify>,
@@ -202,6 +201,9 @@ impl MockSeatAgent {
                         "stop_screen_session" => {
                             let sid = req["session_id"].as_str().map(str::to_owned);
                             state.stop_calls.lock().unwrap().push(sid.clone());
+                            if state.fail_next_stop.swap(false, Ordering::SeqCst) {
+                                return;
+                            }
                             let hold = state.hold_stop.lock().unwrap().clone();
                             if let Some(hold) = hold {
                                 hold.notified().await;
@@ -442,11 +444,17 @@ async fn self_target_local_screen_grant_sanitizes_endpoints_and_enforces_ownersh
     assert_eq!(agent.active_count(), 1);
 
     // Revoking an unrelated device leaves iPad's session intact.
-    coord.revoke_client_device_screens("cdv_other").await;
+    coord
+        .revoke_client_device_screens("cdv_other")
+        .await
+        .unwrap();
     assert!(coord.active_hosted_screen.lock().unwrap().is_some());
 
     // Revoking iPad immediately calls stop_screen_session on the local agent and clears the slot!
-    coord.revoke_client_device_screens("cdv_ipad").await;
+    coord
+        .revoke_client_device_screens("cdv_ipad")
+        .await
+        .unwrap();
     assert!(coord.active_hosted_screen.lock().unwrap().is_none());
     assert_eq!(agent.active_count(), 0);
     assert!(
@@ -503,49 +511,6 @@ async fn self_target_rejects_loopback_only_for_remote_client_but_allows_local_ca
         .await
         .unwrap_err();
     assert_eq!(refused.reason.as_str(), "SW_CLIENT_DEVICE_FORBIDDEN");
-}
-
-#[tokio::test(start_paused = true)]
-async fn restart_worker_retries_one_exact_agent_stop_and_shuts_down() {
-    let dir = tempfile::tempdir().unwrap();
-    let agent = MockSeatAgent::start(dir.path(), json!([]), json!([])).await;
-    let coord = test_coordinator(dir.path());
-    for id in ["screen-a", "screen-b"] {
-        coord
-            .seat
-            .store
-            .save_screen_cleanup(&super::ViewedScreenLink {
-                daemon: "dmn_host".into(),
-                node: "node-host".into(),
-                session_id: id.into(),
-                owner_client_device_id: None,
-                agent_owned: true,
-                generation: coord.next_screen_generation(),
-            })
-            .unwrap();
-    }
-    drop(coord);
-    let coord = Arc::new(test_coordinator(dir.path()).with_seat_socket(agent.sock_path.clone()));
-    let mut tasks = tokio::task::JoinSet::new();
-    let (stop, stopped) = tokio::sync::watch::channel(false);
-    super::super::devices::retry_screen_cleanups(&mut tasks, &coord, &stopped);
-    tokio::time::timeout(std::time::Duration::from_secs(3), async {
-        agent.received.notified().await;
-        let _guard = coord.screen_view_lock.lock().await;
-        stop.send(true).unwrap();
-    })
-    .await
-    .unwrap();
-    tasks.join_next().await.unwrap().unwrap();
-    assert_eq!(
-        agent.ops(),
-        [json!({"op":"stop_screen_session","session_id":"screen-a"})]
-    );
-    assert_eq!(
-        coord.pending_screen_cleanups.lock().unwrap()[0].session_id,
-        "screen-b"
-    );
-    assert_eq!(coord.seat.store.pending_screen_cleanups().unwrap().len(), 2);
 }
 
 #[tokio::test]
@@ -606,7 +571,7 @@ async fn reciprocal_screen_stops_can_cross_without_blocking_the_host() {
         *coord.active_viewed_screen.lock().unwrap(),
         Some(view.clone())
     );
-    coord.acknowledge_screen_cleanup(&view);
+    coord.acknowledge_screen_cleanup(&view).unwrap();
     assert!(coord.active_viewed_screen.lock().unwrap().is_none());
 }
 
@@ -615,3 +580,21 @@ mod phase0;
 
 #[path = "tests_phase1.rs"]
 mod phase1;
+
+#[path = "tests_phase2.rs"]
+mod phase2;
+
+pub(in crate::serve) async fn with_test_host(
+    coord: super::Coordinator,
+    dir: &std::path::Path,
+    sid: &str,
+) -> (super::Coordinator, MockSeatAgent) {
+    let agent = MockSeatAgent::start(dir, json!([]), json!([])).await;
+    let _ = agent
+        .state
+        .active_hosted_sessions
+        .lock()
+        .unwrap()
+        .insert(sid.into(), "dmn_relay".into());
+    (coord.with_seat_socket(agent.sock_path.clone()), agent)
+}

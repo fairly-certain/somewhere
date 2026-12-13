@@ -17,6 +17,8 @@ pub(super) mod route;
 pub(super) mod presleep;
 pub(super) mod sanitize;
 pub(super) mod sanitize_self;
+mod screen_cleanup;
+pub(super) use screen_cleanup::{SCREEN_CLEANUP_TIMEOUT, retry_screen_cleanups};
 pub(super) mod seat_admin;
 pub(super) mod seat_authz;
 pub(super) mod seat_iroh;
@@ -87,6 +89,11 @@ impl Coordinator {
         let now = clock.now().as_second();
         let store =
             seat_store::SeatGrantStore::open(&home.join("swd.seat-grants.db"), &grants_path, now);
+        let next_epoch = store
+            .hosted()
+            .ok()
+            .flatten()
+            .map_or(1, |h| h.generation.saturating_add(1));
         let pending = store.pending_screen_cleanups().unwrap_or_else(|error| {
             tracing::warn!(error = %error.message, "seat.screen: could not restore pending stops");
             Vec::new()
@@ -103,7 +110,7 @@ impl Coordinator {
             host_rollbacks: Mutex::default(),
             active_viewed_screen: Mutex::new(None),
             pending_screen_cleanups: Mutex::new(pending),
-            next_screen_gen: AtomicU64::new(1),
+            next_screen_gen: AtomicU64::new(next_epoch),
             peer_cache: Mutex::new(BTreeMap::new()),
             screen_host_lock: Arc::default(),
             screen_view_lock: AsyncMutex::new(()),
@@ -531,10 +538,7 @@ impl DeviceSeats for Coordinator {
     }
 
     fn revoke_client_device(&self, device_id: String) -> EffectFuture<'_, Result<(), EffectError>> {
-        Box::pin(async move {
-            self.revoke_client_device_screens(&device_id).await;
-            Ok(())
-        })
+        Box::pin(async move { self.revoke_client_device_screens(&device_id).await })
     }
 
     fn status(&self, delegated: bool) -> EffectFuture<'_, Result<Value, EffectError>> {
@@ -577,33 +581,4 @@ pub(super) fn adapter(
     let coordinator = Arc::new(Coordinator::new(federation.clone(), home, clock));
     federation.set_seat_backend(coordinator.clone());
     coordinator
-}
-
-pub(super) const SCREEN_CLEANUP_TIMEOUT: Duration =
-    sw_federation::seat::SEAT_STOP_TIMEOUT.saturating_add(Duration::from_secs(2));
-
-pub(super) fn retry_screen_cleanups(
-    background: &mut tokio::task::JoinSet<()>,
-    coordinator: &Arc<Coordinator>,
-    stopped: &tokio::sync::watch::Receiver<bool>,
-) {
-    let coordinator = coordinator.clone();
-    let mut stopped = stopped.clone();
-    background.spawn(async move {
-        loop {
-            tokio::select! {
-                _ = stopped.wait_for(|requested| *requested) => break,
-                _ = async {
-                    {
-                        let _view_guard = coordinator.screen_view_lock.lock().await;
-                        let _ = tokio::time::timeout(
-                            SCREEN_CLEANUP_TIMEOUT,
-                            coordinator.retry_one_screen_cleanup(),
-                        ).await;
-                    }
-                    coordinator.clock.sleep(jiff::SignedDuration::from_secs(10)).await;
-                } => {}
-            }
-        }
-    });
 }

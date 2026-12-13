@@ -22,6 +22,9 @@ use super::seat_model::{
 };
 use crate::serve::devices_agent::{ViewedScreenLink, fail};
 
+#[path = "seat_store_screens.rs"]
+mod screens;
+
 fn screen_cleanup_key(link: &ViewedScreenLink) -> String {
     format!(
         "screen-cleanup:{}:{}/{}",
@@ -227,6 +230,9 @@ impl SeatGrantStore {
         if let Err(error) = this.import_legacy(legacy_grants, now) {
             tracing::warn!(error = %error.message, "seat grants: device_grants.json was not imported");
         }
+        if let Err(error) = this.upgrade_cleanups(now) {
+            tracing::warn!(error = %error.message, "seat.screen: cleanup upgrade failed");
+        }
         restrict(path);
         this
     }
@@ -273,47 +279,6 @@ impl SeatGrantStore {
             )
             .map(drop)
             .map_err(store_error)
-        })
-    }
-
-    pub(in super::super) fn save_screen_cleanup(
-        &self,
-        link: &ViewedScreenLink,
-    ) -> Result<(), EffectError> {
-        let key = screen_cleanup_key(link);
-        let value = serde_json::to_string(link).map_err(store_error)?;
-        self.set_state(&key, &value)
-    }
-
-    pub(in super::super) fn pending_screen_cleanups(
-        &self,
-    ) -> Result<Vec<ViewedScreenLink>, EffectError> {
-        self.with(|tx| {
-            let mut query = tx
-                .prepare(
-                    "SELECT value FROM seat_state WHERE key GLOB 'screen-cleanup:*' ORDER BY key",
-                )
-                .map_err(store_error)?;
-            let rows = query
-                .query_map([], |row| row.get::<_, String>(0))
-                .map_err(store_error)?;
-            rows.map(|row| {
-                let value = row.map_err(store_error)?;
-                serde_json::from_str(&value).map_err(store_error)
-            })
-            .collect()
-        })
-    }
-
-    pub(in super::super) fn clear_screen_cleanup(
-        &self,
-        link: &ViewedScreenLink,
-    ) -> Result<(), EffectError> {
-        let key = screen_cleanup_key(link);
-        self.with(|tx| {
-            tx.execute("DELETE FROM seat_state WHERE key = ?1", [key])
-                .map(drop)
-                .map_err(store_error)
         })
     }
 

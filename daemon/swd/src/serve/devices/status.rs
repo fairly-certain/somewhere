@@ -133,6 +133,18 @@ impl Coordinator {
                 "seat_locked_down".into(),
                 json!(self.seat.store.is_locked_down()),
             ));
+            if !delegated {
+                drop(obj.insert(
+                    "screen_cleanups".into(),
+                    match self.seat.store.cleanup_status(self.now_s()) {
+                        Ok(rows) => Value::Array(rows),
+                        Err(error) => {
+                            tracing::warn!(error=%error.message,"seat.screen: cleanup status unavailable");
+                            Value::Null
+                        }
+                    },
+                ));
+            }
             drop(obj.insert("relay_descriptor".into(), json!(self.seat.relay)));
         }
         Ok(out)

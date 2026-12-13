@@ -94,7 +94,11 @@ impl Coordinator {
                     ),
                 ));
             }
-            let _ = self.stop_viewed_link(&prev).await;
+            if let Err(error) = self.stop_viewed_link(&prev).await
+                && error.reason.as_str() == seat_model::SW_SEAT_STORE
+            {
+                return Err(error);
+            }
             let mut guard = locked(&self.active_viewed_screen);
             if guard
                 .as_ref()
@@ -153,7 +157,7 @@ impl Coordinator {
         // establish that the host did not start capture.
         // Persist before polling the offer. Drop handles cancellation in this
         // process, while the seat store covers a crash before Drop can run.
-        if let Err(error) = self.seat.store.save_screen_cleanup(&link) {
+        if let Err(error) = self.seat.store.record_cleanup(&link, self.now_s(), None) {
             if link.agent_owned {
                 self.stop_agent_screen_best_effort(&link.session_id).await;
             }
@@ -210,7 +214,11 @@ impl Coordinator {
             Err(err) => {
                 self.enqueue_cleanup(pending.link.clone());
                 pending.armed = false;
-                let _ = self.send_screen_stop(&pending.link).await;
+                if let Err(error) = self.send_screen_stop(&pending.link).await
+                    && error.reason.as_str() == seat_model::SW_SEAT_STORE
+                {
+                    return Err(error);
+                }
                 return Err(err);
             }
         };
@@ -281,14 +289,16 @@ impl Coordinator {
             .unwrap_or_default();
         let host_guard = self.screen_host_lock.clone().lock_owned().await;
 
+        self.recheck_screen_admission(admission.as_ref(), params.owner_client_device_id.as_deref())
+            .await?;
+        self.restore_host_for_offer().await?;
         let existing = { locked(&self.active_hosted_screen).clone() };
         if let Some(prev) = existing {
             let can_replace = params.owner_client_device_id.is_none()
                 || prev.owner_client_device_id == params.owner_client_device_id;
             if can_replace {
-                self.call_agent(&json!({"op":"stop_screen_session", "session_id":prev.session_id}))
-                    .await?;
-                self.clear_hosted_if_gen(prev.generation);
+                self.confirm_host_stop(&prev.session_id).await?;
+                self.forget_host(prev.generation)?;
             } else {
                 self.reconcile_previous_host(&prev).await?;
             }
@@ -323,6 +333,8 @@ impl Coordinator {
         }
         let expires_at_unix_s = now_unix_s.saturating_add(sanitize::SCREEN_OFFER_TTL_SECS);
 
+        self.recheck_screen_admission(admission.as_ref(), params.owner_client_device_id.as_deref())
+            .await?;
         let mut pending = PendingHostGuard::new(
             self,
             host_guard,
@@ -339,7 +351,7 @@ impl Coordinator {
                 generation: self.next_screen_generation(),
                 pending: true,
             },
-        );
+        )?;
         let mut answer = pending.accept(offer, &own_daemon).await?;
         // Remote clients must never receive loopback (127.0.0.1 / ::1) candidates.
         let allow_loopback = params.owner_client_device_id.is_none();
@@ -366,7 +378,7 @@ impl Coordinator {
                 return Err(err);
             }
         };
-        pending.commit();
+        pending.commit()?;
 
         Ok(json!({
             "session_id": session_id,

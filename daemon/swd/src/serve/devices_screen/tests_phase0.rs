@@ -291,10 +291,7 @@ async fn unverified_agent_status_retains_cleanup_across_viewer_restart() {
     }
 }
 
-// Phase 0 red control for F-11 (A03): pins the exact bug assertion so wrong-reason panics
-// fail CI. Remove `#[should_panic]` in Phase 2 once lockdown stops the agent after restart.
 #[tokio::test]
-#[should_panic(expected = "agent still hosting")]
 async fn phase0_red_f11_lockdown_after_host_swd_restart_stops_agent() {
     let pair = ScreenPair::start().await.restart_host();
     let reply = pair
@@ -311,4 +308,9 @@ async fn phase0_red_f11_lockdown_after_host_swd_restart_stops_agent() {
         0,
         "agent still hosting after {reply:?}"
     );
+    assert_eq!(
+        *pair.agent.state.stop_calls.lock().unwrap(),
+        [Some(pair.link.session_id)]
+    );
+    assert!(pair.host.seat.store.hosted().unwrap().is_none());
 }

@@ -573,7 +573,7 @@ async fn failed_remote_stop_survives_restart_without_claiming_a_new_view() {
     assert_eq!(error.reason.as_str(), "SW_CLIENT_DEVICE_FORBIDDEN");
     coord.retry_one_screen_cleanup().await;
     assert_eq!(coord.seat.store.pending_screen_cleanups().unwrap(), pending);
-    coord.acknowledge_screen_cleanup(old);
+    coord.acknowledge_screen_cleanup(old).unwrap();
     assert_eq!(*locked(&coord.active_viewed_screen), Some(newer));
     drop(coord);
     assert!(locked(&test_coordinator(dir.path()).pending_screen_cleanups).is_empty());

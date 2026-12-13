@@ -17,6 +17,7 @@ use super::seat_tests::{
     controller, coordinator, device_grant, offer, peer_caller, seat_request, sign,
 };
 use crate::serve::devices_agent::{HostedScreenLink, ViewedScreenLink, locked};
+use crate::serve::devices_screen::tests_self::with_test_host;
 
 fn attach_client_devices(
     coord: &Coordinator,
@@ -43,6 +44,7 @@ fn attach_client_devices(
 async fn pair_redeems_once_enrols_the_controller_and_lockdown_tears_sessions_down() {
     let dir = tempfile::tempdir().expect("tempdir");
     let (coord, clock) = coordinator(dir.path());
+    let (coord, _agent) = with_test_host(coord, dir.path(), "screen-hosted").await;
     let store = attach_client_devices(&coord, dir.path());
     let now = clock.now().as_second();
 
@@ -254,6 +256,7 @@ async fn pair_redeems_once_enrols_the_controller_and_lockdown_tears_sessions_dow
 async fn revoking_a_device_grant_tears_down_its_hosted_session_at_once() {
     let dir = tempfile::tempdir().expect("tempdir");
     let (coord, _) = coordinator(dir.path());
+    let (coord, _agent) = with_test_host(coord, dir.path(), "screen-x").await;
     let (_, spki, key_id) = controller(21);
     let mut req = device_grant(&key_id, SeatCapabilities::VIEW_AND_INPUT, "personal");
     req.principal_spki_b64 = Some(spki);

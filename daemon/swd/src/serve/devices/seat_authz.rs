@@ -31,7 +31,7 @@ const NONCE_CAPACITY: usize = 4096;
 
 /// The seat access state the coordinator holds beside its sessions.
 pub(crate) struct SeatGate {
-    pub(crate) store: SeatGrantStore,
+    pub(crate) store: Arc<SeatGrantStore>,
     pub(crate) nonces: NonceCache,
     pub(crate) relay: RelayDescriptor,
     pub(crate) client_devices: OnceLock<(Arc<dyn ClientDevices>, Principal)>,
@@ -50,7 +50,7 @@ impl std::fmt::Debug for SeatGate {
 impl SeatGate {
     pub(crate) fn new(store: SeatGrantStore, relay: RelayDescriptor) -> Self {
         Self {
-            store,
+            store: Arc::new(store),
             nonces: NonceCache::new(NONCE_CAPACITY),
             relay,
             client_devices: OnceLock::new(),
@@ -285,6 +285,48 @@ impl Coordinator {
         };
         clamp_offer_input(offer, &admission.effective);
         Ok(admission)
+    }
+
+    // Re-read the exact grant without consuming the signed nonce a second time.
+    pub(in crate::serve) async fn recheck_screen_admission(
+        &self,
+        admission: Option<&SeatAdmission>,
+        device: Option<&str>,
+    ) -> Result<(), EffectError> {
+        if let (Some(id), Some((devices, _))) = (device, self.seat.client_devices.get())
+            && !devices
+                .lookup_by_id(id)
+                .await?
+                .is_some_and(|d| d.is_active())
+        {
+            return Err(denied(
+                "SW_CLIENT_DEVICE_FORBIDDEN",
+                "client enrolment was revoked".into(),
+            ));
+        }
+        if self.seat.store.is_locked_down() {
+            return Err(lockdown_active());
+        }
+        if let Some(a) = admission {
+            let g = &a.grant;
+            if !self
+                .seat
+                .store
+                .authorize(
+                    g.principal_kind,
+                    &g.principal_id,
+                    &g.target_seat,
+                    self.now_s(),
+                    false,
+                )?
+                .is_some_and(|current| {
+                    current.grant_id == g.grant_id && current.capabilities == g.capabilities
+                })
+            {
+                return Err(grant_required(&g.principal_id, &g.target_seat));
+            }
+        }
+        Ok(())
     }
 
     /// Authorizes an inbound KVM offer: the peer's daemon grant must hold `input`.

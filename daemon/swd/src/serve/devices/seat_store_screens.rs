@@ -1,0 +1,252 @@
+//! Additive seat_state keys. Old readers ignore the host key and deserialize the
+//! original ViewedScreenLink fields from the flattened cleanup record.
+use super::{SeatGrantStore, ViewedScreenLink, screen_cleanup_key, store_error};
+use crate::serve::devices_agent::HostedScreenLink;
+use rusqlite::{OptionalExtension, Transaction, params};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sw_kernel::EffectError;
+
+const HOST: &str = "hosted-screen";
+const ATTEMPT_LIMIT: u32 = 12;
+
+// Explicit allowlist. Neither the offer nor the binding token belongs on disk.
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "HostedScreenLink")]
+struct Owner {
+    #[serde(rename = "daemon_id")]
+    daemon: String,
+    #[serde(rename = "node_id")]
+    node: String,
+    session_id: String,
+    #[serde(rename = "viewer_pin")]
+    viewer_node_id: String,
+    #[serde(rename = "enrolled_client_device_id")]
+    owner_client_device_id: Option<String>,
+    controller_key_id: Option<String>,
+    #[serde(rename = "epoch")]
+    generation: u64,
+    pending: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Hosted(#[serde(with = "Owner")] HostedScreenLink);
+
+#[derive(Serialize, Deserialize)]
+struct Cleanup {
+    #[serde(flatten)]
+    link: ViewedScreenLink,
+    #[serde(default)]
+    created_at: Option<i64>,
+    #[serde(default)]
+    attempts: u32,
+    last_reason: Option<String>,
+    next_due: Option<i64>,
+    required_action: Option<String>,
+}
+
+impl Cleanup {
+    fn new(link: &ViewedScreenLink, now: i64) -> Self {
+        Self {
+            link: link.clone(),
+            created_at: Some(now),
+            attempts: 0,
+            last_reason: None,
+            next_due: Some(now),
+            required_action: None,
+        }
+    }
+
+    fn failure(&mut self, reason: &str, now: i64) {
+        self.attempts = self.attempts.saturating_add(1);
+        self.last_reason = Some(reason.into());
+        self.required_action = match reason {
+            "SW_DEVICE_STOP_FORBIDDEN" | "SW_PEER_UNKNOWN" | "SW_SEAT_GRANT_REQUIRED" => {
+                Some("Verify ownership and stop the session on the host".into())
+            }
+            _ if self.attempts >= ATTEMPT_LIMIT => {
+                Some("Check host reachability and stop the session manually".into())
+            }
+            _ => None,
+        };
+        self.next_due = self.required_action.is_none().then(|| {
+            let base = (1_i64 << (self.attempts - 1).min(6)).min(48);
+            // Stable per-session jitter of up to 25%, bounded to one minute.
+            let seed = self.link.session_id.bytes().fold(self.attempts, |n, b| {
+                n.wrapping_mul(31).wrapping_add(u32::from(b))
+            });
+            now.saturating_add(base + i64::from(seed) % (1 + base / 4))
+        });
+    }
+
+    fn write(&self, tx: &Transaction<'_>) -> Result<(), EffectError> {
+        let value = serde_json::to_string(self).map_err(store_error)?;
+        tx.execute(
+            "INSERT OR REPLACE INTO seat_state (key,value) VALUES (?1,?2)",
+            params![screen_cleanup_key(&self.link), value],
+        )
+        .map(drop)
+        .map_err(store_error)
+    }
+}
+
+fn cleanups(tx: &Transaction<'_>) -> Result<Vec<Option<Cleanup>>, EffectError> {
+    let mut query = tx
+        .prepare("SELECT value FROM seat_state WHERE key GLOB 'screen-cleanup:*' ORDER BY key")
+        .map_err(store_error)?;
+    let rows = query
+        .query_map([], |row| row.get::<_, String>(0))
+        .map_err(store_error)?;
+    rows.map(|row| {
+        row.map(|raw| serde_json::from_str(&raw).ok())
+            .map_err(store_error)
+    })
+    .collect()
+}
+
+impl SeatGrantStore {
+    pub(in crate::serve) fn hosted(&self) -> Result<Option<HostedScreenLink>, EffectError> {
+        // An unreadable owner cannot authorise a scoped stop. Admission still
+        // probes the agent, and a local caller can stop an unknown host.
+        Ok(self
+            .state(HOST)?
+            .and_then(|raw| serde_json::from_str::<Hosted>(&raw).ok().map(|h| h.0)))
+    }
+
+    pub(in crate::serve) fn save_hosted(&self, link: &HostedScreenLink) -> Result<(), EffectError> {
+        self.set_state(
+            HOST,
+            &serde_json::to_string(&Hosted(link.clone())).map_err(store_error)?,
+        )
+    }
+
+    pub(in crate::serve) fn clear_hosted(&self, epoch: u64) -> Result<(), EffectError> {
+        self.clear_host_record(Some(epoch))
+    }
+
+    pub(in crate::serve) fn clear_unknown_host(&self) -> Result<(), EffectError> {
+        self.clear_host_record(None)
+    }
+
+    fn clear_host_record(&self, epoch: Option<u64>) -> Result<(), EffectError> {
+        self.with(|tx| {
+            let raw: Option<String> = tx
+                .query_row("SELECT value FROM seat_state WHERE key=?1", [HOST], |row| {
+                    row.get(0)
+                })
+                .optional()
+                .map_err(store_error)?;
+            if let Some(raw) = raw {
+                let owner = serde_json::from_str::<Hosted>(&raw).ok();
+                if owner.is_none_or(|h| Some(h.0.generation) == epoch) {
+                    tx.execute("DELETE FROM seat_state WHERE key=?1", [HOST])
+                        .map_err(store_error)?;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    pub(super) fn upgrade_cleanups(&self, now: i64) -> Result<(), EffectError> {
+        self.with(|tx| {
+            for mut row in cleanups(tx)?.into_iter().flatten() {
+                if row.created_at.is_none() {
+                    row.created_at = Some(now);
+                    row.next_due = Some(now);
+                    row.write(tx)?;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    pub(in crate::serve) fn record_cleanup(
+        &self,
+        link: &ViewedScreenLink,
+        now: i64,
+        failure: Option<&str>,
+    ) -> Result<bool, EffectError> {
+        self.with(|tx| {
+            let old: Option<String> = tx
+                .query_row(
+                    "SELECT value FROM seat_state WHERE key=?1",
+                    [screen_cleanup_key(link)],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(store_error)?;
+            let mut row = match old {
+                Some(raw) => serde_json::from_str::<Cleanup>(&raw).map_err(store_error)?,
+                None => Cleanup::new(link, now),
+            };
+            if let Some(reason) = failure {
+                row.failure(reason, now);
+            }
+            row.write(tx)?;
+            Ok(row.required_action.is_some())
+        })
+    }
+
+    pub(in crate::serve) fn pending_screen_cleanups(
+        &self,
+    ) -> Result<Vec<ViewedScreenLink>, EffectError> {
+        self.with(|tx| {
+            Ok(cleanups(tx)?
+                .into_iter()
+                .flatten()
+                .filter(|r| r.required_action.is_none())
+                .map(|r| r.link)
+                .collect())
+        })
+    }
+
+    pub(in crate::serve) fn cleanup_due(
+        &self,
+        link: &ViewedScreenLink,
+        now: i64,
+    ) -> Result<bool, EffectError> {
+        let Some(raw) = self.state(&screen_cleanup_key(link))? else {
+            return Ok(true);
+        };
+        let Ok(row) = serde_json::from_str::<Cleanup>(&raw) else {
+            return Ok(false);
+        };
+        Ok(row.required_action.is_none() && row.next_due.is_none_or(|due| due <= now))
+    }
+
+    pub(in crate::serve) fn cleanup_status(&self, now: i64) -> Result<Vec<Value>, EffectError> {
+        self.with(|tx| {
+            let rows = cleanups(tx)?.into_iter().map(|r| {
+                let Some(r) = r else {
+                    return json!({"required_action":"malformed", "terminal":true, "next_due":null});
+                };
+                json!({
+                    "daemon": r.link.daemon,
+                    "session_id": r.link.session_id,
+                    "created_at": r.created_at,
+                    "age": now.saturating_sub(r.created_at.unwrap_or(now)).max(0),
+                    "attempts": r.attempts,
+                    "last_reason": r.last_reason,
+                    "next_due": r.next_due,
+                    "required_action": r.required_action,
+                    "terminal": r.required_action.is_some()
+                })
+            });
+            Ok(rows.collect())
+        })
+    }
+
+    pub(in crate::serve) fn clear_screen_cleanup(
+        &self,
+        link: &ViewedScreenLink,
+    ) -> Result<(), EffectError> {
+        self.with(|tx| {
+            tx.execute(
+                "DELETE FROM seat_state WHERE key=?1",
+                [screen_cleanup_key(link)],
+            )
+            .map(drop)
+            .map_err(store_error)
+        })
+    }
+}

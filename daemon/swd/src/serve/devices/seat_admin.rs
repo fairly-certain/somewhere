@@ -50,6 +50,13 @@ fn q(value: &str) -> String {
 
 impl Coordinator {
     pub(crate) async fn seat_admin_impl(&self, op: SeatAdminOp) -> Result<Value, EffectError> {
+        if !matches!(&op, SeatAdminOp::Revoke(_) | SeatAdminOp::Lockdown { .. })
+            && locked(&self.active_hosted_screen).is_none()
+            && self.seat.store.hosted()?.is_some()
+            && let Err(error) = self.recover_host_at_boot().await
+        {
+            tracing::warn!(error=%error.message,"seat.screen: host recovery deferred");
+        }
         match op {
             SeatAdminOp::List => self.seat_list(),
             SeatAdminOp::Grant(req) => self.seat_grant(req),
@@ -174,10 +181,14 @@ impl Coordinator {
             .map(str::trim)
             .filter(|g| !g.is_empty());
         let revoked = self.seat.store.revoke(grant_id, principal, now)?;
+        let mut result = Ok(());
         for grant in &revoked {
-            self.teardown_principal(grant.principal_kind, &grant.principal_id)
+            let teardown = self
+                .teardown_principal(grant.principal_kind, &grant.principal_id)
                 .await;
+            result = result.and(teardown);
         }
+        result?;
         let rows: Vec<Value> = revoked.iter().map(|g| g.to_json(now)).collect();
         Ok(json!({ "revoked": rows }))
     }
@@ -277,12 +288,15 @@ impl Coordinator {
                 ));
             }
         }
-        self.seat.store.set_locked_down(locked_down)?;
+        let persisted = self.seat.store.set_locked_down(locked_down);
         let (sessions_closed, leases_revoked) = if locked_down {
-            let revoked = self.seat.store.revoke_unattended(now)?;
-            tracing::warn!(by = ?controller_key_id, leases_revoked = revoked, "seat.lockdown: engaged; tearing down every seat session");
-            (self.teardown_all_sessions().await, revoked)
+            let revoked = persisted.and_then(|()| self.seat.store.revoke_unattended(now));
+            let closed = self.teardown_all_sessions().await;
+            let revoked = revoked?;
+            tracing::warn!(by = ?controller_key_id, leases_revoked = revoked, "seat.lockdown: engaged; attempted teardown of every seat session");
+            (closed?, revoked)
         } else {
+            persisted?;
             tracing::info!("seat.lockdown: cleared on the local socket");
             (0, 0)
         };
@@ -385,20 +399,21 @@ impl Coordinator {
 
     /// Ends every hosted session a revoked principal holds, and an inbound KVM link from a
     /// revoked daemon, at once.
-    pub(crate) async fn teardown_principal(&self, kind: PrincipalKind, principal_id: &str) {
-        let _host_guard = self.screen_host_lock.lock().await;
-        let hosted = locked(&self.active_hosted_screen)
-            .clone()
-            .filter(|l| match kind {
+    pub(crate) async fn teardown_principal(
+        &self,
+        kind: PrincipalKind,
+        principal_id: &str,
+    ) -> Result<(), EffectError> {
+        let result = self
+            .teardown_host(false, |l| match kind {
                 PrincipalKind::Device => l.controller_key_id.as_deref() == Some(principal_id),
                 PrincipalKind::Daemon => {
-                    l.daemon == principal_id && l.owner_client_device_id.is_none()
+                    l.daemon == principal_id
+                        && l.owner_client_device_id.is_none()
+                        && l.controller_key_id.is_none()
                 }
-            });
-        if let Some(link) = hosted {
-            self.stop_agent_screen_best_effort(&link.session_id).await;
-            self.clear_hosted_if_gen(link.generation);
-        }
+            })
+            .await;
         if kind == PrincipalKind::Daemon
             && let Some(link) = self.arbiter.snapshot()
             && link.direction == SeatDirection::Inbound
@@ -407,24 +422,22 @@ impl Coordinator {
             stop_local_session(&link.session_id).await;
             let _ = self.arbiter.clear_if_session(&link.session_id);
         }
+        result.map(drop)
     }
 
     /// Lockdown: ends every hosted and viewed screen session and the KVM link, at once.
     /// Answers how many sessions it closed.
-    pub(crate) async fn teardown_all_sessions(&self) -> usize {
+    pub(crate) async fn teardown_all_sessions(&self) -> Result<usize, EffectError> {
         let _view_guard = self.screen_view_lock.lock().await;
-        let host_guard = self.screen_host_lock.lock().await;
-        let mut closed = 0;
-        let hosted = locked(&self.active_hosted_screen).take();
-        if let Some(link) = hosted {
-            self.stop_agent_screen_best_effort(&link.session_id).await;
-            closed += 1;
-        }
-        drop(host_guard);
+        let hosted = self.teardown_host(true, |_| true).await;
         let viewed = locked(&self.active_viewed_screen).take();
-        if let Some(link) = viewed {
-            closed += 1;
-            let _ = self.stop_viewed_link(&link).await;
+        let mut closed = usize::from(viewed.is_some());
+        let mut failure = None;
+        if let Some(link) = viewed
+            && let Err(error) = self.stop_viewed_link(&link).await
+            && error.reason.as_str() == seat_model::SW_SEAT_STORE
+        {
+            failure = Some(error);
         }
         if let Some(link) = self.arbiter.snapshot() {
             stop_local_session(&link.session_id).await;
@@ -437,7 +450,10 @@ impl Coordinator {
             let _ = self.arbiter.clear_if_session(&link.session_id);
             closed += 1;
         }
-        closed
+        if let Some(error) = failure {
+            return Err(error);
+        }
+        Ok(closed + hosted?)
     }
 }
 

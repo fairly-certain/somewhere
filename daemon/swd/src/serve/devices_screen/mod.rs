@@ -7,12 +7,14 @@
 //! coordinates start/stop/revocation with local `plugged-in-agent` and `sw-federation`.
 //! Zero video or QUIC packets pass through `swd`.
 
+#[cfg(test)]
+use super::devices_agent::ViewedScreenLink;
 mod start;
 mod stop;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
-mod tests_self;
+pub(super) mod tests_self;
 
 use serde_json::{Value, json};
 use sw_federation::PeerSeatCaller;
@@ -22,7 +24,7 @@ use tokio::sync::OwnedMutexGuard;
 use super::devices::Coordinator;
 use super::devices::sanitize;
 use super::devices_agent::{
-    HostedScreenLink, ScreenCapabilities, ViewedScreenLink, call_local_agent_at, fail, locked,
+    HostedScreenLink, ScreenCapabilities, call_local_agent_at, fail, locked,
 };
 
 #[derive(Debug, serde::Deserialize)]
@@ -105,15 +107,16 @@ impl<'a> PendingHostGuard<'a> {
         coordinator: &'a Coordinator,
         host: OwnedMutexGuard<()>,
         link: HostedScreenLink,
-    ) -> Self {
-        Self {
+    ) -> Result<Self, EffectError> {
+        coordinator.seat.store.save_hosted(&link)?;
+        Ok(Self {
             coordinator,
             host: Some(host),
             generation: link.generation,
             session_id: link.session_id.clone(),
             replaced: locked(&coordinator.active_hosted_screen).replace(link),
             accepting: None,
-        }
+        })
     }
 
     async fn accept(&mut self, offer: Value, daemon: &str) -> Result<Value, EffectError> {
@@ -137,6 +140,11 @@ impl<'a> PendingHostGuard<'a> {
                 ) =>
             {
                 // A rejected re-offer leaves the previous session running.
+                if let Some(previous) = &self.replaced {
+                    self.coordinator.seat.store.save_hosted(previous)?;
+                } else {
+                    self.coordinator.seat.store.clear_hosted(self.generation)?;
+                }
                 let mut slot = locked(&self.coordinator.active_hosted_screen);
                 if slot
                     .as_ref()
@@ -162,12 +170,14 @@ impl<'a> PendingHostGuard<'a> {
         Ok(answer)
     }
 
-    fn commit(mut self) {
+    fn commit(mut self) -> Result<(), EffectError> {
         let mut slot = locked(&self.coordinator.active_hosted_screen);
         if let Some(link) = slot.as_mut().filter(|l| l.generation == self.generation) {
             link.pending = false;
+            self.coordinator.seat.store.save_hosted(link)?;
         }
         drop(self.host.take());
+        Ok(())
     }
 
     async fn rollback(&mut self) {
@@ -182,6 +192,7 @@ impl<'a> PendingHostGuard<'a> {
         };
         let c = self.coordinator;
         let slot = c.active_hosted_screen.clone();
+        let store = c.seat.store.clone();
         let generation = self.generation;
         let sid = self.session_id.clone();
         let socket = c.seat_socket_override.clone();
@@ -208,6 +219,9 @@ impl<'a> PendingHostGuard<'a> {
                 let result = call_local_agent_at(socket.as_deref(), &req).await;
                 let stopped = matches!(result, Ok(ref reply) if reply["kind"] == "ok");
                 if stopped {
+                    if let Err(error)=store.clear_hosted(generation) {
+                        tracing::warn!(error=%error.message,"seat.screen: rollback record retained");
+                    }
                     let mut active = locked(&slot);
                     if active.as_ref().is_some_and(|l| l.generation == generation) {
                         *active = None;
@@ -232,10 +246,6 @@ impl Drop for PendingHostGuard<'_> {
     fn drop(&mut self) {
         self.schedule_stop(None);
     }
-}
-
-fn same_cleanup(left: &ViewedScreenLink, right: &ViewedScreenLink) -> bool {
-    left.daemon == right.daemon && left.session_id == right.session_id
 }
 
 /// Whether `offer` carries any `control_candidates` or `media_candidates` (or non-array
@@ -275,10 +285,7 @@ impl Coordinator {
             AgentSessionObservation::Unavailable(err) | AgentSessionObservation::Timeout(err) => {
                 Err(err)
             }
-            AgentSessionObservation::None if !prev.pending => {
-                self.clear_hosted_if_gen(prev.generation);
-                Ok(())
-            }
+            AgentSessionObservation::None if !prev.pending => self.forget_host(prev.generation),
             _ => Err(fail(
                 Code::Failed,
                 "SW_DEVICE_SEAT_BUSY",
@@ -287,42 +294,6 @@ impl Coordinator {
                     prev.session_id
                 ),
             )),
-        }
-    }
-
-    // The view lock serializes offers, explicit stops and retries. Rotate before
-    // awaiting so a timeout neither loses the stop nor starves the next peer.
-    pub(super) async fn retry_one_screen_cleanup(&self) {
-        let link = {
-            let mut queue = locked(&self.pending_screen_cleanups);
-            let Some(link) = queue.first().cloned() else {
-                return;
-            };
-            queue.rotate_left(1);
-            link
-        };
-        if link.daemon.trim().is_empty() || link.session_id.trim().is_empty() {
-            return;
-        }
-        let _ = self.send_screen_stop(&link).await;
-    }
-
-    pub(super) fn enqueue_cleanup(&self, link: ViewedScreenLink) {
-        let mut queue = locked(&self.pending_screen_cleanups);
-        if !queue.iter().any(|entry| same_cleanup(entry, &link)) {
-            queue.push(link);
-        }
-    }
-
-    fn acknowledge_screen_cleanup(&self, link: &ViewedScreenLink) {
-        if let Err(error) = self.seat.store.clear_screen_cleanup(link) {
-            tracing::warn!(error = %error.message, "seat.screen: could not acknowledge pending stop");
-        } else {
-            locked(&self.pending_screen_cleanups).retain(|entry| !same_cleanup(entry, link));
-        }
-        let mut viewed = locked(&self.active_viewed_screen);
-        if viewed.as_ref().is_some_and(|entry| entry == link) {
-            *viewed = None;
         }
     }
 
@@ -335,43 +306,28 @@ impl Coordinator {
 
     /// Immediately tears down any active hosted or viewed screen session owned by a revoked
     /// enrolled client device so media ceases and any held input keys release at once.
-    pub(super) async fn revoke_client_device_screens(&self, device_id: &str) {
+    pub(super) async fn revoke_client_device_screens(
+        &self,
+        device_id: &str,
+    ) -> Result<(), EffectError> {
         let _view_guard = self.screen_view_lock.lock().await;
-        tokio::join!(
-            self.revoke_viewed_screen(device_id),
-            self.revoke_hosted_screen(device_id),
-        );
-    }
-
-    async fn revoke_viewed_screen(&self, device_id: &str) {
-        let viewed = {
-            let guard = locked(&self.active_viewed_screen);
-            guard
-                .as_ref()
-                .filter(|l| l.owner_client_device_id.as_deref() == Some(device_id))
-                .cloned()
-        };
-        if let Some(link) = viewed {
-            let _ = self.stop_viewed_link(&link).await;
-            let mut guard = locked(&self.active_viewed_screen);
-            if guard
-                .as_ref()
-                .is_some_and(|l| l.generation == link.generation)
-            {
-                *guard = None;
-            }
-        }
-    }
-
-    async fn revoke_hosted_screen(&self, device_id: &str) {
-        let _host_guard = self.screen_host_lock.lock().await;
-        let hosted = locked(&self.active_hosted_screen)
+        let viewed = locked(&self.active_viewed_screen)
             .clone()
             .filter(|l| l.owner_client_device_id.as_deref() == Some(device_id));
-        if let Some(link) = hosted {
-            self.stop_agent_screen_best_effort(&link.session_id).await;
-            self.clear_hosted_if_gen(link.generation);
-        }
+        let (remote, local) = tokio::join!(
+            async {
+                if let Some(link) = viewed {
+                    let result = self.stop_viewed_link(&link).await;
+                    *locked(&self.active_viewed_screen) = None;
+                    result?;
+                }
+                Ok(())
+            },
+            self.teardown_host(false, |l| l.owner_client_device_id.as_deref()
+                == Some(device_id)),
+        );
+        local?;
+        remote
     }
 
     pub(super) async fn accept_screen_offer_impl(
@@ -404,10 +360,15 @@ impl Coordinator {
 
         let host_guard = self.screen_host_lock.clone().lock_owned().await;
 
+        self.recheck_screen_admission(Some(&admission), None)
+            .await?;
+        self.restore_host_for_offer().await?;
         // Reconcile existing hosted slot atomically before talking to plugged-in-agent.
         let existing = { locked(&self.active_hosted_screen).clone() };
         if let Some(prev) = existing {
             let same_owner = prev.owner_client_device_id.is_none()
+                && !prev.pending
+                && prev.controller_key_id == admission.controller_key_id
                 && prev.daemon == caller.peer.daemon
                 && prev.node == caller.peer.node
                 && prev.session_id == session_id
@@ -417,6 +378,8 @@ impl Coordinator {
             }
         }
 
+        self.recheck_screen_admission(Some(&admission), None)
+            .await?;
         let mut pending = PendingHostGuard::new(
             self,
             host_guard,
@@ -430,10 +393,10 @@ impl Coordinator {
                 generation: self.next_screen_generation(),
                 pending: true,
             },
-        );
+        )?;
         let answer = pending.accept(offer, &caller.peer.daemon).await?;
         if answer["readiness"] == "ready" && answer["session_id"] == pending.session_id {
-            pending.commit();
+            pending.commit()?;
         } else {
             pending.rollback().await;
         }
@@ -450,9 +413,12 @@ impl Coordinator {
         // here. A caller that owns nothing still needs an explicit daemon grant.
         let _host_guard = self.screen_host_lock.lock().await;
 
+        self.restore_known_host().await?;
         let (has_hosted_slot, matched_gen) = {
             let guard = locked(&self.active_hosted_screen);
-            let has_slot = guard.as_ref().is_some_and(|link| !link.pending);
+            let has_slot = guard
+                .as_ref()
+                .is_some_and(|link| !link.pending || link.session_id == session_id);
             let matched = guard.as_ref().and_then(|link| {
                 (link.owner_client_device_id.is_none()
                     && link.daemon == caller.peer.daemon
@@ -506,14 +472,9 @@ impl Coordinator {
             }
         }
 
-        let resp = self
-            .call_agent(&json!({
-                "op": "stop_screen_session",
-                "session_id": session_id,
-            }))
-            .await?;
+        let resp = self.confirm_host_stop(&session_id).await?;
         if let Some(generation) = matched_gen {
-            self.clear_hosted_if_gen(generation);
+            self.forget_host(generation)?;
         }
         Ok(resp)
     }
