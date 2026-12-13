@@ -124,7 +124,7 @@ rmdir "$1"`, "--", dir); err != nil {
 		return err
 	}
 	// A successful stop can advance the generation. Keep the immutable identity.
-	row, err := m.machine(cmd, s.Target)
+	row, err := m.waitMachine(cmd, s.Target, "stopped")
 	if err != nil {
 		return err
 	}

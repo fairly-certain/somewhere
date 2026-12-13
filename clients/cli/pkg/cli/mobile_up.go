@@ -311,12 +311,36 @@ func (m mobileCLI) create(cmd *cobra.Command, s *mobileSession) error {
 	if err != nil {
 		return fmt.Errorf("creating %s (check the operation before retrying): %w", s.Target, err)
 	}
-	row, err := m.machine(cmd, s.Target)
+	row, err := m.waitMachine(cmd, s.Target, "")
 	if err != nil {
 		return fmt.Errorf("created %s but cannot verify its identity, inspect before cleanup: %w", s.Target, err)
 	}
 	s.ResourceID, s.ExternalID, s.Generation = row.Resource.ID, row.ExternalID, row.Resource.Generation
 	return nil
+}
+
+func (m mobileCLI) waitMachine(cmd *cobra.Command, target, wantObserved string) (viewMachine, error) {
+	var row viewMachine
+	var err error
+	for attempt := range 6 {
+		row, err = m.machine(cmd, target)
+		if err == nil && (wantObserved == "" || row.Observed == wantObserved) {
+			return row, nil
+		}
+		if attempt == 5 {
+			break
+		}
+		var typed *clierror.Error
+		if err != nil && (!errors.As(err, &typed) || typed.Code != "SW_RESOURCE_UNKNOWN") {
+			return row, err
+		}
+		select {
+		case <-cmd.Context().Done():
+			return row, cmd.Context().Err()
+		case <-time.After(2 * time.Second):
+		}
+	}
+	return row, err
 }
 
 func (m mobileCLI) machine(cmd *cobra.Command, target string) (viewMachine, error) {
@@ -325,7 +349,9 @@ func (m mobileCLI) machine(cmd *cobra.Command, target string) (viewMachine, erro
 		return viewMachine{}, err
 	}
 	provider, name := splitTargetProvider(target)
-	read, err := access.client.viewWithArgs(cmd.Context(), "machines", map[string]string{"machine": name, "max_age": "0", "wait": "15"})
+	// Do not pass bare name as ?machine=... because swd filters ?machine= against
+	// qualified `<kind>/<name>` values (which can also differ from instance names).
+	read, err := access.client.viewWithArgs(cmd.Context(), "machines", map[string]string{"max_age": "0", "wait": "15"})
 	if err != nil {
 		return viewMachine{}, err
 	}
@@ -333,11 +359,20 @@ func (m mobileCLI) machine(cmd *cobra.Command, target string) (viewMachine, erro
 	if err != nil {
 		return viewMachine{}, err
 	}
-	row, err := view.resolve(target, "", localHostName(m.options.config))
-	if err != nil {
-		return row, err
+	var matched []viewMachine
+	for _, r := range view.rows {
+		if !strings.Contains(r.Source, "/") && r.ProviderInstance == provider && r.Fleet.Name == name {
+			matched = append(matched, r)
+		}
 	}
-	if row.ProviderInstance != provider || row.Resource.ID == "" || row.Fleet.Name != name || (row.OwnerFreshness != "" && row.OwnerFreshness != "current") {
+	if len(matched) == 0 {
+		return viewMachine{}, clierror.New("SW_RESOURCE_UNKNOWN", "the machines View has no machine "+target)
+	}
+	if len(matched) > 1 {
+		return viewMachine{}, clierror.New("SW_MOBILE_BINDING", "multiple local machines matched "+target)
+	}
+	row := matched[0]
+	if row.Resource.ID == "" || (row.OwnerFreshness != "" && row.OwnerFreshness != "current") {
 		return row, clierror.New("SW_MOBILE_BINDING", "unverified machine identity for "+target)
 	}
 	return row, nil

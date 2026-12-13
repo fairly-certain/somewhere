@@ -25,9 +25,13 @@ for path in .ssh/id_rsa .ssh/id_ed25519 .ssh/id_ecdsa .ssh/config .aws .config/g
     [[ ! -e $HOME/$path ]] || fail "builder has existing personal state ($path), use a clean base"
 done
 as_root apt-get update
-as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-    ca-certificates curl unzip jq openjdk-17-jdk-headless npm git libgl1 libpulse0 libnss3 \
-    libx11-6 libxcomposite1 libxcursor1 libxi6 libxrandr2 libxrender1 libxtst6 libasound2-dev
+pkgs=(ca-certificates curl unzip jq openjdk-17-jdk-headless git libgl1 libpulse0 libnss3
+    libx11-6 libxcomposite1 libxcursor1 libxi6 libxrandr2 libxrender1 libxtst6)
+if ! command -v npm >/dev/null 2>&1; then pkgs+=(npm); fi
+if ! ldconfig -p 2>/dev/null | grep -q 'libasound\.so\.2'; then
+    if apt-cache show libasound2t64 >/dev/null 2>&1; then pkgs+=(libasound2t64); else pkgs+=(libasound2); fi
+fi
+as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${pkgs[@]}"
 as_root install -d -o "$(id -u)" -g "$(id -g)" /opt/sw-android "$ANDROID_HOME" /run/somewhere
 mkdir -p "$ANDROID_HOME/cmdline-tools" "$ANDROID_AVD_HOME"
 download() {

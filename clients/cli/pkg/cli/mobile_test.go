@@ -67,6 +67,7 @@ func TestMobileDryPlans(t *testing.T) {
 
 type mobileFake struct {
 	*fakeForged
+	created                    []string
 	generation                 int64
 	state, digest, body, ready string
 }
@@ -114,9 +115,15 @@ func mobileDaemon(t *testing.T) *mobileFake {
 		case "/v1/views/providers":
 			row = map[string]any{"instance": "boat", "kind": "boat", "health": "ok", "economics": map[string]string{"billing_model": "included_pool"}}
 		case "/v1/views/machines":
-			name := r.URL.Query().Get("machine")
-			row = map[string]any{"machine": "boat/" + name, "provider_instance": "boat", "external_id": "id-" + name, "observed": f.state,
-				"resource": map[string]any{"id": "resource-" + name, "generation": f.generation}, "fleet": map[string]any{"name": name, "provider": "boat"}}
+			rows := make([]any, 0, len(f.created))
+			for _, name := range f.created {
+				rows = append(rows, map[string]any{"current": map[string]any{
+					"machine": "boat/" + name, "provider_instance": "boat", "external_id": "id-" + name, "observed": f.state,
+					"resource": map[string]any{"id": "resource-" + name, "generation": f.generation}, "fleet": map[string]any{"name": name, "provider": "boat"},
+				}})
+			}
+			f.write(w, http.StatusOK, map[string]any{"cursor": f.authority + ":1:1", "coverage": []any{}, "rows": rows})
+			return true
 		default:
 			return false
 		}
@@ -129,6 +136,10 @@ func mobileDaemon(t *testing.T) *mobileFake {
 		case capability.MachineCreateV1:
 			if args["no_credentials"] != true {
 				t.Error("create must not forward credentials")
+			}
+			if target, _ := args["machine"].(string); target != "" {
+				_, bare := splitTargetProvider(target)
+				f.created = append(f.created, bare)
 			}
 		case capability.MachineExecV1:
 			argv := args["argv"].([]any)
