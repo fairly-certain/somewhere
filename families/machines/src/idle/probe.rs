@@ -35,7 +35,7 @@ echo "idle ${uptime%.*}"
 pub const PROBE_TIMEOUT: SignedDuration = SignedDuration::from_secs(15);
 
 /// Maximum number of guest busy-probes executed concurrently during one inventory read.
-pub(super) const MAX_CONCURRENT_PROBES: usize = 8;
+pub(crate) const MAX_CONCURRENT_PROBES: usize = 8;
 
 /// The busy probe for `machine` as a command in the guest user's home: generic active
 /// non-SSH HTTP/TCP listener connections and a load threshold of 2.0.
@@ -185,7 +185,7 @@ type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 type ProbeResult = (usize, Activity, Option<Timestamp>);
 
 /// Polls at most `limit` futures concurrently and returns their results in input order.
-async fn join_bounded<T>(futures: Vec<BoxFuture<'_, T>>, limit: usize) -> Vec<T> {
+pub(crate) async fn join_bounded<T>(futures: Vec<BoxFuture<'_, T>>, limit: usize) -> Vec<T> {
     let limit = limit.max(1);
     let total = futures.len();
     let mut pending = futures.into_iter().enumerate();

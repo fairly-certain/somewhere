@@ -55,9 +55,8 @@ use crate::{RegisterError, name};
 
 mod probe;
 
-#[cfg(test)]
-use probe::MAX_CONCURRENT_PROBES;
 pub use probe::{Activity, BUSY_PROBE, LastBusy, PROBE_TIMEOUT, busy_probe, busy_probe_with_ports};
+pub(crate) use probe::{MAX_CONCURRENT_PROBES, join_bounded};
 pub(crate) use probe::{Now, Probe};
 
 /// Read-only source of recent machine/workspace operation activity, consulted by the idle

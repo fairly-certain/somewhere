@@ -756,8 +756,20 @@ const ENTRIES: &[Entry] = &[
     ),
 ];
 
+const EMULATOR_READ: &[(&str, &str)] = &[(
+    r#"
+file=/run/somewhere/emulators.json
+if test -f "$file" && test ! -L "$file" && test -r "$file"; then
+    head -c 32769 "$file"
+fi
+"#,
+    "only checks the guest state file and reads a bounded prefix",
+)];
+
 /// The commands a read runs in a guest that change nothing, by the read, each with why.
 const READ_ONLY: &[(&str, &[(&str, &str)])] = &[
+    ("inventory.observe.v1", EMULATOR_READ),
+    ("inventory.poll.v1", EMULATOR_READ),
     (
         "facts.observe.v1",
         &[("sw-facts", "prints the guest's session facts")],

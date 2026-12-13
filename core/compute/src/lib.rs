@@ -39,6 +39,7 @@ mod ansi;
 mod daily_spend;
 mod deps;
 mod economics;
+pub mod emulators;
 mod error;
 mod factory;
 pub mod faults;

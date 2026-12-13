@@ -24,6 +24,7 @@ use crate::tombstone::ResurrectionAlert;
 #[derive(Clone)]
 pub(crate) struct Served {
     pub(crate) kind: ProviderKind,
+    pub(crate) emulator_path: Option<PathBuf>,
     /// The instance's provider class, which every write on its machines inherits.
     pub(crate) class: ProviderClass,
     pub(crate) inventory: Option<Arc<dyn Inventory>>,
@@ -391,12 +392,17 @@ impl Instances {
             self.enrich_guestd_version(row);
             self.enrich_machine_context(row);
         }
+        // A provider ETag says nothing about files inside the machines or on the host.
+        let provider_rows = reconciled.rows.len();
+        served
+            .observe_emulators(op, id, &self.host_name, &mut reconciled.rows, true)
+            .await;
         let decision = self.freshness.record_poll(
             id.as_str(),
             &reconciled.rows,
             raw_has_moving,
-            page.etag.clone(),
-            page.not_modified,
+            &page,
+            provider_rows,
             !reconciled.resurrected.is_empty(),
         );
         Ok(ObservedInventory {
@@ -492,6 +498,15 @@ impl Instances {
             self.enrich_guestd_version(row);
             self.enrich_machine_context(row);
         }
+        served
+            .observe_emulators(
+                op,
+                id,
+                &self.host_name,
+                &mut reconciled.rows,
+                probe_idleness,
+            )
+            .await;
         Ok((reconciled.rows, json!(page.coverage)))
     }
 }
@@ -503,6 +518,7 @@ mod tests {
 
     fn served(kind: &str) -> Served {
         Served {
+            emulator_path: None,
             kind: ProviderKind::new(kind).expect("kind"),
             class: ProviderClass::EvidenceOnly,
             inventory: None,

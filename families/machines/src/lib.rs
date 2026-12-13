@@ -72,6 +72,7 @@ pub mod clock_guard;
 mod describe;
 mod describe_request;
 pub mod diagnosis;
+mod emulators;
 pub mod exec;
 pub mod export;
 pub mod facts;
@@ -536,6 +537,7 @@ fn register_all(
                 i.id.clone(),
                 Served {
                     kind: i.kind.clone(),
+                    emulator_path: emulators::host_path(i.kind.as_str()),
                     class: i.class.clone(),
                     inventory,
                     lifecycle: i.lifecycle.clone(),

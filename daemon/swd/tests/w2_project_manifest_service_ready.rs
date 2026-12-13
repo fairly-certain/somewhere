@@ -98,7 +98,7 @@ impl Inventory for ServiceTestCompute {
 impl Executor for ServiceTestCompute {
     fn run<'a>(
         &'a self,
-        _op: &'a OperationContext,
+        op: &'a OperationContext,
         request: RunRequest,
     ) -> EffectFuture<'a, Result<RunReply, ProviderError>> {
         let action = request
@@ -147,6 +147,8 @@ impl Executor for ServiceTestCompute {
             let mut exit_code = 0;
             let mut stderr = String::new();
             let stdout = match action.as_str() {
+                // An inventory read probes for emulator state before any service is started.
+                "" if op.capability.as_str() == sw_names::INVENTORY_OBSERVE_V1 => String::new(),
                 "inspect" => {
                     let existing = ensured_slots
                         .lock()

@@ -466,6 +466,9 @@ impl PortForwarder for TcpForwarder {
                     accepted = listener.accept() => {
                         match accepted {
                             Ok((mut inbound, _)) => {
+                                if spec.simulator.as_ref().is_some_and(|s| !s.allows(spec.target_port)) {
+                                    break;
+                                }
                                 connections = connections.saturating_add(1);
                                 let http = http_state.clone();
                                 let target = target_addr.clone();
@@ -543,6 +546,7 @@ mod tests {
                 target_host: "127.0.0.1".into(),
                 target_port: 5555,
                 duration: None,
+                simulator: None,
                 upstream_http: None,
             },
         );
@@ -579,6 +583,7 @@ mod tests {
                 target_host: "127.0.0.1".into(),
                 target_port: backend_port,
                 duration: Some(jiff::SignedDuration::from_millis(300)),
+                simulator: None,
                 upstream_http: None,
             },
         );
@@ -652,6 +657,7 @@ mod tests {
                 target_host: upstream_url.clone(),
                 target_port: 30000,
                 duration: Some(jiff::SignedDuration::from_millis(500)),
+                simulator: None,
                 upstream_http: Some(UpstreamHttp {
                     url: upstream_url,
                     headers,
@@ -753,6 +759,7 @@ mod tests {
                 target_host: upstream_url.clone(),
                 target_port: 5173,
                 duration: Some(jiff::SignedDuration::from_millis(800)),
+                simulator: None,
                 upstream_http: Some(UpstreamHttp {
                     url: upstream_url,
                     headers,
@@ -892,6 +899,7 @@ mod tests {
                     target_host: upstream_url.clone(),
                     target_port: 30000,
                     duration: Some(jiff::SignedDuration::from_millis(500)),
+                    simulator: None,
                     upstream_http: Some(UpstreamHttp {
                         url: upstream_url,
                         headers: BTreeMap::new(),
@@ -995,6 +1003,7 @@ mod tests {
                     target_host: upstream_url.clone(),
                     target_port: 30000,
                     duration: Some(jiff::SignedDuration::from_millis(800)),
+                    simulator: None,
                     upstream_http: Some(UpstreamHttp {
                         url: upstream_url,
                         headers: BTreeMap::new(),
@@ -1114,6 +1123,7 @@ mod tests {
                     target_host: upstream_url.clone(),
                     target_port: 30000,
                     duration: Some(jiff::SignedDuration::from_millis(800)),
+                    simulator: None,
                     upstream_http: Some(UpstreamHttp {
                         url: upstream_url,
                         headers: BTreeMap::new(),
@@ -1218,6 +1228,7 @@ mod tests {
                     target_host: upstream_url.clone(),
                     target_port: 30000,
                     duration: Some(jiff::SignedDuration::from_millis(600)),
+                    simulator: None,
                     upstream_http: Some(UpstreamHttp {
                         url: upstream_url,
                         headers: BTreeMap::new(),

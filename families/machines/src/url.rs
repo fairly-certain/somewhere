@@ -164,19 +164,20 @@ impl PreviewUrlSlot {
         daemon: DaemonIdentity,
         now: Timestamp,
     ) -> Result<(String, u16), EffectError> {
-        let resolved = self.resolve(machine, port, instance, daemon, now).await?;
-        if let Some(expected) = expected_generation.map(str::trim).filter(|g| !g.is_empty())
-            && resolved.generation.as_deref() != Some(expected)
-        {
-            return Err(refused(
-                Reason::new("SW_INGRESS_PIN_STALE"),
-                format!(
-                    "{} generation mismatch: expected {expected}, current is {}",
-                    resolved.result.machine,
-                    resolved.generation.as_deref().unwrap_or("none")
-                ),
-            ));
+        if let Some(instances) = self.instances.get() {
+            let (_, served, name) = instances.target(machine, instance)?;
+            if served.simulator_stream(&name.name, port)?.is_some() {
+                let resource = crate::emulators::simulator_id(served.kind.as_str());
+                check_generation(machine, expected_generation, Some(&format!("{resource}:1")))?;
+                return Ok((crate::emulators::LOOPBACK.into(), port));
+            }
         }
+        let resolved = self.resolve(machine, port, instance, daemon, now).await?;
+        check_generation(
+            &resolved.result.machine,
+            expected_generation,
+            resolved.generation.as_deref(),
+        )?;
         resolved.tcp_target.ok_or_else(|| {
             refused(
                 reason::SW_MACHINE_GUEST_UNREACHABLE,
@@ -187,6 +188,25 @@ impl PreviewUrlSlot {
             )
         })
     }
+}
+
+fn check_generation(
+    machine: &str,
+    expected: Option<&str>,
+    current: Option<&str>,
+) -> Result<(), EffectError> {
+    if let Some(expected) = expected.map(str::trim).filter(|g| !g.is_empty())
+        && current != Some(expected)
+    {
+        return Err(refused(
+            Reason::new("SW_INGRESS_PIN_STALE"),
+            format!(
+                "{machine} generation mismatch: expected {expected}, current is {}",
+                current.unwrap_or("none")
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// Returns whether `served` runs machines on this host (and therefore behind `swd`'s local
@@ -539,6 +559,7 @@ mod tests {
         by_id.insert(
             id.clone(),
             Served {
+                emulator_path: None,
                 kind: ProviderKind::new(kind).unwrap(),
                 class: ProviderClass::EvidenceOnly,
                 inventory: Some(Arc::new(StaticInventory(resources))),
@@ -754,6 +775,7 @@ mod tests {
         by_id.insert(
             id.clone(),
             Served {
+                emulator_path: None,
                 kind: ProviderKind::new("vps").unwrap(),
                 class: ProviderClass::EvidenceOnly,
                 inventory: Some(Arc::new(StaticInventory(vec![running_resource(

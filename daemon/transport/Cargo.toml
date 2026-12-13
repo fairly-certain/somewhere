@@ -15,6 +15,7 @@ fuzz = []
 [dependencies]
 axum = { workspace = true, features = ["http1", "json", "query", "tokio"] }
 base64.workspace = true
+sw-compute = { path = "../../core/compute" }
 sw-contract = { path = "../../core/contract" }
 sw-core = { path = "../../core/driver" }
 sw-digest = { path = "../../core/digest" }
@@ -36,7 +37,6 @@ tokio = { workspace = true, features = ["net", "rt", "sync", "time"] }
 tracing.workspace = true
 
 [dev-dependencies]
-sw-compute = { path = "../../core/compute" }
 sw-provider-fake = { path = "../../testing/provider-fake" }
 serde-saphyr.workspace = true
 serde_ignored.workspace = true

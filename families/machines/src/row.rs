@@ -217,6 +217,9 @@ pub struct MachineRow {
     /// Provider-opaque key-value metadata tags (such as `forge.*` labels), omitted when empty.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub metadata: BTreeMap<String, String>,
+    /// Live, validated guest or host simulator observations.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub emulators: Vec<serde_json::Value>,
     /// Observed `sw-guestd` version running inside the guest, when tracked or observed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guestd_version: Option<String>,
@@ -273,6 +276,7 @@ impl MachineRow {
             channel: resource.channel.clone(),
             address: resource.address.clone(),
             metadata: resource.metadata.clone(),
+            emulators: Vec::new(),
             guestd_version: resource
                 .metadata
                 .get("sw.guest_version")
@@ -335,6 +339,7 @@ impl MachineRow {
             channel: None,
             address: None,
             metadata: BTreeMap::new(),
+            emulators: Vec::new(),
             guestd_version: None,
             guest_update_available: None,
             endpoints: Vec::new(),

@@ -489,8 +489,8 @@ impl InventoryFreshness {
         instance: &str,
         rows: &[MachineRow],
         raw_has_moving: bool,
-        new_etag: Option<String>,
-        not_modified: bool,
+        page: &InventoryPage,
+        provider_rows: usize,
         alerting: bool,
     ) -> PollDecision {
         let has_moving = raw_has_moving
@@ -502,9 +502,9 @@ impl InventoryFreshness {
         let hash = canonical_inventory_hash(rows);
         let mut map = lock(&self.instances);
         let state = map.entry(instance.to_owned()).or_default();
-        if let Some(etag) = new_etag {
-            state.etag = Some(etag);
-        } else if !not_modified {
+        if let Some(etag) = &page.etag {
+            state.etag = Some(etag.clone());
+        } else if !page.not_modified {
             state.etag = None;
         }
         let alert_changed = alerting || state.last_alerting != alerting;
@@ -512,7 +512,8 @@ impl InventoryFreshness {
         state.last_alerting = alerting;
         if !unchanged || state.last_hash.is_none() {
             state.last_hash = Some(hash.clone());
-            state.last_rows = Some(rows.to_vec());
+            // Hash the full view, but never replay a host-only simulator as a provider guest.
+            state.last_rows = Some(rows[..provider_rows].to_vec());
         }
         let regime = if has_moving {
             let max_idx = MOVING_BACKOFF_STEPS_SECS.len() - 1;

@@ -4,6 +4,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use serde_json::{Map, Value, json};
+use sw_compute::emulators::{MAX_BYTES, MAX_ENTRIES, validate};
 use sw_contract as wire;
 use sw_kernel::OperationId;
 
@@ -76,89 +77,21 @@ pub(crate) fn project(row: &mut Map<String, Value>) {
             record.remove("metadata");
         }
         let observation = record.remove("emulators").or_else(|| match tag? {
-            Value::String(raw) if raw.len() <= 32768 => serde_json::from_str(&raw).ok(),
+            Value::String(raw) if raw.len() <= MAX_BYTES => serde_json::from_str(&raw).ok(),
             array @ Value::Array(_) => Some(array),
             _ => None,
         });
         if let Some(Value::Array(entries)) = observation {
-            let entries: Vec<_> = entries.into_iter().take(32).filter_map(validate).collect();
+            let entries: Vec<_> = entries
+                .into_iter()
+                .take(MAX_ENTRIES)
+                .filter_map(validate)
+                .collect();
             if !entries.is_empty() {
                 record.insert("emulators".into(), Value::Array(entries));
             }
         }
     }
-}
-
-fn validate(mut entry: Value) -> Option<Value> {
-    let fields = entry.as_object_mut()?;
-    fields.retain(|key, _| {
-        matches!(
-            key.as_str(),
-            "id" | "platform"
-                | "serial"
-                | "boot_id"
-                | "state"
-                | "headless"
-                | "controller"
-                | "adb_port"
-                | "stream_port"
-                | "app_package"
-                | "apk_sha256"
-                | "js_revision"
-                | "updated_at"
-        )
-    });
-    for key in ["id", "serial"] {
-        let value = fields.get(key)?.as_str()?;
-        if value.is_empty()
-            || value.len() > 128
-            || !value
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"-_.:".contains(&b))
-        {
-            return None;
-        }
-    }
-    let state = fields.get("state")?.as_str()?;
-    let boot_id = fields.get("boot_id")?.as_str()?;
-    if (state == "ready" && boot_id.is_empty())
-        || boot_id.len() > 128
-        || !boot_id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"-_.:".contains(&b))
-    {
-        return None;
-    }
-    if !matches!(fields.get("platform")?.as_str()?, "android" | "ios")
-        || !matches!(
-            state,
-            "booting" | "adb_ready" | "ready" | "degraded" | "stopped"
-        )
-        || !matches!(
-            fields.get("controller")?.as_str()?,
-            "agent" | "human" | "idle"
-        )
-    {
-        return None;
-    }
-    fields.get("headless")?.as_bool()?;
-    for key in ["adb_port", "stream_port"] {
-        if let Some(port) = fields.get(key).filter(|v| !v.is_null()) {
-            std::num::NonZeroU16::try_from(u16::try_from(port.as_u64()?).ok()?).ok()?;
-        }
-    }
-    for key in ["app_package", "apk_sha256", "js_revision", "updated_at"] {
-        if let Some(value) = fields.get(key).filter(|v| !v.is_null()) {
-            let s = value.as_str()?;
-            if s.len() > 256 || !s.bytes().all(|b| b.is_ascii_graphic()) {
-                return None;
-            }
-            if key == "updated_at" {
-                s.parse::<jiff::Timestamp>().ok()?;
-            }
-        }
-    }
-    Some(entry)
 }
 
 #[cfg(test)]

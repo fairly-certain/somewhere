@@ -16,6 +16,7 @@ use sw_verb::schemars::JsonSchema;
 use sw_verb::{Described, NonReplayable, Plain, Ran, Verb};
 
 use crate::RegisterError;
+pub use crate::emulators::SimulatorStream;
 use crate::handlers::{Instances, refused};
 use crate::reason;
 use crate::verb::{Failure, ran};
@@ -49,6 +50,8 @@ pub struct ForwardSpec {
     pub duration: Option<SignedDuration>,
     /// When present, proxy HTTP traffic over HTTPS to this upstream instead of raw TCP.
     pub upstream_http: Option<UpstreamHttp>,
+    /// Revalidate a host simulator stream before each new connection.
+    pub simulator: Option<SimulatorStream>,
 }
 
 /// Summary reported when a port forward finishes.
@@ -117,8 +120,102 @@ pub(crate) struct Forward {
     forwarder: Option<Arc<dyn PortForwarder>>,
 }
 
+impl Forward {
+    pub(crate) fn new(
+        instances: Arc<Instances>,
+        forwarder: Option<Arc<dyn PortForwarder>>,
+    ) -> Self {
+        Self {
+            instances,
+            forwarder,
+        }
+    }
+}
+
 fn is_loopback(host: &str) -> bool {
     matches!(host, "127.0.0.1" | "::1" | "localhost")
+}
+
+async fn provider_target(
+    served: &crate::Served,
+    id: &sw_compute::InstanceId,
+    name: &str,
+    port: u16,
+    op: &OperationContext,
+) -> Result<(String, Option<UpstreamHttp>), Failure> {
+    let qualified = format!("{}/{name}", served.kind);
+    let inventory = served.inventory.clone().ok_or_else(|| {
+        refused(
+            reason::SW_MACHINE_GUEST_UNREACHABLE,
+            format!("the {id} instance keeps no inventory to resolve {qualified}"),
+        )
+    })?;
+
+    let page = served
+        .observe(
+            op,
+            &inventory,
+            InventoryQuery {
+                names: vec![name.to_owned()],
+                ..InventoryQuery::default()
+            },
+        )
+        .await?;
+
+    let Some(resource) = page.find(name) else {
+        return Err(refused(
+            reason::SW_MACHINE_NOT_FOUND,
+            format!("{id} lists no machine {name}"),
+        )
+        .into());
+    };
+    if resource.state != MachineState::Running {
+        return Err(refused(
+            reason::SW_MACHINE_NOT_RUNNING,
+            format!(
+                "{qualified} is {}, not running; start it with machine.start.v1 first",
+                resource.state
+            ),
+        )
+        .into());
+    }
+    let mut target_host = resource
+        .address
+        .as_deref()
+        .map(str::trim)
+        .filter(|a| !a.is_empty())
+        .map(str::to_owned);
+    let mut upstream_http = None;
+    if let Some(preview) = &served.preview
+        && let Ok(access) = preview.resolve(name, port).await
+    {
+        let clean = access.url.trim().trim_end_matches('/').to_owned();
+        if clean.starts_with("http://") || clean.starts_with("https://") {
+            target_host = Some(clean.clone());
+            upstream_http = Some(UpstreamHttp {
+                url: clean,
+                headers: access.headers,
+                cookie_exchange_url: access.launch_url,
+            });
+        }
+    }
+    let target_host = target_host.ok_or_else(|| {
+        refused(
+            reason::SW_MACHINE_GUEST_UNREACHABLE,
+            format!("{qualified} has no observed address or preview URL to forward to"),
+        )
+    })?;
+    if upstream_http.is_none()
+        && (target_host.starts_with("http://") || target_host.starts_with("https://"))
+    {
+        upstream_http = Some(UpstreamHttp {
+            url: target_host.trim_end_matches('/').to_owned(),
+            headers: BTreeMap::new(),
+            cookie_exchange_url: None,
+        });
+    }
+
+    Ok((target_host, upstream_http))
 }
 
 impl Verb for Forward {
@@ -192,79 +289,20 @@ impl Verb for Forward {
         let (id, served, name) = self
             .instances
             .target(&input.machine, input.instance.as_deref())?;
-        let inventory = served.inventory.clone().ok_or_else(|| {
-            refused(
-                reason::SW_MACHINE_GUEST_UNREACHABLE,
-                format!(
-                    "the {id} instance keeps no inventory to resolve {}",
-                    input.machine
-                ),
-            )
-        })?;
-        let op = OperationContext::of(&call, None);
-        let page = served
-            .observe(
-                &op,
-                &inventory,
-                InventoryQuery {
-                    names: vec![name.name.clone()],
-                    ..InventoryQuery::default()
-                },
-            )
-            .await?;
         let qualified = format!("{}/{}", served.kind, name.name);
-        let Some(resource) = page.find(&name.name) else {
-            return Err(refused(
-                reason::SW_MACHINE_NOT_FOUND,
-                format!("{id} lists no machine {}", name.name),
+        let simulator = served.simulator_stream(&name.name, input.guest_port)?;
+        let (target_host, upstream_http) = if simulator.is_some() {
+            (crate::emulators::LOOPBACK.to_owned(), None)
+        } else {
+            provider_target(
+                served,
+                &id,
+                &name.name,
+                input.guest_port,
+                &OperationContext::of(&call, None),
             )
-            .into());
+            .await?
         };
-        if resource.state != MachineState::Running {
-            return Err(refused(
-                reason::SW_MACHINE_NOT_RUNNING,
-                format!(
-                    "{qualified} is {}, not running; start it with machine.start.v1 first",
-                    resource.state
-                ),
-            )
-            .into());
-        }
-        let mut target_host = resource
-            .address
-            .as_deref()
-            .map(str::trim)
-            .filter(|a| !a.is_empty())
-            .map(str::to_owned);
-        let mut upstream_http = None;
-        if let Some(preview) = &served.preview
-            && let Ok(access) = preview.resolve(&name.name, input.guest_port).await
-        {
-            let clean = access.url.trim().trim_end_matches('/').to_owned();
-            if clean.starts_with("http://") || clean.starts_with("https://") {
-                target_host = Some(clean.clone());
-                upstream_http = Some(UpstreamHttp {
-                    url: clean,
-                    headers: access.headers,
-                    cookie_exchange_url: access.launch_url,
-                });
-            }
-        }
-        let target_host = target_host.ok_or_else(|| {
-            refused(
-                reason::SW_MACHINE_GUEST_UNREACHABLE,
-                format!("{qualified} has no observed address or preview URL to forward to"),
-            )
-        })?;
-        if upstream_http.is_none()
-            && (target_host.starts_with("http://") || target_host.starts_with("https://"))
-        {
-            upstream_http = Some(UpstreamHttp {
-                url: target_host.trim_end_matches('/').to_owned(),
-                headers: BTreeMap::new(),
-                cookie_exchange_url: None,
-            });
-        }
 
         let duration = input
             .duration_seconds
@@ -274,7 +312,13 @@ impl Verb for Forward {
                 call.attempt.operation,
                 ForwardSpec {
                     listen_host,
-                    listen_port: input.listen_port.unwrap_or(input.guest_port),
+                    // A host simulator already occupies the guest port on loopback.
+                    listen_port: input.listen_port.unwrap_or(if simulator.is_some() {
+                        0
+                    } else {
+                        input.guest_port
+                    }),
+                    simulator,
                     target_host,
                     target_port: input.guest_port,
                     duration,
@@ -314,10 +358,7 @@ pub(crate) fn register(
     instances: &Arc<Instances>,
     forwarder: Option<Arc<dyn PortForwarder>>,
 ) -> Result<(), RegisterError> {
-    let verb = Forward {
-        instances: instances.clone(),
-        forwarder,
-    };
+    let verb = Forward::new(instances.clone(), forwarder);
     let host = instances.host.as_str();
     composer.capability(sw_verb::complete(sw_verb::declare(verb, host).options(
         |o| {
