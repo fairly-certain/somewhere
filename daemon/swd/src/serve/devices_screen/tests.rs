@@ -14,7 +14,7 @@ use crate::serve::devices_agent::{
     normalize_node_id_hex, normalize_screen_source_mode, peer_status_row,
 };
 
-fn test_peer(daemon: &str, node: &str, address: Option<&str>) -> Peer {
+pub(super) fn test_peer(daemon: &str, node: &str, address: Option<&str>) -> Peer {
     serde_json::from_value(json!({
         "daemon": daemon,
         "epoch": 1,

@@ -1,6 +1,9 @@
+use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use serde_json::{Value, json};
 use sw_kernel::Code;
@@ -11,34 +14,50 @@ use tokio::net::UnixListener;
 use super::super::devices::seat_tests;
 use super::tests::test_coordinator;
 
+#[derive(Clone, Copy)]
+enum StatusFault {
+    FailClosed,
+    MalformedJson,
+    Eof,
+    Delay(Duration),
+}
+
+#[derive(Default)]
+struct AgentState {
+    active_hosted_sessions: Mutex<BTreeMap<String, String>>,
+    stop_calls: Mutex<Vec<Option<String>>>,
+    faults_acknowledged: AtomicU64,
+    status_fault: Mutex<Option<StatusFault>>,
+}
+
 /// Real `0600` Unix-socket mock `plugged-in-agent` for deterministic parallel-safe screen tests.
 struct MockSeatAgent {
     sock_path: PathBuf,
     recorded_ops: Arc<Mutex<Vec<Value>>>,
     received: Arc<tokio::sync::Notify>,
-    active_host_session: Arc<Mutex<Option<(String, String)>>>,
+    state: Arc<AgentState>,
     task: tokio::task::JoinHandle<()>,
 }
 
 impl MockSeatAgent {
-    async fn start(dir: &std::path::Path, control_cands: Value, media_cands: Value) -> Self {
+    async fn start(dir: &Path, control_cands: Value, media_cands: Value) -> Self {
         let sock_path = dir.join("seat.sock");
         let listener = UnixListener::bind(&sock_path).expect("bind mock seat.sock");
         std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600))
             .expect("chmod 0600");
         let recorded_ops = Arc::new(Mutex::new(Vec::new()));
-        let active_host_session = Arc::new(Mutex::new(None::<(String, String)>));
+        let state = Arc::new(AgentState::default());
 
         let received = Arc::new(tokio::sync::Notify::new());
         let notify = received.clone();
         let ops_ref = Arc::clone(&recorded_ops);
-        let active_ref = Arc::clone(&active_host_session);
+        let agent = Arc::clone(&state);
         let sock_str = sock_path.display().to_string();
         let task = tokio::spawn(async move {
             while let Ok((mut stream, _)) = listener.accept().await {
                 let ops = Arc::clone(&ops_ref);
                 let notify = notify.clone();
-                let active = Arc::clone(&active_ref);
+                let state = Arc::clone(&agent);
                 let ctrl = control_cands.clone();
                 let media = media_cands.clone();
                 let sock_str = sock_str.clone();
@@ -55,8 +74,37 @@ impl MockSeatAgent {
                     let op = req.get("op").and_then(Value::as_str).unwrap_or("");
                     let reply = match op {
                         "status" => {
-                            let active_entry =
-                                active.lock().unwrap().as_ref().map(|(sid, peer)| {
+                            let fault = *state.status_fault.lock().unwrap();
+                            if let Some(fault) = fault {
+                                match fault {
+                                    StatusFault::Eof => {
+                                        state.faults_acknowledged.fetch_add(1, Ordering::SeqCst);
+                                        return;
+                                    }
+                                    StatusFault::MalformedJson => {
+                                        let _ = write_half.write_all(b"{\n").await;
+                                        state.faults_acknowledged.fetch_add(1, Ordering::SeqCst);
+                                        return;
+                                    }
+                                    StatusFault::FailClosed => {
+                                        let error =
+                                            b"{\"kind\":\"error\",\"code\":\"status_failed\"}\n";
+                                        let _ = write_half.write_all(error).await;
+                                        state.faults_acknowledged.fetch_add(1, Ordering::SeqCst);
+                                        return;
+                                    }
+                                    StatusFault::Delay(delay) => {
+                                        tokio::time::sleep(delay).await;
+                                        state.faults_acknowledged.fetch_add(1, Ordering::SeqCst);
+                                    }
+                                }
+                            }
+                            let active_entry = state
+                                .active_hosted_sessions
+                                .lock()
+                                .unwrap()
+                                .first_key_value()
+                                .map(|(sid, peer)| {
                                     json!({
                                         "role": "host",
                                         "session_id": sid,
@@ -93,7 +141,11 @@ impl MockSeatAgent {
                             } else {
                                 "view_only"
                             });
-                            *active.lock().unwrap() = Some((sid.clone(), peer));
+                            let _ = state
+                                .active_hosted_sessions
+                                .lock()
+                                .unwrap()
+                                .insert(sid.clone(), peer);
                             json!({
                                 "kind": "ok",
                                 "answer": {
@@ -113,7 +165,14 @@ impl MockSeatAgent {
                             })
                         }
                         "stop_screen_session" => {
-                            *active.lock().unwrap() = None;
+                            let sid = req["session_id"].as_str().map(str::to_owned);
+                            state.stop_calls.lock().unwrap().push(sid.clone());
+                            let mut active = state.active_hosted_sessions.lock().unwrap();
+                            if let Some(sid) = sid {
+                                let _ = active.remove(&sid);
+                            } else {
+                                active.clear();
+                            }
                             json!({ "kind": "ok", "message": "stopped" })
                         }
                         _ => json!({ "kind": "error", "code": "unknown_op", "message": op }),
@@ -129,13 +188,21 @@ impl MockSeatAgent {
             sock_path,
             recorded_ops,
             received,
-            active_host_session,
+            state,
             task,
         }
     }
 
     fn ops(&self) -> Vec<Value> {
         self.recorded_ops.lock().unwrap().clone()
+    }
+
+    fn active_count(&self) -> usize {
+        self.state.active_hosted_sessions.lock().unwrap().len()
+    }
+
+    fn acknowledgements(&self) -> u64 {
+        self.state.faults_acknowledged.load(Ordering::SeqCst)
     }
 }
 
@@ -333,7 +400,7 @@ async fn self_target_local_screen_grant_sanitizes_endpoints_and_enforces_ownersh
         .await
         .expect("self-target by own daemon id succeeds");
     let sid2 = started2["session_id"].as_str().expect("sid2").to_owned();
-    assert!(agent.active_host_session.lock().unwrap().is_some());
+    assert_eq!(agent.active_count(), 1);
 
     // Revoking an unrelated device leaves iPad's session intact.
     coord.revoke_client_device_screens("cdv_other").await;
@@ -342,7 +409,7 @@ async fn self_target_local_screen_grant_sanitizes_endpoints_and_enforces_ownersh
     // Revoking iPad immediately calls stop_screen_session on the local agent and clears the slot!
     coord.revoke_client_device_screens("cdv_ipad").await;
     assert!(coord.active_hosted_screen.lock().unwrap().is_none());
-    assert!(agent.active_host_session.lock().unwrap().is_none());
+    assert_eq!(agent.active_count(), 0);
     assert!(
         agent.ops().iter().any(|op| {
             op.get("op").and_then(Value::as_str) == Some("stop_screen_session")
@@ -371,7 +438,7 @@ async fn self_target_rejects_loopback_only_for_remote_client_but_allows_local_ca
         .unwrap_err();
     assert_eq!(err.reason.as_str(), "SW_DEVICE_SEAT_NO_CANDIDATES");
     assert!(coord.active_hosted_screen.lock().unwrap().is_none());
-    assert!(agent.active_host_session.lock().unwrap().is_none());
+    assert_eq!(agent.active_count(), 0);
 
     // Local socket caller on the same machine CAN use loopback fallback for local self-testing.
     let local_ok = coord
@@ -528,3 +595,6 @@ fn offer_has_candidates_skips_empty_and_keeps_non_empty_or_malformed() {
         "media_candidates": [],
     })));
 }
+
+#[path = "tests_phase0.rs"]
+mod phase0;
