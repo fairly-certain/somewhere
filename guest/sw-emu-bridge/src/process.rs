@@ -15,8 +15,11 @@ pub(crate) fn command(name: &str) -> Command {
     cmd
 }
 
-fn wait(child: &mut Child) -> io::Result<ExitStatus> {
-    for _ in 0..800 {
+const DEFAULT_TIMEOUT: Duration = Duration::from_secs(8);
+
+fn wait(child: &mut Child, timeout: Duration) -> io::Result<ExitStatus> {
+    let ticks = (timeout.as_millis() / 10).max(1);
+    for _ in 0..ticks {
         if let Some(status) = child.try_wait()? {
             return Ok(status);
         }
@@ -30,7 +33,14 @@ fn wait(child: &mut Child) -> io::Result<ExitStatus> {
 // No output pipe for commands whose descendants might outlive them and
 // keep the reader alive, particularly during control-fence cleanup.
 pub(crate) fn status(cmd: &mut Command) -> io::Result<ExitStatus> {
-    wait(&mut cmd.stdout(Stdio::null()).stderr(Stdio::null()).spawn()?)
+    status_timeout(cmd, DEFAULT_TIMEOUT)
+}
+
+pub(crate) fn status_timeout(cmd: &mut Command, timeout: Duration) -> io::Result<ExitStatus> {
+    wait(
+        &mut cmd.stdout(Stdio::null()).stderr(Stdio::null()).spawn()?,
+        timeout,
+    )
 }
 
 pub(crate) fn output(cmd: &mut Command) -> io::Result<Vec<u8>> {
@@ -42,7 +52,7 @@ pub(crate) fn output(cmd: &mut Command) -> io::Result<Vec<u8>> {
             pipe.take(16 * 1024 * 1024).read_to_end(&mut data)?;
             Ok(data)
         });
-        if !wait(&mut child)?.success() {
+        if !wait(&mut child, DEFAULT_TIMEOUT)?.success() {
             return Err(io::Error::other("simulator command failed"));
         }
         reader.join().expect("output reader")

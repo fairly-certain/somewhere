@@ -1,14 +1,24 @@
 //! One lazily selected agent-device session per interactive control grant.
 use crate::fence::Fence;
-use crate::process::{command, output, status};
+use crate::process::{command, output, status, status_timeout};
 use crate::protocol::{Display, Input};
 use serde_json::Value;
 use std::io::{self, Read};
+use std::time::Duration;
 
-pub(crate) enum Session {
+// Cold XCTest runner launch on iOS Simulator can exceed the 8 s simctl probe budget.
+const INPUT_TIMEOUT: Duration = Duration::from_secs(30);
+const DEFAULT_IOS_TARGET: &str = "com.apple.springboard";
+
+enum Binding {
     Unbound,
     Borrowed(String),
     Owned(String),
+}
+
+pub(crate) struct Session {
+    binding: Binding,
+    scale: u16,
 }
 
 fn address(row: &Value) -> Option<&str> {
@@ -48,19 +58,29 @@ fn sessions(json: &Value) -> Option<&Vec<Value>> {
 }
 
 impl Session {
+    pub(crate) fn unbound() -> Self {
+        Self {
+            binding: Binding::Unbound,
+            scale: 0,
+        }
+    }
+
     fn bind(&mut self, fence: &Fence) -> io::Result<()> {
         let serial = fence.check_ios_boot()?;
+        if self.scale == 0 {
+            self.scale = super::screen_scale(serial);
+        }
         let list = output(command("agent-device").args(["session", "list", "--json"]))
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok());
         let rows = list.as_ref().and_then(sessions);
-        if let Self::Owned(name) = self {
+        if let Binding::Owned(name) = &self.binding {
             // Never replay an ambiguous tap or text entry. Require affirmative
             // evidence that the old session disappeared before trying again.
             if rows.is_none_or(|rows| rows.iter().any(|row| address(row) == Some(name.as_str()))) {
                 return Err(io::Error::other("could not confirm lost input session"));
             }
-            *self = Self::Unbound;
+            self.binding = Binding::Unbound;
         }
         if let Some(name) = rows
             .into_iter()
@@ -68,35 +88,44 @@ impl Session {
             .filter(|row| on_simulator(row, serial))
             .find_map(address)
         {
-            *self = Self::Borrowed(name.to_owned());
+            self.binding = Binding::Borrowed(name.to_owned());
             return Ok(());
         }
         // A fresh, unpredictable name also protects sessions hidden by a
         // failed or malformed list. Never claim ownership until open succeeds.
+        // Passing an explicit bundle id avoids XCTest trying to foreground its
+        // blank runner host app when no session exists yet.
         let mut nonce = [0; 16];
         std::fs::File::open("/dev/urandom")?.read_exact(&mut nonce)?;
         let name = format!("sw-human-{:032x}", u128::from_ne_bytes(nonce));
+        let target = fence
+            .app_package()
+            .unwrap_or_else(|| DEFAULT_IOS_TARGET.to_owned());
         let serial = fence.check_ios_boot()?;
-        if !status(command("agent-device").args([
-            "open",
-            "--session",
-            &name,
-            "--platform",
-            "ios",
-            "--udid",
-            serial,
-            "--no-record",
-        ]))?
+        if !status_timeout(
+            command("agent-device").args([
+                "open",
+                &target,
+                "--session",
+                &name,
+                "--platform",
+                "ios",
+                "--udid",
+                serial,
+                "--no-record",
+            ]),
+            INPUT_TIMEOUT,
+        )?
         .success()
         {
             return Err(io::Error::other("could not open input session"));
         }
-        *self = Self::Owned(name);
+        self.binding = Binding::Owned(name);
         Ok(())
     }
 
     pub(crate) fn close(&self, fence: &Fence) {
-        if let Self::Owned(name) = self
+        if let Binding::Owned(name) = &self.binding
             && fence.check_ios_boot().is_ok()
         {
             let _ = status(command("agent-device").args(["close", "--session", name]));
@@ -104,13 +133,13 @@ impl Session {
     }
 
     fn send(&mut self, fence: &Fence, args: &[&str]) -> io::Result<()> {
-        if matches!(self, Self::Unbound) {
+        if matches!(self.binding, Binding::Unbound) {
             self.bind(fence)?;
         }
         if self.invoke(fence, args)? {
             return Ok(());
         }
-        if matches!(self, Self::Owned(_)) {
+        if matches!(self.binding, Binding::Owned(_)) {
             self.bind(fence)?;
             if self.invoke(fence, args)? {
                 return Ok(());
@@ -120,14 +149,15 @@ impl Session {
     }
 
     fn invoke(&self, fence: &Fence, args: &[&str]) -> io::Result<bool> {
-        let (Self::Owned(name) | Self::Borrowed(name)) = self else {
+        let (Binding::Owned(name) | Binding::Borrowed(name)) = &self.binding else {
             return Err(io::Error::other("missing input session"));
         };
         let serial = fence.check_ios_boot()?;
-        Ok(status(
+        Ok(status_timeout(
             command("agent-device")
                 .args(["--session", name, "--platform", "ios", "--udid", serial])
                 .args(args),
+            INPUT_TIMEOUT,
         )?
         .success())
     }
@@ -140,11 +170,17 @@ impl Session {
     ) -> io::Result<()> {
         match input {
             Input::Touch(0, x, y) => {
-                let pixel =
-                    |v: u16, size: u16| (u32::from(v) * u32::from(size - 1) / 65535).to_string();
+                if matches!(self.binding, Binding::Unbound) {
+                    self.bind(fence)?;
+                }
+                let scale = u32::from(self.scale.max(1));
+                let point = |v: u16, size: u16| {
+                    let logical = (u32::from(size) / scale).max(1);
+                    (u32::from(v) * (logical - 1) / 65535).to_string()
+                };
                 self.send(
                     fence,
-                    &["press", &pixel(x, display.width), &pixel(y, display.height)],
+                    &["press", &point(x, display.width), &point(y, display.height)],
                 )
             }
             Input::Key(0, 3) => self.send(fence, &["home"]),

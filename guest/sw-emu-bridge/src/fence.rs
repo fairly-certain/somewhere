@@ -111,6 +111,13 @@ impl Fence {
         Ok(&self.guest.serial)
     }
 
+    pub(crate) fn app_package(&self) -> Option<String> {
+        let state = self.guest.load().ok()?;
+        let pkg = state[0]["app_package"].as_str()?;
+        (!pkg.is_empty() && !pkg.starts_with('-') && pkg.trim() == pkg && !pkg.contains('\0'))
+            .then(|| pkg.to_owned())
+    }
+
     pub(crate) fn valid(&self) -> io::Result<()> {
         let state = self.guest.load()?;
         if state[0]["boot_id"] != self.boot

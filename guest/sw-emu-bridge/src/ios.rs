@@ -60,6 +60,67 @@ pub(crate) fn has_input() -> bool {
     })
 }
 
+pub(crate) fn screen_scale(serial: &str) -> u16 {
+    let Ok(bytes) = output(command("xcrun").args(["simctl", "list", "devices", "-j"])) else {
+        return 1;
+    };
+    let Ok(list) = serde_json::from_slice::<Value>(&bytes) else {
+        return 1;
+    };
+    let Some(type_id) = list["devices"]
+        .as_object()
+        .into_iter()
+        .flat_map(serde_json::Map::values)
+        .filter_map(Value::as_array)
+        .flatten()
+        .find(|d| d["udid"] == serial)
+        .and_then(|d| d["deviceTypeIdentifier"].as_str())
+    else {
+        return 1;
+    };
+    let Ok(types_bytes) = output(command("xcrun").args(["simctl", "list", "devicetypes", "-j"]))
+    else {
+        return 1;
+    };
+    let Ok(types) = serde_json::from_slice::<Value>(&types_bytes) else {
+        return 1;
+    };
+    let Some(bundle) = types["devicetypes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|dt| dt["identifier"] == type_id)
+        .and_then(|dt| dt["bundlePath"].as_str())
+    else {
+        return 1;
+    };
+    let plist = std::path::Path::new(bundle).join("Contents/Resources/capabilities.plist");
+    let Some(plist_str) = plist.to_str() else {
+        return 1;
+    };
+    let Ok(cap_bytes) = output(command("plutil").args([
+        "-extract",
+        "capabilities.ScreenDimensionsCapability",
+        "json",
+        "-o",
+        "-",
+        plist_str,
+    ])) else {
+        return 1;
+    };
+    let Ok(cap) = serde_json::from_slice::<Value>(&cap_bytes) else {
+        return 1;
+    };
+    let scale = cap["main-screen-scale"]
+        .as_u64()
+        .or_else(|| cap["main-screen-scale"].as_f64().map(|v| v.round() as u64))
+        .unwrap_or(1);
+    u16::try_from(scale)
+        .ok()
+        .filter(|s| (1..=4).contains(s))
+        .unwrap_or(1)
+}
+
 fn screenshot(dir: &std::path::Path, serial: &str) -> io::Result<Vec<u8>> {
     // CoreSimulator treats `-` as a literal filename rather than stdout.
     let file = tempfile::NamedTempFile::new_in(dir)?;

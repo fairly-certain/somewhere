@@ -62,7 +62,7 @@ impl<'s> Bridge<'s> {
         let sink = if let Some(test) = &self.synthetic {
             Sink::Test(test.input.try_clone().map_err(|_| Status::Unavailable)?)
         } else if self.guest.platform == "ios" {
-            Sink::Simulator(ios::Session::Unbound)
+            Sink::Simulator(ios::Session::unbound())
         } else {
             Sink::Device(
                 scrcpy::Server::start(&self.guest.serial, true, &req.boot)

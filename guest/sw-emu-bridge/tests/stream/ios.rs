@@ -100,9 +100,9 @@ case "$1" in
         fi
         [ ! -f fail-list ] ;;
     open)
-        printf '%s\n' "$3" >opened
+        printf '%s\n' "$4" >opened
         if [ -f keep-session ]; then
-            printf '{"data":{"sessions":[{"name":"%s","platform":"ios","device_udid":"%s"}]}}\n' "$3" "$7" >list
+            printf '{"data":{"sessions":[{"name":"%s","platform":"ios","device_udid":"%s"}]}}\n' "$4" "$8" >list
         fi
         [ ! -f fail-open ] ;;
     close) [ ! -f fail-close ] ;;
@@ -130,9 +130,13 @@ esac
     }
 }
 
-fn open(name: &str) -> String {
+fn open_target(target: &str, name: &str) -> String {
     assert!(name.starts_with("sw-human-"));
-    format!("open --session {name} --platform ios --udid {UDID} --no-record")
+    format!("open {target} --session {name} --platform ios --udid {UDID} --no-record")
+}
+
+fn open(name: &str) -> String {
+    open_target("test.app", name)
 }
 
 fn action(name: &str, args: &str) -> String {
@@ -265,8 +269,8 @@ fn lost_owned_session_is_replaced_once_and_new_session_is_reused() -> io::Result
     human.write_all(&[0x13])?;
     b.restored()?;
     let log = b.actions()?;
-    let first = log[1].split_whitespace().nth(2).unwrap();
-    let next = log[5].split_whitespace().nth(2).unwrap();
+    let first = log[1].split_whitespace().nth(3).unwrap();
+    let next = log[5].split_whitespace().nth(3).unwrap();
     assert_ne!(first, next);
     assert_eq!(
         log,
@@ -356,5 +360,60 @@ fn failed_input_retries_at_most_once_and_only_if_session_is_gone() -> io::Result
             Some(&format!("close --session {}", last.trim()))
         );
     }
+    Ok(())
+}
+
+#[test]
+fn retina_display_scales_points_and_falls_back_to_springboard() -> io::Result<()> {
+    let b = Bridge::with_driver()?;
+    let mut rows: Value = serde_json::from_slice(&fs::read(&b.state)?)?;
+    rows[0]["app_package"] = json!("");
+    fs::write(&b.state, rows.to_string())?;
+    let bundle = b.home.path().join("FakePhone.simdevicetype");
+    fs::create_dir_all(bundle.join("Contents/Resources"))?;
+    fs::write(bundle.join("Contents/Resources/capabilities.plist"), "")?;
+    b.script(
+        "xcrun",
+        &format!(
+            r#"#!/bin/sh
+case "$*" in
+    "simctl list devices -j")
+        echo '{{"devices":{{"iOS":[{{"udid":"{UDID}","state":"Booted","deviceTypeIdentifier":"com.apple.CoreSimulator.SimDeviceType.Fake-3x"}}]}}}}' ;;
+    "simctl list devicetypes -j")
+        echo '{{"devicetypes":[{{"identifier":"com.apple.CoreSimulator.SimDeviceType.Fake-3x","bundlePath":"{}"}}]}}' ;;
+    "simctl io {UDID} screenshot --type=jpeg --mask=ignored "*)
+        printf '\377\330\377\300\000\007\010\013\064\005\050\377\331' >"$7" ;;
+    *) exit 2 ;;
+esac
+"#,
+            bundle.display()
+        ),
+    )?;
+    b.script(
+        "plutil",
+        r#"#!/bin/sh
+echo '{"main-screen-scale":3,"main-screen-width":1320,"main-screen-height":2868}'
+"#,
+    )?;
+    let mut human = TcpStream::connect(fs::read_to_string(b.home.path().join("ready"))?)?;
+    human.set_read_timeout(Some(Duration::from_secs(2)))?;
+    human.write_all(b"SWEM\x01\x01\x00\x05boot1")?;
+    let mut reply = [0; 12];
+    human.read_exact(&mut reply)?;
+    assert_eq!(reply, *b"SWEM\x01\x00\x01\x01\x05\x28\x0b\x34");
+    human.write_all(&[0x10, 0, 255, 255, 255, 255])?;
+    human.write_all(&[0x13])?;
+    eventually(|| !b.dir.join("control-fence.json").exists());
+    let name = fs::read_to_string(b.home.path().join("opened"))?;
+    let name = name.trim();
+    assert_eq!(
+        b.actions()?,
+        [
+            LIST.to_owned(),
+            open_target("com.apple.springboard", name),
+            action(name, "press 439 955"),
+            format!("close --session {name}"),
+        ]
+    );
     Ok(())
 }
