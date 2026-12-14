@@ -768,8 +768,8 @@ func TestCommittedSkillsHaveNoStaleForgeOrBrokenViewReads(t *testing.T) {
 }
 
 func TestComputeIngressAndMachinesSkillsUseProgressiveSplitAndDomainCheatSheets(t *testing.T) {
-	if generate.Revision != "2026-12-07.1" {
-		t.Fatalf("Revision = %q, want 2026-12-07.1", generate.Revision)
+	if generate.Revision != "2026-12-14.1" {
+		t.Fatalf("Revision = %q, want 2026-12-14.1", generate.Revision)
 	}
 	reg := generate.Registry{
 		Generation: 5,
@@ -920,12 +920,16 @@ func TestDaemonSkillCarriesReadOnlyDeviceDiagnostics(t *testing.T) {
 	}
 	guide, _, _ = strings.Cut(guide, "\n## ")
 	for _, want := range []string{
+		"sw doctor",
+		"sw network setup --status",
 		"sw devices status -o json",
 		"sw devices status --delegation <dec_ID> -o json",
 		"device-diagnostics",
+		"authorises that local device-status request\n  specifically",
 		"SW_DEVICE_DELEGATION_FORBIDDEN",
 		"`idle` is a\n  peer with no recent traffic, not a relayed one: never report DERP fallback for it.",
 		"`tailscale_derp` is a DERP-relayed session",
+		"Seat reachability does not prove live media presentation or confirmed Stop",
 	} {
 		if !strings.Contains(guide, want) {
 			t.Errorf("sw-daemon device diagnostics lack %q:\n%s", want, guide)

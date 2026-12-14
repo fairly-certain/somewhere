@@ -84,24 +84,32 @@ import (
 // into an ordered progressive-disclosure index with per-capability references; 2026-12-04.1
 // enables progressive-disclosure splitting (AlwaysSplit) and per-domain thin CLI cheat sheets
 // for sw-compute, sw-ingress, and sw-machines; 2026-12-07.1 adds read-only device seat
-// diagnostics (sw devices status) to sw-daemon.
-const Revision = "2026-12-07.1"
+// diagnostics (sw devices status) to sw-daemon; 2026-12-14.1 connects sw doctor,
+// sw network setup --status and sw devices status -o json into an ordered read-only triage
+// sequence and separates seat reachability from viewer presentation/Stop confirmation.
+const Revision = "2026-12-14.1"
 
 // deviceDiagnosticsGuide tells an agent how to diagnose device seats through swd's read-only
 // GET /v1/devices/status projection without driving a seat.
 const deviceDiagnosticsGuide = "## Diagnose device seats (read-only)\n\n" +
-	"`sw devices status -o json` reads swd's device seat diagnostics and never drives a seat: the local\n" +
-	"seat's `readiness`, `os_permissions`, `draining` and Tailscale health, and for each enrolled peer its\n" +
-	"`readiness`, `draining`, `os_permissions`, canonical `network_path` (`direct_lan`, `tailscale_direct`,\n" +
-	"`tailscale_peer_relay`, `tailscale_derp` with its `region`, `idle` or `unavailable`) and ordered\n" +
-	"`remediation_hints`.\n\n" +
+	"Run read-only triage in order before asking a person to change permissions or network settings:\n\n" +
+	"1. `sw doctor` checks local daemon health, runtime readiness and installed versus running build drift.\n" +
+	"2. `sw network setup --status` checks Tailscale sign-in, visible peers and approval or catalogue state without prompting.\n" +
+	"3. `sw devices status -o json` reads swd's device seat diagnostics and never drives a seat: the local\n" +
+	"   seat's `readiness`, `os_permissions`, `draining` and Tailscale health, and for each enrolled peer its\n" +
+	"   `readiness`, `draining`, `os_permissions`, canonical `network_path` (`direct_lan`, `tailscale_direct`,\n" +
+	"   `tailscale_peer_relay`, `tailscale_derp` with its `region`, `idle` or `unavailable`) and ordered\n" +
+	"   `remediation_hints`.\n\n" +
 	"- A delegated run adds `--delegation <dec_ID>`, as in `sw devices status --delegation <dec_ID> -o json`;\n" +
-	"  its grant needs a `device-diagnostics` ceiling. swd refuses every other device route to a delegated run\n" +
-	"  with `SW_DEVICE_DELEGATION_FORBIDDEN`.\n" +
+	"  its grant needs a `device-diagnostics` ceiling, which authorises that local device-status request\n" +
+	"  specifically (`sw doctor` and `sw network setup --status` require their own available host access).\n" +
+	"  swd refuses every other device route to a delegated run with `SW_DEVICE_DELEGATION_FORBIDDEN`.\n" +
 	"- `tailscale_derp` is a DERP-relayed session: report its `remediation_hints` in priority order. `idle` is a\n" +
 	"  peer with no recent traffic, not a relayed one: never report DERP fallback for it.\n" +
 	"- `unavailable` with `draining: true` is a peer going to sleep: wait for it to wake. A `readiness` other\n" +
 	"  than `ready`, or an OS permission not `granted`, names what the person must fix on that seat.\n" +
+	"- Seat reachability does not prove live media presentation or confirmed Stop: when control connects without\n" +
+	"  video or Stop is uncertain, inspect the desktop viewer's redacted attempt summary rather than probing.\n" +
 	"- Do not share, focus, stop or start a screen session to test a route: report the diagnosis and ask the\n" +
 	"  person.\n\n"
 
