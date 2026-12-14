@@ -298,6 +298,14 @@ pub const HINTS: &[Hint] = &[
         "Read the peers View; only the peer that started the active device-seat session or the local owner can stop it.",
     ),
     hint(
+        "SW_DEVICE_SESSION_NOT_FOUND",
+        "Read the peers View; the screen session ended or is not one this daemon views or hosts, so start a new screen session.",
+    ),
+    hint(
+        "SW_SEAT_GRANT_REVOKED",
+        "The host stopped the screen session because its seat grant was revoked or expired; ask the host's owner to grant access again (sw admin seat grant).",
+    ),
+    hint(
         "SW_DEVICE_SCREEN_STOP_PARTIAL",
         "Read the peers View and check sw daemon status, then retry stopping the screen session.",
     ),

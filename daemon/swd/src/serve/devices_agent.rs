@@ -252,8 +252,12 @@ pub(super) fn os_permissions_of(desc: &Value) -> Option<&Value> {
         .or_else(|| desc.get("permissions").filter(|v| v.is_object()))
 }
 
+/// The capabilities swd itself implements: typed stops, and screen transport replacement
+/// (`POST /v1/peers/seat/screen/replace`, D-022).
+pub(super) const SWD_SCREEN_CAPABILITIES: [&str; 2] = ["typed_stop_v1", "screen_replace_v1"];
+
 /// Additive metadata on the existing JSON offer, answer and status objects.
-/// swd implements typed stops. Media features such as key_state_snapshot_v1
+/// swd implements [`SWD_SCREEN_CAPABILITIES`]. Media features such as key_state_snapshot_v1
 /// are advertised only when the local agent actually offers them.
 #[derive(Debug, Default, serde::Deserialize, serde::Serialize)]
 pub(super) struct ScreenCapabilities {
@@ -272,8 +276,10 @@ impl ScreenCapabilities {
     }
 
     fn add_local_stop(&mut self, out: &mut Value) {
-        if !self.capabilities.iter().any(|name| name == "typed_stop_v1") {
-            self.capabilities.push("typed_stop_v1".into());
+        for own in SWD_SCREEN_CAPABILITIES {
+            if !self.capabilities.iter().any(|name| name == own) {
+                self.capabilities.push(own.into());
+            }
         }
         self.write_to(out);
     }
@@ -535,6 +541,10 @@ pub(super) struct HostedScreenLink {
     pub(super) controller_key_id: Option<String>,
     pub(super) generation: u64,
     pub(super) pending: bool,
+    /// The exact seat whose grant admitted the session; `None` on a pre-D-022 record.
+    pub(super) seat: Option<String>,
+    /// Whether the admitting grant let the session take input; `None` on a pre-D-022 record.
+    pub(super) allow_input: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

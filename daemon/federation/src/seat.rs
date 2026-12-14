@@ -11,6 +11,10 @@
 //!   mutually-pinned ephemeral QUIC screen-source listener on `plugged-in-agent`, and returns
 //!   its `ScreenShareAnswer`.
 //! - `POST /v1/peers/seat/screen/stop`: stops an active screen-sharing session cleanly.
+//! - `POST /v1/peers/seat/screen/replace`: replaces the transport pair of an active hosted
+//!   screen session the caller owns (D-022, `seat/replace.rs`).
+
+mod replace;
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -31,6 +35,8 @@ use crate::peer_evidence::authenticate;
 use crate::peers::{self, Peer, reason};
 use crate::tunnel::peer_error_to_effect;
 use crate::{Federation, PeerEvidence};
+
+pub use replace::SW_UNSUPPORTED;
 
 const SEAT_STATUS_TIMEOUT: Duration = Duration::from_secs(3);
 const SEAT_OFFER_TIMEOUT: Duration = Duration::from_secs(12);
@@ -132,6 +138,17 @@ pub trait PeerSeatBackend: Send + Sync + std::fmt::Debug {
         caller: PeerSeatCaller,
         session_id: String,
     ) -> EffectFuture<'_, Result<Value, EffectError>>;
+
+    /// Replaces the transport pair of the active hosted screen session `caller` owns; a
+    /// backend that cannot answers `SW_UNSUPPORTED`.
+    fn replace_screen_session(
+        &self,
+        caller: PeerSeatCaller,
+        request: Value,
+    ) -> EffectFuture<'_, Result<Value, EffectError>> {
+        drop((caller, request));
+        Box::pin(async { Err(replace::unsupported()) })
+    }
 }
 
 fn refusal_response(err: EffectError) -> Response {
@@ -307,6 +324,10 @@ pub(crate) fn peer_seat_router(federation: Arc<Federation>) -> Router {
         .route(
             "/v1/peers/seat/screen/stop",
             post(handle_peer_seat_screen_stop),
+        )
+        .route(
+            replace::PATH,
+            post(replace::handle_peer_seat_screen_replace),
         )
         .with_state(federation)
 }

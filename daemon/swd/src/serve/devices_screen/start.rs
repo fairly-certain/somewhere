@@ -335,6 +335,8 @@ impl Coordinator {
 
         self.recheck_screen_admission(admission.as_ref(), params.owner_client_device_id.as_deref())
             .await?;
+        let seat = admission.as_ref().map(|a| a.grant.target_seat.clone());
+        let allow_input = admission.as_ref().map(|a| a.effective.input);
         let mut pending = PendingHostGuard::new(
             self,
             host_guard,
@@ -350,6 +352,8 @@ impl Coordinator {
                 controller_key_id: admission.and_then(|a| a.controller_key_id),
                 generation: self.next_screen_generation(),
                 pending: true,
+                seat,
+                allow_input,
             },
         )?;
         let mut answer = pending.accept(offer, &own_daemon).await?;

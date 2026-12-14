@@ -43,7 +43,7 @@ fn admit_self_candidates(raw: Vec<Cand>, allowed_ts: &[IpAddr], allow_loopback: 
     kept
 }
 
-fn sanitize_self_candidates(
+pub(crate) fn sanitize_self_candidates(
     answer: &mut Value,
     own_ts_ips: &[IpAddr],
     allow_loopback: bool,

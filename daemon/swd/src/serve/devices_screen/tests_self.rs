@@ -40,6 +40,10 @@ struct AgentState {
     hold_accept: Mutex<Option<Arc<tokio::sync::Notify>>>,
     published: tokio::sync::Notify,
     hold_stop: Mutex<Option<Arc<tokio::sync::Notify>>>,
+    hold_replace: Mutex<Option<Arc<tokio::sync::Notify>>>,
+    replace_entered: tokio::sync::Notify,
+    replace_reply: Mutex<Option<Value>>,
+    stop_reply: Mutex<Option<Value>>,
 }
 
 /// Real `0600` Unix-socket mock `plugged-in-agent` for deterministic parallel-safe screen tests.
@@ -204,17 +208,24 @@ impl MockSeatAgent {
                             if state.fail_next_stop.swap(false, Ordering::SeqCst) {
                                 return;
                             }
-                            let hold = state.hold_stop.lock().unwrap().clone();
-                            if let Some(hold) = hold {
-                                hold.notified().await;
-                            }
-                            let mut active = state.active_hosted_sessions.lock().unwrap();
-                            if let Some(sid) = sid {
-                                let _ = active.remove(&sid);
+                            if let Some(reply) = state.stop_reply.lock().unwrap().take() {
+                                reply
                             } else {
-                                active.clear();
+                                let hold = state.hold_stop.lock().unwrap().clone();
+                                if let Some(hold) = hold {
+                                    hold.notified().await;
+                                }
+                                let mut active = state.active_hosted_sessions.lock().unwrap();
+                                if let Some(sid) = sid {
+                                    let _ = active.remove(&sid);
+                                } else {
+                                    active.clear();
+                                }
+                                json!({ "kind": "ok", "message": "stopped" })
                             }
-                            json!({ "kind": "ok", "message": "stopped" })
+                        }
+                        "replace_screen_session" => {
+                            replace::agent_reply(&state, &req, &ctrl, &media).await
                         }
                         _ => json!({ "kind": "error", "code": "unknown_op", "message": op }),
                     };
@@ -529,6 +540,8 @@ async fn reciprocal_screen_stops_can_cross_without_blocking_the_host() {
         controller_key_id: None,
         generation: coord.next_screen_generation(),
         pending: false,
+        seat: None,
+        allow_input: None,
     });
     let view = super::ViewedScreenLink {
         daemon: peer.daemon.clone(),
@@ -583,6 +596,12 @@ mod phase1;
 
 #[path = "tests_phase2.rs"]
 mod phase2;
+
+#[path = "tests_replace.rs"]
+mod replace;
+
+#[path = "tests_replace_authz.rs"]
+mod replace_authz;
 
 pub(in crate::serve) async fn with_test_host(
     coord: super::Coordinator,

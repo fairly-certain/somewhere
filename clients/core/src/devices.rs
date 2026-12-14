@@ -375,7 +375,7 @@ impl Inner {
     /// One devices call whose answer is a contract JSON body, re-encoded for the host.
     /// Propagates the client's active Context (`X-Sw-Context`) so enrolled remote client devices
     /// scoped to specific Contexts succeed cleanly alongside local socket callers.
-    fn devices_call(
+    pub(crate) fn devices_call(
         &self,
         method: &str,
         target: &str,

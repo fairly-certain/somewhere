@@ -90,6 +90,7 @@ sw_client_core::Core: impl Core :: fn daemon(&self) -> Result<Option<DaemonInfo>
 sw_client_core::Core: impl Core :: fn devices_focus(&self, remote: bool) -> Result<String>
 sw_client_core::Core: impl Core :: fn devices_permission(&self, kind: String) -> Result<String>
 sw_client_core::Core: impl Core :: fn devices_presleep(&self, action: String, reason: Option<String>) -> Result<String>
+sw_client_core::Core: impl Core :: fn devices_screen_replace(&self, replace: ScreenReplace) -> Result<String>
 sw_client_core::Core: impl Core :: fn devices_screen_start(&self, peer: String, source_mode: String, allow_input: bool, viewer_node_id: Option<String>) -> Result<String>
 sw_client_core::Core: impl Core :: fn devices_screen_start_seat(&self, start: SeatScreenStart) -> Result<String>
 sw_client_core::Core: impl Core :: fn devices_screen_start_signed_json(&self, params_json: String) -> Result<String>
@@ -511,6 +512,19 @@ sw_client_core::SandboxConvergenceNode.owner: Option<String>
 sw_client_core::SandboxConvergenceNode.provider: String
 sw_client_core::SandboxConvergenceNode.state: String
 sw_client_core::SandboxConvergenceNode: struct SandboxConvergenceNode {}  #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+sw_client_core::ScreenReplace.control_candidates_json: Option<String>
+sw_client_core::ScreenReplace.direction: Option<String>
+sw_client_core::ScreenReplace.media_candidates_json: Option<String>
+sw_client_core::ScreenReplace.pair_generation: u64
+sw_client_core::ScreenReplace.peer: String
+sw_client_core::ScreenReplace.pin_scheme: Option<String>
+sw_client_core::ScreenReplace.seat: Option<String>
+sw_client_core::ScreenReplace.session_binding_token: String
+sw_client_core::ScreenReplace.session_id: String
+sw_client_core::ScreenReplace.viewer_media_node_id: String
+sw_client_core::ScreenReplace.viewer_node_id: String
+sw_client_core::ScreenReplace: impl std::fmt::Debug for ScreenReplace
+sw_client_core::ScreenReplace: struct ScreenReplace {}  #[derive(Clone, Default, Eq, PartialEq, uniffi::Record)]
 sw_client_core::SeatAuthError: enum SeatAuthError  #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error, uniffi::Error)]
 sw_client_core::SeatAuthError::Invalid: Invalid { detail: String }
 sw_client_core::SeatAuthError::Key: Key { detail: String }
@@ -784,6 +798,7 @@ sw_client_core::core::Inner: impl Inner :: fn cancel(&self, operation: &str) -> 
 sw_client_core::core::Inner: impl Inner :: fn devices_focus(&self, remote: bool) -> Result<String>
 sw_client_core::core::Inner: impl Inner :: fn devices_permission(&self, kind: &str) -> Result<String>
 sw_client_core::core::Inner: impl Inner :: fn devices_presleep(&self, action: &str, reason: Option<&str>) -> Result<String>
+sw_client_core::core::Inner: impl Inner :: fn devices_screen_replace(&self, replace: &ScreenReplace) -> Result<String>
 sw_client_core::core::Inner: impl Inner :: fn devices_screen_start(&self, peer: &str, source_mode: &str, allow_input: bool, viewer_node_id: Option<&str>) -> Result<String>
 sw_client_core::core::Inner: impl Inner :: fn devices_screen_start_seat(&self, start: &SeatScreenStart) -> Result<String>
 sw_client_core::core::Inner: impl Inner :: fn devices_screen_start_signed_json(&self, params_json: &str) -> Result<String>

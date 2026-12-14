@@ -720,6 +720,23 @@ mod tests {
         let (status, body) = call(&base, get.clone(), "/v1/peers/seat/status", 2).await;
         assert_eq!(status, StatusCode::NOT_IMPLEMENTED.as_u16(), "{body}");
         assert_eq!(body["error"]["reason"], "SW_DEVICE_SEAT_UNSUPPORTED");
+        // Screen replacement without a backend answers the clean `SW_UNSUPPORTED` fallback.
+        let response = reqwest::Client::new()
+            .post(format!("{base}/v1/peers/seat/screen/replace"))
+            .header(CLAIM_HEADER, daemon_id(2))
+            .header("content-type", "application/json")
+            .body(r#"{"session_id":"screen-1"}"#)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status().as_u16(), 501);
+        let bytes = response.bytes().await.unwrap_or_default();
+        let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        assert_eq!(
+            body["error"]["reason"],
+            crate::seat::SW_UNSUPPORTED,
+            "{body}"
+        );
         let (status, _) = call(&base, get.clone(), "/v1/peers/crdt/digest", 2).await;
         assert_eq!(status, StatusCode::OK.as_u16());
 

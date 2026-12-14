@@ -41,7 +41,7 @@ use sw_compute::Clock;
 use sw_federation::{Federation, PeerSeatBackend, PeerSeatCaller};
 use sw_kernel::{EffectError, EffectFuture};
 use sw_transport::seat_wire::SeatAdminOp;
-use sw_transport::{DeviceSeats, ScreenStartParams, SeatAttachment};
+use sw_transport::{DeviceSeats, ScreenReplaceParams, ScreenStartParams, SeatAttachment};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::time::Instant;
 
@@ -67,6 +67,7 @@ pub(super) struct Coordinator {
     remediation_policy: route::RemediationPolicy,
     pub(super) active_hosted_screen: Arc<Mutex<Option<HostedScreenLink>>>,
     pub(super) host_rollbacks: Mutex<tokio::task::JoinSet<()>>,
+    pub(super) host_stop_retries: Arc<Mutex<std::collections::BTreeSet<u64>>>,
     pub(super) active_viewed_screen: Mutex<Option<ViewedScreenLink>>,
     pub(super) pending_screen_cleanups: Mutex<Vec<ViewedScreenLink>>,
     next_screen_gen: AtomicU64,
@@ -108,6 +109,7 @@ impl Coordinator {
             remediation_policy: route::RemediationPolicy::from_env(),
             active_hosted_screen: Arc::default(),
             host_rollbacks: Mutex::default(),
+            host_stop_retries: Arc::default(),
             active_viewed_screen: Mutex::new(None),
             pending_screen_cleanups: Mutex::new(pending),
             next_screen_gen: AtomicU64::new(next_epoch),
@@ -253,6 +255,14 @@ impl PeerSeatBackend for Coordinator {
         session_id: String,
     ) -> EffectFuture<'_, Result<Value, EffectError>> {
         Box::pin(self.stop_screen_session_impl(caller, session_id))
+    }
+
+    fn replace_screen_session(
+        &self,
+        caller: PeerSeatCaller,
+        request: Value,
+    ) -> EffectFuture<'_, Result<Value, EffectError>> {
+        Box::pin(self.accept_screen_replace_impl(caller, request))
     }
 }
 
@@ -535,6 +545,13 @@ impl DeviceSeats for Coordinator {
         caller_client_device_id: Option<String>,
     ) -> EffectFuture<'_, Result<Value, EffectError>> {
         Box::pin(self.screen_stop_impl(peer, session_id, caller_client_device_id))
+    }
+
+    fn screen_replace(
+        &self,
+        params: ScreenReplaceParams,
+    ) -> EffectFuture<'_, Result<Value, EffectError>> {
+        Box::pin(self.screen_replace_impl(params))
     }
 
     fn revoke_client_device(&self, device_id: String) -> EffectFuture<'_, Result<(), EffectError>> {

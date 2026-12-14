@@ -4,11 +4,14 @@
 //! Keeps `swd` strictly a signaling control plane: validates offers/answers, enforces
 //! caller authorization, per-client-device session ownership, and separate hosted vs viewed
 //! session slots, sanitizes QUIC candidates against WhoIs-verified Tailscale IPs, and
-//! coordinates start/stop/revocation with local `plugged-in-agent` and `sw-federation`.
+//! coordinates start/stop/replace/revocation with local `plugged-in-agent` and
+//! `sw-federation`.
 //! Zero video or QUIC packets pass through `swd`.
 
 #[cfg(test)]
 use super::devices_agent::ViewedScreenLink;
+mod replace;
+mod replace_host;
 mod start;
 mod stop;
 #[cfg(test)]
@@ -392,6 +395,8 @@ impl Coordinator {
                 controller_key_id: admission.controller_key_id,
                 generation: self.next_screen_generation(),
                 pending: true,
+                seat: Some(admission.grant.target_seat),
+                allow_input: Some(admission.effective.input),
             },
         )?;
         let answer = pending.accept(offer, &caller.peer.daemon).await?;

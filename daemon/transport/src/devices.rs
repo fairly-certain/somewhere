@@ -100,6 +100,15 @@ pub trait DeviceSeats: Send + Sync + std::fmt::Debug {
         caller_client_device_id: Option<String>,
     ) -> EffectFuture<'_, Result<Value, EffectError>>;
 
+    /// Replaces the transport pair of the screen session the local viewer views (D-022).
+    fn screen_replace(
+        &self,
+        params: crate::ScreenReplaceParams,
+    ) -> EffectFuture<'_, Result<Value, EffectError>> {
+        drop(params);
+        Box::pin(async { Err(crate::devices_seat::unsupported()) })
+    }
+
     /// Immediately tears down any active screen session owned by a revoked client device.
     fn revoke_client_device(
         &self,
@@ -293,7 +302,7 @@ fn normalize_presleep_action(raw: Option<&str>) -> Option<&'static str> {
     }
 }
 
-fn refusal_response(daemon: &Daemon, error: EffectError) -> Response {
+pub(crate) fn refusal_response(daemon: &Daemon, error: EffectError) -> Response {
     let hint = daemon.hints().get(error.reason.as_str()).map(str::to_owned);
     let refusal = Refusal::new(error.code, error.reason, error.message);
     let refusal = match hint {
@@ -303,12 +312,12 @@ fn refusal_response(daemon: &Daemon, error: EffectError) -> Response {
     errors::raw(errors::status_of(&refusal), &refusal)
 }
 
-fn bad_request(msg: impl Into<String>) -> Response {
+pub(crate) fn bad_request(msg: impl Into<String>) -> Response {
     let refusal = Refusal::new(Code::Failed, Reason::new("SW_INTENT_ARGUMENTS"), msg.into());
     errors::raw(StatusCode::BAD_REQUEST, &refusal)
 }
 
-fn ok_json(mut val: Value) -> Response {
+pub(crate) fn ok_json(mut val: Value) -> Response {
     match val.as_object_mut() {
         Some(obj) => {
             let _ = obj.insert(
@@ -643,7 +652,7 @@ async fn post_presleep(
     }
 }
 
-fn not_configured() -> Response {
+pub(crate) fn not_configured() -> Response {
     let refusal = Refusal::new(
         Code::Failed,
         Reason::new("SW_DEVICE_SEAT_UNSUPPORTED"),
@@ -677,7 +686,10 @@ pub(crate) fn router(daemon: Daemon, device_seats: Option<Arc<dyn DeviceSeats>>)
         .route("/v1/devices/screen/stop", post(post_screen_stop))
         .with_state(routes.clone());
     let seat = crate::devices_seat::router(routes.daemon.clone(), routes.device_seats.clone());
-    local_only.merge(screen_and_roster).merge(seat)
+    let replace = crate::devices_replace::router(&routes.daemon, &routes.device_seats);
+    local_only
+        .merge(screen_and_roster)
+        .merge(seat.merge(replace))
 }
 
 #[cfg(test)]

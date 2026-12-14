@@ -256,6 +256,8 @@ fn hosted_and_viewed_slots_do_not_overwrite_each_other() {
         controller_key_id: None,
         generation: 2,
         pending: false,
+        seat: None,
+        allow_input: None,
     });
     assert_eq!(
         coord
@@ -292,6 +294,8 @@ async fn peer_scoped_stop_for_unrelated_peer_is_side_effect_free() {
         controller_key_id: None,
         generation: 1,
         pending: false,
+        seat: None,
+        allow_input: None,
     });
     let res = coord
         .screen_stop_impl(Some("dmn_other".into()), None, None)
@@ -342,6 +346,8 @@ async fn stop_screen_session_enforces_exact_ownership() {
         controller_key_id: None,
         generation: 1,
         pending: false,
+        seat: None,
+        allow_input: None,
     });
     let other = PeerSeatCaller {
         peer: test_peer("dmn_other", "node-other", None),
@@ -392,6 +398,8 @@ async fn a_relay_that_owns_the_exact_g2_session_stops_it_without_a_daemon_grant(
         controller_key_id: Some(format!("p256:{}", "b".repeat(64))),
         generation: 7,
         pending: false,
+        seat: None,
+        allow_input: None,
     });
     // The relay's other node, or another session ID, does not own it.
     let err = coord

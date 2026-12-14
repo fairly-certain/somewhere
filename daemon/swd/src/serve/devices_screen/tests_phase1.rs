@@ -396,6 +396,8 @@ async fn rollback_retries_after_an_empty_status_and_late_publication() {
             session_id: "screen-other".into(),
             generation: coord.next_screen_generation(),
             pending: false,
+            seat: None,
+            allow_input: None,
             ..link
         });
         *locked(&coord.active_hosted_screen) = replacement.clone();
@@ -432,7 +434,12 @@ fn capability_extensions_round_trip_and_legacy_peers_stay_unadvertised() {
     assert!(row.get("capabilities").is_none());
     let mut future = legacy;
     future["capabilities"] = json!(["key_state_snapshot_v1", "unknown_v9"]);
-    let expected = json!(["key_state_snapshot_v1", "unknown_v9", "typed_stop_v1"]);
+    let expected = json!([
+        "key_state_snapshot_v1",
+        "unknown_v9",
+        "typed_stop_v1",
+        "screen_replace_v1"
+    ]);
     let summary = summarize_descriptor(&future);
     assert_eq!(summary["capabilities"], expected);
     let row = peer_status_row("new", "new", "left", Ok(Ok(summary)));
@@ -458,15 +465,21 @@ async fn legacy_agent_can_accept_extended_offers_and_return_plain_answers() {
     let status = coord.call_agent(&json!({"op":"status"})).await.unwrap();
     assert_eq!(
         status["descriptor"]["capabilities"],
-        json!(["typed_stop_v1"])
+        json!(["typed_stop_v1", "screen_replace_v1"])
     );
     let answer = start_host(&coord, false).await.unwrap();
-    assert_eq!(answer["capabilities"], json!(["typed_stop_v1"]));
+    assert_eq!(
+        answer["capabilities"],
+        json!(["typed_stop_v1", "screen_replace_v1"])
+    );
     let local = start_host(&coord, true).await.unwrap();
-    assert_eq!(local["answer"]["capabilities"], json!(["typed_stop_v1"]));
+    assert_eq!(
+        local["answer"]["capabilities"],
+        json!(["typed_stop_v1", "screen_replace_v1"])
+    );
     let ops = agent.ops();
     assert_eq!(
         ops.last().unwrap()["offer"]["capabilities"],
-        json!(["typed_stop_v1"])
+        json!(["typed_stop_v1", "screen_replace_v1"])
     );
 }

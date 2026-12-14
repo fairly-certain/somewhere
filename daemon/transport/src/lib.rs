@@ -30,6 +30,7 @@ pub mod client_devices;
 pub mod context;
 mod devices;
 mod devices_auth;
+mod devices_replace;
 pub mod devices_seat;
 mod emulators;
 pub mod errors;
@@ -66,6 +67,7 @@ pub use devices::{
     DEVICES_STATUS_VIEW, DIAGNOSTIC_DELEGATION_CEILINGS, DeviceSeats, HEADER_DEVICE_SCOPE,
     SCOPE_DIAGNOSTICS_READ, ScreenStartParams, SeatAttachment, is_diagnostic_delegation_ceiling,
 };
+pub use devices_replace::{SCREEN_REPLACE_PATH, ScreenReplaceParams};
 pub use devices_seat::seat_redeem_app;
 pub use emulators::ForwardBindings;
 pub use fast::{FastAnswer, FastCall, FastReads};

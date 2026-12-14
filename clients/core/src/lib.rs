@@ -19,6 +19,7 @@ pub mod compat;
 pub mod context;
 pub mod core;
 mod devices;
+mod devices_replace;
 pub mod error;
 pub mod fleet_convergence;
 mod fleet_convergence_types;
@@ -55,6 +56,7 @@ pub use crate::core::{
     StreamListener, StreamState, Submission, Subscription, ViewPage, default_config,
 };
 pub use crate::devices::SeatScreenStart;
+pub use crate::devices_replace::ScreenReplace;
 pub use crate::error::CoreError;
 pub use crate::fleet_convergence::{
     DECISIONS_VIEW, FleetConvergenceTree, MACHINES_VIEW, PEERS_VIEW, PeerBundle, PeerClaimV2,

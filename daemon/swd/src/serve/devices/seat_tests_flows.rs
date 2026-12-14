@@ -163,6 +163,8 @@ async fn pair_redeems_once_enrols_the_controller_and_lockdown_tears_sessions_dow
         controller_key_id: Some(key_id.clone()),
         generation: 1,
         pending: false,
+        seat: None,
+        allow_input: None,
     });
     *locked(&coord.active_viewed_screen) = Some(ViewedScreenLink {
         daemon: "dmn_far".into(),
@@ -285,6 +287,8 @@ async fn revoking_a_device_grant_tears_down_its_hosted_session_at_once() {
         controller_key_id: Some(key_id.clone()),
         generation: 3,
         pending: false,
+        seat: None,
+        allow_input: None,
     });
     let revoked = coord
         .seat_admin_impl(SeatAdminOp::Revoke(SeatRevokeRequest {

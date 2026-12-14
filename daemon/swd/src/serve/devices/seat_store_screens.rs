@@ -27,6 +27,11 @@ struct Owner {
     #[serde(rename = "epoch")]
     generation: u64,
     pending: bool,
+    // Additive (D-022): a legacy row reads as `None`, and replacement then fails closed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    seat: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    allow_input: Option<bool>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -200,6 +205,20 @@ impl SeatGrantStore {
         })
     }
 
+    /// Whether a viewer Stop recorded a cleanup obligation for `session_id` (on any host),
+    /// pending or terminal. A replacement in flight for that session is refused.
+    pub(in crate::serve) fn has_screen_cleanup(
+        &self,
+        session_id: &str,
+    ) -> Result<bool, EffectError> {
+        self.with(|tx| {
+            Ok(cleanups(tx)?
+                .into_iter()
+                .flatten()
+                .any(|r| r.link.session_id == session_id))
+        })
+    }
+
     pub(in crate::serve) fn cleanup_due(
         &self,
         link: &ViewedScreenLink,
@@ -248,5 +267,34 @@ impl SeatGrantStore {
             .map(drop)
             .map_err(store_error)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Hosted;
+
+    #[test]
+    fn a_pre_d022_host_record_reads_without_seat_or_input() {
+        let legacy = r#"{"daemon_id":"dmn_viewer","node_id":"node-viewer","session_id":"screen-1",
+            "viewer_pin":"cc","enrolled_client_device_id":null,"controller_key_id":null,
+            "epoch":7,"pending":false}"#;
+        let Hosted(link) = serde_json::from_str(legacy).expect("legacy row");
+        assert_eq!(
+            (link.generation, link.seat.as_deref(), link.allow_input),
+            (7, None, None)
+        );
+        let mut current = link.clone();
+        current.seat = Some("host".into());
+        current.allow_input = Some(true);
+        let raw = serde_json::to_string(&Hosted(current)).unwrap();
+        let Hosted(back) = serde_json::from_str(&raw).unwrap();
+        assert_eq!(back.seat.as_deref(), Some("host"));
+        assert_eq!(back.allow_input, Some(true));
+        let raw = serde_json::to_string(&Hosted(link)).unwrap();
+        assert!(
+            !raw.contains("seat") && !raw.contains("allow_input"),
+            "{raw}"
+        );
     }
 }
