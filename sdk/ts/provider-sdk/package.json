@@ -19,6 +19,6 @@
     "effect": "4.1.7"
   },
   "devDependencies": {
-    "@anomaly/tear": "0.3.0"
+    "@anomaly/tear": "0.3.1"
   }
 }
