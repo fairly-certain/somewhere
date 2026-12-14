@@ -13,6 +13,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/fairly-certain/somewhere/clients/cli/internal/edgeio"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/atomicfile"
@@ -422,6 +423,18 @@ func resolveDevDefaultProvider(cmd *cobra.Command, daemon daemonPaths) string {
 	return selectDevDefaultProvider(rows)
 }
 
+var deleteArchivingRetryDelay = 5 * time.Second
+
+const deleteArchivingMaxRetries = 3
+
+func isArchivingDeleteRefusal(err error) bool {
+	if err == nil {
+		return false
+	}
+	return cliErrorCode(refusedAt(err)) == "SW_PROVIDER_ACTION_UNSUPPORTED" &&
+		strings.Contains(strings.ToLower(err.Error()), "archiving")
+}
+
 func deleteMachineViaDaemon(cmd *cobra.Command, daemon daemonPaths, target string, generation ...int64) error {
 	args := map[string]any{
 		"machine": target,
@@ -431,6 +444,28 @@ func deleteMachineViaDaemon(cmd *cobra.Command, daemon daemonPaths, target strin
 		args["instance"], _ = splitTargetProvider(target)
 		args["resource_generation"] = generation[0]
 	}
-	_, err := submitSimpleOperation[map[string]any](cmd, daemon, capability.MachineDeleteV1, args)
-	return err
+	for attempt := 0; ; attempt++ {
+		_, err := submitSimpleOperation[map[string]any](cmd, daemon, capability.MachineDeleteV1, args)
+		if err == nil {
+			return nil
+		}
+		if attempt > 0 {
+			switch cliErrorCode(refusedAt(err)) {
+			case "SW_RESOURCE_UNKNOWN", "SW_MACHINE_NOT_FOUND":
+				return nil
+			}
+		}
+		if attempt >= deleteArchivingMaxRetries || !isArchivingDeleteRefusal(err) {
+			return err
+		}
+		if deleteArchivingRetryDelay > 0 {
+			timer := time.NewTimer(deleteArchivingRetryDelay)
+			select {
+			case <-cmd.Context().Done():
+				timer.Stop()
+				return cmd.Context().Err()
+			case <-timer.C:
+			}
+		}
+	}
 }

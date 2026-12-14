@@ -1,8 +1,11 @@
 package cli
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -350,5 +353,101 @@ func TestMobilePendingReplacement(t *testing.T) {
 	if err != nil || len(got.Sessions) != 2 || !got.Sessions[0].Pending || got.Sessions[0].Generation != original.Generation ||
 		got.Sessions[0].ResourceID != original.ResourceID || got.Sessions[0].ExternalID != original.ExternalID || len(f.sent) != before {
 		t.Fatalf("lost or replaced the verified binding: %+v %v", got, err)
+	}
+}
+
+func TestMobileDownRetriesArchivingDelete(t *testing.T) {
+	prev := deleteArchivingRetryDelay
+	deleteArchivingRetryDelay = 0
+	t.Cleanup(func() { deleteArchivingRetryDelay = prev })
+
+	f, st := boundAndroid(t)
+	s := st.Sessions[0]
+	handler := f.extraHandler
+	attempts := 0
+	f.extraHandler = func(w http.ResponseWriter, r *http.Request) bool {
+		if r.URL.Path == "/v1/intents" && r.Method == http.MethodPost {
+			var body struct {
+				Capability string         `json:"capability"`
+				Arguments  map[string]any `json:"arguments"`
+			}
+			raw, _ := io.ReadAll(r.Body)
+			r.Body = io.NopCloser(bytes.NewReader(raw))
+			if json.Unmarshal(raw, &body) == nil && body.Capability == capability.MachineDeleteV1 {
+				attempts++
+				if gen, ok := body.Arguments["resource_generation"].(float64); !ok || int64(gen) != s.Generation {
+					t.Errorf("attempt %d missing pinned resource_generation %d: %#v", attempts, s.Generation, body.Arguments)
+				}
+				if attempts <= 2 {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusOK)
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"id":         fmt.Sprintf("op_arch_%d", attempts),
+						"capability": capability.MachineDeleteV1,
+						"state":      "failed",
+						"result": map[string]any{
+							"error": map[string]any{
+								"code":    "capability-unsupported",
+								"reason":  "SW_PROVIDER_ACTION_UNSUPPORTED",
+								"message": "SW_PROVIDER_ACTION_UNSUPPORTED (delete): " + s.Target + " is archiving, and a delete starts from a stopped or broken machine",
+							},
+						},
+					})
+					return true
+				}
+			}
+		}
+		return handler(w, r)
+	}
+	out := f.run(t, "down", "--target", s.Target)
+	if attempts != 3 {
+		t.Fatalf("expected 3 delete attempts (2 archiving retries + 1 success), got %d; out=%s", attempts, out)
+	}
+	got, err := loadMobileManifest(st.StateFile, st.Worktree)
+	if err != nil || len(got.Sessions) != 1 || got.Sessions[0].Target == s.Target {
+		t.Fatalf("expected %s removed from manifest after retry: %+v %v", s.Target, got, err)
+	}
+}
+
+func TestMobileDownDoesNotRetryNonArchivingUnsupported(t *testing.T) {
+	prev := deleteArchivingRetryDelay
+	deleteArchivingRetryDelay = 0
+	t.Cleanup(func() { deleteArchivingRetryDelay = prev })
+
+	f, st := boundAndroid(t)
+	s := st.Sessions[0]
+	handler := f.extraHandler
+	attempts := 0
+	f.extraHandler = func(w http.ResponseWriter, r *http.Request) bool {
+		if r.URL.Path == "/v1/intents" && r.Method == http.MethodPost {
+			var body struct {
+				Capability string `json:"capability"`
+			}
+			raw, _ := io.ReadAll(r.Body)
+			r.Body = io.NopCloser(bytes.NewReader(raw))
+			if json.Unmarshal(raw, &body) == nil && body.Capability == capability.MachineDeleteV1 {
+				attempts++
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"id":         "op_unsup_1",
+					"capability": capability.MachineDeleteV1,
+					"state":      "failed",
+					"result": map[string]any{
+						"error": map[string]any{
+							"code":    "capability-unsupported",
+							"reason":  "SW_PROVIDER_ACTION_UNSUPPORTED",
+							"message": "SW_PROVIDER_ACTION_UNSUPPORTED (delete): provider does not support delete",
+						},
+					},
+				})
+				return true
+			}
+		}
+		return handler(w, r)
+	}
+	f.rejected(t, "does not support delete", "down", "--target", s.Target)
+	if attempts != 1 {
+		t.Fatalf("expected 1 delete attempt without retry, got %d", attempts)
 	}
 }
