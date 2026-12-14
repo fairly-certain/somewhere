@@ -19,4 +19,6 @@ regexes = [
     '''0123456789abcdef0123456789abcdef''',
     # Synthetic self-signed test key for `node.example.ts.net` in daemon/federation/src/listener.rs unit tests.
     '''MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgiGtRgnvOpnkDHts4''',
+    # RFC 6455 §1.2 public WebSocket example nonce (base64("the sample nonce")) in guest/sw-emu-bridge/tests/stream.rs.
+    '''^dGhlIHNhbXBsZSBub25jZQ==$''',
 ]

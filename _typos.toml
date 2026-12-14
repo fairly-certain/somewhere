@@ -3,7 +3,7 @@
 [files]
 # Dated records of past work quote commit hashes, logs and review text as written.
 # Xcode project files are tool-written and use 24-character hexadecimal object IDs.
-extend-exclude = ["target/", "clients/core/target/", "guest/sw-guestd/target/", "docs/reviews/", "clients/cli/go.sum", "runtime/go.sum", "tools/go.sum", "*.pbxproj"]
+extend-exclude = ["target/", "clients/core/target/", "guest/sw-guestd/target/", "docs/reviews/", "clients/cli/go.sum", "runtime/go.sum", "tools/go.sum", "*.pbxproj", ".gitleaks.toml"]
 
 [default]
 # Commit hashes and pseudo-version suffixes ("2e01ba5b00f0") contain letter runs that look like words.
