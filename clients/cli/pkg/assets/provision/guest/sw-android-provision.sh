@@ -58,7 +58,7 @@ printf 'fastboot.forceColdBoot=no\nfastboot.forceFastBoot=yes\n' >>"$config"
 download https://github.com/Genymobile/scrcpy/releases/download/v3.3.1/scrcpy-server-v3.3.1 scrcpy-server \
     a0f70b20aa4998fbf658c94118cd6c8dab6abbb0647a3bdab344d70bc1ebcbb8
 as_root install -Dm644 "$tmp/scrcpy-server" /usr/local/share/scrcpy/scrcpy-server
-npm --cache "$tmp/npm" install -g --prefix /opt/sw-android --no-audit --no-fund node@22 agent-device@0.21.44
+npm --cache "$tmp/npm" install -g --prefix /opt/sw-android --no-audit --no-fund node@22 agent-device@0.22.4
 agent-device --version
 as_root install -m755 "$(dirname "$0")/sw-android-emu.sh" /usr/local/bin/sw-android-emu.sh
 if [[ -f $(dirname "$0")/sw-emu-bridge ]]; then
