@@ -89,7 +89,7 @@ func TestVerifyRunArtifactsStreamsLargeDurableOffloadArtifact(t *testing.T) {
 			},
 		},
 	}
-	verified, digestOnly, err := verifyRunArtifactsWithFetcher(
+	verified, digestOnly, err := verifyRunArtifactsWithOptions(
 		t.Context(),
 		contract.Operation{Result: &res},
 		[]string{"dist/bundle.bin"},
@@ -99,7 +99,7 @@ func TestVerifyRunArtifactsStreamsLargeDurableOffloadArtifact(t *testing.T) {
 		client.openOffloadArtifact,
 	)
 	if err != nil {
-		t.Fatalf("verifyRunArtifactsWithFetcher failed: %v", err)
+		t.Fatalf("verifyRunArtifactsWithOptions failed: %v", err)
 	}
 	if len(digestOnly) != 0 {
 		t.Fatalf("expected artifact to be materialised, got digestOnly=%v", digestOnly)
@@ -187,7 +187,7 @@ func TestVerifyRunArtifactsStreamFailsClosedAndPreservesExistingFile(t *testing.
 					},
 				},
 			}
-			_, _, err := verifyRunArtifactsWithFetcher(
+			_, _, err := verifyRunArtifactsWithOptions(
 				t.Context(),
 				contract.Operation{Result: &res},
 				[]string{"out.bin"},
@@ -225,7 +225,7 @@ func TestVerifyRunArtifactsRejectsMalformedReceiptsHeadersBinaryErrorsAndFIFOs(t
 				map[string]any{"path": "./out.bin", "sha256": "sha256:" + goodHex, "artifact_id": validID, "size_bytes": float64(4)},
 			},
 		}
-		_, _, err := verifyRunArtifactsWithFetcher(t.Context(), contract.Operation{Result: &res}, []string{"out.bin"}, t.TempDir(), false, true, nil)
+		_, _, err := verifyRunArtifactsWithOptions(t.Context(), contract.Operation{Result: &res}, []string{"out.bin"}, t.TempDir(), false, true, nil)
 		if err == nil || !strings.Contains(err.Error(), "SW_RUN_ARTIFACT_INVALID") {
 			t.Fatalf("duplicate path err = %v, want SW_RUN_ARTIFACT_INVALID", err)
 		}
@@ -243,7 +243,7 @@ func TestVerifyRunArtifactsRejectsMalformedReceiptsHeadersBinaryErrorsAndFIFOs(t
 	} {
 		t.Run(bad.name, func(t *testing.T) {
 			res := map[string]any{"output_artifacts": []any{bad.entry}}
-			_, _, err := verifyRunArtifactsWithFetcher(t.Context(), contract.Operation{Result: &res}, []string{"out.bin"}, t.TempDir(), false, true, nil)
+			_, _, err := verifyRunArtifactsWithOptions(t.Context(), contract.Operation{Result: &res}, []string{"out.bin"}, t.TempDir(), false, true, nil)
 			if err == nil || !strings.Contains(err.Error(), "SW_RUN_ARTIFACT_INVALID") {
 				t.Fatalf("%s err = %v, want SW_RUN_ARTIFACT_INVALID", bad.name, err)
 			}

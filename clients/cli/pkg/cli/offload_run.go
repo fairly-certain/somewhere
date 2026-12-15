@@ -261,7 +261,7 @@ func executeOffloadRun(cmd *cobra.Command, daemon daemonPaths, r runner.Runner, 
 					return offloadRunResult{}, clierror.New("SW_RUN_ARTIFACT_MISSING", "cannot create artifact destination directory").WithCause(err)
 				}
 			}
-			_, digestOnly, err := verifyRunArtifactsWithFetcher(cmd.Context(), settled, p.artifacts, dest, false, true, access.client.openOffloadArtifact)
+			_, digestOnly, err := verifyRunArtifactsWithOptions(cmd.Context(), settled, p.artifacts, dest, false, true, access.client.openOffloadArtifact)
 			if err != nil {
 				return offloadRunResult{}, err
 			}

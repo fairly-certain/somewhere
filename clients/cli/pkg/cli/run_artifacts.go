@@ -409,11 +409,11 @@ func parseStrictArtifactSize(raw any) (int64, error) {
 //   - For local in-place runs (localInplace), every declared artifact must exist
 //     as a readable regular file inside baseDir without traversal.
 func verifyRunArtifacts(settled contract.Operation, declared []string, baseDir string, localInplace bool) ([]string, error) {
-	verified, _, err := verifyRunArtifactsWithFetcher(context.Background(), settled, declared, baseDir, localInplace, false, nil)
+	verified, _, err := verifyRunArtifactsWithOptions(context.Background(), settled, declared, baseDir, localInplace, false, nil)
 	return verified, err
 }
 
-func verifyRunArtifactsWithFetcher(ctx context.Context, settled contract.Operation, declared []string, baseDir string, localInplace, allowDigestOnly bool, fetch artifactStreamFetcher) ([]string, []string, error) {
+func verifyRunArtifactsWithOptions(ctx context.Context, settled contract.Operation, declared []string, baseDir string, localInplace, allowDigestOnly bool, fetch artifactStreamFetcher) ([]string, []string, error) {
 	allowed := make(map[string]bool, len(declared))
 	cleanDeclared := make([]string, 0, len(declared))
 	for _, d := range declared {

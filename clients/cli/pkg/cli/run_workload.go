@@ -620,7 +620,7 @@ func dispatchDurableOffloadRun(
 	}
 
 	artifactBase := cmpOr(def.projectRoot, workDir)
-	verified, _, err := verifyRunArtifactsWithFetcher(cmd.Context(), settled, def.artifacts, artifactBase, localInplace, false, access.client.openOffloadArtifact)
+	verified, _, err := verifyRunArtifactsWithOptions(cmd.Context(), settled, def.artifacts, artifactBase, localInplace, false, access.client.openOffloadArtifact)
 	if err != nil {
 		return printRefusal(cmd, options.format, err)
 	}
