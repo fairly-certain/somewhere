@@ -986,7 +986,23 @@ fn v2_session_relays_all_transfer_and_cas_methods_end_to_end() {
         .unwrap();
     assert!(aborted.removed);
 
-    // 3. cas.manifest + cas.missing + cas.put + cas.apply
+    // 3. cas.manifest refuses symlink src/escape in work, then succeeds after removing it
+    let symlink_err = client
+        .invoke(
+            &CasManifestReq {
+                root: root.clone(),
+                max_entries: 100,
+                chunk_size: 4096,
+            },
+            WAIT,
+        )
+        .unwrap_err();
+    assert!(
+        format!("{symlink_err:?}").contains("unsupported_entry"),
+        "expected symlink refusal in cas.manifest, got {symlink_err:?}"
+    );
+    std::fs::remove_file(agent.base.join("work/src/escape")).unwrap();
+
     let manifest = client
         .invoke(
             &CasManifestReq {

@@ -743,12 +743,12 @@
     "derivations": {
       "lease 0": {
         "a bare machine": "ws:int-9313#~",
-        "a bare machine and its instance": "ws:int-9313#~",
-        "a blank machine": "ws:  #~",
+        "a bare machine and its instance": "ws:apple/int-9313#~",
+        "a blank machine": null,
         "a machine that is a number": null,
         "a padded machine": "ws:  int-9313\t#~",
         "a repository outside the stack": "ws:int-9313#~",
-        "an empty machine": "ws:#~",
+        "an empty machine": null,
         "an odd machine": "ws:a/b c#:%20#~",
         "an unknown member": "ws:int-9313#~",
         "array": null,
