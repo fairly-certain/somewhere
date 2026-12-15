@@ -697,6 +697,7 @@ sw_kernel_types::KeyedLatest: impl<K: Ord + Clone, V: Clone + PartialEq> KeyedLa
 sw_kernel_types::KeyedLatest: impl<K: Ord + Clone, V: Clone + PartialEq> KeyedLatest<K, V> :: fn normalize_sources(&mut self, mut map_source: impl FnMut(&str) -> Option<String>, mut rekey_row: impl FnMut(&K, &mut V, &str) -> Option<K>) -> bool
 sw_kernel_types::KeyedLatest: impl<K: Ord + Clone, V: Clone + PartialEq> KeyedLatest<K, V> :: fn rebuild_index(&mut self, extract: impl Fn(&V) -> Option<String>)
 sw_kernel_types::KeyedLatest: impl<K: Ord + Clone, V: Clone + PartialEq> KeyedLatest<K, V> :: fn replace(&mut self, read: SourceRead<K, V>, written: Seq, began: Option<Seq>)
+sw_kernel_types::KeyedLatest: impl<K: Ord + Clone, V: Clone + PartialEq> KeyedLatest<K, V> :: fn replace_batch(&mut self, reads: Vec<SourceRead<K, V>>, written: Seq, began: Option<Seq>)
 sw_kernel_types::KeyedLatest: impl<K: Ord + Clone, V: Clone + PartialEq> KeyedLatest<K, V> :: fn retain_newest(&mut self, max_rows: usize) -> usize
 sw_kernel_types::KeyedLatest: impl<K: Ord + Clone, V: Clone + PartialEq> KeyedLatest<K, V> :: fn retire_where(&mut self, mut drop_row: impl FnMut(&K, &Latest<V>) -> bool, mut drop_empty_source: impl FnMut(&str) -> bool) -> usize
 sw_kernel_types::KeyedLatest: impl<K: Ord + Clone, V: Clone + PartialEq> KeyedLatest<K, V> :: fn rows(&self, now: Timestamp) -> Vec<(&K, &Latest<V>, Freshness)>
