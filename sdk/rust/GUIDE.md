@@ -182,6 +182,15 @@ answer came.
 
 A request to a name you did not declare fails in the SDK before anything is sent.
 
+### Streaming transfers
+
+Buffered `net.http(...)` exchanges keep a strict in-memory `request.limit` cap (default 4 MiB) and fail with `SW_BROKER_BODY_LIMIT` when exceeded. For large file transfers, stream bytes in O(1) memory through `sw-broker`:
+
+- `Request::upload_file(path)` and `Request::upload_range(path, offset, len)` stream file bytes directly to the broker without buffering the full payload in memory.
+- `Request::download_to(path)` and `Request::download_bounded(path, max_bytes, expected_sha256)` stream bounded responses onto disk with optional digest verification.
+- `net.http_stream(name, request)` returns a `StreamResponse` (`next_chunk()` / `write_to(sink, max_bytes)`), and `net.download_into(name, request, sink, max_bytes)` streams straight into any `AsyncWrite` sink while enforcing `SW_BROKER_BODY_LIMIT`.
+- Advertise `binary_stream: true` in `TransferCapabilities` only when bytes genuinely stream over the broker or native channel, never on an exec-fallback or buffered adapter.
+
 ## conform.yaml
 
 | Member | Meaning |
@@ -210,6 +219,7 @@ not declare what it needs. The run passes when no part failed or was skipped.
 | `lookup_after_restart` | A new instance, in a new process, finds the first one's writes | Memory in the process, or another instance's machines |
 | `capture_and_restore` | Capture, restore into a new machine and in place, retire, and another instance's capture refused | No instance label on captures, or a retired capture still restorable |
 | `run_command` | An exit status is an answer, a stopped machine runs nothing, a run's lookup is never absent | A non-zero exit returned as an error |
+| `file_transfer` | Capability truthfulness (`binary_stream`), unsafe-path refusal, stopped-machine `NotRunning`, and staged round-trip SHA-256 integrity | Claiming `binary_stream: true` on a fallback adapter, accepting `..`/symlink escapes, or mutating a target on digest mismatch |
 | `broker_channel` | A machine made with a broker channel keeps it | Only for a kind whose constraints take a channel |
 | `readiness` | The steps are the manifest's, each answers, and an unknown step is refused | A check that panics or never answers |
 | `killed_mid_call` | For each write, the process is killed after each of its exchanges; the lookup then answers completed, or absent with proof and the write asked again leaves one result | A write that is not idempotent by its key, or a lookup from memory |

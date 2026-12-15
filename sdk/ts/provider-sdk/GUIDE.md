@@ -44,3 +44,14 @@ Rules that keep them safe:
 - Probe on every path that is about to report `state=running` from a live upstream answer: a fresh create, a start (also when the machine was already running), a restore, and a retry that finds its machine by attempt key. Only a receipt re-read from the upstream operations ledger is reported as stored, without a probe. Never probe for `stop`.
 - Run the probe outside any `catch` that tolerates a failed pre-create read. A failed probe is an unknown outcome and must never fall through to a second create.
 - The cache is an in-process optimisation. `lookup` must still query the upstream, because the process is restarted between calls in conformance tests.
+
+## File transfers
+
+Every compute provider that declares `"run"` must expose a `FileTransfer` adapter so `sw machine cp`, `sw fs sync`, `sw transfer`, and `sw artifacts` work reliably and within bounded memory:
+
+1. Set `fileTransfer: true` in `describe` and assign `readonly fileTransfer: FileTransfer` on your `ComputeInstance`.
+2. Choose the right adapter from `@somewhere/provider-sdk`:
+   - **`createBrokerStreamFileTransfer`** (preferred when the upstream API supports binary file upload/download): streams file bytes directly through `setup.net` (`requestStream`, `downloadInto`, `uploadFrom`) via `sw-broker`, advertises `binary_stream: true`, and falls back cleanly when needed.
+   - **`createExecFallbackFileTransfer`** (when the upstream only exposes guest exec): runs generation-bound chunked transfers with SHA-256 verification and honestly advertises `binary_stream: false`.
+3. Never call raw `fetch(...)` (enforced by `no-raw-fetch-in-providers`) and never advertise `binary_stream: true` on an exec-fallback or buffered `broker.request` path (enforced by `TestComputeProviderFileTransferContract` and `Line::FileTransfer` in `sw provider conform`). Buffered requests stay bounded by `SW_BROKER_BODY_LIMIT`.
+4. Never store file payload bytes in receipts, logs, or in-process caches. Verify your adapter with `sw provider conform .` (`file_transfer` checks capability truthfulness, unsafe-path refusal, stopped-machine `NotRunning`, and staged round-trip SHA-256 integrity).

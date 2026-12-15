@@ -80,8 +80,20 @@ sw exec --timeout 90 boat-small/app-check -- curl -sS -o /dev/null -w '%{http_co
 sw exec boat-small/app-check --script ./setup.sh
 
 # Copy files in either direction with SHA-256 verification across any provider
+# (--resume continues interrupted downloads; --no-network forbids direct/rendezvous network routes)
 sw machine cp ./archive.tar.gz boat-small/app-check:/tmp/archive.tar.gz
-sw machine cp boat-small/app-check:/tmp/artifact.apk ./artifact.apk
+sw machine cp boat-small/app-check:/tmp/artifact.apk ./artifact.apk --resume
+sw machine cp boat-small/builder:/tmp/out.bin apple/runner:/tmp/out.bin
+
+# Sync directories incrementally (push, pull, two-way, or dry-run --plan)
+sw fs sync ./src boat-small/app-check:src --incremental
+sw fs sync ./out boat-small/app-check:out --pull --plan
+sw fs sync ./work boat-small/app-check:work --two-way --conflict=keep_both
+
+# Inspect/resume/abort tracked transfers and publish/materialize durable Context artifacts
+sw transfer list
+sw artifacts publish boat-small/builder:dist/app.bin
+sw artifacts materialize <artifact_id> apple/runner:dist/app.bin
 ```
 
 For multi-service remote sandboxes, a single-port ingress proxy (for example port `30000`) routes frontend and API paths through remote edge HTTPS with HTTP/2 + gzip, avoiding multi-sandbox identity clashes and direct-port firewall blocks.
@@ -239,9 +251,10 @@ Use this end-to-end checklist when building an external Bundle Protocol 2 comput
    - Define the provider via `defineComputeProvider` (`verbs`, inline draft 2019-09 `configSchema` without `$ref`, `describe.constraints`, every outbound HTTPS or Unix target in `describe.destinations`, and `economics(cx)` reporting `billing_model`, `hourly_rate_usd`, and live quotas).
    - Send all outbound traffic through `setup.net.http(...)` or `setup.net.createBrokerFetch(...)` (bundles run in a network-isolated sandbox without ambient environment secrets), forward `cx.key` as the upstream idempotency key on every write, and resolve `lookup(cx, attempted)` from upstream state rather than in-process memory.
    - Reuse `@somewhere/provider-sdk`'s exec-hardening primitives (`ExecConcurrencyGuard`, `waitForExecReady`, `stageStdinVerified`, `buildStagedScriptRunCommand`, `runDetachedWithDrain`, and `EventualConsistencyCache`) so `allocate`/`start`/`restore` verify `/bin/true` readiness before reporting `running` and large or long-running `run` commands do not truncate or stall.
+   - When the provider serves `"run"`, declare `describe.fileTransfer: true` and wire a `FileTransfer` adapter on the instance (`createBrokerStreamFileTransfer` over `setup.net` streaming when the upstream API exposes binary file endpoints, or `createExecFallbackFileTransfer` for exec-only providers). Never advertise `binary_stream: true` unless bytes actually stream through `sw-broker` (`requestStream` / `downloadInto` / `uploadFrom`), and never call raw `fetch(...)` inside provider source files.
 3. **Configure `conform.yaml` and pass `sw provider conform`**:
    - Declare `configuration` (plus optional `spec`, `seeded`, `no_partial`, brokered `credentials` environment-variable mappings, and test `roots`) in `conform.yaml`.
-   - Run `sw provider conform <dir>`: builds the bundle executable, writes `manifest.json` and `schemas.json`, and runs `sw-conform` with pipe/broker fault injection and process restarts, recording `target/sw-conform/report.json`.
+   - Run `sw provider conform <dir>`: builds the bundle executable, writes `manifest.json` and `schemas.json`, and runs `sw-conform` (including `Line::FileTransfer` capability truthfulness, unsafe-path refusal, stopped-machine `NotRunning`, and round-trip integrity) with pipe/broker fault injection and process restarts, recording `target/sw-conform/report.json`.
 4. **Wire cross-lane CLI registration** (required for in-tree providers under `providers/compute/<kind>/` and enforced in `make smoke` by [`wiring_test.go`](../../tools/internal/checktier/wiring_test.go)):
    - Add `<kind>` to `defaultMachineUsername` in [`clients/cli/pkg/cli/machine.go`](../../clients/cli/pkg/cli/machine.go) (and to `isLocalComputeProvider` when `residency: "local"` and allocatable).
    - An out-of-tree kind needs no CLI change: `sw machine inspect` shows its user as `-`, and `sw` builds no SSH target for it, rather than guess a user.

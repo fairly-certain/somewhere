@@ -142,6 +142,14 @@ If local Firecracker socket access fails, compare `id` with `getent group sw-adm
 Configured membership missing from `id` means a stale login. Pause VM work and ask for a fresh login or agent session.
 Do not bypass it with `sudo`, `newgrp`, `sg`, or another host unless explicitly instructed.
 
+## File, directory & artifact transfers
+
+All file copies, directory syncs, and Context-owned artifacts follow one streaming, generation-bound transfer contract across local and remote providers:
+
+- **CLI surfaces:** Use `sw machine cp <src> <dst>` (supports `--resume`, `--no-network`, and cross-host `machine-a:/path` -> `machine-b:/path`), `sw fs sync <src> <target> [--incremental] [--pull | --two-way] [--plan] [--conflict=keep_both|fail|prefer_local|prefer_remote]`, `sw transfer <inspect|list|resume|abort>`, and `sw artifacts <publish|materialize|list|retire>`.
+- **Provider contract:** Every `"run"`-capable compute provider must declare `describe.fileTransfer: true` and expose a `FileTransfer` adapter (`createBrokerStreamFileTransfer` over `setup.net` / `sw-broker` when the upstream API supports binary files, falling back to `createExecFallbackFileTransfer` for exec-only providers). Never claim `binary_stream: true` on an exec-fallback or buffered adapter. Enforced by `TestComputeProviderFileTransferContract` (`tools/internal/checktier/provider_ratchets_test.go`) and `Line::FileTransfer` in `sw provider conform`.
+- **Streaming & isolation hygiene:** Never bypass `sw-broker` with raw `fetch(...)` in compute providers (`lint/ast-grep/no-raw-fetch-in-providers.yml`), never buffer whole file payloads with `os.ReadFile(...)` in streaming transfer CLI paths (`lint/ast-grep/no-readfile-in-transfer-cli.yml`), honour `SW_BROKER_BODY_LIMIT`, and never store file payload bytes in SQLite, event logs, or transcripts. Cross-host transfers route through `DaemonId` federation or private object-store rendezvous.
+
 ## Screen-Share & `plugged-in-seat` Wire Contract
 
 `swd` relays Seat Wire Protocol v2 screen-share offers and viewer-preparation IPC requests for `plugged-in-seat` (`daemon/swd/src/serve/devices/sanitize*.rs` and `devices_screen/start.rs`). Keep these invariants aligned with `plugged-in`:

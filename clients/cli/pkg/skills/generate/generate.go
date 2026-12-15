@@ -744,7 +744,8 @@ func (s skill) render(split bool) map[string][]byte {
 			"with the same leases, Views, and audit trail in one step without manual JSON or View pagination:\n\n" +
 			"- Inspect fleet: `sw ls` (or `sw status`).\n" +
 			"- Project lifecycle: `sw up --plan`, `sw up [--provider <instance>]`, `sw exec <target> -- <cmd>`, `sw down`.\n" +
-			"- Ad-hoc temporary machine: `sw machine create <name> --instance <profile>`, `sw machine sync-repo <target> .`, `sw exec <target> -- <cmd>`, `sw machine destroy <target> --yes --force`.\n\n")
+			"- Ad-hoc temporary machine: `sw machine create <name> --instance <profile>`, `sw machine sync-repo <target> .`, `sw exec <target> -- <cmd>`, `sw machine destroy <target> --yes --force`.\n" +
+			"- File, directory, and artifact transfers: `sw machine cp <src> <dst> [--resume] [--no-network]`, `sw fs sync <src> <target> [--incremental] [--pull | --two-way] [--plan]`, `sw transfer <inspect|list|resume|abort>`, and `sw artifacts <publish|materialize|list|retire>`.\n\n")
 	default:
 		b.WriteString("## How to act\n\n" +
 			"Prefer the thin `sw` CLI commands when one matches the task (for example `sw provider list`,\n" +

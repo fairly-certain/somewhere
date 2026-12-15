@@ -82,6 +82,9 @@ func TestProviderNewWritesAKindPinnedToTheCheckoutsCommit(t *testing.T) {
 	if !strings.Contains(string(main), "pub struct AcmeCloud") || !strings.Contains(string(main), "sw_sdk::main!(AcmeCloud);") {
 		t.Fatalf("src/main.rs:\n%s", main)
 	}
+	if !strings.Contains(string(main), "http_stream") || !strings.Contains(string(main), "file_transfer") {
+		t.Fatalf("src/main.rs lacks streaming file_transfer guidance:\n%s", main)
+	}
 	for _, name := range []string{"Cargo.lock", "conform.yaml", "GUIDE.md"} {
 		if _, err := os.Stat(filepath.Join(dir, name)); err != nil {
 			t.Fatalf("%s: %v", name, err)
@@ -142,6 +145,15 @@ func TestProviderNewTypeScriptWritesScaffoldAndTargetResolves(t *testing.T) {
 		}
 	}
 	assertProviderPackageWiring(t, dir, "boat-cloud", "@somewhere/provider-sdk")
+	providerSrc, err := os.ReadFile(filepath.Join(dir, "src", "provider.ts")) // #nosec G304 -- written by the test.
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"describe.fileTransfer: true", "createBrokerStreamFileTransfer", "createExecFallbackFileTransfer", "Line::FileTransfer"} {
+		if !strings.Contains(string(providerSrc), want) {
+			t.Fatalf("src/provider.ts lacks FileTransfer guidance %q:\n%s", want, providerSrc)
+		}
+	}
 	var parsed struct {
 		DevDependencies map[string]string `json:"devDependencies"`
 	}
