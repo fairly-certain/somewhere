@@ -377,7 +377,10 @@ func uploadVerifiedFileFromDiskViaDaemonExec(ctx context.Context, access daemonA
 						execReq.Stdin = encodedChunk
 					}
 
-					res, err := runDaemonExec(stageCtx, access, execReq)
+					// Run each already-dispatched chunk under parent ctx (not stageCtx) so an
+					// in-flight guest script finishes writing its stage file before cleanupStaging
+					// removes it; stageCtx stops workers from starting further chunks.
+					res, err := runDaemonExec(ctx, access, execReq)
 					if err != nil {
 						lastErr = err
 						if !isRetryableTransferError(err) {
@@ -674,7 +677,10 @@ func uploadVerifiedPayloadViaDaemonExec(
 					execReq.Stdin = encodedChunk
 				}
 
-				res, err := runDaemonExec(stageCtx, access, execReq)
+				// Run each already-dispatched chunk under parent ctx (not stageCtx) so an
+				// in-flight guest script finishes writing its stage file before cleanupStaging
+				// removes it; stageCtx stops workers from starting further chunks.
+				res, err := runDaemonExec(ctx, access, execReq)
 				if err != nil {
 					recordErr(err)
 					return
