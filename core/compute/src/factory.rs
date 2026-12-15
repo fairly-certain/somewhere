@@ -19,6 +19,7 @@ use crate::error::ProviderError;
 use crate::faults::Faults;
 use crate::file_transfer::FileTransfer;
 use crate::file_transfer_fallback::ExecutorTransferFallback;
+use crate::guest_cas::GuestCas;
 use crate::identity::{Constraints, IdleAction, InstanceId, ProviderKind};
 use crate::pressure::HostPressureSource;
 use crate::preview::Preview;
@@ -133,6 +134,8 @@ pub struct Instance {
     /// Verified file transfer calls in a running machine, when the kind has a native channel
     /// for them. [`Instance::file_transfer`] falls back to the executor without one.
     pub file_transfer: Option<Arc<dyn FileTransfer>>,
+    /// Content-addressed incremental tree sync over a guest companion, when supported.
+    pub guest_cas: Option<Arc<dyn GuestCas>>,
     /// The checks and capacity of the host the instance runs on, when it reports them.
     pub host: Option<Arc<dyn HostReport>>,
     /// Live local host load, memory, and heavy-job pressure source (local instances only).
@@ -189,6 +192,7 @@ impl Instance {
             executor: None,
             workspace_fs: None,
             file_transfer: None,
+            guest_cas: None,
             host: None,
             host_pressure: None,
             ready: None,
@@ -228,6 +232,7 @@ impl fmt::Debug for Instance {
             .field("executor", &self.executor.is_some())
             .field("workspace_fs", &self.workspace_fs.is_some())
             .field("file_transfer", &self.file_transfer.is_some())
+            .field("guest_cas", &self.guest_cas.is_some())
             .field("host", &self.host.is_some())
             .field("ready", &self.ready.is_some())
             .field("faults", &self.faults.is_some())

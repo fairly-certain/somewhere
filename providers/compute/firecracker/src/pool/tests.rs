@@ -204,6 +204,9 @@ pub(super) fn read_call(
 pub(super) fn total(outcome: Outcome<ReadResponse>) -> u64 {
     match outcome {
         Outcome::Reply(reply) => reply.total_bytes,
+        Outcome::GuestFailure { code, message } => {
+            panic!("the call failed on guest: {code}: {message}")
+        }
         Outcome::Fallback => panic!("the call fell back"),
     }
 }

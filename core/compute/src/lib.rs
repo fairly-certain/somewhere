@@ -46,6 +46,7 @@ pub mod faults;
 pub mod file_transfer;
 mod file_transfer_fallback;
 mod file_transfer_fallback_scripts;
+pub mod guest_cas;
 mod identity;
 pub mod offload_artifacts;
 mod pressure;
@@ -83,6 +84,12 @@ pub use file_transfer::{
     validate_transfer_path,
 };
 pub use file_transfer_fallback::ExecutorTransferFallback;
+pub use guest_cas::{
+    CasConflictPolicy, DEFAULT_CAS_CHUNK_BYTES, GuestCas, GuestCasApplyFile, GuestCasApplyReply,
+    GuestCasApplyRequest, GuestCasConflict, GuestCasDeleteEntry, GuestCasManifestEntry,
+    GuestCasManifestReply, GuestCasManifestRequest, GuestCasMissingReply, GuestCasMissingRequest,
+    GuestCasPutReply, GuestCasPutRequest, MAX_CAS_CHUNK_BYTES,
+};
 pub use identity::{
     Action, Allocation, CloneSource, Constraints, IdleAction, InstanceId, InvalidIdentity,
     Isolation, LifecycleAction, MachineState, Persistence, Platform, Provenance, ProviderKind,

@@ -49,6 +49,7 @@ mod client;
 mod clones_cache;
 mod file_transfer;
 mod guest;
+mod guest_cas;
 mod guest_stream;
 mod guest_version;
 pub mod host;
@@ -256,13 +257,16 @@ fn build(
     ));
     instance.host = Some(host.clone());
     instance.economics = Some(host);
-    instance.workspace_fs = Some(Arc::new(workspace_fs::FirecrackerFs::new(
+    let fc_fs = Arc::new(workspace_fs::FirecrackerFs::new(
         provider.clone(),
         sw_compute::ExecutorFsFallback::new(provider.clone()).with_clock(deps.clock.clone()),
-    )));
+    ));
+    instance.workspace_fs = Some(fc_fs.clone());
     instance.file_transfer = Some(Arc::new(file_transfer::FirecrackerFileTransfer::new(
         provider.clone(),
+        fc_fs.clone(),
     )));
+    instance.guest_cas = Some(Arc::new(guest_cas::FirecrackerGuestCas::new(fc_fs)));
     instance.allocator = Some(provider.clone());
     instance.executor = Some(provider.clone());
     instance.inventory = Some(provider.clone());

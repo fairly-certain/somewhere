@@ -28,6 +28,7 @@
 )]
 
 mod allocator;
+mod file_transfer;
 mod guest;
 mod host;
 mod instance;
@@ -173,10 +174,14 @@ fn build(
         seeds_dir: parsed.seeds_dir,
         asked: Mutex::new(BTreeMap::new()),
     });
+    let guest_exec = guest::executor(config.id.clone(), tools.clone(), user);
     instance.allocator = Some(provider.clone());
     instance.inventory = Some(provider.clone());
-    instance.lifecycle = Some(provider);
-    instance.executor = Some(guest::executor(config.id.clone(), tools.clone(), user));
+    instance.lifecycle = Some(provider.clone());
+    instance.executor = Some(guest_exec.clone());
+    instance.file_transfer = Some(Arc::new(file_transfer::AppleFileTransfer::new(
+        guest_exec, provider,
+    )));
     instance.host = Some(Arc::new(host::Host { tools, image }));
     instance.economics = Some(Arc::new(sw_compute::LocalFreeEconomics::new(Some(
         "Local Apple Virtualization containers on this Mac ($0/h, bounded by host memory).".into(),

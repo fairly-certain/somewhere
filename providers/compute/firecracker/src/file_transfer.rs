@@ -6,6 +6,7 @@
 //! ranged reads, large files, staging, or guests without the companion command.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde::Deserialize;
 use sw_compute::{
@@ -13,16 +14,25 @@ use sw_compute::{
     DownloadRangeRequest, ExecChunk, Executor, ExecutorTransferFallback, FileTransfer,
     FileTransferReply, MAX_TRANSFER_CHUNK_BYTES, NetworkScope, OperationContext, ProviderError,
     ProviderRefusal, RunReply, RunRequest, StageWriteReply, StageWriteRequest,
-    TransferCapabilities, TransferFuture, TransferStatReply, TransferStatRequest, reason,
-    sha256_hex, transfer, validate_transfer_path,
+    TransferCapabilities, TransferEntryKind, TransferFuture, TransferStatReply,
+    TransferStatRequest, WorkspaceFsReply, normalize_sha256_hex, reason, sha256_hex, transfer,
+    validate_stage_id, validate_transfer_mode, validate_transfer_path,
+};
+use sw_guest_protocol::b64;
+use sw_guest_protocol::wire::{
+    MAX_GUEST_TRANSFER_CHUNK, TransferAbortReq, TransferCommitReq, TransferReadReq,
+    TransferStageWriteReq, TransferStatReq,
 };
 
+use crate::guest_cas::map_guest_problem;
 use crate::instance::Firecracker;
+use crate::workspace_fs::{FirecrackerFs, Outcome};
 
 const COMPANION_BIN: &str = "/usr/local/bin/somewhere";
 const MAX_WIRE_HEADER_BYTES: usize = 4096;
 const MAX_STDERR_BYTES: usize = 4096;
 const SEND_FILE_TIMEOUT_SECS: i64 = 120;
+const V2_TRANSFER_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(Debug, Deserialize)]
 struct SendFileHeader {
@@ -44,6 +54,7 @@ enum SendFileOutcome {
 /// Native Firecracker [`FileTransfer`] implementation.
 pub(crate) struct FirecrackerFileTransfer {
     executor: Arc<dyn Executor>,
+    fs: Option<Arc<FirecrackerFs>>,
     fallback: ExecutorTransferFallback,
 }
 
@@ -55,17 +66,68 @@ impl std::fmt::Debug for FirecrackerFileTransfer {
 }
 
 impl FirecrackerFileTransfer {
-    pub(crate) fn new(provider: Arc<Firecracker>) -> Self {
+    pub(crate) fn new(provider: Arc<Firecracker>, fs: Arc<FirecrackerFs>) -> Self {
         let executor: Arc<dyn Executor> = provider.clone();
         let inventory: Arc<dyn sw_compute::Inventory> = provider;
         let fallback = ExecutorTransferFallback::new(executor.clone()).with_inventory(inventory);
-        Self { executor, fallback }
+        Self {
+            executor,
+            fs: Some(fs),
+            fallback,
+        }
     }
 
     #[cfg(test)]
     pub(crate) fn from_executor(executor: Arc<dyn Executor>) -> Self {
         let fallback = ExecutorTransferFallback::new(executor.clone());
-        Self { executor, fallback }
+        Self {
+            executor,
+            fs: None,
+            fallback,
+        }
+    }
+
+    fn split_v2_target(clean_path: &str) -> (String, String, bool) {
+        if let Some((parent, name)) = clean_path.rsplit_once('/')
+            && clean_path.starts_with('/')
+        {
+            let root = if parent.is_empty() { "/" } else { parent };
+            (root.to_owned(), name.to_owned(), true)
+        } else {
+            (String::new(), clean_path.to_owned(), false)
+        }
+    }
+
+    async fn call_v2<M>(
+        &self,
+        machine: &str,
+        is_abs: bool,
+        req: M,
+        idempotent: bool,
+    ) -> Result<Option<FileTransferReply<M::Reply>>, ProviderError>
+    where
+        M: sw_guest_protocol::wire::Method + Send + 'static,
+        M::Reply: Send + 'static,
+    {
+        let Some(fs) = &self.fs else {
+            return Ok(None);
+        };
+        match fs
+            .over_v2(machine, req, V2_TRANSFER_TIMEOUT, idempotent)
+            .await?
+        {
+            WorkspaceFsReply::NotRunning(state) => Ok(Some(FileTransferReply::NotRunning(state))),
+            WorkspaceFsReply::Ok(Outcome::Reply(reply)) => Ok(Some(FileTransferReply::Ok(reply))),
+            WorkspaceFsReply::Ok(Outcome::GuestFailure { code, .. })
+                if is_abs && matches!(code.as_str(), "escape_refused" | "root_not_found") =>
+            {
+                Ok(None)
+            }
+            WorkspaceFsReply::Ok(Outcome::GuestFailure { code, message }) => {
+                Err(map_guest_problem(machine, &code, message))
+            }
+            WorkspaceFsReply::Ok(Outcome::Fallback) => Ok(None),
+        }
     }
 
     async fn try_native_send_file(
@@ -294,7 +356,32 @@ impl FileTransfer for FirecrackerFileTransfer {
         op: &'a OperationContext,
         request: TransferStatRequest,
     ) -> TransferFuture<'a, TransferStatReply> {
-        self.fallback.stat_file(op, request)
+        Box::pin(async move {
+            let clean = validate_transfer_path(&request.path, &request.machine)?;
+            let (root, rel, is_abs) = Self::split_v2_target(&clean);
+            if let Some(reply) = self
+                .call_v2(
+                    &request.machine,
+                    is_abs,
+                    TransferStatReq { root, path: rel },
+                    true,
+                )
+                .await?
+            {
+                return Ok(reply.map(|r| TransferStatReply {
+                    exists: r.exists,
+                    kind: r.kind.as_deref().map(|k| match k {
+                        "regular" | "file" => TransferEntryKind::Regular,
+                        "directory" => TransferEntryKind::Directory,
+                        _ => TransferEntryKind::Other,
+                    }),
+                    size: r.size,
+                    sha256: r.sha256,
+                    mode: r.mode,
+                }));
+            }
+            self.fallback.stat_file(op, request).await
+        })
     }
 
     fn download_range<'a>(
@@ -305,6 +392,48 @@ impl FileTransfer for FirecrackerFileTransfer {
         Box::pin(async move {
             let clean = validate_transfer_path(&request.path, &request.machine)?;
             let want = request.length.min(MAX_TRANSFER_CHUNK_BYTES);
+            if want > 0 && want as usize <= MAX_GUEST_TRANSFER_CHUNK {
+                let (root, rel, is_abs) = Self::split_v2_target(&clean);
+                if let Some(reply) = self
+                    .call_v2(
+                        &request.machine,
+                        is_abs,
+                        TransferReadReq {
+                            root,
+                            path: rel,
+                            offset: request.offset,
+                            length: want,
+                        },
+                        true,
+                    )
+                    .await?
+                {
+                    return match reply {
+                        FileTransferReply::NotRunning(s) => Ok(FileTransferReply::NotRunning(s)),
+                        FileTransferReply::Ok(r) => {
+                            let data =
+                                b64::decode(&r.data_b64).ok_or_else(|| ProviderError::Failed {
+                                    reason: transfer::reason::SW_TRANSFER_INTEGRITY,
+                                    message: "guest transfer.read returned invalid base64".into(),
+                                })?;
+                            let got_sha = sha256_hex(&data);
+                            if got_sha != r.chunk_sha256 {
+                                return Err(ProviderError::Failed {
+                                    reason: transfer::reason::SW_TRANSFER_INTEGRITY,
+                                    message: "guest transfer.read chunk SHA-256 mismatch".into(),
+                                });
+                            }
+                            Ok(FileTransferReply::Ok(DownloadRangeReply {
+                                data,
+                                offset: r.offset,
+                                total_size: r.total_size,
+                                eof: r.eof,
+                                chunk_sha256: got_sha,
+                            }))
+                        }
+                    };
+                }
+            }
             if request.offset == 0 && want > 0 {
                 match self
                     .try_native_send_file(op, &request.machine, &clean, want)
@@ -335,7 +464,34 @@ impl FileTransfer for FirecrackerFileTransfer {
         op: &'a OperationContext,
         request: StageWriteRequest,
     ) -> TransferFuture<'a, StageWriteReply> {
-        self.fallback.stage_write_range(op, request)
+        Box::pin(async move {
+            let clean = validate_transfer_path(&request.path, &request.machine)?;
+            let stage_id = validate_stage_id(&request.stage_id, &request.machine)?.to_owned();
+            if request.data.len() <= MAX_GUEST_TRANSFER_CHUNK {
+                let (root, rel, is_abs) = Self::split_v2_target(&clean);
+                if let Some(reply) = self
+                    .call_v2(
+                        &request.machine,
+                        is_abs,
+                        TransferStageWriteReq {
+                            root,
+                            path: rel,
+                            stage_id,
+                            offset: request.offset,
+                            data_b64: b64::encode(&request.data),
+                        },
+                        false,
+                    )
+                    .await?
+                {
+                    return Ok(reply.map(|r| StageWriteReply {
+                        bytes_written: r.bytes_written,
+                        chunk_sha256: r.chunk_sha256,
+                    }));
+                }
+            }
+            self.fallback.stage_write_range(op, request).await
+        })
     }
 
     fn commit_staged_file<'a>(
@@ -343,7 +499,36 @@ impl FileTransfer for FirecrackerFileTransfer {
         op: &'a OperationContext,
         request: CommitStagedRequest,
     ) -> TransferFuture<'a, CommitStagedReply> {
-        self.fallback.commit_staged_file(op, request)
+        Box::pin(async move {
+            let clean = validate_transfer_path(&request.path, &request.machine)?;
+            let stage_id = validate_stage_id(&request.stage_id, &request.machine)?.to_owned();
+            let expected_sha256 = normalize_sha256_hex(&request.expected_sha256, &request.machine)?;
+            let mode = validate_transfer_mode(request.mode, &request.machine)?;
+            let (root, rel, is_abs) = Self::split_v2_target(&clean);
+            if let Some(reply) = self
+                .call_v2(
+                    &request.machine,
+                    is_abs,
+                    TransferCommitReq {
+                        root,
+                        path: rel,
+                        stage_id,
+                        expected_size: request.expected_size,
+                        expected_sha256,
+                        mode,
+                    },
+                    false,
+                )
+                .await?
+            {
+                return Ok(reply.map(|r| CommitStagedReply {
+                    size: r.size,
+                    sha256: r.sha256,
+                    mode: r.mode,
+                }));
+            }
+            self.fallback.commit_staged_file(op, request).await
+        })
     }
 
     fn abort_staged_file<'a>(
@@ -351,7 +536,27 @@ impl FileTransfer for FirecrackerFileTransfer {
         op: &'a OperationContext,
         request: AbortStagedRequest,
     ) -> TransferFuture<'a, ()> {
-        self.fallback.abort_staged_file(op, request)
+        Box::pin(async move {
+            let clean = validate_transfer_path(&request.path, &request.machine)?;
+            let stage_id = validate_stage_id(&request.stage_id, &request.machine)?.to_owned();
+            let (root, rel, is_abs) = Self::split_v2_target(&clean);
+            if let Some(reply) = self
+                .call_v2(
+                    &request.machine,
+                    is_abs,
+                    TransferAbortReq {
+                        root,
+                        path: rel,
+                        stage_id,
+                    },
+                    true,
+                )
+                .await?
+            {
+                return Ok(reply.map(|_| ()));
+            }
+            self.fallback.abort_staged_file(op, request).await
+        })
     }
 }
 

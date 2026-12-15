@@ -62,6 +62,11 @@ pub(crate) struct Target {
 #[derive(Debug)]
 pub(crate) enum Outcome<T> {
     Reply(T),
+    /// The guest returned a typed failure code/message for the call.
+    GuestFailure {
+        code: String,
+        message: String,
+    },
     /// Not over v2: the executor fallback serves the call. Nothing was sent.
     Fallback,
 }
@@ -133,10 +138,10 @@ fn invoke_on_lease<M: Method>(
         Err(CallError::Failure(f)) if f.code == "unknown_method" => {
             Ok(InvokeResult::Outcome(Outcome::Fallback))
         }
-        Err(CallError::Failure(f)) => Err(ProviderError::Failed {
-            reason: reason::SW_PROVIDER_FAILED,
-            message: format!("{} in {name}: {}: {}", M::NAME, f.code, f.message),
-        }),
+        Err(CallError::Failure(f)) => Ok(InvokeResult::Outcome(Outcome::GuestFailure {
+            code: f.code,
+            message: f.message,
+        })),
         Err(CallError::Timeout) => Err(ProviderError::Failed {
             reason: reason::SW_PROVIDER_TIMEOUT,
             message: format!("{} in {name} timed out after {timeout:?}", M::NAME),
@@ -298,7 +303,7 @@ impl FirecrackerFs {
     /// live-probes systemd and vsock in `sw-machined`). If the warm session is absent, evicted,
     /// closed, or drops mid-call, the cached `Target` is invalidated and this falls back to
     /// `locate()` + `exchange_attempts()` within the caller's remaining deadline.
-    async fn over_v2<M>(
+    pub(crate) async fn over_v2<M>(
         &self,
         machine: &str,
         mut request: M,
@@ -434,6 +439,12 @@ macro_rules! served {
                 WorkspaceFsReply::NotRunning(state) => Ok(WorkspaceFsReply::NotRunning(state)),
                 WorkspaceFsReply::Ok(Outcome::Reply(reply)) => {
                     Ok(WorkspaceFsReply::Ok($reply(reply)))
+                }
+                WorkspaceFsReply::Ok(Outcome::GuestFailure { code, message }) => {
+                    Err(ProviderError::Failed {
+                        reason: reason::SW_PROVIDER_FAILED,
+                        message: format!("in {}: {code}: {message}", $request.machine),
+                    })
                 }
                 WorkspaceFsReply::Ok(Outcome::Fallback) => {
                     $self.fallback.$method($op, $request).await
