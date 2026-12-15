@@ -5,7 +5,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use sw_kernel::replica::{ReplicaFold, Restored};
 use sw_kernel::{Body, Code, EffectError};
 
-use super::{Position, Proxied, Replica, ReplicaArtifacts, Staged, artifacts, reason, refused};
+use super::{
+    AuthorityEpoch, EntryEpoch, Position, Proxied, Replica, ReplicaArtifacts, Staged, artifacts,
+    reason, refused,
+};
 use crate::wire::SnapshotPage;
 
 impl Replica {
@@ -19,9 +22,10 @@ impl Replica {
         heartbeat: &str,
     ) -> Result<bool, EffectError> {
         self.check(&page.origin, me)?;
-        if page.epoch < self.epoch {
+        let page_epoch = AuthorityEpoch(page.epoch);
+        if page_epoch < self.authority_epoch {
             self.position = Position::Unplaced;
-            return Err(self.stale("a snapshot", self.epoch, page.epoch));
+            return Err(self.stale("a snapshot", self.authority_epoch.get(), page_epoch.get()));
         }
         if page.seq < self.high_water_seq {
             self.position = Position::Unplaced;
@@ -43,7 +47,7 @@ impl Replica {
         let mut staged = match std::mem::replace(&mut self.position, Position::Unplaced) {
             _ if page.offset == 0 => Box::new(Staged {
                 seq: page.seq,
-                epoch: page.epoch,
+                epoch: page_epoch,
                 total: page.total,
                 next: 0,
                 fold: empty.emptied(),
@@ -56,7 +60,7 @@ impl Replica {
             }),
             Position::Snapshotting(staged)
                 if staged.seq == page.seq
-                    && staged.epoch == page.epoch
+                    && staged.epoch == page_epoch
                     && staged.total == page.total
                     && staged.next == page.offset =>
             {
@@ -114,14 +118,17 @@ impl Replica {
                     ),
                 ));
             }
-            if frame.epoch > page.epoch {
+            if EntryEpoch(frame.epoch).is_after_live_page(page_epoch) {
                 self.position = Position::Unplaced;
                 return Err(refused(
                     Code::StaleGeneration,
                     reason::SW_REPLICA_GENERATION,
                     format!(
                         "{} sent snapshot entry {} at epoch {}, above snapshot epoch {}; nothing was kept",
-                        self.origin, frame.seq, frame.epoch, page.epoch
+                        self.origin,
+                        frame.seq,
+                        frame.epoch,
+                        page_epoch.get()
                     ),
                 ));
             }
@@ -189,8 +196,12 @@ impl Replica {
             self.owned_resources = owned_resources;
         }
         self.heartbeat_at = heartbeat_at.or(self.heartbeat_at);
-        self.epoch = self.epoch.max(epoch);
-        self.cursor_epoch = Some(self.cursor_epoch.map_or(epoch, |prev| prev.max(epoch)));
+        self.authority_epoch = self.authority_epoch.max(epoch);
+        let snap_cursor_epoch = epoch.as_snapshot_cursor_epoch();
+        self.cursor_epoch = Some(
+            self.cursor_epoch
+                .map_or(snap_cursor_epoch, |prev| prev.max(snap_cursor_epoch)),
+        );
         self.high_water_seq = self.high_water_seq.max(seq);
         self.build = Some(page.build);
         self.position = Position::Following { seq };

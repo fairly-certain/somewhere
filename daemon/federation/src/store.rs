@@ -729,4 +729,21 @@ mod tests {
             }
         );
     }
+
+    #[test]
+    fn baseline_record_digests_stay_pinned_so_additions_never_wipe_replicas() {
+        // Pin the cut baseline digest of `origins`. Adding optional fields to `Stored` MUST use
+        // `ADDITIONS` (`Catalogue::with_history`), never edit `ORIGINS.body_schema`, otherwise
+        // `Store::open_rebuildable` treats existing user `swd.replicas.db` files as incompatible
+        // and wipes them.
+        let origins_digest = ORIGINS.digest().expect("origins digest").to_string();
+        assert_eq!(
+            origins_digest,
+            "sha256:ade3d306e7955b95c72b6c8cba0ad304e5985d746e9d8e0b5d46ca223236c400",
+            "ORIGINS baseline schema digest moved; add new optional fields via ADDITIONS in Catalogue::with_history instead of editing ORIGINS.body_schema"
+        );
+        for record in RECORDS {
+            assert!(record.digest().is_ok(), "record {} digest", record.name);
+        }
+    }
 }

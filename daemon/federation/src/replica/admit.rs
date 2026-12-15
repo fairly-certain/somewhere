@@ -4,13 +4,13 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use sw_kernel::{Body, Code, EffectError, OperationId};
 
-use super::{Replica, reason, refused};
+use super::{AuthorityEpoch, EntryEpoch, Replica, reason, refused};
 use crate::wire::Frame;
 
 pub(super) struct AdmittedPage<'a> {
     pub(super) backfill: Vec<&'a Frame>,
     pub(super) forward: Vec<&'a Frame>,
-    pub(super) next_cursor_epoch: Option<u64>,
+    pub(super) next_cursor_epoch: Option<EntryEpoch>,
     pub(super) duplicates: usize,
 }
 
@@ -22,7 +22,7 @@ impl Replica {
         &self,
         frames: &'a [Frame],
         after: u64,
-        page_epoch: u64,
+        page_epoch: AuthorityEpoch,
         me: &str,
     ) -> Result<AdmittedPage<'a>, EffectError> {
         let forward_ops: BTreeSet<OperationId> = frames
@@ -71,13 +71,17 @@ impl Replica {
                     duplicates += 1;
                     continue;
                 }
-                if frame.epoch > page_epoch {
+                let frame_epoch = EntryEpoch(frame.epoch);
+                if frame_epoch.is_after_live_page(page_epoch) {
                     return Err(refused(
                         Code::StaleGeneration,
                         reason::SW_REPLICA_GENERATION,
                         format!(
-                            "{} sent backfilled entry {} at epoch {}, above page epoch {page_epoch}; nothing was kept",
-                            self.origin, frame.seq, frame.epoch
+                            "{} sent backfilled entry {} at epoch {}, above page epoch {}; nothing was kept",
+                            self.origin,
+                            frame.seq,
+                            frame_epoch.get(),
+                            page_epoch.get()
                         ),
                     ));
                 }
@@ -92,26 +96,34 @@ impl Replica {
         backfill.sort_by_key(|f| f.seq);
         forward.sort_by_key(|f| f.seq);
 
-        let mut running_cursor_epoch = self.cursor_epoch;
+        let mut running_cursor_epoch: Option<EntryEpoch> = self.cursor_epoch;
         let mut generations: BTreeMap<&str, u64> = BTreeMap::new();
         for frame in &forward {
-            if frame.epoch > page_epoch {
+            let frame_epoch = EntryEpoch(frame.epoch);
+            if frame_epoch.is_after_live_page(page_epoch) {
                 return Err(refused(
                     Code::StaleGeneration,
                     reason::SW_REPLICA_GENERATION,
                     format!(
-                        "{} sent entry {} at epoch {}, above page epoch {page_epoch}; nothing was kept",
-                        self.origin, frame.seq, frame.epoch
+                        "{} sent entry {} at epoch {}, above page epoch {}; nothing was kept",
+                        self.origin,
+                        frame.seq,
+                        frame_epoch.get(),
+                        page_epoch.get()
                     ),
                 ));
             }
             if let Some(floor) = running_cursor_epoch
-                && frame.epoch < floor
+                && frame_epoch < floor
             {
-                return Err(self.stale(&format!("entry {}", frame.seq), floor, frame.epoch));
+                return Err(self.stale(
+                    &format!("entry {}", frame.seq),
+                    floor.get(),
+                    frame_epoch.get(),
+                ));
             }
             running_cursor_epoch =
-                Some(running_cursor_epoch.map_or(frame.epoch, |e| e.max(frame.epoch)));
+                Some(running_cursor_epoch.map_or(frame_epoch, |e| e.max(frame_epoch)));
             if let Some(resource) = &frame.resource {
                 let held = generations
                     .get(resource.id.as_str())

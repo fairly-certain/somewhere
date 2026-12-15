@@ -495,7 +495,7 @@ fn a_late_dynamic_feed_operation_backfills_its_opening_entries_without_journal_o
     }]);
     let mut r = Replica::new(B, empty);
     r.position = Position::Following { seq: 100 };
-    r.epoch = 3;
+    r.authority_epoch = AuthorityEpoch(3);
 
     let digest = format!("sha256:{}", "0".repeat(64));
     let open_accepted = frame(

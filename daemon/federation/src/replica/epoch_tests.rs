@@ -434,8 +434,8 @@ fn missing_required_artifact_refuses_page_atomically() {
     let empty = decls();
     let mut r = Replica::new(B, empty);
     r.position = Position::Following { seq: 0 };
-    r.cursor_epoch = Some(2);
-    r.epoch = 2;
+    r.cursor_epoch = Some(EntryEpoch(2));
+    r.authority_epoch = AuthorityEpoch(2);
 
     let mut gen_frame = frame(
         2,

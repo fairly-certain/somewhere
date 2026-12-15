@@ -56,12 +56,49 @@ pub enum Position {
     Following { seq: u64 },
 }
 
+/// Live authority fencing epoch carried on page/snapshot headers (`page.epoch`, `snapshot.epoch`).
+/// Kept type-distinct from [`EntryEpoch`] so comparing a historical log frame's epoch against a
+/// live authority's epoch is a compile-time error.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct AuthorityEpoch(pub u64);
+
+impl AuthorityEpoch {
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+
+    /// Converts an atomic kernel snapshot's capture epoch into the forward entry epoch floor.
+    /// Valid ONLY for a snapshot captured at `(snapshot.cursor.seq, snapshot.cursor.epoch)`.
+    pub const fn as_snapshot_cursor_epoch(self) -> EntryEpoch {
+        EntryEpoch(self.0)
+    }
+}
+
+/// Historical log-entry epoch recorded when an entry was appended (`frame.epoch`, `cursor_epoch`).
+/// Kept type-distinct from [`AuthorityEpoch`] so historical replay across authority restarts can
+/// never be rejected by live fencing-epoch advances.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct EntryEpoch(pub u64);
+
+impl EntryEpoch {
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+
+    /// True when a frame claims a future epoch strictly greater than the live page's authority epoch.
+    pub const fn is_after_live_page(self, page: AuthorityEpoch) -> bool {
+        self.0 > page.0
+    }
+}
+
 /// A bounded snapshot in progress: its position, the next part to ask for, and the parts
 /// received so far, folded.
 #[derive(Debug, Clone)]
 pub struct Staged {
     pub seq: u64,
-    pub epoch: u64,
+    pub epoch: AuthorityEpoch,
     pub total: u64,
     pub next: u64,
     fold: ReplicaFold,
@@ -165,9 +202,9 @@ pub struct Replica {
     pub origin: String,
     position: Position,
     /// Highest live authority epoch observed (fencing token on `page.epoch` / `snapshot.epoch`).
-    epoch: u64,
+    authority_epoch: AuthorityEpoch,
     /// Highest historical `frame.epoch` folded for forward log entries at `position`.
-    cursor_epoch: Option<u64>,
+    cursor_epoch: Option<EntryEpoch>,
     /// Durable high-water sequence floor retained across resnapshots so snapshots cannot regress.
     high_water_seq: u64,
     build: Option<String>,
@@ -210,7 +247,7 @@ impl Replica {
         Self {
             origin: origin.to_owned(),
             position: Position::Unplaced,
-            epoch: 0,
+            authority_epoch: AuthorityEpoch(0),
             cursor_epoch: None,
             high_water_seq: 0,
             build: None,
@@ -276,7 +313,7 @@ impl Replica {
                 stored
                     .seq
                     .map_or(Position::Unplaced, |seq| Position::Following { seq }),
-                stored.cursor_epoch,
+                stored.cursor_epoch.map(EntryEpoch),
                 false,
                 false,
             )
@@ -284,7 +321,7 @@ impl Replica {
         Self {
             origin: origin.to_owned(),
             position,
-            epoch: stored.epoch,
+            authority_epoch: AuthorityEpoch(stored.epoch),
             cursor_epoch,
             high_water_seq,
             build: stored.build,
@@ -332,9 +369,9 @@ impl Replica {
         };
         let high_water_seq = self.high_water_seq.max(seq.unwrap_or(0));
         Stored {
-            epoch: self.epoch,
+            epoch: self.authority_epoch.get(),
             seq,
-            cursor_epoch: self.cursor_epoch,
+            cursor_epoch: self.cursor_epoch.map(EntryEpoch::get),
             high_water_seq: (seq.is_some() || high_water_seq > 0).then_some(high_water_seq),
             build: self.build.clone(),
             generations: self.generations.clone(),
@@ -361,12 +398,12 @@ impl Replica {
     }
 
     pub fn epoch(&self) -> u64 {
-        self.epoch
+        self.authority_epoch.get()
     }
 
     /// Highest historical `frame.epoch` folded for forward log entries up to `position`.
     pub fn cursor_epoch(&self) -> Option<u64> {
-        self.cursor_epoch
+        self.cursor_epoch.map(EntryEpoch::get)
     }
 
     /// Durable sequence floor retained across resnapshots.
@@ -376,8 +413,9 @@ impl Replica {
 
     /// Ensures the authority's fencing epoch is at least `min_epoch` (e.g., from enrolment).
     pub fn observe_enrolled_epoch(&mut self, min_epoch: u64) {
-        if min_epoch > self.epoch {
-            self.epoch = min_epoch;
+        let min_epoch = AuthorityEpoch(min_epoch);
+        if min_epoch > self.authority_epoch {
+            self.authority_epoch = min_epoch;
             self.durable_meta_dirty = true;
         }
     }
@@ -488,15 +526,16 @@ impl Replica {
                 ),
             ));
         }
-        if page.epoch < self.epoch {
-            return Err(self.stale("a page", self.epoch, page.epoch));
+        let page_epoch = AuthorityEpoch(page.epoch);
+        if page_epoch < self.authority_epoch {
+            return Err(self.stale("a page", self.authority_epoch.get(), page_epoch.get()));
         }
         let AdmittedPage {
             backfill,
             forward,
             next_cursor_epoch,
             duplicates,
-        } = self.admit(&page.frames, seq, page.epoch, me)?;
+        } = self.admit(&page.frames, seq, page_epoch, me)?;
         let mut ordered: Vec<&Frame> = Vec::with_capacity(backfill.len() + forward.len());
         ordered.extend(backfill.iter().copied());
         ordered.extend(forward.iter().copied());
@@ -527,8 +566,8 @@ impl Replica {
             self.cursor_epoch = next_cursor_epoch;
             self.durable_meta_dirty = true;
         }
-        if page.epoch > self.epoch {
-            self.epoch = page.epoch;
+        if page_epoch > self.authority_epoch {
+            self.authority_epoch = page_epoch;
             self.durable_meta_dirty = true;
         }
         if self.build.as_deref() != Some(page.build.as_str()) {
