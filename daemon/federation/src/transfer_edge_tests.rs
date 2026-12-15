@@ -248,12 +248,14 @@ impl PeerTransferBackend for EdgeBackend {
                     total_size: g.src_advertised_size,
                     sha256: g.src_advertised_sha.clone(),
                     generation: Some(1),
+                    mode: Some(0o755),
                     max_chunk_bytes: 32 * 1024,
                 }),
                 PeerTransferDirection::Push => Ok(OpenedPeerTransfer {
                     total_size: None,
                     sha256: None,
                     generation: Some(1),
+                    mode: None,
                     max_chunk_bytes: 32 * 1024,
                 }),
             }
@@ -511,7 +513,7 @@ async fn truncated_source_refused_and_short_ranges_counted_accurately() {
             path: "b.bin".into(),
             expected_generation: Some(1),
         },
-        0o644,
+        Some(0o644),
         "approved_network",
         Some(32 * 1024),
     )
@@ -548,7 +550,7 @@ async fn truncated_source_refused_and_short_ranges_counted_accurately() {
             path: "short.bin".into(),
             expected_generation: Some(1),
         },
-        0o755,
+        None,
         "approved_network",
         Some(32 * 1024),
     )

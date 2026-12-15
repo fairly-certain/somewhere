@@ -81,6 +81,7 @@ impl PeerTransferBackend for MemTransferBackend {
                         total_size: Some(bytes.len() as u64),
                         sha256: Some(sha256_hex(bytes)),
                         generation: Some(*generation),
+                        mode: Some(0o755),
                         max_chunk_bytes: 32 * 1024,
                     })
                 }
@@ -94,6 +95,7 @@ impl PeerTransferBackend for MemTransferBackend {
                     total_size: None,
                     sha256: None,
                     generation: *expected_generation,
+                    mode: None,
                     max_chunk_bytes: 32 * 1024,
                 }),
                 _ => unreachable!(),
@@ -260,7 +262,7 @@ async fn iroh_peer_transfer_streams_linux_to_mac_and_revokes_mid_transfer() {
             path: "bin/app.bin".into(),
             expected_generation: Some(3),
         },
-        0o755,
+        Some(0o755),
         "approved_network",
         Some(32 * 1024),
     )

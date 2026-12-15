@@ -279,6 +279,7 @@ impl PeerTransferBackend for SwdPeerTransferBackend {
                                 .to_owned(),
                         ),
                         generation: None,
+                        mode: None,
                         max_chunk_bytes: DEFAULT_PEER_TRANSFER_CHUNK_BYTES,
                     })
                 }
@@ -330,6 +331,7 @@ impl PeerTransferBackend for SwdPeerTransferBackend {
                             total_size: Some(st.size),
                             sha256: st.sha256,
                             generation: Some(live_gen),
+                            mode: st.mode.map(|m| m & 0o777).filter(|m| *m != 0),
                             max_chunk_bytes: max_chunk,
                         })
                     } else {
@@ -337,6 +339,7 @@ impl PeerTransferBackend for SwdPeerTransferBackend {
                             total_size: None,
                             sha256: None,
                             generation: Some(live_gen),
+                            mode: None,
                             max_chunk_bytes: max_chunk,
                         })
                     }
@@ -572,17 +575,11 @@ impl PeerTransferBackend for SwdPeerTransferBackend {
             let PeerTransferTarget::MachineFile { machine, path, .. } = target else {
                 return Ok(());
             };
-            let Ok((inst, name)) = self.resolve_instance(machine) else {
-                return Ok(());
-            };
-            let Ok(clean_path) = validate_transfer_path(path, &name) else {
-                return Ok(());
-            };
-            let Some(ft) = inst.file_transfer.as_ref() else {
-                return Ok(());
-            };
+            let (inst, name) = self.resolve_instance(machine)?;
+            let clean_path = validate_transfer_path(path, &name).map_err(map_provider_err)?;
+            let ft = self.require_ft(&inst)?;
             let op = self.op_context(session_id);
-            let _ = ft
+            match ft
                 .abort_staged_file(
                     &op,
                     AbortStagedRequest {
@@ -591,8 +588,15 @@ impl PeerTransferBackend for SwdPeerTransferBackend {
                         path: clean_path,
                     },
                 )
-                .await;
-            Ok(())
+                .await
+                .map_err(map_provider_err)?
+            {
+                FileTransferReply::NotRunning(s) => Err(effect_err(
+                    transfer_reason::SW_TRANSFER_UNSUPPORTED,
+                    format!("machine is {}", s.word()),
+                )),
+                FileTransferReply::Ok(()) => Ok(()),
+            }
         })
     }
 }
@@ -817,5 +821,160 @@ mod tests {
         }
         let data = read_task.await.expect("join").expect("read_range");
         assert_eq!(data.bytes, b"hello");
+    }
+
+    #[tokio::test]
+    async fn abort_session_propagates_provider_error_and_succeeds_on_retry() {
+        use std::sync::Mutex;
+        use sw_compute::{
+            CommitStagedReply, DownloadRangeReply, StageWriteReply, TransferCapabilities,
+            TransferFuture, TransferStatReply,
+        };
+
+        #[derive(Debug, Default)]
+        struct FailingAbortFt {
+            staged: Mutex<std::collections::BTreeSet<String>>,
+            fail_first_abort: Mutex<bool>,
+        }
+        impl FileTransfer for FailingAbortFt {
+            fn capabilities(&self) -> TransferCapabilities {
+                TransferCapabilities {
+                    read_range: true,
+                    write_range: true,
+                    immutable_read: false,
+                    source_digest: true,
+                    staging: true,
+                    atomic_file_replace: true,
+                    atomic_tree_swap: false,
+                    conditional_commit: true,
+                    durable_resume: false,
+                    guest_companion: false,
+                    binary_stream: true,
+                    sparse_extents: false,
+                    max_request_bytes: 64 * 1024,
+                    max_response_bytes: 64 * 1024,
+                    max_parallel: 1,
+                    network_scope: sw_compute::NetworkScope::LocalOnly,
+                }
+            }
+            fn stat_file<'a>(
+                &'a self,
+                _: &'a OperationContext,
+                _: TransferStatRequest,
+            ) -> TransferFuture<'a, TransferStatReply> {
+                unreachable!()
+            }
+            fn download_range<'a>(
+                &'a self,
+                _: &'a OperationContext,
+                _: DownloadRangeRequest,
+            ) -> TransferFuture<'a, DownloadRangeReply> {
+                unreachable!()
+            }
+            fn stage_write_range<'a>(
+                &'a self,
+                _: &'a OperationContext,
+                req: StageWriteRequest,
+            ) -> TransferFuture<'a, StageWriteReply> {
+                self.staged.lock().expect("staged").insert(req.stage_id);
+                let sha = sha256_hex(&req.data);
+                let len = req.data.len() as u64;
+                Box::pin(async move {
+                    Ok(FileTransferReply::Ok(StageWriteReply {
+                        bytes_written: len,
+                        chunk_sha256: sha,
+                    }))
+                })
+            }
+            fn commit_staged_file<'a>(
+                &'a self,
+                _: &'a OperationContext,
+                _: CommitStagedRequest,
+            ) -> TransferFuture<'a, CommitStagedReply> {
+                Box::pin(async {
+                    Err(ProviderError::Failed {
+                        reason: sw_compute::reason::SW_PROVIDER_FAILED,
+                        message: "simulated commit rename failure".into(),
+                    })
+                })
+            }
+            fn abort_staged_file<'a>(
+                &'a self,
+                _: &'a OperationContext,
+                req: AbortStagedRequest,
+            ) -> TransferFuture<'a, ()> {
+                let mut fail = self.fail_first_abort.lock().expect("fail flag");
+                if *fail {
+                    *fail = false;
+                    return Box::pin(async {
+                        Err(ProviderError::Failed {
+                            reason: sw_compute::reason::SW_PROVIDER_FAILED,
+                            message: "transient abort failure".into(),
+                        })
+                    });
+                }
+                self.staged.lock().expect("staged").remove(&req.stage_id);
+                Box::pin(async { Ok(FileTransferReply::Ok(())) })
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let clock: Arc<dyn Clock> = Arc::new(ManualClock::new(jiff::Timestamp::UNIX_EPOCH));
+        let store: Arc<dyn OffloadArtifactStore> = Arc::new(
+            DiskOffloadArtifactStore::open(dir.path(), clock.clone()).expect("open store"),
+        );
+        let ft = Arc::new(FailingAbortFt {
+            staged: Mutex::new(std::collections::BTreeSet::new()),
+            fail_first_abort: Mutex::new(true),
+        });
+        let mut instances = BTreeMap::new();
+        instances.insert(
+            "docker".into(),
+            LocalInstance {
+                id: "docker".into(),
+                inventory: None,
+                file_transfer: Some(ft.clone()),
+            },
+        );
+        let backend = SwdPeerTransferBackend {
+            daemon: Composer::new().daemon(),
+            clock,
+            instances,
+            offload_artifacts: store,
+            artifact_io_budget: Arc::new(tokio::sync::Semaphore::new(4)),
+        };
+        let target = PeerTransferTarget::MachineFile {
+            machine: "docker/app".into(),
+            path: "out.bin".into(),
+            expected_generation: None,
+        };
+        backend
+            .stage_write_range("ptx_retry", &target, None, 0, b"data".to_vec())
+            .await
+            .expect("stage");
+        assert!(
+            backend
+                .commit_session(
+                    "ptx_retry",
+                    &target,
+                    None,
+                    &PeerTransferCommitRequest {
+                        expected_size: 4,
+                        expected_sha256: sha256_hex(b"data"),
+                        mode: 0o644,
+                    },
+                )
+                .await
+                .is_err()
+        );
+        // First abort MUST propagate provider error (preserving retry handle in sw-federation)!
+        assert!(backend.abort_session("ptx_retry", &target).await.is_err());
+        assert!(ft.staged.lock().expect("staged").contains("ptx_retry"));
+        // Second abort succeeds and clears staging!
+        backend
+            .abort_session("ptx_retry", &target)
+            .await
+            .expect("second abort succeeds");
+        assert!(ft.staged.lock().expect("staged").is_empty());
     }
 }

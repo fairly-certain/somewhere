@@ -203,6 +203,7 @@ impl PeerTransferBackend for MockTransferBackend {
                         total_size: Some(bytes.len() as u64),
                         sha256: Some(sha256_hex_bytes(bytes)),
                         generation: Some(*generation),
+                        mode: Some(*_mode),
                         max_chunk_bytes: 32 * 1024,
                     })
                 }
@@ -216,12 +217,14 @@ impl PeerTransferBackend for MockTransferBackend {
                     total_size: None,
                     sha256: None,
                     generation: *expected_generation,
+                    mode: None,
                     max_chunk_bytes: 32 * 1024,
                 }),
                 _ => Ok(OpenedPeerTransfer {
                     total_size: None,
                     sha256: None,
                     generation: None,
+                    mode: None,
                     max_chunk_bytes: 32 * 1024,
                 }),
             }
@@ -496,7 +499,7 @@ async fn linux_to_mac_copy_boat_relay_midstream_revocation_and_no_network_gate()
             path: "bin/server.bin".into(),
             expected_generation: Some(9),
         },
-        0o755,
+        Some(0o755),
         "local_only",
         Some(32 * 1024),
     )
@@ -520,7 +523,7 @@ async fn linux_to_mac_copy_boat_relay_midstream_revocation_and_no_network_gate()
             path: "bin/server.bin".into(),
             expected_generation: Some(9),
         },
-        0o755,
+        None,
         "approved_network",
         Some(32 * 1024),
     )

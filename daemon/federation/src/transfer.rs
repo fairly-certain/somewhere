@@ -282,6 +282,7 @@ async fn handle_open_session(
             total_size: opened.total_size,
             sha256: opened.sha256,
             generation: opened.generation,
+            mode: opened.mode,
         }),
     )
         .into_response()

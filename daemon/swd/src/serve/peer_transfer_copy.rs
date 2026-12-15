@@ -9,7 +9,7 @@
 //! - Direct local `FileTransfer` streaming (`local_file_transfer`) when both machines live on this
 //!   daemon, preserving source file mode when `--mode` is omitted.
 
-use std::io::Cursor;
+use std::io::{Seek as _, SeekFrom, Write as _};
 use std::sync::Arc;
 
 use sw_compute::{
@@ -256,7 +256,7 @@ impl TransferCopy for SwdTransferCopy {
                         path: req.dst_path,
                         expected_generation: None,
                     },
-                    req.mode.unwrap_or(0o644),
+                    req.mode,
                     &req.network_scope,
                     req.chunk_bytes,
                 )
@@ -289,18 +289,19 @@ impl TransferCopy for SwdTransferCopy {
                     &dst_name,
                     &dst_clean,
                     &op_id,
-                    req.mode.unwrap_or(0o644),
+                    req.mode,
                     &req.network_scope,
                     req.chunk_bytes,
                 )
                 .await;
             }
 
-            // Source lives on THIS daemon (local or local-attached cloud provider).
+            // Source lives on THIS daemon: stream bounded chunks into an anonymous private temp
+            // file so large files never sit in daemon RAM.
             let (src_inst, src_name) = self.backend.resolve_instance(&req.src_machine)?;
             let src_clean =
                 validate_transfer_path(&req.src_path, &src_name).map_err(map_provider_err)?;
-            let (payload, sha, detected_mode, src_chunks) = io::read_local_all(
+            let mut staged_src = io::stream_local_to_temp_file(
                 &self.backend,
                 &src_inst,
                 &src_name,
@@ -309,13 +310,13 @@ impl TransferCopy for SwdTransferCopy {
                 req.chunk_bytes,
             )
             .await?;
-            let effective_mode = req.mode.unwrap_or(detected_mode);
+            let effective_mode = req.mode.unwrap_or(staged_src.mode);
 
             // Check brokered object rendezvous crossover (R2 / S3 / GCS) when configured!
             if let Some(rv) = &self.rendezvous {
                 let crossover = req.crossover_bytes.unwrap_or(rv.config.crossover_bytes);
                 let use_rv = check_rendezvous_policy(
-                    payload.len() as u64,
+                    staged_src.size,
                     crossover,
                     scope,
                     false,
@@ -329,44 +330,60 @@ impl TransferCopy for SwdTransferCopy {
                         http: rv.http.as_ref(),
                         clock: self.backend.clock.as_ref(),
                     };
-                    let mut reader = Cursor::new(&payload);
                     let up = coord
                         .upload_stream(
                             RendezvousUploadRequest {
                                 transfer_id: &op_id,
                                 resource: &req.dst_machine,
-                                total_size_bytes: payload.len() as u64,
-                                expected_sha256: &sha,
+                                total_size_bytes: staged_src.size,
+                                expected_sha256: &staged_src.sha256,
                                 generation: 1,
                                 allowed_network: scope,
                                 checkpoint: None,
                                 on_checkpoint: None,
                             },
-                            &mut reader,
+                            &mut staged_src.file,
                         )
                         .await
                         .map_err(map_provider_err)?;
-                    let mut downloaded = Vec::with_capacity(payload.len());
+                    // Stream downloaded rendezvous chunks directly to a private disk temp file!
+                    let mut dl_file = tempfile::tempfile().map_err(|e| {
+                        effect_err(
+                            transfer_reason::SW_TRANSFER_INTEGRITY,
+                            format!("create rendezvous download temp file: {e}"),
+                        )
+                    })?;
                     let _ = coord
                         .download_stream(
                             &up.object_key,
-                            payload.len() as u64,
-                            &sha,
+                            staged_src.size,
+                            &staged_src.sha256,
                             scope,
                             true,
                             &req.dst_machine,
                             |chunk| {
-                                downloaded.extend_from_slice(chunk);
-                                Ok(())
+                                dl_file.write_all(chunk).map_err(|e| {
+                                    sw_compute::ProviderError::Failed {
+                                        reason: sw_compute::reason::SW_PROVIDER_FAILED,
+                                        message: format!(
+                                            "write rendezvous download temp file: {e}"
+                                        ),
+                                    }
+                                })
                             },
                         )
                         .await
                         .map_err(map_provider_err)?;
+                    dl_file.seek(SeekFrom::Start(0)).map_err(|e| {
+                        effect_err(
+                            transfer_reason::SW_TRANSFER_INTEGRITY,
+                            format!("rewind rendezvous download temp file: {e}"),
+                        )
+                    })?;
                     if let Some(dh) = &dst_remote_host {
                         let dst_tx = self.peer_resolver.resolve(dh).await?;
-                        let mut cur = Cursor::new(&downloaded);
                         let receipt = relay_reader_to_peer(
-                            &mut cur,
+                            &mut dl_file,
                             dst_tx.as_ref(),
                             PeerTransferTarget::MachineFile {
                                 machine: req.dst_machine,
@@ -390,23 +407,24 @@ impl TransferCopy for SwdTransferCopy {
                     let (dst_inst, dst_name) = self.backend.resolve_instance(&req.dst_machine)?;
                     let dst_clean = validate_transfer_path(&req.dst_path, &dst_name)
                         .map_err(map_provider_err)?;
-                    let dst_chunks = io::write_local_all(
+                    let dst_chunks = io::stream_file_to_local(
                         &self.backend,
                         &dst_inst,
                         &dst_name,
                         &dst_clean,
                         &op_id,
-                        &downloaded,
-                        &sha,
+                        &mut dl_file,
+                        staged_src.size,
+                        &staged_src.sha256,
                         effective_mode,
                         req.chunk_bytes,
                     )
                     .await?;
                     return Ok(TransferCopyResponse {
                         route: format!("rendezvous-{}", rv.config.kind.as_str()),
-                        bytes: downloaded.len() as u64,
+                        bytes: staged_src.size,
                         chunks: up.parts_uploaded.saturating_add(dst_chunks),
-                        sha256: sha,
+                        sha256: staged_src.sha256,
                         mode: effective_mode,
                         resumed_bytes: 0,
                     });
@@ -416,9 +434,8 @@ impl TransferCopy for SwdTransferCopy {
             // Case 3: Local source -> remote peer destination (two-hop relay)!
             if let Some(dh) = &dst_remote_host {
                 let dst_tx = self.peer_resolver.resolve(dh).await?;
-                let mut cur = Cursor::new(&payload);
                 let receipt = relay_reader_to_peer(
-                    &mut cur,
+                    &mut staged_src.file,
                     dst_tx.as_ref(),
                     PeerTransferTarget::MachineFile {
                         machine: req.dst_machine,
@@ -433,7 +450,7 @@ impl TransferCopy for SwdTransferCopy {
                 return Ok(TransferCopyResponse {
                     route: receipt.route,
                     bytes: receipt.bytes_copied,
-                    chunks: src_chunks.saturating_add(receipt.chunks_transferred),
+                    chunks: staged_src.chunks.saturating_add(receipt.chunks_transferred),
                     sha256: receipt.sha256,
                     mode: receipt.mode,
                     resumed_bytes: 0,
@@ -444,23 +461,24 @@ impl TransferCopy for SwdTransferCopy {
             let (dst_inst, dst_name) = self.backend.resolve_instance(&req.dst_machine)?;
             let dst_clean =
                 validate_transfer_path(&req.dst_path, &dst_name).map_err(map_provider_err)?;
-            let dst_chunks = io::write_local_all(
+            let dst_chunks = io::stream_file_to_local(
                 &self.backend,
                 &dst_inst,
                 &dst_name,
                 &dst_clean,
                 &op_id,
-                &payload,
-                &sha,
+                &mut staged_src.file,
+                staged_src.size,
+                &staged_src.sha256,
                 effective_mode,
                 req.chunk_bytes,
             )
             .await?;
             Ok(TransferCopyResponse {
                 route: "local_file_transfer".into(),
-                bytes: payload.len() as u64,
-                chunks: src_chunks.saturating_add(dst_chunks),
-                sha256: sha,
+                bytes: staged_src.size,
+                chunks: staged_src.chunks.saturating_add(dst_chunks),
+                sha256: staged_src.sha256,
                 mode: effective_mode,
                 resumed_bytes: 0,
             })

@@ -119,6 +119,8 @@ pub struct PeerTransferOpenResponse {
     pub sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub generation: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<u32>,
 }
 
 impl fmt::Debug for PeerTransferOpenResponse {
@@ -161,6 +163,7 @@ pub struct OpenedPeerTransfer {
     pub total_size: Option<u64>,
     pub sha256: Option<String>,
     pub generation: Option<u64>,
+    pub mode: Option<u32>,
     pub max_chunk_bytes: u64,
 }
 

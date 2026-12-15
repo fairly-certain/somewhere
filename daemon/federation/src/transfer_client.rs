@@ -267,7 +267,7 @@ pub async fn copy_peer_to_peer(
     src_target: PeerTransferTarget,
     dst_transport: &dyn PeerTransferTransport,
     dst_target: PeerTransferTarget,
-    mode: u32,
+    mode: Option<u32>,
     network_scope: &str,
     chunk_bytes: Option<u64>,
 ) -> Result<CrossHostCopyReceipt, EffectError> {
@@ -288,6 +288,11 @@ pub async fn copy_peer_to_peer(
     )
     .await?;
 
+    let effective_mode = mode
+        .or(src_open.mode)
+        .map(|m| m & 0o777)
+        .filter(|m| *m != 0)
+        .unwrap_or(0o644);
     let dst_open = match open_remote_session(
         dst_transport,
         &PeerTransferOpenRequest {
@@ -296,7 +301,7 @@ pub async fn copy_peer_to_peer(
             network_scope: network_scope.to_owned(),
             expected_size: src_open.total_size,
             expected_sha256: src_open.sha256.clone(),
-            mode: Some(mode),
+            mode: Some(effective_mode),
             chunk_bytes: Some(src_open.chunk_bytes),
             ttl_secs: None,
         },
@@ -440,7 +445,7 @@ pub async fn copy_peer_to_peer(
             &PeerTransferCommitRequest {
                 expected_size: offset,
                 expected_sha256: final_sha.clone(),
-                mode,
+                mode: effective_mode,
             },
         )
         .await?;

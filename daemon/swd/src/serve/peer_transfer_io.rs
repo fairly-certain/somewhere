@@ -1,11 +1,18 @@
-//! Local `FileTransfer` and peer-pull streaming helpers for [`SwdTransferCopy`].
+//! Bounded disk-backed and direct-streaming `FileTransfer` helpers for [`SwdTransferCopy`].
+//!
+//! Guarantees O(chunk_size) memory usage (never buffering whole payloads in RAM), verifies
+//! advertised source SHA-256 digests and destination commit receipts, preserves executable modes,
+//! and fails closed on zero-progress empty non-EOF ranges.
+
+use std::fs::File;
+use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 
 use axum::http::{HeaderMap, HeaderValue, Method};
 use sha2::{Digest as _, Sha256};
 use sw_compute::{
     AbortStagedRequest, CommitStagedRequest, DownloadRangeRequest, FileTransferReply,
     MAX_TRANSFER_CHUNK_BYTES, StageWriteRequest, TransferEntryKind, TransferStatRequest,
-    sha256_hex, validate_transfer_mode,
+    normalize_sha256_hex, sha256_hex, validate_transfer_mode,
 };
 use sw_federation::transfer::{
     DEFAULT_PEER_TRANSFER_CHUNK_BYTES, PeerTransferDirection, PeerTransferOpenRequest,
@@ -18,14 +25,24 @@ use sw_transport::TransferCopyResponse;
 
 use super::super::{LocalInstance, SwdPeerTransferBackend, effect_err, map_provider_err};
 
-pub(super) async fn read_local_all(
+pub(super) struct StagedLocalSource {
+    pub(super) file: File,
+    pub(super) size: u64,
+    pub(super) sha256: String,
+    pub(super) mode: u32,
+    pub(super) chunks: u32,
+}
+
+/// Streams a local machine regular file into an anonymous private temporary file (`O_TMPFILE` /
+/// unlinked temp file) in bounded chunks without ever holding the entire payload in RAM.
+pub(super) async fn stream_local_to_temp_file(
     backend: &SwdPeerTransferBackend,
     inst: &LocalInstance,
     name: &str,
     clean_path: &str,
     op_id: &str,
     chunk_override: Option<u64>,
-) -> Result<(Vec<u8>, String, u32, u32), EffectError> {
+) -> Result<StagedLocalSource, EffectError> {
     let ft = backend.require_ft(inst)?;
     let op = backend.op_context(op_id);
     let live_gen = backend.check_generation(inst, name, None).await?;
@@ -54,11 +71,21 @@ pub(super) async fn read_local_all(
             "source must be an existing regular file",
         ));
     }
+    let expected_src_sha = match st.sha256.as_deref() {
+        Some(raw) => Some(normalize_sha256_hex(raw, name).map_err(map_provider_err)?),
+        None => None,
+    };
     let step = chunk_override
         .unwrap_or(DEFAULT_PEER_TRANSFER_CHUNK_BYTES)
         .min(ft.capabilities().max_response_bytes)
         .clamp(4096, MAX_TRANSFER_CHUNK_BYTES);
-    let mut out = Vec::with_capacity(st.size as usize);
+    let mut tmp = tempfile::tempfile().map_err(|e| {
+        effect_err(
+            transfer_reason::SW_TRANSFER_INTEGRITY,
+            format!("create private transfer temp file: {e}"),
+        )
+    })?;
+    let mut hasher = Sha256::new();
     let mut offset = 0u64;
     let mut chunks = 0u32;
     loop {
@@ -90,7 +117,19 @@ pub(super) async fn read_local_all(
                 "local source range SHA-256 mismatch",
             ));
         }
-        out.extend_from_slice(&r.data);
+        if r.data.is_empty() && !r.eof && offset < st.size {
+            return Err(effect_err(
+                transfer_reason::SW_TRANSFER_INTEGRITY,
+                "local source returned empty non-EOF range",
+            ));
+        }
+        hasher.update(&r.data);
+        tmp.write_all(&r.data).map_err(|e| {
+            effect_err(
+                transfer_reason::SW_TRANSFER_INTEGRITY,
+                format!("write transfer temp file: {e}"),
+            )
+        })?;
         offset = offset.saturating_add(r.data.len() as u64);
         chunks = chunks.saturating_add(1);
         if r.eof || offset >= st.size {
@@ -106,23 +145,50 @@ pub(super) async fn read_local_all(
             ),
         ));
     }
-    let sha = sha256_hex(&out);
+    let mut sha = String::with_capacity(64);
+    for b in hasher.finalize() {
+        use std::fmt::Write as _;
+        let _ = write!(sha, "{b:02x}");
+    }
+    if let Some(exp) = expected_src_sha
+        && sha != exp
+    {
+        return Err(effect_err(
+            transfer_reason::SW_TRANSFER_INTEGRITY,
+            "local source SHA-256 changed between stat and download",
+        ));
+    }
+    tmp.seek(SeekFrom::Start(0)).map_err(|e| {
+        effect_err(
+            transfer_reason::SW_TRANSFER_INTEGRITY,
+            format!("rewind transfer temp file: {e}"),
+        )
+    })?;
     let mode = st
         .mode
         .map(|m| m & 0o777)
         .filter(|m| *m != 0)
         .unwrap_or(0o644);
-    Ok((out, sha, mode, chunks))
+    Ok(StagedLocalSource {
+        file: tmp,
+        size: offset,
+        sha256: sha,
+        mode,
+        chunks,
+    })
 }
 
+/// Streams bounded chunks from `src` into a local machine's `FileTransfer` staging and commits
+/// atomically, validating the destination commit receipt's length and SHA-256 digest.
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn write_local_all(
+pub(super) async fn stream_file_to_local(
     backend: &SwdPeerTransferBackend,
     inst: &LocalInstance,
     name: &str,
     clean_path: &str,
     op_id: &str,
-    bytes: &[u8],
+    src: &mut File,
+    expected_size: u64,
     expected_sha: &str,
     mode: u32,
     chunk_override: Option<u64>,
@@ -135,13 +201,35 @@ pub(super) async fn write_local_all(
         .unwrap_or(DEFAULT_PEER_TRANSFER_CHUNK_BYTES)
         .min(ft.capabilities().max_request_bytes)
         .clamp(4096, MAX_TRANSFER_CHUNK_BYTES) as usize;
+    src.seek(SeekFrom::Start(0)).map_err(|e| {
+        effect_err(
+            transfer_reason::SW_TRANSFER_INTEGRITY,
+            format!("rewind staged file: {e}"),
+        )
+    })?;
     let write_res: Result<u32, EffectError> = async {
         let mut offset = 0u64;
         let mut chunks = 0u32;
+        let mut buf = vec![0u8; step];
         loop {
             let _ = backend.check_generation(inst, name, Some(live_gen)).await?;
-            let end = (offset as usize + step).min(bytes.len());
-            let slice = bytes[offset as usize..end].to_vec();
+            let mut filled = 0usize;
+            while filled < step {
+                match src.read(&mut buf[filled..]) {
+                    Ok(0) => break,
+                    Ok(n) => filled += n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => {
+                        return Err(effect_err(
+                            transfer_reason::SW_TRANSFER_INTEGRITY,
+                            format!("read staged file: {e}"),
+                        ));
+                    }
+                }
+            }
+            if filled == 0 && offset > 0 {
+                break;
+            }
             match ft
                 .stage_write_range(
                     &op,
@@ -150,7 +238,7 @@ pub(super) async fn write_local_all(
                         stage_id: op_id.to_owned(),
                         path: clean_path.to_owned(),
                         offset,
-                        data: slice,
+                        data: buf[..filled].to_vec(),
                     },
                 )
                 .await
@@ -164,11 +252,17 @@ pub(super) async fn write_local_all(
                 }
                 FileTransferReply::Ok(_) => {}
             }
-            offset = end as u64;
+            offset = offset.saturating_add(filled as u64);
             chunks = chunks.saturating_add(1);
-            if end >= bytes.len() {
+            if filled == 0 || offset >= expected_size {
                 break;
             }
+        }
+        if offset != expected_size {
+            return Err(effect_err(
+                transfer_reason::SW_TRANSFER_INTEGRITY,
+                format!("staged stream length {offset} != expected {expected_size}"),
+            ));
         }
         match ft
             .commit_staged_file(
@@ -177,7 +271,7 @@ pub(super) async fn write_local_all(
                     machine: name.to_owned(),
                     stage_id: op_id.to_owned(),
                     path: clean_path.to_owned(),
-                    expected_size: bytes.len() as u64,
+                    expected_size,
                     expected_sha256: expected_sha.to_owned(),
                     mode: clean_mode,
                 },
@@ -189,7 +283,15 @@ pub(super) async fn write_local_all(
                 transfer_reason::SW_TRANSFER_UNSUPPORTED,
                 format!("machine is {}", s.word()),
             )),
-            FileTransferReply::Ok(_) => Ok(chunks),
+            FileTransferReply::Ok(c) => {
+                if c.size != expected_size || !c.sha256.eq_ignore_ascii_case(expected_sha) {
+                    return Err(effect_err(
+                        transfer_reason::SW_TRANSFER_INTEGRITY,
+                        "destination commit receipt size or SHA-256 mismatch",
+                    ));
+                }
+                Ok(chunks)
+            }
         }
     }
     .await;
@@ -208,6 +310,9 @@ pub(super) async fn write_local_all(
     write_res
 }
 
+/// Streams verified chunks directly from a remote peer pull session into a local machine's
+/// `FileTransfer` staging area with zero whole-file RAM buffering, validating advertised source
+/// digests, destination receipts, and preserving source executable permissions by default.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn pull_peer_to_local(
     backend: &SwdPeerTransferBackend,
@@ -217,10 +322,13 @@ pub(super) async fn pull_peer_to_local(
     dst_name: &str,
     dst_clean_path: &str,
     op_id: &str,
-    mode: u32,
+    mode_override: Option<u32>,
     network_scope: &str,
     chunk_bytes: Option<u64>,
 ) -> Result<TransferCopyResponse, EffectError> {
+    let ft = backend.require_ft(dst_inst)?;
+    let op = backend.op_context(op_id);
+    let dst_gen = backend.check_generation(dst_inst, dst_name, None).await?;
     let mut open_hdrs = HeaderMap::new();
     open_hdrs.insert(
         axum::http::header::CONTENT_TYPE,
@@ -253,20 +361,34 @@ pub(super) async fn pull_peer_to_local(
     }
     let opened: PeerTransferOpenResponse = serde_json::from_slice(&open_resp.body)
         .map_err(|e| effect_err(transfer_reason::SW_TRANSFER_INTEGRITY, e.to_string()))?;
+    let effective_mode = mode_override
+        .or(opened.mode)
+        .map(|m| m & 0o777)
+        .filter(|m| *m != 0)
+        .unwrap_or(0o644);
+    let clean_mode = validate_transfer_mode(effective_mode, dst_name).map_err(map_provider_err)?;
+    let expected_src_sha = match opened.sha256.as_deref() {
+        Some(raw) => Some(normalize_sha256_hex(raw, dst_name).map_err(map_provider_err)?),
+        None => None,
+    };
     let step = opened
         .chunk_bytes
+        .min(ft.capabilities().max_request_bytes)
         .clamp(4096, DEFAULT_PEER_TRANSFER_CHUNK_BYTES);
     let mut proof_hdrs = HeaderMap::new();
     if let Ok(v) = HeaderValue::from_str(&opened.transfer_proof) {
         proof_hdrs.insert(TRANSFER_PROOF_HEADER, v);
     }
-    let mut payload = Vec::new();
-    let mut hasher = Sha256::new();
-    let mut offset = 0u64;
-    let mut pull_chunks = 0u32;
     let expected_total = opened.total_size;
-    let pull_res: Result<(), EffectError> = async {
+    let stream_res: Result<(u64, u32, String), EffectError> = async {
+        let mut hasher = Sha256::new();
+        let mut offset = 0u64;
+        let mut chunks = 0u32;
+        let mut observed_total: Option<u64> = None;
         loop {
+            let _ = backend
+                .check_generation(dst_inst, dst_name, Some(dst_gen))
+                .await?;
             let r = src_tx
                 .exchange(PeerTransferHttpRequest {
                     method: Method::GET,
@@ -306,29 +428,56 @@ pub(super) async fn pull_peer_to_local(
                 .get(TRANSFER_TOTAL_SIZE_HEADER)
                 .and_then(|v| v.to_str().ok())
                 .and_then(|s| s.parse::<u64>().ok());
-            if let Some(t) = total_hdr
-                && expected_total.is_some_and(|exp| exp != t)
-            {
-                return Err(effect_err(
-                    transfer_reason::SW_TRANSFER_INTEGRITY,
-                    "peer pull total size changed mid-transfer",
-                ));
+            if let Some(t) = total_hdr {
+                if expected_total.is_some_and(|exp| exp != t)
+                    || observed_total.is_some_and(|obs| obs != t)
+                {
+                    return Err(effect_err(
+                        transfer_reason::SW_TRANSFER_INTEGRITY,
+                        "peer pull total size changed mid-transfer",
+                    ));
+                }
+                observed_total = Some(t);
             }
+            let n = r.body.len() as u64;
             hasher.update(&r.body);
-            payload.extend_from_slice(&r.body);
-            offset = offset.saturating_add(r.body.len() as u64);
-            pull_chunks = pull_chunks.saturating_add(1);
+            if n > 0 || offset == 0 {
+                match ft
+                    .stage_write_range(
+                        &op,
+                        StageWriteRequest {
+                            machine: dst_name.to_owned(),
+                            stage_id: op_id.to_owned(),
+                            path: dst_clean_path.to_owned(),
+                            offset,
+                            data: r.body,
+                        },
+                    )
+                    .await
+                    .map_err(map_provider_err)?
+                {
+                    FileTransferReply::NotRunning(s) => {
+                        return Err(effect_err(
+                            transfer_reason::SW_TRANSFER_UNSUPPORTED,
+                            format!("machine is {}", s.word()),
+                        ));
+                    }
+                    FileTransferReply::Ok(_) => {}
+                }
+                chunks = chunks.saturating_add(1);
+            }
+            offset = offset.saturating_add(n);
             if eof {
                 break;
             }
-            if r.body.is_empty() {
+            if n == 0 {
                 return Err(effect_err(
                     transfer_reason::SW_TRANSFER_INTEGRITY,
                     "peer pull returned empty non-EOF chunk",
                 ));
             }
         }
-        if let Some(exp) = expected_total
+        if let Some(exp) = expected_total.or(observed_total)
             && offset != exp
         {
             return Err(effect_err(
@@ -336,9 +485,51 @@ pub(super) async fn pull_peer_to_local(
                 "peer pull source truncated",
             ));
         }
-        Ok(())
+        let mut sha = String::with_capacity(64);
+        for b in hasher.finalize() {
+            use std::fmt::Write as _;
+            let _ = write!(sha, "{b:02x}");
+        }
+        if let Some(exp) = expected_src_sha
+            && sha != exp
+        {
+            return Err(effect_err(
+                transfer_reason::SW_TRANSFER_INTEGRITY,
+                "peer pull source SHA-256 mismatch against opened metadata",
+            ));
+        }
+        match ft
+            .commit_staged_file(
+                &op,
+                CommitStagedRequest {
+                    machine: dst_name.to_owned(),
+                    stage_id: op_id.to_owned(),
+                    path: dst_clean_path.to_owned(),
+                    expected_size: offset,
+                    expected_sha256: sha.clone(),
+                    mode: clean_mode,
+                },
+            )
+            .await
+            .map_err(map_provider_err)?
+        {
+            FileTransferReply::NotRunning(s) => Err(effect_err(
+                transfer_reason::SW_TRANSFER_UNSUPPORTED,
+                format!("machine is {}", s.word()),
+            )),
+            FileTransferReply::Ok(c) => {
+                if c.size != offset || !c.sha256.eq_ignore_ascii_case(&sha) {
+                    return Err(effect_err(
+                        transfer_reason::SW_TRANSFER_INTEGRITY,
+                        "destination commit receipt size or SHA-256 mismatch",
+                    ));
+                }
+                Ok((offset, chunks, sha))
+            }
+        }
     }
     .await;
+
     let _ = src_tx
         .exchange(PeerTransferHttpRequest {
             method: Method::POST,
@@ -347,31 +538,27 @@ pub(super) async fn pull_peer_to_local(
             body: Vec::new(),
         })
         .await;
-    pull_res?;
-
-    let mut sha = String::with_capacity(64);
-    for b in hasher.finalize() {
-        use std::fmt::Write as _;
-        let _ = write!(sha, "{b:02x}");
+    match stream_res {
+        Ok((bytes, chunks, sha256)) => Ok(TransferCopyResponse {
+            route: "peer_to_local_stream".into(),
+            bytes,
+            chunks,
+            sha256,
+            mode: clean_mode,
+            resumed_bytes: 0,
+        }),
+        Err(err) => {
+            let _ = ft
+                .abort_staged_file(
+                    &op,
+                    AbortStagedRequest {
+                        machine: dst_name.to_owned(),
+                        stage_id: op_id.to_owned(),
+                        path: dst_clean_path.to_owned(),
+                    },
+                )
+                .await;
+            Err(err)
+        }
     }
-    let write_chunks = write_local_all(
-        backend,
-        dst_inst,
-        dst_name,
-        dst_clean_path,
-        op_id,
-        &payload,
-        &sha,
-        mode,
-        chunk_bytes,
-    )
-    .await?;
-    Ok(TransferCopyResponse {
-        route: "peer_to_local_stream".into(),
-        bytes: payload.len() as u64,
-        chunks: pull_chunks.saturating_add(write_chunks),
-        sha256: sha,
-        mode,
-        resumed_bytes: 0,
-    })
 }
