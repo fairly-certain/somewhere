@@ -67,6 +67,8 @@ const CONTEXT_NEUTRAL_CAPABILITIES: &[&str] = &[
     names::ACCESS_OBSERVE_V1,
     // Host artifacts / bases / claims / diagnosis / fleet / proxy / mirror / secrets / updates / vpn
     names::ARTIFACTS_FETCH_V1,
+    // Enforces Context isolation directly in handler via OffloadArtifactStore::retire_for_context(call.context).
+    names::ARTIFACTS_RETIRE_V1,
     names::ARTIFACTS_SERVE_V1,
     names::ARTIFACTS_STATUS_V1,
     names::BUNDLE_SYNC_V1,
