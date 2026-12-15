@@ -425,7 +425,7 @@ func resolveDevDefaultProvider(cmd *cobra.Command, daemon daemonPaths) string {
 
 var deleteArchivingRetryDelay = 5 * time.Second
 
-const deleteArchivingMaxRetries = 3
+const deleteArchivingMaxRetries = 18
 
 func isArchivingDeleteRefusal(err error) bool {
 	if err == nil {
