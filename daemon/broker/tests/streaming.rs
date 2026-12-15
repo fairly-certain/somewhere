@@ -104,6 +104,7 @@ fn certificate(dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
 /// observe producer progress directly.
 struct CountingStream {
     remaining: u64,
+    sent_self: u64,
     chunk: Bytes,
     produced: Arc<AtomicUsize>,
     first_sent: Option<Arc<Notify>>,
@@ -137,8 +138,9 @@ impl Body for CountingStream {
             }
         }
         this.remaining -= 1;
-        let sent = this.produced.fetch_add(1, Ordering::SeqCst) + 1;
-        if sent == 1 {
+        this.sent_self += 1;
+        this.produced.fetch_add(1, Ordering::SeqCst);
+        if this.sent_self == 1 {
             if let Some(n) = this.first_sent.take() {
                 n.notify_waiters();
             }
@@ -229,6 +231,7 @@ async fn start_upstream(cert: &Path, key: &Path, state: Arc<UpstreamState>) -> S
                                     }
                                     let body = CountingStream {
                                         remaining: chunks,
+                                        sent_self: 0,
                                         chunk: Bytes::from(vec![0x5au8; chunk_size]),
                                         produced: state.produced.clone(),
                                         first_sent: Some(state.first_chunk_sent.clone()),
@@ -251,6 +254,7 @@ async fn start_upstream(cert: &Path, key: &Path, state: Arc<UpstreamState>) -> S
                                 "/hold" => {
                                     let body = CountingStream {
                                         remaining: 1024,
+                                        sent_self: 0,
                                         chunk: Bytes::from(vec![0x33u8; 16 * 1024]),
                                         produced: state.produced.clone(),
                                         first_sent: Some(state.first_chunk_sent.clone()),
@@ -468,6 +472,7 @@ async fn streams_large_upload_and_download_with_exact_byte_counts() {
     let upload_produced = Arc::new(AtomicUsize::new(0));
     let upload_body = CountingStream {
         remaining: 256,
+        sent_self: 0,
         chunk: Bytes::from(vec![0xab; 64 * 1024]),
         produced: upload_produced,
         first_sent: None,
