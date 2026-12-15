@@ -46,7 +46,7 @@ use crate::limit::{Busy, Calls, Limit, READ_WAIT};
 use crate::role::{AllowedSocket, Provider};
 use crate::wire::{
     self, Asked, Bytes, HTTP_LIMIT, PART, WireDisposition, WireHttp, WireHttpAnswer, WireLookup,
-    WireOp, WirePart, WireProcessError, WireTransfer, method,
+    WireOp, WirePart, WireProcessError, method,
 };
 
 /// How long a lookup waits, in all, for the process to serve again after it died.

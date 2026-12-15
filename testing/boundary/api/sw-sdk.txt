@@ -157,7 +157,9 @@ sw_sdk::MachineState: pub use sw_compute::MachineState
 sw_sdk::Made: type Made = AllocationReceipt
 sw_sdk::Moved: type Moved = TransitionReceipt
 sw_sdk::Narrowing: pub use sw_bundle::Narrowing
+sw_sdk::Net: impl Net :: async fn download_into<W: tokio::io::AsyncWrite + Unpin>(&self, destination: &str, request: Request, sink: &mut W, max_bytes: Option<u64>) -> Result<(u16, Vec<(String, String)>, u64), ProcessError>
 sw_sdk::Net: impl Net :: async fn http(&self, destination: &str, request: Request) -> Result<HttpResponse, ProcessError>
+sw_sdk::Net: impl Net :: async fn http_stream(&self, destination: &str, request: Request) -> Result<crate::net_broker::StreamResponse, ProcessError>
 sw_sdk::Net: impl Net :: fn unix(&self, destination: &str) -> Result<UnixClient, ProviderRefusal>
 sw_sdk::Net: impl fmt::Debug for Net
 sw_sdk::Net: struct Net {..}  #[derive(Clone)]
@@ -215,10 +217,15 @@ sw_sdk::Request.method: String
 sw_sdk::Request.path: String
 sw_sdk::Request.timeout: SignedDuration
 sw_sdk::Request.transfer: Transfer
+sw_sdk::Request: impl Request :: fn download_bounded(mut self, path: impl Into<PathBuf>, max_bytes: Option<u64>, expected_sha256: Option<String>) -> Request
+sw_sdk::Request: impl Request :: fn download_to(mut self, path: impl Into<PathBuf>) -> Request
 sw_sdk::Request: impl Request :: fn header(mut self, name: impl Into<String>, value: impl Into<String>) -> Request
 sw_sdk::Request: impl Request :: fn json(mut self, value: &Value) -> Request
+sw_sdk::Request: impl Request :: fn limit(mut self, limit: usize) -> Request
 sw_sdk::Request: impl Request :: fn new(method: impl Into<String>, path: impl Into<String>) -> Request
 sw_sdk::Request: impl Request :: fn timeout(mut self, timeout: SignedDuration) -> Request
+sw_sdk::Request: impl Request :: fn upload_file(mut self, path: impl Into<PathBuf>) -> Request
+sw_sdk::Request: impl Request :: fn upload_range(mut self, path: impl Into<PathBuf>, offset: u64, len: u64) -> Request
 sw_sdk::Request: struct Request {}  #[derive(Clone, Debug, Eq, PartialEq)]
 sw_sdk::Resource: pub use sw_compute::Resource
 sw_sdk::ResourceGeneration: pub use sw_compute::ResourceGeneration
@@ -242,6 +249,13 @@ sw_sdk::Setup.net: crate::Net
 sw_sdk::Setup: struct Setup {}  #[derive(Clone, Debug)]
 sw_sdk::Spec: pub use sw_compute::Spec
 sw_sdk::Standing: pub use sw_compute::Standing
+sw_sdk::StreamResponse.headers: Vec<(String, String)>
+sw_sdk::StreamResponse.status: u16
+sw_sdk::StreamResponse: impl StreamResponse :: async fn next_chunk(&mut self) -> Result<Option<Vec<u8>>, ProcessError>
+sw_sdk::StreamResponse: impl StreamResponse :: async fn write_to<W: AsyncWrite + Unpin>(&mut self, sink: &mut W, max_bytes: Option<u64>) -> Result<u64, ProcessError>
+sw_sdk::StreamResponse: impl StreamResponse :: fn header(&self, name: &str) -> Option<&str>
+sw_sdk::StreamResponse: impl std::fmt::Debug for StreamResponse
+sw_sdk::StreamResponse: struct StreamResponse {..}
 sw_sdk::Target.generation: Option<ResourceGeneration>
 sw_sdk::Target.resource: String
 sw_sdk::Target: struct Target {}  #[derive(Clone, Debug, Eq, PartialEq)]

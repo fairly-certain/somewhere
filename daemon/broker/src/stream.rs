@@ -23,10 +23,10 @@ use crate::protocol::FromBroker;
 pub const DEFAULT_MAX_STREAMS_PER_PRINCIPAL: usize = 32;
 
 /// Typed broker abort reasons surfaced in `FromBroker::Used` and HTTP refusals.
-pub const REASON_BODY_LIMIT: &str = "SW_BROKER_BODY_LIMIT";
-pub const REASON_REVOKED: &str = "SW_TRANSFER_REVOKED";
-pub const REASON_IDLE_TIMEOUT: &str = "SW_TRANSFER_IDLE_TIMEOUT";
-pub const REASON_RATE_LIMITED: &str = "SW_PROVIDER_RATE_LIMITED";
+pub(crate) const REASON_BODY_LIMIT: &str = "SW_BROKER_BODY_LIMIT";
+pub(crate) const REASON_REVOKED: &str = "SW_TRANSFER_REVOKED";
+pub(crate) const REASON_IDLE_TIMEOUT: &str = "SW_TRANSFER_IDLE_TIMEOUT";
+pub(crate) const REASON_RATE_LIMITED: &str = "SW_PROVIDER_RATE_LIMITED";
 
 /// Why a streaming body was terminated early by the broker.
 #[derive(Debug, thiserror::Error)]

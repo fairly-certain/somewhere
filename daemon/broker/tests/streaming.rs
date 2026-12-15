@@ -109,7 +109,7 @@ struct CountingStream {
     first_sent: Option<Arc<Notify>>,
     hold_after_first: Option<Arc<Notify>>,
     gate_reached: bool,
-    hold_fut: Option<Pin<Box<dyn std::future::Future<Output = ()> + Send>>>,
+    hold_fut: Mutex<Option<Pin<Box<dyn std::future::Future<Output = ()> + Send>>>>,
 }
 
 impl Body for CountingStream {
@@ -125,11 +125,12 @@ impl Body for CountingStream {
             return Poll::Ready(None);
         }
         if this.gate_reached {
-            if let Some(fut) = this.hold_fut.as_mut() {
+            let mut slot = this.hold_fut.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(fut) = slot.as_mut() {
                 match fut.as_mut().poll(cx) {
                     Poll::Pending => return Poll::Pending,
                     Poll::Ready(()) => {
-                        this.hold_fut = None;
+                        *slot = None;
                         this.gate_reached = false;
                     }
                 }
@@ -143,7 +144,8 @@ impl Body for CountingStream {
             }
             if let Some(hold) = this.hold_after_first.take() {
                 this.gate_reached = true;
-                this.hold_fut = Some(Box::pin(async move { hold.notified().await }));
+                *this.hold_fut.lock().unwrap_or_else(PoisonError::into_inner) =
+                    Some(Box::pin(async move { hold.notified().await }));
             }
         }
         Poll::Ready(Some(Ok(Frame::data(this.chunk.clone()))))
@@ -232,7 +234,7 @@ async fn start_upstream(cert: &Path, key: &Path, state: Arc<UpstreamState>) -> S
                                         first_sent: Some(state.first_chunk_sent.clone()),
                                         hold_after_first: None,
                                         gate_reached: false,
-                                        hold_fut: None,
+                                        hold_fut: Mutex::new(None),
                                     };
                                     hyper::Response::new(body.boxed())
                                 }
@@ -254,7 +256,7 @@ async fn start_upstream(cert: &Path, key: &Path, state: Arc<UpstreamState>) -> S
                                         first_sent: Some(state.first_chunk_sent.clone()),
                                         hold_after_first: Some(state.release_hold.clone()),
                                         gate_reached: false,
-                                        hold_fut: None,
+                                        hold_fut: Mutex::new(None),
                                     };
                                     hyper::Response::new(body.boxed())
                                 }
@@ -471,7 +473,7 @@ async fn streams_large_upload_and_download_with_exact_byte_counts() {
         first_sent: None,
         hold_after_first: None,
         gate_reached: false,
-        hold_fut: None,
+        hold_fut: Mutex::new(None),
     };
     let (resp, _driver) =
         open_broker_response(&rig.socket, "POST", "/bulk/upload", &[], upload_body).await;
