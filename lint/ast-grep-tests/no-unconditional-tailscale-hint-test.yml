@@ -1,0 +1,22 @@
+id: no-unconditional-tailscale-hint
+valid:
+  - |
+    fn build(detail: &str) -> IssueRow {
+        let hint = if detail.starts_with("Replication blocked") {
+            "Check sw admin daemon status and swd.log on both hosts"
+        } else {
+            "Check Tailscale connectivity and swd on the peer host"
+        };
+        IssueRow {
+            id: "host:peer:error".into(),
+            hint: Some(hint.into()),
+        }
+    }
+invalid:
+  - |
+    fn build_bad() -> IssueRow {
+        IssueRow {
+            id: "host:peer:error".into(),
+            hint: Some("Check Tailscale connectivity and swd on the peer host".into()),
+        }
+    }

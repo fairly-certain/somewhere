@@ -1,0 +1,26 @@
+# Live authority epochs (`page.epoch`, `self.authority_epoch`) and historical log-entry epochs
+# (`frame.epoch`, `self.cursor_epoch`) are separate monotonic invariants. Comparing a historical
+# frame's epoch against the live authority's epoch (or assigning `cursor_epoch` from `page.epoch`)
+# permanently wedges any lagging replica whenever the authority restarts (fixed in `fe7672f9`).
+id: no-replica-epoch-conflation
+language: rust
+severity: error
+message: conflating live authority epoch with historical log-entry epoch in replica replication
+note: Compare `EntryEpoch(frame.epoch)` only against `running_cursor_epoch` (and `is_after_live_page(page_epoch)`), and compare `AuthorityEpoch(page.epoch)` only against `self.authority_epoch`. Never assign `cursor_epoch` directly from `page.epoch`.
+files:
+  - "daemon/federation/src/replica.rs"
+  - "daemon/federation/src/replica/**/*.rs"
+ignores:
+  - "**/tests.rs"
+  - "**/*_tests.rs"
+constraints:
+  FRAME:
+    regex: '^(frame|f)$'
+  PAGE:
+    regex: '^(page|p)$'
+rule:
+  any:
+    - pattern: $FRAME.epoch < self.epoch
+    - pattern: $FRAME.epoch < self.authority_epoch
+    - pattern: self.cursor_epoch = Some($PAGE.epoch)
+    - pattern: self.cursor_epoch = $PAGE.epoch

@@ -48,6 +48,15 @@ Strict lane boundaries (`tools/internal/lane/lanes.toml`) separate `interfaces` 
 - **New compute providers:** every TS bundle under `providers/compute/<kind>/` must declare `bin`, `scripts.build`, and `scripts.test` in `package.json`; its kind must also be registered in `clients/cli/pkg/cli/machine.go` (`defaultMachineUsername`, plus `isLocalComputeProvider` for allocatable `residency: "local"` providers). Verify real upstream wire parameters against vendor docs before encoding them into mock fixtures.
 - **CLI operation followers & guest paths:** follow daemon operations through `followAnsweringPlan` (not `followAnsweringEntries`) so descendant plan/preflight approval asks surface; validate guest `cwd` with `posix.normalize(cwd) === cwd` plus exact root or trailing-slash prefix (`cwd === "/root" || cwd.startsWith("/root/")`).
 
+### Federation & replication invariants
+
+Enforced via compile-time newtypes, `lint/ast-grep/` rules, baseline digest pins, and `daemon/federation/tests/replica_properties.rs`:
+- **Separate live authority epoch from historical entry epoch:** `AuthorityEpoch` (`page.epoch`, `snapshot.epoch`) fences live authority restarts; `EntryEpoch` (`frame.epoch`, `cursor_epoch`) fences forward log order. Never compare `frame.epoch` against `authority_epoch` or set `cursor_epoch` from `page.epoch` (enforced by Rust newtypes and `no-replica-epoch-conflation`).
+- **Preserve `swd.replicas.db` baseline digests:** Never edit `ORIGINS.body_schema` in `daemon/federation/src/store.rs`; add optional fields via `Catalogue::with_history` (`ADDITIONS`) so existing user replica caches migrate in place instead of being wiped by `open_rebuildable`.
+- **Never block the peer scheduler on one peer:** Keep a persistent `JoinSet` multiplexed in `tokio::select!` alongside timers, wake nudges, and Tailscale IPN bus recovery (`no-blocking-joinset-drain`).
+- **Surface structured peer failures honestly:** Distinguish syncing, replication-blocked, and transport-unreachable peers across `Heard`, `daemon` View, `issues/derive.rs`, CLI, and Desktop instead of hardcoding a Tailscale connectivity hint (`no-unconditional-tailscale-hint`).
+- **Keep page admission and persistence atomic:** Preflight required artifacts before mutating replica state, and call `mark_save_failed()` if a SQLite `save_delta` fails so a later commit cannot advance a persisted cursor past an unpersisted fold.
+
 Add a core finding with `make finding-new SECTION=<slug>` and an implementation-log entry with `make log-new SLICE=<slice>`. Never edit `findings.md` or `implementation-log.md`: they are generated ([the registers](docs/contributing/gates.md#the-registers)). Close a finding by deleting its file.
 Commit completed, verified work regularly in small, focused commits before handover.
 Stage only your changes. Do not push unless requested.

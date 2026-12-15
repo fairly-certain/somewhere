@@ -1,0 +1,31 @@
+# Hardcoding a Tailscale connectivity hint directly inside an `IssueRow` literal masks
+# non-network peer failures (such as replication blocks or active catalogue sync) as fake
+# Tailscale outages (fixed in `daemon/transport/src/issues/derive.rs` in `3289124e`).
+id: no-unconditional-tailscale-hint
+language: rust
+severity: error
+message: hardcoded Tailscale connectivity hint directly inside IssueRow masks replication and sync diagnostics
+note: Branch on coverage detail/status (syncing vs replication blocked vs transport unreachable) before constructing IssueRow and bind the chosen hint variable instead of hardcoding a Tailscale hint in the struct literal.
+files:
+  - "daemon/transport/src/issues/**/*.rs"
+  - "daemon/federation/src/**/*.rs"
+ignores:
+  - "**/tests.rs"
+  - "**/*_tests.rs"
+rule:
+  kind: field_initializer
+  all:
+    - has:
+        field: field
+        kind: field_identifier
+        regex: '^hint$'
+    - has:
+        stopBy: end
+        kind: string_literal
+        regex: 'Check Tailscale connectivity'
+    - inside:
+        stopBy: end
+        kind: struct_expression
+        has:
+          field: name
+          regex: 'IssueRow$'

@@ -1,0 +1,27 @@
+id: no-blocking-joinset-drain
+valid:
+  - |
+    async fn greet(mut greetings: JoinSet<String>, nudge: Notify) {
+        loop {
+            tokio::select! {
+                Some(_) = greetings.join_next_with_id(), if !greetings.is_empty() => {}
+                _ = nudge.notified() => {}
+            }
+        }
+    }
+  - |
+    #[cfg(test)]
+    mod tests {
+        async fn test_helper(mut set: JoinSet<()>) {
+            while set.join_next().await.is_some() {}
+        }
+    }
+invalid:
+  - |
+    async fn greet_bad(mut greetings: JoinSet<()>) {
+        while greetings.join_next().await.is_some() {}
+    }
+  - |
+    async fn greet_bad_id(mut greetings: JoinSet<String>) {
+        while greetings.join_next_with_id().await.is_some() {}
+    }

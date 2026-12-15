@@ -1,0 +1,31 @@
+# Draining an entire peer `JoinSet` synchronously inside a long-lived federation scheduler loop
+# lets one slow or stalled peer block every other peer's heartbeats and wake notifications
+# (fixed in `daemon/federation/src/links.rs` in `3289124e`). Keep a persistent `JoinSet` and
+# multiplex `join_next_with_id()` alongside timers, nudges, and shutdown inside `tokio::select!`.
+id: no-blocking-joinset-drain
+language: rust
+severity: error
+message: synchronously draining a JoinSet blocks all other peers and wake nudges on the slowest task
+note: Keep a persistent `JoinSet` across loop iterations and select over `join_next_with_id()` alongside timers, wake nudges, and shutdown instead of `while set.join_next().await.is_some() {}`.
+files:
+  - "daemon/federation/src/links.rs"
+  - "daemon/federation/src/listener.rs"
+  - "daemon/federation/src/notices.rs"
+ignores:
+  - "**/tests.rs"
+  - "**/*_tests.rs"
+rule:
+  any:
+    - pattern: while $SET.join_next().await.is_some() {}
+    - pattern: while $SET.join_next_with_id().await.is_some() {}
+  not:
+    inside:
+      stopBy: end
+      follows:
+        kind: attribute_item
+        regex: '^#\[(cfg\((test\)|all\((.*, *)?test\b)|(tokio::)?test\b)'
+        stopBy:
+          not:
+            any:
+              - kind: attribute_item
+              - kind: line_comment

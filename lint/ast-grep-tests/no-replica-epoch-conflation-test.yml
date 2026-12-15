@@ -1,0 +1,33 @@
+id: no-replica-epoch-conflation
+valid:
+  - |
+    fn check_page(self_epoch: AuthorityEpoch, page: &Page) -> bool {
+        AuthorityEpoch(page.epoch) < self_epoch
+    }
+  - |
+    fn check_frame(frame: &Frame, floor: EntryEpoch) -> bool {
+        EntryEpoch(frame.epoch) < floor
+    }
+  - |
+    fn advance_cursor(self_cursor: &mut Option<EntryEpoch>, next: Option<EntryEpoch>) {
+        *self_cursor = next;
+    }
+invalid:
+  - |
+    impl Replica {
+        fn bad_check(&self, frame: &Frame) -> bool {
+            frame.epoch < self.epoch
+        }
+    }
+  - |
+    impl Replica {
+        fn bad_check_auth(&self, frame: &Frame) -> bool {
+            frame.epoch < self.authority_epoch
+        }
+    }
+  - |
+    impl Replica {
+        fn bad_assign(&mut self, page: &Page) {
+            self.cursor_epoch = Some(page.epoch);
+        }
+    }
