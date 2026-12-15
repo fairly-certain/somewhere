@@ -213,6 +213,7 @@ fn the_conformance_suite_passes_every_line_through_the_process() {
                     | (Line::PreviewAccess, Outcome::NotDeclared(_))
                     | (Line::ServerTtlCeiling, Outcome::NotDeclared(_))
                     | (Line::AccountScopePrivacy, Outcome::NotDeclared(_))
+                    | (Line::FileTransfer, Outcome::Skipped(_))
             );
             if !excused {
                 assert_eq!(*outcome, Outcome::Passed, "{}: {part}", line.line);

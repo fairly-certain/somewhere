@@ -718,6 +718,52 @@ impl FakeEngine {
                     .insert(full, payload);
                 answer(200, &Value::Null)
             }
+            ("GET", ["containers", key, "archive"]) => {
+                let Some(id) = Self::by(&state, key) else {
+                    return message(404, format!("No such container: {key}"));
+                };
+                let target = query.get("path").cloned().unwrap_or_default();
+                let payload = if let Some(root) = self.real_root() {
+                    let disk_path = root.join(target.trim_start_matches('/'));
+                    std::fs::read(&disk_path).ok()
+                } else {
+                    state.containers[&id].staged.get(&target).cloned()
+                };
+                let Some(bytes) = payload else {
+                    return message(
+                        404,
+                        format!("Could not find the file {target} in container {id}"),
+                    );
+                };
+                let leaf = target.rsplit('/').next().unwrap_or("file");
+                let mut header = [0u8; 512];
+                let nb = leaf.as_bytes();
+                let copy_len = nb.len().min(100);
+                header[..copy_len].copy_from_slice(&nb[..copy_len]);
+                header[100..108].copy_from_slice(b"0000600\0");
+                header[108..116].copy_from_slice(b"0000000\0");
+                header[116..124].copy_from_slice(b"0000000\0");
+                let sz = format!("{:011o}\0", bytes.len());
+                header[124..136].copy_from_slice(sz.as_bytes());
+                header[136..148].copy_from_slice(b"00000000000\0");
+                header[148..156].fill(b' ');
+                header[156] = b'0';
+                header[257..263].copy_from_slice(b"ustar\0");
+                header[263..265].copy_from_slice(b"00");
+                let csum: u32 = header.iter().map(|b| u32::from(*b)).sum();
+                let csum_s = format!("{csum:06o}\0 ");
+                header[148..156].copy_from_slice(csum_s.as_bytes());
+                let padded = bytes.len().next_multiple_of(512);
+                let mut tar = Vec::with_capacity(512 + padded + 1024);
+                tar.extend_from_slice(&header);
+                tar.extend_from_slice(&bytes);
+                tar.resize(512 + padded + 1024, 0);
+                HttpResponse {
+                    status: 200,
+                    headers: Vec::new(),
+                    body: tar,
+                }
+            }
             ("POST", ["containers", key, "exec"]) => {
                 let Some(id) = Self::by(&state, key) else {
                     return message(404, format!("No such container: {key}"));

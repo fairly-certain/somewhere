@@ -57,11 +57,17 @@ fn stdin_filename(op: &OperationContext) -> String {
 
 /// Encodes one regular file as a POSIX ustar tar archive (mode `0644`).
 pub(crate) fn single_file_tar(name: &str, content: &[u8]) -> Vec<u8> {
+    single_file_tar_with_mode(name, content, 0o644)
+}
+
+/// Encodes one regular file as a POSIX ustar tar archive with permission bits `mode & 0o777`.
+pub(crate) fn single_file_tar_with_mode(name: &str, content: &[u8], mode: u32) -> Vec<u8> {
     let mut header = [0u8; 512];
     let name_bytes = name.as_bytes();
     let copy_len = name_bytes.len().min(100);
     header[..copy_len].copy_from_slice(&name_bytes[..copy_len]);
-    header[100..108].copy_from_slice(b"0000644\0");
+    let mode_field = format!("{:07o}\0", mode & 0o777);
+    header[100..108].copy_from_slice(mode_field.as_bytes());
     header[108..116].copy_from_slice(b"0000000\0");
     header[116..124].copy_from_slice(b"0000000\0");
     let size_field = format!("{:011o}\0", content.len());
@@ -117,7 +123,7 @@ impl Engine {
 
 /// The guest user's home in a container: the image's `HOME`, else root's home when the
 /// image runs as root. None when the image names another user and no home.
-fn home(config: &Config) -> Option<String> {
+pub(crate) fn home(config: &Config) -> Option<String> {
     let named = config
         .env
         .iter()

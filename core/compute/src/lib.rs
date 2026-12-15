@@ -43,6 +43,8 @@ pub mod emulators;
 mod error;
 mod factory;
 pub mod faults;
+pub mod file_transfer;
+mod file_transfer_fallback;
 mod identity;
 mod pressure;
 mod preview;
@@ -70,6 +72,15 @@ pub use factory::{
     RegistryError,
 };
 pub use faults::{Fault, FaultKind, Faults};
+pub use file_transfer::{
+    AbortStagedRequest, CommitStagedReply, CommitStagedRequest, DownloadRangeReply,
+    DownloadRangeRequest, FileTransfer, FileTransferReply, MAX_STAGE_ID_LEN,
+    MAX_TRANSFER_CHUNK_BYTES, StageWriteReply, StageWriteRequest, TransferEntryKind,
+    TransferFuture, TransferStatReply, TransferStatRequest, download_file_streaming,
+    normalize_sha256_hex, sha256_hex, validate_stage_id, validate_transfer_mode,
+    validate_transfer_path,
+};
+pub use file_transfer_fallback::ExecutorTransferFallback;
 pub use identity::{
     Action, Allocation, CloneSource, Constraints, IdleAction, InstanceId, InvalidIdentity,
     Isolation, LifecycleAction, MachineState, Persistence, Platform, Provenance, ProviderKind,

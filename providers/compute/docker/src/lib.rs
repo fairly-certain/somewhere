@@ -36,6 +36,7 @@ mod engine_transfer;
 mod exec;
 mod export;
 mod fence;
+mod file_transfer;
 mod instance;
 mod kind;
 pub mod owner;
@@ -320,7 +321,7 @@ pub fn factory_with_socket_resolver(resolver: SocketResolver) -> Result<Factory,
     let mut factory = sw_sdk::factory_with_exports::<Docker>()?;
     let build = factory.build.clone();
     factory.build = Arc::new(move |factory, config, deps| {
-        if config
+        let mut instance = if config
             .configuration
             .as_object()
             .is_some_and(|obj| obj.get("socket").is_none_or(serde_json::Value::is_null))
@@ -337,11 +338,57 @@ pub fn factory_with_socket_resolver(resolver: SocketResolver) -> Result<Factory,
                 *slot.borrow_mut() = Some(source);
             });
             let _guard = PendingSourceGuard;
-            return build(factory, config, &wrapped_deps);
-        }
-        build(factory, config, deps)
+            let mut built = build(factory, config, &wrapped_deps)?;
+            if let Some(transfer) = build_native_transfer(
+                config,
+                &wrapped_deps,
+                Some(SocketSource::lazy(Arc::clone(&resolver))),
+            ) {
+                built.file_transfer = Some(transfer);
+            }
+            built
+        } else {
+            let mut built = build(factory, config, deps)?;
+            if let Some(transfer) = build_native_transfer(config, deps, None) {
+                built.file_transfer = Some(transfer);
+            }
+            built
+        };
+        let _ = &mut instance;
+        Ok(instance)
     });
     Ok(factory)
+}
+
+fn build_native_transfer(
+    config: &sw_compute::InstanceConfig,
+    deps: &sw_compute::Deps,
+    lazy_source: Option<SocketSource>,
+) -> Option<Arc<dyn sw_compute::FileTransfer>> {
+    let raw_cfg: Configuration = serde_json::from_value(config.configuration.clone()).ok()?;
+    let parsed = parse(&config.id, raw_cfg.clone()).ok()?;
+    let http = deps.http.clone()?;
+    let engine = match (raw_cfg.socket, lazy_source) {
+        (Some(sock), _) => Engine::new(http, sock, deps.clock.clone()),
+        (None, Some(src)) => Engine::new_with_source(http, src, true, deps.clock.clone()),
+        (None, None) => {
+            Engine::new_with_source(http, SocketSource::lazy_default(), true, deps.clock.clone())
+        }
+    };
+    let docker = Docker {
+        id: config.id.clone(),
+        engine,
+        owner: parsed.owner,
+        image: parsed.configuration.image,
+        command: parsed.configuration.command,
+        stop_grace: parsed
+            .configuration
+            .stop_grace_seconds
+            .unwrap_or(DEFAULT_STOP_GRACE),
+        constraints: parsed.constraints,
+        asked: std::sync::Mutex::default(),
+    };
+    Some(Arc::new(file_transfer::DockerFileTransfer::new(docker)))
 }
 
 /// What Cargo says of the kind's executable, as `sw_sdk::main!` reads it.

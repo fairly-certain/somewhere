@@ -1,0 +1,432 @@
+//! Provider-neutral file transfer consumer trait (`FileTransfer`).
+//!
+//! Mirrors [`crate::WorkspaceFs`]: a provider kind with a native binary or archive channel
+//! implements [`FileTransfer`], and [`crate::Instance::file_transfer`] falls back to
+//! [`crate::ExecutorTransferFallback`] over [`crate::Executor`] for every other exec-capable
+//! provider. Every call checks running state without starting a stopped machine, verifies
+//! digests and byte counts, and refuses unsafe paths or symlink escapes with typed
+//! `SW_TRANSFER_*` reasons.
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
+use sw_kernel_types::EffectFuture;
+
+use crate::error::{ProviderError, ProviderRefusal};
+use crate::identity::{Action, MachineState};
+use crate::traits::OperationContext;
+use crate::transfer::{TransferCapabilities, reason as transfer_reason};
+
+/// Maximum length of a single transfer stage identifier.
+pub const MAX_STAGE_ID_LEN: usize = 64;
+
+/// Maximum permitted raw chunk size in one `download_range` or `stage_write_range` call (4 MiB).
+pub const MAX_TRANSFER_CHUNK_BYTES: u64 = 4 * 1024 * 1024;
+
+/// What a [`FileTransfer`] call answered. A machine that is not running answers `NotRunning`
+/// with its current state and never starts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FileTransferReply<T> {
+    Ok(T),
+    NotRunning(MachineState),
+}
+
+impl<T> FileTransferReply<T> {
+    pub fn map<U>(self, f: impl FnOnce(T) -> U) -> FileTransferReply<U> {
+        match self {
+            FileTransferReply::Ok(value) => FileTransferReply::Ok(f(value)),
+            FileTransferReply::NotRunning(state) => FileTransferReply::NotRunning(state),
+        }
+    }
+}
+
+/// Entry classification returned by [`FileTransfer::stat_file`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransferEntryKind {
+    Regular,
+    Directory,
+    Other,
+}
+
+/// Inspect one path inside a running machine before starting a transfer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransferStatRequest {
+    pub machine: String,
+    pub path: String,
+}
+
+/// Metadata observed for one path inside a running machine.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransferStatReply {
+    pub exists: bool,
+    pub kind: Option<TransferEntryKind>,
+    pub size: u64,
+    /// Lowercase hex SHA-256 digest when `exists && kind == Some(TransferEntryKind::Regular)`.
+    pub sha256: Option<String>,
+    /// Unix permission bits (`0o000..=0o777`) when available.
+    pub mode: Option<u32>,
+}
+
+/// Read one bounded byte range from a regular file inside a running machine.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DownloadRangeRequest {
+    pub machine: String,
+    pub path: String,
+    pub offset: u64,
+    pub length: u64,
+}
+
+/// One bounded range read from a regular file inside a running machine.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DownloadRangeReply {
+    pub data: Vec<u8>,
+    pub offset: u64,
+    pub total_size: u64,
+    pub eof: bool,
+    /// Lowercase hex SHA-256 of `data`.
+    pub chunk_sha256: String,
+}
+
+/// Write one bounded byte range into a private staging file for `path`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StageWriteRequest {
+    pub machine: String,
+    pub stage_id: String,
+    pub path: String,
+    pub offset: u64,
+    pub data: Vec<u8>,
+}
+
+/// Receipt for one staged byte range.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StageWriteReply {
+    pub bytes_written: u64,
+    /// Lowercase hex SHA-256 of the written range.
+    pub chunk_sha256: String,
+}
+
+/// Verify a staged file's exact size and whole-file SHA-256 and atomically publish it at `path`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommitStagedRequest {
+    pub machine: String,
+    pub stage_id: String,
+    pub path: String,
+    pub expected_size: u64,
+    /// Lowercase 64-hex SHA-256 digest (with or without a `sha256:` prefix).
+    pub expected_sha256: String,
+    /// Unix permission bits (`0o000..=0o777`).
+    pub mode: u32,
+}
+
+/// Verified publication receipt returned by [`FileTransfer::commit_staged_file`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommitStagedReply {
+    pub size: u64,
+    /// Lowercase 64-hex SHA-256 digest of the published file.
+    pub sha256: String,
+    pub mode: u32,
+}
+
+/// Discard a staged file without touching the live destination `path`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AbortStagedRequest {
+    pub machine: String,
+    pub stage_id: String,
+    pub path: String,
+}
+
+/// A file transfer call's future.
+pub type TransferFuture<'a, T> = EffectFuture<'a, Result<FileTransferReply<T>, ProviderError>>;
+
+/// Provider-neutral verified file transfer operations in a running machine.
+///
+/// Implementations never start a stopped machine, never follow escaping symlinks, and never
+/// publish a file whose byte count or SHA-256 digest differs from what the caller declared.
+pub trait FileTransfer: Send + Sync {
+    /// Truthful directional transfer capabilities reported by this adapter.
+    fn capabilities(&self) -> TransferCapabilities;
+
+    fn stat_file<'a>(
+        &'a self,
+        op: &'a OperationContext,
+        request: TransferStatRequest,
+    ) -> TransferFuture<'a, TransferStatReply>;
+
+    fn download_range<'a>(
+        &'a self,
+        op: &'a OperationContext,
+        request: DownloadRangeRequest,
+    ) -> TransferFuture<'a, DownloadRangeReply>;
+
+    fn stage_write_range<'a>(
+        &'a self,
+        op: &'a OperationContext,
+        request: StageWriteRequest,
+    ) -> TransferFuture<'a, StageWriteReply>;
+
+    fn commit_staged_file<'a>(
+        &'a self,
+        op: &'a OperationContext,
+        request: CommitStagedRequest,
+    ) -> TransferFuture<'a, CommitStagedReply>;
+
+    fn abort_staged_file<'a>(
+        &'a self,
+        op: &'a OperationContext,
+        request: AbortStagedRequest,
+    ) -> TransferFuture<'a, ()>;
+}
+
+/// Lowercase 64-character hex SHA-256 digest of `bytes`.
+#[must_use]
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+/// Normalises and validates a lowercase 64-hex SHA-256 digest (accepting optional `sha256:` prefix).
+pub fn normalize_sha256_hex(raw: &str, machine: &str) -> Result<String, ProviderError> {
+    let trimmed = raw.trim();
+    let hex = trimmed.strip_prefix("sha256:").unwrap_or(trimmed);
+    if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(ProviderRefusal::new(
+            transfer_reason::SW_TRANSFER_INTEGRITY,
+            format!("invalid SHA-256 digest {raw:?}"),
+        )
+        .action(Action::EXEC)
+        .resource(machine)
+        .into());
+    }
+    Ok(hex.to_ascii_lowercase())
+}
+
+/// Validates and normalises a transfer path.
+///
+/// Rejects empty strings, control characters, NUL bytes, `..` traversal segments, `~`,
+/// backslashes, and Windows drive prefixes. Relative paths resolve under `$HOME`; clean
+/// absolute POSIX paths (for example `/workspace/app/dist/out.bin`) are kept absolute.
+pub fn validate_transfer_path(raw: &str, machine: &str) -> Result<String, ProviderError> {
+    let trimmed = raw.trim();
+    let bytes = trimmed.as_bytes();
+    if trimmed.is_empty()
+        || trimmed.chars().any(char::is_control)
+        || trimmed.contains('\\')
+        || trimmed.starts_with('~')
+        || (bytes.len() >= 2 && bytes[1] == b':')
+    {
+        return Err(ProviderRefusal::new(
+            transfer_reason::SW_TRANSFER_PATH_UNSAFE,
+            format!("unsafe transfer path {raw:?}"),
+        )
+        .action(Action::EXEC)
+        .resource(machine)
+        .into());
+    }
+    let is_abs = trimmed.starts_with('/');
+    let mut parts = Vec::new();
+    for seg in trimmed.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            return Err(ProviderRefusal::new(
+                transfer_reason::SW_TRANSFER_PATH_UNSAFE,
+                format!("transfer path {raw:?} must not contain '..'"),
+            )
+            .action(Action::EXEC)
+            .resource(machine)
+            .into());
+        }
+        parts.push(seg);
+    }
+    if parts.is_empty() {
+        return Err(ProviderRefusal::new(
+            transfer_reason::SW_TRANSFER_PATH_UNSAFE,
+            format!("transfer path {raw:?} must name a file"),
+        )
+        .action(Action::EXEC)
+        .resource(machine)
+        .into());
+    }
+    if is_abs {
+        Ok(format!("/{}", parts.join("/")))
+    } else {
+        Ok(parts.join("/"))
+    }
+}
+
+/// Validates a stage identifier (`[A-Za-z0-9_-]{1,64}`).
+pub fn validate_stage_id<'a>(raw: &'a str, machine: &str) -> Result<&'a str, ProviderError> {
+    if raw.is_empty()
+        || raw.len() > MAX_STAGE_ID_LEN
+        || !raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(ProviderRefusal::new(
+            transfer_reason::SW_TRANSFER_PATH_UNSAFE,
+            format!("invalid transfer stage identifier {raw:?}"),
+        )
+        .action(Action::EXEC)
+        .resource(machine)
+        .into());
+    }
+    Ok(raw)
+}
+
+/// Validates POSIX file permission bits (`0o000..=0o777`).
+pub fn validate_transfer_mode(mode: u32, machine: &str) -> Result<u32, ProviderError> {
+    if mode > 0o777 {
+        return Err(ProviderRefusal::new(
+            transfer_reason::SW_TRANSFER_PATH_UNSAFE,
+            format!("transfer permission mode {mode:#o} must stay within 0000..=0777"),
+        )
+        .action(Action::EXEC)
+        .resource(machine)
+        .into());
+    }
+    Ok(mode)
+}
+
+/// Streams a regular file from `transfer` in bounded chunks of at most `chunk_bytes`, feeding
+/// each verified chunk to `on_chunk` and verifying the whole-file byte count and SHA-256 against
+/// `stat_file` before returning.
+pub async fn download_file_streaming<F>(
+    transfer: &dyn FileTransfer,
+    op: &OperationContext,
+    machine: &str,
+    path: &str,
+    chunk_bytes: u64,
+    mut on_chunk: F,
+) -> Result<FileTransferReply<CommitStagedReply>, ProviderError>
+where
+    F: FnMut(&[u8]) -> Result<(), ProviderError>,
+{
+    let clean_path = validate_transfer_path(path, machine)?;
+    let step = chunk_bytes.clamp(1, MAX_TRANSFER_CHUNK_BYTES);
+    let stat = match transfer
+        .stat_file(
+            op,
+            TransferStatRequest {
+                machine: machine.to_owned(),
+                path: clean_path.clone(),
+            },
+        )
+        .await?
+    {
+        FileTransferReply::NotRunning(state) => return Ok(FileTransferReply::NotRunning(state)),
+        FileTransferReply::Ok(s) => s,
+    };
+    if !stat.exists {
+        return Err(ProviderRefusal::new(
+            crate::error::reason::SW_PROVIDER_TARGET_ABSENT,
+            format!("remote file {clean_path:?} does not exist"),
+        )
+        .action(Action::EXEC)
+        .resource(machine)
+        .into());
+    }
+    if stat.kind != Some(TransferEntryKind::Regular) {
+        return Err(ProviderRefusal::new(
+            transfer_reason::SW_TRANSFER_PATH_UNSAFE,
+            format!("remote path {clean_path:?} is not a regular file"),
+        )
+        .action(Action::EXEC)
+        .resource(machine)
+        .into());
+    }
+    let expected_sha = stat
+        .sha256
+        .as_deref()
+        .map(|s| normalize_sha256_hex(s, machine))
+        .transpose()?;
+    let mut hasher = Sha256::new();
+    let mut offset: u64 = 0;
+
+    if stat.size > 0 {
+        while offset < stat.size {
+            let want = (stat.size - offset).min(step);
+            let reply = match transfer
+                .download_range(
+                    op,
+                    DownloadRangeRequest {
+                        machine: machine.to_owned(),
+                        path: clean_path.clone(),
+                        offset,
+                        length: want,
+                    },
+                )
+                .await?
+            {
+                FileTransferReply::NotRunning(state) => {
+                    return Ok(FileTransferReply::NotRunning(state));
+                }
+                FileTransferReply::Ok(r) => r,
+            };
+            if reply.total_size != stat.size {
+                return Err(ProviderRefusal::new(
+                    transfer_reason::SW_TRANSFER_SOURCE_CHANGED,
+                    format!(
+                        "remote file {clean_path:?} changed size during download ({} -> {})",
+                        stat.size, reply.total_size
+                    ),
+                )
+                .action(Action::EXEC)
+                .resource(machine)
+                .into());
+            }
+            if reply.offset != offset || reply.data.is_empty() || reply.data.len() as u64 > want {
+                return Err(ProviderRefusal::new(
+                    transfer_reason::SW_TRANSFER_INTEGRITY,
+                    format!("unexpected chunk bounds at offset {offset} for {clean_path:?}"),
+                )
+                .action(Action::EXEC)
+                .resource(machine)
+                .into());
+            }
+            let got_chunk_sha = sha256_hex(&reply.data);
+            if got_chunk_sha != reply.chunk_sha256 {
+                return Err(ProviderRefusal::new(
+                    transfer_reason::SW_TRANSFER_INTEGRITY,
+                    format!("chunk SHA-256 mismatch at offset {offset} for {clean_path:?}"),
+                )
+                .action(Action::EXEC)
+                .resource(machine)
+                .into());
+            }
+            hasher.update(&reply.data);
+            on_chunk(&reply.data)?;
+            offset = offset.saturating_add(reply.data.len() as u64);
+        }
+    }
+
+    let final_digest = hasher.finalize();
+    let mut final_hex = String::with_capacity(64);
+    for byte in final_digest {
+        use std::fmt::Write as _;
+        let _ = write!(final_hex, "{byte:02x}");
+    }
+    if let Some(expected) = expected_sha
+        && expected != final_hex
+    {
+        return Err(ProviderRefusal::new(
+            transfer_reason::SW_TRANSFER_SOURCE_CHANGED,
+            format!(
+                "remote file {clean_path:?} digest changed during download (expected {expected}, got {final_hex})"
+            ),
+        )
+        .action(Action::EXEC)
+        .resource(machine)
+        .into());
+    }
+    Ok(FileTransferReply::Ok(CommitStagedReply {
+        size: stat.size,
+        sha256: final_hex,
+        mode: stat.mode.unwrap_or(0o600) & 0o777,
+    }))
+}

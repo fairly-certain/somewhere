@@ -281,7 +281,11 @@ impl Suite {
     }
 
     /// Obtains a stopped machine under `line`/`part` for executor or preview checks.
-    fn machine_verbs_for(&mut self, line: Line, part: &str) -> Result<RunVerbs, Outcome> {
+    pub(crate) fn machine_verbs_for(
+        &mut self,
+        line: Line,
+        part: &str,
+    ) -> Result<RunVerbs, Outcome> {
         if let Some(why) = &self.h.no_effects {
             return Err(skip(why.clone()));
         }

@@ -339,7 +339,7 @@ async fn minimal_ts_provider_passes_full_23_line_conformance_suite() {
 
     eprint!("{report}");
     assert_eq!(report.lines.len(), Line::ALL.len());
-    assert_eq!(report.lines.len(), 23);
+    assert_eq!(report.lines.len(), 24);
     assert!(report.failed().is_empty(), "failures:\n{report}");
 
     for expected_pass in [

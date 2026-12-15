@@ -63,6 +63,7 @@ pub mod bundle_matrix;
 mod cycle1_invariants;
 mod dogfood;
 mod drive;
+pub mod file_transfer;
 pub mod host_faults;
 pub mod network;
 pub mod pack_behaviour;
@@ -122,11 +123,12 @@ pub enum Line {
     PostDeleteTombstoneStability,
     ServerTtlCeiling,
     AccountScopePrivacy,
+    FileTransfer,
     ResourceLeaks,
 }
 
 impl Line {
-    pub const ALL: [Line; 23] = [
+    pub const ALL: [Line; 24] = [
         Line::InventoryIdentity,
         Line::UnsupportedActions,
         Line::Timeout,
@@ -149,6 +151,7 @@ impl Line {
         Line::PostDeleteTombstoneStability,
         Line::ServerTtlCeiling,
         Line::AccountScopePrivacy,
+        Line::FileTransfer,
         Line::ResourceLeaks,
     ];
 
@@ -176,6 +179,7 @@ impl Line {
             Line::PostDeleteTombstoneStability => "post_delete_tombstone_stability",
             Line::ServerTtlCeiling => "server_ttl_ceiling",
             Line::AccountScopePrivacy => "account_scope_privacy",
+            Line::FileTransfer => "file_transfer",
             Line::ResourceLeaks => "resource_leaks",
         }
     }
@@ -508,6 +512,7 @@ pub fn run(factory: Factory, harness: Harness) -> Result<Report, SetupError> {
             Line::PostDeleteTombstoneStability => suite.tombstone_stability_parts(),
             Line::ServerTtlCeiling => suite.ttl_ceiling_parts(),
             Line::AccountScopePrivacy => suite.account_scope_parts(),
+            Line::FileTransfer => suite.file_transfer_parts(),
             Line::ResourceLeaks => vec![("none_left", outcome(suite.leaks()))],
         };
         lines.push(LineReport { line, parts });
