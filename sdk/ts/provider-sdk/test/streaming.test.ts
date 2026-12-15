@@ -651,6 +651,38 @@ describe("Phase 2 TS Provider SDK streaming primitives", () => {
         transfer: downloadSpec,
       }),
     ).rejects.toThrow("scoped transfer handles are only supported on Unix deps.http");
+
+    // All three HTTPS streaming entry points also reject scoped transfers at runtime before opening a socket.
+    await expect(
+      net.requestStream("files", {
+        method: "GET",
+        path: "/v1/export",
+        transfer: downloadSpec,
+      } as unknown as Parameters<Net["requestStream"]>[1]),
+    ).rejects.toThrow("scoped transfer handles are not supported on HTTPS streaming methods");
+
+    await expect(
+      net.downloadInto(
+        "files",
+        {
+          method: "GET",
+          path: "/v1/export",
+          transfer: downloadSpec,
+        } as unknown as Parameters<Net["downloadInto"]>[1],
+        () => {},
+      ),
+    ).rejects.toThrow("scoped transfer handles are not supported on HTTPS streaming methods");
+
+    await expect(
+      net.uploadFrom("files", {
+        method: "PUT",
+        path: "/v1/upload",
+        source: (async function* () {
+          yield new Uint8Array([1]);
+        })(),
+        transfer: uploadSpec,
+      } as unknown as Parameters<Net["uploadFrom"]>[1]),
+    ).rejects.toThrow("scoped transfer handles are not supported on HTTPS streaming methods");
   });
 
   test("Net.http rejects AsyncIterable upload bodies on Unix destinations without pulling chunks", async () => {

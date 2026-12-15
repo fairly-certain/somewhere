@@ -126,8 +126,6 @@ export interface StreamRequestOptions {
   idleTimeoutMs?: number;
   /** Optional hard response byte ceiling (`NetError` with `code: "body_limit"` when exceeded). */
   maxResponseBytes?: number;
-  /** Optional scoped transfer handle for Unix `deps.http` destinations (default `"in_memory"`). */
-  transfer?: WireTransferSpec;
   signal?: AbortSignal;
 }
 
@@ -1111,6 +1109,16 @@ export class Net {
     destination: string,
     options: StreamRequestOptions,
   ): Promise<StreamHttpResponse> {
+    const rawTransfer = (options as { transfer?: unknown }).transfer;
+    if (rawTransfer !== undefined && rawTransfer !== "in_memory") {
+      throw new NetError(
+        "io",
+        "forge-sdk",
+        "scoped transfer handles are not supported on HTTPS streaming methods",
+        undefined,
+        false,
+      );
+    }
     const method = options.method.toUpperCase();
     const headers = normalizeHeaders(options.headers);
     let body: Uint8Array | AsyncIterable<Uint8Array> | undefined;
@@ -1231,6 +1239,16 @@ export class Net {
    * backpressure, returning the bounded metadata response (default 4 MiB cap).
    */
   async uploadFrom(destination: string, options: UploadFromOptions): Promise<HttpResponse> {
+    const rawTransfer = (options as { transfer?: unknown }).transfer;
+    if (rawTransfer !== undefined && rawTransfer !== "in_memory") {
+      throw new NetError(
+        "io",
+        "forge-sdk",
+        "scoped transfer handles are not supported on HTTPS streaming methods",
+        undefined,
+        false,
+      );
+    }
     const method = options.method.toUpperCase();
     const headers = normalizeHeaders(options.headers);
     const path = options.path.startsWith("/") ? options.path : `/${options.path}`;
