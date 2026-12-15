@@ -42,6 +42,10 @@ pub(crate) trait PeerTransportResolver: Send + Sync + std::fmt::Debug {
         &'a self,
         host: &'a str,
     ) -> EffectFuture<'a, Result<Arc<dyn PeerTransferTransport>, EffectError>>;
+
+    fn local_daemon_id(&self) -> Option<String> {
+        None
+    }
 }
 
 #[derive(Debug)]
@@ -50,6 +54,10 @@ struct FederationPeerResolver {
 }
 
 impl PeerTransportResolver for FederationPeerResolver {
+    fn local_daemon_id(&self) -> Option<String> {
+        self.federation.own_daemon_id().map(|id| id.to_string())
+    }
+
     fn resolve<'a>(
         &'a self,
         host: &'a str,
@@ -196,7 +204,12 @@ fn parse_network_scope(raw: &str) -> Result<NetworkScope, EffectError> {
 impl SwdTransferCopy {
     fn is_remote_host(&self, host: Option<&str>) -> Option<String> {
         let h = host.map(str::trim).filter(|s| !s.is_empty())?;
-        if h.eq_ignore_ascii_case(&self.local_host) {
+        if h.eq_ignore_ascii_case(&self.local_host)
+            || self
+                .peer_resolver
+                .local_daemon_id()
+                .is_some_and(|id| h.eq_ignore_ascii_case(&id))
+        {
             None
         } else {
             Some(h.to_owned())

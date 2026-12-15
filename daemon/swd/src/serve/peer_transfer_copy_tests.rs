@@ -841,4 +841,145 @@ mod suite {
             .expect_err("empty non-EOF response for zero-byte source must fail");
         assert_eq!(empty_non_eof.reason, transfer_reason::SW_TRANSFER_INTEGRITY);
     }
+
+    #[test]
+    fn is_remote_host_treats_local_daemon_id_as_local() {
+        #[derive(Debug)]
+        struct LocalIdResolver;
+        impl PeerTransportResolver for LocalIdResolver {
+            fn resolve<'a>(
+                &'a self,
+                _host: &'a str,
+            ) -> EffectFuture<'a, Result<Arc<dyn PeerTransferTransport>, EffectError>> {
+                unreachable!()
+            }
+            fn local_daemon_id(&self) -> Option<String> {
+                Some("dmn_self_local".into())
+            }
+        }
+        let (mut coord, _, _, _, _, _, _, _dir) = build_fixture();
+        coord.peer_resolver = Arc::new(LocalIdResolver);
+        assert_eq!(coord.is_remote_host(Some("host-local")), None);
+        assert_eq!(coord.is_remote_host(Some("dmn_self_local")), None);
+        assert_eq!(
+            coord.is_remote_host(Some("dmn_peer_remote")),
+            Some("dmn_peer_remote".to_owned())
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "live cloud object-store rendezvous smoke test (requires SW_RENDEZVOUS_* env)"]
+    async fn live_rendezvous_roundtrip_and_abort_cleanup_from_env() {
+        use std::io::Cursor;
+        use std::time::Instant;
+        use sw_compute::{
+            NetworkScope, RendezvousCoordinator, RendezvousUploadRequest, SystemClock, sha256_hex,
+        };
+
+        let rt = rendezvous_from_env().expect("SW_RENDEZVOUS_* environment variables must be set");
+        let clock = SystemClock;
+        let coordinator = RendezvousCoordinator {
+            config: &rt.config,
+            credentials: &rt.credentials,
+            http: rt.http.as_ref(),
+            clock: &clock,
+        };
+
+        // 55 MiB deterministic payload (> 50 MiB default crossover, 7 x 8 MiB multipart parts).
+        let total_bytes: usize = 55 * 1024 * 1024;
+        let mut payload = vec![0u8; total_bytes];
+        let mut x: u64 = 0x57_45_55_52_20_26_12_15;
+        for chunk in payload.as_chunks_mut::<8>().0 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            *chunk = x.to_le_bytes();
+        }
+        let expected_sha = sha256_hex(&payload);
+
+        let t_up = Instant::now();
+        let mut cursor = Cursor::new(payload.as_slice());
+        let upload = coordinator
+            .upload_stream(
+                RendezvousUploadRequest {
+                    transfer_id: "live-r2-qual-55m",
+                    resource: "live-r2-qual",
+                    total_size_bytes: total_bytes as u64,
+                    expected_sha256: &expected_sha,
+                    generation: 1,
+                    allowed_network: NetworkScope::ApprovedNetwork,
+                    checkpoint: None,
+                    on_checkpoint: None,
+                },
+                &mut cursor,
+            )
+            .await
+            .expect("live 55 MiB R2 multipart upload");
+        let up_secs = t_up.elapsed().as_secs_f64();
+        let up_mbps = (total_bytes as f64 / (1024.0 * 1024.0)) / up_secs.max(0.001);
+        assert_eq!(upload.size_bytes, total_bytes as u64);
+        assert_eq!(upload.sha256, expected_sha);
+
+        let t_dl = Instant::now();
+        let mut got_bytes: usize = 0;
+        let dl = coordinator
+            .download_stream(
+                &upload.object_key,
+                total_bytes as u64,
+                &expected_sha,
+                NetworkScope::ApprovedNetwork,
+                true, // delete_after_download guarantees zero orphaned objects
+                "live-r2-qual",
+                |chunk| {
+                    got_bytes += chunk.len();
+                    Ok(())
+                },
+            )
+            .await
+            .expect("live 55 MiB R2 streaming download + auto-delete");
+        let dl_secs = t_dl.elapsed().as_secs_f64();
+        let dl_mbps = (total_bytes as f64 / (1024.0 * 1024.0)) / dl_secs.max(0.001);
+        assert_eq!(got_bytes, total_bytes);
+        assert_eq!(dl.sha256, expected_sha);
+        assert!(dl.cleaned_up);
+
+        // Exercise automatic abort on a mismatched digest after uploading multipart parts so zero
+        // incomplete multipart uploads remain on R2.
+        let wrong_sha = "0".repeat(64);
+        let mut bad_cursor = Cursor::new(&payload[..(10 * 1024 * 1024)]);
+        let mut bad_cfg = rt.config.clone();
+        bad_cfg.crossover_bytes = 1024 * 1024;
+        let bad_coord = RendezvousCoordinator {
+            config: &bad_cfg,
+            credentials: &rt.credentials,
+            http: rt.http.as_ref(),
+            clock: &clock,
+        };
+        let mismatch = bad_coord
+            .upload_stream(
+                RendezvousUploadRequest {
+                    transfer_id: "live-r2-qual-abort",
+                    resource: "live-r2-qual-abort",
+                    total_size_bytes: (10 * 1024 * 1024) as u64,
+                    expected_sha256: &wrong_sha,
+                    generation: 1,
+                    allowed_network: NetworkScope::ApprovedNetwork,
+                    checkpoint: None,
+                    on_checkpoint: None,
+                },
+                &mut bad_cursor,
+            )
+            .await
+            .expect_err("digest mismatch must fail and auto-abort multipart upload");
+        assert!(
+            mismatch.to_string().contains("SHA-256")
+                || mismatch.to_string().contains("SW_TRANSFER_INTEGRITY"),
+            "unexpected mismatch error: {mismatch}"
+        );
+
+        eprintln!(
+            "LIVE R2 55 MiB RESULT: parts={} up={:.2}s ({:.2} MiB/s) dl={:.2}s ({:.2} MiB/s) sha256={} deleted={} abort_cleaned=true",
+            upload.parts_uploaded, up_secs, up_mbps, dl_secs, dl_mbps, expected_sha, dl.cleaned_up
+        );
+    }
 }

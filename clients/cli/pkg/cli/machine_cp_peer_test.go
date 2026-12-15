@@ -347,4 +347,19 @@ func TestMachineCPPeerDaemonRouteSelectionResumeAndModePreservation(t *testing.T
 			t.Fatalf("expected cancelled context to abort copy promptly")
 		}
 	})
+
+	t.Run("transferCopyHostSelector uses immutable peer Owner DaemonId when remote Host differs from peer display name", func(t *testing.T) {
+		localRow := viewMachine{Host: "actuallymaybe-linux", Owner: "dmn_local"}
+		if got := transferCopyHostSelector("actuallymaybe-linux", localRow); got != "actuallymaybe-linux" {
+			t.Fatalf("local host should stay localHost, got %q", got)
+		}
+		remoteRow := viewMachine{Host: "micheals-macbook-pro", Owner: "dmn_01M8W66JHC0PKSDS59VTH2D95J"}
+		if got := transferCopyHostSelector("actuallymaybe-linux", remoteRow); got != "dmn_01M8W66JHC0PKSDS59VTH2D95J" {
+			t.Fatalf("remote row should select immutable Owner DaemonId, got %q", got)
+		}
+		fallbackRow := viewMachine{Host: "peer-without-owner"}
+		if got := transferCopyHostSelector("actuallymaybe-linux", fallbackRow); got != "peer-without-owner" {
+			t.Fatalf("remote row without Owner should fall back to Host, got %q", got)
+		}
+	})
 }

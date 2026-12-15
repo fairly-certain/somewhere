@@ -130,9 +130,22 @@ type daemonTransferCopyResponse struct {
 	ResumedBytes int64  `json:"resumed_bytes"`
 }
 
+func transferCopyHostSelector(localHost string, row viewMachine) string {
+	host := strings.TrimSpace(row.Host)
+	local := strings.TrimSpace(localHost)
+	if host != "" && local != "" && strings.EqualFold(host, local) {
+		return host
+	}
+	if owner := strings.TrimSpace(row.Owner); owner != "" {
+		return owner
+	}
+	return host
+}
+
 func tryDaemonTransferCopy(
 	ctx context.Context,
 	access daemonAccess,
+	localHost string,
 	srcRow viewMachine,
 	srcTarget, srcPath string,
 	dstRow viewMachine,
@@ -147,10 +160,10 @@ func tryDaemonTransferCopy(
 	}
 	payload := daemonTransferCopyRequest{
 		SrcMachine:   srcTarget,
-		SrcHost:      strings.TrimSpace(srcRow.Host),
+		SrcHost:      transferCopyHostSelector(localHost, srcRow),
 		SrcPath:      srcPath,
 		DstMachine:   dstTarget,
-		DstHost:      strings.TrimSpace(dstRow.Host),
+		DstHost:      transferCopyHostSelector(localHost, dstRow),
 		DstPath:      dstPath,
 		NetworkScope: networkScope,
 	}
@@ -235,7 +248,7 @@ func copyMachineToMachine(
 	// local FileTransfer) unless explicit local-disk --resume continuation is requested.
 	if !resume {
 		if res, handled, err := tryDaemonTransferCopy(
-			ctx, access, srcRow, srcTarget, srcPath, dstRow, dstTarget, dstPath, mode, modeExplicit, networkScope, timeoutSeconds,
+			ctx, access, localHost, srcRow, srcTarget, srcPath, dstRow, dstTarget, dstPath, mode, modeExplicit, networkScope, timeoutSeconds,
 		); err != nil || handled {
 			return res, err
 		}
