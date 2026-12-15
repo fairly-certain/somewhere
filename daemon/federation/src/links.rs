@@ -27,52 +27,26 @@ use std::time::Duration;
 use jiff::{SignedDuration, Timestamp};
 use rand::RngExt as _;
 use rand::rngs::StdRng;
-use serde_json::{Value, json};
-use sw_kernel::Health;
+use serde_json::Value;
 use tokio::sync::{Notify, watch};
 use tokio::task::JoinSet;
 
 use crate::Federation;
 use crate::client::{GREETING_TIMEOUT, PeerError};
+#[cfg(test)]
+use crate::links_row::row;
+use crate::links_row::row_with_sync;
 use crate::peers::Peer;
 
 #[cfg(test)]
 use crate::link_state::BACKOFF_CAP;
 pub use crate::link_state::{Answer, Link, SyncState};
-use crate::link_state::{CATCHUP_PAUSE, IDLE_JITTER_MS, INTERVAL};
+use crate::link_state::{CATCHUP_PAUSE, IDLE_JITTER_MS, INTERVAL, status_tag};
 
 /// Jitter on the greeting schedule.
 const JITTER_MS: u64 = 5_000;
 /// How many greetings run at once.
 const CONCURRENT: usize = 4;
-
-type StatusTag = (
-    bool,
-    bool,
-    bool,
-    Option<(Option<String>, String)>,
-    SyncState,
-);
-
-fn status_tag(link: &Link, sync: &SyncState) -> StatusTag {
-    let failure = link
-        .failure()
-        .map(|(reason, err)| (reason.map(str::to_owned), err.to_owned()));
-    (
-        matches!(link, Link::Answered(_)),
-        matches!(
-            link,
-            Link::Failing {
-                failures: 1,
-                last: Some(_),
-                ..
-            }
-        ),
-        matches!(link, Link::Revoked { .. }),
-        failure,
-        sync.clone(),
-    )
-}
 
 /// One enrolled peer as the greeter keeps it.
 #[derive(Debug, Clone)]
@@ -580,86 +554,6 @@ impl Exchange {
     }
 }
 
-/// One peer's `daemon` View row: its own row as its last exchange reported it, the owner's
-/// freshness from its newest heartbeat, whether it answered the last exchange, and
-/// `draining` while it said a pre-sleep goodbye.
-#[cfg(test)]
-fn row(
-    peer: &Peer,
-    link: &Link,
-    replicated: Option<Timestamp>,
-    now: Timestamp,
-    draining: bool,
-) -> Value {
-    row_with_sync(peer, link, &SyncState::Current, replicated, now, draining)
-}
-
-fn row_with_sync(
-    peer: &Peer,
-    link: &Link,
-    sync: &SyncState,
-    replicated: Option<Timestamp>,
-    now: Timestamp,
-    draining: bool,
-) -> Value {
-    let last = link.last();
-    let heartbeat = last.and_then(|a| a.heartbeat_at).max(replicated);
-    let health = Health::of(heartbeat, now);
-    let current = last.map(|a| {
-        let mut current = json!({
-            "daemon": peer.daemon,
-            "epoch": a.epoch,
-            "build": a.build,
-            "protocol": {},
-        });
-        if let (Some((min, max)), Some(members)) = (a.api, current.as_object_mut()) {
-            members.insert("api".into(), json!({"min": min, "max": max}));
-        }
-        current
-    });
-    let mut row = json!({
-        "key": peer.daemon,
-        "source": peer.daemon,
-        "current": current,
-        "previous": null,
-        "changes": 0,
-        "runs": u64::from(last.is_some()),
-        "freshness": match health {
-            Health::Current => "current",
-            Health::Unknown => "unknown",
-            Health::Stale | Health::Unavailable => "stale",
-        },
-        "owner": peer.daemon,
-        "origin": peer.daemon,
-        "owner_freshness": health.freshness(),
-        "reachable": link.is_reachable(now),
-        "revoked": matches!(link, Link::Revoked { .. }),
-        "daemon_health": health.daemon_health(),
-    });
-    if let Some(members) = row.as_object_mut() {
-        if let Some(answer) = last {
-            members.insert("observed_at".into(), json!(answer.at));
-            members.insert("received_at".into(), json!(answer.at));
-        }
-        if let Some(seen) = heartbeat {
-            members.insert("last_seen".into(), json!(seen));
-        }
-        if draining {
-            members.insert("draining".into(), json!(true));
-        }
-        if sync.is_active() {
-            members.insert("sync_state".into(), json!(sync.label()));
-        }
-        if let Some((reason, error)) = link.failure() {
-            members.insert("last_error".into(), json!(error));
-            if let Some(reason) = reason {
-                members.insert("last_error_reason".into(), json!(reason));
-            }
-        }
-    }
-    row
-}
-
 /// Reaches every enrolled peer on the schedule until `stop` turns true. Before each pass the
 /// replicas of origins that are no longer enrolled authorities, or were revoked, are dropped.
 /// Uses a persistent [`JoinSet`] so one slow or stalled peer never blocks healthy peers or
@@ -671,6 +565,7 @@ pub(crate) async fn greet(federation: Arc<Federation>, mut stop: watch::Receiver
     federation.replicas.load();
     let mut last_peers_gen: Option<u64> = None;
     let mut last_evict = federation.now();
+    let mut net_changes = federation.listener.subscribe_network_changes();
     let mut greetings: JoinSet<String> = JoinSet::new();
     let mut in_flight: BTreeMap<tokio::task::Id, String> = BTreeMap::new();
     loop {
@@ -745,6 +640,9 @@ pub(crate) async fn greet(federation: Arc<Federation>, mut stop: watch::Receiver
                 }
             }
             _ = sleep => {}
+            Ok(()) = net_changes.changed() => {
+                federation.links.trigger_all();
+            }
             _ = federation.links.nudge.notified() => {}
             _ = stop.wait_for(|s| *s) => {
                 greetings.abort_all();
@@ -799,6 +697,8 @@ async fn greeting(
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
 
     fn at(s: i64) -> Timestamp {

@@ -250,10 +250,9 @@ impl Federation {
                     &"it is not enrolled here as an authority this daemon reaches",
                 )
             })?;
-        let now = self.now();
         let silent = match self.links.link(owner) {
             Some(ref link @ crate::links::Link::Failing { ref error, .. })
-                if !link.is_reachable(now) =>
+                if !link.is_reachable(self.now()) =>
             {
                 Some(error.clone())
             }

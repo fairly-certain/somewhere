@@ -37,6 +37,7 @@ pub mod hlc;
 pub mod hrw;
 mod link_state;
 pub mod links;
+mod links_row;
 pub mod listener;
 pub mod localapi;
 pub mod notices;
@@ -55,6 +56,7 @@ pub mod seat;
 mod server;
 pub mod store;
 pub mod sync;
+mod sync_endpoints;
 pub mod tailnet_clients;
 mod tls;
 pub mod tunnel;
@@ -687,24 +689,6 @@ pub async fn serve_gated(
     let tunnels_for_shutdown = federation.tunnels.clone();
     tunnels_for_shutdown.attach_stop(stop.clone());
     tasks.spawn(links::greet(federation.clone(), stop.clone()));
-    {
-        let mut net_changes = federation.listener.subscribe_network_changes();
-        let fed_for_net = federation.clone();
-        let mut stop_for_net = stop.clone();
-        tasks.spawn(async move {
-            loop {
-                tokio::select! {
-                    changed = net_changes.changed() => {
-                        if changed.is_err() {
-                            break;
-                        }
-                        fed_for_net.links.trigger_all();
-                    }
-                    _ = stop_for_net.wait_for(|s| *s) => break,
-                }
-            }
-        });
-    }
     if let Ok(daemon) = federation.daemon() {
         tasks.spawn(notices::follow(
             federation.clone(),

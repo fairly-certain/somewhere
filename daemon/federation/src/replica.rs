@@ -152,6 +152,8 @@ pub struct Stored {
     pub contact: Option<Timestamp>,
 }
 
+mod admit;
+use admit::AdmittedPage;
 mod delta;
 pub use delta::SaveDelta;
 mod snapshot;
@@ -200,13 +202,6 @@ fn refused(code: Code, reason: Reason, message: String) -> EffectError {
         chain: Vec::new(),
         retryable: false,
     }
-}
-
-struct AdmittedPage<'a> {
-    backfill: Vec<&'a Frame>,
-    forward: Vec<&'a Frame>,
-    next_cursor_epoch: Option<u64>,
-    duplicates: usize,
 }
 
 impl Replica {
@@ -432,7 +427,7 @@ impl Replica {
     }
 
     /// Checks that a page or a snapshot page is the origin's own.
-    fn check(&self, origin: &str, me: &str) -> Result<(), EffectError> {
+    pub(super) fn check(&self, origin: &str, me: &str) -> Result<(), EffectError> {
         if origin == me {
             return Err(refused(
                 Code::Failed,
@@ -455,7 +450,7 @@ impl Replica {
         Ok(())
     }
 
-    fn stale(&self, what: &str, expected: u64, current: u64) -> EffectError {
+    pub(super) fn stale(&self, what: &str, expected: u64, current: u64) -> EffectError {
         refused(
             Code::StaleGeneration,
             reason::SW_REPLICA_GENERATION,
@@ -464,127 +459,6 @@ impl Replica {
                 self.origin
             ),
         )
-    }
-
-    /// Checks every frame before any is folded, so a refused page keeps nothing, and answers
-    /// the backfill frames, sequence-ordered forward frames, new `cursor_epoch` floor, and
-    /// duplicate count.
-    fn admit<'a>(
-        &self,
-        frames: &'a [Frame],
-        after: u64,
-        page_epoch: u64,
-        me: &str,
-    ) -> Result<AdmittedPage<'a>, EffectError> {
-        let forward_ops: BTreeSet<OperationId> = frames
-            .iter()
-            .filter(|f| f.seq > after)
-            .map(|f| f.operation)
-            .collect();
-        let mut seen = BTreeSet::new();
-        let mut backfill = Vec::new();
-        let mut forward = Vec::new();
-        let mut duplicates = 0;
-        for frame in frames {
-            self.check(&frame.origin, me)?;
-            if frame.entry.seq.get() != frame.seq || frame.entry.operation != frame.operation {
-                return Err(refused(
-                    Code::Failed,
-                    reason::SW_REPLICA_ENTRY,
-                    format!(
-                        "{} sent a frame at {} whose entry is {} of {}",
-                        self.origin, frame.seq, frame.entry.seq, frame.entry.operation
-                    ),
-                ));
-            }
-            if !seen.insert(frame.seq) {
-                duplicates += 1;
-                continue;
-            }
-            if frame.seq <= after {
-                // Accept backfilled opening Accepted/Intent/Repin entries for a dynamic-feed
-                // Operation whose forward entries appear in this same page when the replica
-                // does not already hold them. Backfill is historical context: it must not claim
-                // a future epoch above `page_epoch`, and it neither advances nor lowers
-                // `cursor_epoch`.
-                let needed_opening = matches!(
-                    frame.entry.body,
-                    Body::Accepted(_)
-                        | Body::Intent(_)
-                        | Body::Admitted(sw_kernel::Admitted::Repin { .. })
-                ) && forward_ops.contains(&frame.operation)
-                    && !self
-                        .fold
-                        .journal(frame.operation)
-                        .iter()
-                        .any(|e| e.seq == frame.entry.seq);
-                if !needed_opening {
-                    duplicates += 1;
-                    continue;
-                }
-                if frame.epoch > page_epoch {
-                    return Err(refused(
-                        Code::StaleGeneration,
-                        reason::SW_REPLICA_GENERATION,
-                        format!(
-                            "{} sent backfilled entry {} at epoch {}, above page epoch {page_epoch}; nothing was kept",
-                            self.origin, frame.seq, frame.epoch
-                        ),
-                    ));
-                }
-                backfill.push(frame);
-                continue;
-            }
-            forward.push(frame);
-        }
-        // Sort backfill and forward frames by sequence so validating against older authorities
-        // (whose in-place heartbeat coalescing could emit frames out of sequence order) still
-        // enforces strict monotonic epoch and resource-generation checks in log order.
-        backfill.sort_by_key(|f| f.seq);
-        forward.sort_by_key(|f| f.seq);
-
-        let mut running_cursor_epoch = self.cursor_epoch;
-        let mut generations: BTreeMap<&str, u64> = BTreeMap::new();
-        for frame in &forward {
-            if frame.epoch > page_epoch {
-                return Err(refused(
-                    Code::StaleGeneration,
-                    reason::SW_REPLICA_GENERATION,
-                    format!(
-                        "{} sent entry {} at epoch {}, above page epoch {page_epoch}; nothing was kept",
-                        self.origin, frame.seq, frame.epoch
-                    ),
-                ));
-            }
-            if let Some(floor) = running_cursor_epoch
-                && frame.epoch < floor
-            {
-                return Err(self.stale(&format!("entry {}", frame.seq), floor, frame.epoch));
-            }
-            running_cursor_epoch =
-                Some(running_cursor_epoch.map_or(frame.epoch, |e| e.max(frame.epoch)));
-            if let Some(resource) = &frame.resource {
-                let held = generations
-                    .get(resource.id.as_str())
-                    .copied()
-                    .or_else(|| self.generations.get(&resource.id).copied())
-                    .unwrap_or(0);
-                if resource.generation < held {
-                    return Err(self.stale(
-                        &format!("resource {}", resource.id),
-                        held,
-                        resource.generation,
-                    ));
-                }
-                generations.insert(&resource.id, resource.generation);
-            }
-        }
-        Ok(AdmittedPage {
-            backfill,
-            forward,
-            next_cursor_epoch: running_cursor_epoch,
-            duplicates,
-        })
     }
 
     /// Folds one page of the entries after the cursor.
@@ -782,6 +656,8 @@ impl Replica {
 
 #[cfg(test)]
 use crate::wire::SnapshotPage;
+#[cfg(test)]
+mod epoch_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

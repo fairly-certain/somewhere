@@ -52,6 +52,34 @@ impl SyncState {
     }
 }
 
+pub(crate) type StatusTag = (
+    bool,
+    bool,
+    bool,
+    Option<(Option<String>, String)>,
+    SyncState,
+);
+
+pub(crate) fn status_tag(link: &Link, sync: &SyncState) -> StatusTag {
+    let failure = link
+        .failure()
+        .map(|(reason, err)| (reason.map(str::to_owned), err.to_owned()));
+    (
+        matches!(link, Link::Answered(_)),
+        matches!(
+            link,
+            Link::Failing {
+                failures: 1,
+                last: Some(_),
+                ..
+            }
+        ),
+        matches!(link, Link::Revoked { .. }),
+        failure,
+        sync.clone(),
+    )
+}
+
 /// What a greeting that answered read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Answer {
