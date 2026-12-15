@@ -686,6 +686,11 @@ func downloadChunkedRanges(
 								recordErr(cExecErr, true, false)
 								return
 							}
+							if roundCtx.Err() != nil && ctx.Err() == nil && errors.Is(cExecErr, context.Canceled) {
+								// Sibling exited because this round was already ended by another worker
+								// (for example, to trigger body-limit chunk halving); do not mark permanent.
+								return
+							}
 							lastErr = cExecErr
 							if !isRetryableTransferError(cExecErr) {
 								recordErr(cExecErr, false, true)
