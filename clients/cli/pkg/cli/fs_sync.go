@@ -252,27 +252,26 @@ func newFSSyncCommand(options *globalOptions, daemon daemonPaths) *cobra.Command
 	var excludes []string
 	timeoutFlag := newDurationSecondsFlag(0, "")
 	var dryRun bool
+	var planOnly bool
 	var incremental bool
+	var pullMode bool
+	var twoWay bool
 	var conflictPolicy string
 	var allowDelete bool
 	command := &cobra.Command{
 		Use:   "sync <machine> <local-path>... <guest-dir>",
-		Short: "Upload local files and directories into a guest directory in one call; adds and replaces files, never deletes",
+		Short: "Upload, pull, or bidirectionally sync files and directories with a running machine",
 		Long: "Packs the local sources into one verified tar.gz and installs it into <guest-dir> on a running machine, " +
 			"usually in a single machine.exec.v1 call instead of one sw fs write per file.\n\n" +
-			"A directory source contributes its contents (like rsync dir/ guest-dir/); a file source lands at " +
-			"<guest-dir>/<basename>. Two sources that produce the same file path are refused; directories they share merge. " +
-			"Symlinks are copied as symlinks, empty directories are kept, permission bits and modification times are " +
-			"preserved, ownership is not. Sockets, devices and FIFOs are refused.\n\n" +
-			"Files are added or replaced; guest files that are absent locally are NOT deleted.\n\n" +
-			"Each file is replaced by a rename, so readers never see a half-written file, but the directory as a whole " +
-			"is not updated atomically and a failure part way can leave it partially updated (a guest dir that did not " +
-			"exist appears in one rename).\n\n" +
+			"With --incremental, --pull, or --two-way, sync uses content-addressed 3-way diffing against the last " +
+			"committed baseline, refuses silent overwrites on conflicts (--conflict=fail|overwrite|keep_both), and " +
+			"supports --plan to inspect planned writes, pulls, deletes, and conflicts without modifying either side.\n\n" +
 			"<guest-dir> may be absolute, ~ or ~/..., or relative to --repo/--root (as with sw fs write); it is " +
 			"created if missing. Archives over 512 KiB are uploaded in verified chunks first.",
 		Example: "  sw fs sync my-vm ./src ./package.json ~/app\n" +
 			"  sw fs sync my-vm ./fixtures tests/fixtures --repo api --exclude '*.log'\n" +
-			"  sw fs sync my-vm ./dist /srv/www --dry-run",
+			"  sw fs sync my-vm ./out ~/out --pull\n" +
+			"  sw fs sync my-vm ./src ~/src --two-way --plan",
 		Args: cobra.MinimumNArgs(3),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			start := time.Now()
@@ -280,6 +279,9 @@ func newFSSyncCommand(options *globalOptions, daemon daemonPaths) *cobra.Command
 			if cmd.Flags().Changed("timeout") && (timeoutSeconds < 1 || timeoutSeconds > maxMachineCPTimeoutSeconds) {
 				return clierror.New("SW_FS_SYNC_INVALID",
 					fmt.Sprintf("--timeout %d must be between 1 and %d seconds", timeoutSeconds, maxMachineCPTimeoutSeconds))
+			}
+			if pullMode && twoWay {
+				return clierror.New("SW_FS_SYNC_INVALID", "specify either --pull or --two-way, not both")
 			}
 			dir, resolvedRepo, _, err := resolveFSScope(repoName, rootDir)
 			if err != nil {
@@ -295,6 +297,36 @@ func newFSSyncCommand(options *globalOptions, daemon daemonPaths) *cobra.Command
 				if _, matchErr := path.Match(pattern, "x"); matchErr != nil {
 					return clierror.New("SW_FS_SYNC_INVALID", fmt.Sprintf("invalid --exclude pattern %q", pattern)).WithCause(matchErr)
 				}
+			}
+			if pullMode || twoWay || (planOnly && incremental && len(sources) == 1) {
+				if len(sources) != 1 {
+					return clierror.New("SW_FS_SYNC_INVALID", "--pull and --two-way require a single <local-dir> argument")
+				}
+				mode := bidiModePush
+				if pullMode {
+					mode = bidiModePull
+				} else if twoWay {
+					mode = bidiModeTwoWay
+				}
+				return runBidiCASSync(cmd.Context(), cmd, options, daemon, bidiSyncRequest{
+					Machine:        machineArg,
+					Dir:            dir,
+					LocalHost:      localHostName(options.config),
+					LocalDir:       sources[0],
+					GuestDir:       guestDir,
+					RawGuestPath:   args[len(args)-1],
+					Repo:           resolvedRepo,
+					Excludes:       excludes,
+					Mode:           mode,
+					ConflictPolicy: conflictPolicy,
+					AllowDelete:    allowDelete,
+					PlanOnly:       planOnly || dryRun,
+					TimeoutSeconds: resolveMachineCPTimeout(timeoutSeconds),
+					Start:          start,
+				})
+			}
+			if planOnly {
+				dryRun = true
 			}
 			maxRawBytes := fsSyncMaxRawBytes
 			if incremental {
@@ -382,9 +414,12 @@ func newFSSyncCommand(options *globalOptions, daemon daemonPaths) *cobra.Command
 	command.Flags().StringArrayVar(&excludes, "exclude", nil, "Skip entries whose relative path or basename matches this glob (repeatable)")
 	command.Flags().Var(timeoutFlag, "timeout", fmt.Sprintf("Per-call guest timeout in seconds or a Go duration (e.g. 10m; 1..=%d; defaults to %d)", maxMachineCPTimeoutSeconds, defaultMachineCPTimeoutSeconds))
 	command.Flags().BoolVar(&dryRun, "dry-run", false, "Print the files and sizes that would be sent without contacting the machine")
+	command.Flags().BoolVar(&planOnly, "plan", false, "Compute and print a live sync plan against the machine without modifying any files")
 	command.Flags().BoolVar(&incremental, "incremental", false, "Use content-addressed incremental tree sync (skip unchanged files, transfer only changed chunks, detect 3-way conflicts)")
-	command.Flags().StringVar(&conflictPolicy, "conflict", "fail", "Conflict policy for --incremental (fail, overwrite, keep_both)")
-	command.Flags().BoolVar(&allowDelete, "delete", false, "With --incremental, safely delete guest files that matched the previous baseline and were removed locally")
+	command.Flags().BoolVar(&pullMode, "pull", false, "Pull verified incremental changes from <guest-dir> into <local-dir>")
+	command.Flags().BoolVar(&twoWay, "two-way", false, "Bidirectional 3-way sync between <local-dir> and <guest-dir> with explicit conflict detection")
+	command.Flags().StringVar(&conflictPolicy, "conflict", "fail", "Conflict policy for --incremental, --pull, or --two-way (fail, overwrite, keep_both)")
+	command.Flags().BoolVar(&allowDelete, "delete", false, "Safely delete files that matched the previous baseline and were removed on the source side")
 	return command
 }
 

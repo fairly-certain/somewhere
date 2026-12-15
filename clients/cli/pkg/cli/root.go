@@ -310,6 +310,8 @@ func NewRootCommand(deps Dependencies) *cobra.Command {
 		}),
 		newFleetCommand(options, deps.Fleet, daemon),
 		newDashboardCommand(options, deps.Fleet, daemon, info, dashboardIntegrations(deps)),
+		newTransferCommand(options, daemon),
+		newArtifactsCommand(options, daemon),
 	}
 	for _, c := range legacyCommands {
 		c.Hidden = true

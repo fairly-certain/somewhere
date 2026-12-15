@@ -43,6 +43,8 @@ func newFSCommand(options *globalOptions, daemon daemonPaths) *cobra.Command {
 		newFSCapsuleCommand(options, daemon),
 		newFSEvalCommand(options, daemon),
 		newFSRunCommand(options, daemon),
+		newTransferCommand(options, daemon),
+		newArtifactsCommand(options, daemon),
 	)
 	return command
 }
