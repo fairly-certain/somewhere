@@ -127,6 +127,7 @@ fn instances(
         idleness: Idleness::Reported,
         captures: None,
         executor,
+        file_transfer: None,
         preview: None,
         channel: false,
         restores: None,

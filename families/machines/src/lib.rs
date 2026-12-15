@@ -106,6 +106,8 @@ mod singleflight;
 pub mod stages;
 mod target;
 pub mod tombstone;
+mod transfer_exec;
+pub mod transfer_verbs;
 pub mod url;
 mod verb;
 
@@ -558,6 +560,7 @@ fn register_all(
                     idleness,
                     captures: i.captures.clone(),
                     executor: i.executor.clone(),
+                    file_transfer: i.file_transfer(),
                     preview: i.preview.clone(),
                     channel: settings.channels_for(i).is_some(),
                     restores: program.and_then(|_| {
@@ -624,6 +627,9 @@ fn register_all(
     if instances.by_id.values().any(|s| s.executor.is_some()) {
         exec::register(composer, &instances, settings.terminals.clone())?;
         service_verbs::register(composer, &instances)?;
+        if instances.by_id.values().any(|s| s.file_transfer.is_some()) {
+            transfer_verbs::register(composer, &instances)?;
+        }
         if context.recipe_runner {
             recipe_verb::register(composer, &instances, context.workspace_dir.as_deref())?;
         }

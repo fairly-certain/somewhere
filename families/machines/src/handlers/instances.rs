@@ -10,8 +10,9 @@ use jiff::Timestamp;
 use serde_json::{Value, json};
 use sw_compose::FamilyDaemonSlot;
 use sw_compute::{
-    Captures, Cost, DataLocality, Economics, Executor, InstanceId, Inventory, InventoryPage,
-    InventoryQuery, Lifecycle, OperationContext, Preview, ProviderError, ProviderKind, Ready,
+    Captures, Cost, DataLocality, Economics, Executor, FileTransfer, InstanceId, Inventory,
+    InventoryPage, InventoryQuery, Lifecycle, OperationContext, Preview, ProviderError,
+    ProviderKind, Ready,
 };
 use sw_kernel_types::{Code, EffectError, ProviderClass};
 
@@ -43,6 +44,8 @@ pub(crate) struct Served {
     pub(crate) captures: Option<Arc<dyn Captures>>,
     /// Runs a command in any running machine of the instance: a fork's identity stage.
     pub(crate) executor: Option<Arc<dyn Executor>>,
+    /// Verified file transfer channel (native adapter or executor fallback).
+    pub(crate) file_transfer: Option<Arc<dyn FileTransfer>>,
     /// Resolves HTTP(S) preview endpoints and in-memory auth headers for `machine.forward.v1`.
     pub(crate) preview: Option<Arc<dyn Preview>>,
     /// Its machines are given D2's broker channel, so a fork of a machine that hosts a managed
@@ -529,6 +532,7 @@ mod tests {
             idleness: Idleness::Reported,
             captures: None,
             executor: None,
+            file_transfer: None,
             preview: None,
             channel: false,
             restores: None,

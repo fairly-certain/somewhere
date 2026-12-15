@@ -31,6 +31,7 @@ mod advise_sanitize;
 mod advise_types;
 mod allowance;
 mod apply;
+pub mod artifact_verbs;
 mod compute_brief;
 mod compute_brief_budget;
 mod failure;
@@ -94,6 +95,10 @@ pub const ADVISE: &str = advise::AdviseRead::NAME;
 pub const OFFLOAD_RUN: &str = offload::OffloadRun::NAME;
 pub const OFFLOAD_CLEANUP: &str = offload::OffloadCleanup::NAME;
 pub const OFFLOAD_CAPTURE_ARTIFACTS: &str = offload_capture::OffloadCaptureArtifacts::NAME;
+pub const ARTIFACTS_PUBLISH: &str = artifact_verbs::ARTIFACTS_PUBLISH;
+pub const ARTIFACTS_MATERIALIZE: &str = artifact_verbs::ARTIFACTS_MATERIALIZE;
+pub const ARTIFACTS_RETIRE: &str = artifact_verbs::ARTIFACTS_RETIRE;
+pub const ARTIFACTS_VIEW: &str = artifact_verbs::ARTIFACTS_VIEW;
 pub const PROVIDERS_VIEW: &str = "providers";
 pub const PLACEMENTS_VIEW: &str = "placements";
 pub const COMPUTE_BRIEF_VIEW: &str = compute_brief::COMPUTE_BRIEF_VIEW;
@@ -491,6 +496,7 @@ fn register_inner(
         }),
     )?);
 
+    artifact_verbs::register(composer, family.clone())?;
     composer.planner(Arc::new(plan::PlanRoute { family }));
     if settings.follow {
         composer.follow(StartRead {

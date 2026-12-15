@@ -592,6 +592,8 @@ export class DeskSession {
                 checkouts: None,
                 fs: Some(fs.clone()),
                 prefetch: None,
+                file_transfer: None,
+                guest_cas: None,
             }],
             host: Some(id),
         };

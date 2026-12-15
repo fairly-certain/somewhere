@@ -1,0 +1,388 @@
+//! Execution handler for `machine.transfer.v1` (streaming verified file upload and download).
+
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use serde_json::json;
+use sha2::{Digest as _, Sha256};
+use sw_compute::{
+    AbortStagedRequest, CommitStagedRequest, FileTransferReply, MAX_TRANSFER_CHUNK_BYTES,
+    OperationContext, StageWriteRequest, TransferDirection, TransferState, download_file_streaming,
+    sha256_hex, transfer as compute_transfer, validate_transfer_mode, validate_transfer_path,
+};
+use sw_kernel_types::EffectCall;
+use sw_verb::{Described, IdempotentWrite, Plain, Ran, Verb};
+
+use crate::handlers::{Instances, refused};
+use crate::reason;
+use crate::row::MachineName;
+use crate::transfer_verbs::{
+    TransferArguments, TransferOutput, TransferRow, direction_str, observe_running_generation,
+    parse_direction, parse_network_scope, parse_publish_mode, route_kind_for_caps, route_kind_str,
+    state_str, validate_local_file_path,
+};
+use crate::verb::{Failure, ran};
+
+static LOCAL_STAGE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) struct TransferRun {
+    pub(crate) instances: Arc<Instances>,
+}
+
+impl Verb for TransferRun {
+    const NAME: &'static str = "machine.transfer.v1";
+    type Input = TransferArguments;
+    type Output = TransferOutput;
+    type Class = IdempotentWrite;
+    type Failure = Failure;
+    type Mode = Plain;
+
+    fn describe() -> Described {
+        Described::new(
+            "Stream a verified file upload or download against a running machine and record its metadata receipt.",
+            "Moving files to or from a running machine through its negotiated FileTransfer channel without storing file bytes in SQLite.",
+        )
+        .example(json!({
+            "machine": "local/vm-1",
+            "direction": "upload",
+            "local_path": "/tmp/app.bin",
+            "remote_path": "dist/app.bin"
+        }))
+    }
+
+    async fn run(
+        &self,
+        input: TransferArguments,
+        call: EffectCall<'_>,
+    ) -> Result<Ran<TransferOutput>, Failure> {
+        let direction = parse_direction(&input.direction)?;
+        let scope = parse_network_scope(input.network_scope.as_deref())?;
+        let _publish = parse_publish_mode(input.publish_mode.as_deref())?;
+        let local_path = validate_local_file_path(&input.local_path)?;
+        let (id, served, name) = self
+            .instances
+            .target(&input.machine, input.instance.as_deref())?;
+        let clean_remote = validate_transfer_path(&input.remote_path, &name.name)?;
+        let ft = served.file_transfer.as_ref().ok_or_else(|| {
+            refused(
+                compute_transfer::reason::SW_TRANSFER_UNSUPPORTED,
+                format!("instance {id} does not support file transfer"),
+            )
+        })?;
+        let caps = ft.capabilities();
+        if !scope.permits(caps.network_scope) {
+            return Err(refused(
+                compute_transfer::reason::SW_TRANSFER_NETWORK_FORBIDDEN,
+                "transfer route crosses disallowed network boundary".to_owned(),
+            )
+            .into());
+        }
+        let op = OperationContext::of(&call, None);
+        let generation = observe_running_generation(served, &id, &name.name, &op).await?;
+        let route_kind = route_kind_for_caps(&caps);
+        let transfer_id = format!(
+            "tx_{}",
+            call.attempt.operation.to_string().trim_start_matches("op_")
+        );
+        let qualified = format!("{id}/{}", name.name);
+
+        let (size_bytes, sha256, mode) = match direction {
+            TransferDirection::Upload => {
+                run_upload(
+                    ft.as_ref(),
+                    &op,
+                    &name,
+                    &qualified,
+                    local_path,
+                    &clean_remote,
+                    &transfer_id,
+                    input.mode,
+                    caps.max_request_bytes,
+                )
+                .await?
+            }
+            TransferDirection::Download => {
+                run_download(
+                    ft.as_ref(),
+                    &op,
+                    &name,
+                    &qualified,
+                    local_path,
+                    &clean_remote,
+                    &transfer_id,
+                    input.mode,
+                    caps.max_response_bytes,
+                )
+                .await?
+            }
+        };
+
+        let row = TransferRow {
+            transfer_id,
+            machine: qualified.clone(),
+            instance: id.to_string(),
+            direction: direction_str(direction),
+            remote_path: clean_remote,
+            size_bytes,
+            sha256,
+            mode,
+            state: state_str(TransferState::Committed),
+            route_kind: route_kind_str(route_kind),
+            resource_generation: generation,
+        };
+        ran(
+            TransferOutput {
+                transfer: row.clone(),
+            },
+            json!({"transfer_id": row.transfer_id, "size_bytes": row.size_bytes}),
+            format!("transferred {} bytes on {qualified}", row.size_bytes),
+            Some(generation),
+            id.as_str(),
+        )
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "transfer execution parameters stay explicit and typed"
+)]
+async fn run_upload(
+    ft: &dyn sw_compute::FileTransfer,
+    op: &OperationContext,
+    name: &MachineName,
+    qualified: &str,
+    local_path: &std::path::Path,
+    clean_remote: &str,
+    transfer_id: &str,
+    requested_mode: Option<u32>,
+    max_request_bytes: u64,
+) -> Result<(u64, String, u32), Failure> {
+    let lstat = std::fs::symlink_metadata(local_path).map_err(|e| {
+        refused(
+            compute_transfer::reason::SW_TRANSFER_PATH_UNSAFE,
+            format!("local source {}: {e}", local_path.display()),
+        )
+    })?;
+    if !lstat.file_type().is_file() {
+        return Err(refused(
+            compute_transfer::reason::SW_TRANSFER_PATH_UNSAFE,
+            "local upload source must be a regular file".to_owned(),
+        )
+        .into());
+    }
+    let mut file = File::open(local_path).map_err(|e| {
+        refused(
+            compute_transfer::reason::SW_TRANSFER_PATH_UNSAFE,
+            format!("open local source: {e}"),
+        )
+    })?;
+    let fstat = file.metadata().map_err(|e| {
+        refused(
+            compute_transfer::reason::SW_TRANSFER_PATH_UNSAFE,
+            format!("stat local source: {e}"),
+        )
+    })?;
+    if !fstat.file_type().is_file() || fstat.dev() != lstat.dev() || fstat.ino() != lstat.ino() {
+        return Err(refused(
+            compute_transfer::reason::SW_TRANSFER_PATH_UNSAFE,
+            "local upload source changed during open".to_owned(),
+        )
+        .into());
+    }
+    let raw_mode = requested_mode.unwrap_or_else(|| fstat.permissions().mode() & 0o777);
+    let final_mode = validate_transfer_mode(raw_mode, &name.name)?;
+    let chunk_cap = (max_request_bytes as usize).clamp(4096, MAX_TRANSFER_CHUNK_BYTES as usize);
+    let stage_id = format!("tx_{}", &sha256_hex(transfer_id.as_bytes())[..16]);
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; chunk_cap];
+    let mut offset = 0u64;
+
+    let upload_res: Result<sw_compute::CommitStagedReply, Failure> = async {
+        loop {
+            let n = file.read(&mut buf).map_err(|e| {
+                refused(
+                    compute_transfer::reason::SW_TRANSFER_INTEGRITY,
+                    format!("read local source: {e}"),
+                )
+            })?;
+            if n == 0 && offset > 0 {
+                break;
+            }
+            let slice = &buf[..n];
+            hasher.update(slice);
+            match ft
+                .stage_write_range(
+                    op,
+                    StageWriteRequest {
+                        machine: name.name.clone(),
+                        stage_id: stage_id.clone(),
+                        path: clean_remote.to_owned(),
+                        offset,
+                        data: slice.to_vec(),
+                    },
+                )
+                .await?
+            {
+                FileTransferReply::NotRunning(state) => {
+                    return Err(refused(
+                        reason::SW_MACHINE_NOT_RUNNING,
+                        format!("{qualified} is {}", state.word()),
+                    )
+                    .into());
+                }
+                FileTransferReply::Ok(_) => {
+                    offset = offset.saturating_add(n as u64);
+                }
+            }
+            if n == 0 {
+                break;
+            }
+        }
+        let mut hex = String::with_capacity(64);
+        for byte in hasher.finalize() {
+            use std::fmt::Write as _;
+            let _ = write!(hex, "{byte:02x}");
+        }
+        match ft
+            .commit_staged_file(
+                op,
+                CommitStagedRequest {
+                    machine: name.name.clone(),
+                    stage_id: stage_id.clone(),
+                    path: clean_remote.to_owned(),
+                    expected_size: offset,
+                    expected_sha256: hex,
+                    mode: final_mode,
+                },
+            )
+            .await?
+        {
+            FileTransferReply::NotRunning(state) => Err(refused(
+                reason::SW_MACHINE_NOT_RUNNING,
+                format!("{qualified} is {}", state.word()),
+            )
+            .into()),
+            FileTransferReply::Ok(committed) => Ok(committed),
+        }
+    }
+    .await;
+
+    let committed = match upload_res {
+        Ok(c) => c,
+        Err(err) => {
+            let _ = ft
+                .abort_staged_file(
+                    op,
+                    AbortStagedRequest {
+                        machine: name.name.clone(),
+                        stage_id,
+                        path: clean_remote.to_owned(),
+                    },
+                )
+                .await;
+            return Err(err);
+        }
+    };
+    Ok((committed.size, committed.sha256, committed.mode))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "transfer execution parameters stay explicit and typed"
+)]
+async fn run_download(
+    ft: &dyn sw_compute::FileTransfer,
+    op: &OperationContext,
+    name: &MachineName,
+    qualified: &str,
+    local_path: &std::path::Path,
+    clean_remote: &str,
+    transfer_id: &str,
+    requested_mode: Option<u32>,
+    max_response_bytes: u64,
+) -> Result<(u64, String, u32), Failure> {
+    let Some(parent) = local_path.parent() else {
+        return Err(refused(
+            compute_transfer::reason::SW_TRANSFER_PATH_UNSAFE,
+            "local download path has no parent directory".to_owned(),
+        )
+        .into());
+    };
+    let seq = LOCAL_STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let temp_path = parent.join(format!(
+        ".sw-tx-{}-{}-{seq}.tmp",
+        &sha256_hex(transfer_id.as_bytes())[..12],
+        std::process::id(),
+    ));
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "private exclusive 0600 staging file beside download destination; synced and atomically renamed"
+    )]
+    let mut stage_file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&temp_path)
+        .map_err(|e| {
+            refused(
+                compute_transfer::reason::SW_TRANSFER_PATH_UNSAFE,
+                format!("create local stage file: {e}"),
+            )
+        })?;
+    let step = max_response_bytes.clamp(4096, MAX_TRANSFER_CHUNK_BYTES);
+    let dl_res = download_file_streaming(ft, op, &name.name, clean_remote, step, |chunk| {
+        stage_file
+            .write_all(chunk)
+            .map_err(|e| sw_compute::ProviderError::Failed {
+                reason: compute_transfer::reason::SW_TRANSFER_NO_SPACE,
+                message: format!("write local stage file: {e}"),
+            })
+    })
+    .await;
+    let committed = match dl_res {
+        Ok(FileTransferReply::Ok(c)) => c,
+        Ok(FileTransferReply::NotRunning(state)) => {
+            drop(stage_file);
+            let _ = std::fs::remove_file(&temp_path);
+            return Err(refused(
+                reason::SW_MACHINE_NOT_RUNNING,
+                format!("{qualified} is {}", state.word()),
+            )
+            .into());
+        }
+        Err(err) => {
+            drop(stage_file);
+            let _ = std::fs::remove_file(&temp_path);
+            return Err(err.into());
+        }
+    };
+    let final_mode = requested_mode.unwrap_or(committed.mode) & 0o777;
+    let _ = stage_file.set_permissions(std::fs::Permissions::from_mode(if final_mode == 0 {
+        0o644
+    } else {
+        final_mode
+    }));
+    stage_file.sync_all().map_err(|e| {
+        let _ = std::fs::remove_file(&temp_path);
+        refused(
+            compute_transfer::reason::SW_TRANSFER_NO_SPACE,
+            format!("sync local stage file: {e}"),
+        )
+    })?;
+    drop(stage_file);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "atomic publication of verified private stage file to local download path"
+    )]
+    std::fs::rename(&temp_path, local_path).map_err(|e| {
+        let _ = std::fs::remove_file(&temp_path);
+        refused(
+            compute_transfer::reason::SW_TRANSFER_PATH_UNSAFE,
+            format!("publish local download file: {e}"),
+        )
+    })?;
+    Ok((committed.size, committed.sha256, final_mode))
+}

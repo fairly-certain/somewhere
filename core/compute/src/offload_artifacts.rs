@@ -92,4 +92,10 @@ pub trait OffloadArtifactStore: Send + Sync + fmt::Debug {
         artifact_id: &str,
         context_id: &str,
     ) -> Result<Option<OpenedOffloadArtifact>, String>;
+
+    /// Retires and unlinks a previously committed artefact ONLY when it belongs to `context_id`.
+    /// Returns `Ok(true)` when removed, `Ok(false)` when absent or owned by another Context.
+    fn retire_for_context(&self, _artifact_id: &str, _context_id: &str) -> Result<bool, String> {
+        Ok(false)
+    }
 }

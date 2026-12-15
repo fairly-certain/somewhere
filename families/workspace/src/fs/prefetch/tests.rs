@@ -148,6 +148,8 @@ fn instances(guest: Arc<Guest>, prefetch: Option<&dyn Fn(Prefetch) -> Prefetch>)
             checkouts: None,
             fs: Some(Arc::new(ExecutorFsFallback::new(executor.clone()))),
             prefetch: prefetch.map(|tune| tune(Prefetch::new(executor))),
+            file_transfer: None,
+            guest_cas: None,
         }],
         host: Some(id),
     }

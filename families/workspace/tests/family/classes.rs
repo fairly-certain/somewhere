@@ -34,6 +34,17 @@ fn rows() -> Vec<(&'static str, Row)> {
         ("workspace.patch.v1", Row::NonReplayable),
         ("workspace.run.v1", Row::NonReplayable),
         ("workspace.eval.v1", Row::NonReplayable),
+        ("workspace.sync.v1", Row::NonReplayable),
+        (
+            "workspace.sync.plan.v1",
+            Row::Read(vec![
+                Case::new(json!({
+                    "machine": "local/int-9313",
+                    "local_root": "relative-refused"
+                }))
+                .refuses("relative local_root is refused deterministically without touching disk"),
+            ]),
+        ),
         (
             "workspace.read.v1",
             Row::Read(vec![Case::new(scope(

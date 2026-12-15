@@ -48,6 +48,7 @@ pub use git_observer::{
 mod fs;
 mod git;
 mod step;
+pub mod sync_verbs;
 mod verbs;
 
 pub use fs::fast::{FastAnswer, FastReads, SERVED as FAST_READS};
@@ -59,7 +60,10 @@ use std::sync::Arc;
 
 use jiff::SignedDuration;
 use sw_compose::FamilyRegistrar as Composer;
-use sw_compute::{Executor, GuestPath, InstanceId, OperationContext, ProviderKind, WorkspaceFs};
+use sw_compute::{
+    Executor, FileTransfer, GuestCas, GuestPath, InstanceId, OperationContext, ProviderKind,
+    WorkspaceFs,
+};
 use sw_kernel_types::{
     ArgumentsCheck, DeriveLease, EffectCall, InvalidCapability, LeaseDecl, LeaseOn, Mode,
     RegistryError, ResourceKind, SourceRefused,
@@ -83,6 +87,8 @@ pub const CAPSULE: &str = <fs::Capsule as Verb>::NAME;
 pub const PATCH: &str = <fs::Patch as Verb>::NAME;
 pub const RUN: &str = <fs::Run as Verb>::NAME;
 pub const EVAL: &str = <fs::Eval as Verb>::NAME;
+pub const SYNC_PLAN: &str = sync_verbs::SYNC_PLAN;
+pub const SYNC: &str = sync_verbs::SYNC;
 
 /// How long a workspace writer's Lease lasts without its holder acting again: a waiting
 /// writer fences a holder only once this has passed.
@@ -139,6 +145,8 @@ struct Reach {
     kind: ProviderKind,
     checkouts: Option<Checkouts>,
     fs: Option<Arc<dyn WorkspaceFs>>,
+    file_transfer: Option<Arc<dyn FileTransfer>>,
+    guest_cas: Option<Arc<dyn GuestCas>>,
     /// Batches of reads in one guest command, when `fs` is the executor fallback.
     prefetch: Option<fs::prefetch::Prefetch>,
 }
@@ -388,11 +396,15 @@ pub fn register_with_fast_reads(
                 _ => None,
             };
             let fs = given.or_else(|| i.workspace_fs());
-            (checkouts.is_some() || fs.is_some()).then(|| Reach {
+            let file_transfer = i.file_transfer();
+            let guest_cas = i.guest_cas.clone();
+            (checkouts.is_some() || fs.is_some() || file_transfer.is_some()).then(|| Reach {
                 id: i.id.clone(),
                 kind: i.kind.clone(),
                 checkouts,
                 fs,
+                file_transfer,
+                guest_cas,
                 prefetch,
             })
         })
@@ -455,6 +467,13 @@ pub fn register_with_fast_reads(
             o.leases = vec![revert_writer_lease()];
             o.reads_snapshots = true;
         }))?);
+    }
+    let sync_capable = instances
+        .all
+        .iter()
+        .any(|r| r.file_transfer.is_some() || r.guest_cas.is_some());
+    if sync_capable {
+        sync_verbs::register(composer, host.as_str(), &instances)?;
     }
     let fast = if file_verbs {
         fs::register(

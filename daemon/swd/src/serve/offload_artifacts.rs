@@ -559,6 +559,24 @@ impl OffloadArtifactStore for DiskOffloadArtifactStore {
             file,
         }))
     }
+
+    fn retire_for_context(&self, artifact_id: &str, context_id: &str) -> Result<bool, String> {
+        if !validate_offload_artifact_id(artifact_id) {
+            return Ok(false);
+        }
+        let _guard = self.inner.lock();
+        let Some(meta) = self
+            .inner
+            .read_meta_nofollow(&format!("{artifact_id}.json"))?
+        else {
+            return Ok(false);
+        };
+        if meta.artifact_id != artifact_id || meta.context_id != context_id {
+            return Ok(false);
+        }
+        self.inner.remove_entry(artifact_id)?;
+        Ok(true)
+    }
 }
 
 fn open_private_dir_nofollow(path: &Path) -> Result<OwnedFd, String> {

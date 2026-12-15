@@ -344,6 +344,17 @@ const P3_REMOVED_LEGACY_VPN: &[&str] = &[
     "vpn.setup.v1",
 ];
 
+const P4_FILE_TRANSFER: &[&str] = &[
+    "artifacts.materialize.v1",
+    "artifacts.publish.v1",
+    "artifacts.retire.v1",
+    "machine.transfer.plan.v1",
+    "machine.transfer.resume.v1",
+    "machine.transfer.v1",
+    "workspace.sync.plan.v1",
+    "workspace.sync.v1",
+];
+
 const P2_APPLE_ALLOCATE: &[&str] = &[
     "machine.create.v1",
     "machine.delete.v1",
@@ -410,6 +421,7 @@ fn each_instance_offers_what_it_offered_before_k1_phase_4() {
         then.extend(W1_GWR1_SERVICES.iter().map(|c| (*c).to_owned()));
         then.extend(W4_PIPELINES.iter().map(|c| (*c).to_owned()));
         then.extend(P1_INGRESS.iter().map(|c| (*c).to_owned()));
+        then.extend(P4_FILE_TRANSFER.iter().map(|c| (*c).to_owned()));
         for removed in W4_REMOVED_QA.iter().chain(P3_REMOVED_LEGACY_VPN.iter()) {
             then.remove(*removed);
         }

@@ -170,6 +170,41 @@ async fn every_registered_verb_keeps_its_class() {
                 ),
             ]),
         ),
+        (
+            "artifacts.publish.v1",
+            Row::Write(vec![
+                Case::new(json!({
+                    "instance": "local",
+                    "machine": "vm-1",
+                    "path": "dist/output.bin"
+                }))
+                .refuses("durable artifact store is not configured in the bare compute test world")
+                .in_receipt("refusal is deterministic when no artifact store is configured"),
+            ]),
+        ),
+        (
+            "artifacts.materialize.v1",
+            Row::Write(vec![
+                Case::new(json!({
+                    "artifact_id": "art_00000000000000000000000000000000",
+                    "instance": "local",
+                    "machine": "vm-1",
+                    "path": "dist/output.bin"
+                }))
+                .refuses("durable artifact store is not configured in the bare compute test world")
+                .in_receipt("refusal is deterministic when no artifact store is configured"),
+            ]),
+        ),
+        (
+            "artifacts.retire.v1",
+            Row::Write(vec![
+                Case::new(json!({
+                    "artifact_id": "art_00000000000000000000000000000000"
+                }))
+                .refuses("durable artifact store is not configured in the bare compute test world")
+                .in_receipt("refusal is deterministic when no artifact store is configured"),
+            ]),
+        ),
     ];
     let decls: Vec<_> = composition
         .registry

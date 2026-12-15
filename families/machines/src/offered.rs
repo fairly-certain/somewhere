@@ -8,7 +8,7 @@ use sw_kernel_types::CapabilityName;
 use crate::{
     CHECKPOINT, ContextOptions, GuestUpgradeOptions, INVENTORY, START, STOP, Settings, build, exec,
     facts, fork, forward, guest_upgrade, lifecycle, provisioning, recipe_verb, revert,
-    service_verbs, url,
+    service_verbs, transfer_verbs, url,
 };
 
 /// The capabilities the family serves on `instance`, in the order placement and the
@@ -110,6 +110,13 @@ pub fn offered_with_guest_upgrade(
             build::RECORDS,
             build::RUN,
             build::TEST,
+        ]);
+    }
+    if instance.file_transfer.is_some() {
+        out.extend([
+            transfer_verbs::TRANSFER_PLAN,
+            transfer_verbs::TRANSFER,
+            transfer_verbs::TRANSFER_RESUME,
         ]);
     }
     let mut seen = BTreeSet::new();

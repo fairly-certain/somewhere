@@ -754,6 +754,51 @@ const ENTRIES: &[Entry] = &[
         },
         as_it_is,
     ),
+    (
+        "machine.transfer.plan.v1",
+        || {
+            Row::Read(vec![Case::new(json!({
+                "machine": "local/int-2",
+                "direction": "upload",
+                "remote_path": "dist/app.bin"
+            }))])
+        },
+        as_it_is,
+    ),
+    (
+        "machine.transfer.v1",
+        || {
+            Row::Write(vec![
+                Case::new(json!({
+                    "machine": "local/int-2",
+                    "direction": "upload",
+                    "local_path": "relative-refused.bin",
+                    "remote_path": "dist/app.bin"
+                }))
+                .refuses("relative local_path is refused before touching any guest")
+                .in_receipt("refusal is deterministic and leaves the world unchanged"),
+            ])
+        },
+        as_it_is,
+    ),
+    (
+        "machine.transfer.resume.v1",
+        || {
+            Row::Write(vec![
+                Case::new(json!({
+                    "transfer_id": "tx_01TEST",
+                    "machine": "local/int-2",
+                    "expected_generation": 999,
+                    "remote_path": "dist/app.bin",
+                    "expected_size_bytes": 16,
+                    "expected_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+                }))
+                .refuses("stale machine generation is refused before touching any guest")
+                .in_receipt("generation refusal is deterministic"),
+            ])
+        },
+        as_it_is,
+    ),
 ];
 
 const EMULATOR_READ: &[(&str, &str)] = &[(
