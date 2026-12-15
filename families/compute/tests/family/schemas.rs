@@ -69,8 +69,8 @@ fn every_schema_digest_is_the_snapshot_committed() {
     let listed = listed();
     assert_eq!(
         listed.as_array().map(Vec::len),
-        Some(7),
-        "the family's seven capabilities"
+        Some(8),
+        "the family's eight capabilities"
     );
     let mut text = serde_json::to_string_pretty(&listed).expect("the snapshot");
     text.push('\n');

@@ -398,6 +398,7 @@ sw_contract::BundleNetworkVerbsItem::Verify: Verify
 sw_contract::BundleProvider.class: BundleProviderClass
 sw_contract::BundleProvider.constraints: ::serde_json::Map<::std::string::String, ::serde_json::Value>
 sw_contract::BundleProvider.economics: ::std::option::Option<bool>
+sw_contract::BundleProvider.file_transfer: ::std::option::Option<bool>
 sw_contract::BundleProvider.kind: BundleProviderKind
 sw_contract::BundleProvider.narrowing: ::std::option::Option<BundleProviderNarrowing>
 sw_contract::BundleProvider.ready: ::std::vec::Vec<::std::string::String>

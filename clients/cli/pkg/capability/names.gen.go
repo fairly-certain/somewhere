@@ -237,6 +237,8 @@ const (
 	MirrorServeV1 = "mirror.serve.v1"
 	// NetworkVerifyV1 is network.verify.v1: Verify guest reachability and fold reach.v1 rows into conditions View.
 	NetworkVerifyV1 = "network.verify.v1"
+	// OffloadCaptureArtifactsV1 is offload.capture-artifacts.v1: Durably capture verified offload artefacts larger than the inline limit into private daemon storage before ephemeral sandbox teardown.
+	OffloadCaptureArtifactsV1 = "offload.capture-artifacts.v1"
 	// OffloadCleanupV1 is offload.cleanup.v1: Delete the ephemeral sandboxes one offload placement made, then release that placement; the ask names the instance, the placement and each machine.
 	OffloadCleanupV1 = "offload.cleanup.v1"
 	// OffloadRunV1 is offload.run.v1: Run a self-contained or declared .somewhere/workloads.yaml workload locally or on a remote sandbox with atomic spend reservation and guaranteed teardown.
@@ -492,6 +494,7 @@ var All = []string{
 	MachineUrlV1,
 	MirrorServeV1,
 	NetworkVerifyV1,
+	OffloadCaptureArtifactsV1,
 	OffloadCleanupV1,
 	OffloadRunV1,
 	PipelinesObserveV1,

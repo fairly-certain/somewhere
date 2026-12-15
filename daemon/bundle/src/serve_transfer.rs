@@ -1,14 +1,36 @@
 //! Process-side dispatch for Protocol 2 `transfer.*` RPCs onto [`sw_compute::FileTransfer`].
 
+use std::path::Path;
+
 use serde::de::DeserializeOwned;
-use serde_json::Value;
+use serde_json::{Value, json};
 use sw_compute::{
-    AbortStagedRequest, CommitStagedRequest, DownloadRangeRequest, Instance, ProviderError,
-    ProviderRefusal, TransferStatRequest, reason,
+    AbortStagedRequest, CommitStagedRequest, DownloadRangeRequest, Factory, Instance,
+    ProviderError, ProviderRefusal, TransferStatRequest, reason,
 };
 
+use crate::role::{self, Role};
 use crate::wire::{self, WireOp, method};
 use crate::wire_transfer::{WireStageWriteRequest, encode_download_reply};
+
+/// Writes `manifest.json` and `schemas.json` of the kind's bundle into `dir`.
+pub fn write_manifest(factory: &Factory, role: &Role, dir: &Path) -> Result<(), String> {
+    let (manifest, schemas) = role::manifest(factory, role);
+    let pretty = |v: &Value| serde_json::to_string_pretty(v).map(|t| t + "\n");
+    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let manifest = pretty(&manifest).map_err(|e| e.to_string())?;
+    let schemas = pretty(&json!(schemas)).map_err(|e| e.to_string())?;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "debt(files): a provider process writes its manifest for the bundle"
+    )]
+    std::fs::write(dir.join("manifest.json"), manifest).map_err(|e| e.to_string())?;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "debt(files): a provider process writes its schemas for the bundle"
+    )]
+    std::fs::write(dir.join("schemas.json"), schemas).map_err(|e| e.to_string())
+}
 
 fn param<T: DeserializeOwned>(params: &Value, name: &str) -> Result<T, ProviderError> {
     serde_json::from_value(params.get(name).cloned().unwrap_or(Value::Null))

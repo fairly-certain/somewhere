@@ -154,7 +154,7 @@ async fn every_registered_verb_keeps_its_class() {
             ]),
         ),
         (
-            "offload.capture_artifacts.v1",
+            "offload.capture-artifacts.v1",
             Row::Write(vec![
                 Case::new(json!({
                     "instance": "local",
@@ -164,7 +164,10 @@ async fn every_registered_verb_keeps_its_class() {
                         "sha256": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
                     }]
                 }))
-                .refuses("SW_CAPABILITY_CHILD_ONLY"),
+                .refuses("child-only capture requires a bound parent offload.run.v1")
+                .in_receipt(
+                    "child-only capture returns the same refusal receipt when invoked without a bound parent offload.run.v1",
+                ),
             ]),
         ),
     ];

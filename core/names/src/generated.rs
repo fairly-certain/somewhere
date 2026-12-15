@@ -231,6 +231,8 @@ pub const MACHINE_URL_V1: &str = "machine.url.v1";
 pub const MIRROR_SERVE_V1: &str = "mirror.serve.v1";
 /// Verify guest reachability and fold reach.v1 rows into conditions View.
 pub const NETWORK_VERIFY_V1: &str = "network.verify.v1";
+/// Durably capture verified offload artefacts larger than the inline limit into private daemon storage before ephemeral sandbox teardown.
+pub const OFFLOAD_CAPTURE_ARTIFACTS_V1: &str = "offload.capture-artifacts.v1";
 /// Delete the ephemeral sandboxes one offload placement made, then release that placement; the ask names the instance, the placement and each machine.
 pub const OFFLOAD_CLEANUP_V1: &str = "offload.cleanup.v1";
 /// Run a self-contained or declared .somewhere/workloads.yaml workload locally or on a remote sandbox with atomic spend reservation and guaranteed teardown.
@@ -485,6 +487,7 @@ pub const ALL: &[&str] = &[
     MACHINE_URL_V1,
     MIRROR_SERVE_V1,
     NETWORK_VERIFY_V1,
+    OFFLOAD_CAPTURE_ARTIFACTS_V1,
     OFFLOAD_CLEANUP_V1,
     OFFLOAD_RUN_V1,
     PIPELINES_OBSERVE_V1,

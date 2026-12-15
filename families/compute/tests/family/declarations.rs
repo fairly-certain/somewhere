@@ -116,7 +116,7 @@ fn every_declaration_is_the_snapshot_committed() {
         })
         .collect();
     rows.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
-    assert_eq!(rows.len(), 7, "the family's seven capabilities");
+    assert_eq!(rows.len(), 8, "the family's eight capabilities");
     let mut text = serde_json::to_string_pretty(&rows).expect("the snapshot");
     text.push('\n');
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/declarations.json");

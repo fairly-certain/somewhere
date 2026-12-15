@@ -1,4 +1,4 @@
-//! Parent-operation binding verification for `offload.capture_artifacts.v1`.
+//! Parent-operation binding verification for `offload.capture-artifacts.v1`.
 //!
 //! Enforces before any provider call that the capture child belongs to an `offload.run.v1`
 //! parent in the same `ContextId`, targets only that parent's authorised instance and machine,
@@ -53,7 +53,7 @@ pub(crate) async fn verify_parent_binding(
         })?;
     let parent_id = self_op.parent.ok_or_else(|| {
         ComputeFailure::Effect(
-            "offload.capture_artifacts.v1 requires a parent offload.run.v1 operation".into(),
+            "offload.capture-artifacts.v1 requires a parent offload.run.v1 operation".into(),
         )
     })?;
     let parent_op = daemon
@@ -65,7 +65,7 @@ pub(crate) async fn verify_parent_binding(
         })?;
     if parent_op.capability.as_str() != crate::OFFLOAD_RUN || parent_op.context != *call.context {
         return Err(ComputeFailure::Effect(
-            "offload.capture_artifacts.v1 parent is not an offload.run.v1 in the same Context"
+            "offload.capture-artifacts.v1 parent is not an offload.run.v1 in the same Context"
                 .into(),
         ));
     }

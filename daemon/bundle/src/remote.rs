@@ -29,9 +29,9 @@ use serde_json::{Map, Value, json};
 use sw_compute::{
     Action, AllocationPlan, AllocationReceipt, AllocationRequest, Allocator, CaptureId,
     CaptureReceipt, CaptureRequest, Captures, Clock, Constraints, Deps, ExportedCapture, Factory,
-    HttpRequest, ImportedCapture, Instance, InstanceConfig, InstanceId, Inventory, InventoryPage,
-    InventoryQuery, Lifecycle, LookupContext, OperationContext, ProviderError, ProviderRefusal,
-    RestoreInto, TransitionReceipt, TransitionRequest, UnixHttp, Verb, reason,
+    HttpRequest, ImportedCapture, Instance, InstanceConfig, InstanceId, Lifecycle, LookupContext,
+    OperationContext, ProviderError, ProviderRefusal, RestoreInto, TransitionReceipt,
+    TransitionRequest, UnixHttp, Verb, reason,
 };
 use sw_kernel_types::{Disposition, EffectFuture, OperationId, Reason};
 use tokio::sync::{OwnedSemaphorePermit, watch};
@@ -1073,18 +1073,6 @@ impl Remote {
             self.shared.handles.fetch_add(1, Ordering::SeqCst) + 1
         );
         (handle.clone(), (handle, path.to_path_buf(), direction))
-    }
-}
-
-impl Inventory for Remote {
-    fn observe(
-        &self,
-        query: InventoryQuery,
-    ) -> EffectFuture<'_, Result<InventoryPage, ProviderError>> {
-        Box::pin(self.send(
-            Class::Read,
-            Self::request(method::INVENTORY, json!({"query": query})),
-        ))
     }
 }
 

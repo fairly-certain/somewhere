@@ -68,6 +68,7 @@ fn a_kind_on_the_sdk_passes_the_suite_in_process() {
     let mut harness = Harness::new(InstanceId::new("ledger").expect("an ID"), clock.clone());
     harness.configuration = configuration;
     harness.seeded = Some("seed".into());
+    harness.synthetic_executor = true;
     let report = conformance::run(sw_sdk::factory::<Ledger>().expect("a factory"), harness)
         .expect("the suite runs");
     eprint!("{report}");
@@ -82,7 +83,8 @@ fn a_kind_on_the_sdk_passes_the_suite_in_process() {
                         why.contains("fault")
                             || why.contains("channel")
                             || why.contains("paused")
-                            || why.contains("both a start and a stop"),
+                            || why.contains("both a start and a stop")
+                            || why.contains("synthetic executor"),
                         "{}/{part} skipped for another reason: {why}",
                         line.line
                     );

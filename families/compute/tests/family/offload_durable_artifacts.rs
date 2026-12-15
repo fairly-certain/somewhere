@@ -1,5 +1,5 @@
 //! End-to-end proof that large (> 256 KiB) offload artefacts are durably captured via
-//! `offload.capture_artifacts.v1` BEFORE ephemeral sandbox deletion, survive sandbox deletion,
+//! `offload.capture-artifacts.v1` BEFORE ephemeral sandbox deletion, survive sandbox deletion,
 //! enforce `ContextId` isolation, and return verified `artifact_id` receipts.
 
 use std::collections::BTreeMap;

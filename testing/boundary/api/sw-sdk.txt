@@ -128,6 +128,7 @@ sw_sdk::ImportedCapture: pub use sw_compute::ImportedCapture
 sw_sdk::InstanceId: pub use sw_compute::InstanceId
 sw_sdk::Isolation: pub use sw_compute::Isolation
 sw_sdk::Kind: trait Kind: Sized + Send + Sync + 'static
+sw_sdk::Kind: trait item const FILE_TRANSFER: bool (provided)
 sw_sdk::Kind: trait item const NAME: &'static str
 sw_sdk::Kind: trait item const TTY_ATTACH: bool (provided)
 sw_sdk::Kind: trait item const VERBS: &'static [Verb]
@@ -346,6 +347,7 @@ sw_sdk::roles::validate_registry_describe: pub use sw_bundle::registry_role::val
 sw_sdk::roles::validate_ticket_describe: pub use sw_bundle::ticket_role::validate_ticket_describe
 sw_sdk::run: fn run<K: Kind>(package: Package) -> ExitCode
 sw_sdk::run_with_exports: fn run_with_exports<K: Exports>(package: Package) -> ExitCode
+sw_sdk::run_with_factory: fn run_with_factory<K: Kind, E: std::fmt::Display>(factory: Result<Factory, E>, package: Package) -> ExitCode
 sw_sdk::schemars: pub use schemars
 sw_sdk::serde: pub use serde
 sw_sdk::serde_json: pub use serde_json

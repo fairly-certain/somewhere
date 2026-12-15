@@ -53,6 +53,29 @@ pub(crate) fn from_transport(transport: &Transport) -> Router {
         })
 }
 
+pub(crate) fn aux_routers(transport: &Transport) -> Router {
+    crate::fast::router(transport.daemon.clone(), transport.fast.clone())
+        .merge(crate::preview::router(
+            transport.daemon.clone(),
+            transport.preview_urls.clone(),
+        ))
+        .merge(crate::devices::router(
+            transport.daemon.clone(),
+            transport.device_seats.clone(),
+        ))
+        .merge(crate::host_tailscale::router(
+            transport.daemon.clone(),
+            transport.host_tailscale.clone(),
+        ))
+        .merge(crate::client_devices::router(
+            transport.daemon.clone(),
+            transport.client_devices(),
+            transport.device_seats.clone(),
+        ))
+        .merge(from_transport(transport))
+        .merge(crate::ui::socket_router(transport.daemon.clone()))
+}
+
 fn artifact_not_found(message: impl Into<String>) -> Response {
     let refusal = Refusal::new(
         Code::Failed,

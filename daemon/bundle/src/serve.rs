@@ -232,24 +232,7 @@ pub fn main<E: std::fmt::Display>(factory: Result<Factory, E>, role: Role) -> Ex
     }
 }
 
-/// Writes `manifest.json` and `schemas.json` of the kind's bundle into `dir`.
-pub fn write_manifest(factory: &Factory, role: &Role, dir: &Path) -> Result<(), String> {
-    let (manifest, schemas) = role::manifest(factory, role);
-    let pretty = |v: &Value| serde_json::to_string_pretty(v).map(|t| t + "\n");
-    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let manifest = pretty(&manifest).map_err(|e| e.to_string())?;
-    let schemas = pretty(&json!(schemas)).map_err(|e| e.to_string())?;
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "debt(files): a provider process writes its manifest for the bundle"
-    )]
-    std::fs::write(dir.join("manifest.json"), manifest).map_err(|e| e.to_string())?;
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "debt(files): a provider process writes its schemas for the bundle"
-    )]
-    std::fs::write(dir.join("schemas.json"), schemas).map_err(|e| e.to_string())
-}
+pub use crate::serve_transfer::write_manifest;
 
 /// Serves the provider protocol over `reader` and `writer` until the daemon closes them.
 pub async fn serve<R, W>(factory: Factory, role: &Role, reader: R, writer: W) -> Result<(), String>

@@ -1,4 +1,4 @@
-//! `offload.capture_artifacts.v1`: child verb dispatched by `offload.run.v1` BEFORE ephemeral
+//! `offload.capture-artifacts.v1`: child verb dispatched by `offload.run.v1` BEFORE ephemeral
 //! sandbox deletion whenever one or more declared offload artefacts exceed the 256 KiB inline
 //! threshold.
 //!
@@ -50,7 +50,7 @@ pub(crate) struct CaptureArtifactTarget {
     pub(crate) sha256: String,
 }
 
-/// Input arguments for internal `offload.capture_artifacts.v1`.
+/// Input arguments for internal `offload.capture-artifacts.v1`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 #[schemars(crate = "sw_verb::schemars")]
 #[serde(deny_unknown_fields)]
@@ -67,7 +67,7 @@ pub(crate) struct OffloadCaptureArtifactsArguments {
     pub(crate) artifacts: Vec<CaptureArtifactTarget>,
 }
 
-/// One durably stored offload artefact returned by `offload.capture_artifacts.v1`.
+/// One durably stored offload artefact returned by `offload.capture-artifacts.v1`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[schemars(crate = "sw_verb::schemars")]
 pub(crate) struct CapturedArtifactRecord {
@@ -77,7 +77,7 @@ pub(crate) struct CapturedArtifactRecord {
     pub(crate) artifact_id: String,
 }
 
-/// Settled output of `offload.capture_artifacts.v1`.
+/// Settled output of `offload.capture-artifacts.v1`.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[schemars(crate = "sw_verb::schemars", transform = sw_verb::schema::open)]
 pub(crate) struct OffloadCaptureArtifactsOutput {
@@ -86,7 +86,7 @@ pub(crate) struct OffloadCaptureArtifactsOutput {
     pub(crate) captured: Vec<CapturedArtifactRecord>,
 }
 
-/// Admission check for `offload.capture_artifacts.v1`.
+/// Admission check for `offload.capture-artifacts.v1`.
 pub(crate) fn validate_capture_arguments(arguments: &Value) -> Result<(), SourceRefused> {
     let args: OffloadCaptureArtifactsArguments = serde_json::from_value(arguments.clone())
         .map_err(|e| SourceRefused::new(reason::SW_REQUEST_PLACEMENT, e.to_string()))?;
@@ -156,14 +156,14 @@ fn resolve_remote_artifact_path(
     }
 }
 
-/// `offload.capture_artifacts.v1`.
+/// `offload.capture-artifacts.v1`.
 #[derive(Debug)]
 pub(crate) struct OffloadCaptureArtifacts {
     pub(crate) family: Arc<Family>,
 }
 
 impl Verb for OffloadCaptureArtifacts {
-    const NAME: &'static str = "offload.capture_artifacts.v1";
+    const NAME: &'static str = "offload.capture-artifacts.v1";
     type Input = OffloadCaptureArtifactsArguments;
     type Output = OffloadCaptureArtifactsOutput;
     type Class = IdempotentWrite;
@@ -177,7 +177,7 @@ impl Verb for OffloadCaptureArtifacts {
         )
         .prerequisite(
             "parent offload.run.v1",
-            Some("Only offload.run.v1 may dispatch offload.capture_artifacts.v1."),
+            Some("Only offload.run.v1 may dispatch offload.capture-artifacts.v1."),
         )
         .example(json!({
             "instance": "docker",

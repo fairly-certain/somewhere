@@ -271,7 +271,7 @@ const S7: &[&str] = &[
 const M3_COMPUTE_ADVISE: &[&str] = &["compute.advise.v1"];
 /// Wave 1 daemon-owned offload orchestration capability registered unconditionally on `forged`.
 const W1_COMPUTE_OFFLOAD: &[&str] = &[
-    "offload.capture_artifacts.v1",
+    "offload.capture-artifacts.v1",
     "offload.cleanup.v1",
     "offload.run.v1",
 ];

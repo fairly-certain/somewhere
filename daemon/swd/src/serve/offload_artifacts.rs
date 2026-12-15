@@ -487,10 +487,16 @@ pub(crate) fn open_and_register_compute(
     composer: &mut sw_core::FamilyRegistrar,
     state_dir: &Path,
     clock: Arc<dyn Clock>,
-    primary: Option<sw_compute::InstanceId>,
+    config: &crate::config::Config,
     allowance: Option<sw_family_compute::PersonAllowancePolicy>,
     daily_spend: Arc<sw_compute::DailySpendTracker>,
 ) -> Result<Arc<dyn OffloadArtifactStore>, String> {
+    let primary = config.instances.iter().find_map(|spec| {
+        composer
+            .instances()
+            .find(|i| i.id.as_str() == spec.id)
+            .map(|i| i.id.clone())
+    });
     let store: Arc<dyn OffloadArtifactStore> = Arc::new(DiskOffloadArtifactStore::open(
         state_dir.join("offload-artifacts"),
         clock,

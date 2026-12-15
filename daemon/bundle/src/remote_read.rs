@@ -2,11 +2,24 @@
 
 use serde_json::json;
 use sw_compute::{
-    Economics, Preview, PreviewAccess, ProviderEconomics, ProviderError, ReadinessReading, Ready,
+    Economics, Inventory, InventoryPage, InventoryQuery, Preview, PreviewAccess, ProviderEconomics,
+    ProviderError, ReadinessReading, Ready,
 };
 use sw_kernel_types::EffectFuture;
 
 use super::{Class, Remote, method};
+
+impl Inventory for Remote {
+    fn observe(
+        &self,
+        query: InventoryQuery,
+    ) -> EffectFuture<'_, Result<InventoryPage, ProviderError>> {
+        Box::pin(self.send(
+            Class::Read,
+            Self::request(method::INVENTORY, json!({"query": query})),
+        ))
+    }
+}
 
 impl Ready for Remote {
     fn steps(&self) -> Vec<String> {

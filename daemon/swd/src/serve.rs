@@ -562,18 +562,11 @@ fn compose(
     // Last of the families, so the reads the others follow at each start are submitted in
     // the order they were before it: the QA family's versions read takes its applications
     // from the status read's View, and their order within a step is the Operations' IDs'.
-    let find_id = |id: &str| {
-        composer
-            .instances()
-            .find(|i| i.id.as_str() == id)
-            .map(|i| i.id.clone())
-    };
-    let primary = config.instances.iter().find_map(|spec| find_id(&spec.id));
     let offload_artifacts = offload_artifacts::open_and_register_compute(
         &mut composer,
         &paths.state,
         clock.clone(),
-        primary,
+        config,
         compute_allowance_policy(config.placement.allowance.as_ref()),
         daily_spend,
     )

@@ -3126,9 +3126,12 @@ type BundleProvider struct {
 	Constraints map[string]interface{} `json:"constraints"`
 
 	// Economics True when the bundle implements economics.observe.
-	Economics *bool  `json:"economics,omitempty"`
-	Kind      string `json:"kind"`
-	Narrowing *struct {
+	Economics *bool `json:"economics,omitempty"`
+
+	// FileTransfer True when the bundle implements native FileTransfer RPCs (transfer.*). Absent means executor fallback.
+	FileTransfer *bool  `json:"file_transfer,omitempty"`
+	Kind         string `json:"kind"`
+	Narrowing    *struct {
 		Architectures *string `json:"architectures,omitempty"`
 		MaxMemoryMib  *string `json:"max_memory_mib,omitempty"`
 	} `json:"narrowing,omitempty"`
