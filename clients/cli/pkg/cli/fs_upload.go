@@ -48,6 +48,10 @@ const (
 	// the guest PATH, triggering a clean fallback to raw chunks.
 	guestUploadGzipUnavailableExitCode = 67
 
+	// guestUploadTargetIsDirExitCode is returned when the destination path on the
+	// guest is an existing directory, preventing `mv` from placing the temp file inside it.
+	guestUploadTargetIsDirExitCode = 68
+
 	// fsWriteGzipMaxRatioPercent is the maximum compressed/raw percentage
 	// (strictly less than 85%) required to enable transparent gzip transfer.
 	fsWriteGzipMaxRatioPercent = 85
@@ -139,7 +143,9 @@ func classifyUploadError(req verifiedUploadRequest, status int, stderr string) e
 	}
 	lower := strings.ToLower(msg)
 	code := req.FailCode
-	if status == guestUploadMismatchExitCode || strings.Contains(lower, "mismatch") {
+	if status == guestUploadTargetIsDirExitCode {
+		code = "SW_TRANSFER_PATH_UNSAFE"
+	} else if status == guestUploadMismatchExitCode || strings.Contains(lower, "mismatch") {
 		code = req.MismatchCode
 	}
 	return clierror.New(code, msg).WithExitCode(exitCode)
@@ -220,30 +226,30 @@ func uploadVerifiedFileFromDiskViaDaemonExec(ctx context.Context, access daemonA
 	}
 	defer func() { _ = f.Close() }()
 
-	h := sha256.New()
-	totalBytes64, err := io.Copy(h, f)
-	if err != nil {
-		return verifiedUploadResult{}, clierror.New("SW_CP_SOURCE_UNREADABLE", fmt.Sprintf("cannot hash %q", req.DataPath)).WithCause(err)
-	}
-	expectedSHA := hex.EncodeToString(h.Sum(nil))
-
 	chunkSize := fsWriteChunkBytes
 	if chunkSize <= 0 {
 		chunkSize = 512 * 1024
 	}
-	if totalBytes64 <= int64(chunkSize) {
-		if _, err := f.Seek(0, io.SeekStart); err != nil {
-			return verifiedUploadResult{}, clierror.New("SW_CP_SOURCE_UNREADABLE", fmt.Sprintf("cannot read %q", req.DataPath)).WithCause(err)
-		}
-		small, readErr := io.ReadAll(f)
-		if readErr != nil {
-			return verifiedUploadResult{}, clierror.New("SW_CP_SOURCE_UNREADABLE", fmt.Sprintf("cannot read %q", req.DataPath)).WithCause(readErr)
-		}
+	// Single-pass bounded read up to chunkSize+1 bytes so small files never require
+	// a second unbounded read or suffer a TOCTOU digest drift.
+	prefix, err := io.ReadAll(io.LimitReader(f, int64(chunkSize)+1))
+	if err != nil {
+		return verifiedUploadResult{}, clierror.New("SW_CP_SOURCE_UNREADABLE", fmt.Sprintf("cannot read %q", req.DataPath)).WithCause(err)
+	}
+	if len(prefix) <= chunkSize {
 		memReq := req
-		memReq.Data = small
+		memReq.Data = prefix
 		memReq.DataPath = ""
 		return uploadVerifiedFileViaDaemonExec(ctx, access, memReq)
 	}
+	h := sha256.New()
+	_, _ = h.Write(prefix)
+	restBytes, err := io.Copy(h, f)
+	if err != nil {
+		return verifiedUploadResult{}, clierror.New("SW_CP_SOURCE_UNREADABLE", fmt.Sprintf("cannot hash %q", req.DataPath)).WithCause(err)
+	}
+	totalBytes64 := int64(len(prefix)) + restBytes
+	expectedSHA := hex.EncodeToString(h.Sum(nil))
 
 	nonce := randomUploadNonce()
 	mkdirFlag := "0"
@@ -371,10 +377,10 @@ func uploadVerifiedFileFromDiskViaDaemonExec(ctx context.Context, access daemonA
 						execReq.Stdin = encodedChunk
 					}
 
-					res, err := runDaemonExec(ctx, access, execReq)
+					res, err := runDaemonExec(stageCtx, access, execReq)
 					if err != nil {
 						lastErr = err
-						if !isRetryableDownloadChunkError(err) {
+						if !isRetryableTransferError(err) {
 							break
 						}
 						continue
@@ -386,6 +392,9 @@ func uploadVerifiedFileFromDiskViaDaemonExec(ctx context.Context, access daemonA
 					}
 					if res.Status != 0 {
 						lastErr = classifyUploadError(req, res.Status, res.Stderr)
+						if res.Status != guestUploadMismatchExitCode {
+							break
+						}
 						continue
 					}
 					succeeded = true
@@ -400,12 +409,16 @@ func uploadVerifiedFileFromDiskViaDaemonExec(ctx context.Context, access daemonA
 	}
 	wg.Wait()
 
+	if firstErr == nil && ctx.Err() != nil {
+		firstErr = ctx.Err()
+	}
 	if firstErr != nil {
 		cleanupStaging()
 		return verifiedUploadResult{}, firstErr
 	}
 
 	finalizeScript := `set -e; ` + targetPrefix +
+		`if [ -d "$target" ]; then echo "destination is a directory: $target" >&2; exit 68; fi; ` +
 		`[ "$2" = 1 ] && mkdir -p "$(dirname "$target")"; ` +
 		`stage_prefix="${TMPDIR:-/tmp}/.sw-up-$3"; ` +
 		`tmp="$target.sw.tmp.$3"; ` +
@@ -416,6 +429,7 @@ func uploadVerifiedFileFromDiskViaDaemonExec(ctx context.Context, access daemonA
 		`if [ "$got_bytes" != "$5" ]; then echo "byte count mismatch for $target: got $got_bytes want $5" >&2; exit 65; fi; ` +
 		guestSHA256Snippet + `; ` +
 		`if [ "$got_sha" != "$6" ]; then echo "sha256 mismatch for $target: got $got_sha want $6" >&2; exit 65; fi; ` +
+		`if [ -d "$target" ]; then echo "destination is a directory: $target" >&2; exit 68; fi; ` +
 		`[ -n "$4" ] && chmod "$4" "$tmp"; ` +
 		`mv -f "$tmp" "$target"; trap - EXIT`
 
@@ -506,6 +520,7 @@ func uploadVerifiedPayloadViaDaemonExec(
 			script = `set -e; ` +
 				`if ! command -v gzip >/dev/null 2>&1; then cat >/dev/null; exit 67; fi; ` +
 				targetPrefix +
+				`if [ -d "$target" ]; then cat >/dev/null; echo "destination is a directory: $target" >&2; exit 68; fi; ` +
 				`[ "$2" = 1 ] && mkdir -p "$(dirname "$target")"; ` +
 				`tmp="$target.sw.tmp.$6"; trap 'rm -f "$tmp"' EXIT; ` +
 				`if ! base64 -d | gzip -dc > "$tmp"; then echo "compressed stream integrity mismatch for $target" >&2; exit 65; fi; ` +
@@ -517,6 +532,7 @@ func uploadVerifiedPayloadViaDaemonExec(
 				`mv -f "$tmp" "$target"; trap - EXIT`
 		} else {
 			script = `set -e; ` + targetPrefix +
+				`if [ -d "$target" ]; then cat >/dev/null; echo "destination is a directory: $target" >&2; exit 68; fi; ` +
 				`[ "$2" = 1 ] && mkdir -p "$(dirname "$target")"; ` +
 				`tmp="$target.sw.tmp.$6"; trap 'rm -f "$tmp"' EXIT; ` +
 				`base64 -d > "$tmp"; ` +
@@ -687,6 +703,7 @@ func uploadVerifiedPayloadViaDaemonExec(
 	}
 
 	finalizeScript := `set -e; ` + targetPrefix +
+		`if [ -d "$target" ]; then echo "destination is a directory: $target" >&2; exit 68; fi; ` +
 		`[ "$2" = 1 ] && mkdir -p "$(dirname "$target")"; ` +
 		`stage_prefix="${TMPDIR:-/tmp}/.sw-up-$3"; ` +
 		`tmp="$target.sw.tmp.$3"; ` +
@@ -703,6 +720,7 @@ func uploadVerifiedPayloadViaDaemonExec(
 		`if [ "$got_bytes" != "$5" ]; then echo "byte count mismatch for $target: got $got_bytes want $5" >&2; exit 65; fi; ` +
 		guestSHA256Snippet + `; ` +
 		`if [ "$got_sha" != "$6" ]; then echo "sha256 mismatch for $target: got $got_sha want $6" >&2; exit 65; fi; ` +
+		`if [ -d "$target" ]; then echo "destination is a directory: $target" >&2; exit 68; fi; ` +
 		`[ -n "$4" ] && chmod "$4" "$tmp"; ` +
 		`mv -f "$tmp" "$target"; trap - EXIT`
 

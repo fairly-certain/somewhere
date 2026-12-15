@@ -192,10 +192,12 @@ function isBodyLimitError(err: unknown): err is Error & { code: "body_limit"; li
 }
 
 /**
- * Runs an async provider action, rethrowing typed provider errors (`Refusal`, `OutcomeUnknown`,
- * `ProviderFailure`) unchanged, surfacing typed broker response-body limit errors as
- * `SW_BROKER_BODY_LIMIT`, and wrapping any other unexpected transport/runtime failure in
- * `OutcomeUnknown(action, ...)`.
+ * Runs an async provider write action, rethrowing typed provider errors (`Refusal`, `OutcomeUnknown`,
+ * `ProviderFailure`) unchanged and wrapping transport/runtime failures in `OutcomeUnknown(action, ...)`.
+ *
+ * When a buffered broker response exceeds its byte limit after request bytes were sent, the
+ * mutation may already have taken effect upstream, so this preserves `OutcomeUnknown` for
+ * reconciliation while attaching the structured `SW_BROKER_BODY_LIMIT` diagnostic.
  */
 export async function orUnknown<T>(action: Action, fn: () => Promise<T>): Promise<T> {
   try {
@@ -205,9 +207,9 @@ export async function orUnknown<T>(action: Action, fn: () => Promise<T>): Promis
       throw err;
     }
     if (isBodyLimitError(err)) {
-      throw new ProviderFailure(Reason.SW_BROKER_BODY_LIMIT, `${action}: ${err.message}`).withHint(
-        "The provider answer exceeded the buffered broker limit; transfer large payloads in bounded chunks or over a streaming transport.",
-      );
+      throw new OutcomeUnknown(action, `${Reason.SW_BROKER_BODY_LIMIT}: ${err.message}`).withUpstream({
+        code: Reason.SW_BROKER_BODY_LIMIT,
+      });
     }
     throw new OutcomeUnknown(action, err instanceof Error ? err.message : String(err));
   }

@@ -386,17 +386,25 @@ pub struct ChunkRange {
 
 /// Computes the maximum safe raw byte size for one base64-framed exec chunk given a
 /// response ceiling and framing envelope reserve.
+///
+/// Returns `None` when no positive chunk size fits within the budget or `requested_raw_bytes == 0`.
+/// Never exceeds `requested_raw_bytes` and never exceeds the available encoded budget.
 #[must_use]
 pub fn effective_exec_raw_chunk_bytes(
     requested_raw_bytes: u64,
     max_response_bytes: u64,
     envelope_reserve_bytes: u64,
-) -> u64 {
+) -> Option<u64> {
+    if requested_raw_bytes == 0 {
+        return None;
+    }
     let available = max_response_bytes.saturating_sub(envelope_reserve_bytes);
     // Base64 expands 3 raw bytes into 4 encoded bytes.
     let ceiling_raw = (available / 4) * 3;
-    let clamped = requested_raw_bytes.min(ceiling_raw);
-    clamped.max(MIN_EXEC_CHUNK_BYTES.min(ceiling_raw.max(1)))
+    if ceiling_raw == 0 {
+        return None;
+    }
+    Some(requested_raw_bytes.min(ceiling_raw))
 }
 
 /// Partitions `total_bytes` into deterministic contiguous chunks of at most `chunk_bytes`.
@@ -632,14 +640,37 @@ mod tests {
             DEFAULT_BROKER_BUFFERED_LIMIT_BYTES,
             EXEC_RESPONSE_ENVELOPE_RESERVE_BYTES,
         );
-        assert_eq!(raw, DEFAULT_EXEC_CHUNK_BYTES);
-        // Under a tight 256 KiB response ceiling, raw chunk shrinks below 3/4*(256 KiB - 64 KiB).
+        assert_eq!(raw, Some(DEFAULT_EXEC_CHUNK_BYTES));
+        // Under a tight 256 KiB response ceiling, raw chunk shrinks to 3/4*(256 KiB - 64 KiB).
         let tight = effective_exec_raw_chunk_bytes(
             DEFAULT_EXEC_CHUNK_BYTES,
             256 * 1024,
             EXEC_RESPONSE_ENVELOPE_RESERVE_BYTES,
-        );
+        )
+        .expect("fits");
         assert_eq!(tight, 144 * 1024);
         assert!(tight * 4 / 3 + EXEC_RESPONSE_ENVELOPE_RESERVE_BYTES <= 256 * 1024);
+        // Zero remaining budget returns None instead of exceeding the cap.
+        assert_eq!(
+            effective_exec_raw_chunk_bytes(
+                DEFAULT_EXEC_CHUNK_BYTES,
+                EXEC_RESPONSE_ENVELOPE_RESERVE_BYTES,
+                EXEC_RESPONSE_ENVELOPE_RESERVE_BYTES,
+            ),
+            None
+        );
+        assert_eq!(
+            effective_exec_raw_chunk_bytes(0, DEFAULT_BROKER_BUFFERED_LIMIT_BYTES, 0),
+            None
+        );
+        // Never promotes a small request above requested_raw_bytes.
+        assert_eq!(
+            effective_exec_raw_chunk_bytes(
+                1,
+                DEFAULT_BROKER_BUFFERED_LIMIT_BYTES,
+                EXEC_RESPONSE_ENVELOPE_RESERVE_BYTES,
+            ),
+            Some(1)
+        );
     }
 }

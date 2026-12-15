@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/atomicfile"
@@ -87,7 +88,10 @@ func isBrokerBodyLimitError(err error) bool {
 		(strings.Contains(msg, "exceeded the ") && strings.Contains(msg, "-byte limit"))
 }
 
-func isRetryableDownloadChunkError(err error) bool {
+// isRetryableTransferError allows retries only for explicitly transient transport,
+// rate-limit, timeout, or chunk-integrity faults. Permanent refusals (approval required,
+// revoked, unsupported, target absent, unsafe path) never retry.
+func isRetryableTransferError(err error) bool {
 	if err == nil {
 		return false
 	}
@@ -95,10 +99,51 @@ func isRetryableDownloadChunkError(err error) bool {
 		return false
 	}
 	msg := err.Error()
-	if strings.Contains(msg, "SW_TRANSFER_PATH_UNSAFE") || strings.Contains(msg, "file not found:") {
-		return false
+	for _, permanent := range []string{
+		"SW_APPROVAL",
+		"SW_DECISION",
+		"SW_TRANSFER_REVOKED",
+		"SW_PROVIDER_OWNER_REVOKED",
+		"SW_PROVIDER_OWNER_CONFLICT",
+		"SW_PROVIDER_CREDENTIALS_EXPIRED",
+		"SW_ACCESS_",
+		"SW_PROVIDER_ACTION_UNSUPPORTED",
+		"SW_TRANSFER_UNSUPPORTED",
+		"SW_PROVIDER_TARGET_ABSENT",
+		"SW_PROVIDER_TARGET_CHANGED",
+		"SW_TRANSFER_GENERATION_CHANGED",
+		"SW_TRANSFER_PATH_UNSAFE",
+		"SW_TRANSFER_NETWORK_FORBIDDEN",
+		"SW_TRANSFER_CONFLICT",
+		"file not found:",
+	} {
+		if strings.Contains(msg, permanent) {
+			return false
+		}
 	}
-	return true
+	lower := strings.ToLower(msg)
+	for _, transient := range []string{
+		"sw_provider_rate_limited",
+		"sw_provider_timeout",
+		"sw_provider_read_failed",
+		"sw_provider_failed",
+		"sw_outcome_unknown",
+		"sw_cp_checksum_mismatch",
+		"sw_transfer_integrity",
+		"http 429",
+		"http 502",
+		"http 503",
+		"http 504",
+		"connection reset",
+		"broken pipe",
+		"unexpected eof",
+		"i/o timeout",
+	} {
+		if strings.Contains(lower, transient) {
+			return true
+		}
+	}
+	return false
 }
 
 func isHexSHA256(s string) bool {
@@ -109,7 +154,7 @@ func isHexSHA256(s string) bool {
 	return err == nil
 }
 
-func downloadResumePaths(localPath, expectedSHA string) (partPath, metaPath string) {
+func downloadResumePaths(localPath, expectedSHA string) (partPath, metaPath, lockPath string) {
 	dir := filepath.Dir(localPath)
 	base := filepath.Base(localPath)
 	tag := expectedSHA
@@ -117,7 +162,31 @@ func downloadResumePaths(localPath, expectedSHA string) (partPath, metaPath stri
 		tag = tag[:12]
 	}
 	prefix := fmt.Sprintf(".%s.sw-dl.%s", base, tag)
-	return filepath.Join(dir, prefix+".part"), filepath.Join(dir, prefix+".json")
+	return filepath.Join(dir, prefix+".part"), filepath.Join(dir, prefix+".json"), filepath.Join(dir, prefix+".lock")
+}
+
+func tryAcquireDownloadLock(lockPath string) (func(remove bool), error) {
+	if linfo, lerr := os.Lstat(lockPath); lerr == nil && !linfo.Mode().IsRegular() {
+		return nil, clierror.New("SW_TRANSFER_PATH_UNSAFE", fmt.Sprintf("refusing non-regular transfer lock path %q", lockPath))
+	}
+	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600) // #nosec G304 -- private sibling advisory lock
+	if err != nil {
+		return nil, clierror.New("SW_CP_WRITE_FAILED", fmt.Sprintf("cannot open transfer lock %q", lockPath)).WithCause(err)
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		_ = f.Close()
+		if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
+			return nil, clierror.New("SW_TRANSFER_CONFLICT", fmt.Sprintf("another download is already staging %q", lockPath))
+		}
+		return nil, clierror.New("SW_CP_WRITE_FAILED", fmt.Sprintf("cannot lock %q", lockPath)).WithCause(err)
+	}
+	return func(remove bool) {
+		if remove {
+			_ = os.Remove(lockPath)
+		}
+		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+		_ = f.Close()
+	}, nil
 }
 
 func loadDownloadResumeMeta(metaPath string) (*downloadResumeMetadata, error) {
@@ -169,10 +238,11 @@ func verifyStagedFileSHA256(f *os.File, expectedBytes int64, expectedSHA string)
 
 // downloadVerifiedFileViaDaemonExec pulls a remote regular file over machine.exec.v1
 // without buffering large payloads in memory or tripping broker response-size caps.
-// Files <= fsReadChunkBytes use a single verified inline exec; larger files stream
-// fixed ranges directly to a private sibling staging file with per-chunk retries,
-// adaptive chunk-size halving on SW_BROKER_BODY_LIMIT, optional --resume persistence,
-// whole-file disk SHA-256 verification, and atomic rename into req.LocalPath.
+// Files <= fsReadChunkBytes use a single verified inline exec (falling back cleanly to
+// a metadata-only probe + chunked ranges if the provider enforces a smaller broker cap);
+// larger files stream fixed ranges directly to a locked private sibling staging file with
+// allowlisted retries, adaptive chunk-size halving on SW_BROKER_BODY_LIMIT, optional
+// --resume persistence, whole-file disk SHA-256 verification, and atomic publish.
 func downloadVerifiedFileViaDaemonExec(
 	ctx context.Context,
 	access daemonAccess,
@@ -182,11 +252,16 @@ func downloadVerifiedFileViaDaemonExec(
 	if chunkSize <= 0 {
 		chunkSize = 512 * 1024
 	}
+	minChunk := fsReadMinChunkBytes
+	if minChunk <= 0 {
+		minChunk = 16 * 1024
+	}
 	arg0 := cmpOr(req.Arg0, "forge-cp")
 	execTimeout := resolveMachineCPTimeout(req.TimeoutSeconds)
 
 	// Step 1: Preflight probe. Small files (<= chunkSize) return inline in one round trip;
 	// larger files return only `CHUNKED <size> <sha256>` so no large base64 enters stdout.
+	// Keep argv length at 5 elements for compatibility with existing CLI/mobile test fakes.
 	probeScript := `set -e; ` + guestTargetPrefix(req.ExpandRelativeHome) +
 		`if [ ! -f "$target" ]; then echo "file not found: $target" >&2; exit 2; fi; ` +
 		`size=$(wc -c < "$target" | tr -d '[:space:]'); ` +
@@ -204,7 +279,30 @@ func downloadVerifiedFileViaDaemonExec(
 		StderrWriter:   &errBuf,
 	})
 	if execErr != nil {
-		return verifiedDownloadResult{}, execErr
+		// If the inline response itself exceeded a smaller provider broker limit, retry with
+		// a metadata-only probe and enter bounded chunked ranges at a reduced chunk size.
+		if !isBrokerBodyLimitError(execErr) {
+			return verifiedDownloadResult{}, execErr
+		}
+		metaOnlyScript := `set -e; ` + guestTargetPrefix(req.ExpandRelativeHome) +
+			`if [ ! -f "$target" ]; then echo "file not found: $target" >&2; exit 2; fi; ` +
+			`size=$(wc -c < "$target" | tr -d '[:space:]'); ` +
+			`tmp="$target"; ` + guestSHA256Snippet + `; ` +
+			`printf 'CHUNKED %s %s\n' "$size" "$got_sha"`
+		outBuf.Reset()
+		errBuf.Reset()
+		res, execErr = runDaemonExec(ctx, access, daemonExecRequest{
+			Machine:        req.Machine,
+			Argv:           []string{"sh", "-c", metaOnlyScript, arg0, req.RemotePath},
+			TimeoutSeconds: execTimeout,
+			LocalHost:      req.LocalHost,
+			StdoutWriter:   &outBuf,
+			StderrWriter:   &errBuf,
+		})
+		if execErr != nil {
+			return verifiedDownloadResult{}, execErr
+		}
+		chunkSize = max(chunkSize/2, minChunk)
 	}
 	if res.Status != 0 {
 		return verifiedDownloadResult{}, clierror.New(
@@ -339,16 +437,26 @@ func downloadChunkedRanges(
 		stageFile    *os.File
 		meta         *downloadResumeMetadata
 		chunkSize    = initialChunkSize
+		resumedSet   = map[int64]bool{}
 		resumedBytes int64
 		keepStaging  = req.Resume
+		releaseLock  func(remove bool)
 	)
 
 	if req.Resume {
-		stagePath, metaPath = downloadResumePaths(req.LocalPath, wantSHA)
+		var lockPath string
+		stagePath, metaPath, lockPath = downloadResumePaths(req.LocalPath, wantSHA)
+		var lockErr error
+		releaseLock, lockErr = tryAcquireDownloadLock(lockPath)
+		if lockErr != nil {
+			return verifiedDownloadResult{}, lockErr
+		}
 		if linfo, lerr := os.Lstat(stagePath); lerr == nil && !linfo.Mode().IsRegular() {
+			releaseLock(false)
 			return verifiedDownloadResult{}, clierror.New("SW_TRANSFER_PATH_UNSAFE", fmt.Sprintf("refusing non-regular staging path %q", stagePath))
 		}
 		if linfo, lerr := os.Lstat(metaPath); lerr == nil && !linfo.Mode().IsRegular() {
+			releaseLock(false)
 			return verifiedDownloadResult{}, clierror.New("SW_TRANSFER_PATH_UNSAFE", fmt.Sprintf("refusing non-regular resume metadata path %q", metaPath))
 		}
 		if loaded, err := loadDownloadResumeMeta(metaPath); err == nil &&
@@ -376,6 +484,7 @@ func downloadChunkedRanges(
 						}
 						if sha256HexBytes(buf[:wantLen]) == wantChunkSHA {
 							verified[idxStr] = wantChunkSHA
+							resumedSet[idx] = true
 							resumedBytes += wantLen
 						}
 					}
@@ -386,11 +495,13 @@ func downloadChunkedRanges(
 		if stageFile == nil {
 			f, openErr := os.OpenFile(stagePath, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o600) // #nosec G304 -- private sibling staging file
 			if openErr != nil {
+				releaseLock(false)
 				return verifiedDownloadResult{}, clierror.New("SW_CP_WRITE_FAILED", fmt.Sprintf("cannot create staging file %q", stagePath)).WithCause(openErr)
 			}
 			if err := f.Truncate(totalBytes); err != nil {
 				_ = f.Close()
 				_ = os.Remove(stagePath)
+				releaseLock(false)
 				return verifiedDownloadResult{}, clierror.New("SW_CP_WRITE_FAILED", fmt.Sprintf("cannot allocate staging file %q", stagePath)).WithCause(err)
 			}
 			stageFile = f
@@ -401,7 +512,12 @@ func downloadChunkedRanges(
 				ExpectedSHA256: wantSHA,
 				Chunks:         map[string]string{},
 			}
-			_ = saveDownloadResumeMeta(metaPath, meta)
+			if err := saveDownloadResumeMeta(metaPath, meta); err != nil {
+				_ = f.Close()
+				_ = os.Remove(stagePath)
+				releaseLock(false)
+				return verifiedDownloadResult{}, clierror.New("SW_CP_WRITE_FAILED", fmt.Sprintf("cannot persist resume metadata %q", metaPath)).WithCause(err)
+			}
 		}
 	} else {
 		f, err := os.CreateTemp(dir, ".sw-dl-*.part")
@@ -440,15 +556,26 @@ func downloadChunkedRanges(
 				_ = os.Remove(metaPath)
 			}
 		}
+		if releaseLock != nil {
+			releaseLock(committed || !keepStaging)
+		}
 	}()
 
 	minChunk := fsReadMinChunkBytes
 	if minChunk <= 0 {
 		minChunk = 16 * 1024
 	}
+	// Prefer python3 exact seek/read (handles arbitrary offsets and partial OS reads without
+	// pipeline error masking); fall back to fullblock dd into a private temp file before base64.
 	readChunkScript := `set -e; ` + guestTargetPrefix(req.ExpandRelativeHome) +
 		`if [ ! -f "$target" ]; then echo "file not found: $target" >&2; exit 2; fi; ` +
-		`dd if="$target" bs="$2" skip="$3" count=1 2>/dev/null | base64`
+		`if command -v python3 >/dev/null 2>&1; then ` +
+		`python3 -c 'import base64,sys; f=open(sys.argv[1],"rb"); f.seek(int(sys.argv[2])); b=f.read(int(sys.argv[3])); f.close(); sys.stdout.write(base64.b64encode(b).decode("ascii"))' "$target" "$2" "$3"; ` +
+		`else ` +
+		`tmp_c="${TMPDIR:-/tmp}/.sw-dl-c.$$"; trap 'rm -f "$tmp_c"' EXIT; ` +
+		`if ! dd if="$target" of="$tmp_c" bs="$4" skip="$5" count=1 iflag=fullblock 2>/dev/null; then ` +
+		`dd if="$target" of="$tmp_c" bs="$4" skip="$5" count=1 2>/dev/null; fi; ` +
+		`base64 "$tmp_c"; fi`
 
 	// Outer loop allows adaptive chunk-size halving if a provider hits SW_BROKER_BODY_LIMIT.
 	for {
@@ -533,6 +660,8 @@ func downloadChunkedRanges(
 							Argv: []string{
 								"sh", "-c", readChunkScript, arg0,
 								req.RemotePath,
+								strconv.FormatInt(task.offset, 10),
+								strconv.FormatInt(task.length, 10),
 								strconv.FormatInt(chunkSize, 10),
 								strconv.FormatInt(task.index, 10),
 							},
@@ -547,7 +676,7 @@ func downloadChunkedRanges(
 								return
 							}
 							lastErr = cExecErr
-							if !isRetryableDownloadChunkError(cExecErr) {
+							if !isRetryableTransferError(cExecErr) {
 								break
 							}
 							continue
@@ -583,10 +712,15 @@ func downloadChunkedRanges(
 						chunkSHA := sha256HexBytes(decoded)
 						mu.Lock()
 						meta.Chunks[strconv.FormatInt(task.index, 10)] = chunkSHA
+						var persistErr error
 						if metaPath != "" {
-							_ = saveDownloadResumeMeta(metaPath, meta)
+							persistErr = saveDownloadResumeMeta(metaPath, meta)
 						}
 						mu.Unlock()
+						if persistErr != nil {
+							recordErr(clierror.New("SW_CP_WRITE_FAILED", fmt.Sprintf("cannot persist resume checkpoint for chunk %d", task.index)).WithCause(persistErr), false)
+							return
+						}
 						succeeded = true
 						break
 					}
@@ -600,19 +734,29 @@ func downloadChunkedRanges(
 		wg.Wait()
 		end()
 
+		// Explicitly check parent context cancellation so a cancelled run can never
+		// proceed to verification/publication (even for an all-zero preallocated file).
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			if keepStaging && metaPath != "" {
+				_ = stageFile.Sync()
+				_ = saveDownloadResumeMeta(metaPath, meta)
+			}
+			return verifiedDownloadResult{}, ctxErr
+		}
+
 		if firstErr == nil {
 			break
 		}
 		if sawBodyLimit && chunkSize > minChunk {
 			nextChunkSize := max(chunkSize/2, minChunk)
 			if nextChunkSize < chunkSize {
-				// Re-key already-written disk bytes under the smaller chunk geometry by hashing
-				// only completely written sub-chunks from the previous chunkSize.
 				prevChunks := meta.Chunks
 				rebuilt := make(map[string]string)
-				buf := make([]byte, nextChunkSize)
-				ratio := chunkSize / nextChunkSize
-				if ratio >= 1 && chunkSize%nextChunkSize == 0 {
+				nextResumedSet := make(map[int64]bool)
+				var nextResumedBytes int64
+				if chunkSize%nextChunkSize == 0 {
+					buf := make([]byte, nextChunkSize)
+					ratio := chunkSize / nextChunkSize
 					for oldIdxStr := range prevChunks {
 						oldIdx, convErr := strconv.ParseInt(oldIdxStr, 10, 64)
 						if convErr != nil {
@@ -627,24 +771,45 @@ func downloadChunkedRanges(
 							wantLen := min(nextChunkSize, totalBytes-off)
 							if _, err := stageFile.ReadAt(buf[:wantLen], off); err == nil {
 								rebuilt[strconv.FormatInt(newIdx, 10)] = sha256HexBytes(buf[:wantLen])
+								if resumedSet[oldIdx] {
+									nextResumedSet[newIdx] = true
+									nextResumedBytes += wantLen
+								}
 							}
 						}
 					}
 				}
 				chunkSize = nextChunkSize
+				resumedSet = nextResumedSet
+				resumedBytes = nextResumedBytes
 				meta.ChunkBytes = chunkSize
 				meta.Chunks = rebuilt
 				if metaPath != "" {
-					_ = saveDownloadResumeMeta(metaPath, meta)
+					if err := saveDownloadResumeMeta(metaPath, meta); err != nil {
+						return verifiedDownloadResult{}, clierror.New("SW_CP_WRITE_FAILED", fmt.Sprintf("cannot persist resized resume metadata %q", metaPath)).WithCause(err)
+					}
 				}
 				continue
 			}
 		}
 		if keepStaging && metaPath != "" {
-			_ = stageFile.Sync()
-			_ = saveDownloadResumeMeta(metaPath, meta)
+			if err := stageFile.Sync(); err != nil {
+				return verifiedDownloadResult{}, clierror.New("SW_CP_WRITE_FAILED", "cannot sync partial staging file").WithCause(err)
+			}
+			if err := saveDownloadResumeMeta(metaPath, meta); err != nil {
+				return verifiedDownloadResult{}, clierror.New("SW_CP_WRITE_FAILED", fmt.Sprintf("cannot persist resume metadata %q", metaPath)).WithCause(err)
+			}
 		}
 		return verifiedDownloadResult{}, firstErr
+	}
+
+	// Ensure every single planned chunk index completed before final verification and publication.
+	totalChunks64 := (totalBytes + chunkSize - 1) / chunkSize
+	for idx := int64(0); idx < totalChunks64; idx++ {
+		if _, ok := meta.Chunks[strconv.FormatInt(idx, 10)]; !ok {
+			return verifiedDownloadResult{}, clierror.New("SW_CP_DOWNLOAD_FAILED",
+				fmt.Sprintf("incomplete download: missing verified chunk %d of %d", idx, totalChunks64))
+		}
 	}
 
 	// Whole-file verification directly from disk (bounded RAM).
@@ -670,13 +835,12 @@ func downloadChunkedRanges(
 		_ = os.Remove(metaPath)
 	}
 
-	totalChunks := int((totalBytes + chunkSize - 1) / chunkSize)
 	return verifiedDownloadResult{
 		Machine:      resolvedMachine,
 		Bytes:        verifiedBytes,
 		ResumedBytes: resumedBytes,
 		SHA256:       gotSHA,
-		Chunks:       totalChunks,
+		Chunks:       int(totalChunks64),
 		Route:        "exec-ranges",
 	}, nil
 }

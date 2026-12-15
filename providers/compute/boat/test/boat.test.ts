@@ -14,7 +14,6 @@ import {
   SW_META_REAP_ACTION,
   formatEconomicsSummary,
   OutcomeUnknown,
-  ProviderFailure,
   Reason,
   Refusal,
   NetError,
@@ -1344,7 +1343,7 @@ describe("provider-boat manifest and configuration", () => {
     }
   });
 
-  test("run() surfaces oversized /commands response as SW_BROKER_BODY_LIMIT instead of SW_OUTCOME_UNKNOWN", async () => {
+  test("run() preserves OutcomeUnknown with SW_BROKER_BODY_LIMIT diagnostic on oversized /commands response", async () => {
     const mk = (status: number, body: unknown): HttpResponse => {
       const raw = Buffer.from(JSON.stringify(body), "utf8");
       return {
@@ -1401,9 +1400,11 @@ describe("provider-boat manifest and configuration", () => {
     } catch (err) {
       caught = err;
     }
-    expect(caught).toBeInstanceOf(ProviderFailure);
-    expect((caught as ProviderFailure).reason).toBe(Reason.SW_BROKER_BODY_LIMIT);
-    expect((caught as ProviderFailure).message).toContain("4194304-byte limit");
-    expect((caught as ProviderFailure).hint).toContain("bounded chunks");
+    expect(caught).toBeInstanceOf(OutcomeUnknown);
+    const unknown = caught as OutcomeUnknown;
+    expect(unknown.upstream?.code).toBe(Reason.SW_BROKER_BODY_LIMIT);
+    expect(unknown.causeMessage).toContain(Reason.SW_BROKER_BODY_LIMIT);
+    expect(unknown.causeMessage).toContain("4194304-byte limit");
+    expect(unknown.causeMessage).not.toContain("aborted");
   });
 });

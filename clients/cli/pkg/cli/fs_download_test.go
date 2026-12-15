@@ -2,12 +2,14 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -161,7 +163,7 @@ func TestMachineCPDownloadChunkedZeroBoundaryAndResume(t *testing.T) {
 	if got, _ := os.ReadFile(largeLocal); !bytes.Equal(got, existingSentinel) {
 		t.Fatalf("existing destination corrupted after failed transfer: %q", got)
 	}
-	partPath, metaPath := downloadResumePaths(largeLocal, largeSHA)
+	partPath, metaPath, _ := downloadResumePaths(largeLocal, largeSHA)
 	if _, err := os.Stat(partPath); err != nil {
 		t.Fatalf("expected resume staging file %s to be retained: %v", partPath, err)
 	}
@@ -234,8 +236,8 @@ func TestMachineCPDownloadAdaptiveHalvingOnBrokerBodyLimitAndSourceDrift(t *test
 	var sawBodyLimit atomic.Bool
 	f.execHandler = func(args map[string]any) (int, string, string, *contract.ErrorDetail) {
 		argv, _ := args["argv"].([]any)
-		if len(argv) >= 6 && strings.Contains(argv[2].(string), `dd if="$target"`) {
-			bs, _ := strconv.ParseInt(argv[5].(string), 10, 64)
+		if len(argv) >= 8 && strings.Contains(argv[2].(string), `dd if="$target"`) {
+			bs, _ := strconv.ParseInt(argv[7].(string), 10, 64)
 			if bs > 32*1024 {
 				sawBodyLimit.Store(true)
 				reason := "SW_BROKER_BODY_LIMIT"
@@ -278,7 +280,7 @@ func TestMachineCPDownloadAdaptiveHalvingOnBrokerBodyLimitAndSourceDrift(t *test
 		argv, _ := args["argv"].([]any)
 		if len(argv) >= 3 && strings.Contains(argv[2].(string), `dd if="$target"`) {
 			code, stdout, stderr, det := runGuestShellLocally(t, guestHome, args)
-			if code == 0 && len(argv) >= 7 && argv[6].(string) == "0" {
+			if code == 0 && len(argv) >= 9 && argv[8].(string) == "0" {
 				raw, _ := base64.StdEncoding.DecodeString(strings.TrimSpace(stdout))
 				if len(raw) > 0 {
 					raw[0] ^= 0xff // mutate byte 0 to simulate silent source edit
@@ -334,5 +336,206 @@ func TestMachineCPDiskBackedLargeUpload(t *testing.T) {
 	got, err := os.ReadFile(filepath.Join(guestHome, "uploaded.bin"))
 	if err != nil || !bytes.Equal(got, data) {
 		t.Fatalf("guest uploaded file mismatch: len=%d err=%v", len(got), err)
+	}
+
+	// Directory destination must be refused with SW_TRANSFER_PATH_UNSAFE instead of moving into it.
+	existingDir := filepath.Join(guestHome, "existing-dir")
+	if err := os.MkdirAll(existingDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := f.run("", "machine", "cp", srcPath, "9054:existing-dir"); err == nil || !strings.Contains(err.Error(), "SW_TRANSFER_PATH_UNSAFE") {
+		t.Fatalf("expected SW_TRANSFER_PATH_UNSAFE for directory target, got %v", err)
+	}
+	entries, _ := os.ReadDir(existingDir)
+	if len(entries) != 0 {
+		t.Fatalf("directory target was modified: %+v", entries)
+	}
+}
+
+func TestMachineCPDownloadHardeningRegressions(t *testing.T) {
+	origChunk := fsReadChunkBytes
+	origMin := fsReadMinChunkBytes
+	origConc := fsReadMaxChunkConcurrency
+	origDelay := fsReadRetryBaseDelay
+	fsReadChunkBytes = 64 * 1024
+	fsReadMinChunkBytes = 16 * 1024
+	fsReadMaxChunkConcurrency = 1
+	fsReadRetryBaseDelay = time.Millisecond
+	t.Cleanup(func() {
+		fsReadChunkBytes = origChunk
+		fsReadMinChunkBytes = origMin
+		fsReadMaxChunkConcurrency = origConc
+		fsReadRetryBaseDelay = origDelay
+	})
+
+	guestHome := t.TempDir()
+	localDir := t.TempDir()
+
+	// 1. Concurrent --resume contention: holding the per-transfer lock rejects a second writer.
+	zeros := make([]byte, 128*1024)
+	zerosSHA := sha256HexBytes(zeros)
+	if err := os.WriteFile(filepath.Join(guestHome, "zeros.bin"), zeros, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	lockedDst := filepath.Join(localDir, "zeros.bin")
+	_, _, lockPath := downloadResumePaths(lockedDst, zerosSHA)
+	release, err := tryAcquireDownloadLock(lockPath)
+	if err != nil {
+		t.Fatalf("acquire test lock: %v", err)
+	}
+	fLock := startExecFakeDaemon(t)
+	fLock.execHandler = func(args map[string]any) (int, string, string, *contract.ErrorDetail) {
+		return runGuestShellLocally(t, guestHome, args)
+	}
+	if _, _, err := fLock.run("", "machine", "cp", "--resume", "9054:zeros.bin", lockedDst); err == nil || !strings.Contains(err.Error(), "SW_TRANSFER_CONFLICT") {
+		release(true)
+		t.Fatalf("expected SW_TRANSFER_CONFLICT on concurrent resume, got %v", err)
+	}
+	release(true)
+
+	// 2. Context cancellation on an all-zero file must NEVER publish the preallocated staging file.
+	cancelDst := filepath.Join(localDir, "cancelled-zeros.bin")
+	cancelCtx, cancel := context.WithCancel(t.Context())
+	fCancel := startExecFakeDaemon(t)
+	fCancel.execHandler = func(args map[string]any) (int, string, string, *contract.ErrorDetail) {
+		argv, _ := args["argv"].([]any)
+		if len(argv) >= 3 && strings.Contains(argv[2].(string), `dd if="$target"`) {
+			cancel()
+			return 0, "", "", nil
+		}
+		return runGuestShellLocally(t, guestHome, args)
+	}
+	_, dlErr := downloadVerifiedFileViaDaemonExec(cancelCtx, newDaemonAccess(fCancel.socket, t.TempDir(), io.Discard), verifiedDownloadRequest{
+		Machine:            "9054",
+		RemotePath:         "zeros.bin",
+		LocalPath:          cancelDst,
+		ExpandRelativeHome: true,
+		Resume:             false,
+		TimeoutSeconds:     30,
+	})
+	if !errors.Is(dlErr, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", dlErr)
+	}
+	if _, statErr := os.Stat(cancelDst); !os.IsNotExist(statErr) {
+		t.Fatalf("cancelled download must not publish destination file")
+	}
+
+	// 3. Inline preflight exceeding a smaller broker cap falls back to metadata-only probe + chunked ranges.
+	smallData := makeDeterministicBytes(48 * 1024)
+	smallSHA := sha256HexBytes(smallData)
+	if err := os.WriteFile(filepath.Join(guestHome, "inline-over-limit.bin"), smallData, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fInline := startExecFakeDaemon(t)
+	var inlineBlocked atomic.Bool
+	fInline.execHandler = func(args map[string]any) (int, string, string, *contract.ErrorDetail) {
+		argv, _ := args["argv"].([]any)
+		if len(argv) >= 3 && strings.Contains(argv[2].(string), "INLINE") {
+			inlineBlocked.Store(true)
+			reason := "SW_BROKER_BODY_LIMIT"
+			return 0, "", "", &contract.ErrorDetail{
+				Code:    "failed",
+				Reason:  &reason,
+				Message: "exec: the answer's body exceeded the 32768-byte limit",
+			}
+		}
+		return runGuestShellLocally(t, guestHome, args)
+	}
+	inlineDst := filepath.Join(localDir, "inline-over-limit.bin")
+	out, _, err := fInline.run("", "machine", "cp", "9054:inline-over-limit.bin", inlineDst, "-o", "json")
+	if err != nil {
+		t.Fatalf("inline-over-limit recovery failed: %v", err)
+	}
+	if !inlineBlocked.Load() {
+		t.Fatalf("expected inline preflight to hit SW_BROKER_BODY_LIMIT")
+	}
+	var inlineRes machineCPResult
+	if err := json.Unmarshal([]byte(out), &inlineRes); err != nil {
+		t.Fatalf("decode inline recovery json: %v", err)
+	}
+	if inlineRes.Route != "exec-ranges" || inlineRes.SHA256 != smallSHA {
+		t.Fatalf("unexpected inline recovery result: %+v", inlineRes)
+	}
+	if got, _ := os.ReadFile(inlineDst); !bytes.Equal(got, smallData) {
+		t.Fatalf("inline recovery bytes mismatch")
+	}
+
+	// 4. Permanent error (e.g. SW_APPROVAL_REQUIRED) must NOT retry.
+	fPerm := startExecFakeDaemon(t)
+	var permCalls atomic.Int32
+	fPerm.execHandler = func(args map[string]any) (int, string, string, *contract.ErrorDetail) {
+		argv, _ := args["argv"].([]any)
+		if len(argv) >= 3 && strings.Contains(argv[2].(string), `dd if="$target"`) {
+			permCalls.Add(1)
+			reason := "SW_APPROVAL_REQUIRED"
+			return 0, "", "", &contract.ErrorDetail{
+				Code:    "refused",
+				Reason:  &reason,
+				Message: "approval required",
+			}
+		}
+		return runGuestShellLocally(t, guestHome, args)
+	}
+	permDst := filepath.Join(localDir, "perm.bin")
+	if _, _, err := fPerm.run("", "machine", "cp", "9054:zeros.bin", permDst); err == nil {
+		t.Fatalf("expected permanent error to fail")
+	}
+	if got := permCalls.Load(); got != 1 {
+		t.Fatalf("permanent error must not retry, expected 1 chunk call got %d", got)
+	}
+
+	// 5. Non-divisible halving (24 KiB -> 16 KiB floor) resets resumed_bytes to 0 instead of overstating.
+	fsReadChunkBytes = 24 * 1024
+	fsReadMinChunkBytes = 16 * 1024
+	nonDivData := makeDeterministicBytes(60 * 1024)
+	nonDivSHA := sha256HexBytes(nonDivData)
+	if err := os.WriteFile(filepath.Join(guestHome, "nondiv.bin"), nonDivData, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	nonDivDst := filepath.Join(localDir, "nondiv.bin")
+	partP, metaP, _ := downloadResumePaths(nonDivDst, nonDivSHA)
+	// Seed a valid resumed chunk 0 at 24 KiB.
+	if err := os.WriteFile(partP, append(append([]byte{}, nonDivData[:24*1024]...), make([]byte, len(nonDivData)-24*1024)...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	seedMeta := &downloadResumeMetadata{
+		Version:        1,
+		TotalBytes:     int64(len(nonDivData)),
+		ChunkBytes:     24 * 1024,
+		ExpectedSHA256: nonDivSHA,
+		Chunks:         map[string]string{"0": sha256HexBytes(nonDivData[:24*1024])},
+	}
+	if err := saveDownloadResumeMeta(metaP, seedMeta); err != nil {
+		t.Fatal(err)
+	}
+	fNonDiv := startExecFakeDaemon(t)
+	fNonDiv.execHandler = func(args map[string]any) (int, string, string, *contract.ErrorDetail) {
+		argv, _ := args["argv"].([]any)
+		if len(argv) >= 8 && strings.Contains(argv[2].(string), `dd if="$target"`) {
+			bs, _ := strconv.ParseInt(argv[7].(string), 10, 64)
+			if bs > 16*1024 {
+				reason := "SW_BROKER_BODY_LIMIT"
+				return 0, "", "", &contract.ErrorDetail{
+					Code:    "failed",
+					Reason:  &reason,
+					Message: "exec: the answer's body exceeded the 24576-byte limit",
+				}
+			}
+		}
+		return runGuestShellLocally(t, guestHome, args)
+	}
+	out, _, err = fNonDiv.run("", "machine", "cp", "--resume", "9054:nondiv.bin", nonDivDst, "-o", "json")
+	if err != nil {
+		t.Fatalf("non-divisible halving download failed: %v", err)
+	}
+	var nonDivRes machineCPResult
+	if err := json.Unmarshal([]byte(out), &nonDivRes); err != nil {
+		t.Fatalf("decode non-divisible json: %v", err)
+	}
+	if nonDivRes.ResumedBytes != 0 {
+		t.Fatalf("expected resumed_bytes == 0 after non-divisible re-plan, got %d", nonDivRes.ResumedBytes)
+	}
+	if got, _ := os.ReadFile(nonDivDst); !bytes.Equal(got, nonDivData) {
+		t.Fatalf("non-divisible download bytes mismatch")
 	}
 }

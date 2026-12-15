@@ -4,10 +4,10 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { NetError, sendOverBrokerSocket } from "../src/broker.ts";
-import { orUnknown, ProviderFailure, Reason } from "../src/errors.ts";
+import { orUnknown, OutcomeUnknown, Reason } from "../src/errors.ts";
 
 describe("Phase 0: typed broker response body limit diagnostics", () => {
-  test("oversized broker response settles with NetError(code=body_limit) instead of broker aborted", async () => {
+  test("oversized broker response settles with NetError(code=body_limit) and preserves OutcomeUnknown with SW_BROKER_BODY_LIMIT diagnostic", async () => {
     const dir = mkdtempSync(join(tmpdir(), "sw-broker-limit-"));
     const socketPath = join(dir, "broker.sock");
     const bigPayload = JSON.stringify({
@@ -44,7 +44,8 @@ describe("Phase 0: typed broker response body limit diagnostics", () => {
       expect(netErr.message).toContain("65536-byte limit");
       expect(netErr.message).not.toContain("aborted");
 
-      // orUnknown must surface typed SW_BROKER_BODY_LIMIT instead of opaque SW_OUTCOME_UNKNOWN.
+      // orUnknown must preserve OutcomeUnknown for potentially applied mutations while
+      // carrying the typed SW_BROKER_BODY_LIMIT diagnostic instead of an opaque abort.
       let mapped: unknown;
       try {
         await orUnknown("exec", () =>
@@ -53,11 +54,12 @@ describe("Phase 0: typed broker response body limit diagnostics", () => {
       } catch (err) {
         mapped = err;
       }
-      expect(mapped).toBeInstanceOf(ProviderFailure);
-      const failure = mapped as ProviderFailure;
-      expect(failure.reason).toBe(Reason.SW_BROKER_BODY_LIMIT);
-      expect(failure.message).toContain("65536-byte limit");
-      expect(failure.hint).toContain("bounded chunks");
+      expect(mapped).toBeInstanceOf(OutcomeUnknown);
+      const unknown = mapped as OutcomeUnknown;
+      expect(unknown.upstream?.code).toBe(Reason.SW_BROKER_BODY_LIMIT);
+      expect(unknown.causeMessage).toContain(Reason.SW_BROKER_BODY_LIMIT);
+      expect(unknown.causeMessage).toContain("65536-byte limit");
+      expect(unknown.causeMessage).not.toContain("aborted");
     } finally {
       server.close();
       rmSync(dir, { recursive: true, force: true });
