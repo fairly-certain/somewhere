@@ -5,6 +5,7 @@
 //! descriptor-relative `openat`/`renameat`/`unlinkat` with `O_NOFOLLOW`, a single shared
 //! store-level lock, per-run retention pinning, and bounded metadata reads.
 
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{Read as _, Write as _};
 use std::os::fd::{AsFd as _, OwnedFd};
@@ -12,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use rand::Rng as _;
-use rustix::fs::{AtFlags, Mode, OFlags, fchmod, fsync, open, openat, renameat, unlinkat};
+use rustix::fs::{AtFlags, Dir, Mode, OFlags, fchmod, fsync, open, openat, renameat, unlinkat};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use sw_compute::{
@@ -28,6 +29,44 @@ const DEFAULT_MAX_TOTAL_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
 /// Maximum permitted size of one `<id>.json` metadata record (64 KiB).
 const MAX_METADATA_BYTES: u64 = 64 * 1024;
+
+/// Grace window keeping recently committed run scopes pinned until settlement (5 minutes).
+const ACTIVE_RUN_PIN_SECS: i64 = 300;
+
+#[derive(Debug, Default)]
+struct StoreAccounting {
+    /// Refcounts for runs currently executing `pin_run` or holding open writers.
+    active_pins: HashMap<String, usize>,
+    /// Recently committed run scopes pinned through settlement (`run_scope -> pinned_at_secs`).
+    recent_runs: HashMap<String, i64>,
+    /// Aggregate bytes currently reserved by open uncommitted writers.
+    staged_bytes: u64,
+}
+
+impl StoreAccounting {
+    fn is_run_pinned(&self, scope: &str, active_run_scope: Option<&str>, now_secs: i64) -> bool {
+        if active_run_scope == Some(scope) || self.active_pins.contains_key(scope) {
+            return true;
+        }
+        self.recent_runs
+            .get(scope)
+            .is_some_and(|&ts| now_secs.saturating_sub(ts) <= ACTIVE_RUN_PIN_SECS)
+    }
+
+    fn inc_pin(&mut self, scope: &str) {
+        *self.active_pins.entry(scope.to_owned()).or_insert(0) += 1;
+    }
+
+    fn dec_pin(&mut self, scope: &str) {
+        if let Some(cnt) = self.active_pins.get_mut(scope) {
+            if *cnt <= 1 {
+                self.active_pins.remove(scope);
+            } else {
+                *cnt -= 1;
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct ArtifactMetadataRecord {
@@ -47,12 +86,12 @@ struct StoreInner {
     clock: Arc<dyn Clock>,
     max_age_secs: i64,
     max_total_bytes: u64,
-    store_lock: Mutex<()>,
+    accounting: Mutex<StoreAccounting>,
 }
 
 impl StoreInner {
-    fn lock(&self) -> std::sync::MutexGuard<'_, ()> {
-        self.store_lock
+    fn lock(&self) -> std::sync::MutexGuard<'_, StoreAccounting> {
+        self.accounting
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
     }
@@ -98,29 +137,40 @@ impl StoreInner {
         let _ = unlinkat(&self.root_fd, format!("{id}.json"), AtFlags::empty());
     }
 
-    /// Enforces retention TTL and total byte budget under `store_lock`, pinning any records
-    /// sharing `active_run_scope` so outputs of one run never evict each other. Rejects the
-    /// incoming write if even after evicting all other runs it cannot fit within `max_total_bytes`.
+    /// Enumerates committed metadata strictly from the held trusted `root_fd` (Finding K),
+    /// failing closed on any directory or metadata error, while pinning every active or settling
+    /// run and reserving aggregate staged bytes (Finding J).
     fn reserve_budget_locked(
         &self,
+        acct: &mut StoreAccounting,
         now_unix_secs: i64,
         incoming_bytes: u64,
         active_run_scope: Option<&str>,
     ) -> Result<(), String> {
-        if incoming_bytes > self.max_total_bytes {
+        acct.recent_runs
+            .retain(|_, ts| now_unix_secs.saturating_sub(*ts) <= ACTIVE_RUN_PIN_SECS);
+        let staged_plus_incoming = acct.staged_bytes.saturating_add(incoming_bytes);
+        if staged_plus_incoming > self.max_total_bytes {
             return Err(format!(
-                "offload artifact ({incoming_bytes} bytes) exceeds retention budget ({} bytes)",
+                "offload artifact staged reservation ({staged_plus_incoming} bytes) exceeds retention budget ({} bytes)",
                 self.max_total_bytes
             ));
         }
-        let Ok(entries) = fs::read_dir(&self.root_path) else {
-            return Ok(());
-        };
+        let dir_fd = openat(
+            &self.root_fd,
+            ".",
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|e| format!("open trusted offload artifact directory for accounting: {e}"))?;
+        let dir = Dir::new(dir_fd)
+            .map_err(|e| format!("iterate trusted offload artifact directory: {e}"))?;
         let mut pinned_bytes: u64 = 0;
         let mut evictable: Vec<ArtifactMetadataRecord> = Vec::new();
-        for entry in entries.flatten() {
-            let file_name = entry.file_name();
-            let Some(name) = file_name.to_str() else {
+        for entry_res in dir {
+            let entry = entry_res
+                .map_err(|e| format!("read trusted offload artifact directory entry: {e}"))?;
+            let Ok(name) = entry.file_name().to_str() else {
                 continue;
             };
             let Some(id) = name.strip_suffix(".json") else {
@@ -129,14 +179,16 @@ impl StoreInner {
             if !validate_offload_artifact_id(id) {
                 continue;
             }
-            let Ok(Some(meta)) = self.read_meta_nofollow(name) else {
+            let Some(meta) = self.read_meta_nofollow(name)? else {
                 continue;
             };
             if meta.artifact_id != id {
-                continue;
+                return Err(format!("mismatched artifact metadata identifier in {name}"));
             }
-            let is_pinned =
-                active_run_scope.is_some_and(|scope| meta.run_scope.as_deref() == Some(scope));
+            let is_pinned = meta
+                .run_scope
+                .as_deref()
+                .is_some_and(|scope| acct.is_run_pinned(scope, active_run_scope, now_unix_secs));
             if !is_pinned
                 && now_unix_secs.saturating_sub(meta.created_unix_secs) > self.max_age_secs
             {
@@ -149,16 +201,16 @@ impl StoreInner {
                 evictable.push(meta);
             }
         }
-        if pinned_bytes.saturating_add(incoming_bytes) > self.max_total_bytes {
+        let mandatory = pinned_bytes.saturating_add(staged_plus_incoming);
+        if mandatory > self.max_total_bytes {
             return Err(format!(
-                "offload artifact retention budget ({} bytes) exceeded by active run",
+                "offload artifact retention budget ({} bytes) exceeded by active runs",
                 self.max_total_bytes
             ));
         }
         evictable.sort_by_key(|r| (r.created_unix_secs, r.artifact_id.clone()));
-        let mut total = pinned_bytes
-            .saturating_add(incoming_bytes)
-            .saturating_add(evictable.iter().map(|r| r.size_bytes).sum::<u64>());
+        let mut total =
+            mandatory.saturating_add(evictable.iter().map(|r| r.size_bytes).sum::<u64>());
         for rec in evictable {
             if total <= self.max_total_bytes {
                 break;
@@ -198,7 +250,7 @@ impl DiskOffloadArtifactStore {
                 clock,
                 max_age_secs: DEFAULT_MAX_AGE_SECS,
                 max_total_bytes: DEFAULT_MAX_TOTAL_BYTES,
-                store_lock: Mutex::new(()),
+                accounting: Mutex::new(StoreAccounting::default()),
             }),
         })
     }
@@ -213,7 +265,7 @@ impl DiskOffloadArtifactStore {
                 clock: self.inner.clock.clone(),
                 max_age_secs,
                 max_total_bytes,
-                store_lock: Mutex::new(()),
+                accounting: Mutex::new(StoreAccounting::default()),
             }),
         }
     }
@@ -241,6 +293,7 @@ struct DiskArtifactWriter {
     file: Option<File>,
     hasher: Sha256,
     size_bytes: u64,
+    reserved_bytes: u64,
     committed: bool,
 }
 
@@ -250,17 +303,31 @@ impl Drop for DiskArtifactWriter {
         if !self.committed {
             let _ = unlinkat(&self.inner.root_fd, &self.stage_name, AtFlags::empty());
         }
+        let mut acct = self.inner.lock();
+        if self.reserved_bytes > 0 {
+            acct.staged_bytes = acct.staged_bytes.saturating_sub(self.reserved_bytes);
+            self.reserved_bytes = 0;
+        }
+        if let Some(scope) = &self.run_scope {
+            acct.dec_pin(scope);
+        }
     }
 }
 
 impl OffloadArtifactWriter for DiskArtifactWriter {
     fn write_chunk(&mut self, chunk: &[u8]) -> Result<(), String> {
-        let next = self.size_bytes.saturating_add(chunk.len() as u64);
-        if next > self.inner.max_total_bytes {
-            return Err(format!(
-                "offload artifact ({next} bytes) exceeds retention budget ({} bytes)",
-                self.inner.max_total_bytes
-            ));
+        let add = chunk.len() as u64;
+        if add > 0 {
+            let mut acct = self.inner.lock();
+            let now_secs = self.inner.clock.now().as_second();
+            self.inner.reserve_budget_locked(
+                &mut acct,
+                now_secs,
+                add,
+                self.run_scope.as_deref(),
+            )?;
+            acct.staged_bytes = acct.staged_bytes.saturating_add(add);
+            self.reserved_bytes = self.reserved_bytes.saturating_add(add);
         }
         let Some(file) = self.file.as_mut() else {
             return Err("artifact writer is already closed".into());
@@ -268,7 +335,7 @@ impl OffloadArtifactWriter for DiskArtifactWriter {
         file.write_all(chunk)
             .map_err(|e| format!("write staged offload artifact: {e}"))?;
         self.hasher.update(chunk);
-        self.size_bytes = next;
+        self.size_bytes = self.size_bytes.saturating_add(add);
         Ok(())
     }
 
@@ -303,10 +370,10 @@ impl OffloadArtifactWriter for DiskArtifactWriter {
             }
         }
 
-        let _guard = self.inner.lock();
+        let mut acct = self.inner.lock();
         let now_secs = self.inner.clock.now().as_second();
         self.inner
-            .reserve_budget_locked(now_secs, self.size_bytes, self.run_scope.as_deref())?;
+            .reserve_budget_locked(&mut acct, now_secs, 0, self.run_scope.as_deref())?;
 
         let data_name = format!("{}.bin", self.artifact_id);
         let meta_tmp_name = format!(".meta-{}.tmp", self.artifact_id);
@@ -362,8 +429,19 @@ impl OffloadArtifactWriter for DiskArtifactWriter {
             let _ = unlinkat(&self.inner.root_fd, &data_name, AtFlags::empty());
             return Err(format!("publish offload artifact metadata: {err}"));
         }
-        let _ = fsync(&self.inner.root_fd);
         self.committed = true;
+        // Finding K: propagate directory fsync failure rather than discarding it.
+        fsync(&self.inner.root_fd).map_err(|e| {
+            format!("sync offload artifact directory after publish; inspect before retrying: {e}")
+        })?;
+        if self.reserved_bytes > 0 {
+            acct.staged_bytes = acct.staged_bytes.saturating_sub(self.reserved_bytes);
+            self.reserved_bytes = 0;
+        }
+        if let Some(scope) = &self.run_scope {
+            acct.recent_runs.insert(scope.clone(), now_secs);
+        }
+        drop(acct);
 
         Ok(StoredOffloadArtifact {
             artifact_id: self.artifact_id.clone(),
@@ -398,6 +476,9 @@ impl OffloadArtifactStore for DiskOffloadArtifactStore {
             Mode::from_raw_mode(0o600),
         )
         .map_err(|e| format!("create private offload artifact staging file: {e}"))?;
+        if let Some(scope) = run_scope {
+            self.inner.lock().inc_pin(scope);
+        }
         Ok(Box::new(DiskArtifactWriter {
             inner: self.inner.clone(),
             artifact_id,
@@ -408,8 +489,24 @@ impl OffloadArtifactStore for DiskOffloadArtifactStore {
             file: Some(File::from(fd)),
             hasher: Sha256::new(),
             size_bytes: 0,
+            reserved_bytes: 0,
             committed: false,
         }))
+    }
+
+    fn pin_run(&self, run_scope: &str) {
+        let now_secs = self.inner.clock.now().as_second();
+        let mut acct = self.inner.lock();
+        acct.inc_pin(run_scope);
+        acct.recent_runs.insert(run_scope.to_owned(), now_secs);
+    }
+
+    fn release_run(&self, run_scope: &str) {
+        let mut acct = self.inner.lock();
+        acct.dec_pin(run_scope);
+        if !acct.active_pins.contains_key(run_scope) {
+            acct.recent_runs.remove(run_scope);
+        }
     }
 
     fn open_for_context(
@@ -618,12 +715,24 @@ mod tests {
         w2.write_chunk(&[2u8; 60]).expect("write 2");
         let r2 = w2.commit(None).expect("commit 2");
 
-        // A third output in the SAME run that exceeds total budget fails without evicting r1/r2.
+        // A third output in the SAME run that exceeds total budget fails immediately at
+        // write_chunk (staging reservation) without evicting r1/r2.
         let mut w3 = store
             .begin_write_for_run("default", "c.bin", Some("op_run1"))
             .expect("begin 3");
-        w3.write_chunk(&[3u8; 10]).expect("write 3");
-        assert!(w3.commit(None).is_err());
+        assert!(w3.write_chunk(&[3u8; 10]).is_err());
+        drop(w3);
+
+        // Finding J: a concurrent Run 2 under quota pressure MUST NOT evict Run 1 while Run 1
+        // is still pinned through settlement.
+        let mut w_conc = store
+            .begin_write_for_run("default", "d.bin", Some("op_run2"))
+            .expect("begin concurrent");
+        assert!(
+            w_conc.write_chunk(&[4u8; 100]).is_err(),
+            "concurrent run must not evict pinned Run 1"
+        );
+        drop(w_conc);
         assert!(
             store
                 .open_for_context(&r1.artifact_id, "default")
@@ -637,7 +746,8 @@ mod tests {
                 .is_some()
         );
 
-        // A NEW run (op_run2) evicts older run op_run1 to fit cleanly within 120 bytes.
+        // Once Run 1 settles and releases its pin, Run 2 can evict Run 1's older outputs cleanly.
+        store.release_run("op_run1");
         let mut w4 = store
             .begin_write_for_run("default", "d.bin", Some("op_run2"))
             .expect("begin 4");
@@ -653,6 +763,61 @@ mod tests {
             store
                 .open_for_context(&r4.artifact_id, "default")
                 .expect("r4 ok")
+                .is_some()
+        );
+        store.release_run("op_run2");
+
+        // Finding J: aggregate uncommitted staged bytes across concurrent writers are reserved
+        // before writing, and freed on drop.
+        let mut s1 = store
+            .begin_write_for_run("default", "s1.bin", Some("op_s1"))
+            .expect("s1");
+        let mut s2 = store
+            .begin_write_for_run("default", "s2.bin", Some("op_s2"))
+            .expect("s2");
+        s1.write_chunk(&[5u8; 80]).expect("s1 reserves 80");
+        assert!(
+            s2.write_chunk(&[6u8; 50]).is_err(),
+            "aggregate staged reservation 80+50 > 120 must refuse before writing"
+        );
+        drop(s1);
+        s2.write_chunk(&[6u8; 50])
+            .expect("dropping s1 frees reservation");
+        let _ = s2.commit(None).expect("s2 commits");
+    }
+
+    #[test]
+    fn descriptor_relative_accounting_survives_renamed_root_directory() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let orig = dir.path().join("offload-artifacts");
+        let moved = dir.path().join("offload-artifacts-moved");
+        let store = DiskOffloadArtifactStore::open(&orig, test_clock())
+            .expect("open")
+            .with_limits(3600, 100);
+
+        let mut w1 = store
+            .begin_write_for_run("default", "a.bin", Some("op_a"))
+            .expect("begin a");
+        w1.write_chunk(&[1u8; 70]).expect("write a");
+        let r1 = w1.commit(None).expect("commit a");
+
+        // Rename the directory path on disk underneath the open store descriptor.
+        std::fs::rename(&orig, &moved).expect("rename store dir");
+
+        // Finding K: budget accounting uses the held trusted root_fd (NOT root_path), so Run B
+        // still sees pinned Run A's 70 bytes and refuses 50 bytes instead of failing open!
+        let mut w2 = store
+            .begin_write_for_run("default", "b.bin", Some("op_b"))
+            .expect("begin b");
+        assert!(
+            w2.write_chunk(&[2u8; 50]).is_err(),
+            "renamed store dir must still enforce descriptor-relative budget"
+        );
+        drop(w2);
+        assert!(
+            store
+                .open_for_context(&r1.artifact_id, "default")
+                .expect("r1 still readable through fd")
                 .is_some()
         );
     }

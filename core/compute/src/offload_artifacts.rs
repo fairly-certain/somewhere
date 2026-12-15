@@ -78,6 +78,13 @@ pub trait OffloadArtifactStore: Send + Sync + fmt::Debug {
         self.begin_write(context_id, declared_path)
     }
 
+    /// Pins `run_scope` as an active run whose committed artefacts must not be evicted by
+    /// concurrent runs under quota pressure.
+    fn pin_run(&self, _run_scope: &str) {}
+
+    /// Releases an explicit active-run pin for `run_scope` once the run has settled.
+    fn release_run(&self, _run_scope: &str) {}
+
     /// Opens a previously committed artefact ONLY when it belongs to `context_id`.
     /// Returns `Ok(None)` when absent or owned by another Context.
     fn open_for_context(

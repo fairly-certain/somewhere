@@ -26,11 +26,10 @@ use crate::Family;
 use crate::failure::ComputeFailure;
 use crate::offload::OffloadRunArguments;
 use crate::offload_artifacts::{
-    MAX_INLINE_ARTIFACT_BYTES, OffloadArtifact, artifact_base_dir, decoded_base64_len,
-    normalize_declared_artifacts, valid_sha256_digest, validate_artifact_path,
-    validate_checkout_dir,
+    OffloadArtifact, artifact_base_dir, normalize_declared_artifacts, valid_sha256_digest,
+    validate_artifact_path, validate_checkout_dir,
 };
-use crate::offload_artifacts_hash::parse_hash_stdout;
+use crate::offload_artifacts_hash::{build_deduplicated_manifest, parse_hash_stdout};
 use crate::offload_capture_bind::verify_parent_binding;
 use crate::offload_plan::{KEY_HASH_ARTIFACTS, cap, find_dispatched, key, target_machines};
 use crate::reason;
@@ -221,6 +220,21 @@ impl Verb for OffloadCaptureArtifacts {
         };
 
         let bare_machine = bare_machine_name(&args.instance, &args.machine);
+        let run_scope = parent_id.to_string();
+        struct RunPinGuard {
+            store: Arc<dyn sw_compute::OffloadArtifactStore>,
+            scope: String,
+        }
+        impl Drop for RunPinGuard {
+            fn drop(&mut self) {
+                self.store.release_run(&self.scope);
+            }
+        }
+        store.pin_run(&run_scope);
+        let _pin_guard = RunPinGuard {
+            store: store.clone(),
+            scope: run_scope,
+        };
         let op = OperationContext::new(
             *call.attempt,
             call.daemon.clone(),
@@ -337,9 +351,8 @@ pub(crate) fn capture_artifacts_specs(
         }
     }
     let multi = distinct_machines.len() > 1;
-    let mut seen_paths = BTreeSet::new();
-    let mut inline_bytes_used: usize = 0;
-    let mut per_machine: Vec<(String, Option<String>, Vec<CaptureArtifactTarget>)> = Vec::new();
+    let mut shard_info: Vec<(String, String)> = Vec::new();
+    let mut shard_entries: Vec<Vec<(String, String, Option<String>)>> = Vec::new();
 
     for (idx, machine) in distinct_machines.into_iter().enumerate() {
         let hash_key = if multi {
@@ -370,25 +383,36 @@ pub(crate) fn capture_artifacts_specs(
         let Ok(parsed) = parse_hash_stdout(stdout, &allowed, "") else {
             continue;
         };
-        let resolved_root = parsed.resolved_root.or_else(|| args.checkout_dir.clone());
-        let mut targets = Vec::new();
-        for (norm, digest, b64_raw) in parsed.entries {
-            if let Some(len) = b64_raw.as_deref().and_then(decoded_base64_len)
-                && inline_bytes_used.saturating_add(len) <= MAX_INLINE_ARTIFACT_BYTES
-            {
-                inline_bytes_used += len;
-                seen_paths.insert(norm);
-                continue;
-            }
-            if seen_paths.insert(norm.clone()) {
-                targets.push(CaptureArtifactTarget {
-                    path: norm,
-                    sha256: digest,
+        // Finding D: require canonical absolute root reported by hash-artifacts*; never fall back.
+        let Some(resolved_root) = parsed.resolved_root else {
+            continue;
+        };
+        shard_info.push((machine, resolved_root));
+        shard_entries.push(parsed.entries);
+    }
+
+    // Finding I: compute ONE deduplicated manifest identically to `collect_artifact_summary`.
+    let Ok(manifest) = build_deduplicated_manifest(&shard_entries, "") else {
+        return Vec::new();
+    };
+    let mut per_shard_targets: BTreeMap<usize, Vec<CaptureArtifactTarget>> = BTreeMap::new();
+    for (path, entry) in manifest {
+        if entry.content_base64.is_none() {
+            per_shard_targets
+                .entry(entry.source_shard)
+                .or_default()
+                .push(CaptureArtifactTarget {
+                    path,
+                    sha256: entry.sha256,
                 });
-            }
         }
-        if !targets.is_empty() {
-            per_machine.push((machine, resolved_root, targets));
+    }
+    let mut per_machine: Vec<(String, Option<String>, Vec<CaptureArtifactTarget>)> = Vec::new();
+    for (shard_idx, targets) in per_shard_targets {
+        if let Some((machine, resolved_root)) = shard_info.get(shard_idx)
+            && !targets.is_empty()
+        {
+            per_machine.push((machine.clone(), Some(resolved_root.clone()), targets));
         }
     }
 

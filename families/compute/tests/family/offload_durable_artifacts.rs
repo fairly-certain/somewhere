@@ -726,13 +726,52 @@ async fn large_offload_artifact_survives_ephemeral_sandbox_deletion_with_verifie
     assert_eq!(read_back, payload);
     assert_eq!(opened.sha256, expected_hex);
 
-    // Distinctive sentinel slice from payload MUST NOT appear in SQLite store bytes!
+    // Distinctive sentinel slice from payload (raw, base64 at all 3 alignments, and hex) MUST NOT
+    // appear in SQLite store bytes OR WAL/SHM sidecar files!
     let sentinel = &payload[0..32];
-    let db_bytes = std::fs::read(dir.path().join("store.db")).expect("read store.db");
-    assert!(
-        !db_bytes.windows(sentinel.len()).any(|w| w == sentinel),
-        "raw artifact payload bytes must never be stored in SQLite"
-    );
+    let hex_sentinel: String = sentinel.iter().map(|b| format!("{b:02x}")).collect();
+    let b64_enc = |slice: &[u8]| -> String {
+        const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::with_capacity(slice.len().div_ceil(3) * 4);
+        for chunk in slice.chunks(3) {
+            let n = (u32::from(chunk[0]) << 16)
+                | (u32::from(*chunk.get(1).unwrap_or(&0)) << 8)
+                | u32::from(*chunk.get(2).unwrap_or(&0));
+            for i in 0..4 {
+                if i <= chunk.len() {
+                    out.push(char::from(A[((n >> (18 - 6 * i)) & 63) as usize]));
+                } else {
+                    out.push('=');
+                }
+            }
+        }
+        out
+    };
+    let b64_0 = b64_enc(&payload[0..30]);
+    let b64_1 = b64_enc(&payload[1..31]);
+    let b64_2 = b64_enc(&payload[2..32]);
+    for suffix in ["store.db", "store.db-wal", "store.db-shm"] {
+        let p = dir.path().join(suffix);
+        if !p.exists() {
+            continue;
+        }
+        let db_bytes = std::fs::read(&p).expect("read sqlite file");
+        assert!(
+            !db_bytes.windows(sentinel.len()).any(|w| w == sentinel),
+            "raw artifact payload bytes must never be stored in {suffix}"
+        );
+        for encoded in [
+            b64_0.as_bytes(),
+            b64_1.as_bytes(),
+            b64_2.as_bytes(),
+            hex_sentinel.as_bytes(),
+        ] {
+            assert!(
+                !db_bytes.windows(encoded.len()).any(|w| w == encoded),
+                "encoded artifact payload bytes must never be stored in {suffix}"
+            );
+        }
+    }
 
     // Manually forged capture child targeting an unrelated machine under the offload parent
     // MUST fail BEFORE touching the provider (zero extra capture events).

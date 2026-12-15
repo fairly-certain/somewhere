@@ -175,21 +175,28 @@ pub(crate) async fn verify_parent_binding(
         .and_then(Value::as_str)
         .unwrap_or_default();
     let parsed = parse_hash_stdout(stdout, &allowed, "")?;
-    let expected_root = parsed
+    // Finding D: require one canonical absolute root emitted by the settled hash step; never
+    // fall back to uncanonicalized argument paths.
+    let Some(expected_root) = parsed
         .resolved_root
         .as_deref()
-        .or(parent_args.checkout_dir.as_deref())
         .map(str::trim)
-        .filter(|s| !s.is_empty());
+        .filter(|s| s.starts_with('/'))
+    else {
+        return Err(ComputeFailure::Effect(format!(
+            "parent offload {hash_key} did not report a canonical absolute checkout root"
+        )));
+    };
     let requested_root = args
         .checkout_dir
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    if expected_root != requested_root {
+    if requested_root != Some(expected_root) {
         return Err(ComputeFailure::Effect(format!(
             "capture checkout_dir {:?} does not match parent offload root {:?}",
-            requested_root, expected_root
+            requested_root,
+            Some(expected_root)
         )));
     }
     let mut expected_digests: BTreeMap<String, String> = BTreeMap::new();

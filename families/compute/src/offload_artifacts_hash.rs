@@ -1,14 +1,14 @@
 //! Hash-script definitions, stdout parsing, and post-exec artifact planning for `offload.run.v1`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use sw_kernel_types::{ChildSpec, Dispatched, IntentKey, Planned};
 
 use crate::failure::ComputeFailure;
 use crate::offload::OffloadRunArguments;
 use crate::offload_artifacts::{
-    execs_succeeded_zero, hash_artifacts_specs, valid_sha256_digest, validate_artifact_path,
-    validate_checkout_dir,
+    MAX_INLINE_ARTIFACT_BYTES, decoded_base64_len, execs_succeeded_zero, hash_artifacts_specs,
+    valid_sha256_digest, validate_artifact_path, validate_checkout_dir,
 };
 use crate::offload_capture::capture_artifacts_specs;
 use crate::offload_plan::find_dispatched;
@@ -138,11 +138,21 @@ pub(crate) fn parse_hash_stdout(
                     "malformed artifact checkout root line {line:?}{released_note}"
                 )));
             }
+            if resolved_root.is_some() {
+                return Err(ComputeFailure::Effect(format!(
+                    "duplicate artifact checkout root line {line:?}{released_note}"
+                )));
+            }
             let valid_root = validate_checkout_dir(root_raw).map_err(|msg| {
                 ComputeFailure::Effect(format!(
                     "unsafe checkout root returned by remote sandbox: {msg}{released_note}"
                 ))
             })?;
+            if !valid_root.starts_with('/') {
+                return Err(ComputeFailure::Effect(format!(
+                    "non-absolute checkout root returned by remote sandbox: {root_raw:?}{released_note}"
+                )));
+            }
             resolved_root = Some(valid_root);
             continue;
         }
@@ -178,6 +188,70 @@ pub(crate) fn parse_hash_stdout(
         resolved_root,
         entries,
     })
+}
+
+/// One deduplicated artefact decision shared identically by durable capture planning and
+/// final offload receipt collection (Finding I).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DeduplicatedArtifact {
+    pub(crate) sha256: String,
+    pub(crate) content_base64: Option<String>,
+    /// Index of the first shard that observed this path.
+    pub(crate) source_shard: usize,
+}
+
+/// Builds one deterministic deduplicated manifest across all shards so capture planning and
+/// summary collection apply identical inline-budget accounting even when multiple shards
+/// report the same declared path.
+pub(crate) fn build_deduplicated_manifest(
+    shard_entries: &[Vec<(String, String, Option<String>)>],
+    released_note: &str,
+) -> Result<BTreeMap<String, DeduplicatedArtifact>, ComputeFailure> {
+    let mut by_path: BTreeMap<String, DeduplicatedArtifact> = BTreeMap::new();
+    let mut inline_bytes_used: usize = 0;
+    for (shard_idx, entries) in shard_entries.iter().enumerate() {
+        for (norm, digest, b64_raw) in entries {
+            let candidate_b64 = b64_raw.as_deref().map(str::trim).and_then(|s| {
+                let len = decoded_base64_len(s)?;
+                if inline_bytes_used.saturating_add(len) <= MAX_INLINE_ARTIFACT_BYTES {
+                    Some((s.to_owned(), len))
+                } else {
+                    None
+                }
+            });
+            if let Some(prev) = by_path.get_mut(norm) {
+                if prev.sha256 != *digest {
+                    return Err(ComputeFailure::Effect(format!(
+                        "conflicting SHA-256 digests across offload shards for artifact {norm:?} ({} vs {digest}){released_note}",
+                        prev.sha256
+                    )));
+                }
+                if prev.content_base64.is_none()
+                    && let Some((b64, len)) = candidate_b64
+                {
+                    inline_bytes_used += len;
+                    prev.content_base64 = Some(b64);
+                }
+            } else {
+                let content_base64 = match candidate_b64 {
+                    Some((b64, len)) => {
+                        inline_bytes_used += len;
+                        Some(b64)
+                    }
+                    None => None,
+                };
+                by_path.insert(
+                    norm.clone(),
+                    DeduplicatedArtifact {
+                        sha256: digest.clone(),
+                        content_base64,
+                        source_shard: shard_idx,
+                    },
+                );
+            }
+        }
+    }
+    Ok(by_path)
 }
 
 /// Plans post-execution `hash-artifacts*` and (when `durable_capture` is enabled)
@@ -231,4 +305,49 @@ pub(crate) fn plan_post_exec_artifacts(
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_duplicate_and_non_absolute_checkout_roots() {
+        let allowed: BTreeSet<&str> = ["dist/a.bin"].into_iter().collect();
+        let digest = format!("sha256:{}", "a".repeat(64));
+
+        let dup =
+            format!("__sw_root__\t/home/dev/repo\n__sw_root__\t/tmp/other\n{digest}\tdist/a.bin\n");
+        assert!(
+            parse_hash_stdout(&dup, &allowed, "").is_err(),
+            "duplicate __sw_root__ lines must be rejected"
+        );
+
+        let rel = format!("__sw_root__\trepo/sub\n{digest}\tdist/a.bin\n");
+        assert!(
+            parse_hash_stdout(&rel, &allowed, "").is_err(),
+            "non-absolute __sw_root__ must be rejected"
+        );
+    }
+
+    #[test]
+    fn deduplicated_manifest_does_not_double_count_duplicate_inline_rows() {
+        // Two shards both report the exact same 100 KiB inline file plus a second 100 KiB file:
+        // total unique inline payload is 200 KiB (<= 256 KiB), NOT 300 KiB!
+        let b64_100k = "A".repeat((100 * 1024 / 3 + 1) * 4);
+        let d1 = format!("sha256:{}", "1".repeat(64));
+        let d2 = format!("sha256:{}", "2".repeat(64));
+        let shard0 = vec![("dist/a.bin".into(), d1.clone(), Some(b64_100k.clone()))];
+        let shard1 = vec![
+            ("dist/a.bin".into(), d1, Some(b64_100k.clone())),
+            ("dist/b.bin".into(), d2, Some(b64_100k)),
+        ];
+        let manifest =
+            build_deduplicated_manifest(&[shard0, shard1], "").expect("deduplicated manifest");
+        assert!(manifest["dist/a.bin"].content_base64.is_some());
+        assert!(
+            manifest["dist/b.bin"].content_base64.is_some(),
+            "second 100 KiB file must fit within 256 KiB once duplicate dist/a.bin is counted once"
+        );
+    }
 }

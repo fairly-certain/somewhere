@@ -1,7 +1,7 @@
 //! Declared remote artifact validation, hashing `machine.exec.v1` spec construction, and
 //! fail-closed SHA-256 verification for `offload.run.v1`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -14,7 +14,7 @@ use crate::failure::ComputeFailure;
 use crate::offload::OffloadRunArguments;
 use crate::offload_artifacts_hash::{
     DIGEST_ONLY_HASH_SCRIPT_BODY, DIGEST_ONLY_MULTI_SHARD_HASH_SCRIPT_BODY, HASH_SCRIPT_BODY,
-    MULTI_SHARD_HASH_SCRIPT_BODY, parse_hash_stdout,
+    MULTI_SHARD_HASH_SCRIPT_BODY, build_deduplicated_manifest, parse_hash_stdout,
 };
 use crate::offload_plan::{KEY_HASH_ARTIFACTS, cap, find_dispatched, key, target_machines};
 use crate::reason;
@@ -265,26 +265,26 @@ pub(crate) fn hash_artifacts_specs(
     let mut exec_dir: Option<String> = None;
     if let Some(root) = explicit_checkout {
         if root.starts_with('/') {
-            argv.push(format!("cd \"$1\" && shift && {script_body}"));
+            argv.push(format!("set -e; cd \"$1\"; shift; {script_body}"));
             argv.push("sw-offload-hash".to_owned());
             argv.push(root.to_owned());
         } else {
-            argv.push(script_body.to_owned());
+            argv.push(format!("set -e; {script_body}"));
             argv.push("sw-offload-hash".to_owned());
             exec_dir = Some(root.to_owned());
         }
     } else if let Some(ws_root) = artifact_base_dir(args.cwd.as_deref()) {
-        argv.push(format!("cd \"$1\" && shift && {script_body}"));
+        argv.push(format!("set -e; cd \"$1\"; shift; {script_body}"));
         argv.push("sw-offload-hash".to_owned());
         argv.push(ws_root);
     } else if let Some(rel) = rel_cwd {
         argv.push(format!(
-            "cd \"${{HOME:-.}}\" && top=$(git -C \"$1\" rev-parse --show-toplevel 2>/dev/null || true) && if [ -n \"$top\" ]; then cd \"$top\"; fi && shift && {script_body}"
+            "set -e; cd \"${{HOME:-.}}\"; top=$(git -C \"$1\" rev-parse --show-toplevel 2>/dev/null || true); if [ -n \"$top\" ]; then cd \"$top\"; fi; shift; {script_body}"
         ));
         argv.push("sw-offload-hash".to_owned());
         argv.push(rel.to_owned());
     } else {
-        argv.push(script_body.to_owned());
+        argv.push(format!("set -e; {script_body}"));
         argv.push("sw-offload-hash".to_owned());
     }
     argv.extend(declared);
@@ -373,8 +373,7 @@ pub(crate) fn collect_verified_artifacts(
     }
 
     let allowed: BTreeSet<&str> = declared.iter().map(String::as_str).collect();
-    let mut by_path: BTreeMap<String, (String, Option<String>)> = BTreeMap::new();
-    let mut inline_bytes_used: usize = 0;
+    let mut shard_entries = Vec::with_capacity(hash_children.len());
     for child in hash_children {
         if child.state != TerminalKind::Succeeded {
             let detail = child
@@ -414,53 +413,23 @@ pub(crate) fn collect_verified_artifacts(
             .and_then(Value::as_str)
             .unwrap_or_default();
         let parsed = parse_hash_stdout(stdout, &allowed, released_note)?;
-        for (norm, digest, b64_raw) in parsed.entries {
-            let maybe_b64 = b64_raw.as_deref().map(str::trim).and_then(|s| {
-                let len = decoded_base64_len(s)?;
-                if inline_bytes_used.saturating_add(len) <= MAX_INLINE_ARTIFACT_BYTES {
-                    Some((s.to_owned(), len))
-                } else {
-                    None
-                }
-            });
-            if let Some((prev_digest, prev_b64)) = by_path.get_mut(&norm) {
-                if prev_digest != &digest {
-                    return Err(ComputeFailure::Effect(format!(
-                        "conflicting SHA-256 digests across offload shards for artifact {norm:?} ({prev_digest} vs {digest}){released_note}"
-                    )));
-                }
-                if prev_b64.is_none()
-                    && let Some((b64, len)) = maybe_b64
-                {
-                    inline_bytes_used += len;
-                    *prev_b64 = Some(b64);
-                }
-            } else {
-                let b64 = match maybe_b64 {
-                    Some((b64, len)) => {
-                        inline_bytes_used += len;
-                        Some(b64)
-                    }
-                    None => None,
-                };
-                by_path.insert(norm, (digest, b64));
-            }
-        }
+        shard_entries.push(parsed.entries);
     }
 
+    let mut by_path = build_deduplicated_manifest(&shard_entries, released_note)?;
     let mut out = Vec::with_capacity(declared.len());
     for path in declared {
-        let Some((sha256, content_base64)) = by_path.remove(&path) else {
+        let Some(entry) = by_path.remove(&path) else {
             return Err(ComputeFailure::Effect(format!(
                 "declared remote artifact {path:?} missing from hash output{released_note}"
             )));
         };
         out.push(OffloadArtifact {
             path,
-            sha256,
+            sha256: entry.sha256,
             size_bytes: None,
             artifact_id: None,
-            content_base64,
+            content_base64: entry.content_base64,
         });
     }
     Ok(out)
