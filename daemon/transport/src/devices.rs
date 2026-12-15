@@ -51,6 +51,8 @@ pub struct ScreenStartParams {
     pub permissions: Option<String>,
     pub control_candidates: Vec<Value>,
     pub media_candidates: Vec<Value>,
+    /// Optional receiver display frame-rate ceiling (`1..=240`, e.g. `120` for ProMotion/high-Hz).
+    pub max_fps: Option<u32>,
     /// Populated exclusively by transport from `Caller::remote_client().device_id`;
     /// `None` for the local socket owner. Never parsed from client JSON.
     pub owner_client_device_id: Option<String>,
@@ -255,6 +257,8 @@ struct ScreenStartRequest {
     seat_request: Option<SeatSessionRequestWire>,
     #[serde(default)]
     viewer_iroh: Option<IrohMediaEndpointsWire>,
+    #[serde(default)]
+    max_fps: Option<u32>,
 }
 
 impl From<ScreenStartRequest> for ScreenStartParams {
@@ -270,6 +274,7 @@ impl From<ScreenStartRequest> for ScreenStartParams {
             permissions: req.permissions,
             control_candidates: req.control_candidates,
             media_candidates: req.media_candidates,
+            max_fps: req.max_fps,
             owner_client_device_id: None,
             seat: req.seat,
             seat_request: req.seat_request,
@@ -736,14 +741,17 @@ mod tests {
         assert!(req.source_mode.is_none());
         assert!(!req.allow_input);
         assert!(req.viewer_node_id.is_none());
+        assert!(req.max_fps.is_none());
 
         let full: ScreenStartRequest = serde_json::from_str(
-            r#"{"peer":"dmn_peer1","source_mode":"virtual","allow_input":true,"viewer_node_id":"abcd"}"#,
+            r#"{"peer":"dmn_peer1","source_mode":"virtual","allow_input":true,"viewer_node_id":"abcd","max_fps":120}"#,
         )
         .expect("full");
         assert_eq!(full.source_mode.as_deref(), Some("virtual"));
         assert!(full.allow_input);
         assert_eq!(full.viewer_node_id.as_deref(), Some("abcd"));
+        assert_eq!(full.max_fps, Some(120));
+        assert_eq!(ScreenStartParams::from(full).max_fps, Some(120));
 
         let err =
             serde_json::from_str::<ScreenStartRequest>(r#"{"peer":"dmn_peer1","unexpected":1}"#)

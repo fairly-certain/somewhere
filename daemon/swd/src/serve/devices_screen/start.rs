@@ -323,6 +323,7 @@ impl Coordinator {
                 direction: VIEWER_DIALS_HOST,
                 permissions: spec.permissions,
                 allow_input: spec.allow_input,
+                max_fps: spec.max_fps,
                 control_candidates: &[],
                 media_candidates: &[],
                 now_unix_s,
@@ -497,6 +498,7 @@ impl Coordinator {
                 direction: spec.direction,
                 permissions: spec.permissions,
                 allow_input: spec.allow_input,
+                max_fps: spec.max_fps,
                 control_candidates: &control,
                 media_candidates: &media,
                 now_unix_s,
@@ -504,19 +506,21 @@ impl Coordinator {
             let expires = now_unix_s.saturating_add(sanitize::SCREEN_OFFER_TTL_SECS);
             return Ok((offer, token, expires));
         }
-        let prep = self
-            .call_agent(&json!({
-                "op": "prepare_screen_viewer",
-                "session_id": session_id,
-                "peer_daemon_id": peer_daemon_id,
-                "peer_label": peer_label,
-                "source_mode": spec.source_mode,
-                "allow_input": spec.allow_input,
-                "direction": spec.direction,
-                "pin_scheme": spec.pin_scheme,
-                "permissions": spec.permissions,
-            }))
-            .await?;
+        let mut prep_req = json!({
+            "op": "prepare_screen_viewer",
+            "session_id": session_id,
+            "peer_daemon_id": peer_daemon_id,
+            "peer_label": peer_label,
+            "source_mode": spec.source_mode,
+            "allow_input": spec.allow_input,
+            "direction": spec.direction,
+            "pin_scheme": spec.pin_scheme,
+            "permissions": spec.permissions,
+        });
+        if let (Some(max_fps), Some(obj)) = (spec.max_fps, prep_req.as_object_mut()) {
+            obj.insert("max_fps".to_owned(), json!(max_fps));
+        }
+        let prep = self.call_agent(&prep_req).await?;
         let parsed = agent_screen_offer(&prep).and_then(|prepared| {
             if prepared.0.get("session_id").and_then(Value::as_str) != Some(session_id) {
                 return Err(fail(

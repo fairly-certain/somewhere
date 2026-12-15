@@ -19,6 +19,36 @@ use super::sanitize::{
     str_field, synthesize_tailscale,
 };
 
+/// Maximum accepted receiver display frame-rate ceiling (`ScreenShareOffer.max_fps`).
+pub(crate) const MAX_SCREEN_FPS: u32 = 240;
+
+/// Validates an optional receiver `max_fps` ceiling (`1..=240`).
+pub(crate) fn normalize_max_fps(raw: Option<u32>) -> Result<Option<u32>, EffectError> {
+    match raw {
+        None => Ok(None),
+        Some(fps) if (1..=MAX_SCREEN_FPS).contains(&fps) => Ok(Some(fps)),
+        Some(fps) => Err(fail(
+            Code::Failed,
+            "SW_DEVICE_SEAT_PROTOCOL",
+            format!("max_fps must be between 1 and {MAX_SCREEN_FPS} (got {fps})"),
+        )),
+    }
+}
+
+/// Parses and validates an optional `max_fps` field on a Seat v2 JSON offer (`1..=240`).
+pub(crate) fn parse_optional_max_fps(offer: &Value) -> Result<Option<u32>, EffectError> {
+    match offer.get("max_fps") {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => {
+            let raw = v
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .ok_or_else(|| fail(Code::Failed, "SW_DEVICE_SEAT_PROTOCOL", "invalid max_fps"))?;
+            normalize_max_fps(Some(raw))
+        }
+    }
+}
+
 fn admit_self_candidates(raw: Vec<Cand>, allowed_ts: &[IpAddr], allow_loopback: bool) -> Vec<Cand> {
     let mut kept: Vec<Cand> = raw
         .into_iter()

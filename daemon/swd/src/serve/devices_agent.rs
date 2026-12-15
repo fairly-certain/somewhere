@@ -473,6 +473,7 @@ pub(super) struct ScreenSpec {
     pub(super) direction: &'static str,
     pub(super) permissions: &'static str,
     pub(super) allow_input: bool,
+    pub(super) max_fps: Option<u32>,
 }
 
 impl ScreenSpec {
@@ -487,6 +488,7 @@ impl ScreenSpec {
             params.allow_input,
         )
         .map_err(intent_args)?;
+        let max_fps = sanitize::normalize_max_fps(params.max_fps).map_err(intent_args)?;
         Ok(Self {
             source_mode: normalize_screen_source_mode(&params.source_mode)?,
             viewer_node_id: node_id(&params.viewer_node_id, "viewer_node_id")?,
@@ -497,6 +499,7 @@ impl ScreenSpec {
                 .map_err(intent_args)?,
             permissions,
             allow_input: permissions == "interactive",
+            max_fps,
         })
     }
 }

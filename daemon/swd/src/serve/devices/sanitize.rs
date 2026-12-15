@@ -496,6 +496,8 @@ pub(crate) fn sanitize_kvm_candidates(
 // Screen v2 offer / answer / grant
 // ---------------------------------------------------------------------------------------------
 
+pub(crate) use super::sanitize_self::normalize_max_fps;
+
 #[derive(Debug)]
 pub(crate) struct DirectScreenOfferParams<'a> {
     pub(crate) session_id: &'a str,
@@ -507,6 +509,8 @@ pub(crate) struct DirectScreenOfferParams<'a> {
     pub(crate) direction: &'static str,
     pub(crate) permissions: &'static str,
     pub(crate) allow_input: bool,
+    /// Optional receiver display frame-rate ceiling (`1..=240`).
+    pub(crate) max_fps: Option<u32>,
     /// Already-sanitized `[{ "addr", "kind" }]` entries (viewer listeners under `HostDialsViewer`).
     pub(crate) control_candidates: &'a [Value],
     pub(crate) media_candidates: &'a [Value],
@@ -535,6 +539,9 @@ pub(crate) fn build_direct_screen_offer(params: &DirectScreenOfferParams<'_>) ->
     if let (Some(media_node), Some(obj)) = (params.viewer_media_node_id, offer.as_object_mut()) {
         obj.insert("viewer_media_node_id".to_owned(), json!(media_node));
     }
+    if let (Some(max_fps), Some(obj)) = (params.max_fps, offer.as_object_mut()) {
+        obj.insert("max_fps".to_owned(), json!(max_fps));
+    }
     (offer, token)
 }
 
@@ -547,6 +554,7 @@ pub(crate) struct ValidatedScreenOffer {
     pub(crate) direction: &'static str,
     pub(crate) permissions: &'static str,
     pub(crate) allow_input: bool,
+    pub(crate) max_fps: Option<u32>,
     pub(crate) session_binding_token: String,
     pub(crate) expires_at_unix_s: u64,
 }
@@ -566,6 +574,7 @@ pub(crate) fn validate_screen_offer(
     let direction = normalize_screen_direction(str_field(offer, "direction")?)?;
     let allow_input = bool_field(offer, "allow_input")?;
     let permissions = normalize_screen_permission(str_field(offer, "permissions")?, allow_input)?;
+    let max_fps = super::sanitize_self::parse_optional_max_fps(offer)?;
     let token = normalize_binding_token(required_str(offer, "session_binding_token")?)?;
     let expires = offer.get("expires_at_unix_s").and_then(Value::as_u64);
     let expires_at_unix_s = expires.ok_or_else(|| protocol_err("invalid expires_at_unix_s"))?;
@@ -583,6 +592,7 @@ pub(crate) fn validate_screen_offer(
             ("pin_scheme", Some(json!(pin_scheme))),
             ("direction", Some(json!(direction))),
             ("permissions", Some(json!(permissions))),
+            ("max_fps", max_fps.map(|f| json!(f))),
             ("session_binding_token", Some(json!(token))),
         ],
     )?;
@@ -594,6 +604,7 @@ pub(crate) fn validate_screen_offer(
         direction,
         permissions,
         allow_input,
+        max_fps,
         session_binding_token: token,
         expires_at_unix_s,
     })
@@ -1207,6 +1218,7 @@ mod tests {
             direction: HOST_DIALS_VIEWER,
             permissions: "interactive",
             allow_input: true,
+            max_fps: Some(120),
             control_candidates: &control,
             media_candidates: &media,
             now_unix_s: 1_000_000,
@@ -1216,10 +1228,19 @@ mod tests {
         assert_ne!(token, generate_binding_token());
         assert!(built.get("candidates").is_none());
         assert_eq!(built["expires_at_unix_s"], json!(1_000_030));
+        assert_eq!(built["max_fps"], json!(120));
         let v = validate_screen_offer(&mut built, &peer(None), &[]).unwrap();
         assert_eq!(v.session_binding_token, token);
         assert_eq!(v.permissions, "interactive");
+        assert_eq!(v.max_fps, Some(120));
         assert_eq!(v.viewer_media_node_id, Some("b".repeat(64)));
+
+        // Invalid `max_fps` values (0, >240, non-integer) must fail closed.
+        for bad in [json!(0), json!(241), json!("120"), json!(true)] {
+            let mut invalid = built.clone();
+            invalid["max_fps"] = bad;
+            assert!(validate_screen_offer(&mut invalid, &peer(None), &[]).is_err());
+        }
 
         let mut ans = answer(HOST_DIALS_VIEWER);
         ans["host_media_node_id"] = json!("C".repeat(64));

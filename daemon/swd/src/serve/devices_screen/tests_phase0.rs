@@ -68,6 +68,7 @@ impl ScreenPair {
                 direction: "viewer_dials_host",
                 permissions: "view_only",
                 allow_input: false,
+                max_fps: None,
                 control_candidates: &[],
                 media_candidates: &[],
                 now_unix_s: 1_800_000_000,

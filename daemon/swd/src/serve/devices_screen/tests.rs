@@ -180,6 +180,14 @@ async fn screen_start_rejects_bad_v2_arguments_before_any_io() {
             viewer_media_node_id: Some("xyz".into()),
             ..base.clone()
         },
+        ScreenStartParams {
+            max_fps: Some(0),
+            ..base.clone()
+        },
+        ScreenStartParams {
+            max_fps: Some(241),
+            ..base.clone()
+        },
     ];
     for params in cases {
         let err = coord.screen_start_impl(params).await.unwrap_err();
@@ -187,11 +195,13 @@ async fn screen_start_rejects_bad_v2_arguments_before_any_io() {
     }
     let spec = ScreenSpec::parse(&ScreenStartParams {
         allow_input: true,
+        max_fps: Some(120),
         ..base
     })
     .unwrap();
     assert_eq!((spec.permissions, spec.allow_input), ("interactive", true));
     assert_eq!(spec.direction, "viewer_dials_host");
+    assert_eq!(spec.max_fps, Some(120));
 }
 
 #[test]
@@ -449,6 +459,7 @@ async fn ambiguous_screen_start_retries_only_the_accepted_offer() {
                 direction: "viewer_dials_host",
                 permissions: "view_only",
                 allow_input: false,
+                max_fps: None,
                 control_candidates: &[],
                 media_candidates: &[],
                 now_unix_s: 1_800_000_000,
