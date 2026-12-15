@@ -55,6 +55,10 @@ pub mod offload_artifacts;
 mod pressure;
 mod preview;
 mod ready;
+pub mod rendezvous;
+mod rendezvous_gcs;
+mod rendezvous_s3;
+pub mod rendezvous_sigv4;
 mod run;
 pub mod secrets;
 mod traits;
@@ -110,6 +114,14 @@ pub use offload_artifacts::{
 pub use pressure::{HostPressure, HostPressureSource, PressureBand};
 pub use preview::{Preview, PreviewAccess};
 pub use ready::{ReadinessReading, Ready};
+pub use rendezvous::{
+    CompletedPart, DEFAULT_RENDEZVOUS_CROSSOVER_BYTES, DEFAULT_RENDEZVOUS_PART_BYTES,
+    MAX_RENDEZVOUS_PART_BYTES, MIN_RENDEZVOUS_PART_BYTES, RendezvousConfig, RendezvousCoordinator,
+    RendezvousDownloadReceipt, RendezvousHttp, RendezvousHttpRequest, RendezvousHttpResponse,
+    RendezvousProviderKind, RendezvousResumeState, RendezvousUploadReceipt,
+    RendezvousUploadRequest, check_rendezvous_policy,
+};
+pub use rendezvous_sigv4::RendezvousCredentials;
 pub use run::{
     ExecChunk, ExecControl, ExecIo, ExecSession, ExecStream, GuestPath, InvalidGuestPath, RunDir,
     RunOutput, RunReply, RunRequest, Terminal, TerminalSize, TtyAttach,
