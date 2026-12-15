@@ -4,17 +4,19 @@
 //! the request's limit and never cut. It reaches only the socket the request names, ignores
 //! every proxy setting and never falls back to TCP.
 
+use std::io::SeekFrom;
 use std::sync::Arc;
 use std::time::Duration;
 
 use http_body_util::{BodyExt, Full, Limited, StreamBody};
 use hyper::body::{Bytes, Frame, Incoming};
 use hyper_util::rt::TokioIo;
+use sha2::{Digest as _, Sha256};
 use sw_compute::{
     HttpRequest, HttpResponse, HttpStream, HttpUpgrade, ProcessError, Transfer, UnixHttp,
 };
 use sw_kernel::EffectFuture;
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, ReadHalf, WriteHalf};
+use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _, AsyncWriteExt as _, ReadHalf, WriteHalf};
 use tokio::net::UnixStream;
 use tokio::sync::Mutex;
 
@@ -26,8 +28,14 @@ pub struct UnixClient;
 const CHUNK: usize = 1 << 20;
 
 /// Streams an answer's body into a new file at `path`, synced before it answers: a large
-/// download never sits in memory. The file must not exist yet.
-async fn download(mut body: Incoming, path: &std::path::Path) -> std::io::Result<()> {
+/// download never sits in memory. The file must not exist yet, and any partial file is
+/// removed if streaming, size ceiling, or SHA-256 verification fails.
+async fn download_to_file(
+    mut body: Incoming,
+    path: &std::path::Path,
+    max_bytes: Option<u64>,
+    expected_sha256: Option<&str>,
+) -> std::io::Result<()> {
     #[expect(
         clippy::disallowed_methods,
         reason = "debt(files): a download's target file"
@@ -37,14 +45,78 @@ async fn download(mut body: Incoming, path: &std::path::Path) -> std::io::Result
         .create_new(true)
         .open(path)
         .await?;
-    while let Some(frame) = body.frame().await {
-        let frame = frame.map_err(std::io::Error::other)?;
-        if let Some(data) = frame.data_ref() {
-            file.write_all(data).await?;
+    let mut hasher = expected_sha256.map(|_| Sha256::new());
+    let mut written = 0u64;
+    let stream_res: std::io::Result<()> = async {
+        while let Some(frame) = body.frame().await {
+            let frame = frame.map_err(std::io::Error::other)?;
+            if let Some(data) = frame.data_ref() {
+                let next = written.saturating_add(data.len() as u64);
+                if let Some(limit) = max_bytes
+                    && next > limit
+                {
+                    return Err(std::io::Error::other(format!(
+                        "SW_BROKER_BODY_LIMIT: response body exceeded {limit} bytes"
+                    )));
+                }
+                file.write_all(data).await?;
+                if let Some(h) = hasher.as_mut() {
+                    h.update(data);
+                }
+                written = next;
+            }
         }
+        file.flush().await?;
+        file.sync_all().await?;
+        if let (Some(want), Some(h)) = (expected_sha256, hasher) {
+            let got: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
+            if !got.eq_ignore_ascii_case(want) {
+                return Err(std::io::Error::other(format!(
+                    "SW_TRANSFER_INTEGRITY: downloaded sha256 {got} did not match expected {want}"
+                )));
+            }
+        }
+        Ok(())
     }
-    file.flush().await?;
-    file.sync_all().await
+    .await;
+    drop(file);
+    if let Err(err) = stream_res {
+        let _ = tokio::fs::remove_file(path).await;
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn has_header(headers: &[(String, String)], target: &str) -> bool {
+    headers.iter().any(|(k, _)| k.eq_ignore_ascii_case(target))
+}
+
+async fn open_upload_range(
+    path: &std::path::Path,
+    offset: u64,
+    explicit_len: Option<u64>,
+) -> std::io::Result<(tokio::fs::File, u64)> {
+    let mut file = tokio::fs::File::open(path).await?;
+    let file_len = file.metadata().await?.len();
+    let len = match explicit_len {
+        Some(len) => {
+            let end = offset.checked_add(len).ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, "upload range overflow")
+            })?;
+            if end > file_len {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("upload range [{offset}, {end}) exceeds file size {file_len}"),
+                ));
+            }
+            len
+        }
+        None => file_len,
+    };
+    if offset > 0 {
+        file.seek(SeekFrom::Start(offset)).await?;
+    }
+    Ok((file, len))
 }
 
 fn failed(request: &HttpRequest, message: impl std::fmt::Display) -> ProcessError {
@@ -68,40 +140,89 @@ async fn exchange(request: &HttpRequest) -> Result<HttpResponse, ProcessError> {
     for (name, value) in &request.headers {
         builder = builder.header(name.as_str(), value.as_str());
     }
-    if request.body.is_some() {
+    if request.body.is_some() && !has_header(&request.headers, "content-type") {
         builder = builder.header(hyper::header::CONTENT_TYPE, "application/json");
     }
     let body = match &request.transfer {
-        // The request's body streams from the file, a chunk at a time.
+        // The request's body streams from the file (full or bounded range), a chunk at a time.
         Transfer::Upload(path) => {
-            let file = tokio::fs::File::open(path)
+            let (file, size) = open_upload_range(path, 0, None)
                 .await
                 .map_err(|e| failed(request, format!("{}: {e}", path.display())))?;
-            let size = file
-                .metadata()
-                .await
-                .map_err(|e| failed(request, format!("{}: {e}", path.display())))?
-                .len();
-            builder = builder
-                .header(hyper::header::CONTENT_TYPE, "application/octet-stream")
-                .header(hyper::header::CONTENT_LENGTH, size);
-            let chunks = futures_util::stream::unfold(file, |mut file| async move {
-                let mut chunk = vec![0u8; CHUNK];
-                match file.read(&mut chunk).await {
-                    Ok(0) => None,
-                    Ok(n) => {
-                        chunk.truncate(n);
-                        Some((Ok(Frame::data(Bytes::from(chunk))), file))
+            if !has_header(&request.headers, "content-type") {
+                builder = builder.header(hyper::header::CONTENT_TYPE, "application/octet-stream");
+            }
+            builder = builder.header(hyper::header::CONTENT_LENGTH, size);
+            let chunks =
+                futures_util::stream::unfold((file, size), |(mut file, left)| async move {
+                    if left == 0 {
+                        return None;
                     }
-                    Err(e) => Some((Err(e), file)),
-                }
-            });
+                    let want = usize::try_from(left).unwrap_or(CHUNK).min(CHUNK);
+                    let mut chunk = vec![0u8; want];
+                    match file.read(&mut chunk).await {
+                        Ok(0) => Some((
+                            Err(std::io::Error::new(
+                                std::io::ErrorKind::UnexpectedEof,
+                                "SW_TRANSFER_SOURCE_CHANGED: source file shrank during upload",
+                            )),
+                            (file, 0),
+                        )),
+                        Ok(n) => {
+                            chunk.truncate(n);
+                            Some((
+                                Ok(Frame::data(Bytes::from(chunk))),
+                                (file, left.saturating_sub(n as u64)),
+                            ))
+                        }
+                        Err(e) => Some((Err(e), (file, 0))),
+                    }
+                });
             BodyExt::boxed(StreamBody::new(chunks))
         }
-        Transfer::InMemory | Transfer::Download(_) => BodyExt::boxed(
-            Full::new(Bytes::from(request.body.clone().unwrap_or_default()))
-                .map_err(|never| match never {}),
-        ),
+        Transfer::UploadRange { path, offset, len } => {
+            let (file, size) = open_upload_range(path, *offset, Some(*len))
+                .await
+                .map_err(|e| failed(request, format!("{}: {e}", path.display())))?;
+            if !has_header(&request.headers, "content-type") {
+                builder = builder.header(hyper::header::CONTENT_TYPE, "application/octet-stream");
+            }
+            builder = builder.header(hyper::header::CONTENT_LENGTH, size);
+            let chunks = futures_util::stream::unfold(
+                (file, size),
+                |(mut file, left)| async move {
+                    if left == 0 {
+                        return None;
+                    }
+                    let want = usize::try_from(left).unwrap_or(CHUNK).min(CHUNK);
+                    let mut chunk = vec![0u8; want];
+                    match file.read(&mut chunk).await {
+                        Ok(0) => Some((
+                            Err(std::io::Error::new(
+                                std::io::ErrorKind::UnexpectedEof,
+                                "SW_TRANSFER_SOURCE_CHANGED: source file shrank during range upload",
+                            )),
+                            (file, 0),
+                        )),
+                        Ok(n) => {
+                            chunk.truncate(n);
+                            Some((
+                                Ok(Frame::data(Bytes::from(chunk))),
+                                (file, left.saturating_sub(n as u64)),
+                            ))
+                        }
+                        Err(e) => Some((Err(e), (file, 0))),
+                    }
+                },
+            );
+            BodyExt::boxed(StreamBody::new(chunks))
+        }
+        Transfer::InMemory | Transfer::Download(_) | Transfer::DownloadBounded { .. } => {
+            BodyExt::boxed(
+                Full::new(Bytes::from(request.body.clone().unwrap_or_default()))
+                    .map_err(|never| match never {}),
+            )
+        }
     };
     let outgoing = builder.body(body).map_err(|e| failed(request, e))?;
     let round_trip = async {
@@ -114,17 +235,42 @@ async fn exchange(request: &HttpRequest) -> Result<HttpResponse, ProcessError> {
                     .iter()
                     .filter_map(|(n, v)| Some((n.as_str().to_owned(), v.to_str().ok()?.to_owned())))
                     .collect();
-                if let Transfer::Download(path) = &request.transfer
-                    && response.status().is_success()
-                {
-                    let written = download(response.into_body(), path).await;
-                    return written
-                        .map(|()| HttpResponse {
-                            status,
-                            headers,
-                            body: Vec::new(),
-                        })
-                        .map_err(|e| failed(request, format!("{}: {e}", path.display())));
+                if response.status().is_success() {
+                    match &request.transfer {
+                        Transfer::Download(path) => {
+                            let written =
+                                download_to_file(response.into_body(), path, None, None).await;
+                            return written
+                                .map(|()| HttpResponse {
+                                    status,
+                                    headers,
+                                    body: Vec::new(),
+                                })
+                                .map_err(|e| failed(request, format!("{}: {e}", path.display())));
+                        }
+                        Transfer::DownloadBounded {
+                            path,
+                            max_bytes,
+                            expected_sha256,
+                        } => {
+                            let written = download_to_file(
+                                response.into_body(),
+                                path,
+                                *max_bytes,
+                                expected_sha256.as_deref(),
+                            )
+                            .await;
+                            return written
+                                .map(|()| HttpResponse {
+                                    status,
+                                    headers,
+                                    body: Vec::new(),
+                                })
+                                .map_err(|e| failed(request, format!("{}: {e}", path.display())));
+                        }
+                        Transfer::InMemory | Transfer::Upload(_) | Transfer::UploadRange { .. } => {
+                        }
+                    }
                 }
                 Limited::new(response.into_body(), request.limit)
                     .collect()
@@ -528,5 +674,130 @@ mod tests {
             seen_req.to_ascii_lowercase().contains("upgrade: tcp"),
             "{seen_req}"
         );
+    }
+
+    #[tokio::test]
+    async fn upload_range_streams_exact_slice_and_rejects_out_of_bounds() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("source.bin");
+        std::fs::write(&src, b"0123456789{\"request_id\":\"slice-ok\"}trailing").unwrap();
+        let socket = dir.path().join("range.sock");
+        let server = serve_once(
+            &socket,
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}".to_vec(),
+        );
+        let uploaded = UnixClient
+            .request(HttpRequest {
+                body: None,
+                transfer: Transfer::UploadRange {
+                    path: src.clone(),
+                    offset: 10,
+                    len: 25,
+                },
+                ..request(socket.clone(), SignedDuration::from_secs(5))
+            })
+            .await
+            .unwrap();
+        assert_eq!(uploaded.status, 200);
+        let seen = server.join().unwrap();
+        assert!(seen.contains("{\"request_id\":\"slice-ok\"}"), "{seen}");
+        assert!(!seen.contains("0123456789"), "{seen}");
+        assert!(!seen.contains("trailing"), "{seen}");
+
+        let oob = UnixClient
+            .request(HttpRequest {
+                body: None,
+                transfer: Transfer::UploadRange {
+                    path: src,
+                    offset: 10,
+                    len: 500,
+                },
+                ..request(socket, SignedDuration::from_secs(5))
+            })
+            .await;
+        assert!(oob.is_err());
+    }
+
+    #[tokio::test]
+    async fn download_bounded_enforces_limit_verifies_sha256_and_cleans_up_on_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let payload = vec![b'z'; 4096];
+        let good_sha: String = Sha256::digest(&payload)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let make_answer = || {
+            let mut answer = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+                payload.len()
+            )
+            .into_bytes();
+            answer.extend_from_slice(&payload);
+            answer
+        };
+
+        // 1. Valid bounded download past in-memory request.limit (1024) with verified SHA-256.
+        let sock_ok = dir.path().join("ok.sock");
+        let srv_ok = serve_once(&sock_ok, make_answer());
+        let ok_path = dir.path().join("verified.bin");
+        let res = UnixClient
+            .request(HttpRequest {
+                transfer: Transfer::DownloadBounded {
+                    path: ok_path.clone(),
+                    max_bytes: Some(4096),
+                    expected_sha256: Some(good_sha),
+                },
+                ..request(sock_ok, SignedDuration::from_secs(5))
+            })
+            .await
+            .unwrap();
+        assert_eq!(res.status, 200);
+        assert!(res.body.is_empty());
+        assert_eq!(std::fs::read(&ok_path).unwrap(), payload);
+        let _ = srv_ok.join();
+
+        // 2. Oversized bounded download fails with SW_BROKER_BODY_LIMIT and leaves no partial file.
+        let sock_big = dir.path().join("big.sock");
+        let srv_big = serve_once(&sock_big, make_answer());
+        let big_path = dir.path().join("too-big.bin");
+        let err = UnixClient
+            .request(HttpRequest {
+                transfer: Transfer::DownloadBounded {
+                    path: big_path.clone(),
+                    max_bytes: Some(2048),
+                    expected_sha256: None,
+                },
+                ..request(sock_big, SignedDuration::from_secs(5))
+            })
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("SW_BROKER_BODY_LIMIT"), "{err}");
+        assert!(
+            !big_path.exists(),
+            "partial file must be removed on limit error"
+        );
+        let _ = srv_big.join();
+
+        // 3. SHA-256 mismatch fails with SW_TRANSFER_INTEGRITY and leaves no corrupted file.
+        let sock_bad = dir.path().join("bad.sock");
+        let srv_bad = serve_once(&sock_bad, make_answer());
+        let bad_path = dir.path().join("bad-sha.bin");
+        let err = UnixClient
+            .request(HttpRequest {
+                transfer: Transfer::DownloadBounded {
+                    path: bad_path.clone(),
+                    max_bytes: Some(8192),
+                    expected_sha256: Some("0".repeat(64)),
+                },
+                ..request(sock_bad, SignedDuration::from_secs(5))
+            })
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("SW_TRANSFER_INTEGRITY"), "{err}");
+        assert!(
+            !bad_path.exists(),
+            "corrupted file must be removed on digest mismatch"
+        );
+        let _ = srv_bad.join();
     }
 }

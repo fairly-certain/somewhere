@@ -487,6 +487,18 @@ pub enum WireTransfer {
     InMemory,
     Upload(String),
     Download(String),
+    UploadRange {
+        handle: String,
+        offset: u64,
+        len: u64,
+    },
+    DownloadBounded {
+        handle: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_bytes: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_sha256: Option<String>,
+    },
 }
 
 /// One exchange the process asks the daemon to make.
@@ -522,6 +534,22 @@ impl WireHttp {
                 sw_compute::Transfer::InMemory => WireTransfer::InMemory,
                 sw_compute::Transfer::Upload(p) => WireTransfer::Upload(handle(p)),
                 sw_compute::Transfer::Download(p) => WireTransfer::Download(handle(p)),
+                sw_compute::Transfer::UploadRange { path, offset, len } => {
+                    WireTransfer::UploadRange {
+                        handle: handle(path),
+                        offset: *offset,
+                        len: *len,
+                    }
+                }
+                sw_compute::Transfer::DownloadBounded {
+                    path,
+                    max_bytes,
+                    expected_sha256,
+                } => WireTransfer::DownloadBounded {
+                    handle: handle(path),
+                    max_bytes: *max_bytes,
+                    expected_sha256: expected_sha256.clone(),
+                },
             },
         }
     }
@@ -836,5 +864,26 @@ mod tests {
         assert_eq!(text, "\"Zm9yZ2U=\"");
         let back: Bytes = serde_json::from_str(&text).expect("bytes");
         assert_eq!(back.0, b"forge");
+    }
+
+    #[test]
+    fn wire_transfer_range_and_bounded_variants_round_trip() {
+        let upload_range = WireTransfer::UploadRange {
+            handle: "xfer-1".into(),
+            offset: 4096,
+            len: 524_288,
+        };
+        let text = serde_json::to_string(&upload_range).expect("serialize");
+        let back: WireTransfer = serde_json::from_str(&text).expect("deserialize");
+        assert_eq!(back, upload_range);
+
+        let download_bounded = WireTransfer::DownloadBounded {
+            handle: "xfer-2".into(),
+            max_bytes: Some(1_048_576),
+            expected_sha256: Some("b".repeat(64)),
+        };
+        let text = serde_json::to_string(&download_bounded).expect("serialize");
+        let back: WireTransfer = serde_json::from_str(&text).expect("deserialize");
+        assert_eq!(back, download_bounded);
     }
 }

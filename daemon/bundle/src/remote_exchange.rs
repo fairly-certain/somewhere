@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::future::Future;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -12,8 +13,59 @@ use sw_compute::{Action, Clock, InstanceId, ProviderError, ProviderRefusal, reas
 
 use crate::availability::CallBudget;
 use crate::frame::CallError;
-use crate::remote::{CONFIGURE_TIMEOUT, Class, Link, Shared, Written, lock, not_running};
-use crate::wire::{self, Bytes, PART, Part, WireStdin, method};
+use crate::remote::{
+    CONFIGURE_TIMEOUT, Class, Direction, Link, Shared, Written, lock, not_running,
+};
+use crate::wire::{self, Bytes, PART, Part, WireStdin, WireTransfer, method};
+
+/// Resolves a bundle's [`WireTransfer`] against the call's scoped transfer-handle map,
+/// refusing unknown handles, wrong directions, and malformed SHA-256 digests.
+pub(crate) fn resolve_wire_transfer(
+    wire: &WireTransfer,
+    transfers: &HashMap<String, (PathBuf, Direction)>,
+) -> Result<sw_compute::Transfer, String> {
+    let lookup = |h: &str, want: Direction| -> Result<PathBuf, String> {
+        match transfers.get(h) {
+            Some((path, d)) if *d == want => Ok(path.clone()),
+            _ => Err(format!("{h:?} is not a live transfer handle of this call")),
+        }
+    };
+    match wire {
+        WireTransfer::InMemory => Ok(sw_compute::Transfer::InMemory),
+        WireTransfer::Upload(h) => Ok(sw_compute::Transfer::Upload(lookup(h, Direction::Upload)?)),
+        WireTransfer::Download(h) => Ok(sw_compute::Transfer::Download(lookup(
+            h,
+            Direction::Download,
+        )?)),
+        WireTransfer::UploadRange {
+            handle: h,
+            offset,
+            len,
+        } => Ok(sw_compute::Transfer::UploadRange {
+            path: lookup(h, Direction::Upload)?,
+            offset: *offset,
+            len: *len,
+        }),
+        WireTransfer::DownloadBounded {
+            handle: h,
+            max_bytes,
+            expected_sha256,
+        } => {
+            if let Some(digest) = expected_sha256
+                && (digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()))
+            {
+                return Err(format!(
+                    "expected_sha256 must be 64 hex characters, got {digest:?}"
+                ));
+            }
+            Ok(sw_compute::Transfer::DownloadBounded {
+                path: lookup(h, Direction::Download)?,
+                max_bytes: *max_bytes,
+                expected_sha256: expected_sha256.clone(),
+            })
+        }
+    }
+}
 
 /// Maximum concurrent partial upload streams retained by a subprocess before oldest-key
 /// eviction prevents abandoned uploads from accumulating unboundedly.
@@ -303,5 +355,85 @@ mod tests {
         assert_eq!(staged.len(), MAX_STAGED_STREAMS);
         assert!(!staged.contains_key("stream-0000"));
         assert!(staged.contains_key(&format!("stream-{:04}", MAX_STAGED_STREAMS + 3)));
+    }
+
+    #[test]
+    fn resolve_wire_transfer_enforces_scoped_handles_direction_and_digest() {
+        let mut handles = HashMap::new();
+        handles.insert(
+            "up-1".to_owned(),
+            (PathBuf::from("/tmp/source.bin"), Direction::Upload),
+        );
+        handles.insert(
+            "dn-1".to_owned(),
+            (PathBuf::from("/tmp/dest.bin"), Direction::Download),
+        );
+
+        let range = resolve_wire_transfer(
+            &WireTransfer::UploadRange {
+                handle: "up-1".into(),
+                offset: 512,
+                len: 1024,
+            },
+            &handles,
+        )
+        .expect("valid upload range");
+        assert_eq!(
+            range,
+            sw_compute::Transfer::UploadRange {
+                path: PathBuf::from("/tmp/source.bin"),
+                offset: 512,
+                len: 1024,
+            }
+        );
+
+        let wrong_dir = resolve_wire_transfer(
+            &WireTransfer::UploadRange {
+                handle: "dn-1".into(),
+                offset: 0,
+                len: 16,
+            },
+            &handles,
+        );
+        assert!(wrong_dir.is_err());
+
+        let unknown = resolve_wire_transfer(
+            &WireTransfer::DownloadBounded {
+                handle: "/etc/passwd".into(),
+                max_bytes: Some(1024),
+                expected_sha256: None,
+            },
+            &handles,
+        );
+        assert!(unknown.is_err());
+
+        let bad_sha = resolve_wire_transfer(
+            &WireTransfer::DownloadBounded {
+                handle: "dn-1".into(),
+                max_bytes: Some(1024),
+                expected_sha256: Some("not-a-sha256".into()),
+            },
+            &handles,
+        );
+        assert!(bad_sha.is_err());
+
+        let good_sha = "a".repeat(64);
+        let bounded = resolve_wire_transfer(
+            &WireTransfer::DownloadBounded {
+                handle: "dn-1".into(),
+                max_bytes: Some(4096),
+                expected_sha256: Some(good_sha.clone()),
+            },
+            &handles,
+        )
+        .expect("valid bounded download");
+        assert_eq!(
+            bounded,
+            sw_compute::Transfer::DownloadBounded {
+                path: PathBuf::from("/tmp/dest.bin"),
+                max_bytes: Some(4096),
+                expected_sha256: Some(good_sha),
+            }
+        );
     }
 }

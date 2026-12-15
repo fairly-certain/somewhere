@@ -843,23 +843,9 @@ impl Shared {
             if wire.limit > HTTP_LIMIT {
                 return Err(deny(format!("its limit {} passes 1 GiB", wire.limit)));
             }
-            let handle = |h: &str, want: Direction| -> Result<PathBuf, SocketResolutionError> {
-                match flight.transfers.get(h) {
-                    Some((path, d)) if *d == want => Ok(path.clone()),
-                    _ => Err(deny(format!(
-                        "{h:?} is not a live transfer handle of this call"
-                    ))),
-                }
-            };
-            let transfer = match &wire.transfer {
-                WireTransfer::InMemory => sw_compute::Transfer::InMemory,
-                WireTransfer::Upload(h) => {
-                    sw_compute::Transfer::Upload(handle(h, Direction::Upload)?)
-                }
-                WireTransfer::Download(h) => {
-                    sw_compute::Transfer::Download(handle(h, Direction::Download)?)
-                }
-            };
+            let transfer =
+                crate::remote_exchange::resolve_wire_transfer(&wire.transfer, &flight.transfers)
+                    .map_err(deny)?;
             let http = configured.http.clone().ok_or_else(|| {
                 deny(format!(
                     "the {instance} instance has no client for Unix sockets"

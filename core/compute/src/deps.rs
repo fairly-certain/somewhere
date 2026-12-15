@@ -332,6 +332,21 @@ pub enum Transfer {
     /// A successful answer's body streams into this new file, with no limit, and the
     /// answer's `body` is empty; an error's body is read into memory as usual.
     Download(PathBuf),
+    /// The request's body streams the exact byte range `[offset, offset + len)` from this
+    /// file without buffering the full file in memory.
+    UploadRange {
+        path: PathBuf,
+        offset: u64,
+        len: u64,
+    },
+    /// A successful answer's body streams into this new file up to `max_bytes` (when set),
+    /// verifying whole-file SHA-256 against `expected_sha256` (when set) and removing the
+    /// partial file on any error.
+    DownloadBounded {
+        path: PathBuf,
+        max_bytes: Option<u64>,
+        expected_sha256: Option<String>,
+    },
 }
 
 /// Its answer.

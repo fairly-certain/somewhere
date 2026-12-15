@@ -36,13 +36,39 @@ async fn exchange(request: HttpRequest) -> Result<HttpResponse, ProcessError> {
         Transfer::Upload(from) => tokio::fs::read(from)
             .await
             .map_err(|e| failed(&socket, e))?,
+        Transfer::UploadRange { path, offset, len } => {
+            use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
+            let mut file = tokio::fs::File::open(path)
+                .await
+                .map_err(|e| failed(&socket, e))?;
+            let end = offset
+                .checked_add(*len)
+                .ok_or_else(|| failed(&socket, "upload range overflow"))?;
+            let size = file.metadata().await.map_err(|e| failed(&socket, e))?.len();
+            if end > size {
+                return Err(failed(&socket, "upload range past EOF"));
+            }
+            file.seek(std::io::SeekFrom::Start(*offset))
+                .await
+                .map_err(|e| failed(&socket, e))?;
+            let mut buf = vec![0u8; usize::try_from(*len).unwrap_or(usize::MAX)];
+            file.read_exact(&mut buf)
+                .await
+                .map_err(|e| failed(&socket, e))?;
+            buf
+        }
         _ => request.body.clone().unwrap_or_default(),
     };
     let mut builder = hyper::Request::builder()
         .method(request.method.as_str())
         .uri(request.path.as_str())
         .header("host", "localhost");
-    if request.body.is_some() || matches!(request.transfer, Transfer::Upload(_)) {
+    if request.body.is_some()
+        || matches!(
+            request.transfer,
+            Transfer::Upload(_) | Transfer::UploadRange { .. }
+        )
+    {
         builder = builder.header("content-type", "application/json");
     }
     for (name, value) in &request.headers {
@@ -62,13 +88,16 @@ async fn exchange(request: HttpRequest) -> Result<HttpResponse, ProcessError> {
         .filter_map(|(n, v)| Some((n.as_str().to_owned(), v.to_str().ok()?.to_owned())))
         .collect();
     let download = match &request.transfer {
-        Transfer::Download(into) if (200..300).contains(&status) => Some(into.clone()),
+        Transfer::Download(into) if (200..300).contains(&status) => Some((into.clone(), None)),
+        Transfer::DownloadBounded {
+            path, max_bytes, ..
+        } if (200..300).contains(&status) => Some((path.clone(), *max_bytes)),
         _ => None,
     };
-    let limit = if download.is_some() {
-        usize::MAX
-    } else {
-        request.limit
+    let limit = match &download {
+        Some((_, Some(max))) => usize::try_from(*max).unwrap_or(usize::MAX),
+        Some((_, None)) => usize::MAX,
+        None => request.limit,
     };
     let bytes = Limited::new(answer.into_body(), limit)
         .collect()
@@ -77,7 +106,7 @@ async fn exchange(request: HttpRequest) -> Result<HttpResponse, ProcessError> {
         .to_bytes()
         .to_vec();
     let body = match download {
-        Some(into) => {
+        Some((into, _)) => {
             #[expect(
                 clippy::disallowed_methods,
                 reason = "debt(files): the conformance client saves an export"
