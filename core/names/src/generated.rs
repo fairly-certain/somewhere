@@ -385,7 +385,7 @@ pub const WORKSPACE_RUN_V1: &str = "workspace.run.v1";
 pub const WORKSPACE_SEARCH_V1: &str = "workspace.search.v1";
 /// Plan an incremental content-addressed tree sync against a running machine without writing bytes.
 pub const WORKSPACE_SYNC_PLAN_V1: &str = "workspace.sync.plan.v1";
-/// Synchronise a local directory tree incrementally into a running machine using content-addressed chunks and 3-way conflict checks.
+/// Sync a local directory tree incrementally into a running machine using CAS chunks and conflict checks.
 pub const WORKSPACE_SYNC_V1: &str = "workspace.sync.v1";
 
 /// Every name above, sorted.

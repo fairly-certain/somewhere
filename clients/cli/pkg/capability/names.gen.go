@@ -391,7 +391,7 @@ const (
 	WorkspaceSearchV1 = "workspace.search.v1"
 	// WorkspaceSyncPlanV1 is workspace.sync.plan.v1: Plan an incremental content-addressed tree sync against a running machine without writing bytes.
 	WorkspaceSyncPlanV1 = "workspace.sync.plan.v1"
-	// WorkspaceSyncV1 is workspace.sync.v1: Synchronise a local directory tree incrementally into a running machine using content-addressed chunks and 3-way conflict checks.
+	// WorkspaceSyncV1 is workspace.sync.v1: Sync a local directory tree incrementally into a running machine using CAS chunks and conflict checks.
 	WorkspaceSyncV1 = "workspace.sync.v1"
 )
 
