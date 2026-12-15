@@ -12,6 +12,10 @@ use sw_verb::schemars::JsonSchema;
 
 use crate::failure::ComputeFailure;
 use crate::offload::OffloadRunArguments;
+use crate::offload_artifacts_hash::{
+    DIGEST_ONLY_HASH_SCRIPT_BODY, DIGEST_ONLY_MULTI_SHARD_HASH_SCRIPT_BODY, HASH_SCRIPT_BODY,
+    MULTI_SHARD_HASH_SCRIPT_BODY, parse_hash_stdout,
+};
 use crate::offload_plan::{KEY_HASH_ARTIFACTS, cap, find_dispatched, key, target_machines};
 use crate::reason;
 
@@ -185,55 +189,6 @@ pub(crate) fn validate_offload_arguments(arguments: &Value) -> Result<(), Source
     Ok(())
 }
 
-const HASH_SCRIPT_BODY: &str = concat!(
-    "rem=262144; ",
-    "for p in \"$@\"; do ",
-    "if [ ! -f \"$p\" ] || [ -L \"$p\" ] || [ ! -r \"$p\" ]; then ",
-    "printf 'missing or non-regular artifact: %s\\n' \"$p\" >&2; exit 1; ",
-    "fi; ",
-    "if command -v sha256sum >/dev/null 2>&1; then ",
-    "h=$(sha256sum -- \"$p\" | awk '{print $1}'); ",
-    "elif command -v shasum >/dev/null 2>&1; then ",
-    "h=$(shasum -a 256 -- \"$p\" | awk '{print $1}'); ",
-    "else ",
-    "h=$(openssl dgst -sha256 \"$p\" | awk '{print $NF}'); ",
-    "fi; ",
-    "sz=$(wc -c < \"$p\" | tr -d '[:space:]'); ",
-    "if [ \"$sz\" -le \"$rem\" ] && command -v base64 >/dev/null 2>&1; then ",
-    "b64=$(base64 < \"$p\" | tr -d '\\r\\n'); ",
-    "rem=$((rem - sz)); ",
-    "printf 'sha256:%s\\t%s\\t%s\\n' \"$h\" \"$p\" \"$b64\"; ",
-    "else ",
-    "printf 'sha256:%s\\t%s\\n' \"$h\" \"$p\"; ",
-    "fi; ",
-    "done"
-);
-
-const MULTI_SHARD_HASH_SCRIPT_BODY: &str = concat!(
-    "rem=262144; ",
-    "for p in \"$@\"; do ",
-    "if [ ! -e \"$p\" ] && [ ! -L \"$p\" ]; then continue; fi; ",
-    "if [ ! -f \"$p\" ] || [ -L \"$p\" ] || [ ! -r \"$p\" ]; then ",
-    "printf 'non-regular or unreadable artifact: %s\\n' \"$p\" >&2; exit 1; ",
-    "fi; ",
-    "if command -v sha256sum >/dev/null 2>&1; then ",
-    "h=$(sha256sum -- \"$p\" | awk '{print $1}'); ",
-    "elif command -v shasum >/dev/null 2>&1; then ",
-    "h=$(shasum -a 256 -- \"$p\" | awk '{print $1}'); ",
-    "else ",
-    "h=$(openssl dgst -sha256 \"$p\" | awk '{print $NF}'); ",
-    "fi; ",
-    "sz=$(wc -c < \"$p\" | tr -d '[:space:]'); ",
-    "if [ \"$sz\" -le \"$rem\" ] && command -v base64 >/dev/null 2>&1; then ",
-    "b64=$(base64 < \"$p\" | tr -d '\\r\\n'); ",
-    "rem=$((rem - sz)); ",
-    "printf 'sha256:%s\\t%s\\t%s\\n' \"$h\" \"$p\" \"$b64\"; ",
-    "else ",
-    "printf 'sha256:%s\\t%s\\n' \"$h\" \"$p\"; ",
-    "fi; ",
-    "done"
-);
-
 pub(crate) fn is_hash_artifacts_key(k: &str) -> bool {
     k == KEY_HASH_ARTIFACTS || k.starts_with("hash-artifacts-")
 }
@@ -268,6 +223,7 @@ pub(crate) fn hash_artifacts_specs(
     args: &OffloadRunArguments,
     instance: &str,
     reserve_op: Option<&str>,
+    durable_capture: bool,
 ) -> Vec<ChildSpec> {
     let Ok(declared) = normalize_declared_artifacts(&args.artifacts) else {
         return Vec::new();
@@ -288,10 +244,11 @@ pub(crate) fn hash_artifacts_specs(
         return Vec::new();
     }
     let multi = distinct_machines.len() > 1;
-    let script_body = if multi {
-        MULTI_SHARD_HASH_SCRIPT_BODY
-    } else {
-        HASH_SCRIPT_BODY
+    let script_body = match (durable_capture, multi) {
+        (true, true) => DIGEST_ONLY_MULTI_SHARD_HASH_SCRIPT_BODY,
+        (true, false) => DIGEST_ONLY_HASH_SCRIPT_BODY,
+        (false, true) => MULTI_SHARD_HASH_SCRIPT_BODY,
+        (false, false) => HASH_SCRIPT_BODY,
     };
     let explicit_checkout = args
         .checkout_dir
@@ -456,42 +413,9 @@ pub(crate) fn collect_verified_artifacts(
             .get("stdout")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        for line in stdout
-            .lines()
-            .map(|l| l.trim_end_matches(['\r', '\n']))
-            .filter(|l| !l.trim().is_empty())
-        {
-            let mut cols = line.split('\t');
-            let Some(digest_raw) = cols.next() else {
-                continue;
-            };
-            let Some(path_raw) = cols.next() else {
-                return Err(ComputeFailure::Effect(format!(
-                    "malformed artifact hash output line {line:?}{released_note}"
-                )));
-            };
-            let b64_raw = cols.next();
-            if cols.next().is_some() {
-                return Err(ComputeFailure::Effect(format!(
-                    "malformed artifact hash output line {line:?}{released_note}"
-                )));
-            }
-            let norm = validate_artifact_path(path_raw).map_err(|msg| {
-                ComputeFailure::Effect(format!(
-                    "unsafe artifact path returned by remote sandbox: {msg}{released_note}"
-                ))
-            })?;
-            if !allowed.contains(norm.as_str()) {
-                return Err(ComputeFailure::Effect(format!(
-                    "remote sandbox returned undeclared artifact {norm:?}{released_note}"
-                )));
-            }
-            let digest = valid_sha256_digest(digest_raw).ok_or_else(|| {
-                ComputeFailure::Effect(format!(
-                    "remote artifact {norm:?} returned invalid SHA-256 digest {digest_raw:?}{released_note}"
-                ))
-            })?;
-            let maybe_b64 = b64_raw.map(str::trim).and_then(|s| {
+        let parsed = parse_hash_stdout(stdout, &allowed, released_note)?;
+        for (norm, digest, b64_raw) in parsed.entries {
+            let maybe_b64 = b64_raw.as_deref().map(str::trim).and_then(|s| {
                 let len = decoded_base64_len(s)?;
                 if inline_bytes_used.saturating_add(len) <= MAX_INLINE_ARTIFACT_BYTES {
                     Some((s.to_owned(), len))

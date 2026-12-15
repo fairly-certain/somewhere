@@ -66,6 +66,18 @@ pub trait OffloadArtifactStore: Send + Sync + fmt::Debug {
         declared_path: &str,
     ) -> Result<Box<dyn OffloadArtifactWriter>, String>;
 
+    /// Opens a private staging writer pinned to an optional `run_scope` (for example the parent
+    /// `offload.run.v1` Operation ID) so concurrent or sequential outputs of one run never evict
+    /// each other before hydration.
+    fn begin_write_for_run(
+        &self,
+        context_id: &str,
+        declared_path: &str,
+        _run_scope: Option<&str>,
+    ) -> Result<Box<dyn OffloadArtifactWriter>, String> {
+        self.begin_write(context_id, declared_path)
+    }
+
     /// Opens a previously committed artefact ONLY when it belongs to `context_id`.
     /// Returns `Ok(None)` when absent or owned by another Context.
     fn open_for_context(

@@ -153,6 +153,20 @@ async fn every_registered_verb_keeps_its_class() {
                 ),
             ]),
         ),
+        (
+            "offload.capture_artifacts.v1",
+            Row::Write(vec![
+                Case::new(json!({
+                    "instance": "local",
+                    "machine": "local/offload-01jbqb3c4d5e6f7g8h9j0k1m2n",
+                    "artifacts": [{
+                        "path": "dist/output.bin",
+                        "sha256": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+                    }]
+                }))
+                .refuses("SW_CAPABILITY_CHILD_ONLY"),
+            ]),
+        ),
     ];
     let decls: Vec<_> = composition
         .registry

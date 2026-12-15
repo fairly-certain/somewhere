@@ -569,24 +569,13 @@ fn compose(
             .map(|i| i.id.clone())
     };
     let primary = config.instances.iter().find_map(|spec| find_id(&spec.id));
-    let offload_artifacts: Arc<dyn sw_compute::OffloadArtifactStore> = Arc::new(
-        offload_artifacts::DiskOffloadArtifactStore::open(
-            paths.state.join("offload-artifacts"),
-            clock.clone(),
-        )
-        .map_err(composition_error)?,
-    );
-    let compute = sw_family_compute::Settings {
-        primary,
-        contract_version: sw_contract::CONTRACT_VERSION,
-        follow: true,
-    };
-    sw_family_compute::register_with_policy_spend_and_artifacts(
+    let offload_artifacts = offload_artifacts::open_and_register_compute(
         &mut composer,
-        compute,
+        &paths.state,
+        clock.clone(),
+        primary,
         compute_allowance_policy(config.placement.allowance.as_ref()),
         daily_spend,
-        Some(offload_artifacts.clone()),
     )
     .map_err(composition_error)?;
     sw_family_claims::register(&mut composer, claim_types.clone(), ticket_snapshots)

@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/contract"
@@ -207,4 +209,102 @@ func TestVerifyRunArtifactsStreamFailsClosedAndPreservesExistingFile(t *testing.
 			}
 		})
 	}
+}
+
+func TestVerifyRunArtifactsRejectsMalformedReceiptsHeadersBinaryErrorsAndFIFOs(t *testing.T) {
+	goodHex := strings.Repeat("a", 64)
+	validID := "art_0123456789abcdef0123456789abcdef"
+
+	t.Run("duplicate-paths", func(t *testing.T) {
+		res := map[string]any{
+			"output_artifacts": []any{
+				map[string]any{"path": "out.bin", "sha256": "sha256:" + goodHex, "artifact_id": validID},
+				map[string]any{"path": "./out.bin", "sha256": "sha256:" + goodHex, "artifact_id": validID},
+			},
+		}
+		_, _, err := verifyRunArtifactsWithFetcher(t.Context(), contract.Operation{Result: &res}, []string{"out.bin"}, t.TempDir(), false, true, nil)
+		if err == nil || !strings.Contains(err.Error(), "SW_RUN_ARTIFACT_INVALID") {
+			t.Fatalf("duplicate path err = %v, want SW_RUN_ARTIFACT_INVALID", err)
+		}
+	})
+
+	for _, bad := range []struct {
+		name  string
+		entry map[string]any
+	}{
+		{"fractional-size", map[string]any{"path": "out.bin", "sha256": "sha256:" + goodHex, "size_bytes": 12.5}},
+		{"negative-size", map[string]any{"path": "out.bin", "sha256": "sha256:" + goodHex, "size_bytes": float64(-1)}},
+		{"overflow-size", map[string]any{"path": "out.bin", "sha256": "sha256:" + goodHex, "size_bytes": float64(1 << 60)}},
+		{"bad-artifact-id", map[string]any{"path": "out.bin", "sha256": "sha256:" + goodHex, "artifact_id": "not-an-id"}},
+	} {
+		t.Run(bad.name, func(t *testing.T) {
+			res := map[string]any{"output_artifacts": []any{bad.entry}}
+			_, _, err := verifyRunArtifactsWithFetcher(t.Context(), contract.Operation{Result: &res}, []string{"out.bin"}, t.TempDir(), false, true, nil)
+			if err == nil || !strings.Contains(err.Error(), "SW_RUN_ARTIFACT_INVALID") {
+				t.Fatalf("%s err = %v, want SW_RUN_ARTIFACT_INVALID", bad.name, err)
+			}
+		})
+	}
+
+	t.Run("conflicting-digest-header-and-clean-binary-error", func(t *testing.T) {
+		binarySentinel := "SECRET_BINARY_ERROR_SENTINEL"
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasSuffix(r.URL.Path, "1111") {
+				w.Header().Set("X-Sw-Artifact-Sha256", "sha256:"+strings.Repeat("b", 64))
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte("ok"))
+				return
+			}
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte("\x00\xff" + binarySentinel))
+		}))
+		defer srv.Close()
+		client := testDaemonClientForServer(t, srv, "work")
+
+		_, err := client.openOffloadArtifact(t.Context(), "art_0123456789abcdef0123456789ab1111", goodHex)
+		if err == nil || !strings.Contains(err.Error(), "SW_RUN_ARTIFACT_DIGEST") {
+			t.Fatalf("conflicting header err = %v, want SW_RUN_ARTIFACT_DIGEST", err)
+		}
+		_, err = client.openOffloadArtifact(t.Context(), validID, goodHex)
+		if err == nil || !strings.Contains(err.Error(), "SW_RUN_ARTIFACT_MISSING") {
+			t.Fatalf("binary 500 err = %v, want SW_RUN_ARTIFACT_MISSING", err)
+		}
+		if strings.Contains(err.Error(), binarySentinel) {
+			t.Fatalf("binary error body leaked into diagnostic: %v", err)
+		}
+	})
+
+	t.Run("fifo-nonblocking-and-post-rename-sync-failure", func(t *testing.T) {
+		dest := t.TempDir()
+		fifoPath := filepath.Join(dest, "named.fifo")
+		if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
+			t.Skipf("mkfifo unsupported: %v", err)
+		}
+		root, err := os.OpenRoot(dest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = root.Close() }()
+		err = readVerifiedArtifactInRoot(root, "named.fifo", false, "")
+		if err == nil || !strings.Contains(err.Error(), "SW_RUN_ARTIFACT_UNDECLARED") {
+			t.Fatalf("fifo err = %v, want SW_RUN_ARTIFACT_UNDECLARED", err)
+		}
+
+		// Inject post-rename directory sync failure.
+		prevSync := syncArtifactDirFn
+		syncArtifactDirFn = func(_ *os.Root, _ string) error { return errors.New("injected eio") }
+		t.Cleanup(func() { syncArtifactDirFn = prevSync })
+
+		payload := []byte("verified-bytes")
+		sum := sha256.Sum256(payload)
+		rec := reportedArtifactRecord{
+			sha256Hex: hex.EncodeToString(sum[:]),
+			sizeBytes: int64(len(payload)),
+			hasSize:   true,
+		}
+		err = materializeStreamedArtifactInRoot(root, "synced.bin", rec, bytes.NewReader(payload))
+		if err == nil || !strings.Contains(err.Error(), "SW_RUN_ARTIFACT_SYNC") {
+			t.Fatalf("sync failure err = %v, want SW_RUN_ARTIFACT_SYNC", err)
+		}
+	})
 }

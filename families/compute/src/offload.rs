@@ -361,7 +361,12 @@ impl Verb for OffloadRun {
                 .iter()
                 .filter(|c| is_capture_artifacts_key(c.key.as_str()))
                 .collect();
-            merge_captured_artifacts(&mut verified, &capture_children, released)?;
+            merge_captured_artifacts(
+                &mut verified,
+                &capture_children,
+                self.family.artifact_store.is_some(),
+                released,
+            )?;
             verified
         } else {
             Vec::new()

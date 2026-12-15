@@ -109,11 +109,15 @@ func (c daemonClient) readEvidenceObject(ctx context.Context, ref string) (map[s
 
 // openOffloadArtifact opens a streaming reader for one durable offload artefact
 // stored on the daemon under `/v1/offload/artifacts/{id}` scoped to the active Context.
-func (c daemonClient) openOffloadArtifact(ctx context.Context, artifactID string) (io.ReadCloser, error) {
+func (c daemonClient) openOffloadArtifact(ctx context.Context, artifactID, expectedSHA256Hex string) (io.ReadCloser, error) {
 	if c.http == nil {
 		return nil, clierror.New("SW_DAEMON_UNAVAILABLE", "swd client is not initialized")
 	}
-	path := "/v1/offload/artifacts/" + url.PathEscape(strings.TrimSpace(artifactID))
+	cleanID := strings.TrimSpace(artifactID)
+	if !isValidOffloadArtifactID(cleanID) {
+		return nil, clierror.New("SW_RUN_ARTIFACT_INVALID", "invalid offload artifact identifier")
+	}
+	path := "/v1/offload/artifacts/" + url.PathEscape(cleanID)
 	response, err := c.sendWithParent(ctx, ctx, http.MethodGet, path, nil)
 	if err != nil {
 		return nil, err
@@ -124,7 +128,14 @@ func (c daemonClient) openOffloadArtifact(ctx context.Context, artifactID string
 		if refused, ok := decodeDaemonRefusal(response.StatusCode, "", data, response.Header); ok {
 			return nil, &refused
 		}
-		return nil, clierror.New("SW_RUN_ARTIFACT_MISSING", fmt.Sprintf("swd answered GET %s with %d: %s", path, response.StatusCode, strings.TrimSpace(string(data))))
+		return nil, clierror.New("SW_RUN_ARTIFACT_MISSING", fmt.Sprintf("swd answered GET %s with HTTP %d", path, response.StatusCode))
+	}
+	if hdr := strings.TrimSpace(response.Header.Get("X-Sw-Artifact-Sha256")); hdr != "" {
+		cleanHdr := strings.ToLower(strings.TrimPrefix(hdr, "sha256:"))
+		if !isValidSHA256Hex(cleanHdr) || (expectedSHA256Hex != "" && cleanHdr != expectedSHA256Hex) {
+			_ = response.Body.Close()
+			return nil, clierror.New("SW_RUN_ARTIFACT_DIGEST", fmt.Sprintf("artifact %s response digest header conflicts with expected SHA-256", cleanID))
+		}
 	}
 	return response.Body, nil
 }

@@ -157,27 +157,29 @@ pub fn app(transport: Transport, owner: Owner) -> Router {
         .beside(transport.clone());
     let acp = crate::acp::Acp::new(transport.daemon.clone(), "swd", info.build.clone())
         .with_allowed_contexts(allowed.clone());
-    let fast = crate::fast::router(transport.daemon.clone(), transport.fast.clone());
-    let preview = crate::preview::router(transport.daemon.clone(), transport.preview_urls.clone());
-    let devices = crate::devices::router(transport.daemon.clone(), transport.device_seats.clone());
-    let host_tailscale =
-        crate::host_tailscale::router(transport.daemon.clone(), transport.host_tailscale.clone());
-    let ui = crate::ui::socket_router(transport.daemon.clone());
-    let clients = crate::client_devices::router(
-        transport.daemon.clone(),
-        transport.client_devices(),
-        transport.device_seats.clone(),
-    );
-    let offload_artifacts = crate::offload_artifacts::router(transport.offload_artifacts.clone());
+    let fast = crate::fast::router(transport.daemon.clone(), transport.fast.clone())
+        .merge(crate::preview::router(
+            transport.daemon.clone(),
+            transport.preview_urls.clone(),
+        ))
+        .merge(crate::devices::router(
+            transport.daemon.clone(),
+            transport.device_seats.clone(),
+        ))
+        .merge(crate::host_tailscale::router(
+            transport.daemon.clone(),
+            transport.host_tailscale.clone(),
+        ))
+        .merge(crate::client_devices::router(
+            transport.daemon.clone(),
+            transport.client_devices(),
+            transport.device_seats.clone(),
+        ))
+        .merge(crate::offload_artifacts::from_transport(&transport))
+        .merge(crate::ui::socket_router(transport.daemon.clone()));
     let app = routes::router(transport)
         .merge(crate::mcp::router(Arc::new(mcp)))
         .merge(fast)
-        .merge(preview)
-        .merge(devices)
-        .merge(host_tailscale)
-        .merge(clients)
-        .merge(offload_artifacts)
-        .merge(ui)
         .merge(crate::acp::router(Arc::new(acp)))
         .fallback(unknown_route);
     crate::context::apply_layer(app, allowed)

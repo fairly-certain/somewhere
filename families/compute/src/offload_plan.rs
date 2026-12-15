@@ -7,8 +7,8 @@ use sw_kernel_types::{CapabilityName, ChildSpec, Dispatched, IntentKey, Planned,
 use crate::advise_types::{AdviseMode, infer_default_memory_mib};
 use crate::allowance::DEFAULT_LEASE_MINUTES;
 use crate::offload::{OffloadRunArguments, sanitize_command_argv};
-use crate::offload_artifacts::{execs_succeeded_zero, hash_artifacts_specs, resolve_exec_cwd};
-use crate::offload_capture::capture_artifacts_specs;
+use crate::offload_artifacts::resolve_exec_cwd;
+use crate::offload_artifacts_hash::plan_post_exec_artifacts;
 use crate::offload_machines::{add_reported_ephemerals, ephemeral_machine_stem};
 
 pub(crate) const KEY_ADVISE: &str = "advise";
@@ -427,25 +427,26 @@ pub(crate) fn plan_offload_with_capture(
                 .or_else(|| advise_done.output.get("instance").and_then(Value::as_str))
                 .unwrap_or("local");
             let execs = exec_specs(&args, instance, None);
-            let mut wait_for: Vec<IntentKey> = execs.iter().filter_map(|s| s.key.clone()).collect();
+            let ekeys: Vec<IntentKey> = execs.iter().filter_map(|s| s.key.clone()).collect();
+            let mut wait_for = ekeys.clone();
             children.extend(execs);
-            if !args.artifacts.is_empty() && execs_succeeded_zero(dispatched, &wait_for) {
-                let hashes = hash_artifacts_specs(&args, instance, None);
-                let hkeys: Vec<IntentKey> = hashes.iter().filter_map(|s| s.key.clone()).collect();
-                wait_for.extend(hkeys.iter().cloned());
-                children.extend(hashes);
-                let all_hashes_settled = hkeys.iter().all(|hk| {
-                    find_dispatched(dispatched, hk.as_str()).is_some_and(|d| d.settled.is_some())
-                });
-                if all_hashes_settled && durable_capture {
-                    let captures = capture_artifacts_specs(&args, instance, None, dispatched);
-                    wait_for.extend(captures.iter().filter_map(|s| s.key.clone()));
-                    children.extend(captures);
-                }
+            let stages = if args.artifacts.is_empty() { 2 } else { 3 };
+            if let Some(waiting) = plan_post_exec_artifacts(
+                &args,
+                instance,
+                None,
+                dispatched,
+                &ekeys,
+                durable_capture,
+                stages,
+                &mut children,
+                &mut wait_for,
+            ) {
+                return waiting;
             }
             return Planned {
                 children,
-                stages: Some(if args.artifacts.is_empty() { 2 } else { 3 }),
+                stages: Some(stages),
                 wait_for,
             };
         }
@@ -575,42 +576,18 @@ pub(crate) fn plan_offload_with_capture(
                 wait_for: handled_wait_for,
             };
         }
-        if !args.artifacts.is_empty() && execs_succeeded_zero(dispatched, &ekeys) {
-            let hashes = hash_artifacts_specs(&args, &instance, Some(&reserve_op));
-            let hkeys: Vec<IntentKey> = hashes.iter().filter_map(|s| s.key.clone()).collect();
-            children.extend(hashes);
-            handled_wait_for.extend(hkeys.iter().cloned());
-            let all_hashes_settled = hkeys.iter().all(|hk| {
-                find_dispatched(dispatched, hk.as_str()).is_some_and(|d| d.settled.is_some())
-            });
-            if !all_hashes_settled {
-                return Planned {
-                    children,
-                    stages: Some(total_stages),
-                    wait_for: handled_wait_for,
-                };
-            }
-            if durable_capture {
-                let captures =
-                    capture_artifacts_specs(&args, &instance, Some(&reserve_op), dispatched);
-                if !captures.is_empty() {
-                    let cap_keys: Vec<IntentKey> =
-                        captures.iter().filter_map(|s| s.key.clone()).collect();
-                    children.extend(captures);
-                    handled_wait_for.extend(cap_keys.iter().cloned());
-                    let all_captures_settled = cap_keys.iter().all(|ck| {
-                        find_dispatched(dispatched, ck.as_str())
-                            .is_some_and(|d| d.settled.is_some())
-                    });
-                    if !all_captures_settled {
-                        return Planned {
-                            children,
-                            stages: Some(total_stages),
-                            wait_for: handled_wait_for,
-                        };
-                    }
-                }
-            }
+        if let Some(waiting) = plan_post_exec_artifacts(
+            &args,
+            &instance,
+            Some(&reserve_op),
+            dispatched,
+            &ekeys,
+            durable_capture,
+            total_stages,
+            &mut children,
+            &mut handled_wait_for,
+        ) {
+            return waiting;
         }
     }
 

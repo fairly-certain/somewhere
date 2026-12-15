@@ -10,9 +10,25 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/clierror"
 )
+
+// syncArtifactDirFn syncs an artifact's parent directory inside *os.Root after atomic rename.
+// Tests may override this seam to exercise post-rename directory sync failure reporting.
+var syncArtifactDirFn = func(root *os.Root, parentRel string) error {
+	target := parentRel
+	if target == "" {
+		target = "."
+	}
+	dir, err := root.Open(target)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = dir.Close() }()
+	return dir.Sync()
+}
 
 // checkArtifactPathComponentsNoSymlinks walks every existing component of rel
 // under absBase with os.Lstat and fails closed on any symlinked parent or target,
@@ -103,6 +119,9 @@ func materializeVerifiedArtifactInRoot(root *os.Root, rel string, rec reportedAr
 		return clierror.New("SW_RUN_ARTIFACT_MISSING", fmt.Sprintf("failed committing verified artifact %q: %v", rel, err)).WithCause(err)
 	}
 	cleanupTmp = false
+	if err := syncArtifactDirFn(root, parentRel); err != nil {
+		return clierror.New("SW_RUN_ARTIFACT_SYNC", fmt.Sprintf("artifact %q was renamed into place but parent directory sync failed; inspect before retrying: %v", rel, err)).WithCause(err)
+	}
 	return nil
 }
 
@@ -175,14 +194,17 @@ func materializeStreamedArtifactInRoot(root *os.Root, rel string, rec reportedAr
 		return clierror.New("SW_RUN_ARTIFACT_MISSING", fmt.Sprintf("failed committing verified artifact %q: %v", rel, err)).WithCause(err)
 	}
 	cleanupTmp = false
+	if err := syncArtifactDirFn(root, parentRel); err != nil {
+		return clierror.New("SW_RUN_ARTIFACT_SYNC", fmt.Sprintf("artifact %q was renamed into place but parent directory sync failed; inspect before retrying: %v", rel, err)).WithCause(err)
+	}
 	return nil
 }
 
 // readVerifiedArtifactInRoot opens and hashes a declared artifact strictly within *os.Root
-// using bounded streaming I/O.
+// using nonblocking open (so FIFOs never hang waiting for a writer) and bounded streaming I/O.
 func readVerifiedArtifactInRoot(root *os.Root, rel string, hasRec bool, wantHex string) error {
 	relNative := filepath.FromSlash(rel)
-	f, err := root.Open(relNative)
+	f, err := root.OpenFile(relNative, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return clierror.New("SW_RUN_ARTIFACT_MISSING", fmt.Sprintf("declared artifact %q could not be read: %v", rel, err)).WithCause(err)
 	}

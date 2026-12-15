@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path"
 	"path/filepath"
@@ -345,7 +347,54 @@ type reportedArtifactRecord struct {
 	hasSize       bool
 }
 
-type artifactStreamFetcher func(ctx context.Context, artifactID string) (io.ReadCloser, error)
+type artifactStreamFetcher func(ctx context.Context, artifactID, expectedSHA256Hex string) (io.ReadCloser, error)
+
+func isValidOffloadArtifactID(raw string) bool {
+	if len(raw) != 36 || !strings.HasPrefix(raw, "art_") {
+		return false
+	}
+	for _, b := range []byte(raw[4:]) {
+		if (b < '0' || b > '9') && (b < 'a' || b > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+func parseStrictArtifactSize(raw any) (int64, error) {
+	switch v := raw.(type) {
+	case int:
+		if v < 0 {
+			return 0, fmt.Errorf("negative artifact size_bytes %d", v)
+		}
+		return int64(v), nil
+	case int64:
+		if v < 0 {
+			return 0, fmt.Errorf("negative artifact size_bytes %d", v)
+		}
+		return v, nil
+	case uint64:
+		if v > math.MaxInt64 {
+			return 0, fmt.Errorf("overflowing artifact size_bytes %d", v)
+		}
+		return int64(v), nil
+	case json.Number:
+		n, err := v.Int64()
+		if err != nil || n < 0 {
+			return 0, fmt.Errorf("invalid artifact size_bytes %q", v.String())
+		}
+		return n, nil
+	case float64:
+		// Max exact IEEE-754 float64 integer is 2^53.
+		const maxExactFloatInt = float64(1 << 53)
+		if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 || v > maxExactFloatInt || math.Trunc(v) != v {
+			return 0, fmt.Errorf("invalid non-integral or out-of-range artifact size_bytes %v", v)
+		}
+		return int64(v), nil
+	default:
+		return 0, fmt.Errorf("malformed artifact size_bytes type %T", raw)
+	}
+}
 
 // verifyRunArtifacts enforces fail-closed artifact verification:
 //   - If declared is empty and the daemon reported any artifact paths, fails closed.
@@ -398,21 +447,36 @@ func verifyRunArtifactsWithFetcher(ctx context.Context, settled contract.Operati
 				if !allowed[norm] {
 					return nil, nil, clierror.New("SW_RUN_ARTIFACT_UNDECLARED", fmt.Sprintf("artifact %q was not declared in workload artifacts", rel))
 				}
+				if _, dup := reported[norm]; dup {
+					return nil, nil, clierror.New("SW_RUN_ARTIFACT_INVALID", fmt.Sprintf("daemon returned duplicate artifact entry for %q", norm))
+				}
 				wantRaw, _ := m["sha256"].(string)
 				cleanWant := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(wantRaw), "sha256:"))
 				if !isValidSHA256Hex(cleanWant) {
 					return nil, nil, clierror.New("SW_RUN_ARTIFACT_DIGEST", fmt.Sprintf("artifact %q is missing a valid SHA-256 digest", rel))
 				}
 				rec := reportedArtifactRecord{sha256Hex: cleanWant}
-				if b64, hasB64 := m["content_base64"].(string); hasB64 {
+				if b64Val, present := m["content_base64"]; present && b64Val != nil {
+					b64, ok := b64Val.(string)
+					if !ok {
+						return nil, nil, clierror.New("SW_RUN_ARTIFACT_INVALID", fmt.Sprintf("artifact %q has non-string content_base64", rel))
+					}
 					rec.contentBase64 = b64
 					rec.hasContent = true
 				}
-				if id, hasID := m["artifact_id"].(string); hasID && strings.TrimSpace(id) != "" {
+				if idVal, present := m["artifact_id"]; present && idVal != nil {
+					id, ok := idVal.(string)
+					if !ok || !isValidOffloadArtifactID(strings.TrimSpace(id)) {
+						return nil, nil, clierror.New("SW_RUN_ARTIFACT_INVALID", fmt.Sprintf("artifact %q has invalid artifact_id", rel))
+					}
 					rec.artifactID = strings.TrimSpace(id)
 				}
-				if sz, hasSz := jsonNumber(m["size_bytes"]); hasSz && sz >= 0 {
-					rec.sizeBytes = int64(sz)
+				if szVal, present := m["size_bytes"]; present && szVal != nil {
+					sz, err := parseStrictArtifactSize(szVal)
+					if err != nil {
+						return nil, nil, clierror.New("SW_RUN_ARTIFACT_INVALID", fmt.Sprintf("artifact %q: %v", rel, err))
+					}
+					rec.sizeBytes = sz
 					rec.hasSize = true
 				}
 				reported[norm] = rec
@@ -465,7 +529,7 @@ func verifyRunArtifactsWithFetcher(ctx context.Context, settled contract.Operati
 			continue
 		}
 		if !localInplace && rec.artifactID != "" && fetch != nil {
-			stream, err := fetch(ctx, rec.artifactID)
+			stream, err := fetch(ctx, rec.artifactID, rec.sha256Hex)
 			if err != nil {
 				return nil, nil, err
 			}

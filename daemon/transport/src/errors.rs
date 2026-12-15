@@ -107,6 +107,10 @@ pub const HINTS: &[Hint] = &[
         "Send it as yourself, or as the run with the --delegation sw agent grant printed.",
     ),
     hint(
+        "SW_ARTIFACT_UNKNOWN",
+        "Check the offload run's artifact_id and active Context, or rerun the offload if the artefact expired.",
+    ),
+    hint(
         "SW_DAEMON_ERROR",
         "Retry the same call with the same key; if it fails again, the daemon View names the log to report it from.",
     ),

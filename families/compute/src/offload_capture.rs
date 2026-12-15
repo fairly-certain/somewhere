@@ -26,9 +26,12 @@ use crate::Family;
 use crate::failure::ComputeFailure;
 use crate::offload::OffloadRunArguments;
 use crate::offload_artifacts::{
-    OffloadArtifact, artifact_base_dir, decoded_base64_len, normalize_declared_artifacts,
-    valid_sha256_digest, validate_artifact_path, validate_checkout_dir,
+    MAX_INLINE_ARTIFACT_BYTES, OffloadArtifact, artifact_base_dir, decoded_base64_len,
+    normalize_declared_artifacts, valid_sha256_digest, validate_artifact_path,
+    validate_checkout_dir,
 };
+use crate::offload_artifacts_hash::parse_hash_stdout;
+use crate::offload_capture_bind::verify_parent_binding;
 use crate::offload_plan::{KEY_HASH_ARTIFACTS, cap, find_dispatched, key, target_machines};
 use crate::reason;
 
@@ -198,6 +201,7 @@ impl Verb for OffloadCaptureArtifacts {
         args: OffloadCaptureArtifactsArguments,
         call: EffectCall<'_>,
     ) -> Result<Ran<OffloadCaptureArtifactsOutput>, ComputeFailure> {
+        let parent_id = verify_parent_binding(&self.family, &args, &call).await?;
         let Some(store) = self.family.artifact_store.clone() else {
             return Err(ComputeFailure::Effect(
                 "durable offload artifact store is not configured on this daemon".into(),
@@ -224,6 +228,7 @@ impl Verb for OffloadCaptureArtifacts {
             None,
         );
         let context_id = call.context.as_str();
+        let run_scope = parent_id.to_string();
         let mut captured = Vec::with_capacity(args.artifacts.len());
 
         for item in &args.artifacts {
@@ -234,9 +239,11 @@ impl Verb for OffloadCaptureArtifacts {
                 args.cwd.as_deref(),
                 &norm,
             );
-            let mut writer = store.begin_write(context_id, &norm).map_err(|e| {
-                ComputeFailure::Effect(format!("stage offload artifact {norm:?}: {e}"))
-            })?;
+            let mut writer = store
+                .begin_write_for_run(context_id, &norm, Some(&run_scope))
+                .map_err(|e| {
+                    ComputeFailure::Effect(format!("stage offload artifact {norm:?}: {e}"))
+                })?;
 
             let reply = download_file_streaming(
                 transfer.as_ref(),
@@ -331,7 +338,8 @@ pub(crate) fn capture_artifacts_specs(
     }
     let multi = distinct_machines.len() > 1;
     let mut seen_paths = BTreeSet::new();
-    let mut per_machine: Vec<(String, Vec<CaptureArtifactTarget>)> = Vec::new();
+    let mut inline_bytes_used: usize = 0;
+    let mut per_machine: Vec<(String, Option<String>, Vec<CaptureArtifactTarget>)> = Vec::new();
 
     for (idx, machine) in distinct_machines.into_iter().enumerate() {
         let hash_key = if multi {
@@ -359,35 +367,19 @@ pub(crate) fn capture_artifacts_specs(
             .get("stdout")
             .and_then(Value::as_str)
             .unwrap_or_default();
+        let Ok(parsed) = parse_hash_stdout(stdout, &allowed, "") else {
+            continue;
+        };
+        let resolved_root = parsed.resolved_root.or_else(|| args.checkout_dir.clone());
         let mut targets = Vec::new();
-        for line in stdout
-            .lines()
-            .map(|l| l.trim_end_matches(['\r', '\n']))
-            .filter(|l| !l.trim().is_empty())
-        {
-            let mut cols = line.split('\t');
-            let Some(digest_raw) = cols.next() else {
-                continue;
-            };
-            let Some(path_raw) = cols.next() else {
-                continue;
-            };
-            let b64_raw = cols.next();
-            if cols.next().is_some() {
+        for (norm, digest, b64_raw) in parsed.entries {
+            if let Some(len) = b64_raw.as_deref().and_then(decoded_base64_len)
+                && inline_bytes_used.saturating_add(len) <= MAX_INLINE_ARTIFACT_BYTES
+            {
+                inline_bytes_used += len;
+                seen_paths.insert(norm);
                 continue;
             }
-            if b64_raw.is_some_and(|s| decoded_base64_len(s).is_some()) {
-                continue;
-            }
-            let Ok(norm) = validate_artifact_path(path_raw) else {
-                continue;
-            };
-            if !allowed.contains(norm.as_str()) {
-                continue;
-            }
-            let Some(digest) = valid_sha256_digest(digest_raw) else {
-                continue;
-            };
             if seen_paths.insert(norm.clone()) {
                 targets.push(CaptureArtifactTarget {
                     path: norm,
@@ -396,7 +388,7 @@ pub(crate) fn capture_artifacts_specs(
             }
         }
         if !targets.is_empty() {
-            per_machine.push((machine, targets));
+            per_machine.push((machine, resolved_root, targets));
         }
     }
 
@@ -404,7 +396,7 @@ pub(crate) fn capture_artifacts_specs(
     per_machine
         .into_iter()
         .enumerate()
-        .map(|(idx, (machine, targets))| {
+        .map(|(idx, (machine, resolved_root, targets))| {
             let step_key = if multi_cap {
                 format!("{KEY_CAPTURE_ARTIFACTS}-{idx}")
             } else {
@@ -413,7 +405,7 @@ pub(crate) fn capture_artifacts_specs(
             let mut map = Map::new();
             map.insert("instance".into(), json!(instance));
             map.insert("machine".into(), json!(machine));
-            if let Some(dir) = &args.checkout_dir {
+            if let Some(dir) = &resolved_root {
                 map.insert("checkout_dir".into(), json!(dir));
             }
             if let Some(cwd) = &args.cwd {
@@ -434,13 +426,14 @@ pub(crate) fn capture_artifacts_specs(
 
 /// Merges durably captured artefact receipts from `capture-artifacts*` children into
 /// `artifacts`, failing closed if any capture child failed, returned an invalid or conflicting
-/// record, or omitted a large non-inlined artefact.
+/// record, or omitted a non-inlined artefact when `require_durable` is true.
 pub(crate) fn merge_captured_artifacts(
     artifacts: &mut [OffloadArtifact],
     capture_children: &[&ChildOutcome],
+    require_durable: bool,
     released: bool,
 ) -> Result<(), ComputeFailure> {
-    if capture_children.is_empty() {
+    if capture_children.is_empty() && !require_durable {
         return Ok(());
     }
     let released_note = if released {
@@ -524,4 +517,64 @@ pub(crate) fn merge_captured_artifacts(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ok_hash_dispatched(step_key: &str, stdout: &str) -> Dispatched {
+        let mut output = Map::new();
+        output.insert("status".into(), json!(0));
+        output.insert("stdout".into(), json!(stdout));
+        Dispatched {
+            key: key(step_key).expect("key"),
+            operation: None,
+            settled: Some(TerminalKind::Succeeded),
+            output,
+        }
+    }
+
+    #[test]
+    fn capture_specs_use_resolved_hash_root_and_account_multi_shard_inline_budget() {
+        let sha_a = format!("sha256:{}", "a".repeat(64));
+        let sha_b = format!("sha256:{}", "b".repeat(64));
+        let args = OffloadRunArguments {
+            command: vec!["cargo".into(), "test".into()],
+            cwd: Some("repo/packages/api".into()),
+            shards: Some(2),
+            artifacts: vec!["dist/a.bin".into(), "dist/b.bin".into()],
+            ..Default::default()
+        };
+        // Two 200 KiB inline base64 payloads exceed the global 256 KiB inline cap on shard 1.
+        let b64_200k = "A".repeat((200 * 1024 / 3) * 4);
+        let dispatched = vec![
+            ok_hash_dispatched(
+                "hash-artifacts-0",
+                &format!("__sw_root__\t/home/dev/repo\n{sha_a}\tdist/a.bin\t{b64_200k}\n"),
+            ),
+            ok_hash_dispatched(
+                "hash-artifacts-1",
+                &format!("__sw_root__\t/home/dev/repo\n{sha_b}\tdist/b.bin\t{b64_200k}\n"),
+            ),
+        ];
+        let specs = capture_artifacts_specs(&args, "exe-eu", Some("op_01abc"), &dispatched);
+        assert_eq!(
+            specs.len(),
+            1,
+            "second 200 KiB shard artifact must be scheduled for capture"
+        );
+        assert_eq!(specs[0].arguments["checkout_dir"], "/home/dev/repo");
+        assert_eq!(specs[0].arguments["artifacts"][0]["path"], "dist/b.bin");
+
+        // Empty capture_children MUST fail closed when require_durable == true!
+        let mut missing_durable = vec![OffloadArtifact {
+            path: "dist/b.bin".into(),
+            sha256: sha_b,
+            size_bytes: None,
+            artifact_id: None,
+            content_base64: None,
+        }];
+        assert!(merge_captured_artifacts(&mut missing_durable, &[], true, true).is_err());
+    }
 }

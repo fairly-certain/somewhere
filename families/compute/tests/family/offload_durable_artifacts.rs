@@ -368,7 +368,7 @@ async fn large_offload_artifact_survives_ephemeral_sandbox_deletion_with_verifie
     let deleted = Arc::new(AtomicBool::new(false));
     let events = Arc::new(Mutex::new(Vec::<String>::new()));
     let mut initial_files = BTreeMap::new();
-    initial_files.insert("dist/large.bin".to_owned(), payload.clone());
+    initial_files.insert("/home/dev/repo/dist/large.bin".to_owned(), payload.clone());
     let transfer = Arc::new(EphemeralSandboxTransfer {
         files: Mutex::new(initial_files),
         deleted: deleted.clone(),
@@ -485,6 +485,12 @@ async fn large_offload_artifact_survives_ephemeral_sandbox_deletion_with_verifie
                 .filter_map(|v| v.as_str().map(str::to_owned))
                 .collect();
             let is_hash = argv.iter().any(|a| a == "sw-offload-hash");
+            if is_hash {
+                assert!(
+                    !argv.iter().any(|a| a.contains("base64")),
+                    "durable capture must use digest-only hash script without base64: {argv:?}"
+                );
+            }
             self.events
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -494,10 +500,11 @@ async fn large_offload_artifact_survives_ephemeral_sandbox_deletion_with_verifie
                 let mut output = Map::new();
                 output.insert("status".into(), json!(0));
                 if is_hash {
-                    // > 256 KiB artefact emits digest + path WITHOUT inline base64 column.
                     output.insert(
                         "stdout".into(),
-                        json!(format!("{digest}\tdist/large.bin\n")),
+                        json!(format!(
+                            "__sw_root__\t/home/dev/repo\n{digest}\tdist/large.bin\n"
+                        )),
                     );
                 }
                 Ok(Receipt {
@@ -718,6 +725,49 @@ async fn large_offload_artifact_survives_ephemeral_sandbox_deletion_with_verifie
     opened.file.read_to_end(&mut read_back).expect("read");
     assert_eq!(read_back, payload);
     assert_eq!(opened.sha256, expected_hex);
+
+    // Distinctive sentinel slice from payload MUST NOT appear in SQLite store bytes!
+    let sentinel = &payload[0..32];
+    let db_bytes = std::fs::read(dir.path().join("store.db")).expect("read store.db");
+    assert!(
+        !db_bytes.windows(sentinel.len()).any(|w| w == sentinel),
+        "raw artifact payload bytes must never be stored in SQLite"
+    );
+
+    // Manually forged capture child targeting an unrelated machine under the offload parent
+    // MUST fail BEFORE touching the provider (zero extra capture events).
+    let events_before = events.lock().unwrap_or_else(PoisonError::into_inner).len();
+    let mut forged = person_intent(
+        "forged-capture",
+        sw_family_compute::OFFLOAD_CAPTURE_ARTIFACTS,
+        json!({
+            "instance": "exe-eu",
+            "machine": "exe-eu/unrelated-sandbox",
+            "checkout_dir": "/home/dev/repo",
+            "artifacts": [{
+                "path": "dist/large.bin",
+                "sha256": expected_digest,
+            }],
+        }),
+    );
+    forged.parent = Some(op);
+    if let Ok(sw_kernel::Submitted::Accepted {
+        operation: forged_op,
+        ..
+    }) = daemon.submit(forged).await
+    {
+        let forged_done = settled(&daemon, forged_op).await;
+        assert_ne!(
+            forged_done.state,
+            OperationState::Settled(Terminal::Succeeded),
+            "forged capture child must not succeed"
+        );
+    }
+    assert_eq!(
+        events.lock().unwrap_or_else(PoisonError::into_inner).len(),
+        events_before,
+        "forged capture child must be refused before any provider call"
+    );
 
     daemon.stop();
     let _ = thread.join();
