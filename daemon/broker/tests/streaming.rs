@@ -308,6 +308,20 @@ impl Rig {
             .expect("broker message");
     }
 
+    async fn wait_for_log(&self, wanted: impl Fn(&[FromBroker]) -> bool) {
+        let mut heard = self.heard.clone();
+        heard
+            .wait_for(|_| {
+                let log = self
+                    .from_broker
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                wanted(&log)
+            })
+            .await
+            .expect("broker log condition");
+    }
+
     fn used_events(&self) -> Vec<FromBroker> {
         self.from_broker
             .lock()
@@ -796,9 +810,8 @@ async fn enforces_per_principal_concurrency_cap_and_idle_timeout() {
     drop(r2);
     drop(_d1);
     drop(_d2);
-    rig.wait_for(|_| {
-        rig.used_events()
-            .iter()
+    rig.wait_for_log(|log| {
+        log.iter()
             .filter(|m| {
                 matches!(
                     m,
