@@ -13,16 +13,17 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use jiff::Timestamp;
+use jiff::{SignedDuration, Timestamp};
 use sw_kernel::ViewDecl;
 use sw_kernel::replica::ReplicaFold;
 use sw_kernel::{Code, EffectError};
 
 use crate::catalogue;
 use crate::client::PeerError;
+use crate::link_state::SyncState;
 use crate::links::Answer;
 use crate::peers::{Peer, failed};
-use crate::replica::{Ask, Replica, reason};
+use crate::replica::{Ask, Position, Replica, reason};
 use crate::store;
 use crate::{Federation, Node};
 
@@ -31,6 +32,11 @@ pub const BYTES: usize = 256 << 10;
 /// The most requests one exchange makes, so one authority with a long log cannot hold its
 /// probe; the next pass reads on.
 const REQUESTS: usize = 64;
+/// Backlog threshold (in log sequence positions) above which a catching-up replica switches
+/// once per exchange to a bounded snapshot instead of replaying tens of thousands of pages.
+pub(crate) const LARGE_LAG_RESNAPSHOT_THRESHOLD: u64 = 65_536;
+/// Maximum elapsed clock time spent in one exchange turn before yielding and rescheduling.
+const EXCHANGE_TURN_BUDGET: SignedDuration = SignedDuration::from_secs(20);
 
 /// Every authority this daemon replicates, and the store that keeps them.
 #[derive(Debug, Default)]
@@ -271,6 +277,11 @@ impl Replicas {
             work.join_next().await.map(|r| r.map_err(|e| e.to_string()))
         {
             tracing::warn!(%origin, %error, "federation.replicas: a replica was not written");
+            if let Ok(mut held) = self.held.lock()
+                && let Some(r) = held.get_mut(origin)
+            {
+                r.mark_save_failed();
+            }
         }
     }
 
@@ -392,6 +403,169 @@ pub struct Exchanged {
     pub last: u64,
     pub snapshots: usize,
     pub pages: usize,
+    pub sync_state: SyncState,
+}
+
+fn peer_error_to_effect(peer: &Peer, error: PeerError) -> EffectError {
+    match error {
+        PeerError::Refused {
+            code,
+            reason,
+            message,
+            ..
+        } => {
+            let parsed_code =
+                serde_json::from_value(serde_json::Value::String(code)).unwrap_or(Code::Failed);
+            let parsed_reason = if reason.is_empty() {
+                crate::peers::reason::SW_PEER_UNREACHABLE
+            } else {
+                sw_kernel::Reason::read(reason)
+            };
+            failed(
+                parsed_code,
+                parsed_reason,
+                format!("{} refused the exchange: {message}", peer.daemon),
+            )
+        }
+        other => unreachable(peer, other),
+    }
+}
+
+fn is_address_fallback_error(error: &PeerError) -> bool {
+    matches!(
+        error,
+        PeerError::Unreachable { .. } | PeerError::NotANode { .. } | PeerError::Timeout { .. }
+    )
+}
+
+/// All distinct candidate addresses for `peer`, in preference order: advertised HTTPS
+/// endpoints followed by its enrolled address.
+pub(crate) fn addresses_of(peer: &Peer) -> Result<Vec<String>, EffectError> {
+    let mut out: Vec<String> = Vec::new();
+    for ep in &peer.endpoints {
+        if let Some(stripped) = ep.strip_prefix("https://") {
+            let trimmed = stripped.trim_end_matches('/').to_owned();
+            if !trimmed.is_empty() && !out.contains(&trimmed) {
+                out.push(trimmed);
+            }
+        }
+    }
+    if let Some(addr) = peer.address.as_deref() {
+        let trimmed = addr.trim_end_matches('/').to_owned();
+        if !trimmed.is_empty() && !out.contains(&trimmed) {
+            out.push(trimmed);
+        }
+    }
+    if out.is_empty() {
+        return Err(failed(
+            Code::Failed,
+            crate::peers::reason::SW_PEER_ADDRESS,
+            format!("{} has no tailnet address or endpoint", peer.daemon),
+        ));
+    }
+    Ok(out)
+}
+
+/// Resolves a peer's live MagicDNS hostname from `tailscaled` by its stable enrolled node ID,
+/// allowing recovery if the host was renamed without re-enrolment.
+async fn live_node_address(node: &Node, peer: &Peer) -> Option<String> {
+    let status = node.api.status(true).await.ok()?;
+    let found = status.find_peer(Some(&peer.node), None)?;
+    let name = found.name().trim();
+    (!name.is_empty()).then(|| name.to_owned())
+}
+
+/// Candidate peer addresses with lazy live-Tailscale fallback by stable node ID.
+struct PeerEndpoints {
+    candidates: Vec<String>,
+    active_idx: usize,
+    resolved_live: bool,
+}
+
+impl PeerEndpoints {
+    fn new(candidates: Vec<String>) -> Self {
+        Self {
+            candidates,
+            active_idx: 0,
+            resolved_live: false,
+        }
+    }
+
+    fn active(&self) -> &str {
+        &self.candidates[self.active_idx]
+    }
+
+    async fn ensure_live(&mut self, node: &Node, peer: &Peer) {
+        if !self.resolved_live {
+            self.resolved_live = true;
+            if let Some(live) = live_node_address(node, peer).await
+                && !self.candidates.contains(&live)
+            {
+                self.candidates.push(live);
+            }
+        }
+    }
+}
+
+async fn fetch_page_with_fallback(
+    node: &Node,
+    peer: &Peer,
+    me: &str,
+    after: u64,
+    endpoints: &mut PeerEndpoints,
+) -> Result<crate::client::Answer<crate::wire::Page>, PeerError> {
+    let primary = endpoints.active().to_owned();
+    match node.client.page(&primary, me, after, BYTES).await {
+        Ok(answer) => Ok(answer),
+        Err(first_err) if is_address_fallback_error(&first_err) => {
+            endpoints.ensure_live(node, peer).await;
+            let skip = endpoints.active_idx;
+            for (idx, candidate) in endpoints.candidates.iter().enumerate() {
+                if idx == skip {
+                    continue;
+                }
+                if let Ok(answer) = node.client.page(candidate, me, after, BYTES).await {
+                    endpoints.active_idx = idx;
+                    return Ok(answer);
+                }
+            }
+            Err(first_err)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+async fn fetch_snapshot_with_fallback(
+    node: &Node,
+    peer: &Peer,
+    me: &str,
+    seq: Option<u64>,
+    offset: u64,
+    endpoints: &mut PeerEndpoints,
+) -> Result<crate::client::Answer<crate::wire::SnapshotPage>, PeerError> {
+    let primary = endpoints.active().to_owned();
+    match node.client.snapshot(&primary, me, seq, offset, BYTES).await {
+        Ok(answer) => Ok(answer),
+        Err(first_err) if is_address_fallback_error(&first_err) => {
+            endpoints.ensure_live(node, peer).await;
+            let skip = endpoints.active_idx;
+            for (idx, candidate) in endpoints.candidates.iter().enumerate() {
+                if idx == skip {
+                    continue;
+                }
+                if let Ok(answer) = node
+                    .client
+                    .snapshot(candidate, me, seq, offset, BYTES)
+                    .await
+                {
+                    endpoints.active_idx = idx;
+                    return Ok(answer);
+                }
+            }
+            Err(first_err)
+        }
+        Err(err) => Err(err),
+    }
 }
 
 fn unreachable(peer: &Peer, error: PeerError) -> EffectError {
@@ -449,88 +623,117 @@ pub(crate) async fn exchange(
     let me = daemon.info().id.to_string();
     let registry = daemon.registry();
     let heartbeat = sw_kernel::HEARTBEAT;
-    let address = address_of(peer)?;
+    let mut endpoints = PeerEndpoints::new(addresses_of(peer)?);
     let replicas = &federation.replicas;
     let empty = replicas.empty().clone();
+    replicas.with(&peer.daemon, |r| r.observe_enrolled_epoch(peer.epoch));
+    let started = federation.now();
     let mut out = Exchanged {
         through: 0,
         last: 0,
         snapshots: 0,
         pages: 0,
+        sync_state: SyncState::Current,
     };
     let mut result = Ok(());
-    for _ in 0..REQUESTS {
+    let mut discretionary_resnapshot = false;
+    let mut caught_up = false;
+    let mut snapshot_expired_count = 0u32;
+    for step in 0..REQUESTS {
+        if step > 0 && federation.now().duration_since(started) >= EXCHANGE_TURN_BUDGET {
+            break;
+        }
         let Some(ask) = replicas.with(&peer.daemon, |r| r.ask()) else {
             break;
         };
         match ask {
-            Ask::Page { after } => match node.client.page(&address, &me, after, BYTES).await {
-                Ok(answer) => {
-                    if let Err(e) = check_peer_identity(&address, peer, &answer.identity) {
-                        result = Err(e);
-                        break;
-                    }
-                    out.pages += 1;
-                    out.through = answer.body.through;
-                    out.last = answer.body.last;
-                    let receipt = replicas
-                        .with(&peer.daemon, |r| {
-                            let before_rev = r.fold_revision();
-                            let before_hb = r.heartbeat_at();
-                            let res = r.receive(&answer.body, registry, &me, heartbeat);
-                            let fold_changed = r.fold_revision() != before_rev;
-                            let hb_changed = r.heartbeat_at() != before_hb;
-                            (res, fold_changed, hb_changed)
-                        })
-                        .unwrap_or_else(|| {
-                            (
-                                Err(failed(
-                                    Code::Failed,
-                                    reason::SW_REPLICA_ENTRY,
-                                    "the replicas are poisoned",
-                                )),
-                                false,
-                                false,
-                            )
-                        });
-                    if receipt.1 {
-                        replicas.view_folds.fetch_add(1, Ordering::Relaxed);
-                    }
-                    if receipt.1 || receipt.2 {
-                        replicas.bump_revision();
-                    }
-                    if receipt.0.as_ref().is_ok_and(|receipt| receipt.added != 0) {
-                        replicas.journal_changes.send_replace(());
-                    }
-                    match receipt.0 {
-                        Ok(receipt) if receipt.caught_up => break,
-                        Ok(_) => {}
-                        Err(e) => {
+            Ask::Page { after } => {
+                match fetch_page_with_fallback(node, peer, &me, after, &mut endpoints).await {
+                    Ok(answer) => {
+                        let address = endpoints.active();
+                        if let Err(e) = check_peer_identity(address, peer, &answer.identity) {
                             result = Err(e);
                             break;
                         }
+                        out.pages += 1;
+                        out.through = answer.body.through;
+                        out.last = answer.body.last;
+                        let receipt = replicas
+                            .with(&peer.daemon, |r| {
+                                let before_rev = r.fold_revision();
+                                let before_hb = r.heartbeat_at();
+                                let res = r.receive(&answer.body, registry, &me, heartbeat);
+                                let fold_changed = r.fold_revision() != before_rev;
+                                let hb_changed = r.heartbeat_at() != before_hb;
+                                (res, fold_changed, hb_changed)
+                            })
+                            .unwrap_or_else(|| {
+                                (
+                                    Err(failed(
+                                        Code::Failed,
+                                        reason::SW_REPLICA_ENTRY,
+                                        "the replicas are poisoned",
+                                    )),
+                                    false,
+                                    false,
+                                )
+                            });
+                        if receipt.1 {
+                            replicas.view_folds.fetch_add(1, Ordering::Relaxed);
+                        }
+                        if receipt.1 || receipt.2 {
+                            replicas.bump_revision();
+                        }
+                        if receipt.0.as_ref().is_ok_and(|receipt| receipt.added != 0) {
+                            replicas.journal_changes.send_replace(());
+                        }
+                        match receipt.0 {
+                            Ok(receipt) if receipt.caught_up => {
+                                caught_up = true;
+                                break;
+                            }
+                            Ok(_) => {
+                                let lag = answer.body.last.saturating_sub(answer.body.through);
+                                if lag > LARGE_LAG_RESNAPSHOT_THRESHOLD && !discretionary_resnapshot
+                                {
+                                    discretionary_resnapshot = true;
+                                    tracing::info!(
+                                        origin = %peer.daemon,
+                                        through = answer.body.through,
+                                        last = answer.body.last,
+                                        lag,
+                                        "federation.replica: large backlog detected; switching to bounded snapshot"
+                                    );
+                                    replicas.with(&peer.daemon, Replica::resnapshot);
+                                }
+                            }
+                            Err(e) => {
+                                result = Err(e);
+                                break;
+                            }
+                        }
+                    }
+                    Err(PeerError::Expired { message, .. }) => {
+                        tracing::info!(origin = %peer.daemon, %message, "federation.replica: resnapshot");
+                        replicas.with(&peer.daemon, Replica::resnapshot);
+                    }
+                    Err(e) => {
+                        result = Err(peer_error_to_effect(peer, e));
+                        break;
                     }
                 }
-                Err(PeerError::Expired { message, .. }) => {
-                    tracing::info!(origin = %peer.daemon, %message, "federation.replica: resnapshot");
-                    replicas.with(&peer.daemon, Replica::resnapshot);
-                }
-                Err(e) => {
-                    result = Err(unreachable(peer, e));
-                    break;
-                }
-            },
+            }
             Ask::Snapshot { seq, offset } => {
-                match node
-                    .client
-                    .snapshot(&address, &me, seq, offset, BYTES)
+                match fetch_snapshot_with_fallback(node, peer, &me, seq, offset, &mut endpoints)
                     .await
                 {
                     Ok(answer) => {
-                        if let Err(e) = check_peer_identity(&address, peer, &answer.identity) {
+                        let address = endpoints.active();
+                        if let Err(e) = check_peer_identity(address, peer, &answer.identity) {
                             result = Err(e);
                             break;
                         }
+                        let snap_seq = answer.body.seq;
                         let whole = replicas
                             .with(&peer.daemon, |r| {
                                 r.snapshot(answer.body, &empty, &me, heartbeat)
@@ -540,6 +743,8 @@ pub(crate) async fn exchange(
                             Ok(true) => {
                                 replicas.journal_changes.send_replace(());
                                 out.snapshots += 1;
+                                out.through = snap_seq;
+                                out.last = out.last.max(snap_seq);
                                 replicas.view_folds.fetch_add(1, Ordering::Relaxed);
                                 replicas.bump_revision();
                             }
@@ -551,11 +756,23 @@ pub(crate) async fn exchange(
                         }
                     }
                     Err(PeerError::Expired { message, .. }) => {
+                        snapshot_expired_count += 1;
                         tracing::info!(origin = %peer.daemon, %message, "federation.replica: snapshot restarted");
                         replicas.with(&peer.daemon, Replica::resnapshot);
+                        if snapshot_expired_count >= 3 {
+                            result = Err(failed(
+                                Code::Failed,
+                                reason::SW_REPLICA_SNAPSHOT,
+                                format!(
+                                    "{} expired its snapshot repeatedly during one exchange: {message}",
+                                    peer.daemon
+                                ),
+                            ));
+                            break;
+                        }
                     }
                     Err(e) => {
-                        result = Err(unreachable(peer, e));
+                        result = Err(peer_error_to_effect(peer, e));
                         break;
                     }
                 }
@@ -564,22 +781,43 @@ pub(crate) async fn exchange(
     }
     if result.is_ok() {
         let now = federation.now();
-        replicas.with(&peer.daemon, |r| r.contact = Some(now));
+        out.sync_state = replicas
+            .with(&peer.daemon, |r| {
+                r.contact = Some(now);
+                match r.position() {
+                    Position::Snapshotting(staged) => SyncState::Snapshotting {
+                        offset: staged.next,
+                        total: staged.total,
+                    },
+                    Position::Unplaced => SyncState::Snapshotting {
+                        offset: 0,
+                        total: 0,
+                    },
+                    Position::Following { .. } if !caught_up && out.through < out.last => {
+                        SyncState::CatchingUp {
+                            through: out.through,
+                            last: out.last,
+                        }
+                    }
+                    Position::Following { .. } => SyncState::Current,
+                }
+            })
+            .unwrap_or(SyncState::Current);
     }
     replicas.save(&peer.daemon).await;
     result.map(|()| out)
 }
 
-/// One exchange as the link records it: the authority's epoch, build and newest
-/// replicated heartbeat.
+/// One exchange as the link records it: the authority's epoch, build, newest replicated
+/// heartbeat, and whether replication is still catching up.
 pub(crate) async fn replicate(
     federation: &Federation,
     node: &Node,
     peer: &Peer,
-) -> Result<Answer, String> {
-    exchange(federation, node, peer)
+) -> Result<(Answer, SyncState), (Option<String>, String)> {
+    let exchanged = exchange(federation, node, peer)
         .await
-        .map_err(|e| e.message)?;
+        .map_err(|e| (Some(e.reason.as_str().to_owned()), e.message))?;
     let (epoch, build, heartbeat_at) = federation
         .replicas
         .with(&peer.daemon, |r| {
@@ -590,19 +828,22 @@ pub(crate) async fn replicate(
             )
         })
         .unwrap_or_default();
-    Ok(Answer {
-        at: federation.now(),
-        epoch,
-        build,
-        api: None,
-        heartbeat_at,
-        meta: crate::wire::PeerHelloMeta {
-            node_role: peer.node_role,
-            account_scopes: peer.account_scopes.clone(),
-            hlc: None,
-            draining: false,
+    Ok((
+        Answer {
+            at: federation.now(),
+            epoch,
+            build,
+            api: None,
+            heartbeat_at,
+            meta: crate::wire::PeerHelloMeta {
+                node_role: peer.node_role,
+                account_scopes: peer.account_scopes.clone(),
+                hlc: None,
+                draining: false,
+            },
         },
-    })
+        exchanged.sync_state,
+    ))
 }
 
 pub use crate::crdt::{

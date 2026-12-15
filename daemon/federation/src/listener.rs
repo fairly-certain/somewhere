@@ -231,6 +231,7 @@ impl axum::serve::Listener for Incoming {
 #[derive(Debug, Clone)]
 pub struct Listener {
     state: watch::Receiver<ListenerState>,
+    net_revision: watch::Receiver<u64>,
     certificates: Option<Arc<Certificates>>,
     _lifecycle: Option<Arc<Mutex<JoinSet<()>>>>,
 }
@@ -239,8 +240,10 @@ impl Listener {
     /// A listener that never serves: the daemon runs without `--tailnet`.
     pub fn off() -> Self {
         let (_, state) = watch::channel(ListenerState::Off);
+        let (_, net_revision) = watch::channel(0u64);
         Self {
             state,
+            net_revision,
             certificates: None,
             _lifecycle: None,
         }
@@ -260,6 +263,7 @@ impl Listener {
         timers: ListenerTimers,
     ) -> (Self, Incoming) {
         let (state_tx, state) = watch::channel(ListenerState::Waiting(Waiting::Starting));
+        let (net_tx, net_revision) = watch::channel(0u64);
         let (sender, receiver) = mpsc::channel(64);
         let certificates = Arc::new(Certificates::default());
         let mut tasks = JoinSet::new();
@@ -268,6 +272,7 @@ impl Listener {
                 api,
                 port,
                 state: state_tx,
+                net_revision: net_tx,
                 sender,
                 certificates: certificates.clone(),
                 bound: None,
@@ -280,6 +285,7 @@ impl Listener {
         (
             Self {
                 state,
+                net_revision,
                 certificates: Some(certificates),
                 _lifecycle: Some(lifecycle.clone()),
             },
@@ -288,6 +294,12 @@ impl Listener {
                 _lifecycle: lifecycle,
             },
         )
+    }
+
+    /// Subscribes to Tailscale network / listener recovery events so peer links can wake
+    /// immediately out of backoff when Tailscale reconnects or changes network map.
+    pub(crate) fn subscribe_network_changes(&self) -> watch::Receiver<u64> {
+        self.net_revision.clone()
     }
 
     /// The SHA-256 of the served certificate's public key, once the listener holds one.
@@ -331,6 +343,7 @@ struct Driver {
     api: LocalApi,
     port: u16,
     state: watch::Sender<ListenerState>,
+    net_revision: watch::Sender<u64>,
     sender: mpsc::Sender<(TlsStream<TcpStream>, SocketAddr)>,
     certificates: Arc<Certificates>,
     bound: Option<Bound>,
@@ -340,6 +353,10 @@ struct Driver {
 }
 
 impl Driver {
+    fn notify_network_change(&self) {
+        self.net_revision
+            .send_modify(|rev| *rev = rev.wrapping_add(1));
+    }
     /// Reads the full status and moves the listener as it says.
     async fn reconcile(&mut self) {
         let observed = self.api.status(false).await;
@@ -403,6 +420,7 @@ impl Driver {
                     addresses,
                     health_warnings: health,
                 });
+                self.notify_network_change();
             }
             Err(reason) => {
                 tracing::warn!(%reason, "tailnet.listener: failed");
@@ -502,6 +520,11 @@ async fn lifecycle(mut driver: Driver, mut stop: watch::Receiver<bool>) {
                 backoff = timers.backoff_initial;
                 if event.is_relevant() {
                     driver.reconcile().await;
+                    if (event.state.is_some() || event.net_map.is_some())
+                        && matches!(*driver.state.borrow(), ListenerState::Serving { .. })
+                    {
+                        driver.notify_network_change();
+                    }
                 }
             }
             Wake::Notified(lost) => {

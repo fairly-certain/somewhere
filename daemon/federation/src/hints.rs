@@ -87,7 +87,7 @@ pub const HINTS: &[Hint] = &[
     ),
     hint(
         "SW_REPLICA_GENERATION",
-        "Read the peers View: the authority answered from an older store, so the person revokes it with sw daemon revoke and enrols it again.",
+        "Check sw admin daemon status and swd.log on both hosts: update both daemons first; only revoke and re-enrol if the peer's store was intentionally restored from a backup.",
     ),
     hint(
         "SW_REPLICA_ORIGIN",

@@ -19,6 +19,39 @@ pub(crate) const BACKOFF_CAP: Duration = Duration::from_secs(120);
 /// once this window elapses.
 pub(crate) const REACHABLE_GRACE: SignedDuration = SignedDuration::from_secs(10);
 
+/// Prompt catch-up reschedule interval while an authority exchange is actively draining a
+/// backlog or staging a bounded snapshot.
+pub(crate) const CATCHUP_PAUSE: Duration = Duration::from_millis(100);
+
+/// Progress state of an authority's catalogue replication.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum SyncState {
+    #[default]
+    Current,
+    CatchingUp {
+        through: u64,
+        last: u64,
+    },
+    Snapshotting {
+        offset: u64,
+        total: u64,
+    },
+}
+
+impl SyncState {
+    pub fn is_active(&self) -> bool {
+        !matches!(self, SyncState::Current)
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            SyncState::Current => "current",
+            SyncState::CatchingUp { .. } => "catching_up",
+            SyncState::Snapshotting { .. } => "snapshotting",
+        }
+    }
+}
+
 /// What a greeting that answered read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Answer {
@@ -39,6 +72,7 @@ pub enum Link {
     Failing {
         since: Timestamp,
         failures: u32,
+        reason: Option<String>,
         error: String,
         last: Option<Answer>,
     },
@@ -62,16 +96,23 @@ impl Link {
 
     /// The link after a greeting failed at `now`.
     pub fn failed(self, now: Timestamp, error: String) -> Link {
+        self.failed_with_reason(now, None, error)
+    }
+
+    /// The link after an exchange failed at `now` with a structured reason code.
+    pub fn failed_with_reason(self, now: Timestamp, reason: Option<String>, error: String) -> Link {
         match self {
             Link::Unheard => Link::Failing {
                 since: now,
                 failures: 1,
+                reason,
                 error,
                 last: None,
             },
             Link::Answered(last) => Link::Failing {
                 since: now,
                 failures: 1,
+                reason,
                 error,
                 last: Some(last),
             },
@@ -83,10 +124,19 @@ impl Link {
             } => Link::Failing {
                 since,
                 failures: failures.saturating_add(1),
+                reason,
                 error,
                 last,
             },
             revoked @ Link::Revoked { .. } => revoked,
+        }
+    }
+
+    /// Structured failure `(reason, message)` when the link is failing.
+    pub fn failure(&self) -> Option<(Option<&str>, &str)> {
+        match self {
+            Link::Failing { reason, error, .. } => Some((reason.as_deref(), error.as_str())),
+            _ => None,
         }
     }
 

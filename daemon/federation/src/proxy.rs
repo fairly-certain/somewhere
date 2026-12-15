@@ -250,8 +250,13 @@ impl Federation {
                     &"it is not enrolled here as an authority this daemon reaches",
                 )
             })?;
+        let now = self.now();
         let silent = match self.links.link(owner) {
-            Some(crate::links::Link::Failing { error, .. }) => Some(error),
+            Some(ref link @ crate::links::Link::Failing { ref error, .. })
+                if !link.is_reachable(now) =>
+            {
+                Some(error.clone())
+            }
             Some(crate::links::Link::Revoked { .. }) => Some("it is revoked here".to_owned()),
             _ => None,
         };

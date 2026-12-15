@@ -441,10 +441,13 @@ impl Federation {
         self.presleep_report(delta, pushed)
     }
 
-    /// Says this daemon woke: marks it active, pushes the entry to every enrolled peer within
-    /// [`PRESLEEP_PUSH_TIMEOUT`] each, and greets them at once.
+    /// Says this daemon woke: marks it active, triggers peer exchanges immediately, and pushes
+    /// the entry to every enrolled peer within [`PRESLEEP_PUSH_TIMEOUT`] each.
     pub async fn notify_wake(&self) -> WakeReport {
         let delta = self.mark_awake();
+        for (daemon, _) in self.presleep_targets() {
+            self.links.trigger(&daemon);
+        }
         let pushed = self.push_lifecycle(delta.as_ref()).await;
         for (daemon, _) in self.presleep_targets() {
             self.links.trigger(&daemon);
@@ -556,6 +559,7 @@ impl Federation {
             } else {
                 self.links
                     .clear_peer_draining(daemon, epoch, Some(&state.hlc));
+                self.links.trigger(daemon);
             }
         }
     }

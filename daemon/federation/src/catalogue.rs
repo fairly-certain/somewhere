@@ -49,10 +49,14 @@ pub const VIEWS: &[&str] = &[
 pub const DECISIONS: &str = "decisions";
 
 /// Whether a replicated authority is heard, as its own coverage entry says.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Heard {
     /// It answered the last exchange and its heartbeat is current.
     Current,
+    /// It answered and is actively catching up its catalogue or taking a bounded snapshot.
+    Syncing { detail: String },
+    /// It answered or refused with a non-transport replication/identity/protocol failure.
+    Blocked { detail: String },
     /// It answers, and its newest heartbeat is late.
     Late { seconds: i64 },
     /// It did not answer the last exchange, or its heartbeat is past the unavailable age.
@@ -61,19 +65,62 @@ pub enum Heard {
     Revoked,
 }
 
+fn sanitize_detail(text: &str) -> String {
+    let single_line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    const MAX_CHARS: usize = 200;
+    if single_line.chars().count() <= MAX_CHARS {
+        single_line
+    } else {
+        let truncated: String = single_line.chars().take(MAX_CHARS).collect();
+        format!("{truncated}…")
+    }
+}
+
 impl Heard {
-    pub(crate) fn of(
+    pub(crate) fn of_with_link(
         health: Health,
         reachable: bool,
         revoked: bool,
         heartbeat: Option<Timestamp>,
+        failure: Option<(Option<&str>, &str)>,
+        sync: &crate::link_state::SyncState,
         now: Timestamp,
     ) -> Heard {
+        if revoked {
+            return Heard::Revoked;
+        }
+        if reachable && sync.is_active() {
+            let detail = match sync {
+                crate::link_state::SyncState::CatchingUp { through, last } => {
+                    format!("Syncing catalogue ({through}/{last}); showing last known rows.")
+                }
+                crate::link_state::SyncState::Snapshotting { offset, total } if *total > 0 => {
+                    format!(
+                        "Refreshing catalogue snapshot ({offset}/{total}); showing last known rows."
+                    )
+                }
+                crate::link_state::SyncState::Snapshotting { .. } => {
+                    "Refreshing catalogue snapshot; showing last known rows.".to_owned()
+                }
+                crate::link_state::SyncState::Current => unreachable!(),
+            };
+            return Heard::Syncing { detail };
+        }
+        if !reachable
+            && let Some((Some(reason), error)) = failure
+            && reason != crate::peers::reason::SW_PEER_UNREACHABLE.as_str()
+        {
+            let brief = sanitize_detail(error);
+            return Heard::Blocked {
+                detail: format!(
+                    "Replication blocked ({reason}): {brief}; showing last known rows."
+                ),
+            };
+        }
         let seconds = heartbeat.map(|at| now.duration_since(at).as_secs());
-        match (revoked, reachable, health) {
-            (true, _, _) => Heard::Revoked,
-            (false, true, Health::Current) => Heard::Current,
-            (false, true, Health::Stale) => Heard::Late {
+        match (reachable, health) {
+            (true, Health::Current) => Heard::Current,
+            (true, Health::Stale) => Heard::Late {
                 seconds: seconds.unwrap_or_default(),
             },
             _ => Heard::Silent { seconds },
@@ -83,6 +130,18 @@ impl Heard {
     pub(crate) fn coverage(self, origin: &str, heartbeat: Option<Timestamp>) -> Coverage {
         let (status, freshness, complete, detail) = match self {
             Heard::Current => (CoverageStatus::Checked, Freshness::Current, true, None),
+            Heard::Syncing { detail } => (
+                CoverageStatus::Unavailable,
+                Freshness::Stale,
+                false,
+                Some(detail),
+            ),
+            Heard::Blocked { detail } => (
+                CoverageStatus::Unavailable,
+                Freshness::Stale,
+                false,
+                Some(detail),
+            ),
             Heard::Late { seconds } => (
                 CoverageStatus::Checked,
                 Freshness::Stale,

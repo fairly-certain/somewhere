@@ -324,3 +324,71 @@ fn failed_module_rows_emit_remediation_issues_with_context_scoping() {
         tp.hint
     );
 }
+
+#[test]
+fn syncing_and_replication_blocked_peers_do_not_emit_tailscale_hint() {
+    let mut input = IssuesInput {
+        local_daemon_id: "dmn_local".into(),
+        machines_coverage: vec![
+            Coverage {
+                source: "dmn_peer_syncing".into(),
+                status: CoverageStatus::Unavailable,
+                freshness: Freshness::Stale,
+                complete: false,
+                observed_at: None,
+                received_at: None,
+                detail: Some("Syncing catalogue (100/5000); showing last known rows.".into()),
+            },
+            Coverage {
+                source: "dmn_peer_blocked".into(),
+                status: CoverageStatus::Unavailable,
+                freshness: Freshness::Stale,
+                complete: false,
+                observed_at: None,
+                received_at: None,
+                detail: Some(
+                    "Replication blocked (SW_REPLICA_GENERATION): entry 1 at 125; showing last known rows."
+                        .into(),
+                ),
+            },
+        ],
+        ..IssuesInput::default()
+    };
+    input
+        .peer_names
+        .insert("dmn_peer_syncing".into(), "linux-a".into());
+    input
+        .peer_names
+        .insert("dmn_peer_blocked".into(), "linux-b".into());
+
+    let issues = derive_issues(&input);
+    let syncing = issues
+        .iter()
+        .find(|i| i.id == "host:dmn_peer_syncing:error")
+        .expect("syncing issue");
+    assert_eq!(syncing.title, "linux-a: syncing catalogue");
+    assert!(
+        !syncing
+            .hint
+            .as_deref()
+            .unwrap_or_default()
+            .contains("Tailscale"),
+        "syncing peer must not emit Tailscale hint: {:?}",
+        syncing.hint
+    );
+
+    let blocked = issues
+        .iter()
+        .find(|i| i.id == "host:dmn_peer_blocked:error")
+        .expect("blocked issue");
+    assert_eq!(blocked.title, "linux-b: replication blocked");
+    assert!(
+        !blocked
+            .hint
+            .as_deref()
+            .unwrap_or_default()
+            .contains("Tailscale"),
+        "replication-blocked peer must not emit Tailscale hint: {:?}",
+        blocked.hint
+    );
+}

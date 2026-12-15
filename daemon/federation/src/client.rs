@@ -149,6 +149,7 @@ impl PeerClient {
                 .no_proxy()
                 .redirect(reqwest::redirect::Policy::none())
                 .connect_timeout(Duration::from_secs(10))
+                .tcp_keepalive(Duration::from_secs(15))
                 .pool_max_idle_per_host(if http1_only {
                     1
                 } else {

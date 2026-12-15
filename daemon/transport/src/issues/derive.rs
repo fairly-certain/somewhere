@@ -211,6 +211,24 @@ fn collect_coverage_issues(
                     .unwrap_or_else(|| cov.source.clone());
                 let detail = non_empty(cov.detail.as_deref())
                     .unwrap_or_else(|| "peer daemon unreachable; showing last known rows".into());
+                let (title, hint) = if detail.starts_with("Syncing catalogue")
+                    || detail.starts_with("Refreshing catalogue")
+                {
+                    (
+                        format!("{label}: syncing catalogue"),
+                        "Wait for catalogue synchronisation to finish; controls re-enable once current",
+                    )
+                } else if detail.starts_with("Replication blocked") {
+                    (
+                        format!("{label}: replication blocked"),
+                        "Check sw admin daemon status and swd.log on both hosts; update both daemons to matching builds if needed",
+                    )
+                } else {
+                    (
+                        format!("{label}: unreachable"),
+                        "Check Tailscale connectivity and swd on the peer host",
+                    )
+                };
                 raw.push(IssueRow {
                     id: format!("host:{}:error", cov.source),
                     category: CATEGORY_HOST.into(),
@@ -218,9 +236,9 @@ fn collect_coverage_issues(
                     host: Some(label.clone()),
                     machine: None,
                     context: None,
-                    title: format!("{label}: unreachable"),
+                    title,
                     detail,
-                    hint: Some("Check Tailscale connectivity and swd on the peer host".into()),
+                    hint: Some(hint.into()),
                     stale: true,
                 });
             }

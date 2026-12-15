@@ -170,7 +170,7 @@ fn fold_valid_until(
 /// Earliest future timestamp at which `origin`'s owner freshness or `Heard` coverage text
 /// changes.
 fn health_valid_until(
-    heard: Heard,
+    heard: &Heard,
     heartbeat: Option<Timestamp>,
     now: Timestamp,
 ) -> Option<Timestamp> {
@@ -181,7 +181,10 @@ fn health_valid_until(
         Heard::Late { .. } | Heard::Silent { seconds: Some(_) } => {
             now.checked_add(SignedDuration::from_secs(1)).ok()
         }
-        Heard::Silent { seconds: None } | Heard::Revoked => None,
+        Heard::Syncing { .. }
+        | Heard::Blocked { .. }
+        | Heard::Silent { seconds: None }
+        | Heard::Revoked => None,
     }
 }
 
@@ -298,6 +301,7 @@ impl CatalogueCache {
 
         // Read links before replicas, never holding the links lock while locking replicas.
         let links_map = links.all();
+        let sync_map = links.sync_states();
         let drains = links.draining_peers();
         let mut active_origins = BTreeSet::new();
         let mut chunks: Vec<Arc<Vec<SizedRow>>> = Vec::new();
@@ -309,6 +313,7 @@ impl CatalogueCache {
         let pieces = replicas.each(|replica| {
             let origin = replica.origin.clone();
             let link = links_map.get(&origin);
+            let sync = sync_map.get(&origin).cloned().unwrap_or_default();
             let reachable = link.is_some_and(|l| l.is_reachable(now));
             let revoked = matches!(link, Some(Link::Revoked { .. }));
             let heartbeat = replica.heartbeat_at();
@@ -317,7 +322,15 @@ impl CatalogueCache {
                 (true, Health::Current) => "stale",
                 (_, health) => health.freshness(),
             };
-            let heard = Heard::of(health, reachable, revoked, heartbeat, now);
+            let heard = Heard::of_with_link(
+                health,
+                reachable,
+                revoked,
+                heartbeat,
+                link.and_then(Link::failure),
+                &sync,
+                now,
+            );
             // A draining owner's providers leave placement offers at once (presleep.rs).
             let draining = drains.contains_key(&origin);
             let reachable = reachable && !crate::presleep::withholds_offers(draining, view);
@@ -368,7 +381,7 @@ impl CatalogueCache {
                     (rows, source_cov, rep_until)
                 }
             };
-            let h_until = health_valid_until(heard, heartbeat, now);
+            let h_until = health_valid_until(&heard, heartbeat, now);
             let grace_until = link.and_then(|l| l.grace_until(now));
             let entry_until = min_time(min_time(rep_until, h_until), grace_until);
             (
