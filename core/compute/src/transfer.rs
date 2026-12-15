@@ -37,7 +37,7 @@ pub mod reason {
     pub const SW_TRANSFER_CONFLICT: Reason = Reason::new("SW_TRANSFER_CONFLICT");
     /// No available route satisfies the requested publication, integrity, or network guarantees.
     pub const SW_TRANSFER_UNSUPPORTED: Reason = Reason::new("SW_TRANSFER_UNSUPPORTED");
-    /// The source or destination machine Generation moved; stale resume state cannot be reused.
+    /// The source or destination machine Generation moved; stale checkpoint state cannot be reused.
     pub const SW_TRANSFER_GENERATION_CHANGED: Reason =
         Reason::new("SW_TRANSFER_GENERATION_CHANGED");
     /// Destination or private staging ran out of space or quota.
@@ -46,7 +46,7 @@ pub mod reason {
     pub const SW_TRANSFER_REVOKED: Reason = Reason::new("SW_TRANSFER_REVOKED");
     /// Every eligible route would cross a forbidden network boundary.
     pub const SW_TRANSFER_NETWORK_FORBIDDEN: Reason = Reason::new("SW_TRANSFER_NETWORK_FORBIDDEN");
-    /// Retained staging or resume metadata expired before resume ran.
+    /// Retained staging or checkpoint metadata expired before continuation ran.
     pub const SW_TRANSFER_RESUME_EXPIRED: Reason = Reason::new("SW_TRANSFER_RESUME_EXPIRED");
 
     /// Actionable hints for every transfer and broker body-limit reason.
@@ -344,7 +344,7 @@ pub fn negotiate_transfer_route(
             rejected.push(RejectedRoute {
                 kind: candidate.kind,
                 reason: reason::SW_TRANSFER_UNSUPPORTED.as_str().to_owned(),
-                detail: "route does not support durable resume".into(),
+                detail: "route does not support durable continuation".into(),
             });
             continue;
         }
@@ -452,7 +452,7 @@ impl TransferResumeBitmap {
         }
     }
 
-    /// Returns true if an existing resume bitmap matches the freshly probed source file.
+    /// Returns true if an existing checkpoint bitmap matches the freshly probed source file.
     #[must_use]
     pub fn matches_source(&self, total_bytes: u64, expected_sha256: &str) -> bool {
         self.total_bytes == total_bytes && self.expected_sha256 == expected_sha256
