@@ -119,7 +119,8 @@ pub use rendezvous::{
     MAX_RENDEZVOUS_PART_BYTES, MIN_RENDEZVOUS_PART_BYTES, RendezvousConfig, RendezvousCoordinator,
     RendezvousDownloadReceipt, RendezvousHttp, RendezvousHttpRequest, RendezvousHttpResponse,
     RendezvousProviderKind, RendezvousResumeState, RendezvousUploadReceipt,
-    RendezvousUploadRequest, check_rendezvous_policy,
+    RendezvousUploadRequest, S3_MAX_MULTIPART_PARTS, S3_MIN_MULTIPART_PART_BYTES,
+    check_rendezvous_policy,
 };
 pub use rendezvous_sigv4::RendezvousCredentials;
 pub use run::{

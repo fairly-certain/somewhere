@@ -121,6 +121,92 @@ async fn s3_call(
         .await
 }
 
+pub(crate) async fn s3_list_all_parts(
+    coord: &RendezvousCoordinator<'_>,
+    object_key: &str,
+    upload_id: &str,
+    resource: &str,
+) -> Result<Option<BTreeMap<u32, (String, u64)>>, ProviderError> {
+    const MAX_LIST_PAGES: usize = 100;
+    let mut remote_parts = BTreeMap::new();
+    let mut marker: Option<String> = None;
+    for _ in 0..MAX_LIST_PAGES {
+        let mut query: Vec<(&str, &str)> = Vec::with_capacity(2);
+        if let Some(m) = marker.as_deref() {
+            query.push(("part-number-marker", m));
+        }
+        query.push(("uploadId", upload_id));
+        let resp = s3_call(
+            coord,
+            "GET",
+            object_key,
+            &query,
+            BTreeMap::new(),
+            Vec::new(),
+            resource,
+        )
+        .await?;
+        if resp.status == 404 || resp.status == 410 {
+            return Ok(None);
+        }
+        if !(200..300).contains(&resp.status) {
+            return Err(ProviderError::Failed {
+                reason: crate::error::reason::SW_PROVIDER_FAILED,
+                message: format!(
+                    "rendezvous {} ListParts failed with HTTP {}",
+                    coord.config.kind.as_str(),
+                    resp.status
+                ),
+            });
+        }
+        let xml = String::from_utf8_lossy(&resp.body);
+        if let Some(err_code) = extract_xml_tag(&xml, "Code") {
+            if err_code == "NoSuchUpload" {
+                return Ok(None);
+            }
+            return Err(ProviderError::Failed {
+                reason: crate::error::reason::SW_PROVIDER_FAILED,
+                message: format!("rendezvous ListParts XML error: {err_code}"),
+            });
+        }
+        for (n, etag, sz) in parse_list_parts_xml(&xml) {
+            remote_parts.insert(n, (etag, sz));
+        }
+        let truncated =
+            extract_xml_tag(&xml, "IsTruncated").is_some_and(|v| v.eq_ignore_ascii_case("true"));
+        if !truncated {
+            return Ok(Some(remote_parts));
+        }
+        let next_marker = extract_xml_tag(&xml, "NextPartNumberMarker")
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                ProviderRefusal::new(
+                    transfer_reason::SW_TRANSFER_INTEGRITY,
+                    "ListParts truncated response missing NextPartNumberMarker",
+                )
+                .action(Action::EXEC)
+                .resource(resource)
+            })?;
+        if marker.as_deref() == Some(next_marker.as_str()) {
+            return Err(ProviderRefusal::new(
+                transfer_reason::SW_TRANSFER_INTEGRITY,
+                "ListParts pagination marker did not advance",
+            )
+            .action(Action::EXEC)
+            .resource(resource)
+            .into());
+        }
+        marker = Some(next_marker);
+    }
+    Err(ProviderRefusal::new(
+        transfer_reason::SW_TRANSFER_INTEGRITY,
+        "ListParts exceeded maximum pagination depth",
+    )
+    .action(Action::EXEC)
+    .resource(resource)
+    .into())
+}
+
 pub(crate) async fn s3_upload_stream<R: Read>(
     coord: &RendezvousCoordinator<'_>,
     req: &mut RendezvousUploadRequest<'_>,
@@ -128,6 +214,9 @@ pub(crate) async fn s3_upload_stream<R: Read>(
     expected_sha: &str,
     reader: &mut R,
 ) -> Result<RendezvousUploadReceipt, ProviderError> {
+    let planned_part_size = coord
+        .config
+        .plan_part_size(req.total_size_bytes, req.resource)?;
     let mut state = match req.checkpoint.take() {
         Some(prev)
             if prev.provider == coord.config.kind
@@ -136,43 +225,32 @@ pub(crate) async fn s3_upload_stream<R: Read>(
                 && prev.generation == req.generation
                 && prev.total_size_bytes == req.total_size_bytes
                 && prev.expected_sha256 == expected_sha
-                && prev.part_size_bytes == coord.config.part_size_bytes =>
+                && prev.part_size_bytes == planned_part_size =>
         {
-            let list_resp = s3_call(
-                coord,
-                "GET",
-                object_key,
-                &[("uploadId", prev.remote_session.as_str())],
-                BTreeMap::new(),
-                Vec::new(),
-                req.resource,
-            )
-            .await?;
-            if (200..300).contains(&list_resp.status) {
-                let xml = String::from_utf8_lossy(&list_resp.body);
-                let remote_parts: BTreeMap<u32, (String, u64)> = parse_list_parts_xml(&xml)
-                    .into_iter()
-                    .map(|(n, etag, sz)| (n, (etag, sz)))
-                    .collect();
-                let mut verified = prev;
-                verified.completed_parts.retain(|num, cp| {
-                    remote_parts.get(num).is_some_and(|(re, rsz)| {
-                        re == &cp.etag && (*rsz == 0 || *rsz == cp.size_bytes)
-                    })
-                });
-                verified
-            } else {
-                s3_create_multipart(coord, req, object_key, expected_sha).await?
+            match s3_list_all_parts(coord, object_key, &prev.remote_session, req.resource).await? {
+                Some(remote_parts) => {
+                    let mut verified = prev;
+                    verified.completed_parts.retain(|num, cp| {
+                        remote_parts.get(num).is_some_and(|(re, rsz)| {
+                            re == &cp.etag && (*rsz == 0 || *rsz == cp.size_bytes)
+                        })
+                    });
+                    verified
+                }
+                None => {
+                    s3_create_multipart(coord, req, object_key, expected_sha, planned_part_size)
+                        .await?
+                }
             }
         }
-        _ => s3_create_multipart(coord, req, object_key, expected_sha).await?,
+        _ => s3_create_multipart(coord, req, object_key, expected_sha, planned_part_size).await?,
     };
 
     if let Some(cb) = req.on_checkpoint.as_deref_mut() {
         cb(&state);
     }
 
-    let part_size = coord.config.part_size_bytes as usize;
+    let part_size = planned_part_size as usize;
     let mut hasher = Sha256::new();
     let mut total_read = 0u64;
     let mut part_num = 1u32;
@@ -294,6 +372,28 @@ pub(crate) async fn s3_upload_stream<R: Read>(
                 ),
             });
         }
+        // S3 can return HTTP 200 containing an <Error> XML body during CompleteMultipartUpload.
+        let complete_xml = String::from_utf8_lossy(&complete.body);
+        if let Some(err_code) = extract_xml_tag(&complete_xml, "Code") {
+            return Err(ProviderError::Failed {
+                reason: crate::error::reason::SW_PROVIDER_FAILED,
+                message: format!(
+                    "rendezvous {} CompleteMultipartUpload XML error: {err_code}",
+                    coord.config.kind.as_str()
+                ),
+            });
+        }
+        if !complete_xml.contains("<CompleteMultipartUploadResult")
+            || extract_xml_tag(&complete_xml, "ETag").is_none()
+        {
+            return Err(ProviderError::Failed {
+                reason: crate::error::reason::SW_PROVIDER_FAILED,
+                message: format!(
+                    "rendezvous {} CompleteMultipartUpload missing CompleteMultipartUploadResult/ETag",
+                    coord.config.kind.as_str()
+                ),
+            });
+        }
         Ok(())
     }
     .await;
@@ -328,6 +428,7 @@ async fn s3_create_multipart(
     req: &RendezvousUploadRequest<'_>,
     object_key: &str,
     expected_sha: &str,
+    part_size_bytes: u64,
 ) -> Result<RendezvousResumeState, ProviderError> {
     let resp = s3_call(
         coord,
@@ -364,7 +465,7 @@ async fn s3_create_multipart(
         bucket: coord.config.bucket.clone(),
         object_key: object_key.to_owned(),
         remote_session: upload_id,
-        part_size_bytes: coord.config.part_size_bytes,
+        part_size_bytes,
         total_size_bytes: req.total_size_bytes,
         expected_sha256: expected_sha.to_owned(),
         generation: req.generation,
@@ -394,6 +495,34 @@ pub(crate) async fn s3_abort_multipart(
         Err(ProviderError::Failed {
             reason: crate::error::reason::SW_PROVIDER_FAILED,
             message: format!("AbortMultipartUpload failed with HTTP {}", resp.status),
+        })
+    }
+}
+
+pub(crate) async fn s3_get_empty(
+    coord: &RendezvousCoordinator<'_>,
+    object_key: &str,
+    resource: &str,
+) -> Result<Vec<u8>, ProviderError> {
+    let resp = s3_call(
+        coord,
+        "GET",
+        object_key,
+        &[],
+        BTreeMap::new(),
+        Vec::new(),
+        resource,
+    )
+    .await?;
+    if resp.status == 200 {
+        Ok(resp.body)
+    } else {
+        Err(ProviderError::Failed {
+            reason: crate::error::reason::SW_PROVIDER_FAILED,
+            message: format!(
+                "rendezvous GetObject (empty) failed with HTTP {}",
+                resp.status
+            ),
         })
     }
 }

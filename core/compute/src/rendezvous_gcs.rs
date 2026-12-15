@@ -78,10 +78,7 @@ pub(crate) async fn gcs_upload_stream<R: Read>(
             validate_same_origin(base, &prev.remote_session, req.resource)?;
             let mut hdrs = BTreeMap::new();
             hdrs.insert("authorization".into(), format!("Bearer {token}"));
-            hdrs.insert(
-                "content-range".into(),
-                format!("bytes */{}", req.total_size_bytes),
-            );
+            hdrs.insert("content-range".into(), "bytes */*".into());
             let probe = coord
                 .http
                 .send(RendezvousHttpRequest {
@@ -99,11 +96,19 @@ pub(crate) async fn gcs_upload_stream<R: Read>(
                 (prev, next_off)
             } else if (200..300).contains(&probe.status) {
                 (prev, req.total_size_bytes)
-            } else {
+            } else if probe.status == 404 || probe.status == 410 {
                 (
                     gcs_start_resumable(coord, req, object_key, expected_sha, token).await?,
                     0,
                 )
+            } else {
+                return Err(ProviderError::Failed {
+                    reason: crate::error::reason::SW_PROVIDER_FAILED,
+                    message: format!(
+                        "GCS resumable status probe failed with HTTP {}",
+                        probe.status
+                    ),
+                });
             }
         }
         _ => (
@@ -136,34 +141,98 @@ pub(crate) async fn gcs_upload_stream<R: Read>(
 
             if chunk_len > 0 && chunk_end <= committed_offset {
                 parts_reused += 1;
-            } else {
+            } else if chunk_len == 0 {
                 let mut hdrs = BTreeMap::new();
                 hdrs.insert("authorization".into(), format!("Bearer {token}"));
                 hdrs.insert("content-type".into(), "application/octet-stream".into());
-                if chunk_len > 0 {
-                    hdrs.insert(
-                        "content-range".into(),
-                        format!("bytes {offset}-{}/{}", chunk_end - 1, req.total_size_bytes),
-                    );
-                } else {
-                    hdrs.insert("content-range".into(), "bytes */0".into());
-                }
+                hdrs.insert("content-length".into(), "0".into());
+                hdrs.insert("content-range".into(), "bytes */0".into());
                 let resp = coord
                     .http
                     .send(RendezvousHttpRequest {
                         method: "PUT".into(),
                         url: state.remote_session.clone(),
                         headers: hdrs,
-                        body: chunk,
+                        body: Vec::new(),
                     })
                     .await?;
-                let expected_final = chunk_end >= req.total_size_bytes;
-                let ok_status = if expected_final {
-                    (200..300).contains(&resp.status)
-                } else {
-                    resp.status == 308 || (200..300).contains(&resp.status)
-                };
-                if !ok_status {
+                if !(200..300).contains(&resp.status) {
+                    return Err(ProviderError::Failed {
+                        reason: crate::error::reason::SW_PROVIDER_FAILED,
+                        message: format!(
+                            "rendezvous gcs empty upload failed with HTTP {}",
+                            resp.status
+                        ),
+                    });
+                }
+                parts_uploaded += 1;
+            } else {
+                let mut sent_from = committed_offset.max(offset);
+                let mut sub_attempts = 0u32;
+                while sent_from < chunk_end {
+                    sub_attempts += 1;
+                    if sub_attempts > 32 {
+                        return Err(ProviderError::Failed {
+                            reason: crate::error::reason::SW_PROVIDER_FAILED,
+                            message: "rendezvous gcs chunk exceeded partial-ack retry budget".into(),
+                        });
+                    }
+                    let slice_start = (sent_from - offset) as usize;
+                    let sub_body = chunk[slice_start..].to_vec();
+                    let mut hdrs = BTreeMap::new();
+                    hdrs.insert("authorization".into(), format!("Bearer {token}"));
+                    hdrs.insert("content-type".into(), "application/octet-stream".into());
+                    hdrs.insert(
+                        "content-range".into(),
+                        format!(
+                            "bytes {sent_from}-{}/{}",
+                            chunk_end - 1,
+                            req.total_size_bytes
+                        ),
+                    );
+                    let resp = coord
+                        .http
+                        .send(RendezvousHttpRequest {
+                            method: "PUT".into(),
+                            url: state.remote_session.clone(),
+                            headers: hdrs,
+                            body: sub_body,
+                        })
+                        .await?;
+                    let expected_final = chunk_end >= req.total_size_bytes;
+                    if (200..300).contains(&resp.status) {
+                        committed_offset = chunk_end;
+                        sent_from = chunk_end;
+                        break;
+                    }
+                    if resp.status == 308 {
+                        let acked_next = resp
+                            .header("range")
+                            .and_then(parse_gcs_committed_end)
+                            .map_or(sent_from, |end| end.saturating_add(1));
+                        if acked_next <= sent_from || acked_next > chunk_end {
+                            return Err(ProviderRefusal::new(
+                                transfer_reason::SW_TRANSFER_INTEGRITY,
+                                format!(
+                                    "GCS 308 Range acknowledged invalid offset {acked_next} (expected within {}..={chunk_end})",
+                                    sent_from + 1
+                                ),
+                            )
+                            .action(Action::EXEC)
+                            .resource(req.resource)
+                            .into());
+                        }
+                        committed_offset = acked_next;
+                        sent_from = acked_next;
+                        if expected_final && sent_from >= chunk_end {
+                            return Err(ProviderError::Failed {
+                                reason: crate::error::reason::SW_PROVIDER_FAILED,
+                                message: "GCS final chunk returned 308 instead of 2xx completion"
+                                    .into(),
+                            });
+                        }
+                        continue;
+                    }
                     return Err(ProviderError::Failed {
                         reason: crate::error::reason::SW_PROVIDER_FAILED,
                         message: format!(
@@ -172,7 +241,6 @@ pub(crate) async fn gcs_upload_stream<R: Read>(
                         ),
                     });
                 }
-                committed_offset = chunk_end;
                 state.completed_parts.insert(
                     part_num,
                     CompletedPart {
@@ -326,6 +394,39 @@ pub(crate) async fn gcs_abort_resumable(
         Err(ProviderError::Failed {
             reason: crate::error::reason::SW_PROVIDER_FAILED,
             message: format!("GCS abort resumable failed with HTTP {}", resp.status),
+        })
+    }
+}
+
+pub(crate) async fn gcs_get_empty(
+    coord: &RendezvousCoordinator<'_>,
+    object_key: &str,
+    resource: &str,
+) -> Result<Vec<u8>, ProviderError> {
+    let token = bearer_cred(coord.credentials, resource)?;
+    let base = coord.config.endpoint.trim().trim_end_matches('/');
+    let url = format!(
+        "{base}/storage/v1/b/{}/o/{}?alt=media",
+        percent_encode(&coord.config.bucket, false),
+        percent_encode(object_key, false),
+    );
+    let mut hdrs = BTreeMap::new();
+    hdrs.insert("authorization".into(), format!("Bearer {token}"));
+    let resp = coord
+        .http
+        .send(RendezvousHttpRequest {
+            method: "GET".into(),
+            url,
+            headers: hdrs,
+            body: Vec::new(),
+        })
+        .await?;
+    if resp.status == 200 {
+        Ok(resp.body)
+    } else {
+        Err(ProviderError::Failed {
+            reason: crate::error::reason::SW_PROVIDER_FAILED,
+            message: format!("GCS GetObject (empty) failed with HTTP {}", resp.status),
         })
     }
 }

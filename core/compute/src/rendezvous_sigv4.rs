@@ -265,8 +265,8 @@ pub fn parse_url_origin(url: &str) -> Option<(&str, &str)> {
     if scheme != "https" && scheme != "http" {
         return None;
     }
-    let authority = rest.split(['/', '?', '#']).next()?;
-    if authority.is_empty() {
+    let authority = rest.split(['/', '?', '#', '\\']).next()?;
+    if authority.is_empty() || authority.contains('@') {
         return None;
     }
     Some((scheme, authority))

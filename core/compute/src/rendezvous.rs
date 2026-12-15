@@ -33,7 +33,13 @@ pub const DEFAULT_RENDEZVOUS_CROSSOVER_BYTES: u64 = 50 * 1024 * 1024;
 /// Default multipart/resumable part size (8 MiB).
 pub const DEFAULT_RENDEZVOUS_PART_BYTES: u64 = 8 * 1024 * 1024;
 
-/// Minimum allowed part size (64 KiB, keeping tests bounded while enforcing chunked streaming).
+/// Minimum S3/R2 non-final multipart part size (5 MiB per AWS S3 limits).
+pub const S3_MIN_MULTIPART_PART_BYTES: u64 = 5 * 1024 * 1024;
+
+/// Maximum S3/R2 multipart part count (10,000 per AWS S3 limits).
+pub const S3_MAX_MULTIPART_PARTS: u64 = 10_000;
+
+/// Minimum allowed part size for single-part / GCS / test uploads (64 KiB).
 pub const MIN_RENDEZVOUS_PART_BYTES: u64 = 64 * 1024;
 
 /// Maximum allowed part size (100 MiB).
@@ -82,6 +88,9 @@ pub struct RendezvousConfig {
     /// Permit `http://` ONLY for local loopback test fixtures (`127.0.0.1`, `[::1]`, `localhost`).
     #[serde(default)]
     pub allow_insecure_loopback: bool,
+    /// Permit sub-5 MiB non-final S3/R2 parts strictly for bounded unit tests.
+    #[serde(default)]
+    pub allow_small_test_parts: bool,
 }
 
 impl RendezvousConfig {
@@ -135,6 +144,55 @@ impl RendezvousConfig {
             .into());
         }
         Ok(())
+    }
+
+    /// Resolves a provider-valid part size for an upload of `total_size_bytes`.
+    /// Enforces S3/R2's 5 MiB non-final minimum (unless `allow_small_test_parts` is set) and
+    /// scales up when needed to stay within the 10,000-part S3/R2 limit.
+    pub fn plan_part_size(
+        &self,
+        total_size_bytes: u64,
+        resource: &str,
+    ) -> Result<u64, ProviderError> {
+        self.validate(resource)?;
+        let mut part = self.part_size_bytes;
+        if matches!(
+            self.kind,
+            RendezvousProviderKind::R2 | RendezvousProviderKind::S3
+        ) {
+            if !self.allow_small_test_parts
+                && total_size_bytes > part
+                && part < S3_MIN_MULTIPART_PART_BYTES
+            {
+                return Err(ProviderRefusal::new(
+                    transfer_reason::SW_TRANSFER_UNSUPPORTED,
+                    format!(
+                        "S3/R2 multipart upload requires part_size_bytes >= {S3_MIN_MULTIPART_PART_BYTES} for multi-part payloads (got {part})"
+                    ),
+                )
+                .action(Action::EXEC)
+                .resource(resource)
+                .into());
+            }
+            if total_size_bytes > 0 {
+                let min_for_limit = total_size_bytes.div_ceil(S3_MAX_MULTIPART_PARTS);
+                if min_for_limit > MAX_RENDEZVOUS_PART_BYTES {
+                    return Err(ProviderRefusal::new(
+                        transfer_reason::SW_TRANSFER_UNSUPPORTED,
+                        format!(
+                            "payload of {total_size_bytes} bytes exceeds S3/R2 {S3_MAX_MULTIPART_PARTS}-part ceiling at max part size {MAX_RENDEZVOUS_PART_BYTES}"
+                        ),
+                    )
+                    .action(Action::EXEC)
+                    .resource(resource)
+                    .into());
+                }
+                if min_for_limit > part {
+                    part = min_for_limit;
+                }
+            }
+        }
+        Ok(part)
     }
 
     /// Builds a clean, traversal-free object key under `key_prefix`.
@@ -336,7 +394,7 @@ pub struct RendezvousUploadRequest<'a> {
     pub checkpoint: Option<RendezvousResumeState>,
     /// Optional callback invoked after each durable part upload so callers can persist `0600`
     /// continuation state on disk without exposing secrets.
-    pub on_checkpoint: Option<&'a mut (dyn FnMut(&RendezvousResumeState) + Send)>,
+    pub on_checkpoint: Option<&'a mut (dyn FnMut(&RendezvousResumeState) + Send + Sync)>,
 }
 
 impl fmt::Debug for RendezvousUploadRequest<'_> {
@@ -443,6 +501,28 @@ impl<'a> RendezvousCoordinator<'a> {
         let mut hasher = Sha256::new();
         let mut offset = 0u64;
         let step = self.config.part_size_bytes;
+        if expected_size_bytes == 0 {
+            let bytes = match self.config.kind {
+                RendezvousProviderKind::R2 | RendezvousProviderKind::S3 => {
+                    crate::rendezvous_s3::s3_get_empty(self, object_key, resource).await?
+                }
+                RendezvousProviderKind::Gcs => {
+                    crate::rendezvous_gcs::gcs_get_empty(self, object_key, resource).await?
+                }
+            };
+            if !bytes.is_empty() {
+                return Err(ProviderRefusal::new(
+                    transfer_reason::SW_TRANSFER_INTEGRITY,
+                    format!(
+                        "rendezvous expected empty object, got {} bytes",
+                        bytes.len()
+                    ),
+                )
+                .action(Action::EXEC)
+                .resource(resource)
+                .into());
+            }
+        }
         while offset < expected_size_bytes {
             let end_inclusive = offset
                 .saturating_add(step)
@@ -598,3 +678,7 @@ pub(crate) fn part_sha256(bytes: &[u8]) -> String {
 #[cfg(test)]
 #[path = "rendezvous_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "rendezvous_edge_tests.rs"]
+mod edge_tests;

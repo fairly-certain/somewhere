@@ -136,6 +136,17 @@ impl RendezvousHttp for MockObjectStore {
                             body: Vec::new(),
                         });
                     };
+                    if range == "bytes */0" {
+                        let final_key = key.clone();
+                        let final_bytes = buf.clone();
+                        g.gcs_sessions.remove(&req.url);
+                        g.objects.insert(final_key, final_bytes);
+                        return Ok(RendezvousHttpResponse {
+                            status: 200,
+                            headers: BTreeMap::new(),
+                            body: Vec::new(),
+                        });
+                    }
                     if range.starts_with("bytes */") {
                         let mut hdrs = BTreeMap::new();
                         if !buf.is_empty() {
@@ -186,9 +197,10 @@ impl RendezvousHttp for MockObjectStore {
                             body: Vec::new(),
                         });
                     };
+                    let has_range = req.headers.contains_key("range");
                     let slice = slice_range(obj, req.headers.get("range"));
                     return Ok(RendezvousHttpResponse {
-                        status: 206,
+                        status: if has_range { 206 } else { 200 },
                         headers: BTreeMap::new(),
                         body: slice,
                     });
@@ -275,7 +287,7 @@ impl RendezvousHttp for MockObjectStore {
                 return Ok(RendezvousHttpResponse {
                     status: 200,
                     headers: BTreeMap::new(),
-                    body: b"<CompleteMultipartUploadResult/>".to_vec(),
+                    body: b"<CompleteMultipartUploadResult><ETag>\"final-etag\"</ETag></CompleteMultipartUploadResult>".to_vec(),
                 });
             }
             if req.method == "DELETE" && query_param(&req.url, "uploadId").is_some() {
@@ -295,8 +307,9 @@ impl RendezvousHttp for MockObjectStore {
                         body: Vec::new(),
                     });
                 };
+                let has_range = req.headers.contains_key("range");
                 return Ok(RendezvousHttpResponse {
-                    status: 206,
+                    status: if has_range { 206 } else { 200 },
                     headers: BTreeMap::new(),
                     body: slice_range(obj, req.headers.get("range")),
                 });
@@ -375,6 +388,7 @@ fn r2_s3_and_gcs_recover_interrupted_multipart_clean_up_zero_orphans_and_enforce
             part_size_bytes: MIN_RENDEZVOUS_PART_BYTES,
             crossover_bytes: 50 * 1024 * 1024,
             allow_insecure_loopback: false,
+            allow_small_test_parts: true,
         };
         let (store, st) = MockObjectStore::new(endpoint);
         let coord = RendezvousCoordinator {
@@ -556,6 +570,7 @@ fn r2_s3_and_gcs_recover_interrupted_multipart_clean_up_zero_orphans_and_enforce
         part_size_bytes: MIN_RENDEZVOUS_PART_BYTES,
         crossover_bytes: 50 * 1024 * 1024,
         allow_insecure_loopback: false,
+        allow_small_test_parts: true,
     };
     let creds = RendezvousCredentials::Bearer {
         token: "ya29.token".into(),
