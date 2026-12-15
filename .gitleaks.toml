@@ -15,8 +15,8 @@ commits = [
 regexTarget = "secret"
 regexes = [
     '''^secrets\.(bind|unbind)\.v1\.?$''',
-    # Dummy 0..f hex string used in status.rs redaction unit tests to prove session_binding_token is stripped.
-    '''0123456789abcdef0123456789abcdef''',
+    # Dummy 0..f hex string used in status.rs / devices_screen redaction unit tests to prove session_binding_token is stripped.
+    '''(?i)0123456789abcdef0123456789abcdef''',
     # Synthetic self-signed test key for `node.example.ts.net` in daemon/federation/src/listener.rs unit tests.
     '''MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgiGtRgnvOpnkDHts4''',
     # RFC 6455 §1.2 public WebSocket example nonce (base64("the sample nonce")) in guest/sw-emu-bridge/tests/stream.rs.
