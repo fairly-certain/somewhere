@@ -231,7 +231,10 @@ async fn rig() -> Rig {
     tokio::spawn(sw_broker::run(
         broker_in,
         broker_out,
-        sw_broker::Options { roots },
+        sw_broker::Options {
+            roots,
+            ..sw_broker::Options::default()
+        },
     ));
     let (to_broker, mut outbox) = tokio::sync::mpsc::unbounded_channel::<ToBroker>();
     let grants = Arc::new(Grants::default());
@@ -284,6 +287,7 @@ async fn rig() -> Rig {
                     Some(_) => Verdict::Allow {
                         base: base.clone(),
                         header: ["PRIVATE-TOKEN".into(), SECRET.into()],
+                        limits: None,
                     },
                 };
                 let _ = answers.send(ToBroker::Answer { id: *id, verdict });

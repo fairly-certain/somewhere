@@ -297,6 +297,7 @@ fn decide(
         Ok(header) => Verdict::Allow {
             base: destination.base.clone(),
             header,
+            limits: None,
         },
         Err(e) => refuse("SW_ACCESS_SECRET", e.to_string()),
     }

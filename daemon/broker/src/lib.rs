@@ -20,6 +20,9 @@
 )]
 
 pub mod protocol;
+mod stream;
+
+pub use stream::{DEFAULT_MAX_STREAMS_PER_PRINCIPAL, StreamAbort};
 
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -30,13 +33,17 @@ use std::time::Duration;
 
 use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt, Full};
-use hyper::body::{Bytes, Frame, Incoming};
+use hyper::body::{Bytes, Incoming};
 use hyper::header::{HeaderMap, HeaderName, HeaderValue};
 use hyper::{Request, Response, StatusCode};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::protocol::{FromBroker, ToBroker, VERSION, Verdict};
+use crate::stream::{
+    AbortSlot, ActiveStreams, BoundedBody, Counted, REASON_BODY_LIMIT, REASON_RATE_LIMITED,
+    content_length, request_abort_status,
+};
 
 /// The headers a guest's request may never carry: the broker adds the credential itself.
 pub const CREDENTIAL_HEADERS: &[&str] = &[
@@ -81,15 +88,18 @@ pub enum BrokerError {
 pub struct Options {
     /// PEM certificates trusted beside the system's, such as a local test server's.
     pub roots: Vec<u8>,
+    /// Maximum concurrent active streams per principal (`0` uses [`DEFAULT_MAX_STREAMS_PER_PRINCIPAL`]).
+    pub max_streams_per_principal: usize,
 }
 
-/// The broker's shared state: the line to `forged`, the asks waiting for an answer, and the
-/// one HTTPS client.
+/// The broker's shared state: the line to `forged`, the asks waiting for an answer, the
+/// active-stream registry, and the one HTTPS client.
 struct Shared {
     out: mpsc::UnboundedSender<FromBroker>,
     pending: Mutex<HashMap<u64, oneshot::Sender<Verdict>>>,
     next: AtomicU64,
     client: reqwest::Client,
+    streams: Arc<ActiveStreams>,
 }
 
 impl Shared {
@@ -157,6 +167,7 @@ where
         pending: Mutex::new(HashMap::new()),
         next: AtomicU64::new(1),
         client,
+        streams: ActiveStreams::new(options.max_streams_per_principal),
     });
     let writer = async move {
         let mut output = output;
@@ -202,7 +213,21 @@ where
                     shared.send(FromBroker::Opened { listener, error });
                 }
                 ToBroker::Close { listener } => {
-                    drop(listeners.remove(&listener));
+                    if let Some(listening) = listeners.remove(&listener) {
+                        shared
+                            .streams
+                            .revoke(&listening.principal, None, Some(&listening.epoch));
+                        drop(listening);
+                    }
+                }
+                ToBroker::Revoke {
+                    principal,
+                    destination,
+                    epoch,
+                } => {
+                    shared
+                        .streams
+                        .revoke(&principal, destination.as_deref(), epoch.as_deref());
                 }
                 ToBroker::Answer { id, verdict } => {
                     if let Some(reply) = shared.pending().remove(&id) {
@@ -225,6 +250,8 @@ where
 struct Listening {
     task: tokio::task::AbortHandle,
     path: PathBuf,
+    principal: String,
+    epoch: String,
 }
 
 impl Drop for Listening {
@@ -254,6 +281,8 @@ fn open(
     let shared = shared.clone();
     let principal = principal.to_owned();
     let epoch = epoch.to_owned();
+    let saved_principal = principal.to_owned();
+    let saved_epoch = epoch.to_owned();
     let task = accepts.spawn(async move {
         let mut connections = tokio::task::JoinSet::new();
         loop {
@@ -284,6 +313,8 @@ fn open(
     Ok(Listening {
         task,
         path: path.to_owned(),
+        principal: saved_principal,
+        epoch: saved_epoch,
     })
 }
 
@@ -383,8 +414,12 @@ async fn handle(
             "forged did not answer the broker",
         );
     };
-    let (base, [name, value]) = match verdict {
-        Verdict::Allow { base, header } => (base, header),
+    let (base, [name, value], limits) = match verdict {
+        Verdict::Allow {
+            base,
+            header,
+            limits,
+        } => (base, header, limits.unwrap_or_default()),
         Verdict::Refuse { reason, message } => {
             return refusal(StatusCode::FORBIDDEN, &reason, &message);
         }
@@ -407,20 +442,87 @@ async fn handle(
             "the method does not read",
         );
     };
+    if let Some(max_req) = limits.max_request_bytes
+        && let Some(declared) = content_length(request.headers())
+        && declared > max_req
+    {
+        shared.send(refused_here(REASON_BODY_LIMIT));
+        return refusal(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            REASON_BODY_LIMIT,
+            &format!("request body {declared} bytes exceeds the {max_req}-byte limit"),
+        );
+    }
+    let active = match shared.streams.register(principal, epoch, &destination) {
+        Ok(active) => active,
+        Err(cap) => {
+            shared.send(refused_here(REASON_RATE_LIMITED));
+            return refusal(
+                StatusCode::TOO_MANY_REQUESTS,
+                REASON_RATE_LIMITED,
+                &format!("principal reached the {cap}-stream concurrency limit"),
+            );
+        }
+    };
+    let idle_timeout = limits.idle_timeout_ms.map(Duration::from_millis);
     let (parts, body) = request.into_parts();
     let mut headers = HeaderMap::new();
     forwarded(&parts.headers, &mut headers);
     headers.insert(name, value);
-    let sent = shared
+    let request_bytes = Arc::new(AtomicU64::new(0));
+    let req_abort = AbortSlot::default();
+    let bounded_req = BoundedBody::new(
+        body,
+        limits.max_request_bytes,
+        idle_timeout,
+        active.req_body_cancel,
+        Arc::clone(&request_bytes),
+        req_abort.clone(),
+    );
+    let send_fut = shared
         .client
         .request(method_value, format!("{base}{path}"))
         .headers(headers)
-        .body(reqwest::Body::wrap(body))
-        .send()
-        .await;
+        .body(reqwest::Body::wrap(bounded_req))
+        .send();
+    tokio::pin!(send_fut);
+    let sent = tokio::select! {
+        biased;
+        revoked = active.send_cancel => {
+            if let Ok(reason) = revoked {
+                shared.send(FromBroker::Used {
+                    principal: principal.to_owned(),
+                    destination,
+                    status: StatusCode::FORBIDDEN.as_u16(),
+                    bytes: 0,
+                    request_bytes: request_bytes.load(Ordering::Relaxed),
+                    aborted_reason: Some(reason.to_owned()),
+                });
+                return refusal(
+                    StatusCode::FORBIDDEN,
+                    reason,
+                    "grant was revoked while the request was in flight",
+                );
+            }
+            send_fut.await
+        }
+        res = &mut send_fut => res,
+    };
     let answer = match sent {
         Ok(answer) => answer,
         Err(e) => {
+            if let Some(reason) = req_abort.get() {
+                let (status, message) = request_abort_status(reason);
+                shared.send(FromBroker::Used {
+                    principal: principal.to_owned(),
+                    destination,
+                    status: status.as_u16(),
+                    bytes: 0,
+                    request_bytes: request_bytes.load(Ordering::Relaxed),
+                    aborted_reason: Some(reason.to_owned()),
+                });
+                return refusal(status, reason, &message);
+            }
             // The error names the URL at most, never a header.
             let mut causes = String::new();
             let mut source = std::error::Error::source(&e);
@@ -433,6 +535,24 @@ async fn handle(
         }
     };
     let status = answer.status();
+    if let Some(max_resp) = limits.max_response_bytes
+        && let Some(declared) = content_length(answer.headers())
+        && declared > max_resp
+    {
+        shared.send(FromBroker::Used {
+            principal: principal.to_owned(),
+            destination,
+            status: status.as_u16(),
+            bytes: 0,
+            request_bytes: request_bytes.load(Ordering::Relaxed),
+            aborted_reason: Some(REASON_BODY_LIMIT.to_owned()),
+        });
+        return refusal(
+            StatusCode::BAD_GATEWAY,
+            REASON_BODY_LIMIT,
+            &format!("response body {declared} bytes exceeds the {max_resp}-byte limit"),
+        );
+    }
     let mut response = Response::builder().status(status.as_u16());
     if let Some(out) = response.headers_mut() {
         forwarded(answer.headers(), out);
@@ -440,24 +560,28 @@ async fn handle(
             out.insert(hyper::header::CONTENT_LENGTH, length.clone());
         }
     }
+    let resp_bytes = Arc::new(AtomicU64::new(0));
+    let resp_abort = AbortSlot::default();
     let counter = Counted {
-        shared: shared.clone(),
+        out: shared.out.clone(),
         principal: principal.to_owned(),
         destination,
         status: status.as_u16(),
-        bytes: AtomicU64::new(0),
+        bytes: Arc::clone(&resp_bytes),
+        request_bytes,
+        abort: resp_abort.clone(),
+        _guard: active.guard,
     };
-    let body = reqwest::Body::from(answer)
-        .map_frame(move |frame: Frame<Bytes>| {
-            if let Some(data) = frame.data_ref() {
-                counter
-                    .bytes
-                    .fetch_add(data.len() as u64, Ordering::Relaxed);
-            }
-            frame
-        })
-        .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)
-        .boxed();
+    let body = BoundedBody::new(
+        reqwest::Body::from(answer),
+        limits.max_response_bytes,
+        idle_timeout,
+        active.resp_body_cancel,
+        resp_bytes,
+        resp_abort,
+    )
+    .with_hold(counter)
+    .boxed();
     response.body(body).unwrap_or_else(|_| {
         refusal(
             StatusCode::BAD_GATEWAY,
@@ -465,25 +589,4 @@ async fn handle(
             "the answer's headers do not read",
         )
     })
-}
-
-/// Counts an answer's body as it streams, and tells `forged` when it is dropped: when the
-/// answer has been sent, or the guest went away.
-struct Counted {
-    shared: Arc<Shared>,
-    principal: String,
-    destination: String,
-    status: u16,
-    bytes: AtomicU64,
-}
-
-impl Drop for Counted {
-    fn drop(&mut self) {
-        self.shared.send(FromBroker::Used {
-            principal: std::mem::take(&mut self.principal),
-            destination: std::mem::take(&mut self.destination),
-            status: self.status,
-            bytes: self.bytes.load(Ordering::Relaxed),
-        });
-    }
 }

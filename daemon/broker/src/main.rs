@@ -48,7 +48,10 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let options = sw_broker::Options { roots };
+    let options = sw_broker::Options {
+        roots,
+        ..sw_broker::Options::default()
+    };
     match runtime.block_on(sw_broker::run(
         tokio::io::stdin(),
         tokio::io::stdout(),

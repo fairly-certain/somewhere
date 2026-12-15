@@ -23,8 +23,31 @@ pub enum ToBroker {
     },
     /// Close the socket and every connection it accepted.
     Close { listener: String },
+    /// Immediately interrupt every in-flight stream matching `principal`, optionally
+    /// narrowed to `destination` and/or `epoch`.
+    Revoke {
+        principal: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        destination: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        epoch: Option<String>,
+    },
     /// The answer to the ask `id`.
     Answer { id: u64, verdict: Verdict },
+}
+
+/// Optional per-request streaming ceilings and idle deadline attached to [`Verdict::Allow`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StreamLimits {
+    /// Maximum request body bytes forwarded upstream (`None` = unlimited).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_request_bytes: Option<u64>,
+    /// Maximum response body bytes forwarded downstream (`None` = unlimited).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_response_bytes: Option<u64>,
+    /// Maximum idle gap between consecutive body frames in milliseconds (`None` = no override).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_timeout_ms: Option<u64>,
 }
 
 /// `forged`'s answer to one request.
@@ -35,6 +58,8 @@ pub enum Verdict {
     Allow {
         base: String,
         header: [String; 2],
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limits: Option<StreamLimits>,
     },
     Refuse {
         reason: String,
@@ -45,10 +70,15 @@ pub enum Verdict {
 impl std::fmt::Debug for Verdict {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Verdict::Allow { base, header } => f
+            Verdict::Allow {
+                base,
+                header,
+                limits,
+            } => f
                 .debug_struct("Allow")
                 .field("base", base)
                 .field("header", &header[0])
+                .field("limits", limits)
                 .finish_non_exhaustive(),
             Verdict::Refuse { reason, message } => f
                 .debug_struct("Refuse")
@@ -57,6 +87,10 @@ impl std::fmt::Debug for Verdict {
                 .finish(),
         }
     }
+}
+
+fn is_zero(value: &u64) -> bool {
+    *value == 0
 }
 
 /// What the broker sends.
@@ -96,5 +130,9 @@ pub enum FromBroker {
         destination: String,
         status: u16,
         bytes: u64,
+        #[serde(default, skip_serializing_if = "is_zero")]
+        request_bytes: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        aborted_reason: Option<String>,
     },
 }

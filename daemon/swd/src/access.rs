@@ -8,7 +8,7 @@
 //! it, and opens or closes the sockets of the machines whose state or Generation moved. A
 //! container sees the directory at `/run/forge`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -173,6 +173,9 @@ pub struct Brokered {
     bundles: Mutex<BTreeMap<String, (PathBuf, usize)>>,
     /// The starts waiting for their socket to open, by listener.
     waiting: Mutex<BTreeMap<String, Vec<Opened>>>,
+    /// Active `(principal, destination)` grants last observed in the `access` View, used to
+    /// push immediate `ToBroker::Revoke` signals when a grant is revoked mid-stream.
+    active_grants: Mutex<BTreeSet<(String, String)>>,
     sender: Mutex<Option<mpsc::UnboundedSender<ToBroker>>>,
     opened: AtomicU64,
     /// The daemon's epoch, which every socket's epoch begins with, once `run` knows it.
@@ -203,6 +206,7 @@ impl Brokered {
             sockets: Mutex::new(BTreeMap::new()),
             bundles: Mutex::new(BTreeMap::new()),
             waiting: Mutex::new(BTreeMap::new()),
+            active_grants: Mutex::new(BTreeSet::new()),
             sender: Mutex::new(None),
             opened: AtomicU64::new(0),
             epoch: AtomicU64::new(0),
@@ -248,8 +252,37 @@ impl Brokered {
             epoch,
             &crate::contexts::read_broker_view(daemon, "machines").await,
         );
-        crate::access_sync::sync_grants(&self.contexts, &self.access, daemon, load_into_access)
-            .await;
+        let snap =
+            crate::access_sync::sync_grants(&self.contexts, &self.access, daemon, load_into_access)
+                .await;
+        self.apply_grant_sync(snap, !load_into_access);
+    }
+
+    /// Immediately interrupts any in-flight broker streams for `principal` (optionally scoped
+    /// to one `destination`).
+    pub fn revoke_active(&self, principal: &str, destination: Option<&str>) {
+        self.send(ToBroker::Revoke {
+            principal: principal.to_owned(),
+            destination: destination.map(str::to_owned),
+            epoch: None,
+        });
+    }
+
+    fn apply_grant_sync(
+        &self,
+        snap: crate::access_sync::GrantSyncSnapshot,
+        emit_revocations: bool,
+    ) {
+        let revoked = {
+            let mut active = self
+                .active_grants
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            crate::access_sync::diff_revoked_grants(&mut active, snap, emit_revocations)
+        };
+        for (principal, destination) in revoked {
+            self.revoke_active(&principal, Some(&destination));
+        }
     }
 
     /// Returns the broker socket epoch currently open for `principal`, if any.
@@ -396,7 +429,9 @@ impl Brokered {
     /// Runs brokered access for `daemon` until it stops: loads the grants the log holds,
     /// starts `forge-broker` and keeps it running, and follows the machines and access Views.
     pub async fn run(self: Arc<Self>, daemon: Daemon) {
-        crate::access_sync::sync_grants(&self.contexts, &self.access, &daemon, true).await;
+        let initial =
+            crate::access_sync::sync_grants(&self.contexts, &self.access, &daemon, true).await;
+        self.apply_grant_sync(initial, false);
         let epoch = daemon.info().epoch.get();
         self.epoch.store(epoch, Ordering::Relaxed);
         let mut supervisor = tokio::task::JoinSet::new();
@@ -420,7 +455,10 @@ impl Brokered {
                 );
             }
             if touched_access {
-                crate::access_sync::sync_grants(&self.contexts, &self.access, &daemon, false).await;
+                let snap =
+                    crate::access_sync::sync_grants(&self.contexts, &self.access, &daemon, false)
+                        .await;
+                self.apply_grant_sync(snap, true);
             }
         }
         for principal in self.sockets().keys().cloned().collect::<Vec<_>>() {
@@ -559,6 +597,7 @@ impl Brokered {
                             Answer::Allow { base, header } => Verdict::Allow {
                                 base,
                                 header: [header.0, header.1],
+                                limits: None,
                             },
                             Answer::Refuse { reason, message } => Verdict::Refuse {
                                 reason: reason.to_string(),
