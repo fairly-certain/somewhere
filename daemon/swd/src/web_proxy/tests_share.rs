@@ -14,7 +14,10 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
 
 use super::share::{ShareBackend, ShareManager};
-use super::share_proxy::{is_blocked_dev_path, is_blocked_dev_path_for_scope};
+use super::share_proxy::{
+    is_blocked_dev_path, is_blocked_dev_path_for_scope, is_service_worker_script_request,
+    strip_edge_auth,
+};
 use super::tests::{LOCAL, files, machine_with_gen, world};
 
 #[derive(Default)]
@@ -425,4 +428,171 @@ async fn share_forwards_websocket_upgrade_through_guarded_listener() {
     let mut reply = [0u8; 4];
     client.read_exact(&mut reply).await.unwrap();
     assert_eq!(&reply, b"pong");
+}
+
+#[test]
+fn edge_auth_stripping_and_service_worker_detection() {
+    use hyper::header::{HeaderMap, HeaderValue};
+
+    let mut headers = HeaderMap::new();
+    headers.insert("cf-access-jwt-assertion", HeaderValue::from_static("jwt.1"));
+    headers.insert(
+        "cf-access-authenticated-user-email",
+        HeaderValue::from_static("ada@example.com"),
+    );
+    headers.insert("tailscale-user-login", HeaderValue::from_static("ada@ts"));
+    headers.insert("tailscale-user-name", HeaderValue::from_static("Ada"));
+    headers.insert("tailscale-caps", HeaderValue::from_static("{}"));
+    headers.insert("x-app-header", HeaderValue::from_static("keep"));
+    headers.append(
+        hyper::header::COOKIE,
+        HeaderValue::from_bytes(
+            b"app=1; CF_Authorization=edge.tok; CF_AppSession=sess; __sw_grant=sws_1; bin=\xc3\xa9",
+        )
+        .unwrap(),
+    );
+    headers.append(
+        hyper::header::COOKIE,
+        HeaderValue::from_static("CF_Authorization=only_edge"),
+    );
+
+    strip_edge_auth(&mut headers);
+
+    assert!(!headers.contains_key("cf-access-jwt-assertion"));
+    assert!(!headers.contains_key("cf-access-authenticated-user-email"));
+    assert!(!headers.contains_key("tailscale-user-login"));
+    assert!(!headers.contains_key("tailscale-user-name"));
+    assert!(!headers.contains_key("tailscale-caps"));
+    assert_eq!(headers.get("x-app-header").unwrap(), "keep");
+    let cookies: Vec<&[u8]> = headers
+        .get_all(hyper::header::COOKIE)
+        .iter()
+        .map(HeaderValue::as_bytes)
+        .collect();
+    assert_eq!(cookies, vec![b"app=1; bin=\xc3\xa9".as_slice()]);
+
+    let mut sw = HeaderMap::new();
+    sw.insert("service-worker", HeaderValue::from_static("script"));
+    assert!(is_service_worker_script_request(&sw));
+
+    let mut fetch_dest = HeaderMap::new();
+    fetch_dest.insert("sec-fetch-dest", HeaderValue::from_static("ServiceWorker"));
+    assert!(is_service_worker_script_request(&fetch_dest));
+
+    let mut normal = HeaderMap::new();
+    normal.insert("sec-fetch-dest", HeaderValue::from_static("script"));
+    assert!(!is_service_worker_script_request(&normal));
+}
+
+#[tokio::test]
+async fn share_strips_edge_auth_and_blocks_service_worker_scripts() {
+    let guest_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let guest_port = guest_listener.local_addr().unwrap().port();
+    let hits = Arc::new(Mutex::new(0usize));
+    let guest_hits = hits.clone();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = guest_listener.accept().await {
+            let guest_hits = guest_hits.clone();
+            tokio::spawn(async move {
+                *guest_hits.lock().unwrap() += 1;
+                let mut buf = [0u8; 4096];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let body = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let (base, _fake, clock) = world(
+        vec![machine_with_gen("int-edge", LOCAL, true, "res-int-edge:1")],
+        false,
+    );
+    let proxy = Arc::new(base.with_loopback_guests());
+    let reader = files(&[("int-edge", Ok(format!("frontend {guest_port}")))]);
+    proxy.refresh(&reader, false).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mgr = ShareManager::new(
+        proxy.clone(),
+        clock.clone(),
+        Arc::new(RecordingShareBackend::default()),
+        dir.path().join("ingress-shares.json"),
+        "dmn_local".into(),
+    );
+    let outcome = mgr
+        .share(
+            Some(&reader),
+            ShareRequest {
+                attempt_key: "op_edge:0".into(),
+                machine: "int-edge".into(),
+                service: Some("frontend".into()),
+                port: None,
+                provider: "tailscale-serve".into(),
+                scope: ShareScope::Tailnet,
+                ttl_seconds: 600,
+                block_dev_paths: true,
+            },
+        )
+        .await
+        .unwrap();
+    let addr = mgr.local_addr(&outcome.share.share_id).unwrap();
+
+    // 1. Edge-auth headers and cookies are stripped while app cookies survive.
+    let mut s = TcpStream::connect(addr).await.unwrap();
+    s.write_all(
+        b"GET /app HTTP/1.1\r\n\
+          Host: node.tailnet.ts.net:8443\r\n\
+          Cf-Access-Jwt-Assertion: cf.secret.jwt\r\n\
+          Tailscale-User-Login: ada@example.ts.net\r\n\
+          Cookie: app_sid=keepme; CF_Authorization=cf.cookie.jwt; __sw_grant=sws_secret\r\n\
+          Connection: close\r\n\r\n",
+    )
+    .await
+    .unwrap();
+    let mut resp = String::new();
+    s.read_to_string(&mut resp).await.unwrap();
+    assert!(resp.starts_with("HTTP/1.1 200 OK"), "{resp}");
+    assert!(resp.contains("app_sid=keepme"), "{resp}");
+    for forbidden in [
+        "cf.secret.jwt",
+        "cf-access-jwt-assertion",
+        "ada@example.ts.net",
+        "tailscale-user-login",
+        "cf.cookie.jwt",
+        "CF_Authorization",
+        "sws_secret",
+        "__sw_grant",
+    ] {
+        assert!(
+            !resp
+                .to_ascii_lowercase()
+                .contains(&forbidden.to_ascii_lowercase()),
+            "guest must never observe {forbidden}:\n{resp}"
+        );
+    }
+    assert_eq!(*hits.lock().unwrap(), 1);
+
+    // 2. Service worker script fetches are refused with 403 and never reach the guest.
+    for req in [
+        b"GET /sw.js HTTP/1.1\r\nHost: node.tailnet.ts.net:8443\r\nService-Worker: script\r\nConnection: close\r\n\r\n".as_slice(),
+        b"GET /worker.js HTTP/1.1\r\nHost: node.tailnet.ts.net:8443\r\nSec-Fetch-Dest: serviceworker\r\nConnection: close\r\n\r\n".as_slice(),
+    ] {
+        let mut sw_stream = TcpStream::connect(addr).await.unwrap();
+        sw_stream.write_all(req).await.unwrap();
+        let mut sw_resp = String::new();
+        sw_stream.read_to_string(&mut sw_resp).await.unwrap();
+        assert!(
+            sw_resp.starts_with("HTTP/1.1 403 Forbidden"),
+            "expected 403 for service worker fetch, got:\n{sw_resp}"
+        );
+    }
+    assert_eq!(
+        *hits.lock().unwrap(),
+        1,
+        "blocked service worker fetches must not reach guest"
+    );
 }

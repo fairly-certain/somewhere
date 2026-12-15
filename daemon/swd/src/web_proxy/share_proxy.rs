@@ -2,16 +2,18 @@
 //! Phase 3A/3B ingress shares.
 //!
 //! Enforces live TTL expiry (`410 Gone`), live machine resource Generation fencing (`410 Gone`),
-//! percent-decoding dev-introspection path blocking (`403 Forbidden`), upstream connect/header
-//! timeouts (`CONNECT_TIMEOUT` / `HEADER_TIMEOUT`), `Set-Cookie` parent-domain stripping, and
-//! full bidirectional `101 Switching Protocols` WebSocket upgrades via `serve::forward_stream`.
+//! percent-decoding dev-introspection path blocking (`403 Forbidden`), service-worker script
+//! blocking (`403 Forbidden`), edge-auth header/cookie stripping (Cloudflare Access, Tailscale
+//! Serve, and `__sw_grant`), upstream connect/header timeouts (`CONNECT_TIMEOUT` /
+//! `HEADER_TIMEOUT`), `Set-Cookie` parent-domain stripping, and full bidirectional `101 Switching
+//! Protocols` WebSocket upgrades via `serve::forward_stream`.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
 
 use axum::body::Body;
 use hyper::body::Incoming;
-use hyper::header::{self, HeaderValue};
+use hyper::header::{self, HeaderMap, HeaderName, HeaderValue};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Request, Response, StatusCode};
@@ -32,6 +34,95 @@ use super::share::StoredShare;
 #[cfg(test)]
 pub(crate) fn is_blocked_dev_path(raw_path: &str) -> bool {
     is_blocked_dev_path_for_scope(raw_path, sw_family_ingress::ShareScope::Public)
+}
+
+fn cookie_pairs(line: &HeaderValue) -> impl Iterator<Item = &[u8]> {
+    line.as_bytes()
+        .split(|&b| b == b';')
+        .map(trim_ascii_bytes)
+        .filter(|pair| !pair.is_empty())
+}
+
+fn trim_ascii_bytes(mut bytes: &[u8]) -> &[u8] {
+    while let Some((&first, rest)) = bytes.split_first() {
+        if first.is_ascii_whitespace() {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    while let Some((&last, rest)) = bytes.split_last() {
+        if last.is_ascii_whitespace() {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    bytes
+}
+
+fn is_edge_auth_cookie(pair: &[u8]) -> bool {
+    let name = match pair.iter().position(|&b| b == b'=') {
+        Some(idx) => trim_ascii_bytes(&pair[..idx]),
+        None => pair,
+    };
+    name.eq_ignore_ascii_case(b"cf_authorization")
+        || name.eq_ignore_ascii_case(b"cf_appsession")
+        || name.eq_ignore_ascii_case(b"__sw_grant")
+}
+
+/// Strips edge-proxy identity headers (Cloudflare Access `Cf-Access-*` and Tailscale Serve
+/// `Tailscale-*`) and edge-auth cookies (`CF_Authorization`, `CF_AppSession`, `__sw_grant`) so an
+/// untrusted shared guest app can never read operator edge credentials or identity assertions.
+pub(crate) fn strip_edge_auth(headers: &mut HeaderMap) {
+    let to_remove: Vec<HeaderName> = headers
+        .keys()
+        .filter(|name| {
+            let s = name.as_str();
+            s.starts_with("cf-access-") || s.starts_with("tailscale-")
+        })
+        .cloned()
+        .collect();
+    for name in to_remove {
+        headers.remove(name);
+    }
+
+    let lines: Vec<HeaderValue> = headers.get_all(header::COOKIE).iter().cloned().collect();
+    if !lines.iter().flat_map(cookie_pairs).any(is_edge_auth_cookie) {
+        return;
+    }
+    headers.remove(header::COOKIE);
+    for line in &lines {
+        let kept: Vec<&[u8]> = cookie_pairs(line)
+            .filter(|pair| !is_edge_auth_cookie(pair))
+            .collect();
+        if kept.is_empty() {
+            continue;
+        }
+        let mut joined = Vec::new();
+        for (i, pair) in kept.iter().enumerate() {
+            if i > 0 {
+                joined.extend_from_slice(b"; ");
+            }
+            joined.extend_from_slice(pair);
+        }
+        if let Ok(val) = HeaderValue::from_bytes(&joined) {
+            headers.append(header::COOKIE, val);
+        }
+    }
+}
+
+/// Returns `true` when the browser is fetching or updating a service worker script, which is
+/// refused on external shares so an untrusted guest build cannot persist across VM generations.
+pub(crate) fn is_service_worker_script_request(headers: &HeaderMap) -> bool {
+    headers
+        .get_all("service-worker")
+        .iter()
+        .any(|v| trim_ascii_bytes(v.as_bytes()).eq_ignore_ascii_case(b"script"))
+        || headers
+            .get_all("sec-fetch-dest")
+            .iter()
+            .any(|v| trim_ascii_bytes(v.as_bytes()).eq_ignore_ascii_case(b"serviceworker"))
 }
 
 fn plain(status: StatusCode, text: impl Into<String>) -> Response<Body> {
@@ -102,11 +193,18 @@ async fn handle_share_request(
     pool: Pool,
     mut req: Request<Incoming>,
 ) -> Response<Body> {
-    // Unconditionally strip trusted-proxy identity headers so external share viewers can never
-    // spoof X-Somewhere-JWT / X-Somewhere-Persona / X-Somewhere-Grant-* headers.
+    // Unconditionally strip trusted-proxy and edge-auth identity headers/cookies so external share
+    // viewers cannot spoof X-Somewhere-* headers and guest apps cannot read edge auth credentials.
     strip_trusted_headers(req.headers_mut());
+    strip_edge_auth(req.headers_mut());
     if clock.now() >= share.expires_at {
         return plain(StatusCode::GONE, "ingress share has expired");
+    }
+    if is_service_worker_script_request(req.headers()) {
+        return plain(
+            StatusCode::FORBIDDEN,
+            "service workers are blocked on ingress shares",
+        );
     }
     if share.block_dev_paths && is_blocked_dev_path_for_scope(req.uri().path(), share.scope) {
         return plain(
