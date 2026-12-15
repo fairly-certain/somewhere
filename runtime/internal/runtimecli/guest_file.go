@@ -39,6 +39,53 @@ func newInternalReceive(directory bool) *cobra.Command {
 	return command
 }
 
+func newInternalSend(directory bool) *cobra.Command {
+	name := "send-file"
+	if directory {
+		name = "send-directory"
+	}
+	return &cobra.Command{
+		Use:         name + " PATH",
+		Hidden:      true,
+		Args:        cobra.ExactArgs(1),
+		Annotations: map[string]string{skipConfigAnnotation: "true"},
+		RunE: func(cmd *cobra.Command, args []string) error {
+			account, err := user.LookupId(strconv.Itoa(os.Geteuid()))
+			if err != nil {
+				return err
+			}
+			if directory {
+				return guestfiles.SendDirectory(cmd.Context(), account.HomeDir, args[0], cmd.OutOrStdout())
+			}
+			return guestfiles.Send(cmd.Context(), account.HomeDir, args[0], cmd.OutOrStdout())
+		},
+	}
+}
+
+func newRuntimeDownload(operation string) *cobra.Command {
+	var socket string
+	description := "Atomically download a file from a running guest user's home"
+	if operation == "pull-directory" {
+		description = "Atomically download and replace a directory from a running guest user's home"
+	}
+	command := &cobra.Command{
+		Use:         operation + " ID REMOTE LOCAL",
+		Short:       description,
+		Args:        cobra.ExactArgs(3),
+		Annotations: map[string]string{skipConfigAnnotation: "true"},
+		RunE: func(cmd *cobra.Command, args []string) error {
+			client := machined.NewClient(socket)
+			defer client.Close()
+			if operation == "pull-directory" {
+				return client.PullDirectory(cmd.Context(), args[0], args[1], args[2])
+			}
+			return client.PullFile(cmd.Context(), args[0], args[1], args[2])
+		},
+	}
+	command.Flags().StringVar(&socket, "socket", machined.DefaultSocket, "Local runtime administration socket")
+	return command
+}
+
 func newRuntimeUpload(operation string) *cobra.Command {
 	var socket, mode string
 	description := "Atomically deliver a file to a running guest user's home"

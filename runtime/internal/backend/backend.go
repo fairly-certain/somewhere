@@ -83,6 +83,13 @@ type Cloner interface {
 	Clone(ctx context.Context, r runner.Runner, source, name string) error
 }
 
+// Puller is an optional capability for backends that support symmetric atomic
+// file and directory downloads from a running guest.
+type Puller interface {
+	PullFile(ctx context.Context, r runner.Runner, instance Instance, remote, local string) error
+	PullDirectory(ctx context.Context, r runner.Runner, instance Instance, remote, local string) error
+}
+
 // NameProtector marks provider-owned machines that Forge must never destroy,
 // even with --force (for example a persistent source with private data).
 type NameProtector interface {

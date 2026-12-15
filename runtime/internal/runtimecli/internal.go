@@ -61,7 +61,7 @@ func newInternalCommand() *cobra.Command {
 	exitCapture.Flags().StringVar(&exitStateDir, "state-dir", machined.DefaultStateDir, "Private system runtime state")
 	command.AddCommand(launch, capture, exitCapture)
 
-	command.AddCommand(newInternalGuestExec(), newInternalReceive(false), newInternalReceive(true))
+	command.AddCommand(newInternalGuestExec(), newInternalReceive(false), newInternalReceive(true), newInternalSend(false), newInternalSend(true))
 	command.AddCommand(newInternalMaterializeBaseInputs(false), newInternalMaterializeBaseInputs(true))
 	command.AddCommand(newInternalProvisionBaseBuild())
 	command.AddCommand(newInternalInspectBuildWork(false), newInternalInspectBuildWork(true), newInternalRunPublicBuildGuest())

@@ -99,3 +99,25 @@ func (b Backend) PushCredentialFile(ctx context.Context, r runner.Runner, instan
 	_, err := r.Run(ctx, b.command("push-credential", instance.ID, local, remote))
 	return err
 }
+
+func (b Backend) PullFile(ctx context.Context, r runner.Runner, instance backend.Instance, remote, local string) error {
+	if err := validateTarget(instance); err != nil {
+		return err
+	}
+	if err := backend.ValidateGuestPath(instance, remote); err != nil {
+		return err
+	}
+	_, err := r.Run(ctx, b.command("pull-file", instance.ID, remote, local))
+	return err
+}
+
+func (b Backend) PullDirectory(ctx context.Context, r runner.Runner, instance backend.Instance, remote, local string) error {
+	if err := validateTarget(instance); err != nil {
+		return err
+	}
+	if err := backend.ValidateGuestPath(instance, remote); err != nil {
+		return err
+	}
+	_, err := r.Run(ctx, b.command("pull-directory", instance.ID, remote, local))
+	return err
+}

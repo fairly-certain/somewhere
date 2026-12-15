@@ -31,3 +31,20 @@ func (c *Client) PushDirectory(ctx context.Context, id, local, target string) er
 		return c.OpenGuestControl(ctx, id)
 	}, local, target)
 }
+
+// PullFile streams one regular file from the selected running guest generation
+// into private host staging, checks exact length and SHA-256, and publishes it
+// atomically at local.
+func (c *Client) PullFile(ctx context.Context, id, remote, local string) error {
+	return guestfiles.Pull(ctx, func(ctx context.Context) (net.Conn, error) {
+		return c.OpenGuestControl(ctx, id)
+	}, remote, local)
+}
+
+// PullDirectory streams one directory tree archive from the selected running
+// guest generation, verifies it, and atomically replaces local.
+func (c *Client) PullDirectory(ctx context.Context, id, remote, local string) error {
+	return guestfiles.PullDirectory(ctx, func(ctx context.Context) (net.Conn, error) {
+		return c.OpenGuestControl(ctx, id)
+	}, remote, local)
+}
