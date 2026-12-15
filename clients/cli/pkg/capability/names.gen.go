@@ -23,6 +23,12 @@ const (
 	AccountsSetV1 = "accounts.set.v1"
 	// ArtifactsFetchV1 is artifacts.fetch.v1: Download every SHA-256-pinned guest artifact missing from the host store and verify its digest.
 	ArtifactsFetchV1 = "artifacts.fetch.v1"
+	// ArtifactsMaterializeV1 is artifacts.materialize.v1: Verify and stream a Context-owned artefact into a running target machine.
+	ArtifactsMaterializeV1 = "artifacts.materialize.v1"
+	// ArtifactsPublishV1 is artifacts.publish.v1: Stream a regular file from a running machine into durable private artefact storage.
+	ArtifactsPublishV1 = "artifacts.publish.v1"
+	// ArtifactsRetireV1 is artifacts.retire.v1: Retire and unlink a Context-owned artefact from durable storage.
+	ArtifactsRetireV1 = "artifacts.retire.v1"
 	// ArtifactsServeV1 is artifacts.serve.v1: Install, restart, or remove the systemd user unit serving host artifacts read-only on the Somewhere bridge.
 	ArtifactsServeV1 = "artifacts.serve.v1"
 	// ArtifactsStatusV1 is artifacts.status.v1: Inspect which SHA-256-pinned guest downloads are present in the host artifact store.
@@ -231,6 +237,12 @@ const (
 	MachineStartV1 = "machine.start.v1"
 	// MachineStopV1 is machine.stop.v1: Put a running machine to sleep; its disk and work are kept.
 	MachineStopV1 = "machine.stop.v1"
+	// MachineTransferPlanV1 is machine.transfer.plan.v1: Negotiate a verified file transfer route and chunking plan for a machine.
+	MachineTransferPlanV1 = "machine.transfer.plan.v1"
+	// MachineTransferResumeV1 is machine.transfer.resume.v1: Verify and resume a generation-bound transfer against a running machine.
+	MachineTransferResumeV1 = "machine.transfer.resume.v1"
+	// MachineTransferV1 is machine.transfer.v1: Stream a verified file upload or download against a running machine and record its metadata receipt.
+	MachineTransferV1 = "machine.transfer.v1"
 	// MachineUrlV1 is machine.url.v1: Resolve a running machine's preview URL for a guest port.
 	MachineUrlV1 = "machine.url.v1"
 	// MirrorServeV1 is mirror.serve.v1: Install, restart, or remove the systemd user unit serving host Git mirrors read-only on the Somewhere bridge.
@@ -377,6 +389,10 @@ const (
 	WorkspaceRunV1 = "workspace.run.v1"
 	// WorkspaceSearchV1 is workspace.search.v1: Search code in a running machine's checkout for a pattern, answering each match's path, line and text.
 	WorkspaceSearchV1 = "workspace.search.v1"
+	// WorkspaceSyncPlanV1 is workspace.sync.plan.v1: Plan an incremental content-addressed tree sync against a running machine without writing bytes.
+	WorkspaceSyncPlanV1 = "workspace.sync.plan.v1"
+	// WorkspaceSyncV1 is workspace.sync.v1: Synchronise a local directory tree incrementally into a running machine using content-addressed chunks and 3-way conflict checks.
+	WorkspaceSyncV1 = "workspace.sync.v1"
 )
 
 // All is every name above, sorted.
@@ -387,6 +403,9 @@ var All = []string{
 	AccountsObserveV1,
 	AccountsSetV1,
 	ArtifactsFetchV1,
+	ArtifactsMaterializeV1,
+	ArtifactsPublishV1,
+	ArtifactsRetireV1,
 	ArtifactsServeV1,
 	ArtifactsStatusV1,
 	AwsLoginV1,
@@ -491,6 +510,9 @@ var All = []string{
 	MachineStageStackV1,
 	MachineStartV1,
 	MachineStopV1,
+	MachineTransferPlanV1,
+	MachineTransferResumeV1,
+	MachineTransferV1,
 	MachineUrlV1,
 	MirrorServeV1,
 	NetworkVerifyV1,
@@ -564,4 +586,6 @@ var All = []string{
 	WorkspaceRevertV1,
 	WorkspaceRunV1,
 	WorkspaceSearchV1,
+	WorkspaceSyncPlanV1,
+	WorkspaceSyncV1,
 }

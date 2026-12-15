@@ -760,7 +760,8 @@ const ENTRIES: &[Entry] = &[
             Row::Read(vec![Case::new(json!({
                 "machine": "local/int-2",
                 "direction": "upload",
-                "remote_path": "dist/app.bin"
+                "remote_path": "dist/app.bin",
+                "publish_mode": "stage_only"
             }))])
         },
         as_it_is,

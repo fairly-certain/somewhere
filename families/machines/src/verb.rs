@@ -232,3 +232,49 @@ impl<S: JsonSchema> JsonSchema for Out<S> {
         S::json_schema(generator)
     }
 }
+
+pub(crate) fn inventory_recurrence(
+    host: &sw_compute::InstanceId,
+    reads: &[sw_compute::InstanceId],
+) -> sw_kernel_types::Recurrence {
+    use jiff::SignedDuration;
+    use std::collections::BTreeSet;
+    use std::sync::Arc;
+    use sw_kernel_types::{Rate, Recurrence, SourceBudget, SourceRefused, WhileFailing};
+
+    let known_reads: BTreeSet<String> = reads.iter().map(ToString::to_string).collect();
+    let default_instance = host.to_string();
+    Recurrence {
+        interval: SignedDuration::from_secs(i64::from(crate::ACTIVE_INTERVAL_SECS)),
+        jitter: SignedDuration::from_secs(i64::from(crate::ACTIVE_JITTER_SECS)),
+        while_failing: Some(WhileFailing {
+            interval: SignedDuration::from_secs(30),
+            holds: None,
+        }),
+        source: Arc::new(move |arguments| {
+            let instance = match arguments.get("instance") {
+                None | Some(Value::Null) => default_instance.as_str(),
+                Some(Value::String(s)) => s.as_str(),
+                Some(_) => {
+                    return Err(SourceRefused::new(
+                        crate::reason::SW_MACHINE_NAME_INVALID,
+                        "instance must be a string",
+                    ));
+                }
+            };
+            if !known_reads.contains(instance) {
+                return Err(SourceRefused::new(
+                    crate::reason::SW_MACHINE_INSTANCE_UNKNOWN,
+                    format!("this daemon has no inventory for provider instance {instance}"),
+                ));
+            }
+            Ok(format!("inventory:{instance}"))
+        }),
+        budget: SourceBudget {
+            capacity: 30,
+            refill: Rate {
+                tokens_per_hour: 1800.0,
+            },
+        },
+    }
+}

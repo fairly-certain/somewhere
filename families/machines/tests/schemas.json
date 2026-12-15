@@ -345,6 +345,30 @@
   },
   {
     "class": "repeatable_read",
+    "input": "{\"additionalProperties\":false,\"properties\":{\"direction\":{\"type\":\"string\"},\"expected_size_bytes\":{\"type\":\"integer\"},\"instance\":{\"type\":\"string\"},\"machine\":{\"type\":\"string\"},\"network_scope\":{\"type\":\"string\"},\"publish_mode\":{\"type\":\"string\"},\"remote_path\":{\"type\":\"string\"}},\"required\":[\"machine\",\"direction\",\"remote_path\"],\"type\":\"object\"}",
+    "input_digest": "sha256:985a917c19ac78595141f27d6cf0ca8c3e491e2952da702e239fd1936a971fe5",
+    "name": "machine.transfer.plan.v1",
+    "output": "{\"properties\":{\"chunk_bytes\":{\"format\":\"uint64\",\"minimum\":0,\"type\":\"integer\"},\"direction\":{\"type\":\"string\"},\"instance\":{\"type\":\"string\"},\"machine\":{\"type\":\"string\"},\"max_parallel\":{\"format\":\"uint16\",\"maximum\":65535,\"minimum\":0,\"type\":\"integer\"},\"network_scope\":{\"type\":\"string\"},\"rejected_routes\":{\"items\":{\"properties\":{\"detail\":{\"type\":\"string\"},\"kind\":{\"type\":\"string\"},\"reason\":{\"type\":\"string\"}},\"required\":[\"kind\",\"reason\",\"detail\"],\"type\":\"object\"},\"type\":\"array\"},\"remote_path\":{\"type\":\"string\"},\"route_kind\":{\"type\":\"string\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:e208ce63b6536aca351a098d2ea6e8d29cf58163097624338ede5aa3e1ad3ccb"
+  },
+  {
+    "class": "idempotent_write",
+    "input": "{\"additionalProperties\":false,\"properties\":{\"expected_generation\":{\"format\":\"uint64\",\"minimum\":0,\"type\":\"integer\"},\"expected_sha256\":{\"type\":\"string\"},\"expected_size_bytes\":{\"format\":\"uint64\",\"minimum\":0,\"type\":\"integer\"},\"instance\":{\"type\":\"string\"},\"machine\":{\"type\":\"string\"},\"remote_path\":{\"type\":\"string\"},\"transfer_id\":{\"type\":\"string\"}},\"required\":[\"transfer_id\",\"machine\",\"expected_generation\",\"remote_path\",\"expected_size_bytes\",\"expected_sha256\"],\"type\":\"object\"}",
+    "input_digest": "sha256:449f7604abf1efd63311ccd45d127e183d72e1e7fd4cb42a7f8beac15b1dd986",
+    "name": "machine.transfer.resume.v1",
+    "output": "{\"properties\":{\"transfer\":{\"properties\":{\"direction\":{\"type\":\"string\"},\"instance\":{\"type\":\"string\"},\"machine\":{\"type\":\"string\"},\"mode\":{\"format\":\"uint32\",\"minimum\":0,\"type\":\"integer\"},\"remote_path\":{\"type\":\"string\"},\"resource_generation\":{\"format\":\"uint64\",\"minimum\":0,\"type\":\"integer\"},\"route_kind\":{\"type\":\"string\"},\"sha256\":{\"type\":\"string\"},\"size_bytes\":{\"format\":\"uint64\",\"minimum\":0,\"type\":\"integer\"},\"state\":{\"type\":\"string\"},\"transfer_id\":{\"type\":\"string\"}},\"type\":\"object\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:92b5e4fdf8c9cc89a5fb2ce33d88dc49fa0799c94ce5ac2ab3c54e463586eb85"
+  },
+  {
+    "class": "idempotent_write",
+    "input": "{\"additionalProperties\":false,\"properties\":{\"direction\":{\"type\":\"string\"},\"instance\":{\"type\":\"string\"},\"local_path\":{\"type\":\"string\"},\"machine\":{\"type\":\"string\"},\"mode\":{\"type\":\"integer\"},\"network_scope\":{\"type\":\"string\"},\"publish_mode\":{\"type\":\"string\"},\"remote_path\":{\"type\":\"string\"}},\"required\":[\"machine\",\"direction\",\"local_path\",\"remote_path\"],\"type\":\"object\"}",
+    "input_digest": "sha256:83fae654d9b9d130deba6797ba62353a2d431d2a062346d9b958c49456d00970",
+    "name": "machine.transfer.v1",
+    "output": "{\"properties\":{\"transfer\":{\"properties\":{\"direction\":{\"type\":\"string\"},\"instance\":{\"type\":\"string\"},\"machine\":{\"type\":\"string\"},\"mode\":{\"format\":\"uint32\",\"minimum\":0,\"type\":\"integer\"},\"remote_path\":{\"type\":\"string\"},\"resource_generation\":{\"format\":\"uint64\",\"minimum\":0,\"type\":\"integer\"},\"route_kind\":{\"type\":\"string\"},\"sha256\":{\"type\":\"string\"},\"size_bytes\":{\"format\":\"uint64\",\"minimum\":0,\"type\":\"integer\"},\"state\":{\"type\":\"string\"},\"transfer_id\":{\"type\":\"string\"}},\"type\":\"object\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:92b5e4fdf8c9cc89a5fb2ce33d88dc49fa0799c94ce5ac2ab3c54e463586eb85"
+  },
+  {
+    "class": "repeatable_read",
     "input": "{\"additionalProperties\":false,\"properties\":{\"instance\":{\"type\":\"string\"},\"machine\":{\"type\":\"string\"},\"port\":{\"format\":\"uint16\",\"maximum\":65535,\"minimum\":0,\"type\":\"integer\"}},\"required\":[\"machine\",\"port\"],\"type\":\"object\"}",
     "input_digest": "sha256:14c6a39ff6e223acfe51c607374bce5a90775c2e938f8e28ab2a29f8367018b5",
     "name": "machine.url.v1",

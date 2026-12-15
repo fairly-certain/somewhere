@@ -17,6 +17,12 @@ pub const ACCOUNTS_OBSERVE_V1: &str = "accounts.observe.v1";
 pub const ACCOUNTS_SET_V1: &str = "accounts.set.v1";
 /// Download every SHA-256-pinned guest artifact missing from the host store and verify its digest.
 pub const ARTIFACTS_FETCH_V1: &str = "artifacts.fetch.v1";
+/// Verify and stream a Context-owned artefact into a running target machine.
+pub const ARTIFACTS_MATERIALIZE_V1: &str = "artifacts.materialize.v1";
+/// Stream a regular file from a running machine into durable private artefact storage.
+pub const ARTIFACTS_PUBLISH_V1: &str = "artifacts.publish.v1";
+/// Retire and unlink a Context-owned artefact from durable storage.
+pub const ARTIFACTS_RETIRE_V1: &str = "artifacts.retire.v1";
 /// Install, restart, or remove the systemd user unit serving host artifacts read-only on the Somewhere bridge.
 pub const ARTIFACTS_SERVE_V1: &str = "artifacts.serve.v1";
 /// Inspect which SHA-256-pinned guest downloads are present in the host artifact store.
@@ -225,6 +231,12 @@ pub const MACHINE_STAGE_STACK_V1: &str = "machine.stage.stack.v1";
 pub const MACHINE_START_V1: &str = "machine.start.v1";
 /// Put a running machine to sleep; its disk and work are kept.
 pub const MACHINE_STOP_V1: &str = "machine.stop.v1";
+/// Negotiate a verified file transfer route and chunking plan for a machine.
+pub const MACHINE_TRANSFER_PLAN_V1: &str = "machine.transfer.plan.v1";
+/// Verify and resume a generation-bound transfer against a running machine.
+pub const MACHINE_TRANSFER_RESUME_V1: &str = "machine.transfer.resume.v1";
+/// Stream a verified file upload or download against a running machine and record its metadata receipt.
+pub const MACHINE_TRANSFER_V1: &str = "machine.transfer.v1";
 /// Resolve a running machine's preview URL for a guest port.
 pub const MACHINE_URL_V1: &str = "machine.url.v1";
 /// Install, restart, or remove the systemd user unit serving host Git mirrors read-only on the Somewhere bridge.
@@ -371,6 +383,10 @@ pub const WORKSPACE_REVERT_V1: &str = "workspace.revert.v1";
 pub const WORKSPACE_RUN_V1: &str = "workspace.run.v1";
 /// Search code in a running machine's checkout for a pattern, answering each match's path, line and text.
 pub const WORKSPACE_SEARCH_V1: &str = "workspace.search.v1";
+/// Plan an incremental content-addressed tree sync against a running machine without writing bytes.
+pub const WORKSPACE_SYNC_PLAN_V1: &str = "workspace.sync.plan.v1";
+/// Synchronise a local directory tree incrementally into a running machine using content-addressed chunks and 3-way conflict checks.
+pub const WORKSPACE_SYNC_V1: &str = "workspace.sync.v1";
 
 /// Every name above, sorted.
 pub const ALL: &[&str] = &[
@@ -380,6 +396,9 @@ pub const ALL: &[&str] = &[
     ACCOUNTS_OBSERVE_V1,
     ACCOUNTS_SET_V1,
     ARTIFACTS_FETCH_V1,
+    ARTIFACTS_MATERIALIZE_V1,
+    ARTIFACTS_PUBLISH_V1,
+    ARTIFACTS_RETIRE_V1,
     ARTIFACTS_SERVE_V1,
     ARTIFACTS_STATUS_V1,
     AWS_LOGIN_V1,
@@ -484,6 +503,9 @@ pub const ALL: &[&str] = &[
     MACHINE_STAGE_STACK_V1,
     MACHINE_START_V1,
     MACHINE_STOP_V1,
+    MACHINE_TRANSFER_PLAN_V1,
+    MACHINE_TRANSFER_RESUME_V1,
+    MACHINE_TRANSFER_V1,
     MACHINE_URL_V1,
     MIRROR_SERVE_V1,
     NETWORK_VERIFY_V1,
@@ -557,4 +579,6 @@ pub const ALL: &[&str] = &[
     WORKSPACE_REVERT_V1,
     WORKSPACE_RUN_V1,
     WORKSPACE_SEARCH_V1,
+    WORKSPACE_SYNC_PLAN_V1,
+    WORKSPACE_SYNC_V1,
 ];

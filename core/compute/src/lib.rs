@@ -37,6 +37,7 @@
 
 mod ansi;
 pub mod cas_sync;
+mod cas_sync_fallback;
 pub mod cas_sync_plan;
 mod daily_spend;
 mod deps;

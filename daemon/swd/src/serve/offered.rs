@@ -534,6 +534,7 @@ fn each_instance_lists_what_its_kind_listed_before_k1_phase_5() {
                         && !S4_RECIPE.contains(c)
                         && !S6_GUEST_UPGRADE.contains(c)
                         && !W1_GWR1_SERVICES.contains(c)
+                        && !P4_FILE_TRANSFER.contains(c)
                 })
                 .collect();
             let before = LISTED_BEFORE_K1_PHASE_5

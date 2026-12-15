@@ -8744,6 +8744,86 @@
     }
   },
   {
+    "arguments": {
+      "direction": "upload",
+      "machine": "test/exec-run",
+      "publish_mode": "stage_only",
+      "remote_path": "dist/app.bin"
+    },
+    "call_provider": "local",
+    "capability": "machine.transfer.plan.v1",
+    "case": "transfer plan, stage_only route",
+    "receipt": {
+      "native": {
+        "instance": "local",
+        "route": "bounded_exec"
+      },
+      "output": {
+        "chunk_bytes": 524288,
+        "direction": "upload",
+        "instance": "local",
+        "machine": "local/exec-run",
+        "max_parallel": 4,
+        "network_scope": "existing_control_only",
+        "rejected_routes": [],
+        "remote_path": "dist/app.bin",
+        "route_kind": "bounded_exec"
+      },
+      "provider": "local",
+      "resource_generation": null,
+      "summary": "planned transfer route on local"
+    }
+  },
+  {
+    "arguments": {
+      "direction": "upload",
+      "machine": "test/exec-run",
+      "remote_path": "dist/app.bin"
+    },
+    "capability": "machine.transfer.plan.v1",
+    "case": "transfer plan, unsupported publish mode",
+    "error": {
+      "code": "failed",
+      "message": "route cannot guarantee ReplaceFile publication",
+      "reason": "SW_TRANSFER_UNSUPPORTED",
+      "retryable": false
+    }
+  },
+  {
+    "arguments": {
+      "direction": "upload",
+      "local_path": "relative/app.bin",
+      "machine": "test/exec-run",
+      "remote_path": "dist/app.bin"
+    },
+    "capability": "machine.transfer.v1",
+    "case": "transfer run, invalid local path",
+    "error": {
+      "code": "failed",
+      "message": "local_path \"relative/app.bin\" must be absolute without `..`",
+      "reason": "SW_TRANSFER_PATH_UNSAFE",
+      "retryable": false
+    }
+  },
+  {
+    "arguments": {
+      "expected_generation": 999,
+      "expected_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "expected_size_bytes": 1024,
+      "machine": "test/exec-run",
+      "remote_path": "dist/app.bin",
+      "transfer_id": "tx_01TEST"
+    },
+    "capability": "machine.transfer.resume.v1",
+    "case": "transfer resume, generation mismatch",
+    "error": {
+      "code": "failed",
+      "message": "machine local/exec-run moved from generation 999 to 1; start a fresh transfer",
+      "reason": "SW_TRANSFER_GENERATION_CHANGED",
+      "retryable": false
+    }
+  },
+  {
     "arguments": {},
     "capability": "machine.checkpoint.read.v1",
     "case": "checkpoint read, nothing named",

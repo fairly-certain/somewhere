@@ -147,12 +147,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
 use jiff::SignedDuration;
-use serde_json::{Value, json};
+use serde_json::json;
 use sw_compose::{FamilyRegistrar as Composer, StartRead};
 use sw_compute::{Instance, InstanceId, LifecycleAction};
 use sw_kernel_types::{
-    CapabilityName, FoldSpec, InvalidCapability, QualifiedBulkhead, Rate, Recurrence,
-    RegistryError, ResourceRows, SourceBudget, SourceRefused, ViewDecl, ViewUpdate, WhileFailing,
+    CapabilityName, FoldSpec, InvalidCapability, QualifiedBulkhead, RegistryError, ResourceRows,
+    ViewDecl, ViewUpdate,
 };
 
 use crate::handlers::{Adopt, Checkpoint, Idleness, Instances, Observe, Served};
@@ -712,41 +712,7 @@ fn register_all(
     let poll = handlers::Poll {
         instances: instances.clone(),
     };
-    let known_reads: BTreeSet<String> = reads.iter().map(ToString::to_string).collect();
-    let default_instance = host.to_string();
-    let recurrence = Recurrence {
-        interval: SignedDuration::from_secs(i64::from(ACTIVE_INTERVAL_SECS)),
-        jitter: SignedDuration::from_secs(i64::from(ACTIVE_JITTER_SECS)),
-        while_failing: Some(WhileFailing {
-            interval: SignedDuration::from_secs(30),
-            holds: None,
-        }),
-        source: Arc::new(move |arguments| {
-            let instance = match arguments.get("instance") {
-                None | Some(Value::Null) => default_instance.as_str(),
-                Some(Value::String(s)) => s.as_str(),
-                Some(_) => {
-                    return Err(SourceRefused::new(
-                        reason::SW_MACHINE_NAME_INVALID,
-                        "instance must be a string",
-                    ));
-                }
-            };
-            if !known_reads.contains(instance) {
-                return Err(SourceRefused::new(
-                    reason::SW_MACHINE_INSTANCE_UNKNOWN,
-                    format!("this daemon has no inventory for provider instance {instance}"),
-                ));
-            }
-            Ok(format!("inventory:{instance}"))
-        }),
-        budget: SourceBudget {
-            capacity: 30,
-            refill: Rate {
-                tokens_per_hour: 1800.0,
-            },
-        },
-    };
+    let recurrence = verb::inventory_recurrence(&host, &reads);
     let triggered_by = if creates {
         vec![name(lifecycle::CREATE)?]
     } else {

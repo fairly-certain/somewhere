@@ -1911,6 +1911,47 @@ async fn exec_and_forward(t: &mut Table<'_>, worlds: &Worlds) {
     )
     .await;
     worlds.local.held().script.clear();
+    t.got(
+        "transfer plan, stage_only route",
+        sw_family_machines::transfer_verbs::TRANSFER_PLAN,
+        json!({
+            "machine": "test/exec-run",
+            "direction": "upload",
+            "remote_path": "dist/app.bin",
+            "publish_mode": "stage_only"
+        }),
+    )
+    .await;
+    t.fail(
+        "transfer plan, unsupported publish mode",
+        sw_family_machines::transfer_verbs::TRANSFER_PLAN,
+        json!({"machine": "test/exec-run", "direction": "upload", "remote_path": "dist/app.bin"}),
+    )
+    .await;
+    t.fail(
+        "transfer run, invalid local path",
+        sw_family_machines::transfer_verbs::TRANSFER,
+        json!({
+            "machine": "test/exec-run",
+            "direction": "upload",
+            "local_path": "relative/app.bin",
+            "remote_path": "dist/app.bin"
+        }),
+    )
+    .await;
+    t.fail(
+        "transfer resume, generation mismatch",
+        sw_family_machines::transfer_verbs::TRANSFER_RESUME,
+        json!({
+            "transfer_id": "tx_01TEST",
+            "machine": "test/exec-run",
+            "expected_generation": 999,
+            "remote_path": "dist/app.bin",
+            "expected_size_bytes": 1024,
+            "expected_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        }),
+    )
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

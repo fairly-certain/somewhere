@@ -102,5 +102,21 @@
     "name": "workspace.search.v1",
     "output": "{\"properties\":{\"engine\":{\"type\":\"string\"},\"error\":{\"type\":\"object\"},\"files_searched\":{\"type\":\"integer\"},\"machine\":{\"type\":\"string\"},\"match_count\":{\"type\":\"integer\"},\"matches\":{\"type\":\"array\"},\"root\":{\"type\":\"string\"},\"truncated\":{\"type\":\"boolean\"}},\"type\":\"object\"}",
     "output_digest": "sha256:bbe4f534cdc50bfab38c5a8ba5f4c5cc03c2e71a8084e6ab3779fef3749f75e7"
+  },
+  {
+    "class": "repeatable_read",
+    "input": "{\"additionalProperties\":false,\"properties\":{\"allow_delete\":{\"type\":\"boolean\"},\"baseline\":{\"additionalProperties\":{\"type\":\"string\"},\"type\":\"object\"},\"chunk_size\":{\"type\":\"integer\"},\"conflict_policy\":{\"type\":\"string\"},\"guest_root\":{\"type\":\"string\"},\"instance\":{\"type\":\"string\"},\"local_root\":{\"type\":\"string\"},\"machine\":{\"type\":\"string\"}},\"required\":[\"machine\",\"local_root\"],\"type\":\"object\"}",
+    "input_digest": "sha256:202fbd907ffc708857eb8a3415b9f65311920235deb31619af589797d7780b93",
+    "name": "workspace.sync.plan.v1",
+    "output": "{\"properties\":{\"conflicts\":{\"items\":{\"properties\":{\"path\":{\"type\":\"string\"},\"reason\":{\"type\":\"string\"},\"target_sha256\":{\"type\":[\"string\",\"null\"]}},\"required\":[\"path\",\"reason\"],\"type\":\"object\"},\"type\":\"array\"},\"guest_root\":{\"type\":\"string\"},\"machine\":{\"type\":\"string\"},\"needed_chunks\":{\"format\":\"uint\",\"minimum\":0,\"type\":\"integer\"},\"planned_deletes\":{\"format\":\"uint\",\"minimum\":0,\"type\":\"integer\"},\"planned_write_bytes\":{\"format\":\"uint64\",\"minimum\":0,\"type\":\"integer\"},\"planned_writes\":{\"format\":\"uint\",\"minimum\":0,\"type\":\"integer\"},\"total_source_bytes\":{\"format\":\"uint64\",\"minimum\":0,\"type\":\"integer\"},\"unchanged\":{\"format\":\"uint32\",\"minimum\":0,\"type\":\"integer\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:ac09bfc487d81ea09db9c8c90bd3e929ce0543559eaec1965dc539599672ab5c"
+  },
+  {
+    "class": "non_replayable",
+    "input": "{\"additionalProperties\":false,\"properties\":{\"allow_delete\":{\"type\":\"boolean\"},\"baseline\":{\"additionalProperties\":{\"type\":\"string\"},\"type\":\"object\"},\"chunk_size\":{\"type\":\"integer\"},\"conflict_policy\":{\"type\":\"string\"},\"guest_root\":{\"type\":\"string\"},\"instance\":{\"type\":\"string\"},\"local_root\":{\"type\":\"string\"},\"machine\":{\"type\":\"string\"}},\"required\":[\"machine\",\"local_root\"],\"type\":\"object\"}",
+    "input_digest": "sha256:202fbd907ffc708857eb8a3415b9f65311920235deb31619af589797d7780b93",
+    "name": "workspace.sync.v1",
+    "output": "{\"properties\":{\"applied\":{\"type\":\"boolean\"},\"chunks_reused\":{\"format\":\"uint32\",\"minimum\":0,\"type\":\"integer\"},\"chunks_sent\":{\"format\":\"uint32\",\"minimum\":0,\"type\":\"integer\"},\"conflicts\":{\"items\":{\"properties\":{\"path\":{\"type\":\"string\"},\"reason\":{\"type\":\"string\"},\"target_sha256\":{\"type\":[\"string\",\"null\"]}},\"required\":[\"path\",\"reason\"],\"type\":\"object\"},\"type\":\"array\"},\"deleted\":{\"format\":\"uint32\",\"minimum\":0,\"type\":\"integer\"},\"guest_root\":{\"type\":\"string\"},\"machine\":{\"type\":\"string\"},\"payload_bytes_sent\":{\"format\":\"uint64\",\"minimum\":0,\"type\":\"integer\"},\"unchanged\":{\"format\":\"uint32\",\"minimum\":0,\"type\":\"integer\"},\"updated_baseline\":{\"additionalProperties\":{\"type\":\"string\"},\"type\":\"object\"},\"written\":{\"format\":\"uint32\",\"minimum\":0,\"type\":\"integer\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:833bd3381885a159130bfe9c9b6900d50c7eac6bd8eed4e96ae35bc68ffb1cdf"
   }
 ]

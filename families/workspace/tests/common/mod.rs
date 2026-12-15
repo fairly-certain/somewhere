@@ -287,7 +287,11 @@ impl Executor for NoopExecutor {
 pub fn composition(memory: Arc<Memory>) -> Composition {
     let mut composer = Composer::new();
     let mut instance = instance();
-    instance.executor = Some(Arc::new(NoopExecutor));
+    let executor: Arc<dyn Executor> = Arc::new(NoopExecutor);
+    instance.executor = Some(executor.clone());
+    instance.file_transfer = Some(Arc::new(sw_compute::ExecutorTransferFallback::new(
+        executor,
+    )));
     let id = instance.id.clone();
     composer.instance(instance);
     let settings = Settings {

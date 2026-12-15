@@ -94,6 +94,15 @@ pub(crate) fn open_parent_nofollow(
                     format!("{path}: symbolic link ancestor is refused"),
                 ));
             }
+            Err(e)
+                if e.raw_os_error() == Some(libc::ENOTDIR)
+                    && fsys::lstat_at(&current, part).is_ok_and(|st| st.is_symlink()) =>
+            {
+                return Err(problem(
+                    "escape_refused",
+                    format!("{path}: symbolic link ancestor is refused"),
+                ));
+            }
             Err(e) => return Err(io_problem(&e, path)),
         };
     }

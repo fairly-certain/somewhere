@@ -1064,7 +1064,7 @@ impl Ready for ProgramStep {
 }
 
 /// Every capability the family registers, by name.
-pub(crate) const CAPABILITIES: [&str; 46] = [
+pub(crate) const CAPABILITIES: [&str; 49] = [
     "build.plan.v1",
     "build.records.observe.v1",
     "build.run.v1",
@@ -1108,6 +1108,9 @@ pub(crate) const CAPABILITIES: [&str; 46] = [
     "machine.stage.stack.v1",
     "machine.start.v1",
     "machine.stop.v1",
+    "machine.transfer.plan.v1",
+    "machine.transfer.resume.v1",
+    "machine.transfer.v1",
     "machine.url.v1",
     "readiness.check.machine.v1",
     "test.run.v1",

@@ -1,5 +1,29 @@
 [
   {
+    "class": "idempotent_write",
+    "input": "{\"additionalProperties\":false,\"properties\":{\"artifact_id\":{\"type\":\"string\"},\"instance\":{\"type\":\"string\"},\"machine\":{\"type\":\"string\"},\"mode\":{\"type\":\"integer\"},\"path\":{\"type\":\"string\"}},\"required\":[\"artifact_id\",\"instance\",\"machine\",\"path\"],\"type\":\"object\"}",
+    "input_digest": "sha256:0f262c30572bc5614605e28350122390411384a088e637b7d744aea800cc6b45",
+    "name": "artifacts.materialize.v1",
+    "output": "{\"properties\":{\"artifact_id\":{\"type\":\"string\"},\"instance\":{\"type\":\"string\"},\"machine\":{\"type\":\"string\"},\"mode\":{\"format\":\"uint32\",\"minimum\":0,\"type\":\"integer\"},\"path\":{\"type\":\"string\"},\"sha256\":{\"type\":\"string\"},\"size_bytes\":{\"format\":\"uint64\",\"minimum\":0,\"type\":\"integer\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:07f2aadb11f31457620e26c57af86486d16369dd8c54e7846552babd15705252"
+  },
+  {
+    "class": "idempotent_write",
+    "input": "{\"additionalProperties\":false,\"properties\":{\"expected_sha256\":{\"type\":\"string\"},\"instance\":{\"type\":\"string\"},\"machine\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"}},\"required\":[\"instance\",\"machine\",\"path\"],\"type\":\"object\"}",
+    "input_digest": "sha256:f07db20053a13550438f434e38e1f510fc762ef402324561931d8006a4f2e6f3",
+    "name": "artifacts.publish.v1",
+    "output": "{\"properties\":{\"artifact\":{\"properties\":{\"artifact_id\":{\"type\":\"string\"},\"instance\":{\"type\":[\"string\",\"null\"]},\"machine\":{\"type\":[\"string\",\"null\"]},\"path\":{\"type\":\"string\"},\"sha256\":{\"type\":\"string\"},\"size_bytes\":{\"format\":\"uint64\",\"minimum\":0,\"type\":\"integer\"},\"state\":{\"type\":\"string\"}},\"type\":\"object\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:12d09c7fed8057677470f7c17e782e58b3af2977843107c99207b6f50286ec21"
+  },
+  {
+    "class": "idempotent_write",
+    "input": "{\"additionalProperties\":false,\"properties\":{\"artifact_id\":{\"type\":\"string\"}},\"required\":[\"artifact_id\"],\"type\":\"object\"}",
+    "input_digest": "sha256:b02d218487a7506ca82213915a7670ada2b470e9aaa6012d825030a3ec7fc6bc",
+    "name": "artifacts.retire.v1",
+    "output": "{\"properties\":{\"artifact\":{\"properties\":{\"artifact_id\":{\"type\":\"string\"},\"instance\":{\"type\":[\"string\",\"null\"]},\"machine\":{\"type\":[\"string\",\"null\"]},\"path\":{\"type\":\"string\"},\"sha256\":{\"type\":\"string\"},\"size_bytes\":{\"format\":\"uint64\",\"minimum\":0,\"type\":\"integer\"},\"state\":{\"type\":\"string\"}},\"type\":\"object\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:12d09c7fed8057677470f7c17e782e58b3af2977843107c99207b6f50286ec21"
+  },
+  {
     "class": "repeatable_read",
     "input": "{\"additionalProperties\":false,\"properties\":{\"allow_payg\":{\"default\":null,\"type\":[\"boolean\",\"null\"]},\"bound_target\":{\"default\":null,\"type\":[\"string\",\"null\"]},\"budget_per_hour\":{\"default\":null,\"minimum\":0,\"type\":\"number\"},\"command\":{\"default\":null,\"type\":[\"string\",\"null\"]},\"command_class\":{\"default\":null,\"type\":[\"string\",\"null\"]},\"estimated_duration_secs\":{\"default\":null,\"format\":\"uint32\",\"minimum\":0,\"type\":[\"integer\",\"null\"]},\"instance\":{\"default\":null,\"type\":[\"string\",\"null\"]},\"jurisdiction\":{\"default\":null,\"enum\":[\"local\",\"eu_sovereign\",\"us_entity\",\"ch_sovereign\",\"uk_entity\"],\"type\":\"string\"},\"memory_mib\":{\"default\":null,\"format\":\"uint64\",\"minimum\":0,\"type\":[\"integer\",\"null\"]},\"mode\":{\"default\":null,\"enum\":[\"auto\",\"local\",\"remote\"],\"type\":\"string\"},\"needs_vpn\":{\"default\":null,\"type\":[\"boolean\",\"null\"]},\"region\":{\"default\":null,\"type\":[\"string\",\"null\"]},\"residency\":{\"default\":null,\"enum\":[\"local\",\"eu\",\"us\",\"ch\",\"uk\",\"ap\"],\"type\":\"string\"},\"shards\":{\"default\":null,\"format\":\"uint32\",\"minimum\":0,\"type\":[\"integer\",\"null\"]},\"tags\":{\"default\":[],\"items\":{\"type\":\"string\"},\"type\":\"array\"},\"workload\":{\"default\":null,\"type\":[\"string\",\"null\"]},\"workload_shape\":{\"default\":null,\"enum\":[\"burst_cpu\",\"interactive\",\"long_build\",\"fanout\"],\"type\":\"string\"}},\"type\":\"object\"}",
     "input_digest": "sha256:9958c4dd268266bd4e3c80d78661670674d22b2e4931b0644011f7bc5a05740b",
