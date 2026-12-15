@@ -357,41 +357,47 @@ fn retire_dropped_observer_subtrees(
     cap: &str,
     by_subject: &BTreeMap<String, Vec<(String, Value)>>,
 ) -> bool {
-    let mut dropped_children: BTreeSet<String> = BTreeSet::new();
-    for (subject, new_rows) in by_subject {
-        let kept_children: BTreeSet<&str> = new_rows
-            .iter()
-            .filter_map(|(_, val)| child_subject_of(subject, val))
-            .collect();
-        for (_, existing) in latest.values() {
-            if existing
+    if by_subject.is_empty() {
+        return false;
+    }
+    // Build parent-to-child links once. Each old claim has exactly one source
+    // subject, so scanning the entire fold for each new subject is redundant.
+    let kept: BTreeSet<(&str, &str)> = by_subject
+        .iter()
+        .flat_map(|(subject, rows)| {
+            rows.iter().filter_map(move |(_, row)| {
+                child_subject_of(subject, row).map(|child| (subject.as_str(), child))
+            })
+        })
+        .collect();
+    let mut dropped_children = BTreeSet::new();
+    for (_, existing) in latest.values() {
+        let Some((writer, _, subject)) = parse_observer_source(&existing.source) else {
+            continue;
+        };
+        if writer != cap
+            || !by_subject.contains_key(subject)
+            || existing
                 .current
                 .get("ended_at")
                 .is_some_and(|v| !v.is_null())
-            {
-                continue;
-            }
-            if !parse_observer_source(&existing.source)
-                .is_some_and(|(c, _, s)| c == cap && s == subject)
-            {
-                continue;
-            }
-            if let Some(child) = child_subject_of(subject, &existing.current)
-                && !kept_children.contains(child)
-                && !by_subject.contains_key(child)
-            {
-                dropped_children.insert(child.to_owned());
-            }
+        {
+            continue;
+        }
+        if let Some(child) = child_subject_of(subject, &existing.current)
+            && !kept.contains(&(subject, child))
+            && !by_subject.contains_key(child)
+        {
+            dropped_children.insert(child.to_owned());
         }
     }
     let in_dropped_subtree = |sub: &str| {
-        !by_subject.contains_key(sub)
-            && dropped_children.iter().any(|child| {
-                sub == child
-                    || sub
-                        .strip_prefix(child.as_str())
-                        .is_some_and(|rest| rest.starts_with('/'))
-            })
+        !dropped_children.is_empty()
+            && !by_subject.contains_key(sub)
+            && (dropped_children.contains(sub)
+                || sub
+                    .match_indices('/')
+                    .any(|(i, _)| dropped_children.contains(&sub[..i])))
     };
     latest.retire_where(
         |_, row| {
@@ -617,4 +623,91 @@ pub(crate) fn held_index(
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Spec;
+
+    #[test]
+    fn dropped_links_retire_only_the_matching_observer_subtree() {
+        let mut latest = KeyedLatest::new(Spec {
+            replace: true,
+            stale: None,
+            unavailable: None,
+        });
+        let link = |child: &str| json!({"object": {"kind": "subject", "subject": child}});
+        let mut ended = link("r/ended");
+        ended["ended_at"] = json!("done");
+        let parent = vec![
+            ("drop".into(), link("r/ł")),
+            ("keep".into(), link("r/keep")),
+            ("ended".into(), ended),
+        ];
+        let removed = [
+            "observer:poll|r/ł",
+            "observer:poll@old|r/ł/deeper/leaf",
+            "observer:poll|r/ł/observed/leaf",
+            "observer:poll@old|r/empty",
+            "observer:poll@old|r",
+        ];
+        let kept = [
+            "observer:poll|r/ł2",
+            "observer:poll|r/ł/observed",
+            "observer:other|r/ł",
+            "principal:user|r/ł",
+            "observer:poll|r/keep",
+            "observer:poll|r/ended",
+        ];
+        for source in removed.into_iter().chain(kept).chain(["observer:poll|r"]) {
+            latest.apply(SourceRead {
+                source: source.to_owned(),
+                observed_at: Timestamp::UNIX_EPOCH,
+                received_at: Timestamp::UNIX_EPOCH,
+                status: CoverageStatus::Checked,
+                complete: true,
+                rows: if source == "observer:poll|r" {
+                    parent.clone()
+                } else if source == "observer:poll@old|r/empty" {
+                    vec![]
+                } else {
+                    vec![(source.to_owned(), json!({}))]
+                },
+                detail: None,
+                evidence: None,
+            });
+        }
+        let unchanged = latest.clone();
+        assert!(!retire_dropped_observer_subtrees(
+            &mut latest,
+            "poll",
+            &BTreeMap::new()
+        ));
+        assert_eq!(latest, unchanged);
+        let observed = BTreeMap::from([
+            ("r".to_owned(), vec![("keep".to_owned(), link("r/keep"))]),
+            ("r/ł/observed".to_owned(), vec![]),
+            ("r/empty".to_owned(), vec![]),
+        ]);
+        assert!(retire_dropped_observer_subtrees(
+            &mut latest,
+            "poll",
+            &observed
+        ));
+        let coverage = latest.coverage(Timestamp::UNIX_EPOCH);
+        for source in removed.into_iter().chain(kept) {
+            let expected = kept.contains(&source);
+            assert_eq!(
+                latest.get(&source.to_owned()).is_some(),
+                expected,
+                "{source}"
+            );
+            assert_eq!(
+                coverage.iter().any(|c| c.source == source),
+                expected,
+                "{source}"
+            );
+        }
+    }
 }
