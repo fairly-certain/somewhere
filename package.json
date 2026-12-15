@@ -6,11 +6,11 @@
     "sdk/ts/*"
   ],
   "devDependencies": {
-    "@distilled.cloud/boat-dev": "1.0.0-rc.20",
-    "@distilled.cloud/gcp": "1.0.0-rc.20",
+    "@distilled.cloud/boat-dev": "1.0.0-rc.23",
+    "@distilled.cloud/gcp": "1.0.0-rc.23",
     "@types/bun": "1.4.5",
     "alchemy": "2.0.0-beta.87",
-    "effect": "4.1.7",
+    "effect": "4.2.1",
     "typescript": "5.9.3"
   },
   "overrides": {
