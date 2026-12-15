@@ -1,31 +1,28 @@
 package cli
 
 import (
-	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/base64"
-	"encoding/hex"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 
-	"github.com/fairly-certain/somewhere/clients/cli/pkg/atomicfile"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/clierror"
 	"github.com/spf13/cobra"
 )
 
 type machineCPResult struct {
-	Machine     string `json:"machine" yaml:"machine"`
-	Instance    string `json:"instance,omitempty" yaml:"instance,omitempty"`
-	Direction   string `json:"direction" yaml:"direction"`
-	Source      string `json:"source" yaml:"source"`
-	Destination string `json:"destination" yaml:"destination"`
-	Bytes       int64  `json:"bytes" yaml:"bytes"`
-	SHA256      string `json:"sha256" yaml:"sha256"`
+	Machine      string `json:"machine" yaml:"machine"`
+	Instance     string `json:"instance,omitempty" yaml:"instance,omitempty"`
+	Direction    string `json:"direction" yaml:"direction"`
+	Source       string `json:"source" yaml:"source"`
+	Destination  string `json:"destination" yaml:"destination"`
+	Bytes        int64  `json:"bytes" yaml:"bytes"`
+	ResumedBytes int64  `json:"resumed_bytes,omitempty" yaml:"resumed_bytes,omitempty"`
+	Chunks       int    `json:"chunks,omitempty" yaml:"chunks,omitempty"`
+	Route        string `json:"route,omitempty" yaml:"route,omitempty"`
+	SHA256       string `json:"sha256" yaml:"sha256"`
 }
 
 const (
@@ -42,6 +39,7 @@ func resolveMachineCPTimeout(timeoutSeconds int) int {
 
 func newMachineCP(options *globalOptions, daemon daemonPaths) *cobra.Command {
 	var modeText string
+	var resume bool
 	timeoutFlag := newDurationSecondsFlag(0, "")
 	command := &cobra.Command{
 		Use:   "cp <source> <destination>",
@@ -96,13 +94,6 @@ func newMachineCP(options *globalOptions, daemon daemonPaths) *cobra.Command {
 					}
 					mode = os.FileMode(parsed)
 				}
-				data, readErr := os.ReadFile(srcPath) // #nosec G304 -- user-selected local source path
-				if readErr != nil {
-					return clierror.New("SW_CP_SOURCE_UNREADABLE", fmt.Sprintf("cannot read %q", srcPath)).WithCause(readErr)
-				}
-				sum := sha256.Sum256(data)
-				digest := hex.EncodeToString(sum[:])
-
 				row, err := ensureDaemonMachine(cmd.Context(), access, localHost, "", dstMachine, false)
 				if err != nil {
 					return err
@@ -111,7 +102,8 @@ func newMachineCP(options *globalOptions, daemon daemonPaths) *cobra.Command {
 				if row.ProviderInstance == "" && row.Fleet.Provider == "" {
 					targetName = row.Machine
 				}
-				if err := pushFileBytesViaDaemonExec(cmd.Context(), access, localHost, targetName, data, dstPath, mode, digest, timeoutSeconds); err != nil {
+				upRes, err := pushFileFromDiskViaDaemonExec(cmd.Context(), access, localHost, targetName, srcPath, dstPath, mode, timeoutSeconds)
+				if err != nil {
 					return err
 				}
 				res := machineCPResult{
@@ -120,8 +112,13 @@ func newMachineCP(options *globalOptions, daemon daemonPaths) *cobra.Command {
 					Direction:   "upload",
 					Source:      srcPath,
 					Destination: dstPath,
-					Bytes:       int64(len(data)),
-					SHA256:      digest,
+					Bytes:       int64(upRes.Bytes),
+					Chunks:      upRes.Chunks,
+					Route:       "exec-ranges",
+					SHA256:      upRes.SHA256,
+				}
+				if upRes.Chunks <= 1 {
+					res.Route = "exec-inline"
 				}
 				if structured(options.format) {
 					return encodeOutput(cmd.OutOrStdout(), options.format, res)
@@ -147,28 +144,48 @@ func newMachineCP(options *globalOptions, daemon daemonPaths) *cobra.Command {
 			if info, statErr := os.Stat(localDst); statErr == nil && info.IsDir() {
 				localDst = filepath.Join(localDst, filepath.Base(srcPath))
 			}
-			nBytes, digest, err := pullFileViaDaemonExec(cmd.Context(), access, localHost, targetName, srcPath, localDst, timeoutSeconds)
+			dlRes, err := downloadVerifiedFileViaDaemonExec(cmd.Context(), access, verifiedDownloadRequest{
+				Machine:            targetName,
+				LocalHost:          localHost,
+				RemotePath:         srcPath,
+				LocalPath:          localDst,
+				ExpandRelativeHome: true,
+				Resume:             resume,
+				TimeoutSeconds:     resolveMachineCPTimeout(timeoutSeconds),
+				Arg0:               "forge-cp",
+			})
 			if err != nil {
 				return err
 			}
 			res := machineCPResult{
-				Machine:     row.Machine,
-				Instance:    row.ProviderInstance,
-				Direction:   "download",
-				Source:      srcPath,
-				Destination: localDst,
-				Bytes:       nBytes,
-				SHA256:      digest,
+				Machine:      row.Machine,
+				Instance:     row.ProviderInstance,
+				Direction:    "download",
+				Source:       srcPath,
+				Destination:  localDst,
+				Bytes:        dlRes.Bytes,
+				ResumedBytes: dlRes.ResumedBytes,
+				Chunks:       dlRes.Chunks,
+				Route:        dlRes.Route,
+				SHA256:       dlRes.SHA256,
 			}
 			if structured(options.format) {
 				return encodeOutput(cmd.OutOrStdout(), options.format, res)
 			}
-			_, err = fmt.Fprintf(cmd.OutOrStdout(), "downloaded %s:%s -> %s (%d bytes, sha256:%s)\n",
-				cmpOr(row.ProviderInstance, row.Fleet.Provider)+"/"+row.Fleet.Name, srcPath, localDst, res.Bytes, res.SHA256[:12])
+			extra := ""
+			if res.Chunks > 1 {
+				extra = fmt.Sprintf(", %d chunks", res.Chunks)
+				if res.ResumedBytes > 0 {
+					extra += fmt.Sprintf(", %d bytes resumed", res.ResumedBytes)
+				}
+			}
+			_, err = fmt.Fprintf(cmd.OutOrStdout(), "downloaded %s:%s -> %s (%d bytes%s, sha256:%s)\n",
+				cmpOr(row.ProviderInstance, row.Fleet.Provider)+"/"+row.Fleet.Name, srcPath, localDst, res.Bytes, extra, res.SHA256[:12])
 			return err
 		},
 	}
 	command.Flags().StringVar(&modeText, "mode", "", "Octal file permissions on upload (defaults to local file mode)")
+	command.Flags().BoolVar(&resume, "resume", false, "Retain and reuse verified partial staging chunks on download")
 	command.Flags().Var(timeoutFlag, "timeout", "Command timeout in seconds or a Go duration (e.g. 10m; 1..=86400; defaults to 300)")
 	return command
 }
@@ -210,43 +227,37 @@ func pushFileBytesViaDaemonExec(ctx context.Context, access daemonAccess, localH
 	return err
 }
 
-func pullFileViaDaemonExec(ctx context.Context, access daemonAccess, localHost, target, remotePath, localPath string, timeoutSeconds int) (int64, string, error) {
-	script := `set -e; ` + guestTargetPrefix(true) + `if [ ! -f "$target" ]; then echo "file not found: $target" >&2; exit 2; fi; sha256sum "$target" | awk '{print $1}'; base64 "$target"`
-	var outBuf, errBuf bytes.Buffer
-	res, execErr := runDaemonExec(ctx, access, daemonExecRequest{
-		Machine:        target,
-		Argv:           []string{"sh", "-c", script, "forge-cp", remotePath},
-		TimeoutSeconds: resolveMachineCPTimeout(timeoutSeconds),
-		LocalHost:      localHost,
-		StdoutWriter:   &outBuf,
-		StderrWriter:   &errBuf,
+func pushFileFromDiskViaDaemonExec(ctx context.Context, access daemonAccess, localHost, target, localPath, remotePath string, mode os.FileMode, timeoutSeconds int) (verifiedUploadResult, error) {
+	execTimeout := resolveMachineCPTimeout(timeoutSeconds)
+	octalMode := fmt.Sprintf("%04o", mode.Perm())
+	return uploadVerifiedFileFromDiskViaDaemonExec(ctx, access, verifiedUploadRequest{
+		Machine:            target,
+		LocalHost:          localHost,
+		TargetPath:         remotePath,
+		ExpandRelativeHome: true,
+		Mkdir:              true,
+		Mode:               octalMode,
+		DataPath:           localPath,
+		TimeoutSeconds:     execTimeout,
+		Arg0:               "forge-cp",
+		FailCode:           "SW_CP_UPLOAD_FAILED",
+		MismatchCode:       "SW_CP_CHECKSUM_MISMATCH",
 	})
-	if execErr != nil {
-		return 0, "", execErr
-	}
-	if res.Status != 0 {
-		return 0, "", clierror.New("SW_CP_DOWNLOAD_FAILED", fmt.Sprintf("guest file read failed (exit %d): %s", res.Status, strings.TrimSpace(errBuf.String()+res.Stderr)))
-	}
-	rawOut := outBuf.String()
-	if rawOut == "" {
-		rawOut = res.Stdout
-	}
-	wantSHA, b64Body, ok := strings.Cut(rawOut, "\n")
-	if !ok {
-		return 0, "", clierror.New("SW_CP_DOWNLOAD_FAILED", "unexpected guest response while downloading file")
-	}
-	wantSHA = strings.TrimSpace(wantSHA)
-	decoded, err := io.ReadAll(base64.NewDecoder(base64.StdEncoding, strings.NewReader(b64Body)))
+}
+
+func pullFileViaDaemonExec(ctx context.Context, access daemonAccess, localHost, target, remotePath, localPath string, timeoutSeconds int) (int64, string, error) {
+	res, err := downloadVerifiedFileViaDaemonExec(ctx, access, verifiedDownloadRequest{
+		Machine:            target,
+		LocalHost:          localHost,
+		RemotePath:         remotePath,
+		LocalPath:          localPath,
+		ExpandRelativeHome: true,
+		Resume:             false,
+		TimeoutSeconds:     resolveMachineCPTimeout(timeoutSeconds),
+		Arg0:               "forge-cp",
+	})
 	if err != nil {
-		return 0, "", clierror.New("SW_CP_DOWNLOAD_FAILED", "cannot decode downloaded file stream").WithCause(err)
+		return 0, "", err
 	}
-	sum := sha256.Sum256(decoded)
-	gotSHA := hex.EncodeToString(sum[:])
-	if gotSHA != wantSHA {
-		return 0, "", clierror.New("SW_CP_CHECKSUM_MISMATCH", fmt.Sprintf("downloaded file checksum mismatch: got %s want %s", gotSHA, wantSHA))
-	}
-	if err := atomicfile.Write(localPath, decoded, 0o644, 0o755); err != nil {
-		return 0, "", clierror.New("SW_CP_WRITE_FAILED", fmt.Sprintf("cannot write %q", localPath)).WithCause(err)
-	}
-	return int64(len(decoded)), gotSHA, nil
+	return res.Bytes, res.SHA256, nil
 }

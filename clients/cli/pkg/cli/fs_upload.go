@@ -10,6 +10,8 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -78,6 +80,7 @@ type verifiedUploadRequest struct {
 	Mkdir              bool
 	Mode               string
 	Data               []byte
+	DataPath           string
 	TimeoutSeconds     int
 	Arg0               string
 	FailCode           string
@@ -200,6 +203,252 @@ func probeCompressible(data []byte) bool {
 		return true
 	}
 	return buf.Len()*100 < sampleTotal*95
+}
+
+// uploadVerifiedFileFromDiskViaDaemonExec streams a local file directly from disk
+// without loading large payloads into memory. Files <= fsWriteChunkBytes reuse the
+// single-shot inline/compressed upload path; larger files stream fixed chunks via
+// ReadAt with bounded concurrency, per-chunk retry, guest SHA-256 verification, and
+// atomic rename.
+func uploadVerifiedFileFromDiskViaDaemonExec(ctx context.Context, access daemonAccess, req verifiedUploadRequest) (verifiedUploadResult, error) {
+	if req.DataPath == "" {
+		return uploadVerifiedFileViaDaemonExec(ctx, access, req)
+	}
+	f, err := os.Open(req.DataPath) // #nosec G304 -- user-selected local source path
+	if err != nil {
+		return verifiedUploadResult{}, clierror.New("SW_CP_SOURCE_UNREADABLE", fmt.Sprintf("cannot read %q", req.DataPath)).WithCause(err)
+	}
+	defer func() { _ = f.Close() }()
+
+	h := sha256.New()
+	totalBytes64, err := io.Copy(h, f)
+	if err != nil {
+		return verifiedUploadResult{}, clierror.New("SW_CP_SOURCE_UNREADABLE", fmt.Sprintf("cannot hash %q", req.DataPath)).WithCause(err)
+	}
+	expectedSHA := hex.EncodeToString(h.Sum(nil))
+
+	chunkSize := fsWriteChunkBytes
+	if chunkSize <= 0 {
+		chunkSize = 512 * 1024
+	}
+	if totalBytes64 <= int64(chunkSize) {
+		if _, err := f.Seek(0, io.SeekStart); err != nil {
+			return verifiedUploadResult{}, clierror.New("SW_CP_SOURCE_UNREADABLE", fmt.Sprintf("cannot read %q", req.DataPath)).WithCause(err)
+		}
+		small, readErr := io.ReadAll(f)
+		if readErr != nil {
+			return verifiedUploadResult{}, clierror.New("SW_CP_SOURCE_UNREADABLE", fmt.Sprintf("cannot read %q", req.DataPath)).WithCause(readErr)
+		}
+		memReq := req
+		memReq.Data = small
+		memReq.DataPath = ""
+		return uploadVerifiedFileViaDaemonExec(ctx, access, memReq)
+	}
+
+	nonce := randomUploadNonce()
+	mkdirFlag := "0"
+	if req.Mkdir {
+		mkdirFlag = "1"
+	}
+	arg0 := cmpOr(req.Arg0, "forge-fs-write")
+	targetPrefix := guestTargetPrefix(req.ExpandRelativeHome)
+	chunkSize64 := int64(chunkSize)
+	numChunks := int((totalBytes64 + chunkSize64 - 1) / chunkSize64)
+	maxConcurrency := fsWriteMaxChunkConcurrency
+	if maxConcurrency <= 0 {
+		maxConcurrency = 1
+	}
+	workers := min(maxConcurrency, numChunks)
+
+	var (
+		mu              sync.Mutex
+		resolvedMachine = req.Machine
+		firstErr        error
+	)
+
+	cleanupStaging := func() {
+		mu.Lock()
+		targetMachine := resolvedMachine
+		mu.Unlock()
+		cleanCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		cleanScript := `set -e; ` + targetPrefix + `rm -f "$target.sw.tmp.$2" "${TMPDIR:-/tmp}/.sw-up-$2".p*`
+		_, _ = runDaemonExec(cleanCtx, access, daemonExecRequest{
+			Machine:        targetMachine,
+			Argv:           []string{"sh", "-c", cleanScript, arg0, req.TargetPath, nonce},
+			Dir:            req.Dir,
+			TimeoutSeconds: 10,
+			LocalHost:      req.LocalHost,
+		})
+	}
+
+	stageScript := `set -e; ` +
+		`stage="${TMPDIR:-/tmp}/.sw-up-$1.p$2"; trap 'rm -f "$stage"' EXIT; ` +
+		`base64 -d > "$stage"; ` +
+		`got_bytes=$(wc -c < "$stage" | tr -d '[:space:]'); ` +
+		`if [ "$got_bytes" != "$3" ]; then echo "chunk $2 byte count mismatch: got $got_bytes want $3" >&2; exit 65; fi; ` +
+		`trap - EXIT`
+
+	stageCtx, cancelStage := context.WithCancel(ctx)
+	defer cancelStage()
+
+	var nextIdx atomic.Int64
+	var wg sync.WaitGroup
+	recordErr := func(err error) {
+		mu.Lock()
+		if firstErr == nil {
+			firstErr = err
+		}
+		mu.Unlock()
+		cancelStage()
+	}
+
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			buf := make([]byte, chunkSize)
+			for {
+				if stageCtx.Err() != nil {
+					return
+				}
+				idx := int(nextIdx.Add(1) - 1)
+				if idx >= numChunks {
+					return
+				}
+				offset := int64(idx) * chunkSize64
+				wantLen := int(min(chunkSize64, totalBytes64-offset))
+				nRead, readErr := f.ReadAt(buf[:wantLen], offset)
+				if readErr != nil && !errors.Is(readErr, io.EOF) {
+					recordErr(clierror.New("SW_CP_SOURCE_UNREADABLE", fmt.Sprintf("cannot read chunk %d of %q", idx, req.DataPath)).WithCause(readErr))
+					return
+				}
+				if nRead != wantLen {
+					recordErr(clierror.New("SW_CP_SOURCE_UNREADABLE", fmt.Sprintf("short read on chunk %d of %q: got %d want %d", idx, req.DataPath, nRead, wantLen)))
+					return
+				}
+				encodedChunk := base64.StdEncoding.EncodeToString(buf[:wantLen])
+
+				maxRetries := fsReadMaxChunkRetries
+				if maxRetries < 0 {
+					maxRetries = 0
+				}
+				var lastErr error
+				succeeded := false
+				for attempt := 0; attempt <= maxRetries; attempt++ {
+					if stageCtx.Err() != nil {
+						return
+					}
+					if attempt > 0 {
+						delay := fsReadRetryBaseDelay << min(attempt-1, 4)
+						timer := time.NewTimer(delay)
+						select {
+						case <-stageCtx.Done():
+							timer.Stop()
+							return
+						case <-timer.C:
+						}
+					}
+
+					mu.Lock()
+					targetMachine := resolvedMachine
+					mu.Unlock()
+
+					execReq := daemonExecRequest{
+						Machine: targetMachine,
+						Argv: []string{
+							"sh", "-c", stageScript, arg0,
+							nonce, strconv.Itoa(idx), strconv.Itoa(wantLen),
+						},
+						Dir:            req.Dir,
+						TimeoutSeconds: req.TimeoutSeconds,
+						LocalHost:      req.LocalHost,
+					}
+					if len(encodedChunk) > maxInlineIntentPayload {
+						execReq.Stream = true
+						execReq.StdinReader = strings.NewReader(encodedChunk)
+					} else {
+						execReq.Stdin = encodedChunk
+					}
+
+					res, err := runDaemonExec(ctx, access, execReq)
+					if err != nil {
+						lastErr = err
+						if !isRetryableDownloadChunkError(err) {
+							break
+						}
+						continue
+					}
+					if res.Machine != "" {
+						mu.Lock()
+						resolvedMachine = res.Machine
+						mu.Unlock()
+					}
+					if res.Status != 0 {
+						lastErr = classifyUploadError(req, res.Status, res.Stderr)
+						continue
+					}
+					succeeded = true
+					break
+				}
+				if !succeeded {
+					recordErr(lastErr)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+
+	if firstErr != nil {
+		cleanupStaging()
+		return verifiedUploadResult{}, firstErr
+	}
+
+	finalizeScript := `set -e; ` + targetPrefix +
+		`[ "$2" = 1 ] && mkdir -p "$(dirname "$target")"; ` +
+		`stage_prefix="${TMPDIR:-/tmp}/.sw-up-$3"; ` +
+		`tmp="$target.sw.tmp.$3"; ` +
+		`trap 'rm -f "$tmp" "$stage_prefix".p*' EXIT; ` +
+		`{ i=0; while [ "$i" -lt "$7" ]; do cat "$stage_prefix.p$i"; i=$((i+1)); done; } > "$tmp"; ` +
+		`rm -f "$stage_prefix".p*; ` +
+		`got_bytes=$(wc -c < "$tmp" | tr -d '[:space:]'); ` +
+		`if [ "$got_bytes" != "$5" ]; then echo "byte count mismatch for $target: got $got_bytes want $5" >&2; exit 65; fi; ` +
+		guestSHA256Snippet + `; ` +
+		`if [ "$got_sha" != "$6" ]; then echo "sha256 mismatch for $target: got $got_sha want $6" >&2; exit 65; fi; ` +
+		`[ -n "$4" ] && chmod "$4" "$tmp"; ` +
+		`mv -f "$tmp" "$target"; trap - EXIT`
+
+	res, err := runDaemonExec(ctx, access, daemonExecRequest{
+		Machine: resolvedMachine,
+		Argv: []string{
+			"sh", "-c", finalizeScript, arg0,
+			req.TargetPath, mkdirFlag, nonce, req.Mode,
+			strconv.FormatInt(totalBytes64, 10), expectedSHA, strconv.Itoa(numChunks),
+		},
+		Dir:            req.Dir,
+		TimeoutSeconds: req.TimeoutSeconds,
+		LocalHost:      req.LocalHost,
+	})
+	if err != nil {
+		cleanupStaging()
+		return verifiedUploadResult{}, err
+	}
+	if res.Machine != "" {
+		resolvedMachine = res.Machine
+	}
+	if res.Status != 0 {
+		cleanupStaging()
+		return verifiedUploadResult{}, classifyUploadError(req, res.Status, res.Stderr)
+	}
+	return verifiedUploadResult{
+		Machine:    resolvedMachine,
+		Bytes:      int(totalBytes64),
+		WireBytes:  int(totalBytes64),
+		Compressed: false,
+		SHA256:     expectedSHA,
+		Chunks:     numChunks,
+	}, nil
 }
 
 // uploadVerifiedFileViaDaemonExec writes req.Data to req.TargetPath on req.Machine

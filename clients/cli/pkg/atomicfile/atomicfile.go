@@ -39,3 +39,13 @@ func Write(path string, data []byte, mode, dirMode os.FileMode) error {
 	}
 	return os.Rename(temporary, path)
 }
+
+// Publish atomically moves a verified, closed, synced sibling staging file into
+// path with the requested mode. Callers must ensure stagePath resides in the same
+// directory as path so rename is atomic and leaves path untouched on failure.
+func Publish(stagePath, path string, mode os.FileMode) error {
+	if err := os.Chmod(stagePath, mode); err != nil {
+		return err
+	}
+	return os.Rename(stagePath, path)
+}
