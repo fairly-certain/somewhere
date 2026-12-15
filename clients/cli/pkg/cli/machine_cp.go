@@ -13,16 +13,18 @@ import (
 )
 
 type machineCPResult struct {
-	Machine      string `json:"machine" yaml:"machine"`
-	Instance     string `json:"instance,omitempty" yaml:"instance,omitempty"`
-	Direction    string `json:"direction" yaml:"direction"`
-	Source       string `json:"source" yaml:"source"`
-	Destination  string `json:"destination" yaml:"destination"`
-	Bytes        int64  `json:"bytes" yaml:"bytes"`
-	ResumedBytes int64  `json:"resumed_bytes,omitempty" yaml:"resumed_bytes,omitempty"`
-	Chunks       int    `json:"chunks,omitempty" yaml:"chunks,omitempty"`
-	Route        string `json:"route,omitempty" yaml:"route,omitempty"`
-	SHA256       string `json:"sha256" yaml:"sha256"`
+	Machine            string `json:"machine" yaml:"machine"`
+	Instance           string `json:"instance,omitempty" yaml:"instance,omitempty"`
+	SourceMachine      string `json:"source_machine,omitempty" yaml:"source_machine,omitempty"`
+	DestinationMachine string `json:"destination_machine,omitempty" yaml:"destination_machine,omitempty"`
+	Direction          string `json:"direction" yaml:"direction"`
+	Source             string `json:"source" yaml:"source"`
+	Destination        string `json:"destination" yaml:"destination"`
+	Bytes              int64  `json:"bytes" yaml:"bytes"`
+	ResumedBytes       int64  `json:"resumed_bytes,omitempty" yaml:"resumed_bytes,omitempty"`
+	Chunks             int    `json:"chunks,omitempty" yaml:"chunks,omitempty"`
+	Route              string `json:"route,omitempty" yaml:"route,omitempty"`
+	SHA256             string `json:"sha256" yaml:"sha256"`
 }
 
 const (
@@ -40,13 +42,15 @@ func resolveMachineCPTimeout(timeoutSeconds int) int {
 func newMachineCP(options *globalOptions, daemon daemonPaths) *cobra.Command {
 	var modeText string
 	var resume bool
+	var networkScopeFlag string
+	var noNetwork bool
 	timeoutFlag := newDurationSecondsFlag(0, "")
 	command := &cobra.Command{
 		Use:   "cp <source> <destination>",
-		Short: "Copy a file between this host and a running machine through swd",
-		Long: "Copies a single file between the local host and a running machine across any compute provider\n" +
-			"(Firecracker, Apple, Docker, Boat.dev, or other remote providers) through swd's machine.exec.v1.\n\n" +
-			"Prefix the remote side with `<machine>:` (for example `boat-android/my-vm:/tmp/app.tar.gz` or `my-vm:app.apk`).\n" +
+		Short: "Copy a file between this host and a running machine (or between two machines) through swd",
+		Long: "Copies a single file between the local host and a running machine, or between two running machines\n" +
+			"across providers and federated hosts (Firecracker, Apple, Docker, Boat.dev, and other providers) through swd.\n\n" +
+			"Prefix a remote side with `<machine>:` (for example `boat-android/my-vm:/tmp/app.tar.gz` or `my-vm:app.apk`).\n" +
 			"Relative remote paths resolve under the guest user's home directory. Verifies SHA-256 on both upload and download.",
 		Args: cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -57,13 +61,17 @@ func newMachineCP(options *globalOptions, daemon daemonPaths) *cobra.Command {
 					fmt.Sprintf("--timeout %d must be between 1 and %d seconds", timeoutSeconds, maxMachineCPTimeoutSeconds),
 				)
 			}
+			networkScope, scopeErr := resolveMachineCPNetworkScope(networkScopeFlag, noNetwork)
+			if scopeErr != nil {
+				return scopeErr
+			}
 			srcMachine, srcPath, srcRemote := parseRemotePath(args[0])
 			dstMachine, dstPath, dstRemote := parseRemotePath(args[1])
-			if srcRemote == dstRemote {
+			if !srcRemote && !dstRemote {
 				return clierror.New(
 					"SW_CP_TARGET_INVALID",
-					"exactly one of <source> or <destination> must be a remote <machine>:<path>",
-				).WithHint("Example upload: sw machine cp ./app.tar.gz boat/my-vm:/tmp/app.tar.gz\nExample download: sw machine cp boat/my-vm:/tmp/app.apk ./app.apk")
+					"at least one of <source> or <destination> must be a remote <machine>:<path>",
+				).WithHint("Example upload: sw machine cp ./app.tar.gz boat/my-vm:/tmp/app.tar.gz\nExample download: sw machine cp boat/my-vm:/tmp/app.apk ./app.apk\nExample cross-machine: sw machine cp docker/app:/out/app.bin apple/mac:/tmp/app.bin")
 			}
 
 			access, err := daemon.open(cmd)
@@ -71,6 +79,41 @@ func newMachineCP(options *globalOptions, daemon daemonPaths) *cobra.Command {
 				return err
 			}
 			localHost := localHostName(options.config)
+
+			if srcRemote && dstRemote {
+				if strings.TrimSpace(srcPath) == "" || strings.TrimSpace(dstPath) == "" {
+					return clierror.New("SW_CP_TARGET_INVALID", "both remote source and destination paths must not be empty")
+				}
+				mode := os.FileMode(0o644)
+				if strings.TrimSpace(modeText) != "" {
+					parsed, parseErr := strconv.ParseUint(strings.TrimSpace(modeText), 8, 32)
+					if parseErr != nil || parsed > 0o777 {
+						return clierror.New("SW_CP_MODE_INVALID", fmt.Sprintf("--mode %q must be an octal permission such as 0644 or 0755", modeText))
+					}
+					mode = os.FileMode(parsed)
+				}
+				srcRow, err := ensureDaemonMachine(cmd.Context(), access, localHost, "", srcMachine, false)
+				if err != nil {
+					return err
+				}
+				dstRow, err := ensureDaemonMachine(cmd.Context(), access, localHost, "", dstMachine, false)
+				if err != nil {
+					return err
+				}
+				if err := enforceMachineCPNetworkScope(networkScope, localHost, srcRow, dstRow); err != nil {
+					return err
+				}
+				res, err := copyMachineToMachine(cmd.Context(), access, localHost, srcRow, srcPath, dstRow, dstPath, mode, resume, timeoutSeconds)
+				if err != nil {
+					return err
+				}
+				if structured(options.format) {
+					return encodeOutput(cmd.OutOrStdout(), options.format, res)
+				}
+				_, err = fmt.Fprintf(cmd.OutOrStdout(), "copied %s -> %s (%d bytes, route=%s, sha256:%s)\n",
+					res.Source, res.Destination, res.Bytes, res.Route, res.SHA256[:min(12, len(res.SHA256))])
+				return err
+			}
 
 			if dstRemote {
 				if strings.TrimSpace(dstPath) == "" {
@@ -98,10 +141,10 @@ func newMachineCP(options *globalOptions, daemon daemonPaths) *cobra.Command {
 				if err != nil {
 					return err
 				}
-				targetName := cmpOr(row.ProviderInstance, row.Fleet.Provider) + "/" + row.Fleet.Name
-				if row.ProviderInstance == "" && row.Fleet.Provider == "" {
-					targetName = row.Machine
+				if err := enforceMachineCPNetworkScope(networkScope, localHost, row); err != nil {
+					return err
 				}
+				targetName := qualifiedMachineTarget(row)
 				upRes, err := pushFileFromDiskViaDaemonExec(cmd.Context(), access, localHost, targetName, srcPath, dstPath, mode, timeoutSeconds)
 				if err != nil {
 					return err
@@ -136,10 +179,10 @@ func newMachineCP(options *globalOptions, daemon daemonPaths) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			targetName := cmpOr(row.ProviderInstance, row.Fleet.Provider) + "/" + row.Fleet.Name
-			if row.ProviderInstance == "" && row.Fleet.Provider == "" {
-				targetName = row.Machine
+			if err := enforceMachineCPNetworkScope(networkScope, localHost, row); err != nil {
+				return err
 			}
+			targetName := qualifiedMachineTarget(row)
 			localDst := dstPath
 			if info, statErr := os.Stat(localDst); statErr == nil && info.IsDir() {
 				localDst = filepath.Join(localDst, filepath.Base(srcPath))
@@ -186,6 +229,8 @@ func newMachineCP(options *globalOptions, daemon daemonPaths) *cobra.Command {
 	}
 	command.Flags().StringVar(&modeText, "mode", "", "Octal file permissions on upload (defaults to local file mode)")
 	command.Flags().BoolVar(&resume, "resume", false, "Retain and reuse verified partial staging chunks on download")
+	command.Flags().StringVar(&networkScopeFlag, "network-scope", "", "Allowed network boundary: local_only, existing_control_only, or approved_network")
+	command.Flags().BoolVar(&noNetwork, "no-network", false, "Forbid cloud and cross-host peer transfers (shorthand for --network-scope=local_only)")
 	command.Flags().Var(timeoutFlag, "timeout", "Command timeout in seconds or a Go duration (e.g. 10m; 1..=86400; defaults to 300)")
 	return command
 }

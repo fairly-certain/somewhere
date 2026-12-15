@@ -27,6 +27,7 @@ mod devices;
 mod devices_agent;
 mod devices_screen;
 mod offload_artifacts;
+pub mod peer_transfer;
 mod policy;
 mod preview;
 mod startup_intents;
@@ -603,6 +604,7 @@ fn compose(
     }));
     let preview_urls = preview::adapter(preview_slot, federation.clone(), web_proxy.clone());
     let device_seats = devices::adapter(federation.clone(), &paths.state, clock.clone());
+    peer_transfer::attach(&federation, &composer, &offload_artifacts, clock);
     sw_federation::register(&mut composer, &federation).map_err(composition_error)?;
     crate::readiness::register(
         &mut composer,

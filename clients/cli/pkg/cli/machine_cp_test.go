@@ -92,12 +92,61 @@ func TestMachineCPUploadAndDownload(t *testing.T) {
 		t.Fatalf("unexpected download summary: %q", out)
 	}
 
-	// 3. Reject both local or both remote.
+	// 3. Reject local->local and empty remote paths.
 	if _, _, err := f.run("", "machine", "cp", smallSrc, dlDst); err == nil || !strings.Contains(err.Error(), "SW_CP_TARGET_INVALID") {
 		t.Fatalf("expected invalid target error for local->local, got %v", err)
 	}
-	if _, _, err := f.run("", "machine", "cp", "9054:/a", "9054:/b"); err == nil || !strings.Contains(err.Error(), "SW_CP_TARGET_INVALID") {
-		t.Fatalf("expected invalid target error for remote->remote, got %v", err)
+	if _, _, err := f.run("", "machine", "cp", "9054:", "9054:/b"); err == nil || !strings.Contains(err.Error(), "SW_CP_TARGET_INVALID") {
+		t.Fatalf("expected invalid target error for empty remote path, got %v", err)
+	}
+
+	// 4. Phase 5: machine-to-machine copy streams verified bytes via private disk staging!
+	m2mPayload := []byte("cross-machine-verified-payload")
+	m2mSum := sha256.Sum256(m2mPayload)
+	m2mHex := hex.EncodeToString(m2mSum[:])
+	var pushedStdin string
+	f.execHandler = func(args map[string]any) (int, string, string, *contract.ErrorDetail) {
+		if s, ok := args["stdin"].(string); ok && s != "" {
+			pushedStdin = s
+			return 0, "", "", nil
+		}
+		return 0, m2mHex + "\n" + base64.StdEncoding.EncodeToString(m2mPayload) + "\n", "", nil
+	}
+	out, _, err = f.run("", "machine", "cp", "9054:/a", "9054:/b", "-o", "json")
+	if err != nil {
+		t.Fatalf("machine-to-machine copy failed: %v", err)
+	}
+	if !strings.Contains(out, `"direction": "machine_to_machine"`) || !strings.Contains(out, m2mHex) {
+		t.Fatalf("unexpected machine_to_machine output: %s", out)
+	}
+	if decoded, decErr := base64.StdEncoding.DecodeString(pushedStdin); decErr != nil || !bytes.Equal(decoded, m2mPayload) {
+		t.Fatalf("machine-to-machine pushed bytes mismatch: decoded=%q err=%v", decoded, decErr)
+	}
+
+	// 5. Phase 5: --no-network policy enforcement (local allowed, cloud/peer refused with 0 exec calls)
+	localRow := viewMachine{Host: "linux-box", Machine: "local/vm-1", ProviderInstance: "local"}
+	localRow.Fleet.Provider = "firecracker"
+	if err := enforceMachineCPNetworkScope(transferScopeLocalOnly, "linux-box", localRow); err != nil {
+		t.Fatalf("expected local firecracker machine allowed under --no-network, got %v", err)
+	}
+	boatRow := viewMachine{Host: "linux-box", Machine: "boat/build-1", ProviderInstance: "boat"}
+	boatRow.Fleet.Provider = "boat"
+	if err := enforceMachineCPNetworkScope(transferScopeLocalOnly, "linux-box", boatRow); err == nil || !strings.Contains(err.Error(), "SW_TRANSFER_NETWORK_FORBIDDEN") {
+		t.Fatalf("expected SW_TRANSFER_NETWORK_FORBIDDEN for boat under --no-network, got %v", err)
+	}
+	macPeerRow := viewMachine{Host: "macbook-pro", Machine: "apple/mac-1", ProviderInstance: "local"}
+	macPeerRow.Fleet.Provider = "apple"
+	if err := enforceMachineCPNetworkScope(transferScopeLocalOnly, "linux-box", macPeerRow); err == nil || !strings.Contains(err.Error(), "SW_TRANSFER_NETWORK_FORBIDDEN") {
+		t.Fatalf("expected SW_TRANSFER_NETWORK_FORBIDDEN for cross-host peer under --no-network, got %v", err)
+	}
+	if err := enforceMachineCPNetworkScope(transferScopeExistingControlOnly, "linux-box", macPeerRow); err == nil || !strings.Contains(err.Error(), "SW_TRANSFER_NETWORK_FORBIDDEN") {
+		t.Fatalf("expected SW_TRANSFER_NETWORK_FORBIDDEN for cross-host peer under existing_control_only, got %v", err)
+	}
+	if err := enforceMachineCPNetworkScope(transferScopeApprovedNetwork, "linux-box", boatRow, macPeerRow); err != nil {
+		t.Fatalf("expected boat->linux->mac allowed under approved_network, got %v", err)
+	}
+	if _, err := resolveMachineCPNetworkScope("approved_network", true); err == nil || !strings.Contains(err.Error(), "SW_TRANSFER_NETWORK_FORBIDDEN") {
+		t.Fatalf("expected --no-network + --network-scope=approved_network to fail closed, got %v", err)
 	}
 }
 
