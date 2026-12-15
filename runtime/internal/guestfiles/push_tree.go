@@ -6,10 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"net"
 	"os"
+	"path"
 	"path/filepath"
+	"slices"
 	"syscall"
 	"time"
 )
@@ -56,44 +57,73 @@ type treeSource struct {
 	info os.FileInfo
 }
 
+const dirReadBatchSize = 256
+
 func packDirectory(ctx context.Context, root *os.Root, output io.Writer) error {
 	archive := tar.NewWriter(output)
 	var sources []treeSource
-	err := fs.WalkDir(root.FS(), ".", func(name string, _ fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
-		}
+	rootInfo, err := root.Lstat(".")
+	if err != nil {
+		return err
+	}
+	if !rootInfo.IsDir() || specialTreeMode(rootInfo.Mode()) {
+		return errors.New("directory upload source must be a real directory with ordinary permission bits")
+	}
+	sources = append(sources, treeSource{".", rootInfo})
+
+	// Explicit iterative DFS reading directories in bounded batches so an oversized
+	// flat directory fails at treeEntriesLimit without loading the whole listing into RAM.
+	stack := []string{"."}
+	for len(stack) > 0 {
+		dir := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		info, err := root.Lstat(name)
+		remaining := treeEntriesLimit - (len(sources) - 1)
+		names, err := readBoundedDirNames(root, dir, remaining)
 		if err != nil {
 			return err
 		}
-		if len(sources) > treeEntriesLimit || name != "." && !validTreePath(name) {
-			return errors.New("directory source exceeds the entry, path or depth limit")
+		var subdirs []string
+		for _, entryName := range names {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			full := entryName
+			if dir != "." {
+				full = path.Join(dir, entryName)
+			}
+			if len(sources) > treeEntriesLimit || !validTreePath(full) {
+				return errors.New("directory source exceeds the entry, path or depth limit")
+			}
+			info, err := root.Lstat(full)
+			if err != nil {
+				return err
+			}
+			if !info.IsDir() && !info.Mode().IsRegular() || specialTreeMode(info.Mode()) {
+				return fmt.Errorf("directory upload refuses non-regular or special source entry %q", full)
+			}
+			sources = append(sources, treeSource{full, info})
+			header := &tar.Header{Name: full, Mode: int64(info.Mode().Perm()), ModTime: time.Unix(0, 0), Format: tar.FormatPAX, Typeflag: tar.TypeDir}
+			if !info.IsDir() {
+				header.Typeflag, header.Size = tar.TypeReg, info.Size()
+			}
+			if err := archive.WriteHeader(header); err != nil {
+				return err
+			}
+			if info.IsDir() {
+				subdirs = append(subdirs, full)
+				continue
+			}
+			if err := packTreeFile(ctx, root, full, info, archive); err != nil {
+				return err
+			}
 		}
-		if !info.IsDir() && !info.Mode().IsRegular() || specialTreeMode(info.Mode()) {
-			return fmt.Errorf("directory upload refuses non-regular or special source entry %q", name)
+		// Push subdirs in reverse order so DFS pops them in sorted order.
+		for i := len(subdirs) - 1; i >= 0; i-- {
+			stack = append(stack, subdirs[i])
 		}
-		sources = append(sources, treeSource{name, info})
-		if name == "." {
-			return nil
-		}
-		header := &tar.Header{Name: name, Mode: int64(info.Mode().Perm()), ModTime: time.Unix(0, 0), Format: tar.FormatPAX, Typeflag: tar.TypeDir}
-		if !info.IsDir() {
-			header.Typeflag, header.Size = tar.TypeReg, info.Size()
-		}
-		if err := archive.WriteHeader(header); err != nil {
-			return err
-		}
-		if info.IsDir() {
-			return nil
-		}
-		return packTreeFile(ctx, root, name, info, archive)
-	})
-	if err != nil {
-		return err
 	}
 	for _, source := range sources {
 		current, err := root.Lstat(source.name)
@@ -102,6 +132,32 @@ func packDirectory(ctx context.Context, root *os.Root, output io.Writer) error {
 		}
 	}
 	return archive.Close()
+}
+
+func readBoundedDirNames(root *os.Root, dir string, maxAllowed int) ([]string, error) {
+	f, err := root.Open(dir)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	var names []string
+	for {
+		batch, readErr := f.Readdirnames(dirReadBatchSize)
+		for _, n := range batch {
+			if len(names) >= maxAllowed {
+				return nil, errors.New("directory source exceeds the entry, path or depth limit")
+			}
+			names = append(names, n)
+		}
+		if errors.Is(readErr, io.EOF) {
+			break
+		}
+		if readErr != nil {
+			return nil, readErr
+		}
+	}
+	slices.Sort(names)
+	return names, nil
 }
 func packTreeFile(ctx context.Context, root *os.Root, name string, info os.FileInfo, output io.Writer) error {
 	file, err := root.OpenFile(name, os.O_RDONLY|syscall.O_NONBLOCK, 0)

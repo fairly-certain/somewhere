@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"os"
@@ -366,5 +367,57 @@ func TestPullRefusesNonRegularDestinationBeforeOpeningGuest(t *testing.T) {
 	}, "/home/dev/file.bin", symlinkDest)
 	if err == nil || opened {
 		t.Fatalf("Pull did not refuse symlink destination before opening guest: err=%v opened=%v", err, opened)
+	}
+}
+
+func TestPullAndPullDirectoryRefuseSymlinkedHostAncestorWithoutCreatingOutside(t *testing.T) {
+	t.Parallel()
+	base := t.TempDir()
+	outside := t.TempDir()
+	linkedParent := filepath.Join(base, "linked-parent")
+	if err := os.Symlink(outside, linkedParent); err != nil {
+		t.Fatal(err)
+	}
+
+	neverOpen := func(context.Context) (net.Conn, error) {
+		return nil, errors.New("unexpected guest connection")
+	}
+
+	if err := Pull(t.Context(), neverOpen, "/home/dev/file.bin", filepath.Join(linkedParent, "sub", "out.bin")); err == nil {
+		t.Fatal("Pull accepted symlinked host ancestor")
+	}
+	if err := PullDirectory(t.Context(), neverOpen, "/home/dev/dir", filepath.Join(linkedParent, "sub", "out-dir")); err == nil {
+		t.Fatal("PullDirectory accepted symlinked host ancestor")
+	}
+	entries, err := os.ReadDir(outside)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("symlinked ancestor created outside entries: %v", entries)
+	}
+}
+
+func TestSendDirectoryRejectsOversizedFlatDirectory(t *testing.T) {
+	t.Parallel()
+	guestHome := t.TempDir()
+	wide := filepath.Join(guestHome, "wide")
+	if err := os.MkdirAll(wide, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for i := range treeEntriesLimit + 2 {
+		name := filepath.Join(wide, fmt.Sprintf("f-%05d", i))
+		f, err := os.OpenFile(name, os.O_CREATE|os.O_WRONLY, 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = f.Close()
+	}
+	var out bytes.Buffer
+	if err := SendDirectory(t.Context(), guestHome, wide, &out); err == nil {
+		t.Fatal("SendDirectory accepted directory exceeding entry limit")
+	}
+	if out.Len() != 0 {
+		t.Fatalf("SendDirectory emitted %d bytes on oversized directory", out.Len())
 	}
 }

@@ -250,17 +250,21 @@ func removePrivateChildren(root *os.Root) error {
 	if err != nil {
 		return err
 	}
-	entries, err := directory.ReadDir(-1)
-	err = errors.Join(err, directory.Close())
-	if err != nil {
-		return err
-	}
-	for _, entry := range entries {
-		if err := removePrivateTree(root, entry.Name()); err != nil {
-			return err
+	defer func() { _ = directory.Close() }()
+	for {
+		entries, readErr := directory.ReadDir(dirReadBatchSize)
+		for _, entry := range entries {
+			if err := removePrivateTree(root, entry.Name()); err != nil {
+				return err
+			}
+		}
+		if errors.Is(readErr, io.EOF) {
+			return nil
+		}
+		if readErr != nil {
+			return readErr
 		}
 	}
-	return nil
 }
 
 type zeroArchivePadding struct{}

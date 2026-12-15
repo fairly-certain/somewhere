@@ -13,6 +13,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"github.com/fairly-certain/somewhere/runtime/internal/guestcontrol"
@@ -163,24 +164,68 @@ func validatePullPaths(remote, local string) error {
 	return nil
 }
 
-func openLocalDestinationParent(local string) (*os.Root, string, error) {
+// openLocalDestinationParent walks every ancestor component from an open root
+// using no-follow os.Root operations, refusing any symlinked ancestor and
+// creating missing directories strictly inside the held root descriptor.
+func openLocalDestinationParent(local string) (_ *os.Root, _ string, err error) {
 	absLocal, err := filepath.Abs(local)
 	if err != nil {
 		return nil, "", err
+	}
+	absLocal = filepath.Clean(absLocal)
+	if runtime.GOOS == "darwin" {
+		for _, prefix := range []string{"/var", "/tmp", "/etc"} {
+			if absLocal == prefix || strings.HasPrefix(absLocal, prefix+"/") {
+				absLocal = "/private" + absLocal
+				break
+			}
+		}
 	}
 	parentDir := filepath.Dir(absLocal)
 	name := filepath.Base(absLocal)
 	if name == "" || name == "." || name == ".." || name == string(filepath.Separator) {
 		return nil, "", errors.New("local destination must name a file or directory entry")
 	}
-	if err := os.MkdirAll(parentDir, 0o755); err != nil {
-		return nil, "", err
-	}
-	parent, err := os.OpenRoot(parentDir)
+	current, err := os.OpenRoot(string(filepath.Separator))
 	if err != nil {
 		return nil, "", err
 	}
-	return parent, name, nil
+	defer func() {
+		if err != nil {
+			_ = current.Close()
+		}
+	}()
+	relParent := strings.TrimPrefix(parentDir, string(filepath.Separator))
+	if relParent != "" {
+		for part := range strings.SplitSeq(relParent, string(filepath.Separator)) {
+			if part == "" || part == "." {
+				continue
+			}
+			info, statErr := current.Lstat(part)
+			if errors.Is(statErr, os.ErrNotExist) {
+				if err = current.Mkdir(part, 0o755); err != nil && !errors.Is(err, os.ErrExist) {
+					return nil, "", err
+				}
+				if err = syncDirectory(current); err != nil {
+					return nil, "", err
+				}
+				info, statErr = current.Lstat(part)
+			}
+			if statErr != nil {
+				return nil, "", statErr
+			}
+			if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+				return nil, "", errors.New("local destination ancestor must be a real directory")
+			}
+			next, openErr := current.OpenRoot(part)
+			if openErr != nil {
+				return nil, "", openErr
+			}
+			_ = current.Close()
+			current = next
+		}
+	}
+	return current, name, nil
 }
 
 func pullOverConnection(ctx context.Context, connection net.Conn, remote, sender string, staged io.Writer, directory bool) (Metadata, error) {
