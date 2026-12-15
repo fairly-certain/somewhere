@@ -862,6 +862,8 @@ export interface FileTransfer {
   stageWriteRange(cx: EffectContext, request: StageWriteRequest): Promise<FileTransferReply<StageWriteReply>>;
   commitStagedFile(cx: EffectContext, request: CommitStagedRequest): Promise<FileTransferReply<CommitStagedReply>>;
   abortStagedFile(cx: EffectContext, request: AbortStagedRequest): Promise<FileTransferReply<void>>;
+  /** Optional descriptor-safe mode setter used by Tier B native HTTP uploaders after upload. */
+  chmodFile?(cx: EffectContext, machine: string, cleanPath: string, mode: number): Promise<FileTransferReply<void>>;
 }
 
 export interface PreviewAccess {

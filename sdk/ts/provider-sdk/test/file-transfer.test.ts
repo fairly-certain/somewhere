@@ -229,6 +229,8 @@ describe("Provider SDK FileTransfer Protocol 2", () => {
     let currentGen = "sb-1:1";
     const remoteFile = Buffer.from([0xde, 0xad, 0xbe, 0xef, 0x00, 0x42]);
 
+    const remoteStore = new Map<string, { bytes: Buffer; mode: number }>();
+
     const fakeNet = {
       async requestStream(_dest: string, _opts: unknown): Promise<StreamHttpResponse> {
         async function* gen() {
@@ -244,12 +246,16 @@ describe("Provider SDK FileTransfer Protocol 2", () => {
           abort() {},
         };
       },
-      async uploadFrom(_dest: string, opts: { source: AsyncIterable<Uint8Array> }) {
+      async uploadFrom(_dest: string, opts: { path: string; source: AsyncIterable<Uint8Array> }) {
         const parts: Buffer[] = [];
         for await (const chunk of opts.source) {
           parts.push(Buffer.from(chunk));
         }
-        uploadedBodies.push(new Uint8Array(Buffer.concat(parts)));
+        const buf = Buffer.concat(parts);
+        uploadedBodies.push(new Uint8Array(buf));
+        const rel = opts.path.replace(/^\/files\//, "");
+        // Simulate a cloud upload endpoint that always stores files as 0o644!
+        remoteStore.set(rel, { bytes: buf, mode: 0o644 });
         return {
           status: 200,
           headers: [],
@@ -261,78 +267,226 @@ describe("Provider SDK FileTransfer Protocol 2", () => {
       },
     } as unknown as Net;
 
-    const fallback = createExecFallbackFileTransfer({
-      instance: {
-        async list() {
-          return { resources: [], coverage: [] };
-        },
+    let allowChmod = true;
+    const fallback: FileTransfer = {
+      capabilities: () => ({
+        read_range: true,
+        write_range: true,
+        immutable_read: false,
+        source_digest: true,
+        staging: true,
+        atomic_file_replace: false,
+        atomic_tree_swap: false,
+        conditional_commit: false,
+        durable_resume: false,
+        guest_companion: false,
+        binary_stream: false,
+        sparse_extents: false,
+        max_request_bytes: 524288,
+        max_response_bytes: 524288,
+        max_parallel: 2,
+        network_scope: "existing_control_only",
+      }),
+      async statFile(_cx, req) {
+        const entry = remoteStore.get(req.path);
+        if (!entry) return TransferReply.ok({ exists: false, size: 0 });
+        return TransferReply.ok({
+          exists: true,
+          kind: "regular",
+          size: entry.bytes.byteLength,
+          sha256: sha256HexBytes(entry.bytes),
+          mode: entry.mode,
+        });
       },
-      instanceId: "inst-1",
-      clock: { now: () => new Date() },
-    });
+      async chmodFile(_cx, _machine, cleanPath, mode) {
+        const entry = remoteStore.get(cleanPath);
+        if (entry && allowChmod) entry.mode = mode;
+        return TransferReply.ok(undefined);
+      },
+      async downloadRange() {
+        throw new Error("unused");
+      },
+      async stageWriteRange() {
+        throw new Error("unused");
+      },
+      async commitStagedFile() {
+        throw new Error("unused");
+      },
+      async abortStagedFile() {
+        return TransferReply.ok(undefined);
+      },
+    };
 
+    const { mkdtempSync, readdirSync, rmSync, unlinkSync } = await import("node:fs");
+    const { join } = await import("node:path");
+    const { tmpdir } = await import("node:os");
+    const stageDir = mkdtempSync(join(tmpdir(), "sw-ts-m5-test-"));
+
+    let failResolve = false;
     const ft = createBrokerStreamFileTransfer({
       provider: "testcloud",
       net: fakeNet,
       fallback,
       clock: { now: () => new Date() },
-      resolveEndpoint: async (_cx, _machine, cleanPath) =>
-        TransferReply.ok({
+      maxStagedBytes: 64,
+      stageDir,
+      resolveEndpoint: async (_cx, _machine, cleanPath) => {
+        if (failResolve) throw new Error("injected resolveEndpoint failure");
+        return TransferReply.ok({
           destination: "cloud-files",
           generation: currentGen,
           downloadPath: `/files/${cleanPath}`,
           uploadPath: `/files/${cleanPath}`,
           uploadMethod: "PUT",
-        }),
+        });
+      },
     });
 
-    const cx = fakeEffectCx();
-    const dl = await ft.downloadRange(cx, { machine: "m1", path: "out.bin", offset: 0, length: 1024 });
-    expect(dl.kind).toBe("ok");
-    if (dl.kind === "ok") {
-      expect(Buffer.from(dl.value.data)).toEqual(remoteFile);
-      expect(dl.value.chunk_sha256).toBe(sha256HexBytes(remoteFile));
-    }
-
-    const part1 = Buffer.from("hello ");
-    const part2 = Buffer.from("streamed world");
-    const full = Buffer.concat([part1, part2]);
-    await ft.stageWriteRange(cx, { machine: "m1", stage_id: "s1", path: "a.bin", offset: 0, data: part1 });
-    await ft.stageWriteRange(cx, {
-      machine: "m1",
-      stage_id: "s1",
-      path: "a.bin",
-      offset: part1.byteLength,
-      data: part2,
-    });
-    const committed = await ft.commitStagedFile(cx, {
-      machine: "m1",
-      stage_id: "s1",
-      path: "a.bin",
-      expected_size: full.byteLength,
-      expected_sha256: sha256HexBytes(full),
-      mode: 0o644,
-    });
-    expect(committed.kind).toBe("ok");
-    expect(uploadedBodies.length).toBe(1);
-    expect(Buffer.from(uploadedBodies[0]!)).toEqual(full);
-
-    // Generation change between stage and commit refuses cleanly
-    await ft.stageWriteRange(cx, { machine: "m1", stage_id: "s2", path: "b.bin", offset: 0, data: part1 });
-    currentGen = "sb-1:2";
     try {
-      await ft.commitStagedFile(cx, {
+      const cx = fakeEffectCx();
+      const dl = await ft.downloadRange(cx, { machine: "m1", path: "out.bin", offset: 0, length: 1024 });
+      expect(dl.kind).toBe("ok");
+      if (dl.kind === "ok") {
+        expect(Buffer.from(dl.value.data)).toEqual(remoteFile);
+        expect(dl.value.chunk_sha256).toBe(sha256HexBytes(remoteFile));
+      }
+
+      // H8: Upload executable with mode 0o755 — endpoint stores 0o644, chmodFile fixes it to 0o755, verified!
+      const part1 = Buffer.from("hello ");
+      const part2 = Buffer.from("streamed world");
+      const full = Buffer.concat([part1, part2]);
+      await ft.stageWriteRange(cx, { machine: "m1", stage_id: "s1", path: "a.bin", offset: 0, data: part1 });
+      await ft.stageWriteRange(cx, {
         machine: "m1",
-        stage_id: "s2",
-        path: "b.bin",
-        expected_size: part1.byteLength,
-        expected_sha256: sha256HexBytes(part1),
-        mode: 0o644,
+        stage_id: "s1",
+        path: "a.bin",
+        offset: part1.byteLength,
+        data: part2,
       });
-      throw new Error("expected generation change refusal");
-    } catch (err) {
-      expect(err).toBeInstanceOf(Refusal);
-      expect((err as Refusal).reason).toBe(Reason.SW_TRANSFER_GENERATION_CHANGED);
+      const committed = await ft.commitStagedFile(cx, {
+        machine: "m1",
+        stage_id: "s1",
+        path: "a.bin",
+        expected_size: full.byteLength,
+        expected_sha256: sha256HexBytes(full),
+        mode: 0o755,
+      });
+      expect(committed.kind).toBe("ok");
+      if (committed.kind === "ok") expect(committed.value.mode).toBe(0o755);
+      expect(remoteStore.get("a.bin")?.mode).toBe(0o755);
+      expect(uploadedBodies.length).toBe(1);
+      expect(Buffer.from(uploadedBodies[0]!)).toEqual(full);
+      expect(readdirSync(stageDir).length).toBe(0);
+
+      // H8: When endpoint stays 0o644 (chmod fails to apply), commit MUST refuse rather than lie.
+      allowChmod = false;
+      await ft.stageWriteRange(cx, { machine: "m1", stage_id: "s_mode", path: "m.bin", offset: 0, data: part1 });
+      await expect(
+        ft.commitStagedFile(cx, {
+          machine: "m1",
+          stage_id: "s_mode",
+          path: "m.bin",
+          expected_size: part1.byteLength,
+          expected_sha256: sha256HexBytes(part1),
+          mode: 0o755,
+        }),
+      ).rejects.toThrow(/mode/);
+      expect(readdirSync(stageDir).length).toBe(0);
+      allowChmod = true;
+
+      // H8: HTTP 200 with corrupted stored bytes MUST be caught by remote verification.
+      const corruptNet = {
+        ...fakeNet,
+        async uploadFrom(_dest: string, opts: { path: string; source: AsyncIterable<Uint8Array> }) {
+          for await (const _ of opts.source) {
+            // drain
+          }
+          remoteStore.set(opts.path.replace(/^\/files\//, ""), { bytes: Buffer.from("CORRUPTED"), mode: 0o644 });
+          return { status: 200, headers: [], body: new Uint8Array(), header: () => undefined, text: () => "", json: () => ({}) };
+        },
+      } as unknown as Net;
+      const ftCorrupt = createBrokerStreamFileTransfer({
+        provider: "testcloud",
+        net: corruptNet,
+        fallback,
+        clock: { now: () => new Date() },
+        stageDir,
+        resolveEndpoint: async (_cx, _machine, cleanPath) =>
+          TransferReply.ok({
+            destination: "cloud-files",
+            generation: currentGen,
+            downloadPath: `/files/${cleanPath}`,
+            uploadPath: `/files/${cleanPath}`,
+            uploadMethod: "PUT",
+          }),
+      });
+      await ftCorrupt.stageWriteRange(cx, { machine: "m1", stage_id: "sc", path: "c.bin", offset: 0, data: part1 });
+      await expect(
+        ftCorrupt.commitStagedFile(cx, {
+          machine: "m1",
+          stage_id: "sc",
+          path: "c.bin",
+          expected_size: part1.byteLength,
+          expected_sha256: sha256HexBytes(part1),
+          mode: 0o644,
+        }),
+      ).rejects.toThrow(/verification failed/);
+      expect(readdirSync(stageDir).length).toBe(0);
+
+      // M5: Endpoint resolution failure during commit cleans up stage file & byte accounting!
+      await ft.stageWriteRange(cx, { machine: "m1", stage_id: "s_res", path: "r.bin", offset: 0, data: Buffer.alloc(60) });
+      failResolve = true;
+      await expect(
+        ft.commitStagedFile(cx, {
+          machine: "m1",
+          stage_id: "s_res",
+          path: "r.bin",
+          expected_size: 60,
+          expected_sha256: sha256HexBytes(Buffer.alloc(60)),
+          mode: 0o644,
+        }),
+      ).rejects.toThrow(/resolveEndpoint/);
+      failResolve = false;
+      expect(readdirSync(stageDir).length).toBe(0);
+
+      // M5: Staged file missing/read failure during commit cleans up stage map & accounting (no budget drift!)
+      await ft.stageWriteRange(cx, { machine: "m1", stage_id: "s_rd", path: "rd.bin", offset: 0, data: Buffer.alloc(60) });
+      for (const f of readdirSync(stageDir)) unlinkSync(join(stageDir, f));
+      await expect(
+        ft.commitStagedFile(cx, {
+          machine: "m1",
+          stage_id: "s_rd",
+          path: "rd.bin",
+          expected_size: 60,
+          expected_sha256: sha256HexBytes(Buffer.alloc(60)),
+          mode: 0o644,
+        }),
+      ).rejects.toThrow();
+      // Full 60-byte budget must still be available (proving zero accounting drift!)
+      await ft.stageWriteRange(cx, { machine: "m1", stage_id: "s_budget", path: "ok.bin", offset: 0, data: Buffer.alloc(60) });
+      await ft.abortStagedFile(cx, { machine: "m1", stage_id: "s_budget", path: "ok.bin" });
+      expect(readdirSync(stageDir).length).toBe(0);
+
+      // Generation change between stage and commit refuses cleanly
+      await ft.stageWriteRange(cx, { machine: "m1", stage_id: "s2", path: "b.bin", offset: 0, data: part1 });
+      currentGen = "sb-1:2";
+      try {
+        await ft.commitStagedFile(cx, {
+          machine: "m1",
+          stage_id: "s2",
+          path: "b.bin",
+          expected_size: part1.byteLength,
+          expected_sha256: sha256HexBytes(part1),
+          mode: 0o644,
+        });
+        throw new Error("expected generation change refusal");
+      } catch (err) {
+        expect(err).toBeInstanceOf(Refusal);
+        expect((err as Refusal).reason).toBe(Reason.SW_TRANSFER_GENERATION_CHANGED);
+      }
+      expect(readdirSync(stageDir).length).toBe(0);
+    } finally {
+      rmSync(stageDir, { recursive: true, force: true });
     }
   });
 });

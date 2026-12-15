@@ -19,6 +19,7 @@ import (
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/clierror"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/output"
 	"github.com/spf13/cobra"
+	"golang.org/x/text/unicode/norm"
 )
 
 const casSyncChunkBytes = 256 * 1024
@@ -85,118 +86,7 @@ type casSyncRecord struct {
 }
 
 func canonicalCASCollisionKey(p string) string {
-	runes := []rune(p)
-	var b strings.Builder
-	b.Grow(len(p))
-	for i := 0; i < len(runes); i++ {
-		r := runes[i]
-		if i+1 < len(runes) {
-			if composed, ok := composeCASLatinPair(r, runes[i+1]); ok {
-				b.WriteString(strings.ToLower(string(composed)))
-				i++
-				continue
-			}
-		}
-		b.WriteString(strings.ToLower(string(r)))
-	}
-	return b.String()
-}
-
-func composeCASLatinPair(base, comb rune) (rune, bool) {
-	switch comb {
-	case '\u0300':
-		switch base {
-		case 'A':
-			return '\u00C0', true
-		case 'E':
-			return '\u00C8', true
-		case 'I':
-			return '\u00CC', true
-		case 'O':
-			return '\u00D2', true
-		case 'U':
-			return '\u00D9', true
-		case 'a':
-			return '\u00E0', true
-		case 'e':
-			return '\u00E8', true
-		case 'i':
-			return '\u00EC', true
-		case 'o':
-			return '\u00F2', true
-		case 'u':
-			return '\u00F9', true
-		}
-	case '\u0301':
-		switch base {
-		case 'A':
-			return '\u00C1', true
-		case 'E':
-			return '\u00C9', true
-		case 'I':
-			return '\u00CD', true
-		case 'O':
-			return '\u00D3', true
-		case 'U':
-			return '\u00DA', true
-		case 'a':
-			return '\u00E1', true
-		case 'e':
-			return '\u00E9', true
-		case 'i':
-			return '\u00ED', true
-		case 'o':
-			return '\u00F3', true
-		case 'u':
-			return '\u00FA', true
-		}
-	case '\u0308':
-		switch base {
-		case 'A':
-			return '\u00C4', true
-		case 'E':
-			return '\u00CB', true
-		case 'I':
-			return '\u00CF', true
-		case 'O':
-			return '\u00D6', true
-		case 'U':
-			return '\u00DC', true
-		case 'a':
-			return '\u00E4', true
-		case 'e':
-			return '\u00EB', true
-		case 'i':
-			return '\u00EF', true
-		case 'o':
-			return '\u00F6', true
-		case 'u':
-			return '\u00FC', true
-		}
-	case '\u0303':
-		switch base {
-		case 'A':
-			return '\u00C3', true
-		case 'N':
-			return '\u00D1', true
-		case 'O':
-			return '\u00D5', true
-		case 'a':
-			return '\u00E3', true
-		case 'n':
-			return '\u00F1', true
-		case 'o':
-			return '\u00F5', true
-		}
-	case '\u0327':
-		switch base {
-		case 'C':
-			return '\u00C7', true
-		case 'c':
-			return '\u00E7', true
-		}
-	}
-	return 0, false
+	return strings.ToLower(norm.NFC.String(p))
 }
 
 func checkCASPathCollisions(paths []string) error {
@@ -215,11 +105,11 @@ func checkCASPathCollisions(paths []string) error {
 		folded[key] = p
 		parts := strings.Split(p, "/")
 		for i := 1; i < len(parts); i++ {
-			dirs[strings.Join(parts[:i], "/")] = struct{}{}
+			dirs[canonicalCASCollisionKey(strings.Join(parts[:i], "/"))] = struct{}{}
 		}
 	}
 	for p := range exact {
-		if _, isDir := dirs[p]; isDir {
+		if _, isDir := dirs[canonicalCASCollisionKey(p)]; isDir {
 			return clierror.New("SW_TRANSFER_PATH_UNSAFE", fmt.Sprintf("path %q collides with a parent directory", p))
 		}
 	}
@@ -247,7 +137,7 @@ func scanCASSyncEntries(entries []fsSyncEntry, chunkSize int64) ([]casFileEntry,
 			return nil, nil, clierror.New("SW_FS_SYNC_FAILED", fmt.Sprintf("cannot open %q", e.Source)).WithCause(err)
 		}
 		whole := sha256.New()
-		var chunks []string
+		chunks := make([]string, 0)
 		buf := make([]byte, chunkSize)
 		var offset int64
 		for {
@@ -301,13 +191,23 @@ func planCASSync(
 	baseline map[string]string,
 	policy string,
 	allowDelete bool,
+	excludes ...string,
 ) casSyncPlan {
-	var plan casSyncPlan
+	plan := casSyncPlan{
+		Writes:       make([]casApplyItem, 0),
+		Deletes:      make([]casDeleteItem, 0),
+		Conflicts:    make([]casConflict, 0),
+		NeededChunks: make([]string, 0),
+	}
 	srcPaths := make(map[string]struct{}, len(source))
 	neededSeen := make(map[string]struct{})
 
 	for _, src := range source {
 		srcPaths[src.Path] = struct{}{}
+		chunks := src.Chunks
+		if chunks == nil {
+			chunks = make([]string, 0)
+		}
 		baseSHA := baseline[src.Path]
 		dst, exists := target[src.Path]
 		if exists {
@@ -334,7 +234,7 @@ func planCASSync(
 					continue
 				}
 			}
-			for _, c := range src.Chunks {
+			for _, c := range chunks {
 				if _, ok := neededSeen[c]; !ok {
 					neededSeen[c] = struct{}{}
 					plan.NeededChunks = append(plan.NeededChunks, c)
@@ -345,14 +245,14 @@ func planCASSync(
 				Size:         src.Size,
 				Mode:         src.Mode,
 				SHA256:       src.SHA256,
-				Chunks:       src.Chunks,
+				Chunks:       chunks,
 				BaseSHA256:   baseSHA,
 				ConflictCopy: isConflict && policy == "keep_both",
 			})
 			continue
 		}
 
-		for _, c := range src.Chunks {
+		for _, c := range chunks {
 			if _, ok := neededSeen[c]; !ok {
 				neededSeen[c] = struct{}{}
 				plan.NeededChunks = append(plan.NeededChunks, c)
@@ -363,7 +263,7 @@ func planCASSync(
 			Size:       src.Size,
 			Mode:       src.Mode,
 			SHA256:     src.SHA256,
-			Chunks:     src.Chunks,
+			Chunks:     chunks,
 			BaseSHA256: baseSHA,
 		})
 	}
@@ -376,6 +276,9 @@ func planCASSync(
 		sort.Strings(basePaths)
 		for _, p := range basePaths {
 			if _, stillPresent := srcPaths[p]; stillPresent {
+				continue
+			}
+			if len(excludes) > 0 && fsSyncExcluded(p, excludes) {
 				continue
 			}
 			dst, exists := target[p]
@@ -398,21 +301,61 @@ func planCASSync(
 	return plan
 }
 
-func casBaselineFilePath(machine, guestDir string) (string, error) {
-	cacheDir, err := os.UserCacheDir()
-	if err != nil || strings.TrimSpace(cacheDir) == "" {
-		cacheDir = os.TempDir()
+type casBaselineScope struct {
+	Machine         string
+	MachineIdentity string
+	Dir             string
+	GuestDir        string
+	Repo            string
+	Sources         []string
+	Excludes        []string
+	CacheDir        string
+}
+
+func casBaselineFilePath(scope casBaselineScope) (string, error) {
+	cacheDir := strings.TrimSpace(scope.CacheDir)
+	if cacheDir == "" {
+		var err error
+		cacheDir, err = os.UserCacheDir()
+		if err != nil || strings.TrimSpace(cacheDir) == "" {
+			cacheDir = os.TempDir()
+		}
 	}
 	dir := filepath.Join(cacheDir, "somewhere", "cas-sync")
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", err
 	}
-	sum := sha256.Sum256([]byte(machine + "\x00" + guestDir))
-	return filepath.Join(dir, hex.EncodeToString(sum[:12])+".json"), nil
+	normSources := make([]string, 0, len(scope.Sources))
+	for _, s := range scope.Sources {
+		if abs, err := filepath.Abs(s); err == nil {
+			normSources = append(normSources, filepath.Clean(abs))
+		} else {
+			normSources = append(normSources, filepath.Clean(s))
+		}
+	}
+	sort.Strings(normSources)
+	normExcludes := append([]string(nil), scope.Excludes...)
+	sort.Strings(normExcludes)
+
+	h := sha256.New()
+	for _, part := range []string{
+		"v2",
+		scope.Machine,
+		scope.MachineIdentity,
+		scope.Dir,
+		scope.GuestDir,
+		scope.Repo,
+		strings.Join(normSources, "\x1f"),
+		strings.Join(normExcludes, "\x1f"),
+	} {
+		h.Write([]byte(part))
+		h.Write([]byte{0})
+	}
+	return filepath.Join(dir, hex.EncodeToString(h.Sum(nil)[:16])+".json"), nil
 }
 
-func loadCASBaseline(machine, guestDir string) map[string]string {
-	path, err := casBaselineFilePath(machine, guestDir)
+func loadCASBaseline(scope casBaselineScope) map[string]string {
+	path, err := casBaselineFilePath(scope)
 	if err != nil {
 		return map[string]string{}
 	}
@@ -427,8 +370,8 @@ func loadCASBaseline(machine, guestDir string) map[string]string {
 	return out
 }
 
-func saveCASBaseline(machine, guestDir string, files []casFileEntry) error {
-	path, err := casBaselineFilePath(machine, guestDir)
+func saveCASBaseline(scope casBaselineScope, files []casFileEntry) error {
+	path, err := casBaselineFilePath(scope)
 	if err != nil {
 		return err
 	}
@@ -476,7 +419,20 @@ for d in json.loads(sys.stdin.read() or "[]"):
         p = os.path.join(cas_dir, d[:2], d)
         if os.path.isfile(p):
             present.append(d)
-print(json.dumps({"entries": entries, "present_chunks": present}))
+mid = ""
+for cand in ("/etc/machine-id", "/var/lib/dbus/machine-id"):
+    try:
+        with open(cand, "r", encoding="utf-8") as mf:
+            mid = mf.read().strip()
+            if mid: break
+    except OSError:
+        pass
+try:
+    rst = os.stat(root if os.path.exists(root) else os.path.expanduser("~"))
+    mid = f"{mid}:{rst.st_dev}:{rst.st_ino}"
+except OSError:
+    pass
+print(json.dumps({"entries": entries, "present_chunks": present, "machine_identity": mid}))
 `
 
 const pyGuestCASPut = `
@@ -500,57 +456,147 @@ os.replace(tmp, os.path.join(shard, digest))
 `
 
 const pyGuestCASApply = `
-import hashlib, json, os, stat, sys
+import fcntl, hashlib, json, os, stat, sys
+
+def file_sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while True:
+            b = f.read(65536)
+            if not b:
+                break
+            h.update(b)
+    return h.hexdigest()
+
+def choose_conflict_copy(root, rel, expected_sha):
+    base = f"{rel}.sw-conflict-{expected_sha[:8]}"
+    for i in range(100):
+        cand = base if i == 0 else f"{base}-{i}"
+        dst = os.path.join(root, *cand.split("/"))
+        try:
+            st = os.lstat(dst)
+        except FileNotFoundError:
+            return cand
+        if stat.S_ISREG(st.st_mode) and file_sha256(dst) == expected_sha:
+            return None
+    sys.exit(44)
+
 root = sys.argv[1]
 if root == "~": root = os.path.expanduser("~")
 elif root.startswith("~/"): root = os.path.join(os.path.expanduser("~"), root[2:])
 elif not os.path.isabs(root): root = os.path.join(os.getcwd(), root)
 os.makedirs(root, mode=0o755, exist_ok=True)
 cas_dir = os.path.join(os.path.expanduser("~"), ".cache", "sw-cas")
-spec = json.loads(sys.stdin.read())
-written = 0
-deleted = 0
-for item in spec.get("writes", []):
-    rel = item["path"]
-    if item.get("conflict_copy"):
-        rel = f"{rel}.sw-conflict-{item['sha256'][:8]}"
-    dst = os.path.join(root, *rel.split("/"))
-    parent = os.path.dirname(dst)
-    os.makedirs(parent, mode=0o755, exist_ok=True)
-    tmp = os.path.join(parent, f".sw-cas-{os.getpid()}-{written}.tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-    h = hashlib.sha256()
-    sz = 0
-    try:
-        for d in item.get("chunks", []):
-            with open(os.path.join(cas_dir, d[:2], d), "rb") as cf:
-                data = cf.read()
-            if hashlib.sha256(data).hexdigest() != d:
+os.makedirs(cas_dir, mode=0o700, exist_ok=True)
+lock_name = ".apply-lock-" + hashlib.sha256(os.path.realpath(root).encode("utf-8")).hexdigest()[:16]
+lock_fd = os.open(os.path.join(cas_dir, lock_name), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+fcntl.flock(lock_fd, fcntl.LOCK_EX)
+try:
+    spec = json.loads(sys.stdin.read())
+    policy = spec.get("policy") or "fail"
+    writes = spec.get("writes") or []
+    deletes = spec.get("deletes") or []
+    conflicts = []
+    runnable_writes = []
+    for item in writes:
+        rel = item["path"]
+        dst = os.path.join(root, *rel.split("/"))
+        conflict_copy = bool(item.get("conflict_copy"))
+        base_sha = item.get("base_sha256") or ""
+        if policy != "overwrite" and not conflict_copy:
+            try:
+                st = os.lstat(dst)
+            except FileNotFoundError:
+                st = None
+            if st is not None:
+                if not stat.S_ISREG(st.st_mode):
+                    conflicts.append({"path": rel, "reason": "not_regular"})
+                    continue
+                live_sha = file_sha256(dst)
+                if live_sha != item["sha256"] and (not base_sha or live_sha != base_sha):
+                    conflicts.append({
+                        "path": rel,
+                        "reason": "target_modified" if base_sha else "target_exists",
+                        "target_sha256": live_sha,
+                    })
+                    if policy == "keep_both":
+                        conflict_copy = True
+                    else:
+                        continue
+        runnable_writes.append((item, conflict_copy))
+
+    runnable_deletes = []
+    for d in deletes:
+        rel = d["path"]
+        dst = os.path.join(root, *rel.split("/"))
+        try:
+            st = os.lstat(dst)
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISREG(st.st_mode):
+            conflicts.append({"path": rel, "reason": "delete_not_regular"})
+            continue
+        if policy != "overwrite":
+            live_sha = file_sha256(dst)
+            if live_sha != (d.get("base_sha256") or ""):
+                conflicts.append({"path": rel, "reason": "delete_modified", "target_sha256": live_sha})
+                continue
+        runnable_deletes.append((rel, dst))
+
+    if conflicts and policy == "fail":
+        print(json.dumps({"applied": False, "written": 0, "deleted": 0, "conflicts": conflicts}))
+        sys.exit(0)
+
+    written = 0
+    deleted = 0
+    for item, conflict_copy in runnable_writes:
+        rel = item["path"]
+        if conflict_copy:
+            chosen = choose_conflict_copy(root, rel, item["sha256"])
+            if chosen is None:
+                continue
+            rel = chosen
+        dst = os.path.join(root, *rel.split("/"))
+        parent = os.path.dirname(dst)
+        os.makedirs(parent, mode=0o755, exist_ok=True)
+        tmp = os.path.join(parent, f".sw-cas-{os.getpid()}-{written}.tmp")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        h = hashlib.sha256()
+        sz = 0
+        try:
+            for d in (item.get("chunks") or []):
+                with open(os.path.join(cas_dir, d[:2], d), "rb") as cf:
+                    data = cf.read()
+                if hashlib.sha256(data).hexdigest() != d:
+                    sys.exit(43)
+                os.write(fd, data)
+                h.update(data)
+                sz += len(data)
+            if sz != item["size"] or h.hexdigest() != item["sha256"]:
                 sys.exit(43)
-            os.write(fd, data)
-            h.update(data)
-            sz += len(data)
-        if sz != item["size"] or h.hexdigest() != item["sha256"]:
-            sys.exit(43)
-        os.fchmod(fd, (item["mode"] & 0o777) or 0o644)
-        os.fsync(fd)
-    except BaseException:
+            os.fchmod(fd, (item["mode"] & 0o777) or 0o644)
+            os.fsync(fd)
+        except BaseException:
+            os.close(fd)
+            try: os.unlink(tmp)
+            except OSError: pass
+            raise
         os.close(fd)
-        try: os.unlink(tmp)
-        except OSError: pass
-        raise
-    os.close(fd)
-    os.replace(tmp, dst)
-    dfd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY)
-    try: os.fsync(dfd)
-    finally: os.close(dfd)
-    written += 1
-for d in spec.get("deletes", []):
-    dst = os.path.join(root, *d["path"].split("/"))
-    if os.path.exists(dst) and stat.S_ISREG(os.lstat(dst).st_mode):
+        os.replace(tmp, dst)
+        dfd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY)
+        try: os.fsync(dfd)
+        finally: os.close(dfd)
+        written += 1
+    for _, dst in runnable_deletes:
         os.unlink(dst)
+        parent = os.path.dirname(dst)
+        dfd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY)
+        try: os.fsync(dfd)
+        finally: os.close(dfd)
         deleted += 1
-print(json.dumps({"written": written, "deleted": deleted}))
+    print(json.dumps({"applied": True, "written": written, "deleted": deleted, "conflicts": conflicts}))
+finally:
+    os.close(lock_fd)
 `
 
 type casSyncRequest struct {
@@ -560,12 +606,67 @@ type casSyncRequest struct {
 	GuestDir       string
 	RawGuestPath   string
 	Repo           string
+	Sources        []string
+	Excludes       []string
 	Entries        []fsSyncEntry
 	ConflictPolicy string
 	AllowDelete    bool
 	DryRun         bool
 	TimeoutSeconds int
 	Start          time.Time
+	CacheDir       string
+}
+
+type casApplyPayloadSpec struct {
+	Policy  string          `json:"policy"`
+	Writes  []casApplyItem  `json:"writes"`
+	Deletes []casDeleteItem `json:"deletes"`
+}
+
+func marshalCASApplyPayload(policy string, plan casSyncPlan) ([]byte, error) {
+	writes := plan.Writes
+	if writes == nil {
+		writes = make([]casApplyItem, 0)
+	}
+	for i := range writes {
+		if writes[i].Chunks == nil {
+			writes[i].Chunks = make([]string, 0)
+		}
+	}
+	deletes := plan.Deletes
+	if deletes == nil {
+		deletes = make([]casDeleteItem, 0)
+	}
+	return json.Marshal(casApplyPayloadSpec{
+		Policy:  policy,
+		Writes:  writes,
+		Deletes: deletes,
+	})
+}
+
+type casApplyResponse struct {
+	Applied   bool          `json:"applied"`
+	Written   int           `json:"written"`
+	Deleted   int           `json:"deleted"`
+	Conflicts []casConflict `json:"conflicts"`
+}
+
+func parseCASApplyResponse(stdout string) (casApplyResponse, error) {
+	var out casApplyResponse
+	trimmed := strings.TrimSpace(stdout)
+	if trimmed == "" {
+		return out, clierror.New(
+			"SW_TRANSFER_RECONCILE_REQUIRED",
+			"guest CAS apply returned empty output; remote tree state requires reconciliation before retrying",
+		)
+	}
+	if err := json.Unmarshal([]byte(trimmed), &out); err != nil {
+		return out, clierror.New(
+			"SW_TRANSFER_RECONCILE_REQUIRED",
+			"guest CAS apply returned malformed JSON; remote tree may have changed and local baseline was not updated",
+		).WithCause(err)
+	}
+	return out, nil
 }
 
 func runIncrementalCASSync(
@@ -634,15 +735,26 @@ func runIncrementalCASSync(
 		return clierror.New("SW_FS_SYNC_FAILED", fmt.Sprintf("incremental CAS manifest probe failed (exit %d)", probe.Status))
 	}
 	var manifestResp struct {
-		Entries       map[string]casFileEntry `json:"entries"`
-		PresentChunks []string                `json:"present_chunks"`
+		Entries         map[string]casFileEntry `json:"entries"`
+		PresentChunks   []string                `json:"present_chunks"`
+		MachineIdentity string                  `json:"machine_identity"`
 	}
 	if err := json.Unmarshal([]byte(probe.Stdout), &manifestResp); err != nil {
 		return clierror.New("SW_FS_SYNC_FAILED", "invalid guest CAS manifest response").WithCause(err)
 	}
 	machine := cmpOr(probe.Machine, req.Machine)
-	baseline := loadCASBaseline(machine, req.GuestDir)
-	plan := planCASSync(sourceFiles, manifestResp.Entries, baseline, req.ConflictPolicy, req.AllowDelete)
+	baselineScope := casBaselineScope{
+		Machine:         machine,
+		MachineIdentity: manifestResp.MachineIdentity,
+		Dir:             req.Dir,
+		GuestDir:        req.GuestDir,
+		Repo:            req.Repo,
+		Sources:         req.Sources,
+		Excludes:        req.Excludes,
+		CacheDir:        req.CacheDir,
+	}
+	baseline := loadCASBaseline(baselineScope)
+	plan := planCASSync(sourceFiles, manifestResp.Entries, baseline, req.ConflictPolicy, req.AllowDelete, req.Excludes...)
 
 	if len(plan.Conflicts) > 0 && req.ConflictPolicy == "fail" {
 		_ = writeCASSyncRecord(cmd, options, casSyncRecord{
@@ -660,7 +772,12 @@ func runIncrementalCASSync(
 	}
 
 	if len(plan.Writes) == 0 && len(plan.Deletes) == 0 {
-		_ = saveCASBaseline(machine, req.GuestDir, sourceFiles)
+		if saveErr := saveCASBaseline(baselineScope, sourceFiles); saveErr != nil {
+			return clierror.New(
+				"SW_TRANSFER_RECONCILE_REQUIRED",
+				"incremental sync completed with no remote changes, but local CAS baseline could not be persisted",
+			).WithCause(saveErr)
+		}
 		return writeCASSyncRecord(cmd, options, casSyncRecord{
 			Machine:     machine,
 			Path:        req.RawGuestPath,
@@ -711,10 +828,10 @@ func runIncrementalCASSync(
 		payloadBytes += int64(len(rawChunk))
 	}
 
-	applyPayload, _ := json.Marshal(struct {
-		Writes  []casApplyItem  `json:"writes"`
-		Deletes []casDeleteItem `json:"deletes"`
-	}{Writes: plan.Writes, Deletes: plan.Deletes})
+	applyPayload, err := marshalCASApplyPayload(req.ConflictPolicy, plan)
+	if err != nil {
+		return clierror.New("SW_FS_SYNC_FAILED", "could not encode guest CAS apply payload").WithCause(err)
+	}
 	applyRes, err := runDaemonExec(ctx, access, daemonExecRequest{
 		Machine:        machine,
 		Argv:           []string{"python3", "-c", pyGuestCASApply, req.GuestDir},
@@ -730,12 +847,34 @@ func runIncrementalCASSync(
 	if applyRes.Status != 0 {
 		return clierror.New("SW_FS_SYNC_FAILED", fmt.Sprintf("guest CAS apply failed (exit %d)", applyRes.Status))
 	}
-	var applyOut struct {
-		Written int `json:"written"`
-		Deleted int `json:"deleted"`
+	applyOut, err := parseCASApplyResponse(applyRes.Stdout)
+	if err != nil {
+		return err
 	}
-	_ = json.Unmarshal([]byte(applyRes.Stdout), &applyOut)
-	_ = saveCASBaseline(machine, req.GuestDir, sourceFiles)
+	allConflicts := append(append([]casConflict(nil), plan.Conflicts...), applyOut.Conflicts...)
+	if !applyOut.Applied {
+		_ = writeCASSyncRecord(cmd, options, casSyncRecord{
+			Machine:          machine,
+			Path:             req.RawGuestPath,
+			Repo:             req.Repo,
+			Incremental:      true,
+			Applied:          false,
+			Unchanged:        plan.Unchanged,
+			ChunksSent:       chunksSent,
+			ChunksReused:     chunksReused,
+			PayloadBytesSent: payloadBytes,
+			GuestCalls:       guestCalls,
+			ElapsedMS:        time.Since(req.Start).Milliseconds(),
+			Conflicts:        allConflicts,
+		})
+		return clierror.New("SW_TRANSFER_CONFLICT", fmt.Sprintf("incremental sync detected %d live conflict(s) at publication; no target files were modified", len(allConflicts)))
+	}
+	if saveErr := saveCASBaseline(baselineScope, sourceFiles); saveErr != nil {
+		return clierror.New(
+			"SW_TRANSFER_RECONCILE_REQUIRED",
+			"remote files were applied, but local CAS baseline could not be persisted; reconcile before using --delete",
+		).WithCause(saveErr)
+	}
 
 	return writeCASSyncRecord(cmd, options, casSyncRecord{
 		Machine:          machine,
@@ -751,7 +890,7 @@ func runIncrementalCASSync(
 		PayloadBytesSent: payloadBytes,
 		GuestCalls:       guestCalls,
 		ElapsedMS:        time.Since(req.Start).Milliseconds(),
-		Conflicts:        plan.Conflicts,
+		Conflicts:        allConflicts,
 	})
 }
 

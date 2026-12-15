@@ -296,7 +296,11 @@ func newFSSyncCommand(options *globalOptions, daemon daemonPaths) *cobra.Command
 					return clierror.New("SW_FS_SYNC_INVALID", fmt.Sprintf("invalid --exclude pattern %q", pattern)).WithCause(matchErr)
 				}
 			}
-			entries, err := collectFSSyncEntries(sources, excludes)
+			maxRawBytes := fsSyncMaxRawBytes
+			if incremental {
+				maxRawBytes = 0
+			}
+			entries, err := collectFSSyncEntriesWithLimit(sources, excludes, maxRawBytes)
 			if err != nil {
 				return err
 			}
@@ -308,6 +312,8 @@ func newFSSyncCommand(options *globalOptions, daemon daemonPaths) *cobra.Command
 					GuestDir:       guestDir,
 					RawGuestPath:   args[len(args)-1],
 					Repo:           resolvedRepo,
+					Sources:        sources,
+					Excludes:       excludes,
 					Entries:        entries,
 					ConflictPolicy: conflictPolicy,
 					AllowDelete:    allowDelete,
@@ -430,6 +436,10 @@ func validFSSyncRel(rel string) bool {
 // the entries sorted by relative path. A directory source contributes its
 // contents; a file or symlink source contributes its basename.
 func collectFSSyncEntries(sources, excludes []string) ([]fsSyncEntry, error) {
+	return collectFSSyncEntriesWithLimit(sources, excludes, fsSyncMaxRawBytes)
+}
+
+func collectFSSyncEntriesWithLimit(sources, excludes []string, maxRawBytes int64) ([]fsSyncEntry, error) {
 	byRel := map[string]fsSyncEntry{}
 	var total int64
 	add := func(origin, source, rel string, info fs.FileInfo) error {
@@ -461,10 +471,10 @@ func collectFSSyncEntries(sources, excludes []string) ([]fsSyncEntry, error) {
 				WithHint("Sync them to different guest dirs or exclude one with --exclude.")
 		}
 		total += entry.Size
-		if total > fsSyncMaxRawBytes {
+		if maxRawBytes > 0 && total > maxRawBytes {
 			return clierror.New("SW_FS_SYNC_TOO_LARGE",
-				fmt.Sprintf("sources exceed the %d-byte sync limit", fsSyncMaxRawBytes)).
-				WithHint("Exclude large files with --exclude, or copy them with sw machine cp.")
+				fmt.Sprintf("sources exceed the %d-byte sync limit", maxRawBytes)).
+				WithHint("Exclude large files with --exclude, use --incremental, or copy them with sw machine cp.")
 		}
 		byRel[rel] = entry
 		return nil

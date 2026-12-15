@@ -295,6 +295,33 @@ finally:
     os.close(fd)
 `;
 
+const PY_CHMOD = `
+import os, stat, sys
+p, mode = sys.argv[1], int(sys.argv[2])
+if not os.path.isabs(p):
+    p = os.path.join(os.path.realpath(os.getcwd()), p)
+parts = [s for s in p.split('/') if s and s != '.']
+fd = os.open('/', os.O_RDONLY | os.O_DIRECTORY)
+try:
+    for seg in parts[:-1]:
+        try:
+            nfd = os.open(seg, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+        except OSError:
+            sys.exit(42)
+        os.close(fd)
+        fd = nfd
+    rfd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+    try:
+        st = os.fstat(rfd)
+        if not stat.S_ISREG(st.st_mode):
+            sys.exit(42)
+        os.fchmod(rfd, mode & 0o777)
+    finally:
+        os.close(rfd)
+finally:
+    os.close(fd)
+`;
+
 const PY_STAGE_WRITE = `
 import base64, hashlib, json, os, stat, sys
 p, tag, off = sys.argv[1], sys.argv[2], int(sys.argv[3])
@@ -610,6 +637,23 @@ export function createExecFallbackFileTransfer(opts: ExecFallbackFileTransferOpt
       if (res.kind === "not_running") return TransferReply.notRunning(res.state);
       return TransferReply.ok(undefined);
     },
+
+    async chmodFile(cx, machine, cleanPath, mode): Promise<FileTransferReply<void>> {
+      const clean = validateTransferPath(cleanPath, machine);
+      const validMode = validateTransferMode(mode, machine);
+      const gen = await resolveRunningGeneration(opts.instance, opts.instanceId, opts.clock, cx.signal, machine);
+      if (gen.kind === "not_running") return gen;
+      const res = await execBuffered(opts.instance, cx, machine, [
+        "python3",
+        "-c",
+        PY_CHMOD,
+        clean,
+        String(validMode),
+      ]);
+      if (res.kind === "not_running") return TransferReply.notRunning(res.state);
+      if (res.status !== 0) mapPythonExit(res.status, machine, "transfer.chmod");
+      return TransferReply.ok(undefined);
+    },
   };
 }
 
@@ -635,6 +679,8 @@ export interface BrokerStreamFileTransferOptions {
     cleanPath: string,
   ) => Promise<FileTransferReply<BrokerFileEndpoint>>;
   maxStagedBytes?: number;
+  /** Optional custom staging directory (used in tests to verify zero orphan files). */
+  stageDir?: string;
 }
 
 interface LocalStageEntry {
@@ -654,7 +700,8 @@ interface LocalStageEntry {
  */
 export function createBrokerStreamFileTransfer(opts: BrokerStreamFileTransferOptions): FileTransfer {
   const maxStaged = opts.maxStagedBytes ?? MAX_BROKER_STAGED_UPLOAD_BYTES;
-  const stageDir = join(tmpdir(), `sw-ts-stage-${opts.provider}-${process.pid}-${randomBytes(4).toString("hex")}`);
+  const stageDir =
+    opts.stageDir ?? join(tmpdir(), `sw-ts-stage-${opts.provider}-${process.pid}-${randomBytes(4).toString("hex")}`);
   let stageDirReady = false;
   const stages = new Map<string, LocalStageEntry>();
   let totalStagedBytes = 0;
@@ -797,22 +844,37 @@ export function createBrokerStreamFileTransfer(opts: BrokerStreamFileTransferOpt
         ensureStageDir();
         const filePath = join(stageDir, `${stageTag(stageId, clean, ep.generation)}.stage`);
         const fd = openSync(filePath, "wx", 0o600);
+        let registered = false;
         try {
           if (request.data.byteLength > 0) {
             writeSync(fd, request.data, 0, request.data.byteLength, 0);
           }
-        } finally {
           closeSync(fd);
+          stages.set(key, {
+            filePath,
+            machine: request.machine,
+            path: clean,
+            generation: ep.generation,
+            size: request.data.byteLength,
+            createdAtMs: opts.clock.now().getTime(),
+          });
+          totalStagedBytes += request.data.byteLength;
+          registered = true;
+        } catch (err) {
+          try {
+            closeSync(fd);
+          } catch {
+            // Already closed.
+          }
+          if (!registered) {
+            try {
+              unlinkSync(filePath);
+            } catch {
+              // Ignore ENOENT on cleanup.
+            }
+          }
+          throw err;
         }
-        stages.set(key, {
-          filePath,
-          machine: request.machine,
-          path: clean,
-          generation: ep.generation,
-          size: request.data.byteLength,
-          createdAtMs: opts.clock.now().getTime(),
-        });
-        totalStagedBytes += request.data.byteLength;
       } else {
         const entry = stages.get(key);
         if (!entry) {
@@ -871,44 +933,39 @@ export function createBrokerStreamFileTransfer(opts: BrokerStreamFileTransferOpt
           .withResource(request.machine);
       }
 
-      const epReply = await opts.resolveEndpoint(cx, request.machine, clean);
-      if (epReply.kind === "not_running") {
-        removeStage(key);
-        return epReply;
-      }
-      const ep = epReply.value;
-      if (entry.generation !== ep.generation) {
-        removeStage(key);
-        throw new Refusal(Reason.SW_TRANSFER_GENERATION_CHANGED, "machine generation changed before commit")
-          .withAction("exec")
-          .withResource(request.machine);
-      }
-
-      // Stream-verify staged file size and SHA-256 before uploading.
-      const st = statSync(entry.filePath);
-      const hasher = createHash("sha256");
-      const rfd = openSync(entry.filePath, "r");
-      const buf = Buffer.alloc(65_536);
-      let actualSize = 0;
       try {
-        while (true) {
-          const n = readSync(rfd, buf, 0, buf.length, null);
-          if (n === 0) break;
-          hasher.update(buf.subarray(0, n));
-          actualSize += n;
+        const epReply = await opts.resolveEndpoint(cx, request.machine, clean);
+        if (epReply.kind === "not_running") return epReply;
+        const ep = epReply.value;
+        if (entry.generation !== ep.generation) {
+          throw new Refusal(Reason.SW_TRANSFER_GENERATION_CHANGED, "machine generation changed before commit")
+            .withAction("exec")
+            .withResource(request.machine);
         }
-      } finally {
-        closeSync(rfd);
-      }
-      const actualSha = hasher.digest("hex");
-      if (actualSize !== st.size || actualSize !== request.expected_size || actualSha !== expectedSha) {
-        removeStage(key);
-        throw new Refusal(Reason.SW_TRANSFER_INTEGRITY, "staged file size or SHA-256 mismatch")
-          .withAction("exec")
-          .withResource(request.machine);
-      }
 
-      try {
+        // Stream-verify staged file size and SHA-256 before uploading.
+        const st = statSync(entry.filePath);
+        const hasher = createHash("sha256");
+        const rfd = openSync(entry.filePath, "r");
+        const buf = Buffer.alloc(65_536);
+        let actualSize = 0;
+        try {
+          while (true) {
+            const n = readSync(rfd, buf, 0, buf.length, null);
+            if (n === 0) break;
+            hasher.update(buf.subarray(0, n));
+            actualSize += n;
+          }
+        } finally {
+          closeSync(rfd);
+        }
+        const actualSha = hasher.digest("hex");
+        if (actualSize !== st.size || actualSize !== request.expected_size || actualSha !== expectedSha) {
+          throw new Refusal(Reason.SW_TRANSFER_INTEGRITY, "staged file size or SHA-256 mismatch")
+            .withAction("exec")
+            .withResource(request.machine);
+        }
+
         const boundary = ep.multipartField ? `----SwTransfer${randomBytes(12).toString("hex")}` : undefined;
         const headers: Record<string, string> = {
           ...(ep.headers ?? {}),
@@ -957,7 +1014,32 @@ export function createBrokerStreamFileTransfer(opts: BrokerStreamFileTransferOpt
             .withAction("exec")
             .withResource(request.machine);
         }
-        return TransferReply.ok({ size: actualSize, sha256: actualSha, mode });
+
+        // H8: Apply requested mode remotely and independently verify remote size, SHA-256, and mode.
+        if (opts.fallback.chmodFile) {
+          const chmodRes = await opts.fallback.chmodFile(cx, request.machine, clean, mode);
+          if (chmodRes.kind === "not_running") return chmodRes;
+        }
+        const verified = await opts.fallback.statFile(cx, { machine: request.machine, path: clean });
+        if (verified.kind === "not_running") return verified;
+        const rv = verified.value;
+        if (!rv.exists || rv.kind !== "regular" || rv.size !== actualSize || rv.sha256 !== actualSha) {
+          throw new Refusal(
+            Reason.SW_TRANSFER_INTEGRITY,
+            `${opts.provider} remote verification failed after HTTP ${uploadRes.status}: stored content or size does not match uploaded digest`,
+          )
+            .withAction("exec")
+            .withResource(request.machine);
+        }
+        if (rv.mode !== mode) {
+          throw new Refusal(
+            Reason.SW_TRANSFER_INTEGRITY,
+            `${opts.provider} remote file mode 0o${(rv.mode ?? 0).toString(8)} does not match requested mode 0o${mode.toString(8)}`,
+          )
+            .withAction("exec")
+            .withResource(request.machine);
+        }
+        return TransferReply.ok({ size: rv.size, sha256: rv.sha256, mode: rv.mode });
       } finally {
         removeStage(key);
       }
