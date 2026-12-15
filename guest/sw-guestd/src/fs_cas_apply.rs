@@ -59,7 +59,7 @@ fn validate_apply_inputs(req: &CasApplyReq) -> Result<(), Problem> {
             ));
         }
         for i in 1..parts.len() {
-            dirs.insert(parts[..i].join("/"));
+            dirs.insert(parts[..i].join("/").to_lowercase());
         }
     }
     for del in &req.deletes {
@@ -77,9 +77,12 @@ fn validate_apply_inputs(req: &CasApplyReq) -> Result<(), Problem> {
                 format!("duplicate or conflicting path {canonical:?} in cas.apply"),
             ));
         }
+        for i in 1..parts.len() {
+            dirs.insert(parts[..i].join("/").to_lowercase());
+        }
     }
     for path in all_paths.keys() {
-        if dirs.contains(path) {
+        if dirs.contains(&path.to_lowercase()) {
             return Err(problem(
                 "invalid_params",
                 format!("path {path:?} collides with a parent directory"),
@@ -141,16 +144,57 @@ fn ensure_chunks_present(store: &OwnedFd, file: &CasApplyFile) -> Result<(), Pro
     Ok(())
 }
 
+fn select_conflict_copy_name(
+    parent: &OwnedFd,
+    raw_name: &str,
+    expected_sha256: &str,
+    path: &str,
+) -> Result<Option<String>, Problem> {
+    let base = format!("{raw_name}.sw-conflict-{}", &expected_sha256[..8]);
+    for attempt in 0u32..100 {
+        let candidate = if attempt == 0 {
+            base.clone()
+        } else {
+            format!("{base}-{attempt}")
+        };
+        match fsys::lstat_at(parent, &candidate) {
+            Err(e) if e.raw_os_error() == Some(libc::ENOENT) => return Ok(Some(candidate)),
+            Err(e) => return Err(io_problem(&e, path)),
+            Ok(existing) if existing.is_file() => {
+                if let Ok(Ok((fd, _))) = fsys::open_regular(parent, &candidate) {
+                    let mut file = File::from(fd);
+                    if hash_file(&mut file, path)
+                        .map(|(_, sha)| sha == expected_sha256)
+                        .unwrap_or(false)
+                    {
+                        // Existing conflict copy already holds the exact payload; reuse it.
+                        return Ok(None);
+                    }
+                }
+            }
+            Ok(_) => {}
+        }
+    }
+    Err(problem(
+        "conflict",
+        format!("{path}: no free conflict copy filename available"),
+    ))
+}
+
 fn assemble_file(
     root: &Root,
     store: &OwnedFd,
     spec: &CasApplyFile,
     conflict_copy: bool,
-) -> Result<(), Problem> {
+    overwrite: bool,
+) -> Result<bool, Problem> {
     let parts = split_transfer_path(&spec.path)?;
     let (parent, raw_name) = open_parent_nofollow(root, &parts, &spec.path, true)?;
     let target_name = if conflict_copy {
-        format!("{raw_name}.sw-conflict-{}", &spec.sha256[..8])
+        match select_conflict_copy_name(&parent, &raw_name, &spec.sha256, &spec.path)? {
+            Some(name) => name,
+            None => return Ok(false),
+        }
     } else {
         raw_name
     };
@@ -235,11 +279,31 @@ fn assemble_file(
         return Err(io_problem(&e, &spec.path));
     }
     drop(out);
+    // Re-check destination right before atomic rename so an external edit racing during chunk
+    // assembly is never silently overwritten when conflict_policy != overwrite.
+    if !overwrite && !conflict_copy {
+        let changed = match inspect_live_regular(root, &spec.path)? {
+            LiveEntry::Missing => false,
+            LiveEntry::Other(_) => true,
+            LiveEntry::Regular { sha256, .. } => match &spec.base_sha256 {
+                None => sha256 != spec.sha256,
+                Some(base) => sha256 != *base && sha256 != spec.sha256,
+            },
+        };
+        if changed {
+            let _ = fsys::unlinkat(&parent, &temp);
+            return Err(problem(
+                "conflict",
+                format!("{}: target changed before publication", spec.path),
+            ));
+        }
+    }
     if let Err(e) = fsys::renameat(&parent, &temp, &target_name) {
         let _ = fsys::unlinkat(&parent, &temp);
         return Err(io_problem(&e, &spec.path));
     }
-    sync_dir(&parent, &spec.path)
+    sync_dir(&parent, &spec.path)?;
+    Ok(true)
 }
 
 fn delete_verified(root: &Root, del: &CasDeleteEntry, overwrite: bool) -> Result<bool, Problem> {
@@ -285,10 +349,22 @@ fn delete_verified(root: &Root, del: &CasDeleteEntry, overwrite: bool) -> Result
     Ok(true)
 }
 
+fn lock_apply_root(store: &OwnedFd, root_key: &str) -> Result<File, Problem> {
+    let lock_hash = hex_digest(&sw_guest_protocol::sha256::digest(root_key.as_bytes()));
+    let lock_name = format!(".apply-lock-{}", &lock_hash[..16]);
+    let flags = libc::O_RDWR | libc::O_CREAT | libc::O_NOFOLLOW;
+    let fd =
+        fsys::openat(store, &lock_name, flags, 0o600).map_err(|e| io_problem(&e, &lock_name))?;
+    let file = File::from(fd);
+    file.lock().map_err(|e| io_problem(&e, &lock_name))?;
+    Ok(file)
+}
+
 pub(crate) fn apply(home: &str, req: &CasApplyReq) -> Result<CasApplyResp, Problem> {
     validate_apply_inputs(req)?;
     let root = path_guard::open_root(home, &req.root)?;
     let store = open_cas_store(home)?;
+    let _apply_lock = lock_apply_root(&store, &format!("{home}\0{}", req.root))?;
     let overwrite = req.conflict_policy == "overwrite";
     let keep_both = req.conflict_policy == "keep_both";
 
@@ -401,8 +477,9 @@ pub(crate) fn apply(home: &str, req: &CasApplyReq) -> Result<CasApplyResp, Probl
 
     let mut written = 0u32;
     for (file, action) in req.files.iter().zip(actions) {
-        if let FileAction::Write { conflict_copy } = action {
-            assemble_file(&root, &store, file, conflict_copy)?;
+        if let FileAction::Write { conflict_copy } = action
+            && assemble_file(&root, &store, file, conflict_copy, overwrite)?
+        {
             written = written.saturating_add(1);
         }
     }

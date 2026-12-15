@@ -17,15 +17,9 @@ use std::time::Duration;
 use sw_guest_protocol::jsonw::ObjectWriter;
 use sw_guest_protocol::v2::{self, Assembler, CALL, CANCEL, FAILURE, Failure, RESULT};
 
-/// The methods relayed to a worker.
-const WORKER_METHODS: &[&str] = &[
-    "fs.read",
-    "fs.patch",
-    "fs.search",
-    "fs.stat",
-    "fs.list",
-    "exec.warm",
-];
+/// The methods relayed to a worker — derived from the single `sw-guest-protocol` registry
+/// so advertised and relayed capabilities can never drift.
+const WORKER_METHODS: &[&str] = v2::WORKER_CAPABILITIES;
 /// Calls one session may have in flight.
 const MAX_INFLIGHT: usize = 256;
 /// Reply bytes queued for one session before it is closed as too slow: one whole largest
@@ -34,9 +28,12 @@ pub(crate) const MAX_QUEUED: usize = v2::MAX_MESSAGE + (8 << 20);
 /// How long one frame may take to reach a session's client.
 const WRITE_DEADLINE: Duration = Duration::from_secs(30);
 
-/// The `READY` capabilities of a v2 session.
+/// The `READY` capabilities of a v2 session, derived from the same registry as `WORKER_METHODS`.
 pub(crate) fn capabilities(protected: bool) -> Vec<&'static str> {
-    let mut all = v2::CAPABILITIES.to_vec();
+    let mut all = Vec::with_capacity(2 + WORKER_METHODS.len() + usize::from(protected));
+    all.push("exec");
+    all.push("ping");
+    all.extend_from_slice(WORKER_METHODS);
     if protected {
         all.push(crate::session::NO_CORE_CAPABILITY);
     }

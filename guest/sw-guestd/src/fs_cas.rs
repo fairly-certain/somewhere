@@ -679,6 +679,66 @@ mod tests {
         assert!(base.join("work/keep.txt").exists());
         assert!(!base.join("work/gone.txt").exists());
 
+        // H9: User edits the conflict copy; repeating keep_both sync must NOT overwrite the edit
+        std::fs::write(base.join(&conflict_file), b"user-edited-conflict-copy").unwrap();
+        let kept_again = apply(
+            home,
+            &CasApplyReq {
+                root: "work".into(),
+                files: vec![CasApplyFile {
+                    path: "doc.txt".into(),
+                    size: incoming.len() as u64,
+                    mode: 0o644,
+                    sha256: incoming_sha.clone(),
+                    chunks: vec![incoming_sha.clone()],
+                    base_sha256: Some(sha(b"original")),
+                }],
+                deletes: vec![],
+                conflict_policy: "keep_both".into(),
+            },
+        )
+        .unwrap();
+        assert!(kept_again.applied);
+        assert_eq!(kept_again.written, 1);
+        assert_eq!(
+            std::fs::read(base.join(&conflict_file)).unwrap(),
+            b"user-edited-conflict-copy"
+        );
+        assert_eq!(
+            std::fs::read(base.join(format!("{conflict_file}-1"))).unwrap(),
+            incoming
+        );
+
+        // M1: Case-folded directory prefix collision (FOO vs foo/bar) is refused
+        let dir_collision = apply(
+            home,
+            &CasApplyReq {
+                root: "work".into(),
+                files: vec![
+                    CasApplyFile {
+                        path: "FOO".into(),
+                        size: 0,
+                        mode: 0o644,
+                        sha256: sha(b""),
+                        chunks: vec![],
+                        base_sha256: None,
+                    },
+                    CasApplyFile {
+                        path: "foo/bar".into(),
+                        size: 0,
+                        mode: 0o644,
+                        sha256: sha(b""),
+                        chunks: vec![],
+                        base_sha256: None,
+                    },
+                ],
+                deletes: vec![],
+                conflict_policy: "overwrite".into(),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(dir_collision.code, "invalid_params");
+
         // Case collision in cas.apply is refused before any mutation
         let collision = apply(
             home,

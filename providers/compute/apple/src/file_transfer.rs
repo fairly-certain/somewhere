@@ -101,16 +101,26 @@ impl AppleFileTransfer {
             .unwrap_or(usize::MAX)
             .saturating_add(MAX_WIRE_HEADER_BYTES);
         let mut overflowed = false;
+        let mut header_checked = false;
 
         while let Some(chunk) = session.stream.next().await {
             match chunk? {
                 ExecChunk::Stdout(bytes) => {
-                    if !overflowed {
-                        if stdout.len().saturating_add(bytes.len()) > max_buf {
+                    if stdout.len().saturating_add(bytes.len()) > max_buf {
+                        overflowed = true;
+                        stdout.clear();
+                        break;
+                    }
+                    stdout.extend_from_slice(&bytes);
+                    if !header_checked && let Some(nl) = stdout.iter().position(|&b| b == b'\n') {
+                        header_checked = true;
+                        if let Ok(hdr) = serde_json::from_slice::<SendFileHeader>(&stdout[..nl])
+                            && hdr.size > max_len
+                        {
+                            // Promptly abort the native stream instead of draining an oversized file.
                             overflowed = true;
                             stdout.clear();
-                        } else {
-                            stdout.extend_from_slice(&bytes);
+                            break;
                         }
                     }
                 }
@@ -121,9 +131,14 @@ impl AppleFileTransfer {
                     }
                 }
                 ExecChunk::Exit(code) => exit_code = Some(code),
-                ExecChunk::Truncated => overflowed = true,
+                ExecChunk::Truncated => {
+                    overflowed = true;
+                    stdout.clear();
+                    break;
+                }
             }
         }
+        drop(session);
         if overflowed {
             return Ok(FileTransferReply::Ok(SendFileOutcome::Fallback));
         }
@@ -395,5 +410,96 @@ mod tests {
             fb.capabilities().atomic_file_replace
         );
         assert_eq!(caps.network_scope, NetworkScope::LocalOnly);
+    }
+
+    #[test]
+    fn oversized_native_send_file_aborts_immediately_without_draining_stream() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::task::{Context, Poll, Waker};
+        use sw_compute::{ExecSession, ExecStream, LookupContext};
+        use sw_kernel_types::{
+            CapabilityName, DaemonId, DaemonIdentity, Disposition, EffectFuture, OperationId,
+        };
+
+        struct OversizedStream {
+            pulled: Arc<AtomicUsize>,
+            remaining: usize,
+        }
+        impl ExecStream for OversizedStream {
+            fn next<'a>(
+                &'a mut self,
+            ) -> EffectFuture<'a, Option<Result<ExecChunk, ProviderError>>> {
+                Box::pin(async move {
+                    let idx = self.pulled.fetch_add(1, Ordering::SeqCst);
+                    if idx == 0 {
+                        let hdr = format!(
+                            "{{\"size\":50000000,\"sha256\":\"{}\",\"mode\":420}}\n",
+                            "a".repeat(64)
+                        );
+                        return Some(Ok(ExecChunk::Stdout(hdr.into_bytes())));
+                    }
+                    if self.remaining == 0 {
+                        return None;
+                    }
+                    self.remaining -= 1;
+                    Some(Ok(ExecChunk::Stdout(vec![b'x'; 65536])))
+                })
+            }
+        }
+
+        struct FakeExec {
+            pulled: Arc<AtomicUsize>,
+        }
+        impl Executor for FakeExec {
+            fn run<'a>(
+                &'a self,
+                _op: &'a OperationContext,
+                _request: RunRequest,
+            ) -> EffectFuture<'a, Result<RunReply, ProviderError>> {
+                let pulled = self.pulled.clone();
+                Box::pin(async move {
+                    Ok(RunReply::Ran(ExecSession {
+                        stream: Box::new(OversizedStream {
+                            pulled,
+                            remaining: 500,
+                        }),
+                        control: None,
+                        attach: None,
+                    }))
+                })
+            }
+            fn reconcile<'a>(
+                &'a self,
+                _lookup: &'a LookupContext,
+                _request: &'a RunRequest,
+            ) -> EffectFuture<'a, Result<Disposition, ProviderError>> {
+                Box::pin(async { unreachable!() })
+            }
+        }
+
+        let pulled = Arc::new(AtomicUsize::new(0));
+        let ft = AppleFileTransfer::from_executor(Arc::new(FakeExec {
+            pulled: pulled.clone(),
+        }));
+        let now: jiff::Timestamp = "2026-12-15T12:00:00Z".parse().unwrap();
+        let op = OperationContext::unleased(
+            OperationId::from_parts(now, 1),
+            DaemonIdentity::alone(DaemonId::from_parts(now, 1)),
+            CapabilityName::new("machine.transfer.v1").unwrap(),
+            None,
+        );
+        let fut = ft.try_native_send_file(&op, "mac-1", "huge.bin", 65536);
+        let mut pinned = std::pin::pin!(fut);
+        let mut cx = Context::from_waker(Waker::noop());
+        let outcome = match pinned.as_mut().poll(&mut cx) {
+            Poll::Ready(res) => res.unwrap(),
+            Poll::Pending => panic!("fake stream is immediately ready"),
+        };
+        assert_eq!(outcome, FileTransferReply::Ok(SendFileOutcome::Fallback));
+        assert_eq!(
+            pulled.load(Ordering::SeqCst),
+            1,
+            "must abort after reading oversized header without draining subsequent chunks"
+        );
     }
 }

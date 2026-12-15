@@ -46,6 +46,26 @@ pub const MORE: u8 = 0x80;
 /// The v1 request method that opens a v2 session.
 pub const SESSION_METHOD: &str = "session";
 
+/// The worker-relayed methods a v2 guest serves over a multiplexed session. Both `READY`
+/// capability advertisement and `sw-guestd`'s mux relay derive from this single list.
+pub const WORKER_CAPABILITIES: &[&str] = &[
+    "fs.read",
+    "fs.patch",
+    "fs.search",
+    "fs.stat",
+    "fs.list",
+    "exec.warm",
+    "transfer.stat",
+    "transfer.read",
+    "transfer.stage_write",
+    "transfer.commit",
+    "transfer.abort",
+    "cas.manifest",
+    "cas.missing",
+    "cas.put",
+    "cas.apply",
+];
+
 /// The capabilities a v2 guest advertises in `READY`. `exec` is v1 streaming exec, still
 /// served on its own connection.
 pub const CAPABILITIES: &[&str] = &[

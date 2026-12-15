@@ -17,14 +17,16 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use sw_guest_protocol::b64;
 use sw_guest_protocol::frame::{self, EXIT, FAILURE, OUTPUT, READY, REQUEST};
 use sw_guest_protocol::mux::{CallError, MuxClient};
 use sw_guest_protocol::request::{Request, decode_ready, encode_request};
 use sw_guest_protocol::sha256;
 use sw_guest_protocol::v2::{self, CALL};
 use sw_guest_protocol::wire::{
-    Edit, EditOp, ExecRequest, ListRequest, PatchRequest, ReadItem, ReadRequest, SearchRequest,
-    StatRequest, Wire,
+    CasApplyFile, CasApplyReq, CasManifestReq, CasMissingReq, CasPutReq, Edit, EditOp, ExecRequest,
+    ListRequest, PatchRequest, ReadItem, ReadRequest, SearchRequest, StatRequest, TransferAbortReq,
+    TransferCommitReq, TransferReadReq, TransferStageWriteReq, TransferStatReq, Wire,
 };
 
 const WAIT: Option<Duration> = Some(Duration::from_secs(30));
@@ -872,5 +874,180 @@ fn listen_unix_unlinks_socket_on_clean_exit_allowing_immediate_restart() {
     assert!(
         !socket.exists(),
         "second agent must also unlink {socket:?} on clean exit"
+    );
+}
+
+#[test]
+fn v2_session_relays_all_transfer_and_cas_methods_end_to_end() {
+    let Some(agent) = start("v2-transfer-cas") else {
+        return;
+    };
+    let user = user();
+    let client =
+        MuxClient::connect_unix(&agent.socket, &user, "", Duration::from_secs(10)).unwrap();
+    for cap in [
+        "transfer.stat",
+        "transfer.read",
+        "transfer.stage_write",
+        "transfer.commit",
+        "transfer.abort",
+        "cas.manifest",
+        "cas.missing",
+        "cas.put",
+        "cas.apply",
+    ] {
+        assert!(client.supports(cap), "READY must advertise {cap}");
+    }
+    let root = agent.base.join("work").to_str().unwrap().to_owned();
+    let payload = b"\x00hello-v2-transfer-and-cas\xff";
+    let digest = sha256::tagged(payload)
+        .trim_start_matches("sha256:")
+        .to_owned();
+
+    // 1. transfer.stage_write + transfer.commit + transfer.stat + transfer.read
+    let sw = client
+        .invoke(
+            &TransferStageWriteReq {
+                root: root.clone(),
+                stage_id: "st_e2e".into(),
+                path: "bin/app.dat".into(),
+                offset: 0,
+                data_b64: b64::encode(payload),
+            },
+            WAIT,
+        )
+        .unwrap();
+    assert_eq!(sw.bytes_written, payload.len() as u64);
+
+    let committed = client
+        .invoke(
+            &TransferCommitReq {
+                root: root.clone(),
+                stage_id: "st_e2e".into(),
+                path: "bin/app.dat".into(),
+                expected_size: payload.len() as u64,
+                expected_sha256: digest.clone(),
+                mode: 0o755,
+            },
+            WAIT,
+        )
+        .unwrap();
+    assert_eq!(committed.sha256, digest);
+    assert_eq!(committed.mode, 0o755);
+
+    let st = client
+        .invoke(
+            &TransferStatReq {
+                root: root.clone(),
+                path: "bin/app.dat".into(),
+            },
+            WAIT,
+        )
+        .unwrap();
+    assert!(st.exists);
+    assert_eq!(st.sha256.as_deref(), Some(digest.as_str()));
+
+    let rd = client
+        .invoke(
+            &TransferReadReq {
+                root: root.clone(),
+                path: "bin/app.dat".into(),
+                offset: 0,
+                length: 4096,
+            },
+            WAIT,
+        )
+        .unwrap();
+    assert_eq!(b64::decode(&rd.data_b64).unwrap(), payload);
+    assert!(rd.eof);
+
+    // 2. transfer.abort removes an uncommitted stage cleanly
+    client
+        .invoke(
+            &TransferStageWriteReq {
+                root: root.clone(),
+                stage_id: "st_abort".into(),
+                path: "bin/unused.dat".into(),
+                offset: 0,
+                data_b64: b64::encode(b"discard"),
+            },
+            WAIT,
+        )
+        .unwrap();
+    let aborted = client
+        .invoke(
+            &TransferAbortReq {
+                root: root.clone(),
+                stage_id: "st_abort".into(),
+                path: "bin/unused.dat".into(),
+            },
+            WAIT,
+        )
+        .unwrap();
+    assert!(aborted.removed);
+
+    // 3. cas.manifest + cas.missing + cas.put + cas.apply
+    let manifest = client
+        .invoke(
+            &CasManifestReq {
+                root: root.clone(),
+                max_entries: 100,
+                chunk_size: 4096,
+            },
+            WAIT,
+        )
+        .unwrap();
+    assert!(manifest.entries.iter().any(|e| e.path == "bin/app.dat"));
+
+    let cas_data = b"cas-payload-over-real-v2-session";
+    let cas_sha = sha256::tagged(cas_data)
+        .trim_start_matches("sha256:")
+        .to_owned();
+    let missing = client
+        .invoke(
+            &CasMissingReq {
+                root: root.clone(),
+                digests: vec![cas_sha.clone()],
+            },
+            WAIT,
+        )
+        .unwrap();
+    assert_eq!(missing.missing, vec![cas_sha.clone()]);
+
+    let put = client
+        .invoke(
+            &CasPutReq {
+                root: root.clone(),
+                digest: cas_sha.clone(),
+                data_b64: b64::encode(cas_data),
+            },
+            WAIT,
+        )
+        .unwrap();
+    assert!(put.stored);
+
+    let applied = client
+        .invoke(
+            &CasApplyReq {
+                root,
+                files: vec![CasApplyFile {
+                    path: "cas/new.txt".into(),
+                    size: cas_data.len() as u64,
+                    mode: 0o644,
+                    sha256: cas_sha.clone(),
+                    chunks: vec![cas_sha],
+                    base_sha256: None,
+                }],
+                deletes: vec![],
+                conflict_policy: "fail".into(),
+            },
+            WAIT,
+        )
+        .unwrap();
+    assert!(applied.applied);
+    assert_eq!(applied.written, 1);
+    assert_eq!(
+        std::fs::read(agent.base.join("work/cas/new.txt")).unwrap(),
+        cas_data
     );
 }
