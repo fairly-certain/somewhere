@@ -118,6 +118,111 @@ pub struct WorkspaceSyncOutput {
     pub updated_baseline: BTreeMap<String, String>,
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn plan_fallback_sync(
+    ft: &dyn sw_compute::FileTransfer,
+    op: &OperationContext,
+    machine_label: &str,
+    machine_name: &str,
+    guest_root: String,
+    src_entries: &[GuestCasManifestEntry],
+    baseline: BTreeMap<String, String>,
+    policy: CasConflictPolicy,
+    allow_delete: bool,
+) -> Result<WorkspaceSyncPlanOutput, WorkspaceFailure> {
+    let mut stat_paths: std::collections::BTreeSet<String> =
+        src_entries.iter().map(|e| e.path.clone()).collect();
+    if allow_delete {
+        for base_path in baseline.keys() {
+            stat_paths.insert(base_path.clone());
+        }
+    }
+    let mut target_entries = Vec::new();
+    for rel_path in &stat_paths {
+        let remote = if guest_root.trim().is_empty() {
+            rel_path.clone()
+        } else {
+            format!("{}/{}", guest_root.trim_end_matches('/'), rel_path)
+        };
+        match ft
+            .stat_file(
+                op,
+                TransferStatRequest {
+                    machine: machine_name.to_owned(),
+                    path: remote,
+                },
+            )
+            .await
+            .map_err(provider_err)?
+        {
+            FileTransferReply::NotRunning(state) => {
+                return Err(WorkspaceFailure::AtRest {
+                    machine: machine_label.to_owned(),
+                    state: state.word().to_owned(),
+                });
+            }
+            FileTransferReply::Ok(st) if st.exists => {
+                if st.kind != Some(TransferEntryKind::Regular) {
+                    return Ok(WorkspaceSyncPlanOutput {
+                        machine: machine_label.to_owned(),
+                        guest_root,
+                        planned_writes: 0,
+                        unchanged: 0,
+                        planned_deletes: 0,
+                        needed_chunks: 0,
+                        total_source_bytes: src_entries.iter().map(|e| e.size).sum(),
+                        planned_write_bytes: 0,
+                        conflicts: vec![SyncConflictView {
+                            path: rel_path.clone(),
+                            reason: "not_regular".to_owned(),
+                            target_sha256: None,
+                        }],
+                    });
+                }
+                if let Some(sha) = st.sha256 {
+                    target_entries.push(GuestCasManifestEntry {
+                        path: rel_path.clone(),
+                        size: st.size,
+                        mode: st.mode.unwrap_or(0o644),
+                        sha256: sha,
+                        chunks: vec![],
+                    });
+                }
+            }
+            FileTransferReply::Ok(_) => {}
+        }
+    }
+    let baseline = CasSyncBaseline { entries: baseline };
+    let plan = plan_cas_sync(
+        machine_name,
+        src_entries,
+        &target_entries,
+        &baseline,
+        policy,
+        allow_delete,
+    )
+    .map_err(provider_err)?;
+    Ok(WorkspaceSyncPlanOutput {
+        machine: machine_label.to_owned(),
+        guest_root,
+        planned_writes: plan.writes.len(),
+        unchanged: plan.unchanged,
+        planned_deletes: plan.deletes.len(),
+        needed_chunks: plan.needed_chunks.len(),
+        total_source_bytes: plan.total_source_bytes,
+        planned_write_bytes: plan.planned_write_bytes,
+        conflicts: plan
+            .conflicts
+            .into_iter()
+            .map(|c| SyncConflictView {
+                path: c.path,
+                reason: c.reason,
+                target_sha256: c.target_sha256,
+            })
+            .collect(),
+    })
+}
+
 pub(crate) struct SyncPlan {
     instances: Instances,
 }
@@ -221,54 +326,23 @@ impl Verb for SyncPlan {
         let target_entries: Vec<GuestCasManifestEntry> = if let Some(entries) = cas_manifest {
             entries
         } else if let Some(ft) = &reach.file_transfer {
-            let mut stat_paths: std::collections::BTreeSet<String> =
-                src_entries.iter().map(|e| e.path.clone()).collect();
-            if input.allow_delete {
-                for base_path in input.baseline.keys() {
-                    stat_paths.insert(base_path.clone());
-                }
-            }
-            let mut found = Vec::new();
-            for rel_path in &stat_paths {
-                let remote = if guest_root.trim().is_empty() {
-                    rel_path.clone()
-                } else {
-                    format!("{}/{}", guest_root.trim_end_matches('/'), rel_path)
-                };
-                match ft
-                    .stat_file(
-                        &op,
-                        TransferStatRequest {
-                            machine: name.to_owned(),
-                            path: remote,
-                        },
-                    )
-                    .await
-                    .map_err(provider_err)?
-                {
-                    FileTransferReply::NotRunning(state) => {
-                        return Err(WorkspaceFailure::AtRest {
-                            machine: input.machine,
-                            state: state.word().to_owned(),
-                        });
-                    }
-                    FileTransferReply::Ok(st)
-                        if st.exists && st.kind == Some(TransferEntryKind::Regular) =>
-                    {
-                        if let Some(sha) = st.sha256 {
-                            found.push(GuestCasManifestEntry {
-                                path: rel_path.clone(),
-                                size: st.size,
-                                mode: st.mode.unwrap_or(0o644),
-                                sha256: sha,
-                                chunks: vec![],
-                            });
-                        }
-                    }
-                    FileTransferReply::Ok(_) => {}
-                }
-            }
-            found
+            let out = plan_fallback_sync(
+                ft.as_ref(),
+                &op,
+                &input.machine,
+                name,
+                guest_root,
+                &src_entries,
+                input.baseline,
+                policy,
+                input.allow_delete,
+            )
+            .await?;
+            return Ok(Ran::new(
+                out.clone(),
+                json!({"writes": out.planned_writes, "unchanged": out.unchanged}),
+                format!("planned incremental sync for {}", input.machine),
+            ));
         } else {
             return Err(WorkspaceFailure::Unreachable {
                 machine: input.machine,
@@ -536,5 +610,133 @@ mod tests {
             .resource("vm-1"),
         ));
         assert!(matches!(provider_err(err), WorkspaceFailure::Provider(_)));
+    }
+
+    #[tokio::test]
+    async fn fallback_plan_and_run_report_identical_not_regular_conflict_for_baseline_dir() {
+        use sw_compute::{
+            AbortStagedRequest, CommitStagedReply, CommitStagedRequest, DownloadRangeReply,
+            DownloadRangeRequest, FileTransfer, StageWriteReply, StageWriteRequest,
+            TransferCapabilities, TransferFuture, TransferStatReply,
+        };
+        use sw_kernel_types::{CapabilityName, DaemonId, DaemonIdentity, OperationId};
+
+        #[derive(Debug)]
+        struct DirAtBaselineFt;
+        impl FileTransfer for DirAtBaselineFt {
+            fn capabilities(&self) -> TransferCapabilities {
+                TransferCapabilities::bounded_exec_baseline(2)
+            }
+            fn stat_file<'a>(
+                &'a self,
+                _op: &'a OperationContext,
+                req: TransferStatRequest,
+            ) -> TransferFuture<'a, TransferStatReply> {
+                Box::pin(async move {
+                    if req.path == "work/stale.txt" {
+                        return Ok(FileTransferReply::Ok(TransferStatReply {
+                            exists: true,
+                            kind: Some(TransferEntryKind::Directory),
+                            size: 0,
+                            mode: Some(0o755),
+                            sha256: None,
+                        }));
+                    }
+                    Ok(FileTransferReply::Ok(TransferStatReply {
+                        exists: false,
+                        kind: None,
+                        size: 0,
+                        mode: None,
+                        sha256: None,
+                    }))
+                })
+            }
+            fn download_range<'a>(
+                &'a self,
+                _op: &'a OperationContext,
+                _req: DownloadRangeRequest,
+            ) -> TransferFuture<'a, DownloadRangeReply> {
+                unreachable!()
+            }
+            fn stage_write_range<'a>(
+                &'a self,
+                _op: &'a OperationContext,
+                _req: StageWriteRequest,
+            ) -> TransferFuture<'a, StageWriteReply> {
+                unreachable!("non-regular target must stop before staging any bytes")
+            }
+            fn commit_staged_file<'a>(
+                &'a self,
+                _op: &'a OperationContext,
+                _req: CommitStagedRequest,
+            ) -> TransferFuture<'a, CommitStagedReply> {
+                unreachable!()
+            }
+            fn abort_staged_file<'a>(
+                &'a self,
+                _op: &'a OperationContext,
+                _req: AbortStagedRequest,
+            ) -> TransferFuture<'a, ()> {
+                unreachable!()
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("keep.txt"), b"hello").unwrap();
+        let (_, src_entries) = LocalTreeSource::scan(dir.path(), "vm-1", 4096).unwrap();
+        let baseline_map = BTreeMap::from([("stale.txt".to_owned(), "a".repeat(64))]);
+        let now: jiff::Timestamp = "2026-12-15T12:00:00Z".parse().unwrap();
+        let op = OperationContext::unleased(
+            OperationId::from_parts(now, 1),
+            DaemonIdentity::alone(DaemonId::from_parts(now, 1)),
+            CapabilityName::new("workspace.sync.plan.v1").unwrap(),
+            None,
+        );
+        let ft = DirAtBaselineFt;
+
+        let planned = plan_fallback_sync(
+            &ft,
+            &op,
+            "local/vm-1",
+            "vm-1",
+            "work".to_owned(),
+            &src_entries,
+            baseline_map.clone(),
+            CasConflictPolicy::Fail,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(planned.planned_writes, 0);
+        assert_eq!(planned.planned_deletes, 0);
+        assert_eq!(planned.conflicts.len(), 1);
+        assert_eq!(planned.conflicts[0].path, "stale.txt");
+        assert_eq!(planned.conflicts[0].reason, "not_regular");
+
+        let FileTransferReply::Ok(ran_report) = sync_tree_negotiated(
+            None,
+            Some(&ft),
+            &op,
+            "vm-1",
+            "work",
+            dir.path(),
+            &CasSyncBaseline {
+                entries: baseline_map,
+            },
+            CasConflictPolicy::Fail,
+            true,
+            4096,
+            "p",
+        )
+        .await
+        .unwrap() else {
+            panic!("expected Ok");
+        };
+        assert!(!ran_report.applied);
+        assert_eq!(ran_report.written, 0);
+        assert_eq!(ran_report.deleted, 0);
+        assert_eq!(ran_report.conflicts.len(), 1);
+        assert_eq!(ran_report.conflicts[0].path, planned.conflicts[0].path);
+        assert_eq!(ran_report.conflicts[0].reason, planned.conflicts[0].reason);
     }
 }

@@ -468,17 +468,31 @@ def file_sha256(path):
             h.update(b)
     return h.hexdigest()
 
-def choose_conflict_copy(root, rel, expected_sha):
+def publish_conflict_copy(root, tmp, rel, expected_sha):
     base = f"{rel}.sw-conflict-{expected_sha[:8]}"
     for i in range(100):
         cand = base if i == 0 else f"{base}-{i}"
         dst = os.path.join(root, *cand.split("/"))
+        parent = os.path.dirname(dst)
+        os.makedirs(parent, mode=0o755, exist_ok=True)
         try:
-            st = os.lstat(dst)
-        except FileNotFoundError:
-            return cand
-        if stat.S_ISREG(st.st_mode) and file_sha256(dst) == expected_sha:
-            return None
+            os.link(tmp, dst)
+        except FileExistsError:
+            try:
+                st = os.lstat(dst)
+                if stat.S_ISREG(st.st_mode) and file_sha256(dst) == expected_sha:
+                    try: os.unlink(tmp)
+                    except OSError: pass
+                    return False
+            except FileNotFoundError:
+                continue
+            continue
+        try: os.unlink(tmp)
+        except OSError: pass
+        dfd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY)
+        try: os.fsync(dfd)
+        finally: os.close(dfd)
+        return True
     sys.exit(44)
 
 root = sys.argv[1]
@@ -503,27 +517,27 @@ try:
         dst = os.path.join(root, *rel.split("/"))
         conflict_copy = bool(item.get("conflict_copy"))
         base_sha = item.get("base_sha256") or ""
-        if policy != "overwrite" and not conflict_copy:
-            try:
-                st = os.lstat(dst)
-            except FileNotFoundError:
-                st = None
-            if st is not None:
-                if not stat.S_ISREG(st.st_mode):
-                    conflicts.append({"path": rel, "reason": "not_regular"})
+        try:
+            st = os.lstat(dst)
+        except FileNotFoundError:
+            st = None
+        existed_at_preflight = st is not None
+        if policy != "overwrite" and not conflict_copy and st is not None:
+            if not stat.S_ISREG(st.st_mode):
+                conflicts.append({"path": rel, "reason": "not_regular"})
+                continue
+            live_sha = file_sha256(dst)
+            if live_sha != item["sha256"] and (not base_sha or live_sha != base_sha):
+                conflicts.append({
+                    "path": rel,
+                    "reason": "target_modified" if base_sha else "target_exists",
+                    "target_sha256": live_sha,
+                })
+                if policy == "keep_both":
+                    conflict_copy = True
+                else:
                     continue
-                live_sha = file_sha256(dst)
-                if live_sha != item["sha256"] and (not base_sha or live_sha != base_sha):
-                    conflicts.append({
-                        "path": rel,
-                        "reason": "target_modified" if base_sha else "target_exists",
-                        "target_sha256": live_sha,
-                    })
-                    if policy == "keep_both":
-                        conflict_copy = True
-                    else:
-                        continue
-        runnable_writes.append((item, conflict_copy))
+        runnable_writes.append((item, conflict_copy, existed_at_preflight))
 
     runnable_deletes = []
     for d in deletes:
@@ -549,13 +563,8 @@ try:
 
     staged = []
     try:
-        for idx, (item, conflict_copy) in enumerate(runnable_writes):
+        for idx, (item, conflict_copy, existed_at_preflight) in enumerate(runnable_writes):
             rel = item["path"]
-            if conflict_copy:
-                chosen = choose_conflict_copy(root, rel, item["sha256"])
-                if chosen is None:
-                    continue
-                rel = chosen
             dst = os.path.join(root, *rel.split("/"))
             parent = os.path.dirname(dst)
             os.makedirs(parent, mode=0o755, exist_ok=True)
@@ -582,24 +591,42 @@ try:
                 except OSError: pass
                 raise
             os.close(fd)
-            staged.append((item, conflict_copy, rel, parent, tmp, dst))
+            staged.append((item, conflict_copy, existed_at_preflight, rel, parent, tmp, dst))
 
         written = 0
         deleted = 0
-        for idx, (item, conflict_copy, rel, parent, tmp, dst) in enumerate(staged):
+        for idx, (item, conflict_copy, existed_at_preflight, rel, parent, tmp, dst) in enumerate(staged):
             base_sha = item.get("base_sha256") or ""
-            if policy != "overwrite" and not conflict_copy:
+            if conflict_copy:
+                if publish_conflict_copy(root, tmp, rel, item["sha256"]):
+                    written += 1
+                continue
+            if policy != "overwrite":
                 try:
                     st = os.lstat(dst)
                 except FileNotFoundError:
                     st = None
-                if st is not None:
+                if st is None:
+                    if existed_at_preflight:
+                        conflicts.append({"path": rel, "reason": "target_deleted"})
+                        if policy == "keep_both":
+                            if publish_conflict_copy(root, tmp, rel, item["sha256"]):
+                                written += 1
+                            continue
+                        try: os.unlink(tmp)
+                        except OSError: pass
+                        for _, _, _, _, _, rem_tmp, _ in staged[idx + 1:]:
+                            try: os.unlink(rem_tmp)
+                            except OSError: pass
+                        print(json.dumps({"applied": False, "written": written, "deleted": deleted, "conflicts": conflicts}))
+                        sys.exit(0)
+                else:
                     if not stat.S_ISREG(st.st_mode):
                         conflicts.append({"path": rel, "reason": "not_regular"})
                         try: os.unlink(tmp)
                         except OSError: pass
                         if policy == "fail":
-                            for _, _, _, _, rem_tmp, _ in staged[idx + 1:]:
+                            for _, _, _, _, _, rem_tmp, _ in staged[idx + 1:]:
                                 try: os.unlink(rem_tmp)
                                 except OSError: pass
                             print(json.dumps({"applied": False, "written": written, "deleted": deleted, "conflicts": conflicts}))
@@ -613,22 +640,16 @@ try:
                             "target_sha256": live_sha,
                         })
                         if policy == "keep_both":
-                            chosen = choose_conflict_copy(root, rel, item["sha256"])
-                            if chosen is None:
-                                try: os.unlink(tmp)
-                                except OSError: pass
-                                continue
-                            dst = os.path.join(root, *chosen.split("/"))
-                            parent = os.path.dirname(dst)
-                            os.makedirs(parent, mode=0o755, exist_ok=True)
-                        else:
-                            try: os.unlink(tmp)
+                            if publish_conflict_copy(root, tmp, rel, item["sha256"]):
+                                written += 1
+                            continue
+                        try: os.unlink(tmp)
+                        except OSError: pass
+                        for _, _, _, _, _, rem_tmp, _ in staged[idx + 1:]:
+                            try: os.unlink(rem_tmp)
                             except OSError: pass
-                            for _, _, _, _, rem_tmp, _ in staged[idx + 1:]:
-                                try: os.unlink(rem_tmp)
-                                except OSError: pass
-                            print(json.dumps({"applied": False, "written": written, "deleted": deleted, "conflicts": conflicts}))
-                            sys.exit(0)
+                        print(json.dumps({"applied": False, "written": written, "deleted": deleted, "conflicts": conflicts}))
+                        sys.exit(0)
             os.replace(tmp, dst)
             dfd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY)
             try: os.fsync(dfd)
@@ -662,7 +683,7 @@ try:
             deleted += 1
         print(json.dumps({"applied": True, "written": written, "deleted": deleted, "conflicts": conflicts}))
     except BaseException:
-        for _, _, _, _, rem_tmp, _ in staged:
+        for _, _, _, _, _, rem_tmp, _ in staged:
             try: os.unlink(rem_tmp)
             except OSError: pass
         raise

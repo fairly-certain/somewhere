@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/clierror"
@@ -360,4 +361,190 @@ func TestIncrementalSyncUnboundedOver256MiBAndBaselineScopingAndErrors(t *testin
 	if err := saveCASBaseline(badScope, []casFileEntry{{Path: "a.txt", SHA256: testSHA("a")}}); err == nil {
 		t.Fatal("M2 regression: expected saveCASBaseline error on unwritable cache path")
 	}
+}
+
+func TestPyGuestCASApplyDetectsMutationsDuringStaging(t *testing.T) {
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("python3 required for mid-staging apply test")
+	}
+
+	// Deterministic mid-staging synchronisation: place a FIFO at the CAS chunk path so
+	// pyGuestCASApply completes preflight, enters the staging loop, and blocks reading the
+	// chunk. Writing to the FIFO only succeeds after Python opens it for reading inside
+	// staging, guaranteeing our concurrent filesystem mutation happens strictly during staging.
+
+	t.Run("keep_both_does_not_overwrite_late_conflict_copy_created_during_staging", func(t *testing.T) {
+		home := t.TempDir()
+		root := filepath.Join(home, "work")
+		if err := os.MkdirAll(root, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, "note.txt"), []byte("remote-live"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		incoming := []byte("incoming-during-staging")
+		incomingSHA := testSHA(string(incoming))
+		shard := filepath.Join(home, ".cache", "sw-cas", incomingSHA[:2])
+		if err := os.MkdirAll(shard, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		fifoPath := filepath.Join(shard, incomingSHA)
+		if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
+			t.Fatalf("mkfifo: %v", err)
+		}
+
+		payload, err := marshalCASApplyPayload("keep_both", casSyncPlan{
+			Writes: []casApplyItem{{
+				Path:         "note.txt",
+				Size:         int64(len(incoming)),
+				Mode:         0o644,
+				SHA256:       incomingSHA,
+				Chunks:       []string{incomingSHA},
+				BaseSHA256:   testSHA("old-base"),
+				ConflictCopy: true,
+			}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		cmd := exec.Command("python3", "-c", pyGuestCASApply, root)
+		cmd.Env = append(os.Environ(), "HOME="+home)
+		cmd.Stdin = bytes.NewReader(payload)
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		if err := cmd.Start(); err != nil {
+			t.Fatalf("start python3: %v", err)
+		}
+
+		// Opening the FIFO for write blocks until pyGuestCASApply has finished preflight and
+		// opened the chunk inside the staging loop!
+		wf, err := os.OpenFile(fifoPath, os.O_WRONLY, 0)
+		if err != nil {
+			_ = cmd.Process.Kill()
+			t.Fatalf("open fifo for write: %v", err)
+		}
+		// Mutate DURING staging: create a file with distinct contents at the exact predicted
+		// .sw-conflict-<sha8> path before letting staging finish.
+		predicted := filepath.Join(root, "note.txt.sw-conflict-"+incomingSHA[:8])
+		if err := os.WriteFile(predicted, []byte("created-during-staging"), 0o644); err != nil {
+			_ = wf.Close()
+			_ = cmd.Process.Kill()
+			t.Fatal(err)
+		}
+		if _, err := wf.Write(incoming); err != nil {
+			_ = wf.Close()
+			_ = cmd.Process.Kill()
+			t.Fatal(err)
+		}
+		_ = wf.Close()
+
+		if err := cmd.Wait(); err != nil {
+			t.Fatalf("pyGuestCASApply failed: %v stderr=%s stdout=%s", err, stderr.String(), stdout.String())
+		}
+		resp, err := parseCASApplyResponse(stdout.String())
+		if err != nil {
+			t.Fatalf("parse response: %v", err)
+		}
+		if !resp.Applied || resp.Written != 1 {
+			t.Fatalf("expected applied=true written=1, got %+v", resp)
+		}
+		// Original conflict-copy path created during staging MUST stay untouched!
+		if got, err := os.ReadFile(predicted); err != nil || string(got) != "created-during-staging" {
+			t.Fatalf("H3 regression: late conflict copy was overwritten! got=%q err=%v", string(got), err)
+		}
+		// Incoming payload MUST land in the -1 suffix slot!
+		suffixed := predicted + "-1"
+		if got, err := os.ReadFile(suffixed); err != nil || string(got) != string(incoming) {
+			t.Fatalf("H3 regression: expected incoming payload at %s, got=%q err=%v", suffixed, string(got), err)
+		}
+	})
+
+	t.Run("fail_detects_destination_deleted_during_staging_without_recreating", func(t *testing.T) {
+		home := t.TempDir()
+		root := filepath.Join(home, "work")
+		if err := os.MkdirAll(root, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		baseContent := []byte("base-content")
+		baseSHA := testSHA(string(baseContent))
+		dstPath := filepath.Join(root, "tracked.txt")
+		if err := os.WriteFile(dstPath, baseContent, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		updated := []byte("updated-content")
+		updatedSHA := testSHA(string(updated))
+		shard := filepath.Join(home, ".cache", "sw-cas", updatedSHA[:2])
+		if err := os.MkdirAll(shard, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		fifoPath := filepath.Join(shard, updatedSHA)
+		if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
+			t.Fatalf("mkfifo: %v", err)
+		}
+
+		payload, err := marshalCASApplyPayload("fail", casSyncPlan{
+			Writes: []casApplyItem{{
+				Path:       "tracked.txt",
+				Size:       int64(len(updated)),
+				Mode:       0o644,
+				SHA256:     updatedSHA,
+				Chunks:     []string{updatedSHA},
+				BaseSHA256: baseSHA,
+			}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		cmd := exec.Command("python3", "-c", pyGuestCASApply, root)
+		cmd.Env = append(os.Environ(), "HOME="+home)
+		cmd.Stdin = bytes.NewReader(payload)
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		if err := cmd.Start(); err != nil {
+			t.Fatalf("start python3: %v", err)
+		}
+
+		// Wait until Python is inside staging reading the chunk, then delete tracked.txt!
+		wf, err := os.OpenFile(fifoPath, os.O_WRONLY, 0)
+		if err != nil {
+			_ = cmd.Process.Kill()
+			t.Fatalf("open fifo for write: %v", err)
+		}
+		if err := os.Remove(dstPath); err != nil {
+			_ = wf.Close()
+			_ = cmd.Process.Kill()
+			t.Fatal(err)
+		}
+		if _, err := wf.Write(updated); err != nil {
+			_ = wf.Close()
+			_ = cmd.Process.Kill()
+			t.Fatal(err)
+		}
+		_ = wf.Close()
+
+		if err := cmd.Wait(); err != nil {
+			t.Fatalf("pyGuestCASApply failed: %v stderr=%s stdout=%s", err, stderr.String(), stdout.String())
+		}
+		resp, err := parseCASApplyResponse(stdout.String())
+		if err != nil {
+			t.Fatalf("parse response: %v", err)
+		}
+		if resp.Applied || resp.Written != 0 || len(resp.Conflicts) != 1 || resp.Conflicts[0].Reason != "target_deleted" {
+			t.Fatalf("H3 regression: expected applied=false with target_deleted conflict, got %+v", resp)
+		}
+		if _, err := os.Lstat(dstPath); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("H3 regression: concurrently deleted destination was recreated! err=%v", err)
+		}
+		entries, err := os.ReadDir(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(entries) != 0 {
+			t.Fatalf("H3 regression: expected no leftover temp files in root, found %d", len(entries))
+		}
+	})
 }
