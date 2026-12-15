@@ -142,6 +142,14 @@ If local Firecracker socket access fails, compare `id` with `getent group sw-adm
 Configured membership missing from `id` means a stale login. Pause VM work and ask for a fresh login or agent session.
 Do not bypass it with `sudo`, `newgrp`, `sg`, or another host unless explicitly instructed.
 
+## Screen-Share & `plugged-in-seat` Wire Contract
+
+`swd` relays Seat Wire Protocol v2 screen-share offers and viewer-preparation IPC requests for `plugged-in-seat` (`daemon/swd/src/serve/devices/sanitize*.rs` and `devices_screen/start.rs`). Keep these invariants aligned with `plugged-in`:
+
+- Preserve optional `max_fps` across direct offers, viewer preparation IPC, and sanitized offers (`1..=240` inclusive, `None`/`null` = legacy 60 fps fallback; reject `0`, `> 240`, or non-integer values fail-closed).
+- Never hard-clamp receiver `max_fps` to `60` in `swd` (low ceilings such as `15` and high refresh ceilings such as `120` must pass through intact).
+- Keep the golden contract test `seat_v2_max_fps_wire_contract_matches_plugged_in_seat` passing whenever changing screen-share IPC or sanitization code.
+
 ## Maintenance
 
 Before finishing Somewhere/environment work, check `~/.local/state/somewhere/maintenance/host-sweep.json`.

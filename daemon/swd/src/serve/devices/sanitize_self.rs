@@ -190,3 +190,58 @@ pub(crate) fn validate_self_screen_answer(
         ],
     )
 }
+
+#[cfg(test)]
+mod seat_v2_contract_tests {
+    use super::*;
+
+    /// Golden Seat Wire Protocol v2 `max_fps` contract matching `plugged-in-seat`:
+    /// - Omitted or `null` preserves legacy `None` (downstream falls back to 60 fps).
+    /// - Inclusive `1..=240` (including low ceilings such as `15` and ProMotion `120`) passes
+    ///   unchanged without clamping.
+    /// - `0`, `> 240`, negative, floating-point, string, boolean, and object values fail closed.
+    #[test]
+    fn seat_v2_max_fps_wire_contract_matches_plugged_in_seat() {
+        assert_eq!(MAX_SCREEN_FPS, 240);
+        assert_eq!(parse_optional_max_fps(&json!({})).unwrap(), None);
+        assert_eq!(
+            parse_optional_max_fps(&json!({ "max_fps": null })).unwrap(),
+            None
+        );
+
+        for valid in [1u32, 15, 24, 30, 60, 120, 240] {
+            assert_eq!(
+                normalize_max_fps(Some(valid)).unwrap(),
+                Some(valid),
+                "normalize_max_fps must preserve valid ceiling {valid}"
+            );
+            assert_eq!(
+                parse_optional_max_fps(&json!({ "max_fps": valid })).unwrap(),
+                Some(valid),
+                "parse_optional_max_fps must preserve valid JSON ceiling {valid}"
+            );
+        }
+
+        for invalid_u32 in [0u32, 241, 1000, u32::MAX] {
+            assert!(
+                normalize_max_fps(Some(invalid_u32)).is_err(),
+                "normalize_max_fps must reject {invalid_u32}"
+            );
+        }
+        for invalid_json in [
+            json!(0),
+            json!(241),
+            json!(-1),
+            json!(120.5),
+            json!("120"),
+            json!(true),
+            json!({}),
+            json!([120]),
+        ] {
+            assert!(
+                parse_optional_max_fps(&json!({ "max_fps": invalid_json })).is_err(),
+                "parse_optional_max_fps must fail closed on {invalid_json}"
+            );
+        }
+    }
+}
