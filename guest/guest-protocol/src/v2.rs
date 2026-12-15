@@ -57,6 +57,15 @@ pub const CAPABILITIES: &[&str] = &[
     "fs.stat",
     "fs.list",
     "exec.warm",
+    "transfer.stat",
+    "transfer.read",
+    "transfer.stage_write",
+    "transfer.commit",
+    "transfer.abort",
+    "cas.manifest",
+    "cas.missing",
+    "cas.put",
+    "cas.apply",
 ];
 
 /// One multiplexed frame header.

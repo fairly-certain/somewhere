@@ -136,6 +136,37 @@ pub(crate) fn open_regular(dir: &OwnedFd, name: &str) -> io::Result<Result<(Owne
     Ok(Ok((fd, opened)))
 }
 
+/// Opens an existing regular file `name` of `dir` for read/write without ever running open on
+/// a FIFO, device, or symlink: first holds `O_PATH | O_NOFOLLOW`, verifies regular, then
+/// reopens via `/proc/self/fd` with `O_RDWR | O_NONBLOCK | O_NOCTTY` and re-verifies inode.
+pub(crate) fn open_regular_rw(
+    dir: &OwnedFd,
+    name: &str,
+) -> io::Result<Result<(OwnedFd, Stat), Stat>> {
+    let held = openat(dir, name, libc::O_PATH | libc::O_NOFOLLOW, 0)?;
+    let stat = fstat(&held)?;
+    if !stat.is_file() {
+        return Ok(Err(stat));
+    }
+    let flags = libc::O_RDWR | libc::O_NONBLOCK | libc::O_NOCTTY;
+    let path = CString::new(format!("/proc/self/fd/{}", held.as_raw_fd()))
+        .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+    // SAFETY: the path is a live NUL-terminated string and the flags take no mode.
+    let fd = match check(unsafe { libc::open(path.as_ptr(), flags | libc::O_CLOEXEC) }) {
+        // SAFETY: the descriptor was just returned by a successful call and nothing else owns it.
+        Ok(fd) => unsafe { OwnedFd::from_raw_fd(fd) },
+        Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {
+            openat(dir, name, flags | libc::O_NOFOLLOW, 0)?
+        }
+        Err(e) => return Err(e),
+    };
+    let opened = fstat(&fd)?;
+    if opened.id != stat.id || !opened.is_file() {
+        return Ok(Err(opened));
+    }
+    Ok(Ok((fd, opened)))
+}
+
 /// `lstat` of one entry of `dir`: a symbolic link is described, not followed.
 pub(crate) fn lstat_at(dir: &OwnedFd, name: &str) -> io::Result<Stat> {
     let name = component(name)?;

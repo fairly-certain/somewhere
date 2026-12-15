@@ -20,10 +20,13 @@ mod exec_warm;
 mod forward;
 #[expect(unsafe_code, reason = "vsock send and recv go through libc")]
 mod frame;
+mod fs_cas;
+mod fs_cas_apply;
 mod fs_meta;
 mod fs_patch;
 mod fs_read;
 mod fs_search;
+mod fs_transfer;
 #[expect(
     unsafe_code,
     reason = "the worker's *at file calls, waits and group kills go through libc"

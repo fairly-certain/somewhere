@@ -6,18 +6,30 @@
 //! confines every path to (no `..`, no leading `/`, symbolic links resolved only inside it).
 
 pub mod exec_warm;
+pub mod fs_cas;
 pub mod fs_meta;
 pub mod fs_patch;
 pub mod fs_read;
 pub mod fs_search;
+pub mod fs_transfer;
 
 pub use exec_warm::{ExecRequest, ExecResponse, Step, StepResult};
+pub use fs_cas::{
+    CAS_CHUNK_BYTES, CasApplyFile, CasApplyReq, CasApplyResp, CasConflict, CasDeleteEntry,
+    CasManifestEntry, CasManifestReq, CasManifestResp, CasMissingReq, CasMissingResp, CasPutReq,
+    CasPutResp, MAX_CAS_PUT_BYTES,
+};
 pub use fs_meta::{ListRequest, ListResponse, Meta, StatRequest, StatResponse};
 pub use fs_patch::{
     AfterDigest, BeforeSnapshot, ContextLine, Edit, EditOp, PatchError, PatchRequest, PatchResponse,
 };
 pub use fs_read::{ReadItem, ReadRequest, ReadResponse, ReadResult};
 pub use fs_search::{SearchMatch, SearchRequest, SearchResponse};
+pub use fs_transfer::{
+    MAX_GUEST_TRANSFER_CHUNK, TransferAbortReq, TransferAbortResp, TransferCommitReq,
+    TransferCommitResp, TransferReadReq, TransferReadResp, TransferStageWriteReq,
+    TransferStageWriteResp, TransferStatReq, TransferStatResp,
+};
 
 use crate::json::Value;
 use crate::jsonw::{self, DecodeError, Members, ObjectWriter};

@@ -7,7 +7,7 @@
 //! worker ends when the agent closes the socket. It refuses to run as root.
 
 use crate::exec_warm::{self, Cancel, Login};
-use crate::{fs_meta, fs_patch, fs_read, fs_search};
+use crate::{fs_cas, fs_meta, fs_patch, fs_read, fs_search, fs_transfer};
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Write};
 use std::net::Shutdown;
@@ -18,7 +18,9 @@ use std::time::Duration;
 use sw_guest_protocol::jsonw::DecodeError;
 use sw_guest_protocol::v2::{self, Assembler, CALL, CANCEL, FAILURE, Failure, MAX_MESSAGE, RESULT};
 use sw_guest_protocol::wire::{
-    ExecRequest, ListRequest, PatchRequest, Problem, ReadRequest, SearchRequest, StatRequest, Wire,
+    CasApplyReq, CasManifestReq, CasMissingReq, CasPutReq, ExecRequest, ListRequest, PatchRequest,
+    Problem, ReadRequest, SearchRequest, StatRequest, TransferAbortReq, TransferCommitReq,
+    TransferReadReq, TransferStageWriteReq, TransferStatReq, Wire,
 };
 
 pub(crate) const MAX_CONCURRENT: usize = 16;
@@ -473,6 +475,31 @@ pub(crate) fn dispatch(login: &Login, data: &[u8], cancel: &Cancel) -> Result<Ve
         .map(|r| r.encode()),
         "fs.stat" => fs_meta::stat(home, &params::<StatRequest>(call.params)?).map(|r| r.encode()),
         "fs.list" => fs_meta::list(home, &params::<ListRequest>(call.params)?).map(|r| r.encode()),
+        "transfer.stat" => {
+            fs_transfer::stat(home, &params::<TransferStatReq>(call.params)?).map(|r| r.encode())
+        }
+        "transfer.read" => {
+            fs_transfer::read(home, &params::<TransferReadReq>(call.params)?).map(|r| r.encode())
+        }
+        "transfer.stage_write" => {
+            fs_transfer::stage_write(home, &params::<TransferStageWriteReq>(call.params)?)
+                .map(|r| r.encode())
+        }
+        "transfer.commit" => fs_transfer::commit(home, &params::<TransferCommitReq>(call.params)?)
+            .map(|r| r.encode()),
+        "transfer.abort" => {
+            fs_transfer::abort(home, &params::<TransferAbortReq>(call.params)?).map(|r| r.encode())
+        }
+        "cas.manifest" => {
+            fs_cas::manifest(home, &params::<CasManifestReq>(call.params)?).map(|r| r.encode())
+        }
+        "cas.missing" => {
+            fs_cas::missing(home, &params::<CasMissingReq>(call.params)?).map(|r| r.encode())
+        }
+        "cas.put" => fs_cas::put(home, &params::<CasPutReq>(call.params)?).map(|r| r.encode()),
+        "cas.apply" => {
+            fs_cas::apply(home, &params::<CasApplyReq>(call.params)?).map(|r| r.encode())
+        }
         "exec.warm" => exec_warm::handle(login, &params::<ExecRequest>(call.params)?, cancel)
             .map(|r| r.encode()),
         other => Err(Problem::new(

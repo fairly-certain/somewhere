@@ -1,0 +1,423 @@
+//! Atomic 3-way conflict-checked tree application for `cas.apply` in the workspace worker.
+
+use crate::fs_cas::{check_case_collisions, next_temp_name, open_cas_store, open_shard};
+use crate::fs_transfer::{
+    hash_file, hex_digest, is_hex64, open_parent_nofollow, split_transfer_path, sync_dir,
+};
+use crate::fsys;
+use crate::path_guard::{self, Root, io_problem, problem};
+use std::collections::{BTreeMap, HashSet};
+use std::fs::File;
+use std::io::{Read, Write};
+use std::os::fd::OwnedFd;
+use std::os::unix::fs::PermissionsExt;
+use sw_guest_protocol::sha256::Sha256;
+use sw_guest_protocol::wire::{
+    CasApplyFile, CasApplyReq, CasApplyResp, CasConflict, CasDeleteEntry, Problem,
+};
+
+enum FileAction {
+    Unchanged,
+    Write { conflict_copy: bool },
+}
+
+fn validate_apply_inputs(req: &CasApplyReq) -> Result<(), Problem> {
+    if !matches!(
+        req.conflict_policy.as_str(),
+        "fail" | "overwrite" | "keep_both"
+    ) {
+        return Err(problem(
+            "invalid_params",
+            "conflict_policy must be `fail`, `overwrite`, or `keep_both`",
+        ));
+    }
+    let mut all_paths: BTreeMap<String, ()> = BTreeMap::new();
+    let mut dirs: HashSet<String> = HashSet::new();
+    for file in &req.files {
+        let parts = split_transfer_path(&file.path)?;
+        let canonical = parts.join("/");
+        if !is_hex64(&file.sha256) {
+            return Err(problem("invalid_params", "file sha256 must be 64 hex"));
+        }
+        if let Some(base) = &file.base_sha256
+            && !is_hex64(base)
+        {
+            return Err(problem("invalid_params", "base_sha256 must be 64 hex"));
+        }
+        if file.mode & 0o6000 != 0 {
+            return Err(problem("unsafe_mode", "set-id bits are refused"));
+        }
+        for digest in &file.chunks {
+            if !is_hex64(digest) {
+                return Err(problem("invalid_params", "chunk digest must be 64 hex"));
+            }
+        }
+        if all_paths.insert(canonical.clone(), ()).is_some() {
+            return Err(problem(
+                "invalid_params",
+                format!("duplicate path {canonical:?} in cas.apply"),
+            ));
+        }
+        for i in 1..parts.len() {
+            dirs.insert(parts[..i].join("/"));
+        }
+    }
+    for del in &req.deletes {
+        let parts = split_transfer_path(&del.path)?;
+        let canonical = parts.join("/");
+        if !is_hex64(&del.base_sha256) {
+            return Err(problem(
+                "invalid_params",
+                "delete base_sha256 must be 64 hex",
+            ));
+        }
+        if all_paths.insert(canonical.clone(), ()).is_some() {
+            return Err(problem(
+                "invalid_params",
+                format!("duplicate or conflicting path {canonical:?} in cas.apply"),
+            ));
+        }
+    }
+    for path in all_paths.keys() {
+        if dirs.contains(path) {
+            return Err(problem(
+                "invalid_params",
+                format!("path {path:?} collides with a parent directory"),
+            ));
+        }
+    }
+    check_case_collisions(all_paths.keys().map(String::as_str))
+}
+
+enum LiveEntry {
+    Missing,
+    Regular { sha256: String, mode: u32 },
+    Other(&'static str),
+}
+
+fn inspect_live_regular(root: &Root, path: &str) -> Result<LiveEntry, Problem> {
+    let parts = split_transfer_path(path)?;
+    let (parent, name) = match open_parent_nofollow(root, &parts, path, false) {
+        Ok(pair) => pair,
+        Err(err) if err.code == "not_found" => return Ok(LiveEntry::Missing),
+        Err(err) => return Err(err),
+    };
+    let stat = match fsys::lstat_at(&parent, &name) {
+        Ok(st) => st,
+        Err(e) if e.raw_os_error() == Some(libc::ENOENT) => return Ok(LiveEntry::Missing),
+        Err(e) => return Err(io_problem(&e, path)),
+    };
+    if !stat.is_file() {
+        return Ok(LiveEntry::Other(stat.kind()));
+    }
+    let (fd, opened_stat) =
+        match fsys::open_regular(&parent, &name).map_err(|e| io_problem(&e, path))? {
+            Ok(pair) => pair,
+            Err(other) => return Ok(LiveEntry::Other(other.kind())),
+        };
+    let mut file = File::from(fd);
+    let (_, sha256) = hash_file(&mut file, path)?;
+    Ok(LiveEntry::Regular {
+        sha256,
+        mode: opened_stat.permissions() & 0o777,
+    })
+}
+
+fn ensure_chunks_present(store: &OwnedFd, file: &CasApplyFile) -> Result<(), Problem> {
+    for digest in &file.chunks {
+        let present = match open_shard(store, digest, false)? {
+            Some(shard_fd) => fsys::lstat_at(&shard_fd, digest)
+                .map(|st| st.is_file())
+                .unwrap_or(false),
+            None => false,
+        };
+        if !present {
+            return Err(problem(
+                "missing_chunk",
+                format!("chunk {digest} is not in the guest CAS cache"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn assemble_file(
+    root: &Root,
+    store: &OwnedFd,
+    spec: &CasApplyFile,
+    conflict_copy: bool,
+) -> Result<(), Problem> {
+    let parts = split_transfer_path(&spec.path)?;
+    let (parent, raw_name) = open_parent_nofollow(root, &parts, &spec.path, true)?;
+    let target_name = if conflict_copy {
+        format!("{raw_name}.sw-conflict-{}", &spec.sha256[..8])
+    } else {
+        raw_name
+    };
+    if let Ok(existing) = fsys::lstat_at(&parent, &target_name)
+        && !existing.is_file()
+    {
+        return Err(problem(
+            "not_regular",
+            format!("target {target_name:?} is a {}", existing.kind()),
+        ));
+    }
+    let temp = next_temp_name();
+    let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW;
+    let fd = fsys::openat(&parent, &temp, flags, 0o600).map_err(|e| io_problem(&e, &spec.path))?;
+    let mut out = File::from(fd);
+    let mut whole = Sha256::new();
+    let mut total_size = 0u64;
+    let mut buf = vec![0u8; 64 * 1024];
+
+    for digest in &spec.chunks {
+        let Some(shard_fd) = open_shard(store, digest, false)? else {
+            drop(out);
+            let _ = fsys::unlinkat(&parent, &temp);
+            return Err(problem("missing_chunk", format!("chunk {digest} missing")));
+        };
+        let (chunk_fd, _) =
+            match fsys::open_regular(&shard_fd, digest).map_err(|e| io_problem(&e, digest))? {
+                Ok(pair) => pair,
+                Err(_) => {
+                    drop(out);
+                    let _ = fsys::unlinkat(&parent, &temp);
+                    return Err(problem("missing_chunk", format!("chunk {digest} invalid")));
+                }
+            };
+        let mut chunk_file = File::from(chunk_fd);
+        let mut chunk_hasher = Sha256::new();
+        loop {
+            let n = chunk_file.read(&mut buf).map_err(|e| {
+                let _ = fsys::unlinkat(&parent, &temp);
+                io_problem(&e, digest)
+            })?;
+            if n == 0 {
+                break;
+            }
+            chunk_hasher.update(&buf[..n]);
+            whole.update(&buf[..n]);
+            total_size = total_size.saturating_add(n as u64);
+            if let Err(e) = out.write_all(&buf[..n]) {
+                drop(out);
+                let _ = fsys::unlinkat(&parent, &temp);
+                return Err(io_problem(&e, &spec.path));
+            }
+        }
+        if hex_digest(&chunk_hasher.finish()) != *digest {
+            drop(out);
+            let _ = fsys::unlinkat(&parent, &temp);
+            return Err(problem(
+                "digest_mismatch",
+                format!("corrupted CAS chunk {digest}"),
+            ));
+        }
+    }
+
+    if total_size != spec.size || hex_digest(&whole.finish()) != spec.sha256 {
+        drop(out);
+        let _ = fsys::unlinkat(&parent, &temp);
+        return Err(problem(
+            "digest_mismatch",
+            format!("{}: assembled file digest or size mismatch", spec.path),
+        ));
+    }
+    let final_mode = match spec.mode & 0o777 {
+        0 => 0o644,
+        m => m,
+    };
+    if let Err(e) = out
+        .set_permissions(std::fs::Permissions::from_mode(final_mode))
+        .and_then(|()| out.sync_all())
+    {
+        drop(out);
+        let _ = fsys::unlinkat(&parent, &temp);
+        return Err(io_problem(&e, &spec.path));
+    }
+    drop(out);
+    if let Err(e) = fsys::renameat(&parent, &temp, &target_name) {
+        let _ = fsys::unlinkat(&parent, &temp);
+        return Err(io_problem(&e, &spec.path));
+    }
+    sync_dir(&parent, &spec.path)
+}
+
+fn delete_verified(root: &Root, del: &CasDeleteEntry, overwrite: bool) -> Result<bool, Problem> {
+    let parts = split_transfer_path(&del.path)?;
+    let (parent, name) = match open_parent_nofollow(root, &parts, &del.path, false) {
+        Ok(pair) => pair,
+        Err(err) if err.code == "not_found" => return Ok(false),
+        Err(err) => return Err(err),
+    };
+    let stat = match fsys::lstat_at(&parent, &name) {
+        Ok(st) => st,
+        Err(e) if e.raw_os_error() == Some(libc::ENOENT) => return Ok(false),
+        Err(e) => return Err(io_problem(&e, &del.path)),
+    };
+    if !stat.is_file() {
+        return Err(problem(
+            "not_regular",
+            format!("{}: refusing to delete {}", del.path, stat.kind()),
+        ));
+    }
+    if !overwrite {
+        let (fd, _) =
+            match fsys::open_regular(&parent, &name).map_err(|e| io_problem(&e, &del.path))? {
+                Ok(pair) => pair,
+                Err(other) => {
+                    return Err(problem(
+                        "not_regular",
+                        format!("{}: changed into {}", del.path, other.kind()),
+                    ));
+                }
+            };
+        let mut file = File::from(fd);
+        let (_, live_sha) = hash_file(&mut file, &del.path)?;
+        if live_sha != del.base_sha256 {
+            return Err(problem(
+                "conflict",
+                format!("{}: target changed before deletion", del.path),
+            ));
+        }
+    }
+    fsys::unlinkat(&parent, &name).map_err(|e| io_problem(&e, &del.path))?;
+    sync_dir(&parent, &del.path)?;
+    Ok(true)
+}
+
+pub(crate) fn apply(home: &str, req: &CasApplyReq) -> Result<CasApplyResp, Problem> {
+    validate_apply_inputs(req)?;
+    let root = path_guard::open_root(home, &req.root)?;
+    let store = open_cas_store(home)?;
+    let overwrite = req.conflict_policy == "overwrite";
+    let keep_both = req.conflict_policy == "keep_both";
+
+    let mut actions = Vec::with_capacity(req.files.len());
+    let mut conflicts = Vec::new();
+    let mut unchanged = 0u32;
+
+    for file in &req.files {
+        let desired_mode = match file.mode & 0o777 {
+            0 => 0o644,
+            m => m,
+        };
+        match inspect_live_regular(&root, &file.path)? {
+            LiveEntry::Missing => {
+                ensure_chunks_present(&store, file)?;
+                actions.push(FileAction::Write {
+                    conflict_copy: false,
+                });
+            }
+            LiveEntry::Other(kind) => {
+                conflicts.push(CasConflict {
+                    path: file.path.clone(),
+                    reason: format!("not_regular:{kind}"),
+                    target_sha256: None,
+                });
+                actions.push(FileAction::Unchanged);
+            }
+            LiveEntry::Regular {
+                sha256: live_sha,
+                mode: live_mode,
+            } => {
+                if live_sha == file.sha256 && live_mode == desired_mode {
+                    unchanged = unchanged.saturating_add(1);
+                    actions.push(FileAction::Unchanged);
+                    continue;
+                }
+                let is_conflict = if overwrite {
+                    false
+                } else {
+                    match &file.base_sha256 {
+                        None => true,
+                        Some(base) => *base != live_sha,
+                    }
+                };
+                if is_conflict {
+                    let reason = if file.base_sha256.is_none() {
+                        "target_exists"
+                    } else {
+                        "target_modified"
+                    };
+                    conflicts.push(CasConflict {
+                        path: file.path.clone(),
+                        reason: reason.to_owned(),
+                        target_sha256: Some(live_sha),
+                    });
+                    if keep_both {
+                        ensure_chunks_present(&store, file)?;
+                        actions.push(FileAction::Write {
+                            conflict_copy: true,
+                        });
+                    } else {
+                        actions.push(FileAction::Unchanged);
+                    }
+                } else {
+                    ensure_chunks_present(&store, file)?;
+                    actions.push(FileAction::Write {
+                        conflict_copy: false,
+                    });
+                }
+            }
+        }
+    }
+
+    let mut runnable_deletes = Vec::new();
+    for del in &req.deletes {
+        match inspect_live_regular(&root, &del.path)? {
+            LiveEntry::Missing => {}
+            LiveEntry::Other(kind) => {
+                conflicts.push(CasConflict {
+                    path: del.path.clone(),
+                    reason: format!("delete_not_regular:{kind}"),
+                    target_sha256: None,
+                });
+            }
+            LiveEntry::Regular {
+                sha256: live_sha, ..
+            } => {
+                if !overwrite && live_sha != del.base_sha256 {
+                    conflicts.push(CasConflict {
+                        path: del.path.clone(),
+                        reason: "delete_modified".to_owned(),
+                        target_sha256: Some(live_sha),
+                    });
+                } else {
+                    runnable_deletes.push(del);
+                }
+            }
+        }
+    }
+
+    if !conflicts.is_empty() && req.conflict_policy == "fail" {
+        return Ok(CasApplyResp {
+            applied: false,
+            written: 0,
+            unchanged,
+            deleted: 0,
+            conflicts,
+        });
+    }
+
+    let mut written = 0u32;
+    for (file, action) in req.files.iter().zip(actions) {
+        if let FileAction::Write { conflict_copy } = action {
+            assemble_file(&root, &store, file, conflict_copy)?;
+            written = written.saturating_add(1);
+        }
+    }
+    let mut deleted = 0u32;
+    for del in runnable_deletes {
+        if delete_verified(&root, del, overwrite)? {
+            deleted = deleted.saturating_add(1);
+        }
+    }
+
+    Ok(CasApplyResp {
+        applied: true,
+        written,
+        unchanged,
+        deleted,
+        conflicts,
+    })
+}
