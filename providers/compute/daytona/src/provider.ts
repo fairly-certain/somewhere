@@ -14,6 +14,8 @@ import {
   buildForgeMetadata,
   buildGuestRunCommand,
   checkApiReadiness,
+  createBrokerStreamFileTransfer,
+  createExecFallbackFileTransfer,
   DEFAULT_EXEC_SEMAPHORE_WAIT_MS,
   DEFAULT_GUEST_EXEC_PROBE_TIMEOUT_SECONDS,
   DEFAULT_GUEST_EXEC_READY_POLL_MS,
@@ -28,7 +30,9 @@ import {
   fetchOperationState,
   fetchWithEtag,
   shouldUseOperationsLedger,
+  type FileTransfer,
   type OperationsLedgerOptions,
+  TransferReply,
   cleanMetadata,
   FoundResult,
   inferResidencyFromRegion,
@@ -331,6 +335,7 @@ const TOOLBOX_NOT_RUNNING = /\bnot\s+(?:running|started|ready)\b|\bis\s+(?:stopp
 
 class DaytonaInstance implements ComputeInstance {
   readonly defaultTtlSeconds: number;
+  readonly fileTransfer: FileTransfer;
   private readonly defaultMemMiB: number;
   private readonly defaultSize: DaytonaSize;
   private readonly pollIntervalMs: number;
@@ -385,6 +390,40 @@ class DaytonaInstance implements ComputeInstance {
       isGone: (sb) => isDestroyedState(sb.state),
       accept: (sb) => this.isOwnedSandbox(sb),
       nameLabel: NAME_LABEL,
+    });
+    const clock = { now: () => new Date() };
+    const execFallback = createExecFallbackFileTransfer({
+      instance: this,
+      instanceId: this.instanceId,
+      clock,
+    });
+    this.fileTransfer = createBrokerStreamFileTransfer({
+      provider: "daytona",
+      net: this.net,
+      fallback: execFallback,
+      clock,
+      resolveEndpoint: async (cx, machine, cleanPath) => {
+        const sandboxes = (await this.listSandboxes(cx.signal)).sandboxes;
+        const found = sandboxes.find((sb) => sandboxForgeName(sb) === machine || sb.id === machine);
+        if (!found) {
+          throw new Refusal(Reason.SW_PROVIDER_TARGET_ABSENT, `the instance lists no sandbox ${machine}`)
+            .withAction("exec")
+            .withResource(machine);
+        }
+        const state = mapDaytonaState(found.state);
+        if (state.kind !== "running") return TransferReply.notRunning(state);
+        const dest = selectToolboxDestination(found, this.config.region);
+        const encoded = encodeURIComponent(cleanPath);
+        const idEnc = encodeURIComponent(found.id);
+        return TransferReply.ok({
+          destination: dest,
+          generation: `${found.id}:${sandboxToResource(found, this.defaultMemMiB).generation}`,
+          downloadPath: `/${idEnc}/files/download?path=${encoded}`,
+          uploadPath: `/${idEnc}/files/upload?path=${encoded}`,
+          uploadMethod: "POST",
+          multipartField: "file",
+        });
+      },
     });
   }
 
@@ -1800,6 +1839,7 @@ export function createDaytonaProvider(
       ],
       ready: ["api"],
       economics: true,
+      fileTransfer: true,
       sealed: { pointers: ["/capture"], pattern: "^[a-z0-9][a-z0-9-]{0,62}$" },
       inFlight: 4,
     },

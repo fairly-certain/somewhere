@@ -13,6 +13,7 @@ import {
   admitVerb,
   buildForgeMetadata,
   buildGuestRunCommand,
+  createExecFallbackFileTransfer,
   DEFAULT_EXEC_SEMAPHORE_WAIT_MS,
   DEFAULT_GUEST_EXEC_PROBE_TIMEOUT_SECONDS,
   DEFAULT_GUEST_EXEC_READY_POLL_MS,
@@ -25,6 +26,7 @@ import {
   fetchOperationState,
   fetchWithEtag,
   shouldUseOperationsLedger,
+  type FileTransfer,
   type OperationsLedgerOptions,
   cleanMetadata,
   FoundResult,
@@ -267,6 +269,7 @@ function extractModalWorkspaceId(baseUrl: string): string | undefined {
 }
 
 class ModalInstance implements ComputeInstance {
+  readonly fileTransfer: FileTransfer;
   readonly defaultTtlSeconds: number;
   private readonly defaultSize: ModalSize;
   private readonly defaultMemMiB: number;
@@ -301,6 +304,11 @@ class ModalInstance implements ComputeInstance {
     this.guestExecReadyPollMs = runtimeOptions?.guestExecReadyPollMs ?? DEFAULT_GUEST_EXEC_READY_POLL_MS;
     this.guestExecProbeTimeoutSeconds =
       runtimeOptions?.guestExecProbeTimeoutSeconds ?? DEFAULT_GUEST_EXEC_PROBE_TIMEOUT_SECONDS;
+    this.fileTransfer = createExecFallbackFileTransfer({
+      instance: this,
+      instanceId: this.instanceId,
+      clock: { now: () => new Date() },
+    });
   }
 
   async accountIdentity(_cx?: ReadContext): Promise<AccountIdentity | undefined> {
@@ -1240,6 +1248,7 @@ export function createModalProvider(options?: ModalProviderOptions): ComputeProv
       destinations: [{ kind: "https", name: DESTINATION, base, account: "MODAL_BRIDGE_TOKEN", credential: { kind: "bearer" } }],
       ready: ["api"],
       economics: true,
+      fileTransfer: true,
       sealed: { pointers: ["/capture"], pattern: "^[A-Za-z0-9._:-]{1,128}$" },
       inFlight: 4,
     },

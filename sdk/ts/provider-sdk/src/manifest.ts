@@ -329,6 +329,9 @@ export function buildManifest<TConfig, TInstance extends ComputeInstance>(
   if (describe.economics) {
     providerObj.economics = true;
   }
+  if (describe.fileTransfer) {
+    providerObj.file_transfer = true;
+  }
 
   const manifest: Record<string, JsonValue> = {
     bundle: pkg.bundle,

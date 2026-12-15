@@ -33,6 +33,9 @@ import {
   deriveAccountScope,
 } from "./ownership.ts";
 import {
+  MAX_FRAME_SAFE_TRANSFER_CHUNK_BYTES,
+} from "./file-transfer.ts";
+import {
   allocationReceiptToWire,
   captureReceiptToWire,
   doneToKernelReceipt,
@@ -50,6 +53,7 @@ import {
   type Constraints,
   type DaemonIdentity,
   type EffectContext,
+  type FileTransferReply,
   type Found,
   type InventoryQuery,
   type LookupContext,
@@ -149,6 +153,21 @@ function requireString(obj: Record<string, unknown>, key: string): string {
     throw protocolError(`the request's ${key} must be a string`);
   }
   return v;
+}
+
+function encodeTransferReply<T, W>(reply: FileTransferReply<T>, map: (value: T) => W): Record<string, unknown> {
+  if (reply.kind === "not_running") {
+    return { NotRunning: machineStateWord(reply.state) };
+  }
+  return { Ok: map(reply.value) };
+}
+
+function requireNonNegativeInt(obj: Record<string, unknown>, key: string): number {
+  const value = obj[key];
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 0) {
+    throw protocolError(`the request's ${key} must be a non-negative integer`);
+  }
+  return value;
 }
 
 function parseAttempt(raw: unknown): Attempt {
@@ -622,7 +641,7 @@ export class Protocol2Server<TConfig, TInstance extends ComputeInstance> {
         });
     }
     this.instances.set(id, configured);
-    return {};
+    return instance.fileTransfer ? { file_transfer: instance.fileTransfer.capabilities() } : {};
   }
 
   private async resolveAccountScope(
@@ -1315,6 +1334,105 @@ export class Protocol2Server<TConfig, TInstance extends ComputeInstance> {
           machine,
           port,
         );
+      }
+
+      case "transfer.stat": {
+        if (!instance.fileTransfer) throw missing("file_transfer");
+        const op = parseOp(params.op, signal);
+        const req = asObject(params.request, "request");
+        const reply = await instance.fileTransfer.statFile(op, {
+          machine: requireString(req, "machine"),
+          path: requireString(req, "path"),
+        });
+        return encodeTransferReply(reply, (v) => ({
+          exists: v.exists,
+          kind: v.kind ?? null,
+          size: v.size,
+          sha256: v.sha256 ?? null,
+          mode: v.mode ?? null,
+        }));
+      }
+
+      case "transfer.download_range": {
+        if (!instance.fileTransfer) throw missing("file_transfer");
+        const op = parseOp(params.op, signal);
+        const req = asObject(params.request, "request");
+        const length = requireNonNegativeInt(req, "length");
+        if (length > MAX_FRAME_SAFE_TRANSFER_CHUNK_BYTES) {
+          throw new Refusal(
+            Reason.SW_TRANSFER_UNSUPPORTED,
+            `download_range length ${length} exceeds frame-safe ${MAX_FRAME_SAFE_TRANSFER_CHUNK_BYTES}-byte limit`,
+          );
+        }
+        const reply = await instance.fileTransfer.downloadRange(op, {
+          machine: requireString(req, "machine"),
+          path: requireString(req, "path"),
+          offset: requireNonNegativeInt(req, "offset"),
+          length,
+        });
+        return encodeTransferReply(reply, (v) => ({
+          data: Buffer.from(v.data).toString("base64"),
+          offset: v.offset,
+          total_size: v.total_size,
+          eof: v.eof,
+          chunk_sha256: v.chunk_sha256,
+        }));
+      }
+
+      case "transfer.stage_write_range": {
+        if (!instance.fileTransfer) throw missing("file_transfer");
+        const op = parseOp(params.op, signal);
+        const req = asObject(params.request, "request");
+        const dataB64 = requireString(req, "data");
+        const raw = new Uint8Array(Buffer.from(dataB64, "base64"));
+        if (raw.byteLength > MAX_FRAME_SAFE_TRANSFER_CHUNK_BYTES) {
+          throw new Refusal(
+            Reason.SW_TRANSFER_UNSUPPORTED,
+            `stage_write_range data ${raw.byteLength} exceeds frame-safe ${MAX_FRAME_SAFE_TRANSFER_CHUNK_BYTES}-byte limit`,
+          );
+        }
+        const reply = await instance.fileTransfer.stageWriteRange(op, {
+          machine: requireString(req, "machine"),
+          stage_id: requireString(req, "stage_id"),
+          path: requireString(req, "path"),
+          offset: requireNonNegativeInt(req, "offset"),
+          data: raw,
+        });
+        return encodeTransferReply(reply, (v) => ({
+          bytes_written: v.bytes_written,
+          chunk_sha256: v.chunk_sha256,
+        }));
+      }
+
+      case "transfer.commit_staged": {
+        if (!instance.fileTransfer) throw missing("file_transfer");
+        const op = parseOp(params.op, signal);
+        const req = asObject(params.request, "request");
+        const reply = await instance.fileTransfer.commitStagedFile(op, {
+          machine: requireString(req, "machine"),
+          stage_id: requireString(req, "stage_id"),
+          path: requireString(req, "path"),
+          expected_size: requireNonNegativeInt(req, "expected_size"),
+          expected_sha256: requireString(req, "expected_sha256"),
+          mode: requireNonNegativeInt(req, "mode"),
+        });
+        return encodeTransferReply(reply, (v) => ({
+          size: v.size,
+          sha256: v.sha256,
+          mode: v.mode,
+        }));
+      }
+
+      case "transfer.abort_staged": {
+        if (!instance.fileTransfer) throw missing("file_transfer");
+        const op = parseOp(params.op, signal);
+        const req = asObject(params.request, "request");
+        const reply = await instance.fileTransfer.abortStagedFile(op, {
+          machine: requireString(req, "machine"),
+          stage_id: requireString(req, "stage_id"),
+          path: requireString(req, "path"),
+        });
+        return encodeTransferReply(reply, () => null);
       }
 
       default:

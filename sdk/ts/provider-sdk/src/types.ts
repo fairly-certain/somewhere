@@ -750,10 +750,118 @@ export interface DescribeSpec {
   ready?: string[];
   /** Declare `true` when the instance implements `economics(cx)` (`economics.observe`). */
   economics?: boolean;
+  /** Declare `true` when the instance exposes `fileTransfer` (`transfer.*` RPCs). */
+  fileTransfer?: boolean;
   sealed?: Sealed;
   inFlight?: number;
   resources?: Resources;
   platforms?: string[];
+}
+
+export type NetworkScope = "local_only" | "existing_control_only" | "approved_network";
+
+export interface TransferCapabilities {
+  read_range: boolean;
+  write_range: boolean;
+  immutable_read: boolean;
+  source_digest: boolean;
+  staging: boolean;
+  atomic_file_replace: boolean;
+  atomic_tree_swap: boolean;
+  conditional_commit: boolean;
+  durable_resume: boolean;
+  guest_companion: boolean;
+  binary_stream: boolean;
+  sparse_extents: boolean;
+  max_request_bytes: number;
+  max_response_bytes: number;
+  max_parallel: number;
+  network_scope: NetworkScope;
+}
+
+export type TransferEntryKind = "regular" | "directory" | "other";
+
+export type FileTransferReply<T> =
+  | { kind: "ok"; value: T }
+  | { kind: "not_running"; state: MachineState };
+
+export const TransferReply = {
+  ok: <T>(value: T): FileTransferReply<T> => ({ kind: "ok", value }),
+  notRunning: <T = never>(state: MachineState): FileTransferReply<T> => ({
+    kind: "not_running",
+    state,
+  }),
+};
+
+export interface TransferStatRequest {
+  machine: string;
+  path: string;
+}
+
+export interface TransferStatReply {
+  exists: boolean;
+  kind?: TransferEntryKind;
+  size: number;
+  sha256?: string;
+  mode?: number;
+}
+
+export interface DownloadRangeRequest {
+  machine: string;
+  path: string;
+  offset: number;
+  length: number;
+}
+
+export interface DownloadRangeReply {
+  data: Uint8Array;
+  offset: number;
+  total_size: number;
+  eof: boolean;
+  chunk_sha256: string;
+}
+
+export interface StageWriteRequest {
+  machine: string;
+  stage_id: string;
+  path: string;
+  offset: number;
+  data: Uint8Array;
+}
+
+export interface StageWriteReply {
+  bytes_written: number;
+  chunk_sha256: string;
+}
+
+export interface CommitStagedRequest {
+  machine: string;
+  stage_id: string;
+  path: string;
+  expected_size: number;
+  expected_sha256: string;
+  mode: number;
+}
+
+export interface CommitStagedReply {
+  size: number;
+  sha256: string;
+  mode: number;
+}
+
+export interface AbortStagedRequest {
+  machine: string;
+  stage_id: string;
+  path: string;
+}
+
+export interface FileTransfer {
+  capabilities(): TransferCapabilities;
+  statFile(cx: EffectContext, request: TransferStatRequest): Promise<FileTransferReply<TransferStatReply>>;
+  downloadRange(cx: EffectContext, request: DownloadRangeRequest): Promise<FileTransferReply<DownloadRangeReply>>;
+  stageWriteRange(cx: EffectContext, request: StageWriteRequest): Promise<FileTransferReply<StageWriteReply>>;
+  commitStagedFile(cx: EffectContext, request: CommitStagedRequest): Promise<FileTransferReply<CommitStagedReply>>;
+  abortStagedFile(cx: EffectContext, request: AbortStagedRequest): Promise<FileTransferReply<void>>;
 }
 
 export interface PreviewAccess {
@@ -807,6 +915,8 @@ export interface ComputeInstance {
   checkReady?(step: string): Promise<ReadinessReading>;
   economics?(cx: ReadContext): Promise<ProviderEconomics>;
   preview?(cx: ReadContext, machine: string, port: number): Promise<PreviewAccess>;
+  /** Optional verified file transfer adapter (`transfer.*` Protocol 2 RPCs). */
+  readonly fileTransfer?: FileTransfer;
   /**
    * Optional account identity resolver used by `Protocol2Server` to derive and cache
    * a non-secret `account_scope` (`sha256("${kind}:${accountId}")`), attached automatically

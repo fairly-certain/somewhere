@@ -12,6 +12,8 @@ import {
   buildGuestRunCommand,
   checkApiReadiness,
   constraintsRefuse,
+  createBrokerStreamFileTransfer,
+  createExecFallbackFileTransfer,
   DEFAULT_EXEC_SEMAPHORE_WAIT_MS,
   DEFAULT_GUEST_EXEC_PROBE_TIMEOUT_SECONDS,
   DEFAULT_GUEST_EXEC_READY_POLL_MS,
@@ -26,7 +28,9 @@ import {
   fetchOperationState,
   fetchWithEtag,
   shouldUseOperationsLedger,
+  type FileTransfer,
   type OperationsLedgerOptions,
+  TransferReply,
   cleanMetadata,
   SW_META_INSTANCE,
   FoundResult,
@@ -330,6 +334,7 @@ function sandboxToResource(
 }
 
 class E2bInstance implements ComputeInstance {
+  readonly fileTransfer: FileTransfer;
   readonly defaultTtlSeconds: number;
   private readonly envdTokens = new Map<string, string>();
   private readonly trafficTokens = new Map<string, string>();
@@ -426,6 +431,45 @@ class E2bInstance implements ComputeInstance {
         });
         this.rememberToken(sb);
         return sb;
+      },
+    });
+    const clock = { now: () => new Date() };
+    const execFallback = createExecFallbackFileTransfer({
+      instance: this,
+      instanceId: this.instanceId,
+      clock,
+    });
+    this.fileTransfer = createBrokerStreamFileTransfer({
+      provider: "e2b",
+      net: this.net,
+      fallback: execFallback,
+      clock,
+      resolveEndpoint: async (cx, machine, cleanPath) => {
+        const listed = await this.listSandboxes(cx.signal);
+        const found = listed.sandboxes.find((sb) => sandboxForgeName(sb) === machine || sb.sandboxID === machine);
+        if (!found) {
+          throw new Refusal(Reason.SW_PROVIDER_TARGET_ABSENT, `the instance lists no sandbox ${machine}`)
+            .withAction("exec")
+            .withResource(machine);
+        }
+        const state = mapE2bState(found.state);
+        if (state.kind !== "running") return TransferReply.notRunning(state);
+        this.rememberToken(found);
+        const token = found.envdAccessToken ?? this.envdTokens.get(found.sandboxID);
+        const encoded = encodeURIComponent(cleanPath);
+        return TransferReply.ok({
+          destination: DEST_ENVD,
+          generation: `${found.sandboxID}:${this.toResource(found).generation}`,
+          downloadPath: `/files?path=${encoded}`,
+          uploadPath: `/files?path=${encoded}`,
+          uploadMethod: "POST",
+          multipartField: "file",
+          headers: {
+            "E2b-Sandbox-Id": found.sandboxID,
+            "E2b-Sandbox-Port": ENVD_PORT,
+            ...(token ? { "X-Access-Token": token } : {}),
+          },
+        });
       },
     });
   }
@@ -1555,6 +1599,7 @@ export function createE2bProvider(options?: E2bProviderOptions): ComputeProvider
       ],
       ready: ["api"],
       economics: true,
+      fileTransfer: true,
       sealed: { pointers: ["/capture"], pattern: "^[A-Za-z0-9._:-]{1,128}$" },
       inFlight: 4,
     },

@@ -15,6 +15,7 @@ import {
   buildGuestRunCommand,
   buildStagedStdinRunCommand,
   checkApiReadiness,
+  createExecFallbackFileTransfer,
   DEFAULT_DETACHED_POLL_INTERVAL_MS,
   DEFAULT_EXEC_SEMAPHORE_WAIT_MS,
   DEFAULT_GUEST_EXEC_PROBE_TIMEOUT_SECONDS,
@@ -30,6 +31,7 @@ import {
   fetchOperationState,
   fetchWithEtag,
   shouldUseOperationsLedger,
+  type FileTransfer,
   type OperationsLedgerOptions,
   cleanMetadata,
   SW_META_INSTANCE,
@@ -394,6 +396,7 @@ function isReplayed(res: HttpResponse): boolean {
 
 class BoatInstance implements ComputeInstance {
   readonly defaultTtlSeconds: number;
+  readonly fileTransfer: FileTransfer;
   private readonly defaultMemMiB: number;
   private readonly guestExecReadyTimeoutMs: number;
   private readonly guestExecReadyPollMs: number;
@@ -435,6 +438,11 @@ class BoatInstance implements ComputeInstance {
     }
     this.deleteSettleTimeoutMs = runtimeOptions?.deleteSettleTimeoutMs ?? DELETE_SETTLE_TIMEOUT_MS;
     this.deleteSettlePollMs = runtimeOptions?.deleteSettlePollMs ?? DELETE_SETTLE_POLL_MS;
+    this.fileTransfer = createExecFallbackFileTransfer({
+      instance: this,
+      instanceId: this.instanceId,
+      clock: this.clock ?? { now: () => new Date() },
+    });
   }
 
   async accountIdentity(cx: ReadContext): Promise<AccountIdentity | undefined> {
@@ -1945,6 +1953,7 @@ export function createBoatProvider(options?: BoatProviderOptions): ComputeProvid
       destinations: [{ kind: "https", name: DESTINATION, base, account: "BOAT_API_KEY", credential: { kind: "bearer" } }],
       ready: ["api"],
       economics: true,
+      fileTransfer: true,
       sealed: { pointers: ["/name"], pattern: "^[a-z0-9][a-z0-9-]{0,62}$" },
       inFlight: 4,
     },

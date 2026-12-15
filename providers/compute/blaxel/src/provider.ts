@@ -16,6 +16,8 @@ import {
   cleanMetadata,
   collectCursorPages,
   constraintsRefuse,
+  createBrokerStreamFileTransfer,
+  createExecFallbackFileTransfer,
   DEFAULT_EXEC_SEMAPHORE_WAIT_MS,
   DEFAULT_GUEST_EXEC_PROBE_TIMEOUT_SECONDS,
   DEFAULT_GUEST_EXEC_READY_POLL_MS,
@@ -52,6 +54,8 @@ import {
   shouldUseOperationsLedger,
   sleepAbortable,
   State,
+  TransferReply,
+  type FileTransfer,
   SW_META_INSTANCE,
   unscopeCaptureOrRefuse,
   validateCloudBaseUrl,
@@ -402,6 +406,7 @@ function classifyBlaxelSnapshotStatus(raw?: string): "ready" | "pending" | "fail
 }
 
 class BlaxelInstance implements ComputeInstance {
+  readonly fileTransfer: FileTransfer;
   private readonly workspace: string;
   private readonly operationsLedgerEnabled: boolean;
   private readonly execGuard: ExecConcurrencyGuard;
@@ -480,6 +485,42 @@ class BlaxelInstance implements ComputeInstance {
           });
         }
         return this.parseSandbox(res, "inventory", sandboxName, false);
+      },
+    });
+    const clock = { now: () => new Date() };
+    const execFallback = createExecFallbackFileTransfer({
+      instance: this,
+      instanceId: this.instanceId,
+      clock,
+    });
+    this.fileTransfer = createBrokerStreamFileTransfer({
+      provider: "blaxel",
+      net: this.net,
+      fallback: execFallback,
+      clock,
+      resolveEndpoint: async (cx, machine, cleanPath) => {
+        const page = await this.list(
+          { instance: this.instanceId, clock: { now: () => new Date(), isManual: () => false }, signal: cx.signal },
+          { names: [machine] },
+        );
+        const found = page.resources.find((r) => r.name === machine || r.id === machine);
+        if (!found) {
+          throw new Refusal(Reason.SW_PROVIDER_TARGET_ABSENT, `the instance lists no sandbox ${machine}`)
+            .withAction("exec")
+            .withResource(machine);
+        }
+        if (found.state.kind !== "running") return TransferReply.notRunning(found.state);
+        const remotePath = cleanPath.startsWith("/") ? cleanPath.slice(1) : cleanPath;
+        const encoded = remotePath.split("/").map(encodeURIComponent).join("/");
+        const base = `/${encodeURIComponent(this.workspace)}/sandboxes/${encodeURIComponent(found.id)}/filesystem/${encoded}`;
+        return TransferReply.ok({
+          destination: DEST_BLAXEL_RUN,
+          generation: `${found.id}:${found.generation}`,
+          downloadPath: base,
+          uploadPath: base,
+          uploadMethod: "PUT",
+          headers: this.workspaceHeaders(),
+        });
       },
     });
   }
@@ -2587,6 +2628,7 @@ export function createBlaxelProvider(
       ],
       ready: ["api"],
       economics: true,
+      fileTransfer: true,
       sealed: { pointers: ["/capture"], pattern: "^[A-Za-z0-9._:-]{1,128}$" },
       inFlight: 4,
     },

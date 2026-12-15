@@ -11,11 +11,13 @@ import {
   buildForgeMetadata,
   buildGuestRunCommand,
   checkApiReadiness,
+  createExecFallbackFileTransfer,
   defaultLookupByAttempt,
   defineComputeProvider,
   fetchOperationState,
   fetchWithEtag,
   shouldUseOperationsLedger,
+  type FileTransfer,
   type OperationsLedgerOptions,
   SW_META_ATTEMPT,
   cleanMetadata,
@@ -184,6 +186,7 @@ function sandboxToResource(sb: VercelSandboxRecord, defaultMemMiB: number, addre
 
 class VercelInstance implements ComputeInstance {
   readonly defaultTtlSeconds: number;
+  readonly fileTransfer: FileTransfer;
   private readonly defaultVcpus: number;
   private readonly defaultMemMiB: number;
   private readonly routesByName = new Map<string, VercelRoute[]>();
@@ -202,6 +205,11 @@ class VercelInstance implements ComputeInstance {
     this.defaultVcpus = config.vcpus ?? 2;
     this.defaultMemMiB = this.defaultVcpus * 2048;
     this.defaultTtlSeconds = Math.max(10, Math.round((config.timeout_ms ?? DEFAULT_TTL_SECONDS * 1000) / 1000));
+    this.fileTransfer = createExecFallbackFileTransfer({
+      instance: this,
+      instanceId: this.instanceId,
+      clock: { now: () => new Date() },
+    });
   }
 
   async accountIdentity(_cx?: ReadContext): Promise<AccountIdentity | undefined> {
@@ -1306,6 +1314,7 @@ export function createVercelProvider(options?: VercelProviderOptions): ComputePr
       destinations: [{ kind: "https", name: DESTINATION, base, account: "VERCEL_TOKEN", credential: { kind: "bearer" } }],
       ready: ["api"],
       economics: true,
+      fileTransfer: true,
       sealed: { pointers: ["/capture"], pattern: "^[A-Za-z0-9._:-]{1,128}$" },
       inFlight: 4,
     },
