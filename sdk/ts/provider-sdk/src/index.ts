@@ -71,14 +71,21 @@ export {
   ForgeBrokerFetch,
   Net,
   NetError,
+  requestStreamOverBrokerSocket,
   sendOverBrokerSocket,
   stripCredentialHeaders,
   type BrokerFetchOptions,
+  type DownloadIntoOptions,
   type EtagHttpResult,
   type EtagRequestOptions,
   type HttpRequestOptions,
   type HttpResponse,
+  type StreamHttpResponse,
+  type StreamRequestOptions,
+  type StreamTransferResult,
   type UnixRpcSender,
+  type UploadFromOptions,
+  type WireTransferSpec,
 } from "./broker.ts";
 
 export {

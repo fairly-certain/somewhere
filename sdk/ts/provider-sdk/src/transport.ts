@@ -9,7 +9,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import type { Readable, Writable } from "node:stream";
 import { deriveAttemptKey, type JsonValue } from "./digest.ts";
-import { Net, NetError, type HttpResponse } from "./broker.ts";
+import { Net, NetError, type HttpResponse, type WireTransferSpec } from "./broker.ts";
 import {
   constraintsRefuse,
   protocolError,
@@ -675,7 +675,7 @@ export class Protocol2Server<TConfig, TInstance extends ComputeInstance> {
       body?: Uint8Array;
       timeoutMs: number;
       limit: number;
-      transfer: "in_memory" | { upload: string } | { download: string };
+      transfer: WireTransferSpec;
     },
   ): Promise<HttpResponse> {
     const wireReq: Record<string, unknown> = {
@@ -713,19 +713,49 @@ export class Protocol2Server<TConfig, TInstance extends ComputeInstance> {
     const ans = asObject(raw.answered, "deps.http answer");
     const status = typeof ans.status === "number" ? ans.status : 0;
     const headers = Array.isArray(ans.headers) ? (ans.headers as Array<[string, string]>) : [];
+    const inMemory = req.transfer === "in_memory";
     const chunks: Buffer[] = [];
+    let total = 0;
     if (typeof ans.body === "string" && ans.body.length > 0) {
-      chunks.push(Buffer.from(ans.body, "base64"));
+      const first = Buffer.from(ans.body, "base64");
+      total += first.byteLength;
+      if (inMemory && total > req.limit) {
+        throw new NetError(
+          "io",
+          "forged",
+          `the answer's body exceeded the ${req.limit}-byte limit`,
+          undefined,
+          true,
+          "body_limit",
+          req.limit,
+        );
+      }
+      chunks.push(first);
     }
     if (typeof ans.rest === "string" && ans.rest.length > 0) {
-      const handle = ans.rest;
+      const rest = ans.rest;
+      let partIndex = 1;
       while (true) {
         const part = asObject(
-          await this.callHost("deps.http.part", { handle }),
+          await this.callHost("deps.http.part", { rest, part: partIndex }),
           "deps.http.part",
         );
+        partIndex++;
         if (typeof part.body === "string" && part.body.length > 0) {
-          chunks.push(Buffer.from(part.body, "base64"));
+          const buf = Buffer.from(part.body, "base64");
+          total += buf.byteLength;
+          if (inMemory && total > req.limit) {
+            throw new NetError(
+              "io",
+              "forged",
+              `the answer's body exceeded the ${req.limit}-byte limit`,
+              undefined,
+              true,
+              "body_limit",
+              req.limit,
+            );
+          }
+          chunks.push(buf);
         }
         if (part.last === true) break;
       }

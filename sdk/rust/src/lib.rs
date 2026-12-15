@@ -11,6 +11,7 @@ mod adapt;
 mod describe;
 pub mod manifest;
 mod net;
+mod net_broker;
 pub mod network;
 pub mod roles;
 mod types;
@@ -23,6 +24,7 @@ pub use adapt::{factory, factory_with_exports};
 pub use describe::{Credential, Describe, Destination};
 pub use manifest::Package;
 pub use net::{Net, Request, UnixClient};
+pub use net_broker::StreamResponse;
 pub use network::{
     GuestRunner, NetworkDescribe, NetworkEstablishRequest, NetworkKind, NetworkLookupResult,
     NetworkReleaseRequest, NetworkRole, NetworkVerb, NetworkVerifyRequest, OwnedResource,

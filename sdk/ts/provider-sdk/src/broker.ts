@@ -6,7 +6,9 @@
  * - `createFetch(destination)` returns a standard Web `fetch`-compatible function routed
  *   exclusively through the Forge broker (ready for AlchemyJS and cloud SDK clients).
  */
+import { createHash } from "node:crypto";
 import http from "node:http";
+import type { Writable } from "node:stream";
 import { resolveJsonPointer } from "./digest.ts";
 import type { Destination } from "./types.ts";
 import { Reason, Refusal } from "./errors.ts";
@@ -108,6 +110,64 @@ export class NetError extends Error {
   }
 }
 
+export interface StreamRequestOptions {
+  method: string;
+  /** Path and query relative to the destination base, e.g. `/v1/files/download`. */
+  path: string;
+  headers?: Array<[string, string]> | Record<string, string>;
+  body?: Uint8Array | string | AsyncIterable<Uint8Array>;
+  /** Optional explicit Content-Length when streaming a known-size `AsyncIterable<Uint8Array>`. */
+  contentLength?: number;
+  /** Header/connect timeout in milliseconds (default 30_000). */
+  timeoutMs?: number;
+  /** Maximum idle gap between consecutive response chunks in milliseconds (default 60_000). */
+  idleTimeoutMs?: number;
+  /** Optional hard response byte ceiling (`NetError` with `code: "body_limit"` when exceeded). */
+  maxResponseBytes?: number;
+  signal?: AbortSignal;
+}
+
+export interface StreamHttpResponse {
+  readonly status: number;
+  readonly headers: Array<[string, string]>;
+  header(name: string): string | undefined;
+  /** Live backpressured response body stream. */
+  readonly body: AsyncIterable<Uint8Array>;
+  /** Total response body bytes yielded so far. */
+  bytesRead(): number;
+  /** Immediately destroys the underlying broker socket connection. */
+  abort(): void;
+}
+
+export interface DownloadIntoOptions extends StreamRequestOptions {
+  /** Optional lowercase/uppercase hex SHA-256 verified before returning. */
+  expectedSha256?: string;
+  /** When true and `sink` is a Node `Writable`, ends `sink` after flushing all chunks. */
+  endSink?: boolean;
+}
+
+export interface StreamTransferResult {
+  readonly status: number;
+  readonly headers: Array<[string, string]>;
+  header(name: string): string | undefined;
+  readonly bytes: number;
+  readonly sha256: string;
+}
+
+export interface UploadFromOptions extends Omit<StreamRequestOptions, "body" | "maxResponseBytes" | "idleTimeoutMs"> {
+  /** Streaming request payload (such as a `fs.ReadStream` or `AsyncIterable<Uint8Array>`). */
+  source: AsyncIterable<Uint8Array>;
+  /** Buffered response body limit in bytes (default 4 MiB). */
+  responseLimit?: number;
+}
+
+export type WireTransferSpec =
+  | "in_memory"
+  | { upload: string }
+  | { download: string }
+  | { upload_range: { handle: string; offset: number; len: number } }
+  | { download_bounded: { handle: string; max_bytes?: number; expected_sha256?: string } };
+
 export type UnixRpcSender = (request: {
   socket: string;
   method: string;
@@ -116,7 +176,7 @@ export type UnixRpcSender = (request: {
   body?: Uint8Array;
   timeoutMs: number;
   limit: number;
-  transfer: "in_memory" | { upload: string } | { download: string };
+  transfer: WireTransferSpec;
 }) => Promise<HttpResponse>;
 
 interface HttpsRule {
@@ -356,13 +416,28 @@ export async function sendOverBrokerSocket(
           return;
         }
         bytesSent = true;
-        const ok = req.write(chunk, (err) => {
+        let done = false;
+        const finishWrite = (err?: Error) => {
+          if (done) return;
+          done = true;
+          req.off("drain", onDrain);
+          req.off("close", onClose);
+          req.off("error", onErr);
           if (err) rejWrite(err);
+          else resWrite();
+        };
+        const onDrain = () => finishWrite();
+        const onClose = () => finishWrite();
+        const onErr = (err: Error) => finishWrite(err);
+        const ok = req.write(chunk, (err) => {
+          if (err) finishWrite(err);
         });
         if (ok) {
-          resWrite();
+          finishWrite();
         } else {
-          req.once("drain", resWrite);
+          req.once("drain", onDrain);
+          req.once("close", onClose);
+          req.once("error", onErr);
         }
       });
 
@@ -429,6 +504,390 @@ export async function sendOverBrokerSocket(
   });
 }
 
+function headerLookup(headers: Array<[string, string]>, name: string): string | undefined {
+  const lower = name.toLowerCase();
+  for (const [k, v] of headers) {
+    if (k.toLowerCase() === lower) return v;
+  }
+  return undefined;
+}
+
+/**
+ * Opens a streaming HTTP/1.1 exchange over the broker Unix domain socket without buffering
+ * the response body in memory. Preserves natural Node stream backpressure in both directions,
+ * enforces optional `maxResponseBytes` and `idleTimeoutMs`, and rejects truncated or revoked
+ * streams instead of returning silent EOF.
+ */
+export async function requestStreamOverBrokerSocket(
+  socketPath: string,
+  destination: string,
+  path: string,
+  opts: {
+    method: string;
+    headers: Array<[string, string]>;
+    body?: Uint8Array | AsyncIterable<Uint8Array>;
+    contentLength?: number;
+    timeoutMs: number;
+    idleTimeoutMs?: number;
+    maxResponseBytes?: number;
+    signal?: AbortSignal;
+  },
+): Promise<StreamHttpResponse> {
+  if (opts.signal?.aborted) {
+    throw new NetError("io", "sw-broker", "the request was cancelled", undefined, false);
+  }
+
+  return await new Promise<StreamHttpResponse>((resolve, reject) => {
+    let headerSettled = false;
+    let bytesSent = false;
+
+    const reqHeaders: Record<string, string | string[]> = {
+      host: "broker",
+    };
+    for (const [k, v] of opts.headers) {
+      const lower = k.toLowerCase();
+      if (lower === "host" || lower === "content-length" || lower === "transfer-encoding") continue;
+      const existing = reqHeaders[lower];
+      if (existing === undefined) {
+        reqHeaders[lower] = v;
+      } else if (Array.isArray(existing)) {
+        existing.push(v);
+      } else {
+        reqHeaders[lower] = [existing, v];
+      }
+    }
+
+    const isStreamBody = isAsyncIterableBytes(opts.body);
+    const bodyBuf = !isStreamBody && opts.body instanceof Uint8Array ? Buffer.from(opts.body) : undefined;
+    if (bodyBuf !== undefined) {
+      reqHeaders["content-length"] = String(bodyBuf.byteLength);
+    } else if (opts.contentLength !== undefined && Number.isFinite(opts.contentLength) && opts.contentLength >= 0) {
+      reqHeaders["content-length"] = String(Math.trunc(opts.contentLength));
+    }
+
+    const settleHeader = (err: Error | null, res?: StreamHttpResponse) => {
+      if (headerSettled) return;
+      headerSettled = true;
+      clearTimeout(headerTimer);
+      if (opts.signal) {
+        opts.signal.removeEventListener("abort", onHeaderAbort);
+      }
+      if (err) reject(err);
+      else resolve(res!);
+    };
+
+    const req = http.request(
+      {
+        socketPath,
+        method: opts.method.toUpperCase(),
+        path: `/${destination}${path}`,
+        headers: reqHeaders,
+        agent: false,
+      },
+      (res) => {
+        bytesSent = true;
+        const status = res.statusCode ?? 0;
+        const headers: Array<[string, string]> = [];
+        for (let i = 0; i < res.rawHeaders.length; i += 2) {
+          const name = res.rawHeaders[i];
+          const val = res.rawHeaders[i + 1];
+          if (name !== undefined && val !== undefined) {
+            headers.push([name.toLowerCase(), val]);
+          }
+        }
+        // Pause immediately until the consumer starts iterating so backpressure starts at byte 0.
+        res.pause();
+
+        let totalBytes = 0;
+        let consumed = false;
+        let streamAborted = false;
+        let abortedByBroker = false;
+        res.once("aborted", () => {
+          abortedByBroker = true;
+        });
+
+        const idleTimeoutMs = opts.idleTimeoutMs ?? 60_000;
+        const maxBytes = opts.maxResponseBytes;
+
+        const abortStream = () => {
+          streamAborted = true;
+          req.destroy();
+          res.destroy();
+        };
+
+        const bodyIterable: AsyncIterable<Uint8Array> = {
+          async *[Symbol.asyncIterator]() {
+            if (consumed) {
+              throw new NetError("io", "sw-broker", "response stream body was already consumed", undefined, true);
+            }
+            consumed = true;
+
+            const onStreamAbort = () => {
+              abortStream();
+            };
+            if (opts.signal) {
+              if (opts.signal.aborted) {
+                abortStream();
+                throw new NetError("io", "sw-broker", "the request was cancelled", undefined, true);
+              }
+              opts.signal.addEventListener("abort", onStreamAbort, { once: true });
+            }
+
+            const iter = res[Symbol.asyncIterator]();
+            try {
+              while (true) {
+                let idleTimer: ReturnType<typeof setTimeout> | undefined;
+                let timedOut = false;
+                const nextPromise = iter.next();
+                const step =
+                  idleTimeoutMs > 0
+                    ? await Promise.race([
+                        nextPromise,
+                        new Promise<never>((_, rejIdle) => {
+                          idleTimer = setTimeout(() => {
+                            timedOut = true;
+                            abortStream();
+                            rejIdle(
+                              new NetError(
+                                "timeout",
+                                "sw-broker",
+                                `the broker stream was idle for more than ${idleTimeoutMs}ms`,
+                                idleTimeoutMs,
+                                true,
+                              ),
+                            );
+                          }, idleTimeoutMs);
+                        }),
+                      ])
+                    : await nextPromise;
+                if (idleTimer !== undefined) clearTimeout(idleTimer);
+                if (timedOut) break;
+                if (step.done) break;
+                const raw = step.value as Buffer | Uint8Array;
+                const chunk = raw instanceof Uint8Array ? raw : Buffer.from(raw);
+                const nextTotal = totalBytes + chunk.byteLength;
+                if (maxBytes !== undefined && nextTotal > maxBytes) {
+                  abortStream();
+                  throw new NetError(
+                    "io",
+                    "sw-broker",
+                    `the answer's body exceeded the ${maxBytes}-byte limit`,
+                    undefined,
+                    true,
+                    "body_limit",
+                    maxBytes,
+                  );
+                }
+                totalBytes = nextTotal;
+                yield chunk;
+              }
+              if (opts.signal?.aborted) {
+                throw new NetError("io", "sw-broker", "the request was cancelled", undefined, true);
+              }
+              if (!streamAborted && (abortedByBroker || !res.complete)) {
+                throw new NetError(
+                  "io",
+                  "sw-broker",
+                  "the broker closed the connection mid-body",
+                  undefined,
+                  true,
+                );
+              }
+            } catch (err) {
+              if (err instanceof NetError) throw err;
+              if (opts.signal?.aborted) {
+                throw new NetError("io", "sw-broker", "the request was cancelled", undefined, true);
+              }
+              throw new NetError(
+                "io",
+                "sw-broker",
+                `the answer's body: ${err instanceof Error ? err.message : String(err)}`,
+                undefined,
+                true,
+              );
+            } finally {
+              if (opts.signal) {
+                opts.signal.removeEventListener("abort", onStreamAbort);
+              }
+            }
+          },
+        };
+
+        settleHeader(null, {
+          status,
+          headers,
+          header(name: string): string | undefined {
+            return headerLookup(headers, name);
+          },
+          body: bodyIterable,
+          bytesRead(): number {
+            return totalBytes;
+          },
+          abort: abortStream,
+        });
+      },
+    );
+
+    req.on("socket", (socket) => {
+      socket.once("connect", () => {
+        bytesSent = true;
+      });
+    });
+
+    const onHeaderAbort = () => {
+      req.destroy();
+      settleHeader(new NetError("io", "sw-broker", "the request was cancelled", undefined, bytesSent));
+    };
+    if (opts.signal) {
+      opts.signal.addEventListener("abort", onHeaderAbort, { once: true });
+    }
+
+    const headerTimer = setTimeout(() => {
+      req.destroy();
+      settleHeader(
+        new NetError(
+          "timeout",
+          "sw-broker",
+          `the broker did not answer within ${opts.timeoutMs}ms`,
+          opts.timeoutMs,
+          bytesSent,
+        ),
+      );
+    }, opts.timeoutMs);
+
+    req.on("error", (err) => {
+      settleHeader(
+        new NetError(
+          "io",
+          "sw-broker",
+          `the broker's socket ${socketPath}: ${err.message}`,
+          undefined,
+          bytesSent,
+        ),
+      );
+    });
+
+    const writeChunk = (chunk: Buffer): Promise<void> =>
+      new Promise<void>((resWrite, rejWrite) => {
+        if (req.destroyed) {
+          resWrite();
+          return;
+        }
+        bytesSent = true;
+        let done = false;
+        const finishWrite = (err?: Error) => {
+          if (done) return;
+          done = true;
+          req.off("drain", onDrain);
+          req.off("close", onClose);
+          req.off("error", onErr);
+          if (err) rejWrite(err);
+          else resWrite();
+        };
+        const onDrain = () => finishWrite();
+        const onClose = () => finishWrite();
+        const onErr = (err: Error) => finishWrite(err);
+        const ok = req.write(chunk, (err) => {
+          if (err) finishWrite(err);
+        });
+        if (ok) finishWrite();
+        else {
+          req.once("drain", onDrain);
+          req.once("close", onClose);
+          req.once("error", onErr);
+        }
+      });
+
+    if (isStreamBody) {
+      const iterable = opts.body as AsyncIterable<Uint8Array>;
+      void (async () => {
+        try {
+          for await (const rawChunk of iterable) {
+            if (req.destroyed || opts.signal?.aborted) return;
+            const buf = Buffer.from(rawChunk);
+            for (let offset = 0; offset < buf.byteLength; offset += BROKER_STREAM_CHUNK_BYTES) {
+              if (req.destroyed || opts.signal?.aborted) return;
+              await writeChunk(buf.subarray(offset, offset + BROKER_STREAM_CHUNK_BYTES));
+            }
+          }
+          if (!req.destroyed) {
+            bytesSent = true;
+            req.end();
+          }
+        } catch (err) {
+          req.destroy();
+          settleHeader(
+            new NetError(
+              "io",
+              "sw-broker",
+              `streaming request body failed: ${err instanceof Error ? err.message : String(err)}`,
+              undefined,
+              bytesSent,
+            ),
+          );
+        }
+      })();
+    } else if (bodyBuf !== undefined && bodyBuf.byteLength > BROKER_STREAM_CHUNK_BYTES) {
+      void (async () => {
+        try {
+          for (let offset = 0; offset < bodyBuf.byteLength; offset += BROKER_STREAM_CHUNK_BYTES) {
+            if (req.destroyed || opts.signal?.aborted) return;
+            await writeChunk(bodyBuf.subarray(offset, offset + BROKER_STREAM_CHUNK_BYTES));
+          }
+          if (!req.destroyed) {
+            bytesSent = true;
+            req.end();
+          }
+        } catch (err) {
+          req.destroy();
+          settleHeader(
+            new NetError(
+              "io",
+              "sw-broker",
+              `writing large request body failed: ${err instanceof Error ? err.message : String(err)}`,
+              undefined,
+              bytesSent,
+            ),
+          );
+        }
+      })();
+    } else {
+      if (bodyBuf !== undefined && bodyBuf.byteLength > 0) {
+        bytesSent = true;
+        req.write(bodyBuf);
+      }
+      req.end();
+    }
+  });
+}
+
+async function writeToWritable(sink: Writable, chunk: Uint8Array): Promise<void> {
+  await new Promise<void>((resolve, reject) => {
+    let done = false;
+    const finish = (err?: Error | null) => {
+      if (done) return;
+      done = true;
+      sink.off("drain", onDrain);
+      sink.off("error", onError);
+      sink.off("close", onClose);
+      if (err) reject(err);
+      else resolve();
+    };
+    const onDrain = () => finish();
+    const onError = (err: Error) => finish(err);
+    const onClose = () => finish(new Error("destination sink closed before write completed"));
+    const ok = sink.write(chunk, (err) => {
+      if (err) finish(err);
+    });
+    if (ok) finish();
+    else {
+      sink.once("drain", onDrain);
+      sink.once("error", onError);
+      sink.once("close", onClose);
+    }
+  });
+}
+
 /**
  * The provider's sole outbound network handle. Enforces declared destinations,
  * methods, and path prefixes before any request leaves the process.
@@ -478,7 +937,40 @@ export class Net {
     return out;
   }
 
-  /** Sends an HTTP request to a declared HTTPS or Unix destination. */
+  private resolveHttpsBroker(
+    destination: string,
+    method: string,
+    path: string,
+  ): { brokerSocket: string; normalizedPath: string } | undefined {
+    const httpsRule = this.httpsRules.get(destination);
+    if (!httpsRule) return undefined;
+    if (httpsRule.methods.size > 0 && !httpsRule.methods.has(method)) {
+      throw new NetError(
+        "io",
+        "forge-sdk",
+        `the kind declares ${method} for no request to ${destination}`,
+      );
+    }
+    const bare = path.split(/[?#]/, 1)[0] ?? "";
+    if (httpsRule.paths.length > 0 && !httpsRule.paths.some((p) => bare.startsWith(p))) {
+      throw new NetError(
+        "io",
+        "forge-sdk",
+        `the kind declares no path of ${destination} under which ${bare} falls`,
+      );
+    }
+    const brokerSocket = this.getBroker();
+    if (!brokerSocket) {
+      throw new NetError(
+        "io",
+        "forge-sdk",
+        "the host named no broker socket, so the process reaches no HTTPS destination",
+      );
+    }
+    return { brokerSocket, normalizedPath: path };
+  }
+
+  /** Sends an HTTP request to a declared HTTPS or Unix destination (buffered up to `limit`, default 4 MiB). */
   async http(destination: string, options: HttpRequestOptions): Promise<HttpResponse> {
     const method = options.method.toUpperCase();
     const headers = normalizeHeaders(options.headers);
@@ -498,32 +990,9 @@ export class Net {
     const limit = options.limit ?? 4 * 1024 * 1024;
     const path = options.path.startsWith("/") ? options.path : `/${options.path}`;
 
-    const httpsRule = this.httpsRules.get(destination);
-    if (httpsRule) {
-      if (httpsRule.methods.size > 0 && !httpsRule.methods.has(method)) {
-        throw new NetError(
-          "io",
-          "forge-sdk",
-          `the kind declares ${method} for no request to ${destination}`,
-        );
-      }
-      const bare = path.split(/[?#]/, 1)[0] ?? "";
-      if (httpsRule.paths.length > 0 && !httpsRule.paths.some((p) => bare.startsWith(p))) {
-        throw new NetError(
-          "io",
-          "forge-sdk",
-          `the kind declares no path of ${destination} under which ${bare} falls`,
-        );
-      }
-      const brokerSocket = this.getBroker();
-      if (!brokerSocket) {
-        throw new NetError(
-          "io",
-          "forge-sdk",
-          "the host named no broker socket, so the process reaches no HTTPS destination",
-        );
-      }
-      return await sendOverBrokerSocket(brokerSocket, destination, path, {
+    const resolvedHttps = this.resolveHttpsBroker(destination, method, path);
+    if (resolvedHttps) {
+      return await sendOverBrokerSocket(resolvedHttps.brokerSocket, destination, resolvedHttps.normalizedPath, {
         method,
         headers,
         body,
@@ -561,6 +1030,146 @@ export class Net {
       limit,
       transfer: "in_memory",
     });
+  }
+
+  /**
+   * Opens a streaming HTTP exchange to a declared HTTPS destination over `sw-broker`
+   * without buffering the response body in memory.
+   */
+  async requestStream(
+    destination: string,
+    options: StreamRequestOptions,
+  ): Promise<StreamHttpResponse> {
+    const method = options.method.toUpperCase();
+    const headers = normalizeHeaders(options.headers);
+    let body: Uint8Array | AsyncIterable<Uint8Array> | undefined;
+    if (typeof options.body === "string") {
+      body = Buffer.from(options.body, "utf8");
+    } else if (options.body instanceof Uint8Array || isAsyncIterableBytes(options.body)) {
+      body = options.body;
+    }
+    const timeoutMs = options.timeoutMs ?? 30_000;
+    const path = options.path.startsWith("/") ? options.path : `/${options.path}`;
+    const resolvedHttps = this.resolveHttpsBroker(destination, method, path);
+    if (!resolvedHttps) {
+      throw new NetError(
+        "io",
+        "forge-sdk",
+        `the kind declares no HTTPS destination ${destination} for streaming`,
+      );
+    }
+    return await requestStreamOverBrokerSocket(
+      resolvedHttps.brokerSocket,
+      destination,
+      resolvedHttps.normalizedPath,
+      {
+        method,
+        headers,
+        body,
+        contentLength: options.contentLength,
+        timeoutMs,
+        idleTimeoutMs: options.idleTimeoutMs,
+        maxResponseBytes: options.maxResponseBytes,
+        signal: options.signal,
+      },
+    );
+  }
+
+  /**
+   * Streams a response body from a declared HTTPS destination directly into `sink`
+   * (Node `Writable` with `drain` backpressure, or an async chunk callback), computing
+   * incremental SHA-256 and verifying `expectedSha256` when supplied.
+   */
+  async downloadInto(
+    destination: string,
+    options: DownloadIntoOptions,
+    sink: Writable | ((chunk: Uint8Array) => void | Promise<void>),
+  ): Promise<StreamTransferResult> {
+    const response = await this.requestStream(destination, options);
+    const hash = createHash("sha256");
+    let bytes = 0;
+    const isCallback = typeof sink === "function";
+    try {
+      for await (const chunk of response.body) {
+        hash.update(chunk);
+        bytes += chunk.byteLength;
+        if (isCallback) {
+          await sink(chunk);
+        } else {
+          await writeToWritable(sink, chunk);
+        }
+      }
+      const sha256 = hash.digest("hex");
+      if (
+        options.expectedSha256 !== undefined &&
+        sha256.toLowerCase() !== options.expectedSha256.toLowerCase()
+      ) {
+        throw new NetError(
+          "io",
+          "sw-broker",
+          `SW_TRANSFER_INTEGRITY: downloaded sha256 ${sha256} did not match expected ${options.expectedSha256}`,
+          undefined,
+          true,
+        );
+      }
+      if (!isCallback && options.endSink) {
+        await new Promise<void>((resolve, reject) => {
+          sink.once("error", reject);
+          sink.end(() => {
+            sink.off("error", reject);
+            resolve();
+          });
+        });
+      }
+      return {
+        status: response.status,
+        headers: response.headers,
+        header: response.header,
+        bytes,
+        sha256,
+      };
+    } catch (err) {
+      response.abort();
+      throw err;
+    }
+  }
+
+  /**
+   * Streams `options.source` to a declared HTTPS destination over `sw-broker` with
+   * backpressure, returning the bounded metadata response (default 4 MiB cap).
+   */
+  async uploadFrom(destination: string, options: UploadFromOptions): Promise<HttpResponse> {
+    const method = options.method.toUpperCase();
+    const headers = normalizeHeaders(options.headers);
+    const path = options.path.startsWith("/") ? options.path : `/${options.path}`;
+    const resolvedHttps = this.resolveHttpsBroker(destination, method, path);
+    if (!resolvedHttps) {
+      throw new NetError(
+        "io",
+        "forge-sdk",
+        `the kind declares no HTTPS destination ${destination} for streaming upload`,
+      );
+    }
+    const responseLimit = options.responseLimit ?? 4 * 1024 * 1024;
+    const stream = await requestStreamOverBrokerSocket(
+      resolvedHttps.brokerSocket,
+      destination,
+      resolvedHttps.normalizedPath,
+      {
+        method,
+        headers,
+        body: options.source,
+        contentLength: options.contentLength,
+        timeoutMs: options.timeoutMs ?? 30_000,
+        maxResponseBytes: responseLimit,
+        signal: options.signal,
+      },
+    );
+    const chunks: Buffer[] = [];
+    for await (const chunk of stream.body) {
+      chunks.push(Buffer.from(chunk));
+    }
+    return makeResponse(stream.status, stream.headers, new Uint8Array(Buffer.concat(chunks)));
   }
 
   /** Sends an HTTP request with optional `If-None-Match` and handles `304 Not Modified`. */
