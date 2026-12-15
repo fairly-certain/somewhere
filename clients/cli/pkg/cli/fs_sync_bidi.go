@@ -29,6 +29,101 @@ const (
 	bidiModeTwoWay bidiSyncMode = "two_way"
 )
 
+// pyGuestBidiManifest extends guest manifest probing with explicit root-existence
+// and traversal-error reporting so --pull and --two-way never treat a missing root
+// or unreadable subtree as source deletion.
+const pyGuestBidiManifest = `
+import hashlib, json, os, stat, sys
+root = sys.argv[1]
+if root == "~": root = os.path.expanduser("~")
+elif root.startswith("~/"): root = os.path.join(os.path.expanduser("~"), root[2:])
+elif not os.path.isabs(root): root = os.path.join(os.getcwd(), root)
+entries = {}
+traversal_errors = []
+root_exists = False
+try:
+    rst = os.lstat(root)
+    if stat.S_ISDIR(rst.st_mode):
+        root_exists = True
+    else:
+        traversal_errors.append(f"guest root {root!r} is not a directory")
+except FileNotFoundError:
+    root_exists = False
+except OSError as exc:
+    traversal_errors.append(f"stat root failed: {exc}")
+
+if root_exists:
+    def on_err(exc):
+        traversal_errors.append(str(exc))
+    for dp, dns, fns in os.walk(root, followlinks=False, onerror=on_err):
+        kept = []
+        for d in sorted(dns):
+            if d.startswith(".sw-"):
+                continue
+            full_d = os.path.join(dp, d)
+            try:
+                dst = os.lstat(full_d)
+                if stat.S_ISLNK(dst.st_mode):
+                    rel_d = os.path.relpath(full_d, root).replace(os.sep, "/")
+                    entries[rel_d] = {"path": rel_d, "size": dst.st_size, "mode": dst.st_mode & 0o777, "sha256": "__non_regular__"}
+                    continue
+                kept.append(d)
+            except OSError as exc:
+                traversal_errors.append(str(exc))
+        dns[:] = kept
+        for fn in sorted(fns):
+            if fn.startswith(".sw-gt-") or fn.startswith(".sw-cas-"):
+                continue
+            full = os.path.join(dp, fn)
+            rel = os.path.relpath(full, root).replace(os.sep, "/")
+            if rel.startswith(".cache/sw-cas"):
+                continue
+            try:
+                st = os.lstat(full)
+                if not stat.S_ISREG(st.st_mode):
+                    entries[rel] = {"path": rel, "size": st.st_size, "mode": st.st_mode & 0o777, "sha256": "__non_regular__"}
+                    continue
+                h = hashlib.sha256()
+                with open(full, "rb") as f:
+                    while True:
+                        b = f.read(65536)
+                        if not b:
+                            break
+                        h.update(b)
+                entries[rel] = {"path": rel, "size": st.st_size, "mode": st.st_mode & 0o777, "sha256": h.hexdigest()}
+            except OSError as exc:
+                traversal_errors.append(f"{rel}: {exc}")
+
+cas_dir = os.path.join(os.path.expanduser("~"), ".cache", "sw-cas")
+present = []
+for d in json.loads(sys.stdin.read() or "[]"):
+    if len(d) == 64 and all(c in "0123456789abcdef" for c in d):
+        p = os.path.join(cas_dir, d[:2], d)
+        if os.path.isfile(p):
+            present.append(d)
+mid = ""
+for cand in ("/etc/machine-id", "/var/lib/dbus/machine-id"):
+    try:
+        with open(cand, "r", encoding="utf-8") as mf:
+            mid = mf.read().strip()
+            if mid:
+                break
+    except OSError:
+        pass
+try:
+    hst = os.stat(os.path.expanduser("~"))
+    mid = f"{mid}:{hst.st_dev}:{hst.st_ino}"
+except OSError:
+    pass
+print(json.dumps({
+    "root_exists": root_exists,
+    "traversal_errors": traversal_errors,
+    "entries": entries,
+    "present_chunks": present,
+    "machine_identity": mid,
+}))
+`
+
 type bidiSyncRequest struct {
 	Machine        string
 	Dir            string
@@ -53,6 +148,7 @@ type bidiSyncPlan struct {
 	PullWrites   []casApplyItem
 	PullDeletes  []casDeleteItem
 	Unchanged    int
+	Converged    map[string]string // paths already identical on both sides at plan time
 	Conflicts    []casConflict
 	NeededChunks []string
 }
@@ -101,6 +197,24 @@ func validateGuestRelPath(rel string) error {
 	return nil
 }
 
+// fsSyncExcludedTree matches rel AND every ancestor directory prefix against excludes,
+// keeping guest, local, and baseline filtering consistent with recursive directory walks.
+func fsSyncExcludedTree(rel string, excludes []string) bool {
+	if len(excludes) == 0 {
+		return false
+	}
+	if fsSyncExcluded(rel, excludes) {
+		return true
+	}
+	parts := strings.Split(rel, "/")
+	for i := 1; i < len(parts); i++ {
+		if fsSyncExcluded(strings.Join(parts[:i], "/"), excludes) {
+			return true
+		}
+	}
+	return false
+}
+
 func normalizeSyncFileMode(mode uint32) uint32 {
 	m := mode & 0o777
 	if m == 0 {
@@ -121,7 +235,7 @@ func planTwoWayCASSync(
 	localMap := make(map[string]casFileEntry, len(localEntries))
 	allPaths := make(map[string]struct{})
 	for _, e := range localEntries {
-		if len(excludes) > 0 && fsSyncExcluded(e.Path, excludes) {
+		if fsSyncExcludedTree(e.Path, excludes) {
 			continue
 		}
 		localMap[e.Path] = e
@@ -131,7 +245,7 @@ func planTwoWayCASSync(
 	filteredGuest := make(map[string]casFileEntry, len(guestMap))
 	guestPaths := make([]string, 0, len(guestMap))
 	for p, g := range guestMap {
-		if len(excludes) > 0 && fsSyncExcluded(p, excludes) {
+		if fsSyncExcludedTree(p, excludes) {
 			continue
 		}
 		if err := validateGuestRelPath(p); err != nil {
@@ -147,13 +261,15 @@ func planTwoWayCASSync(
 		return bidiSyncPlan{}, err
 	}
 
-	for p := range baseline {
-		if len(excludes) > 0 && fsSyncExcluded(p, excludes) {
+	filteredBaseline := make(map[string]string, len(baseline))
+	for p, sha := range baseline {
+		if fsSyncExcludedTree(p, excludes) {
 			continue
 		}
 		if err := validateGuestRelPath(p); err != nil {
 			return bidiSyncPlan{}, err
 		}
+		filteredBaseline[p] = sha
 		allPaths[p] = struct{}{}
 	}
 
@@ -171,6 +287,7 @@ func planTwoWayCASSync(
 		PushDeletes:  make([]casDeleteItem, 0),
 		PullWrites:   make([]casApplyItem, 0),
 		PullDeletes:  make([]casDeleteItem, 0),
+		Converged:    make(map[string]string),
 		Conflicts:    make([]casConflict, 0),
 		NeededChunks: make([]string, 0),
 	}
@@ -186,29 +303,55 @@ func planTwoWayCASSync(
 
 	if mode == bidiModePull {
 		guestList := make([]casFileEntry, 0, len(guestPaths))
+		nonRegularConflicted := make(map[string]struct{})
 		for _, p := range guestPaths {
 			g := filteredGuest[p]
 			if g.SHA256 == "__non_regular__" {
 				plan.Conflicts = append(plan.Conflicts, casConflict{Path: p, Reason: "not_regular"})
+				nonRegularConflicted[p] = struct{}{}
 				continue
 			}
 			guestList = append(guestList, g)
 		}
-		pullPlan := planCASSync(guestList, localMap, baseline, policy, allowDelete, excludes...)
+		// Never schedule deletes for paths that collided with non-regular guest entries.
+		deleteSafeBaseline := make(map[string]string, len(filteredBaseline))
+		for p, sha := range filteredBaseline {
+			if _, skip := nonRegularConflicted[p]; skip {
+				continue
+			}
+			deleteSafeBaseline[p] = sha
+		}
+		pullPlan := planCASSync(guestList, localMap, deleteSafeBaseline, policy, allowDelete, excludes...)
 		plan.PullWrites = pullPlan.Writes
 		plan.PullDeletes = pullPlan.Deletes
 		plan.Unchanged = pullPlan.Unchanged
 		plan.Conflicts = append(plan.Conflicts, pullPlan.Conflicts...)
+		for _, g := range guestList {
+			if loc, ok := localMap[g.Path]; ok && loc.SHA256 == g.SHA256 && normalizeSyncFileMode(loc.Mode) == normalizeSyncFileMode(g.Mode) {
+				plan.Converged[g.Path] = g.SHA256
+			}
+		}
 		return plan, nil
 	}
 
 	if mode == bidiModePush {
-		pushPlan := planCASSync(localEntries, filteredGuest, baseline, policy, allowDelete, excludes...)
+		filteredLocal := make([]casFileEntry, 0, len(localEntries))
+		for _, e := range localEntries {
+			if !fsSyncExcludedTree(e.Path, excludes) {
+				filteredLocal = append(filteredLocal, e)
+			}
+		}
+		pushPlan := planCASSync(filteredLocal, filteredGuest, filteredBaseline, policy, allowDelete, excludes...)
 		plan.PushWrites = pushPlan.Writes
 		plan.PushDeletes = pushPlan.Deletes
 		plan.Unchanged = pushPlan.Unchanged
 		plan.Conflicts = pushPlan.Conflicts
 		plan.NeededChunks = pushPlan.NeededChunks
+		for _, l := range filteredLocal {
+			if g, ok := filteredGuest[l.Path]; ok && g.SHA256 == l.SHA256 && normalizeSyncFileMode(g.Mode) == normalizeSyncFileMode(l.Mode) {
+				plan.Converged[l.Path] = l.SHA256
+			}
+		}
 		return plan, nil
 	}
 
@@ -216,7 +359,7 @@ func planTwoWayCASSync(
 	for _, p := range sortedPaths {
 		loc, inL := localMap[p]
 		gst, inG := filteredGuest[p]
-		baseSHA, inB := baseline[p]
+		baseSHA, inB := filteredBaseline[p]
 
 		if inG && gst.SHA256 == "__non_regular__" {
 			plan.Conflicts = append(plan.Conflicts, casConflict{Path: p, Reason: "not_regular"})
@@ -229,35 +372,36 @@ func planTwoWayCASSync(
 			gstMode := normalizeSyncFileMode(gst.Mode)
 			if loc.SHA256 == gst.SHA256 && locMode == gstMode {
 				plan.Unchanged++
+				plan.Converged[p] = loc.SHA256
 				continue
 			}
 			localChanged := !inB || loc.SHA256 != baseSHA
 			guestChanged := !inB || gst.SHA256 != baseSHA
 			if !localChanged && guestChanged {
 				plan.PullWrites = append(plan.PullWrites, casApplyItem{
-					Path:       p,
-					Size:       gst.Size,
-					Mode:       gstMode,
-					SHA256:     gst.SHA256,
-					BaseSHA256: baseSHA,
+					Path:         p,
+					Size:         gst.Size,
+					Mode:         gstMode,
+					SHA256:       gst.SHA256,
+					BaseSHA256:   baseSHA,
+					ExpectExists: true,
 				})
 				continue
 			}
 			if localChanged && !guestChanged {
 				addNeeded(loc.Chunks)
 				plan.PushWrites = append(plan.PushWrites, casApplyItem{
-					Path:       p,
-					Size:       loc.Size,
-					Mode:       locMode,
-					SHA256:     loc.SHA256,
-					Chunks:     nonNilChunks(loc.Chunks),
-					BaseSHA256: baseSHA,
+					Path:         p,
+					Size:         loc.Size,
+					Mode:         locMode,
+					SHA256:       loc.SHA256,
+					Chunks:       nonNilChunks(loc.Chunks),
+					BaseSHA256:   baseSHA,
+					ExpectExists: true,
 				})
 				continue
 			}
 			if inB && loc.SHA256 == gst.SHA256 && locMode != gstMode {
-				// Same content, mode-only divergence: treat as conflict unless keep_both is off?
-				// Under 3-way sync without a mode baseline, flag conflict rather than guessing.
 				plan.Conflicts = append(plan.Conflicts, casConflict{
 					Path:         p,
 					Reason:       "mode_conflict",
@@ -282,6 +426,7 @@ func planTwoWayCASSync(
 					SHA256:       gst.SHA256,
 					BaseSHA256:   baseSHA,
 					ConflictCopy: true,
+					ExpectExists: true,
 				})
 				addNeeded(loc.Chunks)
 				plan.PushWrites = append(plan.PushWrites, casApplyItem{
@@ -292,6 +437,7 @@ func planTwoWayCASSync(
 					Chunks:       nonNilChunks(loc.Chunks),
 					BaseSHA256:   baseSHA,
 					ConflictCopy: true,
+					ExpectExists: true,
 				})
 			}
 
@@ -312,23 +458,25 @@ func planTwoWayCASSync(
 				if policy == "keep_both" {
 					addNeeded(loc.Chunks)
 					plan.PushWrites = append(plan.PushWrites, casApplyItem{
-						Path:       p,
-						Size:       loc.Size,
-						Mode:       normalizeSyncFileMode(loc.Mode),
-						SHA256:     loc.SHA256,
-						Chunks:     nonNilChunks(loc.Chunks),
-						BaseSHA256: "",
+						Path:         p,
+						Size:         loc.Size,
+						Mode:         normalizeSyncFileMode(loc.Mode),
+						SHA256:       loc.SHA256,
+						Chunks:       nonNilChunks(loc.Chunks),
+						BaseSHA256:   "",
+						ExpectExists: false,
 					})
 				}
 				continue
 			}
 			addNeeded(loc.Chunks)
 			plan.PushWrites = append(plan.PushWrites, casApplyItem{
-				Path:   p,
-				Size:   loc.Size,
-				Mode:   normalizeSyncFileMode(loc.Mode),
-				SHA256: loc.SHA256,
-				Chunks: nonNilChunks(loc.Chunks),
+				Path:         p,
+				Size:         loc.Size,
+				Mode:         normalizeSyncFileMode(loc.Mode),
+				SHA256:       loc.SHA256,
+				Chunks:       nonNilChunks(loc.Chunks),
+				ExpectExists: false,
 			})
 
 		case !inL && inG:
@@ -348,19 +496,21 @@ func planTwoWayCASSync(
 				})
 				if policy == "keep_both" {
 					plan.PullWrites = append(plan.PullWrites, casApplyItem{
-						Path:   p,
-						Size:   gst.Size,
-						Mode:   normalizeSyncFileMode(gst.Mode),
-						SHA256: gst.SHA256,
+						Path:         p,
+						Size:         gst.Size,
+						Mode:         normalizeSyncFileMode(gst.Mode),
+						SHA256:       gst.SHA256,
+						ExpectExists: false,
 					})
 				}
 				continue
 			}
 			plan.PullWrites = append(plan.PullWrites, casApplyItem{
-				Path:   p,
-				Size:   gst.Size,
-				Mode:   normalizeSyncFileMode(gst.Mode),
-				SHA256: gst.SHA256,
+				Path:         p,
+				Size:         gst.Size,
+				Mode:         normalizeSyncFileMode(gst.Mode),
+				SHA256:       gst.SHA256,
+				ExpectExists: false,
 			})
 		}
 	}
@@ -437,7 +587,7 @@ func runBidiCASSync(
 	guestCalls := 0
 	probe, err := runDaemonExec(ctx, access, daemonExecRequest{
 		Machine:        req.Machine,
-		Argv:           []string{"python3", "-c", pyGuestCASManifest, req.GuestDir},
+		Argv:           []string{"python3", "-c", pyGuestBidiManifest, req.GuestDir},
 		Dir:            req.Dir,
 		Stdin:          string(digestsJSON),
 		TimeoutSeconds: req.TimeoutSeconds,
@@ -451,12 +601,20 @@ func runBidiCASSync(
 		return clierror.New("SW_FS_SYNC_FAILED", fmt.Sprintf("incremental CAS manifest probe failed (exit %d)", probe.Status))
 	}
 	var manifestResp struct {
+		RootExists      bool                    `json:"root_exists"`
+		TraversalErrors []string                `json:"traversal_errors"`
 		Entries         map[string]casFileEntry `json:"entries"`
 		PresentChunks   []string                `json:"present_chunks"`
 		MachineIdentity string                  `json:"machine_identity"`
 	}
 	if err := json.Unmarshal([]byte(probe.Stdout), &manifestResp); err != nil {
 		return clierror.New("SW_FS_SYNC_FAILED", "invalid guest CAS manifest response").WithCause(err)
+	}
+	if len(manifestResp.TraversalErrors) > 0 {
+		return clierror.New(
+			"SW_FS_SYNC_FAILED",
+			fmt.Sprintf("guest manifest traversal failed with %d error(s) (first: %s); refusing unsafe sync", len(manifestResp.TraversalErrors), manifestResp.TraversalErrors[0]),
+		)
 	}
 	machine := cmpOr(probe.Machine, req.Machine)
 
@@ -471,6 +629,15 @@ func runBidiCASSync(
 		CacheDir:        req.CacheDir,
 	}
 	baseline := loadCASBaseline(baselineScope)
+
+	// Fail closed when the guest root does not exist on --pull, --delete, or any existing baseline,
+	// so a missing mount or wrong guest path can never delete local files.
+	if !manifestResp.RootExists && (req.Mode == bidiModePull || req.AllowDelete || len(baseline) > 0) {
+		return clierror.New(
+			"SW_FS_SYNC_FAILED",
+			fmt.Sprintf("guest root %q does not exist on %s; refusing unsafe %s sync", req.RawGuestPath, machine, req.Mode),
+		)
+	}
 
 	plan, err := planTwoWayCASSync(localFiles, manifestResp.Entries, baseline, req.Mode, req.ConflictPolicy, req.AllowDelete, req.Excludes)
 	if err != nil {
@@ -515,14 +682,17 @@ func runBidiCASSync(
 		return clierror.New("SW_TRANSFER_CONFLICT", fmt.Sprintf("%s sync detected %d conflict(s); no files were modified", req.Mode, len(plan.Conflicts)))
 	}
 
-	// Execute push side (chunks + atomic apply on guest).
 	chunksSent := 0
 	chunksReused := 0
 	var payloadSent int64
 	pushedCount := 0
 	deletedRemote := 0
 	allConflicts := append([]casConflict(nil), plan.Conflicts...)
+	appliedPushes := make(map[string]string)
+	appliedPulls := make(map[string]string)
+	appliedDeletes := make(map[string]struct{})
 
+	// Execute push side (chunks + atomic apply on guest).
 	if len(plan.PushWrites) > 0 || len(plan.PushDeletes) > 0 {
 		presentSet := make(map[string]struct{}, len(manifestResp.PresentChunks))
 		for _, d := range manifestResp.PresentChunks {
@@ -593,9 +763,17 @@ func runBidiCASSync(
 		}
 		pushedCount = applyOut.Written
 		deletedRemote = applyOut.Deleted
+		for _, w := range plan.PushWrites {
+			if !w.ConflictCopy {
+				appliedPushes[w.Path] = w.SHA256
+			}
+		}
+		for _, d := range plan.PushDeletes {
+			appliedDeletes[d.Path] = struct{}{}
+		}
 	}
 
-	// Execute pull side (verified bounded download into os.Root + safe local deletes).
+	// Execute pull side (verified bounded download outside synced tree + post-download precondition + atomic publish).
 	pulledCount := 0
 	deletedLocal := 0
 	var payloadPulled int64
@@ -619,15 +797,6 @@ func runBidiCASSync(
 			if err := checkArtifactPathComponentsNoSymlinks(absLocalDir, item.Path); err != nil {
 				return err
 			}
-			if !item.ConflictCopy && req.ConflictPolicy != "overwrite" {
-				if conflictErr := verifyLocalTargetPrecondition(localRoot, item.Path, item.BaseSHA256); conflictErr != nil {
-					if pulledCount > 0 || pushedCount > 0 || deletedRemote > 0 {
-						return clierror.New("SW_TRANSFER_RECONCILE_REQUIRED", fmt.Sprintf("local file %q changed during sync after prior writes; reconcile before retrying", item.Path)).WithCause(conflictErr)
-					}
-					return clierror.New("SW_TRANSFER_CONFLICT", fmt.Sprintf("local file %q changed before publication", item.Path)).WithCause(conflictErr)
-				}
-			}
-
 			remotePath := joinGuestSyncFilePath(req.Dir, req.GuestDir, item.Path)
 			stageFile := filepath.Join(stageDir, fmt.Sprintf("f-%d.tmp", pulledCount))
 			res, dlErr := downloadVerifiedFileViaDaemonExec(ctx, access, verifiedDownloadRequest{
@@ -648,49 +817,56 @@ func runBidiCASSync(
 				return clierror.New("SW_TRANSFER_SOURCE_CHANGED", fmt.Sprintf("remote file %q changed during pull (got %d bytes %s, planned %d bytes %s)", item.Path, res.Bytes, res.SHA256, item.Size, item.SHA256))
 			}
 
+			// Revalidate target immediately before publication so an intervening edit or
+			// creation during download is never silently overwritten.
+			if err := checkArtifactPathComponentsNoSymlinks(absLocalDir, item.Path); err != nil {
+				return err
+			}
+			noReplace := !item.ConflictCopy && req.ConflictPolicy != "overwrite" && !item.ExpectExists
+			if !item.ConflictCopy && req.ConflictPolicy != "overwrite" {
+				if conflictErr := verifyLocalTargetPrecondition(localRoot, item.Path, item.BaseSHA256, item.ExpectExists); conflictErr != nil {
+					if pulledCount > 0 || pushedCount > 0 || deletedRemote > 0 || deletedLocal > 0 {
+						return clierror.New("SW_TRANSFER_RECONCILE_REQUIRED", fmt.Sprintf("local file %q changed during sync after prior writes; reconcile before retrying", item.Path)).WithCause(conflictErr)
+					}
+					return clierror.New("SW_TRANSFER_CONFLICT", fmt.Sprintf("local file %q changed before publication", item.Path)).WithCause(conflictErr)
+				}
+			}
+
 			mode := os.FileMode(normalizeSyncFileMode(item.Mode))
-			if err := publishPulledFileInRoot(localRoot, stageFile, item.Path, item.SHA256, mode, item.ConflictCopy); err != nil {
+			if err := publishPulledFileInRoot(localRoot, stageFile, item.Path, item.SHA256, mode, item.ConflictCopy, noReplace); err != nil {
+				if os.IsExist(err) {
+					if pulledCount > 0 || pushedCount > 0 || deletedRemote > 0 || deletedLocal > 0 {
+						return clierror.New("SW_TRANSFER_RECONCILE_REQUIRED", fmt.Sprintf("local file %q appeared during sync after prior writes; reconcile before retrying", item.Path)).WithCause(err)
+					}
+					return clierror.New("SW_TRANSFER_CONFLICT", fmt.Sprintf("local file %q appeared before publication", item.Path)).WithCause(err)
+				}
 				return err
 			}
 			pulledCount++
 			payloadPulled += res.Bytes
+			if !item.ConflictCopy {
+				appliedPulls[item.Path] = item.SHA256
+			}
 		}
 
 		for _, del := range plan.PullDeletes {
 			if err := checkArtifactPathComponentsNoSymlinks(absLocalDir, del.Path); err != nil {
 				return err
 			}
-			if err := verifyLocalTargetPrecondition(localRoot, del.Path, del.BaseSHA256); err != nil {
+			if err := verifyLocalTargetPrecondition(localRoot, del.Path, del.BaseSHA256, true); err != nil {
 				return clierror.New("SW_TRANSFER_RECONCILE_REQUIRED", fmt.Sprintf("refusing local delete of %q: file changed since baseline", del.Path)).WithCause(err)
 			}
 			if err := localRoot.Remove(filepath.FromSlash(del.Path)); err != nil && !os.IsNotExist(err) {
 				return clierror.New("SW_FS_SYNC_FAILED", fmt.Sprintf("cannot delete local file %q", del.Path)).WithCause(err)
 			}
 			deletedLocal++
+			appliedDeletes[del.Path] = struct{}{}
 		}
 	}
 
-	// Build updated baseline from converged paths only (never mark unresolved conflicts as converged).
-	conflictSet := make(map[string]struct{}, len(allConflicts))
-	for _, c := range allConflicts {
-		conflictSet[c.Path] = struct{}{}
-	}
-	nextBaseline := make(map[string]string)
-	for p, sha := range baseline {
-		if _, hasConflict := conflictSet[p]; hasConflict {
-			nextBaseline[p] = sha
-		}
-	}
-	// Re-scan local tree to record exact post-sync converged file digests.
-	postLocal, _, scanErr := scanLocalDirectoryForBidiSync(absLocalDir, req.Excludes, true)
-	if scanErr == nil {
-		for _, f := range postLocal {
-			if _, hasConflict := conflictSet[f.Path]; hasConflict {
-				continue
-			}
-			nextBaseline[f.Path] = f.SHA256
-		}
-	}
+	// Build updated baseline strictly from confirmed convergence and successful operations:
+	// never re-scan local disk (which would sweep in local-only files or concurrent edits).
+	nextBaseline := buildConvergedBaseline(baseline, plan.Converged, appliedPushes, appliedPulls, appliedDeletes, allConflicts, req.Excludes, req.AllowDelete, manifestResp.Entries, localFiles)
 	if saveErr := saveCASBaselineMap(baselineScope, nextBaseline); saveErr != nil {
 		return clierror.New("SW_TRANSFER_RECONCILE_REQUIRED", "sync applied files, but local baseline could not be persisted; reconcile before using --delete").WithCause(saveErr)
 	}
@@ -718,6 +894,70 @@ func runBidiCASSync(
 	})
 }
 
+func buildConvergedBaseline(
+	prevBaseline map[string]string,
+	converged map[string]string,
+	appliedPushes map[string]string,
+	appliedPulls map[string]string,
+	appliedDeletes map[string]struct{},
+	conflicts []casConflict,
+	excludes []string,
+	allowDelete bool,
+	guestEntries map[string]casFileEntry,
+	localEntries []casFileEntry,
+) map[string]string {
+	conflictSet := make(map[string]struct{}, len(conflicts))
+	for _, c := range conflicts {
+		conflictSet[c.Path] = struct{}{}
+	}
+	localPresent := make(map[string]struct{}, len(localEntries))
+	for _, e := range localEntries {
+		localPresent[e.Path] = struct{}{}
+	}
+
+	next := make(map[string]string, len(converged)+len(appliedPushes)+len(appliedPulls))
+	// Preserve prior baseline entries for excluded paths, conflicted paths, and
+	// paths intentionally retained because --delete was off.
+	for p, sha := range prevBaseline {
+		if _, deleted := appliedDeletes[p]; deleted {
+			continue
+		}
+		if fsSyncExcludedTree(p, excludes) {
+			next[p] = sha
+			continue
+		}
+		if _, hasConflict := conflictSet[p]; hasConflict {
+			next[p] = sha
+			continue
+		}
+		_, inLocal := localPresent[p]
+		_, inGuest := guestEntries[p]
+		if !inLocal && !inGuest {
+			// Absent on both sides: retire stale baseline entry.
+			continue
+		}
+		if !allowDelete && (inLocal != inGuest) {
+			next[p] = sha
+		}
+	}
+	for p, sha := range converged {
+		if _, hasConflict := conflictSet[p]; !hasConflict {
+			next[p] = sha
+		}
+	}
+	for p, sha := range appliedPushes {
+		if _, hasConflict := conflictSet[p]; !hasConflict {
+			next[p] = sha
+		}
+	}
+	for p, sha := range appliedPulls {
+		if _, hasConflict := conflictSet[p]; !hasConflict {
+			next[p] = sha
+		}
+	}
+	return next
+}
+
 func saveCASBaselineMap(scope casBaselineScope, entries map[string]string) error {
 	files := make([]casFileEntry, 0, len(entries))
 	for p, sha := range entries {
@@ -738,14 +978,20 @@ func joinGuestSyncFilePath(scopeDir, guestDir, rel string) string {
 	return strings.TrimRight(base, "/") + "/" + rel
 }
 
-func verifyLocalTargetPrecondition(root *os.Root, rel, baseSHA string) error {
+func verifyLocalTargetPrecondition(root *os.Root, rel, baseSHA string, expectExists bool) error {
 	relNative := filepath.FromSlash(rel)
 	info, err := root.Lstat(relNative)
 	if err != nil {
 		if os.IsNotExist(err) {
+			if expectExists {
+				return fmt.Errorf("expected local file %q vanished before publication", rel)
+			}
 			return nil
 		}
 		return err
+	}
+	if !expectExists {
+		return fmt.Errorf("local file %q was created concurrently before publication", rel)
 	}
 	if !info.Mode().IsRegular() {
 		return fmt.Errorf("target %q is not a regular file", rel)
@@ -769,7 +1015,7 @@ func verifyLocalTargetPrecondition(root *os.Root, rel, baseSHA string) error {
 	return nil
 }
 
-func publishPulledFileInRoot(root *os.Root, stageFile, rel, expectedSHA string, mode os.FileMode, conflictCopy bool) error {
+func publishPulledFileInRoot(root *os.Root, stageFile, rel, expectedSHA string, mode os.FileMode, conflictCopy, noReplace bool) error {
 	relNative := filepath.FromSlash(rel)
 	parentRel := filepath.Dir(relNative)
 	if parentRel != "." && parentRel != "" {
@@ -865,6 +1111,15 @@ func publishPulledFileInRoot(root *os.Root, stageFile, rel, expectedSHA string, 
 	}
 	if err := dst.Close(); err != nil {
 		return clierror.New("SW_FS_SYNC_FAILED", fmt.Sprintf("cannot close %q", rel)).WithCause(err)
+	}
+	if noReplace {
+		// Kernel-atomic no-replace inside *os.Root: fails with os.ErrExist if target appeared.
+		if err := root.Link(tmpRel, relNative); err != nil {
+			return err
+		}
+		_ = root.Remove(tmpRel)
+		cleanup = false
+		return syncArtifactDirFn(root, parentRel)
 	}
 	if err := root.Rename(tmpRel, relNative); err != nil {
 		return clierror.New("SW_FS_SYNC_FAILED", fmt.Sprintf("cannot publish %q", rel)).WithCause(err)

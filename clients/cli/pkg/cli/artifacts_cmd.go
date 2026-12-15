@@ -8,6 +8,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"text/tabwriter"
@@ -163,16 +164,9 @@ func newArtifactsGetCommand(options *globalOptions, daemon daemonPaths) *cobra.C
 				return printRefusal(cmd, options.format, clierror.New("SW_RUN_ARTIFACT_INVALID", fmt.Sprintf("artifact %s reports unbounded size_bytes", artifactID)))
 			}
 
-			absRoot, relTarget, finalDest, err := resolveArtifactLocalDestination(rawDest, row.Path, artifactID)
+			root, relTarget, finalDest, err := openPinnedArtifactDestination(rawDest, row.Path, artifactID)
 			if err != nil {
 				return printRefusal(cmd, options.format, err)
-			}
-			if err := checkArtifactPathComponentsNoSymlinks(absRoot, relTarget); err != nil {
-				return printRefusal(cmd, options.format, err)
-			}
-			root, err := os.OpenRoot(absRoot)
-			if err != nil {
-				return printRefusal(cmd, options.format, clierror.New("SW_RUN_ARTIFACT_MISSING", fmt.Sprintf("cannot open destination directory %q", absRoot)).WithCause(err))
 			}
 			defer func() { _ = root.Close() }()
 
@@ -218,45 +212,134 @@ func newArtifactsGetCommand(options *globalOptions, daemon daemonPaths) *cobra.C
 	return cmd
 }
 
-func resolveArtifactLocalDestination(rawDest, rowPath, artifactID string) (absRoot, relTarget, finalDest string, err error) {
-	cleaned := filepath.Clean(rawDest)
-	if cleaned == "" || cleaned == "." && rawDest == "" {
-		return "", "", "", clierror.New("SW_TRANSFER_PATH_UNSAFE", "destination path is empty")
+// openPinnedArtifactDestination validates every directory component of rawDest
+// through pinned *os.Root handles (never following parent symlinks), creates
+// missing directories inside those pinned handles, and returns the pinned
+// parent *os.Root, clean target filename, and final resolved path.
+func openPinnedArtifactDestination(rawDest, rowPath, artifactID string) (parentRoot *os.Root, relTarget, finalDest string, err error) {
+	if strings.TrimSpace(rawDest) == "" {
+		return nil, "", "", clierror.New("SW_TRANSFER_PATH_UNSAFE", "destination path is empty")
 	}
 	endsWithSep := strings.HasSuffix(rawDest, "/") || strings.HasSuffix(rawDest, string(filepath.Separator))
-	info, statErr := os.Lstat(cleaned)
-	if statErr == nil && info.Mode()&os.ModeSymlink != 0 {
-		return "", "", "", clierror.New("SW_RUN_ARTIFACT_UNDECLARED", fmt.Sprintf("refusing symlink destination %q", rawDest))
+	absDest, absErr := filepath.Abs(filepath.Clean(rawDest))
+	if absErr != nil {
+		return nil, "", "", clierror.New("SW_TRANSFER_PATH_UNSAFE", fmt.Sprintf("cannot resolve destination %q", rawDest)).WithCause(absErr)
 	}
-	isDirDest := endsWithSep || (statErr == nil && info.IsDir())
-	if isDirDest {
-		if statErr != nil {
-			if err := os.MkdirAll(cleaned, 0o755); err != nil {
-				return "", "", "", clierror.New("SW_RUN_ARTIFACT_MISSING", fmt.Sprintf("cannot create destination directory %q", cleaned)).WithCause(err)
+	// On macOS, /var, /tmp, and /etc are OS-owned symlinks to /private/*.
+	if runtime.GOOS == "darwin" {
+		for _, pair := range [][2]string{{"/var/", "/private/var/"}, {"/tmp/", "/private/tmp/"}, {"/etc/", "/private/etc/"}} {
+			if strings.HasPrefix(absDest, pair[0]) {
+				absDest = pair[1] + strings.TrimPrefix(absDest, pair[0])
+				break
 			}
-		} else if !info.IsDir() {
-			return "", "", "", clierror.New("SW_RUN_ARTIFACT_UNDECLARED", fmt.Sprintf("destination %q is not a directory", rawDest))
+			if absDest == strings.TrimSuffix(pair[0], "/") {
+				absDest = strings.TrimSuffix(pair[1], "/")
+				break
+			}
 		}
-		absDir, absErr := filepath.Abs(cleaned)
-		if absErr != nil {
-			return "", "", "", clierror.New("SW_TRANSFER_PATH_UNSAFE", fmt.Sprintf("cannot resolve destination %q", rawDest)).WithCause(absErr)
+	}
+
+	vol := filepath.VolumeName(absDest)
+	anchor := vol + string(filepath.Separator)
+	rest := strings.TrimPrefix(absDest, anchor)
+	var parts []string
+	for _, p := range strings.Split(filepath.ToSlash(rest), "/") {
+		if p == "" || p == "." {
+			continue
+		}
+		if p == ".." {
+			return nil, "", "", clierror.New("SW_TRANSFER_PATH_UNSAFE", fmt.Sprintf("unsafe destination path %q", rawDest))
+		}
+		parts = append(parts, p)
+	}
+	if len(parts) == 0 {
+		return nil, "", "", clierror.New("SW_TRANSFER_PATH_UNSAFE", fmt.Sprintf("invalid destination %q", rawDest))
+	}
+
+	// Walk every parent directory component through pinned *os.Root handles so
+	// no symlinked parent directory can ever be traversed or created through.
+	cur, err := os.OpenRoot(anchor)
+	if err != nil {
+		return nil, "", "", clierror.New("SW_RUN_ARTIFACT_MISSING", fmt.Sprintf("cannot open root %q", anchor)).WithCause(err)
+	}
+	closeCur := true
+	defer func() {
+		if closeCur && cur != nil {
+			_ = cur.Close()
+		}
+	}()
+
+	walkDir := func(name string) error {
+		info, statErr := cur.Lstat(name)
+		if statErr != nil {
+			if !os.IsNotExist(statErr) {
+				return clierror.New("SW_RUN_ARTIFACT_MISSING", fmt.Sprintf("cannot inspect destination component %q", name)).WithCause(statErr)
+			}
+			if mkErr := cur.Mkdir(name, 0o755); mkErr != nil {
+				return clierror.New("SW_RUN_ARTIFACT_MISSING", fmt.Sprintf("cannot create destination directory %q", name)).WithCause(mkErr)
+			}
+		} else {
+			if info.Mode()&os.ModeSymlink != 0 {
+				return clierror.New("SW_RUN_ARTIFACT_UNDECLARED", fmt.Sprintf("refusing symlinked destination component %q in %q", name, rawDest))
+			}
+			if !info.IsDir() {
+				return clierror.New("SW_RUN_ARTIFACT_UNDECLARED", fmt.Sprintf("destination parent component %q in %q is not a directory", name, rawDest))
+			}
+		}
+		next, openErr := cur.OpenRoot(name)
+		if openErr != nil {
+			return clierror.New("SW_RUN_ARTIFACT_UNDECLARED", fmt.Sprintf("refusing unsafe destination directory %q", name)).WithCause(openErr)
+		}
+		_ = cur.Close()
+		cur = next
+		return nil
+	}
+
+	for _, comp := range parts[:len(parts)-1] {
+		if err := walkDir(comp); err != nil {
+			return nil, "", "", err
+		}
+	}
+
+	last := parts[len(parts)-1]
+	lastInfo, lastErr := cur.Lstat(last)
+	if lastErr == nil {
+		if lastInfo.Mode()&os.ModeSymlink != 0 {
+			return nil, "", "", clierror.New("SW_RUN_ARTIFACT_UNDECLARED", fmt.Sprintf("refusing symlink destination %q", rawDest))
+		}
+		if lastInfo.IsDir() {
+			if err := walkDir(last); err != nil {
+				return nil, "", "", err
+			}
+			base := safeArtifactBasename(rowPath, artifactID)
+			if finfo, fstatErr := cur.Lstat(base); fstatErr == nil && !finfo.Mode().IsRegular() {
+				return nil, "", "", clierror.New("SW_RUN_ARTIFACT_UNDECLARED", fmt.Sprintf("refusing non-regular target %q", base))
+			}
+			closeCur = false
+			return cur, base, filepath.Join(absDest, base), nil
+		}
+		if endsWithSep {
+			return nil, "", "", clierror.New("SW_RUN_ARTIFACT_UNDECLARED", fmt.Sprintf("destination %q is not a directory", rawDest))
+		}
+		if !lastInfo.Mode().IsRegular() {
+			return nil, "", "", clierror.New("SW_RUN_ARTIFACT_UNDECLARED", fmt.Sprintf("refusing non-regular destination %q", rawDest))
+		}
+		closeCur = false
+		return cur, last, absDest, nil
+	}
+	if !os.IsNotExist(lastErr) {
+		return nil, "", "", clierror.New("SW_RUN_ARTIFACT_MISSING", fmt.Sprintf("cannot inspect destination %q", rawDest)).WithCause(lastErr)
+	}
+	if endsWithSep {
+		if err := walkDir(last); err != nil {
+			return nil, "", "", err
 		}
 		base := safeArtifactBasename(rowPath, artifactID)
-		return absDir, base, filepath.Join(absDir, base), nil
+		closeCur = false
+		return cur, base, filepath.Join(absDest, base), nil
 	}
-	absFile, absErr := filepath.Abs(cleaned)
-	if absErr != nil {
-		return "", "", "", clierror.New("SW_TRANSFER_PATH_UNSAFE", fmt.Sprintf("cannot resolve destination %q", rawDest)).WithCause(absErr)
-	}
-	parent := filepath.Dir(absFile)
-	base := filepath.Base(absFile)
-	if base == "" || base == "." || base == ".." || strings.ContainsAny(base, `/\`) {
-		return "", "", "", clierror.New("SW_TRANSFER_PATH_UNSAFE", fmt.Sprintf("invalid destination filename %q", rawDest))
-	}
-	if err := os.MkdirAll(parent, 0o755); err != nil {
-		return "", "", "", clierror.New("SW_RUN_ARTIFACT_MISSING", fmt.Sprintf("cannot create parent directory for %q", rawDest)).WithCause(err)
-	}
-	return parent, base, absFile, nil
+	closeCur = false
+	return cur, last, absDest, nil
 }
 
 func safeArtifactBasename(rowPath, fallback string) string {

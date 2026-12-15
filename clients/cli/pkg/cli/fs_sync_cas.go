@@ -57,6 +57,7 @@ type casApplyItem struct {
 	Chunks       []string `json:"chunks"`
 	BaseSHA256   string   `json:"base_sha256,omitempty"`
 	ConflictCopy bool     `json:"conflict_copy,omitempty"`
+	ExpectExists bool     `json:"-"`
 }
 
 type casSyncPlan struct {
@@ -82,6 +83,7 @@ type casSyncRecord struct {
 	GuestCalls       int           `json:"guest_calls" yaml:"guest_calls"`
 	ElapsedMS        int64         `json:"elapsed_ms" yaml:"elapsed_ms"`
 	DryRun           bool          `json:"dry_run,omitempty" yaml:"dry_run,omitempty"`
+	PlanOnly         bool          `json:"plan_only,omitempty" yaml:"plan_only,omitempty"`
 	Conflicts        []casConflict `json:"conflicts,omitempty" yaml:"conflicts,omitempty"`
 }
 
@@ -248,6 +250,7 @@ func planCASSync(
 				Chunks:       chunks,
 				BaseSHA256:   baseSHA,
 				ConflictCopy: isConflict && policy == "keep_both",
+				ExpectExists: true,
 			})
 			continue
 		}
@@ -704,6 +707,7 @@ type casSyncRequest struct {
 	ConflictPolicy string
 	AllowDelete    bool
 	DryRun         bool
+	PlanOnly       bool
 	TimeoutSeconds int
 	Start          time.Time
 	CacheDir       string
@@ -798,7 +802,7 @@ func runIncrementalCASSync(
 	if err != nil {
 		return err
 	}
-	if req.DryRun {
+	if req.DryRun && !req.PlanOnly {
 		var totalBytes int64
 		for _, f := range sourceFiles {
 			totalBytes += f.Size
@@ -864,6 +868,28 @@ func runIncrementalCASSync(
 	}
 	baseline := loadCASBaseline(baselineScope)
 	plan := planCASSync(sourceFiles, manifestResp.Entries, baseline, req.ConflictPolicy, req.AllowDelete, req.Excludes...)
+
+	if req.PlanOnly {
+		var plannedBytes int64
+		for _, w := range plan.Writes {
+			plannedBytes += w.Size
+		}
+		return writeCASSyncRecord(cmd, options, casSyncRecord{
+			Machine:          machine,
+			Path:             req.RawGuestPath,
+			Repo:             req.Repo,
+			Incremental:      true,
+			PlanOnly:         true,
+			Applied:          false,
+			Written:          len(plan.Writes),
+			Unchanged:        plan.Unchanged,
+			Deleted:          len(plan.Deletes),
+			PayloadBytesSent: plannedBytes,
+			GuestCalls:       guestCalls,
+			ElapsedMS:        time.Since(req.Start).Milliseconds(),
+			Conflicts:        plan.Conflicts,
+		})
+	}
 
 	if len(plan.Conflicts) > 0 && req.ConflictPolicy == "fail" {
 		_ = writeCASSyncRecord(cmd, options, casSyncRecord{
@@ -1028,6 +1054,11 @@ func writeCASSyncRecord(cmd *cobra.Command, options *globalOptions, rec casSyncR
 		return nil
 	}
 	out := cmd.OutOrStdout()
+	if rec.PlanOnly {
+		_, _ = fmt.Fprintf(out, "sync plan (incremental): %d write, %d unchanged, %d delete, %d conflict(s) (%d bytes) for %s:%s\n",
+			rec.Written, rec.Unchanged, rec.Deleted, len(rec.Conflicts), rec.PayloadBytesSent, rec.Machine, rec.Path)
+		return nil
+	}
 	if rec.DryRun {
 		_, _ = fmt.Fprintf(out, "dry run (incremental): would scan %d files (%d bytes) for %s:%s\n",
 			rec.Written, rec.PayloadBytesSent, rec.Machine, rec.Path)

@@ -298,14 +298,12 @@ func newFSSyncCommand(options *globalOptions, daemon daemonPaths) *cobra.Command
 					return clierror.New("SW_FS_SYNC_INVALID", fmt.Sprintf("invalid --exclude pattern %q", pattern)).WithCause(matchErr)
 				}
 			}
-			if pullMode || twoWay || (planOnly && incremental && len(sources) == 1) {
+			if pullMode || twoWay {
 				if len(sources) != 1 {
 					return clierror.New("SW_FS_SYNC_INVALID", "--pull and --two-way require a single <local-dir> argument")
 				}
-				mode := bidiModePush
-				if pullMode {
-					mode = bidiModePull
-				} else if twoWay {
+				mode := bidiModePull
+				if twoWay {
 					mode = bidiModeTwoWay
 				}
 				return runBidiCASSync(cmd.Context(), cmd, options, daemon, bidiSyncRequest{
@@ -325,8 +323,8 @@ func newFSSyncCommand(options *globalOptions, daemon daemonPaths) *cobra.Command
 					Start:          start,
 				})
 			}
-			if planOnly {
-				dryRun = true
+			if planOnly && !incremental {
+				return clierror.New("SW_FS_SYNC_INVALID", "--plan requires --incremental, --pull, or --two-way (use --dry-run for an offline archive preview)")
 			}
 			maxRawBytes := fsSyncMaxRawBytes
 			if incremental {
@@ -350,6 +348,7 @@ func newFSSyncCommand(options *globalOptions, daemon daemonPaths) *cobra.Command
 					ConflictPolicy: conflictPolicy,
 					AllowDelete:    allowDelete,
 					DryRun:         dryRun,
+					PlanOnly:       planOnly,
 					TimeoutSeconds: resolveMachineCPTimeout(timeoutSeconds),
 					Start:          start,
 				})

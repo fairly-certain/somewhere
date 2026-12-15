@@ -94,6 +94,26 @@ func TestArtifactsCommandListGetPublishMaterializeRetire(t *testing.T) {
 		t.Fatalf("existing file was modified after digest failure: %q", string(kept))
 	}
 
+	// Get rejects a symlinked parent directory (pinned *os.Root walk).
+	realTargetDir := filepath.Join(t.TempDir(), "outside")
+	if err := os.MkdirAll(realTargetDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	symBase := t.TempDir()
+	symParent := filepath.Join(symBase, "linked-parent")
+	if err := os.Symlink(realTargetDir, symParent); err != nil {
+		t.Fatal(err)
+	}
+	f.mu.Lock()
+	f.artifactBodies[artID] = payload
+	f.mu.Unlock()
+	if _, _, err := f.run(t, "artifacts", "get", artID, filepath.Join(symParent, "sub", "escape.bin")); err == nil || !strings.Contains(err.Error(), "SW_RUN_ARTIFACT_UNDECLARED") {
+		t.Fatalf("expected SW_RUN_ARTIFACT_UNDECLARED for symlinked parent, got %v", err)
+	}
+	if _, statErr := os.Stat(filepath.Join(realTargetDir, "sub")); !os.IsNotExist(statErr) {
+		t.Fatalf("must not create subdirectories through a symlinked parent")
+	}
+
 	// Publish, materialize, and retire submit the matching kernel capabilities.
 	if _, _, err := f.run(t, "fs", "artifacts", "publish", "boat/build-1", "dist/release.bin"); err != nil {
 		t.Fatalf("artifacts publish: %v", err)
