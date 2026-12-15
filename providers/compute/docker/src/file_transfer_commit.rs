@@ -2,8 +2,8 @@
 
 use sw_compute::{
     AbortStagedRequest, Action, CommitStagedReply, CommitStagedRequest, FileTransfer,
-    FileTransferReply, OperationContext, ProviderError, ProviderRefusal, StageWriteRequest,
-    TransferEntryKind, reason, transfer,
+    FileTransferReply, OperationContext, ProviderError, ProviderRefusal, ResourceGeneration,
+    StageWriteRequest, TransferEntryKind, reason, transfer,
 };
 
 use super::DockerFileTransfer;
@@ -11,17 +11,42 @@ use crate::archive_api::{
     ATOMIC_COMMIT_SCRIPT, CLEANUP_STAGE_SCRIPT, MAX_DIRECT_ARCHIVE_BYTES, PREPARE_STAGE_SCRIPT,
     classify_docker_mode, split_parent_and_leaf,
 };
-use crate::instance::before;
+use crate::instance::{before, generation};
 use crate::stage::{StagedFile, random_stage_token};
 use crate::tar::encode_single_file_tar;
 use crate::wire::ContainerInspect;
 
 impl DockerFileTransfer {
+    async fn verify_container_identity(
+        &self,
+        op: &OperationContext,
+        machine: &str,
+        expected_container_id: &str,
+        expected_gen: ResourceGeneration,
+    ) -> Result<Result<(), sw_compute::MachineState>, ProviderError> {
+        let current = match self.running_container(op, machine).await? {
+            Ok(c) => c,
+            Err(state) => return Ok(Err(state)),
+        };
+        if current.id != expected_container_id || generation(&current) != expected_gen {
+            return Err(ProviderRefusal::new(
+                transfer::reason::SW_TRANSFER_GENERATION_CHANGED,
+                "container identity or generation changed during large upload commit",
+            )
+            .action(Action::EXEC)
+            .resource(machine)
+            .into());
+        }
+        Ok(Ok(()))
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn commit_large_via_fallback(
         &self,
         op: &OperationContext,
         machine: &str,
+        expected_container_id: &str,
+        expected_gen: ResourceGeneration,
         stage_id: &str,
         clean_path: &str,
         staged: &mut StagedFile,
@@ -29,9 +54,21 @@ impl DockerFileTransfer {
         mode: u32,
     ) -> Result<FileTransferReply<CommitStagedReply>, ProviderError> {
         let chunk_max = self.fallback.capabilities().max_request_bytes as usize;
-        let fb_stage = format!("lg-{}", &random_stage_token(stage_id)[..16]);
+        let fb_stage = format!(
+            "lg-{}",
+            &random_stage_token(&format!(
+                "{stage_id}:{expected_container_id}:{}",
+                expected_gen.0
+            ))[..16]
+        );
         let mut offset = 0u64;
         while offset < staged.len {
+            if let Err(state) = self
+                .verify_container_identity(op, machine, expected_container_id, expected_gen)
+                .await?
+            {
+                return Ok(FileTransferReply::NotRunning(state));
+            }
             let chunk = staged.read_chunk(offset, chunk_max)?;
             if chunk.is_empty() {
                 break;
@@ -70,6 +107,12 @@ impl DockerFileTransfer {
                     return Err(err);
                 }
             }
+        }
+        if let Err(state) = self
+            .verify_container_identity(op, machine, expected_container_id, expected_gen)
+            .await?
+        {
+            return Ok(FileTransferReply::NotRunning(state));
         }
         self.fallback
             .commit_staged_file(

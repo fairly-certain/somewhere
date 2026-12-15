@@ -76,18 +76,29 @@ impl Executor for DockerExecBridge {
     }
 }
 
+impl sw_compute::Inventory for DockerExecBridge {
+    fn observe(
+        &self,
+        query: sw_compute::InventoryQuery,
+    ) -> sw_kernel_types::EffectFuture<'_, Result<sw_compute::InventoryPage, ProviderError>> {
+        Box::pin(async move { self.0.listing(query).await })
+    }
+}
+
 impl DockerFileTransfer {
     pub(crate) fn new(docker: Docker) -> Self {
         let shared = Arc::new(docker);
-        let exec: Arc<dyn Executor> = Arc::new(DockerExecBridge(shared.clone()));
+        let bridge = Arc::new(DockerExecBridge(shared.clone()));
+        let exec: Arc<dyn Executor> = bridge.clone();
+        let inventory: Arc<dyn sw_compute::Inventory> = bridge;
         Self {
             docker: shared,
-            fallback: ExecutorTransferFallback::new(exec),
+            fallback: ExecutorTransferFallback::new(exec).with_inventory(inventory),
             staged: StagedStore::default(),
         }
     }
 
-    async fn running_container(
+    pub(super) async fn running_container(
         &self,
         op: &OperationContext,
         machine: &str,
@@ -473,12 +484,15 @@ impl FileTransfer for DockerFileTransfer {
                 .resource(&request.machine)
                 .into());
             }
-            // Large uploads (> 4 MiB) stream from verified private disk staging via bounded fallback.
+            // Large uploads (> 4 MiB) stream from verified private disk staging via bounded fallback,
+            // preserving container ID and generation verification throughout (Finding F).
             if staged.len > MAX_DIRECT_ARCHIVE_BYTES {
                 return self
                     .commit_large_via_fallback(
                         op,
                         &request.machine,
+                        &container.id,
+                        current_gen,
                         stage_id,
                         &clean,
                         &mut staged,

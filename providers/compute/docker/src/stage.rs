@@ -5,7 +5,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use sha2::{Digest as _, Sha256};
 use sw_compute::{
@@ -53,7 +53,8 @@ pub(crate) struct StageKey {
     pub(crate) path: String,
 }
 
-/// Private `0600` disk-backed staging file that removes itself on drop.
+/// Private `0600` disk-backed staging file that removes itself on drop and releases any
+/// in-flight commit byte reservation held against [`StagedStore`].
 #[derive(Debug)]
 pub(crate) struct StagedFile {
     pub(crate) container_id: String,
@@ -62,11 +63,15 @@ pub(crate) struct StagedFile {
     pub(crate) len: u64,
     path: PathBuf,
     file: File,
+    in_flight: Option<(Arc<AtomicU64>, u64)>,
 }
 
 impl Drop for StagedFile {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.path);
+        if let Some((counter, reserved)) = self.in_flight.take() {
+            counter.fetch_sub(reserved, Ordering::SeqCst);
+        }
     }
 }
 
@@ -100,6 +105,7 @@ impl StagedFile {
                         len: 0,
                         path,
                         file,
+                        in_flight: None,
                     });
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -216,6 +222,8 @@ impl StagedFile {
 #[derive(Debug, Default)]
 pub(crate) struct StagedStore {
     inner: Mutex<BTreeMap<StageKey, StagedFile>>,
+    /// Bytes held by staged files currently taken out for commit and not yet dropped (Finding B).
+    in_flight_bytes: Arc<AtomicU64>,
 }
 
 impl StagedStore {
@@ -240,7 +248,11 @@ impl StagedStore {
     ) -> Result<StageWriteReply, ProviderError> {
         let mut guard = self.lock();
         Self::prune_expired(&mut guard, now_secs);
-        let total_held: u64 = guard.values().map(|b| b.len).sum();
+        let total_held: u64 = guard
+            .values()
+            .map(|b| b.len)
+            .sum::<u64>()
+            .saturating_add(self.in_flight_bytes.load(Ordering::SeqCst));
 
         if offset == 0 {
             if guard.contains_key(&key) {
@@ -335,7 +347,7 @@ impl StagedStore {
         now_secs: i64,
     ) -> Result<StagedFile, ProviderError> {
         let mut guard = self.lock();
-        let staged = guard.remove(key).ok_or_else(|| {
+        let mut staged = guard.remove(key).ok_or_else(|| {
             Self::prune_expired(&mut guard, now_secs);
             ProviderRefusal::new(
                 reason::SW_PROVIDER_TARGET_ABSENT,
@@ -344,6 +356,11 @@ impl StagedStore {
             .action(Action::EXEC)
             .resource(machine)
         })?;
+        // Retain the file's byte reservation until the returned StagedFile drops (Finding B).
+        if staged.len > 0 {
+            self.in_flight_bytes.fetch_add(staged.len, Ordering::SeqCst);
+            staged.in_flight = Some((self.in_flight_bytes.clone(), staged.len));
+        }
         Self::prune_expired(&mut guard, now_secs);
         drop(guard);
         // Finding H: enforce expiry on commit even when no intervening write triggered pruning.
@@ -484,5 +501,47 @@ mod tests {
         store.abort(&key("dup", "one.bin"));
         store.abort(&key("dup", "two.bin"));
         assert_eq!(store.len(), 0);
+    }
+
+    #[test]
+    fn in_flight_commit_retains_aggregate_budget_until_drop() {
+        let store = StagedStore::default();
+        let gen1 = ResourceGeneration(1);
+        let chunk = vec![0xABu8; 2 * 1024 * 1024];
+
+        // Fill two 32 MiB staged files = 64 MiB (MAX_TOTAL_STAGED_BYTES).
+        for sid in ["a", "b"] {
+            for i in 0..16u64 {
+                store
+                    .write_chunk(
+                        key(sid, &format!("{sid}.bin")),
+                        "box",
+                        "cid-1",
+                        gen1,
+                        100,
+                        i * (chunk.len() as u64),
+                        &chunk,
+                    )
+                    .expect("within 64 MiB budget");
+            }
+        }
+        // Take "a" out for an in-progress commit: its 32 MiB disk allocation is STILL live.
+        let in_flight = store
+            .take_for_commit(&key("a", "a.bin"), "box", "cid-1", gen1, 101)
+            .expect("take for commit");
+        let over = store
+            .write_chunk(key("c", "c.bin"), "box", "cid-1", gen1, 102, 0, b"x")
+            .expect_err("in-flight commit must still count against MAX_TOTAL_STAGED_BYTES");
+        assert_eq!(
+            over.refusal().expect("refusal").reason,
+            transfer::reason::SW_TRANSFER_NO_SPACE
+        );
+        // Once the commit finishes and drops `in_flight`, its 32 MiB budget is reclaimed.
+        drop(in_flight);
+        store
+            .write_chunk(key("c", "c.bin"), "box", "cid-1", gen1, 103, 0, b"x")
+            .expect("budget reclaimed after StagedFile drop");
+        store.abort(&key("b", "b.bin"));
+        store.abort(&key("c", "c.bin"));
     }
 }

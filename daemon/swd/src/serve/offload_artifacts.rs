@@ -132,9 +132,17 @@ impl StoreInner {
         Ok(Some(meta))
     }
 
-    fn remove_entry(&self, id: &str) {
-        let _ = unlinkat(&self.root_fd, format!("{id}.bin"), AtFlags::empty());
-        let _ = unlinkat(&self.root_fd, format!("{id}.json"), AtFlags::empty());
+    fn remove_entry(&self, id: &str) -> Result<(), String> {
+        // Unlink payload before metadata so a failed payload removal leaves its metadata visible
+        // to accounting rather than silently dropping unaccounted bytes (Finding K).
+        for suffix in ["bin", "json"] {
+            let name = format!("{id}.{suffix}");
+            match unlinkat(&self.root_fd, &name, AtFlags::empty()) {
+                Ok(()) | Err(rustix::io::Errno::NOENT) => {}
+                Err(err) => return Err(format!("evict offload artifact {name}: {err}")),
+            }
+        }
+        Ok(())
     }
 
     /// Enumerates committed metadata strictly from the held trusted `root_fd` (Finding K),
@@ -192,7 +200,7 @@ impl StoreInner {
             if !is_pinned
                 && now_unix_secs.saturating_sub(meta.created_unix_secs) > self.max_age_secs
             {
-                self.remove_entry(id);
+                self.remove_entry(id)?;
                 continue;
             }
             if is_pinned {
@@ -215,7 +223,7 @@ impl StoreInner {
             if total <= self.max_total_bytes {
                 break;
             }
-            self.remove_entry(&rec.artifact_id);
+            self.remove_entry(&rec.artifact_id)?;
             total = total.saturating_sub(rec.size_bytes);
         }
         Ok(())
@@ -495,18 +503,14 @@ impl OffloadArtifactStore for DiskOffloadArtifactStore {
     }
 
     fn pin_run(&self, run_scope: &str) {
-        let now_secs = self.inner.clock.now().as_second();
-        let mut acct = self.inner.lock();
-        acct.inc_pin(run_scope);
-        acct.recent_runs.insert(run_scope.to_owned(), now_secs);
+        self.inner.lock().inc_pin(run_scope);
     }
 
     fn release_run(&self, run_scope: &str) {
-        let mut acct = self.inner.lock();
-        acct.dec_pin(run_scope);
-        if !acct.active_pins.contains_key(run_scope) {
-            acct.recent_runs.remove(run_scope);
-        }
+        // Decrement the active capture refcount while preserving `recent_runs` (populated on
+        // commit) for the settlement grace window so a returning capture child does not expose
+        // its parent offload's committed artefacts to eviction before parent settlement (Finding J).
+        self.inner.lock().dec_pin(run_scope);
     }
 
     fn open_for_context(
@@ -692,17 +696,23 @@ mod tests {
     #[test]
     fn retention_budget_pins_active_run_rejects_oversized_and_prunes_older_runs() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let store =
-            DiskOffloadArtifactStore::open(dir.path().join("offload-artifacts"), test_clock())
-                .expect("open store")
-                .with_limits(3600, 120);
+        let clock = Arc::new(ManualClock::new(
+            "2026-12-15T00:00:00Z".parse().expect("ts"),
+        ));
+        let store = DiskOffloadArtifactStore::open(
+            dir.path().join("offload-artifacts"),
+            clock.clone() as Arc<dyn sw_compute::Clock>,
+        )
+        .expect("open store")
+        .with_limits(3600, 120);
 
         // Single write exceeding max_total_bytes is rejected before publish.
         let mut too_big = store.begin_write("default", "big.bin").expect("begin big");
         assert!(too_big.write_chunk(&[9u8; 121]).is_err());
         drop(too_big);
 
-        // Two outputs in the same run (60 + 60 = 120) stay pinned together.
+        // Simulate capture-child lifecycle: pin_run -> commit r1 & r2 -> release_run.
+        store.pin_run("op_run1");
         let mut w1 = store
             .begin_write_for_run("default", "a.bin", Some("op_run1"))
             .expect("begin 1");
@@ -723,14 +733,15 @@ mod tests {
         assert!(w3.write_chunk(&[3u8; 10]).is_err());
         drop(w3);
 
-        // Finding J: a concurrent Run 2 under quota pressure MUST NOT evict Run 1 while Run 1
-        // is still pinned through settlement.
+        // Capture child returns and calls release_run, BEFORE parent offload settles.
+        // Finding J: the 5-minute settlement grace window MUST still protect op_run1 from Run 2!
+        store.release_run("op_run1");
         let mut w_conc = store
             .begin_write_for_run("default", "d.bin", Some("op_run2"))
             .expect("begin concurrent");
         assert!(
             w_conc.write_chunk(&[4u8; 100]).is_err(),
-            "concurrent run must not evict pinned Run 1"
+            "concurrent run must not evict op_run1 during settlement grace window after release_run"
         );
         drop(w_conc);
         assert!(
@@ -746,8 +757,10 @@ mod tests {
                 .is_some()
         );
 
-        // Once Run 1 settles and releases its pin, Run 2 can evict Run 1's older outputs cleanly.
-        store.release_run("op_run1");
+        // Once the settlement grace window elapses, Run 2 can evict op_run1's older outputs cleanly.
+        clock.advance(jiff::SignedDuration::from_secs(
+            super::ACTIVE_RUN_PIN_SECS + 1,
+        ));
         let mut w4 = store
             .begin_write_for_run("default", "d.bin", Some("op_run2"))
             .expect("begin 4");
@@ -765,7 +778,9 @@ mod tests {
                 .expect("r4 ok")
                 .is_some()
         );
-        store.release_run("op_run2");
+        clock.advance(jiff::SignedDuration::from_secs(
+            super::ACTIVE_RUN_PIN_SECS + 1,
+        ));
 
         // Finding J: aggregate uncommitted staged bytes across concurrent writers are reserved
         // before writing, and freed on drop.
@@ -784,6 +799,42 @@ mod tests {
         s2.write_chunk(&[6u8; 50])
             .expect("dropping s1 frees reservation");
         let _ = s2.commit(None).expect("s2 commits");
+    }
+
+    #[test]
+    fn eviction_fails_closed_when_unlink_fails() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("offload-artifacts");
+        let clock = Arc::new(ManualClock::new(
+            "2026-12-15T00:00:00Z".parse().expect("ts"),
+        ));
+        let store =
+            DiskOffloadArtifactStore::open(&root, clock.clone() as Arc<dyn sw_compute::Clock>)
+                .expect("open")
+                .with_limits(3600, 100);
+
+        let mut w1 = store
+            .begin_write_for_run("default", "old.bin", Some("op_old"))
+            .expect("begin old");
+        w1.write_chunk(&[1u8; 70]).expect("write old");
+        let r1 = w1.commit(None).expect("commit old");
+
+        // Replace payload file with a directory so unlinkat(AT_EMPTY) returns EISDIR.
+        let bin_path = root.join(format!("{}.bin", r1.artifact_id));
+        std::fs::remove_file(&bin_path).expect("rm bin");
+        std::fs::create_dir(&bin_path).expect("mkdir bin");
+
+        // Expire op_old's settlement pin so op_new attempts to evict it.
+        clock.advance(jiff::SignedDuration::from_secs(
+            super::ACTIVE_RUN_PIN_SECS + 1,
+        ));
+        let mut w2 = store
+            .begin_write_for_run("default", "new.bin", Some("op_new"))
+            .expect("begin new");
+        assert!(
+            w2.write_chunk(&[2u8; 60]).is_err(),
+            "failed payload unlink must fail eviction closed instead of crediting space"
+        );
     }
 
     #[test]
