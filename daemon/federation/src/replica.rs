@@ -62,6 +62,7 @@ pub enum Position {
 pub struct Staged {
     pub seq: u64,
     pub epoch: u64,
+    pub total: u64,
     pub next: u64,
     fold: ReplicaFold,
     generations: BTreeMap<String, u64>,
@@ -132,9 +133,18 @@ impl Dirty {
 /// The replica's position and identity as its store row keeps it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Stored {
+    /// Highest live authority epoch observed (fencing token on `page.epoch` / `snapshot.epoch`).
     pub epoch: u64,
     /// The cursor; none for an unplaced replica.
     pub seq: Option<u64>,
+    /// Highest historical `frame.epoch` folded for forward log entries up to `seq`, kept
+    /// distinct from live authority `epoch` so catching up across an authority restart never
+    /// rejects earlier-epoch backlog entries as rollbacks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor_epoch: Option<u64>,
+    /// Durable monotonic log sequence high-water mark retained across resnapshots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub high_water_seq: Option<u64>,
     pub build: Option<String>,
     pub generations: BTreeMap<String, u64>,
     pub heartbeat_at: Option<Timestamp>,
@@ -152,7 +162,12 @@ use snapshot::heartbeat_owned_resources;
 pub struct Replica {
     pub origin: String,
     position: Position,
+    /// Highest live authority epoch observed (fencing token on `page.epoch` / `snapshot.epoch`).
     epoch: u64,
+    /// Highest historical `frame.epoch` folded for forward log entries at `position`.
+    cursor_epoch: Option<u64>,
+    /// Durable high-water sequence floor retained across resnapshots so snapshots cannot regress.
+    high_water_seq: u64,
     build: Option<String>,
     pub(super) fold: ReplicaFold,
     /// Monotonic counter incremented whenever `fold` changes (snapshot completion or folded
@@ -187,6 +202,13 @@ fn refused(code: Code, reason: Reason, message: String) -> EffectError {
     }
 }
 
+struct AdmittedPage<'a> {
+    backfill: Vec<&'a Frame>,
+    forward: Vec<&'a Frame>,
+    next_cursor_epoch: Option<u64>,
+    duplicates: usize,
+}
+
 impl Replica {
     /// An unplaced replica of `origin` with empty folds of the catalogue Views.
     pub fn new(origin: &str, fold: ReplicaFold) -> Self {
@@ -194,6 +216,8 @@ impl Replica {
             origin: origin.to_owned(),
             position: Position::Unplaced,
             epoch: 0,
+            cursor_epoch: None,
+            high_water_seq: 0,
             build: None,
             fold,
             fold_revision: 0,
@@ -232,12 +256,42 @@ impl Replica {
                 }
             }
         }
+        let high_water_seq = stored
+            .high_water_seq
+            .unwrap_or(0)
+            .max(stored.seq.unwrap_or(0));
+        // A positioned replica written before `cursor_epoch` / `high_water_seq` existed may have
+        // had `epoch` advanced by `page.epoch` ahead of its `seq` cursor during a restart. Keep
+        // its rows, authority epoch, resource generations, and sequence floor intact and trigger a
+        // one-time bounded resnapshot to recover cleanly without losing fencing state.
+        let legacy_untracked_cursor = stored.seq.is_some()
+            && stored.cursor_epoch.is_none()
+            && stored.high_water_seq.is_none()
+            && stored.epoch > 0;
+        let (position, cursor_epoch, moved, durable_meta_dirty) = if legacy_untracked_cursor {
+            tracing::info!(
+                origin = %origin,
+                authority_epoch = stored.epoch,
+                high_water_seq,
+                "federation.replica: scheduling one-time bounded resnapshot to migrate legacy replica cursor"
+            );
+            (Position::Unplaced, None, true, true)
+        } else {
+            (
+                stored
+                    .seq
+                    .map_or(Position::Unplaced, |seq| Position::Following { seq }),
+                stored.cursor_epoch,
+                false,
+                false,
+            )
+        };
         Self {
             origin: origin.to_owned(),
-            position: stored
-                .seq
-                .map_or(Position::Unplaced, |seq| Position::Following { seq }),
+            position,
             epoch: stored.epoch,
+            cursor_epoch,
+            high_water_seq,
             build: stored.build,
             fold,
             fold_revision: 1,
@@ -246,8 +300,8 @@ impl Replica {
             owned_resources: Vec::new(),
             contact: stored.contact,
             dirty: Dirty::default(),
-            moved: false,
-            durable_meta_dirty: false,
+            moved,
+            durable_meta_dirty,
             proxied,
             artifacts,
             contexts,
@@ -277,12 +331,16 @@ impl Replica {
 
     /// The row its store keeps.
     pub fn stored(&self) -> Stored {
+        let seq = match self.position {
+            Position::Following { seq } => Some(seq),
+            Position::Unplaced | Position::Snapshotting(_) => None,
+        };
+        let high_water_seq = self.high_water_seq.max(seq.unwrap_or(0));
         Stored {
             epoch: self.epoch,
-            seq: match self.position {
-                Position::Following { seq } => Some(seq),
-                Position::Unplaced | Position::Snapshotting(_) => None,
-            },
+            seq,
+            cursor_epoch: self.cursor_epoch,
+            high_water_seq: (seq.is_some() || high_water_seq > 0).then_some(high_water_seq),
             build: self.build.clone(),
             generations: self.generations.clone(),
             heartbeat_at: self.heartbeat_at,
@@ -309,6 +367,24 @@ impl Replica {
 
     pub fn epoch(&self) -> u64 {
         self.epoch
+    }
+
+    /// Highest historical `frame.epoch` folded for forward log entries up to `position`.
+    pub fn cursor_epoch(&self) -> Option<u64> {
+        self.cursor_epoch
+    }
+
+    /// Durable sequence floor retained across resnapshots.
+    pub fn high_water_seq(&self) -> u64 {
+        self.high_water_seq
+    }
+
+    /// Ensures the authority's fencing epoch is at least `min_epoch` (e.g., from enrolment).
+    pub fn observe_enrolled_epoch(&mut self, min_epoch: u64) {
+        if min_epoch > self.epoch {
+            self.epoch = min_epoch;
+            self.durable_meta_dirty = true;
+        }
     }
 
     pub fn build(&self) -> Option<&str> {
@@ -343,9 +419,14 @@ impl Replica {
     }
 
     /// The authority said the cursor or the snapshot is outside what it holds: start a new
-    /// snapshot, keeping the rows held until it replaces them.
+    /// snapshot, keeping the rows held and the sequence/generation/epoch fences until it
+    /// replaces them.
     pub fn resnapshot(&mut self) {
+        if let Position::Following { seq } = self.position {
+            self.high_water_seq = self.high_water_seq.max(seq);
+        }
         self.position = Position::Unplaced;
+        self.cursor_epoch = None;
         self.moved = true;
         self.durable_meta_dirty = true;
     }
@@ -386,21 +467,23 @@ impl Replica {
     }
 
     /// Checks every frame before any is folded, so a refused page keeps nothing, and answers
-    /// the frames to fold.
+    /// the backfill frames, sequence-ordered forward frames, new `cursor_epoch` floor, and
+    /// duplicate count.
     fn admit<'a>(
         &self,
         frames: &'a [Frame],
         after: u64,
+        page_epoch: u64,
         me: &str,
-    ) -> Result<(Vec<&'a Frame>, usize), EffectError> {
+    ) -> Result<AdmittedPage<'a>, EffectError> {
         let forward_ops: BTreeSet<OperationId> = frames
             .iter()
             .filter(|f| f.seq > after)
             .map(|f| f.operation)
             .collect();
         let mut seen = BTreeSet::new();
-        let mut generations: BTreeMap<&str, u64> = BTreeMap::new();
-        let mut admitted = Vec::new();
+        let mut backfill = Vec::new();
+        let mut forward = Vec::new();
         let mut duplicates = 0;
         for frame in frames {
             self.check(&frame.origin, me)?;
@@ -419,25 +502,67 @@ impl Replica {
                 continue;
             }
             if frame.seq <= after {
-                // Accept backfilled opening Accepted/Intent entries for a dynamic-feed
+                // Accept backfilled opening Accepted/Intent/Repin entries for a dynamic-feed
                 // Operation whose forward entries appear in this same page when the replica
-                // does not already hold them.
-                let needed_opening =
-                    matches!(frame.entry.body, Body::Accepted(_) | Body::Intent(_))
-                        && forward_ops.contains(&frame.operation)
-                        && !self
-                            .fold
-                            .journal(frame.operation)
-                            .iter()
-                            .any(|e| e.seq == frame.entry.seq);
+                // does not already hold them. Backfill is historical context: it must not claim
+                // a future epoch above `page_epoch`, and it neither advances nor lowers
+                // `cursor_epoch`.
+                let needed_opening = matches!(
+                    frame.entry.body,
+                    Body::Accepted(_)
+                        | Body::Intent(_)
+                        | Body::Admitted(sw_kernel::Admitted::Repin { .. })
+                ) && forward_ops.contains(&frame.operation)
+                    && !self
+                        .fold
+                        .journal(frame.operation)
+                        .iter()
+                        .any(|e| e.seq == frame.entry.seq);
                 if !needed_opening {
                     duplicates += 1;
                     continue;
                 }
+                if frame.epoch > page_epoch {
+                    return Err(refused(
+                        Code::StaleGeneration,
+                        reason::SW_REPLICA_GENERATION,
+                        format!(
+                            "{} sent backfilled entry {} at epoch {}, above page epoch {page_epoch}; nothing was kept",
+                            self.origin, frame.seq, frame.epoch
+                        ),
+                    ));
+                }
+                backfill.push(frame);
+                continue;
             }
-            if frame.epoch < self.epoch {
-                return Err(self.stale(&format!("entry {}", frame.seq), self.epoch, frame.epoch));
+            forward.push(frame);
+        }
+        // Sort backfill and forward frames by sequence so validating against older authorities
+        // (whose in-place heartbeat coalescing could emit frames out of sequence order) still
+        // enforces strict monotonic epoch and resource-generation checks in log order.
+        backfill.sort_by_key(|f| f.seq);
+        forward.sort_by_key(|f| f.seq);
+
+        let mut running_cursor_epoch = self.cursor_epoch;
+        let mut generations: BTreeMap<&str, u64> = BTreeMap::new();
+        for frame in &forward {
+            if frame.epoch > page_epoch {
+                return Err(refused(
+                    Code::StaleGeneration,
+                    reason::SW_REPLICA_GENERATION,
+                    format!(
+                        "{} sent entry {} at epoch {}, above page epoch {page_epoch}; nothing was kept",
+                        self.origin, frame.seq, frame.epoch
+                    ),
+                ));
             }
+            if let Some(floor) = running_cursor_epoch
+                && frame.epoch < floor
+            {
+                return Err(self.stale(&format!("entry {}", frame.seq), floor, frame.epoch));
+            }
+            running_cursor_epoch =
+                Some(running_cursor_epoch.map_or(frame.epoch, |e| e.max(frame.epoch)));
             if let Some(resource) = &frame.resource {
                 let held = generations
                     .get(resource.id.as_str())
@@ -453,9 +578,13 @@ impl Replica {
                 }
                 generations.insert(&resource.id, resource.generation);
             }
-            admitted.push(frame);
         }
-        Ok((admitted, duplicates))
+        Ok(AdmittedPage {
+            backfill,
+            forward,
+            next_cursor_epoch: running_cursor_epoch,
+            duplicates,
+        })
     }
 
     /// Folds one page of the entries after the cursor.
@@ -488,10 +617,41 @@ impl Replica {
         if page.epoch < self.epoch {
             return Err(self.stale("a page", self.epoch, page.epoch));
         }
-        let (frames, duplicates) = self.admit(&page.frames, seq, me)?;
-        let page_artifacts = artifacts::PageArtifactIndex::build(&frames, &page.artifacts);
-        for frame in &frames {
-            self.fold_frame(frame, registry, heartbeat, &page_artifacts, me)?;
+        let AdmittedPage {
+            backfill,
+            forward,
+            next_cursor_epoch,
+            duplicates,
+        } = self.admit(&page.frames, seq, page.epoch, me)?;
+        let mut ordered: Vec<&Frame> = Vec::with_capacity(backfill.len() + forward.len());
+        ordered.extend(backfill.iter().copied());
+        ordered.extend(forward.iter().copied());
+        let page_artifacts = artifacts::PageArtifactIndex::build(&ordered, &page.artifacts);
+        if let Some((missing_seq, missing)) = artifacts::preflight_page_artifacts(
+            &self.artifacts,
+            &ordered,
+            &page_artifacts,
+            heartbeat,
+        ) {
+            self.resnapshot();
+            return Err(refused(
+                Code::Failed,
+                reason::SW_REPLICA_RESNAPSHOT,
+                format!(
+                    "{} omitted required artifact {missing} at seq {missing_seq} not in replica cache; resnapshotting",
+                    self.origin
+                ),
+            ));
+        }
+        for frame in &backfill {
+            self.fold_frame(frame, registry, heartbeat, &page_artifacts, me, true)?;
+        }
+        for frame in &forward {
+            self.fold_frame(frame, registry, heartbeat, &page_artifacts, me, false)?;
+        }
+        if next_cursor_epoch != self.cursor_epoch {
+            self.cursor_epoch = next_cursor_epoch;
+            self.durable_meta_dirty = true;
         }
         if page.epoch > self.epoch {
             self.epoch = page.epoch;
@@ -504,10 +664,11 @@ impl Replica {
         let through = page.through.max(seq);
         if through != seq {
             self.position = Position::Following { seq: through };
+            self.high_water_seq = self.high_water_seq.max(through);
             self.moved = true;
         }
         Ok(Receipt {
-            added: frames.len(),
+            added: ordered.len(),
             duplicates,
             caught_up: page.through >= page.last,
         })
@@ -522,6 +683,7 @@ impl Replica {
         heartbeat: &str,
         page_artifacts: &artifacts::PageArtifactIndex<'_>,
         me: &str,
+        is_backfill: bool,
     ) -> Result<(), EffectError> {
         if let Body::Accepted(accepted) = &frame.entry.body {
             self.contexts.insert(accepted.context.clone());
@@ -529,23 +691,26 @@ impl Replica {
         if self.proxied.take(&frame.entry, me) {
             self.dirty.proxied.insert(frame.operation);
         }
-        if let Some(tombstone) = &frame.tombstone
-            && self
-                .proxied
-                .tombstone(frame.operation, |seq: Seq| tombstone.deleted(seq))
-        {
-            self.dirty.proxied.insert(frame.operation);
-        }
-        if let Some(resource) = &frame.resource {
-            let held = self.generations.entry(resource.id.clone()).or_default();
-            if resource.generation > *held {
-                *held = resource.generation;
-                self.moved = true;
-                self.durable_meta_dirty = true;
+        if !is_backfill {
+            if let Some(tombstone) = &frame.tombstone
+                && self
+                    .proxied
+                    .tombstone(frame.operation, |seq: Seq| tombstone.deleted(seq))
+            {
+                self.dirty.proxied.insert(frame.operation);
+            }
+            if let Some(resource) = &frame.resource {
+                let held = self.generations.entry(resource.id.clone()).or_default();
+                if resource.generation > *held {
+                    *held = resource.generation;
+                    self.moved = true;
+                    self.durable_meta_dirty = true;
+                }
             }
         }
         if frame.capability.as_str() == heartbeat {
-            if let Body::Result(res) = &frame.entry.body
+            if !is_backfill
+                && let Body::Result(res) = &frame.entry.body
                 && self.heartbeat_at.is_none_or(|at| at < frame.entry.at)
             {
                 self.heartbeat_at = Some(frame.entry.at);
@@ -595,11 +760,14 @@ impl Replica {
             self.fold_revision = self.fold_revision.wrapping_add(1);
         }
         self.dirty.journals.insert(operation);
-        if matches!(frame.entry.body, Body::Settled(_)) && self.fold.journal(operation).is_empty() {
+        if !is_backfill
+            && matches!(frame.entry.body, Body::Settled(_))
+            && self.fold.journal(operation).is_empty()
+        {
             self.artifacts.drop_operation(operation);
             self.dirty.dropped_artifact_ops.insert(operation);
         }
-        if let Some(tombstone) = &frame.tombstone {
+        if !is_backfill && let Some(tombstone) = &frame.tombstone {
             self.fold
                 .tombstone(operation, |seq: Seq| tombstone.deleted(seq));
             self.artifacts

@@ -108,8 +108,27 @@ pub struct StoreArtifactStats {
     pub freelist_count: u64,
 }
 
+const ADDITIONS: &[sw_store::Addition] = &[
+    sw_store::Addition {
+        record: "origins",
+        path: "/properties",
+        member: "cursor_epoch",
+    },
+    sw_store::Addition {
+        record: "origins",
+        path: "/properties",
+        member: "high_water_seq",
+    },
+];
+
 /// The replicas' store catalogue.
-pub const CATALOGUE: Catalogue = Catalogue::new(RECORDS);
+pub const CATALOGUE: Catalogue = Catalogue::with_history(
+    RECORDS,
+    sw_store::History {
+        additions: ADDITIONS,
+        retired: &[],
+    },
+);
 
 /// The replicas' store beside the daemon's, `swd.replicas.db` for `swd.db`.
 pub fn path_beside(store: &Path) -> std::path::PathBuf {
@@ -667,6 +686,47 @@ mod tests {
         assert!(
             !files.iter().any(|name| name.contains(".unreadable-")),
             "expected no .unreadable-* debris when rebuilding swd.replicas.db, found: {files:?}"
+        );
+    }
+
+    #[test]
+    fn legacy_origins_db_upgrades_in_place_without_wiping_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("swd.replicas.db");
+
+        // Create a pre-addition swd.replicas.db with the exact baseline schema and a legacy row.
+        const BASELINE: Catalogue = Catalogue::new(RECORDS);
+        {
+            let (mut old, opening) = Store::open(&path, &BASELINE).unwrap();
+            assert_eq!(opening, sw_store::Opening::Created);
+            old.normal(|tx| {
+                tx.execute(
+                    "INSERT INTO origins (origin, body) VALUES (?1, ?2)",
+                    (
+                        "dmn_01M8Q3HAEDKPJBW74TDR9J5YK8",
+                        r#"{"epoch":126,"seq":2123005,"build":"swd dev","generations":{"boat/ml-lab-base":5},"heartbeat_at":"2026-12-13T17:49:37.94Z","contact":"2026-12-13T17:49:43.082949Z"}"#,
+                    ),
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        }
+
+        // Opening with CATALOGUE (History additions) must preserve the DB and migrate the cursor.
+        let mut replicas = Replicas::open(&path).expect("kept store opens cleanly");
+        let empty = ReplicaFold::new(std::iter::empty());
+        let loaded = replicas.load(&empty).expect("load legacy origins");
+        assert_eq!(loaded.len(), 1);
+        let r = &loaded[0];
+        assert_eq!(r.origin, "dmn_01M8Q3HAEDKPJBW74TDR9J5YK8");
+        assert_eq!(r.epoch(), 126);
+        assert_eq!(r.high_water_seq(), 2_123_005);
+        assert_eq!(
+            r.ask(),
+            crate::replica::Ask::Snapshot {
+                seq: None,
+                offset: 0
+            }
         );
     }
 }

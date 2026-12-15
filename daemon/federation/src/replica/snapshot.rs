@@ -23,10 +23,28 @@ impl Replica {
             self.position = Position::Unplaced;
             return Err(self.stale("a snapshot", self.epoch, page.epoch));
         }
+        if page.seq < self.high_water_seq {
+            self.position = Position::Unplaced;
+            return Err(self.stale("a snapshot sequence", self.high_water_seq, page.seq));
+        }
+        if page.next != 0 && (page.next <= page.offset || page.next > page.total) {
+            self.position = Position::Unplaced;
+            self.moved = true;
+            self.durable_meta_dirty = true;
+            return Err(refused(
+                Code::Failed,
+                reason::SW_REPLICA_SNAPSHOT,
+                format!(
+                    "a snapshot page of {} at {} named invalid next offset {} (offset {}, total {}); the next exchange starts again",
+                    self.origin, page.seq, page.next, page.offset, page.total
+                ),
+            ));
+        }
         let mut staged = match std::mem::replace(&mut self.position, Position::Unplaced) {
             _ if page.offset == 0 => Box::new(Staged {
                 seq: page.seq,
                 epoch: page.epoch,
+                total: page.total,
                 next: 0,
                 fold: empty.emptied(),
                 generations: BTreeMap::new(),
@@ -37,7 +55,10 @@ impl Replica {
                 contexts: BTreeSet::new(),
             }),
             Position::Snapshotting(staged)
-                if staged.seq == page.seq && staged.next == page.offset =>
+                if staged.seq == page.seq
+                    && staged.epoch == page.epoch
+                    && staged.total == page.total
+                    && staged.next == page.offset =>
             {
                 staged
             }
@@ -55,6 +76,20 @@ impl Replica {
             }
         };
         for generation in &page.generations {
+            let floor = staged
+                .generations
+                .get(&generation.id)
+                .copied()
+                .or_else(|| self.generations.get(&generation.id).copied())
+                .unwrap_or(0);
+            if generation.generation < floor {
+                self.position = Position::Unplaced;
+                return Err(self.stale(
+                    &format!("resource {}", generation.id),
+                    floor,
+                    generation.generation,
+                ));
+            }
             staged
                 .generations
                 .insert(generation.id.clone(), generation.generation);
@@ -68,6 +103,28 @@ impl Replica {
             artifacts::PageArtifactIndex::build_owned(&page.frames, &page.artifacts);
         for frame in page.frames {
             self.check(&frame.origin, me)?;
+            if frame.entry.seq.get() != frame.seq || frame.entry.operation != frame.operation {
+                self.position = Position::Unplaced;
+                return Err(refused(
+                    Code::Failed,
+                    reason::SW_REPLICA_ENTRY,
+                    format!(
+                        "{} sent a snapshot frame at {} whose entry is {} of {}",
+                        self.origin, frame.seq, frame.entry.seq, frame.entry.operation
+                    ),
+                ));
+            }
+            if frame.epoch > page.epoch {
+                self.position = Position::Unplaced;
+                return Err(refused(
+                    Code::StaleGeneration,
+                    reason::SW_REPLICA_GENERATION,
+                    format!(
+                        "{} sent snapshot entry {} at epoch {}, above snapshot epoch {}; nothing was kept",
+                        self.origin, frame.seq, frame.epoch, page.epoch
+                    ),
+                ));
+            }
             if frame.capability.as_str() == heartbeat {
                 if let Body::Result(res) = &frame.entry.body
                     && staged.heartbeat_at.is_none_or(|at| at < frame.entry.at)
@@ -82,8 +139,21 @@ impl Replica {
             if let Body::Accepted(accepted) = &frame.entry.body {
                 staged.contexts.insert(accepted.context.clone());
             }
-            let _ =
+            let ingested =
                 artifacts::ingest_frame_artifacts(&mut staged.artifacts, &frame, &page_artifacts);
+            if let Some(missing) = ingested.missing_required {
+                self.position = Position::Unplaced;
+                self.moved = true;
+                self.durable_meta_dirty = true;
+                return Err(refused(
+                    Code::Failed,
+                    reason::SW_REPLICA_SNAPSHOT,
+                    format!(
+                        "{} omitted required snapshot artifact {missing} at seq {}; restarting snapshot",
+                        self.origin, frame.seq
+                    ),
+                ));
+            }
             staged.proxied.take(&frame.entry, me);
             staged.fold.hold(frame.entry);
         }
@@ -109,12 +179,19 @@ impl Replica {
         self.proxied = proxied;
         self.artifacts = artifacts;
         self.contexts = contexts;
-        self.generations = generations;
+        for (id, generation) in generations {
+            let entry = self.generations.entry(id).or_default();
+            if generation > *entry {
+                *entry = generation;
+            }
+        }
         if heartbeat_at.is_some() {
             self.owned_resources = owned_resources;
         }
         self.heartbeat_at = heartbeat_at.or(self.heartbeat_at);
         self.epoch = self.epoch.max(epoch);
+        self.cursor_epoch = Some(self.cursor_epoch.map_or(epoch, |prev| prev.max(epoch)));
+        self.high_water_seq = self.high_water_seq.max(seq);
         self.build = Some(page.build);
         self.position = Position::Following { seq };
         self.dirty.reset = true;

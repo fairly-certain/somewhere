@@ -60,7 +60,7 @@ pub(crate) struct Held {
 #[derive(Debug, Default)]
 pub struct Served {
     reader: tokio::sync::Mutex<Option<Arc<Mutex<LogReader>>>>,
-    held: Mutex<BTreeMap<String, Held>>,
+    held: Mutex<BTreeMap<String, Arc<Held>>>,
     /// Base replication permit derived once from the immutable registry and View folds.
     permit_base: OnceLock<Permit>,
     /// Per-catalogue confirmed artifact content digests to avoid re-shipping identical bodies
@@ -309,7 +309,7 @@ impl Served {
                     entry,
                 })));
             }
-            let held = Held {
+            let held = Arc::new(Held {
                 seq: snapshot.cursor.seq.get(),
                 epoch,
                 generations: snapshot
@@ -319,7 +319,7 @@ impl Served {
                     .collect(),
                 parts,
                 taken: daemon.now(),
-            };
+            });
             self.held
                 .lock()
                 .map_err(store)?
@@ -379,7 +379,7 @@ struct KnownOp {
     target: Option<String>,
     carried: bool,
     dynamic_only: bool,
-    opening: Vec<Entry>,
+    opening: Vec<(u64, Entry)>,
 }
 
 type Known = Option<KnownOp>;
@@ -396,6 +396,7 @@ fn known(
     let mut opening = Vec::new();
     for logged in journal.iter().take(2) {
         if let Ok(entry) = &logged.entry {
+            let open_epoch = logged.cursor.epoch.get();
             match &entry.body {
                 Body::Accepted(accepted) => {
                     capability = Some(accepted.capability.clone());
@@ -406,7 +407,7 @@ fn known(
                             .and_then(|d| d.proxy.as_ref())
                             .is_some_and(|p| p.via == catalogue)
                     });
-                    opening.push(entry.clone());
+                    opening.push((open_epoch, entry.clone()));
                 }
                 Body::Intent(intent) => {
                     target = capability
@@ -415,7 +416,7 @@ fn known(
                         .and_then(|pointer| intent.arguments.pointer(pointer))
                         .and_then(serde_json::Value::as_str)
                         .map(str::to_owned);
-                    opening.push(entry.clone());
+                    opening.push((open_epoch, entry.clone()));
                 }
                 _ => {}
             }
@@ -452,7 +453,7 @@ fn known(
                         Body::Admitted(sw_kernel::Admitted::Repin { .. })
                     )
                 {
-                    opening.push(entry.clone());
+                    opening.push((logged.cursor.epoch.get(), entry.clone()));
                 }
             }
         }
@@ -515,8 +516,8 @@ fn read_page(
     let mut page_live_ops: BTreeMap<OperationId, BTreeSet<String>> = BTreeMap::new();
     let mut page_refs: BTreeSet<String> = BTreeSet::new();
     let mut invalidated: Vec<(OperationId, BTreeSet<String>)> = Vec::new();
-    let mut heartbeat_frame_index: Option<usize> = None;
-    let (mut read, mut used) = (0, 0);
+    let mut heartbeat_frame_index: Option<(usize, usize)> = None;
+    let (mut read, mut used) = (0usize, 0usize);
     while read < MAX_ROWS {
         let rows = reader
             .after(Seq::new(page.through), CHUNK.min(MAX_ROWS - read))
@@ -568,11 +569,11 @@ fn read_page(
             // can always fold the Operation cleanly.
             let mut prefix_frames = Vec::new();
             if op.dynamic_only && !backfilled.contains(&operation) {
-                for open in &op.opening {
+                for (open_epoch, open) in &op.opening {
                     if open.seq.get() <= after {
                         prefix_frames.push(Frame {
                             origin: origin.clone(),
-                            epoch,
+                            epoch: *open_epoch,
                             seq: open.seq.get(),
                             operation,
                             capability: op.capability.clone(),
@@ -598,14 +599,19 @@ fn read_page(
                 tombstone,
                 entry,
             };
+            let frame_bytes = size(&frame);
             let n = prefix_frames.iter().map(size).sum::<usize>()
-                + size(&frame)
+                + frame_bytes
                 + shipped.iter().map(size).sum::<usize>();
-            if is_plain_heartbeat
-                && let Some(prev_idx) = heartbeat_frame_index
-                && let Some(slot) = page.frames.get_mut(prev_idx)
-            {
-                *slot = frame;
+            if is_plain_heartbeat && let Some((prev_idx, prev_bytes)) = heartbeat_frame_index {
+                let next_used = used.saturating_sub(prev_bytes) + n;
+                if page.frames.len() > 1 && next_used > budget {
+                    return Ok((page, page_live_ops, invalidated));
+                }
+                page.frames.remove(prev_idx);
+                used = next_used;
+                heartbeat_frame_index = Some((page.frames.len(), frame_bytes));
+                page.frames.push(frame);
                 page.through = seq;
                 continue;
             }
@@ -618,7 +624,7 @@ fn read_page(
                 page.frames.extend(prefix_frames);
             }
             if is_plain_heartbeat {
-                heartbeat_frame_index = Some(page.frames.len());
+                heartbeat_frame_index = Some((page.frames.len(), frame_bytes));
             }
             page.frames.push(frame);
             for artifact in shipped {

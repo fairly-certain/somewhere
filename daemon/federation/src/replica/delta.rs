@@ -123,4 +123,12 @@ impl Replica {
         self.saved();
         Some(delta)
     }
+
+    /// Marks the replica for a full durable rewrite after a SQLite save fails so the next
+    /// commit cannot advance the persisted cursor past an unpersisted fold or journal delta.
+    pub fn mark_save_failed(&mut self) {
+        self.dirty.reset = true;
+        self.moved = true;
+        self.durable_meta_dirty = true;
+    }
 }

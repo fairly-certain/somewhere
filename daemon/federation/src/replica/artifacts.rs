@@ -247,6 +247,42 @@ pub(crate) struct IngestOutcome {
     pub(crate) missing_required: Option<String>,
 }
 
+/// Preflights all admitted frames against `store` and `page_index` before mutating any replica
+/// state so a missing required artifact refuses the page atomically.
+pub(crate) fn preflight_page_artifacts(
+    store: &ReplicaArtifacts,
+    frames: &[&Frame],
+    page_index: &PageArtifactIndex<'_>,
+    heartbeat: &str,
+) -> Option<(u64, String)> {
+    let mut introduced_digests: BTreeSet<String> = BTreeSet::new();
+    for frame in frames {
+        if frame.capability.as_str() == heartbeat {
+            continue;
+        }
+        let Body::Result(result) = &frame.entry.body else {
+            continue;
+        };
+        let needs_artifact = result.output_artifact.is_some() || result.output.is_empty();
+        for art in &result.artifacts {
+            let ref_str = art.reference.to_string();
+            let digest = art.content.to_string();
+            if page_index.get(&ref_str, Some(&digest)).is_some() {
+                introduced_digests.insert(digest);
+                continue;
+            }
+            if store.blob(&digest).is_some() || introduced_digests.contains(&digest) {
+                continue;
+            }
+            let is_required = result.output_artifact == Some(art.reference) || needs_artifact;
+            if is_required {
+                return Some((frame.seq, format!("{ref_str} ({digest})")));
+            }
+        }
+    }
+    None
+}
+
 /// Records any artifacts referenced by `frame` into `store`, returning newly added digests,
 /// newly added `(operation, seq, ref, digest)` links, and whether a required body was missing.
 pub(crate) fn ingest_frame_artifacts(
