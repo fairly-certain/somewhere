@@ -237,3 +237,155 @@ fn the_conformance_suite_passes_every_line_through_the_process() {
     assert!(left.is_empty(), "the suite left {left:?}");
     runtime.block_on(process.kill());
 }
+
+#[test]
+fn a_large_upload_above_four_mib_succeeds_through_the_process() {
+    use sw_compute::{
+        CommitStagedRequest, FileTransferReply, StageWriteRequest, download_file_streaming,
+        sha256_hex,
+    };
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("a tokio runtime");
+    let clock = clock();
+    let tmp = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir_all(tmp.path().join("root")).expect("root home");
+    let fake = FakeEngine::new(clock.clone());
+    fake.run_for_real(tmp.path());
+
+    let factory = sw_provider_docker::factory().expect("the factory");
+    let session = Session::new(
+        provider(
+            &factory,
+            &sw_sdk::manifest::role::<sw_provider_docker::Docker>(&sw_provider_docker::package()),
+        ),
+        Forbidden::default(),
+    );
+    let mut process = runtime
+        .block_on(Spawned::start(
+            Path::new(env!("CARGO_BIN_EXE_sw-kind-docker")),
+            &session,
+            &factory,
+            16,
+        ))
+        .expect("the bundle's process starts");
+    let remote_factory = session.factory();
+    let instance = (remote_factory.build)(
+        &remote_factory,
+        &InstanceConfig {
+            id: InstanceId::new("docker-large").expect("an ID"),
+            kind: remote_factory.kind.clone(),
+            configuration: config(),
+        },
+        &Deps {
+            clock: clock.clone(),
+            process: None,
+            http: Some(fake.clone()),
+            secrets: None,
+        },
+    )
+    .expect("configured remote instance");
+
+    let allocator = instance.allocator.clone().expect("allocator");
+    let lifecycle = instance.lifecycle.clone().expect("lifecycle");
+    let ft = instance
+        .file_transfer
+        .clone()
+        .expect("native file_transfer");
+
+    // Finding B: frame-safe negotiated limits must fit comfortably inside the 4 MiB JSON frame.
+    let caps = ft.capabilities();
+    assert!(caps.max_request_bytes <= 2 * 1024 * 1024);
+    assert!(caps.max_response_bytes <= 2 * 1024 * 1024);
+
+    runtime.block_on(async {
+        let plan = allocator
+            .plan(AllocationRequest::Create {
+                name: Some("bigbox".into()),
+                spec: Spec::default(),
+                purpose: None,
+                metadata: Default::default(),
+                ttl_seconds: None,
+                reap_action: None,
+                lease_until: None,
+            })
+            .expect("plan");
+        allocator
+            .apply(&context(&clock, 1), plan)
+            .await
+            .expect("create");
+        lifecycle
+            .transition(
+                &context(&clock, 2),
+                sw_compute::TransitionRequest {
+                    resource: "bigbox".into(),
+                    action: sw_compute::LifecycleAction::Start,
+                    generation: None,
+                },
+            )
+            .await
+            .expect("start");
+
+        // 4.5 MiB payload (> 4 MiB archive limit), uploaded in frame-safe max_request_bytes chunks.
+        let total = 4 * 1024 * 1024 + 512 * 1024;
+        let payload: Vec<u8> = (0..total).map(|i| ((i * 37 + 11) % 256) as u8).collect();
+        let want_sha = sha256_hex(&payload);
+        let chunk_size = caps.max_request_bytes as usize;
+        let op = context(&clock, 3);
+        let mut offset = 0usize;
+        while offset < payload.len() {
+            let end = (offset + chunk_size).min(payload.len());
+            let reply = ft
+                .stage_write_range(
+                    &op,
+                    StageWriteRequest {
+                        machine: "bigbox".into(),
+                        stage_id: "large-up-1".into(),
+                        path: "dist/large.bin".into(),
+                        offset: offset as u64,
+                        data: payload[offset..end].to_vec(),
+                    },
+                )
+                .await
+                .expect("stage chunk succeeds through bundle process");
+            assert!(matches!(reply, FileTransferReply::Ok(_)));
+            offset = end;
+        }
+        let committed = ft
+            .commit_staged_file(
+                &op,
+                CommitStagedRequest {
+                    machine: "bigbox".into(),
+                    stage_id: "large-up-1".into(),
+                    path: "dist/large.bin".into(),
+                    expected_size: payload.len() as u64,
+                    expected_sha256: want_sha.clone(),
+                    mode: 0o640,
+                },
+            )
+            .await
+            .expect("large commit succeeds through bundle process");
+        assert!(matches!(committed, FileTransferReply::Ok(r) if r.sha256 == want_sha));
+
+        let mut downloaded = Vec::with_capacity(payload.len());
+        let dl = download_file_streaming(
+            ft.as_ref(),
+            &op,
+            "bigbox",
+            "dist/large.bin",
+            caps.max_response_bytes,
+            |chunk| {
+                downloaded.extend_from_slice(chunk);
+                Ok(())
+            },
+        )
+        .await
+        .expect("large download succeeds");
+        assert!(matches!(dl, FileTransferReply::Ok(r) if r.sha256 == want_sha));
+        assert_eq!(downloaded, payload);
+    });
+    runtime.block_on(process.kill());
+}

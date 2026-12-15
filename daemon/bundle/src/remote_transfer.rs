@@ -3,14 +3,17 @@
 use serde_json::json;
 use sw_compute::{
     AbortStagedRequest, Action, CommitStagedReply, CommitStagedRequest, DownloadRangeReply,
-    DownloadRangeRequest, FileTransfer, FileTransferReply, MAX_TRANSFER_CHUNK_BYTES, NetworkScope,
-    OperationContext, StageWriteReply, StageWriteRequest, TransferCapabilities, TransferFuture,
-    TransferStatReply, TransferStatRequest,
+    DownloadRangeRequest, FileTransfer, FileTransferReply, NetworkScope, OperationContext,
+    ProviderRefusal, StageWriteReply, StageWriteRequest, TransferCapabilities, TransferFuture,
+    TransferStatReply, TransferStatRequest, transfer,
 };
 
 use crate::remote::{Class, Remote, lock};
 use crate::wire::{WireOp, method};
-use crate::wire_transfer::{WireDownloadRangeReply, WireStageWriteRequest, decode_download_reply};
+use crate::wire_transfer::{
+    MAX_FRAME_SAFE_TRANSFER_CHUNK_BYTES, WireDownloadRangeReply, WireStageWriteRequest,
+    decode_download_reply,
+};
 
 /// Default advertised capabilities for a bundle declaring `file_transfer: true` before its
 /// first `instance.configure` response populates the exact runtime capabilities.
@@ -21,15 +24,15 @@ pub(crate) fn default_native_capabilities() -> TransferCapabilities {
         immutable_read: false,
         source_digest: true,
         staging: true,
-        atomic_file_replace: true,
+        atomic_file_replace: false,
         atomic_tree_swap: false,
         conditional_commit: false,
         durable_resume: false,
         guest_companion: false,
         binary_stream: true,
         sparse_extents: false,
-        max_request_bytes: MAX_TRANSFER_CHUNK_BYTES,
-        max_response_bytes: MAX_TRANSFER_CHUNK_BYTES,
+        max_request_bytes: MAX_FRAME_SAFE_TRANSFER_CHUNK_BYTES,
+        max_response_bytes: MAX_FRAME_SAFE_TRANSFER_CHUNK_BYTES,
         max_parallel: 4,
         network_scope: NetworkScope::LocalOnly,
     }
@@ -37,10 +40,17 @@ pub(crate) fn default_native_capabilities() -> TransferCapabilities {
 
 impl FileTransfer for Remote {
     fn capabilities(&self) -> TransferCapabilities {
-        lock(&self.shared.transfer_caps)
+        let mut caps = lock(&self.shared.transfer_caps)
             .get(&self.instance)
             .cloned()
-            .unwrap_or_else(default_native_capabilities)
+            .unwrap_or_else(default_native_capabilities);
+        caps.max_request_bytes = caps
+            .max_request_bytes
+            .min(MAX_FRAME_SAFE_TRANSFER_CHUNK_BYTES);
+        caps.max_response_bytes = caps
+            .max_response_bytes
+            .min(MAX_FRAME_SAFE_TRANSFER_CHUNK_BYTES);
+        caps
     }
 
     fn stat_file<'a>(
@@ -60,8 +70,9 @@ impl FileTransfer for Remote {
     fn download_range<'a>(
         &'a self,
         op: &'a OperationContext,
-        request: DownloadRangeRequest,
+        mut request: DownloadRangeRequest,
     ) -> TransferFuture<'a, DownloadRangeReply> {
+        request.length = request.length.min(MAX_FRAME_SAFE_TRANSFER_CHUNK_BYTES);
         Box::pin(async move {
             let wire: FileTransferReply<WireDownloadRangeReply> = self
                 .send(
@@ -81,6 +92,20 @@ impl FileTransfer for Remote {
         op: &'a OperationContext,
         request: StageWriteRequest,
     ) -> TransferFuture<'a, StageWriteReply> {
+        if request.data.len() as u64 > MAX_FRAME_SAFE_TRANSFER_CHUNK_BYTES {
+            let machine = request.machine;
+            return Box::pin(async move {
+                Err(ProviderRefusal::new(
+                    transfer::reason::SW_BROKER_BODY_LIMIT,
+                    format!(
+                        "staged chunk exceeds bundle frame-safe limit of {MAX_FRAME_SAFE_TRANSFER_CHUNK_BYTES} bytes"
+                    ),
+                )
+                .action(Action::EXEC)
+                .resource(machine)
+                .into())
+            });
+        }
         let wire = WireStageWriteRequest::from(request);
         Box::pin(self.send(
             Self::write(op, Action::EXEC),

@@ -254,15 +254,22 @@ pub(crate) fn decode_single_entry_tar(
         let size = pax_size.take().unwrap_or(header_size);
         let size_usize = usize::try_from(size)
             .map_err(|_| integrity_err(machine, "Docker archive entry size overflow"))?;
-        let padded = size_usize.next_multiple_of(512);
-        if pos.saturating_add(padded) > raw.len() {
+        let remaining = raw.len().saturating_sub(pos);
+        if size_usize > remaining {
             return Err(integrity_err(
                 machine,
                 "truncated Docker archive entry payload",
             ));
         }
+        let padded = size_usize
+            .checked_next_multiple_of(512)
+            .ok_or_else(|| integrity_err(machine, "Docker archive entry padding overflow"))?;
+        let next_pos = pos
+            .checked_add(padded)
+            .filter(|&end| end <= raw.len())
+            .ok_or_else(|| integrity_err(machine, "truncated Docker archive entry payload"))?;
         let payload = &raw[pos..pos + size_usize];
-        pos += padded;
+        pos = next_pos;
 
         match typeflag {
             b'x' => {
@@ -416,5 +423,26 @@ mod tests {
         bad_pax.extend_from_slice(b"999 bad=\n");
         bad_pax.resize(1024 + 1024, 0);
         assert!(decode_single_entry_tar(&bad_pax, None, "m").is_err());
+
+        // Finding L: PAX size near usize::MAX must refuse cleanly without arithmetic overflow panic.
+        for huge in [usize::MAX as u64, (usize::MAX - 10) as u64, u64::MAX] {
+            let rec = format_pax_record("size", &huge.to_string());
+            let mut buf = Vec::new();
+            let pax_h = build_ustar_header(b"PaxHeaders/huge", 0o600, rec.len() as u64, b'x')
+                .expect("pax hdr");
+            buf.extend_from_slice(&pax_h);
+            buf.extend_from_slice(&rec);
+            let pad = (512 - (rec.len() % 512)) % 512;
+            buf.resize(buf.len() + pad, 0);
+            let file_h = build_ustar_header(b"huge.bin", 0o600, 0, b'0').expect("file hdr");
+            buf.extend_from_slice(&file_h);
+            buf.resize(buf.len() + 1024, 0);
+            let err = decode_single_entry_tar(&buf, Some("huge.bin"), "m")
+                .expect_err("huge PAX size must fail without panic");
+            assert_eq!(
+                err.refusal().expect("refusal").reason,
+                transfer::reason::SW_TRANSFER_INTEGRITY
+            );
+        }
     }
 }

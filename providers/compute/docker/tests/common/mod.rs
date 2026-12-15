@@ -1119,10 +1119,38 @@ fn run(
     if let Some((out, err)) = sw_conformance::binary_output_reply(argv) {
         return (0, out.to_vec(), err.to_vec());
     }
-    if let ["sh", "-c", _, "sw-docker-mkdir", parent_dir] = words.as_slice() {
+    if let [
+        "sh",
+        "-c",
+        _,
+        "sw-docker-prepare",
+        parent_dir,
+        dest_leaf,
+        _stage_dir,
+    ] = words.as_slice()
+    {
         if staged.contains_key(*parent_dir) {
             return (77, Vec::new(), b"parent is a file\n".to_vec());
         }
+        let full = if *parent_dir == "/" {
+            format!("/{dest_leaf}")
+        } else {
+            format!("{parent_dir}/{dest_leaf}")
+        };
+        let prefix = format!("{}/", full.trim_end_matches('/'));
+        if staged.keys().any(|k| k.starts_with(&prefix)) {
+            return (77, Vec::new(), b"dest is dir\n".to_vec());
+        }
+        return (0, Vec::new(), Vec::new());
+    }
+    if let ["sh", "-c", _, "sw-docker-cleanup", parent_dir, stage_dir] = words.as_slice() {
+        let prefix = if *parent_dir == "/" {
+            format!("/{stage_dir}/")
+        } else {
+            format!("{parent_dir}/{stage_dir}/")
+        };
+        staged.retain(|k, _| !k.starts_with(&prefix));
+        staged_modes.retain(|k, _| !k.starts_with(&prefix));
         return (0, Vec::new(), Vec::new());
     }
     if let [
@@ -1130,17 +1158,29 @@ fn run(
         "-c",
         _,
         "sw-docker-commit",
-        dest,
-        stage,
+        parent_dir,
+        dest_leaf,
+        stage_dir,
+        stage_leaf,
         exp_size,
         exp_sha,
         mode_octal,
     ] = words.as_slice()
     {
-        let Some(bytes) = staged.remove(*stage) else {
+        let stage = if *parent_dir == "/" {
+            format!("/{stage_dir}/{stage_leaf}")
+        } else {
+            format!("{parent_dir}/{stage_dir}/{stage_leaf}")
+        };
+        let dest = if *parent_dir == "/" {
+            format!("/{dest_leaf}")
+        } else {
+            format!("{parent_dir}/{dest_leaf}")
+        };
+        let Some(bytes) = staged.remove(&stage) else {
             return (76, Vec::new(), b"missing stage\n".to_vec());
         };
-        staged_modes.remove(*stage);
+        staged_modes.remove(&stage);
         let prefix = format!("{}/", dest.trim_end_matches('/'));
         if staged.keys().any(|k| k.starts_with(&prefix)) {
             return (77, Vec::new(), b"dest is dir\n".to_vec());
@@ -1153,8 +1193,8 @@ fn run(
             return (76, Vec::new(), b"integrity mismatch\n".to_vec());
         }
         let mode = u32::from_str_radix(mode_octal, 8).unwrap_or(0o600) & 0o777;
-        staged.insert((*dest).to_owned(), bytes);
-        staged_modes.insert((*dest).to_owned(), mode);
+        staged.insert(dest.clone(), bytes);
+        staged_modes.insert(dest, mode);
         return (0, Vec::new(), Vec::new());
     }
     if let ["sh", "-c", _, "forge-stdin", path, inner @ ..] = words.as_slice() {

@@ -5,6 +5,10 @@ use sw_compute::{DownloadRangeReply, FileTransferReply, StageWriteRequest};
 
 use crate::wire::Bytes;
 
+/// Maximum raw transfer chunk size safely carried inside one 4 MiB JSON-RPC frame
+/// (`frame::MAX_FRAME`) after 4/3 base64 expansion and envelope overhead (2 MiB -> ~2.67 MiB).
+pub(crate) const MAX_FRAME_SAFE_TRANSFER_CHUNK_BYTES: u64 = 2 * 1024 * 1024;
+
 /// Wire encoding of [`DownloadRangeReply`] carrying `data` as base64.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

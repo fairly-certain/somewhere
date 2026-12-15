@@ -2,27 +2,30 @@
 //! (`HEAD`, `GET`, and `PUT /containers/{id}/archive`) paired with confined atomic sibling
 //! publication and automatic size-aware bounded range fallback for large files (> 4 MiB).
 
+#[path = "file_transfer_commit.rs"]
+mod commit;
+
 use std::sync::Arc;
 
 use jiff::Timestamp;
 use sw_compute::{
     AbortStagedRequest, Action, CommitStagedReply, CommitStagedRequest, DownloadRangeReply,
     DownloadRangeRequest, Executor, ExecutorTransferFallback, FileTransfer, FileTransferReply,
-    MAX_TRANSFER_CHUNK_BYTES, OperationContext, ProviderError, ProviderRefusal, RunReply,
-    RunRequest, StageWriteReply, StageWriteRequest, TransferCapabilities, TransferEntryKind,
-    TransferFuture, TransferStatReply, TransferStatRequest, normalize_sha256_hex, reason,
-    sha256_hex, transfer, validate_stage_id, validate_transfer_mode, validate_transfer_path,
+    OperationContext, ProviderError, ProviderRefusal, RunReply, RunRequest, StageWriteReply,
+    StageWriteRequest, TransferCapabilities, TransferEntryKind, TransferFuture, TransferStatReply,
+    TransferStatRequest, normalize_sha256_hex, reason, sha256_hex, transfer, validate_stage_id,
+    validate_transfer_mode, validate_transfer_path,
 };
 
 use crate::archive_api::{
-    ATOMIC_COMMIT_SCRIPT, ENSURE_PARENT_SCRIPT, MAX_DIRECT_ARCHIVE_BYTES, PathStatHeader,
+    DOCKER_TRANSFER_MAX_CHUNK_BYTES, MAX_DIRECT_ARCHIVE_BYTES, PathStatHeader,
     classify_docker_mode, decode_base64_header, split_parent_and_leaf,
 };
 use crate::engine::EngineError;
 use crate::exec::home as container_home;
 use crate::instance::{Docker, Found, before, generation, refuse};
 use crate::stage::{StageKey, StagedStore};
-use crate::tar::{decode_single_entry_tar, encode_single_file_tar};
+use crate::tar::decode_single_entry_tar;
 use crate::wire::{ContainerInspect, ContainerStatus};
 
 /// Threshold above which partial-range reads delegate to `ExecutorTransferFallback` so
@@ -31,8 +34,8 @@ const DIRECT_PARTIAL_RANGE_LIMIT: u64 = 256 * 1024;
 
 /// Native Docker [`FileTransfer`] implementation.
 pub(crate) struct DockerFileTransfer {
-    docker: Arc<Docker>,
-    fallback: ExecutorTransferFallback,
+    pub(super) docker: Arc<Docker>,
+    pub(super) fallback: ExecutorTransferFallback,
     staged: StagedStore,
 }
 
@@ -118,7 +121,7 @@ impl DockerFileTransfer {
         Ok(Ok(inspected))
     }
 
-    fn resolve_container_path(
+    pub(super) fn resolve_container_path(
         &self,
         container: &ContainerInspect,
         machine: &str,
@@ -139,7 +142,7 @@ impl DockerFileTransfer {
         Ok(format!("{}/{}", home.trim_end_matches('/'), clean))
     }
 
-    async fn inspect_path_stat(
+    pub(super) async fn inspect_path_stat(
         &self,
         container_id: &str,
         full_path: &str,
@@ -177,7 +180,7 @@ impl DockerFileTransfer {
         }
     }
 
-    async fn run_helper_exit(
+    pub(super) async fn run_helper_exit(
         &self,
         op: &OperationContext,
         machine: &str,
@@ -206,15 +209,17 @@ impl FileTransfer for DockerFileTransfer {
             immutable_read: false,
             source_digest: true,
             staging: true,
-            atomic_file_replace: true,
+            // Arbitrary container images may omit python3, so advertise atomic_file_replace
+            // honestly as false while still using descriptor-relative O_NOFOLLOW when present.
+            atomic_file_replace: false,
             atomic_tree_swap: false,
             conditional_commit: false,
             durable_resume: false,
             guest_companion: false,
             binary_stream: true,
             sparse_extents: false,
-            max_request_bytes: MAX_TRANSFER_CHUNK_BYTES,
-            max_response_bytes: MAX_DIRECT_ARCHIVE_BYTES,
+            max_request_bytes: DOCKER_TRANSFER_MAX_CHUNK_BYTES,
+            max_response_bytes: DOCKER_TRANSFER_MAX_CHUNK_BYTES,
             max_parallel: 4,
             network_scope: sw_compute::NetworkScope::LocalOnly,
         }
@@ -362,7 +367,8 @@ impl FileTransfer for DockerFileTransfer {
             let total_size = entry.bytes.len() as u64;
             let start =
                 usize::try_from(request.offset.min(total_size)).unwrap_or(entry.bytes.len());
-            let want = usize::try_from(request.length.min(MAX_TRANSFER_CHUNK_BYTES)).unwrap_or(0);
+            let want =
+                usize::try_from(request.length.min(DOCKER_TRANSFER_MAX_CHUNK_BYTES)).unwrap_or(0);
             let end = start.saturating_add(want).min(entry.bytes.len());
             let data = entry.bytes[start..end].to_vec();
             let chunk_sha256 = sha256_hex(&data);
@@ -384,10 +390,10 @@ impl FileTransfer for DockerFileTransfer {
         Box::pin(async move {
             let clean = validate_transfer_path(&request.path, &request.machine)?;
             let stage_id = validate_stage_id(&request.stage_id, &request.machine)?;
-            if request.data.len() as u64 > MAX_TRANSFER_CHUNK_BYTES {
+            if request.data.len() as u64 > DOCKER_TRANSFER_MAX_CHUNK_BYTES {
                 return Err(ProviderRefusal::new(
                     transfer::reason::SW_BROKER_BODY_LIMIT,
-                    format!("staged chunk exceeds limit {MAX_TRANSFER_CHUNK_BYTES}"),
+                    format!("staged chunk exceeds limit {DOCKER_TRANSFER_MAX_CHUNK_BYTES}"),
                 )
                 .action(Action::EXEC)
                 .resource(&request.machine)
@@ -432,28 +438,32 @@ impl FileTransfer for DockerFileTransfer {
                 Err(state) => return Ok(FileTransferReply::NotRunning(state)),
             };
             let current_gen = generation(&container);
+            let now_secs = self.docker.clock().now().as_second();
             let key = StageKey {
                 machine: request.machine.clone(),
                 stage_id: stage_id.to_owned(),
                 path: clean.clone(),
             };
-            let staged =
-                self.staged
-                    .take_for_commit(&key, &request.machine, &container.id, current_gen)?;
-            if staged.bytes.len() as u64 != request.expected_size {
+            let mut staged = self.staged.take_for_commit(
+                &key,
+                &request.machine,
+                &container.id,
+                current_gen,
+                now_secs,
+            )?;
+            if staged.len != request.expected_size {
                 return Err(ProviderRefusal::new(
                     transfer::reason::SW_TRANSFER_INTEGRITY,
                     format!(
                         "staged file size {} differs from expected {}",
-                        staged.bytes.len(),
-                        request.expected_size
+                        staged.len, request.expected_size
                     ),
                 )
                 .action(Action::EXEC)
                 .resource(&request.machine)
                 .into());
             }
-            let got_sha = sha256_hex(&staged.bytes);
+            let got_sha = staged.verify_and_hash()?;
             if got_sha != expected_sha {
                 return Err(ProviderRefusal::new(
                     transfer::reason::SW_TRANSFER_INTEGRITY,
@@ -463,123 +473,33 @@ impl FileTransfer for DockerFileTransfer {
                 .resource(&request.machine)
                 .into());
             }
-            let full_path = self.resolve_container_path(&container, &request.machine, &clean)?;
-            if let Some(existing) = self
-                .inspect_path_stat(&container.id, &full_path, &request.machine, op.deadline)
-                .await?
-            {
-                let kind = classify_docker_mode(&existing, &request.machine)?;
-                if kind != TransferEntryKind::Regular {
-                    return Err(ProviderRefusal::new(
-                        transfer::reason::SW_TRANSFER_PATH_UNSAFE,
-                        format!("refusing to overwrite non-regular destination {full_path:?}"),
-                    )
-                    .action(Action::EXEC)
-                    .resource(&request.machine)
-                    .into());
-                }
-            }
-            let (parent_dir, _leaf) = split_parent_and_leaf(&full_path, &request.machine)?;
-            if parent_dir != "/"
-                && self
-                    .inspect_path_stat(&container.id, &parent_dir, &request.machine, op.deadline)
-                    .await?
-                    .is_none()
-            {
-                let mk = self
-                    .run_helper_exit(
+            // Large uploads (> 4 MiB) stream from verified private disk staging via bounded fallback.
+            if staged.len > MAX_DIRECT_ARCHIVE_BYTES {
+                return self
+                    .commit_large_via_fallback(
                         op,
                         &request.machine,
-                        vec![
-                            "sh".into(),
-                            "-c".into(),
-                            ENSURE_PARENT_SCRIPT.into(),
-                            "sw-docker-mkdir".into(),
-                            parent_dir.clone(),
-                        ],
+                        stage_id,
+                        &clean,
+                        &mut staged,
+                        &expected_sha,
+                        mode,
                     )
-                    .await?;
-                match mk {
-                    Err(state) => return Ok(FileTransferReply::NotRunning(state)),
-                    Ok(Some(0)) => {}
-                    Ok(Some(77)) => {
-                        return Err(ProviderRefusal::new(
-                            transfer::reason::SW_TRANSFER_PATH_UNSAFE,
-                            format!("refused symlinked parent directory ({parent_dir})"),
-                        )
-                        .action(Action::EXEC)
-                        .resource(&request.machine)
-                        .into());
-                    }
-                    Ok(other) => {
-                        return Err(ProviderError::Failed {
-                            reason: reason::SW_PROVIDER_FAILED,
-                            message: format!("failed creating parent directory (exit {other:?})"),
-                        });
-                    }
-                }
+                    .await;
             }
-            let tag = sha256_hex(format!("{stage_id}:{full_path}").as_bytes());
-            let stage_leaf = format!(".sw-docker-stage-{}.tmp", &tag[..12]);
-            let stage_full = if parent_dir == "/" {
-                format!("/{stage_leaf}")
-            } else {
-                format!("{parent_dir}/{stage_leaf}")
-            };
-            let tar = encode_single_file_tar(&stage_leaf, &staged.bytes, 0o600).map_err(|e| {
-                ProviderRefusal::new(transfer::reason::SW_TRANSFER_PATH_UNSAFE, e)
-                    .action(Action::EXEC)
-                    .resource(&request.machine)
-            })?;
-            self.docker
-                .engine
-                .put_archive_checked(&container.id, &parent_dir, tar, op.deadline)
-                .await
-                .map_err(|e| before(&Action::EXEC, e))?;
-
-            let exit = self
-                .run_helper_exit(
-                    op,
-                    &request.machine,
-                    vec![
-                        "sh".into(),
-                        "-c".into(),
-                        ATOMIC_COMMIT_SCRIPT.into(),
-                        "sw-docker-commit".into(),
-                        full_path.clone(),
-                        stage_full,
-                        request.expected_size.to_string(),
-                        expected_sha.clone(),
-                        format!("{mode:04o}"),
-                    ],
-                )
-                .await?;
-            match exit {
-                Err(state) => Ok(FileTransferReply::NotRunning(state)),
-                Ok(Some(0)) => Ok(FileTransferReply::Ok(CommitStagedReply {
-                    size: request.expected_size,
-                    sha256: got_sha,
-                    mode,
-                })),
-                Ok(Some(77)) => Err(ProviderRefusal::new(
-                    transfer::reason::SW_TRANSFER_PATH_UNSAFE,
-                    format!("refused unsafe destination during Docker atomic commit ({full_path})"),
-                )
-                .action(Action::EXEC)
-                .resource(&request.machine)
-                .into()),
-                Ok(Some(76)) => Err(ProviderRefusal::new(
-                    transfer::reason::SW_TRANSFER_INTEGRITY,
-                    format!("Docker atomic commit verification failed ({full_path})"),
-                )
-                .action(Action::EXEC)
-                .resource(&request.machine)
-                .into()),
-                Ok(other) => Err(ProviderError::Failed {
-                    reason: reason::SW_PROVIDER_FAILED,
-                    message: format!("Docker atomic commit failed (exit {other:?})"),
-                }),
-            }
+            self.commit_via_archive(
+                op,
+                &container,
+                &request.machine,
+                stage_id,
+                &clean,
+                &mut staged,
+                request.expected_size,
+                expected_sha,
+                got_sha,
+                mode,
+            )
+            .await
         })
     }
 

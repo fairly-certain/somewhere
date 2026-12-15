@@ -1,21 +1,50 @@
-//! Bounded, generation-scoped staging buffer store for [`crate::file_transfer::DockerFileTransfer`].
+//! Bounded, disk-backed, generation-scoped staging store for [`crate::file_transfer::DockerFileTransfer`].
 
 use std::collections::BTreeMap;
+use std::fs::{File, OpenOptions};
+use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 
+use sha2::{Digest as _, Sha256};
 use sw_compute::{
     Action, ProviderError, ProviderRefusal, ResourceGeneration, StageWriteReply, reason,
     sha256_hex, transfer,
 };
 
-use crate::archive_api::MAX_DIRECT_ARCHIVE_BYTES;
-
-/// Maximum aggregate staged bytes retained across all active uploads (16 MiB).
-pub(crate) const MAX_TOTAL_STAGED_BYTES: u64 = 16 * 1024 * 1024;
+/// Maximum size of one staged Docker upload file (32 MiB; files above 4 MiB stream via fallback).
+pub(crate) const MAX_STAGED_FILE_BYTES: u64 = 32 * 1024 * 1024;
+/// Maximum aggregate staged bytes retained across all active uploads (64 MiB).
+pub(crate) const MAX_TOTAL_STAGED_BYTES: u64 = 64 * 1024 * 1024;
 /// Maximum number of concurrent staged uploads before refusing new stages.
 pub(crate) const MAX_STAGED_ENTRIES: usize = 32;
 /// Inactivity expiry window for abandoned stages (10 minutes).
 pub(crate) const STAGE_EXPIRY_SECS: i64 = 600;
+
+static STAGE_NONCE: AtomicU64 = AtomicU64::new(1);
+
+/// Generates an unpredictable 24-hex token for private staging names.
+pub(crate) fn random_stage_token(salt: &str) -> String {
+    let mut raw = [0u8; 16];
+    let urandom_ok = File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut raw))
+        .is_ok();
+    let seq = STAGE_NONCE.fetch_add(1, Ordering::Relaxed);
+    let mut hasher = Sha256::new();
+    if urandom_ok {
+        hasher.update(raw);
+    }
+    hasher.update(std::process::id().to_le_bytes());
+    hasher.update(seq.to_le_bytes());
+    hasher.update(salt.as_bytes());
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(24);
+    for b in &digest[..12] {
+        hex.push_str(&format!("{b:02x}"));
+    }
+    hex
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct StageKey {
@@ -24,26 +53,177 @@ pub(crate) struct StageKey {
     pub(crate) path: String,
 }
 
+/// Private `0600` disk-backed staging file that removes itself on drop.
 #[derive(Debug)]
-pub(crate) struct StagedBuffer {
+pub(crate) struct StagedFile {
     pub(crate) container_id: String,
     pub(crate) generation: ResourceGeneration,
     pub(crate) updated_secs: i64,
-    pub(crate) bytes: Vec<u8>,
+    pub(crate) len: u64,
+    path: PathBuf,
+    file: File,
 }
 
-/// Bounded in-memory staging map for Docker archive uploads.
+impl Drop for StagedFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+impl StagedFile {
+    fn create(
+        machine: &str,
+        container_id: &str,
+        generation: ResourceGeneration,
+        now_secs: i64,
+    ) -> Result<Self, ProviderError> {
+        let dir = std::env::temp_dir();
+        for _ in 0..8 {
+            let token = random_stage_token(machine);
+            let path = dir.join(format!(".sw-docker-upload-{token}.tmp"));
+            let mut opts = OpenOptions::new();
+            opts.read(true).write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt as _;
+                opts.mode(0o600);
+            }
+            // Ephemeral private 0600 staging file (not durable state; unlinked on drop).
+            #[allow(clippy::disallowed_methods)]
+            let opened = opts.open(&path);
+            match opened {
+                Ok(file) => {
+                    return Ok(Self {
+                        container_id: container_id.to_owned(),
+                        generation,
+                        updated_secs: now_secs,
+                        len: 0,
+                        path,
+                        file,
+                    });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => {
+                    return Err(ProviderError::Failed {
+                        reason: reason::SW_PROVIDER_FAILED,
+                        message: format!("failed creating private Docker staging file: {e}"),
+                    });
+                }
+            }
+        }
+        Err(ProviderError::Failed {
+            reason: reason::SW_PROVIDER_FAILED,
+            message: "exhausted unique private Docker staging filenames".into(),
+        })
+    }
+
+    pub(crate) fn verify_and_hash(&mut self) -> Result<String, ProviderError> {
+        self.file
+            .seek(SeekFrom::Start(0))
+            .map_err(|e| ProviderError::Failed {
+                reason: reason::SW_PROVIDER_FAILED,
+                message: format!("failed seeking Docker staging file: {e}"),
+            })?;
+        let mut hasher = Sha256::new();
+        let mut buf = [0u8; 64 * 1024];
+        let mut total = 0u64;
+        loop {
+            let n = self
+                .file
+                .read(&mut buf)
+                .map_err(|e| ProviderError::Failed {
+                    reason: reason::SW_PROVIDER_FAILED,
+                    message: format!("failed reading Docker staging file: {e}"),
+                })?;
+            if n == 0 {
+                break;
+            }
+            total = total.saturating_add(n as u64);
+            hasher.update(&buf[..n]);
+        }
+        if total != self.len {
+            return Err(ProviderError::Failed {
+                reason: transfer::reason::SW_TRANSFER_INTEGRITY,
+                message: format!(
+                    "staged file length changed on disk ({total} != {})",
+                    self.len
+                ),
+            });
+        }
+        let digest = hasher.finalize();
+        let mut hex = String::with_capacity(64);
+        for b in digest {
+            hex.push_str(&format!("{b:02x}"));
+        }
+        Ok(hex)
+    }
+
+    pub(crate) fn read_all_bounded(&mut self, max_bytes: u64) -> Result<Vec<u8>, ProviderError> {
+        if self.len > max_bytes {
+            return Err(ProviderError::Failed {
+                reason: transfer::reason::SW_BROKER_BODY_LIMIT,
+                message: "staged file exceeds in-memory archive bound".into(),
+            });
+        }
+        self.file
+            .seek(SeekFrom::Start(0))
+            .map_err(|e| ProviderError::Failed {
+                reason: reason::SW_PROVIDER_FAILED,
+                message: format!("failed seeking Docker staging file: {e}"),
+            })?;
+        let mut out = Vec::with_capacity(self.len as usize);
+        self.file
+            .read_to_end(&mut out)
+            .map_err(|e| ProviderError::Failed {
+                reason: reason::SW_PROVIDER_FAILED,
+                message: format!("failed reading Docker staging file: {e}"),
+            })?;
+        Ok(out)
+    }
+
+    pub(crate) fn read_chunk(
+        &mut self,
+        offset: u64,
+        max_len: usize,
+    ) -> Result<Vec<u8>, ProviderError> {
+        self.file
+            .seek(SeekFrom::Start(offset))
+            .map_err(|e| ProviderError::Failed {
+                reason: reason::SW_PROVIDER_FAILED,
+                message: format!("failed seeking Docker staging file: {e}"),
+            })?;
+        let mut buf = vec![0u8; max_len];
+        let mut filled = 0usize;
+        while filled < max_len {
+            let n = self
+                .file
+                .read(&mut buf[filled..])
+                .map_err(|e| ProviderError::Failed {
+                    reason: reason::SW_PROVIDER_FAILED,
+                    message: format!("failed reading Docker staging chunk: {e}"),
+                })?;
+            if n == 0 {
+                break;
+            }
+            filled += n;
+        }
+        buf.truncate(filled);
+        Ok(buf)
+    }
+}
+
+/// Bounded disk-backed staging map for Docker uploads.
 #[derive(Debug, Default)]
 pub(crate) struct StagedStore {
-    inner: Mutex<BTreeMap<StageKey, StagedBuffer>>,
+    inner: Mutex<BTreeMap<StageKey, StagedFile>>,
 }
 
 impl StagedStore {
-    fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<StageKey, StagedBuffer>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<StageKey, StagedFile>> {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn prune_expired(guard: &mut BTreeMap<StageKey, StagedBuffer>, now_secs: i64) {
+    fn prune_expired(guard: &mut BTreeMap<StageKey, StagedFile>, now_secs: i64) {
         guard.retain(|_, buf| now_secs.saturating_sub(buf.updated_secs) <= STAGE_EXPIRY_SECS);
     }
 
@@ -60,7 +240,7 @@ impl StagedStore {
     ) -> Result<StageWriteReply, ProviderError> {
         let mut guard = self.lock();
         Self::prune_expired(&mut guard, now_secs);
-        let total_held: u64 = guard.values().map(|b| b.bytes.len() as u64).sum();
+        let total_held: u64 = guard.values().map(|b| b.len).sum();
 
         if offset == 0 {
             if guard.contains_key(&key) {
@@ -81,15 +261,8 @@ impl StagedStore {
                 .resource(machine)
                 .into());
             }
-            guard.insert(
-                key.clone(),
-                StagedBuffer {
-                    container_id: container_id.to_owned(),
-                    generation: current_gen,
-                    updated_secs: now_secs,
-                    bytes: Vec::new(),
-                },
-            );
+            let created = StagedFile::create(machine, container_id, current_gen, now_secs)?;
+            guard.insert(key.clone(), created);
         }
 
         let Some(buf) = guard.get_mut(&key) else {
@@ -111,22 +284,22 @@ impl StagedStore {
             .resource(machine)
             .into());
         }
-        if buf.bytes.len() as u64 != offset {
+        if buf.len != offset {
             return Err(ProviderRefusal::new(
                 transfer::reason::SW_TRANSFER_INTEGRITY,
                 format!(
                     "staged offset {offset} does not match current length {}",
-                    buf.bytes.len()
+                    buf.len
                 ),
             )
             .action(Action::EXEC)
             .resource(machine)
             .into());
         }
-        let next_len = (buf.bytes.len() as u64).saturating_add(data.len() as u64);
+        let next_len = buf.len.saturating_add(data.len() as u64);
         let next_total = total_held.saturating_add(data.len() as u64);
-        if next_len > MAX_DIRECT_ARCHIVE_BYTES || next_total > MAX_TOTAL_STAGED_BYTES {
-            if offset == 0 && buf.bytes.is_empty() {
+        if next_len > MAX_STAGED_FILE_BYTES || next_total > MAX_TOTAL_STAGED_BYTES {
+            if offset == 0 && buf.len == 0 {
                 guard.remove(&key);
             }
             return Err(ProviderRefusal::new(
@@ -138,7 +311,14 @@ impl StagedStore {
             .into());
         }
         let chunk_sha256 = sha256_hex(data);
-        buf.bytes.extend_from_slice(data);
+        buf.file
+            .seek(SeekFrom::Start(offset))
+            .and_then(|_| buf.file.write_all(data))
+            .map_err(|e| ProviderError::Failed {
+                reason: reason::SW_PROVIDER_FAILED,
+                message: format!("failed writing Docker staging chunk: {e}"),
+            })?;
+        buf.len = next_len;
         buf.updated_secs = now_secs;
         Ok(StageWriteReply {
             bytes_written: data.len() as u64,
@@ -152,8 +332,11 @@ impl StagedStore {
         machine: &str,
         container_id: &str,
         current_gen: ResourceGeneration,
-    ) -> Result<StagedBuffer, ProviderError> {
-        let staged = self.lock().remove(key).ok_or_else(|| {
+        now_secs: i64,
+    ) -> Result<StagedFile, ProviderError> {
+        let mut guard = self.lock();
+        let staged = guard.remove(key).ok_or_else(|| {
+            Self::prune_expired(&mut guard, now_secs);
             ProviderRefusal::new(
                 reason::SW_PROVIDER_TARGET_ABSENT,
                 format!("no staged upload found for stage {:?}", key.stage_id),
@@ -161,6 +344,18 @@ impl StagedStore {
             .action(Action::EXEC)
             .resource(machine)
         })?;
+        Self::prune_expired(&mut guard, now_secs);
+        drop(guard);
+        // Finding H: enforce expiry on commit even when no intervening write triggered pruning.
+        if now_secs.saturating_sub(staged.updated_secs) > STAGE_EXPIRY_SECS {
+            return Err(ProviderRefusal::new(
+                transfer::reason::SW_TRANSFER_RESUME_EXPIRED,
+                "staged upload expired before commit",
+            )
+            .action(Action::EXEC)
+            .resource(machine)
+            .into());
+        }
         if staged.container_id != container_id || staged.generation != current_gen {
             return Err(ProviderRefusal::new(
                 transfer::reason::SW_TRANSFER_GENERATION_CHANGED,
@@ -196,7 +391,7 @@ mod tests {
     }
 
     #[test]
-    fn enforces_entry_limit_expiry_and_generation_binding() {
+    fn enforces_entry_limit_expiry_on_write_and_commit_and_generation_binding() {
         let store = StagedStore::default();
         let gen1 = ResourceGeneration(1);
         let gen2 = ResourceGeneration(2);
@@ -244,9 +439,27 @@ mod tests {
             .expect("expired entries pruned");
         assert_eq!(store.len(), 1);
 
+        // Finding H: idle stage older than STAGE_EXPIRY_SECS refuses on commit without any write.
+        let expired = store
+            .take_for_commit(
+                &key("fresh", "a.bin"),
+                "box",
+                "cid-1",
+                gen1,
+                100 + (STAGE_EXPIRY_SECS * 2) + 5,
+            )
+            .expect_err("expired commit must refuse");
+        assert_eq!(
+            expired.refusal().expect("refusal").reason,
+            transfer::reason::SW_TRANSFER_RESUME_EXPIRED
+        );
+
         // Recreated container with a new generation refuses stale commit.
+        store
+            .write_chunk(key("gen", "a.bin"), "box", "cid-1", gen1, 2000, 0, b"ok")
+            .expect("write");
         let stale = store
-            .take_for_commit(&key("fresh", "a.bin"), "box", "cid-2", gen2)
+            .take_for_commit(&key("gen", "a.bin"), "box", "cid-2", gen2, 2001)
             .expect_err("stale generation must refuse");
         assert_eq!(
             stale.refusal().expect("refusal").reason,
@@ -260,14 +473,14 @@ mod tests {
             .expect("first");
         let conflict = store
             .write_chunk(key("dup", "one.bin"), "box", "cid-1", gen1, 2000, 0, b"2")
-            .expect_err("conflict");
+            .expect_err("duplicate offset 0 must refuse");
         assert_eq!(
             conflict.refusal().expect("refusal").reason,
             transfer::reason::SW_TRANSFER_CONFLICT
         );
         store
             .write_chunk(key("dup", "two.bin"), "box", "cid-1", gen1, 2000, 0, b"2")
-            .expect("different destination is distinct");
+            .expect("distinct destination allowed");
         store.abort(&key("dup", "one.bin"));
         store.abort(&key("dup", "two.bin"));
         assert_eq!(store.len(), 0);
