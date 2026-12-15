@@ -153,7 +153,7 @@ impl fmt::Debug for Net {
     }
 }
 
-fn unanswered(message: impl Into<String>) -> ProcessError {
+pub(crate) fn unanswered(message: impl Into<String>) -> ProcessError {
     ProcessError::Io {
         program: "sw-sdk".into(),
         message: message.into(),
@@ -422,12 +422,10 @@ mod tests {
             &[Destination::Https {
                 name: "files".into(),
                 base: "https://files.example.test".into(),
-                credential: Credential::bearer("tok"),
+                account: "FILES_TOKEN".into(),
+                credential: Credential::Bearer,
                 methods: vec!["GET".into(), "PUT".into()],
                 paths: vec!["/v1/".into()],
-                when: "test".into(),
-                base_from_config: None,
-                extra_hosts: Vec::new(),
             }],
             &json!({}),
             None,

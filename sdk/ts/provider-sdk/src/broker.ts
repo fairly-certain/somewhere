@@ -634,35 +634,43 @@ export async function requestStreamOverBrokerSocket(
             }
 
             const iter = res[Symbol.asyncIterator]();
+            let reachedEof = false;
             try {
               while (true) {
                 let idleTimer: ReturnType<typeof setTimeout> | undefined;
                 let timedOut = false;
                 const nextPromise = iter.next();
-                const step =
-                  idleTimeoutMs > 0
-                    ? await Promise.race([
-                        nextPromise,
-                        new Promise<never>((_, rejIdle) => {
-                          idleTimer = setTimeout(() => {
-                            timedOut = true;
-                            abortStream();
-                            rejIdle(
-                              new NetError(
-                                "timeout",
-                                "sw-broker",
-                                `the broker stream was idle for more than ${idleTimeoutMs}ms`,
-                                idleTimeoutMs,
-                                true,
-                              ),
-                            );
-                          }, idleTimeoutMs);
-                        }),
-                      ])
-                    : await nextPromise;
-                if (idleTimer !== undefined) clearTimeout(idleTimer);
+                let step: IteratorResult<Buffer | Uint8Array>;
+                try {
+                  step =
+                    idleTimeoutMs > 0
+                      ? await Promise.race([
+                          nextPromise,
+                          new Promise<never>((_, rejIdle) => {
+                            idleTimer = setTimeout(() => {
+                              timedOut = true;
+                              abortStream();
+                              rejIdle(
+                                new NetError(
+                                  "timeout",
+                                  "sw-broker",
+                                  `the broker stream was idle for more than ${idleTimeoutMs}ms`,
+                                  idleTimeoutMs,
+                                  true,
+                                ),
+                              );
+                            }, idleTimeoutMs);
+                          }),
+                        ])
+                      : await nextPromise;
+                } finally {
+                  if (idleTimer !== undefined) clearTimeout(idleTimer);
+                }
                 if (timedOut) break;
-                if (step.done) break;
+                if (step.done) {
+                  reachedEof = true;
+                  break;
+                }
                 const raw = step.value as Buffer | Uint8Array;
                 const chunk = raw instanceof Uint8Array ? raw : Buffer.from(raw);
                 const nextTotal = totalBytes + chunk.byteLength;
@@ -708,6 +716,12 @@ export async function requestStreamOverBrokerSocket(
             } finally {
               if (opts.signal) {
                 opts.signal.removeEventListener("abort", onStreamAbort);
+              }
+              if (!reachedEof) {
+                abortStream();
+                if (typeof iter.return === "function") {
+                  void iter.return().catch(() => {});
+                }
               }
             }
           },
@@ -862,28 +876,52 @@ export async function requestStreamOverBrokerSocket(
 }
 
 async function writeToWritable(sink: Writable, chunk: Uint8Array): Promise<void> {
+  if (sink.destroyed || sink.writableEnded) {
+    throw new Error("destination sink is already closed");
+  }
   await new Promise<void>((resolve, reject) => {
-    let done = false;
-    const finish = (err?: Error | null) => {
-      if (done) return;
-      done = true;
+    let settled = false;
+    let cbDone = false;
+    let drainDone = false;
+    const settle = (err?: Error | null) => {
+      if (settled) return;
+      settled = true;
       sink.off("drain", onDrain);
       sink.off("error", onError);
       sink.off("close", onClose);
       if (err) reject(err);
       else resolve();
     };
-    const onDrain = () => finish();
-    const onError = (err: Error) => finish(err);
-    const onClose = () => finish(new Error("destination sink closed before write completed"));
+    const maybeComplete = () => {
+      if (cbDone && drainDone) {
+        settle();
+      }
+    };
+    const onDrain = () => {
+      drainDone = true;
+      maybeComplete();
+    };
+    const onError = (err: Error) => settle(err);
+    const onClose = () => {
+      if (!cbDone) {
+        settle(new Error("destination sink closed before write completed"));
+      }
+    };
+    sink.once("error", onError);
+    sink.once("close", onClose);
     const ok = sink.write(chunk, (err) => {
-      if (err) finish(err);
+      if (err) {
+        settle(err);
+        return;
+      }
+      cbDone = true;
+      maybeComplete();
     });
-    if (ok) finish();
-    else {
+    if (ok) {
+      drainDone = true;
+      maybeComplete();
+    } else {
       sink.once("drain", onDrain);
-      sink.once("error", onError);
-      sink.once("close", onClose);
     }
   });
 }
@@ -1016,9 +1054,13 @@ export class Net {
     if (body instanceof Uint8Array) {
       bufferedBody = body;
     } else if (isAsyncIterableBytes(body)) {
-      const parts: Buffer[] = [];
-      for await (const chunk of body) parts.push(Buffer.from(chunk));
-      bufferedBody = new Uint8Array(Buffer.concat(parts));
+      throw new NetError(
+        "io",
+        "forge-sdk",
+        "streaming AsyncIterable request bodies are not supported on Unix deps.http; pass a bounded Uint8Array or use scoped transfer handles",
+        undefined,
+        false,
+      );
     }
     return await this.unixRpc({
       socket,
@@ -1114,11 +1156,17 @@ export class Net {
       }
       if (!isCallback && options.endSink) {
         await new Promise<void>((resolve, reject) => {
-          sink.once("error", reject);
-          sink.end(() => {
-            sink.off("error", reject);
-            resolve();
-          });
+          let settled = false;
+          const done = (err?: Error | null) => {
+            if (settled) return;
+            settled = true;
+            sink.off("error", onEndErr);
+            if (err) reject(err);
+            else resolve();
+          };
+          const onEndErr = (err: Error) => done(err);
+          sink.once("error", onEndErr);
+          sink.end(() => done());
         });
       }
       return {

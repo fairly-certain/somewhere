@@ -469,4 +469,157 @@ describe("Phase 2 TS Provider SDK streaming primitives", () => {
     clientToServer.end();
     await runPromise;
   });
+
+  test("downloadInto rejects when final small write fails asynchronously (endSink false and true)", async () => {
+    const payload = Buffer.from("small-final-write-payload");
+    const { socketPath } = await startUnixBrokerMock((_req, res) => {
+      res.writeHead(200, { "Content-Length": String(payload.byteLength) });
+      res.end(payload);
+    });
+    const net = makeFilesNet(socketPath);
+
+    for (const endSink of [false, true]) {
+      const failingSink = new Writable({
+        // Large highWaterMark guarantees sink.write() returns true immediately.
+        highWaterMark: 1024 * 1024,
+        write(_chunk, _enc, cb) {
+          setTimeout(() => cb(new Error("simulated async disk full")), 10);
+        },
+      });
+      // Prevent Node/Bun uncaught error event if emitted on nextTick after callback rejection.
+      failingSink.on("error", () => {});
+      await expect(
+        net.downloadInto(
+          "files",
+          {
+            method: "GET",
+            path: "/v1/small",
+            endSink,
+          },
+          failingSink,
+        ),
+      ).rejects.toThrow("simulated async disk full");
+    }
+  });
+
+  test("Net.http rejects AsyncIterable upload bodies on Unix destinations without pulling chunks", async () => {
+    let chunksPulled = 0;
+    async function* hugeUpload(): AsyncIterable<Uint8Array> {
+      chunksPulled++;
+      yield new Uint8Array(1024 * 1024);
+    }
+    const net = new Net(
+      [
+        {
+          kind: "unix",
+          name: "engine",
+          pointer: "/socket",
+          default: "/tmp/engine.sock",
+        },
+      ],
+      {},
+      () => undefined,
+      async () => {
+        throw new Error("unixRpc must never be called for AsyncIterable body");
+      },
+    );
+    await expect(
+      net.http("engine", {
+        method: "PUT",
+        path: "/v1/upload",
+        body: hugeUpload(),
+      }),
+    ).rejects.toThrow("AsyncIterable request bodies are not supported");
+    expect(chunksPulled).toBe(0);
+  });
+
+  test("requestStream clears idle timer immediately on premature close and closes socket on early break", async () => {
+    let brokerObservedClose = false;
+    let closeResolve: (() => void) | undefined;
+    const brokerClosed = new Promise<void>((resolve) => {
+      closeResolve = resolve;
+    });
+
+    const { socketPath } = await startUnixBrokerMock((req, res) => {
+      if (req.url?.includes("/v1/cut-timer")) {
+        res.writeHead(200, { "Content-Length": "1048576" });
+        res.write(Buffer.alloc(1024, 0x44));
+        setTimeout(() => res.socket?.destroy(), 10);
+        return;
+      }
+      if (req.url?.includes("/v1/continuing")) {
+        res.writeHead(200, { "Content-Type": "application/octet-stream" });
+        const interval = setInterval(() => {
+          if (!res.destroyed && !res.writableEnded) {
+            res.write(Buffer.alloc(4096, 0x55));
+          }
+        }, 5);
+        const onClosed = () => {
+          clearInterval(interval);
+          brokerObservedClose = true;
+          closeResolve?.();
+        };
+        res.once("close", onClosed);
+        req.once("close", onClosed);
+        return;
+      }
+      res.writeHead(200);
+      res.end("ok");
+    });
+
+    const net = makeFilesNet(socketPath);
+
+    // 1. Track setTimeout/clearTimeout around premature close to verify no 60s idle timer leaks.
+    const activeIdleTimers = new Set<ReturnType<typeof setTimeout>>();
+    const origSetTimeout = globalThis.setTimeout;
+    const origClearTimeout = globalThis.clearTimeout;
+    const patchedSetTimeout = ((fn: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) => {
+      const id = origSetTimeout(fn, ms, ...args);
+      if (ms === 60_000) activeIdleTimers.add(id);
+      return id;
+    }) as typeof setTimeout;
+    const patchedClearTimeout = ((id?: ReturnType<typeof setTimeout>) => {
+      if (id !== undefined) activeIdleTimers.delete(id);
+      return origClearTimeout(id);
+    }) as typeof clearTimeout;
+    globalThis.setTimeout = patchedSetTimeout;
+    globalThis.clearTimeout = patchedClearTimeout;
+    try {
+      const cutRes = await net.requestStream("files", {
+        method: "GET",
+        path: "/v1/cut-timer",
+        idleTimeoutMs: 60_000,
+      });
+      await expect(
+        (async () => {
+          for await (const _chunk of cutRes.body) {
+            // drain until cut
+          }
+        })(),
+      ).rejects.toBeInstanceOf(NetError);
+      expect(activeIdleTimers.size).toBe(0);
+    } finally {
+      globalThis.setTimeout = origSetTimeout;
+      globalThis.clearTimeout = origClearTimeout;
+    }
+
+    // 2. Breaking after the first chunk promptly closes the underlying broker socket.
+    const contRes = await net.requestStream("files", {
+      method: "GET",
+      path: "/v1/continuing",
+    });
+    let chunksRead = 0;
+    for await (const _chunk of contRes.body) {
+      chunksRead++;
+      break;
+    }
+    expect(chunksRead).toBe(1);
+    await Promise.race([
+      brokerClosed,
+      new Promise<never>((_, reject) =>
+        setTimeout(() => reject(new Error("broker did not observe socket closure after early break")), 1000),
+      ),
+    ]);
+    expect(brokerObservedClose).toBe(true);
+  });
 });

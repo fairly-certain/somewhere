@@ -17,7 +17,7 @@ use hyper_util::rt::TokioIo;
 use sw_compute::{HttpResponse, ProcessError, Transfer};
 use tokio::io::{AsyncRead, AsyncSeekExt as _, AsyncWrite, AsyncWriteExt as _, ReadBuf};
 
-use super::{Request, unanswered};
+use crate::net::{Request, unanswered};
 
 const UPLOAD_CHUNK_BYTES: usize = 256 << 10;
 
