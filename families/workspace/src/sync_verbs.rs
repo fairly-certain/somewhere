@@ -13,8 +13,7 @@ use sw_compose::FamilyRegistrar as Composer;
 use sw_compute::{
     CasConflictPolicy, CasSyncBaseline, DEFAULT_CAS_CHUNK_BYTES, FileTransferReply,
     GuestCasManifestEntry, GuestCasManifestRequest, LocalTreeSource, OperationContext,
-    TransferEntryKind, TransferStatRequest, plan_cas_sync, sync_tree_via_file_transfer,
-    sync_tree_via_guest_cas,
+    TransferEntryKind, TransferStatRequest, plan_cas_sync, sync_tree_negotiated,
 };
 use sw_kernel_types::{EffectCall, LeaseDecl, LeaseOn, Mode, ResourceKind};
 use sw_verb::schemars::JsonSchema;
@@ -159,7 +158,8 @@ impl Verb for SyncPlan {
             LocalTreeSource::scan(local_root, name, chunk_size as usize).map_err(provider_err)?;
         let op = OperationContext::of(&call, None);
 
-        let target_entries: Vec<GuestCasManifestEntry> = if let Some(cas) = &reach.guest_cas {
+        let mut cas_manifest: Option<Vec<GuestCasManifestEntry>> = None;
+        if let Some(cas) = &reach.guest_cas {
             match cas
                 .manifest(
                     &op,
@@ -171,16 +171,33 @@ impl Verb for SyncPlan {
                     },
                 )
                 .await
-                .map_err(provider_err)?
             {
-                FileTransferReply::NotRunning(state) => {
+                Ok(FileTransferReply::NotRunning(state)) => {
                     return Err(WorkspaceFailure::AtRest {
                         machine: input.machine,
                         state: state.word().to_owned(),
                     });
                 }
-                FileTransferReply::Ok(m) => m.entries,
+                Ok(FileTransferReply::Ok(m)) => {
+                    if m.truncated {
+                        return Err(WorkspaceFailure::Arguments(format!(
+                            "guest manifest for {guest_root:?} was truncated; refusing unsafe sync plan"
+                        )));
+                    }
+                    cas_manifest = Some(m.entries);
+                }
+                Err(sw_compute::ProviderError::Refused(r))
+                    if (r.reason == sw_compute::reason::SW_PROVIDER_ACTION_UNSUPPORTED
+                        || r.reason == sw_compute::transfer::reason::SW_TRANSFER_UNSUPPORTED)
+                        && reach.file_transfer.is_some() =>
+                {
+                    // Older guest lacks cas.manifest; fall back to FileTransfer stat probe.
+                }
+                Err(err) => return Err(provider_err(err)),
             }
+        }
+        let target_entries: Vec<GuestCasManifestEntry> = if let Some(entries) = cas_manifest {
+            entries
         } else if let Some(ft) = &reach.file_transfer {
             let mut found = Vec::new();
             for entry in &src_entries {
@@ -309,42 +326,30 @@ impl Verb for SyncRun {
         let chunk_size = input.chunk_size.unwrap_or(DEFAULT_CAS_CHUNK_BYTES);
         let op = OperationContext::of(&call, None);
 
-        let reply = if let Some(cas) = &reach.guest_cas {
-            sync_tree_via_guest_cas(
-                cas.as_ref(),
-                &op,
-                name,
-                &guest_root,
-                local_root,
-                &baseline,
-                policy,
-                input.allow_delete,
-                chunk_size,
-            )
-            .await
-            .map_err(provider_err)?
-        } else if let Some(ft) = &reach.file_transfer {
-            let prefix = format!(
-                "ws_{}",
-                call.attempt.operation.to_string().trim_start_matches("op_")
-            );
-            sync_tree_via_file_transfer(
-                ft.as_ref(),
-                &op,
-                name,
-                &guest_root,
-                local_root,
-                &baseline,
-                policy,
-                &prefix,
-            )
-            .await
-            .map_err(provider_err)?
-        } else {
+        let prefix = format!(
+            "ws_{}",
+            call.attempt.operation.to_string().trim_start_matches("op_")
+        );
+        if reach.guest_cas.is_none() && reach.file_transfer.is_none() {
             return Err(WorkspaceFailure::Unreachable {
                 machine: input.machine,
             });
-        };
+        }
+        let reply = sync_tree_negotiated(
+            reach.guest_cas.as_deref(),
+            reach.file_transfer.as_deref(),
+            &op,
+            name,
+            &guest_root,
+            local_root,
+            &baseline,
+            policy,
+            input.allow_delete,
+            chunk_size,
+            &prefix,
+        )
+        .await
+        .map_err(provider_err)?;
 
         let report = match reply {
             FileTransferReply::NotRunning(state) => {
@@ -397,18 +402,30 @@ fn provider_err(err: sw_compute::ProviderError) -> WorkspaceFailure {
     WorkspaceFailure::Arguments(err.to_string())
 }
 
-fn sync_writer_lease() -> LeaseDecl {
+pub(crate) fn sync_writer_lease() -> LeaseDecl {
     LeaseDecl::on(
         ResourceKind::Workspace,
         Mode::ExclusiveWrite,
         LeaseOn::Derived(sw_kernel_types::DeriveLease(std::sync::Arc::new(
-            |arguments, _names| {
+            |arguments, names| {
                 let machine = arguments.get("machine").and_then(|v| v.as_str())?;
+                let instance = arguments
+                    .get("instance")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned);
                 let root = arguments
                     .get("guest_root")
                     .and_then(|v| v.as_str())
-                    .unwrap_or("~");
-                Some(format!("ws:{machine}#{root}"))
+                    .map(str::to_owned);
+                let scope = crate::fs::Scope {
+                    machine: machine.to_owned(),
+                    instance,
+                    repository: None,
+                    repositories: Vec::new(),
+                    root,
+                };
+                scope.dir().ok()?;
+                Some(scope.workspace(names))
             },
         ))),
         LEASE,

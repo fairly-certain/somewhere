@@ -42,87 +42,12 @@ pub struct CasSyncPlan {
     pub planned_write_bytes: u64,
 }
 
-/// Canonicalises common Latin/combining NFC vs NFD sequences and folds Unicode case so
-/// cross-platform collisions (e.g. macOS APFS NFD vs Linux ext4 NFC, or `Readme.md` vs
-/// `readme.md`) are detected deterministically with zero extra crate dependencies.
+/// Canonicalises arbitrary Unicode sequences to standard NFC and folds case so cross-platform
+/// collisions (macOS APFS NFD vs Linux ext4 NFC, `č` vs `c\u030C`, `Readme.md` vs `readme.md`,
+/// `FOO` vs `foo/bar`) are detected deterministically.
 fn canonical_collision_key(path: &str) -> String {
-    let mut out = String::with_capacity(path.len());
-    let chars: Vec<char> = path.chars().collect();
-    let mut i = 0usize;
-    while i < chars.len() {
-        let ch = chars[i];
-        // Collapse common base + combining diacritic (NFD -> NFC) pairs before case folding.
-        if i + 1 < chars.len()
-            && let Some(composed) = compose_latin_pair(ch, chars[i + 1])
-        {
-            for lower in composed.to_lowercase() {
-                out.push(lower);
-            }
-            i += 2;
-            continue;
-        }
-        for lower in ch.to_lowercase() {
-            out.push(lower);
-        }
-        i += 1;
-    }
-    out
-}
-
-fn compose_latin_pair(base: char, comb: char) -> Option<char> {
-    match (base, comb) {
-        ('A', '\u{0300}') => Some('\u{00C0}'),
-        ('A', '\u{0301}') => Some('\u{00C1}'),
-        ('A', '\u{0302}') => Some('\u{00C2}'),
-        ('A', '\u{0303}') => Some('\u{00C3}'),
-        ('A', '\u{0308}') => Some('\u{00C4}'),
-        ('A', '\u{030A}') => Some('\u{00C5}'),
-        ('C', '\u{0327}') => Some('\u{00C7}'),
-        ('E', '\u{0300}') => Some('\u{00C8}'),
-        ('E', '\u{0301}') => Some('\u{00C9}'),
-        ('E', '\u{0302}') => Some('\u{00CA}'),
-        ('E', '\u{0308}') => Some('\u{00CB}'),
-        ('I', '\u{0300}') => Some('\u{00CC}'),
-        ('I', '\u{0301}') => Some('\u{00CD}'),
-        ('I', '\u{0302}') => Some('\u{00CE}'),
-        ('I', '\u{0308}') => Some('\u{00CF}'),
-        ('N', '\u{0303}') => Some('\u{00D1}'),
-        ('O', '\u{0300}') => Some('\u{00D2}'),
-        ('O', '\u{0301}') => Some('\u{00D3}'),
-        ('O', '\u{0302}') => Some('\u{00D4}'),
-        ('O', '\u{0303}') => Some('\u{00D5}'),
-        ('O', '\u{0308}') => Some('\u{00D6}'),
-        ('U', '\u{0300}') => Some('\u{00D9}'),
-        ('U', '\u{0301}') => Some('\u{00DA}'),
-        ('U', '\u{0302}') => Some('\u{00DB}'),
-        ('U', '\u{0308}') => Some('\u{00DC}'),
-        ('a', '\u{0300}') => Some('\u{00E0}'),
-        ('a', '\u{0301}') => Some('\u{00E1}'),
-        ('a', '\u{0302}') => Some('\u{00E2}'),
-        ('a', '\u{0303}') => Some('\u{00E3}'),
-        ('a', '\u{0308}') => Some('\u{00E4}'),
-        ('a', '\u{030A}') => Some('\u{00E5}'),
-        ('c', '\u{0327}') => Some('\u{00E7}'),
-        ('e', '\u{0300}') => Some('\u{00E8}'),
-        ('e', '\u{0301}') => Some('\u{00E9}'),
-        ('e', '\u{0302}') => Some('\u{00EA}'),
-        ('e', '\u{0308}') => Some('\u{00EB}'),
-        ('i', '\u{0300}') => Some('\u{00EC}'),
-        ('i', '\u{0301}') => Some('\u{00ED}'),
-        ('i', '\u{0302}') => Some('\u{00EE}'),
-        ('i', '\u{0308}') => Some('\u{00EF}'),
-        ('n', '\u{0303}') => Some('\u{00F1}'),
-        ('o', '\u{0300}') => Some('\u{00F2}'),
-        ('o', '\u{0301}') => Some('\u{00F3}'),
-        ('o', '\u{0302}') => Some('\u{00F4}'),
-        ('o', '\u{0303}') => Some('\u{00F5}'),
-        ('o', '\u{0308}') => Some('\u{00F6}'),
-        ('u', '\u{0300}') => Some('\u{00F9}'),
-        ('u', '\u{0301}') => Some('\u{00FA}'),
-        ('u', '\u{0302}') => Some('\u{00FB}'),
-        ('u', '\u{0308}') => Some('\u{00FC}'),
-        _ => None,
-    }
+    let normalizer = icu_normalizer::ComposingNormalizerBorrowed::new_nfc();
+    normalizer.normalize(path).to_lowercase()
 }
 
 /// Validates every relative path and refuses duplicate, directory-prefix, case-folding, or
@@ -169,12 +94,12 @@ pub fn check_tree_path_collisions<'a>(
         }
         let parts: Vec<&str> = clean.split('/').collect();
         for i in 1..parts.len() {
-            dirs.insert(parts[..i].join("/"));
+            dirs.insert(canonical_collision_key(&parts[..i].join("/")));
         }
     }
 
     for path in &exact {
-        if dirs.contains(path) {
+        if dirs.contains(&canonical_collision_key(path)) {
             return Err(ProviderRefusal::new(
                 transfer_reason::SW_TRANSFER_PATH_UNSAFE,
                 format!("path {path:?} collides with a parent directory in the same tree"),
@@ -343,7 +268,13 @@ mod tests {
         assert!(
             check_tree_path_collisions(["note-\u{00e9}.txt", "note-e\u{0301}.txt"], "m1").is_err()
         );
+        // M1: full Unicode NFC normalization (e.g. č vs c + combining caron)
+        assert!(
+            check_tree_path_collisions(["note-\u{010d}.txt", "note-c\u{030c}.txt"], "m1").is_err()
+        );
+        // M1: directory prefix comparison uses the same case/Unicode folding
         assert!(check_tree_path_collisions(["dir", "dir/file.txt"], "m1").is_err());
+        assert!(check_tree_path_collisions(["FOO", "foo/bar"], "m1").is_err());
         assert!(check_tree_path_collisions(["a.txt", "sub/b.txt"], "m1").is_ok());
     }
 

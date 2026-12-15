@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 sw-kernel-types = { path = "../../core/kernel-types" }
+icu_normalizer.workspace = true
 jiff.workspace = true
 serde.workspace = true
 serde_json.workspace = true

@@ -10,8 +10,9 @@ use serde_json::json;
 use sha2::{Digest as _, Sha256};
 use sw_compute::{
     AbortStagedRequest, CommitStagedRequest, FileTransferReply, MAX_TRANSFER_CHUNK_BYTES,
-    OperationContext, StageWriteRequest, TransferDirection, TransferState, download_file_streaming,
-    sha256_hex, transfer as compute_transfer, validate_transfer_mode, validate_transfer_path,
+    OperationContext, PublishMode, StageWriteRequest, TransferDirection, TransferState,
+    download_file_streaming, sha256_hex, transfer as compute_transfer, validate_transfer_mode,
+    validate_transfer_path,
 };
 use sw_kernel_types::EffectCall;
 use sw_verb::{Described, IdempotentWrite, Plain, Ran, Verb};
@@ -20,9 +21,9 @@ use crate::handlers::{Instances, refused};
 use crate::reason;
 use crate::row::MachineName;
 use crate::transfer_verbs::{
-    TransferArguments, TransferOutput, TransferRow, direction_str, observe_running_generation,
-    parse_direction, parse_network_scope, parse_publish_mode, route_kind_for_caps, route_kind_str,
-    state_str, validate_local_file_path,
+    TransferArguments, TransferOutput, TransferRow, direction_str, negotiate_for_caps,
+    observe_running_generation, parse_direction, parse_network_scope, parse_publish_mode,
+    route_kind_str, state_str, validate_local_file_path,
 };
 use crate::verb::{Failure, ran};
 
@@ -60,7 +61,14 @@ impl Verb for TransferRun {
     ) -> Result<Ran<TransferOutput>, Failure> {
         let direction = parse_direction(&input.direction)?;
         let scope = parse_network_scope(input.network_scope.as_deref())?;
-        let _publish = parse_publish_mode(input.publish_mode.as_deref())?;
+        let publish = parse_publish_mode(input.publish_mode.as_deref())?;
+        if matches!(publish, PublishMode::ReplaceTree | PublishMode::OverlayTree) {
+            return Err(refused(
+                compute_transfer::reason::SW_TRANSFER_UNSUPPORTED,
+                "machine.transfer.v1 supports only `replace_file` and `stage_only`; use workspace.sync.v1 for trees".to_owned(),
+            )
+            .into());
+        }
         let local_path = validate_local_file_path(&input.local_path)?;
         let (id, served, name) = self
             .instances
@@ -73,21 +81,15 @@ impl Verb for TransferRun {
             )
         })?;
         let caps = ft.capabilities();
-        if !scope.permits(caps.network_scope) {
-            return Err(refused(
-                compute_transfer::reason::SW_TRANSFER_NETWORK_FORBIDDEN,
-                "transfer route crosses disallowed network boundary".to_owned(),
-            )
-            .into());
-        }
+        let (route_kind, _) = negotiate_for_caps(&caps, direction, publish, scope)?;
         let op = OperationContext::of(&call, None);
         let generation = observe_running_generation(served, &id, &name.name, &op).await?;
-        let route_kind = route_kind_for_caps(&caps);
         let transfer_id = format!(
             "tx_{}",
             call.attempt.operation.to_string().trim_start_matches("op_")
         );
         let qualified = format!("{id}/{}", name.name);
+        let stage_only = publish == PublishMode::StageOnly;
 
         let (size_bytes, sha256, mode) = match direction {
             TransferDirection::Upload => {
@@ -101,6 +103,7 @@ impl Verb for TransferRun {
                     &transfer_id,
                     input.mode,
                     caps.max_request_bytes,
+                    stage_only,
                 )
                 .await?
             }
@@ -115,11 +118,17 @@ impl Verb for TransferRun {
                     &transfer_id,
                     input.mode,
                     caps.max_response_bytes,
+                    stage_only,
                 )
                 .await?
             }
         };
 
+        let final_state = if stage_only {
+            TransferState::Staging
+        } else {
+            TransferState::Committed
+        };
         let row = TransferRow {
             transfer_id,
             machine: qualified.clone(),
@@ -129,7 +138,7 @@ impl Verb for TransferRun {
             size_bytes,
             sha256,
             mode,
-            state: state_str(TransferState::Committed),
+            state: state_str(final_state),
             route_kind: route_kind_str(route_kind),
             resource_generation: generation,
         };
@@ -159,6 +168,7 @@ async fn run_upload(
     transfer_id: &str,
     requested_mode: Option<u32>,
     max_request_bytes: u64,
+    stage_only: bool,
 ) -> Result<(u64, String, u32), Failure> {
     let lstat = std::fs::symlink_metadata(local_path).map_err(|e| {
         refused(
@@ -246,6 +256,13 @@ async fn run_upload(
             use std::fmt::Write as _;
             let _ = write!(hex, "{byte:02x}");
         }
+        if stage_only {
+            return Ok(sw_compute::CommitStagedReply {
+                size: offset,
+                sha256: hex,
+                mode: final_mode,
+            });
+        }
         match ft
             .commit_staged_file(
                 op,
@@ -303,6 +320,7 @@ async fn run_download(
     transfer_id: &str,
     requested_mode: Option<u32>,
     max_response_bytes: u64,
+    stage_only: bool,
 ) -> Result<(u64, String, u32), Failure> {
     let Some(parent) = local_path.parent() else {
         return Err(refused(
@@ -373,6 +391,10 @@ async fn run_download(
         )
     })?;
     drop(stage_file);
+    if stage_only {
+        // Leave the existing local destination untouched; verified bytes stay in the private stage file.
+        return Ok((committed.size, committed.sha256, final_mode));
+    }
     #[expect(
         clippy::disallowed_methods,
         reason = "atomic publication of verified private stage file to local download path"
@@ -385,4 +407,230 @@ async fn run_download(
         )
     })?;
     Ok((committed.size, committed.sha256, final_mode))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+    use sw_compute::{
+        CommitStagedReply, DownloadRangeReply, DownloadRangeRequest, FileTransfer, StageWriteReply,
+        TransferCapabilities, TransferEntryKind, TransferFuture, TransferStatReply,
+        TransferStatRequest,
+    };
+    use sw_kernel_types::{CapabilityName, DaemonId, DaemonIdentity, OperationId};
+
+    #[derive(Debug)]
+    struct MockFt {
+        caps: TransferCapabilities,
+        committed: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
+        staged: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
+    }
+
+    impl FileTransfer for MockFt {
+        fn capabilities(&self) -> TransferCapabilities {
+            self.caps.clone()
+        }
+        fn stat_file<'a>(
+            &'a self,
+            _op: &'a OperationContext,
+            req: TransferStatRequest,
+        ) -> TransferFuture<'a, TransferStatReply> {
+            let committed = self.committed.clone();
+            Box::pin(async move {
+                let g = committed.lock().unwrap();
+                if let Some(d) = g.get(&req.path) {
+                    Ok(FileTransferReply::Ok(TransferStatReply {
+                        exists: true,
+                        kind: Some(TransferEntryKind::Regular),
+                        size: d.len() as u64,
+                        mode: Some(0o644),
+                        sha256: Some(sha256_hex(d)),
+                    }))
+                } else {
+                    Ok(FileTransferReply::Ok(TransferStatReply {
+                        exists: false,
+                        kind: None,
+                        size: 0,
+                        mode: None,
+                        sha256: None,
+                    }))
+                }
+            })
+        }
+        fn download_range<'a>(
+            &'a self,
+            _op: &'a OperationContext,
+            req: DownloadRangeRequest,
+        ) -> TransferFuture<'a, DownloadRangeReply> {
+            let committed = self.committed.clone();
+            Box::pin(async move {
+                let d = committed
+                    .lock()
+                    .unwrap()
+                    .get(&req.path)
+                    .cloned()
+                    .unwrap_or_default();
+                let start = (req.offset as usize).min(d.len());
+                let end = start.saturating_add(req.length as usize).min(d.len());
+                let slice = d[start..end].to_vec();
+                Ok(FileTransferReply::Ok(DownloadRangeReply {
+                    chunk_sha256: sha256_hex(&slice),
+                    eof: end == d.len(),
+                    total_size: d.len() as u64,
+                    offset: req.offset,
+                    data: slice,
+                }))
+            })
+        }
+        fn stage_write_range<'a>(
+            &'a self,
+            _op: &'a OperationContext,
+            req: StageWriteRequest,
+        ) -> TransferFuture<'a, StageWriteReply> {
+            let staged = self.staged.clone();
+            Box::pin(async move {
+                staged
+                    .lock()
+                    .unwrap()
+                    .entry(req.stage_id)
+                    .or_default()
+                    .extend_from_slice(&req.data);
+                Ok(FileTransferReply::Ok(StageWriteReply {
+                    bytes_written: req.data.len() as u64,
+                    chunk_sha256: sha256_hex(&req.data),
+                }))
+            })
+        }
+        fn commit_staged_file<'a>(
+            &'a self,
+            _op: &'a OperationContext,
+            req: CommitStagedRequest,
+        ) -> TransferFuture<'a, CommitStagedReply> {
+            let committed = self.committed.clone();
+            let staged = self.staged.clone();
+            Box::pin(async move {
+                let d = staged
+                    .lock()
+                    .unwrap()
+                    .remove(&req.stage_id)
+                    .unwrap_or_default();
+                let sha = sha256_hex(&d);
+                let size = d.len() as u64;
+                committed.lock().unwrap().insert(req.path, d);
+                Ok(FileTransferReply::Ok(CommitStagedReply {
+                    size,
+                    sha256: sha,
+                    mode: req.mode,
+                }))
+            })
+        }
+        fn abort_staged_file<'a>(
+            &'a self,
+            _op: &'a OperationContext,
+            req: AbortStagedRequest,
+        ) -> TransferFuture<'a, ()> {
+            let staged = self.staged.clone();
+            Box::pin(async move {
+                staged.lock().unwrap().remove(&req.stage_id);
+                Ok(FileTransferReply::Ok(()))
+            })
+        }
+    }
+
+    fn dummy_op() -> OperationContext {
+        let now: jiff::Timestamp = "2026-12-15T12:00:00Z".parse().unwrap();
+        OperationContext::unleased(
+            OperationId::from_parts(now, 1),
+            DaemonIdentity::alone(DaemonId::from_parts(now, 1)),
+            CapabilityName::new("machine.transfer.v1").unwrap(),
+            None,
+        )
+    }
+
+    #[tokio::test]
+    async fn stage_only_leaves_existing_destination_untouched_and_negotiation_refuses_before_io() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src.bin");
+        let dst = dir.path().join("dst.bin");
+        std::fs::write(&src, b"new-staged-bytes").unwrap();
+        std::fs::write(&dst, b"existing-local-bytes").unwrap();
+
+        let mut weak_caps = TransferCapabilities::bounded_exec_baseline(2);
+        weak_caps.atomic_file_replace = false;
+        assert!(
+            negotiate_for_caps(
+                &weak_caps,
+                TransferDirection::Upload,
+                PublishMode::ReplaceFile,
+                sw_compute::NetworkScope::ExistingControlOnly,
+            )
+            .is_err(),
+            "replace_file must be refused before I/O when atomic_file_replace is false"
+        );
+
+        let mut full_caps = TransferCapabilities::bounded_exec_baseline(2);
+        full_caps.atomic_file_replace = true;
+        let ft = MockFt {
+            caps: full_caps,
+            committed: Arc::new(Mutex::new(BTreeMap::from([(
+                "dist/app.bin".to_owned(),
+                b"existing-remote-bytes".to_vec(),
+            )]))),
+            staged: Arc::new(Mutex::new(BTreeMap::new())),
+        };
+        let op = dummy_op();
+        let name = MachineName {
+            kind: Some("local".into()),
+            name: "vm-1".into(),
+        };
+
+        // Upload with stage_only=true stages bytes without calling commit_staged_file
+        let (sz, sha, _) = run_upload(
+            &ft,
+            &op,
+            &name,
+            "local/vm-1",
+            &src,
+            "dist/app.bin",
+            "tx_stage1",
+            Some(0o644),
+            65536,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(sz, b"new-staged-bytes".len() as u64);
+        assert_eq!(sha, sha256_hex(b"new-staged-bytes"));
+        assert_eq!(
+            ft.committed.lock().unwrap().get("dist/app.bin").unwrap(),
+            b"existing-remote-bytes",
+            "stage_only upload must leave existing remote destination untouched"
+        );
+        assert_eq!(ft.staged.lock().unwrap().len(), 1);
+
+        // Download with stage_only=true leaves existing local destination untouched
+        let (dl_sz, dl_sha, _) = run_download(
+            &ft,
+            &op,
+            &name,
+            "local/vm-1",
+            &dst,
+            "dist/app.bin",
+            "tx_stage2",
+            None,
+            65536,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(dl_sz, b"existing-remote-bytes".len() as u64);
+        assert_eq!(dl_sha, sha256_hex(b"existing-remote-bytes"));
+        assert_eq!(
+            std::fs::read(&dst).unwrap(),
+            b"existing-local-bytes",
+            "stage_only download must leave existing local destination untouched"
+        );
+    }
 }

@@ -83,6 +83,7 @@ hmac = "=0.13.0" # forge-family-accounts: HMAC-SHA256 for the Signature Version 
 http-body-util = "=0.1.5" # forged: the bodies of hyper's client connections to sw-machined's socket, read up to a limit
 hyper = { version = "=1.12.0", default-features = false } # forged: the HTTP/1 client connection to sw-machined's private socket; axum serves on the same hyper; each member names its features
 hyper-util = { version = "=0.1.21", default-features = false } # forged: hyper's tokio IO adapter for a Unix stream
+icu_normalizer = { version = "=2.4.0", default-features = false, features = ["compiled_data"] } # sw-compute: standard Unicode NFC normalization for cross-platform tree sync collision detection; already in Cargo.lock through idna/url
 insta = "=1.49.0" # dev only: snapshots of the journal of a real start and of the Decision trace, beside their fixtures
 iroh = { version = "=1.6.0", default-features = false, features = ["tls-aws-lc-rs"] } # sw-federation-iroh & sw-client-remote: opt-in sovereign QUIC hole-punching and custom-relay carrier on aws-lc-rs (zero ring, zero N0 presets, portmapper off, fast-apple-datapath off)
 noq-proto = { version = "=1.6.0", default-features = false, features = ["__rustls-post-quantum-test"] } # sw-federation-iroh & sw-client-remote: reads HandshakeData::negotiated_key_exchange_group in real PQ handshake tests; unifies onto iroh's noq-proto 1.6.0 without pulling ring

@@ -4305,6 +4305,7 @@ dependencies = [
 name = "sw-compute"
 version = "0.2.0"
 dependencies = [
+ "icu_normalizer",
  "jiff",
  "proptest",
  "serde",

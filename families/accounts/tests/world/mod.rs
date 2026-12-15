@@ -411,6 +411,8 @@ pub(crate) fn composition(
             allocator: None,
             executor: Some(provider),
             workspace_fs: None,
+            file_transfer: None,
+            guest_cas: None,
             captures: None,
             economics: None,
             host_pressure: None,

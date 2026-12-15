@@ -245,6 +245,54 @@ pub struct TransferOutput {
     pub transfer: TransferRow,
 }
 
+pub(crate) fn negotiate_for_caps(
+    caps: &TransferCapabilities,
+    direction: TransferDirection,
+    publish: PublishMode,
+    scope: NetworkScope,
+) -> Result<(TransferRouteKind, Vec<RejectedRouteView>), Failure> {
+    let candidate = TransferRouteCandidate {
+        kind: route_kind_for_caps(caps),
+        capabilities: caps.clone(),
+        immediate_revocation: true,
+    };
+    let decision = negotiate_transfer_route(
+        &TransferNegotiationRequest {
+            direction,
+            publish,
+            allowed_network: scope,
+            require_durable_resume: false,
+            require_immediate_revocation: false,
+        },
+        &[candidate],
+    );
+    let Some(selected) = decision.selected else {
+        let reason_code = if decision.refusal_reason.as_deref()
+            == Some(compute_transfer::reason::SW_TRANSFER_NETWORK_FORBIDDEN.as_str())
+        {
+            compute_transfer::reason::SW_TRANSFER_NETWORK_FORBIDDEN
+        } else {
+            compute_transfer::reason::SW_TRANSFER_UNSUPPORTED
+        };
+        let msg = decision
+            .rejected
+            .first()
+            .map(|r| r.detail.clone())
+            .unwrap_or_else(|| "no eligible transfer route".into());
+        return Err(refused(reason_code, msg).into());
+    };
+    let rejected = decision
+        .rejected
+        .into_iter()
+        .map(|r| RejectedRouteView {
+            kind: route_kind_str(r.kind),
+            reason: r.reason,
+            detail: r.detail,
+        })
+        .collect();
+    Ok((selected, rejected))
+}
+
 pub(crate) struct TransferPlan {
     instances: Arc<Instances>,
 }
@@ -288,36 +336,7 @@ impl Verb for TransferPlan {
             )
         })?;
         let caps = ft.capabilities();
-        let candidate = TransferRouteCandidate {
-            kind: route_kind_for_caps(&caps),
-            capabilities: caps.clone(),
-            immediate_revocation: true,
-        };
-        let decision = negotiate_transfer_route(
-            &TransferNegotiationRequest {
-                direction,
-                publish,
-                allowed_network: scope,
-                require_durable_resume: false,
-                require_immediate_revocation: false,
-            },
-            &[candidate],
-        );
-        let Some(selected) = decision.selected else {
-            let reason_code = if decision.refusal_reason.as_deref()
-                == Some(compute_transfer::reason::SW_TRANSFER_NETWORK_FORBIDDEN.as_str())
-            {
-                compute_transfer::reason::SW_TRANSFER_NETWORK_FORBIDDEN
-            } else {
-                compute_transfer::reason::SW_TRANSFER_UNSUPPORTED
-            };
-            let msg = decision
-                .rejected
-                .first()
-                .map(|r| r.detail.clone())
-                .unwrap_or_else(|| "no eligible transfer route".into());
-            return Err(refused(reason_code, msg).into());
-        };
+        let (selected, rejected_routes) = negotiate_for_caps(&caps, direction, publish, scope)?;
         let qualified = format!("{id}/{}", name.name);
         let chunk_bytes = caps
             .max_request_bytes
@@ -332,15 +351,7 @@ impl Verb for TransferPlan {
             chunk_bytes,
             max_parallel: caps.max_parallel,
             network_scope: scope_str(caps.network_scope),
-            rejected_routes: decision
-                .rejected
-                .into_iter()
-                .map(|r| RejectedRouteView {
-                    kind: route_kind_str(r.kind),
-                    reason: r.reason,
-                    detail: r.detail,
-                })
-                .collect(),
+            rejected_routes,
         };
         ran(
             out,

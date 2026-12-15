@@ -443,6 +443,24 @@ mod tests {
                 by_repository,
                 "{root}"
             );
+            // H4: workspace.sync.v1 derives the exact same writer Lease as workspace.patch.v1.
+            let sync = crate::sync_verbs::sync_writer_lease();
+            assert_eq!(
+                sync.resource_in(
+                    &serde_json::json!({"machine": "local/int-1", "guest_root": root}),
+                    &AsWritten
+                ),
+                by_repository,
+                "sync lease for {root}"
+            );
+            assert_eq!(
+                sync.resource_in(
+                    &serde_json::json!({"machine": "int-1", "instance": "local", "guest_root": root}),
+                    &AsWritten
+                ),
+                by_repository,
+                "sync bare+instance lease for {root}"
+            );
         }
         assert_eq!(
             lease(

@@ -19,15 +19,19 @@ use crate::cas_sync_plan::{CasSyncBaseline, check_tree_path_collisions, plan_cas
 use crate::error::{ProviderError, ProviderRefusal};
 use crate::file_transfer::{FileTransferReply, sha256_hex};
 use crate::guest_cas::{
-    CasConflictPolicy, DEFAULT_CAS_CHUNK_BYTES, GuestCas, GuestCasApplyRequest, GuestCasConflict,
-    GuestCasManifestEntry, GuestCasManifestRequest, GuestCasMissingRequest, GuestCasPutRequest,
-    MAX_CAS_CHUNK_BYTES,
+    CasConflictPolicy, DEFAULT_CAS_CHUNK_BYTES, GuestCas, GuestCasConflict, GuestCasManifestEntry,
+    GuestCasManifestRequest, MAX_CAS_CHUNK_BYTES,
 };
 use crate::identity::Action;
 use crate::traits::OperationContext;
 use crate::transfer::reason as transfer_reason;
 
 const MAX_SCAN_ENTRIES: usize = 100_000;
+/// Maximum chunk digests in a single `cas.missing` or `cas.apply` call so metadata stays far
+/// below the 24 MiB v2 frame ceiling even at the smallest 4 KiB chunk size.
+pub const MAX_CAS_DIGESTS_PER_CALL: usize = 4096;
+/// Default unique payload byte budget per CAS apply wave (half of the 512 MiB guest CAS cache).
+pub const DEFAULT_CAS_WAVE_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Summary returned by an incremental CAS tree sync run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -324,6 +328,15 @@ pub async fn sync_tree_via_guest_cas(
         FileTransferReply::NotRunning(state) => return Ok(FileTransferReply::NotRunning(state)),
         FileTransferReply::Ok(m) => m,
     };
+    if target_manifest.truncated {
+        return Err(ProviderRefusal::new(
+            transfer_reason::SW_TRANSFER_UNSUPPORTED,
+            format!("guest manifest for {guest_root:?} was truncated; refusing unsafe sync"),
+        )
+        .action(Action::EXEC)
+        .resource(machine)
+        .into());
+    }
 
     let plan = plan_cas_sync(
         machine,
@@ -363,99 +376,168 @@ pub async fn sync_tree_via_guest_cas(
         }));
     }
 
-    // Collect every unique chunk digest referenced by planned writes (including chunks that
-    // may already be in the guest's `.cache/sw-cas` from a prior run or crashed retry).
-    let mut all_needed = Vec::new();
-    let mut seen = std::collections::BTreeSet::new();
-    for file in &plan.writes {
-        for c in &file.chunks {
-            if seen.insert(c.clone()) {
-                all_needed.push(c.clone());
-            }
-        }
-    }
-
-    let missing_reply = match cas
-        .missing_chunks(
-            op,
-            GuestCasMissingRequest {
-                machine: machine.to_owned(),
-                root: guest_root.to_owned(),
-                digests: all_needed.clone(),
-            },
-        )
-        .await?
-    {
-        FileTransferReply::NotRunning(state) => return Ok(FileTransferReply::NotRunning(state)),
-        FileTransferReply::Ok(m) => m,
-    };
-
-    let chunks_reused = all_needed.len().saturating_sub(missing_reply.missing.len()) as u32;
-    let mut chunks_sent = 0u32;
-    let mut payload_bytes_sent = 0u64;
-
-    for digest in &missing_reply.missing {
-        let data = source.read_chunk(digest, machine)?;
-        let len = data.len() as u64;
-        match cas
-            .put_chunk(
-                op,
-                GuestCasPutRequest {
-                    machine: machine.to_owned(),
-                    root: guest_root.to_owned(),
-                    digest: digest.clone(),
-                    data,
-                },
-            )
-            .await?
-        {
-            FileTransferReply::NotRunning(state) => {
-                return Ok(FileTransferReply::NotRunning(state));
-            }
-            FileTransferReply::Ok(_) => {
-                chunks_sent = chunks_sent.saturating_add(1);
-                payload_bytes_sent = payload_bytes_sent.saturating_add(len);
-            }
-        }
-    }
-
-    let applied = match cas
-        .apply_tree(
-            op,
-            GuestCasApplyRequest {
-                machine: machine.to_owned(),
-                root: guest_root.to_owned(),
-                files: plan.writes,
-                deletes: plan.deletes,
-                conflict_policy,
-            },
-        )
-        .await?
-    {
-        FileTransferReply::NotRunning(state) => return Ok(FileTransferReply::NotRunning(state)),
-        FileTransferReply::Ok(a) => a,
-    };
-
-    let updated_baseline = if applied.applied {
-        baseline_from_entries(&src_entries)
-    } else {
-        baseline.clone()
-    };
-
-    Ok(FileTransferReply::Ok(CasSyncReport {
-        applied: applied.applied,
-        written: applied.written,
-        unchanged: plan.unchanged.saturating_add(applied.unchanged),
-        deleted: applied.deleted,
-        chunks_sent,
-        chunks_reused,
-        payload_bytes_sent,
-        conflicts: applied.conflicts,
-        updated_baseline,
-    }))
+    crate::cas_sync_fallback::apply_cas_waves(
+        cas,
+        op,
+        machine,
+        guest_root,
+        &source,
+        &src_entries,
+        baseline,
+        conflict_policy,
+        plan.unchanged,
+        plan.writes,
+        plan.deletes,
+        DEFAULT_CAS_WAVE_BYTES,
+        MAX_CAS_DIGESTS_PER_CALL,
+    )
+    .await
 }
 
 pub use crate::cas_sync_fallback::sync_tree_via_file_transfer;
+
+fn is_cas_route_unsupported(err: &ProviderError) -> bool {
+    matches!(
+        err,
+        ProviderError::Refused(r)
+            if r.reason == crate::reason::SW_PROVIDER_ACTION_UNSUPPORTED
+                || r.reason == transfer_reason::SW_TRANSFER_UNSUPPORTED
+    )
+}
+
+/// Negotiates between [`GuestCas`] and [`crate::FileTransfer`] before any mutation starts.
+///
+/// Only falls back to `file_transfer` when `guest_cas` is absent or its initial read-only
+/// `manifest` probe refuses with `SW_PROVIDER_ACTION_UNSUPPORTED` / `SW_TRANSFER_UNSUPPORTED`.
+/// Once `manifest` succeeds, any subsequent failure is returned directly without switching routes.
+#[allow(clippy::too_many_arguments)]
+pub async fn sync_tree_negotiated(
+    guest_cas: Option<&dyn GuestCas>,
+    file_transfer: Option<&dyn crate::file_transfer::FileTransfer>,
+    op: &OperationContext,
+    machine: &str,
+    guest_root: &str,
+    local_root: &Path,
+    baseline: &CasSyncBaseline,
+    conflict_policy: CasConflictPolicy,
+    allow_delete: bool,
+    chunk_size: u32,
+    stage_prefix: &str,
+) -> Result<FileTransferReply<CasSyncReport>, ProviderError> {
+    if let Some(cas) = guest_cas {
+        let eff_chunk = if chunk_size == 0 {
+            DEFAULT_CAS_CHUNK_BYTES
+        } else {
+            chunk_size.clamp(4096, MAX_CAS_CHUNK_BYTES as u32)
+        };
+        let (source, src_entries) = LocalTreeSource::scan(local_root, machine, eff_chunk as usize)?;
+        match cas
+            .manifest(
+                op,
+                GuestCasManifestRequest {
+                    machine: machine.to_owned(),
+                    root: guest_root.to_owned(),
+                    max_entries: MAX_SCAN_ENTRIES as u32,
+                    chunk_size: eff_chunk,
+                },
+            )
+            .await
+        {
+            Ok(FileTransferReply::NotRunning(state)) => {
+                return Ok(FileTransferReply::NotRunning(state));
+            }
+            Ok(FileTransferReply::Ok(target_manifest)) => {
+                if target_manifest.truncated {
+                    return Err(ProviderRefusal::new(
+                        transfer_reason::SW_TRANSFER_UNSUPPORTED,
+                        format!(
+                            "guest manifest for {guest_root:?} was truncated; refusing unsafe sync"
+                        ),
+                    )
+                    .action(Action::EXEC)
+                    .resource(machine)
+                    .into());
+                }
+                let plan = plan_cas_sync(
+                    machine,
+                    &src_entries,
+                    &target_manifest.entries,
+                    baseline,
+                    conflict_policy,
+                    allow_delete,
+                )?;
+                if !plan.conflicts.is_empty() && conflict_policy == CasConflictPolicy::Fail {
+                    return Ok(FileTransferReply::Ok(CasSyncReport {
+                        applied: false,
+                        written: 0,
+                        unchanged: plan.unchanged,
+                        deleted: 0,
+                        chunks_sent: 0,
+                        chunks_reused: 0,
+                        payload_bytes_sent: 0,
+                        conflicts: plan.conflicts,
+                        updated_baseline: baseline.clone(),
+                    }));
+                }
+                if plan.writes.is_empty() && plan.deletes.is_empty() {
+                    return Ok(FileTransferReply::Ok(CasSyncReport {
+                        applied: true,
+                        written: 0,
+                        unchanged: plan.unchanged,
+                        deleted: 0,
+                        chunks_sent: 0,
+                        chunks_reused: 0,
+                        payload_bytes_sent: 0,
+                        conflicts: plan.conflicts,
+                        updated_baseline: baseline_from_entries(&src_entries),
+                    }));
+                }
+                // Route is now committed to GuestCas; never switch routes mid-mutation.
+                return crate::cas_sync_fallback::apply_cas_waves(
+                    cas,
+                    op,
+                    machine,
+                    guest_root,
+                    &source,
+                    &src_entries,
+                    baseline,
+                    conflict_policy,
+                    plan.unchanged,
+                    plan.writes,
+                    plan.deletes,
+                    DEFAULT_CAS_WAVE_BYTES,
+                    MAX_CAS_DIGESTS_PER_CALL,
+                )
+                .await;
+            }
+            Err(err) if is_cas_route_unsupported(&err) && file_transfer.is_some() => {
+                // Pre-mutation probe showed guest lacks cas.*; fall through to FileTransfer.
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    if let Some(ft) = file_transfer {
+        return sync_tree_via_file_transfer(
+            ft,
+            op,
+            machine,
+            guest_root,
+            local_root,
+            baseline,
+            conflict_policy,
+            allow_delete,
+            stage_prefix,
+        )
+        .await;
+    }
+    Err(ProviderRefusal::new(
+        transfer_reason::SW_TRANSFER_UNSUPPORTED,
+        format!("machine {machine} supports neither GuestCas nor FileTransfer"),
+    )
+    .action(Action::EXEC)
+    .resource(machine)
+    .into())
+}
 
 pub(crate) fn baseline_from_entries(entries: &[GuestCasManifestEntry]) -> CasSyncBaseline {
     let mut map = BTreeMap::new();
@@ -471,8 +553,10 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use sw_kernel_types::{CapabilityName, DaemonId, DaemonIdentity, OperationId, RestartCount};
 
+    use crate::file_transfer::TransferFuture;
     use crate::guest_cas::{
-        GuestCasApplyReply, GuestCasManifestReply, GuestCasMissingReply, GuestCasPutReply,
+        GuestCasApplyReply, GuestCasApplyRequest, GuestCasManifestReply, GuestCasMissingReply,
+        GuestCasMissingRequest, GuestCasPutReply, GuestCasPutRequest,
     };
 
     #[derive(Default)]
@@ -754,6 +838,358 @@ mod tests {
         assert_eq!(conflict.payload_bytes_sent, 0);
         assert_eq!(conflict.conflicts.len(), 1);
         assert_eq!(conflict.conflicts[0].reason, "target_modified");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn waves_bound_metadata_and_prevent_cache_eviction_and_reject_truncated_manifest() {
+        let dir = std::env::temp_dir().join(format!("sw-cas-waves-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Six 16 KiB unique files = 96 KiB unique payload at smallest 4 KiB chunk size (24 chunks)
+        for i in 0u8..6 {
+            let mut data = vec![0u8; 16 * 1024];
+            for (idx, b) in data.iter_mut().enumerate() {
+                *b = i.wrapping_mul(31).wrapping_add((idx % 251) as u8);
+            }
+            std::fs::write(dir.join(format!("f{i}.bin")), data).unwrap();
+        }
+        let (source, src_entries) = LocalTreeSource::scan(&dir, "vm-1", 4096).unwrap();
+        let plan = plan_cas_sync(
+            "vm-1",
+            &src_entries,
+            &[],
+            &CasSyncBaseline::default(),
+            CasConflictPolicy::Fail,
+            false,
+        )
+        .unwrap();
+        // Wave budget 32 KiB + max 6 chunk refs splits 96 KiB (24 chunks) into bounded waves.
+        let waves = crate::cas_sync_fallback::partition_apply_waves(&plan.writes, 32 * 1024, 6);
+        assert!(
+            waves.len() >= 4,
+            "expected multiple waves, got {}",
+            waves.len()
+        );
+        for wave in &waves {
+            let refs: usize = wave.iter().map(|f| f.chunks.len()).sum();
+            let bytes: u64 = wave.iter().map(|f| f.size).sum();
+            assert!(refs <= 6 && bytes <= 32 * 1024);
+        }
+
+        // Apply with small 32 KiB wave budget on mock guest, then repeat -> 0 bytes sent!
+        let state = Arc::new(Mutex::new(FakeGuestCasState::default()));
+        let cas = FakeGuestCas { state };
+        let op = test_op();
+        let FileTransferReply::Ok(first) = block_on(crate::cas_sync_fallback::apply_cas_waves(
+            &cas,
+            &op,
+            "vm-1",
+            "work",
+            &source,
+            &src_entries,
+            &CasSyncBaseline::default(),
+            CasConflictPolicy::Fail,
+            0,
+            plan.writes,
+            vec![],
+            32 * 1024,
+            6,
+        ))
+        .unwrap() else {
+            panic!("expected Ok");
+        };
+        assert!(first.applied);
+        assert_eq!(first.written, 6);
+        assert_eq!(first.payload_bytes_sent, 96 * 1024);
+
+        let FileTransferReply::Ok(repeat) = block_on(sync_tree_via_guest_cas(
+            &cas,
+            &op,
+            "vm-1",
+            "work",
+            &dir,
+            &first.updated_baseline,
+            CasConflictPolicy::Fail,
+            true,
+            4096,
+        ))
+        .unwrap() else {
+            panic!("expected Ok");
+        };
+        assert!(repeat.applied);
+        assert_eq!(repeat.payload_bytes_sent, 0);
+        assert_eq!(repeat.unchanged, 6);
+
+        // Truncated manifest must be refused before any mutation
+        #[derive(Debug)]
+        struct TruncatedCas;
+        impl GuestCas for TruncatedCas {
+            fn manifest<'a>(
+                &'a self,
+                _op: &'a OperationContext,
+                _req: GuestCasManifestRequest,
+            ) -> TransferFuture<'a, GuestCasManifestReply> {
+                Box::pin(async {
+                    Ok(FileTransferReply::Ok(GuestCasManifestReply {
+                        entries: vec![],
+                        total_bytes: 0,
+                        truncated: true,
+                    }))
+                })
+            }
+            fn missing_chunks<'a>(
+                &'a self,
+                _op: &'a OperationContext,
+                _req: GuestCasMissingRequest,
+            ) -> TransferFuture<'a, GuestCasMissingReply> {
+                unreachable!()
+            }
+            fn put_chunk<'a>(
+                &'a self,
+                _op: &'a OperationContext,
+                _req: GuestCasPutRequest,
+            ) -> TransferFuture<'a, GuestCasPutReply> {
+                unreachable!()
+            }
+            fn apply_tree<'a>(
+                &'a self,
+                _op: &'a OperationContext,
+                _req: GuestCasApplyRequest,
+            ) -> TransferFuture<'a, GuestCasApplyReply> {
+                unreachable!()
+            }
+        }
+        let err = block_on(sync_tree_via_guest_cas(
+            &TruncatedCas,
+            &op,
+            "vm-1",
+            "work",
+            &dir,
+            &first.updated_baseline,
+            CasConflictPolicy::Fail,
+            true,
+            4096,
+        ))
+        .unwrap_err();
+        assert!(err.to_string().contains("truncated"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn negotiated_sync_falls_back_before_mutation_and_never_switches_mid_mutation() {
+        use crate::file_transfer::{
+            AbortStagedRequest, CommitStagedReply, CommitStagedRequest, DownloadRangeReply,
+            DownloadRangeRequest, FileTransfer, StageWriteReply, StageWriteRequest,
+            TransferStatReply, TransferStatRequest,
+        };
+        use crate::transfer::TransferCapabilities;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Debug)]
+        struct UnsupportedManifestCas;
+        impl GuestCas for UnsupportedManifestCas {
+            fn manifest<'a>(
+                &'a self,
+                _op: &'a OperationContext,
+                req: GuestCasManifestRequest,
+            ) -> TransferFuture<'a, GuestCasManifestReply> {
+                Box::pin(async move {
+                    Err(ProviderRefusal::new(
+                        crate::reason::SW_PROVIDER_ACTION_UNSUPPORTED,
+                        "guest does not advertise cas.manifest",
+                    )
+                    .action(Action::EXEC)
+                    .resource(req.machine)
+                    .into())
+                })
+            }
+            fn missing_chunks<'a>(
+                &'a self,
+                _op: &'a OperationContext,
+                _req: GuestCasMissingRequest,
+            ) -> TransferFuture<'a, GuestCasMissingReply> {
+                unreachable!()
+            }
+            fn put_chunk<'a>(
+                &'a self,
+                _op: &'a OperationContext,
+                _req: GuestCasPutRequest,
+            ) -> TransferFuture<'a, GuestCasPutReply> {
+                unreachable!()
+            }
+            fn apply_tree<'a>(
+                &'a self,
+                _op: &'a OperationContext,
+                _req: GuestCasApplyRequest,
+            ) -> TransferFuture<'a, GuestCasApplyReply> {
+                unreachable!()
+            }
+        }
+
+        #[derive(Debug)]
+        struct MidMutationFailCas;
+        impl GuestCas for MidMutationFailCas {
+            fn manifest<'a>(
+                &'a self,
+                _op: &'a OperationContext,
+                _req: GuestCasManifestRequest,
+            ) -> TransferFuture<'a, GuestCasManifestReply> {
+                Box::pin(async {
+                    Ok(FileTransferReply::Ok(GuestCasManifestReply {
+                        entries: vec![],
+                        total_bytes: 0,
+                        truncated: false,
+                    }))
+                })
+            }
+            fn missing_chunks<'a>(
+                &'a self,
+                _op: &'a OperationContext,
+                req: GuestCasMissingRequest,
+            ) -> TransferFuture<'a, GuestCasMissingReply> {
+                Box::pin(async move {
+                    Ok(FileTransferReply::Ok(GuestCasMissingReply {
+                        missing: req.digests,
+                    }))
+                })
+            }
+            fn put_chunk<'a>(
+                &'a self,
+                _op: &'a OperationContext,
+                req: GuestCasPutRequest,
+            ) -> TransferFuture<'a, GuestCasPutReply> {
+                Box::pin(async move {
+                    Err(ProviderRefusal::new(
+                        crate::reason::SW_PROVIDER_ACTION_UNSUPPORTED,
+                        "simulated failure during cas.put",
+                    )
+                    .action(Action::EXEC)
+                    .resource(req.machine)
+                    .into())
+                })
+            }
+            fn apply_tree<'a>(
+                &'a self,
+                _op: &'a OperationContext,
+                _req: GuestCasApplyRequest,
+            ) -> TransferFuture<'a, GuestCasApplyReply> {
+                unreachable!()
+            }
+        }
+
+        #[derive(Debug, Default)]
+        struct CountingFt {
+            commits: Arc<AtomicUsize>,
+        }
+        impl FileTransfer for CountingFt {
+            fn capabilities(&self) -> TransferCapabilities {
+                TransferCapabilities::bounded_exec_baseline(4)
+            }
+            fn stat_file<'a>(
+                &'a self,
+                _op: &'a OperationContext,
+                _req: TransferStatRequest,
+            ) -> TransferFuture<'a, TransferStatReply> {
+                Box::pin(async {
+                    Ok(FileTransferReply::Ok(TransferStatReply {
+                        exists: false,
+                        kind: None,
+                        size: 0,
+                        mode: None,
+                        sha256: None,
+                    }))
+                })
+            }
+            fn download_range<'a>(
+                &'a self,
+                _op: &'a OperationContext,
+                _req: DownloadRangeRequest,
+            ) -> TransferFuture<'a, DownloadRangeReply> {
+                unreachable!()
+            }
+            fn stage_write_range<'a>(
+                &'a self,
+                _op: &'a OperationContext,
+                req: StageWriteRequest,
+            ) -> TransferFuture<'a, StageWriteReply> {
+                Box::pin(async move {
+                    Ok(FileTransferReply::Ok(StageWriteReply {
+                        bytes_written: req.data.len() as u64,
+                        chunk_sha256: sha256_hex(&req.data),
+                    }))
+                })
+            }
+            fn commit_staged_file<'a>(
+                &'a self,
+                _op: &'a OperationContext,
+                req: CommitStagedRequest,
+            ) -> TransferFuture<'a, CommitStagedReply> {
+                let commits = self.commits.clone();
+                Box::pin(async move {
+                    commits.fetch_add(1, Ordering::SeqCst);
+                    Ok(FileTransferReply::Ok(CommitStagedReply {
+                        size: req.expected_size,
+                        sha256: req.expected_sha256,
+                        mode: req.mode,
+                    }))
+                })
+            }
+            fn abort_staged_file<'a>(
+                &'a self,
+                _op: &'a OperationContext,
+                _req: AbortStagedRequest,
+            ) -> TransferFuture<'a, ()> {
+                Box::pin(async { Ok(FileTransferReply::Ok(())) })
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("sw-cas-neg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), b"hello").unwrap();
+        let op = test_op();
+
+        // 1. Pre-mutation manifest unsupported -> falls back cleanly to FileTransfer
+        let ft = CountingFt::default();
+        let FileTransferReply::Ok(res) = block_on(sync_tree_negotiated(
+            Some(&UnsupportedManifestCas),
+            Some(&ft),
+            &op,
+            "vm-1",
+            "work",
+            &dir,
+            &CasSyncBaseline::default(),
+            CasConflictPolicy::Fail,
+            false,
+            4096,
+            "p",
+        ))
+        .unwrap() else {
+            panic!("expected Ok");
+        };
+        assert!(res.applied);
+        assert_eq!(ft.commits.load(Ordering::SeqCst), 1);
+
+        // 2. Failure after manifest succeeded (during cas.put) MUST NOT switch to FileTransfer
+        let ft2 = CountingFt::default();
+        let err = block_on(sync_tree_negotiated(
+            Some(&MidMutationFailCas),
+            Some(&ft2),
+            &op,
+            "vm-1",
+            "work",
+            &dir,
+            &CasSyncBaseline::default(),
+            CasConflictPolicy::Fail,
+            false,
+            4096,
+            "p",
+        ))
+        .unwrap_err();
+        assert!(err.to_string().contains("cas.put"));
+        assert_eq!(ft2.commits.load(Ordering::SeqCst), 0);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
