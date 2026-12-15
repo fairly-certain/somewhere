@@ -123,6 +123,24 @@ func (c daemonClient) withContext(name string) daemonClient {
 	return c
 }
 
+// withRequestTimeout returns a copy of the client whose request and response-header
+// deadlines both honor d (while still respecting parent context cancellation).
+func (c daemonClient) withRequestTimeout(d time.Duration) (daemonClient, func()) {
+	if d <= 0 {
+		return c, func() {}
+	}
+	c.requestTimeout = d
+	if c.http != nil {
+		if tr, ok := c.http.Transport.(*http.Transport); ok {
+			cloned := tr.Clone()
+			cloned.ResponseHeaderTimeout = d
+			c.http = &http.Client{Transport: cloned}
+			return c, cloned.CloseIdleConnections
+		}
+	}
+	return c, func() {}
+}
+
 // withHeaders returns a copy of the client whose every request also carries headers, such
 // as a delegated run's Sw-Delegation and Sw-Device-Scope. The API and Context headers the
 // client sets itself are not overridden.

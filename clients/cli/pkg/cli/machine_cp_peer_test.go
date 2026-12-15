@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net"
 	"net/http"
@@ -248,6 +249,102 @@ func TestMachineCPPeerDaemonRouteSelectionResumeAndModePreservation(t *testing.T
 		}
 		if overrideInfo.Mode().Perm() != 0o600 {
 			t.Fatalf("expected explicit --mode=0600 override, got %04o", overrideInfo.Mode().Perm())
+		}
+	})
+
+	t.Run("daemon /v1/transfers/copy honors --timeout past short default client deadlines and respects cancellation", func(t *testing.T) {
+		origReq := daemonRequestTimeout
+		origHdr := daemonResponseHeaderTimeout
+		daemonRequestTimeout = 40 * time.Millisecond
+		daemonResponseHeaderTimeout = 40 * time.Millisecond
+		t.Cleanup(func() {
+			daemonRequestTimeout = origReq
+			daemonResponseHeaderTimeout = origHdr
+		})
+
+		dir, err := os.MkdirTemp("/tmp", "sw-cp-timeout-*")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(dir) })
+		socket := filepath.Join(dir, "d.sock")
+		ln, err := net.Listen("unix", socket)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = ln.Close() })
+
+		srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case r.URL.Path == "/v1/daemon":
+				_ = json.NewEncoder(w).Encode(map[string]any{"arguments": map[string]string{"daemon": "dmn_self"}})
+			case r.URL.Path == "/v1/views/machines":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"rows": []map[string]any{
+						{
+							"key": "docker/src", "source": "docker",
+							"current": map[string]any{
+								"host": "host-linux", "machine": "docker/src", "provider_instance": "docker", "observed": "running",
+								"fleet": map[string]any{"name": "src", "provider": "docker", "state": "running"},
+							},
+						},
+						{
+							"key": "apple/dst", "source": "apple",
+							"current": map[string]any{
+								"host": "host-mac", "machine": "apple/dst", "provider_instance": "apple", "observed": "running",
+								"fleet": map[string]any{"name": "dst", "provider": "apple", "state": "running"},
+							},
+						},
+					},
+					"coverage": []map[string]any{{"source": "docker", "status": "checked", "freshness": "current"}},
+				})
+			case strings.HasPrefix(r.URL.Path, "/v1/views/"):
+				_ = json.NewEncoder(w).Encode(map[string]any{"rows": []any{}, "coverage": []any{}})
+			case r.Method == http.MethodPost && r.URL.Path == "/v1/transfers/copy":
+				// Sleep 120ms (> 40ms default client deadline, < 2s --timeout) while respecting cancel!
+				select {
+				case <-time.After(120 * time.Millisecond):
+				case <-r.Context().Done():
+					return
+				}
+				_ = json.NewEncoder(w).Encode(daemonTransferCopyResponse{
+					Route:  "federated_peer_stream",
+					Bytes:  10,
+					Chunks: 1,
+					SHA256: sha256HexBytes([]byte("delayed-ok")),
+					Mode:   0o755,
+				})
+			default:
+				http.NotFound(w, r)
+			}
+		})}
+		go func() { _ = srv.Serve(ln) }()
+		t.Cleanup(func() { _ = srv.Close() })
+
+		// 1. Extended --timeout=2s succeeds even though default daemon client deadlines are 40ms!
+		var out, errOut bytes.Buffer
+		cmd := NewRootCommand(Dependencies{Out: &out, ErrOut: &errOut, DaemonSocket: socket})
+		cmd.SetArgs([]string{"machine", "cp", "--timeout=2s", "-o", "json", "docker/src:a", "apple/dst:b"})
+		if err := cmd.Execute(); err != nil {
+			t.Fatalf("extended --timeout=2s copy should succeed past 40ms default deadline: %v (stderr=%s)", err, errOut.String())
+		}
+		var res machineCPResult
+		if err := json.Unmarshal(out.Bytes(), &res); err != nil {
+			t.Fatalf("parse json: %v", err)
+		}
+		if res.Route != "federated_peer_stream" {
+			t.Fatalf("expected federated_peer_stream, got %q", res.Route)
+		}
+
+		// 2. Context cancellation still aborts promptly!
+		cancelCtx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		defer cancel()
+		var cOut, cErr bytes.Buffer
+		cancelCmd := NewRootCommand(Dependencies{Out: &cOut, ErrOut: &cErr, DaemonSocket: socket})
+		cancelCmd.SetArgs([]string{"machine", "cp", "--timeout=5s", "-o", "json", "docker/src:a", "apple/dst:b"})
+		if err := cancelCmd.ExecuteContext(cancelCtx); err == nil {
+			t.Fatalf("expected cancelled context to abort copy promptly")
 		}
 	})
 }

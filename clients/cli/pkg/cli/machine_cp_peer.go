@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/clierror"
 )
@@ -139,6 +140,7 @@ func tryDaemonTransferCopy(
 	mode os.FileMode,
 	modeExplicit bool,
 	networkScope string,
+	timeoutSeconds int,
 ) (machineCPResult, bool, error) {
 	if access.client.http == nil {
 		return machineCPResult{}, false, nil
@@ -160,8 +162,11 @@ func tryDaemonTransferCopy(
 	if err != nil {
 		return machineCPResult{}, false, err
 	}
+	copyTimeout := time.Duration(resolveMachineCPTimeout(timeoutSeconds)) * time.Second
+	client, cleanup := access.client.withRequestTimeout(copyTimeout)
+	defer cleanup()
 	var resp daemonTransferCopyResponse
-	status, err := access.client.do(ctx, http.MethodPost, "/v1/transfers/copy", rawBody, &resp)
+	status, err := client.do(ctx, http.MethodPost, "/v1/transfers/copy", rawBody, &resp)
 	if err != nil {
 		// Fall back to exec disk relay ONLY when the daemon lacks /v1/transfers/copy or reports
 		// SW_TRANSFER_UNSUPPORTED for a legacy/exec-only provider. Propagate real refusals!
@@ -230,7 +235,7 @@ func copyMachineToMachine(
 	// local FileTransfer) unless explicit local-disk --resume continuation is requested.
 	if !resume {
 		if res, handled, err := tryDaemonTransferCopy(
-			ctx, access, srcRow, srcTarget, srcPath, dstRow, dstTarget, dstPath, mode, modeExplicit, networkScope,
+			ctx, access, srcRow, srcTarget, srcPath, dstRow, dstTarget, dstPath, mode, modeExplicit, networkScope, timeoutSeconds,
 		); err != nil || handled {
 			return res, err
 		}
