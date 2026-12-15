@@ -3,7 +3,6 @@ package cli
 import (
 	"encoding/json"
 	"fmt"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"text/tabwriter"
@@ -75,11 +74,10 @@ func (m mobileCLI) addResilienceCommands(parent *cobra.Command) {
 }
 
 func (m mobileCLI) runAndroid(cmd *cobra.Command, action, target string, ports []string) error {
-	root, gitDir, _, err := resolveGitContext(cmd.Context(), m.runner)
+	root, file, _, err := m.resolveMobileContext(cmd.Context())
 	if err != nil {
 		return err
 	}
-	file := filepath.Join(gitDir, mobileStateFile)
 	unlock, err := flockPath(file + ".lock")
 	if err != nil {
 		return err

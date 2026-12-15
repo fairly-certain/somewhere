@@ -24,7 +24,7 @@ import (
 type mobileUpFlags struct {
 	platform, provider, prefix, branch, branches, repoDir, apk, build, buildAPK string
 	count                                                                       int
-	dry, allowPayg                                                              bool
+	dry, allowPayg, providerExplicit                                            bool
 }
 
 func (m mobileCLI) upCommand() *cobra.Command {
@@ -35,6 +35,7 @@ func (m mobileCLI) upCommand() *cobra.Command {
 		Args:        cobra.NoArgs,
 		Annotations: devCommandAnnotations(),
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			f.providerExplicit = cmd.Flags().Changed("provider")
 			if f.branches != "" && !cmd.Flags().Changed("count") {
 				f.count = len(strings.Split(f.branches, ","))
 			}
@@ -173,15 +174,17 @@ func (f mobileUpFlags) plan(root string) (mobileManifest, error) {
 }
 
 func (m mobileCLI) up(cmd *cobra.Command, f mobileUpFlags) error {
-	root, gitDir, _, err := resolveGitContext(cmd.Context(), m.runner)
+	root, file, inGit, err := m.resolveMobileContext(cmd.Context())
 	if err != nil {
 		return err
+	}
+	if !inGit && (f.branch != "" || f.branches != "" || f.build != "") {
+		return clierror.New("SW_DEV_NOT_GIT", "--branch, --branches and --build-cmd require running inside a Git repository")
 	}
 	plan, err := f.plan(root)
 	if err != nil {
 		return err
 	}
-	file := filepath.Join(gitDir, mobileStateFile)
 	res := mobileResult{mobileManifest: plan, StateFile: file, DryRun: f.dry, Action: "up", Build: f.build != ""}
 	var apk []byte
 	if f.apk != "" {
@@ -212,8 +215,17 @@ func (m mobileCLI) up(cmd *cobra.Command, f mobileUpFlags) error {
 	if f.platform == "ios" {
 		return m.startIOS(cmd, res, f.allowPayg)
 	}
-	if err = m.preflight(cmd, f.provider, f.allowPayg); err != nil {
+	resolved, err := m.resolveMobileProvider(cmd, f.provider, f.providerExplicit, f.allowPayg)
+	if err != nil {
 		return err
+	}
+	if resolved != f.provider {
+		f.provider = resolved
+		plan, err = f.plan(root)
+		if err != nil {
+			return err
+		}
+		res.mobileManifest = plan
 	}
 	// A failed submit or follow can leave a create in flight. Keep that
 	// journal entry for down and roll back only verified machines.
@@ -235,13 +247,19 @@ func (m mobileCLI) up(cmd *cobra.Command, f mobileUpFlags) error {
 	var data []byte
 	for i := range plan.Sessions {
 		s := &plan.Sessions[i]
-		if i == 0 || s.Branch != plan.Sessions[i-1].Branch {
+		if inGit && (i == 0 || s.Branch != plan.Sessions[i-1].Branch) {
 			data, err = m.archive(cmd, root, s.Branch)
 			if err != nil {
-				return rollback(err)
+				if f.branch == "" && f.branches == "" && f.build == "" && cliErrorCode(err) == "SW_MOBILE_SYNC" {
+					data = nil
+				} else {
+					return rollback(err)
+				}
 			}
 		}
-		s.SourceSHA = sha256HexBytes(data)
+		if len(data) > 0 {
+			s.SourceSHA = sha256HexBytes(data)
+		}
 		s.Pending = true
 		s.CreateIntentKey = mobileCreateKey(s.Target)
 		st.Sessions = plan.Sessions[:i+1]
@@ -549,19 +567,27 @@ func decodeMobile(out, target, action, platform string) (mobileEmulator, error) 
 
 func (m mobileCLI) prepare(cmd *cobra.Command, s *mobileSession, data, apk []byte, build string) error {
 	e, err := m.emulator(cmd, s.Target, "start")
+	if err != nil && isMissingMobileHelper(err) {
+		if provErr := m.provisionAndroidGuest(cmd, s.Target); provErr != nil {
+			return provErr
+		}
+		e, err = m.emulator(cmd, s.Target, "start")
+	}
 	if err != nil {
 		return err
 	}
 	s.Emulators[0] = e
-	if err = m.upload(cmd, s.Target, "~/sw-mobile/source.tar.gz", data); err != nil {
-		return err
-	}
-	script := "set -euo pipefail\nsource /etc/profile.d/sw-android.sh\nmkdir -p " + shellQuoteRemotePath(s.RepoDir) + "\ncd " + shellQuoteRemotePath(s.RepoDir) + `
+	if len(data) > 0 {
+		if err = m.upload(cmd, s.Target, "~/sw-mobile/source.tar.gz", data); err != nil {
+			return err
+		}
+		script := "set -euo pipefail\nsource /etc/profile.d/sw-android.sh\nmkdir -p " + shellQuoteRemotePath(s.RepoDir) + "\ncd " + shellQuoteRemotePath(s.RepoDir) + `
 tar -xzf "$HOME/sw-mobile/source.tar.gz"
 rm "$HOME/sw-mobile/source.tar.gz"
 ` + build
-	if _, err = m.exec(cmd, s.Target, "bash", "-c", script); err != nil {
-		return err
+		if _, err = m.exec(cmd, s.Target, "bash", "-c", script); err != nil {
+			return err
+		}
 	}
 	if build == "" && len(apk) == 0 {
 		return nil

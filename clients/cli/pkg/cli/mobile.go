@@ -207,11 +207,10 @@ func (m mobileCLI) sessionsCommand(action string) *cobra.Command {
 	var target, apk, dest string
 	var dry, refresh bool
 	cmd := &cobra.Command{Use: action, Args: cobra.NoArgs, Annotations: devCommandAnnotations(), RunE: func(cmd *cobra.Command, _ []string) error {
-		root, gitDir, _, err := resolveGitContext(cmd.Context(), m.runner)
+		root, file, _, err := m.resolveMobileContext(cmd.Context())
 		if err != nil {
 			return err
 		}
-		file := filepath.Join(gitDir, mobileStateFile)
 		if !dry && (action != "status" || refresh) {
 			unlock, err := flockPath(file + ".lock")
 			if err != nil {
