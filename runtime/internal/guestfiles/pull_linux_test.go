@@ -396,6 +396,64 @@ func TestPullAndPullDirectoryRefuseSymlinkedHostAncestorWithoutCreatingOutside(t
 	if len(entries) != 0 {
 		t.Fatalf("symlinked ancestor created outside entries: %v", entries)
 	}
+
+	// Relative sibling symlink inside the same parent must also be refused by
+	// kernel O_NOFOLLOW openat rather than followed as an in-root symlink.
+	sibling := filepath.Join(base, "real-sibling")
+	if err := os.MkdirAll(sibling, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	relLink := filepath.Join(base, "rel-sibling-link")
+	if err := os.Symlink("real-sibling", relLink); err != nil {
+		t.Fatal(err)
+	}
+	if err := Pull(t.Context(), neverOpen, "/home/dev/file.bin", filepath.Join(relLink, "out.bin")); err == nil {
+		t.Fatal("Pull followed relative sibling symlink ancestor")
+	}
+	if err := PullDirectory(t.Context(), neverOpen, "/home/dev/dir", filepath.Join(relLink, "out-dir")); err == nil {
+		t.Fatal("PullDirectory followed relative sibling symlink ancestor")
+	}
+	sibEntries, err := os.ReadDir(sibling)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sibEntries) != 0 {
+		t.Fatalf("relative sibling symlink created entries: %v", sibEntries)
+	}
+}
+
+func TestPullDirectoryRefusesCurrentWorkingDirectoryDotAndAncestors(t *testing.T) {
+	// Not parallel: temporarily changes process working directory.
+	outer := t.TempDir()
+	work := filepath.Join(outer, "work")
+	if err := os.MkdirAll(work, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sentinelFile := filepath.Join(work, "precious.txt")
+	if err := os.WriteFile(sentinelFile, []byte("keep-me"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(work); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+	neverOpen := func(context.Context) (net.Conn, error) {
+		return nil, errors.New("unexpected guest connection")
+	}
+	for _, bad := range []string{".", "./", "..", "../", "sub/.", "sub/..", "../sibling", "/", work, outer} {
+		if err := PullDirectory(t.Context(), neverOpen, "/home/dev/dir", bad); err == nil {
+			t.Fatalf("PullDirectory accepted dangerous destination %q", bad)
+		}
+	}
+	got, err := os.ReadFile(sentinelFile)
+	if err != nil || string(got) != "keep-me" {
+		t.Fatalf("working directory contents damaged: %q, %v", got, err)
+	}
 }
 
 func TestSendDirectoryRejectsOversizedFlatDirectory(t *testing.T) {

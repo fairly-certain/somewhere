@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -161,17 +162,18 @@ func materializeStreamedArtifactInRoot(root *os.Root, rel string, rec reportedAr
 		}
 	}()
 
-	hasher := sha256.New()
-	reader := stream
-	if rec.hasSize {
-		reader = io.LimitReader(stream, rec.sizeBytes+1)
+	if !rec.hasSize || rec.sizeBytes < 0 || rec.sizeBytes == math.MaxInt64 {
+		_ = f.Close()
+		return clierror.New("SW_RUN_ARTIFACT_INVALID", fmt.Sprintf("durable artifact %q is missing a valid bounded size_bytes", rel))
 	}
+	hasher := sha256.New()
+	reader := io.LimitReader(stream, rec.sizeBytes+1)
 	written, err := io.Copy(io.MultiWriter(f, hasher), reader)
 	if err != nil {
 		_ = f.Close()
 		return clierror.New("SW_RUN_ARTIFACT_MISSING", fmt.Sprintf("failed streaming verified artifact %q: %v", rel, err)).WithCause(err)
 	}
-	if rec.hasSize && written != rec.sizeBytes {
+	if written != rec.sizeBytes {
 		_ = f.Close()
 		return clierror.New("SW_RUN_ARTIFACT_DIGEST", fmt.Sprintf("artifact %q size mismatch: got %d bytes, want %d bytes", rel, written, rec.sizeBytes))
 	}

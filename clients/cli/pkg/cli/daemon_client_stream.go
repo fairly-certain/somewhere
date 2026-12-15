@@ -125,19 +125,33 @@ func (c daemonClient) openOffloadArtifact(ctx context.Context, artifactID, expec
 	if response.StatusCode != http.StatusOK {
 		data, _ := io.ReadAll(io.LimitReader(response.Body, 64<<10))
 		_ = response.Body.Close()
-		if refused, ok := decodeDaemonRefusal(response.StatusCode, "", data, response.Header); ok {
-			return nil, &refused
+		// Keep artifact-fetch error diagnostics strictly payload-free: extract only a
+		// validated SW_* machine reason code if present, never arbitrary response text.
+		if refused, ok := decodeDaemonRefusal(response.StatusCode, "", data, response.Header); ok && isSafeArtifactErrorCode(string(refused.detail.Code)) {
+			return nil, clierror.New(string(refused.detail.Code), fmt.Sprintf("swd refused GET %s with HTTP %d", path, response.StatusCode))
 		}
 		return nil, clierror.New("SW_RUN_ARTIFACT_MISSING", fmt.Sprintf("swd answered GET %s with HTTP %d", path, response.StatusCode))
 	}
-	if hdr := strings.TrimSpace(response.Header.Get("X-Sw-Artifact-Sha256")); hdr != "" {
-		cleanHdr := strings.ToLower(strings.TrimPrefix(hdr, "sha256:"))
-		if !isValidSHA256Hex(cleanHdr) || (expectedSHA256Hex != "" && cleanHdr != expectedSHA256Hex) {
-			_ = response.Body.Close()
-			return nil, clierror.New("SW_RUN_ARTIFACT_DIGEST", fmt.Sprintf("artifact %s response digest header conflicts with expected SHA-256", cleanID))
-		}
+	hdr := strings.TrimSpace(response.Header.Get("X-Sw-Artifact-Sha256"))
+	cleanHdr := strings.ToLower(strings.TrimPrefix(hdr, "sha256:"))
+	if cleanHdr == "" || !isValidSHA256Hex(cleanHdr) || (expectedSHA256Hex != "" && cleanHdr != expectedSHA256Hex) {
+		_ = response.Body.Close()
+		return nil, clierror.New("SW_RUN_ARTIFACT_DIGEST", fmt.Sprintf("artifact %s response is missing or has conflicting SHA-256 header", cleanID))
 	}
 	return response.Body, nil
+}
+
+func isSafeArtifactErrorCode(code string) bool {
+	if len(code) < 4 || len(code) > 64 || !strings.HasPrefix(code, "SW_") {
+		return false
+	}
+	for i := 0; i < len(code); i++ {
+		c := code[i]
+		if (c < 'A' || c > 'Z') && (c < '0' || c > '9') && c != '_' {
+			return false
+		}
+	}
+	return true
 }
 
 // terminal reports whether an Operation in state has ended: settled, or faulted or with an

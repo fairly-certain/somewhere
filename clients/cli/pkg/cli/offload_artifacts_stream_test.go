@@ -162,6 +162,9 @@ func TestVerifyRunArtifactsStreamFailsClosedAndPreservesExistingFile(t *testing.
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				if tc.status == http.StatusOK {
+					w.Header().Set("X-Sw-Artifact-Sha256", "sha256:"+goodHex)
+				}
 				w.WriteHeader(tc.status)
 				_, _ = w.Write(tc.body)
 			}))
@@ -218,8 +221,8 @@ func TestVerifyRunArtifactsRejectsMalformedReceiptsHeadersBinaryErrorsAndFIFOs(t
 	t.Run("duplicate-paths", func(t *testing.T) {
 		res := map[string]any{
 			"output_artifacts": []any{
-				map[string]any{"path": "out.bin", "sha256": "sha256:" + goodHex, "artifact_id": validID},
-				map[string]any{"path": "./out.bin", "sha256": "sha256:" + goodHex, "artifact_id": validID},
+				map[string]any{"path": "out.bin", "sha256": "sha256:" + goodHex, "artifact_id": validID, "size_bytes": float64(4)},
+				map[string]any{"path": "./out.bin", "sha256": "sha256:" + goodHex, "artifact_id": validID, "size_bytes": float64(4)},
 			},
 		}
 		_, _, err := verifyRunArtifactsWithFetcher(t.Context(), contract.Operation{Result: &res}, []string{"out.bin"}, t.TempDir(), false, true, nil)
@@ -235,7 +238,8 @@ func TestVerifyRunArtifactsRejectsMalformedReceiptsHeadersBinaryErrorsAndFIFOs(t
 		{"fractional-size", map[string]any{"path": "out.bin", "sha256": "sha256:" + goodHex, "size_bytes": 12.5}},
 		{"negative-size", map[string]any{"path": "out.bin", "sha256": "sha256:" + goodHex, "size_bytes": float64(-1)}},
 		{"overflow-size", map[string]any{"path": "out.bin", "sha256": "sha256:" + goodHex, "size_bytes": float64(1 << 60)}},
-		{"bad-artifact-id", map[string]any{"path": "out.bin", "sha256": "sha256:" + goodHex, "artifact_id": "not-an-id"}},
+		{"bad-artifact-id", map[string]any{"path": "out.bin", "sha256": "sha256:" + goodHex, "artifact_id": "not-an-id", "size_bytes": float64(4)}},
+		{"durable-missing-size", map[string]any{"path": "out.bin", "sha256": "sha256:" + goodHex, "artifact_id": validID}},
 	} {
 		t.Run(bad.name, func(t *testing.T) {
 			res := map[string]any{"output_artifacts": []any{bad.entry}}
@@ -246,17 +250,26 @@ func TestVerifyRunArtifactsRejectsMalformedReceiptsHeadersBinaryErrorsAndFIFOs(t
 		})
 	}
 
-	t.Run("conflicting-digest-header-and-clean-binary-error", func(t *testing.T) {
+	t.Run("conflicting-missing-digest-header-and-clean-errors", func(t *testing.T) {
 		binarySentinel := "SECRET_BINARY_ERROR_SENTINEL"
+		jsonSentinel := "SECRET_JSON_REFUSAL_PAYLOAD"
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if strings.HasSuffix(r.URL.Path, "1111") {
+			switch {
+			case strings.HasSuffix(r.URL.Path, "1111"):
 				w.Header().Set("X-Sw-Artifact-Sha256", "sha256:"+strings.Repeat("b", 64))
 				w.WriteHeader(http.StatusOK)
 				_, _ = w.Write([]byte("ok"))
-				return
+			case strings.HasSuffix(r.URL.Path, "2222"):
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte("ok"))
+			case strings.HasSuffix(r.URL.Path, "3333"):
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = w.Write([]byte(`{"error":{"code":"SW_ARTIFACT_UNKNOWN","message":"` + jsonSentinel + `"}}`))
+			default:
+				w.WriteHeader(http.StatusInternalServerError)
+				_, _ = w.Write([]byte("\x00\xff" + binarySentinel))
 			}
-			w.WriteHeader(http.StatusInternalServerError)
-			_, _ = w.Write([]byte("\x00\xff" + binarySentinel))
 		}))
 		defer srv.Close()
 		client := testDaemonClientForServer(t, srv, "work")
@@ -264,6 +277,17 @@ func TestVerifyRunArtifactsRejectsMalformedReceiptsHeadersBinaryErrorsAndFIFOs(t
 		_, err := client.openOffloadArtifact(t.Context(), "art_0123456789abcdef0123456789ab1111", goodHex)
 		if err == nil || !strings.Contains(err.Error(), "SW_RUN_ARTIFACT_DIGEST") {
 			t.Fatalf("conflicting header err = %v, want SW_RUN_ARTIFACT_DIGEST", err)
+		}
+		_, err = client.openOffloadArtifact(t.Context(), "art_0123456789abcdef0123456789ab2222", goodHex)
+		if err == nil || !strings.Contains(err.Error(), "SW_RUN_ARTIFACT_DIGEST") {
+			t.Fatalf("missing header err = %v, want SW_RUN_ARTIFACT_DIGEST", err)
+		}
+		_, err = client.openOffloadArtifact(t.Context(), "art_0123456789abcdef0123456789ab3333", goodHex)
+		if err == nil || !strings.Contains(err.Error(), "SW_ARTIFACT_UNKNOWN") {
+			t.Fatalf("structured 404 err = %v, want SW_ARTIFACT_UNKNOWN", err)
+		}
+		if strings.Contains(err.Error(), jsonSentinel) {
+			t.Fatalf("structured JSON refusal message leaked into diagnostic: %v", err)
 		}
 		_, err = client.openOffloadArtifact(t.Context(), validID, goodHex)
 		if err == nil || !strings.Contains(err.Error(), "SW_RUN_ARTIFACT_MISSING") {

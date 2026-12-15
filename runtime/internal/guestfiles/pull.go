@@ -23,13 +23,13 @@ import (
 // the host, verifies exact byte length, SHA-256 and zero exit status, syncs
 // the file and directory, and atomically publishes it at local.
 func Pull(ctx context.Context, open func(context.Context) (net.Conn, error), remote, local string) error {
-	if err := validatePullPaths(remote, local); err != nil {
+	if err := validatePullPaths(remote, local, false); err != nil {
 		return err
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	parent, name, err := openLocalDestinationParent(local)
+	parent, name, err := openLocalDestinationParent(local, false)
 	if err != nil {
 		return err
 	}
@@ -84,18 +84,21 @@ func PullDirectory(ctx context.Context, open func(context.Context) (net.Conn, er
 	if err := checkTreeReceiver(); err != nil {
 		return err
 	}
-	if err := validatePullPaths(remote, local); err != nil {
+	if err := validatePullPaths(remote, local, true); err != nil {
 		return err
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	parent, name, err := openLocalDestinationParent(local)
+	parent, name, err := openLocalDestinationParent(local, true)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = parent.Close() }()
 	if err := directoryDestination(parent, name); err != nil {
+		return err
+	}
+	if err := refuseCurrentWorkingDirectoryTarget(parent, name); err != nil {
 		return err
 	}
 
@@ -154,30 +157,107 @@ func PullDirectory(ctx context.Context, open func(context.Context) (net.Conn, er
 	return syncDirectory(parent)
 }
 
-func validatePullPaths(remote, local string) error {
+func validatePullPaths(remote, local string, directory bool) error {
 	if strings.ContainsRune(remote, '\x00') || !filepath.IsAbs(remote) || filepath.Clean(remote) != remote {
 		return errors.New("guest file source must be a clean absolute path")
 	}
 	if strings.TrimSpace(local) == "" || strings.ContainsRune(local, '\x00') {
 		return errors.New("local destination path must not be empty")
 	}
+	return validateRawLocalDestination(local, directory)
+}
+
+// validateRawLocalDestination rejects ambiguous destinations such as ".", "..",
+// root "/" and any path whose final component is "." or ".." BEFORE filepath.Abs
+// normalisation can collapse them onto the current working directory or an ancestor.
+func validateRawLocalDestination(local string, directory bool) error {
+	trimmed := strings.TrimRight(local, "/\\")
+	if trimmed == "" {
+		return errors.New("local destination must name a file or directory entry, not filesystem root")
+	}
+	parts := strings.FieldsFunc(trimmed, func(r rune) bool {
+		return r == '/' || r == filepath.Separator
+	})
+	if len(parts) == 0 {
+		return errors.New("local destination must name a file or directory entry")
+	}
+	last := parts[len(parts)-1]
+	if last == "" || last == "." || last == ".." {
+		return errors.New("local destination must not end in '.' or '..'")
+	}
+	if directory {
+		for _, part := range parts {
+			if part == ".." {
+				return errors.New("local directory destination must not contain '..' traversal segments")
+			}
+		}
+	}
 	return nil
 }
 
-// openLocalDestinationParent walks every ancestor component from an open root
-// using no-follow os.Root operations, refusing any symlinked ancestor and
-// creating missing directories strictly inside the held root descriptor.
-func openLocalDestinationParent(local string) (_ *os.Root, _ string, err error) {
+func normalizeDarwinSystemPrefix(absPath string) string {
+	cleaned := filepath.Clean(absPath)
+	if runtime.GOOS == "darwin" {
+		for _, prefix := range []string{"/var", "/tmp", "/etc"} {
+			if cleaned == prefix || strings.HasPrefix(cleaned, prefix+"/") {
+				return "/private" + cleaned
+			}
+		}
+	}
+	return cleaned
+}
+
+func isSameOrAncestorPath(candidate, target string) bool {
+	c := filepath.Clean(candidate)
+	t := filepath.Clean(target)
+	if c == t {
+		return true
+	}
+	if c == string(filepath.Separator) {
+		return strings.HasPrefix(t, string(filepath.Separator))
+	}
+	return strings.HasPrefix(t, c+string(filepath.Separator))
+}
+
+func refuseCurrentWorkingDirectoryTarget(parent *os.Root, name string) error {
+	targetInfo, err := parent.Lstat(name)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	cwdInfo, cwdErr := os.Stat(".")
+	if cwdErr == nil && os.SameFile(targetInfo, cwdInfo) {
+		return errors.New("refusing to replace the current working directory")
+	}
+	return nil
+}
+
+// openLocalDestinationParent validates local, guards directory destinations
+// against replacing CWD or its ancestors, and opens the parent directory using
+// atomic kernel O_NOFOLLOW | O_DIRECTORY openat calls.
+func openLocalDestinationParent(local string, directory bool) (_ *os.Root, _ string, err error) {
+	if err := validateRawLocalDestination(local, directory); err != nil {
+		return nil, "", err
+	}
 	absLocal, err := filepath.Abs(local)
 	if err != nil {
 		return nil, "", err
 	}
-	absLocal = filepath.Clean(absLocal)
-	if runtime.GOOS == "darwin" {
-		for _, prefix := range []string{"/var", "/tmp", "/etc"} {
-			if absLocal == prefix || strings.HasPrefix(absLocal, prefix+"/") {
-				absLocal = "/private" + absLocal
-				break
+	absLocal = normalizeDarwinSystemPrefix(absLocal)
+	if directory {
+		cwd, cwdErr := os.Getwd()
+		if cwdErr != nil {
+			return nil, "", fmt.Errorf("resolve working directory: %w", cwdErr)
+		}
+		normCWD := normalizeDarwinSystemPrefix(cwd)
+		if isSameOrAncestorPath(absLocal, normCWD) {
+			return nil, "", errors.New("refusing to replace the current working directory or its ancestor")
+		}
+		if evalCWD, evalErr := filepath.EvalSymlinks(cwd); evalErr == nil {
+			if isSameOrAncestorPath(absLocal, normalizeDarwinSystemPrefix(evalCWD)) {
+				return nil, "", errors.New("refusing to replace the current working directory or its ancestor")
 			}
 		}
 	}
@@ -186,46 +266,11 @@ func openLocalDestinationParent(local string) (_ *os.Root, _ string, err error) 
 	if name == "" || name == "." || name == ".." || name == string(filepath.Separator) {
 		return nil, "", errors.New("local destination must name a file or directory entry")
 	}
-	current, err := os.OpenRoot(string(filepath.Separator))
+	root, err := openNoFollowParent(parentDir)
 	if err != nil {
 		return nil, "", err
 	}
-	defer func() {
-		if err != nil {
-			_ = current.Close()
-		}
-	}()
-	relParent := strings.TrimPrefix(parentDir, string(filepath.Separator))
-	if relParent != "" {
-		for part := range strings.SplitSeq(relParent, string(filepath.Separator)) {
-			if part == "" || part == "." {
-				continue
-			}
-			info, statErr := current.Lstat(part)
-			if errors.Is(statErr, os.ErrNotExist) {
-				if err = current.Mkdir(part, 0o755); err != nil && !errors.Is(err, os.ErrExist) {
-					return nil, "", err
-				}
-				if err = syncDirectory(current); err != nil {
-					return nil, "", err
-				}
-				info, statErr = current.Lstat(part)
-			}
-			if statErr != nil {
-				return nil, "", statErr
-			}
-			if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
-				return nil, "", errors.New("local destination ancestor must be a real directory")
-			}
-			next, openErr := current.OpenRoot(part)
-			if openErr != nil {
-				return nil, "", openErr
-			}
-			_ = current.Close()
-			current = next
-		}
-	}
-	return current, name, nil
+	return root, name, nil
 }
 
 func pullOverConnection(ctx context.Context, connection net.Conn, remote, sender string, staged io.Writer, directory bool) (Metadata, error) {

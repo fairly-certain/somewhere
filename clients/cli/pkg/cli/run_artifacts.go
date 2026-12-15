@@ -479,6 +479,9 @@ func verifyRunArtifactsWithFetcher(ctx context.Context, settled contract.Operati
 					rec.sizeBytes = sz
 					rec.hasSize = true
 				}
+				if rec.artifactID != "" && !rec.hasSize {
+					return nil, nil, clierror.New("SW_RUN_ARTIFACT_INVALID", fmt.Sprintf("durable artifact %q is missing required size_bytes", rel))
+				}
 				reported[norm] = rec
 			}
 		}
