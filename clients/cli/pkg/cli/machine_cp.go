@@ -85,7 +85,8 @@ func newMachineCP(options *globalOptions, daemon daemonPaths) *cobra.Command {
 					return clierror.New("SW_CP_TARGET_INVALID", "both remote source and destination paths must not be empty")
 				}
 				mode := os.FileMode(0o644)
-				if strings.TrimSpace(modeText) != "" {
+				modeExplicit := strings.TrimSpace(modeText) != ""
+				if modeExplicit {
 					parsed, parseErr := strconv.ParseUint(strings.TrimSpace(modeText), 8, 32)
 					if parseErr != nil || parsed > 0o777 {
 						return clierror.New("SW_CP_MODE_INVALID", fmt.Sprintf("--mode %q must be an octal permission such as 0644 or 0755", modeText))
@@ -103,7 +104,7 @@ func newMachineCP(options *globalOptions, daemon daemonPaths) *cobra.Command {
 				if err := enforceMachineCPNetworkScope(networkScope, localHost, srcRow, dstRow); err != nil {
 					return err
 				}
-				res, err := copyMachineToMachine(cmd.Context(), access, localHost, srcRow, srcPath, dstRow, dstPath, mode, resume, timeoutSeconds)
+				res, err := copyMachineToMachine(cmd.Context(), access, localHost, srcRow, srcPath, dstRow, dstPath, mode, modeExplicit, networkScope, resume, timeoutSeconds)
 				if err != nil {
 					return err
 				}

@@ -46,6 +46,7 @@ pub struct Transport {
     pub(crate) allowed_contexts: crate::context::AllowedContexts,
     pub(crate) client_devices: Option<Arc<dyn crate::client_devices::ClientDevices>>,
     pub(crate) offload_artifacts: Option<Arc<dyn sw_compute::OffloadArtifactStore>>,
+    pub(crate) transfer_copy: Option<Arc<dyn crate::transfer_copy::TransferCopy>>,
 }
 
 /// The other daemons this daemon knows, as rows of its `daemon` View: the federation's
@@ -104,6 +105,7 @@ impl Transport {
             allowed_contexts: crate::context::AllowedContexts::default(),
             client_devices: None,
             offload_artifacts: None,
+            transfer_copy: None,
         }
     }
 

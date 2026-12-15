@@ -56,8 +56,20 @@ type verifiedDownloadResult struct {
 	Bytes        int64
 	ResumedBytes int64
 	SHA256       string
+	Mode         os.FileMode
 	Chunks       int
 	Route        string
+}
+
+func parseOptionalOctalMode(fields []string, idx int) os.FileMode {
+	if len(fields) <= idx {
+		return 0
+	}
+	parsed, err := strconv.ParseUint(strings.TrimSpace(fields[idx]), 8, 32)
+	if err != nil || parsed == 0 || parsed > 0o777 {
+		return 0
+	}
+	return os.FileMode(parsed)
 }
 
 type downloadResumeMetadata struct {
@@ -264,9 +276,10 @@ func downloadVerifiedFileViaDaemonExec(
 	probeScript := `set -e; ` + guestTargetPrefix(req.ExpandRelativeHome) +
 		`if [ ! -f "$target" ]; then echo "file not found: $target" >&2; exit 2; fi; ` +
 		`size=$(wc -c < "$target" | tr -d '[:space:]'); ` +
+		`mode=$(stat -c '%a' "$target" 2>/dev/null || stat -f '%Lp' "$target" 2>/dev/null || echo 0644); ` +
 		`tmp="$target"; ` + guestSHA256Snippet + `; ` +
-		`if [ "$size" -le ` + strconv.FormatInt(chunkSize, 10) + ` ]; then printf 'INLINE %s %s\n' "$size" "$got_sha"; base64 "$target"; ` +
-		`else printf 'CHUNKED %s %s\n' "$size" "$got_sha"; fi`
+		`if [ "$size" -le ` + strconv.FormatInt(chunkSize, 10) + ` ]; then printf 'INLINE %s %s %s\n' "$size" "$got_sha" "$mode"; base64 "$target"; ` +
+		`else printf 'CHUNKED %s %s %s\n' "$size" "$got_sha" "$mode"; fi`
 
 	var outBuf, errBuf bytes.Buffer
 	res, execErr := runDaemonExec(ctx, access, daemonExecRequest{
@@ -286,8 +299,9 @@ func downloadVerifiedFileViaDaemonExec(
 		metaOnlyScript := `set -e; ` + guestTargetPrefix(req.ExpandRelativeHome) +
 			`if [ ! -f "$target" ]; then echo "file not found: $target" >&2; exit 2; fi; ` +
 			`size=$(wc -c < "$target" | tr -d '[:space:]'); ` +
+			`mode=$(stat -c '%a' "$target" 2>/dev/null || stat -f '%Lp' "$target" 2>/dev/null || echo 0644); ` +
 			`tmp="$target"; ` + guestSHA256Snippet + `; ` +
-			`printf 'CHUNKED %s %s\n' "$size" "$got_sha"`
+			`printf 'CHUNKED %s %s %s\n' "$size" "$got_sha" "$mode"`
 		outBuf.Reset()
 		errBuf.Reset()
 		res, execErr = runDaemonExec(ctx, access, daemonExecRequest{
@@ -320,14 +334,15 @@ func downloadVerifiedFileViaDaemonExec(
 		return verifiedDownloadResult{}, clierror.New("SW_CP_DOWNLOAD_FAILED", "unexpected guest response while downloading file")
 	}
 
-	// Fast path 1: structured `INLINE <size> <sha256>\n<base64>`
+	// Fast path 1: structured `INLINE <size> <sha256> [mode]\n<base64>`
 	if strings.HasPrefix(headerLine, "INLINE ") {
 		fields := strings.Fields(headerLine)
-		if len(fields) != 3 {
+		if len(fields) < 3 || len(fields) > 4 {
 			return verifiedDownloadResult{}, clierror.New("SW_CP_DOWNLOAD_FAILED", "malformed inline download header from guest")
 		}
 		wantSize, parseErr := strconv.ParseInt(fields[1], 10, 64)
 		wantSHA := strings.ToLower(fields[2])
+		srcMode := parseOptionalOctalMode(fields, 3)
 		if parseErr != nil || wantSize < 0 || !isHexSHA256(wantSHA) {
 			return verifiedDownloadResult{}, clierror.New("SW_CP_DOWNLOAD_FAILED", "invalid inline download metadata from guest")
 		}
@@ -351,6 +366,7 @@ func downloadVerifiedFileViaDaemonExec(
 			Machine: resolvedMachine,
 			Bytes:   int64(len(decoded)),
 			SHA256:  gotSHA,
+			Mode:    srcMode,
 			Chunks:  1,
 			Route:   "exec-inline",
 		}, nil
@@ -380,16 +396,17 @@ func downloadVerifiedFileViaDaemonExec(
 		}, nil
 	}
 
-	// Chunked path: `CHUNKED <size> <sha256>`
+	// Chunked path: `CHUNKED <size> <sha256> [mode]`
 	if !strings.HasPrefix(headerLine, "CHUNKED ") {
 		return verifiedDownloadResult{}, clierror.New("SW_CP_DOWNLOAD_FAILED", fmt.Sprintf("unexpected guest download header: %q", headerLine))
 	}
 	fields := strings.Fields(headerLine)
-	if len(fields) != 3 {
+	if len(fields) < 3 || len(fields) > 4 {
 		return verifiedDownloadResult{}, clierror.New("SW_CP_DOWNLOAD_FAILED", "malformed chunked download header from guest")
 	}
 	totalBytes, parseErr := strconv.ParseInt(fields[1], 10, 64)
 	wantSHA := strings.ToLower(fields[2])
+	srcMode := parseOptionalOctalMode(fields, 3)
 	if parseErr != nil || totalBytes < 0 || !isHexSHA256(wantSHA) {
 		return verifiedDownloadResult{}, clierror.New("SW_CP_DOWNLOAD_FAILED", "invalid chunked download metadata from guest")
 	}
@@ -406,12 +423,18 @@ func downloadVerifiedFileViaDaemonExec(
 			Machine: resolvedMachine,
 			Bytes:   0,
 			SHA256:  emptySHA,
+			Mode:    srcMode,
 			Chunks:  0,
 			Route:   "exec-ranges",
 		}, nil
 	}
 
-	return downloadChunkedRanges(ctx, access, req, resolvedMachine, totalBytes, wantSHA, chunkSize, execTimeout, arg0)
+	dlRes, err := downloadChunkedRanges(ctx, access, req, resolvedMachine, totalBytes, wantSHA, chunkSize, execTimeout, arg0)
+	if err != nil {
+		return verifiedDownloadResult{}, err
+	}
+	dlRes.Mode = srcMode
+	return dlRes, nil
 }
 
 func downloadChunkedRanges(

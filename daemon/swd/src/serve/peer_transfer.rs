@@ -5,15 +5,13 @@
 use std::collections::BTreeMap;
 use std::io::{Read as _, Seek as _, SeekFrom};
 use std::sync::Arc;
-use std::time::Duration;
 
 use sw_compute::{
     AbortStagedRequest, Clock, CommitStagedRequest, DownloadRangeRequest, FileTransfer,
     FileTransferReply, Inventory, InventoryQuery, MAX_TRANSFER_CHUNK_BYTES, MachineState,
-    OffloadArtifactStore, OperationContext, ProviderError, RendezvousHttp, RendezvousHttpRequest,
-    RendezvousHttpResponse, StageWriteRequest, TransferEntryKind, TransferStatRequest,
-    normalize_sha256_hex, sha256_hex, validate_offload_artifact_id, validate_transfer_mode,
-    validate_transfer_path,
+    OffloadArtifactStore, OperationContext, ProviderError, StageWriteRequest, TransferEntryKind,
+    TransferStatRequest, normalize_sha256_hex, sha256_hex, validate_offload_artifact_id,
+    validate_transfer_mode, validate_transfer_path,
 };
 use sw_core::{Composer, DaemonSlot};
 use sw_federation::Federation;
@@ -27,93 +25,30 @@ use sw_kernel::{
     CapabilityName, Code, DaemonId, DaemonIdentity, EffectError, EffectFuture, OperationId, Reason,
 };
 
-const RENDEZVOUS_HTTP_TIMEOUT: Duration = Duration::from_secs(120);
+#[path = "peer_transfer_copy.rs"]
+pub(crate) mod copy;
+#[path = "rendezvous_http.rs"]
+mod rendezvous_http;
 
-/// Production [`RendezvousHttp`] implementation backed by `reqwest::Client` with HTTP redirects
-/// disabled so SigV4 / Bearer credentials can never be forwarded to an untrusted origin.
-#[derive(Debug, Clone)]
-pub struct ReqwestRendezvousHttp {
-    client: reqwest::Client,
-}
+pub use rendezvous_http::ReqwestRendezvousHttp;
 
-impl ReqwestRendezvousHttp {
-    /// Builds a redirect-free HTTPS client for brokered R2/S3/GCS rendezvous.
-    pub fn new() -> Result<Self, String> {
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(RENDEZVOUS_HTTP_TIMEOUT)
-            .build()
-            .map_err(|e| format!("build rendezvous HTTP client: {e}"))?;
-        Ok(Self { client })
-    }
-}
-
-impl RendezvousHttp for ReqwestRendezvousHttp {
-    fn send<'a>(
-        &'a self,
-        request: RendezvousHttpRequest,
-    ) -> EffectFuture<'a, Result<RendezvousHttpResponse, ProviderError>> {
-        let client = self.client.clone();
-        Box::pin(async move {
-            let method = reqwest::Method::from_bytes(request.method.as_bytes()).map_err(|e| {
-                ProviderError::Failed {
-                    reason: sw_compute::reason::SW_PROVIDER_FAILED,
-                    message: format!("invalid rendezvous HTTP method: {e}"),
-                }
-            })?;
-            let mut builder = client.request(method, &request.url);
-            for (k, v) in &request.headers {
-                builder = builder.header(k.as_str(), v.as_str());
-            }
-            if !request.body.is_empty() {
-                builder = builder.body(request.body);
-            }
-            let resp = builder.send().await.map_err(|e| ProviderError::Failed {
-                reason: sw_compute::reason::SW_PROVIDER_FAILED,
-                message: format!(
-                    "rendezvous HTTP request failed (timeout={}, connect={})",
-                    e.is_timeout(),
-                    e.is_connect()
-                ),
-            })?;
-            let status = resp.status().as_u16();
-            let mut headers = BTreeMap::new();
-            for (name, value) in resp.headers() {
-                if let Ok(s) = value.to_str() {
-                    headers.insert(name.as_str().to_ascii_lowercase(), s.to_owned());
-                }
-            }
-            let body = resp
-                .bytes()
-                .await
-                .map_err(|e| ProviderError::Failed {
-                    reason: sw_compute::reason::SW_PROVIDER_FAILED,
-                    message: format!("read rendezvous HTTP body failed: {e}"),
-                })?
-                .to_vec();
-            Ok(RendezvousHttpResponse {
-                status,
-                headers,
-                body,
-            })
-        })
-    }
-}
+const MAX_CONCURRENT_ARTIFACT_IO: usize = 16;
 
 #[derive(Clone)]
-struct LocalInstance {
-    id: String,
-    inventory: Option<Arc<dyn Inventory>>,
-    file_transfer: Option<Arc<dyn FileTransfer>>,
+pub(super) struct LocalInstance {
+    pub(super) id: String,
+    pub(super) inventory: Option<Arc<dyn Inventory>>,
+    pub(super) file_transfer: Option<Arc<dyn FileTransfer>>,
 }
 
 /// Bridges `sw-federation`'s `/v1/peers/transfers/*` endpoints to local compute instances and
 /// Context-scoped durable offload artefacts.
 pub(crate) struct SwdPeerTransferBackend {
-    instances: BTreeMap<String, LocalInstance>,
-    offload_artifacts: Arc<dyn OffloadArtifactStore>,
-    daemon: DaemonSlot,
-    clock: Arc<dyn Clock>,
+    pub(super) instances: BTreeMap<String, LocalInstance>,
+    pub(super) offload_artifacts: Arc<dyn OffloadArtifactStore>,
+    pub(super) daemon: DaemonSlot,
+    pub(super) clock: Arc<dyn Clock>,
+    pub(super) artifact_io_budget: Arc<tokio::sync::Semaphore>,
 }
 
 impl std::fmt::Debug for SwdPeerTransferBackend {
@@ -149,10 +84,11 @@ pub(crate) fn attach(
         offload_artifacts: offload_artifacts.clone(),
         daemon: composer.daemon(),
         clock: clock.clone(),
+        artifact_io_budget: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_ARTIFACT_IO)),
     }));
 }
 
-fn effect_err(reason_code: Reason, msg: impl Into<String>) -> EffectError {
+pub(super) fn effect_err(reason_code: Reason, msg: impl Into<String>) -> EffectError {
     EffectError {
         code: Code::Failed,
         reason: reason_code,
@@ -162,7 +98,7 @@ fn effect_err(reason_code: Reason, msg: impl Into<String>) -> EffectError {
     }
 }
 
-fn map_provider_err(err: ProviderError) -> EffectError {
+pub(super) fn map_provider_err(err: ProviderError) -> EffectError {
     match err {
         ProviderError::Refused(r) => effect_err(r.reason, r.message),
         ProviderError::Failed { reason, message } => effect_err(reason, message),
@@ -171,7 +107,10 @@ fn map_provider_err(err: ProviderError) -> EffectError {
 }
 
 impl SwdPeerTransferBackend {
-    fn resolve_instance(&self, qualified: &str) -> Result<(LocalInstance, String), EffectError> {
+    pub(super) fn resolve_instance(
+        &self,
+        qualified: &str,
+    ) -> Result<(LocalInstance, String), EffectError> {
         let trimmed = qualified.trim();
         if let Some((inst_id, name)) = trimmed.split_once('/') {
             let inst = self.instances.get(inst_id).ok_or_else(|| {
@@ -193,7 +132,7 @@ impl SwdPeerTransferBackend {
         ))
     }
 
-    fn op_context(&self, session_id: &str) -> OperationContext {
+    pub(super) fn op_context(&self, session_id: &str) -> OperationContext {
         let now = self.clock.now();
         let daemon_id = self
             .daemon
@@ -212,7 +151,7 @@ impl SwdPeerTransferBackend {
         )
     }
 
-    async fn check_generation(
+    pub(super) async fn check_generation(
         &self,
         inst: &LocalInstance,
         machine: &str,
@@ -254,7 +193,10 @@ impl SwdPeerTransferBackend {
         Ok(live_gen)
     }
 
-    fn require_ft(&self, inst: &LocalInstance) -> Result<Arc<dyn FileTransfer>, EffectError> {
+    pub(super) fn require_ft(
+        &self,
+        inst: &LocalInstance,
+    ) -> Result<Arc<dyn FileTransfer>, EffectError> {
         inst.file_transfer.clone().ok_or_else(|| {
             effect_err(
                 transfer_reason::SW_TRANSFER_UNSUPPORTED,
@@ -289,9 +231,37 @@ impl PeerTransferBackend for SwdPeerTransferBackend {
                             "invalid offload artifact identifier",
                         ));
                     }
-                    let opened = self
-                        .offload_artifacts
-                        .open_for_context(artifact_id, context)
+                    let _permit = self
+                        .artifact_io_budget
+                        .clone()
+                        .acquire_owned()
+                        .await
+                        .map_err(|_| {
+                            effect_err(
+                                transfer_reason::SW_TRANSFER_UNSUPPORTED,
+                                "artifact I/O budget closed",
+                            )
+                        })?;
+                    let store = self.offload_artifacts.clone();
+                    let aid = artifact_id.clone();
+                    let ctx_id = context.clone();
+                    let mut io_tasks = tokio::task::JoinSet::new();
+                    io_tasks.spawn_blocking(move || store.open_for_context(&aid, &ctx_id));
+                    let opened = io_tasks
+                        .join_next()
+                        .await
+                        .ok_or_else(|| {
+                            effect_err(
+                                transfer_reason::SW_TRANSFER_INTEGRITY,
+                                "artifact open worker exited without result",
+                            )
+                        })?
+                        .map_err(|e| {
+                            effect_err(
+                                transfer_reason::SW_TRANSFER_INTEGRITY,
+                                format!("artifact open worker failed: {e}"),
+                            )
+                        })?
                         .map_err(|e| effect_err(transfer_reason::SW_TRANSFER_INTEGRITY, e))?
                         .ok_or_else(|| {
                             effect_err(
@@ -389,41 +359,72 @@ impl PeerTransferBackend for SwdPeerTransferBackend {
                     artifact_id,
                     context,
                 } => {
-                    let mut opened = self
-                        .offload_artifacts
-                        .open_for_context(artifact_id, context)
-                        .map_err(|e| effect_err(transfer_reason::SW_TRANSFER_INTEGRITY, e))?
-                        .ok_or_else(|| {
+                    let _permit = self
+                        .artifact_io_budget
+                        .clone()
+                        .acquire_owned()
+                        .await
+                        .map_err(|_| {
                             effect_err(
                                 transfer_reason::SW_TRANSFER_UNSUPPORTED,
-                                "offload artifact not found in requested context",
+                                "artifact I/O budget closed",
                             )
                         })?;
-                    let total = opened.size_bytes;
-                    let start = offset.min(total);
-                    let want = length.min(total.saturating_sub(start)) as usize;
-                    opened.file.seek(SeekFrom::Start(start)).map_err(|e| {
-                        effect_err(transfer_reason::SW_TRANSFER_INTEGRITY, e.to_string())
-                    })?;
-                    let mut buf = vec![0u8; want];
-                    let mut filled = 0usize;
-                    while filled < want {
-                        let n = opened.file.read(&mut buf[filled..]).map_err(|e| {
+                    let store = self.offload_artifacts.clone();
+                    let aid = artifact_id.clone();
+                    let ctx_id = context.clone();
+                    let mut io_tasks = tokio::task::JoinSet::new();
+                    io_tasks.spawn_blocking(move || {
+                        let mut opened = store
+                            .open_for_context(&aid, &ctx_id)
+                            .map_err(|e| effect_err(transfer_reason::SW_TRANSFER_INTEGRITY, e))?
+                            .ok_or_else(|| {
+                                effect_err(
+                                    transfer_reason::SW_TRANSFER_UNSUPPORTED,
+                                    "offload artifact not found in requested context",
+                                )
+                            })?;
+                        let total = opened.size_bytes;
+                        let start = offset.min(total);
+                        let want = length.min(total.saturating_sub(start)) as usize;
+                        opened.file.seek(SeekFrom::Start(start)).map_err(|e| {
                             effect_err(transfer_reason::SW_TRANSFER_INTEGRITY, e.to_string())
                         })?;
-                        if n == 0 {
-                            break;
+                        let mut buf = vec![0u8; want];
+                        let mut filled = 0usize;
+                        while filled < want {
+                            let n = opened.file.read(&mut buf[filled..]).map_err(|e| {
+                                effect_err(transfer_reason::SW_TRANSFER_INTEGRITY, e.to_string())
+                            })?;
+                            if n == 0 {
+                                break;
+                            }
+                            filled += n;
                         }
-                        filled += n;
-                    }
-                    buf.truncate(filled);
-                    let eof = start.saturating_add(filled as u64) >= total;
-                    Ok(PeerTransferRangeData {
-                        chunk_sha256: sha256_hex(&buf),
-                        total_size: total,
-                        eof,
-                        bytes: buf,
-                    })
+                        buf.truncate(filled);
+                        let eof = start.saturating_add(filled as u64) >= total;
+                        Ok(PeerTransferRangeData {
+                            chunk_sha256: sha256_hex(&buf),
+                            total_size: total,
+                            eof,
+                            bytes: buf,
+                        })
+                    });
+                    io_tasks
+                        .join_next()
+                        .await
+                        .ok_or_else(|| {
+                            effect_err(
+                                transfer_reason::SW_TRANSFER_INTEGRITY,
+                                "artifact read worker exited without result",
+                            )
+                        })?
+                        .map_err(|e| {
+                            effect_err(
+                                transfer_reason::SW_TRANSFER_INTEGRITY,
+                                format!("artifact read worker failed: {e}"),
+                            )
+                        })?
                 }
                 PeerTransferTarget::MachineFile { machine, path, .. } => {
                     let (inst, name) = self.resolve_instance(machine)?;
@@ -600,7 +601,7 @@ impl PeerTransferBackend for SwdPeerTransferBackend {
 mod tests {
     use super::*;
     use crate::serve::offload_artifacts::DiskOffloadArtifactStore;
-    use sw_compute::ManualClock;
+    use sw_compute::{ManualClock, RendezvousHttp as _, RendezvousHttpRequest};
     use sw_core::Composer;
     use sw_federation::peers::Role;
 
@@ -624,6 +625,7 @@ mod tests {
             clock,
             instances: BTreeMap::new(),
             offload_artifacts: store,
+            artifact_io_budget: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_ARTIFACT_IO)),
         };
         let caller = Peer {
             daemon: DaemonId::from_parts(jiff::Timestamp::UNIX_EPOCH, 1).to_string(),
@@ -727,5 +729,93 @@ mod tests {
             .expect("redirect response returned directly");
         assert_eq!(resp.status, 302);
         let _ = server.await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn slow_artifact_read_never_blocks_single_worker_async_runtime() {
+        use std::sync::Mutex;
+        use sw_compute::{OffloadArtifactWriter, OpenedOffloadArtifact};
+
+        #[derive(Debug)]
+        struct BlockingStore {
+            entered_tx: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+            release: Arc<std::sync::Condvar>,
+            release_flag: Arc<Mutex<bool>>,
+            path: std::path::PathBuf,
+        }
+        impl OffloadArtifactStore for BlockingStore {
+            fn begin_write(
+                &self,
+                _: &str,
+                _: &str,
+            ) -> Result<Box<dyn OffloadArtifactWriter>, String> {
+                unreachable!()
+            }
+            fn open_for_context(
+                &self,
+                _: &str,
+                _: &str,
+            ) -> Result<Option<OpenedOffloadArtifact>, String> {
+                if let Some(tx) = self.entered_tx.lock().expect("entered lock").take() {
+                    let _ = tx.send(());
+                }
+                let mut rel = self.release_flag.lock().expect("release lock");
+                while !*rel {
+                    rel = self.release.wait(rel).expect("wait release");
+                }
+                let file = std::fs::File::open(&self.path).expect("open fixture");
+                Ok(Some(OpenedOffloadArtifact {
+                    artifact_id: "oart_1234567890abcdef".into(),
+                    file,
+                    size_bytes: 5,
+                    sha256: sha256_hex(b"hello"),
+                    path: "out.bin".into(),
+                }))
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fixture = dir.path().join("art.bin");
+        std::fs::write(&fixture, b"hello").expect("write fixture");
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let release = Arc::new(std::sync::Condvar::new());
+        let release_flag = Arc::new(Mutex::new(false));
+
+        let store = Arc::new(BlockingStore {
+            entered_tx: Mutex::new(Some(entered_tx)),
+            release: release.clone(),
+            release_flag: release_flag.clone(),
+            path: fixture,
+        });
+        let backend = Arc::new(SwdPeerTransferBackend {
+            daemon: Composer::new().daemon(),
+            clock: Arc::new(ManualClock::new(jiff::Timestamp::UNIX_EPOCH)),
+            instances: BTreeMap::new(),
+            offload_artifacts: store,
+            artifact_io_budget: Arc::new(tokio::sync::Semaphore::new(4)),
+        });
+
+        let target = PeerTransferTarget::OffloadArtifact {
+            artifact_id: "oart_1234567890abcdef".into(),
+            context: "ctx".into(),
+        };
+        let b2 = backend.clone();
+        let t2 = target.clone();
+        let read_task = tokio::spawn(async move { b2.read_range("s1", &t2, None, 0, 16).await });
+
+        // Wait until the blocking store worker has entered its blocking call!
+        entered_rx.await.expect("blocking worker entered");
+        // Unrelated async work MUST complete immediately on the single-worker runtime!
+        let unrelated = tokio::spawn(async { 42u32 }).await.expect("unrelated task");
+        assert_eq!(unrelated, 42);
+
+        // Release the blocking read and verify completion.
+        {
+            let mut r = release_flag.lock().expect("release lock");
+            *r = true;
+            release.notify_all();
+        }
+        let data = read_task.await.expect("join").expect("read_range");
+        assert_eq!(data.bytes, b"hello");
     }
 }

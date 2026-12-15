@@ -73,6 +73,9 @@ pub(crate) fn aux_routers(transport: &Transport) -> Router {
             transport.device_seats.clone(),
         ))
         .merge(from_transport(transport))
+        .merge(crate::transfer_copy::router(
+            transport.transfer_copy.clone(),
+        ))
         .merge(crate::ui::socket_router(transport.daemon.clone()))
 }
 

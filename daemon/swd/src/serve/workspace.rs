@@ -124,6 +124,7 @@ pub(super) fn serving(
 ) -> Transport {
     let transport =
         transport.with_host_tailscale(crate::host_tailscale::adapter(federation.clone()));
+    let transport = super::peer_transfer::copy::with_transport(transport, federation);
     match fast {
         Some(fast) => transport.with_fast_reads(fast),
         None => transport,
