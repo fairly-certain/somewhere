@@ -1396,7 +1396,7 @@ describe("provider-boat manifest and configuration", () => {
 
     let caught: unknown;
     try {
-      await inst.run!(cx, { machine: "big-out", argv: ["base64", "30mb.bin"], timeoutMs: 30_000 }, output);
+      await inst.run!(cx, { machine: "big-out", dir: "home", argv: ["base64", "30mb.bin"], timeoutMs: 30_000 }, output);
     } catch (err) {
       caught = err;
     }

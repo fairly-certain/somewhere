@@ -165,7 +165,7 @@ func downloadResumePaths(localPath, expectedSHA string) (partPath, metaPath, loc
 	return filepath.Join(dir, prefix+".part"), filepath.Join(dir, prefix+".json"), filepath.Join(dir, prefix+".lock")
 }
 
-func tryAcquireDownloadLock(lockPath string) (func(remove bool), error) {
+func tryAcquireDownloadLock(lockPath string) (func(), error) {
 	if linfo, lerr := os.Lstat(lockPath); lerr == nil && !linfo.Mode().IsRegular() {
 		return nil, clierror.New("SW_TRANSFER_PATH_UNSAFE", fmt.Sprintf("refusing non-regular transfer lock path %q", lockPath))
 	}
@@ -180,10 +180,9 @@ func tryAcquireDownloadLock(lockPath string) (func(remove bool), error) {
 		}
 		return nil, clierror.New("SW_CP_WRITE_FAILED", fmt.Sprintf("cannot lock %q", lockPath)).WithCause(err)
 	}
-	return func(remove bool) {
-		if remove {
-			_ = os.Remove(lockPath)
-		}
+	// Keep the lock inode stable on disk (never unlink while/after locking) so concurrent
+	// openers always contend on the exact same inode.
+	return func() {
 		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
 		_ = f.Close()
 	}, nil
@@ -440,7 +439,7 @@ func downloadChunkedRanges(
 		resumedSet   = map[int64]bool{}
 		resumedBytes int64
 		keepStaging  = req.Resume
-		releaseLock  func(remove bool)
+		releaseLock  func()
 	)
 
 	if req.Resume {
@@ -452,11 +451,11 @@ func downloadChunkedRanges(
 			return verifiedDownloadResult{}, lockErr
 		}
 		if linfo, lerr := os.Lstat(stagePath); lerr == nil && !linfo.Mode().IsRegular() {
-			releaseLock(false)
+			releaseLock()
 			return verifiedDownloadResult{}, clierror.New("SW_TRANSFER_PATH_UNSAFE", fmt.Sprintf("refusing non-regular staging path %q", stagePath))
 		}
 		if linfo, lerr := os.Lstat(metaPath); lerr == nil && !linfo.Mode().IsRegular() {
-			releaseLock(false)
+			releaseLock()
 			return verifiedDownloadResult{}, clierror.New("SW_TRANSFER_PATH_UNSAFE", fmt.Sprintf("refusing non-regular resume metadata path %q", metaPath))
 		}
 		if loaded, err := loadDownloadResumeMeta(metaPath); err == nil &&
@@ -495,13 +494,13 @@ func downloadChunkedRanges(
 		if stageFile == nil {
 			f, openErr := os.OpenFile(stagePath, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o600) // #nosec G304 -- private sibling staging file
 			if openErr != nil {
-				releaseLock(false)
+				releaseLock()
 				return verifiedDownloadResult{}, clierror.New("SW_CP_WRITE_FAILED", fmt.Sprintf("cannot create staging file %q", stagePath)).WithCause(openErr)
 			}
 			if err := f.Truncate(totalBytes); err != nil {
 				_ = f.Close()
 				_ = os.Remove(stagePath)
-				releaseLock(false)
+				releaseLock()
 				return verifiedDownloadResult{}, clierror.New("SW_CP_WRITE_FAILED", fmt.Sprintf("cannot allocate staging file %q", stagePath)).WithCause(err)
 			}
 			stageFile = f
@@ -515,7 +514,7 @@ func downloadChunkedRanges(
 			if err := saveDownloadResumeMeta(metaPath, meta); err != nil {
 				_ = f.Close()
 				_ = os.Remove(stagePath)
-				releaseLock(false)
+				releaseLock()
 				return verifiedDownloadResult{}, clierror.New("SW_CP_WRITE_FAILED", fmt.Sprintf("cannot persist resume metadata %q", metaPath)).WithCause(err)
 			}
 		}
@@ -557,7 +556,7 @@ func downloadChunkedRanges(
 			}
 		}
 		if releaseLock != nil {
-			releaseLock(committed || !keepStaging)
+			releaseLock()
 		}
 	}()
 
@@ -566,19 +565,24 @@ func downloadChunkedRanges(
 		minChunk = 16 * 1024
 	}
 	// Prefer python3 exact seek/read (handles arbitrary offsets and partial OS reads without
-	// pipeline error masking); fall back to fullblock dd into a private temp file before base64.
+	// pipeline error masking); otherwise probe iflag=fullblock support cleanly on /dev/null
+	// before reading so a real I/O error on fullblock dd never falls back to short-read dd.
 	readChunkScript := `set -e; ` + guestTargetPrefix(req.ExpandRelativeHome) +
 		`if [ ! -f "$target" ]; then echo "file not found: $target" >&2; exit 2; fi; ` +
 		`if command -v python3 >/dev/null 2>&1; then ` +
 		`python3 -c 'import base64,sys; f=open(sys.argv[1],"rb"); f.seek(int(sys.argv[2])); b=f.read(int(sys.argv[3])); f.close(); sys.stdout.write(base64.b64encode(b).decode("ascii"))' "$target" "$2" "$3"; ` +
 		`else ` +
 		`tmp_c="${TMPDIR:-/tmp}/.sw-dl-c.$$"; trap 'rm -f "$tmp_c"' EXIT; ` +
-		`if ! dd if="$target" of="$tmp_c" bs="$4" skip="$5" count=1 iflag=fullblock 2>/dev/null; then ` +
-		`dd if="$target" of="$tmp_c" bs="$4" skip="$5" count=1 2>/dev/null; fi; ` +
+		`if dd if=/dev/null of=/dev/null bs=1 count=0 iflag=fullblock 2>/dev/null; then ` +
+		`dd if="$target" of="$tmp_c" bs="$4" skip="$5" count=1 iflag=fullblock 2>/dev/null; ` +
+		`else dd if="$target" of="$tmp_c" bs="$4" skip="$5" count=1 2>/dev/null; fi; ` +
 		`base64 "$tmp_c"; fi`
 
 	// Outer loop allows adaptive chunk-size halving if a provider hits SW_BROKER_BODY_LIMIT.
 	for {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return verifiedDownloadResult{}, ctxErr
+		}
 		numChunks := (totalBytes + chunkSize - 1) / chunkSize
 		var pending []downloadChunkTask
 		for idx := int64(0); idx < numChunks; idx++ {
@@ -605,20 +609,27 @@ func downloadChunkedRanges(
 		}
 
 		var (
-			mu            sync.Mutex
-			firstErr      error
-			sawBodyLimit  bool
-			nextTaskIdx   atomic.Int64
-			wg            sync.WaitGroup
-			roundCtx, end = context.WithCancel(ctx)
+			mu              sync.Mutex
+			firstErr        error
+			sawBodyLimit    bool
+			sawPermanentErr bool
+			nextTaskIdx     atomic.Int64
+			wg              sync.WaitGroup
+			roundCtx, end   = context.WithCancel(ctx)
 		)
 
-		recordErr := func(err error, bodyLimit bool) {
+		recordErr := func(err error, bodyLimit bool, permanent bool) {
 			mu.Lock()
 			if bodyLimit {
 				sawBodyLimit = true
 			}
+			if permanent {
+				sawPermanentErr = true
+			}
 			if firstErr == nil {
+				firstErr = err
+			} else if permanent && isBrokerBodyLimitError(firstErr) {
+				// Permanent failures take precedence over a concurrent body-limit signal.
 				firstErr = err
 			}
 			mu.Unlock()
@@ -672,12 +683,13 @@ func downloadChunkedRanges(
 						})
 						if cExecErr != nil {
 							if isBrokerBodyLimitError(cExecErr) {
-								recordErr(cExecErr, true)
+								recordErr(cExecErr, true, false)
 								return
 							}
 							lastErr = cExecErr
 							if !isRetryableTransferError(cExecErr) {
-								break
+								recordErr(cExecErr, false, true)
+								return
 							}
 							continue
 						}
@@ -685,8 +697,10 @@ func downloadChunkedRanges(
 							errText := strings.TrimSpace(cErr.String() + cRes.Stderr)
 							lastErr = clierror.New("SW_CP_DOWNLOAD_FAILED",
 								fmt.Sprintf("chunk %d read failed (exit %d): %s", task.index, cRes.Status, errText))
-							if cRes.Status == 2 {
-								break
+							// Only retry explicit transient guest timeout/signal exits (124, 137, 143).
+							if cRes.Status != 124 && cRes.Status != 137 && cRes.Status != 143 {
+								recordErr(lastErr, false, true)
+								return
 							}
 							continue
 						}
@@ -706,7 +720,7 @@ func downloadChunkedRanges(
 							continue
 						}
 						if _, writeErr := stageFile.WriteAt(decoded, task.offset); writeErr != nil {
-							recordErr(clierror.New("SW_CP_WRITE_FAILED", fmt.Sprintf("cannot write chunk %d to staging file", task.index)).WithCause(writeErr), false)
+							recordErr(clierror.New("SW_CP_WRITE_FAILED", fmt.Sprintf("cannot write chunk %d to staging file", task.index)).WithCause(writeErr), false, true)
 							return
 						}
 						chunkSHA := sha256HexBytes(decoded)
@@ -718,14 +732,14 @@ func downloadChunkedRanges(
 						}
 						mu.Unlock()
 						if persistErr != nil {
-							recordErr(clierror.New("SW_CP_WRITE_FAILED", fmt.Sprintf("cannot persist resume checkpoint for chunk %d", task.index)).WithCause(persistErr), false)
+							recordErr(clierror.New("SW_CP_WRITE_FAILED", fmt.Sprintf("cannot persist resume checkpoint for chunk %d", task.index)).WithCause(persistErr), false, true)
 							return
 						}
 						succeeded = true
 						break
 					}
 					if !succeeded {
-						recordErr(lastErr, false)
+						recordErr(lastErr, false, false)
 						return
 					}
 				}
@@ -738,8 +752,12 @@ func downloadChunkedRanges(
 		// proceed to verification/publication (even for an all-zero preallocated file).
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			if keepStaging && metaPath != "" {
-				_ = stageFile.Sync()
-				_ = saveDownloadResumeMeta(metaPath, meta)
+				if err := stageFile.Sync(); err != nil {
+					return verifiedDownloadResult{}, fmt.Errorf("%w (staging sync failed: %w)", ctxErr, err)
+				}
+				if err := saveDownloadResumeMeta(metaPath, meta); err != nil {
+					return verifiedDownloadResult{}, fmt.Errorf("%w (resume metadata persist failed: %w)", ctxErr, err)
+				}
 			}
 			return verifiedDownloadResult{}, ctxErr
 		}
@@ -747,7 +765,7 @@ func downloadChunkedRanges(
 		if firstErr == nil {
 			break
 		}
-		if sawBodyLimit && chunkSize > minChunk {
+		if sawBodyLimit && !sawPermanentErr && chunkSize > minChunk {
 			nextChunkSize := max(chunkSize/2, minChunk)
 			if nextChunkSize < chunkSize {
 				prevChunks := meta.Chunks
@@ -827,6 +845,9 @@ func downloadChunkedRanges(
 		return verifiedDownloadResult{}, clierror.New("SW_CP_WRITE_FAILED", "cannot close staging file").WithCause(err)
 	}
 	stageFile = nil
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return verifiedDownloadResult{}, ctxErr
+	}
 	if err := atomicfile.Publish(stagePath, req.LocalPath, 0o644); err != nil {
 		return verifiedDownloadResult{}, clierror.New("SW_CP_WRITE_FAILED", fmt.Sprintf("cannot publish %q", req.LocalPath)).WithCause(err)
 	}

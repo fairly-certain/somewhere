@@ -674,7 +674,7 @@ func uploadVerifiedPayloadViaDaemonExec(
 					execReq.Stdin = encodedChunk
 				}
 
-				res, err := runDaemonExec(ctx, access, execReq)
+				res, err := runDaemonExec(stageCtx, access, execReq)
 				if err != nil {
 					recordErr(err)
 					return
@@ -697,6 +697,9 @@ func uploadVerifiedPayloadViaDaemonExec(
 	}
 	wg.Wait()
 
+	if firstErr == nil && ctx.Err() != nil {
+		firstErr = ctx.Err()
+	}
 	if firstErr != nil {
 		cleanupStaging()
 		return verifiedUploadResult{}, firstErr

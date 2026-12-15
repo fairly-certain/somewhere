@@ -388,10 +388,10 @@ func TestMachineCPDownloadHardeningRegressions(t *testing.T) {
 		return runGuestShellLocally(t, guestHome, args)
 	}
 	if _, _, err := fLock.run("", "machine", "cp", "--resume", "9054:zeros.bin", lockedDst); err == nil || !strings.Contains(err.Error(), "SW_TRANSFER_CONFLICT") {
-		release(true)
+		release()
 		t.Fatalf("expected SW_TRANSFER_CONFLICT on concurrent resume, got %v", err)
 	}
-	release(true)
+	release()
 
 	// 2. Context cancellation on an all-zero file must NEVER publish the preallocated staging file.
 	cancelDst := filepath.Join(localDir, "cancelled-zeros.bin")
