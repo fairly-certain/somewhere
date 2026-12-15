@@ -1,5 +1,8 @@
 # Somewhere (`sw`)
 
+> [!NOTE]
+> **Very early alpha software.** Somewhere is in active development and is heavily tailored to the author's own setup and workflows while being made more general. Expect rough edges, breaking changes, and parts that assume a specific environment. Feedback, questions, and issues are very welcome.
+
 **Somewhere** (by FairlyCertain, `v0.1.0`, Apache-2.0 — `github.com/fairly-certain/somewhere`) runs durable, local-first and cloud-elastic isolated work environments for developers and coding agents.
 
 Every environment is coordinated by **`swd`**, a single local Rust daemon built around six kernel nouns (`Operation`, `Intent`, `Generation`, `Lease`, `Decision`, `View`), durable SQLite WAL state, reactive Views, and typed capabilities shared across the Pure UI CLI (`somewhere` / `sw`), stdio MCP server (`somewhere mcp serve`), Web dashboard, and Desktop client. Compute providers supply local and remote machines (Apple container on Apple silicon, Firecracker on Linux, Docker, and external cloud sandboxes over `@somewhere/provider-sdk`); domain families and optional external Bundle Protocol 2 packs supply project workflows without baking organisation-specific assumptions into the platform.
