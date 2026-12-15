@@ -9,7 +9,7 @@
     "@distilled.cloud/boat-dev": "1.0.0-rc.20",
     "@distilled.cloud/gcp": "1.0.0-rc.20",
     "@types/bun": "1.4.5",
-    "alchemy": "2.0.0-beta.87",
+    "alchemy": "2.0.0-beta.88",
     "effect": "4.1.7",
     "typescript": "5.9.3"
   },
