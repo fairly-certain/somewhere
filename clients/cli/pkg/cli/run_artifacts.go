@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/hex"
 	"fmt"
+	"io"
 	"os"
 	"path"
 	"path/filepath"
@@ -339,7 +340,12 @@ type reportedArtifactRecord struct {
 	sha256Hex     string
 	contentBase64 string
 	hasContent    bool
+	artifactID    string
+	sizeBytes     int64
+	hasSize       bool
 }
+
+type artifactStreamFetcher func(ctx context.Context, artifactID string) (io.ReadCloser, error)
 
 // verifyRunArtifacts enforces fail-closed artifact verification:
 //   - If declared is empty and the daemon reported any artifact paths, fails closed.
@@ -348,15 +354,17 @@ type reportedArtifactRecord struct {
 //   - For remote/daemon runs (!localInplace), EVERY declared artifact MUST have a
 //     matching daemon-reported SHA-256 record; if `content_base64` is supplied,
 //     its SHA-256 is verified BEFORE touching disk and materialized atomically
-//     inside baseDir, otherwise the local file's SHA-256 must match.
+//     inside baseDir; if `artifact_id` is supplied with a fetcher, its bytes are
+//     streamed from the daemon and verified before atomic publish; otherwise the
+//     local file's SHA-256 must match.
 //   - For local in-place runs (localInplace), every declared artifact must exist
 //     as a readable regular file inside baseDir without traversal.
 func verifyRunArtifacts(settled contract.Operation, declared []string, baseDir string, localInplace bool) ([]string, error) {
-	verified, _, err := verifyRunArtifactsWithOptions(settled, declared, baseDir, localInplace, false)
+	verified, _, err := verifyRunArtifactsWithFetcher(context.Background(), settled, declared, baseDir, localInplace, false, nil)
 	return verified, err
 }
 
-func verifyRunArtifactsWithOptions(settled contract.Operation, declared []string, baseDir string, localInplace, allowDigestOnly bool) ([]string, []string, error) {
+func verifyRunArtifactsWithFetcher(ctx context.Context, settled contract.Operation, declared []string, baseDir string, localInplace, allowDigestOnly bool, fetch artifactStreamFetcher) ([]string, []string, error) {
 	allowed := make(map[string]bool, len(declared))
 	cleanDeclared := make([]string, 0, len(declared))
 	for _, d := range declared {
@@ -399,6 +407,13 @@ func verifyRunArtifactsWithOptions(settled contract.Operation, declared []string
 				if b64, hasB64 := m["content_base64"].(string); hasB64 {
 					rec.contentBase64 = b64
 					rec.hasContent = true
+				}
+				if id, hasID := m["artifact_id"].(string); hasID && strings.TrimSpace(id) != "" {
+					rec.artifactID = strings.TrimSpace(id)
+				}
+				if sz, hasSz := jsonNumber(m["size_bytes"]); hasSz && sz >= 0 {
+					rec.sizeBytes = int64(sz)
+					rec.hasSize = true
 				}
 				reported[norm] = rec
 			}
@@ -445,6 +460,19 @@ func verifyRunArtifactsWithOptions(settled contract.Operation, declared []string
 		if !localInplace && rec.hasContent {
 			if err := materializeVerifiedArtifactInRoot(root, rel, rec); err != nil {
 				return nil, nil, err
+			}
+			verified = append(verified, rel)
+			continue
+		}
+		if !localInplace && rec.artifactID != "" && fetch != nil {
+			stream, err := fetch(ctx, rec.artifactID)
+			if err != nil {
+				return nil, nil, err
+			}
+			matErr := materializeStreamedArtifactInRoot(root, rel, rec, stream)
+			_ = stream.Close()
+			if matErr != nil {
+				return nil, nil, matErr
 			}
 			verified = append(verified, rel)
 			continue

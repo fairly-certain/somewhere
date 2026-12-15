@@ -26,6 +26,7 @@ mod catalogue;
 mod devices;
 mod devices_agent;
 mod devices_screen;
+mod offload_artifacts;
 mod policy;
 mod preview;
 mod startup_intents;
@@ -236,6 +237,7 @@ pub struct Composed {
     forwards: Arc<crate::forward::TcpForwarder>,
     preview_urls: Arc<dyn sw_transport::PreviewUrls>,
     device_seats: Arc<devices::Coordinator>,
+    offload_artifacts: Arc<dyn sw_compute::OffloadArtifactStore>,
     web_proxy: Arc<crate::web_proxy::WebProxy>,
     pub fast: Option<Arc<dyn sw_transport::FastReads>>,
     pressure: Arc<crate::host_pressure::HostPressureTracker>,
@@ -567,16 +569,24 @@ fn compose(
             .map(|i| i.id.clone())
     };
     let primary = config.instances.iter().find_map(|spec| find_id(&spec.id));
+    let offload_artifacts: Arc<dyn sw_compute::OffloadArtifactStore> = Arc::new(
+        offload_artifacts::DiskOffloadArtifactStore::open(
+            paths.state.join("offload-artifacts"),
+            clock.clone(),
+        )
+        .map_err(composition_error)?,
+    );
     let compute = sw_family_compute::Settings {
         primary,
         contract_version: sw_contract::CONTRACT_VERSION,
         follow: true,
     };
-    sw_family_compute::register_with_policy_and_spend(
+    sw_family_compute::register_with_policy_spend_and_artifacts(
         &mut composer,
         compute,
         compute_allowance_policy(config.placement.allowance.as_ref()),
         daily_spend,
+        Some(offload_artifacts.clone()),
     )
     .map_err(composition_error)?;
     sw_family_claims::register(&mut composer, claim_types.clone(), ticket_snapshots)
@@ -666,6 +676,7 @@ fn compose(
         forwards,
         preview_urls,
         device_seats,
+        offload_artifacts,
         web_proxy,
         fast,
         pressure,
@@ -772,6 +783,7 @@ pub fn run(flags: &Flags, extras: &dyn Extras) -> Result<Exit, SwdError> {
         forwards,
         preview_urls,
         device_seats,
+        offload_artifacts,
         web_proxy,
         fast,
         pressure,
@@ -849,6 +861,7 @@ pub fn run(flags: &Flags, extras: &dyn Extras) -> Result<Exit, SwdError> {
             forwards,
             preview_urls,
             device_seats,
+            offload_artifacts,
             client_devices: bootstrap::client_devices(&paths, &clock)?,
             web_proxy,
             fast,
@@ -900,6 +913,7 @@ struct Serving {
     forwards: Arc<crate::forward::TcpForwarder>,
     preview_urls: Arc<dyn sw_transport::PreviewUrls>,
     device_seats: Arc<devices::Coordinator>,
+    offload_artifacts: Arc<dyn sw_compute::OffloadArtifactStore>,
     client_devices: Arc<sw_federation::ClientDeviceStore>,
     /// The machine web proxy, which the lifetime serves beside the driver.
     web_proxy: Arc<crate::web_proxy::WebProxy>,
@@ -984,6 +998,7 @@ async fn lifetime(
         .with_forwards(serving.forwards)
         .with_preview_urls(serving.preview_urls)
         .with_device_seats(serving.device_seats)
+        .with_offload_artifacts(serving.offload_artifacts)
         .with_client_devices(serving.client_devices.clone())
         .with_shared_allowed_contexts(serving.allowed_contexts);
     let app = sw_transport::app(

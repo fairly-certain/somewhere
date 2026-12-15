@@ -14,6 +14,7 @@ mod classes;
 mod declarations;
 mod failures;
 mod offload;
+mod offload_durable_artifacts;
 mod plan_digest;
 mod quota_freshness;
 mod reasons;

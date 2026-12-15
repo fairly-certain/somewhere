@@ -44,6 +44,7 @@ mod host_tailscale;
 pub mod issues;
 pub mod mapping;
 pub mod mcp;
+mod offload_artifacts;
 pub mod output;
 pub mod peer_routes;
 mod preview;

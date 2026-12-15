@@ -38,6 +38,7 @@ pub use failure::reason::{self, HINTS};
 mod fleet_dedup;
 mod offload;
 mod offload_artifacts;
+mod offload_capture;
 mod offload_cleanup;
 mod offload_cleanup_admission;
 mod offload_machines;
@@ -90,6 +91,7 @@ pub const RELEASE: &str = apply::ReleaseWrite::NAME;
 pub const ADVISE: &str = advise::AdviseRead::NAME;
 pub const OFFLOAD_RUN: &str = offload::OffloadRun::NAME;
 pub const OFFLOAD_CLEANUP: &str = offload::OffloadCleanup::NAME;
+pub const OFFLOAD_CAPTURE_ARTIFACTS: &str = offload_capture::OffloadCaptureArtifacts::NAME;
 pub const PROVIDERS_VIEW: &str = "providers";
 pub const PLACEMENTS_VIEW: &str = "placements";
 pub const COMPUTE_BRIEF_VIEW: &str = compute_brief::COMPUTE_BRIEF_VIEW;
@@ -121,6 +123,7 @@ pub struct Family {
     pub(crate) freshness: Arc<providers::ProviderFreshnessTracker>,
     pub(crate) default_allowance: Option<PersonAllowancePolicy>,
     pub(crate) daily_spend: Arc<DailySpendTracker>,
+    pub(crate) artifact_store: Option<Arc<dyn sw_compute::OffloadArtifactStore>>,
 }
 
 impl Family {
@@ -231,6 +234,7 @@ pub fn register(composer: &mut FamilyRegistrar, settings: Settings) -> Result<()
         Arc::new(providers::ProviderFreshnessTracker::new()),
         None,
         Arc::new(DailySpendTracker::open(None)),
+        None,
     )
 }
 
@@ -247,6 +251,7 @@ pub fn register_with_policy(
         Arc::new(providers::ProviderFreshnessTracker::new()),
         default_policy,
         Arc::new(DailySpendTracker::open(None)),
+        None,
     )
 }
 
@@ -264,6 +269,26 @@ pub fn register_with_policy_and_spend(
         Arc::new(providers::ProviderFreshnessTracker::new()),
         default_policy,
         daily_spend,
+        None,
+    )
+}
+
+/// Registers the family with allowance policy, shared daily spend tracker, and durable
+/// disk-backed offload artefact storage for artefacts exceeding the inline cap.
+pub fn register_with_policy_spend_and_artifacts(
+    composer: &mut FamilyRegistrar,
+    settings: Settings,
+    default_policy: Option<PersonAllowancePolicy>,
+    daily_spend: Arc<DailySpendTracker>,
+    artifact_store: Option<Arc<dyn sw_compute::OffloadArtifactStore>>,
+) -> Result<(), RegisterError> {
+    register_inner(
+        composer,
+        settings,
+        Arc::new(providers::ProviderFreshnessTracker::new()),
+        default_policy,
+        daily_spend,
+        artifact_store,
     )
 }
 
@@ -281,6 +306,7 @@ pub fn register_with_tracker(
         freshness,
         None,
         Arc::new(DailySpendTracker::open(None)),
+        None,
     )
 }
 
@@ -290,7 +316,9 @@ fn register_inner(
     freshness: Arc<providers::ProviderFreshnessTracker>,
     default_allowance: Option<PersonAllowancePolicy>,
     daily_spend: Arc<DailySpendTracker>,
+    artifact_store: Option<Arc<dyn sw_compute::OffloadArtifactStore>>,
 ) -> Result<(), RegisterError> {
+    let durable_capture = artifact_store.is_some();
     let family = Arc::new(Family {
         slot: composer.daemon(),
         instances: composer.instances().cloned().collect(),
@@ -299,6 +327,7 @@ fn register_inner(
         freshness,
         default_allowance,
         daily_spend,
+        artifact_store,
     });
     composer.adapter(ADAPTER);
 
@@ -413,7 +442,9 @@ fn register_inner(
         o.timeout = SignedDuration::from_mins(30);
         o.interruptible = true;
         o.composite = Some(Composite {
-            plan: Arc::new(offload_plan::plan_offload),
+            plan: Arc::new(move |arguments, dispatched| {
+                offload_plan::plan_offload_with_capture(arguments, dispatched, durable_capture)
+            }),
             policy: WaitPolicy::AllSettled,
             cleanup: Some(Arc::new(offload_cleanup::cleanup_offload)),
         });
@@ -421,6 +452,19 @@ fn register_inner(
     }))?);
 
     let offload_parent = name(OFFLOAD_RUN)?;
+    let offload_capture = offload_capture::OffloadCaptureArtifacts {
+        family: family.clone(),
+    };
+    composer.capability(complete(declare(offload_capture, ADAPTER).options(|o| {
+        o.timeout = SignedDuration::from_mins(15);
+        o.admits = Some(sw_kernel_types::ArgumentsCheck(Arc::new(
+            offload_capture::validate_capture_arguments,
+        )));
+        o.child_of = Some(ChildOnly {
+            parent: offload_parent.clone(),
+            reason: reason::SW_REQUEST_PLACEMENT,
+        });
+    }))?);
     composer.capability(complete(
         declare(offload::OffloadCleanup, ADAPTER).options(|o| {
             o.timeout = SignedDuration::from_mins(10);

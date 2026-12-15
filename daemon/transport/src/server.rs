@@ -45,6 +45,7 @@ pub struct Transport {
     pub(crate) host_tailscale: Option<Arc<dyn crate::host_tailscale::HostTailscale>>,
     pub(crate) allowed_contexts: crate::context::AllowedContexts,
     pub(crate) client_devices: Option<Arc<dyn crate::client_devices::ClientDevices>>,
+    pub(crate) offload_artifacts: Option<Arc<dyn sw_compute::OffloadArtifactStore>>,
 }
 
 /// The other daemons this daemon knows, as rows of its `daemon` View: the federation's
@@ -102,6 +103,7 @@ impl Transport {
             host_tailscale: None,
             allowed_contexts: crate::context::AllowedContexts::default(),
             client_devices: None,
+            offload_artifacts: None,
         }
     }
 
@@ -166,6 +168,7 @@ pub fn app(transport: Transport, owner: Owner) -> Router {
         transport.client_devices(),
         transport.device_seats.clone(),
     );
+    let offload_artifacts = crate::offload_artifacts::router(transport.offload_artifacts.clone());
     let app = routes::router(transport)
         .merge(crate::mcp::router(Arc::new(mcp)))
         .merge(fast)
@@ -173,6 +176,7 @@ pub fn app(transport: Transport, owner: Owner) -> Router {
         .merge(devices)
         .merge(host_tailscale)
         .merge(clients)
+        .merge(offload_artifacts)
         .merge(ui)
         .merge(crate::acp::router(Arc::new(acp)))
         .fallback(unknown_route);

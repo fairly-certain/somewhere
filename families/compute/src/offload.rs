@@ -22,6 +22,7 @@ use crate::failure::ComputeFailure;
 use crate::offload_artifacts::{
     OffloadArtifact, collect_verified_artifacts, is_hash_artifacts_key,
 };
+use crate::offload_capture::{is_capture_artifacts_key, merge_captured_artifacts};
 use crate::offload_cleanup_admission::{checked, machines_listed};
 use crate::offload_plan::{
     KEY_ADVISE, KEY_CLEANUP, KEY_RESERVE, is_cleanup_machine_key, is_create_key, is_execute_key,
@@ -353,7 +354,15 @@ impl Verb for OffloadRun {
                 .iter()
                 .filter(|c| is_hash_artifacts_key(c.key.as_str()))
                 .collect();
-            collect_verified_artifacts(&args.artifacts, &hash_children, released)?
+            let mut verified =
+                collect_verified_artifacts(&args.artifacts, &hash_children, released)?;
+            let capture_children: Vec<&ChildOutcome> = call
+                .children
+                .iter()
+                .filter(|c| is_capture_artifacts_key(c.key.as_str()))
+                .collect();
+            merge_captured_artifacts(&mut verified, &capture_children, released)?;
+            verified
         } else {
             Vec::new()
         };

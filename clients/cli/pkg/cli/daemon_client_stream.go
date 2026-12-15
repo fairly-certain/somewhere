@@ -107,6 +107,28 @@ func (c daemonClient) readEvidenceObject(ctx context.Context, ref string) (map[s
 	return out, nil
 }
 
+// openOffloadArtifact opens a streaming reader for one durable offload artefact
+// stored on the daemon under `/v1/offload/artifacts/{id}` scoped to the active Context.
+func (c daemonClient) openOffloadArtifact(ctx context.Context, artifactID string) (io.ReadCloser, error) {
+	if c.http == nil {
+		return nil, clierror.New("SW_DAEMON_UNAVAILABLE", "swd client is not initialized")
+	}
+	path := "/v1/offload/artifacts/" + url.PathEscape(strings.TrimSpace(artifactID))
+	response, err := c.sendWithParent(ctx, ctx, http.MethodGet, path, nil)
+	if err != nil {
+		return nil, err
+	}
+	if response.StatusCode != http.StatusOK {
+		data, _ := io.ReadAll(io.LimitReader(response.Body, 64<<10))
+		_ = response.Body.Close()
+		if refused, ok := decodeDaemonRefusal(response.StatusCode, "", data, response.Header); ok {
+			return nil, &refused
+		}
+		return nil, clierror.New("SW_RUN_ARTIFACT_MISSING", fmt.Sprintf("swd answered GET %s with %d: %s", path, response.StatusCode, strings.TrimSpace(string(data))))
+	}
+	return response.Body, nil
+}
+
 // terminal reports whether an Operation in state has ended: settled, or faulted or with an
 // unknown outcome until a reconcile Operation settles it.
 func terminal(state contract.OperationState) bool {

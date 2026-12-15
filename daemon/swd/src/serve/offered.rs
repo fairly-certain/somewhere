@@ -270,7 +270,11 @@ const S7: &[&str] = &[
 /// M3 intelligent compute offloading advisor registered unconditionally on `forged`.
 const M3_COMPUTE_ADVISE: &[&str] = &["compute.advise.v1"];
 /// Wave 1 daemon-owned offload orchestration capability registered unconditionally on `forged`.
-const W1_COMPUTE_OFFLOAD: &[&str] = &["offload.cleanup.v1", "offload.run.v1"];
+const W1_COMPUTE_OFFLOAD: &[&str] = &[
+    "offload.capture_artifacts.v1",
+    "offload.cleanup.v1",
+    "offload.run.v1",
+];
 /// Wave 1 canonical `sw.plan.v1` Composite DAG executor registered unconditionally on `forged`.
 const W1_SW_PLAN: &[&str] = &["plan.apply.v1", "work.cleanup.v1", "work.cleanup.verify.v1"];
 /// Wave 2 digest-keyed project `[requires]` / blueprint approval gate registered unconditionally on `forged`.

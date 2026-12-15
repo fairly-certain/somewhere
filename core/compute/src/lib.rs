@@ -46,6 +46,7 @@ pub mod faults;
 pub mod file_transfer;
 mod file_transfer_fallback;
 mod identity;
+pub mod offload_artifacts;
 mod pressure;
 mod preview;
 mod ready;
@@ -85,6 +86,10 @@ pub use identity::{
     Action, Allocation, CloneSource, Constraints, IdleAction, InstanceId, InvalidIdentity,
     Isolation, LifecycleAction, MachineState, Persistence, Platform, Provenance, ProviderKind,
     ReapAction, Resource, ResourceGeneration, ResourceId, Spec, Standing,
+};
+pub use offload_artifacts::{
+    OFFLOAD_ARTIFACT_ID_PREFIX, OffloadArtifactStore, OffloadArtifactWriter, OpenedOffloadArtifact,
+    StoredOffloadArtifact, validate_offload_artifact_id,
 };
 pub use pressure::{HostPressure, HostPressureSource, PressureBand};
 pub use preview::{Preview, PreviewAccess};

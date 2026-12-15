@@ -40,6 +40,10 @@ pub(crate) struct OffloadArtifact {
     pub(crate) path: String,
     pub(crate) sha256: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) size_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) artifact_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) content_base64: Option<String>,
 }
 
@@ -356,7 +360,7 @@ pub(crate) fn hash_artifacts_specs(
         .collect()
 }
 
-fn valid_sha256_digest(raw: &str) -> Option<String> {
+pub(crate) fn valid_sha256_digest(raw: &str) -> Option<String> {
     let hex = raw.trim().strip_prefix("sha256:").unwrap_or(raw.trim());
     if hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         Some(format!("sha256:{}", hex.to_ascii_lowercase()))
@@ -365,7 +369,7 @@ fn valid_sha256_digest(raw: &str) -> Option<String> {
     }
 }
 
-fn decoded_base64_len(raw: &str) -> Option<usize> {
+pub(crate) fn decoded_base64_len(raw: &str) -> Option<usize> {
     let s = raw.trim();
     if s.is_empty() {
         return Some(0);
@@ -530,6 +534,8 @@ pub(crate) fn collect_verified_artifacts(
         out.push(OffloadArtifact {
             path,
             sha256,
+            size_bytes: None,
+            artifact_id: None,
             content_base64,
         });
     }

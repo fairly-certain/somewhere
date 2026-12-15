@@ -397,6 +397,7 @@ mod tests {
             freshness: std::sync::Arc::new(crate::providers::ProviderFreshnessTracker::default()),
             default_allowance: None,
             daily_spend: std::sync::Arc::new(sw_compute::DailySpendTracker::default()),
+            artifact_store: None,
         };
 
         let mut mac_apple = base_row("apple", "apple", "arm64", 18432);
@@ -498,6 +499,7 @@ mod tests {
             freshness: std::sync::Arc::new(crate::providers::ProviderFreshnessTracker::default()),
             default_allowance: None,
             daily_spend: std::sync::Arc::new(sw_compute::DailySpendTracker::default()),
+            artifact_store: None,
         };
 
         let fleet_rows = vec![
@@ -601,6 +603,7 @@ mod tests {
             freshness: std::sync::Arc::new(crate::providers::ProviderFreshnessTracker::default()),
             default_allowance: None,
             daily_spend: std::sync::Arc::new(sw_compute::DailySpendTracker::default()),
+            artifact_store: None,
         };
 
         let mut peer_apple = base_row("apple", "apple", "arm64", 18432);

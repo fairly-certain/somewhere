@@ -423,6 +423,7 @@ mod tests {
             forwards,
             preview_urls,
             device_seats,
+            offload_artifacts,
             web_proxy,
             fast,
             pressure,
@@ -507,6 +508,7 @@ mod tests {
                     forwards,
                     preview_urls,
                     device_seats,
+                    offload_artifacts,
                     client_devices: crate::serve::bootstrap::client_devices(&paths, &clock)
                         .expect("client devices"),
                     web_proxy,

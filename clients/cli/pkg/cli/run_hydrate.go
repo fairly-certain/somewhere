@@ -106,7 +106,80 @@ func materializeVerifiedArtifactInRoot(root *os.Root, rel string, rec reportedAr
 	return nil
 }
 
-// readVerifiedArtifactInRoot opens and hashes a declared artifact strictly within *os.Root.
+// materializeStreamedArtifactInRoot streams one durable offload artefact into
+// private sibling staging inside *os.Root, verifies its exact byte count (when
+// reported) and SHA-256 while streaming, syncs it, and atomically publishes it.
+// On any error or mismatch, staging is deleted and any existing target is untouched.
+func materializeStreamedArtifactInRoot(root *os.Root, rel string, rec reportedArtifactRecord, stream io.Reader) error {
+	relNative := filepath.FromSlash(rel)
+	if info, statErr := root.Lstat(relNative); statErr == nil && !info.Mode().IsRegular() {
+		return clierror.New("SW_RUN_ARTIFACT_UNDECLARED", fmt.Sprintf("refusing to overwrite non-regular artifact target %q", rel))
+	}
+	parentRel := filepath.Dir(relNative)
+	if parentRel != "." && parentRel != "" {
+		if err := root.MkdirAll(parentRel, 0o700); err != nil {
+			return clierror.New("SW_RUN_ARTIFACT_UNDECLARED", fmt.Sprintf("cannot create artifact parent directory for %q: %v", rel, err)).WithCause(err)
+		}
+	}
+
+	var rnd [8]byte
+	if _, err := rand.Read(rnd[:]); err != nil {
+		return clierror.New("SW_RUN_ARTIFACT_MISSING", fmt.Sprintf("failed generating temp artifact name for %q: %v", rel, err)).WithCause(err)
+	}
+	tmpName := ".forge-art-" + hex.EncodeToString(rnd[:]) + ".tmp"
+	tmpRel := tmpName
+	if parentRel != "." && parentRel != "" {
+		tmpRel = filepath.Join(parentRel, tmpName)
+	}
+	f, err := root.OpenFile(tmpRel, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return clierror.New("SW_RUN_ARTIFACT_MISSING", fmt.Sprintf("failed staging verified artifact %q: %v", rel, err)).WithCause(err)
+	}
+	cleanupTmp := true
+	defer func() {
+		if cleanupTmp {
+			_ = root.Remove(tmpRel)
+		}
+	}()
+
+	hasher := sha256.New()
+	reader := stream
+	if rec.hasSize {
+		reader = io.LimitReader(stream, rec.sizeBytes+1)
+	}
+	written, err := io.Copy(io.MultiWriter(f, hasher), reader)
+	if err != nil {
+		_ = f.Close()
+		return clierror.New("SW_RUN_ARTIFACT_MISSING", fmt.Sprintf("failed streaming verified artifact %q: %v", rel, err)).WithCause(err)
+	}
+	if rec.hasSize && written != rec.sizeBytes {
+		_ = f.Close()
+		return clierror.New("SW_RUN_ARTIFACT_DIGEST", fmt.Sprintf("artifact %q size mismatch: got %d bytes, want %d bytes", rel, written, rec.sizeBytes))
+	}
+	got := hex.EncodeToString(hasher.Sum(nil))
+	if got != rec.sha256Hex {
+		_ = f.Close()
+		return clierror.New("SW_RUN_ARTIFACT_DIGEST", fmt.Sprintf("artifact %q SHA-256 mismatch before publish: got %s, want %s", rel, got, rec.sha256Hex))
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return clierror.New("SW_RUN_ARTIFACT_MISSING", fmt.Sprintf("failed syncing verified artifact %q: %v", rel, err)).WithCause(err)
+	}
+	if err := f.Close(); err != nil {
+		return clierror.New("SW_RUN_ARTIFACT_MISSING", fmt.Sprintf("failed closing verified artifact %q: %v", rel, err)).WithCause(err)
+	}
+	if info, statErr := root.Lstat(relNative); statErr == nil && !info.Mode().IsRegular() {
+		return clierror.New("SW_RUN_ARTIFACT_UNDECLARED", fmt.Sprintf("refusing to overwrite non-regular artifact target %q", rel))
+	}
+	if err := root.Rename(tmpRel, relNative); err != nil {
+		return clierror.New("SW_RUN_ARTIFACT_MISSING", fmt.Sprintf("failed committing verified artifact %q: %v", rel, err)).WithCause(err)
+	}
+	cleanupTmp = false
+	return nil
+}
+
+// readVerifiedArtifactInRoot opens and hashes a declared artifact strictly within *os.Root
+// using bounded streaming I/O.
 func readVerifiedArtifactInRoot(root *os.Root, rel string, hasRec bool, wantHex string) error {
 	relNative := filepath.FromSlash(rel)
 	f, err := root.Open(relNative)
@@ -121,12 +194,11 @@ func readVerifiedArtifactInRoot(root *os.Root, rel string, hasRec bool, wantHex 
 	if !info.Mode().IsRegular() {
 		return clierror.New("SW_RUN_ARTIFACT_UNDECLARED", fmt.Sprintf("declared artifact %q must be a regular file", rel))
 	}
-	data, err := io.ReadAll(f)
-	if err != nil {
+	hasher := sha256.New()
+	if _, err := io.Copy(hasher, f); err != nil {
 		return clierror.New("SW_RUN_ARTIFACT_MISSING", fmt.Sprintf("declared artifact %q could not be read: %v", rel, err)).WithCause(err)
 	}
-	sum := sha256.Sum256(data)
-	got := hex.EncodeToString(sum[:])
+	got := hex.EncodeToString(hasher.Sum(nil))
 	if hasRec && got != wantHex {
 		return clierror.New("SW_RUN_ARTIFACT_DIGEST", fmt.Sprintf("artifact %q SHA-256 mismatch: got %s, want %s", rel, got, wantHex))
 	}
