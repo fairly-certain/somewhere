@@ -1,0 +1,31 @@
+# Streaming CLI transfer paths must never buffer whole file payloads into memory with
+# `os.ReadFile(...)`. Use bounded streaming reads (`os.Open` + `io.ReadFull` / `io.CopyN`)
+# so large multi-megabyte transfers stay O(chunk) in memory and honour SW_BROKER_BODY_LIMIT.
+# Note: `fs_download.go` is intentionally excluded because it reads only its small JSON
+# resume sidecar metadata with `os.ReadFile`, never file payload bytes.
+id: no-readfile-in-transfer-cli
+language: go
+severity: error
+message: os.ReadFile() in streaming transfer CLI path buffers whole file payloads in memory
+note: Open the file and stream bounded chunks (os.Open + io.ReadFull / io.CopyN) instead of loading the entire file with os.ReadFile().
+files:
+  - "clients/cli/pkg/cli/machine_cp.go"
+  - "clients/cli/pkg/cli/machine_cp_peer.go"
+  - "clients/cli/pkg/cli/fs_upload.go"
+  - "clients/cli/pkg/cli/fs_sync_bidi.go"
+  - "clients/cli/pkg/cli/artifacts_cmd.go"
+  - "clients/cli/pkg/cli/transfer_cmd.go"
+rule:
+  kind: call_expression
+  has:
+    field: function
+    kind: selector_expression
+    all:
+      - has:
+          field: operand
+          kind: identifier
+          regex: '^os$'
+      - has:
+          field: field
+          kind: field_identifier
+          regex: '^ReadFile$'

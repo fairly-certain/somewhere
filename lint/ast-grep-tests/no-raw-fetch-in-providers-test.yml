@@ -1,0 +1,20 @@
+id: no-raw-fetch-in-providers
+valid:
+  - |
+    const res = await net.http("api", { method: "GET", path: "/v1/machines" });
+  - |
+    const stream = await net.requestStream("api", { method: "GET", path: "/v1/files/a.bin" });
+  - |
+    const brokerFetch = net.createBrokerFetch("api");
+    const res = await brokerFetch("/v1/machines");
+  - |
+    const res = await client.fetch("/v1/machines");
+invalid:
+  - |
+    const res = await fetch("https://api.example.com/v1/files");
+  - |
+    const res = await globalThis.fetch(url, { method: "PUT", body });
+  - |
+    const res = await window.fetch(url);
+  - |
+    const res = await Bun.fetch("https://api.example.com/v1/files");

@@ -1,0 +1,18 @@
+# Compute provider bundles run inside a network-isolated sandbox without ambient secrets
+# and must route every outbound HTTP and file-transfer request through `setup.net` /
+# `sw-broker` (`http`, `requestStream`, `downloadInto`, `uploadFrom`, `createBrokerFetch`,
+# or `createBrokerStreamFileTransfer`). Raw `fetch(...)` calls bypass broker egress policy,
+# credential injection, and `SW_BROKER_BODY_LIMIT` enforcement.
+id: no-raw-fetch-in-providers
+language: typescript
+severity: error
+message: raw fetch() in compute provider bypasses sw-broker egress and credential isolation
+note: Route provider HTTP and file-transfer traffic through setup.net (http, requestStream, downloadInto, uploadFrom, createBrokerFetch, or createBrokerStreamFileTransfer) instead of raw fetch().
+files:
+  - "providers/compute/*/src/**/*.ts"
+rule:
+  any:
+    - pattern: fetch($$$ARGS)
+    - pattern: globalThis.fetch($$$ARGS)
+    - pattern: window.fetch($$$ARGS)
+    - pattern: Bun.fetch($$$ARGS)

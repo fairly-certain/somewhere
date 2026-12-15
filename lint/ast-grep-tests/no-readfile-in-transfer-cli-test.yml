@@ -1,0 +1,23 @@
+id: no-readfile-in-transfer-cli
+valid:
+  - |
+    package cli
+    import (
+      "io"
+      "os"
+    )
+    func streamChunk(path string, buf []byte) (int, error) {
+      f, err := os.Open(path)
+      if err != nil {
+        return 0, err
+      }
+      defer f.Close()
+      return io.ReadFull(f, buf)
+    }
+invalid:
+  - |
+    package cli
+    import "os"
+    func loadPayload(path string) ([]byte, error) {
+      return os.ReadFile(path)
+    }
