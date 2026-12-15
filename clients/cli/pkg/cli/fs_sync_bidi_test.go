@@ -452,19 +452,39 @@ func TestBidiSyncRegressionClosesAllAstraFindings(t *testing.T) {
 	if got, _ := os.ReadFile(filepath.Join(raceDir, "raced.txt")); string(got) != "from-local" {
 		t.Fatalf("concurrent local file was overwritten: %q", string(got))
 	}
-	// Existing file edited right before Rename is caught by beforePublish hook inside publishPulledFileInRoot.
+	// Existing file starts matching baseline, staging writes .sw-pull-*.tmp first, and an edit
+	// injected inside beforePublish (after staging) is caught before Rename and cleans up staging.
 	baseEditSHA := sha256HexBytes([]byte("base-v1"))
-	if err := os.WriteFile(filepath.Join(raceDir, "edited.txt"), []byte("local-edit-during-stage"), 0o644); err != nil {
+	editedPath := filepath.Join(raceDir, "edited.txt")
+	if err := os.WriteFile(editedPath, []byte("base-v1"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	stagedObserved := false
 	editErr := publishPulledFileInRoot(raceRoot, stage, "edited.txt", sha256HexBytes([]byte("from-guest")), 0o644, false, false, func() error {
+		matches, globErr := filepath.Glob(filepath.Join(raceDir, ".sw-pull-*.tmp"))
+		if globErr != nil || len(matches) != 1 {
+			t.Fatalf("expected 1 completed staging file before beforePublish, got matches=%v err=%v", matches, globErr)
+		}
+		if stagedData, readErr := os.ReadFile(matches[0]); readErr != nil || string(stagedData) != "from-guest" {
+			t.Fatalf("staging file not yet written before beforePublish: err=%v data=%q", readErr, string(stagedData))
+		}
+		stagedObserved = true
+		if err := os.WriteFile(editedPath, []byte("local-edit-during-stage"), 0o644); err != nil {
+			t.Fatal(err)
+		}
 		return verifyLocalTargetPrecondition(raceRoot, "edited.txt", baseEditSHA, true)
 	})
+	if !stagedObserved {
+		t.Fatalf("beforePublish was never invoked after staging")
+	}
 	if !errors.Is(editErr, errLocalPublishConflict) {
 		t.Fatalf("expected errLocalPublishConflict when target changed before rename, got %v", editErr)
 	}
-	if got, _ := os.ReadFile(filepath.Join(raceDir, "edited.txt")); string(got) != "local-edit-during-stage" {
+	if got, _ := os.ReadFile(editedPath); string(got) != "local-edit-during-stage" {
 		t.Fatalf("intervening local edit was overwritten: %q", string(got))
+	}
+	if leftover, _ := filepath.Glob(filepath.Join(raceDir, ".sw-pull-*.tmp")); len(leftover) != 0 {
+		t.Fatalf("staging temp file leaked after conflict: %v", leftover)
 	}
 
 	// P2-7: --plan fails closed on non-incremental push, and succeeds live on single-file --incremental push.
