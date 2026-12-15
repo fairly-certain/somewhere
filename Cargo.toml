@@ -81,7 +81,7 @@ form_urlencoded = "=1.2.3" # sw-transport: the query of a sw:// resource URI in 
 futures-util = { version = "=0.3.34", default-features = false } # forge-transport: stream::unfold turns a stream's pull loop into the response body's Stream; already in the graph through axum
 hmac = "=0.13.0" # forge-family-accounts: HMAC-SHA256 for the Signature Version 4 key of the one AWS STS call; RustCrypto, on the digest 0.11 line sha2 0.11 uses
 http-body-util = "=0.1.5" # forged: the bodies of hyper's client connections to sw-machined's socket, read up to a limit
-hyper = { version = "=1.12.0", default-features = false } # forged: the HTTP/1 client connection to sw-machined's private socket; axum serves on the same hyper; each member names its features
+hyper = { version = "=1.13.1", default-features = false } # forged: the HTTP/1 client connection to sw-machined's private socket; axum serves on the same hyper; each member names its features
 hyper-util = { version = "=0.1.21", default-features = false } # forged: hyper's tokio IO adapter for a Unix stream
 icu_normalizer = { version = "=2.4.0", default-features = false, features = ["compiled_data"] } # sw-compute: standard Unicode NFC normalization for cross-platform tree sync collision detection; already in Cargo.lock through idna/url
 insta = "=1.49.0" # dev only: snapshots of the journal of a real start and of the Decision trace, beside their fixtures
