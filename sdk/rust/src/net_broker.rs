@@ -263,6 +263,14 @@ pub(super) async fn send_stream(
     path: &str,
     request: Request,
 ) -> Result<StreamResponse, ProcessError> {
+    if matches!(
+        request.transfer,
+        Transfer::Download(_) | Transfer::DownloadBounded { .. }
+    ) {
+        return Err(unanswered(
+            "HTTPS broker downloads must pass Transfer::InMemory to Net::http_stream or Net::download_into (file-handle Download/DownloadBounded is for Unix deps.http only)",
+        ));
+    }
     let timeout = Duration::try_from(request.timeout).unwrap_or(Duration::from_secs(30));
     let timeout_span = request.timeout;
     let open = async {

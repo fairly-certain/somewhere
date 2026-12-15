@@ -1,10 +1,14 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { PassThrough, Writable } from "node:stream";
+import { promisify } from "node:util";
+
+const execFileAsync = promisify(execFile);
 import {
   Net,
   NetError,
@@ -12,6 +16,7 @@ import {
   Ran,
   type ComputeInstance,
   type ComputeProviderSpec,
+  type WireTransferSpec,
 } from "../src/index.ts";
 
 const cleanups: Array<() => Promise<void> | void> = [];
@@ -470,36 +475,182 @@ describe("Phase 2 TS Provider SDK streaming primitives", () => {
     await runPromise;
   });
 
-  test("downloadInto rejects when final small write fails asynchronously (endSink false and true)", async () => {
+  test("downloadInto rejects async _write/_final failures and drain-wait close without caller error listeners (real Node subprocess)", async () => {
     const payload = Buffer.from("small-final-write-payload");
     const { socketPath } = await startUnixBrokerMock((_req, res) => {
       res.writeHead(200, { "Content-Length": String(payload.byteLength) });
       res.end(payload);
     });
-    const net = makeFilesNet(socketPath);
 
-    for (const endSink of [false, true]) {
-      const failingSink = new Writable({
-        // Large highWaterMark guarantees sink.write() returns true immediately.
-        highWaterMark: 1024 * 1024,
-        write(_chunk, _enc, cb) {
-          setTimeout(() => cb(new Error("simulated async disk full")), 10);
-        },
-      });
-      // Prevent Node/Bun uncaught error event if emitted on nextTick after callback rejection.
-      failingSink.on("error", () => {});
-      await expect(
-        net.downloadInto(
-          "files",
-          {
-            method: "GET",
-            path: "/v1/small",
-            endSink,
+    // Bundle broker.ts to ESM and run in a real Node subprocess with ZERO caller-installed
+    // `error` listeners on the Writable so any unhandled `error` event crashes Node non-zero.
+    const brokerModule = path.resolve(import.meta.dir, "../src/broker.ts");
+    const buildDir = fs.mkdtempSync(path.join(os.tmpdir(), "sw-node-sub-"));
+    cleanups.push(() => fs.rmSync(buildDir, { recursive: true, force: true }));
+    const built = await Bun.build({
+      entrypoints: [brokerModule],
+      outdir: buildDir,
+      target: "node",
+      format: "esm",
+    });
+    expect(built.success).toBe(true);
+    const bundledBroker = path.join(buildDir, "broker.js");
+    const script = `
+      import { Writable } from "node:stream";
+      import { Net } from ${JSON.stringify("file://" + bundledBroker)};
+
+      const net = new Net(
+        [{ kind: "https", name: "files", base: "https://files.example.test", account: "TOK", credential: { kind: "bearer" }, methods: ["GET"], paths: ["/v1/"] }],
+        {},
+        () => ${JSON.stringify(socketPath)},
+      );
+
+      // 1. Async _write failure with large highWaterMark (write() returns true) for both endSink settings.
+      for (const endSink of [false, true]) {
+        const sink = new Writable({
+          highWaterMark: 1024 * 1024,
+          write(_chunk, _enc, cb) {
+            setTimeout(() => cb(new Error("simulated async disk full")), 10);
           },
-          failingSink,
-        ),
-      ).rejects.toThrow("simulated async disk full");
-    }
+        });
+        let caught = null;
+        try {
+          await net.downloadInto("files", { method: "GET", path: "/v1/small", endSink }, sink);
+        } catch (err) {
+          caught = err;
+        }
+        if (!caught || !String(caught).includes("simulated async disk full")) {
+          throw new Error("expected async write rejection for endSink=" + endSink + ", got " + caught);
+        }
+      }
+
+      // 2. Async _final failure with endSink: true and zero caller error listeners.
+      {
+        const sink = new Writable({
+          highWaterMark: 1024 * 1024,
+          write(_chunk, _enc, cb) {
+            cb();
+          },
+          final(cb) {
+            setTimeout(() => cb(new Error("simulated async fsync failure")), 10);
+          },
+        });
+        let caught = null;
+        try {
+          await net.downloadInto("files", { method: "GET", path: "/v1/small", endSink: true }, sink);
+        } catch (err) {
+          caught = err;
+        }
+        if (!caught || !String(caught).includes("simulated async fsync failure")) {
+          throw new Error("expected async final rejection, got " + caught);
+        }
+      }
+
+      // 3. Premature close while waiting for drain rejects cleanly.
+      {
+        const sink = new Writable({
+          highWaterMark: 1,
+          write(_chunk, _enc, cb) {
+            // Hold write in flight while backpressure (drain) is pending.
+            void cb;
+          },
+        });
+        setTimeout(() => sink.destroy(), 15);
+        let caught = null;
+        try {
+          await net.downloadInto("files", { method: "GET", path: "/v1/small", endSink: false }, sink);
+        } catch (err) {
+          caught = err;
+        }
+        if (!caught || !String(caught).includes("closed before write completed")) {
+          throw new Error("expected premature close rejection, got " + caught);
+        }
+      }
+
+      // Allow any deferred nextTick error events to surface before exiting.
+      await new Promise((r) => setTimeout(r, 30));
+      console.log("NODE_SUBPROCESS_OK");
+    `;
+    const { stdout } = await execFileAsync(
+      "node",
+      ["--input-type=module", "-e", script],
+      {
+        encoding: "utf8",
+        timeout: 10_000,
+      },
+    );
+    expect(stdout).toContain("NODE_SUBPROCESS_OK");
+  });
+
+  test("Net.http forwards scoped Unix transfer handles and rejects them on HTTPS", async () => {
+    const recorded: Array<{ transfer: WireTransferSpec; method: string; path: string }> = [];
+    const net = new Net(
+      [
+        {
+          kind: "unix",
+          name: "engine",
+          pointer: "/socket",
+          default: "/tmp/engine.sock",
+        },
+        {
+          kind: "https",
+          name: "files",
+          base: "https://files.example.test",
+          account: "TOK",
+          credential: { kind: "bearer" },
+          methods: ["GET", "PUT"],
+          paths: ["/v1/"],
+        },
+      ],
+      {},
+      () => "/tmp/unused-broker.sock",
+      async (req) => {
+        recorded.push({ transfer: req.transfer, method: req.method, path: req.path });
+        return {
+          status: 200,
+          headers: [],
+          body: new Uint8Array(),
+          header: () => undefined,
+          text: () => "",
+          json: () => ({}) as never,
+        };
+      },
+    );
+
+    const uploadSpec: WireTransferSpec = {
+      upload_range: { handle: "up-9", offset: 1024, len: 65536 },
+    };
+    await net.http("engine", {
+      method: "PUT",
+      path: "/v1/part",
+      transfer: uploadSpec,
+    });
+
+    const downloadSpec: WireTransferSpec = {
+      download_bounded: {
+        handle: "dn-9",
+        max_bytes: 1_048_576,
+        expected_sha256: "a".repeat(64),
+      },
+    };
+    await net.http("engine", {
+      method: "GET",
+      path: "/v1/export",
+      transfer: downloadSpec,
+    });
+
+    expect(recorded).toEqual([
+      { transfer: uploadSpec, method: "PUT", path: "/v1/part" },
+      { transfer: downloadSpec, method: "GET", path: "/v1/export" },
+    ]);
+
+    await expect(
+      net.http("files", {
+        method: "GET",
+        path: "/v1/export",
+        transfer: downloadSpec,
+      }),
+    ).rejects.toThrow("scoped transfer handles are only supported on Unix deps.http");
   });
 
   test("Net.http rejects AsyncIterable upload bodies on Unix destinations without pulling chunks", async () => {

@@ -67,6 +67,8 @@ export interface HttpRequestOptions {
   timeoutMs?: number;
   /** Maximum response body bytes read into memory (default 4 MiB). */
   limit?: number;
+  /** Optional scoped transfer handle for Unix `deps.http` destinations (default `"in_memory"`). */
+  transfer?: WireTransferSpec;
   signal?: AbortSignal;
 }
 
@@ -124,6 +126,8 @@ export interface StreamRequestOptions {
   idleTimeoutMs?: number;
   /** Optional hard response byte ceiling (`NetError` with `code: "body_limit"` when exceeded). */
   maxResponseBytes?: number;
+  /** Optional scoped transfer handle for Unix `deps.http` destinations (default `"in_memory"`). */
+  transfer?: WireTransferSpec;
   signal?: AbortSignal;
 }
 
@@ -875,6 +879,12 @@ export async function requestStreamOverBrokerSocket(
   });
 }
 
+function armSingleErrorSwallow(sink: Writable): void {
+  if (sink.listenerCount("error") === 0) {
+    sink.once("error", () => {});
+  }
+}
+
 async function writeToWritable(sink: Writable, chunk: Uint8Array): Promise<void> {
   if (sink.destroyed || sink.writableEnded) {
     throw new Error("destination sink is already closed");
@@ -883,14 +893,21 @@ async function writeToWritable(sink: Writable, chunk: Uint8Array): Promise<void>
     let settled = false;
     let cbDone = false;
     let drainDone = false;
+    let errorEventSeen = false;
     const settle = (err?: Error | null) => {
       if (settled) return;
       settled = true;
       sink.off("drain", onDrain);
       sink.off("error", onError);
       sink.off("close", onClose);
-      if (err) reject(err);
-      else resolve();
+      if (err) {
+        if (!errorEventSeen) {
+          armSingleErrorSwallow(sink);
+        }
+        reject(err);
+      } else {
+        resolve();
+      }
     };
     const maybeComplete = () => {
       if (cbDone && drainDone) {
@@ -901,9 +918,12 @@ async function writeToWritable(sink: Writable, chunk: Uint8Array): Promise<void>
       drainDone = true;
       maybeComplete();
     };
-    const onError = (err: Error) => settle(err);
+    const onError = (err: Error) => {
+      errorEventSeen = true;
+      settle(err);
+    };
     const onClose = () => {
-      if (!cbDone) {
+      if (!cbDone || !drainDone) {
         settle(new Error("destination sink closed before write completed"));
       }
     };
@@ -1030,6 +1050,15 @@ export class Net {
 
     const resolvedHttps = this.resolveHttpsBroker(destination, method, path);
     if (resolvedHttps) {
+      if (options.transfer !== undefined && options.transfer !== "in_memory") {
+        throw new NetError(
+          "io",
+          "forge-sdk",
+          "scoped transfer handles are only supported on Unix deps.http destinations; use requestStream/downloadInto/uploadFrom for HTTPS",
+          undefined,
+          false,
+        );
+      }
       return await sendOverBrokerSocket(resolvedHttps.brokerSocket, destination, resolvedHttps.normalizedPath, {
         method,
         headers,
@@ -1070,7 +1099,7 @@ export class Net {
       body: bufferedBody,
       timeoutMs,
       limit,
-      transfer: "in_memory",
+      transfer: options.transfer ?? "in_memory",
     });
   }
 
@@ -1157,16 +1186,31 @@ export class Net {
       if (!isCallback && options.endSink) {
         await new Promise<void>((resolve, reject) => {
           let settled = false;
+          let errorEventSeen = false;
           const done = (err?: Error | null) => {
             if (settled) return;
             settled = true;
             sink.off("error", onEndErr);
-            if (err) reject(err);
-            else resolve();
+            sink.off("close", onEndClose);
+            if (err) {
+              if (!errorEventSeen) {
+                armSingleErrorSwallow(sink);
+              }
+              reject(err);
+            } else {
+              resolve();
+            }
           };
-          const onEndErr = (err: Error) => done(err);
+          const onEndErr = (err: Error) => {
+            errorEventSeen = true;
+            done(err);
+          };
+          const onEndClose = () => {
+            done(new Error("destination sink closed before finalization completed"));
+          };
           sink.once("error", onEndErr);
-          sink.end(() => done());
+          sink.once("close", onEndClose);
+          sink.end((err?: Error | null) => done(err));
         });
       }
       return {

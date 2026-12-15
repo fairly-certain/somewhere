@@ -479,6 +479,7 @@ async fn handle(
         Arc::clone(&request_bytes),
         req_abort.clone(),
     );
+    let is_head = method_value == reqwest::Method::HEAD;
     let send_fut = shared
         .client
         .request(method_value, format!("{base}{path}"))
@@ -535,7 +536,12 @@ async fn handle(
         }
     };
     let status = answer.status();
-    if let Some(max_resp) = limits.max_response_bytes
+    let response_has_body = !is_head
+        && !status.is_informational()
+        && status != StatusCode::NO_CONTENT
+        && status != StatusCode::NOT_MODIFIED;
+    if response_has_body
+        && let Some(max_resp) = limits.max_response_bytes
         && let Some(declared) = content_length(answer.headers())
         && declared > max_resp
     {

@@ -524,5 +524,31 @@ mod tests {
         assert!(seen.contains("exact-range-body"), "{seen}");
         assert!(!seen.contains("PREFIX"), "{seen}");
         assert!(!seen.contains("SUFFIX"), "{seen}");
+
+        // 4. Both http_stream and download_into reject file-handle Download/DownloadBounded
+        // rather than silently ignoring expected_sha256 / max_bytes.
+        let unused_sock = dir.path().join("never-opened.sock");
+        let bounded_req = Request::new("GET", "/v1/blob").download_bounded(
+            dir.path().join("ignored.bin"),
+            Some(1),
+            Some("0".repeat(64)),
+        );
+        let stream_err = test_net(unused_sock.clone())
+            .http_stream("files", bounded_req.clone())
+            .await
+            .unwrap_err();
+        assert!(
+            stream_err.to_string().contains("Download/DownloadBounded"),
+            "{stream_err}"
+        );
+        let mut sink2 = Vec::new();
+        let dl_err = test_net(unused_sock)
+            .download_into("files", bounded_req, &mut sink2, None)
+            .await
+            .unwrap_err();
+        assert!(
+            dl_err.to_string().contains("Download/DownloadBounded"),
+            "{dl_err}"
+        );
     }
 }

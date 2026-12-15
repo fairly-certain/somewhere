@@ -5,7 +5,9 @@
 //! every proxy setting and never falls back to TCP.
 
 use std::io::SeekFrom;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use http_body_util::{BodyExt, Full, Limited, StreamBody};
@@ -27,62 +29,92 @@ pub struct UnixClient;
 /// How much of an uploaded file one frame carries.
 const CHUNK: usize = 1 << 20;
 
-/// Streams an answer's body into a new file at `path`, synced before it answers: a large
-/// download never sits in memory. The file must not exist yet, and any partial file is
-/// removed if streaming, size ceiling, or SHA-256 verification fails.
+struct StageGuard {
+    path: Option<PathBuf>,
+}
+
+impl StageGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+}
+
+impl Drop for StageGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+fn staging_sibling(target: &Path) -> PathBuf {
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("download");
+    let staged_name = format!(".{name}.sw-dl-{}-{seq}.tmp", std::process::id());
+    target.with_file_name(staged_name)
+}
+
+/// Streams an answer's body into a private sibling staging file, verifies optional byte ceiling
+/// and SHA-256, syncs it, and atomically publishes it at `path` without overwriting an existing
+/// destination. Cancellation or timeout at any await point drops `StageGuard` and removes the
+/// staging file synchronously.
 async fn download_to_file(
     mut body: Incoming,
-    path: &std::path::Path,
+    path: &Path,
     max_bytes: Option<u64>,
     expected_sha256: Option<&str>,
 ) -> std::io::Result<()> {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "debt(files): a download's target file"
-    )]
-    let mut file = tokio::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-        .await?;
+    if tokio::fs::try_exists(path).await? {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "destination file already exists",
+        ));
+    }
+    let stage_path = staging_sibling(path);
+    let std_file = sw_store::durable::create_private(&stage_path)
+        .map_err(|e| std::io::Error::other(e.to_string()))?;
+    let _guard = StageGuard::new(stage_path.clone());
+    let mut file = tokio::fs::File::from_std(std_file);
     let mut hasher = expected_sha256.map(|_| Sha256::new());
     let mut written = 0u64;
-    let stream_res: std::io::Result<()> = async {
-        while let Some(frame) = body.frame().await {
-            let frame = frame.map_err(std::io::Error::other)?;
-            if let Some(data) = frame.data_ref() {
-                let next = written.saturating_add(data.len() as u64);
-                if let Some(limit) = max_bytes
-                    && next > limit
-                {
-                    return Err(std::io::Error::other(format!(
-                        "SW_BROKER_BODY_LIMIT: response body exceeded {limit} bytes"
-                    )));
-                }
-                file.write_all(data).await?;
-                if let Some(h) = hasher.as_mut() {
-                    h.update(data);
-                }
-                written = next;
-            }
-        }
-        file.flush().await?;
-        file.sync_all().await?;
-        if let (Some(want), Some(h)) = (expected_sha256, hasher) {
-            let got: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
-            if !got.eq_ignore_ascii_case(want) {
+    while let Some(frame) = body.frame().await {
+        let frame = frame.map_err(std::io::Error::other)?;
+        if let Some(data) = frame.data_ref() {
+            let next = written.saturating_add(data.len() as u64);
+            if let Some(limit) = max_bytes
+                && next > limit
+            {
                 return Err(std::io::Error::other(format!(
-                    "SW_TRANSFER_INTEGRITY: downloaded sha256 {got} did not match expected {want}"
+                    "SW_BROKER_BODY_LIMIT: response body exceeded {limit} bytes"
                 )));
             }
+            file.write_all(data).await?;
+            if let Some(h) = hasher.as_mut() {
+                h.update(data);
+            }
+            written = next;
         }
-        Ok(())
     }
-    .await;
+    file.flush().await?;
+    file.sync_all().await?;
     drop(file);
-    if let Err(err) = stream_res {
-        let _ = tokio::fs::remove_file(path).await;
-        return Err(err);
+    if let (Some(want), Some(h)) = (expected_sha256, hasher) {
+        let got: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
+        if !got.eq_ignore_ascii_case(want) {
+            return Err(std::io::Error::other(format!(
+                "SW_TRANSFER_INTEGRITY: downloaded sha256 {got} did not match expected {want}"
+            )));
+        }
+    }
+    std::fs::hard_link(&stage_path, path)?;
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let _ = sw_store::durable::sync_folder(parent);
     }
     Ok(())
 }
@@ -799,5 +831,150 @@ mod tests {
             "corrupted file must be removed on digest mismatch"
         );
         let _ = srv_bad.join();
+
+        // 4. Existing destination is refused without overwriting.
+        let sock_exist = dir.path().join("exist.sock");
+        let srv_exist = serve_once(&sock_exist, make_answer());
+        let exist_path = dir.path().join("existing.bin");
+        std::fs::write(&exist_path, b"keep-original").unwrap();
+        let err = UnixClient
+            .request(HttpRequest {
+                transfer: Transfer::DownloadBounded {
+                    path: exist_path.clone(),
+                    max_bytes: Some(8192),
+                    expected_sha256: None,
+                },
+                ..request(sock_exist, SignedDuration::from_secs(5))
+            })
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("already exists"), "{err}");
+        assert_eq!(std::fs::read(&exist_path).unwrap(), b"keep-original");
+        let _ = srv_exist.join();
+    }
+
+    #[tokio::test]
+    async fn download_timeout_and_cancellation_leave_no_partial_file_and_allow_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("retryable.bin");
+
+        // 1. Stalled server sends headers + partial body then holds open until client times out.
+        let stall_sock = dir.path().join("stall-timeout.sock");
+        let stall_listener = tokio::net::UnixListener::bind(&stall_sock).unwrap();
+        let (first_chunk_tx, first_chunk_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let mut stall_srv = tokio::task::JoinSet::new();
+        stall_srv.spawn(async move {
+            let (mut conn, _) = stall_listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = conn.read(&mut buf).await;
+            let _ = conn
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4096\r\n\r\npartial-chunk")
+                .await;
+            let _ = conn.flush().await;
+            let _ = first_chunk_tx.send(());
+            let _ = release_rx.await;
+        });
+
+        let timed_out = UnixClient
+            .request(HttpRequest {
+                transfer: Transfer::DownloadBounded {
+                    path: dest.clone(),
+                    max_bytes: Some(8192),
+                    expected_sha256: None,
+                },
+                ..request(stall_sock, SignedDuration::from_millis(80))
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(timed_out, ProcessError::Timeout { .. }),
+            "{timed_out:?}"
+        );
+        let _ = first_chunk_rx.await;
+        let _ = release_tx.send(());
+        let _ = stall_srv.join_next().await;
+        assert!(
+            !dest.exists(),
+            "timed-out download must not leave destination"
+        );
+        let leftover_staging = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|e| e.file_name().to_string_lossy().contains(".sw-dl-"));
+        assert!(
+            !leftover_staging,
+            "timed-out download must remove staging file"
+        );
+
+        // 2. Explicit future cancellation mid-body also leaves zero destination or staging files.
+        let cancel_sock = dir.path().join("cancel.sock");
+        let cancel_listener = tokio::net::UnixListener::bind(&cancel_sock).unwrap();
+        let (sent_tx, sent_rx) = tokio::sync::oneshot::channel::<()>();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        let mut cancel_srv = tokio::task::JoinSet::new();
+        cancel_srv.spawn(async move {
+            let (mut conn, _) = cancel_listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = conn.read(&mut buf).await;
+            let _ = conn
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4096\r\n\r\npartial-cancel")
+                .await;
+            let _ = conn.flush().await;
+            let _ = sent_tx.send(());
+            let _ = done_rx.await;
+        });
+        let req_fut = UnixClient.request(HttpRequest {
+            transfer: Transfer::DownloadBounded {
+                path: dest.clone(),
+                max_bytes: Some(8192),
+                expected_sha256: None,
+            },
+            ..request(cancel_sock, SignedDuration::from_secs(30))
+        });
+        tokio::pin!(req_fut);
+        tokio::select! {
+            _ = &mut req_fut => panic!("stalled server should not complete"),
+            _ = sent_rx => {
+                for _ in 0..8 {
+                    tokio::task::yield_now().await;
+                }
+            }
+        }
+        drop(done_tx);
+        let _ = cancel_srv.join_next().await;
+        assert!(
+            !dest.exists(),
+            "cancelled download must not leave destination"
+        );
+
+        // 3. Subsequent retry to the exact same destination path succeeds cleanly.
+        let ok_sock = dir.path().join("retry-ok.sock");
+        let ok_payload = b"clean-retry-payload";
+        let ok_sha: String = Sha256::digest(ok_payload)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let mut answer = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+            ok_payload.len()
+        )
+        .into_bytes();
+        answer.extend_from_slice(ok_payload);
+        let ok_srv = serve_once(&ok_sock, answer);
+        let retried = UnixClient
+            .request(HttpRequest {
+                transfer: Transfer::DownloadBounded {
+                    path: dest.clone(),
+                    max_bytes: Some(4096),
+                    expected_sha256: Some(ok_sha),
+                },
+                ..request(ok_sock, SignedDuration::from_secs(5))
+            })
+            .await
+            .unwrap();
+        assert_eq!(retried.status, 200);
+        assert_eq!(std::fs::read(&dest).unwrap(), ok_payload);
+        let _ = ok_srv.join();
     }
 }

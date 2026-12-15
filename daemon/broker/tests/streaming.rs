@@ -198,6 +198,7 @@ async fn start_upstream(cert: &Path, key: &Path, state: Arc<UpstreamState>) -> S
                         let state = state.clone();
                         async move {
                             state.requests_seen.fetch_add(1, Ordering::SeqCst);
+                            let method = request.method().clone();
                             let path = request.uri().path().to_owned();
                             let query = request.uri().query().unwrap_or_default().to_owned();
                             let mut req_len = 0u64;
@@ -242,15 +243,38 @@ async fn start_upstream(cert: &Path, key: &Path, state: Arc<UpstreamState>) -> S
                                     hyper::Response::new(body.boxed())
                                 }
                                 "/declared-big" => {
-                                    let data = Bytes::from(vec![0x42u8; 8192]);
-                                    hyper::Response::builder()
-                                        .status(200)
-                                        .header("content-length", "8192")
-                                        .body(
-                                            Full::new(data).map_err(|never| match never {}).boxed(),
-                                        )
-                                        .expect("response")
+                                    if method == hyper::Method::HEAD {
+                                        hyper::Response::builder()
+                                            .status(200)
+                                            .header("content-length", "8192")
+                                            .body(
+                                                Full::new(Bytes::new())
+                                                    .map_err(|never| match never {})
+                                                    .boxed(),
+                                            )
+                                            .expect("head response")
+                                    } else {
+                                        let data = Bytes::from(vec![0x42u8; 8192]);
+                                        hyper::Response::builder()
+                                            .status(200)
+                                            .header("content-length", "8192")
+                                            .body(
+                                                Full::new(data)
+                                                    .map_err(|never| match never {})
+                                                    .boxed(),
+                                            )
+                                            .expect("response")
+                                    }
                                 }
+                                "/not-modified-big" => hyper::Response::builder()
+                                    .status(304)
+                                    .header("content-length", "8192")
+                                    .body(
+                                        Full::new(Bytes::new())
+                                            .map_err(|never| match never {})
+                                            .boxed(),
+                                    )
+                                    .expect("304 response"),
                                 "/hold" => {
                                     let body = CountingStream {
                                         remaining: 1024,
@@ -683,7 +707,44 @@ async fn enforces_request_and_response_byte_ceilings() {
         "oversized declared upload must not hit upstream"
     );
 
-    // 2. Declared response Content-Length > max_response_bytes -> 502 SW_BROKER_BODY_LIMIT.
+    // 2. Bodyless HEAD 200 and GET 304 with oversized representation Content-Length are preserved,
+    // while GET 200 with the same oversized declared Content-Length is rejected with 502.
+    let (head_resp, _dh) = open_broker_response(
+        &rig.socket,
+        "HEAD",
+        "/capped/declared-big",
+        &[],
+        Full::new(Bytes::new()),
+    )
+    .await;
+    assert_eq!(head_resp.status(), 200);
+    assert_eq!(
+        head_resp
+            .headers()
+            .get("content-length")
+            .and_then(|v| v.to_str().ok()),
+        Some("8192")
+    );
+    let head_body = head_resp
+        .into_body()
+        .collect()
+        .await
+        .expect("head")
+        .to_bytes();
+    assert!(head_body.is_empty());
+
+    let (nm_resp, _dnm) = open_broker_response(
+        &rig.socket,
+        "GET",
+        "/capped/not-modified-big",
+        &[],
+        Full::new(Bytes::new()),
+    )
+    .await;
+    assert_eq!(nm_resp.status(), 304);
+    let nm_body = nm_resp.into_body().collect().await.expect("304").to_bytes();
+    assert!(nm_body.is_empty());
+
     let (resp, _d2) = open_broker_response(
         &rig.socket,
         "GET",
