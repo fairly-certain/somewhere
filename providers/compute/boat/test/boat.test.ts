@@ -14,8 +14,10 @@ import {
   SW_META_REAP_ACTION,
   formatEconomicsSummary,
   OutcomeUnknown,
+  ProviderFailure,
   Reason,
   Refusal,
+  NetError,
   selectPriceTier,
   type HttpResponse,
   type Net,
@@ -1340,5 +1342,68 @@ describe("provider-boat manifest and configuration", () => {
       expect(JSON.stringify(item)).not.toContain("leak_me");
       expect(JSON.stringify(item)).not.toContain("_token");
     }
+  });
+
+  test("run() surfaces oversized /commands response as SW_BROKER_BODY_LIMIT instead of SW_OUTCOME_UNKNOWN", async () => {
+    const mk = (status: number, body: unknown): HttpResponse => {
+      const raw = Buffer.from(JSON.stringify(body), "utf8");
+      return {
+        status,
+        headers: [["content-type", "application/json"]],
+        body: raw,
+        header: (n: string) => (n.toLowerCase() === "content-type" ? "application/json" : undefined),
+        text: () => raw.toString("utf8"),
+        json: <T = unknown>() => JSON.parse(raw.toString("utf8")) as T,
+      };
+    };
+    const fakeNet = {
+      async http(_d: string, req: { method: string; path: string }): Promise<HttpResponse> {
+        if (req.method === "GET" && req.path.startsWith("/sandboxes")) {
+          return mk(200, {
+            sandboxes: [
+              { id: "bx_big", name: "big-out", state: "running", generation: 1, labels: { "sw.instance": "boat-s" } },
+            ],
+          });
+        }
+        if (req.method === "POST" && req.path === "/sandboxes/bx_big/commands") {
+          throw new NetError(
+            "io",
+            "sw-broker",
+            "the answer's body exceeded the 4194304-byte limit",
+            undefined,
+            true,
+            "body_limit",
+            4 * 1024 * 1024,
+          );
+        }
+        return mk(404, {});
+      },
+    } as unknown as Net;
+
+    const app = createBoatProvider();
+    const clock = { now: () => new Date("2026-12-15T00:00:00Z"), isManual: () => true };
+    const inst = await app.spec.configure({}, { instance: "boat-s", clock, net: fakeNet });
+    const cx = {
+      attempt: { operation: "op-big", restart: 0, fence: 1 },
+      key: "k-big",
+      daemon: {},
+      capability: "machine.exec.v1",
+      signal: new AbortController().signal,
+    };
+    const output = {
+      stdout: async () => {},
+      stderr: async () => {},
+    };
+
+    let caught: unknown;
+    try {
+      await inst.run!(cx, { machine: "big-out", argv: ["base64", "30mb.bin"], timeoutMs: 30_000 }, output);
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(ProviderFailure);
+    expect((caught as ProviderFailure).reason).toBe(Reason.SW_BROKER_BODY_LIMIT);
+    expect((caught as ProviderFailure).message).toContain("4194304-byte limit");
+    expect((caught as ProviderFailure).hint).toContain("bounded chunks");
   });
 });

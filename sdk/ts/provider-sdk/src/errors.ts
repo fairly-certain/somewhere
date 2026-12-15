@@ -20,6 +20,17 @@ export const Reason = {
   SW_PROVIDER_OWNER_REVOKED: "SW_PROVIDER_OWNER_REVOKED",
   SW_EXTENSION_PROTOCOL: "SW_EXTENSION_PROTOCOL",
   SW_OUTCOME_UNKNOWN: "SW_OUTCOME_UNKNOWN",
+  SW_BROKER_BODY_LIMIT: "SW_BROKER_BODY_LIMIT",
+  SW_TRANSFER_SOURCE_CHANGED: "SW_TRANSFER_SOURCE_CHANGED",
+  SW_TRANSFER_INTEGRITY: "SW_TRANSFER_INTEGRITY",
+  SW_TRANSFER_PATH_UNSAFE: "SW_TRANSFER_PATH_UNSAFE",
+  SW_TRANSFER_CONFLICT: "SW_TRANSFER_CONFLICT",
+  SW_TRANSFER_UNSUPPORTED: "SW_TRANSFER_UNSUPPORTED",
+  SW_TRANSFER_GENERATION_CHANGED: "SW_TRANSFER_GENERATION_CHANGED",
+  SW_TRANSFER_NO_SPACE: "SW_TRANSFER_NO_SPACE",
+  SW_TRANSFER_REVOKED: "SW_TRANSFER_REVOKED",
+  SW_TRANSFER_NETWORK_FORBIDDEN: "SW_TRANSFER_NETWORK_FORBIDDEN",
+  SW_TRANSFER_RESUME_EXPIRED: "SW_TRANSFER_RESUME_EXPIRED",
 } as const;
 
 export type ProviderReason = (typeof Reason)[keyof typeof Reason];
@@ -176,9 +187,14 @@ export class ProviderFailure extends Error {
 
 export type ProviderError = Refusal | OutcomeUnknown | ProviderFailure;
 
+function isBodyLimitError(err: unknown): err is Error & { code: "body_limit"; limitBytes?: number } {
+  return err instanceof Error && (err as { code?: unknown }).code === "body_limit";
+}
+
 /**
  * Runs an async provider action, rethrowing typed provider errors (`Refusal`, `OutcomeUnknown`,
- * `ProviderFailure`) unchanged and wrapping any unexpected transport/runtime failure in
+ * `ProviderFailure`) unchanged, surfacing typed broker response-body limit errors as
+ * `SW_BROKER_BODY_LIMIT`, and wrapping any other unexpected transport/runtime failure in
  * `OutcomeUnknown(action, ...)`.
  */
 export async function orUnknown<T>(action: Action, fn: () => Promise<T>): Promise<T> {
@@ -187,6 +203,11 @@ export async function orUnknown<T>(action: Action, fn: () => Promise<T>): Promis
   } catch (err) {
     if (err instanceof Refusal || err instanceof OutcomeUnknown || err instanceof ProviderFailure) {
       throw err;
+    }
+    if (isBodyLimitError(err)) {
+      throw new ProviderFailure(Reason.SW_BROKER_BODY_LIMIT, `${action}: ${err.message}`).withHint(
+        "The provider answer exceeded the buffered broker limit; transfer large payloads in bounded chunks or over a streaming transport.",
+      );
     }
     throw new OutcomeUnknown(action, err instanceof Error ? err.message : String(err));
   }

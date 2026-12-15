@@ -83,6 +83,10 @@ export class NetError extends Error {
   readonly timeoutMs?: number;
   /** True when request bytes had already started leaving the process before the failure. */
   readonly bytesSent: boolean;
+  /** Structured transport fault subtype when known (for example `body_limit`). */
+  readonly code?: "body_limit";
+  /** Configured byte cap when `code === "body_limit"`. */
+  readonly limitBytes?: number;
 
   constructor(
     kind: "timeout" | "io" | "spawn",
@@ -90,6 +94,8 @@ export class NetError extends Error {
     message: string,
     timeoutMs?: number,
     bytesSent = false,
+    code?: "body_limit",
+    limitBytes?: number,
   ) {
     super(message);
     this.name = "NetError";
@@ -97,6 +103,8 @@ export class NetError extends Error {
     this.program = program;
     this.timeoutMs = timeoutMs;
     this.bytesSent = bytesSent;
+    this.code = code;
+    this.limitBytes = limitBytes;
   }
 }
 
@@ -239,7 +247,8 @@ export async function sendOverBrokerSocket(
           total += chunk.byteLength;
           if (total > opts.limit) {
             truncated = true;
-            req.destroy();
+            // Settle before destroying the request so a synchronous `aborted` event
+            // never masks the typed body-limit error as an opaque broker abort.
             finish(
               new NetError(
                 "io",
@@ -247,8 +256,11 @@ export async function sendOverBrokerSocket(
                 `the answer's body exceeded the ${opts.limit}-byte limit`,
                 undefined,
                 bytesSent,
+                "body_limit",
+                opts.limit,
               ),
             );
+            req.destroy();
             return;
           }
           chunks.push(chunk);
@@ -272,6 +284,7 @@ export async function sendOverBrokerSocket(
         });
 
         res.on("aborted", () => {
+          if (truncated) return;
           finish(
             new NetError(
               "io",

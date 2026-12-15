@@ -402,6 +402,7 @@ pub fn lists(vpn: bool) -> Vec<&'static [Hint]> {
         HINTS,
         sw_transport::errors::HINTS,
         sw_compute::reason::HINTS,
+        sw_compute::transfer::reason::HINTS,
         sw_family_machines::HINTS,
         sw_family_network::HINTS,
         sw_family_accounts::HINTS,

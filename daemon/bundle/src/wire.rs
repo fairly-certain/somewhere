@@ -656,12 +656,13 @@ pub fn failure(error: &ProviderError) -> RpcError {
     }
 }
 
-/// The reason a process named, when it is one of the provider reasons or the protocol's
-/// own; any other is read as `SW_PROVIDER_FAILED`, so a process cannot invent reasons that
-/// reach agents.
+/// The reason a process named, when it is one of the provider reasons, transfer reasons, or
+/// the protocol's own; any other is read as `SW_PROVIDER_FAILED`, so a process cannot invent
+/// reasons that reach agents.
 fn provider_reason(named: &str) -> Reason {
     reason::ALL
         .iter()
+        .chain(sw_compute::transfer::reason::ALL.iter())
         .chain([&PROTOCOL_REASON])
         .find(|r| r.as_str() == named)
         .cloned()
@@ -802,6 +803,31 @@ mod tests {
         let relayed = failure(&read).data.expect("a detail");
         assert_eq!(relayed.code, "refused");
         assert_eq!(relayed.reason, "SW_PROVIDER_RATE_LIMITED");
+    }
+
+    #[test]
+    fn broker_body_limit_failure_round_trips_with_typed_reason() {
+        let error = RpcError {
+            code: FAILED,
+            message: "exec: the answer's body exceeded the 4194304-byte limit".into(),
+            data: Some(Box::new(Detail {
+                code: "failed".into(),
+                reason: "SW_BROKER_BODY_LIMIT".into(),
+                message: "exec: the answer's body exceeded the 4194304-byte limit".into(),
+                ..Detail::default()
+            })),
+        };
+        let read = read_failure(&error, None, &Action::named("exec"));
+        match &read {
+            ProviderError::Failed { reason, message } => {
+                assert_eq!(*reason, sw_compute::transfer::reason::SW_BROKER_BODY_LIMIT);
+                assert!(message.contains("4194304-byte limit"));
+            }
+            other => panic!("expected ProviderError::Failed, got {other:?}"),
+        }
+        let relayed = failure(&read).data.expect("a detail");
+        assert_eq!(relayed.code, "failed");
+        assert_eq!(relayed.reason, "SW_BROKER_BODY_LIMIT");
     }
 
     #[test]

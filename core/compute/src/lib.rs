@@ -50,6 +50,7 @@ mod ready;
 mod run;
 pub mod secrets;
 mod traits;
+pub mod transfer;
 pub mod workspace_fs;
 mod workspace_fs_fallback;
 
@@ -91,6 +92,14 @@ pub use traits::{
     HostCapacity, HostCheck, HostReport, ImportedCapture, Inventory, InventoryPage, InventoryQuery,
     Lifecycle, LookupContext, OperationContext, PageCoverage, RestoreInto, TransitionReceipt,
     TransitionRequest, Verb, capture_of, resource_of,
+};
+pub use transfer::{
+    ChunkRange, DEFAULT_BROKER_BUFFERED_LIMIT_BYTES, DEFAULT_EXEC_CHUNK_BYTES,
+    EXEC_RESPONSE_ENVELOPE_RESERVE_BYTES, MIN_EXEC_CHUNK_BYTES, NetworkScope, PublishMode,
+    RejectedRoute, TransferCapabilities, TransferDirection, TransferNegotiationRequest,
+    TransferReceipt, TransferResumeBitmap, TransferRouteCandidate, TransferRouteDecision,
+    TransferRouteKind, TransferState, effective_exec_raw_chunk_bytes, negotiate_transfer_route,
+    plan_chunks,
 };
 pub use workspace_fs::{WorkspaceFs, WorkspaceFsReply};
 pub use workspace_fs_fallback::ExecutorFsFallback;
