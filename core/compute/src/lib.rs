@@ -36,6 +36,8 @@
 )]
 
 mod ansi;
+pub mod cas_sync;
+pub mod cas_sync_plan;
 mod daily_spend;
 mod deps;
 mod economics;
@@ -60,6 +62,10 @@ pub mod workspace_fs;
 mod workspace_fs_fallback;
 
 pub use ansi::strip_ansi;
+pub use cas_sync::{
+    CasSyncReport, LocalTreeSource, sync_tree_via_file_transfer, sync_tree_via_guest_cas,
+};
+pub use cas_sync_plan::{CasSyncBaseline, CasSyncPlan, check_tree_path_collisions, plan_cas_sync};
 pub use daily_spend::DailySpendTracker;
 pub use deps::{
     Clock, Deps, HttpRequest, HttpResponse, HttpStream, HttpUpgrade, ManualClock, ProcessError,

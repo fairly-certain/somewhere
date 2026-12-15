@@ -252,6 +252,9 @@ func newFSSyncCommand(options *globalOptions, daemon daemonPaths) *cobra.Command
 	var excludes []string
 	timeoutFlag := newDurationSecondsFlag(0, "")
 	var dryRun bool
+	var incremental bool
+	var conflictPolicy string
+	var allowDelete bool
 	command := &cobra.Command{
 		Use:   "sync <machine> <local-path>... <guest-dir>",
 		Short: "Upload local files and directories into a guest directory in one call; adds and replaces files, never deletes",
@@ -296,6 +299,22 @@ func newFSSyncCommand(options *globalOptions, daemon daemonPaths) *cobra.Command
 			entries, err := collectFSSyncEntries(sources, excludes)
 			if err != nil {
 				return err
+			}
+			if incremental {
+				return runIncrementalCASSync(cmd.Context(), cmd, options, daemon, casSyncRequest{
+					Machine:        machineArg,
+					Dir:            dir,
+					LocalHost:      localHostName(options.config),
+					GuestDir:       guestDir,
+					RawGuestPath:   args[len(args)-1],
+					Repo:           resolvedRepo,
+					Entries:        entries,
+					ConflictPolicy: conflictPolicy,
+					AllowDelete:    allowDelete,
+					DryRun:         dryRun,
+					TimeoutSeconds: resolveMachineCPTimeout(timeoutSeconds),
+					Start:          start,
+				})
 			}
 			archive, err := buildFSSyncArchive(entries)
 			if err != nil {
@@ -357,6 +376,9 @@ func newFSSyncCommand(options *globalOptions, daemon daemonPaths) *cobra.Command
 	command.Flags().StringArrayVar(&excludes, "exclude", nil, "Skip entries whose relative path or basename matches this glob (repeatable)")
 	command.Flags().Var(timeoutFlag, "timeout", fmt.Sprintf("Per-call guest timeout in seconds or a Go duration (e.g. 10m; 1..=%d; defaults to %d)", maxMachineCPTimeoutSeconds, defaultMachineCPTimeoutSeconds))
 	command.Flags().BoolVar(&dryRun, "dry-run", false, "Print the files and sizes that would be sent without contacting the machine")
+	command.Flags().BoolVar(&incremental, "incremental", false, "Use content-addressed incremental tree sync (skip unchanged files, transfer only changed chunks, detect 3-way conflicts)")
+	command.Flags().StringVar(&conflictPolicy, "conflict", "fail", "Conflict policy for --incremental (fail, overwrite, keep_both)")
+	command.Flags().BoolVar(&allowDelete, "delete", false, "With --incremental, safely delete guest files that matched the previous baseline and were removed locally")
 	return command
 }
 
