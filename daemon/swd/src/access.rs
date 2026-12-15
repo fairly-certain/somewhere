@@ -14,7 +14,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use serde::Deserialize;
 use serde_json::Value;
 use sw_broker::protocol::{FromBroker, ToBroker, Verdict};
 use sw_compute::{Clock, ProcessRunner};
@@ -27,99 +26,9 @@ use tokio::sync::mpsc;
 
 use crate::SwdError;
 
-/// The file beside `forge.yaml` that configures brokered access.
-pub const FILE: &str = "access.yaml";
-
-/// The socket's name in a machine's channel directory.
-pub const SOCKET: &str = "broker.sock";
-
-/// `access.yaml`.
-#[derive(Debug, Clone, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct AccessFile {
-    /// PEM certificates the broker trusts beside the system's, such as a local stand-in's;
-    /// a relative path is read from the directory access.yaml is in.
-    #[serde(default)]
-    pub roots: Option<PathBuf>,
-    /// The `forge-broker` executable; beside `forged`'s own when unset.
-    #[serde(default)]
-    pub broker: Option<PathBuf>,
-    #[serde(default)]
-    pub destinations: Vec<Destination>,
-}
-
-fn config_error(message: String) -> SwdError {
-    SwdError::Config {
-        reason: "SW_CONFIG_VALIDATION_FAILED",
-        message,
-    }
-}
-
-/// Reads `access.yaml` beside the configuration; a missing file configures nothing.
-pub fn load(config: &Path) -> Result<(AccessFile, Destinations), SwdError> {
-    let path = config.parent().unwrap_or(Path::new(".")).join(FILE);
-    let text = match std::fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Ok((AccessFile::default(), Destinations::default()));
-        }
-        Err(e) => return Err(config_error(format!("{}: {e}", path.display()))),
-    };
-    let mut file: AccessFile = if text.trim().is_empty() {
-        AccessFile::default()
-    } else {
-        serde_saphyr::from_str(&text)
-            .map_err(|e| config_error(format!("{}: {e}", path.display())))?
-    };
-    // A relative path is read from the directory access.yaml is in.
-    let dir = path.parent().unwrap_or(Path::new("."));
-    for named in [&mut file.roots, &mut file.broker].into_iter().flatten() {
-        if named.is_relative() {
-            *named = dir.join(&*named);
-        }
-    }
-    let destinations = Destinations::new(file.destinations.clone())
-        .map_err(|e| config_error(format!("{}: {e}", path.display())))?;
-    Ok((file, destinations))
-}
-
+pub use crate::access_sync::{AccessFile, ChannelDirs, FILE, SOCKET, load};
 pub use crate::contexts::ContextScopedSecrets;
 pub use crate::gcp_token::HostSecrets;
-
-/// The channel directories under `<state>/access`: one for each Operation that makes a
-/// machine, named by a digest of the instance, the machine and the Operation.
-#[derive(Debug, Clone)]
-pub struct ChannelDirs {
-    pub root: PathBuf,
-}
-
-impl sw_family_machines::Channels for ChannelDirs {
-    fn directory(
-        &self,
-        instance: &sw_compute::InstanceId,
-        machine: &str,
-        operation: sw_kernel::OperationId,
-    ) -> Result<String, String> {
-        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-        let digest = sw_digest::digest::<sw_digest::Payload>(
-            &serde_json::json!({"instance": instance.as_str(), "machine": machine, "operation": operation.to_string()})
-                .to_string(),
-        )
-        .map_err(|e| e.to_string())?
-        .to_string();
-        let hex = digest.trim_start_matches("sha256:");
-        let dir = self.root.join(&hex[..hex.len().min(16)]);
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o755)
-            .create(&dir)
-            .map_err(|e| format!("{}: {e}", dir.display()))?;
-        // The root may have been made by a umask that hides it from the engine.
-        std::fs::set_permissions(&self.root, std::fs::Permissions::from_mode(0o755))
-            .map_err(|e| format!("{}: {e}", self.root.display()))?;
-        Ok(dir.display().to_string())
-    }
-}
 
 /// Whether `forge-broker` runs and answers, as the daemon's readiness step reads it.
 #[derive(Debug, Clone, Default)]

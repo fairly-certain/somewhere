@@ -6,17 +6,14 @@
 //! client asks the daemon to make as [`WireHttp`]. Bytes travel as base64 in parts of at most
 //! [`PART`] raw bytes, so a part and its envelope fit a frame with room to spare.
 
-use std::path::PathBuf;
-
 use base64::Engine as _;
 use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::Digest as _;
 use sw_compute::{
-    Action, AllocationRequest, AttemptKey, CaptureRequest, HttpRequest, LookupContext,
-    OperationContext, ProcessError, ProviderError, ProviderRefusal, RunRequest, TransitionRequest,
-    Verb, reason,
+    Action, AllocationRequest, AttemptKey, CaptureRequest, LookupContext, OperationContext,
+    ProviderError, ProviderRefusal, RunRequest, TransitionRequest, Verb, reason,
 };
 use sw_kernel_types::{
     AbsenceBasis, Attempt, CapabilityName, DaemonIdentity, Disposition, Observation, OperationId,
@@ -24,6 +21,7 @@ use sw_kernel_types::{
 };
 
 use crate::frame::{Detail, FAILED, RpcError};
+pub use crate::wire_http::{WireHttp, WireHttpAnswer, WireProcessError, WireTransfer};
 
 /// The protocol a provider bundle speaks.
 pub const PROTOCOL: i64 = 2;
@@ -477,147 +475,6 @@ pub enum WireRan {
     Ran { exit: i32, truncated: bool },
     NotRunning { state: sw_compute::MachineState },
     Attach(sw_compute::TtyAttach),
-}
-
-/// Where an exchange's bodies come from and go, by transfer handle, never by path.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case", deny_unknown_fields)]
-pub enum WireTransfer {
-    #[default]
-    InMemory,
-    Upload(String),
-    Download(String),
-    UploadRange {
-        handle: String,
-        offset: u64,
-        len: u64,
-    },
-    DownloadBounded {
-        handle: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        max_bytes: Option<u64>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        expected_sha256: Option<String>,
-    },
-}
-
-/// One exchange the process asks the daemon to make.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct WireHttp {
-    pub socket: PathBuf,
-    pub method: String,
-    pub path: String,
-    #[serde(default)]
-    pub headers: Vec<(String, String)>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub body: Option<Bytes>,
-    pub timeout_ms: i64,
-    pub limit: u64,
-    #[serde(default)]
-    pub transfer: WireTransfer,
-}
-
-impl WireHttp {
-    /// The wire form of `request`. A transfer's path is its handle, as the kind was given it.
-    pub fn of(request: &HttpRequest) -> Self {
-        let handle = |p: &PathBuf| p.display().to_string();
-        Self {
-            socket: request.socket.clone(),
-            method: request.method.clone(),
-            path: request.path.clone(),
-            headers: request.headers.clone(),
-            body: request.body.clone().map(Bytes),
-            timeout_ms: i64::try_from(request.timeout.as_millis()).unwrap_or(i64::MAX),
-            limit: u64::try_from(request.limit).unwrap_or(u64::MAX),
-            transfer: match &request.transfer {
-                sw_compute::Transfer::InMemory => WireTransfer::InMemory,
-                sw_compute::Transfer::Upload(p) => WireTransfer::Upload(handle(p)),
-                sw_compute::Transfer::Download(p) => WireTransfer::Download(handle(p)),
-                sw_compute::Transfer::UploadRange { path, offset, len } => {
-                    WireTransfer::UploadRange {
-                        handle: handle(path),
-                        offset: *offset,
-                        len: *len,
-                    }
-                }
-                sw_compute::Transfer::DownloadBounded {
-                    path,
-                    max_bytes,
-                    expected_sha256,
-                } => WireTransfer::DownloadBounded {
-                    handle: handle(path),
-                    max_bytes: *max_bytes,
-                    expected_sha256: expected_sha256.clone(),
-                },
-            },
-        }
-    }
-
-    pub fn timeout(&self) -> SignedDuration {
-        SignedDuration::from_millis(self.timeout_ms)
-    }
-}
-
-/// How the daemon answered an exchange: the engine's answer, its first part inline and a
-/// handle for the rest of a longer body, or why no answer came.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case", deny_unknown_fields)]
-pub enum WireHttpAnswer {
-    Answered {
-        status: u16,
-        headers: Vec<(String, String)>,
-        body: Bytes,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        rest: Option<String>,
-    },
-    Unanswered(WireProcessError),
-}
-
-/// A [`ProcessError`] on the wire.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum WireProcessError {
-    Spawn { program: String, message: String },
-    Timeout { program: String, timeout_ms: i64 },
-    Io { program: String, message: String },
-}
-
-impl From<&ProcessError> for WireProcessError {
-    fn from(error: &ProcessError) -> Self {
-        match error {
-            ProcessError::Spawn { program, message } => WireProcessError::Spawn {
-                program: program.clone(),
-                message: message.clone(),
-            },
-            ProcessError::Timeout { program, timeout } => WireProcessError::Timeout {
-                program: program.clone(),
-                timeout_ms: i64::try_from(timeout.as_millis()).unwrap_or(i64::MAX),
-            },
-            ProcessError::Io { program, message } => WireProcessError::Io {
-                program: program.clone(),
-                message: message.clone(),
-            },
-        }
-    }
-}
-
-impl From<WireProcessError> for ProcessError {
-    fn from(error: WireProcessError) -> Self {
-        match error {
-            WireProcessError::Spawn { program, message } => {
-                ProcessError::Spawn { program, message }
-            }
-            WireProcessError::Timeout {
-                program,
-                timeout_ms,
-            } => ProcessError::Timeout {
-                program,
-                timeout: SignedDuration::from_millis(timeout_ms),
-            },
-            WireProcessError::Io { program, message } => ProcessError::Io { program, message },
-        }
-    }
 }
 
 /// One more part of a long body.

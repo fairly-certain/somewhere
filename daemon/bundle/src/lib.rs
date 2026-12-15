@@ -61,6 +61,7 @@ pub mod text;
 pub mod ticket_role;
 pub mod vpn_pack_role;
 pub mod wire;
+mod wire_http;
 
 pub use availability::{AvailabilityHandle, BundleAvailability, MAX_LINK_WAITERS};
 pub use refuse::Refuser;

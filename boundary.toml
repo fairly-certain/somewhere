@@ -269,7 +269,7 @@ slack = 25
 "core/kernel/src/kernel.rs" = { limit = 3360, reason = "extracted composite child drive to kernel/composite_drive.rs, OperationIntent delivery to kernel/delivery.rs, and read-only queries to kernel/queries.rs" }
 "core/kernel/src/pipeline.rs" = { limit = 1320, reason = "extracted argument compaction and artifact hydration to pipeline/arguments.rs (Wave 1 Commit 0)" }
 "core/policy/src/lib.rs" = { limit = 819, reason = "moved from core/kernel/src/policy/mod.rs (804) plus crate-root extra_lints attributes" }
-"daemon/bundle/src/remote.rs" = { limit = 1101, reason = "extracted RunOutput to remote_output.rs and Executor impl to remote_stdin.rs" }
+"daemon/bundle/src/remote.rs" = { limit = 1073, reason = "extracted RunOutput to remote_output.rs, Executor impl to remote_stdin.rs, and transfer handle resolution to remote_exchange.rs" }
 "daemon/extensions/src/host.rs" = { limit = 789, reason = "over 600 when the ratchet began" }
 "daemon/extensions/src/modules.rs" = { limit = 945, reason = "extracted Invoke, declarations, and submit helpers into modules_invoke.rs, modules_decl.rs, and modules_submit.rs" }
 "daemon/federation/src/proxy.rs" = { limit = 980, reason = "over 600 when the ratchet began" }
