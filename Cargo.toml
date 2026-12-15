@@ -114,7 +114,7 @@ tempfile = "=3.27.0" # real store files in tests, so a reopen is a real close an
 thiserror = "=2.0.21" # typed library errors
 tokio-rustls = { version = "=0.26.6", default-features = false, features = ["aws_lc_rs", "tls12"] } # forge-federation: the tailnet listener's TLS handshakes on tokio; already in the graph through reqwest
 tokio = { version = "=1.53.3", default-features = false } # the runtime, on the 1.53 long-term support line; forge-core's driver host side, forge-transport and forged, never the kernel or the shared crates; each member names its features
-toml = "=1.1.8" # forge-boundary reads boundary.toml and the member manifests
+toml = "=1.2.3" # forge-boundary reads boundary.toml and the member manifests
 tracing = "=0.1.44" # the logging facade; only binaries install a subscriber
 tracing-subscriber = { version = "=0.3.23", default-features = false, features = ["fmt", "std"] } # forged.log, levelled and timestamped; only forged installs a subscriber
 typify = { version = "=0.8.0", default-features = false } # forge-contract-gen: Rust types from the contract's JSON Schema; never linked into the daemon
