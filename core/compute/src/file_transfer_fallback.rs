@@ -1,8 +1,9 @@
 //! Universal [`FileTransfer`] fallback over any [`Executor`].
 //!
-//! Uses only POSIX `sh`, `dd`, `base64`, `sha256sum`/`shasum`/`openssl`, `stat`/`wc`, `chmod`,
-//! `mv`, and `rm` so every exec-capable provider supports bounded-range downloads, chunked
-//! staged uploads, SHA-256 verification, and symlink-safe atomic publication.
+//! Uses only POSIX `sh`, `dd`, `base64`, `sha256sum`/`shasum`/`openssl`, `stat`/`wc`, `mktemp`,
+//! `chmod`, `mv`, `rm`, and `sync` so every exec-capable provider supports bounded-range
+//! downloads, destination-bound exclusive staged uploads, SHA-256 verification, and symlink-safe
+//! atomic publication.
 
 use std::sync::Arc;
 
@@ -16,10 +17,23 @@ use crate::file_transfer::{
     TransferStatRequest, normalize_sha256_hex, sha256_hex, validate_stage_id,
     validate_transfer_mode, validate_transfer_path,
 };
+use crate::file_transfer_fallback_scripts::{
+    abort_staged_script, bound_stage_tag, commit_staged_script, decode_base64_std,
+    download_range_script, encode_base64_std, shell_operand_path, stage_write_script, stat_script,
+};
 use crate::identity::{Action, MachineState};
 use crate::run::{ExecChunk, RunReply, RunRequest};
 use crate::traits::{Executor, OperationContext};
 use crate::transfer::{DEFAULT_EXEC_CHUNK_BYTES, TransferCapabilities, reason as transfer_reason};
+
+/// Maximum stderr bytes retained from a fallback helper command (4 KiB).
+const MAX_STDERR_BYTES: usize = 4096;
+
+/// Maximum control stdout bytes for non-download operations (stat, stage, commit, abort).
+const MAX_CONTROL_STDOUT_BYTES: usize = 4096;
+
+/// Maximum sanitized diagnostic snippet length included in error messages.
+const MAX_DIAG_CHARS: usize = 200;
 
 /// Serves [`FileTransfer`] over any instance's [`Executor`].
 #[derive(Clone)]
@@ -50,6 +64,13 @@ impl ExecutorTransferFallback {
         self
     }
 
+    fn max_download_stdout_bytes(&self) -> usize {
+        let encoded = (self.max_chunk_bytes as usize)
+            .div_ceil(3)
+            .saturating_mul(4);
+        encoded.saturating_add(4096)
+    }
+
     async fn run_script(
         &self,
         op: &OperationContext,
@@ -57,8 +78,9 @@ impl ExecutorTransferFallback {
         script: &str,
         args: Vec<String>,
         stdin: Option<Vec<u8>>,
+        max_stdout_bytes: usize,
     ) -> Result<Result<(i32, Vec<u8>, Vec<u8>), MachineState>, ProviderError> {
-        let mut argv = Vec::with_capacity(3 + args.len());
+        let mut argv = Vec::with_capacity(4 + args.len());
         argv.push("sh".to_owned());
         argv.push("-c".to_owned());
         argv.push(script.to_owned());
@@ -75,14 +97,33 @@ impl ExecutorTransferFallback {
         };
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
-        let mut status = 0;
+        let mut exit_code: Option<i32> = None;
         let mut truncated = false;
         while let Some(chunk) = session.stream.next().await {
             match chunk? {
-                ExecChunk::Stdout(bytes) => stdout.extend_from_slice(&bytes),
-                ExecChunk::Stderr(bytes) => stderr.extend_from_slice(&bytes),
+                ExecChunk::Stdout(bytes) => {
+                    if stdout.len().saturating_add(bytes.len()) > max_stdout_bytes {
+                        return Err(ProviderRefusal::new(
+                            transfer_reason::SW_BROKER_BODY_LIMIT,
+                            format!(
+                                "transfer fallback stdout exceeded bound of {max_stdout_bytes} bytes"
+                            ),
+                        )
+                        .action(Action::EXEC)
+                        .resource(machine)
+                        .into());
+                    }
+                    stdout.extend_from_slice(&bytes);
+                }
+                ExecChunk::Stderr(bytes) => {
+                    let rem = MAX_STDERR_BYTES.saturating_sub(stderr.len());
+                    if rem > 0 {
+                        let take = bytes.len().min(rem);
+                        stderr.extend_from_slice(&bytes[..take]);
+                    }
+                }
                 ExecChunk::Truncated => truncated = true,
-                ExecChunk::Exit(code) => status = code,
+                ExecChunk::Exit(code) => exit_code = Some(code),
             }
         }
         if truncated {
@@ -94,139 +135,31 @@ impl ExecutorTransferFallback {
             .resource(machine)
             .into());
         }
+        let Some(status) = exit_code else {
+            return Err(ProviderError::Failed {
+                reason: reason::SW_PROVIDER_FAILED,
+                message: "transfer fallback command stream ended without an exit status".into(),
+            });
+        };
         Ok(Ok((status, stdout, stderr)))
     }
 }
 
-/// POSIX helper that checks every path component of `$1` (absolute or relative to `$PWD`) for
-/// symlinks. Exits 77 if any component is a symlink.
-const CHECK_NO_LINKS: &str = concat!(
-    "check_no_links(){ ",
-    "p=$1; ",
-    "case \"$p\" in ",
-    "/*) acc=''; rest=${p#/};; ",
-    "*) acc='.'; rest=$p;; ",
-    "esac; ",
-    "while [ -n \"$rest\" ]; do ",
-    "case \"$rest\" in */*) seg=${rest%%/*}; rest=${rest#*/};; *) seg=$rest; rest='';; esac; ",
-    "[ -z \"$seg\" ] || [ \"$seg\" = '.' ] && continue; ",
-    "if [ -z \"$acc\" ]; then acc=\"/$seg\"; else acc=\"$acc/$seg\"; fi; ",
-    "[ -L \"$acc\" ] && return 1; ",
-    "done; return 0; }; ",
-    "check_parent_links(){ case \"$1\" in */*) check_no_links \"${1%/*}\";; *) return 0;; esac; }; ",
-    "hash_file(){ ",
-    "if command -v sha256sum >/dev/null 2>&1; then sha256sum -- \"$1\" | awk '{print $1}'; ",
-    "elif command -v shasum >/dev/null 2>&1; then shasum -a 256 -- \"$1\" | awk '{print $1}'; ",
-    "else openssl dgst -sha256 \"$1\" | awk '{print $NF}'; fi; }; ",
-    "file_mode(){ ",
-    "stat -c '%a' -- \"$1\" 2>/dev/null || stat -f '%Lp' -- \"$1\" 2>/dev/null || printf '600'; }; ",
-    "stage_path(){ ",
-    "p=$1; id=$2; ",
-    "case \"$p\" in ",
-    "/*) d=${p%/*}; [ -z \"$d\" ] && d='/'; printf '%s/.sw-stage-%s.tmp' \"$d\" \"$id\";; ",
-    "*/*) printf '%s/.sw-stage-%s.tmp' \"${p%/*}\" \"$id\";; ",
-    "*) printf '.sw-stage-%s.tmp' \"$id\";; ",
-    "esac; }; "
-);
-
-const STAT_SCRIPT: &str = concat!(
-    "set -e; ",
-    "check_no_links(){ ",
-    "p=$1; case \"$p\" in /*) acc=''; rest=${p#/};; *) acc='.'; rest=$p;; esac; ",
-    "while [ -n \"$rest\" ]; do ",
-    "case \"$rest\" in */*) seg=${rest%%/*}; rest=${rest#*/};; *) seg=$rest; rest='';; esac; ",
-    "[ -z \"$seg\" ] || [ \"$seg\" = '.' ] && continue; ",
-    "if [ -z \"$acc\" ]; then acc=\"/$seg\"; else acc=\"$acc/$seg\"; fi; ",
-    "[ -L \"$acc\" ] && return 1; ",
-    "done; return 0; }; ",
-    "hash_file(){ ",
-    "if command -v sha256sum >/dev/null 2>&1; then sha256sum -- \"$1\" | awk '{print $1}'; ",
-    "elif command -v shasum >/dev/null 2>&1; then shasum -a 256 -- \"$1\" | awk '{print $1}'; ",
-    "else openssl dgst -sha256 \"$1\" | awk '{print $NF}'; fi; }; ",
-    "file_mode(){ stat -c '%a' -- \"$1\" 2>/dev/null || stat -f '%Lp' -- \"$1\" 2>/dev/null || printf '600'; }; ",
-    "p=$1; ",
-    "check_no_links \"$p\" || exit 77; ",
-    "if [ ! -e \"$p\" ]; then printf 'absent\\n'; exit 0; fi; ",
-    "if [ -d \"$p\" ]; then printf 'dir\\t0\\t\\t%s\\n' \"$(file_mode \"$p\")\"; exit 0; fi; ",
-    "if [ ! -f \"$p\" ]; then printf 'other\\t0\\t\\t0\\n'; exit 0; fi; ",
-    "sz=$(wc -c < \"$p\" | tr -d '[:space:]'); ",
-    "h=$(hash_file \"$p\"); ",
-    "m=$(file_mode \"$p\"); ",
-    "printf 'reg\\t%s\\t%s\\t%s\\n' \"$sz\" \"$h\" \"$m\";"
-);
-
-const DOWNLOAD_RANGE_SCRIPT: &str = concat!(
-    "set -e; ",
-    "check_no_links(){ ",
-    "p=$1; case \"$p\" in /*) acc=''; rest=${p#/};; *) acc='.'; rest=$p;; esac; ",
-    "while [ -n \"$rest\" ]; do ",
-    "case \"$rest\" in */*) seg=${rest%%/*}; rest=${rest#*/};; *) seg=$rest; rest='';; esac; ",
-    "[ -z \"$seg\" ] || [ \"$seg\" = '.' ] && continue; ",
-    "if [ -z \"$acc\" ]; then acc=\"/$seg\"; else acc=\"$acc/$seg\"; fi; ",
-    "[ -L \"$acc\" ] && return 1; ",
-    "done; return 0; }; ",
-    "p=$1; off=$2; len=$3; ",
-    "check_no_links \"$p\" || exit 77; ",
-    "if [ ! -e \"$p\" ]; then exit 74; fi; ",
-    "if [ ! -f \"$p\" ]; then exit 77; fi; ",
-    "sz=$(wc -c < \"$p\" | tr -d '[:space:]'); ",
-    "printf '%s\\n' \"$sz\"; ",
-    "if [ \"$off\" -lt \"$sz\" ] && [ \"$len\" -gt 0 ]; then ",
-    "dd if=\"$p\" bs=1 skip=\"$off\" count=\"$len\" 2>/dev/null | base64 | tr -d '\\r\\n'; ",
-    "fi;"
-);
-
-fn stage_write_script() -> String {
-    format!(
-        "set -e; umask 077; {CHECK_NO_LINKS} \
-         p=$1; id=$2; off=$3; \
-         check_parent_links \"$p\" || exit 77; \
-         case \"$p\" in */*) d=${{p%/*}}; [ -n \"$d\" ] && mkdir -p -- \"$d\";; esac; \
-         check_parent_links \"$p\" || exit 77; \
-         st=$(stage_path \"$p\" \"$id\"); \
-         [ -L \"$st\" ] && exit 77; \
-         if [ \"$off\" -eq 0 ]; then \
-           : > \"$st\"; chmod 600 -- \"$st\"; \
-         else \
-           [ -f \"$st\" ] || exit 75; \
-           cur=$(wc -c < \"$st\" | tr -d '[:space:]'); \
-           [ \"$cur\" -eq \"$off\" ] || exit 75; \
-         fi; \
-         base64 -d >> \"$st\" || base64 -D >> \"$st\"; \
-         chmod 600 -- \"$st\";"
-    )
-}
-
-fn commit_staged_script() -> String {
-    format!(
-        "set -e; umask 077; {CHECK_NO_LINKS} \
-         p=$1; id=$2; want_sz=$3; want_sha=$4; mode=$5; \
-         check_parent_links \"$p\" || exit 77; \
-         st=$(stage_path \"$p\" \"$id\"); \
-         if [ ! -f \"$st\" ] || [ -L \"$st\" ]; then exit 74; fi; \
-         if [ -L \"$p\" ] || ( [ -e \"$p\" ] && [ ! -f \"$p\" ] ); then rm -f -- \"$st\"; exit 77; fi; \
-         got_sz=$(wc -c < \"$st\" | tr -d '[:space:]'); \
-         if [ \"$got_sz\" -ne \"$want_sz\" ]; then rm -f -- \"$st\"; exit 76; fi; \
-         got_sha=$(hash_file \"$st\" | tr 'A-F' 'a-f'); \
-         if [ \"$got_sha\" != \"$want_sha\" ]; then rm -f -- \"$st\"; exit 76; fi; \
-         chmod \"$mode\" -- \"$st\"; \
-         mv -f -- \"$st\" \"$p\"; \
-         printf '%s\\t%s\\n' \"$got_sz\" \"$got_sha\";"
-    )
-}
-
-fn abort_staged_script() -> String {
-    format!(
-        "set -e; {CHECK_NO_LINKS} \
-         p=$1; id=$2; \
-         check_parent_links \"$p\" || exit 0; \
-         st=$(stage_path \"$p\" \"$id\"); \
-         [ ! -L \"$st\" ] && rm -f -- \"$st\" || true;"
-    )
+fn sanitize_diag(raw: &[u8]) -> String {
+    let mut out = String::new();
+    for ch in String::from_utf8_lossy(raw).chars() {
+        if out.len() >= MAX_DIAG_CHARS {
+            break;
+        }
+        if ch.is_ascii_graphic() || ch == ' ' {
+            out.push(ch);
+        }
+    }
+    out.trim().to_owned()
 }
 
 fn map_exit_error(machine: &str, path: &str, code: i32, stderr: &[u8]) -> ProviderError {
-    let detail = String::from_utf8_lossy(stderr).trim().to_owned();
+    let detail = sanitize_diag(stderr);
     let msg = |base: &str| {
         if detail.is_empty() {
             format!("{base} ({path})")
@@ -256,6 +189,20 @@ fn map_exit_error(machine: &str, path: &str, code: i32, stderr: &[u8]) -> Provid
         .action(Action::EXEC)
         .resource(machine)
         .into(),
+        79 => ProviderRefusal::new(
+            transfer_reason::SW_TRANSFER_CONFLICT,
+            msg("staging slot already exists for this stage_id and destination"),
+        )
+        .action(Action::EXEC)
+        .resource(machine)
+        .into(),
+        80 => ProviderRefusal::new(
+            transfer_reason::SW_TRANSFER_UNSUPPORTED,
+            msg("required POSIX transfer utility is unavailable in guest"),
+        )
+        .action(Action::EXEC)
+        .resource(machine)
+        .into(),
         _ => ProviderError::Failed {
             reason: reason::SW_PROVIDER_FAILED,
             message: msg(&format!("transfer fallback command exited {code}")),
@@ -263,62 +210,11 @@ fn map_exit_error(machine: &str, path: &str, code: i32, stderr: &[u8]) -> Provid
     }
 }
 
-fn decode_base64_std(text: &str) -> Option<Vec<u8>> {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let clean: Vec<u8> = text.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
-    if clean.is_empty() {
-        return Some(Vec::new());
-    }
-    if !clean.len().is_multiple_of(4) {
-        return None;
-    }
-    let mut out = Vec::with_capacity(clean.len() / 4 * 3);
-    for (idx, quad) in clean.chunks(4).enumerate() {
-        let last = idx + 1 == clean.len() / 4;
-        let pad = quad.iter().rev().take_while(|b| **b == b'=').count();
-        if pad > 2 || (pad > 0 && !last) {
-            return None;
-        }
-        let mut n = 0u32;
-        for (i, b) in quad.iter().enumerate() {
-            let v = if i >= 4 - pad {
-                0
-            } else {
-                ALPHABET.iter().position(|a| a == b)? as u32
-            };
-            n = (n << 6) | v;
-        }
-        let decoded = [(n >> 16) as u8, (n >> 8) as u8, n as u8];
-        out.extend_from_slice(&decoded[..3 - pad]);
-    }
-    Some(out)
-}
-
-fn encode_base64_std(data: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
-    for chunk in data.chunks(3) {
-        let b = [
-            chunk.first().copied().unwrap_or(0),
-            chunk.get(1).copied().unwrap_or(0),
-            chunk.get(2).copied().unwrap_or(0),
-        ];
-        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
-        for i in 0..4 {
-            if i <= chunk.len() {
-                out.push(char::from(ALPHABET[((n >> (18 - 6 * i)) & 63) as usize]));
-            } else {
-                out.push('=');
-            }
-        }
-    }
-    out
-}
-
 impl FileTransfer for ExecutorTransferFallback {
     fn capabilities(&self) -> TransferCapabilities {
         let mut caps = TransferCapabilities::bounded_exec_baseline(4);
         caps.max_request_bytes = self.max_chunk_bytes;
+        caps.durable_resume = false;
         caps
     }
 
@@ -329,8 +225,17 @@ impl FileTransfer for ExecutorTransferFallback {
     ) -> TransferFuture<'a, TransferStatReply> {
         Box::pin(async move {
             let clean = validate_transfer_path(&request.path, &request.machine)?;
+            let operand = shell_operand_path(&clean);
+            let script = stat_script();
             let ran = match self
-                .run_script(op, &request.machine, STAT_SCRIPT, vec![clean.clone()], None)
+                .run_script(
+                    op,
+                    &request.machine,
+                    &script,
+                    vec![operand],
+                    None,
+                    MAX_CONTROL_STDOUT_BYTES,
+                )
                 .await?
             {
                 Ok(out) => out,
@@ -355,7 +260,7 @@ impl FileTransfer for ExecutorTransferFallback {
             if parts.len() != 4 {
                 return Err(ProviderError::Failed {
                     reason: reason::SW_PROVIDER_READ_FAILED,
-                    message: format!("malformed transfer stat output for {clean:?}: {line:?}"),
+                    message: format!("malformed transfer stat output for {clean:?}"),
                 });
             }
             let kind = match parts[0] {
@@ -392,18 +297,17 @@ impl FileTransfer for ExecutorTransferFallback {
     ) -> TransferFuture<'a, DownloadRangeReply> {
         Box::pin(async move {
             let clean = validate_transfer_path(&request.path, &request.machine)?;
+            let operand = shell_operand_path(&clean);
             let bounded_len = request.length.min(self.max_chunk_bytes);
+            let script = download_range_script();
             let ran = match self
                 .run_script(
                     op,
                     &request.machine,
-                    DOWNLOAD_RANGE_SCRIPT,
-                    vec![
-                        clean.clone(),
-                        request.offset.to_string(),
-                        bounded_len.to_string(),
-                    ],
+                    &script,
+                    vec![operand, request.offset.to_string(), bounded_len.to_string()],
                     None,
+                    self.max_download_stdout_bytes(),
                 )
                 .await?
             {
@@ -469,8 +373,10 @@ impl FileTransfer for ExecutorTransferFallback {
                 .into());
             }
             let chunk_sha256 = sha256_hex(&request.data);
-            let bytes_written = request.data.len() as u64;
+            let expected_len = request.data.len() as u64;
             let encoded = encode_base64_std(&request.data).into_bytes();
+            let operand = shell_operand_path(&clean);
+            let tag = bound_stage_tag(stage_id, &clean);
             let script = stage_write_script();
             let ran = match self
                 .run_script(
@@ -478,23 +384,39 @@ impl FileTransfer for ExecutorTransferFallback {
                     &request.machine,
                     &script,
                     vec![
-                        clean.clone(),
-                        stage_id.to_owned(),
+                        operand,
+                        tag,
                         request.offset.to_string(),
+                        expected_len.to_string(),
+                        chunk_sha256.clone(),
                     ],
                     Some(encoded),
+                    MAX_CONTROL_STDOUT_BYTES,
                 )
                 .await?
             {
                 Ok(out) => out,
                 Err(state) => return Ok(FileTransferReply::NotRunning(state)),
             };
-            let (status, _stdout, stderr) = ran;
+            let (status, stdout, stderr) = ran;
             if status != 0 {
                 return Err(map_exit_error(&request.machine, &clean, status, &stderr));
             }
+            let line = String::from_utf8_lossy(&stdout);
+            let mut cols = line.trim().split('\t');
+            let ack_len = cols.next().and_then(|s| s.parse::<u64>().ok());
+            let ack_sha = cols.next().map(str::trim);
+            if ack_len != Some(expected_len) || ack_sha != Some(chunk_sha256.as_str()) {
+                return Err(ProviderRefusal::new(
+                    transfer_reason::SW_TRANSFER_INTEGRITY,
+                    format!("guest staged write receipt mismatch for {clean:?}"),
+                )
+                .action(Action::EXEC)
+                .resource(&request.machine)
+                .into());
+            }
             Ok(FileTransferReply::Ok(StageWriteReply {
-                bytes_written,
+                bytes_written: expected_len,
                 chunk_sha256,
             }))
         })
@@ -510,6 +432,8 @@ impl FileTransfer for ExecutorTransferFallback {
             let stage_id = validate_stage_id(&request.stage_id, &request.machine)?;
             let expected_sha = normalize_sha256_hex(&request.expected_sha256, &request.machine)?;
             let mode = validate_transfer_mode(request.mode, &request.machine)?;
+            let operand = shell_operand_path(&clean);
+            let tag = bound_stage_tag(stage_id, &clean);
             let script = commit_staged_script();
             let ran = match self
                 .run_script(
@@ -517,22 +441,36 @@ impl FileTransfer for ExecutorTransferFallback {
                     &request.machine,
                     &script,
                     vec![
-                        clean.clone(),
-                        stage_id.to_owned(),
+                        operand,
+                        tag,
                         request.expected_size.to_string(),
                         expected_sha.clone(),
                         format!("{mode:04o}"),
                     ],
                     None,
+                    MAX_CONTROL_STDOUT_BYTES,
                 )
                 .await?
             {
                 Ok(out) => out,
                 Err(state) => return Ok(FileTransferReply::NotRunning(state)),
             };
-            let (status, _stdout, stderr) = ran;
+            let (status, stdout, stderr) = ran;
             if status != 0 {
                 return Err(map_exit_error(&request.machine, &clean, status, &stderr));
+            }
+            let line = String::from_utf8_lossy(&stdout);
+            let mut cols = line.trim().split('\t');
+            let ack_sz = cols.next().and_then(|s| s.parse::<u64>().ok());
+            let ack_sha = cols.next().map(str::trim);
+            if ack_sz != Some(request.expected_size) || ack_sha != Some(expected_sha.as_str()) {
+                return Err(ProviderRefusal::new(
+                    transfer_reason::SW_TRANSFER_INTEGRITY,
+                    format!("guest commit receipt mismatch for {clean:?}"),
+                )
+                .action(Action::EXEC)
+                .resource(&request.machine)
+                .into());
             }
             Ok(FileTransferReply::Ok(CommitStagedReply {
                 size: request.expected_size,
@@ -550,14 +488,17 @@ impl FileTransfer for ExecutorTransferFallback {
         Box::pin(async move {
             let clean = validate_transfer_path(&request.path, &request.machine)?;
             let stage_id = validate_stage_id(&request.stage_id, &request.machine)?;
+            let operand = shell_operand_path(&clean);
+            let tag = bound_stage_tag(stage_id, &clean);
             let script = abort_staged_script();
             let ran = match self
                 .run_script(
                     op,
                     &request.machine,
                     &script,
-                    vec![clean.clone(), stage_id.to_owned()],
+                    vec![operand, tag],
                     None,
+                    MAX_CONTROL_STDOUT_BYTES,
                 )
                 .await?
             {
@@ -570,5 +511,278 @@ impl FileTransfer for ExecutorTransferFallback {
             }
             Ok(FileTransferReply::Ok(()))
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::process::Stdio;
+    use std::sync::Arc;
+
+    use sw_kernel_types::{
+        CapabilityName, DaemonId, DaemonIdentity, Disposition, EffectFuture, Observation,
+        OperationId, RestartCount,
+    };
+
+    use super::*;
+    use crate::file_transfer::download_file_streaming;
+    use crate::run::ExecSession;
+    use crate::traits::LookupContext;
+
+    fn test_op() -> OperationContext {
+        OperationContext::new(
+            sw_kernel_types::faults::attempt(
+                OperationId::from_parts(jiff::Timestamp::UNIX_EPOCH, 1),
+                RestartCount::ZERO,
+                1,
+            ),
+            DaemonIdentity::alone(DaemonId::from_parts(jiff::Timestamp::UNIX_EPOCH, 1)),
+            CapabilityName::new("machine.exec.v1").expect("cap"),
+            None,
+        )
+    }
+
+    fn block_on<F: std::future::Future>(fut: F) -> F::Output {
+        let mut fut = std::pin::pin!(fut);
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        loop {
+            if let std::task::Poll::Ready(out) = fut.as_mut().poll(&mut cx) {
+                return out;
+            }
+        }
+    }
+
+    struct LocalShExec(PathBuf);
+    impl Executor for LocalShExec {
+        fn run<'a>(
+            &'a self,
+            _op: &'a OperationContext,
+            request: RunRequest,
+        ) -> EffectFuture<'a, Result<RunReply, ProviderError>> {
+            Box::pin(async move {
+                let mut cmd = std::process::Command::new(&request.argv[0]);
+                cmd.args(&request.argv[1..])
+                    .current_dir(&self.0)
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped());
+                let mut child = cmd.spawn().expect("spawn sh");
+                if let Some(input) = request.stdin {
+                    use std::io::Write as _;
+                    if let Some(mut s) = child.stdin.take() {
+                        s.write_all(&input).expect("stdin");
+                    }
+                }
+                let out = child.wait_with_output().expect("wait");
+                let mut chunks = Vec::new();
+                if !out.stdout.is_empty() {
+                    chunks.push(ExecChunk::Stdout(out.stdout));
+                }
+                if !out.stderr.is_empty() {
+                    chunks.push(ExecChunk::Stderr(out.stderr));
+                }
+                chunks.push(ExecChunk::Exit(out.status.code().unwrap_or(1)));
+                Ok(RunReply::Ran(ExecSession::replay(chunks)))
+            })
+        }
+
+        fn reconcile<'a>(
+            &'a self,
+            _lookup: &'a LookupContext,
+            _request: &'a RunRequest,
+        ) -> EffectFuture<'a, Result<Disposition, ProviderError>> {
+            Box::pin(async {
+                Ok(Disposition::Unknown {
+                    observation: Observation {
+                        provider: "test".into(),
+                        native: serde_json::Value::Null,
+                    },
+                })
+            })
+        }
+    }
+
+    struct CannedExec(Vec<ExecChunk>);
+    impl Executor for CannedExec {
+        fn run<'a>(
+            &'a self,
+            _op: &'a OperationContext,
+            _request: RunRequest,
+        ) -> EffectFuture<'a, Result<RunReply, ProviderError>> {
+            let chunks = self.0.clone();
+            Box::pin(async move { Ok(RunReply::Ran(ExecSession::replay(chunks))) })
+        }
+        fn reconcile<'a>(
+            &'a self,
+            _lookup: &'a LookupContext,
+            _request: &'a RunRequest,
+        ) -> EffectFuture<'a, Result<Disposition, ProviderError>> {
+            Box::pin(async {
+                Ok(Disposition::Unknown {
+                    observation: Observation {
+                        provider: "canned".into(),
+                        native: serde_json::Value::Null,
+                    },
+                })
+            })
+        }
+    }
+
+    #[test]
+    fn nested_spaces_leading_dash_and_destination_bound_staging_work() {
+        let dir = std::env::temp_dir().join(format!("sw-ft-fallback-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let fb = ExecutorTransferFallback::new(Arc::new(LocalShExec(dir.clone())));
+        let op = test_op();
+
+        // Finding #1: nested path, nested path with spaces, and leading-dash filename.
+        for path in [
+            "dist/output.bin",
+            "nested dir/with space/file.bin",
+            "-leading-dash.bin",
+        ] {
+            let data = format!("payload-for-{path}").into_bytes();
+            let sha = sha256_hex(&data);
+            block_on(fb.stage_write_range(
+                &op,
+                StageWriteRequest {
+                    machine: "m".into(),
+                    stage_id: "same-stage-id".into(),
+                    path: path.into(),
+                    offset: 0,
+                    data: data.clone(),
+                },
+            ))
+            .expect("stage");
+            // Exclusive offset=0 staging rejects duplicate stage_id on same destination (Finding #8).
+            let dup = block_on(fb.stage_write_range(
+                &op,
+                StageWriteRequest {
+                    machine: "m".into(),
+                    stage_id: "same-stage-id".into(),
+                    path: path.into(),
+                    offset: 0,
+                    data: data.clone(),
+                },
+            ));
+            assert!(
+                matches!(dup, Err(ProviderError::Refused(ref r)) if r.reason == transfer_reason::SW_TRANSFER_CONFLICT),
+                "duplicate offset=0 stage must be refused: {dup:?}"
+            );
+            block_on(fb.commit_staged_file(
+                &op,
+                CommitStagedRequest {
+                    machine: "m".into(),
+                    stage_id: "same-stage-id".into(),
+                    path: path.into(),
+                    expected_size: data.len() as u64,
+                    expected_sha256: sha.clone(),
+                    mode: 0o640,
+                },
+            ))
+            .expect("commit");
+
+            let mut got = Vec::new();
+            let dl = block_on(download_file_streaming(&fb, &op, "m", path, 7, |c| {
+                got.extend_from_slice(c);
+                Ok(())
+            }))
+            .expect("download");
+            assert!(matches!(dl, FileTransferReply::Ok(r) if r.sha256 == sha));
+            assert_eq!(got, data);
+        }
+        assert!(
+            dir.join("dist").is_dir(),
+            "parent dir dist must remain a dir"
+        );
+
+        // Finding #8: two destinations in one directory can share the same stage_id concurrently.
+        block_on(fb.stage_write_range(
+            &op,
+            StageWriteRequest {
+                machine: "m".into(),
+                stage_id: "shared".into(),
+                path: "dist/a.bin".into(),
+                offset: 0,
+                data: b"AAA".to_vec(),
+            },
+        ))
+        .expect("stage a");
+        block_on(fb.stage_write_range(
+            &op,
+            StageWriteRequest {
+                machine: "m".into(),
+                stage_id: "shared".into(),
+                path: "dist/b.bin".into(),
+                offset: 0,
+                data: b"BBB".to_vec(),
+            },
+        ))
+        .expect("stage b");
+        block_on(fb.commit_staged_file(
+            &op,
+            CommitStagedRequest {
+                machine: "m".into(),
+                stage_id: "shared".into(),
+                path: "dist/a.bin".into(),
+                expected_size: 3,
+                expected_sha256: sha256_hex(b"AAA"),
+                mode: 0o600,
+            },
+        ))
+        .expect("commit a");
+        block_on(fb.commit_staged_file(
+            &op,
+            CommitStagedRequest {
+                machine: "m".into(),
+                stage_id: "shared".into(),
+                path: "dist/b.bin".into(),
+                expected_size: 3,
+                expected_sha256: sha256_hex(b"BBB"),
+                mode: 0o600,
+            },
+        ))
+        .expect("commit b");
+        assert_eq!(std::fs::read(dir.join("dist/a.bin")).expect("a"), b"AAA");
+        assert_eq!(std::fs::read(dir.join("dist/b.bin")).expect("b"), b"BBB");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_exit_and_oversized_stdout_fail_closed() {
+        let op = test_op();
+        // Finding #9: stream ending without ExecChunk::Exit MUST fail.
+        let no_exit = ExecutorTransferFallback::new(Arc::new(CannedExec(vec![ExecChunk::Stdout(
+            b"absent\n".to_vec(),
+        )])));
+        let res = block_on(no_exit.stat_file(
+            &op,
+            TransferStatRequest {
+                machine: "m".into(),
+                path: "x.bin".into(),
+            },
+        ));
+        assert!(res.is_err(), "missing Exit must fail closed");
+
+        // Finding #10: excessive stdout fails with SW_BROKER_BODY_LIMIT without unbounded growth.
+        let huge = ExecutorTransferFallback::new(Arc::new(CannedExec(vec![
+            ExecChunk::Stdout(vec![b'A'; MAX_CONTROL_STDOUT_BYTES + 1]),
+            ExecChunk::Exit(0),
+        ])));
+        let res = block_on(huge.stat_file(
+            &op,
+            TransferStatRequest {
+                machine: "m".into(),
+                path: "x.bin".into(),
+            },
+        ));
+        assert!(
+            matches!(res, Err(ProviderError::Refused(ref r)) if r.reason == transfer_reason::SW_BROKER_BODY_LIMIT),
+            "oversized stdout must return SW_BROKER_BODY_LIMIT: {res:?}"
+        );
     }
 }

@@ -45,6 +45,7 @@ mod factory;
 pub mod faults;
 pub mod file_transfer;
 mod file_transfer_fallback;
+mod file_transfer_fallback_scripts;
 mod identity;
 pub mod offload_artifacts;
 mod pressure;
