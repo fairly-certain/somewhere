@@ -1,41 +1,39 @@
-//! Native [`FileTransfer`] adapter for Docker containers over the Docker Engine archive API
-//! (`GET` and `PUT /containers/{id}/archive`).
-//!
-//! Checks container running state without starting a stopped container, rejects symbolic links
-//! and non-regular targets with `SW_TRANSFER_PATH_UNSAFE`, verifies exact byte count and
-//! SHA-256 before publishing any staged file, and enforces the container home root for
-//! relative paths.
+//! Native [`FileTransfer`] adapter for Docker containers over Docker Engine's archive API
+//! (`HEAD`, `GET`, and `PUT /containers/{id}/archive`) paired with confined atomic sibling
+//! publication and automatic size-aware bounded range fallback for large files (> 4 MiB).
 
-use std::collections::BTreeMap;
-use std::sync::{Mutex, PoisonError};
+use std::sync::Arc;
 
+use jiff::Timestamp;
 use sw_compute::{
     AbortStagedRequest, Action, CommitStagedReply, CommitStagedRequest, DownloadRangeReply,
-    DownloadRangeRequest, FileTransfer, FileTransferReply, MAX_TRANSFER_CHUNK_BYTES,
-    OperationContext, ProviderError, ProviderRefusal, StageWriteReply, StageWriteRequest,
-    TransferCapabilities, TransferEntryKind, TransferFuture, TransferStatReply,
-    TransferStatRequest, normalize_sha256_hex, reason, sha256_hex, transfer, validate_stage_id,
-    validate_transfer_mode, validate_transfer_path,
+    DownloadRangeRequest, Executor, ExecutorTransferFallback, FileTransfer, FileTransferReply,
+    MAX_TRANSFER_CHUNK_BYTES, OperationContext, ProviderError, ProviderRefusal, RunReply,
+    RunRequest, StageWriteReply, StageWriteRequest, TransferCapabilities, TransferEntryKind,
+    TransferFuture, TransferStatReply, TransferStatRequest, normalize_sha256_hex, reason,
+    sha256_hex, transfer, validate_stage_id, validate_transfer_mode, validate_transfer_path,
 };
 
-use crate::engine::{Engine, EngineError};
-use crate::exec::{home as container_home, single_file_tar_with_mode};
-use crate::instance::{Docker, Found, before, refuse};
+use crate::archive_api::{
+    ATOMIC_COMMIT_SCRIPT, ENSURE_PARENT_SCRIPT, MAX_DIRECT_ARCHIVE_BYTES, PathStatHeader,
+    classify_docker_mode, decode_base64_header, split_parent_and_leaf,
+};
+use crate::engine::EngineError;
+use crate::exec::home as container_home;
+use crate::instance::{Docker, Found, before, generation, refuse};
+use crate::stage::{StageKey, StagedStore};
+use crate::tar::{decode_single_entry_tar, encode_single_file_tar};
 use crate::wire::{ContainerInspect, ContainerStatus};
 
-/// Maximum single-file size accepted by the native in-memory archive adapter (16 MiB).
-const MAX_ARCHIVE_FILE_BYTES: u64 = 16 * 1024 * 1024;
+/// Threshold above which partial-range reads delegate to `ExecutorTransferFallback` so
+/// ranged downloads never re-fetch the whole container archive per chunk.
+const DIRECT_PARTIAL_RANGE_LIMIT: u64 = 256 * 1024;
 
-#[derive(Debug, Default)]
-struct StagedBuffer {
-    path: String,
-    bytes: Vec<u8>,
-}
-
-/// Native Docker [`FileTransfer`] implementation backed by Docker Engine's `/archive` endpoints.
+/// Native Docker [`FileTransfer`] implementation.
 pub(crate) struct DockerFileTransfer {
-    docker: Docker,
-    staged: Mutex<BTreeMap<(String, String), StagedBuffer>>,
+    docker: Arc<Docker>,
+    fallback: ExecutorTransferFallback,
+    staged: StagedStore,
 }
 
 impl std::fmt::Debug for DockerFileTransfer {
@@ -46,16 +44,44 @@ impl std::fmt::Debug for DockerFileTransfer {
     }
 }
 
-impl DockerFileTransfer {
-    pub(crate) fn new(docker: Docker) -> Self {
-        Self {
-            docker,
-            staged: Mutex::new(BTreeMap::new()),
-        }
+struct DockerExecBridge(Arc<Docker>);
+
+impl Executor for DockerExecBridge {
+    fn run<'a>(
+        &'a self,
+        op: &'a OperationContext,
+        request: RunRequest,
+    ) -> sw_kernel_types::EffectFuture<'a, Result<RunReply, ProviderError>> {
+        Box::pin(async move { self.0.run_command(op, request).await })
     }
 
-    fn staged(&self) -> std::sync::MutexGuard<'_, BTreeMap<(String, String), StagedBuffer>> {
-        self.staged.lock().unwrap_or_else(PoisonError::into_inner)
+    fn reconcile<'a>(
+        &'a self,
+        _lookup: &'a sw_compute::LookupContext,
+        _request: &'a RunRequest,
+    ) -> sw_kernel_types::EffectFuture<'a, Result<sw_kernel_types::Disposition, ProviderError>>
+    {
+        let id = self.0.id.to_string();
+        Box::pin(async move {
+            Ok(sw_kernel_types::Disposition::Unknown {
+                observation: sw_kernel_types::Observation {
+                    provider: id,
+                    native: serde_json::Value::Null,
+                },
+            })
+        })
+    }
+}
+
+impl DockerFileTransfer {
+    pub(crate) fn new(docker: Docker) -> Self {
+        let shared = Arc::new(docker);
+        let exec: Arc<dyn Executor> = Arc::new(DockerExecBridge(shared.clone()));
+        Self {
+            docker: shared,
+            fallback: ExecutorTransferFallback::new(exec),
+            staged: StagedStore::default(),
+        }
     }
 
     async fn running_container(
@@ -112,152 +138,64 @@ impl DockerFileTransfer {
         })?;
         Ok(format!("{}/{}", home.trim_end_matches('/'), clean))
     }
-}
 
-/// Decoded first entry of a Docker Engine `/containers/{id}/archive` tar response.
-struct TarEntry {
-    kind: TransferEntryKind,
-    mode: u32,
-    bytes: Vec<u8>,
-}
-
-fn parse_octal(field: &[u8]) -> Option<u64> {
-    let text = std::str::from_utf8(field)
-        .ok()?
-        .trim_matches(|c: char| c == '\0' || c.is_ascii_whitespace());
-    if text.is_empty() {
-        return Some(0);
-    }
-    u64::from_str_radix(text, 8).ok()
-}
-
-fn parse_single_archive_entry(raw: &[u8], machine: &str) -> Result<TarEntry, ProviderError> {
-    let mut pos = 0usize;
-    let mut pax_size: Option<u64> = None;
-    while pos + 512 <= raw.len() {
-        let header = &raw[pos..pos + 512];
-        if header.iter().all(|&b| b == 0) {
-            break;
-        }
-        pos += 512;
-        let typeflag = header[156];
-        let mode = parse_octal(&header[100..108]).unwrap_or(0o600) as u32;
-        let header_size = parse_octal(&header[124..136]).ok_or_else(|| {
-            ProviderRefusal::new(
-                transfer::reason::SW_TRANSFER_INTEGRITY,
-                "invalid tar entry size from Docker archive",
-            )
-            .action(Action::EXEC)
-            .resource(machine)
-        })?;
-        let size = pax_size.take().unwrap_or(header_size);
-        let size_usize = usize::try_from(size).map_err(|_| {
-            ProviderRefusal::new(
-                transfer::reason::SW_TRANSFER_INTEGRITY,
-                "tar entry size overflow from Docker archive",
-            )
-            .action(Action::EXEC)
-            .resource(machine)
-        })?;
-        if pos.saturating_add(size_usize) > raw.len() {
-            return Err(ProviderRefusal::new(
-                transfer::reason::SW_TRANSFER_INTEGRITY,
-                "truncated Docker archive tar entry",
-            )
-            .action(Action::EXEC)
-            .resource(machine)
-            .into());
-        }
-        let payload = &raw[pos..pos + size_usize];
-        let padded = size_usize.next_multiple_of(512);
-        pos = pos.saturating_add(padded);
-
-        match typeflag {
-            b'x' => {
-                // Parse PAX extended header records (only `size` affects reading).
-                let text = std::str::from_utf8(payload).unwrap_or("");
-                for line in text.lines() {
-                    if let Some((_, kv)) = line.split_once(' ')
-                        && let Some(val) = kv.strip_prefix("size=")
-                        && let Ok(n) = val.parse::<u64>()
-                    {
-                        pax_size = Some(n);
-                    }
-                }
-            }
-            b'g' => {}
-            b'0' | 0 => {
-                if mode & !0o777 != 0 {
-                    return Err(ProviderRefusal::new(
-                        transfer::reason::SW_TRANSFER_PATH_UNSAFE,
-                        "refusing special permission bits in Docker archive entry",
+    async fn inspect_path_stat(
+        &self,
+        container_id: &str,
+        full_path: &str,
+        machine: &str,
+        deadline: Option<Timestamp>,
+    ) -> Result<Option<PathStatHeader>, ProviderError> {
+        match self
+            .docker
+            .engine
+            .stat_archive(container_id, full_path, deadline)
+            .await
+        {
+            Ok(Some(raw_b64)) => {
+                let decoded = decode_base64_header(&raw_b64).ok_or_else(|| {
+                    ProviderRefusal::new(
+                        transfer::reason::SW_TRANSFER_INTEGRITY,
+                        "malformed X-Docker-Container-Path-Stat header",
                     )
                     .action(Action::EXEC)
                     .resource(machine)
-                    .into());
-                }
-                return Ok(TarEntry {
-                    kind: TransferEntryKind::Regular,
-                    mode: mode & 0o777,
-                    bytes: payload.to_vec(),
-                });
+                })?;
+                let parsed: PathStatHeader = serde_json::from_slice(&decoded).map_err(|_| {
+                    ProviderRefusal::new(
+                        transfer::reason::SW_TRANSFER_INTEGRITY,
+                        "invalid X-Docker-Container-Path-Stat JSON",
+                    )
+                    .action(Action::EXEC)
+                    .resource(machine)
+                })?;
+                Ok(Some(parsed))
             }
-            b'5' => {
-                return Ok(TarEntry {
-                    kind: TransferEntryKind::Directory,
-                    mode: mode & 0o777,
-                    bytes: Vec::new(),
-                });
-            }
-            b'1' | b'2' => {
-                return Err(ProviderRefusal::new(
-                    transfer::reason::SW_TRANSFER_PATH_UNSAFE,
-                    "refusing symbolic or hard link in Docker file transfer",
-                )
-                .action(Action::EXEC)
-                .resource(machine)
-                .into());
-            }
-            _ => {
-                return Ok(TarEntry {
-                    kind: TransferEntryKind::Other,
-                    mode: 0,
-                    bytes: Vec::new(),
-                });
-            }
+            Ok(None) => Ok(None),
+            Err(EngineError::Refused { status: 404, .. }) => Ok(None),
+            Err(err) => Err(before(&Action::EXEC, err)),
         }
     }
-    Err(ProviderRefusal::new(
-        transfer::reason::SW_TRANSFER_INTEGRITY,
-        "Docker archive contained no file entry",
-    )
-    .action(Action::EXEC)
-    .resource(machine)
-    .into())
-}
 
-fn split_parent_and_leaf(abs_path: &str, machine: &str) -> Result<(String, String), ProviderError> {
-    let trimmed = abs_path.trim_end_matches('/');
-    let Some((parent, leaf)) = trimmed.rsplit_once('/') else {
-        return Err(ProviderRefusal::new(
-            transfer::reason::SW_TRANSFER_PATH_UNSAFE,
-            format!("invalid container destination path {abs_path:?}"),
-        )
-        .action(Action::EXEC)
-        .resource(machine)
-        .into());
-    };
-    if leaf.is_empty() || leaf == "." || leaf == ".." {
-        return Err(ProviderRefusal::new(
-            transfer::reason::SW_TRANSFER_PATH_UNSAFE,
-            format!("invalid container destination filename {abs_path:?}"),
-        )
-        .action(Action::EXEC)
-        .resource(machine)
-        .into());
+    async fn run_helper_exit(
+        &self,
+        op: &OperationContext,
+        machine: &str,
+        argv: Vec<String>,
+    ) -> Result<Result<Option<i32>, sw_compute::MachineState>, ProviderError> {
+        let req = RunRequest::home(machine, argv, jiff::SignedDuration::from_secs(30));
+        let mut session = match self.docker.run_command(op, req).await? {
+            RunReply::Ran(s) => s,
+            RunReply::NotRunning { state } => return Ok(Err(state)),
+        };
+        let mut exit_code: Option<i32> = None;
+        while let Some(chunk) = session.stream.next().await {
+            if let sw_compute::ExecChunk::Exit(code) = chunk? {
+                exit_code = Some(code);
+            }
+        }
+        Ok(Ok(exit_code))
     }
-    let dir = if parent.is_empty() { "/" } else { parent };
-    Ok((dir.to_owned(), leaf.to_owned()))
 }
 
 impl FileTransfer for DockerFileTransfer {
@@ -276,7 +214,7 @@ impl FileTransfer for DockerFileTransfer {
             binary_stream: true,
             sparse_extents: false,
             max_request_bytes: MAX_TRANSFER_CHUNK_BYTES,
-            max_response_bytes: MAX_ARCHIVE_FILE_BYTES,
+            max_response_bytes: MAX_DIRECT_ARCHIVE_BYTES,
             max_parallel: 4,
             network_scope: sw_compute::NetworkScope::LocalOnly,
         }
@@ -295,36 +233,61 @@ impl FileTransfer for DockerFileTransfer {
             };
             let full_path =
                 self.resolve_container_path(&container, &request.machine, &request.path)?;
-            match self
+            let (_, leaf) = split_parent_and_leaf(&full_path, &request.machine)?;
+            let Some(head_stat) = self
+                .inspect_path_stat(&container.id, &full_path, &request.machine, op.deadline)
+                .await?
+            else {
+                return Ok(FileTransferReply::Ok(TransferStatReply {
+                    exists: false,
+                    kind: None,
+                    size: 0,
+                    sha256: None,
+                    mode: None,
+                }));
+            };
+            let kind = classify_docker_mode(&head_stat, &request.machine)?;
+            if kind != TransferEntryKind::Regular {
+                return Ok(FileTransferReply::Ok(TransferStatReply {
+                    exists: true,
+                    kind: Some(kind),
+                    size: 0,
+                    sha256: None,
+                    mode: Some(head_stat.mode & 0o777),
+                }));
+            }
+            if head_stat.size > MAX_DIRECT_ARCHIVE_BYTES {
+                return self.fallback.stat_file(op, request).await;
+            }
+            let tar = match self
                 .docker
                 .engine
                 .get_archive(&container.id, &full_path, op.deadline)
                 .await
             {
-                Ok(tar) => {
-                    let entry = parse_single_archive_entry(&tar, &request.machine)?;
-                    let size = entry.bytes.len() as u64;
-                    let sha256 = (entry.kind == TransferEntryKind::Regular)
-                        .then(|| sha256_hex(&entry.bytes));
-                    Ok(FileTransferReply::Ok(TransferStatReply {
-                        exists: true,
-                        kind: Some(entry.kind),
-                        size,
-                        sha256,
-                        mode: Some(entry.mode),
-                    }))
-                }
+                Ok(tar) => tar,
                 Err(EngineError::Refused { status: 404, .. }) => {
-                    Ok(FileTransferReply::Ok(TransferStatReply {
+                    return Ok(FileTransferReply::Ok(TransferStatReply {
                         exists: false,
                         kind: None,
                         size: 0,
                         sha256: None,
                         mode: None,
-                    }))
+                    }));
                 }
-                Err(err) => Err(before(&Action::EXEC, err)),
-            }
+                Err(err) => return Err(before(&Action::EXEC, err)),
+            };
+            let entry = decode_single_entry_tar(&tar, Some(&leaf), &request.machine)?;
+            let size = entry.bytes.len() as u64;
+            let sha256 =
+                (entry.kind == TransferEntryKind::Regular).then(|| sha256_hex(&entry.bytes));
+            Ok(FileTransferReply::Ok(TransferStatReply {
+                exists: true,
+                kind: Some(entry.kind),
+                size,
+                sha256,
+                mode: Some(entry.mode),
+            }))
         })
     }
 
@@ -341,6 +304,34 @@ impl FileTransfer for DockerFileTransfer {
             };
             let full_path =
                 self.resolve_container_path(&container, &request.machine, &request.path)?;
+            let (_, leaf) = split_parent_and_leaf(&full_path, &request.machine)?;
+            let Some(head_stat) = self
+                .inspect_path_stat(&container.id, &full_path, &request.machine, op.deadline)
+                .await?
+            else {
+                return Err(refuse(
+                    &Action::EXEC,
+                    reason::SW_PROVIDER_TARGET_ABSENT,
+                    &request.machine,
+                    format!("remote file {full_path:?} does not exist"),
+                ));
+            };
+            let kind = classify_docker_mode(&head_stat, &request.machine)?;
+            if kind != TransferEntryKind::Regular {
+                return Err(ProviderRefusal::new(
+                    transfer::reason::SW_TRANSFER_PATH_UNSAFE,
+                    format!("remote path {full_path:?} is not a regular file"),
+                )
+                .action(Action::EXEC)
+                .resource(&request.machine)
+                .into());
+            }
+            let partial_read = request.offset > 0 || request.length < head_stat.size;
+            if head_stat.size > MAX_DIRECT_ARCHIVE_BYTES
+                || (partial_read && head_stat.size > DIRECT_PARTIAL_RANGE_LIMIT)
+            {
+                return self.fallback.download_range(op, request).await;
+            }
             let tar = match self
                 .docker
                 .engine
@@ -358,7 +349,7 @@ impl FileTransfer for DockerFileTransfer {
                 }
                 Err(err) => return Err(before(&Action::EXEC, err)),
             };
-            let entry = parse_single_archive_entry(&tar, &request.machine)?;
+            let entry = decode_single_entry_tar(&tar, Some(&leaf), &request.machine)?;
             if entry.kind != TransferEntryKind::Regular {
                 return Err(ProviderRefusal::new(
                     transfer::reason::SW_TRANSFER_PATH_UNSAFE,
@@ -375,12 +366,11 @@ impl FileTransfer for DockerFileTransfer {
             let end = start.saturating_add(want).min(entry.bytes.len());
             let data = entry.bytes[start..end].to_vec();
             let chunk_sha256 = sha256_hex(&data);
-            let eof = (end as u64) >= total_size;
             Ok(FileTransferReply::Ok(DownloadRangeReply {
                 data,
                 offset: request.offset,
                 total_size,
-                eof,
+                eof: (end as u64) >= total_size,
                 chunk_sha256,
             }))
         })
@@ -403,60 +393,27 @@ impl FileTransfer for DockerFileTransfer {
                 .resource(&request.machine)
                 .into());
             }
-            let _container = match self.running_container(op, &request.machine).await? {
+            let container = match self.running_container(op, &request.machine).await? {
                 Ok(c) => c,
                 Err(state) => return Ok(FileTransferReply::NotRunning(state)),
             };
-            let key = (request.machine.clone(), stage_id.to_owned());
-            let mut guard = self.staged();
-            if request.offset == 0 {
-                guard.insert(
-                    key.clone(),
-                    StagedBuffer {
-                        path: clean,
-                        bytes: Vec::new(),
-                    },
-                );
-            }
-            let Some(buf) = guard.get_mut(&key) else {
-                return Err(ProviderRefusal::new(
-                    transfer::reason::SW_TRANSFER_INTEGRITY,
-                    "missing staged upload buffer for non-zero offset",
-                )
-                .action(Action::EXEC)
-                .resource(&request.machine)
-                .into());
+            let current_gen = generation(&container);
+            let now_secs = self.docker.clock().now().as_second();
+            let key = StageKey {
+                machine: request.machine.clone(),
+                stage_id: stage_id.to_owned(),
+                path: clean,
             };
-            if buf.bytes.len() as u64 != request.offset {
-                return Err(ProviderRefusal::new(
-                    transfer::reason::SW_TRANSFER_INTEGRITY,
-                    format!(
-                        "staged offset {} does not match current length {}",
-                        request.offset,
-                        buf.bytes.len()
-                    ),
-                )
-                .action(Action::EXEC)
-                .resource(&request.machine)
-                .into());
-            }
-            if (buf.bytes.len() as u64).saturating_add(request.data.len() as u64)
-                > MAX_ARCHIVE_FILE_BYTES
-            {
-                return Err(ProviderRefusal::new(
-                    transfer::reason::SW_BROKER_BODY_LIMIT,
-                    format!("staged Docker file exceeds {MAX_ARCHIVE_FILE_BYTES} bytes"),
-                )
-                .action(Action::EXEC)
-                .resource(&request.machine)
-                .into());
-            }
-            let chunk_sha256 = sha256_hex(&request.data);
-            buf.bytes.extend_from_slice(&request.data);
-            Ok(FileTransferReply::Ok(StageWriteReply {
-                bytes_written: request.data.len() as u64,
-                chunk_sha256,
-            }))
+            let reply = self.staged.write_chunk(
+                key,
+                &request.machine,
+                &container.id,
+                current_gen,
+                now_secs,
+                request.offset,
+                &request.data,
+            )?;
+            Ok(FileTransferReply::Ok(reply))
         })
     }
 
@@ -474,24 +431,15 @@ impl FileTransfer for DockerFileTransfer {
                 Ok(c) => c,
                 Err(state) => return Ok(FileTransferReply::NotRunning(state)),
             };
-            let key = (request.machine.clone(), stage_id.to_owned());
-            let staged = self.staged().remove(&key).ok_or_else(|| {
-                ProviderRefusal::new(
-                    reason::SW_PROVIDER_TARGET_ABSENT,
-                    format!("no staged upload found for stage {stage_id:?}"),
-                )
-                .action(Action::EXEC)
-                .resource(&request.machine)
-            })?;
-            if staged.path != clean {
-                return Err(ProviderRefusal::new(
-                    transfer::reason::SW_TRANSFER_PATH_UNSAFE,
-                    "commit path does not match staged upload path",
-                )
-                .action(Action::EXEC)
-                .resource(&request.machine)
-                .into());
-            }
+            let current_gen = generation(&container);
+            let key = StageKey {
+                machine: request.machine.clone(),
+                stage_id: stage_id.to_owned(),
+                path: clean.clone(),
+            };
+            let staged =
+                self.staged
+                    .take_for_commit(&key, &request.machine, &container.id, current_gen)?;
             if staged.bytes.len() as u64 != request.expected_size {
                 return Err(ProviderRefusal::new(
                     transfer::reason::SW_TRANSFER_INTEGRITY,
@@ -516,15 +464,12 @@ impl FileTransfer for DockerFileTransfer {
                 .into());
             }
             let full_path = self.resolve_container_path(&container, &request.machine, &clean)?;
-            // Refuse overwriting an existing directory or symlink.
-            if let Ok(existing_tar) = self
-                .docker
-                .engine
-                .get_archive(&container.id, &full_path, op.deadline)
-                .await
+            if let Some(existing) = self
+                .inspect_path_stat(&container.id, &full_path, &request.machine, op.deadline)
+                .await?
             {
-                let existing = parse_single_archive_entry(&existing_tar, &request.machine)?;
-                if existing.kind != TransferEntryKind::Regular {
+                let kind = classify_docker_mode(&existing, &request.machine)?;
+                if kind != TransferEntryKind::Regular {
                     return Err(ProviderRefusal::new(
                         transfer::reason::SW_TRANSFER_PATH_UNSAFE,
                         format!("refusing to overwrite non-regular destination {full_path:?}"),
@@ -534,68 +479,124 @@ impl FileTransfer for DockerFileTransfer {
                     .into());
                 }
             }
-            let (parent_dir, leaf) = split_parent_and_leaf(&full_path, &request.machine)?;
-            let tar = single_file_tar_with_mode(&leaf, &staged.bytes, mode);
+            let (parent_dir, _leaf) = split_parent_and_leaf(&full_path, &request.machine)?;
+            if parent_dir != "/"
+                && self
+                    .inspect_path_stat(&container.id, &parent_dir, &request.machine, op.deadline)
+                    .await?
+                    .is_none()
+            {
+                let mk = self
+                    .run_helper_exit(
+                        op,
+                        &request.machine,
+                        vec![
+                            "sh".into(),
+                            "-c".into(),
+                            ENSURE_PARENT_SCRIPT.into(),
+                            "sw-docker-mkdir".into(),
+                            parent_dir.clone(),
+                        ],
+                    )
+                    .await?;
+                match mk {
+                    Err(state) => return Ok(FileTransferReply::NotRunning(state)),
+                    Ok(Some(0)) => {}
+                    Ok(Some(77)) => {
+                        return Err(ProviderRefusal::new(
+                            transfer::reason::SW_TRANSFER_PATH_UNSAFE,
+                            format!("refused symlinked parent directory ({parent_dir})"),
+                        )
+                        .action(Action::EXEC)
+                        .resource(&request.machine)
+                        .into());
+                    }
+                    Ok(other) => {
+                        return Err(ProviderError::Failed {
+                            reason: reason::SW_PROVIDER_FAILED,
+                            message: format!("failed creating parent directory (exit {other:?})"),
+                        });
+                    }
+                }
+            }
+            let tag = sha256_hex(format!("{stage_id}:{full_path}").as_bytes());
+            let stage_leaf = format!(".sw-docker-stage-{}.tmp", &tag[..12]);
+            let stage_full = if parent_dir == "/" {
+                format!("/{stage_leaf}")
+            } else {
+                format!("{parent_dir}/{stage_leaf}")
+            };
+            let tar = encode_single_file_tar(&stage_leaf, &staged.bytes, 0o600).map_err(|e| {
+                ProviderRefusal::new(transfer::reason::SW_TRANSFER_PATH_UNSAFE, e)
+                    .action(Action::EXEC)
+                    .resource(&request.machine)
+            })?;
             self.docker
                 .engine
-                .put_archive(&container.id, &parent_dir, tar, op.deadline)
+                .put_archive_checked(&container.id, &parent_dir, tar, op.deadline)
                 .await
                 .map_err(|e| before(&Action::EXEC, e))?;
-            Ok(FileTransferReply::Ok(CommitStagedReply {
-                size: request.expected_size,
-                sha256: got_sha,
-                mode,
-            }))
+
+            let exit = self
+                .run_helper_exit(
+                    op,
+                    &request.machine,
+                    vec![
+                        "sh".into(),
+                        "-c".into(),
+                        ATOMIC_COMMIT_SCRIPT.into(),
+                        "sw-docker-commit".into(),
+                        full_path.clone(),
+                        stage_full,
+                        request.expected_size.to_string(),
+                        expected_sha.clone(),
+                        format!("{mode:04o}"),
+                    ],
+                )
+                .await?;
+            match exit {
+                Err(state) => Ok(FileTransferReply::NotRunning(state)),
+                Ok(Some(0)) => Ok(FileTransferReply::Ok(CommitStagedReply {
+                    size: request.expected_size,
+                    sha256: got_sha,
+                    mode,
+                })),
+                Ok(Some(77)) => Err(ProviderRefusal::new(
+                    transfer::reason::SW_TRANSFER_PATH_UNSAFE,
+                    format!("refused unsafe destination during Docker atomic commit ({full_path})"),
+                )
+                .action(Action::EXEC)
+                .resource(&request.machine)
+                .into()),
+                Ok(Some(76)) => Err(ProviderRefusal::new(
+                    transfer::reason::SW_TRANSFER_INTEGRITY,
+                    format!("Docker atomic commit verification failed ({full_path})"),
+                )
+                .action(Action::EXEC)
+                .resource(&request.machine)
+                .into()),
+                Ok(other) => Err(ProviderError::Failed {
+                    reason: reason::SW_PROVIDER_FAILED,
+                    message: format!("Docker atomic commit failed (exit {other:?})"),
+                }),
+            }
         })
     }
 
     fn abort_staged_file<'a>(
         &'a self,
-        op: &'a OperationContext,
+        _op: &'a OperationContext,
         request: AbortStagedRequest,
     ) -> TransferFuture<'a, ()> {
         Box::pin(async move {
-            let _ = validate_transfer_path(&request.path, &request.machine)?;
+            let clean = validate_transfer_path(&request.path, &request.machine)?;
             let stage_id = validate_stage_id(&request.stage_id, &request.machine)?;
-            match self.running_container(op, &request.machine).await? {
-                Ok(_) => {
-                    self.staged()
-                        .remove(&(request.machine.clone(), stage_id.to_owned()));
-                    Ok(FileTransferReply::Ok(()))
-                }
-                Err(state) => Ok(FileTransferReply::NotRunning(state)),
-            }
+            self.staged.abort(&StageKey {
+                machine: request.machine,
+                stage_id: stage_id.to_owned(),
+                path: clean,
+            });
+            Ok(FileTransferReply::Ok(()))
         })
-    }
-}
-
-impl Engine {
-    /// `GET /containers/{id}/archive?path=...`: fetches a single-entry tar archive from the container.
-    pub(crate) async fn get_archive(
-        &self,
-        id: &str,
-        path: &str,
-        deadline: Option<jiff::Timestamp>,
-    ) -> Result<Vec<u8>, EngineError> {
-        let answer = self
-            .exchange(
-                crate::engine::Call {
-                    what: "container get archive",
-                    method: "GET",
-                    path: self.versioned(&format!(
-                        "/containers/{}/archive?path={}",
-                        crate::engine::query(id),
-                        crate::engine::query(path)
-                    )),
-                    body: None,
-                    default: crate::engine::WRITE_TIMEOUT,
-                    limit: (MAX_ARCHIVE_FILE_BYTES as usize).saturating_add(16 * 1024),
-                    transfer: sw_compute::Transfer::InMemory,
-                },
-                &[200],
-                deadline,
-            )
-            .await?;
-        Ok(answer.body)
     }
 }

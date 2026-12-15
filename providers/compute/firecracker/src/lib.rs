@@ -47,6 +47,7 @@ mod captures;
 mod captures_metadata_tests;
 mod client;
 mod clones_cache;
+mod file_transfer;
 mod guest;
 mod guest_stream;
 mod guest_version;
@@ -258,6 +259,9 @@ fn build(
     instance.workspace_fs = Some(Arc::new(workspace_fs::FirecrackerFs::new(
         provider.clone(),
         sw_compute::ExecutorFsFallback::new(provider.clone()).with_clock(deps.clock.clone()),
+    )));
+    instance.file_transfer = Some(Arc::new(file_transfer::FirecrackerFileTransfer::new(
+        provider.clone(),
     )));
     instance.allocator = Some(provider.clone());
     instance.executor = Some(provider.clone());

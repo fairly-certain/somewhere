@@ -68,6 +68,8 @@ pub struct Role {
     pub ready: Vec<String>,
     /// Whether the bundle implements `economics.observe`.
     pub economics: bool,
+    /// Whether the bundle implements native `FileTransfer` RPCs (`transfer.*`).
+    pub file_transfer: bool,
     /// The provider accepts interactive runs and returns a terminal attachment.
     pub tty_attach: bool,
     pub sealed: Sealed,
@@ -105,6 +107,8 @@ pub struct Provider {
     pub sockets: Vec<SocketRule>,
     pub ready: Vec<String>,
     pub economics: bool,
+    /// The provider serves native `FileTransfer` RPCs (`transfer.*`).
+    pub file_transfer: bool,
     /// The provider accepts interactive runs and returns a terminal attachment.
     pub tty_attach: bool,
     pub sealed: Sealed,
@@ -137,6 +141,8 @@ impl Provider {
             ready: Vec<String>,
             #[serde(default)]
             economics: bool,
+            #[serde(default)]
+            file_transfer: bool,
             #[serde(default)]
             tty_attach: bool,
             #[serde(default)]
@@ -198,6 +204,7 @@ impl Provider {
             sockets: member.sockets,
             ready: member.ready,
             economics: member.economics,
+            file_transfer: member.file_transfer,
             tty_attach: member.tty_attach,
             sealed: member.sealed,
             pattern,
@@ -345,6 +352,9 @@ fn member(factory: &Factory, role: &Role) -> Value {
         "ready": role.ready,
         "sealed": role.sealed,
     });
+    if role.file_transfer {
+        out["file_transfer"] = json!(true);
+    }
     if role.tty_attach {
         out["tty_attach"] = json!(true);
     }

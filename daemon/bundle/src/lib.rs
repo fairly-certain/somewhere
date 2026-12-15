@@ -46,6 +46,7 @@ pub mod remote_registry;
 mod remote_stdin;
 pub mod remote_swap;
 pub mod remote_ticket;
+mod remote_transfer;
 mod remote_tty;
 pub mod role;
 mod role_http;
@@ -55,6 +56,7 @@ pub mod serve;
 mod serve_clock;
 pub mod serve_role;
 pub mod serve_role_ingress;
+mod serve_transfer;
 #[cfg(feature = "testing")]
 pub mod testing;
 pub mod text;
@@ -62,6 +64,7 @@ pub mod ticket_role;
 pub mod vpn_pack_role;
 pub mod wire;
 mod wire_http;
+mod wire_transfer;
 
 pub use availability::{AvailabilityHandle, BundleAvailability, MAX_LINK_WAITERS};
 pub use refuse::Refuser;

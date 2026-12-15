@@ -71,17 +71,42 @@ pub mod method {
     pub const READY: &str = "ready.check";
     pub const ECONOMICS: &str = "economics.observe";
     pub const PREVIEW: &str = "preview.resolve";
+    pub const TRANSFER_STAT: &str = "transfer.stat";
+    pub const TRANSFER_DOWNLOAD_RANGE: &str = "transfer.download_range";
+    pub const TRANSFER_STAGE_WRITE: &str = "transfer.stage_write_range";
+    pub const TRANSFER_COMMIT_STAGED: &str = "transfer.commit_staged";
+    pub const TRANSFER_ABORT_STAGED: &str = "transfer.abort_staged";
     pub const STDIN: &str = "run.stdin";
     pub const CANCEL: &str = "cancel";
     pub const OUTPUT: &str = "run.output";
     pub const HTTP: &str = "deps.http";
     pub const HTTP_PART: &str = "deps.http.part";
 
-    /// The seventeen methods protocol 2 adds to protocol 1's seven. `cancel` is protocol 1's,
+    /// The twenty-two methods protocol 2 adds to protocol 1's seven. `cancel` is protocol 1's,
     /// and names a call in protocol 2.
-    pub const ADDED: [&str; 17] = [
-        CONFIGURE, INVENTORY, ALLOCATE, TRANSITION, ADOPT, RUN, CAPTURE, EXPORT, IMPORT, LOOKUP,
-        READY, ECONOMICS, PREVIEW, STDIN, OUTPUT, HTTP, HTTP_PART,
+    pub const ADDED: [&str; 22] = [
+        CONFIGURE,
+        INVENTORY,
+        ALLOCATE,
+        TRANSITION,
+        ADOPT,
+        RUN,
+        CAPTURE,
+        EXPORT,
+        IMPORT,
+        LOOKUP,
+        READY,
+        ECONOMICS,
+        PREVIEW,
+        TRANSFER_STAT,
+        TRANSFER_DOWNLOAD_RANGE,
+        TRANSFER_STAGE_WRITE,
+        TRANSFER_COMMIT_STAGED,
+        TRANSFER_ABORT_STAGED,
+        STDIN,
+        OUTPUT,
+        HTTP,
+        HTTP_PART,
     ];
 }
 
@@ -613,7 +638,7 @@ mod tests {
             assert_eq!(verb_name(verb), name);
         }
         assert_eq!(verb_of("retire"), None);
-        assert_eq!(method::ADDED.len(), 17);
+        assert_eq!(method::ADDED.len(), 22);
     }
 
     #[test]

@@ -612,6 +612,7 @@ fn role() -> Role {
         }],
         ready: Vec::new(),
         economics: false,
+        file_transfer: false,
         tty_attach: true,
         sealed: Sealed {
             pointers: Vec::new(),

@@ -200,6 +200,7 @@ fn role() -> Role {
         sockets: Vec::new(),
         ready: Vec::new(),
         economics: true,
+        file_transfer: false,
         tty_attach: false,
         sealed: sw_bundle::Sealed {
             pointers: Vec::new(),

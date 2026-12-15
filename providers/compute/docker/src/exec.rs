@@ -55,38 +55,10 @@ fn stdin_filename(op: &OperationContext) -> String {
     format!(".forge-stdin-{hex}")
 }
 
-/// Encodes one regular file as a POSIX ustar tar archive (mode `0644`).
+/// Encodes one regular file as a POSIX ustar/PAX tar archive (mode `0644`).
 pub(crate) fn single_file_tar(name: &str, content: &[u8]) -> Vec<u8> {
-    single_file_tar_with_mode(name, content, 0o644)
-}
-
-/// Encodes one regular file as a POSIX ustar tar archive with permission bits `mode & 0o777`.
-pub(crate) fn single_file_tar_with_mode(name: &str, content: &[u8], mode: u32) -> Vec<u8> {
-    let mut header = [0u8; 512];
-    let name_bytes = name.as_bytes();
-    let copy_len = name_bytes.len().min(100);
-    header[..copy_len].copy_from_slice(&name_bytes[..copy_len]);
-    let mode_field = format!("{:07o}\0", mode & 0o777);
-    header[100..108].copy_from_slice(mode_field.as_bytes());
-    header[108..116].copy_from_slice(b"0000000\0");
-    header[116..124].copy_from_slice(b"0000000\0");
-    let size_field = format!("{:011o}\0", content.len());
-    header[124..136].copy_from_slice(size_field.as_bytes());
-    header[136..148].copy_from_slice(b"00000000000\0");
-    header[148..156].fill(b' ');
-    header[156] = b'0';
-    header[257..263].copy_from_slice(b"ustar\0");
-    header[263..265].copy_from_slice(b"00");
-    let checksum: u32 = header.iter().map(|b| u32::from(*b)).sum();
-    let checksum_field = format!("{checksum:06o}\0 ");
-    header[148..156].copy_from_slice(checksum_field.as_bytes());
-
-    let padded = content.len().next_multiple_of(512);
-    let mut out = Vec::with_capacity(512 + padded + 1024);
-    out.extend_from_slice(&header);
-    out.extend_from_slice(content);
-    out.resize(512 + padded + 1024, 0);
-    out
+    crate::tar::encode_single_file_tar(name, content, 0o644)
+        .expect("internal Docker stdin filename is valid")
 }
 
 impl Engine {

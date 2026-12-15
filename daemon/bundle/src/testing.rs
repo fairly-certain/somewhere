@@ -408,6 +408,10 @@ pub fn settled(instance: Instance, runtime: Handle, held: Held) -> Instance {
         .ready
         .as_ref()
         .map(|_| wrap.clone() as Arc<dyn Ready>);
+    settled.file_transfer = instance
+        .file_transfer
+        .as_ref()
+        .map(|_| wrap.clone() as Arc<dyn sw_compute::FileTransfer>);
     settled.economics = instance.economics.clone();
     settled
 }
@@ -635,6 +639,70 @@ impl Ready for Settled {
             missing()
         };
         self.settle(inner.check(step))
+    }
+}
+
+impl sw_compute::FileTransfer for Settled {
+    fn capabilities(&self) -> sw_compute::TransferCapabilities {
+        let Some(inner) = &self.instance.file_transfer else {
+            missing()
+        };
+        inner.capabilities()
+    }
+
+    fn stat_file<'a>(
+        &'a self,
+        op: &'a OperationContext,
+        request: sw_compute::TransferStatRequest,
+    ) -> sw_compute::TransferFuture<'a, sw_compute::TransferStatReply> {
+        let Some(inner) = &self.instance.file_transfer else {
+            missing()
+        };
+        self.settle(inner.stat_file(op, request))
+    }
+
+    fn download_range<'a>(
+        &'a self,
+        op: &'a OperationContext,
+        request: sw_compute::DownloadRangeRequest,
+    ) -> sw_compute::TransferFuture<'a, sw_compute::DownloadRangeReply> {
+        let Some(inner) = &self.instance.file_transfer else {
+            missing()
+        };
+        self.settle(inner.download_range(op, request))
+    }
+
+    fn stage_write_range<'a>(
+        &'a self,
+        op: &'a OperationContext,
+        request: sw_compute::StageWriteRequest,
+    ) -> sw_compute::TransferFuture<'a, sw_compute::StageWriteReply> {
+        let Some(inner) = &self.instance.file_transfer else {
+            missing()
+        };
+        self.settle(inner.stage_write_range(op, request))
+    }
+
+    fn commit_staged_file<'a>(
+        &'a self,
+        op: &'a OperationContext,
+        request: sw_compute::CommitStagedRequest,
+    ) -> sw_compute::TransferFuture<'a, sw_compute::CommitStagedReply> {
+        let Some(inner) = &self.instance.file_transfer else {
+            missing()
+        };
+        self.settle(inner.commit_staged_file(op, request))
+    }
+
+    fn abort_staged_file<'a>(
+        &'a self,
+        op: &'a OperationContext,
+        request: sw_compute::AbortStagedRequest,
+    ) -> sw_compute::TransferFuture<'a, ()> {
+        let Some(inner) = &self.instance.file_transfer else {
+            missing()
+        };
+        self.settle(inner.abort_staged_file(op, request))
     }
 }
 

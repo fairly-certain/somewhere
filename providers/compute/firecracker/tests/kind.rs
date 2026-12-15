@@ -917,6 +917,7 @@ fn the_conformance_suite_passes_over_a_fake_runtime_socket() {
     harness.no_partial = Some(
         "the runtime answers its observations whole; one machine's read cannot fail alone".into(),
     );
+    harness.synthetic_executor = true;
     // The recorded guest answers `sh -c 'exit N'` with N over forge-guest-protocol directly.
     harness.deps = Deps {
         clock: clock.clone(),
@@ -1498,6 +1499,7 @@ fn the_suite_fails_a_kind_whose_lookup_is_bound_by_its_effects_deadline() {
     let mut harness = Harness::new(InstanceId::new("local").expect("an ID"), clock.clone());
     harness.configuration = json!({"imported_machine_ids": [SCRATCH], "socket": guests.socket()});
     harness.seeded = Some("int-0002".into());
+    harness.synthetic_executor = true;
     harness.deps = Deps {
         clock: clock.clone(),
         process: None,

@@ -35,7 +35,7 @@ where
     })));
     let rt_op = make_op("round-trip");
     let rt_out = outcome(drive_fut(Box::pin(async move {
-        check_round_trip_and_integrity(transfer, is_native, &rt_op, machine).await
+        check_round_trip_and_integrity(transfer, &rt_op, machine).await
     })));
     vec![
         ("capabilities_truthful", cap_out),
@@ -120,11 +120,10 @@ async fn check_unsafe_paths(
 
 async fn check_round_trip_and_integrity(
     transfer: &dyn FileTransfer,
-    is_native: bool,
     op: &OperationContext,
     machine: &str,
 ) -> Part {
-    // 0. Probe whether a fallback executor runs real POSIX scripts or is a synthetic fake.
+    // 0. Probe that an absent path reports exists = false cleanly (no error-string skipping).
     let probe = transfer
         .stat_file(
             op,
@@ -141,13 +140,6 @@ async fn check_round_trip_and_integrity(
             return Err(fail(format!(
                 "running machine {machine} reported NotRunning({state})"
             )));
-        }
-        Err(ProviderError::Failed { message, .. })
-            if !is_native && message.contains("malformed transfer stat output") =>
-        {
-            return Err(skip(
-                "synthetic executor does not run POSIX transfer scripts",
-            ));
         }
         Err(err) => {
             return Err(fail(format!("stat_file probe failed: {err}")));
@@ -206,6 +198,7 @@ async fn check_round_trip_and_integrity(
         || stat.kind != Some(TransferEntryKind::Regular)
         || stat.size != payload.len() as u64
         || stat.sha256.as_deref() != Some(payload_sha.as_str())
+        || stat.mode != Some(0o640)
     {
         return Err(fail(format!("binary stat mismatch: {stat:?}")));
     }
@@ -302,7 +295,36 @@ async fn check_round_trip_and_integrity(
         ));
     }
 
-    // 5. Abort staged file succeeds cleanly.
+    // 5. Nested path and leading-dash filename round-trip.
+    for (stage_id, path, content) in [
+        (
+            "nested-1",
+            "nested/sub/sw-conform-nested.bin",
+            b"nested-payload-\x00\xff".as_slice(),
+        ),
+        (
+            "dash-1",
+            "-sw-conform-dash.bin",
+            b"leading-dash-payload".as_slice(),
+        ),
+    ] {
+        stage_and_commit(transfer, op, machine, stage_id, path, content, 0o600, 16).await?;
+        let mut got = Vec::new();
+        let dl = download_file_streaming(transfer, op, machine, path, 16, |chunk| {
+            got.extend_from_slice(chunk);
+            Ok(())
+        })
+        .await
+        .map_err(|e| fail(format!("download {path:?} failed: {e}")))?;
+        let FileTransferReply::Ok(rec) = dl else {
+            return Err(fail(format!("download {path:?} returned NotRunning")));
+        };
+        if got != content || rec.sha256 != sha256_hex(content) {
+            return Err(fail(format!("round-trip mismatch for {path:?}")));
+        }
+    }
+
+    // 6. Abort staged file succeeds cleanly AND proves staging disappeared.
     let _ = transfer
         .stage_write_range(
             op,
@@ -329,6 +351,28 @@ async fn check_round_trip_and_integrity(
         .map_err(|e| fail(format!("abort_staged_file failed: {e}")))?;
     if !matches!(abort_reply, FileTransferReply::Ok(())) {
         return Err(fail("abort_staged_file returned NotRunning"));
+    }
+    match transfer
+        .commit_staged_file(
+            op,
+            CommitStagedRequest {
+                machine: machine.to_owned(),
+                stage_id: "abort-1".into(),
+                path: "sw-conform-aborted.bin".into(),
+                expected_size: 10,
+                expected_sha256: sha256_hex(b"discard-me"),
+                mode: 0o600,
+            },
+        )
+        .await
+    {
+        Err(ProviderError::Refused(r))
+            if r.reason == sw_compute::reason::SW_PROVIDER_TARGET_ABSENT => {}
+        other => {
+            return Err(fail(format!(
+                "commit after abort_staged_file must fail with SW_PROVIDER_TARGET_ABSENT: {other:?}"
+            )));
+        }
     }
 
     Ok(())
@@ -431,7 +475,7 @@ impl Suite {
         let cap_out = outcome(check_capabilities(transfer.as_ref(), is_native));
         let unsafe_out = outcome(self.file_transfer_unsafe(transfer.clone()));
         let stopped_out = outcome(self.file_transfer_stopped(transfer.clone()));
-        let rt_out = outcome(self.file_transfer_round_trip(transfer, is_native));
+        let rt_out = outcome(self.file_transfer_round_trip(transfer));
         vec![
             ("capabilities_truthful", cap_out),
             ("unsafe_path_refused", unsafe_out),
@@ -480,11 +524,12 @@ impl Suite {
         }
     }
 
-    fn file_transfer_round_trip(
-        &mut self,
-        transfer: Arc<dyn FileTransfer>,
-        is_native: bool,
-    ) -> Part {
+    fn file_transfer_round_trip(&mut self, transfer: Arc<dyn FileTransfer>) -> Part {
+        if self.h.synthetic_executor {
+            return Err(skip(
+                "synthetic executor fixture does not run POSIX transfer scripts",
+            ));
+        }
         let verbs = self.machine_verbs_for(Line::FileTransfer, "roundtrip")?;
         let checked = self
             .run_start(&verbs, "file-transfer-roundtrip-start")
@@ -493,7 +538,6 @@ impl Suite {
                 drive(
                     Box::pin(check_round_trip_and_integrity(
                         transfer.as_ref(),
-                        is_native,
                         &op,
                         &verbs.machine,
                     )),
@@ -664,7 +708,19 @@ mod tests {
                 let id = validate_stage_id(&request.stage_id, &request.machine)?;
                 let expected = normalize_sha256_hex(&request.expected_sha256, &request.machine)?;
                 let mode = validate_transfer_mode(request.mode, &request.machine)?;
-                let (_, bytes) = self.staged.lock().expect("lock").remove(id).expect("stage");
+                let (_, bytes) = self
+                    .staged
+                    .lock()
+                    .expect("lock")
+                    .remove(id)
+                    .ok_or_else(|| {
+                        ProviderRefusal::new(
+                            sw_compute::reason::SW_PROVIDER_TARGET_ABSENT,
+                            "no stage",
+                        )
+                        .action(Action::EXEC)
+                        .resource(&request.machine)
+                    })?;
                 let got = sha256_hex(&bytes);
                 if bytes.len() as u64 != request.expected_size || got != expected {
                     return Err(ProviderRefusal::new(
@@ -807,5 +863,59 @@ mod tests {
         for (part, result) in &fallback_results {
             assert_eq!(*result, Outcome::Passed, "fallback adapter failed {part}");
         }
+    }
+
+    struct BrokenExecutor;
+
+    impl Executor for BrokenExecutor {
+        fn run<'a>(
+            &'a self,
+            _op: &'a OperationContext,
+            _request: RunRequest,
+        ) -> EffectFuture<'a, Result<RunReply, ProviderError>> {
+            Box::pin(async {
+                Ok(RunReply::Ran(ExecSession::replay(vec![
+                    ExecChunk::Stdout(b"garbage-not-valid-stat-output\n".to_vec()),
+                    ExecChunk::Exit(0),
+                ])))
+            })
+        }
+
+        fn reconcile<'a>(
+            &'a self,
+            _lookup: &'a LookupContext,
+            _request: &'a RunRequest,
+        ) -> EffectFuture<'a, Result<Disposition, ProviderError>> {
+            Box::pin(async {
+                Ok(Disposition::Unknown {
+                    observation: Observation {
+                        provider: "broken-test".into(),
+                        native: serde_json::Value::Null,
+                    },
+                })
+            })
+        }
+    }
+
+    #[test]
+    fn broken_executor_fails_conformance_without_skip() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let fallback = ExecutorTransferFallback::new(Arc::new(BrokenExecutor));
+        let results =
+            run_file_transfer_contract(&fallback, false, "broken-box", test_op, &mut |fut| {
+                rt.block_on(fut)
+            });
+        let rt_outcome = results
+            .iter()
+            .find(|(part, _)| *part == "round_trip_and_integrity")
+            .map(|(_, o)| o)
+            .expect("round_trip_and_integrity present");
+        assert!(
+            matches!(rt_outcome, Outcome::Failed(_)),
+            "broken executor must fail conformance, never skip: {rt_outcome:?}"
+        );
     }
 }

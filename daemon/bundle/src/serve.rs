@@ -429,8 +429,12 @@ impl State {
             configuration,
         };
         let instance = (self.factory.build)(&self.factory, &config, &deps)?;
+        let transfer_caps = instance.file_transfer.as_ref().map(|ft| ft.capabilities());
         lock(&self.instances).insert(id, instance);
-        Ok(json!({}))
+        Ok(match transfer_caps {
+            Some(caps) => json!({"file_transfer": caps}),
+            None => json!({}),
+        })
     }
 
     fn instance(&self, params: &Value) -> Result<Instance, ProviderError> {
@@ -558,6 +562,13 @@ impl State {
                 let port: u16 = param(p, "port")?;
                 let preview = instance.preview.ok_or_else(|| missing("preview"))?;
                 answer(serde_json::to_value(preview.resolve(&machine, port).await?))
+            }
+            method::TRANSFER_STAT
+            | method::TRANSFER_DOWNLOAD_RANGE
+            | method::TRANSFER_STAGE_WRITE
+            | method::TRANSFER_COMMIT_STAGED
+            | method::TRANSFER_ABORT_STAGED => {
+                crate::serve_transfer::dispatch(&instance, request.method.as_str(), p).await
             }
             other => Err(wire::protocol_error(format!(
                 "{other} is not a method this process serves"

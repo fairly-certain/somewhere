@@ -61,10 +61,15 @@ pub fn schema<K: Kind>() -> Result<SchemaDoc, SdkError> {
 
 /// The provider role [`sw_bundle`] writes the manifest from.
 pub fn role<K: Kind>(package: &Package) -> Role {
-    role_of(&K::describe(), package, K::TTY_ATTACH)
+    role_of(&K::describe(), package, K::FILE_TRANSFER, K::TTY_ATTACH)
 }
 
-pub(crate) fn role_of(describe: &Describe, package: &Package, tty_attach: bool) -> Role {
+pub(crate) fn role_of(
+    describe: &Describe,
+    package: &Package,
+    file_transfer: bool,
+    tty_attach: bool,
+) -> Role {
     Role {
         bundle: package.bundle.to_owned(),
         version: package.version.to_owned(),
@@ -86,6 +91,7 @@ pub(crate) fn role_of(describe: &Describe, package: &Package, tty_attach: bool) 
             .collect(),
         ready: describe.ready.clone(),
         economics: describe.economics,
+        file_transfer,
         tty_attach,
         sealed: describe.sealed.clone().unwrap_or_default(),
         in_flight: describe.in_flight,

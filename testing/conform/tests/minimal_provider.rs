@@ -324,6 +324,7 @@ async fn minimal_ts_provider_passes_full_23_line_conformance_suite() {
     harness.no_partial = Some(
         "in-memory provider reads all machines in one listing without per-resource RPCs".into(),
     );
+    harness.synthetic_executor = true;
 
     let run_factory = factory.clone();
     let report = tokio::task::spawn_blocking(move || {
@@ -359,6 +360,7 @@ async fn minimal_ts_provider_passes_full_23_line_conformance_suite() {
         Line::PostDeleteTombstoneStability,
         Line::ServerTtlCeiling,
         Line::AccountScopePrivacy,
+        Line::FileTransfer,
         Line::ResourceLeaks,
     ] {
         let outcome = report

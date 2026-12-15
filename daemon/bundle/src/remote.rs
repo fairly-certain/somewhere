@@ -117,6 +117,7 @@ pub(crate) struct Shared {
     pub(crate) link_guard: Mutex<()>,
     pub(crate) availability: Arc<AvailabilityCell>,
     pub(crate) instances: Mutex<BTreeMap<InstanceId, Arc<Configured>>>,
+    pub(crate) transfer_caps: Mutex<BTreeMap<InstanceId, sw_compute::TransferCapabilities>>,
     pub(crate) flights: Mutex<HashMap<(u64, i64), Flight>>,
     pub(crate) epochs: AtomicU64,
     handles: AtomicU64,
@@ -182,6 +183,7 @@ impl Session {
                 link_guard: Mutex::new(()),
                 availability: Arc::new(AvailabilityCell::new()),
                 instances: Mutex::default(),
+                transfer_caps: Mutex::default(),
                 flights: Mutex::default(),
                 epochs: AtomicU64::new(0),
                 handles: AtomicU64::new(0),
@@ -399,6 +401,9 @@ fn build(
     }
     if provider.economics {
         instance.economics = Some(remote.clone());
+    }
+    if provider.file_transfer {
+        instance.file_transfer = Some(remote.clone());
     }
     instance.preview = Some(remote);
     Ok(instance)
@@ -1011,7 +1016,7 @@ impl Remote {
         }
     }
 
-    async fn send<T: DeserializeOwned>(
+    pub(crate) async fn send<T: DeserializeOwned>(
         &self,
         class: Class,
         request: Request,

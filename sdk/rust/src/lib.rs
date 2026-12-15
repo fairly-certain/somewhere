@@ -98,6 +98,8 @@ pub trait Kind: Sized + Send + Sync + 'static {
     /// The verbs this kind serves, paired as K1 pairs them: allocate with delete, start with
     /// stop, and capture with restore. Inventory is always served.
     const VERBS: &'static [Verb];
+    /// Whether the provider serves native `FileTransfer` RPCs (`transfer.*`).
+    const FILE_TRANSFER: bool = false;
     /// Whether interactive runs return a bidirectional guest terminal attachment.
     const TTY_ATTACH: bool = false;
     /// Constraints, narrowing, destinations, readiness steps and the call limit.
@@ -242,6 +244,14 @@ pub fn run<K: Kind>(package: Package) -> ExitCode {
 /// [`run`] for a kind that also exports and imports captures.
 pub fn run_with_exports<K: Exports>(package: Package) -> ExitCode {
     sw_bundle::main(factory_with_exports::<K>(), manifest::role::<K>(&package))
+}
+
+/// [`run`] using a pre-built compute [`Factory`] paired with `K`'s manifest role.
+pub fn run_with_factory<K: Kind, E: std::fmt::Display>(
+    factory: Result<Factory, E>,
+    package: Package,
+) -> ExitCode {
+    sw_bundle::main(factory, manifest::role::<K>(&package))
 }
 
 /// The kind's executable: `sw_sdk::main!(MyKind);` is its whole `src/main.rs` besides the

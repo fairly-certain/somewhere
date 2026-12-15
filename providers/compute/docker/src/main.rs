@@ -9,4 +9,9 @@
     )
 )]
 
-sw_sdk::main!(sw_provider_docker::Docker, exports);
+fn main() -> std::process::ExitCode {
+    sw_sdk::run_with_factory::<sw_provider_docker::Docker, _>(
+        sw_provider_docker::factory(),
+        sw_provider_docker::package(),
+    )
+}

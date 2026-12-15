@@ -124,6 +124,7 @@ fn build_factory<K: Kind>(routes: Option<Routes<K>>) -> Result<Factory, SdkError
             version: "0",
             authors: "",
         },
+        K::FILE_TRANSFER,
         K::TTY_ATTACH,
     );
     let (manifest, _) = sw_bundle::role::manifest(&bare, &role);

@@ -3047,6 +3047,7 @@ components:
               default: { type: string }
         ready: { type: array, items: { type: string } }
         economics: { type: boolean, description: "True when the bundle implements economics.observe." }
+        file_transfer: { type: boolean, description: "True when the bundle implements native FileTransfer RPCs (transfer.*). Absent means executor fallback." }
         tty_attach: { type: boolean, description: "True when an interactive run returns a terminal attachment. Absent means unsupported." }
         sealed:
           type: object

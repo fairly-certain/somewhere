@@ -155,6 +155,7 @@ fn provider_role(version: &str) -> sw_bundle::Role {
         sockets: Vec::new(),
         ready: Vec::new(),
         economics: false,
+        file_transfer: false,
         tty_attach: false,
         sealed: sw_bundle::Sealed {
             pointers: Vec::new(),

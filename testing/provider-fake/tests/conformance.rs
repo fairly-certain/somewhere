@@ -24,6 +24,7 @@ fn harness() -> Harness {
     harness.seeded = Some("seeded".into());
     // The fake binds a channel by name only, so any two directories do.
     harness.channels = Some(["/fake/channel-a".into(), "/fake/channel-b".into()]);
+    harness.synthetic_executor = true;
     harness
 }
 
@@ -43,6 +44,7 @@ fn every_conformance_line_passes_over_the_fake() {
                 (line.line, outcome),
                 (Line::KilledMidCall, Outcome::Skipped(_))
                     | (Line::CredentialsExpired, Outcome::NotDeclared(_))
+                    | (Line::FileTransfer, Outcome::Skipped(_))
             );
             if !excused {
                 assert_eq!(*outcome, Outcome::Passed, "{}: {part}", line.line);

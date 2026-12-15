@@ -213,7 +213,6 @@ fn the_conformance_suite_passes_every_line_through_the_process() {
                     | (Line::PreviewAccess, Outcome::NotDeclared(_))
                     | (Line::ServerTtlCeiling, Outcome::NotDeclared(_))
                     | (Line::AccountScopePrivacy, Outcome::NotDeclared(_))
-                    | (Line::FileTransfer, Outcome::Skipped(_))
             );
             if !excused {
                 assert_eq!(*outcome, Outcome::Passed, "{}: {part}", line.line);
@@ -225,6 +224,10 @@ fn the_conformance_suite_passes_every_line_through_the_process() {
         report.lines.len()
     );
     assert_eq!(report.lines.len(), Line::ALL.len());
+    assert!(
+        fake.archive_calls() > 0,
+        "native Docker archive API must be exercised through sw-kind-docker"
+    );
     let left: Vec<String> = fake
         .containers()
         .into_iter()

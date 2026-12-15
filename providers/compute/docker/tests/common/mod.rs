@@ -12,11 +12,13 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll, Waker};
 
 use jiff::Timestamp;
 use serde_json::{Map, Value, json};
+use sha2::Digest as _;
 use sw_compute::{
     Action, Clock, Fault, FaultKind, Faults, HttpRequest, HttpResponse, ManualClock, ProcessError,
     Transfer, UnixHttp,
@@ -159,6 +161,8 @@ pub struct Container {
     pub files: BTreeMap<String, String>,
     /// Files extracted via `PUT /containers/{id}/archive`.
     pub staged: BTreeMap<String, Vec<u8>>,
+    /// Unix modes for staged/committed files in memory mode.
+    pub staged_modes: BTreeMap<String, u32>,
 }
 
 #[derive(Debug, Clone)]
@@ -209,6 +213,8 @@ pub struct FakeEngine {
     pub ignore_filters: Mutex<bool>,
     /// The directory standing for the containers' root file system, when execs run for real.
     real: Mutex<Option<PathBuf>>,
+    /// Number of native Docker archive API requests (`HEAD`/`GET`/`PUT /containers/{id}/archive`).
+    archive_calls: AtomicU64,
 }
 
 impl std::fmt::Debug for FakeEngine {
@@ -227,6 +233,7 @@ impl FakeEngine {
             min_api: Mutex::new("1.40".into()),
             ignore_filters: Mutex::new(false),
             real: Mutex::new(None),
+            archive_calls: AtomicU64::new(0),
         };
         {
             let mut state = engine.lock();
@@ -259,6 +266,10 @@ impl FakeEngine {
         *self.real.lock().unwrap_or_else(PoisonError::into_inner) = Some(root.to_owned());
     }
 
+    pub fn archive_calls(&self) -> u64 {
+        self.archive_calls.load(Ordering::SeqCst)
+    }
+
     fn real_root(&self) -> Option<PathBuf> {
         self.real
             .lock()
@@ -286,6 +297,7 @@ impl FakeEngine {
                 memory: 0,
                 files: BTreeMap::new(),
                 staged: BTreeMap::new(),
+                staged_modes: BTreeMap::new(),
                 mounts: Vec::new(),
             },
         );
@@ -507,6 +519,7 @@ impl FakeEngine {
                             .unwrap_or_default(),
                         files,
                         staged: BTreeMap::new(),
+                        staged_modes: BTreeMap::new(),
                     },
                 );
                 answer(201, &json!({"Id": id, "Warnings": []}))
@@ -686,78 +699,147 @@ impl FakeEngine {
                     &json!({"stream": format!("Loaded image: {}\n", reference.unwrap_or_default())}),
                 )
             }
+            ("HEAD", ["containers", key, "archive"]) => {
+                self.archive_calls.fetch_add(1, Ordering::SeqCst);
+                let Some(id) = Self::by(&state, key) else {
+                    return message(404, format!("No such container: {key}"));
+                };
+                let target = query.get("path").cloned().unwrap_or_default();
+                let stat = if let Some(root) = self.real_root() {
+                    let disk_path = root.join(target.trim_start_matches('/'));
+                    match std::fs::symlink_metadata(&disk_path) {
+                        Ok(meta) => {
+                            let ft = meta.file_type();
+                            let (mode, size, link_target) = if ft.is_symlink() {
+                                let lt = std::fs::read_link(&disk_path)
+                                    .ok()
+                                    .map(|p| p.display().to_string())
+                                    .unwrap_or_default();
+                                (0x0800_0000u32 | 0o777, 0u64, lt)
+                            } else if ft.is_dir() {
+                                (0x8000_0000u32 | 0o755, 0u64, String::new())
+                            } else {
+                                #[cfg(unix)]
+                                let perm = {
+                                    use std::os::unix::fs::PermissionsExt as _;
+                                    meta.permissions().mode() & 0o777
+                                };
+                                #[cfg(not(unix))]
+                                let perm = 0o600u32;
+                                (perm, meta.len(), String::new())
+                            };
+                            Some(json!({
+                                "name": target.rsplit('/').next().unwrap_or(""),
+                                "size": size,
+                                "mode": mode,
+                                "linkTarget": link_target,
+                            }))
+                        }
+                        Err(_) => None,
+                    }
+                } else {
+                    let c = &state.containers[&id];
+                    if let Some(bytes) = c.staged.get(&target) {
+                        let perm = c.staged_modes.get(&target).copied().unwrap_or(0o600);
+                        Some(json!({
+                            "name": target.rsplit('/').next().unwrap_or(""),
+                            "size": bytes.len() as u64,
+                            "mode": perm,
+                            "linkTarget": "",
+                        }))
+                    } else {
+                        let prefix = format!("{}/", target.trim_end_matches('/'));
+                        let is_dir = target == "/"
+                            || target == "/root"
+                            || c.staged.keys().any(|k| k.starts_with(&prefix));
+                        is_dir.then(|| {
+                            json!({
+                                "name": target.rsplit('/').next().unwrap_or(""),
+                                "size": 0u64,
+                                "mode": 0x8000_0000u32 | 0o755,
+                                "linkTarget": "",
+                            })
+                        })
+                    }
+                };
+                let Some(stat) = stat else {
+                    return message(
+                        404,
+                        format!("Could not find the file {target} in container {id}"),
+                    );
+                };
+                let encoded = encode_base64(stat.to_string().as_bytes());
+                HttpResponse {
+                    status: 200,
+                    headers: vec![("X-Docker-Container-Path-Stat".into(), encoded)],
+                    body: Vec::new(),
+                }
+            }
             ("PUT", ["containers", key, "archive"]) => {
+                self.archive_calls.fetch_add(1, Ordering::SeqCst);
                 let Some(id) = Self::by(&state, key) else {
                     return message(404, format!("No such container: {key}"));
                 };
                 let dest = query.get("path").cloned().unwrap_or_default();
                 let raw = request.body.as_deref().unwrap_or_default();
-                if raw.len() < 512 {
+                let Some((name, mode, payload)) = parse_fake_tar(raw) else {
                     return message(400, "invalid tar archive".into());
-                }
-                let end = raw[..100].iter().position(|b| *b == 0).unwrap_or(100);
-                let name = String::from_utf8_lossy(&raw[..end]).into_owned();
-                let size_str = std::str::from_utf8(&raw[124..136])
-                    .unwrap_or("")
-                    .trim_matches(['\0', ' ']);
-                let size = usize::from_str_radix(size_str, 8).unwrap_or(0);
-                let payload = raw.get(512..512 + size).unwrap_or_default().to_vec();
+                };
                 let full = format!("{}/{}", dest.trim_end_matches('/'), name);
                 if let Some(root) = self.real_root() {
                     let path = root.join(full.trim_start_matches('/'));
+                    if query
+                        .get("noOverwriteDirNonDir")
+                        .is_some_and(|v| v == "true")
+                        && path.is_dir()
+                    {
+                        return message(409, format!("cannot overwrite directory {full}"));
+                    }
                     if let Some(parent) = path.parent() {
                         std::fs::create_dir_all(parent).expect("the archive's directory");
                     }
                     std::fs::write(&path, &payload).expect("the archive's file");
                 }
-                state
-                    .containers
-                    .get_mut(&id)
-                    .expect("held")
-                    .staged
-                    .insert(full, payload);
+                let c = state.containers.get_mut(&id).expect("held");
+                c.staged.insert(full.clone(), payload);
+                c.staged_modes.insert(full, mode);
                 answer(200, &Value::Null)
             }
             ("GET", ["containers", key, "archive"]) => {
+                self.archive_calls.fetch_add(1, Ordering::SeqCst);
                 let Some(id) = Self::by(&state, key) else {
                     return message(404, format!("No such container: {key}"));
                 };
                 let target = query.get("path").cloned().unwrap_or_default();
-                let payload = if let Some(root) = self.real_root() {
+                let found = if let Some(root) = self.real_root() {
                     let disk_path = root.join(target.trim_start_matches('/'));
-                    std::fs::read(&disk_path).ok()
+                    std::fs::read(&disk_path).ok().map(|b| {
+                        #[cfg(unix)]
+                        let m = {
+                            use std::os::unix::fs::PermissionsExt as _;
+                            std::fs::metadata(&disk_path)
+                                .map(|md| md.permissions().mode() & 0o777)
+                                .unwrap_or(0o600)
+                        };
+                        #[cfg(not(unix))]
+                        let m = 0o600u32;
+                        (b, m)
+                    })
                 } else {
-                    state.containers[&id].staged.get(&target).cloned()
+                    let c = &state.containers[&id];
+                    c.staged
+                        .get(&target)
+                        .cloned()
+                        .map(|b| (b, c.staged_modes.get(&target).copied().unwrap_or(0o600)))
                 };
-                let Some(bytes) = payload else {
+                let Some((bytes, mode)) = found else {
                     return message(
                         404,
                         format!("Could not find the file {target} in container {id}"),
                     );
                 };
                 let leaf = target.rsplit('/').next().unwrap_or("file");
-                let mut header = [0u8; 512];
-                let nb = leaf.as_bytes();
-                let copy_len = nb.len().min(100);
-                header[..copy_len].copy_from_slice(&nb[..copy_len]);
-                header[100..108].copy_from_slice(b"0000600\0");
-                header[108..116].copy_from_slice(b"0000000\0");
-                header[116..124].copy_from_slice(b"0000000\0");
-                let sz = format!("{:011o}\0", bytes.len());
-                header[124..136].copy_from_slice(sz.as_bytes());
-                header[136..148].copy_from_slice(b"00000000000\0");
-                header[148..156].fill(b' ');
-                header[156] = b'0';
-                header[257..263].copy_from_slice(b"ustar\0");
-                header[263..265].copy_from_slice(b"00");
-                let csum: u32 = header.iter().map(|b| u32::from(*b)).sum();
-                let csum_s = format!("{csum:06o}\0 ");
-                header[148..156].copy_from_slice(csum_s.as_bytes());
-                let padded = bytes.len().next_multiple_of(512);
-                let mut tar = Vec::with_capacity(512 + padded + 1024);
-                tar.extend_from_slice(&header);
-                tar.extend_from_slice(&bytes);
-                tar.resize(512 + padded + 1024, 0);
+                let tar = build_fake_tar(leaf, &bytes, mode);
                 HttpResponse {
                     status: 200,
                     headers: Vec::new(),
@@ -800,7 +882,7 @@ impl FakeEngine {
                 let c = state.containers.get_mut(&e.container).expect("held");
                 let (status, out, err) = match self.real_root() {
                     Some(root) => run_for_real(&root, &e.argv, &e.dir),
-                    None => run(&e.argv, &mut c.files, &mut c.staged),
+                    None => run(&e.argv, &mut c.files, &mut c.staged, &mut c.staged_modes),
                 };
                 state.execs.get_mut(*exec).expect("held").exit = Some(status);
                 let mut stream = Vec::new();
@@ -906,16 +988,174 @@ fn body_of(name: &str) -> Value {
     body(name)
 }
 
+fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = u32::from(*chunk.get(1).unwrap_or(&0));
+        let b2 = u32::from(*chunk.get(2).unwrap_or(&0));
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(n & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+fn parse_fake_tar(raw: &[u8]) -> Option<(String, u32, Vec<u8>)> {
+    let mut off = 0usize;
+    let mut pax_path: Option<String> = None;
+    while off + 512 <= raw.len() {
+        let hdr = &raw[off..off + 512];
+        if hdr.iter().all(|b| *b == 0) {
+            break;
+        }
+        let tf = hdr[156];
+        let size_s = std::str::from_utf8(&hdr[124..136])
+            .ok()?
+            .trim_matches(['\0', ' ']);
+        let size = usize::from_str_radix(size_s, 8).ok()?;
+        let data = raw.get(off + 512..off + 512 + size)?;
+        if tf == b'x' {
+            let text = std::str::from_utf8(data).ok()?;
+            for line in text.lines() {
+                if let Some((_, kv)) = line.split_once(' ')
+                    && let Some(val) = kv.strip_prefix("path=")
+                {
+                    pax_path = Some(val.to_owned());
+                }
+            }
+            off += 512 + size.next_multiple_of(512);
+            continue;
+        }
+        let end = hdr[..100].iter().position(|b| *b == 0).unwrap_or(100);
+        let name = pax_path.unwrap_or_else(|| String::from_utf8_lossy(&hdr[..end]).into_owned());
+        let mode_s = std::str::from_utf8(&hdr[100..108])
+            .ok()?
+            .trim_matches(['\0', ' ']);
+        let mode = u32::from_str_radix(mode_s, 8).unwrap_or(0o600) & 0o777;
+        return Some((name, mode, data.to_vec()));
+    }
+    None
+}
+
+fn build_fake_tar(leaf: &str, bytes: &[u8], mode: u32) -> Vec<u8> {
+    let mut out = Vec::new();
+    let header_name = if leaf.len() > 100 {
+        let mut rec = format!(" path={leaf}\n");
+        let mut total = rec.len() + 1;
+        loop {
+            let digits = total.to_string().len();
+            if digits + rec.len() == total {
+                break;
+            }
+            total = digits + rec.len();
+        }
+        rec = format!("{total}{rec}");
+        let mut ph = [0u8; 512];
+        ph[..10].copy_from_slice(b"PaxHeader/");
+        ph[100..108].copy_from_slice(b"0000644\0");
+        ph[108..116].copy_from_slice(b"0000000\0");
+        ph[116..124].copy_from_slice(b"0000000\0");
+        let psz = format!("{:011o}\0", rec.len());
+        ph[124..136].copy_from_slice(psz.as_bytes());
+        ph[136..148].copy_from_slice(b"00000000000\0");
+        ph[148..156].fill(b' ');
+        ph[156] = b'x';
+        ph[257..263].copy_from_slice(b"ustar\0");
+        ph[263..265].copy_from_slice(b"00");
+        let pcs: u32 = ph.iter().map(|b| u32::from(*b)).sum();
+        let pcs_s = format!("{pcs:06o}\0 ");
+        ph[148..156].copy_from_slice(pcs_s.as_bytes());
+        out.extend_from_slice(&ph);
+        out.extend_from_slice(rec.as_bytes());
+        out.resize(out.len().next_multiple_of(512), 0);
+        "pax-entry"
+    } else {
+        leaf
+    };
+    let mut header = [0u8; 512];
+    let nb = header_name.as_bytes();
+    header[..nb.len()].copy_from_slice(nb);
+    let mf = format!("{:07o}\0", mode & 0o777);
+    header[100..108].copy_from_slice(mf.as_bytes());
+    header[108..116].copy_from_slice(b"0000000\0");
+    header[116..124].copy_from_slice(b"0000000\0");
+    let sz = format!("{:011o}\0", bytes.len());
+    header[124..136].copy_from_slice(sz.as_bytes());
+    header[136..148].copy_from_slice(b"00000000000\0");
+    header[148..156].fill(b' ');
+    header[156] = b'0';
+    header[257..263].copy_from_slice(b"ustar\0");
+    header[263..265].copy_from_slice(b"00");
+    let csum: u32 = header.iter().map(|b| u32::from(*b)).sum();
+    let csum_s = format!("{csum:06o}\0 ");
+    header[148..156].copy_from_slice(csum_s.as_bytes());
+    out.extend_from_slice(&header);
+    out.extend_from_slice(bytes);
+    out.resize(out.len().next_multiple_of(512) + 1024, 0);
+    out
+}
+
 /// The fake's commands: `sh -c "echo W > P"` writes a file, `cat P` reads one, `cat` echoes
 /// stdin staged by the stdin wrapper, `false` fails, and anything else prints what it ran.
 fn run(
     argv: &[String],
     files: &mut BTreeMap<String, String>,
     staged: &mut BTreeMap<String, Vec<u8>>,
+    staged_modes: &mut BTreeMap<String, u32>,
 ) -> (i64, Vec<u8>, Vec<u8>) {
     let words: Vec<&str> = argv.iter().map(String::as_str).collect();
     if let Some((out, err)) = sw_conformance::binary_output_reply(argv) {
         return (0, out.to_vec(), err.to_vec());
+    }
+    if let ["sh", "-c", _, "sw-docker-mkdir", parent_dir] = words.as_slice() {
+        if staged.contains_key(*parent_dir) {
+            return (77, Vec::new(), b"parent is a file\n".to_vec());
+        }
+        return (0, Vec::new(), Vec::new());
+    }
+    if let [
+        "sh",
+        "-c",
+        _,
+        "sw-docker-commit",
+        dest,
+        stage,
+        exp_size,
+        exp_sha,
+        mode_octal,
+    ] = words.as_slice()
+    {
+        let Some(bytes) = staged.remove(*stage) else {
+            return (76, Vec::new(), b"missing stage\n".to_vec());
+        };
+        staged_modes.remove(*stage);
+        let prefix = format!("{}/", dest.trim_end_matches('/'));
+        if staged.keys().any(|k| k.starts_with(&prefix)) {
+            return (77, Vec::new(), b"dest is dir\n".to_vec());
+        }
+        let got_sha: String = sha2::Sha256::digest(&bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        if bytes.len().to_string() != *exp_size || got_sha != *exp_sha {
+            return (76, Vec::new(), b"integrity mismatch\n".to_vec());
+        }
+        let mode = u32::from_str_radix(mode_octal, 8).unwrap_or(0o600) & 0o777;
+        staged.insert((*dest).to_owned(), bytes);
+        staged_modes.insert((*dest).to_owned(), mode);
+        return (0, Vec::new(), Vec::new());
     }
     if let ["sh", "-c", _, "forge-stdin", path, inner @ ..] = words.as_slice() {
         let Some(stdin) = staged.remove(*path) else {
@@ -1122,7 +1362,7 @@ impl Faulting {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .iter()
-            .filter(|s| s.method != "GET")
+            .filter(|s| s.method != "GET" && s.method != "HEAD")
             .cloned()
             .collect()
     }

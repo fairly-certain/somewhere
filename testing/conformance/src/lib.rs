@@ -339,6 +339,9 @@ pub struct Harness {
     pub credentials: bool,
     /// How the lookup-after-restart line restarts a kind served by a process.
     pub restart: Option<Restart>,
+    /// True only for synthetic in-memory test fixtures whose executor cannot run real guest
+    /// transfer scripts, allowing `FileTransfer::round_trip_and_integrity` to skip explicitly.
+    pub synthetic_executor: bool,
 }
 
 impl Harness {
@@ -359,6 +362,7 @@ impl Harness {
             ready: None,
             credentials: false,
             restart: None,
+            synthetic_executor: false,
         }
     }
 }

@@ -173,7 +173,12 @@ impl Shared {
             json!({"instance": instance, "configuration": configured.configuration}),
         );
         match tokio::time::timeout(timeout, call).await {
-            Ok(Ok(_)) => {
+            Ok(Ok(reply)) => {
+                if let Some(raw_caps) = reply.get("file_transfer")
+                    && let Ok(caps) = serde_json::from_value(raw_caps.clone())
+                {
+                    lock(&self.transfer_caps).insert(instance.clone(), caps);
+                }
                 lock(&link.configured).insert(instance.clone());
                 Ok(())
             }

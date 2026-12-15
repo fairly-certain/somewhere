@@ -51,6 +51,7 @@ impl Kind for Docker {
     type Config = Configuration;
     const NAME: &'static str = KIND;
     const VERBS: &'static [Verb] = &VERBS;
+    const FILE_TRANSFER: bool = true;
     const TTY_ATTACH: bool = true;
 
     /// An instance narrows the kind's architectures and memory with `arch` and

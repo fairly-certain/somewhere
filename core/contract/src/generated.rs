@@ -1384,6 +1384,9 @@ pub struct BundleProvider {
     ///True when the bundle implements economics.observe.
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
     pub economics: ::std::option::Option<bool>,
+    ///True when the bundle implements native FileTransfer RPCs (transfer.*). Absent means executor fallback.
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub file_transfer: ::std::option::Option<bool>,
     pub kind: BundleProviderKind,
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
     pub narrowing: ::std::option::Option<BundleProviderNarrowing>,

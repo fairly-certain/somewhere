@@ -694,6 +694,7 @@ fn the_conformance_suite_passes_over_command_fakes() {
     harness.no_partial = Some(
         "the tools list every machine in one command; one machine's read cannot fail alone".into(),
     );
+    harness.synthetic_executor = true;
     harness.deps = Deps {
         clock: clock.clone(),
         process: Some(fake.clone()),

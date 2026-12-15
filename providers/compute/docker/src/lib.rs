@@ -30,6 +30,7 @@
     )
 )]
 
+mod archive_api;
 mod engine;
 mod engine_error;
 mod engine_transfer;
@@ -43,6 +44,8 @@ pub mod owner;
 mod ready;
 mod restore;
 pub mod socket;
+mod stage;
+mod tar;
 pub mod wire;
 
 use std::cell::RefCell;
