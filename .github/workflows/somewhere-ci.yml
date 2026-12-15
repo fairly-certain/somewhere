@@ -44,7 +44,7 @@ jobs:
     runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - uses: actions/setup-go@v7
@@ -69,7 +69,7 @@ jobs:
       code: ${{ steps.scope.outputs.code || steps.base.outputs.code }}
       mac: ${{ steps.scope.outputs.mac || steps.base.outputs.mac }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
           fetch-depth: 0
@@ -122,7 +122,7 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends zsh shellcheck
           command -v uvx >/dev/null || pipx install uv
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - name: Documentation links and spelling
@@ -143,7 +143,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends mold musl-tools zsh
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - uses: actions/setup-go@v7
@@ -234,7 +234,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends mold musl-tools zsh
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       # Pinned by commit: zizmor requires it for actions outside actions/*.
@@ -242,7 +242,7 @@ jobs:
         with:
           toolchain: "1.100.0"
           components: rustfmt, clippy
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
           package-manager-cache: false
@@ -283,7 +283,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends mold
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       # Pinned by commit: zizmor requires it for actions outside actions/*.
@@ -306,7 +306,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends mold musl-tools zsh
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       # Pinned by commit: zizmor requires it for actions outside actions/*.
@@ -338,7 +338,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends mold
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - uses: actions/setup-go@v7
@@ -378,7 +378,7 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends zsh shellcheck
           command -v uvx >/dev/null || pipx install uv
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
           fetch-depth: 0
