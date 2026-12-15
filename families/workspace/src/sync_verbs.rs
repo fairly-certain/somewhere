@@ -245,6 +245,32 @@ fn canonical_sync_root(
     }
 }
 
+const SYNC_ARGS: &[(&str, &str)] = &[
+    ("machine", "Target machine identifier (provider/name)."),
+    ("instance", "Optional provider instance ID."),
+    (
+        "local_root",
+        "Absolute host directory path without parent traversal.",
+    ),
+    (
+        "guest_root",
+        "Guest directory under the user home (defaults to home).",
+    ),
+    (
+        "conflict_policy",
+        "Conflict policy: fail, overwrite, or keep_both.",
+    ),
+    (
+        "allow_delete",
+        "Delete baseline-tracked target files removed from source.",
+    ),
+    ("baseline", "Prior synced path-to-SHA-256 baseline map."),
+    (
+        "chunk_size",
+        "Optional content-addressed chunk size in bytes.",
+    ),
+];
+
 impl Verb for SyncPlan {
     const NAME: &'static str = "workspace.sync.plan.v1";
     type Input = WorkspaceSyncArguments;
@@ -258,6 +284,7 @@ impl Verb for SyncPlan {
             "Plan an incremental content-addressed tree sync against a running machine without writing bytes.",
             "Checking which files, chunks, deletes, and conflicts a workspace.sync.v1 call would apply.",
         )
+        .arguments(SYNC_ARGS)
         .example(json!({
             "machine": "local/vm-1",
             "local_root": "/home/dev/project",
@@ -402,9 +429,10 @@ impl Verb for SyncRun {
 
     fn describe() -> Described {
         Described::new(
-            "Synchronise a local directory tree incrementally into a running machine using content-addressed chunks and 3-way conflict checks.",
+            "Sync a local directory tree incrementally into a running machine using CAS chunks and conflict checks.",
             "Syncing a local working tree into a workspace while skipping unchanged files and refusing blind overwrites.",
         )
+        .arguments(SYNC_ARGS)
         .example(json!({
             "machine": "local/vm-1",
             "local_root": "/home/dev/project",

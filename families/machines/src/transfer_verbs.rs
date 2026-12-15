@@ -24,7 +24,7 @@ use sw_verb::{Described, IdempotentWrite, Plain, Ran, RepeatableRead, Verb, comp
 use crate::RegisterError;
 use crate::handlers::{Instances, refused};
 use crate::reason;
-use crate::transfer_exec::TransferRun;
+use crate::transfer_exec::{TransferRun, describe_transfer_plan, describe_transfer_resume};
 use crate::verb::{Failure, ran};
 
 pub const TRANSFER_PLAN: &str = <TransferPlan as Verb>::NAME;
@@ -313,15 +313,7 @@ impl Verb for TransferPlan {
     type Mode = Plain;
 
     fn describe() -> Described {
-        Described::new(
-            "Negotiate a verified file transfer route and chunking plan for a machine.",
-            "Checking which transfer tier, chunk ceiling, and network boundary a machine supports before moving bytes.",
-        )
-        .example(json!({
-            "machine": "local/vm-1",
-            "direction": "upload",
-            "remote_path": "dist/app.bin"
-        }))
+        describe_transfer_plan()
     }
 
     async fn run(
@@ -383,18 +375,7 @@ impl Verb for TransferResume {
     type Mode = Plain;
 
     fn describe() -> Described {
-        Described::new(
-            "Verify and resume a generation-bound transfer against a running machine.",
-            "Checking whether a prior interrupted transfer already committed on the same machine Generation.",
-        )
-        .example(json!({
-            "transfer_id": "tx_01TEST",
-            "machine": "local/vm-1",
-            "expected_generation": 1,
-            "remote_path": "dist/app.bin",
-            "expected_size_bytes": 1024,
-            "expected_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-        }))
+        describe_transfer_resume()
     }
 
     async fn run(

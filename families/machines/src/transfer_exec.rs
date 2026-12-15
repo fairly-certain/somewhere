@@ -29,6 +29,51 @@ use crate::verb::{Failure, ran};
 
 static LOCAL_STAGE_SEQ: AtomicU64 = AtomicU64::new(1);
 
+pub(crate) fn describe_transfer_plan() -> Described {
+    Described::new(
+        "Negotiate a verified file transfer route and chunking plan for a machine.",
+        "Checking which transfer tier, chunk ceiling, and network boundary a machine supports before moving bytes.",
+    )
+    .arguments(&[
+        ("machine", "Target machine identifier (provider/name)."),
+        ("instance", "Optional provider instance ID."),
+        ("direction", "Transfer direction: upload or download."),
+        ("remote_path", "Guest path relative to the user home."),
+        ("expected_size_bytes", "Optional expected file size in bytes."),
+        ("network_scope", "Allowed network boundary: local_only, existing_control_only, or approved_network."),
+        ("publish_mode", "Publication guarantee: replace_file or stage_only."),
+    ])
+    .example(json!({
+        "machine": "local/vm-1",
+        "direction": "upload",
+        "remote_path": "dist/app.bin"
+    }))
+}
+
+pub(crate) fn describe_transfer_resume() -> Described {
+    Described::new(
+        "Verify and resume a generation-bound transfer against a running machine.",
+        "Checking whether a prior interrupted transfer already committed on the same machine Generation.",
+    )
+    .arguments(&[
+        ("transfer_id", "Identifier of the prior transfer attempt to reconcile."),
+        ("machine", "Target machine identifier (provider/name)."),
+        ("instance", "Optional provider instance ID."),
+        ("expected_generation", "Machine Generation observed when the transfer started."),
+        ("remote_path", "Guest path relative to the user home."),
+        ("expected_size_bytes", "Expected final file size in bytes."),
+        ("expected_sha256", "Expected lowercase 64-hex SHA-256 digest."),
+    ])
+    .example(json!({
+        "transfer_id": "tx_01TEST",
+        "machine": "local/vm-1",
+        "expected_generation": 1,
+        "remote_path": "dist/app.bin",
+        "expected_size_bytes": 1024,
+        "expected_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    }))
+}
+
 pub(crate) struct TransferRun {
     pub(crate) instances: Arc<Instances>,
 }
@@ -46,6 +91,16 @@ impl Verb for TransferRun {
             "Stream a verified file upload or download against a running machine and record its metadata receipt.",
             "Moving files to or from a running machine through its negotiated FileTransfer channel without storing file bytes in SQLite.",
         )
+        .arguments(&[
+            ("machine", "Target machine identifier (provider/name)."),
+            ("instance", "Optional provider instance ID."),
+            ("direction", "Transfer direction: upload or download."),
+            ("local_path", "Absolute host file path without parent traversal."),
+            ("remote_path", "Guest path relative to the user home."),
+            ("mode", "Optional POSIX permission mode (0o000-0o777)."),
+            ("network_scope", "Allowed network boundary: local_only, existing_control_only, or approved_network."),
+            ("publish_mode", "Publication guarantee: replace_file or stage_only."),
+        ])
         .example(json!({
             "machine": "local/vm-1",
             "direction": "upload",

@@ -446,7 +446,7 @@ class E2bInstance implements ComputeInstance {
       clock,
       resolveEndpoint: async (cx, machine, cleanPath) => {
         const listed = await this.listSandboxes(cx.signal);
-        const found = listed.sandboxes.find((sb) => sandboxForgeName(sb) === machine || sb.sandboxID === machine);
+        const found = listed.owned.find((sb) => sandboxForgeName(sb) === machine || sb.sandboxID === machine);
         if (!found) {
           throw new Refusal(Reason.SW_PROVIDER_TARGET_ABSENT, `the instance lists no sandbox ${machine}`)
             .withAction("exec")

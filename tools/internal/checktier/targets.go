@@ -184,6 +184,7 @@ var crateTargets = map[string]Target{
 	// links the carrier only behind its iroh feature.
 	"sw-client-remote":   {},
 	"sw-federation-iroh": {},
+	"sw-emu-bridge":      {},
 	"sw-guestd":          {Make: []string{"guestd-rust"}},
 	"sw-guest-protocol":  {Make: []string{"guestd-rust"}},
 	// The generated capability-name constants; targeted runs names-check for any change that

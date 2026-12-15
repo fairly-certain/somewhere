@@ -121,6 +121,12 @@ impl Verb for PublishArtifact {
             "Stream a regular file from a running machine into durable private artefact storage.",
             "Publishing a build or test output as a reusable, Context-scoped artefact without storing payload bytes in SQLite.",
         )
+        .arguments(&[
+            ("instance", "Provider instance ID hosting the machine."),
+            ("machine", "Target machine name within the instance."),
+            ("path", "Guest file path relative to the user home."),
+            ("expected_sha256", "Optional expected lowercase 64-hex SHA-256 digest."),
+        ])
         .example(json!({
             "instance": "local",
             "machine": "vm-1",
@@ -253,6 +259,13 @@ impl Verb for MaterializeArtifact {
             "Verify and stream a Context-owned artefact into a running target machine.",
             "Materialising a previously published artefact into another machine via its FileTransfer channel.",
         )
+        .arguments(&[
+            ("artifact_id", "Identifier of the published Context-owned artefact."),
+            ("instance", "Provider instance ID hosting the target machine."),
+            ("machine", "Target machine name within the instance."),
+            ("path", "Destination guest file path relative to the user home."),
+            ("mode", "Optional POSIX permission mode (0o000-0o777)."),
+        ])
         .example(json!({
             "artifact_id": "art_00000000000000000000000000000000",
             "instance": "local",
@@ -461,6 +474,10 @@ impl Verb for RetireArtifact {
             "Retire and unlink a Context-owned artefact from durable storage.",
             "Reclaiming artefact storage once downstream consumers no longer need it.",
         )
+        .arguments(&[(
+            "artifact_id",
+            "Identifier of the Context-owned artefact to retire.",
+        )])
         .example(json!({"artifact_id": "art_00000000000000000000000000000000"}))
     }
 
