@@ -320,10 +320,12 @@ pub async fn copy_peer_to_peer(
         .min(dst_open.chunk_bytes)
         .clamp(4096, DEFAULT_PEER_TRANSFER_CHUNK_BYTES);
 
-    let copy_res: Result<PeerTransferCommitReceipt, EffectError> = async {
+    let copy_res: Result<(PeerTransferCommitReceipt, u32), EffectError> = async {
         let mut offset = 0u64;
         let mut chunks = 0u32;
         let mut hasher = Sha256::new();
+        let expected_total = src_open.total_size;
+        let mut observed_total: Option<u64> = None;
         loop {
             let mut headers = HeaderMap::new();
             if let Ok(v) = axum::http::HeaderValue::from_str(&src_open.transfer_proof) {
@@ -369,6 +371,17 @@ pub async fn copy_peer_to_peer(
                 .get(TRANSFER_TOTAL_SIZE_HEADER)
                 .and_then(|v| v.to_str().ok())
                 .and_then(|s| s.parse::<u64>().ok());
+            if let Some(t) = total_hdr {
+                if expected_total.is_some_and(|exp| exp != t)
+                    || observed_total.is_some_and(|obs| obs != t)
+                {
+                    return Err(err_with(
+                        reason::SW_TRANSFER_INTEGRITY,
+                        "peer source total size changed mid-transfer",
+                    ));
+                }
+                observed_total = Some(t);
+            }
 
             hasher.update(&resp.body);
             let n = resp.body.len() as u64;
@@ -398,6 +411,15 @@ pub async fn copy_peer_to_peer(
             }
         }
 
+        if let Some(exp_len) = expected_total.or(observed_total)
+            && offset != exp_len
+        {
+            return Err(err_with(
+                reason::SW_TRANSFER_INTEGRITY,
+                format!("cross-host source truncated: read {offset} bytes, expected {exp_len}"),
+            ));
+        }
+
         let mut final_sha = String::with_capacity(64);
         for b in hasher.finalize() {
             use std::fmt::Write as _;
@@ -417,25 +439,29 @@ pub async fn copy_peer_to_peer(
             &dst_open.transfer_proof,
             &PeerTransferCommitRequest {
                 expected_size: offset,
-                expected_sha256: final_sha,
+                expected_sha256: final_sha.clone(),
                 mode,
             },
         )
         .await?;
-        let _ = chunks;
-        Ok(receipt)
+        if receipt.size_bytes != offset || !receipt.sha256.eq_ignore_ascii_case(&final_sha) {
+            return Err(err_with(
+                reason::SW_TRANSFER_INTEGRITY,
+                "destination commit receipt length or SHA-256 mismatch",
+            ));
+        }
+        Ok((receipt, chunks))
     }
     .await;
 
     match copy_res {
-        Ok(receipt) => {
+        Ok((receipt, chunks)) => {
             abort_remote_session(
                 src_transport,
                 &src_open.session_id,
                 &src_open.transfer_proof,
             )
             .await;
-            let chunks = receipt.size_bytes.div_ceil(step).max(1) as u32;
             Ok(CrossHostCopyReceipt {
                 bytes_copied: receipt.size_bytes,
                 chunks_transferred: chunks,
@@ -547,11 +573,17 @@ pub async fn relay_reader_to_peer<R: Read>(
             &dst_open.transfer_proof,
             &PeerTransferCommitRequest {
                 expected_size: offset,
-                expected_sha256: final_sha,
+                expected_sha256: final_sha.clone(),
                 mode,
             },
         )
         .await?;
+        if receipt.size_bytes != offset || !receipt.sha256.eq_ignore_ascii_case(&final_sha) {
+            return Err(err_with(
+                reason::SW_TRANSFER_INTEGRITY,
+                "destination commit receipt length or SHA-256 mismatch",
+            ));
+        }
         Ok((receipt, chunks))
     }
     .await;

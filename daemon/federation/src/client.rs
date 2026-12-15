@@ -132,7 +132,7 @@ impl reqwest::dns::Resolve for Tailnet {
 #[derive(Debug, Clone)]
 pub struct PeerClient {
     pub(crate) api: LocalApi,
-    http: reqwest::Client,
+    pub(crate) http: reqwest::Client,
     pub(crate) http_upgrade: reqwest::Client,
     port: u16,
 }

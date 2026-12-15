@@ -61,6 +61,7 @@ pub mod tailnet_clients;
 mod tls;
 pub mod transfer;
 pub mod transfer_client;
+pub mod transfer_tailscale;
 mod transfer_types;
 pub mod tunnel;
 mod tunnel_client;

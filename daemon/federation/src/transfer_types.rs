@@ -175,7 +175,7 @@ pub struct PeerTransferRangeData {
 
 /// Composition-root hook implemented in `swd` bridging `/v1/peers/transfers/...` to local
 /// `FileTransfer` machine instances and `OffloadArtifactStore`.
-pub trait PeerTransferBackend: Send + Sync + fmt::Debug {
+pub trait PeerTransferBackend: std::any::Any + Send + Sync + fmt::Debug {
     fn open_session<'a>(
         &'a self,
         caller: &'a Peer,

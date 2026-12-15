@@ -51,7 +51,7 @@ impl Federation {
         let _ = self.transfer_backend.set(backend);
     }
 
-    pub(crate) fn transfer_backend(&self) -> Option<&Arc<dyn PeerTransferBackend>> {
+    pub fn transfer_backend(&self) -> Option<&Arc<dyn PeerTransferBackend>> {
         self.transfer_backend.get()
     }
 }
@@ -515,14 +515,31 @@ async fn handle_commit_session(
     let result = backend
         .commit_session(&session_id, &session.target, session.generation, &commit)
         .await;
-    fed.transfer_sessions
-        .sessions
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .remove(&session_id);
     match result {
-        Ok(receipt) => (StatusCode::OK, axum::Json(receipt)).into_response(),
-        Err(err) => effect_response(err),
+        Ok(receipt) => {
+            fed.transfer_sessions
+                .sessions
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&session_id);
+            (StatusCode::OK, axum::Json(receipt)).into_response()
+        }
+        Err(err) => {
+            // Finding #5: clean up staged bytes on failed commit; keep the session handle intact
+            // if backend abort fails so client /abort, expiry prune, or peer revocation can retry.
+            if backend
+                .abort_session(&session_id, &session.target)
+                .await
+                .is_ok()
+            {
+                fed.transfer_sessions
+                    .sessions
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .remove(&session_id);
+            }
+            effect_response(err)
+        }
     }
 }
 
@@ -542,14 +559,16 @@ async fn handle_abort_session(
             Ok(ok) => ok,
             Err(resp) => return *resp,
         };
+    if let Some(backend) = fed.transfer_backend()
+        && let Err(err) = backend.abort_session(&session_id, &session.target).await
+    {
+        return effect_response(err);
+    }
     fed.transfer_sessions
         .sessions
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .remove(&session_id);
-    if let Some(backend) = fed.transfer_backend() {
-        let _ = backend.abort_session(&session_id, &session.target).await;
-    }
     StatusCode::NO_CONTENT.into_response()
 }
 
@@ -575,3 +594,7 @@ pub(crate) fn peer_transfer_router(federation: Arc<Federation>) -> Router {
 #[cfg(test)]
 #[path = "transfer_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "transfer_edge_tests.rs"]
+mod edge_tests;
