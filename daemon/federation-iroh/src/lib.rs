@@ -20,6 +20,7 @@ mod io;
 pub mod p256_client;
 pub mod registry;
 pub mod router;
+pub mod transfer;
 pub mod tunnel;
 
 use iroh::EndpointId;
@@ -41,6 +42,7 @@ pub use iroh::SecretKey;
 pub use p256_client::P256ClientMode;
 pub use registry::{ConnectionRegistry, ConnectionSubject};
 pub use router::IrohCarrierRouter;
+pub use transfer::IrohPeerTransferTransport;
 pub use tunnel::{
     DEFAULT_MAX_STREAMS_PER_PEER, MAX_TUNNEL_HEADER_BYTES, PeerStreamQuotas, QuicTunnelRequest,
     QuicTunnelResponse, TUNNEL_STREAM_MAGIC, TunnelClientError, open_quic_tunnel,

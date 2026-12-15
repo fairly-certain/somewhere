@@ -289,6 +289,7 @@ impl Revoke {
         federation.invalidate_peers_cache();
         federation.links.forget(daemon_id, now);
         federation.notify_peer_revoked(daemon_id);
+        federation.drain_revoked_transfer_aborts().await;
         Ok(receipt(&row, json!({}), format!("Revoked {daemon_id}.")))
     }
 }

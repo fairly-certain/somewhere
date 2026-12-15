@@ -59,6 +59,9 @@ pub mod sync;
 mod sync_endpoints;
 pub mod tailnet_clients;
 mod tls;
+pub mod transfer;
+pub mod transfer_client;
+mod transfer_types;
 pub mod tunnel;
 mod tunnel_client;
 mod view_cache;
@@ -108,6 +111,11 @@ pub use seat::{
     PeerSeatOfferRequest, PeerSeatStopRequest,
 };
 pub use server::PeerRoutes;
+pub use transfer::PeerTransferBackend;
+pub use transfer_client::{
+    CrossHostCopyReceipt, PeerTransferHttpRequest, PeerTransferHttpResponse, PeerTransferTransport,
+    copy_peer_to_peer, relay_reader_to_peer,
+};
 pub use tunnel::{PeerPreviewAnswer, PeerPreviewBackend, PeerPreviewRequest, PeerTunnelHub};
 pub use tunnel_client::{
     INGRESS_HOP_HEADER, MAX_INGRESS_HOPS, normalize_peer_label, validate_hop_header,
@@ -213,6 +221,8 @@ pub struct Federation {
     lifecycle: presleep::Lifecycle,
     preview_backend: std::sync::OnceLock<Arc<dyn tunnel::PeerPreviewBackend>>,
     seat_backend: std::sync::OnceLock<Arc<dyn seat::PeerSeatBackend>>,
+    transfer_backend: std::sync::OnceLock<Arc<dyn transfer::PeerTransferBackend>>,
+    pub(crate) transfer_sessions: transfer::PeerTransferSessions,
     revocation_hooks: carrier::RevokeHooks,
     tailnet_clients: std::sync::OnceLock<tailnet_clients::TailnetClientApp>,
 }
@@ -245,6 +255,8 @@ impl Federation {
             lifecycle: presleep::Lifecycle::default(),
             preview_backend: std::sync::OnceLock::new(),
             seat_backend: std::sync::OnceLock::new(),
+            transfer_backend: std::sync::OnceLock::new(),
+            transfer_sessions: transfer::PeerTransferSessions::default(),
             revocation_hooks: carrier::RevokeHooks::default(),
             tailnet_clients: std::sync::OnceLock::new(),
         }

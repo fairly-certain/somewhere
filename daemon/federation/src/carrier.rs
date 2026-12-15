@@ -13,7 +13,7 @@ use sw_kernel::{DaemonIdentity, EffectError};
 
 use crate::peers::{Peer, PeerIdentity, Quarantine};
 use crate::tunnel::PeerPreviewBackend;
-use crate::{Federation, PeerRoutes, crdt, peer_context, peer_evidence, seat, tunnel};
+use crate::{Federation, PeerRoutes, crdt, peer_context, peer_evidence, seat, transfer, tunnel};
 
 /// Callback invoked synchronously as soon as a peer daemon is revoked (`sw daemon revoke`).
 pub type RevokeHook = Arc<dyn Fn(&str) + Send + Sync>;
@@ -76,7 +76,8 @@ pub(crate) fn peer_app_with_clients(
     let routes = sw_transport::peer_routes::peer_router(PeerRoutes::new(federation.clone()))
         .merge(crdt::peer_sync_router(federation.clone()))
         .merge(tunnel::peer_tunnel_router(federation.clone()))
-        .merge(seat::peer_seat_router(federation));
+        .merge(seat::peer_seat_router(federation.clone()))
+        .merge(transfer::peer_transfer_router(federation));
     let routes = match clients {
         Some(clients) => routes.fallback_service(crate::tailnet_clients::client_router(clients)),
         None => routes.fallback(crate::unknown_route),
@@ -95,9 +96,23 @@ impl Federation {
         self.revocation_hooks.register(hook);
     }
 
-    /// Fires all registered peer-revocation hooks for `daemon_id`.
+    /// Fires all registered peer-revocation hooks for `daemon_id` and immediately cancels every
+    /// active federated peer transfer session owned by `daemon_id`.
     pub fn notify_peer_revoked(&self, daemon_id: &str) {
+        let aborted = self.transfer_sessions.revoke_peer(daemon_id);
+        if !aborted.is_empty()
+            && let Some(backend) = self.transfer_backend().cloned()
+        {
+            self.transfer_sessions.schedule_abort(backend, aborted);
+        }
         self.revocation_hooks.notify(daemon_id);
+    }
+
+    /// Waits for all scheduled revoked-transfer staging aborts to complete cleanly.
+    pub async fn drain_revoked_transfer_aborts(&self) {
+        self.transfer_sessions
+            .drain_aborts(self.transfer_backend().cloned())
+            .await;
     }
 
     /// Reads the live `peers` View rows, cursor-cached against the local log head.
