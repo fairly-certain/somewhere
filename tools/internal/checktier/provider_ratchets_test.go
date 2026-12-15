@@ -753,3 +753,343 @@ func TestComputeProviderUpstreamContractManifests(t *testing.T) {
 		}
 	})
 }
+
+// knownComputeProvidersWithoutFileTransfer is the shrink-only allowlist of legacy TypeScript
+// compute providers that declare `"run"` without yet wiring a `FileTransfer` adapter (they
+// still rely on swd's generic ExecutorTransferFallback). Every new `"run"`-capable compute
+// provider under providers/compute/<kind>/ MUST declare `describe.fileTransfer: true` and wire
+// an instance `fileTransfer` adapter (`createBrokerStreamFileTransfer` or
+// `createExecFallbackFileTransfer` from @somewhere/provider-sdk).
+// When an allowlisted provider adopts `fileTransfer`, remove it here to ratchet the list down.
+var knownComputeProvidersWithoutFileTransfer = map[string]bool{
+	"boxlite":          true,
+	"browser-unkernel": true,
+	"exe":              true,
+	"fly-sprites":      true,
+	"freestyle":        true,
+	"instabox":         true,
+	"lima":             true,
+	"podman":           true,
+	"unikraft-cloud":   true,
+}
+
+var (
+	providerManifestFileTransferRe = regexp.MustCompile(`\bfileTransfer\s*:\s*true\b`)
+	providerThisFileTransferRe     = regexp.MustCompile(`\bthis\.fileTransfer\s*=`)
+	providerFieldInitFileTransfer  = regexp.MustCompile(`\b(?:readonly|public|private|protected)\s+fileTransfer\b[^=;\n]*=`)
+	providerPropFileTransferRe     = regexp.MustCompile(`(?m)^\s*fileTransfer\s*:\s*([^\s,};]+)`)
+	providerReturnShorthandFTRe    = regexp.MustCompile(`(?s)\breturn\s*\{[^}]*\bfileTransfer\b(?:\s*,|\s*\})`)
+	providerBinaryStreamTrueRe     = regexp.MustCompile(`\b(?:binary_stream|binaryStream)\s*:\s*true\b`)
+	providerStreamBrokerPrimRe     = regexp.MustCompile(`\b(?:createBrokerStreamFileTransfer|requestStream|downloadInto|uploadFrom|http_stream)\b`)
+)
+
+func providerDeclaresVerb(code, verb string) bool {
+	for _, m := range providerVerbsArrayRe.FindAllStringSubmatch(code, -1) {
+		for _, sm := range quotedStringLiteralRe.FindAllStringSubmatch(m[1], -1) {
+			if sm[1] == verb {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func providerWiresInstanceFileTransfer(code string) bool {
+	if providerThisFileTransferRe.MatchString(code) ||
+		providerFieldInitFileTransfer.MatchString(code) ||
+		providerReturnShorthandFTRe.MatchString(code) {
+		return true
+	}
+	for _, m := range providerPropFileTransferRe.FindAllStringSubmatch(code, -1) {
+		val := strings.TrimSpace(m[1])
+		switch val {
+		case "true", "false", "boolean", "FileTransfer", "undefined":
+			continue
+		default:
+			if strings.HasPrefix(val, "FileTransfer") {
+				continue
+			}
+			return true
+		}
+	}
+	return false
+}
+
+func validateComputeProviderFileTransferDir(kind, dir string, allowlisted bool) []string {
+	providerPath := filepath.Join(dir, "src", "provider.ts")
+	rawProvider, err := os.ReadFile(providerPath)
+	if err != nil {
+		return []string{fmt.Sprintf("providers/compute/%s: missing src/provider.ts: %v", kind, err)}
+	}
+	providerCode := stripTSComments(string(rawProvider))
+	declaresRun := providerDeclaresVerb(providerCode, "run")
+	declaresManifest := providerManifestFileTransferRe.MatchString(providerCode)
+	wiresInstance := providerWiresInstanceFileTransfer(providerCode)
+
+	var errs []string
+	if declaresManifest && !wiresInstance {
+		errs = append(errs, fmt.Sprintf("providers/compute/%s: declares describe.fileTransfer: true without wiring an instance fileTransfer adapter", kind))
+	}
+	if !declaresManifest && wiresInstance {
+		errs = append(errs, fmt.Sprintf("providers/compute/%s: wires an instance fileTransfer adapter without declaring describe.fileTransfer: true", kind))
+	}
+	if declaresRun && !declaresManifest && !wiresInstance && !allowlisted {
+		errs = append(errs, fmt.Sprintf("providers/compute/%s: declares \"run\" without wiring fileTransfer; wire createBrokerStreamFileTransfer or createExecFallbackFileTransfer from @somewhere/provider-sdk and set describe.fileTransfer: true", kind))
+	}
+	if allowlisted {
+		if declaresManifest || wiresInstance {
+			errs = append(errs, fmt.Sprintf("providers/compute/%s: now wires fileTransfer; remove %q from knownComputeProvidersWithoutFileTransfer in tools/internal/checktier/provider_ratchets_test.go", kind, kind))
+		}
+		if !declaresRun {
+			errs = append(errs, fmt.Sprintf("providers/compute/%s: does not declare \"run\"; remove %q from knownComputeProvidersWithoutFileTransfer in tools/internal/checktier/provider_ratchets_test.go", kind, kind))
+		}
+	}
+
+	// Capability truthfulness across every TypeScript source file in src/:
+	// advertising binary_stream/binaryStream: true requires using a real streaming broker primitive.
+	srcDir := filepath.Join(dir, "src")
+	var binaryStreamFiles []string
+	usesStreamingBroker := false
+	if walkErr := filepath.WalkDir(srcDir, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return fmt.Errorf("walk %s: %w", path, err)
+		}
+		if d.IsDir() || !strings.HasSuffix(d.Name(), ".ts") {
+			return nil
+		}
+		raw, readErr := os.ReadFile(path)
+		if readErr != nil {
+			return fmt.Errorf("read %s: %w", path, readErr)
+		}
+		code := stripTSComments(string(raw))
+		if providerBinaryStreamTrueRe.MatchString(code) {
+			rel, _ := filepath.Rel(dir, path)
+			binaryStreamFiles = append(binaryStreamFiles, filepath.ToSlash(rel))
+		}
+		if providerStreamBrokerPrimRe.MatchString(code) {
+			usesStreamingBroker = true
+		}
+		return nil
+	}); walkErr != nil {
+		errs = append(errs, fmt.Sprintf("providers/compute/%s: %v", kind, walkErr))
+	}
+	if len(binaryStreamFiles) > 0 && !usesStreamingBroker {
+		sort.Strings(binaryStreamFiles)
+		errs = append(errs, fmt.Sprintf("providers/compute/%s: advertises binary_stream: true in %s without using a streaming broker primitive (createBrokerStreamFileTransfer, requestStream, downloadInto, or uploadFrom)", kind, strings.Join(binaryStreamFiles, ", ")))
+	}
+	return errs
+}
+
+// TestComputeProviderFileTransferContract enforces the FileTransfer provider ratchet across
+// every TypeScript compute provider under providers/compute/<kind>/:
+//  1. Bidirectional parity between `describe.fileTransfer: true` and an instance `fileTransfer` adapter.
+//  2. Every new `"run"`-capable compute provider must wire `fileTransfer` (shrink-only legacy allowlist).
+//  3. Capability truthfulness: advertising `binary_stream: true` requires a real streaming broker primitive.
+func TestComputeProviderFileTransferContract(t *testing.T) {
+	root := wiringRepoRoot(t)
+	providersDir := filepath.Join(root, "providers", "compute")
+	entries, err := os.ReadDir(providersDir)
+	if err != nil {
+		t.Fatalf("read %s: %v", providersDir, err)
+	}
+	seen := map[string]bool{}
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		kind := entry.Name()
+		dir := filepath.Join(providersDir, kind)
+		if _, err := os.Stat(filepath.Join(dir, "src", "provider.ts")); err != nil {
+			continue
+		}
+		seen[kind] = true
+		for _, msg := range validateComputeProviderFileTransferDir(kind, dir, knownComputeProvidersWithoutFileTransfer[kind]) {
+			t.Error(msg)
+		}
+	}
+	var stale []string
+	for kind := range knownComputeProvidersWithoutFileTransfer {
+		if !seen[kind] {
+			stale = append(stale, kind)
+		}
+	}
+	sort.Strings(stale)
+	for _, kind := range stale {
+		t.Errorf("knownComputeProvidersWithoutFileTransfer contains stale entry %q (no providers/compute/%s/src/provider.ts)", kind, kind)
+	}
+
+	t.Run("validation_rules", func(t *testing.T) {
+		writeSrc := func(t *testing.T, files map[string]string) string {
+			t.Helper()
+			dir := t.TempDir()
+			for rel, content := range files {
+				full := filepath.Join(dir, rel)
+				if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+					t.Fatalf("mkdir %s: %v", full, err)
+				}
+				if err := os.WriteFile(full, []byte(content), 0o600); err != nil {
+					t.Fatalf("write %s: %v", full, err)
+				}
+			}
+			return dir
+		}
+
+		// Valid run-capable provider with exec fallback.
+		validExec := writeSrc(t, map[string]string{
+			"src/provider.ts": `
+				class Acme {
+					readonly fileTransfer: FileTransfer;
+					constructor() { this.fileTransfer = createExecFallbackFileTransfer({}); }
+				}
+				export const p = defineComputeProvider({
+					verbs: ["inventory", "start", "stop", "run"],
+					describe: { fileTransfer: true },
+				});
+			`,
+		})
+		if errs := validateComputeProviderFileTransferDir("acme", validExec, false); len(errs) > 0 {
+			t.Errorf("expected valid exec-fallback provider to pass, got: %v", errs)
+		}
+
+		// Valid run-capable provider using object-literal fileTransfer property in configure().
+		validObj := writeSrc(t, map[string]string{
+			"src/provider.ts": `
+				export const p = defineComputeProvider({
+					verbs: ["inventory", "run"],
+					describe: { fileTransfer: true },
+					configure() {
+						return {
+							fileTransfer: createExecFallbackFileTransfer({}),
+						};
+					},
+				});
+			`,
+		})
+		if errs := validateComputeProviderFileTransferDir("acme-obj", validObj, false); len(errs) > 0 {
+			t.Errorf("expected object-literal fileTransfer wiring to pass, got: %v", errs)
+		}
+
+		// New run-capable provider missing fileTransfer fails.
+		missingFT := writeSrc(t, map[string]string{
+			"src/provider.ts": `
+				export const p = defineComputeProvider({
+					verbs: ["inventory", "start", "stop", "run"],
+					describe: { ready: ["api"] },
+				});
+			`,
+		})
+		if errs := validateComputeProviderFileTransferDir("new-cloud", missingFT, false); len(errs) == 0 || !strings.Contains(errs[0], `declares "run" without wiring fileTransfer`) {
+			t.Errorf("expected new run provider without fileTransfer to fail, got: %v", errs)
+		}
+
+		// Commented-out fileTransfer does not satisfy the ratchet.
+		commentedFT := writeSrc(t, map[string]string{
+			"src/provider.ts": `
+				// this.fileTransfer = createExecFallbackFileTransfer({});
+				/* fileTransfer: true */
+				export const p = defineComputeProvider({
+					verbs: ["inventory", "run"],
+					describe: { ready: ["api"] },
+				});
+			`,
+		})
+		if errs := validateComputeProviderFileTransferDir("commented", commentedFT, false); len(errs) == 0 {
+			t.Errorf("expected commented-out fileTransfer to fail")
+		}
+
+		// Declaring describe.fileTransfer: true with only a type annotation (no assignment) fails.
+		manifestOnly := writeSrc(t, map[string]string{
+			"src/provider.ts": `
+				class Broken {
+					readonly fileTransfer?: FileTransfer;
+				}
+				export const p = defineComputeProvider({
+					verbs: ["inventory", "run"],
+					describe: { fileTransfer: true },
+				});
+			`,
+		})
+		if errs := validateComputeProviderFileTransferDir("broken", manifestOnly, false); len(errs) == 0 || !strings.Contains(errs[0], "without wiring an instance fileTransfer") {
+			t.Errorf("expected describe.fileTransfer without assignment to fail, got: %v", errs)
+		}
+
+		// Wiring instance fileTransfer without describe.fileTransfer: true fails.
+		instanceOnly := writeSrc(t, map[string]string{
+			"src/provider.ts": `
+				class MissingManifest {
+					constructor() { this.fileTransfer = createExecFallbackFileTransfer({}); }
+				}
+				export const p = defineComputeProvider({
+					verbs: ["inventory", "run"],
+					describe: { ready: ["api"] },
+				});
+			`,
+		})
+		if errs := validateComputeProviderFileTransferDir("missing-manifest", instanceOnly, false); len(errs) == 0 || !strings.Contains(errs[0], "without declaring describe.fileTransfer: true") {
+			t.Errorf("expected instance fileTransfer without describe.fileTransfer to fail, got: %v", errs)
+		}
+
+		// Allowlisted provider that adopts fileTransfer must be removed from the allowlist.
+		if errs := validateComputeProviderFileTransferDir("ratcheted", validExec, true); len(errs) == 0 || !strings.Contains(errs[0], "remove") {
+			t.Errorf("expected allowlisted provider with fileTransfer to fail ratchet, got: %v", errs)
+		}
+
+		// Capability truthfulness: binary_stream: true without streaming broker primitive fails.
+		dishonestStream := writeSrc(t, map[string]string{
+			"src/provider.ts": `
+				class Dishonest {
+					constructor() { this.fileTransfer = makeTransfer(); }
+				}
+				export const p = defineComputeProvider({
+					verbs: ["inventory", "run"],
+					describe: { fileTransfer: true },
+				});
+			`,
+			"src/transfer.ts": `
+				export function makeTransfer() {
+					return { capabilities: () => ({ binary_stream: true }) };
+				}
+			`,
+		})
+		if errs := validateComputeProviderFileTransferDir("dishonest", dishonestStream, false); len(errs) == 0 || !strings.Contains(errs[0], "advertises binary_stream: true") {
+			t.Errorf("expected dishonest binary_stream: true to fail, got: %v", errs)
+		}
+
+		// Capability truthfulness: binary_stream: true with requestStream passes.
+		honestStream := writeSrc(t, map[string]string{
+			"src/provider.ts": `
+				class Honest {
+					constructor() { this.fileTransfer = makeTransfer(); }
+				}
+				export const p = defineComputeProvider({
+					verbs: ["inventory", "run"],
+					describe: { fileTransfer: true },
+				});
+			`,
+			"src/transfer.ts": `
+				export function makeTransfer() {
+					return {
+						capabilities: () => ({ binary_stream: true }),
+						dl: (net: any) => net.requestStream("api", { method: "GET", path: "/f" }),
+					};
+				}
+			`,
+		})
+		if errs := validateComputeProviderFileTransferDir("honest", honestStream, false); len(errs) > 0 {
+			t.Errorf("expected honest streaming provider to pass, got: %v", errs)
+		}
+
+		// Non-run provider without fileTransfer passes cleanly (e.g. inventory-only scaffold or gcp/fly-machines).
+		nonRun := writeSrc(t, map[string]string{
+			"src/provider.ts": `
+				export const p = defineComputeProvider({
+					verbs: ["inventory", "start", "stop"],
+					describe: { ready: ["api"] },
+				});
+			`,
+		})
+		if errs := validateComputeProviderFileTransferDir("non-run", nonRun, false); len(errs) > 0 {
+			t.Errorf("expected non-run provider without fileTransfer to pass, got: %v", errs)
+		}
+	})
+}

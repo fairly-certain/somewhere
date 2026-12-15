@@ -709,6 +709,7 @@ func TestWiringCheckScheduledInSmokeForCrossLaneFiles(t *testing.T) {
 		"TestComputeProviderAllocatableLifecycleVerbCoupling",
 		"TestComputeProviderSDKAndMockPortability",
 		"TestComputeProviderUpstreamContractManifests",
+		"TestComputeProviderFileTransferContract",
 		"TestIngressAndNetworkProviderPackageScripts",
 		"TestTypeScriptPackagesHaveTsconfigCoverage",
 		"TestRecurringCapabilitiesNotSubmittedByCLI",
