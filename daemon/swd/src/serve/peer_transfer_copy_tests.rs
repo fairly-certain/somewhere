@@ -598,6 +598,25 @@ mod suite {
         assert_eq!(peer_override.mode, 0o600);
         assert_eq!(mac_st.lock().expect("mac").last_commit_mode, Some(0o600));
 
+        // 2b. Peer-to-peer with EXPLICIT 0000 preserves 0000 (never falls back to 0644)!
+        let peer_zero = coord
+            .copy_file(TransferCopyRequest {
+                src_machine: "docker/src".into(),
+                src_host: Some("host-linux".into()),
+                src_path: "app.bin".into(),
+                dst_machine: "apple/dst".into(),
+                dst_host: Some("host-mac".into()),
+                dst_path: "app.bin".into(),
+                mode: Some(0o000),
+                network_scope: "approved_network".into(),
+                crossover_bytes: None,
+                chunk_bytes: Some(32 * 1024),
+            })
+            .await
+            .expect("peer-to-peer explicit 0000");
+        assert_eq!(peer_zero.mode, 0o000);
+        assert_eq!(mac_st.lock().expect("mac").last_commit_mode, Some(0o000));
+
         // 3. Peer-to-local with OMITTED mode preserves 0755 AND explicit 0600 overrides!
         let p2l_auto = coord
             .copy_file(TransferCopyRequest {
@@ -642,6 +661,32 @@ mod suite {
             .await
             .expect("peer-to-local explicit 0600");
         assert_eq!(p2l_0600.mode, 0o600);
+        let p2l_0000 = coord
+            .copy_file(TransferCopyRequest {
+                src_machine: "docker/src".into(),
+                src_host: Some("host-linux".into()),
+                src_path: "app.bin".into(),
+                dst_machine: "boat/vm-local".into(),
+                dst_host: Some("host-local".into()),
+                dst_path: "p2l-0000".into(),
+                mode: Some(0o000),
+                network_scope: "approved_network".into(),
+                crossover_bytes: None,
+                chunk_bytes: Some(32 * 1024),
+            })
+            .await
+            .expect("peer-to-local explicit 0000");
+        assert_eq!(p2l_0000.mode, 0o000);
+        assert_eq!(
+            local_ft
+                .lock()
+                .expect("ft")
+                .files
+                .get(&("vm-local".into(), "p2l-0000".into()))
+                .expect("written")
+                .1,
+            0o000
+        );
 
         // 4. Large cloud rendezvous streams bounded chunks <= 32 KiB, preserves 0755, zero orphans!
         local_ft.lock().expect("ft").max_stage_chunk_seen = 0;
@@ -755,7 +800,7 @@ mod suite {
         assert_eq!(bad_receipt.reason, transfer_reason::SW_TRANSFER_INTEGRITY);
         local_ft.lock().expect("ft").corrupt_commit_receipt = false;
 
-        // 4. Empty non-EOF local range fails immediately without looping!
+        // 4. Empty non-EOF local range fails immediately for BOTH non-zero AND zero-byte sources!
         local_ft.lock().expect("ft").return_empty_non_eof = true;
         let zero_prog = coord
             .copy_file(TransferCopyRequest {
@@ -773,5 +818,27 @@ mod suite {
             .await
             .expect_err("empty non-EOF local range must fail");
         assert_eq!(zero_prog.reason, transfer_reason::SW_TRANSFER_INTEGRITY);
+
+        local_ft
+            .lock()
+            .expect("ft")
+            .files
+            .insert(("vm-a".into(), "empty.bin".into()), (Vec::new(), 0o644));
+        let empty_non_eof = coord
+            .copy_file(TransferCopyRequest {
+                src_machine: "boat/vm-a".into(),
+                src_host: Some("host-local".into()),
+                src_path: "empty.bin".into(),
+                dst_machine: "boat/vm-b".into(),
+                dst_host: Some("host-local".into()),
+                dst_path: "empty-out.bin".into(),
+                mode: None,
+                network_scope: "local_only".into(),
+                crossover_bytes: None,
+                chunk_bytes: Some(8 * 1024),
+            })
+            .await
+            .expect_err("empty non-EOF response for zero-byte source must fail");
+        assert_eq!(empty_non_eof.reason, transfer_reason::SW_TRANSFER_INTEGRITY);
     }
 }

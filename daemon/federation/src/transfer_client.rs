@@ -288,11 +288,14 @@ pub async fn copy_peer_to_peer(
     )
     .await?;
 
-    let effective_mode = mode
-        .or(src_open.mode)
-        .map(|m| m & 0o777)
-        .filter(|m| *m != 0)
-        .unwrap_or(0o644);
+    let effective_mode = match mode {
+        Some(explicit) => explicit & 0o777,
+        None => src_open
+            .mode
+            .map(|m| m & 0o777)
+            .filter(|m| *m != 0)
+            .unwrap_or(0o644),
+    };
     let dst_open = match open_remote_session(
         dst_transport,
         &PeerTransferOpenRequest {

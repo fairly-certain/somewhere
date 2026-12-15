@@ -117,7 +117,7 @@ pub(super) async fn stream_local_to_temp_file(
                 "local source range SHA-256 mismatch",
             ));
         }
-        if r.data.is_empty() && !r.eof && offset < st.size {
+        if r.data.is_empty() && !r.eof {
             return Err(effect_err(
                 transfer_reason::SW_TRANSFER_INTEGRITY,
                 "local source returned empty non-EOF range",
@@ -361,11 +361,14 @@ pub(super) async fn pull_peer_to_local(
     }
     let opened: PeerTransferOpenResponse = serde_json::from_slice(&open_resp.body)
         .map_err(|e| effect_err(transfer_reason::SW_TRANSFER_INTEGRITY, e.to_string()))?;
-    let effective_mode = mode_override
-        .or(opened.mode)
-        .map(|m| m & 0o777)
-        .filter(|m| *m != 0)
-        .unwrap_or(0o644);
+    let effective_mode = match mode_override {
+        Some(explicit) => explicit & 0o777,
+        None => opened
+            .mode
+            .map(|m| m & 0o777)
+            .filter(|m| *m != 0)
+            .unwrap_or(0o644),
+    };
     let clean_mode = validate_transfer_mode(effective_mode, dst_name).map_err(map_provider_err)?;
     let expected_src_sha = match opened.sha256.as_deref() {
         Some(raw) => Some(normalize_sha256_hex(raw, dst_name).map_err(map_provider_err)?),
