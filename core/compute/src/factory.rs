@@ -165,7 +165,11 @@ impl Instance {
     pub fn file_transfer(&self) -> Option<Arc<dyn FileTransfer>> {
         self.file_transfer.clone().or_else(|| {
             let executor = self.executor.clone()?;
-            Some(Arc::new(ExecutorTransferFallback::new(executor)) as Arc<dyn FileTransfer>)
+            let mut fallback = ExecutorTransferFallback::new(executor);
+            if let Some(inventory) = self.inventory.clone() {
+                fallback = fallback.with_inventory(inventory);
+            }
+            Some(Arc::new(fallback) as Arc<dyn FileTransfer>)
         })
     }
 

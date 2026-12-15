@@ -11,11 +11,15 @@ pub(crate) fn shell_operand_path(clean: &str) -> String {
     }
 }
 
-/// Destination-bound stage tag (`<stage_id>-<sha256(clean)[0..12]>`) so two destinations in the
-/// same directory never collide even if they reuse a `stage_id`.
-pub(crate) fn bound_stage_tag(stage_id: &str, clean_path: &str) -> String {
-    let digest = sha256_hex(clean_path.as_bytes());
-    format!("{stage_id}-{}", &digest[..12])
+/// Destination- and generation-bound stage tag (`<stage_id>-<sha256(gen\0clean)[0..16]>`) so
+/// two destinations or two machine generations never collide even if they reuse a `stage_id`.
+pub(crate) fn bound_stage_tag(stage_id: &str, clean_path: &str, generation_token: &str) -> String {
+    let mut material = Vec::with_capacity(generation_token.len() + 1 + clean_path.len());
+    material.extend_from_slice(generation_token.as_bytes());
+    material.push(0);
+    material.extend_from_slice(clean_path.as_bytes());
+    let digest = sha256_hex(&material);
+    format!("{stage_id}-{}", &digest[..16])
 }
 
 /// Shared POSIX shell helpers. All internal variables use `_sw_` prefixes so caller variables
@@ -88,8 +92,87 @@ pub(crate) fn download_range_script() -> String {
 }
 
 pub(crate) fn stage_write_script() -> String {
+    let py_stage = r#"
+import base64, hashlib, os, stat, sys
+p, tag, off, want_len, want_sha = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4]), sys.argv[5].lower()
+if not p or "\0" in p:
+    sys.exit(77)
+is_abs = p.startswith("/")
+parts = [s for s in p.split("/") if s and s != "."]
+if not parts or any(s == ".." for s in parts):
+    sys.exit(77)
+parents = parts[:-1]
+stage_name = f".sw-stage-{tag}.tmp"
+raw_b64 = sys.stdin.buffer.read()
+try:
+    chunk = base64.b64decode(raw_b64, validate=True)
+except Exception:
+    sys.exit(76)
+if len(chunk) != want_len:
+    sys.exit(76)
+got_sha = hashlib.sha256(chunk).hexdigest()
+if got_sha != want_sha:
+    sys.exit(76)
+dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+cur_fd = os.open("/" if is_abs else ".", os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+try:
+    for seg in parents:
+        try:
+            nxt = os.open(seg, dir_flags, dir_fd=cur_fd)
+        except FileNotFoundError:
+            try:
+                os.mkdir(seg, 0o700, dir_fd=cur_fd)
+            except FileExistsError:
+                pass
+            try:
+                nxt = os.open(seg, dir_flags, dir_fd=cur_fd)
+            except OSError:
+                sys.exit(77)
+        except OSError:
+            sys.exit(77)
+        os.close(cur_fd)
+        cur_fd = nxt
+    if off == 0:
+        try:
+            st_fd = os.open(stage_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600, dir_fd=cur_fd)
+        except FileExistsError:
+            sys.exit(79)
+        except OSError:
+            sys.exit(77)
+    else:
+        try:
+            st_fd = os.open(stage_name, os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0), dir_fd=cur_fd)
+        except FileNotFoundError:
+            sys.exit(75)
+        except OSError:
+            sys.exit(77)
+    try:
+        info = os.fstat(st_fd)
+        if not stat.S_ISREG(info.st_mode):
+            sys.exit(77)
+        if info.st_size != off:
+            sys.exit(75)
+        os.lseek(st_fd, off, os.SEEK_SET)
+        view = memoryview(chunk)
+        written = 0
+        while written < len(view):
+            n = os.write(st_fd, view[written:])
+            if n <= 0:
+                sys.exit(78)
+            written += n
+        os.fchmod(st_fd, 0o600)
+    finally:
+        os.close(st_fd)
+    sys.stdout.write(f"{len(chunk)}\t{got_sha}\n")
+finally:
+    os.close(cur_fd)
+"#;
     format!(
-        "set -e; umask 077; {POSIX_HELPERS} \
+        "set -e; umask 077; \
+         if command -v python3 >/dev/null 2>&1; then \
+           exec python3 -c '{py_stage}' \"$1\" \"$2\" \"$3\" \"$4\" \"$5\"; \
+         fi; \
+         {POSIX_HELPERS} \
          p=$1; tag=$2; off=$3; want_len=$4; want_sha=$5; \
          check_parent_links \"$p\" || exit 77; \
          case \"$p\" in */*) _dir=${{p%/*}}; [ -n \"$_dir\" ] && mkdir -p -- \"$_dir\";; esac; \
@@ -121,8 +204,88 @@ pub(crate) fn stage_write_script() -> String {
 }
 
 pub(crate) fn commit_staged_script() -> String {
+    // When python3 is available, perform kernel descriptor-relative O_NOFOLLOW ancestor traversal,
+    // verify the opened staging descriptor, fsync the file, rename via src_dir_fd/dst_dir_fd, and
+    // fsync the containing directory. Otherwise run POSIX sh and propagate sync failures (exit 81).
+    let py_commit = r#"
+import hashlib, os, stat, sys
+p, tag, want_sz, want_sha, mode = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4].lower(), int(sys.argv[5], 8)
+if not p or "\0" in p:
+    sys.exit(77)
+is_abs = p.startswith("/")
+parts = [s for s in p.split("/") if s and s != "."]
+if not parts or any(s == ".." for s in parts):
+    sys.exit(77)
+leaf = parts[-1]
+parents = parts[:-1]
+stage_name = f".sw-stage-{tag}.tmp"
+dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+cur_fd = os.open("/" if is_abs else ".", os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+try:
+    for seg in parents:
+        try:
+            nxt = os.open(seg, dir_flags, dir_fd=cur_fd)
+        except OSError:
+            sys.exit(77)
+        os.close(cur_fd)
+        cur_fd = nxt
+    try:
+        st_fd = os.open(stage_name, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0), dir_fd=cur_fd)
+    except FileNotFoundError:
+        sys.exit(74)
+    except OSError:
+        sys.exit(77)
+    try:
+        st_info = os.fstat(st_fd)
+        if not stat.S_ISREG(st_info.st_mode):
+            sys.exit(77)
+        h = hashlib.sha256()
+        got_sz = 0
+        while True:
+            buf = os.read(st_fd, 65536)
+            if not buf:
+                break
+            got_sz += len(buf)
+            h.update(buf)
+        got_sha = h.hexdigest()
+        if got_sz != want_sz or got_sha != want_sha:
+            try:
+                os.unlink(stage_name, dir_fd=cur_fd)
+            except OSError:
+                pass
+            sys.exit(76)
+        try:
+            dst_info = os.lstat(leaf, dir_fd=cur_fd)
+            if not stat.S_ISREG(dst_info.st_mode):
+                try:
+                    os.unlink(stage_name, dir_fd=cur_fd)
+                except OSError:
+                    pass
+                sys.exit(77)
+        except FileNotFoundError:
+            pass
+        os.fchmod(st_fd, mode)
+        try:
+            os.fsync(st_fd)
+        except OSError:
+            sys.exit(81)
+    finally:
+        os.close(st_fd)
+    os.replace(stage_name, leaf, src_dir_fd=cur_fd, dst_dir_fd=cur_fd)
+    try:
+        os.fsync(cur_fd)
+    except OSError:
+        sys.exit(81)
+    sys.stdout.write(f"{got_sz}\t{got_sha}\n")
+finally:
+    os.close(cur_fd)
+"#;
     format!(
-        "set -e; umask 077; {POSIX_HELPERS} \
+        "set -e; umask 077; \
+         if command -v python3 >/dev/null 2>&1; then \
+           exec python3 -c '{py_commit}' \"$1\" \"$2\" \"$3\" \"$4\" \"$5\"; \
+         fi; \
+         {POSIX_HELPERS} \
          p=$1; tag=$2; want_sz=$3; want_sha=$4; mode=$5; \
          check_parent_links \"$p\" || exit 77; \
          st=$(stage_path \"$p\" \"$tag\"); \
@@ -133,11 +296,11 @@ pub(crate) fn commit_staged_script() -> String {
          got_sha=$(hash_file \"$st\" | tr 'A-F' 'a-f'); \
          if [ \"$got_sha\" != \"$want_sha\" ]; then rm -f -- \"$st\"; exit 76; fi; \
          chmod \"$mode\" -- \"$st\"; \
-         sync 2>/dev/null || true; \
+         if command -v sync >/dev/null 2>&1; then sync || exit 81; else exit 80; fi; \
          check_parent_links \"$p\" || {{ rm -f -- \"$st\"; exit 77; }}; \
          if [ -L \"$p\" ] || ( [ -e \"$p\" ] && [ ! -f \"$p\" ] ); then rm -f -- \"$st\"; exit 77; fi; \
          mv -f -- \"$st\" \"$p\"; \
-         sync 2>/dev/null || true; \
+         sync || exit 81; \
          printf '%s\\t%s\\n' \"$got_sz\" \"$got_sha\";"
     )
 }

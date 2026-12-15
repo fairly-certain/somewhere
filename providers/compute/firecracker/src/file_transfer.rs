@@ -56,10 +56,13 @@ impl std::fmt::Debug for FirecrackerFileTransfer {
 
 impl FirecrackerFileTransfer {
     pub(crate) fn new(provider: Arc<Firecracker>) -> Self {
-        let executor: Arc<dyn Executor> = provider;
-        Self::from_executor(executor)
+        let executor: Arc<dyn Executor> = provider.clone();
+        let inventory: Arc<dyn sw_compute::Inventory> = provider;
+        let fallback = ExecutorTransferFallback::new(executor.clone()).with_inventory(inventory);
+        Self { executor, fallback }
     }
 
+    #[cfg(test)]
     pub(crate) fn from_executor(executor: Arc<dyn Executor>) -> Self {
         let fallback = ExecutorTransferFallback::new(executor.clone());
         Self { executor, fallback }
@@ -72,14 +75,30 @@ impl FirecrackerFileTransfer {
         clean_path: &str,
         max_len: u64,
     ) -> Result<FileTransferReply<SendFileOutcome>, ProviderError> {
-        let req = RunRequest::home(
-            machine,
+        // `somewhere internal send-file` requires a clean absolute path beneath the executing
+        // guest account's home directory (`runtime/internal/guestfiles/send.go:openSourceParent`).
+        // For relative paths, resolve canonical home via `pwd -P` in RunRequest::home before exec.
+        let argv = if clean_path.starts_with('/') {
             vec![
                 COMPANION_BIN.to_owned(),
                 "internal".to_owned(),
                 "send-file".to_owned(),
                 clean_path.to_owned(),
-            ],
+            ]
+        } else {
+            vec![
+                "sh".to_owned(),
+                "-c".to_owned(),
+                format!(
+                    "h=$(pwd -P) || exit 1; case \"$h\" in /) p=\"/$1\";; *) p=\"$h/$1\";; esac; exec {COMPANION_BIN} internal send-file \"$p\""
+                ),
+                "sw-fc-send".to_owned(),
+                clean_path.to_owned(),
+            ]
+        };
+        let req = RunRequest::home(
+            machine,
+            argv,
             jiff::SignedDuration::from_secs(SEND_FILE_TIMEOUT_SECS),
         );
         let mut session = match self.executor.run(op, req).await? {
@@ -160,6 +179,11 @@ fn parse_send_file_output(
             return Ok(SendFileOutcome::Fallback);
         }
         let lower = err_text.to_ascii_lowercase();
+        if lower.contains("beneath the guest home") {
+            // Clean absolute paths outside $HOME (e.g. /workspace/...) are not served by
+            // `send-file`; fall back to the bounded executor path which handles them safely.
+            return Ok(SendFileOutcome::Fallback);
+        }
         if lower.contains("no such file") || lower.contains("not exist") {
             return Err(ProviderRefusal::new(
                 reason::SW_PROVIDER_TARGET_ABSENT,
@@ -242,20 +266,23 @@ fn parse_send_file_output(
 
 impl FileTransfer for FirecrackerFileTransfer {
     fn capabilities(&self) -> TransferCapabilities {
+        // Writes, staging, and commit delegate to `self.fallback`; advertise their exact
+        // request chunk bound and atomic_file_replace guarantee honestly.
+        let fb = self.fallback.capabilities();
         TransferCapabilities {
             read_range: true,
-            write_range: true,
+            write_range: fb.write_range,
             immutable_read: false,
             source_digest: true,
-            staging: true,
-            atomic_file_replace: true,
+            staging: fb.staging,
+            atomic_file_replace: fb.atomic_file_replace,
             atomic_tree_swap: false,
             conditional_commit: false,
             durable_resume: false,
             guest_companion: true,
             binary_stream: true,
             sparse_extents: false,
-            max_request_bytes: MAX_TRANSFER_CHUNK_BYTES,
+            max_request_bytes: fb.max_request_bytes,
             max_response_bytes: MAX_TRANSFER_CHUNK_BYTES,
             max_parallel: 4,
             network_scope: NetworkScope::LocalOnly,
@@ -278,7 +305,7 @@ impl FileTransfer for FirecrackerFileTransfer {
         Box::pin(async move {
             let clean = validate_transfer_path(&request.path, &request.machine)?;
             let want = request.length.min(MAX_TRANSFER_CHUNK_BYTES);
-            if request.offset == 0 && want > 0 && !clean.starts_with('/') {
+            if request.offset == 0 && want > 0 {
                 match self
                     .try_native_send_file(op, &request.machine, &clean, want)
                     .await?
@@ -386,5 +413,165 @@ mod tests {
             no_exit,
             ProviderError::Failed { reason, .. } if reason == reason::SW_PROVIDER_READ_FAILED
         ));
+
+        let outside_home = parse_send_file_output(
+            "vm-1",
+            Some(1),
+            b"",
+            b"file source must be a clean absolute path beneath the guest home\n",
+            4096,
+        )
+        .expect("path outside guest home falls back");
+        assert_eq!(outside_home, SendFileOutcome::Fallback);
+    }
+
+    #[test]
+    fn firecracker_relative_send_file_resolves_absolute_path_under_home_and_honest_caps() {
+        use std::sync::Mutex;
+        use sw_compute::{ExecSession, LookupContext};
+        use sw_kernel_types::{
+            CapabilityName, DaemonId, DaemonIdentity, Disposition, EffectFuture, OperationId,
+            RestartCount,
+        };
+
+        struct FakeGuestExec {
+            home: String,
+            seen_argv: Mutex<Vec<Vec<String>>>,
+            payload: Vec<u8>,
+        }
+
+        impl Executor for FakeGuestExec {
+            fn run<'a>(
+                &'a self,
+                _op: &'a OperationContext,
+                request: RunRequest,
+            ) -> EffectFuture<'a, Result<RunReply, ProviderError>> {
+                self.seen_argv
+                    .lock()
+                    .expect("lock")
+                    .push(request.argv.clone());
+                let home = self.home.clone();
+                let payload = self.payload.clone();
+                Box::pin(async move {
+                    // Simulate executing the guest command in `home` where the companion enforces
+                    // `runtime/internal/guestfiles/send.go:openSourceParent`: clean absolute path
+                    // strictly beneath `home`.
+                    let resolved = if request.argv.first().map(String::as_str) == Some("sh") {
+                        assert_eq!(request.argv.get(1).map(String::as_str), Some("-c"));
+                        let rel = request.argv.get(4).expect("relative path arg");
+                        format!("{home}/{rel}")
+                    } else {
+                        assert_eq!(
+                            request.argv.first().map(String::as_str),
+                            Some(COMPANION_BIN)
+                        );
+                        assert_eq!(request.argv.get(1).map(String::as_str), Some("internal"));
+                        assert_eq!(request.argv.get(2).map(String::as_str), Some("send-file"));
+                        request.argv.get(3).expect("abs path arg").clone()
+                    };
+                    assert!(
+                        resolved.starts_with(&format!("{home}/")),
+                        "guestfiles.SendFile requires absolute path beneath home, got {resolved}"
+                    );
+                    let sha = sha256_hex(&payload);
+                    let mut wire = format!(
+                        "{{\"size\":{},\"sha256\":\"{sha}\",\"mode\":420}}\n",
+                        payload.len()
+                    )
+                    .into_bytes();
+                    wire.extend_from_slice(&payload);
+                    struct VecStream(std::collections::VecDeque<Result<ExecChunk, ProviderError>>);
+                    impl sw_compute::ExecStream for VecStream {
+                        fn next(
+                            &mut self,
+                        ) -> EffectFuture<'_, Option<Result<ExecChunk, ProviderError>>>
+                        {
+                            let item = self.0.pop_front();
+                            Box::pin(async move { item })
+                        }
+                    }
+                    let mut q = std::collections::VecDeque::new();
+                    q.push_back(Ok(ExecChunk::Stdout(wire)));
+                    q.push_back(Ok(ExecChunk::Exit(0)));
+                    Ok(RunReply::Ran(ExecSession {
+                        stream: Box::new(VecStream(q)),
+                        attach: None,
+                        control: None,
+                    }))
+                })
+            }
+
+            fn reconcile<'a>(
+                &'a self,
+                _lookup: &'a LookupContext,
+                _request: &'a RunRequest,
+            ) -> EffectFuture<'a, Result<Disposition, ProviderError>> {
+                Box::pin(async { unreachable!() })
+            }
+        }
+
+        fn block_on<F: std::future::Future>(fut: F) -> F::Output {
+            let mut fut = std::pin::pin!(fut);
+            let waker = std::task::Waker::noop();
+            let mut cx = std::task::Context::from_waker(waker);
+            loop {
+                if let std::task::Poll::Ready(out) = fut.as_mut().poll(&mut cx) {
+                    return out;
+                }
+            }
+        }
+
+        let exec = Arc::new(FakeGuestExec {
+            home: "/home/dev".into(),
+            seen_argv: Mutex::new(Vec::new()),
+            payload: b"hello-firecracker-native".to_vec(),
+        });
+        let ft = FirecrackerFileTransfer::from_executor(exec.clone());
+        let caps = ft.capabilities();
+        let fb_caps = ExecutorTransferFallback::new(exec.clone()).capabilities();
+        assert_eq!(caps.max_request_bytes, fb_caps.max_request_bytes);
+        assert_eq!(caps.atomic_file_replace, fb_caps.atomic_file_replace);
+
+        let op = OperationContext::new(
+            sw_kernel_types::faults::attempt(
+                OperationId::from_parts(jiff::Timestamp::UNIX_EPOCH, 1),
+                RestartCount::ZERO,
+                1,
+            ),
+            DaemonIdentity::alone(DaemonId::from_parts(jiff::Timestamp::UNIX_EPOCH, 1)),
+            CapabilityName::new("compute.run.v1").expect("cap"),
+            None,
+        );
+        let reply = block_on(ft.download_range(
+            &op,
+            DownloadRangeRequest {
+                machine: "vm-1".into(),
+                path: "dist/output.bin".into(),
+                offset: 0,
+                length: 4096,
+            },
+        ))
+        .expect("relative download succeeds");
+        let FileTransferReply::Ok(dl) = reply else {
+            panic!("expected Ok reply");
+        };
+        assert_eq!(dl.data, b"hello-firecracker-native");
+        assert!(dl.eof);
+
+        let abs_reply = block_on(ft.download_range(
+            &op,
+            DownloadRangeRequest {
+                machine: "vm-1".into(),
+                path: "/home/dev/dist/output.bin".into(),
+                offset: 0,
+                length: 4096,
+            },
+        ))
+        .expect("absolute under-home download succeeds");
+        let FileTransferReply::Ok(abs_dl) = abs_reply else {
+            panic!("expected Ok reply");
+        };
+        assert_eq!(abs_dl.data, b"hello-firecracker-native");
+        assert_eq!(exec.seen_argv.lock().expect("lock").len(), 2);
     }
 }

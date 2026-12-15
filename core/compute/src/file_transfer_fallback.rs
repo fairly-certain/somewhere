@@ -23,7 +23,7 @@ use crate::file_transfer_fallback_scripts::{
 };
 use crate::identity::{Action, MachineState};
 use crate::run::{ExecChunk, RunReply, RunRequest};
-use crate::traits::{Executor, OperationContext};
+use crate::traits::{Executor, Inventory, InventoryQuery, OperationContext};
 use crate::transfer::{DEFAULT_EXEC_CHUNK_BYTES, TransferCapabilities, reason as transfer_reason};
 
 /// Maximum stderr bytes retained from a fallback helper command (4 KiB).
@@ -32,13 +32,11 @@ const MAX_STDERR_BYTES: usize = 4096;
 /// Maximum control stdout bytes for non-download operations (stat, stage, commit, abort).
 const MAX_CONTROL_STDOUT_BYTES: usize = 4096;
 
-/// Maximum sanitized diagnostic snippet length included in error messages.
-const MAX_DIAG_CHARS: usize = 200;
-
 /// Serves [`FileTransfer`] over any instance's [`Executor`].
 #[derive(Clone)]
 pub struct ExecutorTransferFallback {
     executor: Arc<dyn Executor>,
+    inventory: Option<Arc<dyn Inventory>>,
     max_chunk_bytes: u64,
 }
 
@@ -46,6 +44,7 @@ impl std::fmt::Debug for ExecutorTransferFallback {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ExecutorTransferFallback")
             .field("max_chunk_bytes", &self.max_chunk_bytes)
+            .field("has_inventory", &self.inventory.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -54,14 +53,47 @@ impl ExecutorTransferFallback {
     pub fn new(executor: Arc<dyn Executor>) -> Self {
         Self {
             executor,
+            inventory: None,
             max_chunk_bytes: DEFAULT_EXEC_CHUNK_BYTES,
         }
+    }
+
+    #[must_use]
+    pub fn with_inventory(mut self, inventory: Arc<dyn Inventory>) -> Self {
+        self.inventory = Some(inventory);
+        self
     }
 
     #[must_use]
     pub fn with_max_chunk_bytes(mut self, max_chunk_bytes: u64) -> Self {
         self.max_chunk_bytes = max_chunk_bytes.clamp(1, MAX_TRANSFER_CHUNK_BYTES);
         self
+    }
+
+    async fn generation_token(&self, machine: &str) -> Result<String, ProviderError> {
+        let Some(inventory) = &self.inventory else {
+            return Ok(format!("m:{machine}:g0"));
+        };
+        let page = inventory
+            .observe(InventoryQuery {
+                names: vec![machine.to_owned()],
+                if_none_match: None,
+            })
+            .await?;
+        if let Some(res) = page
+            .resources
+            .iter()
+            .find(|r| r.name == machine || r.id.0 == machine)
+        {
+            Ok(format!(
+                "{}:{}:{}",
+                res.id.0,
+                res.generation.0,
+                res.external_id.as_deref().unwrap_or("")
+            ))
+        } else {
+            Ok(format!("m:{machine}:absent"))
+        }
     }
 
     fn max_download_stdout_bytes(&self) -> usize {
@@ -145,67 +177,54 @@ impl ExecutorTransferFallback {
     }
 }
 
-fn sanitize_diag(raw: &[u8]) -> String {
-    let mut out = String::new();
-    for ch in String::from_utf8_lossy(raw).chars() {
-        if out.len() >= MAX_DIAG_CHARS {
-            break;
-        }
-        if ch.is_ascii_graphic() || ch == ' ' {
-            out.push(ch);
-        }
-    }
-    out.trim().to_owned()
-}
-
-fn map_exit_error(machine: &str, path: &str, code: i32, stderr: &[u8]) -> ProviderError {
-    let detail = sanitize_diag(stderr);
-    let msg = |base: &str| {
-        if detail.is_empty() {
-            format!("{base} ({path})")
-        } else {
-            format!("{base} ({path}): {detail}")
-        }
-    };
+// Guest-controlled stderr is intentionally never copied into diagnostics (Finding G):
+// return fixed reason codes and operation/path context only.
+fn map_exit_error(machine: &str, path: &str, code: i32) -> ProviderError {
     match code {
         77 => ProviderRefusal::new(
             transfer_reason::SW_TRANSFER_PATH_UNSAFE,
-            msg("unsafe path or symlink escape refused"),
+            format!("unsafe path or symlink escape refused ({path})"),
         )
         .action(Action::EXEC)
         .resource(machine)
         .into(),
         74 => ProviderRefusal::new(
             reason::SW_PROVIDER_TARGET_ABSENT,
-            msg("transfer target or staging file is absent"),
+            format!("transfer target or staging file is absent ({path})"),
         )
         .action(Action::EXEC)
         .resource(machine)
         .into(),
         75 | 76 => ProviderRefusal::new(
             transfer_reason::SW_TRANSFER_INTEGRITY,
-            msg("staged file size, offset, or SHA-256 verification failed"),
+            format!("staged file size, offset, or SHA-256 verification failed ({path})"),
         )
         .action(Action::EXEC)
         .resource(machine)
         .into(),
         79 => ProviderRefusal::new(
             transfer_reason::SW_TRANSFER_CONFLICT,
-            msg("staging slot already exists for this stage_id and destination"),
+            format!("staging slot already exists for this stage_id and destination ({path})"),
         )
         .action(Action::EXEC)
         .resource(machine)
         .into(),
         80 => ProviderRefusal::new(
             transfer_reason::SW_TRANSFER_UNSUPPORTED,
-            msg("required POSIX transfer utility is unavailable in guest"),
+            format!("required POSIX transfer utility is unavailable in guest ({path})"),
         )
         .action(Action::EXEC)
         .resource(machine)
         .into(),
+        81 => ProviderError::Failed {
+            reason: reason::SW_PROVIDER_FAILED,
+            message: format!(
+                "transfer durability sync failed; inspect destination before retrying ({path})"
+            ),
+        },
         _ => ProviderError::Failed {
             reason: reason::SW_PROVIDER_FAILED,
-            message: msg(&format!("transfer fallback command exited {code}")),
+            message: format!("transfer fallback command exited {code} ({path})"),
         },
     }
 }
@@ -215,6 +234,9 @@ impl FileTransfer for ExecutorTransferFallback {
         let mut caps = TransferCapabilities::bounded_exec_baseline(4);
         caps.max_request_bytes = self.max_chunk_bytes;
         caps.durable_resume = false;
+        // Generic POSIX fallback cannot guarantee kernel descriptor-relative publication on
+        // minimal guests lacking python3, so advertise atomic_file_replace honestly as false.
+        caps.atomic_file_replace = false;
         caps
     }
 
@@ -241,9 +263,9 @@ impl FileTransfer for ExecutorTransferFallback {
                 Ok(out) => out,
                 Err(state) => return Ok(FileTransferReply::NotRunning(state)),
             };
-            let (status, stdout, stderr) = ran;
+            let (status, stdout, _stderr) = ran;
             if status != 0 {
-                return Err(map_exit_error(&request.machine, &clean, status, &stderr));
+                return Err(map_exit_error(&request.machine, &clean, status));
             }
             let text = String::from_utf8_lossy(&stdout);
             let line = text.trim();
@@ -314,9 +336,9 @@ impl FileTransfer for ExecutorTransferFallback {
                 Ok(out) => out,
                 Err(state) => return Ok(FileTransferReply::NotRunning(state)),
             };
-            let (status, stdout, stderr) = ran;
+            let (status, stdout, _stderr) = ran;
             if status != 0 {
-                return Err(map_exit_error(&request.machine, &clean, status, &stderr));
+                return Err(map_exit_error(&request.machine, &clean, status));
             }
             let text = String::from_utf8_lossy(&stdout);
             let mut lines = text.splitn(2, '\n');
@@ -376,7 +398,8 @@ impl FileTransfer for ExecutorTransferFallback {
             let expected_len = request.data.len() as u64;
             let encoded = encode_base64_std(&request.data).into_bytes();
             let operand = shell_operand_path(&clean);
-            let tag = bound_stage_tag(stage_id, &clean);
+            let gen_token = self.generation_token(&request.machine).await?;
+            let tag = bound_stage_tag(stage_id, &clean, &gen_token);
             let script = stage_write_script();
             let ran = match self
                 .run_script(
@@ -398,9 +421,9 @@ impl FileTransfer for ExecutorTransferFallback {
                 Ok(out) => out,
                 Err(state) => return Ok(FileTransferReply::NotRunning(state)),
             };
-            let (status, stdout, stderr) = ran;
+            let (status, stdout, _stderr) = ran;
             if status != 0 {
-                return Err(map_exit_error(&request.machine, &clean, status, &stderr));
+                return Err(map_exit_error(&request.machine, &clean, status));
             }
             let line = String::from_utf8_lossy(&stdout);
             let mut cols = line.trim().split('\t');
@@ -433,7 +456,8 @@ impl FileTransfer for ExecutorTransferFallback {
             let expected_sha = normalize_sha256_hex(&request.expected_sha256, &request.machine)?;
             let mode = validate_transfer_mode(request.mode, &request.machine)?;
             let operand = shell_operand_path(&clean);
-            let tag = bound_stage_tag(stage_id, &clean);
+            let gen_token = self.generation_token(&request.machine).await?;
+            let tag = bound_stage_tag(stage_id, &clean, &gen_token);
             let script = commit_staged_script();
             let ran = match self
                 .run_script(
@@ -455,9 +479,9 @@ impl FileTransfer for ExecutorTransferFallback {
                 Ok(out) => out,
                 Err(state) => return Ok(FileTransferReply::NotRunning(state)),
             };
-            let (status, stdout, stderr) = ran;
+            let (status, stdout, _stderr) = ran;
             if status != 0 {
-                return Err(map_exit_error(&request.machine, &clean, status, &stderr));
+                return Err(map_exit_error(&request.machine, &clean, status));
             }
             let line = String::from_utf8_lossy(&stdout);
             let mut cols = line.trim().split('\t');
@@ -489,7 +513,8 @@ impl FileTransfer for ExecutorTransferFallback {
             let clean = validate_transfer_path(&request.path, &request.machine)?;
             let stage_id = validate_stage_id(&request.stage_id, &request.machine)?;
             let operand = shell_operand_path(&clean);
-            let tag = bound_stage_tag(stage_id, &clean);
+            let gen_token = self.generation_token(&request.machine).await?;
+            let tag = bound_stage_tag(stage_id, &clean, &gen_token);
             let script = abort_staged_script();
             let ran = match self
                 .run_script(
@@ -505,9 +530,9 @@ impl FileTransfer for ExecutorTransferFallback {
                 Ok(out) => out,
                 Err(state) => return Ok(FileTransferReply::NotRunning(state)),
             };
-            let (status, _stdout, stderr) = ran;
+            let (status, _stdout, _stderr) = ran;
             if status != 0 {
-                return Err(map_exit_error(&request.machine, &clean, status, &stderr));
+                return Err(map_exit_error(&request.machine, &clean, status));
             }
             Ok(FileTransferReply::Ok(()))
         })
@@ -784,5 +809,138 @@ mod tests {
             matches!(res, Err(ProviderError::Refused(ref r)) if r.reason == transfer_reason::SW_BROKER_BODY_LIMIT),
             "oversized stdout must return SW_BROKER_BODY_LIMIT: {res:?}"
         );
+
+        // Finding G: printable guest stderr MUST never enter returned diagnostics.
+        let leaky = ExecutorTransferFallback::new(Arc::new(CannedExec(vec![
+            ExecChunk::Stderr(b"ECHOED_SECRET_PAYLOAD_SENTINEL_12345".to_vec()),
+            ExecChunk::Exit(1),
+        ])));
+        let err = block_on(leaky.stat_file(
+            &op,
+            TransferStatRequest {
+                machine: "m".into(),
+                path: "x.bin".into(),
+            },
+        ))
+        .expect_err("nonzero exit must fail");
+        let rendered = err.to_string();
+        assert!(
+            !rendered.contains("ECHOED_SECRET_PAYLOAD_SENTINEL_12345"),
+            "guest stderr leaked into diagnostic: {rendered}"
+        );
+
+        // Finding F: sync failure (exit 81) MUST fail closed instead of succeeding.
+        let sync_fail =
+            ExecutorTransferFallback::new(Arc::new(CannedExec(vec![ExecChunk::Exit(81)])));
+        let err = block_on(sync_fail.commit_staged_file(
+            &op,
+            CommitStagedRequest {
+                machine: "m".into(),
+                stage_id: "s1".into(),
+                path: "x.bin".into(),
+                expected_size: 3,
+                expected_sha256: sha256_hex(b"abc"),
+                mode: 0o600,
+            },
+        ))
+        .expect_err("sync failure must fail closed");
+        assert!(matches!(err, ProviderError::Failed { .. }));
+        assert!(
+            !sync_fail.capabilities().atomic_file_replace,
+            "generic fallback must advertise atomic_file_replace = false"
+        );
+    }
+
+    struct GenerationInventory {
+        generation: std::sync::atomic::AtomicU64,
+    }
+
+    impl Inventory for GenerationInventory {
+        fn observe(
+            &self,
+            query: InventoryQuery,
+        ) -> EffectFuture<'_, Result<crate::traits::InventoryPage, ProviderError>> {
+            let generation = self.generation.load(std::sync::atomic::Ordering::SeqCst);
+            let name = query
+                .names
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "m".to_owned());
+            Box::pin(async move {
+                let res = crate::identity::Resource {
+                    id: crate::identity::ResourceId("res-1".into()),
+                    name,
+                    external_id: Some(format!("ext-{generation}")),
+                    generation: crate::identity::ResourceGeneration(generation),
+                    state: MachineState::Running,
+                    platform: crate::identity::Platform::default(),
+                    memory_mib: None,
+                    actions: Default::default(),
+                    idle_since: None,
+                    provenance: None,
+                    channel: None,
+                    address: None,
+                    metadata: Default::default(),
+                };
+                Ok(crate::traits::InventoryPage {
+                    resources: vec![res],
+                    coverage: vec![crate::traits::PageCoverage {
+                        scope: crate::traits::CoverageScope::Inventory,
+                        status: sw_kernel_types::CoverageStatus::Checked,
+                        complete: true,
+                        detail: None,
+                    }],
+                    etag: None,
+                    not_modified: false,
+                })
+            })
+        }
+    }
+
+    #[test]
+    fn stage_bound_to_machine_generation_rejects_commit_after_recreation() {
+        let dir = std::env::temp_dir().join(format!("sw-fb-gen-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+
+        let inv = Arc::new(GenerationInventory {
+            generation: std::sync::atomic::AtomicU64::new(1),
+        });
+        let fb = ExecutorTransferFallback::new(Arc::new(LocalShExec(dir.clone())))
+            .with_inventory(inv.clone());
+        let op = test_op();
+
+        block_on(fb.stage_write_range(
+            &op,
+            StageWriteRequest {
+                machine: "m".into(),
+                stage_id: "gen-stage".into(),
+                path: "out.bin".into(),
+                offset: 0,
+                data: b"gen1".to_vec(),
+            },
+        ))
+        .expect("stage under gen 1");
+
+        // Machine recreated -> generation advances 1 -> 2.
+        inv.generation.store(2, std::sync::atomic::Ordering::SeqCst);
+        let commit_err = block_on(fb.commit_staged_file(
+            &op,
+            CommitStagedRequest {
+                machine: "m".into(),
+                stage_id: "gen-stage".into(),
+                path: "out.bin".into(),
+                expected_size: 4,
+                expected_sha256: sha256_hex(b"gen1"),
+                mode: 0o600,
+            },
+        ))
+        .expect_err("commit under generation 2 must not accept generation 1 stage");
+        assert!(matches!(
+            commit_err,
+            ProviderError::Refused(ref r) if r.reason == reason::SW_PROVIDER_TARGET_ABSENT
+        ));
+        assert!(!dir.join("out.bin").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

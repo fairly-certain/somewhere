@@ -61,9 +61,9 @@ fn check_capabilities(transfer: &dyn FileTransfer, is_native: bool) -> Part {
             "fallback FileTransfer adapter must not advertise binary_stream = true",
         ));
     }
-    if !caps.read_range || !caps.write_range || !caps.staging || !caps.atomic_file_replace {
+    if !caps.read_range || !caps.write_range || !caps.staging {
         return Err(fail(
-            "FileTransfer adapter must support read_range, write_range, staging, and atomic_file_replace",
+            "FileTransfer adapter must support read_range, write_range, and staging",
         ));
     }
     Ok(())
