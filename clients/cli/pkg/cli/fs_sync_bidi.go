@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -223,6 +224,19 @@ func normalizeSyncFileMode(mode uint32) uint32 {
 	return m
 }
 
+func hasNonRegularPrefix(p string, nonRegular map[string]struct{}) bool {
+	if _, exact := nonRegular[p]; exact {
+		return true
+	}
+	parts := strings.Split(p, "/")
+	for i := 1; i < len(parts); i++ {
+		if _, matched := nonRegular[strings.Join(parts[:i], "/")]; matched {
+			return true
+		}
+	}
+	return false
+}
+
 func planTwoWayCASSync(
 	localEntries []casFileEntry,
 	guestMap map[string]casFileEntry,
@@ -274,11 +288,17 @@ func planTwoWayCASSync(
 	}
 
 	sortedPaths := make([]string, 0, len(allPaths))
+	collisionCheckPaths := make([]string, 0, len(allPaths))
 	for p := range allPaths {
 		sortedPaths = append(sortedPaths, p)
+		if g, ok := filteredGuest[p]; ok && g.SHA256 == "__non_regular__" {
+			continue
+		}
+		collisionCheckPaths = append(collisionCheckPaths, p)
 	}
 	sort.Strings(sortedPaths)
-	if err := checkCASPathCollisions(sortedPaths); err != nil {
+	sort.Strings(collisionCheckPaths)
+	if err := checkCASPathCollisions(collisionCheckPaths); err != nil {
 		return bidiSyncPlan{}, err
 	}
 
@@ -301,22 +321,31 @@ func planTwoWayCASSync(
 		}
 	}
 
+	nonRegularConflicted := make(map[string]struct{})
+	for _, p := range guestPaths {
+		if filteredGuest[p].SHA256 == "__non_regular__" {
+			nonRegularConflicted[p] = struct{}{}
+		}
+	}
+
 	if mode == bidiModePull {
 		guestList := make([]casFileEntry, 0, len(guestPaths))
-		nonRegularConflicted := make(map[string]struct{})
 		for _, p := range guestPaths {
 			g := filteredGuest[p]
 			if g.SHA256 == "__non_regular__" {
 				plan.Conflicts = append(plan.Conflicts, casConflict{Path: p, Reason: "not_regular"})
-				nonRegularConflicted[p] = struct{}{}
 				continue
 			}
 			guestList = append(guestList, g)
 		}
-		// Never schedule deletes for paths that collided with non-regular guest entries.
+		// Never schedule deletes for non-regular guest paths or any descendant under a
+		// directory that became a guest symlink / non-regular entry.
 		deleteSafeBaseline := make(map[string]string, len(filteredBaseline))
 		for p, sha := range filteredBaseline {
-			if _, skip := nonRegularConflicted[p]; skip {
+			if hasNonRegularPrefix(p, nonRegularConflicted) {
+				if _, exact := nonRegularConflicted[p]; !exact {
+					plan.Conflicts = append(plan.Conflicts, casConflict{Path: p, Reason: "not_regular_ancestor"})
+				}
 				continue
 			}
 			deleteSafeBaseline[p] = sha
@@ -363,6 +392,10 @@ func planTwoWayCASSync(
 
 		if inG && gst.SHA256 == "__non_regular__" {
 			plan.Conflicts = append(plan.Conflicts, casConflict{Path: p, Reason: "not_regular"})
+			continue
+		}
+		if hasNonRegularPrefix(p, nonRegularConflicted) {
+			plan.Conflicts = append(plan.Conflicts, casConflict{Path: p, Reason: "not_regular_ancestor"})
 			continue
 		}
 
@@ -817,28 +850,27 @@ func runBidiCASSync(
 				return clierror.New("SW_TRANSFER_SOURCE_CHANGED", fmt.Sprintf("remote file %q changed during pull (got %d bytes %s, planned %d bytes %s)", item.Path, res.Bytes, res.SHA256, item.Size, item.SHA256))
 			}
 
-			// Revalidate target immediately before publication so an intervening edit or
-			// creation during download is never silently overwritten.
-			if err := checkArtifactPathComponentsNoSymlinks(absLocalDir, item.Path); err != nil {
-				return err
-			}
+			// Revalidate immediately before publication (inside publishPulledFileInRoot,
+			// after staging/chmod/fsync/close of the temp file) so an intervening edit or
+			// creation during download or staging is never silently overwritten.
 			noReplace := !item.ConflictCopy && req.ConflictPolicy != "overwrite" && !item.ExpectExists
+			var beforePublish func() error
 			if !item.ConflictCopy && req.ConflictPolicy != "overwrite" {
-				if conflictErr := verifyLocalTargetPrecondition(localRoot, item.Path, item.BaseSHA256, item.ExpectExists); conflictErr != nil {
-					if pulledCount > 0 || pushedCount > 0 || deletedRemote > 0 || deletedLocal > 0 {
-						return clierror.New("SW_TRANSFER_RECONCILE_REQUIRED", fmt.Sprintf("local file %q changed during sync after prior writes; reconcile before retrying", item.Path)).WithCause(conflictErr)
+				beforePublish = func() error {
+					if err := checkArtifactPathComponentsNoSymlinks(absLocalDir, item.Path); err != nil {
+						return err
 					}
-					return clierror.New("SW_TRANSFER_CONFLICT", fmt.Sprintf("local file %q changed before publication", item.Path)).WithCause(conflictErr)
+					return verifyLocalTargetPrecondition(localRoot, item.Path, item.BaseSHA256, item.ExpectExists)
 				}
 			}
 
 			mode := os.FileMode(normalizeSyncFileMode(item.Mode))
-			if err := publishPulledFileInRoot(localRoot, stageFile, item.Path, item.SHA256, mode, item.ConflictCopy, noReplace); err != nil {
-				if os.IsExist(err) {
+			if err := publishPulledFileInRoot(localRoot, stageFile, item.Path, item.SHA256, mode, item.ConflictCopy, noReplace, beforePublish); err != nil {
+				if errors.Is(err, errLocalPublishConflict) || os.IsExist(err) {
 					if pulledCount > 0 || pushedCount > 0 || deletedRemote > 0 || deletedLocal > 0 {
-						return clierror.New("SW_TRANSFER_RECONCILE_REQUIRED", fmt.Sprintf("local file %q appeared during sync after prior writes; reconcile before retrying", item.Path)).WithCause(err)
+						return clierror.New("SW_TRANSFER_RECONCILE_REQUIRED", fmt.Sprintf("local file %q changed during sync after prior writes; reconcile before retrying", item.Path)).WithCause(err)
 					}
-					return clierror.New("SW_TRANSFER_CONFLICT", fmt.Sprintf("local file %q appeared before publication", item.Path)).WithCause(err)
+					return clierror.New("SW_TRANSFER_CONFLICT", fmt.Sprintf("local file %q changed before publication", item.Path)).WithCause(err)
 				}
 				return err
 			}
@@ -1015,7 +1047,9 @@ func verifyLocalTargetPrecondition(root *os.Root, rel, baseSHA string, expectExi
 	return nil
 }
 
-func publishPulledFileInRoot(root *os.Root, stageFile, rel, expectedSHA string, mode os.FileMode, conflictCopy, noReplace bool) error {
+var errLocalPublishConflict = errors.New("local target precondition failed before publish")
+
+func publishPulledFileInRoot(root *os.Root, stageFile, rel, expectedSHA string, mode os.FileMode, conflictCopy, noReplace bool, beforePublish func() error) error {
 	relNative := filepath.FromSlash(rel)
 	parentRel := filepath.Dir(relNative)
 	if parentRel != "." && parentRel != "" {
@@ -1111,6 +1145,15 @@ func publishPulledFileInRoot(root *os.Root, stageFile, rel, expectedSHA string, 
 	}
 	if err := dst.Close(); err != nil {
 		return clierror.New("SW_FS_SYNC_FAILED", fmt.Sprintf("cannot close %q", rel)).WithCause(err)
+	}
+	if beforePublish != nil {
+		if err := beforePublish(); err != nil {
+			var typed *clierror.Error
+			if errors.As(err, &typed) {
+				return err
+			}
+			return fmt.Errorf("%w: %w", errLocalPublishConflict, err)
+		}
 	}
 	if noReplace {
 		// Kernel-atomic no-replace inside *os.Root: fails with os.ErrExist if target appeared.

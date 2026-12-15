@@ -391,12 +391,19 @@ func TestBidiSyncRegressionClosesAllAstraFindings(t *testing.T) {
 		t.Fatalf("expected build/output.bin excluded, got %+v", excPlan.PullWrites)
 	}
 
-	// P1-5: Non-regular guest entry never schedules a local delete under --pull --delete --conflict=keep_both.
+	// P1-5 / P0-v2: Non-regular guest entry AND descendants of a directory replaced by a guest
+	// symlink never schedule local deletes in either --pull or --two-way.
 	shaF := sha256HexBytes([]byte("v1"))
 	nonRegPlan, err := planTwoWayCASSync(
-		[]casFileEntry{{Path: "link.txt", Size: 2, Mode: 0o644, SHA256: shaF}},
-		map[string]casFileEntry{"link.txt": {Path: "link.txt", Size: 0, Mode: 0o777, SHA256: "__non_regular__"}},
-		map[string]string{"link.txt": shaF},
+		[]casFileEntry{
+			{Path: "link.txt", Size: 2, Mode: 0o644, SHA256: shaF},
+			{Path: "sub/deep.txt", Size: 2, Mode: 0o644, SHA256: shaF},
+		},
+		map[string]casFileEntry{
+			"link.txt": {Path: "link.txt", Size: 0, Mode: 0o777, SHA256: "__non_regular__"},
+			"sub":      {Path: "sub", Size: 0, Mode: 0o777, SHA256: "__non_regular__"},
+		},
+		map[string]string{"link.txt": shaF, "sub/deep.txt": shaF},
 		bidiModePull,
 		"keep_both",
 		true,
@@ -405,11 +412,26 @@ func TestBidiSyncRegressionClosesAllAstraFindings(t *testing.T) {
 	if err != nil {
 		t.Fatalf("non-regular pull plan: %v", err)
 	}
-	if len(nonRegPlan.PullDeletes) != 0 || len(nonRegPlan.Conflicts) != 1 || nonRegPlan.Conflicts[0].Reason != "not_regular" {
-		t.Fatalf("non-regular entry must not delete local baseline file: %+v", nonRegPlan)
+	if len(nonRegPlan.PullDeletes) != 0 || len(nonRegPlan.Conflicts) != 3 {
+		t.Fatalf("non-regular entry or symlinked dir ancestor must not delete local baseline files: %+v", nonRegPlan)
+	}
+	twoWayNonRegPlan, err := planTwoWayCASSync(
+		[]casFileEntry{{Path: "sub/deep.txt", Size: 2, Mode: 0o644, SHA256: shaF}},
+		map[string]casFileEntry{"sub": {Path: "sub", Size: 0, Mode: 0o777, SHA256: "__non_regular__"}},
+		map[string]string{"sub/deep.txt": shaF},
+		bidiModeTwoWay,
+		"keep_both",
+		true,
+		nil,
+	)
+	if err != nil {
+		t.Fatalf("non-regular two-way plan: %v", err)
+	}
+	if len(twoWayNonRegPlan.PullDeletes) != 0 || len(twoWayNonRegPlan.PushWrites) != 0 || len(twoWayNonRegPlan.Conflicts) != 2 {
+		t.Fatalf("two-way must not delete descendants under a symlinked guest dir: %+v", twoWayNonRegPlan)
 	}
 
-	// P1-3: Atomic no-replace publication fails with os.ErrExist when a local file appears concurrently.
+	// P1-3 / P1-v2: Atomic no-replace AND immediately-before-rename revalidation reject concurrent edits.
 	raceDir := t.TempDir()
 	raceRoot, err := os.OpenRoot(raceDir)
 	if err != nil {
@@ -423,12 +445,26 @@ func TestBidiSyncRegressionClosesAllAstraFindings(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(raceDir, "raced.txt"), []byte("from-local"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	pubErr := publishPulledFileInRoot(raceRoot, stage, "raced.txt", sha256HexBytes([]byte("from-guest")), 0o644, false, true)
+	pubErr := publishPulledFileInRoot(raceRoot, stage, "raced.txt", sha256HexBytes([]byte("from-guest")), 0o644, false, true, nil)
 	if pubErr == nil || !os.IsExist(pubErr) {
 		t.Fatalf("expected os.ErrExist on concurrent local file creation, got %v", pubErr)
 	}
 	if got, _ := os.ReadFile(filepath.Join(raceDir, "raced.txt")); string(got) != "from-local" {
 		t.Fatalf("concurrent local file was overwritten: %q", string(got))
+	}
+	// Existing file edited right before Rename is caught by beforePublish hook inside publishPulledFileInRoot.
+	baseEditSHA := sha256HexBytes([]byte("base-v1"))
+	if err := os.WriteFile(filepath.Join(raceDir, "edited.txt"), []byte("local-edit-during-stage"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	editErr := publishPulledFileInRoot(raceRoot, stage, "edited.txt", sha256HexBytes([]byte("from-guest")), 0o644, false, false, func() error {
+		return verifyLocalTargetPrecondition(raceRoot, "edited.txt", baseEditSHA, true)
+	})
+	if !errors.Is(editErr, errLocalPublishConflict) {
+		t.Fatalf("expected errLocalPublishConflict when target changed before rename, got %v", editErr)
+	}
+	if got, _ := os.ReadFile(filepath.Join(raceDir, "edited.txt")); string(got) != "local-edit-during-stage" {
+		t.Fatalf("intervening local edit was overwritten: %q", string(got))
 	}
 
 	// P2-7: --plan fails closed on non-incremental push, and succeeds live on single-file --incremental push.
