@@ -516,24 +516,25 @@ pub(crate) fn fold_dynamic(
             retire_dropped_observer_subtrees(latest, record.capability.as_str(), &by_subject);
     }
 
-    for (subject, keyed_rows) in &by_subject {
-        let source = format!("{stamp_id}|{subject}");
-        let read = SourceRead {
-            source,
+    mutated |= !by_subject.is_empty();
+    let reads = by_subject
+        .iter_mut()
+        .map(|(subject, keyed_rows)| SourceRead {
+            source: format!("{stamp_id}|{subject}"),
             observed_at: at,
             received_at: at,
             status: CoverageStatus::Checked,
             complete: !is_principal,
-            rows: keyed_rows.clone(),
+            rows: std::mem::take(keyed_rows),
             detail: None,
             evidence: None,
-        };
-        if is_principal {
+        });
+    if is_principal {
+        for read in reads {
             latest.update(read, seq);
-        } else {
-            latest.replace(read, seq, began);
         }
-        mutated = true;
+    } else {
+        latest.replace_batch(reads.collect(), seq, began);
     }
 
     // When an unscoped RepeatableRead observer (recurring schedule, extension bundle, or

@@ -187,6 +187,13 @@ impl<K: Ord + PartialEq, V: PartialEq> PartialEq for KeyedLatest<K, V> {
     }
 }
 
+// A batch visits each source once. Positions stay valid because coverage only
+// appends, but earlier reads may already have taken ownership of an old key.
+struct BatchSource<K> {
+    position: Option<usize>,
+    keys: Vec<K>,
+}
+
 impl<K: Ord + Clone, V: Clone + PartialEq> KeyedLatest<K, V> {
     pub fn new(spec: Spec) -> Self {
         Self {
@@ -224,12 +231,25 @@ impl<K: Ord + Clone, V: Clone + PartialEq> KeyedLatest<K, V> {
     /// result was recorded later. The row still counts as returned, so a replacing read
     /// never drops it.
     pub fn apply_since(&mut self, read: SourceRead<K, V>, began: Option<Seq>) {
+        self.apply_read(read, began, None);
+    }
+
+    fn apply_read(
+        &mut self,
+        read: SourceRead<K, V>,
+        began: Option<Seq>,
+        batch: Option<BatchSource<K>>,
+    ) {
+        let position = match &batch {
+            Some(source) => source.position,
+            None => self.sources.iter().position(|s| s.source == read.source),
+        };
         let (observed_at, received_at) = if read.status == CoverageStatus::Checked {
             (Some(read.observed_at), Some(read.received_at))
         } else {
             (None, None)
         };
-        if let Some(state) = self.sources.iter_mut().find(|s| s.source == read.source) {
+        if let Some(state) = position.and_then(|i| self.sources.get_mut(i)) {
             state.status = read.status;
             state.complete = read.complete;
             state.detail = read.detail;
@@ -297,8 +317,22 @@ impl<K: Ord + Clone, V: Clone + PartialEq> KeyedLatest<K, V> {
             returned.push(key);
         }
         if self.spec.replace && read.complete {
-            self.rows
-                .retain(|key, row| row.source != read.source || returned.contains(key));
+            if let Some(source) = batch {
+                let returned: BTreeSet<K> = returned.into_iter().collect();
+                for key in source.keys {
+                    if !returned.contains(&key)
+                        && self
+                            .rows
+                            .get(&key)
+                            .is_some_and(|row| row.source == read.source)
+                    {
+                        self.rows.remove(&key);
+                    }
+                }
+            } else {
+                self.rows
+                    .retain(|key, row| row.source != read.source || returned.contains(key));
+            }
         }
         self.subject_index.clear();
     }
@@ -345,6 +379,61 @@ impl<K: Ord + Clone, V: Clone + PartialEq> KeyedLatest<K, V> {
     /// A row another write updated after this write's effect began, at `began`, keeps that
     /// write's value, as a read's does.
     pub fn replace(&mut self, read: SourceRead<K, V>, written: Seq, began: Option<Seq>) {
+        self.replace_read(read, written, began, None);
+    }
+
+    /// Equivalent to calling [`Self::replace`] in order, indexing the fold once
+    /// for a group of distinct sources. Repeated sources require the live fold.
+    pub fn replace_batch(
+        &mut self,
+        reads: Vec<SourceRead<K, V>>,
+        written: Seq,
+        began: Option<Seq>,
+    ) {
+        let mut sources: BTreeMap<_, _> = reads
+            .iter()
+            .map(|read| {
+                (
+                    read.source.clone(),
+                    BatchSource {
+                        position: None,
+                        keys: Vec::new(),
+                    },
+                )
+            })
+            .collect();
+        if reads.len() < 2 || sources.len() != reads.len() {
+            for read in reads {
+                self.replace(read, written, began);
+            }
+            return;
+        }
+        for (i, state) in self.sources.iter().enumerate() {
+            if let Some(source) = sources.get_mut(state.source.as_str()) {
+                source.position.get_or_insert(i);
+            }
+        }
+        if self.spec.replace {
+            for (key, row) in &self.rows {
+                if let Some(source) = sources.get_mut(row.source.as_str()) {
+                    source.keys.push(key.clone());
+                }
+            }
+        }
+        // Keep the original order, including for keys shared by two sources.
+        for read in reads {
+            let source = sources.remove(read.source.as_str());
+            self.replace_read(read, written, began, source);
+        }
+    }
+
+    fn replace_read(
+        &mut self,
+        read: SourceRead<K, V>,
+        written: Seq,
+        began: Option<Seq>,
+        batch: Option<BatchSource<K>>,
+    ) {
         let keys: Vec<K> = read
             .rows
             .iter()
@@ -354,7 +443,7 @@ impl<K: Ord + Clone, V: Clone + PartialEq> KeyedLatest<K, V> {
         let mut rows = read;
         rows.status = CoverageStatus::Checked;
         rows.complete = true;
-        self.apply_since(rows, began);
+        self.apply_read(rows, began, batch);
         for key in keys {
             if let Some(row) = self.rows.get_mut(&key) {
                 row.written = Some(written);

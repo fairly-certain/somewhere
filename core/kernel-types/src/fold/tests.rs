@@ -662,3 +662,5 @@ fn view_filtered_subject_index_avoids_full_scan_and_stays_in_sync_across_mutatio
         serde_json::from_str(&serde_json::to_string(&fold).unwrap()).unwrap();
     assert_eq!(fold, roundtrip);
 }
+
+mod batch;
