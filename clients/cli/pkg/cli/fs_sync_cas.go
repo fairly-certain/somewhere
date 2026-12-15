@@ -428,7 +428,7 @@ for cand in ("/etc/machine-id", "/var/lib/dbus/machine-id"):
     except OSError:
         pass
 try:
-    rst = os.stat(root if os.path.exists(root) else os.path.expanduser("~"))
+    rst = os.stat(os.path.expanduser("~"))
     mid = f"{mid}:{rst.st_dev}:{rst.st_ino}"
 except OSError:
     pass
@@ -541,60 +541,131 @@ try:
             if live_sha != (d.get("base_sha256") or ""):
                 conflicts.append({"path": rel, "reason": "delete_modified", "target_sha256": live_sha})
                 continue
-        runnable_deletes.append((rel, dst))
+        runnable_deletes.append((d, rel, dst))
 
     if conflicts and policy == "fail":
         print(json.dumps({"applied": False, "written": 0, "deleted": 0, "conflicts": conflicts}))
         sys.exit(0)
 
-    written = 0
-    deleted = 0
-    for item, conflict_copy in runnable_writes:
-        rel = item["path"]
-        if conflict_copy:
-            chosen = choose_conflict_copy(root, rel, item["sha256"])
-            if chosen is None:
-                continue
-            rel = chosen
-        dst = os.path.join(root, *rel.split("/"))
-        parent = os.path.dirname(dst)
-        os.makedirs(parent, mode=0o755, exist_ok=True)
-        tmp = os.path.join(parent, f".sw-cas-{os.getpid()}-{written}.tmp")
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-        h = hashlib.sha256()
-        sz = 0
-        try:
-            for d in (item.get("chunks") or []):
-                with open(os.path.join(cas_dir, d[:2], d), "rb") as cf:
-                    data = cf.read()
-                if hashlib.sha256(data).hexdigest() != d:
+    staged = []
+    try:
+        for idx, (item, conflict_copy) in enumerate(runnable_writes):
+            rel = item["path"]
+            if conflict_copy:
+                chosen = choose_conflict_copy(root, rel, item["sha256"])
+                if chosen is None:
+                    continue
+                rel = chosen
+            dst = os.path.join(root, *rel.split("/"))
+            parent = os.path.dirname(dst)
+            os.makedirs(parent, mode=0o755, exist_ok=True)
+            tmp = os.path.join(parent, f".sw-cas-{os.getpid()}-{idx}.tmp")
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            h = hashlib.sha256()
+            sz = 0
+            try:
+                for d in (item.get("chunks") or []):
+                    with open(os.path.join(cas_dir, d[:2], d), "rb") as cf:
+                        data = cf.read()
+                    if hashlib.sha256(data).hexdigest() != d:
+                        sys.exit(43)
+                    os.write(fd, data)
+                    h.update(data)
+                    sz += len(data)
+                if sz != item["size"] or h.hexdigest() != item["sha256"]:
                     sys.exit(43)
-                os.write(fd, data)
-                h.update(data)
-                sz += len(data)
-            if sz != item["size"] or h.hexdigest() != item["sha256"]:
-                sys.exit(43)
-            os.fchmod(fd, (item["mode"] & 0o777) or 0o644)
-            os.fsync(fd)
-        except BaseException:
+                os.fchmod(fd, (item["mode"] & 0o777) or 0o644)
+                os.fsync(fd)
+            except BaseException:
+                os.close(fd)
+                try: os.unlink(tmp)
+                except OSError: pass
+                raise
             os.close(fd)
-            try: os.unlink(tmp)
+            staged.append((item, conflict_copy, rel, parent, tmp, dst))
+
+        written = 0
+        deleted = 0
+        for idx, (item, conflict_copy, rel, parent, tmp, dst) in enumerate(staged):
+            base_sha = item.get("base_sha256") or ""
+            if policy != "overwrite" and not conflict_copy:
+                try:
+                    st = os.lstat(dst)
+                except FileNotFoundError:
+                    st = None
+                if st is not None:
+                    if not stat.S_ISREG(st.st_mode):
+                        conflicts.append({"path": rel, "reason": "not_regular"})
+                        try: os.unlink(tmp)
+                        except OSError: pass
+                        if policy == "fail":
+                            for _, _, _, _, rem_tmp, _ in staged[idx + 1:]:
+                                try: os.unlink(rem_tmp)
+                                except OSError: pass
+                            print(json.dumps({"applied": False, "written": written, "deleted": deleted, "conflicts": conflicts}))
+                            sys.exit(0)
+                        continue
+                    live_sha = file_sha256(dst)
+                    if live_sha != item["sha256"] and (not base_sha or live_sha != base_sha):
+                        conflicts.append({
+                            "path": rel,
+                            "reason": "target_modified" if base_sha else "target_exists",
+                            "target_sha256": live_sha,
+                        })
+                        if policy == "keep_both":
+                            chosen = choose_conflict_copy(root, rel, item["sha256"])
+                            if chosen is None:
+                                try: os.unlink(tmp)
+                                except OSError: pass
+                                continue
+                            dst = os.path.join(root, *chosen.split("/"))
+                            parent = os.path.dirname(dst)
+                            os.makedirs(parent, mode=0o755, exist_ok=True)
+                        else:
+                            try: os.unlink(tmp)
+                            except OSError: pass
+                            for _, _, _, _, rem_tmp, _ in staged[idx + 1:]:
+                                try: os.unlink(rem_tmp)
+                                except OSError: pass
+                            print(json.dumps({"applied": False, "written": written, "deleted": deleted, "conflicts": conflicts}))
+                            sys.exit(0)
+            os.replace(tmp, dst)
+            dfd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY)
+            try: os.fsync(dfd)
+            finally: os.close(dfd)
+            written += 1
+
+        for d_item, rel, dst in runnable_deletes:
+            try:
+                st = os.lstat(dst)
+            except FileNotFoundError:
+                continue
+            if not stat.S_ISREG(st.st_mode):
+                conflicts.append({"path": rel, "reason": "delete_not_regular"})
+                if policy == "fail":
+                    print(json.dumps({"applied": False, "written": written, "deleted": deleted, "conflicts": conflicts}))
+                    sys.exit(0)
+                continue
+            if policy != "overwrite":
+                live_sha = file_sha256(dst)
+                if live_sha != (d_item.get("base_sha256") or ""):
+                    conflicts.append({"path": rel, "reason": "delete_modified", "target_sha256": live_sha})
+                    if policy == "fail":
+                        print(json.dumps({"applied": False, "written": written, "deleted": deleted, "conflicts": conflicts}))
+                        sys.exit(0)
+                    continue
+            os.unlink(dst)
+            parent = os.path.dirname(dst)
+            dfd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY)
+            try: os.fsync(dfd)
+            finally: os.close(dfd)
+            deleted += 1
+        print(json.dumps({"applied": True, "written": written, "deleted": deleted, "conflicts": conflicts}))
+    except BaseException:
+        for _, _, _, _, rem_tmp, _ in staged:
+            try: os.unlink(rem_tmp)
             except OSError: pass
-            raise
-        os.close(fd)
-        os.replace(tmp, dst)
-        dfd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY)
-        try: os.fsync(dfd)
-        finally: os.close(dfd)
-        written += 1
-    for _, dst in runnable_deletes:
-        os.unlink(dst)
-        parent = os.path.dirname(dst)
-        dfd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY)
-        try: os.fsync(dfd)
-        finally: os.close(dfd)
-        deleted += 1
-    print(json.dumps({"applied": True, "written": written, "deleted": deleted, "conflicts": conflicts}))
+        raise
 finally:
     os.close(lock_fd)
 `
@@ -660,13 +731,30 @@ func parseCASApplyResponse(stdout string) (casApplyResponse, error) {
 			"guest CAS apply returned empty output; remote tree state requires reconciliation before retrying",
 		)
 	}
-	if err := json.Unmarshal([]byte(trimmed), &out); err != nil {
+	var raw struct {
+		Applied   *bool         `json:"applied"`
+		Written   *int          `json:"written"`
+		Deleted   *int          `json:"deleted"`
+		Conflicts []casConflict `json:"conflicts"`
+	}
+	if err := json.Unmarshal([]byte(trimmed), &raw); err != nil {
 		return out, clierror.New(
 			"SW_TRANSFER_RECONCILE_REQUIRED",
 			"guest CAS apply returned malformed JSON; remote tree may have changed and local baseline was not updated",
 		).WithCause(err)
 	}
-	return out, nil
+	if raw.Applied == nil || raw.Written == nil || raw.Deleted == nil || *raw.Written < 0 || *raw.Deleted < 0 {
+		return out, clierror.New(
+			"SW_TRANSFER_RECONCILE_REQUIRED",
+			"guest CAS apply returned incomplete JSON response; remote tree requires reconciliation and local baseline was not updated",
+		)
+	}
+	return casApplyResponse{
+		Applied:   *raw.Applied,
+		Written:   *raw.Written,
+		Deleted:   *raw.Deleted,
+		Conflicts: raw.Conflicts,
+	}, nil
 }
 
 func runIncrementalCASSync(
@@ -867,6 +955,9 @@ func runIncrementalCASSync(
 			ElapsedMS:        time.Since(req.Start).Milliseconds(),
 			Conflicts:        allConflicts,
 		})
+		if applyOut.Written > 0 || applyOut.Deleted > 0 {
+			return clierror.New("SW_TRANSFER_RECONCILE_REQUIRED", fmt.Sprintf("incremental sync detected %d live conflict(s) after applying %d write(s) and %d delete(s); reconcile before retrying", len(allConflicts), applyOut.Written, applyOut.Deleted))
+		}
 		return clierror.New("SW_TRANSFER_CONFLICT", fmt.Sprintf("incremental sync detected %d live conflict(s) at publication; no target files were modified", len(allConflicts)))
 	}
 	if saveErr := saveCASBaseline(baselineScope, sourceFiles); saveErr != nil {

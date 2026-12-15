@@ -1015,8 +1015,18 @@ fn v2_session_relays_all_transfer_and_cas_methods_end_to_end() {
         .unwrap();
     assert!(manifest.entries.iter().any(|e| e.path == "bin/app.dat"));
 
-    let cas_data = b"cas-payload-over-real-v2-session";
-    let cas_sha = sha256::tagged(cas_data)
+    let nonce = {
+        use std::hash::{BuildHasher as _, Hasher as _};
+        let s1 = std::collections::hash_map::RandomState::new();
+        let s2 = std::collections::hash_map::RandomState::new();
+        (u128::from(s1.build_hasher().finish()) << 64) | u128::from(s2.build_hasher().finish())
+    };
+    let cas_data = format!(
+        "cas-payload-over-real-v2-session-{}-{nonce}",
+        std::process::id()
+    )
+    .into_bytes();
+    let cas_sha = sha256::tagged(&cas_data)
         .trim_start_matches("sha256:")
         .to_owned();
     let missing = client
@@ -1035,7 +1045,7 @@ fn v2_session_relays_all_transfer_and_cas_methods_end_to_end() {
             &CasPutReq {
                 root: root.clone(),
                 digest: cas_sha.clone(),
-                data_b64: b64::encode(cas_data),
+                data_b64: b64::encode(&cas_data),
             },
             WAIT,
         )
@@ -1064,6 +1074,6 @@ fn v2_session_relays_all_transfer_and_cas_methods_end_to_end() {
     assert_eq!(applied.written, 1);
     assert_eq!(
         std::fs::read(agent.base.join("work/cas/new.txt")).unwrap(),
-        cas_data
+        cas_data.as_slice()
     );
 }

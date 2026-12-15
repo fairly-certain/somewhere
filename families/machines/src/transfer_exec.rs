@@ -62,13 +62,6 @@ impl Verb for TransferRun {
         let direction = parse_direction(&input.direction)?;
         let scope = parse_network_scope(input.network_scope.as_deref())?;
         let publish = parse_publish_mode(input.publish_mode.as_deref())?;
-        if matches!(publish, PublishMode::ReplaceTree | PublishMode::OverlayTree) {
-            return Err(refused(
-                compute_transfer::reason::SW_TRANSFER_UNSUPPORTED,
-                "machine.transfer.v1 supports only `replace_file` and `stage_only`; use workspace.sync.v1 for trees".to_owned(),
-            )
-            .into());
-        }
         let local_path = validate_local_file_path(&input.local_path)?;
         let (id, served, name) = self
             .instances
@@ -567,8 +560,42 @@ mod tests {
                 sw_compute::NetworkScope::ExistingControlOnly,
             )
             .is_err(),
-            "replace_file must be refused before I/O when atomic_file_replace is false"
+            "upload replace_file must be refused before I/O when atomic_file_replace is false"
         );
+        assert!(
+            negotiate_for_caps(
+                &weak_caps,
+                TransferDirection::Download,
+                PublishMode::ReplaceFile,
+                sw_compute::NetworkScope::ExistingControlOnly,
+            )
+            .is_ok(),
+            "download replace_file publishes atomically on host and must succeed when read_range is true"
+        );
+        let mut no_read_caps = weak_caps.clone();
+        no_read_caps.read_range = false;
+        assert!(
+            negotiate_for_caps(
+                &no_read_caps,
+                TransferDirection::Download,
+                PublishMode::ReplaceFile,
+                sw_compute::NetworkScope::ExistingControlOnly,
+            )
+            .is_err(),
+            "download replace_file must be refused when read_range is false"
+        );
+        for tree_mode in [PublishMode::ReplaceTree, PublishMode::OverlayTree] {
+            assert!(
+                negotiate_for_caps(
+                    &weak_caps,
+                    TransferDirection::Upload,
+                    tree_mode,
+                    sw_compute::NetworkScope::ExistingControlOnly,
+                )
+                .is_err(),
+                "shared negotiation must refuse tree publish modes consistently across plan and run"
+            );
+        }
 
         let mut full_caps = TransferCapabilities::bounded_exec_baseline(2);
         full_caps.atomic_file_replace = true;

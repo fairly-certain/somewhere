@@ -923,8 +923,6 @@ export function createBrokerStreamFileTransfer(opts: BrokerStreamFileTransferOpt
       pruneExpired();
       const clean = validateTransferPath(request.path, request.machine);
       const stageId = validateStageId(request.stage_id, request.machine);
-      const expectedSha = normalizeSha256Hex(request.expected_sha256, request.machine);
-      const mode = validateTransferMode(request.mode, request.machine);
       const key = `${request.machine}\0${clean}\0${stageId}`;
       const entry = stages.get(key);
       if (!entry) {
@@ -934,6 +932,8 @@ export function createBrokerStreamFileTransfer(opts: BrokerStreamFileTransferOpt
       }
 
       try {
+        const expectedSha = normalizeSha256Hex(request.expected_sha256, request.machine);
+        const mode = validateTransferMode(request.mode, request.machine);
         const epReply = await opts.resolveEndpoint(cx, request.machine, clean);
         if (epReply.kind === "not_running") return epReply;
         const ep = epReply.value;

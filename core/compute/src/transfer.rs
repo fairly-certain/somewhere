@@ -328,7 +328,12 @@ pub fn negotiate_transfer_route(
             continue;
         }
         let publish_ok = match req.publish {
-            PublishMode::ReplaceFile => caps.atomic_file_replace,
+            PublishMode::ReplaceFile => match req.direction {
+                // Downloads publish locally via atomic rename on the host; remote atomic_file_replace
+                // is only required when publishing onto the remote machine (uploads).
+                TransferDirection::Download => caps.read_range,
+                TransferDirection::Upload => caps.atomic_file_replace,
+            },
             PublishMode::ReplaceTree => caps.atomic_tree_swap,
             PublishMode::OverlayTree | PublishMode::StageOnly => caps.staging,
         };

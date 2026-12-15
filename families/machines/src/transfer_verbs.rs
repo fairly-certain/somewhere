@@ -251,6 +251,13 @@ pub(crate) fn negotiate_for_caps(
     publish: PublishMode,
     scope: NetworkScope,
 ) -> Result<(TransferRouteKind, Vec<RejectedRouteView>), Failure> {
+    if matches!(publish, PublishMode::ReplaceTree | PublishMode::OverlayTree) {
+        return Err(refused(
+            compute_transfer::reason::SW_TRANSFER_UNSUPPORTED,
+            "machine.transfer.v1 supports only `replace_file` and `stage_only`; use workspace.sync.v1 for trees".to_owned(),
+        )
+        .into());
+    }
     let candidate = TransferRouteCandidate {
         kind: route_kind_for_caps(caps),
         capabilities: caps.clone(),

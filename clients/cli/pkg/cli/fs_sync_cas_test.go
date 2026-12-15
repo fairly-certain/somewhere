@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"os"
 	"os/exec"
@@ -294,14 +295,60 @@ func TestIncrementalSyncUnboundedOver256MiBAndBaselineScopingAndErrors(t *testin
 		}
 	}
 
-	// M2: Malformed apply response and unwritable cache return distinct reconciliation errors.
-	if _, err := parseCASApplyResponse("{broken-json"); err == nil {
-		t.Fatal("M2 regression: expected error on malformed apply JSON")
-	} else {
-		var ce *clierror.Error
-		if !errors.As(err, &ce) || ce.Code != "SW_TRANSFER_RECONCILE_REQUIRED" {
-			t.Fatalf("M2 regression: expected SW_TRANSFER_RECONCILE_REQUIRED, got %v", err)
+	// H5: machine_identity in pyGuestCASManifest stays identical before and after a missing destination is created.
+	if _, lookErr := exec.LookPath("python3"); lookErr == nil {
+		homeDir := t.TempDir()
+		missingRoot := filepath.Join(homeDir, "new-workspace")
+		runManifest := func() string {
+			cmd := exec.Command("python3", "-c", pyGuestCASManifest, missingRoot)
+			cmd.Env = append(os.Environ(), "HOME="+homeDir)
+			cmd.Stdin = strings.NewReader("[]")
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("pyGuestCASManifest failed: %v (%s)", err, string(out))
+			}
+			var parsed struct {
+				MachineIdentity string `json:"machine_identity"`
+			}
+			if err := json.Unmarshal(out, &parsed); err != nil {
+				t.Fatalf("unmarshal pyGuestCASManifest output: %v (%s)", err, string(out))
+			}
+			return parsed.MachineIdentity
 		}
+		beforeID := runManifest()
+		if err := os.MkdirAll(missingRoot, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		afterID := runManifest()
+		if beforeID == "" || beforeID != afterID {
+			t.Fatalf("H5 regression: machine_identity drifted across destination creation: before=%q after=%q", beforeID, afterID)
+		}
+	}
+
+	// M2: Malformed or incomplete apply responses return SW_TRANSFER_RECONCILE_REQUIRED.
+	for _, bad := range []string{
+		"",
+		"{broken-json",
+		"null",
+		"{}",
+		`{"applied":true}`,
+		`{"applied":true,"written":0}`,
+		`{"applied":true,"written":-1,"deleted":0}`,
+		`{"applied":true,"written":0,"deleted":-1}`,
+	} {
+		if _, err := parseCASApplyResponse(bad); err == nil {
+			t.Fatalf("M2 regression: expected error on bad apply JSON %q", bad)
+		} else {
+			var ce *clierror.Error
+			if !errors.As(err, &ce) || ce.Code != "SW_TRANSFER_RECONCILE_REQUIRED" {
+				t.Fatalf("M2 regression: expected SW_TRANSFER_RECONCILE_REQUIRED for %q, got %v", bad, err)
+			}
+		}
+	}
+	if okResp, err := parseCASApplyResponse(`{"applied":true,"written":2,"deleted":1,"conflicts":[]}`); err != nil {
+		t.Fatalf("expected valid apply JSON to parse, got %v", err)
+	} else if !okResp.Applied || okResp.Written != 2 || okResp.Deleted != 1 {
+		t.Fatalf("unexpected parsed response: %+v", okResp)
 	}
 
 	unwritable := filepath.Join(t.TempDir(), "file-blocking-dir")

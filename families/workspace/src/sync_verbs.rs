@@ -122,6 +122,24 @@ pub(crate) struct SyncPlan {
     instances: Instances,
 }
 
+fn canonical_sync_root(
+    machine: &str,
+    instance: Option<&str>,
+    guest_root: Option<&str>,
+) -> Result<String, WorkspaceFailure> {
+    let scope = crate::fs::Scope {
+        machine: machine.to_owned(),
+        instance: instance.map(str::to_owned),
+        repository: None,
+        repositories: Vec::new(),
+        root: guest_root.map(str::to_owned),
+    };
+    match scope.dir()? {
+        sw_compute::RunDir::Home => Ok(String::new()),
+        sw_compute::RunDir::UnderHome(path) => Ok(path.as_str().to_owned()),
+    }
+}
+
 impl Verb for SyncPlan {
     const NAME: &'static str = "workspace.sync.plan.v1";
     type Input = WorkspaceSyncArguments;
@@ -149,7 +167,11 @@ impl Verb for SyncPlan {
     ) -> Result<Ran<WorkspaceSyncPlanOutput>, WorkspaceFailure> {
         let local_root = validate_local_root(&input.local_root)?;
         let policy = parse_policy(input.conflict_policy.as_deref())?;
-        let guest_root = input.guest_root.unwrap_or_default();
+        let guest_root = canonical_sync_root(
+            &input.machine,
+            input.instance.as_deref(),
+            input.guest_root.as_deref(),
+        )?;
         let (reach, name) = self
             .instances
             .reach(&input.machine, input.instance.as_deref())?;
@@ -199,12 +221,19 @@ impl Verb for SyncPlan {
         let target_entries: Vec<GuestCasManifestEntry> = if let Some(entries) = cas_manifest {
             entries
         } else if let Some(ft) = &reach.file_transfer {
+            let mut stat_paths: std::collections::BTreeSet<String> =
+                src_entries.iter().map(|e| e.path.clone()).collect();
+            if input.allow_delete {
+                for base_path in input.baseline.keys() {
+                    stat_paths.insert(base_path.clone());
+                }
+            }
             let mut found = Vec::new();
-            for entry in &src_entries {
+            for rel_path in &stat_paths {
                 let remote = if guest_root.trim().is_empty() {
-                    entry.path.clone()
+                    rel_path.clone()
                 } else {
-                    format!("{}/{}", guest_root.trim_end_matches('/'), entry.path)
+                    format!("{}/{}", guest_root.trim_end_matches('/'), rel_path)
                 };
                 match ft
                     .stat_file(
@@ -228,7 +257,7 @@ impl Verb for SyncPlan {
                     {
                         if let Some(sha) = st.sha256 {
                             found.push(GuestCasManifestEntry {
-                                path: entry.path.clone(),
+                                path: rel_path.clone(),
                                 size: st.size,
                                 mode: st.mode.unwrap_or(0o644),
                                 sha256: sha,
@@ -316,7 +345,11 @@ impl Verb for SyncRun {
     ) -> Result<Ran<WorkspaceSyncOutput>, WorkspaceFailure> {
         let local_root = validate_local_root(&input.local_root)?;
         let policy = parse_policy(input.conflict_policy.as_deref())?;
-        let guest_root = input.guest_root.unwrap_or_default();
+        let guest_root = canonical_sync_root(
+            &input.machine,
+            input.instance.as_deref(),
+            input.guest_root.as_deref(),
+        )?;
         let (reach, name) = self
             .instances
             .reach(&input.machine, input.instance.as_deref())?;
@@ -399,7 +432,7 @@ impl Verb for SyncRun {
 }
 
 fn provider_err(err: sw_compute::ProviderError) -> WorkspaceFailure {
-    WorkspaceFailure::Arguments(err.to_string())
+    WorkspaceFailure::Provider(err)
 }
 
 pub(crate) fn sync_writer_lease() -> LeaseDecl {
@@ -468,4 +501,40 @@ pub(crate) fn register(
         }),
     )?);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sw_kernel_types::AsWritten;
+
+    #[test]
+    fn absolute_guest_root_refused_consistently_by_lease_and_execution_and_provider_err_preserves_code()
+     {
+        // H4: absolute root refused by both sync_writer_lease and canonical_sync_root
+        let lease = sync_writer_lease();
+        assert_eq!(
+            lease.resource_in(
+                &json!({"machine": "local/vm-1", "guest_root": "/home/user/stack/app"}),
+                &AsWritten
+            ),
+            None
+        );
+        assert!(canonical_sync_root("local/vm-1", None, Some("/home/user/stack/app")).is_err());
+        assert_eq!(
+            canonical_sync_root("local/vm-1", None, Some("~/stack/app/")).unwrap(),
+            "stack/app"
+        );
+
+        // H6: provider_err preserves WorkspaceFailure::Provider (retaining SW_TRANSFER_UNSUPPORTED)
+        let err = sw_compute::ProviderError::Refused(Box::new(
+            sw_compute::ProviderRefusal::new(
+                sw_compute::transfer::reason::SW_TRANSFER_UNSUPPORTED,
+                "fallback deletion unsupported",
+            )
+            .action(sw_compute::Action::EXEC)
+            .resource("vm-1"),
+        ));
+        assert!(matches!(provider_err(err), WorkspaceFailure::Provider(_)));
+    }
 }

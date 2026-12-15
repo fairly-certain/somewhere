@@ -307,9 +307,14 @@ pub(crate) fn missing(home: &str, req: &CasMissingReq) -> Result<CasMissingResp,
             continue;
         }
         let present = match open_shard(&store, digest, false)? {
-            Some(shard_fd) => match fsys::lstat_at(&shard_fd, digest) {
-                Ok(st) => st.is_file() && st.size <= MAX_CAS_PUT_BYTES as u64,
-                Err(_) => false,
+            Some(shard_fd) => match fsys::open_regular(&shard_fd, digest) {
+                Ok(Ok((fd, st))) if st.size <= MAX_CAS_PUT_BYTES as u64 => {
+                    // Refresh mtime so chunks reused by the active wave stay at the newest end
+                    // of LRU eviction while remaining missing chunks upload.
+                    touch_chunk_mtime(&File::from(fd));
+                    true
+                }
+                _ => false,
             },
             None => false,
         };
@@ -318,6 +323,14 @@ pub(crate) fn missing(home: &str, req: &CasMissingReq) -> Result<CasMissingResp,
         }
     }
     Ok(CasMissingResp { missing })
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "guest-side LRU mtime refresh for reused CAS chunks has no daemon Clock"
+)]
+fn touch_chunk_mtime(file: &File) {
+    let _ = file.set_modified(std::time::SystemTime::now());
 }
 
 pub(crate) fn put(home: &str, req: &CasPutReq) -> Result<CasPutResp, Problem> {
@@ -358,6 +371,7 @@ fn put_with_budget(home: &str, req: &CasPutReq, budget: u64) -> Result<CasPutRes
                 .map(|(_, h)| h == req.digest)
                 .unwrap_or(false)
         {
+            touch_chunk_mtime(&existing);
             return Ok(CasPutResp {
                 stored: false,
                 size: data.len() as u64,

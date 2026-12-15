@@ -467,6 +467,38 @@ describe("Provider SDK FileTransfer Protocol 2", () => {
       await ft.abortStagedFile(cx, { machine: "m1", stage_id: "s_budget", path: "ok.bin" });
       expect(readdirSync(stageDir).length).toBe(0);
 
+      // M5: Invalid digest or invalid mode on commit cleans up stage file & byte accounting!
+      await ft.stageWriteRange(cx, { machine: "m1", stage_id: "s_bad_sha", path: "badsha.bin", offset: 0, data: Buffer.alloc(60) });
+      await expect(
+        ft.commitStagedFile(cx, {
+          machine: "m1",
+          stage_id: "s_bad_sha",
+          path: "badsha.bin",
+          expected_size: 60,
+          expected_sha256: "not-a-valid-sha256",
+          mode: 0o644,
+        }),
+      ).rejects.toThrow();
+      expect(readdirSync(stageDir).length).toBe(0);
+
+      await ft.stageWriteRange(cx, { machine: "m1", stage_id: "s_bad_mode", path: "badmode.bin", offset: 0, data: Buffer.alloc(60) });
+      await expect(
+        ft.commitStagedFile(cx, {
+          machine: "m1",
+          stage_id: "s_bad_mode",
+          path: "badmode.bin",
+          expected_size: 60,
+          expected_sha256: sha256HexBytes(Buffer.alloc(60)),
+          mode: 0o4755,
+        }),
+      ).rejects.toThrow();
+      expect(readdirSync(stageDir).length).toBe(0);
+
+      // Full 60-byte budget remains available after both validation failures!
+      await ft.stageWriteRange(cx, { machine: "m1", stage_id: "s_budget2", path: "ok2.bin", offset: 0, data: Buffer.alloc(60) });
+      await ft.abortStagedFile(cx, { machine: "m1", stage_id: "s_budget2", path: "ok2.bin" });
+      expect(readdirSync(stageDir).length).toBe(0);
+
       // Generation change between stage and commit refuses cleanly
       await ft.stageWriteRange(cx, { machine: "m1", stage_id: "s2", path: "b.bin", offset: 0, data: part1 });
       currentGen = "sb-1:2";

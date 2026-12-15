@@ -367,6 +367,36 @@ pub(crate) async fn apply_cas_waves(
     wave_bytes: u64,
     max_chunk_refs: usize,
 ) -> Result<FileTransferReply<CasSyncReport>, ProviderError> {
+    // H1 & M3: Preflight EVERY planned file BEFORE mutating anything or applying wave 1 so an
+    // oversized file or oversized chunk-reference list never causes partial publication.
+    for file in &writes {
+        if file.size > wave_bytes {
+            return Err(ProviderRefusal::new(
+                transfer_reason::SW_TRANSFER_UNSUPPORTED,
+                format!(
+                    "{}: single file size {} exceeds guest CAS wave budget {wave_bytes}",
+                    file.path, file.size
+                ),
+            )
+            .action(Action::EXEC)
+            .resource(machine)
+            .into());
+        }
+        if file.chunks.len() > max_chunk_refs {
+            return Err(ProviderRefusal::new(
+                transfer_reason::SW_TRANSFER_UNSUPPORTED,
+                format!(
+                    "{}: {} chunk references exceed per-call metadata bound {max_chunk_refs}; raise chunk_size",
+                    file.path,
+                    file.chunks.len()
+                ),
+            )
+            .action(Action::EXEC)
+            .resource(machine)
+            .into());
+        }
+    }
+
     let waves = partition_apply_waves(&writes, wave_bytes, max_chunk_refs);
     let mut total_written = 0u32;
     let mut total_unchanged = plan_unchanged;
@@ -376,25 +406,11 @@ pub(crate) async fn apply_cas_waves(
     let mut payload_bytes_sent = 0u64;
     let mut conflicts = Vec::new();
     let mut applied_all = true;
-    let mut pending_deletes = Some(deletes);
-    let wave_count = waves.len();
 
-    for (idx, wave_files) in waves.into_iter().enumerate() {
+    for wave_files in waves {
         let mut needed = Vec::new();
         let mut seen = std::collections::BTreeSet::new();
         for file in &wave_files {
-            if file.size > wave_bytes {
-                return Err(ProviderRefusal::new(
-                    transfer_reason::SW_TRANSFER_UNSUPPORTED,
-                    format!(
-                        "{}: single file size {} exceeds guest CAS wave budget {wave_bytes}",
-                        file.path, file.size
-                    ),
-                )
-                .action(Action::EXEC)
-                .resource(machine)
-                .into());
-            }
             for c in &file.chunks {
                 if seen.insert(c.clone()) {
                     needed.push(c.clone());
@@ -442,11 +458,6 @@ pub(crate) async fn apply_cas_waves(
                 }
             }
         }
-        let wave_deletes = if idx + 1 == wave_count {
-            pending_deletes.take().unwrap_or_default()
-        } else {
-            Vec::new()
-        };
         let applied = match cas
             .apply_tree(
                 op,
@@ -454,7 +465,7 @@ pub(crate) async fn apply_cas_waves(
                     machine: machine.to_owned(),
                     root: guest_root.to_owned(),
                     files: wave_files,
-                    deletes: wave_deletes,
+                    deletes: Vec::new(),
                     conflict_policy,
                 },
             )
@@ -473,10 +484,9 @@ pub(crate) async fn apply_cas_waves(
         }
     }
 
-    if let Some(remaining) = pending_deletes.filter(|d| !d.is_empty())
-        && applied_all
-    {
-        for page in remaining.chunks(max_chunk_refs) {
+    // M3: Paginate deletes independently of write waves so mixed plans never exceed metadata caps.
+    if !deletes.is_empty() && applied_all {
+        for page in deletes.chunks(max_chunk_refs) {
             let applied = match cas
                 .apply_tree(
                     op,

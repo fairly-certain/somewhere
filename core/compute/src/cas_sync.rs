@@ -563,8 +563,41 @@ mod tests {
     struct FakeGuestCasState {
         files: BTreeMap<String, (Vec<u8>, u32)>,
         cache: HashMap<String, Vec<u8>>,
+        cache_access: HashMap<String, u64>,
+        access_seq: u64,
+        max_cache_bytes: Option<usize>,
         fail_after_puts: Option<usize>,
         put_count: usize,
+        apply_calls: usize,
+        max_deletes_in_call: usize,
+    }
+
+    impl FakeGuestCasState {
+        fn touch(&mut self, digest: &str) {
+            self.access_seq += 1;
+            self.cache_access.insert(digest.to_owned(), self.access_seq);
+        }
+
+        fn evict_if_needed(&mut self) {
+            let Some(cap) = self.max_cache_bytes else {
+                return;
+            };
+            let mut total: usize = self.cache.values().map(Vec::len).sum();
+            while total > cap {
+                let oldest = self
+                    .cache
+                    .keys()
+                    .min_by_key(|k| self.cache_access.get(*k).copied().unwrap_or(0))
+                    .cloned();
+                let Some(evict) = oldest else {
+                    break;
+                };
+                if let Some(bytes) = self.cache.remove(&evict) {
+                    total = total.saturating_sub(bytes.len());
+                }
+                self.cache_access.remove(&evict);
+            }
+        }
     }
 
     struct FakeGuestCas {
@@ -609,12 +642,15 @@ mod tests {
         ) -> crate::file_transfer::TransferFuture<'a, GuestCasMissingReply> {
             let state = self.state.clone();
             Box::pin(async move {
-                let guard = state.lock().unwrap();
-                let missing = req
-                    .digests
-                    .into_iter()
-                    .filter(|d| !guard.cache.contains_key(d))
-                    .collect();
+                let mut guard = state.lock().unwrap();
+                let mut missing = Vec::new();
+                for d in req.digests {
+                    if guard.cache.contains_key(&d) {
+                        guard.touch(&d);
+                    } else {
+                        missing.push(d);
+                    }
+                }
                 Ok(FileTransferReply::Ok(GuestCasMissingReply { missing }))
             })
         }
@@ -637,7 +673,10 @@ mod tests {
                 }
                 guard.put_count += 1;
                 let len = req.data.len() as u64;
-                let stored = guard.cache.insert(req.digest, req.data).is_none();
+                let digest = req.digest;
+                let stored = guard.cache.insert(digest.clone(), req.data).is_none();
+                guard.touch(&digest);
+                guard.evict_if_needed();
                 Ok(FileTransferReply::Ok(GuestCasPutReply {
                     stored,
                     size: len,
@@ -653,12 +692,19 @@ mod tests {
             let state = self.state.clone();
             Box::pin(async move {
                 let mut guard = state.lock().unwrap();
+                guard.apply_calls += 1;
+                guard.max_deletes_in_call = guard.max_deletes_in_call.max(req.deletes.len());
                 let mut written = 0u32;
                 let mut deleted = 0u32;
                 for f in &req.files {
                     let mut out = Vec::new();
                     for c in &f.chunks {
-                        out.extend_from_slice(guard.cache.get(c).expect("chunk present"));
+                        out.extend_from_slice(
+                            guard
+                                .cache
+                                .get(c)
+                                .expect("chunk present (must not be evicted before apply)"),
+                        );
                     }
                     assert_eq!(sha256_hex(&out), f.sha256);
                     let target = if req.conflict_policy == CasConflictPolicy::KeepBoth
@@ -1192,5 +1238,219 @@ mod tests {
         assert_eq!(ft2.commits.load(Ordering::SeqCst), 0);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn waves_protect_reused_chunks_under_lru_eviction_preflight_oversized_and_paginate_deletes() {
+        let dir = std::env::temp_dir().join(format!("sw-cas-lru-preflight-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. H1 LRU eviction test: tight 32 KiB cache pre-filled with an OLD reused chunk R (8 KiB)
+        // plus 3 newer filler chunks (24 KiB). When a wave reuses R and uploads 3 new chunks (24 KiB),
+        // missing_chunks refreshes R's LRU recency so the filler chunks evict first and R survives apply.
+        let reused_chunk = vec![b'R'; 8192];
+        let reused_digest = sha256_hex(&reused_chunk);
+        let mut f_bytes = reused_chunk.clone();
+        f_bytes.extend_from_slice(&vec![b'1'; 8192]);
+        let mut g_bytes = vec![b'2'; 8192];
+        g_bytes.extend_from_slice(&vec![b'3'; 8192]);
+        std::fs::write(dir.join("f.bin"), &f_bytes).unwrap();
+        std::fs::write(dir.join("g.bin"), &g_bytes).unwrap();
+
+        let state = Arc::new(Mutex::new(FakeGuestCasState {
+            max_cache_bytes: Some(32 * 1024),
+            ..Default::default()
+        }));
+        {
+            let mut guard = state.lock().unwrap();
+            // Insert reused chunk first (oldest) then 3 filler chunks (newer).
+            guard.cache.insert(reused_digest.clone(), reused_chunk);
+            guard.touch(&reused_digest);
+            for filler_byte in *b"XYZ" {
+                let filler = vec![filler_byte; 8192];
+                let d = sha256_hex(&filler);
+                guard.cache.insert(d.clone(), filler);
+                guard.touch(&d);
+            }
+        }
+        let cas = FakeGuestCas {
+            state: state.clone(),
+        };
+        let op = test_op();
+        let (source, src_entries) = LocalTreeSource::scan(&dir, "vm-1", 8192).unwrap();
+        let plan = plan_cas_sync(
+            "vm-1",
+            &src_entries,
+            &[],
+            &CasSyncBaseline::default(),
+            CasConflictPolicy::Fail,
+            false,
+        )
+        .unwrap();
+        let FileTransferReply::Ok(res) = block_on(crate::cas_sync_fallback::apply_cas_waves(
+            &cas,
+            &op,
+            "vm-1",
+            "work",
+            &source,
+            &src_entries,
+            &CasSyncBaseline::default(),
+            CasConflictPolicy::Fail,
+            0,
+            plan.writes,
+            vec![],
+            32 * 1024,
+            8,
+        ))
+        .unwrap() else {
+            panic!("expected Ok");
+        };
+        assert!(res.applied);
+        assert_eq!(res.written, 2);
+        assert_eq!(res.chunks_reused, 1);
+        assert_eq!(res.chunks_sent, 3);
+
+        // 2. M3 preflight: oversized single file fails BEFORE any wave is applied (0 apply calls).
+        let dir2 = std::env::temp_dir().join(format!("sw-cas-preflight-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir2);
+        std::fs::create_dir_all(&dir2).unwrap();
+        std::fs::write(dir2.join("a_small.bin"), vec![b'a'; 4096]).unwrap();
+        std::fs::write(dir2.join("b_huge.bin"), vec![b'h'; 40 * 1024]).unwrap();
+        let (src2, entries2) = LocalTreeSource::scan(&dir2, "vm-1", 4096).unwrap();
+        let plan2 = plan_cas_sync(
+            "vm-1",
+            &entries2,
+            &[],
+            &CasSyncBaseline::default(),
+            CasConflictPolicy::Fail,
+            false,
+        )
+        .unwrap();
+        let st_oversize = Arc::new(Mutex::new(FakeGuestCasState::default()));
+        let cas_oversize = FakeGuestCas {
+            state: st_oversize.clone(),
+        };
+        let err_size = block_on(crate::cas_sync_fallback::apply_cas_waves(
+            &cas_oversize,
+            &op,
+            "vm-1",
+            "work",
+            &src2,
+            &entries2,
+            &CasSyncBaseline::default(),
+            CasConflictPolicy::Fail,
+            0,
+            plan2.writes.clone(),
+            vec![],
+            32 * 1024,
+            16,
+        ))
+        .unwrap_err();
+        assert!(err_size.to_string().contains("exceeds"));
+        assert_eq!(
+            st_oversize.lock().unwrap().apply_calls,
+            0,
+            "preflight must reject oversized file before applying any earlier wave"
+        );
+
+        // 3. M3 preflight: oversized chunk-ref count fails BEFORE any wave is applied (0 apply calls).
+        let err_refs = block_on(crate::cas_sync_fallback::apply_cas_waves(
+            &cas_oversize,
+            &op,
+            "vm-1",
+            "work",
+            &src2,
+            &entries2,
+            &CasSyncBaseline::default(),
+            CasConflictPolicy::Fail,
+            0,
+            plan2.writes,
+            vec![],
+            64 * 1024,
+            6,
+        ))
+        .unwrap_err();
+        assert!(err_refs.to_string().contains("chunk references"));
+        assert_eq!(
+            st_oversize.lock().unwrap().apply_calls,
+            0,
+            "preflight must reject oversized chunk count before applying any earlier wave"
+        );
+
+        // 4. M3 mixed write+delete plan paginates deletes independently under max_chunk_refs = 3.
+        let dir3 = std::env::temp_dir().join(format!("sw-cas-delpage-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir3);
+        std::fs::create_dir_all(&dir3).unwrap();
+        std::fs::write(dir3.join("keep.bin"), vec![b'k'; 4096]).unwrap();
+        let (src3, entries3) = LocalTreeSource::scan(&dir3, "vm-1", 4096).unwrap();
+        let st_del = Arc::new(Mutex::new(FakeGuestCasState::default()));
+        let mut base_entries = BTreeMap::new();
+        let mut target_entries = Vec::new();
+        for i in 0..7 {
+            let p = format!("old_{i}.txt");
+            let data = format!("old-{i}").into_bytes();
+            let sha = sha256_hex(&data);
+            st_del
+                .lock()
+                .unwrap()
+                .files
+                .insert(p.clone(), (data.clone(), 0o644));
+            base_entries.insert(p.clone(), sha.clone());
+            target_entries.push(GuestCasManifestEntry {
+                path: p,
+                size: data.len() as u64,
+                mode: 0o644,
+                sha256: sha,
+                chunks: vec![],
+            });
+        }
+        let baseline3 = CasSyncBaseline {
+            entries: base_entries,
+        };
+        let plan3 = plan_cas_sync(
+            "vm-1",
+            &entries3,
+            &target_entries,
+            &baseline3,
+            CasConflictPolicy::Fail,
+            true,
+        )
+        .unwrap();
+        assert_eq!(plan3.writes.len(), 1);
+        assert_eq!(plan3.deletes.len(), 7);
+        let cas_del = FakeGuestCas {
+            state: st_del.clone(),
+        };
+        let FileTransferReply::Ok(del_res) = block_on(crate::cas_sync_fallback::apply_cas_waves(
+            &cas_del,
+            &op,
+            "vm-1",
+            "work",
+            &src3,
+            &entries3,
+            &baseline3,
+            CasConflictPolicy::Fail,
+            0,
+            plan3.writes,
+            plan3.deletes,
+            32 * 1024,
+            3,
+        ))
+        .unwrap() else {
+            panic!("expected Ok");
+        };
+        assert!(del_res.applied);
+        assert_eq!(del_res.written, 1);
+        assert_eq!(del_res.deleted, 7);
+        let g = st_del.lock().unwrap();
+        assert_eq!(g.apply_calls, 4, "1 write wave + 3 delete waves (3+3+1)");
+        assert!(g.max_deletes_in_call <= 3);
+        assert_eq!(g.files.len(), 1);
+        assert!(g.files.contains_key("keep.bin"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir2);
+        let _ = std::fs::remove_dir_all(&dir3);
     }
 }

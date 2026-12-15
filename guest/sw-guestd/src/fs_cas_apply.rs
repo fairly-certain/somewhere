@@ -349,8 +349,12 @@ fn delete_verified(root: &Root, del: &CasDeleteEntry, overwrite: bool) -> Result
     Ok(true)
 }
 
-fn lock_apply_root(store: &OwnedFd, root_key: &str) -> Result<File, Problem> {
-    let lock_hash = hex_digest(&sw_guest_protocol::sha256::digest(root_key.as_bytes()));
+fn lock_apply_root(store: &OwnedFd, root: &Root) -> Result<File, Problem> {
+    let canonical = std::fs::canonicalize(root.path())
+        .ok()
+        .and_then(|p| p.to_str().map(str::to_owned))
+        .unwrap_or_else(|| root.path().to_owned());
+    let lock_hash = hex_digest(&sw_guest_protocol::sha256::digest(canonical.as_bytes()));
     let lock_name = format!(".apply-lock-{}", &lock_hash[..16]);
     let flags = libc::O_RDWR | libc::O_CREAT | libc::O_NOFOLLOW;
     let fd =
@@ -364,7 +368,7 @@ pub(crate) fn apply(home: &str, req: &CasApplyReq) -> Result<CasApplyResp, Probl
     validate_apply_inputs(req)?;
     let root = path_guard::open_root(home, &req.root)?;
     let store = open_cas_store(home)?;
-    let _apply_lock = lock_apply_root(&store, &format!("{home}\0{}", req.root))?;
+    let _apply_lock = lock_apply_root(&store, &root)?;
     let overwrite = req.conflict_policy == "overwrite";
     let keep_both = req.conflict_policy == "keep_both";
 

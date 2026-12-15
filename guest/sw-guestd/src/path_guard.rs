@@ -169,6 +169,10 @@ impl Root {
         &self.fd
     }
 
+    pub(crate) fn path(&self) -> &str {
+        &self.display
+    }
+
     /// Walks `path` inside the root. With `follow_final` a link in the last component is
     /// resolved too. With `allow_missing` a missing directory on the way ends the walk with
     /// the rest of the path in [`Target::missing`], unless a link named it: a link to a
