@@ -51,11 +51,6 @@ fn check_capabilities(transfer: &dyn FileTransfer, is_native: bool) -> Part {
             "TransferCapabilities max_request_bytes, max_response_bytes, and max_parallel must be non-zero",
         ));
     }
-    if is_native && !caps.binary_stream {
-        return Err(fail(
-            "native FileTransfer adapter should advertise binary_stream = true",
-        ));
-    }
     if !is_native && caps.binary_stream {
         return Err(fail(
             "fallback FileTransfer adapter must not advertise binary_stream = true",
@@ -916,6 +911,98 @@ mod tests {
         assert!(
             matches!(rt_outcome, Outcome::Failed(_)),
             "broken executor must fail conformance, never skip: {rt_outcome:?}"
+        );
+    }
+
+    struct CapabilityOverrideTransfer {
+        inner: NativeMemoryTransfer,
+        binary_stream: bool,
+    }
+
+    impl FileTransfer for CapabilityOverrideTransfer {
+        fn capabilities(&self) -> TransferCapabilities {
+            let mut caps = self.inner.capabilities();
+            caps.binary_stream = self.binary_stream;
+            caps
+        }
+
+        fn stat_file<'a>(
+            &'a self,
+            op: &'a OperationContext,
+            request: TransferStatRequest,
+        ) -> EffectFuture<'a, Result<FileTransferReply<TransferStatReply>, ProviderError>> {
+            self.inner.stat_file(op, request)
+        }
+
+        fn download_range<'a>(
+            &'a self,
+            op: &'a OperationContext,
+            request: DownloadRangeRequest,
+        ) -> EffectFuture<'a, Result<FileTransferReply<DownloadRangeReply>, ProviderError>>
+        {
+            self.inner.download_range(op, request)
+        }
+
+        fn stage_write_range<'a>(
+            &'a self,
+            op: &'a OperationContext,
+            request: StageWriteRequest,
+        ) -> EffectFuture<'a, Result<FileTransferReply<StageWriteReply>, ProviderError>> {
+            self.inner.stage_write_range(op, request)
+        }
+
+        fn commit_staged_file<'a>(
+            &'a self,
+            op: &'a OperationContext,
+            request: CommitStagedRequest,
+        ) -> EffectFuture<'a, Result<FileTransferReply<CommitStagedReply>, ProviderError>> {
+            self.inner.commit_staged_file(op, request)
+        }
+
+        fn abort_staged_file<'a>(
+            &'a self,
+            op: &'a OperationContext,
+            request: AbortStagedRequest,
+        ) -> EffectFuture<'a, Result<FileTransferReply<()>, ProviderError>> {
+            self.inner.abort_staged_file(op, request)
+        }
+    }
+
+    #[test]
+    fn provider_supplied_exec_adapter_with_binary_stream_false_passes_and_dishonest_fallback_fails()
+    {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+
+        let honest_exec_bundle = CapabilityOverrideTransfer {
+            inner: NativeMemoryTransfer::default(),
+            binary_stream: false,
+        };
+        let bundle_results = run_file_transfer_contract(
+            &honest_exec_bundle,
+            true,
+            "exec-bundle-box",
+            test_op,
+            &mut |fut| rt.block_on(fut),
+        );
+        for (part, result) in &bundle_results {
+            assert_eq!(
+                *result,
+                Outcome::Passed,
+                "provider-supplied adapter honestly advertising binary_stream = false failed {part}"
+            );
+        }
+
+        let dishonest_fallback = CapabilityOverrideTransfer {
+            inner: NativeMemoryTransfer::default(),
+            binary_stream: true,
+        };
+        let cap_check = super::check_capabilities(&dishonest_fallback, false);
+        assert!(
+            cap_check.is_err(),
+            "fallback adapter claiming binary_stream = true must fail capabilities_truthful"
         );
     }
 }
