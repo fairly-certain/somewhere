@@ -14,5 +14,11 @@ rule:
   any:
     - pattern: fetch($$$ARGS)
     - pattern: globalThis.fetch($$$ARGS)
+    - pattern: globalThis["fetch"]($$$ARGS)
+    - pattern: globalThis['fetch']($$$ARGS)
     - pattern: window.fetch($$$ARGS)
+    - pattern: window["fetch"]($$$ARGS)
+    - pattern: window['fetch']($$$ARGS)
     - pattern: Bun.fetch($$$ARGS)
+    - pattern: Bun["fetch"]($$$ARGS)
+    - pattern: Bun['fetch']($$$ARGS)

@@ -201,6 +201,7 @@ func tryAcquireDownloadLock(lockPath string) (func(), error) {
 }
 
 func loadDownloadResumeMeta(metaPath string) (*downloadResumeMetadata, error) {
+	// ast-grep-ignore: no-readfile-in-transfer-cli -- reads small JSON resume sidecar metadata, never file payload bytes
 	raw, err := os.ReadFile(metaPath) // #nosec G304 -- private sibling staging sidecar
 	if err != nil {
 		return nil, err

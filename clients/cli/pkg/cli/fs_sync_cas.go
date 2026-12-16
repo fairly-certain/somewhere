@@ -362,7 +362,7 @@ func loadCASBaseline(scope casBaselineScope) map[string]string {
 	if err != nil {
 		return map[string]string{}
 	}
-	raw, err := os.ReadFile(path)
+	raw, err := os.ReadFile(path) // ast-grep-ignore: no-readfile-in-transfer-cli -- reads small JSON sync baseline metadata, never file payload bytes
 	if err != nil {
 		return map[string]string{}
 	}

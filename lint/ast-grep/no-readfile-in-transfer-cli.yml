@@ -1,31 +1,72 @@
 # Streaming CLI transfer paths must never buffer whole file payloads into memory with
-# `os.ReadFile(...)`. Use bounded streaming reads (`os.Open` + `io.ReadFull` / `io.CopyN`)
-# so large multi-megabyte transfers stay O(chunk) in memory and honour SW_BROKER_BODY_LIMIT.
-# Note: `fs_download.go` is intentionally excluded because it reads only its small JSON
-# resume sidecar metadata with `os.ReadFile`, never file payload bytes.
+# `ReadFile(...)` or unbounded `ReadAll(...)`. Use bounded streaming reads (`os.Open` +
+# `io.ReadFull` / `io.CopyN` / `io.LimitReader`) so large multi-megabyte transfers stay
+# O(chunk) in memory and honour SW_BROKER_BODY_LIMIT.
+# Small JSON metadata reads (`fs_download.go` resume sidecar, `fs_sync_cas.go` sync
+# baseline) carry explicit line-scoped `ast-grep-ignore` annotations.
 id: no-readfile-in-transfer-cli
 language: go
 severity: error
-message: os.ReadFile() in streaming transfer CLI path buffers whole file payloads in memory
-note: Open the file and stream bounded chunks (os.Open + io.ReadFull / io.CopyN) instead of loading the entire file with os.ReadFile().
+message: whole-file ReadFile() or unbounded ReadAll() in streaming transfer CLI path buffers full payloads in memory
+note: Open the file and stream bounded chunks (os.Open + io.ReadFull / io.CopyN / io.LimitReader) instead of calling ReadFile() or unbounded ReadAll().
 files:
   - "clients/cli/pkg/cli/machine_cp.go"
   - "clients/cli/pkg/cli/machine_cp_peer.go"
   - "clients/cli/pkg/cli/fs_upload.go"
+  - "clients/cli/pkg/cli/fs_download.go"
+  - "clients/cli/pkg/cli/fs_sync_cas.go"
   - "clients/cli/pkg/cli/fs_sync_bidi.go"
   - "clients/cli/pkg/cli/artifacts_cmd.go"
   - "clients/cli/pkg/cli/transfer_cmd.go"
 rule:
-  kind: call_expression
-  has:
-    field: function
-    kind: selector_expression
-    all:
-      - has:
-          field: operand
-          kind: identifier
-          regex: '^os$'
-      - has:
+  any:
+    - kind: call_expression
+      has:
+        field: function
+        kind: selector_expression
+        has:
           field: field
           kind: field_identifier
           regex: '^ReadFile$'
+    - kind: call_expression
+      all:
+        - has:
+            field: function
+            kind: selector_expression
+            has:
+              field: field
+              kind: field_identifier
+              regex: '^ReadAll$'
+        - not:
+            has:
+              field: arguments
+              has:
+                any:
+                  - kind: call_expression
+                    has:
+                      field: function
+                      kind: selector_expression
+                      has:
+                        field: field
+                        kind: field_identifier
+                        regex: '^LimitReader$'
+                  - kind: call_expression
+                    all:
+                      - has:
+                          field: function
+                          kind: selector_expression
+                          has:
+                            field: field
+                            kind: field_identifier
+                            regex: '^NewDecoder$'
+                      - has:
+                          field: arguments
+                          has:
+                            kind: call_expression
+                            has:
+                              field: function
+                              kind: selector_expression
+                              has:
+                                field: field
+                                kind: field_identifier
+                                regex: '^NewReader$'

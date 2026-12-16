@@ -775,32 +775,161 @@ var knownComputeProvidersWithoutFileTransfer = map[string]bool{
 
 var (
 	providerManifestFileTransferRe = regexp.MustCompile(`\bfileTransfer\s*:\s*true\b`)
-	providerThisFileTransferRe     = regexp.MustCompile(`\bthis\.fileTransfer\s*=`)
-	providerFieldInitFileTransfer  = regexp.MustCompile(`\b(?:readonly|public|private|protected)\s+fileTransfer\b[^=;\n]*=`)
-	providerPropFileTransferRe     = regexp.MustCompile(`(?m)^\s*fileTransfer\s*:\s*([^\s,};]+)`)
+	providerThisFileTransferRe     = regexp.MustCompile(`\bthis\.fileTransfer\s*=\s*[^=]`)
+	providerFieldInitFileTransfer  = regexp.MustCompile(`\b(?:readonly|public|private|protected)\s+fileTransfer\b[^=;\n]*=\s*[^=]`)
+	providerPropFileTransferRe     = regexp.MustCompile(`(?m)(?:^|[{,])\s*fileTransfer\s*:\s*([^\s,};]+)`)
 	providerReturnShorthandFTRe    = regexp.MustCompile(`(?s)\breturn\s*\{[^}]*\bfileTransfer\b(?:\s*,|\s*\})`)
+	providerVerbsIdentRe           = regexp.MustCompile(`\bverbs\s*:\s*([A-Za-z_$][A-Za-z0-9_$]*)\b`)
+	providerConstArrayRe           = regexp.MustCompile(`(?s)\b(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*(?::[^=]+)?=\s*\[([^\]]*)\]`)
+	providerSpreadIdentRe          = regexp.MustCompile(`\.\.\.\s*([A-Za-z_$][A-Za-z0-9_$]*)`)
+	providerImportStmtRe           = regexp.MustCompile(`(?m)^\s*import\b[^;\n]*(?:;|$)`)
 	providerBinaryStreamTrueRe     = regexp.MustCompile(`\b(?:binary_stream|binaryStream)\s*:\s*true\b`)
-	providerStreamBrokerPrimRe     = regexp.MustCompile(`\b(?:createBrokerStreamFileTransfer|requestStream|downloadInto|uploadFrom|http_stream)\b`)
+	providerStreamBrokerCallRe     = regexp.MustCompile(`(?:\bcreateBrokerStreamFileTransfer|\.\s*(?:requestStream|downloadInto|uploadFrom|http_stream))\s*\(`)
 )
 
-func providerDeclaresVerb(code, verb string) bool {
-	for _, m := range providerVerbsArrayRe.FindAllStringSubmatch(code, -1) {
-		for _, sm := range quotedStringLiteralRe.FindAllStringSubmatch(m[1], -1) {
+// stripTSCommentsAndStrings removes TypeScript comments and replaces string/template literal
+// contents with spaces (preserving quotes and newlines) so regex ratchets never match inside
+// comments or string literals.
+func stripTSCommentsAndStrings(src string) string {
+	var b strings.Builder
+	b.Grow(len(src))
+	const (
+		stateCode = iota
+		stateLineComment
+		stateBlockComment
+		stateSingleQuote
+		stateDoubleQuote
+		stateTemplate
+	)
+	state := stateCode
+	for i := 0; i < len(src); i++ {
+		ch := src[i]
+		switch state {
+		case stateCode:
+			if ch == '/' && i+1 < len(src) {
+				if src[i+1] == '/' {
+					state = stateLineComment
+					i++
+					continue
+				}
+				if src[i+1] == '*' {
+					state = stateBlockComment
+					i++
+					continue
+				}
+			}
+			switch ch {
+			case '\'':
+				b.WriteByte(ch)
+				state = stateSingleQuote
+			case '"':
+				b.WriteByte(ch)
+				state = stateDoubleQuote
+			case '`':
+				b.WriteByte(ch)
+				state = stateTemplate
+			default:
+				b.WriteByte(ch)
+			}
+		case stateLineComment:
+			if ch == '\n' {
+				b.WriteByte('\n')
+				state = stateCode
+			}
+		case stateBlockComment:
+			if ch == '*' && i+1 < len(src) && src[i+1] == '/' {
+				i++
+				state = stateCode
+			} else if ch == '\n' {
+				b.WriteByte('\n')
+			}
+		case stateSingleQuote:
+			if ch == '\\' && i+1 < len(src) {
+				i++
+				continue
+			}
+			switch ch {
+			case '\'':
+				b.WriteByte(ch)
+				state = stateCode
+			case '\n':
+				b.WriteByte('\n')
+				state = stateCode
+			}
+		case stateDoubleQuote:
+			if ch == '\\' && i+1 < len(src) {
+				i++
+				continue
+			}
+			switch ch {
+			case '"':
+				b.WriteByte(ch)
+				state = stateCode
+			case '\n':
+				b.WriteByte('\n')
+				state = stateCode
+			}
+		case stateTemplate:
+			if ch == '\\' && i+1 < len(src) {
+				i++
+				continue
+			}
+			switch ch {
+			case '`':
+				b.WriteByte(ch)
+				state = stateCode
+			case '\n':
+				b.WriteByte('\n')
+			}
+		}
+	}
+	return b.String()
+}
+
+func providerDeclaresVerb(codeWithoutComments, verb string) bool {
+	// Index top-level/local array constants so `verbs: VERBS` and `verbs: [...BASE_VERBS, "start"]`
+	// resolve cleanly without requiring an inline literal array.
+	constArrays := map[string]string{}
+	for _, m := range providerConstArrayRe.FindAllStringSubmatch(codeWithoutComments, -1) {
+		constArrays[m[1]] = m[2]
+	}
+	var arrayHasVerb func(body string, depth int) bool
+	arrayHasVerb = func(body string, depth int) bool {
+		if depth > 5 {
+			return false
+		}
+		for _, sm := range quotedStringLiteralRe.FindAllStringSubmatch(body, -1) {
 			if sm[1] == verb {
 				return true
 			}
+		}
+		for _, sp := range providerSpreadIdentRe.FindAllStringSubmatch(body, -1) {
+			if target, ok := constArrays[sp[1]]; ok && arrayHasVerb(target, depth+1) {
+				return true
+			}
+		}
+		return false
+	}
+	for _, m := range providerVerbsArrayRe.FindAllStringSubmatch(codeWithoutComments, -1) {
+		if arrayHasVerb(m[1], 0) {
+			return true
+		}
+	}
+	for _, m := range providerVerbsIdentRe.FindAllStringSubmatch(codeWithoutComments, -1) {
+		if target, ok := constArrays[m[1]]; ok && arrayHasVerb(target, 0) {
+			return true
 		}
 	}
 	return false
 }
 
-func providerWiresInstanceFileTransfer(code string) bool {
-	if providerThisFileTransferRe.MatchString(code) ||
-		providerFieldInitFileTransfer.MatchString(code) ||
-		providerReturnShorthandFTRe.MatchString(code) {
+func providerWiresInstanceFileTransfer(codeNoStrings string) bool {
+	if providerThisFileTransferRe.MatchString(codeNoStrings) ||
+		providerFieldInitFileTransfer.MatchString(codeNoStrings) ||
+		providerReturnShorthandFTRe.MatchString(codeNoStrings) {
 		return true
 	}
-	for _, m := range providerPropFileTransferRe.FindAllStringSubmatch(code, -1) {
+	for _, m := range providerPropFileTransferRe.FindAllStringSubmatch(codeNoStrings, -1) {
 		val := strings.TrimSpace(m[1])
 		switch val {
 		case "true", "false", "boolean", "FileTransfer", "undefined":
@@ -821,10 +950,11 @@ func validateComputeProviderFileTransferDir(kind, dir string, allowlisted bool) 
 	if err != nil {
 		return []string{fmt.Sprintf("providers/compute/%s: missing src/provider.ts: %v", kind, err)}
 	}
-	providerCode := stripTSComments(string(rawProvider))
-	declaresRun := providerDeclaresVerb(providerCode, "run")
-	declaresManifest := providerManifestFileTransferRe.MatchString(providerCode)
-	wiresInstance := providerWiresInstanceFileTransfer(providerCode)
+	providerCodeNoComments := stripTSComments(string(rawProvider))
+	providerCodeNoStrings := stripTSCommentsAndStrings(string(rawProvider))
+	declaresRun := providerDeclaresVerb(providerCodeNoComments, "run")
+	declaresManifest := providerManifestFileTransferRe.MatchString(providerCodeNoStrings)
+	wiresInstance := providerWiresInstanceFileTransfer(providerCodeNoStrings)
 
 	var errs []string
 	if declaresManifest && !wiresInstance {
@@ -845,11 +975,11 @@ func validateComputeProviderFileTransferDir(kind, dir string, allowlisted bool) 
 		}
 	}
 
-	// Capability truthfulness across every TypeScript source file in src/:
-	// advertising binary_stream/binaryStream: true requires using a real streaming broker primitive.
+	// Capability truthfulness per source file under src/:
+	// any file advertising binary_stream/binaryStream: true must invoke a streaming broker
+	// primitive in that same file (ignoring comments, string literals, and import lines).
 	srcDir := filepath.Join(dir, "src")
-	var binaryStreamFiles []string
-	usesStreamingBroker := false
+	var dishonestFiles []string
 	if walkErr := filepath.WalkDir(srcDir, func(path string, d os.DirEntry, err error) error {
 		if err != nil {
 			return fmt.Errorf("walk %s: %w", path, err)
@@ -861,21 +991,18 @@ func validateComputeProviderFileTransferDir(kind, dir string, allowlisted bool) 
 		if readErr != nil {
 			return fmt.Errorf("read %s: %w", path, readErr)
 		}
-		code := stripTSComments(string(raw))
-		if providerBinaryStreamTrueRe.MatchString(code) {
+		code := providerImportStmtRe.ReplaceAllString(stripTSCommentsAndStrings(string(raw)), "")
+		if providerBinaryStreamTrueRe.MatchString(code) && !providerStreamBrokerCallRe.MatchString(code) {
 			rel, _ := filepath.Rel(dir, path)
-			binaryStreamFiles = append(binaryStreamFiles, filepath.ToSlash(rel))
-		}
-		if providerStreamBrokerPrimRe.MatchString(code) {
-			usesStreamingBroker = true
+			dishonestFiles = append(dishonestFiles, filepath.ToSlash(rel))
 		}
 		return nil
 	}); walkErr != nil {
 		errs = append(errs, fmt.Sprintf("providers/compute/%s: %v", kind, walkErr))
 	}
-	if len(binaryStreamFiles) > 0 && !usesStreamingBroker {
-		sort.Strings(binaryStreamFiles)
-		errs = append(errs, fmt.Sprintf("providers/compute/%s: advertises binary_stream: true in %s without using a streaming broker primitive (createBrokerStreamFileTransfer, requestStream, downloadInto, or uploadFrom)", kind, strings.Join(binaryStreamFiles, ", ")))
+	if len(dishonestFiles) > 0 {
+		sort.Strings(dishonestFiles)
+		errs = append(errs, fmt.Sprintf("providers/compute/%s: advertises binary_stream: true in %s without invoking a streaming broker primitive in the same file (createBrokerStreamFileTransfer, requestStream, downloadInto, or uploadFrom)", kind, strings.Join(dishonestFiles, ", ")))
 	}
 	return errs
 }
@@ -1090,6 +1217,104 @@ func TestComputeProviderFileTransferContract(t *testing.T) {
 		})
 		if errs := validateComputeProviderFileTransferDir("non-run", nonRun, false); len(errs) > 0 {
 			t.Errorf("expected non-run provider without fileTransfer to pass, got: %v", errs)
+		}
+
+		// Single-line object literal `return { fileTransfer: adapter }` passes.
+		singleLineObj := writeSrc(t, map[string]string{
+			"src/provider.ts": `
+				export const p = defineComputeProvider({
+					verbs: ["inventory", "run"],
+					describe: { fileTransfer: true },
+					configure() { return { fileTransfer: createExecFallbackFileTransfer({}) }; },
+				});
+			`,
+		})
+		if errs := validateComputeProviderFileTransferDir("single-line", singleLineObj, false); len(errs) > 0 {
+			t.Errorf("expected single-line { fileTransfer: adapter } to pass, got: %v", errs)
+		}
+
+		// Comparison `this.fileTransfer === undefined` must NOT count as wiring.
+		comparisonOnly := writeSrc(t, map[string]string{
+			"src/provider.ts": `
+				class CmpOnly {
+					readonly fileTransfer?: FileTransfer;
+					check() { return this.fileTransfer === undefined; }
+				}
+				export const p = defineComputeProvider({
+					verbs: ["inventory", "run"],
+					describe: { fileTransfer: true },
+				});
+			`,
+		})
+		if errs := validateComputeProviderFileTransferDir("cmp-only", comparisonOnly, false); len(errs) == 0 || !strings.Contains(errs[0], "without wiring an instance fileTransfer") {
+			t.Errorf("expected this.fileTransfer === undefined to fail wiring check, got: %v", errs)
+		}
+
+		// String literals containing fileTransfer text must NOT satisfy wiring or manifest checks.
+		stringOnly := writeSrc(t, map[string]string{
+			"src/provider.ts": `
+				const hint = "describe: { fileTransfer: true }; this.fileTransfer = createExecFallbackFileTransfer({});";
+				export const p = defineComputeProvider({
+					verbs: ["inventory", "run"],
+					describe: { ready: ["api"] },
+				});
+			`,
+		})
+		if errs := validateComputeProviderFileTransferDir("string-only", stringOnly, false); len(errs) == 0 || !strings.Contains(errs[0], `declares "run" without wiring fileTransfer`) {
+			t.Errorf("expected string-only fileTransfer text to fail, got: %v", errs)
+		}
+
+		// Indirect `verbs: VERBS` and spread-inherited `[...BASE, "start"]` still detect "run".
+		indirectVerbs := writeSrc(t, map[string]string{
+			"src/provider.ts": `
+				const VERBS = ["inventory", "run"] as const;
+				export const p = defineComputeProvider({
+					verbs: VERBS,
+					describe: { ready: ["api"] },
+				});
+			`,
+		})
+		if errs := validateComputeProviderFileTransferDir("indirect-verbs", indirectVerbs, false); len(errs) == 0 || !strings.Contains(errs[0], `declares "run" without wiring fileTransfer`) {
+			t.Errorf("expected verbs: VERBS containing run to fail without fileTransfer, got: %v", errs)
+		}
+
+		spreadVerbs := writeSrc(t, map[string]string{
+			"src/provider.ts": `
+				const BASE = ["inventory", "run"];
+				export const p = defineComputeProvider({
+					verbs: [...BASE, "start", "stop"],
+					describe: { ready: ["api"] },
+				});
+			`,
+		})
+		if errs := validateComputeProviderFileTransferDir("spread-verbs", spreadVerbs, false); len(errs) == 0 || !strings.Contains(errs[0], `declares "run" without wiring fileTransfer`) {
+			t.Errorf("expected spread-inherited run verb to fail without fileTransfer, got: %v", errs)
+		}
+
+		// Streaming primitive in an UNRELATED file or import/string must NOT excuse binary_stream: true.
+		unrelatedStreamFile := writeSrc(t, map[string]string{
+			"src/provider.ts": `
+				class Split {
+					constructor() { this.fileTransfer = makeTransfer(); }
+				}
+				export const p = defineComputeProvider({
+					verbs: ["inventory", "run"],
+					describe: { fileTransfer: true },
+				});
+			`,
+			"src/other.ts": `
+				export function unrelated(net: any) { return net.requestStream("api", { method: "GET", path: "/logs" }); }
+			`,
+			"src/transfer.ts": `
+				import { requestStream } from "./other.ts";
+				export function makeTransfer() {
+					const note = "net.requestStream()";
+					return { capabilities: () => ({ binary_stream: true }) };
+				}
+			`,
+		})
+		if errs := validateComputeProviderFileTransferDir("unrelated-stream", unrelatedStreamFile, false); len(errs) == 0 || !strings.Contains(errs[0], "src/transfer.ts") {
+			t.Errorf("expected binary_stream: true in src/transfer.ts without same-file streaming call to fail, got: %v", errs)
 		}
 	})
 }

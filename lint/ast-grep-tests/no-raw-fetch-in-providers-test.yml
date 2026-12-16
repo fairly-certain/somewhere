@@ -15,6 +15,12 @@ invalid:
   - |
     const res = await globalThis.fetch(url, { method: "PUT", body });
   - |
+    const res = await globalThis["fetch"](url);
+  - |
     const res = await window.fetch(url);
   - |
+    const res = await window['fetch'](url);
+  - |
     const res = await Bun.fetch("https://api.example.com/v1/files");
+  - |
+    const res = await Bun["fetch"]("https://api.example.com/v1/files");

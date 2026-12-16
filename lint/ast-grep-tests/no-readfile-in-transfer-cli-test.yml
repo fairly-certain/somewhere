@@ -14,10 +14,53 @@ valid:
       defer f.Close()
       return io.ReadFull(f, buf)
     }
+  - |
+    package cli
+    import "io"
+    func readBoundedPrefix(r io.Reader) ([]byte, error) {
+      return io.ReadAll(io.LimitReader(r, 4096))
+    }
+  - |
+    package cli
+    import (
+      "encoding/base64"
+      "io"
+      "strings"
+    )
+    func decodeChunk(rawB64 string) ([]byte, error) {
+      return io.ReadAll(base64.NewDecoder(base64.StdEncoding, strings.NewReader(rawB64)))
+    }
 invalid:
   - |
     package cli
     import "os"
     func loadPayload(path string) ([]byte, error) {
       return os.ReadFile(path)
+    }
+  - |
+    package cli
+    import osalias "os"
+    func loadPayloadAliased(path string) ([]byte, error) {
+      return osalias.ReadFile(path)
+    }
+  - |
+    package cli
+    import "io"
+    func readUnbounded(r io.Reader) ([]byte, error) {
+      return io.ReadAll(r)
+    }
+  - |
+    package cli
+    import ioalias "io"
+    func readUnboundedAliased(r ioalias.Reader) ([]byte, error) {
+      return ioalias.ReadAll(r)
+    }
+  - |
+    package cli
+    import (
+      "encoding/base64"
+      "io"
+    )
+    func decodeUnboundedFile(f io.Reader) ([]byte, error) {
+      return io.ReadAll(base64.NewDecoder(base64.StdEncoding, f))
     }

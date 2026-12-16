@@ -86,14 +86,15 @@ sw machine cp boat-small/app-check:/tmp/artifact.apk ./artifact.apk --resume
 sw machine cp boat-small/builder:/tmp/out.bin apple/runner:/tmp/out.bin
 
 # Sync directories incrementally (push, pull, two-way, or dry-run --plan)
-sw fs sync ./src boat-small/app-check:src --incremental
-sw fs sync ./out boat-small/app-check:out --pull --plan
-sw fs sync ./work boat-small/app-check:work --two-way --conflict=keep_both
+sw fs sync boat-small/app-check ./src src --incremental
+sw fs sync boat-small/app-check ./out out --pull --plan
+sw fs sync boat-small/app-check ./work work --two-way --conflict=keep_both
 
-# Inspect/resume/abort tracked transfers and publish/materialize durable Context artifacts
-sw transfer list
-sw artifacts publish boat-small/builder:dist/app.bin
-sw artifacts materialize <artifact_id> apple/runner:dist/app.bin
+# Inspect/resume/cancel tracked transfers and publish/materialize durable Context artifacts
+sw transfer ls
+sw transfer show <transfer-id>
+sw artifacts publish boat-small/builder dist/app.bin
+sw artifacts materialize <artifact-id> apple/runner dist/app.bin
 ```
 
 For multi-service remote sandboxes, a single-port ingress proxy (for example port `30000`) routes frontend and API paths through remote edge HTTPS with HTTP/2 + gzip, avoiding multi-sandbox identity clashes and direct-port firewall blocks.
