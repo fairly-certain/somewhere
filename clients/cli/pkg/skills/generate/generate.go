@@ -745,7 +745,7 @@ func (s skill) render(split bool) map[string][]byte {
 			"- Inspect fleet: `sw ls` (or `sw status`).\n" +
 			"- Project lifecycle: `sw up --plan`, `sw up [--provider <instance>]`, `sw exec <target> -- <cmd>`, `sw down`.\n" +
 			"- Ad-hoc temporary machine: `sw machine create <name> --instance <profile>`, `sw machine sync-repo <target> .`, `sw exec <target> -- <cmd>`, `sw machine destroy <target> --yes --force`.\n" +
-			"- File, directory, and artifact transfers: `sw machine cp <src> <dst> [--resume] [--no-network]`, `sw fs sync <machine> <local-path>... <guest-dir> [--incremental] [--pull | --two-way] [--plan] [--conflict=fail|overwrite|keep_both]`, `sw transfer <ls|show|resume|cancel>`, and `sw artifacts <ls|get|publish|materialize|retire>`.\n\n")
+			"- File, directory, and artifact transfers: `sw machine cp <src> <dst> [--resume] [--no-network]`, `sw fs sync <machine> <local-path>... <guest-dir> [--incremental] [--pull | --two-way] [--plan] [--conflict=fail|overwrite|keep_both]`, `sw transfer ls` (`sw transfer show <id>`, `sw transfer resume <id>`, `sw transfer cancel <op-id>`), and `sw artifacts ls` (`sw artifacts publish <machine> <guest-path>`, `sw artifacts materialize <artifact-id> <machine> <guest-path>`, `sw artifacts get <artifact-id> <dest-path>`, `sw artifacts retire <artifact-id>`).\n\n")
 	default:
 		b.WriteString("## How to act\n\n" +
 			"Prefer the thin `sw` CLI commands when one matches the task (for example `sw provider list`,\n" +

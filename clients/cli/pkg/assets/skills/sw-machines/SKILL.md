@@ -26,7 +26,7 @@ with the same leases, Views, and audit trail in one step without manual JSON or 
 - Inspect fleet: `sw ls` (or `sw status`).
 - Project lifecycle: `sw up --plan`, `sw up [--provider <instance>]`, `sw exec <target> -- <cmd>`, `sw down`.
 - Ad-hoc temporary machine: `sw machine create <name> --instance <profile>`, `sw machine sync-repo <target> .`, `sw exec <target> -- <cmd>`, `sw machine destroy <target> --yes --force`.
-- File, directory, and artifact transfers: `sw machine cp <src> <dst> [--resume] [--no-network]`, `sw fs sync <machine> <local-path>... <guest-dir> [--incremental] [--pull | --two-way] [--plan] [--conflict=fail|overwrite|keep_both]`, `sw transfer <ls|show|resume|cancel>`, and `sw artifacts <ls|get|publish|materialize|retire>`.
+- File, directory, and artifact transfers: `sw machine cp <src> <dst> [--resume] [--no-network]`, `sw fs sync <machine> <local-path>... <guest-dir> [--incremental] [--pull | --two-way] [--plan] [--conflict=fail|overwrite|keep_both]`, `sw transfer ls` (`sw transfer show <id>`, `sw transfer resume <id>`, `sw transfer cancel <op-id>`), and `sw artifacts ls` (`sw artifacts publish <machine> <guest-path>`, `sw artifacts materialize <artifact-id> <machine> <guest-path>`, `sw artifacts get <artifact-id> <dest-path>`, `sw artifacts retire <artifact-id>`).
 
 When calling capabilities directly, read the View that names your target, such as `sw mcp read machines` for a machine or
 `sw mcp read contexts` for workspace contexts. Then call the capability with the target exactly as
