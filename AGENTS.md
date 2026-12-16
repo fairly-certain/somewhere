@@ -23,6 +23,10 @@ When reading, searching, editing, or testing code inside a running machine, use 
 - Never run `make dev-install` while delegated subagents or live evals are actively using `swd` (restarting `swd` drops in-flight MCP calls).
 - Prefix `TMPDIR=/tmp` when running `smoke`, `eval-quick`, or `swd-harness` from shells with deeply nested temp directories (Unix sockets cap at 103 bytes).
 
+### Local Rust builds (Ohm)
+
+Use `cargo +ohm` (or `RUSTUP_TOOLCHAIN=ohm make ...`) for local host Rust iteration (`check`, `clippy`, `fmt`, `test`, `build`). On Linux `x86_64`, pass `RUSTFLAGS=""` with `cargo +ohm` so Ohm uses its bundled `wild` linker and activates the shared `CARGO_BUILD_BUILD_DIR` (`~/.cache/ohm-build-dir`) without touching `.cargo/config.toml`. Do not set `RUSTC_WRAPPER` (`kache` has been dropped globally). Keep stock Rust (`1.100.0`, plain `cargo`) for `make land`, `dist` builds, and CI.
+
 ### Remote compute offloading (dogfooding Somewhere on Somewhere)
 
 Use remote Somewhere sandboxes by default for heavy Rust/Go compiles, release builds, `targeted` suites, 200x flake-stress runs and concurrent agent builds on a Linux development host. Run quick checks and checks that exercise the host itself on that host. See the [remote build workflow](docs/machines/dogfooding.md#route-a-build).
