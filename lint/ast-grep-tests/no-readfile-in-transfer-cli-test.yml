@@ -64,3 +64,13 @@ invalid:
     func decodeUnboundedFile(f io.Reader) ([]byte, error) {
       return io.ReadAll(base64.NewDecoder(base64.StdEncoding, f))
     }
+  - |
+    package cli
+    import (
+      "bufio"
+      "encoding/base64"
+      "io"
+    )
+    func decodeUnboundedBufio(f io.Reader) ([]byte, error) {
+      return io.ReadAll(base64.NewDecoder(base64.StdEncoding, bufio.NewReader(f)))
+    }

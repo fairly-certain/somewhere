@@ -784,12 +784,14 @@ var (
 	providerSpreadIdentRe          = regexp.MustCompile(`\.\.\.\s*([A-Za-z_$][A-Za-z0-9_$]*)`)
 	providerImportStmtRe           = regexp.MustCompile(`(?m)^\s*import\b[^;\n]*(?:;|$)`)
 	providerBinaryStreamTrueRe     = regexp.MustCompile(`\b(?:binary_stream|binaryStream)\s*:\s*true\b`)
-	providerStreamBrokerCallRe     = regexp.MustCompile(`(?:\bcreateBrokerStreamFileTransfer|\.\s*(?:requestStream|downloadInto|uploadFrom|http_stream))\s*\(`)
+	providerStreamMemberCallRe     = regexp.MustCompile(`\.\s*(?:requestStream|downloadInto|uploadFrom|http_stream)\s*\(`)
+	providerStreamHelperCallRe     = regexp.MustCompile(`\bcreateBrokerStreamFileTransfer\s*\(`)
+	providerFuncDeclKeywordRe      = regexp.MustCompile(`\bfunction\s*$`)
 )
 
 // stripTSCommentsAndStrings removes TypeScript comments and replaces string/template literal
-// contents with spaces (preserving quotes and newlines) so regex ratchets never match inside
-// comments or string literals.
+// contents with spaces of identical byte length (preserving quotes and newlines) so regex
+// ratchets never match inside comments or string literals while keeping 1:1 byte offsets with src.
 func stripTSCommentsAndStrings(src string) string {
 	var b strings.Builder
 	b.Grow(len(src))
@@ -808,11 +810,13 @@ func stripTSCommentsAndStrings(src string) string {
 		case stateCode:
 			if ch == '/' && i+1 < len(src) {
 				if src[i+1] == '/' {
+					b.WriteString("  ")
 					state = stateLineComment
 					i++
 					continue
 				}
 				if src[i+1] == '*' {
+					b.WriteString("  ")
 					state = stateBlockComment
 					i++
 					continue
@@ -835,16 +839,26 @@ func stripTSCommentsAndStrings(src string) string {
 			if ch == '\n' {
 				b.WriteByte('\n')
 				state = stateCode
+			} else {
+				b.WriteByte(' ')
 			}
 		case stateBlockComment:
 			if ch == '*' && i+1 < len(src) && src[i+1] == '/' {
+				b.WriteString("  ")
 				i++
 				state = stateCode
 			} else if ch == '\n' {
 				b.WriteByte('\n')
+			} else {
+				b.WriteByte(' ')
 			}
 		case stateSingleQuote:
 			if ch == '\\' && i+1 < len(src) {
+				if src[i+1] == '\n' {
+					b.WriteString(" \n")
+				} else {
+					b.WriteString("  ")
+				}
 				i++
 				continue
 			}
@@ -855,9 +869,16 @@ func stripTSCommentsAndStrings(src string) string {
 			case '\n':
 				b.WriteByte('\n')
 				state = stateCode
+			default:
+				b.WriteByte(' ')
 			}
 		case stateDoubleQuote:
 			if ch == '\\' && i+1 < len(src) {
+				if src[i+1] == '\n' {
+					b.WriteString(" \n")
+				} else {
+					b.WriteString("  ")
+				}
 				i++
 				continue
 			}
@@ -868,9 +889,16 @@ func stripTSCommentsAndStrings(src string) string {
 			case '\n':
 				b.WriteByte('\n')
 				state = stateCode
+			default:
+				b.WriteByte(' ')
 			}
 		case stateTemplate:
 			if ch == '\\' && i+1 < len(src) {
+				if src[i+1] == '\n' {
+					b.WriteString(" \n")
+				} else {
+					b.WriteString("  ")
+				}
 				i++
 				continue
 			}
@@ -880,45 +908,63 @@ func stripTSCommentsAndStrings(src string) string {
 				state = stateCode
 			case '\n':
 				b.WriteByte('\n')
+			default:
+				b.WriteByte(' ')
 			}
 		}
 	}
 	return b.String()
 }
 
-func providerDeclaresVerb(codeWithoutComments, verb string) bool {
-	// Index top-level/local array constants so `verbs: VERBS` and `verbs: [...BASE_VERBS, "start"]`
-	// resolve cleanly without requiring an inline literal array.
+func providerDeclaresVerb(rawSrc, codeNoStrings, verb string) bool {
+	// Match array and verb syntax against codeNoStrings (so strings like `'verbs: ["run"]'`
+	// are ignored), then slice the 1:1 byte-aligned rawSrc range to read the real string literals.
 	constArrays := map[string]string{}
-	for _, m := range providerConstArrayRe.FindAllStringSubmatch(codeWithoutComments, -1) {
-		constArrays[m[1]] = m[2]
+	for _, idx := range providerConstArrayRe.FindAllStringSubmatchIndex(codeNoStrings, -1) {
+		name := codeNoStrings[idx[2]:idx[3]]
+		constArrays[name] = rawSrc[idx[4]:idx[5]]
 	}
 	var arrayHasVerb func(body string, depth int) bool
 	arrayHasVerb = func(body string, depth int) bool {
 		if depth > 5 {
 			return false
 		}
-		for _, sm := range quotedStringLiteralRe.FindAllStringSubmatch(body, -1) {
+		cleanBody := stripTSComments(body)
+		for _, sm := range quotedStringLiteralRe.FindAllStringSubmatch(cleanBody, -1) {
 			if sm[1] == verb {
 				return true
 			}
 		}
-		for _, sp := range providerSpreadIdentRe.FindAllStringSubmatch(body, -1) {
+		for _, sp := range providerSpreadIdentRe.FindAllStringSubmatch(cleanBody, -1) {
 			if target, ok := constArrays[sp[1]]; ok && arrayHasVerb(target, depth+1) {
 				return true
 			}
 		}
 		return false
 	}
-	for _, m := range providerVerbsArrayRe.FindAllStringSubmatch(codeWithoutComments, -1) {
-		if arrayHasVerb(m[1], 0) {
+	for _, idx := range providerVerbsArrayRe.FindAllStringSubmatchIndex(codeNoStrings, -1) {
+		if arrayHasVerb(rawSrc[idx[2]:idx[3]], 0) {
 			return true
 		}
 	}
-	for _, m := range providerVerbsIdentRe.FindAllStringSubmatch(codeWithoutComments, -1) {
+	for _, m := range providerVerbsIdentRe.FindAllStringSubmatch(codeNoStrings, -1) {
 		if target, ok := constArrays[m[1]]; ok && arrayHasVerb(target, 0) {
 			return true
 		}
+	}
+	return false
+}
+
+func hasStreamingBrokerCall(codeNoStringsOrImports string) bool {
+	if providerStreamMemberCallRe.MatchString(codeNoStringsOrImports) {
+		return true
+	}
+	for _, idx := range providerStreamHelperCallRe.FindAllStringIndex(codeNoStringsOrImports, -1) {
+		prefix := codeNoStringsOrImports[:idx[0]]
+		if providerFuncDeclKeywordRe.MatchString(prefix) {
+			continue
+		}
+		return true
 	}
 	return false
 }
@@ -950,9 +996,9 @@ func validateComputeProviderFileTransferDir(kind, dir string, allowlisted bool) 
 	if err != nil {
 		return []string{fmt.Sprintf("providers/compute/%s: missing src/provider.ts: %v", kind, err)}
 	}
-	providerCodeNoComments := stripTSComments(string(rawProvider))
-	providerCodeNoStrings := stripTSCommentsAndStrings(string(rawProvider))
-	declaresRun := providerDeclaresVerb(providerCodeNoComments, "run")
+	rawStr := string(rawProvider)
+	providerCodeNoStrings := stripTSCommentsAndStrings(rawStr)
+	declaresRun := providerDeclaresVerb(rawStr, providerCodeNoStrings, "run")
 	declaresManifest := providerManifestFileTransferRe.MatchString(providerCodeNoStrings)
 	wiresInstance := providerWiresInstanceFileTransfer(providerCodeNoStrings)
 
@@ -992,7 +1038,7 @@ func validateComputeProviderFileTransferDir(kind, dir string, allowlisted bool) 
 			return fmt.Errorf("read %s: %w", path, readErr)
 		}
 		code := providerImportStmtRe.ReplaceAllString(stripTSCommentsAndStrings(string(raw)), "")
-		if providerBinaryStreamTrueRe.MatchString(code) && !providerStreamBrokerCallRe.MatchString(code) {
+		if providerBinaryStreamTrueRe.MatchString(code) && !hasStreamingBrokerCall(code) {
 			rel, _ := filepath.Rel(dir, path)
 			dishonestFiles = append(dishonestFiles, filepath.ToSlash(rel))
 		}
@@ -1315,6 +1361,42 @@ func TestComputeProviderFileTransferContract(t *testing.T) {
 		})
 		if errs := validateComputeProviderFileTransferDir("unrelated-stream", unrelatedStreamFile, false); len(errs) == 0 || !strings.Contains(errs[0], "src/transfer.ts") {
 			t.Errorf("expected binary_stream: true in src/transfer.ts without same-file streaming call to fail, got: %v", errs)
+		}
+
+		// String containing 'verbs: ["run"]' must NOT classify a non-run provider as run-capable.
+		stringVerbHint := writeSrc(t, map[string]string{
+			"src/provider.ts": `
+				const hint = 'verbs: ["run"]';
+				export const p = defineComputeProvider({
+					verbs: ["inventory", "start", "stop"],
+					describe: { ready: ["api"] },
+				});
+			`,
+		})
+		if errs := validateComputeProviderFileTransferDir("string-verb-hint", stringVerbHint, false); len(errs) > 0 {
+			t.Errorf("expected string literal 'verbs: [\"run\"]' not to classify non-run provider as run-capable, got: %v", errs)
+		}
+
+		// A local `function createBrokerStreamFileTransfer() {}` declaration must NOT count as a streaming call.
+		fakeFuncDecl := writeSrc(t, map[string]string{
+			"src/provider.ts": `
+				class FakeDecl {
+					constructor() { this.fileTransfer = makeTransfer(); }
+				}
+				export const p = defineComputeProvider({
+					verbs: ["inventory", "run"],
+					describe: { fileTransfer: true },
+				});
+			`,
+			"src/transfer.ts": `
+				function createBrokerStreamFileTransfer() {}
+				export function makeTransfer() {
+					return { capabilities: () => ({ binary_stream: true }) };
+				}
+			`,
+		})
+		if errs := validateComputeProviderFileTransferDir("fake-func-decl", fakeFuncDecl, false); len(errs) == 0 || !strings.Contains(errs[0], "src/transfer.ts") {
+			t.Errorf("expected function createBrokerStreamFileTransfer() declaration alone to fail capability truthfulness, got: %v", errs)
 		}
 	})
 }

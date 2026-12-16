@@ -66,7 +66,12 @@ rule:
                             has:
                               field: function
                               kind: selector_expression
-                              has:
-                                field: field
-                                kind: field_identifier
-                                regex: '^NewReader$'
+                              all:
+                                - has:
+                                    field: operand
+                                    kind: identifier
+                                    regex: '^(strings|bytes)$'
+                                - has:
+                                    field: field
+                                    kind: field_identifier
+                                    regex: '^NewReader$'
