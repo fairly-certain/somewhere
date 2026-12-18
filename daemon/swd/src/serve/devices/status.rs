@@ -218,7 +218,15 @@ pub(crate) fn project(snapshot: &Snapshot, context: &Context) -> Value {
 fn local_projection(snapshot: &Snapshot, context: &Context) -> Value {
     let (summary, error) = match &snapshot.local {
         Ok(desc) => (summarize_descriptor(desc), None),
-        Err(err) => (summarize_descriptor(&json!({})), Some(err.as_str())),
+        Err(err) => (
+            json!({
+                "os": std::env::consts::OS,
+                "form_factor": "desktop",
+                "roles": [],
+                "readiness": super::agent_status::readiness_for_local_error(err),
+            }),
+            Some(err.as_str()),
+        ),
     };
     let mut local = Map::new();
     local.insert("daemon".to_owned(), json!(context.own_daemon));
@@ -294,7 +302,10 @@ fn peer_projection(
     out.insert("network_path_kind".to_owned(), json!(path.slug()));
     out.insert("remediation_hints".to_owned(), json!(hints));
     let reachable = row.get("reachable").and_then(Value::as_bool) == Some(true);
-    if !reachable && let Some(err) = row.get("error") {
+    let agent_running = row.get("agent_running").and_then(Value::as_bool) == Some(true);
+    if (!reachable || !agent_running)
+        && let Some(err) = row.get("error")
+    {
         out.insert("error".to_owned(), err.clone());
     }
     Value::Object(out)
@@ -543,6 +554,50 @@ mod tests {
         };
         let out = project(&string_perm, &context(RemediationPolicy::default(), &[]));
         assert!(out["local"].get("os_permissions").is_none());
+    }
+
+    #[test]
+    fn projection_preserves_reachable_peer_when_agent_is_stopped() {
+        let p = peer("dmn_linux", "tailscale:nLinux");
+        let row = json!({
+            "daemon": "dmn_linux",
+            "display_name": "actuallymaybe-linux",
+            "reachable": true,
+            "agent_running": false,
+            "readiness": "no_gui_session",
+            "os": "linux",
+            "form_factor": "desktop",
+            "roles": [],
+            "remembered_edge": "left",
+            "error": "desktop session is not signed in yet; sign in on this computer to start plugged-in-agent",
+        });
+        let snap = Snapshot {
+            local: Ok(local_descriptor()),
+            peers: vec![(p, row)],
+            peers_error: None,
+            tailscale: Some(tailscale(json!({
+                "nodekey:linux": {
+                    "ID": "nLinux",
+                    "DNSName": "linux.example.ts.net.",
+                    "TailscaleIPs": ["100.64.0.9"],
+                    "Online": true,
+                    "Active": true,
+                    "CurAddr": "192.168.1.9:41641",
+                },
+            }))),
+        };
+        let out = project(&snap, &context(RemediationPolicy::default(), &[]));
+        let projected = &out["peers"][0];
+        assert_eq!(projected["reachable"], true);
+        assert_eq!(projected["agent_running"], false);
+        assert_eq!(projected["os"], "linux");
+        assert_eq!(projected["readiness"], "no_gui_session");
+        assert_eq!(projected["network_path_kind"], "tailscale_direct");
+        assert_eq!(
+            projected["error"],
+            "desktop session is not signed in yet; sign in on this computer to start plugged-in-agent"
+        );
+        assert!(!out.to_string().contains("seat.sock"));
     }
 
     #[tokio::test]

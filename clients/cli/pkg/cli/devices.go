@@ -270,7 +270,11 @@ func writeDevicesStatus(out io.Writer, status devicesStatus) error {
 		name := cmpOr(p.DisplayName, p.Daemon)
 		fmt.Fprintf(&b, "\nReported sources for %s: %s\n", name, formatDeviceSources(p.Sources))
 		if p.Error != "" {
-			fmt.Fprintf(&b, "\n%s is unreachable: %s\n", name, p.Error)
+			if p.Reachable && !p.AgentRunning {
+				fmt.Fprintf(&b, "\n%s agent is not running: %s\n", name, p.Error)
+			} else {
+				fmt.Fprintf(&b, "\n%s is unreachable: %s\n", name, p.Error)
+			}
 		}
 		if missing := missingPermissions(p.OSPermissions); len(missing) > 0 {
 			fmt.Fprintf(&b, "\n%s is missing OS permissions: %s\n", name, strings.Join(missing, ", "))

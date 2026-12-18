@@ -305,3 +305,38 @@ func TestDevicesStatusRefusalSurfacesCodeAndHint(t *testing.T) {
 		})
 	}
 }
+
+func TestDevicesStatusHumanDistinguishesReachablePeerWithStoppedAgent(t *testing.T) {
+	fixture := `{
+  "contract_version": 9,
+  "scope": "diagnostics:read",
+  "delegated": false,
+  "policy": { "allow_router_portmapping_hints": false },
+  "local": {
+    "daemon": "dmn_local", "draining": false, "agent_running": true,
+    "readiness": "ready", "os": "macos", "form_factor": "laptop", "roles": ["input_source"],
+    "tailscale": { "reachable": true, "backend_state": "Running", "health_warnings": [] }
+  },
+  "peers": [
+    {
+      "daemon": "dmn_linux", "display_name": "actuallymaybe-linux", "reachable": true, "draining": false,
+      "agent_running": false, "readiness": "no_gui_session", "os": "linux", "form_factor": "desktop", "roles": [],
+      "network_path": { "kind": "tailscale_direct" }, "network_path_kind": "tailscale_direct",
+      "remediation_hints": [],
+      "error": "desktop session is not signed in yet; sign in on this computer to start plugged-in-agent"
+    }
+  ]
+}`
+	f := newFakeForged(t)
+	serveDevicesStatus(f, http.StatusOK, fixture)
+	stdout, stderr, err := runCLIWithFake(t, f, nil, "devices", "status")
+	if err != nil {
+		t.Fatalf("sw devices status: %v\nstderr: %s", err, stderr)
+	}
+	if !strings.Contains(stdout, "actuallymaybe-linux agent is not running: desktop session is not signed in yet") {
+		t.Errorf("expected agent-stopped message, got:\n%s", stdout)
+	}
+	if strings.Contains(stdout, "actuallymaybe-linux is unreachable:") {
+		t.Errorf("reachable peer with stopped agent must not be printed as unreachable:\n%s", stdout)
+	}
+}

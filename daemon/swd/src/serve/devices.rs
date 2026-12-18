@@ -9,6 +9,7 @@
 //! The KVM seat's direction is settled by [`arb::DirectionArbiter`], whose lock is never held
 //! across an `.await`, so two hosts racing `A → B` against `B → A` cannot deadlock.
 
+pub(super) mod agent_status;
 pub(super) mod arb;
 pub(super) mod route;
 // The OS pre-sleep hook lives beside this file, `serve/presleep.rs`, and is declared here so
@@ -190,9 +191,18 @@ impl Coordinator {
 impl PeerSeatBackend for Coordinator {
     fn seat_status(&self) -> EffectFuture<'_, Result<Value, EffectError>> {
         Box::pin(async move {
-            let resp = call_local_agent(&json!({ "op": "status" })).await?;
-            let desc = resp.get("descriptor").unwrap_or(&resp);
-            Ok(summarize_descriptor(desc))
+            match self.call_agent(&json!({ "op": "status" })).await {
+                Ok(resp) => {
+                    let desc = resp.get("descriptor").unwrap_or(&resp);
+                    Ok(summarize_descriptor(desc))
+                }
+                Err(err) if err.reason.as_str() == "SW_DEVICE_AGENT_UNAVAILABLE" => {
+                    let kind =
+                        agent_status::probe_local_unavailable(self.seat_socket_override.as_deref());
+                    Ok(agent_status::unavailable_seat_summary(kind))
+                }
+                Err(err) => Err(err),
+            }
         })
     }
 
@@ -317,7 +327,7 @@ impl DeviceSeats for Coordinator {
                     "peer": "local",
                     "is_self": true,
                     "agent_running": false,
-                    "readiness": "unavailable",
+                    "readiness": agent_status::readiness_for_local_error(error),
                     "os": std::env::consts::OS,
                     "form_factor": "desktop",
                     "roles": [],

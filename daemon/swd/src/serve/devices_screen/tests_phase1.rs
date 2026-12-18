@@ -60,7 +60,51 @@ fn peer_status_row_includes_roles_when_reachable_and_empty_when_offline() {
             "timeout",
         ))),
     );
+    assert_eq!(offline["reachable"], false);
+    assert_eq!(offline["agent_running"], false);
     assert_eq!(offline["roles"], json!([]));
+
+    let signed_out = peer_status_row(
+        "dmn_linux",
+        "maybe",
+        "left",
+        Ok(Ok(json!({
+            "agent_running": false,
+            "readiness": "no_gui_session",
+            "os": "linux",
+            "form_factor": "desktop",
+            "roles": [],
+            "error": "desktop session is not signed in yet; sign in on this computer to start plugged-in-agent",
+        }))),
+    );
+    assert_eq!(signed_out["reachable"], true);
+    assert_eq!(signed_out["agent_running"], false);
+    assert_eq!(signed_out["os"], "linux");
+    assert_eq!(signed_out["readiness"], "no_gui_session");
+    assert_eq!(
+        signed_out["error"],
+        "desktop session is not signed in yet; sign in on this computer to start plugged-in-agent"
+    );
+
+    let legacy_stopped = peer_status_row(
+        "dmn_linux",
+        "maybe",
+        "left",
+        Ok(Err(fail(
+            Code::AuthorityUnavailable,
+            "SW_DEVICE_AGENT_UNAVAILABLE",
+            "local plugged-in-agent is not running at /run/user/1000/plugged-in/seat.sock (No such file or directory (os error 2))",
+        ))),
+    );
+    assert_eq!(legacy_stopped["reachable"], true);
+    assert_eq!(legacy_stopped["agent_running"], false);
+    assert_eq!(legacy_stopped["readiness"], "unavailable");
+    assert!(
+        !legacy_stopped["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("seat.sock")
+    );
 }
 
 #[test]

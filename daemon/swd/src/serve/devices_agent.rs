@@ -14,7 +14,7 @@ use sw_transport::ScreenStartParams;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 
-use super::devices::sanitize;
+use super::devices::{agent_status, sanitize};
 
 const AGENT_IO_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_AGENT_LINE_BYTES: usize = 1024 * 1024;
@@ -96,36 +96,18 @@ pub(super) async fn call_local_agent_at(
         },
     };
     let io_fut = async {
-        let meta = std::fs::symlink_metadata(&sock_path).map_err(|e| {
-            fail(
-                Code::AuthorityUnavailable,
-                "SW_DEVICE_AGENT_UNAVAILABLE",
-                format!(
-                    "local plugged-in-agent is not running at {} ({e}); run install-agent script to start it",
-                    sock_path.display()
-                ),
-            )
-        })?;
+        let meta = std::fs::symlink_metadata(&sock_path)
+            .map_err(|e| agent_status::local_unavailable_error(sock_override, &e))?;
         if meta.file_type().is_symlink() || (meta.mode() & 0o077) != 0 {
             return Err(fail(
                 Code::DecisionDenied,
                 "SW_DEVICE_AGENT_UNSAFE_SOCKET",
-                format!(
-                    "refusing symlink or group/world-accessible seat.sock at {}",
-                    sock_path.display()
-                ),
+                "refusing symlink or group/world-accessible local plugged-in-agent socket",
             ));
         }
-        let mut stream = UnixStream::connect(&sock_path).await.map_err(|e| {
-            fail(
-                Code::AuthorityUnavailable,
-                "SW_DEVICE_AGENT_UNAVAILABLE",
-                format!(
-                    "local plugged-in-agent is not running at {} ({e}); run install-agent script to start it",
-                    sock_path.display()
-                ),
-            )
-        })?;
+        let mut stream = UnixStream::connect(&sock_path)
+            .await
+            .map_err(|e| agent_status::local_unavailable_error(sock_override, &e))?;
         let cred = stream.peer_cred().map_err(|e| {
             fail(
                 Code::Failed,
@@ -365,17 +347,37 @@ pub(super) fn peer_status_row(
 ) -> Value {
     match probe {
         Ok(Ok(summary)) => {
+            let agent_running = summary
+                .get("agent_running")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let default_readiness = if agent_running {
+                "ready"
+            } else {
+                "unavailable"
+            };
             let mut row = json!({
                 "daemon": daemon,
                 "display_name": display_name,
                 "reachable": true,
-                "agent_running": true,
-                "readiness": summary.get("readiness").and_then(Value::as_str).unwrap_or("ready"),
+                "agent_running": agent_running,
+                "readiness": summary.get("readiness").and_then(Value::as_str).unwrap_or(default_readiness),
                 "os": summary.get("os").and_then(Value::as_str).unwrap_or("unknown"),
                 "form_factor": summary.get("form_factor").and_then(Value::as_str).unwrap_or("desktop"),
                 "roles": summary.get("roles").cloned().unwrap_or_else(|| json!([])),
                 "remembered_edge": remembered_edge,
             });
+            if !agent_running
+                && let (Some(err), Some(obj)) = (
+                    summary.get("error").and_then(Value::as_str),
+                    row.as_object_mut(),
+                )
+            {
+                drop(obj.insert(
+                    "error".to_owned(),
+                    json!(agent_status::sanitize_peer_agent_error(err)),
+                ));
+            }
             if let (Some(perms), Some(obj)) = (
                 summary.get("os_permissions").filter(|v| v.is_object()),
                 row.as_object_mut(),
@@ -391,7 +393,22 @@ pub(super) fn peer_status_row(
             ScreenCapabilities::read(&summary).write_to(&mut row);
             row
         }
-        Ok(Err(err)) => unreachable_peer_row(daemon, display_name, remembered_edge, &err.message),
+        Ok(Err(err)) if err.reason.as_str() == "SW_DEVICE_AGENT_UNAVAILABLE" => json!({
+            "daemon": daemon,
+            "display_name": display_name,
+            "reachable": true,
+            "agent_running": false,
+            "readiness": "unavailable",
+            "os": "unknown",
+            "form_factor": "desktop",
+            "roles": [],
+            "remembered_edge": remembered_edge,
+            "error": agent_status::sanitize_peer_agent_error(&err.message),
+        }),
+        Ok(Err(err)) => {
+            let safe_msg = agent_status::sanitize_peer_agent_error(&err.message);
+            unreachable_peer_row(daemon, display_name, remembered_edge, &safe_msg)
+        }
         Err(_) => unreachable_peer_row(
             daemon,
             display_name,
