@@ -125,3 +125,21 @@ Pass `--allow-dirty` to pull committed history when the remote sandbox has uncom
 ```bash
 make dev-install DEV_PROFILE=gates
 ```
+
+## 7. Remote live desktop UI QA on Boat (`somewhere-desktop` & `plugged-in-desktop`)
+
+To build and stress-test real Rune desktop windows remotely on Boat without touching your host display or daemon, use `tools/scripts/boat-desktop-qa.py`. It provisions a credential-free Ubuntu 24.04 Boat sandbox with `xvfb`, `lavapipe`, `at-spi2-core`, and standalone MIT `cua-driver` (`--no-overlay`, telemetry disabled, no `cua-perception`), installs an in-guest Python helper (`~/cua-qa/cua_qa.py`) that uses `capture_id` + `@(cx,cy)` background AT-SPI clicks, and pulls screenshots and JSON reports back via `sw fs sync --pull`:
+
+```bash
+# 1. Provision and build somewhere-desktop (or plugged-in-desktop, or both)
+uv run --no-project --python 3.14 tools/scripts/boat-desktop-qa.py up qa-sw-1 --app somewhere-desktop --install-swd
+
+# 2. Run a live desktop QA script and pull screenshots back
+uv run --no-project --python 3.14 tools/scripts/boat-desktop-qa.py run qa-sw-1 \
+  --app somewhere-desktop --script ./my-qa.py --out /tmp/qa-out --with-swd
+
+# 3. Tear down the temporary Boat sandbox when finished
+uv run --no-project --python 3.14 tools/scripts/boat-desktop-qa.py down qa-sw-1
+```
+
+Boat runs on software Vulkan (`lavapipe`), so use it for UI layout, navigation, themes, modal/toast behaviour, error states, and daemon integration; keep real hardware for GPU zero-copy performance, 120 fps streaming, Wayland portals, audio hardware, and macOS `Somewhere.app`.
