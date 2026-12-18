@@ -553,7 +553,12 @@ pub(crate) async fn spawn(
         dir: dir.clone(),
         start,
         supervision: Mutex::new(Supervision::Starting),
-        limit: Arc::new(Limit::new(installed.manifest.in_flight())),
+        limit: Arc::new(
+            installed
+                .manifest
+                .in_flight_limit()
+                .map_or_else(Limit::unbounded, Limit::new),
+        ),
         asking: Mutex::default(),
         parked: Mutex::default(),
         active_calls: Mutex::default(),

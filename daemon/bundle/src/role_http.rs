@@ -489,7 +489,7 @@ pub(crate) struct RoleWritten {
     pub(crate) id: i64,
     pub(crate) sent: bool,
     pub(crate) answered: bool,
-    pub(crate) _permit: tokio::sync::OwnedSemaphorePermit,
+    pub(crate) _permit: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 
 impl RoleWritten {

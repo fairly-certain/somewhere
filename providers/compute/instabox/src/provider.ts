@@ -1155,7 +1155,6 @@ export function createInstaboxProvider(options?: { apiBase?: string; operationPo
       ready: ["api"],
       economics: true,
       sealed: { pointers: ["/capture"], pattern: "^[A-Za-z0-9._:-]{1,128}$" },
-      inFlight: 4,
     },
     configure(config, setup) {
       return new InstaboxInstance(setup.instance, config ?? {}, setup.net, apiBase, operationPollMs);

@@ -1250,7 +1250,6 @@ export function createModalProvider(options?: ModalProviderOptions): ComputeProv
       economics: true,
       fileTransfer: true,
       sealed: { pointers: ["/capture"], pattern: "^[A-Za-z0-9._:-]{1,128}$" },
-      inFlight: 4,
     },
     configure(config, setup) {
       return new ModalInstance(setup.instance, config ?? {}, setup.net, base, runtimeOptions);

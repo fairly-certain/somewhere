@@ -300,17 +300,24 @@ export function buildManifest<TConfig, TInstance extends ComputeInstance>(
   for (const p of sealed.pointers) validatePointer(p);
 
   const schemaDigest = canonicalDigest(spec.configSchema);
-  const limits: { [key: string]: JsonValue } = {
-    in_flight: describe.inFlight ?? 2,
-  };
-  if (describe.resources?.memory_mib !== undefined) {
-    limits.memory_mib = describe.resources.memory_mib;
-  }
-  if (describe.resources?.cpu_percent !== undefined) {
-    limits.cpu_percent = describe.resources.cpu_percent;
-  }
-  if (describe.resources?.tasks !== undefined) {
-    limits.tasks = describe.resources.tasks;
+  const hasResources =
+    describe.resources?.memory_mib !== undefined ||
+    describe.resources?.cpu_percent !== undefined ||
+    describe.resources?.tasks !== undefined;
+  let limits: { [key: string]: JsonValue } | undefined;
+  if (describe.inFlight !== undefined || hasResources) {
+    limits = {
+      in_flight: describe.inFlight ?? 64,
+    };
+    if (describe.resources?.memory_mib !== undefined) {
+      limits.memory_mib = describe.resources.memory_mib;
+    }
+    if (describe.resources?.cpu_percent !== undefined) {
+      limits.cpu_percent = describe.resources.cpu_percent;
+    }
+    if (describe.resources?.tasks !== undefined) {
+      limits.tasks = describe.resources.tasks;
+    }
   }
 
   const providerObj: Record<string, JsonValue> = {
@@ -348,9 +355,11 @@ export function buildManifest<TConfig, TInstance extends ComputeInstance>(
     network: [],
     secrets: [],
     devices: [],
-    limits,
     provider: providerObj,
   };
+  if (limits !== undefined) {
+    manifest.limits = limits;
+  }
   if (destinations.length > 0) {
     manifest.destinations = destinations;
   }

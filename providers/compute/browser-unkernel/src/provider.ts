@@ -413,7 +413,6 @@ export function createBrowserUnkernelProvider(): ComputeProviderApp<
       ],
       ready: ["bridge"],
       economics: true,
-      inFlight: 4,
     },
     configure(config, setup) {
       return new BrowserUnkernelInstance(setup.instance, config ?? {}, setup.net);

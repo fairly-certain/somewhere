@@ -1841,7 +1841,6 @@ export function createDaytonaProvider(
       economics: true,
       fileTransfer: true,
       sealed: { pointers: ["/capture"], pattern: "^[a-z0-9][a-z0-9-]{0,62}$" },
-      inFlight: 4,
     },
     configure(config, setup) {
       return new DaytonaInstance(setup.instance, config ?? {}, setup.net, apiBase, runtime);

@@ -1601,7 +1601,6 @@ export function createE2bProvider(options?: E2bProviderOptions): ComputeProvider
       economics: true,
       fileTransfer: true,
       sealed: { pointers: ["/capture"], pattern: "^[A-Za-z0-9._:-]{1,128}$" },
-      inFlight: 4,
     },
     configure(config, setup) {
       return new E2bInstance(setup.instance, config ?? {}, setup.net, apiBase, runtimeOptions, envdBase);

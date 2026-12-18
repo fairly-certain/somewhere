@@ -1519,7 +1519,6 @@ export function createGcpProvider(options?: { base?: string }): ComputeProviderA
         pointers: ["/name"],
         pattern: "^snap-[a-z0-9-]+$",
       },
-      inFlight: 4,
     },
     configure(config, setup) {
       return new GcpComputeInstance(setup.instance, config, setup.net);

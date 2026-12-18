@@ -1955,7 +1955,6 @@ export function createBoatProvider(options?: BoatProviderOptions): ComputeProvid
       economics: true,
       fileTransfer: true,
       sealed: { pointers: ["/name"], pattern: "^[a-z0-9][a-z0-9-]{0,62}$" },
-      inFlight: 4,
     },
     configure(config, setup) {
       return new BoatInstance(setup.instance, config ?? {}, setup.net, base, setup.clock, runtimeOptions);

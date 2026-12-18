@@ -387,14 +387,19 @@ impl Manifest {
         crate::network::read_role(self).ok().flatten()
     }
 
-    /// How many calls one module of the bundle runs at once: its `limits.in_flight`, else
-    /// [`DEFAULT_IN_FLIGHT`].
-    pub fn in_flight(&self) -> usize {
+    /// Explicit concurrency limit declared by `limits.in_flight`, or `None` when the manifest
+    /// declares no `limits` (unbounded; upstream APIs/subscriptions enforce their own quotas).
+    pub fn in_flight_limit(&self) -> Option<usize> {
         self.manifest
             .limits
             .as_ref()
             .and_then(|l| usize::try_from(l.in_flight.get()).ok())
-            .unwrap_or(DEFAULT_IN_FLIGHT)
+    }
+
+    /// How many calls one module of the bundle runs at once: its `limits.in_flight`, else
+    /// [`DEFAULT_IN_FLIGHT`].
+    pub fn in_flight(&self) -> usize {
+        self.in_flight_limit().unwrap_or(DEFAULT_IN_FLIGHT)
     }
 
     /// The resource limits the manifest declares, each member it leaves out none. A checked

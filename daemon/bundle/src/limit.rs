@@ -36,10 +36,11 @@ pub enum Busy {
     Deadline,
 }
 
-/// One kind of place: a fair semaphore, so callers wait in arrival order, and how many wait.
+/// One kind of place: an optional fair semaphore (when bounded) so callers wait in arrival
+/// order, and how many wait. `free == None` is unbounded.
 #[derive(Debug)]
 struct Places {
-    free: Arc<Semaphore>,
+    free: Option<Arc<Semaphore>>,
     size: usize,
     waiting: std::sync::atomic::AtomicUsize,
 }
@@ -47,15 +48,29 @@ struct Places {
 impl Places {
     fn new(size: usize) -> Places {
         Places {
-            free: Arc::new(Semaphore::new(size)),
+            free: Some(Arc::new(Semaphore::new(size))),
             size,
             waiting: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
-    async fn take(&self, until: tokio::time::Instant) -> Result<OwnedSemaphorePermit, Busy> {
-        if let Ok(place) = self.free.clone().try_acquire_owned() {
-            return Ok(place);
+    fn unbounded() -> Places {
+        Places {
+            free: None,
+            size: 0,
+            waiting: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    async fn take(
+        &self,
+        until: tokio::time::Instant,
+    ) -> Result<Option<OwnedSemaphorePermit>, Busy> {
+        let Some(free) = &self.free else {
+            return Ok(None);
+        };
+        if let Ok(place) = free.clone().try_acquire_owned() {
+            return Ok(Some(place));
         }
         let bound = self.size * WAITING_PER_PLACE;
         let waiting = self.waiting.fetch_add(1, Ordering::SeqCst);
@@ -73,15 +88,18 @@ impl Places {
                 waiting,
             });
         }
-        match tokio::time::timeout_at(until, self.free.clone().acquire_owned()).await {
-            Ok(Ok(place)) => Ok(place),
+        match tokio::time::timeout_at(until, free.clone().acquire_owned()).await {
+            Ok(Ok(place)) => Ok(Some(place)),
             Ok(Err(_)) | Err(_) => Err(Busy::Deadline),
         }
     }
 
-    async fn take_for(&self, wait: Duration) -> Result<OwnedSemaphorePermit, Busy> {
-        if let Ok(place) = self.free.clone().try_acquire_owned() {
-            return Ok(place);
+    async fn take_for(&self, wait: Duration) -> Result<Option<OwnedSemaphorePermit>, Busy> {
+        let Some(free) = &self.free else {
+            return Ok(None);
+        };
+        if let Ok(place) = free.clone().try_acquire_owned() {
+            return Ok(Some(place));
         }
         let bound = self.size * WAITING_PER_PLACE;
         let waiting = self.waiting.fetch_add(1, Ordering::SeqCst);
@@ -98,8 +116,8 @@ impl Places {
                 waiting,
             });
         }
-        match tokio::time::timeout(wait, self.free.clone().acquire_owned()).await {
-            Ok(Ok(place)) => Ok(place),
+        match tokio::time::timeout(wait, free.clone().acquire_owned()).await {
+            Ok(Ok(place)) => Ok(Some(place)),
             Ok(Err(_)) | Err(_) => Err(Busy::Deadline),
         }
     }
@@ -128,7 +146,18 @@ impl Limit {
         }
     }
 
-    /// How many verbs run at once.
+    /// An unbounded call limit: lets upstream providers enforce their own concurrency and
+    /// subscription quotas while still tracking live invocations for clean drain.
+    pub fn unbounded() -> Limit {
+        Limit {
+            verbs: Places::unbounded(),
+            lookups: Places::unbounded(),
+            live_invocations: AtomicUsize::new(0),
+            live_notify: Notify::new(),
+        }
+    }
+
+    /// How many verbs run at once (`0` when unbounded).
     pub fn in_flight(&self) -> usize {
         self.verbs.size
     }
@@ -136,6 +165,21 @@ impl Limit {
     /// Waits up to `timeout` for all currently running verb slots (including suspended
     /// invocations parked on outbound callbacks) to finish.
     pub async fn drain(&self, timeout: Duration) -> Result<(), usize> {
+        let Some(free) = &self.verbs.free else {
+            let wait_unbounded = async {
+                loop {
+                    let notified = self.live_notify.notified();
+                    if self.live_invocations.load(Ordering::SeqCst) == 0 {
+                        return;
+                    }
+                    notified.await;
+                }
+            };
+            return match tokio::time::timeout(timeout, wait_unbounded).await {
+                Ok(()) => Ok(()),
+                Err(_) => Err(self.live_invocations.load(Ordering::SeqCst).max(1)),
+            };
+        };
         let total = u32::try_from(self.verbs.size).unwrap_or(u32::MAX);
         if total == 0 {
             return Ok(());
@@ -143,7 +187,7 @@ impl Limit {
         let wait_all = async {
             loop {
                 let notified = self.live_notify.notified();
-                let permits = self.verbs.free.acquire_many(total).await.ok()?;
+                let permits = free.acquire_many(total).await.ok()?;
                 if self.live_invocations.load(Ordering::SeqCst) == 0 {
                     drop(permits);
                     return Some(());
@@ -157,10 +201,7 @@ impl Limit {
         match tokio::time::timeout(timeout, wait_all).await {
             Ok(Some(())) => Ok(()),
             _ => {
-                let busy = self
-                    .verbs
-                    .size
-                    .saturating_sub(self.verbs.free.available_permits());
+                let busy = self.verbs.size.saturating_sub(free.available_permits());
                 let live = self.live_invocations.load(Ordering::SeqCst);
                 Err(busy.max(live).max(1))
             }
@@ -180,7 +221,7 @@ impl Limit {
         &self,
         calls: Calls,
         until: tokio::time::Instant,
-    ) -> Result<OwnedSemaphorePermit, Busy> {
+    ) -> Result<Option<OwnedSemaphorePermit>, Busy> {
         match calls {
             Calls::Verb => self.verbs.take(until).await,
             Calls::Lookup => self.lookups.take(until).await,
@@ -193,7 +234,7 @@ impl Limit {
         &self,
         calls: Calls,
         wait: Duration,
-    ) -> Result<OwnedSemaphorePermit, Busy> {
+    ) -> Result<Option<OwnedSemaphorePermit>, Busy> {
         match calls {
             Calls::Verb => self.verbs.take_for(wait).await,
             Calls::Lookup => self.lookups.take_for(wait).await,
@@ -215,7 +256,7 @@ impl Limit {
             limit: Arc::clone(self),
             calls,
             state: Mutex::new(SlotState {
-                permit: Some(permit),
+                permit,
                 suspended: 0,
                 released: false,
                 live_counted,
@@ -327,7 +368,7 @@ impl SuspendedSlot {
             drop(state);
             drop(permit);
         } else {
-            state.permit = Some(permit);
+            state.permit = permit;
         }
         Ok(())
     }
@@ -530,5 +571,37 @@ mod tests {
             Ok(()),
             "drain completes immediately once slot ends"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unbounded_allows_arbitrary_concurrency_and_still_drains() {
+        let limit = Arc::new(Limit::unbounded());
+        assert_eq!(limit.in_flight(), 0);
+
+        let mut slots = Vec::new();
+        for _ in 0..100 {
+            slots.push(limit.slot(Calls::Verb, soon(10)).await.expect("unbounded"));
+        }
+        let lookup = limit.place(Calls::Lookup, soon(10)).await.expect("lookup");
+        assert!(lookup.is_none());
+
+        assert_eq!(
+            limit.drain(Duration::from_millis(20)).await,
+            Err(100),
+            "drain still tracks live invocations when unbounded"
+        );
+
+        let drain_limit = Arc::clone(&limit);
+        let drain_task =
+            tokio::spawn(async move { drain_limit.drain(Duration::from_secs(5)).await });
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!drain_task.is_finished());
+
+        for slot in slots {
+            slot.release();
+        }
+        assert_eq!(drain_task.await.expect("drain task"), Ok(()));
     }
 }

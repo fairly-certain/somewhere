@@ -2694,7 +2694,6 @@ export function createFreestyleProvider(options?: FreestyleProviderOptions): Com
       ready: ["api"],
       economics: true,
       sealed: { pointers: ["/capture"], pattern: "^[A-Za-z0-9._:-]{1,128}$" },
-      inFlight: 4,
     },
     configure(config, setup) {
       return new FreestyleInstance(setup.instance, config ?? {}, setup.clock, setup.net, base, runtime);

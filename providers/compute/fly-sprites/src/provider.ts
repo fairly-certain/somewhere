@@ -2098,7 +2098,6 @@ export function createFlySpritesProvider(options?: FlySpritesProviderOptions): C
       destinations: [{ kind: "https", name: DEST_API, base, account: "SPRITES_TOKEN", credential: { kind: "bearer" } }],
       ready: ["api"],
       economics: true,
-      inFlight: 4,
     },
     configure(config, setup) {
       return new FlySpritesInstance(setup.instance, config ?? {}, setup.net, base, runtime);

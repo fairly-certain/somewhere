@@ -462,7 +462,7 @@ pub(crate) struct Written {
     pub(crate) id: i64,
     pub(crate) sent: bool,
     pub(crate) answered: bool,
-    pub(crate) _permit: OwnedSemaphorePermit,
+    pub(crate) _permit: Option<OwnedSemaphorePermit>,
 }
 
 impl Written {
