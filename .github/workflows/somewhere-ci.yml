@@ -142,7 +142,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends bubblewrap mold musl-tools zsh
+          sudo apt-get install -y --no-install-recommends bubblewrap dnsmasq-base mold musl-tools zsh
       - uses: actions/checkout@v6
         with:
           persist-credentials: false

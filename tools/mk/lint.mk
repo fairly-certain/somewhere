@@ -25,10 +25,12 @@ shell-syntax:
 	@for file in $(SHELL_FILES); do bash -n "$$file"; done
 
 shellcheck:
-	@if command -v shellcheck >/dev/null 2>&1; then \
+	@if command -v shellcheck >/dev/null 2>&1 && shellcheck --version 2>/dev/null | grep -Eq 'version: 0\.(1[1-9]|[2-9][0-9])\.'; then \
 		shellcheck -x -e SC1091 $(SHELL_FILES); \
 	elif command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then \
 		docker run --rm -v "$(CURDIR):/src:ro" -w /src koalaman/shellcheck-alpine:v0.11.0 shellcheck -x -e SC1091 $(SHELL_FILES); \
+	elif command -v shellcheck >/dev/null 2>&1; then \
+		shellcheck -x -e SC1091 $(SHELL_FILES); \
 	else \
 		echo "shellcheck needs shellcheck (brew install shellcheck) or a running Docker daemon" >&2; exit 1; \
 	fi
