@@ -170,6 +170,7 @@ jobs:
       - uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
         with:
           version: "2.4.0"
+          cache-key-suffix: test-${{ matrix.os }}
           save-on-workflow-dispatch: ${{ github.ref == 'refs/heads/main' }}
       - name: Enable mbx Cargo shim
         shell: bash
@@ -262,6 +263,7 @@ jobs:
       - uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
         with:
           version: "2.4.0"
+          cache-key-suffix: rust
           save-on-workflow-dispatch: ${{ github.ref == 'refs/heads/main' }}
       - name: Enable mbx Cargo shim
         shell: bash
@@ -327,6 +329,7 @@ jobs:
       - uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
         with:
           version: "2.4.0"
+          cache-key-suffix: client-core
           save-on-workflow-dispatch: ${{ github.ref == 'refs/heads/main' }}
       - name: Enable mbx Cargo shim
         shell: bash
@@ -363,6 +366,7 @@ jobs:
       - uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
         with:
           version: "2.4.0"
+          cache-key-suffix: guestd-rust
           save-on-workflow-dispatch: ${{ github.ref == 'refs/heads/main' }}
       - name: Enable mbx Cargo shim
         shell: bash
@@ -412,6 +416,7 @@ jobs:
       - uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
         with:
           version: "2.4.0"
+          cache-key-suffix: scorecard
           save-on-workflow-dispatch: ${{ github.ref == 'refs/heads/main' }}
       - name: Enable mbx Cargo shim
         shell: bash
@@ -457,6 +462,7 @@ jobs:
       - uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
         with:
           version: "2.4.0"
+          cache-key-suffix: lint
           save-on-workflow-dispatch: ${{ github.ref == 'refs/heads/main' }}
       - name: Enable mbx Cargo shim
         shell: bash
