@@ -27,7 +27,11 @@ else
   fail "macOS codesign and seat.sock identifier contract"
 fi
 
-if command -v shellcheck >/dev/null 2>&1; then
+if command -v shellcheck >/dev/null 2>&1 && shellcheck --version 2>/dev/null | grep -Eq 'version: 0\.(1[1-9]|[2-9][0-9])\.'; then
+  if shellcheck -x -e SC1090,SC1091 "${shell_files[@]}"; then pass "ShellCheck (Somewhere and embedded scripts)"; else fail "ShellCheck findings"; fi
+elif command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
+  if docker run --rm -v "$(pwd):/src:ro" -w /src koalaman/shellcheck-alpine:v0.11.0 shellcheck -x -e SC1090,SC1091 "${shell_files[@]}"; then pass "ShellCheck (Somewhere and embedded scripts)"; else fail "ShellCheck findings"; fi
+elif command -v shellcheck >/dev/null 2>&1; then
   if shellcheck -x -e SC1090,SC1091 "${shell_files[@]}"; then pass "ShellCheck (Somewhere and embedded scripts)"; else fail "ShellCheck findings"; fi
 else
   note "ShellCheck is unavailable; skipped"
