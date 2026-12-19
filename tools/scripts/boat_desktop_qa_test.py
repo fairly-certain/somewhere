@@ -511,6 +511,32 @@ class BoatDesktopQaTests(unittest.TestCase):
         self.assertFalse(summary["run_passed"])
         self.assertIn("run_id", str(summary.get("report_error")))
 
+    def test_smoke_rejects_report_missing_passed_key(self) -> None:
+        runner = FakeRunner(write_report={"scenes": 8}, emit_run_id_in_report=True)
+        with tempfile.TemporaryDirectory() as tmp:
+            script = Path(tmp) / "smoke.py"
+            script.write_text("print('hi')\n")
+            rc, summary = self._run_smoke(
+                [
+                    "smoke",
+                    "--app",
+                    "somewhere-desktop",
+                    "--instance",
+                    "boat",
+                    "--machine",
+                    "qa-missing-passed",
+                    "--script",
+                    str(script),
+                    "--out",
+                    str(Path(tmp) / "out"),
+                ],
+                runner,
+            )
+        self.assertNotEqual(rc, 0)
+        self.assertFalse(summary["passed"])
+        self.assertFalse(summary["run_passed"])
+        self.assertIn("must be true", str(summary.get("report_error")))
+
 
 if __name__ == "__main__":
     unittest.main()

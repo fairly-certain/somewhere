@@ -128,18 +128,20 @@ make dev-install DEV_PROFILE=gates
 
 ## 7. Remote live desktop UI QA on Somewhere sandboxes (`somewhere-desktop` & `plugged-in-desktop`)
 
-To build and stress-test real Rune desktop windows remotely without touching your host display or daemon, use `tools/scripts/boat-desktop-qa.py` (or `make qa-remote` inside either desktop repo). It targets **any Debian/Ubuntu Somewhere compute provider** via `--instance <provider>` (default `boat`, e.g. `daytona`, `modal`, `local` Firecracker — check `sw provider list` first).
+To build and stress-test real Rune desktop windows remotely without touching your host display or daemon, use `tools/scripts/boat-desktop-qa.py` (or `make qa-remote` inside either desktop repo). It defaults to `boat` (`included_pool`) and accepts any Debian/Ubuntu Somewhere compute provider via `--instance <provider>` (`daytona` with a 15-minute TTL and `modal` are `payg`, so check `sw provider list` before switching away from `boat`).
 
 **Guest image contract:** the target image must be Debian/Ubuntu with `apt-get`, `sudo`, Mesa `lavapipe` (`mesa-vulkan-drivers` providing `/usr/share/vulkan/icd.d/*lvp*.json`), and Rust (`rustup`/`cargo`). The harness detects the remote user's `$HOME` dynamically (e.g. `/home/user` on Boat), verifies the lavapipe ICD before building, provisions `xvfb`, borderless `openbox`, `xdotool`, `at-spi2-core`, and standalone MIT `cua-driver` (`--no-overlay`, telemetry disabled, no `cua-perception`), installs an in-guest Python helper (`$HOME/cua-qa/cua_qa.py`), and pulls screenshots and `report.json` back via `sw fs sync --pull` (even when a check fails). Pass `--features <list>` on `up`/`smoke` when a build needs optional Cargo features (for example `--features plugged-in-live`).
 
 ### One-shot agent-safe smoke run (recommended)
 
-`smoke` requires an unqualified `--machine` name (or generates one automatically), creates a unique temporary output directory when `--out` is omitted, passes a unique `QA_RUN_ID` to the guest, records host source metadata (`source_rev`, `dirty`, `run_id`, `run_passed`, `destroyed`) in `meta.json`, verifies `report.json` exists and parses before reporting `"passed": true`, and destroys the sandbox in a `finally:` block even on sync/build failure or `SIGTERM`/`SIGHUP` (unless `--keep-on-failure` is set). If required cleanup fails, `smoke` exits non-zero and reports `"destroyed": false`. Cold builds take roughly 3–5 minutes; run `smoke` asynchronously.
+`smoke` requires an unqualified `--machine` name (or generates one automatically), creates a unique temporary output directory when `--out` is omitted, passes a unique `QA_RUN_ID` to the guest, uploads the host's installed `swd` (or pass `--swd-bin <path>` to test an uninstalled local daemon build), records host source metadata (`source_rev`, `dirty`, `run_id`, `run_passed`, `destroyed`) in `meta.json`, verifies `report.json` exists and reports `"passed": true`, and destroys the sandbox in a `finally:` block even on sync/build failure or `SIGTERM`/`SIGHUP` (unless `--keep-on-failure` is set). If required cleanup fails, `smoke` exits non-zero and reports `"destroyed": false`. Cold builds take roughly 3–5 minutes; run `smoke` asynchronously.
 
 ```bash
-# Run from somewhere-desktop (or plugged-in-desktop) against Boat or any other provider:
+# Run from somewhere-desktop (or plugged-in-desktop) on Boat (included_pool):
 make qa-remote
-QA_INSTANCE=daytona QA_OUT=/tmp/sw-qa make qa-remote
+
+# Override provider only after checking sw provider list (daytona/modal are payg):
+QA_INSTANCE=daytona make qa-remote
 
 # Or call the harness directly from somewhere (omit --out for a unique temp dir):
 uv run --no-project --python 3.14 tools/scripts/boat-desktop-qa.py smoke \

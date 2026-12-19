@@ -341,6 +341,7 @@ def build_up_script(
     feature_flag = f" --features {shlex.quote(features)}" if features else ""
     lines = [
         "set -euo pipefail",
+        'command -v cargo >/dev/null 2>&1 || [ -x /usr/local/cargo/bin/cargo ] || [ -x "$HOME/.cargo/bin/cargo" ] || { echo "ERROR: cargo not found in guest image" >&2; exit 1; }',
         "sudo apt-get update -qq",
         (
             "sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "
@@ -559,8 +560,8 @@ def validate_report(report_path: Path, expected_run_id: str | None = None) -> tu
         return False, f"invalid report.json: {exc}"
     if not isinstance(data, dict):
         return False, "report.json must contain a JSON object"
-    if "passed" in data and data["passed"] is not True:
-        return False, f"report.json reported passed={data['passed']!r}"
+    if data.get("passed") is not True:
+        return False, f"report.json reported passed={data.get('passed')!r} (must be true)"
     if expected_run_id and "run_id" in data and data["run_id"] != expected_run_id:
         return False, f"report.json run_id={data['run_id']!r} does not match expected {expected_run_id!r}"
     return True, None
