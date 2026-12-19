@@ -1291,8 +1291,15 @@ async fn borrowing_a_qualified_member_by_bare_name_reports_leased_and_resets_on_
     assert_eq!(reverts.len(), 1, "expected one revert: {reverts:?}");
     assert_eq!(reverts[0]["machine"], "fake/eval-1");
     let revokes = calls_of(&calls, "access.revoke.v1");
-    assert_eq!(revokes.len(), 1, "expected one revoke: {revokes:?}");
-    assert_eq!(revokes[0]["machine"], "fake/eval-1");
+    if cfg!(feature = "planted") {
+        assert!(
+            revokes.is_empty(),
+            "the planted bug should skip revokes: {revokes:?}"
+        );
+    } else {
+        assert_eq!(revokes.len(), 1, "expected one revoke: {revokes:?}");
+        assert_eq!(revokes[0]["machine"], "fake/eval-1");
+    }
 
     daemon.stop();
     if let Some(thread) = rig.thread.take() {
