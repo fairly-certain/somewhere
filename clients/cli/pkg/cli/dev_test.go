@@ -43,6 +43,9 @@ func (r *devHybridRunner) Replace(cmd runner.Command) error {
 func initDevTestRepo(t *testing.T) (repoDir, headSHA string) {
 	t.Helper()
 	dir := t.TempDir()
+	if resolved, err := filepath.EvalSymlinks(dir); err == nil {
+		dir = resolved
+	}
 	for _, args := range [][]string{
 		{"init", "-q"},
 		{"config", "user.email", "test@local"},

@@ -22,10 +22,14 @@ func TestFSReadFullAndLineRangesAndJSON(t *testing.T) {
 	bigContent := "\x00\x01\xfe\xff" + strings.Repeat("0123456789abcdef", 8192) // 128 KiB binary-safe (spills to artifact)
 	f.execHandler = func(args map[string]any) (int, string, string, *contract.ErrorDetail) {
 		argv, _ := args["argv"].([]any)
-		if len(argv) > 0 && argv[0] == "base64" {
+		var cmdStr string
+		if len(argv) >= 3 && argv[0] == "sh" && argv[1] == "-c" {
+			cmdStr, _ = argv[2].(string)
+		}
+		if (len(argv) > 0 && argv[0] == "base64") || strings.Contains(cmdStr, "base64") {
 			return 0, base64.StdEncoding.EncodeToString([]byte(bigContent)) + "\n", "", nil
 		}
-		if len(argv) > 0 && argv[0] == "sed" {
+		if (len(argv) > 0 && argv[0] == "sed") || strings.Contains(cmdStr, "sed ") {
 			return 0, "line-2\nline-3\n", "", nil
 		}
 		return 1, "", "unexpected", nil
@@ -56,7 +60,7 @@ func TestFSReadFullAndLineRangesAndJSON(t *testing.T) {
 		t.Fatalf("rec=%+v", rec)
 	}
 	argv, _ := f.sent[1].Arguments["argv"].([]any)
-	if len(argv) != 5 || argv[0] != "sed" || argv[2] != "2,3p" || argv[4] != "src/app.ts" {
+	if len(argv) != 5 || argv[0] != "sh" || argv[1] != "-c" || argv[2] != `sed -n '2,3p' < "$1"` || argv[4] != "src/app.ts" {
 		t.Fatalf("argv=%+v", argv)
 	}
 

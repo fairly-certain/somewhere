@@ -226,25 +226,29 @@ func newFSReadCommand(options *globalOptions, daemon daemonPaths) *cobra.Command
 			if isGuestTildePath(targetPath) {
 				// Expand a leading "~" or "~/" to the guest $HOME; the path stays a
 				// positional "$1", never interpolated, so hostile paths stay safe.
+				// Use stdin redirection so GNU, BusyBox, and BSD base64/sed behave identically
+				// and dash-leading filenames never parse as options.
 				var command string
 				switch {
 				case base64Whole:
-					command = `base64 -- "$target"`
+					command = `base64 < "$target"`
 				case endLine == 0:
-					command = fmt.Sprintf(`sed -n '%d,$p' -- "$target"`, startLine)
+					command = fmt.Sprintf(`sed -n '%d,$p' < "$target"`, startLine)
 				default:
-					command = fmt.Sprintf(`sed -n '%d,%dp' -- "$target"`, startLine, endLine)
+					command = fmt.Sprintf(`sed -n '%d,%dp' < "$target"`, startLine, endLine)
 				}
 				argv = []string{"sh", "-c", guestTargetPrefix(false) + command, "forge-fs-read", targetPath}
 			} else {
+				var command string
 				switch {
 				case base64Whole:
-					argv = []string{"base64", "--", targetPath}
+					command = `base64 < "$1"`
 				case endLine == 0:
-					argv = []string{"sed", "-n", fmt.Sprintf("%d,$p", startLine), "--", targetPath}
+					command = fmt.Sprintf(`sed -n '%d,$p' < "$1"`, startLine)
 				default:
-					argv = []string{"sed", "-n", fmt.Sprintf("%d,%dp", startLine, endLine), "--", targetPath}
+					command = fmt.Sprintf(`sed -n '%d,%dp' < "$1"`, startLine, endLine)
 				}
+				argv = []string{"sh", "-c", command, "forge-fs-read", targetPath}
 			}
 			res, err := runDaemonExec(cmd.Context(), access, daemonExecRequest{
 				Machine:   args[0],

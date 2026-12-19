@@ -17,6 +17,7 @@ import (
 
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/clierror"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/contract"
+	"golang.org/x/text/unicode/norm"
 )
 
 type syncTestFile struct {
@@ -87,7 +88,7 @@ func snapshotSyncTree(t *testing.T, root string) map[string]syncNode {
 			n.Data = string(data)
 			n.MTime = info.ModTime().Unix()
 		}
-		out[filepath.ToSlash(rel)] = n
+		out[norm.NFC.String(filepath.ToSlash(rel))] = n
 		return nil
 	})
 	if err != nil {
@@ -986,7 +987,7 @@ func TestFSSyncTempArchiveIsPrivate(t *testing.T) {
 	guestHome, guestTmp := t.TempDir(), t.TempDir()
 	modeFile := filepath.Join(t.TempDir(), "mode")
 	binDir := syncToolDir(t, map[string]string{
-		"gzip": `stat -c %a "$TMPDIR"/.sw-sync-*.tar.gz > "` + modeFile + `"; exec "` + realGzip + `" "$@"`,
+		"gzip": `for f in "$TMPDIR"/.sw-sync-*.tar.gz; do stat -c %a "$f" 2>/dev/null || stat -f %Lp "$f"; done > "` + modeFile + `"; exec "` + realGzip + `" "$@"`,
 	})
 	src := t.TempDir()
 	writeSyncTree(t, src, map[string]syncTestFile{".env": {data: "TOKEN=secret", mode: 0o600}})
