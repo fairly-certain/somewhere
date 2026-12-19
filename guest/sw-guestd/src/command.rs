@@ -84,10 +84,14 @@ fn executable(path: &str) -> bool {
 }
 
 pub(crate) fn prepare(request: &Request) -> Result<Prepared, String> {
-    let account = File::open("/etc/passwd")
-        .ok()
-        .and_then(|file| account::lookup(&request.user, file))
-        .ok_or("guest login user is unavailable")?;
+    let file =
+        File::open("/etc/passwd").map_err(|e| format!("guest login user is unavailable: {e}"))?;
+    let account = account::lookup(&request.user, file).ok_or_else(|| {
+        format!(
+            "guest login user is unavailable: user: unknown user {}",
+            request.user
+        )
+    })?;
     let uid = account::parse_id(&account.uid)?;
     let gid = account::parse_id(&account.gid)?;
     // SAFETY: geteuid takes no arguments, cannot fail and touches no memory.
