@@ -188,7 +188,7 @@ func TestMachineCPTimeoutSeconds(t *testing.T) {
 	f.execHandler = func(args map[string]any) (int, string, string, *contract.ErrorDetail) {
 		argv, _ := args["argv"].([]any)
 		if len(argv) >= 3 {
-			if cmdStr, _ := argv[2].(string); strings.Contains(cmdStr, "base64 \"$target\"") {
+			if cmdStr, _ := argv[2].(string); strings.Contains(cmdStr, "base64 < \"$target\"") {
 				return 0, dlHex + "\n" + base64.StdEncoding.EncodeToString(dlBody) + "\n", "", nil
 			}
 		}

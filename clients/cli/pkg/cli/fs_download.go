@@ -279,7 +279,7 @@ func downloadVerifiedFileViaDaemonExec(
 		`size=$(wc -c < "$target" | tr -d '[:space:]'); ` +
 		`mode=$(stat -c '%a' "$target" 2>/dev/null || stat -f '%Lp' "$target" 2>/dev/null || echo 0644); ` +
 		`tmp="$target"; ` + guestSHA256Snippet + `; ` +
-		`if [ "$size" -le ` + strconv.FormatInt(chunkSize, 10) + ` ]; then printf 'INLINE %s %s %s\n' "$size" "$got_sha" "$mode"; base64 "$target"; ` +
+		`if [ "$size" -le ` + strconv.FormatInt(chunkSize, 10) + ` ]; then printf 'INLINE %s %s %s\n' "$size" "$got_sha" "$mode"; base64 < "$target"; ` +
 		`else printf 'CHUNKED %s %s %s\n' "$size" "$got_sha" "$mode"; fi`
 
 	var outBuf, errBuf bytes.Buffer
@@ -600,7 +600,7 @@ func downloadChunkedRanges(
 		`if dd if=/dev/null of=/dev/null bs=1 count=0 iflag=fullblock 2>/dev/null; then ` +
 		`dd if="$target" of="$tmp_c" bs="$4" skip="$5" count=1 iflag=fullblock 2>/dev/null; ` +
 		`else dd if="$target" of="$tmp_c" bs="$4" skip="$5" count=1 2>/dev/null; fi; ` +
-		`base64 "$tmp_c"; fi`
+		`base64 < "$tmp_c"; fi`
 
 	// Outer loop allows adaptive chunk-size halving if a provider hits SW_BROKER_BODY_LIMIT.
 	for {

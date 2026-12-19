@@ -64,7 +64,11 @@ func TestArtifactsCommandListGetPublishMaterializeRetire(t *testing.T) {
 	if err := json.Unmarshal([]byte(out), &rec); err != nil {
 		t.Fatalf("decode get json: %v\n%s", err, out)
 	}
-	wantFile := filepath.Join(destDir, "release.bin")
+	wantDir := destDir
+	if resolved, err := filepath.EvalSymlinks(destDir); err == nil {
+		wantDir = resolved
+	}
+	wantFile := filepath.Join(wantDir, "release.bin")
 	if rec.DestPath != wantFile || rec.SHA256 != wantSHA || rec.SizeBytes != int64(len(payload)) {
 		t.Fatalf("unexpected get record: %+v", rec)
 	}
