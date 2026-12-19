@@ -3,19 +3,28 @@
 
 Supports both ``somewhere-desktop`` and ``plugged-in-desktop`` on any Debian/Ubuntu Somewhere
 compute provider (``--instance boat``, ``daytona``, ``modal``, ``local``, etc.) without touching
-host displays, user daemons, or credentials. Uses Xvfb + openbox + xdotool + Mesa lavapipe
-software Vulkan + AT-SPI + standalone MIT ``cua-driver`` (no ``cua-perception``, telemetry
-disabled, ``--no-overlay``).
+host displays, user daemons, or credentials.
+
+Guest image contract: Debian/Ubuntu with ``apt-get``, ``sudo``, Mesa ``lavapipe`` Vulkan ICD
+(``mesa-vulkan-drivers`` / ``/usr/share/vulkan/icd.d/*lvp*.json``), and Rust (``rustup``/``cargo``).
+The harness detects the remote user's ``$HOME`` dynamically (e.g. ``/home/user`` on Boat) and uses
+Xvfb + openbox + xdotool + Mesa lavapipe + AT-SPI + standalone MIT ``cua-driver`` (no
+``cua-perception``, telemetry disabled, ``--no-overlay``).
 """
 
 from __future__ import annotations
 
 import argparse
+import datetime
 import json
 import os
+import secrets
 import shlex
+import signal
 import subprocess
 import sys
+import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -298,6 +307,10 @@ class CuaSession:
 '''
 
 
+class _Terminated(SystemExit):
+    """Raised on SIGTERM/SIGHUP so cmd_smoke always executes finally cleanup."""
+
+
 def sw_env(context: str) -> dict[str, str]:
     env = os.environ.copy()
     env["SOMEWHERE_CONTEXT"] = context
@@ -312,6 +325,10 @@ def short_machine_name(name: str) -> str:
     return name.split("/", 1)[-1]
 
 
+def new_run_id() -> str:
+    return f"{int(time.time())}-{os.getpid()}-{secrets.token_hex(4)}"
+
+
 def build_up_script(
     apps: list[str],
     cua_version: str,
@@ -319,7 +336,9 @@ def build_up_script(
     from_local: bool,
     rust_toolchain: str = DEFAULT_RUST_TOOLCHAIN,
     swd_uploaded: bool = False,
+    features: str | None = None,
 ) -> str:
+    feature_flag = f" --features {shlex.quote(features)}" if features else ""
     lines = [
         "set -euo pipefail",
         "sudo apt-get update -qq",
@@ -327,8 +346,14 @@ def build_up_script(
             "sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "
             "xvfb xauth at-spi2-core zenity openbox xdotool "
             "libpipewire-0.3-dev libxkbcommon-dev libwayland-dev libx11-dev libfontconfig1-dev "
-            "libvulkan1 libx11-6 libx11-xcb1 libxcb1 libxcursor1 libxi6 libxrandr2 "
+            "libvulkan1 mesa-vulkan-drivers libx11-6 libx11-xcb1 libxcb1 libxcursor1 libxi6 libxrandr2 "
             "libxkbcommon0 libxkbcommon-x11-0 libfontconfig1"
+        ),
+        (
+            'if [ ! -f /usr/share/vulkan/icd.d/lvp_icd.json ] && '
+            '! ls /usr/share/vulkan/icd.d/*lvp*.json >/dev/null 2>&1; then '
+            'echo "ERROR: Vulkan lavapipe ICD not found under /usr/share/vulkan/icd.d/" >&2; '
+            "exit 1; fi"
         ),
         'mkdir -p "$HOME/cua-qa/bin" "$HOME/cua-qa/home" "$HOME/.local/bin"',
         (
@@ -382,8 +407,8 @@ def build_up_script(
                     f'/usr/local/cargo/bin/rustup toolchain list | grep -q "^{shlex.quote(rust_toolchain)}" || '
                     f'RUSTUP_HOME=/usr/local/rustup CARGO_HOME=/usr/local/cargo '
                     f'/usr/local/cargo/bin/rustup toolchain install {shlex.quote(rust_toolchain)} --profile minimal || true; '
-                    f'RUSTUP_TOOLCHAIN={shlex.quote(rust_toolchain)} /usr/local/cargo/bin/cargo build --bin {shlex.quote(app)}; '
-                    f'else cargo build --bin {shlex.quote(app)}; fi'
+                    f'RUSTUP_TOOLCHAIN={shlex.quote(rust_toolchain)} /usr/local/cargo/bin/cargo build --bin {shlex.quote(app)}{feature_flag}; '
+                    f'else cargo build --bin {shlex.quote(app)}{feature_flag}; fi'
                 ),
                 f'ls -lh "target/debug/{app}"',
             ]
@@ -400,9 +425,26 @@ def build_run_script(
     screen: str,
     timeout: int,
     with_swd: bool,
+    run_id: str = "",
 ) -> str:
     with_swd_flag = "1" if with_swd else "0"
+    run_id_q = shlex.quote(run_id)
     return f"""set -euo pipefail
+LVP_ICD=""
+if [ -f /usr/share/vulkan/icd.d/lvp_icd.json ]; then
+  LVP_ICD=/usr/share/vulkan/icd.d/lvp_icd.json
+else
+  for candidate in /usr/share/vulkan/icd.d/*lvp*.json; do
+    if [ -f "$candidate" ]; then
+      LVP_ICD="$candidate"
+      break
+    fi
+  done
+fi
+if [ -z "$LVP_ICD" ]; then
+  echo "ERROR: Vulkan lavapipe ICD not found under /usr/share/vulkan/icd.d/" >&2
+  exit 1
+fi
 rm -rf {shlex.quote(remote_out)} && mkdir -p {shlex.quote(remote_out)}
 root=$(mktemp -d)
 SW_SOCK="$root/no-swd.sock"
@@ -421,7 +463,7 @@ if [ "{with_swd_flag}" = "1" ]; then
     exit 1
   fi
   SW_SOCK="$root/swd.sock"
-  USER="${{USER:-user}}" HOME="$root" XDG_STATE_HOME="$root/state" XDG_CONFIG_HOME="$root/cfg" XDG_RUNTIME_DIR="$root" \\
+  USER="${{USER:-$(id -un)}}" HOME="$root" XDG_STATE_HOME="$root/state" XDG_CONFIG_HOME="$root/cfg" XDG_RUNTIME_DIR="$root" \\
     "$SWD_BIN" --foreground --socket "$SW_SOCK" >"{remote_out}/swd.log" 2>&1 &
   SWD_PID=$!
   for _ in $(seq 1 40); do
@@ -445,15 +487,16 @@ cat >"$root/cfg/openbox/rc.xml" <<'EOF'
 </openbox_config>
 EOF
 
-env -i USER="${{USER:-user}}" HOME="$root" XDG_RUNTIME_DIR="$root" XDG_CONFIG_HOME="$root/cfg" XDG_STATE_HOME="$root/state" \\
+env -i USER="${{USER:-$(id -un)}}" HOME="$root" XDG_RUNTIME_DIR="$root" XDG_CONFIG_HOME="$root/cfg" XDG_STATE_HOME="$root/state" \\
   PATH="$HOME/cua-qa/bin:$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin" LANG=C.UTF-8 \\
   PYTHONPATH="$HOME/cua-qa" \\
   DO_NOT_TRACK=1 CUA_TELEMETRY_ENABLED=false CUA_DRIVER_RS_HOME="$HOME/cua-qa/home" \\
   CUA_DRIVER_BIN="$HOME/cua-qa/bin/cua-driver" \\
   DESKTOP_APP_BIN="$HOME/{app}/target/debug/{app}" \\
   QA_OUT_DIR={shlex.quote(remote_out)} \\
+  QA_RUN_ID={run_id_q} \\
   SW_SOCKET="$SW_SOCK" SOMEWHERE_SOCKET="$SW_SOCK" \\
-  WINIT_UNIX_BACKEND=x11 VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json \\
+  WINIT_UNIX_BACKEND=x11 VK_ICD_FILENAMES="$LVP_ICD" \\
   GDK_BACKEND=x11 GTK_A11Y=atspi GSK_RENDERER=cairo GIO_USE_VFS=local GSETTINGS_BACKEND=memory \\
   timeout {int(timeout)}s xvfb-run -a -s "-screen 0 {screen}" dbus-run-session -- \\
   bash -euo pipefail -c '
@@ -472,30 +515,94 @@ def run_cmd(cmd: list[str], *, context: str, input_text: str | None = None) -> N
     subprocess.run(cmd, check=True, env=sw_env(context), input=input_text, text=True)
 
 
-def cmd_up(args: argparse.Namespace) -> int:
-    apps = list(APP_REPOS.keys()) if args.app == "both" else [args.app]
-    ref = machine_ref(args.instance, args.machine)
-    name = short_machine_name(args.machine)
+def run_cmd_output(cmd: list[str], *, context: str) -> str:
+    proc = subprocess.run(cmd, check=True, env=sw_env(context), capture_output=True, text=True)
+    return proc.stdout
 
-    if not args.reuse:
-        create_cmd = [
-            "sw",
-            "machine",
-            "create",
-            name,
-            "--instance",
-            args.instance,
-            "--no-credentials",
-        ]
-        if args.memory_mib:
-            create_cmd.extend(["--memory-mib", str(args.memory_mib)])
-        run_cmd(create_cmd, context=args.context)
 
-    if args.local_src:
-        if len(apps) != 1:
-            raise SystemExit("--local-src requires a single --app target")
+def detect_remote_home(ref: str, *, context: str) -> str:
+    home = run_cmd_output(
+        ["sw", "fs", "run", ref, "--", "sh", "-c", 'printf %s "$HOME"'],
+        context=context,
+    ).strip()
+    if not home or not home.startswith("/"):
+        raise RuntimeError(f"Could not determine valid remote $HOME for {ref}: {home!r}")
+    return home.rstrip("/") or "/"
+
+
+def collect_source_meta(local_src: str | None) -> dict[str, Any]:
+    if not local_src:
+        return {"local_src": None, "source_rev": None, "dirty": None}
+    src = Path(local_src).resolve()
+    rev_proc = subprocess.run(
+        ["git", "-C", str(src), "rev-parse", "HEAD"],
+        capture_output=True,
+        text=True,
+    )
+    if rev_proc.returncode != 0:
+        return {"local_src": str(src), "source_rev": None, "dirty": None}
+    status_proc = subprocess.run(
+        ["git", "-C", str(src), "status", "--porcelain"],
+        capture_output=True,
+        text=True,
+    )
+    dirty = bool(status_proc.stdout.strip()) if status_proc.returncode == 0 else None
+    return {"local_src": str(src), "source_rev": rev_proc.stdout.strip(), "dirty": dirty}
+
+
+def validate_report(report_path: Path, expected_run_id: str | None = None) -> tuple[bool, str | None]:
+    if not report_path.is_file():
+        return False, f"missing report.json at {report_path}"
+    try:
+        data = json.loads(report_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        return False, f"invalid report.json: {exc}"
+    if not isinstance(data, dict):
+        return False, "report.json must contain a JSON object"
+    if "passed" in data and data["passed"] is not True:
+        return False, f"report.json reported passed={data['passed']!r}"
+    if expected_run_id and "run_id" in data and data["run_id"] != expected_run_id:
+        return False, f"report.json run_id={data['run_id']!r} does not match expected {expected_run_id!r}"
+    return True, None
+
+
+def create_machine(instance: str, name: str, memory_mib: int | None, context: str) -> str:
+    short_name = short_machine_name(name)
+    create_cmd = [
+        "sw",
+        "machine",
+        "create",
+        short_name,
+        "--instance",
+        instance,
+        "--no-credentials",
+    ]
+    if memory_mib:
+        create_cmd.extend(["--memory-mib", str(memory_mib)])
+    run_cmd(create_cmd, context=context)
+    return machine_ref(instance, short_name)
+
+
+def provision_machine(
+    *,
+    ref: str,
+    apps: list[str],
+    cua_version: str,
+    install_swd: bool,
+    swd_bin: str | None,
+    local_src: str | None,
+    rust_toolchain: str,
+    context: str,
+    features: str | None = None,
+    remote_home: str | None = None,
+) -> str:
+    if local_src and len(apps) != 1:
+        raise SystemExit("--local-src requires a single --app target")
+
+    home = remote_home or detect_remote_home(ref, context=context)
+    if local_src:
         app = apps[0]
-        src = Path(args.local_src).resolve()
+        src = Path(local_src).resolve()
         run_cmd(
             [
                 "sw",
@@ -503,38 +610,63 @@ def cmd_up(args: argparse.Namespace) -> int:
                 "sync",
                 ref,
                 str(src),
-                f"/home/user/{app}",
+                f"{home}/{app}",
                 "--exclude",
                 "target",
                 "--exclude",
                 ".git",
             ],
-            context=args.context,
+            context=context,
         )
 
     swd_uploaded = False
-    if args.install_swd:
-        local_swd = Path(args.swd_bin).expanduser() if args.swd_bin else DEFAULT_LOCAL_SWD
+    if install_swd:
+        local_swd = Path(swd_bin).expanduser() if swd_bin else DEFAULT_LOCAL_SWD
         if local_swd.is_file():
             run_cmd(
-                ["sw", "fs", "write", ref, "/home/user/.local/bin/swd", "--from", str(local_swd), "--mode", "0755"],
-                context=args.context,
+                ["sw", "fs", "write", ref, f"{home}/.local/bin/swd", "--from", str(local_swd), "--mode", "0755"],
+                context=context,
             )
             swd_uploaded = True
 
     setup_script = build_up_script(
         apps=apps,
+        cua_version=cua_version,
+        install_swd=install_swd,
+        from_local=bool(local_src),
+        rust_toolchain=rust_toolchain,
+        swd_uploaded=swd_uploaded,
+        features=features,
+    )
+    run_cmd(["sw", "fs", "run", ref, "--", "bash", "-c", setup_script], context=context)
+    run_cmd(
+        ["sw", "fs", "write", ref, f"{home}/cua-qa/cua_qa.py", "--mode", "0755"],
+        context=context,
+        input_text=GUEST_HELPER_PY,
+    )
+    return home
+
+
+def cmd_up(args: argparse.Namespace) -> int:
+    apps = list(APP_REPOS.keys()) if args.app == "both" else [args.app]
+    if args.local_src and len(apps) != 1:
+        raise SystemExit("--local-src requires a single --app target")
+
+    if args.reuse:
+        ref = machine_ref(args.instance, args.machine)
+    else:
+        ref = create_machine(args.instance, args.machine, args.memory_mib, args.context)
+
+    provision_machine(
+        ref=ref,
+        apps=apps,
         cua_version=args.cua_driver_version,
         install_swd=args.install_swd,
-        from_local=bool(args.local_src),
+        swd_bin=args.swd_bin,
+        local_src=args.local_src,
         rust_toolchain=args.rust_toolchain,
-        swd_uploaded=swd_uploaded,
-    )
-    run_cmd(["sw", "fs", "run", ref, "--", "bash", "-c", setup_script], context=args.context)
-    run_cmd(
-        ["sw", "fs", "write", ref, "/home/user/cua-qa/cua_qa.py", "--mode", "0755"],
         context=args.context,
-        input_text=GUEST_HELPER_PY,
+        features=getattr(args, "features", None),
     )
     print(f"READY {ref} apps={','.join(apps)}")
     return 0
@@ -542,9 +674,11 @@ def cmd_up(args: argparse.Namespace) -> int:
 
 def cmd_run(args: argparse.Namespace) -> int:
     ref = machine_ref(args.instance, args.machine)
+    remote_home = getattr(args, "remote_home", None) or detect_remote_home(ref, context=args.context)
     script_path = Path(args.script).resolve()
-    remote_script = f"/home/user/cua-qa/{script_path.name}"
-    remote_out = args.remote_out or "/home/user/cua-qa/out"
+    remote_script = f"{remote_home}/cua-qa/{script_path.name}"
+    remote_out = args.remote_out or f"{remote_home}/cua-qa/out"
+    run_id = getattr(args, "run_id", None) or ""
 
     run_cmd(
         ["sw", "fs", "write", ref, remote_script, "--from", str(script_path), "--mode", "0755"],
@@ -560,6 +694,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         screen=args.screen,
         timeout=args.timeout,
         with_swd=bool(args.with_swd),
+        run_id=run_id,
     )
     run_rc = 0
     try:
@@ -593,70 +728,166 @@ def default_smoke_script(app: str, local_src: str | None) -> Path:
     raise SystemExit(f"Could not find scripts/boat-qa-smoke.py for {app}; pass --script explicitly")
 
 
+def _install_termination_handlers() -> dict[int, Any]:
+    if threading.current_thread() is not threading.main_thread():
+        return {}
+    previous: dict[int, Any] = {}
+
+    def _handle(signum: int, _frame: Any) -> None:
+        raise _Terminated(128 + signum)
+
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        previous[sig] = signal.getsignal(sig)
+        signal.signal(sig, _handle)
+    return previous
+
+
+def _restore_signal_handlers(previous: dict[int, Any]) -> None:
+    for sig, handler in previous.items():
+        signal.signal(sig, handler)
+
+
 def cmd_smoke(args: argparse.Namespace) -> int:
-    """One-shot agent-safe QA run: up -> run -> pull (even on failure) -> destroy."""
+    """One-shot agent-safe QA run: create -> provision -> run -> pull -> verify -> destroy."""
+    if args.machine and "/" in args.machine:
+        raise SystemExit(
+            f"--machine must be an unqualified name without '/' in smoke mode (got {args.machine!r}); "
+            "use --instance to choose the provider"
+        )
     prefix = "qa-sw" if args.app == "somewhere-desktop" else "qa-pi"
     machine = args.machine or f"{prefix}-{os.getpid()}-{int(time.time()) % 10000}"
+    ref = machine_ref(args.instance, machine)
     script_path = Path(args.script).resolve() if args.script else default_smoke_script(args.app, args.local_src)
     with_swd = (args.app == "somewhere-desktop") and not args.no_swd
-    out_dir = Path(args.out or f"/tmp/{args.app}-qa").resolve()
+    run_id = new_run_id()
+    if args.out:
+        out_dir = Path(args.out).resolve()
+        out_dir.mkdir(parents=True, exist_ok=True)
+    else:
+        out_dir = Path(tempfile.mkdtemp(prefix=f"{args.app}-qa-")).resolve()
 
-    up_args = argparse.Namespace(
-        context=args.context,
-        instance=args.instance,
-        machine=machine,
-        app=args.app,
-        cua_driver_version=args.cua_driver_version,
-        rust_toolchain=args.rust_toolchain,
-        install_swd=with_swd,
-        swd_bin=args.swd_bin,
-        local_src=args.local_src,
-        memory_mib=args.memory_mib,
-        reuse=False,
-    )
-    run_args = argparse.Namespace(
-        context=args.context,
-        instance=args.instance,
-        machine=machine,
-        app=args.app,
-        script=str(script_path),
-        out=str(out_dir),
-        remote_out="/home/user/cua-qa/out",
-        screen=args.screen,
-        timeout=args.timeout,
-        with_swd=with_swd,
-    )
+    source_meta = collect_source_meta(args.local_src)
+    started_at = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    report_path = out_dir / "report.json"
+    meta_path = out_dir / "meta.json"
+    features = getattr(args, "features", None)
+
     down_args = argparse.Namespace(
         context=args.context,
         instance=args.instance,
-        machine=machine,
+        machine=ref,
     )
 
     rc = 1
+    run_rc: int | None = None
+    report_ok = False
+    report_error: str | None = None
     created = False
     destroyed = False
+    destroy_error: str | None = None
+    should_destroy = False
+    prev_handlers = _install_termination_handlers()
+
     try:
-        cmd_up(up_args)
+        created_ref = create_machine(args.instance, machine, args.memory_mib, args.context)
+        ref = created_ref
+        down_args.machine = ref
         created = True
-        rc = cmd_run(run_args)
+
+        remote_home = provision_machine(
+            ref=ref,
+            apps=[args.app],
+            cua_version=args.cua_driver_version,
+            install_swd=with_swd,
+            swd_bin=args.swd_bin,
+            local_src=args.local_src,
+            rust_toolchain=args.rust_toolchain,
+            context=args.context,
+            features=features,
+        )
+
+        run_args = argparse.Namespace(
+            context=args.context,
+            instance=args.instance,
+            machine=ref,
+            app=args.app,
+            script=str(script_path),
+            out=str(out_dir),
+            remote_out=f"{remote_home}/cua-qa/out",
+            remote_home=remote_home,
+            run_id=run_id,
+            screen=args.screen,
+            timeout=args.timeout,
+            with_swd=with_swd,
+        )
+        run_rc = cmd_run(run_args)
+        rc = run_rc
+    except subprocess.CalledProcessError as exc:
+        rc = int(exc.returncode or 1)
+    except _Terminated as exc:
+        rc = int(exc.code) if isinstance(exc.code, int) else 143
+    except KeyboardInterrupt:
+        rc = 130
     finally:
         should_destroy = created and (rc == 0 or not args.keep_on_failure)
         if should_destroy:
             try:
                 cmd_down(down_args)
                 destroyed = True
-            except subprocess.CalledProcessError:
+            except Exception as exc:
                 destroyed = False
+                destroy_error = str(exc)
+        _restore_signal_handlers(prev_handlers)
 
-    summary = {
-        "passed": rc == 0,
+    if run_rc == 0:
+        report_ok, report_error = validate_report(report_path, expected_run_id=run_id)
+    elif report_path.is_file():
+        report_ok, report_error = validate_report(report_path, expected_run_id=run_id)
+
+    run_passed = (run_rc == 0) and report_ok
+    if run_rc == 0 and not report_ok and rc == 0:
+        rc = 1
+    if should_destroy and not destroyed and rc == 0:
+        rc = 1
+    passed = run_passed and (destroyed if should_destroy else True)
+
+    finished_at = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    meta = {
+        "run_id": run_id,
         "app": args.app,
         "instance": args.instance,
-        "machine": machine_ref(args.instance, machine),
+        "machine": ref,
+        "features": features,
+        "script": str(script_path),
+        **source_meta,
+        "started_at": started_at,
+        "finished_at": finished_at,
+        "run_rc": run_rc,
+        "run_passed": run_passed,
+        "report_valid": report_ok,
+        "report_error": report_error,
+        "destroyed": destroyed,
+        "destroy_error": destroy_error,
+        "passed": passed,
+    }
+    meta_path.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+
+    summary: dict[str, Any] = {
+        "passed": passed,
+        "run_passed": run_passed,
+        "run_id": run_id,
+        "app": args.app,
+        "instance": args.instance,
+        "machine": ref,
         "out": str(out_dir),
-        "report": str(out_dir / "report.json"),
+        "report": str(report_path),
+        "meta": str(meta_path),
         "destroyed": destroyed,
     }
+    if report_error:
+        summary["report_error"] = report_error
+    if destroy_error:
+        summary["destroy_error"] = destroy_error
     print(json.dumps(summary))
     return rc
 
@@ -705,6 +936,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_up.add_argument("--swd-bin", help="Local linux-amd64 swd binary to upload when --install-swd is set")
     p_up.add_argument("--local-src", help="Sync a local checkout instead of cloning from GitHub")
     p_up.add_argument("--memory-mib", type=int, help="Optional memory override in MiB")
+    p_up.add_argument("--features", help="Optional Cargo features passed to cargo build --features (e.g. plugged-in-live)")
     p_up.add_argument("--reuse", action="store_true", help="Reuse an already created sandbox")
     p_up.set_defaults(func=cmd_up)
 
@@ -715,7 +947,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--app", choices=["somewhere-desktop", "plugged-in-desktop"], required=True)
     p_run.add_argument("--script", required=True, help="Local Python or shell QA script to run")
     p_run.add_argument("--out", help="Local directory to pull artifacts into (pulled even on failure)")
-    p_run.add_argument("--remote-out", default="/home/user/cua-qa/out")
+    p_run.add_argument("--remote-out", help="Remote output directory (defaults to <remote $HOME>/cua-qa/out)")
     p_run.add_argument("--screen", default=DEFAULT_SCREEN, help="Xvfb screen geometry (default: 1440x900x24)")
     p_run.add_argument("--timeout", type=int, default=180, help="Timeout in seconds (default: 180)")
     p_run.add_argument("--with-swd", action="store_true", help="Start a live swd daemon inside the sandbox")
@@ -728,12 +960,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_smoke.add_argument("--app", choices=["somewhere-desktop", "plugged-in-desktop"], required=True)
     p_smoke.add_argument("--instance", default=argparse.SUPPRESS, help="Somewhere compute provider instance (default: boat)")
     p_smoke.add_argument("--context", default=argparse.SUPPRESS, help="Somewhere context (default: default)")
-    p_smoke.add_argument("--machine", help="Optional sandbox name (auto-generated if omitted)")
+    p_smoke.add_argument("--machine", help="Optional unqualified sandbox name without '/' (auto-generated if omitted)")
     p_smoke.add_argument("--local-src", help="Local desktop checkout to sync (recommended for uncommitted edits)")
     p_smoke.add_argument("--script", help="QA script path (defaults to <repo>/scripts/boat-qa-smoke.py)")
-    p_smoke.add_argument("--out", help="Local directory for pulled screenshots and report.json")
+    p_smoke.add_argument("--out", help="Local directory for pulled artifacts (unique temp dir created if omitted)")
     p_smoke.add_argument("--cua-driver-version", default=DEFAULT_CUA_DRIVER_VERSION)
     p_smoke.add_argument("--rust-toolchain", default=DEFAULT_RUST_TOOLCHAIN)
+    p_smoke.add_argument("--features", help="Optional Cargo features passed to cargo build --features (e.g. plugged-in-live)")
     p_smoke.add_argument("--swd-bin", help="Local linux-amd64 swd binary to upload when running somewhere-desktop")
     p_smoke.add_argument("--no-swd", action="store_true", help="Skip installing/starting swd inside the sandbox")
     p_smoke.add_argument("--memory-mib", type=int, help="Optional memory override in MiB")
