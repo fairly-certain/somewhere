@@ -868,7 +868,7 @@ esac
     std::fs::create_dir_all(&zslot_dir).expect("mkdir zslot");
     std::fs::write(
         zslot_dir.join("state.json"),
-        serde_json::to_vec(&json!({
+        serde_json::to_vec_pretty(&json!({
             "invocation_id": "inv_z_1",
             "launch_key": "lkey_z",
             "request_id": "req_z",
@@ -910,6 +910,12 @@ esac
         TerminalKind::Succeeded,
         "err={:?}",
         zstop.error
+    );
+    assert_eq!(
+        zstop.output["outcome"],
+        json!("already_stopped"),
+        "entry-zombie handle must parse cleanly and run stop_owned: {:?}",
+        zstop.output
     );
     let kill_alive = Command::new("kill")
         .args(["-0", &zpid.to_string()])
