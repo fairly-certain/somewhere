@@ -4,6 +4,7 @@ Sync a local directory tree incrementally into a running machine using CAS chunk
 
 - Effect: non_replayable; holds a workspace Lease.
 - Use when: Syncing a local working tree into a workspace while skipping unchanged files and refusing blind overwrites.
+- Prerequisite, running machine.
 - Arguments:
   - `local_root` string, required: Absolute host directory path without parent traversal.
   - `machine` string, required: Target machine identifier (provider/name).

@@ -34,6 +34,10 @@ pub(crate) fn describe_transfer_plan() -> Described {
         "Negotiate a verified file transfer route and chunking plan for a machine.",
         "Checking which transfer tier, chunk ceiling, and network boundary a machine supports before moving bytes.",
     )
+    .prerequisite(
+        "machine listed",
+        Some("Read sw://views/machines to confirm the target machine and provider instance."),
+    )
     .arguments(&[
         ("machine", "Target machine identifier (provider/name)."),
         ("instance", "Optional provider instance ID."),
@@ -54,6 +58,10 @@ pub(crate) fn describe_transfer_resume() -> Described {
     Described::new(
         "Verify and resume a generation-bound transfer against a running machine.",
         "Checking whether a prior interrupted transfer already committed on the same machine Generation.",
+    )
+    .prerequisite(
+        "running machine",
+        Some("The target machine must still be running on expected_generation."),
     )
     .arguments(&[
         ("transfer_id", "Identifier of the prior transfer attempt to reconcile."),
@@ -90,6 +98,10 @@ impl Verb for TransferRun {
         Described::new(
             "Stream a verified file upload or download against a running machine and record its metadata receipt.",
             "Moving files to or from a running machine through its negotiated FileTransfer channel without storing file bytes in SQLite.",
+        )
+        .prerequisite(
+            "running machine",
+            Some("The target machine must be running with a FileTransfer channel."),
         )
         .arguments(&[
             ("machine", "Target machine identifier (provider/name)."),

@@ -284,6 +284,7 @@ impl Verb for SyncPlan {
             "Plan an incremental content-addressed tree sync against a running machine without writing bytes.",
             "Checking which files, chunks, deletes, and conflicts a workspace.sync.v1 call would apply.",
         )
+        .prerequisite("running machine", None)
         .arguments(SYNC_ARGS)
         .example(json!({
             "machine": "local/vm-1",
@@ -432,6 +433,7 @@ impl Verb for SyncRun {
             "Sync a local directory tree incrementally into a running machine using CAS chunks and conflict checks.",
             "Syncing a local working tree into a workspace while skipping unchanged files and refusing blind overwrites.",
         )
+        .prerequisite("running machine", None)
         .arguments(SYNC_ARGS)
         .example(json!({
             "machine": "local/vm-1",

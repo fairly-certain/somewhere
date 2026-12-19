@@ -4,6 +4,7 @@ Negotiate a verified file transfer route and chunking plan for a machine.
 
 - Effect: repeatable_read.
 - Use when: Checking which transfer tier, chunk ceiling, and network boundary a machine supports before moving bytes.
+- Prerequisite, machine listed: Read `sw mcp read machines` to confirm the target machine and provider instance.
 - Arguments:
   - `direction` string, required: Transfer direction: upload or download.
   - `machine` string, required: Target machine identifier (provider/name).

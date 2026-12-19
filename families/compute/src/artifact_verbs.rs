@@ -121,6 +121,10 @@ impl Verb for PublishArtifact {
             "Stream a regular file from a running machine into durable private artefact storage.",
             "Publishing a build or test output as a reusable, Context-scoped artefact without storing payload bytes in SQLite.",
         )
+        .prerequisite(
+            "running machine",
+            Some("The source machine must be running with a FileTransfer channel."),
+        )
         .arguments(&[
             ("instance", "Provider instance ID hosting the machine."),
             ("machine", "Target machine name within the instance."),
@@ -258,6 +262,10 @@ impl Verb for MaterializeArtifact {
         Described::new(
             "Verify and stream a Context-owned artefact into a running target machine.",
             "Materialising a previously published artefact into another machine via its FileTransfer channel.",
+        )
+        .prerequisite(
+            "published artefact",
+            Some("Read sw://views/artifacts and ensure the target machine is running."),
         )
         .arguments(&[
             ("artifact_id", "Identifier of the published Context-owned artefact."),
@@ -473,6 +481,10 @@ impl Verb for RetireArtifact {
         Described::new(
             "Retire and unlink a Context-owned artefact from durable storage.",
             "Reclaiming artefact storage once downstream consumers no longer need it.",
+        )
+        .prerequisite(
+            "published artefact",
+            Some("Read sw://views/artifacts for the artefact identifier."),
         )
         .arguments(&[(
             "artifact_id",

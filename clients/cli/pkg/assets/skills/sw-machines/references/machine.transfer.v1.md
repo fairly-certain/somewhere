@@ -4,6 +4,7 @@ Stream a verified file upload or download against a running machine and record i
 
 - Effect: idempotent_write.
 - Use when: Moving files to or from a running machine through its negotiated FileTransfer channel without storing file bytes in SQLite.
+- Prerequisite, running machine: The target machine must be running with a FileTransfer channel.
 - Arguments:
   - `direction` string, required: Transfer direction: upload or download.
   - `local_path` string, required: Absolute host file path without parent traversal.

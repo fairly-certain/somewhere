@@ -4,6 +4,7 @@ Plan an incremental content-addressed tree sync against a running machine withou
 
 - Effect: repeatable_read.
 - Use when: Checking which files, chunks, deletes, and conflicts a workspace.sync.v1 call would apply.
+- Prerequisite, running machine.
 - Arguments:
   - `local_root` string, required: Absolute host directory path without parent traversal.
   - `machine` string, required: Target machine identifier (provider/name).

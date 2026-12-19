@@ -4,6 +4,7 @@ Verify and resume a generation-bound transfer against a running machine.
 
 - Effect: idempotent_write.
 - Use when: Checking whether a prior interrupted transfer already committed on the same machine Generation.
+- Prerequisite, running machine: The target machine must still be running on expected_generation.
 - Arguments:
   - `expected_generation` integer, required: Machine Generation observed when the transfer started.
   - `expected_sha256` string, required: Expected lowercase 64-hex SHA-256 digest.
