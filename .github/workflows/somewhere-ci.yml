@@ -445,7 +445,7 @@ jobs:
       - name: Install Linux build tools
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends mold zsh shellcheck
+          sudo apt-get install -y --no-install-recommends mold zsh
           command -v uvx >/dev/null || pipx install uv
       - uses: actions/checkout@v6
         with:
