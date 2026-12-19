@@ -118,6 +118,9 @@ func TestFindHostOpenVPNOrderAndCleanStaticPreference(t *testing.T) {
 	t.Parallel()
 
 	tmp := t.TempDir()
+	if resolved, err := filepath.EvalSymlinks(tmp); err == nil {
+		tmp = resolved
+	}
 	binDir := filepath.Join(tmp, "bin")
 	homeDir := filepath.Join(tmp, "home")
 	if err := os.MkdirAll(binDir, 0o755); err != nil {
@@ -279,6 +282,9 @@ func TestMultiVPNInstallPinnedOpenVPNProvenanceAndSingleFD(t *testing.T) {
 	t.Parallel()
 
 	tmp := t.TempDir()
+	if resolved, err := filepath.EvalSymlinks(tmp); err == nil {
+		tmp = resolved
+	}
 	userBytes := []byte("#!/bin/sh\n# bundled static openvpn payload v1\nexit 0\n")
 	userSum := sha256.Sum256(userBytes)
 	userSHA := hex.EncodeToString(userSum[:])
