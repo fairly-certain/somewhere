@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -119,7 +120,8 @@ func TestTicketDatabaseMigratesOnlyWhenBaseHeadsMoved(t *testing.T) {
 				t.Fatal(err)
 			}
 			writeTestAsset(t, filepath.Join(root, ".local", "bin", "forge"), "#!/bin/sh\nexit 0\n")
-			writeTestAsset(t, filepath.Join(stack, "workload-db.sh"), "#!/bin/sh\nprintf '%s %s' \"$SOMEWHERE_DB_MIGRATE\" \"$2\" > \"$HOME/migrate\"\n")
+			migrateOut := filepath.Join(root, "migrate")
+			writeTestAsset(t, filepath.Join(stack, "workload-db.sh"), "#!/bin/sh\nprintf '%s %s' \"$SOMEWHERE_DB_MIGRATE\" \"$2\" > "+strconv.Quote(migrateOut)+"\n")
 			command := exec.Command("bash", "-c", `source "$1"
 log() { :; }
 fail() { echo "FAILED $*"; exit 90; }

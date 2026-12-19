@@ -975,7 +975,7 @@ log "validating database"
 if [ "$DB_SETUP_MODE" = defer ]; then
   echo '   local database initialisation deferred until credentialed provisioning'
 elif [ -x "$STACK_DIR/workload-db.sh" ]; then
-  if ! bash -lc "\"\$HOME/stack/workload-db.sh\" provision --$DB_SETUP_MODE"; then
+  if ! bash -lc '"$1" provision "--$2"' _ "$STACK_DIR/workload-db.sh" "$DB_SETUP_MODE"; then
     fail "local database setup"
   fi
 fi
@@ -1018,7 +1018,7 @@ if [ "$DB_SETUP_MODE" = refresh ] || primary_repo_moved; then
 else
   echo '   primary repository is on its base head; the base slice is already migrated'
 fi
-if ! SOMEWHERE_DB_MIGRATE=$migrate bash -lc "\"\$HOME/stack/workload-db.sh\" provision --$DB_SETUP_MODE"; then
+if ! SOMEWHERE_DB_MIGRATE=$migrate bash -lc '"$1" provision "--$2"' _ "$STACK_DIR/workload-db.sh" "$DB_SETUP_MODE"; then
   fail "local database setup"
 fi
 }
