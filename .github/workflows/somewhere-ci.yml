@@ -167,6 +167,21 @@ jobs:
       - uses: dtolnay/rust-toolchain@d5e4d57b030548f435d0befec15ff413a2c60eff # 1.100.0
         with:
           toolchain: "1.100.0"
+      - uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
+        with:
+          version: "2.4.0"
+      - name: Enable mbx Cargo shim
+        shell: bash
+        run: |
+          set -euo pipefail
+          mbx setup
+          if [[ "${RUNNER_OS}" == "macOS" ]]; then
+            shim_dir="${HOME}/Library/Application Support/mbx/bin"
+          else
+            shim_dir="${XDG_DATA_HOME:-${HOME}/.local/share}/mbx/bin"
+          fi
+          test -x "${shim_dir}/cargo"
+          echo "${shim_dir}" >> "${GITHUB_PATH}"
       - name: TypeScript provider tests on macOS
         # The SDK exercises four process-group timeout paths in a single test.
         if: runner.os == 'macOS'
@@ -200,6 +215,7 @@ jobs:
       - name: Release build of swd
         if: github.event_name == 'push' || inputs.release_build
         env:
+          MBX_DISABLE: "1"
           SOMEWHERE_CODESIGN_IDENTITY: ${{ runner.os == 'macOS' && vars.SOMEWHERE_CODESIGN_IDENTITY || '' }}
         run: make swd-dist
       - name: Smoke test
@@ -242,6 +258,17 @@ jobs:
         with:
           toolchain: "1.100.0"
           components: rustfmt, clippy
+      - uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
+        with:
+          version: "2.4.0"
+      - name: Enable mbx Cargo shim
+        shell: bash
+        run: |
+          set -euo pipefail
+          mbx setup
+          shim_dir="${XDG_DATA_HOME:-${HOME}/.local/share}/mbx/bin"
+          test -x "${shim_dir}/cargo"
+          echo "${shim_dir}" >> "${GITHUB_PATH}"
       - uses: actions/setup-node@v6
         with:
           node-version: 24
@@ -291,6 +318,17 @@ jobs:
         with:
           toolchain: "1.100.0"
           components: rustfmt, clippy
+      - uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
+        with:
+          version: "2.4.0"
+      - name: Enable mbx Cargo shim
+        shell: bash
+        run: |
+          set -euo pipefail
+          mbx setup
+          shim_dir="${XDG_DATA_HOME:-${HOME}/.local/share}/mbx/bin"
+          test -x "${shim_dir}/cargo"
+          echo "${shim_dir}" >> "${GITHUB_PATH}"
       - name: Rust client core
         run: make client-core
 
@@ -315,6 +353,17 @@ jobs:
           toolchain: "1.100.0"
           components: rustfmt, clippy
           targets: x86_64-unknown-linux-musl
+      - uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
+        with:
+          version: "2.4.0"
+      - name: Enable mbx Cargo shim
+        shell: bash
+        run: |
+          set -euo pipefail
+          mbx setup
+          shim_dir="${XDG_DATA_HOME:-${HOME}/.local/share}/mbx/bin"
+          test -x "${shim_dir}/cargo"
+          echo "${shim_dir}" >> "${GITHUB_PATH}"
       - uses: actions/setup-go@v7
         with:
           go-version-file: clients/cli/go.mod
@@ -352,6 +401,17 @@ jobs:
       - uses: dtolnay/rust-toolchain@d5e4d57b030548f435d0befec15ff413a2c60eff # 1.100.0
         with:
           toolchain: "1.100.0"
+      - uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
+        with:
+          version: "2.4.0"
+      - name: Enable mbx Cargo shim
+        shell: bash
+        run: |
+          set -euo pipefail
+          mbx setup
+          shim_dir="${XDG_DATA_HOME:-${HOME}/.local/share}/mbx/bin"
+          test -x "${shim_dir}/cargo"
+          echo "${shim_dir}" >> "${GITHUB_PATH}"
       - name: Quick P7 measurements
         run: make p7-quick
       - name: Scripted agent evaluation
