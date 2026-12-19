@@ -35,9 +35,14 @@ func TestEnvDiffRunsStarterBlueprintWithJSONOutput(t *testing.T) {
 		t.Skipf("bun not available: %v", err)
 	}
 	// Resolve starter.env.ts relative to repo root (cli/internal/cli -> ../../..).
-	starter := filepath.Join("..", "..", "..", "..", "blueprints", "starter.env.ts")
+	repoRoot := filepath.Join("..", "..", "..", "..")
+	starter := filepath.Join(repoRoot, "blueprints", "starter.env.ts")
 	if _, err := os.Stat(starter); err != nil {
 		t.Skipf("starter blueprint not found at %s: %v", starter, err)
+	}
+	clientPkg := filepath.Join(repoRoot, "node_modules", "@somewhere", "client")
+	if _, err := os.Stat(clientPkg); err != nil {
+		t.Skipf("workspace JS dependencies not installed at %s: %v", clientPkg, err)
 	}
 
 	stateDir := t.TempDir()
