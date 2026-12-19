@@ -1,6 +1,6 @@
 module github.com/fairly-certain/somewhere/runtime
 
-go 1.27.4
+go 1.27.5
 
 require (
 	charm.land/bubbles/v2 v2.2.1 // indirect
@@ -91,8 +91,8 @@ require (
 	github.com/quasilyte/go-ruleguard/dsl v0.3.23
 	github.com/spf13/cobra v1.10.2
 	github.com/tailscale/wireguard-go v0.0.0-20261204003109-5d2f71d36889
-	golang.org/x/crypto v0.59.0
-	golang.org/x/net v0.62.0
+	golang.org/x/crypto v0.60.0
+	golang.org/x/net v0.64.0
 	golang.org/x/sys v0.50.0
 	golang.org/x/term v0.48.0
 	gopkg.in/yaml.v3 v3.0.1
