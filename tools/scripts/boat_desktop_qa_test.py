@@ -34,9 +34,26 @@ class BoatDesktopQaTests(unittest.TestCase):
         self.assertIn("DO_NOT_TRACK=1", script)
         self.assertIn("CUA_TELEMETRY_ENABLED=false", script)
         self.assertIn("CUA_DRIVER_RS_VERSION=0.76.8", script)
+        self.assertIn("openbox xdotool", script)
+        self.assertIn("RUSTUP_TOOLCHAIN=1.100.0", script)
         self.assertNotIn("cua-perception", script)
         self.assertIn("cargo build --bin somewhere-desktop", script)
         self.assertIn("cargo build --bin plugged-in-desktop", script)
+
+    def test_run_script_launches_openbox_swd_foreground_and_unmounts_portal(self) -> None:
+        script = self.mod.build_run_script(
+            app="somewhere-desktop",
+            remote_script="/home/user/cua-qa/test.py",
+            remote_out="/home/user/cua-qa/out",
+            runner="python3",
+            screen="1440x900x24",
+            timeout=120,
+            with_swd=True,
+        )
+        self.assertIn("openbox --config-file", script)
+        self.assertIn("--foreground --socket", script)
+        self.assertIn("ERROR: --with-swd requested", script)
+        self.assertIn('fusermount -u "$root/doc"', script)
 
     def test_machine_ref_helpers(self) -> None:
         self.assertEqual(self.mod.machine_ref("boat", "qa-1"), "boat/qa-1")

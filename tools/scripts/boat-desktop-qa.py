@@ -17,9 +17,11 @@ from pathlib import Path
 from typing import Any
 
 DEFAULT_CUA_DRIVER_VERSION = "0.76.8"
+DEFAULT_RUST_TOOLCHAIN = "1.100.0"
 DEFAULT_CONTEXT = "default"
 DEFAULT_INSTANCE = "boat"
 DEFAULT_SCREEN = "1440x900x24"
+DEFAULT_LOCAL_SWD = Path.home() / ".local/share/somewhere/current/linux-amd64/swd"
 
 APP_REPOS = {
     "somewhere-desktop": "https://github.com/fairly-certain/somewhere-desktop.git",
@@ -311,18 +313,20 @@ def build_up_script(
     cua_version: str,
     install_swd: bool,
     from_local: bool,
+    rust_toolchain: str = DEFAULT_RUST_TOOLCHAIN,
+    swd_uploaded: bool = False,
 ) -> str:
     lines = [
         "set -euo pipefail",
         "sudo apt-get update -qq",
         (
             "sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "
-            "xvfb xauth at-spi2-core zenity "
+            "xvfb xauth at-spi2-core zenity openbox xdotool "
             "libpipewire-0.3-dev libxkbcommon-dev libwayland-dev libx11-dev libfontconfig1-dev "
             "libvulkan1 libx11-6 libx11-xcb1 libxcb1 libxcursor1 libxi6 libxrandr2 "
             "libxkbcommon0 libxkbcommon-x11-0 libfontconfig1"
         ),
-        'mkdir -p "$HOME/cua-qa/bin" "$HOME/cua-qa/home"',
+        'mkdir -p "$HOME/cua-qa/bin" "$HOME/cua-qa/home" "$HOME/.local/bin"',
         (
             f'DO_NOT_TRACK=1 CUA_TELEMETRY_ENABLED=false '
             f'CUA_DRIVER_RS_HOME="$HOME/cua-qa/home" '
@@ -338,16 +342,21 @@ def build_up_script(
         'rm -rf "$HOME/.cua-driver"',
     ]
 
-    if install_swd:
+    if install_swd and not swd_uploaded:
         lines.extend(
             [
                 'if ! command -v swd >/dev/null 2>&1 && [ ! -x "$HOME/.local/bin/swd" ]; then',
                 '  installer="$(mktemp)"',
                 '  curl -fsSL https://raw.githubusercontent.com/fairly-certain/somewhere/main/tools/scripts/install-somewhere.sh -o "$installer"',
-                '  sh "$installer" --yes || sh "$installer" || true',
+                '  sh "$installer" --yes || sh "$installer"',
                 '  rm -f "$installer"',
                 "fi",
             ]
+        )
+
+    if install_swd:
+        lines.append(
+            'command -v swd >/dev/null 2>&1 || [ -x "$HOME/.local/bin/swd" ] || { echo "swd not installed" >&2; exit 1; }'
         )
 
     for app in apps:
@@ -363,11 +372,96 @@ def build_up_script(
             [
                 f'cd "$HOME/{app}"',
                 f'echo "=== building {app} ($(git rev-parse --short HEAD 2>/dev/null || echo local)) ==="',
-                f"cargo build --bin {shlex.quote(app)}",
+                (
+                    f'if [ ! -f rust-toolchain.toml ] && [ -x /usr/local/cargo/bin/rustup ]; then '
+                    f'RUSTUP_HOME=/usr/local/rustup CARGO_HOME=/usr/local/cargo '
+                    f'/usr/local/cargo/bin/rustup toolchain list | grep -q "^{shlex.quote(rust_toolchain)}" || '
+                    f'RUSTUP_HOME=/usr/local/rustup CARGO_HOME=/usr/local/cargo '
+                    f'/usr/local/cargo/bin/rustup toolchain install {shlex.quote(rust_toolchain)} --profile minimal || true; '
+                    f'RUSTUP_TOOLCHAIN={shlex.quote(rust_toolchain)} /usr/local/cargo/bin/cargo build --bin {shlex.quote(app)}; '
+                    f'else cargo build --bin {shlex.quote(app)}; fi'
+                ),
                 f'ls -lh "target/debug/{app}"',
             ]
         )
     return "\n".join(lines) + "\n"
+
+
+def build_run_script(
+    *,
+    app: str,
+    remote_script: str,
+    remote_out: str,
+    runner: str,
+    screen: str,
+    timeout: int,
+    with_swd: bool,
+) -> str:
+    with_swd_flag = "1" if with_swd else "0"
+    return f"""set -euo pipefail
+rm -rf {shlex.quote(remote_out)} && mkdir -p {shlex.quote(remote_out)}
+root=$(mktemp -d)
+SW_SOCK="$root/no-swd.sock"
+SWD_PID=""
+cleanup_all() {{
+  [ -n "$SWD_PID" ] && kill "$SWD_PID" 2>/dev/null || true
+  fusermount -u "$root/doc" 2>/dev/null || true
+  rm -rf -- "$root" 2>/dev/null || true
+}}
+trap cleanup_all EXIT
+
+if [ "{with_swd_flag}" = "1" ]; then
+  SWD_BIN="$(command -v swd || echo "$HOME/.local/bin/swd")"
+  if [ ! -x "$SWD_BIN" ]; then
+    echo "ERROR: --with-swd requested but swd is not installed at $SWD_BIN (run 'up --install-swd' first)" >&2
+    exit 1
+  fi
+  SW_SOCK="$root/swd.sock"
+  USER="${{USER:-user}}" HOME="$root" XDG_STATE_HOME="$root/state" XDG_CONFIG_HOME="$root/cfg" XDG_RUNTIME_DIR="$root" \\
+    "$SWD_BIN" --foreground --socket "$SW_SOCK" >"{remote_out}/swd.log" 2>&1 &
+  SWD_PID=$!
+  for _ in $(seq 1 40); do
+    [ -S "$SW_SOCK" ] && break
+    sleep 0.1
+  done
+  if [ ! -S "$SW_SOCK" ]; then
+    echo "ERROR: swd failed to create socket $SW_SOCK" >&2
+    cat "{remote_out}/swd.log" >&2 || true
+    exit 1
+  fi
+fi
+
+mkdir -p "$root/cfg/openbox"
+cat >"$root/cfg/openbox/rc.xml" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<openbox_config xmlns="http://openbox.org/3.4/rc">
+  <applications>
+    <application class="*"><decor>no</decor></application>
+  </applications>
+</openbox_config>
+EOF
+
+env -i USER="${{USER:-user}}" HOME="$root" XDG_RUNTIME_DIR="$root" XDG_CONFIG_HOME="$root/cfg" XDG_STATE_HOME="$root/state" \\
+  PATH="$HOME/cua-qa/bin:$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin" LANG=C.UTF-8 \\
+  PYTHONPATH="$HOME/cua-qa" \\
+  DO_NOT_TRACK=1 CUA_TELEMETRY_ENABLED=false CUA_DRIVER_RS_HOME="$HOME/cua-qa/home" \\
+  CUA_DRIVER_BIN="$HOME/cua-qa/bin/cua-driver" \\
+  DESKTOP_APP_BIN="$HOME/{app}/target/debug/{app}" \\
+  QA_OUT_DIR={shlex.quote(remote_out)} \\
+  SW_SOCKET="$SW_SOCK" SOMEWHERE_SOCKET="$SW_SOCK" \\
+  WINIT_UNIX_BACKEND=x11 VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json \\
+  GDK_BACKEND=x11 GTK_A11Y=atspi GSK_RENDERER=cairo GIO_USE_VFS=local GSETTINGS_BACKEND=memory \\
+  timeout {int(timeout)}s xvfb-run -a -s "-screen 0 {screen}" dbus-run-session -- \\
+  bash -euo pipefail -c '
+    openbox --config-file "$XDG_CONFIG_HOME/openbox/rc.xml" >"$QA_OUT_DIR/openbox.log" 2>&1 &
+    wm_pid=$!
+    "$CUA_DRIVER_BIN" serve --no-overlay >"$QA_OUT_DIR/cua-serve.log" 2>&1 &
+    srv_pid=$!
+    trap "kill $srv_pid $wm_pid 2>/dev/null || true" EXIT
+    sleep 1.0
+    {runner} {shlex.quote(remote_script)}
+  '
+"""
 
 
 def run_cmd(cmd: list[str], *, context: str, input_text: str | None = None) -> None:
@@ -414,11 +508,23 @@ def cmd_up(args: argparse.Namespace) -> int:
             context=args.context,
         )
 
+    swd_uploaded = False
+    if args.install_swd:
+        local_swd = Path(args.swd_bin).expanduser() if args.swd_bin else DEFAULT_LOCAL_SWD
+        if local_swd.is_file():
+            run_cmd(
+                ["sw", "fs", "write", ref, "/home/user/.local/bin/swd", "--from", str(local_swd), "--mode", "0755"],
+                context=args.context,
+            )
+            swd_uploaded = True
+
     setup_script = build_up_script(
         apps=apps,
         cua_version=args.cua_driver_version,
         install_swd=args.install_swd,
         from_local=bool(args.local_src),
+        rust_toolchain=args.rust_toolchain,
+        swd_uploaded=swd_uploaded,
     )
     run_cmd(["sw", "fs", "run", ref, "--", "bash", "-c", setup_script], context=args.context)
     run_cmd(
@@ -442,49 +548,15 @@ def cmd_run(args: argparse.Namespace) -> int:
     )
 
     runner = "python3" if script_path.suffix == ".py" else "bash"
-    with_swd = "1" if args.with_swd else "0"
-    exec_script = f"""set -euo pipefail
-rm -rf {shlex.quote(remote_out)} && mkdir -p {shlex.quote(remote_out)}
-root=$(mktemp -d)
-trap 'rm -rf -- "$root"' EXIT
-
-SW_SOCK="$root/no-swd.sock"
-SWD_PID=""
-if [ "{with_swd}" = "1" ]; then
-  SWD_BIN="$(command -v swd || echo "$HOME/.local/bin/swd")"
-  if [ -x "$SWD_BIN" ]; then
-    SW_SOCK="$root/swd.sock"
-    HOME="$root" XDG_STATE_HOME="$root/state" XDG_CONFIG_HOME="$root/cfg" XDG_RUNTIME_DIR="$root" \
-      "$SWD_BIN" --socket "$SW_SOCK" >"{remote_out}/swd.log" 2>&1 &
-    SWD_PID=$!
-    sleep 1.5
-  fi
-fi
-cleanup_all() {{
-  [ -n "$SWD_PID" ] && kill "$SWD_PID" 2>/dev/null || true
-  rm -rf -- "$root"
-}}
-trap cleanup_all EXIT
-
-env -i HOME="$root" XDG_RUNTIME_DIR="$root" XDG_CONFIG_HOME="$root/cfg" XDG_STATE_HOME="$root/state" \
-  PATH="$HOME/cua-qa/bin:$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin" LANG=C.UTF-8 \
-  PYTHONPATH="$HOME/cua-qa" \
-  DO_NOT_TRACK=1 CUA_TELEMETRY_ENABLED=false CUA_DRIVER_RS_HOME="$HOME/cua-qa/home" \
-  CUA_DRIVER_BIN="$HOME/cua-qa/bin/cua-driver" \
-  DESKTOP_APP_BIN="$HOME/{args.app}/target/debug/{args.app}" \
-  QA_OUT_DIR={shlex.quote(remote_out)} \
-  SW_SOCKET="$SW_SOCK" SOMEWHERE_SOCKET="$SW_SOCK" \
-  WINIT_UNIX_BACKEND=x11 VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json \
-  GDK_BACKEND=x11 GTK_A11Y=atspi GSK_RENDERER=cairo GIO_USE_VFS=local GSETTINGS_BACKEND=memory \
-  timeout {int(args.timeout)}s xvfb-run -a -s "-screen 0 {args.screen}" dbus-run-session -- \
-  bash -euo pipefail -c '
-    "$CUA_DRIVER_BIN" serve --no-overlay >"$QA_OUT_DIR/cua-serve.log" 2>&1 &
-    srv_pid=$!
-    trap "kill $srv_pid 2>/dev/null || true" EXIT
-    sleep 1.0
-    {runner} {shlex.quote(remote_script)}
-  '
-"""
+    exec_script = build_run_script(
+        app=args.app,
+        remote_script=remote_script,
+        remote_out=remote_out,
+        runner=runner,
+        screen=args.screen,
+        timeout=args.timeout,
+        with_swd=bool(args.with_swd),
+    )
     run_cmd(["sw", "fs", "run", ref, "--", "bash", "-c", exec_script], context=args.context)
 
     if args.out:
@@ -531,7 +603,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_up.add_argument("machine", help="Machine name (e.g. qa-sw-1)")
     p_up.add_argument("--app", choices=["somewhere-desktop", "plugged-in-desktop", "both"], default="somewhere-desktop")
     p_up.add_argument("--cua-driver-version", default=DEFAULT_CUA_DRIVER_VERSION)
-    p_up.add_argument("--install-swd", action="store_true", help="Also install swd/sw inside the sandbox")
+    p_up.add_argument("--rust-toolchain", default=DEFAULT_RUST_TOOLCHAIN, help="Fallback Rust toolchain when repo has no rust-toolchain.toml")
+    p_up.add_argument("--install-swd", action="store_true", help="Also install swd inside the sandbox")
+    p_up.add_argument("--swd-bin", help="Local linux-amd64 swd binary to upload when --install-swd is set")
     p_up.add_argument("--local-src", help="Sync a local checkout instead of cloning from GitHub")
     p_up.add_argument("--memory-mib", type=int, help="Optional memory override in MiB")
     p_up.add_argument("--reuse", action="store_true", help="Reuse an already created sandbox")
