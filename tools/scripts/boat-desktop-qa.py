@@ -1,18 +1,22 @@
 #!/usr/bin/env python3
-"""Provision and run live desktop UI QA for Rune apps on Boat sandboxes via MIT cua-driver.
+"""Provision and run live desktop UI QA for Rune apps on Somewhere sandboxes via MIT cua-driver.
 
-Supports both ``somewhere-desktop`` and ``plugged-in-desktop`` without touching host displays,
-user daemons, or credentials. Uses Xvfb + Mesa lavapipe software Vulkan + AT-SPI + standalone
-MIT ``cua-driver`` (no ``cua-perception``, telemetry disabled, ``--no-overlay``).
+Supports both ``somewhere-desktop`` and ``plugged-in-desktop`` on any Debian/Ubuntu Somewhere
+compute provider (``--instance boat``, ``daytona``, ``modal``, ``local``, etc.) without touching
+host displays, user daemons, or credentials. Uses Xvfb + openbox + xdotool + Mesa lavapipe
+software Vulkan + AT-SPI + standalone MIT ``cua-driver`` (no ``cua-perception``, telemetry
+disabled, ``--no-overlay``).
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import shlex
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -557,16 +561,104 @@ def cmd_run(args: argparse.Namespace) -> int:
         timeout=args.timeout,
         with_swd=bool(args.with_swd),
     )
-    run_cmd(["sw", "fs", "run", ref, "--", "bash", "-c", exec_script], context=args.context)
+    run_rc = 0
+    try:
+        run_cmd(["sw", "fs", "run", ref, "--", "bash", "-c", exec_script], context=args.context)
+    except subprocess.CalledProcessError as exc:
+        run_rc = int(exc.returncode or 1)
+    finally:
+        if args.out:
+            out_dir = Path(args.out).resolve()
+            out_dir.mkdir(parents=True, exist_ok=True)
+            try:
+                run_cmd(
+                    ["sw", "fs", "sync", ref, str(out_dir), remote_out, "--pull", "--conflict=overwrite"],
+                    context=args.context,
+                )
+            except subprocess.CalledProcessError:
+                if run_rc == 0:
+                    raise
+    return run_rc
 
-    if args.out:
-        out_dir = Path(args.out).resolve()
-        out_dir.mkdir(parents=True, exist_ok=True)
-        run_cmd(
-            ["sw", "fs", "sync", ref, str(out_dir), remote_out, "--pull", "--conflict=overwrite"],
-            context=args.context,
-        )
-    return 0
+
+def default_smoke_script(app: str, local_src: str | None) -> Path:
+    if local_src:
+        candidate = Path(local_src).resolve() / "scripts" / "boat-qa-smoke.py"
+        if candidate.is_file():
+            return candidate
+    repo_root = Path(__file__).resolve().parents[3] / app
+    candidate = repo_root / "scripts" / "boat-qa-smoke.py"
+    if candidate.is_file():
+        return candidate
+    raise SystemExit(f"Could not find scripts/boat-qa-smoke.py for {app}; pass --script explicitly")
+
+
+def cmd_smoke(args: argparse.Namespace) -> int:
+    """One-shot agent-safe QA run: up -> run -> pull (even on failure) -> destroy."""
+    prefix = "qa-sw" if args.app == "somewhere-desktop" else "qa-pi"
+    machine = args.machine or f"{prefix}-{os.getpid()}-{int(time.time()) % 10000}"
+    script_path = Path(args.script).resolve() if args.script else default_smoke_script(args.app, args.local_src)
+    with_swd = (args.app == "somewhere-desktop") and not args.no_swd
+    out_dir = Path(args.out or f"/tmp/{args.app}-qa").resolve()
+
+    up_args = argparse.Namespace(
+        context=args.context,
+        instance=args.instance,
+        machine=machine,
+        app=args.app,
+        cua_driver_version=args.cua_driver_version,
+        rust_toolchain=args.rust_toolchain,
+        install_swd=with_swd,
+        swd_bin=args.swd_bin,
+        local_src=args.local_src,
+        memory_mib=args.memory_mib,
+        reuse=False,
+    )
+    run_args = argparse.Namespace(
+        context=args.context,
+        instance=args.instance,
+        machine=machine,
+        app=args.app,
+        script=str(script_path),
+        out=str(out_dir),
+        remote_out="/home/user/cua-qa/out",
+        screen=args.screen,
+        timeout=args.timeout,
+        with_swd=with_swd,
+    )
+    down_args = argparse.Namespace(
+        context=args.context,
+        instance=args.instance,
+        machine=machine,
+    )
+
+    rc = 1
+    created = False
+    destroyed = False
+    try:
+        cmd_up(up_args)
+        created = True
+        rc = cmd_run(run_args)
+    finally:
+        should_destroy = created and (rc == 0 or not args.keep_on_failure)
+        if should_destroy:
+            try:
+                cmd_down(down_args)
+                destroyed = True
+            except subprocess.CalledProcessError:
+                destroyed = False
+
+    summary = {
+        "passed": rc == 0,
+        "app": args.app,
+        "instance": args.instance,
+        "machine": machine_ref(args.instance, machine),
+        "out": str(out_dir),
+        "report": str(out_dir / "report.json"),
+        "destroyed": destroyed,
+    }
+    print(json.dumps(summary))
+    return rc
 
 
 def cmd_pull(args: argparse.Namespace) -> int:
@@ -593,14 +685,19 @@ def cmd_down(args: argparse.Namespace) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Provision and run live Rune desktop QA on Boat via MIT cua-driver."
+        description=(
+            "Provision and run live Rune desktop QA on any Debian/Ubuntu Somewhere compute "
+            "provider (--instance boat, daytona, modal, local, etc.) via MIT cua-driver."
+        )
     )
     parser.add_argument("--context", default=DEFAULT_CONTEXT, help="Somewhere context (default: default)")
-    parser.add_argument("--instance", default=DEFAULT_INSTANCE, help="Provider instance (default: boat)")
+    parser.add_argument("--instance", default=DEFAULT_INSTANCE, help="Somewhere compute provider instance (default: boat)")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_up = sub.add_parser("up", help="Provision Boat sandbox, install cua-driver, build desktop app(s)")
+    p_up = sub.add_parser("up", help="Provision sandbox, install cua-driver, build desktop app(s)")
     p_up.add_argument("machine", help="Machine name (e.g. qa-sw-1)")
+    p_up.add_argument("--instance", default=argparse.SUPPRESS, help="Somewhere compute provider instance")
+    p_up.add_argument("--context", default=argparse.SUPPRESS, help="Somewhere context")
     p_up.add_argument("--app", choices=["somewhere-desktop", "plugged-in-desktop", "both"], default="somewhere-desktop")
     p_up.add_argument("--cua-driver-version", default=DEFAULT_CUA_DRIVER_VERSION)
     p_up.add_argument("--rust-toolchain", default=DEFAULT_RUST_TOOLCHAIN, help="Fallback Rust toolchain when repo has no rust-toolchain.toml")
@@ -611,25 +708,52 @@ def build_parser() -> argparse.ArgumentParser:
     p_up.add_argument("--reuse", action="store_true", help="Reuse an already created sandbox")
     p_up.set_defaults(func=cmd_up)
 
-    p_run = sub.add_parser("run", help="Run a desktop QA script under Xvfb + lavapipe + cua-driver")
+    p_run = sub.add_parser("run", help="Run a desktop QA script under Xvfb + openbox + lavapipe + cua-driver")
     p_run.add_argument("machine", help="Machine name")
+    p_run.add_argument("--instance", default=argparse.SUPPRESS, help="Somewhere compute provider instance")
+    p_run.add_argument("--context", default=argparse.SUPPRESS, help="Somewhere context")
     p_run.add_argument("--app", choices=["somewhere-desktop", "plugged-in-desktop"], required=True)
     p_run.add_argument("--script", required=True, help="Local Python or shell QA script to run")
-    p_run.add_argument("--out", help="Local directory to pull artifacts into")
+    p_run.add_argument("--out", help="Local directory to pull artifacts into (pulled even on failure)")
     p_run.add_argument("--remote-out", default="/home/user/cua-qa/out")
     p_run.add_argument("--screen", default=DEFAULT_SCREEN, help="Xvfb screen geometry (default: 1440x900x24)")
     p_run.add_argument("--timeout", type=int, default=180, help="Timeout in seconds (default: 180)")
     p_run.add_argument("--with-swd", action="store_true", help="Start a live swd daemon inside the sandbox")
     p_run.set_defaults(func=cmd_run)
 
-    p_pull = sub.add_parser("pull", help="Pull artifacts from a running Boat sandbox")
+    p_smoke = sub.add_parser(
+        "smoke",
+        help="One-shot agent-safe QA: create sandbox, build, run smoke script, pull artifacts, destroy sandbox",
+    )
+    p_smoke.add_argument("--app", choices=["somewhere-desktop", "plugged-in-desktop"], required=True)
+    p_smoke.add_argument("--instance", default=argparse.SUPPRESS, help="Somewhere compute provider instance (default: boat)")
+    p_smoke.add_argument("--context", default=argparse.SUPPRESS, help="Somewhere context (default: default)")
+    p_smoke.add_argument("--machine", help="Optional sandbox name (auto-generated if omitted)")
+    p_smoke.add_argument("--local-src", help="Local desktop checkout to sync (recommended for uncommitted edits)")
+    p_smoke.add_argument("--script", help="QA script path (defaults to <repo>/scripts/boat-qa-smoke.py)")
+    p_smoke.add_argument("--out", help="Local directory for pulled screenshots and report.json")
+    p_smoke.add_argument("--cua-driver-version", default=DEFAULT_CUA_DRIVER_VERSION)
+    p_smoke.add_argument("--rust-toolchain", default=DEFAULT_RUST_TOOLCHAIN)
+    p_smoke.add_argument("--swd-bin", help="Local linux-amd64 swd binary to upload when running somewhere-desktop")
+    p_smoke.add_argument("--no-swd", action="store_true", help="Skip installing/starting swd inside the sandbox")
+    p_smoke.add_argument("--memory-mib", type=int, help="Optional memory override in MiB")
+    p_smoke.add_argument("--screen", default=DEFAULT_SCREEN)
+    p_smoke.add_argument("--timeout", type=int, default=210)
+    p_smoke.add_argument("--keep-on-failure", action="store_true", help="Keep the sandbox alive if the smoke script fails")
+    p_smoke.set_defaults(func=cmd_smoke)
+
+    p_pull = sub.add_parser("pull", help="Pull artifacts from a running QA sandbox")
     p_pull.add_argument("machine")
     p_pull.add_argument("remote_dir")
     p_pull.add_argument("local_dir")
+    p_pull.add_argument("--instance", default=argparse.SUPPRESS, help="Somewhere compute provider instance")
+    p_pull.add_argument("--context", default=argparse.SUPPRESS, help="Somewhere context")
     p_pull.set_defaults(func=cmd_pull)
 
-    p_down = sub.add_parser("down", help="Destroy a temporary Boat QA sandbox")
+    p_down = sub.add_parser("down", help="Destroy a temporary QA sandbox")
     p_down.add_argument("machine")
+    p_down.add_argument("--instance", default=argparse.SUPPRESS, help="Somewhere compute provider instance")
+    p_down.add_argument("--context", default=argparse.SUPPRESS, help="Somewhere context")
     p_down.set_defaults(func=cmd_down)
     return parser
 

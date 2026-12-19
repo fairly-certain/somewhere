@@ -91,6 +91,70 @@ class BoatDesktopQaTests(unittest.TestCase):
         self.assertEqual(args.machine, "qa-sw-1")
         self.assertEqual(args.cua_driver_version, "0.76.8")
 
+    def test_smoke_parser_accepts_provider_after_subcommand(self) -> None:
+        parser = self.mod.build_parser()
+        args = parser.parse_args(["smoke", "--app", "plugged-in-desktop", "--instance", "daytona"])
+        self.assertEqual(args.instance, "daytona")
+        self.assertEqual(args.context, "default")
+        self.assertEqual(args.app, "plugged-in-desktop")
+
+    def test_cmd_run_pulls_artifacts_even_when_script_fails(self) -> None:
+        import subprocess
+        import tempfile
+        from unittest import mock
+
+        calls: list[list[str]] = []
+
+        def fake_run_cmd(cmd: list[str], *, context: str, input_text: str | None = None) -> None:
+            calls.append(cmd)
+            if cmd[:3] == ["sw", "fs", "run"]:
+                raise subprocess.CalledProcessError(1, cmd)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            script = Path(tmp) / "smoke.py"
+            script.write_text("print('hi')\n")
+            out_dir = Path(tmp) / "out"
+            args = self.mod.build_parser().parse_args(
+                ["run", "qa-1", "--app", "somewhere-desktop", "--script", str(script), "--out", str(out_dir)]
+            )
+            with mock.patch.object(self.mod, "run_cmd", side_effect=fake_run_cmd):
+                rc = self.mod.cmd_run(args)
+        self.assertEqual(rc, 1)
+        self.assertTrue(any("--pull" in c for c in calls))
+
+    def test_cmd_smoke_destroys_sandbox_even_on_run_failure(self) -> None:
+        import tempfile
+        from unittest import mock
+
+        destroyed: list[str] = []
+
+        with tempfile.TemporaryDirectory() as tmp:
+            script = Path(tmp) / "smoke.py"
+            script.write_text("print('hi')\n")
+            args = self.mod.build_parser().parse_args(
+                [
+                    "smoke",
+                    "--app",
+                    "somewhere-desktop",
+                    "--instance",
+                    "modal",
+                    "--machine",
+                    "qa-fail",
+                    "--script",
+                    str(script),
+                    "--out",
+                    str(Path(tmp) / "out"),
+                ]
+            )
+            with (
+                mock.patch.object(self.mod, "cmd_up", return_value=0),
+                mock.patch.object(self.mod, "cmd_run", return_value=1),
+                mock.patch.object(self.mod, "cmd_down", side_effect=lambda a: destroyed.append(a.machine) or 0),
+            ):
+                rc = self.mod.cmd_smoke(args)
+        self.assertEqual(rc, 1)
+        self.assertEqual(destroyed, ["qa-fail"])
+
 
 if __name__ == "__main__":
     unittest.main()

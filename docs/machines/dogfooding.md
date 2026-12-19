@@ -126,20 +126,39 @@ Pass `--allow-dirty` to pull committed history when the remote sandbox has uncom
 make dev-install DEV_PROFILE=gates
 ```
 
-## 7. Remote live desktop UI QA on Boat (`somewhere-desktop` & `plugged-in-desktop`)
+## 7. Remote live desktop UI QA on Somewhere sandboxes (`somewhere-desktop` & `plugged-in-desktop`)
 
-To build and stress-test real Rune desktop windows remotely on Boat without touching your host display or daemon, use `tools/scripts/boat-desktop-qa.py`. It provisions a credential-free Ubuntu 24.04 Boat sandbox with `xvfb`, `lavapipe`, `at-spi2-core`, and standalone MIT `cua-driver` (`--no-overlay`, telemetry disabled, no `cua-perception`), installs an in-guest Python helper (`~/cua-qa/cua_qa.py`) that uses `capture_id` + `@(cx,cy)` background AT-SPI clicks, and pulls screenshots and JSON reports back via `sw fs sync --pull`:
+To build and stress-test real Rune desktop windows remotely without touching your host display or daemon, use `tools/scripts/boat-desktop-qa.py` (or `make qa-remote` inside either desktop repo). It targets **any Debian/Ubuntu Somewhere compute provider** via `--instance <provider>` (default `boat`, e.g. `daytona`, `modal`, `local` Firecracker — check `sw provider list` first), provisions a credential-free sandbox with `xvfb`, borderless `openbox`, `xdotool`, `lavapipe`, `at-spi2-core`, and standalone MIT `cua-driver` (`--no-overlay`, telemetry disabled, no `cua-perception`), installs an in-guest Python helper (`~/cua-qa/cua_qa.py`), and pulls screenshots and `report.json` back via `sw fs sync --pull` (even when a check fails).
+
+### One-shot agent-safe smoke run (recommended)
+
+`smoke` provisions a uniquely named temporary sandbox, syncs `--local-src`, builds the app, starts `swd --foreground` automatically for `somewhere-desktop`, runs the repo's checked-in `scripts/boat-qa-smoke.py`, pulls screenshots + `report.json` (even on failure), destroys the sandbox in a `finally:` block, and prints one JSON summary line:
 
 ```bash
-# 1. Provision and build somewhere-desktop (or plugged-in-desktop, or both)
-uv run --no-project --python 3.14 tools/scripts/boat-desktop-qa.py up qa-sw-1 --app somewhere-desktop --install-swd
+# Run from somewhere-desktop (or plugged-in-desktop) against Boat or any other provider:
+make qa-remote
+QA_INSTANCE=daytona QA_OUT=/tmp/sw-qa make qa-remote
 
-# 2. Run a live desktop QA script and pull screenshots back
-uv run --no-project --python 3.14 tools/scripts/boat-desktop-qa.py run qa-sw-1 \
-  --app somewhere-desktop --script ./my-qa.py --out /tmp/qa-out --with-swd
-
-# 3. Tear down the temporary Boat sandbox when finished
-uv run --no-project --python 3.14 tools/scripts/boat-desktop-qa.py down qa-sw-1
+# Or call the harness directly from somewhere:
+uv run --no-project --python 3.14 tools/scripts/boat-desktop-qa.py smoke \
+  --app somewhere-desktop --instance boat \
+  --local-src ../somewhere-desktop --out /tmp/qa-sw-out
 ```
 
-Boat runs on software Vulkan (`lavapipe`), so use it for UI layout, navigation, themes, modal/toast behaviour, error states, and daemon integration; keep real hardware for GPU zero-copy performance, 120 fps streaming, Wayland portals, audio hardware, and macOS `Somewhere.app`.
+### Multi-step interactive loop (reuse one warm sandbox across edits)
+
+```bash
+# 1. Provision and build from a local checkout (or omit --local-src to clone main)
+uv run --no-project --python 3.14 tools/scripts/boat-desktop-qa.py up qa-sw-1 \
+  --instance boat --app somewhere-desktop --install-swd --local-src ../somewhere-desktop
+
+# 2. Run a custom QA script (or scripts/boat-qa-smoke.py) and pull screenshots back
+uv run --no-project --python 3.14 tools/scripts/boat-desktop-qa.py run qa-sw-1 \
+  --instance boat --app somewhere-desktop --script ../somewhere-desktop/scripts/boat-qa-smoke.py \
+  --out /tmp/qa-out --with-swd
+
+# 3. Tear down the temporary sandbox when finished
+uv run --no-project --python 3.14 tools/scripts/boat-desktop-qa.py down qa-sw-1 --instance boat
+```
+
+Remote Linux sandboxes run on software Vulkan (`lavapipe`), so use them for UI layout, navigation, themes, modal/toast behaviour, keyboard shortcuts, resize sweeps, error states, and live `swd` RPC integration; keep physical hardware for GPU zero-copy performance, 120 Hz streaming, Wayland portals, audio hardware, and macOS `Somewhere.app` / `Plugged-In.app`.
