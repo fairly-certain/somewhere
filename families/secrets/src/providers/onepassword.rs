@@ -252,7 +252,9 @@ impl SecretProvider for OnePasswordProvider {
                 Ok(_) if service => (
                     ProviderState::Unauthenticated,
                     Some("1Password could not list vaults for this service account.".into()),
-                    Some("Check the service account token and its vault access, then retry.".into()),
+                    Some(
+                        "Check the service account token and its vault access, then retry.".into(),
+                    ),
                 ),
                 Ok(out) => classify_op_stderr(first_stderr_line(&out), configured_account),
                 Err(ProcessError::Spawn { .. }) if service => (
@@ -268,17 +270,21 @@ impl SecretProvider for OnePasswordProvider {
                 Err(ProcessError::Spawn { .. }) => (
                     ProviderState::MissingCli,
                     Some("`op` CLI is not installed on PATH".into()),
-                    Some("Install the 1Password CLI (`brew install --cask 1password-cli`) and enable desktop integration in 1Password → Settings → Developer.".into()),
+                    Some(missing_cli_remediation(cfg!(target_os = "macos")).into()),
                 ),
                 Err(ProcessError::Timeout { .. }) => (
                     ProviderState::Locked,
                     Some("Timed out waiting for 1Password CLI.".into()),
-                    Some("Unlock 1Password and approve any authorization prompt, then retry.".into()),
+                    Some(
+                        "Unlock 1Password and approve any authorization prompt, then retry.".into(),
+                    ),
                 ),
                 Err(err) => (
                     ProviderState::Error,
                     Some(err.to_string()),
-                    Some("Verify that 1Password is unlocked and CLI integration is enabled.".into()),
+                    Some(
+                        "Verify that 1Password is unlocked and CLI integration is enabled.".into(),
+                    ),
                 ),
             };
             ProviderHealth {
@@ -620,12 +626,14 @@ fn extract_op_secret(
     })
 }
 
-#[test]
-fn explicit_auth_modes_cannot_silently_switch_identity() {
-    assert!(auth_problem(Some("service-account"), false, false).is_some());
-    assert!(auth_problem(Some("service-account"), true, true).is_some());
-    assert!(auth_problem(Some("desktop-biometric"), true, false).is_some());
-    assert_eq!(auth_problem(Some("service-account"), true, false), None);
-    assert_eq!(auth_problem(Some("desktop-biometric"), false, false), None);
-    assert_eq!(auth_problem(None, true, false), None);
+fn missing_cli_remediation(is_macos: bool) -> &'static str {
+    if is_macos {
+        "Install the 1Password CLI (`brew install --cask 1password-cli`) and enable desktop integration in 1Password → Settings → Developer."
+    } else {
+        "Install the 1Password CLI (`op`) using your package manager (https://developer.1password.com/docs/cli/get-started/) and enable desktop integration in 1Password → Settings → Developer."
+    }
 }
+
+#[cfg(test)]
+#[path = "onepassword_tests.rs"]
+mod tests;
