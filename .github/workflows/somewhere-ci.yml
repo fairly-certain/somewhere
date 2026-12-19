@@ -170,6 +170,7 @@ jobs:
       - uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
         with:
           version: "2.4.0"
+          save-on-workflow-dispatch: ${{ github.ref == 'refs/heads/main' }}
       - name: Enable mbx Cargo shim
         shell: bash
         run: |
@@ -261,6 +262,7 @@ jobs:
       - uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
         with:
           version: "2.4.0"
+          save-on-workflow-dispatch: ${{ github.ref == 'refs/heads/main' }}
       - name: Enable mbx Cargo shim
         shell: bash
         run: |
@@ -321,6 +323,7 @@ jobs:
       - uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
         with:
           version: "2.4.0"
+          save-on-workflow-dispatch: ${{ github.ref == 'refs/heads/main' }}
       - name: Enable mbx Cargo shim
         shell: bash
         run: |
@@ -356,6 +359,7 @@ jobs:
       - uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
         with:
           version: "2.4.0"
+          save-on-workflow-dispatch: ${{ github.ref == 'refs/heads/main' }}
       - name: Enable mbx Cargo shim
         shell: bash
         run: |
@@ -404,6 +408,7 @@ jobs:
       - uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
         with:
           version: "2.4.0"
+          save-on-workflow-dispatch: ${{ github.ref == 'refs/heads/main' }}
       - name: Enable mbx Cargo shim
         shell: bash
         run: |
