@@ -14,7 +14,7 @@ Keep the same source and Cargo target paths across builds that reuse a compiler 
 
 ## 1. Provision a dev sandbox with `@somewhere/alchemy`
 
-[blueprints/somewhere-dev.env.ts](../../blueprints/somewhere-dev.env.ts) is a provider-agnostic blueprint that installs the repository's pinned Rust (`1.100.0` + `x86_64-unknown-linux-musl`, `cargo-nextest`, `cargo-deny`, `sccache`), Go (`1.26.11`, `golangci-lint`), Bun, `ast-grep`, and `typos` into any provider:
+[blueprints/somewhere-dev.env.ts](../../blueprints/somewhere-dev.env.ts) is a provider-agnostic blueprint that installs the repository's pinned Rust (`1.100.0` + `x86_64-unknown-linux-musl`, `cargo-nextest`, `cargo-deny`, `mr-boxington` / `mbx` `2.4.0` with its `cargo` shim first on `PATH`; set `MBX_DISABLE=1` to bypass it), Go (`1.26.11`, `golangci-lint`), Bun, `ast-grep`, and `typos` into any provider:
 
 ```bash
 # Preview the plan on boat.dev or exe.dev
