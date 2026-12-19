@@ -437,7 +437,7 @@ load_handle() {
 wait_reap_if_zombie() {
   _zp="$1"
   _zk=0
-  while [ "$_zk" -lt 15 ] && kill -0 "$_zp" 2>/dev/null; do
+  while [ "$_zk" -lt 50 ] && kill -0 "$_zp" 2>/dev/null; do
     _zf="$(proc_stat_fields "$_zp" 2>/dev/null || true)"
     case "$_zf" in
       Z\ *|X\ *|x\ *) sleep 0.02 ;;
