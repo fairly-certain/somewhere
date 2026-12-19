@@ -1027,7 +1027,8 @@ fn graph(
     let mut command = Command::new(cargo);
     command
         .args([
-            "tree", "-p", root, "-e", edges, "--prefix", "none", "--format", "{p}|{f}", "--locked",
+            "tree", "--color", "never", "-p", root, "-e", edges, "--prefix", "none", "--format",
+            "{p}|{f}", "--locked",
         ])
         .arg("--manifest-path")
         .arg(ws.root.join("Cargo.toml"));
