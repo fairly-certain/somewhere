@@ -545,6 +545,10 @@ export async function requestStreamOverBrokerSocket(
 
     const reqHeaders: Record<string, string | string[]> = {
       host: "broker",
+      // Keep the server from closing the Unix socket immediately on res.end() while a slow
+      // consumer is still draining buffered bytes (triggers ECONNRESET on Darwin/Bun); the
+      // dedicated non-pooled socket is destroyed by the client once the stream finishes.
+      connection: "keep-alive",
     };
     for (const [k, v] of opts.headers) {
       const lower = k.toLowerCase();
@@ -724,6 +728,8 @@ export async function requestStreamOverBrokerSocket(
                 if (typeof iter.return === "function") {
                   void iter.return().catch(() => {});
                 }
+              } else {
+                req.destroy();
               }
             }
           },
