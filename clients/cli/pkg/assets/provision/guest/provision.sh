@@ -197,8 +197,10 @@ missing_packages() {
 # package. It downloads only the missing ones, warns that it had to, and returns
 # apt's status for the caller to judge.
 install_missing_packages() {
-  local missing
-  mapfile -t missing < <(missing_packages "$@")
+  local missing=() pkg
+  while IFS= read -r pkg; do
+    [ -n "$pkg" ] && missing+=("$pkg")
+  done < <(missing_packages "$@")
   [ "${#missing[@]}" -eq 0 ] && return 0
   warn "the bootstrap image lacks ${missing[*]}; downloading them from the archive (rebuild the image)"
   sudo apt-get -o DPkg::Lock::Timeout=300 update -qq &&
