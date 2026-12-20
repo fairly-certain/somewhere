@@ -391,6 +391,7 @@ sw_kernel::Kernel: impl Kernel :: fn revoke_source_access(&mut self, revocation:
 sw_kernel::Kernel: impl Kernel :: fn set_cache_validity(&mut self, validity: CacheValidity) -> Result<(), KernelError>
 sw_kernel::Kernel: impl Kernel :: fn step(&mut self, now: Timestamp) -> Result<Step, KernelError>
 sw_kernel::Kernel: impl Kernel :: fn submit(&mut self, intent: Intent, now: Timestamp) -> Result<Submitted, KernelError>
+sw_kernel::Kernel: impl Kernel :: fn submit_batch(&mut self, batch: Vec<(Intent, Option<crate::CausalLineage>)>, now: Timestamp) -> Result<Vec<Result<Submitted, Refusal>>, KernelError>
 sw_kernel::Kernel: impl Kernel :: fn take_breaches(&mut self) -> Vec<Breach>  #[cfg(feature = "faults")]
 sw_kernel::Kernel: impl Kernel :: fn unreadable(&self, operation: OperationId) -> Option<&crate::entry::Unreadable>
 sw_kernel::Kernel: impl Kernel :: fn view(&self, request: ViewRequest, now: Timestamp) -> Result<ViewPage, Refusal>
