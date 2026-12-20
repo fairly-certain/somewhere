@@ -33,17 +33,18 @@ Both Boat dev sandboxes and `tools/scripts/boat-desktop-qa.py` can share compile
 
 **Environment variables:**
 
-- `MBX_REMOTE_URL` — Bucket or prefix URL (for example `s3://somewhere-mbx-cache/rust`).
+- `MBX_REMOTE_URL` — Bucket or prefix URL (for example `s3://somewhere-mbx-cache/rust`). Allows only `s3://`, `https://`, or loopback `http://` (`localhost`, `127.0.0.1`, `[::1]`); rejects embedded userinfo, query strings, and fragments.
 - `MBX_REMOTE_NAMESPACE` — Cache namespace. `blueprints/somewhere-dev.env.ts` defaults to `fairly-certain/somewhere`. `boat-desktop-qa.py` defaults per app (`fairly-certain/somewhere-desktop` and `fairly-certain/plugged-in-desktop`) so `--app both` keeps builds separate.
-- `MBX_REMOTE_MODE` — `read-write` (default) or `read-only`.
-- `MBX_REMOTE_S3_ENDPOINT` — S3-compatible endpoint URL (for Cloudflare R2, `https://<account-id>.r2.cloudflarestorage.com`).
-- `MBX_REMOTE_S3_REGION` — S3 region. Defaults to `auto` when `MBX_REMOTE_S3_ENDPOINT` is set or `MBX_REMOTE_URL` starts with `s3://`.
+- `MBX_REMOTE_MODE` — `read-only` (default) or `read-write`. `mbx 2.4.0` downgrades local (non-CI) shells to read-only even with `MBX_REMOTE_MODE=read-write` unless `MBX_REMOTE_TRUST_WRITES=true` is explicitly set.
+- `MBX_REMOTE_TRUST_WRITES` — Explicit opt-in required alongside `MBX_REMOTE_MODE=read-write` for trusted writers (`trustWrites: true` in `blueprints/somewhere-dev.env.ts`, or `--mbx-remote-trust-writes` / `MBX_REMOTE_TRUST_WRITES=true|1` in `boat-desktop-qa.py`). Rejected when effective mode is `read-only`. Verify effective policy via `mbx doctor`.
+- `MBX_REMOTE_S3_ENDPOINT` — S3-compatible endpoint URL (for Cloudflare R2, `https://<account-id>.r2.cloudflarestorage.com`). Allows only `https://` or loopback `http://`; rejects embedded userinfo, query strings, and fragments.
+- `MBX_REMOTE_S3_REGION` — S3 region. Defaults to `auto` only for Cloudflare R2 endpoints (`*.r2.cloudflarestorage.com`). AWS S3 and other S3-compatible providers use their real bucket region; set `MBX_REMOTE_S3_REGION` explicitly if needed.
 - `AWS_EC2_METADATA_DISABLED=true` — Exported automatically in `/etc/profile.d/forge-dev.sh` and `boat-desktop-qa.py` so off-EC2 Boat sandboxes never stall probing IMDSv2.
-- Credentials (host or `0600` file only, never in `/etc/profile.d/`): `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, and optionally `AWS_SESSION_TOKEN` or `MBX_REMOTE_TOKEN`.
+- Credentials (host or `0600` file only, never in `/etc/profile.d/`): for `s3://`, `boat-desktop-qa.py` forwards explicitly scoped `MBX_REMOTE_S3_ACCESS_KEY_ID`, `MBX_REMOTE_S3_SECRET_ACCESS_KEY`, and optional `MBX_REMOTE_S3_SESSION_TOKEN` as `AWS_*` (ambient host `AWS_*` vars are forwarded only when `--mbx-forward-aws-env` is passed and the corresponding `MBX_REMOTE_S3_*` var is unset). For `https://` or loopback `http://`, it forwards only `MBX_REMOTE_TOKEN`.
 
 **Boat dev sandboxes (`blueprints/somewhere-dev.env.ts`):**
 
-Pass non-secret fields via `createForgeDevBlueprint({ mbxRemote: { url, namespace, mode, s3Endpoint, s3Region } })`. The blueprint writes single-quoted `export MBX_REMOTE_*` lines and `AWS_EC2_METADATA_DISABLED="true"` into `/etc/profile.d/forge-dev.sh` (`0644`), and rejects secret keys. On login or shell startup, `/etc/profile.d/forge-dev.sh` sources `"${XDG_CONFIG_HOME:-$HOME/.config}/mbx/remote.env"` when it is a regular file owned by the current user (with shell tracing disabled during the source). Place bucket credentials there with locked-down permissions:
+Pass non-secret fields via `createForgeDevBlueprint({ mbxRemote: { url, namespace, mode, trustWrites, s3Endpoint, s3Region } })`. The blueprint writes single-quoted `export MBX_REMOTE_*` lines and `AWS_EC2_METADATA_DISABLED="true"` into `/etc/profile.d/forge-dev.sh` (`0644`), validates URLs to reject credentials/queries/fragments, and rejects secret keys. On login or shell startup, `/etc/profile.d/forge-dev.sh` sources `"${XDG_CONFIG_HOME:-$HOME/.config}/mbx/remote.env"` when it is a regular file owned by the current user (with shell tracing disabled during the source). Place bucket credentials there with locked-down permissions:
 
 ```bash
 install -d -m 700 "${XDG_CONFIG_HOME:-$HOME/.config}/mbx"
@@ -57,12 +58,12 @@ chmod 600 "${XDG_CONFIG_HOME:-$HOME/.config}/mbx/remote.env"
 
 **Remote desktop QA (`tools/scripts/boat-desktop-qa.py` / `qa-remote`):**
 
-Set the same `MBX_REMOTE_*` and credential env vars on the host (or pass `--mbx-remote-url`, `--mbx-remote-namespace`, `--mbx-remote-mode`, `--mbx-remote-s3-endpoint`, `--mbx-remote-s3-region` on `up` or `smoke`). When `MBX_REMOTE_URL` is configured, the harness installs pinned `mbx 2.4.0` (SHA-256 verified), ensures `~/.config/mbx` is `0700`, and uploads `~/.config/mbx/remote.env` via `sw fs write --mode 0600` over stdin so credentials never appear in CLI arguments or logs. Pass `--no-mbx` or set `MBX_DISABLE=1` to bypass `mbx` completely.
+Set the same `MBX_REMOTE_*` and explicitly scoped credential env vars on the host (or pass `--mbx-remote-url`, `--mbx-remote-namespace`, `--mbx-remote-mode`, `--mbx-remote-trust-writes`, `--mbx-remote-s3-endpoint`, `--mbx-remote-s3-region`, `--mbx-forward-aws-env` on `up` or `smoke`). When `MBX_REMOTE_URL` is configured, the harness installs pinned `mbx 2.4.0` (SHA-256 verified), ensures `~/.config/mbx` is `0700`, and forwards credentials to a harness-managed `0600` `${XDG_CONFIG_HOME:-$HOME/.config}/mbx/boat-qa-remote.env` via `sw fs write --mode 0600` (which streams without persisting stdin in the daemon journal). The build script installs `trap 'rm -f "$qa_remote_env"' EXIT` so credentials are removed on build exit and never overwrite a user-managed `~/.config/mbx/remote.env` or persist for later `run` scripts, login shells, or `up --reuse` calls. Pass `--no-mbx` or set `MBX_DISABLE=1` to bypass `mbx` completely (emitting `export MBX_DISABLE=1` and clearing stale QA cache vars/files on `--reuse`).
 
 **Secret hygiene and bucket lifecycle:**
 
-- Never put credentials in world-readable `/etc/profile.d/forge-dev.sh` (`0644`). Always keep them in `~/.config/mbx/remote.env` (`0600` inside a `0700` directory).
-- Issue separate bucket tokens for `read-only` consumers (PR or untrusted QA runs) and `read-write` writers (trusted dev sandboxes or release builders).
+- Never put credentials (or credential-bearing URLs) in world-readable `/etc/profile.d/forge-dev.sh` (`0644`). Always keep them in `~/.config/mbx/remote.env` (`0600` inside a `0700` directory) for dev sandboxes, or let `boat-desktop-qa.py` manage the ephemeral `boat-qa-remote.env`.
+- Issue separate bucket tokens for `read-only` consumers (the default for PR or untrusted QA runs) and `read-write` writers (trusted dev sandboxes or release builders setting both `MBX_REMOTE_MODE=read-write` and `MBX_REMOTE_TRUST_WRITES=true`).
 - Configure a bucket lifecycle expiration rule (for example **7–14 days**, and at least 1 day) on the R2/S3 bucket. `mbx` does not delete remote cache objects itself.
 
 ## 2. Optional: back it with a warm `sw pool`
