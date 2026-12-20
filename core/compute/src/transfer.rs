@@ -48,32 +48,34 @@ pub mod reason {
     pub const SW_TRANSFER_NETWORK_FORBIDDEN: Reason = Reason::new("SW_TRANSFER_NETWORK_FORBIDDEN");
     /// Retained staging or checkpoint metadata expired before continuation ran.
     pub const SW_TRANSFER_RESUME_EXPIRED: Reason = Reason::new("SW_TRANSFER_RESUME_EXPIRED");
+    /// A streaming transfer stalled past its idle timeout before completing.
+    pub const SW_TRANSFER_IDLE_TIMEOUT: Reason = Reason::new("SW_TRANSFER_IDLE_TIMEOUT");
 
     /// Actionable hints for every transfer and broker body-limit reason.
     pub const HINTS: &[sw_kernel_types::next::Hint] = &[
         sw_kernel_types::next::hint(
             "SW_BROKER_BODY_LIMIT",
-            "The provider answer exceeded the buffered broker limit; transfer large payloads in bounded chunks or over a streaming transport.",
+            "The provider answer exceeded the buffered broker limit; plan a chunked or streaming transfer with machine.transfer.plan.v1.",
         ),
         sw_kernel_types::next::hint(
             "SW_TRANSFER_SOURCE_CHANGED",
-            "The source changed while reading; re-plan the transfer against a quiet source or snapshot.",
+            "The source changed while reading; re-plan the transfer against a quiet source or snapshot with machine.transfer.plan.v1.",
         ),
         sw_kernel_types::next::hint(
             "SW_TRANSFER_INTEGRITY",
-            "Discard corrupt staged ranges and retry; if it persists, inspect the source file and transport.",
+            "Discard corrupt staged ranges and retry the same call with the same key; if it persists, re-plan with machine.transfer.plan.v1.",
         ),
         sw_kernel_types::next::hint(
             "SW_TRANSFER_PATH_UNSAFE",
-            "Choose a clean regular-file or directory path inside the approved workspace or home root without escaping symlinks.",
+            "Choose a clean path inside the approved workspace or home root without escaping symlinks, then call machine.transfer.plan.v1 again.",
         ),
         sw_kernel_types::next::hint(
             "SW_TRANSFER_CONFLICT",
-            "Inspect the destination changes or conflict report before choosing an explicit publish mode.",
+            "Inspect the destination changes or conflict report, then run workspace.sync.plan.v1 or machine.transfer.plan.v1 with an explicit publish mode.",
         ),
         sw_kernel_types::next::hint(
             "SW_TRANSFER_UNSUPPORTED",
-            "Inspect the transfer plan for which provider guarantee is missing, or relax the unsupported requirement explicitly.",
+            "Call machine.transfer.plan.v1 to inspect which provider guarantee is missing, or relax the unsupported requirement explicitly.",
         ),
         sw_kernel_types::next::hint(
             "SW_TRANSFER_GENERATION_CHANGED",
@@ -81,19 +83,23 @@ pub mod reason {
         ),
         sw_kernel_types::next::hint(
             "SW_TRANSFER_NO_SPACE",
-            "Free disk space or clean abandoned staging files before resuming or retrying the transfer.",
+            "Free disk space or clean abandoned staging files on the target, then retry the same call with the same key.",
         ),
         sw_kernel_types::next::hint(
             "SW_TRANSFER_REVOKED",
-            "Re-authorise the transfer under a current grant before starting a new attempt.",
+            "Read the access View and re-authorise the transfer under a current grant with access.grant.v1 before retrying.",
         ),
         sw_kernel_types::next::hint(
             "SW_TRANSFER_NETWORK_FORBIDDEN",
-            "No route satisfies the transfer's network scope; keep guest isolation intact or explicitly approve an eligible network route.",
+            "No route satisfies the transfer's network scope; read the providers View or explicitly approve an eligible route before calling machine.transfer.plan.v1.",
         ),
         sw_kernel_types::next::hint(
             "SW_TRANSFER_RESUME_EXPIRED",
-            "Start a fresh transfer because the earlier staging state is no longer retained.",
+            "The earlier staging state expired; start a fresh transfer with machine.transfer.plan.v1.",
+        ),
+        sw_kernel_types::next::hint(
+            "SW_TRANSFER_IDLE_TIMEOUT",
+            "The streaming transfer stalled before finishing; retry the same call with the same key or re-plan with machine.transfer.plan.v1.",
         ),
     ];
 
@@ -110,6 +116,7 @@ pub mod reason {
         SW_TRANSFER_REVOKED,
         SW_TRANSFER_NETWORK_FORBIDDEN,
         SW_TRANSFER_RESUME_EXPIRED,
+        SW_TRANSFER_IDLE_TIMEOUT,
     ];
 }
 

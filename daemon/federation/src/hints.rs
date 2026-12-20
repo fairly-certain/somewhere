@@ -165,4 +165,8 @@ pub const HINTS: &[Hint] = &[
         "SW_CLIENT_DEVICE_STORE",
         "Check sw daemon status and the permissions of swd.client-devices.db beside swd.db, then retry the same call with the same key.",
     ),
+    hint(
+        "SW_UNSUPPORTED",
+        "Read the peers View for the peer's build and restart the screen session instead of replacing its transport.",
+    ),
 ];

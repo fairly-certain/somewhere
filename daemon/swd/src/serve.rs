@@ -1243,6 +1243,16 @@ mod next_actions {
         "SW_IROH_RELAYS",
         "SW_IROH_RELAY_REGION",
         "SW_IROH_RELAY_TOKEN",
+        "SW_RENDEZVOUS_ACCESS_KEY_ID",
+        "SW_RENDEZVOUS_BEARER_TOKEN",
+        "SW_RENDEZVOUS_BUCKET",
+        "SW_RENDEZVOUS_CROSSOVER_BYTES",
+        "SW_RENDEZVOUS_ENDPOINT",
+        "SW_RENDEZVOUS_PREFIX",
+        "SW_RENDEZVOUS_PROVIDER",
+        "SW_RENDEZVOUS_REGION",
+        "SW_RENDEZVOUS_SECRET_ACCESS_KEY",
+        "SW_RENDEZVOUS_SESSION_TOKEN",
     ];
 
     /// The crates that answer no caller: the scenario runner and the boundary test.
@@ -1267,9 +1277,12 @@ mod next_actions {
             if path.is_dir() {
                 sources(&path, out);
             } else if path.extension().is_some_and(|e| e == "rs")
-                && !path
-                    .file_name()
-                    .is_some_and(|n| n == "tests.rs" || n == "fuzz.rs")
+                && !path.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                    n == "tests.rs"
+                        || n == "fuzz.rs"
+                        || n.starts_with("tests_")
+                        || n.ends_with("_tests.rs")
+                })
             {
                 out.push(path);
             }

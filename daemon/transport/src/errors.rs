@@ -108,7 +108,7 @@ pub const HINTS: &[Hint] = &[
     ),
     hint(
         "SW_ARTIFACT_UNKNOWN",
-        "Check the offload run's artifact_id and active Context, or rerun the offload if the artefact expired.",
+        "Read sw://views/operations or run sw offload to check the artifact_id and active Context, or rerun the offload if the artefact expired.",
     ),
     hint(
         "SW_DAEMON_ERROR",

@@ -390,6 +390,10 @@ pub const HINTS: &[Hint] = &[
         "Read the peers View: this iroh peer has no tailnet login and no owner grant. The person enrols it over the tailnet with sw daemon enroll, then retry the same call with the same key.",
     ),
     hint(
+        "SW_CLIENT_DEVICES_UNAVAILABLE",
+        "Check sw daemon status and retry the same call with the same key once the client_devices View is ready.",
+    ),
+    hint(
         "SW_TUNNEL_QUOTA_EXCEEDED",
         "The peer already holds its most concurrent sw-peers/1 tunnel streams; retry the same call with the same key once one of them ends.",
     ),
