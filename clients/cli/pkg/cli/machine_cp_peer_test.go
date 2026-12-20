@@ -176,7 +176,8 @@ func TestMachineCPPeerDaemonRouteSelectionResumeAndModePreservation(t *testing.T
 			failAfterOne   = true
 			rangeDownloads int
 		)
-		f := startExecFakeDaemon(t)
+		f := runGuestShellFake(t, guestHome, nil, nil)
+		origExec := f.execHandler
 		f.execHandler = func(args map[string]any) (int, string, string, *contract.ErrorDetail) {
 			argvAny, _ := args["argv"].([]any)
 			script := ""
@@ -193,7 +194,7 @@ func TestMachineCPPeerDaemonRouteSelectionResumeAndModePreservation(t *testing.T
 					return 1, "", "simulated transient interruption after chunk 1", nil
 				}
 			}
-			return runGuestShellLocally(t, guestHome, args)
+			return origExec(args)
 		}
 
 		// 1. First attempt with --resume fails after chunk 1 -> retains verified chunk 1 in stable cache!
