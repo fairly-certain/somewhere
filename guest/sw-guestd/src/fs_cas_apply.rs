@@ -2,11 +2,12 @@
 
 use crate::fs_cas::{check_case_collisions, next_temp_name, open_cas_store, open_shard};
 use crate::fs_transfer::{
-    hash_file, hex_digest, is_hex64, open_parent_nofollow, split_transfer_path, sync_dir,
+    hash_file, hex_digest, is_hex64, open_parent_nofollow, open_parent_nofollow_track,
+    split_transfer_path, sync_dir,
 };
 use crate::fsys;
 use crate::path_guard::{self, Root, io_problem, problem};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::io::{Read, Write};
 use std::os::fd::OwnedFd;
@@ -181,15 +182,71 @@ fn select_conflict_copy_name(
     ))
 }
 
+fn parent_key(parts: &[String]) -> String {
+    if parts.len() <= 1 {
+        String::new()
+    } else {
+        parts[..parts.len() - 1].join("/")
+    }
+}
+
+const MAX_OPEN_DIRTY_DIRS: usize = 64;
+
+#[derive(Default)]
+struct DirtyDirs {
+    dirs: HashMap<(u64, u64), (String, OwnedFd)>,
+}
+
+impl DirtyDirs {
+    fn mark(&mut self, label: String, fd: OwnedFd) -> Result<(), Problem> {
+        let dir_id = fsys::fstat(&fd)
+            .map(|st| st.id)
+            .map_err(|e| io_problem(&e, &label))?;
+        if self.dirs.contains_key(&dir_id) {
+            return Ok(());
+        }
+        if self.dirs.len() >= MAX_OPEN_DIRTY_DIRS {
+            self.flush()?;
+        }
+        self.dirs.insert(dir_id, (label, fd));
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<(), Problem> {
+        let mut first_err: Option<Problem> = None;
+        for (_, (dir_label, fd)) in self.dirs.drain() {
+            let label = if dir_label.is_empty() {
+                "."
+            } else {
+                dir_label.as_str()
+            };
+            if let Err(err) = sync_dir(&fd, label)
+                && first_err.is_none()
+            {
+                first_err = Some(err);
+            }
+        }
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
+    }
+}
+
 fn assemble_file(
     root: &Root,
     store: &OwnedFd,
     spec: &CasApplyFile,
     conflict_copy: bool,
     overwrite: bool,
+    dirty_dirs: &mut DirtyDirs,
 ) -> Result<bool, Problem> {
     let parts = split_transfer_path(&spec.path)?;
-    let (parent, raw_name) = open_parent_nofollow(root, &parts, &spec.path, true)?;
+    let mut mark_ancestor = |label: String, fd: OwnedFd| dirty_dirs.mark(label, fd);
+    let (parent, raw_name) =
+        open_parent_nofollow_track(root, &parts, &spec.path, true, Some(&mut mark_ancestor))?;
+    let parent_dup = parent.try_clone().map_err(|e| io_problem(&e, &spec.path))?;
+    dirty_dirs.mark(parent_key(&parts), parent_dup)?;
     let target_name = if conflict_copy {
         match select_conflict_copy_name(&parent, &raw_name, &spec.sha256, &spec.path)? {
             Some(name) => name,
@@ -302,11 +359,16 @@ fn assemble_file(
         let _ = fsys::unlinkat(&parent, &temp);
         return Err(io_problem(&e, &spec.path));
     }
-    sync_dir(&parent, &spec.path)?;
+    dirty_dirs.mark(parent_key(&parts), parent)?;
     Ok(true)
 }
 
-fn delete_verified(root: &Root, del: &CasDeleteEntry, overwrite: bool) -> Result<bool, Problem> {
+fn delete_verified(
+    root: &Root,
+    del: &CasDeleteEntry,
+    overwrite: bool,
+    dirty_dirs: &mut DirtyDirs,
+) -> Result<bool, Problem> {
     let parts = split_transfer_path(&del.path)?;
     let (parent, name) = match open_parent_nofollow(root, &parts, &del.path, false) {
         Ok(pair) => pair,
@@ -345,7 +407,7 @@ fn delete_verified(root: &Root, del: &CasDeleteEntry, overwrite: bool) -> Result
         }
     }
     fsys::unlinkat(&parent, &name).map_err(|e| io_problem(&e, &del.path))?;
-    sync_dir(&parent, &del.path)?;
+    dirty_dirs.mark(parent_key(&parts), parent)?;
     Ok(true)
 }
 
@@ -479,20 +541,36 @@ pub(crate) fn apply(home: &str, req: &CasApplyReq) -> Result<CasApplyResp, Probl
         });
     }
 
+    let mut dirty_dirs = DirtyDirs::default();
     let mut written = 0u32;
-    for (file, action) in req.files.iter().zip(actions) {
-        if let FileAction::Write { conflict_copy } = action
-            && assemble_file(&root, &store, file, conflict_copy, overwrite)?
-        {
-            written = written.saturating_add(1);
-        }
-    }
     let mut deleted = 0u32;
-    for del in runnable_deletes {
-        if delete_verified(&root, del, overwrite)? {
-            deleted = deleted.saturating_add(1);
+    let apply_res: Result<(), Problem> = (|| {
+        for (file, action) in req.files.iter().zip(actions) {
+            if let FileAction::Write { conflict_copy } = action
+                && assemble_file(
+                    &root,
+                    &store,
+                    file,
+                    conflict_copy,
+                    overwrite,
+                    &mut dirty_dirs,
+                )?
+            {
+                written = written.saturating_add(1);
+            }
         }
-    }
+        for del in runnable_deletes {
+            if delete_verified(&root, del, overwrite, &mut dirty_dirs)? {
+                deleted = deleted.saturating_add(1);
+            }
+        }
+        Ok(())
+    })();
+    // Sync each touched parent directory (bounded to MAX_OPEN_DIRTY_DIRS open FDs at once),
+    // even on partial error so completed atomic renames/deletes remain durable.
+    let sync_res = dirty_dirs.flush();
+    apply_res?;
+    sync_res?;
 
     Ok(CasApplyResp {
         applied: true,

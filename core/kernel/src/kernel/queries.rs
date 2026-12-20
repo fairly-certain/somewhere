@@ -20,9 +20,13 @@ impl Kernel {
     /// One Operation's record and journal read directly from the open SQLite store when not
     /// held in memory (such as after F202 settled-record eviction or on `:memory:` stores).
     pub fn operation_from_store(&self, id: OperationId) -> Option<(Operation, Vec<Entry>)> {
-        let reader =
-            (!self.core.unreadable.contains_key(&id)).then(|| self.store.reader().ok())??;
-        let entries = crate::log::LogReader::operation_entries_conn(&reader, id)?;
+        if self.core.unreadable.contains_key(&id) {
+            return None;
+        }
+        let entries = self
+            .store
+            .with_reader(|conn| Ok(crate::log::LogReader::operation_entries_conn(conn, id)))
+            .ok()??;
         Some((fold(&entries).ok()?, entries))
     }
 
@@ -107,16 +111,15 @@ impl Kernel {
 
     /// The text of a recorded Decision's trace, as the decisions table holds it.
     pub fn decision_trace(&self, id: DecisionId) -> Result<Option<Value>, KernelError> {
-        let reader = self.store.reader()?;
-        let mut statement = reader.prepare("SELECT body FROM decisions WHERE id = ?1")?;
-        let mut rows = statement.query([id.to_string()])?;
-        match rows.next()? {
-            Some(row) => {
-                let body: String = row.get(0)?;
-                Ok(serde_json::from_str(&body).ok())
+        let body: Option<String> = self.store.with_reader(|conn| {
+            let mut statement = conn.prepare_cached("SELECT body FROM decisions WHERE id = ?1")?;
+            let mut rows = statement.query([id.to_string()])?;
+            match rows.next()? {
+                Some(row) => Ok(Some(row.get(0)?)),
+                None => Ok(None),
             }
-            None => Ok(None),
-        }
+        })?;
+        Ok(body.and_then(|text| serde_json::from_str(&text).ok()))
     }
 
     /// The Operation a key names under its scope.
@@ -151,13 +154,19 @@ impl Kernel {
         if let Some(record) = self.core.records.get(&operation) {
             return Ok(record.decisions.clone());
         }
-        let reader = self.store.reader()?;
-        let mut statement =
-            reader.prepare("SELECT id FROM decisions WHERE operation = ?1 ORDER BY rowid")?;
-        let rows = statement.query_map([operation.to_string()], |row| row.get::<_, String>(0))?;
-        let mut ids = Vec::new();
-        for row in rows {
-            let text = row?;
+        let texts: Vec<String> = self.store.with_reader(|conn| {
+            let mut statement = conn
+                .prepare_cached("SELECT id FROM decisions WHERE operation = ?1 ORDER BY rowid")?;
+            let rows =
+                statement.query_map([operation.to_string()], |row| row.get::<_, String>(0))?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })?;
+        let mut ids = Vec::with_capacity(texts.len());
+        for text in texts {
             ids.push(
                 text.parse()
                     .map_err(|_| KernelError::Corrupt(format!("decision ID {text}")))?,

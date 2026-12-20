@@ -2,11 +2,69 @@
 //! without a reply (cancelled or expired), and exits promptly when resumed or when the process
 //! closes.
 
+use std::path::{Path, PathBuf};
 use std::sync::{PoisonError, Weak};
 
 use serde_json::json;
 use sw_bundle::frame as protocol;
 use sw_kernel::OperationId;
+
+/// The broker's socket in a process's private directory, for a bundle with destinations.
+pub const BROKER_SOCKET: &str = "broker.sock";
+
+/// The longest Unix socket path every supported system accepts: macOS allows 103 bytes,
+/// Linux 107.
+pub const MAX_SOCKET_PATH: usize = 103;
+
+/// A start's private directory under `work`: named by the start alone, the 26 characters of
+/// its ULID, so that the broker socket in it fits a Unix socket path under a long state
+/// directory.
+pub(crate) fn private_dir(work: &Path, start: OperationId) -> PathBuf {
+    let name = start.to_string();
+    work.join(name.strip_prefix("op_").unwrap_or(&name))
+}
+
+/// Armed RAII guard that deletes an extension's private working directory if dropped before
+/// ownership transfers to a live [`Process`].
+pub(crate) struct DirGuard {
+    dir: PathBuf,
+    armed: bool,
+}
+
+impl DirGuard {
+    pub(crate) fn new(dir: PathBuf) -> Self {
+        Self { dir, armed: true }
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.dir
+    }
+
+    pub(crate) fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for DirGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+}
+
+/// The broker's socket in `dir`, or why a Unix socket cannot be bound there.
+pub(crate) fn broker_socket(dir: &Path) -> Result<PathBuf, String> {
+    let socket = dir.join(BROKER_SOCKET);
+    let length = socket.as_os_str().len();
+    if length > MAX_SOCKET_PATH {
+        return Err(format!(
+            "its socket path is {length} bytes and Unix sockets allow at most {MAX_SOCKET_PATH}; shorten the state directory: {}",
+            socket.display()
+        ));
+    }
+    Ok(socket)
+}
 
 use crate::host::{self, Process};
 use crate::host_callbacks_cursor::Asked;

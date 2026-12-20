@@ -5,7 +5,7 @@
 //! chunk probing, verified chunk insertion, and atomic 3-way conflict-checked tree application.
 
 pub(crate) use crate::fs_cas_apply::apply;
-use crate::fs_transfer::{hash_file, hex_digest, is_hex64, sync_dir};
+use crate::fs_transfer::{hash_file, hex_digest, is_hex64};
 use crate::fsys;
 use crate::path_guard::{self, io_problem, problem};
 use std::collections::{HashMap, HashSet};
@@ -13,6 +13,7 @@ use std::fs::File;
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use sw_guest_protocol::b64;
 use sw_guest_protocol::sha256::{self, Sha256};
 use sw_guest_protocol::wire::{
@@ -23,7 +24,49 @@ use sw_guest_protocol::wire::{
 const MAX_MANIFEST_ENTRIES: usize = 100_000;
 const MIN_CHUNK_BYTES: usize = 4096;
 const MAX_CAS_CACHE_BYTES: u64 = 512 << 20;
+const CAS_RECONCILE_EVERY: u64 = 128;
 static CAS_TEMP_SERIAL: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Default)]
+struct StoreState {
+    tracked_bytes: Option<u64>,
+    puts_since_scan: u64,
+    #[cfg(test)]
+    scan_count: u64,
+}
+
+type StoreId = (u64, u64);
+/// Per-store lock and byte tracker keyed by `(st_dev, st_ino)` from `fstat` on the store dir fd.
+static CAS_STORES: Mutex<Option<HashMap<StoreId, Arc<Mutex<StoreState>>>>> = Mutex::new(None);
+
+fn store_id(store: &OwnedFd) -> Result<StoreId, Problem> {
+    fsys::fstat(store)
+        .map(|st| st.id)
+        .map_err(|e| io_problem(&e, "sw-cas"))
+}
+
+fn store_lock(id: StoreId) -> Arc<Mutex<StoreState>> {
+    let mut map = CAS_STORES.lock().unwrap_or_else(PoisonError::into_inner);
+    Arc::clone(
+        map.get_or_insert_with(HashMap::new)
+            .entry(id)
+            .or_insert_with(|| Arc::new(Mutex::new(StoreState::default()))),
+    )
+}
+
+#[cfg(test)]
+fn get_tracked_for_test(id: StoreId) -> Option<u64> {
+    let lock = store_lock(id);
+    let state = lock.lock().unwrap_or_else(PoisonError::into_inner);
+    state.tracked_bytes
+}
+
+#[cfg(test)]
+fn scan_count_for_test(id: StoreId) -> u64 {
+    let lock = store_lock(id);
+    let state = lock.lock().unwrap_or_else(PoisonError::into_inner);
+    state.scan_count
+}
 
 pub(crate) fn next_temp_name() -> String {
     let n = CAS_TEMP_SERIAL.fetch_add(1, Ordering::Relaxed);
@@ -73,14 +116,50 @@ pub(crate) fn open_shard(
     }
 }
 
-fn evict_cas_over_budget(store: &OwnedFd, keep: &str, budget: u64) -> Result<(), Problem> {
-    let listing = match std::fs::read_dir(format!("/proc/self/fd/{}", store.as_raw_fd())) {
-        Ok(l) => l,
-        Err(_) => return Ok(()),
-    };
+fn account_and_evict_cas_locked(
+    state: &mut StoreState,
+    store: &OwnedFd,
+    keep: &str,
+    added: u64,
+    replaced: u64,
+    budget: u64,
+) {
+    state.puts_since_scan = state.puts_since_scan.saturating_add(1);
+    let should_reconcile = state.puts_since_scan >= CAS_RECONCILE_EVERY;
+    if !should_reconcile && let Some(prev) = state.tracked_bytes {
+        let next = prev.saturating_sub(replaced).saturating_add(added);
+        state.tracked_bytes = Some(next);
+        if next <= budget {
+            return;
+        }
+    }
+    #[cfg(test)]
+    {
+        state.scan_count = state.scan_count.saturating_add(1);
+    }
+    match evict_cas_over_budget(store, keep, budget) {
+        Some(total) => {
+            state.tracked_bytes = Some(total);
+            state.puts_since_scan = 0;
+        }
+        // Leave tracked state uninitialised on read_dir failure so the next put retries scanning
+        // instead of poisoning the budget tracker with 0.
+        None => {
+            state.tracked_bytes = None;
+        }
+    }
+}
+
+fn evict_cas_over_budget(store: &OwnedFd, keep: &str, budget: u64) -> Option<u64> {
+    let listing = std::fs::read_dir(format!("/proc/self/fd/{}", store.as_raw_fd())).ok()?;
     let mut entries: Vec<(i64, u64, String, String)> = Vec::new();
     let mut total = 0u64;
-    for shard_entry in listing.flatten() {
+    let mut scan_complete = true;
+    for shard_res in listing {
+        let Ok(shard_entry) = shard_res else {
+            scan_complete = false;
+            continue;
+        };
         let Ok(shard_name) = shard_entry.file_name().into_string() else {
             continue;
         };
@@ -88,29 +167,44 @@ fn evict_cas_over_budget(store: &OwnedFd, keep: &str, budget: u64) -> Result<(),
             continue;
         }
         let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW;
-        let Ok(shard_fd) = fsys::openat(store, &shard_name, flags, 0) else {
-            continue;
+        let shard_fd = match fsys::openat(store, &shard_name, flags, 0) {
+            Ok(fd) => fd,
+            Err(e) if e.raw_os_error() == Some(libc::ENOENT) => continue,
+            Err(_) => {
+                scan_complete = false;
+                continue;
+            }
         };
         let Ok(objs) = std::fs::read_dir(format!("/proc/self/fd/{}", shard_fd.as_raw_fd())) else {
+            scan_complete = false;
             continue;
         };
-        for obj in objs.flatten() {
+        for obj_res in objs {
+            let Ok(obj) = obj_res else {
+                scan_complete = false;
+                continue;
+            };
             let Ok(name) = obj.file_name().into_string() else {
                 continue;
             };
             if !is_hex64(&name) {
                 continue;
             }
-            if let Ok(st) = fsys::lstat_at(&shard_fd, &name)
-                && st.is_file()
-            {
-                total = total.saturating_add(st.size);
-                entries.push((st.mtime_ms, st.size, shard_name.clone(), name));
+            match fsys::lstat_at(&shard_fd, &name) {
+                Ok(st) if st.is_file() => {
+                    total = total.saturating_add(st.size);
+                    entries.push((st.mtime_ms, st.size, shard_name.clone(), name));
+                }
+                Ok(_) => {}
+                Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {}
+                Err(_) => {
+                    scan_complete = false;
+                }
             }
         }
     }
     if total <= budget {
-        return Ok(());
+        return scan_complete.then_some(total);
     }
     entries.sort_by_key(|(mtime, _, _, _)| *mtime);
     for (_, size, shard_name, name) in entries {
@@ -127,7 +221,7 @@ fn evict_cas_over_budget(store: &OwnedFd, keep: &str, budget: u64) -> Result<(),
             total = total.saturating_sub(size);
         }
     }
-    Ok(())
+    scan_complete.then_some(total)
 }
 
 pub(crate) fn check_case_collisions<'a>(
@@ -152,16 +246,17 @@ fn hash_file_chunks(
     file: &mut File,
     path: &str,
     chunk_size: usize,
+    buf: &mut [u8],
 ) -> Result<(u64, String, Vec<String>), Problem> {
-    let mut whole = Sha256::new();
+    let mut whole: Option<Sha256> = None;
     let mut chunks = Vec::new();
-    let mut buf = vec![0u8; chunk_size];
     let mut total = 0u64;
+    let mut pending_single: Option<(Vec<u8>, String)> = None;
     loop {
         let mut filled = 0usize;
         while filled < chunk_size {
             let n = file
-                .read(&mut buf[filled..])
+                .read(&mut buf[filled..chunk_size])
                 .map_err(|e| io_problem(&e, path))?;
             if n == 0 {
                 break;
@@ -172,15 +267,37 @@ fn hash_file_chunks(
             break;
         }
         let slice = &buf[..filled];
-        whole.update(slice);
-        chunks.push(hex_digest(&sha256::digest(slice)));
         total = total.saturating_add(filled as u64);
+        let chunk_digest = hex_digest(&sha256::digest(slice));
+        if chunks.is_empty() && filled < chunk_size {
+            // Single-chunk file reached EOF on the first read: chunk digest == whole-file digest.
+            return Ok((total, chunk_digest.clone(), vec![chunk_digest]));
+        }
+        if let Some((first_bytes, _)) = pending_single.take() {
+            let mut h = Sha256::new();
+            h.update(&first_bytes);
+            h.update(slice);
+            whole = Some(h);
+        } else if let Some(h) = whole.as_mut() {
+            h.update(slice);
+        } else {
+            pending_single = Some((slice.to_vec(), chunk_digest.clone()));
+        }
+        chunks.push(chunk_digest);
     }
-    Ok((total, hex_digest(&whole.finish()), chunks))
+    let whole_hex = if let Some((_, single_digest)) = pending_single {
+        single_digest
+    } else if let Some(h) = whole {
+        hex_digest(&h.finish())
+    } else {
+        hex_digest(&Sha256::new().finish())
+    };
+    Ok((total, whole_hex, chunks))
 }
 
 struct ManifestWalk {
     chunk_size: usize,
+    buf: Vec<u8>,
     limit: usize,
     entries: Vec<CasManifestEntry>,
     total_bytes: u64,
@@ -249,7 +366,8 @@ impl ManifestWalk {
                     }
                 };
             let mut file = File::from(fd);
-            let (size, sha256, chunks) = hash_file_chunks(&mut file, &path, self.chunk_size)?;
+            let (size, sha256, chunks) =
+                hash_file_chunks(&mut file, &path, self.chunk_size, &mut self.buf)?;
             self.total_bytes = self.total_bytes.saturating_add(size);
             self.entries.push(CasManifestEntry {
                 path,
@@ -277,6 +395,7 @@ pub(crate) fn manifest(home: &str, req: &CasManifestReq) -> Result<CasManifestRe
     };
     let mut walk = ManifestWalk {
         chunk_size,
+        buf: vec![0u8; chunk_size],
         limit,
         entries: Vec::new(),
         total_bytes: 0,
@@ -361,6 +480,7 @@ fn put_with_budget(home: &str, req: &CasPutReq, budget: u64) -> Result<CasPutRes
         ));
     }
     let store = open_cas_store(home)?;
+    let id = store_id(&store)?;
     let Some(shard_fd) = open_shard(&store, &req.digest, true)? else {
         return Err(problem("io", "could not open CAS shard"));
     };
@@ -378,22 +498,40 @@ fn put_with_budget(home: &str, req: &CasPutReq, budget: u64) -> Result<CasPutRes
             });
         }
     }
+    // Decode, SHA-256 verify, write, and sync_data outside the per-store mutex so concurrent
+    // uploads run in parallel. Only publication, replacement accounting, and eviction serialise.
     let temp = next_temp_name();
     let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW;
     let fd = fsys::openat(&shard_fd, &temp, flags, 0o600).map_err(|e| io_problem(&e, &temp))?;
     let mut file = File::from(fd);
-    if let Err(e) = file.write_all(&data).and_then(|()| file.sync_all()) {
+    // `.cache/sw-cas` is a rebuildable, content-addressed cache re-verified by SHA-256 during
+    // `cas.apply`: `sync_data()` flushes chunk bytes/size before atomic rename (avoiding
+    // zero-byte corrupt entries under delayed allocation), while skipping per-chunk `sync_dir`
+    // avoids an extra metadata fsync on every uploaded chunk (a lost entry simply re-uploads).
+    if let Err(e) = file.write_all(&data).and_then(|()| file.sync_data()) {
         drop(file);
         let _ = fsys::unlinkat(&shard_fd, &temp);
         return Err(io_problem(&e, &req.digest));
     }
     drop(file);
+    let lock = store_lock(id);
+    let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
+    let replaced_bytes = fsys::lstat_at(&shard_fd, &req.digest)
+        .ok()
+        .filter(fsys::Stat::is_file)
+        .map_or(0, |st| st.size);
     if let Err(e) = fsys::renameat(&shard_fd, &temp, &req.digest) {
         let _ = fsys::unlinkat(&shard_fd, &temp);
         return Err(io_problem(&e, &req.digest));
     }
-    sync_dir(&shard_fd, &req.digest)?;
-    evict_cas_over_budget(&store, &req.digest, budget)?;
+    account_and_evict_cas_locked(
+        &mut state,
+        &store,
+        &req.digest,
+        data.len() as u64,
+        replaced_bytes,
+        budget,
+    );
     Ok(CasPutResp {
         stored: true,
         size: data.len() as u64,
@@ -782,6 +920,139 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(collision.code, "case_collision");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn eviction_skips_shard_rescans_when_under_budget_and_evicts_when_over() {
+        let base = temp_home("evict-tracked");
+        let home = base.to_str().unwrap();
+        let store = open_cas_store(home).unwrap();
+        let id = store_id(&store).unwrap();
+
+        // First put performs one initial shard scan to seed the tracked total.
+        // Subsequent puts under the budget must NOT walk all shard directories.
+        let c1 = vec![b'1'; 100];
+        let c2 = vec![b'2'; 100];
+        let c3 = vec![b'3'; 100];
+        let c4 = vec![b'4'; 150];
+        let budget = 350u64;
+
+        for chunk in [&c1, &c2, &c3] {
+            let d = sha(chunk);
+            put_with_budget(
+                home,
+                &CasPutReq {
+                    root: "work".into(),
+                    digest: d,
+                    data_b64: b64::encode(chunk),
+                },
+                budget,
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            scan_count_for_test(id),
+            1,
+            "only the first put should scan shards while cumulative size <= budget"
+        );
+
+        // Exceeding budget (300 + 150 = 450 > 350) triggers eviction and resets tracked total.
+        let d4 = sha(&c4);
+        put_with_budget(
+            home,
+            &CasPutReq {
+                root: "work".into(),
+                digest: d4.clone(),
+                data_b64: b64::encode(&c4),
+            },
+            budget,
+        )
+        .unwrap();
+        assert_eq!(
+            scan_count_for_test(id),
+            2,
+            "exceeding budget should trigger exactly one eviction scan"
+        );
+        let tracked = get_tracked_for_test(id).expect("tracked total must be recorded");
+        assert!(tracked <= budget, "tracked {tracked} > budget {budget}");
+        // Newly written chunk is always kept.
+        let shard = open_shard(&store, &d4, false).unwrap().unwrap();
+        assert!(fsys::lstat_at(&shard, &d4).is_ok());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn concurrent_puts_serialise_accounting_and_respect_budget() {
+        let base = temp_home("evict-concurrent");
+        let home = base.to_str().unwrap();
+        let store = open_cas_store(home).unwrap();
+        let id = store_id(&store).unwrap();
+        let budget = 500u64;
+
+        let handles: Vec<_> = (0u8..12)
+            .map(|i| {
+                let home = home.to_owned();
+                std::thread::spawn(move || {
+                    let chunk = vec![i; 100];
+                    let d = sha(&chunk);
+                    put_with_budget(
+                        &home,
+                        &CasPutReq {
+                            root: "work".into(),
+                            digest: d,
+                            data_b64: b64::encode(&chunk),
+                        },
+                        budget,
+                    )
+                    .unwrap();
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        let tracked = get_tracked_for_test(id).expect("tracked total must be recorded");
+        assert!(tracked <= budget, "tracked {tracked} > budget {budget}");
+        let on_disk = evict_cas_over_budget(&store, "", u64::MAX).unwrap();
+        assert_eq!(
+            on_disk, tracked,
+            "tracked bytes must match actual bytes on disk after concurrent puts"
+        );
+        assert!(on_disk <= budget, "on_disk {on_disk} > budget {budget}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn manifest_single_chunk_exact_boundary_matches_whole_file_digest() {
+        let base = temp_home("single-chunk");
+        let home = base.to_str().unwrap();
+        let small = b"short".to_vec();
+        let exact = vec![b'x'; 4096];
+        let multi = vec![b'y'; 4097];
+        std::fs::write(base.join("work/small.bin"), &small).unwrap();
+        std::fs::write(base.join("work/exact.bin"), &exact).unwrap();
+        std::fs::write(base.join("work/multi.bin"), &multi).unwrap();
+
+        let resp = manifest(
+            home,
+            &CasManifestReq {
+                root: "work".into(),
+                max_entries: 100,
+                chunk_size: 4096,
+            },
+        )
+        .unwrap();
+        assert_eq!(resp.entries.len(), 3);
+        let by_path: HashMap<_, _> = resp.entries.iter().map(|e| (e.path.as_str(), e)).collect();
+        assert_eq!(by_path["small.bin"].sha256, sha(&small));
+        assert_eq!(by_path["small.bin"].chunks, vec![sha(&small)]);
+        assert_eq!(by_path["exact.bin"].sha256, sha(&exact));
+        assert_eq!(by_path["exact.bin"].chunks, vec![sha(&exact)]);
+        assert_eq!(by_path["multi.bin"].sha256, sha(&multi));
+        assert_eq!(by_path["multi.bin"].chunks.len(), 2);
 
         let _ = std::fs::remove_dir_all(&base);
     }

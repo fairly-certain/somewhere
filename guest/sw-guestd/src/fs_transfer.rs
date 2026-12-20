@@ -73,15 +73,37 @@ pub(crate) fn open_parent_nofollow(
     path: &str,
     create_missing: bool,
 ) -> Result<(OwnedFd, String), Problem> {
+    open_parent_nofollow_track(root, parts, path, create_missing, None)
+}
+
+/// Like [`open_parent_nofollow`], notifying `on_created` immediately for each ancestor directory
+/// whose child was newly created so callers can enforce bounded FD caps and propagate errors.
+pub(crate) fn open_parent_nofollow_track(
+    root: &Root,
+    parts: &[String],
+    path: &str,
+    create_missing: bool,
+    mut on_created: Option<&mut dyn FnMut(String, OwnedFd) -> Result<(), Problem>>,
+) -> Result<(OwnedFd, String), Problem> {
     let Some((file_name, parents)) = parts.split_last() else {
         return Err(problem("invalid_path", "file path may not be empty"));
     };
     let mut current = root.fd().try_clone().map_err(|e| io_problem(&e, path))?;
     let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW;
-    for part in parents {
+    for (idx, part) in parents.iter().enumerate() {
         if create_missing {
             match fsys::mkdirat(&current, part, 0o755) {
-                Ok(()) => {}
+                Ok(()) => {
+                    if let Some(cb) = on_created.as_deref_mut() {
+                        let parent_dup = current.try_clone().map_err(|e| io_problem(&e, path))?;
+                        let label = if idx == 0 {
+                            ".".to_owned()
+                        } else {
+                            parents[..idx].join("/")
+                        };
+                        cb(label, parent_dup)?;
+                    }
+                }
                 Err(e) if e.raw_os_error() == Some(libc::EEXIST) => {}
                 Err(e) => return Err(io_problem(&e, path)),
             }

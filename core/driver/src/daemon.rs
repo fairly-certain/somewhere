@@ -124,6 +124,19 @@ impl Input {
                 | Input::Call(_)
         )
     }
+
+    /// Whether handling this input may enqueue effects or transition kernel state.
+    pub(crate) fn may_mutate(&self) -> bool {
+        matches!(
+            self,
+            Input::Submit { .. }
+                | Input::Deliver { .. }
+                | Input::Call(_)
+                | Input::Effect(_)
+                | Input::Lost(_)
+                | Input::Tick
+        )
+    }
 }
 
 pub(crate) struct Shared {

@@ -68,8 +68,8 @@ mod workspace_fs_fallback;
 
 pub use ansi::strip_ansi;
 pub use cas_sync::{
-    CasSyncReport, LocalTreeSource, sync_tree_negotiated, sync_tree_via_file_transfer,
-    sync_tree_via_guest_cas,
+    CasSyncReport, LocalTreeSource, stat_files_bounded, sync_tree_negotiated,
+    sync_tree_via_file_transfer, sync_tree_via_guest_cas,
 };
 pub use cas_sync_plan::{CasSyncBaseline, CasSyncPlan, check_tree_path_collisions, plan_cas_sync};
 pub use daily_spend::DailySpendTracker;

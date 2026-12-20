@@ -15,7 +15,7 @@ impl Docker {
     pub(crate) async fn checked(&self, step: &str) -> Result<ReadinessReading, ProviderError> {
         {
             Ok(match step {
-                STEP_ENGINE => match self.engine.known(None).await {
+                STEP_ENGINE => match self.engine.known_live(None).await {
                     Ok(version) => ReadinessReading {
                         holds: true,
                         detail: format!(
@@ -37,7 +37,7 @@ impl Docker {
                         fix: Some("sudo systemctl start docker".into()),
                     },
                 },
-                STEP_IMAGE => match self.engine.known(None).await {
+                STEP_IMAGE => match self.engine.known_live(None).await {
                     Err(error @ EngineError::Unrecorded { .. }) => ReadinessReading {
                         holds: false,
                         detail: error.to_string(),

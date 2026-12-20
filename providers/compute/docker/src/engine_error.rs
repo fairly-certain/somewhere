@@ -75,3 +75,20 @@ pub enum Removed {
     /// 404: already gone.
     Gone,
 }
+
+/// The engine's error answer as a refusal.
+pub(crate) fn refusal(what: &'static str, answer: &sw_compute::HttpResponse) -> EngineError {
+    let message = serde_json::from_slice::<crate::wire::ErrorResponse>(&answer.body)
+        .map(|e| e.message)
+        .unwrap_or_else(|_| {
+            String::from_utf8_lossy(&answer.body)
+                .chars()
+                .take(200)
+                .collect()
+        });
+    EngineError::Refused {
+        what,
+        status: answer.status,
+        message,
+    }
+}

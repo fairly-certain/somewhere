@@ -32,6 +32,23 @@ use crate::wire::{ContainerInspect, ContainerStatus};
 /// ranged downloads never re-fetch the whole container archive per chunk.
 const DIRECT_PARTIAL_RANGE_LIMIT: u64 = 256 * 1024;
 
+/// Small regular files use zero-shell `GET /archive` stat directly, avoiding `docker exec`
+/// overhead and preserving compatibility with distroless/minimal/non-root containers.
+const SMALL_STAT_ARCHIVE_BYTES: u64 = 64 * 1024;
+
+fn is_fallback_stat_recoverable(err: &ProviderError) -> bool {
+    match err {
+        ProviderError::Refused(r) => {
+            r.reason != reason::SW_PROVIDER_TIMEOUT
+                && r.reason != reason::SW_PROVIDER_TARGET_ABSENT
+                && r.reason != reason::SW_PROVIDER_OWNER_CONFLICT
+                && r.reason != reason::SW_PROVIDER_OWNER_REVOKED
+        }
+        ProviderError::Failed { .. } => true,
+        ProviderError::OutcomeUnknown { .. } => false,
+    }
+}
+
 /// Native Docker [`FileTransfer`] implementation.
 pub(crate) struct DockerFileTransfer {
     pub(super) docker: Arc<Docker>,
@@ -272,8 +289,39 @@ impl FileTransfer for DockerFileTransfer {
                     mode: Some(head_stat.mode & 0o777),
                 }));
             }
-            if head_stat.size > MAX_DIRECT_ARCHIVE_BYTES {
-                return self.fallback.stat_file(op, request).await;
+            let head_mode = head_stat.mode & 0o777;
+            if head_stat.size == 0 {
+                return Ok(FileTransferReply::Ok(TransferStatReply {
+                    exists: true,
+                    kind: Some(TransferEntryKind::Regular),
+                    size: 0,
+                    sha256: Some(sha256_hex(&[])),
+                    mode: Some(head_mode),
+                }));
+            }
+            // Large regular files (> 64 KiB) hash inside the container via `fallback.stat_file`
+            // instead of downloading up to 4 MiB over `GET /archive`, falling back to `GET /archive`
+            // on container-tooling/shell/permission errors (or a spurious `exists == false` after
+            // `HEAD /archive` succeeded, e.g. non-root shell lacking parent traverse) while always
+            // preserving `head_mode`.
+            if head_stat.size > SMALL_STAT_ARCHIVE_BYTES {
+                match self.fallback.stat_file(op, request.clone()).await {
+                    Ok(FileTransferReply::Ok(mut reply)) if reply.exists => {
+                        reply.mode = Some(head_mode);
+                        return Ok(FileTransferReply::Ok(reply));
+                    }
+                    Ok(FileTransferReply::Ok(_)) if head_stat.size <= MAX_DIRECT_ARCHIVE_BYTES => {}
+                    Ok(FileTransferReply::Ok(reply)) => {
+                        return Ok(FileTransferReply::Ok(reply));
+                    }
+                    Ok(FileTransferReply::NotRunning(state)) => {
+                        return Ok(FileTransferReply::NotRunning(state));
+                    }
+                    Err(err)
+                        if head_stat.size <= MAX_DIRECT_ARCHIVE_BYTES
+                            && is_fallback_stat_recoverable(&err) => {}
+                    Err(err) => return Err(err),
+                }
             }
             let tar = match self
                 .docker
@@ -302,7 +350,7 @@ impl FileTransfer for DockerFileTransfer {
                 kind: Some(entry.kind),
                 size,
                 sha256,
-                mode: Some(entry.mode),
+                mode: Some(head_mode),
             }))
         })
     }
@@ -534,3 +582,7 @@ impl FileTransfer for DockerFileTransfer {
         })
     }
 }
+
+#[cfg(test)]
+#[path = "file_transfer_tests.rs"]
+mod tests;

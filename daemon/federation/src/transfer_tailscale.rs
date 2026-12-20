@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use sw_kernel::{Code, EffectError, EffectFuture};
 
 use crate::Federation;
@@ -14,6 +14,25 @@ use crate::transfer_client::{
 };
 
 const PEER_TRANSFER_EXCHANGE_TIMEOUT: Duration = Duration::from_secs(120);
+/// Upper bound on non-range responses (open/commit/error JSON) buffered into memory.
+const MAX_CONTROL_RESPONSE_BYTES: usize = 1 << 20;
+/// Upper bound on error JSON body buffered for a rejected range request.
+const MAX_ERROR_RESPONSE_BYTES: usize = 64 << 10;
+
+/// Extracts the requested `length` query parameter from a `GET .../ranges?...` path.
+fn requested_range_length(method: &Method, path_and_query: &str) -> Option<u64> {
+    if method != Method::GET {
+        return None;
+    }
+    let (path, query) = path_and_query.split_once('?')?;
+    if !path.ends_with("/ranges") {
+        return None;
+    }
+    query.split('&').find_map(|pair| {
+        let (k, v) = pair.split_once('=')?;
+        (k == "length").then(|| v.parse::<u64>().ok()).flatten()
+    })
+}
 
 /// Authenticated Tailscale HTTPS transport speaking `/v1/peers/transfers/*` to one peer daemon.
 #[derive(Debug, Clone)]
@@ -60,6 +79,7 @@ impl PeerTransferTransport for TailscalePeerTransferTransport {
                 retryable: true,
             })?;
             let url = format!("{base}{}", req.path_and_query);
+            let range_limit = requested_range_length(&req.method, &req.path_and_query);
             let method =
                 reqwest::Method::from_bytes(req.method.as_str().as_bytes()).map_err(|e| {
                     EffectError {
@@ -83,7 +103,7 @@ impl PeerTransferTransport for TailscalePeerTransferTransport {
             if !req.body.is_empty() {
                 builder = builder.body(req.body);
             }
-            let resp = builder.send().await.map_err(|e| EffectError {
+            let mut resp = builder.send().await.map_err(|e| EffectError {
                 code: Code::Failed,
                 reason: transfer_reason::SW_TRANSFER_REVOKED,
                 message: format!("peer transfer request failed: {e}"),
@@ -136,17 +156,43 @@ impl PeerTransferTransport for TailscalePeerTransferTransport {
                     headers.insert(name, val);
                 }
             }
-            let body = resp
-                .bytes()
-                .await
-                .map_err(|e| EffectError {
+            let max_bytes = match (status.is_success(), range_limit) {
+                (true, Some(limit)) => usize::try_from(limit).unwrap_or(usize::MAX),
+                (false, Some(_)) => MAX_ERROR_RESPONSE_BYTES,
+                _ => MAX_CONTROL_RESPONSE_BYTES,
+            };
+            if let Some(len) = resp.content_length()
+                && len > max_bytes as u64
+            {
+                return Err(EffectError {
                     code: Code::Failed,
-                    reason: transfer_reason::SW_TRANSFER_REVOKED,
-                    message: format!("peer transfer stream interrupted: {e}"),
+                    reason: transfer_reason::SW_TRANSFER_INTEGRITY,
+                    message: format!("peer transfer response size {len} exceeds bound {max_bytes}"),
                     chain: Vec::new(),
-                    retryable: true,
-                })?
-                .to_vec();
+                    retryable: false,
+                });
+            }
+            let mut body = Vec::new();
+            while let Some(chunk) = resp.chunk().await.map_err(|e| EffectError {
+                code: Code::Failed,
+                reason: transfer_reason::SW_TRANSFER_REVOKED,
+                message: format!("peer transfer stream interrupted: {e}"),
+                chain: Vec::new(),
+                retryable: true,
+            })? {
+                if body.len().saturating_add(chunk.len()) > max_bytes {
+                    return Err(EffectError {
+                        code: Code::Failed,
+                        reason: transfer_reason::SW_TRANSFER_INTEGRITY,
+                        message: format!(
+                            "peer transfer response body exceeded bound {max_bytes} bytes"
+                        ),
+                        chain: Vec::new(),
+                        retryable: false,
+                    });
+                }
+                body.extend_from_slice(&chunk);
+            }
             Ok(PeerTransferHttpResponse {
                 status,
                 headers,

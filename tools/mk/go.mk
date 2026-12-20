@@ -213,7 +213,9 @@ install-local:
 		if [ -x dist/openvpn/openvpn ]; then install -m 0755 dist/openvpn/openvpn "$$dir/sw-openvpn"; fi; \
 	fi
 
-DEV_PROFILE ?= dev
+# Default to `gates` (optimised, no debug_assertions, no LTO) for fast local links and
+# realistic runtime performance. Pass DEV_PROFILE=dev for unoptimised debugging builds.
+DEV_PROFILE ?= gates
 DEV_TARGET_DIR = $(if $(filter dev,$(DEV_PROFILE)),debug,$(DEV_PROFILE))
 dev-install: build-cross
 ifeq ($(DEV_PROFILE),dist)

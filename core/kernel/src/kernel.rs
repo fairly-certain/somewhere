@@ -924,8 +924,9 @@ pub(crate) fn scope(record: &Operation) -> Scope {
 /// The kernel: the log writer, the folds, the wake index, the Leases, the buckets and the
 /// registry, owned by one thread.
 pub struct Kernel {
-    pub(crate) store: Store,
+    // Declared before `store` so `core.retention`'s cached reader drops before `Store`'s lock.
     pub(crate) core: Core,
+    pub(crate) store: Store,
 }
 
 impl std::fmt::Debug for Kernel {
@@ -1487,10 +1488,11 @@ impl Kernel {
                 let seqs = crate::faults::committed(&committed);
                 #[cfg(debug_assertions)]
                 let mut steps = crate::invariant::Steps::new(&committed);
-                let daemon = core.daemon;
                 let artifact = |r| {
-                    let reader = store.reader().ok()?;
-                    LogReader::new(reader, daemon).artifact(r).ok().flatten()
+                    store
+                        .with_reader(|conn| Ok(crate::log::LogReader::artifact_conn(conn, r)))
+                        .ok()
+                        .flatten()
                 };
                 for (cursor, entry) in committed {
                     core.published.push((cursor, entry.clone()));
@@ -1525,9 +1527,11 @@ impl Kernel {
                 core.pending_verified.clear();
                 core.pending_decisions.clear();
                 core.pending_ephemeral_results.clear();
-                let reader = store.reader()?;
-                core.leases = LeaseTable::load(&reader)?;
-                core.buckets = Buckets::load(&reader)?;
+                store.with_reader(|conn| {
+                    core.leases = LeaseTable::load(conn)?;
+                    core.buckets = Buckets::load(conn)?;
+                    Ok(())
+                })?;
                 match refused {
                     Some(refusal) => Err(KernelError::Refused(*refusal)),
                     None => Err(KernelError::Store(error)),
@@ -2159,7 +2163,7 @@ impl Kernel {
         }
     }
 
-    /// The earliest stored wake instant.
+    /// The earliest stored wake instant, including ask deadlines and contested Lease expiries.
     pub fn next_wake(&self) -> Option<Timestamp> {
         let asks = self.core.records.values().filter_map(|r| {
             r.waiting
@@ -2171,7 +2175,14 @@ impl Kernel {
                 .parse()
                 .ok()
         });
-        self.core.wake.next_wake().into_iter().chain(asks).min()
+        [
+            self.core.wake.next_wake(),
+            self.core.leases.next_fence_wake(),
+        ]
+        .into_iter()
+        .flatten()
+        .chain(asks)
+        .min()
     }
 
     /// One View page.

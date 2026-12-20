@@ -175,6 +175,16 @@ impl LeaseTable {
         self.state.due_fences(now)
     }
 
+    /// The earliest expiry instant of any unfenced, waited-on Lease eligible for expiry fencing.
+    pub(crate) fn next_fence_wake(&self) -> Option<Timestamp> {
+        self.all()
+            .filter(|l| {
+                !l.fenced && !l.waiting.is_empty() && !matches!(l.mode, Mode::Owner | Mode::Busy)
+            })
+            .map(|l| l.expires)
+            .min()
+    }
+
     /// Where the resource's Lease stands at `now`.
     pub fn standing(&self, kind: ResourceKind, id: &str, now: Timestamp) -> LeaseAt<'_> {
         self.state.standing(kind, id, now)

@@ -11,7 +11,7 @@ mod keys;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
 
-use sw_store::{Full, Reader, Txn};
+use sw_store::{Full, StoreError, Txn};
 
 use crate::cursor::{Cursor, Seq};
 use crate::entry::{Admitted, Body, Entry, EntryKind};
@@ -28,45 +28,10 @@ use crate::state::TerminalKind;
 #[cfg(test)]
 pub(crate) use keys::INTENT_KEYS_TABLE;
 pub(crate) use keys::{
-    DURABLE_ENTRY_WINDOW, ReadCache, check_existing_intent, ensure_decisions_index,
-    ensure_intent_keys, entry_window_after_seq_conn, operation_last_seq_conn, record_intent_keys,
+    DURABLE_ENTRY_WINDOW, ReadCache, ReaderCell, ResourceDisposition, check_existing_intent,
+    ensure_decisions_index, ensure_intent_keys, entry_window_after_seq_conn,
+    operation_last_seq_conn, record_intent_keys,
 };
-
-/// Whether a settled Operation releases its resource's Leases or keeps them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ResourceDisposition {
-    Release,
-    Keep,
-}
-
-impl ResourceDisposition {
-    pub(crate) fn from_keep(keep: bool) -> Self {
-        if keep { Self::Keep } else { Self::Release }
-    }
-    pub(crate) fn is_keep(self) -> bool {
-        self == Self::Keep
-    }
-}
-
-impl pipeline::Conclusion {
-    pub(crate) fn failed(
-        state: TerminalKind,
-        code: crate::error::Code,
-        reason: crate::reason::Reason,
-        message: impl Into<String>,
-    ) -> Self {
-        Self {
-            error: Some(crate::entry::ResultError {
-                code,
-                reason,
-                message: message.into(),
-                chain: Vec::new(),
-                persistence: crate::reason::Persistence::Transient,
-            }),
-            ..Self::base(state)
-        }
-    }
-}
 
 /// Default maximum number of unpinned settled Operation records kept in memory.
 pub(crate) const DEFAULT_SETTLED_WINDOW: usize = 1_024;
@@ -77,6 +42,7 @@ const REPLAY_BATCH: usize = 4_096;
 /// Retention tracking and transient SQLite fallback caches held on [`Core`].
 pub(crate) struct RetentionState {
     pub(crate) store_path: PathBuf,
+    reader: ReaderCell,
     pub(crate) settled_limit: usize,
     pub(crate) settled_order: VecDeque<OperationId>,
     pub(crate) pinned_settled: Vec<OperationId>,
@@ -111,6 +77,7 @@ impl RetentionState {
     pub(crate) fn new(store_path: PathBuf) -> Self {
         Self {
             store_path,
+            reader: ReaderCell::new(),
             settled_limit: DEFAULT_SETTLED_WINDOW,
             settled_order: VecDeque::new(),
             pinned_settled: Vec::new(),
@@ -131,6 +98,24 @@ impl RetentionState {
     pub(crate) fn clear_read_cache(&mut self) {
         self.record_cache.clear();
         self.journal_cache.clear();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn close_reader(&mut self) {
+        self.clear_read_cache();
+        self.reader.close();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_open_reader(&self) -> bool {
+        self.reader.is_open()
+    }
+
+    pub(crate) fn with_reader<T>(
+        &self,
+        f: impl FnOnce(&rusqlite::Connection) -> T,
+    ) -> Result<T, StoreError> {
+        self.reader.with(&self.store_path, f)
     }
 }
 
@@ -179,7 +164,10 @@ impl Core {
         self.retention
             .journal_cache
             .get_or_load(id, || {
-                keys::load_journal(&self.retention.store_path, self.daemon, id)
+                self.retention
+                    .with_reader(|conn| keys::load_journal_conn(conn, id))
+                    .ok()
+                    .flatten()
             })
             .map_or(&[], Vec::as_slice)
     }
@@ -193,7 +181,10 @@ impl Core {
             return None;
         }
         self.retention.record_cache.get_or_load(id, || {
-            keys::load_operation(&self.retention.store_path, self.daemon, id)
+            self.retention
+                .with_reader(|conn| keys::load_operation_conn(conn, id))
+                .ok()
+                .flatten()
         })
     }
 
@@ -221,9 +212,10 @@ impl Core {
         if self.unreadable.contains_key(&id) {
             return false;
         }
-        Reader::inspect(&self.retention.store_path)
+        self.retention
+            .with_reader(|conn| keys::operation_exists_conn(conn, id).ok())
             .ok()
-            .and_then(|reader| keys::operation_exists_conn(&reader, id).ok())
+            .flatten()
             .unwrap_or(false)
     }
 
@@ -244,7 +236,10 @@ impl Core {
         if let Some(id) = self.keys.get(&(scope.clone(), key.clone())).copied() {
             return Some(id);
         }
-        keys::lookup_intent_key_readonly(&self.retention.store_path, scope, key)
+        self.retention
+            .with_reader(|conn| keys::lookup_intent_key(conn, scope, key).ok().flatten())
+            .ok()
+            .flatten()
             .map(|s| s.operation)
     }
 
@@ -348,13 +343,12 @@ impl Core {
         if is_reopen {
             self.unqueue_settled(op);
             if !self.journals.contains_key(&op) {
-                let mut loaded = keys::load_journal_through(
-                    &self.retention.store_path,
-                    self.daemon,
-                    op,
-                    entry.seq,
-                )
-                .unwrap_or_default();
+                let mut loaded = self
+                    .retention
+                    .with_reader(|conn| keys::load_journal_through_conn(conn, op, entry.seq))
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default();
                 if loaded.last().is_none_or(|e| e.seq < entry.seq) {
                     loaded.push(entry.clone());
                 }
@@ -403,13 +397,19 @@ impl Core {
             let journal = self.journals.entry(op).or_default();
             fold_with_state(journal)
         } else {
-            let mut loaded =
-                keys::load_journal_through(&self.retention.store_path, self.daemon, op, entry.seq)
-                    .unwrap_or_default();
+            let (mut loaded, decisions) = self
+                .retention
+                .with_reader(|conn| {
+                    (
+                        keys::load_journal_through_conn(conn, op, entry.seq).unwrap_or_default(),
+                        keys::load_decisions_for_conn(conn, op),
+                    )
+                })
+                .unwrap_or_default();
             if loaded.last().is_none_or(|e| e.seq < entry.seq) {
                 loaded.push(entry.clone());
             }
-            hydrated_decisions = keys::load_decisions_for(&self.retention.store_path, op);
+            hydrated_decisions = decisions;
             fold_with_state(&loaded)
         };
 

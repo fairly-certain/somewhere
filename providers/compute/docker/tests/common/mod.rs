@@ -1197,6 +1197,32 @@ fn run(
         staged_modes.insert(dest, mode);
         return (0, Vec::new(), Vec::new());
     }
+    if let ["sh", "-c", script, "sw-transfer", operand] = words.as_slice()
+        && script.contains("hash_file")
+    {
+        let abs = if operand.starts_with('/') {
+            (*operand).to_owned()
+        } else {
+            format!("/root/{}", operand.trim_start_matches("./"))
+        };
+        if let Some(bytes) = staged.get(&abs) {
+            let mode = staged_modes.get(&abs).copied().unwrap_or(0o644);
+            let digest: String = sha2::Sha256::digest(bytes)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            return (
+                0,
+                format!("reg\t{}\t{digest}\t{mode:o}\n", bytes.len()).into_bytes(),
+                Vec::new(),
+            );
+        }
+        let prefix = format!("{}/", abs.trim_end_matches('/'));
+        if staged.keys().any(|k| k.starts_with(&prefix)) {
+            return (0, b"dir\t0\t\t755\n".to_vec(), Vec::new());
+        }
+        return (0, b"absent\n".to_vec(), Vec::new());
+    }
     if let ["sh", "-c", _, "forge-stdin", path, inner @ ..] = words.as_slice() {
         let Some(stdin) = staged.remove(*path) else {
             return (

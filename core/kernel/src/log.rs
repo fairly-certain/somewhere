@@ -408,6 +408,21 @@ impl LogReader {
         Ok(matched)
     }
 
+    /// A retained artifact's body on an open connection, using `prepare_cached`.
+    pub(crate) fn artifact_conn(
+        conn: &rusqlite::Connection,
+        reference: EvidenceId,
+    ) -> Option<Value> {
+        let mut statement = conn
+            .prepare_cached("SELECT body FROM artifacts WHERE ref = ?1")
+            .ok()?;
+        let body: Option<Vec<u8>> = statement
+            .query_row([reference.to_string()], |row| row.get(0))
+            .optional()
+            .ok()?;
+        body.and_then(|bytes| serde_json::from_slice(&bytes).ok())
+    }
+
     /// A retained artifact's body.
     pub fn artifact(&self, reference: EvidenceId) -> Result<Option<Value>, KernelError> {
         let body: Option<Vec<u8>> = self

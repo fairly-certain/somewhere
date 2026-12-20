@@ -66,12 +66,14 @@ impl LocalTreeSource {
         let chunk_size = chunk_size.clamp(4096, MAX_CAS_CHUNK_BYTES);
         let mut entries = Vec::new();
         let mut chunk_locations = HashMap::new();
+        let mut scratch = vec![0u8; chunk_size];
         scan_dir(
             root,
             root,
             "",
             machine,
             chunk_size,
+            &mut scratch,
             &mut entries,
             &mut chunk_locations,
         )?;
@@ -153,12 +155,14 @@ impl LocalTreeSource {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn scan_dir(
     root: &Path,
     dir: &Path,
     prefix: &str,
     machine: &str,
     chunk_size: usize,
+    buf: &mut [u8],
     entries: &mut Vec<GuestCasManifestEntry>,
     chunk_locations: &mut HashMap<String, (String, u64, usize)>,
 ) -> Result<(), ProviderError> {
@@ -209,6 +213,7 @@ fn scan_dir(
                 &rel,
                 machine,
                 chunk_size,
+                buf,
                 entries,
                 chunk_locations,
             )?;
@@ -246,19 +251,19 @@ fn scan_dir(
             reason: crate::error::reason::SW_PROVIDER_READ_FAILED,
             message: format!("open {rel}: {e}"),
         })?;
-        let mut whole = Sha256::new();
+        let mut whole: Option<Sha256> = None;
+        let mut pending_single: Option<(Vec<u8>, String)> = None;
         let mut chunks = Vec::new();
-        let mut buf = vec![0u8; chunk_size];
         let mut offset = 0u64;
         loop {
             let mut filled = 0usize;
             while filled < chunk_size {
-                let n = file
-                    .read(&mut buf[filled..])
-                    .map_err(|e| ProviderError::Failed {
-                        reason: crate::error::reason::SW_PROVIDER_READ_FAILED,
-                        message: format!("read {rel}: {e}"),
-                    })?;
+                let n =
+                    file.read(&mut buf[filled..chunk_size])
+                        .map_err(|e| ProviderError::Failed {
+                            reason: crate::error::reason::SW_PROVIDER_READ_FAILED,
+                            message: format!("read {rel}: {e}"),
+                        })?;
                 if n == 0 {
                     break;
                 }
@@ -268,20 +273,41 @@ fn scan_dir(
                 break;
             }
             let slice = &buf[..filled];
-            whole.update(slice);
             let digest = sha256_hex(slice);
             chunk_locations
                 .entry(digest.clone())
                 .or_insert_with(|| (rel.clone(), offset, filled));
-            chunks.push(digest);
             offset = offset.saturating_add(filled as u64);
+            if chunks.is_empty() && filled < chunk_size {
+                chunks.push(digest.clone());
+                pending_single = Some((Vec::new(), digest));
+                break;
+            }
+            if let Some((first_bytes, _)) = pending_single.take() {
+                let mut h = Sha256::new();
+                h.update(&first_bytes);
+                h.update(slice);
+                whole = Some(h);
+            } else if let Some(h) = whole.as_mut() {
+                h.update(slice);
+            } else {
+                pending_single = Some((slice.to_vec(), digest.clone()));
+            }
+            chunks.push(digest);
         }
-        let final_digest = whole.finalize();
-        let mut whole_hex = String::with_capacity(64);
-        for byte in final_digest {
-            use std::fmt::Write as _;
-            let _ = write!(whole_hex, "{byte:02x}");
-        }
+        let whole_hex = if let Some((_, single_digest)) = pending_single {
+            single_digest
+        } else if let Some(h) = whole {
+            let final_digest = h.finalize();
+            let mut hex = String::with_capacity(64);
+            for byte in final_digest {
+                use std::fmt::Write as _;
+                let _ = write!(hex, "{byte:02x}");
+            }
+            hex
+        } else {
+            sha256_hex(&[])
+        };
         entries.push(GuestCasManifestEntry {
             path: rel,
             size: offset,
@@ -394,7 +420,7 @@ pub async fn sync_tree_via_guest_cas(
     .await
 }
 
-pub use crate::cas_sync_fallback::sync_tree_via_file_transfer;
+pub use crate::cas_sync_fallback::{stat_files_bounded, sync_tree_via_file_transfer};
 
 fn is_cas_route_unsupported(err: &ProviderError) -> bool {
     matches!(

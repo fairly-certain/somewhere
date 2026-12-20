@@ -1,6 +1,6 @@
 //! SQLite `intent_keys` index and on-demand journal/record readers (F202).
 
-use std::cell::OnceCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -12,13 +12,49 @@ use sw_store::{Full, Reader, Store, StoreError, Txn};
 use crate::cursor::{Cursor, Seq};
 use crate::entry::{Accepted, Body, Entry, EntryKind, IntentRecorded};
 use crate::error::{Code, KernelError, Refusal};
-use crate::id::{DaemonId, OperationId};
+use crate::id::OperationId;
 use crate::intent::Scope;
 use crate::kernel::{Abort, Core};
 use crate::log::LogReader;
 use crate::operation::{Operation, fold};
 use crate::principal::IntentKey;
 use crate::reason;
+
+/// Whether a settled Operation releases its resource's Leases or keeps them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ResourceDisposition {
+    Release,
+    Keep,
+}
+
+impl ResourceDisposition {
+    pub(crate) fn from_keep(keep: bool) -> Self {
+        if keep { Self::Keep } else { Self::Release }
+    }
+    pub(crate) fn is_keep(self) -> bool {
+        self == Self::Keep
+    }
+}
+
+impl crate::pipeline::Conclusion {
+    pub(crate) fn failed(
+        state: crate::state::TerminalKind,
+        code: Code,
+        reason: reason::Reason,
+        message: impl Into<String>,
+    ) -> Self {
+        Self {
+            error: Some(crate::entry::ResultError {
+                code,
+                reason,
+                message: message.into(),
+                chain: Vec::new(),
+                persistence: reason::Persistence::Transient,
+            }),
+            ..Self::base(state)
+        }
+    }
+}
 
 /// Additive auxiliary SQLite table indexing every admitted `(scope, key)` for O(log N)
 /// Stage 1 `Admit` deduplication and conflict detection after eviction.
@@ -196,15 +232,6 @@ pub(crate) fn lookup_intent_key(
     }))
 }
 
-pub(crate) fn lookup_intent_key_readonly(
-    store_path: &Path,
-    scope: &Scope,
-    key: &IntentKey,
-) -> Option<StoredIntentKey> {
-    let reader = Reader::inspect(store_path).ok()?;
-    lookup_intent_key(&reader, scope, key).ok().flatten()
-}
-
 pub(crate) fn operation_exists_conn(
     conn: &Connection,
     id: OperationId,
@@ -215,44 +242,28 @@ pub(crate) fn operation_exists_conn(
     Ok(exists)
 }
 
-pub(crate) fn load_journal(
-    store_path: &Path,
-    daemon: DaemonId,
-    id: OperationId,
-) -> Option<Vec<Entry>> {
-    let reader = Reader::inspect(store_path).ok()?;
-    let log = LogReader::new(reader, daemon);
-    let logged = log.operation(id).ok()?;
-    if logged.is_empty() {
-        return None;
-    }
-    let mut entries = Vec::with_capacity(logged.len());
-    for item in logged {
-        entries.push(item.entry.ok()?);
-    }
-    Some(entries)
+pub(crate) fn load_journal_conn(conn: &Connection, id: OperationId) -> Option<Vec<Entry>> {
+    LogReader::operation_entries_conn(conn, id)
 }
 
-pub(crate) fn load_journal_through(
-    store_path: &Path,
-    daemon: DaemonId,
+pub(crate) fn load_journal_through_conn(
+    conn: &Connection,
     id: OperationId,
     max_seq: Seq,
 ) -> Option<Vec<Entry>> {
-    let entries = load_journal(store_path, daemon, id)?;
+    let entries = load_journal_conn(conn, id)?;
     let filtered: Vec<Entry> = entries.into_iter().filter(|e| e.seq <= max_seq).collect();
     (!filtered.is_empty()).then_some(filtered)
 }
 
 /// Reads all recorded [`crate::id::DecisionId`]s for `id` in `rowid` order from SQLite
 /// using the `decisions_operation` index (used only when re-hydrating an F202-evicted record).
-pub(crate) fn load_decisions_for(
-    store_path: &Path,
+pub(crate) fn load_decisions_for_conn(
+    conn: &Connection,
     id: OperationId,
 ) -> Option<Vec<crate::id::DecisionId>> {
-    let reader = Reader::inspect(store_path).ok()?;
-    let mut statement = reader
-        .prepare("SELECT id FROM decisions WHERE operation = ?1 ORDER BY rowid")
+    let mut statement = conn
+        .prepare_cached("SELECT id FROM decisions WHERE operation = ?1 ORDER BY rowid")
         .ok()?;
     let rows = statement
         .query_map([id.to_string()], |row| row.get::<_, String>(0))
@@ -265,15 +276,6 @@ pub(crate) fn load_decisions_for(
         }
     }
     Some(out)
-}
-
-pub(crate) fn load_operation(
-    store_path: &Path,
-    daemon: DaemonId,
-    id: OperationId,
-) -> Option<Operation> {
-    let entries = load_journal(store_path, daemon, id)?;
-    fold(&entries).ok()
 }
 
 pub(crate) fn load_operation_conn(conn: &Connection, id: OperationId) -> Option<Operation> {
@@ -403,6 +405,43 @@ pub(crate) fn check_existing_intent(
         ))));
     }
     Ok(Some(existing))
+}
+
+/// Cached read-only SQLite connection wrapper reused across F202 fallbacks and `operations`
+/// View queries so `prepare_cached` stays warm without per-call open/close.
+pub(crate) struct ReaderCell(RefCell<Option<Reader>>);
+
+impl ReaderCell {
+    pub(crate) fn new() -> Self {
+        Self(RefCell::new(None))
+    }
+
+    pub(crate) fn with<T>(
+        &self,
+        store_path: &Path,
+        f: impl FnOnce(&Connection) -> T,
+    ) -> Result<T, StoreError> {
+        if let Ok(mut slot) = self.0.try_borrow_mut() {
+            if slot.is_none() {
+                *slot = Some(Reader::inspect(store_path)?);
+            }
+            if let Some(reader) = slot.as_ref() {
+                return Ok(f(reader));
+            }
+        }
+        let transient = Reader::inspect(store_path)?;
+        Ok(f(&transient))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn close(&mut self) {
+        let _ = self.0.get_mut().take();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_open(&self) -> bool {
+        self.0.borrow().is_some()
+    }
 }
 
 /// Append-only per-borrow cache for `&self` SQLite fallbacks (`Kernel::operation`,

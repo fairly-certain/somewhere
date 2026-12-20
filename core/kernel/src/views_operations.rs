@@ -6,7 +6,6 @@ use std::borrow::Cow;
 use std::collections::BTreeSet;
 
 use serde_json::{Value, json};
-use sw_store::Reader;
 
 use crate::cursor::{Cursor, Seq};
 use crate::error::{Code, Refusal};
@@ -172,88 +171,96 @@ pub(crate) fn operations_page(core: &Core, request: &ViewRequest) -> Result<View
         }
         (rows, truncated, tip_seq)
     } else {
-        let reader = Reader::inspect(&core.retention.store_path).map_err(|e| {
-            Refusal::new(
-                Code::Failed,
-                reason::SW_STORE,
-                format!("cannot read durable operations backlog: {e}"),
-            )
-        })?;
-        let window =
-            entry_window_after_seq_conn(&reader, Seq::new(after_seq), DURABLE_ENTRY_WINDOW)
-                .map_err(|e| {
-                    Refusal::new(
-                        Code::Failed,
-                        reason::SW_STORE,
-                        format!("durable operations query failed: {e}"),
-                    )
-                })?;
-        let reached_tip = window.raw_row_count < DURABLE_ENTRY_WINDOW;
-        let window_end = if reached_tip {
-            tip_seq
-        } else {
-            window.last_raw_seq.map_or(after_seq, Seq::get)
-        };
-
-        let mut candidates: BTreeSet<OperationId> =
-            window.entries.into_iter().map(|(_, op_id)| op_id).collect();
-        let start = (Seq::new(after_seq.saturating_add(1)), min_operation_id());
-        for &(seq, op_id) in core.retention.by_last_seq.range(start..) {
-            if seq.get() > window_end {
-                break;
-            }
-            candidates.insert(op_id);
-        }
-
-        let mut matching: Vec<(Seq, OperationId, Cow<'_, Operation>)> = Vec::new();
-        for op_id in candidates {
-            if op_id == core.lifetime || core.unreadable.contains_key(&op_id) {
-                continue;
-            }
-            let record: Cow<'_, Operation> = if let Some(record) = core.records.get(&op_id) {
-                if record.last_seq.get() <= after_seq || record.last_seq.get() > window_end {
-                    continue;
-                }
-                Cow::Borrowed(record)
-            } else {
-                // 1-row covering-index pre-check avoids folding long-lived evicted Operations in
-                // earlier windows before their true final `last_seq` window arrives.
-                let Some(last_seq) = operation_last_seq_conn(&reader, op_id).map_err(|e| {
-                    Refusal::new(
-                        Code::Failed,
-                        reason::SW_STORE,
-                        format!("durable operation last_seq lookup failed: {e}"),
-                    )
-                })?
-                else {
-                    continue;
+        let (rows, truncated, window_end) = core
+            .retention
+            .with_reader(|reader| {
+                let window =
+                    entry_window_after_seq_conn(reader, Seq::new(after_seq), DURABLE_ENTRY_WINDOW)
+                        .map_err(|e| {
+                            Refusal::new(
+                                Code::Failed,
+                                reason::SW_STORE,
+                                format!("durable operations query failed: {e}"),
+                            )
+                        })?;
+                let reached_tip = window.raw_row_count < DURABLE_ENTRY_WINDOW;
+                let window_end = if reached_tip {
+                    tip_seq
+                } else {
+                    window.last_raw_seq.map_or(after_seq, Seq::get)
                 };
-                if last_seq.get() <= after_seq || last_seq.get() > window_end {
-                    continue;
+
+                let mut candidates: BTreeSet<OperationId> =
+                    window.entries.into_iter().map(|(_, op_id)| op_id).collect();
+                let start = (Seq::new(after_seq.saturating_add(1)), min_operation_id());
+                for &(seq, op_id) in core.retention.by_last_seq.range(start..) {
+                    if seq.get() > window_end {
+                        break;
+                    }
+                    candidates.insert(op_id);
                 }
-                let Some(record) = core.operation_of_conn(&reader, op_id) else {
-                    continue;
-                };
-                record
-            };
-            // Exact `(after_seq, window_end]` rule: an Operation with a later entry past
-            // `window_end` will be emitted in its true `last_seq` window (zero duplicates/skips).
-            if record.last_seq.get() > window_end {
-                continue;
-            }
-            if !matches_filters(core, request, after_seq, states.as_ref(), &record) {
-                continue;
-            }
-            let last_seq = record.last_seq;
-            matching.push((last_seq, op_id, record));
-        }
-        matching.sort_by_key(|(seq, id, _)| (*seq, *id));
-        let truncated = matching.len() > effective_limit;
-        let rows = matching
-            .into_iter()
-            .take(effective_limit)
-            .map(|(_, _, record)| crate::kernel::operation_row(core, &record))
-            .collect();
+
+                let mut matching: Vec<(Seq, OperationId, Cow<'_, Operation>)> = Vec::new();
+                for op_id in candidates {
+                    if op_id == core.lifetime || core.unreadable.contains_key(&op_id) {
+                        continue;
+                    }
+                    let record: Cow<'_, Operation> = if let Some(record) = core.records.get(&op_id)
+                    {
+                        if record.last_seq.get() <= after_seq || record.last_seq.get() > window_end
+                        {
+                            continue;
+                        }
+                        Cow::Borrowed(record)
+                    } else {
+                        // 1-row covering-index pre-check avoids folding long-lived evicted
+                        // Operations in earlier windows before their true final `last_seq` window.
+                        let Some(last_seq) =
+                            operation_last_seq_conn(reader, op_id).map_err(|e| {
+                                Refusal::new(
+                                    Code::Failed,
+                                    reason::SW_STORE,
+                                    format!("durable operation last_seq lookup failed: {e}"),
+                                )
+                            })?
+                        else {
+                            continue;
+                        };
+                        if last_seq.get() <= after_seq || last_seq.get() > window_end {
+                            continue;
+                        }
+                        let Some(record) = core.operation_of_conn(reader, op_id) else {
+                            continue;
+                        };
+                        record
+                    };
+                    // Exact `(after_seq, window_end]` rule: an Operation with a later entry past
+                    // `window_end` will be emitted in its true `last_seq` window (zero duplicates/skips).
+                    if record.last_seq.get() > window_end {
+                        continue;
+                    }
+                    if !matches_filters(core, request, after_seq, states.as_ref(), &record) {
+                        continue;
+                    }
+                    let last_seq = record.last_seq;
+                    matching.push((last_seq, op_id, record));
+                }
+                matching.sort_by_key(|(seq, id, _)| (*seq, *id));
+                let truncated = matching.len() > effective_limit;
+                let rows = matching
+                    .into_iter()
+                    .take(effective_limit)
+                    .map(|(_, _, record)| crate::kernel::operation_row(core, &record))
+                    .collect();
+                Ok::<_, Refusal>((rows, truncated, window_end))
+            })
+            .map_err(|e| {
+                Refusal::new(
+                    Code::Failed,
+                    reason::SW_STORE,
+                    format!("cannot read durable operations backlog: {e}"),
+                )
+            })??;
         (rows, truncated, window_end)
     };
 

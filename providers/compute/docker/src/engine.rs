@@ -8,7 +8,7 @@
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::pin;
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::{Arc, RwLock};
 use std::task::Poll;
 
 use jiff::{SignedDuration, Timestamp};
@@ -18,8 +18,8 @@ use sw_compute::{Clock, HttpRequest, HttpResponse, ProcessError, Transfer, UnixH
 
 use crate::socket::SocketSource;
 use crate::wire::{
-    API_VERSION, ContainerInspect, ContainerSummary, ErrorResponse, ExecInspect, IdResponse,
-    ImageInspect, ImageSummary, Info, Labels, Version,
+    ContainerInspect, ContainerSummary, ExecInspect, IdResponse, ImageInspect, ImageSummary, Info,
+    Labels, Version,
 };
 
 /// The most body bytes one JSON answer may carry.
@@ -36,6 +36,7 @@ const READ_TIMEOUT: SignedDuration = SignedDuration::from_secs(30);
 /// container.
 pub(crate) const WRITE_TIMEOUT: SignedDuration = SignedDuration::from_mins(10);
 
+use crate::engine_error::refusal;
 pub use crate::engine_error::{EngineError, Moved, Removed};
 
 /// Polls `future` until it answers or `deadline` passes on `clock`, as the Firecracker kind's
@@ -74,6 +75,10 @@ pub(crate) fn query(value: &str) -> String {
         .collect()
 }
 
+#[path = "engine_version.rs"]
+mod version;
+use version::NegotiatedState;
+
 /// The client of one engine socket.
 #[derive(Clone)]
 pub struct Engine {
@@ -82,7 +87,7 @@ pub struct Engine {
     /// True when the underlying `http` client already resolves and caches `source` per request.
     delegated_to_http: bool,
     clock: Arc<dyn Clock>,
-    api_version: Arc<RwLock<String>>,
+    negotiated: Arc<RwLock<NegotiatedState>>,
 }
 
 impl std::fmt::Debug for Engine {
@@ -121,16 +126,8 @@ impl Engine {
             source,
             delegated_to_http,
             clock,
-            api_version: Arc::new(RwLock::new(API_VERSION.to_owned())),
+            negotiated: Arc::new(RwLock::new(NegotiatedState::default())),
         }
-    }
-
-    /// The API version currently negotiated for versioned paths, defaulting to [`API_VERSION`].
-    pub fn api_version(&self) -> String {
-        self.api_version
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
     }
 
     pub fn clock(&self) -> &Arc<dyn Clock> {
@@ -157,14 +154,6 @@ impl Engine {
             d.duration_since(self.clock.now())
                 .clamp(SignedDuration::ZERO, default)
         })
-    }
-
-    pub(crate) fn versioned(&self, path: &str) -> String {
-        let api = self
-            .api_version
-            .read()
-            .unwrap_or_else(PoisonError::into_inner);
-        format!("/v{api}{path}")
     }
 
     async fn send(
@@ -209,6 +198,9 @@ impl Engine {
         .await;
         self.source
             .finish_request(self.delegated_to_http, &socket, result.is_ok());
+        if result.is_err() {
+            self.invalidate_known();
+        }
         result
     }
 
@@ -224,6 +216,11 @@ impl Engine {
         if ok.contains(&answer.status) {
             Ok(answer)
         } else {
+            // Invalidate cached API-version negotiation if the daemon rejects the versioned
+            // request (e.g. after an in-place daemon upgrade/downgrade on the same socket).
+            if matches!(answer.status, 400 | 404) {
+                self.invalidate_known();
+            }
             Err(refusal(what, &answer))
         }
     }
@@ -262,29 +259,6 @@ impl Engine {
     /// `GET /version`, unversioned, so any engine answers it.
     pub async fn version(&self, deadline: Option<Timestamp>) -> Result<Version, EngineError> {
         self.json("version", "/version".into(), deadline).await
-    }
-
-    /// The version, negotiated against this build's supported API range (`1.44..=1.56`).
-    /// Refused unless the engine's `[MinAPIVersion, ApiVersion]` range overlaps it.
-    pub async fn known(&self, deadline: Option<Timestamp>) -> Result<Version, EngineError> {
-        let version = self.version(deadline).await?;
-        let Some(negotiated) = version.negotiated_api() else {
-            let min_api = if version.min_api_version.is_empty() {
-                "unspecified".to_owned()
-            } else {
-                version.min_api_version
-            };
-            return Err(EngineError::Unrecorded {
-                version: version.version,
-                api: version.api_version,
-                min_api,
-            });
-        };
-        *self
-            .api_version
-            .write()
-            .unwrap_or_else(PoisonError::into_inner) = negotiated;
-        Ok(version)
     }
 
     /// `GET /info`.
@@ -708,23 +682,6 @@ impl Engine {
             deadline,
         )
         .await
-    }
-}
-
-/// The engine's error answer as a refusal.
-fn refusal(what: &'static str, answer: &HttpResponse) -> EngineError {
-    let message = serde_json::from_slice::<ErrorResponse>(&answer.body)
-        .map(|e| e.message)
-        .unwrap_or_else(|_| {
-            String::from_utf8_lossy(&answer.body)
-                .chars()
-                .take(200)
-                .collect()
-        });
-    EngineError::Refused {
-        what,
-        status: answer.status,
-        message,
     }
 }
 

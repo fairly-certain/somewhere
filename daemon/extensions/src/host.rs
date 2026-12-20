@@ -55,35 +55,6 @@ use crate::installed::Installed;
 use sw_bundle::frame::{self as protocol, Conn, Ended, Incoming};
 use sw_bundle::limit::Limit;
 
-/// The broker's socket in a process's private directory, for a bundle with destinations.
-pub const BROKER_SOCKET: &str = "broker.sock";
-
-/// The longest Unix socket path every supported system accepts: macOS allows 103 bytes,
-/// Linux 107.
-pub const MAX_SOCKET_PATH: usize = 103;
-
-/// A start's private directory under `work`: named by the start alone, the 26 characters of
-/// its ULID, so that the broker socket in it fits a Unix socket path under a long state
-/// directory. The bundle's ID is not in the name: it is not bounded, and `<id>-<start>` put
-/// a 21-character ID over macOS's limit under the real state directory.
-fn private_dir(work: &Path, start: OperationId) -> PathBuf {
-    let name = start.to_string();
-    work.join(name.strip_prefix("op_").unwrap_or(&name))
-}
-
-/// The broker's socket in `dir`, or why a Unix socket cannot be bound there.
-fn broker_socket(dir: &Path) -> Result<PathBuf, String> {
-    let socket = dir.join(BROKER_SOCKET);
-    let length = socket.as_os_str().len();
-    if length > MAX_SOCKET_PATH {
-        return Err(format!(
-            "its socket path is {length} bytes and Unix sockets allow at most {MAX_SOCKET_PATH}; shorten the state directory: {}",
-            socket.display()
-        ));
-    }
-    Ok(socket)
-}
-
 /// How long hello and the probe may take.
 pub const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 pub const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -169,7 +140,8 @@ fn failure(code: Code, reason: Reason, message: impl Into<String>) -> EffectErro
 }
 
 pub(crate) use crate::host_callbacks_cursor::Asked;
-pub(crate) use crate::parked::Parked;
+pub use crate::parked::{BROKER_SOCKET, MAX_SOCKET_PATH};
+pub(crate) use crate::parked::{DirGuard, Parked, broker_socket, private_dir};
 
 /// One running process and its session.
 #[derive(Debug)]
@@ -478,16 +450,26 @@ pub(crate) async fn spawn(
             format!("{reference}'s working directory {}: {e}", dir.display()),
         ));
     }
+    let dir_guard = DirGuard::new(dir.clone());
     acquired.took("working directory");
     let refuse = |reason: Reason, why: String| {
-        let _ = std::fs::remove_dir_all(&dir);
         failure(
             Code::Failed,
             reason,
             format!("{reference} did not start: {why}; nothing ran; unwound working directory"),
         )
     };
-    let copy = pinned_copy(installed, &dir).map_err(|(reason, why)| refuse(reason, why))?;
+    let (inst, mut copy_set) = (installed.clone(), JoinSet::new());
+    copy_set.spawn_blocking(move || {
+        let guard = dir_guard;
+        pinned_copy(&inst, guard.path()).map(|copy| (copy, guard))
+    });
+    let (copy, mut dir_guard) = copy_set
+        .join_next()
+        .await
+        .ok_or_else(|| refuse(EXITED, "copy task missing".into()))?
+        .map_err(|e| refuse(EXITED, format!("copy task: {e}")))?
+        .map_err(|(r, w)| refuse(r, w))?;
     acquired.took("executable copy");
     // The broker's socket for the bundle's destinations opens in its private directory before
     // the process runs, and hello names it (K3).
@@ -522,7 +504,6 @@ pub(crate) async fn spawn(
         .process_group(0)
         .kill_on_drop(true);
     let undo = |acquired: &Acquired, why: String| {
-        let _ = std::fs::remove_dir_all(&dir);
         failure(
             Code::Failed,
             EXITED,
@@ -711,6 +692,8 @@ pub(crate) async fn spawn(
         Err(_) => return Err(failed("the probe was not answered".into(), HELLO).await),
     }
     process.transition(Supervision::served);
+    // Keep `dir_guard` armed across HELLO and PROBE so future cancellation cannot leak `dir`.
+    dir_guard.disarm();
     Ok((process, inbox.requests))
 }
 

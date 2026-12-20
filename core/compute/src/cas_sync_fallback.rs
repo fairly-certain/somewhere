@@ -1,14 +1,115 @@
 //! Universal `FileTransfer`-based fallback for 3-way incremental tree sync when a provider
 //! does not expose [`crate::GuestCas`].
 
+use std::future::Future;
 use std::path::Path;
+use std::pin::Pin;
+use std::task::Poll;
+
+const CAS_PUT_CONCURRENCY: usize = 12;
+const STAT_FILE_CONCURRENCY: usize = 12;
+
+/// Bounded concurrent `stat_file` fan-out clamped to `transfer.capabilities().max_parallel`
+/// within `1..=12`, sorted by relative path for deterministic planning.
+pub async fn stat_files_bounded(
+    transfer: &dyn FileTransfer,
+    op: &OperationContext,
+    machine: &str,
+    guest_root: &str,
+    paths: Vec<String>,
+) -> Result<FileTransferReply<Vec<(String, TransferStatReply)>>, ProviderError> {
+    let limit = usize::from(transfer.capabilities().max_parallel).clamp(1, STAT_FILE_CONCURRENCY);
+    match run_bounded_replies(paths, limit, |rel_path| {
+        let remote_path = join_guest_path(guest_root, &rel_path);
+        async move {
+            match transfer
+                .stat_file(
+                    op,
+                    TransferStatRequest {
+                        machine: machine.to_owned(),
+                        path: remote_path,
+                    },
+                )
+                .await?
+            {
+                FileTransferReply::NotRunning(state) => Ok(FileTransferReply::NotRunning(state)),
+                FileTransferReply::Ok(st) => Ok(FileTransferReply::Ok((rel_path, st))),
+            }
+        }
+    })
+    .await?
+    {
+        FileTransferReply::NotRunning(state) => Ok(FileTransferReply::NotRunning(state)),
+        FileTransferReply::Ok(mut rows) => {
+            rows.sort_by(|a, b| a.0.cmp(&b.0));
+            Ok(FileTransferReply::Ok(rows))
+        }
+    }
+}
+
+/// Zero-dependency bounded-concurrency future driver for runtime-free `sw-compute`.
+/// Polls up to `limit` futures concurrently and short-circuits on the first `Err` or
+/// `FileTransferReply::NotRunning`.
+async fn run_bounded_replies<I, T, F>(
+    items: I,
+    limit: usize,
+    mut make: impl FnMut(I::Item) -> F,
+) -> Result<FileTransferReply<Vec<T>>, ProviderError>
+where
+    I: IntoIterator,
+    F: Future<Output = Result<FileTransferReply<T>, ProviderError>>,
+{
+    let cap = limit.max(1);
+    let mut iter = items.into_iter().fuse();
+    let mut active: Vec<Pin<Box<F>>> = Vec::with_capacity(cap);
+    let mut results = Vec::new();
+    std::future::poll_fn(|cx| {
+        loop {
+            while active.len() < cap {
+                let Some(item) = iter.next() else {
+                    break;
+                };
+                active.push(Box::pin(make(item)));
+            }
+            if active.is_empty() {
+                return Poll::Ready(Ok(FileTransferReply::Ok(std::mem::take(&mut results))));
+            }
+            let mut made_progress = false;
+            let mut i = 0usize;
+            while i < active.len() {
+                match active[i].as_mut().poll(cx) {
+                    Poll::Ready(Ok(FileTransferReply::Ok(value))) => {
+                        active.swap_remove(i);
+                        results.push(value);
+                        made_progress = true;
+                    }
+                    Poll::Ready(Ok(FileTransferReply::NotRunning(state))) => {
+                        active.clear();
+                        return Poll::Ready(Ok(FileTransferReply::NotRunning(state)));
+                    }
+                    Poll::Ready(Err(err)) => {
+                        active.clear();
+                        return Poll::Ready(Err(err));
+                    }
+                    Poll::Pending => {
+                        i += 1;
+                    }
+                }
+            }
+            if !made_progress {
+                return Poll::Pending;
+            }
+        }
+    })
+    .await
+}
 
 use crate::cas_sync::{CasSyncReport, LocalTreeSource, baseline_from_entries};
 use crate::cas_sync_plan::{CasSyncBaseline, plan_cas_sync};
 use crate::error::{ProviderError, ProviderRefusal};
 use crate::file_transfer::{
     AbortStagedRequest, CommitStagedRequest, FileTransfer, FileTransferReply, StageWriteRequest,
-    TransferEntryKind, TransferStatRequest,
+    TransferEntryKind, TransferStatReply, TransferStatRequest,
 };
 use crate::guest_cas::{
     CasConflictPolicy, GuestCasConflict, GuestCasManifestEntry, MAX_CAS_CHUNK_BYTES,
@@ -43,24 +144,17 @@ pub async fn sync_tree_via_file_transfer(
         }
     }
 
-    let mut target_entries = Vec::new();
-    for rel_path in &stat_paths {
-        let remote_path = join_guest_path(guest_root, rel_path);
-        let st = match transfer
-            .stat_file(
-                op,
-                TransferStatRequest {
-                    machine: machine.to_owned(),
-                    path: remote_path,
-                },
-            )
-            .await?
-        {
+    let stat_targets: Vec<String> = stat_paths.into_iter().collect();
+    let stat_replies =
+        match stat_files_bounded(transfer, op, machine, guest_root, stat_targets).await? {
             FileTransferReply::NotRunning(state) => {
                 return Ok(FileTransferReply::NotRunning(state));
             }
-            FileTransferReply::Ok(s) => s,
+            FileTransferReply::Ok(rows) => rows,
         };
+
+    let mut target_entries = Vec::new();
+    for (rel_path, st) in stat_replies {
         if st.exists {
             if st.kind != Some(TransferEntryKind::Regular) {
                 return Ok(FileTransferReply::Ok(CasSyncReport {
@@ -72,7 +166,7 @@ pub async fn sync_tree_via_file_transfer(
                     chunks_reused: 0,
                     payload_bytes_sent: 0,
                     conflicts: vec![GuestCasConflict {
-                        path: rel_path.clone(),
+                        path: rel_path,
                         reason: "not_regular".to_owned(),
                         target_sha256: None,
                     }],
@@ -81,7 +175,7 @@ pub async fn sync_tree_via_file_transfer(
             }
             if let Some(sha) = st.sha256 {
                 target_entries.push(GuestCasManifestEntry {
-                    path: rel_path.clone(),
+                    path: rel_path,
                     size: st.size,
                     mode: st.mode.unwrap_or(0o644),
                     sha256: sha,
@@ -436,27 +530,34 @@ pub(crate) async fn apply_cas_waves(
         }
         chunks_reused =
             chunks_reused.saturating_add(needed.len().saturating_sub(missing_all.len()) as u32);
-        for digest in &missing_all {
-            let data = source.read_chunk(digest, machine)?;
-            let len = data.len() as u64;
-            match cas
-                .put_chunk(
-                    op,
-                    crate::guest_cas::GuestCasPutRequest {
-                        machine: machine.to_owned(),
-                        root: guest_root.to_owned(),
-                        digest: digest.clone(),
-                        data,
-                    },
-                )
-                .await?
+        let uploaded =
+            match run_bounded_replies(missing_all, CAS_PUT_CONCURRENCY, |digest| async move {
+                let data = source.read_chunk(&digest, machine)?;
+                let len = data.len() as u64;
+                match cas
+                    .put_chunk(
+                        op,
+                        crate::guest_cas::GuestCasPutRequest {
+                            machine: machine.to_owned(),
+                            root: guest_root.to_owned(),
+                            digest,
+                            data,
+                        },
+                    )
+                    .await?
+                {
+                    FileTransferReply::NotRunning(s) => Ok(FileTransferReply::NotRunning(s)),
+                    FileTransferReply::Ok(_) => Ok(FileTransferReply::Ok(len)),
+                }
+            })
+            .await?
             {
                 FileTransferReply::NotRunning(s) => return Ok(FileTransferReply::NotRunning(s)),
-                FileTransferReply::Ok(_) => {
-                    chunks_sent = chunks_sent.saturating_add(1);
-                    payload_bytes_sent = payload_bytes_sent.saturating_add(len);
-                }
-            }
+                FileTransferReply::Ok(lengths) => lengths,
+            };
+        chunks_sent = chunks_sent.saturating_add(uploaded.len() as u32);
+        for len in uploaded {
+            payload_bytes_sent = payload_bytes_sent.saturating_add(len);
         }
         let applied = match cas
             .apply_tree(

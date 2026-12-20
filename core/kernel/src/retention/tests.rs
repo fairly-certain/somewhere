@@ -564,3 +564,51 @@ fn default_1024_window_bounds_memory_past_1024_settled_operations_and_survives_r
     assert_eq!(reopened.operation(first).unwrap().id, first);
     assert_eq!(reopened.journal(first).len(), 7);
 }
+
+#[test]
+fn dropping_kernel_closes_cached_retention_reader_before_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("close-reader.db");
+    let now: Timestamp = "2026-12-20T12:00:00Z".parse().unwrap();
+
+    let mut kernel = open(&path, 4, now);
+    let op = match kernel.submit(intent("warm-reader", 1, None), now).unwrap() {
+        Submitted::Accepted { operation, .. } => operation,
+        other => panic!("unexpected {other:?}"),
+    };
+    let step = kernel.step(now).unwrap();
+    let attempt = step.effects[0].attempt;
+    kernel
+        .effect_done(
+            EffectDone {
+                attempt,
+                outcome: EffectOutcome::Ran(Ok(Receipt {
+                    provider: "fake".into(),
+                    native: json!({}),
+                    output: Default::default(),
+                    summary: "ok".into(),
+                    resource_generation: None,
+                })),
+            },
+            now,
+        )
+        .unwrap();
+    // Force the retention reader connection open via a settled journal lookup.
+    assert!(!kernel.journal(op).is_empty());
+    assert!(
+        kernel.core.retention.has_open_reader(),
+        "cached reader should be open after fallback lookup"
+    );
+    // Explicitly verify close_reader() clears it (and Kernel drops `core` before `store`).
+    kernel.core.retention.close_reader();
+    assert!(!kernel.core.retention.has_open_reader());
+
+    // Re-warm and drop Kernel directly, then immediately reopen the store cleanly.
+    assert!(!kernel.journal(op).is_empty());
+    assert!(kernel.core.retention.has_open_reader());
+    drop(kernel);
+
+    let later = now + SignedDuration::from_secs(5);
+    let reopened = open(&path, 4, later);
+    assert_eq!(reopened.operation(op).unwrap().id, op);
+}

@@ -9,11 +9,15 @@ use std::path::{Component, Path};
 use jiff::SignedDuration;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+#[path = "sync_verbs_plan.rs"]
+mod plan;
+
+use plan::plan_fallback_sync;
 use sw_compose::FamilyRegistrar as Composer;
 use sw_compute::{
     CasConflictPolicy, CasSyncBaseline, DEFAULT_CAS_CHUNK_BYTES, FileTransferReply,
     GuestCasManifestEntry, GuestCasManifestRequest, LocalTreeSource, OperationContext,
-    TransferEntryKind, TransferStatRequest, plan_cas_sync, sync_tree_negotiated,
+    plan_cas_sync, sync_tree_negotiated,
 };
 use sw_kernel_types::{EffectCall, LeaseDecl, LeaseOn, Mode, ResourceKind};
 use sw_verb::schemars::JsonSchema;
@@ -116,111 +120,6 @@ pub struct WorkspaceSyncOutput {
     pub payload_bytes_sent: u64,
     pub conflicts: Vec<SyncConflictView>,
     pub updated_baseline: BTreeMap<String, String>,
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn plan_fallback_sync(
-    ft: &dyn sw_compute::FileTransfer,
-    op: &OperationContext,
-    machine_label: &str,
-    machine_name: &str,
-    guest_root: String,
-    src_entries: &[GuestCasManifestEntry],
-    baseline: BTreeMap<String, String>,
-    policy: CasConflictPolicy,
-    allow_delete: bool,
-) -> Result<WorkspaceSyncPlanOutput, WorkspaceFailure> {
-    let mut stat_paths: std::collections::BTreeSet<String> =
-        src_entries.iter().map(|e| e.path.clone()).collect();
-    if allow_delete {
-        for base_path in baseline.keys() {
-            stat_paths.insert(base_path.clone());
-        }
-    }
-    let mut target_entries = Vec::new();
-    for rel_path in &stat_paths {
-        let remote = if guest_root.trim().is_empty() {
-            rel_path.clone()
-        } else {
-            format!("{}/{}", guest_root.trim_end_matches('/'), rel_path)
-        };
-        match ft
-            .stat_file(
-                op,
-                TransferStatRequest {
-                    machine: machine_name.to_owned(),
-                    path: remote,
-                },
-            )
-            .await
-            .map_err(provider_err)?
-        {
-            FileTransferReply::NotRunning(state) => {
-                return Err(WorkspaceFailure::AtRest {
-                    machine: machine_label.to_owned(),
-                    state: state.word().to_owned(),
-                });
-            }
-            FileTransferReply::Ok(st) if st.exists => {
-                if st.kind != Some(TransferEntryKind::Regular) {
-                    return Ok(WorkspaceSyncPlanOutput {
-                        machine: machine_label.to_owned(),
-                        guest_root,
-                        planned_writes: 0,
-                        unchanged: 0,
-                        planned_deletes: 0,
-                        needed_chunks: 0,
-                        total_source_bytes: src_entries.iter().map(|e| e.size).sum(),
-                        planned_write_bytes: 0,
-                        conflicts: vec![SyncConflictView {
-                            path: rel_path.clone(),
-                            reason: "not_regular".to_owned(),
-                            target_sha256: None,
-                        }],
-                    });
-                }
-                if let Some(sha) = st.sha256 {
-                    target_entries.push(GuestCasManifestEntry {
-                        path: rel_path.clone(),
-                        size: st.size,
-                        mode: st.mode.unwrap_or(0o644),
-                        sha256: sha,
-                        chunks: vec![],
-                    });
-                }
-            }
-            FileTransferReply::Ok(_) => {}
-        }
-    }
-    let baseline = CasSyncBaseline { entries: baseline };
-    let plan = plan_cas_sync(
-        machine_name,
-        src_entries,
-        &target_entries,
-        &baseline,
-        policy,
-        allow_delete,
-    )
-    .map_err(provider_err)?;
-    Ok(WorkspaceSyncPlanOutput {
-        machine: machine_label.to_owned(),
-        guest_root,
-        planned_writes: plan.writes.len(),
-        unchanged: plan.unchanged,
-        planned_deletes: plan.deletes.len(),
-        needed_chunks: plan.needed_chunks.len(),
-        total_source_bytes: plan.total_source_bytes,
-        planned_write_bytes: plan.planned_write_bytes,
-        conflicts: plan
-            .conflicts
-            .into_iter()
-            .map(|c| SyncConflictView {
-                path: c.path,
-                reason: c.reason,
-                target_sha256: c.target_sha256,
-            })
-            .collect(),
-    })
 }
 
 pub(crate) struct SyncPlan {
@@ -647,7 +546,8 @@ mod tests {
         use sw_compute::{
             AbortStagedRequest, CommitStagedReply, CommitStagedRequest, DownloadRangeReply,
             DownloadRangeRequest, FileTransfer, StageWriteReply, StageWriteRequest,
-            TransferCapabilities, TransferFuture, TransferStatReply,
+            TransferCapabilities, TransferEntryKind, TransferFuture, TransferStatReply,
+            TransferStatRequest,
         };
         use sw_kernel_types::{CapabilityName, DaemonId, DaemonIdentity, OperationId};
 

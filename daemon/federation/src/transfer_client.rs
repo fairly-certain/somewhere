@@ -16,12 +16,15 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use sw_kernel::{Code, EffectError, EffectFuture, Reason};
 
+#[path = "transfer_pipeline.rs"]
+mod pipeline;
+
 use crate::transfer::{
     DEFAULT_PEER_TRANSFER_CHUNK_BYTES, PeerTransferCommitReceipt, PeerTransferCommitRequest,
     PeerTransferDirection, PeerTransferOpenRequest, PeerTransferOpenResponse, PeerTransferTarget,
-    TRANSFER_CHUNK_SHA_HEADER, TRANSFER_EOF_HEADER, TRANSFER_PROOF_HEADER,
-    TRANSFER_TOTAL_SIZE_HEADER, reason,
+    TRANSFER_PROOF_HEADER, reason,
 };
+use pipeline::{copy_pipelined, fetch_remote_range};
 
 /// Single HTTP exchange sent over an authenticated peer transport (Tailscale or Iroh QUIC).
 pub struct PeerTransferHttpRequest {
@@ -329,104 +332,76 @@ pub async fn copy_peer_to_peer(
         .clamp(4096, DEFAULT_PEER_TRANSFER_CHUNK_BYTES);
 
     let copy_res: Result<(PeerTransferCommitReceipt, u32), EffectError> = async {
-        let mut offset = 0u64;
-        let mut chunks = 0u32;
         let mut hasher = Sha256::new();
         let expected_total = src_open.total_size;
-        let mut observed_total: Option<u64> = None;
-        loop {
-            let mut headers = HeaderMap::new();
-            if let Ok(v) = axum::http::HeaderValue::from_str(&src_open.transfer_proof) {
-                headers.insert(TRANSFER_PROOF_HEADER, v);
-            }
-            let resp = src_transport
-                .exchange(PeerTransferHttpRequest {
-                    method: Method::GET,
-                    path_and_query: format!(
-                        "/v1/peers/transfers/{}/ranges?offset={offset}&length={step}",
-                        src_open.session_id
-                    ),
-                    headers,
-                    body: Vec::new(),
-                })
-                .await?;
-            if !resp.status.is_success() {
-                return Err(map_peer_http_error(
-                    resp.status,
-                    &resp.body,
-                    "peer transfer read range",
-                ));
-            }
-            let actual_sha = sha256_hex(&resp.body);
-            if let Some(claimed) = resp
-                .headers
-                .get(TRANSFER_CHUNK_SHA_HEADER)
-                .and_then(|v| v.to_str().ok())
-                && claimed != actual_sha
-            {
-                return Err(err_with(
-                    reason::SW_TRANSFER_INTEGRITY,
-                    "peer range response chunk SHA-256 mismatch",
-                ));
-            }
-            let eof = resp
-                .headers
-                .get(TRANSFER_EOF_HEADER)
-                .and_then(|v| v.to_str().ok())
-                == Some("true");
-            let total_hdr = resp
-                .headers
-                .get(TRANSFER_TOTAL_SIZE_HEADER)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.parse::<u64>().ok());
-            if let Some(t) = total_hdr {
-                if expected_total.is_some_and(|exp| exp != t)
-                    || observed_total.is_some_and(|obs| obs != t)
+        let (offset, chunks) = if let Some(total) = expected_total.filter(|t| *t > 0) {
+            copy_pipelined(
+                src_transport,
+                &src_open,
+                dst_transport,
+                &dst_open,
+                total,
+                step,
+                &mut hasher,
+            )
+            .await?
+        } else {
+            let mut offset = 0u64;
+            let mut chunks = 0u32;
+            let mut observed_total: Option<u64> = None;
+            loop {
+                let (body, actual_sha, eof, total_hdr) =
+                    fetch_remote_range(src_transport, &src_open, offset, step).await?;
+                if let Some(t) = total_hdr {
+                    if expected_total.is_some_and(|exp| exp != t)
+                        || observed_total.is_some_and(|obs| obs != t)
+                    {
+                        return Err(err_with(
+                            reason::SW_TRANSFER_INTEGRITY,
+                            "peer source total size changed mid-transfer",
+                        ));
+                    }
+                    observed_total = Some(t);
+                }
+
+                hasher.update(&body);
+                let n = body.len() as u64;
+                if n > 0 || offset == 0 {
+                    push_remote_range(
+                        dst_transport,
+                        &dst_open.session_id,
+                        &dst_open.transfer_proof,
+                        offset,
+                        body,
+                        &actual_sha,
+                    )
+                    .await?;
+                    chunks = chunks.saturating_add(1);
+                }
+                offset = offset.saturating_add(n);
+                if eof
+                    || (total_hdr.is_some_and(|t| offset >= t)
+                        && (offset > 0 || total_hdr == Some(0)))
                 {
+                    break;
+                }
+                if n == 0 {
                     return Err(err_with(
                         reason::SW_TRANSFER_INTEGRITY,
-                        "peer source total size changed mid-transfer",
+                        "peer source returned empty non-EOF range",
                     ));
                 }
-                observed_total = Some(t);
             }
-
-            hasher.update(&resp.body);
-            let n = resp.body.len() as u64;
-            if n > 0 || offset == 0 {
-                push_remote_range(
-                    dst_transport,
-                    &dst_open.session_id,
-                    &dst_open.transfer_proof,
-                    offset,
-                    resp.body,
-                    &actual_sha,
-                )
-                .await?;
-                chunks = chunks.saturating_add(1);
-            }
-            offset = offset.saturating_add(n);
-            if eof
-                || (total_hdr.is_some_and(|t| offset >= t) && (offset > 0 || total_hdr == Some(0)))
+            if let Some(exp_len) = expected_total.or(observed_total)
+                && offset != exp_len
             {
-                break;
-            }
-            if n == 0 {
                 return Err(err_with(
                     reason::SW_TRANSFER_INTEGRITY,
-                    "peer source returned empty non-EOF range",
+                    format!("cross-host source truncated: read {offset} bytes, expected {exp_len}"),
                 ));
             }
-        }
-
-        if let Some(exp_len) = expected_total.or(observed_total)
-            && offset != exp_len
-        {
-            return Err(err_with(
-                reason::SW_TRANSFER_INTEGRITY,
-                format!("cross-host source truncated: read {offset} bytes, expected {exp_len}"),
-            ));
-        }
+            (offset, chunks)
+        };
 
         let mut final_sha = String::with_capacity(64);
         for b in hasher.finalize() {

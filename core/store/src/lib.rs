@@ -56,6 +56,7 @@ mod headroom;
 mod history;
 mod maintenance;
 
+use std::cell::RefCell;
 use std::fs::{File, OpenOptions};
 use std::marker::PhantomData;
 use std::ops::Deref;
@@ -193,7 +194,11 @@ pub struct Store {
     synchronous: &'static str,
     /// What measures the store's volume, when anything does.
     gauge: Option<Gauge>,
-    /// Held for the store's life; declared last so `writer` closes before the lock unlocks.
+    /// Persistent read-only connection for in-process reads, avoiding per-call open/close
+    /// and preserving `prepare_cached` statement reuse. Declared before `_lock` so it closes
+    /// before the advisory lock unlocks.
+    reader_conn: RefCell<Option<Connection>>,
+    /// Held for the store's life; declared last so connections close before the lock unlocks.
     _lock: StoreLock,
 }
 
@@ -319,6 +324,7 @@ impl Store {
             writer,
             synchronous: "",
             gauge: None,
+            reader_conn: RefCell::new(None),
             _lock: lock,
         })
     }
@@ -349,6 +355,25 @@ impl Store {
         Reader::inspect(&self.path)
     }
 
+    /// Runs `f` against this store's persistent read-only connection (opened lazily on first
+    /// use), avoiding per-call `Connection::open_with_flags` and keeping `prepare_cached`
+    /// statements warm. Falls back to a transient read-only connection on re-entrant calls.
+    pub fn with_reader<T>(
+        &self,
+        f: impl FnOnce(&Connection) -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
+        if let Ok(mut slot) = self.reader_conn.try_borrow_mut() {
+            if slot.is_none() {
+                *slot = Some(open_readonly(&self.path)?);
+            }
+            if let Some(conn) = slot.as_ref() {
+                return f(conn);
+            }
+        }
+        let transient = open_readonly(&self.path)?;
+        f(&transient)
+    }
+
     /// Measures the store's volume with `gauge` from now on.
     pub fn watch(&mut self, gauge: Gauge) {
         self.gauge = Some(gauge);
@@ -376,27 +401,33 @@ impl Store {
     }
 }
 
+fn open_readonly(path: &Path) -> Result<Connection, StoreError> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX
+        | OpenFlags::SQLITE_OPEN_URI;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "home(files): the store opens a read-only inspection"
+    )]
+    let connection =
+        Connection::open_with_flags(path, flags).map_err(|e| StoreError::sqlite(path, e))?;
+    connection
+        .busy_timeout(BUSY_TIMEOUT)
+        .map_err(|e| StoreError::sqlite(path, e))?;
+    connection
+        .pragma_update(None, "query_only", true)
+        .map_err(|e| StoreError::sqlite(path, e))?;
+    Ok(connection)
+}
+
 impl Reader {
     /// A read-only connection to the store at `path` without its advisory lock, for an
     /// inspection beside the daemon that holds it, such as the install check. It writes
     /// nothing and creates nothing: a missing store is an error.
     pub fn inspect(path: &Path) -> Result<Reader, StoreError> {
-        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
-            | OpenFlags::SQLITE_OPEN_NO_MUTEX
-            | OpenFlags::SQLITE_OPEN_URI;
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "home(files): the store opens a read-only inspection"
-        )]
-        let connection =
-            Connection::open_with_flags(path, flags).map_err(|e| StoreError::sqlite(path, e))?;
-        connection
-            .busy_timeout(BUSY_TIMEOUT)
-            .map_err(|e| StoreError::sqlite(path, e))?;
-        connection
-            .pragma_update(None, "query_only", true)
-            .map_err(|e| StoreError::sqlite(path, e))?;
-        Ok(Reader { connection })
+        Ok(Reader {
+            connection: open_readonly(path)?,
+        })
     }
 
     /// A consistent copy of the store this reader reads, written to `dest` (finding F61). It

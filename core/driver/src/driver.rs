@@ -20,7 +20,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -41,7 +41,7 @@ use crate::daemon::{Answered, Daemon, DaemonInfo, Input, Load, OperationRead, Sh
 use crate::error::{CoreError, reason};
 use crate::feed::Feed;
 use crate::held::{Answer, Held};
-use crate::observability::{Gap, log_expired};
+use crate::observability::{Gap, log_expired, record_step_load};
 use crate::output::OutputReader;
 use crate::plan::Planner;
 
@@ -304,6 +304,10 @@ const SPIN_GUARD: Duration = Duration::from_millis(10);
 /// The most steps one round takes before it waits for an input.
 const STEPS_PER_ROUND: usize = 10_000;
 
+/// Maximum queued inputs drained per loop iteration so read bursts cannot starve deadline or
+/// lease-expiry sweeps.
+const MAX_INPUT_DRAIN: usize = 64;
+
 impl Driver {
     /// Runs the loop, then closes the feed so every event stream ends.
     fn run(mut self) -> Exit {
@@ -314,30 +318,49 @@ impl Driver {
     }
 
     fn steps(&mut self) -> Exit {
+        let mut need_advance = true;
         loop {
-            let now = self.now();
-            self.held.offer_all(&mut self.kernel, now);
-            self.expire(now);
-            match self.advance(now) {
-                Ok(true) => return Exit::GaveWay,
-                Ok(false) => {}
-                Err(error) => {
-                    tracing::error!(%error, "the kernel failed; the driver stops");
-                    return Exit::Failed(error.to_string());
+            if need_advance {
+                let now = self.now();
+                self.held.offer_all(&mut self.kernel, now);
+                self.expire(now);
+                match self.advance(now) {
+                    Ok(true) => return Exit::GaveWay,
+                    Ok(false) => {}
+                    Err(error) => {
+                        tracing::error!(%error, "the kernel failed; the driver stops");
+                        return Exit::Failed(error.to_string());
+                    }
                 }
             }
             let first = match self.wait() {
                 Ok(input) => input,
-                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Timeout) => {
+                    need_advance = true;
+                    continue;
+                }
                 Err(RecvTimeoutError::Disconnected) => return Exit::Stopped,
             };
-            if !self.handle(first) {
+            let (keep_going, mutated) = self.handle(first);
+            if !keep_going {
                 return Exit::Stopped;
             }
-            while let Ok(input) = self.rx.try_recv() {
-                if !self.handle(input) {
+            need_advance = mutated;
+            for _ in 0..MAX_INPUT_DRAIN {
+                let Ok(input) = self.rx.try_recv() else {
+                    break;
+                };
+                let (keep_going, mutated) = self.handle(input);
+                if !keep_going {
                     return Exit::Stopped;
                 }
+                need_advance |= mutated;
+            }
+            if !need_advance {
+                let now = self.clock.now();
+                need_advance = !self.held.is_empty()
+                    || self.kernel.next_wake().is_some_and(|w| w <= now)
+                    || self.running.values().any(|r| r.deadline <= now);
             }
         }
     }
@@ -352,7 +375,11 @@ impl Driver {
             )]
             let began = std::time::Instant::now();
             let step = self.kernel.step(now)?;
-            self.timed(began.elapsed());
+            record_step_load(
+                &self.shared.load,
+                began.elapsed(),
+                self.running.values().map(|r| r.class),
+            );
             let progressed = !step.effects.is_empty()
                 || !step.published.is_empty()
                 || !step.interrupts.is_empty();
@@ -380,25 +407,6 @@ impl Driver {
             }
         }
         Ok(false)
-    }
-
-    /// Records one step's duration and what is in flight, for the daemon View's load and
-    /// the step loop's p99.
-    fn timed(&mut self, took: Duration) {
-        let ms = took.as_secs_f64() * 1000.0;
-        let mut in_flight = BTreeMap::new();
-        for running in self.running.values() {
-            *in_flight
-                .entry(running.class.as_str().to_owned())
-                .or_insert(0) += 1;
-        }
-        let mut load = self
-            .shared
-            .load
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        load.times.record(ms);
-        load.in_flight = in_flight;
     }
 
     /// The wall clock now, after acting on how it moved since the last read ([`Gap`]). A
@@ -472,11 +480,12 @@ impl Driver {
         }
     }
 
-    /// Takes one input; false to stop.
-    fn handle(&mut self, input: Input) -> bool {
+    /// Takes one input; returns `(keep_going, may_need_advance)`.
+    fn handle(&mut self, input: Input) -> (bool, bool) {
         if input.is_client() {
             self.shared.queued.fetch_sub(1, Ordering::AcqRel);
         }
+        let mutated = input.may_mutate();
         let now = self.now();
         match input {
             Input::Submit {
@@ -488,10 +497,11 @@ impl Driver {
                     Some(lineage) => self.kernel.submit_with_cause(*intent, lineage, now),
                     None => self.kernel.submit(*intent, now),
                 };
-                let answer = submitted
-                    .map(|submitted| self.answered(submitted))
-                    .map_err(|e| self.refused(crate::error::from_kernel(e)));
-                let _ = reply.send(answer);
+                let _ = reply.send(
+                    submitted
+                        .map(|s| self.answered(s))
+                        .map_err(|e| self.refused(crate::error::from_kernel(e))),
+                );
             }
             Input::Deliver {
                 to,
@@ -499,12 +509,12 @@ impl Driver {
                 by,
                 reply,
             } => {
-                let answer = self
-                    .kernel
-                    .deliver(to, intent, &by, now)
-                    .map(|submitted| self.answered(submitted))
-                    .map_err(|e| self.refused(crate::error::from_kernel(e)));
-                let _ = reply.send(answer);
+                let _ = reply.send(
+                    self.kernel
+                        .deliver(to, intent, &by, now)
+                        .map(|s| self.answered(s))
+                        .map_err(|e| self.refused(crate::error::from_kernel(e))),
+                );
             }
             Input::ByKey { scope, key, reply } => {
                 let _ = reply.send(self.kernel.by_key(&scope, &key));
@@ -521,17 +531,16 @@ impl Driver {
                 let _ = reply.send(answer);
             }
             Input::View { request, reply } => {
-                // A read may record a Decision, as the evidence View's does.
-                let answer = self.kernel.read(*request, now).map_err(|e| self.refused(e));
-                let _ = reply.send(answer);
+                // A read may record a Decision, as the evidence View's does, without transitioning Operations.
+                let _ = reply.send(self.kernel.read(*request, now).map_err(|e| self.refused(e)));
             }
             Input::Call(call) => call(&mut self.kernel, now),
             Input::Effect(done) => self.done(*done, now),
             Input::Lost(attempt) => self.lost(attempt),
             Input::Tick => {}
-            Input::Stop => return false,
+            Input::Stop => return (false, false),
         }
-        true
+        (true, mutated)
     }
 
     /// A kernel error as an answer: a refusal with its reason's next action when the site
@@ -725,5 +734,168 @@ mod tests {
             Gap::of(secs(-45), ran(15)),
             Gap::WoundBack { span: secs(60) }
         );
+    }
+
+    #[test]
+    fn read_only_inputs_still_sweep_expired_contested_lease_promptly() {
+        use serde_json::json;
+        use sw_compute::ManualClock;
+        use sw_kernel::policy::{Layer, LayerName, Policy, Saved, SavedPattern};
+        use sw_kernel::{
+            CapabilityDecl, CapabilityName, Effect, EffectCall, EffectError, EffectFuture, Execute,
+            FoldSpec, Intent, IntentKey, Principal, Receipt, RngIds, SchemaDoc,
+        };
+
+        struct PendingExec;
+        impl Execute for PendingExec {
+            fn execute<'a>(
+                &'a self,
+                _: EffectCall<'a>,
+            ) -> EffectFuture<'a, Result<Receipt, EffectError>> {
+                Box::pin(std::future::pending())
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let start_at: Timestamp = "2026-12-20T12:00:00Z".parse().expect("ts");
+        let clock = Arc::new(ManualClock::new(start_at));
+        let policy = Policy {
+            layers: vec![
+                Layer::parse(
+                    "user",
+                    "layer: user\nversion: 1\nstatements:\n  - {id: allow-all, when: {action: '*'}, effect: allow}\n",
+                )
+                .expect("layer"),
+            ],
+            ceilings: BTreeMap::new(),
+            saved: Saved::new(
+                "approvals",
+                vec![SavedPattern {
+                    scope: LayerName::User,
+                    principal: "*@*".into(),
+                    action: "*".into(),
+                    resources: vec!["*".into()],
+                    context: Default::default(),
+                }],
+            )
+            .expect("saved"),
+            evaluator: FoldSpec {
+                view: "evaluator".into(),
+                key: "/k".into(),
+                replace: false,
+                stale_seconds: None,
+                unavailable_seconds: None,
+            }
+            .digest()
+            .expect("digest"),
+        };
+        let mut composer = crate::Composer::new();
+        composer.adapter("t");
+        let any = SchemaDoc::parse(r#"{"type":"object"}"#).expect("schema");
+        let mut cap = CapabilityDecl::new(
+            CapabilityName::new("t.write.v1").expect("cap"),
+            any.clone(),
+            any,
+            Effect::IdempotentWrite(Arc::new(PendingExec)),
+            "t",
+        );
+        let mut lease = sw_kernel::LeaseDecl::member(
+            sw_kernel::ResourceKind::Workspace,
+            sw_kernel::Mode::ExclusiveWrite,
+            "/machine",
+            SignedDuration::from_secs(10),
+        );
+        lease.waits = true;
+        cap.leases = vec![lease];
+        composer.capability(cap);
+        let registry = composer.compose(1).expect("compose").registry;
+        let (kernel, recovery) = Kernel::open(
+            &dir.path().join("driver-lease.db"),
+            registry.clone(),
+            policy,
+            KernelConfig::default(),
+            Box::new(RngIds::seeded(7)),
+            start_at,
+        )
+        .expect("open");
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+        let info = DaemonInfo {
+            id: recovery.daemon,
+            epoch: recovery.epoch,
+            lifetime: recovery.lifetime,
+            build: "test".into(),
+            started: start_at,
+            protocol: BTreeMap::new(),
+        };
+        let (daemon, thread) = start(
+            kernel,
+            registry,
+            info,
+            clock.clone(),
+            rt.handle().clone(),
+            DriverConfig::default(),
+            Seams::default(),
+        )
+        .expect("start");
+
+        let make_intent = |key: &str| Intent {
+            principal: "p1@host".parse::<Principal>().expect("principal"),
+            delegation: None,
+            parent: None,
+            key: IntentKey::new(key).expect("key"),
+            capability: CapabilityName::new("t.write.v1").expect("cap"),
+            arguments: json!({"machine": "m1"}),
+            expires: None,
+            preconditions: Vec::new(),
+            context: Default::default(),
+        };
+        rt.block_on(async {
+            let _first = daemon.submit(make_intent("holder")).await.expect("holder");
+            let _second = daemon.submit(make_intent("waiter")).await.expect("waiter");
+
+            let (lease_id, lease_expiry) = daemon
+                .call(|k, _| {
+                    k.leases()
+                        .all()
+                        .find(|l| !matches!(l.mode, sw_kernel::Mode::Owner | sw_kernel::Mode::Busy))
+                        .map(|l| (l.id, l.expires))
+                })
+                .await
+                .expect("call")
+                .expect("holder lease must exist");
+
+            // Subscribe to kernel cursor advances BEFORE setting the clock so we prove
+            // deterministically that ONLY the read-only input triggers `advance()` (never
+            // relying on the subsequent `daemon.call` entering the same input drain).
+            let mut changes = daemon.feed().changes();
+            let before = *changes.borrow_and_update();
+
+            // Advance the manual clock past lease expiry and send ONLY a read-only input.
+            let past = lease_expiry + SignedDuration::from_secs(1);
+            clock.set(past);
+            let _ = daemon
+                .operation(OperationId::from_parts(start_at, 999))
+                .await;
+
+            // The read-only input triggers next_wake() check which sees the expired contested
+            // lease, runs advance(), and commits the fence event without any mutating input.
+            changes.changed().await.expect("feed open");
+            assert_ne!(*changes.borrow(), before);
+
+            let fenced = daemon
+                .call(move |k, _| k.leases().find(lease_id).map(|l| l.fenced))
+                .await
+                .expect("call");
+            assert_ne!(
+                fenced,
+                Some(false),
+                "expired contested lease must be fenced or released after a read-only input"
+            );
+        });
+        daemon.stop();
+        let _ = thread.join();
     }
 }

@@ -175,6 +175,11 @@ debug = false
 [profile.dev.package.hybrid-array]
 opt-level = 3
 debug = false
+# Pure-Rust SHA-256 in sw-guest-protocol stays size-optimised in profile.dist (budgeted for
+# sw-guestd), but runs at opt-level 3 in dev builds so local CAS manifest/sync checks are fast.
+[profile.dev.package.sw-guest-protocol]
+opt-level = 3
+debug = false
 
 # Every shipped binary: sw-guestd today, forged from R2.
 [profile.dist]
@@ -191,13 +196,13 @@ strip = true
 [profile.dist.package.sw-guest-protocol]
 opt-level = "z"
 
-# The forged the gates and the merge queue's harness build test (docs/contributing/gates.md,
-# "The harness cache"): dist in every setting but two. It optimises each crate apart, in 16
-# codegen units, with no link-time optimisation across crates, which took 208 of the 269 s of
-# a dist forged after a one-line kernel edit. Opt level, panic strategy, overflow checks, debug
-# assertions, debug information and the strip stay dist's. It links with mold, as dev builds
-# do; nothing a person installs is built with it. FORGE_HARNESS_PROFILE=dist gates the shipped
-# profile itself.
+# Fast optimised build without LTO or debug assertions, linking with mold in 16 codegen units.
+# Used by the gates and the merge queue's harness build test (docs/contributing/gates.md,
+# "The harness cache") and as the default profile for `make dev-install` (tools/mk/go.mk) so
+# local developer installs link quickly with realistic runtime performance. Opt level, panic
+# strategy, overflow checks, debug assertions, debug information and strip stay dist's; pass
+# `DEV_PROFILE=dev` to `make dev-install` when debug assertions are wanted, or
+# `FORGE_HARNESS_PROFILE=dist` / `DEV_PROFILE=dist` for the shipped profile itself.
 [profile.gates]
 inherits = "dist"
 lto = false

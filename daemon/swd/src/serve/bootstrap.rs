@@ -17,8 +17,17 @@ use crate::flags::Flags;
 
 use super::Extras;
 
-/// Tokio worker threads for `forged`'s runtime.
-pub(crate) const WORKER_THREADS: usize = 2;
+/// Minimum and maximum Tokio worker threads for `swd`'s runtime.
+pub(crate) const MIN_WORKER_THREADS: usize = 4;
+pub(crate) const MAX_WORKER_THREADS: usize = 8;
+
+/// Computes Tokio worker thread count from host parallelism, clamped to `4..=8`.
+pub(crate) fn worker_threads() -> usize {
+    std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(MIN_WORKER_THREADS)
+        .clamp(MIN_WORKER_THREADS, MAX_WORKER_THREADS)
+}
 
 /// Explicit upper bound on Tokio's blocking thread pool (`serve/bootstrap.rs`, Phase 0).
 pub(crate) const MAX_BLOCKING_THREADS: usize = 64;
@@ -35,7 +44,7 @@ pub(super) fn load_config(path: &Path, validate: bool) -> Result<Config, SwdErro
 /// Builds `forged`'s Tokio multi-thread runtime with explicit worker and blocking-pool bounds.
 pub(crate) fn build_runtime() -> Result<tokio::runtime::Runtime, SwdError> {
     tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(WORKER_THREADS)
+        .worker_threads(worker_threads())
         .max_blocking_threads(MAX_BLOCKING_THREADS)
         .enable_all()
         .build()
@@ -622,7 +631,11 @@ mod tests {
 
     #[test]
     fn runtime_builder_sets_bounded_blocking_pool() {
-        assert_eq!(WORKER_THREADS, 2);
+        let workers = worker_threads();
+        assert!(
+            (MIN_WORKER_THREADS..=MAX_WORKER_THREADS).contains(&workers),
+            "worker_threads={workers} outside {MIN_WORKER_THREADS}..={MAX_WORKER_THREADS}"
+        );
         assert_eq!(MAX_BLOCKING_THREADS, 64);
         let rt = build_runtime().expect("runtime should build cleanly");
         let answer = rt.block_on(async { tokio::task::spawn_blocking(|| 42usize).await.unwrap() });

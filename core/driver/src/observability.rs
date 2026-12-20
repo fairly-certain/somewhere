@@ -58,6 +58,24 @@ pub(crate) fn log_expired(op: OperationId, wait: Option<&(WaitEvidence, SignedDu
     }
 }
 
+/// Records one kernel step's duration and active in-flight counts by effect class.
+pub(crate) fn record_step_load(
+    load: &std::sync::Mutex<crate::daemon::Load>,
+    took: Duration,
+    classes: impl Iterator<Item = sw_kernel::EffectClass>,
+) {
+    let ms = took.as_secs_f64() * 1000.0;
+    let mut in_flight = std::collections::BTreeMap::new();
+    for class in classes {
+        *in_flight.entry(class.as_str().to_owned()).or_insert(0) += 1;
+    }
+    let mut guard = load
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard.times.record(ms);
+    guard.in_flight = in_flight;
+}
+
 /// The answer a panicking effect gives: its Operation ends `SW_EFFECT_PANICKED`.
 pub(crate) fn panicked(attempt: Attempt, kind: RequestKind, panic: &str) -> EffectDone {
     let error = EffectError {
