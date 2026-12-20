@@ -160,11 +160,13 @@ const DAEMON: RecordType = RecordType {
     body_schema: None,
 };
 
-/// The client's store: the `forge-store` writer and one read-only connection.
+/// The client's store: one read-only connection and the `sw-store` writer.
 #[derive(Debug)]
 pub struct Store {
-    store: sw_store::Store,
+    // Drop the read-only connection before the writer so SQLite sees no other
+    // connection attached to the WAL when the writer closes and auto-checkpoints.
     reader: Reader,
+    store: sw_store::Store,
 }
 
 const COLUMNS: &str = "parent, key, capability, authority, epoch, payload_digest, schema_digest, arguments, state, created_ms, sent_ms, expires_ms, operation, detail";
@@ -521,6 +523,21 @@ mod tests {
         assert!(
             matches!(&refused, CoreError::Store { detail } if detail.contains("SW_STORE_LOCKED")),
             "{refused}"
+        );
+    }
+
+    #[test]
+    fn dropping_store_checkpoints_and_removes_wal() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("client.db");
+        {
+            let mut store = Store::open(&path).unwrap();
+            store.put(&record("a", IntentState::Sent)).unwrap();
+        }
+        let wal = dir.path().join("client.db-wal");
+        assert!(
+            !wal.exists(),
+            "closing the client store must checkpoint and remove the WAL file"
         );
     }
 }
