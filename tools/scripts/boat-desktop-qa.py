@@ -439,6 +439,8 @@ def resolve_mbx_remote_config(
         raise SystemExit("ERROR: MBX_REMOTE_TRUST_WRITES requires MBX_REMOTE_MODE=read-write")
     if trust_writes and mode == "read-write":
         cfg["MBX_REMOTE_TRUST_WRITES"] = "true"
+    if getattr(args, "mbx_forward_aws_env", False) and not getattr(args, "forward_cache_credentials", False):
+        raise SystemExit("ERROR: --mbx-forward-aws-env requires --forward-cache-credentials")
     return cfg
 
 
@@ -446,6 +448,7 @@ def render_mbx_remote_env(
     config: Mapping[str, str],
     *,
     host_env: Mapping[str, str] | None = None,
+    forward_cache_credentials: bool = False,
     forward_aws_env: bool = False,
 ) -> str:
     env = os.environ if host_env is None else host_env
@@ -497,21 +500,22 @@ def render_mbx_remote_env(
             f"export MBX_REMOTE_S3_REGION={shlex.quote(_validate_env_value('MBX_REMOTE_S3_REGION', s3_region))}"
         )
 
-    if scheme == "s3":
-        for src_var, dst_var in S3_CACHE_CREDENTIAL_MAP:
-            explicit_val = env.get(src_var, "")
-            if explicit_val:
-                lines.append(f"export {dst_var}={shlex.quote(_validate_env_value(src_var, explicit_val))}")
-            elif forward_aws_env:
-                ambient_val = env.get(dst_var, "")
-                if ambient_val:
-                    lines.append(f"export {dst_var}={shlex.quote(_validate_env_value(dst_var, ambient_val))}")
-    else:
-        mbx_token = env.get("MBX_REMOTE_TOKEN", "")
-        if mbx_token:
-            lines.append(
-                f"export MBX_REMOTE_TOKEN={shlex.quote(_validate_env_value('MBX_REMOTE_TOKEN', mbx_token))}"
-            )
+    if forward_cache_credentials:
+        if scheme == "s3":
+            for src_var, dst_var in S3_CACHE_CREDENTIAL_MAP:
+                explicit_val = env.get(src_var, "")
+                if explicit_val:
+                    lines.append(f"export {dst_var}={shlex.quote(_validate_env_value(src_var, explicit_val))}")
+                elif forward_aws_env:
+                    ambient_val = env.get(dst_var, "")
+                    if ambient_val:
+                        lines.append(f"export {dst_var}={shlex.quote(_validate_env_value(dst_var, ambient_val))}")
+        else:
+            mbx_token = env.get("MBX_REMOTE_TOKEN", "")
+            if mbx_token:
+                lines.append(
+                    f"export MBX_REMOTE_TOKEN={shlex.quote(_validate_env_value('MBX_REMOTE_TOKEN', mbx_token))}"
+                )
     return "\n".join(lines) + "\n"
 
 
@@ -676,8 +680,8 @@ def build_up_script(
                     f'export RUSTUP_HOME=/usr/local/rustup CARGO_HOME=/usr/local/cargo PATH="$PATH:/usr/local/cargo/bin"; '
                     f'/usr/local/cargo/bin/rustup toolchain list | grep -q "^{shlex.quote(rust_toolchain)}" || '
                     f'/usr/local/cargo/bin/rustup toolchain install {shlex.quote(rust_toolchain)} --profile minimal || true; '
-                    f'RUSTUP_TOOLCHAIN={shlex.quote(rust_toolchain)} cargo build --bin {shlex.quote(app)}{feature_flag}; '
-                    f'else cargo build --bin {shlex.quote(app)}{feature_flag}; fi'
+                    f'RUSTUP_TOOLCHAIN={shlex.quote(rust_toolchain)} cargo build --locked --bin {shlex.quote(app)}{feature_flag}; '
+                    f'else cargo build --locked --bin {shlex.quote(app)}{feature_flag}; fi'
                 ),
                 f'  ls -lh "target/debug/{app}"',
                 ")",
@@ -831,8 +835,28 @@ def validate_report(report_path: Path, expected_run_id: str | None = None) -> tu
         return False, "report.json must contain a JSON object"
     if data.get("passed") is not True:
         return False, f"report.json reported passed={data.get('passed')!r} (must be true)"
-    if expected_run_id and "run_id" in data and data["run_id"] != expected_run_id:
-        return False, f"report.json run_id={data['run_id']!r} does not match expected {expected_run_id!r}"
+    if expected_run_id:
+        actual_run_id = data.get("run_id")
+        if actual_run_id != expected_run_id:
+            if "run_id" not in data or actual_run_id is None:
+                return False, f"report.json missing required run_id (expected {expected_run_id!r})"
+            return False, f"report.json run_id={actual_run_id!r} does not match expected {expected_run_id!r}"
+    checks = data.get("checks")
+    if isinstance(checks, dict):
+        for check_name, check_val in checks.items():
+            if check_val is False:
+                return False, f"report.json check {check_name!r} failed"
+            if isinstance(check_val, dict):
+                if check_val.get("passed") is False or check_val.get("ok") is False:
+                    return False, f"report.json check {check_name!r} failed"
+    elif isinstance(checks, list):
+        for idx, item in enumerate(checks):
+            if item is False:
+                return False, f"report.json checks[{idx}] failed"
+            if isinstance(item, dict):
+                if item.get("passed") is False or item.get("ok") is False:
+                    label = item.get("name") or item.get("id") or f"checks[{idx}]"
+                    return False, f"report.json check {label!r} failed"
     return True, None
 
 
@@ -867,6 +891,7 @@ def provision_machine(
     remote_home: str | None = None,
     use_mbx: bool = True,
     mbx_remote_config: Mapping[str, str] | None = None,
+    forward_cache_credentials: bool = False,
     forward_aws_env: bool = False,
 ) -> str:
     if local_src and len(apps) != 1:
@@ -911,6 +936,7 @@ def provision_machine(
             namespace_override = mbx_remote_config.get("MBX_REMOTE_NAMESPACE") or None
             remote_env_text = render_mbx_remote_env(
                 mbx_remote_config,
+                forward_cache_credentials=forward_cache_credentials,
                 forward_aws_env=forward_aws_env,
             )
             if remote_env_text:
@@ -980,6 +1006,7 @@ def cmd_up(args: argparse.Namespace) -> int:
         features=getattr(args, "features", None),
         use_mbx=use_mbx,
         mbx_remote_config=mbx_remote_config,
+        forward_cache_credentials=bool(getattr(args, "forward_cache_credentials", False)),
         forward_aws_env=bool(getattr(args, "mbx_forward_aws_env", False)),
     )
     print(f"READY {ref} apps={','.join(apps)}")
@@ -1122,6 +1149,7 @@ def cmd_smoke(args: argparse.Namespace) -> int:
             features=features,
             use_mbx=use_mbx,
             mbx_remote_config=mbx_remote_config,
+            forward_cache_credentials=bool(getattr(args, "forward_cache_credentials", False)),
             forward_aws_env=bool(getattr(args, "mbx_forward_aws_env", False)),
         )
 
@@ -1258,9 +1286,14 @@ def _add_mbx_args(subparser: argparse.ArgumentParser) -> None:
         help="S3 region for remote mbx cache (defaults to MBX_REMOTE_S3_REGION or auto for Cloudflare R2)",
     )
     subparser.add_argument(
+        "--forward-cache-credentials",
+        action="store_true",
+        help="Explicitly forward host remote-cache credentials (MBX_REMOTE_S3_* or MBX_REMOTE_TOKEN) into the guest",
+    )
+    subparser.add_argument(
         "--mbx-forward-aws-env",
         action="store_true",
-        help="For s3:// URLs, fall back to ambient AWS_* env vars when MBX_REMOTE_S3_* vars are unset",
+        help="For s3:// URLs with --forward-cache-credentials, fall back to ambient AWS_* env vars when MBX_REMOTE_S3_* vars are unset",
     )
 
 

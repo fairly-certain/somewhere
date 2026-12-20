@@ -154,8 +154,10 @@ class BoatDesktopQaTests(unittest.TestCase):
         self.assertIn("/usr/share/vulkan/icd.d/*lvp*.json", script)
         self.assertIn("RUSTUP_TOOLCHAIN=1.100.0", script)
         self.assertNotIn("cua-perception", script)
-        self.assertIn("cargo build --bin somewhere-desktop --features plugged-in-live", script)
-        self.assertIn("cargo build --bin plugged-in-desktop --features plugged-in-live", script)
+        self.assertIn("cargo build --locked --bin somewhere-desktop --features plugged-in-live", script)
+        self.assertIn("cargo build --locked --bin plugged-in-desktop --features plugged-in-live", script)
+        self.assertEqual(script.count("cargo build --locked --bin somewhere-desktop"), 2)
+        self.assertEqual(script.count("cargo build --locked --bin plugged-in-desktop"), 2)
         self.assertIn("export AWS_EC2_METADATA_DISABLED=true", script)
         self.assertIn("mbx 2.4.0", script)
         self.assertIn("882ca1c8a2ffe9000ce98048bd4f38b08299a14b84130fb02b972e1b9abae1f5", script)
@@ -270,7 +272,7 @@ class BoatDesktopQaTests(unittest.TestCase):
             mock.patch.object(self.mod.subprocess, "run", side_effect=runner),
         ):
             args = self.mod.build_parser().parse_args(
-                ["up", "qa-sw-mbx", "--app", "both", "--reuse"]
+                ["up", "qa-sw-mbx", "--app", "both", "--reuse", "--forward-cache-credentials"]
             )
             buf = io.StringIO()
             with contextlib.redirect_stdout(buf):
@@ -341,6 +343,46 @@ class BoatDesktopQaTests(unittest.TestCase):
             self.assertNotIn(secret, all_argv)
             self.assertNotIn(secret, out)
 
+    def test_default_provision_never_forwards_ambient_aws_or_mbx_credentials(self) -> None:
+        runner = FakeRunner(remote_home="/home/user")
+        host_env = {
+            "MBX_REMOTE_URL": "s3://mbx-bucket/cache",
+            "MBX_REMOTE_S3_ENDPOINT": "https://acct.r2.cloudflarestorage.com",
+            "MBX_REMOTE_S3_ACCESS_KEY_ID": "s3-key-should-not-leak",
+            "MBX_REMOTE_S3_SECRET_ACCESS_KEY": "s3-secret-should-not-leak",
+            "MBX_REMOTE_S3_SESSION_TOKEN": "s3-token-should-not-leak",
+            "AWS_ACCESS_KEY_ID": "aws-key-should-not-leak",
+            "AWS_SECRET_ACCESS_KEY": "aws-secret-should-not-leak",
+            "AWS_SESSION_TOKEN": "aws-token-should-not-leak",
+            "MBX_REMOTE_TOKEN": "mbx-token-should-not-leak",
+        }
+        with (
+            mock.patch.dict(os.environ, host_env, clear=False),
+            mock.patch.object(self.mod.subprocess, "run", side_effect=runner),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            args = self.mod.build_parser().parse_args(["up", "qa-sw-nocreds", "--app", "somewhere-desktop", "--reuse"])
+            self.assertFalse(args.forward_cache_credentials)
+            rc = self.mod.cmd_up(args)
+        self.assertEqual(rc, 0)
+
+        remote_env_idx = next(
+            idx
+            for idx, cmd in enumerate(runner.calls)
+            if cmd[:3] == ["sw", "fs", "write"] and cmd[4] == "/home/user/.config/mbx/boat-qa-remote.env"
+        )
+        remote_env_text = runner.inputs[remote_env_idx]
+        assert remote_env_text is not None
+        self.assertIn("export MBX_REMOTE_URL=s3://mbx-bucket/cache", remote_env_text)
+        for forbidden in (
+            "AWS_ACCESS_KEY_ID",
+            "AWS_SECRET_ACCESS_KEY",
+            "AWS_SESSION_TOKEN",
+            "MBX_REMOTE_TOKEN",
+            "should-not-leak",
+        ):
+            self.assertNotIn(forbidden, remote_env_text)
+
     def test_consecutive_provision_reuse_cleans_up_withdrawn_config_and_no_mbx(self) -> None:
         runner = FakeRunner(remote_home="/home/user")
         with mock.patch.object(self.mod.subprocess, "run", side_effect=runner):
@@ -410,7 +452,31 @@ class BoatDesktopQaTests(unittest.TestCase):
         self.assertNotIn('set +x; . "$qa_remote_env"; set -x', third_script)
 
     def test_scheme_scoped_credentials_and_r2_region_defaults(self) -> None:
-        # https:// must NEVER forward AWS_* or MBX_REMOTE_S3_* (even with forward_aws_env=True)
+        # Default (forward_cache_credentials=False) NEVER forwards MBX_REMOTE_TOKEN, MBX_REMOTE_S3_*, or AWS_*
+        default_https = self.mod.render_mbx_remote_env(
+            {"MBX_REMOTE_URL": "https://cache.example.com/mbx"},
+            host_env={"MBX_REMOTE_TOKEN": "http-tok", "AWS_ACCESS_KEY_ID": "aws-key"},
+        )
+        self.assertNotIn("MBX_REMOTE_TOKEN", default_https)
+        self.assertNotIn("http-tok", default_https)
+        self.assertNotIn("AWS_ACCESS_KEY_ID", default_https)
+
+        default_s3 = self.mod.render_mbx_remote_env(
+            {"MBX_REMOTE_URL": "s3://aws-bucket/prefix"},
+            host_env={
+                "MBX_REMOTE_S3_ACCESS_KEY_ID": "s3-key",
+                "MBX_REMOTE_S3_SECRET_ACCESS_KEY": "s3-secret",
+                "AWS_ACCESS_KEY_ID": "aws-key",
+                "AWS_SECRET_ACCESS_KEY": "aws-secret",
+            },
+            forward_aws_env=True,
+        )
+        self.assertNotIn("AWS_ACCESS_KEY_ID", default_s3)
+        self.assertNotIn("AWS_SECRET_ACCESS_KEY", default_s3)
+        self.assertNotIn("s3-key", default_s3)
+        self.assertNotIn("aws-key", default_s3)
+
+        # https:// with forward_cache_credentials=True forwards MBX_REMOTE_TOKEN only (never AWS_* or MBX_REMOTE_S3_*)
         https_env = self.mod.render_mbx_remote_env(
             {"MBX_REMOTE_URL": "https://cache.example.com/mbx"},
             host_env={
@@ -421,6 +487,7 @@ class BoatDesktopQaTests(unittest.TestCase):
                 "MBX_REMOTE_S3_SECRET_ACCESS_KEY": "s3-secret",
                 "MBX_REMOTE_TOKEN": "http-tok",
             },
+            forward_cache_credentials=True,
             forward_aws_env=True,
         )
         self.assertIn("export MBX_REMOTE_MODE=read-only", https_env)
@@ -431,7 +498,7 @@ class BoatDesktopQaTests(unittest.TestCase):
         self.assertNotIn("aws-key", https_env)
         self.assertNotIn("s3-key", https_env)
 
-        # s3:// with ambient AWS_* does NOT forward them unless forward_aws_env=True
+        # s3:// with forward_cache_credentials=True and ambient AWS_* does NOT forward AWS_* unless forward_aws_env=True
         s3_no_forward = self.mod.render_mbx_remote_env(
             {"MBX_REMOTE_URL": "s3://aws-bucket/prefix"},
             host_env={
@@ -439,6 +506,7 @@ class BoatDesktopQaTests(unittest.TestCase):
                 "AWS_SECRET_ACCESS_KEY": "ambient-secret",
                 "MBX_REMOTE_TOKEN": "http-tok",
             },
+            forward_cache_credentials=True,
             forward_aws_env=False,
         )
         self.assertNotIn("AWS_ACCESS_KEY_ID", s3_no_forward)
@@ -446,7 +514,7 @@ class BoatDesktopQaTests(unittest.TestCase):
         self.assertNotIn("MBX_REMOTE_TOKEN", s3_no_forward)
         self.assertNotIn("MBX_REMOTE_S3_REGION", s3_no_forward)
 
-        # s3:// with forward_aws_env=True falls back to ambient AWS_* when MBX_REMOTE_S3_* unset
+        # s3:// with forward_cache_credentials=True and forward_aws_env=True falls back to ambient AWS_* when MBX_REMOTE_S3_* unset
         s3_forward = self.mod.render_mbx_remote_env(
             {"MBX_REMOTE_URL": "s3://aws-bucket/prefix"},
             host_env={
@@ -455,6 +523,7 @@ class BoatDesktopQaTests(unittest.TestCase):
                 "MBX_REMOTE_S3_ACCESS_KEY_ID": "explicit-key",
                 "MBX_REMOTE_TOKEN": "http-tok",
             },
+            forward_cache_credentials=True,
             forward_aws_env=True,
         )
         self.assertIn("export AWS_ACCESS_KEY_ID=explicit-key", s3_forward)
@@ -651,6 +720,7 @@ class BoatDesktopQaTests(unittest.TestCase):
             ["smoke", "--app", "somewhere-desktop", "--mbx-remote-url", "s3://b", "--mbx-remote-s3-endpoint", "https://ep.example.com/#frag"],
             ["smoke", "--app", "somewhere-desktop", "--mbx-remote-url", "s3://b", "--mbx-remote-s3-endpoint", "http://minio.internal:9000"],
             ["smoke", "--app", "somewhere-desktop", "--mbx-remote-url", "s3://b", "--mbx-remote-s3-endpoint", "s3://bucket"],
+            ["smoke", "--app", "somewhere-desktop", "--mbx-remote-url", "s3://b", "--mbx-forward-aws-env"],
         ]
         for argv in cases:
             runner = FakeRunner()
@@ -671,11 +741,12 @@ class BoatDesktopQaTests(unittest.TestCase):
             )
             self.assertIn(f"export MBX_REMOTE_URL={self.mod.shlex.quote(loopback)}", rendered)
 
-        # Also validate newline in secret env var during render
+        # Also validate newline in secret env var during render when credential forwarding is enabled
         with self.assertRaises(SystemExit):
             self.mod.render_mbx_remote_env(
                 {"MBX_REMOTE_URL": "s3://b"},
                 host_env={"MBX_REMOTE_S3_SECRET_ACCESS_KEY": "bad\nsecret"},
+                forward_cache_credentials=True,
             )
 
     def test_run_script_launches_openbox_swd_lavapipe_run_id_and_unmounts_portal(self) -> None:
@@ -1057,6 +1128,73 @@ class BoatDesktopQaTests(unittest.TestCase):
         self.assertFalse(summary["passed"])
         self.assertFalse(summary["run_passed"])
         self.assertIn("must be true", str(summary.get("report_error")))
+
+    def test_validate_report_requires_run_id_and_checks_subresults(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            report_path = Path(tmp) / "report.json"
+
+            # Bare {"passed": true} must be rejected when expected_run_id is supplied
+            report_path.write_text(json.dumps({"passed": True}), encoding="utf-8")
+            ok, err = self.mod.validate_report(report_path, expected_run_id="run-123")
+            self.assertFalse(ok)
+            self.assertIn("run_id", str(err))
+
+            # Explicit matching run_id passes when checks are absent or all passing
+            report_path.write_text(
+                json.dumps(
+                    {
+                        "passed": True,
+                        "run_id": "run-123",
+                        "checks": {"login": True, "render": {"passed": True, "ok": True}},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            ok, err = self.mod.validate_report(report_path, expected_run_id="run-123")
+            self.assertTrue(ok, f"expected pass, got {err}")
+
+            # Dict check with boolean False fails even when top-level passed=true
+            report_path.write_text(
+                json.dumps({"passed": True, "run_id": "run-123", "checks": {"login": False}}),
+                encoding="utf-8",
+            )
+            ok, err = self.mod.validate_report(report_path, expected_run_id="run-123")
+            self.assertFalse(ok)
+            self.assertIn("login", str(err))
+
+            # Dict check with nested passed=false or ok=false fails
+            for sub in ({"passed": False}, {"ok": False}):
+                report_path.write_text(
+                    json.dumps({"passed": True, "run_id": "run-123", "checks": {"sync": sub}}),
+                    encoding="utf-8",
+                )
+                ok, err = self.mod.validate_report(report_path, expected_run_id="run-123")
+                self.assertFalse(ok)
+                self.assertIn("sync", str(err))
+
+            # List checks with item passed=false or ok=false fails
+            for item in ({"name": "open_tab", "passed": False}, {"name": "sidebar", "ok": False}):
+                report_path.write_text(
+                    json.dumps({"passed": True, "run_id": "run-123", "checks": [{"name": "boot", "passed": True}, item]}),
+                    encoding="utf-8",
+                )
+                ok, err = self.mod.validate_report(report_path, expected_run_id="run-123")
+                self.assertFalse(ok)
+                self.assertIn(item["name"], str(err))
+
+            # List checks with all passing items passes
+            report_path.write_text(
+                json.dumps(
+                    {
+                        "passed": True,
+                        "run_id": "run-123",
+                        "checks": [{"name": "boot", "passed": True}, {"name": "sidebar", "ok": True}],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            ok, err = self.mod.validate_report(report_path, expected_run_id="run-123")
+            self.assertTrue(ok, f"expected pass, got {err}")
 
 
 if __name__ == "__main__":
