@@ -352,7 +352,8 @@ describe("starter.env.ts and corporate workload blueprints across providers", ()
       const profile = swd.files.get("boat/fdev-mbx:/etc/profile.d/forge-dev.sh") ?? "";
       expect(profile).toContain("export MBX_REMOTE_URL='s3://mbx-cache/prefix'");
       expect(profile).toContain("export MBX_REMOTE_NAMESPACE='fairly-certain/somewhere'");
-      expect(profile).toContain("export MBX_REMOTE_MODE='read-write'");
+      expect(profile).toContain("export MBX_REMOTE_MODE='read-only'");
+      expect(profile).not.toContain("MBX_REMOTE_TRUST_WRITES");
       expect(profile).toContain(
         "export MBX_REMOTE_S3_ENDPOINT='https://acct.r2.cloudflarestorage.com'",
       );
@@ -375,6 +376,101 @@ describe("starter.env.ts and corporate workload blueprints across providers", ()
       "export MBX_REMOTE_NAMESPACE='org/repo'",
       "export MBX_REMOTE_MODE='read-only'",
     ]);
+
+    // Explicit read-write + trustWrites opt-in
+    const trustedWrite = buildMbxRemoteProfileLines({
+      url: "s3://mbx-cache/prefix",
+      mode: "read-write",
+      trustWrites: true,
+      s3Endpoint: "https://acct.r2.cloudflarestorage.com",
+      s3Region: "weur",
+    });
+    expect(trustedWrite).toEqual([
+      "export MBX_REMOTE_URL='s3://mbx-cache/prefix'",
+      "export MBX_REMOTE_NAMESPACE='fairly-certain/somewhere'",
+      "export MBX_REMOTE_MODE='read-write'",
+      "export MBX_REMOTE_TRUST_WRITES='true'",
+      "export MBX_REMOTE_S3_ENDPOINT='https://acct.r2.cloudflarestorage.com'",
+      "export MBX_REMOTE_S3_REGION='weur'",
+    ]);
+
+    // read-write without trustWrites omits MBX_REMOTE_TRUST_WRITES
+    const untrustedWrite = buildMbxRemoteProfileLines({
+      url: "s3://mbx-cache/prefix",
+      mode: "read-write",
+    });
+    expect(untrustedWrite).not.toContain("export MBX_REMOTE_TRUST_WRITES='true'");
+
+    // trustWrites rejected when effective mode is read-only (default or explicit)
+    expect(() =>
+      buildMbxRemoteProfileLines({
+        url: "s3://bucket",
+        trustWrites: true,
+      }),
+    ).toThrow(/trustWrites/);
+    expect(() =>
+      buildMbxRemoteProfileLines({
+        url: "s3://bucket",
+        mode: "read-only",
+        trustWrites: true,
+      }),
+    ).toThrow(/trustWrites/);
+
+    // S3 region auto default applies strictly to Cloudflare R2 endpoints
+    const awsLines = buildMbxRemoteProfileLines({ url: "s3://aws-bucket/prefix" });
+    expect(awsLines.some((l) => l.startsWith("export MBX_REMOTE_S3_REGION="))).toBe(false);
+    const minioLines = buildMbxRemoteProfileLines({
+      url: "s3://minio-bucket/prefix",
+      s3Endpoint: "https://minio.internal:9000",
+    });
+    expect(minioLines.some((l) => l.startsWith("export MBX_REMOTE_S3_REGION="))).toBe(false);
+    const loopbackMinioLines = buildMbxRemoteProfileLines({
+      url: "s3://minio-bucket/prefix",
+      s3Endpoint: "http://127.0.0.1:9000",
+    });
+    expect(loopbackMinioLines.some((l) => l.startsWith("export MBX_REMOTE_S3_REGION="))).toBe(
+      false,
+    );
+    const r2CaseLines = buildMbxRemoteProfileLines({
+      url: "s3://r2-bucket/prefix",
+      s3Endpoint: "https://ACCT.R2.CLOUDFLARESTORAGE.COM",
+    });
+    expect(r2CaseLines).toContain("export MBX_REMOTE_S3_REGION='auto'");
+
+    // Loopback http:// allowed for url
+    for (const loopbackUrl of [
+      "http://localhost:9000/cache",
+      "http://127.0.0.1:9000/cache",
+      "http://[::1]:9000/cache",
+    ]) {
+      expect(buildMbxRemoteProfileLines({ url: loopbackUrl })[0]).toBe(
+        `export MBX_REMOTE_URL='${loopbackUrl}'`,
+      );
+    }
+
+    // Reject credential-bearing, signed, fragment, or non-loopback http:// URLs
+    const badUrls = [
+      "https://user:pass@cache.example.com/prefix",
+      "https://cache.example.com/prefix?X-Amz-Signature=deadbeef",
+      "https://cache.example.com/prefix#frag",
+      "http://cache.example.com/prefix",
+      "ftp://cache.example.com/prefix",
+    ];
+    for (const badUrl of badUrls) {
+      expect(() => buildMbxRemoteProfileLines({ url: badUrl })).toThrow();
+    }
+    const badEndpoints = [
+      "https://user:pass@r2.example.com",
+      "https://r2.example.com/?X-Amz-Signature=deadbeef",
+      "https://r2.example.com/#frag",
+      "http://minio.internal:9000",
+      "s3://bucket",
+    ];
+    for (const badEndpoint of badEndpoints) {
+      expect(() =>
+        buildMbxRemoteProfileLines({ url: "s3://bucket", s3Endpoint: badEndpoint }),
+      ).toThrow();
+    }
 
     // Invalid mode
     expect(() =>

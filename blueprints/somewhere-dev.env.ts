@@ -21,6 +21,7 @@ export interface MbxRemoteOptions {
   url?: string;
   namespace?: string;
   mode?: MbxRemoteMode;
+  trustWrites?: boolean;
   s3Endpoint?: string;
   s3Region?: string;
 }
@@ -57,6 +58,42 @@ function validateProfileValue(name: string, value: string): string {
   return value;
 }
 
+const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
+
+function parseValidatedMbxUrl(name: string, value: string, allowS3: boolean): URL {
+  validateProfileValue(name, value);
+  let parsed: URL;
+  try {
+    parsed = new URL(value);
+  } catch {
+    throw new Error(`${name} must be a valid URL`);
+  }
+  const allowed = allowS3 ? ["s3:", "https:", "http:"] : ["https:", "http:"];
+  if (!allowed.includes(parsed.protocol)) {
+    throw new Error(
+      `${name} scheme must be one of ${allowed.join(", ")} (got ${JSON.stringify(parsed.protocol)})`,
+    );
+  }
+  if (!parsed.hostname) {
+    throw new Error(`${name} must include a host`);
+  }
+  if (parsed.protocol === "http:" && !LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase())) {
+    throw new Error(`${name} allows http:// only for loopback hosts (localhost, 127.0.0.1, [::1])`);
+  }
+  const schemeSep = value.indexOf("://");
+  const authority = schemeSep >= 0 ? value.slice(schemeSep + 3).split(/[/?#]/, 1)[0] : "";
+  if (parsed.username !== "" || parsed.password !== "" || authority.includes("@")) {
+    throw new Error(`${name} must not include embedded credentials (userinfo)`);
+  }
+  if (parsed.search !== "" || value.includes("?")) {
+    throw new Error(`${name} must not include a query string`);
+  }
+  if (parsed.hash !== "" || value.includes("#")) {
+    throw new Error(`${name} must not include a fragment`);
+  }
+  return parsed;
+}
+
 export function buildMbxRemoteProfileLines(mbxRemote?: MbxRemoteOptions): string[] {
   if (!mbxRemote) {
     return [];
@@ -76,35 +113,46 @@ export function buildMbxRemoteProfileLines(mbxRemote?: MbxRemoteOptions): string
   if (url.trim() === "") {
     return [];
   }
+  parseValidatedMbxUrl("mbxRemote.url", url, true);
   const namespace = validateProfileValue(
     "mbxRemote.namespace",
     mbxRemote.namespace && mbxRemote.namespace !== ""
       ? mbxRemote.namespace
       : "fairly-certain/somewhere",
   );
-  const rawMode = mbxRemote.mode ?? "read-write";
+  const rawMode = mbxRemote.mode ?? "read-only";
   validateProfileValue("mbxRemote.mode", rawMode);
   if (rawMode !== "read-write" && rawMode !== "read-only") {
     throw new Error(
       `mbxRemote.mode must be "read-write" or "read-only" (got ${JSON.stringify(rawMode)})`,
     );
   }
+  const trustWrites = mbxRemote.trustWrites === true;
+  if (trustWrites && rawMode === "read-only") {
+    throw new Error('mbxRemote.trustWrites requires mbxRemote.mode to be "read-write"');
+  }
   const lines = [
     `export MBX_REMOTE_URL=${shellSingleQuote(url)}`,
     `export MBX_REMOTE_NAMESPACE=${shellSingleQuote(namespace)}`,
     `export MBX_REMOTE_MODE=${shellSingleQuote(rawMode)}`,
   ];
+  if (trustWrites && rawMode === "read-write") {
+    lines.push("export MBX_REMOTE_TRUST_WRITES='true'");
+  }
   const s3Endpoint =
     mbxRemote.s3Endpoint !== undefined && mbxRemote.s3Endpoint !== ""
       ? validateProfileValue("mbxRemote.s3Endpoint", mbxRemote.s3Endpoint)
       : undefined;
+  let isR2Endpoint = false;
   if (s3Endpoint) {
+    const parsedEndpoint = parseValidatedMbxUrl("mbxRemote.s3Endpoint", s3Endpoint, false);
+    isR2Endpoint = parsedEndpoint.hostname.toLowerCase().endsWith(".r2.cloudflarestorage.com");
     lines.push(`export MBX_REMOTE_S3_ENDPOINT=${shellSingleQuote(s3Endpoint)}`);
   }
   const s3RegionRaw =
     mbxRemote.s3Region !== undefined && mbxRemote.s3Region !== ""
       ? mbxRemote.s3Region
-      : s3Endpoint || url.startsWith("s3://")
+      : isR2Endpoint
         ? "auto"
         : undefined;
   if (s3RegionRaw) {
