@@ -136,7 +136,7 @@ impl ControllerKey {
     pub fn verify(&self, message: &[u8], signature_b64: &str) -> Result<(), SeatCryptoError> {
         let raw = decode_b64(signature_b64).ok_or(SeatCryptoError::Encoding("signature_b64"))?;
         let signature = parse_signature(&raw)?;
-        let signature = signature.normalize_s().unwrap_or(signature);
+        let signature = signature.normalize_s();
         self.verifying
             .verify(message, &signature)
             .map_err(|_| SeatCryptoError::BadSignature)

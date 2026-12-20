@@ -40,7 +40,7 @@ fn key_id_is_p256_prefixed_sha256_of_spki() {
     let sec1 = SigningKey::from_slice(&[7u8; 32])
         .unwrap()
         .verifying_key()
-        .to_encoded_point(false)
+        .to_sec1_point(false)
         .as_bytes()
         .to_vec();
     assert_eq!(seat_key_id_from_public_key(sec1).unwrap(), key_id);
@@ -135,7 +135,7 @@ fn hardware_callback_raw_signatures_are_normalised_to_der() {
     let hw_key = SigningKey::from_slice(&[9u8; 32]).unwrap();
     let sec1 = hw_key
         .verifying_key()
-        .to_encoded_point(false)
+        .to_sec1_point(false)
         .as_bytes()
         .to_vec();
     let signer = ExternalP256Signer::new(
