@@ -166,7 +166,7 @@ func (r *Registry) reserveSuspension(ctx context.Context, machine, request strin
 	if err != nil || !storagePurposeEligible(definition.Spec) {
 		return item, errors.Join(ErrSuspension, err)
 	}
-	attempts, err := r.Launches(ctx)
+	attempts, err := r.activeLaunchesForMachine(ctx, machine)
 	if err != nil {
 		return item, err
 	}
@@ -500,11 +500,11 @@ func (r *Registry) admitLaunch(ctx context.Context, spec MachineSpec, attempts [
 func (r *Registry) captureReservations(ctx context.Context) ([]LaunchAttempt, error) {
 	r.launchMu.Lock()
 	defer r.launchMu.Unlock()
-	all, err := r.Launches(ctx)
+	active, err := r.unfinishedLaunches(ctx)
 	if err != nil {
 		return nil, err
 	}
-	return r.snapshotReservations(ctx, activeLaunches(all))
+	return r.snapshotReservations(ctx, active)
 }
 
 // activeLaunches keeps the attempts that can still hold memory. A terminal

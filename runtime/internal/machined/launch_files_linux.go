@@ -48,31 +48,51 @@ func openLaunchFile(root *os.Root, name string, uid, gid uint32, mode os.FileMod
 }
 
 func verifyLaunchFile(ctx context.Context, root *os.Root, name string, expected runtimeimage.File, uid, gid uint32, mode os.FileMode) error {
+	return verifyLaunchFileCached(ctx, root, name, expected, uid, gid, mode, nil, "")
+}
+
+func verifyLaunchFileCached(ctx context.Context, root *os.Root, name string, expected runtimeimage.File, uid, gid uint32, mode os.FileMode, cache *verifiedSnapshotCache, scope string) error {
 	file, err := openLaunchFile(root, name, uid, gid, mode)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = file.Close() }()
-	info, err := file.Stat()
-	if err != nil {
+	var before unix.Stat_t
+	if err := unix.Fstat(int(file.Fd()), &before); err != nil {
 		return err
 	}
-	if info.Size() != expected.Bytes {
+	if before.Size != expected.Bytes {
 		return errors.New("launch file size differs")
+	}
+	if cache.lookup(scope, before, expected.SHA256) {
+		return nil
 	}
 	hash := sha256.New()
 	if _, err := io.CopyBuffer(hash, launchReader{ctx, file}, make([]byte, 64<<10)); err != nil {
 		return err
 	}
-	if hex.EncodeToString(hash.Sum(nil)) != expected.SHA256 {
+	var after unix.Stat_t
+	if err := unix.Fstat(int(file.Fd()), &after); err != nil {
+		return err
+	}
+	if !snapshotStatUnchanged(before, after) {
+		return errors.New("launch file changed during verification")
+	}
+	sum := hex.EncodeToString(hash.Sum(nil))
+	if sum != expected.SHA256 {
 		return errors.New("launch file bytes differ")
 	}
+	cache.record(scope, after, sum)
 	return nil
 }
 
 func installLaunchFile(ctx context.Context, root *os.Root, name string, source io.Reader, expected runtimeimage.File, uid, gid uint32, mode os.FileMode) error {
+	return installLaunchFileCached(ctx, root, name, source, expected, uid, gid, mode, nil, "")
+}
+
+func installLaunchFileCached(ctx context.Context, root *os.Root, name string, source io.Reader, expected runtimeimage.File, uid, gid uint32, mode os.FileMode, cache *verifiedSnapshotCache, scope string) error {
 	if _, err := root.Lstat(name); err == nil {
-		return verifyLaunchFile(ctx, root, name, expected, uid, gid, mode)
+		return verifyLaunchFileCached(ctx, root, name, expected, uid, gid, mode, cache, scope)
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
@@ -109,7 +129,8 @@ func installLaunchFile(ctx context.Context, root *os.Root, name string, source i
 	if err != nil {
 		return err
 	}
-	if size != expected.Bytes || hex.EncodeToString(hash.Sum(nil)) != expected.SHA256 {
+	sum := hex.EncodeToString(hash.Sum(nil))
+	if size != expected.Bytes || sum != expected.SHA256 {
 		return errors.New("launch source failed its size or checksum check")
 	}
 	if err := file.Chown(int(uid), int(gid)); err != nil {
@@ -121,10 +142,12 @@ func installLaunchFile(ctx context.Context, root *os.Root, name string, source i
 	if err := file.Sync(); err != nil {
 		return err
 	}
-	if err := file.Close(); err != nil {
+	if err := root.Rename(temporary, name); err != nil {
 		return err
 	}
-	if err := root.Rename(temporary, name); err != nil {
+	var finalStat unix.Stat_t
+	statErr := unix.Fstat(int(file.Fd()), &finalStat)
+	if err := file.Close(); err != nil {
 		return err
 	}
 	directory, err := root.Open(".")
@@ -132,7 +155,13 @@ func installLaunchFile(ctx context.Context, root *os.Root, name string, source i
 		return err
 	}
 	defer func() { _ = directory.Close() }()
-	return directory.Sync()
+	if err := directory.Sync(); err != nil {
+		return err
+	}
+	if statErr == nil {
+		cache.record(scope, finalStat, sum)
+	}
+	return nil
 }
 
 func bytesLaunchFile(data []byte) runtimeimage.File {
@@ -341,7 +370,7 @@ func (n nativeLauncher) Prepare(ctx context.Context, attempt LaunchAttempt) erro
 	}
 	defer func() { _ = source.Close() }()
 	uid, gid := attempt.Plan.Identity.UID, attempt.Plan.Identity.GID
-	if err := installLaunchFile(ctx, jail, "kernel", source, kernel, uid, gid, 0o400); err != nil {
+	if err := installLaunchFileCached(ctx, jail, "kernel", source, kernel, uid, gid, 0o400, n.verified, attempt.ID+":kernel"); err != nil {
 		return err
 	}
 	boot, err := json.Marshal(attempt.Plan.BootConfig)
@@ -395,7 +424,7 @@ func (n nativeLauncher) verifyJail(ctx context.Context, attempt LaunchAttempt, p
 		return err
 	}
 	uid, gid := attempt.Plan.Identity.UID, attempt.Plan.Identity.GID
-	if err := verifyLaunchFile(ctx, jail, "kernel", kernel, uid, gid, 0o400); err != nil {
+	if err := verifyLaunchFileCached(ctx, jail, "kernel", kernel, uid, gid, 0o400, n.verified, attempt.ID+":kernel"); err != nil {
 		return err
 	}
 	boot, err := json.Marshal(attempt.Plan.BootConfig)

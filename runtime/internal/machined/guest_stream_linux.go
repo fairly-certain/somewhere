@@ -188,7 +188,7 @@ func (r *Registry) UpgradeGuestAgent(ctx context.Context, id string, req GuestUp
 func (r *Registry) recordGuestVersion(ctx context.Context, id, guestVersion string) error {
 	r.launchMu.Lock()
 	defer r.launchMu.Unlock()
-	attempts, err := r.Launches(ctx)
+	attempts, err := r.activeLaunchesForMachine(ctx, id)
 	if err != nil {
 		return err
 	}

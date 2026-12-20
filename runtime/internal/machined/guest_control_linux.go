@@ -34,7 +34,7 @@ func (r *Registry) reserveGuestControlForAttempt(ctx context.Context, id string,
 	if err := r.builderSealBusy(ctx, id); err != nil {
 		return machine, LaunchAttempt{}, err
 	}
-	attempts, err := r.Launches(ctx)
+	attempts, err := r.activeLaunchesForMachine(ctx, id)
 	if err != nil {
 		return machine, LaunchAttempt{}, err
 	}

@@ -12,17 +12,26 @@ import (
 	"github.com/fairly-certain/somewhere/runtime/internal/guestcontrol"
 )
 
-type nativeResumes struct{ nativeSnapshots }
+type nativeResumes struct {
+	nativeSnapshots
+	verified *verifiedSnapshotCache
+}
 
 func newResumeHost(directory string) resumeHost {
-	return nativeResumes{nativeSnapshots{nativeLauncher{directory: directory, runner: runner.ExecRunner{}}}}
+	return nativeResumes{
+		nativeSnapshots: nativeSnapshots{nativeLauncher{directory: directory, runner: runner.ExecRunner{}}},
+		verified:        newVerifiedSnapshotCache(),
+	}
 }
 
 func (n nativeResumes) Preflight(ctx context.Context, source LaunchAttempt, generation SavedGeneration, attempt LaunchAttempt, reservations []LaunchAttempt) error {
 	if validateSavedGeneration(generation) != nil || attempt.ResumeGenerationID != generation.ID || !generationMatchesLaunch(generation, attempt.Plan) || attempt.Plan.Spec != generation.Machine.Spec || canonicalLaunchJSON(attempt.Plan.BootConfig) != canonicalLaunchJSON(source.Plan.BootConfig) {
 		return errors.Join(ErrResume, errors.New("the saved generation does not match the planned launch"))
 	}
-	if err := n.Verify(ctx, source, generation.Artifacts); err != nil {
+	if err := snapshotArtifactsForSource(source, generation.Artifacts); err != nil {
+		return err
+	}
+	if err := n.verifyCaptureFilesStat(ctx, generation.Artifacts); err != nil {
 		return err
 	}
 	compatibility, err := snapshotCompatibility(source, nil)
@@ -46,6 +55,15 @@ func (n nativeResumes) Preflight(ctx context.Context, source LaunchAttempt, gene
 		return err
 	}
 	defer func() { _ = root.Close() }()
+	if saved, err := n.savedDirectory(attempt, false); err == nil {
+		for _, name := range []string{"memory", "state"} {
+			if rmErr := removeRecognisedPrepareFile(saved, name, 0, attempt.Plan.Identity.GID, 0o440); rmErr != nil {
+				_ = saved.Close()
+				return rmErr
+			}
+		}
+		_ = saved.Close()
+	}
 	return snapshotRoom(root, generation.Artifacts.Memory.Bytes)
 }
 func (n nativeResumes) Inspect(ctx context.Context, attempt LaunchAttempt) (resumeVMM, error) {
@@ -86,7 +104,7 @@ func (n nativeResumes) LoadPaused(ctx context.Context, generation SavedGeneratio
 	if attempt.Process.PID == 0 || !importIDPattern.MatchString(attempt.Process.InvocationID) {
 		return ErrResume
 	}
-	if err := n.verifyCaptureFiles(ctx, generation.Artifacts); err != nil {
+	if err := n.verifyCaptureFilesCached(ctx, attempt.ID, generation.Artifacts); err != nil {
 		return err
 	}
 	if err := n.verifyResumeFiles(ctx, generation, attempt, files); err != nil {

@@ -63,10 +63,13 @@ func (n nativeLauncher) Supervisor(ctx context.Context) (string, error) {
 	return name, verifySupervisor(ctx, name)
 }
 
+var supervisorVerifyCache = newVerifiedSnapshotCache()
+
 func verifySupervisor(ctx context.Context, name string) error {
 	parent := filepath.Dir(name)
 	base := filepath.Base(name)
-	if filepath.Dir(parent) != supervisorDirectory || (base != "somewhere" && base != "sw-machined") || !artifactDigestPattern.MatchString(filepath.Base(parent)) {
+	wantDigest := filepath.Base(parent)
+	if filepath.Dir(parent) != supervisorDirectory || (base != "somewhere" && base != "sw-machined") || !artifactDigestPattern.MatchString(wantDigest) {
 		return errors.New("install the pinned Forge management service before launching machines")
 	}
 	for current := parent; current != "/"; current = filepath.Dir(current) {
@@ -87,13 +90,29 @@ func verifySupervisor(ctx context.Context, name string) error {
 		return err
 	}
 	defer func() { _ = file.Close() }()
-	hash := sha256.New()
-	if _, err = io.Copy(hash, launchReader{ctx, file}); err != nil {
+	var before unix.Stat_t
+	if err := unix.Fstat(int(file.Fd()), &before); err != nil {
 		return err
 	}
-	if hex.EncodeToString(hash.Sum(nil)) != filepath.Base(parent) {
+	if supervisorVerifyCache.lookup(name, before, wantDigest) {
+		return nil
+	}
+	hash := sha256.New()
+	if _, err = io.CopyBuffer(hash, launchReader{ctx, file}, make([]byte, snapshotCopyBufferSize)); err != nil {
+		return err
+	}
+	var after unix.Stat_t
+	if err := unix.Fstat(int(file.Fd()), &after); err != nil {
+		return err
+	}
+	if !snapshotStatUnchanged(before, after) {
+		return errors.New("runtime supervisor changed during verification")
+	}
+	sum := hex.EncodeToString(hash.Sum(nil))
+	if sum != wantDigest {
 		return errors.New("runtime supervisor checksum differs from its pin")
 	}
+	supervisorVerifyCache.record(name, after, sum)
 	return nil
 }
 

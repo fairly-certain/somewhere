@@ -157,6 +157,37 @@ func (r *Registry) machineLaunches(ctx context.Context, machineID string) ([]Lau
 	return result, rows.Err()
 }
 
+// activeLaunchesForMachine reads the machine's active (non-terminal) launch
+// attempt via the partial unique index one_active_launch, avoiding full-table
+// scans over retained launch history on hot paths such as exec and stop.
+func (r *Registry) activeLaunchesForMachine(ctx context.Context, machineID string) ([]LaunchAttempt, error) {
+	rows, err := r.db.QueryContext(ctx, "SELECT "+launchColumns+" FROM launch_attempts WHERE machine_id=? AND stage NOT IN ('stopped','exited','failed') ORDER BY id", machineID)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	result := []LaunchAttempt{}
+	for rows.Next() {
+		attempt, err := scanLaunch(rows)
+		if err != nil {
+			return nil, err
+		}
+		result = append(result, attempt)
+	}
+	return result, rows.Err()
+}
+
+func (r *Registry) launchByRequest(ctx context.Context, actor uint32, requestID string) (LaunchAttempt, bool, error) {
+	attempt, err := scanLaunch(r.db.QueryRowContext(ctx, "SELECT "+launchColumns+" FROM launch_attempts WHERE actor_uid=? AND request_id=?", actor, requestID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return LaunchAttempt{}, false, nil
+	}
+	if err != nil {
+		return LaunchAttempt{}, false, err
+	}
+	return attempt, true, nil
+}
+
 // unfinishedLaunches reads the launches that have not reached a terminal stage,
 // at most one per machine. The supervisor reads these every five seconds; a
 // whole history of retained plans is tens of megabytes on a busy host.
@@ -258,18 +289,18 @@ func (r *Registry) scheduleMachineStart(ctx context.Context, id, requestID strin
 	if err := r.rootCheckpointBusy(ctx, id); err != nil {
 		return LaunchAttempt{}, err
 	}
-	attempts, err := r.Launches(ctx)
+	var attempt LaunchAttempt
+	if previous, found, err := r.launchByRequest(ctx, actor, requestID); err != nil {
+		return LaunchAttempt{}, err
+	} else if found {
+		if previous.MachineID != id {
+			return LaunchAttempt{}, ErrLaunchConflict
+		}
+		attempt = previous
+	}
+	attempts, err := r.unfinishedLaunches(ctx)
 	if err != nil {
 		return LaunchAttempt{}, err
-	}
-	var attempt LaunchAttempt
-	for _, previous := range attempts {
-		if previous.ActorUID == actor && previous.RequestID == requestID {
-			if previous.MachineID != id {
-				return LaunchAttempt{}, ErrLaunchConflict
-			}
-			attempt = previous
-		}
 	}
 	if attempt.ID != "" && ((attempt.Plan.Network != nil) != network || attempt.Mode != mode) {
 		return LaunchAttempt{}, ErrLaunchConflict
@@ -515,7 +546,7 @@ func (r *Registry) scheduleMachineStop(ctx context.Context, id string, force boo
 	if _, err := r.Machine(ctx, id); err != nil {
 		return LaunchAttempt{}, err
 	}
-	attempts, err := r.Launches(ctx)
+	attempts, err := r.activeLaunchesForMachine(ctx, id)
 	if err != nil {
 		return LaunchAttempt{}, err
 	}

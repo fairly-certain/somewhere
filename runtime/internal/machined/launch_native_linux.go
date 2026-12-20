@@ -27,10 +27,11 @@ import (
 type nativeLauncher struct {
 	directory string
 	runner    runner.Runner
+	verified  *verifiedSnapshotCache
 }
 
 func nativeLaunchHost(directory string) launchHost {
-	return nativeLauncher{directory: directory, runner: runner.ExecRunner{}}
+	return nativeLauncher{directory: directory, runner: runner.ExecRunner{}, verified: newVerifiedSnapshotCache()}
 }
 
 func (n nativeLauncher) VerifyArtifacts(ctx context.Context, descriptions []runtimeimage.Description) error {
@@ -98,16 +99,23 @@ func (n nativeLauncher) unit(ctx context.Context, attempt LaunchAttempt) (unitOb
 	if err != nil {
 		return unitObservation{}, err
 	}
+	if err := checkUnitCgroupEmpty(observation); err != nil {
+		return unitObservation{}, err
+	}
+	return observation, nil
+}
+
+func checkUnitCgroupEmpty(observation unitObservation) error {
 	if !observation.active && observation.cgroup != "" {
 		events, err := os.ReadFile(filepath.Join("/sys/fs/cgroup", observation.cgroup, "cgroup.events"))
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
-			return unitObservation{}, err
+			return err
 		}
 		if err == nil && !strings.Contains("\n"+string(events), "\npopulated 0\n") {
-			return unitObservation{}, errors.New("inactive unit still has processes")
+			return errors.New("inactive unit still has processes")
 		}
 	}
-	return observation, nil
+	return nil
 }
 
 func parseSystemdUnit(data []byte, commandErr error, attempt LaunchAttempt) (unitObservation, error) {
@@ -122,6 +130,10 @@ func parseSystemdUnit(data []byte, commandErr error, attempt LaunchAttempt) (uni
 		}
 		properties[key] = value
 	}
+	return parseSystemdProperties(properties, commandErr, attempt)
+}
+
+func parseSystemdProperties(properties map[string]string, commandErr error, attempt LaunchAttempt) (unitObservation, error) {
 	if commandErr != nil && properties["LoadState"] != "not-found" {
 		return unitObservation{}, errors.New("cannot inspect the machine unit")
 	}
@@ -215,6 +227,13 @@ func (n nativeLauncher) admitMemory(ctx context.Context, needed uint64, reservat
 
 func (n nativeLauncher) memoryCommitments(ctx context.Context, bootID string, reservations []LaunchAttempt) ([]memoryCommitment, error) {
 	var commitments []memoryCommitment
+	var session *systemdSession
+	dbusAttempted := false
+	defer func() {
+		if session != nil {
+			session.close()
+		}
+	}()
 	for _, attempt := range reservations {
 		if attempt.HostBootID != bootID {
 			continue
@@ -224,7 +243,10 @@ func (n nativeLauncher) memoryCommitments(ctx context.Context, bootID string, re
 			commitments = append(commitments, commitment)
 			continue
 		}
-		unit, err := n.unit(ctx, attempt)
+		unit, err := n.observeUnitDBus(ctx, attempt, &session, &dbusAttempted)
+		if errors.Is(err, errSystemdDBusUnavailable) {
+			unit, err = n.unit(ctx, attempt)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -233,6 +255,36 @@ func (n nativeLauncher) memoryCommitments(ctx context.Context, bootID string, re
 		commitments = append(commitments, commitment)
 	}
 	return commitments, nil
+}
+
+// observeUnitDBus queries systemd directly over the system bus, preserving full
+// unit lifecycle, job, invocation, and memory checks without forking systemctl.
+// It returns errSystemdDBusUnavailable when D-Bus cannot be used (or when a
+// non-ExecRunner test double is configured) so the caller falls back to n.unit.
+func (n nativeLauncher) observeUnitDBus(ctx context.Context, attempt LaunchAttempt, session **systemdSession, attempted *bool) (unitObservation, error) {
+	if _, isExec := n.runner.(runner.ExecRunner); !isExec {
+		return unitObservation{}, errSystemdDBusUnavailable
+	}
+	if err := n.validate(attempt); err != nil {
+		return unitObservation{}, err
+	}
+	if err := n.checkUnitFile(attempt); err != nil {
+		if !errors.Is(err, os.ErrNotExist) || (attempt.Stage != "planned" && !launchTerminal(attempt.Stage)) {
+			return unitObservation{}, err
+		}
+	}
+	if !*attempted {
+		*attempted = true
+		opened, err := openSystemdDBus(ctx)
+		if err != nil {
+			return unitObservation{}, err
+		}
+		*session = opened
+	}
+	if *session == nil {
+		return unitObservation{}, errSystemdDBusUnavailable
+	}
+	return (*session).observeUnit(ctx, attempt)
 }
 
 // attemptCommitment is the RAM an admitted attempt may still claim: its
@@ -402,7 +454,7 @@ func (n nativeLauncher) Start(ctx context.Context, attempt LaunchAttempt) error 
 		if err := host.InspectTap(ctx, network.Topology, network.Lease); err != nil {
 			return err
 		}
-		dns, err := nativeNetworkServiceHost(n).Inspect(ctx, network.DNS)
+		dns, err := (nativeNetworkServiceHost{directory: n.directory, runner: n.runner}).Inspect(ctx, network.DNS)
 		if err != nil || dns.ConfigSHA256 != network.DNS.ConfigSHA256 {
 			return ErrNetworkUnavailable
 		}
@@ -657,6 +709,16 @@ func (n nativeLauncher) OpenControl(ctx context.Context, attempt LaunchAttempt) 
 	if bootID != attempt.HostBootID {
 		return nil, ErrGuestUnavailable
 	}
+	// Fast path: verify live systemd unit state (including ActiveState, Job,
+	// InvocationID, MainPID, ControlGroup) over D-Bus without spawning
+	// systemctl show, then verify SO_PEERCRED and Firecracker identity.
+	// Only fall back to systemctl show when D-Bus is unavailable.
+	if attempt.Process.PID > 0 && importIDPattern.MatchString(attempt.Process.InvocationID) {
+		conn, handled, err := n.openControlFast(ctx, attempt)
+		if handled {
+			return conn, err
+		}
+	}
 	unit, err := n.unit(ctx, attempt)
 	if err != nil {
 		return nil, err
@@ -677,4 +739,41 @@ func (n nativeLauncher) OpenControl(ctx context.Context, attempt LaunchAttempt) 
 		return nil, err
 	}
 	return guestcontrol.ConnectVSock(ctx, connection)
+}
+
+func (n nativeLauncher) openControlFast(ctx context.Context, attempt LaunchAttempt) (net.Conn, bool, error) {
+	var session *systemdSession
+	attempted := false
+	defer func() {
+		if session != nil {
+			session.close()
+		}
+	}()
+	unit, err := n.observeUnitDBus(ctx, attempt, &session, &attempted)
+	if errors.Is(err, errSystemdDBusUnavailable) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, true, err
+	}
+	if !unit.active || unit.pending {
+		return nil, true, ErrGuestUnavailable
+	}
+	fd, err := unix.PidfdOpen(int(unit.pid), 0)
+	if err != nil {
+		return nil, true, err
+	}
+	defer func() { _ = unix.Close(fd) }()
+	if err := n.checkVMM(ctx, attempt, unit, fd); err != nil {
+		return nil, true, err
+	}
+	connection, err := dialSupervised(ctx, attempt.Plan.VSockSocket, attempt.Plan.Identity.UID, unit, fd)
+	if err != nil {
+		return nil, true, err
+	}
+	conn, err := guestcontrol.ConnectVSock(ctx, connection)
+	if err != nil {
+		return nil, true, err
+	}
+	return conn, true, nil
 }

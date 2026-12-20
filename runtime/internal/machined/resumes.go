@@ -214,7 +214,7 @@ func (r *Registry) reserveResume(ctx context.Context, machine, request string, a
 	if err := r.machineWorkBusy(ctx, machine, generation); err != nil {
 		return item, err
 	}
-	all, err := r.Launches(ctx)
+	all, err := r.unfinishedLaunches(ctx)
 	if err != nil {
 		return item, err
 	}

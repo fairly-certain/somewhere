@@ -120,12 +120,12 @@ func inspectSnapshotFile(ctx context.Context, root *os.Root, name string, minByt
 		return item, ownerErr
 	}
 
-	return inspectSnapshotOwned(ctx, root, name, minBytes, maxBytes, uid, gid, 0o400)
+	return inspectSnapshotOwned(ctx, root, name, minBytes, maxBytes, uid, gid)
 }
 
-func inspectSnapshotOwned(ctx context.Context, root *os.Root, name string, minBytes, maxBytes int64, uid, gid uint32, mode os.FileMode) (SnapshotFile, error) {
+func inspectSnapshotOwned(ctx context.Context, root *os.Root, name string, minBytes, maxBytes int64, uid, gid uint32) (SnapshotFile, error) {
 	var item SnapshotFile
-	file, err := openLaunchFile(root, name, uid, gid, mode)
+	file, err := openLaunchFile(root, name, uid, gid, 0o400)
 	if err != nil {
 		return item, err
 	}
