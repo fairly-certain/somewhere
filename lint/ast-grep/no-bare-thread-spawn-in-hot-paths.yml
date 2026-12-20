@@ -1,0 +1,24 @@
+# Spawning a bare OS thread per call in `guest/sw-guestd/src/worker.rs` or
+# `providers/compute/firecracker/src/guest.rs` adds unbounded thread churn and latency on
+# hot paths. Dispatch through the bounded reusable `WorkerPool` or `BlockingPool` instead.
+id: no-bare-thread-spawn-in-hot-paths
+language: rust
+severity: error
+message: spawning a bare std::thread::spawn in a guest hot-path file
+note: Use the bounded reusable `WorkerPool` (`worker.rs`) or `BlockingPool` (`firecracker/src/guest.rs`) instead of bare `std::thread::spawn(...)`.
+files:
+  - "guest/sw-guestd/src/worker.rs"
+  - "providers/compute/firecracker/src/guest.rs"
+rule:
+  pattern: std::thread::spawn($$$ARGS)
+  not:
+    inside:
+      stopBy: end
+      follows:
+        kind: attribute_item
+        regex: '^#\[(cfg\((test\)|all\((.*, *)?test\b)|(tokio::)?test\b)'
+        stopBy:
+          not:
+            any:
+              - kind: attribute_item
+              - kind: line_comment

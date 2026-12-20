@@ -1,0 +1,31 @@
+# Serialising a `serde_json::Value` to a temporary `String` only to pass it to
+# `canonical_len` allocates on every row in kernel hot paths. Use the allocation-free
+# `canonical_value_len` helper instead (fixed in Round 2 performance work).
+id: no-canonical-len-to-string
+language: rust
+severity: error
+message: calling canonical_len on a temporary to_string() allocation in core code
+note: Use allocation-free `canonical_value_len` instead of serialising to a temporary `String` for `canonical_len`.
+files:
+  - "core/**/*.rs"
+ignores:
+  - "**/tests/**"
+  - "**/tests.rs"
+  - "**/tests_*.rs"
+  - "**/*_tests.rs"
+  - "**/test_*.rs"
+rule:
+  any:
+    - pattern: canonical_len(&$X.to_string())
+    - pattern: sw_digest::canonical_len(&$X.to_string())
+  not:
+    inside:
+      stopBy: end
+      follows:
+        kind: attribute_item
+        regex: '^#\[(cfg\((test\)|all\((.*, *)?test\b)|(tokio::)?test\b)'
+        stopBy:
+          not:
+            any:
+              - kind: attribute_item
+              - kind: line_comment

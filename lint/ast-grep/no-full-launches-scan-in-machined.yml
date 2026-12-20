@@ -1,0 +1,23 @@
+# Calling `r.Launches(ctx)` inside `machined` hot-path files scans the entire launch history
+# table on every lookup or admission check. Use targeted queries (`activeLaunchesForMachine`,
+# `unfinishedLaunches`, or `launchByRequest`) instead.
+id: no-full-launches-scan-in-machined
+language: go
+severity: error
+message: full-history Launches(ctx) scan in machined hot-path file
+note: Use targeted `activeLaunchesForMachine`, `unfinishedLaunches`, or `launchByRequest` instead of `$R.Launches($CTX)`.
+files:
+  - "runtime/internal/machined/guest_control_linux.go"
+  - "runtime/internal/machined/guest_stream_linux.go"
+  - "runtime/internal/machined/launches.go"
+  - "runtime/internal/machined/resumes.go"
+  - "runtime/internal/machined/suspensions.go"
+rule:
+  kind: call_expression
+  has:
+    field: function
+    kind: selector_expression
+    has:
+      field: field
+      kind: field_identifier
+      regex: '^Launches$'

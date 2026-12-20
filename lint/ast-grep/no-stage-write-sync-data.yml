@@ -1,0 +1,23 @@
+# Calling `sync_data()` per chunk inside `guest/sw-guestd/src/fs_transfer.rs` adds an
+# `fdatasync` on every `stage_write` chunk. Durability belongs in `commit()`, which verifies
+# the full SHA-256 and calls `sync_all()` + `sync_dir()`.
+id: no-stage-write-sync-data
+language: rust
+severity: error
+message: calling sync_data() in fs_transfer.rs introduces per-chunk fdatasync overhead
+note: Do not call `sync_data()` per chunk in `stage_write`; `commit()` verifies full SHA-256 and calls `sync_all()` + `sync_dir()`.
+files:
+  - "guest/sw-guestd/src/fs_transfer.rs"
+rule:
+  pattern: $F.sync_data()
+  not:
+    inside:
+      stopBy: end
+      follows:
+        kind: attribute_item
+        regex: '^#\[(cfg\((test\)|all\((.*, *)?test\b)|(tokio::)?test\b)'
+        stopBy:
+          not:
+            any:
+              - kind: attribute_item
+              - kind: line_comment
