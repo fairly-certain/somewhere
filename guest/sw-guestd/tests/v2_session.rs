@@ -11,6 +11,7 @@ use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::fd::OwnedFd;
 use rustix::fs::inotify;
 use std::mem::MaybeUninit;
+use std::os::fd::FromRawFd as _;
 use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -698,6 +699,30 @@ fn pid_alive(pid: i32) -> bool {
     std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
 }
 
+#[expect(
+    unsafe_code,
+    reason = "test: pidfd_open + poll waits for the kernel to finish tearing down a SIGKILL'd process"
+)]
+fn wait_pid_dead(pid: i32) -> bool {
+    if !pid_alive(pid) {
+        return true;
+    }
+    // SAFETY: pidfd_open takes a pid and flags (0) and returns a new owned fd or -1.
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0 as libc::c_uint) };
+    if fd < 0 {
+        return !pid_alive(pid);
+    }
+    // SAFETY: fd >= 0 is a freshly created owned pidfd from pidfd_open.
+    let owned = unsafe { OwnedFd::from_raw_fd(fd as libc::c_int) };
+    let mut ready = [PollFd::new(&owned, PollFlags::IN)];
+    let timeout = Timespec {
+        tv_sec: 1,
+        tv_nsec: 0,
+    };
+    let _ = poll(&mut ready, Some(&timeout));
+    !pid_alive(pid)
+}
+
 fn wait_for_close_write(watch: &OwnedFd, target: &Path) {
     let file = target.file_name().unwrap().as_bytes();
     let mut ready = [PollFd::new(watch, PollFlags::IN)];
@@ -807,11 +832,11 @@ fn agent_sigterm_escalates_stubborn_v2_step_to_sigkill_with_zero_orphans() {
         "got-term"
     );
     assert!(
-        !pid_alive(step_pid),
+        wait_pid_dead(step_pid),
         "stubborn v2 step (pid {step_pid}) survived agent SIGTERM"
     );
     assert!(
-        !pid_alive(child_pid),
+        wait_pid_dead(child_pid),
         "trap '' TERM v2 step grandchild (pid {child_pid}) survived agent SIGTERM as orphan"
     );
     drop(client);

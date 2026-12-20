@@ -245,9 +245,9 @@ impl WorkerPool {
                 return vec![job];
             }
             st.jobs.push_back(job);
-            let spawn =
-                st.jobs.len() > st.idle + st.pending && st.active + st.pending < MAX_CONCURRENT;
+            let spawn = st.jobs.len() > st.idle + st.pending && st.active < MAX_CONCURRENT;
             if spawn {
+                st.active += 1;
                 st.pending += 1;
             }
             self.ready.notify_one();
@@ -265,14 +265,14 @@ impl WorkerPool {
             match spawned {
                 Ok(handle) => {
                     let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                    st.pending = st.pending.saturating_sub(1);
-                    st.active += 1;
                     st.handles.push(handle);
                 }
                 Err(_) => {
                     let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                     st.pending = st.pending.saturating_sub(1);
-                    if st.active == 0 && st.pending == 0 {
+                    st.active = st.active.saturating_sub(1);
+                    if st.active == 0 {
+                        self.exited.notify_all();
                         return st.jobs.drain(..).collect();
                     }
                 }
@@ -284,7 +284,7 @@ impl WorkerPool {
     #[cfg(test)]
     fn spawned_count(&self) -> usize {
         let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.active + st.pending
+        st.active
     }
 }
 
@@ -302,9 +302,14 @@ impl Drop for WorkerExitGuard<'_> {
 
 fn worker_loop(shared: &Arc<Shared>) {
     let _exit = WorkerExitGuard(&shared.pool);
+    let mut was_pending = true;
     loop {
         let job = {
             let mut st = shared.pool.state.lock().unwrap_or_else(|e| e.into_inner());
+            if was_pending {
+                st.pending = st.pending.saturating_sub(1);
+                was_pending = false;
+            }
             st.idle += 1;
             loop {
                 if st.closed {
