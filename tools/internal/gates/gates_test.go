@@ -219,7 +219,7 @@ func optimisedBinaryReportsItsBuildAndRegistry(t *testing.T, forged, profile str
 		"accounts":       accounts,
 		"apple-proxy":    {"machine.proxy.install.v1", "machine.proxy.poll.v1", "machine.proxy.status.v1", "machine.proxy.uninstall.v1"},
 		"claims":         {"claims.assert.v1", "claims.retract.v1"},
-		"compute":        {"compute.advise.v1", "offload.cleanup.v1", "offload.run.v1", "placement.apply.v1", "placement.plan.v1", "placement.release.v1", "providers.observe.v1"},
+		"compute":        {"artifacts.materialize.v1", "artifacts.publish.v1", "artifacts.retire.v1", "compute.advise.v1", "offload.capture-artifacts.v1", "offload.cleanup.v1", "offload.run.v1", "placement.apply.v1", "placement.plan.v1", "placement.release.v1", "providers.observe.v1"},
 		"federation":     {"kernel.daemon.enroll.v1", "kernel.daemon.quarantine.v1", "kernel.daemon.revoke.v1", "kernel.delegation.proxy.v1"},
 		"swd":            {"bundle.sync.v1", "fleet.converge.v1", "host.contexts.observe.v1", "host.upgrade.v1", "kernel.module.upgrade.v1", "readiness.check.daemon.v1", "release.quarantine.v1", "updates.check.v1", "updates.client.register.v1", "updates.client.reload.v1", "updates.decision.snooze.v1", "updates.gc.v1"},
 		"gitlab-mirrors": {"gitlab.mirror.refresh.v1", "mirror.serve.v1"},
