@@ -988,7 +988,7 @@ contexts:
                     "personal".into(),
                     ContextConfig {
                         integrations: Some(sw_config::ContextIntegrationsConfig {
-                            gcp_account: Some("ratmreilly@gmail.com".into()),
+                            gcp_account: Some("personal@example.com".into()),
                             gcp_config_dir: Some("/nonexistent/personal/gcloud".into()),
                             ..sw_config::ContextIntegrationsConfig::default()
                         }),

@@ -42,7 +42,7 @@ func TestProviderSetupGCPFullFlowAndIsolation(t *testing.T) {
 			switch {
 			case strings.HasPrefix(joined, "auth list"):
 				if loggedIn {
-					return runner.Result{Stdout: []byte("ratmreilly@gmail.com\n")}, nil
+					return runner.Result{Stdout: []byte("personal@example.com\n")}, nil
 				}
 				return runner.Result{}, nil
 			case strings.HasPrefix(joined, "auth login"):
@@ -64,7 +64,7 @@ func TestProviderSetupGCPFullFlowAndIsolation(t *testing.T) {
 		contextName: "personal",
 		project:     "my-personal-proj",
 		zone:        "europe-west1-b",
-		account:     "ratmreilly@gmail.com",
+		account:     "personal@example.com",
 		headless:    true,
 		configPath:  cfgPath,
 	}
@@ -76,7 +76,7 @@ func TestProviderSetupGCPFullFlowAndIsolation(t *testing.T) {
 	if !res.Ready || !res.TokenOK || !res.ConfigUpdated {
 		t.Fatalf("expected ready & updated result, got: %+v", res)
 	}
-	if res.Account != "ratmreilly@gmail.com" || res.ConfigDir != wantDir || res.Instance != "gcp-personal" {
+	if res.Account != "personal@example.com" || res.ConfigDir != wantDir || res.Instance != "gcp-personal" {
 		t.Fatalf("unexpected result fields (expected non-default context to register gcp-personal): %+v", res)
 	}
 	if len(res.Warnings) != 0 {
@@ -117,8 +117,8 @@ func TestProviderSetupGCPFullFlowAndIsolation(t *testing.T) {
 	if !ok || personalCtx.Integrations == nil {
 		t.Fatalf("expected personal context integrations in config.toml, got: %+v", loaded.Contexts)
 	}
-	if personalCtx.Integrations.GCPAccount != "ratmreilly@gmail.com" {
-		t.Fatalf("gcp_account = %q, want ratmreilly@gmail.com", personalCtx.Integrations.GCPAccount)
+	if personalCtx.Integrations.GCPAccount != "personal@example.com" {
+		t.Fatalf("gcp_account = %q, want personal@example.com", personalCtx.Integrations.GCPAccount)
 	}
 	if personalCtx.Integrations.GCPConfigDir != "~/.local/state/somewhere/contexts/personal/cli/gcloud" {
 		t.Fatalf("gcp_config_dir = %q", personalCtx.Integrations.GCPConfigDir)
@@ -143,7 +143,7 @@ func TestProviderSetupGCPFullFlowAndIsolation(t *testing.T) {
 		contextName: "work",
 		project:     "my-work-proj",
 		zone:        "europe-west1-b",
-		account:     "ratmreilly@gmail.com",
+		account:     "personal@example.com",
 		headless:    true,
 		configPath:  workCfgPath,
 	}, env, strings.NewReader(""), &bytes.Buffer{}, &bytes.Buffer{})
@@ -170,7 +170,7 @@ func TestProviderSetupGCPFullFlowAndIsolation(t *testing.T) {
 		contextName: "default",
 		project:     "my-personal-proj",
 		zone:        "europe-west1-b",
-		account:     "ratmreilly@gmail.com",
+		account:     "personal@example.com",
 		headless:    true,
 		configPath:  cfgPath,
 	}, env, strings.NewReader(""), &bytes.Buffer{}, &bytes.Buffer{})
@@ -379,7 +379,7 @@ func TestDoctorGCPContextChecks(t *testing.T) {
 		Contexts: map[string]config.ContextConfig{
 			"personal": {
 				Integrations: &config.ContextIntegrationsConfig{
-					GCPAccount:   "ratmreilly@gmail.com",
+					GCPAccount:   "personal@example.com",
 					GCPConfigDir: "~/.local/state/somewhere/contexts/personal/cli/gcloud",
 				},
 			},

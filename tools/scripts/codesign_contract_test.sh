@@ -42,7 +42,7 @@ cat >"$TMP_BIN/security" <<'EOF'
 #!/usr/bin/env bash
 cat <<'OUT'
   1) 1111111111111111111111111111111111111111 "Developer ID Application: Fairly Certain (TEAM12345)"
-  2) 2222222222222222222222222222222222222222 "Apple Development: dev@example.com (9769Q2AJ9M)"
+  2) 2222222222222222222222222222222222222222 "Apple Development: dev@example.com (DEV1234567)"
   3) 3333333333333333333333333333333333333333 "Fairly Certain Dev"
      3 valid identities found
 OUT
@@ -56,12 +56,12 @@ cat >"$TMP_BIN/security" <<'EOF'
 #!/usr/bin/env bash
 cat <<'OUT'
   1) 1111111111111111111111111111111111111111 "Developer ID Application: Fairly Certain (TEAM12345)"
-  2) 2222222222222222222222222222222222222222 "Apple Development: dev@example.com (9769Q2AJ9M)"
+  2) 2222222222222222222222222222222222222222 "Apple Development: dev@example.com (DEV1234567)"
      2 valid identities found
 OUT
 EOF
 got="$(PATH="$TMP_BIN:$PATH" bash "$DETECT_SCRIPT")"
-[[ "$got" == "Apple Development: dev@example.com (9769Q2AJ9M)" ]] || fail "expected Apple Development cert, got '$got'"
+[[ "$got" == "Apple Development: dev@example.com (DEV1234567)" ]] || fail "expected Apple Development cert, got '$got'"
 
 # Case C: Only Developer ID -> must pick Developer ID Application.
 cat >"$TMP_BIN/security" <<'EOF'
