@@ -15,6 +15,16 @@
  */
 import { Somewhere, Stack, type Blueprint } from "../sdk/ts/alchemy/src/index.ts";
 
+export type MbxRemoteMode = "read-write" | "read-only";
+
+export interface MbxRemoteOptions {
+  url?: string;
+  namespace?: string;
+  mode?: MbxRemoteMode;
+  s3Endpoint?: string;
+  s3Region?: string;
+}
+
 export interface ForgeDevOptions {
   machineName?: string;
   provider?: string;
@@ -22,6 +32,87 @@ export interface ForgeDevOptions {
   arch?: string;
   repoDir?: string;
   stateDir?: string;
+  mbxRemote?: MbxRemoteOptions;
+}
+
+const FORBIDDEN_MBX_REMOTE_SECRET_KEYS = [
+  "AWS_ACCESS_KEY_ID",
+  "AWS_SECRET_ACCESS_KEY",
+  "AWS_SESSION_TOKEN",
+  "MBX_REMOTE_TOKEN",
+  "accessKeyId",
+  "secretAccessKey",
+  "sessionToken",
+  "token",
+] as const;
+
+function shellSingleQuote(value: string): string {
+  return `'${value.replace(/'/g, "'\\''")}'`;
+}
+
+function validateProfileValue(name: string, value: string): string {
+  if (/[\0\r\n]/.test(value)) {
+    throw new Error(`${name} must not contain newlines or NUL bytes`);
+  }
+  return value;
+}
+
+export function buildMbxRemoteProfileLines(mbxRemote?: MbxRemoteOptions): string[] {
+  if (!mbxRemote) {
+    return [];
+  }
+  const rawRecord = mbxRemote as Record<string, unknown>;
+  for (const key of FORBIDDEN_MBX_REMOTE_SECRET_KEYS) {
+    if (key in rawRecord && rawRecord[key] !== undefined) {
+      throw new Error(
+        `mbxRemote must not include secret field "${key}"; place credentials in ~/.config/mbx/remote.env (0600)`,
+      );
+    }
+  }
+  if (!mbxRemote.url) {
+    return [];
+  }
+  const url = validateProfileValue("mbxRemote.url", mbxRemote.url);
+  if (url.trim() === "") {
+    return [];
+  }
+  const namespace = validateProfileValue(
+    "mbxRemote.namespace",
+    mbxRemote.namespace && mbxRemote.namespace !== ""
+      ? mbxRemote.namespace
+      : "fairly-certain/somewhere",
+  );
+  const rawMode = mbxRemote.mode ?? "read-write";
+  validateProfileValue("mbxRemote.mode", rawMode);
+  if (rawMode !== "read-write" && rawMode !== "read-only") {
+    throw new Error(
+      `mbxRemote.mode must be "read-write" or "read-only" (got ${JSON.stringify(rawMode)})`,
+    );
+  }
+  const lines = [
+    `export MBX_REMOTE_URL=${shellSingleQuote(url)}`,
+    `export MBX_REMOTE_NAMESPACE=${shellSingleQuote(namespace)}`,
+    `export MBX_REMOTE_MODE=${shellSingleQuote(rawMode)}`,
+  ];
+  const s3Endpoint =
+    mbxRemote.s3Endpoint !== undefined && mbxRemote.s3Endpoint !== ""
+      ? validateProfileValue("mbxRemote.s3Endpoint", mbxRemote.s3Endpoint)
+      : undefined;
+  if (s3Endpoint) {
+    lines.push(`export MBX_REMOTE_S3_ENDPOINT=${shellSingleQuote(s3Endpoint)}`);
+  }
+  const s3RegionRaw =
+    mbxRemote.s3Region !== undefined && mbxRemote.s3Region !== ""
+      ? mbxRemote.s3Region
+      : s3Endpoint || url.startsWith("s3://")
+        ? "auto"
+        : undefined;
+  if (s3RegionRaw) {
+    lines.push(
+      `export MBX_REMOTE_S3_REGION=${shellSingleQuote(validateProfileValue("mbxRemote.s3Region", s3RegionRaw))}`,
+    );
+  }
+  return lines;
 }
 
 export const SOMEWHERE_DEV_TOOLCHAINS = {
@@ -67,6 +158,8 @@ export function createForgeDevBlueprint(opts?: ForgeDevOptions): Blueprint<{
         noAgentCredentials: true,
       });
 
+      const mbxRemoteLines = buildMbxRemoteProfileLines(opts?.mbxRemote);
+
       const profile = await Somewhere.File("shell-profile", {
         machine: vm,
         path: "/etc/profile.d/forge-dev.sh",
@@ -79,9 +172,19 @@ export function createForgeDevBlueprint(opts?: ForgeDevOptions): Blueprint<{
           'export CARGO_HOME="$HOME/.cargo"',
           'export PATH="${XDG_DATA_HOME:-$HOME/.local/share}/mbx/bin:$HOME/.cargo/bin:/usr/local/go/bin:$HOME/go/bin:$HOME/.bun/bin:$HOME/.local/bin:$PATH"',
           'export CARGO_TERM_COLOR="always"',
+          'export AWS_EC2_METADATA_DISABLED="true"',
           "export GIT_CONFIG_COUNT=1",
           'export GIT_CONFIG_KEY_0="safe.directory"',
           `export GIT_CONFIG_VALUE_0="${repoDir}"`,
+          ...mbxRemoteLines,
+          '_mbx_remote_env="${XDG_CONFIG_HOME:-$HOME/.config}/mbx/remote.env"',
+          'if [ -f "$_mbx_remote_env" ] && [ -O "$_mbx_remote_env" ]; then',
+          '  case "$-" in',
+          '    *x*) set +x; . "$_mbx_remote_env"; set -x ;;',
+          '    *) . "$_mbx_remote_env" ;;',
+          "  esac",
+          "fi",
+          "unset _mbx_remote_env",
           "",
         ].join("\n"),
       });

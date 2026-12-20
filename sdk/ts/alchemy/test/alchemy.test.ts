@@ -2,7 +2,10 @@ import { describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createForgeDevBlueprint } from "../../../../blueprints/somewhere-dev.env.ts";
+import {
+  buildMbxRemoteProfileLines,
+  createForgeDevBlueprint,
+} from "../../../../blueprints/somewhere-dev.env.ts";
 import { createStarterBlueprint } from "../../../../blueprints/starter.env.ts";
 import { Somewhere, SomewhereClient, registerVpnDriver, Stack } from "../src/index.ts";
 import { startMockForged } from "./mock-swd.ts";
@@ -311,9 +314,12 @@ describe("starter.env.ts and corporate workload blueprints across providers", ()
         expect(up.outputs.machine).toBe(`${provider}/fdev-${provider}`);
         expect(up.outputs.repoDir).toBe("/workspace/somewhere");
         expect(swd.machines.get(`${provider}/fdev-${provider}`)?.state).toBe("running");
-        expect(swd.files.get(`${provider}/fdev-${provider}:/etc/profile.d/forge-dev.sh`)).toContain(
-          "SOMEWHERE_REPO_DIR",
-        );
+        const profile = swd.files.get(`${provider}/fdev-${provider}:/etc/profile.d/forge-dev.sh`);
+        expect(profile).toContain("SOMEWHERE_REPO_DIR");
+        expect(profile).toContain('export AWS_EC2_METADATA_DISABLED="true"');
+        expect(profile).toContain('if [ -f "$_mbx_remote_env" ] && [ -O "$_mbx_remote_env" ]; then');
+        expect(profile).toContain('set +x; . "$_mbx_remote_env"; set -x');
+        expect(profile).not.toContain("MBX_REMOTE_URL=");
 
         const diffAfter = await bp.diff({ client });
         expect(diffAfter.entries.every((e) => e.action === "noop")).toBe(true);
@@ -327,6 +333,78 @@ describe("starter.env.ts and corporate workload blueprints across providers", ()
       }
     });
   }
+
+  test("forge-dev.env.ts emits single-quoted mbxRemote exports and rejects invalid or secret inputs", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "forge-dev-bp-mbx-"));
+    const swd = await startMockForged(dir);
+    try {
+      const client = new SomewhereClient({ socketPath: swd.socketPath });
+      const bp = createForgeDevBlueprint({
+        machineName: "fdev-mbx",
+        provider: "boat",
+        stateDir: join(dir, "state"),
+        mbxRemote: {
+          url: "s3://mbx-cache/prefix",
+          s3Endpoint: "https://acct.r2.cloudflarestorage.com",
+        },
+      });
+      await bp.up({ client });
+      const profile = swd.files.get("boat/fdev-mbx:/etc/profile.d/forge-dev.sh") ?? "";
+      expect(profile).toContain("export MBX_REMOTE_URL='s3://mbx-cache/prefix'");
+      expect(profile).toContain("export MBX_REMOTE_NAMESPACE='fairly-certain/somewhere'");
+      expect(profile).toContain("export MBX_REMOTE_MODE='read-write'");
+      expect(profile).toContain(
+        "export MBX_REMOTE_S3_ENDPOINT='https://acct.r2.cloudflarestorage.com'",
+      );
+      expect(profile).toContain("export MBX_REMOTE_S3_REGION='auto'");
+      expect(profile).not.toContain("AWS_ACCESS_KEY_ID");
+      expect(profile).not.toContain("AWS_SECRET_ACCESS_KEY");
+    } finally {
+      await swd.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+
+    // Explicit read-only mode + single-quote escaping
+    const quoted = buildMbxRemoteProfileLines({
+      url: "https://cache.example/team's",
+      namespace: "org/repo",
+      mode: "read-only",
+    });
+    expect(quoted).toEqual([
+      "export MBX_REMOTE_URL='https://cache.example/team'\\''s'",
+      "export MBX_REMOTE_NAMESPACE='org/repo'",
+      "export MBX_REMOTE_MODE='read-only'",
+    ]);
+
+    // Invalid mode
+    expect(() =>
+      buildMbxRemoteProfileLines({
+        url: "s3://bucket",
+        mode: "admin" as "read-write",
+      }),
+    ).toThrow(/read-write|read-only/);
+
+    // Newline / NUL injection
+    expect(() =>
+      buildMbxRemoteProfileLines({
+        url: "s3://bucket\nexport PWN=1",
+      }),
+    ).toThrow(/newlines or NUL/);
+    expect(() =>
+      buildMbxRemoteProfileLines({
+        url: "s3://bucket",
+        namespace: "ns\0bad",
+      }),
+    ).toThrow(/newlines or NUL/);
+
+    // Reject secret keys
+    expect(() =>
+      buildMbxRemoteProfileLines({
+        url: "s3://bucket",
+        AWS_SECRET_ACCESS_KEY: "super-secret",
+      } as Record<string, string>),
+    ).toThrow(/secret field/);
+  });
 
   test("ensureMachine respects requested provider when same-named machine exists elsewhere", async () => {
     const dir = mkdtempSync(join(tmpdir(), "forge-alchemy-prov-"));
