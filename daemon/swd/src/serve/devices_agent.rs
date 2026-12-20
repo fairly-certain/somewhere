@@ -10,7 +10,7 @@ use rand::Rng as _;
 use serde_json::{Value, json};
 use sw_federation::Peer;
 use sw_kernel::{Code, EffectError, Reason};
-use sw_transport::ScreenStartParams;
+use sw_transport::{ScreenPifsCapabilities, ScreenStartParams};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 
@@ -491,6 +491,7 @@ pub(super) struct ScreenSpec {
     pub(super) permissions: &'static str,
     pub(super) allow_input: bool,
     pub(super) max_fps: Option<u32>,
+    pub(super) pifs_capabilities: Option<ScreenPifsCapabilities>,
 }
 
 impl ScreenSpec {
@@ -517,6 +518,7 @@ impl ScreenSpec {
             permissions,
             allow_input: permissions == "interactive",
             max_fps,
+            pifs_capabilities: params.pifs_capabilities,
         })
     }
 }

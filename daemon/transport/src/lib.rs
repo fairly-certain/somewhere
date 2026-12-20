@@ -67,7 +67,8 @@ pub use client_devices::{ClientDevices, EnrollClientDeviceRequest, EnrolledClien
 pub use context::{AllowedContexts, CONTEXT_HEADER, ExplicitContext};
 pub use devices::{
     DEVICES_STATUS_VIEW, DIAGNOSTIC_DELEGATION_CEILINGS, DeviceSeats, HEADER_DEVICE_SCOPE,
-    SCOPE_DIAGNOSTICS_READ, ScreenStartParams, SeatAttachment, is_diagnostic_delegation_ceiling,
+    SCOPE_DIAGNOSTICS_READ, ScreenPifsCapabilities, ScreenStartParams, SeatAttachment,
+    is_diagnostic_delegation_ceiling,
 };
 pub use devices_replace::{SCREEN_REPLACE_PATH, ScreenReplaceParams};
 pub use devices_seat::seat_redeem_app;

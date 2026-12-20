@@ -13,6 +13,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use serde_json::{Map, Value, json};
 use sw_federation::Peer;
 use sw_kernel::{Code, EffectError};
+use sw_transport::ScreenPifsCapabilities;
 
 use crate::serve::devices_agent::{fail, generate_session_id};
 
@@ -511,6 +512,8 @@ pub(crate) struct DirectScreenOfferParams<'a> {
     pub(crate) allow_input: bool,
     /// Optional receiver display frame-rate ceiling (`1..=240`).
     pub(crate) max_fps: Option<u32>,
+    /// Optional PIFS virtual filesystem capability flags negotiated for this screen session.
+    pub(crate) pifs_capabilities: Option<ScreenPifsCapabilities>,
     /// Already-sanitized `[{ "addr", "kind" }]` entries (viewer listeners under `HostDialsViewer`).
     pub(crate) control_candidates: &'a [Value],
     pub(crate) media_candidates: &'a [Value],
@@ -542,6 +545,9 @@ pub(crate) fn build_direct_screen_offer(params: &DirectScreenOfferParams<'_>) ->
     if let (Some(max_fps), Some(obj)) = (params.max_fps, offer.as_object_mut()) {
         obj.insert("max_fps".to_owned(), json!(max_fps));
     }
+    if let (Some(pifs_caps), Some(obj)) = (params.pifs_capabilities, offer.as_object_mut()) {
+        obj.insert("pifs_capabilities".to_owned(), json!(pifs_caps));
+    }
     (offer, token)
 }
 
@@ -555,6 +561,7 @@ pub(crate) struct ValidatedScreenOffer {
     pub(crate) permissions: &'static str,
     pub(crate) allow_input: bool,
     pub(crate) max_fps: Option<u32>,
+    pub(crate) pifs_capabilities: Option<ScreenPifsCapabilities>,
     pub(crate) session_binding_token: String,
     pub(crate) expires_at_unix_s: u64,
 }
@@ -575,12 +582,18 @@ pub(crate) fn validate_screen_offer(
     let allow_input = bool_field(offer, "allow_input")?;
     let permissions = normalize_screen_permission(str_field(offer, "permissions")?, allow_input)?;
     let max_fps = super::sanitize_self::parse_optional_max_fps(offer)?;
+    let pifs_capabilities = super::sanitize_self::parse_optional_pifs_capabilities(offer)?;
     let token = normalize_binding_token(required_str(offer, "session_binding_token")?)?;
     let expires = offer.get("expires_at_unix_s").and_then(Value::as_u64);
     let expires_at_unix_s = expires.ok_or_else(|| protocol_err("invalid expires_at_unix_s"))?;
     let iroh = super::seat_iroh::sanitize_iroh_field(offer)?;
     let dials = direction == HOST_DIALS_VIEWER && iroh.is_none();
     sanitize_seat_candidates(offer, peer, verified_ts_ips, dials)?;
+    if pifs_capabilities.is_none()
+        && let Some(obj) = offer.as_object_mut()
+    {
+        obj.remove("pifs_capabilities");
+    }
     put(
         offer,
         vec![
@@ -593,6 +606,7 @@ pub(crate) fn validate_screen_offer(
             ("direction", Some(json!(direction))),
             ("permissions", Some(json!(permissions))),
             ("max_fps", max_fps.map(|f| json!(f))),
+            ("pifs_capabilities", pifs_capabilities.map(|c| json!(c))),
             ("session_binding_token", Some(json!(token))),
         ],
     )?;
@@ -605,6 +619,7 @@ pub(crate) fn validate_screen_offer(
         permissions,
         allow_input,
         max_fps,
+        pifs_capabilities,
         session_binding_token: token,
         expires_at_unix_s,
     })
@@ -1219,6 +1234,10 @@ mod tests {
             permissions: "interactive",
             allow_input: true,
             max_fps: Some(120),
+            pifs_capabilities: Some(ScreenPifsCapabilities {
+                eager: true,
+                lazy_mount: true,
+            }),
             control_candidates: &control,
             media_candidates: &media,
             now_unix_s: 1_000_000,
@@ -1229,10 +1248,21 @@ mod tests {
         assert!(built.get("candidates").is_none());
         assert_eq!(built["expires_at_unix_s"], json!(1_000_030));
         assert_eq!(built["max_fps"], json!(120));
+        assert_eq!(
+            built["pifs_capabilities"],
+            json!({ "eager": true, "lazy_mount": true })
+        );
         let v = validate_screen_offer(&mut built, &peer(None), &[]).unwrap();
         assert_eq!(v.session_binding_token, token);
         assert_eq!(v.permissions, "interactive");
         assert_eq!(v.max_fps, Some(120));
+        assert_eq!(
+            v.pifs_capabilities,
+            Some(ScreenPifsCapabilities {
+                eager: true,
+                lazy_mount: true,
+            })
+        );
         assert_eq!(v.viewer_media_node_id, Some("b".repeat(64)));
 
         // Invalid `max_fps` values (0, >240, non-integer) must fail closed.
@@ -1240,6 +1270,21 @@ mod tests {
             let mut invalid = built.clone();
             invalid["max_fps"] = bad;
             assert!(validate_screen_offer(&mut invalid, &peer(None), &[]).is_err());
+        }
+
+        // Invalid `pifs_capabilities` values must fail closed with `SW_DEVICE_SEAT_PROTOCOL`.
+        for bad in [
+            json!("yes"),
+            json!(123),
+            json!({ "eager": 123 }),
+            json!({ "lazy_mount": "yes" }),
+        ] {
+            let mut invalid = built.clone();
+            invalid["pifs_capabilities"] = bad;
+            assert_reason(
+                validate_screen_offer(&mut invalid, &peer(None), &[]),
+                PROTOCOL,
+            );
         }
 
         let mut ans = answer(HOST_DIALS_VIEWER);
@@ -1288,6 +1333,100 @@ mod tests {
             build_viewer_session_grant(&ans, "Host", "short", 1),
             PROTOCOL,
         );
+    }
+
+    #[test]
+    fn offer_pifs_capabilities_round_trip_and_compatibility() {
+        let control = vec![cand("192.168.1.9:42000", "direct_lan")];
+        let media = vec![cand("192.168.1.9:42001", "direct_lan")];
+        let build = |caps: Option<ScreenPifsCapabilities>| {
+            build_direct_screen_offer(&DirectScreenOfferParams {
+                session_id: "scr_0123abcd",
+                viewer_node_id: &NODE.to_ascii_lowercase(),
+                viewer_media_node_id: None,
+                viewer_label: "Viewer",
+                source_mode: "display",
+                pin_scheme: "spki_der_sha256_v2",
+                direction: HOST_DIALS_VIEWER,
+                permissions: "view_only",
+                allow_input: false,
+                max_fps: None,
+                pifs_capabilities: caps,
+                control_candidates: &control,
+                media_candidates: &media,
+                now_unix_s: 1_000_000,
+            })
+            .0
+        };
+
+        let mut omitted = build(None);
+        assert!(omitted.get("pifs_capabilities").is_none());
+        let v = validate_screen_offer(&mut omitted, &peer(None), &[]).unwrap();
+        assert_eq!(v.pifs_capabilities, None);
+        assert!(omitted.get("pifs_capabilities").is_none());
+
+        let mut explicit_null = build(None);
+        explicit_null["pifs_capabilities"] = Value::Null;
+        let v = validate_screen_offer(&mut explicit_null, &peer(None), &[]).unwrap();
+        assert_eq!(v.pifs_capabilities, None);
+        assert!(explicit_null.get("pifs_capabilities").is_none());
+
+        for (caps, expected_json) in [
+            (
+                ScreenPifsCapabilities {
+                    eager: true,
+                    lazy_mount: true,
+                },
+                json!({ "eager": true, "lazy_mount": true }),
+            ),
+            (
+                ScreenPifsCapabilities {
+                    eager: true,
+                    lazy_mount: false,
+                },
+                json!({ "eager": true, "lazy_mount": false }),
+            ),
+            (
+                ScreenPifsCapabilities::default(),
+                json!({ "eager": false, "lazy_mount": false }),
+            ),
+        ] {
+            let mut built = build(Some(caps));
+            assert_eq!(built["pifs_capabilities"], expected_json);
+            let v = validate_screen_offer(&mut built, &peer(None), &[]).unwrap();
+            assert_eq!(v.pifs_capabilities, Some(caps));
+            assert_eq!(built["pifs_capabilities"], expected_json);
+        }
+
+        for (raw, expected) in [
+            (
+                json!({ "eager": true }),
+                ScreenPifsCapabilities {
+                    eager: true,
+                    lazy_mount: false,
+                },
+            ),
+            (
+                json!({}),
+                ScreenPifsCapabilities {
+                    eager: false,
+                    lazy_mount: false,
+                },
+            ),
+            (
+                json!({ "eager": true, "bidirectional": true }),
+                ScreenPifsCapabilities {
+                    eager: true,
+                    lazy_mount: false,
+                },
+            ),
+        ] {
+            let mut msg = build(None);
+            msg["pifs_capabilities"] = raw;
+            let v = validate_screen_offer(&mut msg, &peer(None), &[]).unwrap();
+            assert_eq!(v.pifs_capabilities, Some(expected));
+            assert_eq!(msg["pifs_capabilities"], json!(expected));
+        }
     }
 
     #[test]

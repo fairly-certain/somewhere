@@ -324,6 +324,7 @@ impl Coordinator {
                 permissions: spec.permissions,
                 allow_input: spec.allow_input,
                 max_fps: spec.max_fps,
+                pifs_capabilities: spec.pifs_capabilities,
                 control_candidates: &[],
                 media_candidates: &[],
                 now_unix_s,
@@ -499,6 +500,7 @@ impl Coordinator {
                 permissions: spec.permissions,
                 allow_input: spec.allow_input,
                 max_fps: spec.max_fps,
+                pifs_capabilities: spec.pifs_capabilities,
                 control_candidates: &control,
                 media_candidates: &media,
                 now_unix_s,
@@ -519,6 +521,9 @@ impl Coordinator {
         });
         if let (Some(max_fps), Some(obj)) = (spec.max_fps, prep_req.as_object_mut()) {
             obj.insert("max_fps".to_owned(), json!(max_fps));
+        }
+        if let (Some(pifs_caps), Some(obj)) = (spec.pifs_capabilities, prep_req.as_object_mut()) {
+            obj.insert("pifs_capabilities".to_owned(), json!(pifs_caps));
         }
         let prep = self.call_agent(&prep_req).await?;
         let parsed = agent_screen_offer(&prep).and_then(|prepared| {

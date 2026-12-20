@@ -18,7 +18,7 @@ use axum::extract::{Extension, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sw_core::Daemon;
 use sw_kernel::{Code, EffectError, EffectFuture, Reason, Refusal};
@@ -37,6 +37,69 @@ use crate::seat_wire::{IrohMediaEndpointsWire, SeatAdminOp, SeatSessionRequestWi
 use crate::server::Transport;
 use crate::views;
 
+/// Optional Seat v2 PIFS virtual filesystem capability flags negotiated on screen offers/answers.
+///
+/// Matches `plugged-in-protocol`'s `PifsCapabilities`: missing flags default to `false`,
+/// unknown future fields are ignored for N+1 forward compatibility, and non-object JSON
+/// (including arrays like `[]`) is rejected fail-closed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct ScreenPifsCapabilities {
+    #[serde(default)]
+    pub eager: bool,
+    #[serde(default)]
+    pub lazy_mount: bool,
+}
+
+impl<'de> Deserialize<'de> for ScreenPifsCapabilities {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct Visitor;
+
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = ScreenPifsCapabilities;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON object with optional boolean eager/lazy_mount fields")
+            }
+
+            fn visit_map<M>(self, mut map: M) -> Result<Self::Value, M::Error>
+            where
+                M: serde::de::MapAccess<'de>,
+            {
+                let mut eager: Option<bool> = None;
+                let mut lazy_mount: Option<bool> = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "eager" => {
+                            if eager.is_some() {
+                                return Err(serde::de::Error::duplicate_field("eager"));
+                            }
+                            eager = Some(map.next_value()?);
+                        }
+                        "lazy_mount" => {
+                            if lazy_mount.is_some() {
+                                return Err(serde::de::Error::duplicate_field("lazy_mount"));
+                            }
+                            lazy_mount = Some(map.next_value()?);
+                        }
+                        _ => {
+                            let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(ScreenPifsCapabilities {
+                    eager: eager.unwrap_or(false),
+                    lazy_mount: lazy_mount.unwrap_or(false),
+                })
+            }
+        }
+
+        deserializer.deserialize_map(Visitor)
+    }
+}
+
 /// `POST /v1/devices/screen/start` arguments, Seat Wire Protocol v2 (ADR-004 `W1-07a`).
 /// Every v2 field is optional so a v1 caller's JSON keeps working.
 #[derive(Debug, Clone, Default)]
@@ -53,6 +116,8 @@ pub struct ScreenStartParams {
     pub media_candidates: Vec<Value>,
     /// Optional receiver display frame-rate ceiling (`1..=240`, e.g. `120` for ProMotion/high-Hz).
     pub max_fps: Option<u32>,
+    /// Optional PIFS virtual filesystem capability flags for the viewer session.
+    pub pifs_capabilities: Option<ScreenPifsCapabilities>,
     /// Populated exclusively by transport from `Caller::remote_client().device_id`;
     /// `None` for the local socket owner. Never parsed from client JSON.
     pub owner_client_device_id: Option<String>,
@@ -259,6 +324,8 @@ struct ScreenStartRequest {
     viewer_iroh: Option<IrohMediaEndpointsWire>,
     #[serde(default)]
     max_fps: Option<u32>,
+    #[serde(default)]
+    pifs_capabilities: Option<ScreenPifsCapabilities>,
 }
 
 impl From<ScreenStartRequest> for ScreenStartParams {
@@ -275,6 +342,7 @@ impl From<ScreenStartRequest> for ScreenStartParams {
             control_candidates: req.control_candidates,
             media_candidates: req.media_candidates,
             max_fps: req.max_fps,
+            pifs_capabilities: req.pifs_capabilities,
             owner_client_device_id: None,
             seat: req.seat,
             seat_request: req.seat_request,
@@ -801,6 +869,77 @@ mod tests {
         assert_eq!(params.permissions.as_deref(), Some("interactive"));
         assert_eq!(params.control_candidates[0]["addr"], "192.168.1.2:5000");
         assert_eq!(params.media_candidates[0]["addr"], "192.168.1.2:5001");
+        assert_eq!(params.pifs_capabilities, None);
+    }
+
+    #[test]
+    fn screen_start_request_pifs_capabilities_wire_contract() {
+        let omitted: ScreenStartRequest = serde_json::from_str(r#"{"peer":"dmn_peer1"}"#).unwrap();
+        assert_eq!(ScreenStartParams::from(omitted).pifs_capabilities, None);
+
+        let null_val: ScreenStartRequest =
+            serde_json::from_str(r#"{"peer":"dmn_peer1","pifs_capabilities":null}"#).unwrap();
+        assert_eq!(ScreenStartParams::from(null_val).pifs_capabilities, None);
+
+        for (raw, expected) in [
+            (
+                json!({ "eager": true, "lazy_mount": true }),
+                ScreenPifsCapabilities {
+                    eager: true,
+                    lazy_mount: true,
+                },
+            ),
+            (
+                json!({ "eager": true }),
+                ScreenPifsCapabilities {
+                    eager: true,
+                    lazy_mount: false,
+                },
+            ),
+            (
+                json!({}),
+                ScreenPifsCapabilities {
+                    eager: false,
+                    lazy_mount: false,
+                },
+            ),
+            (
+                json!({ "eager": true, "bidirectional": true }),
+                ScreenPifsCapabilities {
+                    eager: true,
+                    lazy_mount: false,
+                },
+            ),
+        ] {
+            let req: ScreenStartRequest = serde_json::from_value(json!({
+                "peer": "dmn_peer1",
+                "pifs_capabilities": raw,
+            }))
+            .expect("valid pifs_capabilities");
+            assert_eq!(
+                ScreenStartParams::from(req).pifs_capabilities,
+                Some(expected)
+            );
+        }
+
+        for invalid in [
+            json!("yes"),
+            json!(123),
+            json!(true),
+            json!([]),
+            json!({ "eager": 123 }),
+            json!({ "lazy_mount": "yes" }),
+            json!({ "eager": null }),
+        ] {
+            assert!(
+                serde_json::from_value::<ScreenStartRequest>(json!({
+                    "peer": "dmn_peer1",
+                    "pifs_capabilities": invalid,
+                }))
+                .is_err(),
+                "invalid pifs_capabilities must fail closed: {invalid}"
+            );
+        }
     }
 
     #[tokio::test]

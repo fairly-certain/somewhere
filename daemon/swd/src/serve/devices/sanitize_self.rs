@@ -8,6 +8,7 @@ use std::net::IpAddr;
 
 use serde_json::{Value, json};
 use sw_kernel::{Code, EffectError};
+use sw_transport::ScreenPifsCapabilities;
 
 use crate::serve::devices_agent::fail;
 
@@ -47,6 +48,45 @@ pub(crate) fn parse_optional_max_fps(offer: &Value) -> Result<Option<u32>, Effec
             normalize_max_fps(Some(raw))
         }
     }
+}
+
+/// Parses and validates an optional `pifs_capabilities` object on a Seat v2 JSON offer.
+///
+/// Missing or `null` returns `Ok(None)`. Missing flags inside an object default to `false`,
+/// unknown future fields are ignored for N+1 forward compatibility, and non-object values or
+/// non-boolean `eager`/`lazy_mount` values fail closed with `SW_DEVICE_SEAT_PROTOCOL`.
+pub(crate) fn parse_optional_pifs_capabilities(
+    offer: &Value,
+) -> Result<Option<ScreenPifsCapabilities>, EffectError> {
+    let Some(raw) = offer.get("pifs_capabilities") else {
+        return Ok(None);
+    };
+    if raw.is_null() {
+        return Ok(None);
+    }
+    let obj = raw.as_object().ok_or_else(|| {
+        fail(
+            Code::Failed,
+            "SW_DEVICE_SEAT_PROTOCOL",
+            "invalid pifs_capabilities",
+        )
+    })?;
+    let parse_flag = |key: &str| -> Result<bool, EffectError> {
+        match obj.get(key) {
+            None => Ok(false),
+            Some(v) => v.as_bool().ok_or_else(|| {
+                fail(
+                    Code::Failed,
+                    "SW_DEVICE_SEAT_PROTOCOL",
+                    format!("invalid pifs_capabilities.{key}"),
+                )
+            }),
+        }
+    };
+    Ok(Some(ScreenPifsCapabilities {
+        eager: parse_flag("eager")?,
+        lazy_mount: parse_flag("lazy_mount")?,
+    }))
 }
 
 fn admit_self_candidates(raw: Vec<Cand>, allowed_ts: &[IpAddr], allow_loopback: bool) -> Vec<Cand> {
@@ -241,6 +281,78 @@ mod seat_v2_contract_tests {
             assert!(
                 parse_optional_max_fps(&json!({ "max_fps": invalid_json })).is_err(),
                 "parse_optional_max_fps must fail closed on {invalid_json}"
+            );
+        }
+    }
+
+    /// Golden Seat Wire Protocol v2 `pifs_capabilities` contract matching `plugged-in-protocol`:
+    /// - Omitted or `null` parses as `None` (N-1 compatible).
+    /// - `{ "eager": true, "lazy_mount": true }`, `{ "eager": true }`, and `{}` parse cleanly
+    ///   with omitted flags defaulting to `false`.
+    /// - Unknown future fields (e.g. `"bidirectional": true`) are tolerated for N+1 compatibility.
+    /// - Non-object values and non-boolean `eager` / `lazy_mount` values fail closed with
+    ///   `SW_DEVICE_SEAT_PROTOCOL`.
+    #[test]
+    fn seat_v2_pifs_capabilities_wire_contract_matches_plugged_in_seat() {
+        assert_eq!(parse_optional_pifs_capabilities(&json!({})).unwrap(), None);
+        assert_eq!(
+            parse_optional_pifs_capabilities(&json!({ "pifs_capabilities": null })).unwrap(),
+            None
+        );
+
+        for (raw, expected) in [
+            (
+                json!({ "eager": true, "lazy_mount": true }),
+                ScreenPifsCapabilities {
+                    eager: true,
+                    lazy_mount: true,
+                },
+            ),
+            (
+                json!({ "eager": true }),
+                ScreenPifsCapabilities {
+                    eager: true,
+                    lazy_mount: false,
+                },
+            ),
+            (
+                json!({}),
+                ScreenPifsCapabilities {
+                    eager: false,
+                    lazy_mount: false,
+                },
+            ),
+            (
+                json!({ "eager": true, "bidirectional": true }),
+                ScreenPifsCapabilities {
+                    eager: true,
+                    lazy_mount: false,
+                },
+            ),
+        ] {
+            assert_eq!(
+                parse_optional_pifs_capabilities(&json!({ "pifs_capabilities": raw })).unwrap(),
+                Some(expected),
+                "parse_optional_pifs_capabilities must accept {raw}"
+            );
+        }
+
+        for invalid in [
+            json!("yes"),
+            json!(123),
+            json!(true),
+            json!([]),
+            json!({ "eager": 123 }),
+            json!({ "lazy_mount": "true" }),
+            json!({ "eager": null }),
+            json!({ "lazy_mount": {} }),
+        ] {
+            let err = parse_optional_pifs_capabilities(&json!({ "pifs_capabilities": invalid }))
+                .expect_err("invalid pifs_capabilities must fail closed");
+            assert_eq!(
+                err.reason.as_str(),
+                "SW_DEVICE_SEAT_PROTOCOL",
+                "wrong error reason for {invalid}"
             );
         }
     }

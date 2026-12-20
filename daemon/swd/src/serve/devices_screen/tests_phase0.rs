@@ -69,6 +69,7 @@ impl ScreenPair {
                 permissions: "view_only",
                 allow_input: false,
                 max_fps: None,
+                pifs_capabilities: None,
                 control_candidates: &[],
                 media_candidates: &[],
                 now_unix_s: 1_800_000_000,

@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use sw_compute::ManualClock;
 use sw_federation::{Federation, Listener, Peer, PeerSeatCaller};
 use sw_kernel::Code;
-use sw_transport::ScreenStartParams;
+use sw_transport::{ScreenPifsCapabilities, ScreenStartParams};
 
 use super::*;
 use crate::serve::devices::sanitize;
@@ -196,12 +196,25 @@ async fn screen_start_rejects_bad_v2_arguments_before_any_io() {
     let spec = ScreenSpec::parse(&ScreenStartParams {
         allow_input: true,
         max_fps: Some(120),
-        ..base
+        pifs_capabilities: Some(ScreenPifsCapabilities {
+            eager: true,
+            lazy_mount: false,
+        }),
+        ..base.clone()
     })
     .unwrap();
     assert_eq!((spec.permissions, spec.allow_input), ("interactive", true));
     assert_eq!(spec.direction, "viewer_dials_host");
     assert_eq!(spec.max_fps, Some(120));
+    assert_eq!(
+        spec.pifs_capabilities,
+        Some(ScreenPifsCapabilities {
+            eager: true,
+            lazy_mount: false,
+        })
+    );
+    let legacy_spec = ScreenSpec::parse(&base).unwrap();
+    assert_eq!(legacy_spec.pifs_capabilities, None);
 }
 
 #[test]
@@ -460,6 +473,7 @@ async fn ambiguous_screen_start_retries_only_the_accepted_offer() {
                 permissions: "view_only",
                 allow_input: false,
                 max_fps: None,
+                pifs_capabilities: None,
                 control_candidates: &[],
                 media_candidates: &[],
                 now_unix_s: 1_800_000_000,
