@@ -353,7 +353,8 @@ describe("starter.env.ts and corporate workload blueprints across providers", ()
       expect(profile).toContain("export MBX_REMOTE_URL='s3://mbx-cache/prefix'");
       expect(profile).toContain("export MBX_REMOTE_NAMESPACE='fairly-certain/somewhere'");
       expect(profile).toContain("export MBX_REMOTE_MODE='read-only'");
-      expect(profile).not.toContain("MBX_REMOTE_TRUST_WRITES");
+      expect(profile).toContain("unset MBX_REMOTE_TRUST_WRITES");
+      expect(profile).not.toContain("export MBX_REMOTE_TRUST_WRITES");
       expect(profile).toContain(
         "export MBX_REMOTE_S3_ENDPOINT='https://acct.r2.cloudflarestorage.com'",
       );
@@ -375,6 +376,9 @@ describe("starter.env.ts and corporate workload blueprints across providers", ()
       "export MBX_REMOTE_URL='https://cache.example/team'\\''s'",
       "export MBX_REMOTE_NAMESPACE='org/repo'",
       "export MBX_REMOTE_MODE='read-only'",
+      "unset MBX_REMOTE_TRUST_WRITES",
+      "unset MBX_REMOTE_S3_ENDPOINT",
+      "unset MBX_REMOTE_S3_REGION",
     ]);
 
     // Explicit read-write + trustWrites opt-in
@@ -394,11 +398,12 @@ describe("starter.env.ts and corporate workload blueprints across providers", ()
       "export MBX_REMOTE_S3_REGION='weur'",
     ]);
 
-    // read-write without trustWrites omits MBX_REMOTE_TRUST_WRITES
+    // read-write without trustWrites explicitly unsets inherited MBX_REMOTE_TRUST_WRITES
     const untrustedWrite = buildMbxRemoteProfileLines({
       url: "s3://mbx-cache/prefix",
       mode: "read-write",
     });
+    expect(untrustedWrite).toContain("unset MBX_REMOTE_TRUST_WRITES");
     expect(untrustedWrite).not.toContain("export MBX_REMOTE_TRUST_WRITES='true'");
 
     // trustWrites rejected when effective mode is read-only (default or explicit)

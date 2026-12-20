@@ -171,7 +171,8 @@ class BoatDesktopQaTests(unittest.TestCase):
             script.index('export PATH="/usr/local/cargo/bin:$HOME/.cargo/bin:$PATH"'),
             script.index('"$MBX_BIN" setup'),
         )
-        self.assertIn('qa_remote_env="${XDG_CONFIG_HOME:-$HOME/.config}/mbx/boat-qa-remote.env"', script)
+        self.assertIn('qa_remote_env="$HOME/.config/mbx/boat-qa-remote.env"', script)
+        self.assertNotIn("XDG_CONFIG_HOME", script)
         self.assertIn('trap \'rm -f "$qa_remote_env"\' EXIT', script)
         self.assertNotIn("mbx/remote.env", script)
         self.assertIn('if [ "${MBX_DISABLE:-0}" != "1" ]; then', script)
@@ -188,8 +189,12 @@ class BoatDesktopQaTests(unittest.TestCase):
             has_remote_env=True,
         )
         self.assertIn('trap \'rm -f "$qa_remote_env"\' EXIT', script_with_env)
+        self.assertIn("unset MBX_REMOTE_URL", script_with_env)
         self.assertIn('set +x; . "$qa_remote_env"; set -x', script_with_env)
-        self.assertNotIn("unset MBX_REMOTE_URL", script_with_env)
+        self.assertLess(
+            script_with_env.index("unset MBX_REMOTE_URL"),
+            script_with_env.index('set +x; . "$qa_remote_env"; set -x'),
+        )
         proc = subprocess.run(["bash", "-n"], input=script_with_env, text=True, capture_output=True)
         self.assertEqual(proc.returncode, 0, proc.stderr)
 
@@ -287,6 +292,20 @@ class BoatDesktopQaTests(unittest.TestCase):
         write_cmd = runner.calls[remote_env_idx]
         self.assertIn("--mode", write_cmd)
         self.assertEqual(write_cmd[write_cmd.index("--mode") + 1], "0600")
+        self.assertIn("--stream", write_cmd)
+        # Host-side cleanup removes the uploaded remote env file after setup_script finishes
+        rm_calls = [
+            c
+            for c in runner.calls[remote_env_idx + 1 :]
+            if c == ["sw", "fs", "run", "boat/qa-sw-mbx", "--", "rm", "-f", "/home/user/.config/mbx/boat-qa-remote.env"]
+        ]
+        self.assertEqual(len(rm_calls), 1)
+        # Provision script pins the exact uploaded path (immune to custom XDG_CONFIG_HOME) and unsets inherited env
+        provision_calls = [c for c in runner.calls_of("provision") if "set -euo pipefail" in c[-1]]
+        self.assertEqual(len(provision_calls), 1)
+        self.assertIn("qa_remote_env=/home/user/.config/mbx/boat-qa-remote.env", provision_calls[0][-1])
+        self.assertNotIn("XDG_CONFIG_HOME", provision_calls[0][-1])
+        self.assertIn("unset MBX_REMOTE_URL", provision_calls[0][-1])
 
         # Directory created with 0700 before writing boat-qa-remote.env
         mkdir_calls = [
@@ -565,10 +584,57 @@ class BoatDesktopQaTests(unittest.TestCase):
                 if c[:3] == ["sw", "fs", "write"] and c[4].endswith("/boat-qa-remote.env")
             ]
             self.assertEqual(remote_env_writes, [])
-            provision_calls = runner.calls_of("provision")
+            provision_calls = [c for c in runner.calls_of("provision") if "set -euo pipefail" in c[-1]]
             self.assertEqual(len(provision_calls), 1)
             self.assertIn("export MBX_DISABLE=1", provision_calls[0][-1])
             self.assertNotIn("mr-boxington", provision_calls[0][-1])
+
+    def test_no_mbx_ignores_invalid_inherited_mbx_env_and_failed_setup_triggers_host_cleanup(self) -> None:
+        # --no-mbx must not fail on invalid inherited MBX_REMOTE_MODE in either up or smoke
+        runner = FakeRunner(remote_home="/home/user")
+        with (
+            mock.patch.dict(
+                os.environ,
+                {"MBX_REMOTE_URL": "s3://bucket", "MBX_REMOTE_MODE": "invalid-mode"},
+                clear=False,
+            ),
+            mock.patch.object(self.mod.subprocess, "run", side_effect=runner),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            args = self.mod.build_parser().parse_args(
+                ["up", "qa-1", "--app", "somewhere-desktop", "--reuse", "--no-mbx"]
+            )
+            self.assertEqual(self.mod.cmd_up(args), 0)
+
+        # If setup_script dispatch fails after remote env upload, host-side finally removes the credential file
+        calls: list[list[str]] = []
+
+        def fail_on_setup(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            calls.append(list(cmd))
+            if cmd[:3] == ["sw", "fs", "run"] and 'printf %s "$HOME"' in cmd[-1]:
+                return subprocess.CompletedProcess(cmd, 0, stdout="/home/user", stderr="")
+            if cmd[:3] == ["sw", "fs", "run"] and "set -euo pipefail" in cmd[-1]:
+                raise subprocess.CalledProcessError(1, cmd)
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        with mock.patch.object(self.mod.subprocess, "run", side_effect=fail_on_setup):
+            with self.assertRaises(subprocess.CalledProcessError):
+                self.mod.provision_machine(
+                    ref="boat/qa-fail",
+                    apps=["somewhere-desktop"],
+                    cua_version="0.76.8",
+                    install_swd=False,
+                    swd_bin=None,
+                    local_src=None,
+                    rust_toolchain="1.100.0",
+                    context="default",
+                    use_mbx=True,
+                    mbx_remote_config={"MBX_REMOTE_URL": "https://cache.example.com/mbx"},
+                )
+        self.assertIn(
+            ["sw", "fs", "run", "boat/qa-fail", "--", "rm", "-f", "/home/user/.config/mbx/boat-qa-remote.env"],
+            calls,
+        )
 
     def test_invalid_mbx_remote_flags_fail_fast_before_creating_machine(self) -> None:
         cases = [

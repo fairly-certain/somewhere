@@ -526,25 +526,27 @@ def build_up_script(
     use_mbx: bool = True,
     mbx_remote_namespace_override: str | None = None,
     has_remote_env: bool = False,
+    remote_env_path: str | None = None,
 ) -> str:
     if mbx_remote_namespace_override:
         _validate_env_value("MBX_REMOTE_NAMESPACE", mbx_remote_namespace_override)
     feature_flag = f" --features {shlex.quote(features)}" if features else ""
+    remote_env_expr = (
+        shlex.quote(remote_env_path)
+        if remote_env_path
+        else f'"$HOME/.config/mbx/{QA_REMOTE_ENV_FILENAME}"'
+    )
     lines = [
         "set -euo pipefail",
         "export AWS_EC2_METADATA_DISABLED=true",
-        f'qa_remote_env="${{XDG_CONFIG_HOME:-$HOME/.config}}/mbx/{QA_REMOTE_ENV_FILENAME}"',
+        f"qa_remote_env={remote_env_expr}",
         "trap 'rm -f \"$qa_remote_env\"' EXIT",
+        f"unset {' '.join(STALE_MBX_ENV_VARS)}",
     ]
     if not use_mbx:
         lines.append("export MBX_DISABLE=1")
     if not (use_mbx and has_remote_env):
-        lines.extend(
-            [
-                'rm -f "$qa_remote_env"',
-                f"unset {' '.join(STALE_MBX_ENV_VARS)}",
-            ]
-        )
+        lines.append('rm -f "$qa_remote_env"')
     lines.extend(
         [
             'export PATH="/usr/local/cargo/bin:$HOME/.cargo/bin:$PATH"',
@@ -901,39 +903,50 @@ def provision_machine(
             swd_uploaded = True
 
     has_remote_env = False
+    remote_env_uploaded_or_attempted = False
+    remote_env_path = f"{home}/.config/mbx/{QA_REMOTE_ENV_FILENAME}"
     namespace_override: str | None = None
-    if use_mbx and mbx_remote_config:
-        namespace_override = mbx_remote_config.get("MBX_REMOTE_NAMESPACE") or None
-        remote_env_text = render_mbx_remote_env(
-            mbx_remote_config,
-            forward_aws_env=forward_aws_env,
-        )
-        if remote_env_text:
-            mbx_cfg_dir = f"{home}/.config/mbx"
-            run_cmd(
-                ["sw", "fs", "run", ref, "--", "sh", "-c", 'mkdir -p "$1" && chmod 700 "$1"', "_", mbx_cfg_dir],
-                context=context,
+    try:
+        if use_mbx and mbx_remote_config:
+            namespace_override = mbx_remote_config.get("MBX_REMOTE_NAMESPACE") or None
+            remote_env_text = render_mbx_remote_env(
+                mbx_remote_config,
+                forward_aws_env=forward_aws_env,
             )
-            run_cmd(
-                ["sw", "fs", "write", ref, f"{mbx_cfg_dir}/{QA_REMOTE_ENV_FILENAME}", "--mode", "0600"],
-                context=context,
-                input_text=remote_env_text,
-            )
-            has_remote_env = True
+            if remote_env_text:
+                mbx_cfg_dir = f"{home}/.config/mbx"
+                run_cmd(
+                    ["sw", "fs", "run", ref, "--", "sh", "-c", 'mkdir -p "$1" && chmod 700 "$1"', "_", mbx_cfg_dir],
+                    context=context,
+                )
+                remote_env_uploaded_or_attempted = True
+                run_cmd(
+                    ["sw", "fs", "write", ref, remote_env_path, "--mode", "0600", "--stream"],
+                    context=context,
+                    input_text=remote_env_text,
+                )
+                has_remote_env = True
 
-    setup_script = build_up_script(
-        apps=apps,
-        cua_version=cua_version,
-        install_swd=install_swd,
-        from_local=bool(local_src),
-        rust_toolchain=rust_toolchain,
-        swd_uploaded=swd_uploaded,
-        features=features,
-        use_mbx=use_mbx,
-        mbx_remote_namespace_override=namespace_override,
-        has_remote_env=has_remote_env,
-    )
-    run_cmd(["sw", "fs", "run", ref, "--", "bash", "-c", setup_script], context=context)
+        setup_script = build_up_script(
+            apps=apps,
+            cua_version=cua_version,
+            install_swd=install_swd,
+            from_local=bool(local_src),
+            rust_toolchain=rust_toolchain,
+            swd_uploaded=swd_uploaded,
+            features=features,
+            use_mbx=use_mbx,
+            mbx_remote_namespace_override=namespace_override,
+            has_remote_env=has_remote_env,
+            remote_env_path=remote_env_path,
+        )
+        run_cmd(["sw", "fs", "run", ref, "--", "bash", "-c", setup_script], context=context)
+    finally:
+        if remote_env_uploaded_or_attempted:
+            try:
+                run_cmd(["sw", "fs", "run", ref, "--", "rm", "-f", remote_env_path], context=context)
+            except BaseException:
+                pass
     run_cmd(
         ["sw", "fs", "write", ref, f"{home}/cua-qa/cua_qa.py", "--mode", "0755"],
         context=context,
@@ -948,7 +961,7 @@ def cmd_up(args: argparse.Namespace) -> int:
         raise SystemExit("--local-src requires a single --app target")
 
     use_mbx = mbx_enabled(no_mbx=getattr(args, "no_mbx", False))
-    mbx_remote_config = resolve_mbx_remote_config(args)
+    mbx_remote_config = resolve_mbx_remote_config(args) if use_mbx else None
 
     if args.reuse:
         ref = machine_ref(args.instance, args.machine)
@@ -1056,7 +1069,7 @@ def cmd_smoke(args: argparse.Namespace) -> int:
             "use --instance to choose the provider"
         )
     use_mbx = mbx_enabled(no_mbx=getattr(args, "no_mbx", False))
-    mbx_remote_config = resolve_mbx_remote_config(args)
+    mbx_remote_config = resolve_mbx_remote_config(args) if use_mbx else None
     prefix = "qa-sw" if args.app == "somewhere-desktop" else "qa-pi"
     machine = args.machine or f"{prefix}-{os.getpid()}-{int(time.time()) % 10000}"
     ref = machine_ref(args.instance, machine)

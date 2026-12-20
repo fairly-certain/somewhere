@@ -138,6 +138,8 @@ export function buildMbxRemoteProfileLines(mbxRemote?: MbxRemoteOptions): string
   ];
   if (trustWrites && rawMode === "read-write") {
     lines.push("export MBX_REMOTE_TRUST_WRITES='true'");
+  } else {
+    lines.push("unset MBX_REMOTE_TRUST_WRITES");
   }
   const s3Endpoint =
     mbxRemote.s3Endpoint !== undefined && mbxRemote.s3Endpoint !== ""
@@ -148,6 +150,8 @@ export function buildMbxRemoteProfileLines(mbxRemote?: MbxRemoteOptions): string
     const parsedEndpoint = parseValidatedMbxUrl("mbxRemote.s3Endpoint", s3Endpoint, false);
     isR2Endpoint = parsedEndpoint.hostname.toLowerCase().endsWith(".r2.cloudflarestorage.com");
     lines.push(`export MBX_REMOTE_S3_ENDPOINT=${shellSingleQuote(s3Endpoint)}`);
+  } else {
+    lines.push("unset MBX_REMOTE_S3_ENDPOINT");
   }
   const s3RegionRaw =
     mbxRemote.s3Region !== undefined && mbxRemote.s3Region !== ""
@@ -159,6 +163,8 @@ export function buildMbxRemoteProfileLines(mbxRemote?: MbxRemoteOptions): string
     lines.push(
       `export MBX_REMOTE_S3_REGION=${shellSingleQuote(validateProfileValue("mbxRemote.s3Region", s3RegionRaw))}`,
     );
+  } else {
+    lines.push("unset MBX_REMOTE_S3_REGION");
   }
   return lines;
 }
