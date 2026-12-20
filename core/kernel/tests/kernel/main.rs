@@ -33,6 +33,7 @@ mod restored_wait;
 mod review_f192;
 mod schedule;
 mod steer;
+mod submit_batch;
 mod support;
 mod unknown_lease;
 mod wait_for_composite;

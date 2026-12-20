@@ -118,8 +118,7 @@ pub(crate) fn submit_with_cause_opts(
             cursor: recorded.cursor,
         });
     }
-    let pending_len = core.pending.len();
-    let pending_verified_len = core.pending_verified.len();
+    let mark = core.snapshot_tx();
     let sp = format!("sp_child_{operation}");
     tx.execute_batch(&format!("SAVEPOINT \"{sp}\""))
         .map_err(sw_store::StoreError::from)?;
@@ -133,10 +132,7 @@ pub(crate) fn submit_with_cause_opts(
                 "ROLLBACK TO SAVEPOINT \"{sp}\"; RELEASE SAVEPOINT \"{sp}\""
             ))
             .map_err(sw_store::StoreError::from)?;
-            core.pending.truncate(pending_len);
-            core.pending_verified.truncate(pending_verified_len);
-            core.leases = crate::lease::LeaseTable::load(tx)?;
-            core.buckets = crate::bucket::Buckets::load(tx)?;
+            core.restore_tx(tx, mark)?;
             settle_refused_recorded_child(core, tx, operation, &refusal, now)?;
         }
         Err(other) => return Err(other),
@@ -194,7 +190,9 @@ fn settle_refused_recorded_child(
                 .map(|(_, e)| e.clone()),
         );
         if let Ok(record) = crate::operation::fold(&journal) {
-            let prior = core.insert_record(op_id, record);
+            // Overlay directly into `core.records` so temporary uncommitted parents/children
+            // never populate `retention.by_last_seq` or `retention.live_by_bundle`.
+            let prior = core.records.insert(op_id, record);
             saved.push((op_id, prior));
         }
     }
@@ -258,10 +256,10 @@ fn settle_refused_recorded_child(
     for (op_id, prior) in saved {
         match prior {
             Some(prev) => {
-                core.insert_record(op_id, prev);
+                core.records.insert(op_id, prev);
             }
             None => {
-                core.remove_record(op_id);
+                core.records.remove(&op_id);
             }
         }
     }

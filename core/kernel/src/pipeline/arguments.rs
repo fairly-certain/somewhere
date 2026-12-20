@@ -40,9 +40,13 @@ pub(crate) fn compact_journal_arguments(
     now: Timestamp,
 ) -> Result<Value, Abort> {
     if let Some(redact) = &decl.redact_journal {
-        if kind == crate::entry::EntryKind::Intent {
-            core.ephemeral_arguments
-                .insert(operation, arguments.clone());
+        if kind == crate::entry::EntryKind::Intent
+            && core
+                .ephemeral_arguments
+                .insert(operation, arguments.clone())
+                .is_none()
+        {
+            core.pending_ephemeral_arguments.push(operation);
         }
         let mut redacted = arguments.clone();
         (redact.0)(&mut redacted);

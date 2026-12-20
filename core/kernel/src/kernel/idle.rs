@@ -67,8 +67,13 @@ pub(super) fn rollback_core(
 ) -> Result<(), sw_store::StoreError> {
     core.pending.clear();
     core.pending_verified.clear();
-    core.pending_decisions.clear();
+    for (_, decision_id) in core.pending_decisions.drain(..) {
+        core.decision_policy.remove(&decision_id);
+    }
     core.pending_ephemeral_results.clear();
+    for op_id in core.pending_ephemeral_arguments.drain(..) {
+        core.ephemeral_arguments.remove(&op_id);
+    }
     store.with_reader(|conn| {
         core.leases = crate::lease::LeaseTable::load(conn)?;
         core.buckets = crate::bucket::Buckets::load(conn)?;

@@ -28,6 +28,7 @@ pub(crate) use borrow_settle::{
 };
 pub(crate) use hydrate::hydrate_result_output;
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use jiff::Timestamp;
@@ -220,13 +221,39 @@ pub(crate) fn admit_with_cause(
     if intent.capability.as_str() == crate::delegation::GRANT {
         crate::delegation::admit(core, &intent, now).map_err(|r| Abort::Refused(Box::new(r)))?;
     }
-    crate::bundle::admit(
-        &core.modules,
-        &core.registry,
-        core.records.values(),
-        &intent,
-    )
-    .map_err(|r| Abort::Refused(Box::new(r)))?;
+    if crate::bundle::Change::of(intent.capability.as_str()).is_some() {
+        // Include uncommitted live Operations staged earlier in the same transaction
+        // (for example earlier items in a `submit_batch` group-commit transaction).
+        // Savepoint-rolled-back items are already truncated from `core.pending`.
+        let mut pending_ops: BTreeMap<OperationId, Operation> = BTreeMap::new();
+        for (_, entry) in &core.pending {
+            let op_id = entry.operation;
+            if pending_ops.contains_key(&op_id) {
+                continue;
+            }
+            let mut journal: Vec<crate::entry::Entry> =
+                core.journals.get(&op_id).cloned().unwrap_or_default();
+            journal.extend(
+                core.pending
+                    .iter()
+                    .filter(|(_, e)| e.operation == op_id)
+                    .map(|(_, e)| e.clone()),
+            );
+            if let Ok(record) = crate::operation::fold(&journal) {
+                pending_ops.insert(op_id, record);
+            }
+        }
+        crate::bundle::admit(
+            &core.modules,
+            &core.registry,
+            core.records
+                .values()
+                .filter(|r| !pending_ops.contains_key(&r.id))
+                .chain(pending_ops.values()),
+            &intent,
+        )
+        .map_err(|r| Abort::Refused(Box::new(r)))?;
+    }
     if intent.parent.is_none()
         && let Some(refusal) = core.modules.withheld_for(&intent)
     {
