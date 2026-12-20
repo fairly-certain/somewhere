@@ -83,6 +83,7 @@ type verifiedUploadRequest struct {
 	ExpandRelativeHome bool
 	Mkdir              bool
 	Mode               string
+	ForceStream        bool
 	Data               []byte
 	DataPath           string
 	TimeoutSeconds     int
@@ -98,6 +99,22 @@ type verifiedUploadResult struct {
 	Compressed bool
 	SHA256     string
 	Chunks     int
+}
+
+func isSensitiveUploadMode(mode string) bool {
+	trimmed := strings.TrimSpace(mode)
+	if trimmed == "" {
+		return false
+	}
+	perm, err := strconv.ParseUint(trimmed, 8, 32)
+	if err != nil {
+		return false
+	}
+	return (perm & 0o077) == 0
+}
+
+func shouldStreamUploadPayload(req verifiedUploadRequest, encodedLen int) bool {
+	return req.ForceStream || isSensitiveUploadMode(req.Mode) || encodedLen > maxInlineIntentPayload
 }
 
 func sha256HexBytes(data []byte) string {
@@ -370,7 +387,7 @@ func uploadVerifiedFileFromDiskViaDaemonExec(ctx context.Context, access daemonA
 						TimeoutSeconds: req.TimeoutSeconds,
 						LocalHost:      req.LocalHost,
 					}
-					if len(encodedChunk) > maxInlineIntentPayload {
+					if shouldStreamUploadPayload(req, len(encodedChunk)) {
 						execReq.Stream = true
 						execReq.StdinReader = strings.NewReader(encodedChunk)
 					} else {
@@ -525,6 +542,7 @@ func uploadVerifiedPayloadViaDaemonExec(
 				targetPrefix +
 				`if [ -d "$target" ]; then cat >/dev/null; echo "destination is a directory: $target" >&2; exit 68; fi; ` +
 				`[ "$2" = 1 ] && mkdir -p "$(dirname "$target")"; ` +
+				`[ -n "$3" ] && umask 077; ` +
 				`tmp="$target.sw.tmp.$6"; trap 'rm -f "$tmp"' EXIT; ` +
 				`if ! base64 -d | gzip -dc > "$tmp"; then echo "compressed stream integrity mismatch for $target" >&2; exit 65; fi; ` +
 				`got_bytes=$(wc -c < "$tmp" | tr -d '[:space:]'); ` +
@@ -537,6 +555,7 @@ func uploadVerifiedPayloadViaDaemonExec(
 			script = `set -e; ` + targetPrefix +
 				`if [ -d "$target" ]; then cat >/dev/null; echo "destination is a directory: $target" >&2; exit 68; fi; ` +
 				`[ "$2" = 1 ] && mkdir -p "$(dirname "$target")"; ` +
+				`[ -n "$3" ] && umask 077; ` +
 				`tmp="$target.sw.tmp.$6"; trap 'rm -f "$tmp"' EXIT; ` +
 				`base64 -d > "$tmp"; ` +
 				`got_bytes=$(wc -c < "$tmp" | tr -d '[:space:]'); ` +
@@ -554,7 +573,7 @@ func uploadVerifiedPayloadViaDaemonExec(
 			TimeoutSeconds: req.TimeoutSeconds,
 			LocalHost:      req.LocalHost,
 		}
-		if len(encoded) > maxInlineIntentPayload {
+		if shouldStreamUploadPayload(req, len(encoded)) {
 			execReq.Stream = true
 			execReq.StdinReader = strings.NewReader(encoded)
 		} else {
@@ -670,7 +689,7 @@ func uploadVerifiedPayloadViaDaemonExec(
 					TimeoutSeconds: req.TimeoutSeconds,
 					LocalHost:      req.LocalHost,
 				}
-				if len(encodedChunk) > maxInlineIntentPayload {
+				if shouldStreamUploadPayload(req, len(encodedChunk)) {
 					execReq.Stream = true
 					execReq.StdinReader = strings.NewReader(encodedChunk)
 				} else {

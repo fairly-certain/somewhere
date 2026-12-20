@@ -764,3 +764,51 @@ func TestGuestSHA256FallbackWithoutSha256sum(t *testing.T) {
 		t.Fatalf("fallback written payload mismatch: err=%v len=%d", err, len(got))
 	}
 }
+
+func TestFSWriteSensitiveModeStreamsWithoutPersistingIntentStdin(t *testing.T) {
+	guestHome := t.TempDir()
+	guestTarget := filepath.Join(guestHome, "remote.env")
+	sentinel := "SENTINEL_R2_SECRET_8421"
+	payload := "export AWS_SECRET_ACCESS_KEY='" + sentinel + "'\n"
+	encodedPayload := base64.StdEncoding.EncodeToString([]byte(payload))
+
+	f := runGuestShellFake(t, guestHome, nil, nil)
+	_, stderr, err := f.run(payload, "fs", "write", "9054", guestTarget, "--mode", "0600")
+	if err != nil {
+		t.Fatalf("fs write --mode 0600 failed: %v stderr=%q", err, stderr)
+	}
+	got, err := os.ReadFile(guestTarget)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != payload {
+		t.Fatalf("written payload = %q, want %q", string(got), payload)
+	}
+	info, err := os.Stat(guestTarget)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("guest mode = %04o, want 0600", info.Mode().Perm())
+	}
+
+	if len(f.sent) == 0 {
+		t.Fatalf("expected at least one submitted intent")
+	}
+	for i, sent := range f.sent {
+		args := sent.Arguments
+		if stream, _ := args["stream"].(bool); !stream {
+			t.Fatalf("intent %d did not stream sensitive 0600 upload: args=%v", i, args)
+		}
+		if _, hasStdin := args["stdin"]; hasStdin {
+			t.Fatalf("intent %d persisted inline stdin for sensitive 0600 upload", i)
+		}
+		raw, marshalErr := json.Marshal(sent)
+		if marshalErr != nil {
+			t.Fatal(marshalErr)
+		}
+		if strings.Contains(string(raw), sentinel) || strings.Contains(string(raw), encodedPayload) {
+			t.Fatalf("intent %d leaked sensitive payload into persisted operation arguments: %s", i, string(raw))
+		}
+	}
+}
