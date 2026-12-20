@@ -23,7 +23,7 @@ swd-rust-gates:
 
 DOCKER_BUNDLE_DIR ?= $(HOME)/.config/somewhere/bundles/docker
 docker-bundle:
-	$(DIST_CARGO_ENV) cargo build -p sw-provider-docker --locked --profile dist --config .cargo/dist.toml --bin sw-kind-docker
+	$(DIST_CARGO_ENV) RUSTC_WRAPPER= cargo build -p sw-provider-docker --locked --profile dist --config .cargo/dist.toml --bin sw-kind-docker
 	mkdir -p "$(DOCKER_BUNDLE_DIR)"
 	install -m 0700 target/dist/sw-kind-docker "$(DOCKER_BUNDLE_DIR)/sw-kind-docker"
 	"$(DOCKER_BUNDLE_DIR)/sw-kind-docker" manifest "$(DOCKER_BUNDLE_DIR)"

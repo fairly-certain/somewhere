@@ -143,15 +143,15 @@ HOST_PLATFORM = $$($(GO) env GOOS)-$$($(GO) env GOARCH)
 swd-dist:
 	SOMEWHERE_VERSION="$(DAEMON_VERSION)" SOMEWHERE_COMMIT="$$(git rev-parse --short HEAD)" \
 		SOMEWHERE_BUILD_DATE="$$(git show -s --format=%cI HEAD)" \
-		$(DIST_CARGO_ENV) cargo build -p swd --locked --profile dist --config .cargo/dist.toml --bin swd
-	$(DIST_CARGO_ENV) cargo build -p sw-broker --locked --profile dist --config .cargo/dist.toml --bin sw-broker
-	$(DIST_CARGO_ENV) cargo build -p sw-conform --locked --profile dist --config .cargo/dist.toml --bin sw-conform
+		$(DIST_CARGO_ENV) RUSTC_WRAPPER= cargo build -p swd --locked --profile dist --config .cargo/dist.toml --bin swd
+	$(DIST_CARGO_ENV) RUSTC_WRAPPER= cargo build -p sw-broker --locked --profile dist --config .cargo/dist.toml --bin sw-broker
+	$(DIST_CARGO_ENV) RUSTC_WRAPPER= cargo build -p sw-conform --locked --profile dist --config .cargo/dist.toml --bin sw-conform
 	mkdir -p dist/$(HOST_PLATFORM)
 	install -m 0755 target/dist/swd dist/$(HOST_PLATFORM)/swd
 	install -m 0755 target/dist/sw-broker dist/$(HOST_PLATFORM)/sw-broker
 	install -m 0755 target/dist/sw-conform dist/$(HOST_PLATFORM)/sw-conform
 	@if [ "$$($(GO) env GOOS)" = linux ]; then \
-		$(DIST_CARGO_ENV) cargo build -p sw-provider-docker --locked --profile dist --config .cargo/dist.toml --bin sw-kind-docker && \
+		$(DIST_CARGO_ENV) RUSTC_WRAPPER= cargo build -p sw-provider-docker --locked --profile dist --config .cargo/dist.toml --bin sw-kind-docker && \
 		install -m 0755 target/dist/sw-kind-docker dist/$(HOST_PLATFORM)/sw-kind-docker; \
 	fi
 	@if [ "$$($(GO) env GOOS)" = darwin ] && [ -n "$(SOMEWHERE_CODESIGN_IDENTITY)" ]; then \
@@ -165,7 +165,7 @@ GUESTD_ARCH := $(if $(filter arm64 aarch64,$(shell uname -m)),arm64,amd64)
 GUESTD_TARGET := $(if $(filter arm64 aarch64,$(shell uname -m)),aarch64-unknown-linux-musl,x86_64-unknown-linux-musl)
 guestd-dist:
 	SOMEWHERE_VERSION="$(VERSION)" SOMEWHERE_COMMIT="$(COMMIT)" SOMEWHERE_BUILD_DATE="$(BUILD_DATE)" \
-		$(DIST_CARGO_ENV) cargo build -p sw-guestd --locked --profile dist --target $(GUESTD_TARGET) --bin sw-guestd
+		$(DIST_CARGO_ENV) RUSTC_WRAPPER= cargo build -p sw-guestd --locked --profile dist --target $(GUESTD_TARGET) --bin sw-guestd
 	mkdir -p dist/linux-$(GUESTD_ARCH)
 	install -m 0755 target/$(GUESTD_TARGET)/dist/sw-guestd dist/linux-$(GUESTD_ARCH)/sw-guestd
 

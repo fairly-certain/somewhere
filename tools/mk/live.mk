@@ -36,7 +36,7 @@ live-docker-broker:
 	cargo build -p swd --locked --features harness --bin swd-harness
 	cargo build -p sw-provider-docker --locked --bin sw-kind-docker
 	cargo build -p sw-broker --locked --bin sw-broker
-	$(DIST_CARGO_ENV) cargo build -p sw-guestd --locked --profile dist --target x86_64-unknown-linux-musl
+	$(DIST_CARGO_ENV) RUSTC_WRAPPER= cargo build -p sw-guestd --locked --profile dist --target x86_64-unknown-linux-musl
 	rm -rf "$(dir $(DOCKER_BROKER_RECORD))" && mkdir -p "$(dir $(DOCKER_BROKER_RECORD))"
 	SOMEWHERE_SWD_HARNESS="$(abspath $(SWD_HARNESS))" SOMEWHERE_DOCKER_BUNDLE="$(abspath $(DOCKER_BUNDLE))" SOMEWHERE_GUESTD_STATIC="$(abspath $(GUESTD_STATIC))" SOMEWHERE_DOCKER_BROKER_RECORD="$(abspath $(DOCKER_BROKER_RECORD))" \
 		SOMEWHERE_GATES_REQUIRED=1 $(GO) -C tools test -count=1 -timeout 40m -run '^TestBrokeredAccessOnTheLiveEngine$$' ./internal/gates/; \
@@ -48,7 +48,7 @@ live-docker-pool:
 	cargo build -p swd --locked --features harness --bin swd-harness
 	cargo build -p sw-provider-docker --locked --bin sw-kind-docker
 	cargo build -p sw-broker --locked --bin sw-broker
-	$(DIST_CARGO_ENV) cargo build -p sw-guestd --locked --profile dist --target x86_64-unknown-linux-musl
+	$(DIST_CARGO_ENV) RUSTC_WRAPPER= cargo build -p sw-guestd --locked --profile dist --target x86_64-unknown-linux-musl
 	rm -rf "$(dir $(DOCKER_POOL_RECORD))" && mkdir -p "$(dir $(DOCKER_POOL_RECORD))"
 	SOMEWHERE_SWD_HARNESS="$(abspath $(SWD_HARNESS))" SOMEWHERE_DOCKER_BUNDLE="$(abspath $(DOCKER_BUNDLE))" SOMEWHERE_GUESTD_STATIC="$(abspath $(GUESTD_STATIC))" SOMEWHERE_DOCKER_POOL_RECORD="$(abspath $(DOCKER_POOL_RECORD))" \
 		SOMEWHERE_GATES_REQUIRED=1 $(GO) -C tools test -count=1 -timeout 40m -run '^TestAgentRunsBorrowAndReturnWarmPoolMachinesOnTheLiveEngine$$' ./internal/gates/; \
@@ -107,7 +107,7 @@ live-firecracker-broker:
 	@[ "$$SOMEWHERE_FIRECRACKER_LIVE" = 1 ] || { echo "live-firecracker-broker needs SOMEWHERE_FIRECRACKER_LIVE=1 and this host's Firecracker runtime" >&2; exit 2; }
 	cargo build -p swd --locked --features harness --bin swd-harness
 	cargo build -p sw-broker --locked --bin sw-broker
-	$(DIST_CARGO_ENV) cargo build -p sw-guestd --locked --profile dist --target x86_64-unknown-linux-musl
+	$(DIST_CARGO_ENV) RUSTC_WRAPPER= cargo build -p sw-guestd --locked --profile dist --target x86_64-unknown-linux-musl
 	rm -rf "$(dir $(FIRECRACKER_BROKER_RECORD))" && mkdir -p "$(dir $(FIRECRACKER_BROKER_RECORD))"
 	SOMEWHERE_SWD_HARNESS="$(abspath $(SWD_HARNESS))" SOMEWHERE_GUESTD_STATIC="$(abspath $(GUESTD_STATIC))" SOMEWHERE_FIRECRACKER_BROKER_RECORD="$(abspath $(FIRECRACKER_BROKER_RECORD))" \
 		SOMEWHERE_GATES_REQUIRED=1 $(GO) -C tools test -count=1 -timeout 60m -run '^TestBrokeredAccessOnAFirecrackerGuest$$' ./internal/gates/; \
@@ -119,7 +119,7 @@ live-firecracker-all:
 	@[ "$$SOMEWHERE_FIRECRACKER_LIVE" = 1 ] || { echo "live-firecracker-all needs SOMEWHERE_FIRECRACKER_LIVE=1 and this host's Firecracker runtime" >&2; exit 2; }
 	cargo build -p swd --locked --features harness --bin swd-harness
 	cargo build -p sw-broker --locked --bin sw-broker
-	$(DIST_CARGO_ENV) cargo build -p sw-guestd --locked --profile dist --target x86_64-unknown-linux-musl
+	$(DIST_CARGO_ENV) RUSTC_WRAPPER= cargo build -p sw-guestd --locked --profile dist --target x86_64-unknown-linux-musl
 	$(GO) -C tools test -count=1 -run '^$$' ./internal/gates/ >/dev/null
 	rm -rf "$(FIRECRACKER_ALL)" && mkdir -p "$(FIRECRACKER_ALL)"
 	@trap '' INT; \

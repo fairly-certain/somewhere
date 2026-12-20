@@ -1,7 +1,7 @@
 GO ?= go
 # Release/dist builds always unset Ohm's RUSTFLAGS/CARGO_BUILD_BUILD_DIR overrides so Cargo
 # reads .cargo/dist.toml verbatim, even when invoked recursively or from an Ohm shell.
-DIST_CARGO_ENV := env -u RUSTUP_TOOLCHAIN -u RUSTFLAGS -u CARGO_BUILD_BUILD_DIR RUSTC_WRAPPER=
+DIST_CARGO_ENV := env -u RUSTUP_TOOLCHAIN -u RUSTFLAGS -u CARGO_BUILD_BUILD_DIR
 # Auto-wire Ohm's shared build directory and bundled wild linker on Linux x86_64 ONLY for
 # pure local development goals. Stock Rust, empty goals, dist/release/live/mutants/pre-push,
 # mixed invocations, and dev-install DEV_PROFILE=dist are left untouched.
