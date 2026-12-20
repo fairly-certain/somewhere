@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io"
 	"sort"
+	"strconv"
 	"strings"
 	"text/tabwriter"
 	"time"
@@ -71,6 +72,8 @@ func newIngressShareCommand(options *globalOptions, daemon daemonPaths) *cobra.C
 		keepCheckpoint bool
 		key            string
 		noWait         bool
+		planOnly       bool
+		applyPlan      string
 	)
 	cmd := &cobra.Command{
 		Use:   "share <machine> [service]",
@@ -88,6 +91,10 @@ func newIngressShareCommand(options *globalOptions, daemon daemonPaths) *cobra.C
 			streamsAnnotation:        "true",
 		},
 		RunE: func(cmd *cobra.Command, args []string) error {
+			expectedPlanHash, err := validatePlanFlags(cmd, planOnly, applyPlan)
+			if err != nil {
+				return printRefusal(cmd, options.format, err)
+			}
 			machine := strings.TrimSpace(args[0])
 			if machine == "" {
 				return printRefusal(cmd, options.format, clierror.New("SW_INTENT_ARGUMENTS", "machine name must not be empty"))
@@ -148,6 +155,18 @@ func newIngressShareCommand(options *globalOptions, daemon daemonPaths) *cobra.C
 				if len(cleanedDest) > 0 {
 					arguments["revoke_destinations"] = cleanedDest
 				}
+				if planOnly || expectedPlanHash != "" {
+					plan, replanCmd, planErr := buildIngressSharePlan(cmd, machine, service, capabilityIngressForkShare, arguments, port, ttlSeconds, normalizedProvider, normalizedScope, allowDevPaths, true, copyName, strings.TrimSpace(forkInstance), cleanedDest, keepCheckpoint)
+					if planErr != nil {
+						return printRefusal(cmd, options.format, planErr)
+					}
+					if planOnly {
+						return renderMutationPlan(cmd, options.format, plan)
+					}
+					if err := verifyPlanHash(plan, expectedPlanHash, replanCmd); err != nil {
+						return printRefusal(cmd, options.format, err)
+					}
+				}
 				settled, client, done, err := submitAndFollowIngress(cmd, options, daemon, capabilityIngressForkShare, key, noWait, arguments)
 				if err != nil || done {
 					return err
@@ -160,6 +179,19 @@ func newIngressShareCommand(options *globalOptions, daemon daemonPaths) *cobra.C
 					return encodeOutput(cmd.OutOrStdout(), options.format, res)
 				}
 				return renderIngressForkShare(cmd.OutOrStdout(), res)
+			}
+
+			if planOnly || expectedPlanHash != "" {
+				plan, replanCmd, planErr := buildIngressSharePlan(cmd, machine, service, capabilityIngressShare, arguments, port, ttlSeconds, normalizedProvider, normalizedScope, allowDevPaths, false, "", "", nil, false)
+				if planErr != nil {
+					return printRefusal(cmd, options.format, planErr)
+				}
+				if planOnly {
+					return renderMutationPlan(cmd, options.format, plan)
+				}
+				if err := verifyPlanHash(plan, expectedPlanHash, replanCmd); err != nil {
+					return printRefusal(cmd, options.format, err)
+				}
 			}
 
 			settled, client, done, err := submitAndFollowIngress(cmd, options, daemon, capabilityIngressShare, key, noWait, arguments)
@@ -186,6 +218,8 @@ func newIngressShareCommand(options *globalOptions, daemon daemonPaths) *cobra.C
 	cmd.Flags().StringVar(&forkInstance, "instance", "", "Optional provider instance override when using --fork")
 	cmd.Flags().StringSliceVar(&revokeAccess, "revoke-access", nil, "Comma-separated internal access destinations to revoke on the forked copy before sharing (implies --fork)")
 	cmd.Flags().BoolVar(&keepCheckpoint, "keep-checkpoint", false, "Keep the temporary checkpoint created during --fork")
+	cmd.Flags().BoolVar(&planOnly, "plan", false, "Compute and print the canonical share plan and plan hash without exposing any service")
+	cmd.Flags().StringVar(&applyPlan, "apply-plan", "", "Apply only if the current canonical plan hash matches this value (fails with SW_PLAN_DRIFT otherwise)")
 	cmd.Flags().StringVar(&key, "key", "", "Explicit Intent key")
 	cmd.Flags().BoolVar(&noWait, "no-wait", false, "Return once swd accepts the Intent")
 	return cmd
@@ -362,4 +396,76 @@ func renderIngressSharesTable(w io.Writer, rows []ingressActiveShare) error {
 		}
 	}
 	return table.Flush()
+}
+
+func buildIngressSharePlan(
+	cmd *cobra.Command,
+	machine, service, capabilityName string,
+	arguments map[string]any,
+	port, ttlSeconds int,
+	provider, scope string,
+	allowDevPaths, useFork bool,
+	copyName, forkInstance string,
+	revokeDest []string,
+	keepCheckpoint bool,
+) (mutationPlan, string, error) {
+	resolvedTarget := machine
+	if service != "" {
+		resolvedTarget = machine + "/" + service
+	}
+	params := make(map[string]any, len(arguments)+1)
+	for k, v := range arguments {
+		params[k] = v
+	}
+	if len(revokeDest) > 0 {
+		sortedDest := append([]string(nil), revokeDest...)
+		sort.Strings(sortedDest)
+		params["revoke_destinations"] = sortedDest
+	}
+	if useFork {
+		params["fork"] = true
+	}
+
+	parts := []string{cliBinaryName(cmd), "ingress", "share", shellQuoteArg(machine)}
+	if service != "" {
+		parts = append(parts, shellQuoteArg(service))
+	}
+	if port > 0 {
+		parts = append(parts, "--port", strconv.Itoa(port))
+	}
+	if ttlSeconds != int(defaultIngressShareTTL.Seconds()) {
+		parts = append(parts, "--ttl", (time.Duration(ttlSeconds) * time.Second).String())
+	}
+	if provider != defaultIngressShareProvider {
+		parts = append(parts, "--provider", shellQuoteArg(provider))
+	}
+	if scope != defaultIngressShareScope {
+		parts = append(parts, "--scope", shellQuoteArg(scope))
+	}
+	if allowDevPaths {
+		parts = append(parts, "--allow-dev-paths")
+	}
+	if useFork {
+		parts = append(parts, "--fork")
+		if copyName != "" && copyName != machine+"-share" {
+			parts = append(parts, "--fork-name", shellQuoteArg(copyName))
+		}
+		if forkInstance != "" {
+			parts = append(parts, "--instance", shellQuoteArg(forkInstance))
+		}
+		if len(revokeDest) > 0 {
+			sortedDest := append([]string(nil), revokeDest...)
+			sort.Strings(sortedDest)
+			parts = append(parts, "--revoke-access", shellQuoteArg(strings.Join(sortedDest, ",")))
+		}
+		if keepCheckpoint {
+			parts = append(parts, "--keep-checkpoint")
+		}
+	}
+	baseCmd := strings.Join(parts, " ")
+	plan, err := buildMutationPlan("ingress share", capabilityName, resolvedTarget, params, baseCmd, nil)
+	if err != nil {
+		return mutationPlan{}, "", err
+	}
+	return plan, baseCmd + " --plan", nil
 }

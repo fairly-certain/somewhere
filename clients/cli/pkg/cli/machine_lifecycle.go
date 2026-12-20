@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/capability"
@@ -29,6 +31,8 @@ type lifecycleFlags struct {
 	metadata                                           map[string]any
 	noWait, dryRun, offline, resume, refreshDB         bool
 	noCredentials, noAgentCredentials, repair          bool
+	plan                                               bool
+	applyPlan                                          string
 }
 
 func (f lifecycleFlags) arguments(target string) map[string]any {
@@ -114,6 +118,8 @@ func newMachineCreate(options *globalOptions, daemon daemonPaths) *cobra.Command
 	command.Flags().StringVar(&f.seed, "seed", "", "Stored Apple base disk to copy (default: base)")
 	command.Flags().BoolVar(&f.offline, "offline", false, "Use the Apple seed's cached Git refs; never claim they are fresh remote refs")
 	command.Flags().BoolVar(&f.dryRun, "dry-run", false, "Resolve and validate the lifecycle plan without mutation")
+	command.Flags().BoolVar(&f.plan, "plan", false, "Compute and print the canonical creation plan and plan hash without creating any machine")
+	command.Flags().StringVar(&f.applyPlan, "apply-plan", "", "Apply only if the current canonical plan hash matches this value (fails with SW_PLAN_DRIFT otherwise)")
 	command.Flags().BoolVar(&f.noCredentials, "no-credentials", false, "Push no credential copies into a mount-less guest")
 	command.Flags().BoolVar(&f.noAgentCredentials, "no-agent-credentials", false, "Push Git and Jenkins credentials but no coding-agent logins")
 	command.Flags().BoolVar(&f.refreshDB, "refresh-db", false, "Contact QA and replace the cloned local database contents")
@@ -130,6 +136,8 @@ func installMachineCreateGroupedUsage(command *cobra.Command) {
 		"resource-profile": true,
 		"memory-mib":       true,
 		"dry-run":          true,
+		"plan":             true,
+		"apply-plan":       true,
 	}
 	command.SetUsageFunc(func(c *cobra.Command) error {
 		out := c.OutOrStderr()
@@ -215,6 +223,10 @@ type lifecycleEntry struct {
 
 // runLifecycle submits the lifecycle Intent for target and follows its journal.
 func runLifecycle(cmd *cobra.Command, options *globalOptions, daemon daemonPaths, operation string, f lifecycleFlags, target string) error {
+	expectedPlanHash, err := validatePlanFlags(cmd, f.plan, f.applyPlan)
+	if err != nil {
+		return printRefusal(cmd, options.format, err)
+	}
 	key, explicit := f.key, f.key != ""
 	if explicit && !intentKeyPattern.MatchString(key) {
 		return clierror.New("SW_INTENT_KEY", "--key takes 1 to 128 letters, digits, dots, dashes and underscores, starting with a letter or digit")
@@ -224,6 +236,18 @@ func runLifecycle(cmd *cobra.Command, options *globalOptions, daemon daemonPaths
 		return printRefusal(cmd, options.format, err)
 	}
 	f.metadata = metadata
+	if f.plan || expectedPlanHash != "" {
+		plan, replanCmd, planErr := buildMachineCreatePlan(cmd, operation, f, target)
+		if planErr != nil {
+			return printRefusal(cmd, options.format, planErr)
+		}
+		if f.plan {
+			return renderMutationPlan(cmd, options.format, plan)
+		}
+		if err := verifyPlanHash(plan, expectedPlanHash, replanCmd); err != nil {
+			return printRefusal(cmd, options.format, err)
+		}
+	}
 	if !explicit {
 		var err error
 		if key, err = newIntentKey(); err != nil {
@@ -435,4 +459,60 @@ func renderRepoSelections(out io.Writer, noColor bool, selections []cliRepoSelec
 			orDash(item.RefSource), orDash(item.FallbackReason))
 	}
 	return table.Render()
+}
+
+func buildMachineCreatePlan(cmd *cobra.Command, operation string, f lifecycleFlags, target string) (mutationPlan, string, error) {
+	params := f.arguments(target)
+	resolvedTarget, _ := params["machine"].(string)
+	if strings.TrimSpace(resolvedTarget) == "" {
+		resolvedTarget = strings.TrimSpace(target)
+	}
+
+	parts := []string{cliBinaryName(cmd), "machine", operation, shellQuoteArg(strings.TrimSpace(target))}
+	for _, flag := range []struct{ name, val string }{
+		{"--instance", f.instance},
+		{"--branch", f.branch},
+		{"--from", f.from},
+		{"--seed", f.seed},
+		{"--resource-profile", f.resourceProfile},
+	} {
+		if flag.val != "" {
+			parts = append(parts, flag.name, shellQuoteArg(flag.val))
+		}
+	}
+	if f.memoryMiB != 0 {
+		parts = append(parts, "--memory-mib", strconv.Itoa(f.memoryMiB))
+	}
+	if len(f.metadata) > 0 {
+		keys := make([]string, 0, len(f.metadata))
+		for k := range f.metadata {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			parts = append(parts, "--metadata", shellQuoteArg(fmt.Sprintf("%s=%v", k, f.metadata[k])))
+		}
+	}
+	for _, flag := range []struct {
+		name string
+		on   bool
+	}{
+		{"--offline", f.offline},
+		{"--resume", f.resume},
+		{"--refresh-db", f.refreshDB},
+		{"--no-credentials", f.noCredentials},
+		{"--no-agent-credentials", f.noAgentCredentials},
+		{"--repair", f.repair},
+		{"--dry-run", f.dryRun},
+	} {
+		if flag.on {
+			parts = append(parts, flag.name)
+		}
+	}
+	baseCmd := strings.Join(parts, " ")
+	plan, err := buildMutationPlan("machine "+operation, lifecycleCapabilities[operation], resolvedTarget, params, baseCmd, nil)
+	if err != nil {
+		return mutationPlan{}, "", err
+	}
+	return plan, baseCmd + " --plan", nil
 }

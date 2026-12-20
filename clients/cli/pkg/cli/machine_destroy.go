@@ -434,10 +434,19 @@ type guestDestroyProbe struct {
 
 func newMachineDestroy(options *globalOptions, daemon daemonPaths) *cobra.Command {
 	destroyOptions := cliDestroyOptions{}
-	var host string
+	var (
+		host      string
+		planOnly  bool
+		applyPlan string
+	)
 	command := &cobra.Command{
 		Use: "destroy <name>", Short: "Analyze and destroy one exact development machine through swd", Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			expectedPlanHash, err := validatePlanFlags(cmd, planOnly, applyPlan)
+			if err != nil {
+				return printRefusal(cmd, options.format, err)
+			}
+
 			progress := newTTYProgress(cmd, options.format)
 			defer progress.Clear()
 
@@ -451,6 +460,19 @@ func newMachineDestroy(options *globalOptions, daemon daemonPaths) *cobra.Comman
 			progress.Clear()
 			if err != nil {
 				return err
+			}
+			if planOnly || expectedPlanHash != "" {
+				plan, replanCmd, planErr := buildMachineDestroyPlan(cmd, args[0], host, destroyOptions.Force, row, analysis)
+				if planErr != nil {
+					return printRefusal(cmd, options.format, planErr)
+				}
+				if planOnly {
+					return renderMutationPlan(cmd, options.format, plan)
+				}
+				if err := verifyPlanHash(plan, expectedPlanHash, replanCmd); err != nil {
+					return printRefusal(cmd, options.format, err)
+				}
+				destroyOptions.Yes = true
 			}
 			result := cliDestroyResult{Analysis: analysis, DryRun: destroyOptions.DryRun}
 			protectedErr := checkProtectedDestruction(analysis)
@@ -530,8 +552,80 @@ func newMachineDestroy(options *globalOptions, daemon daemonPaths) *cobra.Comman
 	command.Flags().BoolVar(&destroyOptions.Force, "force", false, "Permit deletion despite reported safety issues")
 	command.Flags().BoolVar(&destroyOptions.Yes, "yes", false, "Skip only the interactive confirmation")
 	command.Flags().BoolVar(&destroyOptions.DryRun, "dry-run", false, "Run every read-only check without deleting")
+	command.Flags().BoolVar(&planOnly, "plan", false, "Compute and print the canonical destruction plan and plan hash without deleting")
+	command.Flags().StringVar(&applyPlan, "apply-plan", "", "Apply only if the current canonical plan hash matches this value (fails with SW_PLAN_DRIFT otherwise)")
 	command.Flags().StringVar(&host, "host", "", "Host the machine is on, as sw fleet names it, when its name is on more than one")
 	return command
+}
+
+func buildMachineDestroyPlan(
+	cmd *cobra.Command,
+	rawTarget, host string,
+	force bool,
+	row viewMachine,
+	analysis cliDestructionAnalysis,
+) (mutationPlan, string, error) {
+	resolvedTarget := cmpOr(strings.TrimSpace(row.Machine), strings.TrimSpace(analysis.Machine))
+	params := map[string]any{
+		"machine":   resolvedTarget,
+		"force":     force,
+		"observed":  row.Observed,
+		"safe":      analysis.Safe,
+		"protected": analysis.Protected,
+	}
+	if inst := strings.TrimSpace(row.ProviderInstance); inst != "" {
+		params["provider_instance"] = inst
+	}
+	if extID := strings.TrimSpace(row.ExternalID); extID != "" {
+		params["external_id"] = extID
+	}
+	if trimmedHost := strings.TrimSpace(host); trimmedHost != "" {
+		params["host"] = trimmedHost
+	}
+	if len(analysis.Issues) > 0 {
+		issues := make([]map[string]string, 0, len(analysis.Issues))
+		for _, issue := range analysis.Issues {
+			entry := map[string]string{
+				"kind":   issue.Kind,
+				"detail": issue.Detail,
+			}
+			if issue.Repository != "" {
+				entry["repository"] = issue.Repository
+			}
+			if issue.Commit != "" {
+				entry["commit"] = issue.Commit
+			}
+			issues = append(issues, entry)
+		}
+		params["issues"] = issues
+	}
+
+	details := map[string]any{
+		"exists":               analysis.Exists,
+		"repositories_checked": analysis.Repositories,
+		"safe":                 analysis.Safe,
+		"protected":            analysis.Protected,
+	}
+	if analysis.Mount != "" {
+		details["mount"] = analysis.Mount
+	}
+	if len(analysis.Issues) > 0 {
+		details["issues"] = analysis.Issues
+	}
+
+	parts := []string{cliBinaryName(cmd), "machine", "destroy", shellQuoteArg(strings.TrimSpace(rawTarget))}
+	if trimmedHost := strings.TrimSpace(host); trimmedHost != "" {
+		parts = append(parts, "--host", shellQuoteArg(trimmedHost))
+	}
+	if force {
+		parts = append(parts, "--force")
+	}
+	baseCmd := strings.Join(parts, " ")
+	plan, err := buildMutationPlan("machine destroy", capability.MachineDeleteV1, resolvedTarget, params, baseCmd, details)
+	if err != nil {
+		return mutationPlan{}, "", err
+	}
+	return plan, baseCmd + " --plan", nil
 }
 
 func checkProtectedDestruction(analysis cliDestructionAnalysis) error {
