@@ -50,11 +50,9 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version-file: clients/cli/go.mod
-          cache-dependency-path: |
-            clients/cli/go.sum
-            runtime/go.sum
-            tools/go.sum
-          cache: ${{ github.event_name != 'push' && !inputs.release_build }} # zizmor: ignore[cache-poisoning] -- disabled on tag/release_build signing runs; read-only CI otherwise
+          # Kept disabled here: this repo is public while somewhere-net is private, and
+          # setup-go caches GOMODCACHE and GOCACHE into the base-branch cache readable by PRs.
+          cache: false
       - name: Download pinned private Go module
         env:
           SOMEWHERE_NET_READ_KEY: ${{ secrets.SOMEWHERE_NET_READ_KEY }}
@@ -151,11 +149,9 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version-file: clients/cli/go.mod
-          cache-dependency-path: |
-            clients/cli/go.sum
-            runtime/go.sum
-            tools/go.sum
-          cache: ${{ github.event_name != 'push' && !inputs.release_build }} # zizmor: ignore[cache-poisoning] -- disabled on tag/release_build signing runs; read-only CI otherwise
+          # Kept disabled here: this repo is public while somewhere-net is private, and
+          # setup-go caches GOMODCACHE and GOCACHE into the base-branch cache readable by PRs.
+          cache: false
       - name: Download pinned private Go module
         env:
           SOMEWHERE_NET_READ_KEY: ${{ secrets.SOMEWHERE_NET_READ_KEY }}
@@ -470,11 +466,9 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version-file: clients/cli/go.mod
-          cache-dependency-path: |
-            clients/cli/go.sum
-            runtime/go.sum
-            tools/go.sum
-          cache: ${{ github.event_name != 'push' && !inputs.release_build }} # zizmor: ignore[cache-poisoning] -- disabled on tag/release_build signing runs; read-only CI otherwise
+          # Kept disabled here: this repo is public while somewhere-net is private, and
+          # setup-go caches GOMODCACHE and GOCACHE into the base-branch cache readable by PRs.
+          cache: false
       - name: Download pinned private Go module
         env:
           SOMEWHERE_NET_READ_KEY: ${{ secrets.SOMEWHERE_NET_READ_KEY }}
