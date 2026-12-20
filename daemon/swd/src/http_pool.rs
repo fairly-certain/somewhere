@@ -5,10 +5,11 @@ use std::collections::{HashMap, VecDeque};
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use hyper::body::Bytes;
 use hyper_util::rt::TokioIo;
+use sw_compute::{Clock as _, SystemClock};
 use tokio::net::UnixStream;
 
 /// Maximum idle HTTP/1.1 keep-alive connections cached per Unix socket path.
@@ -37,12 +38,8 @@ fn socket_id(socket: &Path) -> Option<SocketId> {
     })
 }
 
-fn monotonic_now() -> Instant {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "debt(time): monotonic idle TTL for Unix HTTP keep-alive pool"
-    )]
-    Instant::now()
+fn monotonic_now() -> Duration {
+    SystemClock.awake()
 }
 
 pub(super) fn is_idempotent_method(method: &str) -> bool {
@@ -61,7 +58,7 @@ pub(super) struct PooledConn {
     pub(super) sender: HttpSender,
     driver: tokio::task::AbortHandle,
     socket_id: Option<SocketId>,
-    idle_since: Instant,
+    idle_since: Duration,
 }
 
 impl Drop for PooledConn {
@@ -76,10 +73,10 @@ pub(super) fn conn_pool() -> &'static std::sync::Mutex<HashMap<PathBuf, VecDeque
     POOL.get_or_init(Default::default)
 }
 
-fn prune_stale(guard: &mut HashMap<PathBuf, VecDeque<PooledConn>>, now: Instant) {
+fn prune_stale(guard: &mut HashMap<PathBuf, VecDeque<PooledConn>>, now: Duration) {
     guard.retain(|_, queue| {
         queue.retain(|conn| {
-            !conn.sender.is_closed() && now.duration_since(conn.idle_since) < IDLE_TTL
+            !conn.sender.is_closed() && now.saturating_sub(conn.idle_since) < IDLE_TTL
         });
         !queue.is_empty()
     });
@@ -119,7 +116,7 @@ pub(super) fn checkout_conn(socket: &Path) -> Option<PooledConn> {
     let mut remove_key = false;
     if let Some(queue) = guard.get_mut(socket) {
         while let Some(conn) = queue.pop_back() {
-            let fresh = now.duration_since(conn.idle_since) < IDLE_TTL;
+            let fresh = now.saturating_sub(conn.idle_since) < IDLE_TTL;
             let same_socket = current_id.is_some() && conn.socket_id == current_id;
             if !same_socket {
                 // The socket path was removed or rebound to a different inode; drop all pooled

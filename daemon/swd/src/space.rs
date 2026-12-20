@@ -8,8 +8,9 @@ use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
+use sw_compute::{Clock as _, SystemClock};
 use sw_kernel::{Gauge, Volume};
 
 /// How long a `statvfs` headroom measurement is reused before calling the kernel again.
@@ -24,7 +25,7 @@ pub struct Statvfs;
 #[derive(Debug, Default)]
 struct CachedStatvfs {
     inner: Statvfs,
-    cache: Mutex<Option<(PathBuf, Instant, u64)>>,
+    cache: Mutex<Option<(PathBuf, Duration, u64)>>,
 }
 
 /// A count `statvfs` answers in its platform's width, as bytes.
@@ -49,16 +50,12 @@ impl Volume for Statvfs {
 
 impl Volume for CachedStatvfs {
     fn free(&self, path: &Path) -> io::Result<u64> {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "debt(time): monotonic 250ms TTL cache for statvfs headroom"
-        )]
-        let now = Instant::now();
+        let now = SystemClock.awake();
         {
             let guard = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some((cached_path, at, free)) = guard.as_ref()
                 && cached_path.as_path() == path
-                && now.duration_since(*at) < CACHE_TTL
+                && now.saturating_sub(*at) < CACHE_TTL
             {
                 return Ok(*free);
             }
