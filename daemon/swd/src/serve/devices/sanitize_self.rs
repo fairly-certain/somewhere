@@ -89,6 +89,83 @@ pub(crate) fn parse_optional_pifs_capabilities(
     }))
 }
 
+/// Applies optional v2 offer extension fields (`viewer_media_node_id`, `max_fps`,
+/// `pifs_capabilities`) to a JSON offer object, omitting absent values cleanly.
+pub(crate) fn apply_optional_offer_fields(
+    offer: &mut Value,
+    viewer_media_node_id: Option<&str>,
+    max_fps: Option<u32>,
+    pifs_capabilities: Option<ScreenPifsCapabilities>,
+) {
+    let Some(obj) = offer.as_object_mut() else {
+        return;
+    };
+    if let Some(media_node) = viewer_media_node_id {
+        obj.insert(
+            "viewer_media_node_id".to_owned(),
+            serde_json::json!(media_node),
+        );
+    }
+    if let Some(fps) = max_fps {
+        obj.insert("max_fps".to_owned(), serde_json::json!(fps));
+    }
+    match pifs_capabilities {
+        Some(caps) => {
+            obj.insert("pifs_capabilities".to_owned(), serde_json::json!(caps));
+        }
+        None => {
+            obj.remove("pifs_capabilities");
+        }
+    }
+}
+
+/// Fields for building a direct v2 `ScreenShareOffer` (client-owned viewer identity).
+#[derive(Debug)]
+pub(crate) struct DirectScreenOfferParams<'a> {
+    pub(crate) session_id: &'a str,
+    pub(crate) viewer_node_id: &'a str,
+    pub(crate) viewer_media_node_id: Option<&'a str>,
+    pub(crate) viewer_label: &'a str,
+    pub(crate) source_mode: &'a str,
+    pub(crate) pin_scheme: &'static str,
+    pub(crate) direction: &'static str,
+    pub(crate) permissions: &'static str,
+    pub(crate) allow_input: bool,
+    pub(crate) max_fps: Option<u32>,
+    pub(crate) pifs_capabilities: Option<ScreenPifsCapabilities>,
+    pub(crate) control_candidates: &'a [Value],
+    pub(crate) media_candidates: &'a [Value],
+    pub(crate) now_unix_s: u64,
+}
+
+/// Builds a v2 `ScreenShareOffer` and returns it with its fresh `session_binding_token`.
+pub(crate) fn build_direct_screen_offer(params: &DirectScreenOfferParams<'_>) -> (Value, String) {
+    let token = super::sanitize::generate_binding_token();
+    let mut offer = serde_json::json!({
+        "protocol_version": super::sanitize::SCREEN_PROTOCOL_VERSION,
+        "session_id": params.session_id,
+        "viewer_node_id": params.viewer_node_id,
+        "viewer_label": params.viewer_label,
+        "source_mode": params.source_mode,
+        "pin_scheme": params.pin_scheme,
+        "direction": params.direction,
+        "permissions": params.permissions,
+        "allow_input": params.allow_input,
+        "control_candidates": params.control_candidates,
+        "media_candidates": params.media_candidates,
+        "session_binding_token": token,
+        "expires_at_unix_s": params.now_unix_s.saturating_add(super::sanitize::SCREEN_OFFER_TTL_SECS),
+        "ttl_secs": super::sanitize::SCREEN_OFFER_TTL_SECS,
+    });
+    apply_optional_offer_fields(
+        &mut offer,
+        params.viewer_media_node_id,
+        params.max_fps,
+        params.pifs_capabilities,
+    );
+    (offer, token)
+}
+
 fn admit_self_candidates(raw: Vec<Cand>, allowed_ts: &[IpAddr], allow_loopback: bool) -> Vec<Cand> {
     let mut kept: Vec<Cand> = raw
         .into_iter()

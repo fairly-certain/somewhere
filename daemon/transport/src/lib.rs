@@ -30,6 +30,7 @@ pub mod client_devices;
 pub mod context;
 mod devices;
 mod devices_auth;
+mod devices_pifs;
 mod devices_replace;
 pub mod devices_seat;
 mod emulators;

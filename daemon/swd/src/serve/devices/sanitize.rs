@@ -497,59 +497,9 @@ pub(crate) fn sanitize_kvm_candidates(
 // Screen v2 offer / answer / grant
 // ---------------------------------------------------------------------------------------------
 
-pub(crate) use super::sanitize_self::normalize_max_fps;
-
-#[derive(Debug)]
-pub(crate) struct DirectScreenOfferParams<'a> {
-    pub(crate) session_id: &'a str,
-    pub(crate) viewer_node_id: &'a str,
-    pub(crate) viewer_media_node_id: Option<&'a str>,
-    pub(crate) viewer_label: &'a str,
-    pub(crate) source_mode: &'a str,
-    pub(crate) pin_scheme: &'static str,
-    pub(crate) direction: &'static str,
-    pub(crate) permissions: &'static str,
-    pub(crate) allow_input: bool,
-    /// Optional receiver display frame-rate ceiling (`1..=240`).
-    pub(crate) max_fps: Option<u32>,
-    /// Optional PIFS virtual filesystem capability flags negotiated for this screen session.
-    pub(crate) pifs_capabilities: Option<ScreenPifsCapabilities>,
-    /// Already-sanitized `[{ "addr", "kind" }]` entries (viewer listeners under `HostDialsViewer`).
-    pub(crate) control_candidates: &'a [Value],
-    pub(crate) media_candidates: &'a [Value],
-    pub(crate) now_unix_s: u64,
-}
-
-/// Builds a v2 `ScreenShareOffer` and returns it with its fresh `session_binding_token`.
-pub(crate) fn build_direct_screen_offer(params: &DirectScreenOfferParams<'_>) -> (Value, String) {
-    let token = generate_binding_token();
-    let mut offer = json!({
-        "protocol_version": SCREEN_PROTOCOL_VERSION,
-        "session_id": params.session_id,
-        "viewer_node_id": params.viewer_node_id,
-        "viewer_label": params.viewer_label,
-        "source_mode": params.source_mode,
-        "pin_scheme": params.pin_scheme,
-        "direction": params.direction,
-        "permissions": params.permissions,
-        "allow_input": params.allow_input,
-        "control_candidates": params.control_candidates,
-        "media_candidates": params.media_candidates,
-        "session_binding_token": token,
-        "expires_at_unix_s": params.now_unix_s.saturating_add(SCREEN_OFFER_TTL_SECS),
-        "ttl_secs": SCREEN_OFFER_TTL_SECS,
-    });
-    if let (Some(media_node), Some(obj)) = (params.viewer_media_node_id, offer.as_object_mut()) {
-        obj.insert("viewer_media_node_id".to_owned(), json!(media_node));
-    }
-    if let (Some(max_fps), Some(obj)) = (params.max_fps, offer.as_object_mut()) {
-        obj.insert("max_fps".to_owned(), json!(max_fps));
-    }
-    if let (Some(pifs_caps), Some(obj)) = (params.pifs_capabilities, offer.as_object_mut()) {
-        obj.insert("pifs_capabilities".to_owned(), json!(pifs_caps));
-    }
-    (offer, token)
-}
+pub(crate) use super::sanitize_self::{
+    DirectScreenOfferParams, build_direct_screen_offer, normalize_max_fps,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ValidatedScreenOffer {
@@ -589,24 +539,19 @@ pub(crate) fn validate_screen_offer(
     let iroh = super::seat_iroh::sanitize_iroh_field(offer)?;
     let dials = direction == HOST_DIALS_VIEWER && iroh.is_none();
     sanitize_seat_candidates(offer, peer, verified_ts_ips, dials)?;
-    if pifs_capabilities.is_none()
-        && let Some(obj) = offer.as_object_mut()
-    {
-        obj.remove("pifs_capabilities");
-    }
+    super::sanitize_self::apply_optional_offer_fields(
+        offer,
+        viewer_media_node_id.as_deref(),
+        max_fps,
+        pifs_capabilities,
+    );
     put(
         offer,
         vec![
             ("viewer_node_id", Some(json!(viewer_node_id))),
-            (
-                "viewer_media_node_id",
-                viewer_media_node_id.as_ref().map(|m| json!(m)),
-            ),
             ("pin_scheme", Some(json!(pin_scheme))),
             ("direction", Some(json!(direction))),
             ("permissions", Some(json!(permissions))),
-            ("max_fps", max_fps.map(|f| json!(f))),
-            ("pifs_capabilities", pifs_capabilities.map(|c| json!(c))),
             ("session_binding_token", Some(json!(token))),
         ],
     )?;
