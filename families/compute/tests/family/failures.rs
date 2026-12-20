@@ -437,6 +437,19 @@ async fn every_failure_and_receipt_is_the_table() {
     seen.1.push(json!({"case": "release, settled", "result": {"output": result.output, "summary": result.summary, "error": result.error}}));
     seen.got("release, already released", release, no, held.clone())
         .await;
+    // Wait for the release-triggered recurring providers.observe.v1 read to fold generation 2
+    // so the subsequent direct observe deterministically sees an unchanged snapshot.
+    until(
+        d,
+        "the providers View folds the released generation",
+        || async {
+            rows(d, "providers")
+                .await
+                .iter()
+                .any(|r| r["instance"] == "local" && r["capacity"]["generation"] == 2)
+        },
+    )
+    .await;
     seen.got("observe, after a release", observe, no, json!({}))
         .await;
 
