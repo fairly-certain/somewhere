@@ -10,9 +10,8 @@ use sw_compute::{
     MAX_CAS_CHUNK_BYTES, OperationContext, ProviderError, ProviderRefusal, TransferFuture,
     WorkspaceFsReply, reason, transfer,
 };
-use sw_guest_protocol::b64;
 use sw_guest_protocol::wire::{
-    CasApplyFile, CasApplyReq, CasDeleteEntry, CasManifestReq, CasMissingReq, CasPutReq,
+    CasApplyFile, CasApplyReq, CasDeleteEntry, CasManifestReq, CasMissingReq,
 };
 
 use crate::workspace_fs::{FirecrackerFs, Outcome};
@@ -168,14 +167,18 @@ impl GuestCas for FirecrackerGuestCas {
                 .resource(&request.machine)
                 .into());
             }
-            let wire = CasPutReq {
-                root: request.root,
-                digest: request.digest,
-                data_b64: b64::encode(&request.data),
-            };
+            let root = request.root;
+            let digest = request.digest;
+            let data = request.data;
             match self
                 .fs
-                .over_v2(&request.machine, wire, CAS_CALL_TIMEOUT, true)
+                .over_v2_fn(
+                    &request.machine,
+                    "cas.put",
+                    CAS_CALL_TIMEOUT,
+                    true,
+                    move |client, wait| client.cas_put(&root, &digest, &data, Some(wait)),
+                )
                 .await?
             {
                 WorkspaceFsReply::NotRunning(state) => Ok(FileTransferReply::NotRunning(state)),

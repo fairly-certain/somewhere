@@ -16,11 +16,14 @@ use std::os::unix::net::UnixStream;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 use sw_guest_protocol::jsonw::DecodeError;
-use sw_guest_protocol::v2::{self, Assembler, CALL, CANCEL, FAILURE, Failure, MAX_MESSAGE, RESULT};
+use sw_guest_protocol::v2::{
+    self, Assembler, CALL, CALL_BIN, CANCEL, FAILURE, Failure, MAX_MESSAGE, RESULT, RESULT_BIN,
+};
 use sw_guest_protocol::wire::{
-    CasApplyReq, CasManifestReq, CasMissingReq, CasPutReq, ExecRequest, ListRequest, PatchRequest,
-    Problem, ReadRequest, SearchRequest, StatRequest, TransferAbortReq, TransferCommitReq,
-    TransferReadReq, TransferStageWriteReq, TransferStatReq, Wire,
+    CasApplyReq, CasManifestReq, CasMissingReq, CasPutBinMeta, CasPutReq, ExecRequest, ListRequest,
+    PatchRequest, Problem, ReadRequest, SearchRequest, StatRequest, TransferAbortReq,
+    TransferCommitReq, TransferReadReq, TransferStageWriteBinMeta, TransferStageWriteReq,
+    TransferStatReq, Wire,
 };
 
 pub(crate) const MAX_CONCURRENT: usize = 16;
@@ -180,6 +183,7 @@ impl Outbox {
 
 struct Job {
     stream: u32,
+    kind: u8,
     data: Vec<u8>,
     cancel: Arc<Cancel>,
     bytes: usize,
@@ -330,7 +334,7 @@ fn worker_loop(shared: &Arc<Shared>) {
         let Some(job) = job else {
             break;
         };
-        shared.answer(job.stream, &job.data, &job.cancel);
+        shared.answer(job.stream, job.kind, &job.data, &job.cancel);
         shared.slots.release(job.bytes);
     }
 }
@@ -458,7 +462,7 @@ impl Shared {
     }
 
     /// Runs one admitted call on its own thread's turn and replies.
-    fn answer(&self, stream: u32, data: &[u8], cancel: &Cancel) {
+    fn answer(&self, stream: u32, kind: u8, data: &[u8], cancel: &Cancel) {
         let reply = if cancel.cancelled() {
             Err(Problem::new(
                 "cancelled",
@@ -466,13 +470,13 @@ impl Shared {
             ))
         } else {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                dispatch(&self.login, data, cancel)
+                dispatch_with_kind(&self.login, kind, data, cancel)
             }))
             .unwrap_or_else(|_| Err(Problem::new("internal", "the worker failed this call")))
         };
         self.forget(stream);
         match reply {
-            Ok(result) => self.send(stream, RESULT, &result),
+            Ok((reply_kind, result)) => self.send(stream, reply_kind, &result),
             Err(problem) => self.send(
                 stream,
                 FAILURE,
@@ -550,7 +554,7 @@ fn serve_with_options(
                 Err(_) => break,
             };
             match kind {
-                CALL => start(&shared, stream, data),
+                CALL | CALL_BIN => start(&shared, stream, kind, data),
                 CANCEL => {
                     let call = shared
                         .calls
@@ -570,7 +574,7 @@ fn serve_with_options(
     });
 }
 
-fn start(shared: &Arc<Shared>, stream: u32, data: Vec<u8>) {
+fn start(shared: &Arc<Shared>, stream: u32, kind: u8, data: Vec<u8>) {
     let bytes = data.len();
     if !shared.slots.admit(bytes) {
         let busy = Failure::new("busy", "the worker holds too many calls; retry later");
@@ -584,6 +588,7 @@ fn start(shared: &Arc<Shared>, stream: u32, data: Vec<u8>) {
         .insert(stream, Arc::clone(&cancel));
     let job = Job {
         stream,
+        kind,
         data,
         cancel,
         bytes,
@@ -603,11 +608,61 @@ fn params<T: Wire>(value: sw_guest_protocol::json::Value) -> Result<T, Problem> 
     T::decode(value).map_err(|DecodeError(message)| Problem::new("invalid_params", message))
 }
 
-/// Runs one call: its JSON result, or why it failed as a whole.
+/// Runs one JSON [`CALL`]: its JSON result, or why it failed as a whole.
+#[cfg(test)]
 pub(crate) fn dispatch(login: &Login, data: &[u8], cancel: &Cancel) -> Result<Vec<u8>, Problem> {
-    let call = v2::decode_call(data).map_err(|e| Problem::new("invalid_call", e.0))?;
+    dispatch_with_kind(login, CALL, data, cancel).map(|(_, body)| body)
+}
+
+/// Runs one call (`CALL` or `CALL_BIN`): its reply frame kind and bytes, or why it failed.
+pub(crate) fn dispatch_with_kind(
+    login: &Login,
+    kind: u8,
+    data: &[u8],
+    cancel: &Cancel,
+) -> Result<(u8, Vec<u8>), Problem> {
     let home = login.home.as_str();
-    match call.method.as_str() {
+    if kind == CALL_BIN {
+        let (call, raw) =
+            v2::decode_binary_call(data).map_err(|e| Problem::new("invalid_call", e.0))?;
+        return match call.method.as_str() {
+            "cas.put" => {
+                let meta = params::<CasPutBinMeta>(call.params)?;
+                fs_cas::put_bytes(home, &meta.root, &meta.digest, raw).map(|r| (RESULT, r.encode()))
+            }
+            "transfer.stage_write" => {
+                let meta = params::<TransferStageWriteBinMeta>(call.params)?;
+                fs_transfer::stage_write_bytes(
+                    home,
+                    &meta.root,
+                    &meta.path,
+                    &meta.stage_id,
+                    meta.offset,
+                    raw,
+                )
+                .map(|r| (RESULT, r.encode()))
+            }
+            "transfer.read" => {
+                if !raw.is_empty() {
+                    return Err(Problem::new(
+                        "invalid_params",
+                        "transfer.read does not accept a request binary payload",
+                    ));
+                }
+                let req = params::<TransferReadReq>(call.params)?;
+                let (meta, bytes) = fs_transfer::read_bytes(home, &req)?;
+                let envelope = v2::encode_binary_envelope(&meta.encode(), &bytes)
+                    .map_err(|e| Problem::new("reply_too_large", e.to_string()))?;
+                Ok((RESULT_BIN, envelope))
+            }
+            other => Err(Problem::new(
+                "unknown_method",
+                format!("the worker does not serve binary {other:?}"),
+            )),
+        };
+    }
+    let call = v2::decode_call(data).map_err(|e| Problem::new("invalid_call", e.0))?;
+    let body = match call.method.as_str() {
         "fs.read" => {
             fs_read::handle(home, &params::<ReadRequest>(call.params)?).map(|r| r.encode())
         }
@@ -653,7 +708,8 @@ pub(crate) fn dispatch(login: &Login, data: &[u8], cancel: &Cancel) -> Result<Ve
             "unknown_method",
             format!("the worker does not serve {other:?}"),
         )),
-    }
+    }?;
+    Ok((RESULT, body))
 }
 
 #[cfg(test)]
@@ -732,7 +788,7 @@ mod tests {
         let cancel = Cancel::default();
         cancel.cancel();
         let call = v2::encode_call("exec.warm", "", br#"{"argv":["touch","/tmp/x"]}"#);
-        shared.answer(3, &call, &cancel);
+        shared.answer(3, CALL, &call, &cancel);
         let (stream, kind, data) = reply(&mut theirs);
         assert_eq!((stream, kind), (3, FAILURE));
         assert_eq!(Failure::decode(&data).code, "cancelled");
@@ -757,7 +813,7 @@ mod tests {
         for _ in 0..MAX_ADMITTED {
             assert!(shared.slots.admit(0));
         }
-        start(shared, 9, v2::encode_call("fs.read", "", b"{}"));
+        start(shared, 9, CALL, v2::encode_call("fs.read", "", b"{}"));
         let (stream, kind, data) = reply(&mut theirs);
         assert_eq!((stream, kind), (9, FAILURE));
         assert_eq!(Failure::decode(&data).code, "busy");
@@ -931,7 +987,7 @@ mod tests {
             .unwrap();
         let msg = v2::encode_call("fs.stat", "", br#"{"root":"","path":"."}"#);
         for stream in 1..=32u32 {
-            start(shared, stream, msg.clone());
+            start(shared, stream, CALL, msg.clone());
         }
         for _ in 1..=32u32 {
             let (_, _, _) = reply(&mut theirs);

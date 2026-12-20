@@ -17,7 +17,7 @@ use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
-use sw_guest_protocol::v2::{self, CANCEL, FAILURE, Failure, RESULT};
+use sw_guest_protocol::v2::{self, CANCEL, FAILURE, Failure, RESULT, RESULT_BIN};
 
 /// How long one frame write to a workspace worker may block before the worker is treated as
 /// wedged and closed.
@@ -208,6 +208,7 @@ impl Worker {
         &self,
         sink: Arc<dyn Sink>,
         stream: u32,
+        kind: u8,
         message: &[u8],
     ) -> Result<u32, Failure> {
         let ours = {
@@ -219,7 +220,7 @@ impl Worker {
             routes.insert(ours, Route { sink, stream });
             ours
         };
-        if let Err(e) = self.send(ours, v2::CALL, message) {
+        if let Err(e) = self.send(ours, kind, message) {
             self.routes().remove(&ours);
             self.dead.store(true, Ordering::SeqCst);
             let _ = self
@@ -247,7 +248,7 @@ impl Worker {
     /// Forwards the worker's frames to their sessions until it exits.
     fn relay(self: Arc<Self>, mut reader: UnixStream, mut child: std::process::Child, user: &str) {
         while let Ok((header, data)) = v2::read_frame(&mut reader) {
-            let last = !header.more() && matches!(header.base(), RESULT | FAILURE);
+            let last = !header.more() && matches!(header.base(), RESULT | RESULT_BIN | FAILURE);
             let route = if last {
                 self.routes().remove(&header.stream)
             } else {

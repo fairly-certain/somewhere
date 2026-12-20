@@ -10,8 +10,9 @@
 //! `u32` stream ID, a kind byte and a big-endian `u32` payload length (at most 64 KiB), then the
 //! payload. A message longer than one frame is sent as frames whose kind carries [`MORE`],
 //! ended by one without it; frames of different streams may interleave. The client picks a
-//! fresh non-zero stream ID per call, sends one [`CALL`] message and receives exactly one
-//! [`RESULT`] or [`FAILURE`] message on that stream. [`CANCEL`] asks the guest to abandon a call.
+//! fresh non-zero stream ID per call, sends one [`CALL`] or [`CALL_BIN`] message and receives
+//! exactly one [`RESULT`], [`RESULT_BIN`] or [`FAILURE`] message on that stream. [`CANCEL`] asks
+//! the guest to abandon a call.
 
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
@@ -34,14 +35,24 @@ const SWEEP_FRAMES: u64 = 1 << 12;
 
 /// Client to guest: a call's JSON envelope ([`Call`]).
 pub const CALL: u8 = 1;
+/// Client to guest: a binary call envelope (`u32_be meta_len | utf8_json_meta | raw_bytes`).
+pub const CALL_BIN: u8 = 2;
 /// Guest to client: a call failed as a whole; JSON [`Failure`].
 pub const FAILURE: u8 = 8;
 /// Guest to client: a call's JSON result.
 pub const RESULT: u8 = 12;
 /// Client to guest: abandon the call; the payload is empty.
 pub const CANCEL: u8 = 13;
+/// Guest to client: a binary call result (`u32_be meta_len | utf8_json_meta | raw_bytes`).
+pub const RESULT_BIN: u8 = 14;
 /// Set on every frame of a message but its last.
 pub const MORE: u8 = 0x80;
+/// Size of the big-endian `u32` metadata length prefix in [`CALL_BIN`] and [`RESULT_BIN`].
+pub const BIN_META_LEN_BYTES: usize = 4;
+
+/// Capability negotiated in `READY` for binary payload frames (`CALL_BIN` / `RESULT_BIN`) on
+/// `cas.put`, `transfer.stage_write`, and `transfer.read`.
+pub const CAP_FS_BINARY_V1: &str = "fs.binary.v1"; // ast-grep-ignore: no-capability-literal-rust -- home(names): guest control protocol v2 wire capability, not a kernel verb
 
 /// The v1 request method that opens a v2 session.
 pub const SESSION_METHOD: &str = "session";
@@ -86,6 +97,7 @@ pub const CAPABILITIES: &[&str] = &[
     "cas.missing",
     "cas.put",
     "cas.apply",
+    CAP_FS_BINARY_V1,
 ];
 
 /// One multiplexed frame header.
@@ -355,6 +367,85 @@ pub fn peek_call_method_and_user(data: &[u8]) -> Result<(String, String), Decode
     Ok((method, user))
 }
 
+/// Encodes a binary payload envelope: `u32_be meta_len | meta | raw`.
+///
+/// Enforces [`MAX_MESSAGE`] with checked arithmetic so callers never overflow or allocate an
+/// oversized message.
+pub fn encode_binary_envelope(meta: &[u8], raw: &[u8]) -> io::Result<Vec<u8>> {
+    let meta_len = u32::try_from(meta.len()).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "guest control v2 binary metadata exceeds u32 limit",
+        )
+    })?;
+    let total = BIN_META_LEN_BYTES
+        .checked_add(meta.len())
+        .and_then(|n| n.checked_add(raw.len()))
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "guest control v2 binary message length overflow",
+            )
+        })?;
+    if total > MAX_MESSAGE {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "guest control v2 message exceeds the size limit",
+        ));
+    }
+    let mut out = Vec::with_capacity(total);
+    out.extend_from_slice(&meta_len.to_be_bytes());
+    out.extend_from_slice(meta);
+    out.extend_from_slice(raw);
+    Ok(out)
+}
+
+/// Splits a binary payload envelope into `(meta, raw)` without copying.
+pub fn split_binary_envelope(data: &[u8]) -> Result<(&[u8], &[u8]), DecodeError> {
+    if data.len() > MAX_MESSAGE {
+        return Err(DecodeError(
+            "guest control v2 binary message exceeds the size limit".into(),
+        ));
+    }
+    if data.len() < BIN_META_LEN_BYTES {
+        return Err(DecodeError(
+            "guest control v2 binary payload truncated before meta_len".into(),
+        ));
+    }
+    let meta_len = u32::from_be_bytes([data[0], data[1], data[2], data[3]]) as usize;
+    let rest = &data[BIN_META_LEN_BYTES..];
+    if meta_len > rest.len() {
+        return Err(DecodeError(
+            "guest control v2 binary meta_len exceeds payload length".into(),
+        ));
+    }
+    Ok((&rest[..meta_len], &rest[meta_len..]))
+}
+
+/// Encodes a [`CALL_BIN`] message containing a JSON [`Call`] envelope and raw trailing bytes.
+pub fn encode_binary_call(
+    method: &str,
+    user: &str,
+    params: &[u8],
+    raw: &[u8],
+) -> io::Result<Vec<u8>> {
+    let meta = encode_call(method, user, params);
+    encode_binary_envelope(&meta, raw)
+}
+
+/// Decodes a [`CALL_BIN`] message into its JSON [`Call`] envelope and borrowed raw bytes.
+pub fn decode_binary_call(data: &[u8]) -> Result<(Call, &[u8]), DecodeError> {
+    let (meta, raw) = split_binary_envelope(data)?;
+    Ok((decode_call(meta)?, raw))
+}
+
+/// Extracts `(method, user)` from a [`CALL_BIN`] envelope without parsing `"params"` or reading
+/// the raw trailing bytes.
+pub fn peek_binary_call_method_and_user(data: &[u8]) -> Result<(String, String), DecodeError> {
+    let (meta, _raw) = split_binary_envelope(data)?;
+    peek_call_method_and_user(meta)
+}
+
 /// A whole call's failure: a stable machine code and a human message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Failure {
@@ -616,5 +707,60 @@ mod tests {
         };
         assert!(peek_call_method_and_user(&deep(9_999)).is_ok());
         assert!(peek_call_method_and_user(&deep(10_000)).is_err());
+    }
+
+    #[test]
+    fn binary_envelope_round_trips_and_enforces_bounds() {
+        assert!(CAPABILITIES.contains(&CAP_FS_BINARY_V1));
+        assert!(!WORKER_CAPABILITIES.contains(&CAP_FS_BINARY_V1));
+
+        // Round-trip with non-empty raw bytes including NUL and 0xFF.
+        let raw = vec![0u8, 1, 2, 0x7f, 0x80, 0xfe, 0xff];
+        let wire = encode_binary_call("cas.put", "dev", br#"{"root":"r","digest":"d"}"#, &raw)
+            .expect("valid binary call");
+        assert_eq!(
+            peek_binary_call_method_and_user(&wire).unwrap(),
+            ("cas.put".into(), "dev".into())
+        );
+        let (call, decoded_raw) = decode_binary_call(&wire).unwrap();
+        assert_eq!(call.method, "cas.put");
+        assert_eq!(call.user, "dev");
+        assert_eq!(decoded_raw, raw.as_slice());
+
+        // Empty raw payload round-trips cleanly.
+        let empty = encode_binary_call("transfer.read", "", br#"{"root":""}"#, &[]).unwrap();
+        let (empty_call, empty_raw) = decode_binary_call(&empty).unwrap();
+        assert_eq!(empty_call.method, "transfer.read");
+        assert!(empty_raw.is_empty());
+
+        // Truncated meta_len rejected for 0..BIN_META_LEN_BYTES.
+        for len in 0..BIN_META_LEN_BYTES {
+            assert!(split_binary_envelope(&vec![0u8; len]).is_err());
+        }
+
+        // meta_len > payload rejected (including u32::MAX).
+        let mut over_meta = vec![0u8; BIN_META_LEN_BYTES + 2];
+        over_meta[..4].copy_from_slice(&3u32.to_be_bytes());
+        assert!(split_binary_envelope(&over_meta).is_err());
+
+        let mut max_meta = vec![0u8; BIN_META_LEN_BYTES + 16];
+        max_meta[..4].copy_from_slice(&u32::MAX.to_be_bytes());
+        assert!(split_binary_envelope(&max_meta).is_err());
+
+        // Oversized payload > MAX_MESSAGE rejected on both encode and split.
+        let too_big_meta = vec![b'x'; MAX_MESSAGE];
+        assert!(encode_binary_envelope(&too_big_meta, b"a").is_err());
+        assert!(encode_binary_envelope(b"{}", &too_big_meta).is_err());
+        let mut oversized = vec![0u8; MAX_MESSAGE + 1];
+        oversized[..4].copy_from_slice(&0u32.to_be_bytes());
+        assert!(split_binary_envelope(&oversized).is_err());
+
+        // Exact MAX_MESSAGE boundary succeeds.
+        let exact_raw = vec![b'z'; MAX_MESSAGE - BIN_META_LEN_BYTES - 2];
+        let exact = encode_binary_envelope(b"{}", &exact_raw).unwrap();
+        assert_eq!(exact.len(), MAX_MESSAGE);
+        let (meta, body) = split_binary_envelope(&exact).unwrap();
+        assert_eq!(meta, b"{}");
+        assert_eq!(body.len(), exact_raw.len());
     }
 }

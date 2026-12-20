@@ -18,7 +18,7 @@ use sw_compute::{
     ExecutorFsFallback, MachineState, OperationContext, ProviderError, ProviderRefusal,
     WorkspaceFs, WorkspaceFsReply, reason,
 };
-use sw_guest_protocol::mux::CallError;
+use sw_guest_protocol::mux::{CallError, MuxClient};
 use sw_guest_protocol::wire::Method;
 
 use crate::client::RuntimeError;
@@ -122,17 +122,18 @@ enum InvokeResult<T> {
     Lost(CallError),
 }
 
-fn invoke_on_lease<M: Method>(
+fn invoke_fn_on_lease<R>(
     lease: &crate::pool::SessionLease,
+    method: &'static str,
     name: &str,
-    request: &M,
     timeout: Duration,
     left: Duration,
-) -> Result<InvokeResult<M::Reply>, ProviderError> {
-    if !lease.client().supports(M::NAME) {
+    call: impl FnOnce(&MuxClient, Duration) -> Result<R, CallError>,
+) -> Result<InvokeResult<R>, ProviderError> {
+    if !lease.client().supports(method) {
         return Ok(InvokeResult::Outcome(Outcome::Fallback));
     }
-    match lease.client().invoke(request, Some(left)) {
+    match call(lease.client(), left) {
         Ok(reply) => Ok(InvokeResult::Outcome(Outcome::Reply(reply))),
         Err(CallError::Unsupported(_)) => Ok(InvokeResult::Outcome(Outcome::Fallback)),
         Err(CallError::Failure(f)) if f.code == "unknown_method" => {
@@ -144,11 +145,11 @@ fn invoke_on_lease<M: Method>(
         })),
         Err(CallError::Timeout) => Err(ProviderError::Failed {
             reason: reason::SW_PROVIDER_TIMEOUT,
-            message: format!("{} in {name} timed out after {timeout:?}", M::NAME),
+            message: format!("{method} in {name} timed out after {timeout:?}"),
         }),
         Err(CallError::Decode(e)) => Err(ProviderError::Failed {
             reason: reason::SW_PROVIDER_READ_FAILED,
-            message: format!("{} in {name}: {e}", M::NAME),
+            message: format!("{method} in {name}: {e}"),
         }),
         Err(lost @ (CallError::Closed(_) | CallError::Io(_))) => Ok(InvokeResult::Lost(lost)),
     }
@@ -158,6 +159,12 @@ fn invoke_on_lease<M: Method>(
 /// connection is evicted; an idempotent call is then sent once more on a new session within the
 /// caller's remaining deadline. Fallback is restricted strictly to confirmed v1-only guests or
 /// unsupported methods; transient transport or launch-change failures always surface as errors.
+#[derive(Clone, Copy)]
+struct CallBudget {
+    timeout: Duration,
+    deadline: jiff::Timestamp,
+}
+
 #[cfg(test)]
 pub(crate) fn exchange<M: Method>(
     pool: &Arc<MuxPool>,
@@ -166,40 +173,44 @@ pub(crate) fn exchange<M: Method>(
     timeout: Duration,
     idempotent: bool,
 ) -> Result<Outcome<M::Reply>, ProviderError> {
-    exchange_attempts(
-        pool,
-        target,
-        request,
-        timeout,
-        idempotent,
-        if idempotent { 2 } else { 1 },
-    )
-}
-
-fn exchange_attempts<M: Method>(
-    pool: &Arc<MuxPool>,
-    target: &Target,
-    request: &M,
-    timeout: Duration,
-    idempotent: bool,
-    max_attempts: usize,
-) -> Result<Outcome<M::Reply>, ProviderError> {
-    let name = &target.name;
     let span = jiff::SignedDuration::try_from(timeout).unwrap_or(jiff::SignedDuration::MAX);
     let deadline = pool
         .clock()
         .now()
         .checked_add(span)
         .unwrap_or(jiff::Timestamp::MAX);
+    exchange_attempts_fn(
+        pool,
+        target,
+        M::NAME,
+        CallBudget { timeout, deadline },
+        idempotent,
+        if idempotent { 2 } else { 1 },
+        |client, wait| client.invoke(request, Some(wait)),
+    )
+}
+
+fn exchange_attempts_fn<R>(
+    pool: &Arc<MuxPool>,
+    target: &Target,
+    method: &'static str,
+    budget: CallBudget,
+    idempotent: bool,
+    max_attempts: usize,
+    mut call: impl FnMut(&MuxClient, Duration) -> Result<R, CallError>,
+) -> Result<Outcome<R>, ProviderError> {
+    let CallBudget { timeout, deadline } = budget;
+    let name = &target.name;
     for attempt in 0..max_attempts {
-        let left = remaining(pool.clock().as_ref(), deadline, M::NAME, name, timeout)?;
+        let left = remaining(pool.clock().as_ref(), deadline, method, name, timeout)?;
         let lease = match pool.lease(&target.key, &target.user, left) {
             Ok(Lease::V2(lease)) => lease,
             Ok(Lease::V1Only) => return Ok(Outcome::Fallback),
-            Err(error) => return Err(map_pool_error(M::NAME, name, timeout, error)),
+            Err(error) => return Err(map_pool_error(method, name, timeout, error)),
         };
-        let left = remaining(pool.clock().as_ref(), deadline, M::NAME, name, timeout)?;
-        let lost = match invoke_on_lease(&lease, name, request, timeout, left)? {
+        let left = remaining(pool.clock().as_ref(), deadline, method, name, timeout)?;
+        let lost = match invoke_fn_on_lease(&lease, method, name, timeout, left, |c, w| call(c, w))?
+        {
             InvokeResult::Outcome(outcome) => return Ok(outcome),
             InvokeResult::Lost(lost) => lost,
         };
@@ -209,21 +220,20 @@ fn exchange_attempts<M: Method>(
             return Err(ProviderError::Failed {
                 reason: reason::SW_PROVIDER_FAILED,
                 message: format!(
-                    "the session to {name} ended during {} ({lost}); it may have run, so read the workspace before sending it again",
-                    M::NAME
+                    "the session to {name} ended during {method} ({lost}); it may have run, so read the workspace before sending it again"
                 ),
             });
         }
         if attempt + 1 == max_attempts {
             return Err(ProviderError::Failed {
                 reason: reason::SW_PROVIDER_READ_FAILED,
-                message: format!("{} in {name}: {lost}", M::NAME),
+                message: format!("{method} in {name}: {lost}"),
             });
         }
     }
     Err(ProviderError::Failed {
         reason: reason::SW_PROVIDER_READ_FAILED,
-        message: format!("{} in {name}: session retries exhausted", M::NAME),
+        message: format!("{method} in {name}: session retries exhausted"),
     })
 }
 
@@ -306,13 +316,35 @@ impl FirecrackerFs {
     pub(crate) async fn over_v2<M>(
         &self,
         machine: &str,
-        mut request: M,
+        request: M,
         timeout: Duration,
         idempotent: bool,
     ) -> Result<WorkspaceFsReply<Outcome<M::Reply>>, ProviderError>
     where
         M: Method + Send + 'static,
         M::Reply: Send + 'static,
+    {
+        self.over_v2_fn(
+            machine,
+            M::NAME,
+            timeout,
+            idempotent,
+            move |client, wait| client.invoke(&request, Some(wait)),
+        )
+        .await
+    }
+
+    pub(crate) async fn over_v2_fn<R, F>(
+        &self,
+        machine: &str,
+        method: &'static str,
+        timeout: Duration,
+        idempotent: bool,
+        mut call: F,
+    ) -> Result<WorkspaceFsReply<Outcome<R>>, ProviderError>
+    where
+        R: Send + 'static,
+        F: FnMut(&MuxClient, Duration) -> Result<R, CallError> + Send + 'static,
     {
         let pool = Arc::clone(self.pool());
         let span = jiff::SignedDuration::try_from(timeout).unwrap_or(jiff::SignedDuration::MAX);
@@ -321,34 +353,36 @@ impl FirecrackerFs {
             .now()
             .checked_add(span)
             .unwrap_or(jiff::Timestamp::MAX);
-        let mut remaining_timeout = timeout;
         let mut max_attempts = if idempotent { 2 } else { 1 };
         if let Some(target) = self.cached_target(machine) {
             match pool.try_lease_warm_for(&target.key) {
                 Err(error) => {
                     self.invalidate_target(machine);
-                    return Err(map_pool_error(M::NAME, machine, timeout, error));
+                    return Err(map_pool_error(method, machine, timeout, error));
                 }
                 Ok(Some(lease)) => {
                     let left =
-                        remaining(pool.clock().as_ref(), deadline, M::NAME, machine, timeout)?;
+                        remaining(pool.clock().as_ref(), deadline, method, machine, timeout)?;
                     let name = target.name.clone();
                     let pool_for_call = Arc::clone(&pool);
                     let id_for_call = target.key.machine_id.clone();
                     let (result, returned) = blocking("fc-guest-v2", move || {
-                        let res = invoke_on_lease(&lease, &name, &request, timeout, left);
+                        let res =
+                            invoke_fn_on_lease(&lease, method, &name, timeout, left, |c, w| {
+                                call(c, w)
+                            });
                         if matches!(res, Ok(InvokeResult::Lost(_))) {
                             pool_for_call.evict_session(&id_for_call, lease.client());
                         }
                         drop(lease);
-                        (res, request)
+                        (res, call)
                     })
                     .await
                     .map_err(|err| {
                         self.invalidate_target(machine);
                         err.into_provider_error()
                     })?;
-                    request = returned;
+                    call = returned;
                     match result {
                         Ok(InvokeResult::Outcome(outcome)) => {
                             if matches!(outcome, Outcome::Fallback) || !pool.is_live(&target.key) {
@@ -362,15 +396,14 @@ impl FirecrackerFs {
                                 return Err(ProviderError::Failed {
                                     reason: reason::SW_PROVIDER_FAILED,
                                     message: format!(
-                                        "the session to {machine} ended during {} ({lost}); it may have run, so read the workspace before sending it again",
-                                        M::NAME
+                                        "the session to {machine} ended during {method} ({lost}); it may have run, so read the workspace before sending it again"
                                     ),
                                 });
                             }
-                            remaining_timeout = remaining(
+                            let _ = remaining(
                                 pool.clock().as_ref(),
                                 deadline,
-                                M::NAME,
+                                method,
                                 machine,
                                 timeout,
                             )?;
@@ -396,13 +429,14 @@ impl FirecrackerFs {
         let target_for_call = target.clone();
         let pool_for_call = Arc::clone(&pool);
         let outcome = blocking("fc-guest-v2", move || {
-            exchange_attempts(
+            exchange_attempts_fn(
                 &pool_for_call,
                 &target_for_call,
-                &request,
-                remaining_timeout,
+                method,
+                CallBudget { timeout, deadline },
                 idempotent,
                 max_attempts,
+                call,
             )
         })
         .await

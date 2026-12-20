@@ -920,6 +920,7 @@ fn v2_session_relays_all_transfer_and_cas_methods_end_to_end() {
         "cas.missing",
         "cas.put",
         "cas.apply",
+        v2::CAP_FS_BINARY_V1,
     ] {
         assert!(client.supports(cap), "READY must advertise {cap}");
     }
@@ -1100,5 +1101,446 @@ fn v2_session_relays_all_transfer_and_cas_methods_end_to_end() {
     assert_eq!(
         std::fs::read(agent.base.join("work/cas/new.txt")).unwrap(),
         cas_data.as_slice()
+    );
+}
+
+struct CountingRead<R> {
+    inner: R,
+    bytes: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl<R: std::io::Read> std::io::Read for CountingRead<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.bytes
+            .fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+        Ok(n)
+    }
+}
+
+struct CountingWrite<W> {
+    inner: W,
+    bytes: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl<W: std::io::Write> std::io::Write for CountingWrite<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.bytes
+            .fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+fn connect_counting(
+    socket: &Path,
+    user: &str,
+    allow_binary: bool,
+) -> (
+    MuxClient,
+    Arc<std::sync::atomic::AtomicU64>,
+    Arc<std::sync::atomic::AtomicU64>,
+) {
+    let mut stream = UnixStream::connect(socket).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    stream
+        .set_write_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let mut reader = stream.try_clone().unwrap();
+    let mut ready = MuxClient::handshake(
+        &mut reader,
+        &mut stream,
+        &MuxClient::session_request(user, ""),
+    )
+    .unwrap();
+    if !allow_binary {
+        ready.capabilities.retain(|c| c != v2::CAP_FS_BINARY_V1);
+    }
+    stream.set_read_timeout(None).unwrap();
+    stream
+        .set_write_timeout(Some(Duration::from_secs(30)))
+        .unwrap();
+    let closer = stream.try_clone().unwrap();
+    let rx = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let tx = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let client = MuxClient::from_parts(
+        CountingRead {
+            inner: reader,
+            bytes: Arc::clone(&rx),
+        },
+        CountingWrite {
+            inner: stream,
+            bytes: Arc::clone(&tx),
+        },
+        ready,
+        Some(Box::new(move || {
+            let _ = closer.shutdown(std::net::Shutdown::Both);
+        })),
+    )
+    .unwrap();
+    (client, tx, rx)
+}
+
+#[test]
+fn v2_session_binary_transfer_and_cas_end_to_end_and_json_fallback() {
+    let Some(agent) = start("v2-binary-fs") else {
+        return;
+    };
+    let user = user();
+    let root = agent.base.join("work").to_str().unwrap().to_owned();
+
+    // 1. Binary path with fs.binary.v1 advertised
+    let (bin_client, bin_tx, bin_rx) = connect_counting(&agent.socket, &user, true);
+    assert!(bin_client.supports(v2::CAP_FS_BINARY_V1));
+
+    // Empty 0-byte transfer round-trip over binary frames
+    let empty_sha = sha256::tagged(b"").trim_start_matches("sha256:").to_owned();
+    let sw0 = bin_client
+        .transfer_stage_write(&root, "bin/empty.dat", "st_empty", 0, b"", WAIT)
+        .unwrap();
+    assert_eq!(sw0.bytes_written, 0);
+    assert_eq!(sw0.chunk_sha256, empty_sha);
+    bin_client
+        .invoke(
+            &TransferCommitReq {
+                root: root.clone(),
+                stage_id: "st_empty".into(),
+                path: "bin/empty.dat".into(),
+                expected_size: 0,
+                expected_sha256: empty_sha.clone(),
+                mode: 0o600,
+            },
+            WAIT,
+        )
+        .unwrap();
+    let rd0 = bin_client
+        .transfer_read(&root, "bin/empty.dat", 0, 1024, WAIT)
+        .unwrap();
+    assert!(rd0.data.is_empty());
+    assert!(rd0.eof);
+    assert_eq!(rd0.chunk_sha256, empty_sha);
+
+    // Multi-chunk binary payload containing every byte value 0x00..=0xFF
+    let payload: Vec<u8> = (0..=255u8).cycle().take(300_000).collect();
+    let full_sha = sha256::tagged(&payload)
+        .trim_start_matches("sha256:")
+        .to_owned();
+    let split = 131_072usize;
+    let w1 = bin_client
+        .transfer_stage_write(&root, "bin/blob.dat", "st_blob", 0, &payload[..split], WAIT)
+        .unwrap();
+    assert_eq!(w1.bytes_written, split as u64);
+    let w2 = bin_client
+        .transfer_stage_write(
+            &root,
+            "bin/blob.dat",
+            "st_blob",
+            split as u64,
+            &payload[split..],
+            WAIT,
+        )
+        .unwrap();
+    assert_eq!(w2.bytes_written, (payload.len() - split) as u64);
+    let committed = bin_client
+        .invoke(
+            &TransferCommitReq {
+                root: root.clone(),
+                stage_id: "st_blob".into(),
+                path: "bin/blob.dat".into(),
+                expected_size: payload.len() as u64,
+                expected_sha256: full_sha.clone(),
+                mode: 0o644,
+            },
+            WAIT,
+        )
+        .unwrap();
+    assert_eq!(committed.sha256, full_sha);
+
+    let r1 = bin_client
+        .transfer_read(&root, "bin/blob.dat", 0, 200_000, WAIT)
+        .unwrap();
+    assert!(!r1.eof);
+    let r2 = bin_client
+        .transfer_read(&root, "bin/blob.dat", 200_000, 200_000, WAIT)
+        .unwrap();
+    assert!(r2.eof);
+    let mut got = r1.data;
+    got.extend_from_slice(&r2.data);
+    assert_eq!(got, payload);
+    assert!(bin_tx.load(std::sync::atomic::Ordering::Relaxed) > payload.len() as u64);
+    assert!(bin_rx.load(std::sync::atomic::Ordering::Relaxed) > payload.len() as u64);
+
+    let nonce = {
+        use std::hash::{BuildHasher as _, Hasher as _};
+        let s1 = std::collections::hash_map::RandomState::new();
+        let s2 = std::collections::hash_map::RandomState::new();
+        ((u128::from(s1.build_hasher().finish()) << 64) | u128::from(s2.build_hasher().finish()))
+            .to_le_bytes()
+    };
+
+    // Binary cas.put + apply + digest mismatch rejection
+    let mut cas_bytes: Vec<u8> = (0..=255u8).cycle().take(65_537).collect();
+    cas_bytes[..16].copy_from_slice(&nonce);
+    let cas_sha = sha256::tagged(&cas_bytes)
+        .trim_start_matches("sha256:")
+        .to_owned();
+    let put_ok = bin_client
+        .cas_put(&root, &cas_sha, &cas_bytes, WAIT)
+        .unwrap();
+    assert!(put_ok.stored);
+    assert_eq!(put_ok.size, cas_bytes.len() as u64);
+    let put_dup = bin_client
+        .cas_put(&root, &cas_sha, &cas_bytes, WAIT)
+        .unwrap();
+    assert!(!put_dup.stored);
+
+    let mismatch = bin_client
+        .cas_put(&root, &"0".repeat(64), b"tampered", WAIT)
+        .unwrap_err();
+    assert!(
+        matches!(mismatch, CallError::Failure(ref f) if f.code == "digest_mismatch"),
+        "expected digest_mismatch, got {mismatch:?}"
+    );
+
+    // Invalid CALL_BIN usages rejected cleanly
+    let ping_bin = bin_client
+        .call_binary("ping", "", b"{}", b"", WAIT)
+        .unwrap_err();
+    assert!(
+        matches!(ping_bin, CallError::Failure(ref f) if f.code == "invalid_call"),
+        "expected invalid_call for binary ping, got {ping_bin:?}"
+    );
+    let stat_bin = bin_client
+        .call_binary("fs.stat", "", b"{}", b"x", WAIT)
+        .unwrap_err();
+    assert!(
+        matches!(stat_bin, CallError::Failure(ref f) if f.code == "unknown_method"),
+        "expected unknown_method for binary fs.stat, got {stat_bin:?}"
+    );
+    let read_extra = bin_client
+        .call_binary(
+            "transfer.read",
+            "",
+            &TransferReadReq {
+                root: root.clone(),
+                path: "bin/blob.dat".into(),
+                offset: 0,
+                length: 16,
+            }
+            .encode(),
+            b"unexpected",
+            WAIT,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(read_extra, CallError::Failure(ref f) if f.code == "invalid_params"),
+        "expected invalid_params for transfer.read with request raw bytes, got {read_extra:?}"
+    );
+
+    // 2. Fallback path: older peer without fs.binary.v1 still works via JSON data_b64
+    let (json_client, json_tx, json_rx) = connect_counting(&agent.socket, &user, false);
+    assert!(!json_client.supports(v2::CAP_FS_BINARY_V1));
+
+    let mut fb_data: Vec<u8> = (3..=255u8).cycle().take(100_000).collect();
+    fb_data[..16].copy_from_slice(&nonce);
+    fb_data[16] ^= 0xff;
+    let fb_sha = sha256::tagged(&fb_data)
+        .trim_start_matches("sha256:")
+        .to_owned();
+    let fb_sw = json_client
+        .transfer_stage_write(&root, "fb/data.bin", "st_fb", 0, &fb_data, WAIT)
+        .unwrap();
+    assert_eq!(fb_sw.bytes_written, fb_data.len() as u64);
+    json_client
+        .invoke(
+            &TransferCommitReq {
+                root: root.clone(),
+                stage_id: "st_fb".into(),
+                path: "fb/data.bin".into(),
+                expected_size: fb_data.len() as u64,
+                expected_sha256: fb_sha.clone(),
+                mode: 0o644,
+            },
+            WAIT,
+        )
+        .unwrap();
+    let fb_rd = json_client
+        .transfer_read(&root, "fb/data.bin", 0, 200_000, WAIT)
+        .unwrap();
+    assert_eq!(fb_rd.data, fb_data);
+    assert!(fb_rd.eof);
+    let fb_cas = json_client.cas_put(&root, &fb_sha, &fb_data, WAIT).unwrap();
+    assert!(fb_cas.stored);
+    // JSON data_b64 inflates wire bytes by ~33%+ relative to raw payload.
+    assert!(
+        json_tx.load(std::sync::atomic::Ordering::Relaxed) > (fb_data.len() * 2 * 4) as u64 / 3
+    );
+    assert!(json_rx.load(std::sync::atomic::Ordering::Relaxed) > (fb_data.len() * 4) as u64 / 3);
+}
+
+#[test]
+#[ignore = "opt-in benchmark: run explicitly with --ignored --nocapture"]
+fn v2_session_benchmark_binary_vs_json_16mib() {
+    let Some(agent) = start("v2-bench-16mib") else {
+        return;
+    };
+    let user = user();
+    let root = agent.base.join("work").to_str().unwrap().to_owned();
+    let chunks = 64usize;
+    let chunk_size = 256 * 1024usize;
+    let total_bytes = (chunks * chunk_size) as u64;
+    let total_mib = total_bytes as f64 / (1024.0 * 1024.0);
+
+    // Build 64 distinct 256 KiB chunks with a per-run nonce so cas.put writes every chunk instead
+    // of deduplicating against previous runs in ~/.cache/sw-cas.
+    let run_nonce = {
+        use std::hash::{BuildHasher as _, Hasher as _};
+        let s1 = std::collections::hash_map::RandomState::new();
+        let s2 = std::collections::hash_map::RandomState::new();
+        ((u128::from(s1.build_hasher().finish()) << 64) | u128::from(s2.build_hasher().finish()))
+            .to_le_bytes()
+    };
+    let mut cas_chunks: Vec<(String, Vec<u8>)> = Vec::with_capacity(chunks);
+    for i in 0..chunks {
+        let mut buf: Vec<u8> = (0..chunk_size)
+            .map(|j| ((i * 31 + j * 17) & 0xff) as u8)
+            .collect();
+        buf[..16].copy_from_slice(&run_nonce);
+        buf[16] = i as u8;
+        let digest = sha256::tagged(&buf)
+            .trim_start_matches("sha256:")
+            .to_owned();
+        cas_chunks.push((digest, buf));
+    }
+
+    let bench_mode = |allow_binary: bool, label: &str, stage_id: &str, path: &str, cas_salt: u8| {
+        let (client, tx, rx) = connect_counting(&agent.socket, &user, allow_binary);
+        let reset = || {
+            tx.store(0, std::sync::atomic::Ordering::Relaxed);
+            rx.store(0, std::sync::atomic::Ordering::Relaxed);
+        };
+
+        // transfer.stage_write (16 MiB)
+        reset();
+        // ast-grep-ignore: no-real-time-in-test-files -- ok(time): measures real Unix socket transfer benchmark
+        let t0 = Instant::now();
+        for (i, (_, data)) in cas_chunks.iter().enumerate() {
+            let offset = (i * chunk_size) as u64;
+            client
+                .transfer_stage_write(&root, path, stage_id, offset, data, WAIT)
+                .unwrap();
+        }
+        let sw_dt = t0.elapsed();
+        let sw_tx = tx.load(std::sync::atomic::Ordering::Relaxed);
+
+        let full_hash = {
+            let mut h = sha256::Sha256::new();
+            for (_, data) in &cas_chunks {
+                h.update(data);
+            }
+            let raw = h.finish();
+            let mut out = String::with_capacity(64);
+            for b in raw {
+                out.push_str(&format!("{b:02x}"));
+            }
+            out
+        };
+        client
+            .invoke(
+                &TransferCommitReq {
+                    root: root.clone(),
+                    stage_id: stage_id.into(),
+                    path: path.into(),
+                    expected_size: total_bytes,
+                    expected_sha256: full_hash,
+                    mode: 0o644,
+                },
+                WAIT,
+            )
+            .unwrap();
+
+        // transfer.read (16 MiB)
+        reset();
+        // ast-grep-ignore: no-real-time-in-test-files -- ok(time): measures real Unix socket transfer benchmark
+        let t1 = Instant::now();
+        for i in 0..chunks {
+            let offset = (i * chunk_size) as u64;
+            let r = client
+                .transfer_read(&root, path, offset, chunk_size as u64, WAIT)
+                .unwrap();
+            assert_eq!(r.data.len(), chunk_size);
+        }
+        let rd_dt = t1.elapsed();
+        let rd_rx = rx.load(std::sync::atomic::Ordering::Relaxed);
+
+        // cas.put (16 MiB unique chunks per mode; clean up the benchmark's chunks afterwards so
+        // the account's real ~/.cache/sw-cas is not polluted).
+        let salted: Vec<(String, Vec<u8>)> = cas_chunks
+            .iter()
+            .map(|(_, data)| {
+                let mut copy = data.clone();
+                copy[17] ^= cas_salt;
+                let d = sha256::tagged(&copy)
+                    .trim_start_matches("sha256:")
+                    .to_owned();
+                (d, copy)
+            })
+            .collect();
+        reset();
+        // ast-grep-ignore: no-real-time-in-test-files -- ok(time): measures real Unix socket transfer benchmark
+        let t2 = Instant::now();
+        for (digest, data) in &salted {
+            let p = client.cas_put(&root, digest, data, WAIT).unwrap();
+            assert!(p.stored);
+        }
+        let cas_dt = t2.elapsed();
+        let cas_tx = tx.load(std::sync::atomic::Ordering::Relaxed);
+        let cas_root = PathBuf::from(std::env::var("HOME").expect("HOME set for benchmark"))
+            .join(".cache/sw-cas");
+        for (digest, _) in &salted {
+            let chunk_path = cas_root.join(&digest[..2]).join(digest);
+            std::fs::remove_file(&chunk_path)
+                .unwrap_or_else(|e| panic!("cleanup benchmark CAS chunk {chunk_path:?}: {e}"));
+        }
+
+        eprintln!(
+            "[bench {label}] stage_write: {sw_tx} B, {:.2} MiB/s ({:?}) | read: {rd_rx} B, {:.2} MiB/s ({:?}) | cas.put: {cas_tx} B, {:.2} MiB/s ({:?})",
+            total_mib / sw_dt.as_secs_f64(),
+            sw_dt,
+            total_mib / rd_dt.as_secs_f64(),
+            rd_dt,
+            total_mib / cas_dt.as_secs_f64(),
+            cas_dt,
+        );
+        ((sw_tx, sw_dt), (rd_rx, rd_dt), (cas_tx, cas_dt))
+    };
+
+    let (j_sw, j_rd, j_cas) = bench_mode(false, "json_b64", "st_json", "bench/json.bin", 0x11);
+    let (b_sw, b_rd, b_cas) = bench_mode(true, "binary", "st_bin", "bench/bin.bin", 0x22);
+
+    eprintln!(
+        "[bench speedup] stage_write: {:.2}x ({:.1}% fewer TX bytes) | read: {:.2}x ({:.1}% fewer RX bytes) | cas.put: {:.2}x ({:.1}% fewer TX bytes)",
+        j_sw.1.as_secs_f64() / b_sw.1.as_secs_f64(),
+        (1.0 - b_sw.0 as f64 / j_sw.0 as f64) * 100.0,
+        j_rd.1.as_secs_f64() / b_rd.1.as_secs_f64(),
+        (1.0 - b_rd.0 as f64 / j_rd.0 as f64) * 100.0,
+        j_cas.1.as_secs_f64() / b_cas.1.as_secs_f64(),
+        (1.0 - b_cas.0 as f64 / j_cas.0 as f64) * 100.0,
+    );
+
+    assert!(
+        b_sw.0 < j_sw.0,
+        "binary stage_write must send fewer wire bytes"
+    );
+    assert!(b_rd.0 < j_rd.0, "binary read must receive fewer wire bytes");
+    assert!(
+        b_cas.0 < j_cas.0,
+        "binary cas.put must send fewer wire bytes"
     );
 }

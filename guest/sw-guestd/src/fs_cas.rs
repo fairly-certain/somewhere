@@ -526,24 +526,43 @@ pub(crate) fn put(home: &str, req: &CasPutReq) -> Result<CasPutResp, Problem> {
     put_with_budget(home, req, MAX_CAS_CACHE_BYTES)
 }
 
+pub(crate) fn put_bytes(
+    home: &str,
+    root: &str,
+    digest: &str,
+    data: &[u8],
+) -> Result<CasPutResp, Problem> {
+    put_bytes_with_budget(home, root, digest, data, MAX_CAS_CACHE_BYTES)
+}
+
 fn put_with_budget(home: &str, req: &CasPutReq, budget: u64) -> Result<CasPutResp, Problem> {
-    let _root = path_guard::open_root(home, &req.root)?;
-    if !is_hex64(&req.digest) {
+    let data = b64::decode(&req.data_b64)
+        .ok_or_else(|| problem("invalid_params", "data_b64 is not valid base64"))?;
+    put_bytes_with_budget(home, &req.root, &req.digest, &data, budget)
+}
+
+fn put_bytes_with_budget(
+    home: &str,
+    root: &str,
+    digest: &str,
+    data: &[u8],
+    budget: u64,
+) -> Result<CasPutResp, Problem> {
+    let _root = path_guard::open_root(home, root)?;
+    if !is_hex64(digest) {
         return Err(problem(
             "invalid_params",
             "digest must be 64 lowercase hex characters",
         ));
     }
-    let data = b64::decode(&req.data_b64)
-        .ok_or_else(|| problem("invalid_params", "data_b64 is not valid base64"))?;
     if data.len() > MAX_CAS_PUT_BYTES {
         return Err(problem(
             "chunk_too_large",
             format!("chunk size {} exceeds {MAX_CAS_PUT_BYTES}", data.len()),
         ));
     }
-    let actual = hex_digest(&sha256::digest(&data));
-    if actual != req.digest {
+    let actual = hex_digest(&sha256::digest(data));
+    if actual != digest {
         return Err(problem(
             "digest_mismatch",
             "chunk bytes do not match declared digest",
@@ -551,20 +570,20 @@ fn put_with_budget(home: &str, req: &CasPutReq, budget: u64) -> Result<CasPutRes
     }
     let store = open_cas_store(home)?;
     let id = store_id(&store)?;
-    let Some(shard_fd) = open_shard(&store, &req.digest, true)? else {
+    let Some(shard_fd) = open_shard(&store, digest, true)? else {
         return Err(problem("io", "could not open CAS shard"));
     };
-    if let Ok(Ok((fd, st))) = fsys::open_regular(&shard_fd, &req.digest) {
+    if let Ok(Ok((fd, st))) = fsys::open_regular(&shard_fd, digest) {
         let mut existing = File::from(fd);
         if st.size == data.len() as u64
-            && hash_file(&mut existing, &req.digest)
-                .map(|(_, h)| h == req.digest)
+            && hash_file(&mut existing, digest)
+                .map(|(_, h)| h == digest)
                 .unwrap_or(false)
         {
             touch_chunk_mtime_if_stale(&existing, st.mtime_ms);
             let lock = store_lock(id);
             let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
-            state.mark_recent(&req.digest);
+            state.mark_recent(digest);
             return Ok(CasPutResp {
                 stored: false,
                 size: data.len() as u64,
@@ -581,27 +600,27 @@ fn put_with_budget(home: &str, req: &CasPutReq, budget: u64) -> Result<CasPutRes
     // `cas.apply`: `sync_data()` flushes chunk bytes/size before atomic rename (avoiding
     // zero-byte corrupt entries under delayed allocation), while skipping per-chunk `sync_dir`
     // avoids an extra metadata fsync on every uploaded chunk (a lost entry simply re-uploads).
-    if let Err(e) = file.write_all(&data).and_then(|()| file.sync_data()) {
+    if let Err(e) = file.write_all(data).and_then(|()| file.sync_data()) {
         drop(file);
         let _ = fsys::unlinkat(&shard_fd, &temp);
-        return Err(io_problem(&e, &req.digest));
+        return Err(io_problem(&e, digest));
     }
     drop(file);
     let lock = store_lock(id);
     let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
-    let replaced_bytes = fsys::lstat_at(&shard_fd, &req.digest)
+    let replaced_bytes = fsys::lstat_at(&shard_fd, digest)
         .ok()
         .filter(fsys::Stat::is_file)
         .map_or(0, |st| st.size);
-    if let Err(e) = fsys::renameat(&shard_fd, &temp, &req.digest) {
+    if let Err(e) = fsys::renameat(&shard_fd, &temp, digest) {
         let _ = fsys::unlinkat(&shard_fd, &temp);
-        return Err(io_problem(&e, &req.digest));
+        return Err(io_problem(&e, digest));
     }
-    state.mark_recent(&req.digest);
+    state.mark_recent(digest);
     account_and_evict_cas_locked(
         &mut state,
         &store,
-        &req.digest,
+        digest,
         data.len() as u64,
         replaced_bytes,
         budget,

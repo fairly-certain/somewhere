@@ -15,7 +15,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 use sw_guest_protocol::jsonw::ObjectWriter;
-use sw_guest_protocol::v2::{self, Assembler, CALL, CANCEL, FAILURE, Failure, RESULT};
+use sw_guest_protocol::v2::{self, Assembler, CALL, CALL_BIN, CANCEL, FAILURE, Failure, RESULT};
 
 /// The methods relayed to a worker — derived from the single `sw-guest-protocol` registry
 /// so advertised and relayed capabilities can never drift.
@@ -28,12 +28,12 @@ pub(crate) const MAX_QUEUED: usize = v2::MAX_MESSAGE + (8 << 20);
 /// How long one frame may take to reach a session's client.
 const WRITE_DEADLINE: Duration = Duration::from_secs(30);
 
-/// The `READY` capabilities of a v2 session, derived from the same registry as `WORKER_METHODS`.
+/// The `READY` capabilities of a v2 session, derived from `v2::CAPABILITIES` (callable methods
+/// plus framing capabilities like `fs.binary.v1`), while `WORKER_METHODS` stays strictly limited
+/// to callable worker methods.
 pub(crate) fn capabilities(protected: bool) -> Vec<&'static str> {
-    let mut all = Vec::with_capacity(2 + WORKER_METHODS.len() + usize::from(protected));
-    all.push("exec");
-    all.push("ping");
-    all.extend_from_slice(WORKER_METHODS);
+    let mut all = Vec::with_capacity(v2::CAPABILITIES.len() + usize::from(protected));
+    all.extend_from_slice(v2::CAPABILITIES);
     if protected {
         all.push(crate::session::NO_CORE_CAPABILITY);
     }
@@ -173,16 +173,17 @@ impl V2 {
     }
 
     /// One call. `Err` is a protocol error that ends the session: the stream is in use.
-    fn call(self: &Arc<Self>, stream: u32, message: &[u8]) -> Result<(), ()> {
-        self.call_routed(stream, message, |sink| {
+    fn call(self: &Arc<Self>, stream: u32, kind: u8, message: &[u8]) -> Result<(), ()> {
+        self.call_routed(stream, kind, message, |sink| {
             workers::for_user(&self.user)
-                .and_then(|worker| Ok((worker.call(sink, stream, message)?, worker)))
+                .and_then(|worker| Ok((worker.call(sink, stream, kind, message)?, worker)))
         })
     }
 
     fn call_routed(
         self: &Arc<Self>,
         stream: u32,
+        kind: u8,
         message: &[u8],
         route: impl FnOnce(Arc<dyn Sink>) -> Result<(u32, Arc<Worker>), Failure>,
     ) -> Result<(), ()> {
@@ -190,7 +191,12 @@ impl V2 {
         if inflight.abandoned || inflight.entries.contains_key(&stream) {
             return Err(());
         }
-        let (method, user) = match v2::peek_call_method_and_user(message) {
+        let peeked = if kind == CALL_BIN {
+            v2::peek_binary_call_method_and_user(message)
+        } else {
+            v2::peek_call_method_and_user(message)
+        };
+        let (method, user) = match peeked {
             Ok(pair) => pair,
             Err(e) => {
                 drop(inflight);
@@ -200,6 +206,13 @@ impl V2 {
         };
         if method == "ping" {
             drop(inflight);
+            if kind == CALL_BIN {
+                self.fail(
+                    stream,
+                    &Failure::new("invalid_call", "ping does not accept binary framing"),
+                );
+                return Ok(());
+            }
             match v2::decode_call(message) {
                 Ok(call) if !call.user.is_empty() && call.user != self.user => {
                     self.fail(
@@ -355,7 +368,9 @@ pub(crate) fn serve(session: &Arc<Session>, user: &str, version: &str, boot: &[u
                 .read_v2_frame()
                 .and_then(|(header, data)| assembler.push(header, data));
             let ended = match message {
-                Ok(Some((stream, CALL, data))) => state.call(stream, &data).is_err(),
+                Ok(Some((stream, kind @ (CALL | CALL_BIN), data))) => {
+                    state.call(stream, kind, &data).is_err()
+                }
                 Ok(Some((stream, CANCEL, _))) => {
                     state.cancel(stream);
                     false
@@ -417,7 +432,7 @@ mod tests {
         // delivering a final frame on the same stream must succeed immediately and clear the slot
         // without deadlocking or leaking the stream ID.
         state
-            .call_routed(7, &msg, |sink| {
+            .call_routed(7, CALL, &msg, |sink| {
                 // Re-entering `V2::frame` while routing would deadlock if `inflight` were held.
                 sink.frame(7, RESULT, b"{}", true);
                 Ok((42, Arc::clone(&worker)))
@@ -430,7 +445,7 @@ mod tests {
 
         // Because stream 7 was cleanly freed, reusing stream 7 succeeds.
         state
-            .call_routed(7, &msg, |_| Ok((43, Arc::clone(&worker))))
+            .call_routed(7, CALL, &msg, |_| Ok((43, Arc::clone(&worker))))
             .unwrap();
         assert!(matches!(
             state.inflight().entries.get(&7),
@@ -450,7 +465,7 @@ mod tests {
         let msg = v2::encode_call("fs.read", "tester", b"{}");
 
         state
-            .call_routed(3, &msg, |_| {
+            .call_routed(3, CALL, &msg, |_| {
                 state.cancel(3);
                 Ok((99, Arc::clone(&worker)))
             })
@@ -467,7 +482,7 @@ mod tests {
         let worker2 = Worker::for_test(w2_ours);
 
         state2
-            .call_routed(5, &msg, |_| {
+            .call_routed(5, CALL, &msg, |_| {
                 state2.abandon();
                 Ok((101, Arc::clone(&worker2)))
             })
@@ -479,7 +494,9 @@ mod tests {
         // 3. Routing error clears the Pending reservation cleanly.
         let (state3, _client3) = test_v2();
         state3
-            .call_routed(8, &msg, |_| Err(Failure::new("worker_unavailable", "down")))
+            .call_routed(8, CALL, &msg, |_| {
+                Err(Failure::new("worker_unavailable", "down"))
+            })
             .unwrap();
         assert!(!state3.inflight().entries.contains_key(&8));
     }
@@ -495,7 +512,7 @@ mod tests {
 
         // Valid ping succeeds.
         state
-            .call_routed(1, br#"{"method":"ping","params":{}}"#, |_| {
+            .call_routed(1, CALL, br#"{"method":"ping","params":{}}"#, |_| {
                 panic!("ping must not route to worker")
             })
             .unwrap();
@@ -505,6 +522,7 @@ mod tests {
         state
             .call_routed(
                 2,
+                CALL,
                 br#"{"method":"ping","user":"other","user":null}"#,
                 |_| panic!("ping must not route to worker"),
             )
@@ -513,7 +531,7 @@ mod tests {
 
         // Mismatched user on ping is refused.
         state
-            .call_routed(3, br#"{"method":"ping","user":"other"}"#, |_| {
+            .call_routed(3, CALL, br#"{"method":"ping","user":"other"}"#, |_| {
                 panic!("ping must not route to worker")
             })
             .unwrap();
@@ -523,7 +541,7 @@ mod tests {
 
         // Malformed nested params on ping are refused as invalid_call.
         state
-            .call_routed(4, br#"{"method":"ping","params":{"bad":}}"#, |_| {
+            .call_routed(4, CALL, br#"{"method":"ping","params":{"bad":}}"#, |_| {
                 panic!("ping must not route to worker")
             })
             .unwrap();
@@ -533,7 +551,7 @@ mod tests {
 
         // Wrong-case field name is refused as invalid_call.
         state
-            .call_routed(5, br#"{"Method":"ping"}"#, |_| {
+            .call_routed(5, CALL, br#"{"Method":"ping"}"#, |_| {
                 panic!("ping must not route to worker")
             })
             .unwrap();

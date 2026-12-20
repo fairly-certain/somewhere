@@ -157,6 +157,34 @@ pub struct CasPutReq {
     pub data_b64: String,
 }
 
+/// Metadata header for binary `cas.put` calls (`CALL_BIN`).
+///
+/// The raw chunk bytes follow this JSON object in the binary envelope.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CasPutBinMeta {
+    pub root: String,
+    pub digest: String,
+}
+
+impl Wire for CasPutBinMeta {
+    fn encode(&self) -> Vec<u8> {
+        ObjectWriter::new()
+            .str("root", &self.root)
+            .str("digest", &self.digest)
+            .finish()
+    }
+
+    fn decode(value: Value) -> Result<Self, DecodeError> {
+        let mut m = Members::new(value, "cas.put")?;
+        let req = Self {
+            root: m.string("root")?,
+            digest: m.string("digest")?,
+        };
+        m.deny_unknown()?;
+        Ok(req)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CasPutResp {
     pub stored: bool,
@@ -405,6 +433,10 @@ mod tests {
             root: "repo".into(),
             digest: "a".repeat(64),
             data_b64: "YWJj".into(),
+        });
+        round_trip(&CasPutBinMeta {
+            root: "repo".into(),
+            digest: "a".repeat(64),
         });
         round_trip(&CasPutResp {
             stored: true,

@@ -16,8 +16,8 @@ pub mod fs_transfer;
 pub use exec_warm::{ExecRequest, ExecResponse, Step, StepResult};
 pub use fs_cas::{
     CAS_CHUNK_BYTES, CasApplyFile, CasApplyReq, CasApplyResp, CasConflict, CasDeleteEntry,
-    CasManifestEntry, CasManifestReq, CasManifestResp, CasMissingReq, CasMissingResp, CasPutReq,
-    CasPutResp, MAX_CAS_PUT_BYTES,
+    CasManifestEntry, CasManifestReq, CasManifestResp, CasMissingReq, CasMissingResp,
+    CasPutBinMeta, CasPutReq, CasPutResp, MAX_CAS_PUT_BYTES,
 };
 pub use fs_meta::{ListRequest, ListResponse, Meta, StatRequest, StatResponse};
 pub use fs_patch::{
@@ -27,8 +27,9 @@ pub use fs_read::{ReadItem, ReadRequest, ReadResponse, ReadResult};
 pub use fs_search::{SearchMatch, SearchRequest, SearchResponse};
 pub use fs_transfer::{
     MAX_GUEST_TRANSFER_CHUNK, TransferAbortReq, TransferAbortResp, TransferCommitReq,
-    TransferCommitResp, TransferReadReq, TransferReadResp, TransferStageWriteReq,
-    TransferStageWriteResp, TransferStatReq, TransferStatResp,
+    TransferCommitResp, TransferReadBinMeta, TransferReadBytes, TransferReadReq, TransferReadResp,
+    TransferStageWriteBinMeta, TransferStageWriteReq, TransferStageWriteResp, TransferStatReq,
+    TransferStatResp,
 };
 
 use crate::json::Value;

@@ -18,10 +18,8 @@ use sw_compute::{
     TransferStatRequest, WorkspaceFsReply, normalize_sha256_hex, reason, sha256_hex, transfer,
     validate_stage_id, validate_transfer_mode, validate_transfer_path,
 };
-use sw_guest_protocol::b64;
 use sw_guest_protocol::wire::{
-    MAX_GUEST_TRANSFER_CHUNK, TransferAbortReq, TransferCommitReq, TransferReadReq,
-    TransferStageWriteReq, TransferStatReq,
+    MAX_GUEST_TRANSFER_CHUNK, TransferAbortReq, TransferCommitReq, TransferStatReq,
 };
 
 use crate::guest_cas::map_guest_problem;
@@ -63,6 +61,48 @@ impl std::fmt::Debug for FirecrackerFileTransfer {
         f.debug_struct("FirecrackerFileTransfer")
             .finish_non_exhaustive()
     }
+}
+
+fn finalize_transfer_read_reply(
+    reply: FileTransferReply<Result<sw_guest_protocol::wire::TransferReadBytes, ()>>,
+) -> Result<FileTransferReply<DownloadRangeReply>, ProviderError> {
+    match reply {
+        FileTransferReply::NotRunning(s) => Ok(FileTransferReply::NotRunning(s)),
+        FileTransferReply::Ok(Err(())) => Err(ProviderError::Failed {
+            reason: transfer::reason::SW_TRANSFER_INTEGRITY,
+            message: "guest transfer.read returned invalid base64".into(),
+        }),
+        FileTransferReply::Ok(Ok(r)) => {
+            let got_sha = sha256_hex(&r.data);
+            if got_sha != r.chunk_sha256 {
+                return Err(ProviderError::Failed {
+                    reason: transfer::reason::SW_TRANSFER_INTEGRITY,
+                    message: "guest transfer.read chunk SHA-256 mismatch".into(),
+                });
+            }
+            Ok(FileTransferReply::Ok(DownloadRangeReply {
+                data: r.data,
+                offset: r.offset,
+                total_size: r.total_size,
+                eof: r.eof,
+                chunk_sha256: got_sha,
+            }))
+        }
+    }
+}
+
+fn decode_legacy_transfer_read_response(
+    resp: sw_guest_protocol::wire::TransferReadResp,
+) -> Result<sw_guest_protocol::wire::TransferReadBytes, ()> {
+    sw_guest_protocol::b64::decode(&resp.data_b64)
+        .map(|data| sw_guest_protocol::wire::TransferReadBytes {
+            data,
+            offset: resp.offset,
+            total_size: resp.total_size,
+            eof: resp.eof,
+            chunk_sha256: resp.chunk_sha256,
+        })
+        .ok_or(())
 }
 
 impl FirecrackerFileTransfer {
@@ -109,11 +149,34 @@ impl FirecrackerFileTransfer {
         M: sw_guest_protocol::wire::Method + Send + 'static,
         M::Reply: Send + 'static,
     {
+        self.call_v2_fn(machine, is_abs, M::NAME, idempotent, move |client, wait| {
+            client.invoke(&req, Some(wait))
+        })
+        .await
+    }
+
+    async fn call_v2_fn<R, F>(
+        &self,
+        machine: &str,
+        is_abs: bool,
+        method: &'static str,
+        idempotent: bool,
+        call: F,
+    ) -> Result<Option<FileTransferReply<R>>, ProviderError>
+    where
+        R: Send + 'static,
+        F: FnMut(
+                &sw_guest_protocol::mux::MuxClient,
+                Duration,
+            ) -> Result<R, sw_guest_protocol::mux::CallError>
+            + Send
+            + 'static,
+    {
         let Some(fs) = &self.fs else {
             return Ok(None);
         };
         match fs
-            .over_v2(machine, req, V2_TRANSFER_TIMEOUT, idempotent)
+            .over_v2_fn(machine, method, V2_TRANSFER_TIMEOUT, idempotent, call)
             .await?
         {
             WorkspaceFsReply::NotRunning(state) => Ok(Some(FileTransferReply::NotRunning(state))),
@@ -394,44 +457,33 @@ impl FileTransfer for FirecrackerFileTransfer {
             let want = request.length.min(MAX_TRANSFER_CHUNK_BYTES);
             if want > 0 && want as usize <= MAX_GUEST_TRANSFER_CHUNK {
                 let (root, rel, is_abs) = Self::split_v2_target(&clean);
+                let offset = request.offset;
                 if let Some(reply) = self
-                    .call_v2(
+                    .call_v2_fn(
                         &request.machine,
                         is_abs,
-                        TransferReadReq {
-                            root,
-                            path: rel,
-                            offset: request.offset,
-                            length: want,
-                        },
+                        "transfer.read",
                         true,
+                        move |client, wait| {
+                            if client.supports(sw_guest_protocol::v2::CAP_FS_BINARY_V1) {
+                                client
+                                    .transfer_read(&root, &rel, offset, want, Some(wait))
+                                    .map(Ok)
+                            } else {
+                                let req = sw_guest_protocol::wire::TransferReadReq {
+                                    root: root.clone(),
+                                    path: rel.clone(),
+                                    offset,
+                                    length: want,
+                                };
+                                let resp = client.invoke(&req, Some(wait))?;
+                                Ok(decode_legacy_transfer_read_response(resp))
+                            }
+                        },
                     )
                     .await?
                 {
-                    return match reply {
-                        FileTransferReply::NotRunning(s) => Ok(FileTransferReply::NotRunning(s)),
-                        FileTransferReply::Ok(r) => {
-                            let data =
-                                b64::decode(&r.data_b64).ok_or_else(|| ProviderError::Failed {
-                                    reason: transfer::reason::SW_TRANSFER_INTEGRITY,
-                                    message: "guest transfer.read returned invalid base64".into(),
-                                })?;
-                            let got_sha = sha256_hex(&data);
-                            if got_sha != r.chunk_sha256 {
-                                return Err(ProviderError::Failed {
-                                    reason: transfer::reason::SW_TRANSFER_INTEGRITY,
-                                    message: "guest transfer.read chunk SHA-256 mismatch".into(),
-                                });
-                            }
-                            Ok(FileTransferReply::Ok(DownloadRangeReply {
-                                data,
-                                offset: r.offset,
-                                total_size: r.total_size,
-                                eof: r.eof,
-                                chunk_sha256: got_sha,
-                            }))
-                        }
-                    };
+                    return finalize_transfer_read_reply(reply);
                 }
             }
             if request.offset == 0 && want > 0 {
@@ -469,18 +521,25 @@ impl FileTransfer for FirecrackerFileTransfer {
             let stage_id = validate_stage_id(&request.stage_id, &request.machine)?.to_owned();
             if request.data.len() <= MAX_GUEST_TRANSFER_CHUNK {
                 let (root, rel, is_abs) = Self::split_v2_target(&clean);
+                let offset = request.offset;
+                let data = Arc::new(request.data);
+                let data_for_call = Arc::clone(&data);
                 if let Some(reply) = self
-                    .call_v2(
+                    .call_v2_fn(
                         &request.machine,
                         is_abs,
-                        TransferStageWriteReq {
-                            root,
-                            path: rel,
-                            stage_id,
-                            offset: request.offset,
-                            data_b64: b64::encode(&request.data),
-                        },
+                        "transfer.stage_write",
                         false,
+                        move |client, wait| {
+                            client.transfer_stage_write(
+                                &root,
+                                &rel,
+                                &stage_id,
+                                offset,
+                                &data_for_call,
+                                Some(wait),
+                            )
+                        },
                     )
                     .await?
                 {
@@ -489,6 +548,9 @@ impl FileTransfer for FirecrackerFileTransfer {
                         chunk_sha256: r.chunk_sha256,
                     }));
                 }
+                let data = Arc::try_unwrap(data).unwrap_or_else(|shared| (*shared).clone());
+                let request = StageWriteRequest { data, ..request };
+                return self.fallback.stage_write_range(op, request).await;
             }
             self.fallback.stage_write_range(op, request).await
         })
@@ -778,5 +840,25 @@ mod tests {
         };
         assert_eq!(abs_dl.data, b"hello-firecracker-native");
         assert_eq!(exec.seen_argv.lock().expect("lock").len(), 2);
+    }
+
+    #[test]
+    fn legacy_transfer_read_invalid_base64_classifies_as_transfer_integrity() {
+        let legacy = sw_guest_protocol::wire::TransferReadResp {
+            data_b64: "!!!not-valid-base64!!!".into(),
+            offset: 0,
+            total_size: 4,
+            eof: true,
+            chunk_sha256: "0".repeat(64),
+        };
+        let decoded = decode_legacy_transfer_read_response(legacy);
+        let err = finalize_transfer_read_reply(FileTransferReply::Ok(decoded))
+            .expect_err("invalid base64 must fail with SW_TRANSFER_INTEGRITY");
+        match err {
+            ProviderError::Failed { reason, .. } => {
+                assert_eq!(reason, transfer::reason::SW_TRANSFER_INTEGRITY);
+            }
+            other => panic!("expected ProviderError::Failed(SW_TRANSFER_INTEGRITY), got {other:?}"),
+        }
     }
 }

@@ -137,6 +137,50 @@ impl Wire for TransferReadResp {
     }
 }
 
+/// Metadata header for binary `transfer.read` replies (`RESULT_BIN`).
+///
+/// The raw file slice bytes follow this JSON object in the binary envelope.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransferReadBinMeta {
+    pub offset: u64,
+    pub total_size: u64,
+    pub eof: bool,
+    pub chunk_sha256: String,
+}
+
+impl Wire for TransferReadBinMeta {
+    fn encode(&self) -> Vec<u8> {
+        ObjectWriter::new()
+            .u64("offset", self.offset)
+            .u64("total_size", self.total_size)
+            .bool("eof", self.eof)
+            .str("chunk_sha256", &self.chunk_sha256)
+            .finish()
+    }
+
+    fn decode(value: Value) -> Result<Self, DecodeError> {
+        let mut m = Members::new(value, "transfer.read binary response")?;
+        let meta = Self {
+            offset: m.u64("offset")?.unwrap_or(0),
+            total_size: m.u64("total_size")?.unwrap_or(0),
+            eof: m.flag("eof")?,
+            chunk_sha256: m.string("chunk_sha256")?,
+        };
+        m.deny_unknown()?;
+        Ok(meta)
+    }
+}
+
+/// Decoded `transfer.read` reply carrying raw bytes (from either `RESULT_BIN` or JSON fallback).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransferReadBytes {
+    pub data: Vec<u8>,
+    pub offset: u64,
+    pub total_size: u64,
+    pub eof: bool,
+    pub chunk_sha256: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TransferStageWriteReq {
     pub root: String,
@@ -144,6 +188,40 @@ pub struct TransferStageWriteReq {
     pub stage_id: String,
     pub offset: u64,
     pub data_b64: String,
+}
+
+/// Metadata header for binary `transfer.stage_write` calls (`CALL_BIN`).
+///
+/// The raw chunk bytes follow this JSON object in the binary envelope.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransferStageWriteBinMeta {
+    pub root: String,
+    pub path: String,
+    pub stage_id: String,
+    pub offset: u64,
+}
+
+impl Wire for TransferStageWriteBinMeta {
+    fn encode(&self) -> Vec<u8> {
+        ObjectWriter::new()
+            .str("root", &self.root)
+            .str("path", &self.path)
+            .str("stage_id", &self.stage_id)
+            .u64("offset", self.offset)
+            .finish()
+    }
+
+    fn decode(value: Value) -> Result<Self, DecodeError> {
+        let mut m = Members::new(value, "transfer.stage_write")?;
+        let req = Self {
+            root: m.string("root")?,
+            path: m.string("path")?,
+            stage_id: m.string("stage_id")?,
+            offset: m.u64("offset")?.unwrap_or(0),
+        };
+        m.deny_unknown()?;
+        Ok(req)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -349,12 +427,24 @@ mod tests {
             eof: false,
             chunk_sha256: "b".repeat(64),
         });
+        round_trip(&TransferReadBinMeta {
+            offset: 512,
+            total_size: 4096,
+            eof: false,
+            chunk_sha256: "b".repeat(64),
+        });
         round_trip(&TransferStageWriteReq {
             root: "repo".into(),
             path: "a.bin".into(),
             stage_id: "st-1".into(),
             offset: 0,
             data_b64: "YWJj".into(),
+        });
+        round_trip(&TransferStageWriteBinMeta {
+            root: "repo".into(),
+            path: "a.bin".into(),
+            stage_id: "st-1".into(),
+            offset: 0,
         });
         round_trip(&TransferStageWriteResp {
             bytes_written: 3,

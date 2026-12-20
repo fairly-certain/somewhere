@@ -15,8 +15,8 @@ use sw_guest_protocol::b64;
 use sw_guest_protocol::sha256::{self, Sha256};
 use sw_guest_protocol::wire::{
     MAX_GUEST_TRANSFER_CHUNK, Problem, TransferAbortReq, TransferAbortResp, TransferCommitReq,
-    TransferCommitResp, TransferReadReq, TransferReadResp, TransferStageWriteReq,
-    TransferStageWriteResp, TransferStatReq, TransferStatResp,
+    TransferCommitResp, TransferReadBinMeta, TransferReadReq, TransferReadResp,
+    TransferStageWriteReq, TransferStageWriteResp, TransferStatReq, TransferStatResp,
 };
 
 const IO_BUF_BYTES: usize = 64 * 1024;
@@ -257,6 +257,20 @@ pub(crate) fn stat(home: &str, req: &TransferStatReq) -> Result<TransferStatResp
 }
 
 pub(crate) fn read(home: &str, req: &TransferReadReq) -> Result<TransferReadResp, Problem> {
+    let (meta, data) = read_bytes(home, req)?;
+    Ok(TransferReadResp {
+        data_b64: b64::encode(&data),
+        offset: meta.offset,
+        total_size: meta.total_size,
+        eof: meta.eof,
+        chunk_sha256: meta.chunk_sha256,
+    })
+}
+
+pub(crate) fn read_bytes(
+    home: &str,
+    req: &TransferReadReq,
+) -> Result<(TransferReadBinMeta, Vec<u8>), Problem> {
     if req.length == 0 || req.length as usize > MAX_GUEST_TRANSFER_CHUNK {
         return Err(problem(
             "invalid_params",
@@ -302,22 +316,35 @@ pub(crate) fn read(home: &str, req: &TransferReadReq) -> Result<TransferReadResp
     data.truncate(read_total);
     let end = req.offset.saturating_add(read_total as u64);
     let chunk_sha256 = hex_digest(&sha256::digest(&data));
-    Ok(TransferReadResp {
-        data_b64: b64::encode(&data),
-        offset: req.offset,
-        total_size: stat.size,
-        eof: end >= stat.size,
-        chunk_sha256,
-    })
+    Ok((
+        TransferReadBinMeta {
+            offset: req.offset,
+            total_size: stat.size,
+            eof: end >= stat.size,
+            chunk_sha256,
+        },
+        data,
+    ))
 }
 
 pub(crate) fn stage_write(
     home: &str,
     req: &TransferStageWriteReq,
 ) -> Result<TransferStageWriteResp, Problem> {
-    validate_stage_id(&req.stage_id)?;
     let data = b64::decode(&req.data_b64)
         .ok_or_else(|| problem("invalid_params", "data_b64 is not valid base64"))?;
+    stage_write_bytes(home, &req.root, &req.path, &req.stage_id, req.offset, &data)
+}
+
+pub(crate) fn stage_write_bytes(
+    home: &str,
+    root: &str,
+    path: &str,
+    stage_id: &str,
+    offset: u64,
+    data: &[u8],
+) -> Result<TransferStageWriteResp, Problem> {
+    validate_stage_id(stage_id)?;
     if data.len() > MAX_GUEST_TRANSFER_CHUNK {
         return Err(problem(
             "chunk_too_large",
@@ -327,57 +354,55 @@ pub(crate) fn stage_write(
             ),
         ));
     }
-    let root = path_guard::open_root(home, &req.root)?;
-    let parts = split_transfer_path(&req.path)?;
+    let root = path_guard::open_root(home, root)?;
+    let parts = split_transfer_path(path)?;
     let canonical_path = parts.join("/");
-    let (parent, _target_name) = open_parent_nofollow(&root, &parts, &req.path, true)?;
-    let stage_name = stage_filename(&req.stage_id, &canonical_path);
+    let (parent, _target_name) = open_parent_nofollow(&root, &parts, path, true)?;
+    let stage_name = stage_filename(stage_id, &canonical_path);
 
-    let mut file = if req.offset == 0 {
+    let mut file = if offset == 0 {
         let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW;
         let fd = fsys::openat(&parent, &stage_name, flags, 0o600).map_err(|e| {
             if e.raw_os_error() == Some(libc::EEXIST) {
                 problem("stage_exists", "staging file already exists for offset 0")
             } else {
-                io_problem(&e, &req.path)
+                io_problem(&e, path)
             }
         })?;
         File::from(fd)
     } else {
-        let (fd, stat) = match fsys::open_regular_rw(&parent, &stage_name)
-            .map_err(|e| io_problem(&e, &req.path))?
-        {
-            Ok(pair) => pair,
-            Err(non_reg) => {
-                return Err(problem(
-                    "not_regular",
-                    format!("staging entry is a {}", non_reg.kind()),
-                ));
-            }
-        };
-        if stat.size != req.offset {
+        let (fd, stat) =
+            match fsys::open_regular_rw(&parent, &stage_name).map_err(|e| io_problem(&e, path))? {
+                Ok(pair) => pair,
+                Err(non_reg) => {
+                    return Err(problem(
+                        "not_regular",
+                        format!("staging entry is a {}", non_reg.kind()),
+                    ));
+                }
+            };
+        if stat.size != offset {
             return Err(problem(
                 "offset_mismatch",
                 format!(
                     "expected stage offset {}, actual stage size is {}",
-                    req.offset, stat.size
+                    offset, stat.size
                 ),
             ));
         }
         let mut file = File::from(fd);
-        file.seek(SeekFrom::Start(req.offset))
-            .map_err(|e| io_problem(&e, &req.path))?;
+        file.seek(SeekFrom::Start(offset))
+            .map_err(|e| io_problem(&e, path))?;
         file
     };
 
     if !data.is_empty() {
-        file.write_all(&data)
-            .map_err(|e| io_problem(&e, &req.path))?;
+        file.write_all(data).map_err(|e| io_problem(&e, path))?;
     }
 
     Ok(TransferStageWriteResp {
         bytes_written: data.len() as u64,
-        chunk_sha256: hex_digest(&sha256::digest(&data)),
+        chunk_sha256: hex_digest(&sha256::digest(data)),
     })
 }
 
