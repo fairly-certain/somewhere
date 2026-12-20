@@ -205,7 +205,7 @@ jobs:
       - name: Cross-compile supported binaries
         run: make build-cross
       - name: Import macOS signing identity
-        if: runner.os == 'macOS'
+        if: runner.os == 'macOS' && (github.event_name == 'push' || inputs.release_build)
         env:
           CERT: ${{ secrets.APPLE_DEVELOPER_ID_CERT }}
           CERT_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_CERT_PASSWORD }}
@@ -224,7 +224,7 @@ jobs:
         run: make cli-smoke
       # Proves the Mac runner can still reach the release signing identity.
       - name: Sign the macOS release binary
-        if: runner.os == 'macOS'
+        if: runner.os == 'macOS' && (github.event_name == 'push' || inputs.release_build)
         env:
           SOMEWHERE_CODESIGN_IDENTITY: ${{ vars.SOMEWHERE_CODESIGN_IDENTITY }}
         run: |
