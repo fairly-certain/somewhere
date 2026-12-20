@@ -1,4 +1,14 @@
 GO ?= go
+# Auto-wire Ohm's shared build directory and bundled wild linker on Linux x86_64.
+# Stock Rust (RUSTUP_TOOLCHAIN unset) and dist/mutants/pre-push builds are untouched.
+ifeq ($(RUSTUP_TOOLCHAIN),ohm)
+ifeq ($(filter swd-dist guestd-dist guestd-rust build-all install-local mutants-kernel mutants-diff pre-push,$(MAKECMDGOALS)),)
+export CARGO_BUILD_BUILD_DIR ?= $(HOME)/.cache/ohm-build-dir
+ifeq ($(shell uname -s)-$(shell uname -m),Linux-x86_64)
+export RUSTFLAGS :=
+endif
+endif
+endif
 export GOPRIVATE ?= github.com/fairly-certain/*
 GO_MODULES := clients/cli runtime tools
 GOLANGCI_LINT_VERSION ?= v2.15.0
