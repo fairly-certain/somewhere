@@ -52,6 +52,7 @@ type Options struct {
 	Requires       []string
 	Secrets        []string
 	TimeoutSeconds int
+	InFlight       int
 }
 
 func document(v any) (kernel.Digest, json.RawMessage) {
@@ -139,6 +140,9 @@ func Manifest(o Options) (capability.Manifest, map[kernel.Digest]json.RawMessage
 	}
 	if o.Secrets != nil {
 		m.Secrets = o.Secrets
+	}
+	if o.InFlight > 0 {
+		m.Limits = &capability.Limits{InFlight: o.InFlight}
 	}
 	return m, schemas
 }

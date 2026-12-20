@@ -598,14 +598,13 @@ func TestAConnectorThatCrashesStallsFloodsOrExitsInHelloFailsOnlyItsOwnOperation
 	})
 }
 
-// A connector that never answers holds at most its module's two places (its manifest
-// declares no limits), so a third invocation waits for a place in arrival order rather than
-// running, its wait counted against its own timeout, while the daemon's routes keep
-// answering; the two it holds fail at its manifest's timeout, and the third fails at its own,
-// never having run past it (K2 phase 1: the call limit's queue in place of the refusal at
-// once).
+// A connector that never answers holds at most its module's declared two places, so a third
+// invocation waits for a place in arrival order rather than running, its wait counted against
+// its own timeout, while the daemon's routes keep answering; the two it holds fail at its
+// manifest's timeout, and the third fails at its own, never having run past it (K2 phase 1:
+// the call limit's queue in place of the refusal at once).
 func TestASlowConnectorHoldsOnlyItsModulesPlacesAndTheControlRoutesKeepAnswering(t *testing.T) {
-	h := bundleHarness(t, &connector{mode: testconn.Silent, loaded: testconn.Options{TimeoutSeconds: 3}, address: statusServer(t)}, "")
+	h := bundleHarness(t, &connector{mode: testconn.Silent, loaded: testconn.Options{TimeoutSeconds: 3, InFlight: 2}, address: statusServer(t)}, "")
 	if op, _ := change(t, h, "kernel.module.start.v1", "start-connector", testconn.Bundle); op.State != contract.OperationStateSucceeded {
 		t.Fatalf("start: %s %s", op.State, messageOf(op))
 	}
