@@ -227,4 +227,47 @@ grep -qx "BASE=4b825dc642cb6eb9a060e54bf8d69288fbee4904" "$work/smoke-bases" || 
 git tag -d v0.1.0-rehearsal >/dev/null
 git update-ref -d refs/remotes/origin/main
 
+# 14. When the Makefile defines skills-registry, whole_tree builds it once up front and passes
+#     SKILLS_REGISTRY to both skills-check and names-check; if skills-registry fails, both
+#     checks fail while the remaining whole-tree checks still run and report.
+cat >>Makefile <<EOF
+skills-registry:
+	@echo call >>$work/registry-calls
+	@if [ -e skills-registry.bad ]; then echo "boom" >&2; exit 2; fi
+	@printf '{}\n' >"\$(OUT)"
+EOF
+# Record the SKILLS_REGISTRY value received by skills-check and names-check.
+python3 - "$work" <<'PY'
+import pathlib, sys
+work = sys.argv[1]
+p = pathlib.Path("Makefile")
+text = p.read_text()
+text = text.replace(
+    "skills-check:\n\t@! grep -qs bad skills-check.txt\n",
+    f"skills-check:\n\t@echo \"skills-check:$(SKILLS_REGISTRY)\" >>{work}/registry-seen\n\t@! grep -qs bad skills-check.txt\n",
+)
+text = text.replace(
+    "names-check:\n\t@! grep -qs bad names-check.txt\n",
+    f"names-check:\n\t@echo \"names-check:$(SKILLS_REGISTRY)\" >>{work}/registry-seen\n\t@! grep -qs bad names-check.txt\n",
+)
+p.write_text(text)
+PY
+git add Makefile && git commit -q -m skills-registry
+head="$(git rev-parse HEAD)"
+: >"$work/registry-calls" && : >"$work/registry-seen"
+push refs/heads/feature "$first" 2>"$work/err" || fail "push with skills-registry should pass: $(cat "$work/err")"
+[[ "$(wc -l <"$work/registry-calls" | tr -d ' ')" -eq 1 ]] || fail "skills-registry ran $(wc -l <"$work/registry-calls") times, want 1"
+grep -q 'skills-registry: prepared in' "$work/err" || fail "skills-registry timing not reported: $(cat "$work/err")"
+grep -q '^skills-check:/.*/registry.json$' "$work/registry-seen" || fail "skills-check did not receive SKILLS_REGISTRY: $(cat "$work/registry-seen")"
+grep -q '^names-check:/.*/registry.json$' "$work/registry-seen" || fail "names-check did not receive SKILLS_REGISTRY: $(cat "$work/registry-seen")"
+# Failure path: skills-registry fails -> skills-check & names-check both fail, others still pass.
+echo bad >skills-registry.bad
+git add skills-registry.bad && git commit -q -m bad-registry
+head="$(git rev-parse HEAD)"
+if push refs/heads/feature "$first" 2>"$work/err"; then fail "failed skills-registry must fail push"; fi
+grep -q 'skills-check: FAILED in' "$work/err" || fail "skills-check should fail when skills-registry fails: $(cat "$work/err")"
+grep -q 'names-check: FAILED in' "$work/err" || fail "names-check should fail when skills-registry fails: $(cat "$work/err")"
+grep -q 'go-boundary: passed in' "$work/err" || fail "other checks should still run when skills-registry fails: $(cat "$work/err")"
+grep -q 'failed: skills-check names-check' "$work/err" || fail "summary should list both checks: $(cat "$work/err")"
+
 echo "pre-push hook: ok"

@@ -1,7 +1,7 @@
 # The Rust workspace's gates, the client core and guest agent, the app contract and the
 # generated skills. Included by root Makefile; recipes run at the repository root.
 
-.PHONY: contract contract-check compat-check skills skills-check names names-check swd-debug rust rust-fmt rust-clippy rust-test rust-test-slow-commits rust-sweep rust-power-loss rust-deny rust-boundary rust-contract-check rust-fuzz client-core guestd-rust
+.PHONY: contract contract-check compat-check skills skills-check skills-registry names names-check swd-debug rust rust-fmt rust-clippy rust-test rust-test-slow-commits rust-sweep rust-power-loss rust-deny rust-boundary rust-contract-check rust-fuzz client-core guestd-rust
 
 # The app contract: contract/openapi.yaml generates clients/cli/pkg/contract's types and the
 # gateway's strict HTTP server.
@@ -35,10 +35,16 @@ skills: swd-debug
 	$(PRINT_REGISTRY) >"$$tmp/registry.json" || exit 1; \
 	$(GO) -C clients/cli run ./cmd/somewhere skills generate --registry "$$tmp/registry.json" --dir "$(CURDIR)/clients/cli/pkg/assets/skills"
 
-skills-check: swd-debug
+skills-registry: swd-debug
+	@test -n "$(OUT)" || { echo "usage: make skills-registry OUT=<path>" >&2; exit 2; }
 	@tmp="$$(mktemp -d)"; trap 'rm -rf "$$tmp"' EXIT; \
-	$(PRINT_REGISTRY) >"$$tmp/registry.json" || exit 1; \
-	$(GO) -C clients/cli run ./cmd/somewhere skills generate --registry "$$tmp/registry.json" --dir "$$tmp/skills" >/dev/null || exit 1; \
+	$(PRINT_REGISTRY) >"$(OUT)"
+
+skills-check: $(if $(SKILLS_REGISTRY),,swd-debug)
+	@tmp="$$(mktemp -d)"; trap 'rm -rf "$$tmp"' EXIT; \
+	reg="$(SKILLS_REGISTRY)"; \
+	if [ -z "$$reg" ]; then $(PRINT_REGISTRY) >"$$tmp/registry.json" || exit 1; reg="$$tmp/registry.json"; fi; \
+	$(GO) -C clients/cli run ./cmd/somewhere skills generate --registry "$$reg" --dir "$$tmp/skills" >/dev/null || exit 1; \
 	diff -ru "$$tmp/skills" clients/cli/pkg/assets/skills || { echo "clients/cli/pkg/assets/skills differs from swd's registry: run make skills, review and commit it" >&2; exit 1; }
 
 NAMES_FILES := core/names/src/generated.rs clients/cli/pkg/capability/names.gen.go
@@ -48,10 +54,11 @@ names: swd-debug
 	$(PRINT_REGISTRY) >"$$tmp/registry.json" || exit 1; \
 	$(GO) -C clients/cli run ./pkg/skills/names --registry "$$tmp/registry.json" --root "$(CURDIR)"
 
-names-check: swd-debug
+names-check: $(if $(SKILLS_REGISTRY),,swd-debug)
 	@tmp="$$(mktemp -d)"; trap 'rm -rf "$$tmp"' EXIT; \
-	$(PRINT_REGISTRY) >"$$tmp/registry.json" || exit 1; \
-	$(GO) -C clients/cli run ./pkg/skills/names --registry "$$tmp/registry.json" --root "$$tmp/root" >/dev/null || exit 1; \
+	reg="$(SKILLS_REGISTRY)"; \
+	if [ -z "$$reg" ]; then $(PRINT_REGISTRY) >"$$tmp/registry.json" || exit 1; reg="$$tmp/registry.json"; fi; \
+	$(GO) -C clients/cli run ./pkg/skills/names --registry "$$reg" --root "$$tmp/root" >/dev/null || exit 1; \
 	status=0; for f in $(NAMES_FILES); do \
 		diff -u "$$tmp/root/$$f" "$$f" || { echo "$$f differs from swd's registry: run make names, review and commit it" >&2; status=1; }; \
 	done; exit $$status

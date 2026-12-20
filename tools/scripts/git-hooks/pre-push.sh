@@ -289,15 +289,46 @@ use_checkout_of() {
 
 # --- 2. smoke and 3. the whole-tree checks -----------------------------------
 whole_tree() {
-  local dir=$1 logs name status seconds
+  local dir=$1 logs name status seconds reg_file="" reg_status=0 reg_seconds=0 has_registry_target=0 began
   logs="$(mktemp -d)"
   temps+=("$logs")
+  # Build swd-debug and dump the registry once before the parallel fan-out so skills-check,
+  # names-check, and rust-boundary never duplicate swd-debug or contend on Cargo's lock.
+  if ! skipped skills-check || ! skipped names-check; then
+    if [[ -f "$dir/Makefile" ]] && grep -q '^skills-registry:' "$dir/Makefile" 2>/dev/null; then
+      has_registry_target=1
+    elif [[ -f "$dir/tools/mk/rust.mk" ]] && grep -q '^skills-registry:' "$dir/tools/mk/rust.mk" 2>/dev/null; then
+      has_registry_target=1
+    fi
+  fi
+  if [[ "$has_registry_target" -eq 1 ]]; then
+    reg_file="$logs/registry.json"
+    began=$SECONDS
+    make -C "$dir" --no-print-directory skills-registry OUT="$reg_file" >"$logs/skills-registry.log" 2>&1 || reg_status=$?
+    reg_seconds=$((SECONDS - began))
+    if [[ "$reg_status" -eq 0 ]]; then
+      say "[whole tree] skills-registry: prepared in ${reg_seconds} s"
+    else
+      for name in skills-check names-check; do
+        skipped "$name" && continue
+        cp "$logs/skills-registry.log" "$logs/$name.log"
+        printf '%d %d\n' "$reg_status" "$reg_seconds" >"$logs/$name.status"
+      done
+    fi
+  fi
   for name in "${checks[@]}"; do
     skipped "$name" && continue
+    if [[ "$reg_status" -ne 0 && ( "$name" == skills-check || "$name" == names-check ) ]]; then
+      continue
+    fi
     (
       began=$SECONDS
       status=0
-      make -C "$dir" --no-print-directory "$name" >"$logs/$name.log" 2>&1 || status=$?
+      if [[ -n "$reg_file" && ( "$name" == skills-check || "$name" == names-check ) ]]; then
+        make -C "$dir" --no-print-directory "$name" SKILLS_REGISTRY="$reg_file" >"$logs/$name.log" 2>&1 || status=$?
+      else
+        make -C "$dir" --no-print-directory "$name" >"$logs/$name.log" 2>&1 || status=$?
+      fi
       printf '%d %d\n' "$status" $((SECONDS - began)) >"$logs/$name.status"
     ) &
   done
