@@ -555,4 +555,84 @@ mod faults {
             "the killed transaction is durable"
         );
     }
+
+    #[test]
+    fn lost_commit_acknowledgement_replays_idempotently_and_rejects_payload_mismatch() {
+        #[derive(Debug)]
+        struct KillOnce {
+            killed: Arc<Mutex<bool>>,
+        }
+
+        impl FaultHook for KillOnce {
+            fn at(&mut self, boundary: &Boundary) -> FaultAction {
+                if boundary.after == sw_kernel::EntryKind::Intent
+                    && boundary.key.as_str() == "k-ack-lost"
+                {
+                    let mut killed = self.killed.lock().expect("killed");
+                    if !*killed {
+                        *killed = true;
+                        return FaultAction::Kill;
+                    }
+                }
+                FaultAction::Continue
+            }
+        }
+
+        static KILLED: Mutex<Option<Arc<Mutex<bool>>>> = Mutex::new(None);
+        fn config() -> sw_kernel::KernelConfig {
+            let killed = KILLED
+                .lock()
+                .expect("killed")
+                .clone()
+                .unwrap_or_else(|| Arc::new(Mutex::new(false)));
+            sw_kernel::KernelConfig {
+                faults: Faults {
+                    hook: Some(Box::new(KillOnce { killed })),
+                    planted: Default::default(),
+                    history: None,
+                    on_breach: Default::default(),
+                },
+                ..sw_kernel::KernelConfig::default()
+            }
+        }
+
+        *KILLED.lock().expect("killed") = Some(Arc::new(Mutex::new(false)));
+        let mut w = World::with_config(config);
+
+        let payload_a = json!({"machine": "apple/k-ack-lost", "resource_generation": 3});
+        let submitted = w.submit(person("machine.start.v1", "k-ack-lost", payload_a.clone()));
+        let Err(KernelError::Killed(boundary)) = submitted else {
+            panic!("expected simulated lost commit acknowledgement (Killed), got {submitted:?}");
+        };
+
+        w.crash();
+        w.open();
+
+        // Caller never saw the commit acknowledgement and retries the exact same intent.
+        let retry = w
+            .submit(person("machine.start.v1", "k-ack-lost", payload_a))
+            .expect("identical retry after lost commit acknowledgement must resolve idempotently");
+        assert_eq!(
+            retry,
+            sw_kernel::Submitted::Existing {
+                operation: boundary.operation,
+            }
+        );
+
+        // Retrying the same key with a different payload must refuse as a conflict.
+        let mismatch = w
+            .submit(person(
+                "machine.start.v1",
+                "k-ack-lost",
+                json!({"machine": "apple/different", "resource_generation": 3}),
+            ))
+            .expect_err("payload mismatch after lost commit acknowledgement must refuse");
+        assert!(
+            matches!(
+                mismatch,
+                KernelError::Refused(ref r) if r.code == sw_kernel::Code::IntentConflict
+            ),
+            "expected IntentConflict refusal, got {mismatch:?}"
+        );
+    }
 }
