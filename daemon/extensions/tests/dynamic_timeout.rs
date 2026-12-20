@@ -150,6 +150,7 @@ fn intent(key: &str, capability: &str) -> Intent {
 async fn wait_for_rest(daemon: &Daemon) {
     let mut last = None;
     loop {
+        daemon.tick();
         let position = daemon
             .log_reader()
             .await

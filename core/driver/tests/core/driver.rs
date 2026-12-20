@@ -386,6 +386,7 @@ async fn at_rest(daemon: &Daemon) {
     let rest = async {
         let mut last = None;
         loop {
+            daemon.tick();
             let position = daemon
                 .log_reader()
                 .await
