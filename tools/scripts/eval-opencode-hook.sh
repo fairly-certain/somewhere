@@ -151,7 +151,10 @@ run_env=(HOME="$SOMEWHERE_EVAL_HOME" PATH="$run_path" TMPDIR="$run_tmp" XDG_CONF
   XDG_DATA_HOME="${XDG_DATA_HOME:-$real_home/.local/share}"
   XDG_STATE_HOME="${XDG_STATE_HOME:-$real_home/.local/state}"
   XDG_CACHE_HOME="$cache_home" SHELL=/bin/bash)
-mapfile -t keys < <(python3 -I - "$cache_home/opencode/models.json" "${model%%/*}" <<'PY'
+keys=()
+while IFS= read -r key; do
+  if [ -n "$key" ]; then keys+=("$key"); fi
+done < <(python3 -I - "$cache_home/opencode/models.json" "${model%%/*}" <<'PY'
 import json, re, sys
 models, provider = sys.argv[1:]
 try:
@@ -162,7 +165,7 @@ print("\n".join(n for n in names if re.fullmatch(r"[A-Z_][A-Z0-9_]*", n)))
 PY
 )
 for name in USER LOGNAME LANG LC_ALL TERM TZ HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY \
-  http_proxy https_proxy all_proxy no_proxy SSL_CERT_FILE SSL_CERT_DIR NODE_EXTRA_CA_CERTS "${keys[@]}"; do
+  http_proxy https_proxy all_proxy no_proxy SSL_CERT_FILE SSL_CERT_DIR NODE_EXTRA_CA_CERTS ${keys[@]+"${keys[@]}"}; do
   if [ -n "$name" ] && [ -n "${!name:-}" ]; then run_env+=("$name=${!name}"); fi
 done
 
