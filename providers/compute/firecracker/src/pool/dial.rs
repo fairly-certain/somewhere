@@ -66,9 +66,15 @@ fn map_io(error: io::Error) -> DialError {
     }
 }
 
-fn read_http_head<R: BufRead>(
-    reader: &mut R,
-) -> Result<(u16, Option<String>, Option<String>, bool), DialError> {
+struct HttpHead {
+    status: u16,
+    protocol: Option<String>,
+    content_type: Option<String>,
+    chunked: bool,
+    content_length: Option<u64>,
+}
+
+fn read_http_head<R: BufRead>(reader: &mut R) -> Result<HttpHead, DialError> {
     let mut status_line = String::new();
     if reader.read_line(&mut status_line).map_err(map_io)? == 0 {
         return Err(DialError::Pool(PoolError::Transport(
@@ -85,9 +91,10 @@ fn read_http_head<R: BufRead>(
                 status_line.trim()
             )))
         })?;
-    let mut proto = None;
+    let mut protocol = None;
     let mut content_type = None;
     let mut chunked = false;
+    let mut content_length = None;
     loop {
         let mut line = String::new();
         if reader.read_line(&mut line).map_err(map_io)? == 0 {
@@ -100,17 +107,25 @@ fn read_http_head<R: BufRead>(
         if let Some((name, val)) = trimmed.split_once(':') {
             let val = val.trim();
             if name.eq_ignore_ascii_case(RUNTIME_PROTOCOL_HEADER) {
-                proto = Some(val.to_owned());
+                protocol = Some(val.to_owned());
             } else if name.eq_ignore_ascii_case("Content-Type") {
                 content_type = Some(val.to_owned());
             } else if name.eq_ignore_ascii_case("Transfer-Encoding")
                 && val.to_ascii_lowercase().contains("chunked")
             {
                 chunked = true;
+            } else if name.eq_ignore_ascii_case("Content-Length") {
+                content_length = val.parse::<u64>().ok();
             }
         }
     }
-    Ok((status, proto, content_type, chunked))
+    Ok(HttpHead {
+        status,
+        protocol,
+        content_type,
+        chunked,
+        content_length,
+    })
 }
 
 fn is_launch_changed(status: u16, body: &str) -> bool {
@@ -156,25 +171,35 @@ impl Dial for RuntimeDial {
         .map_err(map_io)?;
         head.flush().map_err(map_io)?;
         let mut reader = BufReader::new(stream.try_clone().map_err(map_io)?);
-        let (status, protocol, content_type, chunked) = read_http_head(&mut reader)?;
-        if status != 200 {
+        let response = read_http_head(&mut reader)?;
+        if response.status != 200 {
             let mut body = Vec::new();
-            let _ = reader.by_ref().take(8192).read_to_end(&mut body);
+            if response.chunked {
+                let cr = ChunkedReader::new(&mut reader);
+                let _ = cr.take(8192).read_to_end(&mut body);
+            } else if let Some(len) = response.content_length {
+                let _ = reader.by_ref().take(len.min(8192)).read_to_end(&mut body);
+            } else {
+                let _ = head.shutdown(std::net::Shutdown::Write);
+                let _ = reader.by_ref().take(8192).read_to_end(&mut body);
+            }
             let text = String::from_utf8_lossy(&body).trim().to_owned();
-            if is_launch_changed(status, &text) {
+            if is_launch_changed(response.status, &text) {
                 return Err(DialError::Pool(PoolError::LaunchChanged(text)));
             }
             return Err(DialError::Pool(PoolError::Transport(format!(
-                "host runtime HTTP {status}: {text}"
+                "host runtime HTTP {}: {text}",
+                response.status
             ))));
         }
-        if protocol.as_deref() != Some(RUNTIME_PROTOCOL_VERSION)
-            || content_type.as_deref() != Some(GUEST_STREAM_TYPE)
+        if response.protocol.as_deref() != Some(RUNTIME_PROTOCOL_VERSION)
+            || response.content_type.as_deref() != Some(GUEST_STREAM_TYPE)
         {
             return Err(DialError::Pool(PoolError::Transport(
                 "unexpected guest stream protocol or content type".into(),
             )));
         }
+        let chunked = response.chunked;
         let mut body: Box<dyn Read + Send> = if chunked {
             Box::new(ChunkedReader::new(reader))
         } else {

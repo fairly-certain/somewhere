@@ -13,8 +13,8 @@ use std::time::Duration;
 use crate::PROTOCOL_VERSION;
 use crate::client::{
     ChunkedReader, ChunkedWriter, ClientError, GUEST_STREAM_TYPE, RUNTIME_PROTOCOL_HEADER,
-    RUNTIME_PROTOCOL_VERSION, connect_with_deadline, read_http_response_head, remaining,
-    valid_machine_id,
+    RUNTIME_PROTOCOL_VERSION, connect_with_deadline, read_http_error_body, read_http_response_head,
+    remaining, valid_machine_id,
 };
 use crate::frame::{
     self, ERROR_OUTPUT, EXIT, FAILURE, INPUT, INPUT_END, OUTPUT, READY, REQUEST, RESIZE,
@@ -184,29 +184,28 @@ pub fn open_via_runtime(
     writer_conn.flush()?;
 
     let mut reader = BufReader::new(stream);
-    let (status, proto, content_type, is_chunked) = read_http_response_head(&mut reader)?;
-    if proto.as_deref() != Some(RUNTIME_PROTOCOL_VERSION) {
+    let head = read_http_response_head(&mut reader)?;
+    if head.protocol.as_deref() != Some(RUNTIME_PROTOCOL_VERSION) {
         return Err(ClientError::Protocol {
             message: "guest stream runtime protocol differs".into(),
         });
     }
-    if status != 200 {
-        let mut body = Vec::new();
-        let _ = reader.by_ref().take(8192).read_to_end(&mut body);
-        let text = String::from_utf8_lossy(&body).trim().to_owned();
+    if head.status != 200 {
+        let text = read_http_error_body(&mut reader, &head, &writer_conn);
         return Err(ClientError::Runtime {
             message: if text.is_empty() {
-                format!("guest stream returned HTTP {status}")
+                format!("guest stream returned HTTP {}", head.status)
             } else {
-                format!("host runtime HTTP {status}: {text}")
+                format!("host runtime HTTP {}: {text}", head.status)
             },
         });
     }
-    if content_type.as_deref() != Some(GUEST_STREAM_TYPE) {
+    if head.content_type.as_deref() != Some(GUEST_STREAM_TYPE) {
         return Err(ClientError::Protocol {
             message: "unexpected guest stream content type".into(),
         });
     }
+    let is_chunked = head.is_chunked;
 
     let op_wait = remaining(deadline)?;
     reader.get_ref().set_read_timeout(Some(op_wait))?;

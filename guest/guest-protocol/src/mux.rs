@@ -395,25 +395,26 @@ impl MuxClient {
         )?;
         head.flush()?;
         let mut reader = BufReader::new(stream.try_clone()?);
-        let (status, protocol, content_type, chunked) =
-            client::read_http_response_head(&mut reader).map_err(|e| match e {
-                client::ClientError::Timeout => CallError::Timeout,
-                client::ClientError::Io(error) => CallError::Io(error),
-                other => refused(other.to_string()),
-            })?;
-        if status != 200 {
-            let mut body = Vec::new();
-            let _ = reader.by_ref().take(8192).read_to_end(&mut body);
-            let text = String::from_utf8_lossy(&body).trim().to_owned();
-            return Err(refused(format!("host runtime HTTP {status}: {text}")));
+        let response = client::read_http_response_head(&mut reader).map_err(|e| match e {
+            client::ClientError::Timeout => CallError::Timeout,
+            client::ClientError::Io(error) => CallError::Io(error),
+            other => refused(other.to_string()),
+        })?;
+        if response.status != 200 {
+            let text = client::read_http_error_body(&mut reader, &response, &head);
+            return Err(refused(format!(
+                "host runtime HTTP {}: {text}",
+                response.status
+            )));
         }
-        if protocol.as_deref() != Some(client::RUNTIME_PROTOCOL_VERSION)
-            || content_type.as_deref() != Some(client::GUEST_STREAM_TYPE)
+        if response.protocol.as_deref() != Some(client::RUNTIME_PROTOCOL_VERSION)
+            || response.content_type.as_deref() != Some(client::GUEST_STREAM_TYPE)
         {
             return Err(refused(
                 "unexpected guest stream protocol or content type".into(),
             ));
         }
+        let chunked = response.is_chunked;
         let mut body: Box<dyn Read + Send> = if chunked {
             Box::new(client::ChunkedReader::new(reader))
         } else {

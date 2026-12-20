@@ -243,25 +243,23 @@ pub fn execute_via_runtime(
     writer_conn.flush()?;
 
     let mut reader = BufReader::new(stream);
-    let (status, proto, content_type, is_chunked) = read_http_response_head(&mut reader)?;
-    if proto.as_deref() != Some(RUNTIME_PROTOCOL_VERSION) {
+    let head = read_http_response_head(&mut reader)?;
+    if head.protocol.as_deref() != Some(RUNTIME_PROTOCOL_VERSION) {
         return Err(ClientError::Protocol {
             message: "guest stream runtime protocol differs".into(),
         });
     }
-    if status != 200 {
-        let mut body = Vec::new();
-        let _ = reader.by_ref().take(8192).read_to_end(&mut body);
-        let text = String::from_utf8_lossy(&body).trim().to_owned();
+    if head.status != 200 {
+        let text = read_http_error_body(&mut reader, &head, &writer_conn);
         return Err(ClientError::Runtime {
             message: if text.is_empty() {
-                format!("guest stream returned HTTP {status}")
+                format!("guest stream returned HTTP {}", head.status)
             } else {
-                format!("host runtime HTTP {status}: {text}")
+                format!("host runtime HTTP {}: {text}", head.status)
             },
         });
     }
-    if content_type.as_deref() != Some(GUEST_STREAM_TYPE) {
+    if head.content_type.as_deref() != Some(GUEST_STREAM_TYPE) {
         return Err(ClientError::Protocol {
             message: "unexpected guest stream content type".into(),
         });
@@ -276,7 +274,7 @@ pub fn execute_via_runtime(
     frame::write_frame(&mut chunk_writer, REQUEST, &encode_request(&request))?;
     chunk_writer.flush()?;
 
-    if is_chunked {
+    if head.is_chunked {
         let mut chunk_reader = ChunkedReader::new(reader);
         execute_frames(
             &mut chunk_reader,
@@ -431,9 +429,18 @@ pub(crate) fn remaining(deadline: Instant) -> Result<Duration, ClientError> {
         .ok_or(ClientError::Timeout)
 }
 
+/// Parsed HTTP/1.1 response status and framing headers from the runtime socket.
+pub(crate) struct HttpResponseHead {
+    pub(crate) status: u16,
+    pub(crate) protocol: Option<String>,
+    pub(crate) content_type: Option<String>,
+    pub(crate) is_chunked: bool,
+    pub(crate) content_length: Option<u64>,
+}
+
 pub(crate) fn read_http_response_head<R: BufRead>(
     reader: &mut R,
-) -> Result<(u16, Option<String>, Option<String>, bool), ClientError> {
+) -> Result<HttpResponseHead, ClientError> {
     let mut status_line = String::new();
     if reader.read_line(&mut status_line)? == 0 {
         return Err(ClientError::Protocol {
@@ -447,9 +454,10 @@ pub(crate) fn read_http_response_head<R: BufRead>(
         .ok_or_else(|| ClientError::Protocol {
             message: format!("malformed runtime status line: {}", status_line.trim()),
         })?;
-    let mut proto = None;
+    let mut protocol = None;
     let mut content_type = None;
     let mut is_chunked = false;
+    let mut content_length = None;
     let mut terminated = false;
     for _ in 0..=MAX_HTTP_HEADER_LINES {
         let mut line = String::new();
@@ -466,7 +474,7 @@ pub(crate) fn read_http_response_head<R: BufRead>(
         if let Some((name, val)) = trimmed.split_once(':') {
             let val = val.trim();
             if name.eq_ignore_ascii_case(RUNTIME_PROTOCOL_HEADER) {
-                proto = Some(val.to_owned());
+                protocol = Some(val.to_owned());
             } else if name.eq_ignore_ascii_case("Content-Type") {
                 content_type = Some(val.to_owned());
             } else if name.eq_ignore_ascii_case("Transfer-Encoding")
@@ -475,6 +483,8 @@ pub(crate) fn read_http_response_head<R: BufRead>(
                     .any(|tok| tok.trim().eq_ignore_ascii_case("chunked"))
             {
                 is_chunked = true;
+            } else if name.eq_ignore_ascii_case("Content-Length") {
+                content_length = val.parse::<u64>().ok();
             }
         }
     }
@@ -483,7 +493,35 @@ pub(crate) fn read_http_response_head<R: BufRead>(
             message: "HTTP response headers exceeded maximum line count".into(),
         });
     }
-    Ok((status, proto, content_type, is_chunked))
+    Ok(HttpResponseHead {
+        status,
+        protocol,
+        content_type,
+        is_chunked,
+        content_length,
+    })
+}
+
+/// Reads a bounded non-200 HTTP error body without waiting for server EOF when framing
+/// (`Content-Length` or `Transfer-Encoding: chunked`) already bounds it. On unframed bodies,
+/// shuts down the request write half first so an HTTP/1.1 server waiting for the chunked
+/// request body does not stall until the handshake timeout.
+pub(crate) fn read_http_error_body<R: BufRead>(
+    reader: &mut R,
+    head: &HttpResponseHead,
+    writer: &UnixStream,
+) -> String {
+    let mut body = Vec::new();
+    if head.is_chunked {
+        let chunked = ChunkedReader::new(reader);
+        let _ = chunked.take(8192).read_to_end(&mut body);
+    } else if let Some(len) = head.content_length {
+        let _ = reader.by_ref().take(len.min(8192)).read_to_end(&mut body);
+    } else {
+        let _ = writer.shutdown(Shutdown::Write);
+        let _ = reader.by_ref().take(8192).read_to_end(&mut body);
+    }
+    String::from_utf8_lossy(&body).trim().to_owned()
 }
 
 #[cfg(test)]
@@ -608,9 +646,9 @@ mod tests {
         // Substring "unchunked" is not the "chunked" transfer-coding token.
         let mut non_chunked =
             std::io::Cursor::new(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: unchunked\r\n\r\n");
-        let (status, _, _, is_chunked) = read_http_response_head(&mut non_chunked).unwrap();
-        assert_eq!(status, 200);
-        assert!(!is_chunked);
+        let head = read_http_response_head(&mut non_chunked).unwrap();
+        assert_eq!(head.status, 200);
+        assert!(!head.is_chunked);
 
         // Bad chunk delimiter (not CRLF) must fail.
         let mut bad_delim = ChunkedReader::new(std::io::Cursor::new(b"3\r\nabcXX0\r\n\r\n"));
