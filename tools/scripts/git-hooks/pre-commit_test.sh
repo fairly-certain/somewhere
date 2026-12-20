@@ -8,7 +8,7 @@ hook="$(cd "$(dirname "$0")" && pwd)/pre-commit.sh"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 export XDG_CACHE_HOME="$work/cache" SOMEWHERE_HOOK_SKIP="lint secrets workflows typos"
-unset LOCAL SOMEWHERE_IN_REMOTE_SANDBOX
+unset LOCAL SOMEWHERE_IN_REMOTE_SANDBOX RUSTUP_TOOLCHAIN CARGO_BUILD_BUILD_DIR RUSTFLAGS
 export GIT_AUTHOR_NAME=test GIT_AUTHOR_EMAIL=test@example.invalid GIT_COMMITTER_NAME=test GIT_COMMITTER_EMAIL=test@example.invalid
 
 fail() { echo "FAIL: $*" >&2; exit 1; }
@@ -164,6 +164,26 @@ if command -v cargo >/dev/null 2>&1; then
   rm -rf "$fixtures/__pycache__" "$fixtures/helper.pyc" "$fixtures/ignored.txt"
   printf '/target/\ncrates/demo/src/extra.rs\n' >.gitignore
   git add .gitignore
+  # include_bytes!(concat!("...", $rel)) must track the referenced directory as a strict input.
+  bundle_dir="bundle-assets"
+  mkdir -p "$bundle_dir/docs"
+  printf 'v1\n' >"$bundle_dir/docs/guide.md"
+  cat >>crates/demo/src/lib.rs <<'EOF'
+macro_rules! embed_doc {
+    ($rel:literal) => {
+        include_bytes!(concat!("../../../bundle-assets/", $rel))
+    };
+}
+#[allow(dead_code)]
+const EMBEDDED_GUIDE: &[u8] = embed_doc!("docs/guide.md");
+EOF
+  git add "$bundle_dir/docs/guide.md" crates/demo/src/lib.rs
+  "$hook" 2>"$work/err" || fail "clean concat! include_bytes! tree should pass: $(cat "$work/err")"
+  grep -q 'rust: checking in the checkout' "$work/err" || fail "clean concat! tree should check in place: $(cat "$work/err")"
+  printf 'v2-unstaged\n' >"$bundle_dir/docs/guide.md"
+  "$hook" 2>"$work/err" || fail "unstaged change under concat! dir should not fail: $(cat "$work/err")"
+  grep -q "$bundle_dir/docs/guide.md has an unstaged change" "$work/err" || fail "unstaged change under concat! dir must take the snapshot: $(cat "$work/err")"
+  git checkout -q -- "$bundle_dir/docs/guide.md"
   # A staged deletion of the included file, with the file still on disk: the commit's tests
   # would not compile, so the check must not read the file from the checkout.
   git rm -q --cached "$fixtures/d.txt"
@@ -198,7 +218,7 @@ if command -v cargo >/dev/null 2>&1; then
         [[ -x "$program" && "$name" != ld.mold && ! -e "$nomold/$name" ]] && ln -s "$program" "$nomold/$name"
       done
     done
-    if PATH="$nomold" "$hook" 2>"$work/err"; then fail "a mold configuration with no ld.mold must fail"; fi
+    if env -u RUSTUP_TOOLCHAIN -u CARGO_BUILD_BUILD_DIR -u RUSTFLAGS PATH="$nomold" "$hook" 2>"$work/err"; then fail "a mold configuration with no ld.mold must fail"; fi
     grep -q "no ld.mold is on PATH: install it with \`sudo apt install mold\`" "$work/err" || fail "the missing mold should name the install command: $(cat "$work/err")"
     # Under RUSTUP_TOOLCHAIN=ohm on Linux x86_64, pre-commit clears RUSTFLAGS and skips the
     # mold preflight so Ohm uses its bundled wild linker.
@@ -212,12 +232,15 @@ if [[ "${1:-}" == "clippy" ]]; then
 fi
 EOF
     chmod +x "$ohm_stub/cargo"
-    OHM_ENV_OUT="$work/ohm-env" RUSTUP_TOOLCHAIN=ohm PATH="$ohm_stub:$nomold" "$hook" 2>"$work/err" || fail "RUSTUP_TOOLCHAIN=ohm should skip missing ld.mold preflight: $(cat "$work/err")"
-    grep -q '^CARGO_BUILD_BUILD_DIR=.*/\.cache/ohm-build-dir$' "$work/ohm-env" || fail "RUSTUP_TOOLCHAIN=ohm should export CARGO_BUILD_BUILD_DIR: $(cat "$work/ohm-env")"
+    env -u CARGO_BUILD_BUILD_DIR -u RUSTFLAGS OHM_ENV_OUT="$work/ohm-env" RUSTUP_TOOLCHAIN=ohm PATH="$ohm_stub:$nomold" "$hook" 2>"$work/err" || fail "RUSTUP_TOOLCHAIN=ohm should skip missing ld.mold preflight: $(cat "$work/err")"
+    grep -q '^CARGO_BUILD_BUILD_DIR=.*/\.cache/ohm-build-dir$' "$work/ohm-env" || fail "RUSTUP_TOOLCHAIN=ohm should export default CARGO_BUILD_BUILD_DIR: $(cat "$work/ohm-env")"
     grep -q '^RUSTFLAGS_SET=yes$' "$work/ohm-env" || fail "RUSTUP_TOOLCHAIN=ohm should export RUSTFLAGS: $(cat "$work/ohm-env")"
     grep -q '^RUSTFLAGS=$' "$work/ohm-env" || fail "RUSTUP_TOOLCHAIN=ohm should clear RUSTFLAGS on Linux x86_64: $(cat "$work/ohm-env")"
+    # Custom CARGO_BUILD_BUILD_DIR must be preserved under RUSTUP_TOOLCHAIN=ohm.
+    env -u RUSTFLAGS CARGO_BUILD_BUILD_DIR="$work/custom-ohm-dir" OHM_ENV_OUT="$work/ohm-env-custom" RUSTUP_TOOLCHAIN=ohm PATH="$ohm_stub:$nomold" "$hook" 2>"$work/err" || fail "RUSTUP_TOOLCHAIN=ohm with custom build dir should pass: $(cat "$work/err")"
+    grep -qx "CARGO_BUILD_BUILD_DIR=$work/custom-ohm-dir" "$work/ohm-env-custom" || fail "RUSTUP_TOOLCHAIN=ohm must preserve custom CARGO_BUILD_BUILD_DIR: $(cat "$work/ohm-env-custom")"
     if command -v ld.mold >/dev/null 2>&1; then
-      "$hook" 2>"$work/err" || fail "with ld.mold on PATH the check should pass: $(cat "$work/err")"
+      env -u RUSTUP_TOOLCHAIN -u CARGO_BUILD_BUILD_DIR -u RUSTFLAGS "$hook" 2>"$work/err" || fail "with ld.mold on PATH the check should pass: $(cat "$work/err")"
     fi
     git commit -q --no-verify -m mold-line
   fi

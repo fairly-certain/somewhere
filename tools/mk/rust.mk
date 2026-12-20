@@ -152,6 +152,6 @@ guestd-rust:
 	cargo fmt --check -p sw-guestd && \
 		cargo clippy -p sw-guestd --all-targets --locked -- -D warnings && \
 		cargo test -p sw-guestd --locked && \
-		RUSTC_WRAPPER= cargo build -p sw-guestd --locked --profile dist --target x86_64-unknown-linux-musl
+		$(DIST_CARGO_ENV) cargo build -p sw-guestd --locked --profile dist --target x86_64-unknown-linux-musl
 	SOMEWHERE_GUESTD_BINARY="$(abspath $(GUESTD_RUST))" $(GO) -C runtime test -count=1 -run '^TestExternalAgent' ./internal/guestcontrol/
 	SOMEWHERE_GUESTD_BINARY="$(abspath $(GUESTD_RUST))" $(GO) -C clients/cli test -count=1 -run '^TestVerify' ./pkg/version/ ./pkg/updater/

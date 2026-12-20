@@ -1,11 +1,23 @@
 GO ?= go
-# Auto-wire Ohm's shared build directory and bundled wild linker on Linux x86_64.
-# Stock Rust (RUSTUP_TOOLCHAIN unset) and dist/mutants/pre-push builds are untouched.
+# Release/dist builds always unset Ohm's RUSTFLAGS/CARGO_BUILD_BUILD_DIR overrides so Cargo
+# reads .cargo/dist.toml verbatim, even when invoked recursively or from an Ohm shell.
+DIST_CARGO_ENV := env -u RUSTFLAGS -u CARGO_BUILD_BUILD_DIR RUSTC_WRAPPER=
+# Auto-wire Ohm's shared build directory and bundled wild linker on Linux x86_64 ONLY for
+# pure local development goals. Stock Rust, empty goals, dist/release/live/mutants/pre-push,
+# mixed invocations, and dev-install DEV_PROFILE=dist are left untouched.
+OHM_DEV_GOALS := rust rust-fmt rust-clippy rust-test rust-test-slow-commits rust-sweep \
+	rust-power-loss rust-deny rust-boundary rust-contract-check client-core swd-debug \
+	skills skills-check skills-registry names names-check contract-check compat-check \
+	check smoke targeted dev-install conform-mock
 ifeq ($(RUSTUP_TOOLCHAIN),ohm)
-ifeq ($(filter swd-dist guestd-dist guestd-rust build-all install-local mutants-kernel mutants-diff pre-push,$(MAKECMDGOALS)),)
+ifneq ($(strip $(MAKECMDGOALS)),)
+ifneq ($(DEV_PROFILE),dist)
+ifeq ($(filter-out $(OHM_DEV_GOALS),$(MAKECMDGOALS)),)
 export CARGO_BUILD_BUILD_DIR ?= $(HOME)/.cache/ohm-build-dir
 ifeq ($(shell uname -s)-$(shell uname -m),Linux-x86_64)
 export RUSTFLAGS :=
+endif
+endif
 endif
 endif
 endif

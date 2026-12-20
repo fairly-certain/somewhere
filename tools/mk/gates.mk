@@ -23,7 +23,7 @@ swd-rust-gates:
 
 DOCKER_BUNDLE_DIR ?= $(HOME)/.config/somewhere/bundles/docker
 docker-bundle:
-	RUSTC_WRAPPER= cargo build -p sw-provider-docker --locked --profile dist --config .cargo/dist.toml --bin sw-kind-docker
+	$(DIST_CARGO_ENV) cargo build -p sw-provider-docker --locked --profile dist --config .cargo/dist.toml --bin sw-kind-docker
 	mkdir -p "$(DOCKER_BUNDLE_DIR)"
 	install -m 0700 target/dist/sw-kind-docker "$(DOCKER_BUNDLE_DIR)/sw-kind-docker"
 	"$(DOCKER_BUNDLE_DIR)/sw-kind-docker" manifest "$(DOCKER_BUNDLE_DIR)"
@@ -42,7 +42,7 @@ conform-mock:
 RUNS ?= 3
 PROVIDER_EVAL_BIN := target/provider-eval/bin
 provider-eval:
-	cargo build -p sw-conform -p sw-broker --locked --release --bin sw-conform --bin sw-broker
+	env -u RUSTFLAGS -u CARGO_BUILD_BUILD_DIR cargo build -p sw-conform -p sw-broker --locked --release --bin sw-conform --bin sw-broker
 	mkdir -p $(PROVIDER_EVAL_BIN)
 	$(GO) -C clients/cli build -o "$(abspath $(PROVIDER_EVAL_BIN))/somewhere" ./cmd/somewhere
 	ln -sf somewhere "$(abspath $(PROVIDER_EVAL_BIN))/sw"

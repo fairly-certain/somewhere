@@ -646,7 +646,7 @@ wrapper_runs() {
 # A call may span lines, so each such file is read whole. Members and includes are read from
 # the index, which is what is being committed.
 rust_inputs() {
-  local file target part out parts member
+  local file target part out parts member match is_concat
   for member in Cargo.toml Cargo.lock clippy.toml .clippy.toml rustfmt.toml .rustfmt.toml rust-toolchain rust-toolchain.toml .cargo; do
     printf 'S\t%s\n' "$member"
   done
@@ -655,9 +655,15 @@ rust_inputs() {
   done < <(sed -n '/^members *= *\[/,/\]/p' "$snapshot/Cargo.toml" 2>/dev/null | grep -o '"[^"]*"' | tr -d '"' || true)
   { git grep --cached -l -z -E 'include_(str|bytes)!' -- '*.rs' || true; } |
     while IFS= read -r -d '' file; do
-      { git show ":$file" | tr '\n' ' ' | grep -o -E 'include_(str|bytes)![[:space:]]*\([[:space:]]*"[^"]+"' || true; } |
-        sed -E 's/.*"([^"]+)"$/\1/' |
-        while IFS= read -r target; do
+      {
+        git show ":$file" | tr '\n' ' ' | grep -o -E 'include_(str|bytes)![[:space:]]*\([[:space:]]*("[^"]+"|concat![[:space:]]*\([[:space:]]*"[^"]+")' || true
+      } |
+        while IFS= read -r match; do
+          is_concat=0
+          case "$match" in
+            *concat!*) is_concat=1 ;;
+          esac
+          target="$(printf '%s\n' "$match" | sed -E 's/.*"([^"]+)"$/\1/')"
           case "$target" in /*) continue ;; esac
           # Resolve the path against the file's folder: each .. drops the element before it,
           # and a path that leaves the repository is skipped.
@@ -675,7 +681,9 @@ rust_inputs() {
           done
           [[ -n "$out" ]] || continue
           printf 'S\t%s\n' "$out"
-          [[ "$out" == */* ]] && printf 'D\t%s\n' "${out%/*}"
+          if [[ "$is_concat" -eq 0 && "$out" == */* ]]; then
+            printf 'D\t%s\n' "${out%/*}"
+          fi
         done
     done
   return 0

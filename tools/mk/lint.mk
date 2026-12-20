@@ -19,12 +19,16 @@ drift-static:
 	SOMEWHERE_AUDIT_SKIP_GO_CHECKS=1 ./tools/scripts/env-drift-audit/check-static.sh
 
 TOOLS_BIN := $(CURDIR)/tools/bin
-ACTIONLINT_BIN := $(TOOLS_BIN)/actionlint-$(ACTIONLINT_VERSION)
-GITLEAKS_BIN := $(TOOLS_BIN)/gitleaks-$(GITLEAKS_VERSION)
-DEADCODE_BIN := $(TOOLS_BIN)/deadcode-$(DEADCODE_VERSION)
+# Include host OS, arch, and Go toolchain version in cached lint binary names so a Go
+# upgrade or shared checkout migration never runs a stale or wrong-arch binary (critical
+# for deadcode's Go stdlib/AST analysis). Evaluated lazily once on first use.
+GO_TOOL_ID = $(eval GO_TOOL_ID := $(shell $(GO) env GOOS GOARCH GOVERSION | tr '\n' '-' | sed 's/-$$//'))$(GO_TOOL_ID)
+ACTIONLINT_BIN = $(TOOLS_BIN)/actionlint-$(ACTIONLINT_VERSION)-$(GO_TOOL_ID)
+GITLEAKS_BIN = $(TOOLS_BIN)/gitleaks-$(GITLEAKS_VERSION)-$(GO_TOOL_ID)
+DEADCODE_BIN = $(TOOLS_BIN)/deadcode-$(DEADCODE_VERSION)-$(GO_TOOL_ID)
 
-# Install a pinned Go tool binary into tools/bin/<name>-<version> if missing.
-# Uses a per-call temp GOBIN and atomic mv so parallel make invocations never collide.
+# Install a pinned Go tool binary into tools/bin/<name>-<version>-<goos>-<goarch>-<goversion>
+# if missing. Uses a per-call temp GOBIN and atomic mv so parallel make invocations never collide.
 define ensure_go_tool
 	@if [ ! -x "$(1)" ]; then \
 		mkdir -p "$(TOOLS_BIN)" || exit 1; \
