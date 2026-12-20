@@ -305,7 +305,7 @@ func uploadVerifiedFileFromDiskViaDaemonExec(ctx context.Context, access daemonA
 		})
 	}
 
-	stageScript := `set -e; ` +
+	stageScript := `set -e; umask 077; ` +
 		`stage="${TMPDIR:-/tmp}/.sw-up-$1.p$2"; trap 'rm -f "$stage"' EXIT; ` +
 		`base64 -d > "$stage"; ` +
 		`got_bytes=$(wc -c < "$stage" | tr -d '[:space:]'); ` +
@@ -440,6 +440,7 @@ func uploadVerifiedFileFromDiskViaDaemonExec(ctx context.Context, access daemonA
 	finalizeScript := `set -e; ` + targetPrefix +
 		`if [ -d "$target" ]; then echo "destination is a directory: $target" >&2; exit 68; fi; ` +
 		`[ "$2" = 1 ] && mkdir -p "$(dirname "$target")"; ` +
+		`[ -n "$4" ] && umask 077; ` +
 		`stage_prefix="${TMPDIR:-/tmp}/.sw-up-$3"; ` +
 		`tmp="$target.sw.tmp.$3"; ` +
 		`trap 'rm -f "$tmp" "$stage_prefix".p*' EXIT; ` +
@@ -630,7 +631,7 @@ func uploadVerifiedPayloadViaDaemonExec(
 		})
 	}
 
-	stageScript := `set -e; ` +
+	stageScript := `set -e; umask 077; ` +
 		`[ "$4" = 1 ] && if ! command -v gzip >/dev/null 2>&1; then cat >/dev/null; exit 67; fi; ` +
 		`stage="${TMPDIR:-/tmp}/.sw-up-$1.p$2"; trap 'rm -f "$stage"' EXIT; ` +
 		`base64 -d > "$stage"; ` +
@@ -733,6 +734,7 @@ func uploadVerifiedPayloadViaDaemonExec(
 	finalizeScript := `set -e; ` + targetPrefix +
 		`if [ -d "$target" ]; then echo "destination is a directory: $target" >&2; exit 68; fi; ` +
 		`[ "$2" = 1 ] && mkdir -p "$(dirname "$target")"; ` +
+		`[ -n "$4" ] && umask 077; ` +
 		`stage_prefix="${TMPDIR:-/tmp}/.sw-up-$3"; ` +
 		`tmp="$target.sw.tmp.$3"; ` +
 		`trap 'rm -f "$tmp" "$stage_prefix".p*' EXIT; ` +

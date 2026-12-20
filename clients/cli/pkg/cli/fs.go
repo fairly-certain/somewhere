@@ -316,7 +316,7 @@ type fsWriteRecord struct {
 
 func newFSWriteCommand(options *globalOptions, daemon daemonPaths) *cobra.Command {
 	var repoName, rootDir, fromFile, mode string
-	var mkdir bool
+	var mkdir, stream bool
 	command := &cobra.Command{
 		Use:   "write <machine> <path>",
 		Short: "Atomically write stdin or a local file into a running machine",
@@ -348,7 +348,7 @@ func newFSWriteCommand(options *globalOptions, daemon daemonPaths) *cobra.Comman
 			if err != nil {
 				return err
 			}
-			if mode == "" && workspaceScoped(targetPath) {
+			if !stream && mode == "" && workspaceScoped(targetPath) {
 				machine, _, err := resolveDaemonMachine(cmd.Context(), access, localHostName(options.config), args[0])
 				if err != nil {
 					return err
@@ -373,6 +373,7 @@ func newFSWriteCommand(options *globalOptions, daemon daemonPaths) *cobra.Comman
 				TargetPath:   targetPath,
 				Mkdir:        mkdir,
 				Mode:         mode,
+				ForceStream:  stream,
 				Data:         data,
 				Arg0:         "forge-fs-write",
 				FailCode:     "SW_FS_WRITE_FAILED",
@@ -396,6 +397,7 @@ func newFSWriteCommand(options *globalOptions, daemon daemonPaths) *cobra.Comman
 	command.Flags().StringVar(&rootDir, "root", "", "Resolve relative paths inside a directory under ~ (e.g. ~/work or eval-bench/turn8)")
 	command.Flags().BoolVar(&mkdir, "mkdir", true, "Create parent directories if they do not exist")
 	command.Flags().StringVar(&mode, "mode", "", "Optional octal file mode (e.g. 0644 or 0755)")
+	command.Flags().BoolVar(&stream, "stream", false, "Stream file bytes over the terminal channel instead of inlining stdin in the operation intent")
 	return command
 }
 

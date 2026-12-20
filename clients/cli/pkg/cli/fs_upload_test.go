@@ -812,3 +812,69 @@ func TestFSWriteSensitiveModeStreamsWithoutPersistingIntentStdin(t *testing.T) {
 		}
 	}
 }
+
+func TestFSWriteStreamFlagAndChunkedUmask(t *testing.T) {
+	t.Run("stream flag forces streaming even without owner-only mode", func(t *testing.T) {
+		guestHome := t.TempDir()
+		guestTarget := filepath.Join(guestHome, "streamed.txt")
+		sentinel := "SENTINEL_STREAM_FLAG_5521"
+		f := runGuestShellFake(t, guestHome, nil, nil)
+		_, stderr, err := f.run(sentinel, "fs", "write", "9054", guestTarget, "--mode", "0644", "--stream")
+		if err != nil {
+			t.Fatalf("fs write --stream failed: %v stderr=%q", err, stderr)
+		}
+		if len(f.sent) == 0 {
+			t.Fatal("expected at least one submitted intent")
+		}
+		for i, sent := range f.sent {
+			if stream, _ := sent.Arguments["stream"].(bool); !stream {
+				t.Fatalf("intent %d did not stream with --stream: args=%v", i, sent.Arguments)
+			}
+			if _, hasStdin := sent.Arguments["stdin"]; hasStdin {
+				t.Fatalf("intent %d persisted inline stdin with --stream", i)
+			}
+		}
+	})
+
+	t.Run("chunked upload creates staging files with owner-only permissions", func(t *testing.T) {
+		guestHome := t.TempDir()
+		guestTmp := t.TempDir()
+		guestTarget := filepath.Join(guestHome, "chunked-secret.bin")
+		payload := makeIncompressiblePayload(fsWriteChunkBytes + 4096)
+
+		var sawStagePerm bool
+		var badPerm os.FileMode
+		f, _ := runGuestShellFakeWithHooks(t, guestHome, []string{"TMPDIR=" + guestTmp}, &guestShellFakeHooks{
+			beforeExec: func(callIdx int, argv []string) {
+				entries, _ := os.ReadDir(guestTmp)
+				for _, e := range entries {
+					if strings.HasPrefix(e.Name(), ".sw-up-") {
+						if info, statErr := e.Info(); statErr == nil {
+							sawStagePerm = true
+							if info.Mode().Perm()&0o077 != 0 {
+								badPerm = info.Mode().Perm()
+							}
+						}
+					}
+				}
+			},
+		})
+		_, stderr, err := f.run(string(payload), "fs", "write", "9054", guestTarget, "--mode", "0600", "--stream")
+		if err != nil {
+			t.Fatalf("chunked sensitive fs write failed: %v stderr=%q", err, stderr)
+		}
+		if !sawStagePerm {
+			t.Fatal("expected to observe at least one staging chunk file in TMPDIR")
+		}
+		if badPerm != 0 {
+			t.Fatalf("staging chunk had group/other permissions %04o; want owner-only (umask 077)", badPerm)
+		}
+		info, err := os.Stat(guestTarget)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().Perm() != 0o600 {
+			t.Fatalf("guest mode = %04o, want 0600", info.Mode().Perm())
+		}
+	})
+}
