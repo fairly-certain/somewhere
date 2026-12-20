@@ -189,15 +189,15 @@ impl Drop for StoreLock {
 #[derive(Debug)]
 pub struct Store {
     path: PathBuf,
+    /// Persistent read-only connection for in-process reads, avoiding per-call open/close
+    /// and preserving `prepare_cached` statement reuse. Declared BEFORE `writer` so it closes
+    /// first and never blocks SQLite's clean WAL auto-checkpoint when `writer` drops.
+    reader_conn: RefCell<Option<Connection>>,
     writer: Connection,
     /// The current `synchronous` setting, so a transaction changes it only when it differs.
     synchronous: &'static str,
     /// What measures the store's volume, when anything does.
     gauge: Option<Gauge>,
-    /// Persistent read-only connection for in-process reads, avoiding per-call open/close
-    /// and preserving `prepare_cached` statement reuse. Declared before `_lock` so it closes
-    /// before the advisory lock unlocks.
-    reader_conn: RefCell<Option<Connection>>,
     /// Held for the store's life; declared last so connections close before the lock unlocks.
     _lock: StoreLock,
 }
