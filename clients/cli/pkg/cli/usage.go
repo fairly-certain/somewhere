@@ -14,29 +14,78 @@ import (
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/output"
 )
 
-// ExecuteContext runs a CLI invocation and preserves structured output when
-// Cobra stops at a flag error before parsing the requested format.
+type trackingWriter struct {
+	w       io.Writer
+	written int
+}
+
+func (t *trackingWriter) Write(p []byte) (int, error) {
+	n, err := t.w.Write(p)
+	t.written += n
+	return n, err
+}
+
+func parseRequestedOutputFormat(args []string) (output.Format, bool) {
+	flags := pflag.NewFlagSet("error output", pflag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	flags.ParseErrorsAllowlist.UnknownFlags = true
+	format := flags.StringP("output", "o", "", "")
+	quiet := flags.BoolP("quiet", "q", false, "")
+	if flags.Parse(args) != nil {
+		return "", false
+	}
+	if *quiet && !flags.Changed("output") {
+		return output.Quiet, true
+	}
+	if !flags.Changed("output") {
+		return output.Table, false
+	}
+	parsed, err := output.Parse(*format)
+	if err != nil {
+		return "", false
+	}
+	return parsed, true
+}
+
+func requestedStructuredFormat(root *cobra.Command, args []string) (output.Format, bool) {
+	if root != nil {
+		pf := root.PersistentFlags()
+		if pf.Changed("output") {
+			if raw, err := pf.GetString("output"); err == nil {
+				if parsed, parseErr := output.Parse(raw); parseErr == nil {
+					return parsed, encodedData(parsed) || parsed == output.JSONL
+				}
+			}
+			return "", false
+		}
+		if q, err := pf.GetBool("quiet"); err == nil && q {
+			return output.Quiet, false
+		}
+	}
+	parsed, ok := parseRequestedOutputFormat(args)
+	if !ok {
+		return "", false
+	}
+	return parsed, encodedData(parsed) || parsed == output.JSONL
+}
+
+// ExecuteContext runs a CLI invocation and guarantees a structured error envelope on
+// stdout when JSON, YAML, or JSONL output was requested and the command failed without
+// already writing structured output.
 func ExecuteContext(ctx context.Context, root *cobra.Command, args []string) error {
 	root.SetArgs(args)
-	onFlagError := root.FlagErrorFunc()
-	root.SetFlagErrorFunc(func(cmd *cobra.Command, err error) error {
-		err = onFlagError(cmd, err)
-		// Parse only the output flag here. The original error still prevents
-		// dispatch, and pflag stops at -- before inspecting guest arguments.
-		flags := pflag.NewFlagSet("error output", pflag.ContinueOnError)
-		flags.SetOutput(io.Discard)
-		flags.ParseErrorsAllowlist.UnknownFlags = true
-		format := flags.StringP("output", "o", "", "")
-		if flags.Parse(args) == nil {
-			parsed, parseErr := output.Parse(*format)
-			if parseErr == nil {
-				return printRefusal(cmd, parsed, err)
-			}
+	origOut := root.OutOrStdout()
+	tracker := &trackingWriter{w: origOut}
+	root.SetOut(tracker)
+	defer root.SetOut(origOut)
+
+	err := root.ExecuteContext(ctx)
+	if err != nil && !clierror.IsQuiet(err) && tracker.written == 0 {
+		if format, ok := requestedStructuredFormat(root, args); ok {
+			_ = printRefusal(root, format, err)
 		}
-		return err
-	})
-	defer root.SetFlagErrorFunc(onFlagError)
-	return root.ExecuteContext(ctx)
+	}
+	return err
 }
 
 // installUsageErrors turns cobra's bare usage failures into actionable errors.
