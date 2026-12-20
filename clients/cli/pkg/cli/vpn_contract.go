@@ -9,6 +9,7 @@ import (
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/clierror"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/contract"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/contract/problems"
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/kernel"
 	"golang.org/x/term"
 )
 
@@ -72,7 +73,19 @@ func trimLineEnd(data []byte) []byte {
 func contractError(err error) contract.ErrorResponse {
 	var refused *daemonRefusal
 	if errors.As(err, &refused) {
-		return contract.ErrorResponse{ContractVersion: contract.ContractVersionV9, Error: refused.detail}
+		detail := refused.detail
+		var cliErr *clierror.Error
+		if errors.As(err, &cliErr) {
+			if detail.Reason == nil && cliErr.Code != "" {
+				code := cliErr.Code
+				detail.Reason = &code
+			}
+			if (detail.Hint == nil || *detail.Hint == "") && cliErr.Hint != "" {
+				hint := cliErr.Hint
+				detail.Hint = &hint
+			}
+		}
+		return contract.ErrorResponse{ContractVersion: contract.ContractVersionV9, Error: detail}
 	}
 	return contract.ErrorResponse{ContractVersion: contract.ContractVersionV9, Error: problems.Detail(err)}
 }
@@ -80,6 +93,7 @@ func contractError(err error) contract.ErrorResponse {
 type structuredErrorResponse struct {
 	ContractVersion contract.ContractVersion `json:"contract_version" yaml:"contract_version"`
 	Operation       string                   `json:"operation,omitempty" yaml:"operation,omitempty"`
+	Retryable       bool                     `json:"retryable" yaml:"retryable"`
 	Error           contract.ErrorDetail     `json:"error" yaml:"error"`
 }
 
@@ -94,11 +108,61 @@ func operationIDOf(err error) string {
 	return ""
 }
 
+func retryableOf(err error, detail contract.ErrorDetail) bool {
+	var refused *daemonRefusal
+	if errors.As(err, &refused) && refused.retryable {
+		return true
+	}
+	var kErr *kernel.Error
+	if errors.As(err, &kErr) && kErr.Retryable {
+		return true
+	}
+	switch detail.Code {
+	case contract.ErrorCodeAuthorityUnavailable,
+		contract.ErrorCodeTimeout,
+		contract.ErrorCodeGatewayUnreachable,
+		contract.ErrorCodeLeaseHeld,
+		contract.ErrorCodeWhenBusyRejected:
+		return true
+	case contract.ErrorCodeAttemptSuperseded,
+		contract.ErrorCodeAuthenticationFailed,
+		contract.ErrorCodeBudgetExceeded,
+		contract.ErrorCodeCapabilityUnsupported,
+		contract.ErrorCodeCodeRequired,
+		contract.ErrorCodeDecisionDenied,
+		contract.ErrorCodeDecisionPending,
+		contract.ErrorCodeDelegationExpired,
+		contract.ErrorCodeDuplicateIdentity,
+		contract.ErrorCodeFailed,
+		contract.ErrorCodeGatewayIncompatible,
+		contract.ErrorCodeIntentConflict,
+		contract.ErrorCodeNoCompensation,
+		contract.ErrorCodeOutcomeUnknown,
+		contract.ErrorCodeRestartLimit,
+		contract.ErrorCodeStaleGeneration,
+		contract.ErrorCodeUnknownCapability:
+		// Non-retryable contract codes fall through to CLI code inspection.
+	}
+	var cliErr *clierror.Error
+	if errors.As(err, &cliErr) {
+		switch cliErr.Code {
+		case "SW_DAEMON_UNAVAILABLE",
+			"SW_DAEMON_RESTARTING",
+			"SW_VIEW_MOVING",
+			"SW_OUTPUT_OWNER_UNAVAILABLE",
+			"SW_TIMEOUT":
+			return true
+		}
+	}
+	return false
+}
+
 func structuredError(err error) structuredErrorResponse {
 	resp := contractError(err)
 	return structuredErrorResponse{
 		ContractVersion: resp.ContractVersion,
 		Operation:       operationIDOf(err),
+		Retryable:       retryableOf(err, resp.Error),
 		Error:           resp.Error,
 	}
 }
