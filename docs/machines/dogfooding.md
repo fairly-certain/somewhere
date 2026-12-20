@@ -27,6 +27,44 @@ SOMEWHERE_PROVIDER=boat SOMEWHERE_MACHINE=sw-dev-1 sw env up blueprints/somewher
 
 To boot new sandboxes in seconds with warm caches, checkpoint a provisioned sandbox into a golden snapshot (for example `sw-dev`) and bind a named instance profile in `~/.config/somewhere/config.toml` (such as `boat-dev` with `from = "sw-dev"`).
 
+### Shared remote `mbx` cache (Cloudflare R2 / S3)
+
+Both Boat dev sandboxes and `tools/scripts/boat-desktop-qa.py` can share compiled Rust artifacts through a Cloudflare R2 or S3 bucket via `mr-boxington` (`mbx`).
+
+**Environment variables:**
+
+- `MBX_REMOTE_URL` — Bucket or prefix URL (for example `s3://somewhere-mbx-cache/rust`).
+- `MBX_REMOTE_NAMESPACE` — Cache namespace. `blueprints/somewhere-dev.env.ts` defaults to `fairly-certain/somewhere`. `boat-desktop-qa.py` defaults per app (`fairly-certain/somewhere-desktop` and `fairly-certain/plugged-in-desktop`) so `--app both` keeps builds separate.
+- `MBX_REMOTE_MODE` — `read-write` (default) or `read-only`.
+- `MBX_REMOTE_S3_ENDPOINT` — S3-compatible endpoint URL (for Cloudflare R2, `https://<account-id>.r2.cloudflarestorage.com`).
+- `MBX_REMOTE_S3_REGION` — S3 region. Defaults to `auto` when `MBX_REMOTE_S3_ENDPOINT` is set or `MBX_REMOTE_URL` starts with `s3://`.
+- `AWS_EC2_METADATA_DISABLED=true` — Exported automatically in `/etc/profile.d/forge-dev.sh` and `boat-desktop-qa.py` so off-EC2 Boat sandboxes never stall probing IMDSv2.
+- Credentials (host or `0600` file only, never in `/etc/profile.d/`): `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, and optionally `AWS_SESSION_TOKEN` or `MBX_REMOTE_TOKEN`.
+
+**Boat dev sandboxes (`blueprints/somewhere-dev.env.ts`):**
+
+Pass non-secret fields via `createForgeDevBlueprint({ mbxRemote: { url, namespace, mode, s3Endpoint, s3Region } })`. The blueprint writes single-quoted `export MBX_REMOTE_*` lines and `AWS_EC2_METADATA_DISABLED="true"` into `/etc/profile.d/forge-dev.sh` (`0644`), and rejects secret keys. On login or shell startup, `/etc/profile.d/forge-dev.sh` sources `"${XDG_CONFIG_HOME:-$HOME/.config}/mbx/remote.env"` when it is a regular file owned by the current user (with shell tracing disabled during the source). Place bucket credentials there with locked-down permissions:
+
+```bash
+install -d -m 700 "${XDG_CONFIG_HOME:-$HOME/.config}/mbx"
+umask 077
+cat >"${XDG_CONFIG_HOME:-$HOME/.config}/mbx/remote.env" <<'EOF'
+export AWS_ACCESS_KEY_ID='...'
+export AWS_SECRET_ACCESS_KEY='...'
+EOF
+chmod 600 "${XDG_CONFIG_HOME:-$HOME/.config}/mbx/remote.env"
+```
+
+**Remote desktop QA (`tools/scripts/boat-desktop-qa.py` / `qa-remote`):**
+
+Set the same `MBX_REMOTE_*` and credential env vars on the host (or pass `--mbx-remote-url`, `--mbx-remote-namespace`, `--mbx-remote-mode`, `--mbx-remote-s3-endpoint`, `--mbx-remote-s3-region` on `up` or `smoke`). When `MBX_REMOTE_URL` is configured, the harness installs pinned `mbx 2.4.0` (SHA-256 verified), ensures `~/.config/mbx` is `0700`, and uploads `~/.config/mbx/remote.env` via `sw fs write --mode 0600` over stdin so credentials never appear in CLI arguments or logs. Pass `--no-mbx` or set `MBX_DISABLE=1` to bypass `mbx` completely.
+
+**Secret hygiene and bucket lifecycle:**
+
+- Never put credentials in world-readable `/etc/profile.d/forge-dev.sh` (`0644`). Always keep them in `~/.config/mbx/remote.env` (`0600` inside a `0700` directory).
+- Issue separate bucket tokens for `read-only` consumers (PR or untrusted QA runs) and `read-write` writers (trusted dev sandboxes or release builders).
+- Configure a bucket lifecycle expiration rule (for example **7–14 days**, and at least 1 day) on the R2/S3 bucket. `mbx` does not delete remote cache objects itself.
+
 ## 2. Optional: back it with a warm `sw pool`
 
 Configure a `sw-dev` pool in `pools.yaml` beside `~/.config/somewhere/config.toml`, then fill it once:
@@ -130,7 +168,7 @@ make dev-install DEV_PROFILE=gates
 
 To build and stress-test real Rune desktop windows remotely without touching your host display or daemon, use `tools/scripts/boat-desktop-qa.py` (or `make qa-remote` inside either desktop repo). It defaults to `boat` (`included_pool`) and accepts any Debian/Ubuntu Somewhere compute provider via `--instance <provider>` (`daytona` with a 15-minute TTL and `modal` are `payg`, so check `sw provider list` before switching away from `boat`).
 
-**Guest image contract:** the target image must be Debian/Ubuntu with `apt-get`, `sudo`, Mesa `lavapipe` (`mesa-vulkan-drivers` providing `/usr/share/vulkan/icd.d/*lvp*.json`), and Rust (`rustup`/`cargo`). The harness detects the remote user's `$HOME` dynamically (e.g. `/home/user` on Boat), verifies the lavapipe ICD before building, provisions `xvfb`, borderless `openbox`, `xdotool`, `at-spi2-core`, and standalone MIT `cua-driver` (`--no-overlay`, telemetry disabled, no `cua-perception`), installs an in-guest Python helper (`$HOME/cua-qa/cua_qa.py`), and pulls screenshots and `report.json` back via `sw fs sync --pull` (even when a check fails). Pass `--features <list>` on `up`/`smoke` when a build needs optional Cargo features (for example `--features plugged-in-live`).
+**Guest image contract:** the target image must be Debian/Ubuntu with `apt-get`, `sudo`, Mesa `lavapipe` (`mesa-vulkan-drivers` providing `/usr/share/vulkan/icd.d/*lvp*.json`), and Rust (`rustup`/`cargo`). The harness detects the remote user's `$HOME` dynamically (e.g. `/home/user` on Boat), verifies the lavapipe ICD before building, installs pinned `mbx 2.4.0` (pass `--no-mbx` or `MBX_DISABLE=1` to disable; see [Shared remote `mbx` cache](#shared-remote-mbx-cache-cloudflare-r2--s3) for R2/S3 setup), provisions `xvfb`, borderless `openbox`, `xdotool`, `at-spi2-core`, and standalone MIT `cua-driver` (`--no-overlay`, telemetry disabled, no `cua-perception`), installs an in-guest Python helper (`$HOME/cua-qa/cua_qa.py`), and pulls screenshots and `report.json` back via `sw fs sync --pull` (even when a check fails). Pass `--features <list>` on `up`/`smoke` when a build needs optional Cargo features (for example `--features plugged-in-live`).
 
 ### One-shot agent-safe smoke run (recommended)
 
