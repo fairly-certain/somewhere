@@ -54,7 +54,7 @@ jobs:
             clients/cli/go.sum
             runtime/go.sum
             tools/go.sum
-          cache: true # zizmor: ignore[cache-poisoning] -- read-only CI (contents: read); publishes no release artifacts
+          cache: ${{ github.event_name != 'push' && !inputs.release_build }} # zizmor: ignore[cache-poisoning] -- disabled on tag/release_build signing runs; read-only CI otherwise
       - name: Download pinned private Go module
         env:
           SOMEWHERE_NET_READ_KEY: ${{ secrets.SOMEWHERE_NET_READ_KEY }}
@@ -102,7 +102,7 @@ jobs:
             clients/cli/go.sum
             runtime/go.sum
             tools/go.sum
-          cache: true # zizmor: ignore[cache-poisoning] -- read-only CI (contents: read); publishes no release artifacts
+          cache: ${{ github.event_name != 'push' && !inputs.release_build }} # zizmor: ignore[cache-poisoning] -- disabled on tag/release_build signing runs; read-only CI otherwise
       # forge-checks reads the workspace's crates with cargo metadata. Pinned by commit: zizmor
       # requires it for actions outside actions/*.
       - uses: dtolnay/rust-toolchain@d5e4d57b030548f435d0befec15ff413a2c60eff # 1.100.0
@@ -155,7 +155,7 @@ jobs:
             clients/cli/go.sum
             runtime/go.sum
             tools/go.sum
-          cache: true # zizmor: ignore[cache-poisoning] -- read-only CI (contents: read); publishes no release artifacts
+          cache: ${{ github.event_name != 'push' && !inputs.release_build }} # zizmor: ignore[cache-poisoning] -- disabled on tag/release_build signing runs; read-only CI otherwise
       - name: Download pinned private Go module
         env:
           SOMEWHERE_NET_READ_KEY: ${{ secrets.SOMEWHERE_NET_READ_KEY }}
@@ -289,7 +289,7 @@ jobs:
             clients/cli/go.sum
             runtime/go.sum
             tools/go.sum
-          cache: true # zizmor: ignore[cache-poisoning] -- read-only CI (contents: read); publishes no release artifacts
+          cache: ${{ github.event_name != 'push' && !inputs.release_build }} # zizmor: ignore[cache-poisoning] -- disabled on tag/release_build signing runs; read-only CI otherwise
       # The Go contract types and samples against the schemas, and the kernel's registration
       # rule: it needs Go and the Rust toolchain, which this job already has warm.
       - name: Contract drift
@@ -382,7 +382,7 @@ jobs:
             clients/cli/go.sum
             runtime/go.sum
             tools/go.sum
-          cache: true # zizmor: ignore[cache-poisoning] -- read-only CI (contents: read); publishes no release artifacts
+          cache: ${{ github.event_name != 'push' && !inputs.release_build }} # zizmor: ignore[cache-poisoning] -- disabled on tag/release_build signing runs; read-only CI otherwise
       - name: Rust guest agent
         run: make guestd-rust
 
@@ -408,7 +408,7 @@ jobs:
             clients/cli/go.sum
             runtime/go.sum
             tools/go.sum
-          cache: true # zizmor: ignore[cache-poisoning] -- read-only CI (contents: read); publishes no release artifacts
+          cache: ${{ github.event_name != 'push' && !inputs.release_build }} # zizmor: ignore[cache-poisoning] -- disabled on tag/release_build signing runs; read-only CI otherwise
       - uses: dtolnay/rust-toolchain@d5e4d57b030548f435d0befec15ff413a2c60eff # 1.100.0
       - uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
         with:
@@ -474,7 +474,7 @@ jobs:
             clients/cli/go.sum
             runtime/go.sum
             tools/go.sum
-          cache: true # zizmor: ignore[cache-poisoning] -- read-only CI (contents: read); publishes no release artifacts
+          cache: ${{ github.event_name != 'push' && !inputs.release_build }} # zizmor: ignore[cache-poisoning] -- disabled on tag/release_build signing runs; read-only CI otherwise
       - name: Download pinned private Go module
         env:
           SOMEWHERE_NET_READ_KEY: ${{ secrets.SOMEWHERE_NET_READ_KEY }}
