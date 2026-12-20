@@ -18,8 +18,26 @@ config-reference:
 drift-static:
 	SOMEWHERE_AUDIT_SKIP_GO_CHECKS=1 ./tools/scripts/env-drift-audit/check-static.sh
 
+TOOLS_BIN := $(CURDIR)/tools/bin
+ACTIONLINT_BIN := $(TOOLS_BIN)/actionlint-$(ACTIONLINT_VERSION)
+GITLEAKS_BIN := $(TOOLS_BIN)/gitleaks-$(GITLEAKS_VERSION)
+DEADCODE_BIN := $(TOOLS_BIN)/deadcode-$(DEADCODE_VERSION)
+
+# Install a pinned Go tool binary into tools/bin/<name>-<version> if missing.
+# Uses a per-call temp GOBIN and atomic mv so parallel make invocations never collide.
+define ensure_go_tool
+	@if [ ! -x "$(1)" ]; then \
+		mkdir -p "$(TOOLS_BIN)" || exit 1; \
+		tmp="$$(mktemp -d "$(TOOLS_BIN)/.install.XXXXXX")" || exit 1; \
+		GOBIN="$$tmp" $(GO) -C tools install "$(2)" || { rm -rf "$$tmp"; exit 1; }; \
+		mv -f "$$tmp/$(3)" "$(1)" || { rm -rf "$$tmp"; exit 1; }; \
+		rm -rf "$$tmp"; \
+	fi
+endef
+
 workflow-lint:
-	$(GO) -C tools run github.com/rhysd/actionlint/cmd/actionlint@$(ACTIONLINT_VERSION) -config-file "$(CURDIR)/.github/actionlint.yaml" "$(CURDIR)"/.github/workflows/*.yml
+	$(call ensure_go_tool,$(ACTIONLINT_BIN),github.com/rhysd/actionlint/cmd/actionlint@$(ACTIONLINT_VERSION),actionlint)
+	"$(ACTIONLINT_BIN)" -config-file "$(CURDIR)/.github/actionlint.yaml" "$(CURDIR)"/.github/workflows/*.yml
 
 shell-syntax:
 	@for file in $(SHELL_FILES); do bash -n "$$file"; done
@@ -40,7 +58,8 @@ public-hygiene:
 	python3 tools/scripts/public-hygiene.py
 
 secret-scan:
-	$(GO) -C tools run github.com/zricethezav/gitleaks/v8@$(GITLEAKS_VERSION) detect --source "$(CURDIR)" --redact --no-banner
+	$(call ensure_go_tool,$(GITLEAKS_BIN),github.com/zricethezav/gitleaks/v8@$(GITLEAKS_VERSION),gitleaks)
+	"$(GITLEAKS_BIN)" detect --source "$(CURDIR)" --redact --no-banner
 
 # Security audit of the workflows: expression injection into shell, token persistence, broad permissions.
 # --offline skips the checks that call the GitHub API, so it needs no token.
@@ -95,9 +114,8 @@ lint-planted:
 # Evaluate against GOOS=linux GOARCH=amd64 (matching CI) so running on macOS does not hide
 # Linux-only entry points under runtime/internal/machined and report false positives.
 dead-code:
-	@mkdir -p "$(CURDIR)/tools/bin" && \
-	GOBIN="$(CURDIR)/tools/bin" $(GO) -C tools install golang.org/x/tools/cmd/deadcode@$(DEADCODE_VERSION) || exit 1; \
-	for mod in $(GO_MODULES); do \
-		out="$$(cd "$$mod" && GOOS=linux GOARCH=amd64 "$(CURDIR)/tools/bin/deadcode" -test ./...)" || exit 1; \
+	$(call ensure_go_tool,$(DEADCODE_BIN),golang.org/x/tools/cmd/deadcode@$(DEADCODE_VERSION),deadcode)
+	@for mod in $(GO_MODULES); do \
+		out="$$(cd "$$mod" && GOOS=linux GOARCH=amd64 "$(DEADCODE_BIN)" -test ./...)" || exit 1; \
 		if [ -n "$$out" ]; then printf '=== %s ===\n%s\n' "$$mod" "$$out"; echo "unreachable functions: remove them, or call them from a test that checks real behavior" >&2; exit 1; fi; \
 	done
