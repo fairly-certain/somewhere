@@ -329,6 +329,32 @@ pub fn decode_call(data: &[u8]) -> Result<Call, DecodeError> {
     })
 }
 
+/// Lightweight top-level JSON scanner that extracts `(method, user)` from a v2 call envelope
+/// without parsing or allocating `"params"`. Full envelope and parameter validation runs in the
+/// worker via [`decode_call`].
+pub fn peek_call_method_and_user(data: &[u8]) -> Result<(String, String), DecodeError> {
+    let Some((fields, has_unknown)) = crate::json::peek_object_fields(data, &["method", "user"])
+    else {
+        return Err(DecodeError("invalid call JSON".into()));
+    };
+    if has_unknown {
+        return Err(DecodeError("call has an unknown field".into()));
+    }
+    let mut method = String::new();
+    let mut user = String::new();
+    for (name, val) in fields {
+        match name.as_str() {
+            "method" => method = val.unwrap_or_default(),
+            "user" => user = val.unwrap_or_default(),
+            _ => {}
+        }
+    }
+    if method.is_empty() {
+        return Err(DecodeError("call.method is required".into()));
+    }
+    Ok((method, user))
+}
+
 /// A whole call's failure: a stable machine code and a human message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Failure {
@@ -504,5 +530,91 @@ mod tests {
         assert_eq!(ready.protocol, 2);
         assert_eq!(ready.boot_id, "boot");
         assert!(ready.capabilities.iter().any(|c| c == "fs.patch"));
+    }
+
+    #[test]
+    fn peek_call_method_and_user_matches_decode_call_without_parsing_params() {
+        // Escaped strings and surrogate pairs in method/user
+        let escaped = br#"{"user":"d\u0065v","method":"fs\u002eread","params":{"nested":{"arr":[1,"a\"b}","{not_a_key}"]}}}"#;
+        assert_eq!(
+            peek_call_method_and_user(escaped).unwrap(),
+            ("fs.read".into(), "dev".into())
+        );
+        // Arbitrary key order with params first and duplicate keys (last wins)
+        let reordered =
+            br#"{"params":{"data":"xxx"},"method":"old","user":"first","method":"cas.put","user":"alice"}"#;
+        assert_eq!(
+            peek_call_method_and_user(reordered).unwrap(),
+            ("cas.put".into(), "alice".into())
+        );
+        // Large base64 payload (2 MiB) parses cleanly
+        let big = format!(
+            r#"{{"params":{{"data_b64":"{}"}},"method":"cas.put","user":"worker"}}"#,
+            "A".repeat(2 << 20)
+        );
+        assert_eq!(
+            peek_call_method_and_user(big.as_bytes()).unwrap(),
+            ("cas.put".into(), "worker".into())
+        );
+        // Null user leaves user empty; missing method, unknown field, non-object rejected
+        assert_eq!(
+            peek_call_method_and_user(br#"{"method":"ping","user":null}"#).unwrap(),
+            ("ping".into(), String::new())
+        );
+        assert!(peek_call_method_and_user(br#"{"params":{}}"#).is_err());
+        assert!(peek_call_method_and_user(br#"{"method":"ping","extra":1}"#).is_err());
+        assert!(peek_call_method_and_user(br#"{"method":"","user":"dev"}"#).is_err());
+        assert!(peek_call_method_and_user(br#"["ping"]"#).is_err());
+        assert!(peek_call_method_and_user(br#"{"method":"ping","params":{}} trailing"#).is_err());
+    }
+
+    #[test]
+    fn peek_enforces_exact_case_trailing_null_and_strict_nested_json() {
+        // Exact case only: folded names are treated as unknown fields, never matched.
+        assert!(peek_call_method_and_user(br#"{"METHOD":"ping"}"#).is_err());
+        assert!(peek_call_method_and_user(br#"{"method":"ping","USER":"dev"}"#).is_err());
+        assert!(peek_call_method_and_user(br#"{"method":"ping","Params":{}}"#).is_err());
+
+        // Trailing duplicate null clears the earlier value (last-value wins).
+        assert_eq!(
+            peek_call_method_and_user(br#"{"method":"ping","user":"alice","user":null}"#).unwrap(),
+            ("ping".into(), String::new())
+        );
+        assert!(
+            peek_call_method_and_user(br#"{"method":"ping","method":null}"#).is_err(),
+            "trailing null method must clear method and fail as missing"
+        );
+
+        // Malformed nested params are rejected even though params are not materialized.
+        for bad in [
+            &br#"{"method":"ping","params":{"a":}}"#[..],
+            br#"{"method":"ping","params":[1,2,]}"#,
+            br#"{"method":"ping","params":{1:2}}"#,
+            br#"{"method":"ping","params":[}]}"#,
+            br#"{"method":"ping","params":{"a":01}}"#,
+            br#"{"method":"ping","params":{"a":1.}}"#,
+            br#"{"method":"ping","params":{"a":1e}}"#,
+            br#"{"method":"ping","params":{"a":"\x"}}"#,
+            br#"{"method":"ping","params":{"a":"\u12"}}"#,
+            br#"{"method":"ping","params":{"a":"ok" "b":1}}"#,
+            br#"{"method":"ping","params":{"a":tr}}"#,
+        ] {
+            assert!(
+                peek_call_method_and_user(bad).is_err(),
+                "expected reject for {}",
+                String::from_utf8_lossy(bad)
+            );
+        }
+
+        // Nesting depth limit matches Parser::value (10,000 including the outer call object).
+        let deep = |n: usize| {
+            let mut out = br#"{"method":"ping","params":"#.to_vec();
+            out.extend(std::iter::repeat_n(b'[', n));
+            out.extend(std::iter::repeat_n(b']', n));
+            out.push(b'}');
+            out
+        };
+        assert!(peek_call_method_and_user(&deep(9_999)).is_ok());
+        assert!(peek_call_method_and_user(&deep(10_000)).is_err());
     }
 }

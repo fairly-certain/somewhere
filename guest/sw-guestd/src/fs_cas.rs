@@ -5,10 +5,11 @@
 //! chunk probing, verified chunk insertion, and atomic 3-way conflict-checked tree application.
 
 pub(crate) use crate::fs_cas_apply::apply;
+use crate::fs_stat_cache;
 use crate::fs_transfer::{hash_file, hex_digest, is_hex64};
 use crate::fsys;
 use crate::path_guard::{self, io_problem, problem};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, OwnedFd};
@@ -25,14 +26,41 @@ const MAX_MANIFEST_ENTRIES: usize = 100_000;
 const MIN_CHUNK_BYTES: usize = 4096;
 const MAX_CAS_CACHE_BYTES: u64 = 512 << 20;
 const CAS_RECONCILE_EVERY: u64 = 128;
+const MAX_RECENT_DIGESTS: usize = 32_768;
+const CHUNK_MTIME_REFRESH_MS: i64 = 60_000;
 static CAS_TEMP_SERIAL: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Default)]
 struct StoreState {
     tracked_bytes: Option<u64>,
     puts_since_scan: u64,
+    recent_seq: u64,
+    recent_digests: HashMap<String, u64>,
+    recent_order: VecDeque<(u64, String)>,
     #[cfg(test)]
     scan_count: u64,
+}
+
+impl StoreState {
+    fn mark_recent(&mut self, digest: &str) {
+        self.recent_seq = self.recent_seq.saturating_add(1);
+        let seq = self.recent_seq;
+        self.recent_digests.insert(digest.to_owned(), seq);
+        self.recent_order.push_back((seq, digest.to_owned()));
+        while self.recent_digests.len() > MAX_RECENT_DIGESTS {
+            let Some((old_seq, old_digest)) = self.recent_order.pop_front() else {
+                self.recent_digests.clear();
+                break;
+            };
+            if self.recent_digests.get(&old_digest) == Some(&old_seq) {
+                self.recent_digests.remove(&old_digest);
+            }
+        }
+        if self.recent_order.len() > MAX_RECENT_DIGESTS * 2 {
+            let digests = &self.recent_digests;
+            self.recent_order.retain(|(s, d)| digests.get(d) == Some(s));
+        }
+    }
 }
 
 type StoreId = (u64, u64);
@@ -137,7 +165,7 @@ fn account_and_evict_cas_locked(
     {
         state.scan_count = state.scan_count.saturating_add(1);
     }
-    match evict_cas_over_budget(store, keep, budget) {
+    match evict_cas_over_budget(store, keep, budget, &mut state.recent_digests) {
         Some(total) => {
             state.tracked_bytes = Some(total);
             state.puts_since_scan = 0;
@@ -150,9 +178,14 @@ fn account_and_evict_cas_locked(
     }
 }
 
-fn evict_cas_over_budget(store: &OwnedFd, keep: &str, budget: u64) -> Option<u64> {
+fn evict_cas_over_budget(
+    store: &OwnedFd,
+    keep: &str,
+    budget: u64,
+    recent: &mut HashMap<String, u64>,
+) -> Option<u64> {
     let listing = std::fs::read_dir(format!("/proc/self/fd/{}", store.as_raw_fd())).ok()?;
-    let mut entries: Vec<(i64, u64, String, String)> = Vec::new();
+    let mut entries: Vec<(bool, u64, i64, u64, String, String)> = Vec::new();
     let mut total = 0u64;
     let mut scan_complete = true;
     for shard_res in listing {
@@ -193,7 +226,15 @@ fn evict_cas_over_budget(store: &OwnedFd, keep: &str, budget: u64) -> Option<u64
             match fsys::lstat_at(&shard_fd, &name) {
                 Ok(st) if st.is_file() => {
                     total = total.saturating_add(st.size);
-                    entries.push((st.mtime_ms, st.size, shard_name.clone(), name));
+                    let seq = recent.get(&name).copied();
+                    entries.push((
+                        seq.is_some(),
+                        seq.unwrap_or(0),
+                        st.mtime_ms,
+                        st.size,
+                        shard_name.clone(),
+                        name,
+                    ));
                 }
                 Ok(_) => {}
                 Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {}
@@ -206,8 +247,10 @@ fn evict_cas_over_budget(store: &OwnedFd, keep: &str, budget: u64) -> Option<u64
     if total <= budget {
         return scan_complete.then_some(total);
     }
-    entries.sort_by_key(|(mtime, _, _, _)| *mtime);
-    for (_, size, shard_name, name) in entries {
+    // Evict unreferenced chunks first (oldest mtime first); only if still over budget evict
+    // recently confirmed chunks in least-recently-seen order.
+    entries.sort_by_key(|(is_recent, seq, mtime, _, _, _)| (*is_recent, *seq, *mtime));
+    for (_, _, _, size, shard_name, name) in entries {
         if total <= budget {
             break;
         }
@@ -218,6 +261,7 @@ fn evict_cas_over_budget(store: &OwnedFd, keep: &str, budget: u64) -> Option<u64
         if let Ok(shard_fd) = fsys::openat(store, &shard_name, flags, 0)
             && fsys::unlinkat(&shard_fd, &name).is_ok()
         {
+            recent.remove(&name);
             total = total.saturating_sub(size);
         }
     }
@@ -355,6 +399,17 @@ impl ManifestWalk {
                 self.truncated = true;
                 return Ok(());
             }
+            if let Some((sha256, chunks)) = fs_stat_cache::lookup_chunks(stat, self.chunk_size) {
+                self.total_bytes = self.total_bytes.saturating_add(stat.size);
+                self.entries.push(CasManifestEntry {
+                    path,
+                    size: stat.size,
+                    mode: stat.permissions() & 0o777,
+                    sha256,
+                    chunks,
+                });
+                continue;
+            }
             let (fd, opened_stat) =
                 match fsys::open_regular(dir, &name).map_err(|e| io_problem(&e, &path))? {
                     Ok(pair) => pair,
@@ -368,6 +423,17 @@ impl ManifestWalk {
             let mut file = File::from(fd);
             let (size, sha256, chunks) =
                 hash_file_chunks(&mut file, &path, self.chunk_size, &mut self.buf)?;
+            if size == opened_stat.size
+                && let Ok(post_stat) = fsys::fstat(&file)
+                && fs_stat_cache::same_identity(opened_stat, post_stat)
+            {
+                fs_stat_cache::store_chunks(
+                    post_stat,
+                    self.chunk_size,
+                    sha256.clone(),
+                    chunks.clone(),
+                );
+            }
             self.total_bytes = self.total_bytes.saturating_add(size);
             self.entries.push(CasManifestEntry {
                 path,
@@ -415,6 +481,8 @@ pub(crate) fn missing(home: &str, req: &CasMissingReq) -> Result<CasMissingResp,
     let store = open_cas_store(home)?;
     let mut seen = HashSet::new();
     let mut missing = Vec::new();
+    let lock = store_lock(store_id(&store)?);
+    let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
     for digest in &req.digests {
         if !is_hex64(digest) {
             return Err(problem(
@@ -426,18 +494,15 @@ pub(crate) fn missing(home: &str, req: &CasMissingReq) -> Result<CasMissingResp,
             continue;
         }
         let present = match open_shard(&store, digest, false)? {
-            Some(shard_fd) => match fsys::open_regular(&shard_fd, digest) {
-                Ok(Ok((fd, st))) if st.size <= MAX_CAS_PUT_BYTES as u64 => {
-                    // Refresh mtime so chunks reused by the active wave stay at the newest end
-                    // of LRU eviction while remaining missing chunks upload.
-                    touch_chunk_mtime(&File::from(fd));
-                    true
-                }
-                _ => false,
+            Some(shard_fd) => match fsys::lstat_at(&shard_fd, digest) {
+                Ok(st) => st.is_file() && st.size <= MAX_CAS_PUT_BYTES as u64,
+                Err(_) => false,
             },
             None => false,
         };
-        if !present {
+        if present {
+            state.mark_recent(digest);
+        } else {
             missing.push(digest.clone());
         }
     }
@@ -448,8 +513,13 @@ pub(crate) fn missing(home: &str, req: &CasMissingReq) -> Result<CasMissingResp,
     clippy::disallowed_methods,
     reason = "guest-side LRU mtime refresh for reused CAS chunks has no daemon Clock"
 )]
-fn touch_chunk_mtime(file: &File) {
-    let _ = file.set_modified(std::time::SystemTime::now());
+fn touch_chunk_mtime_if_stale(file: &File, mtime_ms: i64) {
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64);
+    if now_ms.saturating_sub(mtime_ms) >= CHUNK_MTIME_REFRESH_MS {
+        let _ = file.set_modified(std::time::SystemTime::now());
+    }
 }
 
 pub(crate) fn put(home: &str, req: &CasPutReq) -> Result<CasPutResp, Problem> {
@@ -491,7 +561,10 @@ fn put_with_budget(home: &str, req: &CasPutReq, budget: u64) -> Result<CasPutRes
                 .map(|(_, h)| h == req.digest)
                 .unwrap_or(false)
         {
-            touch_chunk_mtime(&existing);
+            touch_chunk_mtime_if_stale(&existing, st.mtime_ms);
+            let lock = store_lock(id);
+            let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            state.mark_recent(&req.digest);
             return Ok(CasPutResp {
                 stored: false,
                 size: data.len() as u64,
@@ -524,6 +597,7 @@ fn put_with_budget(home: &str, req: &CasPutReq, budget: u64) -> Result<CasPutRes
         let _ = fsys::unlinkat(&shard_fd, &temp);
         return Err(io_problem(&e, &req.digest));
     }
+    state.mark_recent(&req.digest);
     account_and_evict_cas_locked(
         &mut state,
         &store,
@@ -1016,7 +1090,7 @@ mod tests {
         }
         let tracked = get_tracked_for_test(id).expect("tracked total must be recorded");
         assert!(tracked <= budget, "tracked {tracked} > budget {budget}");
-        let on_disk = evict_cas_over_budget(&store, "", u64::MAX).unwrap();
+        let on_disk = evict_cas_over_budget(&store, "", u64::MAX, &mut HashMap::new()).unwrap();
         assert_eq!(
             on_disk, tracked,
             "tracked bytes must match actual bytes on disk after concurrent puts"
@@ -1054,6 +1128,108 @@ mod tests {
         assert_eq!(by_path["multi.bin"].sha256, sha(&multi));
         assert_eq!(by_path["multi.bin"].chunks.len(), 2);
 
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn missing_protects_hot_older_chunk_from_eviction() {
+        let base = temp_home("evict-hot");
+        let home = base.to_str().unwrap();
+        let store = open_cas_store(home).unwrap();
+        let budget = 260u64;
+
+        let a = vec![b'a'; 100];
+        let b = vec![b'b'; 100];
+        let c = vec![b'c'; 150];
+        let da = sha(&a);
+        let db = sha(&b);
+        let dc = sha(&c);
+
+        for (d, bytes) in [(&da, &a), (&db, &b)] {
+            put_with_budget(
+                home,
+                &CasPutReq {
+                    root: "work".into(),
+                    digest: d.clone(),
+                    data_b64: b64::encode(bytes),
+                },
+                budget,
+            )
+            .unwrap();
+        }
+        // Make chunk A appear much older on disk than chunk B.
+        let shard_a = open_shard(&store, &da, false).unwrap().unwrap();
+        let file_a = File::from(fsys::open_regular(&shard_a, &da).unwrap().unwrap().0);
+        file_a
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(100))
+            .unwrap();
+        let shard_b = open_shard(&store, &db, false).unwrap().unwrap();
+        let file_b = File::from(fsys::open_regular(&shard_b, &db).unwrap().unwrap().0);
+        file_b
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(2000))
+            .unwrap();
+
+        // Confirm chunk A exists via `missing`: this must protect A over unreferenced B.
+        let miss = missing(
+            home,
+            &CasMissingReq {
+                root: "work".into(),
+                digests: vec![da.clone()],
+            },
+        )
+        .unwrap();
+        assert!(miss.missing.is_empty());
+
+        // Put C (150 bytes): total 350 > budget 260, so one old chunk must be evicted.
+        // B must be evicted while hot chunk A and new chunk C remain present.
+        put_with_budget(
+            home,
+            &CasPutReq {
+                root: "work".into(),
+                digest: dc.clone(),
+                data_b64: b64::encode(&c),
+            },
+            budget,
+        )
+        .unwrap();
+
+        assert!(
+            fsys::lstat_at(&shard_a, &da).is_ok(),
+            "older chunk confirmed by missing must NOT be evicted"
+        );
+        let shard_c = open_shard(&store, &dc, false).unwrap().unwrap();
+        assert!(fsys::lstat_at(&shard_c, &dc).is_ok());
+        assert!(
+            fsys::lstat_at(&shard_b, &db).is_err(),
+            "unreferenced chunk B should have been evicted to fit budget"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn pre_rename_conflict_check_bypasses_poisoned_stat_cache() {
+        let base = temp_home("poisoned-cache");
+        let home = base.to_str().unwrap();
+        let target = base.join("work/file.txt");
+        let original = b"live-content".to_vec();
+        std::fs::write(&target, &original).unwrap();
+        let root = path_guard::open_root(home, "work").unwrap();
+        let (_, st) = fsys::open_regular(root.fd(), "file.txt").unwrap().unwrap();
+        let future_now = st.mtime_ns.max(st.ctime_ns) + 10_000_000_000;
+        let poisoned = sha(b"stale-cached");
+        fs_stat_cache::store_whole_at(st, poisoned.clone(), future_now);
+
+        // Even with a poisoned cache entry present, uncached check must rehash live bytes.
+        let entry = crate::fs_cas_apply::inspect_live_regular(&root, "file.txt", false).unwrap();
+        match entry {
+            crate::fs_cas_apply::LiveEntry::Regular { sha256, .. } => {
+                assert_eq!(sha256, sha(&original));
+                assert_ne!(sha256, poisoned);
+            }
+            _ => panic!("expected regular entry"),
+        }
+        fs_stat_cache::invalidate_read_meta(st);
         let _ = std::fs::remove_dir_all(&base);
     }
 }

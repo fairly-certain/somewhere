@@ -16,6 +16,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
 use crate::cas_sync_plan::{CasSyncBaseline, check_tree_path_collisions, plan_cas_sync};
+#[path = "cas_stat_cache.rs"]
+mod stat_cache;
 use crate::error::{ProviderError, ProviderRefusal};
 use crate::file_transfer::{FileTransferReply, sha256_hex};
 use crate::guest_cas::{
@@ -63,6 +65,22 @@ impl LocalTreeSource {
         machine: &str,
         chunk_size: usize,
     ) -> Result<(Self, Vec<GuestCasManifestEntry>), ProviderError> {
+        Self::scan_with_cache(
+            root,
+            machine,
+            chunk_size,
+            stat_cache::global(),
+            stat_cache::now_ns(),
+        )
+    }
+
+    fn scan_with_cache(
+        root: &Path,
+        machine: &str,
+        chunk_size: usize,
+        cache: &stat_cache::CasStatCache,
+        now_ns: i128,
+    ) -> Result<(Self, Vec<GuestCasManifestEntry>), ProviderError> {
         let chunk_size = chunk_size.clamp(4096, MAX_CAS_CHUNK_BYTES);
         let mut entries = Vec::new();
         let mut chunk_locations = HashMap::new();
@@ -73,6 +91,8 @@ impl LocalTreeSource {
             "",
             machine,
             chunk_size,
+            cache,
+            now_ns,
             &mut scratch,
             &mut entries,
             &mut chunk_locations,
@@ -162,6 +182,8 @@ fn scan_dir(
     prefix: &str,
     machine: &str,
     chunk_size: usize,
+    cache: &stat_cache::CasStatCache,
+    now_ns: i128,
     buf: &mut [u8],
     entries: &mut Vec<GuestCasManifestEntry>,
     chunk_locations: &mut HashMap<String, (String, u64, usize)>,
@@ -213,6 +235,8 @@ fn scan_dir(
                 &rel,
                 machine,
                 chunk_size,
+                cache,
+                now_ns,
                 buf,
                 entries,
                 chunk_locations,
@@ -247,10 +271,35 @@ fn scan_dir(
             .resource(machine)
             .into());
         }
+        let stat_key = stat_cache::StatKey::from_metadata(&meta, chunk_size);
+        let file_size = meta.len();
+        if let Some(cached) = cache.lookup_at(&stat_key, now_ns) {
+            for (idx, digest) in cached.chunks.iter().enumerate() {
+                let chunk_offset = (idx as u64).saturating_mul(chunk_size as u64);
+                let len = file_size
+                    .saturating_sub(chunk_offset)
+                    .min(chunk_size as u64) as usize;
+                chunk_locations
+                    .entry(digest.clone())
+                    .or_insert_with(|| (rel.clone(), chunk_offset, len));
+            }
+            entries.push(GuestCasManifestEntry {
+                path: rel,
+                size: file_size,
+                mode: raw_mode & 0o777,
+                sha256: cached.sha256,
+                chunks: cached.chunks,
+            });
+            continue;
+        }
         let mut file = File::open(&full).map_err(|e| ProviderError::Failed {
             reason: crate::error::reason::SW_PROVIDER_READ_FAILED,
             message: format!("open {rel}: {e}"),
         })?;
+        let pre_key = file
+            .metadata()
+            .ok()
+            .map(|m| stat_cache::StatKey::from_metadata(&m, chunk_size));
         let mut whole: Option<Sha256> = None;
         let mut pending_single: Option<(Vec<u8>, String)> = None;
         let mut chunks = Vec::new();
@@ -308,6 +357,22 @@ fn scan_dir(
         } else {
             sha256_hex(&[])
         };
+        if offset == file_size
+            && let Some(pre) = pre_key
+            && let Ok(post_meta) = file.metadata()
+        {
+            let post_key = stat_cache::StatKey::from_metadata(&post_meta, chunk_size);
+            if post_key == pre {
+                cache.store_at(
+                    post_key,
+                    stat_cache::CachedHash {
+                        sha256: whole_hex.clone(),
+                        chunks: chunks.clone(),
+                    },
+                    now_ns,
+                );
+            }
+        }
         entries.push(GuestCasManifestEntry {
             path: rel,
             size: offset,
@@ -456,7 +521,6 @@ pub async fn sync_tree_negotiated(
         } else {
             chunk_size.clamp(4096, MAX_CAS_CHUNK_BYTES as u32)
         };
-        let (source, src_entries) = LocalTreeSource::scan(local_root, machine, eff_chunk as usize)?;
         match cas
             .manifest(
                 op,
@@ -484,6 +548,8 @@ pub async fn sync_tree_negotiated(
                     .resource(machine)
                     .into());
                 }
+                let (source, src_entries) =
+                    LocalTreeSource::scan(local_root, machine, eff_chunk as usize)?;
                 let plan = plan_cas_sync(
                     machine,
                     &src_entries,
@@ -1478,5 +1544,82 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&dir2);
         let _ = std::fs::remove_dir_all(&dir3);
+    }
+
+    #[test]
+    fn stat_cache_hits_on_unchanged_and_invalidates_on_change_or_chunk_size() {
+        let dir = std::env::temp_dir().join(format!(
+            "sw-cas-stat-cache-test-{}-{}",
+            std::process::id(),
+            jiff::Timestamp::UNIX_EPOCH.as_nanosecond()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file_path = dir.join("multi.bin");
+        let payload: Vec<u8> = (0..10_000).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&file_path, &payload).unwrap();
+
+        let cache = stat_cache::CasStatCache::new();
+        let meta = std::fs::symlink_metadata(&file_path).unwrap();
+        let file_ts = stat_cache::StatKey::from_metadata(&meta, 4096).latest_ts_ns();
+        let settled_now = file_ts + stat_cache::RACY_CLEAN_WINDOW_NS + 1_000_000_000;
+
+        // Racy-clean timestamp (within 2s window) must bypass both store and lookup.
+        let racy_now = file_ts + 500_000_000;
+        let _ = LocalTreeSource::scan_with_cache(&dir, "vm-1", 4096, &cache, racy_now).unwrap();
+        assert_eq!(cache.stats(), (0, 1));
+        assert_eq!(cache.len(), 0, "racy-clean entry must not be stored");
+
+        // Settled timestamp: first scan misses and populates the isolated cache.
+        let (src1, entries1) =
+            LocalTreeSource::scan_with_cache(&dir, "vm-1", 4096, &cache, settled_now).unwrap();
+        assert_eq!(cache.stats(), (0, 2));
+        assert_eq!(entries1.len(), 1);
+        assert_eq!(entries1[0].chunks.len(), 3);
+        assert_eq!(entries1[0].sha256, sha256_hex(&payload));
+        assert_eq!(
+            src1.read_chunk(&entries1[0].chunks[2], "vm-1").unwrap(),
+            payload[8192..]
+        );
+
+        let (src2, entries2) =
+            LocalTreeSource::scan_with_cache(&dir, "vm-1", 4096, &cache, settled_now).unwrap();
+        assert_eq!(cache.stats(), (1, 2), "repeat scan should hit stat cache");
+        assert_eq!(entries2, entries1);
+        assert_eq!(
+            src2.read_chunk(&entries2[0].chunks[1], "vm-1").unwrap(),
+            payload[4096..8192]
+        );
+
+        // Changing chunk size must miss the cache and re-chunk accurately.
+        let (_, entries_big) =
+            LocalTreeSource::scan_with_cache(&dir, "vm-1", 8192, &cache, settled_now).unwrap();
+        assert_eq!(cache.stats(), (1, 3));
+        assert_eq!(entries_big[0].chunks.len(), 2);
+        assert_eq!(entries_big[0].sha256, sha256_hex(&payload));
+
+        // Same-size overwrite must invalidate when mtime advances (and even without mtime
+        // change when within the racy-clean window).
+        let mut modified = payload.clone();
+        modified[0] ^= 0xFF;
+        std::fs::write(&file_path, &modified).unwrap();
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&file_path)
+            .unwrap();
+        let prev_mtime = f.metadata().unwrap().modified().unwrap();
+        f.set_modified(prev_mtime + std::time::Duration::from_secs(10))
+            .unwrap();
+        drop(f);
+        let mod_meta = std::fs::symlink_metadata(&file_path).unwrap();
+        let mod_now = stat_cache::StatKey::from_metadata(&mod_meta, 4096).latest_ts_ns()
+            + stat_cache::RACY_CLEAN_WINDOW_NS
+            + 1_000_000_000;
+        let (_, entries3) =
+            LocalTreeSource::scan_with_cache(&dir, "vm-1", 4096, &cache, mod_now).unwrap();
+        assert_eq!(entries3[0].sha256, sha256_hex(&modified));
+        assert!(cache.len() <= stat_cache::MAX_ENTRIES);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

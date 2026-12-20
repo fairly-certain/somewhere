@@ -374,7 +374,6 @@ pub(crate) fn stage_write(
         file.write_all(&data)
             .map_err(|e| io_problem(&e, &req.path))?;
     }
-    file.sync_data().map_err(|e| io_problem(&e, &req.path))?;
 
     Ok(TransferStageWriteResp {
         bytes_written: data.len() as u64,

@@ -99,40 +99,48 @@ impl AppleGuest {
             .constraint("exec: no terminal")
             .into());
         }
-        let listed = self.tools.list(None).await.map_err(|e| unread(&e))?;
-        let Some(machine) = listed.into_iter().find(|m| m.id == name) else {
-            return Err(ProviderRefusal::new(
-                reason::SW_PROVIDER_TARGET_ABSENT,
-                format!("{} lists no machine {name}", self.id),
-            )
-            .resource(name)
-            .into());
-        };
-        let state = machine.state();
-        if state != MachineState::Running {
-            return Ok(RunReply::NotRunning { state });
-        }
-        let helpers = self
-            .tools
-            .runtime_helpers(name, None)
-            .await
-            .map_err(|e| unread(&e))?;
-        let [(_, helper)] = helpers.as_slice() else {
-            return Err(ProviderRefusal::new(
-                reason::SW_PROVIDER_FAILED,
-                format!(
-                    "{name} runs with {} runtime helpers, not one, so no command is sent to a guest picked at random; stop and start it with sw fleet sleep and wake",
-                    helpers.len()
-                ),
-            )
-            .resource(name)
-            .into());
+        let helper = if let Some(cached) = self.tools.cached_helper(name) {
+            cached
+        } else {
+            let listed = self.tools.list(None).await.map_err(|e| unread(&e))?;
+            let Some(machine) = listed.into_iter().find(|m| m.id == name) else {
+                return Err(ProviderRefusal::new(
+                    reason::SW_PROVIDER_TARGET_ABSENT,
+                    format!("{} lists no machine {name}", self.id),
+                )
+                .resource(name)
+                .into());
+            };
+            let state = machine.state();
+            if state != MachineState::Running {
+                return Ok(RunReply::NotRunning { state });
+            }
+            let gen_before = self.tools.lifecycle_gen(name);
+            let helpers = self
+                .tools
+                .runtime_helpers(name, None)
+                .await
+                .map_err(|e| unread(&e))?;
+            let [(_, helper)] = helpers.as_slice() else {
+                return Err(ProviderRefusal::new(
+                    reason::SW_PROVIDER_FAILED,
+                    format!(
+                        "{name} runs with {} runtime helpers, not one, so no command is sent to a guest picked at random; stop and start it with sw fleet sleep and wake",
+                        helpers.len()
+                    ),
+                )
+                .resource(name)
+                .into());
+            };
+            self.tools
+                .cache_helper_if_gen(name, helper.clone(), gen_before);
+            helper.clone()
         };
         let (dir, env) = self.place(name, &request);
-        let output = self
+        let output = match self
             .tools
             .exec(GuestExec {
-                helper,
+                helper: &helper,
                 user: self.user.as_deref(),
                 dir: &dir,
                 env: &env,
@@ -141,7 +149,18 @@ impl AppleGuest {
                 timeout: request.timeout,
             })
             .await
-            .map_err(|e| unread(&e))?;
+        {
+            Ok(out) => {
+                if out.status != 0 {
+                    self.tools.invalidate_helper(name);
+                }
+                out
+            }
+            Err(e) => {
+                self.tools.invalidate_helper(name);
+                return Err(unread(&e));
+            }
+        };
         Ok(RunReply::Ran(
             RunOutput {
                 status: output.status,
@@ -182,4 +201,175 @@ impl Executor for AppleGuest {
 /// The executor of an instance over `tools`.
 pub(crate) fn executor(id: InstanceId, tools: Tools, user: Option<String>) -> Arc<dyn Executor> {
     Arc::new(AppleGuest { id, tools, user })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+    use sw_compute::{Clock, ProcessError, ProcessOutput, ProcessRequest, ProcessRunner};
+
+    #[derive(Debug)]
+    struct FakeClock(Mutex<jiff::Timestamp>);
+    impl Clock for FakeClock {
+        fn now(&self) -> jiff::Timestamp {
+            *self.0.lock().unwrap()
+        }
+        fn sleep<'a>(
+            &'a self,
+            _span: jiff::SignedDuration,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+            Box::pin(async {})
+        }
+    }
+
+    struct CountingRunner {
+        calls: Mutex<Vec<Vec<String>>>,
+        fail_exec: Mutex<bool>,
+        exec_status: Mutex<i32>,
+        list_status: Mutex<String>,
+        on_ps: Mutex<Option<Box<dyn Fn() + Send>>>,
+    }
+    impl std::fmt::Debug for CountingRunner {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("CountingRunner").finish_non_exhaustive()
+        }
+    }
+    impl ProcessRunner for CountingRunner {
+        fn run(
+            &self,
+            request: ProcessRequest,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<ProcessOutput, ProcessError>> + Send + '_>,
+        > {
+            Box::pin(async move {
+                let mut cmd = vec![request.program.to_string_lossy().into_owned()];
+                cmd.extend(request.args.iter().cloned());
+                self.calls.lock().unwrap().push(cmd);
+                if request.args.starts_with(&["machine".into(), "ls".into()]) {
+                    let status = self.list_status.lock().unwrap().clone();
+                    return Ok(ProcessOutput {
+                        status: 0,
+                        stdout: format!(r#"[{{"id":"vm-1","status":"{status}"}}]"#).into_bytes(),
+                        stderr: Vec::new(),
+                        truncated: 0,
+                    });
+                }
+                if request.program.to_string_lossy() == "/bin/ps" {
+                    if let Some(hook) = self.on_ps.lock().unwrap().take() {
+                        hook();
+                    }
+                    return Ok(ProcessOutput {
+                        status: 0,
+                        stdout: b"42 /x/container-runtime-linux start --uuid vm-1-abcdef\n"
+                            .to_vec(),
+                        stderr: Vec::new(),
+                        truncated: 0,
+                    });
+                }
+                if *self.fail_exec.lock().unwrap() {
+                    return Err(ProcessError::Timeout {
+                        program: request.program.to_string_lossy().into_owned(),
+                        timeout: request.timeout,
+                    });
+                }
+                Ok(ProcessOutput {
+                    status: *self.exec_status.lock().unwrap(),
+                    stdout: b"ok\n".to_vec(),
+                    stderr: b"plain exit\n".to_vec(),
+                    truncated: 0,
+                })
+            })
+        }
+    }
+
+    fn block_on<F: std::future::Future>(fut: F) -> F::Output {
+        let mut fut = std::pin::pin!(fut);
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        loop {
+            if let std::task::Poll::Ready(out) = fut.as_mut().poll(&mut cx) {
+                return out;
+            }
+        }
+    }
+
+    #[test]
+    fn caches_helper_within_ttl_and_invalidates_on_expiry_error_and_lifecycle() {
+        let runner = Arc::new(CountingRunner {
+            calls: Mutex::new(Vec::new()),
+            fail_exec: Mutex::new(false),
+            exec_status: Mutex::new(0),
+            list_status: Mutex::new("running".into()),
+            on_ps: Mutex::new(None),
+        });
+        let clock = Arc::new(FakeClock(Mutex::new(jiff::Timestamp::UNIX_EPOCH)));
+        let tools = Tools::new(
+            runner.clone(),
+            clock.clone(),
+            std::path::PathBuf::from("/usr/local/bin/container"),
+        );
+        let guest = AppleGuest {
+            id: InstanceId::new("apple-mac").unwrap(),
+            tools: tools.clone(),
+            user: Some("dev".into()),
+        };
+        let req = RunRequest::home("vm-1", ["true"], jiff::SignedDuration::from_secs(5));
+
+        // 1st call: ls + ps + exec (3 commands).
+        let _ = block_on(guest.reply(req.clone())).unwrap();
+        assert_eq!(runner.calls.lock().unwrap().len(), 3);
+
+        // 2nd call within TTL: exec only (4 commands total).
+        *clock.0.lock().unwrap() = jiff::Timestamp::UNIX_EPOCH
+            .checked_add(jiff::SignedDuration::from_secs(5))
+            .unwrap();
+        let _ = block_on(guest.reply(req.clone())).unwrap();
+        assert_eq!(runner.calls.lock().unwrap().len(), 4);
+
+        // 3rd call past TTL: ls + ps + exec again (7 commands total).
+        *clock.0.lock().unwrap() = jiff::Timestamp::UNIX_EPOCH
+            .checked_add(jiff::SignedDuration::from_secs(11))
+            .unwrap();
+        let _ = block_on(guest.reply(req.clone())).unwrap();
+        assert_eq!(runner.calls.lock().unwrap().len(), 7);
+
+        // Lifecycle stop invalidates cache -> next call re-resolves.
+        let _ = block_on(tools.stop("vm-1", None));
+        let _ = block_on(guest.reply(req.clone())).unwrap();
+        assert_eq!(runner.calls.lock().unwrap().len(), 11);
+
+        // Exec error invalidates cache -> next call re-resolves without replaying.
+        *runner.fail_exec.lock().unwrap() = true;
+        assert!(block_on(guest.reply(req.clone())).is_err());
+        *runner.fail_exec.lock().unwrap() = false;
+        let _ = block_on(guest.reply(req.clone())).unwrap();
+        assert_eq!(runner.calls.lock().unwrap().len(), 15);
+
+        // Non-zero exit invalidates cache without matching stderr strings and without replaying.
+        *runner.exec_status.lock().unwrap() = 1;
+        let reply = block_on(guest.reply(req.clone())).unwrap();
+        assert!(matches!(reply, RunReply::Ran(_)));
+        assert_eq!(runner.calls.lock().unwrap().len(), 16);
+        assert!(tools.cached_helper("vm-1").is_none());
+
+        // Discovery racing with stop() must not populate the cache.
+        *runner.exec_status.lock().unwrap() = 0;
+        let tools_race = tools.clone();
+        *runner.on_ps.lock().unwrap() = Some(Box::new(move || {
+            tools_race.invalidate_helper("vm-1");
+        }));
+        let _ = block_on(guest.reply(req)).unwrap();
+        assert!(
+            tools.cached_helper("vm-1").is_none(),
+            "stale discovery racing with stop/invalidation must not repopulate cache"
+        );
+
+        // list() observing machine not running bumps generation and blocks stale insert.
+        let gen_before = tools.lifecycle_gen("vm-1");
+        *runner.list_status.lock().unwrap() = "stopped".into();
+        let _ = block_on(tools.list(None)).unwrap();
+        assert!(!tools.cache_helper_if_gen("vm-1", "vm-1-abcdef".into(), gen_before));
+        assert!(tools.cached_helper("vm-1").is_none());
+    }
 }

@@ -21,6 +21,8 @@ pub(crate) struct Stat {
     pub(crate) mode: u32,
     pub(crate) size: u64,
     pub(crate) mtime_ms: i64,
+    pub(crate) mtime_ns: i128,
+    pub(crate) ctime_ns: i128,
     pub(crate) uid: u32,
     pub(crate) gid: u32,
     /// The device and inode: the file's identity whatever name reaches it.
@@ -33,6 +35,8 @@ impl Stat {
             mode: raw.st_mode,
             size: raw.st_size as u64,
             mtime_ms: raw.st_mtime * 1000 + raw.st_mtime_nsec / 1_000_000,
+            mtime_ns: i128::from(raw.st_mtime) * 1_000_000_000 + i128::from(raw.st_mtime_nsec),
+            ctime_ns: i128::from(raw.st_ctime) * 1_000_000_000 + i128::from(raw.st_ctime_nsec),
             uid: raw.st_uid,
             gid: raw.st_gid,
             id: (raw.st_dev, raw.st_ino),
@@ -184,11 +188,11 @@ pub(crate) fn lstat_at(dir: &OwnedFd, name: &str) -> io::Result<Stat> {
     Ok(Stat::from(&raw))
 }
 
-pub(crate) fn fstat(fd: &OwnedFd) -> io::Result<Stat> {
+pub(crate) fn fstat(fd: impl std::os::fd::AsFd) -> io::Result<Stat> {
     // SAFETY: an all-zero stat is a valid value of this plain C struct.
     let mut raw: libc::stat = unsafe { std::mem::zeroed() };
-    // SAFETY: fstat writes one live stat for a descriptor the caller owns.
-    check(unsafe { libc::fstat(fd.as_raw_fd(), &mut raw) })?;
+    // SAFETY: fstat writes one live stat for a descriptor the caller borrows.
+    check(unsafe { libc::fstat(fd.as_fd().as_raw_fd(), &mut raw) })?;
     Ok(Stat::from(&raw))
 }
 

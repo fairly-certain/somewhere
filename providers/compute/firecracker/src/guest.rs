@@ -6,14 +6,16 @@
 //! The request's standard input bytes reach the command's. The guest's `~/.local/bin`, where
 //! its Forge companion lives, leads the `PATH`.
 
+#[path = "blocking_pool.rs"]
+mod blocking_pool;
+
 use std::collections::BTreeMap;
-use std::future::Future;
 use std::path::PathBuf;
-use std::pin::Pin;
+use std::sync::PoisonError;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex, PoisonError};
-use std::task::{Context, Poll, Waker};
 use std::time::Duration;
+
+pub(crate) use blocking_pool::{BlockingError, blocking};
 
 use serde_json::json;
 use sw_compute::{
@@ -99,123 +101,6 @@ pub(crate) fn guest_request(observed: &Observation, user: &str, request: &RunReq
         public_env,
         terminal,
     }
-}
-
-/// Failure starting or completing a blocking guest-bridge task.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub(crate) enum BlockingError {
-    #[error("could not spawn worker thread {name}: {message}")]
-    SpawnFailed { name: &'static str, message: String },
-    #[error("worker thread {name} panicked before producing a result")]
-    Panicked { name: &'static str },
-}
-
-impl BlockingError {
-    pub(crate) fn into_provider_error(self) -> ProviderError {
-        ProviderError::Failed {
-            reason: reason::SW_PROVIDER_FAILED,
-            message: self.to_string(),
-        }
-    }
-}
-
-/// Runs a blocking guest-protocol call on a dedicated OS thread so async runtime workers
-/// (such as Tokio threads in `forged`) are never parked on synchronous Unix socket I/O.
-/// Thread spawn failures and worker panics always resolve the future with a [`BlockingError`]
-/// instead of leaving it pending forever.
-pub(crate) fn blocking<T: Send + 'static>(
-    name: &'static str,
-    work: impl FnOnce() -> T + Send + 'static,
-) -> impl Future<Output = Result<T, BlockingError>> {
-    blocking_with(name, work, |thread_name, body| {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "bounded by the guest-control socket timeout; offloads blocking UnixStream I/O from async runtime workers"
-        )]
-        std::thread::Builder::new()
-            .name(thread_name.to_owned())
-            .spawn(body)
-            .map(|_| ())
-    })
-}
-
-fn blocking_with<T: Send + 'static>(
-    name: &'static str,
-    work: impl FnOnce() -> T + Send + 'static,
-    spawn: impl FnOnce(&'static str, Box<dyn FnOnce() + Send + 'static>) -> std::io::Result<()>,
-) -> impl Future<Output = Result<T, BlockingError>> {
-    struct State<T> {
-        result: Option<Result<T, BlockingError>>,
-        waker: Option<Waker>,
-    }
-    struct CompleteGuard<T> {
-        name: &'static str,
-        state: Arc<Mutex<State<T>>>,
-        completed: bool,
-    }
-    impl<T> Drop for CompleteGuard<T> {
-        fn drop(&mut self) {
-            if self.completed {
-                return;
-            }
-            let waker = {
-                let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-                if guard.result.is_none() {
-                    guard.result = Some(Err(BlockingError::Panicked { name: self.name }));
-                }
-                guard.waker.take()
-            };
-            if let Some(waker) = waker {
-                waker.wake();
-            }
-        }
-    }
-    struct Blocking<T>(Arc<Mutex<State<T>>>);
-    impl<T> Future for Blocking<T> {
-        type Output = Result<T, BlockingError>;
-        fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-            let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some(result) = state.result.take() {
-                Poll::Ready(result)
-            } else {
-                state.waker = Some(cx.waker().clone());
-                Poll::Pending
-            }
-        }
-    }
-    let state = Arc::new(Mutex::new(State {
-        result: None,
-        waker: None,
-    }));
-    let shared = Arc::clone(&state);
-    let spawned = spawn(
-        name,
-        Box::new(move || {
-            let mut guard = CompleteGuard {
-                name,
-                state: Arc::clone(&shared),
-                completed: false,
-            };
-            let value = work();
-            guard.completed = true;
-            let waker = {
-                let mut st = shared.lock().unwrap_or_else(PoisonError::into_inner);
-                st.result = Some(Ok(value));
-                st.waker.take()
-            };
-            if let Some(waker) = waker {
-                waker.wake();
-            }
-        }),
-    );
-    if let Err(err) = spawned {
-        let mut st = state.lock().unwrap_or_else(PoisonError::into_inner);
-        st.result = Some(Err(BlockingError::SpawnFailed {
-            name,
-            message: err.to_string(),
-        }));
-    }
-    Blocking(state)
 }
 
 struct InteractiveGuestControl {
@@ -714,84 +599,5 @@ mod tests {
         // Only retired remains: stale cache entry is evicted and None is returned.
         assert!(select_active_for_exec(&mut cache, vec![retired_before], "int-9001").is_none());
         assert!(!cache.contains_key("int-9001"));
-    }
-
-    fn block_on<F: Future>(future: F) -> F::Output {
-        use std::sync::Condvar;
-        use std::task::Wake;
-
-        struct Notify {
-            woken: Mutex<bool>,
-            cv: Condvar,
-        }
-        impl Wake for Notify {
-            fn wake(self: Arc<Self>) {
-                *self.woken.lock().unwrap_or_else(PoisonError::into_inner) = true;
-                self.cv.notify_all();
-            }
-        }
-
-        let notify = Arc::new(Notify {
-            woken: Mutex::new(false),
-            cv: Condvar::new(),
-        });
-        let waker = Waker::from(Arc::clone(&notify));
-        let mut cx = Context::from_waker(&waker);
-        let mut future = std::pin::pin!(future);
-        loop {
-            match future.as_mut().poll(&mut cx) {
-                Poll::Ready(out) => return out,
-                Poll::Pending => {
-                    let guard = notify.woken.lock().unwrap_or_else(PoisonError::into_inner);
-                    let mut guard = notify
-                        .cv
-                        .wait_while(guard, |w| !*w)
-                        .unwrap_or_else(PoisonError::into_inner);
-                    *guard = false;
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn blocking_resolves_on_success_panic_and_spawn_failure() {
-        let ok = block_on(blocking("fc-test-ok", || 42usize));
-        assert_eq!(ok, Ok(42));
-
-        // A panic inside the worker thread must wake the pending future with Panicked, never hang.
-        let gate = Arc::new(std::sync::Barrier::new(2));
-        let worker_gate = Arc::clone(&gate);
-        let fut = blocking("fc-test-panic", move || -> usize {
-            worker_gate.wait();
-            panic!("simulated worker panic");
-        });
-        let releaser = std::thread::spawn(move || {
-            gate.wait();
-        });
-        let panicked = block_on(fut);
-        releaser.join().unwrap();
-        assert_eq!(
-            panicked,
-            Err(BlockingError::Panicked {
-                name: "fc-test-panic"
-            })
-        );
-
-        // A thread spawn failure must resolve immediately with SpawnFailed, never hang.
-        let spawn_err = block_on(blocking_with(
-            "fc-test-spawn-fail",
-            || 7usize,
-            |_name, _body| Err(std::io::Error::other("resource temporarily unavailable")),
-        ));
-        assert!(
-            matches!(
-                spawn_err,
-                Err(BlockingError::SpawnFailed {
-                    name: "fc-test-spawn-fail",
-                    ..
-                })
-            ),
-            "{spawn_err:?}"
-        );
     }
 }

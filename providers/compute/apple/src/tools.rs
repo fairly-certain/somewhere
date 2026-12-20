@@ -5,11 +5,16 @@
 //! runner kills a call's process group at its timeout; a manual clock is read on every
 //! poll, so a test that moves it sees the deadline without a timer.
 
+#[path = "helper_cache.rs"]
+mod helper_cache;
+
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::sync::Arc;
 use std::task::Poll;
+
+use helper_cache::HelperCache;
 
 use jiff::{SignedDuration, Timestamp};
 use serde::Deserialize;
@@ -265,6 +270,7 @@ pub struct Tools {
     runner: Arc<dyn ProcessRunner>,
     clock: Arc<dyn Clock>,
     container: PathBuf,
+    helper_cache: Arc<HelperCache>,
 }
 
 impl std::fmt::Debug for Tools {
@@ -281,7 +287,34 @@ impl Tools {
             runner,
             clock,
             container,
+            helper_cache: Arc::new(HelperCache::default()),
         }
+    }
+
+    pub(crate) fn lifecycle_gen(&self, name: &str) -> (u64, u64) {
+        self.helper_cache.lifecycle_gen(name)
+    }
+
+    pub(crate) fn cached_helper(&self, name: &str) -> Option<String> {
+        self.helper_cache.get(name, self.clock.now())
+    }
+
+    pub(crate) fn cache_helper_if_gen(
+        &self,
+        name: &str,
+        helper: String,
+        expected_gen: (u64, u64),
+    ) -> bool {
+        self.helper_cache
+            .insert_if_gen(name, helper, expected_gen, self.clock.now())
+    }
+
+    pub(crate) fn invalidate_helper(&self, name: &str) {
+        self.helper_cache.invalidate(name);
+    }
+
+    pub(crate) fn invalidate_all_helpers(&self) {
+        self.helper_cache.invalidate_all();
     }
 
     pub fn container(&self) -> &Path {
@@ -352,33 +385,39 @@ impl Tools {
                 READ,
             )
             .await?;
-        machines(&out)
+        let listed = machines(&out)?;
+        self.helper_cache.reconcile_listing(&listed);
+        Ok(listed)
     }
 
     /// Boots `name` and runs `true` in it, through `script` so the first boot's user setup
     /// has the terminal it needs even when nothing else gives one.
     pub async fn boot(&self, name: &str, deadline: Option<Timestamp>) -> Result<(), ToolError> {
+        self.invalidate_helper(name);
         let container = self.container.display().to_string();
-        self.run(
-            "boot",
-            Path::new(SCRIPT),
-            &[
-                "-q",
-                "/dev/null",
-                &container,
-                "machine",
-                "run",
-                "-n",
-                name,
-                "-t",
-                "--",
-                GUEST_TRUE,
-            ],
-            deadline,
-            BOOT,
-        )
-        .await
-        .map(drop)
+        let res = self
+            .run(
+                "boot",
+                Path::new(SCRIPT),
+                &[
+                    "-q",
+                    "/dev/null",
+                    &container,
+                    "machine",
+                    "run",
+                    "-n",
+                    name,
+                    "-t",
+                    "--",
+                    GUEST_TRUE,
+                ],
+                deadline,
+                BOOT,
+            )
+            .await
+            .map(drop);
+        self.invalidate_helper(name);
+        res
     }
 
     /// Runs `true` in `name` again, the check that a boot that answered stayed up.
@@ -396,15 +435,19 @@ impl Tools {
 
     /// `container machine stop`: the guest shuts down first.
     pub async fn stop(&self, name: &str, deadline: Option<Timestamp>) -> Result<(), ToolError> {
-        self.run(
-            "stop",
-            &self.container,
-            &["machine", "stop", name],
-            deadline,
-            STOP,
-        )
-        .await
-        .map(drop)
+        self.invalidate_helper(name);
+        let res = self
+            .run(
+                "stop",
+                &self.container,
+                &["machine", "stop", name],
+                deadline,
+                STOP,
+            )
+            .await
+            .map(drop);
+        self.invalidate_helper(name);
+        res
     }
 
     /// The PIDs of the runtime helpers serving `name`.
@@ -489,12 +532,16 @@ impl Tools {
         pids: &[u32],
         deadline: Option<Timestamp>,
     ) -> Result<(), ToolError> {
+        self.invalidate_all_helpers();
         let pids: Vec<String> = pids.iter().map(u32::to_string).collect();
         let mut args = vec!["-TERM"];
         args.extend(pids.iter().map(String::as_str));
-        self.run("signal", Path::new(KILL), &args, deadline, SIGNAL)
+        let res = self
+            .run("signal", Path::new(KILL), &args, deadline, SIGNAL)
             .await
-            .map(drop)
+            .map(drop);
+        self.invalidate_all_helpers();
+        res
     }
 
     /// `container --version`.
@@ -555,15 +602,19 @@ impl Tools {
         name: &str,
         deadline: Option<Timestamp>,
     ) -> Result<(), ToolError> {
-        self.run(
-            "delete",
-            &self.container,
-            &["machine", "delete", name],
-            deadline,
-            STOP,
-        )
-        .await
-        .map(drop)
+        self.invalidate_helper(name);
+        let res = self
+            .run(
+                "delete",
+                &self.container,
+                &["machine", "delete", name],
+                deadline,
+                STOP,
+            )
+            .await
+            .map(drop);
+        self.invalidate_helper(name);
+        res
     }
 
     /// `/bin/cp -c -- <source> <target>`: APFS copy-on-write clone without a full-copy fallback.

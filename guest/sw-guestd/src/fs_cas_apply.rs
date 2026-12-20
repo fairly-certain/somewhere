@@ -1,6 +1,7 @@
 //! Atomic 3-way conflict-checked tree application for `cas.apply` in the workspace worker.
 
 use crate::fs_cas::{check_case_collisions, next_temp_name, open_cas_store, open_shard};
+use crate::fs_stat_cache;
 use crate::fs_transfer::{
     hash_file, hex_digest, is_hex64, open_parent_nofollow, open_parent_nofollow_track,
     split_transfer_path, sync_dir,
@@ -93,13 +94,17 @@ fn validate_apply_inputs(req: &CasApplyReq) -> Result<(), Problem> {
     check_case_collisions(all_paths.keys().map(String::as_str))
 }
 
-enum LiveEntry {
+pub(crate) enum LiveEntry {
     Missing,
     Regular { sha256: String, mode: u32 },
     Other(&'static str),
 }
 
-fn inspect_live_regular(root: &Root, path: &str) -> Result<LiveEntry, Problem> {
+pub(crate) fn inspect_live_regular(
+    root: &Root,
+    path: &str,
+    use_cache: bool,
+) -> Result<LiveEntry, Problem> {
     let parts = split_transfer_path(path)?;
     let (parent, name) = match open_parent_nofollow(root, &parts, path, false) {
         Ok(pair) => pair,
@@ -114,13 +119,25 @@ fn inspect_live_regular(root: &Root, path: &str) -> Result<LiveEntry, Problem> {
     if !stat.is_file() {
         return Ok(LiveEntry::Other(stat.kind()));
     }
+    if use_cache && let Some(sha256) = fs_stat_cache::lookup_whole(stat) {
+        return Ok(LiveEntry::Regular {
+            sha256,
+            mode: stat.permissions() & 0o777,
+        });
+    }
     let (fd, opened_stat) =
         match fsys::open_regular(&parent, &name).map_err(|e| io_problem(&e, path))? {
             Ok(pair) => pair,
             Err(other) => return Ok(LiveEntry::Other(other.kind())),
         };
     let mut file = File::from(fd);
-    let (_, sha256) = hash_file(&mut file, path)?;
+    let (size, sha256) = hash_file(&mut file, path)?;
+    if size == opened_stat.size
+        && let Ok(post_stat) = fsys::fstat(&file)
+        && fs_stat_cache::same_identity(opened_stat, post_stat)
+    {
+        fs_stat_cache::store_whole(post_stat, sha256.clone());
+    }
     Ok(LiveEntry::Regular {
         sha256,
         mode: opened_stat.permissions() & 0o777,
@@ -267,7 +284,8 @@ fn assemble_file(
     let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW;
     let fd = fsys::openat(&parent, &temp, flags, 0o600).map_err(|e| io_problem(&e, &spec.path))?;
     let mut out = File::from(fd);
-    let mut whole = Sha256::new();
+    let single_chunk = spec.chunks.len() == 1;
+    let mut whole = (!single_chunk).then(Sha256::new);
     let mut total_size = 0u64;
     let mut buf = vec![0u8; 64 * 1024];
 
@@ -297,7 +315,9 @@ fn assemble_file(
                 break;
             }
             chunk_hasher.update(&buf[..n]);
-            whole.update(&buf[..n]);
+            if let Some(h) = whole.as_mut() {
+                h.update(&buf[..n]);
+            }
             total_size = total_size.saturating_add(n as u64);
             if let Err(e) = out.write_all(&buf[..n]) {
                 drop(out);
@@ -315,7 +335,11 @@ fn assemble_file(
         }
     }
 
-    if total_size != spec.size || hex_digest(&whole.finish()) != spec.sha256 {
+    let whole_hex = match whole {
+        Some(h) => hex_digest(&h.finish()),
+        None => spec.chunks[0].clone(),
+    };
+    if total_size != spec.size || whole_hex != spec.sha256 {
         drop(out);
         let _ = fsys::unlinkat(&parent, &temp);
         return Err(problem(
@@ -336,10 +360,10 @@ fn assemble_file(
         return Err(io_problem(&e, &spec.path));
     }
     drop(out);
-    // Re-check destination right before atomic rename so an external edit racing during chunk
-    // assembly is never silently overwritten when conflict_policy != overwrite.
+    // Re-check destination right before atomic rename WITHOUT consulting the stat cache so an
+    // external edit racing during chunk assembly is never silently overwritten.
     if !overwrite && !conflict_copy {
-        let changed = match inspect_live_regular(root, &spec.path)? {
+        let changed = match inspect_live_regular(root, &spec.path, false)? {
             LiveEntry::Missing => false,
             LiveEntry::Other(_) => true,
             LiveEntry::Regular { sha256, .. } => match &spec.base_sha256 {
@@ -443,7 +467,7 @@ pub(crate) fn apply(home: &str, req: &CasApplyReq) -> Result<CasApplyResp, Probl
             0 => 0o644,
             m => m,
         };
-        match inspect_live_regular(&root, &file.path)? {
+        match inspect_live_regular(&root, &file.path, true)? {
             LiveEntry::Missing => {
                 ensure_chunks_present(&store, file)?;
                 actions.push(FileAction::Write {
@@ -506,7 +530,7 @@ pub(crate) fn apply(home: &str, req: &CasApplyReq) -> Result<CasApplyResp, Probl
 
     let mut runnable_deletes = Vec::new();
     for del in &req.deletes {
-        match inspect_live_regular(&root, &del.path)? {
+        match inspect_live_regular(&root, &del.path, true)? {
             LiveEntry::Missing => {}
             LiveEntry::Other(kind) => {
                 conflicts.push(CasConflict {

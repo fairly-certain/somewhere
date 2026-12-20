@@ -2,7 +2,7 @@
 mod accept;
 
 use crate::protocol::{invalid, read};
-use std::io::{self, BufReader, Read, Write};
+use std::io::{self, BufReader, IoSlice, Read, Write};
 use std::net::TcpStream;
 use std::sync::{Arc, Mutex};
 
@@ -99,21 +99,79 @@ struct Writer<'a> {
     lock: Option<Arc<Mutex<()>>>,
 }
 
+fn write_all_slices(mut writer: impl Write, slices: &mut [IoSlice<'_>]) -> io::Result<()> {
+    let mut s = slices;
+    loop {
+        while s.first().is_some_and(|b| b.is_empty()) {
+            s = &mut s[1..];
+        }
+        if s.is_empty() {
+            return Ok(());
+        }
+        let mut written = match writer.write_vectored(s) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "failed to write whole buffer",
+                ));
+            }
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        while let Some(first) = s.first() {
+            if written < first.len() {
+                let rest = &first[written..];
+                writer.write_all(rest)?;
+                s = &mut s[1..];
+                break;
+            }
+            written -= first.len();
+            s = &mut s[1..];
+        }
+    }
+}
+
+fn ws_header(opcode: u8, len: usize) -> ([u8; 10], usize) {
+    let fin = 0x80 | opcode;
+    let mut hdr = [0u8; 10];
+    hdr[0] = fin;
+    match len {
+        0..=125 => {
+            hdr[1] = len as u8;
+            (hdr, 2)
+        }
+        126..=65535 => {
+            hdr[1] = 126;
+            hdr[2] = (len >> 8) as u8;
+            hdr[3] = len as u8;
+            (hdr, 4)
+        }
+        _ => {
+            hdr[1] = 127;
+            hdr[2..10].copy_from_slice(&(len as u64).to_be_bytes());
+            (hdr, 10)
+        }
+    }
+}
+
 impl Writer<'_> {
     fn frame(&mut self, opcode: u8, data: &[u8]) -> io::Result<()> {
         let _guard = self.lock.as_ref().map(|l| l.lock().expect("frame writer"));
-        let fin = 0x80 | opcode;
-        match data.len() {
-            n @ 0..=125 => self.socket.write_all(&[fin, n as u8])?,
-            n @ 126..=65535 => self
-                .socket
-                .write_all(&[fin, 126, (n >> 8) as u8, n as u8])?,
-            n => {
-                self.socket.write_all(&[fin, 127])?;
-                self.socket.write_all(&(n as u64).to_be_bytes())?;
-            }
-        }
-        self.socket.write_all(data)
+        let (hdr, hlen) = ws_header(opcode, data.len());
+        let mut slices = [IoSlice::new(&hdr[..hlen]), IoSlice::new(data)];
+        write_all_slices(&mut &*self.socket, &mut slices)
+    }
+
+    fn frame_parts(&mut self, opcode: u8, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
+        let _guard = self.lock.as_ref().map(|l| l.lock().expect("frame writer"));
+        let total: usize = bufs.iter().map(|b| b.len()).sum();
+        let (hdr, hlen) = ws_header(opcode, total);
+        let mut slices = Vec::with_capacity(1 + bufs.len());
+        slices.push(IoSlice::new(&hdr[..hlen]));
+        slices.extend(bufs.iter().map(|b| IoSlice::new(b)));
+        write_all_slices(&mut &*self.socket, &mut slices)?;
+        Ok(total)
     }
 }
 
@@ -124,6 +182,12 @@ impl Write for Writer<'_> {
         }
         self.frame(2, data)?;
         Ok(data.len())
+    }
+    fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
+        if self.lock.is_none() {
+            return self.socket.write_vectored(bufs);
+        }
+        self.frame_parts(2, bufs)
     }
     fn flush(&mut self) -> io::Result<()> {
         self.socket.flush()
@@ -193,8 +257,107 @@ impl Read for Reader<'_> {
 }
 
 fn unmask(bytes: &mut [u8], mask: &mut [u8; 4]) {
-    for (i, byte) in bytes.iter_mut().enumerate() {
+    let mask64 = u64::from_ne_bytes([
+        mask[0], mask[1], mask[2], mask[3], mask[0], mask[1], mask[2], mask[3],
+    ]);
+    let (chunks, rem) = bytes.as_chunks_mut::<8>();
+    for chunk in chunks {
+        *chunk = (u64::from_ne_bytes(*chunk) ^ mask64).to_ne_bytes();
+    }
+    for (i, byte) in rem.iter_mut().enumerate() {
         *byte ^= mask[i % 4];
     }
     mask.rotate_left(bytes.len() % 4);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unmask_chunks_match_byte_wise_across_lengths_and_rotations() {
+        for len in [0, 1, 3, 4, 7, 8, 9, 15, 16, 17, 100, 1025] {
+            let original: Vec<u8> = (0..len).map(|i| (i * 37 + 13) as u8).collect();
+            let mut fast = original.clone();
+            let mut slow = original;
+            let mut m_fast = [0xDE, 0xAD, 0xBE, 0xEF];
+            let mut m_slow = m_fast;
+            unmask(&mut fast, &mut m_fast);
+            for (i, b) in slow.iter_mut().enumerate() {
+                *b ^= m_slow[i % 4];
+            }
+            m_slow.rotate_left(slow.len() % 4);
+            assert_eq!(fast, slow, "len={len}");
+            assert_eq!(m_fast, m_slow, "mask rotation len={len}");
+        }
+    }
+
+    #[test]
+    fn ws_header_encodes_short_medium_and_extended_lengths() {
+        let (h1, l1) = ws_header(2, 125);
+        assert_eq!(&h1[..l1], &[0x82, 125]);
+        let (h2, l2) = ws_header(2, 126);
+        assert_eq!(&h2[..l2], &[0x82, 126, 0, 126]);
+        let (h3, l3) = ws_header(2, 70_000);
+        assert_eq!(l3, 10);
+        assert_eq!(&h3[..2], &[0x82, 127]);
+        assert_eq!(&h3[2..10], &(70_000u64).to_be_bytes());
+    }
+
+    #[test]
+    fn write_all_slices_skips_empty_slices_under_partial_vectored_writes() {
+        struct OneByteVectored {
+            out: Vec<u8>,
+            calls: usize,
+        }
+        impl Write for OneByteVectored {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                if buf.is_empty() {
+                    return Ok(0);
+                }
+                self.out.push(buf[0]);
+                Ok(1)
+            }
+            fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
+                self.calls += 1;
+                let Some(first) = bufs.first() else {
+                    return Ok(0);
+                };
+                if first.is_empty() {
+                    return Ok(0);
+                }
+                self.out.push(first[0]);
+                Ok(1)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        // Empty control frame (2-byte header + empty payload slice) under 1-byte writes.
+        let (hdr, hlen) = ws_header(9, 0);
+        let mut writer = OneByteVectored {
+            out: Vec::new(),
+            calls: 0,
+        };
+        let mut slices = [IoSlice::new(&hdr[..hlen]), IoSlice::new(&[])];
+        write_all_slices(&mut writer, &mut slices).unwrap();
+        assert_eq!(writer.out, &hdr[..hlen]);
+        assert_eq!(writer.calls, 1);
+
+        // Leading, interior, and trailing empty slices mixed with non-empty chunks.
+        let mut writer2 = OneByteVectored {
+            out: Vec::new(),
+            calls: 0,
+        };
+        let mut slices2 = [
+            IoSlice::new(&[]),
+            IoSlice::new(b"ab"),
+            IoSlice::new(&[]),
+            IoSlice::new(b"cde"),
+            IoSlice::new(&[]),
+        ];
+        write_all_slices(&mut writer2, &mut slices2).unwrap();
+        assert_eq!(writer2.out, b"abcde");
+    }
 }

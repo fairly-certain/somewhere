@@ -1,5 +1,5 @@
 //! sw-emu-stream v1. Nothing on this socket is an ADB command.
-use std::io::{self, Read, Write};
+use std::io::{self, IoSlice, Read, Write};
 use std::sync::Arc;
 
 pub(crate) const MAX_FRAME: usize = 4_194_304;
@@ -134,8 +134,27 @@ impl Frame {
         let mut header = [self.kind; 13];
         header[1..9].copy_from_slice(&self.pts.to_be_bytes());
         header[9..].copy_from_slice(&(self.data.len() as u32).to_be_bytes());
-        w.write_all(&header)?;
-        w.write_all(&self.data)
+        let total = header.len() + self.data.len();
+        let mut written = 0usize;
+        while written < total {
+            let n = if written < header.len() {
+                w.write_vectored(&[IoSlice::new(&header[written..]), IoSlice::new(&self.data)])
+            } else {
+                w.write(&self.data[written - header.len()..])
+            };
+            match n {
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "failed to write frame",
+                    ));
+                }
+                Ok(k) => written += k,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
     }
 }
 

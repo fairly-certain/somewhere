@@ -134,9 +134,8 @@ impl Parser<'_> {
         self.at - start
     }
 
-    fn number(&mut self) -> Option<String> {
-        let start = self.at;
-        if self.data[self.at] == b'-' {
+    fn skip_number(&mut self) -> Option<()> {
+        if self.data.get(self.at) == Some(&b'-') {
             self.at += 1;
         }
         match self.data.get(self.at)? {
@@ -161,6 +160,12 @@ impl Parser<'_> {
                 return None;
             }
         }
+        Some(())
+    }
+
+    fn number(&mut self) -> Option<String> {
+        let start = self.at;
+        self.skip_number()?;
         Some(String::from_utf8_lossy(&self.data[start..self.at]).into_owned())
     }
 
@@ -175,6 +180,19 @@ impl Parser<'_> {
         self.at += 1;
         let mut out = String::new();
         loop {
+            let run_start = self.at;
+            while let Some(&b) = self.data.get(self.at) {
+                if (0x20..=0x7F).contains(&b) && b != b'"' && b != b'\\' {
+                    self.at += 1;
+                } else {
+                    break;
+                }
+            }
+            if self.at > run_start
+                && let Ok(run) = std::str::from_utf8(&self.data[run_start..self.at])
+            {
+                out.push_str(run);
+            }
             let byte = *self.data.get(self.at)?;
             match byte {
                 b'"' => {
@@ -220,10 +238,6 @@ impl Parser<'_> {
                     };
                     out.push(simple);
                 }
-                0x20..=0x7F => {
-                    out.push(byte as char);
-                    self.at += 1;
-                }
                 _ => {
                     let rest = &self.data[self.at..self.data.len().min(self.at + 4)];
                     let decoded = match std::str::from_utf8(rest) {
@@ -246,6 +260,162 @@ impl Parser<'_> {
             }
         }
     }
+}
+
+pub(crate) type PeekedFields = (Vec<(String, Option<String>)>, bool);
+
+/// Extracts top-level fields named in `wanted` (exact case, no folding) from a JSON call
+/// envelope without allocating or parsing `params`. Skipped values are strictly validated
+/// for RFC 8259 syntax and nesting depth in a single zero-DOM-allocation pass. Full envelope
+/// validation still runs in the worker (and for locally handled calls like `ping`).
+pub(crate) fn peek_object_fields(data: &[u8], wanted: &[&str]) -> Option<PeekedFields> {
+    let mut parser = Parser { data, at: 0 };
+    parser.space();
+    parser.take(b"{")?;
+    parser.space();
+    let mut found = Vec::new();
+    let mut has_unknown = false;
+    if parser.take(b"}").is_some() {
+        parser.space();
+        if parser.at < data.len() {
+            return None;
+        }
+        return Some((found, has_unknown));
+    }
+    loop {
+        let key = parser.key()?;
+        parser.space();
+        if let Some(&name) = wanted.iter().find(|&&name| name == key) {
+            let val = match *parser.data.get(parser.at)? {
+                b'"' => Some(parser.string()?),
+                b'n' => {
+                    parser.take(b"null")?;
+                    None
+                }
+                _ => return None,
+            };
+            found.push((name.to_owned(), val));
+        } else {
+            if key != "params" {
+                has_unknown = true;
+            }
+            skip_json_value(&mut parser)?;
+        }
+        parser.space();
+        match *parser.data.get(parser.at)? {
+            b',' => parser.at += 1,
+            b'}' => {
+                parser.at += 1;
+                parser.space();
+                if parser.at < data.len() {
+                    return None;
+                }
+                return Some((found, has_unknown));
+            }
+            _ => return None,
+        }
+    }
+}
+
+/// Strictly validates and skips one JSON value inside `parser` in a single iterative pass
+/// without building a DOM or allocating strings/numbers.
+fn skip_json_value(parser: &mut Parser<'_>) -> Option<()> {
+    #[derive(Clone, Copy)]
+    enum Container {
+        Array,
+        Object,
+    }
+    let mut open: Vec<Container> = Vec::new();
+    loop {
+        parser.space();
+        match *parser.data.get(parser.at)? {
+            b'n' => parser.take(b"null")?,
+            b't' => parser.take(b"true")?,
+            b'f' => parser.take(b"false")?,
+            b'"' => skip_json_string(parser)?,
+            b'-' | b'0'..=b'9' => parser.skip_number()?,
+            b'[' => {
+                if open.len() + 1 >= MAX_DEPTH {
+                    return None;
+                }
+                parser.at += 1;
+                parser.space();
+                if parser.take(b"]").is_none() {
+                    open.push(Container::Array);
+                    continue;
+                }
+            }
+            b'{' => {
+                if open.len() + 1 >= MAX_DEPTH {
+                    return None;
+                }
+                parser.at += 1;
+                parser.space();
+                if parser.take(b"}").is_none() {
+                    skip_json_key(parser)?;
+                    open.push(Container::Object);
+                    continue;
+                }
+            }
+            _ => return None,
+        }
+        loop {
+            let Some(&parent) = open.last() else {
+                return Some(());
+            };
+            parser.space();
+            let byte = *parser.data.get(parser.at)?;
+            parser.at += 1;
+            match (byte, parent) {
+                (b',', Container::Array) => break,
+                (b',', Container::Object) => {
+                    skip_json_key(parser)?;
+                    break;
+                }
+                (b']', Container::Array) | (b'}', Container::Object) => {
+                    open.pop();
+                }
+                _ => return None,
+            }
+        }
+    }
+}
+
+fn skip_json_key(parser: &mut Parser<'_>) -> Option<()> {
+    parser.space();
+    if parser.data.get(parser.at) != Some(&b'"') {
+        return None;
+    }
+    skip_json_string(parser)?;
+    parser.space();
+    parser.take(b":")
+}
+
+fn skip_json_string(parser: &mut Parser<'_>) -> Option<()> {
+    parser.at += 1;
+    while let Some(&b) = parser.data.get(parser.at) {
+        match b {
+            b'"' => {
+                parser.at += 1;
+                return Some(());
+            }
+            0..=0x1F => return None,
+            b'\\' => {
+                let escape = *parser.data.get(parser.at + 1)?;
+                parser.at += 2;
+                match escape {
+                    b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => {}
+                    b'u' => {
+                        parser.hex4(parser.at)?;
+                        parser.at += 4;
+                    }
+                    _ => return None,
+                }
+            }
+            _ => parser.at += 1,
+        }
+    }
+    None
 }
 
 /// The outcome of reading the first JSON value of a payload, as Go's

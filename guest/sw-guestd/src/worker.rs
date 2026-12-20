@@ -62,16 +62,14 @@ pub(crate) fn run(bases: Vec<String>) -> i32 {
     0
 }
 
-/// Admission and a counting gate on concurrent calls.
+/// Admission bounds on calls and bytes held by the worker at once.
 #[derive(Debug, Default)]
 struct Slots {
     state: Mutex<Counts>,
-    freed: Condvar,
 }
 
 #[derive(Debug, Default)]
 struct Counts {
-    running: usize,
     admitted: usize,
     bytes: usize,
 }
@@ -96,19 +94,6 @@ impl Slots {
         let mut counts = self.counts();
         counts.admitted -= 1;
         counts.bytes -= bytes;
-    }
-
-    fn take(&self) {
-        let mut counts = self.counts();
-        while counts.running >= MAX_CONCURRENT {
-            counts = self.freed.wait(counts).unwrap_or_else(|e| e.into_inner());
-        }
-        counts.running += 1;
-    }
-
-    fn give(&self) {
-        self.counts().running -= 1;
-        self.freed.notify_one();
     }
 }
 
@@ -193,6 +178,158 @@ impl Outbox {
     }
 }
 
+struct Job {
+    stream: u32,
+    data: Vec<u8>,
+    cancel: Arc<Cancel>,
+    bytes: usize,
+}
+
+/// Maximum time shutdown waits for worker threads to exit before detaching blocked ones.
+const SHUTDOWN_JOIN_BUDGET: Duration = Duration::from_secs(3);
+
+#[derive(Default)]
+struct PoolState {
+    jobs: VecDeque<Job>,
+    active: usize,
+    pending: usize,
+    idle: usize,
+    closed: bool,
+    handles: Vec<std::thread::JoinHandle<()>>,
+}
+
+/// Fixed bounded worker thread pool spawned lazily up to [`MAX_CONCURRENT`].
+#[derive(Default)]
+struct WorkerPool {
+    state: Mutex<PoolState>,
+    ready: Condvar,
+    exited: Condvar,
+}
+
+impl WorkerPool {
+    fn close(&self) -> Vec<Job> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.closed = true;
+        self.ready.notify_all();
+        st.jobs.drain(..).collect()
+    }
+
+    /// Closes the pool, waits up to `budget` for active workers to exit, joins all handles if
+    /// they exited, or detaches still-blocked threads cleanly so shutdown never hangs. Returns
+    /// the number of still-active workers detached at the deadline.
+    fn drain_and_wait(&self, budget: Duration) -> (Vec<Job>, usize) {
+        let (dropped_jobs, handles, still_active) = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.closed = true;
+            let dropped = st.jobs.drain(..).collect();
+            let handles = std::mem::take(&mut st.handles);
+            self.ready.notify_all();
+            let (guard, _) = self
+                .exited
+                .wait_timeout_while(st, budget, |s| s.active > 0)
+                .unwrap_or_else(|e| e.into_inner());
+            (dropped, handles, guard.active)
+        };
+        if still_active == 0 {
+            for handle in handles {
+                let _ = handle.join();
+            }
+        }
+        (dropped_jobs, still_active)
+    }
+
+    fn enqueue(&self, shared: &Arc<Shared>, job: Job) -> Vec<Job> {
+        let need_spawn = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.closed {
+                return vec![job];
+            }
+            st.jobs.push_back(job);
+            let spawn =
+                st.jobs.len() > st.idle + st.pending && st.active + st.pending < MAX_CONCURRENT;
+            if spawn {
+                st.pending += 1;
+            }
+            self.ready.notify_one();
+            spawn
+        };
+        if need_spawn {
+            let worker_shared = Arc::clone(shared);
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "bounded lazy worker pool capped at MAX_CONCURRENT with bounded shutdown join"
+            )]
+            let spawned = std::thread::Builder::new().spawn(move || {
+                worker_loop(&worker_shared);
+            });
+            match spawned {
+                Ok(handle) => {
+                    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.pending = st.pending.saturating_sub(1);
+                    st.active += 1;
+                    st.handles.push(handle);
+                }
+                Err(_) => {
+                    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.pending = st.pending.saturating_sub(1);
+                    if st.active == 0 && st.pending == 0 {
+                        return st.jobs.drain(..).collect();
+                    }
+                }
+            }
+        }
+        Vec::new()
+    }
+
+    #[cfg(test)]
+    fn spawned_count(&self) -> usize {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.active + st.pending
+    }
+}
+
+struct WorkerExitGuard<'a>(&'a WorkerPool);
+
+impl Drop for WorkerExitGuard<'_> {
+    fn drop(&mut self) {
+        let mut st = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.active = st.active.saturating_sub(1);
+        if st.active == 0 {
+            self.0.exited.notify_all();
+        }
+    }
+}
+
+fn worker_loop(shared: &Arc<Shared>) {
+    let _exit = WorkerExitGuard(&shared.pool);
+    loop {
+        let job = {
+            let mut st = shared.pool.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.idle += 1;
+            loop {
+                if st.closed {
+                    st.idle -= 1;
+                    break None;
+                }
+                if let Some(job) = st.jobs.pop_front() {
+                    st.idle -= 1;
+                    break Some(job);
+                }
+                st = shared
+                    .pool
+                    .ready
+                    .wait(st)
+                    .unwrap_or_else(|e| e.into_inner());
+            }
+        };
+        let Some(job) = job else {
+            break;
+        };
+        shared.answer(job.stream, &job.data, &job.cancel);
+        shared.slots.release(job.bytes);
+    }
+}
+
 struct Shared {
     login: Login,
     socket: UnixStream,
@@ -200,6 +337,7 @@ struct Shared {
     calls: Mutex<HashMap<u32, Arc<Cancel>>>,
     calls_changed: Condvar,
     slots: Slots,
+    pool: WorkerPool,
 }
 
 impl Shared {
@@ -346,7 +484,16 @@ struct WorkerCleanup<'a>(&'a Shared, Duration);
 impl Drop for WorkerCleanup<'_> {
     fn drop(&mut self) {
         self.0.close();
+        for dropped in self.0.pool.close() {
+            self.0.forget(dropped.stream);
+            self.0.slots.release(dropped.bytes);
+        }
         self.0.shutdown_calls(self.1);
+        let (dropped, _) = self.0.pool.drain_and_wait(SHUTDOWN_JOIN_BUDGET);
+        for job in dropped {
+            self.0.forget(job.stream);
+            self.0.slots.release(job.bytes);
+        }
     }
 }
 
@@ -378,6 +525,7 @@ fn serve_with_options(
         calls: Mutex::new(HashMap::new()),
         calls_changed: Condvar::new(),
         slots: Slots::default(),
+        pool: WorkerPool::default(),
     });
     let mut reader = socket;
     std::thread::scope(|scope| {
@@ -429,23 +577,17 @@ fn start(shared: &Arc<Shared>, stream: u32, data: Vec<u8>) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .insert(stream, Arc::clone(&cancel));
-    let call = Arc::clone(shared);
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "debt(spawn): one admitted call's thread, detached; it ends with its call"
-    )]
-    let spawned = std::thread::Builder::new().spawn(move || {
-        // Waiting here, not in the reader, keeps cancels flowing while every slot is busy.
-        call.slots.take();
-        call.answer(stream, &data, &cancel);
-        call.slots.give();
-        call.slots.release(bytes);
-    });
-    if spawned.is_err() {
-        shared.forget(stream);
-        shared.slots.release(bytes);
+    let job = Job {
+        stream,
+        data,
+        cancel,
+        bytes,
+    };
+    for failed in shared.pool.enqueue(shared, job) {
+        shared.forget(failed.stream);
+        shared.slots.release(failed.bytes);
         shared.send_nonblocking(
-            stream,
+            failed.stream,
             FAILURE,
             &Failure::new("busy", "the worker could not start a thread").encode(),
         );
@@ -527,6 +669,11 @@ mod tests {
     impl Drop for TestShared {
         fn drop(&mut self) {
             self.shared.close();
+            let (dropped, _) = self.shared.pool.drain_and_wait(SHUTDOWN_JOIN_BUDGET);
+            for job in dropped {
+                self.shared.forget(job.stream);
+                self.shared.slots.release(job.bytes);
+            }
             if let Some(writer) = self.writer.take() {
                 let _ = writer.join();
             }
@@ -548,6 +695,7 @@ mod tests {
             calls: Mutex::new(HashMap::new()),
             calls_changed: Condvar::new(),
             slots: Slots::default(),
+            pool: WorkerPool::default(),
         });
         let writer_shared = Arc::clone(&shared);
         let writer = std::thread::spawn(move || {
@@ -767,5 +915,57 @@ mod tests {
         let decoded = sw_guest_protocol::wire::SearchResponse::from_json(&reply).unwrap();
         assert_eq!(decoded.engine, "rg");
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn worker_pool_reuses_threads_and_caps_at_max_concurrent() {
+        let (harness, mut theirs) = shared_pair();
+        let shared = &harness.shared;
+        theirs
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let msg = v2::encode_call("fs.stat", "", br#"{"root":"","path":"."}"#);
+        for stream in 1..=32u32 {
+            start(shared, stream, msg.clone());
+        }
+        for _ in 1..=32u32 {
+            let (_, _, _) = reply(&mut theirs);
+        }
+        assert!(shared.pool.spawned_count() <= MAX_CONCURRENT);
+        assert!(shared.pool.spawned_count() >= 1);
+    }
+
+    #[test]
+    fn shutdown_returns_within_deadline_when_worker_is_blocked() {
+        let pool = WorkerPool::default();
+        let started = Arc::new((Mutex::new(false), Condvar::new()));
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let started_t = Arc::clone(&started);
+        let release_t = Arc::clone(&release);
+        let handle = std::thread::spawn(move || {
+            let mut st = started_t.0.lock().unwrap();
+            *st = true;
+            started_t.1.notify_all();
+            drop(st);
+            let guard = release_t.0.lock().unwrap();
+            drop(release_t.1.wait_while(guard, |go| !*go).unwrap());
+        });
+        {
+            let guard = started.0.lock().unwrap();
+            drop(started.1.wait_while(guard, |ok| !*ok).unwrap());
+        }
+        {
+            let mut st = pool.state.lock().unwrap();
+            st.active = 1;
+            st.handles.push(handle);
+        }
+        let (_, detached) = pool.drain_and_wait(Duration::from_millis(60));
+        assert_eq!(detached, 1, "blocked worker must be detached at deadline");
+
+        // Release the blocked thread so it exits cleanly after the test.
+        let mut go = release.0.lock().unwrap();
+        *go = true;
+        release.1.notify_all();
+        drop(go);
     }
 }

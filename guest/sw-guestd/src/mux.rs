@@ -190,23 +190,35 @@ impl V2 {
         if inflight.abandoned || inflight.entries.contains_key(&stream) {
             return Err(());
         }
-        let call = match v2::decode_call(message) {
-            Ok(call) => call,
+        let (method, user) = match v2::peek_call_method_and_user(message) {
+            Ok(pair) => pair,
             Err(e) => {
                 drop(inflight);
                 self.fail(stream, &Failure::new("invalid_call", e.0));
                 return Ok(());
             }
         };
-        if call.method == "ping" {
+        if method == "ping" {
             drop(inflight);
-            self.reply(stream, RESULT, &self.ping);
+            match v2::decode_call(message) {
+                Ok(call) if !call.user.is_empty() && call.user != self.user => {
+                    self.fail(
+                        stream,
+                        &Failure::new(
+                            "user_mismatch",
+                            format!("this session runs calls as {:?} only", self.user),
+                        ),
+                    );
+                }
+                Ok(_) => self.reply(stream, RESULT, &self.ping),
+                Err(e) => self.fail(stream, &Failure::new("invalid_call", e.0)),
+            }
             return Ok(());
         }
-        let refused = if !WORKER_METHODS.contains(&call.method.as_str()) {
-            let message = format!("method {:?} is not served", call.method);
+        let refused = if !WORKER_METHODS.contains(&method.as_str()) {
+            let message = format!("method {method:?} is not served");
             Some(Failure::new("unknown_method", message))
-        } else if !call.user.is_empty() && call.user != self.user {
+        } else if !user.is_empty() && user != self.user {
             let message = format!("this session runs calls as {:?} only", self.user);
             Some(Failure::new("user_mismatch", message))
         } else if inflight.entries.len() >= MAX_INFLIGHT {
@@ -470,5 +482,63 @@ mod tests {
             .call_routed(8, &msg, |_| Err(Failure::new("worker_unavailable", "down")))
             .unwrap();
         assert!(!state3.inflight().entries.contains_key(&8));
+    }
+
+    #[test]
+    fn ping_fully_validates_envelope_and_user() {
+        let (state, _client) = test_v2();
+        let drain_reply = || {
+            let wire = state.outbox.pop().expect("reply frame");
+            let header = v2::decode_header(wire[..v2::HEADER_LEN].try_into().unwrap()).unwrap();
+            (header.kind, wire[v2::HEADER_LEN..].to_vec())
+        };
+
+        // Valid ping succeeds.
+        state
+            .call_routed(1, br#"{"method":"ping","params":{}}"#, |_| {
+                panic!("ping must not route to worker")
+            })
+            .unwrap();
+        assert_eq!(drain_reply().0, RESULT);
+
+        // Trailing duplicate null clears user, so ping succeeds for session user.
+        state
+            .call_routed(
+                2,
+                br#"{"method":"ping","user":"other","user":null}"#,
+                |_| panic!("ping must not route to worker"),
+            )
+            .unwrap();
+        assert_eq!(drain_reply().0, RESULT);
+
+        // Mismatched user on ping is refused.
+        state
+            .call_routed(3, br#"{"method":"ping","user":"other"}"#, |_| {
+                panic!("ping must not route to worker")
+            })
+            .unwrap();
+        let (kind, body) = drain_reply();
+        assert_eq!(kind, FAILURE);
+        assert_eq!(Failure::decode(&body).code, "user_mismatch");
+
+        // Malformed nested params on ping are refused as invalid_call.
+        state
+            .call_routed(4, br#"{"method":"ping","params":{"bad":}}"#, |_| {
+                panic!("ping must not route to worker")
+            })
+            .unwrap();
+        let (kind, body) = drain_reply();
+        assert_eq!(kind, FAILURE);
+        assert_eq!(Failure::decode(&body).code, "invalid_call");
+
+        // Wrong-case field name is refused as invalid_call.
+        state
+            .call_routed(5, br#"{"Method":"ping"}"#, |_| {
+                panic!("ping must not route to worker")
+            })
+            .unwrap();
+        let (kind, body) = drain_reply();
+        assert_eq!(kind, FAILURE);
+        assert_eq!(Failure::decode(&body).code, "invalid_call");
     }
 }

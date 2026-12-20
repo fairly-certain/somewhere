@@ -26,6 +26,7 @@ mod fs_meta;
 mod fs_patch;
 mod fs_read;
 mod fs_search;
+mod fs_stat_cache;
 mod fs_transfer;
 #[expect(
     unsafe_code,
