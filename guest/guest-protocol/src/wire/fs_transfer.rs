@@ -77,15 +77,6 @@ pub struct TransferReadReq {
     pub length: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TransferReadResp {
-    pub data_b64: String,
-    pub offset: u64,
-    pub total_size: u64,
-    pub eof: bool,
-    pub chunk_sha256: String,
-}
-
 impl Wire for TransferReadReq {
     fn encode(&self) -> Vec<u8> {
         ObjectWriter::new()
@@ -106,34 +97,6 @@ impl Wire for TransferReadReq {
         };
         m.deny_unknown()?;
         Ok(req)
-    }
-}
-
-impl Method for TransferReadReq {
-    const NAME: &'static str = "transfer.read";
-    type Reply = TransferReadResp;
-}
-
-impl Wire for TransferReadResp {
-    fn encode(&self) -> Vec<u8> {
-        ObjectWriter::new()
-            .str("data_b64", &self.data_b64)
-            .u64("offset", self.offset)
-            .u64("total_size", self.total_size)
-            .bool("eof", self.eof)
-            .str("chunk_sha256", &self.chunk_sha256)
-            .finish()
-    }
-
-    fn decode(value: Value) -> Result<Self, DecodeError> {
-        let mut m = Members::new(value, "transfer.read response")?;
-        Ok(Self {
-            data_b64: m.string("data_b64")?,
-            offset: m.u64("offset")?.unwrap_or(0),
-            total_size: m.u64("total_size")?.unwrap_or(0),
-            eof: m.flag("eof")?,
-            chunk_sha256: m.string("chunk_sha256")?,
-        })
     }
 }
 
@@ -171,7 +134,7 @@ impl Wire for TransferReadBinMeta {
     }
 }
 
-/// Decoded `transfer.read` reply carrying raw bytes (from either `RESULT_BIN` or JSON fallback).
+/// Decoded `transfer.read` reply carrying raw bytes from `RESULT_BIN`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TransferReadBytes {
     pub data: Vec<u8>,
@@ -179,15 +142,6 @@ pub struct TransferReadBytes {
     pub total_size: u64,
     pub eof: bool,
     pub chunk_sha256: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TransferStageWriteReq {
-    pub root: String,
-    pub path: String,
-    pub stage_id: String,
-    pub offset: u64,
-    pub data_b64: String,
 }
 
 /// Metadata header for binary `transfer.stage_write` calls (`CALL_BIN`).
@@ -228,36 +182,6 @@ impl Wire for TransferStageWriteBinMeta {
 pub struct TransferStageWriteResp {
     pub bytes_written: u64,
     pub chunk_sha256: String,
-}
-
-impl Wire for TransferStageWriteReq {
-    fn encode(&self) -> Vec<u8> {
-        ObjectWriter::new()
-            .str("root", &self.root)
-            .str("path", &self.path)
-            .str("stage_id", &self.stage_id)
-            .u64("offset", self.offset)
-            .str("data_b64", &self.data_b64)
-            .finish()
-    }
-
-    fn decode(value: Value) -> Result<Self, DecodeError> {
-        let mut m = Members::new(value, "transfer.stage_write")?;
-        let req = Self {
-            root: m.string("root")?,
-            path: m.string("path")?,
-            stage_id: m.string("stage_id")?,
-            offset: m.u64("offset")?.unwrap_or(0),
-            data_b64: m.string("data_b64")?,
-        };
-        m.deny_unknown()?;
-        Ok(req)
-    }
-}
-
-impl Method for TransferStageWriteReq {
-    const NAME: &'static str = "transfer.stage_write";
-    type Reply = TransferStageWriteResp;
 }
 
 impl Wire for TransferStageWriteResp {
@@ -420,25 +344,11 @@ mod tests {
             offset: 512,
             length: 1024,
         });
-        round_trip(&TransferReadResp {
-            data_b64: "YWJj".into(),
-            offset: 512,
-            total_size: 4096,
-            eof: false,
-            chunk_sha256: "b".repeat(64),
-        });
         round_trip(&TransferReadBinMeta {
             offset: 512,
             total_size: 4096,
             eof: false,
             chunk_sha256: "b".repeat(64),
-        });
-        round_trip(&TransferStageWriteReq {
-            root: "repo".into(),
-            path: "a.bin".into(),
-            stage_id: "st-1".into(),
-            offset: 0,
-            data_b64: "YWJj".into(),
         });
         round_trip(&TransferStageWriteBinMeta {
             root: "repo".into(),

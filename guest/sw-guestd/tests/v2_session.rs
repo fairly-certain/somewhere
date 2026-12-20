@@ -18,16 +18,15 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use sw_guest_protocol::b64;
 use sw_guest_protocol::frame::{self, EXIT, FAILURE, OUTPUT, READY, REQUEST};
 use sw_guest_protocol::mux::{CallError, MuxClient};
 use sw_guest_protocol::request::{Request, decode_ready, encode_request};
 use sw_guest_protocol::sha256;
 use sw_guest_protocol::v2::{self, CALL};
 use sw_guest_protocol::wire::{
-    CasApplyFile, CasApplyReq, CasManifestReq, CasMissingReq, CasPutReq, Edit, EditOp, ExecRequest,
+    CasApplyFile, CasApplyReq, CasManifestReq, CasMissingReq, Edit, EditOp, ExecRequest,
     ListRequest, PatchRequest, ReadItem, ReadRequest, SearchRequest, StatRequest, TransferAbortReq,
-    TransferCommitReq, TransferReadReq, TransferStageWriteReq, TransferStatReq, Wire,
+    TransferCommitReq, TransferReadReq, TransferStatReq, Wire,
 };
 
 const WAIT: Option<Duration> = Some(Duration::from_secs(30));
@@ -920,10 +919,13 @@ fn v2_session_relays_all_transfer_and_cas_methods_end_to_end() {
         "cas.missing",
         "cas.put",
         "cas.apply",
-        v2::CAP_FS_BINARY_V1,
     ] {
         assert!(client.supports(cap), "READY must advertise {cap}");
     }
+    assert!(
+        !client.supports("fs.binary"),
+        "READY must no longer advertise fs.binary"
+    );
     let root = agent.base.join("work").to_str().unwrap().to_owned();
     let payload = b"\x00hello-v2-transfer-and-cas\xff";
     let digest = sha256::tagged(payload)
@@ -932,16 +934,7 @@ fn v2_session_relays_all_transfer_and_cas_methods_end_to_end() {
 
     // 1. transfer.stage_write + transfer.commit + transfer.stat + transfer.read
     let sw = client
-        .invoke(
-            &TransferStageWriteReq {
-                root: root.clone(),
-                stage_id: "st_e2e".into(),
-                path: "bin/app.dat".into(),
-                offset: 0,
-                data_b64: b64::encode(payload),
-            },
-            WAIT,
-        )
+        .transfer_stage_write(&root, "bin/app.dat", "st_e2e", 0, payload, WAIT)
         .unwrap();
     assert_eq!(sw.bytes_written, payload.len() as u64);
 
@@ -974,31 +967,14 @@ fn v2_session_relays_all_transfer_and_cas_methods_end_to_end() {
     assert_eq!(st.sha256.as_deref(), Some(digest.as_str()));
 
     let rd = client
-        .invoke(
-            &TransferReadReq {
-                root: root.clone(),
-                path: "bin/app.dat".into(),
-                offset: 0,
-                length: 4096,
-            },
-            WAIT,
-        )
+        .transfer_read(&root, "bin/app.dat", 0, 4096, WAIT)
         .unwrap();
-    assert_eq!(b64::decode(&rd.data_b64).unwrap(), payload);
+    assert_eq!(rd.data, payload);
     assert!(rd.eof);
 
     // 2. transfer.abort removes an uncommitted stage cleanly
     client
-        .invoke(
-            &TransferStageWriteReq {
-                root: root.clone(),
-                stage_id: "st_abort".into(),
-                path: "bin/unused.dat".into(),
-                offset: 0,
-                data_b64: b64::encode(b"discard"),
-            },
-            WAIT,
-        )
+        .transfer_stage_write(&root, "bin/unused.dat", "st_abort", 0, b"discard", WAIT)
         .unwrap();
     let aborted = client
         .invoke(
@@ -1066,16 +1042,7 @@ fn v2_session_relays_all_transfer_and_cas_methods_end_to_end() {
         .unwrap();
     assert_eq!(missing.missing, vec![cas_sha.clone()]);
 
-    let put = client
-        .invoke(
-            &CasPutReq {
-                root: root.clone(),
-                digest: cas_sha.clone(),
-                data_b64: b64::encode(&cas_data),
-            },
-            WAIT,
-        )
-        .unwrap();
+    let put = client.cas_put(&root, &cas_sha, &cas_data, WAIT).unwrap();
     assert!(put.stored);
 
     let applied = client
@@ -1139,7 +1106,6 @@ impl<W: std::io::Write> std::io::Write for CountingWrite<W> {
 fn connect_counting(
     socket: &Path,
     user: &str,
-    allow_binary: bool,
 ) -> (
     MuxClient,
     Arc<std::sync::atomic::AtomicU64>,
@@ -1153,15 +1119,12 @@ fn connect_counting(
         .set_write_timeout(Some(Duration::from_secs(10)))
         .unwrap();
     let mut reader = stream.try_clone().unwrap();
-    let mut ready = MuxClient::handshake(
+    let ready = MuxClient::handshake(
         &mut reader,
         &mut stream,
         &MuxClient::session_request(user, ""),
     )
     .unwrap();
-    if !allow_binary {
-        ready.capabilities.retain(|c| c != v2::CAP_FS_BINARY_V1);
-    }
     stream.set_read_timeout(None).unwrap();
     stream
         .set_write_timeout(Some(Duration::from_secs(30)))
@@ -1188,16 +1151,15 @@ fn connect_counting(
 }
 
 #[test]
-fn v2_session_binary_transfer_and_cas_end_to_end_and_json_fallback() {
+fn v2_session_binary_transfer_and_cas_end_to_end() {
     let Some(agent) = start("v2-binary-fs") else {
         return;
     };
     let user = user();
     let root = agent.base.join("work").to_str().unwrap().to_owned();
 
-    // 1. Binary path with fs.binary.v1 advertised
-    let (bin_client, bin_tx, bin_rx) = connect_counting(&agent.socket, &user, true);
-    assert!(bin_client.supports(v2::CAP_FS_BINARY_V1));
+    let (bin_client, bin_tx, bin_rx) = connect_counting(&agent.socket, &user);
+    assert!(!bin_client.supports("fs.binary"));
 
     // Empty 0-byte transfer round-trip over binary frames
     let empty_sha = sha256::tagged(b"").trim_start_matches("sha256:").to_owned();
@@ -1343,43 +1305,37 @@ fn v2_session_binary_transfer_and_cas_end_to_end_and_json_fallback() {
         "expected invalid_params for transfer.read with request raw bytes, got {read_extra:?}"
     );
 
-    // 2. Fallback path: older peer without fs.binary.v1 still works via JSON data_b64
-    let (json_client, json_tx, json_rx) = connect_counting(&agent.socket, &user, false);
-    assert!(!json_client.supports(v2::CAP_FS_BINARY_V1));
-
-    let mut fb_data: Vec<u8> = (3..=255u8).cycle().take(100_000).collect();
-    fb_data[..16].copy_from_slice(&nonce);
-    fb_data[16] ^= 0xff;
-    let fb_sha = sha256::tagged(&fb_data)
-        .trim_start_matches("sha256:")
-        .to_owned();
-    let fb_sw = json_client
-        .transfer_stage_write(&root, "fb/data.bin", "st_fb", 0, &fb_data, WAIT)
+    // Plain JSON CALL for binary-only methods is rejected cleanly even with valid
+    // legacy-shaped params, and the session stays usable for subsequent binary calls.
+    let legacy_cases = [
+        (
+            "cas.put",
+            format!(
+                r#"{{"root":"{root}","digest":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad","data_b64":"YWJj"}}"#
+            ),
+        ),
+        (
+            "transfer.stage_write",
+            format!(
+                r#"{{"root":"{root}","path":"bin/blob.dat","stage_id":"stage-legacy","offset":0,"data_b64":"YWJj"}}"#
+            ),
+        ),
+        (
+            "transfer.read",
+            format!(r#"{{"root":"{root}","path":"bin/blob.dat","offset":0,"length":16}}"#),
+        ),
+    ];
+    for (method, params) in legacy_cases {
+        let err = bin_client
+            .call(method, "", params.as_bytes(), WAIT)
+            .unwrap_err();
+        assert!(
+            matches!(err, CallError::Failure(ref f) if f.code == "invalid_params" && f.message.contains("CALL_BIN")),
+            "expected CALL_BIN invalid_params for JSON {method}, got {err:?}"
+        );
+    }
+    let after = bin_client
+        .transfer_read(&root, "bin/blob.dat", 0, 16, WAIT)
         .unwrap();
-    assert_eq!(fb_sw.bytes_written, fb_data.len() as u64);
-    json_client
-        .invoke(
-            &TransferCommitReq {
-                root: root.clone(),
-                stage_id: "st_fb".into(),
-                path: "fb/data.bin".into(),
-                expected_size: fb_data.len() as u64,
-                expected_sha256: fb_sha.clone(),
-                mode: 0o644,
-            },
-            WAIT,
-        )
-        .unwrap();
-    let fb_rd = json_client
-        .transfer_read(&root, "fb/data.bin", 0, 200_000, WAIT)
-        .unwrap();
-    assert_eq!(fb_rd.data, fb_data);
-    assert!(fb_rd.eof);
-    let fb_cas = json_client.cas_put(&root, &fb_sha, &fb_data, WAIT).unwrap();
-    assert!(fb_cas.stored);
-    // JSON data_b64 inflates wire bytes by ~33%+ relative to raw payload.
-    assert!(
-        json_tx.load(std::sync::atomic::Ordering::Relaxed) > (fb_data.len() * 2 * 4) as u64 / 3
-    );
-    assert!(json_rx.load(std::sync::atomic::Ordering::Relaxed) > (fb_data.len() * 4) as u64 / 3);
+    assert_eq!(after.data, &payload[..16]);
 }

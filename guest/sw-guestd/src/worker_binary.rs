@@ -5,10 +5,9 @@ use crate::{fs_cas, fs_meta, fs_patch, fs_read, fs_search, fs_transfer};
 use sw_guest_protocol::jsonw::DecodeError;
 use sw_guest_protocol::v2::{self, CALL_BIN, RESULT, RESULT_BIN};
 use sw_guest_protocol::wire::{
-    CasApplyReq, CasManifestReq, CasMissingReq, CasPutBinMeta, CasPutReq, ExecRequest, ListRequest,
+    CasApplyReq, CasManifestReq, CasMissingReq, CasPutBinMeta, ExecRequest, ListRequest,
     PatchRequest, Problem, ReadRequest, SearchRequest, StatRequest, TransferAbortReq,
-    TransferCommitReq, TransferReadReq, TransferStageWriteBinMeta, TransferStageWriteReq,
-    TransferStatReq, Wire,
+    TransferCommitReq, TransferReadReq, TransferStageWriteBinMeta, TransferStatReq, Wire,
 };
 
 fn params<T: Wire>(value: sw_guest_protocol::json::Value) -> Result<T, Problem> {
@@ -85,13 +84,10 @@ pub(crate) fn dispatch_with_kind(
         "transfer.stat" => {
             fs_transfer::stat(home, &params::<TransferStatReq>(call.params)?).map(|r| r.encode())
         }
-        "transfer.read" => {
-            fs_transfer::read(home, &params::<TransferReadReq>(call.params)?).map(|r| r.encode())
-        }
-        "transfer.stage_write" => {
-            fs_transfer::stage_write(home, &params::<TransferStageWriteReq>(call.params)?)
-                .map(|r| r.encode())
-        }
+        "transfer.read" | "transfer.stage_write" | "cas.put" => Err(Problem::new(
+            "invalid_params",
+            format!("{} requires a binary CALL_BIN frame", call.method),
+        )),
         "transfer.commit" => fs_transfer::commit(home, &params::<TransferCommitReq>(call.params)?)
             .map(|r| r.encode()),
         "transfer.abort" => {
@@ -103,7 +99,6 @@ pub(crate) fn dispatch_with_kind(
         "cas.missing" => {
             fs_cas::missing(home, &params::<CasMissingReq>(call.params)?).map(|r| r.encode())
         }
-        "cas.put" => fs_cas::put(home, &params::<CasPutReq>(call.params)?).map(|r| r.encode()),
         "cas.apply" => {
             fs_cas::apply(home, &params::<CasApplyReq>(call.params)?).map(|r| r.encode())
         }

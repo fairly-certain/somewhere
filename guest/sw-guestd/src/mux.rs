@@ -28,9 +28,8 @@ pub(crate) const MAX_QUEUED: usize = v2::MAX_MESSAGE + (8 << 20);
 /// How long one frame may take to reach a session's client.
 const WRITE_DEADLINE: Duration = Duration::from_secs(30);
 
-/// The `READY` capabilities of a v2 session, derived from `v2::CAPABILITIES` (callable methods
-/// plus framing capabilities like `fs.binary.v1`), while `WORKER_METHODS` stays strictly limited
-/// to callable worker methods.
+/// The `READY` capabilities of a v2 session, derived from `v2::CAPABILITIES`, while
+/// `WORKER_METHODS` stays strictly limited to callable worker methods.
 pub(crate) fn capabilities(protected: bool) -> Vec<&'static str> {
     let mut all = Vec::with_capacity(v2::CAPABILITIES.len() + usize::from(protected));
     all.extend_from_slice(v2::CAPABILITIES);

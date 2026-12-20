@@ -150,13 +150,6 @@ impl Wire for CasMissingResp {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CasPutReq {
-    pub root: String,
-    pub digest: String,
-    pub data_b64: String,
-}
-
 /// Metadata header for binary `cas.put` calls (`CALL_BIN`).
 ///
 /// The raw chunk bytes follow this JSON object in the binary envelope.
@@ -189,32 +182,6 @@ impl Wire for CasPutBinMeta {
 pub struct CasPutResp {
     pub stored: bool,
     pub size: u64,
-}
-
-impl Wire for CasPutReq {
-    fn encode(&self) -> Vec<u8> {
-        ObjectWriter::new()
-            .str("root", &self.root)
-            .str("digest", &self.digest)
-            .str("data_b64", &self.data_b64)
-            .finish()
-    }
-
-    fn decode(value: Value) -> Result<Self, DecodeError> {
-        let mut m = Members::new(value, "cas.put")?;
-        let req = Self {
-            root: m.string("root")?,
-            digest: m.string("digest")?,
-            data_b64: m.string("data_b64")?,
-        };
-        m.deny_unknown()?;
-        Ok(req)
-    }
-}
-
-impl Method for CasPutReq {
-    const NAME: &'static str = "cas.put";
-    type Reply = CasPutResp;
 }
 
 impl Wire for CasPutResp {
@@ -428,11 +395,6 @@ mod tests {
         });
         round_trip(&CasMissingResp {
             missing: vec!["a".repeat(64)],
-        });
-        round_trip(&CasPutReq {
-            root: "repo".into(),
-            digest: "a".repeat(64),
-            data_b64: "YWJj".into(),
         });
         round_trip(&CasPutBinMeta {
             root: "repo".into(),

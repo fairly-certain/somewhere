@@ -11,12 +11,11 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::PermissionsExt;
-use sw_guest_protocol::b64;
 use sw_guest_protocol::sha256::{self, Sha256};
 use sw_guest_protocol::wire::{
     MAX_GUEST_TRANSFER_CHUNK, Problem, TransferAbortReq, TransferAbortResp, TransferCommitReq,
-    TransferCommitResp, TransferReadBinMeta, TransferReadReq, TransferReadResp,
-    TransferStageWriteReq, TransferStageWriteResp, TransferStatReq, TransferStatResp,
+    TransferCommitResp, TransferReadBinMeta, TransferReadReq, TransferStageWriteResp,
+    TransferStatReq, TransferStatResp,
 };
 
 const IO_BUF_BYTES: usize = 64 * 1024;
@@ -256,17 +255,6 @@ pub(crate) fn stat(home: &str, req: &TransferStatReq) -> Result<TransferStatResp
     })
 }
 
-pub(crate) fn read(home: &str, req: &TransferReadReq) -> Result<TransferReadResp, Problem> {
-    let (meta, data) = read_bytes(home, req)?;
-    Ok(TransferReadResp {
-        data_b64: b64::encode(&data),
-        offset: meta.offset,
-        total_size: meta.total_size,
-        eof: meta.eof,
-        chunk_sha256: meta.chunk_sha256,
-    })
-}
-
 pub(crate) fn read_bytes(
     home: &str,
     req: &TransferReadReq,
@@ -325,15 +313,6 @@ pub(crate) fn read_bytes(
         },
         data,
     ))
-}
-
-pub(crate) fn stage_write(
-    home: &str,
-    req: &TransferStageWriteReq,
-) -> Result<TransferStageWriteResp, Problem> {
-    let data = b64::decode(&req.data_b64)
-        .ok_or_else(|| problem("invalid_params", "data_b64 is not valid base64"))?;
-    stage_write_bytes(home, &req.root, &req.path, &req.stage_id, req.offset, &data)
 }
 
 pub(crate) fn stage_write_bytes(
@@ -554,17 +533,7 @@ mod tests {
 
         // 0-byte file
         let empty_sha = hex_digest(&sha256::digest(b""));
-        stage_write(
-            home,
-            &TransferStageWriteReq {
-                root: String::new(),
-                path: "empty.bin".into(),
-                stage_id: "st_empty".into(),
-                offset: 0,
-                data_b64: b64::encode(b""),
-            },
-        )
-        .unwrap();
+        stage_write_bytes(home, "", "empty.bin", "st_empty", 0, b"").unwrap();
         let committed = commit(
             home,
             &TransferCommitReq {
@@ -584,42 +553,36 @@ mod tests {
         // Multi-chunk binary file with all byte values
         let payload: Vec<u8> = (0..=255u8).cycle().take(5000).collect();
         let full_sha = hex_digest(&sha256::digest(&payload));
-        let w1 = stage_write(
+        let w1 = stage_write_bytes(
             home,
-            &TransferStageWriteReq {
-                root: String::new(),
-                path: "nested/dir/data.bin".into(),
-                stage_id: "st_bin".into(),
-                offset: 0,
-                data_b64: b64::encode(&payload[..2048]),
-            },
+            "",
+            "nested/dir/data.bin",
+            "st_bin",
+            0,
+            &payload[..2048],
         )
         .unwrap();
         assert_eq!(w1.bytes_written, 2048);
 
         // Wrong offset is rejected
-        let bad_off = stage_write(
+        let bad_off = stage_write_bytes(
             home,
-            &TransferStageWriteReq {
-                root: String::new(),
-                path: "nested/dir/data.bin".into(),
-                stage_id: "st_bin".into(),
-                offset: 1024,
-                data_b64: b64::encode(&payload[2048..]),
-            },
+            "",
+            "nested/dir/data.bin",
+            "st_bin",
+            1024,
+            &payload[2048..],
         )
         .unwrap_err();
         assert_eq!(bad_off.code, "offset_mismatch");
 
-        let w2 = stage_write(
+        let w2 = stage_write_bytes(
             home,
-            &TransferStageWriteReq {
-                root: String::new(),
-                path: "nested/dir/data.bin".into(),
-                stage_id: "st_bin".into(),
-                offset: 2048,
-                data_b64: b64::encode(&payload[2048..]),
-            },
+            "",
+            "nested/dir/data.bin",
+            "st_bin",
+            2048,
+            &payload[2048..],
         )
         .unwrap();
         assert_eq!(w2.bytes_written, (payload.len() - 2048) as u64);
@@ -654,7 +617,7 @@ mod tests {
         assert_eq!(st.mode, Some(0o600));
 
         // Read back in two ranges
-        let r1 = read(
+        let (m1, d1) = read_bytes(
             home,
             &TransferReadReq {
                 root: String::new(),
@@ -664,8 +627,8 @@ mod tests {
             },
         )
         .unwrap();
-        assert!(!r1.eof);
-        let r2 = read(
+        assert!(!m1.eof);
+        let (m2, d2) = read_bytes(
             home,
             &TransferReadReq {
                 root: String::new(),
@@ -675,9 +638,9 @@ mod tests {
             },
         )
         .unwrap();
-        assert!(r2.eof);
-        let mut combined = b64::decode(&r1.data_b64).unwrap();
-        combined.extend_from_slice(&b64::decode(&r2.data_b64).unwrap());
+        assert!(m2.eof);
+        let mut combined = d1;
+        combined.extend_from_slice(&d2);
         assert_eq!(combined, payload);
 
         let _ = std::fs::remove_dir_all(&base);
@@ -701,7 +664,7 @@ mod tests {
         );
 
         // Symlink ancestor is refused
-        let err = read(
+        let err = read_bytes(
             home,
             &TransferReadReq {
                 root: String::new(),
@@ -715,7 +678,7 @@ mod tests {
 
         // Final symlink and FIFO refused on read
         assert_eq!(
-            read(
+            read_bytes(
                 home,
                 &TransferReadReq {
                     root: String::new(),
@@ -729,7 +692,7 @@ mod tests {
             "not_regular"
         );
         assert_eq!(
-            read(
+            read_bytes(
                 home,
                 &TransferReadReq {
                     root: String::new(),
@@ -744,17 +707,7 @@ mod tests {
         );
 
         // Digest mismatch cleans up stage file
-        stage_write(
-            home,
-            &TransferStageWriteReq {
-                root: String::new(),
-                path: "bad.bin".into(),
-                stage_id: "st_bad".into(),
-                offset: 0,
-                data_b64: b64::encode(b"hello"),
-            },
-        )
-        .unwrap();
+        stage_write_bytes(home, "", "bad.bin", "st_bad", 0, b"hello").unwrap();
         let mismatch = commit(
             home,
             &TransferCommitReq {
@@ -771,17 +724,7 @@ mod tests {
         assert!(!base.join("bad.bin").exists());
 
         // Set-id bit refused
-        stage_write(
-            home,
-            &TransferStageWriteReq {
-                root: String::new(),
-                path: "setid.bin".into(),
-                stage_id: "st_suid".into(),
-                offset: 0,
-                data_b64: b64::encode(b"x"),
-            },
-        )
-        .unwrap();
+        stage_write_bytes(home, "", "setid.bin", "st_suid", 0, b"x").unwrap();
         let setid_err = commit(
             home,
             &TransferCommitReq {
@@ -819,17 +762,7 @@ mod tests {
         );
 
         // Stage bound to path A cannot commit to path B
-        stage_write(
-            home,
-            &TransferStageWriteReq {
-                root: String::new(),
-                path: "a.bin".into(),
-                stage_id: "st_bound".into(),
-                offset: 0,
-                data_b64: b64::encode(b"abc"),
-            },
-        )
-        .unwrap();
+        stage_write_bytes(home, "", "a.bin", "st_bound", 0, b"abc").unwrap();
         let cross = commit(
             home,
             &TransferCommitReq {

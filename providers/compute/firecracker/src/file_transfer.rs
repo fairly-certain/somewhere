@@ -64,15 +64,11 @@ impl std::fmt::Debug for FirecrackerFileTransfer {
 }
 
 fn finalize_transfer_read_reply(
-    reply: FileTransferReply<Result<sw_guest_protocol::wire::TransferReadBytes, ()>>,
+    reply: FileTransferReply<sw_guest_protocol::wire::TransferReadBytes>,
 ) -> Result<FileTransferReply<DownloadRangeReply>, ProviderError> {
     match reply {
         FileTransferReply::NotRunning(s) => Ok(FileTransferReply::NotRunning(s)),
-        FileTransferReply::Ok(Err(())) => Err(ProviderError::Failed {
-            reason: transfer::reason::SW_TRANSFER_INTEGRITY,
-            message: "guest transfer.read returned invalid base64".into(),
-        }),
-        FileTransferReply::Ok(Ok(r)) => {
+        FileTransferReply::Ok(r) => {
             let got_sha = sha256_hex(&r.data);
             if got_sha != r.chunk_sha256 {
                 return Err(ProviderError::Failed {
@@ -89,20 +85,6 @@ fn finalize_transfer_read_reply(
             }))
         }
     }
-}
-
-fn decode_legacy_transfer_read_response(
-    resp: sw_guest_protocol::wire::TransferReadResp,
-) -> Result<sw_guest_protocol::wire::TransferReadBytes, ()> {
-    sw_guest_protocol::b64::decode(&resp.data_b64)
-        .map(|data| sw_guest_protocol::wire::TransferReadBytes {
-            data,
-            offset: resp.offset,
-            total_size: resp.total_size,
-            eof: resp.eof,
-            chunk_sha256: resp.chunk_sha256,
-        })
-        .ok_or(())
 }
 
 impl FirecrackerFileTransfer {
@@ -465,20 +447,7 @@ impl FileTransfer for FirecrackerFileTransfer {
                         "transfer.read",
                         true,
                         move |client, wait| {
-                            if client.supports(sw_guest_protocol::v2::CAP_FS_BINARY_V1) {
-                                client
-                                    .transfer_read(&root, &rel, offset, want, Some(wait))
-                                    .map(Ok)
-                            } else {
-                                let req = sw_guest_protocol::wire::TransferReadReq {
-                                    root: root.clone(),
-                                    path: rel.clone(),
-                                    offset,
-                                    length: want,
-                                };
-                                let resp = client.invoke(&req, Some(wait))?;
-                                Ok(decode_legacy_transfer_read_response(resp))
-                            }
+                            client.transfer_read(&root, &rel, offset, want, Some(wait))
                         },
                     )
                     .await?
@@ -840,25 +809,5 @@ mod tests {
         };
         assert_eq!(abs_dl.data, b"hello-firecracker-native");
         assert_eq!(exec.seen_argv.lock().expect("lock").len(), 2);
-    }
-
-    #[test]
-    fn legacy_transfer_read_invalid_base64_classifies_as_transfer_integrity() {
-        let legacy = sw_guest_protocol::wire::TransferReadResp {
-            data_b64: "!!!not-valid-base64!!!".into(),
-            offset: 0,
-            total_size: 4,
-            eof: true,
-            chunk_sha256: "0".repeat(64),
-        };
-        let decoded = decode_legacy_transfer_read_response(legacy);
-        let err = finalize_transfer_read_reply(FileTransferReply::Ok(decoded))
-            .expect_err("invalid base64 must fail with SW_TRANSFER_INTEGRITY");
-        match err {
-            ProviderError::Failed { reason, .. } => {
-                assert_eq!(reason, transfer::reason::SW_TRANSFER_INTEGRITY);
-            }
-            other => panic!("expected ProviderError::Failed(SW_TRANSFER_INTEGRITY), got {other:?}"),
-        }
     }
 }

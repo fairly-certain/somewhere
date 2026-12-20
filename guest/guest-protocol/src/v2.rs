@@ -50,10 +50,6 @@ pub const MORE: u8 = 0x80;
 /// Size of the big-endian `u32` metadata length prefix in [`CALL_BIN`] and [`RESULT_BIN`].
 pub const BIN_META_LEN_BYTES: usize = 4;
 
-/// Capability negotiated in `READY` for binary payload frames (`CALL_BIN` / `RESULT_BIN`) on
-/// `cas.put`, `transfer.stage_write`, and `transfer.read`.
-pub const CAP_FS_BINARY_V1: &str = "fs.binary";
-
 /// The v1 request method that opens a v2 session.
 pub const SESSION_METHOD: &str = "session";
 
@@ -97,7 +93,6 @@ pub const CAPABILITIES: &[&str] = &[
     "cas.missing",
     "cas.put",
     "cas.apply",
-    CAP_FS_BINARY_V1,
 ];
 
 /// One multiplexed frame header.
@@ -711,8 +706,7 @@ mod tests {
 
     #[test]
     fn binary_envelope_round_trips_and_enforces_bounds() {
-        assert!(CAPABILITIES.contains(&CAP_FS_BINARY_V1));
-        assert!(!WORKER_CAPABILITIES.contains(&CAP_FS_BINARY_V1));
+        assert!(!CAPABILITIES.contains(&"fs.binary"));
 
         // Round-trip with non-empty raw bytes including NUL and 0xFF.
         let raw = vec![0u8, 1, 2, 0x7f, 0x80, 0xfe, 0xff];

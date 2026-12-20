@@ -15,11 +15,10 @@ use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use sw_guest_protocol::b64;
 use sw_guest_protocol::sha256::{self, Sha256};
 use sw_guest_protocol::wire::{
     CAS_CHUNK_BYTES, CasManifestEntry, CasManifestReq, CasManifestResp, CasMissingReq,
-    CasMissingResp, CasPutReq, CasPutResp, MAX_CAS_PUT_BYTES, Problem,
+    CasMissingResp, CasPutResp, MAX_CAS_PUT_BYTES, Problem,
 };
 
 const MAX_MANIFEST_ENTRIES: usize = 100_000;
@@ -522,10 +521,6 @@ fn touch_chunk_mtime_if_stale(file: &File, mtime_ms: i64) {
     }
 }
 
-pub(crate) fn put(home: &str, req: &CasPutReq) -> Result<CasPutResp, Problem> {
-    put_with_budget(home, req, MAX_CAS_CACHE_BYTES)
-}
-
 pub(crate) fn put_bytes(
     home: &str,
     root: &str,
@@ -533,12 +528,6 @@ pub(crate) fn put_bytes(
     data: &[u8],
 ) -> Result<CasPutResp, Problem> {
     put_bytes_with_budget(home, root, digest, data, MAX_CAS_CACHE_BYTES)
-}
-
-fn put_with_budget(home: &str, req: &CasPutReq, budget: u64) -> Result<CasPutResp, Problem> {
-    let data = b64::decode(&req.data_b64)
-        .ok_or_else(|| problem("invalid_params", "data_b64 is not valid base64"))?;
-    put_bytes_with_budget(home, &req.root, &req.digest, &data, budget)
 }
 
 fn put_bytes_with_budget(
@@ -670,15 +659,7 @@ mod tests {
         assert_eq!(miss.missing, vec![a_sha.clone(), b_sha.clone()]);
 
         for (digest, bytes) in [(&a_sha, &a_bytes), (&b_sha, &b_bytes)] {
-            let p = put(
-                home,
-                &CasPutReq {
-                    root: "work".into(),
-                    digest: digest.clone(),
-                    data_b64: b64::encode(bytes),
-                },
-            )
-            .unwrap();
+            let p = put_bytes(home, "work", digest, bytes).unwrap();
             assert!(p.stored);
         }
 
@@ -766,15 +747,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(miss3.missing, vec![b2_sha.clone()]);
-        put(
-            home,
-            &CasPutReq {
-                root: "work".into(),
-                digest: b2_sha.clone(),
-                data_b64: b64::encode(&b2_bytes),
-            },
-        )
-        .unwrap();
+        put_bytes(home, "work", &b2_sha, &b2_bytes).unwrap();
 
         let edited = apply(
             home,
@@ -838,15 +811,7 @@ mod tests {
 
         let incoming = b"source-edit".to_vec();
         let incoming_sha = sha(&incoming);
-        put(
-            home,
-            &CasPutReq {
-                root: "work".into(),
-                digest: incoming_sha.clone(),
-                data_b64: b64::encode(&incoming),
-            },
-        )
-        .unwrap();
+        put_bytes(home, "work", &incoming_sha, &incoming).unwrap();
 
         // Fail policy refuses both modified target and modified delete without touching disk
         let failed = apply(
@@ -1034,16 +999,7 @@ mod tests {
 
         for chunk in [&c1, &c2, &c3] {
             let d = sha(chunk);
-            put_with_budget(
-                home,
-                &CasPutReq {
-                    root: "work".into(),
-                    digest: d,
-                    data_b64: b64::encode(chunk),
-                },
-                budget,
-            )
-            .unwrap();
+            put_bytes_with_budget(home, "work", &d, chunk, budget).unwrap();
         }
         assert_eq!(
             scan_count_for_test(id),
@@ -1053,16 +1009,7 @@ mod tests {
 
         // Exceeding budget (300 + 150 = 450 > 350) triggers eviction and resets tracked total.
         let d4 = sha(&c4);
-        put_with_budget(
-            home,
-            &CasPutReq {
-                root: "work".into(),
-                digest: d4.clone(),
-                data_b64: b64::encode(&c4),
-            },
-            budget,
-        )
-        .unwrap();
+        put_bytes_with_budget(home, "work", &d4, &c4, budget).unwrap();
         assert_eq!(
             scan_count_for_test(id),
             2,
@@ -1091,16 +1038,7 @@ mod tests {
                 std::thread::spawn(move || {
                     let chunk = vec![i; 100];
                     let d = sha(&chunk);
-                    put_with_budget(
-                        &home,
-                        &CasPutReq {
-                            root: "work".into(),
-                            digest: d,
-                            data_b64: b64::encode(&chunk),
-                        },
-                        budget,
-                    )
-                    .unwrap();
+                    put_bytes_with_budget(&home, "work", &d, &chunk, budget).unwrap();
                 })
             })
             .collect();
@@ -1165,16 +1103,7 @@ mod tests {
         let dc = sha(&c);
 
         for (d, bytes) in [(&da, &a), (&db, &b)] {
-            put_with_budget(
-                home,
-                &CasPutReq {
-                    root: "work".into(),
-                    digest: d.clone(),
-                    data_b64: b64::encode(bytes),
-                },
-                budget,
-            )
-            .unwrap();
+            put_bytes_with_budget(home, "work", d, bytes, budget).unwrap();
         }
         // Make chunk A appear much older on disk than chunk B.
         let shard_a = open_shard(&store, &da, false).unwrap().unwrap();
@@ -1201,16 +1130,7 @@ mod tests {
 
         // Put C (150 bytes): total 350 > budget 260, so one old chunk must be evicted.
         // B must be evicted while hot chunk A and new chunk C remain present.
-        put_with_budget(
-            home,
-            &CasPutReq {
-                root: "work".into(),
-                digest: dc.clone(),
-                data_b64: b64::encode(&c),
-            },
-            budget,
-        )
-        .unwrap();
+        put_bytes_with_budget(home, "work", &dc, &c, budget).unwrap();
 
         assert!(
             fsys::lstat_at(&shard_a, &da).is_ok(),

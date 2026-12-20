@@ -18,14 +18,12 @@ use std::sync::{Arc, Mutex, TryLockError, mpsc};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use crate::b64;
 use crate::jsonw::DecodeError;
 use crate::request::{Ready, Request, decode_ready, encode_request};
 use crate::v2::{self, Assembler, CALL, CALL_BIN, CANCEL, FAILURE, Failure, RESULT, RESULT_BIN};
 use crate::wire::{
-    CasPutBinMeta, CasPutReq, CasPutResp, Method, TransferReadBinMeta, TransferReadBytes,
-    TransferReadReq, TransferStageWriteBinMeta, TransferStageWriteReq, TransferStageWriteResp,
-    Wire,
+    CasPutBinMeta, CasPutResp, Method, TransferReadBinMeta, TransferReadBytes, TransferReadReq,
+    TransferStageWriteBinMeta, TransferStageWriteResp, Wire,
 };
 use crate::{client, frame};
 
@@ -550,8 +548,7 @@ impl MuxClient {
         M::Reply::from_json(&reply).map_err(CallError::Decode)
     }
 
-    /// Uploads a content-addressed chunk via `cas.put`, using [`CALL_BIN`] when the peer
-    /// advertises [`v2::CAP_FS_BINARY_V1`] and falling back to JSON `data_b64` otherwise.
+    /// Uploads a content-addressed chunk via `cas.put` using [`CALL_BIN`].
     pub fn cas_put(
         &self,
         root: &str,
@@ -559,32 +556,21 @@ impl MuxClient {
         data: &[u8],
         timeout: Option<Duration>,
     ) -> Result<CasPutResp, CallError> {
-        if self.supports(v2::CAP_FS_BINARY_V1) {
-            let meta = CasPutBinMeta {
-                root: root.to_owned(),
-                digest: digest.to_owned(),
-            };
-            let (kind, reply) = self.call_binary("cas.put", "", &meta.encode(), data, timeout)?;
-            if kind != RESULT {
-                return Err(CallError::Io(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("unexpected reply frame kind {kind} for binary cas.put"),
-                )));
-            }
-            return CasPutResp::from_json(&reply).map_err(CallError::Decode);
+        let meta = CasPutBinMeta {
+            root: root.to_owned(),
+            digest: digest.to_owned(),
+        };
+        let (kind, reply) = self.call_binary("cas.put", "", &meta.encode(), data, timeout)?;
+        if kind != RESULT {
+            return Err(CallError::Io(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unexpected reply frame kind {kind} for binary cas.put"),
+            )));
         }
-        self.invoke(
-            &CasPutReq {
-                root: root.to_owned(),
-                digest: digest.to_owned(),
-                data_b64: b64::encode(data),
-            },
-            timeout,
-        )
+        CasPutResp::from_json(&reply).map_err(CallError::Decode)
     }
 
-    /// Writes a staged transfer chunk via `transfer.stage_write`, using [`CALL_BIN`] when the
-    /// peer advertises [`v2::CAP_FS_BINARY_V1`] and falling back to JSON `data_b64` otherwise.
+    /// Writes a staged transfer chunk via `transfer.stage_write` using [`CALL_BIN`].
     pub fn transfer_stage_write(
         &self,
         root: &str,
@@ -594,37 +580,24 @@ impl MuxClient {
         data: &[u8],
         timeout: Option<Duration>,
     ) -> Result<TransferStageWriteResp, CallError> {
-        if self.supports(v2::CAP_FS_BINARY_V1) {
-            let meta = TransferStageWriteBinMeta {
-                root: root.to_owned(),
-                path: path.to_owned(),
-                stage_id: stage_id.to_owned(),
-                offset,
-            };
-            let (kind, reply) =
-                self.call_binary("transfer.stage_write", "", &meta.encode(), data, timeout)?;
-            if kind != RESULT {
-                return Err(CallError::Io(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("unexpected reply frame kind {kind} for binary transfer.stage_write"),
-                )));
-            }
-            return TransferStageWriteResp::from_json(&reply).map_err(CallError::Decode);
+        let meta = TransferStageWriteBinMeta {
+            root: root.to_owned(),
+            path: path.to_owned(),
+            stage_id: stage_id.to_owned(),
+            offset,
+        };
+        let (kind, reply) =
+            self.call_binary("transfer.stage_write", "", &meta.encode(), data, timeout)?;
+        if kind != RESULT {
+            return Err(CallError::Io(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unexpected reply frame kind {kind} for binary transfer.stage_write"),
+            )));
         }
-        self.invoke(
-            &TransferStageWriteReq {
-                root: root.to_owned(),
-                path: path.to_owned(),
-                stage_id: stage_id.to_owned(),
-                offset,
-                data_b64: b64::encode(data),
-            },
-            timeout,
-        )
+        TransferStageWriteResp::from_json(&reply).map_err(CallError::Decode)
     }
 
-    /// Reads a file range via `transfer.read`, using [`CALL_BIN`] / [`RESULT_BIN`] when the peer
-    /// advertises [`v2::CAP_FS_BINARY_V1`] and falling back to JSON `data_b64` otherwise.
+    /// Reads a file range via `transfer.read` using [`CALL_BIN`] / [`RESULT_BIN`].
     pub fn transfer_read(
         &self,
         root: &str,
@@ -639,34 +612,21 @@ impl MuxClient {
             offset,
             length,
         };
-        if self.supports(v2::CAP_FS_BINARY_V1) {
-            let (kind, reply) =
-                self.call_binary("transfer.read", "", &req.encode(), &[], timeout)?;
-            if kind != RESULT_BIN {
-                return Err(CallError::Io(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("unexpected reply frame kind {kind} for binary transfer.read"),
-                )));
-            }
-            let (meta_bytes, raw) = v2::split_binary_envelope(&reply).map_err(CallError::Decode)?;
-            let meta = TransferReadBinMeta::from_json(meta_bytes).map_err(CallError::Decode)?;
-            return Ok(TransferReadBytes {
-                data: raw.to_vec(),
-                offset: meta.offset,
-                total_size: meta.total_size,
-                eof: meta.eof,
-                chunk_sha256: meta.chunk_sha256,
-            });
+        let (kind, reply) = self.call_binary("transfer.read", "", &req.encode(), &[], timeout)?;
+        if kind != RESULT_BIN {
+            return Err(CallError::Io(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unexpected reply frame kind {kind} for binary transfer.read"),
+            )));
         }
-        let resp = self.invoke(&req, timeout)?;
-        let data = b64::decode(&resp.data_b64)
-            .ok_or_else(|| CallError::Decode(DecodeError("invalid transfer.read base64".into())))?;
+        let (meta_bytes, raw) = v2::split_binary_envelope(&reply).map_err(CallError::Decode)?;
+        let meta = TransferReadBinMeta::from_json(meta_bytes).map_err(CallError::Decode)?;
         Ok(TransferReadBytes {
-            data,
-            offset: resp.offset,
-            total_size: resp.total_size,
-            eof: resp.eof,
-            chunk_sha256: resp.chunk_sha256,
+            data: raw.to_vec(),
+            offset: meta.offset,
+            total_size: meta.total_size,
+            eof: meta.eof,
+            chunk_sha256: meta.chunk_sha256,
         })
     }
 }
@@ -919,7 +879,7 @@ mod tests {
     }
 
     #[test]
-    fn binary_calls_negotiate_capability_and_wait_rejects_binary_reply() {
+    fn binary_calls_use_call_bin_and_wait_rejects_binary_reply() {
         let (host, mut guest) = UnixStream::pair().unwrap();
         let reader = host.try_clone().unwrap();
         let closer = host.try_clone().unwrap();
@@ -927,7 +887,7 @@ mod tests {
             protocol: crate::PROTOCOL_VERSION_V2,
             boot_id: "b".into(),
             version: "t".into(),
-            capabilities: vec![v2::CAP_FS_BINARY_V1.into()],
+            capabilities: Vec::new(),
         };
         let client = MuxClient::from_parts(
             reader,
