@@ -50,7 +50,11 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version-file: clients/cli/go.mod
-          cache: false
+          cache-dependency-path: |
+            clients/cli/go.sum
+            runtime/go.sum
+            tools/go.sum
+          cache: true # zizmor: ignore[cache-poisoning] -- read-only CI (contents: read); publishes no release artifacts
       - name: Download pinned private Go module
         env:
           SOMEWHERE_NET_READ_KEY: ${{ secrets.SOMEWHERE_NET_READ_KEY }}
@@ -98,13 +102,11 @@ jobs:
             clients/cli/go.sum
             runtime/go.sum
             tools/go.sum
-          cache: false
+          cache: true # zizmor: ignore[cache-poisoning] -- read-only CI (contents: read); publishes no release artifacts
       # forge-checks reads the workspace's crates with cargo metadata. Pinned by commit: zizmor
       # requires it for actions outside actions/*.
       - uses: dtolnay/rust-toolchain@d5e4d57b030548f435d0befec15ff413a2c60eff # 1.100.0
         if: steps.base.outputs.base != ''
-        with:
-          toolchain: "1.100.0"
       - name: Classify the change with sw-checks
         id: scope
         if: steps.base.outputs.base != ''
@@ -153,7 +155,7 @@ jobs:
             clients/cli/go.sum
             runtime/go.sum
             tools/go.sum
-          cache: false
+          cache: true # zizmor: ignore[cache-poisoning] -- read-only CI (contents: read); publishes no release artifacts
       - name: Download pinned private Go module
         env:
           SOMEWHERE_NET_READ_KEY: ${{ secrets.SOMEWHERE_NET_READ_KEY }}
@@ -165,8 +167,6 @@ jobs:
       - name: Install blueprint workspace dependencies
         run: bun install --frozen-lockfile
       - uses: dtolnay/rust-toolchain@d5e4d57b030548f435d0befec15ff413a2c60eff # 1.100.0
-        with:
-          toolchain: "1.100.0"
       - uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
         with:
           version: "2.4.0"
@@ -258,7 +258,6 @@ jobs:
       # Pinned by commit: zizmor requires it for actions outside actions/*.
       - uses: dtolnay/rust-toolchain@d5e4d57b030548f435d0befec15ff413a2c60eff # 1.100.0
         with:
-          toolchain: "1.100.0"
           components: rustfmt, clippy
       - uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
         with:
@@ -290,7 +289,7 @@ jobs:
             clients/cli/go.sum
             runtime/go.sum
             tools/go.sum
-          cache: false
+          cache: true # zizmor: ignore[cache-poisoning] -- read-only CI (contents: read); publishes no release artifacts
       # The Go contract types and samples against the schemas, and the kernel's registration
       # rule: it needs Go and the Rust toolchain, which this job already has warm.
       - name: Contract drift
@@ -298,12 +297,14 @@ jobs:
       # Cross-version wire and manifest compatibility (N-1 / N / N+1) across Rust and Go.
       - name: Cross-version compatibility
         run: make compat-check
-      # The cut gates against the Rust swd: the dist swd and swd-harness, then
-      # tools/internal/gates through the socket (rust-r2.md, "The harness and the gate package").
-      # CI runs before a tag, so it gates the shipped dist swd, not the gates profile.
+      # The cut gates against the Rust swd: swd and swd-harness, then tools/internal/gates
+      # through the socket (rust-r2.md, "The harness and the gate package"). Tag pushes and
+      # release_build=true gate the shipped LTO dist binary; normal workflow_dispatch CI runs
+      # use the fast gates profile so they save ~5 min and keep target/ under Blacksmith's
+      # archive upload limit.
       - name: Gates against the Rust swd
         env:
-          SOMEWHERE_HARNESS_PROFILE: dist
+          SOMEWHERE_HARNESS_PROFILE: ${{ (github.event_name == 'push' || inputs.release_build) && 'dist' || 'gates' }}
         run: make swd-rust
 
   # The Rust client core: format, lint, unit tests and the client fixtures against the
@@ -324,7 +325,6 @@ jobs:
       # Pinned by commit: zizmor requires it for actions outside actions/*.
       - uses: dtolnay/rust-toolchain@d5e4d57b030548f435d0befec15ff413a2c60eff # 1.100.0
         with:
-          toolchain: "1.100.0"
           components: rustfmt, clippy
       - uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
         with:
@@ -360,7 +360,6 @@ jobs:
       # Pinned by commit: zizmor requires it for actions outside actions/*.
       - uses: dtolnay/rust-toolchain@d5e4d57b030548f435d0befec15ff413a2c60eff # 1.100.0
         with:
-          toolchain: "1.100.0"
           components: rustfmt, clippy
           targets: x86_64-unknown-linux-musl
       - uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
@@ -383,7 +382,7 @@ jobs:
             clients/cli/go.sum
             runtime/go.sum
             tools/go.sum
-          cache: false
+          cache: true # zizmor: ignore[cache-poisoning] -- read-only CI (contents: read); publishes no release artifacts
       - name: Rust guest agent
         run: make guestd-rust
 
@@ -409,10 +408,8 @@ jobs:
             clients/cli/go.sum
             runtime/go.sum
             tools/go.sum
-          cache: false
+          cache: true # zizmor: ignore[cache-poisoning] -- read-only CI (contents: read); publishes no release artifacts
       - uses: dtolnay/rust-toolchain@d5e4d57b030548f435d0befec15ff413a2c60eff # 1.100.0
-        with:
-          toolchain: "1.100.0"
       - uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
         with:
           version: "2.4.0"
@@ -457,8 +454,6 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
       - uses: dtolnay/rust-toolchain@d5e4d57b030548f435d0befec15ff413a2c60eff # 1.100.0
-        with:
-          toolchain: "1.100.0"
       - uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
         with:
           version: "2.4.0"
@@ -479,7 +474,7 @@ jobs:
             clients/cli/go.sum
             runtime/go.sum
             tools/go.sum
-          cache: false
+          cache: true # zizmor: ignore[cache-poisoning] -- read-only CI (contents: read); publishes no release artifacts
       - name: Download pinned private Go module
         env:
           SOMEWHERE_NET_READ_KEY: ${{ secrets.SOMEWHERE_NET_READ_KEY }}
