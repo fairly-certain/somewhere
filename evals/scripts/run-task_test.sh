@@ -161,12 +161,36 @@ for listing in '["../escaped.txt"]' '["src/../../escaped.txt"]' '["/tmp/escaped.
 done
 
 # Case 9: --dry-run with --transfer-mode per-file prints each seed call.
-run_case dry-run-per-file --dry-run --transfer-mode per-file
+run_case dry-run-per-file --transfer-mode per-file --dry-run
 if [[ $status -eq 0 && ! -s "$case_dir/calls.log" && $(grep -c '^\[dry-run\].* fs write ' "$case_dir/stdout.log") -eq $fixture_files ]]; then
   pass "--dry-run --transfer-mode per-file prints one fs write per file and makes no call"
 else
   show
   fail "--dry-run per-file (status=$status)"
+fi
+
+# Case 10: stock-shell adapter requires --machine and dispatches cleanly under --dry-run.
+ss_missing_status=0
+"$run_task" --task "$task" --adapter stock-shell --dry-run >"$tmp_root/ss-missing.log" 2>&1 || ss_missing_status=$?
+if [[ $ss_missing_status -eq 2 ]] && grep -q 'stock-shell needs --machine' "$tmp_root/ss-missing.log"; then
+  pass "stock-shell adapter without --machine exits 2"
+else
+  cat "$tmp_root/ss-missing.log" >&2
+  fail "stock-shell without --machine (status=$ss_missing_status)"
+fi
+ss_dry_dir="$tmp_root/stock-shell-dry"
+mkdir -p "$ss_dry_dir/home"
+ss_dry_status=0
+FAKE_GUEST_HOME="$ss_dry_dir/home" FAKE_SW_LOG="$ss_dry_dir/calls.log" \
+  "$run_task" --task "$task" --adapter stock-shell --machine fake/m --out "$ss_dry_dir/out.jsonl" \
+  --run-dir "$ss_dry_dir/run" --dry-run >"$ss_dry_dir/stdout.log" 2>&1 || ss_dry_status=$?
+if [[ $ss_dry_status -eq 0 && ! -s "$ss_dry_dir/calls.log" && ! -e "$ss_dry_dir/out.jsonl" ]] \
+  && grep -q -- '--allowedTools Bash' "$ss_dry_dir/stdout.log" \
+  && jq -e '.mcpServers == {}' "$ss_dry_dir/run/agent/mcp.json" >/dev/null; then
+  pass "stock-shell adapter dispatches cleanly under --dry-run with empty mcp.json"
+else
+  cat "$ss_dry_dir/stdout.log" >&2
+  fail "stock-shell --dry-run (status=$ss_dry_status)"
 fi
 
 echo "run-task_test: $passed passed, $failed failed"

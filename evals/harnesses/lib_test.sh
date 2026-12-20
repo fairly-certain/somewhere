@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Hermetic self-tests for evals/harnesses/{lib,claude-mcp,opencode-mcp,antigravity-mcp,host-baseline}.sh.
+# Hermetic self-tests for evals/harnesses/{lib,claude-mcp,opencode-mcp,antigravity-mcp,stock-shell,host-baseline}.sh.
 set -euo pipefail
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -286,5 +286,38 @@ jq -e '.model == "gemini-4-hydrogen-medium" and .exit_status == 4 and .harness =
 jq -e '.items == 1 and .tool_error_count == 0 and .llm_thinking_ms == 1250 and .tokens_in == 50 and .tokens_out == 12 and .tokens_cached == 10' "$tmp/agy-run/metrics.json" >/dev/null \
   || { echo "FAIL: antigravity-mcp metrics.json mismatch:" >&2; cat "$tmp/agy-run/metrics.json" >&2; exit 1; }
 [[ "$(cat "$tmp/agy-run/answer.md")" == "Partial hydrogen answer." ]] || { echo "FAIL: antigravity-mcp answer.md fallback mismatch:" >&2; cat "$tmp/agy-run/answer.md" >&2; exit 1; }
+
+# 14. stock-shell.sh (Arm A of the Deletion Test): --smoke, --dry-run isolation, and fake run.
+CLAUDE=true SOMEWHERE_BIN=true "$here/stock-shell.sh" --smoke >/dev/null || { echo "FAIL: stock-shell --smoke with programs present" >&2; exit 1; }
+if CLAUDE="$tmp/no-such-claude" "$here/stock-shell.sh" --smoke 2>/dev/null; then
+  echo "FAIL: stock-shell --smoke passed without claude" >&2; exit 1
+fi
+printf '#!/bin/sh\ntouch "%s/stock-shell-ran"\n' "$tmp" >"$tmp/fake-claude-stock"
+chmod +x "$tmp/fake-claude-stock"
+stock_dry=$(CLAUDE="$tmp/fake-claude-stock" "$here/stock-shell.sh" --task "$task_dir" --machine firecracker/test --root forge-eval/t --out "$tmp/stock-dry" --dry-run)
+[[ ! -e "$tmp/stock-shell-ran" && ! -e "$tmp/stock-dry/transcript.jsonl" ]] || { echo "FAIL: stock-shell --dry-run ran the agent" >&2; exit 1; }
+jq -e '.mcpServers == {}' "$tmp/stock-dry/mcp.json" >/dev/null || { echo "FAIL: stock-shell mcp.json is not empty" >&2; cat "$tmp/stock-dry/mcp.json" >&2; exit 1; }
+for want in "[dry-run]" "--strict-mcp-config" "--allowedTools Bash" "--disallowedTools Read" "cd $tmp/stock-dry/shell-work"; do
+  [[ "$stock_dry" == *"$want"* ]] || { echo "FAIL: stock-shell --dry-run missing '$want': $stock_dry" >&2; exit 1; }
+done
+[[ -z "$(ls -A "$tmp/stock-dry/shell-work")" ]] || { echo "FAIL: stock-shell working directory is not empty" >&2; exit 1; }
+# shellcheck disable=SC2016 # literal Markdown backticks in prompt check
+grep -Fq 'Do not use `sw fs`, `sw mcp`' "$tmp/stock-dry/prompt.md" || { echo "FAIL: stock-shell prompt missing workspace-helper restriction" >&2; cat "$tmp/stock-dry/prompt.md" >&2; exit 1; }
+grep -q 'exec firecracker/test -- sh -lc' "$tmp/stock-dry/prompt.md" || { echo "FAIL: stock-shell prompt missing plain shell transport" >&2; cat "$tmp/stock-dry/prompt.md" >&2; exit 1; }
+
+cat >"$tmp/fake-claude-stock-run" <<'FAKE'
+#!/bin/sh
+printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"b1","name":"Bash","input":{"command":"sw exec firecracker/test -- sh -lc '\''cd ~/forge-eval/t && ls'\''"}}]}}'
+printf '%s\n' '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"b1","is_error":false,"content":"README.md"}]}}'
+printf '%s\n' '{"type":"result","duration_ms":2000,"duration_api_ms":1500,"total_cost_usd":0.04,"usage":{"input_tokens":100,"cache_creation_input_tokens":0,"cache_read_input_tokens":50,"output_tokens":25},"result":"stock shell ok"}'
+exit 0
+FAKE
+chmod +x "$tmp/fake-claude-stock-run"
+CLAUDE="$tmp/fake-claude-stock-run" "$here/stock-shell.sh" --task "$task_dir" --machine firecracker/test --root forge-eval/t --out "$tmp/stock-run" --model claude-opus-5-5 >/dev/null 2>&1
+jq -e '.harness == "stock-shell" and .surface == "stock-shell" and .model == "claude-opus-5-5" and .exit_status == 0' "$tmp/stock-run/meta.json" >/dev/null \
+  || { echo "FAIL: stock-shell meta.json mismatch:" >&2; cat "$tmp/stock-run/meta.json" >&2; exit 1; }
+jq -e '.tokens_in == 100 and .tokens_out == 25 and .tokens_cached == 50 and .items == 2' "$tmp/stock-run/metrics.json" >/dev/null \
+  || { echo "FAIL: stock-shell metrics.json mismatch:" >&2; cat "$tmp/stock-run/metrics.json" >&2; exit 1; }
+[[ "$(cat "$tmp/stock-run/answer.md")" == "stock shell ok" ]] || { echo "FAIL: stock-shell answer.md mismatch" >&2; exit 1; }
 
 echo "harnesses/lib_test.sh: OK"

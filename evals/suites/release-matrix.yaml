@@ -27,15 +27,18 @@ models:
   - claude-opus-5-5
   - gemini-4-neon
 surfaces:
-  mcp: claude-mcp            # forge MCP tools only
-  cli: antigravity-cli       # forge fs CLI only
-# Each model runs on its harness's surface; the other pairing is a cell only when its adapter
-# supports that model.
+  mcp: claude-mcp            # sw MCP workspace tools only (Arm C: full helpers)
+  cli: antigravity-cli       # sw fs CLI helpers only (Arm B: minimal CLI bindings)
+  stock-shell: stock-shell   # plain sandbox bash/shell without sw workspace MCP/CLI helpers (Arm A: Deletion Test baseline)
+# Each model runs on all three Deletion Test arms (Arm A stock-shell, Arm B cli, Arm C mcp)
+# alongside the direct-host ceiling when its adapter supports that model.
 cells:
   - {model: claude-opus-5-5, surface: mcp}
   - {model: claude-opus-5-5, surface: cli}
+  - {model: claude-opus-5-5, surface: stock-shell}
   - {model: gemini-4-neon, surface: cli}
   - {model: gemini-4-neon, surface: mcp}
+  - {model: gemini-4-neon, surface: stock-shell}
 tasks:
   - evals/tasks/coding/multi-file-refactor
   - evals/tasks/coding/patch-verify-loop

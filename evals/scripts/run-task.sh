@@ -2,7 +2,7 @@
 # Tier 2 and Tier 3: run one task pack once through one harness adapter, grade it and append a
 # forge-eval.live.v1 row (evals/README.md, "Run a live task").
 #
-#   evals/scripts/run-task.sh --task <task-dir> --adapter <claude-mcp|opencode-mcp|antigravity-mcp|antigravity-cli|host-baseline|none>
+#   evals/scripts/run-task.sh --task <task-dir> --adapter <claude-mcp|opencode-mcp|antigravity-mcp|antigravity-cli|stock-shell|host-baseline|none>
 #       [--machine <machine>] [--environment <label>] [--model <model>] [--trial <n>]
 #       [--suite <name>] [--round <label>] [--timeout <sec>] [--out <scorecard.jsonl>]
 #       [--run-dir <dir>] [--transfer-mode <auto|bulk|per-file>] [--keep] [--dry-run]
@@ -49,10 +49,10 @@ done
 [[ -f "$task_dir/task.yaml" ]] || { echo "--task must name a task pack directory" >&2; exit 2; }
 task_dir=$(cd "$task_dir" && pwd)
 case "$adapter" in
-  claude-mcp|opencode-mcp|antigravity-mcp|antigravity-cli) [[ -n "$machine" ]] || { echo "$adapter needs --machine" >&2; exit 2; } ;;
+  claude-mcp|opencode-mcp|antigravity-mcp|antigravity-cli|stock-shell) [[ -n "$machine" ]] || { echo "$adapter needs --machine" >&2; exit 2; } ;;
   host-baseline) machine="" ;;
   none) ;;
-  *) echo "--adapter is claude-mcp, opencode-mcp, antigravity-mcp, antigravity-cli, host-baseline or none" >&2; exit 2 ;;
+  *) echo "--adapter is claude-mcp, opencode-mcp, antigravity-mcp, antigravity-cli, stock-shell, host-baseline or none" >&2; exit 2 ;;
 esac
 case "$transfer_mode" in
   auto|bulk|per-file) ;;

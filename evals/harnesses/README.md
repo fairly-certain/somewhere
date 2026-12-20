@@ -10,6 +10,7 @@ it. An adapter never grades and never writes a scorecard row.
 | `opencode-mcp.sh` | OpenCode (`opencode run`), `opencode-go/deepseek-v4.1-flash` at variant `high` by default | `mcp` | `sw mcp serve`, with every tool denied but `sw_*` and the global OpenCode config replaced |
 | `antigravity-mcp.sh` | Antigravity CLI (`agy -p`), `gemini-4-hydrogen-high` by default | `mcp` | `sw mcp serve`, with `GEMINI_HOME` isolated to the run directory and built-in host tools disabled via `--settings` |
 | `antigravity-cli.sh` | Antigravity, `gemini-4-neon` by default | `cli` | `sw fs <verb> <machine> --root <dir>` |
+| `stock-shell.sh` | Claude Code (`claude -p`), `claude-opus-5-5` by default | `stock-shell` | plain sandbox bash/shell (`sw exec <machine> -- sh -lc ...`) with zero `sw` MCP or `sw fs` helpers (Arm A of the Deletion Test) |
 | `host-baseline.sh` | Claude Code on a local copy | `host` | native Read, Edit, Grep and Bash: the Direct Host ceiling |
 
 ## Contract
