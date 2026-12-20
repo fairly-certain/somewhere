@@ -95,7 +95,7 @@ libc = "=0.2.191" # sw-guestd: vsock, ptys, signals and process control through 
 percent-encoding = "=2.3.2" # forge-transport: the path of a forge:// resource URI in the MCP export; already in the graph through axum
 prettyplease = "=0.3.0" # forge-contract-gen: prints typify's output before rustfmt; forge-boundary: prints the public API listings' items
 proptest = { version = "=1.12.0", default-features = false, features = ["std"] } # dev only: property tests with shrinking over the kernel's Intent, Generation and Lease rules
-rand = { version = "=0.10.1", default-features = false, features = ["std", "std_rng", "sys_rng"] } # the client core's seeded jitter and Intent keys, and the kernel's seeded ID source
+rand = { version = "=0.10.5", default-features = false, features = ["std", "std_rng", "sys_rng"] } # the client core's seeded jitter and Intent keys, and the kernel's seeded ID source
 regress = "=0.12.0" # forge-contract: the contract's string patterns, which typify's generated checks compile
 reqwest = { version = "=0.13.5", default-features = false, features = ["rustls"] } # forge-family-accounts: HTTPS to GitLab, Jenkins, Tailscale and AWS STS, on hyper 1, so the workspace keeps one HTTP stack; rustls, never native-tls: one TLS library on both hosts and no OpenSSL to link, with the system's roots through the platform verifier
 rustix = "=1.1.6" # Safe Unix host identity, process-group signals and Linux test readiness events.
