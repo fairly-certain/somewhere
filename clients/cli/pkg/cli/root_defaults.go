@@ -28,9 +28,26 @@ func localHostName(cfg config.Config) string {
 	return name
 }
 
-// persistentPreRun parses the global output flag, then loads configuration unless
-// the command opts out of configuration.
-func persistentPreRun(options *globalOptions, deps Dependencies) func(*cobra.Command, []string) error {
+// persistentPreRunWithMode parses the global output flag, then loads configuration unless
+// the command opts out of configuration. It reuses the startup-resolved config when
+// customLoadConfig is false and the explicit config path matches.
+func persistentPreRunWithMode(options *globalOptions, deps Dependencies, customLoadConfig bool) func(*cobra.Command, []string) error {
+	load := func(opts config.Options) (config.Config, error) {
+		if !customLoadConfig && options != nil {
+			options.contextMu.Lock()
+			cached := options.startupResolvedSet && strings.TrimSpace(opts.ExplicitPath) == options.startupResolvedKey
+			resolved := options.startupResolved
+			resolvedErr := options.startupResolvedErr
+			options.contextMu.Unlock()
+			if cached {
+				for _, skipped := range resolved.Unknown {
+					_, _ = fmt.Fprintf(deps.ErrOut, "sw: %v\n", skipped.Err())
+				}
+				return resolved.Config, resolvedErr
+			}
+		}
+		return deps.LoadConfig(opts)
+	}
 	return func(cmd *cobra.Command, _ []string) error {
 		if options.quiet && !cmd.Flags().Changed("output") {
 			options.output = string(output.Quiet)
@@ -49,14 +66,14 @@ func persistentPreRun(options *globalOptions, deps Dependencies) func(*cobra.Com
 		}
 		if cmd.Annotations[skipConfigAnnotation] == "true" {
 			if cmd.Annotations[optionalConfigAnnotation] == "true" {
-				if loaded, loadErr := deps.LoadConfig(config.Options{ExplicitPath: options.configPath, Guest: role.Current() == role.Guest}); loadErr == nil {
+				if loaded, loadErr := load(config.Options{ExplicitPath: options.configPath, Guest: role.Current() == role.Guest}); loadErr == nil {
 					options.config = loaded
 					return nil
 				}
 			}
 			return nil
 		}
-		loaded, err := deps.LoadConfig(config.Options{ExplicitPath: options.configPath, Guest: role.Current() == role.Guest})
+		loaded, err := load(config.Options{ExplicitPath: options.configPath, Guest: role.Current() == role.Guest})
 		if err != nil {
 			return err
 		}

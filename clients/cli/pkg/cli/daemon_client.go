@@ -3,19 +3,24 @@ package cli
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/atomicfile"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/clierror"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/contract"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/kernel"
@@ -67,6 +72,7 @@ type daemonClient struct {
 	writeIntent    bool
 	registry       *registryRows
 	auth           *daemonAuthorityCache
+	schemaCache    *clientSchemaCacheState
 	errOut         io.Writer
 	skew           *daemonSkewState
 	contextName    string
@@ -86,6 +92,35 @@ type daemonAuthorityCache struct {
 	value string
 }
 
+type clientSchemaCacheFile struct {
+	Socket    string                    `json:"socket"`
+	Context   string                    `json:"context,omitempty"`
+	Authority string                    `json:"authority"`
+	Epoch     int64                     `json:"epoch"`
+	Digests   map[string]string         `json:"digests"`
+	Schemas   map[string]map[string]any `json:"schemas"`
+}
+
+type clientSchemaCacheState struct {
+	mu        sync.Mutex
+	dir       string
+	authority string
+	epoch     int64
+	loadedKey string
+	digests   map[string]string
+	schemas   map[string]map[string]any
+}
+
+func clientSchemaCachePath(dir, socket, contextName string) string {
+	dir = strings.TrimSpace(dir)
+	socket = strings.TrimSpace(socket)
+	if dir == "" || socket == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(socket + "\x00" + strings.TrimSpace(contextName)))
+	return filepath.Join(dir, "schema-cache-"+hex.EncodeToString(sum[:8])+".json")
+}
+
 type daemonSkewState struct {
 	mu      sync.Mutex
 	checked bool
@@ -102,6 +137,7 @@ func newDaemonClient(socket string) daemonClient {
 		requestTimeout: daemonRequestTimeout,
 		registry:       &registryRows{},
 		auth:           &daemonAuthorityCache{},
+		schemaCache:    &clientSchemaCacheState{},
 		errOut:         os.Stderr,
 		skew:           &daemonSkewState{},
 		http: &http.Client{Transport: &http.Transport{
@@ -120,6 +156,15 @@ func (c daemonClient) withErrOut(w io.Writer) daemonClient {
 
 func (c daemonClient) withContext(name string) daemonClient {
 	c.contextName = strings.TrimSpace(name)
+	return c
+}
+
+func (c daemonClient) withSchemaCacheDir(dir string) daemonClient {
+	if c.schemaCache != nil {
+		c.schemaCache.mu.Lock()
+		c.schemaCache.dir = strings.TrimSpace(dir)
+		c.schemaCache.mu.Unlock()
+	}
 	return c
 }
 
@@ -610,24 +655,217 @@ func (c daemonClient) authority(ctx context.Context) (string, error) {
 	return c.freshAuthority(ctx)
 }
 
-// freshAuthority always queries GET /v1/daemon and refreshes the cached authority.
+// freshAuthority always queries GET /v1/daemon and refreshes the cached authority
+// and epoch-scoped on-disk schema cache.
 func (c daemonClient) freshAuthority(ctx context.Context) (string, error) {
 	c.invalidateAuthority()
 	var view struct {
-		Arguments map[string]string `json:"arguments"`
+		Cursor    string             `json:"cursor"`
+		Arguments map[string]string  `json:"arguments"`
+		Rows      []kernel.LatestRow `json:"rows"`
 	}
 	if _, err := c.do(ctx, http.MethodGet, "/v1/daemon", nil, &view); err != nil {
 		return "", err
 	}
-	if view.Arguments["daemon"] == "" {
+	authority := view.Arguments["daemon"]
+	if authority == "" {
 		return "", errors.New("the daemon View names no daemon")
+	}
+	epoch := cursorEpoch(view.Cursor)
+	if epoch == 0 {
+		for _, latest := range view.Rows {
+			var row kernel.DaemonRow
+			if json.Unmarshal(latest.Current, &row) == nil && row.Epoch > 0 {
+				epoch = row.Epoch
+				break
+			}
+		}
 	}
 	if c.auth != nil {
 		c.auth.mu.Lock()
-		c.auth.value = view.Arguments["daemon"]
+		c.auth.value = authority
 		c.auth.mu.Unlock()
 	}
-	return view.Arguments["daemon"], nil
+	c.syncSchemaCache(authority, epoch)
+	return authority, nil
+}
+
+func (c daemonClient) syncSchemaCache(authority string, epoch int64) {
+	if c.schemaCache == nil {
+		return
+	}
+	c.schemaCache.mu.Lock()
+	dir := c.schemaCache.dir
+	prevAuthority := c.schemaCache.authority
+	prevEpoch := c.schemaCache.epoch
+	prevLoadedKey := c.schemaCache.loadedKey
+	path := clientSchemaCachePath(dir, c.socket, c.contextName)
+	c.schemaCache.authority = authority
+	c.schemaCache.epoch = epoch
+	if prevAuthority != "" && (prevAuthority != authority || prevEpoch != epoch) {
+		c.schemaCache.digests = nil
+	}
+	c.schemaCache.mu.Unlock()
+
+	if prevAuthority != "" && (prevAuthority != authority || prevEpoch != epoch) && c.registry != nil {
+		c.registry.mu.Lock()
+		clear(c.registry.rows)
+		c.registry.mu.Unlock()
+	}
+	if path == "" || prevLoadedKey == path+"|"+authority+"|"+strconv.FormatInt(epoch, 10) {
+		return
+	}
+
+	var file clientSchemaCacheFile
+	if data, err := os.ReadFile(filepath.Clean(path)); err == nil {
+		_ = json.Unmarshal(data, &file)
+	}
+	sameScope := file.Socket == c.socket && file.Context == c.contextName
+
+	c.schemaCache.mu.Lock()
+	c.schemaCache.loadedKey = path + "|" + authority + "|" + strconv.FormatInt(epoch, 10)
+	if c.schemaCache.schemas == nil {
+		c.schemaCache.schemas = map[string]map[string]any{}
+	}
+	if sameScope {
+		for digest, schema := range file.Schemas {
+			if digest == "" || schema == nil {
+				continue
+			}
+			sum, err := kernel.DigestOf(schema)
+			if err != nil || string(sum) != digest {
+				continue
+			}
+			c.schemaCache.schemas[digest] = schema
+		}
+	}
+	var warmDigests map[string]string
+	if sameScope && epoch > 0 && file.Authority == authority && file.Epoch == epoch && len(file.Digests) > 0 {
+		if c.schemaCache.digests == nil {
+			c.schemaCache.digests = map[string]string{}
+		}
+		maps.Copy(c.schemaCache.digests, file.Digests)
+		warmDigests = maps.Clone(c.schemaCache.digests)
+	}
+	c.schemaCache.mu.Unlock()
+
+	if len(warmDigests) > 0 && c.registry != nil {
+		c.registry.mu.Lock()
+		if c.registry.rows == nil {
+			c.registry.rows = map[string]string{}
+		}
+		for capName, digest := range warmDigests {
+			if capName != "" && digest != "" {
+				c.registry.rows[capName] = digest
+			}
+		}
+		c.registry.mu.Unlock()
+	}
+}
+
+func (c daemonClient) updateSchemaCacheFile(apply func(*clientSchemaCacheFile) bool) {
+	if c.schemaCache == nil {
+		return
+	}
+	c.schemaCache.mu.Lock()
+	path := clientSchemaCachePath(c.schemaCache.dir, c.socket, c.contextName)
+	authority := c.schemaCache.authority
+	epoch := c.schemaCache.epoch
+	c.schemaCache.mu.Unlock()
+	if path == "" || authority == "" || epoch <= 0 {
+		return
+	}
+	unlock, err := lockSchemaCacheFile(path + ".lock")
+	if err != nil {
+		return
+	}
+	defer unlock()
+
+	var file clientSchemaCacheFile
+	if data, err := os.ReadFile(filepath.Clean(path)); err == nil {
+		_ = json.Unmarshal(data, &file)
+	}
+	sameScope := file.Socket == c.socket && file.Context == c.contextName
+	sameEpoch := sameScope && file.Authority == authority && file.Epoch == epoch
+	if !sameScope {
+		file = clientSchemaCacheFile{
+			Socket:    c.socket,
+			Context:   c.contextName,
+			Authority: authority,
+			Epoch:     epoch,
+			Digests:   map[string]string{},
+			Schemas:   map[string]map[string]any{},
+		}
+	} else if !sameEpoch {
+		if file.Authority == authority && file.Epoch > epoch {
+			return
+		}
+		file.Authority = authority
+		file.Epoch = epoch
+		file.Digests = map[string]string{}
+	}
+	if file.Digests == nil {
+		file.Digests = map[string]string{}
+	}
+	if file.Schemas == nil {
+		file.Schemas = map[string]map[string]any{}
+	}
+	if !apply(&file) {
+		return
+	}
+	if data, err := json.Marshal(file); err == nil {
+		_ = atomicfile.Write(path, append(data, '\n'), 0o600, 0o700)
+	}
+}
+
+func (c daemonClient) recordCapabilityDigest(capability, digest string) {
+	if c.schemaCache == nil || capability == "" || digest == "" {
+		return
+	}
+	c.schemaCache.mu.Lock()
+	if c.schemaCache.digests == nil {
+		c.schemaCache.digests = map[string]string{}
+	}
+	changed := c.schemaCache.digests[capability] != digest
+	c.schemaCache.digests[capability] = digest
+	c.schemaCache.mu.Unlock()
+	if changed {
+		c.updateSchemaCacheFile(func(file *clientSchemaCacheFile) bool {
+			if file.Digests[capability] == digest {
+				return false
+			}
+			file.Digests[capability] = digest
+			return true
+		})
+	}
+}
+
+func (c daemonClient) invalidateCapabilitySchema(capability, rejectedDigest string) {
+	if c.registry != nil {
+		c.registry.mu.Lock()
+		if rejectedDigest == "" || c.registry.rows[capability] == rejectedDigest {
+			delete(c.registry.rows, capability)
+		}
+		c.registry.mu.Unlock()
+	}
+	if c.schemaCache != nil {
+		c.schemaCache.mu.Lock()
+		if rejectedDigest == "" || c.schemaCache.digests[capability] == rejectedDigest {
+			delete(c.schemaCache.digests, capability)
+		}
+		c.schemaCache.mu.Unlock()
+		c.updateSchemaCacheFile(func(file *clientSchemaCacheFile) bool {
+			cur, ok := file.Digests[capability]
+			if !ok {
+				return false
+			}
+			if rejectedDigest != "" && cur != rejectedDigest {
+				return false
+			}
+			delete(file.Digests, capability)
+			return true
+		})
+	}
 }
 
 // viewRead is a whole View: its log position, its coverage and every row.
@@ -795,6 +1033,13 @@ func (c daemonClient) registryCursor(ctx context.Context) (string, bool) {
 // on demand per capability (1 page) and cached for the life of the client. A capability
 // the View does not list for this principal is unknown-capability.
 func (c daemonClient) schemaIn(ctx context.Context, capability string) (string, error) {
+	digest, _, err := c.schemaInSource(ctx, capability)
+	return digest, err
+}
+
+// schemaInSource returns a capability's input schema digest and whether it came from
+// the in-memory/on-disk cache rather than a fresh registry View fetch.
+func (c daemonClient) schemaInSource(ctx context.Context, capability string) (string, bool, error) {
 	c.registry.mu.Lock()
 	if c.registry.rows == nil {
 		c.registry.rows = map[string]string{}
@@ -803,31 +1048,34 @@ func (c daemonClient) schemaIn(ctx context.Context, capability string) (string, 
 	c.registry.mu.Unlock()
 	if ok {
 		if digest == "" {
-			return "", clierror.New("SW_CAPABILITY_UNKNOWN", "unknown-capability: the daemon's registry lists no "+capability).
+			return "", true, clierror.New("SW_CAPABILITY_UNKNOWN", "unknown-capability: the daemon's registry lists no "+capability).
 				WithHint("Install a swd that serves it with `sw daemon install`.")
 		}
-		return digest, nil
+		return digest, true, nil
 	}
 	read, err := c.viewWithArgs(ctx, "registry", map[string]string{"capability": capability})
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 	c.registry.mu.Lock()
-	defer c.registry.mu.Unlock()
 	for _, raw := range read.Rows {
 		var row contract.CapabilityDescriptor
 		if err := json.Unmarshal(raw, &row); err != nil {
-			return "", fmt.Errorf("a registry View row sw cannot read: %w", err)
+			c.registry.mu.Unlock()
+			return "", false, fmt.Errorf("a registry View row sw cannot read: %w", err)
 		}
 		c.registry.rows[row.Capability] = row.SchemaIn
 	}
 	digest, ok = c.registry.rows[capability]
 	if !ok || digest == "" {
 		c.registry.rows[capability] = ""
-		return "", clierror.New("SW_CAPABILITY_UNKNOWN", "unknown-capability: the daemon's registry lists no "+capability).
+		c.registry.mu.Unlock()
+		return "", false, clierror.New("SW_CAPABILITY_UNKNOWN", "unknown-capability: the daemon's registry lists no "+capability).
 			WithHint("Install a swd that serves it with `sw daemon install`.")
 	}
-	return digest, nil
+	c.registry.mu.Unlock()
+	c.recordCapabilityDigest(capability, digest)
+	return digest, false, nil
 }
 
 // schema is a capability's schema document by digest.
@@ -835,4 +1083,44 @@ func (c daemonClient) schema(ctx context.Context, digest string) (contract.Schem
 	var document contract.SchemaDocument
 	_, err := c.do(ctx, http.MethodGet, "/v1/schemas/"+url.PathEscape(digest), nil, &document)
 	return document, err
+}
+
+// schemaVerified returns the content-addressed schema document for digest, reusing
+// a previously SHA-256-verified entry from memory or the on-disk schema cache.
+func (c daemonClient) schemaVerified(ctx context.Context, digest string) (contract.SchemaDocument, bool, error) {
+	if c.schemaCache != nil && digest != "" {
+		c.schemaCache.mu.Lock()
+		cached, ok := c.schemaCache.schemas[digest]
+		c.schemaCache.mu.Unlock()
+		if ok && cached != nil {
+			return contract.SchemaDocument{Digest: digest, Schema: cached}, true, nil
+		}
+	}
+	document, err := c.schema(ctx, digest)
+	if err != nil {
+		return contract.SchemaDocument{}, false, err
+	}
+	sum, err := kernel.DigestOf(document.Schema)
+	if err != nil {
+		return contract.SchemaDocument{}, false, err
+	}
+	if document.Digest != digest || string(sum) != digest {
+		return document, false, nil
+	}
+	if c.schemaCache != nil && digest != "" {
+		c.schemaCache.mu.Lock()
+		if c.schemaCache.schemas == nil {
+			c.schemaCache.schemas = map[string]map[string]any{}
+		}
+		c.schemaCache.schemas[digest] = document.Schema
+		c.schemaCache.mu.Unlock()
+		c.updateSchemaCacheFile(func(file *clientSchemaCacheFile) bool {
+			if _, ok := file.Schemas[digest]; ok {
+				return false
+			}
+			file.Schemas[digest] = document.Schema
+			return true
+		})
+	}
+	return document, true, nil
 }

@@ -723,19 +723,24 @@ since, reads the same Operation while it runs or once it succeeded, and is a new
 			defer cancel()
 			client := daemon.mcpClient(cmd)
 			result, err := callMCP(ctx, client, delegation, "tools/call", map[string]any{"name": args[0], "arguments": arguments}, key)
+			backoff := 15 * time.Millisecond
 			for err == nil && following(result) {
 				if message, _ := result["statusMessage"].(string); message != "" {
 					_, _ = fmt.Fprintln(cmd.ErrOrStderr(), message)
 				}
-				interval := time.Second
+				interval := backoff
 				if ms, ok := result["pollIntervalMs"].(float64); ok && ms > 0 {
 					interval = time.Duration(ms) * time.Millisecond
+				} else {
+					backoff = min(backoff*2, 250*time.Millisecond)
 				}
+				timer := time.NewTimer(interval)
 				select {
 				case <-ctx.Done():
+					timer.Stop()
 					return clierror.New("SW_MCP_TASK_RUNNING", fmt.Sprintf("task %v is still %v after %s", result["taskId"], result["status"], wait)).
 						WithHint("Run the same command with the same --key to read it again.")
-				case <-time.After(interval):
+				case <-timer.C:
 				}
 				result, err = callMCP(ctx, client, delegation, "tasks/get", map[string]any{"taskId": result["taskId"]}, "")
 				if err == nil && result["status"] == "completed" {

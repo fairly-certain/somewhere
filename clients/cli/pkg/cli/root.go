@@ -150,6 +150,10 @@ type globalOptions struct {
 	startupActiveRead   bool
 	startupParsed       discoveryTuple
 	startupParsedSet    bool
+	startupResolved     config.Resolved
+	startupResolvedErr  error
+	startupResolvedSet  bool
+	startupResolvedKey  string
 }
 
 // NewRootCommand constructs a fresh command tree.
@@ -163,6 +167,7 @@ func NewRootCommand(deps Dependencies) *cobra.Command {
 	if deps.ErrOut == nil {
 		deps.ErrOut = io.Discard
 	}
+	customLoadConfig := deps.LoadConfig != nil
 	if deps.LoadConfig == nil {
 		deps.LoadConfig = loadReporting(deps.ErrOut)
 	}
@@ -221,7 +226,7 @@ func NewRootCommand(deps Dependencies) *cobra.Command {
 			}
 			return cmd.Help()
 		},
-		PersistentPreRunE: persistentPreRun(options, deps),
+		PersistentPreRunE: persistentPreRunWithMode(options, deps, customLoadConfig),
 	}
 	root.SetIn(deps.In)
 	root.SetOut(deps.Out)
@@ -345,7 +350,9 @@ func shouldSkipRegistryMount(root *cobra.Command, deps Dependencies) bool {
 		if len(os.Args) <= 1 {
 			return false
 		}
-		rawArgs = os.Args[1:]
+		rawArgs = RewriteShorthand(os.Args[1:])
+	} else {
+		rawArgs = RewriteShorthand(rawArgs)
 	}
 	if len(rawArgs) == 0 {
 		return false

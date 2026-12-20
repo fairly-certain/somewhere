@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/fairly-certain/somewhere/clients/cli/internal/dashboard"
@@ -87,6 +88,7 @@ type fleetReadOptions struct {
 	MaxAge      *int
 	Wait        *int
 	AllContexts bool
+	skipPeers   bool
 }
 
 func (o fleetReadOptions) viewArgs() map[string]string {
@@ -106,37 +108,86 @@ func (o fleetReadOptions) viewArgs() map[string]string {
 	return args
 }
 
+func (o fleetReadOptions) needsRefresh() bool {
+	return o.MaxAge != nil || o.Wait != nil
+}
+
 func (d daemonAccess) machines(ctx context.Context) (machinesView, error) {
 	return d.machinesWithOptions(ctx, fleetReadOptions{})
 }
 
 func (d daemonAccess) machinesWithOptions(ctx context.Context, opts fleetReadOptions) (machinesView, error) {
-	read, err := d.client.viewWithArgs(ctx, "machines", opts.viewArgs())
-	if err != nil && opts.AllContexts && isRequestContextRefusal(err) {
-		// Graceful fallback for older swd builds that do not yet support all_contexts=1.
-		fallback := opts
-		fallback.AllContexts = false
-		read, err = d.client.viewWithArgs(ctx, "machines", fallback.viewArgs())
+	var (
+		read           viewRead
+		readErr        error
+		hosts          *viewRead
+		hostsErr       error
+		unaccounted    map[string]bool
+		unaccountedErr error
+		summaries      map[string]machineSummaryRow
+		sumErr         error
+		names          map[string]string
+		wg             sync.WaitGroup
+	)
+	fetchMachines := func() {
+		read, readErr = d.client.viewWithArgs(ctx, "machines", opts.viewArgs())
+		if readErr != nil && opts.AllContexts && isRequestContextRefusal(readErr) {
+			// Graceful fallback for older swd builds that do not yet support all_contexts=1.
+			fallback := opts
+			fallback.AllContexts = false
+			read, readErr = d.client.viewWithArgs(ctx, "machines", fallback.viewArgs())
+		}
 	}
-	if err != nil {
-		return machinesView{}, refusedAt(err)
+	if opts.needsRefresh() {
+		fetchMachines()
+		if readErr != nil {
+			return machinesView{}, refusedAt(readErr)
+		}
+	} else {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			fetchMachines()
+		}()
 	}
-	hosts, err := d.hostsView(ctx)
-	if err != nil {
-		return machinesView{}, err
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		hosts, hostsErr = d.hostsView(ctx)
+	}()
+	go func() {
+		defer wg.Done()
+		unaccounted, unaccountedErr = d.client.unaccounted(ctx)
+	}()
+	go func() {
+		defer wg.Done()
+		summaries, _, sumErr = d.machineSummariesView(ctx, nil)
+	}()
+	if !opts.skipPeers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			names = peerDisplayNames(ctx, d.client)
+		}()
 	}
-	unaccounted, err := d.client.unaccounted(ctx)
-	if err != nil {
-		return machinesView{}, refusedAt(err)
+	wg.Wait()
+	if readErr != nil {
+		return machinesView{}, refusedAt(readErr)
+	}
+	if hostsErr != nil {
+		return machinesView{}, hostsErr
+	}
+	if unaccountedErr != nil {
+		return machinesView{}, refusedAt(unaccountedErr)
 	}
 	view, err := newMachinesView(read, hosts, unaccounted)
 	if err != nil {
 		return machinesView{}, err
 	}
-	if summaries, _, sumErr := d.machineSummariesView(ctx, nil); sumErr == nil && len(summaries) > 0 {
+	if sumErr == nil && len(summaries) > 0 {
 		view.summaries = summaries
 	}
-	if names := peerDisplayNames(ctx, d.client); len(names) > 0 {
+	if len(names) > 0 {
 		view.peerNames = names
 	}
 	return view, nil

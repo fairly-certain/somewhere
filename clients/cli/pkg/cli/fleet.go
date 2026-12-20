@@ -474,12 +474,17 @@ type hostOwner struct {
 // peerDisplayNames reads the daemon's peers View best-effort and maps each non-quarantined
 // enrolled peer's daemon ID to the first label of its display_name (e.g. "michels-macbook-pro").
 func peerDisplayNames(ctx context.Context, client daemonClient) map[string]string {
-	names := map[string]string{}
 	if _, peers, err := readPeers(ctx, client); err == nil {
-		for _, p := range peers {
-			if p.Quarantined == nil && deref(p.DisplayName) != "" {
-				names[p.Daemon], _, _ = strings.Cut(deref(p.DisplayName), ".")
-			}
+		return peerDisplayNamesFromPeers(peers)
+	}
+	return map[string]string{}
+}
+
+func peerDisplayNamesFromPeers(peers []contract.Peer) map[string]string {
+	names := map[string]string{}
+	for _, p := range peers {
+		if p.Quarantined == nil && deref(p.DisplayName) != "" {
+			names[p.Daemon], _, _ = strings.Cut(deref(p.DisplayName), ".")
 		}
 	}
 	return names

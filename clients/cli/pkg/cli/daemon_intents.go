@@ -60,7 +60,11 @@ type daemonAccess struct {
 }
 
 func newDaemonAccess(socket, intents string, report io.Writer) daemonAccess {
-	return daemonAccess{intents: intents, report: report, client: newDaemonClient(socket)}
+	client := newDaemonClient(socket)
+	if strings.TrimSpace(intents) != "" {
+		client = client.withSchemaCacheDir(filepath.Dir(intents))
+	}
+	return daemonAccess{intents: intents, report: report, client: client}
 }
 
 // withWriteIntent returns a copy whose client preserves write-safe daemon-unavailable
@@ -338,7 +342,26 @@ func (d daemonAccess) submitRoot(ctx context.Context, capability, key string, ex
 		return contract.Operation{}, false, "", err
 	}
 	op, accepted, err := d.send(ctx, in)
-	if err == nil || !d.client.retryable(err) {
+	if err != nil && isSchemaMismatchRefusal(err) {
+		// Invalidate cached capability -> schema_in digest on an explicit daemon
+		// schema mismatch refusal and re-negotiate + resend once (safe: the
+		// daemon explicitly refused the Intent without executing it).
+		d.forget(key)
+		d.client.invalidateCapabilitySchema(capability, in.Schema)
+		refreshed, negErr := d.negotiate(ctx, capability, arguments)
+		if negErr != nil {
+			return contract.Operation{}, false, authority, negErr
+		}
+		if refreshed != in.Schema {
+			in.Schema = refreshed
+			if persistErr := d.persist(in); persistErr != nil {
+				return contract.Operation{}, false, authority, persistErr
+			}
+			op, accepted, err = d.send(ctx, in)
+		}
+	}
+	var refused *daemonRefusal
+	if err == nil || errors.As(err, &refused) {
 		// The daemon answered: the file has done its work.
 		d.forget(key)
 	}
@@ -346,6 +369,24 @@ func (d daemonAccess) submitRoot(ctx context.Context, capability, key string, ex
 		op = d.client.settled(ctx, op)
 	}
 	return op, accepted, authority, err
+}
+
+func isSchemaMismatchRefusal(err error) bool {
+	var refused *daemonRefusal
+	if !errors.As(err, &refused) {
+		return false
+	}
+	if refused.detail.Code == contract.ErrorCodeStaleGeneration &&
+		refused.reason() == "SW_PRECONDITION_GENERATION" &&
+		refused.detail.Generation != nil &&
+		refused.detail.Generation.Subject == string(kernel.SubjectSchemaIn) {
+		return true
+	}
+	switch refused.reason() {
+	case "SW_SCHEMA_MISMATCH", "SW_SCHEMA_VALIDATION_FAILED":
+		return true
+	}
+	return false
 }
 
 // send sends the persisted Intent, and retries a request that did not reach the daemon by
@@ -391,15 +432,27 @@ func (d daemonAccess) send(ctx context.Context, in contract.Intent) (contract.Op
 // negotiate is the input schema digest the daemon's registry View names for capability,
 // once its schema document is checked against the arguments.
 func (d daemonAccess) negotiate(ctx context.Context, capability string, arguments map[string]any) (string, error) {
-	digest, err := d.client.schemaIn(ctx, capability)
+	return d.negotiateAttempt(ctx, capability, arguments, true)
+}
+
+func (d daemonAccess) negotiateAttempt(ctx context.Context, capability string, arguments map[string]any, allowRefresh bool) (string, error) {
+	digest, fromCache, err := d.client.schemaInSource(ctx, capability)
 	if err != nil {
 		return "", refusedAt(err)
 	}
-	document, err := d.client.schema(ctx, digest)
+	document, verified, err := d.client.schemaVerified(ctx, digest)
 	if err != nil {
+		if allowRefresh {
+			d.client.invalidateCapabilitySchema(capability, digest)
+			return d.negotiateAttempt(ctx, capability, arguments, false)
+		}
 		return "", refusedAt(err)
 	}
-	if err := checkSchema(document, digest, arguments); err != nil {
+	if err := checkSchemaWithDigestState(document, digest, arguments, verified); err != nil {
+		if allowRefresh && fromCache {
+			d.client.invalidateCapabilitySchema(capability, digest)
+			return d.negotiateAttempt(ctx, capability, arguments, false)
+		}
 		var missing missingRequiredArgsError
 		if errors.As(err, &missing) {
 			flags := make([]string, 0, len(missing.missing))
@@ -426,12 +479,18 @@ func (e missingRequiredArgsError) Error() string {
 // checkSchema checks a schema document against its digest and the arguments: every
 // argument is a declared property and every required member is present.
 func checkSchema(document contract.SchemaDocument, digest string, arguments map[string]any) error {
-	sum, err := kernel.DigestOf(document.Schema)
-	if err != nil {
-		return err
-	}
-	if document.Digest != digest || string(sum) != digest {
-		return fmt.Errorf("the schema document served for %s is not that document", digest)
+	return checkSchemaWithDigestState(document, digest, arguments, false)
+}
+
+func checkSchemaWithDigestState(document contract.SchemaDocument, digest string, arguments map[string]any, digestVerified bool) error {
+	if !digestVerified {
+		sum, err := kernel.DigestOf(document.Schema)
+		if err != nil {
+			return err
+		}
+		if document.Digest != digest || string(sum) != digest {
+			return fmt.Errorf("the schema document served for %s is not that document", digest)
+		}
 	}
 	properties, _ := document.Schema["properties"].(map[string]any)
 	for name := range arguments {

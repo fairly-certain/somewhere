@@ -133,33 +133,30 @@ func TestW2R8StartupContextArgumentBoundaries(t *testing.T) {
 		f.mu.Lock()
 		regHeaders := append([]string(nil), f.registryHeaders...)
 		f.mu.Unlock()
-		if len(regHeaders) == 0 {
-			t.Fatal("expected registry discovery headers")
-		}
-		for _, h := range regHeaders {
-			if h != "alpha" {
-				t.Fatalf("machine shorthand registry discovery must stay on 'alpha', got %v", regHeaders)
-			}
+		if len(regHeaders) != 0 {
+			t.Fatalf("machine shorthand must skip registry mount, got %v", regHeaders)
 		}
 
 		// Also verify literal relative "--context=beta" as --dir value with SOMEWHERE_CONTEXT=alpha.
 		t.Setenv("SOMEWHERE_CONTEXT", "alpha")
 		f2 := startTwelveVerbFakeDaemon(t)
 		relArgs := []string{"8920", "frontend", "scripts", "--dir", "--context=beta"}
-		_ = NewRootCommand(Dependencies{
+		cmd2 := NewRootCommand(Dependencies{
 			DaemonSocket:      f2.socket,
 			IntentDir:         f2.intentsDir,
 			MountRegistry:     true,
 			RegistryCachePath: filepath.Join(t.TempDir(), "registry2.json"),
 			StartupArgs:       relArgs,
 		})
+		ctxVal2, _, dirVal2 := parseStartupDiscoveryFlags(cmd2, relArgs, true)
+		if ctxVal2 != "" || dirVal2 != "--context=beta" {
+			t.Fatalf("machine shorthand literal --dir discovery got ctx=%q dir=%q, want ctx=\"\" dir=\"--context=beta\"", ctxVal2, dirVal2)
+		}
 		f2.mu.Lock()
 		regHeaders2 := append([]string(nil), f2.registryHeaders...)
 		f2.mu.Unlock()
-		for _, h := range regHeaders2 {
-			if h != "alpha" {
-				t.Fatalf("machine shorthand literal --dir --context=beta must stay on 'alpha', got %v", regHeaders2)
-			}
+		if len(regHeaders2) != 0 {
+			t.Fatalf("machine shorthand literal --dir --context=beta must skip registry mount, got %v", regHeaders2)
 		}
 	})
 

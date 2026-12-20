@@ -145,7 +145,9 @@ func collectStatusReport(ctx context.Context, access daemonAccess, refresh, allC
 	wg.Add(8)
 	go func() {
 		defer wg.Done()
-		machines, machinesErr = access.machinesWithOptions(ctx, opts)
+		machineOpts := opts
+		machineOpts.skipPeers = true
+		machines, machinesErr = access.machinesWithOptions(ctx, machineOpts)
 	}()
 	go func() {
 		defer wg.Done()
@@ -179,6 +181,11 @@ func collectStatusReport(ctx context.Context, access daemonAccess, refresh, allC
 
 	if machinesErr != nil {
 		return statusReport{}, machinesErr
+	}
+	if peersErr == nil && len(peers) > 0 {
+		if peerNames := peerDisplayNamesFromPeers(peers); len(peerNames) > 0 {
+			machines.peerNames = peerNames
+		}
 	}
 	if modulesErr != nil && !isViewUnknownErr(modulesErr) {
 		report.Warnings = append(report.Warnings, fmt.Sprintf("modules view unavailable: %v", refusedAt(modulesErr)))

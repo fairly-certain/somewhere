@@ -128,6 +128,12 @@ func (o *globalOptions) resolveAndFreezeStartupContext(root *cobra.Command, deps
 	ctxName := resolveActiveContext(explicit, canonDir, probeOpts)
 
 	o.contextMu.Lock()
+	if probeOpts != o && probeOpts.startupResolvedSet {
+		o.startupResolved = probeOpts.startupResolved
+		o.startupResolvedErr = probeOpts.startupResolvedErr
+		o.startupResolvedKey = probeOpts.startupResolvedKey
+		o.startupResolvedSet = true
+	}
 	o.startupCtx = ctxName
 	key := contextCacheKey{
 		explicit:   explicit,
@@ -259,10 +265,28 @@ func loadContextHostConfig(opts *globalOptions) (config.Config, string) {
 	if opts != nil && (len(opts.config.Contexts) > 0 || strings.TrimSpace(opts.config.DefaultContext) != "") {
 		return opts.config, cfgDir
 	}
-	if resolved, err := config.Resolve(config.Options{
+	if opts != nil {
+		opts.contextMu.Lock()
+		if opts.startupResolvedSet && opts.startupResolvedKey == explicitPath {
+			cfg := opts.startupResolved.Config
+			opts.contextMu.Unlock()
+			return cfg, cfgDir
+		}
+		opts.contextMu.Unlock()
+	}
+	resolved, err := config.Resolve(config.Options{
 		ExplicitPath: explicitPath,
 		Guest:        role.Current() == role.Guest,
-	}); err == nil {
+	})
+	if opts != nil {
+		opts.contextMu.Lock()
+		opts.startupResolved = resolved
+		opts.startupResolvedErr = err
+		opts.startupResolvedKey = explicitPath
+		opts.startupResolvedSet = true
+		opts.contextMu.Unlock()
+	}
+	if err == nil {
 		return resolved.Config, cfgDir
 	}
 	return config.Config{}, cfgDir
