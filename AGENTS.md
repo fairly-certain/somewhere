@@ -25,7 +25,11 @@ When reading, searching, editing, or testing code inside a running machine, use 
 
 ### Local Rust builds (Ohm)
 
-Use `cargo +ohm` (or `RUSTUP_TOOLCHAIN=ohm make ...`) for local host Rust iteration (`check`, `clippy`, `fmt`, `test`, `build`). On Linux `x86_64`, pass `RUSTFLAGS=""` with `cargo +ohm` so Ohm uses its bundled `wild` linker and activates the shared `CARGO_BUILD_BUILD_DIR` (`~/.cache/ohm-build-dir`) without touching `.cargo/config.toml`. Do not set `RUSTC_WRAPPER` (`kache` has been dropped globally). Keep stock Rust (`1.100.0`, plain `cargo`) for `make land`, `dist` builds, and CI.
+Use `RUSTUP_TOOLCHAIN=ohm make ...` (or `cargo +ohm`) for local host Rust iteration (`check`, `clippy`, `fmt`, `test`, `build`). `Makefile` (for dev goals in `OHM_DEV_GOALS`) and `tools/scripts/git-hooks/pre-commit.sh` automatically export `CARGO_BUILD_BUILD_DIR` (`~/.cache/ohm-build-dir`) and clear `RUSTFLAGS=""` on Linux `x86_64` so Ohm uses its bundled `wild` linker without touching `.cargo/config.toml`. Direct `cargo +ohm` calls still need `CARGO_BUILD_BUILD_DIR="$HOME/.cache/ohm-build-dir"` and `RUSTFLAGS=""` on Linux `x86_64`. Do not set `RUSTC_WRAPPER` (`kache` has been dropped globally). `dist`, release, and `make land` / landqueue targets always isolate stock Rust (`1.100.0`, plain `cargo`) by unsetting `RUSTUP_TOOLCHAIN`, `RUSTFLAGS`, and `CARGO_BUILD_BUILD_DIR`.
+
+- **CI Go-cache privacy:** Never enable `actions/setup-go` caching on any job that downloads the private `somewhere-net` module (`somewhere` is public, so base-branch caches are readable by PRs).
+- **Sensitive uploads to sandboxes:** Never write secrets into `/etc/profile.d/*` or inline `sw fs write` intents; always use `sw fs write --mode 0600 --stream` with guest `EXIT` trap and host `finally` cleanup, unsetting inherited env before sourcing.
+- **Remote `mbx` cache policy:** Remote `mbx` caches default to `read-only` outside CI unless `MBX_REMOTE_TRUST_WRITES=true` is explicitly opted in (verify via `mbx doctor`), and `MBX_REMOTE_S3_REGION=auto` is reserved for Cloudflare R2 endpoints (`*.r2.cloudflarestorage.com`).
 
 ### Remote compute offloading (dogfooding Somewhere on Somewhere)
 
