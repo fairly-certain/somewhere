@@ -29,7 +29,6 @@ use sw_digest::{Digest, Fold, Schema};
 
 use crate::error::{Code, Refusal};
 use crate::fold::{Budget, Coverage, CoverageStatus, Freshness, ViewPage, cut};
-use crate::id::Id;
 use crate::kernel::{Core, ViewRequest};
 use crate::policy::{Effect, Question};
 use crate::principal::{CapabilityName, Principal};
@@ -46,8 +45,8 @@ pub use sw_kernel_types::describe::{
 
 /// One kernel Operation Intent: its name, its input members and the ones it requires as Go's
 /// `kernel.KernelSchema` writes them, and its description.
-struct OperationIntent {
-    capability: &'static str,
+pub(crate) struct OperationIntent {
+    pub(crate) capability: &'static str,
     properties: &'static str,
     required: &'static str,
     summary: &'static str,
@@ -235,20 +234,18 @@ fn operation_intent_schema(intent: &OperationIntent) -> Result<SchemaDoc, String
 
 /// The kernel's schema document with `digest`, among the Operation Intents'.
 pub fn kernel_schema_by_digest(digest: &str) -> Option<Value> {
-    OPERATION_INTENTS
-        .iter()
-        .filter_map(|intent| operation_intent_schema(intent).ok())
-        .find(|doc| doc.digest().to_string() == digest)
-        .map(|doc| doc.value().clone())
+    crate::describe_cache::lookup_digest(
+        crate::describe_cache::cached_intents(OPERATION_INTENTS, operation_intent_schema),
+        digest,
+    )
 }
 
 /// An Operation Intent's input schema digest.
 pub fn operation_intent_digest(capability: &str) -> Option<Digest<Schema>> {
-    OPERATION_INTENTS
+    crate::describe_cache::cached_intents(OPERATION_INTENTS, operation_intent_schema)
         .iter()
-        .find(|i| i.capability == capability)
-        .and_then(|i| operation_intent_schema(i).ok())
-        .map(|doc| doc.digest())
+        .find(|(_, i)| i.capability == capability)
+        .map(|(doc, _)| doc.digest())
 }
 
 /// What Discover is asked: who reads, under which delegation, and the filters.
@@ -290,28 +287,28 @@ impl Query {
 }
 
 /// One row before it is written: what it describes.
-struct Described<'a> {
-    capability: String,
-    class: EffectClass,
-    when_busy: WhenBusy,
-    restart_limit: u8,
-    schema_in: Digest<Schema>,
-    schema_out: Digest<Schema>,
-    instance: Option<&'a str>,
-    compensates: Option<&'a str>,
-    describe: Describe,
-    fixed: &'a [String],
-    run: Option<(&'a Principal, u64)>,
-    leases: &'a [crate::registry::LeaseDecl],
+pub(crate) struct Described<'a> {
+    pub(crate) capability: String,
+    pub(crate) class: EffectClass,
+    pub(crate) when_busy: WhenBusy,
+    pub(crate) restart_limit: u8,
+    pub(crate) schema_in: Digest<Schema>,
+    pub(crate) schema_out: Digest<Schema>,
+    pub(crate) instance: Option<&'a str>,
+    pub(crate) compensates: Option<&'a str>,
+    pub(crate) describe: Describe,
+    pub(crate) fixed: &'a [String],
+    pub(crate) run: Option<(&'a Principal, u64)>,
+    pub(crate) leases: &'a [crate::registry::LeaseDecl],
     /// A loaded bundle's capability: its bundle as `id@version`, its digest, its host and
     /// the renderer it names.
-    bundle: Option<Module>,
+    pub(crate) bundle: Option<Module>,
     /// An untrusted bundle's capability: the bundle and its signer.
-    origin: Option<&'a Origin>,
+    pub(crate) origin: Option<&'a Origin>,
 }
 
 /// What a row of a loaded bundle's capability names of its bundle.
-struct Module {
+pub(crate) struct Module {
     reference: String,
     digest: String,
     host: crate::bundle::Host,
@@ -447,7 +444,10 @@ impl Described<'_> {
     }
 }
 
-fn described<'a>(decl: &'a CapabilityDecl, run: Option<(&'a Principal, u64)>) -> Described<'a> {
+pub(crate) fn described<'a>(
+    decl: &'a CapabilityDecl,
+    run: Option<(&'a Principal, u64)>,
+) -> Described<'a> {
     Described {
         capability: decl.name.to_string(),
         class: decl.class(),
@@ -466,16 +466,19 @@ fn described<'a>(decl: &'a CapabilityDecl, run: Option<(&'a Principal, u64)>) ->
     }
 }
 
+use crate::describe_cache::intent_described;
+
 /// The Operation Intents as rows to describe.
-fn intents() -> Result<Vec<(SchemaDoc, &'static OperationIntent)>, Refusal> {
-    OPERATION_INTENTS
-        .iter()
-        .map(|intent| {
-            operation_intent_schema(intent)
-                .map(|schema| (schema, intent))
-                .map_err(|e| Refusal::new(Code::Failed, reason::SW_VIEW_UNKNOWN, e))
-        })
-        .collect()
+fn intents() -> Result<&'static [(SchemaDoc, &'static OperationIntent)], Refusal> {
+    let cached = crate::describe_cache::cached_intents(OPERATION_INTENTS, operation_intent_schema);
+    if cached.len() != OPERATION_INTENTS.len() {
+        return Err(Refusal::new(
+            Code::Failed,
+            reason::SW_VIEW_UNKNOWN,
+            "an operation intent schema failed to compile",
+        ));
+    }
+    Ok(cached)
 }
 
 /// The kernel's Operation Intents as Discover lists them: each one's name, input schema and
@@ -483,8 +486,8 @@ fn intents() -> Result<Vec<(SchemaDoc, &'static OperationIntent)>, Refusal> {
 /// read.
 pub fn operation_intents() -> Result<Vec<(&'static str, SchemaDoc, Describe)>, Refusal> {
     Ok(intents()?
-        .into_iter()
-        .map(|(schema, intent)| (intent.capability, schema, intent_describe(intent)))
+        .iter()
+        .map(|(schema, intent)| (intent.capability, schema.clone(), intent_describe(intent)))
         .collect())
 }
 
@@ -509,7 +512,7 @@ pub(crate) fn describe_of(core: &Core, principal: &Principal, name: &str) -> Opt
         .map(intent_describe)
 }
 
-fn intent_describe(intent: &OperationIntent) -> Describe {
+pub(crate) fn intent_describe(intent: &OperationIntent) -> Describe {
     Describe {
         summary: intent.summary.into(),
         use_when: Some(intent.use_when.into()),
@@ -548,9 +551,7 @@ fn preview(
         intent: None,
         context: request.context.clone(),
     };
-    // A preview is never recorded, so its ID is the instant's alone.
-    let id = Id::from_parts(now, 0);
-    crate::policy::evaluate(&question, &[], &core.policy, id, now).outcome
+    crate::policy::evaluate_effect(&question, &[], &core.policy, now)
 }
 
 /// The registry View as `request`'s reader sees it: Discover, or Describe when it names one
@@ -568,29 +569,23 @@ pub(crate) fn page(
         .as_ref()
         .and_then(|p| core.runs.get(p).map(|r| (p, r)));
     let schemas = intents()?;
-    let mut candidates: Vec<Described<'_>> = core
-        .registry
-        .decls()
-        .map(|decl| described(decl, None))
-        .collect();
-    candidates.extend(schemas.iter().map(|(schema, intent)| Described {
-        capability: intent.capability.to_owned(),
-        class: EffectClass::IdempotentWrite,
-        when_busy: WhenBusy::Reject,
-        restart_limit: 1,
-        schema_in: schema.digest(),
-        schema_out: schema.digest(),
-        instance: None,
-        compensates: None,
-        describe: intent_describe(intent),
-        fixed: &[],
-        run: None,
-        leases: &[],
-        bundle: None,
-        origin: None,
-    }));
-    let modules = core.modules.listed();
-    candidates.extend(modules.iter().map(|listed| Described {
+    let (mut candidates, mut module_holder) = if let Some(name) = query.capability.as_deref() {
+        crate::describe_cache::pick_capability(core, schemas, run, name)
+    } else {
+        let mut all: Vec<Described<'_>> =
+            core.registry.decls().map(|d| described(d, None)).collect();
+        all.extend(schemas.iter().map(|(s, i)| intent_described(s, i)));
+        if let Some((principal, registry)) = run {
+            all.extend(
+                registry
+                    .decls
+                    .values()
+                    .map(|d| described(d, Some((principal, registry.generation)))),
+            );
+        }
+        (all, core.modules.listed())
+    };
+    candidates.extend(module_holder.iter_mut().map(|listed| Described {
         bundle: Some(Module {
             reference: listed.reference.clone(),
             digest: listed.digest.to_string(),
@@ -599,14 +594,6 @@ pub(crate) fn page(
         }),
         ..described(&listed.decl, None)
     }));
-    if let Some((principal, registry)) = run {
-        candidates.extend(
-            registry
-                .decls
-                .values()
-                .map(|decl| described(decl, Some((principal, registry.generation)))),
-        );
-    }
     let mut found: Vec<(usize, Value)> = Vec::new();
     for d in &candidates {
         if query
@@ -670,7 +657,7 @@ pub(crate) fn page(
         rows: request.budget.rows,
         bytes: Some(request.budget.bytes.map_or(8 << 10, |b| b.min(8 << 10))),
     };
-    let size = |row: &Value| sw_digest::canonical_len(&row.to_string()).unwrap_or(usize::MAX / 2);
+    let size = crate::fold::canonical_value_len;
     let kept = cut(&rows, size, |_| false, budget, at, request.offset);
     let fold: Digest<Fold> = sw_digest::digest(
         &json!({"view": VIEW, "fold": "kernel.v2", "registry": generation}).to_string(),

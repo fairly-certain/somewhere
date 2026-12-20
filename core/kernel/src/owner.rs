@@ -183,7 +183,7 @@ pub(crate) fn unaccounted(id: &str, capability: &CapabilityName) -> Refusal {
 
 /// Whether an owner's release has happened and it has not settled: it waits on its release
 /// alone, so once that wait woke, nothing else is left for it.
-fn released_now(record: &Operation) -> bool {
+pub(crate) fn released_now(record: &Operation) -> bool {
     record.result.is_none()
         && record
             .waiting

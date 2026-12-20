@@ -23,7 +23,7 @@ pub(crate) fn for_serve(
     crate::readiness::Live {
         store: crate::readiness::Store {
             path: store_path.to_path_buf(),
-            gauge: crate::space::gauge(),
+            gauge: crate::space::cached_gauge(),
         },
         memory: Some(memory.clone()),
         modules: extensions

@@ -536,7 +536,9 @@ impl Core {
                 self.unreadable.insert(op, unreadable);
             }
         }
-        if let Some(record) = self.records.get(&op).cloned() {
+        if let Some(record) = self.records.get(&op).cloned()
+            && record.capability.as_str() == crate::delegation::GRANT
+        {
             crate::delegation::absorb(self, &record, &entry.body);
         }
         self.workspaces.apply(&entry);

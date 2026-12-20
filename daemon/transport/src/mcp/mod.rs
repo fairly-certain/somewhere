@@ -53,6 +53,7 @@
 //! outcome; an ask is short when its deadline is at most an hour away.
 
 mod asks;
+mod describe_cache;
 mod fast;
 mod profile;
 mod progress;
@@ -324,7 +325,7 @@ pub(crate) struct Request {
 
 /// One JSON-RPC message.
 #[derive(Debug, Deserialize)]
-struct Message {
+pub(super) struct Message {
     jsonrpc: String,
     #[serde(default)]
     id: Option<Value>,
@@ -332,6 +333,26 @@ struct Message {
     method: String,
     #[serde(default)]
     params: Value,
+}
+
+/// Parses raw JSON-RPC bytes directly into [`Message`] so `serde_json` rejects duplicate
+/// envelope keys (`jsonrpc`, `id`, `method`, `params`), requires a JSON object envelope (never
+/// positional JSON arrays), and keeps exact line/column locations.
+fn parse_message(raw: &[u8]) -> Result<Message, RpcError> {
+    if raw.iter().copied().find(|b| !b.is_ascii_whitespace()) != Some(b'{') {
+        return match serde_json::from_slice::<Value>(raw) {
+            Ok(_) => Err(RpcError::new(
+                CODE_INVALID_REQUEST,
+                "the message must be a JSON object",
+            )),
+            Err(e) => Err(RpcError::new(
+                CODE_PARSE,
+                format!("the message is not JSON: {e}"),
+            )),
+        };
+    }
+    serde_json::from_slice(raw)
+        .map_err(|e| RpcError::new(CODE_PARSE, format!("the message is not JSON: {e}")))
 }
 
 impl Mcp {
@@ -388,13 +409,28 @@ impl Mcp {
         raw: &[u8],
         progress_tx: Option<tokio::sync::mpsc::Sender<Value>>,
     ) -> (Option<Value>, i64) {
-        let message: Message = match serde_json::from_slice(raw) {
+        let message = match parse_message(raw) {
             Ok(m) => m,
-            Err(e) => {
-                let error = RpcError::new(CODE_PARSE, format!("the message is not JSON: {e}"));
-                return (Some(respond(None, Err(&error))), error.code);
-            }
+            Err(error) => return (Some(respond(None, Err(&error))), error.code),
         };
+        self.handle_message_with_explicit_context(
+            reader,
+            profile,
+            explicit_context,
+            message,
+            progress_tx,
+        )
+        .await
+    }
+
+    pub(super) async fn handle_message_with_explicit_context(
+        &self,
+        reader: Reader,
+        profile: Profile,
+        explicit_context: ExplicitContext,
+        message: Message,
+        progress_tx: Option<tokio::sync::mpsc::Sender<Value>>,
+    ) -> (Option<Value>, i64) {
         if message.jsonrpc != "2.0" || message.method.is_empty() {
             let error = RpcError::new(
                 CODE_INVALID_REQUEST,
@@ -539,19 +575,16 @@ fn decode_header(value: &str) -> Option<String> {
 /// The transport's validation of the Streamable HTTP headers: the protocol version, the
 /// method and, for `tools/call` and `resources/read`, the name must match the body. A
 /// legacy `initialize` carries none and is answered by the version this server speaks.
-fn check_headers(headers: &HeaderMap, body: &Value) -> Result<(), RpcError> {
-    let method = body
-        .get("method")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
+fn check_headers(headers: &HeaderMap, message: &Message) -> Result<(), RpcError> {
+    let method = message.method.as_str();
     if method == "initialize" {
         return Ok(());
     }
     let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
     let mismatch =
         |text: String| RpcError::new(CODE_HEADER_MISMATCH, format!("Header mismatch: {text}"));
-    let params = body.get("params").cloned().unwrap_or(Value::Null);
-    let version = params
+    let version = message
+        .params
         .pointer("/_meta/io.modelcontextprotocol~1protocolVersion")
         .and_then(Value::as_str)
         .unwrap_or_default();
@@ -574,8 +607,8 @@ fn check_headers(headers: &HeaderMap, body: &Value) -> Result<(), RpcError> {
         )));
     }
     let name = match method {
-        "tools/call" => params.get("name").and_then(Value::as_str),
-        "resources/read" => params.get("uri").and_then(Value::as_str),
+        "tools/call" => message.params.get("name").and_then(Value::as_str),
+        "resources/read" => message.params.get("uri").and_then(Value::as_str),
         _ => return Ok(()),
     }
     .unwrap_or_default();
@@ -608,18 +641,17 @@ async fn post_mcp(
             return answer(StatusCode::PAYLOAD_TOO_LARGE, &respond(None, Err(&error)));
         }
     };
-    let parsed: Value = match serde_json::from_slice(&body) {
-        Ok(value) => value,
-        Err(e) => {
-            let error = RpcError::new(CODE_PARSE, format!("the message is not JSON: {e}"));
+    let message = match parse_message(&body) {
+        Ok(message) => message,
+        Err(error) => {
             return answer(StatusCode::BAD_REQUEST, &respond(None, Err(&error)));
         }
     };
-    let id = parsed.get("id").cloned().filter(|i| !i.is_null());
-    if id.is_none() && parsed.get("method").is_some() {
+    let id = message.id.as_ref().filter(|i| !i.is_null()).cloned();
+    if id.is_none() && !message.method.is_empty() {
         return StatusCode::ACCEPTED.into_response();
     }
-    if let Err(error) = check_headers(&headers, &parsed) {
+    if let Err(error) = check_headers(&headers, &message) {
         return answer(StatusCode::BAD_REQUEST, &respond(id, Err(&error)));
     }
     let profile = match profile_of(&headers) {
@@ -639,11 +671,11 @@ async fn post_mcp(
     let http_ctx = explicit.map(|Extension(c)| c).unwrap_or_else(|| {
         ExplicitContext((!caller.context.is_default()).then(|| caller.context.clone()))
     });
-    if progress::wants_stream(&headers, &parsed) {
-        return progress::stream_response(mcp, reader, profile, http_ctx, body);
+    if progress::wants_stream(&headers, &message) {
+        return progress::stream_response(mcp, reader, profile, http_ctx, message);
     }
     match mcp
-        .handle_with_explicit_context(reader, profile, http_ctx, &body, None)
+        .handle_message_with_explicit_context(reader, profile, http_ctx, message, None)
         .await
     {
         (Some(out), code) => answer(status_of(code), &out),
@@ -845,5 +877,37 @@ mod tests {
         let refusal = Refusal::new(Code::Failed, sw_kernel::Reason::new("SW_X"), "the thing")
             .with_hint("Do this.");
         assert_eq!(text_of(&refusal), "SW_X: the thing Do this.");
+    }
+
+    #[test]
+    fn parse_message_rejects_duplicate_envelope_keys_and_reports_line_column() {
+        let dup_method = br#"{"jsonrpc":"2.0","id":1,"method":"tools/list","method":"tools/call"}"#;
+        let err = parse_message(dup_method).expect_err("duplicate method must be rejected");
+        assert_eq!(err.code, CODE_PARSE);
+        assert!(
+            err.message.contains("duplicate field `method`"),
+            "{}",
+            err.message
+        );
+        assert!(err.message.contains("line 1 column"), "{}", err.message);
+
+        let dup_id = br#"{"jsonrpc":"2.0","id":1,"id":2,"method":"tools/list"}"#;
+        let err = parse_message(dup_id).expect_err("duplicate id must be rejected");
+        assert_eq!(err.code, CODE_PARSE);
+        assert!(
+            err.message.contains("duplicate field `id`"),
+            "{}",
+            err.message
+        );
+        assert!(err.message.contains("line 1 column"), "{}", err.message);
+
+        let bad_syntax = b"{\n  \"jsonrpc\": \"2.0\",\n  \"method\": \n}";
+        let err = parse_message(bad_syntax).expect_err("invalid json must be rejected");
+        assert_eq!(err.code, CODE_PARSE);
+        assert!(err.message.contains("line 4 column"), "{}", err.message);
+
+        let array_env = br#"["2.0",1,"tools/list",{}]"#;
+        let err = parse_message(array_env).expect_err("positional JSON array must be rejected");
+        assert_eq!(err.code, CODE_INVALID_REQUEST);
     }
 }

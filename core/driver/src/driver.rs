@@ -493,15 +493,11 @@ impl Driver {
                 cause,
                 reply,
             } => {
-                let submitted = match cause {
+                let res = match cause {
                     Some(lineage) => self.kernel.submit_with_cause(*intent, lineage, now),
                     None => self.kernel.submit(*intent, now),
                 };
-                let _ = reply.send(
-                    submitted
-                        .map(|s| self.answered(s))
-                        .map_err(|e| self.refused(crate::error::from_kernel(e))),
-                );
+                let _ = reply.send(self.answer_submitted(res));
             }
             Input::Deliver {
                 to,
@@ -509,12 +505,8 @@ impl Driver {
                 by,
                 reply,
             } => {
-                let _ = reply.send(
-                    self.kernel
-                        .deliver(to, intent, &by, now)
-                        .map(|s| self.answered(s))
-                        .map_err(|e| self.refused(crate::error::from_kernel(e))),
-                );
+                let res = self.kernel.deliver(to, intent, &by, now);
+                let _ = reply.send(self.answer_submitted(res));
             }
             Input::ByKey { scope, key, reply } => {
                 let _ = reply.send(self.kernel.by_key(&scope, &key));
@@ -531,10 +523,10 @@ impl Driver {
                 let _ = reply.send(answer);
             }
             Input::View { request, reply } => {
-                // A read may record a Decision, as the evidence View's does, without transitioning Operations.
                 let _ = reply.send(self.kernel.read(*request, now).map_err(|e| self.refused(e)));
             }
             Input::Call(call) => call(&mut self.kernel, now),
+            Input::ReadCall(call) => call(&self.kernel, now),
             Input::Effect(done) => self.done(*done, now),
             Input::Lost(attempt) => self.lost(attempt),
             Input::Tick => {}
@@ -557,6 +549,14 @@ impl Driver {
     /// One Operation as the log holds it now, with any live ephemeral result output merged in RAM.
     fn read(&self, id: OperationId) -> Option<Box<OperationRead>> {
         crate::records::read_operation(&self.kernel, id)
+    }
+
+    fn answer_submitted(
+        &self,
+        res: Result<Submitted, sw_kernel::KernelError>,
+    ) -> Result<Answered, CoreError> {
+        res.map(|s| self.answered(s))
+            .map_err(|e| self.refused(crate::error::from_kernel(e)))
     }
 
     /// An answer with the Operation it names, read before the next step.

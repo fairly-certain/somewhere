@@ -482,8 +482,7 @@ impl Router {
             }
         }
         let rows: Vec<Value> = ordered.into_iter().map(|(_, _, row)| row).collect();
-        let size =
-            |row: &Value| sw_digest::canonical_len(&row.to_string()).unwrap_or(usize::MAX / 2);
+        let size = crate::fold::canonical_value_len;
         let page = cut(&rows, size, |_| false, budget, cursor, offset);
         let echoed = arguments
             .contains_key(ORDER_ARG)

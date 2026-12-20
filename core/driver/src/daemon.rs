@@ -72,6 +72,9 @@ type Reply<T> = oneshot::Sender<T>;
 /// A call the driver makes into the kernel it owns, at the driver's clock.
 pub(crate) type KernelCall = Box<dyn FnOnce(&mut sw_kernel::Kernel, Timestamp) + Send>;
 
+/// A read-only call into the kernel, which never triggers `Kernel::step()`.
+pub(crate) type KernelReadCall = Box<dyn FnOnce(&sw_kernel::Kernel, Timestamp) + Send>;
+
 /// What the driver takes.
 pub(crate) enum Input {
     Submit {
@@ -99,9 +102,10 @@ pub(crate) enum Input {
         reply: Reply<Result<ViewPage, CoreError>>,
     },
     /// One call into the kernel on the driver's thread, which answers through the reply it
-    /// captured: the delegation checks, a run's reads and registrations, the export and
-    /// Describe.
+    /// captured: mutating kernel calls such as `shed_settled_caches` and `record_read`.
     Call(KernelCall),
+    /// One read-only call into the kernel on the driver's thread; never triggers `step()`.
+    ReadCall(KernelReadCall),
     /// An effect's answer from its worker.
     Effect(Box<EffectDone>),
     /// A worker the runtime dropped without an answer.
@@ -122,6 +126,7 @@ impl Input {
                 | Input::Operation { .. }
                 | Input::View { .. }
                 | Input::Call(_)
+                | Input::ReadCall(_)
         )
     }
 
@@ -232,7 +237,7 @@ impl Daemon {
 
     /// Live recurring schedules at or above the consecutive-failure threshold.
     pub async fn failing_schedules(&self) -> Result<Vec<sw_kernel::FailingSchedule>, CoreError> {
-        self.call(|kernel, _| kernel.failing_schedules()).await
+        self.read_call(|kernel, _| kernel.failing_schedules()).await
     }
 
     /// Evicts settled kernel caches down to at most `keep` records and clears paged catalogue
@@ -421,7 +426,7 @@ impl Daemon {
     /// A read-only reader of the log, for reads off the driver's thread such as a
     /// replication page.
     pub async fn log_reader(&self) -> Result<sw_kernel::LogReader, CoreError> {
-        self.call(|kernel, _| kernel.reader())
+        self.read_call(|kernel, _| kernel.reader())
             .await?
             .map_err(crate::error::from_kernel)
     }
@@ -452,6 +457,20 @@ impl Daemon {
         Self::answer(receiver).await
     }
 
+    /// Runs `call` on the driver's thread against a read-only kernel borrow without
+    /// triggering `Kernel::step()`.
+    pub(crate) async fn read_call<T: Send + 'static>(
+        &self,
+        call: impl FnOnce(&sw_kernel::Kernel, Timestamp) -> T + Send + 'static,
+    ) -> Result<T, CoreError> {
+        let receiver = self.ask(|reply: Reply<T>| {
+            Input::ReadCall(Box::new(move |kernel, now| {
+                let _ = reply.send(call(kernel, now));
+            }))
+        })?;
+        Self::answer(receiver).await
+    }
+
     /// Checks the delegation a run presents against the grant it names, for an Intent or a
     /// read.
     pub async fn check_delegation(
@@ -460,14 +479,16 @@ impl Daemon {
         delegation: Delegation,
         acting: Acting,
     ) -> Result<Grant, CoreError> {
-        self.call(move |kernel, now| kernel.check_delegation(&principal, &delegation, acting, now))
-            .await?
-            .map_err(|e| self.refused(e))
+        self.read_call(move |kernel, now| {
+            kernel.check_delegation(&principal, &delegation, acting, now)
+        })
+        .await?
+        .map_err(|e| self.refused(e))
     }
 
     /// The grant `granted_by` names, as it stands now.
     pub async fn grant(&self, granted_by: DecisionId) -> Result<Grant, CoreError> {
-        self.call(move |kernel, now| kernel.grant_by_decision(granted_by, now))
+        self.read_call(move |kernel, now| kernel.grant_by_decision(granted_by, now))
             .await?
             .map_err(|e| self.refused(e))
     }
@@ -519,20 +540,20 @@ impl Daemon {
         capability: CapabilityName,
         arguments: Value,
     ) -> Result<(Option<IntentKey>, Option<OperationId>), CoreError> {
-        self.call(move |kernel, _| kernel.retried(&principal, &capability, &arguments))
+        self.read_call(move |kernel, _| kernel.retried(&principal, &capability, &arguments))
             .await
     }
 
     /// The name of every View the daemon serves.
     pub async fn views(&self) -> Result<Vec<String>, CoreError> {
-        self.call(|kernel, _| kernel.view_names()).await
+        self.read_call(|kernel, _| kernel.view_names()).await
     }
 
     /// The arguments each View that requires any cannot be read without.
     pub async fn view_arguments(
         &self,
     ) -> Result<Vec<(String, Vec<sw_kernel::ViewArgument>)>, CoreError> {
-        self.call(|kernel, _| kernel.view_arguments()).await
+        self.read_call(|kernel, _| kernel.view_arguments()).await
     }
 
     /// The next action of each reason this daemon can answer with (sw_kernel::next).
@@ -556,7 +577,7 @@ impl Daemon {
         principal: Principal,
         capability: String,
     ) -> Result<Option<Describe>, CoreError> {
-        self.call(move |kernel, _| kernel.describe(&principal, &capability))
+        self.read_call(move |kernel, _| kernel.describe(&principal, &capability))
             .await
     }
 
@@ -673,5 +694,20 @@ impl Daemon {
     /// Client inputs sent and not yet taken.
     pub fn queued(&self) -> usize {
         self.shared.queued.load(Ordering::Acquire)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_call_counts_as_client_and_never_mutates() {
+        let read = Input::ReadCall(Box::new(|_, _| {}));
+        assert!(read.is_client());
+        assert!(!read.may_mutate());
+        let call = Input::Call(Box::new(|_, _| {}));
+        assert!(call.is_client());
+        assert!(call.may_mutate());
     }
 }

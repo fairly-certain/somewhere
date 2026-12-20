@@ -319,6 +319,12 @@ impl Store {
         writer
             .pragma_update(None, "fullfsync", true)
             .map_err(|e| StoreError::sqlite(path, e))?;
+        writer
+            .pragma_update(None, "temp_store", "MEMORY")
+            .map_err(|e| StoreError::sqlite(path, e))?;
+        writer
+            .pragma_update(None, "cache_size", -16000)
+            .map_err(|e| StoreError::sqlite(path, e))?;
         Ok(Self {
             path: path.to_path_buf(),
             writer,
@@ -416,6 +422,12 @@ fn open_readonly(path: &Path) -> Result<Connection, StoreError> {
         .map_err(|e| StoreError::sqlite(path, e))?;
     connection
         .pragma_update(None, "query_only", true)
+        .map_err(|e| StoreError::sqlite(path, e))?;
+    connection
+        .pragma_update(None, "temp_store", "MEMORY")
+        .map_err(|e| StoreError::sqlite(path, e))?;
+    connection
+        .pragma_update(None, "cache_size", -8000)
         .map_err(|e| StoreError::sqlite(path, e))?;
     Ok(connection)
 }

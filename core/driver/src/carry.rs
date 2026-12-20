@@ -123,7 +123,7 @@ impl Daemon {
         &self,
         intent: Intent,
     ) -> Result<Option<sw_kernel::policy::CeilingCheck>, CoreError> {
-        self.call(move |kernel, now| kernel.ceiling_of(&intent, now))
+        self.read_call(move |kernel, now| kernel.ceiling_of(&intent, now))
             .await
     }
 
@@ -156,7 +156,7 @@ impl Daemon {
         arguments: Value,
         context: sw_kernel::ContextId,
     ) -> Result<(sw_kernel::policy::Effect, sw_kernel::EffectClass), CoreError> {
-        self.call(move |kernel, now| {
+        self.read_call(move |kernel, now| {
             kernel.preview_in(
                 &principal,
                 delegation.as_ref(),

@@ -325,6 +325,16 @@ impl WakeIndex {
             .collect()
     }
 
+    /// Whether [`Self::pending`] would return at least one wake, without allocating.
+    pub(crate) fn has_pending(&self) -> bool {
+        !self.reads.is_empty()
+            || self.waits.values().any(|wait| {
+                wait.subjects
+                    .iter()
+                    .any(|s| !wait.satisfied.contains(s) && self.happened.contains_key(s))
+            })
+    }
+
     /// The Operations whose wait names `subject` and has not been told of it.
     pub fn waiting_on(&self, subject: &WaitSubject) -> Vec<OperationId> {
         self.by_subject
@@ -1002,6 +1012,59 @@ mod tests {
                 failed: false
             }) if *subject == WaitSubject::OperationRead(status_op)
         ));
+    }
+
+    #[test]
+    fn has_pending_tracks_pending_wakes_without_dropping_history() {
+        let mut ids = RngIds::seeded(42);
+        let op1 = OperationId::from_parts(at(0), ids.random());
+        let op2 = OperationId::from_parts(at(0), ids.random());
+        let waiter = OperationId::from_parts(at(0), ids.random());
+        let late_waiter = OperationId::from_parts(at(0), ids.random());
+        let mut index = WakeIndex::default();
+        assert!(!index.has_pending());
+        index.apply(&entry(
+            1,
+            op1,
+            Body::Settled(crate::entry::Settled {
+                leases_released: vec![],
+                resource_generation: None,
+            }),
+        ));
+        index.apply(&entry(
+            2,
+            op2,
+            Body::Settled(crate::entry::Settled {
+                leases_released: vec![],
+                resource_generation: None,
+            }),
+        ));
+        assert!(!index.has_pending());
+        index.apply(&entry(
+            3,
+            waiter,
+            wait(vec![WaitSubject::OperationSettled(op2)], WaitPolicy::Any),
+        ));
+        assert!(index.has_pending());
+        assert_eq!(index.pending().len(), 1);
+        index.satisfy(waiter, &WaitSubject::OperationSettled(op2), false);
+        assert!(!index.has_pending());
+        // Historical settlements remain intact for late waiters.
+        assert_eq!(
+            index.happened(&WaitSubject::OperationSettled(op1)),
+            Some(false)
+        );
+        assert_eq!(
+            index.happened(&WaitSubject::OperationSettled(op2)),
+            Some(false)
+        );
+        index.apply(&entry(
+            4,
+            late_waiter,
+            wait(vec![WaitSubject::OperationSettled(op1)], WaitPolicy::Any),
+        ));
+        assert!(index.has_pending());
+        assert_eq!(index.pending().len(), 1);
     }
 
     // ast-grep-ignore: proptest-names-an-invariant -- debt(invariant): indexes_every_subject is the invariant every_wait_subject_indexed; to name it

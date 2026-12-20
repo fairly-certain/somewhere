@@ -315,33 +315,33 @@ impl CallAt {
 }
 
 impl Mcp {
-    /// What each capability means, as the reader may see it, fetched with bounded concurrency.
+    /// What each capability means, as the reader may see it. Compiled registry entries and
+    /// kernel Operation Intents resolve in-memory with zero driver messages; only dynamic
+    /// bundle or run capabilities fall back to bounded-concurrency `daemon.describe()`.
     async fn describes(
         &self,
         r: &Request,
         names: Vec<String>,
     ) -> Result<BTreeMap<String, Describe>, RpcError> {
-        const CONCURRENCY: usize = 16;
-        let entries: Vec<(String, Option<Describe>)> = stream::iter(names)
-            .map(|name| {
-                let principal = r.reader.principal.clone();
-                async move {
-                    let describe = self
-                        .daemon
-                        .describe(principal, name.clone())
-                        .await
-                        .map_err(|e| core_error(&e))?;
-                    Ok::<_, RpcError>((name, describe))
-                }
-            })
-            .buffer_unordered(CONCURRENCY)
-            .try_collect()
-            .await?;
-        let mut out = BTreeMap::new();
-        for (name, describe) in entries {
-            if let Some(describe) = describe {
-                out.insert(name, describe);
-            }
+        let (mut out, missing) = super::describe_cache::resolve_local(&self.daemon, names);
+        if !missing.is_empty() {
+            const CONCURRENCY: usize = 16;
+            let entries: Vec<(String, Option<Describe>)> = stream::iter(missing)
+                .map(|name| {
+                    let principal = r.reader.principal.clone();
+                    async move {
+                        let d = self
+                            .daemon
+                            .describe(principal, name.clone())
+                            .await
+                            .map_err(|e| core_error(&e))?;
+                        Ok::<_, RpcError>((name, d))
+                    }
+                })
+                .buffer_unordered(CONCURRENCY)
+                .try_collect()
+                .await?;
+            out.extend(entries.into_iter().filter_map(|(k, v)| Some((k, v?))));
         }
         Ok(out)
     }
@@ -1034,17 +1034,13 @@ impl Mcp {
             loop {
                 changes.borrow_and_update();
                 let read = self.read(id, context).await?;
-                if let (Some((token, tx)), Some(current)) =
-                    (progress, read.record.progress.as_ref())
-                    && last_progress.as_ref() != Some(current)
-                {
-                    last_progress = Some(current.clone());
-                    let _ = tx.try_send(progress::notification(token, current));
-                }
+                progress::forward(progress, &mut last_progress, read.record.progress.as_ref());
                 if answered(&read.record) || (awaits && read.record.awaiting) {
                     return Ok::<_, RpcError>(Some((read, None)));
                 }
-                if let Some(ask) = self.pending_ask(id, context).await? {
+                if super::describe_cache::waiting_on_person(&read.record)
+                    && let Some(ask) = self.pending_ask(id, context).await?
+                {
                     return Ok(Some((read, Some(ask))));
                 }
                 if changes.changed().await.is_err() {
@@ -1059,12 +1055,13 @@ impl Mcp {
             return Ok(ready);
         }
         let read = self.read(id, context).await?;
-        if let (Some((token, tx)), Some(current)) = (progress, read.record.progress.as_ref())
-            && last_progress.as_ref() != Some(current)
-        {
-            let _ = tx.try_send(progress::notification(token, current));
-        }
-        Ok((read, self.pending_ask(id, context).await?))
+        progress::forward(progress, &mut last_progress, read.record.progress.as_ref());
+        let ask = if super::describe_cache::waiting_on_person(&read.record) {
+            self.pending_ask(id, context).await?
+        } else {
+            None
+        };
+        Ok((read, ask))
     }
 
     /// What a call returns for its Operation: its result once it settles, an input request

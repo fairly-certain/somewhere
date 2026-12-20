@@ -26,6 +26,7 @@
     )
 )]
 
+mod eval_cache;
 mod lend;
 mod rules;
 mod saved;
@@ -38,6 +39,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sw_digest::{Digest, Fold, Policy as PolicyKind};
 
+pub use eval_cache::evaluate_effect;
 pub use lend::{Lend, Lender};
 pub use rules::{
     AskRule, LOGIN_PREFIX, Layer, LayerName, OnExpiry, Patterns, PolicyError, Saved, SavedContext,
@@ -317,6 +319,18 @@ pub fn evaluate_lent(
     id: DecisionId,
     now: Timestamp,
 ) -> Decision {
+    evaluate_inner(question, modules, policy, lender, id, now, true)
+}
+
+pub(crate) fn evaluate_inner(
+    question: &Question,
+    modules: &[ModuleFacts],
+    policy: &Policy,
+    lender: Option<&Lender>,
+    id: DecisionId,
+    now: Timestamp,
+    with_trace: bool,
+) -> Decision {
     let (facts, conflicts) = merge_facts(modules);
     let mut question = question.clone();
     question.facts = facts;
@@ -340,7 +354,11 @@ pub fn evaluate_lent(
         outcome: Effect::Deny,
         ask: None,
         saved: Vec::new(),
-        generation: generation(&question, policy),
+        generation: if with_trace {
+            eval_cache::generation(&question, policy)
+        } else {
+            policy.saved.generation()
+        },
         denied_for: None,
         trace: trace.clone(),
     };
@@ -351,7 +369,9 @@ pub fn evaluate_lent(
             None => ceiling_check(&states, &delegation.ceiling, &policy.ceilings),
         };
         let within = check.within;
-        trace.ceiling_check = Some(check);
+        if with_trace {
+            trace.ceiling_check = Some(check);
+        }
         if !within {
             decision.trace = trace;
             return decision;
@@ -363,27 +383,32 @@ pub fn evaluate_lent(
         let mut not_matched = Vec::new();
         for statement in layer.statements() {
             match match_statement(&mut states, layer.name(), statement, multi) {
-                Some(m) => matched.push(m),
-                None => not_matched.push(TraceMiss {
+                Some(m) if with_trace => matched.push(m),
+                Some(_) => {}
+                None if with_trace => not_matched.push(TraceMiss {
                     id: statement.id.clone(),
                     failed_on: states
                         .first()
                         .and_then(|s| failed_on(&statement.when, &s.question))
                         .unwrap_or(""),
                 }),
+                None => {}
             }
         }
-        trace.layers.push(TraceLayer {
-            layer: layer.name(),
-            source: layer.source().to_owned(),
-            generation: Some(layer.generation()),
-            rows: TraceRows::Rules {
+        if with_trace {
+            let rows = TraceRows::Rules {
                 matched,
                 not_matched,
-            },
-            running_outcome: joined(&states),
-            note: None,
-        });
+            };
+            trace.layers.push(TraceLayer {
+                layer: layer.name(),
+                source: layer.source().to_owned(),
+                generation: Some(layer.generation()),
+                rows,
+                running_outcome: joined(&states),
+                note: None,
+            });
+        }
     }
 
     for module in modules {
@@ -396,30 +421,15 @@ pub fn evaluate_lent(
         for state in &mut states {
             state.running = state.running.join(effect);
         }
-        trace.layers.push(TraceLayer {
-            layer: LayerName::Module,
-            source: module.source.clone(),
-            generation: None,
-            rows: TraceRows::Module {
-                facts_supplied: module.facts.clone(),
-                matched: Vec::new(),
-            },
-            running_outcome: joined(&states),
-            note: (!names.is_empty()).then(|| {
-                format!(
-                    "facts supplied twice with different values: {}",
-                    names.join(", ")
-                )
-            }),
-        });
+        eval_cache::push_module_layer(&mut trace, with_trace, module, &names, joined(&states));
     }
 
     let (row, applied) = apply_saved(&mut states, &policy.saved, multi);
-    trace.layers.push(row);
+    eval_cache::push_layer(&mut trace, with_trace, row);
     decision.saved = applied;
     if let Some(lender) = lender {
         let lent = lend::apply(&mut states, &policy.layers, lender, multi);
-        trace.layers.push(lent);
+        eval_cache::push_layer(&mut trace, with_trace, lent);
     }
 
     let mut outcome = Effect::None;
@@ -437,15 +447,18 @@ pub fn evaluate_lent(
         }
         outcome = outcome.join(own);
     }
-    if outcome == Effect::Ask
+    if with_trace
+        && outcome == Effect::Ask
         && let Some((from, is_final)) = ask_origin(&asks)
     {
         decision.ask = Some(build_ask(&question, from, is_final, now));
     }
     decision.outcome = outcome;
-    trace.outcome = outcome;
-    trace.ask.clone_from(&decision.ask);
-    decision.trace = trace;
+    if with_trace {
+        trace.outcome = outcome;
+        trace.ask.clone_from(&decision.ask);
+        decision.trace = trace;
+    }
     decision
 }
 
@@ -915,39 +928,6 @@ fn merge_facts(
         }
     }
     (facts, conflicts)
-}
-
-/// The policy Generation: the digest of the layer, source and Generation of every file the
-/// evaluation of `question` reads, rule files in rank order, then its ceiling, then the
-/// saved approvals.
-fn generation(question: &Question, policy: &Policy) -> Digest<PolicyKind> {
-    let mut files: Vec<(LayerName, &str, Digest<PolicyKind>)> = policy
-        .layers
-        .iter()
-        .map(|l| (l.name(), l.source(), l.generation()))
-        .collect();
-    files.sort_by_key(|(name, _, _)| name.rank());
-    if let Some(ceiling) = question
-        .delegation
-        .as_ref()
-        .and_then(|d| policy.ceilings.get(&d.ceiling))
-    {
-        files.push((LayerName::Ceiling, ceiling.source(), ceiling.generation()));
-    }
-    files.push((
-        LayerName::Saved,
-        policy.saved.source(),
-        policy.saved.generation(),
-    ));
-    let rows: Vec<Value> = files
-        .iter()
-        .map(|(layer, source, generation)| {
-            serde_json::json!({"layer": layer, "source": source, "generation": generation.to_string()})
-        })
-        .collect();
-    // Strings and arrays of them always have a canonical form.
-    sw_digest::digest::<PolicyKind>(&Value::Array(rows).to_string())
-        .unwrap_or_else(|_| policy.saved.generation())
 }
 
 #[cfg(test)]

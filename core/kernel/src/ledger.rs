@@ -712,4 +712,46 @@ mod tests {
             assert_eq!(canonical_row_bytes(row), expected);
         }
     }
+
+    #[test]
+    fn canonical_value_len_matches_jcs_canonical_len_across_value_shapes() {
+        let samples = vec![
+            serde_json::Value::Null,
+            serde_json::json!(true),
+            serde_json::json!(false),
+            serde_json::json!(0),
+            serde_json::json!(-0.0),
+            serde_json::json!(0.0),
+            serde_json::json!(1.0),
+            serde_json::json!(-1.5),
+            serde_json::json!(1e20),
+            serde_json::json!(1e-7),
+            serde_json::json!(std::f64::consts::PI),
+            serde_json::json!(9_007_199_254_740_991_i64),
+            serde_json::json!(-9_007_199_254_740_991_i64),
+            serde_json::json!(9_007_199_254_740_992_i64),
+            serde_json::json!(-9_007_199_254_740_992_i64),
+            serde_json::json!(u64::MAX),
+            serde_json::json!(i64::MIN),
+            serde_json::json!(""),
+            serde_json::json!("plain ascii"),
+            serde_json::json!("\"\\\u{0008}\u{000c}\n\r\t"),
+            serde_json::json!("\u{0000}\u{0001}\u{000b}\u{001f}"),
+            serde_json::json!("café 日本語 🌍 e\u{0301}"),
+            serde_json::json!([]),
+            serde_json::json!({}),
+            serde_json::json!([null, true, false, 0, -0.0, "", "\u{0007}", "λ"]),
+            serde_json::json!({
+                "z": { "b": [1, 2.5, -0.0], "a": "" },
+                "a": "quote\"slash\\ctrl\u{001b}",
+                "é": { "empty": {}, "arr": [] },
+                "🚀": 42,
+            }),
+        ];
+        for val in &samples {
+            let expected = sw_digest::canonical_len(&val.to_string()).expect("canonical_len");
+            let actual = crate::fold::canonical_value_len(val);
+            assert_eq!(actual, expected, "mismatch for value {val}");
+        }
+    }
 }

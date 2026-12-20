@@ -10,6 +10,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+#[path = "http_pool.rs"]
+mod pool;
+use pool::{HttpBody, checkin_conn, checkout_conn, dial_conn, is_idempotent_method, wants_close};
+
 use http_body_util::{BodyExt, Full, Limited, StreamBody};
 use hyper::body::{Bytes, Frame, Incoming};
 use hyper_util::rt::TokioIo;
@@ -158,13 +162,7 @@ fn failed(request: &HttpRequest, message: impl std::fmt::Display) -> ProcessErro
     }
 }
 
-async fn exchange(request: &HttpRequest) -> Result<HttpResponse, ProcessError> {
-    let stream = tokio::net::UnixStream::connect(&request.socket)
-        .await
-        .map_err(|e| failed(request, e))?;
-    let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
-        .await
-        .map_err(|e| failed(request, e))?;
+async fn build_outgoing(request: &HttpRequest) -> Result<hyper::Request<HttpBody>, ProcessError> {
     let mut builder = hyper::Request::builder()
         .method(request.method.as_str())
         .uri(request.path.as_str())
@@ -256,54 +254,87 @@ async fn exchange(request: &HttpRequest) -> Result<HttpResponse, ProcessError> {
             )
         }
     };
-    let outgoing = builder.body(body).map_err(|e| failed(request, e))?;
-    let round_trip = async {
-        let answered = sender.send_request(outgoing).await;
-        match answered {
-            Ok(response) => {
-                let status = response.status().as_u16();
-                let headers = response
-                    .headers()
-                    .iter()
-                    .filter_map(|(n, v)| Some((n.as_str().to_owned(), v.to_str().ok()?.to_owned())))
-                    .collect();
-                if response.status().is_success() {
-                    match &request.transfer {
-                        Transfer::Download(path) => {
-                            let written =
-                                download_to_file(response.into_body(), path, None, None).await;
-                            return written
-                                .map(|()| HttpResponse {
-                                    status,
-                                    headers,
-                                    body: Vec::new(),
-                                })
-                                .map_err(|e| failed(request, format!("{}: {e}", path.display())));
-                        }
-                        Transfer::DownloadBounded {
-                            path,
-                            max_bytes,
-                            expected_sha256,
-                        } => {
-                            let written = download_to_file(
-                                response.into_body(),
-                                path,
-                                *max_bytes,
-                                expected_sha256.as_deref(),
-                            )
-                            .await;
-                            return written
-                                .map(|()| HttpResponse {
-                                    status,
-                                    headers,
-                                    body: Vec::new(),
-                                })
-                                .map_err(|e| failed(request, format!("{}: {e}", path.display())));
-                        }
-                        Transfer::InMemory | Transfer::Upload(_) | Transfer::UploadRange { .. } => {
-                        }
-                    }
-                }
+    builder.body(body).map_err(|e| failed(request, e))
+}
+
+async fn exchange(request: &HttpRequest) -> Result<HttpResponse, ProcessError> {
+    let request_close = wants_close(&request.headers);
+    let poolable = !request_close
+        && matches!(
+            request.transfer,
+            Transfer::InMemory | Transfer::Download(_) | Transfer::DownloadBounded { .. }
+        );
+    let idempotent = is_idempotent_method(&request.method);
+    let mut reused = false;
+    let mut conn = if poolable {
+        if let Some(mut c) = checkout_conn(&request.socket)
+            && c.sender.ready().await.is_ok()
+        {
+            reused = true;
+            c
+        } else {
+            dial_conn(&request.socket)
+                .await
+                .map_err(|e| failed(request, e))?
+        }
+    } else {
+        dial_conn(&request.socket)
+            .await
+            .map_err(|e| failed(request, e))?
+    };
+    let outgoing = build_outgoing(request).await?;
+    let response = match conn.sender.send_request(outgoing).await {
+        Ok(resp) => resp,
+        Err(e)
+            if reused && poolable && idempotent && (e.is_closed() || e.is_incomplete_message()) =>
+        {
+            drop(conn);
+            conn = dial_conn(&request.socket)
+                .await
+                .map_err(|err| failed(request, err))?;
+            let outgoing = build_outgoing(request).await?;
+            conn.sender
+                .send_request(outgoing)
+                .await
+                .map_err(|err| failed(request, err))?
+        }
+        Err(e) => return Err(failed(request, e)),
+    };
+    let status = response.status().as_u16();
+    let headers: Vec<(String, String)> = response
+        .headers()
+        .iter()
+        .filter_map(|(n, v)| Some((n.as_str().to_owned(), v.to_str().ok()?.to_owned())))
+        .collect();
+    let close = wants_close(&headers);
+    let out = if response.status().is_success() {
+        match &request.transfer {
+            Transfer::Download(path) => download_to_file(response.into_body(), path, None, None)
+                .await
+                .map(|()| HttpResponse {
+                    status,
+                    headers,
+                    body: Vec::new(),
+                })
+                .map_err(|e| failed(request, format!("{}: {e}", path.display())))?,
+            Transfer::DownloadBounded {
+                path,
+                max_bytes,
+                expected_sha256,
+            } => download_to_file(
+                response.into_body(),
+                path,
+                *max_bytes,
+                expected_sha256.as_deref(),
+            )
+            .await
+            .map(|()| HttpResponse {
+                status,
+                headers,
+                body: Vec::new(),
+            })
+            .map_err(|e| failed(request, format!("{}: {e}", path.display())))?,
+            Transfer::InMemory | Transfer::Upload(_) | Transfer::UploadRange { .. } => {
                 Limited::new(response.into_body(), request.limit)
                     .collect()
                     .await
@@ -312,18 +343,24 @@ async fn exchange(request: &HttpRequest) -> Result<HttpResponse, ProcessError> {
                         headers,
                         body: body.to_bytes().to_vec(),
                     })
-                    .map_err(|e| failed(request, format!("the answer's body: {e}")))
+                    .map_err(|e| failed(request, format!("the answer's body: {e}")))?
             }
-            Err(e) => Err(failed(request, e)),
         }
+    } else {
+        Limited::new(response.into_body(), request.limit)
+            .collect()
+            .await
+            .map(|body| HttpResponse {
+                status,
+                headers,
+                body: body.to_bytes().to_vec(),
+            })
+            .map_err(|e| failed(request, format!("the answer's body: {e}")))?
     };
-    tokio::pin!(round_trip);
-    // Drive the socket while the request is live. Dropping the request also drops the socket.
-    tokio::select! {
-        biased;
-        result = &mut round_trip => result,
-        _ = connection => round_trip.await,
+    if poolable && !close && !conn.sender.is_closed() {
+        checkin_conn(&request.socket, conn);
     }
+    Ok(out)
 }
 
 const STREAM_READ_BUF_BYTES: usize = 16 << 10;
@@ -976,5 +1013,264 @@ mod tests {
         assert_eq!(retried.status, 200);
         assert_eq!(std::fs::read(&dest).unwrap(), ok_payload);
         let _ = ok_srv.join();
+    }
+
+    #[tokio::test]
+    async fn unix_client_reuses_keep_alive_connection_and_retries_stale_close() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("keepalive.sock");
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let accepted_srv = Arc::clone(&accepted);
+        let (closed_tx, closed_rx) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            // First connection serves two keep-alive requests, then closes.
+            let (mut conn, _) = listener.accept().await.unwrap();
+            accepted_srv.fetch_add(1, Ordering::SeqCst);
+            let mut buf = [0u8; 1024];
+            for n in 1..=2 {
+                let got = conn.read(&mut buf).await.unwrap();
+                assert!(got > 0, "expected request {n}");
+                let body = format!("ok-{n}");
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                conn.write_all(resp.as_bytes()).await.unwrap();
+                conn.flush().await.unwrap();
+            }
+            drop(conn);
+            let _ = closed_tx.send(());
+            // Second connection handles the transparent retry after the first closes.
+            let (mut conn, _) = listener.accept().await.unwrap();
+            accepted_srv.fetch_add(1, Ordering::SeqCst);
+            let got = conn.read(&mut buf).await.unwrap();
+            assert!(got > 0, "expected retried request");
+            conn.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nok-3",
+            )
+            .await
+            .unwrap();
+            conn.flush().await.unwrap();
+        });
+
+        let r1 = UnixClient
+            .request(HttpRequest {
+                method: "GET".into(),
+                body: None,
+                ..request(sock.clone(), SignedDuration::from_secs(5))
+            })
+            .await
+            .unwrap();
+        let r2 = UnixClient
+            .request(HttpRequest {
+                method: "GET".into(),
+                body: None,
+                ..request(sock.clone(), SignedDuration::from_secs(5))
+            })
+            .await
+            .unwrap();
+        assert_eq!(r1.body, b"ok-1");
+        assert_eq!(r2.body, b"ok-2");
+        assert_eq!(accepted.load(Ordering::SeqCst), 1, "reused one connection");
+
+        // Wait until the server task has closed the first socket so the pooled conn is stale.
+        let _ = closed_rx.await;
+        tokio::task::yield_now().await;
+        let r3 = UnixClient
+            .request(HttpRequest {
+                method: "GET".into(),
+                body: None,
+                ..request(sock.clone(), SignedDuration::from_secs(5))
+            })
+            .await
+            .unwrap();
+        assert_eq!(r3.body, b"ok-3");
+        assert_eq!(
+            accepted.load(Ordering::SeqCst),
+            2,
+            "retried once on fresh connection"
+        );
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn non_idempotent_post_does_not_retry_when_server_disconnects_after_apply() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("no-retry-post.sock");
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        let applied = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let applied_srv = Arc::clone(&applied);
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let (mut conn, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            // First request warms the keep-alive pool.
+            let n = conn.read(&mut buf).await.unwrap();
+            assert!(n > 0);
+            conn.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nwarm")
+                .await
+                .unwrap();
+            conn.flush().await.unwrap();
+            // Second request is a POST: apply it, then drop without sending headers.
+            let mut seen = Vec::new();
+            while !String::from_utf8_lossy(&seen).contains("request_id") {
+                let n = conn.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                seen.extend_from_slice(&buf[..n]);
+            }
+            applied_srv.fetch_add(1, Ordering::SeqCst);
+            drop(conn);
+            // If the client wrongly retried, accept and count it so the assertion fails clearly.
+            tokio::select! {
+                accepted = listener.accept() => {
+                    if let Ok((mut conn2, _)) = accepted {
+                        let mut seen2 = Vec::new();
+                        while !String::from_utf8_lossy(&seen2).contains("request_id") {
+                            let n = conn2.read(&mut buf).await.unwrap_or(0);
+                            if n == 0 {
+                                break;
+                            }
+                            seen2.extend_from_slice(&buf[..n]);
+                        }
+                        applied_srv.fetch_add(1, Ordering::SeqCst);
+                        let _ = conn2
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                            .await;
+                    }
+                }
+                _ = done_rx => {}
+            }
+        });
+
+        let warm = UnixClient
+            .request(HttpRequest {
+                method: "GET".into(),
+                body: None,
+                ..request(sock.clone(), SignedDuration::from_secs(5))
+            })
+            .await
+            .unwrap();
+        assert_eq!(warm.body, b"warm");
+
+        let res = UnixClient
+            .request(request(sock, SignedDuration::from_secs(5)))
+            .await;
+        assert!(
+            res.is_err(),
+            "POST must surface disconnect instead of retrying"
+        );
+        let _ = done_tx.send(());
+        server.await.unwrap();
+        assert_eq!(
+            applied.load(Ordering::SeqCst),
+            1,
+            "POST must execute at most once when disconnected before response headers"
+        );
+    }
+
+    #[tokio::test]
+    async fn pool_evicts_on_socket_inode_rebind_and_honours_request_connection_close() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("rebind.sock");
+
+        // First listener accepts one keep-alive request and parks the socket open.
+        let listener1 = tokio::net::UnixListener::bind(&sock).unwrap();
+        let srv1_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let srv1_hits_bg = Arc::clone(&srv1_hits);
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        let srv1 = tokio::spawn(async move {
+            let (mut conn, _) = listener1.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let n = conn.read(&mut buf).await.unwrap();
+            assert!(n > 0);
+            srv1_hits_bg.fetch_add(1, Ordering::SeqCst);
+            conn.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nv1")
+                .await
+                .unwrap();
+            conn.flush().await.unwrap();
+            let _ = done_rx.await;
+        });
+
+        let r1 = UnixClient
+            .request(HttpRequest {
+                method: "GET".into(),
+                body: None,
+                ..request(sock.clone(), SignedDuration::from_secs(5))
+            })
+            .await
+            .unwrap();
+        assert_eq!(r1.body, b"v1");
+
+        // Unlink and rebind a brand new socket file at the exact same path (new inode).
+        std::fs::remove_file(&sock).unwrap();
+        let listener2 = tokio::net::UnixListener::bind(&sock).unwrap();
+        let srv2 = tokio::spawn(async move {
+            let (mut conn, _) = listener2.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let n = conn.read(&mut buf).await.unwrap();
+            assert!(n > 0);
+            conn.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nv2")
+                .await
+                .unwrap();
+            conn.flush().await.unwrap();
+        });
+
+        let r2 = UnixClient
+            .request(HttpRequest {
+                method: "GET".into(),
+                body: None,
+                ..request(sock.clone(), SignedDuration::from_secs(5))
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            r2.body, b"v2",
+            "rebound socket inode must invalidate pooled conn"
+        );
+        assert_eq!(srv1_hits.load(Ordering::SeqCst), 1);
+        let _ = done_tx.send(());
+        srv1.await.unwrap();
+        srv2.await.unwrap();
+
+        // Outgoing Connection: close must not leave a connection in the pool.
+        let close_sock = dir.path().join("req-close.sock");
+        let close_listener = tokio::net::UnixListener::bind(&close_sock).unwrap();
+        let (close_done_tx, close_done_rx) = tokio::sync::oneshot::channel::<()>();
+        let close_srv = tokio::spawn(async move {
+            let (mut conn, _) = close_listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let n = conn.read(&mut buf).await.unwrap();
+            assert!(n > 0);
+            // Intentionally omit Connection: close on the response so only request header stops pooling.
+            conn.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nclose")
+                .await
+                .unwrap();
+            conn.flush().await.unwrap();
+            let _ = close_done_rx.await;
+        });
+
+        let r3 = UnixClient
+            .request(HttpRequest {
+                method: "GET".into(),
+                headers: vec![("Connection".into(), "close".into())],
+                body: None,
+                ..request(close_sock.clone(), SignedDuration::from_secs(5))
+            })
+            .await
+            .unwrap();
+        assert_eq!(r3.body, b"close");
+        let pooled_after_close = pool::conn_pool()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(&close_sock);
+        assert!(
+            !pooled_after_close,
+            "outgoing Connection: close must not pool the connection"
+        );
+        let _ = close_done_tx.send(());
+        close_srv.await.unwrap();
     }
 }

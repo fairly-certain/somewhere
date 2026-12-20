@@ -310,6 +310,13 @@ impl LogReader {
         &self,
         reference: EvidenceId,
     ) -> Result<Option<crate::evidence::Artifact>, KernelError> {
+        Self::retained_conn(&self.reader, reference)
+    }
+
+    pub(crate) fn retained_conn(
+        conn: &rusqlite::Connection,
+        reference: EvidenceId,
+    ) -> Result<Option<crate::evidence::Artifact>, KernelError> {
         struct StoredArtifactRow {
             operation: String,
             content: String,
@@ -317,8 +324,7 @@ impl LogReader {
             body: Vec<u8>,
             raw_lineage: Option<String>,
         }
-        let row: Option<StoredArtifactRow> = self
-            .reader
+        let row: Option<StoredArtifactRow> = conn
             .query_row(
                 "SELECT operation, content, retained_at, body, derived_from FROM artifacts WHERE ref = ?1",
                 [reference.to_string()],

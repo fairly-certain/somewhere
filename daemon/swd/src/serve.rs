@@ -613,7 +613,7 @@ fn compose(
         crate::readiness::Installed::under(&paths.home),
         crate::readiness::Store {
             path: paths.store.clone(),
-            gauge: crate::space::gauge(),
+            gauge: crate::space::cached_gauge(),
         },
         brokered.as_ref().map(|b| b.health.clone()),
         Some(web_proxy.clone()).filter(|p| p.serving()),

@@ -111,7 +111,7 @@ impl Daemon {
         &self,
         capabilities: Vec<CapabilityName>,
     ) -> Result<Vec<Operation>, CoreError> {
-        self.call(move |kernel, _| {
+        self.read_call(move |kernel, _| {
             let mut found: Vec<Operation> = kernel
                 .operations()
                 .filter(|op| capabilities.contains(&op.capability))
@@ -125,7 +125,7 @@ impl Daemon {
 
     /// The most recently reported wall-clock / sleep gap in this daemon epoch, if any.
     pub async fn last_clock_gap(&self) -> Result<Option<ClockGap>, CoreError> {
-        self.call(|kernel, _| kernel.last_clock_gap()).await
+        self.read_call(|kernel, _| kernel.last_clock_gap()).await
     }
 
     /// Every timestamped clock gap observed at or after `since` in this daemon epoch.
@@ -133,7 +133,7 @@ impl Daemon {
         &self,
         since: Timestamp,
     ) -> Result<Vec<RecordedClockGap>, CoreError> {
-        self.call(move |kernel, _| kernel.clock_gaps_since(since))
+        self.read_call(move |kernel, _| kernel.clock_gaps_since(since))
             .await
     }
 
@@ -212,7 +212,7 @@ impl DaemonHandle for Daemon {
                 .and_then(serde_json::Value::as_str)
                 && let Ok(eid) = reference.parse::<sw_kernel::EvidenceId>()
                 && let Ok(Ok(Some(hydrated))) = self
-                    .call(move |kernel, _| kernel.reader().and_then(|r| r.artifact(eid)))
+                    .read_call(move |kernel, _| kernel.reader().and_then(|r| r.artifact(eid)))
                     .await
             {
                 summary.arguments = hydrated;

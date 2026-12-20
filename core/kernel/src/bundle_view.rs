@@ -299,7 +299,7 @@ pub(crate) fn page(core: &Core, request: &ViewRequest) -> Result<ViewPage, Refus
             }
             Entry::Failure(failure) => format_failure_row(failure),
         };
-        let approx = sw_digest::canonical_len(&val.to_string()).unwrap_or(usize::MAX / 2);
+        let approx = crate::fold::canonical_value_len(&val);
         if !rows.is_empty() && used_bytes.saturating_add(approx) > max_bytes {
             break;
         }

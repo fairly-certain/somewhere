@@ -10,6 +10,7 @@
 
 mod composite_drive;
 mod delivery;
+mod idle;
 mod queries;
 
 use composite_drive::{CompositeStep, dispatch_planned, live_composite, reattach, step_composite};
@@ -1473,13 +1474,7 @@ impl Kernel {
         let deleted = std::mem::take(&mut core.deleted);
         match result {
             Ok(value) => {
-                // Memory drops what a compaction deleted before it takes the resnapshot, so
-                // it folds the journal the store holds (F197).
-                for (operation, seqs) in deleted {
-                    if let Some(journal) = core.journals.get_mut(&operation) {
-                        journal.retain(|e| !seqs.contains(&e.seq));
-                    }
-                }
+                idle::apply_compacted_deletes(core, deleted);
                 let committed = std::mem::take(&mut core.pending);
                 let verified = std::mem::take(&mut core.pending_verified);
                 let decisions = std::mem::take(&mut core.pending_decisions);
@@ -1523,15 +1518,7 @@ impl Kernel {
                 Ok(value)
             }
             Err(error) => {
-                core.pending.clear();
-                core.pending_verified.clear();
-                core.pending_decisions.clear();
-                core.pending_ephemeral_results.clear();
-                store.with_reader(|conn| {
-                    core.leases = LeaseTable::load(conn)?;
-                    core.buckets = Buckets::load(conn)?;
-                    Ok(())
-                })?;
+                idle::rollback_core(core, store)?;
                 match refused {
                     Some(refusal) => Err(KernelError::Refused(*refusal)),
                     None => Err(KernelError::Store(error)),
@@ -1966,6 +1953,15 @@ impl Kernel {
         // Read before the step appends the wakes, which take them out of the index.
         let overdue = self.core.wake.overdue(now);
         self.core.headroom = self.store.headroom();
+        if idle::step_definitely_idle(&self.core, now) {
+            return Ok(Step {
+                effects: Vec::new(),
+                interrupts: std::mem::take(&mut self.core.interrupts),
+                published: std::mem::take(&mut self.core.published),
+                exit: false,
+                overdue,
+            });
+        }
         let (started, handled, replan, exit) = self.transact(|core, tx| step(core, tx, now))?;
         if let crate::restore::Authority::Transferring { .. } = self.core.authority
             && crate::restore::Authority::of(&self.core) == crate::restore::Authority::Exclusive
@@ -2254,8 +2250,12 @@ impl Kernel {
             _ => crate::evidence::destination(&principal),
         };
         let stored = self
-            .reader()
-            .and_then(|r| r.retained(reference))
+            .store
+            .with_reader(|conn| {
+                crate::log::LogReader::retained_conn(conn, reference).map_err(|e| {
+                    StoreError::Statement(rusqlite::Error::ToSqlConversionFailure(Box::new(e)))
+                })
+            })
             .map_err(|e| Refusal::new(Code::Failed, reason::SW_STORE, e.to_string()))?;
         let Some(artifact) = stored else {
             return Err(unknown(format!(
@@ -3681,7 +3681,7 @@ pub(crate) fn page(
     let fold: Digest<Fold> = sw_digest::digest(&json!({"view": name, "builtin": true}).to_string())
         .map_err(|e| Refusal::new(Code::Failed, reason::SW_VIEW_UNKNOWN, e.to_string()))?;
     let cursor = cursor(core);
-    let size = |row: &Value| sw_digest::canonical_len(&row.to_string()).unwrap_or(usize::MAX / 2);
+    let size = crate::fold::canonical_value_len;
     let cut = cut(
         &rows,
         size,
@@ -3900,9 +3900,7 @@ fn packet_page(
         now,
     })?;
     let at = cursor(core);
-    let size = |row: &crate::packet::PacketRow| {
-        sw_digest::canonical_len(&row.row.to_string()).unwrap_or(usize::MAX / 2)
-    };
+    let size = |row: &crate::packet::PacketRow| crate::fold::canonical_value_len(&row.row);
     let cut = crate::fold::cut(
         &packed.rows,
         size,

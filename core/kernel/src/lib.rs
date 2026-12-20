@@ -53,6 +53,7 @@ mod composite;
 mod consumer_cursor;
 pub mod delegation;
 pub mod describe;
+mod describe_cache;
 mod entry;
 mod error;
 mod evidence_bound;

@@ -20,7 +20,6 @@ use serde_json::Value;
 use crate::bucket::{BucketKey, Exhausted};
 use crate::delegation::Acting;
 use crate::error::{Code, Refusal};
-use crate::id::DecisionId;
 use crate::kernel::Kernel;
 use crate::policy::{Effect, ModuleFacts, Question};
 use crate::principal::{CapabilityName, Delegation, Principal};
@@ -127,10 +126,8 @@ impl Kernel {
             context,
         };
         let modules = collect_policy_facts(core, decl, arguments, &question);
-        // A preview is never recorded, so its ID is the instant's alone.
-        let id = DecisionId::from_parts(now, 0);
-        let decision = crate::policy::evaluate(&question, &modules, &core.policy, id, now);
-        Ok((decision.outcome, decl.class()))
+        let outcome = crate::policy::evaluate_effect(&question, &modules, &core.policy, now);
+        Ok((outcome, decl.class()))
     }
 }
 

@@ -11,11 +11,25 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde_json::{Value, json};
 
-use super::{Mcp, Profile};
+use super::{Mcp, Message, Profile};
 use crate::context::ExplicitContext;
 use crate::views::Reader;
 
 type HandleFuture = Pin<Box<dyn Future<Output = (Option<Value>, i64)> + Send>>;
+
+/// Sends a `notifications/progress` update if `progress` is enabled and `current` changed.
+pub(super) fn forward(
+    progress: Option<(&Value, &tokio::sync::mpsc::Sender<Value>)>,
+    last: &mut Option<sw_kernel::Progress>,
+    current: Option<&sw_kernel::Progress>,
+) {
+    if let (Some((token, tx)), Some(current)) = (progress, current)
+        && last.as_ref() != Some(current)
+    {
+        *last = Some(current.clone());
+        let _ = tx.try_send(notification(token, current));
+    }
+}
 
 /// Formats a `sw_kernel::Progress` update as an MCP `notifications/progress` JSON-RPC notification.
 pub(super) fn notification(token: &Value, progress: &sw_kernel::Progress) -> Value {
@@ -51,11 +65,12 @@ fn sse_message(value: &Value) -> Bytes {
 }
 
 /// Whether `POST /v1/mcp` should stream `notifications/progress` over SSE for this request.
-pub(super) fn wants_stream(headers: &HeaderMap, parsed: &Value) -> bool {
+pub(super) fn wants_stream(headers: &HeaderMap, message: &Message) -> bool {
     accepts_sse(headers)
-        && parsed.get("method").and_then(Value::as_str) == Some("tools/call")
-        && parsed
-            .pointer("/params/_meta/progressToken")
+        && message.method == "tools/call"
+        && message
+            .params
+            .pointer("/_meta/progressToken")
             .is_some_and(|t| t.is_string() || t.is_number())
 }
 
@@ -98,12 +113,18 @@ pub(super) fn stream_response(
     reader: Reader,
     profile: Profile,
     explicit_context: ExplicitContext,
-    body: Bytes,
+    message: Message,
 ) -> Response {
     let (tx, rx) = tokio::sync::mpsc::channel(64);
     let handle = Box::pin(async move {
-        mcp.handle_with_explicit_context(reader, profile, explicit_context, &body, Some(tx))
-            .await
+        mcp.handle_message_with_explicit_context(
+            reader,
+            profile,
+            explicit_context,
+            message,
+            Some(tx),
+        )
+        .await
     });
     let stream = futures_util::stream::unfold(
         SseCall {
