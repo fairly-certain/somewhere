@@ -36,10 +36,8 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version-file: clients/cli/go.mod
-          cache-dependency-path: |
-            clients/cli/go.sum
-            runtime/go.sum
-            tools/go.sum
+          # Kept disabled here: this repo is public while somewhere-net is private, and
+          # setup-go caches GOMODCACHE and GOCACHE into the base-branch cache readable by PRs.
           cache: false
       - name: Download pinned private Go module
         env:
@@ -60,6 +58,8 @@ jobs:
             tools/**/testdata/fuzz/**
           if-no-files-found: ignore
 
+  # Uses floating nightly + libFuzzer sanitizer instrumentation (cargo +nightly fuzz), so
+  # mr-boxington (mbx) caching is intentionally skipped here.
   rust-fuzz:
     if: github.event_name == 'schedule' || !inputs.mutants
     runs-on: blacksmith-8vcpu-ubuntu-2404
@@ -100,8 +100,19 @@ jobs:
           persist-credentials: false
       # Pinned by commit: zizmor requires it for actions outside actions/*.
       - uses: dtolnay/rust-toolchain@d5e4d57b030548f435d0befec15ff413a2c60eff # 1.100.0
+      - uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
         with:
-          toolchain: "1.100.0"
+          version: "2.4.0"
+          cache-key-suffix: mutants
+          save-on-workflow-dispatch: ${{ github.ref == 'refs/heads/main' }}
+      - name: Enable mbx Cargo shim
+        shell: bash
+        run: |
+          set -euo pipefail
+          mbx setup
+          shim_dir="${XDG_DATA_HOME:-${HOME}/.local/share}/mbx/bin"
+          test -x "${shim_dir}/cargo"
+          echo "${shim_dir}" >> "${GITHUB_PATH}"
       - uses: actions/setup-go@v7
         with:
           go-version-file: clients/cli/go.mod
@@ -109,7 +120,8 @@ jobs:
             clients/cli/go.sum
             runtime/go.sum
             tools/go.sum
-          cache: false
+          # Read-only mutants job; never downloads somewhere-net.
+          cache: true
       - run: cargo install --locked cargo-nextest --version 0.9.152
       - name: Mutants of sw-kernel
         run: make mutants-kernel MUTANTS_JOBS=2 MUTANTS_JOBSERVER_TASKS=4
