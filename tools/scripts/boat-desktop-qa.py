@@ -29,6 +29,7 @@ import time
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
+from urllib.parse import SplitResult, urlsplit
 
 DEFAULT_CUA_DRIVER_VERSION = "0.76.8"
 DEFAULT_RUST_TOOLCHAIN = "1.100.0"
@@ -38,11 +39,24 @@ MBX_SHA256 = {
     "aarch64": "4bbe93b9b5692f461a262c4559d3b3a7458593b125e8f15521793983bb4849f6",
 }
 VALID_MBX_REMOTE_MODES = ("read-write", "read-only")
-MBX_SECRET_ENV_VARS = (
+LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+S3_CACHE_CREDENTIAL_MAP = (
+    ("MBX_REMOTE_S3_ACCESS_KEY_ID", "AWS_ACCESS_KEY_ID"),
+    ("MBX_REMOTE_S3_SECRET_ACCESS_KEY", "AWS_SECRET_ACCESS_KEY"),
+    ("MBX_REMOTE_S3_SESSION_TOKEN", "AWS_SESSION_TOKEN"),
+)
+QA_REMOTE_ENV_FILENAME = "boat-qa-remote.env"
+STALE_MBX_ENV_VARS = (
+    "MBX_REMOTE_URL",
+    "MBX_REMOTE_NAMESPACE",
+    "MBX_REMOTE_MODE",
+    "MBX_REMOTE_TRUST_WRITES",
+    "MBX_REMOTE_S3_ENDPOINT",
+    "MBX_REMOTE_S3_REGION",
+    "MBX_REMOTE_TOKEN",
     "AWS_ACCESS_KEY_ID",
     "AWS_SECRET_ACCESS_KEY",
     "AWS_SESSION_TOKEN",
-    "MBX_REMOTE_TOKEN",
 )
 DEFAULT_CONTEXT = "default"
 DEFAULT_INSTANCE = "boat"
@@ -348,6 +362,34 @@ def _validate_env_value(name: str, value: str) -> str:
     return value
 
 
+def _env_truthy(value: str) -> bool:
+    return value.strip().lower() in ("true", "1")
+
+
+def _parse_validated_url(name: str, value: str, *, allow_s3: bool) -> SplitResult:
+    _validate_env_value(name, value)
+    parsed = urlsplit(value)
+    scheme = parsed.scheme.lower()
+    allowed_schemes = ("s3", "https", "http") if allow_s3 else ("https", "http")
+    if scheme not in allowed_schemes:
+        raise SystemExit(
+            f"ERROR: {name} scheme must be one of {', '.join(allowed_schemes)} (got {parsed.scheme!r})"
+        )
+    if not parsed.hostname:
+        raise SystemExit(f"ERROR: {name} must include a host")
+    if scheme == "http" and parsed.hostname.lower() not in LOOPBACK_HOSTS:
+        raise SystemExit(
+            f"ERROR: {name} allows http:// only for loopback hosts ({', '.join(sorted(LOOPBACK_HOSTS))})"
+        )
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        raise SystemExit(f"ERROR: {name} must not include embedded credentials (userinfo)")
+    if parsed.query or "?" in value:
+        raise SystemExit(f"ERROR: {name} must not include a query string")
+    if parsed.fragment or "#" in value:
+        raise SystemExit(f"ERROR: {name} must not include a fragment")
+    return parsed
+
+
 def mbx_enabled(*, no_mbx: bool = False, host_env: Mapping[str, str] | None = None) -> bool:
     if no_mbx:
         return False
@@ -374,13 +416,29 @@ def resolve_mbx_remote_config(
         value = raw if raw is not None else env.get(env_name, "")
         if value:
             cfg[env_name] = _validate_env_value(env_name, value)
-    if "MBX_REMOTE_MODE" in cfg and cfg["MBX_REMOTE_MODE"] not in VALID_MBX_REMOTE_MODES:
-        raise SystemExit(
-            f"ERROR: MBX_REMOTE_MODE must be one of {', '.join(VALID_MBX_REMOTE_MODES)} "
-            f"(got {cfg['MBX_REMOTE_MODE']!r})"
-        )
     if "MBX_REMOTE_URL" in cfg and not cfg["MBX_REMOTE_URL"].strip():
         del cfg["MBX_REMOTE_URL"]
+    if "MBX_REMOTE_URL" in cfg:
+        _parse_validated_url("MBX_REMOTE_URL", cfg["MBX_REMOTE_URL"], allow_s3=True)
+    if "MBX_REMOTE_S3_ENDPOINT" in cfg:
+        _parse_validated_url("MBX_REMOTE_S3_ENDPOINT", cfg["MBX_REMOTE_S3_ENDPOINT"], allow_s3=False)
+
+    mode = cfg.get("MBX_REMOTE_MODE") or "read-only"
+    if mode not in VALID_MBX_REMOTE_MODES:
+        raise SystemExit(
+            f"ERROR: MBX_REMOTE_MODE must be one of {', '.join(VALID_MBX_REMOTE_MODES)} "
+            f"(got {mode!r})"
+        )
+    if "MBX_REMOTE_URL" in cfg or "MBX_REMOTE_MODE" in cfg:
+        cfg["MBX_REMOTE_MODE"] = mode
+
+    trust_writes = bool(getattr(args, "mbx_remote_trust_writes", False)) or _env_truthy(
+        env.get("MBX_REMOTE_TRUST_WRITES", "")
+    )
+    if trust_writes and mode == "read-only":
+        raise SystemExit("ERROR: MBX_REMOTE_TRUST_WRITES requires MBX_REMOTE_MODE=read-write")
+    if trust_writes and mode == "read-write":
+        cfg["MBX_REMOTE_TRUST_WRITES"] = "true"
     return cfg
 
 
@@ -388,19 +446,24 @@ def render_mbx_remote_env(
     config: Mapping[str, str],
     *,
     host_env: Mapping[str, str] | None = None,
+    forward_aws_env: bool = False,
 ) -> str:
     env = os.environ if host_env is None else host_env
     url = config.get("MBX_REMOTE_URL", "")
     if not url or not url.strip():
         return ""
-    _validate_env_value("MBX_REMOTE_URL", url)
+    parsed_url = _parse_validated_url("MBX_REMOTE_URL", url, allow_s3=True)
+    scheme = parsed_url.scheme.lower()
 
-    mode = config.get("MBX_REMOTE_MODE") or "read-write"
+    mode = config.get("MBX_REMOTE_MODE") or "read-only"
     _validate_env_value("MBX_REMOTE_MODE", mode)
     if mode not in VALID_MBX_REMOTE_MODES:
         raise SystemExit(
             f"ERROR: MBX_REMOTE_MODE must be one of {', '.join(VALID_MBX_REMOTE_MODES)} (got {mode!r})"
         )
+    trust_writes = _env_truthy(config.get("MBX_REMOTE_TRUST_WRITES", ""))
+    if trust_writes and mode == "read-only":
+        raise SystemExit("ERROR: MBX_REMOTE_TRUST_WRITES requires MBX_REMOTE_MODE=read-write")
 
     lines = [
         "# Managed by boat-desktop-qa.py (0600)",
@@ -409,23 +472,46 @@ def render_mbx_remote_env(
     ]
     namespace = config.get("MBX_REMOTE_NAMESPACE", "")
     if namespace:
-        lines.append(f"export MBX_REMOTE_NAMESPACE={shlex.quote(_validate_env_value('MBX_REMOTE_NAMESPACE', namespace))}")
+        lines.append(
+            f"export MBX_REMOTE_NAMESPACE={shlex.quote(_validate_env_value('MBX_REMOTE_NAMESPACE', namespace))}"
+        )
     lines.append(f"export MBX_REMOTE_MODE={shlex.quote(mode)}")
+    if trust_writes and mode == "read-write":
+        lines.append("export MBX_REMOTE_TRUST_WRITES=true")
 
     s3_endpoint = config.get("MBX_REMOTE_S3_ENDPOINT", "")
+    parsed_endpoint: SplitResult | None = None
     if s3_endpoint:
-        lines.append(f"export MBX_REMOTE_S3_ENDPOINT={shlex.quote(_validate_env_value('MBX_REMOTE_S3_ENDPOINT', s3_endpoint))}")
+        parsed_endpoint = _parse_validated_url("MBX_REMOTE_S3_ENDPOINT", s3_endpoint, allow_s3=False)
+        lines.append(f"export MBX_REMOTE_S3_ENDPOINT={shlex.quote(s3_endpoint)}")
 
+    is_r2_endpoint = bool(
+        parsed_endpoint is not None
+        and (parsed_endpoint.hostname or "").lower().endswith(".r2.cloudflarestorage.com")
+    )
     s3_region = config.get("MBX_REMOTE_S3_REGION", "")
-    if not s3_region and (s3_endpoint or url.startswith("s3://")):
+    if not s3_region and is_r2_endpoint:
         s3_region = "auto"
     if s3_region:
-        lines.append(f"export MBX_REMOTE_S3_REGION={shlex.quote(_validate_env_value('MBX_REMOTE_S3_REGION', s3_region))}")
+        lines.append(
+            f"export MBX_REMOTE_S3_REGION={shlex.quote(_validate_env_value('MBX_REMOTE_S3_REGION', s3_region))}"
+        )
 
-    for secret_var in MBX_SECRET_ENV_VARS:
-        secret_val = env.get(secret_var, "")
-        if secret_val:
-            lines.append(f"export {secret_var}={shlex.quote(_validate_env_value(secret_var, secret_val))}")
+    if scheme == "s3":
+        for src_var, dst_var in S3_CACHE_CREDENTIAL_MAP:
+            explicit_val = env.get(src_var, "")
+            if explicit_val:
+                lines.append(f"export {dst_var}={shlex.quote(_validate_env_value(src_var, explicit_val))}")
+            elif forward_aws_env:
+                ambient_val = env.get(dst_var, "")
+                if ambient_val:
+                    lines.append(f"export {dst_var}={shlex.quote(_validate_env_value(dst_var, ambient_val))}")
+    else:
+        mbx_token = env.get("MBX_REMOTE_TOKEN", "")
+        if mbx_token:
+            lines.append(
+                f"export MBX_REMOTE_TOKEN={shlex.quote(_validate_env_value('MBX_REMOTE_TOKEN', mbx_token))}"
+            )
     return "\n".join(lines) + "\n"
 
 
@@ -439,6 +525,7 @@ def build_up_script(
     features: str | None = None,
     use_mbx: bool = True,
     mbx_remote_namespace_override: str | None = None,
+    has_remote_env: bool = False,
 ) -> str:
     if mbx_remote_namespace_override:
         _validate_env_value("MBX_REMOTE_NAMESPACE", mbx_remote_namespace_override)
@@ -446,36 +533,52 @@ def build_up_script(
     lines = [
         "set -euo pipefail",
         "export AWS_EC2_METADATA_DISABLED=true",
-        'command -v cargo >/dev/null 2>&1 || [ -x /usr/local/cargo/bin/cargo ] || [ -x "$HOME/.cargo/bin/cargo" ] || { echo "ERROR: cargo not found in guest image" >&2; exit 1; }',
-        "sudo apt-get update -qq",
-        (
-            "sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "
-            "xvfb xauth at-spi2-core zenity openbox xdotool "
-            "libpipewire-0.3-dev libxkbcommon-dev libwayland-dev libx11-dev libfontconfig1-dev "
-            "libvulkan1 mesa-vulkan-drivers libx11-6 libx11-xcb1 libxcb1 libxcursor1 libxi6 libxrandr2 "
-            "libxkbcommon0 libxkbcommon-x11-0 libfontconfig1"
-        ),
-        (
-            'if [ ! -f /usr/share/vulkan/icd.d/lvp_icd.json ] && '
-            '! ls /usr/share/vulkan/icd.d/*lvp*.json >/dev/null 2>&1; then '
-            'echo "ERROR: Vulkan lavapipe ICD not found under /usr/share/vulkan/icd.d/" >&2; '
-            "exit 1; fi"
-        ),
-        'mkdir -p "$HOME/cua-qa/bin" "$HOME/cua-qa/home" "$HOME/.local/bin"',
-        (
-            f'DO_NOT_TRACK=1 CUA_TELEMETRY_ENABLED=false '
-            f'CUA_DRIVER_RS_HOME="$HOME/cua-qa/home" '
-            f'CUA_DRIVER_RS_VERSION={shlex.quote(cua_version)} '
-            f'/bin/bash -c "$(curl -fsSL https://cua.ai/driver/install.sh)" cua-driver-install '
-            f'--bin-dir "$HOME/cua-qa/bin" --no-modify-path --no-connect --no-test'
-        ),
-        (
-            'DO_NOT_TRACK=1 CUA_TELEMETRY_ENABLED=false '
-            'CUA_DRIVER_RS_HOME="$HOME/cua-qa/home" '
-            '"$HOME/cua-qa/bin/cua-driver" telemetry disable >/dev/null 2>&1 || true'
-        ),
-        'rm -rf "$HOME/.cua-driver"',
+        f'qa_remote_env="${{XDG_CONFIG_HOME:-$HOME/.config}}/mbx/{QA_REMOTE_ENV_FILENAME}"',
+        "trap 'rm -f \"$qa_remote_env\"' EXIT",
     ]
+    if not use_mbx:
+        lines.append("export MBX_DISABLE=1")
+    if not (use_mbx and has_remote_env):
+        lines.extend(
+            [
+                'rm -f "$qa_remote_env"',
+                f"unset {' '.join(STALE_MBX_ENV_VARS)}",
+            ]
+        )
+    lines.extend(
+        [
+            'export PATH="/usr/local/cargo/bin:$HOME/.cargo/bin:$PATH"',
+            'command -v cargo >/dev/null 2>&1 || { echo "ERROR: cargo not found in guest image" >&2; exit 1; }',
+            "sudo apt-get update -qq",
+            (
+                "sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "
+                "xvfb xauth at-spi2-core zenity openbox xdotool "
+                "libpipewire-0.3-dev libxkbcommon-dev libwayland-dev libx11-dev libfontconfig1-dev "
+                "libvulkan1 mesa-vulkan-drivers libx11-6 libx11-xcb1 libxcb1 libxcursor1 libxi6 libxrandr2 "
+                "libxkbcommon0 libxkbcommon-x11-0 libfontconfig1"
+            ),
+            (
+                'if [ ! -f /usr/share/vulkan/icd.d/lvp_icd.json ] && '
+                '! ls /usr/share/vulkan/icd.d/*lvp*.json >/dev/null 2>&1; then '
+                'echo "ERROR: Vulkan lavapipe ICD not found under /usr/share/vulkan/icd.d/" >&2; '
+                "exit 1; fi"
+            ),
+            'mkdir -p "$HOME/cua-qa/bin" "$HOME/cua-qa/home" "$HOME/.local/bin"',
+            (
+                f'DO_NOT_TRACK=1 CUA_TELEMETRY_ENABLED=false '
+                f'CUA_DRIVER_RS_HOME="$HOME/cua-qa/home" '
+                f'CUA_DRIVER_RS_VERSION={shlex.quote(cua_version)} '
+                f'/bin/bash -c "$(curl -fsSL https://cua.ai/driver/install.sh)" cua-driver-install '
+                f'--bin-dir "$HOME/cua-qa/bin" --no-modify-path --no-connect --no-test'
+            ),
+            (
+                'DO_NOT_TRACK=1 CUA_TELEMETRY_ENABLED=false '
+                'CUA_DRIVER_RS_HOME="$HOME/cua-qa/home" '
+                '"$HOME/cua-qa/bin/cua-driver" telemetry disable >/dev/null 2>&1 || true'
+            ),
+            'rm -rf "$HOME/.cua-driver"',
+        ]
+    )
 
     if use_mbx:
         lines.extend(
@@ -540,19 +643,18 @@ def build_up_script(
             ]
         )
         if use_mbx:
-            lines.extend(
-                [
-                    '  if [ "${MBX_DISABLE:-0}" != "1" ]; then',
-                    '    _mbx_remote_env="${XDG_CONFIG_HOME:-$HOME/.config}/mbx/remote.env"',
-                    '    if [ -f "$_mbx_remote_env" ]; then',
-                    '      case "$-" in',
-                    '        *x*) set +x; . "$_mbx_remote_env"; set -x ;;',
-                    '        *) . "$_mbx_remote_env" ;;',
-                    '      esac',
-                    '    fi',
-                    '    unset _mbx_remote_env',
-                ]
-            )
+            lines.append('  if [ "${MBX_DISABLE:-0}" != "1" ]; then')
+            if has_remote_env:
+                lines.extend(
+                    [
+                        '    if [ -f "$qa_remote_env" ]; then',
+                        '      case "$-" in',
+                        '        *x*) set +x; . "$qa_remote_env"; set -x ;;',
+                        '        *) . "$qa_remote_env" ;;',
+                        '      esac',
+                        '    fi',
+                    ]
+                )
             if mbx_remote_namespace_override:
                 lines.append(f'    export MBX_REMOTE_NAMESPACE={shlex.quote(mbx_remote_namespace_override)}')
             else:
@@ -763,6 +865,7 @@ def provision_machine(
     remote_home: str | None = None,
     use_mbx: bool = True,
     mbx_remote_config: Mapping[str, str] | None = None,
+    forward_aws_env: bool = False,
 ) -> str:
     if local_src and len(apps) != 1:
         raise SystemExit("--local-src requires a single --app target")
@@ -797,10 +900,14 @@ def provision_machine(
             )
             swd_uploaded = True
 
+    has_remote_env = False
     namespace_override: str | None = None
     if use_mbx and mbx_remote_config:
         namespace_override = mbx_remote_config.get("MBX_REMOTE_NAMESPACE") or None
-        remote_env_text = render_mbx_remote_env(mbx_remote_config)
+        remote_env_text = render_mbx_remote_env(
+            mbx_remote_config,
+            forward_aws_env=forward_aws_env,
+        )
         if remote_env_text:
             mbx_cfg_dir = f"{home}/.config/mbx"
             run_cmd(
@@ -808,10 +915,11 @@ def provision_machine(
                 context=context,
             )
             run_cmd(
-                ["sw", "fs", "write", ref, f"{mbx_cfg_dir}/remote.env", "--mode", "0600"],
+                ["sw", "fs", "write", ref, f"{mbx_cfg_dir}/{QA_REMOTE_ENV_FILENAME}", "--mode", "0600"],
                 context=context,
                 input_text=remote_env_text,
             )
+            has_remote_env = True
 
     setup_script = build_up_script(
         apps=apps,
@@ -823,6 +931,7 @@ def provision_machine(
         features=features,
         use_mbx=use_mbx,
         mbx_remote_namespace_override=namespace_override,
+        has_remote_env=has_remote_env,
     )
     run_cmd(["sw", "fs", "run", ref, "--", "bash", "-c", setup_script], context=context)
     run_cmd(
@@ -858,6 +967,7 @@ def cmd_up(args: argparse.Namespace) -> int:
         features=getattr(args, "features", None),
         use_mbx=use_mbx,
         mbx_remote_config=mbx_remote_config,
+        forward_aws_env=bool(getattr(args, "mbx_forward_aws_env", False)),
     )
     print(f"READY {ref} apps={','.join(apps)}")
     return 0
@@ -999,6 +1109,7 @@ def cmd_smoke(args: argparse.Namespace) -> int:
             features=features,
             use_mbx=use_mbx,
             mbx_remote_config=mbx_remote_config,
+            forward_aws_env=bool(getattr(args, "mbx_forward_aws_env", False)),
         )
 
         run_args = argparse.Namespace(
@@ -1118,7 +1229,12 @@ def _add_mbx_args(subparser: argparse.ArgumentParser) -> None:
     )
     subparser.add_argument(
         "--mbx-remote-mode",
-        help="Remote mbx cache mode: read-write or read-only (defaults to MBX_REMOTE_MODE)",
+        help="Remote mbx cache mode: read-only (default) or read-write (defaults to MBX_REMOTE_MODE)",
+    )
+    subparser.add_argument(
+        "--mbx-remote-trust-writes",
+        action="store_true",
+        help="Allow local (non-CI) shells to write to the remote mbx cache (requires read-write mode)",
     )
     subparser.add_argument(
         "--mbx-remote-s3-endpoint",
@@ -1126,7 +1242,12 @@ def _add_mbx_args(subparser: argparse.ArgumentParser) -> None:
     )
     subparser.add_argument(
         "--mbx-remote-s3-region",
-        help="S3 region for remote mbx cache (defaults to MBX_REMOTE_S3_REGION or auto for S3/R2)",
+        help="S3 region for remote mbx cache (defaults to MBX_REMOTE_S3_REGION or auto for Cloudflare R2)",
+    )
+    subparser.add_argument(
+        "--mbx-forward-aws-env",
+        action="store_true",
+        help="For s3:// URLs, fall back to ambient AWS_* env vars when MBX_REMOTE_S3_* vars are unset",
     )
 
 

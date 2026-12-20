@@ -162,12 +162,35 @@ class BoatDesktopQaTests(unittest.TestCase):
         self.assertIn("4bbe93b9b5692f461a262c4559d3b3a7458593b125e8f15521793983bb4849f6", script)
         self.assertIn('"$MBX_BIN" setup', script)
         self.assertIn('export PATH="${XDG_DATA_HOME:-$HOME/.local/share}/mbx/bin:$PATH"', script)
-        self.assertIn('_mbx_remote_env="${XDG_CONFIG_HOME:-$HOME/.config}/mbx/remote.env"', script)
-        self.assertIn('set +x; . "$_mbx_remote_env"; set -x', script)
+        self.assertIn('export PATH="/usr/local/cargo/bin:$HOME/.cargo/bin:$PATH"', script)
+        self.assertLess(
+            script.index('export PATH="/usr/local/cargo/bin:$HOME/.cargo/bin:$PATH"'),
+            script.index("command -v cargo"),
+        )
+        self.assertLess(
+            script.index('export PATH="/usr/local/cargo/bin:$HOME/.cargo/bin:$PATH"'),
+            script.index('"$MBX_BIN" setup'),
+        )
+        self.assertIn('qa_remote_env="${XDG_CONFIG_HOME:-$HOME/.config}/mbx/boat-qa-remote.env"', script)
+        self.assertIn('trap \'rm -f "$qa_remote_env"\' EXIT', script)
+        self.assertNotIn("mbx/remote.env", script)
         self.assertIn('if [ "${MBX_DISABLE:-0}" != "1" ]; then', script)
         # Ensure we invoke cargo through PATH (mbx shim) rather than hardcoding /usr/local/cargo/bin/cargo
         self.assertNotIn("/usr/local/cargo/bin/cargo build", script)
         proc = subprocess.run(["bash", "-n"], input=script, text=True, capture_output=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+        script_with_env = self.mod.build_up_script(
+            apps=["somewhere-desktop"],
+            cua_version="0.76.8",
+            install_swd=False,
+            from_local=False,
+            has_remote_env=True,
+        )
+        self.assertIn('trap \'rm -f "$qa_remote_env"\' EXIT', script_with_env)
+        self.assertIn('set +x; . "$qa_remote_env"; set -x', script_with_env)
+        self.assertNotIn("unset MBX_REMOTE_URL", script_with_env)
+        proc = subprocess.run(["bash", "-n"], input=script_with_env, text=True, capture_output=True)
         self.assertEqual(proc.returncode, 0, proc.stderr)
 
     def test_up_script_no_mbx_omits_install_and_remote_env(self) -> None:
@@ -179,8 +202,18 @@ class BoatDesktopQaTests(unittest.TestCase):
             use_mbx=False,
         )
         self.assertIn("export AWS_EC2_METADATA_DISABLED=true", script)
+        self.assertIn("export MBX_DISABLE=1", script)
+        self.assertIn('trap \'rm -f "$qa_remote_env"\' EXIT', script)
+        self.assertIn('rm -f "$qa_remote_env"', script)
+        self.assertIn("unset MBX_REMOTE_URL", script)
+        self.assertIn('export PATH="/usr/local/cargo/bin:$HOME/.cargo/bin:$PATH"', script)
+        self.assertLess(
+            script.index('export PATH="/usr/local/cargo/bin:$HOME/.cargo/bin:$PATH"'),
+            script.index("command -v cargo"),
+        )
         self.assertNotIn("mr-boxington", script)
         self.assertNotIn("mbx setup", script)
+        self.assertNotIn('set +x; . "$qa_remote_env"; set -x', script)
         self.assertNotIn("mbx/remote.env", script)
         self.assertNotIn("mbx/bin", script)
         proc = subprocess.run(["bash", "-n"], input=script, text=True, capture_output=True)
@@ -217,12 +250,14 @@ class BoatDesktopQaTests(unittest.TestCase):
         secret_access = "super-secret-access-value-456"
         secret_token = "session-tok-789"
         mbx_token = "mbx-tok-000"
+        ambient_aws_key = "AMBIENT-AWS-KEY-SHOULD-NOT-LEAK"
         host_env = {
             "MBX_REMOTE_URL": "s3://mbx-bucket/cache",
             "MBX_REMOTE_S3_ENDPOINT": "https://acct.r2.cloudflarestorage.com",
-            "AWS_ACCESS_KEY_ID": secret_key_id,
-            "AWS_SECRET_ACCESS_KEY": secret_access,
-            "AWS_SESSION_TOKEN": secret_token,
+            "MBX_REMOTE_S3_ACCESS_KEY_ID": secret_key_id,
+            "MBX_REMOTE_S3_SECRET_ACCESS_KEY": secret_access,
+            "MBX_REMOTE_S3_SESSION_TOKEN": secret_token,
+            "AWS_ACCESS_KEY_ID": ambient_aws_key,
             "MBX_REMOTE_TOKEN": mbx_token,
         }
         with (
@@ -238,19 +273,22 @@ class BoatDesktopQaTests(unittest.TestCase):
         self.assertEqual(rc, 0)
         out = buf.getvalue()
 
-        # Find the remote.env write call
+        # Find the harness-managed boat-qa-remote.env write call (never user-managed remote.env)
         remote_env_idx = None
         for idx, cmd in enumerate(runner.calls):
-            if cmd[:3] == ["sw", "fs", "write"] and cmd[4] == "/home/user/.config/mbx/remote.env":
+            if cmd[:3] == ["sw", "fs", "write"] and cmd[4] == "/home/user/.config/mbx/boat-qa-remote.env":
                 remote_env_idx = idx
                 break
-        self.assertIsNotNone(remote_env_idx, f"expected remote.env write in {runner.calls}")
+        self.assertIsNotNone(remote_env_idx, f"expected boat-qa-remote.env write in {runner.calls}")
         assert remote_env_idx is not None
+        self.assertFalse(
+            any(c[:3] == ["sw", "fs", "write"] and c[4].endswith("/remote.env") for c in runner.calls)
+        )
         write_cmd = runner.calls[remote_env_idx]
         self.assertIn("--mode", write_cmd)
         self.assertEqual(write_cmd[write_cmd.index("--mode") + 1], "0600")
 
-        # Directory created with 0700 before writing remote.env
+        # Directory created with 0700 before writing boat-qa-remote.env
         mkdir_calls = [
             c
             for c in runner.calls[:remote_env_idx]
@@ -264,26 +302,249 @@ class BoatDesktopQaTests(unittest.TestCase):
         assert remote_env_text is not None
         self.assertIn("export AWS_EC2_METADATA_DISABLED='true'", remote_env_text)
         self.assertIn("export MBX_REMOTE_URL=s3://mbx-bucket/cache", remote_env_text)
-        self.assertIn("export MBX_REMOTE_MODE=read-write", remote_env_text)
+        self.assertIn("export MBX_REMOTE_MODE=read-only", remote_env_text)
+        self.assertNotIn("MBX_REMOTE_TRUST_WRITES", remote_env_text)
         self.assertIn("export MBX_REMOTE_S3_ENDPOINT=https://acct.r2.cloudflarestorage.com", remote_env_text)
         self.assertIn("export MBX_REMOTE_S3_REGION=auto", remote_env_text)
-        # Namespace must NOT be baked into remote.env when unset so --app both uses per-app defaults
+        # Namespace must NOT be baked into boat-qa-remote.env when unset so --app both uses per-app defaults
         self.assertNotIn("MBX_REMOTE_NAMESPACE", remote_env_text)
         self.assertIn(f"export AWS_ACCESS_KEY_ID={secret_key_id}", remote_env_text)
         self.assertIn(f"export AWS_SECRET_ACCESS_KEY={secret_access}", remote_env_text)
         self.assertIn(f"export AWS_SESSION_TOKEN={secret_token}", remote_env_text)
-        self.assertIn(f"export MBX_REMOTE_TOKEN={mbx_token}", remote_env_text)
+        # Ambient AWS_ACCESS_KEY_ID and MBX_REMOTE_TOKEN must not leak
+        self.assertNotIn(ambient_aws_key, remote_env_text)
+        self.assertNotIn("MBX_REMOTE_TOKEN", remote_env_text)
+        self.assertNotIn(mbx_token, remote_env_text)
 
         # Ensure NONE of the secrets appear anywhere in subprocess argv or stdout
         all_argv = "\n".join(" ".join(c) for c in runner.calls)
-        for secret in (secret_key_id, secret_access, secret_token, mbx_token):
+        for secret in (secret_key_id, secret_access, secret_token, mbx_token, ambient_aws_key):
             self.assertNotIn(secret, all_argv)
             self.assertNotIn(secret, out)
+
+    def test_consecutive_provision_reuse_cleans_up_withdrawn_config_and_no_mbx(self) -> None:
+        runner = FakeRunner(remote_home="/home/user")
+        with mock.patch.object(self.mod.subprocess, "run", side_effect=runner):
+            # 1. Initial up with remote URL
+            self.mod.provision_machine(
+                ref="boat/qa-reuse",
+                apps=["somewhere-desktop"],
+                cua_version="0.76.8",
+                install_swd=False,
+                swd_bin=None,
+                local_src=None,
+                rust_toolchain="1.100.0",
+                context="default",
+                use_mbx=True,
+                mbx_remote_config={"MBX_REMOTE_URL": "https://cache.example.com/mbx"},
+            )
+            # 2. Reuse with withdrawn remote URL
+            self.mod.provision_machine(
+                ref="boat/qa-reuse",
+                apps=["somewhere-desktop"],
+                cua_version="0.76.8",
+                install_swd=False,
+                swd_bin=None,
+                local_src=None,
+                rust_toolchain="1.100.0",
+                context="default",
+                use_mbx=True,
+                mbx_remote_config={},
+            )
+            # 3. Reuse with --no-mbx
+            self.mod.provision_machine(
+                ref="boat/qa-reuse",
+                apps=["somewhere-desktop"],
+                cua_version="0.76.8",
+                install_swd=False,
+                swd_bin=None,
+                local_src=None,
+                rust_toolchain="1.100.0",
+                context="default",
+                use_mbx=False,
+                mbx_remote_config={"MBX_REMOTE_URL": "https://cache.example.com/mbx"},
+            )
+
+        writes = [
+            c for c in runner.calls if c[:3] == ["sw", "fs", "write"] and c[4].endswith("/boat-qa-remote.env")
+        ]
+        self.assertEqual(len(writes), 1)
+        provisions = [c for c in runner.calls_of("provision") if "set -euo pipefail" in c[-1]]
+        self.assertEqual(len(provisions), 3)
+        first_script, second_script, third_script = (p[-1] for p in provisions)
+
+        # First run sources boat-qa-remote.env and traps EXIT cleanup
+        self.assertIn('trap \'rm -f "$qa_remote_env"\' EXIT', first_script)
+        self.assertIn('set +x; . "$qa_remote_env"; set -x', first_script)
+        self.assertNotIn("export MBX_DISABLE=1", first_script)
+
+        # Second run (withdrawn URL) immediately deletes file and unsets stale vars
+        self.assertIn('trap \'rm -f "$qa_remote_env"\' EXIT', second_script)
+        self.assertIn('rm -f "$qa_remote_env"', second_script)
+        self.assertIn("unset MBX_REMOTE_URL", second_script)
+        self.assertNotIn('set +x; . "$qa_remote_env"; set -x', second_script)
+
+        # Third run (--no-mbx) also disables mbx explicitly, deletes file, and unsets stale vars
+        self.assertIn("export MBX_DISABLE=1", third_script)
+        self.assertIn('rm -f "$qa_remote_env"', third_script)
+        self.assertIn("unset MBX_REMOTE_URL", third_script)
+        self.assertNotIn('set +x; . "$qa_remote_env"; set -x', third_script)
+
+    def test_scheme_scoped_credentials_and_r2_region_defaults(self) -> None:
+        # https:// must NEVER forward AWS_* or MBX_REMOTE_S3_* (even with forward_aws_env=True)
+        https_env = self.mod.render_mbx_remote_env(
+            {"MBX_REMOTE_URL": "https://cache.example.com/mbx"},
+            host_env={
+                "AWS_ACCESS_KEY_ID": "aws-key",
+                "AWS_SECRET_ACCESS_KEY": "aws-secret",
+                "AWS_SESSION_TOKEN": "aws-session",
+                "MBX_REMOTE_S3_ACCESS_KEY_ID": "s3-key",
+                "MBX_REMOTE_S3_SECRET_ACCESS_KEY": "s3-secret",
+                "MBX_REMOTE_TOKEN": "http-tok",
+            },
+            forward_aws_env=True,
+        )
+        self.assertIn("export MBX_REMOTE_MODE=read-only", https_env)
+        self.assertIn("export MBX_REMOTE_TOKEN=http-tok", https_env)
+        self.assertNotIn("AWS_ACCESS_KEY_ID", https_env)
+        self.assertNotIn("AWS_SECRET_ACCESS_KEY", https_env)
+        self.assertNotIn("AWS_SESSION_TOKEN", https_env)
+        self.assertNotIn("aws-key", https_env)
+        self.assertNotIn("s3-key", https_env)
+
+        # s3:// with ambient AWS_* does NOT forward them unless forward_aws_env=True
+        s3_no_forward = self.mod.render_mbx_remote_env(
+            {"MBX_REMOTE_URL": "s3://aws-bucket/prefix"},
+            host_env={
+                "AWS_ACCESS_KEY_ID": "ambient-key",
+                "AWS_SECRET_ACCESS_KEY": "ambient-secret",
+                "MBX_REMOTE_TOKEN": "http-tok",
+            },
+            forward_aws_env=False,
+        )
+        self.assertNotIn("AWS_ACCESS_KEY_ID", s3_no_forward)
+        self.assertNotIn("AWS_SECRET_ACCESS_KEY", s3_no_forward)
+        self.assertNotIn("MBX_REMOTE_TOKEN", s3_no_forward)
+        self.assertNotIn("MBX_REMOTE_S3_REGION", s3_no_forward)
+
+        # s3:// with forward_aws_env=True falls back to ambient AWS_* when MBX_REMOTE_S3_* unset
+        s3_forward = self.mod.render_mbx_remote_env(
+            {"MBX_REMOTE_URL": "s3://aws-bucket/prefix"},
+            host_env={
+                "AWS_ACCESS_KEY_ID": "ambient-key",
+                "AWS_SECRET_ACCESS_KEY": "ambient-secret",
+                "MBX_REMOTE_S3_ACCESS_KEY_ID": "explicit-key",
+                "MBX_REMOTE_TOKEN": "http-tok",
+            },
+            forward_aws_env=True,
+        )
+        self.assertIn("export AWS_ACCESS_KEY_ID=explicit-key", s3_forward)
+        self.assertNotIn("ambient-key", s3_forward)
+        self.assertIn("export AWS_SECRET_ACCESS_KEY=ambient-secret", s3_forward)
+        self.assertNotIn("MBX_REMOTE_TOKEN", s3_forward)
+
+        # Non-R2 endpoints must NOT default MBX_REMOTE_S3_REGION=auto
+        for non_r2_endpoint in ("https://minio.internal:9000", "http://127.0.0.1:9000"):
+            rendered = self.mod.render_mbx_remote_env(
+                {
+                    "MBX_REMOTE_URL": "s3://minio-bucket/prefix",
+                    "MBX_REMOTE_S3_ENDPOINT": non_r2_endpoint,
+                },
+                host_env={},
+            )
+            self.assertNotIn("MBX_REMOTE_S3_REGION", rendered)
+
+        # R2 endpoint defaults MBX_REMOTE_S3_REGION=auto unless overridden
+        r2_default = self.mod.render_mbx_remote_env(
+            {
+                "MBX_REMOTE_URL": "s3://r2-bucket/prefix",
+                "MBX_REMOTE_S3_ENDPOINT": "https://ACCT.R2.CLOUDFLARESTORAGE.COM",
+            },
+            host_env={},
+        )
+        self.assertIn("export MBX_REMOTE_S3_REGION=auto", r2_default)
+        r2_override = self.mod.render_mbx_remote_env(
+            {
+                "MBX_REMOTE_URL": "s3://r2-bucket/prefix",
+                "MBX_REMOTE_S3_ENDPOINT": "https://acct.r2.cloudflarestorage.com",
+                "MBX_REMOTE_S3_REGION": "weur",
+            },
+            host_env={},
+        )
+        self.assertIn("export MBX_REMOTE_S3_REGION=weur", r2_override)
+
+    def test_trust_writes_opt_in_and_fail_fast(self) -> None:
+        parser = self.mod.build_parser()
+
+        # Default mode is read-only and trust_writes is rejected when read-only
+        args_trust_only = parser.parse_args(
+            ["up", "qa-1", "--mbx-remote-url", "s3://b", "--mbx-remote-trust-writes"]
+        )
+        with self.assertRaises(SystemExit):
+            self.mod.resolve_mbx_remote_config(args_trust_only, host_env={})
+
+        args_ro_trust = parser.parse_args(
+            [
+                "up",
+                "qa-1",
+                "--mbx-remote-url",
+                "s3://b",
+                "--mbx-remote-mode",
+                "read-only",
+                "--mbx-remote-trust-writes",
+            ]
+        )
+        with self.assertRaises(SystemExit):
+            self.mod.resolve_mbx_remote_config(args_ro_trust, host_env={})
+
+        # Host MBX_REMOTE_TRUST_WRITES=true/1 with default read-only fails fast
+        args_default = parser.parse_args(["up", "qa-1", "--mbx-remote-url", "s3://b"])
+        for truthy in ("true", "TRUE", "1"):
+            with self.assertRaises(SystemExit):
+                self.mod.resolve_mbx_remote_config(
+                    args_default,
+                    host_env={"MBX_REMOTE_TRUST_WRITES": truthy},
+                )
+
+        # read-write without trust_writes omits MBX_REMOTE_TRUST_WRITES
+        args_rw = parser.parse_args(
+            ["up", "qa-1", "--mbx-remote-url", "s3://b", "--mbx-remote-mode", "read-write"]
+        )
+        cfg_rw = self.mod.resolve_mbx_remote_config(args_rw, host_env={})
+        self.assertNotIn("MBX_REMOTE_TRUST_WRITES", cfg_rw)
+        self.assertNotIn("MBX_REMOTE_TRUST_WRITES", self.mod.render_mbx_remote_env(cfg_rw, host_env={}))
+
+        # read-write with flag or host env true/1 emits export MBX_REMOTE_TRUST_WRITES=true
+        args_rw_trust = parser.parse_args(
+            [
+                "up",
+                "qa-1",
+                "--mbx-remote-url",
+                "s3://b",
+                "--mbx-remote-mode",
+                "read-write",
+                "--mbx-remote-trust-writes",
+            ]
+        )
+        cfg_rw_trust = self.mod.resolve_mbx_remote_config(args_rw_trust, host_env={})
+        self.assertIn(
+            "export MBX_REMOTE_TRUST_WRITES=true",
+            self.mod.render_mbx_remote_env(cfg_rw_trust, host_env={}),
+        )
+        for truthy in ("True", "1"):
+            cfg_env_trust = self.mod.resolve_mbx_remote_config(
+                args_rw,
+                host_env={"MBX_REMOTE_TRUST_WRITES": truthy},
+            )
+            self.assertIn(
+                "export MBX_REMOTE_TRUST_WRITES=true",
+                self.mod.render_mbx_remote_env(cfg_env_trust, host_env={}),
+            )
 
     def test_no_mbx_and_mbx_disable_skip_remote_env_write(self) -> None:
         host_env = {
             "MBX_REMOTE_URL": "s3://mbx-bucket/cache",
-            "AWS_SECRET_ACCESS_KEY": "should-not-upload",
+            "MBX_REMOTE_S3_SECRET_ACCESS_KEY": "should-not-upload",
         }
         for argv, extra_env in (
             (["up", "qa-1", "--app", "somewhere-desktop", "--reuse", "--no-mbx"], {}),
@@ -299,18 +560,31 @@ class BoatDesktopQaTests(unittest.TestCase):
                 rc = self.mod.cmd_up(args)
             self.assertEqual(rc, 0)
             remote_env_writes = [
-                c for c in runner.calls if c[:3] == ["sw", "fs", "write"] and c[4].endswith("/remote.env")
+                c
+                for c in runner.calls
+                if c[:3] == ["sw", "fs", "write"] and c[4].endswith("/boat-qa-remote.env")
             ]
             self.assertEqual(remote_env_writes, [])
             provision_calls = runner.calls_of("provision")
             self.assertEqual(len(provision_calls), 1)
+            self.assertIn("export MBX_DISABLE=1", provision_calls[0][-1])
             self.assertNotIn("mr-boxington", provision_calls[0][-1])
 
     def test_invalid_mbx_remote_flags_fail_fast_before_creating_machine(self) -> None:
         cases = [
             ["smoke", "--app", "somewhere-desktop", "--mbx-remote-url", "s3://b", "--mbx-remote-mode", "admin"],
+            ["smoke", "--app", "somewhere-desktop", "--mbx-remote-url", "s3://b", "--mbx-remote-trust-writes"],
             ["smoke", "--app", "somewhere-desktop", "--mbx-remote-url", "s3://b\nexport X=1"],
             ["smoke", "--app", "somewhere-desktop", "--mbx-remote-url", "s3://b", "--mbx-remote-namespace", "a\x00b"],
+            ["smoke", "--app", "somewhere-desktop", "--mbx-remote-url", "https://user:pass@cache.example.com/p"],
+            ["smoke", "--app", "somewhere-desktop", "--mbx-remote-url", "https://cache.example.com/p?X-Amz-Signature=abc"],
+            ["smoke", "--app", "somewhere-desktop", "--mbx-remote-url", "https://cache.example.com/p#frag"],
+            ["smoke", "--app", "somewhere-desktop", "--mbx-remote-url", "http://cache.example.com/p"],
+            ["smoke", "--app", "somewhere-desktop", "--mbx-remote-url", "s3://b", "--mbx-remote-s3-endpoint", "https://u:p@ep.example.com"],
+            ["smoke", "--app", "somewhere-desktop", "--mbx-remote-url", "s3://b", "--mbx-remote-s3-endpoint", "https://ep.example.com/?sig=1"],
+            ["smoke", "--app", "somewhere-desktop", "--mbx-remote-url", "s3://b", "--mbx-remote-s3-endpoint", "https://ep.example.com/#frag"],
+            ["smoke", "--app", "somewhere-desktop", "--mbx-remote-url", "s3://b", "--mbx-remote-s3-endpoint", "http://minio.internal:9000"],
+            ["smoke", "--app", "somewhere-desktop", "--mbx-remote-url", "s3://b", "--mbx-remote-s3-endpoint", "s3://bucket"],
         ]
         for argv in cases:
             runner = FakeRunner()
@@ -323,11 +597,19 @@ class BoatDesktopQaTests(unittest.TestCase):
                         self.mod.cmd_smoke(args)
             self.assertEqual(runner.calls, [])
 
+        # Loopback http:// allowed for both url and s3_endpoint
+        for loopback in ("http://localhost:9000/c", "http://127.0.0.1:9000/c", "http://[::1]:9000/c"):
+            rendered = self.mod.render_mbx_remote_env(
+                {"MBX_REMOTE_URL": loopback},
+                host_env={},
+            )
+            self.assertIn(f"export MBX_REMOTE_URL={self.mod.shlex.quote(loopback)}", rendered)
+
         # Also validate newline in secret env var during render
         with self.assertRaises(SystemExit):
             self.mod.render_mbx_remote_env(
                 {"MBX_REMOTE_URL": "s3://b"},
-                host_env={"AWS_SECRET_ACCESS_KEY": "bad\nsecret"},
+                host_env={"MBX_REMOTE_S3_SECRET_ACCESS_KEY": "bad\nsecret"},
             )
 
     def test_run_script_launches_openbox_swd_lavapipe_run_id_and_unmounts_portal(self) -> None:
