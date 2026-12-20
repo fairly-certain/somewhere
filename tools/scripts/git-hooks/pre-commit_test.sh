@@ -149,6 +149,21 @@ if command -v cargo >/dev/null 2>&1; then
   "$hook" 2>"$work/err" || fail "an untracked fixture should not fail the check: $(cat "$work/err")"
   grep -q "$fixtures/e.txt is untracked" "$work/err" || fail "the included file's folder should be an input: $(cat "$work/err")"
   rm "$fixtures/e.txt"
+  # Ignored Python bytecode caches inside an include target's parent folder do not force a
+  # snapshot rebuild, while any other ignored file there still does.
+  printf '/target/\ncrates/demo/src/extra.rs\n__pycache__/\n*.pyc\n%s/ignored.txt\n' "$fixtures" >.gitignore
+  git add .gitignore
+  mkdir -p "$fixtures/__pycache__"
+  printf 'pyc\n' >"$fixtures/__pycache__/mod.cpython-314.pyc"
+  printf 'pyc\n' >"$fixtures/helper.pyc"
+  "$hook" 2>"$work/err" || fail "an ignored __pycache__ beside an include should not fail: $(cat "$work/err")"
+  grep -q 'rust: checking in the checkout' "$work/err" || fail "an ignored __pycache__ beside an include should not force the snapshot: $(cat "$work/err")"
+  printf 'ignored\n' >"$fixtures/ignored.txt"
+  "$hook" 2>"$work/err" || fail "an ignored non-cache file beside an include should not fail: $(cat "$work/err")"
+  grep -q "$fixtures/ignored.txt is ignored but present" "$work/err" || fail "an ignored non-cache file beside an include should take the snapshot: $(cat "$work/err")"
+  rm -rf "$fixtures/__pycache__" "$fixtures/helper.pyc" "$fixtures/ignored.txt"
+  printf '/target/\ncrates/demo/src/extra.rs\n' >.gitignore
+  git add .gitignore
   # A staged deletion of the included file, with the file still on disk: the commit's tests
   # would not compile, so the check must not read the file from the checkout.
   git rm -q --cached "$fixtures/d.txt"
@@ -185,6 +200,22 @@ if command -v cargo >/dev/null 2>&1; then
     done
     if PATH="$nomold" "$hook" 2>"$work/err"; then fail "a mold configuration with no ld.mold must fail"; fi
     grep -q "no ld.mold is on PATH: install it with \`sudo apt install mold\`" "$work/err" || fail "the missing mold should name the install command: $(cat "$work/err")"
+    # Under RUSTUP_TOOLCHAIN=ohm on Linux x86_64, pre-commit clears RUSTFLAGS and skips the
+    # mold preflight so Ohm uses its bundled wild linker.
+    ohm_stub="$work/ohm-stub" && mkdir -p "$ohm_stub"
+    cat >"$ohm_stub/cargo" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ "${1:-}" == "clippy" ]]; then
+  printf 'CARGO_BUILD_BUILD_DIR=%s\nRUSTFLAGS_SET=%s\nRUSTFLAGS=%s\n' \
+    "${CARGO_BUILD_BUILD_DIR:-}" "${RUSTFLAGS+yes}" "${RUSTFLAGS:-}" >"$OHM_ENV_OUT"
+fi
+EOF
+    chmod +x "$ohm_stub/cargo"
+    OHM_ENV_OUT="$work/ohm-env" RUSTUP_TOOLCHAIN=ohm PATH="$ohm_stub:$nomold" "$hook" 2>"$work/err" || fail "RUSTUP_TOOLCHAIN=ohm should skip missing ld.mold preflight: $(cat "$work/err")"
+    grep -q '^CARGO_BUILD_BUILD_DIR=.*/\.cache/ohm-build-dir$' "$work/ohm-env" || fail "RUSTUP_TOOLCHAIN=ohm should export CARGO_BUILD_BUILD_DIR: $(cat "$work/ohm-env")"
+    grep -q '^RUSTFLAGS_SET=yes$' "$work/ohm-env" || fail "RUSTUP_TOOLCHAIN=ohm should export RUSTFLAGS: $(cat "$work/ohm-env")"
+    grep -q '^RUSTFLAGS=$' "$work/ohm-env" || fail "RUSTUP_TOOLCHAIN=ohm should clear RUSTFLAGS on Linux x86_64: $(cat "$work/ohm-env")"
     if command -v ld.mold >/dev/null 2>&1; then
       "$hook" 2>"$work/err" || fail "with ld.mold on PATH the check should pass: $(cat "$work/err")"
     fi

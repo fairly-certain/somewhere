@@ -590,9 +590,19 @@ rust_check() {
   if [[ "$rust_workspace" -eq 1 && "$(uname -s)" != "Linux" ]]; then
     clippy_scope+=(--exclude sw-guestd)
   fi
+  # Match Makefile's Ohm auto-wiring: share CARGO_BUILD_BUILD_DIR and, on Linux x86_64,
+  # clear RUSTFLAGS so Ohm uses its bundled wild linker instead of .cargo/config.toml's mold.
+  local use_wild=0
+  if [[ "${RUSTUP_TOOLCHAIN:-}" == "ohm" ]]; then
+    export CARGO_BUILD_BUILD_DIR="${CARGO_BUILD_BUILD_DIR:-$HOME/.cache/ohm-build-dir}"
+    if [[ "$(uname -sm)" == "Linux x86_64" ]]; then
+      export RUSTFLAGS=""
+      use_wild=1
+    fi
+  fi
   # The Cargo configuration links Linux x86_64 builds with mold (docs/contributing/README.md,
   # "The mold linker"): say so here, not in a link error of the first build script.
-  if [[ "$(uname -sm)" == "Linux x86_64" ]] && grep -qs -- 'link-arg=-fuse-ld=mold' "$where/.cargo/config.toml" &&
+  if [[ "$use_wild" -eq 0 && "$(uname -sm)" == "Linux x86_64" ]] && grep -qs -- 'link-arg=-fuse-ld=mold' "$where/.cargo/config.toml" &&
     ! command -v ld.mold >/dev/null 2>&1; then
     say "rust: .cargo/config.toml links Linux x86_64 builds with mold, and no ld.mold is on PATH: install it with \`sudo apt install mold\` (docs/contributing/README.md, \"The mold linker\")"
     return 1
@@ -626,15 +636,23 @@ wrapper_runs() {
     return 1
   fi
 }
-# rust_inputs: the pathspecs of every file Cargo reads to check the workspace: the root
-# Cargo.toml, Cargo.lock, clippy.toml, rustfmt.toml and toolchain files, .cargo/, each member's
-# folder, and each file an include_str! or include_bytes! in a .rs file names, wherever it is,
-# with the whole folder that holds it. A call may span lines, so each such file is read whole.
-# Members and includes are read from the index, which is what is being committed.
+# rust_inputs: prints tab-tagged pathspecs of every file Cargo reads to check the workspace:
+#   S<tab><path>  strict inputs: root Cargo.toml, Cargo.lock, clippy.toml, rustfmt.toml and
+#                 toolchain files, .cargo/, each member's folder, and each exact file an
+#                 include_str! or include_bytes! in a .rs file names.
+#   D<tab><path>  the folder that holds an include_str! or include_bytes! target (so a new
+#                 file there is caught, while unrelated Python bytecode caches like
+#                 tools/scripts/__pycache__/ do not force a snapshot rebuild).
+# A call may span lines, so each such file is read whole. Members and includes are read from
+# the index, which is what is being committed.
 rust_inputs() {
-  local file target part out parts
-  printf '%s\n' Cargo.toml Cargo.lock clippy.toml .clippy.toml rustfmt.toml .rustfmt.toml rust-toolchain rust-toolchain.toml .cargo
-  sed -n '/^members *= *\[/,/\]/p' "$snapshot/Cargo.toml" 2>/dev/null | grep -o '"[^"]*"' | tr -d '"' || true
+  local file target part out parts member
+  for member in Cargo.toml Cargo.lock clippy.toml .clippy.toml rustfmt.toml .rustfmt.toml rust-toolchain rust-toolchain.toml .cargo; do
+    printf 'S\t%s\n' "$member"
+  done
+  while IFS= read -r member; do
+    [[ -n "$member" ]] && printf 'S\t%s\n' "$member"
+  done < <(sed -n '/^members *= *\[/,/\]/p' "$snapshot/Cargo.toml" 2>/dev/null | grep -o '"[^"]*"' | tr -d '"' || true)
   { git grep --cached -l -z -E 'include_(str|bytes)!' -- '*.rs' || true; } |
     while IFS= read -r -d '' file; do
       { git show ":$file" | tr '\n' ' ' | grep -o -E 'include_(str|bytes)![[:space:]]*\([[:space:]]*"[^"]+"' || true; } |
@@ -656,8 +674,8 @@ rust_inputs() {
             esac
           done
           [[ -n "$out" ]] || continue
-          printf '%s\n' "$out"
-          [[ "$out" == */* ]] && printf '%s\n' "${out%/*}"
+          printf 'S\t%s\n' "$out"
+          [[ "$out" == */* ]] && printf 'D\t%s\n' "${out%/*}"
         done
     done
   return 0
@@ -666,9 +684,21 @@ rust_inputs() {
 # succeeds; or prints how many input pathspecs it compared, and fails. A tracked input with an
 # unstaged change, an untracked input, an ignored file present under an input and an input
 # marked assume-unchanged or skip-worktree all differ: the snapshot holds none of them.
+# Python bytecode caches (__pycache__/, *.pyc, *.pyo) inside an include target's parent folder
+# (not a strict input or workspace member) are ignored so running repo scripts never triggers
+# a cold snapshot rebuild.
 rust_differs() {
-  local inputs=() input found
-  while IFS= read -r input; do inputs+=("$input"); done < <(rust_inputs | LC_ALL=C sort -u)
+  local inputs=() strict_inputs=() include_dirs=() kind input found
+  while IFS=$'\t' read -r kind input; do
+    [[ -n "$input" ]] || continue
+    case "$kind" in
+      S) strict_inputs+=("$input") ;;
+      D) include_dirs+=("$input") ;;
+    esac
+  done < <(rust_inputs | LC_ALL=C sort -u)
+  while IFS= read -r input; do
+    [[ -n "$input" ]] && inputs+=("$input")
+  done < <(printf '%s\n' ${strict_inputs[@]+"${strict_inputs[@]}"} ${include_dirs[@]+"${include_dirs[@]}"} | LC_ALL=C sort -u)
   # A tracked input marked assume-unchanged (a lower-case tag) or skip-worktree (S) can differ
   # from the index with git diff saying nothing.
   found="$(git ls-files -v -- "${inputs[@]}" | { grep -E '^([a-z]|S) ' || true; } | sed -n 1p)"
@@ -677,8 +707,14 @@ rust_differs() {
   if [[ -n "$found" ]]; then printf '%s has an unstaged change' "$found"; return 0; fi
   found="$(git ls-files --others --exclude-standard -- "${inputs[@]}" | sed -n 1p)"
   if [[ -n "$found" ]]; then printf '%s is untracked' "$found"; return 0; fi
-  found="$(git ls-files --others --ignored --exclude-standard --directory -- "${inputs[@]}" | sed -n 1p)"
-  if [[ -n "$found" ]]; then printf '%s is ignored but present' "$found"; return 0; fi
+  if [[ ${#strict_inputs[@]} -gt 0 ]]; then
+    found="$(git ls-files --others --ignored --exclude-standard --directory -- "${strict_inputs[@]}" | sed -n 1p)"
+    if [[ -n "$found" ]]; then printf '%s is ignored but present' "$found"; return 0; fi
+  fi
+  if [[ ${#include_dirs[@]} -gt 0 ]]; then
+    found="$(git ls-files --others --ignored --exclude-standard --directory -- "${include_dirs[@]}" | { grep -Ev '(^|/)__pycache__/$|\.py[co]$' || true; } | sed -n 1p)"
+    if [[ -n "$found" ]]; then printf '%s is ignored but present' "$found"; return 0; fi
+  fi
   printf '%d input pathspecs compared' "${#inputs[@]}"
   return 1
 }
