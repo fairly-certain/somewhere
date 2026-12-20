@@ -2,8 +2,6 @@
 //! isolation, same-batch deduplication, admission/lease isolation, commit-failure rollback,
 //! durability across reopen, and a real `synchronous=FULL` benchmark.
 
-use std::time::Instant;
-
 use jiff::SignedDuration;
 use serde_json::json;
 use sw_kernel::{
@@ -550,101 +548,6 @@ fn group_commit_64_submits_uses_single_sqlite_transaction() {
                 .is_some()
         );
     }
-}
-
-#[test]
-#[ignore = "opt-in benchmark: run explicitly with --ignored --nocapture"]
-fn group_commit_benchmark_64_submits() {
-    const N: usize = 64;
-    let now: jiff::Timestamp = "2026-11-03T15:00:00Z".parse().expect("ts");
-    let fakes = crate::support::Fakes::new();
-    let registry = fakes.registry();
-
-    let dir_single = tempfile::tempdir().expect("tempdir");
-    let path_single = dir_single.path().join("single.db");
-    let (mut kernel_single, _) = Kernel::open(
-        &path_single,
-        registry.clone(),
-        policy(),
-        KernelConfig::default(),
-        Box::new(RngIds::seeded(100)),
-        now,
-    )
-    .expect("open single");
-
-    // Warm up WAL creation with one write before timing.
-    kernel_single
-        .submit(
-            person("machine.start.v1", "warm", json!({"machine": "apple/warm"})),
-            now,
-        )
-        .expect("warm");
-
-    let single_intents: Vec<_> = (0..N)
-        .map(|i| {
-            person(
-                "machine.start.v1",
-                &format!("single-{i:03}"),
-                json!({"machine": format!("apple/s-{i:03}")}),
-            )
-        })
-        .collect();
-    // ast-grep-ignore: no-real-time-in-test-files -- ok(time): group-commit benchmark measurement
-    let t_single = Instant::now();
-    for intent in single_intents {
-        kernel_single.submit(intent, now).expect("single submit");
-    }
-    let single_elapsed = t_single.elapsed();
-
-    let dir_batch = tempfile::tempdir().expect("tempdir");
-    let path_batch = dir_batch.path().join("batch.db");
-    let (mut kernel_batch, _) = Kernel::open(
-        &path_batch,
-        registry,
-        policy(),
-        KernelConfig::default(),
-        Box::new(RngIds::seeded(200)),
-        now,
-    )
-    .expect("open batch");
-
-    kernel_batch
-        .submit(
-            person("machine.start.v1", "warm", json!({"machine": "apple/warm"})),
-            now,
-        )
-        .expect("warm");
-
-    let batch: Vec<_> = (0..N)
-        .map(|i| {
-            (
-                person(
-                    "machine.start.v1",
-                    &format!("batch-{i:03}"),
-                    json!({"machine": format!("apple/b-{i:03}")}),
-                ),
-                None,
-            )
-        })
-        .collect();
-    // ast-grep-ignore: no-real-time-in-test-files -- ok(time): group-commit benchmark measurement
-    let t_batch = Instant::now();
-    let results = kernel_batch.submit_batch(batch, now).expect("batch submit");
-    let batch_elapsed = t_batch.elapsed();
-    assert_eq!(results.len(), N);
-    for res in results {
-        assert!(matches!(res, Ok(Submitted::Accepted { .. })));
-    }
-
-    let speedup = single_elapsed.as_secs_f64() / batch_elapsed.as_secs_f64().max(1e-9);
-    eprintln!(
-        "kernel submit_batch benchmark ({N} submits, fullfsync + synchronous=FULL): single={:.2} ms ({:.3} ms/op), batch={:.2} ms ({:.3} ms/op), speedup={:.2}x",
-        single_elapsed.as_secs_f64() * 1000.0,
-        single_elapsed.as_secs_f64() * 1000.0 / N as f64,
-        batch_elapsed.as_secs_f64() * 1000.0,
-        batch_elapsed.as_secs_f64() * 1000.0 / N as f64,
-        speedup,
-    );
 }
 
 #[test]

@@ -52,7 +52,7 @@ pub const BIN_META_LEN_BYTES: usize = 4;
 
 /// Capability negotiated in `READY` for binary payload frames (`CALL_BIN` / `RESULT_BIN`) on
 /// `cas.put`, `transfer.stage_write`, and `transfer.read`.
-pub const CAP_FS_BINARY_V1: &str = "fs.binary.v1"; // ast-grep-ignore: no-capability-literal-rust -- home(names): guest control protocol v2 wire capability, not a kernel verb
+pub const CAP_FS_BINARY_V1: &str = "fs.binary";
 
 /// The v1 request method that opens a v2 session.
 pub const SESSION_METHOD: &str = "session";

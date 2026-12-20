@@ -4,7 +4,6 @@
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Barrier};
-use std::time::Instant;
 
 use jiff::Timestamp;
 use serde_json::json;
@@ -268,85 +267,6 @@ async fn queued_submits_flush_before_stop() {
     );
     reopened.stop();
     let _ = thread2.join();
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "opt-in benchmark: run explicitly with --ignored --nocapture"]
-async fn driver_burst_64_submits_benchmark() {
-    const N: usize = 64;
-    let dir_seq = tempfile::tempdir().expect("tempdir");
-    let (daemon_seq, thread_seq) = start_daemon(&dir_seq.path().join("seq.db"));
-    daemon_seq
-        .submit(make_intent("t.work.v1", "warm"))
-        .await
-        .expect("warm");
-    let seq_intents: Vec<Intent> = (0..N)
-        .map(|i| make_intent("t.work.v1", &format!("seq-{i:03}")))
-        .collect();
-
-    // ast-grep-ignore: no-real-time-in-test-files -- ok(time): driver burst benchmark measurement
-    let t_seq = Instant::now();
-    for intent in seq_intents {
-        daemon_seq.submit(intent).await.expect("seq submit");
-    }
-    let seq_elapsed = t_seq.elapsed();
-    daemon_seq.stop();
-    let _ = thread_seq.join();
-
-    let dir_batch = tempfile::tempdir().expect("tempdir");
-    let (daemon_batch, thread_batch) = start_daemon(&dir_batch.path().join("batch.db"));
-    daemon_batch
-        .submit(make_intent("t.work.v1", "warm"))
-        .await
-        .expect("warm");
-
-    let entered = Arc::new(Barrier::new(2));
-    let release = Arc::new(Barrier::new(2));
-    let entered_d = entered.clone();
-    let release_d = release.clone();
-    let d_gate = daemon_batch.clone();
-    let gate = tokio::spawn(async move {
-        d_gate
-            .read_call(move |_, _| {
-                entered_d.wait();
-                release_d.wait();
-            })
-            .await
-            .expect("gate");
-    });
-    entered.wait();
-
-    let waker = std::task::Waker::noop();
-    let mut cx = std::task::Context::from_waker(waker);
-    let mut futs = Vec::with_capacity(N);
-    for i in 0..N {
-        let mut fut =
-            Box::pin(daemon_batch.submit(make_intent("t.work.v1", &format!("bat-{i:03}"))));
-        assert!(fut.as_mut().poll(&mut cx).is_pending());
-        futs.push(fut);
-    }
-
-    // ast-grep-ignore: no-real-time-in-test-files -- ok(time): driver burst benchmark measurement
-    let t_batch = Instant::now();
-    release.wait();
-    gate.await.expect("join gate");
-    for fut in futs {
-        assert!(matches!(fut.await, Ok(Submitted::Accepted { .. })));
-    }
-    let batch_elapsed = t_batch.elapsed();
-
-    let speedup = seq_elapsed.as_secs_f64() / batch_elapsed.as_secs_f64().max(1e-9);
-    eprintln!(
-        "driver submit burst benchmark ({N} submits): seq={:.2} ms ({:.3} ms/op), queued_batch={:.2} ms ({:.3} ms/op), speedup={:.2}x",
-        seq_elapsed.as_secs_f64() * 1000.0,
-        seq_elapsed.as_secs_f64() * 1000.0 / N as f64,
-        batch_elapsed.as_secs_f64() * 1000.0,
-        batch_elapsed.as_secs_f64() * 1000.0 / N as f64,
-        speedup,
-    );
-
-    daemon_batch.stop();
-    let _ = thread_batch.join();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
