@@ -156,6 +156,179 @@ class BoatDesktopQaTests(unittest.TestCase):
         self.assertNotIn("cua-perception", script)
         self.assertIn("cargo build --bin somewhere-desktop --features plugged-in-live", script)
         self.assertIn("cargo build --bin plugged-in-desktop --features plugged-in-live", script)
+        self.assertIn("export AWS_EC2_METADATA_DISABLED=true", script)
+        self.assertIn("mbx 2.4.0", script)
+        self.assertIn("882ca1c8a2ffe9000ce98048bd4f38b08299a14b84130fb02b972e1b9abae1f5", script)
+        self.assertIn("4bbe93b9b5692f461a262c4559d3b3a7458593b125e8f15521793983bb4849f6", script)
+        self.assertIn('"$MBX_BIN" setup', script)
+        self.assertIn('export PATH="${XDG_DATA_HOME:-$HOME/.local/share}/mbx/bin:$PATH"', script)
+        self.assertIn('_mbx_remote_env="${XDG_CONFIG_HOME:-$HOME/.config}/mbx/remote.env"', script)
+        self.assertIn('set +x; . "$_mbx_remote_env"; set -x', script)
+        self.assertIn('if [ "${MBX_DISABLE:-0}" != "1" ]; then', script)
+        # Ensure we invoke cargo through PATH (mbx shim) rather than hardcoding /usr/local/cargo/bin/cargo
+        self.assertNotIn("/usr/local/cargo/bin/cargo build", script)
+        proc = subprocess.run(["bash", "-n"], input=script, text=True, capture_output=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_up_script_no_mbx_omits_install_and_remote_env(self) -> None:
+        script = self.mod.build_up_script(
+            apps=["somewhere-desktop"],
+            cua_version="0.76.8",
+            install_swd=False,
+            from_local=False,
+            use_mbx=False,
+        )
+        self.assertIn("export AWS_EC2_METADATA_DISABLED=true", script)
+        self.assertNotIn("mr-boxington", script)
+        self.assertNotIn("mbx setup", script)
+        self.assertNotIn("mbx/remote.env", script)
+        self.assertNotIn("mbx/bin", script)
+        proc = subprocess.run(["bash", "-n"], input=script, text=True, capture_output=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_up_script_per_app_namespace_defaults_and_override(self) -> None:
+        script_default = self.mod.build_up_script(
+            apps=["somewhere-desktop", "plugged-in-desktop"],
+            cua_version="0.76.8",
+            install_swd=False,
+            from_local=False,
+            use_mbx=True,
+        )
+        self.assertIn("export MBX_REMOTE_NAMESPACE=fairly-certain/somewhere-desktop", script_default)
+        self.assertIn("export MBX_REMOTE_NAMESPACE=fairly-certain/plugged-in-desktop", script_default)
+        # Each app runs in its own subshell so the first app's namespace cannot leak into the second.
+        self.assertGreaterEqual(script_default.count("\n(\n"), 2)
+
+        script_override = self.mod.build_up_script(
+            apps=["somewhere-desktop", "plugged-in-desktop"],
+            cua_version="0.76.8",
+            install_swd=False,
+            from_local=False,
+            use_mbx=True,
+            mbx_remote_namespace_override="custom/shared-ns",
+        )
+        self.assertEqual(script_override.count("export MBX_REMOTE_NAMESPACE=custom/shared-ns"), 2)
+        self.assertNotIn("export MBX_REMOTE_NAMESPACE=fairly-certain/somewhere-desktop", script_override)
+        self.assertNotIn("export MBX_REMOTE_NAMESPACE=fairly-certain/plugged-in-desktop", script_override)
+
+    def test_provision_writes_remote_env_0600_via_stdin_without_leaking_secrets_in_argv(self) -> None:
+        runner = FakeRunner(remote_home="/home/user")
+        secret_key_id = "AKIA-TEST-KEY-ID-123"
+        secret_access = "super-secret-access-value-456"
+        secret_token = "session-tok-789"
+        mbx_token = "mbx-tok-000"
+        host_env = {
+            "MBX_REMOTE_URL": "s3://mbx-bucket/cache",
+            "MBX_REMOTE_S3_ENDPOINT": "https://acct.r2.cloudflarestorage.com",
+            "AWS_ACCESS_KEY_ID": secret_key_id,
+            "AWS_SECRET_ACCESS_KEY": secret_access,
+            "AWS_SESSION_TOKEN": secret_token,
+            "MBX_REMOTE_TOKEN": mbx_token,
+        }
+        with (
+            mock.patch.dict(os.environ, host_env, clear=False),
+            mock.patch.object(self.mod.subprocess, "run", side_effect=runner),
+        ):
+            args = self.mod.build_parser().parse_args(
+                ["up", "qa-sw-mbx", "--app", "both", "--reuse"]
+            )
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = self.mod.cmd_up(args)
+        self.assertEqual(rc, 0)
+        out = buf.getvalue()
+
+        # Find the remote.env write call
+        remote_env_idx = None
+        for idx, cmd in enumerate(runner.calls):
+            if cmd[:3] == ["sw", "fs", "write"] and cmd[4] == "/home/user/.config/mbx/remote.env":
+                remote_env_idx = idx
+                break
+        self.assertIsNotNone(remote_env_idx, f"expected remote.env write in {runner.calls}")
+        assert remote_env_idx is not None
+        write_cmd = runner.calls[remote_env_idx]
+        self.assertIn("--mode", write_cmd)
+        self.assertEqual(write_cmd[write_cmd.index("--mode") + 1], "0600")
+
+        # Directory created with 0700 before writing remote.env
+        mkdir_calls = [
+            c
+            for c in runner.calls[:remote_env_idx]
+            if c[:3] == ["sw", "fs", "run"] and "chmod 700" in " ".join(c)
+        ]
+        self.assertEqual(len(mkdir_calls), 1)
+        self.assertEqual(mkdir_calls[0][-1], "/home/user/.config/mbx")
+
+        remote_env_text = runner.inputs[remote_env_idx]
+        self.assertIsNotNone(remote_env_text)
+        assert remote_env_text is not None
+        self.assertIn("export AWS_EC2_METADATA_DISABLED='true'", remote_env_text)
+        self.assertIn("export MBX_REMOTE_URL=s3://mbx-bucket/cache", remote_env_text)
+        self.assertIn("export MBX_REMOTE_MODE=read-write", remote_env_text)
+        self.assertIn("export MBX_REMOTE_S3_ENDPOINT=https://acct.r2.cloudflarestorage.com", remote_env_text)
+        self.assertIn("export MBX_REMOTE_S3_REGION=auto", remote_env_text)
+        # Namespace must NOT be baked into remote.env when unset so --app both uses per-app defaults
+        self.assertNotIn("MBX_REMOTE_NAMESPACE", remote_env_text)
+        self.assertIn(f"export AWS_ACCESS_KEY_ID={secret_key_id}", remote_env_text)
+        self.assertIn(f"export AWS_SECRET_ACCESS_KEY={secret_access}", remote_env_text)
+        self.assertIn(f"export AWS_SESSION_TOKEN={secret_token}", remote_env_text)
+        self.assertIn(f"export MBX_REMOTE_TOKEN={mbx_token}", remote_env_text)
+
+        # Ensure NONE of the secrets appear anywhere in subprocess argv or stdout
+        all_argv = "\n".join(" ".join(c) for c in runner.calls)
+        for secret in (secret_key_id, secret_access, secret_token, mbx_token):
+            self.assertNotIn(secret, all_argv)
+            self.assertNotIn(secret, out)
+
+    def test_no_mbx_and_mbx_disable_skip_remote_env_write(self) -> None:
+        host_env = {
+            "MBX_REMOTE_URL": "s3://mbx-bucket/cache",
+            "AWS_SECRET_ACCESS_KEY": "should-not-upload",
+        }
+        for argv, extra_env in (
+            (["up", "qa-1", "--app", "somewhere-desktop", "--reuse", "--no-mbx"], {}),
+            (["up", "qa-1", "--app", "somewhere-desktop", "--reuse"], {"MBX_DISABLE": "1"}),
+        ):
+            runner = FakeRunner(remote_home="/home/user")
+            with (
+                mock.patch.dict(os.environ, {**host_env, **extra_env}, clear=False),
+                mock.patch.object(self.mod.subprocess, "run", side_effect=runner),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                args = self.mod.build_parser().parse_args(argv)
+                rc = self.mod.cmd_up(args)
+            self.assertEqual(rc, 0)
+            remote_env_writes = [
+                c for c in runner.calls if c[:3] == ["sw", "fs", "write"] and c[4].endswith("/remote.env")
+            ]
+            self.assertEqual(remote_env_writes, [])
+            provision_calls = runner.calls_of("provision")
+            self.assertEqual(len(provision_calls), 1)
+            self.assertNotIn("mr-boxington", provision_calls[0][-1])
+
+    def test_invalid_mbx_remote_flags_fail_fast_before_creating_machine(self) -> None:
+        cases = [
+            ["smoke", "--app", "somewhere-desktop", "--mbx-remote-url", "s3://b", "--mbx-remote-mode", "admin"],
+            ["smoke", "--app", "somewhere-desktop", "--mbx-remote-url", "s3://b\nexport X=1"],
+            ["smoke", "--app", "somewhere-desktop", "--mbx-remote-url", "s3://b", "--mbx-remote-namespace", "a\x00b"],
+        ]
+        for argv in cases:
+            runner = FakeRunner()
+            with tempfile.TemporaryDirectory() as tmp:
+                script = Path(tmp) / "smoke.py"
+                script.write_text("print('hi')\n")
+                args = self.mod.build_parser().parse_args([*argv, "--script", str(script)])
+                with mock.patch.object(self.mod.subprocess, "run", side_effect=runner):
+                    with self.assertRaises(SystemExit):
+                        self.mod.cmd_smoke(args)
+            self.assertEqual(runner.calls, [])
+
+        # Also validate newline in secret env var during render
+        with self.assertRaises(SystemExit):
+            self.mod.render_mbx_remote_env(
+                {"MBX_REMOTE_URL": "s3://b"},
+                host_env={"AWS_SECRET_ACCESS_KEY": "bad\nsecret"},
+            )
 
     def test_run_script_launches_openbox_swd_lavapipe_run_id_and_unmounts_portal(self) -> None:
         script = self.mod.build_run_script(

@@ -26,11 +26,24 @@ import sys
 import tempfile
 import threading
 import time
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
 DEFAULT_CUA_DRIVER_VERSION = "0.76.8"
 DEFAULT_RUST_TOOLCHAIN = "1.100.0"
+DEFAULT_MBX_VERSION = "2.4.0"
+MBX_SHA256 = {
+    "x86_64": "882ca1c8a2ffe9000ce98048bd4f38b08299a14b84130fb02b972e1b9abae1f5",
+    "aarch64": "4bbe93b9b5692f461a262c4559d3b3a7458593b125e8f15521793983bb4849f6",
+}
+VALID_MBX_REMOTE_MODES = ("read-write", "read-only")
+MBX_SECRET_ENV_VARS = (
+    "AWS_ACCESS_KEY_ID",
+    "AWS_SECRET_ACCESS_KEY",
+    "AWS_SESSION_TOKEN",
+    "MBX_REMOTE_TOKEN",
+)
 DEFAULT_CONTEXT = "default"
 DEFAULT_INSTANCE = "boat"
 DEFAULT_SCREEN = "1440x900x24"
@@ -329,6 +342,93 @@ def new_run_id() -> str:
     return f"{int(time.time())}-{os.getpid()}-{secrets.token_hex(4)}"
 
 
+def _validate_env_value(name: str, value: str) -> str:
+    if any(ch in value for ch in ("\x00", "\r", "\n")):
+        raise SystemExit(f"ERROR: {name} must not contain newlines or NUL bytes")
+    return value
+
+
+def mbx_enabled(*, no_mbx: bool = False, host_env: Mapping[str, str] | None = None) -> bool:
+    if no_mbx:
+        return False
+    env = os.environ if host_env is None else host_env
+    return env.get("MBX_DISABLE") != "1"
+
+
+def resolve_mbx_remote_config(
+    args: argparse.Namespace,
+    *,
+    host_env: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    env = os.environ if host_env is None else host_env
+    field_map = (
+        ("mbx_remote_url", "MBX_REMOTE_URL"),
+        ("mbx_remote_namespace", "MBX_REMOTE_NAMESPACE"),
+        ("mbx_remote_mode", "MBX_REMOTE_MODE"),
+        ("mbx_remote_s3_endpoint", "MBX_REMOTE_S3_ENDPOINT"),
+        ("mbx_remote_s3_region", "MBX_REMOTE_S3_REGION"),
+    )
+    cfg: dict[str, str] = {}
+    for attr, env_name in field_map:
+        raw = getattr(args, attr, None)
+        value = raw if raw is not None else env.get(env_name, "")
+        if value:
+            cfg[env_name] = _validate_env_value(env_name, value)
+    if "MBX_REMOTE_MODE" in cfg and cfg["MBX_REMOTE_MODE"] not in VALID_MBX_REMOTE_MODES:
+        raise SystemExit(
+            f"ERROR: MBX_REMOTE_MODE must be one of {', '.join(VALID_MBX_REMOTE_MODES)} "
+            f"(got {cfg['MBX_REMOTE_MODE']!r})"
+        )
+    if "MBX_REMOTE_URL" in cfg and not cfg["MBX_REMOTE_URL"].strip():
+        del cfg["MBX_REMOTE_URL"]
+    return cfg
+
+
+def render_mbx_remote_env(
+    config: Mapping[str, str],
+    *,
+    host_env: Mapping[str, str] | None = None,
+) -> str:
+    env = os.environ if host_env is None else host_env
+    url = config.get("MBX_REMOTE_URL", "")
+    if not url or not url.strip():
+        return ""
+    _validate_env_value("MBX_REMOTE_URL", url)
+
+    mode = config.get("MBX_REMOTE_MODE") or "read-write"
+    _validate_env_value("MBX_REMOTE_MODE", mode)
+    if mode not in VALID_MBX_REMOTE_MODES:
+        raise SystemExit(
+            f"ERROR: MBX_REMOTE_MODE must be one of {', '.join(VALID_MBX_REMOTE_MODES)} (got {mode!r})"
+        )
+
+    lines = [
+        "# Managed by boat-desktop-qa.py (0600)",
+        "export AWS_EC2_METADATA_DISABLED='true'",
+        f"export MBX_REMOTE_URL={shlex.quote(url)}",
+    ]
+    namespace = config.get("MBX_REMOTE_NAMESPACE", "")
+    if namespace:
+        lines.append(f"export MBX_REMOTE_NAMESPACE={shlex.quote(_validate_env_value('MBX_REMOTE_NAMESPACE', namespace))}")
+    lines.append(f"export MBX_REMOTE_MODE={shlex.quote(mode)}")
+
+    s3_endpoint = config.get("MBX_REMOTE_S3_ENDPOINT", "")
+    if s3_endpoint:
+        lines.append(f"export MBX_REMOTE_S3_ENDPOINT={shlex.quote(_validate_env_value('MBX_REMOTE_S3_ENDPOINT', s3_endpoint))}")
+
+    s3_region = config.get("MBX_REMOTE_S3_REGION", "")
+    if not s3_region and (s3_endpoint or url.startswith("s3://")):
+        s3_region = "auto"
+    if s3_region:
+        lines.append(f"export MBX_REMOTE_S3_REGION={shlex.quote(_validate_env_value('MBX_REMOTE_S3_REGION', s3_region))}")
+
+    for secret_var in MBX_SECRET_ENV_VARS:
+        secret_val = env.get(secret_var, "")
+        if secret_val:
+            lines.append(f"export {secret_var}={shlex.quote(_validate_env_value(secret_var, secret_val))}")
+    return "\n".join(lines) + "\n"
+
+
 def build_up_script(
     apps: list[str],
     cua_version: str,
@@ -337,10 +437,15 @@ def build_up_script(
     rust_toolchain: str = DEFAULT_RUST_TOOLCHAIN,
     swd_uploaded: bool = False,
     features: str | None = None,
+    use_mbx: bool = True,
+    mbx_remote_namespace_override: str | None = None,
 ) -> str:
+    if mbx_remote_namespace_override:
+        _validate_env_value("MBX_REMOTE_NAMESPACE", mbx_remote_namespace_override)
     feature_flag = f" --features {shlex.quote(features)}" if features else ""
     lines = [
         "set -euo pipefail",
+        "export AWS_EC2_METADATA_DISABLED=true",
         'command -v cargo >/dev/null 2>&1 || [ -x /usr/local/cargo/bin/cargo ] || [ -x "$HOME/.cargo/bin/cargo" ] || { echo "ERROR: cargo not found in guest image" >&2; exit 1; }',
         "sudo apt-get update -qq",
         (
@@ -372,6 +477,36 @@ def build_up_script(
         'rm -rf "$HOME/.cua-driver"',
     ]
 
+    if use_mbx:
+        lines.extend(
+            [
+                'if [ "${MBX_DISABLE:-0}" != "1" ]; then',
+                '  export PATH="$HOME/.local/bin:$PATH"',
+                '  ARCH="$(uname -m)"',
+                f'  if ! (command -v mbx >/dev/null 2>&1 && mbx --version 2>/dev/null | grep -qx "mbx {DEFAULT_MBX_VERSION}"); then',
+                '    case "$ARCH" in',
+                f'      x86_64) MBX_TARGET="x86_64-unknown-linux-musl"; MBX_SHA256="{MBX_SHA256["x86_64"]}" ;;',
+                f'      aarch64|arm64) MBX_TARGET="aarch64-unknown-linux-musl"; MBX_SHA256="{MBX_SHA256["aarch64"]}" ;;',
+                '      *) echo "ERROR: unsupported arch for mbx: $ARCH" >&2; exit 1 ;;',
+                '    esac',
+                '    (',
+                '      tmp="$(mktemp -d)"',
+                "      trap 'rm -rf \"$tmp\"' EXIT",
+                f'      curl -fsSL "https://github.com/jdx/mr-boxington/releases/download/v{DEFAULT_MBX_VERSION}/mbx-${{MBX_TARGET}}.tar.gz" -o "$tmp/mbx.tar.gz"',
+                '      echo "${MBX_SHA256}  $tmp/mbx.tar.gz" | sha256sum -c -',
+                '      tar -xzf "$tmp/mbx.tar.gz" -C "$tmp" mbx',
+                '      install -m 0755 "$tmp/mbx" "$HOME/.local/bin/mbx"',
+                '    )',
+                '  fi',
+                '  MBX_BIN="$(command -v mbx)"',
+                '  if [ ! -x "${XDG_DATA_HOME:-$HOME/.local/share}/mbx/bin/cargo" ] || ! "$MBX_BIN" setup --status >/dev/null 2>&1; then',
+                '    "$MBX_BIN" setup',
+                '  fi',
+                '  export PATH="${XDG_DATA_HOME:-$HOME/.local/share}/mbx/bin:$PATH"',
+                'fi',
+            ]
+        )
+
     if install_swd and not swd_uploaded:
         lines.extend(
             [
@@ -400,18 +535,48 @@ def build_up_script(
             )
         lines.extend(
             [
-                f'cd "$HOME/{app}"',
-                f'echo "=== building {app} ($(git rev-parse --short HEAD 2>/dev/null || echo local)) ==="',
+                "(",
+                f'  cd "$HOME/{app}"',
+            ]
+        )
+        if use_mbx:
+            lines.extend(
+                [
+                    '  if [ "${MBX_DISABLE:-0}" != "1" ]; then',
+                    '    _mbx_remote_env="${XDG_CONFIG_HOME:-$HOME/.config}/mbx/remote.env"',
+                    '    if [ -f "$_mbx_remote_env" ]; then',
+                    '      case "$-" in',
+                    '        *x*) set +x; . "$_mbx_remote_env"; set -x ;;',
+                    '        *) . "$_mbx_remote_env" ;;',
+                    '      esac',
+                    '    fi',
+                    '    unset _mbx_remote_env',
+                ]
+            )
+            if mbx_remote_namespace_override:
+                lines.append(f'    export MBX_REMOTE_NAMESPACE={shlex.quote(mbx_remote_namespace_override)}')
+            else:
+                lines.extend(
+                    [
+                        '    if [ -n "${MBX_REMOTE_URL:-}" ] && [ -z "${MBX_REMOTE_NAMESPACE:-}" ]; then',
+                        f'      export MBX_REMOTE_NAMESPACE={shlex.quote(f"fairly-certain/{app}")}',
+                        '    fi',
+                    ]
+                )
+            lines.append("  fi")
+        lines.extend(
+            [
+                f'  echo "=== building {app} ($(git rev-parse --short HEAD 2>/dev/null || echo local)) ==="',
                 (
-                    f'if [ ! -f rust-toolchain.toml ] && [ -x /usr/local/cargo/bin/rustup ]; then '
-                    f'RUSTUP_HOME=/usr/local/rustup CARGO_HOME=/usr/local/cargo '
+                    f'  if [ ! -f rust-toolchain.toml ] && [ -x /usr/local/cargo/bin/rustup ]; then '
+                    f'export RUSTUP_HOME=/usr/local/rustup CARGO_HOME=/usr/local/cargo PATH="$PATH:/usr/local/cargo/bin"; '
                     f'/usr/local/cargo/bin/rustup toolchain list | grep -q "^{shlex.quote(rust_toolchain)}" || '
-                    f'RUSTUP_HOME=/usr/local/rustup CARGO_HOME=/usr/local/cargo '
                     f'/usr/local/cargo/bin/rustup toolchain install {shlex.quote(rust_toolchain)} --profile minimal || true; '
-                    f'RUSTUP_TOOLCHAIN={shlex.quote(rust_toolchain)} /usr/local/cargo/bin/cargo build --bin {shlex.quote(app)}{feature_flag}; '
+                    f'RUSTUP_TOOLCHAIN={shlex.quote(rust_toolchain)} cargo build --bin {shlex.quote(app)}{feature_flag}; '
                     f'else cargo build --bin {shlex.quote(app)}{feature_flag}; fi'
                 ),
-                f'ls -lh "target/debug/{app}"',
+                f'  ls -lh "target/debug/{app}"',
+                ")",
             ]
         )
     return "\n".join(lines) + "\n"
@@ -596,6 +761,8 @@ def provision_machine(
     context: str,
     features: str | None = None,
     remote_home: str | None = None,
+    use_mbx: bool = True,
+    mbx_remote_config: Mapping[str, str] | None = None,
 ) -> str:
     if local_src and len(apps) != 1:
         raise SystemExit("--local-src requires a single --app target")
@@ -630,6 +797,22 @@ def provision_machine(
             )
             swd_uploaded = True
 
+    namespace_override: str | None = None
+    if use_mbx and mbx_remote_config:
+        namespace_override = mbx_remote_config.get("MBX_REMOTE_NAMESPACE") or None
+        remote_env_text = render_mbx_remote_env(mbx_remote_config)
+        if remote_env_text:
+            mbx_cfg_dir = f"{home}/.config/mbx"
+            run_cmd(
+                ["sw", "fs", "run", ref, "--", "sh", "-c", 'mkdir -p "$1" && chmod 700 "$1"', "_", mbx_cfg_dir],
+                context=context,
+            )
+            run_cmd(
+                ["sw", "fs", "write", ref, f"{mbx_cfg_dir}/remote.env", "--mode", "0600"],
+                context=context,
+                input_text=remote_env_text,
+            )
+
     setup_script = build_up_script(
         apps=apps,
         cua_version=cua_version,
@@ -638,6 +821,8 @@ def provision_machine(
         rust_toolchain=rust_toolchain,
         swd_uploaded=swd_uploaded,
         features=features,
+        use_mbx=use_mbx,
+        mbx_remote_namespace_override=namespace_override,
     )
     run_cmd(["sw", "fs", "run", ref, "--", "bash", "-c", setup_script], context=context)
     run_cmd(
@@ -652,6 +837,9 @@ def cmd_up(args: argparse.Namespace) -> int:
     apps = list(APP_REPOS.keys()) if args.app == "both" else [args.app]
     if args.local_src and len(apps) != 1:
         raise SystemExit("--local-src requires a single --app target")
+
+    use_mbx = mbx_enabled(no_mbx=getattr(args, "no_mbx", False))
+    mbx_remote_config = resolve_mbx_remote_config(args)
 
     if args.reuse:
         ref = machine_ref(args.instance, args.machine)
@@ -668,6 +856,8 @@ def cmd_up(args: argparse.Namespace) -> int:
         rust_toolchain=args.rust_toolchain,
         context=args.context,
         features=getattr(args, "features", None),
+        use_mbx=use_mbx,
+        mbx_remote_config=mbx_remote_config,
     )
     print(f"READY {ref} apps={','.join(apps)}")
     return 0
@@ -755,6 +945,8 @@ def cmd_smoke(args: argparse.Namespace) -> int:
             f"--machine must be an unqualified name without '/' in smoke mode (got {args.machine!r}); "
             "use --instance to choose the provider"
         )
+    use_mbx = mbx_enabled(no_mbx=getattr(args, "no_mbx", False))
+    mbx_remote_config = resolve_mbx_remote_config(args)
     prefix = "qa-sw" if args.app == "somewhere-desktop" else "qa-pi"
     machine = args.machine or f"{prefix}-{os.getpid()}-{int(time.time()) % 10000}"
     ref = machine_ref(args.instance, machine)
@@ -805,6 +997,8 @@ def cmd_smoke(args: argparse.Namespace) -> int:
             rust_toolchain=args.rust_toolchain,
             context=args.context,
             features=features,
+            use_mbx=use_mbx,
+            mbx_remote_config=mbx_remote_config,
         )
 
         run_args = argparse.Namespace(
@@ -915,6 +1109,27 @@ def cmd_down(args: argparse.Namespace) -> int:
     return 0
 
 
+def _add_mbx_args(subparser: argparse.ArgumentParser) -> None:
+    subparser.add_argument("--no-mbx", action="store_true", help="Disable mr-boxington (mbx) compiler caching")
+    subparser.add_argument("--mbx-remote-url", help="Remote mbx cache URL (defaults to MBX_REMOTE_URL)")
+    subparser.add_argument(
+        "--mbx-remote-namespace",
+        help="Remote mbx cache namespace (defaults to MBX_REMOTE_NAMESPACE, or fairly-certain/<app>)",
+    )
+    subparser.add_argument(
+        "--mbx-remote-mode",
+        help="Remote mbx cache mode: read-write or read-only (defaults to MBX_REMOTE_MODE)",
+    )
+    subparser.add_argument(
+        "--mbx-remote-s3-endpoint",
+        help="S3-compatible endpoint URL for remote mbx cache (defaults to MBX_REMOTE_S3_ENDPOINT)",
+    )
+    subparser.add_argument(
+        "--mbx-remote-s3-region",
+        help="S3 region for remote mbx cache (defaults to MBX_REMOTE_S3_REGION or auto for S3/R2)",
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
@@ -939,6 +1154,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_up.add_argument("--memory-mib", type=int, help="Optional memory override in MiB")
     p_up.add_argument("--features", help="Optional Cargo features passed to cargo build --features (e.g. plugged-in-live)")
     p_up.add_argument("--reuse", action="store_true", help="Reuse an already created sandbox")
+    _add_mbx_args(p_up)
     p_up.set_defaults(func=cmd_up)
 
     p_run = sub.add_parser("run", help="Run a desktop QA script under Xvfb + openbox + lavapipe + cua-driver")
@@ -974,6 +1190,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_smoke.add_argument("--screen", default=DEFAULT_SCREEN)
     p_smoke.add_argument("--timeout", type=int, default=210)
     p_smoke.add_argument("--keep-on-failure", action="store_true", help="Keep the sandbox alive if the smoke script fails")
+    _add_mbx_args(p_smoke)
     p_smoke.set_defaults(func=cmd_smoke)
 
     p_pull = sub.add_parser("pull", help="Pull artifacts from a running QA sandbox")
