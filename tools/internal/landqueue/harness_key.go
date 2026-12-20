@@ -630,8 +630,12 @@ func ignoredTable(name string) bool {
 type toolchain struct{ run runner.Runner }
 
 // cargoEnvUnset are make's variables, which a make that starts the queue or forged-rust passes
-// on and which would hand cargo a jobserver it cannot reach, and the stamp's variables.
-var cargoEnvUnset = append([]string{"MAKEFLAGS", "MFLAGS", "MAKELEVEL", "MAKEOVERRIDES", "CARGO_MAKEFLAGS"}, stampVars...)
+// on and which would hand cargo a jobserver it cannot reach, the Ohm/dev toolchain overrides
+// that must never leak into pinned dist/harness builds, and the stamp's variables.
+var cargoEnvUnset = append([]string{
+	"MAKEFLAGS", "MFLAGS", "MAKELEVEL", "MAKEOVERRIDES", "CARGO_MAKEFLAGS",
+	"RUSTUP_TOOLCHAIN", "RUSTFLAGS", "CARGO_BUILD_BUILD_DIR",
+}, stampVars...)
 
 func (t toolchain) output(ctx context.Context, dir, name string, args ...string) ([]byte, error) {
 	res, err := t.run.Run(ctx, runner.Command{Name: name, Args: args, Dir: dir, UnsetEnv: cargoEnvUnset})
