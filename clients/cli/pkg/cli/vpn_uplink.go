@@ -22,7 +22,10 @@ import (
 	"github.com/spf13/cobra"
 )
 
-const netdUnreachableHint = "Connect a VPN profile with `sw vpn connect <profile>` or start `sw-netd serve`."
+const (
+	netdUnreachableHint = "Connect a VPN profile with `sw vpn connect <profile>` or start `sw-netd serve`."
+	maxUplinkTTLSeconds = 31536000 // 365 days, matching sw-netd uplinkAdapter
+)
 
 type netdUplinkGrant struct {
 	ID                   string    `json:"uplink_id" yaml:"uplink_id"`
@@ -120,12 +123,16 @@ func (v *vpnOptions) uplinkCreateCommand(options *globalOptions) *cobra.Command 
 	)
 	cmd := &cobra.Command{
 		Use:         "create",
-		Short:       "Create a scoped per-sandbox sw-netd uplink socket",
+		Short:       "Create an opt-in scoped per-sandbox sw-netd uplink socket",
+		Long:        "Explicitly grant a single sandbox a scoped per-sandbox sw-netd uplink socket for --profile. Use --allow-host and --allow-cidr to narrow destination access.",
 		Args:        cobra.NoArgs,
 		Annotations: gatewayAnnotations,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if strings.TrimSpace(profileID) == "" {
 				return printRefusal(cmd, options.format, clierror.New("SW_NET_INVALID_ARGUMENT", "--profile is required"))
+			}
+			if ttlSeconds < 0 || ttlSeconds > maxUplinkTTLSeconds {
+				return printRefusal(cmd, options.format, clierror.New("SW_NET_INVALID_ARGUMENT", fmt.Sprintf("--ttl must be between 0 and %d", maxUplinkTTLSeconds)))
 			}
 			grant, err := createNetdUplink(cmd.Context(), resolveNetdSocketFlag(socketPath), netdCreateUplinkRequest{
 				ID:                   strings.TrimSpace(uplinkID),
@@ -191,6 +198,9 @@ func (v *vpnOptions) uplinkRevokeCommand(options *globalOptions) *cobra.Command 
 		Annotations: gatewayAnnotations,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			id := strings.TrimSpace(args[0])
+			if id == "" {
+				return printRefusal(cmd, options.format, clierror.New("SW_NET_INVALID_ARGUMENT", "uplink ID is required"))
+			}
 			res, err := revokeNetdUplink(cmd.Context(), resolveNetdSocketFlag(socketPath), id)
 			if err != nil {
 				return printRefusal(cmd, options.format, err)

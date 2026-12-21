@@ -284,6 +284,56 @@ func TestDefaultNetdSocketPathPrefersExistingHomeFallback(t *testing.T) {
 	}
 }
 
+func TestVPNUplinkCreateAndRevokeValidation(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name     string
+		args     []string
+		wantCode string
+	}{
+		{
+			name:     "missing profile",
+			args:     []string{"uplink", "create", "--socket", "/nonexistent.sock"},
+			wantCode: "SW_NET_INVALID_ARGUMENT",
+		},
+		{
+			name:     "negative ttl",
+			args:     []string{"uplink", "create", "--profile", "corp", "--ttl", "-5", "--socket", "/nonexistent.sock"},
+			wantCode: "SW_NET_INVALID_ARGUMENT",
+		},
+		{
+			name:     "ttl above maximum",
+			args:     []string{"uplink", "create", "--profile", "corp", "--ttl", "31536001", "--socket", "/nonexistent.sock"},
+			wantCode: "SW_NET_INVALID_ARGUMENT",
+		},
+		{
+			name:     "blank revoke id",
+			args:     []string{"uplink", "revoke", "   ", "--socket", "/nonexistent.sock"},
+			wantCode: "SW_NET_INVALID_ARGUMENT",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var out bytes.Buffer
+			opts := &globalOptions{format: output.JSON}
+			cmd := newVPNCommand(opts, daemonPaths{})
+			cmd.SetOut(&out)
+			cmd.SetErr(&out)
+			cmd.SetArgs(tc.args)
+			err := cmd.Execute()
+			if err == nil {
+				t.Fatalf("expected error for %s, got nil (out=%s)", tc.name, out.String())
+			}
+			if !strings.Contains(out.String(), tc.wantCode) {
+				t.Fatalf("expected %s in output for %s, got: %s", tc.wantCode, tc.name, out.String())
+			}
+		})
+	}
+}
+
 func TestRootNetdSocketForOS(t *testing.T) {
 	t.Parallel()
 	want := "/run/somewhere/netd/control.sock"

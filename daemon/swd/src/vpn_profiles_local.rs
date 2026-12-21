@@ -2,6 +2,7 @@
 //! and honest `local_routing_state` / `local_routing_problem` projection for
 //! [`crate::vpn_profiles::HostVpnProfileStore`].
 
+use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
@@ -10,7 +11,7 @@ use std::time::Duration;
 use jiff::SignedDuration;
 use serde::Deserialize;
 use sw_compute::{HttpRequest, Transfer};
-use sw_family_vpn::{NetdClient, StoredProfileRow, VpnRoutingMode};
+use sw_family_vpn::{NetdClient, StoredProfileRow, VpnDriver, VpnRoutingMode};
 
 use super::HostVpnProfileStore;
 use crate::vpn_gateway_dns::{DnsExpectation, LOCAL_LAYER1_DNS_IP};
@@ -54,10 +55,10 @@ pub(crate) struct LocalWatchdogState {
 
 impl Drop for LocalWatchdogState {
     fn drop(&mut self) {
-        if let Ok(mut guard) = self.task.lock()
-            && let Some(handle) = guard.take()
+        if let Ok(mut g) = self.task.lock()
+            && let Some(h) = g.take()
         {
-            handle.abort();
+            h.abort();
         }
     }
 }
@@ -79,9 +80,7 @@ impl LocalWatchdogState {
 }
 
 /// Wire payload returned by `sw-netd` `GET /v1/local-gateway` (`localgw.Status`).
-///
-/// All fields default (and nullable slices decode as `Option`) so `null` or partial responses
-/// from older/newer `sw-netd` builds decode cleanly without failing.
+/// All fields default so `null` or partial responses from older/newer builds decode cleanly.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 pub(crate) struct LocalGatewayStatus {
     #[serde(default)]
@@ -100,6 +99,12 @@ pub(crate) struct LocalGatewayStatus {
     pub(crate) domains: Option<Vec<String>>,
     #[serde(default)]
     pub(crate) direct_domains: Option<Vec<String>>,
+    #[serde(default)]
+    pub(crate) routes: Option<Vec<String>>,
+    #[serde(default)]
+    pub(crate) route_owners: Option<BTreeMap<String, String>>,
+    #[serde(default)]
+    pub(crate) rejected_routes: Option<Vec<String>>,
     #[serde(default)]
     pub(crate) policy_revision: u64,
     #[serde(default)]
@@ -295,10 +300,67 @@ pub(crate) fn expected_native_dns_prefix(
     }
 }
 
-/// Pure projection of `(local_routing_state, local_routing_problem)` given a
-/// `/v1/local-gateway` fetch outcome and precomputed UDP DNS probe result.
+fn is_userspace_cidr_driver(driver: VpnDriver) -> bool {
+    matches!(driver, VpnDriver::WireGuard | VpnDriver::OpenConnect)
+}
+
+fn canonical_ipv4_cidr(raw: &str) -> String {
+    let s = raw.trim();
+    if let Some((ip_s, p_s)) = s.split_once('/')
+        && let (Ok(ip), Ok(p)) = (ip_s.trim().parse::<Ipv4Addr>(), p_s.trim().parse::<u8>())
+        && p <= 32
+    {
+        let mask = if p == 0 { 0 } else { !0u32 << (32 - p) };
+        return format!("{}/{p}", Ipv4Addr::from(u32::from(ip) & mask));
+    }
+    s.to_owned()
+}
+
+fn missing_userspace_routes(
+    profile_id: &str,
+    configured: &[String],
+    status: &LocalGatewayStatus,
+) -> Vec<String> {
+    let rejected: Vec<String> = status
+        .rejected_routes
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .map(|r| canonical_ipv4_cidr(r))
+        .collect();
+    let owners: Option<BTreeMap<String, String>> = status.route_owners.as_ref().map(|m| {
+        m.iter()
+            .map(|(k, v)| (canonical_ipv4_cidr(k), v.clone()))
+            .collect()
+    });
+    let active: Option<Vec<String>> = status
+        .routes
+        .as_deref()
+        .map(|rs| rs.iter().map(|r| canonical_ipv4_cidr(r)).collect());
+    let check_active = status.mode == "tun"
+        && status.healthy
+        && (owners.is_some() || active.is_some() || !rejected.is_empty());
+    configured
+        .iter()
+        .filter_map(|raw| {
+            let norm = canonical_ipv4_cidr(raw);
+            let owned = match &owners {
+                Some(map) => map.get(&norm).is_some_and(|owner| owner == profile_id),
+                None => active.as_deref().is_some_and(|rs| rs.contains(&norm)),
+            };
+            let bad = !norm.is_empty()
+                && (rejected.iter().any(|r| r == &norm) || (check_active && !owned));
+            bad.then(|| raw.trim().to_owned())
+        })
+        .collect()
+}
+
+/// Pure projection of `(local_routing_state, local_routing_problem)` from `/v1/local-gateway`
+/// and the UDP DNS probe.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn evaluate_local_routing_health(
     profile_id: &str,
+    driver: VpnDriver,
     routing_mode: VpnRoutingMode,
     domains: &[String],
     routes: &[String],
@@ -309,22 +371,27 @@ pub(crate) fn evaluate_local_routing_health(
     if state != "connected" || routing_mode != VpnRoutingMode::SplitGateway {
         return (None, None);
     }
-    let live_attached_for_profile = match fetch {
-        LocalGatewayFetch::Ready(st) => st
-            .active_profiles
-            .as_deref()
-            .is_some_and(|ids| ids.iter().any(|id| id == profile_id)),
-        _ => false,
-    };
-    if domains.is_empty() && !live_attached_for_profile {
-        return if routes.is_empty() {
-            (
+    let userspace_routes = is_userspace_cidr_driver(driver) && !routes.is_empty();
+    let live_attached = matches!(
+        fetch,
+        LocalGatewayFetch::Ready(st)
+            if st.active_profiles.as_deref().is_some_and(|ids| ids.iter().any(|id| id == profile_id))
+    );
+    if domains.is_empty() && !live_attached {
+        if routes.is_empty() {
+            return (
                 Some("degraded".into()),
                 Some(EMPTY_DOMAINS_DEGRADED_MSG.into()),
-            )
-        } else {
-            (None, None)
-        };
+            );
+        }
+        // Kernel-TUN routes-only profiles manage their own routes rather than Layer 1 userspace CIDRs.
+        if !userspace_routes
+            && !matches!(fetch, LocalGatewayFetch::Ready(st)
+                if st.recovery_state.as_deref() == Some("captive_portal")
+                    || (st.mode != "inactive" && st.mode != "tun"))
+        {
+            return (None, None);
+        }
     }
     let status = match fetch {
         LocalGatewayFetch::UnsupportedLegacy => return (None, None),
@@ -337,22 +404,16 @@ pub(crate) fn evaluate_local_routing_health(
         LocalGatewayFetch::Ready(st) => st,
     };
     if status.recovery_state.as_deref() == Some("captive_portal") {
-        return (
-            Some("captive_portal".into()),
-            non_empty_trimmed(status.last_recovery_reason.as_deref())
-                .or_else(|| status.problem_reason())
-                .or_else(|| Some(CAPTIVE_PORTAL_DEFAULT_MSG.into())),
-        );
+        let msg = non_empty_trimmed(status.last_recovery_reason.as_deref())
+            .or_else(|| status.problem_reason())
+            .unwrap_or_else(|| CAPTIVE_PORTAL_DEFAULT_MSG.into());
+        return (Some("captive_portal".into()), Some(msg));
     }
     if status.is_missing_dns_for(profile_id) {
-        return (
-            Some("degraded".into()),
-            status.problem_reason().or_else(|| {
-                Some(format!(
-                    "SW_VPN_UPSTREAM_DNS_MISSING: profile '{profile_id}' has no corporate DNS server configured or pushed."
-                ))
-            }),
-        );
+        let msg = status.problem_reason().unwrap_or_else(|| {
+            format!("SW_VPN_UPSTREAM_DNS_MISSING: profile '{profile_id}' has no corporate DNS server configured or pushed.")
+        });
+        return (Some("degraded".into()), Some(msg));
     }
     if status.recovery_state.as_deref() == Some("recovering") {
         return (
@@ -363,8 +424,33 @@ pub(crate) fn evaluate_local_routing_health(
     if status.mode == "proxy_only" {
         return (Some("proxy_only".into()), status.problem_reason());
     }
+    let missing = if userspace_routes {
+        missing_userspace_routes(profile_id, routes, status)
+    } else {
+        Vec::new()
+    };
+    let missing_msg = |prefix: &str| {
+        format!(
+            "{prefix} route(s) {} were rejected or conflict with another route.",
+            missing.join(", ")
+        )
+    };
     if status.healthy && status.mode == "tun" {
+        if !missing.is_empty() {
+            let pfx = if domains.is_empty() {
+                "Configured"
+            } else {
+                "Local split-DNS is active, but configured"
+            };
+            return (Some("degraded".into()), Some(missing_msg(pfx)));
+        }
         if !status.includes_active_profile(profile_id) {
+            if userspace_routes && domains.is_empty() {
+                return (
+                    Some("degraded".into()),
+                    Some("Configured VPN routes are unavailable or conflict with local/other routes.".into()),
+                );
+            }
             return (Some("attaching".into()), None);
         }
         return match dns_probe {
@@ -373,17 +459,21 @@ pub(crate) fn evaluate_local_routing_health(
         };
     }
     if status.mode == "inactive" {
+        if !missing.is_empty() {
+            let msg = status
+                .problem_reason()
+                .unwrap_or_else(|| missing_msg("Configured"));
+            return (Some("degraded".into()), Some(msg));
+        }
         return match status.problem_reason() {
             Some(reason) => (Some("degraded".into()), Some(reason)),
             None => (Some("attaching".into()), None),
         };
     }
-    (
-        Some("degraded".into()),
-        status
-            .problem_reason()
-            .or_else(|| Some(LOCAL_DNS_UNRESPONSIVE_MSG.into())),
-    )
+    let msg = status
+        .problem_reason()
+        .unwrap_or_else(|| LOCAL_DNS_UNRESPONSIVE_MSG.into());
+    (Some("degraded".into()), Some(msg))
 }
 
 impl HostVpnProfileStore {
@@ -443,7 +533,7 @@ impl HostVpnProfileStore {
         let snap = match self
             .local_watchdog
             .latest()
-            .filter(|snap| now_ms.saturating_sub(snap.checked_at_ms) <= fresh_ms)
+            .filter(|s| now_ms.saturating_sub(s.checked_at_ms) <= fresh_ms)
         {
             Some(snap) => snap,
             None => self.refresh_local_watchdog().await,
@@ -452,21 +542,20 @@ impl HostVpnProfileStore {
             return None;
         }
         match snap.fetch {
-            LocalGatewayFetch::Ready(status) if status.mode == "tun" && status.healthy => {
-                Some(status.resolved_dns_ip())
+            LocalGatewayFetch::Ready(s) if s.mode == "tun" && s.healthy => {
+                Some(s.resolved_dns_ip())
             }
             _ => None,
         }
     }
 
-    /// Fetches `/v1/local-gateway`, probes live UDP DNS when `tun` is healthy, and stores the
-    /// result in the watchdog cache.
+    /// Fetches `/v1/local-gateway`, probes live UDP DNS when `tun` is healthy, and caches it.
     pub(crate) async fn refresh_local_watchdog(&self) -> LocalWatchdogSnapshot {
         let fetch = self.fetch_local_gateway_for_active().await;
         let dns_probe = match &fetch {
-            LocalGatewayFetch::Ready(status) if status.healthy && status.mode == "tun" => Some(
-                probe_local_dns_health(status.resolved_dns_ip(), LOCAL_DNS_PROBE_TIMEOUT).await,
-            ),
+            LocalGatewayFetch::Ready(s) if s.healthy && s.mode == "tun" => {
+                Some(probe_local_dns_health(s.resolved_dns_ip(), LOCAL_DNS_PROBE_TIMEOUT).await)
+            }
             _ => None,
         };
         let snapshot = LocalWatchdogSnapshot {
@@ -478,8 +567,7 @@ impl HostVpnProfileStore {
         snapshot
     }
 
-    /// Lazily spawns the periodic background local DNS health watchdog (15s interval) once per
-    /// store instance. Uses a `Weak` reference so the task exits once the store is dropped.
+    /// Spawns the 15s local DNS watchdog once per store; exits once the store is dropped.
     pub(crate) fn ensure_local_dns_watchdog_started(self: &Arc<Self>) {
         if self.local_watchdog.started.swap(true, Ordering::AcqRel) {
             return;
@@ -500,9 +588,7 @@ impl HostVpnProfileStore {
                     reason = "periodic local DNS health watchdog runs on real-time 15s interval"
                 )]
                 tokio::time::sleep(LOCAL_DNS_WATCHDOG_INTERVAL).await;
-                let Some(store) = weak.upgrade() else {
-                    break;
-                };
+                let Some(store) = weak.upgrade() else { break };
                 let _ = store.refresh_local_watchdog().await;
             }
         });
@@ -526,6 +612,7 @@ impl HostVpnProfileStore {
         for row in rows.iter_mut() {
             let (l_state, l_problem) = evaluate_local_routing_health(
                 &row.id,
+                row.driver,
                 row.routing_mode,
                 &row.domains,
                 &row.routes,
@@ -652,6 +739,7 @@ mod tests {
     fn empty_targets_and_non_split_modes_are_classified_accurately() {
         let (state, problem) = evaluate_local_routing_health(
             "work",
+            VpnDriver::OpenVpn,
             VpnRoutingMode::SplitGateway,
             &[],
             &[],
@@ -666,11 +754,12 @@ mod tests {
                 .is_some_and(|p| p.contains("no work domains"))
         );
 
-        // CIDR-only split profile with routes and no domains must NOT be falsely degraded.
+        // Kernel-TUN CIDR-only split profile with routes and no domains must NOT be falsely degraded.
         let routes = vec!["10.42.0.0/16".to_owned()];
         assert_eq!(
             evaluate_local_routing_health(
                 "work",
+                VpnDriver::OpenVpn,
                 VpnRoutingMode::SplitGateway,
                 &[],
                 &routes,
@@ -686,6 +775,7 @@ mod tests {
         assert_eq!(
             evaluate_local_routing_health(
                 "work",
+                VpnDriver::OpenVpn,
                 VpnRoutingMode::ProxyOnly,
                 &domains,
                 &[],
@@ -698,6 +788,7 @@ mod tests {
         assert_eq!(
             evaluate_local_routing_health(
                 "work",
+                VpnDriver::OpenVpn,
                 VpnRoutingMode::FullTunnel,
                 &domains,
                 &[],
@@ -710,6 +801,7 @@ mod tests {
 
         let (disc_state, disc_problem) = evaluate_local_routing_health(
             "work",
+            VpnDriver::OpenVpn,
             VpnRoutingMode::SplitGateway,
             &[],
             &[],
@@ -732,6 +824,7 @@ mod tests {
         assert_eq!(
             evaluate_local_routing_health(
                 "work",
+                VpnDriver::OpenVpn,
                 VpnRoutingMode::SplitGateway,
                 &domains,
                 &[],
@@ -744,6 +837,7 @@ mod tests {
         assert_eq!(
             evaluate_local_routing_health(
                 "work",
+                VpnDriver::OpenVpn,
                 VpnRoutingMode::SplitGateway,
                 &domains,
                 &[],
@@ -766,6 +860,7 @@ mod tests {
         assert_eq!(
             evaluate_local_routing_health(
                 "profile-a",
+                VpnDriver::OpenVpn,
                 VpnRoutingMode::SplitGateway,
                 &domains,
                 &[],
@@ -778,6 +873,7 @@ mod tests {
         assert_eq!(
             evaluate_local_routing_health(
                 "profile-b",
+                VpnDriver::OpenVpn,
                 VpnRoutingMode::SplitGateway,
                 &domains,
                 &[],
@@ -797,6 +893,7 @@ mod tests {
         assert_eq!(
             evaluate_local_routing_health(
                 "work",
+                VpnDriver::OpenVpn,
                 VpnRoutingMode::SplitGateway,
                 &domains,
                 &[],
@@ -815,6 +912,7 @@ mod tests {
         assert_eq!(
             evaluate_local_routing_health(
                 "work",
+                VpnDriver::OpenVpn,
                 VpnRoutingMode::SplitGateway,
                 &domains,
                 &[],
@@ -833,6 +931,7 @@ mod tests {
         assert_eq!(
             evaluate_local_routing_health(
                 "work",
+                VpnDriver::OpenVpn,
                 VpnRoutingMode::SplitGateway,
                 &domains,
                 &[],
@@ -848,6 +947,7 @@ mod tests {
         assert_eq!(
             evaluate_local_routing_health(
                 "profile-a",
+                VpnDriver::OpenVpn,
                 VpnRoutingMode::SplitGateway,
                 &[],
                 &[],
@@ -861,6 +961,7 @@ mod tests {
         assert_eq!(
             evaluate_local_routing_health(
                 "work",
+                VpnDriver::OpenVpn,
                 VpnRoutingMode::SplitGateway,
                 &domains,
                 &[],
@@ -877,6 +978,7 @@ mod tests {
         assert_eq!(
             evaluate_local_routing_health(
                 "work",
+                VpnDriver::OpenVpn,
                 VpnRoutingMode::SplitGateway,
                 &domains,
                 &[],
@@ -896,6 +998,7 @@ mod tests {
         assert_eq!(
             evaluate_local_routing_health(
                 "work",
+                VpnDriver::OpenVpn,
                 VpnRoutingMode::SplitGateway,
                 &domains,
                 &[],
@@ -1107,6 +1210,7 @@ mod tests {
         assert_eq!(
             evaluate_local_routing_health(
                 "work",
+                VpnDriver::OpenVpn,
                 VpnRoutingMode::SplitGateway,
                 &domains,
                 &[],
@@ -1131,6 +1235,7 @@ mod tests {
         assert_eq!(
             evaluate_local_routing_health(
                 "work",
+                VpnDriver::OpenVpn,
                 VpnRoutingMode::SplitGateway,
                 &domains,
                 &[],
@@ -1161,6 +1266,7 @@ mod tests {
         assert_eq!(
             evaluate_local_routing_health(
                 "beta",
+                VpnDriver::OpenVpn,
                 VpnRoutingMode::SplitGateway,
                 &domains,
                 &[],
@@ -1176,6 +1282,7 @@ mod tests {
         assert_eq!(
             evaluate_local_routing_health(
                 "alpha",
+                VpnDriver::OpenVpn,
                 VpnRoutingMode::SplitGateway,
                 &domains,
                 &[],
@@ -1198,6 +1305,7 @@ mod tests {
         assert_eq!(
             evaluate_local_routing_health(
                 "work",
+                VpnDriver::OpenVpn,
                 VpnRoutingMode::SplitGateway,
                 &domains,
                 &[],
@@ -1223,6 +1331,7 @@ mod tests {
         assert_eq!(
             evaluate_local_routing_health(
                 "work",
+                VpnDriver::OpenVpn,
                 VpnRoutingMode::SplitGateway,
                 &domains,
                 &[],
@@ -1232,5 +1341,358 @@ mod tests {
             ),
             (Some("ready".into()), None)
         );
+    }
+
+    #[test]
+    fn decodes_routes_field_and_classifies_userspace_vs_kernel_routes_only_profiles() {
+        let with_routes: LocalGatewayStatus = serde_json::from_str(
+            r#"{
+                "running": true,
+                "mode": "tun",
+                "healthy": true,
+                "active_profiles": ["wg-lab"],
+                "routes": ["10.55.0.0/16"]
+            }"#,
+        )
+        .expect("decode routes");
+        assert_eq!(
+            with_routes.routes.as_deref(),
+            Some(&["10.55.0.0/16".to_owned()][..])
+        );
+
+        let null_routes: LocalGatewayStatus =
+            serde_json::from_str(r#"{"routes": null}"#).expect("decode null routes");
+        assert_eq!(null_routes.routes, None);
+
+        let omitted_routes: LocalGatewayStatus =
+            serde_json::from_str(r#"{}"#).expect("decode omitted routes");
+        assert_eq!(omitted_routes.routes, None);
+
+        let routes = vec!["10.55.0.0/16".to_owned()];
+
+        // Userspace routes-only profile attached in Layer 1 evaluates normally -> ready.
+        assert_eq!(
+            evaluate_local_routing_health(
+                "wg-lab",
+                VpnDriver::WireGuard,
+                VpnRoutingMode::SplitGateway,
+                &[],
+                &routes,
+                "connected",
+                &LocalGatewayFetch::Ready(with_routes.clone()),
+                Some(&Ok(())),
+            ),
+            (Some("ready".into()), None)
+        );
+
+        // Userspace routes-only profile with failing DNS probe degrades honestly.
+        assert_eq!(
+            evaluate_local_routing_health(
+                "wg-lab",
+                VpnDriver::WireGuard,
+                VpnRoutingMode::SplitGateway,
+                &[],
+                &routes,
+                "connected",
+                &LocalGatewayFetch::Ready(with_routes.clone()),
+                Some(&Err(LOCAL_DNS_UNRESPONSIVE_MSG.into())),
+            ),
+            (
+                Some("degraded".into()),
+                Some(LOCAL_DNS_UNRESPONSIVE_MSG.into())
+            )
+        );
+
+        // Kernel-TUN routes-only profile NOT in active_profiles stays neutral (None, None).
+        assert_eq!(
+            evaluate_local_routing_health(
+                "ovpn-kernel",
+                VpnDriver::OpenVpn,
+                VpnRoutingMode::SplitGateway,
+                &[],
+                &routes,
+                "connected",
+                &LocalGatewayFetch::Ready(with_routes),
+                Some(&Ok(())),
+            ),
+            (None, None)
+        );
+
+        // Inactive Layer 1 with unattached kernel-TUN routes-only profile stays neutral (None, None).
+        let inactive = LocalGatewayFetch::Ready(LocalGatewayStatus {
+            running: false,
+            mode: "inactive".into(),
+            healthy: false,
+            ..LocalGatewayStatus::default()
+        });
+        assert_eq!(
+            evaluate_local_routing_health(
+                "ovpn-kernel",
+                VpnDriver::OpenVpn,
+                VpnRoutingMode::SplitGateway,
+                &[],
+                &routes,
+                "connected",
+                &inactive,
+                None,
+            ),
+            (None, None)
+        );
+
+        // Captive portal is still surfaced even for unattached routes-only profiles.
+        let cp = LocalGatewayFetch::Ready(LocalGatewayStatus {
+            running: true,
+            mode: "inactive".into(),
+            healthy: false,
+            recovery_state: Some("captive_portal".into()),
+            last_recovery_reason: Some("SW_VPN_CAPTIVE_PORTAL: Cafe login required".into()),
+            ..LocalGatewayStatus::default()
+        });
+        assert_eq!(
+            evaluate_local_routing_health(
+                "ovpn-kernel",
+                VpnDriver::OpenVpn,
+                VpnRoutingMode::SplitGateway,
+                &[],
+                &routes,
+                "connected",
+                &cp,
+                None,
+            ),
+            (
+                Some("captive_portal".into()),
+                Some("SW_VPN_CAPTIVE_PORTAL: Cafe login required".into()),
+            )
+        );
+    }
+
+    #[test]
+    fn verifies_userspace_cidr_routes_and_ignores_kernel_tun_routes() {
+        let domains = vec!["corp.example".to_owned()];
+        let routes = vec!["10.55.1.1/16".to_owned()];
+
+        // 1. Userspace routes-only profile with route in rejected_routes -> degraded.
+        let rejected_inactive: LocalGatewayStatus = serde_json::from_str(
+            r#"{
+                "running": false,
+                "mode": "inactive",
+                "healthy": false,
+                "rejected_routes": ["10.55.0.0/16"]
+            }"#,
+        )
+        .expect("decode rejected_routes");
+        let (st, msg) = evaluate_local_routing_health(
+            "wg-lab",
+            VpnDriver::WireGuard,
+            VpnRoutingMode::SplitGateway,
+            &[],
+            &routes,
+            "connected",
+            &LocalGatewayFetch::Ready(rejected_inactive),
+            None,
+        );
+        assert_eq!(st.as_deref(), Some("degraded"));
+        assert!(msg.as_deref().is_some_and(|m| m.contains("10.55.1.1/16")));
+
+        // 2. Userspace routes-only profile lost conflict (omitted from active_profiles and routes).
+        let other_only = LocalGatewayFetch::Ready(LocalGatewayStatus {
+            running: true,
+            mode: "tun".into(),
+            healthy: true,
+            active_profiles: Some(vec!["other".into()]),
+            routes: Some(vec!["10.99.0.0/16".into()]),
+            ..LocalGatewayStatus::default()
+        });
+        let (st, msg) = evaluate_local_routing_health(
+            "wg-lab",
+            VpnDriver::WireGuard,
+            VpnRoutingMode::SplitGateway,
+            &[],
+            &routes,
+            "connected",
+            &other_only,
+            Some(&Ok(())),
+        );
+        assert_eq!(st.as_deref(), Some("degraded"));
+        assert!(msg.as_deref().is_some_and(|m| m.contains("10.55.1.1/16")));
+
+        // 2b. Same when routes is omitted via omitempty while another profile keeps TUN up.
+        let other_no_routes = LocalGatewayFetch::Ready(LocalGatewayStatus {
+            running: true,
+            mode: "tun".into(),
+            healthy: true,
+            active_profiles: Some(vec!["other".into()]),
+            routes: None,
+            ..LocalGatewayStatus::default()
+        });
+        let (st, msg) = evaluate_local_routing_health(
+            "wg-lab",
+            VpnDriver::WireGuard,
+            VpnRoutingMode::SplitGateway,
+            &[],
+            &routes,
+            "connected",
+            &other_no_routes,
+            Some(&Ok(())),
+        );
+        assert_eq!(st.as_deref(), Some("degraded"));
+        assert!(msg.as_deref().is_some_and(|m| m.contains("conflict")));
+
+        // 3. Userspace domains+routes profile whose route was rejected -> degraded.
+        let rejected_tun = LocalGatewayFetch::Ready(LocalGatewayStatus {
+            running: true,
+            mode: "tun".into(),
+            healthy: true,
+            active_profiles: Some(vec!["oc-work".into()]),
+            rejected_routes: Some(vec!["10.55.0.0/16".into()]),
+            ..LocalGatewayStatus::default()
+        });
+        let (st, msg) = evaluate_local_routing_health(
+            "oc-work",
+            VpnDriver::OpenConnect,
+            VpnRoutingMode::SplitGateway,
+            &domains,
+            &routes,
+            "connected",
+            &rejected_tun,
+            Some(&Ok(())),
+        );
+        assert_eq!(st.as_deref(), Some("degraded"));
+        assert!(
+            msg.as_deref().is_some_and(
+                |m| m.contains("Local split-DNS is active") && m.contains("10.55.1.1/16")
+            )
+        );
+
+        // 4. Userspace domains+routes with canonical CIDR present in status.routes -> ready.
+        let ok_tun = LocalGatewayFetch::Ready(LocalGatewayStatus {
+            running: true,
+            mode: "tun".into(),
+            healthy: true,
+            active_profiles: Some(vec!["oc-work".into()]),
+            routes: Some(vec!["10.55.0.0/16".into()]),
+            ..LocalGatewayStatus::default()
+        });
+        assert_eq!(
+            evaluate_local_routing_health(
+                "oc-work",
+                VpnDriver::OpenConnect,
+                VpnRoutingMode::SplitGateway,
+                &domains,
+                &routes,
+                "connected",
+                &ok_tun,
+                Some(&Ok(())),
+            ),
+            (Some("ready".into()), None)
+        );
+
+        // 5. OpenVPN domains+routes where status.routes omits OpenVPN's kernel route -> still ready.
+        assert_eq!(
+            evaluate_local_routing_health(
+                "ovpn-work",
+                VpnDriver::OpenVpn,
+                VpnRoutingMode::SplitGateway,
+                &domains,
+                &routes,
+                "connected",
+                &LocalGatewayFetch::Ready(LocalGatewayStatus {
+                    running: true,
+                    mode: "tun".into(),
+                    healthy: true,
+                    active_profiles: Some(vec!["ovpn-work".into()]),
+                    routes: Some(vec!["10.99.0.0/16".into()]),
+                    ..LocalGatewayStatus::default()
+                }),
+                Some(&Ok(())),
+            ),
+            (Some("ready".into()), None)
+        );
+
+        // 6. OpenVPN routes-only profile -> (None, None).
+        assert_eq!(
+            evaluate_local_routing_health(
+                "ovpn-routes",
+                VpnDriver::OpenVpn,
+                VpnRoutingMode::SplitGateway,
+                &[],
+                &routes,
+                "connected",
+                &other_only,
+                Some(&Ok(())),
+            ),
+            (None, None)
+        );
+
+        // 7. Two domain+route profiles claiming the same /8: only the route_owners winner is ready.
+        let shared_ten = vec!["10.0.0.0/8".to_owned()];
+        let conflict_owners = LocalGatewayFetch::Ready(LocalGatewayStatus {
+            running: true,
+            mode: "tun".into(),
+            healthy: true,
+            active_profiles: Some(vec!["wg-a".into(), "wg-b".into()]),
+            routes: Some(vec!["10.0.0.0/8".into()]),
+            route_owners: Some(BTreeMap::from([("10.0.0.0/8".into(), "wg-a".into())])),
+            ..LocalGatewayStatus::default()
+        });
+        assert_eq!(
+            evaluate_local_routing_health(
+                "wg-a",
+                VpnDriver::WireGuard,
+                VpnRoutingMode::SplitGateway,
+                &domains,
+                &shared_ten,
+                "connected",
+                &conflict_owners,
+                Some(&Ok(())),
+            ),
+            (Some("ready".into()), None)
+        );
+        let (st, msg) = evaluate_local_routing_health(
+            "wg-b",
+            VpnDriver::WireGuard,
+            VpnRoutingMode::SplitGateway,
+            &domains,
+            &shared_ten,
+            "connected",
+            &conflict_owners,
+            Some(&Ok(())),
+        );
+        assert_eq!(st.as_deref(), Some("degraded"));
+        assert!(msg.as_deref().is_some_and(|m| m.contains("10.0.0.0/8")));
+
+        // 8. Routes-only loser claiming 10.0.0.0/8 (both with and without route_owners) -> degraded, never attaching.
+        let (st, msg) = evaluate_local_routing_health(
+            "wg-loser",
+            VpnDriver::WireGuard,
+            VpnRoutingMode::SplitGateway,
+            &[],
+            &shared_ten,
+            "connected",
+            &conflict_owners,
+            Some(&Ok(())),
+        );
+        assert_eq!(st.as_deref(), Some("degraded"));
+        assert!(msg.as_deref().is_some_and(|m| m.contains("10.0.0.0/8")));
+
+        let legacy_conflict_no_owners = LocalGatewayFetch::Ready(LocalGatewayStatus {
+            running: true,
+            mode: "tun".into(),
+            healthy: true,
+            active_profiles: Some(vec!["wg-a".into()]),
+            routes: Some(vec!["10.0.0.0/8".into()]),
+            ..LocalGatewayStatus::default()
+        });
+        let (st, _) = evaluate_local_routing_health(
+            "wg-loser",
+            VpnDriver::WireGuard,
+            VpnRoutingMode::SplitGateway,
+            &[],
+            &shared_ten,
+            "connected",
+            &legacy_conflict_no_owners,
+            Some(&Ok(())),
+        );
+        assert_eq!(st.as_deref(), Some("degraded"));
     }
 }
