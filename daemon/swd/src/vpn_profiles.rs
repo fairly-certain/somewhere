@@ -40,6 +40,7 @@ pub struct HostVpnProfileStore {
     connect_owners: Arc<Mutex<BTreeMap<String, sw_kernel::OperationId>>>,
     connect_runtime: std::sync::OnceLock<tokio::runtime::Handle>,
     connect_tasks: std::sync::Mutex<tokio::task::JoinSet<()>>,
+    pub(crate) local_watchdog: Arc<local::LocalWatchdogState>,
 }
 
 impl HostVpnProfileStore {
@@ -72,6 +73,7 @@ impl HostVpnProfileStore {
             connect_owners: Arc::default(),
             connect_runtime: std::sync::OnceLock::new(),
             connect_tasks: std::sync::Mutex::default(),
+            local_watchdog: Arc::default(),
         }
     }
 
@@ -249,6 +251,7 @@ impl HostVpnProfileStore {
             })
             .collect();
         out.sort_by(|a, b| b.default.cmp(&a.default).then_with(|| a.id.cmp(&b.id)));
+        self.enrich_rows_with_local_health(&mut out).await;
         out
     }
 }
@@ -509,11 +512,7 @@ impl VpnProfileStore for HostVpnProfileStore {
                         .unwrap_or_default();
                 }
                 self.save_file(&cfg)?;
-                if let Some(netd) = netd_after_delete
-                    && !cfg.default.is_empty()
-                {
-                    let _ = self.sync_netd_default(&netd, &cfg, &cfg.default).await;
-                }
+                self.sync_after_delete(netd_after_delete, &cfg).await;
                 let dir = self.profile_dir(&id);
                 if dir.exists() {
                     let _ = std::fs::remove_dir_all(&dir);
@@ -559,6 +558,7 @@ impl VpnProfileStore for HostVpnProfileStore {
         req: ProfileConnectRequest,
     ) -> EffectFuture<'static, Result<(StoredProfileRow, Vec<StoredProfileRow>), String>> {
         Box::pin(async move {
+            self.ensure_local_dns_watchdog_started();
             let runtime = self
                 .connect_runtime
                 .get_or_init(tokio::runtime::Handle::current);
@@ -599,7 +599,10 @@ impl VpnProfileStore for HostVpnProfileStore {
                 .find_profile(&cfg, &id)
                 .ok_or_else(|| format!("unknown VPN profile {id:?}"))?;
             let live = self.fetch_live_statuses().await;
-            Ok(self.to_row(&cfg, &stored, live.get(&id)))
+            let mut row = self.to_row(&cfg, &stored, live.get(&id));
+            self.enrich_rows_with_local_health(std::slice::from_mut(&mut row))
+                .await;
+            Ok(row)
         })
     }
 
@@ -652,6 +655,8 @@ impl VpnProfileStore for HostVpnProfileStore {
 
 #[path = "vpn_profiles_cidr.rs"]
 mod cidr;
+#[path = "vpn_profiles_local.rs"]
+pub(crate) mod local;
 
 use cidr::validate_profile_cidrs;
 

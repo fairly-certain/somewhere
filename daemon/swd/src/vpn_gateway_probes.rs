@@ -18,9 +18,11 @@ use sw_family_vpn::{
 };
 
 pub(crate) use crate::vpn_gateway_dns::{
-    TAILSCALE_MAGIC_DNS, ip_in_cidr, ipv4_in_cidr, parse_linux_dns_precedence,
-    parse_macos_scutil_dns_precedence,
+    DnsExpectation, ip_in_cidr, ipv4_in_cidr, parse_linux_dns_precedence,
+    parse_linux_dns_precedence_with, parse_macos_scutil_dns_precedence,
+    parse_macos_scutil_dns_precedence_with,
 };
+use crate::vpn_profiles::local::{expected_native_dns_prefix, os_dns_precedence_messages};
 
 const SYNTHETIC_BENCHMARK_POOL: &str = "198.18.0.0/15";
 const PROBE_TIMEOUT: Duration = Duration::from_secs(4);
@@ -229,7 +231,9 @@ async fn probe_os_dns_precedence(
     runner: &dyn ProcessRunner,
     split_domains: &[String],
     resolv_conf_override: Option<&str>,
+    expectation: DnsExpectation,
 ) -> GatewayCapabilityCheck {
+    let (ok_msg, fix_msg) = os_dns_precedence_messages(expectation, cfg!(target_os = "macos"));
     if cfg!(target_os = "macos") {
         let req = ProcessRequest {
             program: "scutil".into(),
@@ -240,27 +244,16 @@ async fn probe_os_dns_precedence(
         };
         match runner.run(req).await {
             Ok(out) if out.status == 0 => {
-                match parse_macos_scutil_dns_precedence(
-                    &String::from_utf8_lossy(&out.stdout),
-                    split_domains,
-                ) {
-                    Ok(()) => cap(
-                        "os_dns_precedence",
-                        "ok",
-                        format!(
-                            "macOS `scutil --dns` routes protected DNS through Tailscale MagicDNS ({TAILSCALE_MAGIC_DNS}) without lower-order or domain-specific hijacks."
-                        ),
-                        None,
-                    ),
-                    Err(msg) => cap(
-                        "os_dns_precedence",
-                        "fail",
-                        msg,
-                        Some(
-                            "Disconnect any competing full-tunnel VPN or update OpenVPN config so no unscoped global or domain-specific resolver preempts Tailscale MagicDNS (100.100.100.100)."
-                                .into(),
-                        ),
-                    ),
+                let text = String::from_utf8_lossy(&out.stdout);
+                let parsed = match expectation {
+                    DnsExpectation::TailscaleMagicDns => {
+                        parse_macos_scutil_dns_precedence(&text, split_domains)
+                    }
+                    local => parse_macos_scutil_dns_precedence_with(&text, split_domains, local),
+                };
+                match parsed {
+                    Ok(()) => cap("os_dns_precedence", "ok", ok_msg, None),
+                    Err(msg) => cap("os_dns_precedence", "fail", msg, Some(fix_msg)),
                 }
             }
             Ok(out) => cap(
@@ -294,24 +287,20 @@ async fn probe_os_dns_precedence(
             Some(text) => text.to_owned(),
             None => std::fs::read_to_string("/etc/resolv.conf").unwrap_or_default(),
         };
-        match parse_linux_dns_precedence(resolvectl_out.as_deref(), &resolv_conf, split_domains) {
-            Ok(()) => cap(
-                "os_dns_precedence",
-                "ok",
-                format!(
-                    "Linux OS resolver routes split-DNS domains through Tailscale MagicDNS ({TAILSCALE_MAGIC_DNS})."
-                ),
-                None,
+        let parsed = match expectation {
+            DnsExpectation::TailscaleMagicDns => {
+                parse_linux_dns_precedence(resolvectl_out.as_deref(), &resolv_conf, split_domains)
+            }
+            local => parse_linux_dns_precedence_with(
+                resolvectl_out.as_deref(),
+                &resolv_conf,
+                split_domains,
+                local,
             ),
-            Err(msg) => cap(
-                "os_dns_precedence",
-                "fail",
-                msg,
-                Some(
-                    "Check `resolvectl status` and `/etc/resolv.conf` so Tailscale MagicDNS (100.100.100.100) handles your split-DNS domains."
-                        .into(),
-                ),
-            ),
+        };
+        match parsed {
+            Ok(()) => cap("os_dns_precedence", "ok", ok_msg, None),
+            Err(msg) => cap("os_dns_precedence", "fail", msg, Some(fix_msg)),
         }
     }
 }
@@ -514,6 +503,7 @@ pub(crate) async fn run_reachability_probes(
     advertised_prefix: Option<&str>,
     owned_domains: &[String],
     options: &GatewayVerifyOptions,
+    expectation: DnsExpectation,
 ) -> Vec<GatewayCapabilityCheck> {
     run_reachability_probes_with_resolv(
         runner,
@@ -522,6 +512,7 @@ pub(crate) async fn run_reachability_probes(
         owned_domains,
         options,
         None,
+        expectation,
     )
     .await
 }
@@ -533,6 +524,7 @@ async fn run_reachability_probes_with_resolv(
     owned_domains: &[String],
     options: &GatewayVerifyOptions,
     resolv_conf_override: Option<&str>,
+    expectation: DnsExpectation,
 ) -> Vec<GatewayCapabilityCheck> {
     let mut checks = Vec::new();
     let protected_domains: Vec<String> = owned_domains
@@ -545,8 +537,15 @@ async fn run_reachability_probes_with_resolv(
         .collect();
 
     if placement != GatewayPlacement::Off || !protected_domains.is_empty() {
-        checks
-            .push(probe_os_dns_precedence(runner, &protected_domains, resolv_conf_override).await);
+        checks.push(
+            probe_os_dns_precedence(
+                runner,
+                &protected_domains,
+                resolv_conf_override,
+                expectation,
+            )
+            .await,
+        );
     }
 
     let canary_host = options
@@ -554,9 +553,12 @@ async fn run_reachability_probes_with_resolv(
         .as_deref()
         .map(str::trim)
         .filter(|h| !h.is_empty());
-    if placement != GatewayPlacement::Off {
+    let effective_prefix = expected_native_dns_prefix(expectation, advertised_prefix);
+    if placement != GatewayPlacement::Off
+        || matches!(expectation, DnsExpectation::LocalLayer1 { .. })
+    {
         if let Some(canary) = canary_host {
-            if let Some(prefix) = advertised_prefix {
+            if let Some(prefix) = effective_prefix {
                 let (check, validated_addrs) = probe_native_app_dns(canary, prefix).await;
                 checks.push(check);
                 if let Some(addrs) = validated_addrs {
@@ -640,6 +642,7 @@ mod tests {
     use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6};
 
     use super::*;
+    use crate::vpn_gateway_dns::{DnsExpectation, LOCAL_LAYER1_DNS_IP};
 
     #[test]
     fn macos_scutil_rejects_openvpn_27_order_5000_hijack() {
@@ -1081,6 +1084,7 @@ Link 3 (tailscale0)
             &["corp.example".into()],
             &GatewayVerifyOptions::default(),
             Some("nameserver 127.0.0.53\n"),
+            DnsExpectation::TailscaleMagicDns,
         )
         .await;
         let os_dns = checks
@@ -1119,6 +1123,7 @@ Link 3 (tailscale0)
             &["corp.example".into()],
             &opts,
             Some("nameserver 127.0.0.53\n"),
+            DnsExpectation::TailscaleMagicDns,
         )
         .await;
         let native_dns = checks
@@ -1253,5 +1258,164 @@ Link 3 (tailscale0)
             cap("tls_canary", "ok", "ok", None),
         ];
         assert_eq!(compute_verdicts(&warn_os).local_reachability, "degraded");
+    }
+
+    #[test]
+    fn macos_local_layer1_accepts_order_103000_alongside_tailscale_global_101400() {
+        let local_dns = DnsExpectation::LocalLayer1 {
+            dns_ip: LOCAL_LAYER1_DNS_IP,
+        };
+        let scutil = r#"
+DNS configuration
+
+resolver #1
+  search domain[0] : tail1234.ts.net
+  nameserver[0] : 100.100.100.100
+  flags    : Request A records
+  order    : 101400
+
+resolver #2
+  domain   : corp.example
+  nameserver[0] : 198.19.252.2
+  flags    : Request A records
+  order    : 103000
+"#;
+        assert_eq!(
+            parse_macos_scutil_dns_precedence_with(scutil, &["corp.example".into()], local_dns),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn macos_local_layer1_rejects_more_specific_tailscale_subdomain_override() {
+        let local_dns = DnsExpectation::LocalLayer1 {
+            dns_ip: LOCAL_LAYER1_DNS_IP,
+        };
+        let scutil = r#"
+DNS configuration
+
+resolver #1
+  search domain[0] : tail1234.ts.net
+  nameserver[0] : 100.100.100.100
+  flags    : Request A records
+  order    : 101400
+
+resolver #2
+  domain   : corp.example
+  nameserver[0] : 198.19.252.2
+  flags    : Request A records
+  order    : 103000
+
+resolver #3
+  domain   : tools.corp.example
+  nameserver[0] : 100.100.100.100
+  flags    : Request A records
+  order    : 101400
+"#;
+        let err =
+            parse_macos_scutil_dns_precedence_with(scutil, &["corp.example".into()], local_dns)
+                .expect_err("more-specific Tailscale suffix must be caught");
+        assert!(err.starts_with("SW_VPN_OS_DNS_HIJACKED:"), "{err}");
+        assert!(err.contains("tools.corp.example"), "{err}");
+        assert!(err.contains("100.100.100.100"), "{err}");
+    }
+
+    #[test]
+    fn macos_local_layer1_rejects_mixed_nameservers() {
+        let local_dns = DnsExpectation::LocalLayer1 {
+            dns_ip: LOCAL_LAYER1_DNS_IP,
+        };
+        let scutil = r#"
+DNS configuration
+
+resolver #1
+  domain   : corp.example
+  nameserver[0] : 198.19.252.2
+  nameserver[1] : 1.1.1.1
+  flags    : Request A records
+  order    : 103000
+"#;
+        let err =
+            parse_macos_scutil_dns_precedence_with(scutil, &["corp.example".into()], local_dns)
+                .expect_err("mixed nameservers must be rejected");
+        assert!(err.starts_with("SW_VPN_OS_DNS_HIJACKED:"), "{err}");
+        assert!(err.contains("1.1.1.1"), "{err}");
+    }
+
+    #[test]
+    fn linux_local_layer1_accepts_healthy_sw_local0_link() {
+        let local_dns = DnsExpectation::LocalLayer1 {
+            dns_ip: LOCAL_LAYER1_DNS_IP,
+        };
+        let resolvectl = r#"
+Link 3 (tailscale0)
+       DNS Servers: 100.100.100.100
+        DNS Domain: tail1234.ts.net
+
+Link 9 (sw-local0)
+       DNS Servers: 198.19.252.2
+        DNS Domain: ~corp.example
+"#;
+        assert_eq!(
+            parse_linux_dns_precedence_with(
+                Some(resolvectl),
+                "nameserver 127.0.0.53\n",
+                &["corp.example".into()],
+                local_dns,
+            ),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn linux_local_layer1_rejects_tailscale_parallel_query_race() {
+        let local_dns = DnsExpectation::LocalLayer1 {
+            dns_ip: LOCAL_LAYER1_DNS_IP,
+        };
+        let resolvectl = r#"
+Link 3 (tailscale0)
+       DNS Servers: 100.100.100.100
+        DNS Domain: ~corp.example
+
+Link 9 (sw-local0)
+       DNS Servers: 198.19.252.2
+        DNS Domain: ~corp.example
+"#;
+        let err = parse_linux_dns_precedence_with(
+            Some(resolvectl),
+            "nameserver 127.0.0.53\n",
+            &["corp.example".into()],
+            local_dns,
+        )
+        .expect_err("equal-specificity tailscale0 race must fail");
+        assert!(err.starts_with("SW_VPN_OS_DNS_HIJACKED:"), "{err}");
+        assert!(err.contains("parallel-query race"), "{err}");
+        assert!(err.contains("tailscale0"), "{err}");
+    }
+
+    #[test]
+    fn linux_local_layer1_rejects_more_specific_tailscale_subdomain_override() {
+        let local_dns = DnsExpectation::LocalLayer1 {
+            dns_ip: LOCAL_LAYER1_DNS_IP,
+        };
+        let resolvectl = r#"
+Link 3 (tailscale0)
+       DNS Servers: 100.100.100.100
+        DNS Domain: ~tools.corp.example
+
+Link 9 (sw-local0)
+       DNS Servers: 198.19.252.2
+        DNS Domain: ~corp.example
+"#;
+        let err = parse_linux_dns_precedence_with(
+            Some(resolvectl),
+            "nameserver 127.0.0.53\n",
+            &["corp.example".into()],
+            local_dns,
+        )
+        .expect_err("tailscale0 owning ~tools.corp.example must fail");
+        assert!(err.starts_with("SW_VPN_OS_DNS_HIJACKED:"), "{err}");
+        assert!(err.contains("tools.corp.example"), "{err}");
+        assert!(err.contains("tailscale0"), "{err}");
     }
 }

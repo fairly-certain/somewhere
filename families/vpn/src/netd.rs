@@ -293,6 +293,31 @@ impl NetdClient {
         Ok(())
     }
 
+    /// Pushes a versioned desired-state snapshot via `PUT /v1/desired-state`.
+    ///
+    /// Returns `Ok(false)` on HTTP 404 (older `sw-netd` without desired-state sync), `Ok(true)` on
+    /// 2xx, and `Err(...)` otherwise.
+    pub async fn put_desired_state(&self, body: &serde_json::Value) -> Result<bool, String> {
+        let payload = serde_json::to_vec(body)
+            .map_err(|e| format!("sw-netd put_desired_state serialize failed: {e}"))?;
+        let resp = self
+            .raw_request(
+                "PUT",
+                "/v1/desired-state",
+                Some(payload),
+                None,
+                Self::TIMEOUT,
+            )
+            .await?;
+        if resp.status == 404 {
+            return Ok(false);
+        }
+        if !(200..300).contains(&resp.status) {
+            return Err(decode_error_envelope(resp.status, &resp.body));
+        }
+        Ok(true)
+    }
+
     /// Replaces the Split-DNS rule table via `PUT /v1/dns/rules` and returns the new revision.
     pub async fn replace_dns_rules(
         &self,

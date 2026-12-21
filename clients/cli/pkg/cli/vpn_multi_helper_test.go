@@ -778,3 +778,50 @@ func TestMultiVPNProvenancePrecedesInspectionAndNotFoundRejected(t *testing.T) {
 		}
 	}
 }
+
+func TestMultiHelperUninstallPathsPreservesOpenVPNByDefault(t *testing.T) {
+	t.Parallel()
+
+	darwinDefault := multiHelperUninstallPaths("darwin", false)
+	for _, p := range darwinDefault {
+		if strings.HasSuffix(p, "/openvpn") {
+			t.Fatalf("default darwin uninstall must preserve bundled openvpn, got %v", darwinDefault)
+		}
+	}
+	wantDarwinDefault := []string{
+		multiVPNHelperPlist,
+		filepath.Join(multiVPNHelperDirDarwin, "sw-vpnd-multi"),
+		filepath.Join(multiVPNHelperDirLinux, "sw-vpnd-multi"),
+	}
+	if !reflect.DeepEqual(darwinDefault, wantDarwinDefault) {
+		t.Fatalf("darwin default uninstall paths mismatch:\ngot:  %v\nwant: %v", darwinDefault, wantDarwinDefault)
+	}
+
+	darwinRemove := multiHelperUninstallPaths("darwin", true)
+	foundDarwinOVPN := false
+	for _, p := range darwinRemove {
+		if p == filepath.Join(multiVPNHelperDirDarwin, "openvpn") {
+			foundDarwinOVPN = true
+		}
+	}
+	if !foundDarwinOVPN {
+		t.Fatalf("--remove-openvpn on darwin must remove %s, got %v", filepath.Join(multiVPNHelperDirDarwin, "openvpn"), darwinRemove)
+	}
+
+	linuxDefault := multiHelperUninstallPaths("linux", false)
+	for _, p := range linuxDefault {
+		if strings.HasSuffix(p, "/openvpn") {
+			t.Fatalf("default linux uninstall must preserve bundled openvpn, got %v", linuxDefault)
+		}
+	}
+	linuxRemove := multiHelperUninstallPaths("linux", true)
+	foundLinuxOVPN := false
+	for _, p := range linuxRemove {
+		if p == filepath.Join(multiVPNHelperDirLinux, "openvpn") {
+			foundLinuxOVPN = true
+		}
+	}
+	if !foundLinuxOVPN {
+		t.Fatalf("--remove-openvpn on linux must remove %s, got %v", filepath.Join(multiVPNHelperDirLinux, "openvpn"), linuxRemove)
+	}
+}

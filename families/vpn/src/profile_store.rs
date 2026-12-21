@@ -387,6 +387,10 @@ pub struct StoredProfileRow {
     pub challenge_prompt: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub problem: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_routing_state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_routing_problem: Option<String>,
 }
 
 impl StoredProfileRow {

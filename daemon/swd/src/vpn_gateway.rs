@@ -22,7 +22,9 @@ use sw_kernel::EffectFuture;
 
 use crate::tailscale_client::{DEFAULT_TAILSCALE_API_BASE, TailscaleClient};
 use crate::tailscale_helpers::{evaluate_live_routing, select_next_action};
-use crate::vpn_gateway_dns::{collect_gateway_owned_domains, select_active_gateway_target};
+use crate::vpn_gateway_dns::{
+    DnsExpectation, collect_gateway_owned_domains, select_active_gateway_target,
+};
 use crate::vpn_gateway_netd::{
     HelperGatewayResponse, StoredGatewayState, apply_placement_update, find_live_gateway_socket,
     gateway_socket_candidates, query_bridge_raw, resolve_gateway_socket,
@@ -533,12 +535,17 @@ impl VpnGatewayController for HostVpnGatewayController {
                 gateway_ip.as_deref(),
                 &dns_text,
             );
+            let dns_expectation = match self.profile_store.active_local_layer1_dns_ip().await {
+                Some(dns_ip) => DnsExpectation::LocalLayer1 { dns_ip },
+                None => DnsExpectation::TailscaleMagicDns,
+            };
             let reach_checks = run_reachability_probes(
                 self.runner.as_ref(),
                 state.placement,
                 advertised_prefix.as_deref(),
                 &owned_domains_vec,
                 &options,
+                dns_expectation,
             )
             .await;
             capabilities.extend(reach_checks);

@@ -377,6 +377,8 @@ fn rig_with_conditions(
                 attempt_id: None,
                 challenge_prompt: None,
                 problem: None,
+                local_routing_state: None,
+                local_routing_problem: None,
             },
         );
         *locked(&world.default_profile) = "work".into();

@@ -1,0 +1,1050 @@
+//! Local Layer 1 gateway status querying (`/v1/local-gateway`), UDP DNS watchdog probing,
+//! and honest `local_routing_state` / `local_routing_problem` projection for
+//! [`crate::vpn_profiles::HostVpnProfileStore`].
+
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
+
+use jiff::SignedDuration;
+use serde::Deserialize;
+use sw_compute::{HttpRequest, Transfer};
+use sw_family_vpn::{NetdClient, StoredProfileRow, VpnRoutingMode};
+
+use super::HostVpnProfileStore;
+use crate::vpn_gateway_dns::{DnsExpectation, LOCAL_LAYER1_DNS_IP};
+use crate::vpn_profiles_netd::ActiveVpnBackend;
+
+pub(crate) const LOCAL_DNS_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+pub(crate) const LOCAL_DNS_WATCHDOG_INTERVAL: Duration = Duration::from_secs(15);
+pub(crate) const LOCAL_LAYER1_SYNTHETIC_PREFIX: &str = "198.19.0.0/16";
+const LOCAL_GATEWAY_HTTP_TIMEOUT: SignedDuration = SignedDuration::from_secs(3);
+const LOCAL_DNS_UNRESPONSIVE_MSG: &str =
+    "SW_VPN_LOCAL_DNS_UNRESPONSIVE: local split-DNS responder did not answer";
+const EMPTY_DOMAINS_DEGRADED_MSG: &str =
+    "Connected, but no work domains are configured to route through this VPN.";
+const PROBE_QNAME: &str = "health.somewhere.invalid.";
+
+/// Result of querying `sw-netd` `GET /v1/local-gateway`, distinguishing older legacy helpers
+/// (HTTP 404) from transient transport/HTTP/decode failures.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)]
+pub(crate) enum LocalGatewayFetch {
+    Ready(LocalGatewayStatus),
+    UnsupportedLegacy,
+    Unavailable(String),
+}
+
+/// Cached outcome from the periodic background local DNS health watchdog.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LocalWatchdogSnapshot {
+    pub(crate) fetch: LocalGatewayFetch,
+    pub(crate) dns_probe: Option<Result<(), String>>,
+    pub(crate) checked_at_ms: i64,
+}
+
+/// Shared watchdog cache and single-spawn guard stored on [`HostVpnProfileStore`].
+#[derive(Debug, Default)]
+pub(crate) struct LocalWatchdogState {
+    snapshot: RwLock<Option<LocalWatchdogSnapshot>>,
+    started: AtomicBool,
+    task: std::sync::Mutex<Option<tokio::task::AbortHandle>>,
+}
+
+impl Drop for LocalWatchdogState {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.task.lock()
+            && let Some(handle) = guard.take()
+        {
+            handle.abort();
+        }
+    }
+}
+
+impl LocalWatchdogState {
+    pub(crate) fn latest(&self) -> Option<LocalWatchdogSnapshot> {
+        self.snapshot
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    pub(crate) fn store(&self, snap: LocalWatchdogSnapshot) {
+        *self
+            .snapshot
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(snap);
+    }
+}
+
+/// Wire payload returned by `sw-netd` `GET /v1/local-gateway` (`localgw.Status`).
+///
+/// All fields default (and nullable slices decode as `Option`) so `null` or partial responses
+/// from older/newer `sw-netd` builds decode cleanly without failing.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub(crate) struct LocalGatewayStatus {
+    #[serde(default)]
+    pub(crate) running: bool,
+    #[serde(default)]
+    pub(crate) mode: String,
+    #[serde(default)]
+    pub(crate) healthy: bool,
+    #[serde(default)]
+    pub(crate) host_ip: Option<String>,
+    #[serde(default)]
+    pub(crate) dns_ip: Option<String>,
+    #[serde(default)]
+    pub(crate) tun_name: Option<String>,
+    #[serde(default)]
+    pub(crate) domains: Option<Vec<String>>,
+    #[serde(default)]
+    pub(crate) direct_domains: Option<Vec<String>>,
+    #[serde(default)]
+    pub(crate) policy_revision: u64,
+    #[serde(default)]
+    pub(crate) degraded_reason: Option<String>,
+    #[serde(default)]
+    pub(crate) last_error: Option<String>,
+    #[serde(default)]
+    pub(crate) active_profiles: Option<Vec<String>>,
+}
+
+impl LocalGatewayStatus {
+    pub(crate) fn resolved_dns_ip(&self) -> Ipv4Addr {
+        self.dns_ip
+            .as_deref()
+            .and_then(|s| s.trim().parse::<Ipv4Addr>().ok())
+            .unwrap_or(LOCAL_LAYER1_DNS_IP)
+    }
+
+    pub(crate) fn problem_reason(&self) -> Option<String> {
+        non_empty_trimmed(self.degraded_reason.as_deref())
+            .or_else(|| non_empty_trimmed(self.last_error.as_deref()))
+    }
+
+    pub(crate) fn includes_active_profile(&self, profile_id: &str) -> bool {
+        match self.active_profiles.as_deref() {
+            None => true, // minimal/older response without active_profiles field
+            Some(ids) => ids.iter().any(|id| id == profile_id),
+        }
+    }
+
+    pub(crate) fn is_degraded_for(&self, profile_id: &str) -> bool {
+        if self.mode == "proxy_only" {
+            return false;
+        }
+        if self.mode == "tun" && self.healthy {
+            return !self.includes_active_profile(profile_id);
+        }
+        match self.active_profiles.as_deref() {
+            None | Some([]) => true,
+            Some(ids) => ids.iter().any(|id| id == profile_id),
+        }
+    }
+}
+
+fn non_empty_trimmed(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+/// Builds a minimal RFC 1035 DNS A query packet for `qname`.
+pub(crate) fn build_dns_health_query(tx_id: u16, qname: &str) -> Vec<u8> {
+    let mut pkt = Vec::with_capacity(64);
+    pkt.extend_from_slice(&tx_id.to_be_bytes());
+    // Flags: standard query with RD=1 (0x0100).
+    pkt.extend_from_slice(&0x0100u16.to_be_bytes());
+    // QDCOUNT=1, ANCOUNT=0, NSCOUNT=0, ARCOUNT=0.
+    pkt.extend_from_slice(&1u16.to_be_bytes());
+    pkt.extend_from_slice(&[0u8; 6]);
+    for label in qname.trim_end_matches('.').split('.') {
+        let bytes = label.as_bytes();
+        if !bytes.is_empty() && bytes.len() <= 63 {
+            pkt.push(bytes.len() as u8);
+            pkt.extend_from_slice(bytes);
+        }
+    }
+    pkt.push(0); // Root label terminator.
+    pkt.extend_from_slice(&1u16.to_be_bytes()); // QTYPE = A
+    pkt.extend_from_slice(&1u16.to_be_bytes()); // QCLASS = IN
+    pkt
+}
+
+/// Returns true when `buf` is a DNS response matching `expected_tx_id`, regardless of RCODE
+/// (so `NOERROR`, `NXDOMAIN`, and `REFUSED` all confirm a live DNS responder).
+pub(crate) fn is_valid_dns_response(buf: &[u8], expected_tx_id: u16) -> bool {
+    if buf.len() < 12 {
+        return false;
+    }
+    let tx_id = u16::from_be_bytes([buf[0], buf[1]]);
+    let qr_bit = (buf[2] & 0x80) != 0;
+    tx_id == expected_tx_id && qr_bit
+}
+
+/// Probes an arbitrary UDP DNS socket address for liveness.
+pub(crate) async fn probe_local_dns_health_addr(
+    addr: SocketAddr,
+    timeout: Duration,
+) -> Result<(), String> {
+    let bind_addr: SocketAddr = match addr.ip() {
+        IpAddr::V4(v4) if v4.is_loopback() => SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        IpAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+        IpAddr::V6(_) => return Err("local Layer 1 DNS probe expects an IPv4 address".into()),
+    };
+    let tx_id: u16 = 0x5744;
+    let query = build_dns_health_query(tx_id, PROBE_QNAME);
+    let fut = async move {
+        let sock = tokio::net::UdpSocket::bind(bind_addr)
+            .await
+            .map_err(|_| LOCAL_DNS_UNRESPONSIVE_MSG.to_owned())?;
+        sock.send_to(&query, addr)
+            .await
+            .map_err(|_| LOCAL_DNS_UNRESPONSIVE_MSG.to_owned())?;
+        let mut buf = [0u8; 512];
+        loop {
+            let (n, _from) = sock
+                .recv_from(&mut buf)
+                .await
+                .map_err(|_| LOCAL_DNS_UNRESPONSIVE_MSG.to_owned())?;
+            if is_valid_dns_response(&buf[..n], tx_id) {
+                return Ok(());
+            }
+        }
+    };
+    match tokio::time::timeout(timeout, fut).await {
+        Ok(res) => res,
+        Err(_) => Err(LOCAL_DNS_UNRESPONSIVE_MSG.to_owned()),
+    }
+}
+
+/// Sends a lightweight UDP DNS query for `health.somewhere.invalid.` to `dns_ip:53` and accepts
+/// any valid DNS response within `timeout`.
+pub(crate) async fn probe_local_dns_health(
+    dns_ip: Ipv4Addr,
+    timeout: Duration,
+) -> Result<(), String> {
+    probe_local_dns_health_addr(SocketAddr::new(IpAddr::V4(dns_ip), 53), timeout).await
+}
+
+/// Formats OS DNS precedence `(ok, fix)` messages for either macOS (`is_macos = true`) or Linux.
+pub(crate) fn os_dns_precedence_messages(
+    expectation: DnsExpectation,
+    is_macos: bool,
+) -> (String, String) {
+    match (expectation, is_macos) {
+        (DnsExpectation::LocalLayer1 { dns_ip }, true) => (
+            format!(
+                "macOS `scutil --dns` routes protected split-DNS domains through local Layer 1 DNS ({dns_ip}) without competing overrides."
+            ),
+            format!(
+                "Verify local Layer 1 split-DNS resolver configuration for {dns_ip} and disconnect any competing VPN overriding those domains."
+            ),
+        ),
+        (DnsExpectation::LocalLayer1 { dns_ip }, false) => (
+            format!(
+                "Linux OS resolver routes split-DNS domains through local Layer 1 DNS ({dns_ip})."
+            ),
+            format!(
+                "Check `resolvectl status` and `/etc/resolv.conf` so local Layer 1 DNS ({dns_ip}) exclusively serves your split-DNS domains."
+            ),
+        ),
+        (DnsExpectation::TailscaleMagicDns, true) => (
+            format!(
+                "macOS `scutil --dns` routes protected DNS through Tailscale MagicDNS ({}) without lower-order or domain-specific hijacks.",
+                crate::vpn_gateway_dns::TAILSCALE_MAGIC_DNS
+            ),
+            "Disconnect any competing full-tunnel VPN or update OpenVPN config so no unscoped global or domain-specific resolver preempts Tailscale MagicDNS (100.100.100.100).".into(),
+        ),
+        (DnsExpectation::TailscaleMagicDns, false) => (
+            format!(
+                "Linux OS resolver routes split-DNS domains through Tailscale MagicDNS ({}).",
+                crate::vpn_gateway_dns::TAILSCALE_MAGIC_DNS
+            ),
+            "Check `resolvectl status` and `/etc/resolv.conf` so Tailscale MagicDNS (100.100.100.100) handles your split-DNS domains.".into(),
+        ),
+    }
+}
+
+/// Returns the synthetic IP prefix expected for native OS DNS checks under `expectation`.
+pub(crate) fn expected_native_dns_prefix(
+    expectation: DnsExpectation,
+    advertised_prefix: Option<&str>,
+) -> Option<&str> {
+    match expectation {
+        DnsExpectation::LocalLayer1 { .. } => Some(LOCAL_LAYER1_SYNTHETIC_PREFIX),
+        DnsExpectation::TailscaleMagicDns => advertised_prefix,
+    }
+}
+
+/// Pure projection of `(local_routing_state, local_routing_problem)` given a
+/// `/v1/local-gateway` fetch outcome and precomputed UDP DNS probe result.
+pub(crate) fn evaluate_local_routing_health(
+    profile_id: &str,
+    routing_mode: VpnRoutingMode,
+    domains: &[String],
+    routes: &[String],
+    state: &str,
+    fetch: &LocalGatewayFetch,
+    dns_probe: Option<&Result<(), String>>,
+) -> (Option<String>, Option<String>) {
+    if state != "connected" || routing_mode != VpnRoutingMode::SplitGateway {
+        return (None, None);
+    }
+    let live_attached_for_profile = match fetch {
+        LocalGatewayFetch::Ready(st) => st
+            .active_profiles
+            .as_deref()
+            .is_some_and(|ids| ids.iter().any(|id| id == profile_id)),
+        _ => false,
+    };
+    if domains.is_empty() && !live_attached_for_profile {
+        return if routes.is_empty() {
+            (
+                Some("degraded".into()),
+                Some(EMPTY_DOMAINS_DEGRADED_MSG.into()),
+            )
+        } else {
+            (None, None)
+        };
+    }
+    let status = match fetch {
+        LocalGatewayFetch::UnsupportedLegacy => return (None, None),
+        LocalGatewayFetch::Unavailable(err) => {
+            return (
+                Some("degraded".into()),
+                Some(format!("SW_VPN_LOCAL_GATEWAY_UNREACHABLE: {err}")),
+            );
+        }
+        LocalGatewayFetch::Ready(st) => st,
+    };
+    if status.mode == "proxy_only" {
+        return (Some("proxy_only".into()), status.problem_reason());
+    }
+    if status.healthy && status.mode == "tun" {
+        if !status.includes_active_profile(profile_id) {
+            return (Some("attaching".into()), None);
+        }
+        return match dns_probe {
+            Some(Err(err)) => (Some("degraded".into()), Some(err.clone())),
+            _ => (Some("ready".into()), None),
+        };
+    }
+    if status.mode == "inactive" {
+        return match status.problem_reason() {
+            Some(reason) => (Some("degraded".into()), Some(reason)),
+            None => (Some("attaching".into()), None),
+        };
+    }
+    (
+        Some("degraded".into()),
+        status
+            .problem_reason()
+            .or_else(|| Some(LOCAL_DNS_UNRESPONSIVE_MSG.into())),
+    )
+}
+
+impl HostVpnProfileStore {
+    /// Queries `GET /v1/local-gateway` from `netd`, distinguishing HTTP 404 (legacy helper)
+    /// from transport, HTTP error, or JSON decode failures.
+    pub(crate) async fn fetch_local_gateway_status(&self, netd: &NetdClient) -> LocalGatewayFetch {
+        let resp = match netd
+            .http
+            .request(HttpRequest {
+                socket: netd.socket.clone(),
+                method: "GET".into(),
+                path: "/v1/local-gateway".into(),
+                headers: Vec::new(),
+                body: None,
+                timeout: LOCAL_GATEWAY_HTTP_TIMEOUT,
+                limit: 1 << 20,
+                transfer: Transfer::InMemory,
+            })
+            .await
+        {
+            Ok(resp) => resp,
+            Err(err) => {
+                return LocalGatewayFetch::Unavailable(format!(
+                    "local gateway request failed: {err}"
+                ));
+            }
+        };
+        if resp.status == 404 {
+            return LocalGatewayFetch::UnsupportedLegacy;
+        }
+        if !(200..300).contains(&resp.status) {
+            return LocalGatewayFetch::Unavailable(format!(
+                "local gateway returned HTTP {}",
+                resp.status
+            ));
+        }
+        match serde_json::from_slice::<LocalGatewayStatus>(&resp.body) {
+            Ok(status) => LocalGatewayFetch::Ready(status),
+            Err(err) => LocalGatewayFetch::Unavailable(format!(
+                "local gateway returned invalid JSON: {err}"
+            )),
+        }
+    }
+
+    pub(crate) async fn fetch_local_gateway_for_active(&self) -> LocalGatewayFetch {
+        match self.probe_running_backend().await {
+            Some(ActiveVpnBackend::Netd(netd)) => self.fetch_local_gateway_status(&netd).await,
+            Some(ActiveVpnBackend::LegacyMulti(_)) => LocalGatewayFetch::UnsupportedLegacy,
+            None => LocalGatewayFetch::Unavailable("no running VPN backend".into()),
+        }
+    }
+
+    /// Returns the active healthy Layer 1 DNS IPv4 address when `mode == "tun"`, `healthy`,
+    /// and the UDP DNS health probe has succeeded.
+    pub(crate) async fn active_local_layer1_dns_ip(&self) -> Option<Ipv4Addr> {
+        let fresh_ms = LOCAL_DNS_WATCHDOG_INTERVAL.as_millis() as i64;
+        let now_ms = self.clock.now().as_millisecond();
+        let snap = match self
+            .local_watchdog
+            .latest()
+            .filter(|snap| now_ms.saturating_sub(snap.checked_at_ms) <= fresh_ms)
+        {
+            Some(snap) => snap,
+            None => self.refresh_local_watchdog().await,
+        };
+        if !snap.dns_probe.as_ref().is_none_or(Result::is_ok) {
+            return None;
+        }
+        match snap.fetch {
+            LocalGatewayFetch::Ready(status) if status.mode == "tun" && status.healthy => {
+                Some(status.resolved_dns_ip())
+            }
+            _ => None,
+        }
+    }
+
+    /// Fetches `/v1/local-gateway`, probes live UDP DNS when `tun` is healthy, and stores the
+    /// result in the watchdog cache.
+    pub(crate) async fn refresh_local_watchdog(&self) -> LocalWatchdogSnapshot {
+        let fetch = self.fetch_local_gateway_for_active().await;
+        let dns_probe = match &fetch {
+            LocalGatewayFetch::Ready(status) if status.healthy && status.mode == "tun" => Some(
+                probe_local_dns_health(status.resolved_dns_ip(), LOCAL_DNS_PROBE_TIMEOUT).await,
+            ),
+            _ => None,
+        };
+        let snapshot = LocalWatchdogSnapshot {
+            fetch,
+            dns_probe,
+            checked_at_ms: self.clock.now().as_millisecond(),
+        };
+        self.local_watchdog.store(snapshot.clone());
+        snapshot
+    }
+
+    /// Lazily spawns the periodic background local DNS health watchdog (15s interval) once per
+    /// store instance. Uses a `Weak` reference so the task exits once the store is dropped.
+    pub(crate) fn ensure_local_dns_watchdog_started(self: &Arc<Self>) {
+        if self.local_watchdog.started.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            self.local_watchdog.started.store(false, Ordering::Release);
+            return;
+        };
+        let weak = Arc::downgrade(self);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "background local DNS watchdog owned and aborted by LocalWatchdogState::drop"
+        )]
+        let task = handle.spawn(async move {
+            loop {
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "periodic local DNS health watchdog runs on real-time 15s interval"
+                )]
+                tokio::time::sleep(LOCAL_DNS_WATCHDOG_INTERVAL).await;
+                let Some(store) = weak.upgrade() else {
+                    break;
+                };
+                let _ = store.refresh_local_watchdog().await;
+            }
+        });
+        *self
+            .local_watchdog
+            .task
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(task.abort_handle());
+    }
+
+    pub(super) async fn enrich_rows_with_local_health(&self, rows: &mut [StoredProfileRow]) {
+        let needs_gateway = rows
+            .iter()
+            .any(|r| r.state == "connected" && r.routing_mode == VpnRoutingMode::SplitGateway);
+        let (gw_fetch, dns_probe) = if needs_gateway {
+            let snap = self.refresh_local_watchdog().await;
+            (snap.fetch, snap.dns_probe)
+        } else {
+            (LocalGatewayFetch::UnsupportedLegacy, None)
+        };
+        for row in rows.iter_mut() {
+            let (l_state, l_problem) = evaluate_local_routing_health(
+                &row.id,
+                row.routing_mode,
+                &row.domains,
+                &row.routes,
+                &row.state,
+                &gw_fetch,
+                dns_probe.as_ref(),
+            );
+            row.local_routing_state = l_state;
+            row.local_routing_problem = l_problem;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decodes_canonical_go_local_gateway_wire_payloads() {
+        let tun_json = r#"{
+            "running": true,
+            "mode": "tun",
+            "healthy": true,
+            "host_ip": "198.19.252.1",
+            "dns_ip": "198.19.252.2",
+            "tun_name": "sw-local0",
+            "domains": ["corp.example"],
+            "direct_domains": ["auth.corp.example"],
+            "active_profiles": ["work"],
+            "policy_revision": 7
+        }"#;
+        let tun: LocalGatewayStatus = serde_json::from_str(tun_json).expect("decode tun");
+        assert!(tun.running);
+        assert_eq!(tun.mode, "tun");
+        assert!(tun.healthy);
+        assert_eq!(tun.host_ip.as_deref(), Some("198.19.252.1"));
+        assert_eq!(tun.dns_ip.as_deref(), Some("198.19.252.2"));
+        assert_eq!(tun.tun_name.as_deref(), Some("sw-local0"));
+        assert_eq!(
+            tun.domains.as_deref(),
+            Some(&["corp.example".to_owned()][..])
+        );
+        assert_eq!(
+            tun.direct_domains.as_deref(),
+            Some(&["auth.corp.example".to_owned()][..])
+        );
+        assert_eq!(
+            tun.active_profiles.as_deref(),
+            Some(&["work".to_owned()][..])
+        );
+        assert_eq!(tun.policy_revision, 7);
+        assert!(!tun.is_degraded_for("work"));
+        assert!(tun.is_degraded_for("other"));
+        assert!(tun.includes_active_profile("work"));
+        assert!(!tun.includes_active_profile("other"));
+
+        let inactive: LocalGatewayStatus = serde_json::from_str(
+            r#"{
+                "running": false,
+                "mode": "inactive",
+                "healthy": false,
+                "host_ip": "198.19.252.1",
+                "dns_ip": "198.19.252.2",
+                "domains": null,
+                "direct_domains": null,
+                "policy_revision": 0
+            }"#,
+        )
+        .expect("decode inactive");
+        assert!(!inactive.running);
+        assert_eq!(inactive.mode, "inactive");
+        assert!(!inactive.healthy);
+        assert!(inactive.is_degraded_for("work"));
+
+        let proxy_only: LocalGatewayStatus = serde_json::from_str(
+            r#"{
+                "running": true,
+                "mode": "proxy_only",
+                "healthy": false,
+                "host_ip": "198.19.252.1",
+                "dns_ip": "198.19.252.2",
+                "domains": ["corp.example"],
+                "direct_domains": null,
+                "policy_revision": 3,
+                "degraded_reason": "non-stub resolv.conf"
+            }"#,
+        )
+        .expect("decode proxy_only");
+        assert_eq!(proxy_only.mode, "proxy_only");
+        assert!(!proxy_only.is_degraded_for("work"));
+        assert_eq!(
+            proxy_only.problem_reason().as_deref(),
+            Some("non-stub resolv.conf")
+        );
+
+        let degraded: LocalGatewayStatus = serde_json::from_str(
+            r#"{
+                "running": true,
+                "mode": "degraded",
+                "healthy": false,
+                "host_ip": "198.19.252.1",
+                "dns_ip": "198.19.252.2",
+                "tun_name": "sw-local0",
+                "domains": ["corp.example"],
+                "direct_domains": null,
+                "active_profiles": ["work"],
+                "policy_revision": 8,
+                "degraded_reason": "dns listener failed",
+                "last_error": "bind: address already in use"
+            }"#,
+        )
+        .expect("decode degraded");
+        assert_eq!(degraded.mode, "degraded");
+        assert!(!degraded.healthy);
+        assert!(degraded.is_degraded_for("work"));
+        assert!(!degraded.is_degraded_for("other"));
+        assert_eq!(
+            degraded.problem_reason().as_deref(),
+            Some("dns listener failed")
+        );
+    }
+
+    #[test]
+    fn empty_targets_and_non_split_modes_are_classified_accurately() {
+        let (state, problem) = evaluate_local_routing_health(
+            "work",
+            VpnRoutingMode::SplitGateway,
+            &[],
+            &[],
+            "connected",
+            &LocalGatewayFetch::UnsupportedLegacy,
+            None,
+        );
+        assert_eq!(state.as_deref(), Some("degraded"));
+        assert!(
+            problem
+                .as_deref()
+                .is_some_and(|p| p.contains("no work domains"))
+        );
+
+        // CIDR-only split profile with routes and no domains must NOT be falsely degraded.
+        let routes = vec!["10.42.0.0/16".to_owned()];
+        assert_eq!(
+            evaluate_local_routing_health(
+                "work",
+                VpnRoutingMode::SplitGateway,
+                &[],
+                &routes,
+                "connected",
+                &LocalGatewayFetch::Unavailable("offline".into()),
+                None,
+            ),
+            (None, None)
+        );
+
+        // ProxyOnly and FullTunnel profiles ignore Layer 1 health entirely.
+        let domains = vec!["corp.example".to_owned()];
+        assert_eq!(
+            evaluate_local_routing_health(
+                "work",
+                VpnRoutingMode::ProxyOnly,
+                &domains,
+                &[],
+                "connected",
+                &LocalGatewayFetch::Unavailable("offline".into()),
+                None,
+            ),
+            (None, None)
+        );
+        assert_eq!(
+            evaluate_local_routing_health(
+                "work",
+                VpnRoutingMode::FullTunnel,
+                &domains,
+                &[],
+                "connected",
+                &LocalGatewayFetch::Unavailable("offline".into()),
+                None,
+            ),
+            (None, None)
+        );
+
+        let (disc_state, disc_problem) = evaluate_local_routing_health(
+            "work",
+            VpnRoutingMode::SplitGateway,
+            &[],
+            &[],
+            "disconnected",
+            &LocalGatewayFetch::UnsupportedLegacy,
+            None,
+        );
+        assert_eq!(disc_state, None);
+        assert_eq!(disc_problem, None);
+    }
+
+    #[test]
+    fn evaluates_ready_proxy_only_inactive_unavailable_and_degraded_local_states() {
+        let domains = vec!["corp.example".to_owned()];
+        let healthy_tun = LocalGatewayFetch::Ready(LocalGatewayStatus {
+            mode: "tun".into(),
+            healthy: true,
+            ..LocalGatewayStatus::default()
+        });
+        assert_eq!(
+            evaluate_local_routing_health(
+                "work",
+                VpnRoutingMode::SplitGateway,
+                &domains,
+                &[],
+                "connected",
+                &healthy_tun,
+                Some(&Ok(())),
+            ),
+            (Some("ready".into()), None)
+        );
+        assert_eq!(
+            evaluate_local_routing_health(
+                "work",
+                VpnRoutingMode::SplitGateway,
+                &domains,
+                &[],
+                "connected",
+                &healthy_tun,
+                Some(&Err(LOCAL_DNS_UNRESPONSIVE_MSG.into())),
+            ),
+            (
+                Some("degraded".into()),
+                Some(LOCAL_DNS_UNRESPONSIVE_MSG.into())
+            )
+        );
+
+        let partial_tun = LocalGatewayFetch::Ready(LocalGatewayStatus {
+            mode: "tun".into(),
+            healthy: true,
+            active_profiles: Some(vec!["profile-a".into()]),
+            ..LocalGatewayStatus::default()
+        });
+        assert_eq!(
+            evaluate_local_routing_health(
+                "profile-a",
+                VpnRoutingMode::SplitGateway,
+                &domains,
+                &[],
+                "connected",
+                &partial_tun,
+                Some(&Ok(())),
+            ),
+            (Some("ready".into()), None)
+        );
+        assert_eq!(
+            evaluate_local_routing_health(
+                "profile-b",
+                VpnRoutingMode::SplitGateway,
+                &domains,
+                &[],
+                "connected",
+                &partial_tun,
+                Some(&Ok(())),
+            ),
+            (Some("attaching".into()), None)
+        );
+
+        let proxy = LocalGatewayFetch::Ready(LocalGatewayStatus {
+            mode: "proxy_only".into(),
+            healthy: false,
+            degraded_reason: Some("non-stub resolver".into()),
+            ..LocalGatewayStatus::default()
+        });
+        assert_eq!(
+            evaluate_local_routing_health(
+                "work",
+                VpnRoutingMode::SplitGateway,
+                &domains,
+                &[],
+                "connected",
+                &proxy,
+                None,
+            ),
+            (Some("proxy_only".into()), Some("non-stub resolver".into()))
+        );
+
+        let inactive = LocalGatewayFetch::Ready(LocalGatewayStatus {
+            mode: "inactive".into(),
+            healthy: false,
+            ..LocalGatewayStatus::default()
+        });
+        assert_eq!(
+            evaluate_local_routing_health(
+                "work",
+                VpnRoutingMode::SplitGateway,
+                &domains,
+                &[],
+                "connected",
+                &inactive,
+                None,
+            ),
+            (Some("attaching".into()), None)
+        );
+        let inactive_with_err = LocalGatewayFetch::Ready(LocalGatewayStatus {
+            mode: "inactive".into(),
+            healthy: false,
+            last_error: Some("tun setup failed".into()),
+            ..LocalGatewayStatus::default()
+        });
+        assert_eq!(
+            evaluate_local_routing_health(
+                "work",
+                VpnRoutingMode::SplitGateway,
+                &domains,
+                &[],
+                "connected",
+                &inactive_with_err,
+                None,
+            ),
+            (Some("degraded".into()), Some("tun setup failed".into()))
+        );
+
+        // Pushed-only domains (empty static domains/routes, but profile present in active_profiles)
+        // must evaluate as ready rather than degraded.
+        assert_eq!(
+            evaluate_local_routing_health(
+                "profile-a",
+                VpnRoutingMode::SplitGateway,
+                &[],
+                &[],
+                "connected",
+                &partial_tun,
+                Some(&Ok(())),
+            ),
+            (Some("ready".into()), None)
+        );
+
+        assert_eq!(
+            evaluate_local_routing_health(
+                "work",
+                VpnRoutingMode::SplitGateway,
+                &domains,
+                &[],
+                "connected",
+                &LocalGatewayFetch::Unavailable("connection refused".into()),
+                None,
+            ),
+            (
+                Some("degraded".into()),
+                Some("SW_VPN_LOCAL_GATEWAY_UNREACHABLE: connection refused".into())
+            )
+        );
+
+        assert_eq!(
+            evaluate_local_routing_health(
+                "work",
+                VpnRoutingMode::SplitGateway,
+                &domains,
+                &[],
+                "connected",
+                &LocalGatewayFetch::UnsupportedLegacy,
+                None,
+            ),
+            (None, None)
+        );
+
+        let unhealthy = LocalGatewayFetch::Ready(LocalGatewayStatus {
+            mode: "tun".into(),
+            healthy: false,
+            degraded_reason: None,
+            ..LocalGatewayStatus::default()
+        });
+        assert_eq!(
+            evaluate_local_routing_health(
+                "work",
+                VpnRoutingMode::SplitGateway,
+                &domains,
+                &[],
+                "connected",
+                &unhealthy,
+                None,
+            ),
+            (
+                Some("degraded".into()),
+                Some(LOCAL_DNS_UNRESPONSIVE_MSG.into())
+            )
+        );
+    }
+
+    #[test]
+    fn expected_native_dns_prefix_uses_local_pool_only_for_local_layer1() {
+        assert_eq!(
+            expected_native_dns_prefix(
+                DnsExpectation::LocalLayer1 {
+                    dns_ip: LOCAL_LAYER1_DNS_IP
+                },
+                Some("198.18.0.0/20")
+            ),
+            Some("198.19.0.0/16")
+        );
+        assert_eq!(
+            expected_native_dns_prefix(
+                DnsExpectation::LocalLayer1 {
+                    dns_ip: LOCAL_LAYER1_DNS_IP
+                },
+                None
+            ),
+            Some("198.19.0.0/16")
+        );
+        assert_eq!(
+            expected_native_dns_prefix(DnsExpectation::TailscaleMagicDns, Some("198.18.0.0/20")),
+            Some("198.18.0.0/20")
+        );
+        assert_eq!(
+            expected_native_dns_prefix(DnsExpectation::TailscaleMagicDns, None),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn active_local_layer1_dns_ip_rejects_failed_watchdog_probe() {
+        use sw_kernel::EffectFuture;
+
+        #[derive(Debug)]
+        struct FixedClock;
+        impl sw_compute::Clock for FixedClock {
+            fn now(&self) -> jiff::Timestamp {
+                "2026-12-21T12:00:00Z".parse().expect("ts")
+            }
+            fn sleep(&self, _d: SignedDuration) -> EffectFuture<'_, ()> {
+                Box::pin(async {})
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let clock = Arc::new(FixedClock);
+        let now_ms = sw_compute::Clock::now(clock.as_ref()).as_millisecond();
+        let store = HostVpnProfileStore::new(dir.path(), clock, Vec::new());
+
+        let healthy_fetch = LocalGatewayFetch::Ready(LocalGatewayStatus {
+            running: true,
+            mode: "tun".into(),
+            healthy: true,
+            dns_ip: Some("198.19.252.2".into()),
+            ..LocalGatewayStatus::default()
+        });
+
+        store.local_watchdog.store(LocalWatchdogSnapshot {
+            fetch: healthy_fetch.clone(),
+            dns_probe: Some(Err(LOCAL_DNS_UNRESPONSIVE_MSG.into())),
+            checked_at_ms: now_ms,
+        });
+        assert_eq!(store.active_local_layer1_dns_ip().await, None);
+
+        store.local_watchdog.store(LocalWatchdogSnapshot {
+            fetch: healthy_fetch,
+            dns_probe: Some(Ok(())),
+            checked_at_ms: now_ms,
+        });
+        assert_eq!(
+            store.active_local_layer1_dns_ip().await,
+            Some(LOCAL_LAYER1_DNS_IP)
+        );
+    }
+
+    #[tokio::test]
+    async fn fetch_local_gateway_distinguishes_404_200_500_and_invalid_json() {
+        use sw_compute::{HttpResponse, ProcessError, UnixHttp};
+        use sw_kernel::EffectFuture;
+
+        #[derive(Debug)]
+        struct FixedClock;
+        impl sw_compute::Clock for FixedClock {
+            fn now(&self) -> jiff::Timestamp {
+                "2026-12-21T12:00:00Z".parse().expect("ts")
+            }
+            fn sleep(&self, _d: SignedDuration) -> EffectFuture<'_, ()> {
+                Box::pin(async {})
+            }
+        }
+        #[derive(Debug)]
+        struct StubHttp(u16, &'static [u8]);
+        impl UnixHttp for StubHttp {
+            fn request(
+                &self,
+                _req: HttpRequest,
+            ) -> EffectFuture<'_, Result<HttpResponse, ProcessError>> {
+                let (status, body) = (self.0, self.1.to_vec());
+                Box::pin(async move {
+                    Ok(HttpResponse {
+                        status,
+                        body,
+                        headers: Vec::new(),
+                    })
+                })
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = HostVpnProfileStore::new(dir.path(), Arc::new(FixedClock), Vec::new());
+        let sock = dir.path().join("netd.sock");
+
+        let legacy = NetdClient::new(sock.clone(), Arc::new(StubHttp(404, b"")));
+        assert_eq!(
+            store.fetch_local_gateway_status(&legacy).await,
+            LocalGatewayFetch::UnsupportedLegacy
+        );
+
+        let err_500 = NetdClient::new(sock.clone(), Arc::new(StubHttp(500, b"boom")));
+        assert!(matches!(
+            store.fetch_local_gateway_status(&err_500).await,
+            LocalGatewayFetch::Unavailable(msg) if msg.contains("500")
+        ));
+
+        let bad_json = NetdClient::new(sock.clone(), Arc::new(StubHttp(200, b"{not-json")));
+        assert!(matches!(
+            store.fetch_local_gateway_status(&bad_json).await,
+            LocalGatewayFetch::Unavailable(msg) if msg.contains("invalid JSON")
+        ));
+
+        let ok = NetdClient::new(
+            sock,
+            Arc::new(StubHttp(
+                200,
+                br#"{"running":true,"mode":"tun","healthy":true}"#,
+            )),
+        );
+        assert!(matches!(
+            store.fetch_local_gateway_status(&ok).await,
+            LocalGatewayFetch::Ready(st) if st.mode == "tun" && st.healthy
+        ));
+    }
+
+    #[tokio::test]
+    async fn udp_dns_health_probe_accepts_refused_response_and_times_out_when_silent() {
+        // 1. Live responder returning REFUSED (RCODE=5, QR=1) succeeds.
+        let server = tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("bind dns stub");
+        let addr = server.local_addr().expect("local addr");
+        let responder = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            let (n, peer) = server.recv_from(&mut buf).await.expect("recv query");
+            assert!(n >= 12);
+            let resp = [
+                buf[0], buf[1], // tx_id echo
+                0x81, 0x85, // QR=1, RD=1, RA=1, RCODE=5 (REFUSED)
+                0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            ];
+            let _ = server.send_to(&resp, peer).await;
+        });
+        probe_local_dns_health_addr(addr, Duration::from_millis(500))
+            .await
+            .expect("REFUSED response must count as healthy");
+        responder.await.expect("responder join");
+
+        // 2. Silent socket times out with SW_VPN_LOCAL_DNS_UNRESPONSIVE.
+        let blackhole = tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("bind blackhole");
+        let bh_addr = blackhole.local_addr().expect("bh addr");
+        let err = probe_local_dns_health_addr(bh_addr, Duration::from_millis(120))
+            .await
+            .expect_err("silent socket must fail probe");
+        assert!(err.starts_with("SW_VPN_LOCAL_DNS_UNRESPONSIVE:"), "{err}");
+    }
+}

@@ -9,8 +9,45 @@ use sw_family_vpn::gateway_ledger::normalize_domain;
 use sw_family_vpn::{GatewayBridgeStatus, GatewayPlacement, parse_tailscale_dns_status};
 
 pub(crate) const TAILSCALE_MAGIC_DNS: &str = "100.100.100.100";
+pub(crate) const LOCAL_LAYER1_DNS_IP: Ipv4Addr = Ipv4Addr::new(198, 19, 252, 2);
 const TAILSCALE_MAGIC_DNS_V4: Ipv4Addr = Ipv4Addr::new(100, 100, 100, 100);
 const TAILSCALE_MAGIC_DNS_V6: Ipv6Addr = Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, 0x53);
+
+/// Trusted DNS owner expected to serve protected split-DNS domains.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DnsExpectation {
+    /// Tailscale MagicDNS (`100.100.100.100` / `fd7a:115c:a1e0::53`).
+    TailscaleMagicDns,
+    /// Local Layer 1 split-DNS listener (for example `198.19.252.2`).
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "constructed by local Layer 1 verify probes and tests"
+        )
+    )]
+    LocalLayer1 { dns_ip: Ipv4Addr },
+}
+
+impl DnsExpectation {
+    fn matches_ip(self, raw: &str) -> bool {
+        let trimmed = raw.trim();
+        let without_zone = trimmed.split('%').next().unwrap_or(trimmed);
+        match self {
+            Self::TailscaleMagicDns => is_tailscale_dns_ip(without_zone),
+            Self::LocalLayer1 { dns_ip } => {
+                matches!(without_zone.parse::<IpAddr>(), Ok(IpAddr::V4(v4)) if v4 == dns_ip)
+            }
+        }
+    }
+
+    fn owner_label(self) -> String {
+        match self {
+            Self::TailscaleMagicDns => format!("Tailscale MagicDNS ({TAILSCALE_MAGIC_DNS})"),
+            Self::LocalLayer1 { dns_ip } => format!("local Layer 1 DNS ({dns_ip})"),
+        }
+    }
+}
 
 fn is_tailscale_dns_ip(raw: &str) -> bool {
     let trimmed = raw.trim();
@@ -79,17 +116,17 @@ impl ScutilResolver {
         !self.in_scoped_section && !self.scoped_flag && !self.nameservers.is_empty()
     }
 
-    fn is_pure_tailscale(&self) -> bool {
+    fn is_trusted(&self, expectation: DnsExpectation) -> bool {
         !self.nameservers.is_empty()
             && self
                 .nameservers
                 .iter()
-                .all(|ns| is_tailscale_dns_ip(ns.as_str()))
+                .all(|ns| expectation.matches_ip(ns.as_str()))
     }
 
-    fn effective_order(&self) -> u32 {
+    fn effective_order(&self, expectation: DnsExpectation) -> u32 {
         self.order.unwrap_or_else(|| {
-            if self.is_pure_tailscale() {
+            if self.is_trusted(expectation) {
                 u32::MAX
             } else {
                 0
@@ -165,8 +202,13 @@ fn parse_scutil_resolvers(scutil_output: &str) -> Vec<ScutilResolver> {
     resolvers
 }
 
-fn evaluate_macos_target(resolvers: &[ScutilResolver], target: Option<&str>) -> Result<(), String> {
+fn evaluate_macos_target(
+    resolvers: &[ScutilResolver],
+    target: Option<&str>,
+    expectation: DnsExpectation,
+) -> Result<(), String> {
     let target_label = target.unwrap_or("global DNS");
+    let owner = expectation.owner_label();
     let matching: Vec<(&ScutilResolver, usize)> = resolvers
         .iter()
         .filter(|r| r.is_eligible())
@@ -174,7 +216,7 @@ fn evaluate_macos_target(resolvers: &[ScutilResolver], target: Option<&str>) -> 
         .collect();
     if matching.is_empty() {
         return Err(format!(
-            "SW_VPN_OS_DNS_HIJACKED: Tailscale MagicDNS ({TAILSCALE_MAGIC_DNS}) has no eligible macOS resolver covering {target_label}."
+            "SW_VPN_OS_DNS_HIJACKED: {owner} has no eligible macOS resolver covering {target_label}."
         ));
     }
 
@@ -186,42 +228,42 @@ fn evaluate_macos_target(resolvers: &[ScutilResolver], target: Option<&str>) -> 
         .collect();
     let min_order = top_spec
         .iter()
-        .map(|r| r.effective_order())
+        .map(|r| r.effective_order(expectation))
         .min()
         .unwrap_or(u32::MAX);
     let winners: Vec<&ScutilResolver> = top_spec
         .iter()
         .copied()
-        .filter(|r| r.effective_order() == min_order)
+        .filter(|r| r.effective_order(expectation) == min_order)
         .collect();
 
-    if winners.iter().all(|r| r.is_pure_tailscale()) {
+    if winners.iter().all(|r| r.is_trusted(expectation)) {
         return Ok(());
     }
 
     let hijacker = winners
         .iter()
         .copied()
-        .find(|r| !r.is_pure_tailscale())
+        .find(|r| !r.is_trusted(expectation))
         .unwrap_or(winners[0]);
-    let ts_match_order = matching
+    let trusted_match_order = matching
         .iter()
-        .filter(|(r, _)| r.is_pure_tailscale())
+        .filter(|(r, _)| r.is_trusted(expectation))
         .filter_map(|(r, _)| r.order)
         .min();
     let domain_desc = hijacker.domain.as_deref().unwrap_or("<global>");
     let order_desc = hijacker
         .order
         .map_or_else(|| "unspecified".to_owned(), |o| o.to_string());
-    if let Some(ts_ord) = ts_match_order {
+    if let Some(trusted_ord) = trusted_match_order {
         Err(format!(
-            "SW_VPN_OS_DNS_HIJACKED: macOS resolver #{} ({}, domain={domain_desc}, order {order_desc}) preempts or ties Tailscale MagicDNS ({TAILSCALE_MAGIC_DNS}, order {ts_ord}) for {target_label}.",
+            "SW_VPN_OS_DNS_HIJACKED: macOS resolver #{} ({}, domain={domain_desc}, order {order_desc}) preempts or ties {owner} (order {trusted_ord}) for {target_label}.",
             hijacker.index,
             hijacker.nameservers.join(", "),
         ))
     } else {
         Err(format!(
-            "SW_VPN_OS_DNS_HIJACKED: macOS resolver #{} ({}, domain={domain_desc}, order {order_desc}) handles {target_label} and Tailscale MagicDNS ({TAILSCALE_MAGIC_DNS}) does not cover it.",
+            "SW_VPN_OS_DNS_HIJACKED: macOS resolver #{} ({}, domain={domain_desc}, order {order_desc}) handles {target_label} and {owner} does not cover it.",
             hijacker.index,
             hijacker.nameservers.join(", "),
         ))
@@ -229,12 +271,12 @@ fn evaluate_macos_target(resolvers: &[ScutilResolver], target: Option<&str>) -> 
 }
 
 /// Parses `scutil --dns` output on macOS and verifies that every protected suffix in
-/// `split_domains` (or global DNS if empty) resolves through Tailscale MagicDNS
-/// (`100.100.100.100` / `fd7a:115c:a1e0::53`) without any more-specific or equal/lower-order
-/// non-Tailscale competitor.
-pub(crate) fn parse_macos_scutil_dns_precedence(
+/// `split_domains` (or global DNS if empty) resolves through `expectation` without any
+/// more-specific or equal/lower-order untrusted competitor.
+pub(crate) fn parse_macos_scutil_dns_precedence_with(
     scutil_output: &str,
     split_domains: &[String],
+    expectation: DnsExpectation,
 ) -> Result<(), String> {
     let resolvers = parse_scutil_resolvers(scutil_output);
     let targets: Vec<String> = split_domains
@@ -245,14 +287,14 @@ pub(crate) fn parse_macos_scutil_dns_precedence(
         .into_iter()
         .collect();
     if targets.is_empty() {
-        return evaluate_macos_target(&resolvers, None);
+        return evaluate_macos_target(&resolvers, None, expectation);
     }
     for domain in &targets {
-        evaluate_macos_target(&resolvers, Some(domain.as_str()))?;
+        evaluate_macos_target(&resolvers, Some(domain.as_str()), expectation)?;
         let mut subdomains = BTreeSet::new();
         for r in resolvers
             .iter()
-            .filter(|r| r.is_eligible() && !r.is_pure_tailscale())
+            .filter(|r| r.is_eligible() && !r.is_trusted(expectation))
         {
             if let Some(sub) = r.domain.as_deref()
                 && is_strict_subdomain(sub, domain)
@@ -261,10 +303,25 @@ pub(crate) fn parse_macos_scutil_dns_precedence(
             }
         }
         for sub in subdomains {
-            evaluate_macos_target(&resolvers, Some(sub.as_str()))?;
+            evaluate_macos_target(&resolvers, Some(sub.as_str()), expectation)?;
         }
     }
     Ok(())
+}
+
+/// Parses `scutil --dns` output on macOS and verifies that every protected suffix in
+/// `split_domains` (or global DNS if empty) resolves through Tailscale MagicDNS
+/// (`100.100.100.100` / `fd7a:115c:a1e0::53`) without any more-specific or equal/lower-order
+/// non-Tailscale competitor.
+pub(crate) fn parse_macos_scutil_dns_precedence(
+    scutil_output: &str,
+    split_domains: &[String],
+) -> Result<(), String> {
+    parse_macos_scutil_dns_precedence_with(
+        scutil_output,
+        split_domains,
+        DnsExpectation::TailscaleMagicDns,
+    )
 }
 
 /// Routing priority tiers for `systemd-resolved` per `systemd-resolved.service(8)`:
@@ -285,8 +342,13 @@ struct ResolvectlSection {
 }
 
 impl ResolvectlSection {
-    fn is_pure_tailscale(&self) -> bool {
-        !self.servers.is_empty() && self.servers.iter().all(|ip| is_tailscale_dns_ip(ip))
+    fn is_trusted(&self, expectation: DnsExpectation) -> bool {
+        !self.servers.is_empty() && self.servers.iter().all(|ip| expectation.matches_ip(ip))
+    }
+
+    fn is_tailscale_link(&self) -> bool {
+        self.name.eq_ignore_ascii_case("tailscale0")
+            || (!self.servers.is_empty() && self.servers.iter().all(|ip| is_tailscale_dns_ip(ip)))
     }
 
     fn precedence_for(&self, target: &str) -> Option<LinuxDnsPrecedence> {
@@ -392,27 +454,29 @@ fn parse_resolvectl_sections(text: &str) -> Vec<ResolvectlSection> {
 }
 
 /// Parses Linux `resolvectl status` (if available) and `/etc/resolv.conf` to confirm
-/// Tailscale MagicDNS (`100.100.100.100` / `fd7a:115c:a1e0::53`) owns every protected
-/// suffix in `split_domains` without a more-specific or equal-specificity competitor.
-pub(crate) fn parse_linux_dns_precedence(
+/// `expectation` owns every protected suffix in `split_domains` without a more-specific or
+/// equal-specificity competitor.
+pub(crate) fn parse_linux_dns_precedence_with(
     resolvectl_output: Option<&str>,
     resolv_conf: &str,
     split_domains: &[String],
+    expectation: DnsExpectation,
 ) -> Result<(), String> {
     let resolv_servers = parse_resolv_conf_servers(resolv_conf);
+    let owner = expectation.owner_label();
     if let Some(text) = resolvectl_output.map(str::trim).filter(|s| !s.is_empty()) {
-        if let Some(bad) = resolv_servers
-            .iter()
-            .find(|s| !matches!(s.as_str(), "127.0.0.53" | "127.0.0.54") && !is_tailscale_dns_ip(s))
-        {
+        if let Some(bad) = resolv_servers.iter().find(|s| {
+            !matches!(s.as_str(), "127.0.0.53" | "127.0.0.54")
+                && !(expectation == DnsExpectation::TailscaleMagicDns && is_tailscale_dns_ip(s))
+        }) {
             return Err(format!(
-                "SW_VPN_OS_DNS_HIJACKED: /etc/resolv.conf sends queries to {bad} instead of systemd-resolved (127.0.0.53) or Tailscale MagicDNS ({TAILSCALE_MAGIC_DNS})."
+                "SW_VPN_OS_DNS_HIJACKED: /etc/resolv.conf sends queries to {bad} instead of systemd-resolved (127.0.0.53) or {owner}."
             ));
         }
         let sections = parse_resolvectl_sections(text);
-        if !sections.iter().any(ResolvectlSection::is_pure_tailscale) {
+        if !sections.iter().any(|s| s.is_trusted(expectation)) {
             return Err(format!(
-                "SW_VPN_OS_DNS_HIJACKED: `resolvectl status` has no link configured with Tailscale MagicDNS ({TAILSCALE_MAGIC_DNS})."
+                "SW_VPN_OS_DNS_HIJACKED: `resolvectl status` has no link configured with {owner}."
             ));
         }
         let targets: Vec<String> = split_domains
@@ -429,7 +493,7 @@ pub(crate) fn parse_linux_dns_precedence(
                 .collect();
             let Some(max_prec) = matching.iter().map(|(_, prec)| *prec).max() else {
                 return Err(format!(
-                    "SW_VPN_OS_DNS_HIJACKED: systemd-resolved Tailscale link does not handle split-DNS domain `{domain}`."
+                    "SW_VPN_OS_DNS_HIJACKED: systemd-resolved link for {owner} does not handle split-DNS domain `{domain}`."
                 ));
             };
             let winners: Vec<&ResolvectlSection> = matching
@@ -437,22 +501,29 @@ pub(crate) fn parse_linux_dns_precedence(
                 .filter(|(_, prec)| *prec == max_prec)
                 .map(|(s, _)| *s)
                 .collect();
-            if let Some(non_ts) = winners.iter().copied().find(|s| !s.is_pure_tailscale()) {
+            if let Some(competitor) = winners.iter().copied().find(|s| !s.is_trusted(expectation)) {
+                let reason = if matches!(expectation, DnsExpectation::LocalLayer1 { .. })
+                    && competitor.is_tailscale_link()
+                {
+                    "creates a parallel-query race with"
+                } else {
+                    "preempts or competes with"
+                };
                 return Err(format!(
-                    "SW_VPN_OS_DNS_HIJACKED: systemd-resolved link `{}` ({}) preempts or competes with Tailscale MagicDNS ({TAILSCALE_MAGIC_DNS}) for split-DNS domain `{domain}`.",
-                    non_ts.name,
-                    non_ts.servers.join(", "),
+                    "SW_VPN_OS_DNS_HIJACKED: systemd-resolved link `{}` ({}) {reason} {owner} for split-DNS domain `{domain}`.",
+                    competitor.name,
+                    competitor.servers.join(", "),
                 ));
             }
             for s in sections
                 .iter()
-                .filter(|s| !s.servers.is_empty() && !s.is_pure_tailscale())
+                .filter(|s| !s.servers.is_empty() && !s.is_trusted(expectation))
             {
                 for raw_dom in &s.domains {
                     let sub = normalize_domain(raw_dom.trim().trim_start_matches('~'));
                     if is_strict_subdomain(&sub, domain) {
                         return Err(format!(
-                            "SW_VPN_OS_DNS_HIJACKED: systemd-resolved link `{}` ({}) hijacks subdomain `{sub}` of protected suffix `{domain}` away from Tailscale MagicDNS ({TAILSCALE_MAGIC_DNS}).",
+                            "SW_VPN_OS_DNS_HIJACKED: systemd-resolved link `{}` ({}) hijacks subdomain `{sub}` of protected suffix `{domain}` away from {owner}.",
                             s.name,
                             s.servers.join(", "),
                         ));
@@ -467,26 +538,42 @@ pub(crate) fn parse_linux_dns_precedence(
             "SW_VPN_OS_DNS_HIJACKED: /etc/resolv.conf contains no nameserver entries.".into(),
         );
     }
-    if resolv_servers.iter().all(|s| is_tailscale_dns_ip(s)) {
+    if resolv_servers.iter().all(|s| expectation.matches_ip(s)) {
         return Ok(());
     }
-    if let Some(non_ts) = resolv_servers.iter().find(|s| !is_tailscale_dns_ip(s)) {
-        if is_tailscale_dns_ip(&resolv_servers[0]) {
+    if let Some(untrusted) = resolv_servers.iter().find(|s| !expectation.matches_ip(s)) {
+        if expectation.matches_ip(&resolv_servers[0]) {
             return Err(format!(
-                "SW_VPN_OS_DNS_HIJACKED: /etc/resolv.conf includes non-Tailscale nameserver {non_ts} alongside Tailscale MagicDNS ({TAILSCALE_MAGIC_DNS})."
+                "SW_VPN_OS_DNS_HIJACKED: /etc/resolv.conf includes untrusted nameserver {untrusted} alongside {owner}."
             ));
         }
-        if resolv_servers.iter().any(|s| is_tailscale_dns_ip(s)) {
+        if resolv_servers.iter().any(|s| expectation.matches_ip(s)) {
             return Err(format!(
-                "SW_VPN_OS_DNS_HIJACKED: /etc/resolv.conf puts {} ahead of Tailscale MagicDNS ({TAILSCALE_MAGIC_DNS}).",
+                "SW_VPN_OS_DNS_HIJACKED: /etc/resolv.conf puts {} ahead of {owner}.",
                 resolv_servers[0],
             ));
         }
     }
     Err(format!(
-        "SW_VPN_OS_DNS_HIJACKED: /etc/resolv.conf uses {} and does not route DNS through Tailscale MagicDNS ({TAILSCALE_MAGIC_DNS}).",
+        "SW_VPN_OS_DNS_HIJACKED: /etc/resolv.conf uses {} and does not route DNS through {owner}.",
         resolv_servers.join(", "),
     ))
+}
+
+/// Parses Linux `resolvectl status` (if available) and `/etc/resolv.conf` to confirm
+/// Tailscale MagicDNS (`100.100.100.100` / `fd7a:115c:a1e0::53`) owns every protected
+/// suffix in `split_domains` without a more-specific or equal-specificity competitor.
+pub(crate) fn parse_linux_dns_precedence(
+    resolvectl_output: Option<&str>,
+    resolv_conf: &str,
+    split_domains: &[String],
+) -> Result<(), String> {
+    parse_linux_dns_precedence_with(
+        resolvectl_output,
+        resolv_conf,
+        split_domains,
+        DnsExpectation::TailscaleMagicDns,
+    )
 }
 
 fn non_empty_trimmed(val: Option<&str>) -> Option<String> {

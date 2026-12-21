@@ -98,15 +98,17 @@ func (v *vpnOptions) multiHelperCommand(options *globalOptions) *cobra.Command {
 	installCmd.Flags().StringVar(&openVPNSHA256, "openvpn-sha256", "", "Expected SHA-256 hex digest for pinning a non-root-owned bundled OpenVPN binary (e.g. from `make openvpn`)")
 	installCmd.Flags().BoolVar(&acceptUserWritableOpenVPN, "accept-user-writable-openvpn", false, "Allow pinning a non-root-owned OpenVPN binary or one whose dynamic libraries live under a non-root directory (e.g. Homebrew on Apple Silicon)")
 
+	var removeOpenVPN bool
 	uninstallCmd := &cobra.Command{
 		Use:         "uninstall",
-		Short:       "Remove privileged multi-VPN helper",
+		Short:       "Remove privileged multi-VPN helper (preserves bundled OpenVPN by default)",
 		Args:        cobra.NoArgs,
 		Annotations: gatewayAnnotations,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			return runMultiHelperUninstall(cmd, options)
+			return runMultiHelperUninstall(cmd, options, removeOpenVPN)
 		},
 	}
+	uninstallCmd.Flags().BoolVar(&removeOpenVPN, "remove-openvpn", false, "Also delete the bundled OpenVPN binary (by default it is preserved for sw-netd cutover)")
 
 	statusCmd := &cobra.Command{
 		Use:         "status",
@@ -1362,22 +1364,53 @@ func installLinuxMultiHelper(cmd *cobra.Command, options *globalOptions, targetU
 	return err
 }
 
-func runMultiHelperUninstall(cmd *cobra.Command, options *globalOptions) error {
+func multiHelperUninstallPaths(goos string, removeOpenVPN bool) []string {
+	switch goos {
+	case "darwin":
+		paths := []string{
+			multiVPNHelperPlist,
+			filepath.Join(multiVPNHelperDirDarwin, "sw-vpnd-multi"),
+			filepath.Join(multiVPNHelperDirLinux, "sw-vpnd-multi"),
+		}
+		if removeOpenVPN {
+			paths = append(paths,
+				filepath.Join(multiVPNHelperDirDarwin, "openvpn"),
+				filepath.Join(multiVPNHelperDirLinux, "openvpn"),
+			)
+		}
+		return paths
+	case "linux":
+		paths := []string{
+			multiVPNHelperSystemdUnit,
+			filepath.Join(multiVPNHelperDirLinux, "sw-vpnd-multi"),
+		}
+		if removeOpenVPN {
+			paths = append(paths, filepath.Join(multiVPNHelperDirLinux, "openvpn"))
+		}
+		return paths
+	default:
+		return nil
+	}
+}
+
+func runMultiHelperUninstall(cmd *cobra.Command, options *globalOptions, removeOpenVPN bool) error {
 	if os.Geteuid() != 0 {
 		return clierror.New("SW_ADMIN_REQUIRED", "multi-helper uninstall must run as root").
 			WithHint("Run: sudo sw admin vpn multi-helper uninstall")
 	}
+	paths := multiHelperUninstallPaths(runtime.GOOS, removeOpenVPN)
 	switch runtime.GOOS {
 	case "darwin":
 		run := runner.ExecRunner{}
 		_, _ = run.Run(cmd.Context(), runner.Command{Name: "/bin/launchctl", Args: []string{"bootout", "system/" + multiVPNHelperLabel}, DiscardOutput: true})
-		_ = os.Remove(multiVPNHelperPlist)
-		_ = os.Remove(multiVPNHelperBinForOS())
-		_ = os.Remove(multiVPNHelperOpenVPNBinForOS())
-		_ = os.Remove(filepath.Join(multiVPNHelperDirLinux, "sw-vpnd-multi"))
-		_ = os.Remove(filepath.Join(multiVPNHelperDirLinux, "openvpn"))
+		for _, p := range paths {
+			_ = os.Remove(p)
+		}
 		if structured(options.format) {
-			return output.Encode(cmd.OutOrStdout(), options.format, map[string]any{"uninstalled": true})
+			return output.Encode(cmd.OutOrStdout(), options.format, map[string]any{
+				"uninstalled":    true,
+				"remove_openvpn": removeOpenVPN,
+			})
 		}
 		_, err := fmt.Fprintf(cmd.OutOrStdout(), "Removed %s.\n", multiVPNHelperLabel)
 		return err
@@ -1387,9 +1420,9 @@ func runMultiHelperUninstall(cmd *cobra.Command, options *globalOptions) error {
 		if systemctlErr == nil {
 			_, _ = run.Run(cmd.Context(), runner.Command{Name: systemctlBin, Args: []string{"disable", "--now", "sw-vpnd-multi.service"}, DiscardOutput: true})
 		}
-		_ = os.Remove(multiVPNHelperSystemdUnit)
-		_ = os.Remove(multiVPNHelperBinForOS())
-		_ = os.Remove(multiVPNHelperOpenVPNBinForOS())
+		for _, p := range paths {
+			_ = os.Remove(p)
+		}
 		if systemctlErr == nil {
 			_, _ = run.Run(cmd.Context(), runner.Command{Name: systemctlBin, Args: []string{"daemon-reload"}, DiscardOutput: true})
 		}
@@ -1401,7 +1434,10 @@ func runMultiHelperUninstall(cmd *cobra.Command, options *globalOptions) error {
 			}
 		}
 		if structured(options.format) {
-			return output.Encode(cmd.OutOrStdout(), options.format, map[string]any{"uninstalled": true})
+			return output.Encode(cmd.OutOrStdout(), options.format, map[string]any{
+				"uninstalled":    true,
+				"remove_openvpn": removeOpenVPN,
+			})
 		}
 		_, err := fmt.Fprintf(cmd.OutOrStdout(), "Removed sw-vpnd-multi.service.\n")
 		return err

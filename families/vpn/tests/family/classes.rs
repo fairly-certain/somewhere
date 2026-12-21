@@ -82,6 +82,8 @@ fn sample_stored_profile(id: &str, state: &str) -> sw_family_vpn::StoredProfileR
         attempt_id: None,
         challenge_prompt: None,
         problem: None,
+        local_routing_state: None,
+        local_routing_problem: None,
     }
 }
 

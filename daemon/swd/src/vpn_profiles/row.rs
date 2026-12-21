@@ -79,6 +79,8 @@ impl HostVpnProfileStore {
             attempt_id: live.and_then(|l| non_empty_opt(&l.attempt_id)),
             challenge_prompt: live.and_then(|l| non_empty_opt(&l.challenge_prompt)),
             problem: live.and_then(|l| non_empty_opt(&l.problem)),
+            local_routing_state: None,
+            local_routing_problem: None,
         }
     }
 }

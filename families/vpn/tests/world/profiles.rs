@@ -96,6 +96,8 @@ impl VpnProfileStore for FakeProfileStore {
                 attempt_id: None,
                 challenge_prompt: None,
                 problem: None,
+                local_routing_state: None,
+                local_routing_problem: None,
             };
             map.insert(req.id.clone(), row.clone());
             let all = list_sorted(&map, &def);

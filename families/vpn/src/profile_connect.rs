@@ -13,8 +13,8 @@ use sw_verb::{Answer, Asks, Described, IdempotentWrite, Interactive, Ran, Verb};
 use crate::Family;
 use crate::failure::{VpnFailure, reason};
 use crate::profile_store::{
-    ProfileConnectRequest, ProfileIdArguments, ProfileStateResult, VpnProfileStore,
-    validate_profile_id,
+    ProfileConnectRequest, ProfileIdArguments, ProfileStateResult, StoredProfileRow,
+    VpnProfileStore, validate_profile_id,
 };
 use crate::profile_verbs::{require_store, view_rows};
 
@@ -142,18 +142,25 @@ impl Interactive for ConnectProfile {
         loop {
             match profile.state.as_str() {
                 "connected" => {
-                    let rows = view_rows(&profiles);
-                    let summary = format!("VPN profile {} is connected.", profile.id);
-                    let native = json!({"id": profile.id, "state": "connected"});
-                    return Ok(Answer::Done(Ran::new(
-                        ProfileStateResult {
-                            profile,
-                            profiles,
-                            rows,
-                        },
-                        native,
-                        summary,
-                    )));
+                    if profile.local_routing_state.as_deref() == Some("attaching") {
+                        if self.family.reach.clock.now() >= deadline {
+                            return Err(VpnFailure::CannotConnect {
+                                reason: reason::SW_VPN_CONNECT_TIMEOUT,
+                                code: Code::Timeout,
+                                message: format!(
+                                    "VPN profile {} connected to the tunnel, but local split-DNS attachment did not finish in time",
+                                    profile.id
+                                ),
+                            });
+                        }
+                        self.family.reach.clock.sleep(PROFILE_POLL).await;
+                        profile = store.poll_profile(&id).await.map_err(VpnFailure::Control)?;
+                        if profile.local_routing_state.as_deref() != Some("attaching") {
+                            profiles = store.list().await.map_err(VpnFailure::Control)?;
+                        }
+                        continue;
+                    }
+                    return finish_connected(profile, profiles);
                 }
                 "needs_code" => {
                     let live = store.live_profile(&id).await;
@@ -272,6 +279,71 @@ impl Interactive for ConnectProfile {
     }
 }
 
+/// Projects a `"connected"` profile row into an honest `vpn.profile.connect.v1` outcome.
+pub(crate) fn finish_connected(
+    profile: StoredProfileRow,
+    profiles: Vec<StoredProfileRow>,
+) -> Result<Answer<ProfileStateResult>, VpnFailure> {
+    match profile.local_routing_state.as_deref() {
+        Some("degraded") => {
+            let problem = profile
+                .local_routing_problem
+                .clone()
+                .unwrap_or_else(|| "local split-DNS routing is unhealthy".into());
+            Err(VpnFailure::CannotConnect {
+                reason: reason::SW_VPN_NOT_CONNECTED,
+                code: Code::GatewayUnreachable,
+                message: format!(
+                    "VPN profile {} connected to the tunnel, but local split-DNS routing is degraded: {problem}",
+                    profile.id
+                ),
+            })
+        }
+        Some("proxy_only") => {
+            let rows = view_rows(&profiles);
+            let summary = format!(
+                "VPN profile {} is connected (proxy-only mode; local split DNS is inactive).",
+                profile.id
+            );
+            let native = json!({
+                "id": profile.id,
+                "state": "connected",
+                "local_routing_state": "proxy_only",
+            });
+            Ok(Answer::Done(Ran::new(
+                ProfileStateResult {
+                    profile,
+                    profiles,
+                    rows,
+                },
+                native,
+                summary,
+            )))
+        }
+        other => {
+            let rows = view_rows(&profiles);
+            let summary = format!("VPN profile {} is connected.", profile.id);
+            let native = match other {
+                Some(st) => json!({
+                    "id": profile.id,
+                    "state": "connected",
+                    "local_routing_state": st,
+                }),
+                None => json!({"id": profile.id, "state": "connected"}),
+            };
+            Ok(Answer::Done(Ran::new(
+                ProfileStateResult {
+                    profile,
+                    profiles,
+                    rows,
+                },
+                native,
+                summary,
+            )))
+        }
+    }
+}
+
 /// Returns whether automatic `otp_binding` TOTP resolution is permitted for the active challenge.
 ///
 /// Only empty, `"totp"`, `"otp"`, and `"token"` challenge kinds allow auto-OTP; `"passphrase"`,
@@ -313,7 +385,96 @@ impl sw_compose::ActivitySink for ConnectSettlement {
 
 #[cfg(test)]
 mod tests {
-    use super::challenge_allows_auto_otp;
+    use super::{challenge_allows_auto_otp, finish_connected};
+    use crate::failure::{VpnFailure, reason};
+    use crate::profile_store::{StoredProfileRow, VpnMfaMode, VpnRoutingMode};
+    use crate::profiles::VpnDriver;
+    use sw_kernel_types::Code;
+    use sw_verb::Answer;
+
+    fn sample_connected_row(
+        local_routing_state: Option<&str>,
+        local_routing_problem: Option<&str>,
+    ) -> StoredProfileRow {
+        StoredProfileRow {
+            id: "work".into(),
+            driver: VpnDriver::OpenVpn,
+            placement: "userspace".into(),
+            default: true,
+            state: "connected".into(),
+            switched_off: false,
+            enabled: true,
+            routing_mode: VpnRoutingMode::SplitGateway,
+            remote: None,
+            protocol: None,
+            domains: vec!["corp.example".into()],
+            routes: vec!["10.0.0.0/8".into()],
+            dns: Vec::new(),
+            synthetic_prefix: None,
+            socks_addr: None,
+            http_addr: None,
+            mfa_mode: VpnMfaMode::Auto,
+            otp_binding: None,
+            password_binding: None,
+            has_config_file: true,
+            has_credentials: false,
+            username: None,
+            attempt_id: None,
+            challenge_prompt: None,
+            problem: None,
+            local_routing_state: local_routing_state.map(str::to_owned),
+            local_routing_problem: local_routing_problem.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn finish_connected_reports_degraded_proxy_only_and_ready_honestly() {
+        let degraded = sample_connected_row(Some("degraded"), Some("UDP 53 timed out"));
+        let err = finish_connected(degraded.clone(), vec![degraded])
+            .expect_err("degraded local routing must not report clean connect success");
+        match err {
+            VpnFailure::CannotConnect {
+                reason: r,
+                code,
+                message,
+            } => {
+                assert_eq!(r, reason::SW_VPN_NOT_CONNECTED);
+                assert_eq!(code, Code::GatewayUnreachable);
+                assert!(
+                    message.contains("connected to the tunnel, but local split-DNS routing is degraded: UDP 53 timed out"),
+                    "{message}"
+                );
+            }
+            other => panic!("unexpected failure variant: {other:?}"),
+        }
+
+        let proxy = sample_connected_row(Some("proxy_only"), None);
+        let Answer::Done(ran) =
+            finish_connected(proxy.clone(), vec![proxy]).expect("proxy_only succeeds")
+        else {
+            panic!("expected Done");
+        };
+        assert!(ran.summary.contains("proxy-only mode"), "{}", ran.summary);
+        assert_eq!(ran.native["local_routing_state"], "proxy_only");
+
+        let ready = sample_connected_row(Some("ready"), None);
+        let Answer::Done(ran) =
+            finish_connected(ready.clone(), vec![ready]).expect("ready succeeds")
+        else {
+            panic!("expected Done");
+        };
+        assert_eq!(ran.summary, "VPN profile work is connected.");
+        assert_eq!(ran.native["local_routing_state"], "ready");
+
+        let legacy = sample_connected_row(None, None);
+        let Answer::Done(ran) =
+            finish_connected(legacy.clone(), vec![legacy]).expect("legacy succeeds")
+        else {
+            panic!("expected Done");
+        };
+        assert_eq!(ran.summary, "VPN profile work is connected.");
+        assert!(ran.native.get("local_routing_state").is_none());
+    }
 
     #[test]
     fn auto_otp_guard_allows_only_otp_kinds_and_refuses_passphrase_or_saml() {
@@ -346,5 +507,242 @@ mod tests {
             "",
             Some("Enter Private Key Passphrase:")
         ));
+    }
+
+    #[tokio::test]
+    async fn connect_step_waits_while_attaching_then_completes_or_fails() {
+        use std::collections::VecDeque;
+        use std::sync::{Arc, Mutex};
+
+        use jiff::SignedDuration;
+        use sw_compute::{Clock, ProcessError, ProcessOutput, ProcessRequest, ProcessRunner};
+        use sw_kernel_types::{
+            Attempt, CapabilityName, ContextId, DaemonId, DaemonIdentity, EffectCall, EffectFuture,
+            Fence, IntentKey, OperationId, RestartCount,
+        };
+        use sw_verb::Interactive;
+
+        use super::ConnectProfile;
+        use crate::profile_store::{
+            ProfileConnectRequest, ProfileIdArguments, ProfileUpsertRequest, VpnProfileStore,
+        };
+        use crate::{Family, ModeOptions, Reach};
+
+        #[derive(Debug)]
+        struct InstantClock(Mutex<jiff::Timestamp>);
+        impl Clock for InstantClock {
+            fn now(&self) -> jiff::Timestamp {
+                *self.0.lock().expect("clock")
+            }
+            fn sleep(&self, d: SignedDuration) -> EffectFuture<'_, ()> {
+                *self.0.lock().expect("clock") += d;
+                Box::pin(async {})
+            }
+        }
+
+        #[derive(Debug)]
+        struct NoopRunner;
+        impl ProcessRunner for NoopRunner {
+            fn run(
+                &self,
+                _req: ProcessRequest,
+            ) -> EffectFuture<'_, Result<ProcessOutput, ProcessError>> {
+                Box::pin(async {
+                    Ok(ProcessOutput {
+                        status: 0,
+                        stdout: Vec::new(),
+                        stderr: Vec::new(),
+                        truncated: 0,
+                    })
+                })
+            }
+        }
+
+        #[derive(Debug)]
+        struct SeqStore {
+            initial: StoredProfileRow,
+            connected: Mutex<bool>,
+            polls: Mutex<VecDeque<StoredProfileRow>>,
+            poll_count: Mutex<usize>,
+        }
+        impl VpnProfileStore for SeqStore {
+            fn list(&self) -> EffectFuture<'_, Result<Vec<StoredProfileRow>, String>> {
+                let row = self
+                    .polls
+                    .lock()
+                    .expect("lock")
+                    .front()
+                    .cloned()
+                    .unwrap_or_else(|| self.initial.clone());
+                Box::pin(async move { Ok(vec![row]) })
+            }
+            fn upsert(
+                &self,
+                _req: ProfileUpsertRequest,
+            ) -> EffectFuture<'_, Result<(StoredProfileRow, Vec<StoredProfileRow>), String>>
+            {
+                unimplemented!()
+            }
+            fn delete(
+                &self,
+                _id: &str,
+            ) -> EffectFuture<'_, Result<(bool, Vec<StoredProfileRow>), String>> {
+                unimplemented!()
+            }
+            fn connect(
+                &self,
+                _req: ProfileConnectRequest,
+            ) -> EffectFuture<'_, Result<(StoredProfileRow, Vec<StoredProfileRow>), String>>
+            {
+                *self.connected.lock().expect("lock") = true;
+                let row = self.initial.clone();
+                Box::pin(async move { Ok((row.clone(), vec![row])) })
+            }
+            fn poll_profile(
+                &self,
+                _id: &str,
+            ) -> EffectFuture<'_, Result<StoredProfileRow, String>> {
+                if !*self.connected.lock().expect("lock") {
+                    let row = self.initial.clone();
+                    return Box::pin(async move { Ok(row) });
+                }
+                *self.poll_count.lock().expect("lock") += 1;
+                let row = self
+                    .polls
+                    .lock()
+                    .expect("lock")
+                    .pop_front()
+                    .unwrap_or_else(|| self.initial.clone());
+                Box::pin(async move { Ok(row) })
+            }
+            fn disconnect(
+                &self,
+                _id: &str,
+            ) -> EffectFuture<'_, Result<(StoredProfileRow, Vec<StoredProfileRow>), String>>
+            {
+                unimplemented!()
+            }
+            fn switch_default(
+                &self,
+                _id: &str,
+            ) -> EffectFuture<'_, Result<(String, Vec<StoredProfileRow>), String>> {
+                unimplemented!()
+            }
+        }
+
+        async fn run_step(
+            initial: StoredProfileRow,
+            polls: Vec<StoredProfileRow>,
+        ) -> (
+            Result<Answer<crate::profile_store::ProfileStateResult>, VpnFailure>,
+            usize,
+        ) {
+            let store = Arc::new(SeqStore {
+                initial,
+                connected: Mutex::new(false),
+                polls: Mutex::new(polls.into()),
+                poll_count: Mutex::new(0),
+            });
+            let family = Arc::new(Family {
+                reach: Reach {
+                    runner: Arc::new(NoopRunner),
+                    clock: Arc::new(InstantClock(Mutex::new(jiff::Timestamp::UNIX_EPOCH))),
+                    contract_version: 1,
+                    multi_gateway: None,
+                    profile_store: Some(store.clone()),
+                    secrets: None,
+                    gateway_controller: None,
+                    pack_source: None,
+                },
+                options: ModeOptions::default(),
+                condition_emitter: None,
+            });
+            let attempt = Attempt {
+                operation: OperationId::from_parts(jiff::Timestamp::UNIX_EPOCH, 1),
+                restart: RestartCount::new(0),
+                fence: serde_json::from_value::<Fence>(serde_json::json!(1)).expect("fence"),
+            };
+            let daemon =
+                DaemonIdentity::alone(DaemonId::from_parts(jiff::Timestamp::UNIX_EPOCH, 1));
+            let capability = CapabilityName::new("vpn.profile.connect.v1").expect("cap");
+            let arguments = serde_json::json!({"id": "work"});
+            let key = IntentKey::new("vpn-connect-attaching-test").expect("key");
+            let context = ContextId::new("ctx-test").expect("ctx");
+            let call = EffectCall {
+                attempt: &attempt,
+                daemon: &daemon,
+                capability: &capability,
+                arguments: &arguments,
+                provider: "vpn",
+                fences: &[],
+                children: &[],
+                key: &key,
+                accepted: jiff::Timestamp::UNIX_EPOCH,
+                leases: &[],
+                steps: &[],
+                missing: &[],
+                delegation: None,
+                context: &context,
+            };
+            let verb = ConnectProfile { family };
+            let res = verb
+                .step(ProfileIdArguments { id: "work".into() }, call, None)
+                .await;
+            let count = *store.poll_count.lock().expect("lock");
+            (res, count)
+        }
+
+        // Transitions attaching -> attaching -> ready.
+        let (ok_res, ok_polls) = run_step(
+            sample_connected_row(Some("attaching"), None),
+            vec![
+                sample_connected_row(Some("attaching"), None),
+                sample_connected_row(Some("ready"), None),
+            ],
+        )
+        .await;
+        assert_eq!(ok_polls, 2);
+        let Answer::Done(ran) = ok_res.expect("completes once ready") else {
+            panic!("expected Done");
+        };
+        assert_eq!(ran.native["local_routing_state"], "ready");
+
+        // Transitions attaching -> degraded.
+        let (err_res, err_polls) = run_step(
+            sample_connected_row(Some("attaching"), None),
+            vec![sample_connected_row(
+                Some("degraded"),
+                Some("dns bind failed"),
+            )],
+        )
+        .await;
+        assert_eq!(err_polls, 1);
+        let err = err_res.expect_err("fails once degraded");
+        match err {
+            VpnFailure::CannotConnect { code, message, .. } => {
+                assert_eq!(code, Code::GatewayUnreachable);
+                assert!(message.contains("dns bind failed"), "{message}");
+            }
+            other => panic!("unexpected failure: {other:?}"),
+        }
+
+        // Never leaves attaching -> times out honestly.
+        let (timeout_res, _) =
+            run_step(sample_connected_row(Some("attaching"), None), Vec::new()).await;
+        match timeout_res.expect_err("times out while stuck attaching") {
+            VpnFailure::CannotConnect {
+                reason: r,
+                code,
+                message,
+            } => {
+                assert_eq!(r, reason::SW_VPN_CONNECT_TIMEOUT);
+                assert_eq!(code, Code::Timeout);
+                assert!(
+                    message.contains("local split-DNS attachment did not finish in time"),
+                    "{message}"
+                );
+            }
+            other => panic!("unexpected failure: {other:?}"),
+        }
     }
 }
