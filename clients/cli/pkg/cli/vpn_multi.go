@@ -201,56 +201,26 @@ func (v *vpnOptions) switchDefaultCommand(options *globalOptions) *cobra.Command
 	return cmd
 }
 
-// multiStartCommand is `sw vpn multi-start`: starts `sw-netd serve --compat-vpnd`
-// when `sw-netd` is available (or falls back to legacy `sw-vpnd multi` when
-// `--legacy-vpnd` is passed or `sw-netd` is absent).
+// multiStartCommand is `sw vpn multi-start`: starts `sw-netd serve --compat-vpnd`.
 func (v *vpnOptions) multiStartCommand() *cobra.Command {
 	var configPath, socketPath, httpProxy, socksProxy string
-	var legacyVPND bool
 	cmd := &cobra.Command{
 		Use:         "multi-start",
-		Short:       "Run the simultaneous userspace multi-VPN daemon (sw-netd or sw-vpnd multi)",
+		Short:       "Run the simultaneous userspace multi-VPN daemon (sw-netd)",
 		Args:        cobra.NoArgs,
 		Annotations: gatewayAnnotations,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			if !legacyVPND {
-				if netdBin, err := findNetd(); err == nil {
-					args := []string{"serve", "--compat-vpnd"}
-					if configPath != "" {
-						args = append(args, "--vpns-config", configPath)
-					}
-					if socketPath != "" {
-						args = append(args, "--compat-socket", socketPath)
-					}
-					if httpProxy != "" {
-						args = append(args, "--http-proxy", httpProxy)
-					}
-					if socksProxy != "" {
-						args = append(args, "--socks-proxy", socksProxy)
-					}
-					_, runErr := (runner.ExecRunner{}).Run(cmd.Context(), runner.Command{
-						Name:        netdBin,
-						Args:        args,
-						Stdin:       os.Stdin,
-						Stdout:      cmd.OutOrStdout(),
-						Stderr:      cmd.ErrOrStderr(),
-						Interactive: true,
-					})
-					return runErr
-				}
-			}
-
-			bin, err := findVPND()
+			netdBin, err := findNetd()
 			if err != nil {
-				return clierror.New("SW_VPND_NOT_FOUND", err.Error()).
-					WithHint("Install sw-netd or sw-vpnd alongside sw or ensure it is on PATH.")
+				return clierror.New("SW_NETD_NOT_FOUND", err.Error()).
+					WithHint("Install sw-netd alongside sw or ensure it is on PATH.")
 			}
-			args := []string{"multi"}
+			args := []string{"serve", "--compat-vpnd"}
 			if configPath != "" {
-				args = append(args, "--config", configPath)
+				args = append(args, "--vpns-config", configPath)
 			}
 			if socketPath != "" {
-				args = append(args, "--socket", socketPath)
+				args = append(args, "--compat-socket", socketPath)
 			}
 			if httpProxy != "" {
 				args = append(args, "--http-proxy", httpProxy)
@@ -258,22 +228,21 @@ func (v *vpnOptions) multiStartCommand() *cobra.Command {
 			if socksProxy != "" {
 				args = append(args, "--socks-proxy", socksProxy)
 			}
-			_, err = (runner.ExecRunner{}).Run(cmd.Context(), runner.Command{
-				Name:        bin,
+			_, runErr := (runner.ExecRunner{}).Run(cmd.Context(), runner.Command{
+				Name:        netdBin,
 				Args:        args,
 				Stdin:       os.Stdin,
 				Stdout:      cmd.OutOrStdout(),
 				Stderr:      cmd.ErrOrStderr(),
 				Interactive: true,
 			})
-			return err
+			return runErr
 		},
 	}
 	cmd.Flags().StringVar(&configPath, "vpn-config", "", "Multi-VPN YAML/JSON config file (default ~/.config/somewhere/vpns.yaml)")
-	cmd.Flags().StringVar(&socketPath, "socket", "", "Control socket path (default ~/.local/state/somewhere/vpns/control.sock)")
+	cmd.Flags().StringVar(&socketPath, "socket", "", "Compat control socket path (default ~/.local/state/somewhere/vpns/control.sock)")
 	cmd.Flags().StringVar(&httpProxy, "http-proxy", "", "Unified HTTP CONNECT proxy address (e.g. 127.0.0.1:8118)")
 	cmd.Flags().StringVar(&socksProxy, "socks-proxy", "", "Unified SOCKS5 proxy address (e.g. 127.0.0.1:1080)")
-	cmd.Flags().BoolVar(&legacyVPND, "legacy-vpnd", false, "Force legacy sw-vpnd multi instead of sw-netd serve --compat-vpnd")
 	return cmd
 }
 
@@ -285,16 +254,6 @@ func findNetd() (string, error) {
 		}
 	}
 	return exec.LookPath("sw-netd")
-}
-
-func findVPND() (string, error) {
-	if exe, err := os.Executable(); err == nil {
-		sibling := filepath.Join(filepath.Dir(exe), "sw-vpnd")
-		if info, statErr := os.Stat(sibling); statErr == nil && !info.IsDir() {
-			return sibling, nil
-		}
-	}
-	return exec.LookPath("sw-vpnd")
 }
 
 func multiVPNHTTPClient(socketPath string) *http.Client {

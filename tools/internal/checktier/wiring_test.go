@@ -754,7 +754,7 @@ func TestVPNGatewayPrefixAndSocketParity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, sock := range []string{"/var/run/somewhere/vpnd/control.sock", "/run/somewhere/vpnd/control.sock"} {
+	for _, sock := range []string{"/var/run/somewhere/netd/control.sock", "/run/somewhere/netd/control.sock"} {
 		if !strings.Contains(string(cliHelper), sock) {
 			t.Errorf("clients/cli/pkg/cli/vpn_multi_helper.go missing root socket %q", sock)
 		}

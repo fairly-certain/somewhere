@@ -21,56 +21,22 @@ import (
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/runner"
 )
 
-func TestMultiVPNPlistLocksPATHAndDropsUserConfig(t *testing.T) {
+func TestNetdHelperInstallArgsAndCanonicalPaths(t *testing.T) {
 	t.Parallel()
 
-	plist := multiVPNPlistDocument(
-		filepath.Join(multiVPNHelperDirDarwin, "sw-vpnd-multi"),
-		multiVPNRootSocketDarwin,
-		multiVPNRootStateDirDarwin,
-		filepath.Join(multiVPNHelperDirDarwin, "openvpn"),
-		"deadbeef",
-		"",
-		501,
-	)
-
-	if strings.Contains(plist, "--config") {
-		t.Fatalf("root LaunchDaemon plist must NEVER pass --config:\n%s", plist)
+	args := netdHelperInstallArgs(1000)
+	want := []string{"helper", "install", "--owner-uid", "1000", "--compat-vpnd"}
+	if !reflect.DeepEqual(args, want) {
+		t.Fatalf("netdHelperInstallArgs(1000) = %v, want %v", args, want)
 	}
-	if strings.Contains(plist, "/opt/homebrew") || strings.Contains(plist, "/usr/local/bin") {
-		t.Fatalf("root LaunchDaemon plist PATH must not include Homebrew or /usr/local/bin:\n%s", plist)
+	if netdRootSocketDarwin != "/var/run/somewhere/netd/control.sock" || netdRootSocketLinux != "/run/somewhere/netd/control.sock" {
+		t.Fatalf("unexpected canonical sw-netd root sockets: darwin=%q linux=%q", netdRootSocketDarwin, netdRootSocketLinux)
 	}
-	if !strings.Contains(plist, "<string>/usr/bin:/bin:/usr/sbin:/sbin</string>") {
-		t.Fatalf("expected locked PATH in plist:\n%s", plist)
+	if netdHelperBinDarwin != "/Library/Application Support/SomewhereNet/bin/sw-netd" || netdHelperBinLinux != "/usr/libexec/somewhere-net/sw-netd" {
+		t.Fatalf("unexpected canonical sw-netd helper binaries: darwin=%q linux=%q", netdHelperBinDarwin, netdHelperBinLinux)
 	}
-	if !strings.Contains(plist, "<string>--openvpn-sha256</string>\n\t\t<string>deadbeef</string>") {
-		t.Fatalf("expected pinned --openvpn-sha256 in plist:\n%s", plist)
-	}
-	if !strings.Contains(plist, "<string>/var/run/somewhere/vpnd/control.sock</string>") {
-		t.Fatalf("expected root socket path in plist:\n%s", plist)
-	}
-}
-
-func TestMultiVPNSystemdUnitLocksPATHAndStateDirs(t *testing.T) {
-	t.Parallel()
-
-	unit := multiVPNSystemdUnitDocument(
-		filepath.Join(multiVPNHelperDirLinux, "sw-vpnd-multi"),
-		multiVPNRootSocketLinux,
-		multiVPNRootStateDirLinux,
-		filepath.Join(multiVPNHelperDirLinux, "openvpn"),
-		"cafebabe",
-		"",
-		1000,
-	)
-	if strings.Contains(unit, "--config") {
-		t.Fatalf("systemd unit must not pass --config:\n%s", unit)
-	}
-	if !strings.Contains(unit, "Environment=PATH=/usr/bin:/bin:/usr/sbin:/sbin") {
-		t.Fatalf("expected locked PATH in systemd unit:\n%s", unit)
-	}
-	if !strings.Contains(unit, "RuntimeDirectory=somewhere/vpnd") || !strings.Contains(unit, "StateDirectory=somewhere/vpnd") {
-		t.Fatalf("expected RuntimeDirectory/StateDirectory in systemd unit:\n%s", unit)
+	if netdHelperLabel != "dev.fairlycertain.somewhere.netd" || netdHelperSystemdUnit != "/etc/systemd/system/sw-netd.service" {
+		t.Fatalf("unexpected canonical sw-netd service identifiers: label=%q unit=%q", netdHelperLabel, netdHelperSystemdUnit)
 	}
 }
 
@@ -789,6 +755,8 @@ func TestMultiHelperUninstallPathsPreservesOpenVPNByDefault(t *testing.T) {
 		}
 	}
 	wantDarwinDefault := []string{
+		netdHelperPlist,
+		netdHelperBinDarwin,
 		multiVPNHelperPlist,
 		filepath.Join(multiVPNHelperDirDarwin, "sw-vpnd-multi"),
 		filepath.Join(multiVPNHelperDirLinux, "sw-vpnd-multi"),
@@ -809,6 +777,15 @@ func TestMultiHelperUninstallPathsPreservesOpenVPNByDefault(t *testing.T) {
 	}
 
 	linuxDefault := multiHelperUninstallPaths("linux", false)
+	wantLinuxDefault := []string{
+		netdHelperSystemdUnit,
+		netdHelperBinLinux,
+		multiVPNHelperSystemdUnit,
+		filepath.Join(multiVPNHelperDirLinux, "sw-vpnd-multi"),
+	}
+	if !reflect.DeepEqual(linuxDefault, wantLinuxDefault) {
+		t.Fatalf("linux default uninstall paths mismatch:\ngot:  %v\nwant: %v", linuxDefault, wantLinuxDefault)
+	}
 	for _, p := range linuxDefault {
 		if strings.HasSuffix(p, "/openvpn") {
 			t.Fatalf("default linux uninstall must preserve bundled openvpn, got %v", linuxDefault)
@@ -823,5 +800,66 @@ func TestMultiHelperUninstallPathsPreservesOpenVPNByDefault(t *testing.T) {
 	}
 	if !foundLinuxOVPN {
 		t.Fatalf("--remove-openvpn on linux must remove %s, got %v", filepath.Join(multiVPNHelperDirLinux, "openvpn"), linuxRemove)
+	}
+}
+
+func TestMigrateLegacyTSGatewayStatePrefersRootVPND(t *testing.T) {
+	t.Parallel()
+
+	if got := legacyRootVPNDTSGatewayDirForOS("darwin"); got != "/var/db/somewhere/vpnd/tsgateway" {
+		t.Fatalf("darwin legacy root vpnd dir = %q", got)
+	}
+	if got := legacyRootVPNDTSGatewayDirForOS("linux"); got != "/var/lib/somewhere/vpnd/tsgateway" {
+		t.Fatalf("linux legacy root vpnd dir = %q", got)
+	}
+
+	// 1. Legacy root vpnd state dir takes precedence over user-home fallback.
+	rootVPND := filepath.Join(t.TempDir(), "vpnd-tsgateway")
+	userHomeGW := filepath.Join(t.TempDir(), "home-tsgateway")
+	destRoot := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(rootVPND, "tsnet"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(rootVPND, "tsnet", "state.json"), []byte(`{"src":"root-vpnd"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(userHomeGW, "tsnet"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(userHomeGW, "tsnet", "state.json"), []byte(`{"src":"user-home"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	migrated, err := migrateLegacyTSGatewayStateFromSources([]string{rootVPND, userHomeGW}, destRoot)
+	if err != nil || !migrated {
+		t.Fatalf("migrateLegacyTSGatewayStateFromSources = (%v, %v), want (true, nil)", migrated, err)
+	}
+	gotBytes, err := os.ReadFile(filepath.Join(destRoot, "tsgateway", "tsnet", "state.json"))
+	if err != nil {
+		t.Fatalf("read migrated state.json: %v", err)
+	}
+	if string(gotBytes) != `{"src":"root-vpnd"}` {
+		t.Fatalf("migrated state = %q, want root-vpnd state", string(gotBytes))
+	}
+
+	// 2. When destination tsnet already exists, migration is a no-op.
+	again, err := migrateLegacyTSGatewayStateFromSources([]string{userHomeGW}, destRoot)
+	if err != nil || again {
+		t.Fatalf("second migration = (%v, %v), want (false, nil)", again, err)
+	}
+
+	// 3. When legacy root vpnd dir does not exist, falls back to user-home dir.
+	destFallback := t.TempDir()
+	missing := filepath.Join(t.TempDir(), "does-not-exist")
+	migratedFB, err := migrateLegacyTSGatewayStateFromSources([]string{missing, userHomeGW}, destFallback)
+	if err != nil || !migratedFB {
+		t.Fatalf("fallback migration = (%v, %v), want (true, nil)", migratedFB, err)
+	}
+	fbBytes, err := os.ReadFile(filepath.Join(destFallback, "tsgateway", "tsnet", "state.json"))
+	if err != nil {
+		t.Fatalf("read fallback state.json: %v", err)
+	}
+	if string(fbBytes) != `{"src":"user-home"}` {
+		t.Fatalf("fallback state = %q, want user-home state", string(fbBytes))
 	}
 }

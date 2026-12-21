@@ -15,7 +15,6 @@ import (
 	"os/user"
 	"path/filepath"
 	"runtime"
-	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -29,17 +28,26 @@ import (
 )
 
 const (
-	multiVPNHelperLabel        = "dev.fairlycertain.somewhere.multi-vpn"
-	multiVPNHelperPlist        = "/Library/LaunchDaemons/" + multiVPNHelperLabel + ".plist"
-	multiVPNHelperSystemdUnit  = "/etc/systemd/system/sw-vpnd-multi.service"
-	multiVPNHelperDirDarwin    = "/Library/PrivilegedHelperTools/somewhere"
-	multiVPNHelperDirLinux     = "/usr/libexec/somewhere"
-	multiVPNHelperLog          = "/Library/Logs/sw-multi-vpn.log"
-	multiVPNHelperLockedPATH   = "/usr/bin:/bin:/usr/sbin:/sbin"
-	multiVPNRootSocketDarwin   = "/var/run/somewhere/vpnd/control.sock"
-	multiVPNRootSocketLinux    = "/run/somewhere/vpnd/control.sock"
-	multiVPNRootStateDirDarwin = "/var/db/somewhere/vpnd"
-	multiVPNRootStateDirLinux  = "/var/lib/somewhere/vpnd"
+	// Canonical sw-netd privileged helper paths (matching somewhere-net/pkg/helper).
+	netdHelperLabel        = "dev.fairlycertain.somewhere.netd"
+	netdHelperPlist        = "/Library/LaunchDaemons/" + netdHelperLabel + ".plist"
+	netdHelperSystemdUnit  = "/etc/systemd/system/sw-netd.service"
+	netdHelperBinDarwin    = "/Library/Application Support/SomewhereNet/bin/sw-netd"
+	netdHelperBinLinux     = "/usr/libexec/somewhere-net/sw-netd"
+	netdRootSocketDarwin   = "/var/run/somewhere/netd/control.sock"
+	netdRootSocketLinux    = "/run/somewhere/netd/control.sock"
+	netdRootStateDirDarwin = "/var/db/somewhere/netd"
+	netdRootStateDirLinux  = "/var/lib/somewhere/netd"
+
+	// Legacy sw-vpnd-multi helper paths swept cleanly during straight-over cutover/uninstall.
+	multiVPNHelperLabel       = "dev.fairlycertain.somewhere.multi-vpn"
+	multiVPNHelperPlist       = "/Library/LaunchDaemons/" + multiVPNHelperLabel + ".plist"
+	multiVPNHelperSystemdUnit = "/etc/systemd/system/sw-vpnd-multi.service"
+	multiVPNHelperDirDarwin   = "/Library/PrivilegedHelperTools/somewhere"
+	multiVPNHelperDirLinux    = "/usr/libexec/somewhere"
+	multiVPNHelperLockedPATH  = "/usr/bin:/bin:/usr/sbin:/sbin"
+	multiVPNRootSocketDarwin  = "/var/run/somewhere/vpnd/control.sock"
+	multiVPNRootSocketLinux   = "/run/somewhere/vpnd/control.sock"
 )
 
 func multiVPNHelperDirForOS() string {
@@ -49,8 +57,29 @@ func multiVPNHelperDirForOS() string {
 	return multiVPNHelperDirLinux
 }
 
-func multiVPNHelperBinForOS() string {
-	return filepath.Join(multiVPNHelperDirForOS(), "sw-vpnd-multi")
+func netdHelperBinForOS() string {
+	if runtime.GOOS == "darwin" {
+		return netdHelperBinDarwin
+	}
+	return netdHelperBinLinux
+}
+
+func netdRootSocketForOS() string {
+	if runtime.GOOS == "darwin" {
+		return netdRootSocketDarwin
+	}
+	return netdRootSocketLinux
+}
+
+func netdRootStateDirForOS() string {
+	if runtime.GOOS == "darwin" {
+		return netdRootStateDirDarwin
+	}
+	return netdRootStateDirLinux
+}
+
+func netdHelperInstallArgs(uid int) []string {
+	return []string{"helper", "install", "--owner-uid", strconv.Itoa(uid), "--compat-vpnd"}
 }
 
 func multiVPNHelperOpenVPNBinForOS() string {
@@ -160,23 +189,23 @@ func resolveSystemBin(name string) (string, error) {
 	return "", fmt.Errorf("system binary %q not found in %s", name, multiVPNHelperLockedPATH)
 }
 
-func findVPNDForUser(home string) (string, error) {
+func findNetdForUser(home string) (string, error) {
 	if exe, err := os.Executable(); err == nil {
 		if resolved, rErr := filepath.EvalSymlinks(exe); rErr == nil && resolved != "" {
 			exe = resolved
 		}
-		sibling := filepath.Join(filepath.Dir(exe), "sw-vpnd")
+		sibling := filepath.Join(filepath.Dir(exe), "sw-netd")
 		if info, statErr := os.Stat(sibling); statErr == nil && !info.IsDir() {
 			return sibling, nil
 		}
 	}
 	if home != "" {
-		cand := filepath.Join(home, ".local", "bin", "sw-vpnd")
+		cand := filepath.Join(home, ".local", "bin", "sw-netd")
 		if info, err := os.Stat(cand); err == nil && !info.IsDir() {
 			return cand, nil
 		}
 	}
-	return "", clierror.New("SW_VPND_NOT_FOUND", "sw-vpnd binary not found beside sw or in target user's ~/.local/bin")
+	return "", clierror.New("SW_NETD_NOT_FOUND", "sw-netd binary not found beside sw or in target user's ~/.local/bin")
 }
 
 type sharedLibInspector func(ctx context.Context, bin string) ([]string, error)
@@ -1017,33 +1046,56 @@ func verifyResolvedDirComponents(resolved string, ops rootDirOps) error {
 	return nil
 }
 
-// migrateLegacyTSGatewayState safely copies a user's legacy `~/.local/state/somewhere/vpns/tsgateway`
-// directory into the root-owned helper state directory (regular files only, never following symlinks)
-// while the old helper is stopped, leaving the original legacy directory intact as a fallback backup.
+func legacyRootVPNDTSGatewayDirForOS(goos string) string {
+	if goos == "darwin" {
+		return "/var/db/somewhere/vpnd/tsgateway"
+	}
+	return "/var/lib/somewhere/vpnd/tsgateway"
+}
+
+// migrateLegacyTSGatewayState safely copies legacy tsgateway state into the root-owned
+// helper state directory (regular files only, never following symlinks) while the old
+// helper is stopped, preferring the legacy root privileged vpnd state directory before
+// falling back to `~/.local/state/somewhere/vpns/tsgateway`.
 func migrateLegacyTSGatewayState(userHome, rootStateDir string) (bool, error) {
-	legacyDir := filepath.Join(userHome, ".local", "state", "somewhere", "vpns", "tsgateway")
-	info, err := os.Lstat(legacyDir)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return false, nil
-		}
-		return false, err
-	}
-	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
-		return false, nil
-	}
+	return migrateLegacyTSGatewayStateFromSources(
+		[]string{
+			legacyRootVPNDTSGatewayDirForOS(runtime.GOOS),
+			filepath.Join(userHome, ".local", "state", "somewhere", "vpns", "tsgateway"),
+		},
+		rootStateDir,
+	)
+}
+
+func migrateLegacyTSGatewayStateFromSources(sources []string, rootStateDir string) (bool, error) {
 	destDir := filepath.Join(rootStateDir, "tsgateway")
 	if _, statErr := os.Stat(filepath.Join(destDir, "tsnet")); statErr == nil {
 		// Destination already populated; keep existing root state untouched.
 		return false, nil
 	}
-	if err := os.MkdirAll(destDir, 0o700); err != nil {
-		return false, err
+	for _, legacyDir := range sources {
+		if strings.TrimSpace(legacyDir) == "" {
+			continue
+		}
+		info, err := os.Lstat(legacyDir)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return false, err
+		}
+		if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+			continue
+		}
+		if err := os.MkdirAll(destDir, 0o700); err != nil {
+			return false, err
+		}
+		if err := copyRegularTreeNoSymlinks(legacyDir, destDir); err != nil {
+			return false, fmt.Errorf("migrate tsgateway state from %s: %w", legacyDir, err)
+		}
+		return true, nil
 	}
-	if err := copyRegularTreeNoSymlinks(legacyDir, destDir); err != nil {
-		return false, fmt.Errorf("migrate tsgateway state: %w", err)
-	}
-	return true, nil
+	return false, nil
 }
 
 func copyRegularTreeNoSymlinks(srcDir, dstDir string) error {
@@ -1119,7 +1171,7 @@ func installDarwinMultiHelper(cmd *cobra.Command, options *globalOptions, target
 	run := runner.ExecRunner{}
 	ctx := cmd.Context()
 
-	srcBin, err := findVPNDForUser(u.HomeDir)
+	srcBin, err := findNetdForUser(u.HomeDir)
 	if err != nil {
 		return err
 	}
@@ -1127,78 +1179,73 @@ func installDarwinMultiHelper(cmd *cobra.Command, options *globalOptions, target
 	if err != nil {
 		return err
 	}
-	data, err := os.ReadFile(srcBin) // #nosec G304 -- resolved sw-vpnd binary
+
+	// Stop & remove any legacy sw-vpnd-multi service and binary first (preserving bundled OpenVPN)
+	// so `sw-netd helper install --compat-vpnd` encounters no legacy socket contention.
+	_, _ = run.Run(ctx, runner.Command{Name: "/usr/bin/pkill", Args: []string{"-f", "sw-vpnd multi"}, DiscardOutput: true})
+	_, _ = run.Run(ctx, runner.Command{Name: "/bin/launchctl", Args: []string{"bootout", "system/" + multiVPNHelperLabel}, DiscardOutput: true})
+	waitLaunchdDrain(ctx, run, multiVPNHelperLabel, 10*time.Second)
+	_ = os.Remove(multiVPNHelperPlist)
+	_ = os.Remove(filepath.Join(multiVPNHelperDirDarwin, "sw-vpnd-multi"))
+	_ = os.Remove(filepath.Join(u.HomeDir, ".local", "state", "somewhere", "vpns", "control.sock"))
+
+	data, err := os.ReadFile(srcBin) // #nosec G304 -- resolved sw-netd binary
 	if err != nil {
 		return fmt.Errorf("read %s: %w", srcBin, err)
 	}
-	helperDir := multiVPNHelperDirForOS()
-	helperBin := multiVPNHelperBinForOS()
+	helperBin := netdHelperBinForOS()
+	helperDir := filepath.Dir(helperBin)
 	if err := os.MkdirAll(helperDir, 0o755); err != nil {
 		return err
 	}
 	_ = os.Chown(helperDir, 0, 0)
+	_ = os.Chmod(helperDir, 0o755)
 	if err := atomicfile.Write(helperBin, data, 0o755, 0o755); err != nil {
 		return fmt.Errorf("install %s: %w", helperBin, err)
 	}
 	_ = os.Chown(helperBin, 0, 0)
+	_ = os.Chmod(helperBin, 0o755)
 
-	if err := os.MkdirAll(multiVPNRootStateDirDarwin, 0o700); err != nil {
+	rootStateDir := netdRootStateDirForOS()
+	if err := os.MkdirAll(rootStateDir, 0o700); err != nil {
 		return err
 	}
-	_ = os.Chown(multiVPNRootStateDirDarwin, 0, 0)
-	if err := verifyRootOwnedDir(multiVPNRootStateDirDarwin); err != nil {
-		return fmt.Errorf("helper state dir %s is not safely root-owned: %w", multiVPNRootStateDirDarwin, err)
+	_ = os.Chown(rootStateDir, 0, 0)
+	if err := verifyRootOwnedDir(rootStateDir); err != nil {
+		return fmt.Errorf("helper state dir %s is not safely root-owned: %w", rootStateDir, err)
 	}
-	if err := os.MkdirAll(filepath.Dir(multiVPNRootSocketDarwin), 0o755); err != nil {
+	rootSock := netdRootSocketForOS()
+	if err := os.MkdirAll(filepath.Dir(rootSock), 0o755); err != nil {
 		return err
 	}
-	_ = os.Chown(filepath.Dir(multiVPNRootSocketDarwin), 0, 0)
-	if err := verifyRootOwnedDir(filepath.Dir(multiVPNRootSocketDarwin)); err != nil {
-		return fmt.Errorf("helper socket dir %s is not safely root-owned: %w", filepath.Dir(multiVPNRootSocketDarwin), err)
+	_ = os.Chown(filepath.Dir(rootSock), 0, 0)
+	if err := verifyRootOwnedDir(filepath.Dir(rootSock)); err != nil {
+		return fmt.Errorf("helper socket dir %s is not safely root-owned: %w", filepath.Dir(rootSock), err)
 	}
 
-	// Stop any running helper first so tsnet state migration has zero concurrent writers.
-	_, _ = run.Run(ctx, runner.Command{Name: "/usr/bin/pkill", Args: []string{"-f", "sw-vpnd multi"}, DiscardOutput: true})
-	_, _ = run.Run(ctx, runner.Command{Name: "/bin/launchctl", Args: []string{"bootout", "system/" + multiVPNHelperLabel}, DiscardOutput: true})
-	waitLaunchdDrain(ctx, run, multiVPNHelperLabel, 10*time.Second)
-
-	migrated, err := migrateLegacyTSGatewayState(u.HomeDir, multiVPNRootStateDirDarwin)
+	migrated, err := migrateLegacyTSGatewayState(u.HomeDir, rootStateDir)
 	if err != nil {
 		return err
 	}
 
-	plist := multiVPNPlistDocument(helperBin, multiVPNRootSocketDarwin, multiVPNRootStateDirDarwin, ovpnBin, ovpnSHA, warning, uid)
-	if err := atomicfile.Write(multiVPNHelperPlist, []byte(plist), 0o644, 0o755); err != nil {
-		return fmt.Errorf("write %s: %w", multiVPNHelperPlist, err)
+	if res, runErr := run.Run(ctx, runner.Command{Name: helperBin, Args: netdHelperInstallArgs(uid)}); runErr != nil {
+		return fmt.Errorf("sw-netd helper install: %s: %w", strings.TrimSpace(string(res.Stderr)), runErr)
 	}
-	_ = os.Chown(multiVPNHelperPlist, 0, 0)
 
-	if err := bootstrapLaunchDaemonWithRetry(ctx, run, multiVPNHelperPlist); err != nil {
-		return err
-	}
-	// Remove stale legacy user socket so swd always connects to the v2 root socket.
-	_ = os.Remove(filepath.Join(u.HomeDir, ".local", "state", "somewhere", "vpns", "control.sock"))
-
-	var ver multiHelperVersion
-	deadline := time.Now().Add(8 * time.Second)
-	for time.Now().Before(deadline) {
-		if v, pollErr := fetchMultiHelperVersion(ctx, multiVPNRootSocketDarwin); pollErr == nil && v.Protocol >= 2 {
-			ver = v
-			break
-		}
-		time.Sleep(150 * time.Millisecond)
-	}
-	if ver.Protocol < 2 {
-		return fmt.Errorf("LaunchDaemon %s started but %s did not answer with v2 protocol within 8s; check %s", multiVPNHelperLabel, multiVPNRootSocketDarwin, multiVPNHelperLog)
+	ver, ok := waitForMultiHelperVersion(ctx, rootSock, 8*time.Second)
+	if !ok {
+		return fmt.Errorf("LaunchDaemon %s started but %s did not answer with v2 protocol within 8s", netdHelperLabel, rootSock)
 	}
 	if structured(options.format) {
 		return output.Encode(cmd.OutOrStdout(), options.format, map[string]any{
 			"installed":      true,
+			"helper":         "sw-netd",
 			"protocol":       ver.Protocol,
-			"label":          multiVPNHelperLabel,
-			"plist":          multiVPNHelperPlist,
-			"socket":         multiVPNRootSocketDarwin,
-			"state_dir":      multiVPNRootStateDirDarwin,
+			"label":          netdHelperLabel,
+			"plist":          netdHelperPlist,
+			"socket":         rootSock,
+			"compat_socket":  multiVPNRootSocketDarwin,
+			"state_dir":      rootStateDir,
 			"openvpn_binary": ovpnBin,
 			"openvpn_sha256": ovpnSHA,
 			"migrated_state": migrated,
@@ -1206,11 +1253,26 @@ func installDarwinMultiHelper(cmd *cobra.Command, options *globalOptions, target
 			"user":           u.Username,
 		})
 	}
-	_, err = fmt.Fprintf(cmd.OutOrStdout(), "Installed v2 %s for %s (socket: %s).\nOpenVPN profiles can now connect from Somewhere Desktop and `sw vpn connect` without sudo.\n", multiVPNHelperLabel, u.Username, multiVPNRootSocketDarwin)
+	_, err = fmt.Fprintf(cmd.OutOrStdout(), "Installed sw-netd helper %s for %s (socket: %s).\nOpenVPN profiles can now connect from Somewhere Desktop and `sw vpn connect` without sudo.\n", netdHelperLabel, u.Username, rootSock)
 	if warning != "" {
 		_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Warning: %s\n", warning)
 	}
 	return err
+}
+
+func waitForMultiHelperVersion(ctx context.Context, sockPath string, timeout time.Duration) (multiHelperVersion, bool) {
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if v, pollErr := fetchMultiHelperVersion(ctx, sockPath); pollErr == nil && v.Protocol >= 2 {
+			return v, true
+		}
+		select {
+		case <-ctx.Done():
+			return multiHelperVersion{}, false
+		case <-time.After(150 * time.Millisecond):
+		}
+	}
+	return multiHelperVersion{}, false
 }
 
 func waitLaunchdDrain(ctx context.Context, run runner.Runner, label string, timeout time.Duration) {
@@ -1228,31 +1290,6 @@ func waitLaunchdDrain(ctx context.Context, run runner.Runner, label string, time
 	}
 }
 
-func bootstrapLaunchDaemonWithRetry(ctx context.Context, run runner.Runner, plist string) error {
-	transient := []int{5, 37}
-	backoffs := []time.Duration{500 * time.Millisecond, time.Second, 2 * time.Second}
-	var lastErr string
-	for attempt := 0; attempt <= len(backoffs); attempt++ {
-		res, err := run.Run(ctx, runner.Command{Name: "/bin/launchctl", Args: []string{"bootstrap", "system", plist}})
-		if err == nil {
-			return nil
-		}
-		lastErr = strings.TrimSpace(string(res.Stderr))
-		if lastErr == "" {
-			lastErr = err.Error()
-		}
-		if !slices.Contains(transient, res.ExitCode) || attempt == len(backoffs) || ctx.Err() != nil {
-			return fmt.Errorf("launchctl bootstrap %s: %s (load manually with: sudo launchctl bootstrap system %s): %w", plist, lastErr, plist, err)
-		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(backoffs[attempt]):
-		}
-	}
-	return errors.New(lastErr)
-}
-
 func installLinuxMultiHelper(cmd *cobra.Command, options *globalOptions, targetUser, openVPNSHA256 string, acceptUserWritableOpenVPN bool) error {
 	u, uid, err := resolveTargetUser(targetUser)
 	if err != nil {
@@ -1264,7 +1301,7 @@ func installLinuxMultiHelper(cmd *cobra.Command, options *globalOptions, targetU
 	run := runner.ExecRunner{}
 	ctx := cmd.Context()
 
-	srcBin, err := findVPNDForUser(u.HomeDir)
+	srcBin, err := findNetdForUser(u.HomeDir)
 	if err != nil {
 		return err
 	}
@@ -1272,20 +1309,6 @@ func installLinuxMultiHelper(cmd *cobra.Command, options *globalOptions, targetU
 	if err != nil {
 		return err
 	}
-	data, err := os.ReadFile(srcBin) // #nosec G304 -- resolved sw-vpnd binary
-	if err != nil {
-		return fmt.Errorf("read %s: %w", srcBin, err)
-	}
-	helperDir := multiVPNHelperDirForOS()
-	helperBin := multiVPNHelperBinForOS()
-	if err := os.MkdirAll(helperDir, 0o755); err != nil {
-		return err
-	}
-	_ = os.Chown(helperDir, 0, 0)
-	if err := atomicfile.Write(helperBin, data, 0o755, 0o755); err != nil {
-		return fmt.Errorf("install %s: %w", helperBin, err)
-	}
-	_ = os.Chown(helperBin, 0, 0)
 
 	// Clear any legacy global cap_net_admin capability on system openvpn so non-Somewhere
 	// processes cannot abuse system openvpn to manipulate host routes.
@@ -1301,55 +1324,65 @@ func installLinuxMultiHelper(cmd *cobra.Command, options *globalOptions, targetU
 	if err != nil {
 		return fmt.Errorf("locate systemctl: %w", err)
 	}
-	// Stop both the systemd unit and any legacy user-mode `sw-vpnd multi` before migrating tsnet state.
-	_, _ = run.Run(ctx, runner.Command{Name: systemctlBin, Args: []string{"stop", "sw-vpnd-multi.service"}, DiscardOutput: true})
+	// Stop & remove any legacy sw-vpnd-multi service and binary first (preserving bundled OpenVPN)
+	// so `sw-netd helper install --compat-vpnd` encounters no legacy socket contention.
+	_, _ = run.Run(ctx, runner.Command{Name: systemctlBin, Args: []string{"disable", "--now", "sw-vpnd-multi.service"}, DiscardOutput: true})
 	if pkillBin, pErr := resolveSystemBin("pkill"); pErr == nil {
 		_, _ = run.Run(ctx, runner.Command{Name: pkillBin, Args: []string{"-u", strconv.Itoa(uid), "-f", "sw-vpnd multi"}, DiscardOutput: true})
 	}
-	if err := os.MkdirAll(multiVPNRootStateDirLinux, 0o700); err != nil {
+	_ = os.Remove(multiVPNHelperSystemdUnit)
+	_ = os.Remove(filepath.Join(multiVPNHelperDirLinux, "sw-vpnd-multi"))
+	_ = os.Remove(filepath.Join(u.HomeDir, ".local", "state", "somewhere", "vpns", "control.sock"))
+
+	data, err := os.ReadFile(srcBin) // #nosec G304 -- resolved sw-netd binary
+	if err != nil {
+		return fmt.Errorf("read %s: %w", srcBin, err)
+	}
+	helperBin := netdHelperBinForOS()
+	helperDir := filepath.Dir(helperBin)
+	if err := os.MkdirAll(helperDir, 0o755); err != nil {
 		return err
 	}
-	_ = os.Chown(multiVPNRootStateDirLinux, 0, 0)
-	if err := verifyRootOwnedDir(multiVPNRootStateDirLinux); err != nil {
-		return fmt.Errorf("helper state dir %s is not safely root-owned: %w", multiVPNRootStateDirLinux, err)
+	_ = os.Chown(helperDir, 0, 0)
+	_ = os.Chmod(helperDir, 0o755)
+	if err := atomicfile.Write(helperBin, data, 0o755, 0o755); err != nil {
+		return fmt.Errorf("install %s: %w", helperBin, err)
+	}
+	_ = os.Chown(helperBin, 0, 0)
+	_ = os.Chmod(helperBin, 0o755)
+
+	rootStateDir := netdRootStateDirForOS()
+	if err := os.MkdirAll(rootStateDir, 0o700); err != nil {
+		return err
+	}
+	_ = os.Chown(rootStateDir, 0, 0)
+	if err := verifyRootOwnedDir(rootStateDir); err != nil {
+		return fmt.Errorf("helper state dir %s is not safely root-owned: %w", rootStateDir, err)
 	}
 
-	migrated, err := migrateLegacyTSGatewayState(u.HomeDir, multiVPNRootStateDirLinux)
+	migrated, err := migrateLegacyTSGatewayState(u.HomeDir, rootStateDir)
 	if err != nil {
 		return err
 	}
 
-	unit := multiVPNSystemdUnitDocument(helperBin, multiVPNRootSocketLinux, multiVPNRootStateDirLinux, ovpnBin, ovpnSHA, warning, uid)
-	if err := atomicfile.Write(multiVPNHelperSystemdUnit, []byte(unit), 0o644, 0o755); err != nil {
-		return fmt.Errorf("write %s: %w", multiVPNHelperSystemdUnit, err)
+	if res, runErr := run.Run(ctx, runner.Command{Name: helperBin, Args: netdHelperInstallArgs(uid)}); runErr != nil {
+		return fmt.Errorf("sw-netd helper install: %s: %w", strings.TrimSpace(string(res.Stderr)), runErr)
 	}
-	if res, err := run.Run(ctx, runner.Command{Name: systemctlBin, Args: []string{"daemon-reload"}}); err != nil {
-		return fmt.Errorf("systemctl daemon-reload: %s: %w", strings.TrimSpace(string(res.Stderr)), err)
-	}
-	if res, err := run.Run(ctx, runner.Command{Name: systemctlBin, Args: []string{"enable", "--now", "sw-vpnd-multi.service"}}); err != nil {
-		return fmt.Errorf("systemctl enable --now sw-vpnd-multi.service: %s: %w", strings.TrimSpace(string(res.Stderr)), err)
-	}
-	_ = os.Remove(filepath.Join(u.HomeDir, ".local", "state", "somewhere", "vpns", "control.sock"))
 
-	var ver multiHelperVersion
-	deadline := time.Now().Add(8 * time.Second)
-	for time.Now().Before(deadline) {
-		if v, pollErr := fetchMultiHelperVersion(ctx, multiVPNRootSocketLinux); pollErr == nil && v.Protocol >= 2 {
-			ver = v
-			break
-		}
-		time.Sleep(150 * time.Millisecond)
-	}
-	if ver.Protocol < 2 {
-		return fmt.Errorf("systemd unit sw-vpnd-multi.service started but %s did not answer with v2 protocol within 8s; check journalctl -u sw-vpnd-multi.service", multiVPNRootSocketLinux)
+	rootSock := netdRootSocketForOS()
+	ver, ok := waitForMultiHelperVersion(ctx, rootSock, 8*time.Second)
+	if !ok {
+		return fmt.Errorf("systemd unit sw-netd.service started but %s did not answer with v2 protocol within 8s; check journalctl -u sw-netd.service", rootSock)
 	}
 	if structured(options.format) {
 		return output.Encode(cmd.OutOrStdout(), options.format, map[string]any{
 			"installed":      true,
+			"helper":         "sw-netd",
 			"protocol":       ver.Protocol,
-			"unit":           multiVPNHelperSystemdUnit,
-			"socket":         multiVPNRootSocketLinux,
-			"state_dir":      multiVPNRootStateDirLinux,
+			"unit":           netdHelperSystemdUnit,
+			"socket":         rootSock,
+			"compat_socket":  multiVPNRootSocketLinux,
+			"state_dir":      rootStateDir,
 			"openvpn_binary": ovpnBin,
 			"openvpn_sha256": ovpnSHA,
 			"migrated_state": migrated,
@@ -1357,7 +1390,7 @@ func installLinuxMultiHelper(cmd *cobra.Command, options *globalOptions, targetU
 			"user":           u.Username,
 		})
 	}
-	_, err = fmt.Fprintf(cmd.OutOrStdout(), "Installed v2 sw-vpnd-multi.service for %s (socket: %s).\nOpenVPN profiles can now connect without sudo.\n", u.Username, multiVPNRootSocketLinux)
+	_, err = fmt.Fprintf(cmd.OutOrStdout(), "Installed sw-netd.service for %s (socket: %s).\nOpenVPN profiles can now connect without sudo.\n", u.Username, rootSock)
 	if warning != "" {
 		_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Warning: %s\n", warning)
 	}
@@ -1368,6 +1401,8 @@ func multiHelperUninstallPaths(goos string, removeOpenVPN bool) []string {
 	switch goos {
 	case "darwin":
 		paths := []string{
+			netdHelperPlist,
+			netdHelperBinDarwin,
 			multiVPNHelperPlist,
 			filepath.Join(multiVPNHelperDirDarwin, "sw-vpnd-multi"),
 			filepath.Join(multiVPNHelperDirLinux, "sw-vpnd-multi"),
@@ -1381,6 +1416,8 @@ func multiHelperUninstallPaths(goos string, removeOpenVPN bool) []string {
 		return paths
 	case "linux":
 		paths := []string{
+			netdHelperSystemdUnit,
+			netdHelperBinLinux,
 			multiVPNHelperSystemdUnit,
 			filepath.Join(multiVPNHelperDirLinux, "sw-vpnd-multi"),
 		}
@@ -1402,6 +1439,7 @@ func runMultiHelperUninstall(cmd *cobra.Command, options *globalOptions, removeO
 	switch runtime.GOOS {
 	case "darwin":
 		run := runner.ExecRunner{}
+		_, _ = run.Run(cmd.Context(), runner.Command{Name: "/bin/launchctl", Args: []string{"bootout", "system/" + netdHelperLabel}, DiscardOutput: true})
 		_, _ = run.Run(cmd.Context(), runner.Command{Name: "/bin/launchctl", Args: []string{"bootout", "system/" + multiVPNHelperLabel}, DiscardOutput: true})
 		for _, p := range paths {
 			_ = os.Remove(p)
@@ -1412,12 +1450,13 @@ func runMultiHelperUninstall(cmd *cobra.Command, options *globalOptions, removeO
 				"remove_openvpn": removeOpenVPN,
 			})
 		}
-		_, err := fmt.Fprintf(cmd.OutOrStdout(), "Removed %s.\n", multiVPNHelperLabel)
+		_, err := fmt.Fprintf(cmd.OutOrStdout(), "Removed %s (and any legacy %s).\n", netdHelperLabel, multiVPNHelperLabel)
 		return err
 	case "linux":
 		run := runner.ExecRunner{}
 		systemctlBin, systemctlErr := resolveSystemBin("systemctl")
 		if systemctlErr == nil {
+			_, _ = run.Run(cmd.Context(), runner.Command{Name: systemctlBin, Args: []string{"disable", "--now", "sw-netd.service"}, DiscardOutput: true})
 			_, _ = run.Run(cmd.Context(), runner.Command{Name: systemctlBin, Args: []string{"disable", "--now", "sw-vpnd-multi.service"}, DiscardOutput: true})
 		}
 		for _, p := range paths {
@@ -1439,7 +1478,7 @@ func runMultiHelperUninstall(cmd *cobra.Command, options *globalOptions, removeO
 				"remove_openvpn": removeOpenVPN,
 			})
 		}
-		_, err := fmt.Fprintf(cmd.OutOrStdout(), "Removed sw-vpnd-multi.service.\n")
+		_, err := fmt.Fprintf(cmd.OutOrStdout(), "Removed sw-netd.service (and any legacy sw-vpnd-multi.service).\n")
 		return err
 	default:
 		return clierror.New("SW_UNSUPPORTED_OS", fmt.Sprintf("multi-helper uninstall is not supported on %s", runtime.GOOS))
@@ -1486,47 +1525,71 @@ func runMultiHelperStatus(cmd *cobra.Command, options *globalOptions, targetUser
 	if err != nil {
 		return err
 	}
-	rootSock := rootMultiVPNSocketForOS()
+	netdSock := netdRootSocketForOS()
+	legacyRootSock := rootMultiVPNSocketForOS()
 	legacySock := filepath.Join(u.HomeDir, ".local", "state", "somewhere", "vpns", "control.sock")
-	sockPath := rootSock
-	ver, verErr := fetchMultiHelperVersion(cmd.Context(), rootSock)
+	sockPath := netdSock
+	ver, verErr := fetchMultiHelperVersion(cmd.Context(), netdSock)
 	socketAlive := verErr == nil
 	if !socketAlive {
-		if legacyVer, lErr := fetchMultiHelperVersion(cmd.Context(), legacySock); lErr == nil {
+		if legacyVer, lErr := fetchMultiHelperVersion(cmd.Context(), legacyRootSock); lErr == nil {
+			sockPath = legacyRootSock
+			ver = legacyVer
+			socketAlive = true
+		} else if legacyVer, lErr := fetchMultiHelperVersion(cmd.Context(), legacySock); lErr == nil {
 			sockPath = legacySock
 			ver = legacyVer
 			socketAlive = true
 		}
 	}
 	installed := false
+	legacyInstalled := false
 	detail := ""
 	switch runtime.GOOS {
 	case "darwin":
-		_, statErr := os.Stat(multiVPNHelperPlist)
+		_, statErr := os.Stat(netdHelperPlist)
 		installed = statErr == nil
-		if installed {
-			detail = multiVPNHelperPlist
-		} else {
+		_, legErr := os.Stat(multiVPNHelperPlist)
+		legacyInstalled = legErr == nil
+		switch {
+		case installed:
+			detail = netdHelperPlist
+		case legacyInstalled:
+			detail = fmt.Sprintf("legacy %s installed (run: sudo sw admin vpn multi-helper install to cut over to sw-netd)", multiVPNHelperPlist)
+		default:
 			detail = "not installed (run: sudo sw admin vpn multi-helper install)"
 		}
 	case "linux":
-		_, statErr := os.Stat(multiVPNHelperSystemdUnit)
+		_, statErr := os.Stat(netdHelperSystemdUnit)
 		installed = statErr == nil
-		if installed {
-			detail = multiVPNHelperSystemdUnit
-		} else {
+		_, legErr := os.Stat(multiVPNHelperSystemdUnit)
+		legacyInstalled = legErr == nil
+		switch {
+		case installed:
+			detail = netdHelperSystemdUnit
+		case legacyInstalled:
+			detail = fmt.Sprintf("legacy %s installed (run: sudo sw admin vpn multi-helper install to cut over to sw-netd)", multiVPNHelperSystemdUnit)
+		default:
 			detail = "not installed (run: sudo sw admin vpn multi-helper install)"
 		}
 	}
+	legacyOnly := !installed && legacyInstalled
+	warning := ver.Warning
+	if legacyOnly && warning == "" {
+		warning = "legacy sw-vpnd-multi helper is still installed; run `sudo sw admin vpn multi-helper install` to cut over to sw-netd"
+	}
 	if structured(options.format) {
 		payload := map[string]any{
-			"installed":    installed,
-			"socket_alive": socketAlive,
-			"socket":       sockPath,
-			"protocol":     ver.Protocol,
-			"root_mode":    ver.RootMode,
-			"warning":      ver.Warning,
-			"detail":       detail,
+			"helper":           "sw-netd",
+			"installed":        installed,
+			"legacy_installed": legacyInstalled,
+			"legacy_only":      legacyOnly,
+			"socket_alive":     socketAlive,
+			"socket":           sockPath,
+			"protocol":         ver.Protocol,
+			"root_mode":        ver.RootMode,
+			"warning":          warning,
+			"detail":           detail,
 		}
 		if len(ver.Features) > 0 {
 			payload["features"] = ver.Features
@@ -1536,106 +1599,15 @@ func runMultiHelperStatus(cmd *cobra.Command, options *globalOptions, targetUser
 		}
 		return output.Encode(cmd.OutOrStdout(), options.format, payload)
 	}
-	_, err = fmt.Fprintf(cmd.OutOrStdout(), "installed: %v (%s)\ncontrol socket: %s (reachable=%v, protocol=v%d)\n", installed, detail, sockPath, socketAlive, ver.Protocol)
+	_, err = fmt.Fprintf(cmd.OutOrStdout(), "helper: sw-netd\ninstalled: %v (%s)\ncontrol socket: %s (reachable=%v, protocol=v%d)\n", installed, detail, sockPath, socketAlive, ver.Protocol)
 	if len(ver.Features) > 0 {
 		_, _ = fmt.Fprintf(cmd.OutOrStdout(), "features: %s\n", strings.Join(ver.Features, ", "))
 	}
 	if len(ver.RestoreErrors) > 0 {
 		_, _ = fmt.Fprintf(cmd.OutOrStdout(), "restore errors: %s\n", strings.Join(ver.RestoreErrors, "; "))
 	}
-	if ver.Warning != "" {
-		_, _ = fmt.Fprintf(cmd.OutOrStdout(), "warning: %s\n", ver.Warning)
+	if warning != "" {
+		_, _ = fmt.Fprintf(cmd.OutOrStdout(), "warning: %s\n", warning)
 	}
 	return err
-}
-
-func multiVPNPlistDocument(bin, sockPath, stateDir, openvpnBin, openvpnSHA, warning string, clientUID int) string {
-	args := []string{
-		bin,
-		"multi",
-		"--no-autostart",
-		"--socket", sockPath,
-		"--state-dir", stateDir,
-		"--openvpn-binary", openvpnBin,
-		"--openvpn-sha256", openvpnSHA,
-		"--client-uid", strconv.Itoa(clientUID),
-	}
-	if strings.TrimSpace(warning) != "" {
-		args = append(args, "--warning", warning)
-	}
-	var argXML strings.Builder
-	for _, a := range args {
-		fmt.Fprintf(&argXML, "\t\t<string>%s</string>\n", xmlEscapeText(a))
-	}
-	return fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-	<key>Label</key>
-	<string>%s</string>
-	<key>ProgramArguments</key>
-	<array>
-%s	</array>
-	<key>EnvironmentVariables</key>
-	<dict>
-		<key>PATH</key>
-		<string>%s</string>
-	</dict>
-	<key>RunAtLoad</key>
-	<true/>
-	<key>KeepAlive</key>
-	<true/>
-	<key>ThrottleInterval</key>
-	<integer>10</integer>
-	<key>StandardOutPath</key>
-	<string>%s</string>
-	<key>StandardErrorPath</key>
-	<string>%s</string>
-</dict>
-</plist>
-`, multiVPNHelperLabel, argXML.String(), multiVPNHelperLockedPATH, multiVPNHelperLog, multiVPNHelperLog)
-}
-
-func multiVPNSystemdUnitDocument(bin, sockPath, stateDir, openvpnBin, openvpnSHA, warning string, clientUID int) string {
-	execParts := []string{
-		bin,
-		"multi",
-		"--no-autostart",
-		"--socket", sockPath,
-		"--state-dir", stateDir,
-		"--openvpn-binary", openvpnBin,
-		"--openvpn-sha256", openvpnSHA,
-		"--client-uid", strconv.Itoa(clientUID),
-	}
-	if strings.TrimSpace(warning) != "" {
-		execParts = append(execParts, "--warning", strconv.Quote(warning))
-	}
-	return fmt.Sprintf(`[Unit]
-Description=Somewhere Multi-VPN Root Helper (v2)
-After=network-online.target tailscaled.service
-Wants=network-online.target
-
-[Service]
-Type=simple
-Environment=PATH=%s
-RuntimeDirectory=somewhere/vpnd
-RuntimeDirectoryMode=0755
-StateDirectory=somewhere/vpnd
-StateDirectoryMode=0700
-ExecStart=%s
-Restart=on-failure
-RestartSec=3
-
-[Install]
-WantedBy=multi-user.target
-`, multiVPNHelperLockedPATH, strings.Join(execParts, " "))
-}
-
-func xmlEscapeText(s string) string {
-	replacer := strings.NewReplacer(
-		"&", "&amp;",
-		"<", "&lt;",
-		">", "&gt;",
-	)
-	return replacer.Replace(s)
 }
