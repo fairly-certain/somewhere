@@ -17,10 +17,15 @@ import (
 	"github.com/fairly-certain/somewhere/runtime/internal/multivpn"
 )
 
-// wrapNativeHandler mounts compat version & gateway lifecycle endpoints on sw-netd's
+// wrapNativeHandler mounts compat version & gateway lifecycle endpoints plus
+// Layer 1 local-gateway and versioned desired-state endpoints on sw-netd's
 // primary sw.net.v1 control socket while keeping POST /v1/gateway/reconcile,
 // POST /v1/gateway/verify, and all native sw.net.v1 routes on native.
-func wrapNativeHandler(native, compat http.Handler) http.Handler {
+func wrapNativeHandler(native, compat http.Handler, localGW ...*localGatewayHandler) http.Handler {
+	var lgw *localGatewayHandler
+	if len(localGW) > 0 {
+		lgw = localGW[0]
+	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/v1/version":
@@ -31,6 +36,16 @@ func wrapNativeHandler(native, compat http.Handler) http.Handler {
 			compat.ServeHTTP(w, r)
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/gateway/stop":
 			compat.ServeHTTP(w, r)
+		case lgw != nil && r.Method == http.MethodGet && r.URL.Path == "/v1/local-gateway":
+			lgw.handleStatus(w, r)
+		case lgw != nil && r.Method == http.MethodPut && r.URL.Path == "/v1/desired-state":
+			lgw.handleDesiredState(w, r)
+		case lgw != nil && shouldSyncLocalGateway(r.Method, r.URL.Path):
+			rec := &statusCaptureWriter{ResponseWriter: w, status: http.StatusOK}
+			native.ServeHTTP(rec, r)
+			if rec.status >= http.StatusOK && rec.status < http.StatusMultipleChoices {
+				lgw.syncLocalGateway(r.Context())
+			}
 		default:
 			native.ServeHTTP(w, r)
 		}

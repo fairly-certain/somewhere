@@ -93,11 +93,12 @@ func selfBinarySHA256() string {
 }
 
 type daemonEventSink struct {
-	inner     driver.EventSink
-	assertion power.Assertion
-	ctx       context.Context
-	mu        sync.Mutex
-	r         *router.Router
+	inner         driver.EventSink
+	assertion     power.Assertion
+	ctx           context.Context
+	mu            sync.Mutex
+	r             *router.Router
+	onStateChange func(driver.SessionEvent)
 }
 
 func (s *daemonEventSink) setRouter(r *router.Router) {
@@ -106,30 +107,36 @@ func (s *daemonEventSink) setRouter(r *router.Router) {
 	s.mu.Unlock()
 }
 
+func (s *daemonEventSink) setOnStateChange(fn func(driver.SessionEvent)) {
+	s.mu.Lock()
+	s.onStateChange = fn
+	s.mu.Unlock()
+}
+
 func (s *daemonEventSink) Emit(ev driver.SessionEvent) {
 	if s.inner != nil {
 		s.inner.Emit(ev)
 	}
-	if s.assertion == nil {
-		return
-	}
 	s.mu.Lock()
 	r := s.r
+	onStateChange := s.onStateChange
 	s.mu.Unlock()
-	if r == nil {
-		return
-	}
-	anyConnected := false
-	for _, p := range r.ListProfiles() {
-		if st, ok := r.ProfileState(p.ID); ok && st == driver.StateConnected {
-			anyConnected = true
-			break
+	if s.assertion != nil && r != nil {
+		anyConnected := false
+		for _, p := range r.ListProfiles() {
+			if st, ok := r.ProfileState(p.ID); ok && st == driver.StateConnected {
+				anyConnected = true
+				break
+			}
+		}
+		if anyConnected {
+			_ = s.assertion.Acquire(s.ctx, "active_tunnel")
+		} else {
+			_ = s.assertion.Release()
 		}
 	}
-	if anyConnected {
-		_ = s.assertion.Acquire(s.ctx, "active_tunnel")
-	} else {
-		_ = s.assertion.Release()
+	if onStateChange != nil {
+		onStateChange(ev)
 	}
 }
 

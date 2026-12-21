@@ -5,10 +5,12 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"net/netip"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -26,6 +28,7 @@ import (
 	"github.com/fairly-certain/somewhere-net/pkg/router"
 	"github.com/fairly-certain/somewhere-net/pkg/uplink"
 
+	"github.com/fairly-certain/somewhere/runtime/internal/localgw"
 	"github.com/fairly-certain/somewhere/runtime/internal/workvpn/tsgateway"
 )
 
@@ -221,11 +224,24 @@ func startDaemon(ctx context.Context, cfg serveConfig, stdout, stderr io.Writer)
 		ctx:       runCtx,
 	}
 
-	r, err := router.NewRouter(router.RouterOptions{
-		StateDir:  cfg.stateDir,
-		EventSink: sink,
+	journalPath := filepath.Join(cfg.stateDir, "leases.json")
+	if err := evictSlice63Leases(journalPath, stderr); err != nil {
+		return fmt.Errorf("evict slice 63 leases: %w", err)
+	}
+	ab, err := router.NewAddressBook(router.AddressBookOptions{
+		JournalPath:   journalPath,
+		MaxHostSlices: 63,
 	})
 	if err != nil {
+		return fmt.Errorf("init address book: %w", err)
+	}
+	r, err := router.NewRouter(router.RouterOptions{
+		StateDir:    cfg.stateDir,
+		AddressBook: ab,
+		EventSink:   sink,
+	})
+	if err != nil {
+		_ = ab.Close()
 		return fmt.Errorf("init router: %w", err)
 	}
 	sink.setRouter(r)
@@ -311,11 +327,42 @@ func startDaemon(ctx context.Context, cfg serveConfig, stdout, stderr io.Writer)
 	})
 	defer gwMgr.Shutdown()
 
+	localAdapter := newLocalRouterAdapter(r)
+	localMgr, err := localgw.NewManager(localgw.ManagerOptions{
+		Config:          localgw.DefaultConfig(),
+		Router:          localAdapter,
+		DirectResolver:  localgw.NewPhysicalDirectResolver(),
+		DisableOSAttach: !cfg.rootMode && os.Geteuid() != 0,
+	})
+	if err != nil {
+		return fmt.Errorf("init local gateway manager: %w", err)
+	}
+	defer func() { _ = localMgr.Close() }()
+	localGW, err := newLocalGatewayHandler(localMgr, r, localAdapter, cfg.stateDir, stderr)
+	if err != nil {
+		return fmt.Errorf("init local gateway handler: %w", err)
+	}
+	localGW.validateProfile = func(meta driver.ProfileMeta) error {
+		drv, ok := reg.Get(meta.Driver)
+		if !ok {
+			return driver.NewError(driver.ReasonDriverUnsupported, fmt.Sprintf("unknown driver %q", meta.Driver), "")
+		}
+		return drv.ValidateConfig(meta)
+	}
+	stopLocalReconcile := localGW.startReconcileLoop(runCtx)
+	defer stopLocalReconcile()
+	sink.setOnStateChange(func(driver.SessionEvent) {
+		localGW.triggerReconcile()
+	})
+	defer sink.setOnStateChange(nil)
+
 	if cfg.tsGateway {
 		if _, err := gwMgr.Start(runCtx, tsgateway.StartRequest{}); err != nil {
 			return fmt.Errorf("start tailscale split-tunnel gateway: %w", err)
 		}
-	} else {
+	} else if !cfg.rootMode {
+		// Retire boot-time desired-gateway.json restore in --root-mode to prevent
+		// split-brain ownership with swd; keep legacy non-root restore intact.
 		gwMgr.RestoreIfDesired(runCtx)
 		if strings.TrimSpace(cfg.tsDNSUpstream) == "" {
 			if restoredDNS := loadDesiredGatewayDNSUpstream(cfg.tsStateDir); restoredDNS != "" {
@@ -373,7 +420,7 @@ func startDaemon(ctx context.Context, cfg serveConfig, stdout, stderr io.Writer)
 	if err := startUnixHTTPServer(
 		runCtx,
 		listenOpts,
-		wrapNativeHandler(srv.Handler(), compat),
+		wrapNativeHandler(srv.Handler(), compat, localGW),
 		&wg,
 		errCh,
 		cancel,
@@ -431,4 +478,94 @@ func startDaemon(ctx context.Context, cfg serveConfig, stdout, stderr io.Writer)
 	default:
 	}
 	return nil
+}
+
+var slice63Prefix = netip.MustParsePrefix(localgw.ControlSlice)
+
+// evictSlice63Leases removes any persisted host slice assignment for slice 63
+// and any lease whose synthetic IP falls inside 198.19.252.0/22. It only
+// rewrites journalPath when at least one entry is evicted.
+func evictSlice63Leases(journalPath string, stderr io.Writer) error {
+	raw, err := os.ReadFile(journalPath) // #nosec G304 -- daemon-owned stateDir leases.json path
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return fmt.Errorf("read lease journal %q: %w", journalPath, err)
+	}
+	var doc map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return fmt.Errorf("parse lease journal %q: %w", journalPath, err)
+	}
+
+	changed := false
+	if rawSlices, ok := doc["host_slices"]; ok && len(rawSlices) > 0 && string(rawSlices) != "null" {
+		var slicesMap map[string]int
+		if err := json.Unmarshal(rawSlices, &slicesMap); err != nil {
+			return fmt.Errorf("parse host_slices in %q: %w", journalPath, err)
+		}
+		for pid, idx := range slicesMap {
+			if idx == 63 {
+				delete(slicesMap, pid)
+				changed = true
+				if stderr != nil {
+					_, _ = fmt.Fprintf(stderr, "sw-netd: evicted slice 63 assignment for profile %q from %s\n", pid, journalPath)
+				}
+			}
+		}
+		if changed {
+			if len(slicesMap) == 0 {
+				delete(doc, "host_slices")
+			} else {
+				encoded, err := json.Marshal(slicesMap)
+				if err != nil {
+					return err
+				}
+				doc["host_slices"] = encoded
+			}
+		}
+	}
+
+	if rawLeases, ok := doc["leases"]; ok && len(rawLeases) > 0 && string(rawLeases) != "null" {
+		var entries []json.RawMessage
+		if err := json.Unmarshal(rawLeases, &entries); err != nil {
+			return fmt.Errorf("parse leases in %q: %w", journalPath, err)
+		}
+		kept := make([]json.RawMessage, 0, len(entries))
+		evictedLeases := 0
+		for _, entry := range entries {
+			var probe struct {
+				SyntheticIP netip.Addr `json:"synthetic_ip"`
+			}
+			if err := json.Unmarshal(entry, &probe); err == nil && probe.SyntheticIP.IsValid() && slice63Prefix.Contains(probe.SyntheticIP.Unmap()) {
+				evictedLeases++
+				changed = true
+				continue
+			}
+			kept = append(kept, entry)
+		}
+		if evictedLeases > 0 {
+			if stderr != nil {
+				_, _ = fmt.Fprintf(stderr, "sw-netd: evicted %d slice 63 lease(s) from %s\n", evictedLeases, journalPath)
+			}
+			if len(kept) == 0 {
+				delete(doc, "leases")
+			} else {
+				encoded, err := json.Marshal(kept)
+				if err != nil {
+					return err
+				}
+				doc["leases"] = encoded
+			}
+		}
+	}
+
+	if !changed {
+		return nil
+	}
+	out, err := json.MarshalIndent(doc, "", "  ")
+	if err != nil {
+		return err
+	}
+	return writeFileAtomic(journalPath, out, 0o600)
 }
