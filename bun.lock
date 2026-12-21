@@ -5,11 +5,11 @@
     "": {
       "name": "forge-workspace",
       "devDependencies": {
-        "@distilled.cloud/boat-dev": "1.0.0-rc.20",
-        "@distilled.cloud/gcp": "1.0.0-rc.20",
+        "@distilled.cloud/boat-dev": "1.0.0-rc.24",
+        "@distilled.cloud/gcp": "1.0.0-rc.24",
         "@types/bun": "1.4.5",
         "alchemy": "2.0.0-beta.88",
-        "effect": "4.1.7",
+        "effect": "4.2.1",
         "typescript": "7.0.2",
       },
     },
@@ -18,7 +18,7 @@
       "version": "0.2.0",
       "dependencies": {
         "@somewhere/provider-sdk": "workspace:*",
-        "effect": "4.1.7",
+        "effect": "4.2.1",
       },
     },
     "sdk/ts/alchemy": {
@@ -33,7 +33,7 @@
       "name": "@somewhere/provider-sdk",
       "version": "0.1.0",
       "dependencies": {
-        "effect": "4.1.7",
+        "effect": "4.2.1",
       },
       "devDependencies": {
         "@anomaly/tear": "0.3.1",
@@ -62,11 +62,13 @@
 
     "@anomaly/tear-cli-win32-x64": ["@anomaly/tear-cli-win32-x64@0.3.1", "", { "os": "win32", "cpu": "x64" }, "sha512-ADweZJMb5LAh870331xhFwgupLQmW63BqnzgFEpnYCfKxkIfXxfvuOE9U2SkSYJcKSJNIrRMte2CTHsJVnghqQ=="],
 
-    "@distilled.cloud/boat-dev": ["@distilled.cloud/boat-dev@1.0.0-rc.20", "", { "dependencies": { "@distilled.cloud/core": "1.0.0-rc.20" }, "peerDependencies": { "effect": "^4.1.2" } }, "sha512-j/hym+Kn9GrFuljkoWRbBMXGAxhKBI42P3P9yqatcwNbYLrEs1acPOav4rnIoLCysazzC8U26VQikFinw6ALCw=="],
+    "@distilled.cloud/boat-dev": ["@distilled.cloud/boat-dev@1.0.0-rc.24", "", { "dependencies": { "@distilled.cloud/core": "1.0.0-rc.24" }, "peerDependencies": { "effect": "~4.2.0" } }, "sha512-X2FoJYYxim7fp28cDz2qfTOh4othRfrfGgF5KDOeNeT9iNy9w3I5g7dv6dBNGIB+1c9G/tfIevrsPqgoXxnoOQ=="],
 
-    "@distilled.cloud/core": ["@distilled.cloud/core@1.0.0-rc.20", "", { "peerDependencies": { "effect": "^4.1.2" } }, "sha512-uoZ8W5QhxcSyyM6/XZzRJCKc55FC4fZfXWX2ypx8AOIC4PTOtdyDZ3fswGpVp/SRiC4ua0HYGhAgFA8Ub7Ot5Q=="],
+    "@distilled.cloud/core": ["@distilled.cloud/core@1.0.0-rc.24", "", { "peerDependencies": { "effect": "~4.2.0" } }, "sha512-ysb3aRgsY6k3gcBghyg76njm/Qw6mzrwvbDfAfw6w0x56n5dw2sOxIuYHoNyIZGH2EsGrn/l8JaSKwhd5vozQg=="],
 
-    "@distilled.cloud/gcp": ["@distilled.cloud/gcp@1.0.0-rc.20", "", { "dependencies": { "@distilled.cloud/core": "1.0.0-rc.20" }, "peerDependencies": { "effect": "^4.1.2" } }, "sha512-PzgA5phbgz8bewSM29vh+RXWNt8Vbt/j6BtCUM6280zEpsY4FIiB1ezPJ0Z5pSX3lP0aQmd99UYA/9nrZLgPlQ=="],
+    "@distilled.cloud/gcp": ["@distilled.cloud/gcp@1.0.0-rc.24", "", { "dependencies": { "@distilled.cloud/core": "1.0.0-rc.24", "@distilled.cloud/upload": "1.0.0-rc.24" }, "peerDependencies": { "effect": "~4.2.0" } }, "sha512-Alxw8PMU4Mokj18kmYO3V12GtxCT4xyvor74E57luQozU37cbXJyJGnd4GwiuEGg/miKb83SKjE5FNU1XOYKmw=="],
+
+    "@distilled.cloud/upload": ["@distilled.cloud/upload@1.0.0-rc.24", "", { "peerDependencies": { "effect": "~4.2.0" } }, "sha512-PgYiYlAsi4l6dfTuZNKsmsoI73MLeaExdpNBCIzKmMOXJESYXsREzxkNxnW0krYP31LCv5WdQYlWAZQQWhTkIQ=="],
 
     "@oxc-project/types": ["@oxc-project/types@0.156.0", "", {}, "sha512-1Duyg48TdJNdyhEB8Xn1L36bT9Pv6GUtlKjHxOys8xkaF/rQq3XJE+bAurSK/AgIz5mGFsb77cn9Pb20+WCScw=="],
 
