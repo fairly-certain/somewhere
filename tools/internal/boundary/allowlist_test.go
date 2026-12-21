@@ -5,6 +5,7 @@ var domains = map[string]string{
 	"internal/repository": "core-and-federation.md: repository",
 	"internal/workvpn":    "core-and-federation.md: VPN",
 	"internal/multivpn":   "simultaneous userspace multi-VPN engine (WireGuard, Tailscale, OpenConnect, OpenVPN)",
+	"internal/localgw":    "Layer 1 host-local slice-63 TUN, gVisor forwarder, and zero-cgo OS Split-DNS attachment",
 	"internal/build":      "builds Forge runs inside a guest",
 	"internal/gateway":    "the host's route to the company network",
 	"internal/onboarding": "native Linux setup checks",

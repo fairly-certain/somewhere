@@ -183,17 +183,6 @@ func (b *AddressBook) Count() int {
 	return n
 }
 
-// Reset clears all mappings, cooldown state, and resets the allocation cursor.
-func (b *AddressBook) Reset() {
-	b.mu.Lock()
-	clear(b.byIP)
-	clear(b.byHost)
-	clear(b.released)
-	b.nextB2 = 0
-	b.nextB3 = minAllocOctet3
-	b.mu.Unlock()
-}
-
 func (b *AddressBook) nextFreeIPLocked() (netip.Addr, error) {
 	now := b.now()
 	total := (maxAllocOctet2 + 1) * (maxAllocOctet3 - minAllocOctet3 + 1)

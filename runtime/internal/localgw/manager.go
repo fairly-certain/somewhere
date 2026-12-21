@@ -236,13 +236,6 @@ func (m *Manager) Sync(ctx context.Context, policy DesiredPolicy) Status {
 	return m.statusLocked()
 }
 
-// ProbeHealth verifies that the local DNS responder is alive and responsive.
-func (m *Manager) ProbeHealth(ctx context.Context) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.probeHealthLocked(ctx)
-}
-
 func (m *Manager) probeHealthLocked(ctx context.Context) error {
 	if m.gw == nil {
 		if m.disableOS {
