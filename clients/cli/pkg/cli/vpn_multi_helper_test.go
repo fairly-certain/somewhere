@@ -19,6 +19,7 @@ import (
 
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/clierror"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/runner"
+	"github.com/spf13/cobra"
 )
 
 func TestNetdHelperInstallArgsAndCanonicalPaths(t *testing.T) {
@@ -861,5 +862,64 @@ func TestMigrateLegacyTSGatewayStatePrefersRootVPND(t *testing.T) {
 	}
 	if string(fbBytes) != `{"src":"user-home"}` {
 		t.Fatalf("fallback state = %q, want user-home state", string(fbBytes))
+	}
+}
+
+func TestMaybeElevateMultiHelper(t *testing.T) {
+	origEuid := multiHelperEuidFn
+	origInteractive := multiHelperInteractiveFn
+	origElevate := multiHelperElevateFn
+	t.Cleanup(func() {
+		multiHelperEuidFn = origEuid
+		multiHelperInteractiveFn = origInteractive
+		multiHelperElevateFn = origElevate
+	})
+
+	cmd := &cobra.Command{}
+	cmd.SetContext(context.Background())
+
+	// 1. Already root -> not handled, proceeds directly.
+	multiHelperEuidFn = func() int { return 0 }
+	if handled, err := maybeElevateMultiHelper(cmd, &globalOptions{}, "install"); handled || err != nil {
+		t.Fatalf("root call = (%v, %v), want (false, nil)", handled, err)
+	}
+
+	// 2. Interactive non-root -> auto-elevates via sudo hook.
+	multiHelperEuidFn = func() int { return 1000 }
+	multiHelperInteractiveFn = func() bool { return true }
+	elevated := false
+	multiHelperElevateFn = func(_ context.Context, _ *cobra.Command) error {
+		elevated = true
+		return nil
+	}
+	if handled, err := maybeElevateMultiHelper(cmd, &globalOptions{}, "install"); !handled || err != nil || !elevated {
+		t.Fatalf("interactive non-root = (handled=%v, err=%v, elevated=%v), want (true, nil, true)", handled, err, elevated)
+	}
+
+	// 3. Non-interactive non-root -> refuses with SW_ADMIN_REQUIRED and full-path sudo hint (no bare `sudo sw`).
+	elevated = false
+	handled, err := maybeElevateMultiHelper(cmd, &globalOptions{nonInteractive: true}, "install")
+	if !handled || err == nil || elevated {
+		t.Fatalf("non-interactive non-root = (handled=%v, err=%v, elevated=%v)", handled, err, elevated)
+	}
+	var ce *clierror.Error
+	if !errors.As(err, &ce) || ce.Code != "SW_ADMIN_REQUIRED" {
+		t.Fatalf("expected SW_ADMIN_REQUIRED, got %v", err)
+	}
+	if !strings.Contains(ce.Hint, `sudo "$HOME/.local/bin/sw" admin vpn multi-helper install`) {
+		t.Fatalf("expected full-path sudo hint, got %q", ce.Hint)
+	}
+	if strings.Contains(ce.Hint, "sudo sw ") {
+		t.Fatalf("hint must not recommend bare `sudo sw`: %q", ce.Hint)
+	}
+
+	// 4. Non-TTY non-root -> also refuses cleanly without calling sudo.
+	multiHelperInteractiveFn = func() bool { return false }
+	handled, err = maybeElevateMultiHelper(cmd, &globalOptions{}, "uninstall")
+	if !handled || err == nil || elevated {
+		t.Fatalf("non-TTY non-root = (handled=%v, err=%v, elevated=%v)", handled, err, elevated)
+	}
+	if !errors.As(err, &ce) || !strings.Contains(ce.Hint, `sudo "$HOME/.local/bin/sw" admin vpn multi-helper uninstall`) {
+		t.Fatalf("expected uninstall full-path sudo hint, got %v", err)
 	}
 }

@@ -340,10 +340,67 @@ func userWritableOpenVPNHint(goos string) string {
 	return "Install the system OpenVPN package (e.g. /usr/sbin/openvpn), pin a bundled binary with --openvpn-sha256 <sha256>, or pass --accept-user-writable-openvpn if you accept this local workstation trade-off (the warning will remain visible in `sw vpn gateway verify`)."
 }
 
+var (
+	multiHelperEuidFn        = os.Geteuid
+	multiHelperInteractiveFn = defaultMultiHelperInteractive
+	multiHelperElevateFn     = defaultMultiHelperElevate
+)
+
+func defaultMultiHelperInteractive() bool {
+	info, err := os.Stdin.Stat()
+	if err != nil {
+		return false
+	}
+	return info.Mode()&os.ModeCharDevice != 0
+}
+
+func defaultMultiHelperElevate(ctx context.Context, cmd *cobra.Command) error {
+	sudoBin, err := resolveSystemBin("sudo")
+	if err != nil {
+		return err
+	}
+	selfExe, err := os.Executable()
+	if err != nil {
+		return fmt.Errorf("resolve sw executable: %w", err)
+	}
+	if resolved, rErr := filepath.EvalSymlinks(selfExe); rErr == nil && resolved != "" {
+		selfExe = resolved
+	}
+	args := make([]string, 0, len(os.Args)+1)
+	args = append(args, "--", selfExe)
+	if len(os.Args) > 1 {
+		args = append(args, os.Args[1:]...)
+	}
+	res, runErr := (runner.ExecRunner{}).Run(ctx, runner.Command{
+		Name:   sudoBin,
+		Args:   args,
+		Stdin:  os.Stdin,
+		Stdout: cmd.OutOrStdout(),
+		Stderr: cmd.ErrOrStderr(),
+	})
+	if runErr != nil {
+		if res.ExitCode != 0 {
+			return clierror.New("SW_ADMIN_REQUIRED", fmt.Sprintf("elevated command exited with status %d", res.ExitCode))
+		}
+		return runErr
+	}
+	return nil
+}
+
+func maybeElevateMultiHelper(cmd *cobra.Command, options *globalOptions, action string) (bool, error) {
+	if multiHelperEuidFn() == 0 {
+		return false, nil
+	}
+	if !options.nonInteractive && multiHelperInteractiveFn() {
+		return true, multiHelperElevateFn(cmd.Context(), cmd)
+	}
+	return true, clierror.New("SW_ADMIN_REQUIRED", fmt.Sprintf("multi-helper %s must run as root", action)).
+		WithHint(fmt.Sprintf(`Run interactively as: sw admin vpn multi-helper %s (or with full path: sudo "$HOME/.local/bin/sw" admin vpn multi-helper %s)`, action, action))
+}
+
 func runMultiHelperInstall(cmd *cobra.Command, options *globalOptions, targetUser, openVPNSHA256 string, acceptUserWritableOpenVPN bool) error {
-	if os.Geteuid() != 0 {
-		return clierror.New("SW_ADMIN_REQUIRED", "multi-helper install must run as root").
-			WithHint("Run: sudo sw admin vpn multi-helper install")
+	if handled, err := maybeElevateMultiHelper(cmd, options, "install"); handled {
+		return err
 	}
 	switch runtime.GOOS {
 	case "darwin":
@@ -1431,9 +1488,8 @@ func multiHelperUninstallPaths(goos string, removeOpenVPN bool) []string {
 }
 
 func runMultiHelperUninstall(cmd *cobra.Command, options *globalOptions, removeOpenVPN bool) error {
-	if os.Geteuid() != 0 {
-		return clierror.New("SW_ADMIN_REQUIRED", "multi-helper uninstall must run as root").
-			WithHint("Run: sudo sw admin vpn multi-helper uninstall")
+	if handled, err := maybeElevateMultiHelper(cmd, options, "uninstall"); handled {
+		return err
 	}
 	paths := multiHelperUninstallPaths(runtime.GOOS, removeOpenVPN)
 	switch runtime.GOOS {
@@ -1555,9 +1611,9 @@ func runMultiHelperStatus(cmd *cobra.Command, options *globalOptions, targetUser
 		case installed:
 			detail = netdHelperPlist
 		case legacyInstalled:
-			detail = fmt.Sprintf("legacy %s installed (run: sudo sw admin vpn multi-helper install to cut over to sw-netd)", multiVPNHelperPlist)
+			detail = fmt.Sprintf("legacy %s installed (run: sw admin vpn multi-helper install to cut over to sw-netd)", multiVPNHelperPlist)
 		default:
-			detail = "not installed (run: sudo sw admin vpn multi-helper install)"
+			detail = "not installed (run: sw admin vpn multi-helper install)"
 		}
 	case "linux":
 		_, statErr := os.Stat(netdHelperSystemdUnit)
@@ -1568,15 +1624,15 @@ func runMultiHelperStatus(cmd *cobra.Command, options *globalOptions, targetUser
 		case installed:
 			detail = netdHelperSystemdUnit
 		case legacyInstalled:
-			detail = fmt.Sprintf("legacy %s installed (run: sudo sw admin vpn multi-helper install to cut over to sw-netd)", multiVPNHelperSystemdUnit)
+			detail = fmt.Sprintf("legacy %s installed (run: sw admin vpn multi-helper install to cut over to sw-netd)", multiVPNHelperSystemdUnit)
 		default:
-			detail = "not installed (run: sudo sw admin vpn multi-helper install)"
+			detail = "not installed (run: sw admin vpn multi-helper install)"
 		}
 	}
 	legacyOnly := !installed && legacyInstalled
 	warning := ver.Warning
 	if legacyOnly && warning == "" {
-		warning = "legacy sw-vpnd-multi helper is still installed; run `sudo sw admin vpn multi-helper install` to cut over to sw-netd"
+		warning = "legacy sw-vpnd-multi helper is still installed; run `sw admin vpn multi-helper install` to cut over to sw-netd"
 	}
 	if structured(options.format) {
 		payload := map[string]any{
