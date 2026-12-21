@@ -14,7 +14,7 @@ use sw_family_vpn::{
 use crate::vpn_profiles::HostVpnProfileStore;
 use crate::vpn_profiles::local::LocalGatewayFetch;
 use crate::vpn_profiles_io::{MultiConfigFile, StoredConfigProfile};
-use crate::vpn_profiles_netd::{ActiveVpnBackend, apply_routing_mode_config};
+use crate::vpn_profiles_netd::apply_routing_mode_config;
 
 static IDEMPOTENCY_SEQ: AtomicU64 = AtomicU64::new(1);
 static DESIRED_STATE_REV: AtomicU64 = AtomicU64::new(0);
@@ -419,7 +419,22 @@ impl HostVpnProfileStore {
             } else {
                 match self.fetch_local_gateway_status(netd).await {
                     LocalGatewayFetch::UnsupportedLegacy => true,
-                    LocalGatewayFetch::Ready(lgw) => !lgw.is_degraded_for(&stored.id),
+                    LocalGatewayFetch::Ready(lgw) => {
+                        if lgw.recovery_state.as_deref() == Some("captive_portal") {
+                            let fallback = lgw.problem_reason();
+                            let msg = lgw
+                                .last_recovery_reason
+                                .map(|s| s.trim().to_owned())
+                                .filter(|s| !s.is_empty())
+                                .or(fallback)
+                                .unwrap_or_else(|| {
+                                    "SW_VPN_CAPTIVE_PORTAL: Captive portal detected on Wi-Fi; sign in to Wi-Fi before reconnecting VPN."
+                                        .into()
+                                });
+                            return Err(msg);
+                        }
+                        !lgw.is_degraded_for(&stored.id)
+                    }
                     LocalGatewayFetch::Unavailable(_) => false,
                 }
             }
@@ -469,51 +484,29 @@ impl HostVpnProfileStore {
     }
 
     pub(crate) async fn disconnect_via_backend(&self, id: &str) -> Result<(), String> {
-        match self.probe_running_backend_for_teardown().await? {
-            Some(ActiveVpnBackend::Netd(netd)) => {
-                let key = self.next_idempotency_key("disconnect", id);
-                if let Err(err) = netd.disconnect_profile(id, None, Some(&key)).await
-                    && !is_profile_absent_error(&err)
-                {
-                    return Err(format!(
-                        "live VPN daemon failed to disconnect '{id}': {err}"
-                    ));
-                }
+        if let Some(netd) = self.probe_running_backend_for_teardown().await? {
+            let key = self.next_idempotency_key("disconnect", id);
+            if let Err(err) = netd.disconnect_profile(id, None, Some(&key)).await
+                && !is_profile_absent_error(&err)
+            {
+                return Err(format!(
+                    "live VPN daemon failed to disconnect '{id}': {err}"
+                ));
             }
-            Some(ActiveVpnBackend::LegacyMulti(gw)) => {
-                if let Err(err) = gw.control("down", id).await
-                    && !is_profile_absent_error(&err)
-                {
-                    return Err(format!(
-                        "live VPN helper failed to disconnect '{id}': {err}"
-                    ));
-                }
-            }
-            None => {}
         }
         Ok(())
     }
 
     pub(crate) async fn delete_via_backend(&self, id: &str) -> Result<Option<NetdClient>, String> {
-        match self.probe_running_backend_for_teardown().await? {
-            Some(ActiveVpnBackend::Netd(netd)) => {
-                if let Err(err) = netd.delete_profile(id, None).await
-                    && !is_profile_absent_error(&err)
-                {
-                    return Err(format!("live VPN daemon failed to delete '{id}': {err}"));
-                }
-                Ok(Some(netd))
+        if let Some(netd) = self.probe_running_backend_for_teardown().await? {
+            if let Err(err) = netd.delete_profile(id, None).await
+                && !is_profile_absent_error(&err)
+            {
+                return Err(format!("live VPN daemon failed to delete '{id}': {err}"));
             }
-            Some(ActiveVpnBackend::LegacyMulti(gw)) => {
-                if let Err(err) = gw.control("remove", id).await
-                    && !is_profile_absent_error(&err)
-                {
-                    return Err(format!("live VPN helper failed to delete '{id}': {err}"));
-                }
-                Ok(None)
-            }
-            None => Ok(None),
+            return Ok(Some(netd));
         }
+        Ok(None)
     }
 }
 
@@ -887,6 +880,41 @@ mod tests {
             .await
             .expect("routes_only keeps existing session");
 
+        let st = stub.state.lock().expect("lock");
+        assert_eq!(st.upsert_calls, 0);
+        assert_eq!(st.connect_calls, 0);
+    }
+
+    #[tokio::test]
+    async fn connect_via_netd_returns_captive_portal_error_without_reconnecting() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let stub = Arc::new(SyncStubHttp::default());
+        {
+            let mut st = stub.state.lock().expect("lock");
+            st.local_gw_status = 200;
+            st.local_gw_body = br#"{"running":true,"mode":"degraded","healthy":false,"recovery_state":"captive_portal","last_recovery_reason":"SW_VPN_CAPTIVE_PORTAL: Hotel Wi-Fi sign-in required"}"#.to_vec();
+        }
+        let store = HostVpnProfileStore::new(dir.path(), Arc::new(FixedClock), Vec::new());
+        let netd = NetdClient::new(dir.path().join("netd.sock"), stub.clone());
+        let stored = work_profile();
+        let cfg = MultiConfigFile {
+            default: "work".into(),
+            profiles: vec![stored.clone()],
+            ..MultiConfigFile::default()
+        };
+        let req = ProfileConnectRequest {
+            id: "work".into(),
+            attempt_id: None,
+            code: None,
+            password_override: None,
+        };
+
+        let err = store
+            .connect_via_netd(&netd, &cfg, &stored, &req)
+            .await
+            .expect_err("captive portal must fail cleanly without restarting tunnel");
+        assert!(err.contains("SW_VPN_CAPTIVE_PORTAL"), "{err}");
+        assert!(err.contains("Hotel Wi-Fi sign-in required"), "{err}");
         let st = stub.state.lock().expect("lock");
         assert_eq!(st.upsert_calls, 0);
         assert_eq!(st.connect_calls, 0);

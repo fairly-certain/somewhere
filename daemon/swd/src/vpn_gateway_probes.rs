@@ -6,7 +6,7 @@
 //! disable ambient HTTP proxies and pin connections to validated synthetic addresses.
 
 use std::collections::BTreeSet;
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::time::Duration;
 
 use jiff::SignedDuration;
@@ -14,17 +14,15 @@ use sw_compute::{ProcessRequest, ProcessRunner};
 use sw_family_vpn::gateway_ledger::normalize_domain;
 use sw_family_vpn::{
     GatewayBridgeStatus, GatewayCapabilityCheck, GatewayPlacement, GatewayVerifyOptions,
-    HelperVersion,
+    HelperVersion, StoredProfileRow,
 };
 
 pub(crate) use crate::vpn_gateway_dns::{
-    DnsExpectation, ip_in_cidr, ipv4_in_cidr, parse_linux_dns_precedence,
-    parse_linux_dns_precedence_with, parse_macos_scutil_dns_precedence,
-    parse_macos_scutil_dns_precedence_with,
+    DnsExpectation, ip_in_cidr, parse_linux_dns_precedence, parse_linux_dns_precedence_with,
+    parse_macos_scutil_dns_precedence, parse_macos_scutil_dns_precedence_with,
 };
 use crate::vpn_profiles::local::{expected_native_dns_prefix, os_dns_precedence_messages};
 
-const SYNTHETIC_BENCHMARK_POOL: &str = "198.18.0.0/15";
 const PROBE_TIMEOUT: Duration = Duration::from_secs(4);
 pub(crate) const HELPER_INSTALL_CMD: &str =
     r#"sudo "$HOME/.local/bin/sw" admin vpn multi-helper install"#;
@@ -450,51 +448,6 @@ async fn probe_tls_canary(host: &str, validated_addrs: &[SocketAddr]) -> Gateway
     }
 }
 
-async fn probe_public_control(host: &str) -> GatewayCapabilityCheck {
-    let addrs = match lookup_host_addrs(host).await {
-        Ok(addrs) => addrs,
-        Err(err) => {
-            return cap(
-                "public_control",
-                "warn",
-                format!("Public control host {host} lookup failed: {err}"),
-                None,
-            );
-        }
-    };
-    let ips_str = addrs
-        .iter()
-        .map(|sa| sa.ip().to_string())
-        .collect::<Vec<_>>()
-        .join(", ");
-    let hijacked = addrs.iter().any(|sa| match sa.ip() {
-        IpAddr::V4(v4) => ipv4_in_cidr(v4, SYNTHETIC_BENCHMARK_POOL).unwrap_or(false),
-        IpAddr::V6(_) => false,
-    });
-    if hijacked {
-        cap(
-            "public_control",
-            "fail",
-            format!(
-                "SW_VPN_PUBLIC_DNS_HIJACKED: public control host {host} resolved to synthetic address ({ips_str}) inside {SYNTHETIC_BENCHMARK_POOL}."
-            ),
-            Some(
-                "Remove overly broad suffixes from Tailscale Split DNS so public domains stay off the VPN gateway."
-                    .into(),
-            ),
-        )
-    } else {
-        cap(
-            "public_control",
-            "ok",
-            format!(
-                "Public control host {host} resolved outside {SYNTHETIC_BENCHMARK_POOL} ({ips_str})."
-            ),
-            None,
-        )
-    }
-}
-
 /// Runs OS resolver precedence, native OS application DNS, proxy-disabled TLS canary,
 /// and optional public control probes for `vpn.gateway.verify.v1`.
 pub(crate) async fn run_reachability_probes(
@@ -504,8 +457,9 @@ pub(crate) async fn run_reachability_probes(
     owned_domains: &[String],
     options: &GatewayVerifyOptions,
     expectation: DnsExpectation,
+    profile_rows: &[StoredProfileRow],
 ) -> Vec<GatewayCapabilityCheck> {
-    run_reachability_probes_with_resolv(
+    let mut checks = run_reachability_probes_with_resolv(
         runner,
         placement,
         advertised_prefix,
@@ -514,7 +468,19 @@ pub(crate) async fn run_reachability_probes(
         None,
         expectation,
     )
-    .await
+    .await;
+    if let Some(host) = options
+        .canary_host
+        .as_deref()
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+    {
+        checks.insert(
+            0,
+            crate::vpn_trace::profile_route_match_check(host, profile_rows),
+        );
+    }
+    checks
 }
 
 async fn run_reachability_probes_with_resolv(
@@ -631,7 +597,7 @@ async fn run_reachability_probes_with_resolv(
         .map(str::trim)
         .filter(|h| !h.is_empty())
     {
-        checks.push(probe_public_control(public_host).await);
+        checks.push(crate::vpn_trace::probe_public_control(public_host).await);
     }
 
     checks
@@ -642,7 +608,7 @@ mod tests {
     use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6};
 
     use super::*;
-    use crate::vpn_gateway_dns::{DnsExpectation, LOCAL_LAYER1_DNS_IP};
+    use crate::vpn_gateway_dns::{DnsExpectation, LOCAL_LAYER1_DNS_IP, ipv4_in_cidr};
 
     #[test]
     fn macos_scutil_rejects_openvpn_27_order_5000_hijack() {

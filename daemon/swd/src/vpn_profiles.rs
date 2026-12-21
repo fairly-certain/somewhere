@@ -3,8 +3,7 @@
 //! Persists non-secret profile metadata in `~/.config/somewhere/vpns.yaml` (`0600`),
 //! stores imported `.ovpn`/`.conf` payloads and auth credentials in `0600` files under
 //! `~/.local/state/somewhere/vpns/profiles/<id>/`, and coordinates live tunnels with
-//! `sw-vpnd multi` over `~/.local/state/somewhere/vpns/control.sock` (auto-spawning
-//! `sw-vpnd multi` on demand when connecting a profile).
+//! coordinates live tunnels with `sw-netd` (`sw.net.v1`).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -12,8 +11,8 @@ use std::sync::Arc;
 
 use sw_compute::Clock;
 use sw_family_vpn::{
-    LiveProfileStatus, MultiGateway, NetdClient, ProfileConnectRequest, ProfileUpsertRequest,
-    StoredProfileRow, VpnDriver, VpnMfaMode, VpnProfileStore, VpnRoutingMode, parse_ovpn_config,
+    LiveProfileStatus, NetdClient, ProfileConnectRequest, ProfileUpsertRequest, StoredProfileRow,
+    VpnDriver, VpnMfaMode, VpnProfileStore, VpnRoutingMode, parse_ovpn_config,
     parse_wireguard_config, validate_profile_id,
 };
 use sw_kernel::EffectFuture;
@@ -22,15 +21,13 @@ use tokio::sync::Mutex;
 use crate::vpn_profiles_io::{
     MultiConfigFile, StoredConfigProfile, load_multi_config, read_auth_file, save_multi_config,
 };
-use crate::vpn_profiles_netd::ActiveVpnBackend;
 
-/// Local filesystem + `sw-netd` / `sw-vpnd multi` store for managed multi-VPN profiles.
+/// Local filesystem + `sw-netd` store for managed multi-VPN profiles.
 #[derive(Debug)]
 pub struct HostVpnProfileStore {
     pub(crate) home: PathBuf,
     pub(crate) vpns_yaml: PathBuf,
     pub(crate) state_dir: PathBuf,
-    pub(crate) multi_gateway: MultiGateway,
     pub(crate) netd_client: NetdClient,
     pub(crate) clock: Arc<dyn Clock>,
     pub(crate) companion_dirs: Vec<PathBuf>,
@@ -52,15 +49,10 @@ impl HostVpnProfileStore {
             .join("state")
             .join("somewhere")
             .join("vpns");
-        let socket = state_dir.join("control.sock");
         Self {
             home: home.to_path_buf(),
             vpns_yaml,
             state_dir,
-            multi_gateway: MultiGateway {
-                socket,
-                http: Arc::new(crate::http::UnixClient),
-            },
             netd_client: NetdClient::new(
                 crate::vpn::user_netd_socket(home),
                 Arc::new(crate::http::UnixClient),
@@ -532,15 +524,8 @@ impl VpnProfileStore for HostVpnProfileStore {
             let stored = self
                 .find_profile(&cfg, &req.id)
                 .ok_or_else(|| format!("unknown VPN profile {:?}", req.id))?;
-            let backend = self.ensure_backend_running().await?;
-            match backend {
-                ActiveVpnBackend::Netd(netd) => {
-                    self.connect_via_netd(&netd, &cfg, &stored, &req).await?;
-                }
-                ActiveVpnBackend::LegacyMulti(gw) => {
-                    self.connect_via_legacy_multi(&gw, &stored, &req).await?;
-                }
-            }
+            let netd = self.ensure_backend_running().await?;
+            self.connect_via_netd(&netd, &cfg, &stored, &req).await?;
 
             let rows = self.list_rows(&cfg).await;
             let row = rows
@@ -977,11 +962,11 @@ mod tests {
         use sw_compute::{HttpRequest, HttpResponse, ProcessError, UnixHttp};
 
         #[derive(Debug, Default)]
-        struct FakeHelperHttp {
-            profiles: StdMutex<BTreeMap<String, String>>,
+        struct FakeNetdHttp {
+            profiles: StdMutex<BTreeMap<String, sw_family_vpn::NetdProfileStatus>>,
             default_id: StdMutex<String>,
         }
-        impl UnixHttp for FakeHelperHttp {
+        impl UnixHttp for FakeNetdHttp {
             fn request(
                 &self,
                 req: HttpRequest,
@@ -990,65 +975,79 @@ mod tests {
                 let path = req.path;
                 let method = req.method;
                 Box::pin(async move {
-                    if method == "GET" && path == "/v1/version" {
+                    if method == "GET" && path == "/v1/hello" {
                         return Ok(HttpResponse {
                             status: 200,
-                            body: br#"{"protocol":2,"root_mode":false}"#.to_vec(),
+                            body: serde_json::to_vec(&json!({
+                                "protocol": sw_family_vpn::NETD_PROTOCOL,
+                                "daemon_instance_id": "netd-test",
+                                "seq": 1,
+                                "policy_rev": 1,
+                                "drivers": {}
+                            }))
+                            .expect("hello json"),
                             headers: Vec::new(),
                         });
                     }
-                    if method == "GET" && path == "/v1/vpns" {
-                        let profiles = self.profiles.lock().expect("lock");
-                        let def = self.default_id.lock().expect("lock");
-                        let vpns: Vec<_> = profiles
-                            .iter()
-                            .map(|(id, drv)| {
-                                json!({
-                                    "id": id,
-                                    "driver": drv,
-                                    "state": "disconnected",
-                                    "default": *def == *id,
-                                })
-                            })
+                    if method == "GET" && path == "/v1/status" {
+                        let profiles: Vec<_> = self
+                            .profiles
+                            .lock()
+                            .expect("lock")
+                            .values()
+                            .cloned()
                             .collect();
+                        let snap = sw_family_vpn::NetdStatus {
+                            daemon_instance_id: "netd-test".into(),
+                            seq: 1,
+                            policy_rev: 1,
+                            dns_revision: 1,
+                            profiles,
+                            challenges: Vec::new(),
+                            uplinks: Vec::new(),
+                            gateway: Default::default(),
+                        };
                         return Ok(HttpResponse {
                             status: 200,
-                            body: serde_json::to_vec(&json!({"vpns": vpns})).expect("json"),
+                            body: serde_json::to_vec(&snap).expect("status json"),
                             headers: Vec::new(),
                         });
                     }
-                    if method == "POST" && path == "/v1/control" {
-                        let v: serde_json::Value =
-                            serde_json::from_slice(&body).expect("control json");
-                        match v["action"].as_str() {
-                            Some("upsert") => {
-                                let prof = &v["profile"];
-                                let id = prof["id"].as_str().expect("id").to_owned();
-                                let drv = prof["driver"].as_str().unwrap_or("openvpn").to_owned();
-                                let mut profiles = self.profiles.lock().expect("lock");
-                                let mut def = self.default_id.lock().expect("lock");
-                                profiles.insert(id.clone(), drv);
-                                if def.is_empty() {
-                                    *def = id;
-                                }
-                            }
-                            Some("switch-default") => {
-                                let target = v["vpn"].as_str().expect("vpn").to_owned();
-                                let profiles = self.profiles.lock().expect("lock");
-                                if !profiles.contains_key(&target) {
-                                    return Ok(HttpResponse {
-                                        status: 404,
-                                        body: br#"{"error":"unknown vpn"}"#.to_vec(),
-                                        headers: Vec::new(),
-                                    });
-                                }
-                                *self.default_id.lock().expect("lock") = target;
-                            }
-                            _ => {}
+                    if method == "PUT"
+                        && let Some(id) = path.strip_prefix("/v1/profiles/")
+                    {
+                        let upsert: sw_family_vpn::NetdUpsertProfileRequest =
+                            serde_json::from_slice(&body).expect("upsert json");
+                        let mut profiles = self.profiles.lock().expect("lock");
+                        let mut def = self.default_id.lock().expect("lock");
+                        let is_def = upsert
+                            .meta
+                            .config
+                            .get("compat_default")
+                            .and_then(serde_json::Value::as_bool)
+                            .unwrap_or(false);
+                        let mut meta = upsert.meta;
+                        meta.revision = profiles.get(id).map_or(1, |p| p.meta.revision + 1);
+                        let status = sw_family_vpn::NetdProfileStatus {
+                            meta,
+                            state: "disconnected".into(),
+                            stats: json!({}),
+                            ..sw_family_vpn::NetdProfileStatus::default()
+                        };
+                        profiles.insert(id.to_owned(), status.clone());
+                        if is_def {
+                            *def = id.to_owned();
                         }
                         return Ok(HttpResponse {
                             status: 200,
-                            body: br#"{"ok":true}"#.to_vec(),
+                            body: serde_json::to_vec(&status).expect("status json"),
+                            headers: Vec::new(),
+                        });
+                    }
+                    if method == "PUT" && path == "/v1/desired-state" {
+                        return Ok(HttpResponse {
+                            status: 200,
+                            body: br#"{"mode":"tun","healthy":true}"#.to_vec(),
                             headers: Vec::new(),
                         });
                     }
@@ -1062,7 +1061,7 @@ mod tests {
         }
 
         let dir = tempfile::tempdir().expect("tempdir");
-        let helper = Arc::new(FakeHelperHttp::default());
+        let netd = Arc::new(FakeNetdHttp::default());
         let work = StoredConfigProfile::from_config_profile(
             "work".into(),
             &sw_config::VpnProfile {
@@ -1072,10 +1071,17 @@ mod tests {
                 ..sw_config::VpnProfile::default()
             },
         );
+        let client_wg_path = dir.path().join("client.conf");
+        std::fs::write(
+            &client_wg_path,
+            "[Interface]\nAddress = 10.66.0.2/32\n\n[Peer]\nPublicKey = CLIENT_PUB_KEY\nEndpoint = wg.client.example:51820\nAllowedIPs = 10.66.0.0/16\n",
+        )
+        .expect("write client wg conf");
         let client = StoredConfigProfile::from_config_profile(
             "client".into(),
             &sw_config::VpnProfile {
                 driver: sw_config::VpnDriver::WireGuard,
+                config_file: Some(client_wg_path.display().to_string()),
                 domains: vec!["client.example".into()],
                 enabled: true,
                 ..sw_config::VpnProfile::default()
@@ -1083,10 +1089,7 @@ mod tests {
         );
         let mut store = HostVpnProfileStore::new(dir.path(), Arc::new(FixedClock), Vec::new())
             .with_declarative_profiles(vec![work, client]);
-        store.multi_gateway = MultiGateway {
-            socket: dir.path().join("control.sock"),
-            http: helper.clone(),
-        };
+        store.netd_client = NetdClient::new(dir.path().join("netd.sock"), netd.clone());
 
         let (updated, rows) = store
             .upsert(ProfileUpsertRequest {
@@ -1118,14 +1121,14 @@ mod tests {
                 make_default: false,
             })
             .await
-            .expect("binding-only edit with empty running helper");
+            .expect("binding-only edit with empty running sw-netd");
 
         assert!(!updated.default, "client must not become default");
         assert_eq!(rows.iter().filter(|r| r.default).count(), 1);
         assert!(rows.iter().find(|r| r.id == "work").expect("work").default);
-        assert_eq!(helper.default_id.lock().expect("lock").as_str(), "work");
-        assert!(helper.profiles.lock().expect("lock").contains_key("work"));
-        assert!(helper.profiles.lock().expect("lock").contains_key("client"));
+        assert_eq!(netd.default_id.lock().expect("lock").as_str(), "work");
+        assert!(netd.profiles.lock().expect("lock").contains_key("work"));
+        assert!(netd.profiles.lock().expect("lock").contains_key("client"));
     }
 
     #[tokio::test]
@@ -1134,11 +1137,11 @@ mod tests {
         use sw_compute::{HttpRequest, HttpResponse, ProcessError, UnixHttp};
 
         #[derive(Debug, Default)]
-        struct RejectWorkHelperHttp {
+        struct RejectWorkNetdHttp {
             profiles: StdMutex<BTreeMap<String, String>>,
             default_id: StdMutex<String>,
         }
-        impl UnixHttp for RejectWorkHelperHttp {
+        impl UnixHttp for RejectWorkNetdHttp {
             fn request(
                 &self,
                 req: HttpRequest,
@@ -1147,42 +1150,65 @@ mod tests {
                 let path = req.path;
                 let method = req.method;
                 Box::pin(async move {
-                    if method == "GET" && path == "/v1/version" {
+                    if method == "GET" && path == "/v1/hello" {
                         return Ok(HttpResponse {
                             status: 200,
-                            body: br#"{"protocol":2,"root_mode":false}"#.to_vec(),
+                            body: serde_json::to_vec(&json!({
+                                "protocol": sw_family_vpn::NETD_PROTOCOL,
+                                "daemon_instance_id": "netd-test",
+                                "seq": 1,
+                                "policy_rev": 1,
+                                "drivers": {}
+                            }))
+                            .expect("hello json"),
                             headers: Vec::new(),
                         });
                     }
-                    if method == "GET" && path == "/v1/vpns" {
+                    if method == "GET" && path == "/v1/status" {
+                        let snap = sw_family_vpn::NetdStatus {
+                            daemon_instance_id: "netd-test".into(),
+                            seq: 1,
+                            policy_rev: 1,
+                            dns_revision: 1,
+                            profiles: Vec::new(),
+                            challenges: Vec::new(),
+                            uplinks: Vec::new(),
+                            gateway: Default::default(),
+                        };
                         return Ok(HttpResponse {
                             status: 200,
-                            body: br#"{"vpns":[]}"#.to_vec(),
+                            body: serde_json::to_vec(&snap).expect("status json"),
                             headers: Vec::new(),
                         });
                     }
-                    if method == "POST" && path == "/v1/control" {
-                        let v: serde_json::Value =
-                            serde_json::from_slice(&body).expect("control json");
-                        if v["action"].as_str() == Some("upsert") {
-                            let id = v["profile"]["id"].as_str().expect("id").to_owned();
-                            if id == "work" {
-                                return Ok(HttpResponse {
-                                    status: 400,
-                                    body: br#"{"error":"unreadable work config"}"#.to_vec(),
-                                    headers: Vec::new(),
-                                });
-                            }
-                            let mut profiles = self.profiles.lock().expect("lock");
-                            let mut def = self.default_id.lock().expect("lock");
-                            profiles.insert(id.clone(), "wireguard".into());
-                            if def.is_empty() {
-                                *def = id;
-                            }
+                    if method == "PUT"
+                        && let Some(id) = path.strip_prefix("/v1/profiles/")
+                    {
+                        if id == "work" {
+                            return Ok(HttpResponse {
+                                status: 400,
+                                body: br#"{"error":{"code":"SW_NET_INVALID","message":"unreadable work config"}}"#
+                                    .to_vec(),
+                                headers: Vec::new(),
+                            });
+                        }
+                        let upsert: sw_family_vpn::NetdUpsertProfileRequest =
+                            serde_json::from_slice(&body).expect("upsert json");
+                        let mut profiles = self.profiles.lock().expect("lock");
+                        let mut def = self.default_id.lock().expect("lock");
+                        profiles.insert(id.to_owned(), upsert.meta.driver.clone());
+                        if def.is_empty() {
+                            *def = id.to_owned();
                         }
                         return Ok(HttpResponse {
                             status: 200,
-                            body: br#"{"ok":true}"#.to_vec(),
+                            body: serde_json::to_vec(&sw_family_vpn::NetdProfileStatus {
+                                meta: upsert.meta,
+                                state: "disconnected".into(),
+                                stats: json!({}),
+                                ..sw_family_vpn::NetdProfileStatus::default()
+                            })
+                            .expect("status json"),
                             headers: Vec::new(),
                         });
                     }
@@ -1196,7 +1222,7 @@ mod tests {
         }
 
         let dir = tempfile::tempdir().expect("tempdir");
-        let helper = Arc::new(RejectWorkHelperHttp::default());
+        let netd = Arc::new(RejectWorkNetdHttp::default());
         let work = StoredConfigProfile::from_config_profile(
             "work".into(),
             &sw_config::VpnProfile {
@@ -1206,10 +1232,17 @@ mod tests {
                 ..sw_config::VpnProfile::default()
             },
         );
+        let client_wg_path = dir.path().join("client.conf");
+        std::fs::write(
+            &client_wg_path,
+            "[Interface]\nAddress = 10.66.0.2/32\n\n[Peer]\nPublicKey = CLIENT_PUB_KEY\nEndpoint = wg.client.example:51820\nAllowedIPs = 10.66.0.0/16\n",
+        )
+        .expect("write client wg conf");
         let client = StoredConfigProfile::from_config_profile(
             "client".into(),
             &sw_config::VpnProfile {
                 driver: sw_config::VpnDriver::WireGuard,
+                config_file: Some(client_wg_path.display().to_string()),
                 domains: vec!["client.example".into()],
                 enabled: true,
                 ..sw_config::VpnProfile::default()
@@ -1217,10 +1250,7 @@ mod tests {
         );
         let mut store = HostVpnProfileStore::new(dir.path(), Arc::new(FixedClock), Vec::new())
             .with_declarative_profiles(vec![work, client]);
-        store.multi_gateway = MultiGateway {
-            socket: dir.path().join("control.sock"),
-            http: helper.clone(),
-        };
+        store.netd_client = NetdClient::new(dir.path().join("netd.sock"), netd.clone());
 
         let err = store
             .upsert(ProfileUpsertRequest {
@@ -1252,16 +1282,16 @@ mod tests {
                 make_default: false,
             })
             .await
-            .expect_err("helper rejecting default `work` must fail the live sync");
+            .expect_err("sw-netd rejecting default `work` must fail the live sync");
 
         assert!(err.contains("saved vpns.yaml"), "{err}");
         assert!(err.contains("work"), "{err}");
         assert!(
-            !helper.profiles.lock().expect("lock").contains_key("client"),
+            !netd.profiles.lock().expect("lock").contains_key("client"),
             "client must not be pushed after work seeding fails"
         );
         assert!(
-            helper.default_id.lock().expect("lock").is_empty(),
+            netd.default_id.lock().expect("lock").is_empty(),
             "client must never become the live default"
         );
     }

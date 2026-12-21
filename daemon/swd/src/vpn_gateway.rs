@@ -16,7 +16,7 @@ use sw_family_vpn::gateway_ledger::{GATEWAY_STATE_SCHEMA_VERSION, allocate_local
 use sw_family_vpn::{
     BridgeSyncOptions, GatewayBridgeStatus, GatewayCapabilityCheck, GatewayHostSnapshot,
     GatewayPlacement, GatewayVerifyOptions, GatewayVerifyReport, VpnGatewayController,
-    parse_tailscale_dns_status,
+    VpnProfileStore, parse_tailscale_dns_status,
 };
 use sw_kernel::EffectFuture;
 
@@ -483,6 +483,26 @@ impl VpnGatewayController for HostVpnGatewayController {
                 }
             };
 
+            let mut sanitized_options = options.clone();
+            let invalid_canary = match options
+                .canary_host
+                .as_deref()
+                .map(str::trim)
+                .filter(|h| !h.is_empty())
+            {
+                Some(raw) => match crate::vpn_trace::sanitize_trace_target(raw) {
+                    Ok(host) => {
+                        sanitized_options.canary_host = Some(host);
+                        None
+                    }
+                    Err(err) => {
+                        sanitized_options.canary_host = None;
+                        Some(err)
+                    }
+                },
+                None => None,
+            };
+
             let (bridge_raw_res, status_json, dns_text, helper_res) = tokio::join!(
                 self.query_bridge_raw("GET", "/v1/gateway", None, 2),
                 self.run_tailscale(&["status", "--json"]),
@@ -498,8 +518,20 @@ impl VpnGatewayController for HostVpnGatewayController {
             if let Some(check) = bridge_check {
                 capabilities.push(check);
             }
-            let (helper_protocol, helper_warning, helper_checks) =
+            let (helper_protocol, helper_warning, mut helper_checks) =
                 evaluate_helper_version_response(helper_res);
+            if helper_protocol == 0
+                && self.profile_store.allow_host_root_socket
+                && crate::vpn::is_root_multi_helper_installed()
+                && !crate::vpn::is_root_netd_helper_installed()
+                && let Some(check) = helper_checks
+                    .iter_mut()
+                    .find(|c| c.capability == "helper_v2")
+            {
+                check.state = "fail".into();
+                check.detail = crate::vpn_profiles_netd::LEGACY_MULTI_UPGRADE_MSG.into();
+                check.fix = Some("sudo sw admin vpn multi-helper install".into());
+            }
             capabilities.extend(helper_checks);
 
             let (gateway_ip, advertised_prefix) = select_active_gateway_target(
@@ -524,7 +556,7 @@ impl VpnGatewayController for HostVpnGatewayController {
                 advertised_prefix.as_deref(),
                 &status_json,
                 &dns_text,
-                &options.profile_domains,
+                &sanitized_options.profile_domains,
             ));
 
             let owned_domains_vec = collect_gateway_owned_domains(
@@ -539,15 +571,40 @@ impl VpnGatewayController for HostVpnGatewayController {
                 Some(dns_ip) => DnsExpectation::LocalLayer1 { dns_ip },
                 None => DnsExpectation::TailscaleMagicDns,
             };
-            let reach_checks = run_reachability_probes(
+            let profile_rows = if sanitized_options.canary_host.is_some() {
+                self.profile_store.list().await.unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let mut reach_checks = run_reachability_probes(
                 self.runner.as_ref(),
                 state.placement,
                 advertised_prefix.as_deref(),
                 &owned_domains_vec,
-                &options,
+                &sanitized_options,
                 dns_expectation,
+                &profile_rows,
             )
             .await;
+            if let Some(err) = invalid_canary {
+                let fail_check = GatewayCapabilityCheck {
+                    capability: "native_app_dns".into(),
+                    state: "fail".into(),
+                    detail: format!("SW_VPN_TRACE_TARGET_INVALID: {err}"),
+                    fix: Some(
+                        "Enter a bare DNS hostname or URL with a valid hostname (for example `intranet.corp.example`)."
+                            .into(),
+                    ),
+                };
+                if let Some(check) = reach_checks
+                    .iter_mut()
+                    .find(|c| c.capability == "native_app_dns")
+                {
+                    *check = fail_check;
+                } else {
+                    reach_checks.push(fail_check);
+                }
+            }
             capabilities.extend(reach_checks);
 
             let verdicts = compute_verdicts(&capabilities);
@@ -790,6 +847,97 @@ mod tests {
             .expect("native_app_dns check");
         assert_eq!(native_dns.state, "skipped");
         assert!(!native_dns.detail.contains("198.18.0.0/20"));
+    }
+
+    #[tokio::test]
+    async fn verify_sanitizes_canary_url_and_rejects_invalid_target_without_leaking_secrets() {
+        #[derive(Debug)]
+        struct NoopRunner;
+        impl ProcessRunner for NoopRunner {
+            fn run(
+                &self,
+                _req: ProcessRequest,
+            ) -> EffectFuture<'_, Result<sw_compute::ProcessOutput, sw_compute::ProcessError>>
+            {
+                Box::pin(async {
+                    Ok(sw_compute::ProcessOutput {
+                        status: 1,
+                        stdout: Vec::new(),
+                        stderr: Vec::new(),
+                        truncated: 0,
+                    })
+                })
+            }
+        }
+        #[derive(Debug)]
+        struct FixedClock;
+        impl Clock for FixedClock {
+            fn now(&self) -> jiff::Timestamp {
+                jiff::Timestamp::UNIX_EPOCH
+            }
+            fn sleep(&self, _d: SignedDuration) -> EffectFuture<'_, ()> {
+                Box::pin(async {})
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let clock: Arc<dyn Clock> = Arc::new(FixedClock);
+        let store = Arc::new(HostVpnProfileStore::new(
+            dir.path(),
+            clock.clone(),
+            Vec::new(),
+        ));
+        let ctrl = HostVpnGatewayController::new(dir.path(), Arc::new(NoopRunner), clock, store);
+        let report = ctrl
+            .verify_gateway_with_options(
+                None,
+                "tag:sw-vpn-gw".into(),
+                GatewayVerifyOptions {
+                    canary_host: Some(
+                        "https://alice:TOP_SECRET@App.Corp.Example:8443/path?token=QUERY_SECRET#f"
+                            .into(),
+                    ),
+                    ..GatewayVerifyOptions::default()
+                },
+            )
+            .await
+            .expect("verify report with URL canary");
+        let serialized = serde_json::to_string(&report).expect("serialize report");
+        assert!(!serialized.contains("TOP_SECRET"), "{serialized}");
+        assert!(!serialized.contains("QUERY_SECRET"), "{serialized}");
+        let route_match = report
+            .capabilities
+            .iter()
+            .find(|c| c.capability == "profile_route_match")
+            .expect("profile_route_match check");
+        assert!(route_match.detail.contains("app.corp.example"));
+
+        let bad_report = ctrl
+            .verify_gateway_with_options(
+                None,
+                "tag:sw-vpn-gw".into(),
+                GatewayVerifyOptions {
+                    canary_host: Some("https://bob:BAD_SECRET@10.0.0.1/api?k=BAD_SECRET".into()),
+                    ..GatewayVerifyOptions::default()
+                },
+            )
+            .await
+            .expect("verify report with IP canary");
+        let bad_json = serde_json::to_string(&bad_report).expect("serialize bad report");
+        assert!(!bad_json.contains("BAD_SECRET"), "{bad_json}");
+        let native_dns = bad_report
+            .capabilities
+            .iter()
+            .find(|c| c.capability == "native_app_dns")
+            .expect("native_app_dns check");
+        assert_eq!(native_dns.state, "fail");
+        assert!(
+            native_dns
+                .detail
+                .starts_with("SW_VPN_TRACE_TARGET_INVALID:"),
+            "{}",
+            native_dns.detail
+        );
     }
 
     #[test]

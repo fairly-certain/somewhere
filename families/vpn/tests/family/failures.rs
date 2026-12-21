@@ -241,7 +241,7 @@ async fn every_failure_is_the_snapshot_committed_and_carries_no_secret() {
         (
             "verify invalid canary host",
             "vpn.gateway.verify.v1",
-            json!({"canary_host": "https://bad/url"}),
+            json!({"canary_host": "https://user:planted-url-secret@bad host/url?token=planted-query-secret"}),
             Path::Execute,
         ),
     ] {

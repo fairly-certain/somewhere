@@ -1,18 +1,14 @@
-//! Helper-socket discovery, v2 content-only payload building, and lazy helper spawning
-//! for [`crate::vpn_profiles::HostVpnProfileStore`].
+//! Helper-socket version probing and `sw-netd` profile sync dispatch for
+//! [`crate::vpn_profiles::HostVpnProfileStore`].
 
 use std::path::PathBuf;
-use std::process::Stdio;
 
 use sw_compute::UnixHttp;
-use sw_family_vpn::{
-    GatewayCapabilityCheck, HelperVersion, MultiGateway, ProfileConnectRequest, VpnDriver,
-};
+use sw_family_vpn::{GatewayCapabilityCheck, HelperVersion};
 
 use crate::vpn_gateway_probes::HELPER_INSTALL_CMD;
 use crate::vpn_profiles::HostVpnProfileStore;
-use crate::vpn_profiles_io::{MultiConfigFile, StoredConfigProfile, read_auth_file};
-use crate::vpn_profiles_netd::ActiveVpnBackend;
+use crate::vpn_profiles_io::{MultiConfigFile, StoredConfigProfile};
 
 const EXPECTED_PHASE2_FEATURES: &[&str] = &["bound_egress", "event_self_heal"];
 
@@ -179,81 +175,17 @@ pub(crate) fn evaluate_helper_version_response(
 }
 
 impl HostVpnProfileStore {
-    pub(crate) fn active_gateway(&self) -> MultiGateway {
-        if !self.allow_host_root_socket {
-            return self.multi_gateway.clone();
-        }
-        let root = crate::vpn::root_multi_socket();
-        let sock = if root.exists() {
-            root
-        } else {
-            let legacy = crate::vpn::legacy_multi_socket(&self.home);
-            if legacy.exists() {
-                legacy
-            } else if crate::vpn::is_root_multi_helper_installed() {
-                root
-            } else {
-                self.multi_gateway.socket.clone()
-            }
-        };
-        self.multi_gateway.with_socket(sock)
-    }
-
     pub(crate) async fn sync_upsert_to_helper(
         &self,
         cfg: &MultiConfigFile,
         stored: &StoredConfigProfile,
         make_default: bool,
     ) -> Result<(), String> {
-        let gw = match self.probe_running_backend().await {
-            Some(ActiveVpnBackend::Netd(netd)) => {
-                return self
-                    .sync_netd_upsert(&netd, cfg, stored, make_default)
-                    .await;
-            }
-            Some(ActiveVpnBackend::LegacyMulti(gw)) => gw,
-            None => return Ok(()),
-        };
-        let Ok(live) = gw.list().await else {
+        let Some(netd) = self.probe_running_backend().await else {
             return Ok(());
         };
-        if !cfg.default.is_empty()
-            && cfg.default != stored.id
-            && !live.contains_key(&cfg.default)
-            && let Some(def_prof) = cfg.profiles.iter().find(|p| p.id == cfg.default)
-        {
-            self.push_profile_to_helper(&gw, def_prof)
-                .await
-                .map_err(|e| {
-                    format!(
-                        "saved vpns.yaml, but live helper rejected default profile '{}': {e}",
-                        def_prof.id
-                    )
-                })?;
-        }
-        self.push_profile_to_helper(&gw, stored)
+        self.sync_netd_upsert(&netd, cfg, stored, make_default)
             .await
-            .map_err(|e| {
-                format!(
-                    "saved vpns.yaml, but live helper rejected profile '{}': {e}",
-                    stored.id
-                )
-            })?;
-        let target_default = if make_default {
-            stored.id.as_str()
-        } else {
-            cfg.default.as_str()
-        };
-        if !target_default.is_empty() {
-            gw.control("switch-default", target_default)
-                .await
-                .map_err(|e| {
-                    format!(
-                        "saved vpns.yaml, but live helper failed to switch default to '{target_default}': {e}"
-                    )
-                })?;
-        }
-        Ok(())
     }
 
     pub(crate) async fn sync_default_to_helper(
@@ -261,161 +193,10 @@ impl HostVpnProfileStore {
         cfg: &MultiConfigFile,
         id: &str,
     ) -> Result<(), String> {
-        let gw = match self.probe_running_backend().await {
-            Some(ActiveVpnBackend::Netd(netd)) => {
-                return self.sync_netd_default(&netd, cfg, id).await;
-            }
-            Some(ActiveVpnBackend::LegacyMulti(gw)) => gw,
-            None => return Ok(()),
-        };
-        let Ok(live) = gw.list().await else {
+        let Some(netd) = self.probe_running_backend().await else {
             return Ok(());
         };
-        if !live.contains_key(id)
-            && let Some(def_prof) = cfg.profiles.iter().find(|p| p.id == id)
-        {
-            self.push_profile_to_helper(&gw, def_prof)
-                .await
-                .map_err(|e| {
-                    format!("saved vpns.yaml, but live helper rejected profile '{id}': {e}")
-                })?;
-        }
-        gw.control("switch-default", id).await.map_err(|e| {
-            format!("saved vpns.yaml, but live helper failed to switch default to '{id}': {e}")
-        })?;
-        Ok(())
-    }
-
-    pub(crate) fn build_v2_profile_payload(
-        &self,
-        stored: &StoredConfigProfile,
-    ) -> Result<serde_json::Value, String> {
-        let mut obj = serde_json::Map::new();
-        obj.insert("id".into(), serde_json::json!(stored.id));
-        obj.insert("driver".into(), serde_json::json!(stored.driver));
-        if let Some(ref mode) = stored.routing_mode {
-            obj.insert("routing_mode".into(), serde_json::json!(mode));
-        }
-        if let Some(ref target) = stored.target {
-            obj.insert("target".into(), serde_json::json!(target));
-        }
-        if let Some(ref proto) = stored.protocol {
-            obj.insert("protocol".into(), serde_json::json!(proto));
-        }
-        if !stored.domains.is_empty() {
-            obj.insert("domains".into(), serde_json::json!(stored.domains));
-        }
-        if !stored.routes.is_empty() {
-            obj.insert("routes".into(), serde_json::json!(stored.routes));
-        }
-        if !stored.dns.is_empty() {
-            obj.insert("dns".into(), serde_json::json!(stored.dns));
-        }
-        if let Some(ref pref) = stored.synthetic_prefix {
-            obj.insert("synthetic_prefix".into(), serde_json::json!(pref));
-        }
-        if let Some(ref socks) = stored.socks_listen {
-            obj.insert("socks_listen".into(), serde_json::json!(socks));
-        }
-        if let Some(ref http) = stored.http_listen {
-            obj.insert("http_listen".into(), serde_json::json!(http));
-        }
-        if let Some(ref mfa) = stored.mfa_mode {
-            obj.insert("mfa_mode".into(), serde_json::json!(mfa));
-        }
-        if let Some(ref remote) = stored.remote {
-            obj.insert("remote".into(), serde_json::json!(remote));
-        }
-        if let Some(mtu) = stored.mtu {
-            obj.insert("mtu".into(), serde_json::json!(mtu));
-        }
-        obj.insert("priority".into(), serde_json::json!(stored.priority));
-        obj.insert("enabled".into(), serde_json::json!(stored.enabled));
-        if let Some(auth) = read_auth_file(stored.auth_file.as_deref())
-            && !auth.username.is_empty()
-        {
-            obj.insert("username".into(), serde_json::json!(auth.username));
-        }
-        if let Some(cfg_path) = stored.config_file.as_deref() {
-            let content = std::fs::read_to_string(cfg_path)
-                .map_err(|e| format!("read stored VPN config {cfg_path}: {e}"))?;
-            match stored.driver {
-                VpnDriver::OpenVpn => {
-                    let base_dir = std::path::Path::new(cfg_path).parent();
-                    let sanitized = sw_family_vpn::ovpn_sanitize::sanitize_ovpn_for_v2_helper(
-                        &content, base_dir,
-                    );
-                    obj.insert("ovpn".into(), serde_json::json!(sanitized.content));
-                }
-                VpnDriver::WireGuard => {
-                    obj.insert("wg_config".into(), serde_json::json!(content));
-                }
-                _ => {}
-            }
-        }
-        Ok(serde_json::Value::Object(obj))
-    }
-
-    pub(crate) async fn push_profile_to_helper(
-        &self,
-        gw: &MultiGateway,
-        stored: &StoredConfigProfile,
-    ) -> Result<(), String> {
-        let ver = gw.version().await?;
-        if ver.protocol >= 2 {
-            let payload = self.build_v2_profile_payload(stored)?;
-            gw.upsert_profile(payload).await?;
-            return Ok(());
-        }
-        if ver.root_mode || crate::vpn::is_root_multi_helper_installed() {
-            return Err(format!(
-                "SW_VPN_HELPER_UPGRADE_REQUIRED: installed privileged VPN helper speaks legacy protocol v1; run `{HELPER_INSTALL_CMD}` to upgrade to v2"
-            ));
-        }
-        if let Ok(val) = serde_json::to_value(stored) {
-            gw.upsert_profile(val).await?;
-        }
-        Ok(())
-    }
-
-    pub(crate) async fn connect_via_legacy_multi(
-        &self,
-        gw: &MultiGateway,
-        stored: &StoredConfigProfile,
-        req: &ProfileConnectRequest,
-    ) -> Result<(), String> {
-        if let Some(code) = req.code.as_deref() {
-            gw.submit_code(&req.id, req.attempt_id.as_deref(), code)
-                .await?;
-            return Ok(());
-        }
-        // Always verify protocol version & sync profile (v2 metadata-only upserts
-        // hot-apply without tearing down connected tunnels).
-        let live_map = gw.list().await.unwrap_or_default();
-        let keep_existing = live_map
-            .get(&req.id)
-            .is_some_and(|st| st.state == "connected" || st.state == "needs_code");
-        if !keep_existing {
-            self.push_profile_to_helper(gw, stored).await?;
-        }
-        let stored_auth = read_auth_file(stored.auth_file.as_deref());
-        let username = stored_auth
-            .as_ref()
-            .map(|a| a.username.as_str())
-            .filter(|s| !s.is_empty());
-        let password = req.password_override.as_deref().or_else(|| {
-            stored_auth
-                .as_ref()
-                .map(|a| a.password.as_str())
-                .filter(|s| !s.is_empty())
-        });
-        let passphrase = stored_auth
-            .as_ref()
-            .map(|a| a.passphrase.as_str())
-            .filter(|s| !s.is_empty());
-        gw.control_up_with_credentials(&req.id, username, password, passphrase)
-            .await?;
-        Ok(())
+        self.sync_netd_default(&netd, cfg, id).await
     }
 
     pub(crate) fn find_companion_binary(&self, name: &str) -> Option<PathBuf> {
@@ -431,97 +212,5 @@ impl HostVpnProfileStore {
                     .collect::<Vec<_>>()
             }))
             .find(|p| p.is_file())
-    }
-
-    fn find_sw_vpnd(&self) -> Option<PathBuf> {
-        self.find_companion_binary("sw-vpnd")
-    }
-
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "append-only diagnostic log for long-lived sw-vpnd multi daemon"
-    )]
-    fn open_multi_log(&self) -> Result<(PathBuf, std::fs::File, std::fs::File), String> {
-        std::fs::create_dir_all(&self.state_dir)
-            .map_err(|e| format!("create {}: {e}", self.state_dir.display()))?;
-        let log_path = self.state_dir.join("multi.log");
-        let log_file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&log_path)
-            .map_err(|e| format!("open {}: {e}", log_path.display()))?;
-        let log_err = log_file
-            .try_clone()
-            .map_err(|e| format!("clone log handle: {e}"))?;
-        Ok((log_path, log_file, log_err))
-    }
-
-    pub(crate) async fn wait_multi_ready(
-        &self,
-        gw: &MultiGateway,
-        timeout_secs: i64,
-        step_ms: i64,
-    ) -> bool {
-        let deadline = self.clock.now() + jiff::SignedDuration::from_secs(timeout_secs);
-        while self.clock.now() < deadline {
-            if gw.list().await.is_ok() {
-                return true;
-            }
-            self.clock
-                .sleep(jiff::SignedDuration::from_millis(step_ms))
-                .await;
-        }
-        false
-    }
-
-    pub(crate) async fn ensure_multi_running(&self) -> Result<MultiGateway, String> {
-        let gw = self.active_gateway();
-        if gw.list().await.is_ok() {
-            return Ok(gw);
-        }
-        // NEVER spawn an unprivileged user-mode helper when the root LaunchDaemon / systemd
-        // unit is installed; wait with backoff up to 15s for the root service to come up.
-        if self.allow_host_root_socket && crate::vpn::is_root_multi_helper_installed() {
-            let root_gw = self
-                .multi_gateway
-                .with_socket(crate::vpn::root_multi_socket());
-            if self.wait_multi_ready(&root_gw, 15, 250).await {
-                return Ok(root_gw);
-            }
-            return Err(format!(
-                "privileged multi-VPN helper is installed but {} did not answer within 15s; check service logs or run `{HELPER_INSTALL_CMD}`",
-                crate::vpn::root_multi_socket().display()
-            ));
-        }
-        let bin = self.find_sw_vpnd().ok_or_else(|| {
-            "sw-vpnd binary not found beside swd or on PATH; reinstall Somewhere binaries"
-                .to_owned()
-        })?;
-        let (log_path, log_file, log_err) = self.open_multi_log()?;
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "long-lived sw-vpnd multi daemon spawned through crate::spawn_tokio"
-        )]
-        let mut cmd = tokio::process::Command::new(&bin);
-        cmd.arg("multi")
-            .arg("--no-autostart")
-            .arg("--config")
-            .arg(&self.vpns_yaml)
-            .arg("--socket")
-            .arg(&self.multi_gateway.socket)
-            .stdin(Stdio::null())
-            .stdout(Stdio::from(log_file))
-            .stderr(Stdio::from(log_err));
-        let _child = crate::spawn_tokio(&mut cmd)
-            .map_err(|e| format!("spawn {} multi: {e}", bin.display()))?;
-
-        if self.wait_multi_ready(&self.multi_gateway, 6, 150).await {
-            return Ok(self.multi_gateway.clone());
-        }
-        Err(format!(
-            "sw-vpnd multi did not start on {}; check {}",
-            self.multi_gateway.socket.display(),
-            log_path.display()
-        ))
     }
 }

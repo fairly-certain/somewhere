@@ -44,6 +44,7 @@ type UpsertedSecretTuple = (Option<String>, Option<String>, Option<String>);
 #[derive(Debug, Default)]
 struct RecordingProfileStore {
     started: tokio::sync::Notify,
+    settled_notify: tokio::sync::Notify,
     settled: Mutex<Vec<(OperationId, TerminalKind)>>,
     profiles: Mutex<BTreeMap<String, StoredProfileRow>>,
     live_overrides: Mutex<BTreeMap<String, LiveProfileStatus>>,
@@ -55,6 +56,7 @@ struct RecordingProfileStore {
 impl VpnProfileStore for RecordingProfileStore {
     fn connect_settled(self: Arc<Self>, operation: OperationId, state: TerminalKind) {
         self.settled.lock().expect("lock").push((operation, state));
+        self.settled_notify.notify_waiters();
     }
     fn list(&self) -> EffectFuture<'_, Result<Vec<StoredProfileRow>, String>> {
         Box::pin(async move {
@@ -1258,12 +1260,17 @@ async fn cancel_while_waiting_for_a_code_notifies_the_profile_store() {
         .await
         .expect("cancel");
     assert_eq!(wait_settled(&daemon, id).await.0, TerminalKind::Cancelled);
-    assert!(
-        store
+    loop {
+        let notified = store.settled_notify.notified();
+        if store
             .settled
             .lock()
             .expect("lock")
             .contains(&(id, TerminalKind::Cancelled))
-    );
+        {
+            break;
+        }
+        notified.await;
+    }
     assert!(store.submitted_codes.lock().expect("lock").is_empty());
 }

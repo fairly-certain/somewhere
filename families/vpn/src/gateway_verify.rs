@@ -206,12 +206,69 @@ impl Verb for VerifyGateway {
 }
 
 fn clean_probe_host(field: &str, raw: Option<&str>) -> Result<Option<String>, VpnFailure> {
+    let invalid = || {
+        VpnFailure::RuleArguments(format!(
+            "invalid {field}: expected a valid DNS hostname or URL"
+        ))
+    };
     let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(None);
     };
-    let host = trimmed.trim_end_matches('.').to_ascii_lowercase();
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(invalid());
+    }
+
+    let after_scheme = if let Some(idx) = trimmed.find("://") {
+        let scheme = &trimmed[..idx];
+        let mut chars = scheme.chars();
+        let valid_scheme = chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+            && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
+        if !valid_scheme {
+            return Err(invalid());
+        }
+        &trimmed[idx + 3..]
+    } else {
+        trimmed
+    };
+
+    let authority_end = after_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(after_scheme.len());
+    let authority = &after_scheme[..authority_end];
+    if authority.is_empty() {
+        return Err(invalid());
+    }
+
+    let host_port = match authority.rfind('@') {
+        Some(idx) => &authority[idx + 1..],
+        None => authority,
+    };
+    if host_port.is_empty() || host_port.starts_with('[') || host_port.contains(']') {
+        return Err(invalid());
+    }
+
+    let host_raw = match host_port.split_once(':') {
+        Some((host_part, port_part)) => {
+            if port_part.contains(':')
+                || port_part.is_empty()
+                || !port_part.bytes().all(|b| b.is_ascii_digit())
+                || port_part.parse::<u16>().is_err()
+                || port_part == "0"
+            {
+                return Err(invalid());
+            }
+            host_part
+        }
+        None => host_port,
+    };
+
+    if host_raw.starts_with('.') {
+        return Err(invalid());
+    }
+    let host = host_raw.trim_end_matches('.').to_ascii_lowercase();
     if host.is_empty()
         || host.len() > 253
+        || host.parse::<std::net::IpAddr>().is_ok()
         || !host
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.')
@@ -219,9 +276,7 @@ fn clean_probe_host(field: &str, raw: Option<&str>) -> Result<Option<String>, Vp
             .split('.')
             .any(|l| l.is_empty() || l.len() > 63 || l.starts_with('-') || l.ends_with('-'))
     {
-        return Err(VpnFailure::RuleArguments(format!(
-            "invalid {field} {trimmed:?}: expected a DNS hostname without scheme or path"
-        )));
+        return Err(invalid());
     }
     Ok(Some(host))
 }
@@ -242,4 +297,59 @@ pub(crate) fn register_verify(
         }),
     )?);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::clean_probe_host;
+
+    #[test]
+    fn clean_probe_host_sanitizes_full_urls_and_bare_hostnames() {
+        assert_eq!(
+            clean_probe_host(
+                "canary_host",
+                Some("https://user:secret@Git.Corp.Example:8443/org/repo?token=xyz#frag")
+            )
+            .expect("sanitized url"),
+            Some("git.corp.example".into())
+        );
+        assert_eq!(
+            clean_probe_host("canary_host", Some("API.Corp.Example.")).expect("bare hostname"),
+            Some("api.corp.example".into())
+        );
+        assert_eq!(
+            clean_probe_host("canary_host", Some("   ")).expect("empty"),
+            None
+        );
+    }
+
+    #[test]
+    fn clean_probe_host_rejects_malformed_inputs_and_ips_without_echoing_secrets() {
+        for raw in [
+            "https://user:supersecret@bad_host.example/path?token=secret123",
+            "https://user:supersecret@10.0.0.5:8443/path?token=secret123",
+            "http://[::1]:8080/?token=secret123",
+            "https://user:supersecret@bad host.example/?token=secret123",
+            "https://user:supersecret@corp.example:0/?token=secret123",
+            "https://user:supersecret@corp.example:99999/?token=secret123",
+            "https://user:supersecret@/?token=secret123",
+            "user:supersecret@corp..example?token=secret123",
+        ] {
+            let err = clean_probe_host("canary_host", Some(raw))
+                .expect_err("must reject invalid probe host")
+                .to_string();
+            assert!(
+                !err.contains("supersecret"),
+                "error leaked userinfo secret for {raw:?}: {err}"
+            );
+            assert!(
+                !err.contains("secret123"),
+                "error leaked query secret for {raw:?}: {err}"
+            );
+            assert!(
+                err.contains("invalid canary_host: expected a valid DNS hostname or URL"),
+                "unexpected error text: {err}"
+            );
+        }
+    }
 }

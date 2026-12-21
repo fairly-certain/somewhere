@@ -142,20 +142,32 @@ impl Interactive for ConnectProfile {
         loop {
             match profile.state.as_str() {
                 "connected" => {
-                    if profile.local_routing_state.as_deref() == Some("attaching") {
+                    if matches!(
+                        profile.local_routing_state.as_deref(),
+                        Some("attaching" | "recovering")
+                    ) {
                         if self.family.reach.clock.now() >= deadline {
+                            let phase =
+                                if profile.local_routing_state.as_deref() == Some("recovering") {
+                                    "recovery"
+                                } else {
+                                    "attachment"
+                                };
                             return Err(VpnFailure::CannotConnect {
                                 reason: reason::SW_VPN_CONNECT_TIMEOUT,
                                 code: Code::Timeout,
                                 message: format!(
-                                    "VPN profile {} connected to the tunnel, but local split-DNS attachment did not finish in time",
+                                    "VPN profile {} connected to the tunnel, but local split-DNS {phase} did not finish in time",
                                     profile.id
                                 ),
                             });
                         }
                         self.family.reach.clock.sleep(PROFILE_POLL).await;
                         profile = store.poll_profile(&id).await.map_err(VpnFailure::Control)?;
-                        if profile.local_routing_state.as_deref() != Some("attaching") {
+                        if !matches!(
+                            profile.local_routing_state.as_deref(),
+                            Some("attaching" | "recovering")
+                        ) {
                             profiles = store.list().await.map_err(VpnFailure::Control)?;
                         }
                         continue;
@@ -285,6 +297,17 @@ pub(crate) fn finish_connected(
     profiles: Vec<StoredProfileRow>,
 ) -> Result<Answer<ProfileStateResult>, VpnFailure> {
     match profile.local_routing_state.as_deref() {
+        Some("captive_portal") => {
+            let problem = profile.local_routing_problem.clone().unwrap_or_else(|| {
+                "SW_VPN_CAPTIVE_PORTAL: Captive portal detected on Wi-Fi; sign in to Wi-Fi before reconnecting VPN."
+                    .into()
+            });
+            Err(VpnFailure::CannotConnect {
+                reason: reason::SW_VPN_NOT_CONNECTED,
+                code: Code::GatewayUnreachable,
+                message: problem,
+            })
+        }
         Some("degraded") => {
             let problem = profile
                 .local_routing_problem
@@ -474,6 +497,34 @@ mod tests {
         };
         assert_eq!(ran.summary, "VPN profile work is connected.");
         assert!(ran.native.get("local_routing_state").is_none());
+
+        let cp = sample_connected_row(
+            Some("captive_portal"),
+            Some("SW_VPN_CAPTIVE_PORTAL: Sign in on Wi-Fi first"),
+        );
+        match finish_connected(cp.clone(), vec![cp]).expect_err("captive portal must fail") {
+            VpnFailure::CannotConnect {
+                reason: r,
+                code,
+                message,
+            } => {
+                assert_eq!(r, reason::SW_VPN_NOT_CONNECTED);
+                assert_eq!(code, Code::GatewayUnreachable);
+                assert_eq!(message, "SW_VPN_CAPTIVE_PORTAL: Sign in on Wi-Fi first");
+            }
+            other => panic!("unexpected failure variant: {other:?}"),
+        }
+
+        let cp_default = sample_connected_row(Some("captive_portal"), None);
+        match finish_connected(cp_default.clone(), vec![cp_default])
+            .expect_err("captive portal without message must fail")
+        {
+            VpnFailure::CannotConnect { code, message, .. } => {
+                assert_eq!(code, Code::GatewayUnreachable);
+                assert!(message.starts_with("SW_VPN_CAPTIVE_PORTAL:"), "{message}");
+            }
+            other => panic!("unexpected failure variant: {other:?}"),
+        }
     }
 
     #[test]
@@ -739,6 +790,55 @@ mod tests {
                 assert_eq!(code, Code::Timeout);
                 assert!(
                     message.contains("local split-DNS attachment did not finish in time"),
+                    "{message}"
+                );
+            }
+            other => panic!("unexpected failure: {other:?}"),
+        }
+
+        // Transitions recovering -> ready.
+        let (rec_ok, rec_polls) = run_step(
+            sample_connected_row(Some("recovering"), Some("network changed")),
+            vec![sample_connected_row(Some("ready"), None)],
+        )
+        .await;
+        assert_eq!(rec_polls, 1);
+        let Answer::Done(ran) = rec_ok.expect("recovering completes once ready") else {
+            panic!("expected Done");
+        };
+        assert_eq!(ran.native["local_routing_state"], "ready");
+
+        // Transitions recovering -> captive_portal (fails immediately without extra polls).
+        let (cp_err, cp_polls) = run_step(
+            sample_connected_row(Some("recovering"), Some("network changed")),
+            vec![sample_connected_row(
+                Some("captive_portal"),
+                Some("SW_VPN_CAPTIVE_PORTAL: hotel Wi-Fi portal"),
+            )],
+        )
+        .await;
+        assert_eq!(cp_polls, 1);
+        match cp_err.expect_err("captive_portal must fail immediately") {
+            VpnFailure::CannotConnect { code, message, .. } => {
+                assert_eq!(code, Code::GatewayUnreachable);
+                assert!(message.contains("SW_VPN_CAPTIVE_PORTAL:"), "{message}");
+            }
+            other => panic!("unexpected failure: {other:?}"),
+        }
+
+        // Never leaves recovering -> times out honestly.
+        let (rec_timeout, _) =
+            run_step(sample_connected_row(Some("recovering"), None), Vec::new()).await;
+        match rec_timeout.expect_err("times out while stuck recovering") {
+            VpnFailure::CannotConnect {
+                reason: r,
+                code,
+                message,
+            } => {
+                assert_eq!(r, reason::SW_VPN_CONNECT_TIMEOUT);
+                assert_eq!(code, Code::Timeout);
+                assert!(
+                    message.contains("local split-DNS recovery did not finish in time"),
                     "{message}"
                 );
             }

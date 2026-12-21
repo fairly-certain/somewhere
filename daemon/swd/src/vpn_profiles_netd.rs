@@ -8,22 +8,14 @@ use std::process::Stdio;
 
 use serde_json::{Map, Value, json};
 use sw_family_vpn::{
-    LiveProfileStatus, MultiGateway, NetdClient, NetdProfileMeta, NetdUpsertProfileRequest,
-    VpnDriver, VpnRoutingMode, normalize_cidr_or_host_route, split_ovpn_for_netd,
-    split_wireguard_for_netd,
+    LiveProfileStatus, NetdClient, NetdProfileMeta, NetdUpsertProfileRequest, VpnDriver,
+    VpnRoutingMode, normalize_cidr_or_host_route, split_ovpn_for_netd, split_wireguard_for_netd,
 };
 
-use crate::vpn_gateway_probes::HELPER_INSTALL_CMD;
 use crate::vpn_profiles::HostVpnProfileStore;
 use crate::vpn_profiles_io::{StoredConfigProfile, read_auth_file};
 
-/// Active local VPN control-plane backend: native `sw.net.v1` (`sw-netd`) preferred, with
-/// seamless fallback to legacy `sw-vpnd multi`.
-#[derive(Debug, Clone)]
-pub(crate) enum ActiveVpnBackend {
-    Netd(NetdClient),
-    LegacyMulti(MultiGateway),
-}
+pub(crate) const LEGACY_MULTI_UPGRADE_MSG: &str = "Legacy sw-vpnd-multi helper is installed; run `sudo sw admin vpn multi-helper install` to upgrade directly to sw-netd.";
 
 fn trim_non_empty(raw: Option<&str>) -> Option<String> {
     raw.map(str::trim)
@@ -138,9 +130,9 @@ pub(crate) fn is_live_daemon_probe_error(socket: &Path, err: &str) -> bool {
             || lower.contains("broken pipe"))
 }
 
-async fn probe_netd_for_teardown(client: &NetdClient) -> Result<Option<ActiveVpnBackend>, String> {
+async fn probe_netd_for_teardown(client: &NetdClient) -> Result<Option<NetdClient>, String> {
     match client.hello().await {
-        Ok(_) => Ok(Some(ActiveVpnBackend::Netd(client.clone()))),
+        Ok(_) => Ok(Some(client.clone())),
         Err(err) if is_live_daemon_probe_error(&client.socket, &err) => Err(format!(
             "live VPN daemon on {} failed health probe during teardown: {err}",
             client.socket.display()
@@ -149,39 +141,33 @@ async fn probe_netd_for_teardown(client: &NetdClient) -> Result<Option<ActiveVpn
     }
 }
 
-async fn probe_multi_for_teardown(gw: &MultiGateway) -> Result<Option<ActiveVpnBackend>, String> {
-    match gw.list().await {
-        Ok(_) => Ok(Some(ActiveVpnBackend::LegacyMulti(gw.clone()))),
-        Err(err) if is_live_daemon_probe_error(&gw.socket, &err) => Err(format!(
-            "live VPN helper on {} failed health probe during teardown: {err}",
-            gw.socket.display()
-        )),
-        Err(_) => Ok(None),
+pub(crate) fn check_teardown_root_helpers(
+    root_netd_installed: bool,
+    root_multi_installed: bool,
+) -> Result<bool, String> {
+    if root_netd_installed {
+        return Ok(false);
     }
+    if root_multi_installed {
+        return Err(LEGACY_MULTI_UPGRADE_MSG.to_owned());
+    }
+    Ok(true)
 }
 
 impl HostVpnProfileStore {
-    pub(crate) async fn probe_running_backend(&self) -> Option<ActiveVpnBackend> {
+    pub(crate) async fn probe_running_backend(&self) -> Option<NetdClient> {
         if !self.allow_host_root_socket {
-            if self.netd_client.hello().await.is_ok() {
-                return Some(ActiveVpnBackend::Netd(self.netd_client.clone()));
-            }
-            if self.multi_gateway.list().await.is_ok() {
-                return Some(ActiveVpnBackend::LegacyMulti(self.multi_gateway.clone()));
-            }
-            return None;
+            return self
+                .netd_client
+                .hello()
+                .await
+                .is_ok()
+                .then(|| self.netd_client.clone());
         }
         // Tier 1: privileged root `sw-netd`.
         let root_netd = self.netd_client.with_socket(crate::vpn::root_netd_socket());
         if root_netd.hello().await.is_ok() {
-            return Some(ActiveVpnBackend::Netd(root_netd));
-        }
-        // Tier 2: privileged root `sw-vpnd multi`.
-        let root_multi = self
-            .multi_gateway
-            .with_socket(crate::vpn::root_multi_socket());
-        if root_multi.list().await.is_ok() {
-            return Some(ActiveVpnBackend::LegacyMulti(root_multi));
+            return Some(root_netd);
         }
         // Never regress to an unprivileged user daemon on a host with an installed root helper.
         if crate::vpn::is_root_netd_helper_installed()
@@ -189,77 +175,48 @@ impl HostVpnProfileStore {
         {
             return None;
         }
-        // Tier 3: user-mode `sw-netd`.
+        // Tier 2: user-mode `sw-netd`.
         let user_netd = self
             .netd_client
             .with_socket(crate::vpn::user_netd_socket(&self.home));
-        if user_netd.hello().await.is_ok() {
-            return Some(ActiveVpnBackend::Netd(user_netd));
-        }
-        // Tier 4: legacy user-mode `sw-vpnd multi`.
-        let user_multi = self
-            .multi_gateway
-            .with_socket(crate::vpn::legacy_multi_socket(&self.home));
-        if user_multi.list().await.is_ok() {
-            return Some(ActiveVpnBackend::LegacyMulti(user_multi));
-        }
-        None
+        user_netd.hello().await.is_ok().then_some(user_netd)
     }
 
-    /// Probes for a running VPN control-plane backend during `disconnect` / `delete` teardown,
+    /// Probes for a running `sw-netd` daemon during `disconnect` / `delete` teardown,
     /// failing closed (`Err`) when a live daemon times out or returns a server error instead of
     /// collapsing the failure into `Ok(None)`.
     pub(crate) async fn probe_running_backend_for_teardown(
         &self,
-    ) -> Result<Option<ActiveVpnBackend>, String> {
+    ) -> Result<Option<NetdClient>, String> {
         if !self.allow_host_root_socket {
-            if let Some(b) = probe_netd_for_teardown(&self.netd_client).await? {
-                return Ok(Some(b));
-            }
-            return probe_multi_for_teardown(&self.multi_gateway).await;
+            return probe_netd_for_teardown(&self.netd_client).await;
         }
         let root_netd_sock = crate::vpn::root_netd_socket();
         if root_netd_sock.exists()
-            && let Some(b) =
+            && let Some(netd) =
                 probe_netd_for_teardown(&self.netd_client.with_socket(root_netd_sock)).await?
         {
-            return Ok(Some(b));
+            return Ok(Some(netd));
         }
-        let root_multi_sock = crate::vpn::root_multi_socket();
-        if root_multi_sock.exists()
-            && let Some(b) =
-                probe_multi_for_teardown(&self.multi_gateway.with_socket(root_multi_sock)).await?
-        {
-            return Ok(Some(b));
-        }
-        if crate::vpn::is_root_netd_helper_installed()
-            || crate::vpn::is_root_multi_helper_installed()
-        {
+        if !check_teardown_root_helpers(
+            crate::vpn::is_root_netd_helper_installed(),
+            crate::vpn::is_root_multi_helper_installed(),
+        )? {
             return Ok(None);
         }
         let user_netd_sock = crate::vpn::user_netd_socket(&self.home);
         if user_netd_sock.exists()
-            && let Some(b) =
+            && let Some(netd) =
                 probe_netd_for_teardown(&self.netd_client.with_socket(user_netd_sock)).await?
         {
-            return Ok(Some(b));
-        }
-        let user_multi_sock = crate::vpn::legacy_multi_socket(&self.home);
-        if user_multi_sock.exists()
-            && let Some(b) =
-                probe_multi_for_teardown(&self.multi_gateway.with_socket(user_multi_sock)).await?
-        {
-            return Ok(Some(b));
+            return Ok(Some(netd));
         }
         Ok(None)
     }
 
     pub(crate) async fn fetch_live_statuses(&self) -> BTreeMap<String, LiveProfileStatus> {
         match self.probe_running_backend().await {
-            Some(ActiveVpnBackend::Netd(netd)) => {
-                netd.list_live_statuses().await.unwrap_or_default()
-            }
-            Some(ActiveVpnBackend::LegacyMulti(gw)) => gw.list().await.unwrap_or_default(),
+            Some(netd) => netd.list_live_statuses().await.unwrap_or_default(),
             None => BTreeMap::new(),
         }
     }
@@ -549,31 +506,29 @@ impl HostVpnProfileStore {
         ))
     }
 
-    pub(crate) async fn ensure_backend_running(&self) -> Result<ActiveVpnBackend, String> {
+    pub(crate) async fn ensure_backend_running(&self) -> Result<NetdClient, String> {
+        let compat_sock = crate::vpn::legacy_multi_socket(&self.home);
         if !self.allow_host_root_socket {
-            if let Some(backend) = self.probe_running_backend().await {
-                return Ok(backend);
+            if let Some(netd) = self.probe_running_backend().await {
+                return Ok(netd);
             }
-            if let Some(bin) = self.find_companion_binary("sw-netd") {
-                return self
-                    .spawn_user_netd(&bin, &self.netd_client, &self.multi_gateway.socket)
-                    .await
-                    .map(ActiveVpnBackend::Netd);
-            }
+            let bin = self.find_companion_binary("sw-netd").ok_or_else(|| {
+                "sw-netd binary not found beside swd or on PATH; reinstall Somewhere binaries"
+                    .to_owned()
+            })?;
             return self
-                .ensure_multi_running()
-                .await
-                .map(ActiveVpnBackend::LegacyMulti);
+                .spawn_user_netd(&bin, &self.netd_client, &compat_sock)
+                .await;
         }
 
         // Tier 1: privileged root `sw-netd`.
         let root_netd = self.netd_client.with_socket(crate::vpn::root_netd_socket());
         if root_netd.hello().await.is_ok() {
-            return Ok(ActiveVpnBackend::Netd(root_netd));
+            return Ok(root_netd);
         }
         if crate::vpn::is_root_netd_helper_installed() {
             if self.wait_netd_ready(&root_netd, 15, 250).await {
-                return Ok(ActiveVpnBackend::Netd(root_netd));
+                return Ok(root_netd);
             }
             return Err(format!(
                 "privileged sw-netd helper is installed but {} did not answer within 15s; check service logs",
@@ -581,51 +536,25 @@ impl HostVpnProfileStore {
             ));
         }
 
-        // Tier 2: privileged root `sw-vpnd multi`.
-        let root_multi = self
-            .multi_gateway
-            .with_socket(crate::vpn::root_multi_socket());
-        if root_multi.list().await.is_ok() {
-            return Ok(ActiveVpnBackend::LegacyMulti(root_multi));
-        }
+        // Straight-over cutover: never fall back to legacy `sw-vpnd-multi`.
         if crate::vpn::is_root_multi_helper_installed() {
-            if self.wait_multi_ready(&root_multi, 15, 250).await {
-                return Ok(ActiveVpnBackend::LegacyMulti(root_multi));
-            }
-            return Err(format!(
-                "privileged multi-VPN helper is installed but {} did not answer within 15s; check service logs or run `{HELPER_INSTALL_CMD}`",
-                crate::vpn::root_multi_socket().display()
-            ));
+            return Err(LEGACY_MULTI_UPGRADE_MSG.to_owned());
         }
 
-        // Tier 3 (running): user-mode `sw-netd`.
+        // Tier 2 (running): user-mode `sw-netd`.
         let user_netd = self
             .netd_client
             .with_socket(crate::vpn::user_netd_socket(&self.home));
         if user_netd.hello().await.is_ok() {
-            return Ok(ActiveVpnBackend::Netd(user_netd));
+            return Ok(user_netd);
         }
 
-        // Tier 4 (running): legacy user-mode `sw-vpnd multi`.
-        let user_multi = self
-            .multi_gateway
-            .with_socket(crate::vpn::legacy_multi_socket(&self.home));
-        if user_multi.list().await.is_ok() {
-            return Ok(ActiveVpnBackend::LegacyMulti(user_multi));
-        }
-
-        // Tier 3 (spawn): auto-spawn user-mode `sw-netd serve ...`.
-        if let Some(bin) = self.find_companion_binary("sw-netd") {
-            return self
-                .spawn_user_netd(&bin, &user_netd, &user_multi.socket)
-                .await
-                .map(ActiveVpnBackend::Netd);
-        }
-
-        // Tier 4 (spawn): fallback spawn `sw-vpnd multi`.
-        self.ensure_multi_running()
-            .await
-            .map(ActiveVpnBackend::LegacyMulti)
+        // Tier 2 (spawn): auto-spawn user-mode `sw-netd serve ...`.
+        let bin = self.find_companion_binary("sw-netd").ok_or_else(|| {
+            "sw-netd binary not found beside swd or on PATH; reinstall Somewhere binaries"
+                .to_owned()
+        })?;
+        self.spawn_user_netd(&bin, &user_netd, &compat_sock).await
     }
 }
 
@@ -2482,5 +2411,16 @@ profiles:
                 Some(next_mode.as_str())
             );
         }
+    }
+
+    #[test]
+    fn teardown_refuses_silent_success_when_only_legacy_multi_helper_installed() {
+        let err = super::check_teardown_root_helpers(false, true)
+            .expect_err("legacy multi-helper without root sw-netd must fail teardown");
+        assert!(err.contains("multi-helper install"), "{err}");
+
+        assert_eq!(super::check_teardown_root_helpers(true, false), Ok(false));
+        assert_eq!(super::check_teardown_root_helpers(true, true), Ok(false));
+        assert_eq!(super::check_teardown_root_helpers(false, false), Ok(true));
     }
 }

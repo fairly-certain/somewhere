@@ -14,7 +14,6 @@ use sw_family_vpn::{NetdClient, StoredProfileRow, VpnRoutingMode};
 
 use super::HostVpnProfileStore;
 use crate::vpn_gateway_dns::{DnsExpectation, LOCAL_LAYER1_DNS_IP};
-use crate::vpn_profiles_netd::ActiveVpnBackend;
 
 pub(crate) const LOCAL_DNS_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 pub(crate) const LOCAL_DNS_WATCHDOG_INTERVAL: Duration = Duration::from_secs(15);
@@ -22,6 +21,7 @@ pub(crate) const LOCAL_LAYER1_SYNTHETIC_PREFIX: &str = "198.19.0.0/16";
 const LOCAL_GATEWAY_HTTP_TIMEOUT: SignedDuration = SignedDuration::from_secs(3);
 const LOCAL_DNS_UNRESPONSIVE_MSG: &str =
     "SW_VPN_LOCAL_DNS_UNRESPONSIVE: local split-DNS responder did not answer";
+const CAPTIVE_PORTAL_DEFAULT_MSG: &str = "SW_VPN_CAPTIVE_PORTAL: Captive portal detected on Wi-Fi; sign in to Wi-Fi before reconnecting VPN.";
 const EMPTY_DOMAINS_DEGRADED_MSG: &str =
     "Connected, but no work domains are configured to route through this VPN.";
 const PROBE_QNAME: &str = "health.somewhere.invalid.";
@@ -108,6 +108,12 @@ pub(crate) struct LocalGatewayStatus {
     pub(crate) last_error: Option<String>,
     #[serde(default)]
     pub(crate) active_profiles: Option<Vec<String>>,
+    #[serde(default)]
+    pub(crate) recovery_state: Option<String>,
+    #[serde(default)]
+    pub(crate) last_recovery_reason: Option<String>,
+    #[serde(default)]
+    pub(crate) missing_dns_profiles: Option<Vec<String>>,
 }
 
 impl LocalGatewayStatus {
@@ -130,7 +136,18 @@ impl LocalGatewayStatus {
         }
     }
 
+    pub(crate) fn is_missing_dns_for(&self, profile_id: &str) -> bool {
+        self.missing_dns_profiles
+            .as_deref()
+            .is_some_and(|ids| ids.iter().any(|id| id == profile_id))
+    }
+
     pub(crate) fn is_degraded_for(&self, profile_id: &str) -> bool {
+        if self.recovery_state.as_deref() == Some("captive_portal")
+            || self.is_missing_dns_for(profile_id)
+        {
+            return true;
+        }
         if self.mode == "proxy_only" {
             return false;
         }
@@ -319,6 +336,30 @@ pub(crate) fn evaluate_local_routing_health(
         }
         LocalGatewayFetch::Ready(st) => st,
     };
+    if status.recovery_state.as_deref() == Some("captive_portal") {
+        return (
+            Some("captive_portal".into()),
+            non_empty_trimmed(status.last_recovery_reason.as_deref())
+                .or_else(|| status.problem_reason())
+                .or_else(|| Some(CAPTIVE_PORTAL_DEFAULT_MSG.into())),
+        );
+    }
+    if status.is_missing_dns_for(profile_id) {
+        return (
+            Some("degraded".into()),
+            status.problem_reason().or_else(|| {
+                Some(format!(
+                    "SW_VPN_UPSTREAM_DNS_MISSING: profile '{profile_id}' has no corporate DNS server configured or pushed."
+                ))
+            }),
+        );
+    }
+    if status.recovery_state.as_deref() == Some("recovering") {
+        return (
+            Some("recovering".into()),
+            non_empty_trimmed(status.last_recovery_reason.as_deref()),
+        );
+    }
     if status.mode == "proxy_only" {
         return (Some("proxy_only".into()), status.problem_reason());
     }
@@ -389,8 +430,7 @@ impl HostVpnProfileStore {
 
     pub(crate) async fn fetch_local_gateway_for_active(&self) -> LocalGatewayFetch {
         match self.probe_running_backend().await {
-            Some(ActiveVpnBackend::Netd(netd)) => self.fetch_local_gateway_status(&netd).await,
-            Some(ActiveVpnBackend::LegacyMulti(_)) => LocalGatewayFetch::UnsupportedLegacy,
+            Some(netd) => self.fetch_local_gateway_status(&netd).await,
             None => LocalGatewayFetch::Unavailable("no running VPN backend".into()),
         }
     }
@@ -1046,5 +1086,151 @@ mod tests {
             .await
             .expect_err("silent socket must fail probe");
         assert!(err.starts_with("SW_VPN_LOCAL_DNS_UNRESPONSIVE:"), "{err}");
+    }
+
+    #[test]
+    fn evaluates_captive_portal_recovering_and_missing_dns_independently_of_layer2() {
+        let domains = vec!["corp.example".to_owned()];
+
+        // Captive portal with explicit reason.
+        let cp_explicit: LocalGatewayStatus = serde_json::from_str(
+            r#"{
+                "running": true,
+                "mode": "degraded",
+                "healthy": false,
+                "recovery_state": "captive_portal",
+                "last_recovery_reason": "SW_VPN_CAPTIVE_PORTAL: Airport Wi-Fi login required"
+            }"#,
+        )
+        .expect("decode captive_portal");
+        assert!(cp_explicit.is_degraded_for("work"));
+        assert_eq!(
+            evaluate_local_routing_health(
+                "work",
+                VpnRoutingMode::SplitGateway,
+                &domains,
+                &[],
+                "connected",
+                &LocalGatewayFetch::Ready(cp_explicit),
+                None,
+            ),
+            (
+                Some("captive_portal".into()),
+                Some("SW_VPN_CAPTIVE_PORTAL: Airport Wi-Fi login required".into()),
+            )
+        );
+
+        // Captive portal without reason falls back to actionable default.
+        let cp_default = LocalGatewayFetch::Ready(LocalGatewayStatus {
+            running: true,
+            mode: "inactive".into(),
+            healthy: false,
+            recovery_state: Some("captive_portal".into()),
+            ..LocalGatewayStatus::default()
+        });
+        assert_eq!(
+            evaluate_local_routing_health(
+                "work",
+                VpnRoutingMode::SplitGateway,
+                &domains,
+                &[],
+                "connected",
+                &cp_default,
+                None,
+            ),
+            (
+                Some("captive_portal".into()),
+                Some(CAPTIVE_PORTAL_DEFAULT_MSG.into()),
+            )
+        );
+
+        // Missing corporate DNS degrades ONLY the affected profile.
+        let missing_dns: LocalGatewayStatus = serde_json::from_str(
+            r#"{
+                "running": true,
+                "mode": "tun",
+                "healthy": true,
+                "active_profiles": ["alpha", "beta"],
+                "missing_dns_profiles": ["beta"]
+            }"#,
+        )
+        .expect("decode missing_dns_profiles");
+        assert!(missing_dns.is_degraded_for("beta"));
+        assert!(!missing_dns.is_degraded_for("alpha"));
+        let missing_fetch = LocalGatewayFetch::Ready(missing_dns);
+        assert_eq!(
+            evaluate_local_routing_health(
+                "beta",
+                VpnRoutingMode::SplitGateway,
+                &domains,
+                &[],
+                "connected",
+                &missing_fetch,
+                Some(&Ok(())),
+            ),
+            (
+                Some("degraded".into()),
+                Some("SW_VPN_UPSTREAM_DNS_MISSING: profile 'beta' has no corporate DNS server configured or pushed.".into()),
+            )
+        );
+        assert_eq!(
+            evaluate_local_routing_health(
+                "alpha",
+                VpnRoutingMode::SplitGateway,
+                &domains,
+                &[],
+                "connected",
+                &missing_fetch,
+                Some(&Ok(())),
+            ),
+            (Some("ready".into()), None)
+        );
+
+        // Recovering state propagates optional recovery reason.
+        let recovering = LocalGatewayFetch::Ready(LocalGatewayStatus {
+            running: true,
+            mode: "inactive".into(),
+            healthy: false,
+            recovery_state: Some("recovering".into()),
+            last_recovery_reason: Some("Wi-Fi interface changed; rebinding tunnel".into()),
+            ..LocalGatewayStatus::default()
+        });
+        assert_eq!(
+            evaluate_local_routing_health(
+                "work",
+                VpnRoutingMode::SplitGateway,
+                &domains,
+                &[],
+                "connected",
+                &recovering,
+                None,
+            ),
+            (
+                Some("recovering".into()),
+                Some("Wi-Fi interface changed; rebinding tunnel".into()),
+            )
+        );
+
+        // Layer 1 health depends only on /v1/local-gateway + local DNS probe, never Layer 2/OAuth.
+        let idle_tun = LocalGatewayFetch::Ready(LocalGatewayStatus {
+            running: true,
+            mode: "tun".into(),
+            healthy: true,
+            active_profiles: Some(vec!["work".into()]),
+            recovery_state: Some("idle".into()),
+            ..LocalGatewayStatus::default()
+        });
+        assert_eq!(
+            evaluate_local_routing_health(
+                "work",
+                VpnRoutingMode::SplitGateway,
+                &domains,
+                &[],
+                "connected",
+                &idle_tun,
+                Some(&Ok(())),
+            ),
+            (Some("ready".into()), None)
+        );
     }
 }

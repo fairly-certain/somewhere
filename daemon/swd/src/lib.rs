@@ -87,6 +87,7 @@ mod vpn_profiles_helper;
 mod vpn_profiles_io;
 mod vpn_profiles_netd;
 mod vpn_profiles_netd_sync;
+pub(crate) mod vpn_trace;
 pub mod web_proxy;
 
 pub use activity::MachineActivityTracker;

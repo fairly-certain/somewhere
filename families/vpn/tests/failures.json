@@ -171,7 +171,7 @@
     "capability": "vpn.gateway.verify.v1",
     "case": "verify invalid canary host",
     "code": "Failed",
-    "message": "invalid canary_host \"https://bad/url\": expected a DNS hostname without scheme or path",
+    "message": "invalid canary_host: expected a valid DNS hostname or URL",
     "outcome": "error",
     "reason": "SW_INTENT_ARGUMENTS",
     "retryable": false
