@@ -1454,3 +1454,73 @@ func TestPushedOnlyDomainsAndPublicSuffixFiltering(t *testing.T) {
 		t.Fatalf("RouteLocked(app.pushed.corp.example) = (%q, %v), want (corp, nil)", owner, err)
 	}
 }
+
+func TestLocalGatewaySurfacesMissingDNSProfilesOnStatus(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	stateDir := t.TempDir()
+	r, err := router.NewRouter(router.RouterOptions{StateDir: stateDir})
+	if err != nil {
+		t.Fatalf("NewRouter: %v", err)
+	}
+	defer func() { _ = r.Close() }()
+
+	if err := r.RegisterDriver(&testFakeDriver{kind: "wireguard"}); err != nil {
+		t.Fatalf("RegisterDriver: %v", err)
+	}
+	if _, err := r.UpsertProfile(driver.ProfileMeta{
+		ID:      "corp",
+		Driver:  "wireguard",
+		Domains: []string{"corp.example"},
+		Config:  map[string]any{"routing_mode": "split_gateway"},
+	}, nil); err != nil {
+		t.Fatalf("UpsertProfile: %v", err)
+	}
+	if _, err := r.Connect(ctx, "corp", os.Geteuid(), driver.SecretMaterial{}); err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+
+	adapter := newLocalRouterAdapter(r)
+	mgr, err := localgw.NewManager(localgw.ManagerOptions{
+		Config: localgw.DefaultConfig(),
+		Router: adapter,
+		TUNOpener: func(context.Context, localgw.Config) (localgw.TUNHandle, error) {
+			return &testMockTUN{name: "sw-local0"}, nil
+		},
+		DNSAttacher: func(_ context.Context, _ string, _ netip.Addr, domains []string) (localgw.DNSHandle, error) {
+			return &testMockDNS{domains: append([]string(nil), domains...)}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer func() { _ = mgr.Close() }()
+
+	lgw, err := newLocalGatewayHandler(mgr, r, adapter, stateDir, io.Discard)
+	if err != nil {
+		t.Fatalf("newLocalGatewayHandler: %v", err)
+	}
+	lgw.triggerReconcile()
+
+	handler := wrapNativeHandler(http.NotFoundHandler(), http.NotFoundHandler(), lgw)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v1/local-gateway", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /v1/local-gateway status = %d body=%s, want 200", rec.Code, rec.Body.String())
+	}
+
+	var st localgw.Status
+	if err := json.Unmarshal(rec.Body.Bytes(), &st); err != nil {
+		t.Fatalf("decode local gateway status: %v", err)
+	}
+	if st.Mode != localgw.ModeDegraded || st.Healthy {
+		t.Fatalf("expected degraded unhealthy status for missing corporate DNS: %+v", st)
+	}
+	if !strings.Contains(st.DegradedReason, localgw.CodeUpstreamDNSMissing) {
+		t.Fatalf("degraded_reason = %q, want %s", st.DegradedReason, localgw.CodeUpstreamDNSMissing)
+	}
+	if len(st.MissingDNSProfiles) != 1 || st.MissingDNSProfiles[0] != "corp" {
+		t.Fatalf("missing_dns_profiles = %v, want [corp]", st.MissingDNSProfiles)
+	}
+}

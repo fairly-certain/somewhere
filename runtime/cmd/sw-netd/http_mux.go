@@ -8,12 +8,14 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 
 	"github.com/fairly-certain/somewhere-net/pkg/netapi"
 	"github.com/fairly-certain/somewhere-net/pkg/router"
 
+	"github.com/fairly-certain/somewhere/runtime/internal/localgw"
 	"github.com/fairly-certain/somewhere/runtime/internal/multivpn"
 )
 
@@ -41,10 +43,45 @@ func wrapNativeHandler(native, compat http.Handler, localGW ...*localGatewayHand
 		case lgw != nil && r.Method == http.MethodPut && r.URL.Path == "/v1/desired-state":
 			lgw.handleDesiredState(w, r)
 		case lgw != nil && shouldSyncLocalGateway(r.Method, r.URL.Path):
-			rec := &statusCaptureWriter{ResponseWriter: w, status: http.StatusOK}
+			connectProfileID, isConnect := extractConnectProfileID(r.Method, r.URL.Path)
+			challengeID, isChallengeSupply := extractChallengeSupplyID(r.Method, r.URL.Path)
+			if isConnect && lgw.reprobeCaptivePortal != nil && lgw.mgr != nil && lgw.mgr.Status().RecoveryState == localgw.RecoveryCaptivePortal {
+				if lgw.reprobeCaptivePortal(r.Context()) {
+					writeJSON(w, http.StatusServiceUnavailable, map[string]string{
+						"code":  localgw.CodeCaptivePortal,
+						"error": captivePortalBlockedMessage,
+					})
+					return
+				}
+			}
+			var (
+				challengeProfileID string
+				rawChallengeBody   []byte
+			)
+			if isChallengeSupply && lgw.recordAuthFailure != nil {
+				challengeProfileID, rawChallengeBody = resolveChallengeProfileID(r, lgw.router, challengeID)
+				defer clear(rawChallengeBody)
+			}
+			captureBody := (isConnect || isChallengeSupply) && lgw.recordAuthFailure != nil
+			rec := &statusCaptureWriter{
+				ResponseWriter: w,
+				status:         http.StatusOK,
+				captureBody:    captureBody,
+			}
 			native.ServeHTTP(rec, r)
 			if rec.status >= http.StatusOK && rec.status < http.StatusMultipleChoices {
 				lgw.syncLocalGateway(r.Context())
+			} else if captureBody && isAuthFailureResponse(rec.status, rec.body.Bytes()) {
+				profileID := connectProfileID
+				if profileID == "" {
+					profileID = challengeProfileID
+				}
+				if profileID == "" {
+					profileID = extractErrorProfileID(rec.body.Bytes())
+				}
+				if profileID != "" {
+					lgw.recordAuthFailure(profileID)
+				}
 			}
 		default:
 			native.ServeHTTP(w, r)
@@ -106,14 +143,120 @@ func (h *syncedCompatHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 	}
 }
 
+const maxCapturedAuthBodyBytes = 64 << 10
+
 type statusCaptureWriter struct {
 	http.ResponseWriter
-	status int
+	status      int
+	captureBody bool
+	body        bytes.Buffer
 }
 
 func (w *statusCaptureWriter) WriteHeader(code int) {
 	w.status = code
 	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *statusCaptureWriter) Write(p []byte) (int, error) {
+	if w.captureBody && w.body.Len() < maxCapturedAuthBodyBytes {
+		rem := maxCapturedAuthBodyBytes - w.body.Len()
+		if len(p) > rem {
+			_, _ = w.body.Write(p[:rem])
+		} else {
+			_, _ = w.body.Write(p)
+		}
+	}
+	return w.ResponseWriter.Write(p)
+}
+
+func extractConnectProfileID(method, path string) (string, bool) {
+	if method != http.MethodPost {
+		return "", false
+	}
+	rest, ok := strings.CutPrefix(path, "/v1/profiles/")
+	if !ok {
+		return "", false
+	}
+	rawID, ok := strings.CutSuffix(rest, "/connect")
+	if !ok || rawID == "" || strings.Contains(rawID, "/") {
+		return "", false
+	}
+	if unescaped, err := url.PathUnescape(rawID); err == nil && unescaped != "" {
+		return unescaped, true
+	}
+	return rawID, true
+}
+
+func extractChallengeSupplyID(method, path string) (string, bool) {
+	if method != http.MethodPost {
+		return "", false
+	}
+	rest, ok := strings.CutPrefix(path, "/v1/challenges/")
+	if !ok {
+		return "", false
+	}
+	rawID, ok := strings.CutSuffix(rest, "/supply")
+	if !ok || rawID == "" || strings.Contains(rawID, "/") {
+		return "", false
+	}
+	if unescaped, err := url.PathUnescape(rawID); err == nil && unescaped != "" {
+		return unescaped, true
+	}
+	return rawID, true
+}
+
+func resolveChallengeProfileID(r *http.Request, rt *router.Router, challengeID string) (string, []byte) {
+	if rt != nil && challengeID != "" {
+		if ch, ok := rt.Challenges().Get(challengeID); ok && strings.TrimSpace(ch.ProfileID) != "" {
+			return strings.TrimSpace(ch.ProfileID), nil
+		}
+	}
+	if r.Body == nil {
+		return "", nil
+	}
+	rawBody, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+	if err != nil {
+		clear(rawBody)
+		return "", nil
+	}
+	r.Body = io.NopCloser(bytes.NewReader(rawBody))
+	var req struct {
+		ProfileID string `json:"profile_id"`
+	}
+	if json.Unmarshal(rawBody, &req) == nil {
+		return strings.TrimSpace(req.ProfileID), rawBody
+	}
+	return "", rawBody
+}
+
+func isAuthFailureResponse(status int, body []byte) bool {
+	if status == http.StatusUnauthorized || status == http.StatusForbidden {
+		return true
+	}
+	if len(body) == 0 {
+		return false
+	}
+	return bytes.Contains(body, []byte("SW_NET_AUTH_REQUIRED")) ||
+		bytes.Contains(body, []byte("SW_NET_CHALLENGE_EXPIRED"))
+}
+
+func extractErrorProfileID(body []byte) string {
+	if len(body) == 0 {
+		return ""
+	}
+	var env struct {
+		ProfileID string `json:"profile_id"`
+		Error     struct {
+			ProfileID string `json:"profile_id"`
+		} `json:"error"`
+	}
+	if json.Unmarshal(body, &env) != nil {
+		return ""
+	}
+	if id := strings.TrimSpace(env.Error.ProfileID); id != "" {
+		return id
+	}
+	return strings.TrimSpace(env.ProfileID)
 }
 
 func syncCompatDefaultToHandler(compat http.Handler, profileID string) {

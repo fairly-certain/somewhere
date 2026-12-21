@@ -273,15 +273,19 @@ func startDaemon(ctx context.Context, cfg serveConfig, stdout, stderr io.Writer)
 		}
 	}
 
+	recovery := newNetworkRecoveryCoordinator(r, cfg.ownerUID, stderr)
+	stopRecovery := recovery.start(runCtx)
+	defer stopRecovery()
+
 	rm := routemon.NewMonitor(routemon.Options{
 		OnEvent: func(ev routemon.Event) {
 			if ev.Kind == routemon.EventWake || ev.Kind == routemon.EventRouteChange || ev.Kind == routemon.EventLinkChange {
 				r.InvalidateAllPins("os_route_change")
 				scopedRoutes.invalidateCache()
+				recovery.enqueueEvent(ev)
 			}
 		},
 	})
-	rm.AttachRouter(r)
 	if startErr := rm.Start(runCtx); startErr == nil {
 		defer func() { _ = rm.Stop() }()
 	}
@@ -349,9 +353,15 @@ func startDaemon(ctx context.Context, cfg serveConfig, stdout, stderr io.Writer)
 		}
 		return drv.ValidateConfig(meta)
 	}
+	localGW.reprobeCaptivePortal = recovery.ReprobeCaptivePortalIfBlocked
+	localGW.recordAuthFailure = recovery.RecordAuthFailure
 	stopLocalReconcile := localGW.startReconcileLoop(runCtx)
 	defer stopLocalReconcile()
-	sink.setOnStateChange(func(driver.SessionEvent) {
+	recovery.attachLocalGateway(localMgr, func(ctx context.Context) {
+		localGW.syncLocalGateway(ctx)
+	})
+	sink.setOnStateChange(func(ev driver.SessionEvent) {
+		recovery.RecordSessionEvent(ev)
 		localGW.triggerReconcile()
 	})
 	defer sink.setOnStateChange(nil)

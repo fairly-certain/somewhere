@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/netip"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -51,22 +52,25 @@ type Manager struct {
 	openTUN        TUNOpener
 	attachDNS      DNSAttacher
 
-	mu             sync.Mutex
-	gw             *Gateway
-	tunDev         TUNHandle
-	dnsAtt         DNSHandle
-	pumpCancel     context.CancelFunc
-	pumpDone       chan struct{}
-	onPumpHandled  func()
-	domains        []string
-	directDomains  []string
-	activeProfiles []string
-	policyRevision uint64
-	mode           string
-	healthy        bool
-	degradedReason string
-	lastError      string
-	closed         bool
+	mu                 sync.Mutex
+	gw                 *Gateway
+	tunDev             TUNHandle
+	dnsAtt             DNSHandle
+	pumpCancel         context.CancelFunc
+	pumpDone           chan struct{}
+	onPumpHandled      func()
+	domains            []string
+	directDomains      []string
+	activeProfiles     []string
+	missingDNSProfiles []string
+	policyRevision     uint64
+	recoveryState      string
+	lastRecoveryReason string
+	mode               string
+	healthy            bool
+	degradedReason     string
+	lastError          string
+	closed             bool
 }
 
 // ManagerOptions configures a Manager.
@@ -115,6 +119,7 @@ func NewManager(opts ManagerOptions) (*Manager, error) {
 		attachDNS:      attacher,
 		domains:        []string{},
 		directDomains:  []string{},
+		recoveryState:  RecoveryIdle,
 		mode:           mode,
 		degradedReason: reason,
 	}, nil
@@ -140,6 +145,7 @@ func (m *Manager) Sync(ctx context.Context, policy DesiredPolicy) Status {
 	effective := m.effectiveProxyDomainsLocked(policy.Domains, direct)
 	m.domains = effective
 	m.activeProfiles = dedupSortedStrings(policy.ActiveProfiles)
+	m.missingDNSProfiles = dedupSortedStrings(policy.MissingDNSProfiles)
 
 	if m.gw != nil {
 		m.gw.DNS().SetDirectDomains(direct)
@@ -149,7 +155,14 @@ func (m *Manager) Sync(ctx context.Context, policy DesiredPolicy) Status {
 	if m.disableOS {
 		m.mode = ModeProxyOnly
 		m.healthy = false
-		if m.degradedReason == "" {
+		switch {
+		case m.recoveryState == RecoveryCaptivePortal:
+			m.mode = ModeDegraded
+			m.degradedReason = m.lastRecoveryReason
+		case m.allActiveProfilesMissingDNSLocked() && len(effective) > 0:
+			m.mode = ModeDegraded
+			m.degradedReason = missingDNSDegradedReason(m.missingDNSProfiles)
+		case m.degradedReason == "":
 			m.degradedReason = "local TUN/DNS attachment disabled (unprivileged or proxy-only mode)"
 		}
 		return m.statusLocked()
@@ -160,9 +173,14 @@ func (m *Manager) Sync(ctx context.Context, policy DesiredPolicy) Status {
 		m.teardownAllLocked()
 		m.mode = ModeInactive
 		m.healthy = false
-		m.degradedReason = ""
-		m.lastError = ""
 		m.activeProfiles = nil
+		m.missingDNSProfiles = nil
+		m.lastError = ""
+		if m.recoveryState == RecoveryCaptivePortal {
+			m.degradedReason = m.lastRecoveryReason
+		} else {
+			m.degradedReason = ""
+		}
 		return m.statusLocked()
 	}
 
@@ -175,65 +193,199 @@ func (m *Manager) Sync(ctx context.Context, policy DesiredPolicy) Status {
 		m.healthy = false
 		m.degradedReason = err.Error()
 		m.lastError = err.Error()
+		m.applyCaptivePortalGuardLocked()
 		return m.statusLocked()
 	}
 	m.gw.DNS().SetDirectDomains(direct)
 
-	if m.dnsAtt == nil {
-		att, err := m.attachDNS(ctx, m.tunDev.Name(), m.cfg.DNSIP, effective)
-		if err != nil {
-			if errors.Is(err, ErrUnsupportedResolver) {
-				// Clean up the TUN when the host resolver cannot attach per-link domains.
-				m.teardownAllLocked()
-				m.mode = ModeProxyOnly
-			} else {
-				m.mode = ModeDegraded
-			}
-			m.healthy = false
-			m.degradedReason = err.Error()
-			m.lastError = err.Error()
-			return m.statusLocked()
-		}
-		m.dnsAtt = att
-		if notifier, ok := att.(dnsExitNotifier); ok {
-			notifier.SetOnExit(func(exitErr error) {
-				m.mu.Lock()
-				defer m.mu.Unlock()
-				if m.closed || m.dnsAtt != att {
-					return
-				}
-				msg := "macOS scutil DNS session exited unexpectedly"
-				if exitErr != nil {
-					msg = fmt.Sprintf("%s: %v", msg, exitErr)
-				}
-				m.mode = ModeDegraded
-				m.healthy = false
-				m.degradedReason = msg
-				m.lastError = msg
-			})
-		}
-	} else {
-		if err := m.dnsAtt.Update(ctx, effective); err != nil {
+	if err := m.syncOSDNSLocked(ctx, effective); err != nil {
+		if errors.Is(err, ErrUnsupportedResolver) {
+			// Clean up the TUN when the host resolver cannot attach per-link domains.
+			m.teardownAllLocked()
+			m.mode = ModeProxyOnly
+		} else {
 			m.mode = ModeDegraded
-			m.healthy = false
-			m.degradedReason = err.Error()
-			m.lastError = err.Error()
-			return m.statusLocked()
 		}
-	}
-
-	if err := m.probeHealthLocked(ctx); err != nil {
-		m.mode = ModeDegraded
 		m.healthy = false
 		m.degradedReason = err.Error()
 		m.lastError = err.Error()
-	} else {
+		m.applyCaptivePortalGuardLocked()
+		return m.statusLocked()
+	}
+
+	m.applyHealthStatusLocked(m.probeHealthLocked(ctx))
+	return m.statusLocked()
+}
+
+// SetRecoveryState updates the wake/roam recovery state and surfaces captive-portal
+// blockers until cleared back to RecoveryIdle.
+func (m *Manager) SetRecoveryState(state, reason string) Status {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed {
+		return m.statusLocked()
+	}
+	prevState := m.recoveryState
+	prevReason := m.lastRecoveryReason
+	nextState := strings.TrimSpace(state)
+	if nextState == "" {
+		nextState = RecoveryIdle
+	}
+	m.recoveryState = nextState
+	if nextState == RecoveryIdle {
+		m.lastRecoveryReason = ""
+		if prevState == RecoveryCaptivePortal && prevReason != "" && m.degradedReason == prevReason {
+			m.degradedReason = ""
+		}
+		return m.statusLocked()
+	}
+	m.lastRecoveryReason = strings.TrimSpace(reason)
+	if nextState == RecoveryCaptivePortal {
+		if m.lastRecoveryReason == "" {
+			m.lastRecoveryReason = CodeCaptivePortal + ": Captive portal detected"
+		}
+		m.mode = ModeDegraded
+		m.healthy = false
+		m.degradedReason = m.lastRecoveryReason
+	}
+	return m.statusLocked()
+}
+
+// HandleNetworkChange invalidates active synthetic mappings into cooldown without
+// resetting the monotonic IP cursor, re-applies OS Split DNS if attached, and
+// re-verifies local DNS health.
+func (m *Manager) HandleNetworkChange(ctx context.Context, _ string) Status {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed {
+		return m.statusLocked()
+	}
+	if m.book != nil {
+		m.book.Clear()
+	}
+	if m.disableOS || len(m.domains) == 0 {
+		m.applyCaptivePortalGuardLocked()
+		return m.statusLocked()
+	}
+	if err := m.ensureGatewayAndTUNLocked(ctx); err != nil {
+		if errors.Is(err, ErrUnsupportedResolver) {
+			m.mode = ModeProxyOnly
+		} else {
+			m.mode = ModeDegraded
+		}
+		m.healthy = false
+		m.degradedReason = err.Error()
+		m.lastError = err.Error()
+		m.applyCaptivePortalGuardLocked()
+		return m.statusLocked()
+	}
+	if err := m.syncOSDNSLocked(ctx, m.domains); err != nil {
+		if errors.Is(err, ErrUnsupportedResolver) {
+			m.teardownAllLocked()
+			m.mode = ModeProxyOnly
+		} else {
+			m.mode = ModeDegraded
+		}
+		m.healthy = false
+		m.degradedReason = err.Error()
+		m.lastError = err.Error()
+		m.applyCaptivePortalGuardLocked()
+		return m.statusLocked()
+	}
+	m.applyHealthStatusLocked(m.probeHealthLocked(ctx))
+	return m.statusLocked()
+}
+
+func missingDNSDegradedReason(profiles []string) string {
+	return fmt.Sprintf(
+		"%s: profile(s) %s have no corporate DNS server configured or pushed",
+		CodeUpstreamDNSMissing,
+		strings.Join(profiles, ", "),
+	)
+}
+
+func (m *Manager) allActiveProfilesMissingDNSLocked() bool {
+	if len(m.missingDNSProfiles) == 0 {
+		return false
+	}
+	if len(m.activeProfiles) == 0 {
+		return true
+	}
+	for _, id := range m.activeProfiles {
+		if !slices.Contains(m.missingDNSProfiles, id) {
+			return false
+		}
+	}
+	return true
+}
+
+func (m *Manager) attachOSDNSWithExitLocked(ctx context.Context, effective []string) error {
+	att, err := m.attachDNS(ctx, m.tunDev.Name(), m.cfg.DNSIP, effective)
+	if err != nil {
+		return err
+	}
+	m.dnsAtt = att
+	if notifier, ok := att.(dnsExitNotifier); ok {
+		notifier.SetOnExit(func(exitErr error) {
+			m.mu.Lock()
+			defer m.mu.Unlock()
+			if m.closed || m.dnsAtt != att {
+				return
+			}
+			msg := "macOS scutil DNS session exited unexpectedly"
+			if exitErr != nil {
+				msg = fmt.Sprintf("%s: %v", msg, exitErr)
+			}
+			m.mode = ModeDegraded
+			m.healthy = false
+			m.degradedReason = msg
+			m.lastError = msg
+		})
+	}
+	return nil
+}
+
+func (m *Manager) syncOSDNSLocked(ctx context.Context, effective []string) error {
+	if m.dnsAtt == nil {
+		return m.attachOSDNSWithExitLocked(ctx, effective)
+	}
+	if err := m.dnsAtt.Update(ctx, effective); err != nil {
+		_ = m.dnsAtt.Close()
+		m.dnsAtt = nil
+		return m.attachOSDNSWithExitLocked(ctx, effective)
+	}
+	return nil
+}
+
+func (m *Manager) applyHealthStatusLocked(probeErr error) {
+	switch {
+	case probeErr != nil:
+		m.mode = ModeDegraded
+		m.healthy = false
+		m.degradedReason = probeErr.Error()
+		m.lastError = probeErr.Error()
+	case m.allActiveProfilesMissingDNSLocked():
+		m.mode = ModeDegraded
+		m.healthy = false
+		m.degradedReason = missingDNSDegradedReason(m.missingDNSProfiles)
+		m.lastError = ""
+	default:
 		m.mode = ModeTUN
 		m.healthy = true
 		m.degradedReason = ""
 		m.lastError = ""
 	}
-	return m.statusLocked()
+	m.applyCaptivePortalGuardLocked()
+}
+
+func (m *Manager) applyCaptivePortalGuardLocked() {
+	if m.recoveryState == RecoveryCaptivePortal {
+		m.healthy = false
+		m.mode = ModeDegraded
+		if m.lastRecoveryReason != "" {
+			m.degradedReason = m.lastRecoveryReason
+		}
+	}
 }
 
 func (m *Manager) probeHealthLocked(ctx context.Context) error {
@@ -467,17 +619,20 @@ func (m *Manager) statusLocked() Status {
 		tunName = m.tunDev.Name()
 	}
 	return Status{
-		Running:        m.gw != nil && m.tunDev != nil,
-		Healthy:        m.healthy,
-		Mode:           m.mode,
-		HostIP:         m.cfg.HostIP.String(),
-		DNSIP:          m.cfg.DNSIP.String(),
-		TunName:        tunName,
-		Domains:        append([]string(nil), m.domains...),
-		DirectDomains:  append([]string(nil), m.directDomains...),
-		ActiveProfiles: append([]string(nil), m.activeProfiles...),
-		PolicyRevision: m.policyRevision,
-		DegradedReason: m.degradedReason,
-		LastError:      lastErr,
+		Running:            m.gw != nil && m.tunDev != nil,
+		Healthy:            m.healthy,
+		Mode:               m.mode,
+		HostIP:             m.cfg.HostIP.String(),
+		DNSIP:              m.cfg.DNSIP.String(),
+		TunName:            tunName,
+		Domains:            append([]string(nil), m.domains...),
+		DirectDomains:      append([]string(nil), m.directDomains...),
+		ActiveProfiles:     append([]string(nil), m.activeProfiles...),
+		MissingDNSProfiles: append([]string(nil), m.missingDNSProfiles...),
+		PolicyRevision:     m.policyRevision,
+		RecoveryState:      m.recoveryState,
+		LastRecoveryReason: m.lastRecoveryReason,
+		DegradedReason:     m.degradedReason,
+		LastError:          lastErr,
 	}
 }

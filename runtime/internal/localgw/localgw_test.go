@@ -1362,3 +1362,333 @@ func hasTCPFlag(pkt []byte, want header.TCPFlags) bool {
 func tcpAddr(ip netip.Addr) tcpip.Address {
 	return tcpip.AddrFrom4(ip.As4())
 }
+
+func TestManagerMissingDNSProfilesImmediatelyDegradesSync(t *testing.T) {
+	t.Parallel()
+
+	rt := newFakeRouter()
+	rt.setRoute("corp.example", "corp", 1)
+
+	mgr, err := NewManager(ManagerOptions{
+		Config: DefaultConfig(),
+		Router: rt,
+		TUNOpener: func(context.Context, Config) (TUNHandle, error) {
+			return &fakeTUNHandle{name: "sw-local0"}, nil
+		},
+		DNSAttacher: func(_ context.Context, _ string, _ netip.Addr, domains []string) (DNSHandle, error) {
+			return &fakeDNSHandle{updates: [][]string{append([]string(nil), domains...)}}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer func() { _ = mgr.Close() }()
+
+	st := mgr.Sync(context.Background(), DesiredPolicy{
+		Revision:           1,
+		Domains:            []string{"corp.example"},
+		ActiveProfiles:     []string{"corp"},
+		MissingDNSProfiles: []string{"corp", "alpha", "corp", "  "},
+	})
+	if st.Mode != ModeDegraded || st.Healthy {
+		t.Fatalf("expected degraded unhealthy status when missing DNS profiles present: %+v", st)
+	}
+	if !strings.Contains(st.DegradedReason, CodeUpstreamDNSMissing) || !strings.Contains(st.DegradedReason, "alpha, corp") {
+		t.Fatalf("DegradedReason = %q, want %s mentioning alpha, corp", st.DegradedReason, CodeUpstreamDNSMissing)
+	}
+	if len(st.MissingDNSProfiles) != 2 || st.MissingDNSProfiles[0] != "alpha" || st.MissingDNSProfiles[1] != "corp" {
+		t.Fatalf("MissingDNSProfiles = %v, want [alpha corp]", st.MissingDNSProfiles)
+	}
+
+	// Clearing MissingDNSProfiles restores healthy TUN mode immediately.
+	stRecovered := mgr.Sync(context.Background(), DesiredPolicy{
+		Revision:       2,
+		Domains:        []string{"corp.example"},
+		ActiveProfiles: []string{"corp"},
+	})
+	if stRecovered.Mode != ModeTUN || !stRecovered.Healthy || len(stRecovered.MissingDNSProfiles) != 0 || stRecovered.DegradedReason != "" {
+		t.Fatalf("expected healthy recovery once corporate DNS is configured: %+v", stRecovered)
+	}
+}
+
+func TestManagerHandleNetworkChangeQuarantinesAndResyncs(t *testing.T) {
+	t.Parallel()
+
+	rt := newFakeRouter()
+	rt.setRoute("corp.example", "corp", 1)
+
+	var (
+		dnsAtt *fakeDNSHandle
+		nowMu  sync.Mutex
+		curNow = time.Unix(1_700_000_000, 0)
+	)
+	nowFn := func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return curNow
+	}
+
+	mgr, err := NewManager(ManagerOptions{
+		Config: DefaultConfig(),
+		Router: rt,
+		TUNOpener: func(context.Context, Config) (TUNHandle, error) {
+			return &fakeTUNHandle{name: "sw-local0"}, nil
+		},
+		DNSAttacher: func(_ context.Context, _ string, _ netip.Addr, domains []string) (DNSHandle, error) {
+			dnsAtt = &fakeDNSHandle{updates: [][]string{append([]string(nil), domains...)}}
+			return dnsAtt, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer func() { _ = mgr.Close() }()
+	mgr.book.now = nowFn
+
+	st := mgr.Sync(context.Background(), DesiredPolicy{
+		Revision:       1,
+		Domains:        []string{"corp.example"},
+		ActiveProfiles: []string{"corp"},
+	})
+	if !st.Healthy || st.Mode != ModeTUN {
+		t.Fatalf("initial Sync status = %+v, want healthy tun", st)
+	}
+
+	oldIP, err := mgr.book.Allocate("app.corp.example", "corp", 1, netip.MustParseAddr("10.0.0.5"))
+	if err != nil {
+		t.Fatalf("Allocate oldIP: %v", err)
+	}
+
+	after := mgr.HandleNetworkChange(context.Background(), "wake")
+	if !after.Healthy || after.Mode != ModeTUN {
+		t.Fatalf("HandleNetworkChange status = %+v, want healthy tun", after)
+	}
+	if _, ok := mgr.book.Lookup(oldIP); ok {
+		t.Fatalf("expected old synthetic IP %s cleared on network change", oldIP)
+	}
+	newIP, err := mgr.book.Allocate("app.corp.example", "corp", 1, netip.MustParseAddr("10.0.0.5"))
+	if err != nil {
+		t.Fatalf("Allocate newIP: %v", err)
+	}
+	if newIP == oldIP {
+		t.Fatalf("expected old synthetic IP %s to remain quarantined in cooldown rather than reused immediately", oldIP)
+	}
+
+	dnsAtt.mu.Lock()
+	updateCount := len(dnsAtt.updates)
+	dnsAtt.mu.Unlock()
+	if updateCount < 2 {
+		t.Fatalf("expected OS DNS Update re-applied on HandleNetworkChange, got %d total entries", updateCount)
+	}
+}
+
+func TestManagerCaptivePortalBlocksHealthyUntilCleared(t *testing.T) {
+	t.Parallel()
+
+	rt := newFakeRouter()
+	rt.setRoute("corp.example", "corp", 1)
+
+	mgr, err := NewManager(ManagerOptions{
+		Config: DefaultConfig(),
+		Router: rt,
+		TUNOpener: func(context.Context, Config) (TUNHandle, error) {
+			return &fakeTUNHandle{name: "sw-local0"}, nil
+		},
+		DNSAttacher: func(_ context.Context, _ string, _ netip.Addr, domains []string) (DNSHandle, error) {
+			return &fakeDNSHandle{updates: [][]string{append([]string(nil), domains...)}}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer func() { _ = mgr.Close() }()
+
+	if initSt := mgr.Status(); initSt.RecoveryState != RecoveryIdle {
+		t.Fatalf("initial RecoveryState = %q, want %q", initSt.RecoveryState, RecoveryIdle)
+	}
+
+	mgr.Sync(context.Background(), DesiredPolicy{
+		Revision:       1,
+		Domains:        []string{"corp.example"},
+		ActiveProfiles: []string{"corp"},
+	})
+
+	portalReason := CodeCaptivePortal + ": Captive portal detected on Wi-Fi"
+	cpSt := mgr.SetRecoveryState(RecoveryCaptivePortal, portalReason)
+	if cpSt.RecoveryState != RecoveryCaptivePortal || cpSt.LastRecoveryReason != portalReason || cpSt.Healthy || cpSt.Mode != ModeDegraded || cpSt.DegradedReason != portalReason {
+		t.Fatalf("unexpected captive portal status: %+v", cpSt)
+	}
+
+	// Subsequent Sync must NOT overwrite captive_portal blocker with healthy.
+	syncDuringCP := mgr.Sync(context.Background(), DesiredPolicy{
+		Revision:       2,
+		Domains:        []string{"corp.example"},
+		ActiveProfiles: []string{"corp"},
+	})
+	if syncDuringCP.Healthy || syncDuringCP.Mode != ModeDegraded || syncDuringCP.RecoveryState != RecoveryCaptivePortal || syncDuringCP.DegradedReason != portalReason {
+		t.Fatalf("Sync overwrote captive portal blocker: %+v", syncDuringCP)
+	}
+
+	// Clearing back to RecoveryIdle and re-syncing restores healthy TUN mode.
+	cleared := mgr.SetRecoveryState(RecoveryIdle, "")
+	if cleared.RecoveryState != RecoveryIdle || cleared.LastRecoveryReason != "" || cleared.DegradedReason != "" {
+		t.Fatalf("unexpected cleared status: %+v", cleared)
+	}
+	restored := mgr.Sync(context.Background(), DesiredPolicy{
+		Revision:       3,
+		Domains:        []string{"corp.example"},
+		ActiveProfiles: []string{"corp"},
+	})
+	if !restored.Healthy || restored.Mode != ModeTUN || restored.RecoveryState != RecoveryIdle {
+		t.Fatalf("expected healthy TUN after clearing captive portal: %+v", restored)
+	}
+}
+
+func TestManagerMissingDNSProfilesPerProfileVsAllProfiles(t *testing.T) {
+	t.Parallel()
+
+	rt := newFakeRouter()
+	rt.setRoute("alpha.example", "alpha", 1)
+	rt.setRoute("beta.example", "beta", 1)
+
+	mgr, err := NewManager(ManagerOptions{
+		Config: DefaultConfig(),
+		Router: rt,
+		TUNOpener: func(context.Context, Config) (TUNHandle, error) {
+			return &fakeTUNHandle{name: "sw-local0"}, nil
+		},
+		DNSAttacher: func(_ context.Context, _ string, _ netip.Addr, domains []string) (DNSHandle, error) {
+			return &fakeDNSHandle{updates: [][]string{append([]string(nil), domains...)}}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer func() { _ = mgr.Close() }()
+
+	// 1-of-2 active profiles missing DNS must keep mode="tun" and healthy=true while still emitting missing_dns_profiles.
+	stPartial := mgr.Sync(context.Background(), DesiredPolicy{
+		Revision:           1,
+		Domains:            []string{"alpha.example", "beta.example"},
+		ActiveProfiles:     []string{"alpha", "beta"},
+		MissingDNSProfiles: []string{"beta"},
+	})
+	if stPartial.Mode != ModeTUN || !stPartial.Healthy {
+		t.Fatalf("1-of-2 missing DNS degraded healthy peer: %+v", stPartial)
+	}
+	if len(stPartial.MissingDNSProfiles) != 1 || stPartial.MissingDNSProfiles[0] != "beta" {
+		t.Fatalf("MissingDNSProfiles = %v, want [beta]", stPartial.MissingDNSProfiles)
+	}
+
+	// 1-of-1 active profile missing DNS MUST degrade with SW_VPN_UPSTREAM_DNS_MISSING.
+	stAll := mgr.Sync(context.Background(), DesiredPolicy{
+		Revision:           2,
+		Domains:            []string{"beta.example"},
+		ActiveProfiles:     []string{"beta"},
+		MissingDNSProfiles: []string{"beta"},
+	})
+	if stAll.Mode != ModeDegraded || stAll.Healthy {
+		t.Fatalf("1-of-1 missing DNS should be degraded unhealthy: %+v", stAll)
+	}
+	if !strings.Contains(stAll.DegradedReason, CodeUpstreamDNSMissing) {
+		t.Fatalf("DegradedReason = %q, want %s", stAll.DegradedReason, CodeUpstreamDNSMissing)
+	}
+}
+
+type failingDNSHandle struct {
+	fakeDNSHandle
+	failUpdate bool
+	onExit     func(error)
+}
+
+func (f *failingDNSHandle) Update(ctx context.Context, domains []string) error {
+	if f.failUpdate {
+		return errors.New("scutil process exited")
+	}
+	return f.fakeDNSHandle.Update(ctx, domains)
+}
+
+func (f *failingDNSHandle) SetOnExit(fn func(error)) {
+	f.mu.Lock()
+	f.onExit = fn
+	f.mu.Unlock()
+}
+
+func TestManagerRecreatesDeadDNSAttachmentOnUpdateFailure(t *testing.T) {
+	t.Parallel()
+
+	rt := newFakeRouter()
+	rt.setRoute("corp.example", "corp", 1)
+
+	var (
+		mu      sync.Mutex
+		handles []*failingDNSHandle
+	)
+	mgr, err := NewManager(ManagerOptions{
+		Config: DefaultConfig(),
+		Router: rt,
+		TUNOpener: func(context.Context, Config) (TUNHandle, error) {
+			return &fakeTUNHandle{name: "sw-local0"}, nil
+		},
+		DNSAttacher: func(_ context.Context, _ string, _ netip.Addr, domains []string) (DNSHandle, error) {
+			h := &failingDNSHandle{
+				fakeDNSHandle: fakeDNSHandle{updates: [][]string{append([]string(nil), domains...)}},
+			}
+			mu.Lock()
+			handles = append(handles, h)
+			mu.Unlock()
+			return h, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer func() { _ = mgr.Close() }()
+
+	st1 := mgr.Sync(context.Background(), DesiredPolicy{
+		Revision:       1,
+		Domains:        []string{"corp.example"},
+		ActiveProfiles: []string{"corp"},
+	})
+	if !st1.Healthy || st1.Mode != ModeTUN {
+		t.Fatalf("initial Sync = %+v, want healthy tun", st1)
+	}
+	mu.Lock()
+	first := handles[0]
+	first.failUpdate = true
+	mu.Unlock()
+
+	st2 := mgr.HandleNetworkChange(context.Background(), "wake")
+	if !st2.Healthy || st2.Mode != ModeTUN {
+		t.Fatalf("HandleNetworkChange after dead DNS handle = %+v, want healthy recreated tun", st2)
+	}
+	if !first.closed.Load() {
+		t.Fatal("expected dead DNS attachment to be closed before recreating")
+	}
+	mu.Lock()
+	count := len(handles)
+	var second *failingDNSHandle
+	if count >= 2 {
+		second = handles[1]
+	}
+	mu.Unlock()
+	if count != 2 || second == nil {
+		t.Fatalf("expected 2 DNS attachments (original + recreated), got %d", count)
+	}
+	second.mu.Lock()
+	hasOnExit := second.onExit != nil
+	second.mu.Unlock()
+	if !hasOnExit {
+		t.Fatal("expected SetOnExit wired on recreated DNS attachment")
+	}
+	// Late exit callback from the old dead handle must be ignored.
+	first.mu.Lock()
+	oldOnExit := first.onExit
+	first.mu.Unlock()
+	if oldOnExit != nil {
+		oldOnExit(errors.New("late old exit"))
+	}
+	if stAfterOld := mgr.Status(); !stAfterOld.Healthy || stAfterOld.Mode != ModeTUN {
+		t.Fatalf("late exit from old DNS handle degraded healthy replacement: %+v", stAfterOld)
+	}
+}

@@ -457,6 +457,20 @@ func (a *localRouterAdapter) ListConnectedProfileIDs() []string {
 	return out
 }
 
+// ListConnectedMissingDNSProfileIDs returns sorted IDs of connected, admitted,
+// Layer 1-eligible profiles that have domains but lack any static or pushed
+// corporate IPv4 DNS server.
+func (a *localRouterAdapter) ListConnectedMissingDNSProfileIDs() []string {
+	ids := a.ListConnectedProfileIDs()
+	var missing []string
+	for _, id := range ids {
+		if _, err := a.UpstreamDNSForProfile(id); err != nil {
+			missing = append(missing, id)
+		}
+	}
+	return missing
+}
+
 func extractEndpointHostname(endpoint string) string {
 	ep := strings.TrimSpace(endpoint)
 	if ep == "" {
@@ -487,14 +501,16 @@ type persistedDesiredState struct {
 }
 
 type localGatewayHandler struct {
-	mgr              *localgw.Manager
-	router           *router.Router
-	adapter          *localRouterAdapter
-	stateDir         string
-	stderr           io.Writer
-	reconcileCh      chan struct{}
-	reconcilePending atomic.Bool
-	validateProfile  func(driver.ProfileMeta) error
+	mgr                  *localgw.Manager
+	router               *router.Router
+	adapter              *localRouterAdapter
+	stateDir             string
+	stderr               io.Writer
+	reconcileCh          chan struct{}
+	reconcilePending     atomic.Bool
+	validateProfile      func(driver.ProfileMeta) error
+	reprobeCaptivePortal func(ctx context.Context) bool
+	recordAuthFailure    func(profileID string)
 
 	mu            sync.Mutex
 	hasApplied    bool
@@ -565,6 +581,9 @@ func (h *localGatewayHandler) startReconcileLoop(parent context.Context) func() 
 }
 
 func (h *localGatewayHandler) handleStatus(w http.ResponseWriter, r *http.Request) {
+	if h.reprobeCaptivePortal != nil {
+		_ = h.reprobeCaptivePortal(r.Context())
+	}
 	st := h.mgr.Status()
 	if h.reconcilePending.Load() || (len(h.adapter.ListConnectedProfileIDs()) > 0 && st.Mode == localgw.ModeInactive && st.DegradedReason == "" && st.LastError == "") {
 		st = h.syncLocalGateway(r.Context())
@@ -769,11 +788,13 @@ func (h *localGatewayHandler) syncLocked(ctx context.Context) localgw.Status {
 	h.reconcilePending.Store(false)
 	h.adapter.SyncProfileGenerations()
 	activeProfiles := h.adapter.ListConnectedProfileIDs()
+	missingDNS := h.adapter.ListConnectedMissingDNSProfileIDs()
 	st := h.mgr.Sync(ctx, localgw.DesiredPolicy{
-		Revision:       h.desiredRev,
-		Domains:        h.adapter.ListConnectedDomains(),
-		DirectDomains:  h.directDomains,
-		ActiveProfiles: activeProfiles,
+		Revision:           h.desiredRev,
+		Domains:            h.adapter.ListConnectedDomains(),
+		DirectDomains:      h.directDomains,
+		ActiveProfiles:     activeProfiles,
+		MissingDNSProfiles: missingDNS,
 	})
 	if len(activeProfiles) > 0 && (!st.Healthy || st.Mode == localgw.ModeDegraded) && h.stderr != nil {
 		reason := st.DegradedReason

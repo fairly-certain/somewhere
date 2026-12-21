@@ -35,6 +35,19 @@ const (
 	DefaultLinuxRulePriority = 5200
 	// CodeUpstreamDNSMissing is surfaced when a profile has no static or pushed corporate DNS.
 	CodeUpstreamDNSMissing = "SW_VPN_UPSTREAM_DNS_MISSING"
+	// CodeCaptivePortal is surfaced when a captive portal blocks VPN auto-reconnect.
+	CodeCaptivePortal = "SW_VPN_CAPTIVE_PORTAL"
+)
+
+const (
+	// RecoveryIdle indicates no wake or roam recovery action is in flight.
+	RecoveryIdle = "idle"
+	// RecoveryRecovering indicates a wake or network-change recovery pass is running.
+	RecoveryRecovering = "recovering"
+	// RecoveryCaptivePortal indicates a captive portal blocked VPN auto-reconnect.
+	RecoveryCaptivePortal = "captive_portal"
+	// RecoveryCooldown indicates the wake recovery budget was exhausted for a failing profile.
+	RecoveryCooldown = "cooldown"
 )
 
 const (
@@ -164,26 +177,30 @@ func (c *Config) Normalize() error {
 
 // DesiredPolicy describes the Layer 1 split-DNS state pushed to Manager.Sync.
 type DesiredPolicy struct {
-	Revision       uint64   `json:"revision"`
-	Domains        []string `json:"domains"`
-	DirectDomains  []string `json:"direct_domains"`
-	ActiveProfiles []string `json:"active_profiles,omitempty"`
+	Revision           uint64   `json:"revision"`
+	Domains            []string `json:"domains"`
+	DirectDomains      []string `json:"direct_domains"`
+	ActiveProfiles     []string `json:"active_profiles,omitempty"`
+	MissingDNSProfiles []string `json:"missing_dns_profiles,omitempty"`
 }
 
 // Status is the wire-visible status returned by GET /v1/local-gateway.
 type Status struct {
-	Running        bool     `json:"running"`
-	Healthy        bool     `json:"healthy"`
-	Mode           string   `json:"mode"`
-	HostIP         string   `json:"host_ip"`
-	DNSIP          string   `json:"dns_ip"`
-	TunName        string   `json:"tun_name,omitempty"`
-	Domains        []string `json:"domains"`
-	DirectDomains  []string `json:"direct_domains"`
-	ActiveProfiles []string `json:"active_profiles,omitempty"`
-	PolicyRevision uint64   `json:"policy_revision"`
-	DegradedReason string   `json:"degraded_reason,omitempty"`
-	LastError      string   `json:"last_error,omitempty"`
+	Running            bool     `json:"running"`
+	Healthy            bool     `json:"healthy"`
+	Mode               string   `json:"mode"`
+	HostIP             string   `json:"host_ip"`
+	DNSIP              string   `json:"dns_ip"`
+	TunName            string   `json:"tun_name,omitempty"`
+	Domains            []string `json:"domains"`
+	DirectDomains      []string `json:"direct_domains"`
+	ActiveProfiles     []string `json:"active_profiles,omitempty"`
+	MissingDNSProfiles []string `json:"missing_dns_profiles,omitempty"`
+	PolicyRevision     uint64   `json:"policy_revision"`
+	RecoveryState      string   `json:"recovery_state,omitempty"`
+	LastRecoveryReason string   `json:"last_recovery_reason,omitempty"`
+	DegradedReason     string   `json:"degraded_reason,omitempty"`
+	LastError          string   `json:"last_error,omitempty"`
 }
 
 func defaultDirectResolver(ctx context.Context, host string) ([]netip.Addr, error) {
