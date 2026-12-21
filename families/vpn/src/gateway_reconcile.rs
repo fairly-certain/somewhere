@@ -19,12 +19,13 @@ use sw_verb::{Described, IdempotentWrite, Plain, Ran, Verb, complete, declare};
 use crate::failure::{VpnFailure, reason};
 pub use crate::gateway_audit::{audit_split_dns, parse_tailscale_dns_status};
 use crate::gateway_ledger::{
-    LOCAL_GATEWAY_TAG, SplitDnsLedger, SplitDnsPatchPlan, normalize_domain,
-    plan_owned_split_dns_patch, validate_split_dns_suffix,
+    LOCAL_GATEWAY_TAG, SplitDnsLedger, normalize_domain, plan_owned_split_dns_patch,
+    validate_split_dns_suffix,
 };
 use crate::gateway_reconcile_support::{
-    build_gateway_row, build_reconcile_summary, extract_magic_dns_suffix,
-    load_profile_domain_context, resolve_oauth_binding,
+    build_gateway_row, build_reconcile_summary, default_expected_domains, extract_magic_dns_suffix,
+    load_profile_domain_context, plan_initial_split_dns_patch, resolve_oauth_binding,
+    valid_profile_split_domains,
 };
 pub use crate::gateway_types::{
     BridgeSyncOptions, GatewayBridgeStatus, GatewayHostSnapshot, GatewayPlacement, OAuthTestStatus,
@@ -184,6 +185,19 @@ impl Verb for ReconcileGateway {
         validated_domains.sort();
         validated_domains.dedup();
 
+        let valid_profile_domains = valid_profile_split_domains(
+            &profile_domains,
+            magic_suffix.as_deref(),
+            &vpn_remote_hosts,
+        );
+        let clear_mode = args.clear || desired_placement == GatewayPlacement::Off;
+        let expected_domains = default_expected_domains(
+            &validated_domains,
+            &valid_profile_domains,
+            desired_placement,
+            clear_mode,
+        );
+
         let mut ledger = SplitDnsLedger {
             owned_domains: snap.owned_domains.clone(),
             seeded: snap.ledger_seeded,
@@ -212,7 +226,7 @@ impl Verb for ReconcileGateway {
             let audit = audit_split_dns(
                 &snap.tailscale_status_json,
                 &split_dns,
-                &validated_domains,
+                &expected_domains,
                 effective_ip.as_deref(),
                 snap.advertised_prefix.as_deref(),
                 snap.has_full_tunnel_shadow,
@@ -271,7 +285,6 @@ impl Verb for ReconcileGateway {
             ));
         }
 
-        let clear_mode = args.clear || desired_placement == GatewayPlacement::Off;
         let is_local_placement = matches!(
             desired_placement,
             GatewayPlacement::LocalLinux | GatewayPlacement::LocalMacos
@@ -294,13 +307,7 @@ impl Verb for ReconcileGateway {
             let bridge_domains: Vec<String> = if !validated_domains.is_empty() {
                 validated_domains.clone()
             } else {
-                profile_domains
-                    .iter()
-                    .filter_map(|d| {
-                        validate_split_dns_suffix(d, magic_suffix.as_deref(), &vpn_remote_hosts)
-                            .ok()
-                    })
-                    .collect()
+                valid_profile_domains.clone()
             };
             let minted_key = if is_local_placement
                 && (bridge.tailnet_ip.is_none() || args.reauthenticate_tagged)
@@ -400,16 +407,16 @@ impl Verb for ReconcileGateway {
         let mut audit = audit_split_dns(
             &snap.tailscale_status_json,
             &split_dns,
-            &validated_domains,
+            &expected_domains,
             effective_ip.as_deref(),
             snap.advertised_prefix.as_deref(),
             snap.has_full_tunnel_shadow,
         );
 
+        // Only clear domains we own (or stale domains that match our profiles).
         let patch_domains: Vec<String> = if !validated_domains.is_empty() {
             validated_domains.clone()
         } else if clear_mode {
-            // Only clear domains we own (or stale domains that are in our ownership ledger).
             if !ledger.owned_domains.is_empty() {
                 ledger.owned_domains.iter().cloned().collect()
             } else {
@@ -424,54 +431,18 @@ impl Verb for ReconcileGateway {
                     .collect()
             }
         } else {
-            Vec::new()
+            expected_domains.clone()
         };
 
-        let mut skipped_unowned_findings: Vec<SplitDnsFinding> = Vec::new();
-        let initial_plan = if !clear_mode && effective_ip.is_none() {
-            SplitDnsPatchPlan::default()
-        } else if clear_mode && !args.take_over {
-            // In clear/off mode, never abort before stopping the bridge & persisting Off because
-            // of an unowned Split DNS entry; skip foreign entries and surface them as findings.
-            let mut owned_patch_domains = Vec::new();
-            for d in &patch_domains {
-                let norm = normalize_domain(d);
-                if ledger.owned_domains.contains(&norm) {
-                    owned_patch_domains.push(norm);
-                } else if let Some(sv) = split_dns.get(&norm).filter(|v| !v.is_empty()) {
-                    skipped_unowned_findings.push(SplitDnsFinding {
-                        reason: "SW_VPN_SPLIT_DNS_UNOWNED_SKIPPED".into(),
-                        domain: Some(norm.clone()),
-                        target: Some(sv.join(", ")),
-                        message: format!(
-                            "Skipped clearing Split DNS for '{norm}' (points to [{}]) because it is not owned by Somewhere; re-run with take_over=true to remove it.",
-                            sv.join(", ")
-                        ),
-                    });
-                }
-            }
-            plan_owned_split_dns_patch(
-                &owned_patch_domains,
-                &split_dns,
-                &ledger.owned_domains,
-                None,
-                false,
-            )
-            .unwrap_or_default()
-        } else {
-            plan_owned_split_dns_patch(
-                &patch_domains,
-                &split_dns,
-                &ledger.owned_domains,
-                effective_ip.as_deref(),
-                args.take_over,
-            )
-            .map_err(|message| VpnFailure::Coded {
-                reason: reason::SW_VPN_SPLIT_DNS_CONFLICT,
-                message,
-            })?
-        };
-        audit.findings.extend(skipped_unowned_findings.clone());
+        let (initial_plan, skipped_unowned_findings) = plan_initial_split_dns_patch(
+            &patch_domains,
+            &split_dns,
+            &ledger.owned_domains,
+            effective_ip.as_deref(),
+            clear_mode,
+            args.take_over,
+        )?;
+        audit.findings.extend(skipped_unowned_findings);
         let patch = initial_plan.patch;
         let mut updated_domains = initial_plan.updated;
         let mut cleared_domains = initial_plan.cleared;
@@ -491,6 +462,18 @@ impl Verb for ReconcileGateway {
                         cleared_domains.clear();
                         skipped_cleanup_note = Some(format!(
                             "Split-tunnel gateway turned off. {remaining} owned Tailscale Split DNS entry(s) still exist; bind '{binding_name}' in Secrets to clear them automatically."
+                        ));
+                        None
+                    }
+                    Err(_)
+                        if validated_domains.is_empty()
+                            && args.placement.is_some()
+                            && !clear_mode =>
+                    {
+                        let pending = updated_domains.len();
+                        updated_domains.clear();
+                        skipped_cleanup_note = Some(format!(
+                            "Split-tunnel gateway enabled, but {pending} profile domain(s) were not published to Tailscale Split DNS because '{binding_name}' is not bound yet."
                         ));
                         None
                     }
@@ -578,7 +561,7 @@ impl Verb for ReconcileGateway {
                 audit = audit_split_dns(
                     &after.tailscale_status_json,
                     &after_dns,
-                    &validated_domains,
+                    &expected_domains,
                     effective_ip.as_deref(),
                     after.advertised_prefix.as_deref(),
                     after.has_full_tunnel_shadow,

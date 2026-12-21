@@ -12,7 +12,8 @@ use serde_json::json;
 use sw_family_vpn::GatewayCapabilityCheck;
 
 pub(crate) use crate::tailscale_helpers::{
-    cidr_contains_prefix, inspect_acl_tag_readiness, percent_encode, sanitize_oauth_error_body,
+    cidr_contains_prefix, cidr_equals_prefix, inspect_acl_tag_readiness, percent_encode,
+    sanitize_oauth_error_body,
 };
 
 pub(crate) const DEFAULT_TAILSCALE_API_BASE: &str = "https://api.tailscale.com";
@@ -50,6 +51,8 @@ pub(crate) struct TailscaleDevice {
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub(crate) struct DeviceRoutes {
+    #[serde(default, rename = "advertisedRoutes")]
+    pub(crate) advertised_routes: Vec<String>,
     #[serde(default, rename = "enabledRoutes")]
     pub(crate) enabled_routes: Vec<String>,
 }
@@ -320,7 +323,7 @@ impl TailscaleClient {
         if routes
             .enabled_routes
             .iter()
-            .any(|r| cidr_contains_prefix(r, prefix))
+            .any(|r| cidr_equals_prefix(r, prefix))
         {
             return Ok(true);
         }
@@ -461,16 +464,32 @@ impl TailscaleClient {
                                     let approved = routes
                                         .enabled_routes
                                         .iter()
-                                        .any(|r| cidr_contains_prefix(r, pref));
+                                        .any(|r| cidr_equals_prefix(r, pref));
+                                    let has_supernet_only = !approved
+                                        && routes
+                                            .enabled_routes
+                                            .iter()
+                                            .any(|r| cidr_contains_prefix(r, pref));
+                                    let detail = if approved {
+                                        format!("Synthetic subnet route {pref} is approved.")
+                                    } else if has_supernet_only {
+                                        format!(
+                                            "Synthetic subnet route {pref} is NOT approved on {} (Tailscale requires an exact prefix match; enabledRoutes={:?}).",
+                                            dev.hostname, routes.enabled_routes
+                                        )
+                                    } else {
+                                        format!(
+                                            "Synthetic subnet route {pref} is NOT yet approved on {} (advertised={:?}, enabled={:?}).",
+                                            dev.hostname,
+                                            routes.advertised_routes,
+                                            routes.enabled_routes
+                                        )
+                                    };
                                     checks.push(cap(
                                         "route_approved",
                                         if approved { "ok" } else { "fail" },
-                                        if approved {
-                                            format!("Synthetic subnet route {pref} is approved.")
-                                        } else {
-                                            format!("Synthetic subnet route {pref} is NOT yet approved on {}.", dev.hostname)
-                                        },
-                                        (!approved).then(|| format!("Add `autoApprovers.routes.\"198.18.0.0/16\": [\"{tag}\"]` in Tailscale Access Controls or approve {pref} on device {}.", dev.hostname)),
+                                        detail,
+                                        (!approved).then(|| format!("Run `sw vpn gateway reconcile` (with `devices:routes` write scope), add `autoApprovers.routes.\"198.18.0.0/16\": [\"{tag}\"]`, or approve {pref} on device {}.", dev.hostname)),
                                     ));
                                 }
                                 Err((code, msg)) => checks.push(cap(
@@ -772,5 +791,61 @@ mod tests {
         let check = inspect_acl_tag_readiness(&acl, "tag:sw-vpn-gw", None);
         assert_eq!(check.state, "warn");
         assert!(!check.detail.contains("198.18.0.0/20"));
+    }
+
+    #[test]
+    fn exact_prefix_match_rejects_broader_supernet_for_enabled_routes() {
+        assert!(cidr_equals_prefix("198.18.0.0/20", "198.18.0.0/20"));
+        assert!(!cidr_equals_prefix("198.18.0.0/16", "198.18.0.0/20"));
+        assert!(!cidr_equals_prefix("198.18.0.0/20", "198.18.0.0/16"));
+    }
+
+    #[test]
+    fn live_routing_checks_flag_missing_split_dns_and_prioritize_over_auth_keys() {
+        use crate::tailscale_helpers::{evaluate_live_routing, select_next_action};
+        use sw_family_vpn::GatewayPlacement;
+
+        let status = r#"{
+            "Self": {"TailscaleIPs": ["100.64.0.1"]},
+            "Peer": {
+                "gw": {
+                    "Online": true,
+                    "TailscaleIPs": ["100.64.0.31"],
+                    "PrimaryRoutes": null
+                }
+            }
+        }"#;
+        let checks = evaluate_live_routing(
+            GatewayPlacement::LocalMacos,
+            Some("100.64.0.31"),
+            Some("198.18.0.0/20"),
+            status,
+            "Split DNS Routes:\n  - ts.net. -> 199.247.155.53\n",
+            &["corp.example".into()],
+        );
+        let dns = checks
+            .iter()
+            .find(|c| c.capability == "split_dns_routes")
+            .expect("split_dns_routes");
+        assert_eq!(dns.state, "fail");
+        assert!(dns.detail.contains("corp.example"));
+        let route = checks
+            .iter()
+            .find(|c| c.capability == "live_subnet_route")
+            .expect("live_subnet_route");
+        assert_eq!(route.state, "fail");
+
+        let mut all = vec![cap(
+            "auth_keys",
+            "fail",
+            "tag scope rejected",
+            Some("Grant auth_keys".into()),
+        )];
+        all.extend(checks);
+        let next = select_next_action(&all).expect("next action");
+        assert!(
+            next.contains("reconcile"),
+            "split_dns_routes must outrank optional auth_keys: {next}"
+        );
     }
 }

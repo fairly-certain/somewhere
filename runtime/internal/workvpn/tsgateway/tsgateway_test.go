@@ -224,3 +224,45 @@ func TestReconcileSplitDNSPatchesAndClearsViaTailscaleAPI(t *testing.T) {
 		t.Fatalf("unexpected API patches: %+v", patches)
 	}
 }
+
+func TestBridgeWorkVPNConfigProtectsProfileEndpointUnderProxyDomain(t *testing.T) {
+	t.Parallel()
+	stub := &endpointStubRouter{
+		list: []multivpn.TunnelStatus{
+			{
+				ID:       "work",
+				Driver:   multivpn.DriverOpenVPN,
+				State:    multivpn.StateConnected,
+				Enabled:  true,
+				Endpoint: "vpn-gw.tools.corp.example:1194",
+				Domains:  []string{"corp.example"},
+			},
+		},
+	}
+	bridge, err := NewBridge(stub, Options{Domains: []string{"corp.example"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := bridge.WorkVPNConfig()
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("WorkVPNConfig failed validation: %v", err)
+	}
+	if !reflect.DeepEqual(cfg.DirectDomains, []string{"vpn-gw.tools.corp.example"}) {
+		t.Fatalf("expected VPN endpoint in DirectDomains, got %v", cfg.DirectDomains)
+	}
+}
+
+type endpointStubRouter struct {
+	list []multivpn.TunnelStatus
+}
+
+func (e *endpointStubRouter) DialVia(context.Context, string, string, string) (net.Conn, error) {
+	return nil, context.Canceled
+}
+func (e *endpointStubRouter) DialContext(context.Context, string, string) (net.Conn, error) {
+	return nil, context.Canceled
+}
+func (e *endpointStubRouter) Route(string) (string, multivpn.Tunnel, error) {
+	return "", nil, multivpn.ErrNoRoute
+}
+func (e *endpointStubRouter) List() []multivpn.TunnelStatus { return e.list }

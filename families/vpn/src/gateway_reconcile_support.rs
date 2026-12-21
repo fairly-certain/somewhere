@@ -1,12 +1,98 @@
 //! Support helpers for `vpn.gateway.reconcile.v1`: row formatting, MagicDNS suffix
 //! extraction, profile domain context loading, and Tailscale OAuth secret parsing.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use serde_json::{Value, json};
 
 use crate::Family;
-use crate::failure::VpnFailure;
-use crate::gateway_ledger::normalize_domain;
-use crate::gateway_types::{GatewayBridgeStatus, GatewayPlacement, OAuthTestStatus, SplitDnsAudit};
+use crate::failure::{VpnFailure, reason};
+use crate::gateway_ledger::{
+    SplitDnsPatchPlan, normalize_domain, plan_owned_split_dns_patch, validate_split_dns_suffix,
+};
+use crate::gateway_types::{
+    GatewayBridgeStatus, GatewayPlacement, OAuthTestStatus, SplitDnsAudit, SplitDnsFinding,
+};
+
+/// Filters, normalizes, and deduplicates profile domains that are valid Split-DNS suffixes.
+pub(crate) fn valid_profile_split_domains(
+    profile_domains: &[String],
+    magic_suffix: Option<&str>,
+    vpn_remote_hosts: &[String],
+) -> Vec<String> {
+    let mut out: Vec<String> = profile_domains
+        .iter()
+        .filter_map(|d| validate_split_dns_suffix(d, magic_suffix, vpn_remote_hosts).ok())
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Computes the expected Split-DNS domain list for audit and the default patch target list.
+pub(crate) fn default_expected_domains(
+    validated_domains: &[String],
+    valid_profile_domains: &[String],
+    desired_placement: GatewayPlacement,
+    clear_mode: bool,
+) -> Vec<String> {
+    if !validated_domains.is_empty() {
+        validated_domains.to_vec()
+    } else if !clear_mode && desired_placement != GatewayPlacement::Off {
+        valid_profile_domains.to_vec()
+    } else {
+        Vec::new()
+    }
+}
+
+/// Plans the initial ownership-checked Split-DNS patch and collects skipped-unowned findings
+/// in `clear_mode` without aborting bridge teardown.
+pub(crate) fn plan_initial_split_dns_patch(
+    patch_domains: &[String],
+    split_dns: &BTreeMap<String, Vec<String>>,
+    owned_domains: &BTreeSet<String>,
+    effective_ip: Option<&str>,
+    clear_mode: bool,
+    take_over: bool,
+) -> Result<(SplitDnsPatchPlan, Vec<SplitDnsFinding>), VpnFailure> {
+    let mut skipped = Vec::new();
+    let plan = if !clear_mode && effective_ip.is_none() {
+        SplitDnsPatchPlan::default()
+    } else if clear_mode && !take_over {
+        let mut owned_patch = Vec::new();
+        for d in patch_domains {
+            let norm = normalize_domain(d);
+            if owned_domains.contains(&norm) {
+                owned_patch.push(norm);
+            } else if let Some(sv) = split_dns.get(&norm).filter(|v| !v.is_empty()) {
+                skipped.push(SplitDnsFinding {
+                    reason: "SW_VPN_SPLIT_DNS_UNOWNED_SKIPPED".into(),
+                    domain: Some(norm.clone()),
+                    target: Some(sv.join(", ")),
+                    message: format!(
+                        "Skipped clearing Split DNS for '{norm}' (points to [{}]) because it is not owned by Somewhere; re-run with take_over=true to remove it.",
+                        sv.join(", ")
+                    ),
+                });
+            }
+        }
+        plan_owned_split_dns_patch(&owned_patch, split_dns, owned_domains, None, false)
+            .unwrap_or_default()
+    } else {
+        plan_owned_split_dns_patch(
+            patch_domains,
+            split_dns,
+            owned_domains,
+            effective_ip,
+            take_over,
+        )
+        .map_err(|message| VpnFailure::Coded {
+            reason: reason::SW_VPN_SPLIT_DNS_CONFLICT,
+            message,
+        })?
+    };
+    Ok((plan, skipped))
+}
 
 pub(crate) fn build_gateway_row(
     placement: GatewayPlacement,

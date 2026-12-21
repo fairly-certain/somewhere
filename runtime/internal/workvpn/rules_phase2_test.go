@@ -91,6 +91,16 @@ func TestThreeTierRulePrecedenceAndPreferVPNFallback(t *testing.T) {
 		t.Fatalf("prefer-vpn fallback wrongly triggered OnBlocked: %d", blockedCount)
 	}
 
+	// Direct exceptions (such as the VPN server's own FQDN) must be answered via public DNS
+	// rather than REFUSED when Public is configured.
+	directReply := ask("secure-access-office.tools.acme.example")
+	if directReply.RCode != dnsmessage.RCodeSuccess || len(directReply.Answers) != 1 || directReply.Answers[0].Header.TTL != directTTL {
+		t.Fatalf("direct exception reply: %+v", directReply)
+	}
+	if ip := netip.AddrFrom4(directReply.Answers[0].Body.(*dnsmessage.AResource).A); ip != netip.MustParseAddr("198.51.100.7") {
+		t.Fatalf("direct exception public IP = %s, want 198.51.100.7", ip)
+	}
+
 	// Tunnel up: both strict and prefer-vpn get synthetic addresses.
 	tunnelUp = true
 	for _, host := range []string{"gitlab.tools.acme.example", "tenant.acme.example"} {

@@ -21,6 +21,7 @@ use sw_family_vpn::{
 use sw_kernel::EffectFuture;
 
 use crate::tailscale_client::{DEFAULT_TAILSCALE_API_BASE, TailscaleClient};
+use crate::tailscale_helpers::{evaluate_live_routing, select_next_action};
 use crate::vpn_gateway_dns::{collect_gateway_owned_domains, select_active_gateway_target};
 use crate::vpn_gateway_netd::{
     HelperGatewayResponse, StoredGatewayState, apply_placement_update, find_live_gateway_socket,
@@ -480,8 +481,9 @@ impl VpnGatewayController for HostVpnGatewayController {
                 }
             };
 
-            let (bridge_raw_res, dns_text, helper_res) = tokio::join!(
+            let (bridge_raw_res, status_json, dns_text, helper_res) = tokio::join!(
                 self.query_bridge_raw("GET", "/v1/gateway", None, 2),
+                self.run_tailscale(&["status", "--json"]),
                 self.run_tailscale(&["dns", "status"]),
                 self.query_helper_version(),
             );
@@ -514,6 +516,14 @@ impl VpnGatewayController for HostVpnGatewayController {
                 )
                 .await;
             capabilities.extend(ts_checks);
+            capabilities.extend(evaluate_live_routing(
+                state.placement,
+                gateway_ip.as_deref(),
+                advertised_prefix.as_deref(),
+                &status_json,
+                &dns_text,
+                &options.profile_domains,
+            ));
 
             let owned_domains_vec = collect_gateway_owned_domains(
                 state.placement,
@@ -534,9 +544,7 @@ impl VpnGatewayController for HostVpnGatewayController {
             capabilities.extend(reach_checks);
 
             let verdicts = compute_verdicts(&capabilities);
-            let first_fail = capabilities.iter().find(|c| c.state == "fail");
-            let next_action =
-                first_fail.and_then(|c| c.fix.clone().or_else(|| Some(c.detail.clone())));
+            let next_action = select_next_action(&capabilities);
             let host = crate::config::short_host_name();
             let vantage_point = if host.is_empty() {
                 "local-host".into()

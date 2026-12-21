@@ -430,7 +430,7 @@ func (r Responder) Respond(ctx context.Context, packet []byte) ([]byte, error) {
 		rules = r.Rules()
 	}
 	policy, _ := rules.RuleFor(name)
-	if (policy != RuleStrict && policy != RulePreferVPN) || q.Class != dnsmessage.ClassINET {
+	if q.Class != dnsmessage.ClassINET || policy == RuleNone {
 		reply.RCode = dnsmessage.RCodeRefused
 		return reply.Pack()
 	}
@@ -448,6 +448,13 @@ func (r Responder) Respond(ctx context.Context, packet []byte) ([]byte, error) {
 			}
 		}
 		return reply.Pack()
+	}
+	if policy == RuleDirect {
+		if r.Public == nil {
+			reply.RCode = dnsmessage.RCodeRefused
+			return reply.Pack()
+		}
+		return answerPublic()
 	}
 	if r.Direct != nil && r.Public != nil && r.Direct() {
 		return answerPublic()

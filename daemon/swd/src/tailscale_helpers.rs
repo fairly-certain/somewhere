@@ -1,8 +1,11 @@
 //! Pure CIDR containment, ACL tag readiness, URL encoding, and HTTP/OAuth error
 //! sanitization helpers for [`crate::tailscale_client::TailscaleClient`].
 
-use sw_family_vpn::GatewayCapabilityCheck;
+use std::collections::BTreeSet;
+
 use sw_family_vpn::cidr::CidrPrefix;
+use sw_family_vpn::gateway_ledger::normalize_domain;
+use sw_family_vpn::{GatewayCapabilityCheck, GatewayPlacement, parse_tailscale_dns_status};
 
 fn cap(
     capability: &str,
@@ -28,6 +31,19 @@ pub(crate) fn cidr_contains_prefix(supernet: &str, sub: &str) -> bool {
         return false;
     };
     sup.contains(child)
+}
+
+/// Returns whether two CIDR strings denote the exact same canonical prefix.
+/// Tailscale per-device `enabledRoutes` requires an exact prefix match (a broader enabled
+/// supernet such as `198.18.0.0/16` does NOT approve an advertised `198.18.0.0/20` route).
+pub(crate) fn cidr_equals_prefix(a: &str, b: &str) -> bool {
+    let Ok(pa) = CidrPrefix::parse(a) else {
+        return false;
+    };
+    let Ok(pb) = CidrPrefix::parse(b) else {
+        return false;
+    };
+    pa == pb
 }
 
 pub(crate) fn inspect_acl_tag_readiness(
@@ -172,4 +188,148 @@ pub(crate) fn percent_encode(raw: &str) -> String {
         }
     }
     out
+}
+
+/// Checks live Tailscale Split DNS coverage for enabled profile domains and live
+/// `PrimaryRoutes` propagation of the gateway's synthetic subnet prefix.
+pub(crate) fn evaluate_live_routing(
+    placement: GatewayPlacement,
+    gateway_ip: Option<&str>,
+    advertised_prefix: Option<&str>,
+    tailscale_status_json: &str,
+    dns_text: &str,
+    profile_domains: &[String],
+) -> Vec<GatewayCapabilityCheck> {
+    if placement == GatewayPlacement::Off {
+        return Vec::new();
+    }
+    let mut checks = Vec::new();
+    let expected: Vec<String> = profile_domains
+        .iter()
+        .map(|d| normalize_domain(d))
+        .filter(|d| !d.is_empty())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    if !expected.is_empty()
+        && let Some(gw_ip) = gateway_ip.map(str::trim).filter(|s| !s.is_empty())
+    {
+        let parsed = parse_tailscale_dns_status(dns_text);
+        let missing: Vec<String> = expected
+            .iter()
+            .filter(|d| {
+                !parsed
+                    .get(d.as_str())
+                    .is_some_and(|sv| sv.iter().any(|ip| ip == gw_ip))
+            })
+            .cloned()
+            .collect();
+        if missing.is_empty() {
+            checks.push(cap(
+                "split_dns_routes",
+                "ok",
+                format!(
+                    "Tailscale Split DNS routes all {} enabled profile domain(s) to {gw_ip}.",
+                    expected.len()
+                ),
+                None,
+            ));
+        } else {
+            checks.push(cap(
+                "split_dns_routes",
+                "fail",
+                format!(
+                    "SW_VPN_SPLIT_DNS_STALE: {} enabled profile domain(s) are not routed to {gw_ip} in Tailscale Split DNS ({}).",
+                    missing.len(),
+                    missing.join(", ")
+                ),
+                Some(
+                    "Run `sw vpn gateway reconcile` (or click Reconcile Split DNS in Desktop)."
+                        .into(),
+                ),
+            ));
+        }
+    }
+
+    if let Some(pref) = advertised_prefix.map(str::trim).filter(|s| !s.is_empty())
+        && let Ok(doc) = serde_json::from_str::<serde_json::Value>(tailscale_status_json)
+        && doc
+            .get("Peer")
+            .and_then(serde_json::Value::as_object)
+            .is_some()
+    {
+        let mut active_primary = false;
+        let check_peer = |peer: &serde_json::Value| -> bool {
+            peer.get("PrimaryRoutes")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|arr| {
+                    arr.iter()
+                        .filter_map(serde_json::Value::as_str)
+                        .any(|r| cidr_equals_prefix(r, pref))
+                })
+        };
+        if let Some(self_peer) = doc.get("Self") {
+            active_primary |= check_peer(self_peer);
+        }
+        if let Some(peers) = doc.get("Peer").and_then(serde_json::Value::as_object) {
+            for peer in peers.values() {
+                if peer
+                    .get("Online")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false)
+                {
+                    active_primary |= check_peer(peer);
+                }
+            }
+        }
+        checks.push(cap(
+            "live_subnet_route",
+            if active_primary { "ok" } else { "fail" },
+            if active_primary {
+                format!("Live tailnet PrimaryRoutes carry {pref}.")
+            } else {
+                format!(
+                    "SW_VPN_ROUTE_UNAPPROVED: {pref} is not active in live Tailscale PrimaryRoutes on this host."
+                )
+            },
+            (!active_primary).then(|| {
+                format!(
+                    "Run `sw vpn gateway reconcile` (or approve exact route {pref} on the gateway device in Tailscale Admin)."
+                )
+            }),
+        ));
+    }
+    checks
+}
+
+/// Picks the highest-priority failing capability fix so active routing and data-plane
+/// blockers always surface ahead of optional tag-conversion checks (`auth_keys`).
+pub(crate) fn select_next_action(capabilities: &[GatewayCapabilityCheck]) -> Option<String> {
+    const PRIORITY: &[&str] = &[
+        "gateway_state",
+        "local_bridge",
+        "helper_v2",
+        "split_dns_routes",
+        "live_subnet_route",
+        "route_approved",
+        "os_dns_precedence",
+        "native_app_dns",
+        "tls_canary",
+        "public_control",
+        "oauth_token",
+        "dns_read",
+        "dns_write",
+    ];
+    for name in PRIORITY {
+        if let Some(c) = capabilities
+            .iter()
+            .find(|c| c.state == "fail" && c.capability == *name)
+        {
+            return c.fix.clone().or_else(|| Some(c.detail.clone()));
+        }
+    }
+    capabilities
+        .iter()
+        .find(|c| c.state == "fail")
+        .and_then(|c| c.fix.clone().or_else(|| Some(c.detail.clone())))
 }

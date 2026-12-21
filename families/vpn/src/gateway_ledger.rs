@@ -248,7 +248,11 @@ pub fn validate_split_dns_suffix(
         if norm_remote.is_empty() {
             continue;
         }
-        if norm_remote == domain || norm_remote.ends_with(&format!(".{domain}")) {
+        // Only reject an exact match on the VPN server's own FQDN. Parent corporate
+        // domains (e.g. `corp.example` when the VPN endpoint is `vpn.corp.example`)
+        // are allowed because OpenVPN pre-resolves the remote via public DNS and
+        // `tsgateway` automatically excludes the endpoint FQDN via `ProtectEndpoint`.
+        if norm_remote == domain {
             return Err(format!(
                 "domain suffix {domain:?} matches VPN server host {norm_remote:?} and would cause circular DNS resolution"
             ));
@@ -350,7 +354,6 @@ mod tests {
             "10.in-addr.arpa",
             "co.uk",
             "amazonaws.com",
-            "corp.example",
             "vpn.corp.example",
             "bad domain.example",
         ] {
@@ -359,6 +362,12 @@ mod tests {
                 "expected {bad:?} to be rejected"
             );
         }
+        // Parent corporate domain of VPN endpoint (`vpn.corp.example`) must be allowed;
+        // `tsgateway` protects the endpoint FQDN directly via `DirectDomains`.
+        assert_eq!(
+            validate_split_dns_suffix("corp.example", Some("tail1234.ts.net"), &remotes).unwrap(),
+            "corp.example"
+        );
         assert_eq!(
             validate_split_dns_suffix("  Intranet.Example. ", Some("tail1234.ts.net"), &remotes)
                 .unwrap(),

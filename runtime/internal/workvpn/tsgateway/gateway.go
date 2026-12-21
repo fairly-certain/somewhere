@@ -509,7 +509,7 @@ func (b *Bridge) WorkVPNConfig() workvpn.Config {
 	if directDNS == dnsUpstream {
 		directDNS = "8.8.8.8"
 	}
-	return workvpn.Config{
+	cfg := workvpn.Config{
 		Username:        "sw-vpnd",
 		Routes:          routes,
 		DNSServer:       dnsUpstream,
@@ -518,6 +518,34 @@ func (b *Bridge) WorkVPNConfig() workvpn.Config {
 		SyntheticPrefix: b.opts.SyntheticPrefix,
 		ProxyDomains:    domains,
 	}
+	for _, st := range b.manager.List() {
+		if b.opts.ProfileID != "" && st.ID != b.opts.ProfileID {
+			continue
+		}
+		host := strings.TrimSpace(st.Endpoint)
+		if h, _, err := net.SplitHostPort(host); err == nil {
+			host = h
+		}
+		host = strings.ToLower(strings.Trim(strings.TrimSpace(host), "."))
+		if host == "" {
+			continue
+		}
+		if _, err := netip.ParseAddr(host); err == nil {
+			continue
+		}
+		exactRule := false
+		for _, rule := range cfg.ProxyDomains {
+			if rule == host {
+				exactRule = true
+				break
+			}
+		}
+		if exactRule {
+			continue
+		}
+		cfg, _ = workvpn.ProtectEndpoint(cfg, host)
+	}
+	return cfg
 }
 
 func (b *Bridge) effectiveDNSUpstream() string {
