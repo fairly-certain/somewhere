@@ -14,6 +14,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -25,6 +26,9 @@ import (
 	"github.com/fairly-certain/somewhere-net/pkg/router"
 	"github.com/tailscale/wireguard-go/tun"
 	"golang.org/x/net/dns/dnsmessage"
+	"gvisor.dev/gvisor/pkg/tcpip"
+	"gvisor.dev/gvisor/pkg/tcpip/checksum"
+	"gvisor.dev/gvisor/pkg/tcpip/header"
 
 	"github.com/fairly-certain/somewhere/runtime/internal/localgw"
 )
@@ -1523,4 +1527,745 @@ func TestLocalGatewaySurfacesMissingDNSProfilesOnStatus(t *testing.T) {
 	if len(st.MissingDNSProfiles) != 1 || st.MissingDNSProfiles[0] != "corp" {
 		t.Fatalf("missing_dns_profiles = %v, want [corp]", st.MissingDNSProfiles)
 	}
+}
+
+type testEchoDatagramConn struct {
+	mu       sync.Mutex
+	closed   bool
+	deadline time.Time
+	ch       chan []byte
+	profile  string
+	dst      netip.AddrPort
+	dnsFn    func([]byte) ([]byte, error)
+}
+
+func (c *testEchoDatagramConn) WriteDatagram(b []byte) error {
+	c.mu.Lock()
+	closed := c.closed
+	c.mu.Unlock()
+	if closed {
+		return net.ErrClosed
+	}
+	var reply []byte
+	if c.dnsFn != nil {
+		var err error
+		reply, err = c.dnsFn(b)
+		if err != nil {
+			return err
+		}
+	} else {
+		reply = fmt.Appendf(nil, "%s@%s:%s", c.profile, c.dst.String(), string(b))
+	}
+	select {
+	case c.ch <- reply:
+		return nil
+	default:
+		return errors.New("echo datagram buffer full")
+	}
+}
+
+func (c *testEchoDatagramConn) ReadDatagram(b []byte) (int, error) {
+	c.mu.Lock()
+	dl := c.deadline
+	closed := c.closed
+	c.mu.Unlock()
+	if closed {
+		return 0, net.ErrClosed
+	}
+	var timerCh <-chan time.Time
+	if !dl.IsZero() {
+		d := time.Until(dl)
+		if d <= 0 {
+			return 0, os.ErrDeadlineExceeded
+		}
+		t := time.NewTimer(d)
+		defer t.Stop()
+		timerCh = t.C
+	}
+	select {
+	case msg, ok := <-c.ch:
+		if !ok {
+			return 0, net.ErrClosed
+		}
+		return copy(b, msg), nil
+	case <-timerCh:
+		return 0, os.ErrDeadlineExceeded
+	}
+}
+
+func (c *testEchoDatagramConn) SetDeadline(t time.Time) error {
+	c.mu.Lock()
+	c.deadline = t
+	c.mu.Unlock()
+	return nil
+}
+
+func (c *testEchoDatagramConn) Close() error {
+	c.mu.Lock()
+	if !c.closed {
+		c.closed = true
+		close(c.ch)
+	}
+	c.mu.Unlock()
+	return nil
+}
+
+type testEchoSession struct {
+	testFakeSession
+	profileID string
+	routes    []netip.Prefix
+}
+
+func (s *testEchoSession) Routes() []netip.Prefix {
+	return append([]netip.Prefix(nil), s.routes...)
+}
+
+func (s *testEchoSession) DialAddr(_ context.Context, _ string, addr netip.AddrPort) (net.Conn, error) {
+	if addr.Port() == 53 {
+		return s.testFakeSession.DialAddr(context.Background(), "tcp", addr)
+	}
+
+	client, server := net.Pipe()
+	go func() {
+		defer func() { _ = server.Close() }()
+		buf := make([]byte, 1024)
+		n, err := server.Read(buf)
+		if err != nil || n == 0 {
+			return
+		}
+		_, _ = fmt.Fprintf(server, "%s@%s:%s", s.profileID, addr.String(), string(buf[:n]))
+	}()
+	return client, nil
+}
+
+func (s *testEchoSession) DialUDP(_ context.Context, addr netip.AddrPort) (driver.DatagramConn, error) {
+	var dnsFn func([]byte) ([]byte, error)
+	if addr.Port() == 53 {
+		dnsFn = func(raw []byte) ([]byte, error) {
+			return s.ExchangeDNS(context.Background(), driver.DNSProtoUDP, raw)
+		}
+	}
+	return &testEchoDatagramConn{
+		ch:      make(chan []byte, 4),
+		profile: s.profileID,
+		dst:     addr,
+		dnsFn:   dnsFn,
+	}, nil
+}
+
+func buildTestTCPPacket(src, dst netip.Addr, srcPort, dstPort uint16, flags header.TCPFlags, seq, ack uint32, payload []byte) []byte {
+	tcpLen := header.TCPMinimumSize + len(payload)
+	totalLen := header.IPv4MinimumSize + tcpLen
+	buf := make([]byte, totalLen)
+	ip := header.IPv4(buf)
+	ip.Encode(&header.IPv4Fields{
+		TotalLength: uint16(totalLen),
+		TTL:         64,
+		Protocol:    uint8(header.TCPProtocolNumber),
+		SrcAddr:     tcpip.AddrFrom4(src.As4()),
+		DstAddr:     tcpip.AddrFrom4(dst.As4()),
+	})
+	ip.SetChecksum(^ip.CalculateChecksum())
+
+	tHdr := header.TCP(buf[header.IPv4MinimumSize:])
+	tHdr.Encode(&header.TCPFields{
+		SrcPort:    srcPort,
+		DstPort:    dstPort,
+		SeqNum:     seq,
+		AckNum:     ack,
+		DataOffset: header.TCPMinimumSize,
+		Flags:      flags,
+		WindowSize: 65535,
+	})
+	copy(buf[header.IPv4MinimumSize+header.TCPMinimumSize:], payload)
+	xsum := header.PseudoHeaderChecksum(header.TCPProtocolNumber, tcpip.AddrFrom4(src.As4()), tcpip.AddrFrom4(dst.As4()), uint16(tcpLen))
+	xsum = checksum.Checksum(payload, xsum)
+	tHdr.SetChecksum(^tHdr.CalculateChecksum(xsum))
+	return buf
+}
+
+func buildTestUDPPacket(src, dst netip.Addr, srcPort, dstPort uint16, payload []byte) []byte {
+	udpLen := header.UDPMinimumSize + len(payload)
+	totalLen := header.IPv4MinimumSize + udpLen
+	buf := make([]byte, totalLen)
+	ip := header.IPv4(buf)
+	ip.Encode(&header.IPv4Fields{
+		TotalLength: uint16(totalLen),
+		TTL:         64,
+		Protocol:    uint8(header.UDPProtocolNumber),
+		SrcAddr:     tcpip.AddrFrom4(src.As4()),
+		DstAddr:     tcpip.AddrFrom4(dst.As4()),
+	})
+	ip.SetChecksum(^ip.CalculateChecksum())
+
+	uHdr := header.UDP(buf[header.IPv4MinimumSize:])
+	uHdr.Encode(&header.UDPFields{
+		SrcPort: srcPort,
+		DstPort: dstPort,
+		Length:  uint16(udpLen),
+	})
+	copy(buf[header.IPv4MinimumSize+header.UDPMinimumSize:], payload)
+	xsum := header.PseudoHeaderChecksum(header.UDPProtocolNumber, tcpip.AddrFrom4(src.As4()), tcpip.AddrFrom4(dst.As4()), uint16(udpLen))
+	xsum = checksum.Checksum(payload, xsum)
+	uHdr.SetChecksum(^uHdr.CalculateChecksum(xsum))
+	return buf
+}
+
+func querySyntheticIPv4(t *testing.T, gw *localgw.Gateway, name string) netip.Addr {
+	t.Helper()
+	b := dnsmessage.NewBuilder(nil, dnsmessage.Header{ID: 0x4242, RecursionDesired: true})
+	if err := b.StartQuestions(); err != nil {
+		t.Fatalf("StartQuestions: %v", err)
+	}
+	if err := b.Question(dnsmessage.Question{
+		Name:  dnsmessage.MustNewName(strings.TrimSuffix(name, ".") + "."),
+		Type:  dnsmessage.TypeA,
+		Class: dnsmessage.ClassINET,
+	}); err != nil {
+		t.Fatalf("Question: %v", err)
+	}
+	rawQ, err := b.Finish()
+	if err != nil {
+		t.Fatalf("Finish DNS query: %v", err)
+	}
+	rawR, err := gw.DNS().HandleQuery(context.Background(), rawQ)
+	if err != nil {
+		t.Fatalf("HandleQuery(%s): %v", name, err)
+	}
+	var p dnsmessage.Parser
+	hdr, err := p.Start(rawR)
+	if err != nil {
+		t.Fatalf("parse DNS response for %s: %v", name, err)
+	}
+	if hdr.RCode != dnsmessage.RCodeSuccess {
+		t.Fatalf("DNS RCode for %s = %s, want Success", name, hdr.RCode)
+	}
+	if err := p.SkipAllQuestions(); err != nil {
+		t.Fatalf("SkipAllQuestions: %v", err)
+	}
+	for {
+		rh, err := p.AnswerHeader()
+		if errors.Is(err, dnsmessage.ErrSectionDone) {
+			break
+		}
+		if err != nil {
+			t.Fatalf("AnswerHeader: %v", err)
+		}
+		if rh.Type == dnsmessage.TypeA {
+			a, err := p.AResource()
+			if err != nil {
+				t.Fatalf("AResource: %v", err)
+			}
+			return netip.AddrFrom4(a.A)
+		}
+		if err := p.SkipAnswer(); err != nil {
+			t.Fatalf("SkipAnswer: %v", err)
+		}
+	}
+	t.Fatalf("no A record returned for %s", name)
+	return netip.Addr{}
+}
+
+func TestSimultaneousOverlapping10NetDualVPNAndUserspaceCIDR(t *testing.T) {
+	ctx := context.Background()
+	stateDir := t.TempDir()
+	r, err := router.NewRouter(router.RouterOptions{StateDir: stateDir})
+	if err != nil {
+		t.Fatalf("NewRouter: %v", err)
+	}
+	defer func() { _ = r.Close() }()
+
+	newDriver := func(kind string) *testFakeDriver {
+		return &testFakeDriver{
+			kind: kind,
+			openFn: func(_ context.Context, spec driver.SessionSpec, _ driver.SecretMaterial, events driver.EventSink) (driver.Session, error) {
+				records := map[string][]netip.Addr{}
+				switch spec.Meta.ID {
+				case "corp-a":
+					records["app.corp-a.example"] = []netip.Addr{netip.MustParseAddr("10.10.1.5")}
+				case "corp-b":
+					records["app.corp-b.example"] = []netip.Addr{netip.MustParseAddr("10.10.1.5")}
+				}
+				sess := &testEchoSession{
+					testFakeSession: testFakeSession{
+						id:      "sess-" + spec.Meta.ID,
+						dnsIPs:  append([]netip.Addr(nil), spec.Meta.DNSServers...),
+						records: records,
+					},
+					profileID: spec.Meta.ID,
+					routes:    append([]netip.Prefix(nil), spec.Meta.Routes...),
+				}
+				events.Emit(driver.SessionEvent{
+					ProfileID: spec.Meta.ID,
+					SessionID: sess.id,
+					AttemptID: spec.AttemptID,
+					State:     driver.StateConnected,
+					At:        time.Now(),
+				})
+				return sess, nil
+			},
+		}
+	}
+
+	if err := r.RegisterDriver(newDriver("wireguard")); err != nil {
+		t.Fatalf("RegisterDriver wireguard: %v", err)
+	}
+	if err := r.RegisterDriver(newDriver("openvpn")); err != nil {
+		t.Fatalf("RegisterDriver openvpn: %v", err)
+	}
+
+	// Upsert overlapping-IP split-DNS profiles, a routes-only userspace wireguard
+	// profile, and a kernel-TUN openvpn profile whose routes must NOT be exported.
+	profiles := []driver.ProfileMeta{
+		{
+			ID:         "corp-a",
+			Driver:     "wireguard",
+			Domains:    []string{"corp-a.example"},
+			DNSServers: []netip.Addr{netip.MustParseAddr("10.10.0.53")},
+			Config:     map[string]any{"routing_mode": "split_gateway"},
+		},
+		{
+			ID:         "corp-b",
+			Driver:     "wireguard",
+			Domains:    []string{"corp-b.example"},
+			DNSServers: []netip.Addr{netip.MustParseAddr("10.10.0.53")},
+			Config:     map[string]any{"routing_mode": "split_gateway"},
+		},
+		{
+			ID:     "wg-lab",
+			Driver: "wireguard",
+			Routes: []netip.Prefix{netip.MustParsePrefix("10.77.0.0/16")},
+			Config: map[string]any{"routing_mode": "split_gateway"},
+		},
+		{
+			ID:     "ovpn-kernel",
+			Driver: "openvpn",
+			Routes: []netip.Prefix{netip.MustParsePrefix("10.99.0.0/16")},
+			Config: map[string]any{"routing_mode": "split_gateway"},
+		},
+	}
+	for _, p := range profiles {
+		if _, err := r.UpsertProfile(p, nil); err != nil {
+			t.Fatalf("UpsertProfile(%s): %v", p.ID, err)
+		}
+		if _, err := r.Connect(ctx, p.ID, os.Geteuid(), driver.SecretMaterial{}); err != nil {
+			t.Fatalf("Connect(%s): %v", p.ID, err)
+		}
+	}
+
+	adapter := newLocalRouterAdapter(r)
+	mgr, err := localgw.NewManager(localgw.ManagerOptions{
+		Config: localgw.DefaultConfig(),
+		Router: adapter,
+		TUNOpener: func(context.Context, localgw.Config) (localgw.TUNHandle, error) {
+			return &testMockTUN{name: "sw-local0"}, nil
+		},
+		DNSAttacher: func(_ context.Context, _ string, _ netip.Addr, domains []string) (localgw.DNSHandle, error) {
+			return &testMockDNS{domains: append([]string(nil), domains...)}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer func() { _ = mgr.Close() }()
+
+	lgw, err := newLocalGatewayHandler(mgr, r, adapter, stateDir, io.Discard)
+	if err != nil {
+		t.Fatalf("newLocalGatewayHandler: %v", err)
+	}
+	st := lgw.syncLocalGateway(ctx)
+	if st.Mode != localgw.ModeTUN || !st.Healthy {
+		t.Fatalf("Manager status = %+v, want mode=%s healthy=true", st, localgw.ModeTUN)
+	}
+	if strings.Join(st.Routes, ",") != "10.77.0.0/16" {
+		t.Fatalf("st.Routes = %v, want [10.77.0.0/16] (openvpn 10.99.0.0/16 must not be exported)", st.Routes)
+	}
+	wantActive := "corp-a,corp-b,wg-lab"
+	if strings.Join(st.ActiveProfiles, ",") != wantActive {
+		t.Fatalf("st.ActiveProfiles = %v, want [%s]", st.ActiveProfiles, wantActive)
+	}
+	if len(st.MissingDNSProfiles) != 0 {
+		t.Fatalf("st.MissingDNSProfiles = %v, want empty (routes-only wg-lab must not be flagged)", st.MissingDNSProfiles)
+	}
+
+	// OpenVPN kernel-TUN routes must never be exported via ListConnectedUserspaceCIDRs.
+	cidrRoutes := adapter.ListConnectedUserspaceCIDRs()
+	if len(cidrRoutes) != 1 || cidrRoutes[0].Prefix.String() != "10.77.0.0/16" || cidrRoutes[0].ProfileID != "wg-lab" {
+		t.Fatalf("ListConnectedUserspaceCIDRs() = %+v, want single wg-lab 10.77.0.0/16", cidrRoutes)
+	}
+
+	// 1. Overlapping 10.10.1.5 dual-VPN TCP + UDP through localRouterAdapter + localgw.Gateway.
+	gw, err := localgw.NewGateway(localgw.DefaultConfig(), adapter, nil)
+	if err != nil {
+		t.Fatalf("NewGateway: %v", err)
+	}
+	defer func() { _ = gw.Close() }()
+
+	synthA := querySyntheticIPv4(t, gw, "app.corp-a.example")
+	synthB := querySyntheticIPv4(t, gw, "app.corp-b.example")
+	if synthA == synthB {
+		t.Fatalf("overlapping domains allocated identical synthetic IP %s", synthA)
+	}
+
+	cfg := localgw.DefaultConfig()
+	outCtx, outCancel := context.WithCancel(ctx)
+	defer outCancel()
+
+	type flowKey struct {
+		proto uint8
+		port  uint16
+	}
+	var (
+		flowMu sync.Mutex
+		flows  = make(map[flowKey]chan []byte)
+	)
+	registerFlow := func(proto uint8, port uint16) chan []byte {
+		ch := make(chan []byte, 8)
+		flowMu.Lock()
+		flows[flowKey{proto: proto, port: port}] = ch
+		flowMu.Unlock()
+		return ch
+	}
+	tcpACh := registerFlow(uint8(header.TCPProtocolNumber), 41001)
+	tcpBCh := registerFlow(uint8(header.TCPProtocolNumber), 41002)
+	udpACh := registerFlow(uint8(header.UDPProtocolNumber), 42001)
+	udpBCh := registerFlow(uint8(header.UDPProtocolNumber), 42002)
+
+	readerDone := make(chan struct{})
+	go func() {
+		defer close(readerDone)
+		for {
+			pkt, ok := gw.ReadOutbound(outCtx)
+			if !ok {
+				return
+			}
+			if len(pkt) < header.IPv4MinimumSize {
+				continue
+			}
+			ihl := int(pkt[0]&0x0f) * 4
+			proto := pkt[9]
+			var dstPort uint16
+			switch proto {
+			case uint8(header.TCPProtocolNumber):
+				if len(pkt) < ihl+header.TCPMinimumSize {
+					continue
+				}
+				dstPort = header.TCP(pkt[ihl:]).DestinationPort()
+			case uint8(header.UDPProtocolNumber):
+				if len(pkt) < ihl+header.UDPMinimumSize {
+					continue
+				}
+				dstPort = header.UDP(pkt[ihl:]).DestinationPort()
+			default:
+				continue
+			}
+			flowMu.Lock()
+			ch := flows[flowKey{proto: proto, port: dstPort}]
+			flowMu.Unlock()
+			if ch != nil {
+				ch <- pkt
+			}
+		}
+	}()
+
+	waitPkt := func(ch <-chan []byte, match func([]byte) bool, label string) ([]byte, error) {
+		timer := time.NewTimer(3 * time.Second)
+		defer timer.Stop()
+		for {
+			select {
+			case pkt := <-ch:
+				if match(pkt) {
+					return pkt, nil
+				}
+			case <-timer.C:
+				return nil, fmt.Errorf("timed out waiting for %s", label)
+			}
+		}
+	}
+
+	var wg sync.WaitGroup
+	errs := make(chan error, 4)
+
+	runTCP := func(dst netip.Addr, srcPort uint16, ch <-chan []byte, wantPrefix, label string) {
+		defer wg.Done()
+		const dstPort uint16 = 443
+		if !gw.InjectInbound(buildTestTCPPacket(cfg.HostIP, dst, srcPort, dstPort, header.TCPFlagSyn, 100, 0, nil)) {
+			errs <- fmt.Errorf("%s: SYN dropped", label)
+			return
+		}
+		synAck, err := waitPkt(ch, func(p []byte) bool {
+			ihl := int(p[0]&0x0f) * 4
+			return header.TCP(p[ihl:]).Flags()&(header.TCPFlagSyn|header.TCPFlagAck) == (header.TCPFlagSyn | header.TCPFlagAck)
+		}, label+" SYN-ACK")
+		if err != nil {
+			errs <- fmt.Errorf("%s: %w", label, err)
+			return
+		}
+		ihl := int(synAck[0]&0x0f) * 4
+		serverSeq := header.TCP(synAck[ihl:]).SequenceNumber()
+		if !gw.InjectInbound(buildTestTCPPacket(cfg.HostIP, dst, srcPort, dstPort, header.TCPFlagAck, 101, serverSeq+1, nil)) {
+			errs <- fmt.Errorf("%s: ACK dropped", label)
+			return
+		}
+		payload := []byte("ping-" + label)
+		if !gw.InjectInbound(buildTestTCPPacket(cfg.HostIP, dst, srcPort, dstPort, header.TCPFlagAck|header.TCPFlagPsh, 101, serverSeq+1, payload)) {
+			errs <- fmt.Errorf("%s: payload dropped", label)
+			return
+		}
+		dataPkt, err := waitPkt(ch, func(p []byte) bool {
+			pi := int(p[0]&0x0f) * 4
+			th := header.TCP(p[pi:])
+			return len(th.Payload()) > 0
+		}, label+" TCP echo")
+		if err != nil {
+			errs <- fmt.Errorf("%s: %w", label, err)
+			return
+		}
+		di := int(dataPkt[0]&0x0f) * 4
+		got := string(header.TCP(dataPkt[di:]).Payload())
+		want := wantPrefix + string(payload)
+		if got != want {
+			errs <- fmt.Errorf("%s: TCP echo = %q, want %q", label, got, want)
+		}
+	}
+
+	runUDP := func(dst netip.Addr, srcPort uint16, ch <-chan []byte, wantPrefix, label string) {
+		defer wg.Done()
+		payload := []byte("dgram-" + label)
+		if !gw.InjectInbound(buildTestUDPPacket(cfg.HostIP, dst, srcPort, 51820, payload)) {
+			errs <- fmt.Errorf("%s: UDP packet dropped", label)
+			return
+		}
+		reply, err := waitPkt(ch, func(p []byte) bool {
+			pi := int(p[0]&0x0f) * 4
+			return len(header.UDP(p[pi:]).Payload()) > 0
+		}, label+" UDP echo")
+		if err != nil {
+			errs <- fmt.Errorf("%s: %w", label, err)
+			return
+		}
+		ri := int(reply[0]&0x0f) * 4
+		got := string(header.UDP(reply[ri:]).Payload())
+		want := wantPrefix + string(payload)
+		if got != want {
+			errs <- fmt.Errorf("%s: UDP echo = %q, want %q", label, got, want)
+		}
+	}
+
+	wg.Add(4)
+	go runTCP(synthA, 41001, tcpACh, "corp-a@10.10.1.5:443:", "tcp-a")
+	go runTCP(synthB, 41002, tcpBCh, "corp-b@10.10.1.5:443:", "tcp-b")
+	go runUDP(synthA, 42001, udpACh, "corp-a@10.10.1.5:51820:", "udp-a")
+	go runUDP(synthB, 42002, udpBCh, "corp-b@10.10.1.5:51820:", "udp-b")
+	wg.Wait()
+	outCancel()
+	<-readerDone
+	close(errs)
+	var workerErrs []error
+	for e := range errs {
+		workerErrs = append(workerErrs, e)
+	}
+	if len(workerErrs) > 0 {
+		t.Fatalf("worker goroutine failures: %v", errors.Join(workerErrs...))
+	}
+
+	// 2. Userspace CIDR raw IPv4 TCP + UDP dials through wg-lab succeed for 10.77.1.25.
+	wgGenBefore := adapter.ProfileGen("wg-lab")
+	genABefore := adapter.ProfileGen("corp-a")
+	genBBefore := adapter.ProfileGen("corp-b")
+
+	tcpConn, err := adapter.DialHostViaLocked(ctx, "wg-lab", wgGenBefore, "10.77.1.25", "tcp", "10.77.1.25:443")
+	if err != nil {
+		t.Fatalf("wg-lab raw IPv4 TCP dial failed: %v", err)
+	}
+	_, _ = tcpConn.Write([]byte("hello-tcp"))
+	buf := make([]byte, 128)
+	n, err := tcpConn.Read(buf)
+	_ = tcpConn.Close()
+	if err != nil || string(buf[:n]) != "wg-lab@10.77.1.25:443:hello-tcp" {
+		t.Fatalf("wg-lab TCP echo = (%q, %v), want wg-lab@10.77.1.25:443:hello-tcp", string(buf[:n]), err)
+	}
+
+	udpConn, err := adapter.DialHostViaLocked(ctx, "wg-lab", wgGenBefore, "10.77.1.25", "udp", "10.77.1.25:51820")
+	if err != nil {
+		t.Fatalf("wg-lab raw IPv4 UDP dial failed: %v", err)
+	}
+	_, _ = udpConn.Write([]byte("hello-udp"))
+	n, err = udpConn.Read(buf)
+	_ = udpConn.Close()
+	if err != nil || string(buf[:n]) != "wg-lab@10.77.1.25:51820:hello-udp" {
+		t.Fatalf("wg-lab UDP echo = (%q, %v), want wg-lab@10.77.1.25:51820:hello-udp", string(buf[:n]), err)
+	}
+
+	// Out-of-range raw IPv4 dial is rejected with ReasonPolicyDenied.
+	_, err = adapter.DialHostViaLocked(ctx, "wg-lab", wgGenBefore, "10.88.1.25", "tcp", "10.88.1.25:443")
+	var netErr *driver.NetError
+	if !errors.As(err, &netErr) || netErr.Code != driver.ReasonPolicyDenied {
+		t.Fatalf("out-of-range raw IPv4 dial err = %v, want ReasonPolicyDenied", err)
+	}
+
+	// 3. Changing wg-lab routes bumps ONLY wg-lab's policy generation.
+	if _, err := r.UpsertProfile(driver.ProfileMeta{
+		ID:     "wg-lab",
+		Driver: "wireguard",
+		Routes: []netip.Prefix{netip.MustParsePrefix("10.78.0.0/16")},
+		Config: map[string]any{"routing_mode": "split_gateway"},
+	}, nil); err != nil {
+		t.Fatalf("UpsertProfile wg-lab new routes: %v", err)
+	}
+	adapter.SyncProfileGenerations()
+	if adapter.ProfileGen("wg-lab") <= wgGenBefore {
+		t.Fatalf("wg-lab generation did not bump: before=%d after=%d", wgGenBefore, adapter.ProfileGen("wg-lab"))
+	}
+	if adapter.ProfileGen("corp-a") != genABefore {
+		t.Fatalf("corp-a generation unexpectedly bumped: before=%d after=%d", genABefore, adapter.ProfileGen("corp-a"))
+	}
+	if adapter.ProfileGen("corp-b") != genBBefore {
+		t.Fatalf("corp-b generation unexpectedly bumped: before=%d after=%d", genBBefore, adapter.ProfileGen("corp-b"))
+	}
+}
+
+func TestUserspaceCIDRConflictAndRejectionHonestActiveProfiles(t *testing.T) {
+	newFixture := func(t *testing.T) (*router.Router, *localRouterAdapter, *localGatewayHandler, func()) {
+		t.Helper()
+		stateDir := t.TempDir()
+		r, err := router.NewRouter(router.RouterOptions{StateDir: stateDir})
+		if err != nil {
+			t.Fatalf("NewRouter: %v", err)
+		}
+		drv := &testFakeDriver{
+			kind: "wireguard",
+			openFn: func(_ context.Context, spec driver.SessionSpec, _ driver.SecretMaterial, events driver.EventSink) (driver.Session, error) {
+				sess := &testFakeSession{id: "sess-" + spec.Meta.ID}
+				events.Emit(driver.SessionEvent{
+					ProfileID: spec.Meta.ID,
+					SessionID: sess.id,
+					AttemptID: spec.AttemptID,
+					State:     driver.StateConnected,
+					At:        time.Now(),
+				})
+				return sess, nil
+			},
+		}
+		if err := r.RegisterDriver(drv); err != nil {
+			_ = r.Close()
+			t.Fatalf("RegisterDriver: %v", err)
+		}
+		adapter := newLocalRouterAdapter(r)
+		mgr, err := localgw.NewManager(localgw.ManagerOptions{
+			Config: localgw.DefaultConfig(),
+			Router: adapter,
+			TUNOpener: func(context.Context, localgw.Config) (localgw.TUNHandle, error) {
+				return &testMockTUN{name: "sw-local0"}, nil
+			},
+			DNSAttacher: func(_ context.Context, _ string, _ netip.Addr, domains []string) (localgw.DNSHandle, error) {
+				return &testMockDNS{domains: append([]string(nil), domains...)}, nil
+			},
+		})
+		if err != nil {
+			_ = r.Close()
+			t.Fatalf("NewManager: %v", err)
+		}
+		lgw, err := newLocalGatewayHandler(mgr, r, adapter, stateDir, io.Discard)
+		if err != nil {
+			_ = mgr.Close()
+			_ = r.Close()
+			t.Fatalf("newLocalGatewayHandler: %v", err)
+		}
+		cleanup := func() {
+			_ = mgr.Close()
+			_ = r.Close()
+		}
+		return r, adapter, lgw, cleanup
+	}
+
+	t.Run("exact-prefix tie-break excludes losing routes-only profile", func(t *testing.T) {
+		ctx := context.Background()
+		r, adapter, lgw, cleanup := newFixture(t)
+		defer cleanup()
+
+		sharedPrefix := netip.MustParsePrefix("10.77.0.0/16")
+		for _, p := range []driver.ProfileMeta{
+			{
+				ID:     "wg-low",
+				Driver: "wireguard",
+				Routes: []netip.Prefix{sharedPrefix},
+				Config: map[string]any{
+					"routing_mode":        "split_gateway",
+					metaKeyCompatPriority: 10,
+				},
+			},
+			{
+				ID:     "wg-high",
+				Driver: "wireguard",
+				Routes: []netip.Prefix{sharedPrefix},
+				Config: map[string]any{
+					"routing_mode":        "split_gateway",
+					metaKeyCompatPriority: 20,
+				},
+			},
+		} {
+			if _, err := r.UpsertProfile(p, nil); err != nil {
+				t.Fatalf("UpsertProfile(%s): %v", p.ID, err)
+			}
+			if _, err := r.Connect(ctx, p.ID, os.Geteuid(), driver.SecretMaterial{}); err != nil {
+				t.Fatalf("Connect(%s): %v", p.ID, err)
+			}
+		}
+
+		cidrRoutes := adapter.ListConnectedUserspaceCIDRs()
+		if len(cidrRoutes) != 1 || cidrRoutes[0].Prefix.String() != "10.77.0.0/16" || cidrRoutes[0].ProfileID != "wg-high" {
+			t.Fatalf("ListConnectedUserspaceCIDRs() = %+v, want single wg-high 10.77.0.0/16", cidrRoutes)
+		}
+		if got := adapter.ListConnectedProfileIDs(); !slices.Equal(got, []string{"wg-high"}) {
+			t.Fatalf("ListConnectedProfileIDs() = %v, want [wg-high]", got)
+		}
+
+		st := lgw.syncLocalGateway(ctx)
+		if st.Mode != localgw.ModeTUN || !st.Healthy {
+			t.Fatalf("status = %+v, want mode=%s healthy=true", st, localgw.ModeTUN)
+		}
+		if !slices.Equal(st.ActiveProfiles, []string{"wg-high"}) {
+			t.Fatalf("Status.ActiveProfiles = %v, want [wg-high]", st.ActiveProfiles)
+		}
+		if !slices.Equal(st.Routes, []string{"10.77.0.0/16"}) {
+			t.Fatalf("Status.Routes = %v, want [10.77.0.0/16]", st.Routes)
+		}
+		if len(st.RejectedRoutes) != 0 {
+			t.Fatalf("Status.RejectedRoutes = %v, want empty", st.RejectedRoutes)
+		}
+	})
+
+	t.Run("rejected-only routes profile is excluded from ActiveProfiles and degraded", func(t *testing.T) {
+		ctx := context.Background()
+		r, adapter, lgw, cleanup := newFixture(t)
+		defer cleanup()
+
+		p := driver.ProfileMeta{
+			ID:     "wg-rejected",
+			Driver: "wireguard",
+			Routes: []netip.Prefix{netip.MustParsePrefix("198.19.0.0/16")},
+			Config: map[string]any{"routing_mode": "split_gateway"},
+		}
+		if _, err := r.UpsertProfile(p, nil); err != nil {
+			t.Fatalf("UpsertProfile(%s): %v", p.ID, err)
+		}
+		if _, err := r.Connect(ctx, p.ID, os.Geteuid(), driver.SecretMaterial{}); err != nil {
+			t.Fatalf("Connect(%s): %v", p.ID, err)
+		}
+		if got := adapter.ListConnectedDomainProfileIDs(); len(got) != 0 {
+			t.Fatalf("ListConnectedDomainProfileIDs() = %v, want empty", got)
+		}
+
+		st := lgw.syncLocalGateway(ctx)
+		if len(st.ActiveProfiles) != 0 {
+			t.Fatalf("Status.ActiveProfiles = %v, want empty (wg-rejected must be excluded)", st.ActiveProfiles)
+		}
+		if !slices.Equal(st.RejectedRoutes, []string{"198.19.0.0/16"}) {
+			t.Fatalf("Status.RejectedRoutes = %v, want [198.19.0.0/16]", st.RejectedRoutes)
+		}
+		if st.DegradedReason == "" {
+			t.Fatalf("Status.DegradedReason is empty, want non-empty reason for rejected routes: %+v", st)
+		}
+	})
 }

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -66,6 +67,7 @@ type routingSignature struct {
 	Eligible   bool     `json:"eligible"`
 	Priority   int      `json:"priority"`
 	Domains    []string `json:"domains"`
+	Routes     []string `json:"routes"`
 	DNSServers []string `json:"dns_servers"`
 	AllowHosts []string `json:"allow_hosts"`
 }
@@ -136,12 +138,25 @@ func (a *localRouterAdapter) buildProfileSignature(
 
 	allowHosts := dedupNormalizedDomains(p.AllowHosts)
 
+	routeSet := make(map[string]struct{}, len(p.Routes))
+	for _, pfx := range p.Routes {
+		if pfx.IsValid() && pfx.Addr().Is4() {
+			routeSet[pfx.Masked().String()] = struct{}{}
+		}
+	}
+	routes := make([]string, 0, len(routeSet))
+	for s := range routeSet {
+		routes = append(routes, s)
+	}
+	slices.Sort(routes)
+
 	raw, err := json.Marshal(routingSignature{
 		State:      string(st),
 		Admitted:   profileAdmitted(p.Config, st),
 		Eligible:   isLocalLayer1Eligible(p),
 		Priority:   configInt(p.Config, metaKeyCompatPriority),
 		Domains:    domains,
+		Routes:     routes,
 		DNSServers: dnsList,
 		AllowHosts: allowHosts,
 	})
@@ -239,6 +254,30 @@ func isLocalLayer1Eligible(p driver.ProfileMeta) bool {
 	return true
 }
 
+// isUserspaceCIDRDriver reports whether driverName delegates Layer 1 CIDR
+// routing to localgw instead of installing kernel TUN routes itself.
+func isUserspaceCIDRDriver(driverName string) bool {
+	switch strings.ToLower(strings.TrimSpace(driverName)) {
+	case "wireguard", "openconnect", "proxy":
+		return true
+	default:
+		return false
+	}
+}
+
+func prefixListContainsIPv4(routes []netip.Prefix, ip netip.Addr) bool {
+	u := ip.Unmap()
+	if !u.Is4() {
+		return false
+	}
+	for _, pfx := range routes {
+		if pfx.IsValid() && pfx.Addr().Is4() && pfx.Masked().Contains(u) {
+			return true
+		}
+	}
+	return false
+}
+
 // RouteLocked matches host strictly against connected, admitted, Layer 1-eligible
 // profiles by longest domain suffix. It never falls back to a default profile.
 func (a *localRouterAdapter) RouteLocked(host string) (string, uint64, error) {
@@ -321,6 +360,33 @@ func (a *localRouterAdapter) DialHostViaLocked(
 		}
 		req.AllowDiagnosticAddrs = []netip.Addr{ip}
 		req.AllowCIDRs = []netip.Prefix{netip.PrefixFrom(ip, ip.BitLen())}
+	} else if dstIP, ipErr := netip.ParseAddr(strings.TrimSpace(host)); ipErr == nil && dstIP.Unmap().Is4() {
+		dstIP = dstIP.Unmap()
+		if !isUserspaceCIDRDriver(meta.Driver) {
+			return nil, driver.NewError(
+				driver.ReasonPolicyDenied,
+				fmt.Sprintf("raw IPv4 dial to %s is not permitted for driver %q on profile %q", dstIP, meta.Driver, profileID),
+				"dial by hostname or use a userspace CIDR tunnel driver",
+			)
+		}
+		targetIP, tErr := netip.ParseAddr(targetHost)
+		if tErr != nil || targetIP.Unmap() != dstIP {
+			return nil, driver.NewError(
+				driver.ReasonPolicyDenied,
+				fmt.Sprintf("dial target %q does not match requested IP %s on profile %q", targetHost, dstIP, profileID),
+				"retry with a matching destination address",
+			)
+		}
+		if !prefixListContainsIPv4(meta.Routes, dstIP) {
+			return nil, driver.NewError(
+				driver.ReasonPolicyDenied,
+				fmt.Sprintf("destination IP %s is outside configured routes on profile %q", dstIP, profileID),
+				"add the destination CIDR to profile routes to permit access",
+			)
+		}
+		// Leave req.AllowHosts unset so router.AuthorizeAndDial authorizes via the exact /32 CIDR.
+		req.Host = dstIP.String()
+		req.AllowCIDRs = []netip.Prefix{netip.PrefixFrom(dstIP, 32)}
 	} else {
 		qname := normalizeDomainSuffix(host)
 		if len(meta.AllowHosts) > 0 && !matchesAnyAllowHost(qname, meta.AllowHosts) {
@@ -439,9 +505,57 @@ func (a *localRouterAdapter) ListConnectedDomains() []string {
 	return out
 }
 
-// ListConnectedProfileIDs returns sorted IDs of connected, admitted, Layer 1-eligible
-// profiles that have at least one non-empty domain suffix.
-func (a *localRouterAdapter) ListConnectedProfileIDs() []string {
+// ListConnectedUserspaceCIDRs returns deterministically sorted masked IPv4 CIDR
+// routes owned by connected, admitted, Layer 1-eligible userspace tunnel profiles.
+// Exact prefix ties are broken with betterProfile (matching RouteLocked).
+func (a *localRouterAdapter) ListConnectedUserspaceCIDRs() []localgw.CIDRRoute {
+	profiles := a.router.ListProfiles()
+	owners := make(map[netip.Prefix]*driver.ProfileMeta)
+	for i := range profiles {
+		p := &profiles[i]
+		st, _ := a.router.ProfileState(p.ID)
+		if st != driver.StateConnected || !profileAdmitted(p.Config, st) || !isLocalLayer1Eligible(*p) {
+			continue
+		}
+		if !isUserspaceCIDRDriver(p.Driver) {
+			continue
+		}
+		for _, pfx := range p.Routes {
+			if !pfx.IsValid() || !pfx.Addr().Is4() {
+				continue
+			}
+			m := pfx.Masked()
+			prev, exists := owners[m]
+			if !exists || betterProfile(p, prev) {
+				owners[m] = p
+			}
+		}
+	}
+	if len(owners) == 0 {
+		return nil
+	}
+	a.mu.RLock()
+	out := make([]localgw.CIDRRoute, 0, len(owners))
+	for pfx, owner := range owners {
+		out = append(out, localgw.CIDRRoute{
+			Prefix:    pfx,
+			ProfileID: owner.ID,
+			PolicyGen: a.profileGenLocked(owner.ID),
+		})
+	}
+	a.mu.RUnlock()
+	slices.SortFunc(out, func(x, y localgw.CIDRRoute) int {
+		if c := cmp.Compare(x.Prefix.String(), y.Prefix.String()); c != 0 {
+			return c
+		}
+		return cmp.Compare(x.ProfileID, y.ProfileID)
+	})
+	return out
+}
+
+// ListConnectedDomainProfileIDs returns sorted IDs of connected, admitted,
+// Layer 1-eligible profiles that have at least one effective domain suffix.
+func (a *localRouterAdapter) ListConnectedDomainProfileIDs() []string {
 	profiles := a.router.ListProfiles()
 	var out []string
 	for _, p := range profiles {
@@ -457,13 +571,41 @@ func (a *localRouterAdapter) ListConnectedProfileIDs() []string {
 	return out
 }
 
+// ListConnectedProfileIDs returns sorted IDs of connected, admitted, Layer 1-eligible
+// profiles that own at least one effective domain suffix or at least one winning
+// userspace IPv4 CIDR route.
+func (a *localRouterAdapter) ListConnectedProfileIDs() []string {
+	domainProfiles := a.ListConnectedDomainProfileIDs()
+	cidrRoutes := a.ListConnectedUserspaceCIDRs()
+	if len(domainProfiles) == 0 && len(cidrRoutes) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(domainProfiles)+len(cidrRoutes))
+	out := make([]string, 0, len(domainProfiles)+len(cidrRoutes))
+	for _, id := range domainProfiles {
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+	}
+	for _, route := range cidrRoutes {
+		if _, dup := seen[route.ProfileID]; dup {
+			continue
+		}
+		seen[route.ProfileID] = struct{}{}
+		out = append(out, route.ProfileID)
+	}
+	slices.Sort(out)
+	return out
+}
+
 // ListConnectedMissingDNSProfileIDs returns sorted IDs of connected, admitted,
 // Layer 1-eligible profiles that have domains but lack any static or pushed
-// corporate IPv4 DNS server.
+// corporate IPv4 DNS server. Routes-only userspace profiles are never flagged.
 func (a *localRouterAdapter) ListConnectedMissingDNSProfileIDs() []string {
-	ids := a.ListConnectedProfileIDs()
 	var missing []string
-	for _, id := range ids {
+	for _, id := range a.ListConnectedDomainProfileIDs() {
 		if _, err := a.UpstreamDNSForProfile(id); err != nil {
 			missing = append(missing, id)
 		}
@@ -787,12 +929,16 @@ func (h *localGatewayHandler) syncLocalGateway(ctx context.Context) localgw.Stat
 func (h *localGatewayHandler) syncLocked(ctx context.Context) localgw.Status {
 	h.reconcilePending.Store(false)
 	h.adapter.SyncProfileGenerations()
+	domainProfiles := h.adapter.ListConnectedDomainProfileIDs()
+	cidrRoutes := h.adapter.ListConnectedUserspaceCIDRs()
 	activeProfiles := h.adapter.ListConnectedProfileIDs()
 	missingDNS := h.adapter.ListConnectedMissingDNSProfileIDs()
 	st := h.mgr.Sync(ctx, localgw.DesiredPolicy{
 		Revision:           h.desiredRev,
 		Domains:            h.adapter.ListConnectedDomains(),
 		DirectDomains:      h.directDomains,
+		Routes:             cidrRoutes,
+		DomainProfiles:     domainProfiles,
 		ActiveProfiles:     activeProfiles,
 		MissingDNSProfiles: missingDNS,
 	})

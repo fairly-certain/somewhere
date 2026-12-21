@@ -28,6 +28,7 @@ type DNSStats struct {
 	Queries            uint64
 	AQueries           uint64
 	AAAAQueries        uint64
+	AAAAFallbackHits   uint64
 	HTTPSQueries       uint64
 	SVCBQueries        uint64
 	DirectQueries      uint64
@@ -53,6 +54,7 @@ type DNSHandler struct {
 	queries            atomic.Uint64
 	aQueries           atomic.Uint64
 	aaaaQueries        atomic.Uint64
+	aaaaFallbackHits   atomic.Uint64
 	httpsQueries       atomic.Uint64
 	svcbQueries        atomic.Uint64
 	directQueries      atomic.Uint64
@@ -111,6 +113,7 @@ func (h *DNSHandler) Stats() DNSStats {
 		Queries:            h.queries.Load(),
 		AQueries:           h.aQueries.Load(),
 		AAAAQueries:        h.aaaaQueries.Load(),
+		AAAAFallbackHits:   h.aaaaFallbackHits.Load(),
 		HTTPSQueries:       h.httpsQueries.Load(),
 		SVCBQueries:        h.svcbQueries.Load(),
 		DirectQueries:      h.directQueries.Load(),
@@ -275,8 +278,38 @@ func (h *DNSHandler) handleAdmittedA(
 	if rcode != dnsmessage.RCodeSuccess {
 		return buildRCodeResponse(hdr.ID, hdr.RecursionDesired, q, rcode, true)
 	}
+	isAAAAFallback := false
 	if len(resolvedIPs) == 0 {
-		return buildEmptyNoError(hdr, q)
+		// No valid IPv4 answers: probe upstream AAAA so AAAA-only corporate
+		// hosts remain reachable over a synthetic IPv4 bridge.
+		aaaaQ := dnsmessage.Question{
+			Name:  q.Name,
+			Type:  dnsmessage.TypeAAAA,
+			Class: dnsmessage.ClassINET,
+		}
+		aaaaQueryBytes, buildErr := buildSingleQuery(hdr.ID, aaaaQ)
+		if buildErr != nil {
+			h.servFail.Add(1)
+			h.setLastError(fmt.Sprintf("build upstream AAAA fallback query for %q failed: %v", qname, buildErr))
+			return buildRCodeResponse(hdr.ID, hdr.RecursionDesired, q, dnsmessage.RCodeServerFailure, true)
+		}
+		aaaaRespBytes, aaaaErr := h.forwardUpstream(ctx, profileID, policyGen, upstream, aaaaQueryBytes)
+		if aaaaErr != nil {
+			h.servFail.Add(1)
+			h.setLastError(fmt.Sprintf("upstream DNS AAAA fallback %s for profile %q failed: %v", upstream, profileID, aaaaErr))
+			return buildRCodeResponse(hdr.ID, hdr.RecursionDesired, q, dnsmessage.RCodeServerFailure, true)
+		}
+		aaaaRcode, resolvedIPv6s, aaaaParseErr := extractAAAARecords(aaaaRespBytes)
+		if aaaaParseErr != nil {
+			h.servFail.Add(1)
+			h.setLastError(fmt.Sprintf("parse upstream DNS AAAA fallback %s for profile %q failed: %v", upstream, profileID, aaaaParseErr))
+			return buildRCodeResponse(hdr.ID, hdr.RecursionDesired, q, dnsmessage.RCodeServerFailure, true)
+		}
+		if aaaaRcode != dnsmessage.RCodeSuccess || len(resolvedIPv6s) == 0 {
+			return buildEmptyNoError(hdr, q)
+		}
+		resolvedIPs = resolvedIPv6s
+		isAAAAFallback = true
 	}
 
 	// Revalidate route owner and policy generation after upstream I/O so an
@@ -292,6 +325,9 @@ func (h *DNSHandler) handleAdmittedA(
 		h.servFail.Add(1)
 		h.setLastError(err.Error())
 		return buildRCodeResponse(hdr.ID, hdr.RecursionDesired, q, dnsmessage.RCodeServerFailure, true)
+	}
+	if isAAAAFallback {
+		h.aaaaFallbackHits.Add(1)
 	}
 
 	b := newSuccessResponseBuilder(hdr, q)
@@ -454,7 +490,46 @@ func extractARecords(raw []byte) (dnsmessage.RCode, []netip.Addr, error) {
 			if err != nil {
 				return dnsmessage.RCodeServerFailure, nil, err
 			}
-			addrs = append(addrs, netip.AddrFrom4(res.A))
+			addr := netip.AddrFrom4(res.A)
+			if isSafeTargetIP(addr) {
+				addrs = append(addrs, addr)
+			}
+			continue
+		}
+		if err := p.SkipAnswer(); err != nil {
+			return dnsmessage.RCodeServerFailure, nil, err
+		}
+	}
+	return hdr.RCode, addrs, nil
+}
+
+func extractAAAARecords(raw []byte) (dnsmessage.RCode, []netip.Addr, error) {
+	var p dnsmessage.Parser
+	hdr, err := p.Start(raw)
+	if err != nil {
+		return dnsmessage.RCodeServerFailure, nil, err
+	}
+	if err := p.SkipAllQuestions(); err != nil {
+		return dnsmessage.RCodeServerFailure, nil, err
+	}
+	var addrs []netip.Addr
+	for {
+		ah, err := p.AnswerHeader()
+		if errors.Is(err, dnsmessage.ErrSectionDone) {
+			break
+		}
+		if err != nil {
+			return dnsmessage.RCodeServerFailure, nil, err
+		}
+		if ah.Type == dnsmessage.TypeAAAA && ah.Class == dnsmessage.ClassINET {
+			res, err := p.AAAAResource()
+			if err != nil {
+				return dnsmessage.RCodeServerFailure, nil, err
+			}
+			addr := netip.AddrFrom16(res.AAAA).Unmap()
+			if addr.Is6() && isSafeTargetIP(addr) {
+				addrs = append(addrs, addr)
+			}
 			continue
 		}
 		if err := p.SkipAnswer(); err != nil {

@@ -50,8 +50,34 @@ type GatewayStats struct {
 	TCPDialErrors       uint64
 	TCPDNSSessions      uint64
 	UDPDNSQueries       uint64
+	UDPForwarded        uint64
+	UDPRejected         uint64
+	UDPStaleRejected    uint64
+	UDPDialErrors       uint64
+	ICMPEchoReplies     uint64
+	ICMPEchoDropped     uint64
 	QUICDropped         uint64
 	DNS                 DNSStats
+}
+
+type profileGenProvider interface {
+	ProfileGen(profileID string) uint64
+}
+
+type resolvedDest struct {
+	ownerProfile string
+	policyGen    uint64
+	dialHost     string
+	targetHost   string
+	isCIDR       bool
+	cidrRoute    CIDRRoute
+}
+
+type udpSession struct {
+	dstIP     netip.Addr
+	dest      resolvedDest
+	cancel    context.CancelFunc
+	staleOnce *sync.Once
 }
 
 // Gateway owns the gVisor userspace stack, AddressBook, DNSHandler, and strict
@@ -66,6 +92,13 @@ type Gateway struct {
 	hostIP4 tcpip.Address
 	dnsIP4  tcpip.Address
 
+	cidrMu     sync.RWMutex
+	cidrRoutes []CIDRRoute
+
+	udpSessMu   sync.Mutex
+	udpSess     map[*udpSession]struct{}
+	udpInFlight atomic.Int64
+
 	inboundAccepted     atomic.Uint64
 	droppedSourceIP     atomic.Uint64
 	droppedNonIPv4      atomic.Uint64
@@ -78,6 +111,12 @@ type Gateway struct {
 	tcpDialErrors       atomic.Uint64
 	tcpDNSSessions      atomic.Uint64
 	udpDNSQueries       atomic.Uint64
+	udpForwarded        atomic.Uint64
+	udpRejected         atomic.Uint64
+	udpStaleRejected    atomic.Uint64
+	udpDialErrors       atomic.Uint64
+	icmpEchoReplies     atomic.Uint64
+	icmpEchoDropped     atomic.Uint64
 	quicDropped         atomic.Uint64
 
 	baseCtx   context.Context
@@ -144,6 +183,7 @@ func NewGatewayWithBook(cfg Config, router LocalRouter, direct DirectResolver, b
 		ep:      ep,
 		hostIP4: tcpip.AddrFrom4(cfg.HostIP.As4()),
 		dnsIP4:  tcpip.AddrFrom4(cfg.DNSIP.As4()),
+		udpSess: make(map[*udpSession]struct{}),
 		baseCtx: baseCtx,
 		cancel:  cancel,
 	}
@@ -188,6 +228,12 @@ func (g *Gateway) Stats() GatewayStats {
 		TCPDialErrors:       g.tcpDialErrors.Load(),
 		TCPDNSSessions:      g.tcpDNSSessions.Load(),
 		UDPDNSQueries:       g.udpDNSQueries.Load(),
+		UDPForwarded:        g.udpForwarded.Load(),
+		UDPRejected:         g.udpRejected.Load(),
+		UDPStaleRejected:    g.udpStaleRejected.Load(),
+		UDPDialErrors:       g.udpDialErrors.Load(),
+		ICMPEchoReplies:     g.icmpEchoReplies.Load(),
+		ICMPEchoDropped:     g.icmpEchoDropped.Load(),
 		QUICDropped:         g.quicDropped.Load(),
 		DNS:                 g.dns.Stats(),
 	}
@@ -217,6 +263,9 @@ func (g *Gateway) InjectInbound(raw []byte) bool {
 	if src != g.cfg.HostIP {
 		g.droppedSourceIP.Add(1)
 		return false
+	}
+	if raw[9] == uint8(header.ICMPv4ProtocolNumber) && g.handleICMPInbound(raw, ihl) {
+		return true
 	}
 	pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
 		Payload: buffer.MakeWithData(raw),
@@ -351,39 +400,28 @@ func (g *Gateway) handleTCP(r *tcp.ForwarderRequest) {
 	}
 
 	dstIP, ok := netip.AddrFromSlice(id.LocalAddress.AsSlice())
-	if !ok || !dstIP.Is4() {
+	if !ok || !dstIP.Is4() || g.router == nil {
 		g.tcpRejectedRST.Add(1)
 		r.Complete(true)
 		return
 	}
 
-	entry, found := g.book.Lookup(dstIP)
-	if !found || g.router == nil {
+	dest, stale, matched := g.resolveDestinationInfo(dstIP)
+	if !matched {
+		if stale {
+			g.tcpStaleRejected.Add(1)
+		}
 		g.tcpRejectedRST.Add(1)
 		r.Complete(true)
 		return
 	}
 
-	// Enforce owner + policy generation lock against the live router state before dialing.
-	curProfile, curGen, err := g.router.RouteLocked(entry.Hostname)
-	if err != nil || curProfile != entry.OwnerProfileID || curGen != entry.PolicyGen {
-		g.book.Delete(dstIP)
-		g.tcpStaleRejected.Add(1)
-		g.tcpRejectedRST.Add(1)
-		r.Complete(true)
-		return
-	}
-
-	targetHost := entry.Hostname
-	if len(entry.ResolvedIPs) > 0 {
-		targetHost = entry.ResolvedIPs[0].String()
-	}
-	targetAddr := net.JoinHostPort(targetHost, strconv.Itoa(int(id.LocalPort)))
+	targetAddr := net.JoinHostPort(dest.targetHost, strconv.Itoa(int(id.LocalPort)))
 
 	// Dial-before-accept: connect upstream BEFORE creating the gVisor TCP endpoint
 	// so unreachable backends emit an immediate TCP RST.
 	dialCtx, cancel := context.WithTimeout(g.baseCtx, tcpDialTimeout)
-	backend, err := g.router.DialHostViaLocked(dialCtx, entry.OwnerProfileID, entry.PolicyGen, entry.Hostname, "tcp", targetAddr)
+	backend, err := g.router.DialHostViaLocked(dialCtx, dest.ownerProfile, dest.policyGen, dest.dialHost, "tcp", targetAddr)
 	cancel()
 	if err != nil {
 		g.tcpDialErrors.Add(1)
@@ -437,6 +475,79 @@ func (g *Gateway) handleTCPDNS(r *tcp.ForwarderRequest) {
 	}
 }
 
+func (g *Gateway) isCIDRRouteLive(dstIP netip.Addr, route CIDRRoute) bool {
+	if g.router == nil {
+		return false
+	}
+	cur, ok := g.LookupCIDR(dstIP)
+	if !ok || cur.ProfileID != route.ProfileID || cur.PolicyGen != route.PolicyGen {
+		return false
+	}
+	if checker, ok := g.router.(profileGenProvider); ok {
+		if checker.ProfileGen(route.ProfileID) != route.PolicyGen {
+			return false
+		}
+	}
+	return true
+}
+
+func (g *Gateway) isResolvedDestLive(dstIP netip.Addr, dest resolvedDest) bool {
+	if g.router == nil {
+		return false
+	}
+	if dest.isCIDR {
+		return g.isCIDRRouteLive(dstIP, dest.cidrRoute)
+	}
+	entry, found := g.book.Lookup(dstIP)
+	if !found || entry.Hostname != dest.dialHost || entry.OwnerProfileID != dest.ownerProfile || entry.PolicyGen != dest.policyGen {
+		return false
+	}
+	if g.dns != nil && g.dns.isDirectDomain(entry.Hostname) {
+		return false
+	}
+	curProfile, curGen, err := g.router.RouteLocked(entry.Hostname)
+	return err == nil && curProfile == dest.ownerProfile && curGen == dest.policyGen
+}
+
+func (g *Gateway) resolveDestinationInfo(dstIP netip.Addr) (dest resolvedDest, stale, matched bool) {
+	if entry, found := g.book.Lookup(dstIP); found {
+		if g.dns != nil && g.dns.isDirectDomain(entry.Hostname) {
+			g.book.Delete(dstIP)
+			return resolvedDest{}, true, false
+		}
+		curProfile, curGen, err := g.router.RouteLocked(entry.Hostname)
+		if err != nil || curProfile != entry.OwnerProfileID || curGen != entry.PolicyGen {
+			g.book.Delete(dstIP)
+			return resolvedDest{}, true, false
+		}
+		target := entry.Hostname
+		if len(entry.ResolvedIPs) > 0 {
+			target = entry.ResolvedIPs[0].String()
+		}
+		return resolvedDest{
+			ownerProfile: entry.OwnerProfileID,
+			policyGen:    entry.PolicyGen,
+			dialHost:     entry.Hostname,
+			targetHost:   target,
+		}, false, true
+	}
+	if route, ok := g.LookupCIDR(dstIP); ok {
+		if !g.isCIDRRouteLive(dstIP, route) {
+			return resolvedDest{}, true, false
+		}
+		ipStr := dstIP.String()
+		return resolvedDest{
+			ownerProfile: route.ProfileID,
+			policyGen:    route.PolicyGen,
+			dialHost:     ipStr,
+			targetHost:   ipStr,
+			isCIDR:       true,
+			cidrRoute:    route,
+		}, false, true
+	}
+	return resolvedDest{}, false, false
+}
+
 func (g *Gateway) handleUDP(r *udp.ForwarderRequest) bool {
 	id := r.ID()
 
@@ -453,7 +564,7 @@ func (g *Gateway) handleUDP(r *udp.ForwarderRequest) bool {
 	}
 
 	if id.LocalAddress != g.dnsIP4 || id.LocalPort != 53 {
-		return false
+		return g.handleUDPForward(r)
 	}
 
 	var wq waiter.Queue

@@ -35,6 +35,12 @@ type dnsExitNotifier interface {
 	SetOnExit(func(error))
 }
 
+// tunRouteUpdater is optionally implemented by OS TUN handles that manage
+// vetted userspace-tunnel CIDR routes alongside the supernet route.
+type tunRouteUpdater interface {
+	UpdateRoutes(ctx context.Context, prefixes []netip.Prefix, forceReapply bool) error
+}
+
 // TUNOpener opens and configures the OS TUN interface.
 type TUNOpener func(ctx context.Context, cfg Config) (TUNHandle, error)
 
@@ -51,6 +57,7 @@ type Manager struct {
 	disableOS      bool
 	openTUN        TUNOpener
 	attachDNS      DNSAttacher
+	localSubnets   func(excludeIfName string) []netip.Prefix
 
 	mu                 sync.Mutex
 	gw                 *Gateway
@@ -61,6 +68,11 @@ type Manager struct {
 	onPumpHandled      func()
 	domains            []string
 	directDomains      []string
+	rawCIDRRoutes      []CIDRRoute
+	rawDomainProfiles  []string
+	rawActiveProfiles  []string
+	cidrRoutes         []CIDRRoute
+	rejectedRoutes     []string
 	activeProfiles     []string
 	missingDNSProfiles []string
 	policyRevision     uint64
@@ -144,11 +156,18 @@ func (m *Manager) Sync(ctx context.Context, policy DesiredPolicy) Status {
 
 	effective := m.effectiveProxyDomainsLocked(policy.Domains, direct)
 	m.domains = effective
-	m.activeProfiles = dedupSortedStrings(policy.ActiveProfiles)
+	m.rawCIDRRoutes = append([]CIDRRoute(nil), policy.Routes...)
+	m.rawDomainProfiles = dedupSortedStrings(policy.DomainProfiles)
+	m.rawActiveProfiles = dedupSortedStrings(policy.ActiveProfiles)
+	vettedRoutes, rejectedRoutes := vetAndSortCIDRRoutes(m.rawCIDRRoutes, m.localSubnetsLocked())
+	m.cidrRoutes = vettedRoutes
+	m.rejectedRoutes = rejectedRoutes
+	m.activeProfiles = computeActiveProfiles(m.rawDomainProfiles, m.rawActiveProfiles, m.rawCIDRRoutes, vettedRoutes)
 	m.missingDNSProfiles = dedupSortedStrings(policy.MissingDNSProfiles)
 
 	if m.gw != nil {
 		m.gw.DNS().SetDirectDomains(direct)
+		m.gw.SetCIDRRoutes(vettedRoutes)
 		m.pruneStaleMappingsLocked()
 	}
 
@@ -162,23 +181,28 @@ func (m *Manager) Sync(ctx context.Context, policy DesiredPolicy) Status {
 		case m.allActiveProfilesMissingDNSLocked() && len(effective) > 0:
 			m.mode = ModeDegraded
 			m.degradedReason = missingDNSDegradedReason(m.missingDNSProfiles)
+		case len(effective) == 0 && len(vettedRoutes) == 0 && len(m.rejectedRoutes) > 0:
+			m.degradedReason = allRoutesRejectedReason(m.rejectedRoutes)
 		case m.degradedReason == "":
 			m.degradedReason = "local TUN/DNS attachment disabled (unprivileged or proxy-only mode)"
 		}
 		return m.statusLocked()
 	}
 
-	// Empty proxy domain set: tear down TUN/route/rule and OS DNS cleanly.
-	if len(effective) == 0 {
+	// Empty proxy domain and route sets: tear down TUN/route/rule and OS DNS cleanly.
+	if len(effective) == 0 && len(vettedRoutes) == 0 {
 		m.teardownAllLocked()
 		m.mode = ModeInactive
 		m.healthy = false
 		m.activeProfiles = nil
 		m.missingDNSProfiles = nil
 		m.lastError = ""
-		if m.recoveryState == RecoveryCaptivePortal {
+		switch {
+		case m.recoveryState == RecoveryCaptivePortal:
 			m.degradedReason = m.lastRecoveryReason
-		} else {
+		case len(m.rejectedRoutes) > 0:
+			m.degradedReason = allRoutesRejectedReason(m.rejectedRoutes)
+		default:
 			m.degradedReason = ""
 		}
 		return m.statusLocked()
@@ -197,20 +221,35 @@ func (m *Manager) Sync(ctx context.Context, policy DesiredPolicy) Status {
 		return m.statusLocked()
 	}
 	m.gw.DNS().SetDirectDomains(direct)
+	m.gw.SetCIDRRoutes(vettedRoutes)
 
-	if err := m.syncOSDNSLocked(ctx, effective); err != nil {
-		if errors.Is(err, ErrUnsupportedResolver) {
-			// Clean up the TUN when the host resolver cannot attach per-link domains.
-			m.teardownAllLocked()
-			m.mode = ModeProxyOnly
-		} else {
-			m.mode = ModeDegraded
-		}
+	if err := m.syncTUNRoutesLocked(ctx, vettedRoutes, false); err != nil {
+		m.mode = ModeDegraded
 		m.healthy = false
 		m.degradedReason = err.Error()
 		m.lastError = err.Error()
 		m.applyCaptivePortalGuardLocked()
 		return m.statusLocked()
+	}
+
+	if len(effective) > 0 {
+		if err := m.syncOSDNSLocked(ctx, effective); err != nil {
+			if errors.Is(err, ErrUnsupportedResolver) {
+				// Clean up the TUN when the host resolver cannot attach per-link domains.
+				m.teardownAllLocked()
+				m.mode = ModeProxyOnly
+			} else {
+				m.mode = ModeDegraded
+			}
+			m.healthy = false
+			m.degradedReason = err.Error()
+			m.lastError = err.Error()
+			m.applyCaptivePortalGuardLocked()
+			return m.statusLocked()
+		}
+	} else {
+		// Routes-only mode: keep TUN and CIDR routes attached with OS Split DNS detached.
+		m.detachDNSLocked()
 	}
 
 	m.applyHealthStatusLocked(m.probeHealthLocked(ctx))
@@ -263,7 +302,32 @@ func (m *Manager) HandleNetworkChange(ctx context.Context, _ string) Status {
 	if m.book != nil {
 		m.book.Clear()
 	}
-	if m.disableOS || len(m.domains) == 0 {
+	// Re-vet submitted CIDR routes against the fresh host interface subnets so
+	// roaming onto a colliding LAN drops conflicting VPN CIDRs immediately.
+	vettedRoutes, rejectedRoutes := vetAndSortCIDRRoutes(m.rawCIDRRoutes, m.localSubnetsLocked())
+	m.cidrRoutes = vettedRoutes
+	m.rejectedRoutes = rejectedRoutes
+	m.activeProfiles = computeActiveProfiles(m.rawDomainProfiles, m.rawActiveProfiles, m.rawCIDRRoutes, vettedRoutes)
+	if m.gw != nil {
+		m.gw.SetCIDRRoutes(m.cidrRoutes)
+		m.gw.RevokeStaleUDPSessions()
+	}
+	if m.disableOS {
+		m.applyCaptivePortalGuardLocked()
+		return m.statusLocked()
+	}
+	if len(m.domains) == 0 && len(m.cidrRoutes) == 0 {
+		m.teardownAllLocked()
+		m.mode = ModeInactive
+		m.healthy = false
+		m.activeProfiles = nil
+		m.missingDNSProfiles = nil
+		m.lastError = ""
+		if len(m.rejectedRoutes) > 0 {
+			m.degradedReason = allRoutesRejectedReason(m.rejectedRoutes)
+		} else {
+			m.degradedReason = ""
+		}
 		m.applyCaptivePortalGuardLocked()
 		return m.statusLocked()
 	}
@@ -279,18 +343,31 @@ func (m *Manager) HandleNetworkChange(ctx context.Context, _ string) Status {
 		m.applyCaptivePortalGuardLocked()
 		return m.statusLocked()
 	}
-	if err := m.syncOSDNSLocked(ctx, m.domains); err != nil {
-		if errors.Is(err, ErrUnsupportedResolver) {
-			m.teardownAllLocked()
-			m.mode = ModeProxyOnly
-		} else {
-			m.mode = ModeDegraded
-		}
+	m.gw.SetCIDRRoutes(m.cidrRoutes)
+	if err := m.syncTUNRoutesLocked(ctx, m.cidrRoutes, true); err != nil {
+		m.mode = ModeDegraded
 		m.healthy = false
 		m.degradedReason = err.Error()
 		m.lastError = err.Error()
 		m.applyCaptivePortalGuardLocked()
 		return m.statusLocked()
+	}
+	if len(m.domains) > 0 {
+		if err := m.syncOSDNSLocked(ctx, m.domains); err != nil {
+			if errors.Is(err, ErrUnsupportedResolver) {
+				m.teardownAllLocked()
+				m.mode = ModeProxyOnly
+			} else {
+				m.mode = ModeDegraded
+			}
+			m.healthy = false
+			m.degradedReason = err.Error()
+			m.lastError = err.Error()
+			m.applyCaptivePortalGuardLocked()
+			return m.statusLocked()
+		}
+	} else {
+		m.detachDNSLocked()
 	}
 	m.applyHealthStatusLocked(m.probeHealthLocked(ctx))
 	return m.statusLocked()
@@ -411,7 +488,7 @@ func (m *Manager) probeHealthLocked(ctx context.Context) error {
 	}
 
 	// When a real TUN is attached, the live UDP probe to 198.19.252.2:53 is authoritative.
-	if m.tunDev != nil && m.tunDev.Device() != nil && m.dnsAtt != nil {
+	if m.tunDev != nil && m.tunDev.Device() != nil {
 		const probeTXID uint16 = 0x51a7
 		probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 		defer cancel()
@@ -534,6 +611,69 @@ func (m *Manager) handlePumpFailure(done chan struct{}, pumpErr error) {
 	}
 }
 
+func (m *Manager) localSubnetsLocked() []netip.Prefix {
+	if m.localSubnets != nil {
+		return m.localSubnets(m.cfg.TunName)
+	}
+	return localInterfaceSubnets(m.cfg.TunName)
+}
+
+func allRoutesRejectedReason(rejected []string) string {
+	return fmt.Sprintf("all configured CIDR routes were rejected: %s", strings.Join(rejected, ", "))
+}
+
+func computeActiveProfiles(domainProfiles, activeProfiles []string, rawRoutes, vettedRoutes []CIDRRoute) []string {
+	if len(domainProfiles) == 0 && len(rawRoutes) == 0 {
+		return dedupSortedStrings(activeProfiles)
+	}
+	active := make(map[string]struct{})
+	if len(domainProfiles) > 0 {
+		for _, p := range domainProfiles {
+			if s := strings.TrimSpace(p); s != "" {
+				active[s] = struct{}{}
+			}
+		}
+	} else {
+		submittedRouteProfiles := make(map[string]struct{}, len(rawRoutes))
+		for _, r := range rawRoutes {
+			if s := strings.TrimSpace(r.ProfileID); s != "" {
+				submittedRouteProfiles[s] = struct{}{}
+			}
+		}
+		for _, p := range activeProfiles {
+			s := strings.TrimSpace(p)
+			if s == "" {
+				continue
+			}
+			if _, isRouteCandidate := submittedRouteProfiles[s]; !isRouteCandidate {
+				active[s] = struct{}{}
+			}
+		}
+	}
+	for _, r := range vettedRoutes {
+		if s := strings.TrimSpace(r.ProfileID); s != "" {
+			active[s] = struct{}{}
+		}
+	}
+	if len(active) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(active))
+	for p := range active {
+		out = append(out, p)
+	}
+	slices.Sort(out)
+	return out
+}
+
+func (m *Manager) syncTUNRoutesLocked(ctx context.Context, routes []CIDRRoute, forceReapply bool) error {
+	updater, ok := m.tunDev.(tunRouteUpdater)
+	if !ok {
+		return nil
+	}
+	return updater.UpdateRoutes(ctx, cidrRoutePrefixes(routes), forceReapply)
+}
+
 func (m *Manager) detachDNSLocked() {
 	if m.dnsAtt != nil {
 		_ = m.dnsAtt.Close()
@@ -601,10 +741,15 @@ func (m *Manager) pruneStaleMappingsLocked() {
 	if m.gw == nil || m.router == nil {
 		return
 	}
+	dns := m.gw.DNS()
 	m.gw.AddressBook().Prune(func(entry Entry) bool {
+		if dns != nil && dns.isDirectDomain(entry.Hostname) {
+			return false
+		}
 		curProfile, curGen, err := m.router.RouteLocked(entry.Hostname)
 		return err == nil && curProfile == entry.OwnerProfileID && curGen == entry.PolicyGen
 	})
+	m.gw.RevokeStaleUDPSessions()
 }
 
 func (m *Manager) statusLocked() Status {
@@ -627,6 +772,9 @@ func (m *Manager) statusLocked() Status {
 		TunName:            tunName,
 		Domains:            append([]string(nil), m.domains...),
 		DirectDomains:      append([]string(nil), m.directDomains...),
+		Routes:             cidrRouteStrings(m.cidrRoutes),
+		RouteOwners:        cidrRouteOwners(m.cidrRoutes),
+		RejectedRoutes:     append([]string(nil), m.rejectedRoutes...),
 		ActiveProfiles:     append([]string(nil), m.activeProfiles...),
 		MissingDNSProfiles: append([]string(nil), m.missingDNSProfiles...),
 		PolicyRevision:     m.policyRevision,

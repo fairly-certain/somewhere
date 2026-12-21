@@ -17,6 +17,12 @@ const (
 	defaultAddressCooldown = 2 * time.Duration(DefaultDNSTTL) * time.Second
 )
 
+var (
+	rfc2544Prefix       = netip.MustParsePrefix("198.18.0.0/15")
+	tailscaleIPv6Prefix = netip.MustParsePrefix("fd7a:115c:a1e0::/48")
+	magicDNSIP          = netip.MustParseAddr("100.100.100.100")
+)
+
 // ErrAddressPoolExhausted is returned when all synthetic IPs in slices 0..62 are in use.
 var ErrAddressPoolExhausted = errors.New("localgw synthetic address pool exhausted (slices 0..62)")
 
@@ -79,7 +85,7 @@ func (b *AddressBook) Allocate(hostname, ownerProfileID string, policyGen uint64
 		return netip.Addr{}, errors.New("hostname must not be empty")
 	}
 
-	resolvedCopy := cloneIPv4Slice(resolvedIPs)
+	resolvedCopy := cloneTargetIPSlice(resolvedIPs)
 
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -125,7 +131,7 @@ func (b *AddressBook) Lookup(ip netip.Addr) (Entry, bool) {
 	if !ok {
 		return Entry{}, false
 	}
-	entry.ResolvedIPs = cloneIPv4Slice(entry.ResolvedIPs)
+	entry.ResolvedIPs = cloneTargetIPSlice(entry.ResolvedIPs)
 	return entry, true
 }
 
@@ -219,14 +225,31 @@ func (b *AddressBook) nextFreeIPLocked() (netip.Addr, error) {
 	return netip.Addr{}, ErrAddressPoolExhausted
 }
 
-func cloneIPv4Slice(in []netip.Addr) []netip.Addr {
+func isSafeTargetIP(a netip.Addr) bool {
+	u := a.Unmap()
+	if !u.IsValid() {
+		return false
+	}
+	if u.IsUnspecified() || u.IsLoopback() || u.IsLinkLocalUnicast() || u.IsLinkLocalMulticast() || u.IsMulticast() {
+		return false
+	}
+	if u.Is4() {
+		return !rfc2544Prefix.Contains(u) && u != magicDNSIP
+	}
+	if u.Is6() {
+		return !tailscaleIPv6Prefix.Contains(u)
+	}
+	return false
+}
+
+func cloneTargetIPSlice(in []netip.Addr) []netip.Addr {
 	if len(in) == 0 {
 		return nil
 	}
 	out := make([]netip.Addr, 0, len(in))
 	for _, a := range in {
 		u := a.Unmap()
-		if u.Is4() {
+		if isSafeTargetIP(u) {
 			out = append(out, u)
 		}
 	}

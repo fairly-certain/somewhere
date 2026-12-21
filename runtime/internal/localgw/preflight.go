@@ -3,8 +3,40 @@ package localgw
 import (
 	"fmt"
 	"net/netip"
+	"slices"
 	"strings"
 )
+
+func isRouteAbsentError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "no such process") ||
+		strings.Contains(msg, "not in table") ||
+		strings.Contains(msg, "cannot find")
+}
+
+func sortedPrefixes(in map[netip.Prefix]struct{}) []netip.Prefix {
+	out := make([]netip.Prefix, 0, len(in))
+	for p := range in {
+		out = append(out, p)
+	}
+	slices.SortFunc(out, func(a, b netip.Prefix) int {
+		if c := a.Addr().Compare(b.Addr()); c != 0 {
+			return c
+		}
+		switch {
+		case a.Bits() < b.Bits():
+			return -1
+		case a.Bits() > b.Bits():
+			return 1
+		default:
+			return 0
+		}
+	})
+	return out
+}
 
 type routeEntry struct {
 	prefix netip.Prefix
