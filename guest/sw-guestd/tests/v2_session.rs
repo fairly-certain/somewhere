@@ -393,24 +393,33 @@ fn a_timed_out_call_is_cancelled_in_the_worker() {
     assert!(checked.ok, "the cancelled step kept running: {checked:?}");
 }
 
-/// Waits, within the socket's read timeout, until `stream` has a byte to read, and reads none.
+/// Waits, within the socket's read timeout, until `stream` has a byte to read, and reads
+/// none; `Ok(false)` is a stream the agent closed.
 #[expect(
     unsafe_code,
     reason = "test: std's UnixStream::peek is unstable; recv with MSG_PEEK through libc"
 )]
-fn peek(stream: &UnixStream) -> bool {
+fn peek(stream: &UnixStream) -> std::io::Result<bool> {
     use std::os::fd::AsRawFd;
     let mut byte = 0u8;
-    // SAFETY: the pointer and length describe one live byte, and the socket outlives the call.
-    let n = unsafe {
-        libc::recv(
-            stream.as_raw_fd(),
-            (&mut byte as *mut u8).cast(),
-            1,
-            libc::MSG_PEEK,
-        )
-    };
-    n == 1
+    loop {
+        // SAFETY: the pointer and length describe one live byte, and the socket outlives the call.
+        let n = unsafe {
+            libc::recv(
+                stream.as_raw_fd(),
+                (&mut byte as *mut u8).cast(),
+                1,
+                libc::MSG_PEEK,
+            )
+        };
+        if n >= 0 {
+            return Ok(n == 1);
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
 }
 
 /// A v2 session opened by hand, for a client that misbehaves.
@@ -462,7 +471,11 @@ fn a_client_that_stops_reading_does_not_hold_up_other_sessions() {
         v2::write_message(&mut stalled, stream, CALL, &call).unwrap();
     }
     // Once its replies have started to arrive, the relay is writing megabytes it will not take.
-    assert!(peek(&stalled), "no reply reached the stalled client");
+    let reached = peek(&stalled);
+    assert!(
+        matches!(reached, Ok(true)),
+        "no reply reached the stalled client: {reached:?}"
+    );
     // The other session shares the user's worker and its relay, and still gets every reply.
     let client =
         MuxClient::connect_unix(&agent.socket, &user, "", Duration::from_secs(10)).unwrap();
