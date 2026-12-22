@@ -2,19 +2,104 @@
 //! [`crate::failover`].
 
 use std::io;
+use std::ops::Deref;
+use std::path::PathBuf;
 use std::str::FromStr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use sw_client_core::Core;
 use sw_client_core::seat_auth::RelayDescriptor;
 use sw_client_core::transport::{ClientStream, StreamConnector};
+use sw_client_core::{Core, CoreConfig, default_config};
 
+use crate::config::RemoteError;
 use crate::direct::{DirectHttpsConfig, DirectHttpsConnector};
 use crate::endpoint::IrohClientBridge;
 use crate::ffi::{RelayDescriptorFfi, RemoteFfiError, RemoteSomewhereController};
 use crate::hosts::SavedHost;
 use crate::{EndpointAddr, EndpointId};
+
+static CORE_STORE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Removes an ephemeral controller SQLite store and its sidecars on drop.
+struct TempStoreGuard {
+    path: PathBuf,
+}
+
+impl Drop for TempStoreGuard {
+    fn drop(&mut self) {
+        let base = self.path.as_os_str();
+        for suffix in ["", "-wal", "-shm", "-journal", ".lock"] {
+            let mut name = base.to_os_string();
+            name.push(suffix);
+            let _ = std::fs::remove_file(PathBuf::from(name));
+        }
+    }
+}
+
+/// Owns a [`Core`] together with its ephemeral SQLite store files.
+///
+/// Field order is load-bearing: Rust drops fields in declaration order, so `core` closes
+/// SQLite and releases `<path>.lock` before `_store` removes the files.
+pub(crate) struct ManagedCore {
+    core: Arc<Core>,
+    _store: TempStoreGuard,
+}
+
+impl Deref for ManagedCore {
+    type Target = Core;
+
+    fn deref(&self) -> &Self::Target {
+        &self.core
+    }
+}
+
+impl ManagedCore {
+    #[cfg(test)]
+    pub(crate) fn new(core: Arc<Core>, store_path: PathBuf) -> Arc<Self> {
+        Arc::new(Self {
+            core,
+            _store: TempStoreGuard { path: store_path },
+        })
+    }
+}
+
+pub(crate) fn duration_ms(d: Duration) -> u64 {
+    u64::try_from(d.as_millis()).unwrap_or(u64::MAX).max(1)
+}
+
+/// Opens a [`ManagedCore`] backed by a unique ephemeral SQLite store in `dir`.
+/// If `open` returns `Err`, the store guard drops immediately and deletes any files created.
+pub(crate) fn open_ephemeral_core(
+    dir: &std::path::Path,
+    endpoint: &str,
+    request_timeout_ms: Option<u64>,
+    open: impl FnOnce(CoreConfig) -> Result<Arc<Core>, RemoteError>,
+) -> Result<Arc<ManagedCore>, RemoteFfiError> {
+    std::fs::create_dir_all(dir).map_err(|e| RemoteFfiError::Connect {
+        detail: format!(
+            "creating the controller store directory {}: {e}",
+            dir.display()
+        ),
+    })?;
+    let seq = CORE_STORE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let path = dir.join(format!("ctl-tmp-{}-{seq}.db", std::process::id()));
+    let mut config = default_config(
+        endpoint.to_owned(),
+        path.display().to_string(),
+        "somewhere-remote-controller".into(),
+    );
+    if let Some(ms) = request_timeout_ms {
+        config.request_timeout_ms = ms.max(1);
+    }
+    let guard = TempStoreGuard { path };
+    let core = open(config)?;
+    Ok(Arc::new(ManagedCore {
+        core,
+        _store: guard,
+    }))
+}
 
 /// The host part of a `host:port` address, without IPv6 brackets.
 pub(crate) fn host_of(addr: &str) -> String {
@@ -89,7 +174,7 @@ pub(crate) fn open_direct_core(
     addr: &str,
     pin_hex: &str,
     timeout: Duration,
-) -> Result<(Arc<Core>, String), RemoteFfiError> {
+) -> Result<(Arc<ManagedCore>, String), RemoteFfiError> {
     let pin = parse_pin(pin_hex)?;
     let connector = Arc::new(
         DirectHttpsConnector::new(DirectHttpsConfig {
@@ -111,7 +196,16 @@ pub(crate) fn open_iroh_core(
     controller: &RemoteSomewhereController,
     iroh_id: &str,
     relays: &[String],
-) -> Result<(Arc<Core>, String, IrohClientBridge), RemoteFfiError> {
+) -> Result<(Arc<ManagedCore>, String, IrohClientBridge), RemoteFfiError> {
+    open_iroh_core_with_timeout(controller, iroh_id, relays, None)
+}
+
+pub(crate) fn open_iroh_core_with_timeout(
+    controller: &RemoteSomewhereController,
+    iroh_id: &str,
+    relays: &[String],
+    request_timeout_ms: Option<u64>,
+) -> Result<(Arc<ManagedCore>, String, IrohClientBridge), RemoteFfiError> {
     let id = EndpointId::from_str(iroh_id.trim()).map_err(|e| RemoteFfiError::Invalid {
         detail: format!("bad daemon endpoint ID: {e}"),
     })?;
@@ -124,7 +218,8 @@ pub(crate) fn open_iroh_core(
     let bridge = IrohClientBridge::start_owned_with_relay(target, &relay)?
         .with_tailnet_binding(controller.controller_key().clone(), controller.clock_arc());
     let endpoint = format!("iroh://{id}");
-    let core = controller.open_core(&endpoint, |cfg| bridge.open_core(cfg))?;
+    let core = controller
+        .open_core_with_timeout(&endpoint, request_timeout_ms, |cfg| bridge.open_core(cfg))?;
     Ok((core, endpoint, bridge))
 }
 
@@ -136,7 +231,7 @@ pub(crate) fn dial_host_first_connected(
     host: &SavedHost,
     connect_timeout: Duration,
     io_timeout: Duration,
-) -> Result<(Arc<Core>, String, String), RemoteFfiError> {
+) -> Result<(Arc<ManagedCore>, String, String), RemoteFfiError> {
     let Some(pin_hex) = host.tls_pin.clone() else {
         return Err(RemoteFfiError::Connect {
             detail: format!("host {} has no TLS pin for direct HTTPS", host.daemon),
@@ -207,10 +302,10 @@ pub(crate) fn dial_host_first_connected(
         stream: Mutex::new(Some(stream)),
         io_timeout,
     });
-    let core = controller.open_core(&endpoint, |cfg| {
-        Core::with_transport(cfg, None, connector)
-            .map_err(|e| crate::config::RemoteError::Core(Box::new(e)))
-    })?;
+    let core =
+        controller.open_core_with_timeout(&endpoint, Some(duration_ms(io_timeout)), |cfg| {
+            Core::with_transport(cfg, None, connector).map_err(|e| RemoteError::Core(Box::new(e)))
+        })?;
     Ok((core, endpoint, format!("direct:{addr}")))
 }
 
@@ -220,7 +315,7 @@ pub(crate) fn race_direct_host(
     host: &SavedHost,
     timeout: Duration,
     action: impl Fn(&Core) -> Result<String, RemoteFfiError> + Send + Sync + 'static,
-) -> Result<(Arc<Core>, String, String, String), RemoteFfiError> {
+) -> Result<(Arc<ManagedCore>, String, String, String), RemoteFfiError> {
     let Some(pin_hex) = host.tls_pin.clone() else {
         return Err(RemoteFfiError::Connect {
             detail: format!("host {} has no TLS pin for direct HTTPS", host.daemon),

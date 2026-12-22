@@ -11,9 +11,12 @@ use sw_client_core::seat_auth::{
     SeatLockdownRequest, controller_short_code_from_spki_der, seat_access_request_message,
 };
 
-use crate::dial::{dial_host_first_connected, open_iroh_core, race_direct_host};
+use crate::dial::{
+    dial_host_first_connected, duration_ms, open_iroh_core, open_iroh_core_with_timeout,
+    race_direct_host,
+};
 use crate::endpoint::IrohClientBridge;
-use crate::ffi::{Link, RemoteFfiError, RemoteSomewhereController};
+use crate::ffi::{Link, ManagedCore, RemoteFfiError, RemoteSomewhereController};
 use crate::hosts::{HostStore, SavedHost, ordered_candidates};
 
 /// Bounded connect timeout per raced address during failover.
@@ -34,7 +37,7 @@ pub(crate) fn is_failover_eligible(err: &RemoteFfiError) -> bool {
 
 pub(crate) struct ProbeSuccess {
     pub(crate) daemon: String,
-    pub(crate) core: Arc<Core>,
+    pub(crate) core: Arc<ManagedCore>,
     pub(crate) endpoint: String,
     pub(crate) bridge: Option<IrohClientBridge>,
     pub(crate) route_label: String,
@@ -265,6 +268,7 @@ impl RemoteSomewhereController {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             let expected_gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+            self.clear_link();
             let data = self.host_store().load();
             (expected_gen, data)
         };
@@ -408,10 +412,12 @@ impl RemoteSomewhereController {
                 host,
                 LOCKDOWN_CONNECT_TIMEOUT,
                 LOCKDOWN_IO_TIMEOUT,
-            )
-            .and_then(|(core, _, _)| Ok(core.devices_seat_lockdown_signed_json(signed.clone())?))
-            {
-                Ok(body) => return Ok(body),
+            ) {
+                Ok((core, _, _)) => {
+                    // A live stream is ready; transmit the signed lockdown POST strictly once.
+                    // Never fall back to a cached link or iroh if the response is lost after send.
+                    return Ok(core.devices_seat_lockdown_signed_json(signed)?);
+                }
                 Err(err @ RemoteFfiError::AuthRefused { .. }) => return Err(err),
                 Err(err) => {
                     if let Some(cached) = self.cached_core_for_daemon(target) {
@@ -425,7 +431,12 @@ impl RemoteSomewhereController {
                         }
                     }
                     if let Some(iroh_id) = host.iroh.as_deref() {
-                        let (core, _, _bridge) = open_iroh_core(self, iroh_id, &host.relays)?;
+                        let (core, _, _bridge) = open_iroh_core_with_timeout(
+                            self,
+                            iroh_id,
+                            &host.relays,
+                            Some(duration_ms(LOCKDOWN_IO_TIMEOUT)),
+                        )?;
                         return Ok(core.devices_seat_lockdown_signed_json(signed)?);
                     }
                     return Err(err);
@@ -448,7 +459,12 @@ impl RemoteSomewhereController {
                         detail: format!("host {daemon} has no reachable lockdown route"),
                     });
                 };
-                let (core, _, _bridge) = open_iroh_core(self, iroh_id, &host.relays)?;
+                let (core, _, _bridge) = open_iroh_core_with_timeout(
+                    self,
+                    iroh_id,
+                    &host.relays,
+                    Some(duration_ms(LOCKDOWN_IO_TIMEOUT)),
+                )?;
                 Ok(core.devices_seat_lockdown_signed_json(req.clone())?)
             },
         )
@@ -554,12 +570,14 @@ mod tests {
     fn connect_with_runner_fails_over_on_transport_error_and_respects_generation_fence() {
         let (ctrl, dir) = make_ctrl();
         let sock = dir.path().join("unused.sock");
+        let db_path = dir.path().join("c.db");
         let cfg = sw_client_core::default_config(
             sock.display().to_string(),
-            dir.path().join("c.db").display().to_string(),
+            db_path.display().to_string(),
             "failover-test".into(),
         );
-        let dummy_core = sw_client_core::Core::new(cfg).expect("dummy core");
+        let dummy_core =
+            ManagedCore::new(sw_client_core::Core::new(cfg).expect("dummy core"), db_path);
         let candidates = vec![
             SavedHost {
                 daemon: "dmn_primary".into(),
@@ -650,12 +668,13 @@ mod tests {
             stream.write_all(resp.as_bytes()).expect("write");
             req
         });
+        let db_path = dir.path().join("s.db");
         let cfg = sw_client_core::default_config(
             sock.display().to_string(),
-            dir.path().join("s.db").display().to_string(),
+            db_path.display().to_string(),
             "signed-req-test".into(),
         );
-        let core = sw_client_core::Core::new(cfg).expect("core");
+        let core = ManagedCore::new(sw_client_core::Core::new(cfg).expect("core"), db_path);
         ctrl.install_link(Link {
             core,
             endpoint: sock.display().to_string(),
@@ -729,12 +748,13 @@ mod tests {
             stream.write_all(resp.as_bytes()).expect("write");
         });
 
+        let db_path = dir.path().join("r.db");
         let cfg = sw_client_core::default_config(
             sock.display().to_string(),
-            dir.path().join("r.db").display().to_string(),
+            db_path.display().to_string(),
             "race-test".into(),
         );
-        let core = sw_client_core::Core::new(cfg).expect("core");
+        let core = ManagedCore::new(sw_client_core::Core::new(cfg).expect("core"), db_path);
         let expected_gen = ctrl.generation.load(Ordering::Acquire);
         let ctrl_bg = Arc::clone(&ctrl);
         let handle = std::thread::spawn(move || {
@@ -811,12 +831,13 @@ mod tests {
                 stream.write_all(resp.as_bytes()).expect("write2");
             }
         });
+        let db_path2 = dir.path().join("r2.db");
         let cfg2 = sw_client_core::default_config(
             sock2.display().to_string(),
-            dir.path().join("r2.db").display().to_string(),
+            db_path2.display().to_string(),
             "race-test-2".into(),
         );
-        let core2 = sw_client_core::Core::new(cfg2).expect("core2");
+        let core2 = ManagedCore::new(sw_client_core::Core::new(cfg2).expect("core2"), db_path2);
         ctrl.install_link(Link {
             core: core2,
             endpoint: sock2.display().to_string(),

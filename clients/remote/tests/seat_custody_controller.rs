@@ -11,7 +11,8 @@
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 
 use base64::Engine as _;
 use p256::pkcs8::{DecodePrivateKey as _, EncodePublicKey as _};
@@ -103,7 +104,22 @@ fn header<'a>(head: &'a str, name: &str) -> Option<&'a str> {
         .map(|(_, v)| v.trim())
 }
 
-fn serve_one(tcp: TcpStream, config: Arc<ServerConfig>, seen: Arc<Mutex<Vec<Seen>>>) {
+type ServerHandler =
+    Arc<dyn Fn(&str, &str, &Value) -> Option<(u16, Value)> + Send + Sync + 'static>;
+
+fn serve_one_with(
+    tcp: TcpStream,
+    config: Arc<ServerConfig>,
+    seen: Arc<Mutex<Vec<Seen>>>,
+    drop_before_handshake: Option<Arc<AtomicBool>>,
+    handler: ServerHandler,
+) {
+    if drop_before_handshake
+        .as_ref()
+        .is_some_and(|flag| flag.load(Ordering::Acquire))
+    {
+        return;
+    }
     let mut conn = ServerConnection::new(config).unwrap();
     let mut tcp = tcp;
     while conn.is_handshaking() {
@@ -169,13 +185,27 @@ fn serve_one(tcp: TcpStream, config: Arc<ServerConfig>, seen: Arc<Mutex<Vec<Seen
                     body: body.clone(),
                     bound_key_id: bind.key_id.clone(),
                 });
-                (200, answer_for(&method, &target, &body))
+                if drop_before_handshake
+                    .as_ref()
+                    .is_some_and(|flag| flag.load(Ordering::Acquire))
+                {
+                    return;
+                }
+                let Some(resp) = handler(&method, &target, &body) else {
+                    // Simulate a post-send dropped connection before any response bytes are written.
+                    return;
+                };
+                resp
             }
         };
         let mut answer = answer;
         answer["contract_version"] = json!(sw_client_core::session::CONTRACT_VERSION);
         let bytes = serde_json::to_vec(&answer).unwrap();
-        let reason = if status == 200 { "OK" } else { "Unauthorized" };
+        let reason = match status {
+            200 => "OK",
+            403 => "Forbidden",
+            _ => "Unauthorized",
+        };
         let head = format!(
             "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
             bytes.len()
@@ -185,6 +215,54 @@ fn serve_one(tcp: TcpStream, config: Arc<ServerConfig>, seen: Arc<Mutex<Vec<Seen
         }
         let _ = tls.flush();
     }
+}
+
+fn start_server_with(
+    drop_before_handshake: Option<Arc<AtomicBool>>,
+    handler: ServerHandler,
+) -> (String, Arc<Mutex<Vec<Seen>>>) {
+    let (cert, key, _, _) = fixture();
+    let provider = pq_crypto_provider(false);
+    let config = ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![CertificateDer::from(cert)],
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key)),
+        )
+        .unwrap();
+    let config = Arc::new(config);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let seen_srv = Arc::clone(&seen);
+    std::thread::spawn(move || {
+        for tcp in listener.incoming().flatten() {
+            let config = Arc::clone(&config);
+            let seen = Arc::clone(&seen_srv);
+            let drop_flag = drop_before_handshake.clone();
+            let handler = Arc::clone(&handler);
+            std::thread::spawn(move || serve_one_with(tcp, config, seen, drop_flag, handler));
+        }
+    });
+    (addr, seen)
+}
+
+fn start_server() -> (String, Arc<Mutex<Vec<Seen>>>) {
+    start_server_with(
+        None,
+        Arc::new(|method, target, body| Some((200, answer_for(method, target, body)))),
+    )
+}
+
+fn temp_store_files(dir: &std::path::Path) -> Vec<String> {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with("ctl-tmp-"))
+        .collect()
 }
 
 fn answer_for(method: &str, target: &str, body: &Value) -> Value {
@@ -223,33 +301,6 @@ fn answer_for(method: &str, target: &str, body: &Value) -> Value {
         ("POST", "/v1/devices/screen/stop") => json!({ "stopped_session_id": body["session_id"] }),
         _ => json!({ "ok": true }),
     }
-}
-
-fn start_server() -> (String, Arc<Mutex<Vec<Seen>>>) {
-    let (cert, key, _, _) = fixture();
-    let provider = pq_crypto_provider(false);
-    let config = ServerConfig::builder_with_provider(provider)
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .unwrap()
-        .with_no_client_auth()
-        .with_single_cert(
-            vec![CertificateDer::from(cert)],
-            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key)),
-        )
-        .unwrap();
-    let config = Arc::new(config);
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap().to_string();
-    let seen = Arc::new(Mutex::new(Vec::new()));
-    let seen_srv = Arc::clone(&seen);
-    std::thread::spawn(move || {
-        for tcp in listener.incoming().flatten() {
-            let config = Arc::clone(&config);
-            let seen = Arc::clone(&seen_srv);
-            std::thread::spawn(move || serve_one(tcp, config, seen));
-        }
-    });
-    (addr, seen)
 }
 
 fn controller(store: &tempfile::TempDir) -> Arc<RemoteSomewhereController> {
@@ -464,5 +515,317 @@ fn lockdown_multi_address_sends_at_most_one_post_and_repair_replaces_pin() {
     assert_eq!(
         lockdown_posts, 1,
         "multi-address lockdown must send EXACTLY ONE POST"
+    );
+    drop(c);
+    assert!(
+        temp_store_files(store.path()).is_empty(),
+        "ephemeral store files must be removed after controller drop"
+    );
+}
+
+#[test]
+fn lockdown_during_inflight_connect_with_failover_succeeds_without_store_locked() {
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let release = Arc::new((Mutex::new(false), Condvar::new()));
+    let entered_count = Arc::new(AtomicUsize::new(0));
+    let make_handler = |tx: mpsc::Sender<()>,
+                        rel: Arc<(Mutex<bool>, Condvar)>,
+                        count: Arc<AtomicUsize>|
+     -> ServerHandler {
+        Arc::new(move |method, target, body| {
+            if method == "GET" && target == "/v1/devices/seats?refresh=1" {
+                if count.fetch_add(1, Ordering::SeqCst) == 0 {
+                    let _ = tx.send(());
+                }
+                let (lock, cv) = &*rel;
+                let mut open = lock.lock().unwrap();
+                while !*open {
+                    open = cv.wait(open).unwrap();
+                }
+            }
+            Some((200, answer_for(method, target, body)))
+        })
+    };
+
+    let (addr1, seen1) = start_server_with(
+        None,
+        make_handler(
+            entered_tx.clone(),
+            Arc::clone(&release),
+            Arc::clone(&entered_count),
+        ),
+    );
+    let (addr2, seen2) = start_server_with(
+        None,
+        make_handler(entered_tx, Arc::clone(&release), Arc::clone(&entered_count)),
+    );
+
+    let store = tempfile::tempdir().unwrap();
+    let c = controller(&store);
+    let hosts = json!([{
+        "daemon": "dmn_host",
+        "display_name": "Primary",
+        "tls_pin": fixture().2,
+        "addrs": [addr1, addr2],
+        "iroh": null,
+        "relays": []
+    }])
+    .to_string();
+    c.import_legacy_hosts_json(hosts, Some("dmn_host".into()))
+        .unwrap();
+
+    let c_bg = Arc::clone(&c);
+    let connect_thread = std::thread::spawn(move || c_bg.connect_with_failover(false));
+
+    // Wait deterministically until at least one server has received the seats refresh request.
+    entered_rx.recv().unwrap();
+
+    let locked: Value = serde_json::from_str(
+        &c.engage_lockdown_for_host_json("dmn_host".into(), false)
+            .expect("lockdown during in-flight connect must not hit SW_STORE_LOCKED"),
+    )
+    .unwrap();
+    assert_eq!(locked["locked"], json!(true));
+
+    let lockdown_posts = seen1
+        .lock()
+        .unwrap()
+        .iter()
+        .chain(seen2.lock().unwrap().iter())
+        .filter(|s| s.method == "POST" && s.target == "/v1/devices/seat/lockdown")
+        .count();
+    assert_eq!(lockdown_posts, 1);
+
+    {
+        let (lock, cv) = &*release;
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
+    }
+    let connected: Value = serde_json::from_str(&connect_thread.join().unwrap().unwrap()).unwrap();
+    assert_eq!(connected["connected_daemon"], json!("dmn_host"));
+
+    c.disconnect();
+    assert!(temp_store_files(store.path()).is_empty());
+}
+
+#[test]
+fn failover_from_dead_single_address_primary_succeeds_without_store_locked() {
+    let primary_dead = Arc::new(AtomicBool::new(false));
+    let (primary_addr, _) = start_server_with(
+        Some(Arc::clone(&primary_dead)),
+        Arc::new(|method, target, body| Some((200, answer_for(method, target, body)))),
+    );
+    let (backup_addr, _) = start_server_with(
+        None,
+        Arc::new(|method, target, body| {
+            if method == "GET" && target.starts_with("/v1/devices/seats") {
+                Some((
+                    200,
+                    json!({ "local": { "daemon": "dmn_backup", "is_self": true }, "peers": [] }),
+                ))
+            } else {
+                Some((200, answer_for(method, target, body)))
+            }
+        }),
+    );
+
+    let store = tempfile::tempdir().unwrap();
+    let c = controller(&store);
+    let pin = fixture().2;
+    let hosts = json!([
+        {
+            "daemon": "dmn_host",
+            "display_name": "Primary",
+            "tls_pin": pin,
+            "addrs": [primary_addr],
+            "iroh": null,
+            "relays": []
+        },
+        {
+            "daemon": "dmn_backup",
+            "display_name": "Backup",
+            "tls_pin": pin,
+            "addrs": [backup_addr],
+            "iroh": null,
+            "relays": []
+        }
+    ])
+    .to_string();
+    c.import_legacy_hosts_json(hosts, Some("dmn_host".into()))
+        .unwrap();
+
+    let first: Value = serde_json::from_str(&c.connect_with_failover(false).unwrap()).unwrap();
+    assert_eq!(first["connected_daemon"], json!("dmn_host"));
+    assert_eq!(first["is_failover"], json!(false));
+
+    // Kill the single-address primary; refresh_with_failover must fail over to dmn_backup.
+    primary_dead.store(true, Ordering::Release);
+    let failed_over: Value =
+        serde_json::from_str(&c.refresh_with_failover(true, false).unwrap()).unwrap();
+    assert_eq!(failed_over["connected_daemon"], json!("dmn_backup"));
+    assert_eq!(failed_over["is_failover"], json!(true));
+
+    drop(c);
+    assert!(temp_store_files(store.path()).is_empty());
+}
+
+#[test]
+fn reconnect_while_connected_to_single_address_host_succeeds() {
+    let (addr, _) = start_server();
+    let store = tempfile::tempdir().unwrap();
+    let c = controller(&store);
+    let hosts = json!([{
+        "daemon": "dmn_host",
+        "display_name": "Primary",
+        "tls_pin": fixture().2,
+        "addrs": [addr],
+        "iroh": null,
+        "relays": []
+    }])
+    .to_string();
+    c.import_legacy_hosts_json(hosts, Some("dmn_host".into()))
+        .unwrap();
+
+    let first: Value = serde_json::from_str(&c.connect_with_failover(false).unwrap()).unwrap();
+    assert_eq!(first["connected_daemon"], json!("dmn_host"));
+    assert_eq!(first["is_failover"], json!(false));
+
+    let second: Value = serde_json::from_str(&c.connect_with_failover(false).unwrap()).unwrap();
+    assert_eq!(second["connected_daemon"], json!("dmn_host"));
+    assert_eq!(second["is_failover"], json!(false));
+
+    drop(c);
+    assert!(temp_store_files(store.path()).is_empty());
+}
+
+#[test]
+fn lockdown_lost_response_after_post_does_not_repost_to_cached_link() {
+    let (a1, seen1) = start_server_with(
+        None,
+        Arc::new(|method, target, body| {
+            if method == "POST" && target == "/v1/devices/seat/lockdown" {
+                Some((
+                    403,
+                    json!({
+                        "error": {
+                            "code": "decision-denied",
+                            "reason": "SW_CLIENT_DEVICE_REVOKED",
+                            "message": "cached link revoked"
+                        }
+                    }),
+                ))
+            } else {
+                Some((200, answer_for(method, target, body)))
+            }
+        }),
+    );
+    let (a2, seen2) = start_server_with(
+        None,
+        Arc::new(|method, target, body| {
+            if method == "POST" && target == "/v1/devices/seat/lockdown" {
+                None
+            } else {
+                Some((200, answer_for(method, target, body)))
+            }
+        }),
+    );
+
+    let store = tempfile::tempdir().unwrap();
+    let c = controller(&store);
+    let pin = fixture().2;
+    let initial = json!([{
+        "daemon": "dmn_host",
+        "display_name": "Host",
+        "tls_pin": pin,
+        "addrs": [a1],
+        "iroh": null,
+        "relays": []
+    }])
+    .to_string();
+    c.import_legacy_hosts_json(initial, Some("dmn_host".into()))
+        .unwrap();
+    c.connect_with_failover(false).unwrap();
+
+    // Swap the saved host address to a2 while the active cached link still points to a1.
+    let updated = json!({
+        "primary_daemon": "dmn_host",
+        "hosts": [{
+            "daemon": "dmn_host",
+            "display_name": "Host",
+            "tls_pin": pin,
+            "addrs": [a2],
+            "iroh": null,
+            "relays": []
+        }]
+    });
+    std::fs::write(
+        store.path().join("hosts.json"),
+        serde_json::to_vec(&updated).unwrap(),
+    )
+    .unwrap();
+
+    let err = c
+        .engage_lockdown_for_host_json("dmn_host".into(), false)
+        .unwrap_err();
+    assert!(
+        matches!(err, RemoteFfiError::Transport { .. }),
+        "expected Transport error on lost post-send response, got {err:?}"
+    );
+    let posts_a2 = seen2
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|s| s.method == "POST" && s.target == "/v1/devices/seat/lockdown")
+        .count();
+    let posts_a1 = seen1
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|s| s.method == "POST" && s.target == "/v1/devices/seat/lockdown")
+        .count();
+    assert_eq!(posts_a2, 1, "expected exactly 1 lockdown POST on a2");
+    assert_eq!(posts_a1, 0, "must not re-POST lockdown to cached link a1");
+
+    drop(c);
+    assert!(temp_store_files(store.path()).is_empty());
+}
+
+#[test]
+fn ephemeral_store_files_cleaned_up_after_lockdown_and_disconnect() {
+    let (addr, _) = start_server();
+    let store = tempfile::tempdir().unwrap();
+    let c = controller(&store);
+    let hosts = json!([{
+        "daemon": "dmn_host",
+        "display_name": "Host",
+        "tls_pin": fixture().2,
+        "addrs": [addr],
+        "iroh": null,
+        "relays": []
+    }])
+    .to_string();
+    c.import_legacy_hosts_json(hosts, Some("dmn_host".into()))
+        .unwrap();
+
+    let resp: Value = serde_json::from_str(
+        &c.engage_lockdown_for_host_json("dmn_host".into(), false)
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(resp["locked"], json!(true));
+    assert!(
+        temp_store_files(store.path()).is_empty(),
+        "lockdown ephemeral store files must be removed immediately after return"
+    );
+
+    c.connect_with_failover(false).unwrap();
+    assert!(
+        !temp_store_files(store.path()).is_empty(),
+        "active link holds its ephemeral store while connected"
+    );
+    c.disconnect();
+    assert!(
+        temp_store_files(store.path()).is_empty(),
+        "disconnect must remove active link ephemeral store files"
     );
 }

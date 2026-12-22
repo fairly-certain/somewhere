@@ -17,12 +17,13 @@ use std::sync::{Arc, Mutex, PoisonError};
 use sw_client_core::seat_auth::{
     ControllerKey, IrohMediaEndpoints, P256Signer, RelayDescriptor, SeatAuthError,
     SeatCapabilities, SeatLockdownRequest, SeatPairRedeemRequest, SeatPairUri, SeatSessionParams,
-    SeatSessionRequest, SoftwareP256Identity, sha256_hex,
+    SeatSessionRequest, SoftwareP256Identity,
 };
-use sw_client_core::{Core, CoreError, HostClock, SeatScreenStart, SystemClock, default_config};
+use sw_client_core::{Core, CoreError, HostClock, SeatScreenStart, SystemClock};
 
 use crate::config::RemoteError;
-use crate::dial::{host_of, parse_pin};
+pub(crate) use crate::dial::ManagedCore;
+use crate::dial::{host_of, open_ephemeral_core, parse_pin};
 use crate::direct::{DirectHttpsConfig, DirectHttpsConnector};
 use crate::endpoint::IrohClientBridge;
 use crate::{EndpointAddr, EndpointId};
@@ -175,7 +176,7 @@ impl From<RelayDescriptorFfi> for RelayDescriptor {
 
 /// Snapshot of the currently active link metadata.
 pub(crate) struct ActiveLink {
-    pub(crate) core: Arc<Core>,
+    pub(crate) core: Arc<ManagedCore>,
     pub(crate) daemon: Option<String>,
     pub(crate) is_failover: bool,
     pub(crate) route_label: Option<String>,
@@ -183,7 +184,7 @@ pub(crate) struct ActiveLink {
 
 /// One live connection to a host's `swd`.
 pub(crate) struct Link {
-    pub(crate) core: Arc<Core>,
+    pub(crate) core: Arc<ManagedCore>,
     pub(crate) endpoint: String,
     pub(crate) daemon: Option<String>,
     pub(crate) route_label: Option<String>,
@@ -278,7 +279,7 @@ impl RemoteSomewhereController {
         crate::failover::host_store_for(&dir)
     }
 
-    pub(crate) fn core(&self) -> Result<Arc<Core>, RemoteFfiError> {
+    pub(crate) fn core(&self) -> Result<Arc<ManagedCore>, RemoteFfiError> {
         self.link
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -287,7 +288,7 @@ impl RemoteSomewhereController {
             .ok_or(RemoteFfiError::NotConnected)
     }
 
-    pub(crate) fn cached_core_for_daemon(&self, daemon: &str) -> Option<Arc<Core>> {
+    pub(crate) fn cached_core_for_daemon(&self, daemon: &str) -> Option<Arc<ManagedCore>> {
         self.link
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -323,32 +324,22 @@ impl RemoteSomewhereController {
         &self,
         endpoint: &str,
         open: impl FnOnce(sw_client_core::CoreConfig) -> Result<Arc<Core>, RemoteError>,
-    ) -> Result<Arc<Core>, RemoteFfiError> {
+    ) -> Result<Arc<ManagedCore>, RemoteFfiError> {
+        self.open_core_with_timeout(endpoint, None, open)
+    }
+
+    pub(crate) fn open_core_with_timeout(
+        &self,
+        endpoint: &str,
+        request_timeout_ms: Option<u64>,
+        open: impl FnOnce(sw_client_core::CoreConfig) -> Result<Arc<Core>, RemoteError>,
+    ) -> Result<Arc<ManagedCore>, RemoteFfiError> {
         let dir = self
             .store_dir
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
-        std::fs::create_dir_all(&dir).map_err(|e| RemoteFfiError::Connect {
-            detail: format!(
-                "creating the controller store directory {}: {e}",
-                dir.display()
-            ),
-        })?;
-        let key_hex = self.key.key_id().trim_start_matches("p256:");
-        let name = format!(
-            "ctl-{}-{}.db",
-            key_hex.get(..16).unwrap_or(key_hex),
-            sha256_hex(endpoint.as_bytes())
-                .get(..16)
-                .unwrap_or_default()
-        );
-        let config = default_config(
-            endpoint.to_owned(),
-            dir.join(name).display().to_string(),
-            "somewhere-remote-controller".into(),
-        );
-        Ok(open(config)?)
+        open_ephemeral_core(&dir, endpoint, request_timeout_ms, open)
     }
 
     pub(crate) fn install_link(&self, link: Link) {
@@ -362,7 +353,13 @@ impl RemoteSomewhereController {
             .take();
     }
 
-    fn set_link(&self, core: Arc<Core>, endpoint: String, bridge: Option<IrohClientBridge>) {
+    fn set_link(&self, core: Arc<ManagedCore>, endpoint: String, bridge: Option<IrohClientBridge>) {
+        let _hosts_guard = self
+            .hosts_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        self.generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.install_link(Link {
             core,
             route_label: Some(endpoint.clone()),
