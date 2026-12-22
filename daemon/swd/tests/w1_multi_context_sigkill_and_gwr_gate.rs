@@ -1442,13 +1442,25 @@ async fn submit_and_wait(
         }
         other => panic!("expected Accepted for {cap} ({key}), got {other:?}"),
     };
-    for _ in 0..50_000 {
+    for attempt in 0..1_600 {
         if let Some(read) = daemon.operation(op).await.expect("op")
             && matches!(read.record.state, OperationState::Settled(_))
         {
             return (op, cursor, read.record.result.expect("result"));
         }
-        tokio::task::yield_now().await;
+        if attempt < 1_000 {
+            tokio::task::yield_now().await;
+        } else {
+            // Real OS child-process teardown (`setsid` SIGTERM/SIGKILL) needs wall-clock
+            // progress rather than CPU-speed-dependent yield iterations.
+            let _ = tokio::task::spawn_blocking(|| {
+                let mu = Mutex::new(());
+                let cv = std::sync::Condvar::new();
+                let g = mu.lock().expect("lock");
+                let _ = cv.wait_timeout(g, Duration::from_millis(10));
+            })
+            .await;
+        }
     }
     panic!("operation {cap} ({key}) did not settle");
 }

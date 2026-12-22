@@ -328,7 +328,31 @@ async fn share_recovers_live_listener_across_swd_restart_without_zombie_502() {
     // Simulate swd restart with a COLD WebProxy (no refresh() yet!): eager startup recovery
     // MUST immediately re-bind the original loopback port without falsely revoking the share.
     drop(first);
-    tokio::task::yield_now().await;
+    // Dropping ShareManager aborts the listener task asynchronously; wait until the OS socket
+    // is actually released before cold boot tries to re-bind `original_addr`.
+    let mut released = false;
+    for attempt in 0..200 {
+        if let Ok(probe) = TcpListener::bind(original_addr).await {
+            drop(probe);
+            released = true;
+            break;
+        }
+        if attempt < 20 {
+            tokio::task::yield_now().await;
+        } else {
+            let _ = tokio::task::spawn_blocking(|| {
+                let mu = std::sync::Mutex::new(());
+                let cv = std::sync::Condvar::new();
+                let g = mu.lock().unwrap();
+                let _ = cv.wait_timeout(g, std::time::Duration::from_millis(5));
+            })
+            .await;
+        }
+    }
+    assert!(
+        released,
+        "previous share listener did not release {original_addr}"
+    );
 
     let (cold_base, _cold_fake, cold_clock) = world(
         vec![machine_with_gen("int-r", LOCAL, true, "res-r:1")],
