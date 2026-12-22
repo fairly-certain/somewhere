@@ -41,9 +41,19 @@ jobs:
           go-version-file: clients/cli/go.mod
           # This repository is public and somewhere-net is private: see somewhere-ci.yml.
           cache: false
-      - name: Install OpenVPN
+      - name: Install OpenVPN on Linux
+        if: runner.os == 'Linux'
         run: |
-          if [ "$(uname -s)" = Darwin ]; then brew install --quiet openvpn; else sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends openvpn; fi
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends openvpn
+      # Homebrew's openvpn is a symlink, which sw-netd refuses to run as root. Put a copy where the
+      # helper installer keeps the bundled one.
+      - name: Install OpenVPN on macOS
+        if: runner.os == 'macOS'
+        run: |
+          brew install --quiet openvpn
+          sudo mkdir -p /Library/PrivilegedHelperTools/somewhere
+          sudo install -o root -g wheel -m 0755 "$(brew --prefix)/sbin/openvpn" /Library/PrivilegedHelperTools/somewhere/openvpn
       - name: Download pinned private Go module
         env:
           SOMEWHERE_NET_READ_KEY: ${{ secrets.SOMEWHERE_NET_READ_KEY }}

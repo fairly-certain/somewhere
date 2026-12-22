@@ -81,18 +81,13 @@ func requireLiveOpenVPN(t *testing.T) string {
 	if os.Geteuid() != 0 {
 		t.Fatal("SW_LIVE_OPENVPN=1 needs root")
 	}
-	for _, path := range []string{"/usr/sbin/openvpn", "/opt/homebrew/sbin/openvpn", "/usr/local/sbin/openvpn"} {
-		if isRegularExecutableFollowing(path) {
+	for _, path := range []string{"/Library/PrivilegedHelperTools/somewhere/openvpn", "/usr/sbin/openvpn"} {
+		if isRegularExecutable(path) {
 			return path
 		}
 	}
 	t.Fatal("no openvpn binary found")
 	return ""
-}
-
-func isRegularExecutableFollowing(path string) bool {
-	fi, err := os.Stat(path)
-	return err == nil && fi.Mode().IsRegular() && fi.Mode()&0o111 != 0
 }
 
 type livePKI struct{ ca, cert, key string }
@@ -313,10 +308,14 @@ func (n *liveNetd) connect(code string) (attempt string, final liveEvent, phases
 	n.t.Helper()
 	var started struct {
 		Event liveEvent `json:"event"`
+		Error any       `json:"error"`
 	}
 	n.do(http.MethodPost, "/v1/profiles/"+liveProfile+"/connect",
 		map[string]any{"secrets": map[string]string{"username": "alice", "password": "secret"}}, &started)
 	attempt = started.Event.AttemptID
+	if attempt == "" {
+		n.t.Fatalf("sw-netd refused to start the attempt: %v", started.Error)
+	}
 	final = n.follow(attempt, 40*time.Second, func(ev liveEvent) bool {
 		if ev.Phase != "" {
 			phases = append(phases, ev.Phase)
