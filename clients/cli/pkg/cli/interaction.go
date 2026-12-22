@@ -239,8 +239,15 @@ func (c daemonClient) followAnsweringPlan(ctx context.Context, id, authority str
 		// SW_APPROVAL_REQUIRED hints always name the live asking Operation rather than a stale
 		// resolved parent decision.
 		if awaiting.operation == id {
-			childRow, hasChild, hasRoot, viewOK := c.findPendingAskForTree(ctx, id, handled)
+			childRow, hasChild, own, viewOK := c.findPendingAskForTree(ctx, id, handled)
+			hasRoot := own.Operation != ""
 			switch {
+			case hasRoot && own.AnswerKey != awaiting.key:
+				// Joining an Operation replays its asks from the first. A request for a code is
+				// renewed every few minutes, and only the newest takes an answer.
+				handled[awaiting] = true
+				awaiting = waitingAttempt{operation: id, key: own.AnswerKey}
+				interaction = own.Interaction
 			case hasChild && !hasRoot:
 				awaiting = waitingAttempt{operation: childRow.Operation, key: childRow.AnswerKey}
 				interaction = childRow.Interaction

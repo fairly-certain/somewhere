@@ -345,6 +345,9 @@ func (v *vpnOptions) loginCommand() *cobra.Command {
 	}}
 }
 
+// maxCodeRenewals is how many times one unused code moves on to a renewed request.
+const maxCodeRenewals = 2
+
 // connectProfileThroughDaemon connects one named multi-VPN profile via swd's
 // vpn.profile.connect.v1 Operation, prompting privately for a one-shot 2FA code
 // whenever the VPN driver asks for CodeEntry.
@@ -378,7 +381,8 @@ func (v *vpnOptions) connectProfileThroughDaemon(cmd *cobra.Command, daemon daem
 			id = op.ID
 		}
 	}
-	codes := 0
+	codes, renewals := 0, 0
+	var held []byte
 	settled, err := followWithTwoStageInterrupt(ctx, cmd, client, id, authority, nil, func(op contract.Operation, attempt string, interaction *contract.Interaction) error {
 		if interaction == nil {
 			return v.answerAsk(cmd, client, op, attempt, source)
@@ -386,23 +390,35 @@ func (v *vpnOptions) connectProfileThroughDaemon(cmd *cobra.Command, daemon daem
 		if source.attempt != "" && source.attempt != attempt {
 			return vpnFailure{contract.ErrorCodeAttemptSuperseded, errors.New("the code request has changed; check the status before sending another code"), nil}
 		}
-		if codes > 0 && (source.stdin || source.file != "") {
-			return vpnFailure{contract.ErrorCodeAuthenticationFailed, errors.New("server requested another fresh code; run connect again"), nil}
+		code := held
+		held = nil
+		if code == nil {
+			if codes > 0 && (source.stdin || source.file != "") {
+				return vpnFailure{contract.ErrorCodeAuthenticationFailed, errors.New("server requested another fresh code; run connect again"), nil}
+			}
+			_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "sw: %s\n", interaction.Purpose)
+			if code, err = readCode(cmd, source); err != nil {
+				return vpnFailure{contract.ErrorCodeCodeRequired, err, nil}
+			}
+			codes++
 		}
-		_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "sw: %s\n", interaction.Purpose)
-		code, err := readCode(cmd, source)
-		if err != nil {
-			return vpnFailure{contract.ErrorCodeCodeRequired, err, nil}
-		}
-		codes++
-		err = client.answer(ctx, op.ID, attempt, map[string]any{"code": string(code)})
-		clear(code)
+		err := client.answer(ctx, op.ID, attempt, map[string]any{"code": string(code)})
 		var refused *daemonRefusal
-		if errors.As(err, &refused) && refused.detail.Code == contract.ErrorCodeAttemptSuperseded {
+		superseded := errors.As(err, &refused) && refused.detail.Code == contract.ErrorCodeAttemptSuperseded
+		if superseded && source.attempt == "" && renewals < maxCodeRenewals {
+			// The request was renewed while the person typed, so the server never saw this
+			// code. Keep it for the request that took its place.
+			renewals++
+			held = code
+			return nil
+		}
+		clear(code)
+		if superseded {
 			return vpnFailure{contract.ErrorCodeAttemptSuperseded, errors.New("the code request has changed; check the status before sending another code"), nil}
 		}
 		return refusedAt(err)
 	})
+	clear(held)
 	if err != nil {
 		return vpnProfileRow{}, err
 	}

@@ -43,12 +43,12 @@ func decodeDecisionRow(raw json.RawMessage) (decisionRow, bool) {
 }
 
 // findPendingAskForTree inspects the decisions View once for an unhandled descendant ask
-// under root, and also reports whether root itself has a direct pending ask and whether
+// under root, and also returns root's own pending ask, empty when it has none, and whether
 // the decisions View query succeeded.
-func (c daemonClient) findPendingAskForTree(ctx context.Context, root string, handled map[waitingAttempt]bool) (child decisionRow, hasChild bool, hasRoot bool, viewOK bool) {
+func (c daemonClient) findPendingAskForTree(ctx context.Context, root string, handled map[waitingAttempt]bool) (child decisionRow, hasChild bool, own decisionRow, viewOK bool) {
 	view, err := c.view(ctx, "decisions")
 	if err != nil {
-		return decisionRow{}, false, false, false
+		return decisionRow{}, false, decisionRow{}, false
 	}
 	for _, raw := range view.Rows {
 		row, ok := decodeDecisionRow(raw)
@@ -56,7 +56,7 @@ func (c daemonClient) findPendingAskForTree(ctx context.Context, root string, ha
 			continue
 		}
 		if row.Operation == root && !handled[waitingAttempt{row.Operation, row.AnswerKey}] {
-			hasRoot = true
+			own = row
 			continue
 		}
 		if !hasChild && row.TreeRoot == root && row.Operation != root &&
@@ -65,7 +65,7 @@ func (c daemonClient) findPendingAskForTree(ctx context.Context, root string, ha
 			hasChild = true
 		}
 	}
-	return child, hasChild, hasRoot, true
+	return child, hasChild, own, true
 }
 
 func (c daemonClient) awaitChildAsk(ctx context.Context, root string, handled map[waitingAttempt]bool) decisionRow {
