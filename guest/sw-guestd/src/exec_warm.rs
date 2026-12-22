@@ -666,24 +666,24 @@ mod tests {
         let pid: libc::pid_t = response.steps[0].stdout.trim().parse().unwrap();
         // The drain's group kill reached the background sleep: it is soon gone or a zombie,
         // long before its own 30 seconds. A kill is delivered asynchronously, so poll.
-        let dead = || {
-            let state = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
-            let state = state
+        // Once seen dead it stays dead: its number may already belong to another process.
+        let dead = || match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Ok(stat) => stat
                 .rsplit(')')
                 .next()
-                .unwrap_or("")
-                .trim_start()
-                .to_owned();
-            state.is_empty() || state.starts_with('Z')
-        };
-        for _ in 0..500 {
-            if dead() {
-                break;
+                .is_some_and(|state| state.trim_start().starts_with('Z')),
+            Err(e) => {
+                e.kind() == std::io::ErrorKind::NotFound || e.raw_os_error() == Some(libc::ESRCH)
             }
-            // ast-grep-ignore: no-real-time-in-tests -- ok(time): waits for a real kill to land
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        assert!(dead(), "{pid} outlived the step");
+        };
+        let killed = (0..500).any(|_| {
+            dead() || {
+                // ast-grep-ignore: no-real-time-in-tests -- ok(time): waits for a real kill to land
+                std::thread::sleep(Duration::from_millis(10));
+                false
+            }
+        });
+        assert!(killed, "{pid} outlived the step");
     }
 
     #[test]
