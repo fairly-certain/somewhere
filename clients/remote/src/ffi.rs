@@ -11,6 +11,7 @@
 
 use std::path::PathBuf;
 use std::str::FromStr;
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use sw_client_core::seat_auth::{
@@ -37,6 +38,10 @@ pub enum RemoteFfiError {
     Signer { detail: String },
     #[error("could not connect: {detail}")]
     Connect { detail: String },
+    #[error("transport error: {detail}")]
+    Transport { detail: String },
+    #[error("authentication refused ({reason}): {detail}")]
+    AuthRefused { reason: String, detail: String },
     #[error("not connected: call connect_direct_https or connect_iroh first")]
     NotConnected,
     #[error("the daemon refused or failed: {detail}")]
@@ -64,16 +69,56 @@ impl From<SeatAuthError> for RemoteFfiError {
 
 impl From<RemoteError> for RemoteFfiError {
     fn from(e: RemoteError) -> Self {
-        Self::Connect {
-            detail: e.to_string(),
+        match e {
+            RemoteError::Revoked(detail) => Self::AuthRefused {
+                reason: "SW_CLIENT_DEVICE_REVOKED".into(),
+                detail,
+            },
+            RemoteError::TimedOut(d) => Self::Transport {
+                detail: format!("timed out after {d:?}"),
+            },
+            RemoteError::Connect(detail) | RemoteError::StreamOpen(detail) => {
+                Self::Transport { detail }
+            }
+            RemoteError::Core(core_err) => Self::from(*core_err),
+            other => Self::Connect {
+                detail: other.to_string(),
+            },
         }
     }
+}
+
+fn is_auth_refusal_reason(reason: &str) -> bool {
+    matches!(
+        reason,
+        "SW_CLIENT_DEVICE_REVOKED"
+            | "SW_CLIENT_DEVICE_UNKNOWN"
+            | "SW_CLIENT_DEVICE_FORBIDDEN"
+            | "SW_SEAT_GRANT_REQUIRED"
+            | "SW_SEAT_LOCKDOWN_ACTIVE"
+            | "SW_SEAT_REQUEST_SIGNATURE"
+    )
 }
 
 impl From<CoreError> for RemoteFfiError {
     fn from(e: CoreError) -> Self {
         match e {
             CoreError::Invalid { detail } => Self::Invalid { detail },
+            CoreError::Unreachable { detail, .. } => Self::Transport { detail },
+            CoreError::Refused {
+                status,
+                reason,
+                message,
+                ..
+            } if status == 401
+                || status == 403
+                || reason.as_deref().is_some_and(is_auth_refusal_reason) =>
+            {
+                Self::AuthRefused {
+                    reason: reason.unwrap_or_else(|| format!("HTTP_{status}")),
+                    detail: message,
+                }
+            }
             other => Self::Daemon {
                 detail: other.to_string(),
             },
@@ -127,12 +172,23 @@ impl From<RelayDescriptorFfi> for RelayDescriptor {
     }
 }
 
+/// Snapshot of the currently active link metadata.
+pub(crate) struct ActiveLink {
+    pub(crate) core: Arc<Core>,
+    pub(crate) daemon: Option<String>,
+    pub(crate) is_failover: bool,
+    pub(crate) route_label: Option<String>,
+}
+
 /// One live connection to a host's `swd`.
-struct Link {
-    core: Arc<Core>,
-    endpoint: String,
+pub(crate) struct Link {
+    pub(crate) core: Arc<Core>,
+    pub(crate) endpoint: String,
+    pub(crate) daemon: Option<String>,
+    pub(crate) route_label: Option<String>,
+    pub(crate) is_failover: bool,
     // Held so the iroh endpoint and its runtime live as long as the Core dialing through it.
-    _bridge: Option<IrohClientBridge>,
+    pub(crate) _bridge: Option<IrohClientBridge>,
 }
 
 /// A controller device's handle on one host `swd`: its `P-256` identity, and the Core it
@@ -143,6 +199,8 @@ pub struct RemoteSomewhereController {
     software: Option<SoftwareP256Identity>,
     clock: Arc<dyn HostClock>,
     store_dir: Mutex<PathBuf>,
+    pub(crate) generation: AtomicU64,
+    pub(crate) connect_lock: Mutex<()>,
     link: Mutex<Option<Link>>,
 }
 
@@ -188,6 +246,8 @@ impl RemoteSomewhereController {
             software,
             clock,
             store_dir: Mutex::new(std::env::temp_dir().join("sw-remote-controller")),
+            generation: AtomicU64::new(0),
+            connect_lock: Mutex::new(()),
             link: Mutex::new(None),
         }))
     }
@@ -198,11 +258,24 @@ impl RemoteSomewhereController {
         &self.key
     }
 
-    fn now_s(&self) -> i64 {
+    pub(crate) fn clock_arc(&self) -> Arc<dyn HostClock> {
+        Arc::clone(&self.clock)
+    }
+
+    pub(crate) fn now_s(&self) -> i64 {
         self.clock.now_ms().div_euclid(1000)
     }
 
-    fn core(&self) -> Result<Arc<Core>, RemoteFfiError> {
+    pub(crate) fn host_store(&self) -> crate::hosts::HostStore {
+        let dir = self
+            .store_dir
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        crate::failover::host_store_for(&dir)
+    }
+
+    pub(crate) fn core(&self) -> Result<Arc<Core>, RemoteFfiError> {
         self.link
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -211,7 +284,39 @@ impl RemoteSomewhereController {
             .ok_or(RemoteFfiError::NotConnected)
     }
 
-    fn open_core(
+    pub(crate) fn cached_core_for_daemon(&self, daemon: &str) -> Option<Arc<Core>> {
+        self.link
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .filter(|l| l.daemon.as_deref() == Some(daemon))
+            .map(|l| Arc::clone(&l.core))
+    }
+
+    pub(crate) fn active_link_meta(&self) -> (Option<String>, bool, Option<String>) {
+        self.link
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .map_or((None, false, None), |l| {
+                (l.daemon.clone(), l.is_failover, l.route_label.clone())
+            })
+    }
+
+    pub(crate) fn active_core_and_meta(&self) -> Option<ActiveLink> {
+        self.link
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .map(|l| ActiveLink {
+                core: Arc::clone(&l.core),
+                daemon: l.daemon.clone(),
+                is_failover: l.is_failover,
+                route_label: l.route_label.clone(),
+            })
+    }
+
+    pub(crate) fn open_core(
         &self,
         endpoint: &str,
         open: impl FnOnce(sw_client_core::CoreConfig) -> Result<Arc<Core>, RemoteError>,
@@ -243,10 +348,24 @@ impl RemoteSomewhereController {
         Ok(open(config)?)
     }
 
+    pub(crate) fn install_link(&self, link: Link) {
+        *self.link.lock().unwrap_or_else(PoisonError::into_inner) = Some(link);
+    }
+
+    pub(crate) fn clear_link(&self) {
+        self.link
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+    }
+
     fn set_link(&self, core: Arc<Core>, endpoint: String, bridge: Option<IrohClientBridge>) {
-        *self.link.lock().unwrap_or_else(PoisonError::into_inner) = Some(Link {
+        self.install_link(Link {
             core,
+            route_label: Some(endpoint.clone()),
             endpoint,
+            daemon: None,
+            is_failover: false,
             _bridge: bridge,
         });
     }
@@ -261,7 +380,7 @@ impl RemoteSomewhereController {
 }
 
 /// The host part of a `host:port` address, without IPv6 brackets.
-fn host_of(addr: &str) -> String {
+pub(crate) fn host_of(addr: &str) -> String {
     let addr = addr.trim();
     if let Some(bracketed) = addr.strip_prefix('[') {
         return bracketed.split(']').next().unwrap_or_default().to_owned();
@@ -272,7 +391,7 @@ fn host_of(addr: &str) -> String {
     }
 }
 
-fn parse_pin(pin: &str) -> Result<[u8; 32], RemoteFfiError> {
+pub(crate) fn parse_pin(pin: &str) -> Result<[u8; 32], RemoteFfiError> {
     let pin = pin.trim();
     let invalid = || RemoteFfiError::Invalid {
         detail: "a TLS pin is 64 hex digits (SHA-256 of the leaf SPKI or certificate DER)".into(),
@@ -351,10 +470,9 @@ impl RemoteSomewhereController {
 
     /// Drops the connection (and the iroh endpoint, if any).
     pub fn disconnect(&self) {
-        self.link
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
+        self.generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.clear_link();
     }
 
     /// Connects over direct LAN / Tailnet HTTPS to `addr` (`host:port`), pinning the TLS
@@ -451,7 +569,9 @@ impl RemoteSomewhereController {
                     .and_then(|()| self.redeem_on_link(&uri, &label))
                 {
                     Ok(answer) => return Ok(answer),
-                    Err(e @ (RemoteFfiError::Connect { .. } | RemoteFfiError::Daemon { .. })) => {
+                    Err(
+                        e @ (RemoteFfiError::Connect { .. } | RemoteFfiError::Transport { .. }),
+                    ) => {
                         self.disconnect();
                         last = Some(e);
                     }
@@ -555,16 +675,9 @@ impl RemoteSomewhereController {
     }
 
     /// Requests seat access for this controller on a federated peer
-    /// (`POST /v1/devices/seat/access-request`). The peer's owner must still approve locally.
+    /// (`POST /v1/devices/seat/access-request`), signed `sw-seat-access-request-v1`.
     pub fn request_peer_access_json(&self, peer_daemon: String) -> Result<String, RemoteFfiError> {
-        let peer = peer_daemon.trim();
-        if peer.is_empty() {
-            return Err(RemoteFfiError::Invalid {
-                detail: "peer_daemon must not be empty".into(),
-            });
-        }
-        let body = serde_json::json!({ "peer": peer }).to_string();
-        Ok(self.core()?.devices_seat_access_request_json(body)?)
+        self.request_peer_access_signed_json(peer_daemon, "controller".into())
     }
 }
 

@@ -1435,3 +1435,70 @@ async fn enrolled_remote_device_screen_custody_invariants_and_revocation() {
         (403, "SW_CLIENT_DEVICE_REVOKED")
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn seat_enrolled_device_is_restricted_to_seat_routes_and_machine_listings() {
+    let seats = Arc::new(CustodySeats::default());
+    let rig = start_with_seats(Some(seats)).await;
+    let work = [("X-Sw-Context", "work")];
+
+    for (label, key, grant_tag) in [
+        (
+            "View Only Phone",
+            format!("p256:{}", "a".repeat(64)),
+            "owner_grant:seat-pair:sgr_view",
+        ),
+        (
+            "Interactive Phone",
+            format!("p256:{}", "b".repeat(64)),
+            "owner_grant:seat-grant:enr_int",
+        ),
+    ] {
+        let (status, answer) = local(
+            &rig.socket,
+            "POST",
+            "/v1/client-devices/enroll",
+            &[],
+            Some(&json!({
+                "device_key": key,
+                "login_or_owner_grant": grant_tag,
+                "allowed_contexts": ["work"],
+                "device_label": label,
+            })),
+        )
+        .await;
+        assert_eq!(status, 200, "{answer}");
+
+        rig.present(&key, Some(LOGIN));
+        let (status, seats_resp) = remote(&rig, "GET", "/v1/devices/seats", &work, None).await;
+        assert_eq!(status, 200, "{label} seats: {seats_resp}");
+        // The bare transport test rig does not mount the machines family View, so reaching
+        // 404 SW_VIEW_UNKNOWN (rather than 403 SW_CLIENT_DEVICE_FORBIDDEN) proves the guard allows it.
+        let (status, machines_resp) = remote(&rig, "GET", "/v1/views/machines", &work, None).await;
+        assert_eq!(
+            (status, reason(&machines_resp)),
+            (404, "SW_VIEW_UNKNOWN"),
+            "{label} machines must pass the seat guard: {machines_resp}"
+        );
+
+        let body = intent(&rig.daemon, &format!("seat-intent-{label}"), None);
+        let (status, refused) = remote(&rig, "POST", "/v1/intents", &work, Some(&body)).await;
+        assert_eq!(
+            (status, reason(&refused)),
+            (403, "SW_CLIENT_DEVICE_FORBIDDEN"),
+            "{label} must be refused POST /v1/intents: {refused}"
+        );
+        let (status, refused) = remote(&rig, "GET", "/v1/views/operations", &work, None).await;
+        assert_eq!(
+            (status, reason(&refused)),
+            (403, "SW_CLIENT_DEVICE_FORBIDDEN"),
+            "{label} must be refused GET /v1/views/operations: {refused}"
+        );
+        let (status, refused) = remote(&rig, "GET", "/v1/events?context=work", &[], None).await;
+        assert_eq!(
+            (status, reason(&refused)),
+            (403, "SW_CLIENT_DEVICE_FORBIDDEN"),
+            "{label} must be refused GET /v1/events: {refused}"
+        );
+    }
+}

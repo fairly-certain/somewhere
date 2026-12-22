@@ -83,13 +83,15 @@ fn demands_input(permissions: Option<&str>) -> bool {
     permissions.is_some_and(|p| p.trim().eq_ignore_ascii_case("interactive"))
 }
 
-/// Rewrites a screen offer's input fields to the effective capabilities.
-pub(crate) fn clamp_offer_input(offer: &mut Value, effective: &SeatCapabilities) {
-    if !effective.input
-        && let Some(obj) = offer.as_object_mut()
-    {
-        drop(obj.insert("allow_input".into(), json!(false)));
-        drop(obj.insert("permissions".into(), json!("view_only")));
+/// Rewrites a screen offer's input, microphone and camera fields to the effective capabilities.
+pub(crate) fn clamp_offer_capabilities(offer: &mut Value, effective: &SeatCapabilities) {
+    if let Some(obj) = offer.as_object_mut() {
+        if !effective.input {
+            drop(obj.insert("allow_input".into(), json!(false)));
+            drop(obj.insert("permissions".into(), json!("view_only")));
+        }
+        drop(obj.insert("allow_mic".into(), json!(effective.mic)));
+        drop(obj.insert("allow_camera".into(), json!(effective.camera)));
     }
 }
 
@@ -275,6 +277,14 @@ impl Coordinator {
                 let grant = self.authorize_peer_daemon(caller, &seat)?;
                 let asked = SeatCapabilities {
                     input: offer.get("allow_input").and_then(Value::as_bool) == Some(true),
+                    mic: offer
+                        .get("allow_mic")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(grant.capabilities.mic),
+                    camera: offer
+                        .get("allow_camera")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(grant.capabilities.camera),
                     ..SeatCapabilities::VIEW_AND_INPUT
                 };
                 let effective = clamp_capabilities(
@@ -289,7 +299,7 @@ impl Coordinator {
                 }
             }
         };
-        clamp_offer_input(offer, &admission.effective);
+        clamp_offer_capabilities(offer, &admission.effective);
         Ok(admission)
     }
 

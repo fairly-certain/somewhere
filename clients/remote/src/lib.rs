@@ -32,7 +32,9 @@ pub mod config;
 pub mod connector;
 pub mod direct;
 pub mod endpoint;
+pub mod failover;
 pub mod ffi;
+pub mod hosts;
 pub mod lifecycle;
 pub mod tailnet_bind;
 #[cfg(unix)]

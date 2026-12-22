@@ -39,6 +39,8 @@ mod seat_tests_federated;
 mod seat_tests_flows;
 #[cfg(test)]
 mod seat_tests_grants;
+#[cfg(test)]
+mod seat_tests_shift_left;
 pub(super) mod status;
 
 use std::collections::BTreeMap;

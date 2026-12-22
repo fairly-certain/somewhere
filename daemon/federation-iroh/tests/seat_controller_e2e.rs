@@ -899,7 +899,7 @@ async fn controller_pairs_starts_relays_stops_and_locks_down_over_direct_https_a
             .unwrap();
         assert!(matches!(
             stranger.list_seats_json(),
-            Err(RemoteFfiError::Daemon { .. })
+            Err(RemoteFfiError::AuthRefused { .. })
         ));
         // A wrong pin never reaches the daemon.
         let wrong = controller(&store);
@@ -972,7 +972,7 @@ async fn controller_pairs_starts_relays_stops_and_locks_down_over_direct_https_a
                     VI_PIN.into(),
                     None,
                 ),
-                Err(RemoteFfiError::Daemon { .. })
+                Err(RemoteFfiError::AuthRefused { .. })
             ));
         }
         // A remote controller cannot clear it: only the local socket's unsigned clear does.

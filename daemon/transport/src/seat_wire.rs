@@ -23,16 +23,22 @@ pub struct SeatCapabilities {
     #[serde(default)]
     pub clipboard_write: bool,
     #[serde(default)]
+    pub mic: bool,
+    #[serde(default)]
+    pub camera: bool,
+    #[serde(default)]
     pub diagnostics_stress: bool,
 }
 
 impl SeatCapabilities {
-    /// View and input: what a pairing grants unless told otherwise.
+    /// View, input, mic and camera: what a pairing grants unless told otherwise.
     pub const VIEW_AND_INPUT: Self = Self {
         view: true,
         input: true,
         clipboard_read: false,
         clipboard_write: false,
+        mic: true,
+        camera: true,
         diagnostics_stress: false,
     };
 
@@ -42,16 +48,20 @@ impl SeatCapabilities {
         input: true,
         clipboard_read: true,
         clipboard_write: true,
+        mic: true,
+        camera: true,
         diagnostics_stress: true,
     };
 
-    /// View, input and both clipboard directions, never `diagnostics_stress`: the `full`
-    /// preset.
+    /// View, input, mic, camera and both clipboard directions, never `diagnostics_stress`:
+    /// the `full` preset.
     pub const FULL: Self = Self {
         view: true,
         input: true,
         clipboard_read: true,
         clipboard_write: true,
+        mic: true,
+        camera: true,
         diagnostics_stress: false,
     };
 
@@ -61,6 +71,8 @@ impl SeatCapabilities {
         input: false,
         clipboard_read: false,
         clipboard_write: false,
+        mic: false,
+        camera: false,
         diagnostics_stress: false,
     };
 
@@ -87,14 +99,16 @@ impl SeatCapabilities {
         Ok(explicit.or(named))
     }
 
-    /// The enabled capability names, sorted: `clipboard_read`, `clipboard_write`,
-    /// `diagnostics_stress`, `input`, `view`.
+    /// The enabled capability names, sorted: `camera`, `clipboard_read`, `clipboard_write`,
+    /// `diagnostics_stress`, `input`, `mic`, `view`.
     pub fn names(&self) -> Vec<&'static str> {
         [
+            ("camera", self.camera),
             ("clipboard_read", self.clipboard_read),
             ("clipboard_write", self.clipboard_write),
             ("diagnostics_stress", self.diagnostics_stress),
             ("input", self.input),
+            ("mic", self.mic),
             ("view", self.view),
         ]
         .into_iter()
@@ -114,6 +128,8 @@ impl SeatCapabilities {
             input: self.input && other.input,
             clipboard_read: self.clipboard_read && other.clipboard_read,
             clipboard_write: self.clipboard_write && other.clipboard_write,
+            mic: self.mic && other.mic,
+            camera: self.camera && other.camera,
             diagnostics_stress: self.diagnostics_stress && other.diagnostics_stress,
         }
     }
@@ -436,6 +452,10 @@ pub struct SeatAccessRequestSubmit {
     pub controller_spki_b64: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timestamp_unix_s: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature_b64: Option<String>,
 }
 
 /// `POST /v1/devices/seat/access-request/dismiss`: dismisses a pending local access request.
@@ -513,11 +533,11 @@ mod tests {
         let msg = req.signing_message();
         let lines: Vec<&str> = msg.split('\n').collect();
         assert_eq!(lines[0], "sw-seat-session-v1");
-        assert_eq!(lines[4], "input,view");
+        assert_eq!(lines[4], "camera,input,mic,view");
         assert_eq!(lines.len(), 10);
         assert_eq!(
             SeatCapabilities::ALL.csv(),
-            "clipboard_read,clipboard_write,diagnostics_stress,input,view"
+            "camera,clipboard_read,clipboard_write,diagnostics_stress,input,mic,view"
         );
     }
 
@@ -611,7 +631,8 @@ mod tests {
             "principal": "p256:00",
             "seat": "host",
             "caps": { "view": true, "input": true, "clipboard_read": false,
-                      "clipboard_write": false, "diagnostics_stress": false },
+                      "clipboard_write": false, "mic": true, "camera": true,
+                      "diagnostics_stress": false },
             "caps_preset": "interactive",
             "presence": "unattended",
             "context": "org",

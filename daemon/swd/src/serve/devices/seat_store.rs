@@ -29,7 +29,9 @@ mod screens;
 
 pub(crate) use requests::{ACCESS_REQUEST_DEFAULT_TTL_S, AccessRequestOutcome, SeatAccessRequest};
 #[cfg(test)]
-pub(crate) use requests::{MAX_PENDING_ACCESS_REQUESTS, SW_SEAT_ACCESS_REQUEST_LIMIT};
+pub(crate) use requests::{
+    MAX_PENDING_ACCESS_REQUESTS, MAX_PENDING_ACCESS_REQUESTS_PER_PEER, SW_SEAT_ACCESS_REQUEST_LIMIT,
+};
 
 fn screen_cleanup_key(link: &ViewedScreenLink) -> String {
     format!(
@@ -562,6 +564,28 @@ impl SeatGrantStore {
                 grant.last_authenticated_unix_s = now;
             }
             Ok(Some(grant))
+        })
+    }
+
+    /// Whether `principal_id` holds ANY active `PrincipalKind::Device` grant across any seat
+    /// at `now`.
+    pub(crate) fn has_any_active_device_grant(
+        &self,
+        principal_id: &str,
+        now: i64,
+    ) -> Result<bool, EffectError> {
+        self.with(|tx| {
+            let mut stmt = tx
+                .prepare(&format!(
+                    "SELECT {COLUMNS} FROM seat_grants WHERE principal_kind = ?1 AND principal_id = ?2 AND revoked_at_unix_s IS NULL"
+                ))
+                .map_err(store_error)?;
+            let grants = stmt
+                .query_map(params![PrincipalKind::Device.as_str(), principal_id], read_row)
+                .map_err(store_error)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(store_error)?;
+            Ok(grants.iter().any(|g| g.is_active(now)))
         })
     }
 

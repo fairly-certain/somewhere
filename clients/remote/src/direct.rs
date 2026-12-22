@@ -227,6 +227,7 @@ pub struct DirectHttpsConnector {
     server_name: ServerName<'static>,
     tls: Arc<ClientConfig>,
     binding: Option<TailnetBinding>,
+    connect_timeout_override: Option<Duration>,
 }
 
 impl std::fmt::Debug for DirectHttpsConnector {
@@ -247,6 +248,13 @@ impl DirectHttpsConnector {
     #[must_use]
     pub fn with_tailnet_binding(mut self, key: ControllerKey, clock: Arc<dyn HostClock>) -> Self {
         self.binding = Some(TailnetBinding { key, clock });
+        self
+    }
+
+    /// Overrides the TCP+TLS dial timeout (e.g. bounded 3s racing for failover or lockdown).
+    #[must_use]
+    pub fn with_connect_timeout(mut self, timeout: Duration) -> Self {
+        self.connect_timeout_override = Some(timeout);
         self
     }
 
@@ -308,6 +316,7 @@ impl DirectHttpsConnector {
             server_name,
             tls: Arc::new(tls),
             binding: None,
+            connect_timeout_override: None,
         })
     }
 
@@ -396,9 +405,12 @@ fn dial_tcp_with_timeout(addr: &str, timeout: Duration) -> io::Result<TcpStream>
 
 impl StreamConnector for DirectHttpsConnector {
     fn connect(&self, timeout: Duration) -> io::Result<Box<dyn ClientStream>> {
-        let mut tcp = dial_tcp_with_timeout(&self.addr, timeout)?;
-        tcp.set_read_timeout(Some(timeout))?;
-        tcp.set_write_timeout(Some(timeout))?;
+        let effective_timeout = self
+            .connect_timeout_override
+            .map_or(timeout, |cap| cap.min(timeout));
+        let mut tcp = dial_tcp_with_timeout(&self.addr, effective_timeout)?;
+        tcp.set_read_timeout(Some(effective_timeout))?;
+        tcp.set_write_timeout(Some(effective_timeout))?;
         let mut conn = ClientConnection::new(Arc::clone(&self.tls), self.server_name.clone())
             .map_err(io::Error::other)?;
         while conn.is_handshaking() {

@@ -503,6 +503,7 @@ pub(super) struct ScreenSpec {
     pub(super) permissions: &'static str,
     pub(super) allow_input: bool,
     pub(super) max_fps: Option<u32>,
+    pub(super) video_chroma: Option<&'static str>,
     pub(super) pifs_capabilities: Option<ScreenPifsCapabilities>,
 }
 
@@ -519,6 +520,11 @@ impl ScreenSpec {
         )
         .map_err(intent_args)?;
         let max_fps = sanitize::normalize_max_fps(params.max_fps).map_err(intent_args)?;
+        let video_chroma = super::devices::sanitize_self::normalize_chroma(
+            params.video_chroma.as_deref(),
+            "video_chroma",
+        )
+        .map_err(intent_args)?;
         Ok(Self {
             source_mode: normalize_screen_source_mode(&params.source_mode)?,
             viewer_node_id: node_id(&params.viewer_node_id, "viewer_node_id")?,
@@ -530,6 +536,7 @@ impl ScreenSpec {
             permissions,
             allow_input: permissions == "interactive",
             max_fps,
+            video_chroma,
             pifs_capabilities: params.pifs_capabilities,
         })
     }

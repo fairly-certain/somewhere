@@ -75,7 +75,7 @@ fn session_message_matches_the_frozen_layout() {
     };
     assert_eq!(
         req.signing_message(),
-        "sw-seat-session-v1\np256:abc\ndmn_host\nhost\ninput,view\nvo\nvi\nn1\n100\n160"
+        "sw-seat-session-v1\np256:abc\ndmn_host\nhost\ncamera,input,mic,view\nvo\nvi\nn1\n100\n160"
     );
     assert_eq!(
         pair_redeem_message("tok", "p256:abc", 42),
@@ -205,4 +205,16 @@ fn lockdown_engage_is_signed_over_the_frozen_message() {
     let mut clear = signed;
     clear.locked = false;
     assert!(clear.verify().is_err());
+}
+
+#[test]
+fn short_code_and_access_request_message_match_daemon() {
+    let key = controller();
+    let code = controller_short_code(&key.spki_b64()).unwrap();
+    assert_eq!(code.len(), 9);
+    assert_eq!(code.as_bytes()[4], b'-');
+    assert_eq!(
+        seat_access_request_message("p256:abc", "dmn_peer", "Phone", 42),
+        "sw-seat-access-request-v1\np256:abc\ndmn_peer\nPhone\n42"
+    );
 }

@@ -5,11 +5,13 @@ use serde::{Deserialize, Serialize};
 use super::SeatAuthError;
 
 /// The capability names a seat grant or session request carries, in sorted order.
-pub const SEAT_CAPABILITY_NAMES: [&str; 5] = [
+pub const SEAT_CAPABILITY_NAMES: [&str; 7] = [
+    "camera",
     "clipboard_read",
     "clipboard_write",
     "diagnostics_stress",
     "input",
+    "mic",
     "view",
 ];
 
@@ -25,6 +27,10 @@ pub struct SeatCapabilities {
     #[serde(default)]
     pub clipboard_write: bool,
     #[serde(default)]
+    pub mic: bool,
+    #[serde(default)]
+    pub camera: bool,
+    #[serde(default)]
     pub diagnostics_stress: bool,
 }
 
@@ -38,12 +44,14 @@ impl SeatCapabilities {
         }
     }
 
-    /// Watch and drive the keyboard and pointer.
+    /// Watch, drive the keyboard and pointer, and use mic/camera.
     #[must_use]
     pub fn interactive() -> Self {
         Self {
             view: true,
             input: true,
+            mic: true,
+            camera: true,
             ..Self::default()
         }
     }
@@ -56,6 +64,8 @@ impl SeatCapabilities {
             input: true,
             clipboard_read: true,
             clipboard_write: true,
+            mic: true,
+            camera: true,
             diagnostics_stress: false,
         }
     }
@@ -72,15 +82,17 @@ impl SeatCapabilities {
         }
     }
 
-    /// The enabled capability names, sorted and comma-joined (`"input,view"`): the form the
-    /// canonical `sw-seat-session-v1` message signs.
+    /// The enabled capability names, sorted and comma-joined (`"camera,input,mic,view"`): the
+    /// form the canonical `sw-seat-session-v1` message signs.
     #[must_use]
     pub fn caps_csv(&self) -> String {
         let enabled = [
+            self.camera,
             self.clipboard_read,
             self.clipboard_write,
             self.diagnostics_stress,
             self.input,
+            self.mic,
             self.view,
         ];
         SEAT_CAPABILITY_NAMES
@@ -100,6 +112,8 @@ impl SeatCapabilities {
                 "input" => caps.input = true,
                 "clipboard_read" => caps.clipboard_read = true,
                 "clipboard_write" => caps.clipboard_write = true,
+                "mic" => caps.mic = true,
+                "camera" => caps.camera = true,
                 "diagnostics_stress" => caps.diagnostics_stress = true,
                 other => {
                     return Err(SeatAuthError::Invalid {
@@ -118,6 +132,8 @@ impl SeatCapabilities {
             && (!self.input || allowed.input)
             && (!self.clipboard_read || allowed.clipboard_read)
             && (!self.clipboard_write || allowed.clipboard_write)
+            && (!self.mic || allowed.mic)
+            && (!self.camera || allowed.camera)
             && (!self.diagnostics_stress || allowed.diagnostics_stress)
     }
 }
@@ -289,11 +305,14 @@ mod tests {
 
     #[test]
     fn caps_csv_is_sorted_and_joins_enabled_names() {
-        assert_eq!(SeatCapabilities::interactive().caps_csv(), "input,view");
+        assert_eq!(
+            SeatCapabilities::interactive().caps_csv(),
+            "camera,input,mic,view"
+        );
         assert_eq!(SeatCapabilities::default().caps_csv(), "");
         assert_eq!(
             SeatCapabilities::full().caps_csv(),
-            "clipboard_read,clipboard_write,input,view"
+            "camera,clipboard_read,clipboard_write,input,mic,view"
         );
         let all = SeatCapabilities {
             diagnostics_stress: true,
@@ -301,7 +320,7 @@ mod tests {
         };
         assert_eq!(
             all.caps_csv(),
-            "clipboard_read,clipboard_write,diagnostics_stress,input,view"
+            "camera,clipboard_read,clipboard_write,diagnostics_stress,input,mic,view"
         );
         assert_eq!(SeatCapabilities::from_csv(&all.caps_csv()).unwrap(), all);
         assert!(SeatCapabilities::from_csv("view,root").is_err());

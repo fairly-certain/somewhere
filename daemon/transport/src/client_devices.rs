@@ -46,6 +46,9 @@ pub const SW_CLIENT_DEVICE_REVOKED: Reason = Reason::new("SW_CLIENT_DEVICE_REVOK
 /// A Context, or every Context, the device was not enrolled for.
 pub const SW_CLIENT_DEVICE_CONTEXT_FORBIDDEN: Reason =
     Reason::new("SW_CLIENT_DEVICE_CONTEXT_FORBIDDEN");
+/// Prefix of `login_or_owner_grant` for devices enrolled through seat pairing or seat grants.
+pub const SEAT_OWNER_GRANT_PREFIX: &str = "owner_grant:seat-";
+
 /// A route a client device, or a delegated run, may not reach.
 pub const SW_CLIENT_DEVICE_FORBIDDEN: Reason = Reason::new("SW_CLIENT_DEVICE_FORBIDDEN");
 /// An enrolment or revocation request that is malformed or conflicts with a record.

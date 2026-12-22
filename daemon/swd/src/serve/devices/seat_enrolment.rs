@@ -20,7 +20,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use sw_kernel::{Code, ContextId, EffectError};
-use sw_transport::client_devices::SW_CLIENT_DEVICE_UNKNOWN;
+use sw_transport::client_devices::{SEAT_OWNER_GRANT_PREFIX, SW_CLIENT_DEVICE_UNKNOWN};
 use sw_transport::{ClientDevices, EnrollClientDeviceRequest};
 
 use super::Coordinator;
@@ -286,5 +286,61 @@ impl Coordinator {
                 )
             }
         }
+    }
+
+    /// Revokes any active seat-scoped `ClientDevices` record for `keys` that no longer has an
+    /// active `seat_grants` row at `now`. Non-seat API client devices are never touched.
+    pub(super) async fn revoke_orphaned_seat_devices_for_keys(
+        &self,
+        keys: &[String],
+        now: i64,
+    ) -> Result<(), EffectError> {
+        let Some((devices, _)) = self.seat.client_devices.get().cloned() else {
+            return Ok(());
+        };
+        let _guard = self.seat.enrolment_lock.lock().await;
+        for key in keys {
+            if self.seat.store.has_any_active_device_grant(key, now)? {
+                continue;
+            }
+            if let Some(dev) = devices.lookup_by_key(key).await?
+                && dev.is_active()
+                && dev
+                    .login_or_owner_grant
+                    .starts_with(SEAT_OWNER_GRANT_PREFIX)
+            {
+                let _ = devices.revoke(&dev.device_id).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Scans all active seat-scoped `ClientDevices` records and revokes any whose `device_key`
+    /// has no remaining active `seat_grants` row at `now`. Non-seat records are untouched.
+    pub(super) async fn revoke_all_orphaned_seat_devices(
+        &self,
+        now: i64,
+    ) -> Result<(), EffectError> {
+        let Some((devices, _)) = self.seat.client_devices.get().cloned() else {
+            return Ok(());
+        };
+        let _guard = self.seat.enrolment_lock.lock().await;
+        for dev in devices.list().await? {
+            if !dev.is_active()
+                || !dev
+                    .login_or_owner_grant
+                    .starts_with(SEAT_OWNER_GRANT_PREFIX)
+            {
+                continue;
+            }
+            if !self
+                .seat
+                .store
+                .has_any_active_device_grant(&dev.device_key, now)?
+            {
+                let _ = devices.revoke(&dev.device_id).await?;
+            }
+        }
+        Ok(())
     }
 }

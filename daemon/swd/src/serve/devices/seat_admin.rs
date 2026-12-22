@@ -207,14 +207,23 @@ impl Coordinator {
             .filter(|g| !g.is_empty());
         let revoked = self.seat.store.revoke(grant_id, principal, now)?;
         self.invalidate_all_peer_cache();
+        let mut device_keys: Vec<String> = Vec::new();
         let mut result = Ok(());
         for grant in &revoked {
+            if grant.principal_kind == PrincipalKind::Device
+                && !device_keys.iter().any(|k| k == &grant.principal_id)
+            {
+                device_keys.push(grant.principal_id.clone());
+            }
             let teardown = self
                 .teardown_principal(grant.principal_kind, &grant.principal_id)
                 .await;
             result = result.and(teardown);
         }
-        result?;
+        let cleanup = self
+            .revoke_orphaned_seat_devices_for_keys(&device_keys, now)
+            .await;
+        result.and(cleanup)?;
         let rows: Vec<Value> = revoked.iter().map(|g| g.to_json(now)).collect();
         Ok(json!({ "revoked": rows }))
     }
@@ -319,6 +328,7 @@ impl Coordinator {
             let revoked = persisted.and_then(|()| self.seat.store.revoke_unattended(now));
             let closed = self.teardown_all_sessions().await;
             let revoked = revoked?;
+            self.revoke_all_orphaned_seat_devices(now).await?;
             tracing::warn!(by = ?controller_key_id, leases_revoked = revoked, "seat.lockdown: engaged; attempted teardown of every seat session");
             (closed?, revoked)
         } else {

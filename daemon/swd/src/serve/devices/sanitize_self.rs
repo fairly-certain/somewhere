@@ -36,6 +36,34 @@ pub(crate) fn normalize_max_fps(raw: Option<u32>) -> Result<Option<u32>, EffectE
     }
 }
 
+/// Validates an optional Seat v2 video chroma format (`"nv12"` or `"p010_10"`).
+pub(crate) fn normalize_chroma(
+    raw: Option<&str>,
+    field: &str,
+) -> Result<Option<&'static str>, EffectError> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "nv12" => Ok(Some("nv12")),
+        "p010_10" => Ok(Some("p010_10")),
+        _ => Err(fail(
+            Code::Failed,
+            "SW_DEVICE_SEAT_PROTOCOL",
+            format!("invalid {field} {raw:?} (expected nv12|p010_10)"),
+        )),
+    }
+}
+
+/// Parses and validates an optional chroma field (`video_chroma` or `negotiated_chroma`).
+pub(crate) fn parse_optional_chroma(
+    msg: &Value,
+    field: &str,
+) -> Result<Option<&'static str>, EffectError> {
+    let raw = str_field(msg, field)?;
+    normalize_chroma(raw, field)
+}
+
 /// Parses and validates an optional `max_fps` field on a Seat v2 JSON offer (`1..=240`).
 pub(crate) fn parse_optional_max_fps(offer: &Value) -> Result<Option<u32>, EffectError> {
     match offer.get("max_fps") {
@@ -90,12 +118,13 @@ pub(crate) fn parse_optional_pifs_capabilities(
 }
 
 /// Applies optional v2 offer extension fields (`viewer_media_node_id`, `max_fps`,
-/// `pifs_capabilities`) to a JSON offer object, omitting absent values cleanly.
+/// `pifs_capabilities`, `video_chroma`) to a JSON offer object, omitting absent values cleanly.
 pub(crate) fn apply_optional_offer_fields(
     offer: &mut Value,
     viewer_media_node_id: Option<&str>,
     max_fps: Option<u32>,
     pifs_capabilities: Option<ScreenPifsCapabilities>,
+    video_chroma: Option<&'static str>,
 ) {
     let Some(obj) = offer.as_object_mut() else {
         return;
@@ -117,6 +146,9 @@ pub(crate) fn apply_optional_offer_fields(
             obj.remove("pifs_capabilities");
         }
     }
+    if let Some(chroma) = video_chroma {
+        obj.insert("video_chroma".to_owned(), serde_json::json!(chroma));
+    }
 }
 
 /// Fields for building a direct v2 `ScreenShareOffer` (client-owned viewer identity).
@@ -132,6 +164,7 @@ pub(crate) struct DirectScreenOfferParams<'a> {
     pub(crate) permissions: &'static str,
     pub(crate) allow_input: bool,
     pub(crate) max_fps: Option<u32>,
+    pub(crate) video_chroma: Option<&'static str>,
     pub(crate) pifs_capabilities: Option<ScreenPifsCapabilities>,
     pub(crate) control_candidates: &'a [Value],
     pub(crate) media_candidates: &'a [Value],
@@ -162,6 +195,7 @@ pub(crate) fn build_direct_screen_offer(params: &DirectScreenOfferParams<'_>) ->
         params.viewer_media_node_id,
         params.max_fps,
         params.pifs_capabilities,
+        params.video_chroma,
     );
     (offer, token)
 }
@@ -294,6 +328,7 @@ pub(crate) fn validate_self_screen_answer(
         format!("local host {host_label} echoed session_binding_token in its answer"),
     )?;
 
+    let negotiated_chroma = parse_optional_chroma(answer, "negotiated_chroma")?;
     let iroh = super::seat_iroh::sanitize_iroh_field(answer)?;
     sanitize_self_candidates(answer, own_ts_ips, allow_loopback, iroh.is_some())?;
     put(
@@ -304,6 +339,7 @@ pub(crate) fn validate_self_screen_answer(
             ("pin_scheme", Some(json!(pin_scheme))),
             ("direction", Some(json!(direction))),
             ("permissions", Some(json!(permissions))),
+            ("negotiated_chroma", negotiated_chroma.map(|c| json!(c))),
         ],
     )
 }
@@ -431,6 +467,23 @@ mod seat_v2_contract_tests {
                 "SW_DEVICE_SEAT_PROTOCOL",
                 "wrong error reason for {invalid}"
             );
+        }
+    }
+
+    #[test]
+    fn seat_v2_chroma_allowlist_preserves_valid_and_rejects_invalid() {
+        assert_eq!(normalize_chroma(None, "video_chroma").unwrap(), None);
+        assert_eq!(
+            normalize_chroma(Some("nv12"), "video_chroma").unwrap(),
+            Some("nv12")
+        );
+        assert_eq!(
+            normalize_chroma(Some("P010_10"), "negotiated_chroma").unwrap(),
+            Some("p010_10")
+        );
+        for bad in ["rgb24", "i444", ""] {
+            let err = normalize_chroma(Some(bad), "video_chroma").unwrap_err();
+            assert_eq!(err.reason.as_str(), "SW_DEVICE_SEAT_PROTOCOL");
         }
     }
 }

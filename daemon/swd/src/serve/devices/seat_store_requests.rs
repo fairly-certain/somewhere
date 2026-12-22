@@ -19,6 +19,8 @@ use crate::serve::devices_agent::fail;
 pub(crate) const ACCESS_REQUEST_DEFAULT_TTL_S: i64 = 24 * 3600;
 /// Maximum number of distinct unexpired pending access requests stored on one host.
 pub(crate) const MAX_PENDING_ACCESS_REQUESTS: usize = 32;
+/// Maximum number of pending access requests originating from a single peer daemon.
+pub(crate) const MAX_PENDING_ACCESS_REQUESTS_PER_PEER: usize = 8;
 /// Reason returned when the pending access request table is full.
 pub(crate) const SW_SEAT_ACCESS_REQUEST_LIMIT: &str = "SW_SEAT_ACCESS_REQUEST_LIMIT";
 
@@ -30,7 +32,8 @@ const SEAT_ACCESS_REQUESTS_DDL: &str = "CREATE TABLE IF NOT EXISTS seat_access_r
     requested_by_daemon TEXT NOT NULL,
     requested_by_label TEXT NOT NULL,
     requested_at_unix_s INTEGER NOT NULL,
-    expires_at_unix_s INTEGER NOT NULL
+    expires_at_unix_s INTEGER NOT NULL,
+    controller_signed INTEGER NOT NULL DEFAULT 0
 ) STRICT;";
 
 const SEAT_PENDING_ENROLMENTS_TABLE: &str = "seat_pending_enrolments";
@@ -41,7 +44,7 @@ const SEAT_PENDING_ENROLMENTS_DDL: &str = "CREATE TABLE IF NOT EXISTS seat_pendi
     created_at_unix_s INTEGER NOT NULL
 ) STRICT;";
 
-const REQUEST_COLUMNS: &str = "controller_key_id, controller_spki_b64, label, requested_by_daemon, requested_by_label, requested_at_unix_s, expires_at_unix_s";
+const REQUEST_COLUMNS: &str = "controller_key_id, controller_spki_b64, label, requested_by_daemon, requested_by_label, requested_at_unix_s, expires_at_unix_s, controller_signed";
 
 /// One pending seat access request waiting for local host approval.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -53,6 +56,8 @@ pub(crate) struct SeatAccessRequest {
     pub(crate) requested_by_label: String,
     pub(crate) requested_at_unix_s: i64,
     pub(crate) expires_at_unix_s: i64,
+    pub(crate) controller_signed: bool,
+    pub(crate) verification_code: String,
 }
 
 /// Outcome of atomically recording a pending access request only when ungranted.
@@ -72,14 +77,19 @@ pub(crate) struct PendingEnrolment {
 }
 
 fn read_request_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SeatAccessRequest> {
+    let controller_spki_b64: String = row.get(1)?;
+    let verification_code =
+        sw_transport::seat_crypto::controller_short_code(&controller_spki_b64).unwrap_or_default();
     Ok(SeatAccessRequest {
         controller_key_id: row.get(0)?,
-        controller_spki_b64: row.get(1)?,
+        controller_spki_b64,
         label: row.get(2)?,
         requested_by_daemon: row.get(3)?,
         requested_by_label: row.get(4)?,
         requested_at_unix_s: row.get(5)?,
         expires_at_unix_s: row.get(6)?,
+        controller_signed: row.get::<_, i64>(7)? != 0,
+        verification_code,
     })
 }
 
@@ -95,9 +105,31 @@ fn read_pending_enrolment_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Pendi
 /// Ensures the additive `seat_access_requests` and `seat_pending_enrolments` auxiliary tables
 /// exist without disturbing existing `swd.seat-grants.db` catalogues or grants.
 pub(super) fn ensure_tables(store: &mut Store) -> Result<(), StoreError> {
-    let _ = store.ensure_auxiliary(SEAT_ACCESS_REQUESTS_TABLE, SEAT_ACCESS_REQUESTS_DDL, |_| {
-        Ok(())
-    })?;
+    let req_created =
+        store.ensure_auxiliary(SEAT_ACCESS_REQUESTS_TABLE, SEAT_ACCESS_REQUESTS_DDL, |_| {
+            Ok(())
+        })?;
+    if !req_created {
+        store.full(|tx| {
+            let mut stmt = tx
+                .prepare("PRAGMA table_info(seat_access_requests)")
+                .map_err(StoreError::Statement)?;
+            let cols = stmt
+                .query_map([], |r| r.get::<_, String>(1))
+                .map_err(StoreError::Statement)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(StoreError::Statement)?;
+            drop(stmt);
+            if !cols.iter().any(|c| c == "controller_signed") {
+                tx.execute(
+                    "ALTER TABLE seat_access_requests ADD COLUMN controller_signed INTEGER NOT NULL DEFAULT 0",
+                    [],
+                )
+                .map_err(StoreError::Statement)?;
+            }
+            Ok(())
+        })?;
+    }
     let created = store.ensure_auxiliary(
         SEAT_PENDING_ENROLMENTS_TABLE,
         SEAT_PENDING_ENROLMENTS_DDL,
@@ -175,15 +207,15 @@ fn upsert_access_request_in(
         [now],
     )
     .map_err(store_error)?;
-    let exists: Option<i64> = tx
+    let existing_peer: Option<String> = tx
         .query_row(
-            "SELECT 1 FROM seat_access_requests WHERE controller_key_id = ?1",
+            "SELECT requested_by_daemon FROM seat_access_requests WHERE controller_key_id = ?1",
             [&req.controller_key_id],
             |r| r.get(0),
         )
         .optional()
         .map_err(store_error)?;
-    if exists.is_none() {
+    if existing_peer.is_none() {
         let count: i64 = tx
             .query_row("SELECT COUNT(*) FROM seat_access_requests", [], |r| {
                 r.get(0)
@@ -199,16 +231,37 @@ fn upsert_access_request_in(
             ));
         }
     }
+    if existing_peer.as_deref() != Some(req.requested_by_daemon.as_str()) {
+        let peer_count: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM seat_access_requests WHERE requested_by_daemon = ?1",
+                [&req.requested_by_daemon],
+                |r| r.get(0),
+            )
+            .map_err(store_error)?;
+        if usize::try_from(peer_count).unwrap_or(usize::MAX) >= MAX_PENDING_ACCESS_REQUESTS_PER_PEER
+        {
+            return Err(fail(
+                Code::Failed,
+                SW_SEAT_ACCESS_REQUEST_LIMIT,
+                format!(
+                    "pending seat access request limit per peer ({MAX_PENDING_ACCESS_REQUESTS_PER_PEER}) reached for {}; approve or dismiss existing requests first",
+                    req.requested_by_daemon
+                ),
+            ));
+        }
+    }
     tx.execute(
         &format!(
-            "INSERT INTO seat_access_requests ({REQUEST_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            "INSERT INTO seat_access_requests ({REQUEST_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
              ON CONFLICT(controller_key_id) DO UPDATE SET
                controller_spki_b64 = excluded.controller_spki_b64,
                label = excluded.label,
                requested_by_daemon = excluded.requested_by_daemon,
                requested_by_label = excluded.requested_by_label,
                requested_at_unix_s = excluded.requested_at_unix_s,
-               expires_at_unix_s = excluded.expires_at_unix_s"
+               expires_at_unix_s = excluded.expires_at_unix_s,
+               controller_signed = excluded.controller_signed"
         ),
         params![
             req.controller_key_id,
@@ -218,6 +271,7 @@ fn upsert_access_request_in(
             req.requested_by_label,
             req.requested_at_unix_s,
             req.expires_at_unix_s,
+            i64::from(req.controller_signed),
         ],
     )
     .map_err(store_error)?;

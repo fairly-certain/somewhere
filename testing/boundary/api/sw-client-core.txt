@@ -534,10 +534,12 @@ sw_client_core::SeatAuthError::Key: Key { detail: String }
 sw_client_core::SeatAuthError::Signer: Signer { detail: String }
 sw_client_core::SeatAuthError::Sovereignty: Sovereignty { url: String, host: String }
 sw_client_core::SeatAuthError::Verify: Verify { detail: String }
+sw_client_core::SeatCapabilities.camera: bool
 sw_client_core::SeatCapabilities.clipboard_read: bool
 sw_client_core::SeatCapabilities.clipboard_write: bool
 sw_client_core::SeatCapabilities.diagnostics_stress: bool
 sw_client_core::SeatCapabilities.input: bool
+sw_client_core::SeatCapabilities.mic: bool
 sw_client_core::SeatCapabilities.view: bool
 sw_client_core::SeatCapabilities: impl SeatCapabilities :: fn caps_csv(&self) -> String
 sw_client_core::SeatCapabilities: impl SeatCapabilities :: fn from_csv(raw: &str) -> Result<Self, SeatAuthError>
@@ -1115,7 +1117,8 @@ sw_client_core::seat_auth::HEADER_CLIENT_TIMESTAMP: const HEADER_CLIENT_TIMESTAM
 sw_client_core::seat_auth::IrohMediaEndpoints: pub use sw_client_core::IrohMediaEndpoints
 sw_client_core::seat_auth::P256Signer: pub use sw_client_core::P256Signer
 sw_client_core::seat_auth::RelayDescriptor: pub use sw_client_core::RelayDescriptor
-sw_client_core::seat_auth::SEAT_CAPABILITY_NAMES: const SEAT_CAPABILITY_NAMES: [&str; 5] = ["clipboard_read", "clipboard_write", "diagnostics_stress", "input", "view"]
+sw_client_core::seat_auth::SEAT_ACCESS_REQUEST_DOMAIN: const SEAT_ACCESS_REQUEST_DOMAIN: &str = "sw-seat-access-request-v1"
+sw_client_core::seat_auth::SEAT_CAPABILITY_NAMES: const SEAT_CAPABILITY_NAMES: [&str; 7] = ["camera", "clipboard_read", "clipboard_write", "diagnostics_stress", "input", "mic", "view"]
 sw_client_core::seat_auth::SEAT_CLOCK_SKEW_S: const SEAT_CLOCK_SKEW_S: i64 = 30
 sw_client_core::seat_auth::SEAT_LOCKDOWN_DOMAIN: const SEAT_LOCKDOWN_DOMAIN: &str = "sw-seat-lockdown-v1"
 sw_client_core::seat_auth::SEAT_PAIR_DOMAIN: const SEAT_PAIR_DOMAIN: &str = "sw-seat-pair-v1"
@@ -1133,6 +1136,8 @@ sw_client_core::seat_auth::SoftwareP256Identity: pub use sw_client_core::Softwar
 sw_client_core::seat_auth::TAILNET_BIND_DOMAIN: const TAILNET_BIND_DOMAIN: &str = "sw-tailnet-bind-v1"
 sw_client_core::seat_auth::TAILNET_EXPORTER_LABEL: const TAILNET_EXPORTER_LABEL: &[u8] = b"EXPORTER-sw-tailnet-client-v1"
 sw_client_core::seat_auth::TailnetBindHeaders: pub use sw_client_core::TailnetBindHeaders
+sw_client_core::seat_auth::controller_short_code: fn controller_short_code(spki_b64: &str) -> Result<String, SeatAuthError>
+sw_client_core::seat_auth::controller_short_code_from_spki_der: fn controller_short_code_from_spki_der(spki_der: &[u8]) -> String
 sw_client_core::seat_auth::format_seat_pair_uri: fn format_seat_pair_uri(uri: SeatPairUri) -> String
 sw_client_core::seat_auth::is_public_n0_relay_host: fn is_public_n0_relay_host(host: &str) -> bool
 sw_client_core::seat_auth::key_id_from_spki: fn key_id_from_spki(spki_der: &[u8]) -> String
@@ -1142,6 +1147,7 @@ sw_client_core::seat_auth::normalize_spki_der: fn normalize_spki_der(public_key:
 sw_client_core::seat_auth::pair_redeem_message: fn pair_redeem_message(token: &str, controller_key_id: &str, timestamp_unix_s: i64) -> String
 sw_client_core::seat_auth::parse_seat_pair_uri: fn parse_seat_pair_uri(uri: String) -> Result<SeatPairUri, SeatAuthError>
 sw_client_core::seat_auth::random_nonce_hex: fn random_nonce_hex() -> Result<String, SeatAuthError>
+sw_client_core::seat_auth::seat_access_request_message: fn seat_access_request_message(controller_key_id: &str, target_daemon: &str, label: &str, timestamp_unix_s: i64) -> String
 sw_client_core::seat_auth::seat_caps_csv: fn seat_caps_csv(caps: SeatCapabilities) -> String
 sw_client_core::seat_auth::seat_key_id_from_public_key: fn seat_key_id_from_public_key(public_key: Vec<u8>) -> Result<String, SeatAuthError>
 sw_client_core::seat_auth::seat_lockdown_message: fn seat_lockdown_message(controller_key_id: &str, timestamp_unix_s: i64) -> String

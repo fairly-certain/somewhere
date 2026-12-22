@@ -31,6 +31,10 @@ pub struct PeerSeatAccessRequest {
     pub controller_key_id: String,
     pub controller_spki_b64: String,
     pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timestamp_unix_s: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature_b64: Option<String>,
 }
 
 pub(super) async fn handle_peer_seat_access_request(
@@ -89,11 +93,19 @@ mod tests {
             controller_key_id: "p256:00".into(),
             controller_spki_b64: "AAAA".into(),
             label: "iPad".into(),
+            timestamp_unix_s: Some(1_796_840_000),
+            signature_b64: Some("BBBB".into()),
         };
         let encoded = serde_json::to_string(&access_req).expect("serialize access request");
         let decoded: PeerSeatAccessRequest =
             serde_json::from_str(&encoded).expect("deserialize access request");
         assert_eq!(decoded, access_req);
+        let unsigned: PeerSeatAccessRequest = serde_json::from_str(
+            r#"{"controller_key_id":"p256:00","controller_spki_b64":"AAAA","label":"iPad"}"#,
+        )
+        .expect("unsigned desktop suggestion still deserializes");
+        assert!(unsigned.timestamp_unix_s.is_none());
+        assert!(unsigned.signature_b64.is_none());
         assert!(
             serde_json::from_str::<PeerSeatAccessRequest>(
                 r#"{"controller_key_id":"p256:00","controller_spki_b64":"AAAA","label":"iPad","extra":1}"#

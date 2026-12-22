@@ -30,6 +30,10 @@ pub const SEAT_PAIR_DOMAIN: &str = "sw-seat-pair-v1";
 pub const TAILNET_BIND_DOMAIN: &str = "sw-tailnet-bind-v1";
 /// The domain separator of a remote controller's signed emergency lockdown.
 pub const SEAT_LOCKDOWN_DOMAIN: &str = "sw-seat-lockdown-v1";
+/// The domain separator of a remote controller's signed federated access request.
+pub const SEAT_ACCESS_REQUEST_DOMAIN: &str = "sw-seat-access-request-v1";
+/// Crockford Base32 alphabet for short human verification codes (no I, L, O, U).
+const CROCKFORD_BASE32: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 /// The RFC 9266-style TLS 1.3 exporter label the tailnet client listener binds requests to.
 pub const TAILNET_EXPORTER_LABEL: &[u8] = b"EXPORTER-sw-tailnet-client-v1";
 /// How far a signed timestamp may stray from the verifier's clock, either way.
@@ -78,6 +82,32 @@ pub fn hex(bytes: &[u8]) -> String {
 /// `p256:` and the lowercase hex SHA-256 of `spki_der`.
 pub fn key_id_of_spki(spki_der: &[u8]) -> String {
     format!("{KEY_ID_PREFIX}{}", hex(&Sha256::digest(spki_der)))
+}
+
+/// Deterministic 8-char Crockford Base32 verification code (`XXXX-XXXX`, 40 bits)
+/// derived from `SHA-256(spki_der)`.
+pub fn controller_short_code_from_spki_der(spki_der: &[u8]) -> String {
+    let digest = Sha256::digest(spki_der);
+    let bits = u64::from_be_bytes([
+        0, 0, 0, digest[0], digest[1], digest[2], digest[3], digest[4],
+    ]);
+    let mut out = String::with_capacity(9);
+    for i in 0..8 {
+        if i == 4 {
+            out.push('-');
+        }
+        let shift = (7 - i) * 5;
+        let idx = ((bits >> shift) & 0x1f) as usize;
+        out.push(char::from(CROCKFORD_BASE32[idx]));
+    }
+    out
+}
+
+/// Decodes `spki_b64` and returns its `XXXX-XXXX` Crockford Base32 verification code.
+pub fn controller_short_code(spki_b64: &str) -> Result<String, SeatCryptoError> {
+    let der = decode_b64(spki_b64).ok_or(SeatCryptoError::Encoding("controller_spki_b64"))?;
+    let _ = VerifyingKey::from_public_key_der(&der).map_err(|_| SeatCryptoError::PublicKey)?;
+    Ok(controller_short_code_from_spki_der(&der))
 }
 
 /// `raw` as a normalized `p256:<64 lowercase hex>` key ID.
@@ -185,6 +215,18 @@ pub fn tailnet_bind_message(
 /// `sw-seat-lockdown-v1\n{controller_key_id}\n{timestamp_unix_s}`.
 pub fn seat_lockdown_message(controller_key_id: &str, timestamp_unix_s: i64) -> String {
     format!("{SEAT_LOCKDOWN_DOMAIN}\n{controller_key_id}\n{timestamp_unix_s}")
+}
+
+/// `sw-seat-access-request-v1\n{controller_key_id}\n{target_daemon}\n{label}\n{timestamp_unix_s}`.
+pub fn seat_access_request_message(
+    controller_key_id: &str,
+    target_daemon: &str,
+    label: &str,
+    timestamp_unix_s: i64,
+) -> String {
+    format!(
+        "{SEAT_ACCESS_REQUEST_DOMAIN}\n{controller_key_id}\n{target_daemon}\n{label}\n{timestamp_unix_s}"
+    )
 }
 
 /// Whether `timestamp` lies within `max_age` seconds of `now`, either way.
@@ -304,5 +346,22 @@ mod tests {
     fn tailnet_bind_message_uppercases_method_and_hexes_exporter() {
         let m = tailnet_bind_message("get", "/v1/views/x?a=1", 9, &[0xab, 0x01]);
         assert_eq!(m, "sw-tailnet-bind-v1\nGET\n/v1/views/x?a=1\n9\nab01");
+    }
+
+    #[test]
+    fn short_code_is_crockford_8_chars_and_access_request_message_is_frozen() {
+        let key = signing_key(7);
+        let spki = spki_b64(&key);
+        let code = controller_short_code(&spki).unwrap();
+        assert_eq!(code.len(), 9);
+        assert_eq!(code.as_bytes()[4], b'-');
+        assert!(
+            code.bytes()
+                .all(|b| b == b'-' || CROCKFORD_BASE32.contains(&b))
+        );
+        assert_eq!(
+            seat_access_request_message("p256:abc", "dmn_peer", "Phone", 42),
+            "sw-seat-access-request-v1\np256:abc\ndmn_peer\nPhone\n42"
+        );
     }
 }

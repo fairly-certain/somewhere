@@ -19,7 +19,7 @@ use std::sync::Arc;
 
 use axum::Router;
 use axum::extract::{ConnectInfo, Request, State};
-use axum::http::StatusCode;
+use axum::http::{Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::any;
@@ -27,8 +27,8 @@ use sw_kernel::{Code, Refusal};
 use tokio::net::TcpListener;
 
 use crate::client_devices::{
-    ClientDevices, SW_CLIENT_DEVICE_CONTEXT_FORBIDDEN, SW_CLIENT_DEVICE_FORBIDDEN,
-    SW_CLIENT_DEVICE_REVOKED, SW_CLIENT_DEVICE_UNKNOWN, forbidden,
+    ClientDevices, SEAT_OWNER_GRANT_PREFIX, SW_CLIENT_DEVICE_CONTEXT_FORBIDDEN,
+    SW_CLIENT_DEVICE_FORBIDDEN, SW_CLIENT_DEVICE_REVOKED, SW_CLIENT_DEVICE_UNKNOWN, forbidden,
 };
 use crate::errors::unknown_route;
 use crate::guard::{API_HEADER, Caller, RemoteClient, reason};
@@ -67,6 +67,13 @@ fn local_only(path: &str) -> bool {
         path.strip_prefix(prefix)
             .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
     })
+}
+
+/// Whether a seat-paired/seat-granted client device may invoke `method` + `path`:
+/// only the scoped remote seat routes and read-only `GET /v1/views/machines`.
+fn seat_only_allowed(method: &Method, path: &str) -> bool {
+    crate::devices_auth::is_remote_allowed_device_path(path)
+        || (*method == Method::GET && path == "/v1/views/machines")
 }
 
 async fn refuse_local_only(request: Request) -> Response {
@@ -149,6 +156,16 @@ pub async fn remote_client_guard(
     }
     if local_only(request.uri().path()) {
         return refuse_local_only(request).await;
+    }
+    if record
+        .login_or_owner_grant
+        .starts_with(SEAT_OWNER_GRANT_PREFIX)
+        && !seat_only_allowed(request.method(), request.uri().path())
+    {
+        return forbidden(
+            SW_CLIENT_DEVICE_FORBIDDEN,
+            "seat-paired devices may only access remote seat routes and machine listings",
+        );
     }
     request.extensions_mut().insert(Caller::for_remote_client(
         record.principal,
@@ -237,6 +254,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::local_only;
+    use axum::http::Method;
 
     #[test]
     fn local_only_names_whole_route_families() {
@@ -276,6 +294,33 @@ mod tests {
             "/v1/devicesx/share",
         ] {
             assert!(!local_only(path), "{path}");
+        }
+    }
+
+    #[test]
+    fn seat_only_allowed_restricts_seat_devices_to_seat_routes_and_machine_listings() {
+        for (method, path) in [
+            (Method::GET, "/v1/devices/seats"),
+            (Method::GET, "/v1/devices/status"),
+            (Method::POST, "/v1/devices/screen/start"),
+            (Method::POST, "/v1/devices/screen/stop"),
+            (Method::POST, "/v1/devices/seat/lockdown"),
+            (Method::POST, "/v1/devices/seat/access-request"),
+            (Method::GET, "/v1/views/machines"),
+        ] {
+            assert!(super::seat_only_allowed(&method, path), "{method} {path}");
+        }
+        for (method, path) in [
+            (Method::POST, "/v1/intents"),
+            (Method::GET, "/v1/views/operations"),
+            (Method::POST, "/v1/views/machines"),
+            (Method::GET, "/v1/views/machines/extra"),
+            (Method::GET, "/v1/events"),
+            (Method::POST, "/v1/devices/share"),
+            (Method::POST, "/v1/devices/seat/grant"),
+            (Method::POST, "/v1/devices/screen/replace"),
+        ] {
+            assert!(!super::seat_only_allowed(&method, path), "{method} {path}");
         }
     }
 }

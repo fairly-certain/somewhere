@@ -50,12 +50,15 @@ async fn seat_status_and_seats_enforce_discovery_and_remote_privacy_boundary() {
         .upsert_access_request(
             SeatAccessRequest {
                 controller_key_id: key_pending,
-                controller_spki_b64: spki_pending,
+                controller_spki_b64: spki_pending.clone(),
                 label: "Pending Phone".into(),
                 requested_by_daemon: "dmn_peer_a".into(),
                 requested_by_label: "Peer A".into(),
                 requested_at_unix_s: now,
                 expires_at_unix_s: now + ACCESS_REQUEST_DEFAULT_TTL_S,
+                controller_signed: false,
+                verification_code: sw_transport::seat_crypto::controller_short_code(&spki_pending)
+                    .unwrap_or_default(),
             },
             now,
         )

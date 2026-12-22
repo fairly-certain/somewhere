@@ -202,18 +202,22 @@ async fn access_requests_store_lifecycle_cap_expiry_and_auto_dismiss() {
     let (coord, clock) = coordinator(dir.path());
     let now = clock.now().as_second();
 
-    // Upsert 32 distinct requests (reaches cap); refreshing an existing key still succeeds.
+    // Upsert 32 distinct requests across 4 peers (reaches global cap); refreshing an existing key still succeeds.
     let mut keys = Vec::new();
     for i in 1..=(MAX_PENDING_ACCESS_REQUESTS as u8) {
         let (_, spki, key_id) = controller(100 + i);
+        let peer_idx = (i - 1) / 8;
         let row = SeatAccessRequest {
             controller_key_id: key_id.clone(),
-            controller_spki_b64: spki,
+            controller_spki_b64: spki.clone(),
             label: format!("Device {i}"),
-            requested_by_daemon: "dmn_mac".into(),
-            requested_by_label: "Mac".into(),
+            requested_by_daemon: format!("dmn_mac_{peer_idx}"),
+            requested_by_label: format!("Mac {peer_idx}"),
             requested_at_unix_s: now + i64::from(i),
             expires_at_unix_s: now + ACCESS_REQUEST_DEFAULT_TTL_S,
+            controller_signed: false,
+            verification_code: sw_transport::seat_crypto::controller_short_code(&spki)
+                .unwrap_or_default(),
         };
         coord
             .seat
@@ -233,10 +237,13 @@ async fn access_requests_store_lifecycle_cap_expiry_and_auto_dismiss() {
                 controller_key_id: keys[0].clone(),
                 controller_spki_b64: spki_first.clone(),
                 label: "Device 1 Refreshed".into(),
-                requested_by_daemon: "dmn_mac".into(),
-                requested_by_label: "Mac".into(),
+                requested_by_daemon: "dmn_mac_0".into(),
+                requested_by_label: "Mac 0".into(),
                 requested_at_unix_s: now + 99,
                 expires_at_unix_s: now + ACCESS_REQUEST_DEFAULT_TTL_S,
+                controller_signed: false,
+                verification_code: sw_transport::seat_crypto::controller_short_code(&spki_first)
+                    .unwrap_or_default(),
             },
             now,
         )
@@ -252,10 +259,13 @@ async fn access_requests_store_lifecycle_cap_expiry_and_auto_dismiss() {
                 controller_key_id: key33.clone(),
                 controller_spki_b64: spki33.clone(),
                 label: "Device 33".into(),
-                requested_by_daemon: "dmn_mac".into(),
-                requested_by_label: "Mac".into(),
+                requested_by_daemon: "dmn_mac_fresh".into(),
+                requested_by_label: "Mac Fresh".into(),
                 requested_at_unix_s: now + 100,
                 expires_at_unix_s: now + ACCESS_REQUEST_DEFAULT_TTL_S,
+                controller_signed: false,
+                verification_code: sw_transport::seat_crypto::controller_short_code(&spki33)
+                    .unwrap_or_default(),
             },
             now,
         )
@@ -324,12 +334,15 @@ async fn access_requests_store_lifecycle_cap_expiry_and_auto_dismiss() {
         .upsert_access_request(
             SeatAccessRequest {
                 controller_key_id: key_third.clone(),
-                controller_spki_b64: spki_third,
+                controller_spki_b64: spki_third.clone(),
                 label: "Device 3".into(),
                 requested_by_daemon: "dmn_mac".into(),
                 requested_by_label: "Mac".into(),
                 requested_at_unix_s: now + 101,
                 expires_at_unix_s: now + ACCESS_REQUEST_DEFAULT_TTL_S,
+                controller_signed: false,
+                verification_code: sw_transport::seat_crypto::controller_short_code(&spki_third)
+                    .unwrap_or_default(),
             },
             now,
         )
@@ -368,12 +381,15 @@ async fn access_requests_store_lifecycle_cap_expiry_and_auto_dismiss() {
         .upsert_access_request(
             SeatAccessRequest {
                 controller_key_id: key33,
-                controller_spki_b64: spki33,
+                controller_spki_b64: spki33.clone(),
                 label: "Device 33".into(),
                 requested_by_daemon: "dmn_mac".into(),
                 requested_by_label: "Mac".into(),
                 requested_at_unix_s: later,
                 expires_at_unix_s: later + ACCESS_REQUEST_DEFAULT_TTL_S,
+                controller_signed: false,
+                verification_code: sw_transport::seat_crypto::controller_short_code(&spki33)
+                    .unwrap_or_default(),
             },
             later,
         )
@@ -396,6 +412,8 @@ async fn receive_access_request_enforces_validation_lockdown_and_zero_trust() {
                 controller_key_id: format!("p256:{}", "0".repeat(64)),
                 controller_spki_b64: spki.clone(),
                 label: "Phone".into(),
+                timestamp_unix_s: None,
+                signature_b64: None,
             },
         )
         .await
@@ -410,12 +428,15 @@ async fn receive_access_request_enforces_validation_lockdown_and_zero_trust() {
                 controller_key_id: key_id.clone(),
                 controller_spki_b64: spki.clone(),
                 label: "Phone".into(),
+                timestamp_unix_s: None,
+                signature_b64: None,
             },
         )
         .await
         .expect("pending");
     assert_eq!(pending["status"], json!("pending"));
     assert_eq!(pending["controller_key_id"], json!(key_id));
+    assert_eq!(pending["controller_signed"], json!(false));
     assert_eq!(
         pending["expires_at_unix_s"],
         json!(now + ACCESS_REQUEST_DEFAULT_TTL_S)
@@ -445,6 +466,8 @@ async fn receive_access_request_enforces_validation_lockdown_and_zero_trust() {
                 controller_key_id: key_id.clone(),
                 controller_spki_b64: spki.clone(),
                 label: "Phone".into(),
+                timestamp_unix_s: None,
+                signature_b64: None,
             },
         )
         .await
@@ -472,6 +495,8 @@ async fn receive_access_request_enforces_validation_lockdown_and_zero_trust() {
                 controller_key_id: key_id.clone(),
                 controller_spki_b64: spki,
                 label: "Phone".into(),
+                timestamp_unix_s: None,
+                signature_b64: None,
             },
         )
         .await
@@ -483,8 +508,9 @@ async fn receive_access_request_enforces_validation_lockdown_and_zero_trust() {
 #[tokio::test]
 async fn seat_access_request_enforces_caller_identity_boundaries() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let (coord, _) = coordinator(dir.path());
-    let (_, spki_a, key_a) = controller(71);
+    let (coord, clock) = coordinator(dir.path());
+    let now = clock.now().as_second();
+    let (sk_a, spki_a, key_a) = controller(71);
     let (_, spki_b, key_b) = controller(72);
 
     // Grant key_a on this host with SPKI.
@@ -496,8 +522,16 @@ async fn seat_access_request_enforces_caller_identity_boundaries() {
         .await
         .expect("grant a");
 
-    // 1. Remote client key_a can request for itself (omitting controller_key_id or naming itself),
-    //    and its stored SPKI + label are always used (cannot spoof SPKI or label).
+    // 1. Remote client key_a must sign for target daemon and its stored SPKI is always used.
+    let sig_a = super::seat_tests::sign(
+        &sk_a,
+        &sw_transport::seat_crypto::seat_access_request_message(
+            &key_a,
+            "dmn_linux",
+            "Spoofed",
+            now,
+        ),
+    );
     let payload = coord
         .resolve_access_request_payload(
             &SeatAccessRequestSubmit {
@@ -505,13 +539,18 @@ async fn seat_access_request_enforces_caller_identity_boundaries() {
                 controller_key_id: None,
                 controller_spki_b64: Some(spki_b.clone()),
                 label: Some("Spoofed".into()),
+                timestamp_unix_s: Some(now),
+                signature_b64: Some(sig_a.clone()),
             },
             Some(&key_a),
+            Some("dmn_linux"),
         )
         .expect("own key resolves");
     assert_eq!(payload.controller_key_id, key_a);
     assert_eq!(payload.controller_spki_b64, spki_a);
-    assert_eq!(payload.label, "iPhone A");
+    assert_eq!(payload.label, "Spoofed");
+    assert_eq!(payload.timestamp_unix_s, Some(now));
+    assert_eq!(payload.signature_b64.as_deref(), Some(sig_a.as_str()));
 
     // 2. Remote client key_a trying to request on behalf of key_b is refused with DecisionDenied.
     let spoof = coord
@@ -522,6 +561,7 @@ async fn seat_access_request_enforces_caller_identity_boundaries() {
                 ..SeatAccessRequestSubmit::default()
             },
             Some(&key_a),
+            Some("dmn_linux"),
         )
         .unwrap_err();
     assert_eq!(spoof.code, Code::DecisionDenied);
@@ -535,6 +575,7 @@ async fn seat_access_request_enforces_caller_identity_boundaries() {
                 ..SeatAccessRequestSubmit::default()
             },
             Some(&key_b),
+            Some("dmn_linux"),
         )
         .unwrap_err();
     assert_eq!(unpaired.code, Code::DecisionDenied);
@@ -549,11 +590,13 @@ async fn seat_access_request_enforces_caller_identity_boundaries() {
                 ..SeatAccessRequestSubmit::default()
             },
             None,
+            Some("dmn_linux"),
         )
         .expect("local socket for paired device");
     assert_eq!(local_paired.controller_key_id, key_a);
     assert_eq!(local_paired.controller_spki_b64, spki_a);
     assert_eq!(local_paired.label, "iPhone A");
+    assert!(local_paired.signature_b64.is_none());
 
     // 5. Local socket with explicit SPKI validates key_id match; mismatch is rejected.
     let local_mismatch = coord
@@ -563,8 +606,10 @@ async fn seat_access_request_enforces_caller_identity_boundaries() {
                 controller_key_id: Some(key_a),
                 controller_spki_b64: Some(spki_b),
                 label: Some("Mismatch".into()),
+                ..SeatAccessRequestSubmit::default()
             },
             None,
+            Some("dmn_linux"),
         )
         .unwrap_err();
     assert_eq!(local_mismatch.reason.as_str(), "SW_INTENT_ARGUMENTS");
@@ -577,6 +622,7 @@ async fn seat_access_request_enforces_caller_identity_boundaries() {
                 ..SeatAccessRequestSubmit::default()
             },
             None,
+            Some("dmn_linux"),
         )
         .unwrap_err();
     assert_eq!(local_missing.reason.as_str(), "SW_INTENT_ARGUMENTS");

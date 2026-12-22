@@ -385,7 +385,7 @@ fn certificate_pin_also_accepted_and_a_wrong_pin_never_reaches_the_daemon() {
         .unwrap();
     assert!(matches!(
         wrong.list_seats_json(),
-        Err(RemoteFfiError::Daemon { .. })
+        Err(RemoteFfiError::Transport { .. })
     ));
     assert_eq!(seen.lock().unwrap().len(), 1);
 }

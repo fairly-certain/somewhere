@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use serde_json::{Value, json};
 use sw_federation::{PeerSeatAccessRequest, PeerSeatCaller};
 use sw_kernel::{Code, EffectError};
-use sw_transport::seat_crypto::{self, ControllerKey};
+use sw_transport::seat_crypto::{self, ControllerKey, MAX_SIGNED_TIMESTAMP_AGE_S};
 use sw_transport::seat_wire::{SeatAccessRequestDismiss, SeatAccessRequestSubmit};
 
 use super::Coordinator;
@@ -57,11 +57,15 @@ impl Coordinator {
             .into_iter()
             .map(
                 |(controller_key_id, (lease_expires_at_unix_s, controller_spki_b64, label))| {
+                    let verification_code =
+                        seat_crypto::controller_short_code(&controller_spki_b64)
+                            .unwrap_or_default();
                     json!({
                         "controller_key_id": controller_key_id,
                         "controller_spki_b64": controller_spki_b64,
                         "label": label,
                         "lease_expires_at_unix_s": lease_expires_at_unix_s,
+                        "verification_code": verification_code,
                     })
                 },
             )
@@ -184,10 +188,14 @@ impl Coordinator {
 
     /// Resolves and authorizes the [`PeerSeatAccessRequest`] payload for
     /// `POST /v1/devices/seat/access-request` before forwarding over federation.
+    ///
+    /// When called by an enrolled remote controller (`caller_device_key: Some`), requires a fresh
+    /// P-256 signature over `sw-seat-access-request-v1` bound to `target_daemon`.
     pub(super) fn resolve_access_request_payload(
         &self,
         req: &SeatAccessRequestSubmit,
         caller_device_key: Option<&str>,
+        target_daemon: Option<&str>,
     ) -> Result<PeerSeatAccessRequest, EffectError> {
         if req.peer.trim().is_empty() {
             return Err(args("peer must not be empty"));
@@ -227,11 +235,50 @@ impl Coordinator {
             else {
                 return Err(grant_required(&format!("controller {key_id}"), HOST_SEAT));
             };
-            let label = label_of(Some(&stored_label), "controller")?;
+            let label = label_of(req.label.as_deref(), &stored_label)?;
+            let target_id = target_daemon.unwrap_or_else(|| req.peer.trim());
+            let (Some(ts), Some(sig)) = (req.timestamp_unix_s, req.signature_b64.as_deref()) else {
+                return Err(fail(
+                    Code::DecisionDenied,
+                    "SW_SEAT_REQUEST_SIGNATURE",
+                    "remote access requests must include timestamp_unix_s and signature_b64",
+                ));
+            };
+            if !seat_crypto::fresh(now, ts, MAX_SIGNED_TIMESTAMP_AGE_S) {
+                return Err(fail(
+                    Code::DecisionDenied,
+                    "SW_SEAT_REQUEST_EXPIRED",
+                    "the access request timestamp is stale",
+                ));
+            }
+            let key = ControllerKey::from_spki_b64(&spki).map_err(|e| {
+                fail(
+                    Code::DecisionDenied,
+                    "SW_SEAT_REQUEST_SIGNATURE",
+                    e.to_string(),
+                )
+            })?;
+            key.expect_key_id(&key_id).map_err(|e| {
+                fail(
+                    Code::DecisionDenied,
+                    "SW_SEAT_REQUEST_SIGNATURE",
+                    e.to_string(),
+                )
+            })?;
+            let msg = seat_crypto::seat_access_request_message(&key.key_id, target_id, &label, ts);
+            key.verify(msg.as_bytes(), sig).map_err(|e| {
+                fail(
+                    Code::DecisionDenied,
+                    "SW_SEAT_REQUEST_SIGNATURE",
+                    e.to_string(),
+                )
+            })?;
             return Ok(PeerSeatAccessRequest {
                 controller_key_id: key_id,
                 controller_spki_b64: spki,
                 label,
+                timestamp_unix_s: Some(ts),
+                signature_b64: Some(sig.to_owned()),
             });
         }
 
@@ -263,6 +310,8 @@ impl Coordinator {
                     controller_key_id: key.key_id,
                     controller_spki_b64: raw_spki.to_owned(),
                     label,
+                    timestamp_unix_s: None,
+                    signature_b64: None,
                 })
             }
             (Some(raw_key), None) => {
@@ -278,6 +327,8 @@ impl Coordinator {
                     controller_key_id: key_id,
                     controller_spki_b64: spki,
                     label,
+                    timestamp_unix_s: None,
+                    signature_b64: None,
                 })
             }
             (None, None) => Err(args("controller_key_id or controller_spki_b64 is required")),
@@ -291,9 +342,16 @@ impl Coordinator {
         req: SeatAccessRequestSubmit,
         caller_device_key: Option<String>,
     ) -> Result<Value, EffectError> {
-        let payload = self.resolve_access_request_payload(&req, caller_device_key.as_deref())?;
+        if req.peer.trim().is_empty() {
+            return Err(args("peer must not be empty"));
+        }
         let remote_peers = self.federation.enrolled_remote_peers().await?;
         let target = select_enrolled_peer(remote_peers, &req.peer)?;
+        let payload = self.resolve_access_request_payload(
+            &req,
+            caller_device_key.as_deref(),
+            Some(&target.daemon),
+        )?;
         let result = self
             .federation
             .peer_seat_access_request(&target.daemon, &payload)
@@ -318,6 +376,38 @@ impl Coordinator {
             .map_err(|e| args(e.to_string()))?;
         let label = label_of(Some(&req.label), "")?;
         let now = self.now_s();
+        let controller_signed = match (req.timestamp_unix_s, req.signature_b64.as_deref()) {
+            (Some(ts), Some(sig)) => {
+                if !seat_crypto::fresh(now, ts, MAX_SIGNED_TIMESTAMP_AGE_S) {
+                    return Err(fail(
+                        Code::DecisionDenied,
+                        "SW_SEAT_REQUEST_EXPIRED",
+                        "the access request timestamp is stale",
+                    ));
+                }
+                let own_daemon = self.own_daemon_id_str();
+                let msg =
+                    seat_crypto::seat_access_request_message(&key.key_id, &own_daemon, &label, ts);
+                key.verify(msg.as_bytes(), sig).map_err(|e| {
+                    fail(
+                        Code::DecisionDenied,
+                        "SW_SEAT_REQUEST_SIGNATURE",
+                        e.to_string(),
+                    )
+                })?;
+                true
+            }
+            (None, None) => false,
+            _ => {
+                return Err(fail(
+                    Code::DecisionDenied,
+                    "SW_SEAT_REQUEST_SIGNATURE",
+                    "access request signature requires both timestamp_unix_s and signature_b64",
+                ));
+            }
+        };
+        let verification_code =
+            seat_crypto::controller_short_code(&req.controller_spki_b64).unwrap_or_default();
         let expires_at = now.saturating_add(ACCESS_REQUEST_DEFAULT_TTL_S);
         let row = SeatAccessRequest {
             controller_key_id: key.key_id.clone(),
@@ -327,6 +417,8 @@ impl Coordinator {
             requested_by_label: peer_display_name(&caller.peer),
             requested_at_unix_s: now,
             expires_at_unix_s: expires_at,
+            controller_signed,
+            verification_code: verification_code.clone(),
         };
         match self
             .seat
@@ -336,17 +428,22 @@ impl Coordinator {
             AccessRequestOutcome::AlreadyGranted => Ok(json!({
                 "status": "already_granted",
                 "controller_key_id": key.key_id,
+                "controller_signed": controller_signed,
+                "verification_code": verification_code,
             })),
             AccessRequestOutcome::Pending { expires_at_unix_s } => {
                 tracing::info!(
                     controller = %key.key_id,
                     from_daemon = %caller.peer.daemon,
+                    controller_signed,
                     "seat.access-request: recorded pending local access request"
                 );
                 Ok(json!({
                     "status": "pending",
                     "controller_key_id": key.key_id,
                     "expires_at_unix_s": expires_at_unix_s,
+                    "controller_signed": controller_signed,
+                    "verification_code": verification_code,
                 }))
             }
         }

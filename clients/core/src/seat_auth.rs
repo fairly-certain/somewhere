@@ -45,6 +45,10 @@ pub const SEAT_SESSION_DOMAIN: &str = "sw-seat-session-v1";
 pub const SEAT_PAIR_DOMAIN: &str = "sw-seat-pair-v1";
 /// The domain-separation prefix of a remote controller's signed emergency lockdown.
 pub const SEAT_LOCKDOWN_DOMAIN: &str = "sw-seat-lockdown-v1";
+/// The domain-separation prefix of a remote controller's signed federated access request.
+pub const SEAT_ACCESS_REQUEST_DOMAIN: &str = "sw-seat-access-request-v1";
+/// Crockford Base32 alphabet for short human verification codes (excludes I, L, O, U).
+const CROCKFORD_BASE32: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 /// The domain-separation prefix of a Tailnet channel-binding signature.
 pub const TAILNET_BIND_DOMAIN: &str = "sw-tailnet-bind-v1";
 /// The RFC 5705 / RFC 9266 TLS exporter label the Tailnet binding signs (32 bytes, no context).
@@ -120,6 +124,33 @@ pub fn lowercase_hex(bytes: &[u8]) -> String {
 #[must_use]
 pub fn key_id_from_spki(spki_der: &[u8]) -> String {
     format!("p256:{}", lowercase_hex(&sha256::sha256(spki_der)))
+}
+
+/// Deterministic 8-char Crockford Base32 verification code (`XXXX-XXXX`, 40 bits)
+/// derived from `SHA-256(spki_der)`.
+#[must_use]
+pub fn controller_short_code_from_spki_der(spki_der: &[u8]) -> String {
+    let digest = sha256::sha256(spki_der);
+    let bits = u64::from_be_bytes([
+        0, 0, 0, digest[0], digest[1], digest[2], digest[3], digest[4],
+    ]);
+    let mut out = String::with_capacity(9);
+    for i in 0..8 {
+        if i == 4 {
+            out.push('-');
+        }
+        let shift = (7 - i) * 5;
+        let idx = ((bits >> shift) & 0x1f) as usize;
+        out.push(char::from(CROCKFORD_BASE32[idx]));
+    }
+    out
+}
+
+/// Decodes a base64 SPKI DER and returns its `XXXX-XXXX` Crockford Base32 verification code.
+pub fn controller_short_code(spki_b64: &str) -> Result<String, SeatAuthError> {
+    let der = decode_b64(spki_b64, "controller SPKI")?;
+    let normalized = normalize_spki_der(&der)?;
+    Ok(controller_short_code_from_spki_der(&normalized))
 }
 
 /// The SHA-256 of `bytes` as 64 lowercase hex digits.
@@ -578,6 +609,19 @@ impl SeatPairRedeemRequest {
 #[must_use]
 pub fn seat_lockdown_message(controller_key_id: &str, timestamp_unix_s: i64) -> String {
     format!("{SEAT_LOCKDOWN_DOMAIN}\n{controller_key_id}\n{timestamp_unix_s}")
+}
+
+/// The canonical `sw-seat-access-request-v1` message.
+#[must_use]
+pub fn seat_access_request_message(
+    controller_key_id: &str,
+    target_daemon: &str,
+    label: &str,
+    timestamp_unix_s: i64,
+) -> String {
+    format!(
+        "{SEAT_ACCESS_REQUEST_DOMAIN}\n{controller_key_id}\n{target_daemon}\n{label}\n{timestamp_unix_s}"
+    )
 }
 
 /// The signed body of a remote controller's `POST /v1/devices/seat/lockdown`. A remote

@@ -324,11 +324,18 @@ impl Coordinator {
                 permissions: spec.permissions,
                 allow_input: spec.allow_input,
                 max_fps: spec.max_fps,
+                video_chroma: spec.video_chroma,
                 pifs_capabilities: spec.pifs_capabilities,
                 control_candidates: &[],
                 media_candidates: &[],
                 now_unix_s,
             });
+        if let Some(admission) = &admission {
+            super::super::devices::seat_authz::clamp_offer_capabilities(
+                &mut offer,
+                &admission.effective,
+            );
+        }
         ScreenCapabilities::advertise(&mut offer);
         if let (Some(iroh), Some(obj)) = (viewer_iroh, offer.as_object_mut()) {
             drop(obj.insert(seat_iroh::IROH_FIELD.into(), iroh));
@@ -500,6 +507,7 @@ impl Coordinator {
                 permissions: spec.permissions,
                 allow_input: spec.allow_input,
                 max_fps: spec.max_fps,
+                video_chroma: spec.video_chroma,
                 pifs_capabilities: spec.pifs_capabilities,
                 control_candidates: &control,
                 media_candidates: &media,
@@ -521,6 +529,9 @@ impl Coordinator {
         });
         if let (Some(max_fps), Some(obj)) = (spec.max_fps, prep_req.as_object_mut()) {
             obj.insert("max_fps".to_owned(), json!(max_fps));
+        }
+        if let (Some(chroma), Some(obj)) = (spec.video_chroma, prep_req.as_object_mut()) {
+            obj.insert("video_chroma".to_owned(), json!(chroma));
         }
         if let (Some(pifs_caps), Some(obj)) = (spec.pifs_capabilities, prep_req.as_object_mut()) {
             obj.insert("pifs_capabilities".to_owned(), json!(pifs_caps));

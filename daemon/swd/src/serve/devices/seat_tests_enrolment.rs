@@ -165,6 +165,9 @@ async fn finding1_grant_write_failure_revokes_enrolled_device_and_clears_pending
                 requested_by_label: "Peer".into(),
                 requested_at_unix_s: now,
                 expires_at_unix_s: now + ACCESS_REQUEST_DEFAULT_TTL_S,
+                controller_signed: false,
+                verification_code: sw_transport::seat_crypto::controller_short_code(&spki)
+                    .unwrap_or_default(),
             },
             now,
         )

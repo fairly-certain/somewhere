@@ -21,6 +21,8 @@ pub struct ScreenStartParams {
     pub media_candidates: Vec<Value>,
     /// Optional receiver display frame-rate ceiling (`1..=240`, e.g. `120` for ProMotion/high-Hz).
     pub max_fps: Option<u32>,
+    /// Optional video chroma format (`"nv12"` or `"p010_10"`).
+    pub video_chroma: Option<String>,
     /// Optional PIFS virtual filesystem capability flags for the viewer session.
     pub pifs_capabilities: Option<ScreenPifsCapabilities>,
     /// Populated exclusively by transport from `Caller::remote_client().device_id`;
@@ -68,6 +70,8 @@ pub(crate) struct ScreenStartRequest {
     #[serde(default)]
     pub(crate) max_fps: Option<u32>,
     #[serde(default)]
+    pub(crate) video_chroma: Option<String>,
+    #[serde(default)]
     pub(crate) pifs_capabilities: Option<ScreenPifsCapabilities>,
 }
 
@@ -85,6 +89,7 @@ impl From<ScreenStartRequest> for ScreenStartParams {
             control_candidates: req.control_candidates,
             media_candidates: req.media_candidates,
             max_fps: req.max_fps,
+            video_chroma: req.video_chroma,
             pifs_capabilities: req.pifs_capabilities,
             owner_client_device_id: None,
             seat: req.seat,

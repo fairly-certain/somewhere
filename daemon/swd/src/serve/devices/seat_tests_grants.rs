@@ -61,9 +61,20 @@ async fn finding2_update_without_spki_preserves_spki_and_new_key_only_grant_work
         .resolve_access_request_payload(
             &SeatAccessRequestSubmit {
                 peer: "dmn_peer".into(),
+                timestamp_unix_s: Some(now),
+                signature_b64: Some(sign(
+                    &controller(131).0,
+                    &seat_crypto::seat_access_request_message(
+                        &key_a,
+                        "dmn_peer",
+                        "Renamed iPad",
+                        now,
+                    ),
+                )),
                 ..SeatAccessRequestSubmit::default()
             },
             Some(&key_a),
+            Some("dmn_peer"),
         )
         .expect("seat_access_request still works with preserved SPKI");
     assert_eq!(req_payload.controller_spki_b64, spki_a);
@@ -214,6 +225,8 @@ async fn finding4_access_request_transactional_check_and_atomic_dismissal_on_gra
         requested_by_label: "Mac".into(),
         requested_at_unix_s: now,
         expires_at_unix_s: now + ACCESS_REQUEST_DEFAULT_TTL_S,
+        controller_signed: false,
+        verification_code: seat_crypto::controller_short_code(spki).unwrap_or_default(),
     };
 
     // 1. Transactional record_access_request_if_ungranted: Pending when ungranted.
@@ -341,6 +354,8 @@ async fn finding4_unrelated_seat_grants_and_revokes_preserve_pending_host_access
         requested_by_label: "Mac".into(),
         requested_at_unix_s: now,
         expires_at_unix_s: now + ACCESS_REQUEST_DEFAULT_TTL_S,
+        controller_signed: false,
+        verification_code: seat_crypto::controller_short_code(&spki).unwrap_or_default(),
     };
 
     // Pending request is for HOST_SEAT.
