@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/ecdsa"
@@ -22,6 +23,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -33,21 +35,42 @@ import (
 
 const liveProfile = "live"
 
-// pollUntil checks done every 20ms until it holds or limit passes, and reports whether it held.
-func pollUntil(t *testing.T, limit time.Duration, done func() bool) bool {
+// waitForLine copies r into log and returns once a line contains want.
+func waitForLine(t *testing.T, r io.Reader, log *syncBuffer, want string) {
 	t.Helper()
-	deadline := time.NewTimer(limit)
-	defer deadline.Stop()
-	tick := time.NewTicker(20 * time.Millisecond)
-	defer tick.Stop()
-	for !done() {
-		select {
-		case <-deadline.C:
-			return false
-		case <-tick.C:
+	found := make(chan struct{})
+	go func() {
+		seen := false
+		for sc := bufio.NewScanner(r); sc.Scan(); {
+			_, _ = log.Write(append(sc.Bytes(), '\n'))
+			if !seen && strings.Contains(sc.Text(), want) {
+				seen = true
+				close(found)
+			}
 		}
+	}()
+	select {
+	case <-found:
+	case <-time.After(15 * time.Second):
+		t.Fatalf("never printed %q:\n%s", want, log)
 	}
-	return true
+}
+
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
 }
 
 func requireLiveOpenVPN(t *testing.T) string {
@@ -139,11 +162,6 @@ func startLiveServer(t *testing.T, binary string, pki livePKI) (port int, stop f
 	}
 	verify := write("verify.sh", "#!/bin/sh\n[ \"$(sed -n 2p \"$1\")\" = secret123456 ]\n", 0o700)
 	port = freeUDPPort(t)
-	logPath := filepath.Join(dir, "server.log")
-	logFile, err := os.Create(logPath)
-	if err != nil {
-		t.Fatal(err)
-	}
 	cmd := exec.Command(binary,
 		"--dev", "tun", "--proto", "udp4", "--local", "127.0.0.1", "--port", fmt.Sprint(port),
 		"--server", "10.213.77.0", "255.255.255.0", "--topology", "subnet",
@@ -152,10 +170,14 @@ func startLiveServer(t *testing.T, binary string, pki livePKI) (port int, stop f
 		"--script-security", "2", "--auth-user-pass-verify", verify, "via-file", "--tmp-dir", dir,
 		"--push", "dhcp-option DNS 10.213.77.1", "--push", "dhcp-option DOMAIN live.test",
 		"--keepalive", "2", "8", "--verb", "3")
-	cmd.Stdout, cmd.Stderr = logFile, logFile
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
+	var log syncBuffer
 	stopped := false
 	stop = func() {
 		if !stopped {
@@ -167,16 +189,11 @@ func startLiveServer(t *testing.T, binary string, pki livePKI) (port int, stop f
 	t.Cleanup(func() {
 		stop()
 		if t.Failed() {
-			out, _ := os.ReadFile(logPath)
-			t.Logf("openvpn server log tail:\n%s", out[max(0, len(out)-1500):])
+			text := log.String()
+			t.Logf("openvpn server log tail:\n%s", text[max(0, len(text)-1500):])
 		}
 	})
-	if !pollUntil(t, 15*time.Second, func() bool {
-		out, _ := os.ReadFile(logPath)
-		return bytes.Contains(out, []byte("Initialization Sequence Completed"))
-	}) {
-		t.Fatal("the OpenVPN server did not start")
-	}
+	waitForLine(t, out, &log, "Initialization Sequence Completed")
 	return port, stop
 }
 
@@ -193,13 +210,16 @@ func startLiveNetd(t *testing.T) *liveNetd {
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	sock := filepath.Join(dir, "c.sock")
-	var log bytes.Buffer
+	var log syncBuffer
+	stdout, stdoutWriter := io.Pipe()
 	exited := make(chan error, 1)
 	go func() {
-		exited <- startDaemon(ctx, serveConfig{
+		err := startDaemon(ctx, serveConfig{
 			ownerUID: 0, socketPath: sock, stateDir: filepath.Join(dir, "s"), runDir: filepath.Join(dir, "r"),
 			tsStateDir: filepath.Join(dir, "ts"), noAutostart: true,
-		}, io.Discard, &log)
+		}, stdoutWriter, &log)
+		_ = stdoutWriter.Close()
+		exited <- err
 	}()
 	t.Cleanup(func() {
 		cancel()
@@ -211,21 +231,12 @@ func startLiveNetd(t *testing.T) *liveNetd {
 		}
 		_ = os.RemoveAll(dir)
 	})
-	n := &liveNetd{t: t, client: &http.Client{Transport: &http.Transport{
+	waitForLine(t, stdout, &log, "listening on")
+	return &liveNetd{t: t, client: &http.Client{Transport: &http.Transport{
 		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 			return (&net.Dialer{}).DialContext(ctx, "unix", sock)
 		},
 	}}}
-	if !pollUntil(t, 5*time.Second, func() bool {
-		resp, err := n.client.Get("http://x/v1/hello")
-		if err == nil {
-			_ = resp.Body.Close()
-		}
-		return err == nil
-	}) {
-		t.Fatal("sw-netd did not start")
-	}
-	return n
 }
 
 func (n *liveNetd) do(method, path string, body, out any) int {
@@ -256,47 +267,67 @@ func (n *liveNetd) do(method, path string, body, out any) int {
 	return resp.StatusCode
 }
 
-type liveStatus struct {
-	Profiles []struct {
-		State     string `json:"state"`
-		Phase     string `json:"phase"`
-		AttemptID string `json:"attempt_id"`
-		Error     *struct {
-			Code       string `json:"code"`
-			Message    string `json:"message"`
-			NextAction string `json:"next_action"`
-		} `json:"error"`
-	} `json:"profiles"`
-	Challenges []struct {
-		ID        string `json:"id"`
-		AttemptID string `json:"attempt_id"`
-	} `json:"challenges"`
+type liveError struct {
+	Code       string `json:"code"`
+	Message    string `json:"message"`
+	NextAction string `json:"next_action"`
+}
+
+type liveEvent struct {
+	AttemptID string     `json:"attempt_id"`
+	State     string     `json:"state"`
+	Phase     string     `json:"phase"`
+	Error     *liveError `json:"error"`
+	Challenge *struct {
+		ID string `json:"id"`
+	} `json:"challenge"`
+}
+
+// follow reads attempt's events from its start until done accepts one, and returns that event.
+func (n *liveNetd) follow(attempt string, limit time.Duration, done func(liveEvent) bool) liveEvent {
+	n.t.Helper()
+	ctx, cancel := context.WithTimeout(n.t.Context(), limit)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://x/v1/events", nil)
+	if err != nil {
+		n.t.Fatal(err)
+	}
+	resp, err := n.client.Do(req)
+	if err != nil {
+		n.t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	for dec := json.NewDecoder(resp.Body); ; {
+		var ev liveEvent
+		if err := dec.Decode(&ev); err != nil {
+			n.t.Fatalf("attempt %s never got there within %s: %v; log %s", attempt, limit, err, n.log())
+		}
+		if ev.AttemptID == attempt && done(ev) {
+			return ev
+		}
+	}
 }
 
 // connect starts an attempt, answers its code prompt with code, and follows it until it settles.
-func (n *liveNetd) connect(code string) (final liveStatus, lastPhase string) {
+func (n *liveNetd) connect(code string) (attempt string, final liveEvent, phases []string) {
 	n.t.Helper()
-	n.do(http.MethodPost, "/v1/profiles/"+liveProfile+"/connect",
-		map[string]any{"secrets": map[string]string{"username": "alice", "password": "secret"}}, nil)
-	answered := false
-	if !pollUntil(n.t, 40*time.Second, func() bool {
-		final = liveStatus{}
-		n.do(http.MethodGet, "/v1/status", nil, &final)
-		p := final.Profiles[0]
-		if p.Phase != "" {
-			lastPhase = p.Phase
-		}
-		if p.State == "needs_auth" && !answered && len(final.Challenges) > 0 {
-			answered = true
-			ch := final.Challenges[0]
-			n.do(http.MethodPost, "/v1/challenges/"+ch.ID+"/supply",
-				map[string]any{"attempt_id": ch.AttemptID, "secrets": map[string]string{"otp": code}}, nil)
-		}
-		return p.State == "connected" || p.State == "failed"
-	}) {
-		n.t.Fatalf("the attempt never settled; last step %q; log %s", lastPhase, n.log())
+	var started struct {
+		Event liveEvent `json:"event"`
 	}
-	return final, lastPhase
+	n.do(http.MethodPost, "/v1/profiles/"+liveProfile+"/connect",
+		map[string]any{"secrets": map[string]string{"username": "alice", "password": "secret"}}, &started)
+	attempt = started.Event.AttemptID
+	final = n.follow(attempt, 40*time.Second, func(ev liveEvent) bool {
+		if ev.Phase != "" {
+			phases = append(phases, ev.Phase)
+		}
+		if ev.Challenge != nil {
+			n.do(http.MethodPost, "/v1/challenges/"+ev.Challenge.ID+"/supply",
+				map[string]any{"attempt_id": attempt, "secrets": map[string]string{"otp": code}}, nil)
+		}
+		return ev.State == "connected" || ev.State == "failed"
+	})
+	return attempt, final, phases
 }
 
 func (n *liveNetd) saveProfile(ca, remote string) {
@@ -314,55 +345,25 @@ func (n *liveNetd) saveProfile(ca, remote string) {
 func (n *liveNetd) expectFailure(ca, remote, code, want string) {
 	n.t.Helper()
 	n.saveProfile(ca, remote)
-	st, _ := n.connect(code)
-	if p := st.Profiles[0]; p.State != "failed" || p.Error == nil || p.Error.Code != want || p.Error.NextAction == "" {
-		n.t.Errorf("got state %s error %+v, want %s; log %s", p.State, p.Error, want, n.log())
+	_, got, _ := n.connect(code)
+	if got.State != "failed" || got.Error == nil || got.Error.Code != want || got.Error.NextAction == "" {
+		n.t.Errorf("got state %s error %+v, want %s; log %s", got.State, got.Error, want, n.log())
 	}
 }
 
-func (n *liveNetd) expectConnected(ca, remote string) {
+func (n *liveNetd) expectConnected(ca, remote string) (attempt string) {
 	n.t.Helper()
 	n.saveProfile(ca, remote)
-	st, _ := n.connect("123456")
-	p := st.Profiles[0]
-	if p.State != "connected" || p.Error != nil {
-		n.t.Fatalf("state %s error %+v log %s", p.State, p.Error, n.log())
+	attempt, got, phases := n.connect("123456")
+	if got.State != "connected" {
+		n.t.Fatalf("state %s error %+v log %s", got.State, got.Error, n.log())
 	}
-	// A loopback handshake can finish between two polls, so read the steps from the event stream.
-	seen := n.phasesOf(p.AttemptID)
 	for _, want := range []string{"contacting", "authenticating", "setting_up"} {
-		if !slices.Contains(seen, want) {
-			n.t.Errorf("step %q was never reported; saw %v", want, seen)
+		if !slices.Contains(phases, want) {
+			n.t.Errorf("step %q was never reported; saw %v", want, phases)
 		}
 	}
-}
-
-func (n *liveNetd) phasesOf(attemptID string) []string {
-	n.t.Helper()
-	ctx, cancel := context.WithTimeout(n.t.Context(), 300*time.Millisecond)
-	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://x/v1/events", nil)
-	if err != nil {
-		n.t.Fatal(err)
-	}
-	resp, err := n.client.Do(req)
-	if err != nil {
-		n.t.Fatal(err)
-	}
-	defer func() { _ = resp.Body.Close() }()
-	var phases []string
-	for dec := json.NewDecoder(resp.Body); ; {
-		var ev struct {
-			AttemptID string `json:"attempt_id"`
-			Phase     string `json:"phase"`
-		}
-		if dec.Decode(&ev) != nil {
-			return phases // the read deadline ends an otherwise endless stream
-		}
-		if ev.AttemptID == attemptID && ev.Phase != "" {
-			phases = append(phases, ev.Phase)
-		}
-	}
+	return attempt
 }
 
 func (n *liveNetd) log() string {
@@ -395,20 +396,18 @@ func TestLiveOpenVPNConnects(t *testing.T) {
 	netd.expectConnected(pki.ca, server)
 	netd.disconnect()
 	netd.expectFailure(pki.ca, server, "000000", "SW_NET_AUTH_FAILED")
-	netd.expectConnected(pki.ca, server)
+	attempt := netd.expectConnected(pki.ca, server)
 
 	if log := netd.log(); log == "" || strings.Contains(log, "secret") {
 		t.Errorf("the connection log is empty or carries the password: %q", log)
 	}
 
 	stopServer()
-	if !pollUntil(t, 20*time.Second, func() bool {
-		var st liveStatus
-		netd.do(http.MethodGet, "/v1/status", nil, &st)
-		return st.Profiles[0].State != "connected"
-	}) {
-		t.Fatal("the server went away but the profile still says connected")
-	}
+	wasUp := false
+	netd.follow(attempt, 25*time.Second, func(ev liveEvent) bool {
+		wasUp = wasUp || ev.State == "connected"
+		return wasUp && ev.State != "connected"
+	})
 }
 
 func TestLiveOpenVPNExplainsFailures(t *testing.T) {
