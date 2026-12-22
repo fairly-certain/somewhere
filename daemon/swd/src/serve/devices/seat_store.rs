@@ -32,6 +32,7 @@ pub(crate) use requests::{ACCESS_REQUEST_DEFAULT_TTL_S, AccessRequestOutcome, Se
 pub(crate) use requests::{
     MAX_PENDING_ACCESS_REQUESTS, MAX_PENDING_ACCESS_REQUESTS_PER_PEER, SW_SEAT_ACCESS_REQUEST_LIMIT,
 };
+use requests::{caps_json, parse_persisted_capabilities};
 
 fn screen_cleanup_key(link: &ViewedScreenLink) -> String {
     format!(
@@ -145,7 +146,8 @@ fn read_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SeatAccessGrant> {
         principal_spki_b64: row.get(3)?,
         label: row.get(4)?,
         target_seat: row.get(5)?,
-        capabilities: serde_json::from_str(&caps).map_err(|e| corrupt("capabilities", e))?,
+        capabilities: parse_persisted_capabilities(&caps)
+            .map_err(|e| corrupt("capabilities", e))?,
         presence: row.get(7)?,
         context_kind: row.get(8)?,
         created_at_unix_s: row.get(9)?,
@@ -154,10 +156,6 @@ fn read_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SeatAccessGrant> {
         hard_expires_at_unix_s: row.get(12)?,
         revoked_at_unix_s: row.get(13)?,
     })
-}
-
-fn caps_json(caps: &SeatCapabilities) -> Result<String, EffectError> {
-    serde_json::to_string(caps).map_err(store_error)
 }
 
 fn token_hash(token: &str) -> String {
@@ -662,7 +660,7 @@ impl SeatGrantStore {
             }
             let terms = PairTerms {
                 target_seat: row.0,
-                capabilities: serde_json::from_str(&row.1).map_err(store_error)?,
+                capabilities: parse_persisted_capabilities(&row.1).map_err(store_error)?,
                 presence: row.2,
                 context_kind: row.3,
             };

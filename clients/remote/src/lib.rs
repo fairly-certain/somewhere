@@ -30,6 +30,7 @@ uniffi::setup_scaffolding!();
 
 pub mod config;
 pub mod connector;
+pub(crate) mod dial;
 pub mod direct;
 pub mod endpoint;
 pub mod failover;

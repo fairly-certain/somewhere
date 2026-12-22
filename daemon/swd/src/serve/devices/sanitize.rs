@@ -13,7 +13,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use serde_json::{Map, Value, json};
 use sw_federation::Peer;
 use sw_kernel::{Code, EffectError};
-use sw_transport::ScreenPifsCapabilities;
+use sw_transport::{ScreenPifsCapabilities, ScreenVideoChromaCapabilities};
 
 use crate::serve::devices_agent::{fail, generate_session_id};
 
@@ -511,7 +511,7 @@ pub(crate) struct ValidatedScreenOffer {
     pub(crate) permissions: &'static str,
     pub(crate) allow_input: bool,
     pub(crate) max_fps: Option<u32>,
-    pub(crate) video_chroma: Option<&'static str>,
+    pub(crate) video_chroma: Option<ScreenVideoChromaCapabilities>,
     pub(crate) pifs_capabilities: Option<ScreenPifsCapabilities>,
     pub(crate) session_binding_token: String,
     pub(crate) expires_at_unix_s: u64,
@@ -533,7 +533,7 @@ pub(crate) fn validate_screen_offer(
     let allow_input = bool_field(offer, "allow_input")?;
     let permissions = normalize_screen_permission(str_field(offer, "permissions")?, allow_input)?;
     let max_fps = super::sanitize_self::parse_optional_max_fps(offer)?;
-    let video_chroma = super::sanitize_self::parse_optional_chroma(offer, "video_chroma")?;
+    let video_chroma = super::sanitize_self::parse_optional_video_chroma(offer)?;
     let pifs_capabilities = super::sanitize_self::parse_optional_pifs_capabilities(offer)?;
     let token = normalize_binding_token(required_str(offer, "session_binding_token")?)?;
     let expires = offer.get("expires_at_unix_s").and_then(Value::as_u64);
@@ -625,10 +625,16 @@ pub(crate) fn validate_screen_answer(
         format!("peer {peer_label} echoed session_binding_token in its answer"),
     )?;
     let negotiated_chroma =
-        super::sanitize_self::parse_optional_chroma(answer, "negotiated_chroma")?;
+        super::sanitize_self::parse_optional_negotiated_chroma(answer, "negotiated_chroma")?;
+    let video_chroma = super::sanitize_self::parse_optional_video_chroma(answer)?;
     let iroh = super::seat_iroh::sanitize_iroh_field(answer)?;
     let dials = expected == VIEWER_DIALS_HOST && iroh.is_none();
     sanitize_seat_candidates(answer, peer, verified_ts_ips, dials)?;
+    if answer.get("video_chroma").is_some_and(Value::is_null)
+        && let Some(obj) = answer.as_object_mut()
+    {
+        let _ = obj.remove("video_chroma");
+    }
     put(
         answer,
         vec![
@@ -638,6 +644,7 @@ pub(crate) fn validate_screen_answer(
             ("direction", Some(json!(direction))),
             ("permissions", Some(json!(permissions))),
             ("negotiated_chroma", negotiated_chroma.map(|c| json!(c))),
+            ("video_chroma", video_chroma.map(|c| json!(c))),
         ],
     )
 }
@@ -670,7 +677,7 @@ pub(crate) fn build_viewer_session_grant(
         "expires_at_unix_s": expires_at_unix_s,
     });
     let negotiated_chroma =
-        super::sanitize_self::parse_optional_chroma(answer, "negotiated_chroma")?;
+        super::sanitize_self::parse_optional_negotiated_chroma(answer, "negotiated_chroma")?;
     let iroh = answer.get("iroh").filter(|v| !v.is_null()).cloned();
     put(
         &mut grant,
@@ -1295,7 +1302,26 @@ mod tests {
     fn offer_answer_and_grant_preserve_valid_chroma_and_reject_invalid() {
         let control = vec![cand("192.168.1.9:42000", "direct_lan")];
         let media = vec![cand("192.168.1.9:42001", "direct_lan")];
-        for chroma in ["nv12", "p010_10"] {
+
+        // Real plugged-in-protocol VideoChromaCapabilities JSON fixtures on offers & answers.
+        for (raw_obj, expected, expected_json) in [
+            (
+                json!({ "hevc_444_8": true }),
+                ScreenVideoChromaCapabilities {
+                    hevc_444_8: true,
+                    hevc_p010_10: false,
+                },
+                json!({ "hevc_444_8": true }),
+            ),
+            (
+                json!({ "hevc_p010_10": true, "hevc_444_8": false }),
+                ScreenVideoChromaCapabilities {
+                    hevc_444_8: false,
+                    hevc_p010_10: true,
+                },
+                json!({ "hevc_p010_10": true }),
+            ),
+        ] {
             let (mut built, token) = build_direct_screen_offer(&DirectScreenOfferParams {
                 session_id: "scr_0123abcd",
                 viewer_node_id: &NODE.to_ascii_lowercase(),
@@ -1307,30 +1333,36 @@ mod tests {
                 permissions: "view_only",
                 allow_input: false,
                 max_fps: None,
-                video_chroma: Some(chroma),
+                video_chroma: Some(expected),
                 pifs_capabilities: None,
                 control_candidates: &control,
                 media_candidates: &media,
                 now_unix_s: 1_000_000,
             });
-            assert_eq!(built["video_chroma"], json!(chroma));
+            assert_eq!(built["video_chroma"], expected_json);
+            built["video_chroma"] = raw_obj;
             let validated = validate_screen_offer(&mut built, &peer(None), &[]).unwrap();
-            assert_eq!(validated.video_chroma, Some(chroma));
+            assert_eq!(validated.video_chroma, Some(expected));
+            assert_eq!(built["video_chroma"], expected_json);
 
-            let mut ans = answer(HOST_DIALS_VIEWER);
-            ans["negotiated_chroma"] = json!(chroma);
-            validate_screen_answer(
-                &mut ans,
-                "scr_0123abcd",
-                HOST_DIALS_VIEWER,
-                &peer(None),
-                "Host",
-                &[],
-            )
-            .unwrap();
-            assert_eq!(ans["negotiated_chroma"], json!(chroma));
-            let grant = build_viewer_session_grant(&ans, "Host", &token, 1_000_030).unwrap();
-            assert_eq!(grant["negotiated_chroma"], json!(chroma));
+            for chroma in ["nv12", "p444_8", "p010"] {
+                let mut ans = answer(HOST_DIALS_VIEWER);
+                ans["video_chroma"] = expected_json.clone();
+                ans["negotiated_chroma"] = json!(chroma);
+                validate_screen_answer(
+                    &mut ans,
+                    "scr_0123abcd",
+                    HOST_DIALS_VIEWER,
+                    &peer(None),
+                    "Host",
+                    &[],
+                )
+                .unwrap();
+                assert_eq!(ans["video_chroma"], expected_json);
+                assert_eq!(ans["negotiated_chroma"], json!(chroma));
+                let grant = build_viewer_session_grant(&ans, "Host", &token, 1_000_030).unwrap();
+                assert_eq!(grant["negotiated_chroma"], json!(chroma));
+            }
         }
 
         let mut bad_offer = build_direct_screen_offer(&DirectScreenOfferParams {
@@ -1351,25 +1383,35 @@ mod tests {
             now_unix_s: 1_000_000,
         })
         .0;
+        for bad_vc in [json!("nv12"), json!("p010_10"), json!({ "hevc_444_8": 1 })] {
+            let mut probe = bad_offer.clone();
+            probe["video_chroma"] = bad_vc;
+            assert_reason(
+                validate_screen_offer(&mut probe, &peer(None), &[]),
+                PROTOCOL,
+            );
+        }
         bad_offer["video_chroma"] = json!("i444");
         assert_reason(
             validate_screen_offer(&mut bad_offer, &peer(None), &[]),
             PROTOCOL,
         );
 
-        let mut bad_ans = answer(HOST_DIALS_VIEWER);
-        bad_ans["negotiated_chroma"] = json!("rgb24");
-        assert_reason(
-            validate_screen_answer(
-                &mut bad_ans,
-                "scr_0123abcd",
-                HOST_DIALS_VIEWER,
-                &peer(None),
-                "Host",
-                &[],
-            ),
-            PROTOCOL,
-        );
+        for bad_nc in ["rgb24", "i444_8", "p010_10"] {
+            let mut bad_ans = answer(HOST_DIALS_VIEWER);
+            bad_ans["negotiated_chroma"] = json!(bad_nc);
+            assert_reason(
+                validate_screen_answer(
+                    &mut bad_ans,
+                    "scr_0123abcd",
+                    HOST_DIALS_VIEWER,
+                    &peer(None),
+                    "Host",
+                    &[],
+                ),
+                PROTOCOL,
+            );
+        }
     }
 
     #[test]

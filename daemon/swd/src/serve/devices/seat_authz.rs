@@ -90,8 +90,11 @@ pub(crate) fn clamp_offer_capabilities(offer: &mut Value, effective: &SeatCapabi
             drop(obj.insert("allow_input".into(), json!(false)));
             drop(obj.insert("permissions".into(), json!("view_only")));
         }
-        drop(obj.insert("allow_mic".into(), json!(effective.mic)));
-        drop(obj.insert("allow_camera".into(), json!(effective.camera)));
+        drop(obj.insert("allow_mic".into(), json!(effective.input && effective.mic)));
+        drop(obj.insert(
+            "allow_camera".into(),
+            json!(effective.input && effective.camera),
+        ));
     }
 }
 
@@ -226,11 +229,15 @@ impl Coordinator {
             self_target,
         )?;
         let grant = self.authorize_device(&key_id, seat)?;
-        let effective = clamp_capabilities(
+        let mut effective = clamp_capabilities(
             &grant.capabilities,
             &request.requested_caps,
             demands_input(permissions),
         )?;
+        // New clients omit mic/camera on SeatSessionRequest for upgrade-order compatibility
+        // with older swd; enforce the grant's mic/camera flags gated by effective.input.
+        effective.mic = effective.input && grant.capabilities.mic;
+        effective.camera = effective.input && grant.capabilities.camera;
         Ok(SeatAdmission {
             grant,
             effective,
@@ -287,11 +294,13 @@ impl Coordinator {
                         .unwrap_or(grant.capabilities.camera),
                     ..SeatCapabilities::VIEW_AND_INPUT
                 };
-                let effective = clamp_capabilities(
+                let mut effective = clamp_capabilities(
                     &grant.capabilities,
                     &asked,
                     demands_input(permissions.as_deref()),
                 )?;
+                effective.mic = effective.input && effective.mic;
+                effective.camera = effective.input && effective.camera;
                 SeatAdmission {
                     grant,
                     effective,

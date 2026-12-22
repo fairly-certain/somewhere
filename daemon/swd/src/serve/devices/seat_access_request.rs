@@ -235,7 +235,22 @@ impl Coordinator {
             else {
                 return Err(grant_required(&format!("controller {key_id}"), HOST_SEAT));
             };
-            let label = label_of(req.label.as_deref(), &stored_label)?;
+            if let Some(supplied) = req
+                .label
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                && supplied != stored_label
+            {
+                return Err(fail(
+                    Code::DecisionDenied,
+                    SW_CLIENT_DEVICE_FORBIDDEN,
+                    format!(
+                        "remote client may not spoof label {supplied:?} (expected stored label {stored_label:?})"
+                    ),
+                ));
+            }
+            let label = stored_label;
             let target_id = target_daemon.unwrap_or_else(|| req.peer.trim());
             let (Some(ts), Some(sig)) = (req.timestamp_unix_s, req.signature_b64.as_deref()) else {
                 return Err(fail(
@@ -431,18 +446,21 @@ impl Coordinator {
                 "controller_signed": controller_signed,
                 "verification_code": verification_code,
             })),
-            AccessRequestOutcome::Pending { expires_at_unix_s } => {
+            AccessRequestOutcome::Pending {
+                expires_at_unix_s,
+                controller_signed: persisted_signed,
+            } => {
                 tracing::info!(
                     controller = %key.key_id,
                     from_daemon = %caller.peer.daemon,
-                    controller_signed,
+                    controller_signed = persisted_signed,
                     "seat.access-request: recorded pending local access request"
                 );
                 Ok(json!({
                     "status": "pending",
                     "controller_key_id": key.key_id,
                     "expires_at_unix_s": expires_at_unix_s,
-                    "controller_signed": controller_signed,
+                    "controller_signed": persisted_signed,
                     "verification_code": verification_code,
                 }))
             }

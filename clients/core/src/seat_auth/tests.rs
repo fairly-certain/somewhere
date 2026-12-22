@@ -211,8 +211,9 @@ fn lockdown_engage_is_signed_over_the_frozen_message() {
 fn short_code_and_access_request_message_match_daemon() {
     let key = controller();
     let code = controller_short_code(&key.spki_b64()).unwrap();
-    assert_eq!(code.len(), 9);
+    assert_eq!(code.len(), 14);
     assert_eq!(code.as_bytes()[4], b'-');
+    assert_eq!(code.as_bytes()[9], b'-');
     assert_eq!(
         seat_access_request_message("p256:abc", "dmn_peer", "Phone", 42),
         "sw-seat-access-request-v1\np256:abc\ndmn_peer\nPhone\n42"

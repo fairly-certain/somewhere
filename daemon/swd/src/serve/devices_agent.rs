@@ -10,7 +10,7 @@ use rand::Rng as _;
 use serde_json::{Value, json};
 use sw_federation::Peer;
 use sw_kernel::{Code, EffectError, Reason};
-use sw_transport::{ScreenPifsCapabilities, ScreenStartParams};
+use sw_transport::{ScreenPifsCapabilities, ScreenStartParams, ScreenVideoChromaCapabilities};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 
@@ -391,10 +391,11 @@ pub(super) fn peer_status_row(
                 drop(obj.insert("sources".to_owned(), sources.clone()));
             }
             if let (Some(controllers), Some(obj)) = (
-                summary.get("known_controllers").filter(|v| v.is_array()),
+                summary.get("known_controllers").and_then(Value::as_array),
                 row.as_object_mut(),
             ) {
-                drop(obj.insert("known_controllers".to_owned(), controllers.clone()));
+                let sanitized = sanitize_known_controllers(controllers);
+                drop(obj.insert("known_controllers".to_owned(), Value::Array(sanitized)));
             }
             if let (Some(route), Some(obj)) = (
                 summary.get("direct_route").filter(|v| v.is_object()),
@@ -428,6 +429,22 @@ pub(super) fn peer_status_row(
             "timed out probing peer seat status",
         ),
     }
+}
+
+fn sanitize_known_controllers(controllers: &[Value]) -> Vec<Value> {
+    controllers
+        .iter()
+        .filter_map(|entry| {
+            let mut obj = entry.as_object()?.clone();
+            let spki = obj.get("controller_spki_b64")?.as_str()?;
+            let key_id = obj.get("controller_key_id")?.as_str()?;
+            let key = sw_transport::seat_crypto::ControllerKey::from_spki_b64(spki).ok()?;
+            key.expect_key_id(key_id).ok()?;
+            let code = sw_transport::seat_crypto::controller_short_code(spki).ok()?;
+            let _ = obj.insert("verification_code".to_owned(), json!(code));
+            Some(Value::Object(obj))
+        })
+        .collect()
 }
 
 fn unreachable_peer_row(
@@ -503,7 +520,7 @@ pub(super) struct ScreenSpec {
     pub(super) permissions: &'static str,
     pub(super) allow_input: bool,
     pub(super) max_fps: Option<u32>,
-    pub(super) video_chroma: Option<&'static str>,
+    pub(super) video_chroma: Option<ScreenVideoChromaCapabilities>,
     pub(super) pifs_capabilities: Option<ScreenPifsCapabilities>,
 }
 
@@ -520,11 +537,7 @@ impl ScreenSpec {
         )
         .map_err(intent_args)?;
         let max_fps = sanitize::normalize_max_fps(params.max_fps).map_err(intent_args)?;
-        let video_chroma = super::devices::sanitize_self::normalize_chroma(
-            params.video_chroma.as_deref(),
-            "video_chroma",
-        )
-        .map_err(intent_args)?;
+        let video_chroma = params.video_chroma;
         Ok(Self {
             source_mode: normalize_screen_source_mode(&params.source_mode)?,
             viewer_node_id: node_id(&params.viewer_node_id, "viewer_node_id")?,

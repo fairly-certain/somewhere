@@ -10,6 +10,10 @@ use crate::seat_crypto::{
     SeatCryptoError,
 };
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 /// The capabilities a grant holds and a request asks for.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -22,9 +26,9 @@ pub struct SeatCapabilities {
     pub clipboard_read: bool,
     #[serde(default)]
     pub clipboard_write: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub mic: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub camera: bool,
     #[serde(default)]
     pub diagnostics_stress: bool,

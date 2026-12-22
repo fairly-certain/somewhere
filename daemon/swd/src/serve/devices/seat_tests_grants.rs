@@ -238,7 +238,8 @@ async fn finding4_access_request_transactional_check_and_atomic_dismissal_on_gra
     assert_eq!(
         outcome,
         AccessRequestOutcome::Pending {
-            expires_at_unix_s: now + ACCESS_REQUEST_DEFAULT_TTL_S
+            expires_at_unix_s: now + ACCESS_REQUEST_DEFAULT_TTL_S,
+            controller_signed: false,
         }
     );
     assert_eq!(

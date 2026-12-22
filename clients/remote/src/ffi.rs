@@ -22,6 +22,7 @@ use sw_client_core::seat_auth::{
 use sw_client_core::{Core, CoreError, HostClock, SeatScreenStart, SystemClock, default_config};
 
 use crate::config::RemoteError;
+use crate::dial::{host_of, parse_pin};
 use crate::direct::{DirectHttpsConfig, DirectHttpsConnector};
 use crate::endpoint::IrohClientBridge;
 use crate::{EndpointAddr, EndpointId};
@@ -201,6 +202,7 @@ pub struct RemoteSomewhereController {
     store_dir: Mutex<PathBuf>,
     pub(crate) generation: AtomicU64,
     pub(crate) connect_lock: Mutex<()>,
+    pub(crate) hosts_lock: Mutex<()>,
     link: Mutex<Option<Link>>,
 }
 
@@ -248,6 +250,7 @@ impl RemoteSomewhereController {
             store_dir: Mutex::new(std::env::temp_dir().join("sw-remote-controller")),
             generation: AtomicU64::new(0),
             connect_lock: Mutex::new(()),
+            hosts_lock: Mutex::new(()),
             link: Mutex::new(None),
         }))
     }
@@ -375,36 +378,38 @@ impl RemoteSomewhereController {
         let body = serde_json::to_string(&signed).map_err(|e| RemoteFfiError::Invalid {
             detail: e.to_string(),
         })?;
-        Ok(self.core()?.devices_seat_redeem_json(body)?)
+        let answer = self.core()?.devices_seat_redeem_json(body)?;
+        self.persist_paired_host(uri)?;
+        Ok(answer)
     }
-}
 
-/// The host part of a `host:port` address, without IPv6 brackets.
-pub(crate) fn host_of(addr: &str) -> String {
-    let addr = addr.trim();
-    if let Some(bracketed) = addr.strip_prefix('[') {
-        return bracketed.split(']').next().unwrap_or_default().to_owned();
+    pub(crate) fn persist_paired_host(&self, uri: &SeatPairUri) -> Result<(), RemoteFfiError> {
+        let _hosts_guard = self
+            .hosts_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        self.generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let _ = self
+            .host_store()
+            .upsert_paired_host(crate::hosts::SavedHost {
+                daemon: uri.daemon.clone(),
+                display_name: None,
+                tls_pin: uri.tls_pin.clone(),
+                addrs: uri.addrs.clone(),
+                iroh: uri.iroh.clone(),
+                relays: uri.relays.clone(),
+            })?;
+        if let Some(link) = self
+            .link
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_mut()
+        {
+            link.daemon = Some(uri.daemon.clone());
+        }
+        Ok(())
     }
-    match addr.rsplit_once(':') {
-        Some((host, port)) if !host.contains(':') && port.parse::<u16>().is_ok() => host.to_owned(),
-        _ => addr.to_owned(),
-    }
-}
-
-pub(crate) fn parse_pin(pin: &str) -> Result<[u8; 32], RemoteFfiError> {
-    let pin = pin.trim();
-    let invalid = || RemoteFfiError::Invalid {
-        detail: "a TLS pin is 64 hex digits (SHA-256 of the leaf SPKI or certificate DER)".into(),
-    };
-    if pin.len() != 64 {
-        return Err(invalid());
-    }
-    let mut out = [0u8; 32];
-    for (i, slot) in out.iter_mut().enumerate() {
-        let byte = pin.get(i * 2..i * 2 + 2).ok_or_else(invalid)?;
-        *slot = u8::from_str_radix(byte, 16).map_err(|_| invalid())?;
-    }
-    Ok(out)
 }
 
 #[uniffi::export]
@@ -470,6 +475,10 @@ impl RemoteSomewhereController {
 
     /// Drops the connection (and the iroh endpoint, if any).
     pub fn disconnect(&self) {
+        let _hosts_guard = self
+            .hosts_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         self.generation
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.clear_link();
@@ -551,14 +560,15 @@ impl RemoteSomewhereController {
     }
 
     /// Redeems a `sw://pair?...` URI under `label` with a signed body. Connects first when
-    /// needed: each direct address with the URI's TLS pin in turn, then iroh.
+    /// needed (or when the current link belongs to another saved host): each direct address
+    /// with the URI's TLS pin in turn, then iroh. Replaces saved pin/iroh/routes on success.
     pub fn redeem_pair_uri(
         &self,
         pair_uri: String,
         label: String,
     ) -> Result<String, RemoteFfiError> {
         let uri = SeatPairUri::parse(&pair_uri)?;
-        if self.is_connected() {
+        if self.is_connected() && self.active_link_meta().0.is_none() {
             return self.redeem_on_link(&uri, &label);
         }
         let mut last = None;
@@ -633,10 +643,15 @@ impl RemoteSomewhereController {
             .map_err(|e| RemoteFfiError::Invalid {
                 detail: format!("viewer_iroh_json is not IrohMediaEndpoints: {e}"),
             })?;
-        let requested_caps = if interactive {
-            SeatCapabilities::interactive()
-        } else {
-            SeatCapabilities::view_only()
+        // Omit mic/camera on the wire for upgrade-order compatibility with older swd
+        // (which rejects unknown fields). Newer swd enforces the grant's mic/camera flags
+        // gated by effective.input.
+        let requested_caps = SeatCapabilities {
+            view: true,
+            input: interactive,
+            mic: false,
+            camera: false,
+            ..SeatCapabilities::default()
         };
         let seat_request = SeatSessionRequest::sign(
             &self.key,

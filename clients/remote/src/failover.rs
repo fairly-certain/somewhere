@@ -1,28 +1,27 @@
 //! Fast parallel-raced failover, generation fencing, signed peer access requests, and
 //! priority out-of-band lockdown for [`RemoteSomewhereController`].
 
-use std::str::FromStr;
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 
 use serde_json::json;
 use sw_client_core::Core;
 use sw_client_core::seat_auth::{
-    RelayDescriptor, SeatLockdownRequest, controller_short_code_from_spki_der,
-    seat_access_request_message,
+    SeatLockdownRequest, controller_short_code_from_spki_der, seat_access_request_message,
 };
 
-use crate::direct::{DirectHttpsConfig, DirectHttpsConnector};
+use crate::dial::{dial_host_first_connected, open_iroh_core, race_direct_host};
 use crate::endpoint::IrohClientBridge;
-use crate::ffi::{
-    Link, RelayDescriptorFfi, RemoteFfiError, RemoteSomewhereController, host_of, parse_pin,
-};
+use crate::ffi::{Link, RemoteFfiError, RemoteSomewhereController};
 use crate::hosts::{HostStore, SavedHost, ordered_candidates};
-use crate::{EndpointAddr, EndpointId};
 
-/// Bounded connect timeout per raced address during failover and out-of-band lockdown.
+/// Bounded connect timeout per raced address during failover.
 pub(crate) const FAILOVER_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+/// Bounded connect timeout per raced address during priority out-of-band lockdown.
+pub(crate) const LOCKDOWN_CONNECT_TIMEOUT: Duration = Duration::from_millis(1500);
+/// Bounded read/write timeout for priority out-of-band lockdown requests.
+pub(crate) const LOCKDOWN_IO_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Whether `err` represents a transport/reachability failure eligible for failover.
 /// `AuthRefused` MUST NEVER trigger failover.
@@ -40,115 +39,6 @@ pub(crate) struct ProbeSuccess {
     pub(crate) bridge: Option<IrohClientBridge>,
     pub(crate) route_label: String,
     pub(crate) seats_json: String,
-}
-
-fn open_direct_core(
-    controller: &RemoteSomewhereController,
-    addr: &str,
-    pin_hex: &str,
-    timeout: Duration,
-) -> Result<(Arc<Core>, String), RemoteFfiError> {
-    let pin = parse_pin(pin_hex)?;
-    let connector = Arc::new(
-        DirectHttpsConnector::new(DirectHttpsConfig {
-            addr: addr.to_owned(),
-            server_name: host_of(addr),
-            root_certs_der: Vec::new(),
-            pinned_cert_der_sha256: Some(pin),
-            require_pq_only: false,
-        })?
-        .with_connect_timeout(timeout)
-        .with_tailnet_binding(controller.controller_key().clone(), controller.clock_arc()),
-    );
-    let endpoint = format!("https://{addr}");
-    let core = controller.open_core(&endpoint, |cfg| connector.open_core(cfg))?;
-    Ok((core, endpoint))
-}
-
-fn open_iroh_core(
-    controller: &RemoteSomewhereController,
-    iroh_id: &str,
-    relays: &[String],
-) -> Result<(Arc<Core>, String, IrohClientBridge), RemoteFfiError> {
-    let id = EndpointId::from_str(iroh_id.trim()).map_err(|e| RemoteFfiError::Invalid {
-        detail: format!("bad daemon endpoint ID: {e}"),
-    })?;
-    let target = EndpointAddr::new(id);
-    let relay = RelayDescriptor::from(RelayDescriptorFfi {
-        urls: relays.to_vec(),
-        admission_token: None,
-        region: None,
-    });
-    let bridge = IrohClientBridge::start_owned_with_relay(target, &relay)?
-        .with_tailnet_binding(controller.controller_key().clone(), controller.clock_arc());
-    let endpoint = format!("iroh://{id}");
-    let core = controller.open_core(&endpoint, |cfg| bridge.open_core(cfg))?;
-    Ok((core, endpoint, bridge))
-}
-
-/// Races all direct HTTPS addresses for `host` in parallel with a bounded timeout.
-fn race_direct_host(
-    controller: &Arc<RemoteSomewhereController>,
-    host: &SavedHost,
-    timeout: Duration,
-    action: impl Fn(&Core) -> Result<String, RemoteFfiError> + Send + Sync + 'static,
-) -> Result<(Arc<Core>, String, String, String), RemoteFfiError> {
-    let Some(pin_hex) = host.tls_pin.clone() else {
-        return Err(RemoteFfiError::Connect {
-            detail: format!("host {} has no TLS pin for direct HTTPS", host.daemon),
-        });
-    };
-    if host.addrs.is_empty() {
-        return Err(RemoteFfiError::Connect {
-            detail: format!("host {} has no direct HTTPS addresses", host.daemon),
-        });
-    }
-    let action = Arc::new(action);
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| RemoteFfiError::Connect {
-            detail: format!("failed to build failover runtime: {e}"),
-        })?;
-    let outcome = rt.block_on(async {
-        let mut tasks = tokio::task::JoinSet::new();
-        for addr in host.addrs.clone() {
-            let ctrl = Arc::clone(controller);
-            let pin = pin_hex.clone();
-            let action = Arc::clone(&action);
-            tasks.spawn_blocking(move || {
-                open_direct_core(&ctrl, &addr, &pin, timeout).and_then(|(core, ep)| {
-                    let body = action(&core)?;
-                    Ok((core, ep, format!("direct:{addr}"), body))
-                })
-            });
-        }
-        let mut last_err = None;
-        while let Some(joined) = tasks.join_next().await {
-            match joined {
-                Ok(Ok(win)) => {
-                    tasks.abort_all();
-                    return Ok(win);
-                }
-                Ok(Err(err @ RemoteFfiError::AuthRefused { .. })) => {
-                    tasks.abort_all();
-                    return Err(err);
-                }
-                Ok(Err(err)) => last_err = Some(err),
-                Err(err) => {
-                    last_err = Some(RemoteFfiError::Transport {
-                        detail: format!("direct dial task failed: {err}"),
-                    });
-                }
-            }
-        }
-        Err(last_err.unwrap_or_else(|| RemoteFfiError::Transport {
-            detail: format!("no direct address answered for {}", host.daemon),
-        }))
-    });
-    // Don't block returning the winning route on a slow/dead peer's TCP connect timeout.
-    rt.shutdown_background();
-    outcome
 }
 
 fn probe_host(
@@ -232,27 +122,33 @@ fn connect_with_runner(
             detail: "no saved host answered".into(),
         }));
     };
-    if controller.generation.load(Ordering::SeqCst) != expected_gen {
-        return Err(RemoteFfiError::Connect {
-            detail: "connection attempt superseded by a newer disconnect or forget".into(),
-        });
-    }
     let machines_json = ok
         .core
         .view("machines".into(), None, None, None)
         .map(|v| v.body)
         .unwrap_or_default();
-    let _ = controller
-        .host_store()
-        .merge_discovered_seats_json(&ok.seats_json);
-    controller.install_link(Link {
-        core: ok.core,
-        endpoint: ok.endpoint,
-        daemon: Some(ok.daemon.clone()),
-        route_label: Some(ok.route_label.clone()),
-        is_failover,
-        _bridge: ok.bridge,
-    });
+    {
+        let _hosts_guard = controller
+            .hosts_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if controller.generation.load(Ordering::Acquire) != expected_gen {
+            return Err(RemoteFfiError::Connect {
+                detail: "connection attempt superseded by a newer disconnect or forget".into(),
+            });
+        }
+        let _ = controller
+            .host_store()
+            .merge_discovered_seats_json(&ok.seats_json);
+        controller.install_link(Link {
+            core: ok.core,
+            endpoint: ok.endpoint,
+            daemon: Some(ok.daemon.clone()),
+            route_label: Some(ok.route_label.clone()),
+            is_failover,
+            _bridge: ok.bridge,
+        });
+    }
     Ok(json!({
         "connected_daemon": ok.daemon,
         "is_failover": is_failover,
@@ -284,25 +180,7 @@ fn lockdown_target_with_runner(
 
 #[uniffi::export]
 impl RemoteSomewhereController {
-    /// Deterministic 8-character Crockford Base32 verification code (`XXXX-XXXX`) matching
-    /// the desktop approval prompt.
-    pub fn controller_short_code(&self) -> String {
-        controller_short_code_from_spki_der(self.controller_key().spki_der())
-    }
-
-    /// One-shot import of legacy Android/iOS saved hosts JSON with validation and pin protection.
-    pub fn import_legacy_hosts_json(
-        &self,
-        hosts_json: String,
-        primary_daemon: Option<String>,
-    ) -> Result<String, RemoteFfiError> {
-        let store = self.host_store();
-        let _ = store.import_legacy_json(&hosts_json, primary_daemon)?;
-        Ok(self.saved_hosts_json())
-    }
-
-    /// Current host store + active connection metadata as JSON.
-    pub fn saved_hosts_json(&self) -> String {
+    fn saved_hosts_json_locked(&self) -> String {
         let data = self.host_store().load();
         let (connected_daemon, is_failover, route_label) = self.active_link_meta();
         json!({
@@ -315,19 +193,57 @@ impl RemoteSomewhereController {
         .to_string()
     }
 
+    /// Deterministic 12-character Crockford Base32 verification code (`XXXX-XXXX-XXXX`, 60 bits)
+    /// matching the desktop approval prompt.
+    pub fn controller_short_code(&self) -> String {
+        controller_short_code_from_spki_der(self.controller_key().spki_der())
+    }
+
+    /// One-shot import of legacy Android/iOS saved hosts JSON with validation and pin protection.
+    pub fn import_legacy_hosts_json(
+        &self,
+        hosts_json: String,
+        primary_daemon: Option<String>,
+    ) -> Result<String, RemoteFfiError> {
+        let _hosts_guard = self
+            .hosts_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let store = self.host_store();
+        let _ = store.import_legacy_json(&hosts_json, primary_daemon)?;
+        Ok(self.saved_hosts_json_locked())
+    }
+
+    /// Current host store + active connection metadata as JSON.
+    pub fn saved_hosts_json(&self) -> String {
+        let _hosts_guard = self
+            .hosts_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        self.saved_hosts_json_locked()
+    }
+
     /// Forgets one saved host and bumps the generation fence.
     pub fn forget_host(&self, daemon: String) -> Result<String, RemoteFfiError> {
+        let _hosts_guard = self
+            .hosts_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         self.generation.fetch_add(1, Ordering::SeqCst);
         let target = daemon.trim();
         let _ = self.host_store().forget_host(target)?;
         if self.active_link_meta().0.as_deref() == Some(target) {
             self.clear_link();
         }
-        Ok(self.saved_hosts_json())
+        Ok(self.saved_hosts_json_locked())
     }
 
     /// Forgets every saved host, bumps the generation fence, and disconnects.
     pub fn forget_all_hosts(&self) -> Result<(), RemoteFfiError> {
+        let _hosts_guard = self
+            .hosts_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         self.generation.fetch_add(1, Ordering::SeqCst);
         self.clear_link();
         self.host_store().forget_all()
@@ -342,9 +258,16 @@ impl RemoteSomewhereController {
         let _guard = self
             .connect_lock
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let expected_gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
-        let data = self.host_store().load();
+            .unwrap_or_else(PoisonError::into_inner);
+        let (expected_gen, data) = {
+            let _hosts_guard = self
+                .hosts_lock
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let expected_gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+            let data = self.host_store().load();
+            (expected_gen, data)
+        };
         let candidates = ordered_candidates(&data);
         connect_with_runner(
             self,
@@ -363,7 +286,16 @@ impl RemoteSomewhereController {
         force_refresh: bool,
         iroh_only: bool,
     ) -> Result<String, RemoteFfiError> {
-        let active = self.active_core_and_meta();
+        let (expected_gen, active) = {
+            let _hosts_guard = self
+                .hosts_lock
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            (
+                self.generation.load(Ordering::Acquire),
+                self.active_core_and_meta(),
+            )
+        };
         if let Some(active) = active {
             let seats_res = if force_refresh {
                 active.core.devices_seats_refresh_json()
@@ -377,7 +309,18 @@ impl RemoteSomewhereController {
                         .view("machines".into(), None, None, None)
                         .map(|v| v.body)
                         .unwrap_or_default();
-                    let _ = self.host_store().merge_discovered_seats_json(&seats_json);
+                    {
+                        let _hosts_guard = self
+                            .hosts_lock
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner);
+                        if self.generation.load(Ordering::Acquire) != expected_gen {
+                            return Err(RemoteFfiError::Connect {
+                                detail: "refresh superseded by a newer disconnect or forget".into(),
+                            });
+                        }
+                        let _ = self.host_store().merge_discovered_seats_json(&seats_json);
+                    }
                     return Ok(json!({
                         "connected_daemon": active.daemon,
                         "is_failover": active.is_failover,
@@ -429,8 +372,9 @@ impl RemoteSomewhereController {
     }
 
     /// Priority out-of-band emergency lockdown targeting strictly `target_daemon`. Never waits
-    /// on `connect_lock`, never fails over to another host, and redials `target_daemon` if the
-    /// cached link is missing or dead.
+    /// on `connect_lock`, never fails over to another host, races only the dial across direct
+    /// addresses (1.5 s connect / 3 s read) so exactly one lockdown POST is sent, and falls
+    /// back to `iroh` when direct routes cannot connect.
     pub fn engage_lockdown_for_host_json(
         self: &Arc<Self>,
         target_daemon: String,
@@ -443,29 +387,62 @@ impl RemoteSomewhereController {
             });
         }
         let signed = SeatLockdownRequest::sign(self.controller_key(), self.now_s())?;
+        let host = {
+            let _hosts_guard = self
+                .hosts_lock
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            self.host_store()
+                .load()
+                .hosts
+                .into_iter()
+                .find(|h| h.daemon == target)
+        };
+        if let Some(host) = &host
+            && !iroh_only
+            && host.tls_pin.is_some()
+            && !host.addrs.is_empty()
+        {
+            match dial_host_first_connected(
+                self,
+                host,
+                LOCKDOWN_CONNECT_TIMEOUT,
+                LOCKDOWN_IO_TIMEOUT,
+            )
+            .and_then(|(core, _, _)| Ok(core.devices_seat_lockdown_signed_json(signed.clone())?))
+            {
+                Ok(body) => return Ok(body),
+                Err(err @ RemoteFfiError::AuthRefused { .. }) => return Err(err),
+                Err(err) => {
+                    if let Some(cached) = self.cached_core_for_daemon(target) {
+                        match cached
+                            .devices_seat_lockdown_signed_json(signed.clone())
+                            .map_err(RemoteFfiError::from)
+                        {
+                            Ok(body) => return Ok(body),
+                            Err(auth @ RemoteFfiError::AuthRefused { .. }) => return Err(auth),
+                            Err(_) => {}
+                        }
+                    }
+                    if let Some(iroh_id) = host.iroh.as_deref() {
+                        let (core, _, _bridge) = open_iroh_core(self, iroh_id, &host.relays)?;
+                        return Ok(core.devices_seat_lockdown_signed_json(signed)?);
+                    }
+                    return Err(err);
+                }
+            }
+        }
         lockdown_target_with_runner(
             self,
             target,
             &signed,
             |core, req| Ok(core.devices_seat_lockdown_signed_json(req.clone())?),
             |daemon, req| {
-                let data = self.host_store().load();
-                let Some(host) = data.hosts.iter().find(|h| h.daemon == daemon) else {
+                let Some(host) = host.as_ref().filter(|h| h.daemon == daemon) else {
                     return Err(RemoteFfiError::Invalid {
                         detail: format!("target daemon {daemon:?} is not in saved hosts"),
                     });
                 };
-                if !iroh_only && host.tls_pin.is_some() && !host.addrs.is_empty() {
-                    let req = req.clone();
-                    match race_direct_host(self, host, FAILOVER_CONNECT_TIMEOUT, move |core| {
-                        Ok(core.devices_seat_lockdown_signed_json(req.clone())?)
-                    }) {
-                        Ok((_, _, _, body)) => return Ok(body),
-                        Err(err @ RemoteFfiError::AuthRefused { .. }) => return Err(err),
-                        Err(err) if host.iroh.is_none() => return Err(err),
-                        Err(_) => {}
-                    }
-                }
                 let Some(iroh_id) = host.iroh.as_deref() else {
                     return Err(RemoteFfiError::Connect {
                         detail: format!("host {daemon} has no reachable lockdown route"),
@@ -703,5 +680,166 @@ mod tests {
         let msg = seat_access_request_message(key_id, "dmn_target", label, ts);
         sw_client_core::seat_auth::verify_b64(key_id, spki, &msg, sig)
             .expect("signature must verify");
+    }
+
+    #[test]
+    fn forget_all_during_list_machines_leaves_store_empty_and_disconnected() {
+        use std::io::{Read as _, Write as _};
+        use std::os::unix::net::UnixListener;
+        use std::sync::mpsc;
+
+        let (ctrl, dir) = make_ctrl();
+        ctrl.host_store()
+            .upsert_preserving_pins(
+                SavedHost {
+                    daemon: "dmn_primary".into(),
+                    display_name: Some("Primary".into()),
+                    tls_pin: Some("a".repeat(64)),
+                    addrs: vec!["100.64.1.1:7443".into()],
+                    iroh: None,
+                    relays: vec![],
+                },
+                true,
+            )
+            .expect("seed host");
+
+        let sock = dir.path().join("race.sock");
+        let listener = UnixListener::bind(&sock).expect("bind");
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut buf = vec![0u8; 4096];
+            let n = stream.read(&mut buf).expect("read");
+            let req = String::from_utf8_lossy(&buf[..n]);
+            assert!(
+                req.contains("/v1/views/machines"),
+                "expected machines view request, got: {req}"
+            );
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv();
+            let body = format!(
+                r#"{{"contract_version":{},"machines":[]}}"#,
+                sw_client_core::session::CONTRACT_VERSION
+            );
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(resp.as_bytes()).expect("write");
+        });
+
+        let cfg = sw_client_core::default_config(
+            sock.display().to_string(),
+            dir.path().join("r.db").display().to_string(),
+            "race-test".into(),
+        );
+        let core = sw_client_core::Core::new(cfg).expect("core");
+        let expected_gen = ctrl.generation.load(Ordering::Acquire);
+        let ctrl_bg = Arc::clone(&ctrl);
+        let handle = std::thread::spawn(move || {
+            let candidates = vec![SavedHost {
+                daemon: "dmn_primary".into(),
+                ..SavedHost::default()
+            }];
+            connect_with_runner(
+                &ctrl_bg,
+                Some("dmn_primary"),
+                &candidates,
+                expected_gen,
+                false,
+                |host, _| {
+                    Ok(ProbeSuccess {
+                        daemon: host.daemon.clone(),
+                        core: Arc::clone(&core),
+                        endpoint: sock.display().to_string(),
+                        bridge: None,
+                        route_label: "unix".into(),
+                        seats_json: r#"{"local":{"daemon":"dmn_primary","is_self":true,"reachable":true,"direct_route":{"daemon_id":"dmn_primary","tailnet_addrs":["100.64.1.2:7443"]}},"peers":[]}"#.into(),
+                    })
+                },
+            )
+        });
+
+        // Wait until connect_with_runner is mid-flight inside view("machines").
+        entered_rx.recv().expect("entered machines");
+        ctrl.forget_all_hosts().expect("forget all");
+        release_tx.send(()).expect("release machines");
+
+        let res = handle.join().expect("join");
+        assert!(
+            matches!(res, Err(RemoteFfiError::Connect { .. })),
+            "stale connect must be discarded: {res:?}"
+        );
+        assert!(
+            !ctrl.is_connected(),
+            "active_link must remain cleared after forget_all_hosts"
+        );
+        assert!(
+            ctrl.host_store().load().hosts.is_empty(),
+            "hosts.json must remain empty after forget_all_hosts"
+        );
+
+        // Also test refresh_with_failover discarding stale merge when forget_all_hosts races during machines fetch.
+        let sock2 = dir.path().join("race2.sock");
+        let listener2 = UnixListener::bind(&sock2).expect("bind2");
+        let (ent2_tx, ent2_rx) = mpsc::channel();
+        let (rel2_tx, rel2_rx) = mpsc::channel();
+        let server2 = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener2.accept().expect("accept2");
+                let mut buf = vec![0u8; 4096];
+                let n = stream.read(&mut buf).expect("read2");
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let body = if req.contains("/v1/views/machines") {
+                    let _ = ent2_tx.send(());
+                    let _ = rel2_rx.recv();
+                    format!(
+                        r#"{{"contract_version":{},"machines":[]}}"#,
+                        sw_client_core::session::CONTRACT_VERSION
+                    )
+                } else {
+                    format!(
+                        r#"{{"contract_version":{},"local":{{"daemon":"dmn_primary","is_self":true,"reachable":true,"direct_route":{{"daemon_id":"dmn_primary","tailnet_addrs":["100.64.1.2:7443"]}}}},"peers":[]}}"#,
+                        sw_client_core::session::CONTRACT_VERSION
+                    )
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(resp.as_bytes()).expect("write2");
+            }
+        });
+        let cfg2 = sw_client_core::default_config(
+            sock2.display().to_string(),
+            dir.path().join("r2.db").display().to_string(),
+            "race-test-2".into(),
+        );
+        let core2 = sw_client_core::Core::new(cfg2).expect("core2");
+        ctrl.install_link(Link {
+            core: core2,
+            endpoint: sock2.display().to_string(),
+            daemon: Some("dmn_primary".into()),
+            route_label: Some("unix".into()),
+            is_failover: false,
+            _bridge: None,
+        });
+        let ctrl_ref = Arc::clone(&ctrl);
+        let refresh_handle =
+            std::thread::spawn(move || ctrl_ref.refresh_with_failover(false, false));
+        ent2_rx.recv().expect("entered refresh machines");
+        ctrl.forget_all_hosts().expect("forget all during refresh");
+        rel2_tx.send(()).expect("release refresh machines");
+        let refresh_res = refresh_handle.join().expect("join refresh");
+        assert!(
+            matches!(refresh_res, Err(RemoteFfiError::Connect { .. })),
+            "stale refresh must be discarded: {refresh_res:?}"
+        );
+        assert!(!ctrl.is_connected());
+        assert!(ctrl.host_store().load().hosts.is_empty());
+
+        let _ = server.join();
+        let _ = server2.join();
     }
 }

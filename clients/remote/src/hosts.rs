@@ -205,6 +205,52 @@ impl HostStore {
         Ok(())
     }
 
+    /// Upserts a host for an explicit user pairing (`redeem_pair_uri`), **replacing** its
+    /// `tls_pin`, `iroh`, `addrs`, and `relays` and promoting it to `primary_daemon`.
+    /// Untrusted discovery paths MUST use [`Self::upsert_preserving_pins`] instead.
+    pub fn upsert_paired_host(&self, incoming: SavedHost) -> Result<HostStoreData, RemoteFfiError> {
+        let daemon = incoming.daemon.trim().to_owned();
+        if daemon.is_empty() {
+            return Err(RemoteFfiError::Invalid {
+                detail: "daemon must not be empty".into(),
+            });
+        }
+        let mut data = self.load();
+        let incoming_pin = validate_pin_opt(incoming.tls_pin);
+        let incoming_iroh = incoming
+            .iroh
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let incoming_addrs = sanitize_addrs(&incoming.addrs);
+        let incoming_relays = sanitize_relays(&incoming.relays);
+        let incoming_name = incoming
+            .display_name
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+
+        if let Some(existing) = data.hosts.iter_mut().find(|h| h.daemon == daemon) {
+            existing.tls_pin = incoming_pin;
+            existing.iroh = incoming_iroh;
+            existing.addrs = incoming_addrs;
+            existing.relays = incoming_relays;
+            if let Some(name) = incoming_name {
+                existing.display_name = Some(name);
+            }
+        } else {
+            data.hosts.push(SavedHost {
+                daemon: daemon.clone(),
+                display_name: incoming_name,
+                tls_pin: incoming_pin,
+                addrs: incoming_addrs,
+                iroh: incoming_iroh,
+                relays: incoming_relays,
+            });
+        }
+        data.primary_daemon = Some(daemon);
+        self.save(&data)?;
+        Ok(data)
+    }
+
     /// Upserts a host while preserving any existing non-empty `tls_pin` or `iroh`.
     pub fn upsert_preserving_pins(
         &self,
@@ -581,5 +627,62 @@ mod tests {
         assert!(data.hosts.iter().any(|h| h.daemon == "dmn_granted"));
         assert!(!data.hosts.iter().any(|h| h.daemon == "dmn_mismatch"));
         assert!(!data.hosts.iter().any(|h| h.daemon == "dmn_ungranted"));
+    }
+
+    #[test]
+    fn upsert_paired_host_replaces_pin_iroh_addrs_relays_and_sets_primary() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = HostStore::in_dir(dir.path());
+        let old_pin = "1".repeat(64);
+        let new_pin = "2".repeat(64);
+        store
+            .upsert_preserving_pins(
+                SavedHost {
+                    daemon: "dmn_other".into(),
+                    display_name: Some("Other".into()),
+                    tls_pin: Some("9".repeat(64)),
+                    addrs: vec!["100.64.1.9:7443".into()],
+                    iroh: Some("iroh_other".into()),
+                    relays: vec![],
+                },
+                true,
+            )
+            .expect("save other");
+        store
+            .upsert_preserving_pins(
+                SavedHost {
+                    daemon: "dmn_mac".into(),
+                    display_name: Some("Studio".into()),
+                    tls_pin: Some(old_pin),
+                    addrs: vec!["100.64.1.1:7443".into()],
+                    iroh: Some("iroh_old".into()),
+                    relays: vec!["https://old.example.org".into()],
+                },
+                false,
+            )
+            .expect("save old mac");
+
+        let updated = store
+            .upsert_paired_host(SavedHost {
+                daemon: "dmn_mac".into(),
+                display_name: None,
+                tls_pin: Some(new_pin.clone()),
+                addrs: vec!["100.64.1.2:7443".into()],
+                iroh: Some("iroh_new".into()),
+                relays: vec!["https://new.example.org".into()],
+            })
+            .expect("re-pair replaces pin and iroh");
+
+        assert_eq!(updated.primary_daemon.as_deref(), Some("dmn_mac"));
+        let mac = updated
+            .hosts
+            .iter()
+            .find(|h| h.daemon == "dmn_mac")
+            .unwrap();
+        assert_eq!(mac.display_name.as_deref(), Some("Studio"));
+        assert_eq!(mac.tls_pin.as_deref(), Some(new_pin.as_str()));
+        assert_eq!(mac.iroh.as_deref(), Some("iroh_new"));
+        assert_eq!(mac.addrs, vec!["100.64.1.2:7443"]);
+        assert_eq!(mac.relays, vec!["https://new.example.org"]);
     }
 }

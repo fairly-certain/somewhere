@@ -21,8 +21,8 @@ pub struct ScreenStartParams {
     pub media_candidates: Vec<Value>,
     /// Optional receiver display frame-rate ceiling (`1..=240`, e.g. `120` for ProMotion/high-Hz).
     pub max_fps: Option<u32>,
-    /// Optional video chroma format (`"nv12"` or `"p010_10"`).
-    pub video_chroma: Option<String>,
+    /// Optional video chroma capability flags advertised by the viewer.
+    pub video_chroma: Option<ScreenVideoChromaCapabilities>,
     /// Optional PIFS virtual filesystem capability flags for the viewer session.
     pub pifs_capabilities: Option<ScreenPifsCapabilities>,
     /// Populated exclusively by transport from `Caller::remote_client().device_id`;
@@ -70,7 +70,7 @@ pub(crate) struct ScreenStartRequest {
     #[serde(default)]
     pub(crate) max_fps: Option<u32>,
     #[serde(default)]
-    pub(crate) video_chroma: Option<String>,
+    pub(crate) video_chroma: Option<ScreenVideoChromaCapabilities>,
     #[serde(default)]
     pub(crate) pifs_capabilities: Option<ScreenPifsCapabilities>,
 }
@@ -155,6 +155,70 @@ impl<'de> Deserialize<'de> for ScreenPifsCapabilities {
                 Ok(ScreenPifsCapabilities {
                     eager: eager.unwrap_or(false),
                     lazy_mount: lazy_mount.unwrap_or(false),
+                })
+            }
+        }
+
+        deserializer.deserialize_map(Visitor)
+    }
+}
+
+/// Optional Seat v2 video chroma/bit-depth capability flags matching `plugged-in-protocol`'s
+/// `VideoChromaCapabilities` JSON object (`{"hevc_444_8": bool, "hevc_p010_10": bool}`).
+///
+/// Missing flags default to `false`, `false` flags are omitted on serialize, unknown future
+/// fields are ignored for N+1 forward compatibility, and non-object JSON (including strings
+/// and arrays) or non-boolean field values fail closed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct ScreenVideoChromaCapabilities {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hevc_444_8: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hevc_p010_10: bool,
+}
+
+impl<'de> Deserialize<'de> for ScreenVideoChromaCapabilities {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct Visitor;
+
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = ScreenVideoChromaCapabilities;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON object with optional boolean hevc_444_8/hevc_p010_10 fields")
+            }
+
+            fn visit_map<M>(self, mut map: M) -> Result<Self::Value, M::Error>
+            where
+                M: serde::de::MapAccess<'de>,
+            {
+                let mut hevc_444_8: Option<bool> = None;
+                let mut hevc_p010_10: Option<bool> = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "hevc_444_8" => {
+                            if hevc_444_8.is_some() {
+                                return Err(serde::de::Error::duplicate_field("hevc_444_8"));
+                            }
+                            hevc_444_8 = Some(map.next_value()?);
+                        }
+                        "hevc_p010_10" => {
+                            if hevc_p010_10.is_some() {
+                                return Err(serde::de::Error::duplicate_field("hevc_p010_10"));
+                            }
+                            hevc_p010_10 = Some(map.next_value()?);
+                        }
+                        _ => {
+                            let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(ScreenVideoChromaCapabilities {
+                    hevc_444_8: hevc_444_8.unwrap_or(false),
+                    hevc_p010_10: hevc_p010_10.unwrap_or(false),
                 })
             }
         }

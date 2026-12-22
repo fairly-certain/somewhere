@@ -361,6 +361,18 @@ fn pair_uri_redeem_then_signed_screen_start_and_lockdown_over_tailnet_binding() 
         start.body["seat_request"]["requested_caps"]["input"],
         json!(true)
     );
+    assert!(
+        start.body["seat_request"]["requested_caps"]
+            .get("mic")
+            .is_none(),
+        "mic=false must be omitted on SeatSessionRequest wire body"
+    );
+    assert!(
+        start.body["seat_request"]["requested_caps"]
+            .get("camera")
+            .is_none(),
+        "camera=false must be omitted on SeatSessionRequest wire body"
+    );
     assert_eq!(
         start.body["viewer_iroh"]["vo_endpoint_id"],
         json!("vo-endpoint")
@@ -388,4 +400,69 @@ fn certificate_pin_also_accepted_and_a_wrong_pin_never_reaches_the_daemon() {
         Err(RemoteFfiError::Transport { .. })
     ));
     assert_eq!(seen.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn lockdown_multi_address_sends_at_most_one_post_and_repair_replaces_pin() {
+    let (addr1, seen1) = start_server();
+    let (addr2, seen2) = start_server();
+    let store = tempfile::tempdir().unwrap();
+    let c = controller(&store);
+    let spki_pin = fixture().2;
+
+    // Seed an existing host with a stale TLS pin and stale iroh ID; re-pairing must replace both.
+    let stale_pin = "f".repeat(64);
+    let legacy = json!([{
+        "daemon": "dmn_host",
+        "display_name": "Host",
+        "tls_pin": stale_pin,
+        "addrs": [addr1.clone()],
+        "iroh": "iroh_stale",
+        "relays": []
+    }])
+    .to_string();
+    c.import_legacy_hosts_json(legacy, Some("dmn_host".into()))
+        .unwrap();
+
+    let uri = SeatPairUri {
+        daemon: "dmn_host".into(),
+        token: "repair_tok_02".into(),
+        tls_pin: Some(spki_pin.clone()),
+        addrs: vec![addr1.clone(), addr2.clone()],
+        iroh: Some("iroh_fresh".into()),
+        relays: vec!["https://relay.example.org".into()],
+    };
+    c.redeem_pair_uri(uri.format(), "Micheál's Phone".into())
+        .unwrap();
+    let saved: Value = serde_json::from_str(&c.saved_hosts_json()).unwrap();
+    let host_row = saved["hosts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|h| h["daemon"] == "dmn_host")
+        .unwrap();
+    assert_eq!(host_row["tls_pin"], json!(spki_pin));
+    assert_eq!(host_row["iroh"], json!("iroh_fresh"));
+    assert_eq!(saved["primary_daemon"], json!("dmn_host"));
+
+    // Clear seen requests and trigger priority lockdown across BOTH live addresses.
+    seen1.lock().unwrap().clear();
+    seen2.lock().unwrap().clear();
+    let resp: Value = serde_json::from_str(
+        &c.engage_lockdown_for_host_json("dmn_host".into(), false)
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(resp["locked"], json!(true));
+    let lockdown_posts = seen1
+        .lock()
+        .unwrap()
+        .iter()
+        .chain(seen2.lock().unwrap().iter())
+        .filter(|s| s.method == "POST" && s.target == "/v1/devices/seat/lockdown")
+        .count();
+    assert_eq!(
+        lockdown_posts, 1,
+        "multi-address lockdown must send EXACTLY ONE POST"
+    );
 }

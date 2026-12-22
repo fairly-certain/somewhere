@@ -15,6 +15,10 @@ pub const SEAT_CAPABILITY_NAMES: [&str; 7] = [
     "view",
 ];
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 /// The capabilities a controller asks for, or a grant allows, on one seat.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize, uniffi::Record)]
 pub struct SeatCapabilities {
@@ -26,9 +30,9 @@ pub struct SeatCapabilities {
     pub clipboard_read: bool,
     #[serde(default)]
     pub clipboard_write: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub mic: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub camera: bool,
     #[serde(default)]
     pub diagnostics_stress: bool,

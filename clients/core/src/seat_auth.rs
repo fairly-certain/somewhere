@@ -126,27 +126,27 @@ pub fn key_id_from_spki(spki_der: &[u8]) -> String {
     format!("p256:{}", lowercase_hex(&sha256::sha256(spki_der)))
 }
 
-/// Deterministic 8-char Crockford Base32 verification code (`XXXX-XXXX`, 40 bits)
-/// derived from `SHA-256(spki_der)`.
+/// Deterministic 12-char Crockford Base32 verification code (`XXXX-XXXX-XXXX`, 60 bits)
+/// derived from the first 60 bits (8 bytes) of `SHA-256(spki_der)`.
 #[must_use]
 pub fn controller_short_code_from_spki_der(spki_der: &[u8]) -> String {
     let digest = sha256::sha256(spki_der);
     let bits = u64::from_be_bytes([
-        0, 0, 0, digest[0], digest[1], digest[2], digest[3], digest[4],
-    ]);
-    let mut out = String::with_capacity(9);
-    for i in 0..8 {
-        if i == 4 {
+        digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
+    ]) >> 4;
+    let mut out = String::with_capacity(14);
+    for i in 0..12 {
+        if i == 4 || i == 8 {
             out.push('-');
         }
-        let shift = (7 - i) * 5;
+        let shift = (11 - i) * 5;
         let idx = ((bits >> shift) & 0x1f) as usize;
         out.push(char::from(CROCKFORD_BASE32[idx]));
     }
     out
 }
 
-/// Decodes a base64 SPKI DER and returns its `XXXX-XXXX` Crockford Base32 verification code.
+/// Decodes a base64 SPKI DER and returns its `XXXX-XXXX-XXXX` Crockford Base32 verification code.
 pub fn controller_short_code(spki_b64: &str) -> Result<String, SeatAuthError> {
     let der = decode_b64(spki_b64, "controller SPKI")?;
     let normalized = normalize_spki_der(&der)?;

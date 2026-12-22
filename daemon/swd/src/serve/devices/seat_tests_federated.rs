@@ -522,13 +522,40 @@ async fn seat_access_request_enforces_caller_identity_boundaries() {
         .await
         .expect("grant a");
 
-    // 1. Remote client key_a must sign for target daemon and its stored SPKI is always used.
-    let sig_a = super::seat_tests::sign(
+    // 1. Remote client key_a must sign for target daemon using its canonical stored label;
+    //    its stored SPKI is always used and a spoofed label is refused even if validly signed.
+    let spoof_sig = super::seat_tests::sign(
         &sk_a,
         &sw_transport::seat_crypto::seat_access_request_message(
             &key_a,
             "dmn_linux",
             "Spoofed",
+            now,
+        ),
+    );
+    let spoof_label = coord
+        .resolve_access_request_payload(
+            &SeatAccessRequestSubmit {
+                peer: "dmn_linux".into(),
+                controller_key_id: None,
+                controller_spki_b64: Some(spki_b.clone()),
+                label: Some("Spoofed".into()),
+                timestamp_unix_s: Some(now),
+                signature_b64: Some(spoof_sig),
+            },
+            Some(&key_a),
+            Some("dmn_linux"),
+        )
+        .unwrap_err();
+    assert_eq!(spoof_label.code, Code::DecisionDenied);
+    assert_eq!(spoof_label.reason.as_str(), "SW_CLIENT_DEVICE_FORBIDDEN");
+
+    let sig_a = super::seat_tests::sign(
+        &sk_a,
+        &sw_transport::seat_crypto::seat_access_request_message(
+            &key_a,
+            "dmn_linux",
+            "iPhone A",
             now,
         ),
     );
@@ -538,17 +565,17 @@ async fn seat_access_request_enforces_caller_identity_boundaries() {
                 peer: "dmn_linux".into(),
                 controller_key_id: None,
                 controller_spki_b64: Some(spki_b.clone()),
-                label: Some("Spoofed".into()),
+                label: None,
                 timestamp_unix_s: Some(now),
                 signature_b64: Some(sig_a.clone()),
             },
             Some(&key_a),
             Some("dmn_linux"),
         )
-        .expect("own key resolves");
+        .expect("own key with canonical stored label resolves");
     assert_eq!(payload.controller_key_id, key_a);
     assert_eq!(payload.controller_spki_b64, spki_a);
-    assert_eq!(payload.label, "Spoofed");
+    assert_eq!(payload.label, "iPhone A");
     assert_eq!(payload.timestamp_unix_s, Some(now));
     assert_eq!(payload.signature_b64.as_deref(), Some(sig_a.as_str()));
 

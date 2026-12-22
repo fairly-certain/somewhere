@@ -533,3 +533,46 @@ async fn finding5_older_probe_never_overwrites_invalidated_or_newer_refresh_cach
         "advancing the global epoch must clear other cached peers so stale rows never persist"
     );
 }
+
+#[test]
+fn peer_status_row_recomputes_verification_code_and_drops_mismatched_spki() {
+    let (_, spki_ok, key_ok) = controller(191);
+    let (_, spki_bad, _) = controller(192);
+    let expected_code =
+        sw_transport::seat_crypto::controller_short_code(&spki_ok).expect("short code");
+    let row = peer_status_row(
+        "dmn_peer",
+        "Peer",
+        "left",
+        Ok(Ok(json!({
+            "os": "linux",
+            "readiness": "ready",
+            "known_controllers": [
+                {
+                    "controller_key_id": key_ok,
+                    "controller_spki_b64": spki_ok,
+                    "label": "Valid",
+                    "lease_expires_at_unix_s": 2_000_000_000,
+                    "verification_code": "FAKE-CODE-0000",
+                },
+                {
+                    "controller_key_id": key_ok,
+                    "controller_spki_b64": spki_bad,
+                    "label": "Mismatched SPKI",
+                    "lease_expires_at_unix_s": 2_000_000_000,
+                    "verification_code": "FAKE-EVIL-9999",
+                },
+                {
+                    "controller_key_id": "p256:bad",
+                    "controller_spki_b64": "!!!not-base64!!!",
+                    "label": "Corrupt",
+                    "lease_expires_at_unix_s": 2_000_000_000,
+                }
+            ]
+        }))),
+    );
+    let controllers = row["known_controllers"].as_array().expect("array");
+    assert_eq!(controllers.len(), 1);
+    assert_eq!(controllers[0]["label"], json!("Valid"));
+    assert_eq!(controllers[0]["verification_code"], json!(expected_code));
+}

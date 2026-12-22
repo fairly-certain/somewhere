@@ -38,7 +38,9 @@ use crate::server::Transport;
 use crate::views;
 
 use crate::devices_pifs::ScreenStartRequest;
-pub use crate::devices_pifs::{ScreenPifsCapabilities, ScreenStartParams};
+pub use crate::devices_pifs::{
+    ScreenPifsCapabilities, ScreenStartParams, ScreenVideoChromaCapabilities,
+};
 
 /// Composition-root hook backing `/v1/devices/*`.
 pub trait DeviceSeats: Send + Sync + std::fmt::Debug {

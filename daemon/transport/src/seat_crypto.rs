@@ -84,26 +84,26 @@ pub fn key_id_of_spki(spki_der: &[u8]) -> String {
     format!("{KEY_ID_PREFIX}{}", hex(&Sha256::digest(spki_der)))
 }
 
-/// Deterministic 8-char Crockford Base32 verification code (`XXXX-XXXX`, 40 bits)
-/// derived from `SHA-256(spki_der)`.
+/// Deterministic 12-char Crockford Base32 verification code (`XXXX-XXXX-XXXX`, 60 bits)
+/// derived from the first 60 bits (8 bytes) of `SHA-256(spki_der)`.
 pub fn controller_short_code_from_spki_der(spki_der: &[u8]) -> String {
     let digest = Sha256::digest(spki_der);
     let bits = u64::from_be_bytes([
-        0, 0, 0, digest[0], digest[1], digest[2], digest[3], digest[4],
-    ]);
-    let mut out = String::with_capacity(9);
-    for i in 0..8 {
-        if i == 4 {
+        digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
+    ]) >> 4;
+    let mut out = String::with_capacity(14);
+    for i in 0..12 {
+        if i == 4 || i == 8 {
             out.push('-');
         }
-        let shift = (7 - i) * 5;
+        let shift = (11 - i) * 5;
         let idx = ((bits >> shift) & 0x1f) as usize;
         out.push(char::from(CROCKFORD_BASE32[idx]));
     }
     out
 }
 
-/// Decodes `spki_b64` and returns its `XXXX-XXXX` Crockford Base32 verification code.
+/// Decodes `spki_b64` and returns its `XXXX-XXXX-XXXX` Crockford Base32 verification code.
 pub fn controller_short_code(spki_b64: &str) -> Result<String, SeatCryptoError> {
     let der = decode_b64(spki_b64).ok_or(SeatCryptoError::Encoding("controller_spki_b64"))?;
     let _ = VerifyingKey::from_public_key_der(&der).map_err(|_| SeatCryptoError::PublicKey)?;
@@ -349,12 +349,13 @@ mod tests {
     }
 
     #[test]
-    fn short_code_is_crockford_8_chars_and_access_request_message_is_frozen() {
+    fn short_code_is_crockford_12_chars_and_access_request_message_is_frozen() {
         let key = signing_key(7);
         let spki = spki_b64(&key);
         let code = controller_short_code(&spki).unwrap();
-        assert_eq!(code.len(), 9);
+        assert_eq!(code.len(), 14);
         assert_eq!(code.as_bytes()[4], b'-');
+        assert_eq!(code.as_bytes()[9], b'-');
         assert!(
             code.bytes()
                 .all(|b| b == b'-' || CROCKFORD_BASE32.contains(&b))

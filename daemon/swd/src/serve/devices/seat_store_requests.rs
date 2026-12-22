@@ -14,6 +14,43 @@ use sw_store::{Store, StoreError};
 use super::super::seat_model::{HOST_SEAT, PrincipalKind};
 use super::{SeatGrantStore, has_active_grant_in, store_error};
 use crate::serve::devices_agent::fail;
+use sw_transport::seat_wire::SeatCapabilities;
+
+/// Parses persisted `capabilities` JSON, upgrading pre-mic/camera legacy interactive rows
+/// (`{"view":true,"input":true}` without `"mic"`/`"camera"` keys) to `mic: true, camera: true`
+/// while preserving explicit `false` flags and keeping view-only legacy grants `false`.
+pub(super) fn parse_persisted_capabilities(
+    raw: &str,
+) -> Result<SeatCapabilities, serde_json::Error> {
+    let value: serde_json::Value = serde_json::from_str(raw)?;
+    let has_mic = value.as_object().is_some_and(|m| m.contains_key("mic"));
+    let has_camera = value.as_object().is_some_and(|m| m.contains_key("camera"));
+    let mut caps: SeatCapabilities = serde_json::from_value(value)?;
+    if caps.input {
+        if !has_mic {
+            caps.mic = true;
+        }
+        if !has_camera {
+            caps.camera = true;
+        }
+    }
+    Ok(caps)
+}
+
+/// Always persists explicit `mic` and `camera` booleans so explicit `false` is never mistaken
+/// for a pre-upgrade legacy row omitting those keys.
+pub(super) fn caps_json(caps: &SeatCapabilities) -> Result<String, EffectError> {
+    serde_json::to_string(&serde_json::json!({
+        "view": caps.view,
+        "input": caps.input,
+        "clipboard_read": caps.clipboard_read,
+        "clipboard_write": caps.clipboard_write,
+        "mic": caps.mic,
+        "camera": caps.camera,
+        "diagnostics_stress": caps.diagnostics_stress,
+    }))
+    .map_err(store_error)
+}
 
 /// Default pending access request lifetime: 24 hours.
 pub(crate) const ACCESS_REQUEST_DEFAULT_TTL_S: i64 = 24 * 3600;
@@ -64,7 +101,10 @@ pub(crate) struct SeatAccessRequest {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum AccessRequestOutcome {
     AlreadyGranted,
-    Pending { expires_at_unix_s: i64 },
+    Pending {
+        expires_at_unix_s: i64,
+        controller_signed: bool,
+    },
 }
 
 /// One durable pending `ClientDevices` enrolment marker awaiting grant commit or cleanup.
@@ -207,14 +247,27 @@ fn upsert_access_request_in(
         [now],
     )
     .map_err(store_error)?;
-    let existing_peer: Option<String> = tx
+    let existing: Option<(String, i64)> = tx
         .query_row(
-            "SELECT requested_by_daemon FROM seat_access_requests WHERE controller_key_id = ?1",
+            "SELECT requested_by_daemon, controller_signed FROM seat_access_requests WHERE controller_key_id = ?1",
             [&req.controller_key_id],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()
         .map_err(store_error)?;
+    if let Some((_, existing_signed)) = &existing
+        && *existing_signed != 0
+        && !req.controller_signed
+    {
+        return tx
+            .query_row(
+                &format!("SELECT {REQUEST_COLUMNS} FROM seat_access_requests WHERE controller_key_id = ?1"),
+                [&req.controller_key_id],
+                read_request_row,
+            )
+            .map_err(store_error);
+    }
+    let existing_peer = existing.map(|(peer, _)| peer);
     if existing_peer.is_none() {
         let count: i64 = tx
             .query_row("SELECT COUNT(*) FROM seat_access_requests", [], |r| {
@@ -301,6 +354,7 @@ impl SeatGrantStore {
             let saved = upsert_access_request_in(tx, req, now)?;
             Ok(AccessRequestOutcome::Pending {
                 expires_at_unix_s: saved.expires_at_unix_s,
+                controller_signed: saved.controller_signed,
             })
         })
     }
