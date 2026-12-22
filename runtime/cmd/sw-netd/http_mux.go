@@ -237,6 +237,7 @@ func isAuthFailureResponse(status int, body []byte) bool {
 		return false
 	}
 	return bytes.Contains(body, []byte("SW_NET_AUTH_REQUIRED")) ||
+		bytes.Contains(body, []byte("SW_NET_AUTH_FAILED")) ||
 		bytes.Contains(body, []byte("SW_NET_CHALLENGE_EXPIRED"))
 }
 

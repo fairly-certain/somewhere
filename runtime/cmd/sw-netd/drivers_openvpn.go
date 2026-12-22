@@ -16,6 +16,7 @@ import (
 	"github.com/fairly-certain/somewhere-net/pkg/driver"
 	"github.com/fairly-certain/somewhere-net/pkg/driver/openvpn"
 
+	"github.com/fairly-certain/somewhere/runtime/internal/localgw"
 	"github.com/fairly-certain/somewhere/runtime/internal/netenv"
 	"github.com/fairly-certain/somewhere/runtime/internal/workvpn/netns"
 )
@@ -103,6 +104,10 @@ func buildOpenVPNDriverOptionsWithRoutes(cfg serveConfig, routes *scopedTunnelRo
 		OnSessionClose: func(openedDevice string, localTunnelIP netip.Addr) {
 			routes.evictSession(openedDevice, localTunnelIP)
 		},
+		// The server's name often sits under the domain this VPN serves, so looking it up through
+		// the host's split DNS can need the very tunnel being opened.
+		EndpointResolver: openvpn.EndpointResolver(localgw.NewPhysicalDirectResolver()),
+		OnLog:            cfg.onDriverLog,
 	}
 }
 

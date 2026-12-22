@@ -21,6 +21,7 @@ import (
 
 	"github.com/fairly-certain/somewhere-net/pkg/driver"
 	"github.com/fairly-certain/somewhere-net/pkg/driver/builtin"
+	"github.com/fairly-certain/somewhere-net/pkg/driver/openvpn"
 	"github.com/fairly-certain/somewhere-net/pkg/helper"
 	"github.com/fairly-certain/somewhere-net/pkg/netapi"
 	"github.com/fairly-certain/somewhere-net/pkg/power"
@@ -52,6 +53,9 @@ type serveConfig struct {
 	tsProfile            string
 	tsSyntheticPrefix    string
 	tsDNSUpstream        string
+
+	// onDriverLog receives redacted driver log lines; set by startDaemon, never by a flag.
+	onDriverLog func(openvpn.LogLine)
 }
 
 func main() {
@@ -247,6 +251,8 @@ func startDaemon(ctx context.Context, cfg serveConfig, stdout, stderr io.Writer)
 	sink.setRouter(r)
 	defer func() { _ = r.Close() }()
 
+	connLog := newConnectionLog()
+	cfg.onDriverLog = connLog.add
 	scopedRoutes := newDefaultScopedTunnelRouteManager()
 	defer scopedRoutes.cleanupAll()
 
@@ -430,7 +436,7 @@ func startDaemon(ctx context.Context, cfg serveConfig, stdout, stderr io.Writer)
 	if err := startUnixHTTPServer(
 		runCtx,
 		listenOpts,
-		wrapNativeHandler(srv.Handler(), compat, localGW),
+		connLog.wrap(wrapNativeHandler(srv.Handler(), compat, localGW)),
 		&wg,
 		errCh,
 		cancel,

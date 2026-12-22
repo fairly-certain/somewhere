@@ -1,0 +1,54 @@
+name: Somewhere live VPN
+
+# Opens a real OpenVPN tunnel through sw-netd on each supported system. The unit tests script a
+# stand-in for OpenVPN, so they cannot notice when a flag the real program needs is wrong for one
+# operating system: script-security 0 passed every one of them while no Mac could connect.
+on:
+  push:
+    branches: [main, "vpn-*"]
+    paths:
+      - runtime/cmd/sw-netd/**
+      - runtime/internal/localgw/**
+      - runtime/internal/netenv/**
+      - runtime/go.mod
+      - .github/workflows/somewhere-vpn-live.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  GOPRIVATE: github.com/fairly-certain/*
+
+concurrency:
+  group: vpn-live-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tunnel:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [blacksmith-6vcpu-macos-15, blacksmith-2vcpu-ubuntu-2404]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: clients/cli/go.mod
+          # This repository is public and somewhere-net is private: see somewhere-ci.yml.
+          cache: false
+      - name: Install OpenVPN
+        run: |
+          if [ "$(uname -s)" = Darwin ]; then brew install --quiet openvpn; else sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends openvpn; fi
+      - name: Download pinned private Go module
+        env:
+          SOMEWHERE_NET_READ_KEY: ${{ secrets.SOMEWHERE_NET_READ_KEY }}
+        run: bash .github/scripts/download-net.sh
+      - name: Open real tunnels
+        run: |
+          go -C runtime test -c -o "$RUNNER_TEMP/netd.test" ./cmd/sw-netd
+          sudo SW_LIVE_OPENVPN=1 "$RUNNER_TEMP/netd.test" -test.run '^TestLiveOpenVPN' -test.v -test.timeout 4m

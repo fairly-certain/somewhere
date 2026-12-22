@@ -193,7 +193,7 @@ func isRecoveryEventKind(kind routemon.EventKind) bool {
 
 func isAuthFailureCode(code driver.ReasonCode) bool {
 	switch code {
-	case driver.ReasonAuthRequired, driver.ReasonChallengeExpired, driver.ReasonChallengeConsumed:
+	case driver.ReasonAuthRequired, driver.ReasonAuthFailed, driver.ReasonChallengeExpired, driver.ReasonChallengeConsumed:
 		return true
 	default:
 		return false
