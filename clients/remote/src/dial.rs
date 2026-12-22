@@ -94,14 +94,7 @@ pub(crate) fn sweep_stale_stores(dir: &Path) {
             continue;
         }
         let lock_path = sibling_path(&db_path, ".lock");
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "home(files): probe a controller store's advisory lock file before sweeping stale ctl-*.db files"
-        )]
-        let lock_open = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&lock_path);
+        let lock_open = std::fs::File::open(&lock_path);
         match lock_open {
             Ok(file) => {
                 if file.try_lock().is_err() {
