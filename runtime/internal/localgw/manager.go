@@ -290,18 +290,16 @@ func (m *Manager) SetRecoveryState(state, reason string) Status {
 	return m.statusLocked()
 }
 
-// HandleNetworkChange invalidates active synthetic mappings into cooldown without
-// resetting the monotonic IP cursor, re-applies OS Split DNS if attached, and
-// re-verifies local DNS health.
+// HandleNetworkChange re-applies OS Split DNS if attached and re-verifies local DNS
+// health. A VPN's own tunnel coming up is such a change, seconds after its first pages have
+// loaded, so names keep their synthetic addresses unless another VPN now owns them.
 func (m *Manager) HandleNetworkChange(ctx context.Context, _ string) Status {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.closed {
 		return m.statusLocked()
 	}
-	if m.book != nil {
-		m.book.Clear()
-	}
+	m.pruneStaleMappingsLocked()
 	// Re-vet submitted CIDR routes against the fresh host interface subnets so
 	// roaming onto a colliding LAN drops conflicting VPN CIDRs immediately.
 	vettedRoutes, rejectedRoutes := vetAndSortCIDRRoutes(m.rawCIDRRoutes, m.localSubnetsLocked())
@@ -627,9 +625,7 @@ func (m *Manager) teardownAllLocked() {
 		m.pumpDone = nil
 	}
 	if m.gw != nil {
-		if m.book != nil {
-			m.book.Clear()
-		}
+		// The address book stays: a VPN that reconnects gives its names the same addresses.
 		_ = m.gw.Close()
 		m.gw = nil
 	}
@@ -677,8 +673,8 @@ func (m *Manager) pruneStaleMappingsLocked() {
 		if dns != nil && dns.isDirectDomain(entry.Hostname) {
 			return false
 		}
-		curProfile, curGen, err := m.router.RouteLocked(entry.Hostname)
-		return err == nil && curProfile == entry.OwnerProfileID && curGen == entry.PolicyGen
+		curProfile, _, err := m.router.RouteLocked(entry.Hostname)
+		return err != nil || curProfile == entry.OwnerProfileID
 	})
 	m.gw.RevokeStaleUDPSessions()
 }

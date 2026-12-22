@@ -75,10 +75,11 @@ func NewAddressBookWithCooldown(cooldown time.Duration, now func() time.Time) *A
 	}
 }
 
-// Allocate returns the synthetic IPv4 address bound to (hostname, ownerProfileID, policyGen).
-// If hostname was previously bound to a different owner or policy generation, the old
-// IP mapping is removed and a fresh IP is allocated so stale callers cannot silently
-// re-route across profile or generation boundaries.
+// Allocate returns the synthetic IPv4 address bound to (hostname, ownerProfileID).
+// The address outlives the policy generation: browsers hold a looked-up address for up to
+// a minute, so a new one after every reconnect or policy refresh left sites unreachable on a
+// healthy VPN. A different owner retires the old address and gets a fresh one, so a stale
+// caller can never be re-routed into another VPN.
 func (b *AddressBook) Allocate(hostname, ownerProfileID string, policyGen uint64, resolvedIPs ...netip.Addr) (netip.Addr, error) {
 	host := normalizeDomain(hostname)
 	if host == "" {
@@ -92,16 +93,17 @@ func (b *AddressBook) Allocate(hostname, ownerProfileID string, policyGen uint64
 
 	if existingIP, ok := b.byHost[host]; ok {
 		if entry, found := b.byIP[existingIP]; found {
-			if entry.OwnerProfileID == ownerProfileID && entry.PolicyGen == policyGen {
-				if len(resolvedCopy) > 0 {
+			if entry.OwnerProfileID == ownerProfileID {
+				if len(resolvedCopy) > 0 || entry.PolicyGen != policyGen {
 					entry.ResolvedIPs = resolvedCopy
-					b.byIP[existingIP] = entry
 				}
+				entry.PolicyGen = policyGen
+				b.byIP[existingIP] = entry
 				return existingIP, nil
 			}
 		}
-		// Owner or policy generation changed: invalidate the old IP mapping immediately
-		// and quarantine it until cooldown expires.
+		// Another VPN owns the name now: retire the old address and quarantine it until
+		// cooldown expires.
 		delete(b.byIP, existingIP)
 		delete(b.byHost, host)
 		b.released[existingIP] = b.now().Add(b.cooldown)
@@ -109,6 +111,8 @@ func (b *AddressBook) Allocate(hostname, ownerProfileID string, policyGen uint64
 
 	ip, err := b.nextFreeIPLocked()
 	if err != nil {
+		// Names are kept until another VPN takes them, so a full pool starts again.
+		b.clearLocked()
 		return netip.Addr{}, err
 	}
 	b.byHost[host] = ip
@@ -133,6 +137,21 @@ func (b *AddressBook) Lookup(ip netip.Addr) (Entry, bool) {
 	}
 	entry.ResolvedIPs = cloneTargetIPSlice(entry.ResolvedIPs)
 	return entry, true
+}
+
+// Rebind moves ip's mapping to its owner's current policy generation. The addresses the
+// owner's DNS gave under the old policy are dropped, so the name is looked up again.
+func (b *AddressBook) Rebind(ip netip.Addr, ownerProfileID string, policyGen uint64) {
+	ip = ip.Unmap()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	entry, ok := b.byIP[ip]
+	if !ok || entry.OwnerProfileID != ownerProfileID || entry.PolicyGen == policyGen {
+		return
+	}
+	entry.PolicyGen = policyGen
+	entry.ResolvedIPs = nil
+	b.byIP[ip] = entry
 }
 
 // Delete removes the mapping for ip if present and places ip in cooldown.
@@ -172,13 +191,17 @@ func (b *AddressBook) Prune(keep func(Entry) bool) int {
 // without resetting the monotonic allocation cursor.
 func (b *AddressBook) Clear() {
 	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.clearLocked()
+}
+
+func (b *AddressBook) clearLocked() {
 	expiry := b.now().Add(b.cooldown)
 	for ip := range b.byIP {
 		b.released[ip] = expiry
 	}
 	clear(b.byIP)
 	clear(b.byHost)
-	b.mu.Unlock()
 }
 
 // Count returns the number of active synthetic IP mappings.

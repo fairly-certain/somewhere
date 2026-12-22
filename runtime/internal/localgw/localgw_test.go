@@ -46,6 +46,12 @@ func (f *fakeRouter) setRoute(suffix, profileID string, gen uint64) {
 	f.mu.Unlock()
 }
 
+func (f *fakeRouter) dropRoute(suffix string) {
+	f.mu.Lock()
+	delete(f.routes, normalizeDomain(suffix))
+	f.mu.Unlock()
+}
+
 func (f *fakeRouter) setUpstreamDNS(profileID string, ip netip.Addr) {
 	f.mu.Lock()
 	f.upstreamDNS[profileID] = ip
@@ -147,19 +153,28 @@ func TestAddressBookExcludesSlice63AndHostBroadcast(t *testing.T) {
 		t.Fatalf("expected stable IP for same owner+gen, got %s vs %s", ip1, ip2)
 	}
 
-	// Changing policyGen invalidates the old IP and returns a fresh IP.
-	ip3, err := book.Allocate("app.corp.example", "corp", 2)
+	// A new policy generation keeps the address and forgets what the old policy resolved.
+	kept, err := book.Allocate("app.corp.example", "corp", 2)
+	if err != nil || kept != ip1 {
+		t.Fatalf("gen 2 = %s, %v, want %s kept", kept, err, ip1)
+	}
+	if entry, _ := book.Lookup(ip1); entry.PolicyGen != 2 || len(entry.ResolvedIPs) != 0 {
+		t.Fatalf("entry after gen 2 = %+v", entry)
+	}
+
+	// Another VPN taking the name retires the old IP and returns a fresh one.
+	ip3, err := book.Allocate("app.corp.example", "other", 2)
 	if err != nil {
-		t.Fatalf("Allocate app gen 2: %v", err)
+		t.Fatalf("Allocate app for another owner: %v", err)
 	}
 	if ip3 == ip1 {
-		t.Fatalf("expected fresh IP after gen bump, still got %s", ip3)
+		t.Fatalf("expected fresh IP for another owner, still got %s", ip3)
 	}
 	if _, ok := book.Lookup(ip1); ok {
-		t.Fatalf("expected stale IP %s to be invalidated after gen bump", ip1)
+		t.Fatalf("expected stale IP %s to be retired for another owner", ip1)
 	}
 	entry, ok := book.Lookup(ip3)
-	if !ok || entry.OwnerProfileID != "corp" || entry.PolicyGen != 2 {
+	if !ok || entry.OwnerProfileID != "other" || entry.PolicyGen != 2 {
 		t.Fatalf("unexpected entry for %s: ok=%v entry=%+v", ip3, ok, entry)
 	}
 }
@@ -346,23 +361,23 @@ func TestGatewaySourceGateDialBeforeAcceptAndQUICDrop(t *testing.T) {
 		t.Fatalf("expected RST and dial error counters incremented: %+v", gw.Stats())
 	}
 
-	// 4. Stale policy generation rejects with TCP RST.
+	// 4. An address another VPN's name now has rejects with TCP RST.
 	dialShouldFail.Store(false)
-	rt.setRoute("corp.example", "corp", 2)
+	rt.setRoute("corp.example", "other", 2)
 	synStale := buildIPv4TCPPacket(cfg.HostIP, synthIP, 45002, 443, header.TCPFlagSyn, 200, 0)
 	if !gw.InjectInbound(synStale) {
 		t.Fatal("expected valid host-sourced SYN to be admitted")
 	}
 	staleReply := waitForOutbound(t, gw, 2*time.Second)
 	if !hasTCPFlag(staleReply, header.TCPFlagRst) {
-		t.Fatalf("expected TCP RST on stale policy generation, got flags=0x%x", tcpFlags(staleReply))
+		t.Fatalf("expected TCP RST on another owner, got flags=0x%x", tcpFlags(staleReply))
 	}
 	if gw.Stats().TCPStaleRejected == 0 {
 		t.Fatalf("expected TCPStaleRejected > 0, got %+v", gw.Stats())
 	}
 
 	// 5. Fresh generation emits SYN-ACK after upstream dial succeeds.
-	freshIP, err := gw.AddressBook().Allocate("app.corp.example", "corp", 2, netip.MustParseAddr("10.77.1.20"))
+	freshIP, err := gw.AddressBook().Allocate("app.corp.example", "other", 2, netip.MustParseAddr("10.77.1.20"))
 	if err != nil {
 		t.Fatalf("Allocate gen 2: %v", err)
 	}
@@ -1055,15 +1070,15 @@ func TestAddressBookCooldownPreventsReuseWithinTTL(t *testing.T) {
 		t.Fatalf("Allocate c: %v", err)
 	}
 
-	// Delete, Prune, and owner/gen replacement all quarantine removed IPs.
+	// Delete, Prune, and owner replacement all quarantine removed IPs.
 	book.Delete(ip1)
 	book.Prune(func(e Entry) bool { return e.IP != ip2 })
-	ip3New, err := book.Allocate("c.corp.example", "corp", 2)
+	ip3New, err := book.Allocate("c.corp.example", "other", 2)
 	if err != nil {
-		t.Fatalf("re-Allocate c gen 2: %v", err)
+		t.Fatalf("re-Allocate c for another owner: %v", err)
 	}
 	if ip3New == ip3 {
-		t.Fatalf("expected fresh IP for c gen 2, got %s", ip3New)
+		t.Fatalf("expected fresh IP for c under another owner, got %s", ip3New)
 	}
 
 	// Clear empties active mappings without resetting cursor and quarantines active IPs.
@@ -1108,7 +1123,7 @@ func TestAddressBookCooldownPreventsReuseWithinTTL(t *testing.T) {
 	}
 }
 
-func TestManagerTeardownReconnectDoesNotReuseSyntheticIP(t *testing.T) {
+func TestManagerReconnectKeepsEachNamesAddress(t *testing.T) {
 	t.Parallel()
 
 	rt := newFakeRouter()
@@ -1147,20 +1162,22 @@ func TestManagerTeardownReconnectDoesNotReuseSyntheticIP(t *testing.T) {
 		t.Fatalf("Allocate app-b: %v", err)
 	}
 	if ip2 == ip1 {
-		t.Fatalf("reconnect reused synthetic IP %s within cooldown", ip1)
+		t.Fatalf("reconnect gave %s to another name", ip1)
 	}
-	if _, ok := mgr.Gateway().AddressBook().Lookup(ip1); ok {
-		t.Fatalf("stale synthetic IP %s must not be present after teardown/reconnect", ip1)
+	again, err := mgr.Gateway().AddressBook().Allocate("app-a.corp.example", "corp", 2, netip.MustParseAddr("10.10.0.10"))
+	if err != nil || again != ip1 {
+		t.Fatalf("app-a after reconnect = %s, %v, want %s", again, err, ip1)
 	}
 
-	// Stale TCP SYN to the prior synthetic IP must be rejected with TCP RST.
+	// With its VPN down, the address refuses with TCP RST rather than going anywhere else.
+	rt.dropRoute("corp.example")
 	synStale := buildIPv4TCPPacket(DefaultConfig().HostIP, ip1, 46001, 443, header.TCPFlagSyn, 10, 0)
 	if !mgr.Gateway().InjectInbound(synStale) {
 		t.Fatal("expected valid host-sourced SYN to be admitted")
 	}
 	reply := waitForOutbound(t, mgr.Gateway(), 2*time.Second)
 	if !hasTCPFlag(reply, header.TCPFlagRst) {
-		t.Fatalf("expected TCP RST for stale synthetic IP %s, got flags=0x%x", ip1, tcpFlags(reply))
+		t.Fatalf("expected TCP RST for %s while its VPN is down, got flags=0x%x", ip1, tcpFlags(reply))
 	}
 }
 
@@ -1411,7 +1428,7 @@ func TestManagerMissingDNSProfilesImmediatelyDegradesSync(t *testing.T) {
 	}
 }
 
-func TestManagerHandleNetworkChangeQuarantinesAndResyncs(t *testing.T) {
+func TestManagerHandleNetworkChangeKeepsAddressesAndResyncs(t *testing.T) {
 	t.Parallel()
 
 	rt := newFakeRouter()
@@ -1463,10 +1480,16 @@ func TestManagerHandleNetworkChangeQuarantinesAndResyncs(t *testing.T) {
 	if !after.Healthy || after.Mode != ModeTUN {
 		t.Fatalf("HandleNetworkChange status = %+v, want healthy tun", after)
 	}
-	if _, ok := mgr.book.Lookup(oldIP); ok {
-		t.Fatalf("expected old synthetic IP %s cleared on network change", oldIP)
+	if _, ok := mgr.book.Lookup(oldIP); !ok {
+		t.Fatalf("the VPN's own tunnel coming up dropped %s, so open pages lost their site", oldIP)
 	}
-	newIP, err := mgr.book.Allocate("app.corp.example", "corp", 1, netip.MustParseAddr("10.0.0.5"))
+	// A network change that moves the name to another VPN retires the address.
+	rt.setRoute("corp.example", "other", 2)
+	_ = mgr.HandleNetworkChange(context.Background(), "wake")
+	if _, ok := mgr.book.Lookup(oldIP); ok {
+		t.Fatalf("expected %s retired once another VPN owns its name", oldIP)
+	}
+	newIP, err := mgr.book.Allocate("app.corp.example", "other", 2, netip.MustParseAddr("10.0.0.5"))
 	if err != nil {
 		t.Fatalf("Allocate newIP: %v", err)
 	}

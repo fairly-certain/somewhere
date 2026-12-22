@@ -84,12 +84,11 @@ func (g *Gateway) isOwnedICMPDest(dstIP netip.Addr) bool {
 		if g.router == nil {
 			return false
 		}
-		curProfile, curGen, err := g.router.RouteLocked(entry.Hostname)
-		if err == nil && curProfile == entry.OwnerProfileID && curGen == entry.PolicyGen {
-			return true
+		curProfile, _, err := g.router.RouteLocked(entry.Hostname)
+		if err == nil && curProfile != entry.OwnerProfileID {
+			g.book.Delete(dstIP)
 		}
-		g.book.Delete(dstIP)
-		return false
+		return err == nil && curProfile == entry.OwnerProfileID
 	}
 	if g.router != nil {
 		if route, ok := g.LookupCIDR(dstIP); ok {

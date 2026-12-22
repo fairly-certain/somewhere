@@ -516,9 +516,17 @@ func (g *Gateway) resolveDestinationInfo(dstIP netip.Addr) (dest resolvedDest, s
 			return resolvedDest{}, true, false
 		}
 		curProfile, curGen, err := g.router.RouteLocked(entry.Hostname)
-		if err != nil || curProfile != entry.OwnerProfileID || curGen != entry.PolicyGen {
+		if err != nil {
+			// Its VPN is down. Refuse the connection and keep the address for its return.
+			return resolvedDest{}, true, false
+		}
+		if curProfile != entry.OwnerProfileID {
 			g.book.Delete(dstIP)
 			return resolvedDest{}, true, false
+		}
+		if curGen != entry.PolicyGen {
+			g.book.Rebind(dstIP, curProfile, curGen)
+			entry.PolicyGen, entry.ResolvedIPs = curGen, nil
 		}
 		target := entry.Hostname
 		if len(entry.ResolvedIPs) > 0 {

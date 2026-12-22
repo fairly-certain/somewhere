@@ -804,12 +804,12 @@ func TestLocalGWPhase4ProtocolAndScaleSuite(t *testing.T) {
 		gw.InjectInbound(buildIPv4ICMPEcho(cfg.HostIP, netip.MustParseAddr("203.0.113.55"), 3, 1, []byte("nope")))
 		assertNoOutbound(t, gw, 50*time.Millisecond)
 
-		// 3. Stale synthetic IP is deleted and dropped silently.
+		// 3. A synthetic IP whose name another VPN now owns is deleted and dropped silently.
 		synthIP, err := gw.AddressBook().Allocate("app.corp.example", "corp", 1, netip.MustParseAddr("10.0.0.5"))
 		if err != nil {
 			t.Fatalf("Allocate: %v", err)
 		}
-		rt.setRoute("corp.example", "corp", 2)
+		rt.setRoute("corp.example", "other", 2)
 		gw.InjectInbound(buildIPv4ICMPEcho(cfg.HostIP, synthIP, 4, 1, []byte("stale")))
 		assertNoOutbound(t, gw, 50*time.Millisecond)
 		if _, ok := gw.AddressBook().Lookup(synthIP); ok {
@@ -846,7 +846,7 @@ func TestLocalGWPhase4ProtocolAndScaleSuite(t *testing.T) {
 		}
 
 		// 7. Fresh UDP dial error increments UDPDialErrors and emits ICMP port unreachable.
-		udpFreshIP, err := gw.AddressBook().Allocate("udp.corp.example", "corp", 2, netip.MustParseAddr("10.0.0.6"))
+		udpFreshIP, err := gw.AddressBook().Allocate("udp.corp.example", "other", 2, netip.MustParseAddr("10.0.0.6"))
 		if err != nil {
 			t.Fatalf("Allocate udp fresh: %v", err)
 		}
