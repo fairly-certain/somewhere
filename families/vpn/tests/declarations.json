@@ -183,7 +183,7 @@
     "instance": null,
     "interruptible": true,
     "leases": [
-      "LeaseDecl { kind: Workflow, mode: Owner, on: Fixed(\"vpn-profile-connect\"), ttl: 15m, names: \"\", waits: false, owned: false }"
+      "LeaseDecl { kind: Workflow, mode: Owner, on: Fixed(\"vpn-profile-connect\"), ttl: 10m, names: \"\", waits: false, owned: false }"
     ],
     "name": "vpn.profile.connect.v1",
     "origin": "None",
@@ -205,7 +205,7 @@
     "schedule": "None",
     "secret": false,
     "steerable": [],
-    "timeout": "11m",
+    "timeout": "5m",
     "triggered_by": [],
     "when_busy": "Reject"
   },
@@ -290,6 +290,45 @@
     "secret": false,
     "steerable": [],
     "timeout": "30s",
+    "triggered_by": [],
+    "when_busy": "Reject"
+  },
+  {
+    "adopts": false,
+    "bulk": [],
+    "bulkhead": "None",
+    "checkpoint": false,
+    "compensation": "None",
+    "composite": "None",
+    "describe": "Describe { summary: \"Read the VPN engine's recent connection log for one profile, with credentials removed.\", use_when: Some(\"A VPN will not connect and the profile's problem and next action do not explain why.\"), avoid_when: None, prerequisites: [Prerequisite { name: \"the named VPN profile is configured in the vpn View\", detail: None }], example: Some(Object {\"id\": String(\"work\")}), arguments: {\"id\": \"VPN profile ID whose log to read.\"} }",
+    "effect": "repeatable_read",
+    "evidence": false,
+    "fixed_resources": [],
+    "follow_up": false,
+    "input": "sha256:edf9aab1fda640465c91e2a89ac6059b04e1f643957c3dd8e010e8075b5c5f95",
+    "instance": null,
+    "interruptible": false,
+    "leases": [],
+    "name": "vpn.profile.log.v1",
+    "origin": "None",
+    "output": "sha256:f4221bfe82ac6a54fad0745786ef745323c67a60cae3717c6efa2cff996fca54",
+    "pins": "None",
+    "provider": "vpn",
+    "publishes": [
+      "operation"
+    ],
+    "reads_snapshots": false,
+    "recovery": "RecoveryDecl { semantic: 0, histories: [], cannot_perform: None }",
+    "recovery_budget": "10m",
+    "releases": false,
+    "resource": "None",
+    "restart_limit": 5,
+    "retention": "Full",
+    "run": null,
+    "schedule": "None",
+    "secret": false,
+    "steerable": [],
+    "timeout": "15s",
     "triggered_by": [],
     "when_busy": "Reject"
   },

@@ -36,6 +36,15 @@
     "retryable": false
   },
   {
+    "capability": "vpn.profile.log.v1",
+    "case": "read a connection log without store",
+    "code": "Failed",
+    "message": "The VPN control request failed: VPN profile management is not enabled on this daemon",
+    "outcome": "error",
+    "reason": "SW_VPN_CONTROL",
+    "retryable": false
+  },
+  {
     "capability": "vpn.profile.disconnect.v1",
     "case": "disconnect profile without store",
     "code": "Failed",

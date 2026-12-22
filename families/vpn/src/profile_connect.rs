@@ -6,22 +6,30 @@ use jiff::SignedDuration;
 use serde_json::json;
 use sw_compute::SecretKind;
 use sw_kernel_types::{
-    Code, EffectCall, InteractionKind, InteractionReply, InteractionRequest, Place, SecretPath,
+    Code, EffectCall, InteractionKind, InteractionReply, InteractionRequest, Place, Reason,
+    SecretPath,
 };
 use sw_verb::{Answer, Asks, Described, IdempotentWrite, Interactive, Ran, Verb};
 
 use crate::Family;
 use crate::failure::{VpnFailure, reason};
 use crate::profile_store::{
-    ProfileConnectRequest, ProfileIdArguments, ProfileStateResult, StoredProfileRow,
+    self, ProfileConnectRequest, ProfileIdArguments, ProfileStateResult, StoredProfileRow,
     VpnProfileStore, validate_profile_id,
 };
 use crate::profile_verbs::{require_store, view_rows};
 
 /// How long a 2FA code prompt remains valid before expiring.
 pub(crate) const CODE_EXPIRY: SignedDuration = SignedDuration::from_mins(5);
-/// Maximum time allowed for a profile connect attempt to reach connected.
-pub(crate) const CONNECT_LIMIT: SignedDuration = SignedDuration::from_mins(10);
+/// Longest a tunnel may take to come up once started. The VPN engine gives up on a silent server
+/// sooner and says why; this is the backstop for engines that do not.
+pub(crate) const CONNECT_LIMIT: SignedDuration = SignedDuration::from_secs(90);
+/// Longest one step may run: the tunnel itself, plus unlocking a password manager and waiting for
+/// its next code.
+pub(crate) const STEP_LIMIT: SignedDuration = SignedDuration::from_mins(5);
+/// One-time codes change every 30 seconds. Two changes always yield one that was not used.
+const NEW_CODE_LIMIT: SignedDuration = SignedDuration::from_secs(65);
+const NEW_CODE_POLL: SignedDuration = SignedDuration::from_secs(3);
 const PROFILE_POLL: SignedDuration = SignedDuration::from_secs(1);
 const PROFILE_CODE_CHECK: SignedDuration = SignedDuration::from_secs(5);
 
@@ -58,7 +66,88 @@ impl Verb for ConnectProfile {
     }
 }
 
+/// What reading a one-time code from the password manager came to.
+enum AutoCode {
+    Fresh(String),
+    /// Why no code could be read, to tell the person who is then asked for one.
+    Unavailable(String),
+}
+
+/// Maps the VPN engine's cause onto the family's reason and contract code.
+fn failure_reason(problem_code: Option<&str>) -> (Reason, Code) {
+    match problem_code.unwrap_or_default() {
+        "SW_NET_AUTH_FAILED" | "SW_NET_AUTH_REQUIRED" => {
+            (reason::SW_VPN_SIGN_IN_REJECTED, Code::AuthenticationFailed)
+        }
+        "SW_NET_ENDPOINT_UNRESOLVED" => (reason::SW_VPN_SERVER_NOT_FOUND, Code::GatewayUnreachable),
+        "SW_NET_SERVER_UNREACHABLE" => {
+            (reason::SW_VPN_SERVER_UNREACHABLE, Code::GatewayUnreachable)
+        }
+        "SW_NET_TUNNEL_SETUP_FAILED" => (reason::SW_VPN_TUNNEL_SETUP_FAILED, Code::Failed),
+        "SW_NET_CERTIFICATE_INVALID" => (reason::SW_VPN_CERTIFICATE_REJECTED, Code::Failed),
+        _ => (reason::SW_VPN_NOT_CONNECTED, Code::Failed),
+    }
+}
+
+fn attempt_failed(profile: &StoredProfileRow, fallback: &str) -> VpnFailure {
+    let (reason, code) = failure_reason(profile.problem_code.as_deref());
+    let mut message = profile
+        .problem
+        .clone()
+        .unwrap_or_else(|| format!("VPN profile {} {fallback}", profile.id));
+    if let Some(next) = profile.next_action.as_deref() {
+        message = format!("{message} {next}");
+    }
+    VpnFailure::CannotConnect {
+        reason,
+        code,
+        message,
+    }
+}
+
 impl ConnectProfile {
+    /// Reads the profile's one-time code, waiting for the next one when the current code was
+    /// already sent. Sending it twice looks to the server like a wrong password.
+    async fn fresh_code(
+        &self,
+        store: &Arc<dyn VpnProfileStore>,
+        id: &str,
+        context: &str,
+        binding: &str,
+    ) -> AutoCode {
+        let Some(secrets) = self.family.reach.secrets.as_ref() else {
+            return AutoCode::Unavailable("no password manager is connected".into());
+        };
+        let give_up = self.family.reach.clock.now() + NEW_CODE_LIMIT;
+        store.note_phase(id, Some(profile_store::phase::GETTING_CODE));
+        loop {
+            let code = match secrets
+                .resolve_binding(context, binding, Some(SecretKind::Otp))
+                .await
+            {
+                Ok(secret) => secret
+                    .bytes
+                    .as_str()
+                    .map(|s| s.trim().to_owned())
+                    .unwrap_or_default(),
+                Err(err) => {
+                    return AutoCode::Unavailable(format!("'{binding}' could not be read: {err}"));
+                }
+            };
+            if code.is_empty() {
+                return AutoCode::Unavailable(format!("'{binding}' returned an empty code"));
+            }
+            if !store.code_was_used(id, &code) {
+                return AutoCode::Fresh(code);
+            }
+            if self.family.reach.clock.now() >= give_up {
+                return AutoCode::Unavailable(format!("'{binding}' kept returning a used code"));
+            }
+            store.note_phase(id, Some(profile_store::phase::WAITING_FOR_NEW_CODE));
+            self.family.reach.clock.sleep(NEW_CODE_POLL).await;
+        }
+    }
+
     async fn resolve_password_binding(
         &self,
         store: &Arc<dyn VpnProfileStore>,
@@ -76,6 +165,7 @@ impl ConnectProfile {
                 "VPN profile {id} references password_binding '{binding}', but no secret reader is configured"
             )));
         };
+        store.note_phase(id, Some(profile_store::phase::GETTING_PASSWORD));
         let resolved = secrets
             .resolve_binding(context, binding, None)
             .await
@@ -123,7 +213,12 @@ impl Interactive for ConnectProfile {
                 password_override: None,
             },
             _ => {
-                let password_override = self.resolve_password_binding(store, &id, context).await?;
+                let password = self.resolve_password_binding(store, &id, context).await;
+                store.note_phase(
+                    &id,
+                    password.is_ok().then_some(profile_store::phase::STARTING),
+                );
+                let password_override = password?;
                 ProfileConnectRequest {
                     id: id.clone(),
                     attempt_id: None,
@@ -137,7 +232,7 @@ impl Interactive for ConnectProfile {
             .connect_for(call.attempt.operation, req)
             .await
             .map_err(VpnFailure::Local)?;
-        let deadline = self.family.reach.clock.now() + CONNECT_LIMIT;
+        let mut deadline = self.family.reach.clock.now() + CONNECT_LIMIT;
         let mut tried_otp_binding = latest.is_some();
         loop {
             match profile.state.as_str() {
@@ -189,44 +284,32 @@ impl Interactive for ConnectProfile {
                     let mut fallback_note = String::new();
                     if allow_auto_otp
                         && !tried_otp_binding
-                        && let Some(binding) = profile.otp_binding.as_deref()
-                        && let Some(secrets) = self.family.reach.secrets.as_ref()
+                        && let Some(binding) = profile.otp_binding.clone()
                     {
                         tried_otp_binding = true;
-                        match secrets
-                            .resolve_binding(context, binding, Some(SecretKind::Otp))
-                            .await
-                        {
-                            Ok(secret) => {
-                                let code = secret
-                                    .bytes
-                                    .as_str()
-                                    .map(|s| s.trim().to_owned())
-                                    .unwrap_or_default();
-                                drop(secret);
-                                if !code.is_empty() {
-                                    (profile, profiles) = store
-                                        .clone()
-                                        .connect_for(
-                                            call.attempt.operation,
-                                            ProfileConnectRequest {
-                                                id: id.clone(),
-                                                attempt_id: profile.attempt_id.clone(),
-                                                code: Some(code),
-                                                password_override: None,
-                                            },
-                                        )
-                                        .await
-                                        .map_err(VpnFailure::Control)?;
-                                    continue;
-                                }
-                                fallback_note = format!(
-                                    " (auto-OTP binding '{binding}' returned an empty code)"
-                                );
+                        match self.fresh_code(store, &id, context, &binding).await {
+                            AutoCode::Fresh(code) => {
+                                store.note_phase(&id, None);
+                                (profile, profiles) = store
+                                    .clone()
+                                    .connect_for(
+                                        call.attempt.operation,
+                                        ProfileConnectRequest {
+                                            id: id.clone(),
+                                            attempt_id: profile.attempt_id.clone(),
+                                            code: Some(code),
+                                            password_override: None,
+                                        },
+                                    )
+                                    .await
+                                    .map_err(VpnFailure::Control)?;
+                                // Unlocking a password manager takes as long as the person does.
+                                deadline = self.family.reach.clock.now() + CONNECT_LIMIT;
+                                continue;
                             }
-                            Err(err) => {
-                                fallback_note =
-                                    format!(" (auto-OTP binding '{binding}' unavailable: {err})");
+                            AutoCode::Unavailable(why) => {
+                                store.note_phase(&id, None);
+                                fallback_note = format!(" (automatic code: {why})");
                             }
                         }
                     }
@@ -253,15 +336,15 @@ impl Interactive for ConnectProfile {
                     }));
                 }
                 "authentication_failed" | "failed" => {
-                    let msg = profile
-                        .problem
-                        .clone()
-                        .unwrap_or_else(|| format!("VPN profile {} failed to connect", profile.id));
-                    return Err(VpnFailure::CannotConnect {
-                        reason: reason::SW_VPN_NOT_CONNECTED,
-                        code: Code::AuthenticationFailed,
-                        message: msg,
-                    });
+                    return Err(attempt_failed(&profile, "failed to connect."));
+                }
+                // The engine marks an attempt as connecting before it answers, so a tunnel that is
+                // down has stopped, not yet to start.
+                "disconnected" => {
+                    return Err(attempt_failed(
+                        &profile,
+                        "was disconnected before it finished connecting.",
+                    ));
                 }
                 "connecting" => {
                     if self.family.reach.clock.now() >= deadline {
@@ -367,6 +450,16 @@ pub(crate) fn finish_connected(
     }
 }
 
+/// Whether the code request in `live` is one a saved one-time code answers.
+#[must_use]
+pub fn allows_automatic_code(live: &crate::profiles::LiveProfileStatus) -> bool {
+    challenge_allows_auto_otp(
+        &live.challenge_kind,
+        &live.challenge_url,
+        Some(&live.challenge_prompt),
+    )
+}
+
 /// Returns whether automatic `otp_binding` TOTP resolution is permitted for the active challenge.
 ///
 /// Only empty, `"totp"`, `"otp"`, and `"token"` challenge kinds allow auto-OTP; `"passphrase"`,
@@ -447,6 +540,10 @@ mod tests {
             problem: None,
             local_routing_state: local_routing_state.map(str::to_owned),
             local_routing_problem: local_routing_problem.map(str::to_owned),
+            phase: None,
+            phase_since: None,
+            problem_code: None,
+            next_action: None,
         }
     }
 

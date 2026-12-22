@@ -56,6 +56,14 @@
     "output_digest": "sha256:3e77bf58b3e8b6d51753716e5ea74e6fa4b72dee1d15ca830192f0a41e8845c3"
   },
   {
+    "class": "repeatable_read",
+    "input": "{\"additionalProperties\":false,\"properties\":{\"id\":{\"minLength\":1,\"type\":\"string\"}},\"required\":[\"id\"],\"type\":\"object\"}",
+    "input_digest": "sha256:edf9aab1fda640465c91e2a89ac6059b04e1f643957c3dd8e010e8075b5c5f95",
+    "name": "vpn.profile.log.v1",
+    "output": "{\"properties\":{\"id\":{\"type\":\"string\"},\"lines\":{\"type\":\"array\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:f4221bfe82ac6a54fad0745786ef745323c67a60cae3717c6efa2cff996fca54"
+  },
+  {
     "class": "idempotent_write",
     "input": "{\"additionalProperties\":false,\"properties\":{\"id\":{\"minLength\":1,\"type\":\"string\"}},\"required\":[\"id\"],\"type\":\"object\"}",
     "input_digest": "sha256:edf9aab1fda640465c91e2a89ac6059b04e1f643957c3dd8e010e8075b5c5f95",

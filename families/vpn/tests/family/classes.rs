@@ -84,6 +84,10 @@ fn sample_stored_profile(id: &str, state: &str) -> sw_family_vpn::StoredProfileR
         problem: None,
         local_routing_state: None,
         local_routing_problem: None,
+        phase: None,
+        phase_since: None,
+        problem_code: None,
+        next_action: None,
     }
 }
 
@@ -134,6 +138,10 @@ fn profile_disconnect() -> Row {
     Row::Write(vec![Case::new(json!({"id": "work"}))])
 }
 
+fn profile_log() -> Row {
+    Row::Read(vec![Case::new(json!({"id": "work"}))])
+}
+
 fn profile_switch_default() -> Row {
     Row::Write(vec![Case::new(json!({"id": "client"}))])
 }
@@ -157,6 +165,7 @@ const ENTRIES: &[Entry] = &[
     ("vpn.gateway.reconcile.v1", gateway_reconcile, as_it_is),
     ("vpn.gateway.verify.v1", read, as_it_is),
     ("vpn.profile.upsert.v1", profile_upsert, as_it_is),
+    ("vpn.profile.log.v1", profile_log, seed_profile),
     ("vpn.profile.connect.v1", profile_connect, seed_profile),
     (
         "vpn.profile.disconnect.v1",

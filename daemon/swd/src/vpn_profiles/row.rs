@@ -49,7 +49,7 @@ impl HostVpnProfileStore {
             .clone()
             .or_else(|| prof.target.clone())
             .or_else(|| live.and_then(|l| non_empty_opt(&l.endpoint)));
-        StoredProfileRow {
+        let mut row = StoredProfileRow {
             id: prof.id.clone(),
             driver: prof.driver,
             placement: "userspace".into(),
@@ -81,6 +81,12 @@ impl HostVpnProfileStore {
             problem: live.and_then(|l| non_empty_opt(&l.problem)),
             local_routing_state: None,
             local_routing_problem: None,
-        }
+            phase: live.and_then(|l| non_empty_opt(&l.phase)),
+            phase_since: live.and_then(|l| non_empty_opt(&l.phase_since)),
+            problem_code: live.and_then(|l| non_empty_opt(&l.problem_code)),
+            next_action: live.and_then(|l| non_empty_opt(&l.next_action)),
+        };
+        self.progress.project(&mut row);
+        row
     }
 }

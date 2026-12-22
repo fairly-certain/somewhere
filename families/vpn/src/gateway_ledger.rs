@@ -129,6 +129,41 @@ pub const LOCAL_GATEWAY_SLOTS: [&str; 8] = [
     "198.18.112.0/20",
 ];
 
+/// Hostname every sharing node joins the tailnet with; Tailscale appends `-1`, `-2` to repeats.
+const GATEWAY_HOSTNAME: &str = "sw-vpn-gw";
+
+/// Tailscale IPv4 addresses of the sharing nodes other computers are running now.
+#[must_use]
+pub fn online_remote_gateways(tailscale_status_json: &str, own_ip: Option<&str>) -> Vec<String> {
+    let Ok(doc) = serde_json::from_str::<Value>(tailscale_status_json) else {
+        return Vec::new();
+    };
+    let mut found: Vec<String> = doc
+        .get("Peer")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flat_map(|peers| peers.values())
+        .filter(|peer| {
+            peer.get("Online").and_then(Value::as_bool) == Some(true)
+                && peer
+                    .get("HostName")
+                    .and_then(Value::as_str)
+                    .is_some_and(|host| host.starts_with(GATEWAY_HOSTNAME))
+        })
+        .filter_map(|peer| {
+            peer.get("TailscaleIPs")?
+                .as_array()?
+                .iter()
+                .filter_map(Value::as_str)
+                .find(|ip| ip.parse::<std::net::Ipv4Addr>().is_ok())
+        })
+        .filter(|ip| own_ip != Some(*ip))
+        .map(str::to_owned)
+        .collect();
+    found.sort();
+    found
+}
+
 /// Picks a collision-free `/20` synthetic slot inside `198.18.0.0/17` by inspecting
 /// `PrimaryRoutes` advertised by other online Tailscale peers in `tailscale status --json`.
 /// Keeps `current_prefix` if already chosen and free (or owned by `own_ip`).
@@ -470,5 +505,22 @@ mod tests {
             allocate_local_gateway_slot(status, Some("100.64.0.10"), Some("198.18.0.0/20")),
             "198.18.0.0/20"
         );
+    }
+
+    #[test]
+    fn remote_sharing_only_ever_means_another_computers_live_node() {
+        let status = serde_json::json!({"Peer": {
+            "a": {"HostName": "sw-vpn-gw", "Online": true, "TailscaleIPs": ["100.69.0.1", "fd7a::1"]},
+            "b": {"HostName": "sw-vpn-gw-1", "Online": true, "TailscaleIPs": ["fd7a::2", "100.69.0.2"]},
+            "c": {"HostName": "sw-vpn-gw-2", "Online": false, "TailscaleIPs": ["100.69.0.3"]},
+            "d": {"HostName": "laptop", "Online": true, "TailscaleIPs": ["100.69.0.4"]},
+        }})
+        .to_string();
+        assert_eq!(
+            online_remote_gateways(&status, Some("100.69.0.1")),
+            ["100.69.0.2"],
+            "this computer's own node is not another computer"
+        );
+        assert!(online_remote_gateways("{}", None).is_empty());
     }
 }

@@ -13,7 +13,7 @@ use sw_family_vpn::{
 
 use crate::vpn_profiles::HostVpnProfileStore;
 use crate::vpn_profiles::local::LocalGatewayFetch;
-use crate::vpn_profiles_io::{MultiConfigFile, StoredConfigProfile};
+use crate::vpn_profiles_io::{MultiConfigFile, StoredConfigProfile, read_auth_file};
 use crate::vpn_profiles_netd::apply_routing_mode_config;
 
 static IDEMPOTENCY_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -41,7 +41,6 @@ pub(crate) fn apply_existing_native_fields(
 ) {
     req.meta.allow_hosts = existing.meta.allow_hosts.clone();
     req.meta.kill_switch = existing.meta.kill_switch;
-    req.meta.auto_reconnect = existing.meta.auto_reconnect;
     req.meta.dns_mode = existing.meta.dns_mode.clone();
     req.meta.secret_refs = existing.meta.secret_refs.clone();
     req.expected_revision = (existing.meta.revision > 0).then_some(existing.meta.revision);
@@ -396,8 +395,21 @@ impl HostVpnProfileStore {
     ) -> Result<(), String> {
         if let Some(code) = req.code.as_deref() {
             let key = self.next_idempotency_key("submit-code", &req.id);
+            let password = match (&req.password_override, stored.driver) {
+                (Some(password), _) => Some(password.clone()),
+                (None, VpnDriver::OpenVpn) => {
+                    read_auth_file(stored.auth_file.as_deref()).map(|auth| auth.password)
+                }
+                (None, _) => None,
+            };
             return netd
-                .submit_code(&req.id, req.attempt_id.as_deref(), code, Some(&key))
+                .submit_code(
+                    &req.id,
+                    req.attempt_id.as_deref(),
+                    code,
+                    password.as_deref(),
+                    Some(&key),
+                )
                 .await;
         }
         let snapshot = netd
@@ -441,8 +453,14 @@ impl HostVpnProfileStore {
         } else {
             false
         };
-        let keep_existing = existing
-            .is_some_and(|st| matches!(st.state.as_str(), "needs_auth" | "needs_code"))
+        // An attempt left waiting for a code is worth keeping only while its request can still be
+        // answered; requests expire after two minutes.
+        let answerable = snapshot
+            .challenges
+            .iter()
+            .any(|c| c.profile_id == stored.id);
+        let keep_existing = (answerable
+            && existing.is_some_and(|st| matches!(st.state.as_str(), "needs_auth" | "needs_code")))
             || local_healthy_or_legacy;
         if keep_existing {
             return Ok(());

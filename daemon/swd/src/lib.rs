@@ -81,6 +81,7 @@ mod vpn_gateway;
 mod vpn_gateway_dns;
 mod vpn_gateway_netd;
 mod vpn_gateway_probes;
+mod vpn_keeper;
 mod vpn_packs;
 pub mod vpn_profiles;
 mod vpn_profiles_helper;

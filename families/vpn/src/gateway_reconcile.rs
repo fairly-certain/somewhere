@@ -19,8 +19,8 @@ use sw_verb::{Described, IdempotentWrite, Plain, Ran, Verb, complete, declare};
 use crate::failure::{VpnFailure, reason};
 pub use crate::gateway_audit::{audit_split_dns, parse_tailscale_dns_status};
 use crate::gateway_ledger::{
-    LOCAL_GATEWAY_TAG, SplitDnsLedger, normalize_domain, plan_owned_split_dns_patch,
-    validate_split_dns_suffix,
+    LOCAL_GATEWAY_TAG, SplitDnsLedger, normalize_domain, online_remote_gateways,
+    plan_owned_split_dns_patch, validate_split_dns_suffix,
 };
 use crate::gateway_reconcile_support::{
     build_gateway_row, build_reconcile_summary, default_expected_domains, extract_magic_dns_suffix,
@@ -289,6 +289,31 @@ impl Verb for ReconcileGateway {
             desired_placement,
             GatewayPlacement::LocalLinux | GatewayPlacement::LocalMacos
         );
+        // Choosing another computer stops this one's node. Name the other node first: pointing the
+        // tailnet's DNS at the node about to stop would take work sites away from every device.
+        let own_ip = bridge.tailnet_ip.clone();
+        let target_ip = if desired_placement == GatewayPlacement::Remote
+            && args.placement.is_some()
+            && !clear_mode
+            && !args.dry_run
+        {
+            let named = target_ip.filter(|ip| own_ip.as_ref() != Some(ip));
+            let mut others = online_remote_gateways(&snap.tailscale_status_json, own_ip.as_deref());
+            let chosen = named.or_else(|| (others.len() == 1).then(|| others.remove(0)));
+            Some(chosen.ok_or_else(|| VpnFailure::Coded {
+                reason: reason::SW_VPN_NO_REMOTE_GATEWAY,
+                message: if others.is_empty() {
+                    "No other computer on your tailnet is sharing a VPN right now.".into()
+                } else {
+                    format!(
+                        "Several computers are sharing a VPN ({}). Name one with target_ip.",
+                        others.join(", ")
+                    )
+                },
+            })?)
+        } else {
+            target_ip
+        };
 
         let mut bridge_sync_note: Option<String> = None;
         let mut bridge_sync_ok = true;
@@ -380,10 +405,11 @@ impl Verb for ReconcileGateway {
         } else if is_local_placement {
             target_ip.clone().or_else(|| bridge.tailnet_ip.clone())
         } else {
-            target_ip
-                .clone()
-                .or_else(|| bridge.tailnet_ip.clone())
-                .or_else(|| snap.active_gateway_ip.clone())
+            target_ip.clone().or_else(|| {
+                snap.active_gateway_ip
+                    .clone()
+                    .filter(|ip| own_ip.as_ref() != Some(ip))
+            })
         };
 
         if !args.dry_run

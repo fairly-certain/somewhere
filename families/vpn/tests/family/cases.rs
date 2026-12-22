@@ -223,6 +223,7 @@ fn every_capability_describes_itself_with_an_example_its_schema_takes() {
         "vpn.profile.delete.v1",
         "vpn.profile.connect.v1",
         "vpn.profile.disconnect.v1",
+        "vpn.profile.log.v1",
         "vpn.profile.switch-default.v1",
         "vpn.gateway.reconcile.v1",
         "vpn.gateway.verify.v1",
@@ -230,7 +231,7 @@ fn every_capability_describes_itself_with_an_example_its_schema_takes() {
     ] {
         assert!(seen.contains(capability), "{capability} was not registered");
     }
-    assert_eq!(seen.len(), 11, "unexpected extra capabilities: {seen:?}");
+    assert_eq!(seen.len(), 12, "unexpected extra capabilities: {seen:?}");
 }
 
 #[derive(Debug)]
@@ -379,6 +380,10 @@ fn rig_with_conditions(
                 problem: None,
                 local_routing_state: None,
                 local_routing_problem: None,
+                phase: None,
+                phase_since: None,
+                problem_code: None,
+                next_action: None,
             },
         );
         *locked(&world.default_profile) = "work".into();

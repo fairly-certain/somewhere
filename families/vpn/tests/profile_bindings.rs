@@ -51,6 +51,8 @@ struct RecordingProfileStore {
     submitted_codes: Mutex<Vec<String>>,
     submitted_passwords: Mutex<Vec<String>>,
     upserted_secrets: Mutex<Vec<UpsertedSecretTuple>>,
+    used_codes: Mutex<Vec<String>>,
+    phases: Mutex<Vec<Option<&'static str>>>,
 }
 
 impl VpnProfileStore for RecordingProfileStore {
@@ -132,6 +134,10 @@ impl VpnProfileStore for RecordingProfileStore {
                 problem: None,
                 local_routing_state: None,
                 local_routing_problem: None,
+                phase: None,
+                phase_since: None,
+                problem_code: None,
+                next_action: None,
             };
             map.insert(req.id, row.clone());
             let all = map.values().cloned().collect();
@@ -160,7 +166,14 @@ impl VpnProfileStore for RecordingProfileStore {
             let entry = map
                 .get_mut(&req.id)
                 .ok_or_else(|| format!("unknown VPN profile {:?}", req.id))?;
-            if req.id == "stalled" {
+            if let Some(cause) = req.id.strip_prefix("fails-") {
+                entry.state = "failed".into();
+                entry.problem = Some("It did not work.".into());
+                entry.problem_code = Some(cause.to_ascii_uppercase().replace('-', "_"));
+                entry.next_action = Some("Do this.".into());
+            } else if req.id == "stopped" {
+                entry.state = "disconnected".into();
+            } else if req.id == "stalled" {
                 entry.state = "connecting".into();
                 self.started.notify_one();
             } else if let Some(code) = req.code {
@@ -216,6 +229,18 @@ impl VpnProfileStore for RecordingProfileStore {
             let map = self.profiles.lock().expect("lock");
             Ok((id, map.values().cloned().collect()))
         })
+    }
+
+    fn note_phase(&self, _id: &str, phase: Option<&'static str>) {
+        self.phases.lock().expect("lock").push(phase);
+    }
+
+    fn code_was_used(&self, _id: &str, code: &str) -> bool {
+        self.used_codes
+            .lock()
+            .expect("lock")
+            .iter()
+            .any(|used| used == code)
     }
 
     fn live_profile(&self, id: &str) -> EffectFuture<'_, Option<LiveProfileStatus>> {
@@ -349,7 +374,22 @@ fn open_rig_with_gateway(
     secrets: Arc<dyn SecretReader>,
     gateway_controller: Option<Arc<dyn VpnGatewayController>>,
 ) -> (tempfile::TempDir, Daemon) {
-    open_rig_full(store, secrets, gateway_controller, None)
+    open_rig_full(store, secrets, gateway_controller, None, None)
+}
+
+/// Waiting takes no real time: each sleep moves this clock on by as much.
+#[derive(Debug)]
+struct SkippingClock(ManualClock);
+
+impl Clock for SkippingClock {
+    fn now(&self) -> jiff::Timestamp {
+        self.0.now()
+    }
+
+    fn sleep(&self, duration: jiff::SignedDuration) -> EffectFuture<'_, ()> {
+        self.0.advance(duration);
+        Box::pin(std::future::ready(()))
+    }
 }
 
 fn open_rig_full(
@@ -357,6 +397,7 @@ fn open_rig_full(
     secrets: Arc<dyn SecretReader>,
     gateway_controller: Option<Arc<dyn VpnGatewayController>>,
     pack_source: Option<Arc<dyn VpnPackSource>>,
+    family_clock: Option<Arc<dyn Clock>>,
 ) -> (tempfile::TempDir, Daemon) {
     let dir = tempfile::tempdir().expect("tempdir");
     let clock: Arc<dyn Clock> = Arc::new(ManualClock::new(
@@ -364,7 +405,7 @@ fn open_rig_full(
     ));
     let reach = Reach {
         runner: Arc::new(NoopRunner),
-        clock: clock.clone(),
+        clock: family_clock.unwrap_or_else(|| clock.clone()),
         contract_version: 9,
         multi_gateway: None,
         profile_store: Some(store),
@@ -586,6 +627,10 @@ async fn connect_skips_auto_otp_for_passphrase_and_saml_challenges() {
                 challenge_url: url.into(),
                 challenge_prompt: "Complete authentication".into(),
                 problem: String::new(),
+                problem_code: String::new(),
+                next_action: String::new(),
+                phase: String::new(),
+                phase_since: String::new(),
             },
         );
         let mut values = BTreeMap::new();
@@ -664,6 +709,97 @@ async fn connect_skips_auto_otp_for_passphrase_and_saml_challenges() {
             store.submitted_codes.lock().expect("lock").as_slice(),
             &[manual_code]
         );
+    }
+}
+
+/// A password manager whose one-time code changes each time it is read.
+#[derive(Debug)]
+struct RotatingCodes(Mutex<Vec<&'static str>>);
+
+impl SecretReader for RotatingCodes {
+    fn secret<'a>(&'a self, _name: &'a str) -> EffectFuture<'a, Result<Vec<u8>, ProcessError>> {
+        Box::pin(async move { Ok(self.0.lock().expect("lock").remove(0).as_bytes().to_vec()) })
+    }
+}
+
+async fn connect_profile(
+    store: &Arc<RecordingProfileStore>,
+    secrets: Arc<dyn SecretReader>,
+    id: &str,
+) -> (TerminalKind, Value) {
+    let clock = SkippingClock(ManualClock::new(
+        "2026-12-03T12:00:00Z".parse().expect("ts"),
+    ));
+    let (_dir, daemon) = open_rig_full(store.clone(), secrets, None, None, Some(Arc::new(clock)));
+    for (verb, arguments) in [
+        (
+            "vpn.profile.upsert.v1",
+            json!({"id": id, "driver": "openvpn", "otp_binding": "work-vpn-otp"}),
+        ),
+        ("vpn.profile.connect.v1", json!({ "id": id })),
+    ] {
+        let operation = submit(&daemon, intent(verb, verb, arguments)).await;
+        let (state, output) = wait_settled(&daemon, operation).await;
+        if verb == "vpn.profile.connect.v1" {
+            let read = daemon.operation(operation).await.expect("read");
+            let error = read.expect("recorded").record.result.and_then(|r| r.error);
+            return (state, error.map_or(output, |e| json!(format!("{e:?}"))));
+        }
+    }
+    unreachable!("the connect settles")
+}
+
+// Clicking Connect twice within 30 seconds used to send the same code twice. The server refuses a
+// repeat as it refuses a wrong password, so the second attempt looked like bad credentials.
+#[tokio::test]
+async fn a_code_already_sent_is_never_sent_again() {
+    let store = Arc::new(RecordingProfileStore::default());
+    store.used_codes.lock().expect("lock").push("111111".into());
+    let codes = RotatingCodes(Mutex::new(vec!["111111", "111111", "222222"]));
+    let (state, _) = connect_profile(&store, Arc::new(codes), "work").await;
+    assert_eq!(state, TerminalKind::Succeeded);
+    assert_eq!(
+        store.submitted_codes.lock().expect("lock").as_slice(),
+        &["222222"]
+    );
+    let phases = store.phases.lock().expect("lock").clone();
+    for shown in ["starting", "getting_code", "waiting_for_new_code"] {
+        assert!(phases.contains(&Some(shown)), "{shown} missing: {phases:?}");
+    }
+    assert_eq!(phases.last(), Some(&None), "no step may linger: {phases:?}");
+}
+
+#[tokio::test]
+async fn a_failed_attempt_settles_at_once_with_its_cause_and_next_step() {
+    for (id, reason) in [
+        ("fails-sw-net-auth-failed", "SW_VPN_SIGN_IN_REJECTED"),
+        (
+            "fails-sw-net-endpoint-unresolved",
+            "SW_VPN_SERVER_NOT_FOUND",
+        ),
+        (
+            "fails-sw-net-server-unreachable",
+            "SW_VPN_SERVER_UNREACHABLE",
+        ),
+        (
+            "fails-sw-net-tunnel-setup-failed",
+            "SW_VPN_TUNNEL_SETUP_FAILED",
+        ),
+        (
+            "fails-sw-net-certificate-invalid",
+            "SW_VPN_CERTIFICATE_REJECTED",
+        ),
+        ("stopped", "SW_VPN_NOT_CONNECTED"),
+    ] {
+        let store = Arc::new(RecordingProfileStore::default());
+        let codes = Arc::new(RotatingCodes(Mutex::new(Vec::new())));
+        let (state, output) = connect_profile(&store, codes, id).await;
+        assert_eq!(state, TerminalKind::Failed, "{id}");
+        let text = output.to_string();
+        assert!(text.contains(reason), "{id}: {text}");
+        if id != "stopped" {
+            assert!(text.contains("It did not work. Do this."), "{id}: {text}");
+        }
     }
 }
 
@@ -956,6 +1092,7 @@ async fn vpn_packs_observe_is_empty_without_packs_and_checks_binding_status_per_
         }),
         None,
         None,
+        None,
     );
     let clean_id = submit(
         &clean_daemon,
@@ -972,6 +1109,7 @@ async fn vpn_packs_observe_is_empty_without_packs_and_checks_binding_status_per_
         Arc::new(FakeSecretReader { values }),
         None,
         Some(Arc::new(ScopedFakePackSource { by_context })),
+        None,
     );
     let pack_id = submit(
         &pack_daemon,

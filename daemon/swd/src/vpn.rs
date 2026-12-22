@@ -174,7 +174,9 @@ fn declarative_profiles_from_config(
         .collect()
 }
 
-/// Wires the Multi-VPN profile store, Split-Tunnel Gateway controller, and BP2 VPN packs.
+/// Wires the Multi-VPN profile store, Split-Tunnel Gateway controller, and BP2 VPN packs. With
+/// `keep`, it also starts the background keeper that restores what a person left on.
+#[allow(clippy::too_many_arguments)]
 pub fn reach(
     config: &Config,
     _config_path: &Path,
@@ -183,6 +185,7 @@ pub fn reach(
     runner: Arc<dyn ProcessRunner>,
     secrets: Option<Arc<dyn SecretReader>>,
     roles: Option<sw_extensions::Roles>,
+    keep: bool,
 ) -> Result<Reach, SwdError> {
     let multi_gateway = Some(MultiGateway {
         socket: multi_socket(home),
@@ -205,6 +208,14 @@ pub fn reach(
         clock.clone(),
         profile_store.clone(),
     ));
+    if keep {
+        crate::vpn_keeper::start(
+            &profile_store,
+            &gateway_controller,
+            secrets.clone(),
+            clock.clone(),
+        );
+    }
     let pack_source = roles.map(|r| {
         Arc::new(crate::vpn_packs::HostVpnPackSource::new(r, config))
             as Arc<dyn sw_family_vpn::VpnPackSource>
@@ -236,12 +247,20 @@ pub fn register(
 ) -> Result<(), SwdError> {
     let mode_options = mode_options(config)?;
     let configured = mode_options.mode != VpnMode::None;
-    let reach = reach(config, config_path, home, clock, runner, secrets, roles)?;
+    let follow = follow_vpn(configured);
+    let reach = reach(
+        config,
+        config_path,
+        home,
+        clock,
+        runner,
+        secrets,
+        roles,
+        follow,
+    )?;
     sw_family_vpn::register_with_conditions(
         composer,
-        sw_family_vpn::Settings {
-            follow: configured && follow_vpn(configured),
-        },
+        sw_family_vpn::Settings { follow },
         reach,
         mode_options,
         Arc::new(crate::network_work::VpnConditionEmitter),

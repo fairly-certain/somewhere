@@ -137,6 +137,11 @@ async fn every_failure_is_the_snapshot_committed_and_carries_no_secret() {
             json!({"id": "work"}),
         ),
         (
+            "read a connection log without store",
+            "vpn.profile.log.v1",
+            json!({"id": "work"}),
+        ),
+        (
             "disconnect profile without store",
             "vpn.profile.disconnect.v1",
             json!({"id": "work"}),

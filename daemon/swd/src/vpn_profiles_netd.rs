@@ -361,7 +361,14 @@ impl HostVpnProfileStore {
         for (k, v) in [
             ("compat_socks_listen", stored.socks_listen.as_deref()),
             ("compat_http_listen", stored.http_listen.as_deref()),
-            ("mfa_mode", stored.mfa_mode.as_deref()),
+            // "Auto" signs in with a saved password alone; a saved code source says one is needed.
+            (
+                "mfa_mode",
+                match stored.mfa_mode.as_deref() {
+                    None | Some("" | "auto") if stored.otp_binding.is_some() => Some("otp_prompt"),
+                    mode => mode,
+                },
+            ),
             ("protocol", stored.protocol.as_deref()),
         ] {
             insert_str(&mut config, k, v);
@@ -410,6 +417,7 @@ impl HostVpnProfileStore {
             routes,
             mtu,
             config,
+            auto_reconnect: true,
             ..NetdProfileMeta::default()
         };
         Ok((

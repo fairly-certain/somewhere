@@ -211,6 +211,29 @@ impl NetdClient {
         Ok(resp.profile)
     }
 
+    /// Reads a profile's recent log via `GET /v1/profiles/{id}/log`. An older engine that keeps none
+    /// answers 404, which reads as empty.
+    pub async fn connection_log(&self, id: &str) -> Result<Vec<crate::ConnectionLogLine>, String> {
+        #[derive(Deserialize)]
+        struct LogResp {
+            #[serde(default, deserialize_with = "null_as_default")]
+            lines: Vec<crate::ConnectionLogLine>,
+        }
+        let path = format!("/v1/profiles/{}/log", encode_path_segment(id));
+        let resp = self
+            .raw_request("GET", &path, None, None, Self::TIMEOUT)
+            .await?;
+        if resp.status == 404 {
+            return Ok(Vec::new());
+        }
+        if !(200..300).contains(&resp.status) {
+            return Err(decode_error_envelope(resp.status, &resp.body));
+        }
+        serde_json::from_slice::<LogResp>(&resp.body)
+            .map(|log| log.lines)
+            .map_err(|e| format!("sw-netd GET {path} invalid JSON: {e}"))
+    }
+
     /// Lists active authentication challenges via `GET /v1/challenges`.
     pub async fn list_challenges(&self) -> Result<Vec<NetdChallenge>, String> {
         #[derive(Deserialize)]
@@ -231,6 +254,7 @@ impl NetdClient {
         profile_id: &str,
         attempt_id: Option<&str>,
         code: &str,
+        password: Option<&str>,
         idempotency_key: Option<&str>,
     ) -> Result<(), String> {
         if code.trim().is_empty() {
@@ -251,6 +275,12 @@ impl NetdClient {
                 secrets.insert("token".into(), code.to_owned());
             }
             _ => {}
+        }
+
+        // The engine forgets the password once it is sent, so a tunnel that signs in again needs it
+        // beside the new code.
+        if let Some(password) = password.filter(|p| !p.is_empty()) {
+            secrets.insert("password".into(), password.to_owned());
         }
 
         #[derive(Serialize)]

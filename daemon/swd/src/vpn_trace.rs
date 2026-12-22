@@ -365,6 +365,10 @@ mod tests {
             problem: None,
             local_routing_state: None,
             local_routing_problem: None,
+            phase: None,
+            phase_since: None,
+            problem_code: None,
+            next_action: None,
         }
     }
 

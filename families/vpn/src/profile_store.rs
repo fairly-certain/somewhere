@@ -391,6 +391,31 @@ pub struct StoredProfileRow {
     pub local_routing_state: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_routing_problem: Option<String>,
+    /// What an unfinished connection attempt is doing now: one of [`phase`]'s names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<String>,
+    /// When it started doing that (RFC 3339).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase_since: Option<String>,
+    /// Machine-readable cause behind `problem`, when the VPN engine named one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem_code: Option<String>,
+    /// What to do about `problem`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_action: Option<String>,
+}
+
+/// The steps a connection attempt reports in [`StoredProfileRow::phase`]. The VPN engine reports the
+/// network steps; `swd` adds the ones it performs itself, which the engine cannot see.
+pub mod phase {
+    /// Reading the saved password from the password manager.
+    pub const GETTING_PASSWORD: &str = "getting_password";
+    /// Reading the one-time code from the password manager.
+    pub const GETTING_CODE: &str = "getting_code";
+    /// The current code was already used, so waiting for the next one.
+    pub const WAITING_FOR_NEW_CODE: &str = "waiting_for_new_code";
+    /// Handing the attempt to the VPN engine.
+    pub const STARTING: &str = "starting";
 }
 
 impl StoredProfileRow {
@@ -537,6 +562,24 @@ pub trait VpnProfileStore: 'static + Send + Sync + fmt::Debug {
     /// for importable configs. Never returns private keys, certificates, or credentials.
     fn discover(&self) -> EffectFuture<'_, Result<DiscoverProfilesResult, String>> {
         Box::pin(async { Ok((Vec::new(), Vec::new())) })
+    }
+
+    /// Notes a step `swd` itself is performing for `id`, or clears it with `None`, so a person
+    /// watching the profile sees it before the VPN engine has anything to report.
+    fn note_phase(&self, _id: &str, _phase: Option<&'static str>) {}
+
+    /// Whether `code` was already sent for `id` recently. A one-time code works once, and servers
+    /// answer a repeat exactly as they answer a wrong password.
+    fn code_was_used(&self, _id: &str, _code: &str) -> bool {
+        false
+    }
+
+    /// The VPN engine's recent log for `id`, oldest first. Empty when the engine keeps none.
+    fn connection_log(
+        &self,
+        _id: &str,
+    ) -> EffectFuture<'_, Result<Vec<crate::ConnectionLogLine>, String>> {
+        Box::pin(async { Ok(Vec::new()) })
     }
 
     /// Optional live status snapshot (including `challenge_kind` and `challenge_url`) for `id`.

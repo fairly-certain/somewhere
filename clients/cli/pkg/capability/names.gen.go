@@ -341,6 +341,8 @@ const (
 	VpnProfileDeleteV1 = "vpn.profile.delete.v1"
 	// VpnProfileDisconnectV1 is vpn.profile.disconnect.v1: Disconnect one named VPN profile without disturbing other simultaneous tunnels.
 	VpnProfileDisconnectV1 = "vpn.profile.disconnect.v1"
+	// VpnProfileLogV1 is vpn.profile.log.v1: Read the VPN engine's recent connection log for one profile, with credentials removed.
+	VpnProfileLogV1 = "vpn.profile.log.v1"
 	// VpnProfileSwitchDefaultV1 is vpn.profile.switch-default.v1: Switch the default fallback VPN profile without disconnecting other simultaneous tunnels.
 	VpnProfileSwitchDefaultV1 = "vpn.profile.switch-default.v1"
 	// VpnProfileUpsertV1 is vpn.profile.upsert.v1: Create or update a named VPN profile (OpenVPN, WireGuard, OpenConnect, or Tailscale).
@@ -562,6 +564,7 @@ var All = []string{
 	VpnProfileConnectV1,
 	VpnProfileDeleteV1,
 	VpnProfileDisconnectV1,
+	VpnProfileLogV1,
 	VpnProfileSwitchDefaultV1,
 	VpnProfileUpsertV1,
 	VpnProfilesDiscoverV1,

@@ -20,7 +20,7 @@ use sw_verb::{
 };
 
 use crate::failure::VpnFailure;
-pub(crate) use crate::profile_connect::{CODE_EXPIRY, CONNECT_LIMIT, ConnectProfile};
+pub(crate) use crate::profile_connect::{CODE_EXPIRY, ConnectProfile, STEP_LIMIT};
 use crate::profile_store::{
     ProfileDeleted, ProfileIdArguments, ProfileStateResult, ProfileSwitched, ProfileUpsertRequest,
     ProfileUpserted, ProfilesObserved, StoredProfileRow, VpnMfaMode, VpnProfileStore,
@@ -517,6 +517,7 @@ pub(crate) fn register_profiles(
     crate::gateway_reconcile::register_reconcile(composer, family)?;
     crate::gateway_verify::register_verify(composer, family)?;
     crate::pack_templates::register_packs(composer, family)?;
+    crate::profile_log::register_log(composer, family)?;
     let t30 = SignedDuration::from_secs(30);
     let l2m = SignedDuration::from_mins(2);
     composer.capability(complete(
@@ -571,8 +572,8 @@ pub(crate) fn register_profiles(
         )
         .options(|o| {
             o.interruptible = true;
-            o.timeout = CONNECT_LIMIT + SignedDuration::from_mins(1);
-            o.leases = workflow("vpn-profile-connect", CODE_EXPIRY + CONNECT_LIMIT);
+            o.timeout = STEP_LIMIT;
+            o.leases = workflow("vpn-profile-connect", CODE_EXPIRY + STEP_LIMIT);
             o.publishes = vec![VPN_VIEW.into(), "operation".into()];
         }),
     )?);

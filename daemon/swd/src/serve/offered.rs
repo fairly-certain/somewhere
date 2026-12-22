@@ -312,6 +312,7 @@ const P1_INGRESS: &[&str] = &[
     "vpn.profile.connect.v1",
     "vpn.profile.delete.v1",
     "vpn.profile.disconnect.v1",
+    "vpn.profile.log.v1",
     "vpn.profile.switch-default.v1",
     "vpn.profile.upsert.v1",
     "vpn.profiles.observe.v1",

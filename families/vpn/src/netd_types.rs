@@ -124,6 +124,10 @@ pub struct NetdProfileStatus {
     pub attempt_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<NetdErrorBody>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase_since: Option<String>,
     #[serde(
         default,
         deserialize_with = "null_as_default",
@@ -335,20 +339,12 @@ pub(crate) fn project_live_status(
     } else {
         profile.pushed_dns
     };
-    let mut problem = profile
-        .error
-        .map(|err| {
-            let code = err.code.trim();
-            let msg = err.message.trim();
-            if !code.is_empty() && !msg.is_empty() {
-                format!("{code}: {msg}")
-            } else if !msg.is_empty() {
-                msg.to_owned()
-            } else {
-                code.to_owned()
-            }
-        })
-        .unwrap_or_default();
+    let error = profile.error.unwrap_or_default();
+    let problem_code = error.code.trim().to_owned();
+    let mut problem = match error.message.trim() {
+        "" => problem_code.clone(),
+        message => message.to_owned(),
+    };
     if problem.is_empty() && profile.state == "disconnected_guarded" {
         problem = "disconnected_guarded (kill-switch active)".to_owned();
     }
@@ -372,6 +368,10 @@ pub(crate) fn project_live_status(
         challenge_url,
         challenge_prompt,
         problem,
+        problem_code,
+        next_action: error.next_action.unwrap_or_default(),
+        phase: profile.phase.unwrap_or_default(),
+        phase_since: profile.phase_since.unwrap_or_default(),
     }
 }
 

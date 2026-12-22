@@ -275,6 +275,10 @@ mod tests {
             problem: None,
             local_routing_state: None,
             local_routing_problem: None,
+            phase: None,
+            phase_since: None,
+            problem_code: None,
+            next_action: None,
         }];
 
         let same_overlap = validate_synthetic_prefix("corp-b", Some("198.18.0.0/16"), &existing)

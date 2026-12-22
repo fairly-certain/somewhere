@@ -10,6 +10,18 @@ pub mod reason {
     sw_verb::reasons! {
         /// A profile connect attempt did not reach connected within its limit.
         SW_VPN_CONNECT_TIMEOUT => "Read the vpn View for the profile state it reached; connect again with vpn.profile.connect.v1 (sw vpn connect <profile>) and a fresh code.",
+        /// Sharing through another computer was asked for, but none on the tailnet is sharing a VPN.
+        SW_VPN_NO_REMOTE_GATEWAY => "Turn sharing on at the other computer first, or share from this one with vpn.gateway.reconcile.v1 (placement=local-macos or local-linux).",
+        /// The VPN server rejected the username, password, or one-time code.
+        SW_VPN_SIGN_IN_REJECTED => "Check the saved username and password with vpn.profile.upsert.v1, then connect again with vpn.profile.connect.v1 and a new code.",
+        /// The VPN server's hostname could not be looked up from this network.
+        SW_VPN_SERVER_NOT_FOUND => "Check this computer is online and the server name in the vpn View is right, then run vpn.profile.connect.v1 again.",
+        /// The VPN server did not answer from this network.
+        SW_VPN_SERVER_UNREACHABLE => "Check this network allows VPN traffic or try another network, then run vpn.profile.connect.v1 again.",
+        /// Sign-in succeeded but this computer could not set up the tunnel's network interface.
+        SW_VPN_TUNNEL_SETUP_FAILED => "Reinstall the privileged VPN helper with: sw admin vpn multi-helper install. Then run vpn.profile.connect.v1 again.",
+        /// The VPN server's certificate, or this profile's own, was not accepted.
+        SW_VPN_CERTIFICATE_REJECTED => "Ask the VPN administrator for a current profile and import it with vpn.profile.upsert.v1.",
         /// A local VPN profile, helper, or Split-Tunnel Gateway control request failed.
         SW_VPN_CONTROL => "Read the vpn View for profile and gateway status; sw vpn status shows it to the person.",
         /// A VPN profile could not connect without a fresh code or active credentials.

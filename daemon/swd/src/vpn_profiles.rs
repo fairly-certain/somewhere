@@ -38,6 +38,7 @@ pub struct HostVpnProfileStore {
     connect_runtime: std::sync::OnceLock<tokio::runtime::Handle>,
     connect_tasks: std::sync::Mutex<tokio::task::JoinSet<()>>,
     pub(crate) local_watchdog: Arc<local::LocalWatchdogState>,
+    progress: progress::AttemptProgress,
 }
 
 impl HostVpnProfileStore {
@@ -66,6 +67,7 @@ impl HostVpnProfileStore {
             connect_runtime: std::sync::OnceLock::new(),
             connect_tasks: std::sync::Mutex::default(),
             local_watchdog: Arc::default(),
+            progress: progress::AttemptProgress::default(),
         }
     }
 
@@ -158,6 +160,7 @@ fn resolve_upsert_list(
     }
 }
 
+mod progress;
 mod row;
 
 impl HostVpnProfileStore {
@@ -217,6 +220,7 @@ impl HostVpnProfileStore {
             return;
         };
         owners.remove(&id);
+        self.note_phase(&id, None);
         if state != sw_kernel::TerminalKind::Succeeded
             && self
                 .live_profile(&id)
@@ -226,6 +230,11 @@ impl HostVpnProfileStore {
         {
             tracing::warn!(%operation, profile = %id, %error, "could not stop pending VPN connection");
         }
+    }
+
+    /// Whether a connect request for `id` is still being worked on.
+    pub(crate) async fn is_connecting(&self, id: &str) -> bool {
+        self.connect_owners.lock().await.contains_key(id)
     }
 
     async fn list_rows(&self, cfg: &MultiConfigFile) -> Vec<StoredProfileRow> {
@@ -524,8 +533,17 @@ impl VpnProfileStore for HostVpnProfileStore {
             let stored = self
                 .find_profile(&cfg, &req.id)
                 .ok_or_else(|| format!("unknown VPN profile {:?}", req.id))?;
-            let netd = self.ensure_backend_running().await?;
-            self.connect_via_netd(&netd, &cfg, &stored, &req).await?;
+            let started = async {
+                let netd = self.ensure_backend_running().await?;
+                self.connect_via_netd(&netd, &cfg, &stored, &req).await
+            }
+            .await;
+            // From here the engine reports the attempt itself.
+            self.note_phase(&req.id, None);
+            started?;
+            if let Some(code) = req.code.as_deref() {
+                self.progress.mark_used(&req.id, code, self.clock.now());
+            }
 
             let rows = self.list_rows(&cfg).await;
             let row = rows
@@ -589,6 +607,27 @@ impl VpnProfileStore for HostVpnProfileStore {
                 .await;
             Ok(row)
         })
+    }
+
+    fn connection_log(
+        &self,
+        id: &str,
+    ) -> EffectFuture<'_, Result<Vec<sw_family_vpn::ConnectionLogLine>, String>> {
+        let id = id.to_owned();
+        Box::pin(async move {
+            match self.probe_running_backend().await {
+                Some(netd) => netd.connection_log(&id).await,
+                None => Ok(Vec::new()),
+            }
+        })
+    }
+
+    fn note_phase(&self, id: &str, phase: Option<&'static str>) {
+        self.progress.note(id, phase, self.clock.now());
+    }
+
+    fn code_was_used(&self, id: &str, code: &str) -> bool {
+        self.progress.was_used(id, code, self.clock.now())
     }
 
     fn live_profile(&self, id: &str) -> EffectFuture<'_, Option<LiveProfileStatus>> {

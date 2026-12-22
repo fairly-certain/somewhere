@@ -667,7 +667,13 @@ async fn netd_client_hello_upsert_connect_status_and_submit_code() {
     );
 
     client
-        .submit_code("corp/vpn 1", Some("att-77"), "123456", Some("idem-code-1"))
+        .submit_code(
+            "corp/vpn 1",
+            Some("att-77"),
+            "123456",
+            None,
+            Some("idem-code-1"),
+        )
         .await
         .expect("submit code");
 
@@ -909,7 +915,7 @@ async fn netd_client_submit_token_delete_and_disconnect() {
 
     let client = NetdClient::new(PathBuf::from("/tmp/sw-netd.sock"), http.clone());
     client
-        .submit_code("sso", None, "tok-xyz", None)
+        .submit_code("sso", None, "tok-xyz", None, None)
         .await
         .expect("submit token");
 
@@ -1015,10 +1021,8 @@ async fn list_live_statuses_projects_error_pushed_dns_and_saml_challenge_url() {
 
     let broken = &live["broken-vpn"];
     assert_eq!(broken.pushed_dns, vec!["10.2.0.53"]);
-    assert_eq!(
-        broken.problem,
-        "SW_NET_AUTH_REQUIRED: bad certificate passphrase"
-    );
+    assert_eq!(broken.problem, "bad certificate passphrase");
+    assert_eq!(broken.problem_code, "SW_NET_AUTH_REQUIRED");
 
     let guarded = &live["guarded-vpn"];
     assert_eq!(guarded.state, "disconnected");

@@ -48,7 +48,7 @@ impl VpnDriver {
 }
 
 /// Live status reported by `sw-vpnd multi` over its Unix control socket.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LiveProfileStatus {
     pub id: String,
     pub driver: String,
@@ -83,6 +83,14 @@ pub struct LiveProfileStatus {
     pub challenge_prompt: String,
     #[serde(default)]
     pub problem: String,
+    #[serde(default)]
+    pub problem_code: String,
+    #[serde(default)]
+    pub next_action: String,
+    #[serde(default)]
+    pub phase: String,
+    #[serde(default)]
+    pub phase_since: String,
 }
 
 /// Protocol and security posture returned by `sw-vpnd multi`'s `GET /v1/version`.

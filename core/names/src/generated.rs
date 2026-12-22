@@ -335,6 +335,8 @@ pub const VPN_PROFILE_CONNECT_V1: &str = "vpn.profile.connect.v1";
 pub const VPN_PROFILE_DELETE_V1: &str = "vpn.profile.delete.v1";
 /// Disconnect one named VPN profile without disturbing other simultaneous tunnels.
 pub const VPN_PROFILE_DISCONNECT_V1: &str = "vpn.profile.disconnect.v1";
+/// Read the VPN engine's recent connection log for one profile, with credentials removed.
+pub const VPN_PROFILE_LOG_V1: &str = "vpn.profile.log.v1";
 /// Switch the default fallback VPN profile without disconnecting other simultaneous tunnels.
 pub const VPN_PROFILE_SWITCH_DEFAULT_V1: &str = "vpn.profile.switch-default.v1";
 /// Create or update a named VPN profile (OpenVPN, WireGuard, OpenConnect, or Tailscale).
@@ -555,6 +557,7 @@ pub const ALL: &[&str] = &[
     VPN_PROFILE_CONNECT_V1,
     VPN_PROFILE_DELETE_V1,
     VPN_PROFILE_DISCONNECT_V1,
+    VPN_PROFILE_LOG_V1,
     VPN_PROFILE_SWITCH_DEFAULT_V1,
     VPN_PROFILE_UPSERT_V1,
     VPN_PROFILES_DISCOVER_V1,

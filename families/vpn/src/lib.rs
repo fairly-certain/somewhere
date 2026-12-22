@@ -35,6 +35,7 @@ pub mod ovpn_sanitize;
 pub mod pack_templates;
 mod profile_connect;
 pub mod profile_discover;
+mod profile_log;
 pub mod profile_store;
 pub mod profile_verbs;
 pub mod profiles;
@@ -76,10 +77,12 @@ pub use pack_templates::{
     PACKS_OBSERVE, VpnPackBindingStatus, VpnPackProfileSummary, VpnPackRuleSummary, VpnPackSource,
     VpnPackSummary,
 };
+pub use profile_connect::allows_automatic_code;
 pub use profile_discover::{
     DiscoveredProfileRow, has_ovpn_external_files, inline_ovpn_external_files, is_wireguard_config,
     parse_viscosity_name, slugify_profile_id,
 };
+pub use profile_log::ConnectionLogLine;
 pub use profile_store::{
     DiscoverProfilesResult, ParsedVpnConfig, ProfileConnectRequest, ProfileUpsertRequest,
     StoredProfileRow, VpnMfaMode, VpnProfileStore, VpnRoutingMode, parse_ovpn_config,
@@ -299,7 +302,8 @@ fn register_inner(
     if publish_conditions {
         attach_conditions(composer, name(OBSERVE)?);
     }
-    if settings.follow && mode != VpnMode::None {
+    // Profiles and sharing exist without a configured mode, and their state changes on its own.
+    if settings.follow {
         composer.follow(StartRead {
             name: "vpn".into(),
             capability: name(OBSERVE)?,

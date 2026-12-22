@@ -27,6 +27,10 @@
     "class": "unregistered",
     "hint": "Wait for the local Split-Tunnel Gateway bridge to finish joining Tailscale, then run vpn.gateway.reconcile.v1 again."
   },
+  "SW_VPN_CERTIFICATE_REJECTED": {
+    "class": "unregistered",
+    "hint": "Ask the VPN administrator for a current profile and import it with vpn.profile.upsert.v1."
+  },
   "SW_VPN_CONNECT_TIMEOUT": {
     "class": "unregistered",
     "hint": "Read the vpn View for the profile state it reached; connect again with vpn.profile.connect.v1 (sw vpn connect <profile>) and a fresh code."
@@ -55,6 +59,10 @@
     "class": "unregistered",
     "hint": "Connect again with vpn.profile.connect.v1 (sw vpn connect <profile>) and a fresh code; the vpn View shows the state."
   },
+  "SW_VPN_NO_REMOTE_GATEWAY": {
+    "class": "unregistered",
+    "hint": "Turn sharing on at the other computer first, or share from this one with vpn.gateway.reconcile.v1 (placement=local-macos or local-linux)."
+  },
   "SW_VPN_OS_DNS_HIJACKED": {
     "class": "unregistered",
     "hint": "Remove the competing OS resolver override, then run vpn.gateway.reconcile.v1 and vpn.gateway.verify.v1."
@@ -66,6 +74,18 @@
   "SW_VPN_ROUTE_UNAPPROVED": {
     "class": "unregistered",
     "hint": "Approve the gateway synthetic subnet route in Tailscale admin or ACL autoApprovers, then re-audit with vpn.gateway.reconcile.v1."
+  },
+  "SW_VPN_SERVER_NOT_FOUND": {
+    "class": "unregistered",
+    "hint": "Check this computer is online and the server name in the vpn View is right, then run vpn.profile.connect.v1 again."
+  },
+  "SW_VPN_SERVER_UNREACHABLE": {
+    "class": "unregistered",
+    "hint": "Check this network allows VPN traffic or try another network, then run vpn.profile.connect.v1 again."
+  },
+  "SW_VPN_SIGN_IN_REJECTED": {
+    "class": "unregistered",
+    "hint": "Check the saved username and password with vpn.profile.upsert.v1, then connect again with vpn.profile.connect.v1 and a new code."
   },
   "SW_VPN_SPLIT_DNS_CONFLICT": {
     "class": "unregistered",
@@ -82,5 +102,9 @@
   "SW_VPN_TUNNEL_BLACKHOLE": {
     "class": "unregistered",
     "hint": "Inspect the vpn View and reconnect the profile with vpn.profile.connect.v1, then re-check with vpn.gateway.verify.v1."
+  },
+  "SW_VPN_TUNNEL_SETUP_FAILED": {
+    "class": "unregistered",
+    "hint": "Reinstall the privileged VPN helper with: sw admin vpn multi-helper install. Then run vpn.profile.connect.v1 again."
   }
 }
