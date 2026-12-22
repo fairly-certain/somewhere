@@ -63,6 +63,7 @@ type DNSHandler struct {
 	servFail           atomic.Uint64
 	missingUpstreamDNS atomic.Uint64
 	parseErrors        atomic.Uint64
+	lastProbe          atomic.Pointer[string]
 }
 
 // NewDNSHandler constructs a DNSHandler bound to router and book.
@@ -166,6 +167,10 @@ func (h *DNSHandler) HandleQuery(ctx context.Context, raw []byte) ([]byte, error
 	}
 
 	qname := normalizeDomain(q.Name.String())
+
+	if h.noteHealthProbe(qname) {
+		return buildRCodeResponse(hdr.ID, hdr.RecursionDesired, q, dnsmessage.RCodeRefused, true)
+	}
 
 	// Protected VPN endpoints and configured DirectDomains are always answered
 	// publicly via the host direct resolver, never with a synthetic IP.

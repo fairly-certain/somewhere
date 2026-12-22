@@ -2,7 +2,6 @@ package localgw
 
 import (
 	"context"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"net"
@@ -13,7 +12,6 @@ import (
 	"time"
 
 	"github.com/tailscale/wireguard-go/tun"
-	"golang.org/x/net/dns/dnsmessage"
 )
 
 // TUNHandle abstracts an OS TUN device for lifecycle management and testing.
@@ -58,6 +56,7 @@ type Manager struct {
 	openTUN        TUNOpener
 	attachDNS      DNSAttacher
 	localSubnets   func(excludeIfName string) []netip.Prefix
+	dialProbe      func(ctx context.Context, addr string) (net.Conn, error)
 
 	mu                 sync.Mutex
 	gw                 *Gateway
@@ -127,6 +126,7 @@ func NewManager(opts ManagerOptions) (*Manager, error) {
 		directResolver: opts.DirectResolver,
 		book:           NewAddressBookWithCooldown(2*time.Duration(cfg.DNSTTL)*time.Second, time.Now),
 		disableOS:      opts.DisableOSAttach,
+		dialProbe:      dialHealthProbe,
 		openTUN:        opener,
 		attachDNS:      attacher,
 		domains:        []string{},
@@ -463,75 +463,6 @@ func (m *Manager) applyCaptivePortalGuardLocked() {
 			m.degradedReason = m.lastRecoveryReason
 		}
 	}
-}
-
-func (m *Manager) probeHealthLocked(ctx context.Context) error {
-	if m.gw == nil {
-		if m.disableOS {
-			return nil
-		}
-		return errors.New("local gateway is not running")
-	}
-
-	// Build a minimal canary query that should return REFUSED or NOERROR immediately.
-	name, err := dnsmessage.NewName("health.localgw.invalid.")
-	if err != nil {
-		return err
-	}
-	qBytes, err := buildSingleQuery(0x51a7, dnsmessage.Question{
-		Name:  name,
-		Type:  dnsmessage.TypeA,
-		Class: dnsmessage.ClassINET,
-	})
-	if err != nil {
-		return err
-	}
-
-	// When a real TUN is attached, the live UDP probe to 198.19.252.2:53 is authoritative.
-	if m.tunDev != nil && m.tunDev.Device() != nil {
-		const probeTXID uint16 = 0x51a7
-		probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-		defer cancel()
-		var d net.Dialer
-		addr := net.JoinHostPort(m.cfg.DNSIP.String(), "53")
-		conn, dialErr := d.DialContext(probeCtx, "udp4", addr)
-		if dialErr != nil {
-			return fmt.Errorf("SW_VPN_LOCAL_DNS_UNRESPONSIVE: dial %s: %w", addr, dialErr)
-		}
-		defer func() { _ = conn.Close() }()
-		if dl, ok := probeCtx.Deadline(); ok {
-			_ = conn.SetDeadline(dl)
-		}
-		if _, wErr := conn.Write(qBytes); wErr != nil {
-			return fmt.Errorf("SW_VPN_LOCAL_DNS_UNRESPONSIVE: write %s: %w", addr, wErr)
-		}
-		buf := make([]byte, 512)
-		n, rErr := conn.Read(buf)
-		if rErr != nil {
-			return fmt.Errorf("SW_VPN_LOCAL_DNS_UNRESPONSIVE: read %s: %w", addr, rErr)
-		}
-		if n < 12 {
-			return fmt.Errorf("SW_VPN_LOCAL_DNS_UNRESPONSIVE: truncated response from %s (%d bytes)", addr, n)
-		}
-		gotTXID := binary.BigEndian.Uint16(buf[:2])
-		if gotTXID != probeTXID {
-			return fmt.Errorf("SW_VPN_LOCAL_DNS_UNRESPONSIVE: mismatched txid from %s (got 0x%04x want 0x%04x)", addr, gotTXID, probeTXID)
-		}
-		if buf[2]&0x80 == 0 {
-			return fmt.Errorf("SW_VPN_LOCAL_DNS_UNRESPONSIVE: response from %s missing QR bit", addr)
-		}
-		return nil
-	}
-
-	// Mock-TUN unit test path: in-process self-check ensures the DNS handler is not wedged.
-	resp, err := m.gw.DNS().HandleQuery(ctx, qBytes)
-	if err != nil {
-		return fmt.Errorf("local DNS self-check failed: %w", err)
-	}
-	if len(resp) < 12 {
-		return errors.New("local DNS self-check returned truncated response")
-	}
-	return nil
 }
 
 // Status returns a copy of the current Status snapshot.
