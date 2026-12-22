@@ -119,7 +119,7 @@ impl HostVpnGatewayController {
         .await
     }
 
-    async fn query_bridge(
+    pub(crate) async fn query_bridge(
         &self,
         method: &str,
         path: &str,
@@ -131,7 +131,7 @@ impl HostVpnGatewayController {
             .map(HelperGatewayResponse::into_status)
     }
 
-    fn load_state_strict(&self) -> Result<StoredGatewayState, String> {
+    pub(crate) fn load_state_strict(&self) -> Result<StoredGatewayState, String> {
         match std::fs::read_to_string(&self.state_file) {
             Ok(raw) => serde_json::from_str::<StoredGatewayState>(&raw).map_err(|e| {
                 format!(
@@ -170,26 +170,6 @@ impl HostVpnGatewayController {
 
     async fn run_tailscale(&self, args: &[&str]) -> String {
         self.run_cmd("tailscale", args, 10, 512 << 10).await
-    }
-
-    /// The placement and address range of sharing that is on for this computer while the helper is
-    /// answering but not running it, as after the helper restarts.
-    pub(crate) async fn stopped_local_sharing(&self) -> Option<(GatewayPlacement, Option<String>)> {
-        let state = self.load_state_strict().ok()?;
-        let here = if cfg!(target_os = "macos") {
-            GatewayPlacement::LocalMacos
-        } else {
-            GatewayPlacement::LocalLinux
-        };
-        if state.placement != here {
-            return None;
-        }
-        let bridge = self
-            .query_bridge("GET", "/v1/gateway", None, 2)
-            .await
-            .ok()?;
-        (!bridge.running && bridge.auth_url.is_none())
-            .then_some((state.placement, state.advertised_prefix))
     }
 
     async fn detect_full_tunnel_shadow(&self) -> bool {

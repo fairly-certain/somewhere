@@ -189,54 +189,6 @@ impl HostVpnProfileStore {
         Ok(Some(auth_path.display().to_string()))
     }
 
-    // The store owns starts and cleanup even after an individual connect future is dropped.
-    fn track_connection_task(
-        &self,
-        runtime: &tokio::runtime::Handle,
-        task: impl Future<Output = ()> + Send + 'static,
-    ) {
-        let mut tasks = self
-            .connect_tasks
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        while let Some(done) = tasks.try_join_next() {
-            if let Err(error) = done {
-                tracing::warn!(%error, "VPN helper task stopped");
-            }
-        }
-        tasks.spawn_on(task, runtime);
-    }
-
-    pub(crate) async fn finish_connection(
-        &self,
-        operation: sw_kernel::OperationId,
-        state: sw_kernel::TerminalKind,
-    ) {
-        let mut owners = self.connect_owners.lock().await;
-        let Some(id) = owners
-            .iter()
-            .find_map(|(id, owner)| (*owner == operation).then(|| id.clone()))
-        else {
-            return;
-        };
-        owners.remove(&id);
-        self.note_phase(&id, None);
-        if state != sw_kernel::TerminalKind::Succeeded
-            && self
-                .live_profile(&id)
-                .await
-                .is_some_and(|p| matches!(p.state.as_str(), "connecting" | "needs_code"))
-            && let Err(error) = self.disconnect_via_backend(&id).await
-        {
-            tracing::warn!(%operation, profile = %id, %error, "could not stop pending VPN connection");
-        }
-    }
-
-    /// Whether a connect request for `id` is still being worked on.
-    pub(crate) async fn is_connecting(&self, id: &str) -> bool {
-        self.connect_owners.lock().await.contains_key(id)
-    }
-
     async fn list_rows(&self, cfg: &MultiConfigFile) -> Vec<StoredProfileRow> {
         let live: BTreeMap<String, LiveProfileStatus> = self.fetch_live_statuses().await;
         let merged = self.merged_profiles(cfg);

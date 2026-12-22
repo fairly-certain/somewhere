@@ -8,7 +8,8 @@ use serde_json::{Value, json};
 use crate::Family;
 use crate::failure::{VpnFailure, reason};
 use crate::gateway_ledger::{
-    SplitDnsPatchPlan, normalize_domain, plan_owned_split_dns_patch, validate_split_dns_suffix,
+    SplitDnsPatchPlan, normalize_domain, online_remote_gateways, plan_owned_split_dns_patch,
+    validate_split_dns_suffix,
 };
 use crate::gateway_types::{
     GatewayBridgeStatus, GatewayPlacement, OAuthTestStatus, SplitDnsAudit, SplitDnsFinding,
@@ -92,6 +93,33 @@ pub(crate) fn plan_initial_split_dns_patch(
         })?
     };
     Ok((plan, skipped))
+}
+
+/// The other computer to share through: the one named, or the only one sharing now. Never this
+/// computer's own node.
+pub(crate) fn pick_remote_gateway(
+    named: Option<String>,
+    tailscale_status_json: &str,
+    own_ip: Option<&str>,
+) -> Result<String, VpnFailure> {
+    if let Some(ip) = named.filter(|ip| own_ip != Some(ip.as_str())) {
+        return Ok(ip);
+    }
+    let mut others = online_remote_gateways(tailscale_status_json, own_ip);
+    if others.len() == 1 {
+        return Ok(others.remove(0));
+    }
+    Err(VpnFailure::Coded {
+        reason: reason::SW_VPN_NO_REMOTE_GATEWAY,
+        message: if others.is_empty() {
+            "No other computer on your tailnet is sharing a VPN right now.".into()
+        } else {
+            format!(
+                "Several computers are sharing a VPN ({}). Name one with target_ip.",
+                others.join(", ")
+            )
+        },
+    })
 }
 
 pub(crate) fn build_gateway_row(

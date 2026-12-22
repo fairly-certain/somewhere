@@ -41,6 +41,28 @@ struct Memory {
     sharing_retry: Option<(Timestamp, SignedDuration)>,
 }
 
+impl HostVpnGatewayController {
+    /// The placement and address range of sharing that is on for this computer while the helper is
+    /// answering but not running it, as after the helper restarts.
+    async fn stopped_local_sharing(&self) -> Option<(GatewayPlacement, Option<String>)> {
+        let state = self.load_state_strict().ok()?;
+        let here = if cfg!(target_os = "macos") {
+            GatewayPlacement::LocalMacos
+        } else {
+            GatewayPlacement::LocalLinux
+        };
+        if state.placement != here {
+            return None;
+        }
+        let bridge = self
+            .query_bridge("GET", "/v1/gateway", None, 2)
+            .await
+            .ok()?;
+        (!bridge.running && bridge.auth_url.is_none())
+            .then_some((state.placement, state.advertised_prefix))
+    }
+}
+
 impl Memory {
     /// Notes `live` and says whether it is a tunnel that dropped and now waits for a code nobody has
     /// answered. A profile that never came up is a person's own attempt, answered by theirs.

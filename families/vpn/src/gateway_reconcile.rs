@@ -19,13 +19,13 @@ use sw_verb::{Described, IdempotentWrite, Plain, Ran, Verb, complete, declare};
 use crate::failure::{VpnFailure, reason};
 pub use crate::gateway_audit::{audit_split_dns, parse_tailscale_dns_status};
 use crate::gateway_ledger::{
-    LOCAL_GATEWAY_TAG, SplitDnsLedger, normalize_domain, online_remote_gateways,
-    plan_owned_split_dns_patch, validate_split_dns_suffix,
+    LOCAL_GATEWAY_TAG, SplitDnsLedger, normalize_domain, plan_owned_split_dns_patch,
+    validate_split_dns_suffix,
 };
 use crate::gateway_reconcile_support::{
     build_gateway_row, build_reconcile_summary, default_expected_domains, extract_magic_dns_suffix,
-    load_profile_domain_context, plan_initial_split_dns_patch, resolve_oauth_binding,
-    valid_profile_split_domains,
+    load_profile_domain_context, pick_remote_gateway, plan_initial_split_dns_patch,
+    resolve_oauth_binding, valid_profile_split_domains,
 };
 pub use crate::gateway_types::{
     BridgeSyncOptions, GatewayBridgeStatus, GatewayHostSnapshot, GatewayPlacement, OAuthTestStatus,
@@ -297,20 +297,11 @@ impl Verb for ReconcileGateway {
             && !clear_mode
             && !args.dry_run
         {
-            let named = target_ip.filter(|ip| own_ip.as_ref() != Some(ip));
-            let mut others = online_remote_gateways(&snap.tailscale_status_json, own_ip.as_deref());
-            let chosen = named.or_else(|| (others.len() == 1).then(|| others.remove(0)));
-            Some(chosen.ok_or_else(|| VpnFailure::Coded {
-                reason: reason::SW_VPN_NO_REMOTE_GATEWAY,
-                message: if others.is_empty() {
-                    "No other computer on your tailnet is sharing a VPN right now.".into()
-                } else {
-                    format!(
-                        "Several computers are sharing a VPN ({}). Name one with target_ip.",
-                        others.join(", ")
-                    )
-                },
-            })?)
+            Some(pick_remote_gateway(
+                target_ip,
+                &snap.tailscale_status_json,
+                own_ip.as_deref(),
+            )?)
         } else {
             target_ip
         };
