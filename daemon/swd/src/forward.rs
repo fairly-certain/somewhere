@@ -656,7 +656,13 @@ mod tests {
         };
         drop(forward);
         assert!(forwarder.binding(operation).is_none());
-        assert!(TcpStream::connect(addr).await.is_err());
+        // A test running beside this one may hold the freed port by now, so a connection that
+        // opens is no failure; one that still reaches this forward's peer is.
+        let late = TcpStream::connect(addr).await;
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        assert!(late.is_err() || rx.try_recv().is_err());
         assert_eq!(
             client.read_u8().await.unwrap_err().kind(),
             std::io::ErrorKind::UnexpectedEof
