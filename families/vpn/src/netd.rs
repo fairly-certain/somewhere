@@ -76,13 +76,21 @@ impl NetdClient {
     /// Queries `GET /v1/status` and projects `sw.net.v1` profiles + active challenges into
     /// Somewhere's [`LiveProfileStatus`] map.
     pub async fn list_live_statuses(&self) -> Result<BTreeMap<String, LiveProfileStatus>, String> {
+        Ok(self.live_snapshot().await?.1)
+    }
+
+    /// [`Self::list_live_statuses`] with the identity of the running engine, which changes each
+    /// time it starts and forgets every tunnel it had.
+    pub async fn live_snapshot(
+        &self,
+    ) -> Result<(String, BTreeMap<String, LiveProfileStatus>), String> {
         let snapshot = self.status().await?;
         let mut out = BTreeMap::new();
         for profile in snapshot.profiles {
             let live = project_live_status(profile, &snapshot.challenges);
             out.insert(live.id.clone(), live);
         }
-        Ok(out)
+        Ok((snapshot.daemon_instance_id, out))
     }
 
     /// Upserts one secret-free profile via `PUT /v1/profiles/{id}`.

@@ -174,10 +174,10 @@ fn declarative_profiles_from_config(
         .collect()
 }
 
-/// Wires the Multi-VPN profile store, Split-Tunnel Gateway controller, and BP2 VPN packs. With
-/// `keep`, it also starts the background keeper that restores what a person left on.
+/// Wires the Multi-VPN profile store, Split-Tunnel Gateway controller, and BP2 VPN packs, with the
+/// keeper that restores what a person left on, for the daemon's lifetime to run.
 #[allow(clippy::too_many_arguments)]
-pub fn reach(
+fn reach(
     config: &Config,
     _config_path: &Path,
     home: &Path,
@@ -185,8 +185,7 @@ pub fn reach(
     runner: Arc<dyn ProcessRunner>,
     secrets: Option<Arc<dyn SecretReader>>,
     roles: Option<sw_extensions::Roles>,
-    keep: bool,
-) -> Result<Reach, SwdError> {
+) -> Result<(Reach, crate::vpn_keeper::Keeper), SwdError> {
     let multi_gateway = Some(MultiGateway {
         socket: multi_socket(home),
         http: Arc::new(crate::http::UnixClient),
@@ -208,19 +207,17 @@ pub fn reach(
         clock.clone(),
         profile_store.clone(),
     ));
-    if keep {
-        crate::vpn_keeper::start(
-            &profile_store,
-            &gateway_controller,
-            secrets.clone(),
-            clock.clone(),
-        );
-    }
+    let keeper = crate::vpn_keeper::Keeper {
+        store: profile_store.clone(),
+        gateway: gateway_controller.clone(),
+        secrets: secrets.clone(),
+        clock: clock.clone(),
+    };
     let pack_source = roles.map(|r| {
         Arc::new(crate::vpn_packs::HostVpnPackSource::new(r, config))
             as Arc<dyn sw_family_vpn::VpnPackSource>
     });
-    Ok(Reach {
+    let reach = Reach {
         runner,
         clock,
         contract_version: sw_contract::CONTRACT_VERSION,
@@ -229,12 +226,14 @@ pub fn reach(
         secrets,
         gateway_controller: Some(gateway_controller),
         pack_source,
-    })
+    };
+    Ok((reach, keeper))
 }
 
-/// Registers the Multi-VPN & Split-Tunnel Gateway family with conditions onto `composer`.
+/// Registers the Multi-VPN & Split-Tunnel Gateway family with conditions onto `composer`, and
+/// answers the keeper to run while the daemon serves, unless this daemon leaves the VPN alone.
 #[allow(clippy::too_many_arguments)]
-pub fn register(
+pub(crate) fn register(
     composer: &mut sw_core::Composer,
     config: &Config,
     config_path: &Path,
@@ -244,20 +243,11 @@ pub fn register(
     secrets: Option<Arc<dyn SecretReader>>,
     roles: Option<sw_extensions::Roles>,
     follow_vpn: impl FnOnce(bool) -> bool,
-) -> Result<(), SwdError> {
+) -> Result<Option<crate::vpn_keeper::Keeper>, SwdError> {
     let mode_options = mode_options(config)?;
     let configured = mode_options.mode != VpnMode::None;
     let follow = follow_vpn(configured);
-    let reach = reach(
-        config,
-        config_path,
-        home,
-        clock,
-        runner,
-        secrets,
-        roles,
-        follow,
-    )?;
+    let (reach, keeper) = reach(config, config_path, home, clock, runner, secrets, roles)?;
     sw_family_vpn::register_with_conditions(
         composer,
         sw_family_vpn::Settings { follow },
@@ -265,7 +255,8 @@ pub fn register(
         mode_options,
         Arc::new(crate::network_work::VpnConditionEmitter),
     )
-    .map_err(|e| SwdError::Failed(format!("composition: {e}")))
+    .map_err(|e| SwdError::Failed(format!("composition: {e}")))?;
+    Ok(follow.then_some(keeper))
 }
 
 #[cfg(test)]

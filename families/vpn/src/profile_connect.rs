@@ -201,6 +201,19 @@ impl Interactive for ConnectProfile {
         let store = require_store(&self.family)?;
         let id = validate_profile_id(&args.id).map_err(VpnFailure::RuleArguments)?;
         let context = call.context.as_str();
+        match latest {
+            None => store.note_wanted(&id),
+            // A sign-in waiting for its code is looked at again every few seconds. Starting it
+            // again after a person turned it off would undo what they asked for.
+            Some(_) if store.was_turned_off(&id) => {
+                return Err(VpnFailure::CannotConnect {
+                    reason: reason::SW_VPN_NOT_CONNECTED,
+                    code: Code::Failed,
+                    message: format!("VPN profile {id} was turned off before it connected."),
+                });
+            }
+            Some(_) => {}
+        }
         let req = match latest {
             Some(InteractionReply {
                 code: Some(secret),
@@ -665,8 +678,8 @@ mod tests {
         use jiff::SignedDuration;
         use sw_compute::{Clock, ProcessError, ProcessOutput, ProcessRequest, ProcessRunner};
         use sw_kernel_types::{
-            Attempt, CapabilityName, ContextId, DaemonId, DaemonIdentity, EffectCall, EffectFuture,
-            Fence, IntentKey, OperationId, RestartCount,
+            Attempt, AttemptNo, CapabilityName, ContextId, DaemonId, DaemonIdentity, EffectCall,
+            EffectFuture, Fence, IntentKey, InteractionReply, OperationId, RestartCount,
         };
         use sw_verb::Interactive;
 
@@ -712,8 +725,12 @@ mod tests {
             connected: Mutex<bool>,
             polls: Mutex<VecDeque<StoredProfileRow>>,
             poll_count: Mutex<usize>,
+            turned_off: bool,
         }
         impl VpnProfileStore for SeqStore {
+            fn was_turned_off(&self, _id: &str) -> bool {
+                self.turned_off
+            }
             fn list(&self) -> EffectFuture<'_, Result<Vec<StoredProfileRow>, String>> {
                 let row = self
                     .polls
@@ -785,11 +802,26 @@ mod tests {
             Result<Answer<crate::profile_store::ProfileStateResult>, VpnFailure>,
             usize,
         ) {
+            let (result, polls, _) = run_step_after(initial, polls, None, false).await;
+            (result, polls)
+        }
+
+        async fn run_step_after(
+            initial: StoredProfileRow,
+            polls: Vec<StoredProfileRow>,
+            latest: Option<&InteractionReply>,
+            turned_off: bool,
+        ) -> (
+            Result<Answer<crate::profile_store::ProfileStateResult>, VpnFailure>,
+            usize,
+            bool,
+        ) {
             let store = Arc::new(SeqStore {
                 initial,
                 connected: Mutex::new(false),
                 polls: Mutex::new(polls.into()),
                 poll_count: Mutex::new(0),
+                turned_off,
             });
             let family = Arc::new(Family {
                 reach: Reach {
@@ -834,10 +866,11 @@ mod tests {
             };
             let verb = ConnectProfile { family };
             let res = verb
-                .step(ProfileIdArguments { id: "work".into() }, call, None)
+                .step(ProfileIdArguments { id: "work".into() }, call, latest)
                 .await;
             let count = *store.poll_count.lock().expect("lock");
-            (res, count)
+            let started = *store.connected.lock().expect("lock");
+            (res, count, started)
         }
 
         // Transitions attaching -> attaching -> ready.
@@ -940,6 +973,25 @@ mod tests {
                 );
             }
             other => panic!("unexpected failure: {other:?}"),
+        }
+
+        // Turned off while it waited for a code: looking at it again must not start it again.
+        let unanswered = InteractionReply {
+            attempt: AttemptNo::FIRST,
+            request: None,
+            answered: false,
+            code: None,
+        };
+        for (turned_off, starts) in [(false, true), (true, false)] {
+            let (result, _, started) = run_step_after(
+                sample_connected_row(Some("ready"), None),
+                Vec::new(),
+                Some(&unanswered),
+                turned_off,
+            )
+            .await;
+            assert_eq!(started, starts, "turned off: {turned_off}");
+            assert_eq!(result.is_ok(), starts, "turned off: {turned_off}");
         }
     }
 }

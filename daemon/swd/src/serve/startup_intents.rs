@@ -430,6 +430,7 @@ mod tests {
             startup_intents,
             allowed_contexts,
             convergence,
+            vpn_keeper,
         } = compose(
             &extras,
             &clock,
@@ -517,6 +518,7 @@ mod tests {
                     startup_intents,
                     allowed_contexts,
                     convergence,
+                    vpn_keeper,
                 },
                 &extras,
                 &clock,

@@ -51,6 +51,10 @@ For OpenVPN or OpenConnect, choose how to answer a verification challenge.
 
 For a new 1Password link, choose the vault and login item that already generates the VPN code. Allowing automatic requests saves a binding in Secrets with policy `allow`. It remains there even if you leave setup before saving the VPN. Verify access, then save or connect. Verification returns a status without displaying the code. If automatic lookup fails during a connection, Somewhere asks for manual entry. A browser sign-in or private key passphrase still needs its own response.
 
+If you dismiss the 1Password prompt, connect again to be asked again, or type a code instead.
+
+When the VPN helper restarts, for example after an update, `swd` turns sharing back on and reconnects each VPN that was up, with a fresh code from the saved source. A VPN you turned off stays off. If the password manager refuses, `swd` does not ask again until you connect.
+
 ### Stop or retry a connection
 
 Cancel a pending connection in Desktop. While the CLI follows a connection, press Ctrl-C once to detach and again within two seconds to request cancellation. An established tunnel stays up until you disconnect it.

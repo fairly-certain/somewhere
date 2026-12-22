@@ -447,3 +447,75 @@ fn an_instances_placement_capacity_reaches_the_providers_view_and_the_plan() {
     assert_eq!(plan.status, 200, "{}", plan.text);
     assert_eq!(plan.json["selected"]["instance"], "local", "{}", plan.text);
 }
+
+/// Sharing a person left on comes back by itself after the VPN helper restarts, with no client
+/// connected. The daemon, not a call, has to run the keeper: it once was composed and never run.
+#[test]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "tests: the fake VPN helper is a thread on its own socket"
+)]
+fn the_daemon_restores_sharing_after_the_vpn_helper_restarts() {
+    use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+
+    let placement = if cfg!(target_os = "macos") {
+        "local-macos"
+    } else {
+        "local-linux"
+    };
+    let daemon = Daemon::start(Config::new(
+        "fleet: {local_name: gate}\nvpn: {placement: native}\n",
+    ));
+    let vpns = daemon.home.state.join("vpns");
+    std::fs::create_dir_all(&vpns).unwrap();
+    let state = json!({
+        "schema_version": 2, "placement": placement, "active_gateway_ip": "100.64.0.7",
+        "advertised_prefix": "198.18.0.0/20", "owned_domains": [], "ledger_seeded": true
+    });
+    std::fs::write(vpns.join("gateway.json"), state.to_string()).unwrap();
+
+    let socket = daemon.home.state.join("netd/control.sock");
+    std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+    let helper = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let (started, starts) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for stream in helper.incoming().map_while(Result::ok) {
+            let mut reader = BufReader::new(stream);
+            let (mut line, mut length) = (String::new(), 0);
+            let _ = reader.read_line(&mut line);
+            loop {
+                let mut header = String::new();
+                if reader.read_line(&mut header).unwrap_or(0) == 0 || header.trim().is_empty() {
+                    break;
+                }
+                if let Some(n) = header.to_lowercase().strip_prefix("content-length:") {
+                    length = n.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut body = vec![0; length];
+            let _ = reader.read_exact(&mut body);
+            let answer = if line.starts_with("POST /v1/gateway/start ") {
+                let _ = started.send(serde_json::from_slice::<Value>(&body).unwrap_or_default());
+                json!({"enabled": true, "tailnet_ip": "100.64.0.7"})
+            } else if line.starts_with("GET /v1/gateway ") {
+                json!({"enabled": false})
+            } else {
+                json!({
+                    "protocol": "sw.net.v1", "daemon_instance_id": "one", "seq": 1,
+                    "policy_rev": 1, "dns_revision": 1, "drivers": {}, "profiles": [],
+                    "challenges": [], "uplinks": [], "gateway": {}
+                })
+            };
+            let answer = answer.to_string();
+            let _ = write!(
+                reader.get_mut(),
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",
+                answer.len()
+            );
+        }
+    });
+    let request = starts
+        .recv_timeout(BOUND)
+        .expect("the daemon asks the helper to share again");
+    assert_eq!(request["synthetic_prefix"], "198.18.0.0/20", "{request}");
+}

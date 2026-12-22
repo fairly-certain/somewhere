@@ -221,6 +221,18 @@ impl HostVpnProfileStore {
         }
     }
 
+    /// The running engine's identity with what it says of each profile, or `None` while no engine
+    /// answers.
+    pub(crate) async fn live_snapshot(
+        &self,
+    ) -> Option<(String, BTreeMap<String, LiveProfileStatus>)> {
+        self.probe_running_backend()
+            .await?
+            .live_snapshot()
+            .await
+            .ok()
+    }
+
     /// Builds a strictly secret-free `sw.net.v1` profile upsert request paired with ephemeral
     /// in-memory connect secrets. Passwords, passphrases, WireGuard private/preshared keys, and
     /// inline OpenVPN secret blocks are placed exclusively in the returned secret map.

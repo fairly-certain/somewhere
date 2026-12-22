@@ -3,42 +3,79 @@
 //! waiting for a code that is sitting in their password manager.
 //!
 //! It only ever restores what a person already asked for: sharing they turned on, and a tunnel that
-//! was up. It never starts a VPN that was off, and it answers each code request at most once.
+//! was up. It never starts a VPN that was off, it answers each code request at most once, and a
+//! password manager that says no is not asked again until the person connects.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
 use jiff::{SignedDuration, Timestamp};
 use sw_compute::{Clock, SecretKind, SecretReader};
+use sw_core::Daemon;
 use sw_family_vpn::{
     BridgeSyncOptions, GatewayPlacement, LiveProfileStatus, ProfileConnectRequest,
     VpnGatewayController as _, VpnProfileStore as _,
 };
+use sw_kernel::Principal;
 
 use crate::vpn_gateway::HostVpnGatewayController;
 use crate::vpn_profiles::HostVpnProfileStore;
 
 const TICK: Duration = Duration::from_secs(5);
+/// While a tunnel is being brought back, so its code request is answered as soon as it is made.
+const BUSY_TICK: Duration = Duration::from_secs(1);
 const FIRST_RETRY: SignedDuration = SignedDuration::from_secs(15);
 const LAST_RETRY: SignedDuration = SignedDuration::from_mins(5);
 const CONTEXT: &str = "default";
 
+/// The keeper, which acts only once [`Keeper::run`] is spawned.
 #[derive(Debug)]
-struct Watch {
-    store: Arc<HostVpnProfileStore>,
-    gateway: Arc<HostVpnGatewayController>,
-    secrets: Option<Arc<dyn SecretReader>>,
-    clock: Arc<dyn Clock>,
+#[must_use = "nothing restores the VPN until the keeper runs"]
+pub(crate) struct Keeper {
+    pub(crate) store: Arc<HostVpnProfileStore>,
+    pub(crate) gateway: Arc<HostVpnGatewayController>,
+    pub(crate) secrets: Option<Arc<dyn SecretReader>>,
+    pub(crate) clock: Arc<dyn Clock>,
+}
+
+/// Spaces repeated tries further and further apart, without ever giving up.
+#[derive(Debug, Default)]
+struct Backoff(Option<(Timestamp, SignedDuration)>);
+
+impl Backoff {
+    fn is_due(&mut self, now: Timestamp) -> bool {
+        let wait = match self.0 {
+            Some((next, _)) if now < next => return false,
+            Some((_, wait)) => (wait + wait).min(LAST_RETRY),
+            None => FIRST_RETRY,
+        };
+        self.0 = Some((now + wait, wait));
+        true
+    }
 }
 
 #[derive(Debug, Default)]
 struct Memory {
+    /// The VPN engine last seen running. A new one has forgotten every tunnel.
+    engine: Option<String>,
+    /// What the engine last said of each profile, to notice a change nobody requested.
+    states: BTreeMap<String, String>,
     /// Profiles seen connected and not since stopped by a person or a failure.
     up: BTreeSet<String>,
+    /// Tunnels that were up in an engine that has since restarted, to start again.
+    lost: BTreeMap<String, Backoff>,
     /// Code requests already answered.
     answered: BTreeSet<String>,
-    sharing_retry: Option<(Timestamp, SignedDuration)>,
+    sharing_retry: Backoff,
+}
+
+/// What reading a dropped tunnel's one-time code came to.
+enum Code {
+    Fresh(String),
+    /// The current code was already sent, so the next one is needed.
+    NotYet,
+    Unreadable(String),
 }
 
 impl HostVpnGatewayController {
@@ -64,6 +101,30 @@ impl HostVpnGatewayController {
 }
 
 impl Memory {
+    /// Notes the running `engine` and what it says of each profile, and answers whether anything
+    /// changed since the last look.
+    fn observe(&mut self, engine: String, live: &BTreeMap<String, LiveProfileStatus>) -> bool {
+        let restarted = self.engine.as_ref().is_some_and(|known| *known != engine);
+        if restarted {
+            for id in &self.up {
+                self.lost.entry(id.clone()).or_default();
+            }
+        }
+        self.engine = Some(engine);
+        let states = live
+            .iter()
+            .map(|(id, live)| (id.clone(), live.state.clone()))
+            .collect();
+        let changed = restarted || self.states != states;
+        self.states = states;
+        changed
+    }
+
+    fn forget(&mut self, id: &str) {
+        self.up.remove(id);
+        self.lost.remove(id);
+    }
+
     /// Notes `live` and says whether it is a tunnel that dropped and now waits for a code nobody has
     /// answered. A profile that never came up is a person's own attempt, answered by theirs.
     fn owes_an_answer(&mut self, live: &LiveProfileStatus) -> bool {
@@ -84,109 +145,223 @@ impl Memory {
             }
         }
     }
-
-    /// Whether to try restoring sharing now, spacing repeated tries further and further apart.
-    fn sharing_is_due(&mut self, now: Timestamp) -> bool {
-        let wait = match self.sharing_retry {
-            Some((next, _)) if now < next => return false,
-            Some((_, wait)) => (wait + wait).min(LAST_RETRY),
-            None => FIRST_RETRY,
-        };
-        self.sharing_retry = Some((now + wait, wait));
-        true
-    }
 }
 
-/// Starts the keeper. It ends by itself once the daemon lets go of `store` or `gateway`.
-pub(crate) fn start(
-    store: &Arc<HostVpnProfileStore>,
-    gateway: &Arc<HostVpnGatewayController>,
-    secrets: Option<Arc<dyn SecretReader>>,
-    clock: Arc<dyn Clock>,
-) {
-    let Ok(handle) = tokio::runtime::Handle::try_current() else {
-        return;
-    };
-    let (store, gateway) = (Arc::downgrade(store), Arc::downgrade(gateway));
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "background keeper that ends when the daemon drops the VPN state it watches"
-    )]
-    handle.spawn(async move {
+impl Keeper {
+    /// Watches until the daemon's lifetime ends.
+    pub(crate) async fn run(self, daemon: Daemon) {
         let mut memory = Memory::default();
-        while let (Some(store), Some(gateway)) = (store.upgrade(), gateway.upgrade()) {
-            let watch = Watch {
-                store,
-                gateway,
-                secrets: secrets.clone(),
-                clock: clock.clone(),
+        loop {
+            if self.tick(&mut memory).await {
+                // The VPN View is otherwise read once a minute, long enough to show a tunnel as
+                // up after it dropped.
+                let by = Principal::Daemon(daemon.info().id);
+                if let Err(error) = daemon
+                    .refresh_view_if_stale(sw_family_vpn::VPN_VIEW, 0, 0, by)
+                    .await
+                {
+                    tracing::warn!(%error, "could not refresh the VPN status");
+                }
+            }
+            let pause = if memory.lost.is_empty() && !self.is_returning(&memory) {
+                TICK
+            } else {
+                BUSY_TICK
             };
-            watch.tick(&mut memory).await;
-            drop(watch);
             #[expect(
                 clippy::disallowed_methods,
                 reason = "the keeper watches for wakes and restarts on a real-time interval"
             )]
-            tokio::time::sleep(TICK).await;
+            tokio::time::sleep(pause).await;
         }
-    });
-}
-
-impl Watch {
-    async fn tick(&self, memory: &mut Memory) {
-        self.keep_tunnels(memory).await;
-        self.keep_sharing(memory).await;
     }
 
-    async fn keep_tunnels(&self, memory: &mut Memory) {
-        for (id, live) in self.store.fetch_live_statuses().await {
+    /// Whether a tunnel that was up is on its way back.
+    fn is_returning(&self, memory: &Memory) -> bool {
+        memory.up.iter().any(|id| {
+            memory
+                .states
+                .get(id)
+                .is_some_and(|state| matches!(state.as_str(), "connecting" | "needs_code"))
+        })
+    }
+
+    /// One look at the engine, answering whether what a person sees has changed.
+    async fn tick(&self, memory: &mut Memory) -> bool {
+        let tunnels = self.keep_tunnels(memory).await;
+        let sharing = self.keep_sharing(memory).await;
+        tunnels || sharing
+    }
+
+    async fn keep_tunnels(&self, memory: &mut Memory) -> bool {
+        // An engine that does not answer is on its way back or gone. Either way what was up stays
+        // remembered until one does.
+        let Some((engine, live)) = self.store.live_snapshot().await else {
+            return false;
+        };
+        let changed = memory.observe(engine, &live);
+        self.start_lost(memory, &live).await;
+        for (id, live) in live {
+            if memory.lost.contains_key(&id) {
+                continue;
+            }
+            if self.store.was_turned_off(&id) {
+                memory.forget(&id);
+                continue;
+            }
             if !memory.owes_an_answer(&live) || self.store.is_connecting(&id).await {
                 continue;
             }
-            let Some(code) = self.fresh_code(&id).await else {
+            self.answer(memory, &id, live.attempt_id).await;
+        }
+        changed
+    }
+
+    /// Starts each tunnel that was up when the engine restarted.
+    async fn start_lost(&self, memory: &mut Memory, live: &BTreeMap<String, LiveProfileStatus>) {
+        for id in memory.lost.keys().cloned().collect::<Vec<_>>() {
+            let Ok(profile) = self.store.poll_profile(&id).await else {
+                memory.forget(&id);
                 continue;
             };
-            memory.answered.insert(live.attempt_id.clone());
-            let answer = ProfileConnectRequest {
-                id: id.clone(),
-                attempt_id: Some(live.attempt_id),
-                code: Some(code),
-                password_override: None,
+            if self.store.was_turned_off(&id) {
+                memory.forget(&id);
+                continue;
+            }
+            let started = live.get(&id).is_some_and(|live| {
+                matches!(
+                    live.state.as_str(),
+                    "connected" | "connecting" | "needs_code"
+                )
+            });
+            if started || self.store.is_connecting(&id).await {
+                memory.lost.remove(&id);
+                continue;
+            }
+            if !memory
+                .lost
+                .get_mut(&id)
+                .is_some_and(|retry| retry.is_due(self.clock.now()))
+            {
+                continue;
+            }
+            let password_override = match profile.password_binding.as_deref() {
+                None => None,
+                Some(binding) => match self.read(binding, None).await {
+                    Ok(password) => Some(password),
+                    Err(error) => {
+                        tracing::warn!(profile = %id, %error, "could not read the password to restore a VPN");
+                        memory.forget(&id);
+                        continue;
+                    }
+                },
             };
-            match self.store.connect(answer).await {
-                Ok(_) => tracing::info!(profile = %id, "signed a dropped VPN back in"),
+            let request = ProfileConnectRequest {
+                id: id.clone(),
+                attempt_id: None,
+                code: None,
+                password_override,
+            };
+            match self.store.connect(request).await {
+                Ok(_) => {
+                    tracing::info!(profile = %id, "started a VPN again after the VPN helper restarted");
+                    memory.lost.remove(&id);
+                    memory.states.insert(id, "connecting".into());
+                }
                 Err(error) => {
-                    tracing::warn!(profile = %id, %error, "could not sign a dropped VPN back in");
+                    tracing::warn!(profile = %id, %error, "could not start a VPN again yet");
                 }
             }
         }
     }
 
-    /// The profile's current one-time code, unless there is none to read or it was already sent.
-    async fn fresh_code(&self, id: &str) -> Option<String> {
-        let binding = self.store.poll_profile(id).await.ok()?.otp_binding?;
-        let secret = self
-            .secrets
-            .as_ref()?
-            .resolve_binding(CONTEXT, &binding, Some(SecretKind::Otp))
-            .await
-            .ok()?;
-        let code = secret.bytes.as_str().ok()?.trim().to_owned();
-        (!code.is_empty() && !self.store.code_was_used(id, &code)).then_some(code)
+    /// Answers the code request `attempt` of a tunnel that dropped.
+    async fn answer(&self, memory: &mut Memory, id: &str, attempt: String) {
+        let code = match self.fresh_code(id).await {
+            Code::Fresh(code) => code,
+            Code::NotYet => return,
+            Code::Unreadable(error) => {
+                // Asking again would put the same prompt in front of someone who dismissed it.
+                tracing::warn!(profile = %id, %error, "a dropped VPN waits for a person to connect it");
+                memory.forget(id);
+                return;
+            }
+        };
+        memory.answered.insert(attempt.clone());
+        let answer = ProfileConnectRequest {
+            id: id.to_owned(),
+            attempt_id: Some(attempt),
+            code: Some(code),
+            password_override: None,
+        };
+        match self.store.connect(answer).await {
+            Ok(_) => tracing::info!(profile = %id, "signed a dropped VPN back in"),
+            Err(error) => {
+                tracing::warn!(profile = %id, %error, "could not sign a dropped VPN back in");
+            }
+        }
     }
 
-    async fn keep_sharing(&self, memory: &mut Memory) {
-        let Some((placement, synthetic_prefix)) = self.gateway.stopped_local_sharing().await else {
-            memory.sharing_retry = None;
-            return;
+    async fn fresh_code(&self, id: &str) -> Code {
+        let binding = match self.store.poll_profile(id).await {
+            Ok(profile) => profile.otp_binding,
+            Err(error) => return Code::Unreadable(error),
         };
-        if !memory.sharing_is_due(self.clock.now()) {
-            return;
+        let Some(binding) = binding else {
+            return Code::Unreadable("no saved code source".into());
+        };
+        match self.read(&binding, Some(SecretKind::Otp)).await {
+            Ok(code) if self.store.code_was_used(id, &code) => Code::NotYet,
+            Ok(code) => Code::Fresh(code),
+            Err(error) => Code::Unreadable(error),
+        }
+    }
+
+    /// The secret `binding` names, without its line ending.
+    async fn read(&self, binding: &str, kind: Option<SecretKind>) -> Result<String, String> {
+        let secrets = self
+            .secrets
+            .as_ref()
+            .ok_or("no password manager is connected")?;
+        let secret = secrets
+            .resolve_binding(CONTEXT, binding, kind)
+            .await
+            .map_err(|error| format!("'{binding}' could not be read: {error}"))?;
+        let text = secret
+            .bytes
+            .as_str()
+            .map_err(|_| format!("'{binding}' is not text"))?;
+        let text = match kind {
+            Some(SecretKind::Otp) => text.trim(),
+            _ => text.trim_end_matches(['\r', '\n']),
+        };
+        if text.is_empty() {
+            return Err(format!("'{binding}' is empty"));
+        }
+        Ok(text.to_owned())
+    }
+
+    async fn keep_sharing(&self, memory: &mut Memory) -> bool {
+        let Some((placement, synthetic_prefix)) = self.gateway.stopped_local_sharing().await else {
+            memory.sharing_retry = Backoff::default();
+            return false;
+        };
+        if !memory.sharing_retry.is_due(self.clock.now()) {
+            return false;
         }
         match self.restore_sharing(placement, synthetic_prefix).await {
-            Ok(true) => tracing::info!("restored VPN sharing after the VPN helper restarted"),
-            Ok(false) => {}
-            Err(error) => tracing::warn!(%error, "could not restore VPN sharing yet"),
+            Ok(true) => {
+                tracing::info!("restored VPN sharing after the VPN helper restarted");
+                true
+            }
+            Ok(false) => {
+                tracing::warn!("the VPN helper took the request to share but is not sharing yet");
+                false
+            }
+            Err(error) => {
+                tracing::warn!(%error, "could not restore VPN sharing yet");
+                false
+            }
         }
     }
 
@@ -222,6 +397,17 @@ impl Watch {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use serde_json::{Value, json};
+    use sw_compute::{
+        HttpRequest, HttpResponse, ProcessError, ProcessOutput, ProcessRequest, ProcessRunner,
+        UnixHttp,
+    };
+    use sw_family_vpn::{NetdClient, ProfileUpsertRequest, VpnDriver};
+    use sw_kernel::EffectFuture;
+
     use super::*;
 
     fn live(state: &str, attempt: &str) -> LiveProfileStatus {
@@ -267,15 +453,333 @@ mod tests {
     }
 
     #[test]
-    fn restoring_sharing_backs_off_but_never_stops() {
-        let mut memory = Memory::default();
+    fn restoring_backs_off_but_never_stops() {
+        let mut retry = Backoff::default();
         let start: Timestamp = "2026-12-22T12:00:00Z".parse().unwrap();
         let mut tries = Vec::new();
         for second in 0..1200 {
-            if memory.sharing_is_due(start + SignedDuration::from_secs(second)) {
+            if retry.is_due(start + SignedDuration::from_secs(second)) {
                 tries.push(second);
             }
         }
         assert_eq!(tries, [0, 15, 45, 105, 225, 465, 765, 1065]);
+    }
+
+    /// The VPN engine as the store reaches it, with one OpenVPN profile that wants a code.
+    #[derive(Debug, Default)]
+    struct Engine(Mutex<EngineState>);
+
+    #[derive(Debug, Default)]
+    struct EngineState {
+        instance: u32,
+        state: String,
+        attempt: u32,
+        profile: Option<Value>,
+        codes: Vec<String>,
+    }
+
+    impl Engine {
+        fn restart(&self) {
+            let mut st = self.0.lock().unwrap();
+            st.instance += 1;
+            st.profile = None;
+        }
+        fn state(&self) -> String {
+            let st = self.0.lock().unwrap();
+            st.profile
+                .as_ref()
+                .map_or_else(|| "absent".into(), |_| st.state.clone())
+        }
+        fn codes(&self) -> Vec<String> {
+            self.0.lock().unwrap().codes.clone()
+        }
+    }
+
+    impl UnixHttp for Engine {
+        fn request(
+            &self,
+            req: HttpRequest,
+        ) -> EffectFuture<'_, Result<HttpResponse, ProcessError>> {
+            let mut st = self.0.lock().unwrap();
+            let body: Value =
+                serde_json::from_slice(&req.body.unwrap_or_default()).unwrap_or_default();
+            let instance = format!("engine-{}", st.instance);
+            let attempt = format!("attempt-{}", st.attempt);
+            let status = |st: &EngineState| {
+                let mut row = st.profile.clone().unwrap_or_default();
+                row["state"] = json!(st.state);
+                row["attempt_id"] = json!(format!("attempt-{}", st.attempt));
+                row
+            };
+            let answer = match (req.method.as_str(), req.path.as_str()) {
+                ("GET", "/v1/hello") => json!({
+                    "protocol": sw_family_vpn::NETD_PROTOCOL, "daemon_instance_id": instance,
+                    "seq": 1, "policy_rev": 1, "drivers": {}
+                }),
+                ("GET", "/v1/status" | "/v1/challenges") => {
+                    let mut challenges = Vec::new();
+                    if st.profile.is_some() && st.state == "needs_auth" {
+                        challenges.push(json!({
+                            "id": "ask", "daemon_instance_id": instance, "profile_id": "work",
+                            "attempt_id": attempt, "responder_uid": 1000, "kind": "totp",
+                            "prompt": "Enter code"
+                        }));
+                    }
+                    let profiles: Vec<_> = st.profile.iter().map(|_| status(&st)).collect();
+                    json!({
+                        "daemon_instance_id": instance, "seq": 1, "policy_rev": 1,
+                        "dns_revision": 1, "uplinks": [], "gateway": {},
+                        "profiles": profiles, "challenges": challenges,
+                    })
+                }
+                ("PUT", "/v1/profiles/work") => {
+                    let mut meta = body;
+                    meta["revision"] = json!(1);
+                    st.profile = Some(json!({"meta": meta, "stats": {}}));
+                    st.state = "disconnected".into();
+                    status(&st)
+                }
+                ("POST", "/v1/profiles/work/connect") => {
+                    st.attempt += 1;
+                    st.state = "needs_auth".into();
+                    json!({"event": {"attempt_id": format!("attempt-{}", st.attempt)}, "profile": status(&st)})
+                }
+                ("POST", "/v1/profiles/work/disconnect") => {
+                    st.state = "disconnected".into();
+                    json!({"profile": status(&st)})
+                }
+                ("POST", "/v1/challenges/ask/supply") => {
+                    let sent = body["secrets"]["otp"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned();
+                    st.codes.push(sent);
+                    st.state = "connected".into();
+                    json!({"ok": true})
+                }
+                _ => {
+                    return Box::pin(async {
+                        Ok(HttpResponse {
+                            status: 404,
+                            body: Vec::new(),
+                            headers: Vec::new(),
+                        })
+                    });
+                }
+            };
+            let body = serde_json::to_vec(&answer).unwrap();
+            Box::pin(async move {
+                Ok(HttpResponse {
+                    status: 200,
+                    body,
+                    headers: Vec::new(),
+                })
+            })
+        }
+    }
+
+    #[derive(Debug)]
+    struct Codes {
+        code: Mutex<Option<&'static str>>,
+        asked: AtomicUsize,
+    }
+
+    impl SecretReader for Codes {
+        fn secret<'a>(&'a self, _name: &'a str) -> EffectFuture<'a, Result<Vec<u8>, ProcessError>> {
+            self.asked.fetch_add(1, Ordering::SeqCst);
+            let code = *self.code.lock().unwrap();
+            Box::pin(async move {
+                code.map(|c| c.as_bytes().to_vec())
+                    .ok_or_else(|| ProcessError::Timeout {
+                        program: "op".into(),
+                        timeout: SignedDuration::from_secs(1),
+                    })
+            })
+        }
+    }
+
+    #[derive(Debug)]
+    struct NoProcesses;
+    impl ProcessRunner for NoProcesses {
+        fn run(
+            &self,
+            req: ProcessRequest,
+        ) -> EffectFuture<'_, Result<ProcessOutput, ProcessError>> {
+            Box::pin(async move {
+                Err(ProcessError::Timeout {
+                    program: req.program.display().to_string(),
+                    timeout: req.timeout,
+                })
+            })
+        }
+    }
+
+    #[derive(Debug)]
+    struct StepClock(Mutex<Timestamp>);
+    impl Clock for StepClock {
+        fn now(&self) -> Timestamp {
+            *self.0.lock().unwrap()
+        }
+        fn sleep(&self, d: SignedDuration) -> EffectFuture<'_, ()> {
+            *self.0.lock().unwrap() += d;
+            Box::pin(async {})
+        }
+    }
+
+    struct Bench {
+        _home: tempfile::TempDir,
+        engine: Arc<Engine>,
+        codes: Arc<Codes>,
+        clock: Arc<StepClock>,
+        keeper: Keeper,
+        memory: Memory,
+    }
+
+    impl Bench {
+        /// A profile whose code comes from a password manager, connected with `111111`.
+        async fn connected() -> Self {
+            let home = tempfile::tempdir().unwrap();
+            let clock = Arc::new(StepClock(Mutex::new(
+                "2026-12-22T12:00:00Z".parse().unwrap(),
+            )));
+            let engine = Arc::new(Engine::default());
+            let mut store = HostVpnProfileStore::new(home.path(), clock.clone(), Vec::new());
+            store.netd_client = NetdClient::new(home.path().join("netd.sock"), engine.clone());
+            let store = Arc::new(store);
+            let profile = ProfileUpsertRequest {
+                id: "work".into(),
+                driver: Some(VpnDriver::OpenVpn),
+                config_content: Some("client\nproto udp\nremote vpn.corp.example 1194\n".into()),
+                username: Some("alice".into()),
+                password: Some("secret".into()),
+                otp_binding: Some("work-otp".into()),
+                make_default: true,
+                config_file: None,
+                target: None,
+                protocol: None,
+                routing_mode: None,
+                passphrase: None,
+                clear_credentials: false,
+                mfa_mode: None,
+                clear_otp_binding: false,
+                password_binding: None,
+                clear_password_binding: false,
+                domains: None,
+                routes: None,
+                dns: None,
+                synthetic_prefix: None,
+                socks_listen: None,
+                http_listen: None,
+                mtu: None,
+                priority: None,
+                enabled: None,
+            };
+            store.upsert(profile).await.unwrap();
+            let gateway = Arc::new(HostVpnGatewayController::new(
+                home.path(),
+                Arc::new(NoProcesses),
+                clock.clone(),
+                store.clone(),
+            ));
+            let codes = Arc::new(Codes {
+                code: Mutex::new(Some("111111")),
+                asked: AtomicUsize::new(0),
+            });
+            let mut bench = Self {
+                _home: home,
+                engine,
+                codes: codes.clone(),
+                clock: clock.clone(),
+                keeper: Keeper {
+                    store,
+                    gateway,
+                    secrets: Some(codes),
+                    clock,
+                },
+                memory: Memory::default(),
+            };
+            bench.connect(None).await;
+            let attempt = bench
+                .keeper
+                .store
+                .live_profile("work")
+                .await
+                .unwrap()
+                .attempt_id;
+            bench.connect(Some(("111111", attempt))).await;
+            bench.tick().await;
+            assert_eq!(bench.engine.state(), "connected");
+            bench
+        }
+
+        async fn connect(&self, code: Option<(&str, String)>) {
+            let (code, attempt_id) = code.map(|(c, a)| (c.to_owned(), a)).unzip();
+            let request = ProfileConnectRequest {
+                id: "work".into(),
+                attempt_id,
+                code,
+                password_override: None,
+            };
+            self.keeper.store.connect(request).await.unwrap();
+        }
+
+        async fn tick(&mut self) -> bool {
+            *self.clock.0.lock().unwrap() += SignedDuration::from_secs(5);
+            self.keeper.tick(&mut self.memory).await
+        }
+    }
+
+    #[tokio::test]
+    async fn a_tunnel_lost_to_a_helper_restart_comes_back_with_a_code_it_has_not_sent() {
+        let mut bench = Bench::connected().await;
+        assert!(
+            !bench.tick().await,
+            "nothing changed, so nothing is refreshed"
+        );
+        bench.engine.restart();
+        assert!(bench.tick().await, "the drop shows at once");
+        assert_eq!(bench.engine.state(), "needs_auth", "it was started again");
+        assert!(bench.keeper.is_returning(&bench.memory));
+        bench.tick().await;
+        assert_eq!(
+            bench.engine.codes(),
+            ["111111"],
+            "the same code is refused twice"
+        );
+        *bench.codes.code.lock().unwrap() = Some("222222");
+        bench.tick().await;
+        assert_eq!(bench.engine.codes(), ["111111", "222222"]);
+        assert!(bench.tick().await, "so does the return");
+        assert_eq!(bench.engine.state(), "connected");
+        assert!(!bench.keeper.is_returning(&bench.memory));
+    }
+
+    #[tokio::test]
+    async fn a_tunnel_a_person_turned_off_stays_off_when_the_helper_restarts() {
+        let mut bench = Bench::connected().await;
+        // Off, then a restart before the keeper next looks.
+        bench.keeper.store.disconnect("work").await.unwrap();
+        bench.engine.restart();
+        for _ in 0..3 {
+            bench.tick().await;
+        }
+        assert_eq!(bench.engine.state(), "absent");
+        assert_eq!(bench.codes.asked.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn a_password_manager_that_says_no_is_asked_once() {
+        let mut bench = Bench::connected().await;
+        *bench.codes.code.lock().unwrap() = None;
+        bench.engine.restart();
+        for _ in 0..5 {
+            bench.tick().await;
+        }
+        assert_eq!(bench.codes.asked.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            bench.engine.state(),
+            "needs_auth",
+            "a person can still answer"
+        );
     }
 }

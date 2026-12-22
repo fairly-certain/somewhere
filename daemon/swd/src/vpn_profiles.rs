@@ -580,6 +580,14 @@ impl VpnProfileStore for HostVpnProfileStore {
         self.progress.note(id, phase, self.clock.now());
     }
 
+    fn note_wanted(&self, id: &str) {
+        self.progress.note_turned_off(id, false);
+    }
+
+    fn was_turned_off(&self, id: &str) -> bool {
+        self.progress.was_turned_off(id)
+    }
+
     fn code_was_used(&self, id: &str, code: &str) -> bool {
         self.progress.was_used(id, code, self.clock.now())
     }
@@ -599,6 +607,8 @@ impl VpnProfileStore for HostVpnProfileStore {
             let stored = self
                 .find_profile(&cfg, &id)
                 .ok_or_else(|| format!("unknown VPN profile {id:?}"))?;
+            // Noted first, so nothing that keeps tunnels up starts it again as it stops.
+            self.progress.note_turned_off(&id, true);
             self.disconnect_via_backend(&id).await?;
             let rows = self.list_rows(&cfg).await;
             let row = rows

@@ -568,6 +568,14 @@ pub trait VpnProfileStore: 'static + Send + Sync + fmt::Debug {
     /// watching the profile sees it before the VPN engine has anything to report.
     fn note_phase(&self, _id: &str, _phase: Option<&'static str>) {}
 
+    /// Notes that a person asked for `id` to connect, which ends an earlier wish to have it off.
+    fn note_wanted(&self, _id: &str) {}
+
+    /// Whether a person turned `id` off since they last asked for it to connect.
+    fn was_turned_off(&self, _id: &str) -> bool {
+        false
+    }
+
     /// Whether `code` was already sent for `id` recently. A one-time code works once, and servers
     /// answer a repeat exactly as they answer a wrong password.
     fn code_was_used(&self, _id: &str, _code: &str) -> bool {

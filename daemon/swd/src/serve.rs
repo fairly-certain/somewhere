@@ -246,6 +246,8 @@ pub struct Composed {
     pub allowed_contexts: sw_transport::AllowedContexts,
     /// The convergence hooks, whose deferred targets the lifetime replays on reconnect.
     pub convergence: crate::updates::ConvergenceHooks,
+    /// Restores the VPN and sharing a person left on, run by the lifetime.
+    vpn_keeper: Option<crate::vpn_keeper::Keeper>,
 }
 
 /// Composes `forged` without joining a tailnet (for offline/integration tests).
@@ -517,7 +519,7 @@ fn compose(
     )
     .map_err(composition_error)?;
     // After the machines family, which folds the readiness View the vpn checklist updates.
-    if extras.vpn_family() {
+    let vpn_keeper = if extras.vpn_family() {
         crate::vpn::register(
             &mut composer,
             config,
@@ -528,8 +530,10 @@ fn compose(
             Some(scoped_secrets.clone()),
             Some(bundle_setup.roles.clone()),
             |c| extras.follow_vpn(c),
-        )?;
-    }
+        )?
+    } else {
+        None
+    };
     crate::pipelines::register(
         &mut composer,
         config,
@@ -667,6 +671,7 @@ fn compose(
         startup_intents: startup_intents::snapshot(startup_intents_slot.get().cloned())?,
         allowed_contexts,
         convergence,
+        vpn_keeper,
     })
 }
 
@@ -774,6 +779,7 @@ pub fn run(flags: &Flags, extras: &dyn Extras) -> Result<Exit, SwdError> {
         startup_intents,
         allowed_contexts,
         convergence,
+        vpn_keeper,
     } = compose(extras, &clock, &config, &paths, running, tailnet)?;
     // A daemon that runs bundles pins the built-in bundle's Generation on every Operation
     // of a registered capability; one that runs none keeps its tuple as it was.
@@ -853,6 +859,7 @@ pub fn run(flags: &Flags, extras: &dyn Extras) -> Result<Exit, SwdError> {
             startup_intents,
             allowed_contexts,
             convergence,
+            vpn_keeper,
         },
         extras,
         &clock,
@@ -907,6 +914,7 @@ struct Serving {
     startup_intents: Option<startup_intents::StartupIntents>,
     allowed_contexts: sw_transport::AllowedContexts,
     convergence: crate::updates::ConvergenceHooks,
+    vpn_keeper: Option<crate::vpn_keeper::Keeper>,
 }
 
 /// The federation and, under `--tailnet`, the connections its listener accepts.
@@ -1024,6 +1032,9 @@ async fn lifetime(
         daemon.clone(),
         clock.clone(),
     ));
+    if let Some(keeper) = serving.vpn_keeper {
+        background.spawn(keeper.run(daemon.clone()));
+    }
     bundles::restore_and_start(&daemon, reads.extensions).await;
     startup_intents::spawn(&mut background, serving.startup_intents, &daemon, recovery);
     // The web proxy serves until the driver exits, its tasks owned by this future.
