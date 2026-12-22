@@ -29,9 +29,14 @@ type renewingCodeDaemon struct {
 	renewOn  int      // renew once as this attempt's answer arrives; 0 never does
 	answered []string // attempt=code of every answer, in order
 	settled  bool
+	events   []string // the cancellation and the new connect, in order
+	fresh    bool     // a new connect replaced the one that waited, and read its own code
 }
 
-const renewingOp = "op_01J00000000000000000000009"
+const (
+	renewingOp = "op_01J00000000000000000000009"
+	freshOp    = "op_01J0000000000000000000000A"
+)
 
 func (d *renewingCodeDaemon) interaction(attempt int) map[string]any {
 	return map[string]any{
@@ -42,6 +47,9 @@ func (d *renewingCodeDaemon) interaction(attempt int) map[string]any {
 
 func (d *renewingCodeDaemon) operation() map[string]any {
 	op := map[string]any{"id": renewingOp, "capability": capability.VpnProfileConnectV1, "state": "waiting"}
+	if d.fresh {
+		op["id"] = freshOp
+	}
 	if d.settled {
 		op["state"] = "succeeded"
 		op["result"] = map[string]any{"summary": "connected", "profile": map[string]any{"id": "work", "driver": "openvpn", "state": "connected"}}
@@ -62,7 +70,7 @@ func (d *renewingCodeDaemon) start(t *testing.T) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	schema := map[string]any{"type": "object"}
+	schema := map[string]any{"type": "object", "properties": map[string]any{"id": map[string]any{"type": "string"}}}
 	digest, err := kernel.DigestOf(schema)
 	if err != nil {
 		t.Fatal(err)
@@ -85,6 +93,7 @@ func (d *renewingCodeDaemon) start(t *testing.T) string {
 		return []map[string]any{
 			{"capability": capability.VpnProfileConnectV1, "schema_in": digest},
 			{"capability": answerCapability, "schema_in": digest},
+			{"capability": kernel.CapabilityCancel, "schema_in": digest},
 		}
 	}))
 	mux.HandleFunc("GET /v1/schemas/{digest}", func(w http.ResponseWriter, _ *http.Request) {
@@ -142,6 +151,11 @@ func (d *renewingCodeDaemon) start(t *testing.T) string {
 		}
 		d.mu.Lock()
 		defer d.mu.Unlock()
+		if in.Capability == kernel.CapabilityCancel {
+			d.events = append(d.events, "cancel "+r.PathValue("id"))
+			reply(w, http.StatusAccepted, d.operation())
+			return
+		}
 		d.answered = append(d.answered, fmt.Sprintf("%s=%v", in.Key, in.Arguments["code"]))
 		if d.renewOn == d.attempts {
 			d.attempts++
@@ -154,6 +168,13 @@ func (d *renewingCodeDaemon) start(t *testing.T) string {
 			return
 		}
 		d.settled = true
+		reply(w, http.StatusAccepted, d.operation())
+	})
+	mux.HandleFunc("POST /v1/intents", func(w http.ResponseWriter, _ *http.Request) {
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		d.events = append(d.events, "connect")
+		d.fresh, d.settled = true, true
 		reply(w, http.StatusAccepted, d.operation())
 	})
 	srv := &http.Server{ReadHeaderTimeout: 5 * time.Second, Handler: mux}
@@ -197,5 +218,24 @@ func TestVPNConnectAnswersTheNewestCodeRequest(t *testing.T) {
 				t.Fatalf("the prompt was not the newest request's: %s", stderr.String())
 			}
 		})
+	}
+}
+
+// Someone dismissed the password manager's prompt, then ran connect again. sw went back to the
+// request that was waiting for a typed code, so the prompt could not come back for five minutes.
+func TestVPNConnectWithoutACodeStartsAfresh(t *testing.T) {
+	daemon := &renewingCodeDaemon{attempts: 1}
+	var stdout, stderr bytes.Buffer
+	root := NewRootCommand(Dependencies{DaemonSocket: daemon.start(t), IntentDir: t.TempDir(), Out: &stdout, ErrOut: &stderr})
+	root.SetArgs([]string{"vpn", "connect", "work"})
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	if err := root.ExecuteContext(ctx); err != nil {
+		t.Fatalf("connect: %v\n%s%s", err, stdout.String(), stderr.String())
+	}
+	daemon.mu.Lock()
+	defer daemon.mu.Unlock()
+	if want := []string{"cancel " + renewingOp, "connect"}; !slices.Equal(daemon.events, want) {
+		t.Fatalf("got %v, want %v", daemon.events, want)
 	}
 }

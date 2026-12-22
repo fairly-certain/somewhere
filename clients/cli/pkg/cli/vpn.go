@@ -363,9 +363,18 @@ func (v *vpnOptions) connectProfileThroughDaemon(cmd *cobra.Command, daemon daem
 		return vpnProfileRow{}, refusedAt(err)
 	}
 	var id string
-	if row, found, err := client.pendingAsk(ctx, capability.VpnProfileConnectV1); err != nil {
+	row, found, err := client.pendingAsk(ctx, capability.VpnProfileConnectV1)
+	if err != nil {
 		return vpnProfileRow{}, refusedAt(err)
-	} else if found && (profileID == "" || (row.Interaction != nil && row.Interaction.Subject == "vpn:"+profileID)) {
+	}
+	joins := found && (profileID == "" || (row.Interaction != nil && row.Interaction.Subject == "vpn:"+profileID))
+	if joins && profileID != "" && source == (codeSource{}) {
+		// A connect left waiting for a code has already given up on the password manager.
+		// Someone who asks again without a code in hand wants it asked again.
+		cancelBestEffort(access, row.Operation)
+		joins = false
+	}
+	if joins {
 		id = row.Operation
 	} else {
 		key, err := newIntentKey()
