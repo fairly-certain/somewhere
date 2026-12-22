@@ -253,6 +253,7 @@ mod tests {
             "/v1/devices/seat/list",
             "/v1/devices/seat/grant",
             "/v1/devices/seat/pair",
+            "/v1/devices/seat/access-request/dismiss",
             "/v1/host/tailscale/status",
             "/v1/client-devices",
             "/v1/client-devices/enroll",
@@ -271,6 +272,7 @@ mod tests {
             "/v1/devices/screen/stop",
             "/v1/devices/seat/lockdown",
             "/v1/devices/seat/redeem",
+            "/v1/devices/seat/access-request",
             "/v1/devicesx/share",
         ] {
             assert!(!local_only(path), "{path}");

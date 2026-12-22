@@ -423,6 +423,28 @@ pub struct SeatLockdownRequest {
     pub signature_b64: Option<String>,
 }
 
+/// `POST /v1/devices/seat/access-request`: asks a federated peer to record a pending
+/// seat access request for a controller device (the peer's owner still approves locally).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SeatAccessRequestSubmit {
+    #[serde(alias = "target_daemon")]
+    pub peer: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub controller_key_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub controller_spki_b64: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+/// `POST /v1/devices/seat/access-request/dismiss`: dismisses a pending local access request.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SeatAccessRequestDismiss {
+    pub controller_key_id: String,
+}
+
 /// One `/v1/devices/seat/*` operation the composition root's [`crate::DeviceSeats`] serves.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SeatAdminOp {
@@ -436,6 +458,12 @@ pub enum SeatAdminOp {
         controller_key_id: Option<String>,
     },
     Redeem(SeatRedeemRequest),
+    /// `caller_device_key` is set when an enrolled remote client invoked the route.
+    AccessRequest {
+        req: SeatAccessRequestSubmit,
+        caller_device_key: Option<String>,
+    },
+    DismissAccessRequest(SeatAccessRequestDismiss),
 }
 
 #[cfg(test)]
@@ -616,6 +644,31 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(redeem.controller_key_id.as_deref(), Some("p256:00"));
+        let access_req: SeatAccessRequestSubmit = serde_json::from_value(serde_json::json!({
+            "target_daemon": "dmn_peer",
+            "controller_key_id": "p256:00",
+        }))
+        .unwrap();
+        assert_eq!(access_req.peer, "dmn_peer");
+        assert_eq!(access_req.controller_key_id.as_deref(), Some("p256:00"));
+        assert!(access_req.controller_spki_b64.is_none());
+        assert!(
+            serde_json::from_value::<SeatAccessRequestSubmit>(serde_json::json!({
+                "peer": "dmn_peer",
+                "extra": true,
+            }))
+            .is_err()
+        );
+        let dismiss: SeatAccessRequestDismiss =
+            serde_json::from_value(serde_json::json!({ "controller_key_id": "p256:00" })).unwrap();
+        assert_eq!(dismiss.controller_key_id, "p256:00");
+        assert!(
+            serde_json::from_value::<SeatAccessRequestDismiss>(serde_json::json!({
+                "controller_key_id": "p256:00",
+                "extra": 1,
+            }))
+            .is_err()
+        );
     }
 
     #[test]

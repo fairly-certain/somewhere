@@ -192,6 +192,9 @@ fn answer_for(method: &str, target: &str, body: &Value) -> Value {
         ("GET", "/v1/devices/seats") => {
             json!({ "local": { "daemon": "dmn_host", "is_self": true }, "peers": [] })
         }
+        ("GET", "/v1/devices/seats?refresh=1") => {
+            json!({ "local": { "daemon": "dmn_host", "is_self": true }, "peers": [], "refreshed": true })
+        }
         ("POST", "/v1/devices/seat/redeem") => {
             let req: SeatPairRedeemRequest = serde_json::from_value(body.clone()).unwrap();
             match req.verify() {
@@ -285,6 +288,8 @@ fn pair_uri_redeem_then_signed_screen_start_and_lockdown_over_tailnet_binding() 
 
     let seats: Value = serde_json::from_str(&c.list_seats_json().unwrap()).unwrap();
     assert_eq!(seats["local"]["daemon"], json!("dmn_host"));
+    let refreshed: Value = serde_json::from_str(&c.list_seats_refresh_json().unwrap()).unwrap();
+    assert_eq!(refreshed["refreshed"], json!(true));
 
     let viewer = json!({
         "vo_endpoint_id": "vo-endpoint",
@@ -341,6 +346,7 @@ fn pair_uri_redeem_then_signed_screen_start_and_lockdown_over_tailnet_binding() 
         [
             "POST /v1/devices/seat/redeem",
             "GET /v1/devices/seats",
+            "GET /v1/devices/seats?refresh=1",
             "POST /v1/devices/screen/start",
             "POST /v1/devices/seat/lockdown",
             "POST /v1/devices/screen/stop",

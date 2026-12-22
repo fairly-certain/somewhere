@@ -30,15 +30,19 @@ use crate::errors;
 use crate::guard::{API_HEADER, Caller, reason};
 use crate::seat_crypto::{self, ControllerKey, MAX_SIGNED_TIMESTAMP_AGE_S};
 use crate::seat_wire::{
-    SeatAdminOp, SeatGrantRequest, SeatLockdownRequest, SeatPairRequest, SeatRedeemRequest,
-    SeatRevokeRequest,
+    SeatAccessRequestDismiss, SeatAccessRequestSubmit, SeatAdminOp, SeatGrantRequest,
+    SeatLockdownRequest, SeatPairRequest, SeatRedeemRequest, SeatRevokeRequest,
 };
 use crate::server::Transport;
 
 /// The seat admin path the tailnet and `iroh` carriers serve before enrolment.
 pub const SEAT_REDEEM_PATH: &str = "/v1/devices/seat/redeem";
-/// The one seat admin path an enrolled remote controller may reach besides redeem.
+/// Seat admin path an enrolled remote controller may reach to engage lockdown.
 pub const SEAT_LOCKDOWN_PATH: &str = "/v1/devices/seat/lockdown";
+/// Seat admin path an enrolled remote controller or local socket may reach to request peer access.
+pub const SEAT_ACCESS_REQUEST_PATH: &str = "/v1/devices/seat/access-request";
+/// Local-socket-only path to dismiss a pending seat access request.
+pub const SEAT_ACCESS_REQUEST_DISMISS_PATH: &str = "/v1/devices/seat/access-request/dismiss";
 const MAX_REDEEM_BODY: usize = 16 << 10;
 
 #[derive(Debug)]
@@ -219,6 +223,44 @@ async fn post_redeem(
     }
 }
 
+async fn post_access_request(
+    State(r): State<Arc<SeatRoutes>>,
+    Extension(caller): Extension<Caller>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Some(resp) = refuse_if_delegated(&headers) {
+        return resp;
+    }
+    let req = match serde_json::from_slice::<SeatAccessRequestSubmit>(&body) {
+        Ok(req) => req,
+        Err(e) => return bad_request(format!("invalid seat access request: {e}")),
+    };
+    let caller_device_key = caller.remote_client().map(|rc| rc.device_key.clone());
+    run(
+        &r,
+        SeatAdminOp::AccessRequest {
+            req,
+            caller_device_key,
+        },
+    )
+    .await
+}
+
+async fn post_dismiss_access_request(
+    State(r): State<Arc<SeatRoutes>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Some(resp) = refuse_if_delegated(&headers) {
+        return resp;
+    }
+    match serde_json::from_slice::<SeatAccessRequestDismiss>(&body) {
+        Ok(req) => run(&r, SeatAdminOp::DismissAccessRequest(req)).await,
+        Err(e) => bad_request(format!("invalid seat access request dismiss: {e}")),
+    }
+}
+
 /// `X-Sw-API: 1` and no `Origin`, as the enrolment guard asks of every remote request.
 async fn api_marked(request: Request, next: Next) -> Response {
     let headers = request.headers();
@@ -246,6 +288,10 @@ pub(crate) fn router(daemon: Daemon, device_seats: Option<Arc<dyn DeviceSeats>>)
         .route("/v1/devices/seat/grant", post(post_grant))
         .route("/v1/devices/seat/revoke", post(post_revoke))
         .route("/v1/devices/seat/pair", post(post_pair))
+        .route(
+            SEAT_ACCESS_REQUEST_DISMISS_PATH,
+            post(post_dismiss_access_request),
+        )
         .with_state(routes.clone())
         .route_layer(axum::middleware::from_fn(
             crate::client_devices::refuse_remote_clients,
@@ -253,6 +299,7 @@ pub(crate) fn router(daemon: Daemon, device_seats: Option<Arc<dyn DeviceSeats>>)
     Router::new()
         .route(SEAT_LOCKDOWN_PATH, post(post_lockdown))
         .route(SEAT_REDEEM_PATH, post(post_redeem))
+        .route(SEAT_ACCESS_REQUEST_PATH, post(post_access_request))
         .with_state(routes)
         .merge(local_only)
 }

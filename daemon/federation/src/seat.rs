@@ -14,6 +14,7 @@
 //! - `POST /v1/peers/seat/screen/replace`: replaces the transport pair of an active hosted
 //!   screen session the caller owns (D-022, `seat/replace.rs`).
 
+mod access_request;
 mod replace;
 
 use std::net::{IpAddr, SocketAddr};
@@ -36,6 +37,7 @@ use crate::peers::{self, Peer, reason};
 use crate::tunnel::peer_error_to_effect;
 use crate::{Federation, PeerEvidence};
 
+pub use access_request::PeerSeatAccessRequest;
 pub use replace::SW_UNSUPPORTED;
 
 const SEAT_STATUS_TIMEOUT: Duration = Duration::from_secs(3);
@@ -148,6 +150,23 @@ pub trait PeerSeatBackend: Send + Sync + std::fmt::Debug {
     ) -> EffectFuture<'_, Result<Value, EffectError>> {
         drop((caller, request));
         Box::pin(async { Err(replace::unsupported()) })
+    }
+
+    /// Records a pending local seat access request forwarded by an enrolled peer daemon;
+    /// a backend that cannot answers `SW_DEVICE_SEAT_UNSUPPORTED`.
+    fn receive_access_request(
+        &self,
+        caller: PeerSeatCaller,
+        req: PeerSeatAccessRequest,
+    ) -> EffectFuture<'_, Result<Value, EffectError>> {
+        drop((caller, req));
+        Box::pin(async {
+            Err(EffectError::new(
+                Code::Failed,
+                Reason::new("SW_DEVICE_SEAT_UNSUPPORTED"),
+                "this peer daemon does not support federated seat access requests",
+            ))
+        })
     }
 }
 
@@ -317,6 +336,10 @@ pub(crate) fn peer_seat_router(federation: Arc<Federation>) -> Router {
         .route("/v1/peers/seat/status", get(handle_peer_seat_status))
         .route("/v1/peers/seat/offer", post(handle_peer_seat_offer))
         .route("/v1/peers/seat/stop", post(handle_peer_seat_stop))
+        .route(
+            access_request::PATH,
+            post(access_request::handle_peer_seat_access_request),
+        )
         .route(
             "/v1/peers/seat/screen/offer",
             post(handle_peer_seat_screen_offer),

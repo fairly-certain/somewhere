@@ -36,6 +36,10 @@ pub(crate) struct SeatGate {
     pub(crate) relay: RelayDescriptor,
     pub(crate) client_devices: OnceLock<(Arc<dyn ClientDevices>, Principal)>,
     pub(crate) iroh_endpoint: OnceLock<String>,
+    /// Serializes device enrolment + grant persistence against startup/retry reconciliation.
+    pub(crate) enrolment_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Owns startup pending-enrolment reconciliation tasks so they abort cleanly on drop.
+    pub(crate) enrolment_reconciles: std::sync::Mutex<tokio::task::JoinSet<()>>,
 }
 
 impl std::fmt::Debug for SeatGate {
@@ -55,6 +59,8 @@ impl SeatGate {
             relay,
             client_devices: OnceLock::new(),
             iroh_endpoint: OnceLock::new(),
+            enrolment_lock: Arc::new(tokio::sync::Mutex::new(())),
+            enrolment_reconciles: std::sync::Mutex::default(),
         }
     }
 }

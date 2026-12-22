@@ -390,6 +390,18 @@ pub(super) fn peer_status_row(
             ) {
                 drop(obj.insert("sources".to_owned(), sources.clone()));
             }
+            if let (Some(controllers), Some(obj)) = (
+                summary.get("known_controllers").filter(|v| v.is_array()),
+                row.as_object_mut(),
+            ) {
+                drop(obj.insert("known_controllers".to_owned(), controllers.clone()));
+            }
+            if let (Some(route), Some(obj)) = (
+                summary.get("direct_route").filter(|v| v.is_object()),
+                row.as_object_mut(),
+            ) {
+                drop(obj.insert("direct_route".to_owned(), route.clone()));
+            }
             ScreenCapabilities::read(&summary).write_to(&mut row);
             row
         }

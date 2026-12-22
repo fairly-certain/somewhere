@@ -18,6 +18,12 @@ impl Inner {
         self.devices_call("GET", "/v1/devices/seats", None, &[])
     }
 
+    /// Returns a freshly probed JSON snapshot from `GET /v1/devices/seats?refresh=1`,
+    /// bypassing the daemon's peer discovery cache.
+    pub fn devices_seats_refresh_json(&self) -> Result<String> {
+        self.devices_call("GET", "/v1/devices/seats?refresh=1", None, &[])
+    }
+
     /// Starts a 1-click mutually-pinned mouse & keyboard sharing session with `peer` on `edge`
     /// (`left|right|top|bottom`), returning the daemon response JSON.
     pub fn devices_share(&self, peer: &str, edge: &str, enable_clipboard: bool) -> Result<String> {
@@ -268,6 +274,24 @@ impl Inner {
         self.devices_seat_post("redeem", &body)
     }
 
+    /// `POST /v1/devices/seat/access-request`: asks a federated peer to record a pending
+    /// seat access request for a controller device.
+    pub fn devices_seat_access_request_json(&self, req_json: &str) -> Result<String> {
+        self.devices_seat_post(
+            "access-request",
+            &json_object(req_json, "a seat access request")?,
+        )
+    }
+
+    /// `POST /v1/devices/seat/access-request/dismiss`: dismisses a pending local seat access
+    /// request on the host's local socket.
+    pub fn devices_seat_dismiss_access_request_json(&self, req_json: &str) -> Result<String> {
+        self.devices_seat_post(
+            "access-request/dismiss",
+            &json_object(req_json, "a seat access request dismiss")?,
+        )
+    }
+
     /// `POST /v1/devices/seat/lockdown` (`{"locked": locked}`): `true` tears down every
     /// session and revokes every unattended lease; `false` clears the lockdown.
     pub fn devices_seat_lockdown_json(&self, locked: bool) -> Result<String> {
@@ -321,6 +345,12 @@ impl Inner {
 
 #[uniffi::export]
 impl Core {
+    /// Queries local + federated Plugged-In device seats with cache bypass
+    /// (`GET /v1/devices/seats?refresh=1`) as JSON.
+    pub fn devices_seats_refresh_json(&self) -> Result<String> {
+        self.inner.devices_seats_refresh_json()
+    }
+
     /// Lists this host's seats, grants and lockdown state (`GET /v1/devices/seat/list`).
     pub fn devices_seat_list_json(&self) -> Result<String> {
         self.inner.devices_seat_list_json()
@@ -344,6 +374,17 @@ impl Core {
     /// Redeems a pairing token with a signed body (`POST /v1/devices/seat/redeem`).
     pub fn devices_seat_redeem_json(&self, req_json: String) -> Result<String> {
         self.inner.devices_seat_redeem_json(&req_json)
+    }
+
+    /// Requests seat access on a federated peer (`POST /v1/devices/seat/access-request`).
+    pub fn devices_seat_access_request_json(&self, req_json: String) -> Result<String> {
+        self.inner.devices_seat_access_request_json(&req_json)
+    }
+
+    /// Dismisses a pending local access request (`POST /v1/devices/seat/access-request/dismiss`).
+    pub fn devices_seat_dismiss_access_request_json(&self, req_json: String) -> Result<String> {
+        self.inner
+            .devices_seat_dismiss_access_request_json(&req_json)
     }
 
     /// Locks (`true`) or unlocks (`false`) every seat (`POST /v1/devices/seat/lockdown`).
@@ -445,83 +486,17 @@ fn presleep_action(raw: &str) -> Option<&'static str> {
     }
 }
 
-#[cfg(feature = "fake-daemon")]
-pub(crate) fn fake_screen(op: &str, raw: &[u8]) -> serde_json::Value {
-    if op == "stop" {
-        return json!({
-            "contract_version": crate::session::CONTRACT_VERSION,
-            "message": "Screen sharing stopped cleanly",
-        });
-    }
-    let body: serde_json::Value = serde_json::from_slice(raw).unwrap_or_else(|_| json!({}));
-    let peer = body
-        .get("peer")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("fake-peer");
-    let source_mode = body
-        .get("source_mode")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("display");
-    let allow_input = body
-        .get("allow_input")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false);
-    let perms = if allow_input {
-        "interactive"
-    } else {
-        "view_only"
-    };
-    let pin_scheme = body
-        .get("pin_scheme")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("spki_der_sha256_v2");
-    let ctrl_cands = json!([{ "addr": "127.0.0.1:51000", "kind": "direct_lan" }]);
-    let media_cands = json!([{ "addr": "127.0.0.1:51001", "kind": "direct_lan" }]);
-    let host_pin = "0".repeat(64);
-    json!({
-        "contract_version": crate::session::CONTRACT_VERSION,
-        "session_id": "screen-fake-01",
-        "peer": peer,
-        "peer_label": peer,
-        "answer": {
-            "protocol_version": 2,
-            "session_id": "screen-fake-01",
-            "pin_scheme": pin_scheme,
-            "direction": "viewer_dials_host",
-            "host_node_id": host_pin,
-            "host_label": peer,
-            "source_mode": source_mode,
-            "permissions": perms,
-            "allow_input": allow_input,
-            "control_candidates": ctrl_cands,
-            "media_candidates": media_cands,
-            "topology": { "generation": 1, "displays": [] },
-            "readiness": "ready",
-            "os_permissions": { "os_label": "fake", "responsible_app": "fake", "entries": [] }
-        },
-        "viewer_grant": {
-            "session_id": "screen-fake-01",
-            "host_label": peer,
-            "host_node_id": "0".repeat(64),
-            "pin_scheme": pin_scheme,
-            "direction": "viewer_dials_host",
-            "permissions": perms,
-            "control_candidates": [{ "addr": "127.0.0.1:51000", "kind": "direct_lan" }],
-            "media_candidates": [{ "addr": "127.0.0.1:51001", "kind": "direct_lan" }],
-            "session_binding_token": "a".repeat(32),
-            "expires_at_unix_s": 0
-        },
-        "message": format!("Screen sharing ready with {peer}")
-    })
-}
-
 /// The fake daemon's `/v1/devices/seat/*` routes: each echoes its request as the daemon
 /// would project it.
 #[cfg(feature = "fake-daemon")]
 pub(crate) fn fake_seat(op: &str, raw: &[u8]) -> (u16, serde_json::Value) {
     let request: serde_json::Value = serde_json::from_slice(raw).unwrap_or_else(|_| json!({}));
     let body = match op {
-        "list" => json!({ "seats": [{ "seat": "host", "grants": [] }], "locked": false }),
+        "list" => json!({
+            "seats": [{ "seat": "host", "grants": [] }],
+            "pending_access_requests": [],
+            "locked": false,
+        }),
         "lockdown" => json!({
             "locked": request.get("locked").and_then(serde_json::Value::as_bool).unwrap_or(true),
             "sessions_closed": 0,
@@ -530,6 +505,14 @@ pub(crate) fn fake_seat(op: &str, raw: &[u8]) -> (u16, serde_json::Value) {
         "pair" => json!({
             "pair_uri": "sw://pair?daemon=dmn_00000000000000000000000001&token=fake-token",
             "expires_at_unix_s": 0,
+            "request": request,
+        }),
+        "access-request" => json!({
+            "status": "pending",
+            "request": request,
+        }),
+        "access-request/dismiss" => json!({
+            "dismissed": true,
             "request": request,
         }),
         _ => json!({ "ok": true, "op": op, "request": request }),
@@ -742,5 +725,126 @@ mod tests {
         let mut tampered = start(false, SeatCapabilities::view_only());
         tampered.seat_request.nonce = "0".repeat(32);
         assert!(seat_screen_start_body(&tampered).is_err());
+    }
+
+    #[cfg(feature = "fake-daemon")]
+    #[test]
+    fn fake_seat_handles_access_request_and_dismiss() {
+        let (status, body) = fake_seat("access-request", br#"{"peer":"dmn_peer"}"#);
+        assert_eq!(status, 200);
+        assert_eq!(body["status"], "pending");
+        assert_eq!(body["request"]["peer"], "dmn_peer");
+
+        let (status, body) = fake_seat(
+            "access-request/dismiss",
+            br#"{"controller_key_id":"p256:00"}"#,
+        );
+        assert_eq!(status, 200);
+        assert_eq!(body["dismissed"], true);
+        assert_eq!(body["request"]["controller_key_id"], "p256:00");
+
+        let (status, list) = fake_seat("list", b"");
+        assert_eq!(status, 200);
+        assert_eq!(list["pending_access_requests"], json!([]));
+    }
+
+    #[cfg(feature = "fake-daemon")]
+    #[test]
+    fn devices_seats_refresh_json_hits_refresh_query_on_fake_daemon() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let socket = dir.path().join("fake.sock");
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let setup = crate::fixture::FixtureSetup {
+            clock_ms: 1_764_104_400_000,
+            daemon_id: "dmn_00000000000000000000000001".to_owned(),
+            epoch: 1,
+            build: "0.42.0-test".to_owned(),
+            samples: crate::fixture::FixtureSamples {
+                daemon: "contract/samples/kernel-view-daemon.json".to_owned(),
+                registry: "contract/samples/kernel-view-registry.json".to_owned(),
+                machines: "contract/samples/kernel-view-machines.json".to_owned(),
+                operation: "contract/samples/kernel-operation-start-accepted.json".to_owned(),
+                journal: "contract/samples/kernel-journal-start-machine.json".to_owned(),
+            },
+            client: "seats-refresh-test".to_owned(),
+            receipt_ttl_ms: 7 * 24 * 3600 * 1000,
+        };
+        let _daemon = crate::fake::FakeDaemon::start(
+            socket.display().to_string(),
+            root.display().to_string(),
+            setup,
+            Arc::new(crate::SystemClock),
+        )
+        .expect("fake daemon");
+        let cfg = crate::default_config(
+            socket.display().to_string(),
+            dir.path().join("store.sqlite").display().to_string(),
+            "seats-refresh-test".into(),
+        );
+        let core = Core::new(cfg).expect("core");
+        let normal: serde_json::Value =
+            serde_json::from_str(&core.devices_seats_json().expect("seats")).expect("json");
+        assert_eq!(normal["refreshed"], json!(false));
+
+        let refreshed: serde_json::Value =
+            serde_json::from_str(&core.devices_seats_refresh_json().expect("seats refresh"))
+                .expect("json");
+        assert_eq!(refreshed["refreshed"], json!(true));
+    }
+
+    #[test]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "test: local Unix socket listener thread is joined before returning"
+    )]
+    fn devices_seats_refresh_json_requests_refresh_query_path() {
+        use std::io::{BufRead as _, BufReader, Write as _};
+        use std::os::unix::net::UnixListener;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sock = dir.path().join("sw.sock");
+        let listener = UnixListener::bind(&sock).expect("bind");
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+            let mut request_line = String::new();
+            reader.read_line(&mut request_line).expect("request line");
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).expect("header");
+                if line.trim().is_empty() {
+                    break;
+                }
+            }
+            let body = json!({
+                "contract_version": crate::session::CONTRACT_VERSION,
+                "local": { "daemon": "dmn_local", "is_self": true },
+                "peers": [],
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(resp.as_bytes()).expect("write");
+            stream.flush().expect("flush");
+            request_line
+        });
+
+        let cfg = crate::default_config(
+            sock.to_string_lossy().into_owned(),
+            dir.path().join("store.sqlite").display().to_string(),
+            "seats-refresh-path-test".into(),
+        );
+        let core = Core::new(cfg).expect("core");
+        let raw = core.devices_seats_refresh_json().expect("refresh seats");
+        let parsed: serde_json::Value = serde_json::from_str(&raw).expect("json");
+        assert_eq!(parsed["local"]["daemon"], json!("dmn_local"));
+
+        let request_line = server.join().expect("server thread");
+        assert!(
+            request_line.starts_with("GET /v1/devices/seats?refresh=1 "),
+            "expected GET /v1/devices/seats?refresh=1, got {request_line:?}"
+        );
     }
 }

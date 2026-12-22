@@ -423,11 +423,15 @@ async fn self_target_local_screen_grant_sanitizes_endpoints_and_enforces_ownersh
     assert_eq!(forbidden.reason.as_str(), "SW_CLIENT_DEVICE_FORBIDDEN");
 
     // 5. GET /v1/devices/seats exposes local host cleanly and redacts secrets for remote clients.
-    let remote_seats = coord.seats(true).await.expect("remote seats");
+    let ipad_key = seat_tests::controller(controller_seed("cdv_ipad")).2;
+    let remote_seats = coord.seats(Some(ipad_key)).await.expect("remote seats");
     assert_eq!(remote_seats["local"]["peer"], json!("local"));
     assert_eq!(remote_seats["local"]["is_self"], json!(true));
     assert_eq!(remote_seats["local"]["display_name"], json!("Studio Mac"));
     assert_eq!(remote_seats["local"]["readiness"], json!("ready"));
+    assert_eq!(remote_seats["local"]["caller_granted"], json!(true));
+    assert!(remote_seats["local"]["direct_route"].is_object());
+    assert!(remote_seats.get("pending_access_requests").is_none());
     let remote_text = remote_seats.to_string();
     assert!(!remote_text.contains("socket_path"), "{remote_text}");
     assert!(!remote_text.contains("must-redact"), "{remote_text}");

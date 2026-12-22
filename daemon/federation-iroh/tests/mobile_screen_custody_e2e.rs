@@ -59,7 +59,11 @@ impl MobileCustodySeats {
 }
 
 impl DeviceSeats for MobileCustodySeats {
-    fn seats(&self, remote_client: bool) -> EffectFuture<'_, Result<Value, EffectError>> {
+    fn seats(
+        &self,
+        caller_device_key: Option<String>,
+    ) -> EffectFuture<'_, Result<Value, EffectError>> {
+        let remote_client = caller_device_key.is_some();
         Box::pin(async move {
             Ok(json!({
                 "local": {

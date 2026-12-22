@@ -108,8 +108,8 @@ pub use reaper::{
     ReapedEntry, SkippedResource, is_owner_daemon_live,
 };
 pub use seat::{
-    PeerScreenOfferRequest, PeerScreenStopRequest, PeerSeatAnswer, PeerSeatBackend, PeerSeatCaller,
-    PeerSeatOfferRequest, PeerSeatStopRequest,
+    PeerScreenOfferRequest, PeerScreenStopRequest, PeerSeatAccessRequest, PeerSeatAnswer,
+    PeerSeatBackend, PeerSeatCaller, PeerSeatOfferRequest, PeerSeatStopRequest,
 };
 pub use server::PeerRoutes;
 pub use transfer::PeerTransferBackend;

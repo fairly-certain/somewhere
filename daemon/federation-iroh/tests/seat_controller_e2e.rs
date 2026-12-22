@@ -318,7 +318,11 @@ fn unsupported() -> EffectFuture<'static, Result<Value, EffectError>> {
 }
 
 impl DeviceSeats for SeatHost {
-    fn seats(&self, remote_client: bool) -> EffectFuture<'_, Result<Value, EffectError>> {
+    fn seats(
+        &self,
+        caller_device_key: Option<String>,
+    ) -> EffectFuture<'_, Result<Value, EffectError>> {
+        let remote_client = caller_device_key.is_some();
         let peers: Vec<Value> = self
             .far
             .iter()

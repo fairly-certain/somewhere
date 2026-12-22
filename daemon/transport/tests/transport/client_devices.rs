@@ -851,7 +851,11 @@ impl sw_transport::DeviceSeats for CustodySeats {
         (key_id == enrolled_controller_key()).then(|| "AAAA".to_owned())
     }
 
-    fn seats(&self, remote_client: bool) -> EffectFuture<'_, Result<Value, EffectError>> {
+    fn seats(
+        &self,
+        caller_device_key: Option<String>,
+    ) -> EffectFuture<'_, Result<Value, EffectError>> {
+        let remote_client = caller_device_key.is_some();
         Box::pin(async move {
             Ok(json!({
                 "local": {
@@ -983,6 +987,28 @@ impl sw_transport::DeviceSeats for CustodySeats {
     ) -> EffectFuture<'_, Result<Value, EffectError>> {
         Box::pin(async move { Ok(json!({ "action": action })) })
     }
+
+    fn seat_admin(
+        &self,
+        op: sw_transport::seat_wire::SeatAdminOp,
+    ) -> EffectFuture<'_, Result<Value, EffectError>> {
+        Box::pin(async move {
+            match op {
+                sw_transport::seat_wire::SeatAdminOp::AccessRequest {
+                    req,
+                    caller_device_key,
+                } => Ok(json!({
+                    "peer": req.peer,
+                    "caller_device_key": caller_device_key,
+                })),
+                sw_transport::seat_wire::SeatAdminOp::DismissAccessRequest(req) => Ok(json!({
+                    "dismissed": true,
+                    "controller_key_id": req.controller_key_id,
+                })),
+                _ => Err(sw_transport::devices_seat::unsupported()),
+            }
+        })
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1051,6 +1077,11 @@ async fn enrolled_remote_device_screen_custody_invariants_and_revocation() {
             "/v1/devices/screen/stop",
             Some(json!({ "session_id": local_sid })),
         ),
+        (
+            "POST",
+            "/v1/devices/seat/access-request",
+            Some(json!({ "peer": "dmn_maybe" })),
+        ),
     ] {
         let (status, refused) = remote(&rig, method, path, &delegated_headers, body.as_ref()).await;
         assert_eq!(
@@ -1071,6 +1102,7 @@ async fn enrolled_remote_device_screen_custody_invariants_and_revocation() {
         "/v1/devices/seat/grant",
         "/v1/devices/seat/revoke",
         "/v1/devices/seat/pair",
+        "/v1/devices/seat/access-request/dismiss",
     ] {
         let (status, refused) = remote(&rig, "POST", path, &work, Some(&empty)).await;
         assert_eq!(
@@ -1101,6 +1133,41 @@ async fn enrolled_remote_device_screen_custody_invariants_and_revocation() {
         (status, reason(&refused)),
         (403, "SW_CLIENT_DEVICE_FORBIDDEN")
     );
+
+    // Enrolled remote client CAN submit POST /v1/devices/seat/access-request, and receives its own device key.
+    let (status, access_req) = remote(
+        &rig,
+        "POST",
+        "/v1/devices/seat/access-request",
+        &work,
+        Some(&json!({ "peer": "dmn_maybe" })),
+    )
+    .await;
+    assert_eq!(status, 200, "{access_req}");
+    assert_eq!(access_req["peer"], json!("dmn_maybe"));
+    assert_eq!(access_req["caller_device_key"], json!(ipad_key));
+
+    // Local socket CAN call both access-request (caller_device_key: null) and access-request/dismiss.
+    let (status, local_req) = local(
+        &rig.socket,
+        "POST",
+        "/v1/devices/seat/access-request",
+        &[],
+        Some(&json!({ "peer": "dmn_maybe", "controller_key_id": enrolled_controller_key() })),
+    )
+    .await;
+    assert_eq!(status, 200, "{local_req}");
+    assert_eq!(local_req["caller_device_key"], Value::Null);
+    let (status, local_dismiss) = local(
+        &rig.socket,
+        "POST",
+        "/v1/devices/seat/access-request/dismiss",
+        &[],
+        Some(&json!({ "controller_key_id": enrolled_controller_key() })),
+    )
+    .await;
+    assert_eq!(status, 200, "{local_dismiss}");
+    assert_eq!(local_dismiss["dismissed"], json!(true));
 
     // Screen start from remote client MUST provide both v2 pins, spki_der_sha256_v2, and viewer_dials_host.
     let ctrl_pin = "a".repeat(64);

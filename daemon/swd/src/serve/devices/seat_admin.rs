@@ -23,7 +23,7 @@ use crate::serve::devices_agent::{fail, generate_session_id, locked};
 
 const MAX_LABEL_LEN: usize = 128;
 
-fn label_of(raw: Option<&str>, fallback: &str) -> Result<String, EffectError> {
+pub(super) fn label_of(raw: Option<&str>, fallback: &str) -> Result<String, EffectError> {
     let label = raw.map_or(fallback, str::trim);
     if label.is_empty() || label.len() > MAX_LABEL_LEN || label.chars().any(char::is_control) {
         return Err(args(format!(
@@ -50,6 +50,12 @@ fn q(value: &str) -> String {
 
 impl Coordinator {
     pub(crate) async fn seat_admin_impl(&self, op: SeatAdminOp) -> Result<Value, EffectError> {
+        if self.seat.client_devices.get().is_some()
+            && self.seat.store.has_pending_enrolments().unwrap_or(false)
+            && let Err(error) = self.reconcile_pending_enrolments().await
+        {
+            tracing::warn!(error = %error.message, "seat.enrolment: pending enrolment reconciliation deferred");
+        }
         if !matches!(&op, SeatAdminOp::Revoke(_) | SeatAdminOp::Lockdown { .. })
             && locked(&self.active_hosted_screen).is_none()
             && self.seat.store.hosted()?.is_some()
@@ -59,7 +65,7 @@ impl Coordinator {
         }
         match op {
             SeatAdminOp::List => self.seat_list(),
-            SeatAdminOp::Grant(req) => self.seat_grant(req),
+            SeatAdminOp::Grant(req) => self.seat_grant(req).await,
             SeatAdminOp::Revoke(req) => self.seat_revoke(req).await,
             SeatAdminOp::Pair(req) => self.seat_pair(req).await,
             SeatAdminOp::Lockdown {
@@ -67,6 +73,11 @@ impl Coordinator {
                 controller_key_id,
             } => self.seat_lockdown(locked, controller_key_id).await,
             SeatAdminOp::Redeem(req) => self.seat_redeem(req).await,
+            SeatAdminOp::AccessRequest {
+                req,
+                caller_device_key,
+            } => self.seat_access_request(req, caller_device_key).await,
+            SeatAdminOp::DismissAccessRequest(req) => self.seat_dismiss_access_request(req),
         }
     }
 
@@ -79,16 +90,25 @@ impl Coordinator {
             .iter()
             .map(|g| g.to_json(now))
             .collect();
+        let pending_access_requests = self.seat.store.list_access_requests(now)?;
         let locked_down = self.seat.store.is_locked_down();
         Ok(json!({
             "locked": locked_down,
             "locked_down": locked_down,
             "grants": grants,
+            "pending_access_requests": pending_access_requests,
             "relay_descriptor": self.seat.relay,
         }))
     }
 
-    fn seat_grant(&self, req: SeatGrantRequest) -> Result<Value, EffectError> {
+    /// Creates or updates a seat access grant.
+    ///
+    /// When updating an existing active device grant without `principal_spki_b64`, the stored
+    /// SPKI is preserved in `seat_grants`. A brand-new key-only device grant
+    /// (`principal_spki_b64: None` with no prior active SPKI) still authorizes signed session
+    /// requests (which carry the controller's SPKI), but is omitted from peer
+    /// `known_controllers` discovery until SPKI is supplied.
+    async fn seat_grant(&self, req: SeatGrantRequest) -> Result<Value, EffectError> {
         let kind = PrincipalKind::parse(&req.principal_kind)?;
         let principal_id = seat_model::normalize_principal(kind, &req.principal_id)?;
         let spki = match (kind, req.principal_spki_b64.as_deref()) {
@@ -122,8 +142,13 @@ impl Coordinator {
             },
             now,
         )?;
-        let grant = self.seat.store.upsert(grant)?;
-        Ok(json!({ "grant_id": grant.grant_id, "grant": grant.to_json(now) }))
+        let (grant, enrolled_device_id) = self.grant_with_device_enrolment(grant, now).await?;
+        self.invalidate_all_peer_cache();
+        let mut out = json!({ "grant_id": grant.grant_id, "grant": grant.to_json(now) });
+        if let (Some(device_id), Some(obj)) = (enrolled_device_id, out.as_object_mut()) {
+            let _ = obj.insert("client_device_id".to_owned(), json!(device_id));
+        }
+        Ok(out)
     }
 
     fn build_grant(
@@ -181,6 +206,7 @@ impl Coordinator {
             .map(str::trim)
             .filter(|g| !g.is_empty());
         let revoked = self.seat.store.revoke(grant_id, principal, now)?;
+        self.invalidate_all_peer_cache();
         let mut result = Ok(());
         for grant in &revoked {
             let teardown = self
@@ -246,7 +272,7 @@ impl Coordinator {
     /// The `host:port` routes a pairing URI names: each of the node's Tailscale addresses at
     /// the tailnet listener's bound port, so a controller dials them as they are. None while
     /// the listener is not serving.
-    async fn tailnet_pair_addrs(&self) -> Vec<String> {
+    pub(super) async fn tailnet_pair_addrs(&self) -> Vec<String> {
         let sw_federation::ListenerState::Serving { addresses, .. } =
             self.federation.listener().state()
         else {
@@ -300,12 +326,21 @@ impl Coordinator {
             tracing::info!("seat.lockdown: cleared on the local socket");
             (0, 0)
         };
+        self.invalidate_all_peer_cache();
         Ok(json!({
             "locked": locked_down,
             "locked_down": locked_down,
             "sessions_closed": sessions_closed,
             "leases_revoked": leases_revoked,
         }))
+    }
+
+    #[cfg(test)]
+    pub(super) async fn seat_redeem_for_test(
+        &self,
+        req: SeatRedeemRequest,
+    ) -> Result<Value, EffectError> {
+        self.seat_redeem(req).await
     }
 
     async fn seat_redeem(&self, req: SeatRedeemRequest) -> Result<Value, EffectError> {
@@ -340,6 +375,9 @@ impl Coordinator {
         };
         let spki = req.controller_spki_b64.trim().to_owned();
         let key_id = key.key_id.clone();
+        let _enrolment_guard = self.seat.enrolment_lock.lock().await;
+        self.ensure_no_pending_enrolment_for_key_locked(devices.as_ref(), &key_id)
+            .await?;
         let grant = self.seat.store.redeem_pair_token(&token, now, |terms| {
             let ephemeral = terms.presence == "ephemeral";
             let inactivity_ttl_s = seat_model::normalize_context_kind(Some(&terms.context_kind))
@@ -362,9 +400,9 @@ impl Coordinator {
                 revoked_at_unix_s: None,
             }
         })?;
-        let enrolled = match devices.lookup_by_key(&key_id).await? {
-            Some(existing) if existing.is_active() => Ok(existing),
-            _ => {
+        let enrolled = match devices.lookup_by_key(&key_id).await {
+            Ok(Some(existing)) if existing.is_active() => Ok(existing),
+            Ok(_) => {
                 let contexts: BTreeSet<ContextId> = ContextId::new("default")
                     .map(|c| BTreeSet::from([c]))
                     .map_err(|e| args(e.to_string()))?;
@@ -379,14 +417,25 @@ impl Coordinator {
                     })
                     .await
             }
+            Err(err) => Err(err),
         };
         let enrolled = match enrolled {
             Ok(e) => e,
             Err(err) => {
-                let _ = self.seat.store.revoke(Some(&grant.grant_id), None, now);
+                if let Err(revoke_err) = self.seat.store.revoke(Some(&grant.grant_id), None, now) {
+                    return Err(EffectError::new(
+                        err.code,
+                        err.reason,
+                        format!(
+                            "{}; rollback revoke of grant {} also failed: {}",
+                            err.message, grant.grant_id, revoke_err.message
+                        ),
+                    ));
+                }
                 return Err(err);
             }
         };
+        self.invalidate_all_peer_cache();
         tracing::info!(controller = %key_id, grant = %grant.grant_id, device = %enrolled.device_id, "seat.pair: controller redeemed its pairing token");
         Ok(json!({
             "grant_id": grant.grant_id,

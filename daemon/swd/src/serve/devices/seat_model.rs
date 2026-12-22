@@ -161,14 +161,21 @@ pub(crate) struct SeatAccessGrant {
 }
 
 impl SeatAccessGrant {
+    /// Effective expiry at which the grant ceases to be active: the earlier of its sliding
+    /// inactivity lease and any hard expiry cap.
+    pub(crate) fn effective_expires_at_unix_s(&self) -> i64 {
+        let sliding = self
+            .last_authenticated_unix_s
+            .saturating_add(self.inactivity_ttl_s);
+        match self.hard_expires_at_unix_s {
+            Some(hard) => sliding.min(hard),
+            None => sliding,
+        }
+    }
+
     /// Active at `now`: not revoked, its sliding lease and any hard expiry not passed.
     pub(crate) fn is_active(&self, now: i64) -> bool {
-        self.revoked_at_unix_s.is_none()
-            && now
-                <= self
-                    .last_authenticated_unix_s
-                    .saturating_add(self.inactivity_ttl_s)
-            && self.hard_expires_at_unix_s.is_none_or(|exp| now <= exp)
+        self.revoked_at_unix_s.is_none() && now <= self.effective_expires_at_unix_s()
     }
 
     /// Whether it covers `seat`.
@@ -182,7 +189,7 @@ impl SeatAccessGrant {
             drop(obj.insert("active".into(), json!(self.is_active(now))));
             drop(obj.insert(
                 "lease_expires_at_unix_s".into(),
-                json!(self.last_authenticated_unix_s.saturating_add(self.inactivity_ttl_s)),
+                json!(self.effective_expires_at_unix_s()),
             ));
         }
         out

@@ -479,6 +479,12 @@ impl RemoteSomewhereController {
         Ok(self.core()?.devices_seats_json()?)
     }
 
+    /// Like [`Self::list_seats_json`], passing `?refresh=1` so the host bypasses its peer
+    /// discovery cache (`GET /v1/devices/seats?refresh=1`).
+    pub fn list_seats_refresh_json(&self) -> Result<String, RemoteFfiError> {
+        Ok(self.core()?.devices_seats_refresh_json()?)
+    }
+
     /// The `machines` View (`GET /v1/views/machines`) as its contract JSON.
     pub fn list_machines_json(&self) -> Result<String, RemoteFfiError> {
         Ok(self.core()?.view("machines".into(), None, None, None)?.body)
@@ -547,6 +553,19 @@ impl RemoteSomewhereController {
         let signed = SeatLockdownRequest::sign(&self.key, self.now_s())?;
         Ok(self.core()?.devices_seat_lockdown_signed_json(signed)?)
     }
+
+    /// Requests seat access for this controller on a federated peer
+    /// (`POST /v1/devices/seat/access-request`). The peer's owner must still approve locally.
+    pub fn request_peer_access_json(&self, peer_daemon: String) -> Result<String, RemoteFfiError> {
+        let peer = peer_daemon.trim();
+        if peer.is_empty() {
+            return Err(RemoteFfiError::Invalid {
+                detail: "peer_daemon must not be empty".into(),
+            });
+        }
+        let body = serde_json::json!({ "peer": peer }).to_string();
+        Ok(self.core()?.devices_seat_access_request_json(body)?)
+    }
 }
 
 #[cfg(test)]
@@ -572,6 +591,18 @@ mod tests {
         assert!(a.controller_key_id().starts_with("p256:"));
         assert!(!a.is_connected());
         assert_eq!(a.list_seats_json(), Err(RemoteFfiError::NotConnected));
+        assert_eq!(
+            a.list_seats_refresh_json(),
+            Err(RemoteFfiError::NotConnected)
+        );
+        assert_eq!(
+            a.request_peer_access_json("dmn_peer".into()),
+            Err(RemoteFfiError::NotConnected)
+        );
+        assert!(matches!(
+            a.request_peer_access_json("   ".into()),
+            Err(RemoteFfiError::Invalid { .. })
+        ));
         assert!(matches!(
             a.connect_direct_https("127.0.0.1:1".into(), None, None),
             Err(RemoteFfiError::Invalid { .. })

@@ -51,6 +51,7 @@ pub(crate) const REMOTE_ALLOWED_DEVICE_PATHS: &[&str] = &[
     "/v1/devices/screen/stop",
     crate::devices_seat::SEAT_LOCKDOWN_PATH,
     crate::devices_seat::SEAT_REDEEM_PATH,
+    crate::devices_seat::SEAT_ACCESS_REQUEST_PATH,
 ];
 
 /// Whether `path` is one of the scoped screen-viewer or roster `/v1/devices/*` endpoints

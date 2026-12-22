@@ -36,6 +36,65 @@ pub struct ScreenStartParams {
     pub controller_key_id: Option<String>,
 }
 
+/// Wire request body for `POST /v1/devices/screen/start`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ScreenStartRequest {
+    pub(crate) peer: String,
+    #[serde(default)]
+    pub(crate) source_mode: Option<String>,
+    #[serde(default)]
+    pub(crate) allow_input: bool,
+    #[serde(default)]
+    pub(crate) viewer_node_id: Option<String>,
+    #[serde(default)]
+    pub(crate) viewer_media_node_id: Option<String>,
+    #[serde(default)]
+    pub(crate) pin_scheme: Option<String>,
+    #[serde(default)]
+    pub(crate) direction: Option<String>,
+    #[serde(default)]
+    pub(crate) permissions: Option<String>,
+    #[serde(default)]
+    pub(crate) control_candidates: Vec<Value>,
+    #[serde(default)]
+    pub(crate) media_candidates: Vec<Value>,
+    #[serde(default)]
+    pub(crate) seat: Option<String>,
+    #[serde(default)]
+    pub(crate) seat_request: Option<SeatSessionRequestWire>,
+    #[serde(default)]
+    pub(crate) viewer_iroh: Option<IrohMediaEndpointsWire>,
+    #[serde(default)]
+    pub(crate) max_fps: Option<u32>,
+    #[serde(default)]
+    pub(crate) pifs_capabilities: Option<ScreenPifsCapabilities>,
+}
+
+impl From<ScreenStartRequest> for ScreenStartParams {
+    fn from(req: ScreenStartRequest) -> Self {
+        Self {
+            peer: req.peer,
+            source_mode: req.source_mode.unwrap_or_else(|| "display".to_owned()),
+            allow_input: req.allow_input,
+            viewer_node_id: req.viewer_node_id,
+            viewer_media_node_id: req.viewer_media_node_id,
+            pin_scheme: req.pin_scheme,
+            direction: req.direction,
+            permissions: req.permissions,
+            control_candidates: req.control_candidates,
+            media_candidates: req.media_candidates,
+            max_fps: req.max_fps,
+            pifs_capabilities: req.pifs_capabilities,
+            owner_client_device_id: None,
+            seat: req.seat,
+            seat_request: req.seat_request,
+            viewer_iroh: req.viewer_iroh,
+            controller_key_id: None,
+        }
+    }
+}
+
 /// Optional Seat v2 PIFS virtual filesystem capability flags negotiated on screen offers/answers.
 ///
 /// Matches `plugged-in-protocol`'s `PifsCapabilities`: missing flags default to `false`,

@@ -18,12 +18,18 @@ use sw_transport::seat_crypto;
 use sw_transport::seat_wire::SeatCapabilities;
 
 use super::seat_model::{
-    ANY_SEAT, PrincipalKind, SW_SEAT_PAIR_TOKEN, SW_SEAT_STORE, SeatAccessGrant,
+    ANY_SEAT, HOST_SEAT, PrincipalKind, SW_SEAT_PAIR_TOKEN, SW_SEAT_STORE, SeatAccessGrant,
 };
 use crate::serve::devices_agent::{ViewedScreenLink, fail};
 
+#[path = "seat_store_requests.rs"]
+mod requests;
 #[path = "seat_store_screens.rs"]
 mod screens;
+
+pub(crate) use requests::{ACCESS_REQUEST_DEFAULT_TTL_S, AccessRequestOutcome, SeatAccessRequest};
+#[cfg(test)]
+pub(crate) use requests::{MAX_PENDING_ACCESS_REQUESTS, SW_SEAT_ACCESS_REQUEST_LIMIT};
 
 fn screen_cleanup_key(link: &ViewedScreenLink) -> String {
     format!(
@@ -158,39 +164,142 @@ fn token_hash(token: &str) -> String {
     ))
 }
 
+fn insert_fresh_grant(
+    tx: &rusqlite::Transaction<'_>,
+    grant: &SeatAccessGrant,
+    caps: &str,
+) -> Result<String, EffectError> {
+    let collides: Option<i64> = tx
+        .query_row(
+            "SELECT 1 FROM seat_grants WHERE grant_id = ?1",
+            [&grant.grant_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(store_error)?;
+    let grant_id = if collides.is_some() {
+        super::seat_model::new_grant_id()
+    } else {
+        grant.grant_id.clone()
+    };
+    tx.execute(
+        &format!(
+            "INSERT INTO seat_grants ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, NULL)"
+        ),
+        params![
+            grant_id,
+            grant.principal_kind.as_str(),
+            grant.principal_id,
+            grant.principal_spki_b64,
+            grant.label,
+            grant.target_seat,
+            caps,
+            grant.presence,
+            grant.context_kind,
+            grant.created_at_unix_s,
+            grant.last_authenticated_unix_s,
+            grant.inactivity_ttl_s,
+            grant.hard_expires_at_unix_s,
+        ],
+    )
+    .map_err(store_error)?;
+    Ok(grant_id)
+}
+
 /// [`SeatGrantStore::upsert`] inside a transaction already open.
+///
+/// Updates an existing unrevoked grant for `(principal_kind, principal_id, target_seat)` in place,
+/// preserving its stored `principal_spki_b64` when the incoming update passes `None`. Never
+/// updates a revoked row: if no unrevoked row exists (or the row was revoked concurrently),
+/// inserts a fresh active row with a new `grant_id`. For `PrincipalKind::Device` grants covering
+/// `HOST_SEAT`, atomically clears any pending `seat_access_requests` row; when
+/// `clear_pending_op_id` is `Some(op_id)`, atomically deletes that exact `seat_pending_enrolments`
+/// marker in the same transaction, then re-reads and returns the persisted row.
 fn upsert_in(
     tx: &rusqlite::Transaction<'_>,
     grant: SeatAccessGrant,
+    clear_pending_op_id: Option<&str>,
 ) -> Result<SeatAccessGrant, EffectError> {
     let caps = caps_json(&grant.capabilities)?;
     let existing: Option<String> = tx
         .query_row(
             "SELECT grant_id FROM seat_grants WHERE principal_kind = ?1 AND principal_id = ?2 AND target_seat = ?3 AND revoked_at_unix_s IS NULL",
-            params![grant.principal_kind.as_str(), grant.principal_id, grant.target_seat],
+            params![
+                grant.principal_kind.as_str(),
+                grant.principal_id,
+                grant.target_seat
+            ],
             |r| r.get(0),
         )
         .optional()
         .map_err(store_error)?;
-    let mut out = grant;
-    if let Some(id) = existing {
-        out.grant_id = id;
+    let persisted_id = if let Some(existing_id) = existing {
+        let changed = tx
+            .execute(
+                "UPDATE seat_grants
+                 SET principal_spki_b64 = COALESCE(?2, principal_spki_b64),
+                     label = ?3,
+                     capabilities = ?4,
+                     presence = ?5,
+                     context_kind = ?6,
+                     last_authenticated_unix_s = ?7,
+                     inactivity_ttl_s = ?8,
+                     hard_expires_at_unix_s = ?9
+                 WHERE grant_id = ?1 AND revoked_at_unix_s IS NULL",
+                params![
+                    existing_id,
+                    grant.principal_spki_b64,
+                    grant.label,
+                    caps,
+                    grant.presence,
+                    grant.context_kind,
+                    grant.last_authenticated_unix_s,
+                    grant.inactivity_ttl_s,
+                    grant.hard_expires_at_unix_s,
+                ],
+            )
+            .map_err(store_error)?;
+        if changed == 1 {
+            existing_id
+        } else {
+            insert_fresh_grant(tx, &grant, &caps)?
+        }
+    } else {
+        insert_fresh_grant(tx, &grant, &caps)?
+    };
+    if grant.principal_kind == PrincipalKind::Device && grant.covers(HOST_SEAT) {
+        let _ = requests::delete_access_request_in(tx, &grant.principal_id)?;
     }
-    tx.execute(
-        &format!("INSERT INTO seat_grants ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
-         ON CONFLICT(grant_id) DO UPDATE SET principal_spki_b64 = excluded.principal_spki_b64, label = excluded.label,
-         capabilities = excluded.capabilities, presence = excluded.presence, context_kind = excluded.context_kind,
-         last_authenticated_unix_s = excluded.last_authenticated_unix_s, inactivity_ttl_s = excluded.inactivity_ttl_s,
-         hard_expires_at_unix_s = excluded.hard_expires_at_unix_s"),
-        params![
-            out.grant_id, out.principal_kind.as_str(), out.principal_id, out.principal_spki_b64,
-            out.label, out.target_seat, caps, out.presence, out.context_kind, out.created_at_unix_s,
-            out.last_authenticated_unix_s, out.inactivity_ttl_s, out.hard_expires_at_unix_s,
-            out.revoked_at_unix_s,
-        ],
+    if let Some(op_id) = clear_pending_op_id {
+        let _ = requests::delete_pending_enrolment_in(tx, op_id)?;
+    }
+    tx.query_row(
+        &format!("SELECT {COLUMNS} FROM seat_grants WHERE grant_id = ?1"),
+        [&persisted_id],
+        read_row,
     )
-    .map_err(store_error)?;
-    Ok(out)
+    .map_err(store_error)
+}
+
+/// Whether `principal_id` holds an active grant covering `seat` at `now` within `tx`.
+pub(super) fn has_active_grant_in(
+    tx: &rusqlite::Transaction<'_>,
+    kind: PrincipalKind,
+    principal_id: &str,
+    seat: &str,
+    now: i64,
+) -> Result<bool, EffectError> {
+    let mut stmt = tx
+        .prepare(&format!(
+            "SELECT {COLUMNS} FROM seat_grants WHERE principal_kind = ?1 AND principal_id = ?2 AND revoked_at_unix_s IS NULL"
+        ))
+        .map_err(store_error)?;
+    let grants = stmt
+        .query_map(params![kind.as_str(), principal_id], read_row)
+        .map_err(store_error)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(store_error)?;
+    Ok(grants.iter().any(|g| g.is_active(now) && g.covers(seat)))
 }
 
 /// Owner-only permissions on the store and its sidecars.
@@ -213,7 +322,13 @@ impl SeatGrantStore {
     /// an existing explicit grant keeps working. A store that cannot open admits no one.
     pub(crate) fn open(path: &Path, legacy_grants: &Path, now: i64) -> Self {
         let store = match Store::open(path, &CATALOGUE) {
-            Ok((store, _)) => Some(Mutex::new(store)),
+            Ok((mut store, _)) => match requests::ensure_tables(&mut store) {
+                Ok(()) => Some(Mutex::new(store)),
+                Err(error) => {
+                    tracing::error!(%error, path = %path.display(), "seat grants: could not initialize auxiliary seat tables; every seat access is refused");
+                    None
+                }
+            },
             Err(error) => {
                 tracing::error!(%error, path = %path.display(), "seat grants: the store does not open; every seat access is refused");
                 None
@@ -340,10 +455,22 @@ impl SeatGrantStore {
 
     /// Inserts `grant`, or updates the principal's unrevoked grant for the same seat in place.
     pub(crate) fn upsert(&self, grant: SeatAccessGrant) -> Result<SeatAccessGrant, EffectError> {
-        self.with(|tx| upsert_in(tx, grant))
+        self.upsert_grant_clearing_pending_op(grant, None)
+    }
+
+    /// Inserts or updates `grant` and atomically clears `clear_pending_op_id` from
+    /// `seat_pending_enrolments` in the same SQLite transaction.
+    pub(crate) fn upsert_grant_clearing_pending_op(
+        &self,
+        grant: SeatAccessGrant,
+        clear_pending_op_id: Option<&str>,
+    ) -> Result<SeatAccessGrant, EffectError> {
+        self.with(|tx| upsert_in(tx, grant, clear_pending_op_id))
     }
 
     /// Revokes one grant by ID, or every unrevoked grant of a principal; answers those revoked.
+    /// Atomically removes any pending `seat_access_requests` for revoked `device` grants
+    /// covering `HOST_SEAT`.
     pub(crate) fn revoke(
         &self,
         grant_id: Option<&str>,
@@ -373,6 +500,11 @@ impl SeatGrantStore {
                 params![value, now],
             )
             .map_err(store_error)?;
+            for grant in &hits {
+                if grant.principal_kind == PrincipalKind::Device && grant.covers(HOST_SEAT) {
+                    let _ = requests::delete_access_request_in(tx, &grant.principal_id)?;
+                }
+            }
             Ok(hits
                 .into_iter()
                 .map(|mut g| {
@@ -510,7 +642,7 @@ impl SeatGrantStore {
                 presence: row.2,
                 context_kind: row.3,
             };
-            upsert_in(tx, make(terms))
+            upsert_in(tx, make(terms), None)
         })?;
         Ok(grant)
     }

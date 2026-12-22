@@ -753,7 +753,7 @@ fn listen(shared: &Arc<Shared>) -> Result<()> {
 pub(crate) struct Request {
     method: String,
     path: String,
-    query: HashMap<String, String>,
+    pub(crate) query: HashMap<String, String>,
     pub(crate) headers: Vec<(String, String)>,
     pub(crate) body: Vec<u8>,
 }

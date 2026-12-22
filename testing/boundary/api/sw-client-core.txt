@@ -96,6 +96,8 @@ sw_client_core::Core: impl Core :: fn devices_screen_start_seat(&self, start: Se
 sw_client_core::Core: impl Core :: fn devices_screen_start_signed_json(&self, params_json: String) -> Result<String>
 sw_client_core::Core: impl Core :: fn devices_screen_start_v2(&self, peer: String, source_mode: String, allow_input: bool, viewer_node_id: Option<String>, viewer_media_node_id: Option<String>, pin_scheme: Option<String>, direction: Option<String>) -> Result<String>
 sw_client_core::Core: impl Core :: fn devices_screen_stop(&self, peer: Option<String>, session_id: Option<String>) -> Result<String>
+sw_client_core::Core: impl Core :: fn devices_seat_access_request_json(&self, req_json: String) -> Result<String>
+sw_client_core::Core: impl Core :: fn devices_seat_dismiss_access_request_json(&self, req_json: String) -> Result<String>
 sw_client_core::Core: impl Core :: fn devices_seat_grant_json(&self, req_json: String) -> Result<String>
 sw_client_core::Core: impl Core :: fn devices_seat_list_json(&self) -> Result<String>
 sw_client_core::Core: impl Core :: fn devices_seat_lockdown_json(&self, locked: bool) -> Result<String>
@@ -104,6 +106,7 @@ sw_client_core::Core: impl Core :: fn devices_seat_pair_json(&self, req_json: St
 sw_client_core::Core: impl Core :: fn devices_seat_redeem_json(&self, req_json: String) -> Result<String>
 sw_client_core::Core: impl Core :: fn devices_seat_revoke_json(&self, req_json: String) -> Result<String>
 sw_client_core::Core: impl Core :: fn devices_seats_json(&self) -> Result<String>
+sw_client_core::Core: impl Core :: fn devices_seats_refresh_json(&self) -> Result<String>
 sw_client_core::Core: impl Core :: fn devices_share(&self, peer: String, edge: String, enable_clipboard: bool) -> Result<String>
 sw_client_core::Core: impl Core :: fn devices_status_json(&self) -> Result<String>
 sw_client_core::Core: impl Core :: fn devices_status_json_delegated(&self, delegation: String) -> Result<String>
@@ -804,6 +807,8 @@ sw_client_core::core::Inner: impl Inner :: fn devices_screen_start_seat(&self, s
 sw_client_core::core::Inner: impl Inner :: fn devices_screen_start_signed_json(&self, params_json: &str) -> Result<String>
 sw_client_core::core::Inner: impl Inner :: fn devices_screen_start_v2(&self, peer: &str, source_mode: &str, allow_input: bool, viewer_node_id: Option<&str>, viewer_media_node_id: Option<&str>, pin_scheme: Option<&str>, direction: Option<&str>) -> Result<String>
 sw_client_core::core::Inner: impl Inner :: fn devices_screen_stop(&self, peer: Option<&str>, session_id: Option<&str>) -> Result<String>
+sw_client_core::core::Inner: impl Inner :: fn devices_seat_access_request_json(&self, req_json: &str) -> Result<String>
+sw_client_core::core::Inner: impl Inner :: fn devices_seat_dismiss_access_request_json(&self, req_json: &str) -> Result<String>
 sw_client_core::core::Inner: impl Inner :: fn devices_seat_grant_json(&self, req_json: &str) -> Result<String>
 sw_client_core::core::Inner: impl Inner :: fn devices_seat_list_json(&self) -> Result<String>
 sw_client_core::core::Inner: impl Inner :: fn devices_seat_lockdown_json(&self, locked: bool) -> Result<String>
@@ -812,6 +817,7 @@ sw_client_core::core::Inner: impl Inner :: fn devices_seat_pair_json(&self, req_
 sw_client_core::core::Inner: impl Inner :: fn devices_seat_redeem_json(&self, req_json: &str) -> Result<String>
 sw_client_core::core::Inner: impl Inner :: fn devices_seat_revoke_json(&self, req_json: &str) -> Result<String>
 sw_client_core::core::Inner: impl Inner :: fn devices_seats_json(&self) -> Result<String>
+sw_client_core::core::Inner: impl Inner :: fn devices_seats_refresh_json(&self) -> Result<String>
 sw_client_core::core::Inner: impl Inner :: fn devices_share(&self, peer: &str, edge: &str, enable_clipboard: bool) -> Result<String>
 sw_client_core::core::Inner: impl Inner :: fn devices_status_json(&self) -> Result<String>
 sw_client_core::core::Inner: impl Inner :: fn devices_status_json_delegated(&self, delegation: &str) -> Result<String>

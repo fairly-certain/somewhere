@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use axum::Router;
 use axum::body::Bytes;
-use axum::extract::{Extension, State};
+use axum::extract::{Extension, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -33,17 +33,31 @@ use crate::devices_auth::{
 };
 use crate::errors;
 use crate::guard::Caller;
-use crate::seat_wire::{IrohMediaEndpointsWire, SeatAdminOp, SeatSessionRequestWire};
+use crate::seat_wire::SeatAdminOp;
 use crate::server::Transport;
 use crate::views;
 
+use crate::devices_pifs::ScreenStartRequest;
 pub use crate::devices_pifs::{ScreenPifsCapabilities, ScreenStartParams};
 
 /// Composition-root hook backing `/v1/devices/*`.
 pub trait DeviceSeats: Send + Sync + std::fmt::Debug {
-    /// Lists local and federated seats; `remote_client` is true when called by an enrolled
-    /// remote client device so host-local secrets (e.g. `socket_path`) can be omitted.
-    fn seats(&self, remote_client: bool) -> EffectFuture<'_, Result<Value, EffectError>>;
+    /// Lists local and federated seats; `caller_device_key` is `Some` when called by an
+    /// enrolled remote client device so host-local secrets (e.g. `socket_path`) and sibling
+    /// controllers' keys can be omitted and `caller_granted` projected per host.
+    fn seats(
+        &self,
+        caller_device_key: Option<String>,
+    ) -> EffectFuture<'_, Result<Value, EffectError>>;
+
+    /// Like [`Self::seats`], bypassing the peer status cache when `refresh` is true.
+    fn seats_with_refresh(
+        &self,
+        caller_device_key: Option<String>,
+        _refresh: bool,
+    ) -> EffectFuture<'_, Result<Value, EffectError>> {
+        self.seats(caller_device_key)
+    }
 
     fn share(
         &self,
@@ -202,68 +216,6 @@ struct PermissionRequest {
     kind: String,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ScreenStartRequest {
-    peer: String,
-    #[serde(default)]
-    source_mode: Option<String>,
-    #[serde(default)]
-    allow_input: bool,
-    #[serde(default)]
-    viewer_node_id: Option<String>,
-    #[serde(default)]
-    viewer_media_node_id: Option<String>,
-    #[serde(default)]
-    pin_scheme: Option<String>,
-    #[serde(default)]
-    direction: Option<String>,
-    #[serde(default)]
-    permissions: Option<String>,
-    #[serde(default)]
-    control_candidates: Vec<Value>,
-    #[serde(default)]
-    media_candidates: Vec<Value>,
-    #[serde(default)]
-    seat: Option<String>,
-    #[serde(default)]
-    seat_request: Option<SeatSessionRequestWire>,
-    #[serde(default)]
-    viewer_iroh: Option<IrohMediaEndpointsWire>,
-    #[serde(default)]
-    max_fps: Option<u32>,
-    #[serde(default)]
-    pifs_capabilities: Option<ScreenPifsCapabilities>,
-}
-
-impl From<ScreenStartRequest> for ScreenStartParams {
-    fn from(req: ScreenStartRequest) -> Self {
-        Self {
-            peer: req.peer,
-            source_mode: req.source_mode.unwrap_or_else(default_display_source),
-            allow_input: req.allow_input,
-            viewer_node_id: req.viewer_node_id,
-            viewer_media_node_id: req.viewer_media_node_id,
-            pin_scheme: req.pin_scheme,
-            direction: req.direction,
-            permissions: req.permissions,
-            control_candidates: req.control_candidates,
-            media_candidates: req.media_candidates,
-            max_fps: req.max_fps,
-            pifs_capabilities: req.pifs_capabilities,
-            owner_client_device_id: None,
-            seat: req.seat,
-            seat_request: req.seat_request,
-            viewer_iroh: req.viewer_iroh,
-            controller_key_id: None,
-        }
-    }
-}
-
-fn default_display_source() -> String {
-    "display".to_owned()
-}
-
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PresleepRequest {
@@ -322,6 +274,7 @@ async fn get_seats(
     State(routes): State<Arc<Routes>>,
     Extension(caller): Extension<Caller>,
     headers: HeaderMap,
+    Query(query): Query<std::collections::BTreeMap<String, String>>,
 ) -> Response {
     if let Some(resp) = refuse_if_delegated(&headers) {
         return resp;
@@ -329,7 +282,14 @@ async fn get_seats(
     let Some(device_seats) = &routes.device_seats else {
         return not_configured();
     };
-    match device_seats.seats(caller.is_remote_client()).await {
+    let caller_device_key = caller.remote_client().map(|rc| rc.device_key.clone());
+    let refresh = query
+        .get("refresh")
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    match device_seats
+        .seats_with_refresh(caller_device_key, refresh)
+        .await
+    {
         Ok(val) => ok_json(val),
         Err(err) => refusal_response(&routes.daemon, err),
     }
@@ -869,9 +829,23 @@ mod tests {
     struct StubDeviceSeats;
 
     impl DeviceSeats for StubDeviceSeats {
-        fn seats(&self, remote_client: bool) -> EffectFuture<'_, Result<Value, EffectError>> {
+        fn seats(
+            &self,
+            caller_device_key: Option<String>,
+        ) -> EffectFuture<'_, Result<Value, EffectError>> {
+            self.seats_with_refresh(caller_device_key, false)
+        }
+        fn seats_with_refresh(
+            &self,
+            caller_device_key: Option<String>,
+            refresh: bool,
+        ) -> EffectFuture<'_, Result<Value, EffectError>> {
+            let remote_client = caller_device_key.is_some();
             Box::pin(async move {
-                Ok(json!({ "local": { "remote_client": remote_client }, "peers": [] }))
+                Ok(json!({
+                    "local": { "remote_client": remote_client, "refresh": refresh },
+                    "peers": []
+                }))
             })
         }
         fn share(
@@ -1314,7 +1288,16 @@ mod tests {
         let r = || State(rig.routes.clone());
         let share = Bytes::from_static(br#"{"peer":"dmn_peer","edge":"left"}"#);
         let refused = [
-            ("seats", get_seats(r(), Extension(caller()), full()).await),
+            (
+                "seats",
+                get_seats(
+                    r(),
+                    Extension(caller()),
+                    full(),
+                    Query(std::collections::BTreeMap::new()),
+                )
+                .await,
+            ),
             ("share", post_share(r(), full(), share).await),
             ("stop", post_stop(r(), full(), Bytes::new()).await),
             (
@@ -1448,5 +1431,38 @@ mod tests {
         // The unconfigured router still answers 501 for both new routes' handler.
         let _unconfigured = router(rig.daemon.clone(), None);
         assert_eq!(not_configured().status(), StatusCode::NOT_IMPLEMENTED);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn get_seats_forwards_refresh_query_parameter() {
+        let rig = rig().await;
+        let caller = caller();
+        let (code, val) = body(
+            get_seats(
+                State(rig.routes.clone()),
+                Extension(caller.clone()),
+                HeaderMap::new(),
+                Query(std::collections::BTreeMap::new()),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK, "{val}");
+        assert_eq!(val["local"]["refresh"], json!(false));
+
+        let mut q = std::collections::BTreeMap::new();
+        q.insert("refresh".into(), "1".into());
+        let (code, val) = body(
+            get_seats(
+                State(rig.routes.clone()),
+                Extension(caller),
+                HeaderMap::new(),
+                Query(q),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK, "{val}");
+        assert_eq!(val["local"]["refresh"], json!(true));
     }
 }
