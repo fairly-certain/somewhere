@@ -417,7 +417,7 @@ fn run_rg(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     const PATH: &str = "/usr/local/bin:/usr/bin:/bin";
 
@@ -443,6 +443,21 @@ mod tests {
         write("dist/out.ts", b"deskPhase\n");
         write("src/bin.dat", b"deskPhase\0\0");
         base
+    }
+
+    /// A runnable fake rg. `cp` writes it, so no other test's child, forked at that moment,
+    /// can hold it open for writing and make running it fail with "Text file busy".
+    fn fake_rg(base: &Path, name: &str, script: &str) -> PathBuf {
+        let (source, fake) = (base.join(format!("{name}.sh")), base.join(name));
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test fixture under the temporary directory"
+        )]
+        std::fs::write(&source, script).unwrap();
+        std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let copied = Command::new("cp").arg("-p").args([&source, &fake]).status();
+        assert!(copied.unwrap().success());
+        fake
     }
 
     fn search(
@@ -528,13 +543,8 @@ mod tests {
     #[test]
     fn the_watchdog_outlives_an_rg_that_closes_its_output_early() {
         let base = fixture("watchdog");
-        let fake = base.join("rg");
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "test: a fake rg that ends its output and keeps running"
-        )]
-        std::fs::write(&fake, "#!/bin/sh\nexec >&-\nsleep 30\n").unwrap();
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // It ends its output and keeps running.
+        let fake = fake_rg(&base, "rg", "#!/bin/sh\nexec >&-\nsleep 30\n");
         let root = path_guard::open_root("/", base.to_str().unwrap()).unwrap();
         let request = SearchRequest {
             pattern: "x".into(),
@@ -653,33 +663,23 @@ mod tests {
     #[test]
     fn large_stderr_output_is_drained_concurrently_without_deadlocking() {
         let base = fixture("stderr-drain");
-        let noisy_match = base.join("rg-match");
-        let noisy_err = base.join("rg-err");
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "test: fake rg writing >64KiB to stderr before stdout/exit"
-        )]
-        {
-            // Write 256 KiB (> Linux 64 KiB pipe buffer) to stderr BEFORE emitting a JSON match.
-            std::fs::write(
-                &noisy_match,
-                concat!(
-                    "#!/bin/sh\n",
-                    "head -c 262144 /dev/zero | tr '\\0' 'E' >&2\n",
-                    "printf '%s\\n' '{\"type\":\"begin\",\"data\":{\"path\":{\"text\":\"./src/a.ts\"}}}'\n",
-                    "printf '%s\\n' '{\"type\":\"match\",\"data\":{\"path\":{\"text\":\"./src/a.ts\"},\"lines\":{\"text\":\"const deskPhase = 1;\\n\"},\"line_number\":2,\"submatches\":[{\"start\":6,\"end\":15}]}}'\n",
-                    "printf '%s\\n' '{\"type\":\"end\",\"data\":{\"path\":{\"text\":\"./src/a.ts\"}}}'\n",
-                ),
-            )
-            .unwrap();
-            std::fs::write(
-                &noisy_err,
-                "#!/bin/sh\nhead -c 262144 /dev/zero | tr '\\0' 'X' >&2\nexit 2\n",
-            )
-            .unwrap();
-        }
-        std::fs::set_permissions(&noisy_match, std::fs::Permissions::from_mode(0o755)).unwrap();
-        std::fs::set_permissions(&noisy_err, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Write 256 KiB (> Linux 64 KiB pipe buffer) to stderr BEFORE emitting a JSON match.
+        let noisy_match = fake_rg(
+            &base,
+            "rg-match",
+            concat!(
+                "#!/bin/sh\n",
+                "head -c 262144 /dev/zero | tr '\\0' 'E' >&2\n",
+                "printf '%s\\n' '{\"type\":\"begin\",\"data\":{\"path\":{\"text\":\"./src/a.ts\"}}}'\n",
+                "printf '%s\\n' '{\"type\":\"match\",\"data\":{\"path\":{\"text\":\"./src/a.ts\"},\"lines\":{\"text\":\"const deskPhase = 1;\\n\"},\"line_number\":2,\"submatches\":[{\"start\":6,\"end\":15}]}}'\n",
+                "printf '%s\\n' '{\"type\":\"end\",\"data\":{\"path\":{\"text\":\"./src/a.ts\"}}}'\n",
+            ),
+        );
+        let noisy_err = fake_rg(
+            &base,
+            "rg-err",
+            "#!/bin/sh\nhead -c 262144 /dev/zero | tr '\\0' 'X' >&2\nexit 2\n",
+        );
 
         let root = path_guard::open_root("/", base.to_str().unwrap()).unwrap();
         let request = SearchRequest {
