@@ -200,9 +200,12 @@ impl Keeper {
             return false;
         };
         let changed = memory.observe(engine, &live);
+        // What `live` says of a lost tunnel is from before it was started again. Read as its present
+        // state it would look like one a person had stopped.
+        let lost: BTreeSet<_> = memory.lost.keys().cloned().collect();
         self.start_lost(memory, &live).await;
         for (id, live) in live {
-            if memory.lost.contains_key(&id) {
+            if lost.contains(&id) {
                 continue;
             }
             if self.store.was_turned_off(&id) {
@@ -482,7 +485,8 @@ mod tests {
         fn restart(&self) {
             let mut st = self.0.lock().unwrap();
             st.instance += 1;
-            st.profile = None;
+            // The helper keeps its profiles across a restart, all of them down.
+            st.state = "disconnected".into();
         }
         fn state(&self) -> String {
             let st = self.0.lock().unwrap();
@@ -763,7 +767,7 @@ mod tests {
         for _ in 0..3 {
             bench.tick().await;
         }
-        assert_eq!(bench.engine.state(), "absent");
+        assert_eq!(bench.engine.state(), "disconnected");
         assert_eq!(bench.codes.asked.load(Ordering::SeqCst), 0);
     }
 
