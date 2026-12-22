@@ -445,18 +445,9 @@ mod tests {
         base
     }
 
-    /// A runnable fake rg. `cp` writes it, so no other test's child, forked at that moment,
-    /// can hold it open for writing and make running it fail with "Text file busy".
     fn fake_rg(base: &Path, name: &str, script: &str) -> PathBuf {
-        let (source, fake) = (base.join(format!("{name}.sh")), base.join(name));
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "test fixture under the temporary directory"
-        )]
-        std::fs::write(&source, script).unwrap();
-        std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let copied = Command::new("cp").arg("-p").args([&source, &fake]).status();
-        assert!(copied.unwrap().success());
+        let fake = base.join(name);
+        crate::fake_program::write(&fake, script);
         fake
     }
 

@@ -843,19 +843,12 @@ mod tests {
 
     #[test]
     fn worker_caches_rg_lookup_once_at_startup() {
-        use std::os::unix::fs::PermissionsExt;
-
         let base = std::env::temp_dir().join(format!("forge-worker-rg-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let bin = base.join(".local/bin");
         std::fs::create_dir_all(&bin).unwrap();
         let fake_rg = bin.join("rg");
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "test fixture under the temporary directory"
-        )]
-        std::fs::write(&fake_rg, "#!/bin/sh\nexit 0\n").unwrap();
-        std::fs::set_permissions(&fake_rg, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::fake_program::write(&fake_rg, "#!/bin/sh\nexit 0\n");
 
         let login = Login::for_home(base.to_str().unwrap().into(), "tester".into());
         assert_eq!(login.rg.as_deref(), Some(fake_rg.to_str().unwrap()));

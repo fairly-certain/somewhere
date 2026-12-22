@@ -17,6 +17,8 @@ mod account;
 )]
 mod command;
 mod exec_warm;
+#[cfg(test)]
+mod fake_program;
 mod forward;
 #[expect(unsafe_code, reason = "vsock send and recv go through libc")]
 mod frame;

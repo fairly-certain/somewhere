@@ -743,8 +743,6 @@ mod tests {
 
     #[test]
     fn warm_login_caches_toolchain_path_once_without_sourcing_rc_files() {
-        use std::os::unix::fs::PermissionsExt;
-
         let base = std::env::temp_dir().join(format!("forge-exec-warm-tc-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let dirs = [
@@ -768,8 +766,7 @@ mod tests {
             let dir = base.join(rel);
             std::fs::create_dir_all(&dir).unwrap();
             let bin = dir.join(name);
-            write_file(&bin, &format!("#!/bin/sh\necho {tag}\n"));
-            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            crate::fake_program::write(&bin, &format!("#!/bin/sh\necho {tag}\n"));
         }
         // Poison .bashrc and .profile: warm exec must never source login shell profiles.
         let sentinel = base.join("rc-sourced");
