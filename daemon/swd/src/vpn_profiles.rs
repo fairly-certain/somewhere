@@ -61,7 +61,9 @@ impl HostVpnProfileStore {
             clock,
             companion_dirs,
             declarative_profiles: Vec::new(),
-            allow_host_root_socket: !cfg!(test),
+            // A test daemon never reaches this computer's privileged helper, which holds the
+            // person's own tunnels.
+            allow_host_root_socket: !cfg!(any(test, feature = "harness")),
             write_lock: Mutex::new(()),
             connect_owners: Arc::default(),
             connect_runtime: std::sync::OnceLock::new(),

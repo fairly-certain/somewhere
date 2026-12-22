@@ -208,8 +208,8 @@ func optimisedBinaryReportsItsBuildAndRegistry(t *testing.T, forged, profile str
 	vpn := []string{
 		"vpn.gateway.reconcile.v1", "vpn.gateway.verify.v1", "vpn.observe.v1",
 		"vpn.packs.observe.v1",
-		"vpn.profile.connect.v1", "vpn.profile.delete.v1", "vpn.profile.disconnect.v1", "vpn.profile.switch-default.v1", "vpn.profile.upsert.v1",
-		"vpn.profile.log.v1", "vpn.profiles.discover.v1", "vpn.profiles.observe.v1",
+		"vpn.profile.connect.v1", "vpn.profile.delete.v1", "vpn.profile.disconnect.v1", "vpn.profile.log.v1",
+		"vpn.profile.switch-default.v1", "vpn.profile.upsert.v1", "vpn.profiles.discover.v1", "vpn.profiles.observe.v1",
 	}
 	slices.Sort(byInstance["vpn"])
 	// Instance-free host, VPN, pipelines, compute, federation, access and pool adapters
