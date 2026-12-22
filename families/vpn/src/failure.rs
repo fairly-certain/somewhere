@@ -52,6 +52,24 @@ pub mod reason {
         SW_VPN_TUNNEL_BLACKHOLE => "Inspect the vpn View and reconnect the profile with vpn.profile.connect.v1, then re-check with vpn.gateway.verify.v1.",
         /// A sw-netd tunnel connect or challenge supply requires fresh authentication credentials or a 2FA code.
         SW_NET_AUTH_REQUIRED => "Read the vpn View for the pending challenge prompt, then connect again with vpn.profile.connect.v1 (sw vpn connect <profile>).",
+        /// The VPN engine reported that the server rejected the credentials it was given.
+        SW_NET_AUTH_FAILED => "Check the saved username and password with vpn.profile.upsert.v1, then connect again with vpn.profile.connect.v1 and a new code.",
+        /// The VPN engine could not look up the server's hostname.
+        SW_NET_ENDPOINT_UNRESOLVED => "Check this computer is online and the server name in the vpn View is right, then run vpn.profile.connect.v1 again.",
+        /// The VPN engine got no answer from the server.
+        SW_NET_SERVER_UNREACHABLE => "Check this network allows VPN traffic or try another network, then run vpn.profile.connect.v1 again.",
+        /// The VPN engine signed in but could not set up the tunnel's network interface.
+        SW_NET_TUNNEL_SETUP_FAILED => "Reinstall the privileged VPN helper with: sw admin vpn multi-helper install. Then run vpn.profile.connect.v1 again.",
+        /// The VPN engine did not accept the server's certificate, or the profile's own was refused.
+        SW_NET_CERTIFICATE_INVALID => "Ask the VPN administrator for a current profile and import it with vpn.profile.upsert.v1.",
+        /// This network wants a browser sign-in before it lets any traffic out.
+        SW_VPN_CAPTIVE_PORTAL => "Sign in to the Wi-Fi network in a browser, then run vpn.profile.connect.v1 again.",
+        /// The local split-DNS responder on this computer did not answer.
+        SW_VPN_LOCAL_DNS_UNRESPONSIVE => "Read the vpn View for the local routing state; if it stays unanswered, reinstall the helper with: sw admin vpn multi-helper install.",
+        /// The privileged VPN helper did not answer about its local routing.
+        SW_VPN_LOCAL_GATEWAY_UNREACHABLE => "Check the helper with sw vpn multi-helper status; if it is not running, reinstall it with: sw admin vpn multi-helper install.",
+        /// The connected VPN names no DNS server, so its internal names cannot be looked up.
+        SW_VPN_UPSTREAM_DNS_MISSING => "Set the VPN's DNS server with vpn.profile.upsert.v1 (dns), then run vpn.profile.connect.v1 again.",
         /// A sw-netd profile or DNS rule mutation conflicted with a newer policy revision or active state.
         SW_NET_CONFLICT => "Read the vpn View to refresh the current profile state, then retry vpn.profile.upsert.v1 or vpn.profile.connect.v1.",
         /// A sw-netd profile, config block, or uplink request contained malformed arguments.

@@ -1,11 +1,23 @@
 {
+  "SW_NET_AUTH_FAILED": {
+    "class": "unregistered",
+    "hint": "Check the saved username and password with vpn.profile.upsert.v1, then connect again with vpn.profile.connect.v1 and a new code."
+  },
   "SW_NET_AUTH_REQUIRED": {
     "class": "unregistered",
     "hint": "Read the vpn View for the pending challenge prompt, then connect again with vpn.profile.connect.v1 (sw vpn connect <profile>)."
   },
+  "SW_NET_CERTIFICATE_INVALID": {
+    "class": "unregistered",
+    "hint": "Ask the VPN administrator for a current profile and import it with vpn.profile.upsert.v1."
+  },
   "SW_NET_CONFLICT": {
     "class": "unregistered",
     "hint": "Read the vpn View to refresh the current profile state, then retry vpn.profile.upsert.v1 or vpn.profile.connect.v1."
+  },
+  "SW_NET_ENDPOINT_UNRESOLVED": {
+    "class": "unregistered",
+    "hint": "Check this computer is online and the server name in the vpn View is right, then run vpn.profile.connect.v1 again."
   },
   "SW_NET_INVALID_ARGUMENT": {
     "class": "unregistered",
@@ -23,9 +35,21 @@
     "class": "unregistered",
     "hint": "Re-import or update the profile via vpn.profile.upsert.v1 so secret material is separated from public config metadata."
   },
+  "SW_NET_SERVER_UNREACHABLE": {
+    "class": "unregistered",
+    "hint": "Check this network allows VPN traffic or try another network, then run vpn.profile.connect.v1 again."
+  },
+  "SW_NET_TUNNEL_SETUP_FAILED": {
+    "class": "unregistered",
+    "hint": "Reinstall the privileged VPN helper with: sw admin vpn multi-helper install. Then run vpn.profile.connect.v1 again."
+  },
   "SW_VPN_BRIDGE_NOT_READY": {
     "class": "unregistered",
     "hint": "Wait for the local Split-Tunnel Gateway bridge to finish joining Tailscale, then run vpn.gateway.reconcile.v1 again."
+  },
+  "SW_VPN_CAPTIVE_PORTAL": {
+    "class": "unregistered",
+    "hint": "Sign in to the Wi-Fi network in a browser, then run vpn.profile.connect.v1 again."
   },
   "SW_VPN_CERTIFICATE_REJECTED": {
     "class": "unregistered",
@@ -54,6 +78,14 @@
   "SW_VPN_INVALID_DOMAIN": {
     "class": "unregistered",
     "hint": "Retry vpn.profile.upsert.v1 or vpn.gateway.reconcile.v1 with a valid organisation domain suffix (not ts.net, a public suffix, .local/.arpa, or the VPN server hostname)."
+  },
+  "SW_VPN_LOCAL_DNS_UNRESPONSIVE": {
+    "class": "unregistered",
+    "hint": "Read the vpn View for the local routing state; if it stays unanswered, reinstall the helper with: sw admin vpn multi-helper install."
+  },
+  "SW_VPN_LOCAL_GATEWAY_UNREACHABLE": {
+    "class": "unregistered",
+    "hint": "Check the helper with sw vpn multi-helper status; if it is not running, reinstall it with: sw admin vpn multi-helper install."
   },
   "SW_VPN_NOT_CONNECTED": {
     "class": "unregistered",
@@ -106,5 +138,9 @@
   "SW_VPN_TUNNEL_SETUP_FAILED": {
     "class": "unregistered",
     "hint": "Reinstall the privileged VPN helper with: sw admin vpn multi-helper install. Then run vpn.profile.connect.v1 again."
+  },
+  "SW_VPN_UPSTREAM_DNS_MISSING": {
+    "class": "unregistered",
+    "hint": "Set the VPN's DNS server with vpn.profile.upsert.v1 (dns), then run vpn.profile.connect.v1 again."
   }
 }

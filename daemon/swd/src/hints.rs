@@ -354,6 +354,10 @@ pub const HINTS: &[Hint] = &[
         "Pairing tokens redeem once and expire; ask the host's owner for a fresh pairing, and check sw daemon status on the host.",
     ),
     hint(
+        "SW_SEAT_ACCESS_REQUEST_LIMIT",
+        "Ask the host's owner to approve or dismiss the pending access requests, then retry the same call with the same key.",
+    ),
+    hint(
         "SW_SEAT_STORE",
         "Check sw daemon status and the permissions of swd.seat-grants.db in the daemon's state directory.",
     ),
