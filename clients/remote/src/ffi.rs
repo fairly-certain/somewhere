@@ -244,11 +244,13 @@ impl RemoteSomewhereController {
         software: Option<SoftwareP256Identity>,
         clock: Arc<dyn HostClock>,
     ) -> Result<Arc<Self>, RemoteFfiError> {
+        let store_dir = std::env::temp_dir().join("sw-remote-controller");
+        crate::dial::sweep_stale_stores(&store_dir);
         Ok(Arc::new(Self {
             key: ControllerKey::new(signer)?,
             software,
             clock,
-            store_dir: Mutex::new(std::env::temp_dir().join("sw-remote-controller")),
+            store_dir: Mutex::new(store_dir),
             generation: AtomicU64::new(0),
             connect_lock: Mutex::new(()),
             hosts_lock: Mutex::new(()),
@@ -456,10 +458,12 @@ impl RemoteSomewhereController {
     /// Where the controller keeps its client store (default: the OS temp directory). Takes
     /// effect at the next connect.
     pub fn set_store_dir(&self, dir: String) {
+        let path = PathBuf::from(dir);
+        crate::dial::sweep_stale_stores(&path);
         *self
             .store_dir
             .lock()
-            .unwrap_or_else(PoisonError::into_inner) = PathBuf::from(dir);
+            .unwrap_or_else(PoisonError::into_inner) = path;
     }
 
     /// Whether a connection is set.

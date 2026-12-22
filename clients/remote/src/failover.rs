@@ -376,9 +376,13 @@ impl RemoteSomewhereController {
     }
 
     /// Priority out-of-band emergency lockdown targeting strictly `target_daemon`. Never waits
-    /// on `connect_lock`, never fails over to another host, races only the dial across direct
-    /// addresses (1.5 s connect / 3 s read) so exactly one lockdown POST is sent, and falls
-    /// back to `iroh` when direct routes cannot connect.
+    /// on `connect_lock` and never fails over to another host.
+    ///
+    /// Races only the TCP+TLS+exporter dial across direct addresses (1.5 s connect / 3 s I/O)
+    /// and sends strictly one POST on the winning direct stream without retrying on post-send
+    /// errors. Only if direct dialing fails before any POST is sent does it fall back to an
+    /// existing cached link for `target_daemon` (using the cached link's default timeout) and,
+    /// if that fails, to an ephemeral `iroh` route (3 s I/O timeout).
     pub fn engage_lockdown_for_host_json(
         self: &Arc<Self>,
         target_daemon: String,

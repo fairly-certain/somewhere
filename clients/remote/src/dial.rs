@@ -1,12 +1,13 @@
 //! Direct HTTPS and sovereign `iroh` dialing helpers shared by [`crate::ffi`] and
 //! [`crate::failover`].
 
+use std::collections::{BTreeSet, HashSet};
 use std::io;
 use std::ops::Deref;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::Duration;
 
 use sw_client_core::seat_auth::RelayDescriptor;
@@ -21,20 +22,132 @@ use crate::hosts::SavedHost;
 use crate::{EndpointAddr, EndpointId};
 
 static CORE_STORE_SEQ: AtomicU64 = AtomicU64::new(1);
+static ACTIVE_STORES: LazyLock<Mutex<HashSet<PathBuf>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
+
+const STORE_SUFFIXES: [&str; 5] = ["", "-wal", "-shm", "-journal", ".lock"];
+
+fn sibling_path(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+fn store_key(path: &Path) -> PathBuf {
+    match (
+        path.parent().and_then(|p| std::fs::canonicalize(p).ok()),
+        path.file_name(),
+    ) {
+        (Some(dir), Some(name)) => dir.join(name),
+        _ => path.to_path_buf(),
+    }
+}
+
+fn ctl_db_base_name(file_name: &str) -> Option<&str> {
+    STORE_SUFFIXES.iter().find_map(|suffix| {
+        file_name
+            .strip_suffix(suffix)
+            .filter(|base| base.starts_with("ctl-") && base.ends_with(".db") && base.len() > 7)
+    })
+}
+
+fn remove_store_files(db_path: &Path, include_lock: bool) {
+    for suffix in STORE_SUFFIXES {
+        if !include_lock && suffix == ".lock" {
+            continue;
+        }
+        let _ = std::fs::remove_file(sibling_path(db_path, suffix));
+    }
+}
+
+fn is_active_store(key: &Path) -> bool {
+    ACTIVE_STORES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .contains(key)
+}
+
+/// Removes stale unlocked `ctl-*.db` stores and their sidecars from `dir`.
+///
+/// Active in-process stores (tracked in `ACTIVE_STORES`) and externally locked stores
+/// (where `<db>.lock` cannot be acquired via `try_lock`) are left untouched. Non-`ctl-`
+/// files such as `hosts.json` are never touched.
+pub(crate) fn sweep_stale_stores(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut bases = BTreeSet::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if let Some(base) = name.to_str().and_then(ctl_db_base_name) {
+            bases.insert(base.to_owned());
+        }
+    }
+    if bases.is_empty() {
+        return;
+    }
+    let canon_dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    for base in bases {
+        let db_path = dir.join(&base);
+        let key = canon_dir.join(&base);
+        if is_active_store(&key) {
+            continue;
+        }
+        let lock_path = sibling_path(&db_path, ".lock");
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "home(files): probe a controller store's advisory lock file before sweeping stale ctl-*.db files"
+        )]
+        let lock_open = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock_path);
+        match lock_open {
+            Ok(file) => {
+                if file.try_lock().is_err() {
+                    continue;
+                }
+                if is_active_store(&key) {
+                    continue;
+                }
+                remove_store_files(&db_path, true);
+                drop(file);
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                if is_active_store(&key) {
+                    continue;
+                }
+                remove_store_files(&db_path, false);
+            }
+            Err(_) => continue,
+        }
+    }
+}
 
 /// Removes an ephemeral controller SQLite store and its sidecars on drop.
 struct TempStoreGuard {
     path: PathBuf,
+    key: PathBuf,
+}
+
+impl TempStoreGuard {
+    fn register(path: PathBuf) -> Self {
+        let key = store_key(&path);
+        ACTIVE_STORES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(key.clone());
+        Self { path, key }
+    }
 }
 
 impl Drop for TempStoreGuard {
     fn drop(&mut self) {
-        let base = self.path.as_os_str();
-        for suffix in ["", "-wal", "-shm", "-journal", ".lock"] {
-            let mut name = base.to_os_string();
-            name.push(suffix);
-            let _ = std::fs::remove_file(PathBuf::from(name));
-        }
+        remove_store_files(&self.path, true);
+        ACTIVE_STORES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.key);
     }
 }
 
@@ -60,7 +173,7 @@ impl ManagedCore {
     pub(crate) fn new(core: Arc<Core>, store_path: PathBuf) -> Arc<Self> {
         Arc::new(Self {
             core,
-            _store: TempStoreGuard { path: store_path },
+            _store: TempStoreGuard::register(store_path),
         })
     }
 }
@@ -93,7 +206,7 @@ pub(crate) fn open_ephemeral_core(
     if let Some(ms) = request_timeout_ms {
         config.request_timeout_ms = ms.max(1);
     }
-    let guard = TempStoreGuard { path };
+    let guard = TempStoreGuard::register(path);
     let core = open(config)?;
     Ok(Arc::new(ManagedCore {
         core,

@@ -265,6 +265,26 @@ fn temp_store_files(dir: &std::path::Path) -> Vec<String> {
         .collect()
 }
 
+fn wait_for_temp_store_cleanup(dir: &std::path::Path) {
+    // Losing tasks from a raced dial are aborted and may drop their ephemeral ManagedCore
+    // on a background thread shortly after the winning task returns.
+    let gate = (Mutex::new(false), Condvar::new());
+    for _ in 0..200 {
+        if temp_store_files(dir).is_empty() {
+            return;
+        }
+        let guard = gate.0.lock().unwrap();
+        let _ = gate
+            .1
+            .wait_timeout(guard, std::time::Duration::from_millis(5));
+    }
+    assert!(
+        temp_store_files(dir).is_empty(),
+        "ephemeral store files remained after cleanup: {:?}",
+        temp_store_files(dir)
+    );
+}
+
 fn answer_for(method: &str, target: &str, body: &Value) -> Value {
     match (method, target) {
         ("GET", "/v1/devices/seats") => {
@@ -517,10 +537,7 @@ fn lockdown_multi_address_sends_at_most_one_post_and_repair_replaces_pin() {
         "multi-address lockdown must send EXACTLY ONE POST"
     );
     drop(c);
-    assert!(
-        temp_store_files(store.path()).is_empty(),
-        "ephemeral store files must be removed after controller drop"
-    );
+    wait_for_temp_store_cleanup(store.path());
 }
 
 #[test]
@@ -605,7 +622,7 @@ fn lockdown_during_inflight_connect_with_failover_succeeds_without_store_locked(
     assert_eq!(connected["connected_daemon"], json!("dmn_host"));
 
     c.disconnect();
-    assert!(temp_store_files(store.path()).is_empty());
+    wait_for_temp_store_cleanup(store.path());
 }
 
 #[test]
@@ -666,7 +683,7 @@ fn failover_from_dead_single_address_primary_succeeds_without_store_locked() {
     assert_eq!(failed_over["is_failover"], json!(true));
 
     drop(c);
-    assert!(temp_store_files(store.path()).is_empty());
+    wait_for_temp_store_cleanup(store.path());
 }
 
 #[test]
@@ -695,7 +712,7 @@ fn reconnect_while_connected_to_single_address_host_succeeds() {
     assert_eq!(second["is_failover"], json!(false));
 
     drop(c);
-    assert!(temp_store_files(store.path()).is_empty());
+    wait_for_temp_store_cleanup(store.path());
 }
 
 #[test]
@@ -787,7 +804,7 @@ fn lockdown_lost_response_after_post_does_not_repost_to_cached_link() {
     assert_eq!(posts_a1, 0, "must not re-POST lockdown to cached link a1");
 
     drop(c);
-    assert!(temp_store_files(store.path()).is_empty());
+    wait_for_temp_store_cleanup(store.path());
 }
 
 #[test]
@@ -813,10 +830,7 @@ fn ephemeral_store_files_cleaned_up_after_lockdown_and_disconnect() {
     )
     .unwrap();
     assert_eq!(resp["locked"], json!(true));
-    assert!(
-        temp_store_files(store.path()).is_empty(),
-        "lockdown ephemeral store files must be removed immediately after return"
-    );
+    wait_for_temp_store_cleanup(store.path());
 
     c.connect_with_failover(false).unwrap();
     assert!(
@@ -824,8 +838,95 @@ fn ephemeral_store_files_cleaned_up_after_lockdown_and_disconnect() {
         "active link holds its ephemeral store while connected"
     );
     c.disconnect();
+    wait_for_temp_store_cleanup(store.path());
+}
+
+#[test]
+fn sweep_stale_stores_removes_unlocked_tmp_and_legacy_files_but_keeps_active_and_hosts_json() {
+    let (addr, _) = start_server();
+    let store = tempfile::tempdir().unwrap();
+
+    // Start a live controller connected in this process before creating stale files.
+    let live = controller(&store);
+    live.connect_direct_https(addr, Some(fixture().2), None)
+        .unwrap();
+    let live_files = temp_store_files(store.path());
     assert!(
-        temp_store_files(store.path()).is_empty(),
-        "disconnect must remove active link ephemeral store files"
+        !live_files.is_empty(),
+        "live connected controller must hold an active ephemeral store"
     );
+
+    // Seed hosts.json, unlocked crash leftovers, legacy files, orphan sidecar, and an
+    // externally locked store file.
+    let hosts_body = br#"{"primary_daemon":"dmn_host","hosts":[]}"#;
+    std::fs::write(store.path().join("hosts.json"), hosts_body).unwrap();
+
+    let unlocked_tmp = [
+        "ctl-tmp-99999-1.db",
+        "ctl-tmp-99999-1.db-wal",
+        "ctl-tmp-99999-1.db-shm",
+        "ctl-tmp-99999-1.db-journal",
+        "ctl-tmp-99999-1.db.lock",
+        "ctl-tmp-99999-3.db-wal",
+    ];
+    let unlocked_legacy = [
+        "ctl-0123456789abcdef-fedcba9876543210.db",
+        "ctl-0123456789abcdef-fedcba9876543210.db.lock",
+    ];
+    for name in unlocked_tmp.iter().chain(unlocked_legacy.iter()) {
+        std::fs::write(store.path().join(name), b"stale").unwrap();
+    }
+
+    let locked_db = store.path().join("ctl-tmp-99999-2.db");
+    let locked_lock = store.path().join("ctl-tmp-99999-2.db.lock");
+    std::fs::write(&locked_db, b"active-external").unwrap();
+    let lock_file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&locked_lock)
+        .unwrap();
+    lock_file.try_lock().unwrap();
+
+    // Sweeping on a fresh controller pointed at the same store dir.
+    let sweeper = RemoteSomewhereController::with_signer(
+        Arc::new(SoftwareP256Identity::generate().unwrap()),
+        Arc::new(FixedClock),
+    )
+    .unwrap();
+    sweeper.set_store_dir(store.path().display().to_string());
+
+    // Preserved: hosts.json, externally locked store, and in-process live store.
+    assert_eq!(
+        std::fs::read(store.path().join("hosts.json")).unwrap(),
+        hosts_body
+    );
+    assert!(locked_db.exists(), "externally locked db must survive");
+    assert!(locked_lock.exists(), "externally locked lock must survive");
+    for name in &live_files {
+        assert!(
+            store.path().join(name).exists(),
+            "in-process live store file {name} must survive"
+        );
+    }
+    let seats: Value = serde_json::from_str(&live.list_seats_json().unwrap()).unwrap();
+    assert_eq!(seats["local"]["daemon"], json!("dmn_host"));
+
+    // Removed: all unlocked ctl-tmp-* and legacy ctl-* files and sidecars.
+    for name in unlocked_tmp.iter().chain(unlocked_legacy.iter()) {
+        assert!(
+            !store.path().join(name).exists(),
+            "stale unlocked file {name} must be swept"
+        );
+    }
+
+    drop(lock_file);
+    drop(live);
+    for name in &live_files {
+        assert!(
+            !store.path().join(name).exists(),
+            "live store file {name} must be removed on drop"
+        );
+    }
 }
