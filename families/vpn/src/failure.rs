@@ -21,7 +21,7 @@ pub mod reason {
         /// A local full-tunnel VPN route is shadowing Tailscale while split-tunneling is enabled.
         SW_VPN_FULL_TUNNEL_CONFLICT => "Switch the conflicting VPN profile via vpn.profile.upsert.v1 (routing_mode=split_gateway) or disconnect it via vpn.profile.disconnect.v1.",
         /// The installed privileged multi-VPN helper speaks protocol v1 and must be upgraded to content-only v2.
-        SW_VPN_HELPER_UPGRADE_REQUIRED => "Upgrade the privileged VPN helper with: sudo sw vpn multi-helper install.",
+        SW_VPN_HELPER_UPGRADE_REQUIRED => "Upgrade the privileged VPN helper with: sw admin vpn multi-helper install.",
         /// A Tailscale Split DNS domain is currently owned by another nameserver and was not adopted.
         SW_VPN_SPLIT_DNS_CONFLICT => "Inspect the existing Tailscale Split DNS entry or re-run vpn.gateway.reconcile.v1 with take_over=true to adopt it.",
         /// The local Split-Tunnel Gateway bridge is not ready (no active Tailscale IP yet).

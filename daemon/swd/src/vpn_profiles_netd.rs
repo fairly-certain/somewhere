@@ -15,7 +15,7 @@ use sw_family_vpn::{
 use crate::vpn_profiles::HostVpnProfileStore;
 use crate::vpn_profiles_io::{StoredConfigProfile, read_auth_file};
 
-pub(crate) const LEGACY_MULTI_UPGRADE_MSG: &str = "Legacy sw-vpnd-multi helper is installed; run `sudo sw admin vpn multi-helper install` to upgrade directly to sw-netd.";
+pub(crate) const LEGACY_MULTI_UPGRADE_MSG: &str = "Legacy sw-vpnd-multi helper is installed; run `sw admin vpn multi-helper install` to upgrade directly to sw-netd.";
 
 fn trim_non_empty(raw: Option<&str>) -> Option<String> {
     raw.map(str::trim)

@@ -530,7 +530,7 @@ impl VpnGatewayController for HostVpnGatewayController {
             {
                 check.state = "fail".into();
                 check.detail = crate::vpn_profiles_netd::LEGACY_MULTI_UPGRADE_MSG.into();
-                check.fix = Some("sudo sw admin vpn multi-helper install".into());
+                check.fix = Some("sw admin vpn multi-helper install".into());
             }
             capabilities.extend(helper_checks);
 

@@ -281,7 +281,7 @@ impl MultiGateway {
             let lower = raw_err.to_ascii_lowercase();
             if lower.contains("openvpn") && lower.contains("not found") {
                 return Err(
-                    "OpenVPN is not reachable by the VPN helper. Install OpenVPN (`brew install openvpn`) and refresh the helper (`sudo sw admin vpn multi-helper install`)."
+                    "OpenVPN is not reachable by the VPN helper. Install OpenVPN (`brew install openvpn`) and refresh the helper (`sw admin vpn multi-helper install`)."
                         .into(),
                 );
             }

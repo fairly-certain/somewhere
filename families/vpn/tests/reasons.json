@@ -45,7 +45,7 @@
   },
   "SW_VPN_HELPER_UPGRADE_REQUIRED": {
     "class": "unregistered",
-    "hint": "Upgrade the privileged VPN helper with: sudo sw vpn multi-helper install."
+    "hint": "Upgrade the privileged VPN helper with: sw admin vpn multi-helper install."
   },
   "SW_VPN_INVALID_DOMAIN": {
     "class": "unregistered",
