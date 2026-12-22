@@ -55,6 +55,7 @@ pub mod faults;
 mod headroom;
 mod history;
 mod maintenance;
+mod rebuild;
 
 use std::cell::RefCell;
 use std::fs::{File, OpenOptions};

@@ -160,6 +160,10 @@ const DAEMON: RecordType = RecordType {
     body_schema: None,
 };
 
+/// The size past which the client's file is rebuilt without its cached pages. A full cache of every
+/// View's latest pages is a few megabytes.
+const CACHE_LIMIT_BYTES: u64 = 256 << 20;
+
 /// The client's store: one read-only connection and the `sw-store` writer.
 #[derive(Debug)]
 pub struct Store {
@@ -198,6 +202,18 @@ fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<IntentRecord> {
 
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
+        // Cached pages can always be fetched again, so an overgrown file sheds them and keeps the
+        // Intents. A failure here costs only disk space; the open below decides what matters.
+        match sw_store::Store::rebuild_without(path, &CATALOGUE, &[VIEWS.name], CACHE_LIMIT_BYTES) {
+            Ok(Some(before)) => {
+                tracing::info!(
+                    before,
+                    "the client store had outgrown its cache and was rebuilt"
+                );
+            }
+            Ok(None) => {}
+            Err(error) => tracing::warn!(%error, "the client store could not be rebuilt smaller"),
+        }
         let (store, opening) = sw_store::Store::open(path, &CATALOGUE)?;
         if let Opening::Replaced { aside } = &opening {
             tracing::warn!(
@@ -301,6 +317,10 @@ impl Store {
     }
 
     /// Caches a View page. A cache survives a killed app, not power loss.
+    ///
+    /// A continuation is keyed by the log position its first page was read at, so a newer first page
+    /// makes every earlier continuation unreachable. They go with it: a client that polls a View
+    /// longer than one page would otherwise keep every version of its later pages for ever.
     pub fn cache_view(
         &mut self,
         name: &str,
@@ -311,6 +331,12 @@ impl Store {
         now: i64,
     ) -> Result<()> {
         self.store.normal(|tx| {
+            if page.is_empty() {
+                tx.execute(
+                    "DELETE FROM views WHERE name = ?1 AND page <> ''",
+                    params![name],
+                )?;
+            }
             tx.execute(
                 "INSERT OR REPLACE INTO views (name, page, cursor, fold, body, fetched_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                 params![name, page, cursor, fold, body, now],
@@ -482,6 +508,65 @@ mod tests {
         );
         store.forget_view("machines").unwrap();
         assert!(store.cached_view("machines", "c1+1").unwrap().is_none());
+    }
+
+    #[test]
+    fn polling_a_long_view_keeps_only_its_latest_pages() {
+        let (_dir, mut store) = temp();
+        for position in 0..50 {
+            let cursor = format!("c{position}");
+            for page in ["", &format!("{cursor}+1"), &format!("{cursor}+2")] {
+                store
+                    .cache_view("providers", page, Some(&cursor), None, "{}", position)
+                    .unwrap();
+            }
+        }
+        let kept: i64 = store
+            .reader
+            .query_row("SELECT COUNT(*) FROM views", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(kept, 3);
+        assert!(store.cached_view("providers", "c49+2").unwrap().is_some());
+    }
+
+    #[test]
+    fn an_overgrown_store_sheds_its_cache_and_keeps_its_intents() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("client.db");
+        {
+            let mut store = Store::open(&path).unwrap();
+            store.put(&record("a", IntentState::Sent)).unwrap();
+            store.put(&record("d", IntentState::Draft)).unwrap();
+            let body = "x".repeat(4096);
+            for n in 0..200 {
+                store
+                    .cache_view("machines", &format!("p{n}"), None, None, &body, n)
+                    .unwrap();
+            }
+        }
+        let before = std::fs::metadata(&path).unwrap().len();
+        let was = sw_store::Store::rebuild_without(&path, &CATALOGUE, &["views"], 1024).unwrap();
+        assert_eq!(was, Some(before));
+        assert!(std::fs::metadata(&path).unwrap().len() < before / 4);
+        assert!(!dir.path().join("client.db-wal").exists());
+
+        let store = Store::open(&path).unwrap();
+        assert_eq!(
+            store.get(None, "a").unwrap().unwrap().state,
+            IntentState::Sent
+        );
+        assert_eq!(
+            store.get(None, "d").unwrap().unwrap().state,
+            IntentState::Draft
+        );
+        assert!(store.cached_view("machines", "p1").unwrap().is_none());
+    }
+
+    #[test]
+    fn a_store_in_use_is_never_rebuilt_underneath_its_owner() {
+        let (dir, _store) = temp();
+        let path = dir.path().join("client.db");
+        assert!(sw_store::Store::rebuild_without(&path, &CATALOGUE, &["views"], 0).is_err());
     }
 
     #[test]
