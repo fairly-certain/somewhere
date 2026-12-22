@@ -77,7 +77,14 @@ pub(crate) fn tunnel_spec_changed(existing: &NetdProfileMeta, updated: &NetdProf
         || existing.config.get("routing_mode") != updated.config.get("routing_mode")
         || existing.config.get("full_tunnel") != updated.config.get("full_tunnel")
         || existing.config.get("route_nopull") != updated.config.get("route_nopull")
-        || existing.config.get("mfa_mode") != updated.config.get("mfa_mode")
+}
+
+/// Whether saving `updated` leaves the live session running on settings it no longer has. How
+/// to sign in matters only while signing in: a connected tunnel outlives a change to it.
+fn makes_session_stale(existing: &NetdProfileStatus, updated: &NetdProfileMeta) -> bool {
+    tunnel_spec_changed(&existing.meta, updated)
+        || (existing.state.trim() != "connected"
+            && existing.meta.config.get("mfa_mode") != updated.config.get("mfa_mode"))
 }
 
 fn is_partial_wireguard_without_config(stored: &StoredConfigProfile) -> bool {
@@ -305,7 +312,7 @@ impl HostVpnProfileStore {
         {
             if let Some(ex) = existing
                 && has_active_netd_session(ex)
-                && tunnel_spec_changed(&ex.meta, &req.meta)
+                && makes_session_stale(ex, &req.meta)
             {
                 let read_rev = ex.meta.revision;
                 let disc_key = self.next_idempotency_key("disconnect", &stored.id);

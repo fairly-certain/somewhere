@@ -2354,7 +2354,7 @@ profiles:
     }
 
     #[tokio::test]
-    async fn mfa_mode_change_triggers_tunnel_spec_changed_and_disconnects_active_mfa_session() {
+    async fn mfa_mode_change_restarts_a_sign_in_and_leaves_a_connected_tunnel_up() {
         let dir = tempfile::tempdir().expect("tempdir");
         let netd_http = Arc::new(FakeNetdHttp::default());
         let mut store = HostVpnProfileStore::new(dir.path(), Arc::new(FixedClock), Vec::new());
@@ -2367,28 +2367,27 @@ profiles:
         create.make_default = true;
         store.upsert(create).await.expect("create mfa-edit");
 
-        // Direct unit check on tunnel_spec_changed for mfa_mode.
-        {
-            let st = netd_http.state.lock().expect("lock");
-            let base = st.profiles["mfa-edit"].meta.clone();
-            assert!(!crate::vpn_profiles_netd_sync::tunnel_spec_changed(
-                &base, &base
-            ));
-            let mut changed = base.clone();
-            changed
-                .config
-                .insert("mfa_mode".into(), json!("static_challenge"));
-            assert!(
-                crate::vpn_profiles_netd_sync::tunnel_spec_changed(&base, &changed),
-                "editing mfa_mode must mark tunnel_spec_changed == true"
-            );
-        }
-
-        // End-to-end: editing mfa_mode while in needs_code or authenticating must disconnect
-        // before PUT so stale MFA session encoding is not kept alive.
-        for (state, attempt_id, next_mode) in [
-            ("needs_code", "att-mfa-1", VpnMfaMode::StaticChallenge),
-            ("authenticating", "att-mfa-2", VpnMfaMode::OtpPrompt),
+        // A sign-in under way restarts before the PUT, so no stale MFA encoding is kept alive.
+        // A connected tunnel has finished signing in: saving how to sign in cut it off.
+        for (state, attempt_id, next_mode, log) in [
+            (
+                "needs_code",
+                "att-mfa-1",
+                VpnMfaMode::StaticChallenge,
+                &["DISCONNECT:mfa-edit", "PUT:mfa-edit"][..],
+            ),
+            (
+                "authenticating",
+                "att-mfa-2",
+                VpnMfaMode::OtpPrompt,
+                &["DISCONNECT:mfa-edit", "PUT:mfa-edit"][..],
+            ),
+            (
+                "connected",
+                "att-mfa-3",
+                VpnMfaMode::StaticChallenge,
+                &["PUT:mfa-edit"][..],
+            ),
         ] {
             {
                 let mut st = netd_http.state.lock().expect("lock");
@@ -2405,11 +2404,7 @@ profiles:
                 .unwrap_or_else(|e| panic!("edit mfa_mode in {state}: {e}"));
 
             let st = netd_http.state.lock().expect("lock");
-            assert_eq!(
-                st.op_log,
-                vec!["DISCONNECT:mfa-edit", "PUT:mfa-edit"],
-                "mfa_mode edit in {state:?} must disconnect before PUT"
-            );
+            assert_eq!(st.op_log, log, "mfa_mode edit in {state:?}");
             assert_eq!(
                 st.profiles["mfa-edit"]
                     .meta
