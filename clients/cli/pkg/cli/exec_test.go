@@ -210,6 +210,7 @@ func startExecFakeDaemon(t *testing.T) *execFakeDaemon {
 	}
 
 	ops := map[string]*contract.Operation{}
+	keys := map[string]*contract.Operation{}
 	opEOF := map[string]chan struct{}{}
 	opTermInputs := map[string][]contract.TerminalInput{}
 	getOpEOF := func(id string) chan struct{} {
@@ -715,8 +716,21 @@ func startExecFakeDaemon(t *testing.T) *execFakeDaemon {
 			op.Result = &res
 		}
 		ops[id] = op
+		keys[in.Key] = op
 		f.mu.Unlock()
 		writeJSON(w, http.StatusAccepted, op)
+	})
+	// A command cancelled with chunks in flight leaves their Intents pending, and the next
+	// command asks for each by key, so the fake has to answer as swd does.
+	mux.HandleFunc("GET /v1/intents/{key}", func(w http.ResponseWriter, r *http.Request) {
+		f.mu.Lock()
+		op := keys[r.PathValue("key")]
+		f.mu.Unlock()
+		if op == nil {
+			writeJSON(w, http.StatusNotFound, map[string]any{"error": map[string]any{"code": "failed", "reason": "SW_INTENT_UNKNOWN", "message": "no Operation for key"}})
+			return
+		}
+		writeJSON(w, http.StatusOK, op)
 	})
 	mux.HandleFunc("GET /v1/operations/{id}", func(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
