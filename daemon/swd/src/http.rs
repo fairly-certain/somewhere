@@ -257,6 +257,27 @@ async fn build_outgoing(request: &HttpRequest) -> Result<hyper::Request<HttpBody
     builder.body(body).map_err(|e| failed(request, e))
 }
 
+/// Whether a send failed because the server had closed the kept connection. The close can
+/// land at any point of the send, and each point has its own error: before it the sender is
+/// closed or the request cancelled, during it the write breaks, after it no answer comes.
+fn server_hung_up(error: &hyper::Error) -> bool {
+    use std::io::ErrorKind;
+    if error.is_closed() || error.is_canceled() || error.is_incomplete_message() {
+        return true;
+    }
+    std::error::Error::source(error)
+        .and_then(|e| e.downcast_ref::<std::io::Error>())
+        .is_some_and(|e| {
+            matches!(
+                e.kind(),
+                ErrorKind::BrokenPipe
+                    | ErrorKind::ConnectionReset
+                    | ErrorKind::ConnectionAborted
+                    | ErrorKind::NotConnected
+            )
+        })
+}
+
 async fn exchange(request: &HttpRequest) -> Result<HttpResponse, ProcessError> {
     let request_close = wants_close(&request.headers);
     let poolable = !request_close
@@ -285,9 +306,7 @@ async fn exchange(request: &HttpRequest) -> Result<HttpResponse, ProcessError> {
     let outgoing = build_outgoing(request).await?;
     let response = match conn.sender.send_request(outgoing).await {
         Ok(resp) => resp,
-        Err(e)
-            if reused && poolable && idempotent && (e.is_closed() || e.is_incomplete_message()) =>
-        {
+        Err(e) if reused && poolable && idempotent && server_hung_up(&e) => {
             drop(conn);
             conn = dial_conn(&request.socket)
                 .await
@@ -1092,6 +1111,66 @@ mod tests {
             "retried once on fresh connection"
         );
         server.await.unwrap();
+    }
+
+    /// A connection whose every write fails with the given kind and whose reads never end.
+    struct Breaking(std::io::ErrorKind);
+
+    impl tokio::io::AsyncRead for Breaking {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            _: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Pending
+        }
+    }
+
+    impl tokio::io::AsyncWrite for Breaking {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            _: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            std::task::Poll::Ready(Err(self.0.into()))
+        }
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    // The helper closed a kept connection as swd wrote to it: the write broke, and one
+    // status read in a while failed with "connection error" instead of asking again.
+    #[tokio::test]
+    async fn a_write_onto_a_closed_connection_counts_as_the_server_hanging_up() {
+        use std::io::ErrorKind;
+
+        for (kind, hung_up) in [
+            (ErrorKind::BrokenPipe, true),
+            (ErrorKind::ConnectionReset, true),
+            (ErrorKind::PermissionDenied, false),
+        ] {
+            let (mut sender, conn) =
+                hyper::client::conn::http1::handshake(TokioIo::new(Breaking(kind)))
+                    .await
+                    .unwrap();
+            let driver = tokio::spawn(conn);
+            let error = sender
+                .send_request(hyper::Request::new(Full::new(Bytes::new())))
+                .await
+                .unwrap_err();
+            assert_eq!(server_hung_up(&error), hung_up, "{kind:?}: {error:?}");
+            driver.abort();
+        }
     }
 
     #[tokio::test]
