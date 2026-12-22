@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -545,6 +546,42 @@ func (b *Bridge) WorkVPNConfig() workvpn.Config {
 		}
 		cfg, _ = workvpn.ProtectEndpoint(cfg, host)
 	}
+	return b.answerPubliclyWhileOff(cfg)
+}
+
+// answerPubliclyWhileOff turns the rules of VPNs that are off into direct ones. The tailnet sends
+// every lookup under a shared domain here, so refusing them while the VPN is off would take the
+// organisation's public sites away from every device sharing was meant to help. A VPN that is
+// connecting or signing in again keeps its rules: its names should wait for it, not go elsewhere.
+func (b *Bridge) answerPubliclyWhileOff(cfg workvpn.Config) workvpn.Config {
+	if b.DNSMode() == "vpn_only" {
+		return cfg
+	}
+	off := map[string]bool{}
+	for _, st := range b.manager.List() {
+		if b.opts.ProfileID != "" && st.ID != b.opts.ProfileID {
+			continue
+		}
+		stopped := st.State == multivpn.StateDisconnected || st.State == multivpn.StateFailed ||
+			st.State == multivpn.StateAuthFailed || st.State == multivpn.StateOff
+		for _, raw := range st.Domains {
+			if d := normalizeGatewaySuffix(raw); d != "" {
+				if wasOff, seen := off[d]; !seen || wasOff {
+					off[d] = stopped
+				}
+			}
+		}
+	}
+	proxied := make([]string, 0, len(cfg.ProxyDomains))
+	direct := slices.Clone(cfg.DirectDomains)
+	for _, rule := range cfg.ProxyDomains {
+		if off[rule] && !slices.Contains(direct, rule) {
+			direct = append(direct, rule)
+			continue
+		}
+		proxied = append(proxied, rule)
+	}
+	cfg.ProxyDomains, cfg.DirectDomains = proxied, direct
 	return cfg
 }
 

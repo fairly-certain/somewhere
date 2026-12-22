@@ -1461,6 +1461,10 @@ func TestPinnedBridgeExcludesOtherDisabledProfileDomainsAndProxyFailsClosedOnEmp
 	}); err != nil {
 		t.Fatal(err)
 	}
+	// Connected, so its names are the VPN's to answer rather than public ones.
+	if err := vpnMgr.AttachTunnel("corp", &recordingDNSTunnel{id: "corp"}); err != nil {
+		t.Fatal(err)
+	}
 	if err := vpnMgr.Upsert(multivpn.ProfileConfig{
 		ID:      "disabled-vpn",
 		Driver:  multivpn.DriverOpenVPN,
