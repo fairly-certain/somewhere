@@ -519,21 +519,16 @@ fn compose(
     )
     .map_err(composition_error)?;
     // After the machines family, which folds the readiness View the vpn checklist updates.
-    let vpn_keeper = if extras.vpn_family() {
-        crate::vpn::register(
-            &mut composer,
-            config,
-            config_path,
-            &paths.home,
-            clock.clone(),
-            runner,
-            Some(scoped_secrets.clone()),
-            Some(bundle_setup.roles.clone()),
-            |c| extras.follow_vpn(c),
-        )?
-    } else {
-        None
-    };
+    let vpn_keeper = crate::vpn::register(
+        &mut composer,
+        extras,
+        config,
+        &paths.home,
+        clock.clone(),
+        runner,
+        scoped_secrets.clone(),
+        bundle_setup.roles.clone(),
+    )?;
     crate::pipelines::register(
         &mut composer,
         config,
@@ -1032,9 +1027,7 @@ async fn lifetime(
         daemon.clone(),
         clock.clone(),
     ));
-    if let Some(keeper) = serving.vpn_keeper {
-        background.spawn(keeper.run(daemon.clone()));
-    }
+    background.spawn(crate::vpn_keeper::run(serving.vpn_keeper, daemon.clone()));
     bundles::restore_and_start(&daemon, reads.extensions).await;
     startup_intents::spawn(&mut background, serving.startup_intents, &daemon, recovery);
     // The web proxy serves until the driver exits, its tasks owned by this future.

@@ -29,7 +29,7 @@ const FIRST_RETRY: SignedDuration = SignedDuration::from_secs(15);
 const LAST_RETRY: SignedDuration = SignedDuration::from_mins(5);
 const CONTEXT: &str = "default";
 
-/// The keeper, which acts only once [`Keeper::run`] is spawned.
+/// The keeper, which acts only once [`run`] is spawned with it.
 #[derive(Debug)]
 #[must_use = "nothing restores the VPN until the keeper runs"]
 pub(crate) struct Keeper {
@@ -147,9 +147,15 @@ impl Memory {
     }
 }
 
+/// Runs `keeper`, when this daemon has one, until the daemon's lifetime ends.
+pub(crate) async fn run(keeper: Option<Keeper>, daemon: Daemon) {
+    if let Some(keeper) = keeper {
+        keeper.watch(daemon).await;
+    }
+}
+
 impl Keeper {
-    /// Watches until the daemon's lifetime ends.
-    pub(crate) async fn run(self, daemon: Daemon) {
+    async fn watch(self, daemon: Daemon) {
         let mut memory = Memory::default();
         loop {
             if self.tick(&mut memory).await {

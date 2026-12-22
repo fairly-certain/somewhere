@@ -179,7 +179,6 @@ fn declarative_profiles_from_config(
 #[allow(clippy::too_many_arguments)]
 fn reach(
     config: &Config,
-    _config_path: &Path,
     home: &Path,
     clock: Arc<dyn Clock>,
     runner: Arc<dyn ProcessRunner>,
@@ -231,23 +230,25 @@ fn reach(
 }
 
 /// Registers the Multi-VPN & Split-Tunnel Gateway family with conditions onto `composer`, and
-/// answers the keeper to run while the daemon serves, unless this daemon leaves the VPN alone.
+/// answers the keeper to run while the daemon serves. Neither where `extras` has no VPN family, and
+/// no keeper where it leaves the VPN alone.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn register(
     composer: &mut sw_core::Composer,
+    extras: &dyn crate::serve::Extras,
     config: &Config,
-    config_path: &Path,
     home: &Path,
     clock: Arc<dyn Clock>,
     runner: Arc<dyn ProcessRunner>,
-    secrets: Option<Arc<dyn SecretReader>>,
-    roles: Option<sw_extensions::Roles>,
-    follow_vpn: impl FnOnce(bool) -> bool,
+    secrets: Arc<dyn SecretReader>,
+    roles: sw_extensions::Roles,
 ) -> Result<Option<crate::vpn_keeper::Keeper>, SwdError> {
+    if !extras.vpn_family() {
+        return Ok(None);
+    }
     let mode_options = mode_options(config)?;
-    let configured = mode_options.mode != VpnMode::None;
-    let follow = follow_vpn(configured);
-    let (reach, keeper) = reach(config, config_path, home, clock, runner, secrets, roles)?;
+    let follow = extras.follow_vpn(mode_options.mode != VpnMode::None);
+    let (reach, keeper) = reach(config, home, clock, runner, Some(secrets), Some(roles))?;
     sw_family_vpn::register_with_conditions(
         composer,
         sw_family_vpn::Settings { follow },
