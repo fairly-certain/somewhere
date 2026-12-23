@@ -77,7 +77,7 @@ async fn restart_revokes_only_the_hosted_principal() {
     accept(&host).await.unwrap();
     drop(host);
     let host = rebuild();
-    assert!(locked(&host.active_hosted_screen).is_none());
+    assert!(locked(&host.hosted_screens).is_empty());
     host.teardown_principal(PrincipalKind::Daemon, "dmn_other")
         .await
         .unwrap();
@@ -87,7 +87,7 @@ async fn restart_revokes_only_the_hosted_principal() {
         .await
         .unwrap();
     assert_eq!(agent.active_count(), 0);
-    assert!(host.seat.store.hosted().unwrap().is_none());
+    assert!(host.seat.store.hosted().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -110,7 +110,7 @@ async fn restart_recovers_device_and_controller_without_binding_token() {
         let db = rusqlite::Connection::open(dir.path().join("swd.seat-grants.db")).unwrap();
         let raw: String = db
             .query_row(
-                "SELECT value FROM seat_state WHERE key='hosted-screen'",
+                "SELECT value FROM seat_state WHERE key GLOB 'hosted-screen:*'",
                 [],
                 |r| r.get(0),
             )
@@ -141,7 +141,7 @@ async fn restart_recovers_device_and_controller_without_binding_token() {
                 .unwrap();
         }
         assert_eq!(agent.active_count(), 0);
-        assert!(host.seat.store.hosted().unwrap().is_none());
+        assert!(host.seat.store.hosted().unwrap().is_empty());
     }
 }
 
@@ -200,8 +200,8 @@ async fn restart_probe_failure_retains_owner_and_blocks_conflicting_admission() 
             .as_str(),
         "SW_DEVICE_AGENT_IO"
     );
-    assert!(host.seat.store.hosted().unwrap().is_some());
-    assert!(locked(&host.active_hosted_screen).is_none());
+    assert!(!host.seat.store.hosted().unwrap().is_empty());
+    assert!(locked(&host.hosted_screens).is_empty());
     *locked(&agent.state.status_fault) = None;
     let err = host
         .accept_screen_offer_impl(
@@ -212,10 +212,7 @@ async fn restart_probe_failure_retains_owner_and_blocks_conflicting_admission() 
         .unwrap_err();
     assert_eq!(err.reason.as_str(), "SW_DEVICE_SEAT_BUSY");
     assert_eq!(agent.active_count(), 1);
-    assert_eq!(
-        locked(&host.active_hosted_screen).as_ref().unwrap().daemon,
-        VIEWER
-    );
+    assert_eq!(locked(&host.hosted_screens)[0].daemon, VIEWER);
     host.teardown_all_sessions().await.unwrap();
     assert_eq!(agent.active_count(), 0);
 }
@@ -377,7 +374,7 @@ async fn boot_finishes_revocation_interrupted_before_teardown() {
     let host = rebuild();
     host.recover_host_at_boot().await.unwrap();
     assert_eq!(agent.active_count(), 0);
-    assert!(host.seat.store.hosted().unwrap().is_none());
+    assert!(host.seat.store.hosted().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -403,7 +400,7 @@ async fn host_reservation_is_durable_before_the_agent_can_publish() {
     let db = rusqlite::Connection::open(dir.path().join("swd.seat-grants.db")).unwrap();
     let raw: String = db
         .query_row(
-            "SELECT value FROM seat_state WHERE key='hosted-screen'",
+            "SELECT value FROM seat_state WHERE key GLOB 'hosted-screen:*'",
             [],
             |row| row.get(0),
         )
@@ -417,7 +414,7 @@ async fn host_reservation_is_durable_before_the_agent_can_publish() {
     assert_eq!(owner["session_id"], "screen-v2");
     gate.notify_one();
     offer.await.unwrap();
-    let committed = host.seat.store.hosted().unwrap().unwrap();
+    let committed = host.seat.store.hosted().unwrap().pop().unwrap();
     assert!(!committed.pending);
     assert_eq!(owner["epoch"], committed.generation);
     host.teardown_all_sessions().await.unwrap();

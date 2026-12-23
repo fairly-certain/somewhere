@@ -154,7 +154,7 @@ async fn pair_redeems_once_enrols_the_controller_and_lockdown_tears_sessions_dow
             .admit_screen_offer(&relay, &mut offer(Some(&req), None))
             .is_ok()
     );
-    *locked(&coord.active_hosted_screen) = Some(HostedScreenLink {
+    *locked(&coord.hosted_screens) = vec![HostedScreenLink {
         daemon: "dmn_relay".into(),
         node: "node-dmn_relay".into(),
         session_id: "screen-hosted".into(),
@@ -165,15 +165,15 @@ async fn pair_redeems_once_enrols_the_controller_and_lockdown_tears_sessions_dow
         pending: false,
         seat: None,
         allow_input: None,
-    });
-    *locked(&coord.active_viewed_screen) = Some(ViewedScreenLink {
+    }];
+    *locked(&coord.viewed_screens) = vec![ViewedScreenLink {
         daemon: "dmn_far".into(),
         node: "node-far".into(),
         session_id: "screen-viewed".into(),
         owner_client_device_id: None,
         agent_owned: false,
         generation: 2,
-    });
+    }];
 
     // A remote controller may not clear a lockdown, nor engage one without authority.
     let err = coord
@@ -207,8 +207,8 @@ async fn pair_redeems_once_enrols_the_controller_and_lockdown_tears_sessions_dow
     assert_eq!(locked_down["locked"], json!(true));
     assert_eq!(locked_down["sessions_closed"], json!(2));
     assert_eq!(locked_down["leases_revoked"], json!(1));
-    assert!(locked(&coord.active_hosted_screen).is_none());
-    assert!(locked(&coord.active_viewed_screen).is_none());
+    assert!(locked(&coord.hosted_screens).is_empty());
+    assert!(locked(&coord.viewed_screens).is_empty());
     let t = clock.now().as_second();
     let req = seat_request(
         11,
@@ -278,7 +278,7 @@ async fn revoking_a_device_grant_tears_down_its_hosted_session_at_once() {
             .is_err()
     );
 
-    *locked(&coord.active_hosted_screen) = Some(HostedScreenLink {
+    *locked(&coord.hosted_screens) = vec![HostedScreenLink {
         daemon: "dmn_relay".into(),
         node: "node".into(),
         session_id: "screen-x".into(),
@@ -289,7 +289,7 @@ async fn revoking_a_device_grant_tears_down_its_hosted_session_at_once() {
         pending: false,
         seat: None,
         allow_input: None,
-    });
+    }];
     let revoked = coord
         .seat_admin_impl(SeatAdminOp::Revoke(SeatRevokeRequest {
             principal_id: Some(key_id.clone()),
@@ -298,7 +298,7 @@ async fn revoking_a_device_grant_tears_down_its_hosted_session_at_once() {
         .await
         .expect("revoke");
     assert_eq!(revoked["revoked"][0]["principal_id"], json!(key_id));
-    assert!(locked(&coord.active_hosted_screen).is_none());
+    assert!(locked(&coord.hosted_screens).is_empty());
     let now = coord.now_s();
     assert!(
         coord

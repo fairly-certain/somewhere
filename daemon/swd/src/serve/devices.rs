@@ -77,10 +77,13 @@ pub(super) struct Coordinator {
     edges: Mutex<BTreeMap<String, String>>,
     arbiter: arb::DirectionArbiter,
     remediation_policy: route::RemediationPolicy,
-    pub(super) active_hosted_screen: Arc<Mutex<Option<HostedScreenLink>>>,
+    /// The screen sessions this host shows to other devices, one per viewing device.
+    pub(super) hosted_screens: Arc<Mutex<Vec<HostedScreenLink>>>,
     pub(super) host_rollbacks: Mutex<tokio::task::JoinSet<()>>,
     pub(super) host_stop_retries: Arc<Mutex<std::collections::BTreeSet<u64>>>,
-    pub(super) active_viewed_screen: Mutex<Option<ViewedScreenLink>>,
+    /// The remote screens viewed through this daemon: at most one for the local owner and one
+    /// for each enrolled client device.
+    pub(super) viewed_screens: Mutex<Vec<ViewedScreenLink>>,
     pub(super) pending_screen_cleanups: Mutex<Vec<ViewedScreenLink>>,
     next_screen_gen: AtomicU64,
     pub(super) peer_cache: Mutex<BTreeMap<String, (u64, u64, i64, Value)>>,
@@ -106,9 +109,11 @@ impl Coordinator {
             seat_store::SeatGrantStore::open(&home.join("swd.seat-grants.db"), &grants_path, now);
         let next_epoch = store
             .hosted()
-            .ok()
-            .flatten()
-            .map_or(1, |h| h.generation.saturating_add(1));
+            .unwrap_or_default()
+            .iter()
+            .map(|h| h.generation.saturating_add(1))
+            .max()
+            .unwrap_or(1);
         let pending = store.pending_screen_cleanups().unwrap_or_else(|error| {
             tracing::warn!(error = %error.message, "seat.screen: could not restore pending stops");
             Vec::new()
@@ -121,10 +126,10 @@ impl Coordinator {
             edges: Mutex::new(edges),
             arbiter: arb::DirectionArbiter::new(),
             remediation_policy: route::RemediationPolicy::from_env(),
-            active_hosted_screen: Arc::default(),
+            hosted_screens: Arc::default(),
             host_rollbacks: Mutex::default(),
             host_stop_retries: Arc::default(),
-            active_viewed_screen: Mutex::new(None),
+            viewed_screens: Mutex::default(),
             pending_screen_cleanups: Mutex::new(pending),
             next_screen_gen: AtomicU64::new(next_epoch),
             peer_cache: Mutex::new(BTreeMap::new()),

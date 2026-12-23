@@ -153,8 +153,8 @@ impl Coordinator {
         let answer = verify_agent_reply(&reply?, req, own_ips, self_view)?;
         // The new viewer pin replaces the old for status and a later re-offer; the owner
         // tuple, admitting seat and epoch stay as they were.
-        let mut slot = locked(&self.active_hosted_screen);
-        if let Some(live) = slot.as_mut().filter(|l| l.generation == link.generation) {
+        let mut hosted = locked(&self.hosted_screens);
+        if let Some(live) = hosted.iter_mut().find(|l| l.generation == link.generation) {
             live.viewer_node_id.clone_from(&req.viewer_node_id);
             self.seat.store.save_hosted(live)?;
         }
@@ -169,9 +169,8 @@ impl Coordinator {
         node: &str,
         session_id: &str,
     ) -> Result<HostedScreenLink, EffectError> {
-        let memory = locked(&self.active_hosted_screen).clone();
         let durable = self.seat.store.hosted()?;
-        let Some(link) = memory.filter(|l| l.session_id == session_id) else {
+        let Some(link) = self.hosted_screen(session_id) else {
             return Err(not_found(session_id, "this host is not hosting it"));
         };
         if link.daemon != daemon || link.node != node {
@@ -184,7 +183,7 @@ impl Coordinator {
         if link.pending {
             return Err(not_found(session_id, "it has not been accepted yet"));
         }
-        let recorded = durable.is_some_and(|d| {
+        let recorded = durable.iter().any(|d| {
             d.generation == link.generation
                 && d.session_id == link.session_id
                 && d.daemon == link.daemon
@@ -283,8 +282,8 @@ impl Coordinator {
         EffectError { message, ..base }
     }
 
-    /// Retries the exact stop of `link` until the agent confirms it, while `link` still
-    /// holds the host slot, then forgets it. Deduplicated per hosted generation so repeated
+    /// Retries the exact stop of `link` until the agent confirms it, while `link` is still
+    /// recorded, then forgets it. Deduplicated per hosted generation so repeated
     /// replacement requests during an agent outage never accumulate retry workers.
     fn queue_host_stop_retry(&self, link: &HostedScreenLink) {
         struct RetryGuard(
@@ -296,7 +295,7 @@ impl Coordinator {
                 locked(&self.0).remove(&self.1);
             }
         }
-        let slot = self.active_hosted_screen.clone();
+        let hosted = self.hosted_screens.clone();
         let store = self.seat.store.clone();
         let socket = self.seat_socket_override.clone();
         let clock = self.clock.clone();
@@ -315,10 +314,7 @@ impl Coordinator {
                     .sleep(jiff::SignedDuration::from_secs(STOP_RETRY_SECS))
                     .await;
                 let _host = host_lock.lock().await;
-                if !locked(&slot)
-                    .as_ref()
-                    .is_some_and(|l| l.generation == generation)
-                {
+                if !locked(&hosted).iter().any(|l| l.generation == generation) {
                     return;
                 }
                 let req = json!({"op": "stop_screen_session", "session_id": sid});
@@ -327,10 +323,7 @@ impl Coordinator {
                     if let Err(error) = store.clear_hosted(generation) {
                         tracing::warn!(error = %error.message, "seat.screen: host record retained");
                     }
-                    let mut active = locked(&slot);
-                    if active.as_ref().is_some_and(|l| l.generation == generation) {
-                        *active = None;
-                    }
+                    locked(&hosted).retain(|l| l.generation != generation);
                     return;
                 }
             }

@@ -24,18 +24,18 @@ impl Coordinator {
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty());
 
-        let viewed = { locked(&self.active_viewed_screen).clone() };
-        let hosted = match locked(&self.active_hosted_screen).clone() {
-            Some(link) => Some(link),
-            None => match self.seat.store.hosted() {
+        let viewed = locked(&self.viewed_screens).clone();
+        let mut hosted = locked(&self.hosted_screens).clone();
+        if hosted.is_empty() {
+            hosted = match self.seat.store.hosted() {
                 Ok(saved) => saved,
-                Err(error) if viewed.is_some() || peer.is_some() => {
+                Err(error) if !viewed.is_empty() || peer.is_some() => {
                     tracing::warn!(error=%error.message,"seat.screen: host state unavailable during viewer cleanup");
-                    None
+                    Vec::new()
                 }
                 Err(error) => return Err(error),
-            },
-        };
+            };
+        }
         let own_daemon = self.own_daemon_id_str();
         let peer_is_self = peer.as_deref().is_some_and(|p| self.is_self_target(p));
 
@@ -55,12 +55,12 @@ impl Coordinator {
                 Some(_) if peer_is_self => h_daemon == own_daemon,
                 Some(p) => h_daemon == p,
             };
-            let owned_hosted = hosted.as_ref().filter(|h| {
+            let owned_hosted = hosted.iter().find(|h| {
                 h.session_id == *sid
                     && h.owner_client_device_id.as_deref() == Some(caller_dev_id.as_str())
                     && peer_matches_hosted(&h.daemon)
             });
-            let owned_viewed = viewed.as_ref().filter(|v| {
+            let owned_viewed = viewed.iter().find(|v| {
                 !peer_is_self
                     && v.session_id == *sid
                     && v.owner_client_device_id.as_deref() == Some(caller_dev_id.as_str())
@@ -76,7 +76,7 @@ impl Coordinator {
                 ));
             }
             self.stop_matching_screens(
-                owned_hosted,
+                owned_hosted.map(std::slice::from_ref).unwrap_or_default(),
                 owned_viewed.map(|v| self.stop_viewed_link(v)),
                 false,
                 None,
@@ -88,41 +88,48 @@ impl Coordinator {
         // Local socket owner path: normalize self-target peer alias to own_daemon.
         let match_hosted_peer =
             |h_daemon: &str, p: &str| h_daemon == p || (peer_is_self && h_daemon == own_daemon);
-        let stop_hosted = match (&peer, &session_id, &hosted) {
-            (Some(p), Some(s), Some(h))
-                if match_hosted_peer(&h.daemon, p) && h.session_id == *s =>
-            {
-                Some(h.clone())
-            }
-            (Some(p), None, Some(h)) if match_hosted_peer(&h.daemon, p) => Some(h.clone()),
-            (None, Some(s), Some(h)) if h.session_id == *s => Some(h.clone()),
-            (None, None, Some(h)) => Some(h.clone()),
-            _ => None,
-        };
-        let stop_viewed = if peer_is_self {
-            None
-        } else {
-            match (&peer, &session_id, &viewed) {
-                (Some(p), Some(s), Some(v)) if v.daemon == *p && v.session_id == *s => {
-                    Some(v.clone())
-                }
-                (Some(p), None, Some(v)) if v.daemon == *p => Some(v.clone()),
-                (None, Some(s), Some(v)) if v.session_id == *s => Some(v.clone()),
-                (None, None, Some(v)) => Some(v.clone()),
-                (Some(p), Some(s), _) if stop_hosted.is_none() => Some(ViewedScreenLink {
-                    daemon: p.clone(),
-                    node: String::new(),
-                    session_id: s.clone(),
-                    owner_client_device_id: None,
-                    agent_owned: false,
-                    generation: 0,
-                }),
-                _ => None,
-            }
-        };
+        let stop_hosted: Vec<_> = hosted
+            .into_iter()
+            .filter(|h| {
+                peer.as_deref()
+                    .is_none_or(|p| match_hosted_peer(&h.daemon, p))
+                    && session_id.as_ref().is_none_or(|s| h.session_id == *s)
+            })
+            .collect();
+        let mut stop_viewed: Vec<_> = viewed
+            .into_iter()
+            .filter(|v| {
+                !peer_is_self
+                    && peer.as_ref().is_none_or(|p| v.daemon == *p)
+                    && session_id.as_ref().is_none_or(|s| v.session_id == *s)
+            })
+            .collect();
+        // Without a session named, this is the local owner closing its own view. A phone or
+        // tablet viewing through this daemon keeps its view, unless that is all there is.
+        if session_id.is_none()
+            && stop_viewed
+                .iter()
+                .any(|v| v.owner_client_device_id.is_none())
+        {
+            stop_viewed.retain(|v| v.owner_client_device_id.is_none());
+        }
+        if let (Some(p), Some(s)) = (&peer, &session_id)
+            && !peer_is_self
+            && stop_viewed.is_empty()
+            && stop_hosted.is_empty()
+        {
+            stop_viewed.push(ViewedScreenLink {
+                daemon: p.clone(),
+                node: String::new(),
+                session_id: s.clone(),
+                owner_client_device_id: None,
+                agent_owned: false,
+                generation: 0,
+            });
+        }
 
         // Peer-scoped stop matching neither active viewed nor hosted session is side-effect free!
-        if peer.is_some() && stop_viewed.is_none() && stop_hosted.is_none() {
+        if peer.is_some() && stop_viewed.is_empty() && stop_hosted.is_empty() {
             return Ok(json!({
                 "message": "No matching active screen-sharing session for peer",
             }));
@@ -130,12 +137,10 @@ impl Coordinator {
 
         let stopped_any = self
             .stop_matching_screens(
-                stop_hosted.as_ref(),
-                stop_viewed.as_ref().map(|v| self.stop_viewed_link(v)),
+                &stop_hosted,
+                (!stop_viewed.is_empty()).then(|| self.stop_viewed_links(&stop_viewed)),
                 peer.is_none()
-                    && !stop_viewed
-                        .as_ref()
-                        .is_some_and(|v| v.agent_owned && session_id.is_some()),
+                    && !(session_id.is_some() && stop_viewed.iter().any(|v| v.agent_owned)),
                 session_id.as_deref(),
             )
             .await?;
@@ -152,7 +157,7 @@ impl Coordinator {
     // so a hung peer cannot delay a local stop or block a reciprocal request.
     pub(super) async fn stop_matching_screens(
         &self,
-        hosted: Option<&super::HostedScreenLink>,
+        hosted: &[HostedScreenLink],
         viewed: Option<impl Future<Output = Result<(), EffectError>>>,
         local_fallback: bool,
         session_id: Option<&str>,
@@ -172,47 +177,60 @@ impl Coordinator {
 
     async fn stop_local_screen(
         &self,
-        hosted: Option<&super::HostedScreenLink>,
+        hosted: &[HostedScreenLink],
         has_view: bool,
         local_fallback: bool,
         session_id: Option<&str>,
     ) -> Result<bool, EffectError> {
-        if hosted.is_none() && !local_fallback {
+        if hosted.is_empty() && !local_fallback {
             return Ok(false);
         }
         let _guard = self.screen_host_lock.lock().await;
         self.restore_known_host().await?;
-        let current = locked(&self.active_hosted_screen)
-            .as_ref()
-            .map(|h| h.generation);
-        // A stale saved owner may have been discarded above. Only an
-        // unscoped local caller can fall back to the agent in that case.
-        let hosted = hosted.filter(|_| current.is_some() || !local_fallback);
-        if current != hosted.map(|h| h.generation) {
+        let known = locked(&self.hosted_screens).clone();
+        if !hosted.is_empty() && !(known.is_empty() && local_fallback) {
+            // The caller's snapshot predates the lock: stop only what is still the same session.
+            let mut stopped = false;
+            let mut failure = None;
+            for link in hosted {
+                if !known.iter().any(|k| k.generation == link.generation) {
+                    continue;
+                }
+                match self.confirm_host_stop(&link.session_id).await {
+                    Ok(_) => {
+                        self.forget_host(link.generation)?;
+                        stopped = true;
+                    }
+                    Err(error) => failure = Some(error),
+                }
+            }
+            return failure.map_or(Ok(stopped), Err);
+        }
+        // A stale saved owner may have been discarded above, or a session started since. Only an
+        // unscoped local caller, with nothing known to be hosted, can fall back to the agent.
+        if !known.is_empty() {
             return Ok(false);
         }
-        let sid = hosted.map(|h| h.session_id.as_str()).or(session_id);
         match self
-            .call_agent(&json!({"op":"stop_screen_session","session_id":sid}))
+            .call_agent(&json!({"op":"stop_screen_session","session_id":session_id}))
             .await
         {
             Ok(reply) => {
                 verify_stop(reply)?;
-                if let Some(h) = hosted {
-                    self.forget_host(h.generation)?;
-                } else {
-                    self.seat.store.clear_unknown_host()?;
-                }
+                self.seat.store.clear_unknown_host()?;
                 Ok(true)
             }
-            Err(e)
-                if hosted.is_none()
-                    && (has_view || e.reason.as_str() == "SW_DEVICE_AGENT_UNAVAILABLE") =>
-            {
-                Ok(false)
-            }
+            Err(e) if has_view || e.reason.as_str() == "SW_DEVICE_AGENT_UNAVAILABLE" => Ok(false),
             Err(e) => Err(e),
         }
+    }
+
+    /// Stops every link. The first failure is reported once all have been tried.
+    async fn stop_viewed_links(&self, links: &[ViewedScreenLink]) -> Result<(), EffectError> {
+        futures_util::future::join_all(links.iter().map(|link| self.stop_viewed_link(link)))
+            .await
+            .into_iter()
+            .collect()
     }
 
     pub(in super::super) async fn stop_viewed_link(
@@ -344,44 +362,39 @@ impl Coordinator {
     // All recovery runs under screen_host_lock. Never infer node or controller
     // ownership from the agent's daemon ID alone.
     async fn restore_host(&self, check_unknown: bool) -> Result<(), EffectError> {
-        if locked(&self.active_hosted_screen).is_some() {
+        if !locked(&self.hosted_screens).is_empty() {
             return Ok(());
         }
         let saved = self.seat.store.hosted()?;
-        if !check_unknown && saved.is_none() {
+        if !check_unknown && saved.is_empty() {
             return Ok(());
         }
-        match self.agent_hosted_screen_session().await {
-            AgentSessionObservation::Unavailable(e) | AgentSessionObservation::Timeout(e) => Err(e),
-            AgentSessionObservation::None => {
-                if let Some(link) = saved {
-                    if link.pending {
-                        self.confirm_host_stop(&link.session_id).await?;
-                    }
-                    self.forget_host(link.generation)?;
-                }
-                Ok(())
+        let active = match self.agent_hosted_screen_session().await {
+            AgentSessionObservation::Unavailable(e) | AgentSessionObservation::Timeout(e) => {
+                return Err(e);
             }
-            AgentSessionObservation::Active(active) => {
-                if let Some(link) = saved {
-                    if link.session_id == active.session_id && link.daemon == active.peer_daemon_id
-                    {
-                        *locked(&self.active_hosted_screen) = Some(link);
-                        return Ok(());
-                    }
-                    // The single host slot proves the saved owner is stale.
-                    self.forget_host(link.generation)?;
+            AgentSessionObservation::None => Vec::new(),
+            AgentSessionObservation::Active(active) => active,
+        };
+        for link in &saved {
+            if active.iter().any(|a| a.is(link)) {
+                locked(&self.hosted_screens).push(link.clone());
+            } else {
+                // The agent lists every session it hosts, so this owner is stale.
+                if link.pending && active.is_empty() {
+                    self.confirm_host_stop(&link.session_id).await?;
                 }
-                if check_unknown {
-                    return Err(fail(
-                        Code::Failed,
-                        "SW_DEVICE_SEAT_BUSY",
-                        "agent is hosting a different screen session",
-                    ));
-                }
-                Ok(())
+                self.forget_host(link.generation)?;
             }
         }
+        if check_unknown && active.iter().any(|a| !saved.iter().any(|link| a.is(link))) {
+            return Err(fail(
+                Code::Failed,
+                "SW_DEVICE_SEAT_BUSY",
+                "agent is hosting a different screen session",
+            ));
+        }
+        Ok(())
     }
 
     pub(super) async fn restore_known_host(&self) -> Result<(), EffectError> {
@@ -389,7 +402,7 @@ impl Coordinator {
     }
 
     pub(super) async fn restore_host_for_offer(&self) -> Result<(), EffectError> {
-        if locked(&self.active_hosted_screen).is_none() {
+        if locked(&self.hosted_screens).is_empty() {
             self.restore_host(true).await?;
             self.check_recovered_owner().await?;
         }
@@ -414,9 +427,14 @@ impl Coordinator {
     }
 
     async fn check_recovered_owner(&self) -> Result<(), EffectError> {
-        let Some(link) = locked(&self.active_hosted_screen).clone() else {
-            return Ok(());
-        };
+        let hosted = locked(&self.hosted_screens).clone();
+        for link in hosted {
+            self.check_owner(link).await?;
+        }
+        Ok(())
+    }
+
+    async fn check_owner(&self, link: HostedScreenLink) -> Result<(), EffectError> {
         use crate::serve::devices::seat_model::PrincipalKind;
         let principal = if let Some(key) = link.controller_key_id.as_deref() {
             Some((PrincipalKind::Device, key))
@@ -460,66 +478,75 @@ impl Coordinator {
         matches: impl Fn(&HostedScreenLink) -> bool,
     ) -> Result<usize, EffectError> {
         let _guard = self.screen_host_lock.lock().await;
-        let memory = locked(&self.active_hosted_screen).clone();
+        let mut known = locked(&self.hosted_screens).clone();
         let saved = self.seat.store.hosted();
-        let durable = saved.as_ref().ok().and_then(Option::as_ref);
-        let known = memory.as_ref().or(durable);
-        if !all && known.is_none() {
+        for link in saved.iter().flatten() {
+            if !known.iter().any(|k| k.generation == link.generation) {
+                known.push(link.clone());
+            }
+        }
+        if !all && known.is_empty() {
             return saved.map(|_| 0);
         }
         // An unresponsive status probe must not consume the whole lockdown
         // deadline. An exact stop can still succeed on a separate connection.
         let observation =
             tokio::time::timeout(Duration::from_secs(1), self.agent_hosted_screen_session()).await;
-        let target = match observation {
-            Err(_) if all && known.is_none() => {
+        let active = match observation {
+            Err(_) if all && known.is_empty() => {
                 return Err(fail(
                     Code::Timeout,
                     "SW_DEVICE_AGENT_TIMEOUT",
                     "lockdown host probe timed out",
                 ));
             }
-            Ok(AgentSessionObservation::Timeout(error)) if all && known.is_none() => {
+            Ok(AgentSessionObservation::Timeout(error)) if all && known.is_empty() => {
                 return Err(error);
             }
-            Ok(AgentSessionObservation::Active(active)) => {
-                let owner = memory.iter().chain(durable).find(|l| {
-                    l.session_id == active.session_id && l.daemon == active.peer_daemon_id
-                });
-                if !all && !owner.is_some_and(&matches) {
-                    return saved.map(|_| 0);
-                }
-                (active.session_id, owner)
-            }
-            Ok(AgentSessionObservation::None) if !known.is_some_and(|l| l.pending) => {
-                if let Some(link) = durable {
-                    self.forget_host(link.generation)?;
-                }
-                if let Some(link) = memory.as_ref() {
-                    self.clear_hosted_if_gen(link.generation);
-                }
-                return saved.map(|_| 0);
-            }
-            _ => {
-                let Some(link) = known.filter(|l| all || matches(l)) else {
-                    return saved.map(|_| 0);
-                };
-                (link.session_id.clone(), Some(link))
-            }
+            Ok(AgentSessionObservation::Active(active)) => Some(active),
+            Ok(AgentSessionObservation::None) => Some(Vec::new()),
+            _ => None,
         };
-        self.confirm_host_stop(&target.0).await?;
-        if all {
-            if let Some(link) = durable {
+        let mut targets = Vec::new();
+        for link in &known {
+            // Without an answer from the agent, every known session may still be running.
+            let running = link.pending
+                || active
+                    .as_ref()
+                    .is_none_or(|active| active.iter().any(|a| a.is(link)));
+            if !running {
                 self.forget_host(link.generation)?;
-            } else {
-                self.seat.store.clear_unknown_host()?;
+            } else if all || matches(link) {
+                targets.push((link.session_id.clone(), Some(link.generation)));
             }
-            if let Some(link) = memory.as_ref() {
-                self.clear_hosted_if_gen(link.generation);
-            }
-        } else if let Some(link) = target.1 {
-            self.forget_host(link.generation)?;
         }
-        saved.map(|_| 1)
+        if all {
+            // Lockdown also ends what nobody here has a record of.
+            for a in active.iter().flatten() {
+                if !targets.iter().any(|(sid, _)| *sid == a.session_id) {
+                    targets.push((a.session_id.clone(), None));
+                }
+            }
+        }
+        let mut stopped = 0;
+        let mut failure = None;
+        for (session_id, generation) in targets {
+            match self.confirm_host_stop(&session_id).await {
+                Ok(_) => {
+                    stopped += 1;
+                    if let Some(generation) = generation {
+                        self.forget_host(generation)?;
+                    }
+                }
+                Err(error) => failure = Some(error),
+            }
+        }
+        if let Some(error) = failure {
+            return Err(error);
+        }
+        if all {
+            self.seat.store.clear_unknown_host()?;
+        }
+        saved.map(|_| stopped)
     }
 }

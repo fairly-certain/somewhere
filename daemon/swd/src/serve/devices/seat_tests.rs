@@ -434,7 +434,7 @@ fn legacy_cleanup_upgrade_preserves_grants_and_rollback_reader() {
         coord.seat.store.pending_screen_cleanups().unwrap(),
         std::slice::from_ref(&link)
     );
-    assert!(coord.seat.store.hosted().unwrap().is_none());
+    assert!(coord.seat.store.hosted().unwrap().is_empty());
     let raw: String = db
         .query_row(
             "SELECT value FROM seat_state WHERE key GLOB 'screen-cleanup:*'",

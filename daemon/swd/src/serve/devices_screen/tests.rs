@@ -114,7 +114,7 @@ async fn accept_screen_offer_rejects_v1_offers() {
         .await
         .unwrap_err();
     assert_eq!(err.reason.as_str(), "SW_DEVICE_SEAT_PROTOCOL");
-    assert!(coord.active_hosted_screen.lock().unwrap().is_none());
+    assert!(coord.hosted_screens.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -130,7 +130,7 @@ async fn host_dials_viewer_offer_cannot_steer_host_at_metadata_or_loopback() {
         .await
         .unwrap_err();
     assert_eq!(err.reason.as_str(), "SW_DEVICE_SEAT_NO_CANDIDATES");
-    assert!(coord.active_hosted_screen.lock().unwrap().is_none());
+    assert!(coord.hosted_screens.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -262,15 +262,15 @@ fn magicdns_enrolled_peer_retains_verified_tailscale_candidate_and_ranks_link_lo
 fn hosted_and_viewed_slots_do_not_overwrite_each_other() {
     let dir = tempfile::tempdir().expect("tempdir");
     let coord = test_coordinator(dir.path());
-    *coord.active_viewed_screen.lock().unwrap() = Some(ViewedScreenLink {
+    *coord.viewed_screens.lock().unwrap() = vec![ViewedScreenLink {
         daemon: "dmn_a".into(),
         node: "node-a".into(),
         session_id: "screen-view-a".into(),
         owner_client_device_id: None,
         agent_owned: false,
         generation: 1,
-    });
-    *coord.active_hosted_screen.lock().unwrap() = Some(HostedScreenLink {
+    }];
+    *coord.hosted_screens.lock().unwrap() = vec![HostedScreenLink {
         daemon: "dmn_b".into(),
         node: "node-b".into(),
         session_id: "screen-host-b".into(),
@@ -281,25 +281,13 @@ fn hosted_and_viewed_slots_do_not_overwrite_each_other() {
         pending: false,
         seat: None,
         allow_input: None,
-    });
+    }];
     assert_eq!(
-        coord
-            .active_viewed_screen
-            .lock()
-            .unwrap()
-            .as_ref()
-            .unwrap()
-            .session_id,
+        coord.viewed_screens.lock().unwrap()[0].session_id,
         "screen-view-a"
     );
     assert_eq!(
-        coord
-            .active_hosted_screen
-            .lock()
-            .unwrap()
-            .as_ref()
-            .unwrap()
-            .session_id,
+        coord.hosted_screens.lock().unwrap()[0].session_id,
         "screen-host-b"
     );
 }
@@ -308,7 +296,7 @@ fn hosted_and_viewed_slots_do_not_overwrite_each_other() {
 async fn peer_scoped_stop_for_unrelated_peer_is_side_effect_free() {
     let dir = tempfile::tempdir().expect("tempdir");
     let coord = test_coordinator(dir.path());
-    *coord.active_hosted_screen.lock().unwrap() = Some(HostedScreenLink {
+    *coord.hosted_screens.lock().unwrap() = vec![HostedScreenLink {
         daemon: "dmn_a".into(),
         node: "node-a".into(),
         session_id: "screen-host-a".into(),
@@ -319,7 +307,7 @@ async fn peer_scoped_stop_for_unrelated_peer_is_side_effect_free() {
         pending: false,
         seat: None,
         allow_input: None,
-    });
+    }];
     let res = coord
         .screen_stop_impl(Some("dmn_other".into()), None, None)
         .await
@@ -330,7 +318,7 @@ async fn peer_scoped_stop_for_unrelated_peer_is_side_effect_free() {
             .unwrap()
             .contains("No matching active")
     );
-    assert!(coord.active_hosted_screen.lock().unwrap().is_some());
+    assert!(!coord.hosted_screens.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -360,7 +348,7 @@ async fn stop_screen_session_enforces_exact_ownership() {
     let coord = test_coordinator(dir.path());
     grant_daemon(&coord, "dmn_owner").await;
     grant_daemon(&coord, "dmn_other").await;
-    *coord.active_hosted_screen.lock().unwrap() = Some(HostedScreenLink {
+    *coord.hosted_screens.lock().unwrap() = vec![HostedScreenLink {
         daemon: "dmn_owner".into(),
         node: "node-owner".into(),
         session_id: "screen-live".into(),
@@ -371,7 +359,7 @@ async fn stop_screen_session_enforces_exact_ownership() {
         pending: false,
         seat: None,
         allow_input: None,
-    });
+    }];
     let other = PeerSeatCaller {
         peer: test_peer("dmn_other", "node-other", None),
         caller_login: Some("owner@example.com".into()),
@@ -385,7 +373,7 @@ async fn stop_screen_session_enforces_exact_ownership() {
     assert_eq!(err.code, Code::DecisionDenied);
     assert_eq!(err.reason.as_str(), "SW_DEVICE_STOP_FORBIDDEN");
 
-    *coord.active_hosted_screen.lock().unwrap() = None;
+    coord.hosted_screens.lock().unwrap().clear();
     let agent = super::tests_self::MockSeatAgent::start(dir.path(), json!([]), json!([])).await;
     let coord = coord.with_seat_socket(agent.sock_path.clone());
     let ok = coord
@@ -412,7 +400,7 @@ async fn a_relay_that_owns_the_exact_g2_session_stops_it_without_a_daemon_grant(
         .unwrap_err();
     assert_eq!(err.reason.as_str(), "SW_SEAT_GRANT_REQUIRED");
     // A controller's signed request admitted the session the relay carried (G2).
-    *coord.active_hosted_screen.lock().unwrap() = Some(HostedScreenLink {
+    *coord.hosted_screens.lock().unwrap() = vec![HostedScreenLink {
         daemon: "dmn_relay".into(),
         node: "node-relay".into(),
         session_id: "screen-g2".into(),
@@ -423,7 +411,7 @@ async fn a_relay_that_owns_the_exact_g2_session_stops_it_without_a_daemon_grant(
         pending: false,
         seat: None,
         allow_input: None,
-    });
+    }];
     // The relay's other node, or another session ID, does not own it.
     let err = coord
         .stop_screen_session_impl(relay("node-other"), "screen-g2".into())
@@ -434,12 +422,12 @@ async fn a_relay_that_owns_the_exact_g2_session_stops_it_without_a_daemon_grant(
         .stop_screen_session_impl(relay("node-relay"), "screen-other".into())
         .await
         .unwrap_err();
-    assert_eq!(err.reason.as_str(), "SW_DEVICE_STOP_FORBIDDEN");
+    assert_eq!(err.reason.as_str(), "SW_SEAT_GRANT_REQUIRED");
     coord
         .stop_screen_session_impl(relay("node-relay"), "screen-g2".into())
         .await
         .unwrap();
-    assert!(coord.active_hosted_screen.lock().unwrap().is_none());
+    assert!(coord.hosted_screens.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -521,7 +509,7 @@ async fn ambiguous_screen_start_retries_only_the_accepted_offer() {
         );
         if fault == "ready" {
             start.await.unwrap();
-            assert_eq!(*locked(&coord.active_viewed_screen), Some(link));
+            assert_eq!(*locked(&coord.viewed_screens), [link]);
             drop(coord);
             assert!(locked(&test_coordinator(dir.path()).pending_screen_cleanups).is_empty());
             continue;
@@ -544,7 +532,7 @@ async fn ambiguous_screen_start_retries_only_the_accepted_offer() {
             );
         }
         // Federation is offline, so even the compensating stop cannot be delivered.
-        assert!(locked(&coord.active_viewed_screen).is_none());
+        assert!(locked(&coord.viewed_screens).is_empty());
         let accepted = accepted.unwrap();
         {
             let queue = locked(&coord.pending_screen_cleanups);
@@ -595,7 +583,7 @@ async fn failed_remote_stop_survives_restart_without_claiming_a_new_view() {
         owner_client_device_id: Some("owner".into()),
         ..old.clone()
     };
-    *locked(&coord.active_viewed_screen) = Some(newer.clone());
+    *locked(&coord.viewed_screens) = vec![newer.clone()];
     let error = coord
         .screen_stop_impl(
             Some(peer.into()),
@@ -608,7 +596,7 @@ async fn failed_remote_stop_survives_restart_without_claiming_a_new_view() {
     coord.retry_one_screen_cleanup().await;
     assert_eq!(coord.seat.store.pending_screen_cleanups().unwrap(), pending);
     coord.acknowledge_screen_cleanup(old).unwrap();
-    assert_eq!(*locked(&coord.active_viewed_screen), Some(newer));
+    assert_eq!(*locked(&coord.viewed_screens), [newer]);
     drop(coord);
     assert!(locked(&test_coordinator(dir.path()).pending_screen_cleanups).is_empty());
 }

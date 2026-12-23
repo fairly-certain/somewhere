@@ -623,6 +623,15 @@ pub(super) fn sanitize_remote_descriptor(desc: &Value) -> Value {
                 let _ = inner.remove("session_binding_token");
             }
         }
+        for more in obj
+            .get_mut("more_screen_sessions")
+            .and_then(Value::as_array_mut)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_object_mut)
+        {
+            let _ = more.remove("session_binding_token");
+        }
     }
     out
 }

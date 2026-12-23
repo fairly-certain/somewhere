@@ -153,8 +153,8 @@ async fn pending_offer_cannot_discard_cleanup_for_a_different_live_host() {
     let pair = ScreenPair::start().await;
     // The agent still hosts A while swd has an unconfirmed reservation for B.
     {
-        let mut slot = pair.host.active_hosted_screen.lock().unwrap();
-        let pending = slot.as_mut().unwrap();
+        let mut slot = pair.host.hosted_screens.lock().unwrap();
+        let pending = &mut slot[0];
         pending.generation = pair.host.next_screen_generation();
         pending.session_id = "screen-pending".into();
         pending.pending = true;
@@ -172,9 +172,9 @@ async fn pending_offer_cannot_discard_cleanup_for_a_different_live_host() {
     pair.stop().await.expect("agent confirms the live owner");
     assert_eq!(pair.agent.active_count(), 0);
     assert!(durable_cleanups(pair.viewer_home.path()).is_empty());
-    let slot = pair.host.active_hosted_screen.lock().unwrap();
-    assert_eq!(slot.as_ref().unwrap().session_id, "screen-pending");
-    assert!(slot.as_ref().unwrap().pending);
+    let slot = pair.host.hosted_screens.lock().unwrap();
+    assert_eq!(slot[0].session_id, "screen-pending");
+    assert!(slot[0].pending);
 }
 
 #[tokio::test]
@@ -315,5 +315,5 @@ async fn phase0_red_f11_lockdown_after_host_swd_restart_stops_agent() {
         *pair.agent.state.stop_calls.lock().unwrap(),
         [Some(pair.link.session_id)]
     );
-    assert!(pair.host.seat.store.hosted().unwrap().is_none());
+    assert!(pair.host.seat.store.hosted().unwrap().is_empty());
 }

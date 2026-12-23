@@ -213,7 +213,7 @@ async fn viewer_lease_reconciles_a_stale_host_without_stopping_the_viewer() {
     let coord = test_coordinator(dir.path()).with_seat_socket(agent.sock_path.clone());
     grant_daemon(&coord, "dmn_viewer").await;
     start_host(&coord, false).await.unwrap();
-    let stale = locked(&coord.active_hosted_screen).clone().unwrap();
+    let stale = locked(&coord.hosted_screens)[0].clone();
     *locked(&agent.state.status_fault) = Some(StatusFault::Role("bogus"));
     assert!(matches!(
         coord.agent_hosted_screen_session().await,
@@ -223,9 +223,9 @@ async fn viewer_lease_reconciles_a_stale_host_without_stopping_the_viewer() {
     *locked(&agent.state.status_fault) = Some(StatusFault::Role("viewer"));
     {
         let _host = coord.screen_host_lock.lock().await;
-        coord.reconcile_previous_host(&stale).await.unwrap();
+        coord.forget_ended_hosts().await.unwrap();
     }
-    assert!(locked(&coord.active_hosted_screen).is_none());
+    assert!(locked(&coord.hosted_screens).is_empty());
     let reply = coord
         .stop_screen_session_impl(owner_caller("dmn_viewer"), stale.session_id)
         .await
@@ -241,11 +241,11 @@ async fn rejected_reoffer_preserves_the_committed_host_and_its_owner() {
     let coord = test_coordinator(dir.path()).with_seat_socket(agent.sock_path.clone());
     grant_daemon(&coord, "dmn_viewer").await;
     start_host(&coord, false).await.unwrap();
-    let original = locked(&coord.active_hosted_screen).clone().unwrap();
+    let original = locked(&coord.hosted_screens)[0].clone();
     *locked(&agent.state.accept_mode) = AcceptMode::Reject;
     let err = start_host(&coord, false).await.unwrap_err();
     assert_eq!(err.reason.as_str(), "SW_DEVICE_SEAT_ERROR");
-    let restored = locked(&coord.active_hosted_screen).clone().unwrap();
+    let restored = locked(&coord.hosted_screens)[0].clone();
     assert!(!restored.pending);
     assert_eq!(restored.generation, original.generation);
     assert_eq!(restored.session_id, original.session_id);
@@ -268,18 +268,19 @@ async fn stalled_remote_stop_does_not_delay_host_ipc_or_hold_the_host_lock() {
     grant_daemon(&coord, "dmn_viewer").await;
     start_host(&coord, false).await.unwrap();
     agent.received.notified().await;
-    let hosted = locked(&coord.active_hosted_screen).clone().unwrap();
+    let hosted = locked(&coord.hosted_screens)[0].clone();
     let _view = coord.screen_view_lock.lock().await;
     let (dispatch, mut dispatched) = tokio::sync::oneshot::channel();
     let remote = async {
         dispatch.send(()).unwrap();
         std::future::pending().await
     };
-    let stop = coord.stop_matching_screens(Some(&hosted), Some(remote), false, None);
+    let stop =
+        coord.stop_matching_screens(std::slice::from_ref(&hosted), Some(remote), false, None);
     let local_done = async {
         agent.received.notified().await;
         let _host = coord.screen_host_lock.lock().await;
-        assert!(locked(&coord.active_hosted_screen).is_none());
+        assert!(locked(&coord.hosted_screens).is_empty());
     };
     tokio::select! {
         biased;
@@ -306,7 +307,7 @@ async fn cancelled_or_timed_out_accept_stops_only_its_host() {
             () = agent.state.published.notified() => {}
             result = &mut start => panic!("early accept: {result:?}"),
         }
-        let link = locked(&coord.active_hosted_screen).clone().unwrap();
+        let link = locked(&coord.hosted_screens)[0].clone();
         assert!(link.pending);
         assert_eq!(agent.active_count(), 1);
         if cancel {
@@ -317,7 +318,7 @@ async fn cancelled_or_timed_out_accept_stops_only_its_host() {
             assert_eq!(err.reason.as_str(), "SW_DEVICE_AGENT_TIMEOUT");
         }
         let _host = coord.screen_host_lock.lock().await;
-        assert!(locked(&coord.active_hosted_screen).is_none());
+        assert!(locked(&coord.hosted_screens).is_empty());
         assert_eq!(agent.active_count(), 0);
         assert_eq!(*locked(&agent.state.stop_calls), [Some(link.session_id)]);
     }
@@ -344,19 +345,10 @@ async fn rollback_completion_cannot_clear_a_newer_generation() {
     }
     drop(start);
     let next = coord.next_screen_generation();
-    locked(&coord.active_hosted_screen)
-        .as_mut()
-        .unwrap()
-        .generation = next;
+    locked(&coord.hosted_screens)[0].generation = next;
     hold.notify_one();
     let _host = coord.screen_host_lock.lock().await;
-    assert_eq!(
-        locked(&coord.active_hosted_screen)
-            .as_ref()
-            .unwrap()
-            .generation,
-        next
-    );
+    assert_eq!(locked(&coord.hosted_screens)[0].generation, next);
     assert_eq!(agent.active_count(), 0);
 }
 
@@ -371,7 +363,7 @@ async fn unconfirmed_rollback_keeps_the_owner_and_retries_the_exact_stop() {
 
     let err = start_host(&coord, true).await.unwrap_err();
     assert_eq!(err.reason.as_str(), "SW_DEVICE_SEAT_NO_CANDIDATES");
-    let link = locked(&coord.active_hosted_screen).clone().unwrap();
+    let link = locked(&coord.hosted_screens)[0].clone();
     assert!(link.pending);
     assert_eq!(agent.active_count(), 1);
     assert_eq!(
@@ -387,7 +379,7 @@ async fn unconfirmed_rollback_keeps_the_owner_and_retries_the_exact_stop() {
         .unwrap()
         .unwrap()
         .unwrap();
-    assert!(locked(&coord.active_hosted_screen).is_none());
+    assert!(locked(&coord.hosted_screens).is_empty());
     assert_eq!(agent.active_count(), 0);
     assert_eq!(
         *locked(&agent.state.stop_calls),
@@ -411,7 +403,7 @@ async fn rollback_retries_after_an_empty_status_and_late_publication() {
 
         let err = start_host(&coord, false).await.unwrap_err();
         assert_eq!(err.reason.as_str(), "SW_DEVICE_AGENT_TIMEOUT");
-        let link = locked(&coord.active_hosted_screen).clone().unwrap();
+        let link = locked(&coord.hosted_screens)[0].clone();
         assert!(link.pending);
         assert_eq!(agent.active_count(), 0);
         let stop = Some(link.session_id.clone());
@@ -427,12 +419,7 @@ async fn rollback_retries_after_an_empty_status_and_late_publication() {
             .unwrap_err();
         assert_eq!(err.reason.as_str(), "SW_DEVICE_SEAT_BUSY");
         assert_eq!(agent.ops().last().unwrap()["op"], "status");
-        assert!(
-            locked(&coord.active_hosted_screen)
-                .as_ref()
-                .unwrap()
-                .pending
-        );
+        assert!(locked(&coord.hosted_screens)[0].pending);
 
         // Teardown may discard the reservation, and another ID may take its place.
         coord.clear_hosted_if_gen(link.generation);
@@ -444,7 +431,7 @@ async fn rollback_retries_after_an_empty_status_and_late_publication() {
             allow_input: None,
             ..link
         });
-        *locked(&coord.active_hosted_screen) = replacement.clone();
+        *locked(&coord.hosted_screens) = replacement.clone().into_iter().collect();
         *locked(&agent.state.hold_stop) = None;
         hold.notify_one();
         tokio::time::timeout(Duration::from_secs(1), agent.state.published.notified())
@@ -461,9 +448,7 @@ async fn rollback_retries_after_an_empty_status_and_late_publication() {
         assert_eq!(*locked(&agent.state.stop_calls), [stop.clone(), stop]);
         assert_eq!(agent.active_count(), 0);
         assert_eq!(
-            locked(&coord.active_hosted_screen)
-                .as_ref()
-                .map(|l| l.generation),
+            locked(&coord.hosted_screens).first().map(|l| l.generation),
             replacement.map(|l| l.generation)
         );
     }

@@ -57,8 +57,8 @@ impl Coordinator {
             tracing::warn!(error = %error.message, "seat.enrolment: pending enrolment reconciliation deferred");
         }
         if !matches!(&op, SeatAdminOp::Revoke(_) | SeatAdminOp::Lockdown { .. })
-            && locked(&self.active_hosted_screen).is_none()
-            && self.seat.store.hosted()?.is_some()
+            && locked(&self.hosted_screens).is_empty()
+            && !self.seat.store.hosted()?.is_empty()
             && let Err(error) = self.recover_host_at_boot().await
         {
             tracing::warn!(error=%error.message,"seat.screen: host recovery deferred");
@@ -489,14 +489,18 @@ impl Coordinator {
     pub(crate) async fn teardown_all_sessions(&self) -> Result<usize, EffectError> {
         let _view_guard = self.screen_view_lock.lock().await;
         let hosted = self.teardown_host(true, |_| true).await;
-        let viewed = locked(&self.active_viewed_screen).take();
-        let mut closed = usize::from(viewed.is_some());
+        let viewed = std::mem::take(&mut *locked(&self.viewed_screens));
+        let mut closed = viewed.len();
         let mut failure = None;
-        if let Some(link) = viewed
-            && let Err(error) = self.stop_viewed_link(&link).await
-            && error.reason.as_str() == seat_model::SW_SEAT_STORE
+        for stopped in
+            futures_util::future::join_all(viewed.iter().map(|link| self.stop_viewed_link(link)))
+                .await
         {
-            failure = Some(error);
+            if let Err(error) = stopped
+                && error.reason.as_str() == seat_model::SW_SEAT_STORE
+            {
+                failure = Some(error);
+            }
         }
         if let Some(link) = self.arbiter.snapshot() {
             stop_local_session(&link.session_id).await;

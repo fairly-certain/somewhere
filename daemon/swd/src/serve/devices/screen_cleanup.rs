@@ -18,7 +18,7 @@ pub(in crate::serve) fn retry_screen_cleanups(
             _ = shutdown.wait_for(|requested| *requested) => {},
             _ = async {
                 loop {
-                    if (host.seat.store.is_locked_down() || !matches!(host.seat.store.hosted(), Ok(None)))
+                    if (host.seat.store.is_locked_down() || !host.seat.store.hosted().is_ok_and(|hosted| hosted.is_empty()))
                         && let Err(error) = host.recover_host_at_boot().await
                     {
                         tracing::warn!(error=%error.message,"seat.screen: host recovery deferred");
@@ -96,10 +96,7 @@ impl Coordinator {
     ) -> Result<(), EffectError> {
         self.seat.store.clear_screen_cleanup(link)?;
         self.retire_cleanup(link);
-        let mut viewed = locked(&self.active_viewed_screen);
-        if viewed.as_ref().is_some_and(|entry| entry == link) {
-            *viewed = None;
-        }
+        locked(&self.viewed_screens).retain(|entry| entry != link);
         Ok(())
     }
 }

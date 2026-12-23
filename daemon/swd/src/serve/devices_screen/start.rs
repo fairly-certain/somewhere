@@ -78,34 +78,15 @@ impl Coordinator {
         let remote_peers = self.federation.enrolled_remote_peers().await?;
         let target = select_enrolled_peer(remote_peers, &params.peer)?;
 
-        // Cleanly stop only a prior *viewed* session owned by the same caller (or local owner).
-        // A remote client device may never clobber the local desktop's or another device's view.
-        let prior_viewed = { locked(&self.active_viewed_screen).clone() };
-        if let Some(prev) = prior_viewed {
-            if params.owner_client_device_id.is_some()
-                && prev.owner_client_device_id != params.owner_client_device_id
-            {
-                return Err(fail(
-                    Code::Failed,
-                    "SW_DEVICE_SEAT_BUSY",
-                    format!(
-                        "screen sharing session ({}) is already active for another viewer",
-                        prev.session_id
-                    ),
-                ));
-            }
+        // Each device views one screen at a time, so its own earlier view ends here. Nobody
+        // else's does: the local desktop and every client device view independently.
+        if let Some(prev) = self.viewed_by(params.owner_client_device_id.as_deref()) {
             if let Err(error) = self.stop_viewed_link(&prev).await
                 && error.reason.as_str() == seat_model::SW_SEAT_STORE
             {
                 return Err(error);
             }
-            let mut guard = locked(&self.active_viewed_screen);
-            if guard
-                .as_ref()
-                .is_some_and(|l| l.generation == prev.generation)
-            {
-                *guard = None;
-            }
+            self.forget_viewed(&prev);
         }
 
         let peer_label = peer_display_name(&target);
@@ -224,7 +205,7 @@ impl Coordinator {
         };
 
         self.invalidate_peer_cache(&target.daemon);
-        *locked(&self.active_viewed_screen) = Some(pending.link.clone());
+        locked(&self.viewed_screens).push(pending.link.clone());
         pending.armed = false;
         Ok(json!({
             "session_id": session_id,
@@ -292,19 +273,21 @@ impl Coordinator {
         self.recheck_screen_admission(admission.as_ref(), params.owner_client_device_id.as_deref())
             .await?;
         self.restore_host_for_offer().await?;
-        let existing = { locked(&self.active_hosted_screen).clone() };
-        if let Some(prev) = existing {
-            let can_replace = params.owner_client_device_id.is_none()
-                || prev.owner_client_device_id == params.owner_client_device_id;
-            if can_replace {
-                self.confirm_host_stop(&prev.session_id).await?;
-                self.forget_host(prev.generation)?;
-            } else {
-                self.reconcile_previous_host(&prev).await?;
-            }
-        }
-
+        // This device's own earlier view of this host ends here. Other devices keep theirs.
         let own_daemon = self.own_daemon_id_str();
+        let earlier: Vec<_> = locked(&self.hosted_screens)
+            .iter()
+            .filter(|l| {
+                l.daemon == own_daemon && l.owner_client_device_id == params.owner_client_device_id
+            })
+            .cloned()
+            .collect();
+        for prev in earlier {
+            self.confirm_host_stop(&prev.session_id).await?;
+            self.forget_host(prev.generation)?;
+        }
+        self.forget_ended_hosts().await?;
+
         let local_label = crate::config::short_host_name();
         let viewer_label = params
             .owner_client_device_id

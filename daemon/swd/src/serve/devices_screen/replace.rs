@@ -359,10 +359,8 @@ impl Coordinator {
             return self.replace_self_view(req).await;
         }
         // A snapshot: no lock is held across the call to the host.
-        let viewed = locked(&self.active_viewed_screen).clone();
-        let Some(link) =
-            viewed.filter(|v| v.session_id == req.session_id && v.owner_client_device_id.is_none())
-        else {
+        let viewed = self.viewed_by(None);
+        let Some(link) = viewed.filter(|v| v.session_id == req.session_id) else {
             return Err(not_found(&req.session_id, "this daemon does not view it"));
         };
         self.refuse_if_stop_recorded(&req.session_id)?;
@@ -401,13 +399,11 @@ impl Coordinator {
             return Err(seat_model::lockdown_active());
         }
         self.refuse_if_stop_recorded(session_id)?;
-        let still_viewed = locked(&self.active_viewed_screen)
-            .as_ref()
-            .is_some_and(|v| {
-                v.generation == generation
-                    && v.session_id == session_id
-                    && v.owner_client_device_id.is_none()
-            });
+        let still_viewed = locked(&self.viewed_screens).iter().any(|v| {
+            v.generation == generation
+                && v.session_id == session_id
+                && v.owner_client_device_id.is_none()
+        });
         if !still_viewed {
             return Err(not_found(
                 session_id,
@@ -434,9 +430,9 @@ impl Coordinator {
             .map_err(|e| super::replace_host::redact_err(e, req))?;
         // A Stop recorded meanwhile wins even before its remote ack (or after it failed).
         self.refuse_if_stop_recorded(&req.session_id)?;
-        let still_viewed = locked(&self.active_viewed_screen)
-            .as_ref()
-            .is_some_and(|v| v.generation == generation && v.session_id == req.session_id);
+        let still_viewed = locked(&self.viewed_screens)
+            .iter()
+            .any(|v| v.generation == generation && v.session_id == req.session_id);
         if !still_viewed {
             return Err(not_found(
                 &req.session_id,

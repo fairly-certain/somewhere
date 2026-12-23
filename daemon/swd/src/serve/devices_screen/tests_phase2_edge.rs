@@ -23,7 +23,7 @@ async fn retry_tick_stops_revoked_host_after_initial_recovery_succeeded() {
     let (stop, stopped) = tokio::sync::watch::channel(false);
     crate::serve::devices::retry_screen_cleanups(&mut tasks, &host, &stopped);
     tokio::time::timeout(Duration::from_secs(3), async {
-        while locked(&host.active_hosted_screen).is_none() {
+        while locked(&host.hosted_screens).is_empty() {
             tokio::task::yield_now().await;
         }
         drop(host.screen_host_lock.lock().await);
@@ -46,7 +46,7 @@ async fn retry_tick_stops_revoked_host_after_initial_recovery_succeeded() {
         }
         drop(host.screen_host_lock.lock().await);
         assert_eq!(agent.active_count(), 0);
-        assert!(host.seat.store.hosted().unwrap().is_none());
+        assert!(host.seat.store.hosted().unwrap().is_empty());
         assert_eq!(locked(&agent.state.stop_calls).len(), 2);
     })
     .await
@@ -109,7 +109,7 @@ async fn stale_owner_blocks_only_admission_and_allows_exact_live_stops() {
             }
         }
         assert_eq!(agent.active_count(), usize::from(path == "offer"));
-        assert!(host.seat.store.hosted().unwrap().is_none());
+        assert!(host.seat.store.hosted().unwrap().is_empty());
     }
 }
 
@@ -117,7 +117,7 @@ async fn stale_owner_blocks_only_admission_and_allows_exact_live_stops() {
 async fn recovery_defers_client_owner_until_devices_attach() {
     let dir = tempfile::tempdir().unwrap();
     let (host, agent) = live_host(dir.path()).await;
-    let mut link = host.seat.store.hosted().unwrap().unwrap();
+    let mut link = host.seat.store.hosted().unwrap().pop().unwrap();
     link.owner_client_device_id = Some("cdv_ipad".into());
     host.seat.store.save_hosted(&link).unwrap();
     drop(host);
@@ -129,6 +129,7 @@ async fn recovery_defers_client_owner_until_devices_attach() {
             .store
             .hosted()
             .unwrap()
+            .pop()
             .unwrap()
             .owner_client_device_id,
         link.owner_client_device_id
@@ -156,7 +157,7 @@ async fn malformed_rows_preserve_status_retries_and_emergency_stops() {
         drop(host);
         let db = rusqlite::Connection::open(dir.path().join("swd.seat-grants.db")).unwrap();
         db.execute_batch(
-            "UPDATE seat_state SET value='{' WHERE key='hosted-screen';
+            "UPDATE seat_state SET value='{' WHERE key GLOB 'hosted-screen:*';
             INSERT INTO seat_state(key,value) VALUES ('screen-cleanup:bad','{');",
         )
         .unwrap();
@@ -181,7 +182,7 @@ async fn malformed_rows_preserve_status_retries_and_emergency_stops() {
         assert_eq!(agent.active_count(), 0);
         let count: i64 = db
             .query_row(
-                "SELECT count(*) FROM seat_state WHERE key='hosted-screen'",
+                "SELECT count(*) FROM seat_state WHERE key GLOB 'hosted-screen:*'",
                 [],
                 |r| r.get(0),
             )
@@ -213,8 +214,8 @@ async fn rejected_first_offer_clears_reservation() {
     grant_daemon(&host, VIEWER).await;
     *locked(&agent.state.accept_mode) = AcceptMode::Reject;
     accept(&host).await.unwrap_err();
-    assert!(host.seat.store.hosted().unwrap().is_none());
-    assert!(locked(&host.active_hosted_screen).is_none());
+    assert!(host.seat.store.hosted().unwrap().is_empty());
+    assert!(locked(&host.hosted_screens).is_empty());
 }
 
 #[tokio::test(start_paused = true)]

@@ -51,8 +51,8 @@ fn viewer_grant(coord: &Coordinator, seat: &str) -> SeatAccessGrant {
 fn assert_stopped(coord: &Coordinator, agent: &MockSeatAgent) {
     assert_eq!(*locked(&agent.state.stop_calls), [Some(SID.to_owned())]);
     assert_eq!(agent.active_count(), 0);
-    assert!(coord.seat.store.hosted().unwrap().is_none());
-    assert!(locked(&coord.active_hosted_screen).is_none());
+    assert!(coord.seat.store.hosted().unwrap().is_empty());
+    assert!(locked(&coord.hosted_screens).is_empty());
 }
 
 #[tokio::test]
@@ -72,7 +72,13 @@ async fn a_relay_cannot_replace_a_signed_controller_session() {
         .accept_screen_offer_impl(relay.clone(), offer(Some(&signed), Some("interactive")))
         .await
         .expect("signed offer");
-    let hosted = coord.seat.store.hosted().unwrap().expect("owner record");
+    let hosted = coord
+        .seat
+        .store
+        .hosted()
+        .unwrap()
+        .pop()
+        .expect("owner record");
     assert_eq!(hosted.controller_key_id.as_deref(), Some(key_id.as_str()));
     let ops_before = agent.ops().len();
 
@@ -83,7 +89,13 @@ async fn a_relay_cannot_replace_a_signed_controller_session() {
     assert_eq!(reason(result), sw_federation::seat::SW_UNSUPPORTED);
     assert_eq!(agent.ops().len(), ops_before, "no agent IPC at all");
     assert_eq!(agent.active_count(), 1);
-    let after = coord.seat.store.hosted().unwrap().expect("owner record");
+    let after = coord
+        .seat
+        .store
+        .hosted()
+        .unwrap()
+        .pop()
+        .expect("owner record");
     assert_eq!(after.viewer_node_id, hosted.viewer_node_id);
 }
 
@@ -128,7 +140,13 @@ async fn a_view_only_downgrade_stops_an_interactive_session() {
         .accept_screen_offer_impl(owner_caller(VIEWER), interactive)
         .await
         .expect("interactive session");
-    let hosted = coord.seat.store.hosted().unwrap().expect("owner record");
+    let hosted = coord
+        .seat
+        .store
+        .hosted()
+        .unwrap()
+        .pop()
+        .expect("owner record");
     assert_eq!(
         (hosted.seat.as_deref(), hosted.allow_input),
         (Some("host"), Some(true))
@@ -150,11 +168,11 @@ async fn a_view_only_downgrade_stops_an_interactive_session() {
 async fn a_pre_upgrade_record_without_its_seat_fails_closed() {
     let dir = tempfile::tempdir().unwrap();
     let (coord, agent) = hosting(dir.path()).await;
-    let mut legacy = locked(&coord.active_hosted_screen).clone().unwrap();
+    let mut legacy = locked(&coord.hosted_screens)[0].clone();
     legacy.seat = None;
     legacy.allow_input = None;
     coord.seat.store.save_hosted(&legacy).unwrap();
-    *locked(&coord.active_hosted_screen) = Some(legacy);
+    *locked(&coord.hosted_screens) = vec![legacy];
 
     let result = coord
         .accept_screen_replace_impl(owner_caller(VIEWER), replace_body(SID, 2))
@@ -234,9 +252,15 @@ async fn an_unconfirmed_protective_stop_keeps_ownership_and_says_so() {
     );
     assert!(err.message.contains("queued for retry"), "{}", err.message);
     assert!(!err.message.contains("was stopped"), "{}", err.message);
-    let kept = coord.seat.store.hosted().unwrap().expect("ownership kept");
+    let kept = coord
+        .seat
+        .store
+        .hosted()
+        .unwrap()
+        .pop()
+        .expect("ownership kept");
     assert_eq!(kept.session_id, SID);
-    assert!(locked(&coord.active_hosted_screen).is_some());
+    assert!(!locked(&coord.hosted_screens).is_empty());
     assert!(replace_ops(&agent).is_empty());
 }
 
@@ -283,7 +307,7 @@ async fn a_recorded_stop_refuses_the_replacement_before_its_remote_ack() {
     let dir = tempfile::tempdir().unwrap();
     let coord = test_coordinator(dir.path());
     let generation = viewed(&coord);
-    let link = locked(&coord.active_viewed_screen).clone().unwrap();
+    let link = locked(&coord.viewed_screens)[0].clone();
     let host = test_peer("dmn_host", "node-host", None);
     let req = ReplaceRequest::from_params(replace_params("dmn_host", SID)).unwrap();
 
@@ -301,7 +325,7 @@ async fn a_recorded_stop_refuses_the_replacement_before_its_remote_ack() {
     }
     assert!(coord.seat.store.has_screen_cleanup(SID).unwrap());
     assert!(
-        locked(&coord.active_viewed_screen).is_some(),
+        !locked(&coord.viewed_screens).is_empty(),
         "stop not yet acked"
     );
 
@@ -339,7 +363,7 @@ async fn pre_dispatch_check_refuses_stopped_or_superseded_viewer_generation() {
         .verify_viewer_ready_to_dispatch(SID, generation.saturating_add(1))
         .expect_err("stale generation");
     assert_eq!(err.reason.as_str(), SW_DEVICE_SESSION_NOT_FOUND);
-    *locked(&coord.active_viewed_screen) = None;
+    locked(&coord.viewed_screens).clear();
     let err = coord
         .verify_viewer_ready_to_dispatch(SID, generation)
         .expect_err("cleared slot");
@@ -370,8 +394,8 @@ async fn protective_stop_retries_deduplicate_recover_and_exit_on_supersession() 
     let (mut coord, agent) = hosting(dir.path()).await;
     let clock = Arc::new(sw_compute::ManualClock::new(coord.clock.now()));
     coord.clock = clock.clone();
-    let gen1 = locked(&coord.active_hosted_screen)
-        .as_ref()
+    let gen1 = locked(&coord.hosted_screens)
+        .first()
         .expect("hosted")
         .generation;
     let _ = coord
@@ -396,8 +420,8 @@ async fn protective_stop_retries_deduplicate_recover_and_exit_on_supersession() 
     let mut tasks = std::mem::take(&mut *locked(&coord.host_rollbacks));
     drive_retry_to_exit(&mut tasks, &clock).await;
     assert!(locked(&coord.host_stop_retries).is_empty());
-    assert!(coord.seat.store.hosted().unwrap().is_none());
-    assert!(locked(&coord.active_hosted_screen).is_none());
+    assert!(coord.seat.store.hosted().unwrap().is_empty());
+    assert!(locked(&coord.hosted_screens).is_empty());
 
     // Re-host a new generation, trigger one unconfirmed protective stop, then supersede the slot.
     let dir2 = tempfile::tempdir().unwrap();
@@ -416,18 +440,16 @@ async fn protective_stop_retries_deduplicate_recover_and_exit_on_supersession() 
         .expect_err("refused");
     assert_eq!(locked(&coord2.host_rollbacks).len(), 1);
 
-    // Supersede active_hosted_screen with a newer generation before the retry fires.
-    let mut replacement = locked(&coord2.active_hosted_screen).clone().unwrap();
+    // Supersede hosted_screens with a newer generation before the retry fires.
+    let mut replacement = locked(&coord2.hosted_screens)[0].clone();
     replacement.generation += 1;
     let newer_gen = replacement.generation;
-    *locked(&coord2.active_hosted_screen) = Some(replacement);
+    *locked(&coord2.hosted_screens) = vec![replacement];
     let mut tasks2 = std::mem::take(&mut *locked(&coord2.host_rollbacks));
     drive_retry_to_exit(&mut tasks2, &clock2).await;
     assert!(locked(&coord2.host_stop_retries).is_empty());
     assert_eq!(
-        locked(&coord2.active_hosted_screen)
-            .as_ref()
-            .map(|l| l.generation),
+        locked(&coord2.hosted_screens).first().map(|l| l.generation),
         Some(newer_gen)
     );
 }

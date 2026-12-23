@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sw_kernel::EffectError;
 
+/// The key of the one host record a daemon kept before a host could show several devices its
+/// screen. Still read, and removed with its session. Each record now has its own key.
 const HOST: &str = "hosted-screen";
 const ATTEMPT_LIMIT: u32 = 12;
 
@@ -95,6 +97,33 @@ impl Cleanup {
     }
 }
 
+/// Every host record with its key. `None` is a record this version cannot read.
+type HostRow = (String, Option<HostedScreenLink>);
+
+fn hosts(tx: &Transaction<'_>) -> Result<Vec<HostRow>, EffectError> {
+    let mut query = tx
+        .prepare("SELECT key,value FROM seat_state WHERE key=?1 OR key GLOB ?1||':*' ORDER BY key")
+        .map_err(store_error)?;
+    let rows = query
+        .query_map([HOST], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .map_err(store_error)?;
+    let mut hosts = Vec::new();
+    for row in rows {
+        let (key, raw) = row.map_err(store_error)?;
+        hosts.push((key, serde_json::from_str::<Hosted>(&raw).ok().map(|h| h.0)));
+    }
+    hosts.sort_by_key(|(_, link)| link.as_ref().map(|l| l.generation));
+    Ok(hosts)
+}
+
+fn remove(tx: &Transaction<'_>, key: &str) -> Result<(), EffectError> {
+    tx.execute("DELETE FROM seat_state WHERE key=?1", [key])
+        .map(drop)
+        .map_err(store_error)
+}
+
 fn cleanups(tx: &Transaction<'_>) -> Result<Vec<Option<Cleanup>>, EffectError> {
     let mut query = tx
         .prepare("SELECT value FROM seat_state WHERE key GLOB 'screen-cleanup:*' ORDER BY key")
@@ -110,42 +139,51 @@ fn cleanups(tx: &Transaction<'_>) -> Result<Vec<Option<Cleanup>>, EffectError> {
 }
 
 impl SeatGrantStore {
-    pub(in crate::serve) fn hosted(&self) -> Result<Option<HostedScreenLink>, EffectError> {
+    pub(in crate::serve) fn hosted(&self) -> Result<Vec<HostedScreenLink>, EffectError> {
         // An unreadable owner cannot authorise a scoped stop. Admission still
         // probes the agent, and a local caller can stop an unknown host.
-        Ok(self
-            .state(HOST)?
-            .and_then(|raw| serde_json::from_str::<Hosted>(&raw).ok().map(|h| h.0)))
+        self.with(|tx| {
+            Ok(hosts(tx)?
+                .into_iter()
+                .filter_map(|(_, link)| link)
+                .collect())
+        })
     }
 
     pub(in crate::serve) fn save_hosted(&self, link: &HostedScreenLink) -> Result<(), EffectError> {
-        self.set_state(
-            HOST,
-            &serde_json::to_string(&Hosted(link.clone())).map_err(store_error)?,
-        )
+        let value = serde_json::to_string(&Hosted(link.clone())).map_err(store_error)?;
+        self.with(|tx| {
+            // The same session's older record goes, whichever key holds it.
+            for (key, saved) in hosts(tx)? {
+                if saved.is_some_and(|s| s.session_id == link.session_id) {
+                    remove(tx, &key)?;
+                }
+            }
+            tx.execute(
+                "INSERT OR REPLACE INTO seat_state (key,value) VALUES (?1,?2)",
+                params![format!("{HOST}:{}", link.session_id), value],
+            )
+            .map(drop)
+            .map_err(store_error)
+        })
     }
 
     pub(in crate::serve) fn clear_hosted(&self, epoch: u64) -> Result<(), EffectError> {
-        self.clear_host_record(Some(epoch))
+        self.clear_host_records(|link| link.is_none_or(|l| l.generation == epoch))
     }
 
     pub(in crate::serve) fn clear_unknown_host(&self) -> Result<(), EffectError> {
-        self.clear_host_record(None)
+        self.clear_host_records(|link| link.is_none())
     }
 
-    fn clear_host_record(&self, epoch: Option<u64>) -> Result<(), EffectError> {
+    fn clear_host_records(
+        &self,
+        gone: impl Fn(Option<&HostedScreenLink>) -> bool,
+    ) -> Result<(), EffectError> {
         self.with(|tx| {
-            let raw: Option<String> = tx
-                .query_row("SELECT value FROM seat_state WHERE key=?1", [HOST], |row| {
-                    row.get(0)
-                })
-                .optional()
-                .map_err(store_error)?;
-            if let Some(raw) = raw {
-                let owner = serde_json::from_str::<Hosted>(&raw).ok();
-                if owner.is_none_or(|h| Some(h.0.generation) == epoch) {
-                    tx.execute("DELETE FROM seat_state WHERE key=?1", [HOST])
-                        .map_err(store_error)?;
+            for (key, link) in hosts(tx)? {
+                if gone(link.as_ref()) {
+                    remove(tx, &key)?;
                 }
             }
             Ok(())

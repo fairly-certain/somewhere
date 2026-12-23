@@ -149,7 +149,13 @@ fn contains(haystack: &[u8], needle: &str) -> bool {
 async fn replacement_returns_fresh_host_pins_and_keeps_the_token_off_disk() {
     let dir = tempfile::tempdir().unwrap();
     let (coord, agent) = hosting(dir.path()).await;
-    let before = coord.seat.store.hosted().unwrap().expect("owner record");
+    let before = coord
+        .seat
+        .store
+        .hosted()
+        .unwrap()
+        .pop()
+        .expect("owner record");
 
     let answer = coord
         .accept_screen_replace_impl(owner_caller(VIEWER), replace_body(SID, 2))
@@ -173,7 +179,13 @@ async fn replacement_returns_fresh_host_pins_and_keeps_the_token_off_disk() {
     assert_eq!(ops[0]["viewer_media_node_id"], "d".repeat(64));
     assert!(ops[0].get("protocol_version").is_none());
 
-    let after = coord.seat.store.hosted().unwrap().expect("owner record");
+    let after = coord
+        .seat
+        .store
+        .hosted()
+        .unwrap()
+        .pop()
+        .expect("owner record");
     assert_eq!(after.viewer_node_id, "c".repeat(64));
     assert_eq!(after.generation, before.generation);
     assert_eq!(after.controller_key_id, before.controller_key_id);
@@ -259,18 +271,18 @@ async fn a_revoked_grant_refuses_and_stops_the_hosted_session() {
     assert!(replace_ops(&agent).is_empty());
     assert_eq!(*locked(&agent.state.stop_calls), [Some(SID.to_owned())]);
     assert_eq!(agent.active_count(), 0);
-    assert!(coord.seat.store.hosted().unwrap().is_none());
-    assert!(locked(&coord.active_hosted_screen).is_none());
+    assert!(coord.seat.store.hosted().unwrap().is_empty());
+    assert!(locked(&coord.hosted_screens).is_empty());
 }
 
 #[tokio::test]
 async fn a_pending_hosted_session_cannot_be_replaced() {
     let dir = tempfile::tempdir().unwrap();
     let (coord, agent) = hosting(dir.path()).await;
-    let mut pending = locked(&coord.active_hosted_screen).clone().unwrap();
+    let mut pending = locked(&coord.hosted_screens)[0].clone();
     pending.pending = true;
     coord.seat.store.save_hosted(&pending).unwrap();
-    *locked(&coord.active_hosted_screen) = Some(pending);
+    *locked(&coord.hosted_screens) = vec![pending];
     let result = coord
         .accept_screen_replace_impl(owner_caller(VIEWER), replace_body(SID, 2))
         .await;
@@ -313,14 +325,14 @@ async fn viewer_refuses_after_stop_or_lockdown_without_contacting_the_host() {
         .await;
     assert_eq!(reason(none), SW_DEVICE_SESSION_NOT_FOUND);
 
-    *locked(&coord.active_viewed_screen) = Some(ViewedScreenLink {
+    *locked(&coord.viewed_screens) = vec![ViewedScreenLink {
         daemon: "dmn_host".into(),
         node: "node-host".into(),
         session_id: "screen-viewed".into(),
         owner_client_device_id: None,
         agent_owned: false,
         generation: coord.next_screen_generation(),
-    });
+    }];
     let other = coord
         .screen_replace_impl(replace_params("dmn_host", SID))
         .await;
@@ -344,14 +356,14 @@ async fn viewer_refuses_after_stop_or_lockdown_without_contacting_the_host() {
 
 pub(super) fn viewed(coord: &Coordinator) -> u64 {
     let generation = coord.next_screen_generation();
-    *locked(&coord.active_viewed_screen) = Some(ViewedScreenLink {
+    *locked(&coord.viewed_screens) = vec![ViewedScreenLink {
         daemon: "dmn_host".into(),
         node: "node-host".into(),
         session_id: SID.into(),
         owner_client_device_id: None,
         agent_owned: false,
         generation,
-    });
+    }];
     generation
 }
 
@@ -439,10 +451,10 @@ async fn viewer_maps_an_unsupported_host_and_a_stop_in_flight() {
         .finish_remote_replace(&host, generation, &req, unsupported)
         .await;
     assert_eq!(reason(result), "SW_UNSUPPORTED");
-    assert!(locked(&coord.active_viewed_screen).is_some());
+    assert!(!locked(&coord.viewed_screens).is_empty());
 
     // A stop that lands while the host answers wins: the answer is refused.
-    *locked(&coord.active_viewed_screen) = None;
+    locked(&coord.viewed_screens).clear();
     let result = coord
         .finish_remote_replace(&host, generation, &req, reply(host_answer()))
         .await;

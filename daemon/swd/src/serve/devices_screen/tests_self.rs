@@ -118,11 +118,11 @@ impl MockSeatAgent {
                                     }
                                 }
                             }
-                            let active_entry = state
+                            let mut active: Vec<Value> = state
                                 .active_hosted_sessions
                                 .lock()
                                 .unwrap()
-                                .first_key_value()
+                                .iter()
                                 .map(|(sid, peer)| {
                                     json!({
                                         "role": "host",
@@ -130,7 +130,8 @@ impl MockSeatAgent {
                                         "peer_daemon_id": peer,
                                         "session_binding_token": "secret-token-must-redact",
                                     })
-                                });
+                                })
+                                .collect();
                             let mut desc = json!({
                                 "protocol_version": 2,
                                 "os": std::env::consts::OS,
@@ -142,8 +143,11 @@ impl MockSeatAgent {
                                 "socket_path": sock_str,
                                 "session_binding_token": "top-secret-must-redact",
                             });
-                            if let Some(a) = active_entry {
-                                desc["active_screen_session"] = a;
+                            if !active.is_empty() {
+                                desc["active_screen_session"] = active.remove(0);
+                                if !active.is_empty() {
+                                    desc["more_screen_sessions"] = json!(active);
+                                }
                                 if let Some(StatusFault::Role(role)) = fault {
                                     desc["active_screen_session"]["role"] = json!(role);
                                 }
@@ -396,19 +400,29 @@ async fn self_target_local_screen_grant_sanitizes_endpoints_and_enforces_ownersh
 
     // Active hosted slot records owner_client_device_id == Some("cdv_ipad").
     {
-        let active = coord.active_hosted_screen.lock().unwrap();
-        let link = active.as_ref().expect("active hosted link");
+        let active = coord.hosted_screens.lock().unwrap();
+        let link = active.first().expect("active hosted link");
         assert_eq!(link.session_id, sid);
         assert_eq!(link.owner_client_device_id.as_deref(), Some("cdv_ipad"));
         assert!(!link.pending);
     }
 
-    // 3. Another enrolled device (Android) cannot clobber iPad's live hosted screen session!
-    let busy = coord
+    // 3. Another enrolled device (Android) views alongside iPad and never clobbers its session.
+    let android = coord
         .screen_start_impl(remote_self_params("local", Some("cdv_android")))
         .await
-        .unwrap_err();
-    assert_eq!(busy.reason.as_str(), "SW_DEVICE_SEAT_BUSY");
+        .expect("a second device may view too");
+    assert_eq!(agent.active_count(), 2);
+    let viewing = |coord: &super::Coordinator| -> Vec<_> {
+        coord
+            .hosted_screens
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|l| l.owner_client_device_id.clone().unwrap())
+            .collect()
+    };
+    assert_eq!(viewing(&coord), ["cdv_ipad", "cdv_android"]);
 
     // 4. Android cannot stop iPad's session (403 SW_CLIENT_DEVICE_FORBIDDEN).
     let forbidden = coord
@@ -446,7 +460,16 @@ async fn self_target_local_screen_grant_sanitizes_endpoints_and_enforces_ownersh
         .await
         .expect("owner stop succeeds");
     assert_eq!(stopped["message"], json!("Screen sharing stopped cleanly"));
-    assert!(coord.active_hosted_screen.lock().unwrap().is_none());
+    assert_eq!(viewing(&coord), ["cdv_android"], "Android keeps its view");
+    coord
+        .screen_stop_impl(
+            Some("local".into()),
+            android["session_id"].as_str().map(str::to_owned),
+            Some("cdv_android".into()),
+        )
+        .await
+        .expect("owner stop succeeds");
+    assert!(coord.hosted_screens.lock().unwrap().is_empty());
 
     // 7. Self-target also works by own daemon ID, and revocation immediately tears down the
     //    active screen session on plugged-in-agent!
@@ -463,14 +486,14 @@ async fn self_target_local_screen_grant_sanitizes_endpoints_and_enforces_ownersh
         .revoke_client_device_screens("cdv_other")
         .await
         .unwrap();
-    assert!(coord.active_hosted_screen.lock().unwrap().is_some());
+    assert!(!coord.hosted_screens.lock().unwrap().is_empty());
 
     // Revoking iPad immediately calls stop_screen_session on the local agent and clears the slot!
     coord
         .revoke_client_device_screens("cdv_ipad")
         .await
         .unwrap();
-    assert!(coord.active_hosted_screen.lock().unwrap().is_none());
+    assert!(coord.hosted_screens.lock().unwrap().is_empty());
     assert_eq!(agent.active_count(), 0);
     assert!(
         agent.ops().iter().any(|op| {
@@ -499,7 +522,7 @@ async fn self_target_rejects_loopback_only_for_remote_client_but_allows_local_ca
         .await
         .unwrap_err();
     assert_eq!(err.reason.as_str(), "SW_DEVICE_SEAT_NO_CANDIDATES");
-    assert!(coord.active_hosted_screen.lock().unwrap().is_none());
+    assert!(coord.hosted_screens.lock().unwrap().is_empty());
     assert_eq!(agent.active_count(), 0);
 
     // Local socket caller on the same machine CAN use loopback fallback for local self-testing.
@@ -535,7 +558,7 @@ async fn reciprocal_screen_stops_can_cross_without_blocking_the_host() {
     let coord = test_coordinator(dir.path()).with_seat_socket(agent.sock_path.clone());
     let caller = || super::tests::owner_caller("dmn_peer");
     let peer = caller().peer;
-    *coord.active_hosted_screen.lock().unwrap() = Some(super::HostedScreenLink {
+    *coord.hosted_screens.lock().unwrap() = vec![super::HostedScreenLink {
         daemon: peer.daemon.clone(),
         node: peer.node.clone(),
         session_id: "screen-in".into(),
@@ -546,7 +569,7 @@ async fn reciprocal_screen_stops_can_cross_without_blocking_the_host() {
         pending: false,
         seat: None,
         allow_input: None,
-    });
+    }];
     let view = super::ViewedScreenLink {
         daemon: peer.daemon.clone(),
         node: peer.node,
@@ -555,7 +578,7 @@ async fn reciprocal_screen_stops_can_cross_without_blocking_the_host() {
         agent_owned: true,
         generation: coord.next_screen_generation(),
     };
-    *coord.active_viewed_screen.lock().unwrap() = Some(view.clone());
+    *coord.viewed_screens.lock().unwrap() = vec![view.clone()];
 
     // Suspend the outgoing stop while its local viewer cleanup is pending.
     // The other daemon can be in exactly the same state when its stop arrives.
@@ -570,30 +593,32 @@ async fn reciprocal_screen_stops_can_cross_without_blocking_the_host() {
         result = &mut outgoing => panic!("unexpected early stop: {result:?}"),
     }
     assert_eq!(agent.ops()[0]["session_id"], view.session_id);
-    assert!(coord.active_hosted_screen.lock().unwrap().is_some());
+    assert!(!coord.hosted_screens.lock().unwrap().is_empty());
     // A mismatched ID must be refused immediately, without waiting for either agent.
     let wrong = tokio::select! {
         biased;
         result = coord.stop_screen_session_impl(caller(), view.session_id.clone()) => result.unwrap_err(),
         () = std::future::ready(()) => panic!("incoming stop blocked on our own outgoing stop"),
     };
-    assert_eq!(wrong.reason.as_str(), "SW_DEVICE_STOP_FORBIDDEN");
+    assert_eq!(wrong.reason.as_str(), "SW_SEAT_GRANT_REQUIRED");
     coord
         .stop_screen_session_impl(caller(), "screen-in".into())
         .await
         .unwrap();
     assert_eq!(agent.ops()[1]["session_id"], "screen-in");
-    assert!(coord.active_hosted_screen.lock().unwrap().is_none());
+    assert!(coord.hosted_screens.lock().unwrap().is_empty());
     assert_eq!(
-        *coord.active_viewed_screen.lock().unwrap(),
-        Some(view.clone())
+        *coord.viewed_screens.lock().unwrap(),
+        std::slice::from_ref(&view)
     );
     coord.acknowledge_screen_cleanup(&view).unwrap();
-    assert!(coord.active_viewed_screen.lock().unwrap().is_none());
+    assert!(coord.viewed_screens.lock().unwrap().is_empty());
 }
 
 #[path = "tests_phase0.rs"]
 mod phase0;
+#[path = "tests_viewers.rs"]
+mod viewers;
 
 #[path = "tests_phase1.rs"]
 mod phase1;
