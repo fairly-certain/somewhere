@@ -35,6 +35,10 @@ use crate::guard::{API_HEADER, Caller, RemoteClient, reason};
 use crate::routes;
 use crate::server::Transport;
 
+/// The local socket address the remote carrier accepted a connection on, when known.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RemoteLocalAddr(pub SocketAddr);
+
 /// What a remote carrier proved about one connection: the device key it authenticated, the
 /// carrier's name, the login its identity layer reports, and where the connection came from.
 #[derive(Debug, Clone, PartialEq, Eq)]

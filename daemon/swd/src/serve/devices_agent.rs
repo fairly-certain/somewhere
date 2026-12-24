@@ -522,6 +522,7 @@ pub(super) struct ScreenSpec {
     pub(super) max_fps: Option<u32>,
     pub(super) video_chroma: Option<ScreenVideoChromaCapabilities>,
     pub(super) pifs_capabilities: Option<ScreenPifsCapabilities>,
+    pub(super) viewer_link_local_ipv4: Option<std::net::Ipv4Addr>,
 }
 
 impl ScreenSpec {
@@ -538,6 +539,12 @@ impl ScreenSpec {
         .map_err(intent_args)?;
         let max_fps = sanitize::normalize_max_fps(params.max_fps).map_err(intent_args)?;
         let video_chroma = params.video_chroma;
+        let viewer_link_local_ipv4 = params
+            .viewer_link_local_ipv4
+            .as_deref()
+            .map(sw_transport::parse_viewer_link_local_ipv4)
+            .transpose()
+            .map_err(super::devices::seat_model::args)?;
         Ok(Self {
             source_mode: normalize_screen_source_mode(&params.source_mode)?,
             viewer_node_id: node_id(&params.viewer_node_id, "viewer_node_id")?,
@@ -551,6 +558,7 @@ impl ScreenSpec {
             max_fps,
             video_chroma,
             pifs_capabilities: params.pifs_capabilities,
+            viewer_link_local_ipv4,
         })
     }
 }

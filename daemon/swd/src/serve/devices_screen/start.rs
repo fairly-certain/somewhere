@@ -2,7 +2,6 @@
 //! ID / local hostname) and federated remote peers.
 
 use serde_json::{Value, json};
-use sw_federation::{Peer, PeerSeatAnswer};
 use sw_kernel::{Code, EffectError};
 use sw_transport::ScreenStartParams;
 
@@ -18,22 +17,7 @@ use super::super::devices_agent::{
     generate_session_id, locked, peer_display_name, select_enrolled_peer,
 };
 use super::PendingHostGuard;
-
-/// Cancellation can drop the offer future or the rollback itself. Keep the original
-/// identity until the view is registered or the peer has acknowledged its stop.
-struct PendingView<'a> {
-    coordinator: &'a Coordinator,
-    link: ViewedScreenLink,
-    armed: bool,
-}
-
-impl Drop for PendingView<'_> {
-    fn drop(&mut self) {
-        if self.armed {
-            self.coordinator.enqueue_cleanup(self.link.clone());
-        }
-    }
-}
+use super::VerifiedClientNet;
 
 impl Coordinator {
     /// Whether `peer_query` targets this local host directly (`"local"`, this daemon's own ID,
@@ -113,108 +97,22 @@ impl Coordinator {
             agent_owned,
             generation: self.next_screen_generation(),
         };
-        self.finish_remote_view(
+        let client_net = VerifiedClientNet {
+            peer_ip: params.remote_client_peer_ip,
+            local_ip: params.remote_client_local_ip,
+            viewer_link_local_ipv4: spec.viewer_link_local_ipv4,
+        };
+        self.finish_remote_view_with_client_net(
             &target,
             link,
             spec.direction,
             &binding_token,
             expires_at_unix_s,
+            client_net,
             self.federation
                 .peer_seat_screen_offer(&target.daemon, offer),
         )
         .await
-    }
-
-    pub(super) async fn finish_remote_view(
-        &self,
-        target: &Peer,
-        link: ViewedScreenLink,
-        direction: &str,
-        binding_token: &str,
-        expires_at_unix_s: u64,
-        reply: impl Future<Output = Result<PeerSeatAnswer, EffectError>>,
-    ) -> Result<Value, EffectError> {
-        // Once sent, neither a transport error nor an untrusted readiness field can
-        // establish that the host did not start capture.
-        // Persist before polling the offer. Drop handles cancellation in this
-        // process, while the seat store covers a crash before Drop can run.
-        if let Err(error) = self.seat.store.record_cleanup(&link, self.now_s(), None) {
-            if link.agent_owned {
-                self.stop_agent_screen_best_effort(&link.session_id).await;
-            }
-            return Err(error);
-        }
-        let mut pending = PendingView {
-            coordinator: self,
-            link,
-            armed: true,
-        };
-        let session_id = &pending.link.session_id;
-        let peer_label = peer_display_name(target);
-        let exchange = async {
-            // Overlap the local tailscaled peer-IP lookup with the remote HTTPS offer RTT;
-            // `try_join!` cancels the lookup immediately if the offer fails.
-            let peer_ips = self.federation.peer_tailscale_ips(target);
-            let (peer_answer, more) =
-                tokio::try_join!(reply, async move { Ok::<_, EffectError>(peer_ips.await) },)?;
-            let verified_ts_ips = sanitize::merge_ips(Some(peer_answer.remote_ip), more);
-            let mut answer = peer_answer.answer;
-            sanitize::validate_screen_answer(
-                &mut answer,
-                session_id,
-                direction,
-                target,
-                &peer_label,
-                &verified_ts_ips,
-            )?;
-            let commit = if pending.link.agent_owned {
-                self.call_agent(&json!({
-                    "op": "commit_screen_viewer",
-                    "session_id": session_id,
-                    "answer": answer,
-                }))
-                .await?
-            } else {
-                Value::Null
-            };
-            let grant = match commit.get("viewer_grant") {
-                Some(grant) => grant.clone(),
-                None => sanitize::build_viewer_session_grant(
-                    &answer,
-                    &peer_label,
-                    binding_token,
-                    expires_at_unix_s,
-                )?,
-            };
-            self.seat.store.clear_screen_cleanup(&pending.link)?;
-            Ok((answer, grant))
-        }
-        .await;
-        let (answer, viewer_grant) = match exchange {
-            Ok(pair) => pair,
-            Err(err) => {
-                self.enqueue_cleanup(pending.link.clone());
-                pending.armed = false;
-                if let Err(error) = self.send_screen_stop(&pending.link).await
-                    && error.reason.as_str() == seat_model::SW_SEAT_STORE
-                {
-                    return Err(error);
-                }
-                return Err(err);
-            }
-        };
-
-        self.invalidate_peer_cache(&target.daemon);
-        locked(&self.viewed_screens).push(pending.link.clone());
-        pending.armed = false;
-        Ok(json!({
-            "session_id": session_id,
-            "peer": target.daemon,
-            "peer_label": peer_label,
-            "answer": answer,
-            "viewer_grant": viewer_grant,
-            "message": format!("Screen sharing ready with {peer_label}"),
-        }))
     }
 
     /// Serves this local host's own screen directly to a client-pinned Seat v2 viewer (for

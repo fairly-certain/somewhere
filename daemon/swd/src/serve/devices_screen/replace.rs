@@ -440,6 +440,10 @@ impl Coordinator {
             ));
         }
         self.invalidate_peer_cache(&target.daemon);
+        let _ = self
+            .usb_bridges
+            .remove_matching_and_wait(&req.session_id, &target.daemon, generation)
+            .await;
         let peer_label = peer_display_name(target);
         Ok(json!({
             "session_id": req.session_id,

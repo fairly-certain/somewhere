@@ -383,9 +383,12 @@ impl DeviceSeats for SeatHost {
             if params.peer == self.daemon_id || params.peer == "local" {
                 let effective = self.admit(request, &seat, viewer, true)?;
                 let sid = self.open_session(format!("device:{owner}"));
-                return Ok(
-                    json!({ "session_id": sid, "host": self.daemon_id, "input": effective.input }),
-                );
+                return Ok(json!({
+                    "session_id": sid,
+                    "host": self.daemon_id,
+                    "input": effective.input,
+                    "viewer_link_local_ipv4": params.viewer_link_local_ipv4,
+                }));
             }
             let far = self
                 .far
@@ -402,6 +405,7 @@ impl DeviceSeats for SeatHost {
             let sid = answer["session_id"].as_str().unwrap().to_owned();
             self.state.lock().unwrap().relayed.insert(sid, owner);
             answer["relayed_by"] = json!(self.daemon_id);
+            answer["viewer_link_local_ipv4"] = json!(params.viewer_link_local_ipv4);
             Ok(answer)
         })
     }
@@ -822,10 +826,48 @@ fn exercise_sessions(c: &RemoteSomewhereController, host: &SeatHost, far: &SeatH
     let started = parse(&start(HOST, true).unwrap());
     assert_eq!(started["host"], json!(HOST));
     assert_eq!(started["input"], json!(true));
+    assert_eq!(started["viewer_link_local_ipv4"], Value::Null);
     let sid = started["session_id"].as_str().unwrap().to_owned();
     assert_eq!(host.sessions(), 1);
     let stopped = parse(&c.stop_screen_json(sid.clone()).unwrap());
     assert_eq!(stopped["stopped_session_id"], json!(sid));
+    assert_eq!(host.sessions(), 0);
+
+    // Off-link USB bridge activation: viewer_link_local_ipv4 passes through sw_transport.
+    for bad in ["192.168.1.5", "169.254.0.1", "not-an-ip"] {
+        assert!(matches!(
+            c.start_screen_signed_with_link_local_json(
+                HOST.into(),
+                "host".into(),
+                "auto".into(),
+                false,
+                VO_PIN.into(),
+                VI_PIN.into(),
+                None,
+                Some(bad.into()),
+            ),
+            Err(RemoteFfiError::Invalid { .. })
+        ));
+    }
+    let usb_started = parse(
+        &c.start_screen_signed_with_link_local_json(
+            HOST.into(),
+            "host".into(),
+            "auto".into(),
+            false,
+            VO_PIN.into(),
+            VI_PIN.into(),
+            None,
+            Some("169.254.121.132".into()),
+        )
+        .unwrap(),
+    );
+    assert_eq!(
+        usb_started["viewer_link_local_ipv4"],
+        json!("169.254.121.132")
+    );
+    let usb_sid = usb_started["session_id"].as_str().unwrap().to_owned();
+    let _ = c.stop_screen_json(usb_sid).unwrap();
     assert_eq!(host.sessions(), 0);
 
     // G2: the relay forwards the controller's signed request; the far host verifies it

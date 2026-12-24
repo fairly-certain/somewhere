@@ -70,6 +70,7 @@ pub use devices::{
     DEVICES_STATUS_VIEW, DIAGNOSTIC_DELEGATION_CEILINGS, DeviceSeats, HEADER_DEVICE_SCOPE,
     SCOPE_DIAGNOSTICS_READ, ScreenPifsCapabilities, ScreenStartParams,
     ScreenVideoChromaCapabilities, SeatAttachment, is_diagnostic_delegation_ceiling,
+    is_usable_link_local_v4, parse_viewer_link_local_ipv4,
 };
 pub use devices_replace::{SCREEN_REPLACE_PATH, ScreenReplaceParams};
 pub use devices_seat::seat_redeem_app;
@@ -78,7 +79,9 @@ pub use fast::{FastAnswer, FastCall, FastReads};
 pub use guard::{Caller, Connection, Owner, Peer, RemoteClient};
 pub use host_tailscale::HostTailscale;
 pub use preview::{PreviewUrlAnswer, PreviewUrls};
-pub use remote_client::{RemoteClientEvidence, remote_client_app, serve_remote_tcp};
+pub use remote_client::{
+    RemoteClientEvidence, RemoteLocalAddr, remote_client_app, serve_remote_tcp,
+};
 pub use routes::{Api, ROUTES};
 pub use server::{Fleet, Readiness, Transport, VIEWS, app, heartbeat_at, serve};
 pub use stream::StreamConfig;

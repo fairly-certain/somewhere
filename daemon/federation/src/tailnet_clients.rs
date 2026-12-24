@@ -64,10 +64,11 @@ impl std::fmt::Debug for TailnetClientApp {
     }
 }
 
-/// One accepted tailnet TLS connection: its far end and its 32-byte TLS exporter.
+/// One accepted tailnet TLS connection: its far end, local socket address, and 32-byte TLS exporter.
 #[derive(Debug, Clone, Copy)]
 pub struct TailnetConnection {
     pub remote: SocketAddr,
+    pub local: Option<SocketAddr>,
     pub exporter: Option<[u8; 32]>,
 }
 
@@ -81,14 +82,14 @@ pub struct SignedPathAndQuery(pub String);
 
 impl axum::extract::connect_info::Connected<IncomingStream<'_, Incoming>> for TailnetConnection {
     fn connect_info(stream: IncomingStream<'_, Incoming>) -> Self {
-        let exporter = stream
-            .io()
-            .get_ref()
-            .1
+        let (tcp, tls) = stream.io().get_ref();
+        let local = tcp.local_addr().ok();
+        let exporter = tls
             .export_keying_material([0u8; 32], TAILNET_EXPORTER_LABEL, None)
             .ok();
         Self {
             remote: *stream.remote_addr(),
+            local,
             exporter,
         }
     }
@@ -103,6 +104,11 @@ pub(crate) async fn bind_connection(mut request: Request, next: Next) -> Respons
         .copied()
     {
         request.extensions_mut().insert(ConnectInfo(conn.remote));
+        if let Some(local) = conn.local {
+            request
+                .extensions_mut()
+                .insert(sw_transport::RemoteLocalAddr(local));
+        }
         if let Some(exporter) = conn.exporter {
             request.extensions_mut().insert(TlsExporter(exporter));
         }

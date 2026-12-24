@@ -190,7 +190,7 @@ reason = "test only, never linked into forged: the power-loss VFS implements SQL
 
 [lint_overrides.swd]
 lints = { "rust.unsafe_code" = "deny" }
-reason = "socket activation takes the descriptor systemd passes and calls launchd's launch_activate_socket, the process runner kills a process group, the store's disk headroom reads free space with statvfs, and on Linux the daemon returns freed heap pages through glibc's malloc_trim; each module that does allows unsafe code and each block has its SAFETY comment"
+reason = "socket activation takes the descriptor systemd passes and calls launchd's launch_activate_socket, the process runner kills a process group, the store's disk headroom reads free space with statvfs, on Linux the daemon returns freed heap pages through glibc's malloc_trim, and the USB link-local UDP forwarder enumerates interfaces with getifaddrs and tunes socket buffers with setsockopt/getsockopt; each module that does allows unsafe code and each block has its SAFETY comment"
 
 [lint_overrides.sw-provider-docker]
 lints = { "rust.unsafe_code" = "deny" }

@@ -275,6 +275,10 @@ impl Coordinator {
         remote: impl Future<Output = Result<Value, EffectError>>,
     ) -> Result<(), EffectError> {
         self.invalidate_peer_cache(&v.daemon);
+        let _ = self
+            .usb_bridges
+            .remove_matching_and_wait(&v.session_id, &v.daemon, v.generation)
+            .await;
         let local = async {
             if v.agent_owned {
                 let _ = tokio::time::timeout(
@@ -477,6 +481,9 @@ impl Coordinator {
         all: bool,
         matches: impl Fn(&HostedScreenLink) -> bool,
     ) -> Result<usize, EffectError> {
+        if all {
+            let _ = self.usb_bridges.clear_all_and_wait().await;
+        }
         let _guard = self.screen_host_lock.lock().await;
         let mut known = locked(&self.hosted_screens).clone();
         let saved = self.seat.store.hosted();

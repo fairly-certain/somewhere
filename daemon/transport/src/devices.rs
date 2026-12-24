@@ -40,6 +40,7 @@ use crate::views;
 use crate::devices_pifs::ScreenStartRequest;
 pub use crate::devices_pifs::{
     ScreenPifsCapabilities, ScreenStartParams, ScreenVideoChromaCapabilities,
+    is_usable_link_local_v4, parse_viewer_link_local_ipv4,
 };
 
 /// Composition-root hook backing `/v1/devices/*`.
@@ -395,6 +396,8 @@ async fn post_permission(
 async fn post_screen_start(
     State(routes): State<Arc<Routes>>,
     Extension(caller): Extension<Caller>,
+    evidence: Option<Extension<crate::remote_client::RemoteClientEvidence>>,
+    local_addr: Option<Extension<crate::remote_client::RemoteLocalAddr>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
@@ -420,6 +423,14 @@ async fn post_screen_start(
     if let Some(resp) = validate_remote_screen_start(&caller, &params, &enrolled) {
         return resp;
     }
+    if let Some(raw) = params.viewer_link_local_ipv4.as_deref() {
+        match parse_viewer_link_local_ipv4(raw) {
+            Ok(ip) => {
+                params.viewer_link_local_ipv4 = caller.is_remote_client().then(|| ip.to_string());
+            }
+            Err(msg) => return bad_request(msg),
+        }
+    }
     let Some(device_seats) = &routes.device_seats else {
         return not_configured();
     };
@@ -433,6 +444,12 @@ async fn post_screen_start(
             .and_then(|r| r.claimed_key_id());
         claimed.or_else(|| Some(rc.device_key.clone()))
     });
+    if caller.is_remote_client() {
+        params.remote_client_peer_ip = evidence
+            .and_then(|Extension(ev)| ev.remote_addr)
+            .map(|addr| addr.ip());
+        params.remote_client_local_ip = local_addr.map(|Extension(addr)| addr.0.ip());
+    }
     match device_seats.screen_start(params).await {
         Ok(val) => ok_json(val),
         Err(err) => refusal_response(&routes.daemon, err),
@@ -957,6 +974,8 @@ mod tests {
         let resp = post_screen_start(
             State(routes.clone()),
             Extension(caller()),
+            None,
+            None,
             delegated.clone(),
             Bytes::from_static(br#"{"peer":"dmn_peer"}"#),
         )
@@ -977,6 +996,8 @@ mod tests {
         let resp = post_screen_start(
             State(routes.clone()),
             Extension(caller()),
+            None,
+            None,
             HeaderMap::new(),
             Bytes::from_static(br#"{"peer":"dmn_peer"}"#),
         )
@@ -992,6 +1013,8 @@ mod tests {
         let resp = post_screen_start(
             State(routes.clone()),
             Extension(caller()),
+            None,
+            None,
             HeaderMap::new(),
             Bytes::from_static(br#"{"peer":123}"#),
         )
@@ -1315,6 +1338,8 @@ mod tests {
                 post_screen_start(
                     r(),
                     Extension(caller()),
+                    None,
+                    None,
                     full(),
                     Bytes::from_static(br#"{"peer":"dmn_peer"}"#),
                 )

@@ -11,7 +11,14 @@
 mod replace;
 mod replace_host;
 mod start;
+mod start_view;
 mod stop;
+mod usb_forwarder;
+mod usb_forwarder_leg;
+mod usb_forwarder_net;
+mod usb_forwarder_sys;
+pub(super) use usb_forwarder::UsbBridgeRegistry;
+pub(super) use usb_forwarder_net::VerifiedClientNet;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -352,6 +359,8 @@ impl Coordinator {
     }
 
     pub(super) fn forget_viewed(&self, link: &ViewedScreenLink) {
+        self.usb_bridges
+            .remove_matching(&link.session_id, &link.daemon, link.generation);
         locked(&self.viewed_screens).retain(|l| l.generation != link.generation);
     }
 

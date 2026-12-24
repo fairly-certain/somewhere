@@ -1,5 +1,7 @@
 //! Seat v2 PIFS virtual filesystem capability wire types.
 
+use std::net::{IpAddr, Ipv4Addr};
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -36,6 +38,15 @@ pub struct ScreenStartParams {
     pub viewer_iroh: Option<IrohMediaEndpointsWire>,
     /// Populated exclusively by transport from `Caller::remote_client().device_key`.
     pub controller_key_id: Option<String>,
+    /// Populated exclusively by transport from `RemoteClientEvidence::remote_addr`;
+    /// `None` for the local socket owner or when the carrier reported no IP address.
+    pub remote_client_peer_ip: Option<IpAddr>,
+    /// Populated exclusively by transport from `RemoteLocalAddr`; `None` for the local socket
+    /// owner or when the carrier reported no local interface address.
+    pub remote_client_local_ip: Option<IpAddr>,
+    /// Optional RFC 3927 §2.1 IPv4 link-local address advertised by an enrolled remote client
+    /// when control-plane signalling arrives off-link (Tailscale or `iroh`).
+    pub viewer_link_local_ipv4: Option<String>,
 }
 
 /// Wire request body for `POST /v1/devices/screen/start`.
@@ -73,6 +84,8 @@ pub(crate) struct ScreenStartRequest {
     pub(crate) video_chroma: Option<ScreenVideoChromaCapabilities>,
     #[serde(default)]
     pub(crate) pifs_capabilities: Option<ScreenPifsCapabilities>,
+    #[serde(default)]
+    pub(crate) viewer_link_local_ipv4: Option<String>,
 }
 
 impl From<ScreenStartRequest> for ScreenStartParams {
@@ -96,8 +109,39 @@ impl From<ScreenStartRequest> for ScreenStartParams {
             seat_request: req.seat_request,
             viewer_iroh: req.viewer_iroh,
             controller_key_id: None,
+            remote_client_peer_ip: None,
+            remote_client_local_ip: None,
+            viewer_link_local_ipv4: req.viewer_link_local_ipv4,
         }
     }
+}
+
+/// Returns `true` for a host-assignable IPv4 link-local address under RFC 3927 §2.1:
+/// `169.254.0.0/16` excluding the reserved first and last `/24` blocks (`169.254.0.0/24` and
+/// `169.254.255.0/24`) and cloud/container metadata endpoints (`169.254.169.254`,
+/// `169.254.170.2`). Valid `.0`/`.255` host octets inside usable `/24` blocks are permitted.
+#[must_use]
+pub fn is_usable_link_local_v4(ip: Ipv4Addr) -> bool {
+    let octets = ip.octets();
+    ip.is_link_local()
+        && octets[2] != 0
+        && octets[2] != 255
+        && ip != Ipv4Addr::new(169, 254, 169, 254)
+        && ip != Ipv4Addr::new(169, 254, 170, 2)
+}
+
+/// Parses and validates an optional `viewer_link_local_ipv4` field against RFC 3927 §2.1.
+pub fn parse_viewer_link_local_ipv4(raw: &str) -> Result<Ipv4Addr, String> {
+    let trimmed = raw.trim();
+    let ip: Ipv4Addr = trimmed
+        .parse()
+        .map_err(|_| format!("viewer_link_local_ipv4 must be an IPv4 address (got {raw:?})"))?;
+    if !is_usable_link_local_v4(ip) {
+        return Err(format!(
+            "viewer_link_local_ipv4 {ip} must be a usable RFC 3927 link-local address (169.254.1.0..=169.254.254.255, excluding metadata endpoints)"
+        ));
+    }
+    Ok(ip)
 }
 
 /// Optional Seat v2 PIFS virtual filesystem capability flags negotiated on screen offers/answers.

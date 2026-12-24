@@ -85,6 +85,7 @@ pub(super) struct Coordinator {
     /// for each enrolled client device.
     pub(super) viewed_screens: Mutex<Vec<ViewedScreenLink>>,
     pub(super) pending_screen_cleanups: Mutex<Vec<ViewedScreenLink>>,
+    pub(super) usb_bridges: super::devices_screen::UsbBridgeRegistry,
     next_screen_gen: AtomicU64,
     pub(super) peer_cache: Mutex<BTreeMap<String, (u64, u64, i64, Value)>>,
     pub(super) peer_cache_epoch: AtomicU64,
@@ -131,6 +132,7 @@ impl Coordinator {
             host_stop_retries: Arc::default(),
             viewed_screens: Mutex::default(),
             pending_screen_cleanups: Mutex::new(pending),
+            usb_bridges: super::devices_screen::UsbBridgeRegistry::new(),
             next_screen_gen: AtomicU64::new(next_epoch),
             peer_cache: Mutex::new(BTreeMap::new()),
             peer_cache_epoch: AtomicU64::new(0),
