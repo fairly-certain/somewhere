@@ -20,6 +20,7 @@ pub mod context;
 pub mod core;
 mod devices;
 mod devices_replace;
+mod devices_screen_start;
 pub mod error;
 pub mod fleet_convergence;
 mod fleet_convergence_types;
@@ -423,6 +424,36 @@ impl Core {
             viewer_media_node_id.as_deref(),
             pin_scheme.as_deref(),
             direction.as_deref(),
+        )
+    }
+
+    /// Starts Seat Wire Protocol v2 dual-channel (`VO` + `VI`) federated screen sharing with
+    /// `peer` and optional viewer `video_chroma` capabilities
+    /// (`{"hevc_444_8": bool, "hevc_p010_10": bool}`) (`POST /v1/devices/screen/start`).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "UniFFI/Core surface passes v2 dual-channel pins, direction and video_chroma without nested structs"
+    )]
+    pub fn devices_screen_start_v2_with_chroma(
+        &self,
+        peer: String,
+        source_mode: String,
+        allow_input: bool,
+        viewer_node_id: Option<String>,
+        viewer_media_node_id: Option<String>,
+        pin_scheme: Option<String>,
+        direction: Option<String>,
+        video_chroma_json: Option<String>,
+    ) -> Result<String> {
+        self.inner.devices_screen_start_v2_with_chroma(
+            &peer,
+            &source_mode,
+            allow_input,
+            viewer_node_id.as_deref(),
+            viewer_media_node_id.as_deref(),
+            pin_scheme.as_deref(),
+            direction.as_deref(),
+            video_chroma_json.as_deref(),
         )
     }
 

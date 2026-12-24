@@ -94,8 +94,10 @@ sw_client_core::Core: impl Core :: fn devices_screen_replace(&self, replace: Scr
 sw_client_core::Core: impl Core :: fn devices_screen_start(&self, peer: String, source_mode: String, allow_input: bool, viewer_node_id: Option<String>) -> Result<String>
 sw_client_core::Core: impl Core :: fn devices_screen_start_seat(&self, start: SeatScreenStart) -> Result<String>
 sw_client_core::Core: impl Core :: fn devices_screen_start_seat_with_link_local(&self, start: SeatScreenStart, viewer_link_local_ipv4: Option<String>) -> Result<String>
+sw_client_core::Core: impl Core :: fn devices_screen_start_seat_with_options(&self, start: SeatScreenStart, viewer_link_local_ipv4: Option<String>, video_chroma_json: Option<String>) -> Result<String>
 sw_client_core::Core: impl Core :: fn devices_screen_start_signed_json(&self, params_json: String) -> Result<String>
 sw_client_core::Core: impl Core :: fn devices_screen_start_v2(&self, peer: String, source_mode: String, allow_input: bool, viewer_node_id: Option<String>, viewer_media_node_id: Option<String>, pin_scheme: Option<String>, direction: Option<String>) -> Result<String>
+sw_client_core::Core: impl Core :: fn devices_screen_start_v2_with_chroma(&self, peer: String, source_mode: String, allow_input: bool, viewer_node_id: Option<String>, viewer_media_node_id: Option<String>, pin_scheme: Option<String>, direction: Option<String>, video_chroma_json: Option<String>) -> Result<String>
 sw_client_core::Core: impl Core :: fn devices_screen_stop(&self, peer: Option<String>, session_id: Option<String>) -> Result<String>
 sw_client_core::Core: impl Core :: fn devices_seat_access_request_json(&self, req_json: String) -> Result<String>
 sw_client_core::Core: impl Core :: fn devices_seat_dismiss_access_request_json(&self, req_json: String) -> Result<String>
@@ -808,8 +810,10 @@ sw_client_core::core::Inner: impl Inner :: fn devices_screen_replace(&self, repl
 sw_client_core::core::Inner: impl Inner :: fn devices_screen_start(&self, peer: &str, source_mode: &str, allow_input: bool, viewer_node_id: Option<&str>) -> Result<String>
 sw_client_core::core::Inner: impl Inner :: fn devices_screen_start_seat(&self, start: &SeatScreenStart) -> Result<String>
 sw_client_core::core::Inner: impl Inner :: fn devices_screen_start_seat_with_link_local(&self, start: &SeatScreenStart, viewer_link_local_ipv4: Option<&str>) -> Result<String>
+sw_client_core::core::Inner: impl Inner :: fn devices_screen_start_seat_with_options(&self, start: &SeatScreenStart, viewer_link_local_ipv4: Option<&str>, video_chroma_json: Option<&str>) -> Result<String>
 sw_client_core::core::Inner: impl Inner :: fn devices_screen_start_signed_json(&self, params_json: &str) -> Result<String>
 sw_client_core::core::Inner: impl Inner :: fn devices_screen_start_v2(&self, peer: &str, source_mode: &str, allow_input: bool, viewer_node_id: Option<&str>, viewer_media_node_id: Option<&str>, pin_scheme: Option<&str>, direction: Option<&str>) -> Result<String>
+sw_client_core::core::Inner: impl Inner :: fn devices_screen_start_v2_with_chroma(&self, peer: &str, source_mode: &str, allow_input: bool, viewer_node_id: Option<&str>, viewer_media_node_id: Option<&str>, pin_scheme: Option<&str>, direction: Option<&str>, video_chroma_json: Option<&str>) -> Result<String>
 sw_client_core::core::Inner: impl Inner :: fn devices_screen_stop(&self, peer: Option<&str>, session_id: Option<&str>) -> Result<String>
 sw_client_core::core::Inner: impl Inner :: fn devices_seat_access_request_json(&self, req_json: &str) -> Result<String>
 sw_client_core::core::Inner: impl Inner :: fn devices_seat_dismiss_access_request_json(&self, req_json: &str) -> Result<String>

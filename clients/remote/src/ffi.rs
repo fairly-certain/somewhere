@@ -525,6 +525,38 @@ impl RemoteSomewhereController {
         viewer_iroh_json: Option<String>,
         viewer_link_local_ipv4: Option<String>,
     ) -> Result<String, RemoteFfiError> {
+        self.start_screen_signed_with_options_json(
+            target_daemon,
+            target_seat,
+            source_mode,
+            interactive,
+            viewer_vo_pin,
+            viewer_vi_pin,
+            viewer_iroh_json,
+            viewer_link_local_ipv4,
+            None,
+        )
+    }
+
+    /// As [`Self::start_screen_signed_with_link_local_json`], also passing optional viewer
+    /// `video_chroma` capabilities (`{"hevc_444_8": bool, "hevc_p010_10": bool}`, omitted
+    /// when `None` or whitespace-empty).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the UniFFI surface passes the frozen start parameters flat"
+    )]
+    pub fn start_screen_signed_with_options_json(
+        &self,
+        target_daemon: String,
+        target_seat: String,
+        source_mode: String,
+        interactive: bool,
+        viewer_vo_pin: String,
+        viewer_vi_pin: String,
+        viewer_iroh_json: Option<String>,
+        viewer_link_local_ipv4: Option<String>,
+        video_chroma_json: Option<String>,
+    ) -> Result<String, RemoteFfiError> {
         let viewer_iroh = viewer_iroh_json
             .filter(|s| !s.trim().is_empty())
             .map(|raw| serde_json::from_str::<IrohMediaEndpoints>(&raw))
@@ -562,9 +594,11 @@ impl RemoteSomewhereController {
             seat_request,
             viewer_iroh,
         };
-        Ok(self
-            .core()?
-            .devices_screen_start_seat_with_link_local(start, viewer_link_local_ipv4)?)
+        Ok(self.core()?.devices_screen_start_seat_with_options(
+            start,
+            viewer_link_local_ipv4,
+            video_chroma_json,
+        )?)
     }
 
     /// Stops a screen session (`POST /v1/devices/screen/stop`).
@@ -652,5 +686,144 @@ mod tests {
         assert_eq!(c.controller_key_id(), expected);
         assert!(c.export_pkcs8_der().is_none());
         assert!(format!("{c:?}").contains("hardware"));
+    }
+
+    #[test]
+    fn start_screen_signed_with_options_json_threads_chroma_and_retries_link_local() {
+        use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+        use std::os::unix::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("sw.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let server = std::thread::spawn(move || {
+            let mut captured = Vec::new();
+            for attempt in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut request_line = String::new();
+                reader.read_line(&mut request_line).unwrap();
+                assert!(request_line.starts_with("POST /v1/devices/screen/start "));
+                let mut content_len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = trimmed.split_once(':')
+                        && k.eq_ignore_ascii_case("content-length")
+                    {
+                        content_len = v.trim().parse().unwrap();
+                    }
+                }
+                let mut raw_body = vec![0u8; content_len];
+                reader.read_exact(&mut raw_body).unwrap();
+                let parsed: serde_json::Value = serde_json::from_slice(&raw_body).unwrap();
+                captured.push(parsed);
+
+                let (status, reason, resp_body) = if attempt == 0 {
+                    (
+                        400,
+                        "Bad Request",
+                        serde_json::json!({
+                            "contract_version": sw_client_core::session::CONTRACT_VERSION,
+                            "error": {
+                                "code": "failed",
+                                "reason": "SW_INTENT_ARGUMENTS",
+                                "message": "invalid device screen start request: unknown field `viewer_link_local_ipv4`, expected one of `peer`, `video_chroma`",
+                            }
+                        })
+                        .to_string(),
+                    )
+                } else {
+                    (
+                        200,
+                        "OK",
+                        serde_json::json!({
+                            "contract_version": sw_client_core::session::CONTRACT_VERSION,
+                            "session_id": "scr_ffi_opts",
+                        })
+                        .to_string(),
+                    )
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                stream.write_all(resp.as_bytes()).unwrap();
+                stream.flush().unwrap();
+            }
+            captured
+        });
+
+        let c = RemoteSomewhereController::new_with_software_key(None).unwrap();
+        let store_path = dir.path().join("ctl-tmp-ffi-opts.db");
+        let cfg = sw_client_core::default_config(
+            sock.to_string_lossy().into_owned(),
+            store_path.display().to_string(),
+            "ffi-options-test".into(),
+        );
+        let core = ManagedCore::new(Core::new(cfg).unwrap(), store_path);
+        c.install_link(Link {
+            core,
+            endpoint: sock.display().to_string(),
+            daemon: Some("dmn_host".into()),
+            route_label: Some("unix".into()),
+            is_failover: false,
+            _bridge: None,
+        });
+
+        // Invalid video_chroma_json rejects before touching the socket.
+        let invalid = c
+            .start_screen_signed_with_options_json(
+                "dmn_host".into(),
+                "host".into(),
+                "auto".into(),
+                false,
+                "vo-pin".into(),
+                "vi-pin".into(),
+                None,
+                None,
+                Some(r#"{"hevc_444_8": true, "bogus": false}"#.into()),
+            )
+            .unwrap_err();
+        assert!(matches!(invalid, RemoteFfiError::Invalid { .. }));
+
+        // Valid options send both fields on attempt 1, then retry without link-local while
+        // preserving video_chroma on attempt 2.
+        let raw = c
+            .start_screen_signed_with_options_json(
+                "dmn_host".into(),
+                "host".into(),
+                "auto".into(),
+                true,
+                "vo-pin".into(),
+                "vi-pin".into(),
+                None,
+                Some("169.254.121.132".into()),
+                Some(r#"{"hevc_444_8": true, "hevc_p010_10": true}"#.into()),
+            )
+            .unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(parsed["session_id"], serde_json::json!("scr_ffi_opts"));
+
+        let captured = server.join().unwrap();
+        assert_eq!(captured.len(), 2);
+        assert_eq!(
+            captured[0]["viewer_link_local_ipv4"],
+            serde_json::json!("169.254.121.132")
+        );
+        assert_eq!(
+            captured[0]["video_chroma"],
+            serde_json::json!({"hevc_444_8": true, "hevc_p010_10": true})
+        );
+        assert!(captured[1].get("viewer_link_local_ipv4").is_none());
+        assert_eq!(
+            captured[1]["video_chroma"],
+            serde_json::json!({"hevc_444_8": true, "hevc_p010_10": true})
+        );
     }
 }

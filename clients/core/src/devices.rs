@@ -101,11 +101,46 @@ impl Inner {
         pin_scheme: Option<&str>,
         direction: Option<&str>,
     ) -> Result<String> {
+        self.devices_screen_start_v2_with_chroma(
+            peer,
+            source_mode,
+            allow_input,
+            viewer_node_id,
+            viewer_media_node_id,
+            pin_scheme,
+            direction,
+            None,
+        )
+    }
+
+    /// Starts a Seat Wire Protocol v2 dual-channel (`VO` + `VI`) mutually-pinned screen-sharing
+    /// session with `peer` and optional viewer `video_chroma` capabilities
+    /// (`{"hevc_444_8": bool, "hevc_p010_10": bool}`) (`POST /v1/devices/screen/start`).
+    ///
+    /// When `video_chroma_json` is `None` or whitespace-empty, `video_chroma` is omitted.
+    /// When an older `swd` rejects `video_chroma` with HTTP 400 `unknown field`, retries once
+    /// without `video_chroma`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "v2 dual-channel viewer parameters plus optional video_chroma map 1:1 onto ScreenStartParams"
+    )]
+    pub fn devices_screen_start_v2_with_chroma(
+        &self,
+        peer: &str,
+        source_mode: &str,
+        allow_input: bool,
+        viewer_node_id: Option<&str>,
+        viewer_media_node_id: Option<&str>,
+        pin_scheme: Option<&str>,
+        direction: Option<&str>,
+        video_chroma_json: Option<&str>,
+    ) -> Result<String> {
         if peer.trim().is_empty() {
             return Err(CoreError::Invalid {
                 detail: "peer must not be empty".into(),
             });
         }
+        let validated_chroma = optional_video_chroma_json(video_chroma_json)?;
         let mut payload = json!({
             "peer": peer,
             "source_mode": source_mode,
@@ -124,13 +159,51 @@ impl Inner {
         if let Some(dir) = direction.filter(|s| !s.trim().is_empty()) {
             payload["direction"] = json!(dir);
         }
-        let body = payload.to_string();
-        self.devices_call(
-            "POST",
-            "/v1/devices/screen/start",
-            Some(body.as_bytes()),
-            &[],
-        )
+        if let Some(chroma) = validated_chroma {
+            payload["video_chroma"] = chroma;
+        }
+        self.post_screen_start_with_fallback(payload, &["video_chroma"])
+    }
+
+    /// Sends `POST /v1/devices/screen/start`, retrying at most once per listed optional field
+    /// when an older `swd` rejects that field with HTTP 400 `unknown field`.
+    fn post_screen_start_with_fallback(
+        &self,
+        mut payload: serde_json::Value,
+        optional_fields: &[&str],
+    ) -> Result<String> {
+        let max_retries = optional_fields.len();
+        let mut retries = 0usize;
+        loop {
+            let body = payload.to_string();
+            match self.devices_call(
+                "POST",
+                "/v1/devices/screen/start",
+                Some(body.as_bytes()),
+                &[],
+            ) {
+                Ok(answer) => return Ok(answer),
+                Err(err) => {
+                    if retries >= max_retries {
+                        return Err(err);
+                    }
+                    let Some(obj) = payload.as_object_mut() else {
+                        return Err(err);
+                    };
+                    let Some(field) = optional_fields.iter().copied().find(|field| {
+                        obj.contains_key(*field) && is_unknown_field_400(&err, field)
+                    }) else {
+                        return Err(err);
+                    };
+                    obj.remove(field);
+                    tracing::debug!(
+                        field,
+                        "older swd rejected optional screen-start field; retrying without it"
+                    );
+                    retries += 1;
+                }
+            }
+        }
     }
 
     /// Stops an active screen-sharing session locally and on the remote peer (`POST /v1/devices/screen/stop`).
@@ -156,9 +229,6 @@ impl Inner {
     }
 }
 
-/// The capture sources a seat screen session may ask for.
-const SEAT_SOURCE_MODES: [&str; 3] = ["auto", "display", "virtual"];
-
 /// A Wave 6 zero-trust screen start on one seat: the signed request travels with it, and
 /// the host's `swd` verifies it against the controller's grant before any offer is made.
 #[derive(Clone, Debug, Default, PartialEq, Eq, uniffi::Record)]
@@ -175,31 +245,11 @@ pub struct SeatScreenStart {
     pub viewer_iroh: Option<IrohMediaEndpoints>,
 }
 
-/// Returns `true` for a host-assignable IPv4 link-local address under RFC 3927 §2.1:
-/// `169.254.0.0/16` excluding `169.254.0.0/24`, `169.254.255.0/24`, and metadata endpoints.
-fn is_usable_link_local_v4(ip: std::net::Ipv4Addr) -> bool {
-    let octets = ip.octets();
-    ip.is_link_local()
-        && octets[2] != 0
-        && octets[2] != 255
-        && ip != std::net::Ipv4Addr::new(169, 254, 169, 254)
-        && ip != std::net::Ipv4Addr::new(169, 254, 170, 2)
-}
-
-/// Parses and validates an optional `viewer_link_local_ipv4` against RFC 3927 §2.1.
-fn parse_viewer_link_local_ipv4(raw: &str) -> Result<std::net::Ipv4Addr> {
-    let ip: std::net::Ipv4Addr = raw.trim().parse().map_err(|_| CoreError::Invalid {
-        detail: format!("viewer_link_local_ipv4 must be an IPv4 address (got {raw:?})"),
-    })?;
-    if !is_usable_link_local_v4(ip) {
-        return Err(CoreError::Invalid {
-            detail: format!(
-                "viewer_link_local_ipv4 {ip} must be a usable RFC 3927 link-local address (169.254.1.0..=169.254.254.255, excluding metadata endpoints)"
-            ),
-        });
-    }
-    Ok(ip)
-}
+#[cfg(test)]
+pub(crate) use crate::devices_screen_start::parse_video_chroma_json;
+pub(crate) use crate::devices_screen_start::{
+    is_unknown_field_400, optional_video_chroma_json, seat_screen_start_body_with_options,
+};
 
 /// The `POST /v1/devices/screen/start` body for a signed seat screen start.
 #[cfg(test)]
@@ -209,61 +259,12 @@ pub(crate) fn seat_screen_start_body(start: &SeatScreenStart) -> Result<serde_js
 
 /// The `POST /v1/devices/screen/start` body for a signed seat screen start with an optional
 /// validated RFC 3927 §2.1 IPv4 link-local address (omitted when `None` for older `swd`s).
+#[cfg(test)]
 pub(crate) fn seat_screen_start_body_with_link_local(
     start: &SeatScreenStart,
     viewer_link_local_ipv4: Option<&str>,
 ) -> Result<serde_json::Value> {
-    let invalid = |detail: String| CoreError::Invalid { detail };
-    if start.target_daemon.trim().is_empty() || start.target_seat.trim().is_empty() {
-        return Err(invalid(
-            "target_daemon and target_seat must not be empty".into(),
-        ));
-    }
-    if !SEAT_SOURCE_MODES.contains(&start.source_mode.as_str()) {
-        return Err(invalid(format!(
-            "source_mode {:?} must be auto, display or virtual",
-            start.source_mode
-        )));
-    }
-    let req = &start.seat_request;
-    if req.target_daemon != start.target_daemon || req.target_seat != start.target_seat {
-        return Err(invalid(
-            "the signed seat request names a different daemon or seat".into(),
-        ));
-    }
-    if start.interactive && !req.requested_caps.input {
-        return Err(invalid(
-            "an interactive start needs a seat request that asks for input".into(),
-        ));
-    }
-    req.verify(None)?;
-    let validated_ll = viewer_link_local_ipv4
-        .map(parse_viewer_link_local_ipv4)
-        .transpose()?;
-    let mut payload = json!({
-        "peer": start.target_daemon,
-        "seat": start.target_seat,
-        "source_mode": start.source_mode,
-        "allow_input": start.interactive,
-        "permissions": if start.interactive { "interactive" } else { "view_only" },
-        "seat_request": req,
-    });
-    // The signed pins are the Seat v2 viewer node IDs `swd` holds an enrolled remote client to:
-    // the viewer dials the host, pinned to both its control and media keys.
-    if !req.viewer_vo_pin.trim().is_empty() && !req.viewer_vi_pin.trim().is_empty() {
-        payload["viewer_node_id"] = json!(req.viewer_vo_pin);
-        payload["viewer_media_node_id"] = json!(req.viewer_vi_pin);
-        payload["pin_scheme"] = json!("spki_der_sha256_v2");
-        payload["direction"] = json!("viewer_dials_host");
-    }
-    if let Some(viewer) = &start.viewer_iroh {
-        viewer.validate()?;
-        payload["viewer_iroh"] = json!(viewer);
-    }
-    if let Some(ip) = validated_ll {
-        payload["viewer_link_local_ipv4"] = json!(ip.to_string());
-    }
-    Ok(payload)
+    seat_screen_start_body_with_options(start, viewer_link_local_ipv4, None)
 }
 
 /// Parses `raw` as a JSON object for a seat custody route.
@@ -380,19 +381,32 @@ impl Inner {
 
     /// `POST /v1/devices/screen/start` for a signed seat screen start with an optional
     /// RFC 3927 §2.1 IPv4 link-local address for off-link USB bridge activation.
+    ///
+    /// When an older `swd` rejects `viewer_link_local_ipv4` with HTTP 400 `unknown field`,
+    /// retries once without `viewer_link_local_ipv4`.
     pub fn devices_screen_start_seat_with_link_local(
         &self,
         start: &SeatScreenStart,
         viewer_link_local_ipv4: Option<&str>,
     ) -> Result<String> {
-        let body =
-            seat_screen_start_body_with_link_local(start, viewer_link_local_ipv4)?.to_string();
-        self.devices_call(
-            "POST",
-            "/v1/devices/screen/start",
-            Some(body.as_bytes()),
-            &[],
-        )
+        self.devices_screen_start_seat_with_options(start, viewer_link_local_ipv4, None)
+    }
+
+    /// `POST /v1/devices/screen/start` for a signed seat screen start with optional
+    /// RFC 3927 §2.1 IPv4 link-local address and viewer `video_chroma` capabilities.
+    ///
+    /// Retries at most once per rejected optional field (`viewer_link_local_ipv4`, then
+    /// `video_chroma`, bounded to 2 retries total) when an older `swd` responds with HTTP 400
+    /// `unknown field`.
+    pub fn devices_screen_start_seat_with_options(
+        &self,
+        start: &SeatScreenStart,
+        viewer_link_local_ipv4: Option<&str>,
+        video_chroma_json: Option<&str>,
+    ) -> Result<String> {
+        let payload =
+            seat_screen_start_body_with_options(start, viewer_link_local_ipv4, video_chroma_json)?;
+        self.post_screen_start_with_fallback(payload, &["viewer_link_local_ipv4", "video_chroma"])
     }
 }
 
@@ -470,6 +484,22 @@ impl Core {
     ) -> Result<String> {
         self.inner
             .devices_screen_start_seat_with_link_local(&start, viewer_link_local_ipv4.as_deref())
+    }
+
+    /// Starts screen sharing on one seat with a signed seat session request, an optional
+    /// RFC 3927 §2.1 IPv4 link-local address for off-link USB bridge activation, and optional
+    /// viewer `video_chroma` capabilities (`{"hevc_444_8": bool, "hevc_p010_10": bool}`).
+    pub fn devices_screen_start_seat_with_options(
+        &self,
+        start: SeatScreenStart,
+        viewer_link_local_ipv4: Option<String>,
+        video_chroma_json: Option<String>,
+    ) -> Result<String> {
+        self.inner.devices_screen_start_seat_with_options(
+            &start,
+            viewer_link_local_ipv4.as_deref(),
+            video_chroma_json.as_deref(),
+        )
     }
 }
 
@@ -946,5 +976,503 @@ mod tests {
             request_line.starts_with("GET /v1/devices/seats?refresh=1 "),
             "expected GET /v1/devices/seats?refresh=1, got {request_line:?}"
         );
+    }
+
+    struct MockScreenStartServer {
+        _dir: tempfile::TempDir,
+        sock: std::path::PathBuf,
+        shutdown: Arc<std::sync::atomic::AtomicBool>,
+        captured: Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl MockScreenStartServer {
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "test: local Unix socket listener thread is always joined on finish/Drop"
+        )]
+        fn start<F>(handler: F) -> (Self, Arc<Core>)
+        where
+            F: Fn(usize, &serde_json::Value) -> (u16, serde_json::Value) + Send + 'static,
+        {
+            use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+            use std::os::unix::net::UnixListener;
+            use std::sync::atomic::Ordering;
+
+            let dir = tempfile::tempdir().expect("tempdir");
+            let sock = dir.path().join("sw.sock");
+            let listener = UnixListener::bind(&sock).expect("bind");
+            let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let shutdown_srv = Arc::clone(&shutdown);
+            let captured_srv = Arc::clone(&captured);
+
+            let thread = std::thread::spawn(move || {
+                let mut attempt = 0usize;
+                for conn in listener.incoming() {
+                    if shutdown_srv.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let mut stream = match conn {
+                        Ok(s) => s,
+                        Err(_) => break,
+                    };
+                    let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+                    let mut request_line = String::new();
+                    if reader.read_line(&mut request_line).expect("request line") == 0 {
+                        continue;
+                    }
+                    assert!(
+                        request_line.starts_with("POST /v1/devices/screen/start "),
+                        "unexpected request line: {request_line:?}"
+                    );
+                    let mut content_len = 0usize;
+                    loop {
+                        let mut line = String::new();
+                        reader.read_line(&mut line).expect("header");
+                        let trimmed = line.trim();
+                        if trimmed.is_empty() {
+                            break;
+                        }
+                        if let Some((k, v)) = trimmed.split_once(':')
+                            && k.eq_ignore_ascii_case("content-length")
+                        {
+                            content_len = v.trim().parse().expect("content-length");
+                        }
+                    }
+                    let mut raw_body = vec![0u8; content_len];
+                    reader.read_exact(&mut raw_body).expect("read body");
+                    let parsed: serde_json::Value =
+                        serde_json::from_slice(&raw_body).expect("request JSON");
+                    captured_srv.lock().expect("lock").push(parsed.clone());
+
+                    let (status, resp_json) = handler(attempt, &parsed);
+                    attempt += 1;
+                    let body = resp_json.to_string();
+                    let reason = match status {
+                        200 => "OK",
+                        400 => "Bad Request",
+                        500 => "Internal Server Error",
+                        _ => "Error",
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    stream.write_all(resp.as_bytes()).expect("write");
+                    stream.flush().expect("flush");
+                }
+            });
+
+            let cfg = crate::default_config(
+                sock.to_string_lossy().into_owned(),
+                dir.path().join("store.sqlite").display().to_string(),
+                "screen-start-mock-test".into(),
+            );
+            let core = Core::new(cfg).expect("core");
+            let server = Self {
+                _dir: dir,
+                sock,
+                shutdown,
+                captured,
+                thread: Some(thread),
+            };
+            (server, core)
+        }
+
+        fn stop(&mut self) {
+            use std::os::unix::net::UnixStream;
+            use std::sync::atomic::Ordering;
+
+            self.shutdown.store(true, Ordering::SeqCst);
+            let _ = UnixStream::connect(&self.sock);
+            if let Some(handle) = self.thread.take() {
+                let _ = handle.join();
+            }
+        }
+
+        fn finish(mut self) -> Vec<serde_json::Value> {
+            self.stop();
+            self.captured.lock().expect("lock").clone()
+        }
+    }
+
+    impl Drop for MockScreenStartServer {
+        fn drop(&mut self) {
+            self.stop();
+        }
+    }
+
+    fn ok_screen_start_response(session_id: &str) -> (u16, serde_json::Value) {
+        (
+            200,
+            json!({
+                "contract_version": crate::session::CONTRACT_VERSION,
+                "session_id": session_id,
+            }),
+        )
+    }
+
+    fn error_response(status: u16, message: &str) -> (u16, serde_json::Value) {
+        (
+            status,
+            json!({
+                "contract_version": crate::session::CONTRACT_VERSION,
+                "error": {
+                    "code": "failed",
+                    "reason": "SW_INTENT_ARGUMENTS",
+                    "message": message,
+                },
+            }),
+        )
+    }
+
+    #[test]
+    fn is_unknown_field_400_is_strict_and_avoids_expected_list_false_positives() {
+        let cb1b4821_err = CoreError::Refused {
+            status: 400,
+            code: "failed".into(),
+            reason: Some("SW_INTENT_ARGUMENTS".into()),
+            message: "invalid device screen start request: unknown field `viewer_link_local_ipv4`, expected one of `peer`, `video_chroma`, `pifs_capabilities`".into(),
+            hint: None,
+            body: "{}".into(),
+        };
+        assert!(is_unknown_field_400(
+            &cb1b4821_err,
+            "viewer_link_local_ipv4"
+        ));
+        assert!(!is_unknown_field_400(&cb1b4821_err, "video_chroma"));
+
+        let quoted_in_body = CoreError::Refused {
+            status: 400,
+            code: "failed".into(),
+            reason: None,
+            message: "swd answered 400".into(),
+            hint: None,
+            body: r#"{"error":"json: unknown field \"video_chroma\""}"#.into(),
+        };
+        assert!(is_unknown_field_400(&quoted_in_body, "video_chroma"));
+        assert!(!is_unknown_field_400(
+            &quoted_in_body,
+            "viewer_link_local_ipv4"
+        ));
+
+        let non_400 = CoreError::Refused {
+            status: 500,
+            code: "failed".into(),
+            reason: None,
+            message: "unknown field `viewer_link_local_ipv4`".into(),
+            hint: None,
+            body: "unknown field `viewer_link_local_ipv4`".into(),
+        };
+        assert!(!is_unknown_field_400(&non_400, "viewer_link_local_ipv4"));
+
+        let other_400 = CoreError::Refused {
+            status: 400,
+            code: "failed".into(),
+            reason: Some("SW_INTENT_ARGUMENTS".into()),
+            message: "invalid device screen start request: peer not found".into(),
+            hint: None,
+            body: "invalid device screen start request: peer not found".into(),
+        };
+        assert!(!is_unknown_field_400(&other_400, "viewer_link_local_ipv4"));
+
+        let invalid_err = CoreError::Invalid {
+            detail: "unknown field `viewer_link_local_ipv4`".into(),
+        };
+        assert!(!is_unknown_field_400(
+            &invalid_err,
+            "viewer_link_local_ipv4"
+        ));
+    }
+
+    #[test]
+    fn seat_screen_start_with_link_local_retries_once_on_unknown_field_400() {
+        let (server, core) = MockScreenStartServer::start(|attempt, body| {
+            if attempt == 0 {
+                assert_eq!(body["viewer_link_local_ipv4"], json!("169.254.121.132"));
+                error_response(
+                    400,
+                    "invalid device screen start request: unknown field `viewer_link_local_ipv4`, expected one of `peer`, `video_chroma`",
+                )
+            } else {
+                assert!(body.get("viewer_link_local_ipv4").is_none());
+                ok_screen_start_response("scr_fallback_ll")
+            }
+        });
+
+        let s = start(false, SeatCapabilities::view_only());
+        let raw = core
+            .devices_screen_start_seat_with_link_local(s, Some("169.254.121.132".into()))
+            .expect("retry without viewer_link_local_ipv4 must succeed");
+        let parsed: serde_json::Value = serde_json::from_str(&raw).expect("json");
+        assert_eq!(parsed["session_id"], json!("scr_fallback_ll"));
+
+        let requests = server.finish();
+        assert_eq!(requests.len(), 2, "must retry exactly once");
+        assert_eq!(
+            requests[0]["viewer_link_local_ipv4"],
+            json!("169.254.121.132")
+        );
+        assert!(requests[1].get("viewer_link_local_ipv4").is_none());
+    }
+
+    #[test]
+    fn seat_screen_start_with_link_local_does_not_retry_on_other_400_or_500() {
+        let (server_400, core_400) = MockScreenStartServer::start(|_, _| {
+            error_response(400, "invalid device screen start request: peer not found")
+        });
+        let s = start(false, SeatCapabilities::view_only());
+        let err = core_400
+            .devices_screen_start_seat_with_link_local(s.clone(), Some("169.254.121.132".into()))
+            .expect_err("non-unknown-field 400 must fail without retrying");
+        assert!(matches!(err, CoreError::Refused { status: 400, .. }));
+        assert_eq!(
+            server_400.finish().len(),
+            1,
+            "must NOT retry on non-unknown-field HTTP 400"
+        );
+
+        let (server_500, core_500) = MockScreenStartServer::start(|_, _| {
+            error_response(
+                500,
+                "invalid device screen start request: unknown field `viewer_link_local_ipv4`",
+            )
+        });
+        let err = core_500
+            .devices_screen_start_seat_with_link_local(s, Some("169.254.121.132".into()))
+            .expect_err("HTTP 500 must fail without retrying");
+        assert!(matches!(err, CoreError::Refused { status: 500, .. }));
+        assert_eq!(server_500.finish().len(), 1, "must NOT retry on HTTP 500");
+    }
+
+    #[test]
+    fn parse_video_chroma_json_validates_strictly_and_normalises() {
+        assert_eq!(
+            parse_video_chroma_json(r#"{"hevc_444_8": true, "hevc_p010_10": true}"#).unwrap(),
+            json!({"hevc_444_8": true, "hevc_p010_10": true})
+        );
+        assert_eq!(
+            parse_video_chroma_json(r#"{"hevc_444_8": true}"#).unwrap(),
+            json!({"hevc_444_8": true, "hevc_p010_10": false})
+        );
+        assert_eq!(
+            parse_video_chroma_json("{}").unwrap(),
+            json!({"hevc_444_8": false, "hevc_p010_10": false})
+        );
+
+        for bad in [
+            "",
+            "   ",
+            "[]",
+            "[true, false]",
+            "null",
+            "123",
+            "\"true\"",
+            "not-json",
+            r#"{"hevc_444_8": true, "unknown_flag": true}"#,
+            r#"{"hevc_444_8": "true"}"#,
+            r#"{"hevc_p010_10": 1}"#,
+            r#"{"hevc_444_8": null}"#,
+            r#"{"hevc_444_8": true, "hevc_444_8": false}"#,
+            r#"{"hevc_444_8": true} trailing"#,
+        ] {
+            assert!(
+                matches!(parse_video_chroma_json(bad), Err(CoreError::Invalid { .. })),
+                "expected CoreError::Invalid for {bad:?}"
+            );
+        }
+
+        let s = start(false, SeatCapabilities::view_only());
+        assert!(
+            seat_screen_start_body_with_options(&s, None, None)
+                .unwrap()
+                .get("video_chroma")
+                .is_none()
+        );
+        assert!(
+            seat_screen_start_body_with_options(&s, None, Some("   "))
+                .unwrap()
+                .get("video_chroma")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn seat_screen_start_with_options_sends_chroma_and_falls_back_cleanly() {
+        // 1. Direct pass-through of validated `video_chroma` (and preserves chroma when only
+        //    `viewer_link_local_ipv4` is rejected by cb1b4821).
+        let (server, core) = MockScreenStartServer::start(|attempt, body| {
+            if attempt == 0 {
+                assert_eq!(body["viewer_link_local_ipv4"], json!("169.254.121.132"));
+                assert_eq!(
+                    body["video_chroma"],
+                    json!({"hevc_444_8": true, "hevc_p010_10": true})
+                );
+                error_response(
+                    400,
+                    "invalid device screen start request: unknown field `viewer_link_local_ipv4`, expected one of `peer`, `video_chroma`",
+                )
+            } else {
+                assert!(body.get("viewer_link_local_ipv4").is_none());
+                assert_eq!(
+                    body["video_chroma"],
+                    json!({"hevc_444_8": true, "hevc_p010_10": true})
+                );
+                ok_screen_start_response("scr_preserve_chroma")
+            }
+        });
+
+        let s = start(false, SeatCapabilities::view_only());
+        // Invalid `video_chroma_json` fails closed before reaching the server.
+        assert!(matches!(
+            core.devices_screen_start_seat_with_options(
+                s.clone(),
+                None,
+                Some(r#"{"hevc_444_8": true, "extra": 1}"#.into()),
+            ),
+            Err(CoreError::Invalid { .. })
+        ));
+        assert!(matches!(
+            core.devices_screen_start_seat_with_options(
+                s.clone(),
+                None,
+                Some(r#"{"hevc_444_8": "yes"}"#.into()),
+            ),
+            Err(CoreError::Invalid { .. })
+        ));
+
+        let raw = core
+            .devices_screen_start_seat_with_options(
+                s.clone(),
+                Some("169.254.121.132".into()),
+                Some(r#"{"hevc_444_8": true, "hevc_p010_10": true}"#.into()),
+            )
+            .expect("retry preserving video_chroma must succeed");
+        let parsed: serde_json::Value = serde_json::from_str(&raw).expect("json");
+        assert_eq!(parsed["session_id"], json!("scr_preserve_chroma"));
+        let requests = server.finish();
+        assert_eq!(requests.len(), 2);
+
+        // 2. Even older daemon rejecting BOTH `viewer_link_local_ipv4` and `video_chroma`
+        //    (bounded to at most 2 retries = 3 requests total).
+        let (server_old, core_old) = MockScreenStartServer::start(|attempt, body| match attempt {
+            0 => {
+                assert!(body.get("viewer_link_local_ipv4").is_some());
+                assert!(body.get("video_chroma").is_some());
+                error_response(
+                    400,
+                    "invalid device screen start request: unknown field `viewer_link_local_ipv4`",
+                )
+            }
+            1 => {
+                assert!(body.get("viewer_link_local_ipv4").is_none());
+                assert!(body.get("video_chroma").is_some());
+                error_response(
+                    400,
+                    "invalid device screen start request: unknown field `video_chroma`",
+                )
+            }
+            _ => {
+                assert!(body.get("viewer_link_local_ipv4").is_none());
+                assert!(body.get("video_chroma").is_none());
+                ok_screen_start_response("scr_both_dropped")
+            }
+        });
+        let raw_old = core_old
+            .devices_screen_start_seat_with_options(
+                s,
+                Some("169.254.121.132".into()),
+                Some(r#"{"hevc_444_8": true, "hevc_p010_10": true}"#.into()),
+            )
+            .expect("double fallback must succeed");
+        let parsed_old: serde_json::Value = serde_json::from_str(&raw_old).expect("json");
+        assert_eq!(parsed_old["session_id"], json!("scr_both_dropped"));
+        assert_eq!(server_old.finish().len(), 3);
+    }
+
+    #[test]
+    fn devices_screen_start_v2_with_chroma_sends_and_falls_back_on_unknown_field() {
+        let (server, core) = MockScreenStartServer::start(|attempt, body| {
+            assert_eq!(body["peer"], json!("dmn_peer"));
+            assert_eq!(body["source_mode"], json!("display"));
+            assert_eq!(body["allow_input"], json!(true));
+            assert_eq!(body["permissions"], json!("interactive"));
+            assert_eq!(body["viewer_node_id"], json!("vo-pin"));
+            assert_eq!(body["viewer_media_node_id"], json!("vi-pin"));
+            assert_eq!(body["pin_scheme"], json!("spki_der_sha256_v2"));
+            assert_eq!(body["direction"], json!("viewer_dials_host"));
+            if attempt == 0 {
+                assert_eq!(
+                    body["video_chroma"],
+                    json!({"hevc_444_8": true, "hevc_p010_10": true})
+                );
+                error_response(
+                    400,
+                    "invalid device screen start request: unknown field `video_chroma`",
+                )
+            } else {
+                assert!(body.get("video_chroma").is_none());
+                ok_screen_start_response("scr_v2_fallback")
+            }
+        });
+
+        // Invalid chroma fails closed before sending.
+        assert!(matches!(
+            core.devices_screen_start_v2_with_chroma(
+                "dmn_peer".into(),
+                "display".into(),
+                true,
+                Some("vo-pin".into()),
+                Some("vi-pin".into()),
+                Some("spki_der_sha256_v2".into()),
+                Some("viewer_dials_host".into()),
+                Some(r#"{"hevc_444_8": "bad"}"#.into()),
+            ),
+            Err(CoreError::Invalid { .. })
+        ));
+
+        let raw = core
+            .devices_screen_start_v2_with_chroma(
+                "dmn_peer".into(),
+                "display".into(),
+                true,
+                Some("vo-pin".into()),
+                Some("vi-pin".into()),
+                Some("spki_der_sha256_v2".into()),
+                Some("viewer_dials_host".into()),
+                Some(r#"{"hevc_444_8": true, "hevc_p010_10": true}"#.into()),
+            )
+            .expect("v2 chroma fallback must succeed");
+        let parsed: serde_json::Value = serde_json::from_str(&raw).expect("json");
+        assert_eq!(parsed["session_id"], json!("scr_v2_fallback"));
+
+        let requests = server.finish();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(
+            requests[0]["video_chroma"],
+            json!({"hevc_444_8": true, "hevc_p010_10": true})
+        );
+        assert!(requests[1].get("video_chroma").is_none());
+
+        // Whitespace-empty chroma omits the field and never retries on non-unknown-field 400.
+        let (server_none, core_none) = MockScreenStartServer::start(|_, body| {
+            assert!(body.get("video_chroma").is_none());
+            error_response(400, "invalid device screen start request: peer not found")
+        });
+        let err = core_none
+            .devices_screen_start_v2_with_chroma(
+                "dmn_peer".into(),
+                "display".into(),
+                false,
+                None,
+                None,
+                None,
+                None,
+                Some("   ".into()),
+            )
+            .expect_err("peer not found must fail without retrying");
+        assert!(matches!(err, CoreError::Refused { status: 400, .. }));
+        assert_eq!(server_none.finish().len(), 1);
     }
 }
