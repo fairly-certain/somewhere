@@ -35,6 +35,7 @@ pub mod direct;
 pub mod endpoint;
 pub mod failover;
 pub mod ffi;
+mod ffi_types;
 pub mod hosts;
 pub mod lifecycle;
 pub mod tailnet_bind;

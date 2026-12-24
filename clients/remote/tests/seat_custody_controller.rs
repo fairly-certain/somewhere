@@ -930,3 +930,95 @@ fn sweep_stale_stores_removes_unlocked_tmp_and_legacy_files_but_keeps_active_and
         );
     }
 }
+
+#[test]
+fn start_screen_signed_with_link_local_json_validates_and_omits_when_none() {
+    let (addr, seen) = start_server();
+    let store = tempfile::tempdir().unwrap();
+    let c = controller(&store);
+    c.connect_direct_https(addr, Some(fixture().2), None)
+        .unwrap();
+
+    // Backward-compatible method omits `viewer_link_local_ipv4` completely.
+    let legacy: Value = serde_json::from_str(
+        &c.start_screen_signed_json(
+            "dmn_host".into(),
+            "host".into(),
+            "auto".into(),
+            false,
+            "vo-pin".into(),
+            "vi-pin".into(),
+            None,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(legacy["seat_request_verified"], json!(true));
+    let count_after_legacy = seen.lock().unwrap().len();
+    assert_eq!(count_after_legacy, 1);
+    assert!(
+        seen.lock().unwrap()[0]
+            .body
+            .get("viewer_link_local_ipv4")
+            .is_none(),
+        "start_screen_signed_json must omit viewer_link_local_ipv4 completely"
+    );
+
+    // Invalid link-local values fail cleanly in the client before sending anything.
+    for bad in [
+        "",
+        "   ",
+        "not-an-ip",
+        "192.168.1.5",
+        "169.254.0.1",
+        "169.254.255.1",
+        "169.254.169.254",
+        "169.254.170.2",
+    ] {
+        let err = c
+            .start_screen_signed_with_link_local_json(
+                "dmn_host".into(),
+                "host".into(),
+                "auto".into(),
+                false,
+                "vo-pin".into(),
+                "vi-pin".into(),
+                None,
+                Some(bad.into()),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, RemoteFfiError::Invalid { .. }),
+            "expected Invalid for {bad:?}, got {err:?}"
+        );
+    }
+    assert_eq!(
+        seen.lock().unwrap().len(),
+        count_after_legacy,
+        "invalid viewer_link_local_ipv4 must never reach the daemon"
+    );
+
+    // Valid link-local address travels inside the signed HTTP request body.
+    let started: Value = serde_json::from_str(
+        &c.start_screen_signed_with_link_local_json(
+            "dmn_host".into(),
+            "host".into(),
+            "auto".into(),
+            false,
+            "vo-pin".into(),
+            "vi-pin".into(),
+            None,
+            Some("169.254.121.132".into()),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(started["seat_request_verified"], json!(true));
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+    assert_eq!(
+        seen[1].body["viewer_link_local_ipv4"],
+        json!("169.254.121.132")
+    );
+    assert_eq!(seen[1].bound_key_id, c.controller_key_id());
+}

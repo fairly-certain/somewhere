@@ -93,6 +93,7 @@ sw_client_core::Core: impl Core :: fn devices_presleep(&self, action: String, re
 sw_client_core::Core: impl Core :: fn devices_screen_replace(&self, replace: ScreenReplace) -> Result<String>
 sw_client_core::Core: impl Core :: fn devices_screen_start(&self, peer: String, source_mode: String, allow_input: bool, viewer_node_id: Option<String>) -> Result<String>
 sw_client_core::Core: impl Core :: fn devices_screen_start_seat(&self, start: SeatScreenStart) -> Result<String>
+sw_client_core::Core: impl Core :: fn devices_screen_start_seat_with_link_local(&self, start: SeatScreenStart, viewer_link_local_ipv4: Option<String>) -> Result<String>
 sw_client_core::Core: impl Core :: fn devices_screen_start_signed_json(&self, params_json: String) -> Result<String>
 sw_client_core::Core: impl Core :: fn devices_screen_start_v2(&self, peer: String, source_mode: String, allow_input: bool, viewer_node_id: Option<String>, viewer_media_node_id: Option<String>, pin_scheme: Option<String>, direction: Option<String>) -> Result<String>
 sw_client_core::Core: impl Core :: fn devices_screen_stop(&self, peer: Option<String>, session_id: Option<String>) -> Result<String>
@@ -806,6 +807,7 @@ sw_client_core::core::Inner: impl Inner :: fn devices_presleep(&self, action: &s
 sw_client_core::core::Inner: impl Inner :: fn devices_screen_replace(&self, replace: &ScreenReplace) -> Result<String>
 sw_client_core::core::Inner: impl Inner :: fn devices_screen_start(&self, peer: &str, source_mode: &str, allow_input: bool, viewer_node_id: Option<&str>) -> Result<String>
 sw_client_core::core::Inner: impl Inner :: fn devices_screen_start_seat(&self, start: &SeatScreenStart) -> Result<String>
+sw_client_core::core::Inner: impl Inner :: fn devices_screen_start_seat_with_link_local(&self, start: &SeatScreenStart, viewer_link_local_ipv4: Option<&str>) -> Result<String>
 sw_client_core::core::Inner: impl Inner :: fn devices_screen_start_signed_json(&self, params_json: &str) -> Result<String>
 sw_client_core::core::Inner: impl Inner :: fn devices_screen_start_v2(&self, peer: &str, source_mode: &str, allow_input: bool, viewer_node_id: Option<&str>, viewer_media_node_id: Option<&str>, pin_scheme: Option<&str>, direction: Option<&str>) -> Result<String>
 sw_client_core::core::Inner: impl Inner :: fn devices_screen_stop(&self, peer: Option<&str>, session_id: Option<&str>) -> Result<String>

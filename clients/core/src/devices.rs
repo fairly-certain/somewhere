@@ -175,8 +175,44 @@ pub struct SeatScreenStart {
     pub viewer_iroh: Option<IrohMediaEndpoints>,
 }
 
+/// Returns `true` for a host-assignable IPv4 link-local address under RFC 3927 §2.1:
+/// `169.254.0.0/16` excluding `169.254.0.0/24`, `169.254.255.0/24`, and metadata endpoints.
+fn is_usable_link_local_v4(ip: std::net::Ipv4Addr) -> bool {
+    let octets = ip.octets();
+    ip.is_link_local()
+        && octets[2] != 0
+        && octets[2] != 255
+        && ip != std::net::Ipv4Addr::new(169, 254, 169, 254)
+        && ip != std::net::Ipv4Addr::new(169, 254, 170, 2)
+}
+
+/// Parses and validates an optional `viewer_link_local_ipv4` against RFC 3927 §2.1.
+fn parse_viewer_link_local_ipv4(raw: &str) -> Result<std::net::Ipv4Addr> {
+    let ip: std::net::Ipv4Addr = raw.trim().parse().map_err(|_| CoreError::Invalid {
+        detail: format!("viewer_link_local_ipv4 must be an IPv4 address (got {raw:?})"),
+    })?;
+    if !is_usable_link_local_v4(ip) {
+        return Err(CoreError::Invalid {
+            detail: format!(
+                "viewer_link_local_ipv4 {ip} must be a usable RFC 3927 link-local address (169.254.1.0..=169.254.254.255, excluding metadata endpoints)"
+            ),
+        });
+    }
+    Ok(ip)
+}
+
 /// The `POST /v1/devices/screen/start` body for a signed seat screen start.
+#[cfg(test)]
 pub(crate) fn seat_screen_start_body(start: &SeatScreenStart) -> Result<serde_json::Value> {
+    seat_screen_start_body_with_link_local(start, None)
+}
+
+/// The `POST /v1/devices/screen/start` body for a signed seat screen start with an optional
+/// validated RFC 3927 §2.1 IPv4 link-local address (omitted when `None` for older `swd`s).
+pub(crate) fn seat_screen_start_body_with_link_local(
+    start: &SeatScreenStart,
+    viewer_link_local_ipv4: Option<&str>,
+) -> Result<serde_json::Value> {
     let invalid = |detail: String| CoreError::Invalid { detail };
     if start.target_daemon.trim().is_empty() || start.target_seat.trim().is_empty() {
         return Err(invalid(
@@ -201,6 +237,9 @@ pub(crate) fn seat_screen_start_body(start: &SeatScreenStart) -> Result<serde_js
         ));
     }
     req.verify(None)?;
+    let validated_ll = viewer_link_local_ipv4
+        .map(parse_viewer_link_local_ipv4)
+        .transpose()?;
     let mut payload = json!({
         "peer": start.target_daemon,
         "seat": start.target_seat,
@@ -220,6 +259,9 @@ pub(crate) fn seat_screen_start_body(start: &SeatScreenStart) -> Result<serde_js
     if let Some(viewer) = &start.viewer_iroh {
         viewer.validate()?;
         payload["viewer_iroh"] = json!(viewer);
+    }
+    if let Some(ip) = validated_ll {
+        payload["viewer_link_local_ipv4"] = json!(ip.to_string());
     }
     Ok(payload)
 }
@@ -333,7 +375,18 @@ impl Inner {
 
     /// `POST /v1/devices/screen/start` for a signed seat screen start.
     pub fn devices_screen_start_seat(&self, start: &SeatScreenStart) -> Result<String> {
-        let body = seat_screen_start_body(start)?.to_string();
+        self.devices_screen_start_seat_with_link_local(start, None)
+    }
+
+    /// `POST /v1/devices/screen/start` for a signed seat screen start with an optional
+    /// RFC 3927 §2.1 IPv4 link-local address for off-link USB bridge activation.
+    pub fn devices_screen_start_seat_with_link_local(
+        &self,
+        start: &SeatScreenStart,
+        viewer_link_local_ipv4: Option<&str>,
+    ) -> Result<String> {
+        let body =
+            seat_screen_start_body_with_link_local(start, viewer_link_local_ipv4)?.to_string();
         self.devices_call(
             "POST",
             "/v1/devices/screen/start",
@@ -406,6 +459,17 @@ impl Core {
     /// Starts screen sharing on one seat with a signed seat session request.
     pub fn devices_screen_start_seat(&self, start: SeatScreenStart) -> Result<String> {
         self.inner.devices_screen_start_seat(&start)
+    }
+
+    /// Starts screen sharing on one seat with a signed seat session request and an optional
+    /// RFC 3927 §2.1 IPv4 link-local address for off-link USB bridge activation.
+    pub fn devices_screen_start_seat_with_link_local(
+        &self,
+        start: SeatScreenStart,
+        viewer_link_local_ipv4: Option<String>,
+    ) -> Result<String> {
+        self.inner
+            .devices_screen_start_seat_with_link_local(&start, viewer_link_local_ipv4.as_deref())
     }
 }
 
@@ -706,6 +770,42 @@ mod tests {
         let back: SeatSessionRequest =
             serde_json::from_value(body["seat_request"].clone()).unwrap();
         back.verify(None).unwrap();
+    }
+
+    #[test]
+    fn seat_screen_start_body_handles_optional_link_local_ipv4() {
+        let s = start(false, SeatCapabilities::view_only());
+        let omitted = seat_screen_start_body_with_link_local(&s, None).unwrap();
+        assert!(omitted.get("viewer_link_local_ipv4").is_none());
+
+        for (raw, expected) in [
+            ("169.254.121.132", "169.254.121.132"),
+            (" 169.254.121.132 ", "169.254.121.132"),
+            ("169.254.10.0", "169.254.10.0"),
+            ("169.254.10.255", "169.254.10.255"),
+        ] {
+            let body = seat_screen_start_body_with_link_local(&s, Some(raw)).unwrap();
+            assert_eq!(body["viewer_link_local_ipv4"], json!(expected));
+        }
+
+        for bad in [
+            "",
+            "   ",
+            "not-an-ip",
+            "192.168.1.5",
+            "169.254.0.1",
+            "169.254.255.1",
+            "169.254.169.254",
+            "169.254.170.2",
+        ] {
+            assert!(
+                matches!(
+                    seat_screen_start_body_with_link_local(&s, Some(bad)),
+                    Err(CoreError::Invalid { .. })
+                ),
+                "expected CoreError::Invalid for {bad:?}"
+            );
+        }
     }
 
     #[test]
