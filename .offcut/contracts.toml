@@ -1,0 +1,25 @@
+# Verified operational invariants for `somewhere` (`sw`), consumed locally by Offcut.
+
+[[artifacts]]
+ecosystem = "repo"
+name = "somewhere"
+version = "local"
+knowledge_class = "private-org"
+
+[[notes]]
+target = "repo:somewhere@local"
+kind = "repo_override"
+severity = 3
+knowledge_class = "private-org"
+fact = "Wire Option<T> fields need #[serde(skip_serializing_if = \"Option::is_none\")]; never edit ORIGINS.body_schema in daemon/federation/src/store.rs (use Catalogue::with_history ADDITIONS); preserve plugged-in-seat max_fps (1..=240, None=60, reject 0/>240 fail-closed)."
+fix = "Annotate wire Option<T>, migrate federation schemas via Catalogue::with_history, and run SOMEWHERE_SCHEMA_BLESS=1 cargo test -p <family> && make skills after verb/schema edits."
+trust = "human-authored"
+
+[[notes]]
+target = "repo:somewhere@local"
+kind = "repo_override"
+severity = 2
+knowledge_class = "private-org"
+fact = "Unix socket path limit (103B): prefix TMPDIR=/tmp for smoke/eval-quick/swd-harness; never run make dev-install while delegated agents use swd; never enable actions/setup-go cache on jobs pulling private somewhere-net."
+fix = "Set TMPDIR=/tmp for local socket tests and keep Go caches off jobs fetching private modules."
+trust = "human-authored"
