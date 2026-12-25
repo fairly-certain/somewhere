@@ -723,11 +723,13 @@ describe("Phase 2 TS Provider SDK streaming primitives", () => {
       closeResolve = resolve;
     });
 
+    // The broker cuts the body only once the client has the head, however busy the host is.
+    let cutBody: (() => void) | undefined;
     const { socketPath } = await startUnixBrokerMock((req, res) => {
       if (req.url?.includes("/v1/cut-timer")) {
         res.writeHead(200, { "Content-Length": "1048576" });
         res.write(Buffer.alloc(1024, 0x44));
-        setTimeout(() => res.socket?.destroy(), 10);
+        cutBody = () => res.socket?.destroy();
         return;
       }
       if (req.url?.includes("/v1/continuing")) {
@@ -773,6 +775,7 @@ describe("Phase 2 TS Provider SDK streaming primitives", () => {
         path: "/v1/cut-timer",
         idleTimeoutMs: 60_000,
       });
+      cutBody?.();
       await expect(
         (async () => {
           for await (const _chunk of cutRes.body) {
