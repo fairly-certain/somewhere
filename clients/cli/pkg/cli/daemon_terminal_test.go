@@ -229,6 +229,58 @@ func TestAttachTerminalRefusesSilentStdinDrop(t *testing.T) {
 	}
 }
 
+// swd holds a piece of input until it has room for it, for longer than it may take to start
+// answering any other request.
+func TestAttachTerminalWaitsWhileTheDaemonHoldsInput(t *testing.T) {
+	shortenDaemonTimeoutsForTest(t, 100*time.Millisecond)
+	dir, err := os.MkdirTemp("/tmp", "fth-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	socket := dir + "/d.sock"
+	ln, err := net.Listen("unix", socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ended := make(chan struct{})
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			var input contract.TerminalInput
+			_ = json.NewDecoder(r.Body).Decode(&input)
+			if input.Kind == contract.TerminalInputKindStdin {
+				// A client that gives up ends the request first.
+				select {
+				case <-r.Context().Done():
+					return
+				case <-time.After(3 * daemonResponseHeaderTimeout):
+				}
+			}
+			w.WriteHeader(http.StatusNoContent)
+			if input.Kind == contract.TerminalInputKindEOF {
+				close(ended)
+			}
+			return
+		}
+		w.Header().Set("Content-Type", "application/x-ndjson")
+		_ = http.NewResponseController(w).Flush()
+		select {
+		case <-ended:
+			_, _ = w.Write([]byte("{\"kind\":\"exit\",\"status\":0}\n"))
+		case <-r.Context().Done():
+		}
+	})}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Close() })
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	status, _, err := newDaemonClient(socket).attachTerminal(ctx, "op_1", time.Minute, strings.NewReader("input\n"), io.Discard, io.Discard, false)
+	if err != nil || status != 0 {
+		t.Fatalf("a held piece of input failed the command: status %d, %v", status, err)
+	}
+}
+
 func TestRunDaemonExecCancelsOperationOnAttachTimeout(t *testing.T) {
 	origGrace := terminalAttachGrace
 	terminalAttachGrace = 0

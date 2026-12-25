@@ -326,11 +326,15 @@ func (c daemonClient) attachTerminal(ctx context.Context, opID string, attachTim
 			}
 			buf := make([]byte, chunkSize)
 			var sendErr error
+			// swd answers a piece once it has room for it, which other commands' input may hold
+			// for as long as they send. The command's own timeout ends the wait.
+			writer, closeIdle := c.withoutHeaderTimeout()
+			defer closeIdle()
 			for {
 				n, readErr := stdin.Read(buf)
 				if n > 0 {
 					encoded := base64.StdEncoding.EncodeToString(buf[:n])
-					if writeErr := c.writeTerminal(sessionCtx, opID, contract.TerminalInput{
+					if writeErr := writer.writeTerminal(sessionCtx, opID, contract.TerminalInput{
 						Kind:       contract.TerminalInputKindStdin,
 						DataBase64: &encoded,
 					}); writeErr != nil {

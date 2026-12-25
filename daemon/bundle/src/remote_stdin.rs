@@ -6,8 +6,11 @@
 //! the bundle RPC protocol (`executor.run`) carries stdin as `WireStdin::Inline` or
 //! `WireStdin::Streamed` alongside the initial request, [`buffered_stdin_session`]
 //! collects stdin up to [`MAX_STREAMED_STDIN_BYTES`] until EOF, then dispatches
-//! `executor.run` and streams `run.output` chunks back.
+//! `executor.run` and streams `run.output` chunks back. All calls together collect at most
+//! [`STDIN_BUDGET_BYTES`]; past that, a call's next chunk waits for room ([`StdinRoom`]).
 
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use jiff::{SignedDuration, Timestamp};
@@ -18,7 +21,7 @@ use sw_compute::{
     TerminalSize, reason,
 };
 use sw_kernel_types::{Disposition, EffectFuture};
-use tokio::sync::{Notify, oneshot};
+use tokio::sync::{Notify, oneshot, watch};
 
 use crate::remote::{Class, First, Remote, RunOutput, Shared, bounded, lock};
 use crate::wire::{self, Asked, Bytes, PART, WireOp, WireStdin, method};
@@ -35,6 +38,7 @@ pub(crate) async fn dispatch_run(
     wire_op: WireOp,
     class: Class,
     mut request: RunRequest,
+    lease: Option<Arc<StdinLease>>,
 ) -> Result<DispatchedRun, ProviderError> {
     let stdin = request.stdin.take();
     let inline = stdin.as_ref().filter(|s| s.len() <= PART).cloned();
@@ -46,6 +50,8 @@ pub(crate) async fn dispatch_run(
     call.output = true;
     call.stdin = stdin.filter(|s| s.len() > PART);
     let (_, output) = shared.call(instance, class, call).await?;
+    // The input is sent and freed, while the command may run for hours before its first output.
+    drop(lease);
     let Some(mut output) = output else {
         return Err(wire::protocol_error("a run answered with no output stream"));
     };
@@ -64,51 +70,236 @@ const MAX_STREAMED_STDIN_BYTES: usize = 64 << 20;
 /// failing fast so an abandoned client never holds a driver bulkhead permit indefinitely.
 const STDIN_IDLE_TIMEOUT: SignedDuration = SignedDuration::from_secs(30);
 
-struct StdinBuffer {
-    bytes: Vec<u8>,
-    tx: Option<oneshot::Sender<Vec<u8>>>,
+/// Most bytes of streamed standard input held at once, whatever the number of calls (512 MiB).
+/// A cloud instance runs 64 commands at once, and 64 full inputs would be 4 GiB.
+const STDIN_BUDGET_BYTES: usize = 512 << 20;
+
+static STDIN_ROOM: StdinRoom = StdinRoom::new(STDIN_BUDGET_BYTES);
+
+/// A byte budget shared by the calls that are collecting standard input.
+///
+/// Nobody says how much input is coming, so a call takes room as its chunks arrive. If every
+/// call could take a part of what is left, they could all end up waiting for each other. So a
+/// chunk is let in only while the call that holds the most could still grow to
+/// [`MAX_STREAMED_STDIN_BYTES`]: that call never waits, and what it gives back is room for any
+/// other.
+#[derive(Debug)]
+struct StdinRoom {
+    total: usize,
+    held: Mutex<BTreeMap<u64, usize>>,
+    freed: Notify,
 }
 
-impl Drop for StdinBuffer {
+/// What [`StdinRoom::take`] says of one chunk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Taken {
+    Held,
+    NoRoom,
+    PastLimit,
+}
+
+impl StdinRoom {
+    const fn new(total: usize) -> Self {
+        assert!(total >= MAX_STREAMED_STDIN_BYTES);
+        Self {
+            total,
+            held: Mutex::new(BTreeMap::new()),
+            freed: Notify::const_new(),
+        }
+    }
+
+    fn lease(&'static self) -> Arc<StdinLease> {
+        let mut held = lock(&self.held);
+        let id = held.last_key_value().map_or(0, |(last, _)| last + 1);
+        held.insert(id, 0);
+        Arc::new(StdinLease { room: self, id })
+    }
+
+    fn take(&self, id: u64, more: usize) -> Taken {
+        let mut held = lock(&self.held);
+        let mine = held.get(&id).copied().unwrap_or(0).saturating_add(more);
+        if mine > MAX_STREAMED_STDIN_BYTES {
+            return Taken::PastLimit;
+        }
+        let used = held.values().sum::<usize>() + more;
+        let most = held.values().copied().fold(mine, usize::max);
+        let Some(left) = self.total.checked_sub(used) else {
+            return Taken::NoRoom;
+        };
+        if left + most < MAX_STREAMED_STDIN_BYTES {
+            return Taken::NoRoom;
+        }
+        held.insert(id, mine);
+        Taken::Held
+    }
+}
+
+/// One call's part of a [`StdinRoom`], given back when the last holder of its bytes drops it.
+#[derive(Debug)]
+pub(crate) struct StdinLease {
+    room: &'static StdinRoom,
+    id: u64,
+}
+
+impl Drop for StdinLease {
     fn drop(&mut self) {
-        if let Some(tx) = self.tx.take() {
-            let bytes = std::mem::take(&mut self.bytes);
-            let _ = tx.send(bytes);
+        lock(&self.room.held).remove(&self.id);
+        self.room.freed.notify_waiters();
+    }
+}
+
+/// What the side that waits for the input can see of the side that writes it.
+#[derive(Debug, Default)]
+struct StdinProgress {
+    activity: Notify,
+    /// Chunks that wait for room now: a call that has one is not idle.
+    blocked: AtomicUsize,
+}
+
+struct Blocked<'a>(&'a StdinProgress);
+
+impl<'a> Blocked<'a> {
+    fn new(progress: &'a StdinProgress) -> Self {
+        progress.blocked.fetch_add(1, Ordering::AcqRel);
+        Self(progress)
+    }
+}
+
+impl Drop for Blocked<'_> {
+    fn drop(&mut self) {
+        self.0.blocked.fetch_sub(1, Ordering::AcqRel);
+        self.0.activity.notify_one();
+    }
+}
+
+/// Collected input, and the room it takes.
+struct Collected {
+    bytes: Vec<u8>,
+    lease: Arc<StdinLease>,
+}
+
+struct OpenStdin {
+    collected: Collected,
+    tx: oneshot::Sender<Collected>,
+}
+
+/// The input as it is collected; `None` once it is closed.
+struct StdinBuffer(Option<OpenStdin>);
+
+impl StdinBuffer {
+    fn close(&mut self) {
+        if let Some(open) = self.0.take() {
+            let _ = open.tx.send(open.collected);
         }
     }
 }
 
+impl Drop for StdinBuffer {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
 struct BufferedStdinControl {
-    buffer: Arc<Mutex<StdinBuffer>>,
-    activity: Arc<Notify>,
+    buffer: Mutex<StdinBuffer>,
+    progress: Arc<StdinProgress>,
+    /// Closed once nothing waits for the input any more.
+    wanted: watch::Receiver<()>,
+}
+
+/// The end that waits for a [`BufferedStdinControl`]'s input.
+struct StdinReader {
+    rx: oneshot::Receiver<Collected>,
+    progress: Arc<StdinProgress>,
+    _wanted: watch::Sender<()>,
+}
+
+fn buffered_stdin(room: &'static StdinRoom) -> (BufferedStdinControl, StdinReader) {
+    let (tx, rx) = oneshot::channel();
+    let (keep, wanted) = watch::channel(());
+    let progress = Arc::new(StdinProgress::default());
+    let control = BufferedStdinControl {
+        buffer: Mutex::new(StdinBuffer(Some(OpenStdin {
+            collected: Collected {
+                bytes: Vec::new(),
+                lease: room.lease(),
+            },
+            tx,
+        }))),
+        progress: progress.clone(),
+        wanted,
+    };
+    let reader = StdinReader {
+        rx,
+        progress,
+        _wanted: keep,
+    };
+    (control, reader)
+}
+
+fn already_closed() -> ProviderError {
+    ProviderError::Failed {
+        reason: reason::SW_PROVIDER_FAILED,
+        message: "standard input is already closed".into(),
+    }
+}
+
+fn past_limit() -> ProviderError {
+    ProviderRefusal::new(
+        reason::SW_PROVIDER_FAILED,
+        format!(
+            "streamed standard input exceeds the {} MiB limit",
+            MAX_STREAMED_STDIN_BYTES >> 20
+        ),
+    )
+    .action(Action::EXEC)
+    .into()
+}
+
+impl BufferedStdinControl {
+    /// Takes room for `more` bytes of this call, waiting while other calls have it.
+    async fn take_room(&self, more: usize) -> Result<(), ProviderError> {
+        let lease = lock(&self.buffer)
+            .0
+            .as_ref()
+            .map(|open| open.collected.lease.clone())
+            .ok_or_else(already_closed)?;
+        let mut blocked = None;
+        loop {
+            let freed = lease.room.freed.notified();
+            tokio::pin!(freed);
+            // Registered before the look, so room freed in between is not missed.
+            freed.as_mut().enable();
+            match lease.room.take(lease.id, more) {
+                Taken::Held => return Ok(()),
+                Taken::PastLimit => return Err(past_limit()),
+                Taken::NoRoom => {}
+            }
+            if blocked.is_none() {
+                tracing::info!(bytes = more, "bundle.stdin_waits_for_room");
+                blocked = Some(Blocked::new(&self.progress));
+            }
+            let mut wanted = self.wanted.clone();
+            tokio::select! {
+                () = freed => {}
+                _ = wanted.changed() => return Err(already_closed()),
+            }
+        }
+    }
 }
 
 impl ExecControl for BufferedStdinControl {
     fn write_stdin(&self, bytes: Vec<u8>) -> EffectFuture<'_, Result<(), ProviderError>> {
         Box::pin(async move {
-            {
-                let mut state = lock(&self.buffer);
-                if state.tx.is_none() {
-                    return Err(ProviderError::Failed {
-                        reason: reason::SW_PROVIDER_FAILED,
-                        message: "standard input is already closed".into(),
-                    });
-                }
-                if state.bytes.len().saturating_add(bytes.len()) > MAX_STREAMED_STDIN_BYTES {
-                    return Err(ProviderError::Refused(Box::new(
-                        ProviderRefusal::new(
-                            reason::SW_PROVIDER_FAILED,
-                            format!(
-                                "streamed standard input exceeds the {} MiB limit",
-                                MAX_STREAMED_STDIN_BYTES >> 20
-                            ),
-                        )
-                        .action(Action::EXEC),
-                    )));
-                }
-                state.bytes.extend_from_slice(&bytes);
-            }
-            self.activity.notify_one();
+            self.take_room(bytes.len()).await?;
+            lock(&self.buffer)
+                .0
+                .as_mut()
+                .ok_or_else(already_closed)?
+                .collected
+                .bytes
+                .extend_from_slice(&bytes);
+            self.progress.activity.notify_one();
             Ok(())
         })
     }
@@ -119,77 +310,76 @@ impl ExecControl for BufferedStdinControl {
 
     fn close_stdin(&self) -> EffectFuture<'_, Result<(), ProviderError>> {
         Box::pin(async move {
-            let mut state = lock(&self.buffer);
-            if let Some(tx) = state.tx.take() {
-                let bytes = std::mem::take(&mut state.bytes);
-                let _ = tx.send(bytes);
-            }
+            lock(&self.buffer).close();
             Ok(())
         })
     }
 }
 
-fn stdin_wait_timeout(machine: &str, span: SignedDuration, idle: bool) -> ProviderError {
+fn stdin_wait_timeout(machine: &str, span: SignedDuration, why: &str) -> ProviderError {
     let secs = span.as_secs().max(1);
-    let message = if idle {
-        format!(
-            "timed out waiting for streamed stdin on {machine}: no input or EOF arrived within {secs} s"
-        )
-    } else {
-        format!(
-            "timed out waiting for streamed stdin on {machine}: overall timeout of {secs} s exceeded"
-        )
-    };
     ProviderError::Failed {
         reason: reason::SW_PROVIDER_TIMEOUT,
-        message,
+        message: format!("timed out waiting for streamed stdin on {machine}: {why} {secs} s"),
     }
 }
 
-/// Waits for `rx` (buffered stdin EOF), resetting the `idle_timeout` whenever `activity` fires
-/// on a `write_stdin` chunk and bounding total wait by `total_timeout`.
+/// Waits for `stdin` to end, resetting the `idle_timeout` whenever a chunk arrives and bounding
+/// the total wait by `total_timeout`. A chunk that waits for room keeps the call from being idle.
 async fn await_stdin(
-    rx: oneshot::Receiver<Vec<u8>>,
-    activity: &Notify,
+    stdin: StdinReader,
     clock: &dyn Clock,
     total_timeout: SignedDuration,
     idle_timeout: SignedDuration,
     machine: &str,
-) -> Result<Vec<u8>, ProviderError> {
+) -> Result<Option<Collected>, ProviderError> {
+    let StdinReader {
+        mut rx,
+        progress,
+        _wanted,
+    } = stdin;
     let total_deadline = clock
         .now()
         .checked_add(total_timeout)
         .unwrap_or(Timestamp::MAX);
-    tokio::pin!(rx);
     enum Step {
-        Done(Vec<u8>),
+        Done(Option<Collected>),
         Activity,
     }
     loop {
+        let blocked = progress.blocked.load(Ordering::Acquire) > 0;
         let remaining = total_deadline.duration_since(clock.now());
         if !remaining.is_positive() {
-            return Err(stdin_wait_timeout(machine, total_timeout, false));
+            let why = if blocked {
+                "other commands' input took all the room there is for it, past the overall timeout of"
+            } else {
+                "it did not end within the overall timeout of"
+            };
+            return Err(stdin_wait_timeout(machine, total_timeout, why));
         }
         let step = idle_timeout.min(remaining);
         let outcome = bounded(clock, step, async {
             tokio::select! {
                 biased;
-                res = &mut rx => Step::Done(res.unwrap_or_default()),
-                () = activity.notified() => Step::Activity,
+                res = &mut rx => Step::Done(res.ok()),
+                () = progress.activity.notified() => Step::Activity,
             }
         })
         .await;
         match outcome {
-            Some(Step::Done(bytes)) => return Ok(bytes),
-            Some(Step::Activity) => continue,
-            None => return Err(stdin_wait_timeout(machine, step, step == idle_timeout)),
+            Some(Step::Done(collected)) => return Ok(collected),
+            Some(Step::Activity) => {}
+            None if step < idle_timeout || progress.blocked.load(Ordering::Acquire) > 0 => {}
+            None => {
+                let why = "no input or EOF arrived within";
+                return Err(stdin_wait_timeout(machine, step, why));
+            }
         }
     }
 }
 
 struct PendingRemoteRun {
-    rx: oneshot::Receiver<Vec<u8>>,
-    activity: Arc<Notify>,
+    stdin: StdinReader,
     shared: Arc<Shared>,
     instance: InstanceId,
     wire_op: WireOp,
@@ -221,8 +411,7 @@ impl DeferredRunStream {
                 }
                 DeferredRunState::WaitingStdin(pending) => {
                     let PendingRemoteRun {
-                        rx,
-                        activity,
+                        stdin,
                         shared,
                         instance,
                         wire_op,
@@ -245,9 +434,8 @@ impl DeferredRunStream {
                         .deadline
                         .map_or(requested, |limit| limit.min(requested));
                     let total_timeout = total_deadline.duration_since(now);
-                    let stdin_bytes = match await_stdin(
-                        rx,
-                        &activity,
+                    let collected = match await_stdin(
+                        stdin,
                         clock.as_ref(),
                         total_timeout,
                         STDIN_IDLE_TIMEOUT,
@@ -255,13 +443,14 @@ impl DeferredRunStream {
                     )
                     .await
                     {
-                        Ok(bytes) => bytes,
+                        Ok(collected) => collected,
                         Err(err) => return Some(Err(err)),
                     };
-                    if !stdin_bytes.is_empty() {
-                        request.stdin = Some(stdin_bytes);
-                    }
-                    match dispatch_run(&shared, &instance, wire_op, class, request).await {
+                    let lease = collected.map(|Collected { bytes, lease }| {
+                        request.stdin = (!bytes.is_empty()).then_some(bytes);
+                        lease
+                    });
+                    match dispatch_run(&shared, &instance, wire_op, class, request, lease).await {
                         Ok(DispatchedRun::Output(output)) => {
                             self.state = DeferredRunState::Running(output);
                         }
@@ -305,19 +494,10 @@ pub(crate) fn buffered_stdin_session(
     class: Class,
     request: RunRequest,
 ) -> ExecSession {
-    let (tx, rx) = oneshot::channel();
-    let activity = Arc::new(Notify::new());
-    let control = BufferedStdinControl {
-        buffer: Arc::new(Mutex::new(StdinBuffer {
-            bytes: Vec::new(),
-            tx: Some(tx),
-        })),
-        activity: Arc::clone(&activity),
-    };
+    let (control, stdin) = buffered_stdin(&STDIN_ROOM);
     let stream = DeferredRunStream {
         state: DeferredRunState::WaitingStdin(Box::new(PendingRemoteRun {
-            rx,
-            activity,
+            stdin,
             shared,
             instance,
             wire_op,
@@ -367,7 +547,7 @@ impl Executor for Remote {
                 )
                 .await;
             }
-            match dispatch_run(&self.shared, &self.instance, wire_op, class, request).await? {
+            match dispatch_run(&self.shared, &self.instance, wire_op, class, request, None).await? {
                 DispatchedRun::NotRunning(state) => Ok(RunReply::NotRunning { state }),
                 DispatchedRun::Attach(_) => Err(wire::protocol_error(
                     "non-interactive run unexpectedly returned a PTY attach descriptor",
@@ -398,19 +578,10 @@ mod tests {
     #[tokio::test]
     async fn await_stdin_times_out_when_abandoned_without_eof() {
         let clock = Arc::new(ManualClock::new(Timestamp::UNIX_EPOCH));
-        let (tx, rx) = oneshot::channel();
-        let activity = Arc::new(Notify::new());
-        let control = BufferedStdinControl {
-            buffer: Arc::new(Mutex::new(StdinBuffer {
-                bytes: Vec::new(),
-                tx: Some(tx),
-            })),
-            activity: Arc::clone(&activity),
-        };
+        let (control, stdin) = buffered_stdin(room(STDIN_BUDGET_BYTES));
 
         let mut wait = Box::pin(await_stdin(
-            rx,
-            &activity,
+            stdin,
             clock.as_ref(),
             SignedDuration::from_secs(300),
             STDIN_IDLE_TIMEOUT,
@@ -420,7 +591,10 @@ mod tests {
 
         // Advance past STDIN_IDLE_TIMEOUT (30 s) without any write or EOF.
         clock.advance(STDIN_IDLE_TIMEOUT);
-        let err = wait.await.expect_err("abandoned stdin wait must time out");
+        let err = wait
+            .await
+            .err()
+            .expect("abandoned stdin wait must time out");
         assert!(
             matches!(&err, ProviderError::Failed { reason, .. } if *reason == reason::SW_PROVIDER_TIMEOUT),
             "expected SW_PROVIDER_TIMEOUT, got {err:?}"
@@ -431,19 +605,10 @@ mod tests {
     #[tokio::test]
     async fn await_stdin_resets_idle_timer_on_chunk_activity_and_enforces_total_timeout() {
         let clock = Arc::new(ManualClock::new(Timestamp::UNIX_EPOCH));
-        let (tx, rx) = oneshot::channel();
-        let activity = Arc::new(Notify::new());
-        let control = BufferedStdinControl {
-            buffer: Arc::new(Mutex::new(StdinBuffer {
-                bytes: Vec::new(),
-                tx: Some(tx),
-            })),
-            activity: Arc::clone(&activity),
-        };
+        let (control, stdin) = buffered_stdin(room(STDIN_BUDGET_BYTES));
 
         let mut wait = Box::pin(await_stdin(
-            rx,
-            &activity,
+            stdin,
             clock.as_ref(),
             SignedDuration::from_secs(75),
             STDIN_IDLE_TIMEOUT,
@@ -462,26 +627,17 @@ mod tests {
 
         // EOF delivers the full assembled stdin.
         control.close_stdin().await.unwrap();
-        let bytes = wait.await.expect("chunked upload should complete");
-        assert_eq!(bytes, b"part1-part2");
+        let collected = wait.await.expect("chunked upload should complete");
+        assert_eq!(collected.expect("input").bytes, b"part1-part2");
     }
 
     #[tokio::test]
     async fn await_stdin_enforces_overall_timeout_even_with_chunk_activity() {
         let clock = Arc::new(ManualClock::new(Timestamp::UNIX_EPOCH));
-        let (tx, rx) = oneshot::channel();
-        let activity = Arc::new(Notify::new());
-        let control = BufferedStdinControl {
-            buffer: Arc::new(Mutex::new(StdinBuffer {
-                bytes: Vec::new(),
-                tx: Some(tx),
-            })),
-            activity: Arc::clone(&activity),
-        };
+        let (control, stdin) = buffered_stdin(room(STDIN_BUDGET_BYTES));
 
         let mut wait = Box::pin(await_stdin(
-            rx,
-            &activity,
+            stdin,
             clock.as_ref(),
             SignedDuration::from_secs(45),
             STDIN_IDLE_TIMEOUT,
@@ -495,11 +651,118 @@ mod tests {
 
         // Total elapsed reaches 45 s (overall timeout < 30 s idle window remaining).
         clock.advance(SignedDuration::from_secs(20));
-        let err = wait.await.expect_err("overall timeout must fire");
+        let err = wait.await.err().expect("overall timeout must fire");
         assert!(
             matches!(&err, ProviderError::Failed { reason, .. } if *reason == reason::SW_PROVIDER_TIMEOUT),
             "expected SW_PROVIDER_TIMEOUT, got {err:?}"
         );
         drop(control);
+    }
+
+    const MIB: usize = 1 << 20;
+
+    fn room(total: usize) -> &'static StdinRoom {
+        Box::leak(Box::new(StdinRoom::new(total)))
+    }
+
+    fn held(room: &StdinRoom) -> usize {
+        lock(&room.held).values().sum()
+    }
+
+    /// Ten calls that need 60 MiB each, in chunks that interleave, share room for two of them.
+    /// Every one must finish, and what is held must stay within the budget throughout. On the
+    /// paused clock, calls that all wait for each other run the timeout out at once.
+    #[tokio::test(start_paused = true)]
+    async fn calls_that_need_more_than_what_is_left_all_finish_within_the_budget() {
+        let room = room(128 * MIB);
+        let mut calls = tokio::task::JoinSet::new();
+        (0..10).for_each(|n| {
+            calls.spawn(async move {
+                let (control, stdin) = buffered_stdin(room);
+                for _ in 0..15 {
+                    control
+                        .write_stdin(vec![n; 4 * MIB])
+                        .await
+                        .expect("a chunk");
+                    assert!(held(room) <= 128 * MIB);
+                    tokio::task::yield_now().await;
+                }
+                control.close_stdin().await.expect("eof");
+                let got = stdin.rx.await.expect("input");
+                assert_eq!(got.bytes.len(), 60 * MIB);
+                assert!(got.bytes.iter().all(|b| *b == n));
+            });
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(60), calls.join_all())
+            .await
+            .expect("no call may wait for ever");
+        assert_eq!(held(room), 0);
+    }
+
+    #[tokio::test]
+    async fn a_chunk_waits_for_room_and_the_wait_is_not_idleness() {
+        let clock = Arc::new(ManualClock::new(Timestamp::UNIX_EPOCH));
+        let room = room(MAX_STREAMED_STDIN_BYTES);
+        let (first, first_stdin) = buffered_stdin(room);
+        first.write_stdin(vec![1; MIB]).await.expect("room");
+        let (second, stdin) = buffered_stdin(room);
+        let mut write = second.write_stdin(b"late".to_vec());
+        assert!(crate::remote::tests::waits(&mut write).await);
+        let mut wait = Box::pin(await_stdin(
+            stdin,
+            clock.as_ref(),
+            SignedDuration::from_secs(300),
+            STDIN_IDLE_TIMEOUT,
+            "boat/builder",
+        ));
+        assert!(crate::remote::tests::waits(&mut wait).await);
+        for _ in 0..3 {
+            clock.advance(STDIN_IDLE_TIMEOUT);
+            assert!(crate::remote::tests::waits(&mut wait).await);
+        }
+        assert!(crate::remote::tests::waits(&mut write).await);
+
+        // The first call's input goes to its command, and the room with it.
+        first.close_stdin().await.expect("eof");
+        drop(first_stdin.rx.await.expect("input"));
+        write.await.expect("room for the second");
+        second.close_stdin().await.expect("eof");
+        let got = wait.await.expect("in time").expect("input");
+        assert_eq!(got.bytes, b"late");
+    }
+
+    #[tokio::test]
+    async fn a_chunk_that_waits_for_room_ends_with_its_call() {
+        let clock = Arc::new(ManualClock::new(Timestamp::UNIX_EPOCH));
+        let room = room(MAX_STREAMED_STDIN_BYTES);
+        let (first, _first_stdin) = buffered_stdin(room);
+        first.write_stdin(vec![1; MIB]).await.expect("room");
+        let (second, stdin) = buffered_stdin(room);
+        let mut write = second.write_stdin(b"never".to_vec());
+        assert!(crate::remote::tests::waits(&mut write).await);
+        let mut wait = Box::pin(await_stdin(
+            stdin,
+            clock.as_ref(),
+            SignedDuration::from_secs(10),
+            STDIN_IDLE_TIMEOUT,
+            "boat/builder",
+        ));
+        assert!(crate::remote::tests::waits(&mut wait).await);
+        clock.advance(SignedDuration::from_secs(10));
+        let err = wait.await.err().expect("the overall timeout");
+        assert!(err.to_string().contains("took all the room"), "{err}");
+        write.await.expect_err("nothing wants the input any more");
+        assert_eq!(held(room), MIB);
+    }
+
+    #[tokio::test]
+    async fn input_past_one_calls_limit_is_refused_and_not_waited_for() {
+        let (control, _stdin) = buffered_stdin(room(STDIN_BUDGET_BYTES));
+        control
+            .write_stdin(vec![0; MAX_STREAMED_STDIN_BYTES])
+            .await
+            .expect("up to the limit");
+        let err = control.write_stdin(vec![0]).await.expect_err("past it");
+        assert!(err.to_string().contains("64 MiB limit"), "{err}");
     }
 }

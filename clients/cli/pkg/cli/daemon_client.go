@@ -186,6 +186,20 @@ func (c daemonClient) withRequestTimeout(d time.Duration) (daemonClient, func())
 	return c, func() {}
 }
 
+// withoutHeaderTimeout returns a copy of the client that waits for an answer as long as its
+// context lets it, for a request swd holds on purpose.
+func (c daemonClient) withoutHeaderTimeout() (daemonClient, func()) {
+	if c.http != nil {
+		if tr, ok := c.http.Transport.(*http.Transport); ok {
+			cloned := tr.Clone()
+			cloned.ResponseHeaderTimeout = 0
+			c.http = &http.Client{Transport: cloned}
+			return c, cloned.CloseIdleConnections
+		}
+	}
+	return c, func() {}
+}
+
 // withHeaders returns a copy of the client whose every request also carries headers, such
 // as a delegated run's Sw-Delegation and Sw-Device-Scope. The API and Context headers the
 // client sets itself are not overridden.

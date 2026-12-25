@@ -292,7 +292,7 @@ pub(crate) async fn interactive_bundle_session(
         return Err(terminal_timeout());
     }
     let start = async {
-        match dispatch_run(&shared, &instance, wire_op, class, request).await? {
+        match dispatch_run(&shared, &instance, wire_op, class, request, None).await? {
             DispatchedRun::NotRunning(state) => Ok(RunReply::NotRunning { state }),
             DispatchedRun::Attach(attach) => {
                 let session = attach_upgraded_pty(&shared, &instance, attach, deadline).await?;

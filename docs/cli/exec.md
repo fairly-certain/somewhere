@@ -33,6 +33,9 @@ Without `--repo` or `--cwd`, the command runs at the guest workspace root.
   - `--stdin wait` waits for a socket too. `--stdin none` ignores stdin and skips the wait, as `</dev/null` does.
   - Input that a socket sends after the command started without it fails the call with `SW_EXEC_STDIN_LATE`, even when
     the command itself exited 0. After the first byte there is no limit, so an input that sends something must close.
+- On a cloud machine `swd` collects the whole input, up to 64 MiB, before it sends the command. All the input it is
+  collecting may take 512 MiB. Past that, `sw exec` waits for room until the command's `--timeout`, and fails with
+  `SW_PROVIDER_TIMEOUT` if none came.
 - Under load a command can queue before it starts. `sw exec` waits for it as long as `swd` says its operation is in
   flight, up to `--timeout` (300 seconds by default) plus 30 seconds.
 - `--output quiet` suppresses Somewhere's diagnostic line. JSON and YAML are rejected because arbitrary command
