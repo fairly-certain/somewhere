@@ -718,10 +718,17 @@ describe("provider-boat stop and force-stop", () => {
 
         const stopReqs = mock.requests().filter((r) => r.method === "POST" && r.path === "/sandboxes/bx_ro2/stop");
         expect(stopReqs).toHaveLength(2);
-        expect(stopReqs[0]!.key).toBe("k-ro2");
+        expect(stopReqs[0]!.key).toBe("k-ro2:stop");
         expect(stopReqs[0]!.body).toBeUndefined();
-        expect(stopReqs[1]!.key).toBe("k-ro2-force");
+        expect(stopReqs[1]!.key).toBe("k-ro2:stop:force");
         expect(stopReqs[1]!.body).toEqual({ force: true });
+
+        // lookup() for the normal stop still showing running must return unknown, not completedMoved.
+        const normalFound = await inst.lookup!(fx("k-ro2"), {
+          verb: "stop",
+          request: { resource: "ro-box-2", action: "stop" },
+        });
+        expect(normalFound.kind).toBe("unknown");
 
         // lookup() for the force-stop finds the completed force-stop record.
         const found = await inst.lookup!(fx("k-ro2"), {
@@ -729,6 +736,53 @@ describe("provider-boat stop and force-stop", () => {
           request: { resource: "ro-box-2", action: "stop", force: true },
         });
         expect(found.kind).toBe("completed");
+      },
+    );
+  });
+
+  test("stop followed by delete under the same attempt key does not conflict in the operations ledger", async () => {
+    await withRig(
+      {
+        mock: { unstoppableUntilForce: true },
+        provider: { stopSettleTimeoutMs: 60, stopSettlePollMs: 10 },
+      },
+      async ({ mock, inst }) => {
+        mock.seedSandbox({ id: "bx_sd", name: "sd-box", state: "running", labels: owned });
+        const stopped = await inst.stop(fx("k-sd"), { resource: "sd-box", force: true });
+        expect(stopped.resource.state).toEqual({ kind: "stopped" });
+        const deleted = await inst.delete!(fx("k-sd"), {
+          id: "bx_sd",
+          generation: mock.getSandbox("bx_sd")!.generation,
+        });
+        expect(deleted.action).toBe("delete");
+        expect(mock.getSandbox("bx_sd")).toBeUndefined();
+      },
+    );
+  });
+
+  test("a 409 stop answer whose sandbox is still running fails immediately without burning the stop settle budget", async () => {
+    const intercept = (req: Req) => {
+      if (req.method === "POST" && req.path === "/sandboxes/bx_409/stop") {
+        return mkResp(409, { error: "conflict", message: "cannot snapshot" });
+      }
+      if (req.method === "GET" && req.path === "/sandboxes/bx_409") {
+        return mkResp(200, { sandbox: { id: "bx_409", name: "box-409", state: "running", generation: 1, labels: owned } });
+      }
+      return undefined;
+    };
+    await withRig(
+      {
+        intercept,
+        provider: { stopSettleTimeoutMs: 5_000, stopSettlePollMs: 50 },
+      },
+      async ({ mock, inst }) => {
+        mock.seedSandbox({ id: "bx_409", name: "box-409", state: "running", labels: owned });
+        const started = Date.now();
+        const err = await caught(inst.stop(fx("k-409"), { resource: "box-409" }));
+        expect(Date.now() - started).toBeLessThan(1_000);
+        expect(err).toBeInstanceOf(Refusal);
+        expect((err as Refusal).reason).toBe(Reason.SW_PROVIDER_FAILED);
+        expect((err as Refusal).message).toContain("cannot snapshot");
       },
     );
   });

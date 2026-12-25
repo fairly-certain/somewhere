@@ -147,9 +147,9 @@ const DELETE_SETTLE_POLL_MS = 500;
 const DELETE_CONFLICT_RETRIES = 2;
 const STOP_SETTLE_TIMEOUT_MS = 30_000;
 const STOP_SETTLE_POLL_MS = 500;
-/** The idempotency key of a force-stop retry; distinct from the graceful stop's key. */
-function forceStopKey(key: string): string {
-  return `${key}-force`;
+/** Namespaced idempotency key for start/stop transitions so they never collide with delete under the same attempt key. */
+function transitionKey(key: string, action: LifecycleAction, force = false): string {
+  return force && action === "stop" ? `${key}:stop:force` : `${key}:${action}`;
 }
 /** The idempotency key of a delete's `retry`-th send after a conflict; the first send uses the attempt's own key. */
 function deleteRetryKey(key: string, retry: number): string {
@@ -454,6 +454,7 @@ function isReplayed(res: HttpResponse): boolean {
 class BoatInstance implements ComputeInstance {
   readonly defaultTtlSeconds: number;
   readonly fileTransfer: FileTransfer;
+  readonly supportsForceStop = true;
   private readonly defaultMemMiB: number;
   private readonly guestExecReadyTimeoutMs: number;
   private readonly guestExecReadyPollMs: number;
@@ -1204,7 +1205,7 @@ class BoatInstance implements ComputeInstance {
   private async transition(action: LifecycleAction, cx: EffectContext, target: Target): Promise<TransitionReceipt> {
     const endpointAction = action === "start" ? "resume" : "stop";
     const isForceStop = action === "stop" && target.force === true;
-    const writeKey = isForceStop ? forceStopKey(cx.key) : cx.key;
+    const writeKey = transitionKey(cx.key, action, isForceStop);
     const prev = await orUnknown(action, () => this.fetchOperation(writeKey, cx.signal));
     if (prev.found && prev.source === "endpoint" && prev.operation.status === 200) {
       if (prev.operation.method !== "POST" || !prev.operation.path.endsWith(`/${endpointAction}`)) {
@@ -1296,7 +1297,9 @@ class BoatInstance implements ComputeInstance {
       } catch {
         // fall through to standing check
       }
-      latest = await this.waitForSandboxSettled(latest, cx.signal, wantKind);
+      if (mapBoatState(latest.state).kind === "moving") {
+        latest = await this.waitForSandboxSettled(latest, cx.signal, wantKind);
+      }
       if (mapBoatState(latest.state).kind === wantKind) {
         if (action === "start") {
           await this.waitForGuestExecReady(latest.id, writeKey, cx.signal, latest.name, action);
@@ -1893,8 +1896,11 @@ class BoatInstance implements ComputeInstance {
           ? await this.fetchDeleteOperation(cx.key, cx.signal)
           : attempted.verb === "run"
             ? await this.fetchRunOperation(cx.key, cx.signal)
-            : attempted.verb === "stop" && attempted.request.force
-              ? await this.fetchOperation(forceStopKey(cx.key), cx.signal)
+            : attempted.verb === "start" || attempted.verb === "stop"
+              ? await this.fetchOperation(
+                  transitionKey(cx.key, attempted.verb, attempted.verb === "stop" && attempted.request.force === true),
+                  cx.signal,
+                )
               : await this.fetchOperation(cx.key, cx.signal);
     } catch (err) {
       return FoundResult.unknown(`could not read boat.dev operation ${cx.key}: ${err instanceof Error ? err.message : String(err)}`);
@@ -1965,6 +1971,11 @@ class BoatInstance implements ComputeInstance {
       case "start":
       case "stop": {
         const payload = op.response as { sandbox: BoatSandbox; changed: boolean };
+        if (attempted.verb === "stop" && mapBoatState(payload.sandbox.state).kind === "running") {
+          return FoundResult.unknown(
+            `boat.dev stop record under key ${cx.key} still shows ${payload.sandbox.name} running`,
+          );
+        }
         return FoundResult.completedMoved({
           action: attempted.verb,
           resource: sandboxToResource(payload.sandbox, this.defaultMemMiB),
