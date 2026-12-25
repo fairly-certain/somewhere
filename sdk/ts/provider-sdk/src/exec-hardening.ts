@@ -26,7 +26,12 @@ export const DEFAULT_GUEST_EXEC_READY_POLL_MS = 500;
 export const DEFAULT_GUEST_EXEC_PROBE_TIMEOUT_SECONDS = 5;
 export const DEFAULT_STAGE_STDIN_CHUNK_BYTES = 48 * 1024;
 export const DEFAULT_STAGE_STDIN_CONCURRENCY = 2;
+/** Longest wait between two polls of a detached command; the first waits are shorter. */
 export const DEFAULT_DETACHED_POLL_INTERVAL_MS = 1500;
+/** Wait before the second poll of a detached command. */
+export const DETACHED_POLL_START_MS = 100;
+/** Each wait is this many times the one before it, up to the interval. */
+export const DETACHED_POLL_GROWTH = 1.5;
 export const DEFAULT_DETACHED_READ_SLICE_BYTES = 64 * 1024;
 export const DEFAULT_DETACHED_MAX_DRAIN_POLLS = 256;
 export const DEFAULT_EVENTUAL_CONSISTENCY_CACHE_MAX_ENTRIES = 4096;
@@ -892,6 +897,10 @@ export interface RunDetachedWithDrainOptions {
   signal?: AbortSignal;
   /** Extra guest files removed with the job directory (a staged stdin file). */
   cleanupPaths?: readonly string[];
+  /**
+   * Longest wait between two polls. The waits start at {@link DETACHED_POLL_START_MS} and grow
+   * to it, so a short command ends soon after it is done and a long one costs few polls.
+   */
   pollIntervalMs?: number;
   /** Bytes of each stream read per poll. */
   readSliceBytes?: number;
@@ -1095,6 +1104,7 @@ export async function runDetachedWithDrain(options: RunDetachedWithDrainOptions)
         `failed to launch detached command on ${resource} (exit ${started.exitCode}): ${started.stderr.trim()}`,
       );
     }
+    let waitMs = DETACHED_POLL_START_MS;
     while (true) {
       // The catch below owns the abort path: it kills and cleans up exactly once.
       if (signal?.aborted) throw new OutcomeUnknown("exec", `command cancelled on ${resource}`);
@@ -1136,7 +1146,8 @@ export async function runDetachedWithDrain(options: RunDetachedWithDrainOptions)
       }
       const remainingMs = deadline - Date.now();
       if (remainingMs > 0) {
-        await sleepAbortable(Math.min(pollIntervalMs, remainingMs), signal);
+        await sleepAbortable(Math.min(waitMs, pollIntervalMs, remainingMs), signal);
+        waitMs *= DETACHED_POLL_GROWTH;
       }
     }
   } catch (err) {

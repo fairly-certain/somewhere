@@ -1233,6 +1233,36 @@ describe("runDetachedWithDrain", () => {
     expect(readdirSync(tmpDir)).toEqual([]);
   });
 
+  // Every command of sw dev run takes this path, since its timeout is 15 minutes.
+  test("the first polls come soon, and the interval bounds how far the waits grow", async () => {
+    const elapsed = async (pollIntervalMs: number, pollsUntilDone: number): Promise<number> => {
+      let polls = 0;
+      let first = 0;
+      let done = 0;
+      await runDetachedWithDrain({
+        exec: async (_command, options) => {
+          if (!options.tag.startsWith("poll-")) return { kind: "ran", exitCode: 0, stdout: "", stderr: "" };
+          polls++;
+          if (polls === 1) first = performance.now();
+          if (polls === pollsUntilDone) done = performance.now();
+          return { kind: "ran", exitCode: 0, stdout: `RC=${polls >= pollsUntilDone ? 0 : ""}\nOUT=\nERR=\n`, stderr: "" };
+        },
+        instanceId: "inst",
+        key: "k-ramp",
+        resource: "m1",
+        timeoutMs: 20_000,
+        pollIntervalMs,
+        output: collector().writer,
+        command: "true",
+      });
+      return done - first;
+    };
+    // Waits of 100, 150 and 225 ms, where the interval alone makes 4.5 s.
+    expect(await elapsed(1_500, 4)).toBeLessThan(1_500);
+    // Seven waits of 20 ms, where unbounded growth makes 3.2 s.
+    expect(await elapsed(20, 8)).toBeLessThan(1_500);
+  });
+
   // Fable-6 finding 5: the launch once carried the command twice, so a command over about
   // 64 KiB overflowed the 128 KiB one exec argument may hold and never started.
   test("a 100 KiB command launches as one sh -c argument, because the launch carries it once", async () => {
