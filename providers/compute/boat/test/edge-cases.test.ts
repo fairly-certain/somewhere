@@ -378,12 +378,12 @@ describe("provider-boat delete of a sandbox that is still archiving", () => {
   });
 
   test("a sandbox that never settles is refused, typed, once the budget runs out, and no DELETE is sent", async () => {
-    await withRig({ provider: { deleteSettleTimeoutMs: 60 } }, async ({ mock, inst }) => {
+    await withRig({ provider: { deleteSettleTimeoutMs: 600 } }, async ({ mock, inst }) => {
       mock.seedSandbox({ id: "bx_stuck", name: "stuck", state: "archiving", labels: owned });
       const generation = mock.getSandbox("bx_stuck")!.generation;
       const started = Date.now();
       const err = await caught(inst.delete!(fx("k-stuck"), { id: "bx_stuck", generation }));
-      expect(Date.now() - started).toBeGreaterThanOrEqual(55);
+      expect(Date.now() - started).toBeGreaterThanOrEqual(595);
       expect(err).toBeInstanceOf(Refusal);
       expect((err as Refusal).reason).toBe(Reason.SW_PROVIDER_ACTION_UNSUPPORTED);
       expect((err as Refusal).message).toContain("stuck is archiving");
