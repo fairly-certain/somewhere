@@ -104,7 +104,7 @@ rusqlite = { version = "=0.41.1", features = ["bundled"] } # SQLite, bundled so 
 schemars = "=0.8.22" # forge-contract-gen: the JSON Schema model typify 0.8 reads
 schemars1 = { package = "schemars", version = "=1.2.3" } # forge-verb: a verb's input and output schemas derived from its types; 0.8.22 sorts `required` and cannot reproduce the schemas admission pins, 1.2.3 can; never preserve_order, which would turn on serde_json's and reorder every object forged prints
 serde = { version = "=1.0.230", features = ["derive"] } # the one serialisation framework
-serde-saphyr = "=2.0.0" # strict YAML: the contract for its generator, the client fixture loader, and later the scenario and policy loaders
+serde-saphyr = "=3.1.0" # strict YAML: the contract for its generator, the client fixture loader, and later the scenario and policy loaders
 ssh-key = { version = "=0.6.7", default-features = false, features = ["ed25519", "std"] } # forge-extensions: OpenSSH signatures (ssh-keygen -Y sign) over a third party's bundle, verified against the operator's allowed_signers (K4); RustCrypto, ed25519 keys only; it brings sha2 0.10 beside the workspace's 0.11
 serde_ignored = "=0.1.14" # the strict fixture decode: any member a generated type ignored fails the test
 serde_json = "=1.0.157" # wire and store encodings
