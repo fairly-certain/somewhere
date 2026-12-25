@@ -212,3 +212,15 @@ func TestMachineCreateRefusesABadCountOrWait(t *testing.T) {
 		t.Fatalf("sent %d Intents", len(f.sent))
 	}
 }
+
+func TestMachineCreateCountDryRunClaimsNoMachine(t *testing.T) {
+	f := newFakeForged(t)
+	stdout, _, err := f.run(t, "machine", "create", "sim", "--count", "2", "--dry-run", "-o", "json")
+	var result createManyResult
+	if decodeErr := json.Unmarshal([]byte(stdout), &result); err != nil || decodeErr != nil {
+		t.Fatalf("err=%v decode=%v", err, decodeErr)
+	}
+	if result.Created != 0 || len(result.Failed) != 0 || result.Machines[0].Status != "checked" {
+		t.Fatalf("result %+v", result)
+	}
+}

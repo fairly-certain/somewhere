@@ -184,6 +184,9 @@ func (c *machineCreator) create(ctx context.Context, target, key string) created
 		result, err := c.awaitCreate(ctx, op.ID, authority)
 		if err == nil {
 			machine.Result = &result
+			if c.flags.dryRun {
+				machine.Status = "checked" // A dry run makes no machine.
+			}
 			return machine
 		}
 		if _, limited := readStartLimit(err, startLimitTime.now()); limited && !fresh {

@@ -35,6 +35,14 @@ sw machine create app-check --instance boat-small
 sw machine wait boat-small/app-check --port 30000 --path / --path /api/health --timeout 120
 ```
 
+Make several at once with `--count`. This makes `render-1` to `render-6`, prints one line per machine as it settles, and exits non-zero naming any that failed (`-o json` gives one document with `machines` and `failed`):
+
+```bash
+sw machine create render --count 6 --instance boat-small
+```
+
+Some providers limit how many machines may start in a minute, an hour or a day. When a create meets that limit, `sw` says so in one line on stderr, waits and tries again. It keeps trying for up to `--start-wait` (default 5 minutes, `0` fails at once), and a batch shares one wait. It fails straight away with `SW_PROVIDER_RATE_LIMITED` when the provider says starts open again later than that. It never pays for extra starts or suggests it. `--no-wait` returns before the provider has answered, so nothing is tried again. Run a batch again with the same `--key` to follow what it already made and try again only the ones the limit refused.
+
 Equivalently, call `machine.create.v1` directly (for example to supply `--key` or `dry_run`):
 
 ```bash
@@ -57,6 +65,12 @@ Use `sw machine url` across any local or remote provider:
 # Print the clean URL (strips preview tokens so credentials never leak into logs)
 sw machine url boat-small/app-check
 
+# Straight after a start: hold until the machine has an address
+sw machine url boat-small/app-check --wait 1m
+
+# Hold until something answers on that port too
+sw machine url boat-small/app-check --port 3000 --wait 2m
+
 # Open directly in your desktop browser (mints a short-lived token when needed without printing it)
 sw machine url boat-small/app-check --open
 
@@ -66,6 +80,8 @@ sw machine url boat-small/app-check --token
 # Forward a remote guest port (HTTP + WebSockets) onto local loopback with auth handled in memory
 sw machine forward boat-small/app-check 30000 --listen-port 18080
 ```
+
+With `--port`, `--wait` asks the address itself. An HTTP 502, 503 or 504 does not count as an answer, because a provider's edge sends those while nothing listens. It asks from inside the machine for providers whose addresses need auth headers. Use `sw machine wait` instead when a path must answer 2xx or 3xx.
 
 Guest services reached through `sw machine forward` or remote preview URLs must bind `0.0.0.0:<port>` (not `127.0.0.1`); `sw machine wait` warns if a remote service only listens on loopback, and `sw machine forward` prints a bind hint if the edge returns HTTP 502/503.
 
