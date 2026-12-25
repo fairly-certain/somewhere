@@ -148,8 +148,10 @@ pub(crate) fn operations_page(core: &Core, request: &ViewRequest) -> Result<View
     let order = Order::parse("operations", &request.arguments)?;
     let states = parse_states(request)?;
     let explicit_limit = parse_limit(request)?;
+    // A budget of no rows still reads one, as [`crate::fold::cut`] keeps one, so a page's
+    // cursor always moves on.
     let effective_limit =
-        explicit_limit.unwrap_or_else(|| request.budget.rows.unwrap_or(DEFAULT_LIMIT));
+        explicit_limit.unwrap_or_else(|| request.budget.rows.unwrap_or(DEFAULT_LIMIT).max(1));
 
     if order == Order::Newest {
         let newest = Newest {
@@ -332,11 +334,13 @@ fn newest_page(
     let (rows, stopped) = newest.read(core, request)?;
     let mut page = crate::kernel::page(core, "operations", rows, request)?;
     let last_row = page.rows.last().and_then(|r| r["seq"].as_u64());
-    let scan_seq = match stopped {
-        _ if page.omissions.rows > 0 => last_row.unwrap_or(0),
-        Stopped::Full => last_row.unwrap_or(0),
-        Stopped::At(seq) => seq,
-        Stopped::End => 0,
+    let scan_seq = match (last_row, stopped) {
+        (Some(seq), _) if page.omissions.rows > 0 => seq,
+        (Some(seq), Stopped::Full(_)) => seq,
+        // An offset past every row read shows none of them: read on from the one that waits.
+        (None, Stopped::Full(waiting)) => waiting.saturating_add(1),
+        (_, Stopped::At(seq)) => seq,
+        (_, Stopped::End) => 0,
     };
     let has_more = scan_seq > 0;
     if let Some(cov) = page.coverage.first_mut() {

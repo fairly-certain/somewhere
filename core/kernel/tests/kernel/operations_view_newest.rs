@@ -144,6 +144,48 @@ fn a_page_cut_by_its_byte_budget_names_where_to_read_on() {
     assert_eq!(ids(&next), [settled[19 - kept].to_string()]);
 }
 
+/// Whatever the budget leaves of a page, it never claims there is nothing further back.
+#[test]
+fn a_page_with_little_or_no_room_says_there_is_more_and_moves_on() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut kernel = open_kernel(&dir.path().join("store.db"), now());
+    let settled = settle(&mut kernel, 20);
+    let read = |rows: Option<usize>, bytes: Option<usize>, offset: usize, limit: &str| {
+        let mut arguments = BTreeMap::from([("order".to_owned(), "newest".to_owned())]);
+        if !limit.is_empty() {
+            arguments.insert("limit".into(), limit.into());
+        }
+        kernel
+            .view(
+                ViewRequest {
+                    view: "operations".into(),
+                    arguments,
+                    budget: Budget { rows, bytes },
+                    offset,
+                    ..ViewRequest::default()
+                },
+                now(),
+            )
+            .expect("page")
+    };
+    for (page, shown, next) in [
+        (read(Some(0), None, 0, ""), 1, 18),
+        (read(None, Some(0), 0, ""), 1, 18),
+        (read(None, None, 5, "5"), 0, 14),
+    ] {
+        assert_eq!(page.rows.len(), shown);
+        assert_eq!(argument(&page, "has_more"), true);
+        assert!(!page.coverage[0].complete);
+        let scan = argument(&page, "scan_seq").to_string();
+        let on = self::read(
+            &kernel,
+            &[("order", "newest"), ("before_seq", &scan), ("limit", "1")],
+        )
+        .expect("next");
+        assert_eq!(ids(&on), [settled[next].to_string()]);
+    }
+}
+
 #[test]
 fn after_seq_ends_a_newest_first_read() {
     let dir = tempfile::tempdir().expect("tempdir");

@@ -37,8 +37,8 @@ pub(crate) struct Newest<'a> {
 /// Where a newest-first page stopped.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Stopped {
-    /// It holds its limit, and another row waits behind the last.
-    Full,
+    /// It holds its limit, and the row at this seq waits behind the last.
+    Full(u64),
     /// Its journal window ended at this seq, and the journal goes on.
     At(u64),
     /// Nothing further back.
@@ -89,7 +89,7 @@ impl Newest<'_> {
                     continue;
                 };
                 if !self.take(core, request, record, &mut rows) {
-                    return Ok((rows, Stopped::Full));
+                    return Ok((rows, Stopped::Full(record.last_seq.get())));
                 }
             }
         }
@@ -155,7 +155,7 @@ impl Newest<'_> {
                 continue;
             }
             if !self.take(core, request, &record, rows) {
-                return Ok(Stopped::Full);
+                return Ok(Stopped::Full(seq.get()));
             }
         }
         Ok(end)
