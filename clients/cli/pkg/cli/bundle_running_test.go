@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -173,6 +174,17 @@ func TestANoticeSaysWhenARestartWouldKeepTheOldGeneration(t *testing.T) {
 	got := h.notices()
 	if len(got) != 1 || !strings.Contains(got[0].Message, "in context work") || !strings.Contains(got[0].Message, "a restart keeps it") || !strings.HasPrefix(got[0].Fix, `sw mcp call kernel.module.stop.v1 '{"bundle":"sw-kind-demo"}' --context work && `) {
 		t.Fatalf("a held Context: %+v", got)
+	}
+}
+
+func TestAHeldBundlesReleaseQuotesItsName(t *testing.T) {
+	name := `it's "odd"`
+	out, err := exec.Command("sh", "-c", `sw() { printf '%s' "$4"; exit; }; `+holdRelease(runningBundle{Bundle: name, Context: "default"})).Output() // #nosec G204 -- the command under test.
+	var arguments struct {
+		Bundle string `json:"bundle"`
+	}
+	if err != nil || json.Unmarshal(out, &arguments) != nil || arguments.Bundle != name {
+		t.Fatalf("the shell passes %q, err=%v", out, err)
 	}
 }
 

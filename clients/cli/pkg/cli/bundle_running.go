@@ -261,7 +261,11 @@ func bundleNotices(ctx context.Context, options *globalOptions, daemon daemonPat
 // holdRelease is the command that moves one Context onto the installed Generation. A stop makes
 // swd forget what the Context was held on, so the next start takes the installed one.
 func holdRelease(row runningBundle) string {
-	command := `sw mcp call kernel.module.stop.v1 '{"bundle":"` + row.Bundle + `"}'`
+	arguments, err := json.Marshal(map[string]string{"bundle": row.Bundle})
+	if err != nil {
+		arguments = []byte("{}") // A map of strings always encodes.
+	}
+	command := "sw mcp call kernel.module.stop.v1 " + shellQuoteArg(string(arguments))
 	if row.Context != "default" {
 		command += " --context " + shellQuoteArg(row.Context)
 	}
