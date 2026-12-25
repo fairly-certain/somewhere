@@ -237,33 +237,301 @@ func TestFanoutCopiesALargeResultApart(t *testing.T) {
 	}
 }
 
-// The next call stops what a cancelled one left running, so a machine that lost a race is
-// free for its next job.
-func TestFanoutStopsWhatAnEarlierCallLeftRunning(t *testing.T) {
-	b := newFanoutBench(t)
-	b.command = []string{"true"}
-	b.prepare(t)
-	stray := exec.Command("setsid", "sh", "-c", "sleep 60")
-	if err := stray.Start(); err != nil {
-		t.Skipf("no setsid here: %v", err)
-	}
-	boot, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
+// attempt runs the guest script as swd does, but with a number of the test's choice.
+func (b *fanoutBench) attempt(t *testing.T, number int64, wanted, script string) *exec.Cmd {
+	t.Helper()
+	tree, err := b.tree()
 	if err != nil {
-		_ = stray.Process.Kill()
-		t.Skip("no boot ID here")
-	}
-	note := fmt.Sprintf("999999999 %d %s", stray.Process.Pid, boot)
-	if err := os.WriteFile(filepath.Join(b.work, fanoutControlDir, "pid"), []byte(note), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	cmd := exec.Command("sh", filepath.Join(b.work, fanoutControlDir, "run.sh"), "job", fmt.Sprint(number), "x", tree.hash,
+		"30", fmt.Sprint(fanoutInlineBytes), wanted, "", "--", "sh", "-c", script)
+	cmd.Env = append(os.Environ(), "HOME="+b.home)
+	cmd.WaitDelay = 20 * time.Second
+	return cmd
+}
+
+func waitForFile(t *testing.T, path string) {
+	t.Helper()
+	ctx, done := context.WithTimeout(t.Context(), 20*time.Second)
+	defer done()
+	look := time.NewTicker(10 * time.Millisecond)
+	defer look.Stop()
+	for {
+		if _, err := os.Stat(path); err == nil {
+			return
+		}
+		select {
+		case <-look.C:
+		case <-ctx.Done():
+			t.Fatalf("%s never came", path)
+		}
+	}
+}
+
+// installed makes the folder just sent the current one.
+func (b *fanoutBench) installed(t *testing.T) *fanoutBench {
+	t.Helper()
+	b.command = []string{"true"}
+	b.prepare(t)
+	b.job(t, "first")
+	return b
+}
+
+func soon() int64 { return time.Now().Add(time.Hour).UnixMicro() }
+
+// A copy that lost its race may still run, or come to the machine only after the next job began.
+// The next job stops the first kind, and the second kind does nothing.
+func TestFanoutOnlyTheNewestAttemptRuns(t *testing.T) {
+	b := newFanoutBench(t).installed(t)
+	n := soon()
+
+	old := b.attempt(t, n, "", "echo old >was; sleep 60 & echo $! >pid; wait; echo old >was")
+	if err := old.Start(); err != nil {
+		t.Fatal(err)
+	}
+	waitForFile(t, filepath.Join(b.work, "pid"))
+	next := b.attempt(t, n+2, "", "echo new >was; touch began; sleep 1; cat was")
+	var said strings.Builder
+	next.Stdout = &said
+	if err := next.Start(); err != nil {
+		t.Fatal(err)
+	}
+	waitForFile(t, filepath.Join(b.work, "began"))
+	pid, err := os.ReadFile(filepath.Join(b.work, "pid"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if left := exec.Command("kill", "-0", strings.TrimSpace(string(pid))); left.Run() == nil {
+		// A process whose parent is gone may be a zombie for a moment.
+		if state, _ := os.ReadFile("/proc/" + strings.TrimSpace(string(pid)) + "/stat"); !strings.Contains(string(state), ") Z ") {
+			t.Errorf("the job before still runs: %s", state)
+		}
+	}
+
+	late, err := b.attempt(t, n+1, "", "echo late >was").Output()
+	if err != nil || !strings.HasPrefix(string(late), "SWF error attempt") {
+		t.Errorf("a late attempt: %v %s", err, late)
+	}
+	if err := next.Wait(); err != nil || !strings.HasPrefix(said.String(), "SWF ok status=0 ") {
+		t.Errorf("the newest attempt: %v %s", err, said.String())
+	}
+	requireFile(t, filepath.Join(b.work, "was"), "new\n")
+	_ = old.Wait()
+
+	// Also once the newest has ended, and also under its own number.
+	for _, number := range []int64{n + 1, n + 2} {
+		if late, err := b.attempt(t, number, "", "echo late >was").Output(); err != nil || !strings.HasPrefix(string(late), "SWF error attempt") {
+			t.Errorf("attempt %d after the end: %v %s", number-n, err, late)
+		}
+	}
+	requireFile(t, filepath.Join(b.work, "was"), "new\n")
+}
+
+// A job stopped between the start of its process and that process's note of itself: the note is
+// missed, so the process has to find out by itself that it is no longer wanted.
+func TestFanoutAStoppedJobsCommandDoesNotStartAfterAll(t *testing.T) {
+	setsid, err := exec.LookPath("setsid")
+	if err != nil {
+		t.Skip("no setsid here")
+	}
+	b := newFanoutBench(t).installed(t)
+	bin := t.TempDir()
+	wrapper := "#!/bin/sh\ncase \"$*\" in *' sw-fanout '*) exec " + setsid + " sh -c 'touch between; sleep 1; exec \"$@\"' sh \"$@\" ;; esac\nexec " + setsid + " \"$@\"\n"
+	if err := os.WriteFile(filepath.Join(bin, "setsid"), []byte(wrapper), 0o700); err != nil { // #nosec G306 -- a program the test runs
+		t.Fatal(err)
+	}
+	n := soon()
+	old := b.attempt(t, n, "", "echo old >was")
+	old.Env = append(old.Env, "PATH="+bin+":"+os.Getenv("PATH"))
+	if err := old.Start(); err != nil {
+		t.Fatal(err)
+	}
+	waitForFile(t, filepath.Join(b.work, "between"))
+	if out, err := b.attempt(t, n+1, "", "echo new >was; sleep 2").Output(); err != nil || !strings.HasPrefix(string(out), "SWF ok status=0 ") {
+		t.Errorf("the newest attempt: %v %s", err, out)
+	}
+	requireFile(t, filepath.Join(b.work, "was"), "new\n")
+	_ = old.Wait()
+}
+
+// Attempts that come at the same moment, in any order: whichever is the newest runs alone.
+func TestFanoutAttemptsAtOnce(t *testing.T) {
+	b := newFanoutBench(t).installed(t)
+	n := soon()
+	const many = 8
+	var wait sync.WaitGroup
+	for i := range int64(many) {
+		script := fmt.Sprintf("for i in 1 2 3 4 5 6 7 8 9 10; do echo %d >turn; sleep 0.02; [ \"$(cat turn)\" = %d ] || exit 9; done", i, i)
+		cmd := b.attempt(t, n+i, "", script)
+		wait.Go(func() {
+			out, err := cmd.Output()
+			if ok := strings.HasPrefix(string(out), "SWF ok status=0 "); i == many-1 && !ok {
+				t.Errorf("the newest attempt: %v %s", err, out)
+			}
+			if strings.Contains(string(out), "status=9") {
+				t.Errorf("attempt %d ran beside another", i)
+			}
+		})
+	}
+	wait.Wait()
+	requireFile(t, filepath.Join(b.work, "turn"), fmt.Sprintf("%d\n", many-1))
+}
+
+// A process that has the number of a stopped job's, but is not it, is left alone.
+func TestFanoutStopsOnlyItsOwnProcesses(t *testing.T) {
+	b := newFanoutBench(t).installed(t)
+	other := exec.Command("setsid", "sleep", "60")
+	if err := other.Start(); err != nil {
+		t.Skipf("no setsid here: %v", err)
+	}
+	t.Cleanup(func() { _ = other.Process.Kill(); _ = other.Wait() })
+	boot, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
+	if err != nil {
+		t.Skip("no boot ID here")
+	}
+	note := fmt.Sprintf("%d %s 1\n", other.Process.Pid, strings.TrimSpace(string(boot)))
+	writeSyncTree(t, b.work, map[string]syncTestFile{
+		fanoutControlDir + "/run/5/runner": {data: note}, fanoutControlDir + "/run/5/command": {data: note},
+	})
 	b.job(t, "1")
-	ended := make(chan struct{})
-	go func() { _ = stray.Wait(); close(ended) }()
-	select {
-	case <-ended:
-	case <-time.After(10 * time.Second):
-		_ = stray.Process.Kill()
-		t.Error("the stray command still runs")
+	if state, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", other.Process.Pid)); err != nil || strings.Contains(string(state), ") Z ") {
+		t.Errorf("another's process was stopped: %s %v", state, err)
+	}
+}
+
+// guestArchives lists the archives on the machine.
+func (b *fanoutBench) guestArchives(t *testing.T) []string {
+	t.Helper()
+	found, err := filepath.Glob(filepath.Join(b.work, fanoutControlDir, "run", "*", "*.gz"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return found
+}
+
+// An archive stays on the machine while its files are still to come over, and no longer.
+func TestFanoutDeletesArchivesItHas(t *testing.T) {
+	was := fanoutInlineBytes
+	fanoutInlineBytes = 1024
+	t.Cleanup(func() { fanoutInlineBytes = was })
+	b := newFanoutBench(t)
+	b.command = []string{"sh", "-c", "mkdir -p out && head -c 100000 /dev/urandom > out/{n}"}
+	b.collect = []string{"out/{n}"}
+	b.prepare(t)
+	run := func(job string) fanout.Result {
+		t.Helper()
+		result, err := b.Run(t.Context(), "m1", job)
+		if err != nil || result.Fetch == nil {
+			t.Fatalf("job %s: %v %+v", job, err, result)
+		}
+		return result
+	}
+	one, two := run("1"), run("2")
+	if got := b.guestArchives(t); len(got) != 2 {
+		t.Fatalf("two jobs wait to be collected, and the machine holds %v", got)
+	}
+	if result, err := one.Fetch(t.Context()); err != nil || result.Files != 1 {
+		t.Fatalf("fetch: %v %+v", err, result)
+	}
+	if got := b.guestArchives(t); len(got) != 1 {
+		t.Errorf("after one was collected the machine holds %v", got)
+	}
+	// The other lost its race: nobody fetches it, and the next job clears it away.
+	gone, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := two.Fetch(gone); err == nil {
+		t.Error("a cancelled fetch succeeded")
+	}
+	run("3")
+	if got := b.guestArchives(t); len(got) != 1 {
+		t.Errorf("the machine still holds %v", got)
+	}
+}
+
+// Job 1's pattern matches the folder job 10 left.
+func TestFanoutLeavesOutAnEarlierJobsFolder(t *testing.T) {
+	b := newFanoutBench(t)
+	b.command = []string{"sh", "-c", "mkdir -p out/{n}/deep && echo $SW_JOB > out/{n}/deep/f && ln -s f out/{n}/deep/l"}
+	b.collect = []string{"out/{n}*"}
+	b.prepare(t)
+	b.Discard(b.job(t, "10"))
+	result := b.job(t, "1")
+	if err := b.Keep("1", result); err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for path := range snapshotSyncTree(t, b.outDir) {
+		got = append(got, path)
+	}
+	slices.Sort(got)
+	if !slices.Equal(got, []string{"1", "1/deep", "1/deep/f", "1/deep/l"}) || result.Files != 2 {
+		t.Errorf("collected %v", got)
+	}
+}
+
+// Links are followed inside the folder only, and the job that made one leading out is told.
+func TestFanoutDoesNotFollowLinksOut(t *testing.T) {
+	b := newFanoutBench(t)
+	secret := t.TempDir()
+	writeSyncTree(t, secret, map[string]syncTestFile{"key": {data: "secret"}, "dir/key": {data: "secret"}})
+	b.command = []string{"sh", "-c", `mkdir -p out/1/d shared/deep && echo in > shared/deep/f && ln -s "$1/key" shared/deep/out &&
+		ln -s ../../a/in.txt out/1/in && ln -s ../../shared out/1/folder && ln -s "$1/key" out/1/file && ln -s "$1/dir" out/1/d/folder && ln -s nowhere out/1/broken`, "job", secret}
+	b.collect = []string{"out/{n}"}
+	b.prepare(t)
+	result := b.job(t, "1")
+	if err := b.Keep("1", result); err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for path, f := range snapshotSyncTree(t, b.outDir) {
+		if strings.Contains(fmt.Sprint(f), "secret") {
+			t.Errorf("%s was collected from outside", path)
+		}
+		got = append(got, path)
+	}
+	slices.Sort(got)
+	if !slices.Equal(got, []string{"1", "1/folder", "1/folder/deep", "1/folder/deep/f", "1/in"}) || result.Skipped != 3 {
+		t.Errorf("collected %v and skipped %d", got, result.Skipped)
+	}
+
+	// A link where the job's files would be: the next job removes the link, not what it names.
+	b.command = []string{"sh", "-c", `rm -rf out && ln -s "$1" out`, "job", secret}
+	if result := b.job(t, "key"); result.OK() || !strings.Contains(result.Reason, "lead out") {
+		t.Errorf("only links out: %+v", result)
+	}
+	b.command = []string{"true"}
+	b.job(t, "key")
+	requireFile(t, filepath.Join(secret, "key"), "secret")
+}
+
+// A kept machine whose folder was cut off halfway holds nobody knows what, so it is sent whole.
+func TestFanoutStartsOverAfterACutOffSync(t *testing.T) {
+	b := newFanoutBench(t).installed(t)
+	b.existing["m1"] = true
+	writeSyncTree(t, b.src, map[string]syncTestFile{"a/in.txt": {data: "two\n"}})
+	b.reread(t)
+	tree, err := b.tree()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if held, err := b.held(t.Context(), "m1", tree.hash); err != nil || held.tree == "" {
+		t.Fatalf("the machine holds %+v (%v)", held, err)
+	}
+	// The run ends here, with part of a folder that no list names.
+	writeSyncTree(t, b.work, map[string]syncTestFile{"a/half.txt": {data: "half"}})
+	prepared, _ := b.prepare(t)
+	if prepared.SentFiles != 5 {
+		t.Errorf("sent %d files, want all 5", prepared.SentFiles)
+	}
+	b.job(t, "1")
+	requireFile(t, filepath.Join(b.work, "a", "in.txt"), "two\n")
+	if _, err := os.Stat(filepath.Join(b.work, "a", "half.txt")); err == nil {
+		t.Error("the cut off folder's file is still there")
+	}
+	// And that is over once it has been sent.
+	if prepared, _ := b.prepare(t); !prepared.SyncSkipped {
+		t.Errorf("sent again: %+v", prepared)
 	}
 }
 

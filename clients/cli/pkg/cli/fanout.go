@@ -69,8 +69,10 @@ func newFanoutCommand(options *globalOptions, daemon daemonPaths, commandRunner 
 			"and on Ctrl-C, unless --keep is given.\n\n" +
 			"The command runs in the folder that was sent, with SW_JOB set to the job. A command given as one argument with a " +
 			"space in it runs in a shell. Files that --collect matches are written under --out by their path below the last " +
-			"folder the pattern names in full: 'out/{n}.*' writes out/3.mp4 to <out>/3.mp4.\n\n" +
-			"--keep leaves the machines running, and costing money, for --reuse <name>. A machine used again is sent only the " +
+			"folder the pattern names in full: 'out/{n}.*' writes out/3.mp4 to <out>/3.mp4. Links are followed, but not out of " +
+			"the folder. What --collect matches is deleted before each job, unless --sync sent it.\n\n" +
+			"--keep leaves the machines running, and costing money, for --reuse <name>. Machines that were there before the run " +
+			"are then never destroyed, also not after a failure. A machine used again is sent only the " +
 			"files that changed, and runs --setup again only when the command or a file did.",
 		Example: "  sw fanout --machines 16 --provider boat --sync . --setup 'npm ci' --jobs 0-33 \\\n" +
 			"    --collect 'out/{n}.*' --out frames -- node render.js --part '{n}'\n" +
@@ -319,6 +321,10 @@ func runFanout(cmd *cobra.Command, options *globalOptions, daemon daemonPaths, c
 	}
 	_, _ = fmt.Fprintf(progress, "%s on %s of %s, named %s-…\n", counted(len(jobs), "job"), counted(len(f.names), "machine"), instance, f.prefix)
 	access.transfers = make(chan struct{}, fanoutTransfers)
+	existing := map[string]bool{}
+	for name := range f.reused {
+		existing[name] = true
+	}
 	fleet := &fanoutFleet{
 		access: access, localHost: localHostName(options.config), instance: instance, workdir: f.workdir,
 		existing: f.reused, setup: f.setup, setupLimit: f.setupTimeout.seconds(), jobLimit: f.timeout.seconds(),
@@ -334,7 +340,7 @@ func runFanout(cmd *cobra.Command, options *globalOptions, daemon daemonPaths, c
 	}
 	go tree.archiveFor("")
 	summary, runErr := fanout.Run(ctx, fleet, fanout.Config{
-		Jobs: jobs, Machines: f.names, Spare: f.spare, Retries: f.retries, NoCopies: f.noCopies, Keep: f.keep,
+		Jobs: jobs, Machines: f.names, Spare: f.spare, Retries: f.retries, NoCopies: f.noCopies, Keep: f.keep, Existing: existing,
 		Report: func(e fanout.Event) { reportFanout(progress, e) },
 	})
 	record := newFanoutRecord(summary, instance, f)

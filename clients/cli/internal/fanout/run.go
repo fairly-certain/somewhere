@@ -17,6 +17,9 @@ const (
 	leastLate = 2 * time.Second
 	// destroyTimeout bounds the clearing up of one machine after the run was cancelled.
 	destroyTimeout = 3 * time.Minute
+	// maxUncollected is how many jobs one machine may have under way: one that runs, one whose
+	// files come over and one that waits for that. More would only fill the machine's disk.
+	maxUncollected = 3
 )
 
 // Fleet is the machines a run works on.
@@ -56,12 +59,16 @@ type Result struct {
 	// Run is how long the command took on the machine, Collect the time to bring its files over.
 	Run, Collect time.Duration
 	// Fetch brings the files over when they did not come with the answer. The machine takes its
-	// next job meanwhile. It returns the Result with the files in it.
+	// next job meanwhile. It returns the Result with the files in it. It is called once for each
+	// good Result that has it, with a cancelled ctx when the files are no longer wanted, so that
+	// the Fleet can let go of them.
 	Fetch func(ctx context.Context) (Result, error)
 	// Files and Bytes are what was collected, and Dir holds it until Keep or Discard.
 	Files int
 	Bytes int64
 	Dir   string
+	// Skipped counts the files left out because a link to them leads out of the work folder.
+	Skipped int
 }
 
 // OK reports whether the job's command did what it was asked.
@@ -88,6 +95,9 @@ type Config struct {
 	NoCopies bool
 	// Keep leaves the machines that are ready running at the end.
 	Keep bool
+	// Existing are the machines that were there before the run. With Keep none of them is
+	// destroyed, whatever happens: they are the user's.
+	Existing map[string]bool
 	// Report is called for each event, one at a time.
 	Report func(Event)
 }
@@ -129,7 +139,8 @@ type JobReport struct {
 
 // MachineReport is what one machine did.
 type MachineReport struct {
-	Machine   string
+	Machine string
+	// Jobs counts the jobs whose files came from this machine.
 	Jobs      int
 	Start     time.Duration
 	Prepared  Prepared
@@ -156,7 +167,7 @@ func (s Summary) OK() bool {
 }
 
 type attempt struct {
-	machine string
+	on      *MachineReport
 	started time.Time
 	cancel  context.CancelFunc
 	second  bool
@@ -177,7 +188,10 @@ type job struct {
 type run struct {
 	cfg   Config
 	fleet Fleet
+	began time.Time
+	order []*job // as they were asked for
 
+	// mu guards everything below down to stop, and what the job and machine reports hold.
 	mu sync.Mutex
 	// changed is closed and replaced whenever something a waiting machine looks at changes.
 	changed   chan struct{}
@@ -203,22 +217,20 @@ type run struct {
 
 // Run does the jobs and returns how each ended. The error is a cancelled ctx or a fault on
 // this host; jobs that failed are only in the Summary. By the time it returns, every machine
-// that was started is destroyed, or named in the Summary as one that could not be.
+// that was started is destroyed, or named in the Summary as kept or one that could not be.
 func Run(ctx context.Context, fleet Fleet, cfg Config) (Summary, error) {
-	began := time.Now()
 	work, stop := context.WithCancel(ctx)
 	defer stop()
 	r := &run{
-		cfg: cfg, fleet: fleet, changed: make(chan struct{}), jobs: map[string]*job{},
+		cfg: cfg, fleet: fleet, began: time.Now(), changed: make(chan struct{}), jobs: map[string]*job{},
 		open: len(cfg.Jobs), live: map[string]bool{}, stop: stop,
 	}
-	order := make([]*job, 0, len(cfg.Jobs))
 	for _, name := range cfg.Jobs {
 		j := &job{report: JobReport{Job: name}, tried: map[string]bool{}}
 		r.jobs[name] = j
-		order = append(order, j)
+		r.order = append(r.order, j)
 	}
-	r.pending = slices.Clone(order)
+	r.pending = slices.Clone(r.order)
 	names := cfg.Machines[:min(len(cfg.Machines), len(cfg.Jobs))]
 	r.spares = len(names)
 	r.mu.Lock()
@@ -229,17 +241,25 @@ func Run(ctx context.Context, fleet Fleet, cfg Config) (Summary, error) {
 	r.workers.Wait()
 
 	r.clear()
-	summary := Summary{Copies: r.copies, CopiesWon: r.copiesWon, Worked: r.workedAt.Sub(began), Elapsed: time.Since(began)}
-	for _, j := range order {
-		if !j.ended && j.report.Err == nil {
-			j.report.Err = cmpErr(r.fatal, ctx.Err(), errNoMachines)
+	return r.summary(ctx), cmpErr(r.fatal, ctx.Err())
+}
+
+// summary is the run as it stands.
+func (r *run) summary(ctx context.Context) Summary {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	summary := Summary{Copies: r.copies, CopiesWon: r.copiesWon, Worked: r.workedAt.Sub(r.began), Elapsed: time.Since(r.began)}
+	for _, j := range r.order {
+		report := j.report
+		if !j.ended && report.Err == nil {
+			report.Err = cmpErr(r.fatal, ctx.Err(), errNoMachines)
 		}
-		summary.Jobs = append(summary.Jobs, j.report)
+		summary.Jobs = append(summary.Jobs, report)
 	}
 	for _, m := range r.machines {
 		summary.Machines = append(summary.Machines, *m)
 	}
-	return summary, cmpErr(r.fatal, ctx.Err())
+	return summary
 }
 
 var errNoMachines = errors.New("no machine was left to run it")
@@ -265,7 +285,9 @@ func (r *run) report(e Event) {
 // clear notes that the jobs are over, once.
 func (r *run) clear() {
 	r.clearing.Do(func() {
+		r.mu.Lock()
 		r.workedAt = time.Now()
+		r.mu.Unlock()
 		if !r.cfg.Keep {
 			r.report(Event{Kind: EventClearing})
 		}
@@ -295,79 +317,114 @@ func (r *run) serve(ctx context.Context, m *MachineReport) (ready bool, err erro
 	if err := r.fleet.Start(ctx, m.Machine); err != nil {
 		return false, err
 	}
-	m.Start = time.Since(began)
+	started := time.Since(began)
 	prepared, err := r.fleet.Prepare(ctx, m.Machine)
-	m.Prepared = prepared
+	r.mu.Lock()
+	m.Start, m.Prepared = started, prepared
+	r.mu.Unlock()
 	if err != nil {
 		return false, err
 	}
 	r.report(Event{Kind: EventReady, Machine: m.Machine, Prepared: prepared})
 
+	// up ends with the machine, whether a job or the bringing over of its files found it out.
+	up, lose := context.WithCancelCause(ctx)
+	t := &trust{}
+	underWay := make(chan struct{}, maxUncollected)
 	// One collection at a time per machine: a second would only share its connection.
 	collecting := make(chan struct{}, 1)
 	var collections sync.WaitGroup
-	defer collections.Wait()
-	strikes := 0
+	defer func() {
+		lose(nil)
+		collections.Wait()
+	}()
+	settle := func(jobCtx context.Context, j *job, a *attempt, result Result, err error) {
+		cancelled := jobCtx.Err() != nil
+		if err != nil && ctx.Err() == nil && up.Err() != nil {
+			// The machine failed at another job and took this one with it.
+			err = context.Cause(up)
+		}
+		r.finish(ctx, j, a, result, err)
+		switch {
+		case err == nil:
+			t.restore()
+		case cancelled:
+			// The other copy won, or the run is ending: the machine did nothing wrong.
+		case t.strike() > 1 || !r.fleet.Healthy(up, m.Machine):
+			lose(err)
+		}
+	}
 	for {
-		j, a, jobCtx, ok := r.next(ctx, m.Machine)
+		select {
+		case underWay <- struct{}{}:
+		case <-up.Done():
+		}
+		j, a, jobCtx, ok := r.next(up, m)
 		if !ok {
+			if ctx.Err() == nil && up.Err() != nil {
+				return true, context.Cause(up)
+			}
 			return true, nil
 		}
 		result, err := r.fleet.Run(jobCtx, m.Machine, j.report.Job)
-		if err == nil && result.OK() && result.Fetch != nil {
-			collections.Go(func() {
-				select {
-				case collecting <- struct{}{}:
-					defer func() { <-collecting }()
-				case <-jobCtx.Done():
-					r.finish(ctx, j, a, result, jobCtx.Err())
-					return
-				}
-				began := time.Now()
-				fetched, err := result.Fetch(jobCtx)
-				fetched.Collect += time.Since(began)
-				r.finish(ctx, j, a, fetched, err)
-			})
-			m.Jobs++
+		if err != nil || !result.OK() || result.Fetch == nil {
+			settle(jobCtx, j, a, result, err)
+			<-underWay
 			continue
 		}
-		cancelled := jobCtx.Err() != nil
-		r.finish(ctx, j, a, result, err)
-		if err == nil {
-			m.Jobs++
-			strikes = 0
-			continue
-		}
-		if cancelled {
-			// The other copy won, or the run is ending: the machine did nothing wrong.
-			continue
-		}
-		strikes++
-		if strikes > 1 || !r.fleet.Healthy(ctx, m.Machine) {
-			return true, err
-		}
+		collections.Go(func() {
+			defer func() { <-underWay }()
+			select {
+			case collecting <- struct{}{}:
+				defer func() { <-collecting }()
+			case <-jobCtx.Done():
+			}
+			began := time.Now()
+			fetched, err := result.Fetch(jobCtx)
+			fetched.Collect += time.Since(began)
+			settle(jobCtx, j, a, fetched, err)
+		})
 	}
 }
 
+// trust counts a machine's failures since it last finished a job whole, files and all.
+type trust struct {
+	mu      sync.Mutex
+	strikes int
+}
+
+func (t *trust) restore() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.strikes = 0
+}
+
+func (t *trust) strike() int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.strikes++
+	return t.strikes
+}
+
 // next waits for something for the machine to do. It returns false when there is no more.
-func (r *run) next(ctx context.Context, machine string) (*job, *attempt, context.Context, bool) {
+func (r *run) next(ctx context.Context, m *MachineReport) (*job, *attempt, context.Context, bool) {
 	for {
 		r.mu.Lock()
 		if r.open == 0 || r.fatal != nil || ctx.Err() != nil {
 			r.mu.Unlock()
 			return nil, nil, nil, false
 		}
-		j, second := r.takePending(machine), false
+		j, second := r.takePending(m.Machine), false
 		var wait time.Duration
 		if j == nil && !r.cfg.NoCopies {
-			j, wait = r.slowest(machine)
+			j, wait = r.slowest(m.Machine)
 			second = j != nil
 		}
 		if j != nil {
 			jobCtx, cancel := context.WithCancel(ctx)
-			a := &attempt{machine: machine, started: time.Now(), cancel: cancel, second: second}
+			a := &attempt{on: m, started: time.Now(), cancel: cancel, second: second}
 			j.running = append(j.running, a)
-			j.tried[machine] = true
+			j.tried[m.Machine] = true
 			j.report.Attempts++
 			if second {
 				r.copies++
@@ -375,7 +432,7 @@ func (r *run) next(ctx context.Context, machine string) (*job, *attempt, context
 			}
 			r.mu.Unlock()
 			if second {
-				r.report(Event{Kind: EventCopy, Machine: machine, Job: j.report.Job})
+				r.report(Event{Kind: EventCopy, Machine: m.Machine, Job: j.report.Job})
 			}
 			return j, a, jobCtx, true
 		}
@@ -429,7 +486,7 @@ func (r *run) slowest(machine string) (*job, time.Duration) {
 	var oldest *job
 	for _, name := range r.cfg.Jobs {
 		j := r.jobs[name]
-		if j.ended || j.copied || len(j.running) != 1 || j.running[0].machine == machine {
+		if j.ended || j.copied || len(j.running) != 1 || j.running[0].on.Machine == machine {
 			continue
 		}
 		if oldest == nil || j.running[0].started.Before(oldest.running[0].started) {
@@ -470,7 +527,7 @@ func (r *run) finish(ctx context.Context, j *job, a *attempt, result Result, err
 	r.mu.Lock()
 	kind := r.record(ctx, j, a, result, err, won, keepErr)
 	event := Event{
-		Kind: kind, Machine: a.machine, Job: j.report.Job, Result: result, Err: err,
+		Kind: kind, Machine: a.on.Machine, Job: j.report.Job, Result: result, Err: err,
 		Done: len(r.cfg.Jobs) - r.open, Total: len(r.cfg.Jobs),
 	}
 	r.wake()
@@ -483,13 +540,14 @@ func (r *run) finish(ctx context.Context, j *job, a *attempt, result Result, err
 // record writes an attempt's end down and says what to report, if anything. r.mu is held.
 func (r *run) record(ctx context.Context, j *job, a *attempt, result Result, err error, won bool, keepErr error) EventKind {
 	if won {
-		j.report.Machine, j.report.Result, j.report.Err = a.machine, result, keepErr
+		j.report.Machine, j.report.Result, j.report.Err = a.on.Machine, result, keepErr
 		if keepErr != nil {
 			r.fatal = keepErr
 			r.stop()
 			return ""
 		}
 		j.report.OK = true
+		a.on.Jobs++
 		r.took = append(r.took, time.Since(a.started))
 		if a.second {
 			r.copiesWon++
@@ -500,7 +558,7 @@ func (r *run) record(ctx context.Context, j *job, a *attempt, result Result, err
 	if j.ended || r.fatal != nil || ctx.Err() != nil {
 		return ""
 	}
-	j.report.Machine, j.report.Result, j.report.Err = a.machine, result, err
+	j.report.Machine, j.report.Result, j.report.Err = a.on.Machine, result, err
 	if err != nil {
 		j.losses++
 	} else {
@@ -554,12 +612,15 @@ func (r *run) retire(ctx, work context.Context, m *MachineReport, ready bool, er
 	if work.Err() != nil {
 		r.clear()
 	}
-	if r.cfg.Keep && ready && !failed {
+	if r.cfg.Keep && (r.cfg.Existing[m.Machine] || ready && !failed) {
 		return
 	}
 	settle, cancel := context.WithTimeout(context.WithoutCancel(ctx), destroyTimeout)
 	defer cancel()
-	m.DestroyErr = r.fleet.Destroy(settle, m.Machine)
-	m.Destroyed = m.DestroyErr == nil
-	r.report(Event{Kind: EventDestroyed, Machine: m.Machine, Err: m.DestroyErr})
+	destroyErr := r.fleet.Destroy(settle, m.Machine)
+	r.mu.Lock()
+	m.DestroyErr = destroyErr
+	m.Destroyed = destroyErr == nil
+	r.mu.Unlock()
+	r.report(Event{Kind: EventDestroyed, Machine: m.Machine, Err: destroyErr})
 }

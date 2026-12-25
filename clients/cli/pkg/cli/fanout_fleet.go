@@ -65,6 +65,54 @@ type fanoutFleet struct {
 
 	mu     sync.Mutex
 	absent map[string]bool // machines the provider refused to make
+	guests map[string]*fanoutGuest
+}
+
+// fanoutGuest is what a machine was last asked to do.
+type fanoutGuest struct {
+	attempt int64
+	wanted  map[int64]bool // attempts whose archives are still to be fetched
+}
+
+// guest is the record of one machine. f.mu is held.
+func (f *fanoutFleet) guest(machine string) *fanoutGuest {
+	g, ok := f.guests[machine]
+	if !ok {
+		g = &fanoutGuest{wanted: map[int64]bool{}}
+		if f.guests == nil {
+			f.guests = map[string]*fanoutGuest{}
+		}
+		f.guests[machine] = g
+	}
+	return g
+}
+
+// attempt numbers the next call of the guest script on a machine, and lists the attempts whose
+// archives it must leave. The number is the time in microseconds, so that it goes up from one
+// run to the next, and one more than the newest known where the clock was set back.
+func (f *fanoutFleet) attempt(machine string) (number int64, wanted string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	g := f.guest(machine)
+	g.attempt = max(time.Now().UnixMicro(), g.attempt+1)
+	var list []string
+	for n := range g.wanted {
+		list = append(list, strconv.FormatInt(n, 10))
+	}
+	slices.Sort(list)
+	return g.attempt, strings.Join(list, " ")
+}
+
+// want notes whether an attempt's archive is still to be fetched. The next attempt on the
+// machine deletes those that are not.
+func (f *fanoutFleet) want(machine string, attempt int64, wanted bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if g := f.guest(machine); wanted {
+		g.wanted[attempt] = true
+	} else {
+		delete(g.wanted, attempt)
+	}
 }
 
 func (f *fanoutFleet) target(machine string) string { return f.instance + "/" + machine }
@@ -206,11 +254,21 @@ func fanoutUntilTaken(ctx context.Context, call func() error) error {
 	}
 }
 
-// fanoutCheckScript answers with what a kept machine holds: the hash of its folder and of its
-// setup, then the folder's file list unless the hash is $2. $1 is the folder under home.
+// fanoutCheckScript answers with what a kept machine holds: the newest attempt it has seen, the
+// hash of its folder and of its setup, then the folder's file list unless the hash is $2. $1 is
+// the folder under home. A folder with another hash is about to be sent changes, and is marked
+// so until they are all there. One found with that mark was cut off halfway, and nobody can
+// tell what is in it, so it goes, all but the notes of what may still run there.
 const fanoutCheckScript = `c="$HOME/$1/` + fanoutControlDir + `"
+newest=0
+for d in "$c"/run/*; do if [ "${d##*/}" -gt "$newest" ] 2>/dev/null; then newest=${d##*/}; fi; done
+if [ -f "$c/sending" ]; then
+  find "$HOME/$1" -mindepth 1 -maxdepth 1 ! -name ` + fanoutControlDir + ` -exec rm -rf {} + || exit 1
+  rm -f "$c/tree" "$c/setup" "$c/manifest"
+fi
 tree=$(cat "$c/tree" 2>/dev/null); setup=$(cat "$c/setup" 2>/dev/null)
-echo "SWF have tree=$tree setup=$setup"
+if [ "$tree" != "$2" ]; then mkdir -p "$c" && : >"$c/sending" || exit 1; fi
+echo "SWF have newest=$newest tree=$tree setup=$setup"
 if [ -n "$tree" ] && [ "$tree" != "$2" ]; then gzip -c "$c/manifest" | base64; fi`
 
 type fanoutHeld struct{ tree, setup, manifest string }
@@ -225,6 +283,12 @@ func (f *fanoutFleet) held(ctx context.Context, machine, want string) (fanoutHel
 		return fanoutHeld{}, err
 	}
 	held := fanoutHeld{tree: facts["tree"], setup: facts["setup"]}
+	if newest, err := strconv.ParseInt(facts["newest"], 10, 64); err == nil {
+		f.mu.Lock()
+		g := f.guest(machine)
+		g.attempt = max(g.attempt, newest)
+		f.mu.Unlock()
+	}
 	if strings.TrimSpace(rest) == "" {
 		return held, nil
 	}
@@ -284,7 +348,8 @@ func (f *fanoutFleet) Prepare(ctx context.Context, machine string) (fanout.Prepa
 		return prepared, nil
 	}
 	began = time.Now()
-	facts, output, err := f.script(ctx, machine, "setup", key, f.setupLimit, "", []string{"sh", "-c", f.setup})
+	attempt, wanted := f.attempt(machine)
+	facts, output, err := f.script(ctx, machine, attempt, wanted, "setup", key, f.setupLimit, "", []string{"sh", "-c", f.setup})
 	prepared.Setup = time.Since(began)
 	if err != nil {
 		return prepared, err
@@ -297,14 +362,14 @@ func (f *fanoutFleet) Prepare(ctx context.Context, machine string) (fanout.Prepa
 }
 
 // script runs the guest script, which is on the machine once the folder is.
-func (f *fanoutFleet) script(ctx context.Context, machine, mode, key string, limit int, patterns string, command []string) (map[string]string, string, error) {
+func (f *fanoutFleet) script(ctx context.Context, machine string, attempt int64, wanted, mode, key string, limit int, patterns string, command []string) (map[string]string, string, error) {
 	tree, err := f.tree()
 	if err != nil {
 		return nil, "", err
 	}
 	argv := []string{
 		"sh", "-c", `exec sh "$HOME/$0/` + fanoutControlDir + `/run.sh" "$@"`, f.workdir,
-		mode, key, tree.hash, strconv.Itoa(limit), strconv.Itoa(fanoutInlineBytes), patterns, "--",
+		mode, strconv.FormatInt(attempt, 10), key, tree.hash, strconv.Itoa(limit), strconv.Itoa(fanoutInlineBytes), wanted, patterns, "--",
 	}
 	// The script stops the command at its limit. The rest is for a guest without timeout.
 	res, err := f.exec(ctx, machine, append(argv, command...), limit+fanoutLimitGrace)
@@ -354,7 +419,8 @@ func (f *fanoutFleet) Run(ctx context.Context, machine, job string) (fanout.Resu
 	for i, pattern := range f.collect {
 		patterns[i] = fanoutShellPattern(strings.ReplaceAll(pattern, "{n}", job))
 	}
-	facts, encoded, err := f.script(ctx, machine, "job", job, f.jobLimit, strings.Join(patterns, " "), command)
+	attempt, wanted := f.attempt(machine)
+	facts, encoded, err := f.script(ctx, machine, attempt, wanted, "job", job, f.jobLimit, strings.Join(patterns, " "), command)
 	if err != nil {
 		return fanout.Result{}, err
 	}
@@ -365,6 +431,7 @@ func (f *fanoutFleet) Run(ctx context.Context, machine, job string) (fanout.Resu
 	if err := errors.Join(errStatus, errMS, errSize); err != nil {
 		return result, clierror.New("SW_FANOUT_MACHINE", machine+" gave an answer sw cannot read").WithCause(err)
 	}
+	result.Skipped, _ = strconv.Atoi(facts["outside"])
 	result.Exit, result.Run = status, time.Duration(ms)*time.Millisecond
 	switch limit := time.Duration(f.jobLimit) * time.Second; status {
 	case 124:
@@ -374,7 +441,9 @@ func (f *fanoutFleet) Run(ctx context.Context, machine, job string) (fanout.Resu
 	}
 	if size > int64(fanoutInlineBytes) {
 		result.Collect = max(0, time.Since(began)-result.Run)
+		f.want(machine, attempt, true)
 		result.Fetch = func(ctx context.Context) (fanout.Result, error) {
+			defer f.want(machine, attempt, false)
 			return f.fetch(ctx, machine, job, facts, result)
 		}
 		return result, nil
@@ -391,6 +460,9 @@ func (f *fanoutFleet) Run(ctx context.Context, machine, job string) (fanout.Resu
 // fetch copies an archive that was too large to come with the answer.
 func (f *fanoutFleet) fetch(ctx context.Context, machine, job string, facts map[string]string, result fanout.Result) (fanout.Result, error) {
 	result.Fetch = nil
+	if err := ctx.Err(); err != nil {
+		return result, err
+	}
 	local := filepath.Join(f.staging, "fetch-"+randomUploadNonce()+".tar.gz")
 	defer func() { _ = os.Remove(local) }()
 	got, err := downloadVerifiedFileViaDaemonExec(ctx, f.access, verifiedDownloadRequest{
@@ -403,6 +475,14 @@ func (f *fanoutFleet) fetch(ctx context.Context, machine, job string, facts map[
 	if got.SHA256 != facts["sha256"] {
 		return result, clierror.New("SW_FANOUT_MACHINE", fmt.Sprintf("the files of job %s from %s changed on the way", job, machine))
 	}
+	// It is whole here, so the machine needs its disk back. A call that fails leaves it to the
+	// next attempt there.
+	deleted := make(chan struct{})
+	go func() {
+		defer close(deleted)
+		_, _ = f.exec(ctx, machine, []string{"rm", "-f", facts["archive"]}, 20)
+	}()
+	defer func() { <-deleted }()
 	archive, err := os.Open(local) // #nosec G304 -- sw's own staging file
 	if err != nil {
 		return result, err
@@ -442,7 +522,7 @@ func (f *fanoutFleet) unpack(job string, archive io.Reader, result fanout.Result
 			return bad(err)
 		}
 		rel := path.Clean(header.Name)
-		if rel == fanoutControlDir+"/output" {
+		if strings.HasPrefix(rel, fanoutControlDir+"/") {
 			output, err := io.ReadAll(packed)
 			if err != nil {
 				return bad(err)
@@ -454,18 +534,25 @@ func (f *fanoutFleet) unpack(job string, archive io.Reader, result fanout.Result
 			continue
 		}
 		rel = f.outputPath(job, rel)
-		if header.Typeflag != tar.TypeReg || !validFSSyncRel(rel) {
+		if (header.Typeflag != tar.TypeReg && header.Typeflag != tar.TypeLink) || !validFSSyncRel(rel) {
 			return bad(fmt.Errorf("%q is not a plain file", header.Name))
 		}
 		if err := root.MkdirAll(path.Dir(rel), 0o755); err != nil {
 			return bad(err)
 		}
+		content := io.NopCloser(packed)
+		if header.Typeflag == tar.TypeLink {
+			// tar packs a file once, and only names it where another link leads to it as well.
+			if content, err = root.Open(f.outputPath(job, path.Clean(header.Linkname))); err != nil {
+				return bad(err)
+			}
+		}
 		file, err := root.OpenFile(rel, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, header.FileInfo().Mode().Perm()|0o600)
 		if err != nil {
 			return bad(err)
 		}
-		n, copyErr := io.Copy(file, packed) // #nosec G110 -- the user's own job made the file
-		if err := errors.Join(copyErr, file.Close()); err != nil {
+		n, copyErr := io.Copy(file, content) // #nosec G110 -- the user's own job made the file
+		if err := errors.Join(copyErr, file.Close(), content.Close()); err != nil {
 			return bad(err)
 		}
 		result.Files++
@@ -473,6 +560,9 @@ func (f *fanoutFleet) unpack(job string, archive io.Reader, result fanout.Result
 	}
 	if result.Exit == 0 && len(f.collect) > 0 && result.Files == 0 {
 		result.Reason = "it exited with 0 and left no file that --collect matches"
+		if result.Skipped > 0 {
+			result.Reason = "it exited with 0, and what --collect matches are links that lead out of the folder"
+		}
 	}
 	return result, nil
 }

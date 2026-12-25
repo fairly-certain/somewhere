@@ -50,7 +50,9 @@ type fanoutJobRecord struct {
 	CollectMS int64  `json:"collect_ms"`
 	Files     int    `json:"files"`
 	Bytes     int64  `json:"bytes"`
-	Error     string `json:"error,omitempty"`
+	// SkippedLinks counts files left out because a link to them leads out of the folder.
+	SkippedLinks int    `json:"skipped_links,omitempty"`
+	Error        string `json:"error,omitempty"`
 	// Output is the end of what a failed job printed.
 	Output string `json:"output,omitempty"`
 }
@@ -82,7 +84,7 @@ func newFanoutRecord(s fanout.Summary, instance string, f fanoutFlags) fanoutRec
 		}
 		if j.OK {
 			r.Done++
-			job.Files, job.Bytes = j.Result.Files, j.Result.Bytes
+			job.Files, job.Bytes, job.SkippedLinks = j.Result.Files, j.Result.Bytes, j.Result.Skipped
 		} else {
 			job.Error, job.Output = fanoutWhy(j.Result, j.Err), lastLines(j.Result.Output, 20)
 		}
@@ -172,6 +174,9 @@ func reportFanout(w io.Writer, e fanout.Event) {
 		files := ""
 		if e.Result.Files > 0 {
 			files = fmt.Sprintf(", %s, %s", counted(e.Result.Files, "file"), fanoutSize(e.Result.Bytes))
+		}
+		if e.Result.Skipped > 0 {
+			files += fmt.Sprintf(", %s leading out of the folder left out", counted(e.Result.Skipped, "link"))
 		}
 		_, _ = fmt.Fprintf(w, "[%d/%d] job %s done in %s on %s%s\n", e.Done, e.Total, e.Job, fanoutTook(e.Result.Run+e.Result.Collect), e.Machine, files)
 	case fanout.EventRetry:

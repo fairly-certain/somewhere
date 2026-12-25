@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -24,7 +25,7 @@ type fakeFleet struct {
 	dropped  int
 	start    func(machine string) error
 	startFor time.Duration
-	prepare  func(machine string) error
+	prepare  func(ctx context.Context, machine string) error
 	run      func(ctx context.Context, machine, job string) (Result, error)
 	unwell   map[string]bool
 	keep     func(job string) error
@@ -60,9 +61,9 @@ func (f *fakeFleet) Start(ctx context.Context, machine string) error {
 	return nil
 }
 
-func (f *fakeFleet) Prepare(_ context.Context, machine string) (Prepared, error) {
+func (f *fakeFleet) Prepare(ctx context.Context, machine string) (Prepared, error) {
 	if f.prepare != nil {
-		return Prepared{}, f.prepare(machine)
+		return Prepared{}, f.prepare(ctx, machine)
 	}
 	return Prepared{Sync: time.Second}, nil
 }
@@ -453,7 +454,7 @@ func TestCancelStopsTheJobsAndDestroysEverything(t *testing.T) {
 func TestASetupThatFailsIsNotReplaced(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f := newFakeFleet()
-		f.prepare = func(string) error { return Final(errors.New("setup exited with 1")) }
+		f.prepare = func(context.Context, string) error { return Final(errors.New("setup exited with 1")) }
 		s, err := Run(t.Context(), f, Config{Jobs: jobNames(9), Machines: machineNames(3), Spare: spares()})
 		if err != nil || s.OK() || len(f.started) != 3 || len(f.up) != 0 {
 			t.Fatalf("run: %v, started %v, up %v", err, f.started, f.up)
@@ -533,4 +534,134 @@ func TestCollectionDoesNotHoldUpTheNextJob(t *testing.T) {
 		}
 		requireAllKeptOnce(t, f, jobs)
 	})
+}
+
+// A machine whose files never arrive is lost like one whose jobs fail, though every command on
+// it succeeds. Only jobs whose files came count for a machine.
+func TestAMachineWhoseFilesNeverArriveIsLost(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFakeFleet()
+		f.run = func(ctx context.Context, machine, _ string) (Result, error) {
+			return Result{Fetch: func(ctx context.Context) (Result, error) {
+				if machine == "m1" {
+					return Result{}, errBroken
+				}
+				return Result{Files: 1}, pause(ctx, time.Second)
+			}}, pause(ctx, time.Second)
+		}
+		jobs := jobNames(12)
+		s, err := Run(t.Context(), f, Config{Jobs: jobs, Machines: machineNames(2), NoCopies: true})
+		if err != nil || !s.OK() {
+			t.Fatalf("run: %v %+v", err, s)
+		}
+		requireAllKeptOnce(t, f, jobs)
+		if bad, good := s.Machines[0], s.Machines[1]; !errors.Is(bad.Err, errBroken) || bad.Jobs != 0 || good.Err != nil || good.Jobs != 12 {
+			t.Errorf("machines: %+v", s.Machines)
+		}
+		onBad := 0
+		for _, r := range f.ran {
+			if strings.HasPrefix(r, "m1 ") {
+				onBad++
+			}
+		}
+		if onBad > 3 {
+			t.Errorf("the broken machine was given %d jobs", onBad)
+		}
+	})
+}
+
+// Files that come over slower than the jobs make them must not pile up on the machine's disk.
+func TestUncollectedFilesAreBounded(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFakeFleet()
+		var mu sync.Mutex
+		onDisk, most := 0, 0
+		f.run = func(ctx context.Context, _, _ string) (Result, error) {
+			mu.Lock()
+			onDisk++
+			most = max(most, onDisk)
+			mu.Unlock()
+			return Result{Fetch: func(ctx context.Context) (Result, error) {
+				err := pause(ctx, 10*time.Second)
+				mu.Lock()
+				onDisk--
+				mu.Unlock()
+				return Result{Files: 1}, err
+			}}, pause(ctx, time.Second)
+		}
+		s, err := Run(t.Context(), f, Config{Jobs: jobNames(20), Machines: machineNames(1), NoCopies: true})
+		if err != nil || !s.OK() || most > 3 {
+			t.Fatalf("run: %v, %d jobs' files on the machine at once", err, most)
+		}
+	})
+}
+
+// The Fleet keeps a job's archive until Fetch is called, so that is called for a copy that lost
+// while its files waited their turn too.
+func TestFilesOfALostCopyAreLetGo(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFakeFleet()
+		var mu sync.Mutex
+		fetched := map[string]int{}
+		f.run = func(ctx context.Context, machine, job string) (Result, error) {
+			result := Result{Fetch: func(ctx context.Context) (Result, error) {
+				mu.Lock()
+				fetched[machine+" "+job]++
+				mu.Unlock()
+				if machine == "m1" {
+					// Too slow to stop, so that the ones behind it still wait when they have lost.
+					_ = pause(context.WithoutCancel(ctx), 30*time.Second)
+				}
+				return Result{}, ctx.Err()
+			}}
+			return result, pause(ctx, time.Second)
+		}
+		s, err := Run(t.Context(), f, Config{Jobs: jobNames(8), Machines: machineNames(2)})
+		if err != nil || !s.OK() {
+			t.Fatalf("run: %v %+v", err, s)
+		}
+		for _, r := range f.ran {
+			if fetched[r] != 1 {
+				t.Errorf("%s: files asked for %d times, want once", r, fetched[r])
+			}
+		}
+	})
+}
+
+// With Keep, a machine from before the run is the user's and stays, whatever goes wrong. One the
+// run made goes when it is of no use.
+func TestKeepNeverDestroysAMachineFromBefore(t *testing.T) {
+	for name, tc := range map[string]struct {
+		setUp func(f *fakeFleet, cancel func())
+	}{
+		"setup fails": {func(f *fakeFleet, _ func()) {
+			f.prepare = func(context.Context, string) error { return Final(errors.New("setup exited with 1")) }
+		}},
+		"a start fails": {func(f *fakeFleet, _ func()) { f.start = func(string) error { return errBroken } }},
+		"every job fails": {func(f *fakeFleet, _ func()) {
+			f.unwell = map[string]bool{"m1": true, "m2": true}
+			f.run = func(context.Context, string, string) (Result, error) { return Result{}, errBroken }
+		}},
+		"cancelled while the folder is sent": {func(f *fakeFleet, cancel func()) {
+			f.prepare = func(ctx context.Context, _ string) error {
+				cancel()
+				return pause(ctx, time.Hour)
+			}
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				for _, keep := range []bool{true, false} {
+					f := newFakeFleet()
+					ctx, cancel := context.WithCancel(t.Context())
+					tc.setUp(f, cancel)
+					s, _ := Run(ctx, f, Config{Jobs: jobNames(4), Machines: machineNames(2), Keep: keep, Existing: map[string]bool{"m1": true}})
+					cancel()
+					if f.up["m1"] != keep || f.up["m2"] || s.Machines[0].Destroyed == keep {
+						t.Errorf("keep=%v: still up %v, reported %+v", keep, f.up, s.Machines)
+					}
+				}
+			})
+		})
+	}
 }

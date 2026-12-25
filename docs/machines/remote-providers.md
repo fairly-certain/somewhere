@@ -141,17 +141,23 @@ sw fanout --machines 16 --provider boat --sync . --setup 'npm ci' \
   exit status is not zero when any job never succeeded, and each such job is named with the end
   of what it printed.
 - **Slow jobs.** Once machines are idle, a job that is a quarter, and at least 2 seconds, over the
-  usual time gets a second copy. The first to finish is kept and the other is stopped. Pass
+  usual time gets a second copy. The first to finish is kept and the other is stopped, at the
+  latest when its machine is given another job. Pass
   `--no-copies` when a job must not run twice, for example because it writes to a service.
 - **Results.** Files are written under `--out` by their path below the last folder the pattern
   names in full, so `out/{n}.*` gives `frames/3.mp4`. No file of a job appears there until all of
-  them have arrived and match their checksum. `--logs` keeps what each job printed.
+  them have arrived and match their checksum. `--logs` keeps what each job printed. Before each
+  job, whatever `--collect` matches on the machine is deleted unless `--sync` sent it, so that an
+  earlier job's files are never taken for this one's. Links are followed inside the folder only:
+  a job that left one leading out says how many were left out.
 - **Cost.** A provider that bills for each machine needs `--allow-payg`. The machines are destroyed
   at the end, after an error and on Ctrl-C. One that could not be is named, and the command fails.
 
 While a job is being worked on, run it with `--reuse`. The first run makes the machines and
 `--keep` leaves them up. The next sends only the files that changed, and runs the setup command
-again only when it or a file did. Leave `--keep` out of the last run, and the machines go:
+again only when it or a file did. With `--keep`, machines from before the run are never destroyed,
+also not when the setup command fails or on Ctrl-C. Leave `--keep` out of the last run, and the
+machines go:
 
 ```bash
 sw fanout --reuse film --keep --machines 8 --sync . --setup 'npm ci' --jobs 0-33 \
