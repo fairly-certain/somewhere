@@ -204,15 +204,8 @@ func startDaemon(ctx context.Context, cfg serveConfig, stdout, stderr io.Writer)
 	if err := os.MkdirAll(cfg.stateDir, 0o700); err != nil {
 		return fmt.Errorf("create state dir %q: %w", cfg.stateDir, err)
 	}
-	runDirMode := os.FileMode(0o700)
-	if cfg.rootMode {
-		runDirMode = 0o755
-	}
-	if err := os.MkdirAll(cfg.runDir, runDirMode); err != nil {
-		return fmt.Errorf("create run dir %q: %w", cfg.runDir, err)
-	}
-	if err := os.Chmod(cfg.runDir, runDirMode); err != nil {
-		return fmt.Errorf("chmod run dir %q: %w", cfg.runDir, err)
+	if err := helper.PrepareRunDir(cfg.runDir, cfg.rootMode); err != nil {
+		return err
 	}
 
 	bridge := &netapi.EventBridge{}

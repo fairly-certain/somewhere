@@ -83,7 +83,7 @@ require (
 
 require (
 	github.com/creack/pty v1.1.24
-	github.com/fairly-certain/somewhere-net v0.1.18
+	github.com/fairly-certain/somewhere-net v0.1.19
 	github.com/fairly-certain/somewhere/clients/cli v0.0.0
 	github.com/godbus/dbus/v5 v5.2.2
 	github.com/jsimonetti/rtnetlink v1.4.2
