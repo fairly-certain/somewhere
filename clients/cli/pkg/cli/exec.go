@@ -25,7 +25,7 @@ func newExecCommand(options *globalOptions, daemon daemonPaths) *cobra.Command {
 			"Use --repo to select a manifest repository, --cwd for a guest path, --script to stream a local script file without quoting or size limits, " +
 			"or -t/--tty to attach an interactive terminal over /v1/terminal/{operation}. " +
 			"Supports -o json for structured output, --tail/--log-file/--max-bytes for bounded output, and -q/--quiet to suppress the stderr status banner when scripting. " +
-			"Piped input is read to its end and passed to the command. Input that sends nothing and stays open for 2 seconds counts as none, so a parent program's idle pipe never holds the command up; --stdin wait waits for slow input and --stdin none ignores it. " +
+			"Piped input is read to its end and passed to the command. A pipe is waited for however slow it is, and sw says so on stderr after 2 seconds without input. A socket that a parent program left open and that sends nothing for 2 seconds counts as none. Run with --stdin none when the command takes no input. " +
 			"When starting a background daemon inside a guest, redirect stdio (</dev/null >/tmp/app.log 2>&1 &) so exec returns immediately. " +
 			"Never wakes a stopped machine; start it first with sw machine start (or wake).",
 		Args: cobra.MinimumNArgs(1),
@@ -72,12 +72,14 @@ func newExecCommand(options *globalOptions, daemon daemonPaths) *cobra.Command {
 				}
 			}
 
-			prepared, err := prepareExecInput(rawArgv, dir, scriptPath, cleanEnv, interactive, cmd.InOrStdin(), stdinMode)
+			prepared, err := prepareExecInput(cmd.Context(), rawArgv, dir, scriptPath, cleanEnv, interactive, cmd.InOrStdin(), stdinMode, func() {
+				_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "sw: the command has not started: still waiting for standard input to send something or close, after %s (--stdin none starts it without input)\n", execStdinFirstByteWait)
+			})
 			if err != nil {
 				return err
 			}
 			if prepared.Unclaimed != nil && !options.quiet && options.format != "quiet" {
-				_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "sw: no input after %s; starting the command without any (--stdin wait waits for it, --stdin none skips this wait)\n", execStdinFirstByteWait)
+				_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "sw: standard input is a socket that sent nothing for %s; starting the command without input (--stdin wait waits for it, --stdin none skips this wait)\n", execStdinFirstByteWait)
 			}
 			argv := prepared.Argv
 			if strings.HasPrefix(resolvedCwd, "/") {
@@ -217,7 +219,7 @@ func newExecCommand(options *globalOptions, daemon daemonPaths) *cobra.Command {
 	command.Flags().BoolVarP(&interactive, "tty", "t", false, "Allocate an interactive PTY and attach over /v1/terminal/{operation}")
 	command.Flags().BoolVar(&cleanEnv, "clean-env", false, "Run with a minimal POSIX PATH instead of guest dev toolchains")
 	command.Flags().StringVar(&scriptPath, "script", "", "Stream a local script file into the guest without shell quoting or 4 KiB limits")
-	command.Flags().StringVar(&stdinMode, "stdin", execStdinAuto, "Piped input: auto (none if nothing arrives in 2 seconds), wait (read to its end, however slow) or none (ignore it)")
+	command.Flags().StringVar(&stdinMode, "stdin", execStdinAuto, "Piped input: auto (read to its end, except a socket silent for 2 seconds), wait (read to its end, whatever it is) or none (ignore it)")
 	command.Flags().IntVar(&tailLines, "tail", 0, "Emit only the last N lines of stdout/stderr")
 	command.Flags().StringVar(&logFile, "log-file", "", "Write full stdout/stderr to this host file path")
 	command.Flags().IntVar(&maxBytes, "max-bytes", 0, "Spill output exceeding N bytes to a host log file and emit only the tail")

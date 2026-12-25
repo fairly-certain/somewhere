@@ -2,10 +2,12 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"os"
+	"syscall"
 	"time"
 
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/clierror"
@@ -19,10 +21,14 @@ const (
 	execStdinNone = "none"
 )
 
-// execStdinFirstByteWait is how long --stdin auto gives a pipe or socket to send its first
-// byte or close. A program that starts sw often leaves its own idle pipe or socket as stdin,
-// and that never ends.
+// execStdinFirstByteWait is how long --stdin auto gives an input to send its first byte or
+// close. A program that starts sw often leaves its own idle socket as stdin, and that never
+// ends, so after this the command starts without one. A pipe may have a slow writer whose
+// input the command needs, so after this sw says what it waits for and waits on.
 const execStdinFirstByteWait = 2 * time.Second
+
+// execStdinLateGrace lets input that reached a socket as the command ended be seen.
+const execStdinLateGrace = 50 * time.Millisecond
 
 // execStdinTimer fires once execStdinFirstByteWait is over. Tests fire it themselves.
 var execStdinTimer = func() <-chan time.Time { return time.After(execStdinFirstByteWait) }
@@ -60,7 +66,7 @@ func (u *unclaimedStdin) arrived() bool {
 	select {
 	case got := <-u.first:
 		return len(got.data) > 0
-	default:
+	case <-time.After(execStdinLateGrace):
 		return false
 	}
 }
@@ -71,43 +77,77 @@ func errLateExecStdin() error {
 }
 
 // readExecStdin reads a piped command's standard input whole. It has to end first, because
-// remote providers take the input with the command. A terminal is never read. In auto mode,
-// an input that sends no byte and does not close within execStdinFirstByteWait counts as
-// none and comes back as unclaimed; once a byte arrives the rest is read to its end.
-func readExecStdin(stdin io.Reader, mode string) ([]byte, *unclaimedStdin, error) {
+// remote providers take the input with the command. A command must never start with input
+// silently missing, so in auto mode only an input that is certain to hold none is skipped: a
+// terminal, a closed descriptor, or a socket that sends no byte and does not close within
+// execStdinFirstByteWait, which comes back as unclaimed. Anything else is waited for, and
+// waiting is told once when that time is over. Once a byte arrives the rest is read to its end.
+func readExecStdin(ctx context.Context, stdin io.Reader, mode string, waiting func()) ([]byte, *unclaimedStdin, error) {
 	if stdin == nil || mode == execStdinNone {
 		return nil, nil, nil
 	}
-	if file, ok := stdin.(*os.File); ok && term.IsTerminal(int(file.Fd())) {
-		return nil, nil, nil
+	socket := false
+	if file, ok := stdin.(*os.File); ok {
+		if term.IsTerminal(int(file.Fd())) {
+			return nil, nil, nil
+		}
+		info, err := file.Stat()
+		if errors.Is(err, os.ErrClosed) || errors.Is(err, syscall.EBADF) {
+			return nil, nil, nil
+		}
+		socket = err == nil && info.Mode()&os.ModeSocket != 0
 	}
-	if mode == execStdinWait {
-		data, err := io.ReadAll(stdin)
-		return data, nil, err
-	}
-	first := make(chan stdinRead, 1)
+	// The reads run apart from this function, so that Ctrl-C ends a wait on an idle input.
+	first, whole := make(chan stdinRead, 1), make(chan stdinRead, 1)
+	more := make(chan struct{})
 	go func() {
 		buf := make([]byte, 32<<10)
-		for {
-			n, err := stdin.Read(buf)
-			if n > 0 || err != nil {
-				first <- stdinRead{data: buf[:n], err: err}
-				return
-			}
+		var n int
+		var err error
+		for n == 0 && err == nil {
+			n, err = stdin.Read(buf)
 		}
+		first <- stdinRead{data: buf[:n], err: err}
+		select {
+		case <-more:
+		case <-ctx.Done():
+			return
+		}
+		data := buf[:n]
+		if err == nil {
+			data, err = io.ReadAll(io.MultiReader(bytes.NewReader(data), stdin))
+		}
+		if errors.Is(err, io.EOF) {
+			err = nil
+		}
+		whole <- stdinRead{data: data, err: err}
 	}()
-	var got stdinRead
+	cancelled := func() error {
+		return clierror.New("SW_OPERATION_CANCELLED", "stopped waiting for standard input; the command was not started").WithExitCode(exitOperationCancelled)
+	}
+	var grace <-chan time.Time
+	if mode == execStdinAuto {
+		grace = execStdinTimer()
+	}
+	for arrived := false; !arrived; {
+		select {
+		case <-first:
+			arrived = true
+		case <-ctx.Done():
+			return nil, nil, cancelled()
+		case <-grace:
+			if socket {
+				return nil, &unclaimedStdin{first: first}, nil
+			}
+			grace = nil
+			waiting()
+		}
+	}
+	close(more)
 	select {
-	case got = <-first:
-	case <-execStdinTimer():
-		return nil, &unclaimedStdin{first: first}, nil
+	case got := <-whole:
+		return got.data, nil, got.err
+	case <-ctx.Done():
+		return nil, nil, cancelled()
 	}
-	if errors.Is(got.err, io.EOF) {
-		return got.data, nil, nil
-	}
-	if got.err != nil {
-		return nil, nil, got.err
-	}
-	data, err := io.ReadAll(io.MultiReader(bytes.NewReader(got.data), stdin))
-	return data, nil, err
 }

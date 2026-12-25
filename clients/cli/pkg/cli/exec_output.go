@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -69,8 +70,8 @@ type preparedExecInput struct {
 	BatchStdin  string
 	StreamStdin io.Reader
 	UseStream   bool
-	// Unclaimed is set when the command starts without standard input because none arrived
-	// in time.
+	// Unclaimed is set when the command starts without standard input because a socket sent
+	// none in time.
 	Unclaimed *unclaimedStdin
 }
 
@@ -174,7 +175,7 @@ func rewriteOversizedArgv(argv []string) ([]string, string) {
 
 // prepareExecInput handles --script, --clean-env, stdin piping, and oversized argv/stdin
 // transport so callers never hit SW_ENTRY_TOO_LARGE.
-func prepareExecInput(argv []string, dir, scriptPath string, cleanEnv, interactive bool, stdin io.Reader, stdinMode string) (preparedExecInput, error) {
+func prepareExecInput(ctx context.Context, argv []string, dir, scriptPath string, cleanEnv, interactive bool, stdin io.Reader, stdinMode string, waiting func()) (preparedExecInput, error) {
 	out := preparedExecInput{
 		Argv: append([]string(nil), argv...),
 	}
@@ -205,7 +206,7 @@ func prepareExecInput(argv []string, dir, scriptPath string, cleanEnv, interacti
 		return out, nil
 	}
 
-	stdinBytes, unclaimed, err := readExecStdin(stdin, stdinMode)
+	stdinBytes, unclaimed, err := readExecStdin(ctx, stdin, stdinMode, waiting)
 	if err != nil {
 		return out, err
 	}

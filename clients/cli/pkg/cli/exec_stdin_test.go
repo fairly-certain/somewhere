@@ -2,11 +2,13 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"io"
 	"os"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -47,6 +49,18 @@ func stdinPipe(t *testing.T) (*os.File, *os.File) {
 	return read, write
 }
 
+// stdinSocket is a socket as standard input and its other end.
+func stdinSocket(t *testing.T) (*os.File, *os.File) {
+	t.Helper()
+	pair, err := syscall.Socketpair(syscall.AF_UNIX, syscall.SOCK_STREAM, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ours, theirs := os.NewFile(uintptr(pair[0]), "stdin"), os.NewFile(uintptr(pair[1]), "peer")
+	t.Cleanup(func() { _ = theirs.Close(); _ = ours.Close() })
+	return ours, theirs
+}
+
 func runExecWithStdin(t *testing.T, f *execFakeDaemon, stdin io.Reader, args ...string) (string, string, error) {
 	t.Helper()
 	type result struct {
@@ -78,17 +92,90 @@ func echoStdin(args map[string]any) (int, string, string, *contract.ErrorDetail)
 	return 0, "got:" + in, "", nil
 }
 
-func TestExecStartsWhenInheritedStdinNeverSendsOrCloses(t *testing.T) {
+func TestExecStartsWhenAnInheritedSocketNeverSendsOrCloses(t *testing.T) {
 	fireExecStdinTimer(t)()
 	f := startExecFakeDaemon(t)
 	f.execHandler = echoStdin
-	idle, _ := stdinPipe(t)
+	idle, _ := stdinSocket(t)
 	stdout, stderr, err := runExecWithStdin(t, f, idle, "exec", "9054", "--", "cat")
 	if err != nil || stdout != "got:" {
 		t.Fatalf("stdout=%q err=%v", stdout, err)
 	}
 	if !strings.Contains(stderr, "--stdin wait") {
 		t.Fatalf("the note must name the way to wait for input, got %q", stderr)
+	}
+}
+
+// stderrWatch closes said once the text has been written to it.
+type stderrWatch struct {
+	mu   sync.Mutex
+	text bytes.Buffer
+	want string
+	said chan struct{}
+}
+
+func (w *stderrWatch) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	before := strings.Contains(w.text.String(), w.want)
+	n, err := w.text.Write(p)
+	if !before && strings.Contains(w.text.String(), w.want) {
+		close(w.said)
+	}
+	return n, err
+}
+
+// A command must not start on a pipe whose writer is only slow: it would run with no input and
+// could empty a file. sw says once that it waits, also under --quiet, since it looks stuck.
+func TestExecWaitsForASlowPipeAndSaysSoOnce(t *testing.T) {
+	fireExecStdinTimer(t)()
+	f := startExecFakeDaemon(t)
+	f.execHandler = echoStdin
+	slow, write := stdinPipe(t)
+	stderr := &stderrWatch{want: "still waiting for standard input", said: make(chan struct{})}
+	var stdout bytes.Buffer
+	root := NewRootCommand(Dependencies{
+		In: slow, Out: &stdout, ErrOut: stderr, DaemonSocket: f.socket, IntentDir: f.intents,
+		ResolveConfig: func(config.Options) (config.Resolved, error) { return config.Resolved{}, nil },
+	})
+	root.SetArgs([]string{"-q", "exec", "9054", "--", "cat"})
+	done := make(chan error, 1)
+	go func() { done <- root.Execute() }()
+	select {
+	case <-stderr.said:
+	case err := <-done:
+		t.Fatalf("the command ran before its input came: stdout=%q err=%v", stdout.String(), err)
+	case <-time.After(20 * time.Second):
+		t.Fatal("sw did not say what it waits for")
+	}
+	if _, err := write.WriteString("DATA"); err != nil {
+		t.Fatal(err)
+	}
+	_ = write.Close()
+	if err := <-done; err != nil || stdout.String() != "got:DATA" {
+		t.Fatalf("stdout=%q err=%v", stdout.String(), err)
+	}
+	if said := stderr.text.String(); strings.Count(said, "waiting") != 1 || !strings.Contains(said, "--stdin none") {
+		t.Fatalf("stderr=%q", said)
+	}
+}
+
+func TestExecWaitForInputEndsWhenCancelled(t *testing.T) {
+	idle, _ := stdinPipe(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	fireExecStdinTimer(t)()
+	_, _, err := readExecStdin(ctx, idle, execStdinAuto, cancel)
+	if cliErrorCode(err) != "SW_OPERATION_CANCELLED" || clierror.ExitCode(err) != exitOperationCancelled {
+		t.Fatalf("err=%v", err)
+	}
+}
+
+func TestExecTakesAClosedStdinAsNone(t *testing.T) {
+	closed, _ := stdinPipe(t)
+	_ = closed.Close()
+	data, unclaimed, err := readExecStdin(t.Context(), closed, execStdinAuto, func() {})
+	if len(data) != 0 || unclaimed != nil || err != nil {
+		t.Fatalf("data=%q unclaimed=%v err=%v", data, unclaimed, err)
 	}
 }
 
@@ -131,19 +218,15 @@ func TestExecStdinWaitReadsInputHoweverSlow(t *testing.T) {
 	}
 }
 
-// A slow writer must never have its input dropped behind an exit status of 0.
-func TestExecFailsWhenInputArrivesAfterTheCommandStartedWithoutIt(t *testing.T) {
+// A socket's slow writer must never have its input dropped behind an exit status of 0.
+func TestExecFailsWhenASocketSendsAfterTheCommandStartedWithoutIt(t *testing.T) {
 	fireExecStdinTimer(t)()
 	f := startExecFakeDaemon(t)
-	commandRuns, taken := make(chan struct{}), make(chan struct{})
-	input := &readSteps{steps: []func() string{func() string {
-		<-commandRuns
-		defer close(taken)
-		return "late"
-	}}}
+	input, peer := stdinSocket(t)
 	f.execHandler = func(args map[string]any) (int, string, string, *contract.ErrorDetail) {
-		close(commandRuns)
-		<-taken
+		if _, err := peer.WriteString("late"); err != nil {
+			t.Error(err)
+		}
 		return echoStdin(args)
 	}
 	stdout, _, err := runExecWithStdin(t, f, input, "exec", "9054", "--", "cat")
