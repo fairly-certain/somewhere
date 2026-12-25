@@ -147,6 +147,14 @@ const DELETE_CONFLICT_RETRIES = 2;
 function deleteRetryKey(key: string, retry: number): string {
   return `${key}-retry-${retry}`;
 }
+/**
+ * The idempotency key of a command sent again to the sandbox a new listing named, after a 404
+ * for the listed one. A new key, because boat.dev answers a repeated key with the refusal it
+ * recorded for it.
+ */
+function relistedRunKey(key: string): string {
+  return `${key}-relisted`;
+}
 /** Conflicts boat.dev names on a delete; neither is ever sent again. */
 const NAMED_DELETE_CONFLICTS: readonly string[] = ["generation_changed", "sandbox_running"];
 
@@ -169,7 +177,7 @@ export const BOAT_MAX_CONCURRENT_EXEC_PER_SANDBOX = 8;
 /**
  * Longest a run trusts the last listing for a machine's sandbox id, which saves one request of
  * the two a short command costs. Boat never gives an id to a second sandbox, so an entry that
- * has gone stale gets a 404 or a 409 and nothing runs.
+ * has gone stale gets a 404 or a 409 and nothing runs. After a 404 the run lists once more.
  */
 const RECENT_LISTING_MS = 10_000;
 const SAVED_SNAPSHOT_POLL_MS = 2_000;
@@ -697,6 +705,14 @@ class BoatInstance implements ComputeInstance {
       result = next;
     }
     return result;
+  }
+
+  /** The operation record that speaks for a run: the send to a sandbox listed again, when there was one. */
+  private async fetchRunOperation(key: string, signal?: AbortSignal) {
+    const first = await this.fetchOperation(key, signal);
+    if (first.found && !(first.source === "endpoint" && first.operation.status === 404)) return first;
+    const again = await this.fetchOperation(relistedRunKey(key), signal);
+    return again.found ? again : first;
   }
 
   private async sendWrite(
@@ -1349,10 +1365,13 @@ class BoatInstance implements ComputeInstance {
   }
 
   /** The sandbox a run goes to: from a listing seconds old when there is one, else from a new one. */
-  private async runTarget(machine: string, signal?: AbortSignal): Promise<{ kind: "running"; id: string } | { kind: "not_running"; state: MachineState }> {
+  private async runTarget(
+    machine: string,
+    signal?: AbortSignal,
+  ): Promise<{ kind: "running"; id: string; fromRecent: boolean } | { kind: "not_running"; state: MachineState }> {
     if (this.recent && performance.now() - this.recent.at < RECENT_LISTING_MS) {
       const id = this.recent.ids.get(machine);
-      if (id !== undefined) return { kind: "running", id };
+      if (id !== undefined) return { kind: "running", id, fromRecent: true };
     }
     const sandboxes = await orUnknown("exec", async () => (await this.listSandboxes(signal)).sandboxes);
     const found = sandboxes.find((sb) => sb.name === machine);
@@ -1362,16 +1381,44 @@ class BoatInstance implements ComputeInstance {
         .withResource(machine);
     }
     const state = mapBoatState(found.state);
-    return state.kind === "running" ? { kind: "running", id: found.id } : { kind: "not_running", state };
+    return state.kind === "running" ? { kind: "running", id: found.id, fromRecent: false } : { kind: "not_running", state };
   }
 
   async run(cx: EffectContext, request: RunRequest, output: RunOutputWriter): Promise<RanResult> {
     const found = await this.runTarget(request.machine, cx.signal);
     if (found.kind === "not_running") return Ran.notRunning(found.state);
+    const sent = { answered: false };
+    try {
+      return await this.runOn(found.id, cx.key, sent, cx, request, output);
+    } catch (err) {
+      // The sandbox was replaced since the listing: nothing ran on the old one.
+      const stale = found.fromRecent && !sent.answered && err instanceof Refusal && err.reason === Reason.SW_PROVIDER_TARGET_ABSENT;
+      if (!stale) throw err;
+      this.recent = undefined;
+      const listed = await this.runTarget(request.machine, cx.signal);
+      if (listed.kind === "not_running") return Ran.notRunning(listed.state);
+      if (listed.id === found.id) throw err;
+      return await this.runOn(listed.id, relistedRunKey(cx.key), sent, cx, request, output);
+    }
+  }
 
+  /** Runs `request` on one sandbox under `key`. `sent.answered` turns true once the sandbox answered any command. */
+  private async runOn(
+    sandboxId: string,
+    key: string,
+    sent: { answered: boolean },
+    cx: EffectContext,
+    request: RunRequest,
+    output: RunOutputWriter,
+  ): Promise<RanResult> {
     let command = buildGuestRunCommand(request, { home: "$HOME", cdHome: false });
 
-    const exec = this.guestExec(found.id, cx.key, request.machine);
+    const send = this.guestExec(sandboxId, key, request.machine);
+    const exec: GuestExec = async (c, options) => {
+      const res = await send(c, options);
+      sent.answered = true;
+      return res;
+    };
     const detached = request.timeoutMs > this.longExecThresholdMs;
     const maxBytes = this.commandInlineMaxBytes;
     // Bytes of the largest single command boat.dev is sent to run `c`.
@@ -1386,7 +1433,7 @@ class BoatInstance implements ComputeInstance {
         exec: (c, options) => exec(c, { ...options, tag: `${tagPrefix}${options.tag}` }),
         stdin: bytes,
         instanceId: this.instanceId,
-        key: cx.key,
+        key,
         resource: request.machine,
         label: "forge-boat",
         signal: cx.signal,
@@ -1420,7 +1467,7 @@ class BoatInstance implements ComputeInstance {
         } else if (oneRequest && (await this.takesCommandStdin(exec))) {
           // One request carries the command and its input. The guest writes the input to a file of
           // its own and checks the digest before the command starts, as it does for staged input.
-          const { remotePath } = stagedStdinPaths(this.instanceId, cx.key);
+          const { remotePath } = stagedStdinPaths(this.instanceId, key);
           const file = shellQuote(remotePath);
           commandStdin = text ?? Buffer.from(request.stdin).toString("base64");
           command =
@@ -1460,7 +1507,7 @@ class BoatInstance implements ComputeInstance {
         exec,
         command,
         instanceId: this.instanceId,
-        key: cx.key,
+        key,
         resource: request.machine,
         timeoutMs: request.timeoutMs,
         output,
@@ -1473,7 +1520,7 @@ class BoatInstance implements ComputeInstance {
 
     let ran: GuestExecResult;
     try {
-      ran = await this.execSingleCommand(found.id, cx.key, command, Math.min(600, Math.max(1, Math.ceil(request.timeoutMs / 1000))), cx.signal, request.machine, undefined, commandStdin);
+      ran = await this.execSingleCommand(sandboxId, key, command, Math.min(600, Math.max(1, Math.ceil(request.timeoutMs / 1000))), cx.signal, request.machine, undefined, commandStdin);
     } catch (err) {
       // A refusal means boat.dev ran nothing, so the command's own cleanup never happens. After
       // an unknown outcome the command may still be running and reading what was staged.
@@ -1763,7 +1810,9 @@ class BoatInstance implements ComputeInstance {
       result =
         attempted.verb === "delete"
           ? await this.fetchDeleteOperation(cx.key, cx.signal)
-          : await this.fetchOperation(cx.key, cx.signal);
+          : attempted.verb === "run"
+            ? await this.fetchRunOperation(cx.key, cx.signal)
+            : await this.fetchOperation(cx.key, cx.signal);
     } catch (err) {
       return FoundResult.unknown(`could not read boat.dev operation ${cx.key}: ${err instanceof Error ? err.message : String(err)}`);
     }

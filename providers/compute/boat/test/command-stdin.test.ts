@@ -9,8 +9,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   SW_META_INSTANCE,
+  type Attempted,
   type ComputeInstance,
   type HttpResponse,
+  type LookupContext,
   type Net,
 } from "../../../../sdk/ts/provider-sdk/src/index.ts";
 import { COMMAND_STDIN_CHUNK_BYTES, createBoatProvider } from "../src/provider.ts";
@@ -45,7 +47,7 @@ async function withRig(rewrite: (req: Sent) => Sent, body: (rig: Rig) => Promise
       async http(_dest: string, req: Sent & { headers?: Record<string, string> }): Promise<HttpResponse> {
         sent.push(req);
         const out = rewrite(req);
-        const resp = await fetch(`${mock.baseUrl}${req.path}`, {
+        const resp = await fetch(`${mock.baseUrl}${out.path}`, {
           method: req.method,
           headers: { Authorization: `Bearer ${mock.token}`, "Content-Type": "application/json", ...(req.headers ?? {}) },
           body: out.json !== undefined ? JSON.stringify(out.json) : undefined,
@@ -255,6 +257,50 @@ describe("provider-boat run target", () => {
       sent.length = 0;
       await run(inst, "k-2", "m", ["sh", "-c", "exit 0"]);
       expect(commandsOf(sent).map((r) => r.path)).toEqual(["/sandboxes/bx_new/commands"]);
+    });
+  });
+
+  for (const [what, stdin] of [
+    ["", undefined],
+    [" with staged input", binary(COMMAND_STDIN_CHUNK_BYTES + 1)],
+  ] as const) {
+    test(`a sandbox replaced behind the listing's back is listed once more, and the command${what} runs once`, async () => {
+      await withRig(same, async ({ mock, inst, sent }) => {
+        const outside = { Authorization: `Bearer ${mock.token}`, "Idempotency-Key": "k-outside" };
+        const tls = { rejectUnauthorized: false };
+        mock.seedSandbox({ id: "bx_old", name: "m", state: "running", labels });
+        await run(inst, "k-1", "m", ["sh", "-c", "exit 0"]);
+        await fetch(`${mock.baseUrl}/sandboxes/bx_old/stop`, { method: "POST", headers: outside, tls } as RequestInit);
+        const gone = await fetch(`${mock.baseUrl}/sandboxes/bx_old`, {
+          method: "DELETE",
+          headers: { ...outside, "Idempotency-Key": "k-outside-del", "X-Ascii-Confirm-Delete": "bx_old" },
+          tls,
+        } as RequestInit);
+        expect(gone.status).toBe(200);
+        mock.seedSandbox({ id: "bx_new", name: "m", state: "running", labels });
+        sent.length = 0;
+        const res = await run(inst, "k-2", "m", ["sh", "-c", "cat >/dev/null; echo ran"], stdin);
+        expect(res).toMatchObject({ ran: { kind: "exited", status: 0 }, stdout: "ran\n" });
+        expect(listingsOf(sent)).toHaveLength(1);
+        // After an unknown outcome, the lookup finds the send that ran.
+        const attempted = { verb: "run", request: { machine: "m" } } as unknown as Attempted;
+        const lookup = { key: "k-2", signal: new AbortController().signal } as unknown as LookupContext;
+        expect(await inst.lookup!(lookup, attempted)).toMatchObject({ kind: "completed" });
+      });
+    });
+  }
+
+  test("a sandbox that is gone and not replaced is refused after one more listing", async () => {
+    const lose = (req: Sent): Sent => (req.path.endsWith("/commands") ? { ...req, path: "/sandboxes/bx_none/commands" } : req);
+    let losing = false;
+    await withRig((req) => (losing ? lose(req) : req), async ({ mock, inst, sent }) => {
+      mock.seedSandbox({ id: "bx_here", name: "m", state: "running", labels });
+      await run(inst, "k-1", "m", ["sh", "-c", "exit 0"]);
+      losing = true;
+      sent.length = 0;
+      await expect(run(inst, "k-2", "m", ["sh", "-c", "exit 0"])).rejects.toMatchObject({ reason: "SW_PROVIDER_TARGET_ABSENT" });
+      expect(listingsOf(sent)).toHaveLength(1);
+      expect(commandsOf(sent)).toHaveLength(1);
     });
   });
 
