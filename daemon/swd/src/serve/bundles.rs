@@ -356,7 +356,157 @@ pub(super) async fn restore_and_start(
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use serde_json::json;
+    use sha2::Digest as _;
+    use sw_extensions::installed;
+
     use super::*;
+
+    /// Installs a provider bundle of `kind` under `bundles`, as `sw provider install` lays it
+    /// out, with `in_flight` as its manifest's call limit.
+    fn install_provider(bundles: &Path, kind: &str, in_flight: Option<u64>) {
+        let id = format!("sw-kind-{kind}");
+        let schema = json!({"type": "object"});
+        let schema_digest = sw_digest::digest::<sw_digest::Schema>(&schema.to_string())
+            .expect("a digest")
+            .to_string();
+        let mut manifest = json!({
+            "bundle": id,
+            "version": "1.0.0",
+            "publisher": "somewhere",
+            "host": "subprocess",
+            "host_protocol": {"min": 2, "max": 2},
+            "platforms": ["any"],
+            "configuration": schema_digest,
+            "secrets": [],
+            "devices": [],
+            "permissions": [],
+            "network": [],
+            "optional": [],
+            "requires": [],
+            "provider": {
+                "kind": kind,
+                "configuration": schema_digest,
+                "verbs": ["inventory"],
+                "constraints": {
+                    "architectures": ["amd64"],
+                    "isolation": "container",
+                    "persistence": "persistent",
+                    "allocation": "allocate"
+                },
+                "class": "evidence_only",
+                "ready": [],
+                "sockets": [],
+                "narrowing": {},
+                "sealed": {"pointers": [], "pattern": "."}
+            },
+            "provides": []
+        });
+        if let Some(limit) = in_flight {
+            manifest["limits"] = json!({"in_flight": limit});
+        }
+        let manifest = manifest.to_string();
+        let program = b"#!/bin/sh\nexit 0\n";
+        let sha: String = sha2::Sha256::digest(program)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let digest = sw_digest::digest::<sw_digest::Bundle>(&manifest).expect("a digest");
+        let generation = installed::generation(&digest, &sha).expect("a Generation");
+        let name = installed::digest_dir_name(&generation);
+        let dir = bundles.join(&id).join(&name);
+        std::fs::create_dir_all(&dir).expect("a directory");
+        let write = |file: &str, bytes: &[u8]| {
+            std::fs::write(dir.join(file), bytes).expect("written");
+        };
+        write(installed::MANIFEST, manifest.as_bytes());
+        let schemas = json!({ schema_digest: schema });
+        write(installed::SCHEMAS, schemas.to_string().as_bytes());
+        write(&id, program);
+        std::fs::set_permissions(dir.join(&id), std::fs::Permissions::from_mode(0o755))
+            .expect("executable");
+        let install = json!({"executable": id, "executable_sha256": sha, "trust": "trusted"});
+        write(installed::INSTALL, install.to_string().as_bytes());
+        std::fs::write(bundles.join(&id).join(installed::CURRENT), name).expect(".current");
+    }
+
+    /// The driver the daemon runs gets each bundled instance's own bulkhead, and a kind compiled
+    /// in keeps the driver's own.
+    #[test]
+    fn a_bundled_instance_runs_64_effects_at_once_or_its_manifests_limit() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let bundles = dir.path().join("state").join("bundles");
+        install_provider(&bundles, "cloudy", None);
+        install_provider(&bundles, "narrow", Some(7));
+        let config_path = dir.path().join("config.yaml");
+        std::fs::write(
+            &config_path,
+            "instances:\n  - {id: cloud-a, kind: cloudy}\n  - {id: cloud-b, kind: cloudy}\n  - {id: small, kind: narrow}\n  - {id: local, kind: built-in}\n",
+        )
+        .expect("a config");
+        let paths = Paths {
+            home: dir.path().into(),
+            socket: dir.path().join("sw-api.sock"),
+            store: dir.path().join("swd.db"),
+            state: dir.path().join("state"),
+            config: config_path.clone(),
+            control: None,
+        };
+        struct WithBuiltIn;
+        impl Extras for WithBuiltIn {
+            fn command(&self) -> &'static str {
+                "swd-test"
+            }
+            fn observe_accounts_at_start(&self) -> bool {
+                false
+            }
+            fn kinds(&self) -> Result<Vec<sw_compute::Factory>, SwdError> {
+                Ok(vec![sw_compute::Factory {
+                    kind: sw_compute::ProviderKind::new("built-in").expect("a kind"),
+                    schema: sw_kernel::SchemaDoc::parse(r#"{"type":"object"}"#).expect("a schema"),
+                    verbs: Default::default(),
+                    class: sw_kernel::ProviderClass::EvidenceOnly,
+                    constraints: sw_compute::Constraints {
+                        architectures: vec!["amd64".into()],
+                        isolation: sw_compute::Isolation::Vm,
+                        persistence: sw_compute::Persistence::Persistent,
+                        max_memory_mib: None,
+                        allocation: sw_compute::Allocation::Allocate,
+                        hosts: Vec::new(),
+                        channel: false,
+                    },
+                    build: Arc::new(|factory, config, _| {
+                        Ok(sw_compute::Instance::new(config.id.clone(), factory))
+                    }),
+                }])
+            }
+        }
+        let clock: Arc<dyn Clock> = Arc::new(sw_compute::SystemClock);
+        let runtime = crate::serve::bootstrap::build_runtime().expect("a runtime");
+        let _entered = runtime.enter();
+        let composed = crate::serve::compose_offline(
+            &WithBuiltIn,
+            &clock,
+            &config::load(&config_path).expect("loads"),
+            &paths,
+            crate::readiness::Running {
+                activated: false,
+                schedules: false,
+            },
+        )
+        .expect("composes");
+        let own = |id: &str, places: usize| (id.to_owned(), places);
+        assert_eq!(
+            composed.driver.bulkheads,
+            BTreeMap::from([own("cloud-a", 64), own("cloud-b", 64), own("small", 7)])
+        );
+        assert_eq!(
+            composed.driver.bulkhead,
+            sw_core::DriverConfig::default().bulkhead
+        );
+    }
 
     #[test]
     fn empty_bundle_settings_block_is_preserved_for_schema_validation() {
