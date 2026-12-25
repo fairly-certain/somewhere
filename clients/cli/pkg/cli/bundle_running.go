@@ -216,7 +216,7 @@ func bundleNotices(ctx context.Context, options *globalOptions, daemon daemonPat
 			notices = append(notices, bundleNotice{
 				Name:    "held",
 				Message: "swd is held on " + difference + ", and a restart keeps it",
-				Fix:     holdRelease(row, installed.dir),
+				Fix:     holdRelease(row),
 			})
 			continue
 		}
@@ -258,15 +258,14 @@ func bundleNotices(ctx context.Context, options *globalOptions, daemon daemonPat
 	return notices, nil
 }
 
-// holdRelease is the command that moves one Context onto the installed Generation, which a
-// person approves.
-func holdRelease(row runningBundle, bundleDir string) string {
-	active, _ := resolveActiveBundleDir(bundleDir)
-	command := "sw provider update " + row.Bundle + " --ref " + shellQuoteArg("file://"+active)
+// holdRelease is the command that moves one Context onto the installed Generation. A stop makes
+// swd forget what the Context was held on, so the next start takes the installed one.
+func holdRelease(row runningBundle) string {
+	command := `sw mcp call kernel.module.stop.v1 '{"bundle":"` + row.Bundle + `"}'`
 	if row.Context != "default" {
-		command += " --context " + row.Context
+		command += " --context " + shellQuoteArg(row.Context)
 	}
-	return command
+	return command + " && " + swdRestartCommand(runtime.GOOS, os.Getuid())
 }
 
 // swdRestartCommand restarts the swd that `sw daemon install` set up: the service manager's own
@@ -288,7 +287,9 @@ func reportInstalledGeneration(ctx context.Context, out io.Writer, daemon daemon
 	pins := readBundlePins(bundlesRoot)
 	running, err := readInstallState(ctx, daemon, pins)
 	if err != nil {
-		_, _ = fmt.Fprintf(out, "  running:   unknown, since swd could not be reached: %s\n", err)
+		// The first line is the reason, and a hint follows it.
+		why, _, _ := strings.Cut(err.Error(), "\n")
+		_, _ = fmt.Fprintf(out, "  running:   unknown, since swd could not be reached: %s\n", why)
 		_, _ = fmt.Fprintf(out, "swd runs the installed one once it restarts: %s\n", restart)
 		return
 	}
@@ -305,7 +306,7 @@ func reportInstalledGeneration(ctx context.Context, out io.Writer, daemon daemon
 		case row.Digest == generation:
 			note = " (the installed one)"
 		case pins.held(row.Bundle, row.Context):
-			note = " (held there: a restart keeps it. To move it: " + holdRelease(row, filepath.Join(bundlesRoot, bundle)) + ")"
+			note = " (held there: a restart keeps it. To move it: " + holdRelease(row) + ")"
 		default:
 			behind = true
 		}

@@ -171,7 +171,7 @@ func TestANoticeSaysWhenARestartWouldKeepTheOldGeneration(t *testing.T) {
 	h.runs("default", second)
 	h.runs("work", first)
 	got := h.notices()
-	if len(got) != 1 || !strings.Contains(got[0].Message, "in context work") || !strings.Contains(got[0].Message, "a restart keeps it") || !strings.HasSuffix(got[0].Fix, " --context work") {
+	if len(got) != 1 || !strings.Contains(got[0].Message, "in context work") || !strings.Contains(got[0].Message, "a restart keeps it") || !strings.HasPrefix(got[0].Fix, `sw mcp call kernel.module.stop.v1 '{"bundle":"sw-kind-demo"}' --context work && `) {
 		t.Fatalf("a held Context: %+v", got)
 	}
 }
