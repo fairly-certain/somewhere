@@ -165,6 +165,12 @@ function saysCommandTooLarge(said: string): boolean {
 export const BOAT_MAX_CONCURRENT_EXEC_GLOBAL = 64;
 /** Commands at once in one sandbox, which has at least two cores. */
 export const BOAT_MAX_CONCURRENT_EXEC_PER_SANDBOX = 8;
+/**
+ * Longest a run trusts the last listing for a machine's sandbox id, which saves one request of
+ * the two a short command costs. Boat never gives an id to a second sandbox, so an entry that
+ * has gone stale gets a 404 or a 409 and nothing runs.
+ */
+const RECENT_LISTING_MS = 10_000;
 const SAVED_SNAPSHOT_POLL_MS = 2_000;
 const SAVED_SNAPSHOT_WAIT_MS = 300_000;
 
@@ -431,6 +437,9 @@ class BoatInstance implements ComputeInstance {
   private readonly execGuard: ExecConcurrencyGuard;
   private readonly operationsLedgerEnabled: boolean;
   private commandStdin: Promise<boolean> | undefined;
+  /** Running sandboxes in the last listing, by name; emptied by every lifecycle write. */
+  private recent: { ids: Map<string, string>; at: number; etag?: string } | undefined;
+  private lifecycleWrites = 0;
 
   constructor(
     private readonly instanceId: string,
@@ -533,12 +542,17 @@ class BoatInstance implements ComputeInstance {
     signal?: AbortSignal,
     ifNoneMatch?: string,
   ): Promise<{ revision: number; sandboxes: BoatSandbox[]; etag?: string; notModified?: boolean }> {
+    const askedAt = performance.now();
+    const writes = this.lifecycleWrites;
     const res = await fetchWithEtag(this.net, DESTINATION, {
       method: "GET",
       path: `/sandboxes?label=${encodeURIComponent(`${SW_META_INSTANCE}=${this.instanceId}`)}`,
       ifNoneMatch,
       signal,
     });
+    if (res.notModified && this.recent?.etag !== undefined && this.recent.etag === ifNoneMatch && writes === this.lifecycleWrites) {
+      this.recent.at = askedAt;
+    }
     if (res.notModified) return { revision: 0, sandboxes: [], etag: res.etag, notModified: true };
     if (res.status === 401) {
       throw new Refusal(Reason.SW_PROVIDER_CREDENTIALS_EXPIRED, "boat.dev rejected the bearer token (401 unauthorized)").withAction("inventory");
@@ -586,6 +600,12 @@ class BoatInstance implements ComputeInstance {
         { instanceId: this.instanceId, requireManagedLabel: false },
       ),
     );
+    // A listing asked for before a lifecycle write may describe the state from before it.
+    if (writes === this.lifecycleWrites) {
+      const ids = new Map<string, string>();
+      for (const sb of owned) if (mapBoatState(sb.state).kind === "running" && !ids.has(sb.name)) ids.set(sb.name, sb.id);
+      this.recent = { ids, at: askedAt, etag: res.etag };
+    }
     return { revision: payload.revision ?? 0, sandboxes: owned, etag: res.etag };
   }
 
@@ -676,6 +696,13 @@ class BoatInstance implements ComputeInstance {
     extraHeaders?: Record<string, string>,
     timeoutMs?: number,
   ): Promise<HttpResponse> {
+    // Counted on both sides of the send, so no listing that overlaps the write is kept.
+    const countLifecycleWrite = () => {
+      if (action === "exec") return;
+      this.lifecycleWrites++;
+      this.recent = undefined;
+    };
+    countLifecycleWrite();
     const res = await orUnknown(action, () =>
       this.net.http(DESTINATION, {
         method,
@@ -685,7 +712,7 @@ class BoatInstance implements ComputeInstance {
         signal,
         ...(timeoutMs !== undefined ? { timeoutMs } : {}),
       }),
-    );
+    ).finally(countLifecycleWrite);
     if (res.status === 401) {
       throw new Refusal(Reason.SW_PROVIDER_CREDENTIALS_EXPIRED, "boat.dev rejected the bearer token (401 unauthorized)").withAction(action);
     }
@@ -1252,6 +1279,7 @@ class BoatInstance implements ComputeInstance {
           undefined,
           httpTimeoutMs ?? Math.max(30_000, timeoutSeconds * 1000 + 15_000),
         );
+        if (res.status === 404 || res.status === 409) this.recent = undefined;
         if (res.status === 409) {
           const errBody = parseError(res);
           if (errBody.error === "not_running" || errBody.code === "machine_not_running" || errBody.code === "sandbox_not_ready") {
@@ -1312,16 +1340,26 @@ class BoatInstance implements ComputeInstance {
     await exec(`rm -f ${paths.map(shellQuote).join(" ")}`, { tag: "staged-clean", timeoutSeconds: 15 }).catch(() => {});
   }
 
-  async run(cx: EffectContext, request: RunRequest, output: RunOutputWriter): Promise<RanResult> {
-    const sandboxes = await orUnknown("exec", async () => (await this.listSandboxes(cx.signal)).sandboxes);
-    const found = sandboxes.find((sb) => sb.name === request.machine);
+  /** The sandbox a run goes to: from a listing seconds old when there is one, else from a new one. */
+  private async runTarget(machine: string, signal?: AbortSignal): Promise<{ kind: "running"; id: string } | { kind: "not_running"; state: MachineState }> {
+    if (this.recent && performance.now() - this.recent.at < RECENT_LISTING_MS) {
+      const id = this.recent.ids.get(machine);
+      if (id !== undefined) return { kind: "running", id };
+    }
+    const sandboxes = await orUnknown("exec", async () => (await this.listSandboxes(signal)).sandboxes);
+    const found = sandboxes.find((sb) => sb.name === machine);
     if (!found) {
-      throw new Refusal(Reason.SW_PROVIDER_TARGET_ABSENT, `the instance lists no sandbox ${request.machine}`)
+      throw new Refusal(Reason.SW_PROVIDER_TARGET_ABSENT, `the instance lists no sandbox ${machine}`)
         .withAction("exec")
-        .withResource(request.machine);
+        .withResource(machine);
     }
     const state = mapBoatState(found.state);
-    if (state.kind !== "running") return Ran.notRunning(state);
+    return state.kind === "running" ? { kind: "running", id: found.id } : { kind: "not_running", state };
+  }
+
+  async run(cx: EffectContext, request: RunRequest, output: RunOutputWriter): Promise<RanResult> {
+    const found = await this.runTarget(request.machine, cx.signal);
+    if (found.kind === "not_running") return Ran.notRunning(found.state);
 
     let command = buildGuestRunCommand(request, { home: "$HOME", cdHome: false });
 

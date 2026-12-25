@@ -32,6 +32,7 @@ interface Rig {
   sent: Sent[];
 }
 
+const listingsOf = (sent: Sent[]) => sent.filter((r) => r.method === "GET" && r.path.startsWith("/sandboxes?"));
 const commandsOf = (sent: Sent[]) => sent.filter((r) => r.path.endsWith("/commands"));
 
 /** Boat over a socket to the mock; `rewrite` edits a request on its way. */
@@ -138,6 +139,50 @@ describe("provider-boat command stdin", () => {
       expect(res.ran).toEqual({ kind: "exited", status: 125 });
       expect(res.stdout).toBe("");
       expect(res.stderr).toContain("staged stdin checksum mismatch");
+    });
+  });
+});
+
+describe("provider-boat run target", () => {
+  test("a run seconds after a listing sends the command and nothing else", async () => {
+    await withRig(same, async ({ mock, inst, sent }) => {
+      mock.seedSandbox({ name: "m", state: "running", labels });
+      await run(inst, "k-1", "m", ["sh", "-c", "exit 0"]);
+      await run(inst, "k-2", "m", ["sh", "-c", "exit 0"]);
+      expect(listingsOf(sent)).toHaveLength(1);
+      expect(commandsOf(sent)).toHaveLength(2);
+    });
+  });
+
+  test("a machine stopped, deleted and made again under one name is run on the new sandbox", async () => {
+    await withRig(same, async ({ mock, inst, sent }) => {
+      const cx = (key: string) => ({ attempt: { operation: `op-${key}`, restart: 0, fence: 1 }, key, daemon: {}, capability: "test", instance: INSTANCE, clock, signal: new AbortController().signal });
+      mock.seedSandbox({ id: "bx_old", name: "m", state: "running", labels });
+      await run(inst, "k-1", "m", ["sh", "-c", "exit 0"]);
+      await inst.stop!(cx("k-stop"), { resource: "m" });
+      const stopped = (await inst.list(cx("k-list"), { names: ["m"] })).resources[0]!;
+      await inst.delete!(cx("k-del"), { id: stopped.id, generation: stopped.generation });
+      mock.seedSandbox({ id: "bx_new", name: "m", state: "running", labels });
+      sent.length = 0;
+      await run(inst, "k-2", "m", ["sh", "-c", "exit 0"]);
+      expect(commandsOf(sent).map((r) => r.path)).toEqual(["/sandboxes/bx_new/commands"]);
+    });
+  });
+
+  test("a sandbox stopped behind the listing's back runs nothing, and the next run lists again", async () => {
+    await withRig(same, async ({ mock, inst, sent }) => {
+      mock.seedSandbox({ id: "bx_gone", name: "m", state: "running", labels });
+      await run(inst, "k-1", "m", ["sh", "-c", "exit 0"]);
+      await fetch(`${mock.baseUrl}/sandboxes/bx_gone/stop`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${mock.token}`, "Idempotency-Key": "k-outside" },
+        tls: { rejectUnauthorized: false },
+      } as RequestInit);
+      sent.length = 0;
+      expect((await run(inst, "k-2", "m", ["sh", "-c", "exit 0"])).ran.kind).toBe("not_running");
+      expect(listingsOf(sent)).toHaveLength(0);
+      expect((await run(inst, "k-3", "m", ["sh", "-c", "exit 0"])).ran.kind).toBe("not_running");
+      expect(listingsOf(sent)).toHaveLength(1);
     });
   });
 });
