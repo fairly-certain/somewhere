@@ -339,12 +339,11 @@ impl DeleteTarget {
                         ) {
                             stopped_receipt.resource
                         } else {
-                            let Some(listed) = retry_rate_limited(
-                                clock.as_ref(),
-                                op.deadline,
-                                || verbs.listed(machine),
-                            )
-                            .await?
+                            let Some(listed) =
+                                retry_rate_limited(clock.as_ref(), op.deadline, || {
+                                    verbs.listed(machine)
+                                })
+                                .await?
                             else {
                                 return Ok((
                                     self.gone(),
@@ -386,12 +385,11 @@ impl DeleteTarget {
                             ) {
                                 stopped_receipt.resource
                             } else {
-                                let Some(listed) = retry_rate_limited(
-                                    clock.as_ref(),
-                                    op.deadline,
-                                    || verbs.listed(machine),
-                                )
-                                .await?
+                                let Some(listed) =
+                                    retry_rate_limited(clock.as_ref(), op.deadline, || {
+                                        verbs.listed(machine)
+                                    })
+                                    .await?
                                 else {
                                     return Ok((
                                         self.gone(),
