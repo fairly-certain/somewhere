@@ -152,10 +152,11 @@ sw fanout --machines 16 --provider boat --sync . --setup 'npm ci' \
   a job that left one leading out says how many were left out.
 - **Cost.** A provider that bills for each machine needs `--allow-payg`. The machines are destroyed
   at the end, after an error and on Ctrl-C. The results are printed as soon as the last job ends,
-  and the command ends once `swd` has begun every delete, which it finishes by itself. A delete that
-  fails later is an alert in `sw view notifications`, and is in `sw operation list --state failed`. In a
-  script that must know, `--wait` waits for the machines to go, and fails and names any that is left.
-  The command does the same without it when `swd` and `sw` are of different builds.
+  and the command then waits for the machines to go. It tries a delete again when the provider is
+  busy, and fails and names any machine that is left. `--no-wait` ends the command once `swd` has
+  begun every delete. `swd` tries each once, so look at `sw operation list --state failed` afterwards.
+  A machine that is left goes on costing money. When `swd` and `sw` are of different builds, the
+  command always waits.
 
 While a job is being worked on, run it with `--reuse`. The first run makes the machines and
 `--keep` leaves them up. The next sends only the files that changed, and runs the setup command

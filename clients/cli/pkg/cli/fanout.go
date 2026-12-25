@@ -41,7 +41,7 @@ type fanoutFlags struct {
 	provider, sync, setup, jobs       string
 	out, logs, name, reuse            string
 	include, collect                  []string
-	keep, allowPayg, noCopies, wait   bool
+	keep, allowPayg, noCopies, noWait bool
 	timeout, setupTimeout             *durationSecondsFlag
 	prefix, root, workdir             string
 	names                             []string
@@ -66,9 +66,9 @@ func newFanoutCommand(options *globalOptions, daemon daemonPaths, commandRunner 
 			"jobs until none are left. A job runs again on another machine when its machine fails, or up to --retries times when " +
 			"its command does. Once machines are idle, the slowest jobs get a second copy and the first to finish is kept, so a " +
 			"job must be safe to run twice (--no-copies turns this off). The machines are destroyed at the end, after an error " +
-			"and on Ctrl-C, unless --keep is given. swd does that by itself, so the command ends when it has begun: a machine " +
-			"that swd could not destroy shows as a notification and in sw operation list --state failed. With --wait, or when " +
-			"swd is of another build than sw, the command waits for it, and fails when a machine is left.\n\n" +
+			"and on Ctrl-C, unless --keep is given. The results are printed first, and then the command waits for the machines " +
+			"to go, tries again when a provider is busy, and fails when one is left. With --no-wait it ends once swd has begun " +
+			"to destroy them, and nothing tries again: sw operation list --state failed shows what swd could not destroy.\n\n" +
 			"The command runs in the folder that was sent, with SW_JOB set to the job. A command given as one argument with a " +
 			"space in it runs in a shell. Files that --collect matches are written under --out by their path below the last " +
 			"folder the pattern names in full: 'out/{n}.*' writes out/3.mp4 to <out>/3.mp4. Links are followed, but not out of " +
@@ -103,7 +103,7 @@ func newFanoutCommand(options *globalOptions, daemon daemonPaths, commandRunner 
 	flags.Var(f.setupTimeout, "setup-timeout", "Limit for --setup in seconds or a Go duration (default: 15m)")
 	flags.StringVar(&f.name, "name", "", "Start of the machines' names (default: fan- and four random characters)")
 	flags.BoolVar(&f.keep, "keep", false, "Leave the machines running at the end, for --reuse")
-	flags.BoolVar(&f.wait, "wait", false, "Wait until the machines are destroyed, and fail when one is not")
+	flags.BoolVar(&f.noWait, "no-wait", false, "Leave destroying the machines to swd, which tries once, and end at once")
 	flags.StringVar(&f.reuse, "reuse", "", "Use the machines an earlier run kept under this name, and make any that are missing")
 	flags.BoolVar(&f.noCopies, "no-copies", false, "Never run a second copy of a slow job")
 	flags.BoolVar(&f.allowPayg, "allow-payg", false, "Approve pay-as-you-go cloud spend")
@@ -336,7 +336,7 @@ func runFanout(cmd *cobra.Command, options *globalOptions, daemon daemonPaths, c
 		access: access, localHost: localHostName(options.config), instance: instance, workdir: f.workdir,
 		existing: f.reused, setup: f.setup, setupLimit: f.setupTimeout.seconds(), jobLimit: f.timeout.seconds(),
 		command: f.command, collect: f.collect, outDir: f.outAbs, logDir: f.logsAbs, staging: f.staging,
-		absent: map[string]bool{}, memoryMiB: f.memoryMiB, waitDestroyed: f.wait || !daemonIsThisBuild(ctx, access),
+		absent: map[string]bool{}, memoryMiB: f.memoryMiB, waitDestroyed: !f.noWait || !daemonIsThisBuild(ctx, access),
 		tree: sync.OnceValues(func() (*fanoutTree, error) { return f.readTree(ctx, commandRunner, progress) }),
 	}
 	// Read before any machine starts, so that a folder sw cannot send costs none, and packed

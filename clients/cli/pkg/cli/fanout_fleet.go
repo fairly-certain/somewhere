@@ -702,9 +702,10 @@ func (f *fanoutFleet) Discard(result fanout.Result) {
 	}
 }
 
-// Destroy submits the delete, which swd then carries out whether or not anyone waits: a provider
-// can take 15 seconds to stop a machine. swd reports one that fails as a notification. Only a
-// delete that has begun is left to it, so that one that swd or its policy refuses is known here.
+// Destroy deletes a machine and tries again while its provider is busy or fails. With --no-wait it
+// ends once swd has begun: a provider can take 15 seconds to stop a machine. swd tries once, and
+// alerts a person, not a script, when that fails. A delete that swd or its policy refuses is
+// known here either way.
 func (f *fanoutFleet) Destroy(ctx context.Context, machine string) (pending string, err error) {
 	f.mu.Lock()
 	absent := f.absent[machine]

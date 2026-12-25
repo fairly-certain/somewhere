@@ -810,7 +810,7 @@ func TestFanoutKnowsAMachineThatIsAlreadyGone(t *testing.T) {
 	}
 }
 
-// swd finishes a delete it has begun, so the command does not wait for it. With --wait it does.
+// The command waits for its machines to go, and leaves a delete swd has begun to it only with --no-wait.
 func TestFanoutLeavesABegunDeleteToTheDaemon(t *testing.T) {
 	for _, wait := range []bool{false, true} {
 		f := setupFanoutForged(t)
@@ -850,7 +850,7 @@ func TestFanoutWaitsForADaemonOfAnotherBuild(t *testing.T) {
 			t.Errorf("%q: %v", build, got)
 		}
 		f.flatResult = func(*contract.Operation) (map[string]any, bool) { return map[string]any{"state": "running"}, true }
-		stdout, _, _ := runCLIWithFake(t, f, &devHybridRunner{}, "fanout", "--jobs", "0", "--name", "crew", "-o", "json", "--", "true")
+		stdout, _, _ := runCLIWithFake(t, f, &devHybridRunner{}, "fanout", "--no-wait", "--jobs", "0", "--name", "crew", "-o", "json", "--", "true")
 		var record fanoutRecord
 		if err := json.Unmarshal([]byte(stdout), &record); err != nil || (len(record.Destroying) > 0) != want || record.Machines[0].Destroyed == want {
 			t.Errorf("%q: %v %s", build, err, stdout)
