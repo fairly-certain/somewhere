@@ -3,6 +3,8 @@ package cli
 import (
 	"net/http"
 	"net/url"
+	"os"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -53,6 +55,26 @@ func TestOperationListReadsTheNewestFirstAndSaysHowToReadOn(t *testing.T) {
 	}
 	if got := asked.Get("states"); got != "accepted,running,completing" {
 		t.Errorf("--running asked for %q", got)
+	}
+}
+
+// An swd from before order=newest names only the parameter, which reads as a mistake of the user.
+func TestOperationListTellsAnOlderDaemonFromABadCommand(t *testing.T) {
+	f := startTwelveVerbFakeDaemon(t)
+	message := "unknown query arguments for the operations View: before_seq, order"
+	f.viewPage = func(name string, _ *http.Request) map[string]any {
+		if name != "operations" {
+			return nil
+		}
+		return map[string]any{"error": providerFault("SW_REQUEST_QUERY", message)}
+	}
+	_, _, err := f.run(nil, "operation", "list")
+	if cliErrorCode(err) != "SW_DAEMON_OUTDATED" || !strings.Contains(err.Error(), "sw update") || !strings.Contains(err.Error(), swdRestartCommand(runtime.GOOS, os.Getuid())) {
+		t.Fatalf("err=%v", err)
+	}
+	message = `limit "0" must be 1 to 512`
+	if _, _, err := f.run(nil, "operation", "list"); cliErrorCode(err) != "SW_REQUEST_QUERY" {
+		t.Fatalf("err=%v", err)
 	}
 }
 

@@ -2,14 +2,18 @@ package cli
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/url"
+	"os"
+	"runtime"
 	"strconv"
 	"strings"
 	"text/tabwriter"
 	"time"
 
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/clierror"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/output"
 	"github.com/spf13/cobra"
 )
@@ -59,7 +63,7 @@ their next time; name them with --state waiting. A list that goes on ends with t
 			}
 			view, err := observeQuery(cmd, daemon, "operations", query, false)
 			if err != nil {
-				return printRefusal(cmd, options.format, err)
+				return printRefusal(cmd, options.format, listNeedsNewerDaemon(err))
 			}
 			if structured(options.format) || options.format == output.JSONL || options.format == output.Quiet {
 				return printObserved(cmd, options.format, view, nil)
@@ -75,6 +79,18 @@ their next time; name them with --state waiting. A list that goes on ends with t
 	command.Flags().Uint64Var(&before, "before", 0, "Read further back, from before this journal seq")
 	command.MarkFlagsMutuallyExclusive("running", "state")
 	return command
+}
+
+// listNeedsNewerDaemon explains the refusal of an swd from before order=newest. swd names only
+// the parameter it did not take, which reads as a mistake in the command.
+func listNeedsNewerDaemon(err error) error {
+	var refused *clierror.Error
+	if !errors.As(err, &refused) || refused.Code != "SW_REQUEST_QUERY" || !strings.Contains(refused.Message, "order") {
+		return err
+	}
+	return clierror.New("SW_DAEMON_OUTDATED", "the running swd is older than this sw and cannot list Operations newest first").
+		WithCause(err).
+		WithHint("Update swd with `sw update`, then restart it: " + swdRestartCommand(runtime.GOOS, os.Getuid()))
 }
 
 func renderOperationList(w io.Writer, view observedView, states []string, limit int, now time.Time) error {

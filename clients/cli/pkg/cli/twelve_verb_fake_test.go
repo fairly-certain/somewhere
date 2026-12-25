@@ -40,7 +40,8 @@ type twelveVerbFakeDaemon struct {
 	mu            sync.Mutex
 	views         map[string][]map[string]any
 	viewErrStatus map[string]int
-	// viewPage answers a View read whole from its query, when it is set and returns a page.
+	// viewPage answers a View read whole from its query, when it is set and returns a page. One
+	// that holds an error is a refusal.
 	viewPage               func(name string, r *http.Request) map[string]any
 	operations             []contract.Operation
 	submitted              []contract.Intent
@@ -191,7 +192,11 @@ func startTwelveVerbFakeDaemon(t *testing.T) *twelveVerbFakeDaemon {
 		}
 		if f.viewPage != nil {
 			if page := f.viewPage(name, r); page != nil {
-				f.writeJSON(w, http.StatusOK, page)
+				status := http.StatusOK
+				if page["error"] != nil {
+					status = http.StatusBadRequest
+				}
+				f.writeJSON(w, status, page)
 				return
 			}
 		}
