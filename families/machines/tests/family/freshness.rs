@@ -40,6 +40,8 @@ struct FakeState {
     etag: Option<String>,
     support_304: bool,
     stale_delete: bool,
+    /// A stop answers while the machine still saves its disk, as boat's does after 30 s.
+    stop_leaves_moving: bool,
     seen_if_none_match: Vec<Option<String>>,
     delay: Option<(Arc<ManualClock>, SignedDuration)>,
 }
@@ -143,6 +145,9 @@ impl Lifecycle for FakeCloud {
         let mut st = self.lock();
         let next = match request.action {
             LifecycleAction::Start => MachineState::Running,
+            LifecycleAction::Stop if st.stop_leaves_moving => MachineState::Moving {
+                native: "archiving".into(),
+            },
             LifecycleAction::Stop => MachineState::Stopped,
         };
         let answer = match st.resources.iter_mut().find(|r| r.name == request.resource) {
@@ -1079,8 +1084,20 @@ async fn delete_then_immediate_recreate_same_name_appears_immediately_without_to
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn delete_running_machine_with_stop_first_succeeds_without_force() {
+    deletes_a_running_machine(false).await;
+}
+
+/// The kind's own delete waits for a machine its stop left moving, so the family hands it on
+/// and does not refuse: nobody asks a second time, and the machine would stay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn delete_goes_on_from_a_stop_that_left_the_machine_moving() {
+    deletes_a_running_machine(true).await;
+}
+
+async fn deletes_a_running_machine(stop_leaves_moving: bool) {
     let t0: Timestamp = "2026-12-04T01:00:00Z".parse().expect("ts");
     let provider = FakeCloud::new(vec![make_resource("run-1", MachineState::Running, 1)]);
+    provider.lock().stop_leaves_moving = stop_leaves_moving;
     let rig = open_rig(&provider, t0);
 
     let del_submit = rig

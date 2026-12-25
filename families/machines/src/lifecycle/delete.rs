@@ -191,8 +191,18 @@ impl DeleteTarget {
                     };
                     listed
                 };
-                match Removal::of(machine, Some(candidate), false).map_err(ProviderError::from)? {
-                    Removal::Delete(resource) | Removal::StopFirst(resource) => resource,
+                if matches!(candidate.state, sw_compute::MachineState::Moving { .. }) {
+                    // The stop ran out of its own wait while the machine still saves its disk,
+                    // which on boat has taken over 30 s. The kind knows what its moving states
+                    // lead to, so its delete waits for that or refuses. A refusal here would
+                    // leave a machine that somebody asked to delete, stopped, for good.
+                    candidate
+                } else {
+                    match Removal::of(machine, Some(candidate), false)
+                        .map_err(ProviderError::from)?
+                    {
+                        Removal::Delete(resource) | Removal::StopFirst(resource) => resource,
+                    }
                 }
             }
         };
