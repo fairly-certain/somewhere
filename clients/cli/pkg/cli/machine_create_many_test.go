@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"slices"
 	"strings"
 	"sync"
@@ -164,6 +165,34 @@ func TestMachineCreateCountMakesEveryMachineAndPacesTheBatch(t *testing.T) {
 	if f.accepted != 7 {
 		t.Fatalf("%d Operations, want 5 and 2 tried again", f.accepted)
 	}
+}
+
+// Starts open again for a whole batch at one instant. The creates go out apart, so the first can
+// find the limit still shut before every other one has spent a try on it.
+func TestAStartLimitLetsWaitingCreatesGoOneAtATime(t *testing.T) {
+	fakeStartTime(t)
+	pacer := newStartPacer(time.Hour, io.Discard)
+	for range 3 { // Nothing is held back before the limit is met.
+		if at := startLimitTime.now(); pacer.ready(t.Context()) != nil || !startLimitTime.now().Equal(at) {
+			t.Fatal("a create waited with no limit met")
+		}
+	}
+	if err := pacer.limited(childFailedError("SW_PROVIDER_RATE_LIMITED (create): You used all 12 sandbox starts included in the last minute.")); err != nil {
+		t.Fatal(err)
+	}
+	opens := startLimitTime.now().Add(startLimitPause)
+	for i := range 3 {
+		if err := pacer.ready(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if got, want := startLimitTime.now(), opens.Add(time.Duration(i)*startLimitSpacing); !got.Equal(want) {
+			t.Fatalf("create %d went at %s, want %s", i, got, want)
+		}
+	}
+}
+
+func childFailedError(message string) error {
+	return clierror.New("SW_CHILD_FAILED", childFailed(message).Message)
 }
 
 func TestMachineCreateCountNamesTheMachinesThatFailed(t *testing.T) {
