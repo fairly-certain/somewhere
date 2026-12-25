@@ -4,12 +4,13 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use sw_compute::InstanceId;
+use sw_compute::{InstanceId, MachineState, Resource};
 use sw_kernel_types::Receipt;
 use sw_verb::schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 
 use super::Resolved;
-use crate::stages::{LifecycleKind, StageReport};
+use crate::handlers::Instances;
+use crate::stages::{LifecycleKind, LifecycleRequest, Stage, StageReport};
 
 /// A stage's arguments: its parent's, with the operation it runs.
 #[derive(Debug, Clone, Deserialize)]
@@ -110,6 +111,44 @@ struct StagedReport {
 /// makes the machine, and a `machine.start.v1` child starts it unless the provider made it
 /// running. Before, it made and started the machine in one effect.
 pub(super) const MACHINE_STAGE_SEMANTIC: u32 = 1;
+
+/// The machine stage's report of the machine it made on an instance's verbs.
+pub(super) fn made_report(request: &LifecycleRequest, resource: &Resource) -> StageReport {
+    let mut result = Map::new();
+    result.insert("machine".into(), json!(request.machine));
+    result.insert("state".into(), json!(resource.state.word()));
+    if let Some(from) = &request.from {
+        result.insert("restored_from".into(), json!(from));
+    }
+    StageReport {
+        stage: Stage::Machine,
+        ran: true,
+        result,
+    }
+}
+
+/// The machine a create made, when the provider made it running: its row reaches the
+/// `machines` View and its Generation the resource fold as a start's would, so the create
+/// needs no start.
+pub(super) fn made_running(
+    instances: &Instances,
+    resolved: &Resolved,
+    made: &Resource,
+) -> Option<Receipt> {
+    if made.state != MachineState::Running {
+        return None;
+    }
+    let served = instances.by_id.get(&resolved.instance)?;
+    Some(crate::handlers::machine_receipt(
+        instances,
+        &resolved.instance,
+        &served.kind,
+        made,
+        true,
+        &Value::Null,
+        |_| String::new(),
+    ))
+}
 
 /// A stage that ran or was found in place: the typestate a stage's handler reaches only
 /// from a [`Resolved`] lifecycle and a report, so a receipt is never written for a stage

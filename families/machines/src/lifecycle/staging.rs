@@ -9,7 +9,7 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 
 use jiff::SignedDuration;
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use sw_compute::{LookupContext, MachineState, OperationContext, Resource};
 use sw_kernel_types::{
     Delegation, DispositionKind, EffectCall, EffectError, Interruption, Observation, ProviderClass,
@@ -27,13 +27,15 @@ use super::intent_hooks::{
 #[cfg(test)]
 use super::stage_types::StageShape;
 pub(super) use super::stage_types::reap_action_schema;
-use super::stage_types::{MACHINE_STAGE_SEMANTIC, StageArguments, StageInput, Staged};
+use super::stage_types::{
+    MACHINE_STAGE_SEMANTIC, StageArguments, StageInput, Staged, made_report, made_running,
+};
 use super::{LifecycleDurability, Resolved, no_lifecycle};
 use crate::RegisterError;
 use crate::handlers::{Instances, refused};
 use crate::provisioning::{Provisioning, Verbs};
 use crate::reason;
-use crate::stages::{LifecycleKind, LifecycleRequest, Stage, StageLookup, StageReport};
+use crate::stages::{LifecycleKind, Stage, StageLookup, StageReport};
 use crate::verb::{Failure, Out, described, of_receipt, passed};
 
 sw_verb::variants! {
@@ -264,21 +266,6 @@ fn exists(machine: &str, branch: Option<&str>, state: Option<&MachineState>) -> 
     )
 }
 
-/// The machine stage's report of the machine it made on an instance's verbs.
-fn made_report(request: &LifecycleRequest, resource: &Resource) -> StageReport {
-    let mut result = Map::new();
-    result.insert("machine".into(), json!(request.machine));
-    result.insert("state".into(), json!(resource.state.word()));
-    if let Some(from) = &request.from {
-        result.insert("restored_from".into(), json!(from));
-    }
-    StageReport {
-        stage: Stage::Machine,
-        ran: true,
-        result,
-    }
-}
-
 impl<S> StageHandler<S> {
     /// The machine stage on an instance's verbs: the allocation, or the restore when `from` names
     /// a capture, which makes the machine and leaves it as the provider does, stopped or running. A create admits a name the
@@ -468,27 +455,8 @@ impl<S> StageHandler<S> {
                 .clear_resource(resolved.instance.as_str(), &resolved.request.machine);
         }
         record_created_context(&self.instances, self.stage, &resolved, call.context)?;
-        let running = made.and_then(|made| self.made_running(&resolved, &made));
+        let running = made.and_then(|made| made_running(&self.instances, &resolved, &made));
         Ok(resolved.ran(report).running(running).receipt())
-    }
-
-    /// The machine a create made, when the provider made it running: its row reaches the
-    /// `machines` View and its Generation the resource fold as a start's would, so the create
-    /// needs no start.
-    fn made_running(&self, resolved: &Resolved, made: &Resource) -> Option<Receipt> {
-        if made.state != MachineState::Running {
-            return None;
-        }
-        let served = self.instances.by_id.get(&resolved.instance)?;
-        Some(crate::handlers::machine_receipt(
-            &self.instances,
-            &resolved.instance,
-            &served.kind,
-            made,
-            true,
-            &Value::Null,
-            |_| String::new(),
-        ))
     }
 
     async fn lookup(
@@ -568,7 +536,7 @@ impl<S> StageHandler<S> {
                                 });
                             }
                             let report = made_report(&resolved.request, &resource);
-                            let running = self.made_running(&resolved, &resource);
+                            let running = made_running(&self.instances, &resolved, &resource);
                             let done = resolved.ran(report).running(running).receipt();
                             Reconciled::Completed {
                                 ran: of_receipt(done, Out::new)?,
@@ -704,6 +672,7 @@ pub(super) fn machine_stage_recovery(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::stages::LifecycleRequest;
 
     /// A stage's shape names only members its arguments read: a full instance of it decodes
     /// through its wrapper, every request member into the options the provisioner reads.
