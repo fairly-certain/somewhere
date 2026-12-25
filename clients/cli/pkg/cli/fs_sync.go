@@ -739,6 +739,7 @@ func sendFSSyncArchive(ctx context.Context, access daemonAccess, req fsSyncSend)
 		})
 	}
 
+	initialChunkBytes := 0
 	size := int64(len(req.Archive))
 	if req.ArchivePath != "" {
 		size = req.ArchiveBytes
@@ -749,11 +750,17 @@ func sendFSSyncArchive(ctx context.Context, access daemonAccess, req fsSyncSend)
 		if !errors.As(err, &tooLarge) {
 			return sent, err
 		}
-		// What the way to the guest cannot carry in one call goes in chunks below.
+		// What the way to the guest cannot carry in one call goes in chunks below,
+		// starting at half the oversized payload instead of re-sending it whole.
+		minChunk := fsWriteMinChunkBytes
+		if minChunk <= 0 {
+			minChunk = 64 * 1024
+		}
+		initialChunkBytes = max(min(chunkSize, int(size))/2, minChunk)
 	}
 
 	for attempt := 0; ; attempt++ {
-		sent, extracting, err := sendFSSyncInChunks(ctx, access, req, script, cleanup)
+		sent, extracting, err := sendFSSyncInChunks(ctx, access, req, script, initialChunkBytes, cleanup)
 		// The extraction takes the uploaded archive away, so after a lost answer both go again.
 		if !extracting || attempt > 0 || !isRetryableTransferError(err) || ctx.Err() != nil {
 			return sent, err
@@ -766,7 +773,14 @@ func sendFSSyncInOneCall(ctx context.Context, access daemonAccess, req fsSyncSen
 	if err != nil {
 		return fsSyncSendResult{}, err
 	}
-	defer release()
+	released := false
+	releaseOnce := func() {
+		if !released {
+			released = true
+			release()
+		}
+	}
+	defer releaseOnce()
 	archive := req.Archive
 	if req.ArchivePath != "" {
 		if archive, err = readFSSyncArchive(req.ArchivePath, size); err != nil {
@@ -798,6 +812,7 @@ func sendFSSyncInOneCall(ctx context.Context, access daemonAccess, req fsSyncSen
 		}
 		return execReq
 	})
+	releaseOnce()
 	if err != nil {
 		// A call that was cut off (a timeout, Ctrl-C, a dropped connection) may have
 		// left the guest script's files behind, as on the chunked path.
@@ -817,21 +832,22 @@ func sendFSSyncInOneCall(ctx context.Context, access daemonAccess, req fsSyncSen
 
 // sendFSSyncInChunks uploads the archive and then extracts it in one more call. extracting says
 // that the upload was done, so an error is the last call's.
-func sendFSSyncInChunks(ctx context.Context, access daemonAccess, req fsSyncSend, script string, cleanup func(machine, guestArchive, nonce string)) (sent fsSyncSendResult, extracting bool, err error) {
+func sendFSSyncInChunks(ctx context.Context, access daemonAccess, req fsSyncSend, script string, initialChunkBytes int, cleanup func(machine, guestArchive, nonce string)) (sent fsSyncSendResult, extracting bool, err error) {
 	nonce := randomUploadNonce()
 	guestArchive := path.Join(fsSyncGuestTempDir, ".sw-sync-"+nonce+".tar.gz")
 	up, err := uploadVerifiedFileFromDiskViaDaemonExec(ctx, access, verifiedUploadRequest{
-		Machine:        req.Machine,
-		Dir:            req.Dir,
-		LocalHost:      req.LocalHost,
-		TargetPath:     guestArchive,
-		Mode:           "0600",
-		Data:           req.Archive,
-		DataPath:       req.ArchivePath,
-		TimeoutSeconds: req.TimeoutSeconds,
-		Arg0:           fsSyncArg0,
-		FailCode:       "SW_FS_SYNC_FAILED",
-		MismatchCode:   "SW_FS_SYNC_MISMATCH",
+		Machine:           req.Machine,
+		Dir:               req.Dir,
+		LocalHost:         req.LocalHost,
+		TargetPath:        guestArchive,
+		Mode:              "0600",
+		Data:              req.Archive,
+		DataPath:          req.ArchivePath,
+		InitialChunkBytes: initialChunkBytes,
+		TimeoutSeconds:    req.TimeoutSeconds,
+		Arg0:              fsSyncArg0,
+		FailCode:          "SW_FS_SYNC_FAILED",
+		MismatchCode:      "SW_FS_SYNC_MISMATCH",
 	})
 	if err != nil {
 		if fsSyncFailureNeedsCleanup(err) {

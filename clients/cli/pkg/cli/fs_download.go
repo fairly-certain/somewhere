@@ -285,6 +285,10 @@ func downloadVerifiedFileViaDaemonExec(
 		`if [ "$size" -le ` + strconv.FormatInt(chunkSize, 10) + ` ]; then printf 'INLINE %s %s %s\n' "$size" "$got_sha" "$mode"; base64 < "$target"; ` +
 		`else printf 'CHUNKED %s %s %s\n' "$size" "$got_sha" "$mode"; fi`
 
+	releaseProbe, waitErr := access.takeTransfer(ctx)
+	if waitErr != nil {
+		return verifiedDownloadResult{}, waitErr
+	}
 	var outBuf, errBuf bytes.Buffer
 	res, execErr := runDaemonExec(ctx, access, daemonExecRequest{
 		Machine:        req.Machine,
@@ -294,6 +298,7 @@ func downloadVerifiedFileViaDaemonExec(
 		StdoutWriter:   &outBuf,
 		StderrWriter:   &errBuf,
 	})
+	releaseProbe()
 	if execErr != nil {
 		// If the inline response itself exceeded a smaller provider broker limit, retry with
 		// a metadata-only probe and enter bounded chunked ranges at a reduced chunk size.
@@ -347,8 +352,11 @@ func downloadVerifiedFileViaDaemonExec(
 		wantSize, parseErr := strconv.ParseInt(fields[1], 10, 64)
 		wantSHA := strings.ToLower(fields[2])
 		srcMode := parseOptionalOctalMode(fields, 3)
-		whole := len(remainder) >= base64.StdEncoding.EncodedLen(int(max(wantSize, 0)))
-		if res.Truncated && !whole && parseErr == nil && wantSize > minChunk && isHexSHA256(wantSHA) {
+		if parseErr != nil || wantSize < 0 || !isHexSHA256(wantSHA) {
+			return verifiedDownloadResult{}, clierror.New("SW_CP_DOWNLOAD_FAILED", "invalid inline download metadata from guest")
+		}
+		decoded, decErr := io.ReadAll(base64.NewDecoder(base64.StdEncoding, strings.NewReader(remainder)))
+		if res.Truncated && (decErr != nil || int64(len(decoded)) < wantSize) && wantSize > minChunk {
 			// The provider kept only the start of the answer. The header came through, so read
 			// the file in ranges small enough for it.
 			dlRes, err := downloadChunkedRanges(ctx, access, req, resolvedMachine, wantSize, wantSHA, max(chunkSize/2, minChunk), execTimeout, arg0)
@@ -358,10 +366,6 @@ func downloadVerifiedFileViaDaemonExec(
 			dlRes.Mode = srcMode
 			return dlRes, nil
 		}
-		if parseErr != nil || wantSize < 0 || !isHexSHA256(wantSHA) {
-			return verifiedDownloadResult{}, clierror.New("SW_CP_DOWNLOAD_FAILED", "invalid inline download metadata from guest")
-		}
-		decoded, decErr := io.ReadAll(base64.NewDecoder(base64.StdEncoding, strings.NewReader(remainder)))
 		if decErr != nil {
 			return verifiedDownloadResult{}, clierror.New("SW_CP_DOWNLOAD_FAILED", "cannot decode downloaded file stream").WithCause(decErr)
 		}
@@ -755,20 +759,19 @@ func downloadChunkedRanges(
 							}
 							continue
 						}
-						// Some providers keep only the first part of a command's output (InstaBox: 1 MiB)
-						// and say so instead of failing. The same range would be cut again. swd also says so
-						// when it kept only part for the operation's result, though all of it came here.
-						whole := int64(cOut.Len()) >= int64(base64.StdEncoding.EncodedLen(int(task.length)))
-						if cRes.Truncated && !whole && chunkSize > minChunk {
-							recordErr(clierror.New("SW_CP_DOWNLOAD_FAILED",
-								fmt.Sprintf("chunk %d was cut short: %s returns less than %d bytes of output", task.index, resolvedMachine, chunkSize)), true, false)
-							return
-						}
 						rawB64 := cOut.String()
 						if rawB64 == "" {
 							rawB64 = cRes.Stdout
 						}
 						decoded, decErr := io.ReadAll(base64.NewDecoder(base64.StdEncoding, strings.NewReader(rawB64)))
+						// Some providers keep only the first part of a command's output (InstaBox: 1 MiB)
+						// and say so instead of failing. The same range would be cut again. swd also says so
+						// when it kept only part for the operation's result, though all of it came here.
+						if cRes.Truncated && (decErr != nil || int64(len(decoded)) < task.length) && chunkSize > minChunk {
+							recordErr(clierror.New("SW_CP_DOWNLOAD_FAILED",
+								fmt.Sprintf("chunk %d was cut short: %s returns less than %d bytes of output", task.index, resolvedMachine, chunkSize)), true, false)
+							return
+						}
 						if decErr != nil {
 							lastErr = clierror.New("SW_CP_CHECKSUM_MISMATCH",
 								fmt.Sprintf("chunk %d base64 decode failed", task.index)).WithCause(decErr)

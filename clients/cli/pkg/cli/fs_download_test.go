@@ -379,6 +379,115 @@ func TestMachineCPDownloadShrinksChunksForAProviderThatTruncatesOutput(t *testin
 	}
 }
 
+// wrapBase64Lines re-encodes s with 76-character MIME line wraps like bare `base64`.
+func wrapBase64Lines(s string) string {
+	stripped := strings.Map(func(r rune) rune {
+		if r == '\n' || r == '\r' || r == ' ' || r == '\t' {
+			return -1
+		}
+		return r
+	}, s)
+	var b strings.Builder
+	for i := 0; i < len(stripped); i += 76 {
+		end := min(i+76, len(stripped))
+		b.WriteString(stripped[i:end])
+		b.WriteByte('\n')
+	}
+	return b.String()
+}
+
+// Bare `base64` wraps lines at 76 chars (+1.3% newlines). A provider that truncates inside that
+// wrap margin still sends more bytes than StdEncoding.EncodedLen(rawSize), so the download must
+// decode first and fall back / halve chunks instead of treating the cut answer as whole.
+func TestMachineCPDownloadTruncatedWrappedBase64FallsBackAndHalves(t *testing.T) {
+	origChunk := fsReadChunkBytes
+	origMin := fsReadMinChunkBytes
+	origConc := fsReadMaxChunkConcurrency
+	origDelay := fsReadRetryBaseDelay
+	fsReadChunkBytes = 64 * 1024
+	fsReadMinChunkBytes = 16 * 1024
+	fsReadMaxChunkConcurrency = 1
+	fsReadRetryBaseDelay = time.Millisecond
+	t.Cleanup(func() {
+		fsReadChunkBytes = origChunk
+		fsReadMinChunkBytes = origMin
+		fsReadMaxChunkConcurrency = origConc
+		fsReadRetryBaseDelay = origDelay
+	})
+
+	outputCap := base64.StdEncoding.EncodedLen(int(fsReadChunkBytes)) + 500
+	guestHome := t.TempDir()
+	localDir := t.TempDir()
+
+	t.Run("inline", func(t *testing.T) {
+		data := makeDeterministicBytes(64 * 1024)
+		if err := os.WriteFile(filepath.Join(guestHome, "wrapped-inline.bin"), data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		f := startExecFakeDaemon(t)
+		cuts := 0
+		f.execHandler = func(args map[string]any) (int, string, string, *contract.ErrorDetail) {
+			code, stdout, stderr, failed := runGuestShellLocally(t, guestHome, args)
+			f.execTruncated = false
+			if hdr, rem, ok := strings.Cut(stdout, "\n"); ok && strings.HasPrefix(hdr, "INLINE ") {
+				wrapped := wrapBase64Lines(rem)
+				if len(wrapped) > outputCap {
+					f.execTruncated = true
+					cuts++
+					stdout = hdr + "\n" + wrapped[:outputCap]
+				}
+			}
+			return code, stdout, stderr, failed
+		}
+		dst := filepath.Join(localDir, "wrapped-inline.bin")
+		if _, _, err := f.run("", "machine", "cp", "9054:wrapped-inline.bin", dst); err != nil {
+			t.Fatalf("inline download failed on wrapped truncation: %v", err)
+		}
+		if got, err := os.ReadFile(dst); err != nil || !bytes.Equal(got, data) {
+			t.Fatalf("downloaded bytes mismatch: len=%d err=%v", len(got), err)
+		}
+		if cuts == 0 {
+			t.Fatal("expected inline wrapped output to be truncated inside newline margin")
+		}
+	})
+
+	t.Run("ranges", func(t *testing.T) {
+		data := makeDeterministicBytes(150 * 1024)
+		if err := os.WriteFile(filepath.Join(guestHome, "wrapped-ranges.bin"), data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		f := startExecFakeDaemon(t)
+		cuts := 0
+		f.execHandler = func(args map[string]any) (int, string, string, *contract.ErrorDetail) {
+			code, stdout, stderr, failed := runGuestShellLocally(t, guestHome, args)
+			f.execTruncated = false
+			argv, _ := args["argv"].([]any)
+			isChunkRead := len(argv) >= 3 && strings.Contains(argv[2].(string), `dd if="$target"`)
+			if isChunkRead {
+				wrapped := wrapBase64Lines(stdout)
+				if len(wrapped) > outputCap {
+					f.execTruncated = true
+					cuts++
+					stdout = wrapped[:outputCap]
+				} else {
+					stdout = wrapped
+				}
+			}
+			return code, stdout, stderr, failed
+		}
+		dst := filepath.Join(localDir, "wrapped-ranges.bin")
+		if _, _, err := f.run("", "machine", "cp", "9054:wrapped-ranges.bin", dst); err != nil {
+			t.Fatalf("chunked download failed on wrapped truncation: %v", err)
+		}
+		if got, err := os.ReadFile(dst); err != nil || !bytes.Equal(got, data) {
+			t.Fatalf("downloaded bytes mismatch: len=%d err=%v", len(got), err)
+		}
+		if cuts == 0 {
+			t.Fatal("expected chunked wrapped output to be truncated inside newline margin")
+		}
+	})
+}
+
 // swd marks a result cut when it kept only part of the output for it, though all of it was
 // streamed here. Nothing is missing then, so nothing is asked for again.
 func TestMachineCPDownloadTakesAWholeAnswerMarkedTruncated(t *testing.T) {

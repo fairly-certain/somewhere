@@ -137,7 +137,6 @@ func newExecCommand(options *globalOptions, daemon daemonPaths) *cobra.Command {
 			}
 			res, err := runDaemonExec(cmd.Context(), access, execReq)
 			ended := time.Now()
-			lateStdin := prepared.Unclaimed.arrived()
 
 			var exitErr error
 			execResult := cliExecResult{
@@ -156,7 +155,7 @@ func newExecCommand(options *globalOptions, daemon daemonPaths) *cobra.Command {
 				if status != 0 {
 					execResult.FailedPhase = "command"
 					exitErr = clierror.New("SW_EXEC_FAILED", fmt.Sprintf("command exited with status %d", status)).WithQuiet().WithExitCode(status)
-				} else if lateStdin {
+				} else if prepared.Unclaimed.arrived() {
 					execResult.FailedPhase = "command"
 					exitErr = errLateExecStdin()
 				}

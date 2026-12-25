@@ -70,7 +70,7 @@ func runMachineCreateMany(cmd *cobra.Command, options *globalOptions, daemon dae
 	}
 
 	creator := &machineCreator{cmd: cmd, access: access.withWriteIntent(), flags: f, explicit: explicit, pacer: newStartPacer(f.startWait, cmd.ErrOrStderr())}
-	settled := make(chan createdMachine)
+	settled := make(chan createdMachine, count)
 	slots := make(chan struct{}, createsInFlight)
 	var running sync.WaitGroup
 	for index := 1; index <= count; index++ {
@@ -183,6 +183,7 @@ func (c *machineCreator) create(ctx context.Context, target, key string) created
 		}
 		result, err := c.awaitCreate(ctx, op.ID, authority)
 		if err == nil {
+			c.pacer.succeeded()
 			machine.Result = &result
 			if c.flags.dryRun {
 				machine.Status = "checked" // A dry run makes no machine.

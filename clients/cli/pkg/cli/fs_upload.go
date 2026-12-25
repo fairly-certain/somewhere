@@ -93,6 +93,7 @@ type verifiedUploadRequest struct {
 	ForceStream        bool
 	Data               []byte
 	DataPath           string
+	InitialChunkBytes  int
 	TimeoutSeconds     int
 	Arg0               string
 	FailCode           string
@@ -336,6 +337,9 @@ func shellFlag(set bool) string {
 // way to the guest cannot carry is not lost: the upload starts over with chunks half as large.
 func uploadPayload(ctx context.Context, access daemonAccess, req verifiedUploadRequest, src uploadSource) (verifiedUploadResult, error) {
 	chunkSize := int64(fsWriteChunkBytes)
+	if req.InitialChunkBytes > 0 {
+		chunkSize = int64(req.InitialChunkBytes)
+	}
 	if chunkSize <= 0 {
 		chunkSize = 2 * 1024 * 1024
 	}
@@ -624,7 +628,9 @@ func uploadInChunks(ctx context.Context, access daemonAccess, req verifiedUpload
 	wg.Wait()
 
 	if err := cmpErr(firstErr, ctx.Err()); err != nil {
-		cleanupStaging()
+		if !isApprovalRequiredError(err) {
+			cleanupStaging()
+		}
 		return verifiedUploadResult{}, err
 	}
 
@@ -638,9 +644,9 @@ func uploadInChunks(ctx context.Context, access daemonAccess, req verifiedUpload
 		// A try before this one whose answer was lost may have put the file in place, or do so
 		// while this one runs, and take the parts away.
 		`placed() { [ -f "$target" ] && ( tmp="$target"; digest; [ "$got_sha" = "$want_sha" ] ); }; ` +
-		`mismatch() { if placed; then rm -f "$stage_prefix".p*; exit 0; fi; echo "$1" >&2; exit 65; }; ` +
+		`mismatch() { if placed; then [ -n "$4" ] && chmod "$4" "$target"; rm -f "$stage_prefix".p*; exit 0; fi; echo "$1" >&2; exit 65; }; ` +
 		`join() { i=0; while [ "$i" -lt "$parts" ]; do cat "$stage_prefix.p$i" || return 1; i=$((i+1)); done; }; ` +
-		`if [ ! -e "$stage_prefix.p0" ] && placed; then exit 0; fi; ` +
+		`if [ ! -e "$stage_prefix.p0" ] && placed; then [ -n "$4" ] && chmod "$4" "$target"; exit 0; fi; ` +
 		`tmp="$target.sw.tmp.$3.$$"; ` +
 		`trap 'rm -f "$tmp"' EXIT; ` +
 		`if [ "$8" = 1 ]; then ` +
@@ -672,7 +678,9 @@ func uploadInChunks(ctx context.Context, access daemonAccess, req verifiedUpload
 		}
 	})
 	if err != nil {
-		cleanupStaging()
+		if !isApprovalRequiredError(err) {
+			cleanupStaging()
+		}
 		return verifiedUploadResult{}, err
 	}
 	resolved(res.Machine)

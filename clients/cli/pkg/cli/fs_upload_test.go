@@ -343,6 +343,69 @@ func TestUploadHalvesChunksTheProviderCannotCarry(t *testing.T) {
 	}
 }
 
+// An SW_APPROVAL_REQUIRED refusal on a chunk or finalize call must leave staged
+// .sw-up-<nonce>.p* files intact and must not fire a cleanup exec.
+func TestUploadApprovalRequiredLeavesStagingAndSkipsCleanup(t *testing.T) {
+	uploadRetries(t, 0)
+	uploadChunks(t, 1024, 256)
+	origConc := fsWriteMaxChunkConcurrency
+	fsWriteMaxChunkConcurrency = 1
+	t.Cleanup(func() { fsWriteMaxChunkConcurrency = origConc })
+
+	for name, tc := range map[string]struct {
+		holdCall   int
+		wantCalls  int
+		wantStaged int
+	}{
+		"chunk":    {holdCall: 1, wantCalls: 2, wantStaged: 1},
+		"finalize": {holdCall: 3, wantCalls: 4, wantStaged: 3},
+	} {
+		t.Run(name, func(t *testing.T) {
+			guestHome, guestTmp := t.TempDir(), t.TempDir()
+			payload := makeIncompressiblePayload(3000) // 3 chunks + finalize
+			f := runGuestShellFake(t, guestHome, []string{"TMPDIR=" + guestTmp}, nil)
+			guest := f.execHandler
+			calls := 0
+			f.execHandler = func(args map[string]any) (int, string, string, *contract.ErrorDetail) {
+				call := calls
+				calls++
+				if call == tc.holdCall {
+					return 0, "", "", providerFault("SW_APPROVAL_REQUIRED", "approval required")
+				}
+				return guest(args)
+			}
+			_, _, err := f.run(string(payload), "fs", "write", "9054", filepath.Join(guestHome, "held.bin"))
+			if !isApprovalRequiredError(err) {
+				t.Fatalf("expected SW_APPROVAL_REQUIRED, got %v", err)
+			}
+			if len(f.sent) != tc.wantCalls {
+				t.Fatalf("sent %d calls, want %d (must not run cleanup exec)", len(f.sent), tc.wantCalls)
+			}
+			for i, sent := range f.sent {
+				argv, _ := sent.Arguments["argv"].([]any)
+				if len(argv) >= 3 {
+					if script, _ := argv[2].(string); strings.Contains(script, `.sw-up-$2".p*`) {
+						t.Fatalf("unexpected cleanup exec at call %d", i)
+					}
+				}
+			}
+			entries, readErr := os.ReadDir(guestTmp)
+			if readErr != nil {
+				t.Fatal(readErr)
+			}
+			staged := 0
+			for _, e := range entries {
+				if strings.HasPrefix(e.Name(), ".sw-up-") && strings.Contains(e.Name(), ".p") {
+					staged++
+				}
+			}
+			if staged != tc.wantStaged {
+				t.Fatalf("found %d staged chunk files, want %d left intact", staged, tc.wantStaged)
+			}
+		})
+	}
+}
+
 func TestFSWriteChunkedBinaryPayloadReassemblesAndVerifiesSHA256(t *testing.T) {
 	guestHome := t.TempDir()
 	guestTmp := t.TempDir()
@@ -418,7 +481,7 @@ func TestFSWriteParallelStagingReachesAndKeepsItsConcurrencyBound(t *testing.T) 
 	defer cancelBarrier()
 	hooks := &guestShellFakeHooks{
 		beforeExec: func(_ int, argv []string) {
-			if len(argv) >= 3 && strings.Contains(argv[2], ".sw-up-") && !strings.Contains(argv[2], "mv -f") {
+			if len(argv) >= 3 && strings.Contains(argv[2], ".sw-up-") && !strings.Contains(argv[2], "stage_prefix=") {
 				// The first chunks wait for each other, so the peak is the bound and not luck.
 				switch n := arrived.Add(1); {
 				case n < bound:

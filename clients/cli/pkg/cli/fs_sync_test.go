@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 
@@ -1116,6 +1117,88 @@ func TestFSSyncSurvivesOneLostAnswer(t *testing.T) {
 			}
 		}
 	}
+}
+
+// When the single-exec sync hits a body limit, fallback must start directly at halved
+// chunks instead of re-attempting the exact same oversized single-exec upload.
+func TestFSSyncOneCallBodyLimitFallsBackToHalvedChunks(t *testing.T) {
+	uploadRetries(t, 0)
+	guestHome, guestTmp, src := t.TempDir(), t.TempDir(), t.TempDir()
+	writeSyncTree(t, src, map[string]syncTestFile{
+		"blob.bin": {data: string(makeIncompressiblePayload(900)), mode: 0o644},
+	})
+	want := snapshotSyncTree(t, src)
+	entries, err := collectFSSyncEntries([]string{src}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	archive, err := buildFSSyncArchive(entries)
+	if err != nil {
+		t.Fatal(err)
+	}
+	archiveTmp := shrinkSyncChunks(t, len(archive)+64)
+	origMin := fsWriteMinChunkBytes
+	fsWriteMinChunkBytes = max(len(archive)/4, 64)
+	t.Cleanup(func() { fsWriteMinChunkBytes = origMin })
+
+	carries := len(archive) - 100
+	f := runGuestShellFake(t, guestHome, []string{"TMPDIR=" + guestTmp}, nil)
+	guestExec := f.execHandler
+	guestTerm := f.termFrames
+	var mu sync.Mutex
+	oversizedCalls := 0
+	var streamSizes []int
+	f.execHandler = func(args map[string]any) (int, string, string, *contract.ErrorDetail) {
+		stdin, _ := args["stdin"].(string)
+		if stdin != "" && base64.StdEncoding.DecodedLen(len(stdin)) > carries {
+			mu.Lock()
+			oversizedCalls++
+			mu.Unlock()
+			return 0, "", "", providerFault("SW_BROKER_BODY_LIMIT", "exec: request body exceeded limit")
+		}
+		return guestExec(args)
+	}
+	f.termFrames = func(opID string, inputs func() []contract.TerminalInput) []contract.TerminalFrame {
+		var raw []byte
+		for _, in := range inputs() {
+			if in.Kind == contract.TerminalInputKindStdin && in.DataBase64 != nil {
+				chunk, _ := base64.StdEncoding.DecodeString(*in.DataBase64)
+				raw = append(raw, chunk...)
+			}
+		}
+		if len(raw) > 0 {
+			decodedLen := base64.StdEncoding.DecodedLen(len(raw))
+			mu.Lock()
+			streamSizes = append(streamSizes, decodedLen)
+			if decodedLen > carries {
+				oversizedCalls++
+			}
+			mu.Unlock()
+		}
+		return guestTerm(opID, inputs)
+	}
+
+	stdout, stderr, err := f.run("", "fs", "sync", "9054", src, "app", "-o", "json")
+	if err != nil {
+		t.Fatalf("fs sync fallback failed: %v stderr=%q", err, stderr)
+	}
+	var rec fsSyncRecord
+	if err := json.Unmarshal([]byte(stdout), &rec); err != nil {
+		t.Fatalf("invalid json: %v (%q)", err, stdout)
+	}
+	if oversizedCalls != 1 {
+		t.Fatalf("expected exactly 1 oversized single-call attempt before halving, got %d", oversizedCalls)
+	}
+	if rec.Chunks < 2 {
+		t.Fatalf("expected halved chunked fallback (>=2 chunks), got %+v", rec)
+	}
+	for i, sz := range streamSizes {
+		if sz > carries {
+			t.Fatalf("streamed chunk %d decoded to %d bytes, exceeds limit %d", i, sz, carries)
+		}
+	}
+	assertSyncTreesEqual(t, snapshotSyncTree(t, filepath.Join(guestHome, "app")), want)
+	assertNoSyncLeftovers(t, guestHome, guestTmp, archiveTmp)
 }
 
 // A sync that swd holds for an approval is not cleaned up after: the cleanup would be a

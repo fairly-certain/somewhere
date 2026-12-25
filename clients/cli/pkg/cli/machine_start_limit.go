@@ -115,26 +115,56 @@ func (p *startPacer) ready(ctx context.Context) error {
 	for {
 		p.mu.Lock()
 		refused, now := p.refused, startLimitTime.now()
-		var wait time.Duration
-		if !p.openAt.IsZero() {
-			wait = max(p.openAt.Sub(now), p.lastSent.Add(startLimitSpacing).Sub(now))
-			if wait <= 0 {
-				p.lastSent = now
-			}
-		}
-		p.mu.Unlock()
 		if refused != nil {
+			p.mu.Unlock()
 			return refused
 		}
+		if p.openAt.IsZero() {
+			p.mu.Unlock()
+			return nil
+		}
+		slot := p.openAt
+		if !p.lastSent.IsZero() {
+			if spaced := p.lastSent.Add(startLimitSpacing); spaced.After(slot) {
+				slot = spaced
+			}
+		}
+		if now.After(slot) {
+			slot = now
+		}
+		p.lastSent = slot
+		wait := slot.Sub(now)
+		p.mu.Unlock()
 		if wait > 0 {
 			_ = startLimitTime.sleep(ctx, wait)
 		}
 		if ctx.Err() != nil {
 			return clierror.New("SW_OPERATION_CANCELLED", "stopped before the machine was created").WithExitCode(exitOperationCancelled)
 		}
-		if wait <= 0 {
+		p.mu.Lock()
+		refused = p.refused
+		reopened := p.openAt.After(slot)
+		p.mu.Unlock()
+		if refused != nil {
+			return refused
+		}
+		if !reopened {
 			return nil
 		}
+	}
+}
+
+// succeeded clears sticky pacing once a create finishes without hitting the limit
+// after the current backoff window has passed.
+func (p *startPacer) succeeded() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.openAt.IsZero() {
+		return
+	}
+	if !startLimitTime.now().Before(p.openAt) {
+		p.openAt = time.Time{}
+		p.lastSent = time.Time{}
 	}
 }
 
