@@ -551,7 +551,7 @@ func TestFanoutChunksShareOneLimit(t *testing.T) {
 	daemon, _ := runGuestShellFakeWithHooks(t, home, []string{"TMPDIR=" + t.TempDir()}, &guestShellFakeHooks{
 		beforeExec: func(_ int, argv []string) {
 			// The call that puts the chunks together carries none.
-			if !strings.Contains(argv[2], "mv -f") {
+			if !strings.Contains(argv[2], "stage_prefix=") {
 				chunks.Add(1)
 				if len(limit) != 1 {
 					t.Error("a chunk is on its way without a place in the limit")
