@@ -276,6 +276,15 @@ jobs:
         with:
           bun-version: 1.4.3
           no-cache: true
+      # The prebuilt cargo-deny the Makefile pins, checked by SHA-256. Without it rust-deny
+      # builds the same version from source, about 50 s of all 16 vCPUs.
+      - name: Read the cargo-deny pin
+        id: pins
+        run: echo "cargo-deny=$(sed -n 's/^CARGO_DENY_VERSION ?= //p' Makefile)" >> "${GITHUB_OUTPUT}"
+      - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
+        with:
+          tool: cargo-deny@${{ steps.pins.outputs.cargo-deny }}
+          fallback: none
       - name: Rust workspace gates
         run: make rust
 
