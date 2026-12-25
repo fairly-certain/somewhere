@@ -40,6 +40,15 @@ func newMachineDoctor(options *globalOptions, daemon daemonPaths, hostVersion st
 			if home, homeErr := os.UserHomeDir(); homeErr == nil {
 				result.HostChecks = append(result.HostChecks, doctorGCPContextChecks(options.config, home, nil, nil)...)
 			}
+			if invErr == nil {
+				notices, err := bundleNotices(cmd.Context(), options, daemon, access.client, false)
+				if err != nil && !isViewUnknownErr(err) {
+					result.Warnings = append(result.Warnings, fmt.Sprintf("cannot compare the bundles swd runs with the ones installed: %v", refusedAt(err)))
+				}
+				for _, notice := range notices {
+					result.HostChecks = append(result.HostChecks, cliHostCheck{Subject: "bundle", Name: notice.Name, Level: "warn", Message: notice.Message, Fix: notice.Fix})
+				}
+			}
 			if isDaemonNotInstalledErr(invErr) {
 				if structured(options.format) {
 					if renderErr := renderMachineDoctor(cmd, options, result); renderErr != nil {

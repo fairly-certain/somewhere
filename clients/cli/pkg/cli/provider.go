@@ -31,8 +31,8 @@ import (
 // forge provider writes, checks and installs a provider kind built outside every Forge
 // checkout on forge-sdk (docs/proposals/forge/core-platform/provider-kinds-k3.md). new writes
 // the package, conform builds it and runs forge-conform against it as forged would host it,
-// and install copies its executable and manifest into the bundles directory beside
-// forge.yaml, from where forged serves it at its next start.
+// and install copies its executable and manifest into the bundle store, from where forged
+// serves it once it restarts.
 
 // fetchLock is whether new runs cargo fetch to complete the kind's lock; tests turn it off.
 var fetchLock = true
@@ -118,7 +118,7 @@ func newProviderCommand(options *globalOptions, daemon daemonPaths) *cobra.Comma
 		newProviderBenchCommand(options),
 		newCommand,
 		conformCommand,
-		newBundleInstallCommand(options, daemon, "Install a provider kind's bundle into the canonical bundles store, served from swd's next start"),
+		newBundleInstallCommand(options, daemon, "Install a provider kind's bundle into the canonical bundles store, and say which generation swd runs now"),
 		newProviderSignCommand(),
 		newProviderSignerCommand(options),
 		newProviderSearchCommand(options),
@@ -142,8 +142,9 @@ func newBundleInstallCommand(options *globalOptions, daemon daemonPaths, short s
 			"the canonical bundles/<bundle>/ store, with install.json recording the executable's SHA-256 and the digest of the\n" +
 			"last conformance report of the same build, when there is one. When --instance is set, also registers the instance\n" +
 			"in ~/.config/somewhere/config.toml (preserving existing instances). When --allow-destinations is set and the bundle\n" +
-			"names destinations, adds the statement that lets swd grant them to policy.yaml beside config.toml. swd serves the\n" +
-			"kind from its next start.",
+			"names destinations, adds the statement that lets swd grant them to policy.yaml beside config.toml.\n" +
+			"swd keeps running the generation it has until it restarts. Install restarts nothing: it prints the generation\n" +
+			"installed, the one running now and the command that switches.",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			dir := "."
 			if len(args) == 1 {
@@ -908,16 +909,16 @@ func providerInstallWithDaemon(ctx context.Context, out, errOut io.Writer, optio
 	if err != nil {
 		return err
 	}
-	return installBuiltProviderBundleWithDaemon(out, options, daemon, dir, executable, bundle, instance, allowDestinations)
+	return installBuiltProviderBundleWithDaemon(ctx, out, options, daemon, dir, executable, bundle, instance, allowDestinations)
 }
 
 // installBuiltProviderBundle installs the built kind from dir: its executable and the bundle
 // directory its manifest was written to.
 func installBuiltProviderBundle(out io.Writer, options *globalOptions, dir, executable, bundle, instance string, allowDestinations bool) error {
-	return installBuiltProviderBundleWithDaemon(out, options, daemonPaths{}, dir, executable, bundle, instance, allowDestinations)
+	return installBuiltProviderBundleWithDaemon(context.Background(), out, options, daemonPaths{}, dir, executable, bundle, instance, allowDestinations)
 }
 
-func installBuiltProviderBundleWithDaemon(out io.Writer, options *globalOptions, daemon daemonPaths, dir, executable, bundle, instance string, allowDestinations bool) error {
+func installBuiltProviderBundleWithDaemon(ctx context.Context, out io.Writer, options *globalOptions, daemon daemonPaths, dir, executable, bundle, instance string, allowDestinations bool) error {
 	manifestText, err := os.ReadFile(filepath.Join(bundle, "manifest.json")) // #nosec G304 -- written by the kind just now.
 	if err != nil {
 		return err
@@ -999,7 +1000,7 @@ func installBuiltProviderBundleWithDaemon(out io.Writer, options *globalOptions,
 		return lockErr
 	}
 	_, commitErr := commitContentAddressedBundleWithSigners(
-		context.Background(),
+		ctx,
 		filepath.Join(filepath.Dir(cfgPath), bundleSigners),
 		into,
 		manifest.Bundle,
@@ -1013,7 +1014,8 @@ func installBuiltProviderBundleWithDaemon(out io.Writer, options *globalOptions,
 	if commitErr != nil {
 		return commitErr
 	}
-	_, _ = fmt.Fprintf(out, "Installed %s into %s; swd serves the %s kind from its next start.\n", manifest.Bundle, into, manifest.Provider.Kind)
+	_, _ = fmt.Fprintf(out, "Installed %s into %s.\n", manifest.Bundle, into)
+	reportInstalledGeneration(ctx, out, daemon, bundlesRoot, manifest.Bundle, genDigest)
 	if _, ok := record["conformance"]; !ok {
 		_, _ = fmt.Fprintln(out, "No conformance report of this build was found: run sw provider conform first to record one.")
 	}

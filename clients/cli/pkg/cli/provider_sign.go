@@ -405,7 +405,8 @@ func providerInstallUntrustedWithDaemon(ctx context.Context, out io.Writer, opti
 	if commitErr != nil {
 		return commitErr
 	}
-	_, _ = fmt.Fprintf(out, "Installed %s untrusted, signed by %s, into %s; swd runs it in the second tier's box from its next start.\n", snap.bundleID, signer, into)
+	_, _ = fmt.Fprintf(out, "Installed %s untrusted, signed by %s, into %s. swd runs it in the second tier's box.\n", snap.bundleID, signer, into)
+	reportInstalledGeneration(ctx, out, daemon, bundlesRoot, snap.bundleID, snap.genDigest)
 	if _, ok := record["conformance"]; !ok {
 		_, _ = fmt.Fprintln(out, "No conformance report of this build was found: its class stays evidence-only until a passing report is recorded and a person raises it with module.class.v1.")
 	}

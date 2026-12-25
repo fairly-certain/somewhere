@@ -39,7 +39,7 @@ The runner uses a disposable runtime. It checks instance scope and crashes the b
    socket = "/home/your-user/.local/state/sw-boxlite/boxlite.sock"
    ```
 
-   The bundle loads on the daemon's next start. Check the provider and request it explicitly for offline workloads.
+   The bundle loads when `swd` restarts, with the command `sw provider install` printed. Check the provider and request it explicitly for offline workloads.
 
    ```sh
    sw provider list --refresh

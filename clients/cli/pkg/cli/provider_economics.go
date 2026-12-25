@@ -16,6 +16,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/contract"
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/output"
 )
 
 // providerBenchmarkDir returns the local benchmark JSONL directory used to
@@ -43,7 +44,7 @@ func newProviderListCommand(options *globalOptions, daemon daemonPaths) *cobra.C
 		Use:     "list",
 		Aliases: []string{"ls"},
 		Short:   "List configured compute providers with health, capacity, pricing, and live quotas",
-		Long:    "Reads the providers View from swd, including each provider's billing model, price tiers, included allowance, wallet balance, and live quota usage. --refresh asks swd to re-observe providers now.",
+		Long:    "Reads the providers View from swd, including each provider's billing model, price tiers, included allowance, wallet balance, and live quota usage. --refresh asks swd to re-observe providers now. A warning on stderr names a provider whose bundle isn't the one installed, or has another copy behind it, and the fix.",
 		Args:    cobra.NoArgs,
 		Annotations: map[string]string{
 			skipConfigAnnotation:     "true",
@@ -55,9 +56,17 @@ func newProviderListCommand(options *globalOptions, daemon daemonPaths) *cobra.C
 			if err != nil {
 				return printRefusal(cmd, options.format, err)
 			}
-			return printObserved(cmd, options.format, view, func(w io.Writer) error {
+			if err := printObserved(cmd, options.format, view, func(w io.Writer) error {
 				return renderProvidersViewTableWithPeers(w, view, peerDisplayNames(cmd.Context(), daemon.clientForCmd(cmd)))
-			})
+			}); err != nil || options.quiet || options.format == output.Quiet {
+				return err
+			}
+			// The table is the answer, so a failed comparison is left to sw doctor to report.
+			notices, _ := bundleNotices(cmd.Context(), options, daemon, daemon.clientForCmd(cmd), true)
+			for _, notice := range notices {
+				_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "warning: %s. Fix: %s\n", notice.Message, notice.Fix)
+			}
+			return nil
 		},
 	}
 	command.Flags().BoolVar(&refresh, "refresh", false, "Ask swd to re-observe providers now and wait for that read")

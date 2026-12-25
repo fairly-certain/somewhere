@@ -165,7 +165,7 @@ The [Fly Machines bundle](../../providers/compute/fly-machines/README.md) enrols
 
 ### Building and installing a provider bundle
 
-Each bundle compiles to a standalone native binary and installs into `~/.config/somewhere/bundles/`:
+Each bundle compiles to a standalone native binary and installs into the bundle store, `~/.local/state/somewhere/bundles/`:
 
 ```bash
 # Install workspace dependencies once at the repository root
@@ -174,6 +174,17 @@ bun install --frozen-lockfile
 (cd providers/compute/daytona && bun test && bun run build)
 sw provider install providers/compute/daytona
 ```
+
+`swd` keeps running the generation it has until it restarts, and `install` restarts nothing. It prints the generation installed, the one running now and the command that switches:
+
+```
+Installed sw-kind-daytona into ~/.local/state/somewhere/bundles/sw-kind-daytona.
+  installed: sha256:22943ae6...
+  running:   sha256:d3570b36...
+swd keeps running the old one until it restarts. To switch: systemctl --user restart swd.service
+```
+
+`sw provider list` and `sw doctor` warn while a provider runs a generation other than the installed one. They also name copies in `~/.config/somewhere/bundles/`, where older releases installed, that the store hides.
 
 Store credentials in `~/.config/somewhere/secrets.env` (`0600`, never committed or printed):
 
@@ -282,7 +293,7 @@ Use this end-to-end checklist when building an external Bundle Protocol 2 comput
    sw provider add acme --instance acme-us
    sw provider list --refresh
    ```
-   `sw provider install --instance <id>` copies the executable, `manifest.json`, `schemas.json`, and matching conformance report digest into `~/.config/somewhere/bundles/<bundle>/`, registers the instance in `~/.config/somewhere/config.toml`, and serves the provider from `swd` on reload.
+   `sw provider install --instance <id>` copies the executable, `manifest.json`, `schemas.json`, and matching conformance report digest into `~/.local/state/somewhere/bundles/<bundle>/`, registers the instance in `~/.config/somewhere/config.toml`, and prints the command that restarts `swd` so it serves the provider.
    When the bundle declares destinations, `swd` grants each one at the module's start as its own `access.grant.v1`, and `policy.yaml` beside `config.toml` must allow that grant.
    `--allow-destinations` adds the statement `daemon-grants-<bundle>` to `policy.yaml` when it is absent.
    It creates the file as a `user` layer with mode `0600` when it is missing, and otherwise keeps the file's statements, comments and mode.
