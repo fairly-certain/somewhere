@@ -417,8 +417,8 @@ func (r *run) untriedMachine(j *job) bool {
 }
 
 // slowest is the job that has run longest with one copy, once it is a quarter, and at least
-// leastLate, over what a finished job usually took: before that it is as likely to end by itself. It returns how long
-// to wait when none is that old yet. r.mu is held.
+// leastLate, over what a finished job usually took: until then it may well end by itself. It
+// returns how long to wait when none is that old yet. r.mu is held.
 func (r *run) slowest(machine string) (*job, time.Duration) {
 	if len(r.took) == 0 {
 		return nil, 0

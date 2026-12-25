@@ -479,6 +479,10 @@ type daemonExecRequest struct {
 	StdinReader    io.Reader
 	StdoutWriter   io.Writer
 	StderrWriter   io.Writer
+	// FinishSubmit sends the Intent whole even when ctx ends meanwhile, for a caller that
+	// cancels calls as a matter of course: one cut off here would leave its Intent on disk for
+	// the next command to report as lost.
+	FinishSubmit bool
 }
 
 type daemonExecResult struct {
@@ -738,7 +742,11 @@ func runDaemonExec(ctx context.Context, access daemonAccess, req daemonExecReque
 			return daemonExecResult{}, err
 		}
 	}
-	op, _, authority, err := access.submitRoot(ctx, capability.MachineExecV1, key, explicit, args)
+	submitCtx := ctx
+	if req.FinishSubmit {
+		submitCtx = context.WithoutCancel(ctx)
+	}
+	op, _, authority, err := access.submitRoot(submitCtx, capability.MachineExecV1, key, explicit, args)
 	if err != nil {
 		return daemonExecResult{}, refusedAt(err)
 	}

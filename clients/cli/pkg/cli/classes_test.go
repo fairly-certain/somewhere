@@ -117,6 +117,7 @@ var commandClasses = map[string]commandClass{
 	"env down":                            classDaemon,
 	"env up":                              classDaemon,
 	"exec":                                classDaemon,
+	"fanout":                              classDaemon,
 	"fleet":                               classDaemon,
 	"fleet adopt":                         classDaemon,
 	"fleet approve":                       classDaemon,

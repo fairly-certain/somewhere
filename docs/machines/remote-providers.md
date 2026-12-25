@@ -115,7 +115,55 @@ sw artifacts materialize <artifact-id> apple/runner dist/app.bin
 
 For multi-service remote sandboxes, a single-port ingress proxy (for example port `30000`) routes frontend and API paths through remote edge HTTPS with HTTP/2 + gzip, avoiding multi-sandbox identity clashes and direct-port firewall blocks.
 
-## 5. Stop and delete temporary machines
+## 5. Split one job over many machines
+
+`sw fanout` is for work that falls into pieces that do not need each other, such as rendering
+a film in parts, running a test suite in shards or processing a list of files. It makes the
+machines, hands out the pieces, brings the results back and destroys the machines:
+
+```bash
+sw fanout --machines 16 --provider boat --sync . --setup 'npm ci' \
+  --jobs 0-33 --collect 'out/{n}.*' --out frames -- node render.js --part '{n}'
+```
+
+- **Jobs.** `--jobs` takes numbers, ranges and names: `0-33`, `001-120`, `1,4,intro`. `{n}` stands
+  for the job in the command and in `--collect`, and the command also sees it as `$SW_JOB`.
+  Write `'{n}'` in quotes: zsh reads a bare `{n}` before a redirection as its own. A command
+  given as one argument with a space in it runs in a shell.
+- **Machines.** They are made without credentials, never more than there are jobs, and each
+  starts on its first job as soon as it is ready. A provider that says too many machines started
+  this minute is waited for. One that says so for the hour is not: the run goes on with the
+  machines it has.
+- **The folder.** `--sync` sends what Git would, so `.gitignore` is respected, even outside a
+  repository. `--include` adds ignored files, such as a model or a build.
+- **Failures.** A job whose machine fails moves to another, and a new machine takes the place of
+  the lost one when jobs still wait. A command that fails is run once more (`--retries`). The
+  exit status is not zero when any job never succeeded, and each such job is named with the end
+  of what it printed.
+- **Slow jobs.** Once machines are idle, a job that is a quarter, and at least 2 seconds, over the
+  usual time gets a second copy. The first to finish is kept and the other is stopped. Pass
+  `--no-copies` when a job must not run twice, for example because it writes to a service.
+- **Results.** Files are written under `--out` by their path below the last folder the pattern
+  names in full, so `out/{n}.*` gives `frames/3.mp4`. No file of a job appears there until all of
+  them have arrived and match their checksum. `--logs` keeps what each job printed.
+- **Cost.** A provider that bills for each machine needs `--allow-payg`. The machines are destroyed
+  at the end, after an error and on Ctrl-C. One that could not be is named, and the command fails.
+
+While a job is being worked on, run it with `--reuse`. The first run makes the machines and
+`--keep` leaves them up. The next sends only the files that changed, and runs the setup command
+again only when it or a file did. Leave `--keep` out of the last run, and the machines go:
+
+```bash
+sw fanout --reuse film --keep --machines 8 --sync . --setup 'npm ci' --jobs 0-33 \
+  --collect 'out/{n}.*' --out frames -- node render.js --part '{n}'
+```
+
+`-o json` prints each job and machine with its times. The machine times are sums over all the
+machines, and `collect` includes the call to the machine as well as the files.
+
+`sw dev fanout` is another command: it runs this repository's own checks on copies of its checkout.
+
+## 6. Stop and delete temporary machines
 
 Always destroy temporary cloud sandboxes before handover so they stop consuming included pool hours or wallet budget. For a running machine with no uncommitted work, `sw machine destroy --yes` scans the guest, stops it cleanly if the provider requires a stopped state, and deletes it in one step:
 
@@ -131,7 +179,7 @@ sw machine destroy boat-small/app-check --yes --force
 
 `swd` refreshes the `providers` View automatically after create, stop, delete, and checkpoint operations; check `sw provider list` (or `--refresh` for an immediate synchronous poll) to confirm `0/... running`.
 
-## 6. Benchmark and seal reusable snapshots
+## 7. Benchmark and seal reusable snapshots
 
 Run repeatable provider benchmarks (parallel boot, exec RTT, ingress waterfall, zero-leak teardown) with rolling 7-day regression checks:
 
@@ -142,7 +190,7 @@ sw provider bench history boat
 
 Before capturing a reusable golden snapshot on any remote VM, run your workload's guest seal helper so host-unique Tailscale state and temporary SSH keys are stripped, systemd services are stopped cleanly while staying enabled for fresh boots, and no git remote carries embedded credentials.
 
-## 7. Supported remote compute and network providers
+## 8. Supported remote compute and network providers
 
 Somewhere ships twelve `@somewhere/provider-sdk` compute bundles under `providers/compute/` (the eight full-lifecycle remote cloud providers below, `fly-machines` for existing Fly apps, and local bundles `podman`, `boxlite`, and `browser-unkernel`), plus two network/VPN gateway bundles under `providers/network/` (`vpn-boat`, `vpn-gcp`) and three ingress bundles under `providers/ingress/`. To author a new provider kind, follow the [TypeScript provider SDK guide](../../sdk/ts/provider-sdk/GUIDE.md) or the [Rust `sw-sdk` guide](../../sdk/rust/GUIDE.md).
 
@@ -257,7 +305,7 @@ sw provider bench modal --mode generic
 sw provider bench history daytona
 ```
 
-## 8. Authoring & Conforming a New Compute Provider
+## 9. Authoring & Conforming a New Compute Provider
 
 Use this end-to-end checklist when building an external Bundle Protocol 2 compute provider or adding a new bundle under `providers/compute/<kind>/`:
 
