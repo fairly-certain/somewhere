@@ -3,7 +3,10 @@
 
 .PHONY: descriptor-counts scorecard-local p7 p7-quick p7-run eval-quick eval-tier0 eval-suite statecharts scorecard-check scorecard-ratchet dev-loop-measures mutants-kernel mutants-diff
 
-SWD_HARNESS_RELEASE := target/release/swd-harness
+# The daemon P7 measures. CI's quick run takes the gates profile, optimised without LTO; the
+# full run and a quick run elsewhere keep release (docs/contributing/gates.md).
+P7_PROFILE ?= release
+P7_HARNESS = target/$(P7_PROFILE)/swd-harness
 
 p7:
 	@$(MAKE) --no-print-directory p7-run P7_FLAG=-p7 P7_KIND=full P7_TIMEOUT=90m P7_RUNS=1
@@ -13,14 +16,14 @@ p7-quick:
 
 P7_STORES ?= $(HOME)/.cache
 p7-run: swd-debug
-	cargo build -p swd --locked --release --features harness --bin swd-harness
+	cargo build -p swd --locked --profile $(P7_PROFILE) --features harness --bin swd-harness
 	@mkdir -p "$(dir $(SCORECARD))"; rm -f "$(SCORECARD)"; log="$$(mktemp)"; tmp="$$(mktemp -d)"; \
 	stores="$$(mkdir -p "$(P7_STORES)" && mktemp -d "$(P7_STORES)/fp7.XXXXXX")" || exit 1; trap 'rm -rf "$$tmp" "$$log" "$$stores"' EXIT; \
 	[ $${#stores} -le 52 ] || { echo "p7-$(P7_KIND): $$stores is longer than 52 bytes, too long for the daemons' socket paths under it; set P7_STORES to a shorter folder on a disk" >&2; exit 2; }; \
 	echo "p7-$(P7_KIND): the test daemons' stores are under $$stores"; \
 	$(PRINT_REGISTRY) >"$$tmp/registry.json" || exit 1; \
 	export SOMEWHERE_SCORECARD="$(abspath $(SCORECARD))" SOMEWHERE_SCORECARD_COMMIT="$(SCORECARD_COMMIT)" SOMEWHERE_SKILLS_REGISTRY="$$tmp/registry.json" \
-		SOMEWHERE_SWD_HARNESS="$(abspath $(SWD_HARNESS_RELEASE))" SOMEWHERE_GATES_REQUIRED=1 TMPDIR="$$stores"; \
+		SOMEWHERE_SWD_HARNESS="$(abspath $(P7_HARNESS))" SOMEWHERE_GATES_REQUIRED=1 TMPDIR="$$stores"; \
 	worst=0; failed() { echo "p7-$(P7_KIND): $$1 failed with status $$2; the run goes on to the next step" >&2; [ "$$2" -le $$worst ] || worst=$$2; }; \
 	run=1; while :; do \
 		attempt=; [ "$(P7_RUNS)" -eq 1 ] || { attempt=$$run; echo "p7-$(P7_KIND): run $$run of up to $(P7_RUNS)"; }; \
