@@ -133,7 +133,7 @@ sw fanout --machines 16 --provider boat --sync . --setup 'npm ci' \
 - **Machines.** They are made without credentials, never more than there are jobs, and each
   starts on its first job as soon as it is ready. A provider that says too many machines started
   this minute is waited for. One that says so for the hour is not: the run goes on with the
-  machines it has.
+  machines it has. `--memory-mib` asks for larger machines, as in `sw machine create`.
 - **The folder.** `--sync` sends what Git would, so `.gitignore` is respected, even outside a
   repository. `--include` adds ignored files, such as a model or a build.
 - **Failures.** A job whose machine fails moves to another, and a new machine takes the place of
@@ -151,7 +151,11 @@ sw fanout --machines 16 --provider boat --sync . --setup 'npm ci' \
   earlier job's files are never taken for this one's. Links are followed inside the folder only:
   a job that left one leading out says how many were left out.
 - **Cost.** A provider that bills for each machine needs `--allow-payg`. The machines are destroyed
-  at the end, after an error and on Ctrl-C. One that could not be is named, and the command fails.
+  at the end, after an error and on Ctrl-C. The results are printed as soon as the last job ends,
+  and the command ends once `swd` has begun every delete, which it finishes by itself. A delete that
+  fails later is an alert in `sw view notifications`, and is in `sw operation list --state failed`. In a
+  script that must know, `--wait` waits for the machines to go, and fails and names any that is left.
+  The command does the same without it when `swd` and `sw` are of different builds.
 
 While a job is being worked on, run it with `--reuse`. The first run makes the machines and
 `--keep` leaves them up. The next sends only the files that changed, and runs the setup command

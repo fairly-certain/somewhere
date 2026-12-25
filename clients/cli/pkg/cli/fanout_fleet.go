@@ -6,9 +6,11 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"path"
 	"path/filepath"
@@ -23,6 +25,8 @@ import (
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/capability"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/clierror"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/contract"
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/kernel"
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/version"
 )
 
 // fanoutInlineBytes is the largest archive a job answers with. As base64 inside JSON it stays
@@ -41,6 +45,10 @@ var (
 	// fanoutSettle is how long a start that was under way is given to end after a cancel, so
 	// that there is a machine to destroy and not one that appears later.
 	fanoutSettle = 90 * time.Second
+	// fanoutHandOver is how long a delete is watched until swd has begun it.
+	fanoutHandOver = 5 * time.Second
+	// fanoutHandOverPoll is the pause between two looks at it.
+	fanoutHandOverPoll = 50 * time.Millisecond
 )
 
 // fanoutTransfers is how many chunks of 2 MiB a whole run sends or reads at once. Each machine
@@ -53,6 +61,9 @@ type fanoutFleet struct {
 	localHost string
 	instance  string
 	workdir   string // under the guest's home
+	memoryMiB int    // of a new machine, 0 for the provider's own
+	// waitDestroyed waits until machines are gone, where otherwise swd is left to it.
+	waitDestroyed bool
 	// existing are kept machines by name, true when running.
 	existing map[string]bool
 	// tree lists and packs the folder. It runs once, while the first machines start.
@@ -120,21 +131,31 @@ func (f *fanoutFleet) target(machine string) string { return f.instance + "/" + 
 // operate runs one machine Operation to its end. A cancelled ctx cancels the Operation and
 // still waits for it: the machine it was making must exist before it can be destroyed.
 func (f *fanoutFleet) operate(ctx context.Context, name string, args map[string]any) error {
-	key, err := newIntentKey()
+	op, authority, err := f.submit(ctx, name, args)
 	if err != nil {
 		return err
 	}
-	settle := context.WithoutCancel(ctx)
-	op, _, authority, err := f.access.submitRoot(settle, name, key, false, args)
+	return f.settled(ctx, op, authority)
+}
+
+func (f *fanoutFleet) submit(ctx context.Context, name string, args map[string]any) (contract.Operation, string, error) {
+	key, err := newIntentKey()
 	if err != nil {
-		return refusedAt(err)
+		return contract.Operation{}, "", err
 	}
+	op, _, authority, err := f.access.submitRoot(context.WithoutCancel(ctx), name, key, false, args)
+	return op, authority, refusedAt(err)
+}
+
+// settled waits until an Operation has ended, and returns how it failed.
+func (f *fanoutFleet) settled(ctx context.Context, op contract.Operation, authority string) error {
 	if !terminal(op.State) {
+		var err error
 		id := op.ID
 		op, err = followWithApproval(ctx, nil, f.access.client, id, authority, nil)
 		if err != nil && ctx.Err() != nil {
 			cancelBestEffort(f.access, id)
-			settle, done := context.WithTimeout(settle, fanoutSettle)
+			settle, done := context.WithTimeout(context.WithoutCancel(ctx), fanoutSettle)
 			defer done()
 			_, _ = followWithApproval(settle, nil, f.access.client, id, authority, nil)
 			return ctx.Err()
@@ -158,6 +179,9 @@ func (f *fanoutFleet) Start(ctx context.Context, machine string) error {
 	}
 	args := map[string]any{
 		"machine": f.target(machine), "instance": f.instance, "no_credentials": true, "no_agent_credentials": true,
+	}
+	if f.memoryMiB > 0 {
+		args["memory_mib"] = f.memoryMiB
 	}
 	began, wait := time.Now(), fanoutStartWait
 	for {
@@ -678,36 +702,87 @@ func (f *fanoutFleet) Discard(result fanout.Result) {
 	}
 }
 
-func (f *fanoutFleet) Destroy(ctx context.Context, machine string) error {
+// Destroy submits the delete, which swd then carries out whether or not anyone waits: a provider
+// can take 15 seconds to stop a machine. swd reports one that fails as a notification. Only a
+// delete that has begun is left to it, so that one that swd or its policy refuses is known here.
+func (f *fanoutFleet) Destroy(ctx context.Context, machine string) (pending string, err error) {
 	f.mu.Lock()
 	absent := f.absent[machine]
 	f.mu.Unlock()
 	if absent {
-		return nil
+		return "", nil
 	}
 	args := map[string]any{"machine": f.target(machine), "force": true}
 	for wait := fanoutBusyWait; ; wait = min(2*wait, 10*time.Second) {
-		err := f.operate(ctx, capability.MachineDeleteV1, args)
+		op, authority, err := f.submit(ctx, capability.MachineDeleteV1, args)
+		if err == nil && !f.waitDestroyed && f.begun(ctx, &op) {
+			return op.ID, nil
+		}
 		if err == nil {
-			return nil
+			err = f.settled(ctx, op, authority)
+		}
+		if err == nil {
+			return "", nil
 		}
 		switch cliErrorCode(err) {
 		case "SW_RESOURCE_UNKNOWN", "SW_MACHINE_NOT_FOUND", "SW_PROVIDER_TARGET_ABSENT":
-			return nil
+			return "", nil
 		case "SW_APPROVAL_REQUIRED":
 			// swd asks before it deletes a machine it no longer knows, such as one someone else
 			// destroyed during the run.
 			if !f.gone(ctx, machine) {
-				return err
+				return "", err
 			}
 			if id := operationIDOf(err); id != "" {
 				cancelBestEffort(f.access, id)
 			}
-			return nil
+			return "", nil
 		}
 		if fanoutPause(ctx, wait) != nil {
-			return err
+			return "", err
 		}
+	}
+}
+
+// daemonIsThisBuild reports whether swd was built from the same commit as this sw. An older one
+// can give up on a delete whose machine is slow to stop, so it is not left to it alone.
+func daemonIsThisBuild(ctx context.Context, access daemonAccess) bool {
+	var view struct {
+		Rows []kernel.LatestRow `json:"rows"`
+	}
+	if _, err := access.client.do(ctx, http.MethodGet, "/v1/daemon", nil, &view); err != nil {
+		return false
+	}
+	for _, latest := range view.Rows {
+		var row kernel.DaemonRow
+		if json.Unmarshal(latest.Current, &row) == nil {
+			// The build is "swd <version> <commit>".
+			words := strings.Fields(row.Build)
+			return len(words) == 3 && words[2] == version.Commit
+		}
+	}
+	return false
+}
+
+// begun watches an Operation until swd is at work on it. It gives up on one that has ended,
+// waits for something, or has not begun in time, which the caller then follows.
+func (f *fanoutFleet) begun(ctx context.Context, op *contract.Operation) bool {
+	for until := time.Now().Add(fanoutHandOver); ; {
+		switch op.State {
+		case contract.OperationStateRunning, contract.OperationStateCompleting:
+			return true
+		case contract.OperationStateAccepted:
+		default:
+			return false
+		}
+		if time.Now().After(until) || fanoutPause(ctx, fanoutHandOverPoll) != nil {
+			return false
+		}
+		now, err := f.access.client.operation(ctx, op.ID)
+		if err != nil {
+			return false
+		}
+		*op = now
 	}
 }
 

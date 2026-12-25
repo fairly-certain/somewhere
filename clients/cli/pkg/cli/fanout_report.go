@@ -18,8 +18,8 @@ type fanoutRecord struct {
 	Out      string `json:"out,omitempty"`
 	Total    int    `json:"total"`
 	Done     int    `json:"done"`
-	// JobsMS is the time to the end of the last job, and ElapsedMS also takes in destroying the
-	// machines.
+	// JobsMS is the time to the end of the last job. ElapsedMS also takes in what followed:
+	// destroying the machines with --wait, or handing that to swd.
 	JobsMS    int64 `json:"jobs_ms"`
 	ElapsedMS int64 `json:"elapsed_ms"`
 	// MachineMS adds up what the machines spent on each step, over all of them.
@@ -30,6 +30,8 @@ type fanoutRecord struct {
 	Machines    []fanoutMachineRecord `json:"machines"`
 	Kept        []string              `json:"kept,omitempty"`
 	LeftRunning []string              `json:"left_running,omitempty"`
+	// Destroying are the machines swd was still destroying at the end.
+	Destroying []string `json:"destroying,omitempty"`
 }
 
 type fanoutSteps struct {
@@ -69,6 +71,8 @@ type fanoutMachineRecord struct {
 	SetupSkipped bool   `json:"setup_skipped,omitempty"`
 	Error        string `json:"error,omitempty"`
 	Destroyed    bool   `json:"destroyed"`
+	// DestroyOperation is swd's Operation that was still destroying the machine at the end.
+	DestroyOperation string `json:"destroy_operation,omitempty"`
 }
 
 func newFanoutRecord(s fanout.Summary, instance string, f fanoutFlags) fanoutRecord {
@@ -98,7 +102,7 @@ func newFanoutRecord(s fanout.Summary, instance string, f fanoutFlags) fanoutRec
 			Machine: target, Jobs: m.Jobs, StartMS: m.Start.Milliseconds(),
 			SyncMS: m.Prepared.Sync.Milliseconds(), SetupMS: m.Prepared.Setup.Milliseconds(),
 			SentFiles: m.Prepared.SentFiles, SentBytes: m.Prepared.SentBytes,
-			SyncSkipped: m.Prepared.SyncSkipped, SetupSkipped: m.Prepared.SetupSkipped, Destroyed: m.Destroyed,
+			SyncSkipped: m.Prepared.SyncSkipped, SetupSkipped: m.Prepared.SetupSkipped, Destroyed: m.Destroyed, DestroyOperation: m.Destroying,
 		}
 		if m.Err != nil {
 			record.Error = fanoutWhy(fanout.Result{}, m.Err)
@@ -106,6 +110,8 @@ func newFanoutRecord(s fanout.Summary, instance string, f fanoutFlags) fanoutRec
 		switch {
 		case m.DestroyErr != nil:
 			r.LeftRunning = append(r.LeftRunning, target)
+		case m.Destroying != "":
+			r.Destroying = append(r.Destroying, target)
 		case !m.Destroyed:
 			r.Kept = append(r.Kept, target)
 		}
@@ -197,10 +203,11 @@ func reportFanout(w io.Writer, e fanout.Event) {
 	}
 }
 
-func renderFanout(w io.Writer, r fanoutRecord) {
+// renderFanoutJobs says how the jobs went.
+func renderFanoutJobs(w io.Writer, r fanoutRecord) {
 	seconds := func(ms int64) string { return fanoutTook(time.Duration(ms) * time.Millisecond) }
-	_, _ = fmt.Fprintf(w, "%d of %s done in %s on %s, and %s to clear up\n", r.Done, counted(r.Total, "job"),
-		seconds(r.JobsMS), counted(len(r.Machines), "machine"), seconds(r.ElapsedMS-r.JobsMS))
+	_, _ = fmt.Fprintf(w, "%d of %s done in %s on %s\n", r.Done, counted(r.Total, "job"),
+		seconds(r.JobsMS), counted(len(r.Machines), "machine"))
 	_, _ = fmt.Fprintf(w, "machine time: start %s, sync %s, setup %s, run %s, collect %s\n",
 		seconds(r.MachineMS.Start), seconds(r.MachineMS.Sync), seconds(r.MachineMS.Setup), seconds(r.MachineMS.Run), seconds(r.MachineMS.Collect))
 	if r.Copies > 0 {
@@ -220,6 +227,25 @@ func renderFanout(w io.Writer, r fanoutRecord) {
 	}
 	if notRun > 0 {
 		_, _ = fmt.Fprintf(w, "%s cancelled before the end\n", counted(notRun, "job"))
+	}
+}
+
+// renderFanoutMachines says what became of the machines. Those that could not be destroyed are
+// the command's error.
+func renderFanoutMachines(w io.Writer, r fanoutRecord) {
+	destroyed := 0
+	for _, m := range r.Machines {
+		if m.Destroyed {
+			destroyed++
+		}
+	}
+	if destroyed > 0 {
+		_, _ = fmt.Fprintf(w, "%s destroyed, %s after the last job\n", counted(destroyed, "machine"),
+			fanoutTook(time.Duration(r.ElapsedMS-r.JobsMS)*time.Millisecond))
+	}
+	if len(r.Destroying) > 0 {
+		_, _ = fmt.Fprintf(w, "swd is destroying %s; one it cannot destroy will show in sw operation list --state failed\n",
+			counted(len(r.Destroying), "machine"))
 	}
 	if len(r.Kept) > 0 {
 		_, _ = fmt.Fprintf(w, "left running: %s. Use them again with --reuse %s, or end them with sw machine destroy.\n", strings.Join(r.Kept, ", "), r.Name)

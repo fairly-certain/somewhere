@@ -22,6 +22,7 @@ import (
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/contract"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/kernel"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/runner"
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/version"
 )
 
 // fanoutBench is one fleet whose only machine is a folder here: the guest scripts run for
@@ -796,12 +797,73 @@ func TestFanoutKnowsAMachineThatIsAlreadyGone(t *testing.T) {
 	row.ProviderInstance, row.Observed = "boat", "running"
 	row.Fleet.Name = "crew-01"
 	f.rows = append(f.rows, row)
-	fleet := &fanoutFleet{access: newDaemonAccess(f.socket, f.intents, io.Discard), instance: "boat", absent: map[string]bool{}}
-	if err := fleet.Destroy(t.Context(), "crew-02"); err != nil {
-		t.Errorf("a machine that is gone: %v", err)
+	fleet := &fanoutFleet{access: newDaemonAccess(f.socket, f.intents, io.Discard), instance: "boat", absent: map[string]bool{}, waitDestroyed: true}
+	if pending, err := fleet.Destroy(t.Context(), "crew-02"); err != nil || pending != "" {
+		t.Errorf("a machine that is gone: %q %v", pending, err)
 	}
-	if err := fleet.Destroy(t.Context(), "crew-01"); err == nil {
+	if _, err := fleet.Destroy(t.Context(), "crew-01"); err == nil {
 		t.Error("a machine that still runs was reported destroyed")
+	}
+}
+
+// swd finishes a delete it has begun, so the command does not wait for it. With --wait it does.
+func TestFanoutLeavesABegunDeleteToTheDaemon(t *testing.T) {
+	for _, wait := range []bool{false, true} {
+		f := setupFanoutForged(t)
+		f.flatResult = func(op *contract.Operation) (map[string]any, bool) {
+			if op.Capability == capability.MachineDeleteV1 && !wait {
+				t.Error("the command followed a delete to its end")
+			}
+			return map[string]any{"state": "running"}, true
+		}
+		fleet := &fanoutFleet{access: newDaemonAccess(f.socket, f.intents, io.Discard), instance: "boat", absent: map[string]bool{}, waitDestroyed: wait}
+		pending, err := fleet.Destroy(t.Context(), "crew-01")
+		if err != nil || (pending != "") == wait {
+			t.Errorf("wait=%v: %q %v", wait, pending, err)
+		}
+	}
+}
+
+// An older swd can give up on a slow machine, so only one of this build is left to it.
+func TestFanoutWaitsForADaemonOfAnotherBuild(t *testing.T) {
+	was := version.Commit
+	version.Commit = "c0ffee"
+	t.Cleanup(func() { version.Commit = was })
+	for build, want := range map[string]bool{"swd v1.4.0 c0ffee": true, "swd v1.4.0 aaaa": false, "": false} {
+		f := setupFanoutForged(t)
+		providers := f.extraHandler
+		f.extraHandler = func(w http.ResponseWriter, r *http.Request) bool {
+			if r.URL.Path != "/v1/daemon" {
+				return providers(w, r)
+			}
+			f.write(w, http.StatusOK, map[string]any{
+				"contract_version": 8, "view": "daemon", "cursor": f.authority + ":1:1", "arguments": map[string]string{"daemon": f.authority},
+				"rows": []any{map[string]any{"key": "daemon", "current": map[string]any{"daemon": f.authority, "epoch": 1, "build": build}}},
+			})
+			return true
+		}
+		if got := daemonIsThisBuild(t.Context(), newDaemonAccess(f.socket, f.intents, io.Discard)); got != want {
+			t.Errorf("%q: %v", build, got)
+		}
+		f.flatResult = func(*contract.Operation) (map[string]any, bool) { return map[string]any{"state": "running"}, true }
+		stdout, _, _ := runCLIWithFake(t, f, &devHybridRunner{}, "fanout", "--jobs", "0", "--name", "crew", "-o", "json", "--", "true")
+		var record fanoutRecord
+		if err := json.Unmarshal([]byte(stdout), &record); err != nil || (len(record.Destroying) > 0) != want || record.Machines[0].Destroyed == want {
+			t.Errorf("%q: %v %s", build, err, stdout)
+		}
+	}
+}
+
+func TestFanoutMakesMachinesOfTheSizeAsked(t *testing.T) {
+	f := setupFanoutForged(t)
+	f.flatResult = func(*contract.Operation) (map[string]any, bool) { return map[string]any{"state": "running"}, true }
+	_, _, _ = runCLIWithFake(t, f, &devHybridRunner{}, "fanout", "--memory-mib", "16384", "--jobs", "0", "--name", "crew", "--", "true")
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, in := range f.sent {
+		if in.Capability == capability.MachineCreateV1 && fmt.Sprint(in.Arguments["memory_mib"]) != "16384" {
+			t.Errorf("made with %v", in.Arguments)
+		}
 	}
 }
 

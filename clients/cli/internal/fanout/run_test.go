@@ -30,6 +30,7 @@ type fakeFleet struct {
 	unwell   map[string]bool
 	keep     func(job string) error
 	destroy  func(machine string) error
+	pending  string
 }
 
 func newFakeFleet() *fakeFleet {
@@ -96,19 +97,19 @@ func (f *fakeFleet) Discard(Result) {
 	f.dropped++
 }
 
-func (f *fakeFleet) Destroy(ctx context.Context, machine string) error {
+func (f *fakeFleet) Destroy(ctx context.Context, machine string) (string, error) {
 	if ctx.Err() != nil {
-		return ctx.Err()
+		return "", ctx.Err()
 	}
 	if f.destroy != nil {
 		if err := f.destroy(machine); err != nil {
-			return err
+			return "", err
 		}
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	delete(f.up, machine)
-	return nil
+	return f.pending, nil
 }
 
 func jobNames(n int) []string {
@@ -664,4 +665,42 @@ func TestKeepNeverDestroysAMachineFromBefore(t *testing.T) {
 			})
 		})
 	}
+}
+
+// The results are given out when the last job ends, not once the machines are gone.
+func TestResultsComeBeforeTheMachinesGo(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFakeFleet()
+		f.destroy = func(string) error { return pause(context.Background(), 20*time.Second) }
+		began, calls := time.Now(), 0
+		s, err := Run(t.Context(), f, Config{Jobs: jobNames(4), Machines: machineNames(2), Finished: func(s Summary) {
+			calls++
+			if took := time.Since(began); took != 2*time.Second || !s.OK() || len(s.Machines) != 2 || s.Machines[0].Jobs+s.Machines[1].Jobs != 4 {
+				t.Errorf("after %v: %+v", took, s)
+			}
+		}})
+		if err != nil || calls != 1 || s.Worked != 2*time.Second || s.Elapsed != 22*time.Second {
+			t.Errorf("run: %v, %d calls, worked %v of %v", err, calls, s.Worked, s.Elapsed)
+		}
+
+		ctx, cancel := context.WithCancel(t.Context())
+		time.AfterFunc(time.Second/2, cancel)
+		_, err = Run(ctx, newFakeFleet(), Config{Jobs: jobNames(4), Machines: machineNames(2), Finished: func(Summary) {
+			t.Error("a run that was cancelled was called finished")
+		}})
+		if !errors.Is(err, context.Canceled) {
+			t.Error(err)
+		}
+	})
+}
+
+func TestAMachineStillGoingIsNotCalledDestroyed(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFakeFleet()
+		f.pending = "op_1"
+		s, err := Run(t.Context(), f, Config{Jobs: jobNames(1), Machines: machineNames(1)})
+		if m := s.Machines[0]; err != nil || m.Destroyed || m.Destroying != "op_1" || m.DestroyErr != nil {
+			t.Errorf("run: %v, %+v", err, m)
+		}
+	})
 }

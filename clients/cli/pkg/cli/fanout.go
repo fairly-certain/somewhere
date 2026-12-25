@@ -37,11 +37,11 @@ const (
 var fanoutPrefix = regexp.MustCompile(`^[a-z][a-z0-9-]{0,39}$`)
 
 type fanoutFlags struct {
-	machines, retries                 int
+	machines, retries, memoryMiB      int
 	provider, sync, setup, jobs       string
 	out, logs, name, reuse            string
 	include, collect                  []string
-	keep, allowPayg, noCopies         bool
+	keep, allowPayg, noCopies, wait   bool
 	timeout, setupTimeout             *durationSecondsFlag
 	prefix, root, workdir             string
 	names                             []string
@@ -66,7 +66,9 @@ func newFanoutCommand(options *globalOptions, daemon daemonPaths, commandRunner 
 			"jobs until none are left. A job runs again on another machine when its machine fails, or up to --retries times when " +
 			"its command does. Once machines are idle, the slowest jobs get a second copy and the first to finish is kept, so a " +
 			"job must be safe to run twice (--no-copies turns this off). The machines are destroyed at the end, after an error " +
-			"and on Ctrl-C, unless --keep is given.\n\n" +
+			"and on Ctrl-C, unless --keep is given. swd does that by itself, so the command ends when it has begun: a machine " +
+			"that swd could not destroy shows as a notification and in sw operation list --state failed. With --wait, or when " +
+			"swd is of another build than sw, the command waits for it, and fails when a machine is left.\n\n" +
 			"The command runs in the folder that was sent, with SW_JOB set to the job. A command given as one argument with a " +
 			"space in it runs in a shell. Files that --collect matches are written under --out by their path below the last " +
 			"folder the pattern names in full: 'out/{n}.*' writes out/3.mp4 to <out>/3.mp4. Links are followed, but not out of " +
@@ -88,6 +90,7 @@ func newFanoutCommand(options *globalOptions, daemon daemonPaths, commandRunner 
 	flags := cmd.Flags()
 	flags.IntVar(&f.machines, "machines", defaultFanoutMachines, fmt.Sprintf("Most machines to use, 1 to %d; never more than there are jobs", maxFanoutMachines))
 	flags.StringVar(&f.provider, "provider", "", "Provider instance (default: the cheapest healthy one with an included allowance)")
+	flags.IntVar(&f.memoryMiB, "memory-mib", 0, "Memory of each new machine in MiB (default: the provider's; kept machines stay as they are)")
 	flags.StringVar(&f.jobs, "jobs", "", "Jobs to run, such as 0-33, 001-120 or 1,4,intro (required)")
 	flags.StringVar(&f.sync, "sync", "", "Folder to send to each machine, without what .gitignore names")
 	flags.StringArrayVar(&f.include, "include", nil, "Ignored file, folder or pattern in the --sync folder to send as well (repeatable)")
@@ -100,6 +103,7 @@ func newFanoutCommand(options *globalOptions, daemon daemonPaths, commandRunner 
 	flags.Var(f.setupTimeout, "setup-timeout", "Limit for --setup in seconds or a Go duration (default: 15m)")
 	flags.StringVar(&f.name, "name", "", "Start of the machines' names (default: fan- and four random characters)")
 	flags.BoolVar(&f.keep, "keep", false, "Leave the machines running at the end, for --reuse")
+	flags.BoolVar(&f.wait, "wait", false, "Wait until the machines are destroyed, and fail when one is not")
 	flags.StringVar(&f.reuse, "reuse", "", "Use the machines an earlier run kept under this name, and make any that are missing")
 	flags.BoolVar(&f.noCopies, "no-copies", false, "Never run a second copy of a slow job")
 	flags.BoolVar(&f.allowPayg, "allow-payg", false, "Approve pay-as-you-go cloud spend")
@@ -120,6 +124,9 @@ func (f *fanoutFlags) check() ([]string, error) {
 	}
 	if f.machines < 1 || f.machines > maxFanoutMachines {
 		return usage("--machines must be between 1 and %d", maxFanoutMachines)
+	}
+	if f.memoryMiB < 0 {
+		return usage("--memory-mib must not be negative")
 	}
 	if f.retries < 0 {
 		return usage("--retries must not be negative")
@@ -329,8 +336,8 @@ func runFanout(cmd *cobra.Command, options *globalOptions, daemon daemonPaths, c
 		access: access, localHost: localHostName(options.config), instance: instance, workdir: f.workdir,
 		existing: f.reused, setup: f.setup, setupLimit: f.setupTimeout.seconds(), jobLimit: f.timeout.seconds(),
 		command: f.command, collect: f.collect, outDir: f.outAbs, logDir: f.logsAbs, staging: f.staging,
-		absent: map[string]bool{},
-		tree:   sync.OnceValues(func() (*fanoutTree, error) { return f.readTree(ctx, commandRunner, progress) }),
+		absent: map[string]bool{}, memoryMiB: f.memoryMiB, waitDestroyed: f.wait || !daemonIsThisBuild(ctx, access),
+		tree: sync.OnceValues(func() (*fanoutTree, error) { return f.readTree(ctx, commandRunner, progress) }),
 	}
 	// Read before any machine starts, so that a folder sw cannot send costs none, and packed
 	// while they do.
@@ -339,17 +346,28 @@ func runFanout(cmd *cobra.Command, options *globalOptions, daemon daemonPaths, c
 		return err
 	}
 	go tree.archiveFor("")
+	text, results := !structured(options.format), false
 	summary, runErr := fanout.Run(ctx, fleet, fanout.Config{
 		Jobs: jobs, Machines: f.names, Spare: f.spare, Retries: f.retries, NoCopies: f.noCopies, Keep: f.keep, Existing: existing,
 		Report: func(e fanout.Event) { reportFanout(progress, e) },
+		// The results are there before the machines are gone, so nobody waits for that to read them.
+		Finished: func(s fanout.Summary) {
+			if text {
+				renderFanoutJobs(cmd.OutOrStdout(), newFanoutRecord(s, instance, f))
+				results = true
+			}
+		},
 	})
 	record := newFanoutRecord(summary, instance, f)
-	if structured(options.format) {
+	if !text {
 		if err := encodeOutput(cmd.OutOrStdout(), options.format, record); err != nil {
 			return err
 		}
 	} else {
-		renderFanout(cmd.OutOrStdout(), record)
+		if !results {
+			renderFanoutJobs(cmd.OutOrStdout(), record)
+		}
+		renderFanoutMachines(cmd.OutOrStdout(), record)
 	}
 	return fanoutVerdict(ctx, record, runErr)
 }

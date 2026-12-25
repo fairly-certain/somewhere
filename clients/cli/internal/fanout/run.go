@@ -38,7 +38,9 @@ type Fleet interface {
 	Keep(job string, result Result) error
 	// Discard drops the files of a copy that finished second.
 	Discard(result Result)
-	Destroy(ctx context.Context, machine string) error
+	// Destroy ends the machine. It may return before the machine is gone once something else
+	// has promised to finish: pending then names that work, for the user to look up.
+	Destroy(ctx context.Context, machine string) (pending string, err error)
 }
 
 // Prepared is what getting one machine ready took.
@@ -98,6 +100,9 @@ type Config struct {
 	// Existing are the machines that were there before the run. With Keep none of them is
 	// destroyed, whatever happens: they are the user's.
 	Existing map[string]bool
+	// Finished is called once when the last job has ended, with the run as it stands then. The
+	// machines are still to be cleared up. It is not called when the run was cut short.
+	Finished func(Summary)
 	// Report is called for each event, one at a time.
 	Report func(Event)
 }
@@ -146,6 +151,8 @@ type MachineReport struct {
 	Prepared  Prepared
 	Err       error
 	Destroyed bool
+	// Destroying names the work that is still destroying the machine, when Run did not wait.
+	Destroying string
 	// DestroyErr means the machine may still be running and costing money.
 	DestroyErr error
 }
@@ -217,7 +224,8 @@ type run struct {
 
 // Run does the jobs and returns how each ended. The error is a cancelled ctx or a fault on
 // this host; jobs that failed are only in the Summary. By the time it returns, every machine
-// that was started is destroyed, or named in the Summary as kept or one that could not be.
+// that was started is destroyed, or named in the Summary as kept, still going or one that
+// could not be.
 func Run(ctx context.Context, fleet Fleet, cfg Config) (Summary, error) {
 	work, stop := context.WithCancel(ctx)
 	defer stop()
@@ -240,7 +248,7 @@ func Run(ctx context.Context, fleet Fleet, cfg Config) (Summary, error) {
 	r.mu.Unlock()
 	r.workers.Wait()
 
-	r.clear()
+	r.clear(ctx)
 	return r.summary(ctx), cmpErr(r.fatal, ctx.Err())
 }
 
@@ -283,11 +291,18 @@ func (r *run) report(e Event) {
 }
 
 // clear notes that the jobs are over, once.
-func (r *run) clear() {
+func (r *run) clear(ctx context.Context) {
 	r.clearing.Do(func() {
 		r.mu.Lock()
 		r.workedAt = time.Now()
+		finished := r.open == 0
 		r.mu.Unlock()
+		if finished && r.cfg.Finished != nil {
+			summary := r.summary(ctx)
+			r.reporting.Lock()
+			r.cfg.Finished(summary)
+			r.reporting.Unlock()
+		}
 		if !r.cfg.Keep {
 			r.report(Event{Kind: EventClearing})
 		}
@@ -530,10 +545,14 @@ func (r *run) finish(ctx context.Context, j *job, a *attempt, result Result, err
 		Kind: kind, Machine: a.on.Machine, Job: j.report.Job, Result: result, Err: err,
 		Done: len(r.cfg.Jobs) - r.open, Total: len(r.cfg.Jobs),
 	}
+	last := r.open == 0 && kind != ""
 	r.wake()
 	r.mu.Unlock()
 	if kind != "" {
 		r.report(event)
+	}
+	if last {
+		r.clear(ctx)
 	}
 }
 
@@ -604,23 +623,24 @@ func (r *run) retire(ctx, work context.Context, m *MachineReport, ready bool, er
 			}
 		}
 	}
+	cutShort := work.Err() != nil && r.open > 0
 	r.wake()
 	r.mu.Unlock()
 	if failed {
 		r.report(Event{Kind: EventLost, Machine: m.Machine, Err: err, Prepared: m.Prepared})
 	}
-	if work.Err() != nil {
-		r.clear()
+	if cutShort {
+		r.clear(ctx)
 	}
 	if r.cfg.Keep && (r.cfg.Existing[m.Machine] || ready && !failed) {
 		return
 	}
 	settle, cancel := context.WithTimeout(context.WithoutCancel(ctx), destroyTimeout)
 	defer cancel()
-	destroyErr := r.fleet.Destroy(settle, m.Machine)
+	pending, destroyErr := r.fleet.Destroy(settle, m.Machine)
 	r.mu.Lock()
-	m.DestroyErr = destroyErr
-	m.Destroyed = destroyErr == nil
+	m.Destroying, m.DestroyErr = pending, destroyErr
+	m.Destroyed = destroyErr == nil && pending == ""
 	r.mu.Unlock()
 	r.report(Event{Kind: EventDestroyed, Machine: m.Machine, Err: destroyErr})
 }
