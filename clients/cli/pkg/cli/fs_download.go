@@ -347,7 +347,8 @@ func downloadVerifiedFileViaDaemonExec(
 		wantSize, parseErr := strconv.ParseInt(fields[1], 10, 64)
 		wantSHA := strings.ToLower(fields[2])
 		srcMode := parseOptionalOctalMode(fields, 3)
-		if res.Truncated && parseErr == nil && wantSize > minChunk && isHexSHA256(wantSHA) {
+		whole := len(remainder) >= base64.StdEncoding.EncodedLen(int(max(wantSize, 0)))
+		if res.Truncated && !whole && parseErr == nil && wantSize > minChunk && isHexSHA256(wantSHA) {
 			// The provider kept only the start of the answer. The header came through, so read
 			// the file in ranges small enough for it.
 			dlRes, err := downloadChunkedRanges(ctx, access, req, resolvedMachine, wantSize, wantSHA, max(chunkSize/2, minChunk), execTimeout, arg0)
@@ -755,8 +756,10 @@ func downloadChunkedRanges(
 							continue
 						}
 						// Some providers keep only the first part of a command's output (InstaBox: 1 MiB)
-						// and say so instead of failing. The same range would be cut again.
-						if cRes.Truncated && chunkSize > minChunk {
+						// and say so instead of failing. The same range would be cut again. swd also says so
+						// when it kept only part for the operation's result, though all of it came here.
+						whole := int64(cOut.Len()) >= int64(base64.StdEncoding.EncodedLen(int(task.length)))
+						if cRes.Truncated && !whole && chunkSize > minChunk {
 							recordErr(clierror.New("SW_CP_DOWNLOAD_FAILED",
 								fmt.Sprintf("chunk %d was cut short: %s returns less than %d bytes of output", task.index, resolvedMachine, chunkSize)), true, false)
 							return

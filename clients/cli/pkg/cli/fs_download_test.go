@@ -379,6 +379,33 @@ func TestMachineCPDownloadShrinksChunksForAProviderThatTruncatesOutput(t *testin
 	}
 }
 
+// swd marks a result cut when it kept only part of the output for it, though all of it was
+// streamed here. Nothing is missing then, so nothing is asked for again.
+func TestMachineCPDownloadTakesAWholeAnswerMarkedTruncated(t *testing.T) {
+	guestHome, localDir := t.TempDir(), t.TempDir()
+	for name, want := range map[string]struct{ size, calls int }{"one-exec.bin": {1_500_000, 1}, "ranges.bin": {5_000_000, 4}} {
+		data := makeDeterministicBytes(want.size)
+		if err := os.WriteFile(filepath.Join(guestHome, name), data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		f := startExecFakeDaemon(t)
+		f.execTruncated = true
+		f.execHandler = func(args map[string]any) (int, string, string, *contract.ErrorDetail) {
+			return runGuestShellLocally(t, guestHome, args)
+		}
+		dst := filepath.Join(localDir, name)
+		if _, _, err := f.run("", "machine", "cp", "9054:"+name, dst); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := os.ReadFile(dst); err != nil || !bytes.Equal(got, data) {
+			t.Errorf("%s: %d bytes, err=%v", name, len(got), err)
+		}
+		if len(f.sent) != want.calls {
+			t.Errorf("%s: %d calls, want %d", name, len(f.sent), want.calls)
+		}
+	}
+}
+
 func TestMachineCPDiskBackedLargeUpload(t *testing.T) {
 	origChunk := fsWriteChunkBytes
 	origConc := fsWriteMaxChunkConcurrency
