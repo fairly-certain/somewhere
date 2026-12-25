@@ -163,10 +163,13 @@ jobs:
       - name: Install blueprint workspace dependencies
         run: bun install --frozen-lockfile
       - uses: dtolnay/rust-toolchain@d5e4d57b030548f435d0befec15ff413a2c60eff # 1.100.0
+      # Every job names its own cache-generation. The action restores by the part of the key
+      # before the lockfile digest, so jobs told apart by cache-key-suffix alone restored
+      # whichever job had saved last: 7 to 10 GB of another job's target/.
       - uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
         with:
           version: "2.4.0"
-          cache-key-suffix: test-${{ matrix.os }}
+          cache-generation: v1-test-${{ matrix.os }}
           save-on-workflow-dispatch: ${{ github.ref == 'refs/heads/main' }}
       - name: Enable mbx Cargo shim
         shell: bash
@@ -258,7 +261,7 @@ jobs:
       - uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
         with:
           version: "2.4.0"
-          cache-key-suffix: rust
+          cache-generation: v1-rust
           save-on-workflow-dispatch: ${{ github.ref == 'refs/heads/main' }}
       - name: Enable mbx Cargo shim
         shell: bash
@@ -299,7 +302,7 @@ jobs:
       - uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
         with:
           version: "2.4.0"
-          cache-key-suffix: swd-gates
+          cache-generation: v1-swd-gates
           save-on-workflow-dispatch: ${{ github.ref == 'refs/heads/main' }}
       - name: Enable mbx Cargo shim
         shell: bash
@@ -356,7 +359,7 @@ jobs:
       - uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
         with:
           version: "2.4.0"
-          cache-key-suffix: client-core
+          cache-generation: v1-client-core
           save-on-workflow-dispatch: ${{ github.ref == 'refs/heads/main' }}
       - name: Enable mbx Cargo shim
         shell: bash
@@ -392,7 +395,7 @@ jobs:
       - uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
         with:
           version: "2.4.0"
-          cache-key-suffix: guestd-rust
+          cache-generation: v1-guestd-rust
           save-on-workflow-dispatch: ${{ github.ref == 'refs/heads/main' }}
       - name: Enable mbx Cargo shim
         shell: bash
@@ -440,7 +443,7 @@ jobs:
       - uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
         with:
           version: "2.4.0"
-          cache-key-suffix: scorecard
+          cache-generation: v1-scorecard
           save-on-workflow-dispatch: ${{ github.ref == 'refs/heads/main' }}
       - name: Enable mbx Cargo shim
         shell: bash
@@ -489,7 +492,7 @@ jobs:
       - uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
         with:
           version: "2.4.0"
-          cache-key-suffix: lint
+          cache-generation: v1-lint
           save-on-workflow-dispatch: ${{ github.ref == 'refs/heads/main' }}
       - name: Enable mbx Cargo shim
         shell: bash
