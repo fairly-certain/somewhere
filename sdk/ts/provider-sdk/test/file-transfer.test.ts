@@ -11,7 +11,9 @@ import {
   Refusal,
   sha256HexBytes,
   State,
+  SW_PROVIDER_RATE_LIMITED,
   TransferReply,
+  uploadToEndpoint,
   type ComputeInstance,
   type ComputeProviderSpec,
   type EffectContext,
@@ -520,5 +522,70 @@ describe("Provider SDK FileTransfer Protocol 2", () => {
     } finally {
       rmSync(stageDir, { recursive: true, force: true });
     }
+  });
+
+  test("uploadToEndpoint maps HTTP 429, 404, 401, and other non-2xx to specific Refusal reasons", async () => {
+    const makeNet = (status: number, headers: Array<[string, string]> = []) =>
+      ({
+        async http() {
+          return {
+            status,
+            headers,
+            body: new Uint8Array(),
+            text: () => "",
+            json: () => ({}),
+            header: (name: string) => headers.find(([k]) => k.toLowerCase() === name.toLowerCase())?.[1],
+          };
+        },
+      }) as unknown as Net;
+    const ep = { destination: "dst", uploadPath: "/upload" };
+    const bytes = new Uint8Array([1, 2, 3]);
+
+    // 429 preserves Retry-After via header() and headers array.
+    let err429: unknown;
+    try {
+      await uploadToEndpoint(makeNet(429, [["Retry-After", "19"]]), "daytona", ep, "/tmp/in", bytes);
+    } catch (e) {
+      err429 = e;
+    }
+    expect(err429).toBeInstanceOf(Refusal);
+    expect((err429 as Refusal).reason).toBe(SW_PROVIDER_RATE_LIMITED);
+    expect((err429 as Refusal).message).toContain("19");
+    expect((err429 as Refusal).upstream?.quotaHeaders?.["retry-after"]).toBe("19");
+
+    // 429 without Retry-After still produces SW_PROVIDER_RATE_LIMITED.
+    await expect(uploadToEndpoint(makeNet(429), "daytona", ep, "/tmp/in", bytes)).rejects.toMatchObject({
+      reason: SW_PROVIDER_RATE_LIMITED,
+    });
+
+    // 429 when Retry-After is only present in headers array (header() returns undefined).
+    const arrayOnlyNet = {
+      async http() {
+        return {
+          status: 429,
+          headers: [["Retry-After", "7"]],
+          body: new Uint8Array(),
+          text: () => "",
+          json: () => ({}),
+          header: () => undefined,
+        };
+      },
+    } as unknown as Net;
+    await expect(uploadToEndpoint(arrayOnlyNet, "daytona", ep, "/tmp/in", bytes)).rejects.toMatchObject({
+      reason: SW_PROVIDER_RATE_LIMITED,
+      message: expect.stringContaining("7"),
+      upstream: { status: 429, quotaHeaders: { "retry-after": "7" } },
+    });
+
+    // 404 stays SW_PROVIDER_FAILED so stageStdinVerified can fall back if the upload route is absent.
+    await expect(uploadToEndpoint(makeNet(404), "daytona", ep, "/tmp/in", bytes)).rejects.toMatchObject({
+      reason: Reason.SW_PROVIDER_FAILED,
+    });
+    await expect(uploadToEndpoint(makeNet(401), "daytona", ep, "/tmp/in", bytes)).rejects.toMatchObject({
+      reason: Reason.SW_PROVIDER_CREDENTIALS_EXPIRED,
+    });
+    await expect(uploadToEndpoint(makeNet(503), "daytona", ep, "/tmp/in", bytes)).rejects.toMatchObject({
+      reason: Reason.SW_PROVIDER_FAILED,
+    });
   });
 });

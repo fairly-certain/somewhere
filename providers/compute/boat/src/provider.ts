@@ -496,6 +496,7 @@ class BoatInstance implements ComputeInstance {
       // One command moves a whole chunk, so its size is what decides how many round trips a file takes.
       maxRequestBytes: MAX_FRAME_SAFE_TRANSFER_CHUNK_BYTES,
       maxResponseBytes: MAX_FRAME_SAFE_TRANSFER_CHUNK_BYTES,
+      maxParallel: 4,
     });
   }
 
@@ -880,8 +881,15 @@ class BoatInstance implements ComputeInstance {
         this.commandStdin = undefined;
         return false;
       },
-      () => {
+      (err: unknown) => {
         this.commandStdin = undefined;
+        const fatal =
+          err instanceof Refusal &&
+          (err.reason === Reason.SW_PROVIDER_TARGET_ABSENT ||
+            err.reason === SW_PROVIDER_RATE_LIMITED ||
+            err.reason === Reason.SW_PROVIDER_CREDENTIALS_EXPIRED);
+        const aborted = err instanceof Error && err.name === "AbortError";
+        if (fatal || aborted) throw err;
         return false;
       },
     );
@@ -1327,9 +1335,14 @@ class BoatInstance implements ComputeInstance {
           const errBody = parseError(res);
           const said = [errBody.error, errBody.code, errBody.message].filter((part) => typeof part === "string").join(" ");
           if (res.status === 413 || saysCommandTooLarge(said)) {
+            const cmdBytes = Buffer.byteLength(command);
+            const sizeDesc =
+              stdin !== undefined
+                ? `${cmdBytes + Buffer.byteLength(stdin)} bytes (${cmdBytes}-byte command + ${Buffer.byteLength(stdin)}-byte stdin)`
+                : `${cmdBytes}-byte command`;
             throw this.commandTooLarge(
               resourceLabel,
-              `boat.dev refused the ${Buffer.byteLength(command)}-byte command on ${resourceLabel} as too large (HTTP ${res.status}${errBody.message ? `: ${errBody.message}` : ""})`,
+              `boat.dev refused the ${sizeDesc} on ${resourceLabel} as too large (HTTP ${res.status}${errBody.message ? `: ${errBody.message}` : ""})`,
             );
           }
         }

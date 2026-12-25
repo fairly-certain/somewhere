@@ -12,7 +12,8 @@ import { mkdirSync, openSync, readSync, unlinkSync, writeSync, closeSync, statSy
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Net } from "./broker.ts";
-import { Reason, Refusal } from "./errors.ts";
+import { parseCloudError, Reason, Refusal } from "./errors.ts";
+import { rateLimitedRefusal } from "./exec-hardening.ts";
 import {
   TransferReply,
   type AbortStagedRequest,
@@ -701,7 +702,25 @@ export async function uploadToEndpoint(
     signal,
   });
   if (res.status < 200 || res.status >= 300) {
-    throw new Refusal(Reason.SW_PROVIDER_FAILED, `${provider} native upload failed with HTTP ${res.status}`).withAction("exec");
+    const message = `${provider} native upload failed with HTTP ${res.status}`;
+    if (res.status === 429) {
+      const retryAfter = res.header("retry-after")?.trim() || parseCloudError(res).quotaHeaders["retry-after"];
+      const refusal = rateLimitedRefusal(
+        retryAfter ? `${message} (retry-after: ${retryAfter})` : message,
+        { action: "exec" },
+      );
+      if (retryAfter) {
+        refusal.withHint(`Upstream rate limit hit (retry-after: ${retryAfter}); wait and retry.`);
+        refusal.withUpstream({ status: 429, quotaHeaders: { "retry-after": retryAfter } });
+      }
+      throw refusal;
+    }
+    if (res.status === 401) {
+      throw new Refusal(Reason.SW_PROVIDER_CREDENTIALS_EXPIRED, message).withAction("exec");
+    }
+    // Leave 404 as SW_PROVIDER_FAILED so stageStdinVerified can fall back to exec chunks when a
+    // provider/proxy does not expose the native upload route (sandbox absence is caught by exec).
+    throw new Refusal(Reason.SW_PROVIDER_FAILED, message).withAction("exec");
   }
 }
 

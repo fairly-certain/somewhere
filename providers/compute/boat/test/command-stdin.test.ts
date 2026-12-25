@@ -8,7 +8,9 @@ import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  Reason,
   SW_META_INSTANCE,
+  SW_PROVIDER_RATE_LIMITED,
   type Attempted,
   type ComputeInstance,
   type HttpResponse,
@@ -143,6 +145,74 @@ describe("provider-boat command stdin", () => {
       expect(res.stderr).toContain("staged stdin checksum mismatch");
     });
   });
+
+  test("takesCommandStdin propagates 404 on a stale cached sandbox instead of firing duplicate probes", async () => {
+    const lose = (req: Sent): Sent => (req.path.endsWith("/commands") ? { ...req, path: "/sandboxes/bx_none/commands" } : req);
+    let losing = false;
+    await withRig((req) => (losing ? lose(req) : req), async ({ mock, inst, sent }) => {
+      mock.seedSandbox({ id: "bx_here", name: "m", state: "running", labels });
+      // Prime `recent` with a stdin-less run so `commandStdin` is still unprobed.
+      await run(inst, "k-prime", "m", ["sh", "-c", "exit 0"]);
+      losing = true;
+      sent.length = 0;
+      await expect(run(inst, "k-stale-stdin", "m", ["cat"], binary(100_000))).rejects.toMatchObject({
+        reason: Reason.SW_PROVIDER_TARGET_ABSENT,
+      });
+      expect(listingsOf(sent)).toHaveLength(1);
+      expect(commandsOf(sent)).toHaveLength(1);
+    });
+  });
+
+  test("takesCommandStdin propagates 429 instead of swallowing it into a second probe or chunk fallback", async () => {
+    const sent: Sent[] = [];
+    const net = {
+      async http(_dest: string, req: Sent): Promise<HttpResponse> {
+        sent.push(req);
+        const status = req.path.endsWith("/commands") ? 429 : 200;
+        const body = req.path.endsWith("/commands")
+          ? { message: "slow down" }
+          : { sandboxes: [{ id: "bx_1", name: "m", state: "running", labels }] };
+        const text = JSON.stringify(body);
+        return {
+          status,
+          headers: [],
+          body: new TextEncoder().encode(text),
+          text: () => text,
+          json: <T>() => JSON.parse(text) as T,
+          header: () => undefined,
+        };
+      },
+    } as unknown as Net;
+    const inst = await createBoatProvider().spec.configure({}, { instance: INSTANCE, clock, net });
+    await expect(run(inst, "k-429-probe", "m", ["cat"], binary(100_000))).rejects.toMatchObject({
+      reason: SW_PROVIDER_RATE_LIMITED,
+    });
+    expect(commandsOf(sent)).toHaveLength(1);
+  });
+
+  test("HTTP 413 error message reports command and stdin bytes when stdin is present", async () => {
+    const net = {
+      async http(_dest: string, req: Sent): Promise<HttpResponse> {
+        const status = req.path.endsWith("/commands") ? 413 : 200;
+        const body = req.path.endsWith("/commands")
+          ? { message: "payload too large" }
+          : { sandboxes: [{ id: "bx_1", name: "m", state: "running", labels }] };
+        const text = JSON.stringify(body);
+        return {
+          status,
+          headers: [],
+          body: new TextEncoder().encode(text),
+          text: () => text,
+          json: <T>() => JSON.parse(text) as T,
+          header: () => undefined,
+        };
+      },
+    } as unknown as Net;
+    const inst = await createBoatProvider({ commandStdin: true }).spec.configure({}, { instance: INSTANCE, clock, net });
+    await expect(run(inst, "k-413-stdin", "m", ["cat"], Buffer.from("a".repeat(100_000)))).rejects.toThrow(
+      /command \+ 100000-byte stdin/,
+    );
+  });
 });
 
 describe("provider-boat file transfer", () => {
@@ -151,6 +221,7 @@ describe("provider-boat file transfer", () => {
       mock.seedSandbox({ name: "m", state: "running", labels });
       const cx = (key: string) => ({ attempt: { operation: `op-${key}`, restart: 0, fence: 1 }, key, daemon: {}, capability: "test", signal: new AbortController().signal });
       const ft = inst.fileTransfer!;
+      expect(ft.capabilities().max_parallel).toBe(4);
       const chunk = ft.capabilities().max_request_bytes;
       expect(chunk).toBe(2 * 1024 * 1024);
       const file = binary(5_000_000);

@@ -768,6 +768,86 @@ describe("verified stdin staging", () => {
     expect(readdirSync(tmpDir)).toEqual([]);
   });
 
+  test("native upload throwing 429, 404, or 401 cleans up uploadPath and does not fall back to chunks", async () => {
+    for (const [reason, thrown] of [
+      [SW_PROVIDER_RATE_LIMITED, rateLimitedRefusal("HTTP 429")],
+      [Reason.SW_PROVIDER_TARGET_ABSENT, new Refusal(Reason.SW_PROVIDER_TARGET_ABSENT, "HTTP 404")],
+      [Reason.SW_PROVIDER_CREDENTIALS_EXPIRED, new Refusal(Reason.SW_PROVIDER_CREDENTIALS_EXPIRED, "HTTP 401")],
+    ] as const) {
+      const tmpDir = scratchDir();
+      const calls: ExecCall[] = [];
+      const err = await caught(
+        stageStdinVerified({
+          exec: shExec(calls),
+          upload: async () => {
+            throw thrown;
+          },
+          stdin: randomBytes(60_000),
+          instanceId: "inst",
+          key: `k-up-${reason}`,
+          resource: "m1",
+          label: "forge-test",
+          tmpDir,
+        }),
+      );
+      expect((err as Refusal).reason).toBe(reason);
+      expect(calls.map((c) => c.tag)).toEqual(["stdin-file", "stdin-clean"]);
+      expect(readdirSync(tmpDir)).toEqual([]);
+    }
+  });
+
+  test("stdin-file throwing 429, 404, or 401 does not call stdin-clean or fall back to chunks", async () => {
+    for (const [reason, thrown] of [
+      [SW_PROVIDER_RATE_LIMITED, rateLimitedRefusal("HTTP 429")],
+      [Reason.SW_PROVIDER_TARGET_ABSENT, new Refusal(Reason.SW_PROVIDER_TARGET_ABSENT, "HTTP 404")],
+      [Reason.SW_PROVIDER_CREDENTIALS_EXPIRED, new Refusal(Reason.SW_PROVIDER_CREDENTIALS_EXPIRED, "HTTP 401")],
+    ] as const) {
+      const tmpDir = scratchDir();
+      const tags: string[] = [];
+      let uploadCalled = false;
+      const err = await caught(
+        stageStdinVerified({
+          exec: async (_command, options) => {
+            tags.push(options.tag);
+            throw thrown;
+          },
+          upload: async () => {
+            uploadCalled = true;
+          },
+          stdin: randomBytes(60_000),
+          instanceId: "inst",
+          key: `k-file-${reason}`,
+          resource: "m1",
+          label: "forge-test",
+          tmpDir,
+        }),
+      );
+      expect((err as Refusal).reason).toBe(reason);
+      expect(uploadCalled).toBe(false);
+      expect(tags).toEqual(["stdin-file"]);
+    }
+  });
+
+  test("unlink-and-rename upload servers leaving mode 0644 are tightened to 0600 by stdin-check", async () => {
+    const tmpDir = scratchDir();
+    const stdin = randomBytes(60_000);
+    const staged = await stageStdinVerified({
+      exec: shExec(),
+      upload: async (path, bytes) => {
+        rmSync(path, { force: true });
+        writeFileSync(path, bytes, { mode: 0o644 });
+      },
+      stdin,
+      instanceId: "inst",
+      key: "k-up-mode",
+      resource: "m1",
+      label: "forge-test",
+      tmpDir,
+    });
+    if (staged.kind !== "staged") throw new Error("expected staged");
+    expect(statSync(staged.remotePath).mode & 0o777).toBe(0o600);
+  });
+
   test("a cancelled upload removes what it stored and sends no chunks", async () => {
     const tmpDir = scratchDir();
     const calls: ExecCall[] = [];
@@ -1356,6 +1436,41 @@ describe("runDetachedWithDrain", () => {
     expect(await elapsed(1_500, 4)).toBeLessThan(1_500);
     // Seven waits of 20 ms, where unbounded growth makes 3.2 s.
     expect(await elapsed(20, 8)).toBeLessThan(1_500);
+  });
+
+  test("jittered poll wait never exceeds pollIntervalMs even when Math.random is 1", async () => {
+    const pollIntervalMs = 200;
+    const delays: number[] = [];
+    const origRandom = Math.random;
+    const origSetTimeout = globalThis.setTimeout;
+    Math.random = () => 1;
+    globalThis.setTimeout = ((fn: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) => {
+      if (typeof ms === "number" && ms > 0) delays.push(ms);
+      return origSetTimeout(fn, 0, ...args);
+    }) as typeof setTimeout;
+    try {
+      let polls = 0;
+      await runDetachedWithDrain({
+        exec: async (_command, options) => {
+          if (!options.tag.startsWith("poll-")) return { kind: "ran", exitCode: 0, stdout: "", stderr: "" };
+          polls++;
+          return { kind: "ran", exitCode: 0, stdout: `RC=${polls >= 6 ? 0 : ""}\nOUT=\nERR=\n`, stderr: "" };
+        },
+        instanceId: "inst",
+        key: "k-jitter-cap",
+        resource: "m1",
+        timeoutMs: 20_000,
+        pollIntervalMs,
+        output: collector().writer,
+        command: "true",
+      });
+    } finally {
+      Math.random = origRandom;
+      globalThis.setTimeout = origSetTimeout;
+    }
+    expect(delays.length).toBe(5);
+    expect(delays.every((ms) => ms <= pollIntervalMs)).toBe(true);
+    expect(Math.max(...delays)).toBe(pollIntervalMs);
   });
 
   // Fable-6 finding 5: the launch once carried the command twice, so a command over about

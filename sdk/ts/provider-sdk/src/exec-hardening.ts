@@ -558,6 +558,8 @@ export interface StagedFileExpectation {
    * afterwards whatever the verdict.
    */
   stagedDir?: string;
+  /** Tighten `remotePath` to `0600` before reading it (guards against unlink+rename uploads). */
+  ownerOnly?: boolean;
 }
 
 function assertSha256Hex(value: string): void {
@@ -595,6 +597,7 @@ export function buildStagedFileVerifyCommand(expect: StagedFileExpectation): str
   return (
     `t=${shellQuote(expect.remotePath)}; ` +
     (dir === undefined ? "" : `LC_ALL=C cat ${dir}/p* > "$t" || exit $?; `) +
+    (expect.ownerOnly ? `chmod 600 "$t" || exit $?; ` : "") +
     `sz=$(wc -c < "$t" | tr -d ' \\t\\r\\n'); ` +
     `if command -v sha256sum >/dev/null 2>&1; then sha=$(sha256sum "$t" | awk '{print $1}'); ` +
     `elif command -v shasum >/dev/null 2>&1; then sha=$(shasum -a 256 "$t" | awk '{print $1}'); ` +
@@ -731,12 +734,14 @@ export async function stageStdinVerified(options: StageStdinVerifiedOptions): Pr
   // file the chunks are assembled into.
   const uploadPath = `${remotePath}.up`;
   if (options.upload) {
+    let uploadTouched = false;
     try {
       // The file is made first, for its owner alone: a file API may store what it makes readable
       // to every user of the guest.
       const made = await exec(`umask 077; : > ${shellQuote(uploadPath)}`, { tag: "stdin-file", timeoutSeconds: 15, signal });
       if (made.kind === "not_running") return made;
       if (made.exitCode !== 0) throw new Error(`cannot make ${uploadPath}: ${made.stderr.trim()}`);
+      uploadTouched = true;
       await options.upload(uploadPath, stdin, signal);
       const verdict = await verifyStagedFile({
         exec,
@@ -747,14 +752,21 @@ export async function stageStdinVerified(options: StageStdinVerifiedOptions): Pr
         expectedSha256: digest,
         label: options.label,
         tag: "stdin-check",
+        ownerOnly: true,
       });
       if (verdict.kind === "not_running") return verdict;
       return { kind: "staged", remotePath: uploadPath, digest, bytes: stdin.byteLength };
     } catch (err) {
       // Tens of chunks would only meet the same refusal.
-      const refused = err instanceof Refusal && (err.reason === SW_PROVIDER_RATE_LIMITED || err.reason === Reason.SW_PROVIDER_TARGET_ABSENT);
+      const refused =
+        err instanceof Refusal &&
+        (err.reason === SW_PROVIDER_RATE_LIMITED ||
+          err.reason === Reason.SW_PROVIDER_TARGET_ABSENT ||
+          err.reason === Reason.SW_PROVIDER_CREDENTIALS_EXPIRED);
       if (signal?.aborted || refused) {
-        await exec(`rm -f ${shellQuote(uploadPath)}`, { tag: "stdin-clean", timeoutSeconds: 15 }).catch(() => {});
+        if (uploadTouched) {
+          await exec(`rm -f ${shellQuote(uploadPath)}`, { tag: "stdin-clean", timeoutSeconds: 15 }).catch(() => {});
+        }
         throw err;
       }
       // Chunks need nothing but exec, and say what is wrong when that fails too.
@@ -1195,7 +1207,7 @@ export async function runDetachedWithDrain(options: RunDetachedWithDrainOptions)
       if (remainingMs > 0) {
         // Spread a little, so commands that started together do not go on polling together.
         const spread = 0.85 + 0.3 * Math.random();
-        await sleepAbortable(Math.min(Math.min(waitMs, pollIntervalMs) * spread, remainingMs), signal);
+        await sleepAbortable(Math.min(Math.min(waitMs, pollIntervalMs) * spread, pollIntervalMs, remainingMs), signal);
         waitMs = Math.min(waitMs * DETACHED_POLL_GROWTH, pollIntervalMs);
       }
     }
