@@ -255,6 +255,54 @@ func TestUploadSurvivesOneLostAnswer(t *testing.T) {
 	}
 }
 
+// The last call can also be lost while it runs: its parts are joined, and the file is not in
+// place yet. The next try needs the parts, unless the first got there after all.
+func TestUploadSurvivesALastCallCutOffHalfway(t *testing.T) {
+	uploadRetries(t, 3)
+	uploadChunks(t, 1024, 256)
+	for name, body := range map[string]string{
+		"before the file is in place": `: > "$SW_CUT"; exit 1`,
+		"after another try placed it": `: > "$SW_CUT"; "$SW_MV" "$@"; rm -f "$TMPDIR"/.sw-up-*.p1; exit 1`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			guestHome, guestTmp := t.TempDir(), t.TempDir()
+			mv, err := exec.LookPath("mv")
+			if err != nil {
+				t.Fatal(err)
+			}
+			cut := filepath.Join(t.TempDir(), "cut")
+			bin := syncToolDir(t, map[string]string{
+				"mv": `case "$*" in *.sw.tmp.*) if [ ! -e "$SW_CUT" ]; then ` + body + `; fi ;; esac; exec "$SW_MV" "$@"`,
+			})
+			f := runGuestShellFake(t, guestHome, []string{"PATH=" + bin, "TMPDIR=" + guestTmp, "SW_CUT=" + cut, "SW_MV=" + mv}, nil)
+			guest, lost := f.execHandler, 0
+			f.execHandler = func(args map[string]any) (int, string, string, *contract.ErrorDetail) {
+				status, stdout, stderr, fault := guest(args)
+				if _, err := os.Stat(cut); err == nil && lost == 0 {
+					lost++
+					return 0, "", "", providerFault("SW_DAEMON_FAILED", "exec under op_01: outcome unknown (502 Bad Gateway)")
+				}
+				return status, stdout, stderr, fault
+			}
+			payload := makeIncompressiblePayload(3000)
+			source := filepath.Join(t.TempDir(), "source.bin")
+			if err := os.WriteFile(source, payload, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if _, _, err := f.run("", "machine", "cp", source, "9054:f.bin"); err != nil {
+				t.Fatal(err)
+			}
+			if lost != 1 {
+				t.Fatal("no last call was cut off, so this test proves nothing")
+			}
+			if got, err := os.ReadFile(filepath.Join(guestHome, "f.bin")); err != nil || !bytes.Equal(got, payload) {
+				t.Fatalf("guest file: %d bytes, err=%v", len(got), err)
+			}
+			assertNoStagingFiles(t, guestHome, guestTmp)
+		})
+	}
+}
+
 func TestUploadHalvesChunksTheProviderCannotCarry(t *testing.T) {
 	uploadRetries(t, 3)
 	uploadChunks(t, 1600, 200)

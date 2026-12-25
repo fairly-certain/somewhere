@@ -634,25 +634,29 @@ func uploadInChunks(ctx context.Context, access daemonAccess, req verifiedUpload
 		`[ -n "$4" ] && umask 077; ` +
 		`stage_prefix="${TMPDIR:-/tmp}/.sw-up-$3"; ` +
 		`digest() { ` + guestSHA256Snippet + `; }; ` +
-		// A try before this one whose answer was lost may have put the file in place.
-		`if [ ! -e "$stage_prefix.p0" ] && [ -f "$target" ]; then tmp="$target"; digest; [ "$got_sha" = "$6" ] && exit 0; fi; ` +
+		`want_sha="$6"; parts="$7"; ` +
+		// A try before this one whose answer was lost may have put the file in place, or do so
+		// while this one runs, and take the parts away.
+		`placed() { [ -f "$target" ] && ( tmp="$target"; digest; [ "$got_sha" = "$want_sha" ] ); }; ` +
+		`mismatch() { if placed; then rm -f "$stage_prefix".p*; exit 0; fi; echo "$1" >&2; exit 65; }; ` +
+		`join() { i=0; while [ "$i" -lt "$parts" ]; do cat "$stage_prefix.p$i" || return 1; i=$((i+1)); done; }; ` +
+		`if [ ! -e "$stage_prefix.p0" ] && placed; then exit 0; fi; ` +
 		`tmp="$target.sw.tmp.$3.$$"; ` +
-		`trap 'rm -f "$tmp" "$stage_prefix".p*' EXIT; ` +
+		`trap 'rm -f "$tmp"' EXIT; ` +
 		`if [ "$8" = 1 ]; then ` +
 		`if ! command -v gzip >/dev/null 2>&1; then exit 67; fi; ` +
-		`if ! { i=0; while [ "$i" -lt "$7" ]; do cat "$stage_prefix.p$i"; i=$((i+1)); done; } | gzip -dc > "$tmp"; then ` +
-		`echo "compressed stream integrity mismatch for $target" >&2; exit 65; fi; ` +
+		`if ! join | gzip -dc > "$tmp"; then mismatch "compressed stream integrity mismatch for $target"; fi; ` +
 		`else ` +
-		`{ i=0; while [ "$i" -lt "$7" ]; do cat "$stage_prefix.p$i"; i=$((i+1)); done; } > "$tmp"; ` +
+		`if ! join > "$tmp"; then mismatch "a chunk of $target is missing: mismatch"; fi; ` +
 		`fi; ` +
-		`rm -f "$stage_prefix".p*; ` +
 		`got_bytes=$(wc -c < "$tmp" | tr -d '[:space:]'); ` +
-		`if [ "$got_bytes" != "$5" ]; then echo "byte count mismatch for $target: got $got_bytes want $5" >&2; exit 65; fi; ` +
+		`if [ "$got_bytes" != "$5" ]; then mismatch "byte count mismatch for $target: got $got_bytes want $5"; fi; ` +
 		`digest; ` +
-		`if [ "$got_sha" != "$6" ]; then echo "sha256 mismatch for $target: got $got_sha want $6" >&2; exit 65; fi; ` +
+		`if [ "$got_sha" != "$want_sha" ]; then mismatch "sha256 mismatch for $target: got $got_sha want $want_sha"; fi; ` +
 		`if [ -d "$target" ]; then echo "destination is a directory: $target" >&2; exit 68; fi; ` +
 		`[ -n "$4" ] && chmod "$4" "$tmp"; ` +
-		`mv -f "$tmp" "$target"; trap - EXIT`
+		// The parts go last: until the file is in place, a further try needs them.
+		`mv -f "$tmp" "$target"; trap - EXIT; rm -f "$stage_prefix".p*`
 
 	res, err := runUploadExec(ctx, ctx, access, false, func() daemonExecRequest {
 		return daemonExecRequest{
