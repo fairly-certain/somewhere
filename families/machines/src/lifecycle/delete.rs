@@ -40,6 +40,37 @@ fn is_rate_limited(err: &ProviderError) -> bool {
     }
 }
 
+fn is_escalatable_stop_error(err: &ProviderError) -> bool {
+    match err {
+        ProviderError::Refused(r) => {
+            r.reason == sw_compute::reason::SW_PROVIDER_TIMEOUT
+                || r.reason == sw_compute::reason::SW_PROVIDER_FAILED
+                || r.reason == sw_compute::reason::SW_PROVIDER_ACTION_UNSUPPORTED
+        }
+        ProviderError::Failed { reason, .. } => {
+            *reason == sw_compute::reason::SW_PROVIDER_TIMEOUT
+                || *reason == sw_compute::reason::SW_PROVIDER_FAILED
+        }
+        _ => false,
+    }
+}
+
+fn force_stop_failure_refusal(machine: &str, err: &ProviderError) -> ProviderError {
+    let reason = match err {
+        ProviderError::Refused(r) => r.reason.clone(),
+        ProviderError::Failed { reason, .. } => reason.clone(),
+        _ => sw_compute::reason::SW_PROVIDER_FAILED,
+    };
+    ProviderError::from(
+        sw_compute::ProviderRefusal::new(
+            reason,
+            format!("stopping running machine {machine} failed even with --force: {err}"),
+        )
+        .action(sw_compute::Action::STOP)
+        .resource(machine),
+    )
+}
+
 async fn retry_rate_limited<T, F, Fut>(
     clock: &dyn sw_compute::Clock,
     deadline: Option<jiff::Timestamp>,
@@ -291,26 +322,95 @@ impl DeleteTarget {
                     generation: None,
                     force: false,
                 };
-                let stopped_receipt = retry_rate_limited(clock.as_ref(), op.deadline, || {
+                let stop_res = retry_rate_limited(clock.as_ref(), op.deadline, || {
                     verbs.lifecycle.transition(op, stop.clone())
                 })
-                .await?;
-                // If the stop transition receipt already settled Stopped or Broken, reuse its
-                // fresh post-stop resource directly instead of paying an extra full inventory
-                // sweep; otherwise re-observe the machine.
-                let candidate = if matches!(
-                    stopped_receipt.resource.state,
-                    sw_compute::MachineState::Stopped | sw_compute::MachineState::Broken { .. }
-                ) {
-                    stopped_receipt.resource
-                } else {
-                    let Some(listed) =
-                        retry_rate_limited(clock.as_ref(), op.deadline, || verbs.listed(machine))
+                .await;
+                let mut need_force_stop = false;
+                let graceful_candidate = match stop_res {
+                    Ok(stopped_receipt) => {
+                        // If the stop transition receipt already settled Stopped or Broken, reuse
+                        // its fresh post-stop resource directly instead of paying an extra full
+                        // inventory sweep; otherwise re-observe the machine.
+                        let obs = if matches!(
+                            stopped_receipt.resource.state,
+                            sw_compute::MachineState::Stopped
+                                | sw_compute::MachineState::Broken { .. }
+                        ) {
+                            stopped_receipt.resource
+                        } else {
+                            let Some(listed) = retry_rate_limited(
+                                clock.as_ref(),
+                                op.deadline,
+                                || verbs.listed(machine),
+                            )
                             .await?
-                    else {
-                        return Ok((self.gone(), initial_aliases, initial_ext, initial_gen));
+                            else {
+                                return Ok((
+                                    self.gone(),
+                                    initial_aliases,
+                                    initial_ext,
+                                    initial_gen,
+                                ));
+                            };
+                            listed
+                        };
+                        if self.force && obs.state == sw_compute::MachineState::Running {
+                            need_force_stop = true;
+                        }
+                        Some(obs)
+                    }
+                    Err(err) if self.force && is_escalatable_stop_error(&err) => {
+                        need_force_stop = true;
+                        None
+                    }
+                    Err(err) => return Err(err.into()),
+                };
+                let candidate = if need_force_stop {
+                    let force_stop = TransitionRequest {
+                        resource: machine.to_owned(),
+                        action: LifecycleAction::Stop,
+                        generation: None,
+                        force: true,
                     };
-                    listed
+                    let force_res = retry_rate_limited(clock.as_ref(), op.deadline, || {
+                        verbs.lifecycle.transition(op, force_stop.clone())
+                    })
+                    .await;
+                    match force_res {
+                        Ok(stopped_receipt) => {
+                            if matches!(
+                                stopped_receipt.resource.state,
+                                sw_compute::MachineState::Stopped
+                                    | sw_compute::MachineState::Broken { .. }
+                            ) {
+                                stopped_receipt.resource
+                            } else {
+                                let Some(listed) = retry_rate_limited(
+                                    clock.as_ref(),
+                                    op.deadline,
+                                    || verbs.listed(machine),
+                                )
+                                .await?
+                                else {
+                                    return Ok((
+                                        self.gone(),
+                                        initial_aliases,
+                                        initial_ext,
+                                        initial_gen,
+                                    ));
+                                };
+                                listed
+                            }
+                        }
+                        Err(err) if is_escalatable_stop_error(&err) => {
+                            return Err(force_stop_failure_refusal(machine, &err).into());
+                        }
+                        Err(err) => return Err(err.into()),
+                    }
+                } else {
+                    graceful_candidate
+                        .expect("graceful candidate is always Some when not escalating")
                 };
                 if matches!(candidate.state, sw_compute::MachineState::Moving { .. }) {
                     // The stop ran out of its own wait while the machine still saves its disk,
@@ -318,6 +418,18 @@ impl DeleteTarget {
                     // lead to, so its delete waits for that or refuses. A refusal here would
                     // leave a machine that somebody asked to delete, stopped, for good.
                     candidate
+                } else if self.force && candidate.state == sw_compute::MachineState::Running {
+                    return Err(ProviderError::from(
+                        sw_compute::ProviderRefusal::new(
+                            sw_compute::reason::SW_PROVIDER_FAILED,
+                            format!(
+                                "stopping running machine {machine} failed even with --force; it is still running"
+                            ),
+                        )
+                        .action(sw_compute::Action::STOP)
+                        .resource(machine),
+                    )
+                    .into());
                 } else {
                     match Removal::of(machine, Some(candidate), false)
                         .map_err(ProviderError::from)?

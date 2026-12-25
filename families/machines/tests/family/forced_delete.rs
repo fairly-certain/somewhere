@@ -48,9 +48,13 @@ enum Status {
 struct Truth {
     containers: BTreeMap<String, (Status, u64)>,
     stops: usize,
+    force_stops: usize,
     deletes: usize,
     lose_stop: bool,
     lose_delete: bool,
+    graceful_stop_fails: bool,
+    graceful_stop_stays_running: bool,
+    force_stop_stays_running: bool,
 }
 
 #[derive(Clone, Default)]
@@ -187,18 +191,75 @@ impl Lifecycle for Engine {
         request: TransitionRequest,
     ) -> EffectFuture<'a, Result<TransitionReceipt, ProviderError>> {
         let answer = match request.action {
-            LifecycleAction::Stop => self.stop().and_then(|(resource, changed)| {
-                if std::mem::take(&mut self.truth().lose_stop) {
-                    return Err(Engine::unknown(op, Action::STOP));
+            LifecycleAction::Stop => {
+                let (graceful_fails, graceful_stays, force_stays) = {
+                    let t = self.truth();
+                    (
+                        t.graceful_stop_fails,
+                        t.graceful_stop_stays_running,
+                        t.force_stop_stays_running,
+                    )
+                };
+                if request.force {
+                    self.truth().force_stops += 1;
+                    if force_stays {
+                        let (status, generation) = self
+                            .truth()
+                            .containers
+                            .get(MACHINE)
+                            .copied()
+                            .unwrap_or((Status::Running, 1));
+                        Ok(TransitionReceipt {
+                            action: request.action,
+                            resource: Self::resource(MACHINE, status, generation),
+                            changed: false,
+                            repeated: false,
+                            native: json!({}),
+                        })
+                    } else {
+                        self.stop().map(|(resource, changed)| TransitionReceipt {
+                            action: request.action,
+                            resource,
+                            changed,
+                            repeated: false,
+                            native: json!({}),
+                        })
+                    }
+                } else if graceful_fails {
+                    Err(ProviderError::refused(
+                        reason::SW_PROVIDER_TIMEOUT,
+                        Action::STOP,
+                        "graceful stop timed out while snapshotting",
+                    ))
+                } else if graceful_stays {
+                    let (status, generation) = self
+                        .truth()
+                        .containers
+                        .get(MACHINE)
+                        .copied()
+                        .unwrap_or((Status::Running, 1));
+                    Ok(TransitionReceipt {
+                        action: request.action,
+                        resource: Self::resource(MACHINE, status, generation),
+                        changed: true,
+                        repeated: false,
+                        native: json!({}),
+                    })
+                } else {
+                    self.stop().and_then(|(resource, changed)| {
+                        if std::mem::take(&mut self.truth().lose_stop) {
+                            return Err(Engine::unknown(op, Action::STOP));
+                        }
+                        Ok(TransitionReceipt {
+                            action: request.action,
+                            resource,
+                            changed,
+                            repeated: false,
+                            native: json!({}),
+                        })
+                    })
                 }
-                Ok(TransitionReceipt {
-                    action: request.action,
-                    resource,
-                    changed,
-                    repeated: false,
-                    native: json!({}),
-                })
-            }),
+            }
             LifecycleAction::Start => Err(ProviderError::refused(
                 reason::SW_PROVIDER_ACTION_UNSUPPORTED,
                 Action::START,
@@ -572,6 +633,64 @@ fn a_forced_delete_takes_a_broken_machine_without_a_stop_and_refuses_one_already
     );
     let truth = engine.truth();
     assert_eq!((truth.stops, truth.deletes), (0, 0));
+    assert_eq!(
+        truth.containers.get(MACHINE).map(|(s, _)| *s),
+        Some(Status::Running)
+    );
+}
+
+#[test]
+fn a_forced_delete_escalates_to_force_stop_when_graceful_stop_fails_or_stays_running() {
+    // Graceful stop times out: forced delete escalates once to force-stop and deletes.
+    let dir = tempfile::tempdir().expect("a directory");
+    let engine = Engine::holding(Some(Status::Running));
+    engine.truth().graceful_stop_fails = true;
+    let mut kernel = open(&dir.path().join("swd.db"), &engine, 1);
+    let op = submit(&mut kernel, true);
+    drive(&mut kernel);
+    assert_eq!(
+        state(&kernel, op),
+        "succeeded",
+        "{:?}",
+        reason_of(&kernel, op)
+    );
+    let truth = engine.truth();
+    assert!(truth.containers.is_empty());
+    assert_eq!((truth.force_stops, truth.deletes), (1, 1));
+    drop(truth);
+
+    // Graceful stop returns running: forced delete escalates once to force-stop and deletes.
+    let dir = tempfile::tempdir().expect("a directory");
+    let engine = Engine::holding(Some(Status::Running));
+    engine.truth().graceful_stop_stays_running = true;
+    let mut kernel = open(&dir.path().join("swd.db"), &engine, 1);
+    let op = submit(&mut kernel, true);
+    drive(&mut kernel);
+    assert_eq!(
+        state(&kernel, op),
+        "succeeded",
+        "{:?}",
+        reason_of(&kernel, op)
+    );
+    let truth = engine.truth();
+    assert!(truth.containers.is_empty());
+    assert_eq!((truth.force_stops, truth.deletes), (1, 1));
+    drop(truth);
+
+    // Even force-stop leaves it running: refuse cleanly without telling the caller to pass force.
+    let dir = tempfile::tempdir().expect("a directory");
+    let engine = Engine::holding(Some(Status::Running));
+    engine.truth().graceful_stop_fails = true;
+    engine.truth().force_stop_stays_running = true;
+    let mut kernel = open(&dir.path().join("swd.db"), &engine, 1);
+    let op = submit(&mut kernel, true);
+    drive(&mut kernel);
+    assert_eq!(state(&kernel, op), "failed");
+    let msg = reason_of(&kernel, op).expect("failure reason");
+    assert!(msg.contains("even with --force"), "{msg}");
+    assert!(!msg.contains("delete it with force"), "{msg}");
+    let truth = engine.truth();
+    assert_eq!((truth.force_stops, truth.deletes), (1, 0));
     assert_eq!(
         truth.containers.get(MACHINE).map(|(s, _)| *s),
         Some(Status::Running)
