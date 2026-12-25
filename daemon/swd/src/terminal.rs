@@ -5,6 +5,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use base64::Engine as _;
@@ -17,7 +18,14 @@ use sw_transport::{TerminalHost, TerminalStream};
 use tokio::sync::Notify;
 
 const MAX_BUFFERED_BYTES: usize = 2 << 20;
+/// Most output of one stream kept for its command's result.
 const OUTPUT_CAP: usize = 16 << 20;
+/// Output of one stream that is always kept, whatever other commands print.
+const OWN_OUTPUT: usize = 1 << 20;
+/// Most output kept past [`OWN_OUTPUT`] over every command at once. A cloud instance runs 64
+/// commands together, and with both streams full they would hold 2 GiB. What finds no room is
+/// left out of the result, which says so; the attached client has read it by then.
+const SHARED_OUTPUT: usize = 512 << 20;
 
 const TERMINAL_NOT_FOUND: Reason = Reason::new("SW_TERMINAL_NOT_FOUND");
 const TERMINAL_INVALID_INPUT: Reason = Reason::new("SW_TERMINAL_INVALID_INPUT");
@@ -75,6 +83,8 @@ impl SessionEntry {
 #[derive(Default)]
 pub struct TerminalHub {
     sessions: Arc<Mutex<HashMap<OperationId, Arc<SessionEntry>>>>,
+    /// Bytes of [`SHARED_OUTPUT`] in use.
+    shared_output: AtomicUsize,
 }
 
 impl std::fmt::Debug for TerminalHub {
@@ -143,16 +153,13 @@ impl TerminalSink for TerminalHub {
                 entry: Arc::clone(&entry),
             };
 
-            let mut output = RunOutput {
-                status: 0,
-                stdout: Vec::new(),
-                stderr: Vec::new(),
-                truncated: false,
-            };
+            let mut stdout = KeptOutput::new(&self.shared_output);
+            let mut stderr = KeptOutput::new(&self.shared_output);
+            let mut truncated = false;
             while let Some(chunk) = session.stream.next().await {
                 match chunk {
                     Ok(ExecChunk::Stdout(bytes)) => {
-                        append_capped(&mut output.stdout, &bytes, &mut output.truncated);
+                        stdout.keep(&bytes);
                         let encoded = BASE64.encode(&bytes);
                         let len = encoded.len();
                         entry.push(
@@ -166,7 +173,7 @@ impl TerminalSink for TerminalHub {
                         );
                     }
                     Ok(ExecChunk::Stderr(bytes)) => {
-                        append_capped(&mut output.stderr, &bytes, &mut output.truncated);
+                        stderr.keep(&bytes);
                         let encoded = BASE64.encode(&bytes);
                         let len = encoded.len();
                         entry.push(
@@ -180,10 +187,9 @@ impl TerminalSink for TerminalHub {
                         );
                     }
                     Ok(ExecChunk::Truncated) => {
-                        output.truncated = true;
+                        truncated = true;
                     }
                     Ok(ExecChunk::Exit(status)) => {
-                        output.status = status;
                         entry.push(
                             wire::TerminalFrame {
                                 kind: wire::TerminalFrameKind::Exit,
@@ -193,7 +199,12 @@ impl TerminalSink for TerminalHub {
                             },
                             0,
                         );
-                        return Ok(output);
+                        return Ok(RunOutput {
+                            status,
+                            truncated: truncated || stdout.full || stderr.full,
+                            stdout: std::mem::take(&mut stdout.bytes),
+                            stderr: std::mem::take(&mut stderr.bytes),
+                        });
                     }
                     Err(err) => {
                         entry.push(
@@ -335,13 +346,54 @@ impl TerminalHost for TerminalHub {
     }
 }
 
-fn append_capped(target: &mut Vec<u8>, chunk: &[u8], truncated: &mut bool) {
-    let room = OUTPUT_CAP.saturating_sub(target.len());
-    if chunk.len() > room {
-        target.extend_from_slice(&chunk[..room]);
-        *truncated = true;
-    } else {
-        target.extend_from_slice(chunk);
+/// One stream's output, kept for the command's result.
+struct KeptOutput<'a> {
+    bytes: Vec<u8>,
+    /// Something was left out, and so is all that follows: the result is the start of the output.
+    full: bool,
+    shared: &'a AtomicUsize,
+    from_shared: usize,
+}
+
+impl<'a> KeptOutput<'a> {
+    fn new(shared: &'a AtomicUsize) -> Self {
+        Self {
+            bytes: Vec::new(),
+            full: false,
+            shared,
+            from_shared: 0,
+        }
+    }
+
+    fn keep(&mut self, chunk: &[u8]) {
+        if self.full {
+            return;
+        }
+        let wanted = chunk.len().min(OUTPUT_CAP.saturating_sub(self.bytes.len()));
+        let own = wanted.min(OWN_OUTPUT.saturating_sub(self.bytes.len()));
+        let room = own + self.take_shared(wanted - own);
+        let (kept, left) = chunk.split_at(room);
+        self.bytes.extend_from_slice(kept);
+        self.full = !left.is_empty();
+    }
+
+    /// Takes up to `wanted` bytes of the shared room, and answers how many it got.
+    fn take_shared(&mut self, wanted: usize) -> usize {
+        let got = |used: usize| wanted.min(SHARED_OUTPUT.saturating_sub(used));
+        let used = self
+            .shared
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+                Some(used + got(used))
+            })
+            .unwrap_or(SHARED_OUTPUT);
+        self.from_shared += got(used);
+        got(used)
+    }
+}
+
+impl Drop for KeptOutput<'_> {
+    fn drop(&mut self) {
+        self.shared.fetch_sub(self.from_shared, Ordering::AcqRel);
     }
 }
 
@@ -464,6 +516,39 @@ mod tests {
         let output = driver.await.unwrap().expect("run output");
         assert_eq!(output.status, 0);
         assert_eq!(output.stdout, b"ping\n");
+    }
+
+    #[test]
+    fn many_commands_output_shares_one_budget_and_each_keeps_its_first_mebibyte() {
+        let shared = AtomicUsize::new(0);
+        let chunk = vec![b'x'; 4 << 20];
+        let mut streams: Vec<_> = (0..64).map(|_| KeptOutput::new(&shared)).collect();
+        for _ in 0..5 {
+            streams.iter_mut().for_each(|s| s.keep(&chunk));
+        }
+        let kept: usize = streams.iter().map(|s| s.bytes.len()).sum();
+        assert_eq!(kept, SHARED_OUTPUT + 64 * OWN_OUTPUT);
+        assert!(
+            streams
+                .iter()
+                .all(|s| s.full && s.bytes.len() >= OWN_OUTPUT)
+        );
+
+        // Once full, a stream keeps nothing more, though room came free: no gap in the middle.
+        let mut last = streams.pop().expect("a stream");
+        let before = last.bytes.len();
+        drop(streams);
+        last.keep(b"later");
+        assert_eq!(last.bytes.len(), before);
+        drop(last);
+        assert_eq!(shared.load(Ordering::Acquire), 0);
+
+        // One command alone keeps what it always did.
+        let mut alone = KeptOutput::new(&shared);
+        (0..4).for_each(|_| alone.keep(&chunk));
+        assert!(alone.bytes.len() == OUTPUT_CAP && !alone.full);
+        alone.keep(b"x");
+        assert!(alone.bytes.len() == OUTPUT_CAP && alone.full);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

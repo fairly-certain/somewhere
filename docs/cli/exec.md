@@ -35,7 +35,9 @@ Without `--repo` or `--cwd`, the command runs at the guest workspace root.
     the command itself exited 0. After the first byte there is no limit, so an input that sends something must close.
 - On a cloud machine `swd` collects the whole input, up to 64 MiB, before it sends the command. All the input it is
   collecting may take 512 MiB. Past that, `sw exec` waits for room until the command's `--timeout`, and fails with
-  `SW_PROVIDER_TIMEOUT` if none came.
+  `SW_PROVIDER_TIMEOUT` if none came. The operation's result keeps the first 16 MiB of stdout and of stderr. When many
+  commands print a lot at once it may keep less, never under 1 MiB of each, and says `truncated`. That
+  changes nothing about the output streamed to you.
 - Under load a command can queue before it starts. `sw exec` waits for it as long as `swd` says its operation is in
   flight, up to `--timeout` (300 seconds by default) plus 30 seconds.
 - `--output quiet` suppresses Somewhere's diagnostic line. JSON and YAML are rejected because arbitrary command
