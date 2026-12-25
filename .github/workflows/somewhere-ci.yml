@@ -351,10 +351,11 @@ jobs:
     runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 20
     steps:
-      - name: Install Linux build tools
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends mold
+      # mold alone, as a checksummed binary: apt takes about 19 s, most of it package lists.
+      - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
+        with:
+          tool: mold@2.42.1
+          fallback: none
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
@@ -430,10 +431,11 @@ jobs:
     runs-on: blacksmith-8vcpu-ubuntu-2404
     timeout-minutes: 50
     steps:
-      - name: Install Linux build tools
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends mold
+      # mold alone, as a checksummed binary: apt takes about 19 s, most of it package lists.
+      - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
+        with:
+          tool: mold@2.42.1
+          fallback: none
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
