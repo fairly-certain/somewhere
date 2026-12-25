@@ -39,6 +39,7 @@ var pureUIConsumerAllowlist = map[string]bool{
 	"internal/dashboard/features/setup":    true,
 	"internal/dashboard/httpui":            true,
 	"internal/edgeio":                      true,
+	"internal/fanout":                      true,
 	"internal/forward":                     true,
 	"pkg/guestinfo":                        true,
 	"pkg/kernel":                           true,
