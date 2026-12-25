@@ -18,6 +18,7 @@ import {
   type ComputeProviderSpec,
   type EffectContext,
   type FileTransfer,
+  type FileTransferReply,
   type Net,
   type StreamHttpResponse,
 } from "../src/index.ts";
@@ -587,5 +588,113 @@ describe("Provider SDK FileTransfer Protocol 2", () => {
     await expect(uploadToEndpoint(makeNet(503), "daytona", ep, "/tmp/in", bytes)).rejects.toMatchObject({
       reason: Reason.SW_PROVIDER_FAILED,
     });
+  });
+
+  test("createExecFallbackFileTransfer uses resolveGeneration when provided and defaults to instance.list", async () => {
+    const payload = Buffer.from("hello world");
+    const sha = sha256HexBytes(payload);
+    let listCalls = 0;
+    let runCalls = 0;
+    let resolveCalls = 0;
+    let resolveReply: FileTransferReply<string> = TransferReply.ok("sb-1:7");
+
+    const makeInstance = (): Pick<ComputeInstance, "list" | "run"> => ({
+      async list() {
+        listCalls++;
+        return {
+          resources: [
+            {
+              id: "sb-1",
+              name: "vm-1",
+              generation: 7,
+              state: State.running(),
+              platform: { os: "linux", arch: "amd64" },
+              memory_mib: 1024,
+              actions: ["start", "stop"],
+            },
+          ],
+          coverage: [],
+        };
+      },
+      async run(_cx, req, writer) {
+        runCalls++;
+        const script = req.argv[2] ?? "";
+        if (script.includes("hashlib.sha256()") && script.includes('"kind": "regular"')) {
+          await writer.stdout(JSON.stringify({ exists: true, kind: "regular", size: payload.byteLength, sha256: sha, mode: 0o644 }));
+        } else if (script.includes("chunk_sha256") && script.includes('"eof"')) {
+          await writer.stdout(
+            JSON.stringify({
+              data: payload.toString("base64"),
+              offset: 0,
+              total_size: payload.byteLength,
+              eof: true,
+              chunk_sha256: sha,
+            }),
+          );
+        } else if (script.includes("bytes_written")) {
+          await writer.stdout(JSON.stringify({ bytes_written: payload.byteLength, chunk_sha256: sha }));
+        } else if (script.includes("os.replace")) {
+          await writer.stdout(JSON.stringify({ size: payload.byteLength, sha256: sha, mode: 0o644 }));
+        }
+        return { kind: "exited", status: 0 };
+      },
+    });
+
+    const cx = fakeEffectCx();
+    const cachedFt = createExecFallbackFileTransfer({
+      instance: makeInstance(),
+      instanceId: "inst-1",
+      clock: { now: () => new Date() },
+      resolveGeneration: async (_signal, machine) => {
+        expect(machine).toBe("vm-1");
+        resolveCalls++;
+        return resolveReply;
+      },
+    });
+
+    const st = await cachedFt.statFile(cx, { machine: "vm-1", path: "data.bin" });
+    expect(st.kind).toBe("ok");
+    const dl = await cachedFt.downloadRange(cx, { machine: "vm-1", path: "data.bin", offset: 0, length: 64 });
+    expect(dl.kind).toBe("ok");
+    const sw = await cachedFt.stageWriteRange(cx, {
+      machine: "vm-1",
+      stage_id: "st1",
+      path: "data.bin",
+      offset: 0,
+      data: payload,
+    });
+    expect(sw.kind).toBe("ok");
+    const cm = await cachedFt.commitStagedFile(cx, {
+      machine: "vm-1",
+      stage_id: "st1",
+      path: "data.bin",
+      expected_size: payload.byteLength,
+      expected_sha256: sha,
+      mode: 0o644,
+    });
+    expect(cm.kind).toBe("ok");
+    const ab = await cachedFt.abortStagedFile(cx, { machine: "vm-1", stage_id: "st1", path: "data.bin" });
+    expect(ab.kind).toBe("ok");
+    const ch = await cachedFt.chmodFile!(cx, "vm-1", "data.bin", 0o644);
+    expect(ch.kind).toBe("ok");
+
+    expect(listCalls).toBe(0);
+    expect(resolveCalls).toBe(6);
+    expect(runCalls).toBe(6);
+
+    // Propagates not_running from resolveGeneration without calling instance.run.
+    resolveReply = TransferReply.notRunning(State.stopped());
+    const stopped = await cachedFt.statFile(cx, { machine: "vm-1", path: "data.bin" });
+    expect(stopped).toEqual({ kind: "not_running", state: State.stopped() });
+    expect(runCalls).toBe(6);
+
+    // Default behavior when resolveGeneration is omitted still calls instance.list.
+    const defaultFt = createExecFallbackFileTransfer({
+      instance: makeInstance(),
+      instanceId: "inst-1",
+      clock: { now: () => new Date() },
+    });
+    await defaultFt.statFile(cx, { machine: "vm-1", path: "data.bin" });
+    expect(listCalls).toBe(1);
   });
 });

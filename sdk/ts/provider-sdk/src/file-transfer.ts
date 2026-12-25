@@ -127,6 +127,11 @@ export interface ExecFallbackFileTransferOptions {
   instance: Pick<ComputeInstance, "list" | "run">;
   instanceId: string;
   clock: { now(): Date };
+  /**
+   * Optional override for resolving the target machine's running `<id>:<generation>` binding.
+   * When omitted, calls `instance.list({ names: [machine] })` on every transfer operation.
+   */
+  resolveGeneration?: (signal: AbortSignal, machine: string) => Promise<FileTransferReply<string>>;
   maxRequestBytes?: number;
   maxResponseBytes?: number;
   maxParallel?: number;
@@ -481,6 +486,10 @@ export function createExecFallbackFileTransfer(opts: ExecFallbackFileTransferOpt
   const maxResp = Math.min(opts.maxResponseBytes ?? DEFAULT_EXEC_TRANSFER_CHUNK_BYTES, MAX_FRAME_SAFE_TRANSFER_CHUNK_BYTES);
   const maxParallel = opts.maxParallel ?? 2;
   const networkScope = opts.networkScope ?? "existing_control_only";
+  const resolveGen = (signal: AbortSignal, machine: string): Promise<FileTransferReply<string>> =>
+    opts.resolveGeneration
+      ? opts.resolveGeneration(signal, machine)
+      : resolveRunningGeneration(opts.instance, opts.instanceId, opts.clock, signal, machine);
 
   return {
     capabilities(): TransferCapabilities {
@@ -506,7 +515,7 @@ export function createExecFallbackFileTransfer(opts: ExecFallbackFileTransferOpt
 
     async statFile(cx, request): Promise<FileTransferReply<TransferStatReply>> {
       const clean = validateTransferPath(request.path, request.machine);
-      const gen = await resolveRunningGeneration(opts.instance, opts.instanceId, opts.clock, cx.signal, request.machine);
+      const gen = await resolveGen(cx.signal, request.machine);
       if (gen.kind === "not_running") return gen;
       const res = await execBuffered(opts.instance, cx, request.machine, ["python3", "-c", PY_STAT, clean]);
       if (res.kind === "not_running") return TransferReply.notRunning(res.state);
@@ -535,7 +544,7 @@ export function createExecFallbackFileTransfer(opts: ExecFallbackFileTransferOpt
           .withAction("exec")
           .withResource(request.machine);
       }
-      const gen = await resolveRunningGeneration(opts.instance, opts.instanceId, opts.clock, cx.signal, request.machine);
+      const gen = await resolveGen(cx.signal, request.machine);
       if (gen.kind === "not_running") return gen;
       const res = await execBuffered(opts.instance, cx, request.machine, [
         "python3",
@@ -581,7 +590,7 @@ export function createExecFallbackFileTransfer(opts: ExecFallbackFileTransferOpt
           .withAction("exec")
           .withResource(request.machine);
       }
-      const gen = await resolveRunningGeneration(opts.instance, opts.instanceId, opts.clock, cx.signal, request.machine);
+      const gen = await resolveGen(cx.signal, request.machine);
       if (gen.kind === "not_running") return gen;
       const tag = stageTag(stageId, clean, gen.value);
       const b64 = Buffer.from(request.data).toString("base64");
@@ -609,7 +618,7 @@ export function createExecFallbackFileTransfer(opts: ExecFallbackFileTransferOpt
       const stageId = validateStageId(request.stage_id, request.machine);
       const expectedSha = normalizeSha256Hex(request.expected_sha256, request.machine);
       const mode = validateTransferMode(request.mode, request.machine);
-      const gen = await resolveRunningGeneration(opts.instance, opts.instanceId, opts.clock, cx.signal, request.machine);
+      const gen = await resolveGen(cx.signal, request.machine);
       if (gen.kind === "not_running") return gen;
       const tag = stageTag(stageId, clean, gen.value);
       const res = await execBuffered(opts.instance, cx, request.machine, [
@@ -631,7 +640,7 @@ export function createExecFallbackFileTransfer(opts: ExecFallbackFileTransferOpt
     async abortStagedFile(cx, request): Promise<FileTransferReply<void>> {
       const clean = validateTransferPath(request.path, request.machine);
       const stageId = validateStageId(request.stage_id, request.machine);
-      const gen = await resolveRunningGeneration(opts.instance, opts.instanceId, opts.clock, cx.signal, request.machine);
+      const gen = await resolveGen(cx.signal, request.machine);
       if (gen.kind === "not_running") return gen;
       const tag = stageTag(stageId, clean, gen.value);
       const res = await execBuffered(opts.instance, cx, request.machine, ["python3", "-c", PY_ABORT, clean, tag]);
@@ -642,7 +651,7 @@ export function createExecFallbackFileTransfer(opts: ExecFallbackFileTransferOpt
     async chmodFile(cx, machine, cleanPath, mode): Promise<FileTransferReply<void>> {
       const clean = validateTransferPath(cleanPath, machine);
       const validMode = validateTransferMode(mode, machine);
-      const gen = await resolveRunningGeneration(opts.instance, opts.instanceId, opts.clock, cx.signal, machine);
+      const gen = await resolveGen(cx.signal, machine);
       if (gen.kind === "not_running") return gen;
       const res = await execBuffered(opts.instance, cx, machine, [
         "python3",

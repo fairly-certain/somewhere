@@ -61,6 +61,7 @@ import {
   stageStdinVerified,
   State,
   SW_PROVIDER_RATE_LIMITED,
+  TransferReply,
   validateCloudBaseUrl,
   verbStartsFrom,
   waitForExecReady,
@@ -77,6 +78,7 @@ import {
   type ComputeProviderApp,
   type DeleteRequest,
   type EffectContext,
+  type FileTransferReply,
   type Found,
   type GuestExec,
   type GuestExecResult,
@@ -456,7 +458,7 @@ class BoatInstance implements ComputeInstance {
   private readonly operationsLedgerEnabled: boolean;
   private commandStdin: Promise<boolean> | undefined;
   /** Running sandboxes in the last listing, by name; emptied by every lifecycle write. */
-  private recent: { ids: Map<string, string>; at: number; etag?: string } | undefined;
+  private recent: { sandboxes: Map<string, { id: string; generation: number }>; at: number; etag?: string } | undefined;
   private lifecycleWrites = 0;
 
   constructor(
@@ -493,6 +495,7 @@ class BoatInstance implements ComputeInstance {
       instance: this,
       instanceId: this.instanceId,
       clock: this.clock ?? { now: () => new Date() },
+      resolveGeneration: (signal, machine) => this.resolveTransferGeneration(signal, machine),
       // One command moves a whole chunk, so its size is what decides how many round trips a file takes.
       maxRequestBytes: MAX_FRAME_SAFE_TRANSFER_CHUNK_BYTES,
       maxResponseBytes: MAX_FRAME_SAFE_TRANSFER_CHUNK_BYTES,
@@ -624,9 +627,13 @@ class BoatInstance implements ComputeInstance {
     );
     // A listing asked for before a lifecycle write may describe the state from before it.
     if (writes === this.lifecycleWrites) {
-      const ids = new Map<string, string>();
-      for (const sb of owned) if (mapBoatState(sb.state).kind === "running" && !ids.has(sb.name)) ids.set(sb.name, sb.id);
-      this.recent = { ids, at: askedAt, etag: res.etag };
+      const sandboxes = new Map<string, { id: string; generation: number }>();
+      for (const sb of owned) {
+        if (mapBoatState(sb.state).kind === "running" && !sandboxes.has(sb.name)) {
+          sandboxes.set(sb.name, { id: sb.id, generation: sb.generation ?? 1 });
+        }
+      }
+      this.recent = { sandboxes, at: askedAt, etag: res.etag };
     }
     return { revision: payload.revision ?? 0, sandboxes: owned, etag: res.etag };
   }
@@ -1377,14 +1384,37 @@ class BoatInstance implements ComputeInstance {
     await exec(`rm -f ${paths.map(shellQuote).join(" ")}`, { tag: "staged-clean", timeoutSeconds: 15 }).catch(() => {});
   }
 
+  /** Resolves `<id>:<generation>` for `fileTransfer`, reusing `this.recent` within `RECENT_LISTING_MS`. */
+  private async resolveTransferGeneration(
+    signal: AbortSignal,
+    machine: string,
+  ): Promise<FileTransferReply<string>> {
+    if (this.recent && performance.now() - this.recent.at < RECENT_LISTING_MS) {
+      const hit = this.recent.sandboxes.get(machine);
+      if (hit !== undefined) return TransferReply.ok(`${hit.id}:${hit.generation}`);
+    }
+    const { sandboxes } = await this.listSandboxes(signal);
+    const found = sandboxes.find((sb) => sb.name === machine || sb.id === machine);
+    if (!found) {
+      throw new Refusal(Reason.SW_PROVIDER_TARGET_ABSENT, `machine ${machine} not found`)
+        .withAction("exec")
+        .withResource(machine);
+    }
+    const state = mapBoatState(found.state);
+    if (state.kind !== "running") {
+      return TransferReply.notRunning(state);
+    }
+    return TransferReply.ok(`${found.id}:${found.generation ?? 1}`);
+  }
+
   /** The sandbox a run goes to: from a listing seconds old when there is one, else from a new one. */
   private async runTarget(
     machine: string,
     signal?: AbortSignal,
   ): Promise<{ kind: "running"; id: string; fromRecent: boolean } | { kind: "not_running"; state: MachineState }> {
     if (this.recent && performance.now() - this.recent.at < RECENT_LISTING_MS) {
-      const id = this.recent.ids.get(machine);
-      if (id !== undefined) return { kind: "running", id, fromRecent: true };
+      const hit = this.recent.sandboxes.get(machine);
+      if (hit !== undefined) return { kind: "running", id: hit.id, fromRecent: true };
     }
     const sandboxes = await orUnknown("exec", async () => (await this.listSandboxes(signal)).sandboxes);
     const found = sandboxes.find((sb) => sb.name === machine);
