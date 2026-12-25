@@ -565,3 +565,58 @@ async fn multi_context_bundle_lifecycle_state_machine_preserves_invariants() {
         }
     }
 }
+
+#[tokio::test]
+async fn same_digest_reload_keeps_active_generation_and_invalid_current() {
+    let shared = SharedBundles::new();
+    let root = tempfile::tempdir().expect("tempdir");
+    let fixture = build_fixture(root.path(), &shared);
+    let bundle = BundleChoice::Alpha;
+    let gen0 = &shared.installed_map[&(bundle, 0)];
+    let gen1 = &shared.installed_map[&(bundle, 1)];
+    let work = CtxChoice::Work.context_id();
+    let offer0 = fixture
+        .modules
+        .offered_read()
+        .get(&gen0.generation)
+        .expect("offer0")
+        .clone();
+
+    // Active `.current` is gen1; same-digest reload of gen0 must keep gen1 active and gen0 held.
+    fixture
+        .modules
+        .set_active_generation(bundle.id().to_owned(), gen1.generation);
+    let op1 = OperationId::from_parts(SystemClock.now(), 1);
+    let stub1 = Process::test_stub(op1, fixture.work_dir.join("op-1"));
+    let key0 = ProcessKey::scoped(gen0.generation, work.clone(), None);
+    assert!(
+        fixture
+            .modules
+            .commit_installed(key0, &offer0, stub1, Some(gen0.generation))
+            .expect("commit same digest")
+    );
+    assert_eq!(
+        fixture.modules.active_generation_of(bundle.id()),
+        Some(gen1.generation)
+    );
+    let active = BTreeMap::from([(bundle.id().to_owned(), gen1.generation)]);
+    assert_eq!(
+        load_pins_following(&fixture.work_dir, &active).get(&(bundle.id().to_owned(), work)),
+        Some(&gen0.generation)
+    );
+
+    // Invalid `.current` must not be cleared by a same-digest reload.
+    fixture
+        .modules
+        .set_invalid_current_bundles(std::collections::BTreeSet::from([bundle.id().to_owned()]));
+    let op2 = OperationId::from_parts(SystemClock.now(), 2);
+    let stub2 = Process::test_stub(op2, fixture.work_dir.join("op-2"));
+    let key_def = ProcessKey::scoped(gen0.generation, ContextId::default(), None);
+    assert!(
+        fixture
+            .modules
+            .commit_installed(key_def, &offer0, stub2, Some(gen0.generation))
+            .expect("commit with invalid current")
+    );
+    assert_eq!(fixture.modules.active_digest(bundle.id()), None);
+}

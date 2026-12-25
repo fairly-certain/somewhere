@@ -84,9 +84,15 @@ static STDIN_ROOM: StdinRoom = StdinRoom::new(STDIN_BUDGET_BYTES);
 /// [`MAX_STREAMED_STDIN_BYTES`]: that call never waits, and what it gives back is room for any
 /// other.
 #[derive(Debug)]
+struct RoomState {
+    by_id: BTreeMap<u64, usize>,
+    used: usize,
+}
+
+#[derive(Debug)]
 struct StdinRoom {
     total: usize,
-    held: Mutex<BTreeMap<u64, usize>>,
+    held: Mutex<RoomState>,
     freed: Notify,
 }
 
@@ -103,33 +109,47 @@ impl StdinRoom {
         assert!(total >= MAX_STREAMED_STDIN_BYTES);
         Self {
             total,
-            held: Mutex::new(BTreeMap::new()),
+            held: Mutex::new(RoomState {
+                by_id: BTreeMap::new(),
+                used: 0,
+            }),
             freed: Notify::const_new(),
         }
     }
 
     fn lease(&'static self) -> Arc<StdinLease> {
-        let mut held = lock(&self.held);
-        let id = held.last_key_value().map_or(0, |(last, _)| last + 1);
-        held.insert(id, 0);
+        let mut state = lock(&self.held);
+        let id = state.by_id.last_key_value().map_or(0, |(last, _)| last + 1);
+        state.by_id.insert(id, 0);
         Arc::new(StdinLease { room: self, id })
     }
 
     fn take(&self, id: u64, more: usize) -> Taken {
-        let mut held = lock(&self.held);
-        let mine = held.get(&id).copied().unwrap_or(0).saturating_add(more);
+        if more == 0 {
+            return Taken::Held;
+        }
+        let mut state = lock(&self.held);
+        let mine = state
+            .by_id
+            .get(&id)
+            .copied()
+            .unwrap_or(0)
+            .saturating_add(more);
         if mine > MAX_STREAMED_STDIN_BYTES {
             return Taken::PastLimit;
         }
-        let used = held.values().sum::<usize>() + more;
-        let most = held.values().copied().fold(mine, usize::max);
+        let Some(used) = state.used.checked_add(more) else {
+            return Taken::NoRoom;
+        };
         let Some(left) = self.total.checked_sub(used) else {
             return Taken::NoRoom;
         };
+        let most = state.by_id.values().copied().fold(mine, usize::max);
         if left + most < MAX_STREAMED_STDIN_BYTES {
             return Taken::NoRoom;
         }
-        held.insert(id, mine);
+        state.by_id.insert(id, mine);
+        state.used = used;
         Taken::Held
     }
 }
@@ -143,8 +163,40 @@ pub(crate) struct StdinLease {
 
 impl Drop for StdinLease {
     fn drop(&mut self) {
-        lock(&self.room.held).remove(&self.id);
+        let mut state = lock(&self.room.held);
+        if let Some(prev) = state.by_id.remove(&self.id) {
+            state.used = state.used.saturating_sub(prev);
+        }
+        drop(state);
         self.room.freed.notify_waiters();
+    }
+}
+
+/// Releases reserved room on drop unless committed after appending bytes to the open buffer.
+struct RoomGuard {
+    lease: Arc<StdinLease>,
+    reserved: usize,
+}
+
+impl RoomGuard {
+    fn commit(mut self) {
+        self.reserved = 0;
+    }
+}
+
+impl Drop for RoomGuard {
+    fn drop(&mut self) {
+        if self.reserved == 0 {
+            return;
+        }
+        let mut state = lock(&self.lease.room.held);
+        if let Some(entry) = state.by_id.get_mut(&self.lease.id) {
+            let released = (*entry).min(self.reserved);
+            *entry -= released;
+            state.used = state.used.saturating_sub(released);
+        }
+        drop(state);
+        self.lease.room.freed.notify_waiters();
     }
 }
 
@@ -275,7 +327,7 @@ fn past_limit() -> ProviderError {
 
 impl BufferedStdinControl {
     /// Takes room for `more` bytes of this call, waiting while other calls have it.
-    async fn take_room(&self, more: usize) -> Result<(), ProviderError> {
+    async fn take_room(&self, more: usize) -> Result<RoomGuard, ProviderError> {
         let lease = lock(&self.buffer)
             .0
             .as_ref()
@@ -288,7 +340,12 @@ impl BufferedStdinControl {
             // Registered before the look, so room freed in between is not missed.
             freed.as_mut().enable();
             match lease.room.take(lease.id, more) {
-                Taken::Held => return Ok(()),
+                Taken::Held => {
+                    return Ok(RoomGuard {
+                        lease,
+                        reserved: more,
+                    });
+                }
                 Taken::PastLimit => return Err(past_limit()),
                 Taken::NoRoom => {}
             }
@@ -298,8 +355,9 @@ impl BufferedStdinControl {
             }
             let mut wanted = self.wanted.clone();
             tokio::select! {
-                () = freed => {}
+                biased;
                 _ = wanted.changed() => return Err(already_closed()),
+                () = freed => {}
             }
         }
     }
@@ -308,14 +366,25 @@ impl BufferedStdinControl {
 impl ExecControl for BufferedStdinControl {
     fn write_stdin(&self, bytes: Vec<u8>) -> EffectFuture<'_, Result<(), ProviderError>> {
         Box::pin(async move {
-            self.take_room(bytes.len()).await?;
-            lock(&self.buffer)
-                .0
-                .as_mut()
-                .ok_or_else(already_closed)?
-                .collected
-                .bytes
-                .extend_from_slice(&bytes);
+            let guard = self.take_room(bytes.len()).await?;
+            let wrote = {
+                let mut buf = lock(&self.buffer);
+                if let Some(open) = buf.0.as_mut() {
+                    if open.collected.bytes.is_empty() {
+                        open.collected.bytes = bytes;
+                    } else {
+                        open.collected.bytes.extend_from_slice(&bytes);
+                    }
+                    true
+                } else {
+                    false
+                }
+            };
+            if !wrote {
+                drop(guard);
+                return Err(already_closed());
+            }
+            guard.commit();
             self.progress.activity.notify_one();
             Ok(())
         })
@@ -684,7 +753,10 @@ mod tests {
     }
 
     fn held(room: &StdinRoom) -> usize {
-        lock(&room.held).values().sum()
+        let state = lock(&room.held);
+        let sum = state.by_id.values().sum::<usize>();
+        assert_eq!(state.used, sum, "running used drifted from map sum");
+        state.used
     }
 
     /// Ten calls that need 60 MiB each, in chunks that interleave, share room for two of them.
@@ -810,5 +882,44 @@ mod tests {
             .expect("up to the limit");
         let err = control.write_stdin(vec![0]).await.expect_err("past it");
         assert!(err.to_string().contains("64 MiB limit"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn zero_byte_write_does_not_block_when_room_is_full() {
+        let room = room(MAX_STREAMED_STDIN_BYTES);
+        let (first, _first_stdin) = buffered_stdin(room);
+        first.write_stdin(vec![1; MIB]).await.expect("room");
+        let (second, _second_stdin) = buffered_stdin(room);
+        second
+            .write_stdin(Vec::new())
+            .await
+            .expect("zero-byte write must not block");
+        assert_eq!(held(room), MIB);
+    }
+
+    #[tokio::test]
+    async fn write_stdin_racing_close_stdin_releases_reservation() {
+        let room = room(MAX_STREAMED_STDIN_BYTES);
+        // Deterministic TOCTOU: reserve, close before commit, drop guard while receiver still lives.
+        let (control, stdin) = buffered_stdin(room);
+        let guard = control.take_room(MIB).await.expect("reserve");
+        assert_eq!(held(room), MIB);
+        control.close_stdin().await.expect("close");
+        drop(guard);
+        assert_eq!(held(room), 0);
+        assert!(stdin.rx.await.expect("open").bytes.is_empty());
+
+        // Concurrent write/close stress must leave zero leaked bytes.
+        for _ in 0..64 {
+            let (c, s) = buffered_stdin(room);
+            let c1 = Arc::new(c);
+            let c2 = Arc::clone(&c1);
+            let w = tokio::spawn(async move { c1.write_stdin(vec![7; MIB]).await });
+            let e = tokio::spawn(async move { c2.close_stdin().await });
+            let _ = w.await.expect("write task");
+            e.await.expect("close task").expect("close");
+            drop(s.rx.await.expect("collected"));
+            assert_eq!(held(room), 0);
+        }
     }
 }

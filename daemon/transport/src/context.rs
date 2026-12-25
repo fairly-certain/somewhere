@@ -294,6 +294,83 @@ fn is_intent_post(method: &Method, path: &str) -> bool {
             || (path.starts_with("/v1/operations/") && path.ends_with("/intents")))
 }
 
+#[derive(serde::Deserialize)]
+struct ContextPeek {
+    #[serde(default)]
+    context: Option<ContextField>,
+}
+
+enum ContextField {
+    String(String),
+    Other,
+}
+
+impl<'de> serde::Deserialize<'de> for ContextField {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct FieldVisitor;
+        impl<'de> serde::de::Visitor<'de> for FieldVisitor {
+            type Value = ContextField;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON value for Intent context")
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(ContextField::String(v.to_owned()))
+            }
+            fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+                Ok(ContextField::String(v))
+            }
+            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(ContextField::Other)
+            }
+            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(ContextField::Other)
+            }
+            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(ContextField::Other)
+            }
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(ContextField::Other)
+            }
+            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(ContextField::Other)
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(ContextField::Other)
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(ContextField::Other)
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                while map
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .is_some()
+                {}
+                Ok(ContextField::Other)
+            }
+        }
+        deserializer.deserialize_any(FieldVisitor)
+    }
+}
+
+/// Peeks the top-level `"context"` field of a JSON Intent object without building a DOM.
+fn peek_intent_context(bytes: &[u8]) -> Result<Option<String>, Refusal> {
+    let Ok(peek) = serde_json::from_slice::<ContextPeek>(bytes) else {
+        return Ok(None);
+    };
+    match peek.context {
+        None => Ok(None),
+        Some(ContextField::String(s)) => Ok(Some(s)),
+        Some(ContextField::Other) => Err(bad_context("Intent context must be a string")),
+    }
+}
+
 /// Axum middleware that resolves `X-Sw-Context`, optional `?context=`, and optional JSON
 /// `"context"` on Intent POST bodies, storing the validated [`ContextId`] on [`Caller`] and
 /// [`ExplicitContext`] in request extensions.
@@ -369,19 +446,9 @@ pub(crate) async fn resolve_request_context_with_allowed(
                 return errors::raw(StatusCode::BAD_REQUEST, &refusal);
             }
         };
-        if let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(&bytes)
-            && let Some(raw) = map.get("context")
-            && !raw.is_null()
-        {
-            match raw.as_str() {
-                Some(s) => body_ctx = Some(s.to_owned()),
-                None => {
-                    return errors::raw(
-                        StatusCode::BAD_REQUEST,
-                        &bad_context("Intent context must be a string"),
-                    );
-                }
-            }
+        match peek_intent_context(&bytes) {
+            Ok(ctx) => body_ctx = ctx,
+            Err(refusal) => return errors::raw(StatusCode::BAD_REQUEST, &refusal),
         }
         request = Request::from_parts(parts, Body::from(bytes));
     }
@@ -642,5 +709,41 @@ mod tests {
         let err =
             extract_mcp_context(&mut bad_args, &ExplicitContext(None), Some(&allowed)).unwrap_err();
         assert_eq!(err.reason, SW_REQUEST_CONTEXT);
+    }
+
+    #[test]
+    fn peek_intent_context_preserves_object_rules_without_dom() {
+        assert_eq!(
+            peek_intent_context(br#"{"context":"work","arguments":{"big":[1,2,3]}}"#).unwrap(),
+            Some("work".to_owned())
+        );
+        assert_eq!(
+            peek_intent_context(br#"{"context":"\u0077ork","arguments":{}}"#).unwrap(),
+            Some("work".to_owned())
+        );
+        assert_eq!(peek_intent_context(br#"{"context":null}"#).unwrap(), None);
+        assert_eq!(peek_intent_context(br#"{"arguments":{}}"#).unwrap(), None);
+        // Non-object and malformed JSON fall through so the handler reports the body error.
+        for raw in [
+            b"[]".as_slice(),
+            b"\"work\"",
+            b"123",
+            b"null",
+            b"{bad",
+            br#"{"context":123,"arguments":"#,
+        ] {
+            assert_eq!(peek_intent_context(raw).unwrap(), None);
+        }
+        // Non-string non-null values in a valid object produce the exact refusal.
+        for raw in [
+            br#"{"context":123}"#.as_slice(),
+            br#"{"context":true}"#,
+            br#"{"context":[1,2]}"#,
+            br#"{"context":{"a":1}}"#,
+        ] {
+            let err = peek_intent_context(raw).unwrap_err();
+            assert_eq!(err.reason, SW_REQUEST_CONTEXT);
+            assert_eq!(err.message, "Intent context must be a string");
+        }
     }
 }

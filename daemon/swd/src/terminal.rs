@@ -379,15 +379,21 @@ impl<'a> KeptOutput<'a> {
 
     /// Takes up to `wanted` bytes of the shared room, and answers how many it got.
     fn take_shared(&mut self, wanted: usize) -> usize {
+        if wanted == 0 {
+            return 0;
+        }
         let got = |used: usize| wanted.min(SHARED_OUTPUT.saturating_sub(used));
-        let used = self
+        let taken = match self
             .shared
             .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
-                Some(used + got(used))
-            })
-            .unwrap_or(SHARED_OUTPUT);
-        self.from_shared += got(used);
-        got(used)
+                let take = got(used);
+                (take > 0).then_some(used + take)
+            }) {
+            Ok(used) => got(used),
+            Err(_) => 0,
+        };
+        self.from_shared += taken;
+        taken
     }
 }
 

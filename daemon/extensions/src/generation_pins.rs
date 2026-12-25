@@ -37,6 +37,9 @@ pub(crate) enum Standing {
     Held,
     /// Nobody could tell: the bundle had no readable `.current`, or an older daemon wrote the pin.
     Unknown,
+    /// A newer daemon wrote a `@standing:<ctx>` value this daemon does not recognise; its raw
+    /// entry stays in `Sidecar::unknown`, and this daemon neither moves nor rewrites it.
+    Foreign,
 }
 
 impl Standing {
@@ -53,7 +56,7 @@ impl Standing {
         match self {
             Self::Followed => Some("followed"),
             Self::Held => Some("held"),
-            Self::Unknown => None,
+            Self::Unknown | Self::Foreign => None,
         }
     }
 
@@ -111,14 +114,16 @@ fn read_bundle(
     for (context, digest) in contexts {
         entries.remove(context.as_str());
         let marker = format!("{STANDING_PREFIX}{context}");
-        let marked = entries
-            .get(&marker)
-            .and_then(Value::as_str)
-            .and_then(Standing::parse);
-        if marked.is_some() {
-            entries.remove(&marker);
-        }
-        let standing = marked.unwrap_or_else(|| Standing::against(digest, under));
+        let standing = match entries.get(&marker) {
+            Some(value) => match value.as_str().and_then(Standing::parse) {
+                Some(parsed) => {
+                    entries.remove(&marker);
+                    parsed
+                }
+                None => Standing::Foreign,
+            },
+            None => Standing::against(digest, under),
+        };
         pins.insert((bundle.to_owned(), context), Pin { digest, standing });
     }
     entries
@@ -265,6 +270,53 @@ impl ContextGenerations {
     }
 }
 
+fn remove_unknown_standing(
+    unknown: &mut Map<String, Value>,
+    bundle: &str,
+    context: &ContextId,
+) -> bool {
+    let marker = format!("{STANDING_PREFIX}{context}");
+    let Some(Value::Object(entries)) = unknown.get_mut(bundle) else {
+        return false;
+    };
+    let removed = entries.remove(&marker).is_some();
+    if entries.is_empty() {
+        unknown.remove(bundle);
+    }
+    removed
+}
+
+impl Sidecar {
+    fn record(
+        &mut self,
+        bundle: &str,
+        context: &ContextId,
+        digest: Digest<BundleKind>,
+        current: Option<Digest<BundleKind>>,
+    ) -> bool {
+        let key = (bundle.to_owned(), context.clone());
+        let replaced_digest = self.pins.get(&key).is_some_and(|pin| pin.digest != digest);
+        let standing = match self.pins.get(&key) {
+            Some(pin) if pin.digest == digest && pin.standing != Standing::Unknown => pin.standing,
+            _ => Standing::against(digest, current),
+        };
+        if replaced_digest || standing.as_str().is_some() {
+            remove_unknown_standing(&mut self.unknown, bundle, context);
+        }
+        self.pins.insert(key, Pin { digest, standing });
+        true
+    }
+
+    fn forget(&mut self, bundle: &str, context: &ContextId) -> bool {
+        let pin = self
+            .pins
+            .remove(&(bundle.to_owned(), context.clone()))
+            .is_some();
+        let marker = remove_unknown_standing(&mut self.unknown, bundle, context);
+        pin || marker
+    }
+}
+
 impl Modules {
     /// Records that `(bundle, context)` started `digest`, where an unpinned start runs `current`
     /// (`None` when `.current` cannot be read).
@@ -280,15 +332,7 @@ impl Modules {
     ) {
         self.context_generations
             .update(&self.settings.work, |sidecar| {
-                let key = (bundle.to_owned(), context.clone());
-                let standing = match sidecar.pins.get(&key) {
-                    Some(pin) if pin.digest == digest && pin.standing != Standing::Unknown => {
-                        pin.standing
-                    }
-                    _ => Standing::against(digest, current),
-                };
-                sidecar.pins.insert(key, Pin { digest, standing });
-                true
+                sidecar.record(bundle, context, digest, current)
             });
     }
 
@@ -296,10 +340,7 @@ impl Modules {
     pub(crate) fn forget_context_generation(&self, bundle: &str, context: &ContextId) {
         self.context_generations
             .update(&self.settings.work, |sidecar| {
-                sidecar
-                    .pins
-                    .remove(&(bundle.to_owned(), context.clone()))
-                    .is_some()
+                sidecar.forget(bundle, context)
             });
     }
 
@@ -506,5 +547,60 @@ mod tests {
         let mut written = work.read();
         written.as_object_mut().expect("object").remove("other");
         assert_eq!(written, kept);
+    }
+
+    #[test]
+    fn foreign_standing_survives_active_current_and_clears_on_replace_or_forget() {
+        let (v1, v2) = (generation("v1"), generation("v2"));
+        let work_ctx: ContextId = "work".parse().expect("context");
+        let default_ctx = ContextId::default();
+        let kept = json!({
+            BUNDLE: {
+                "default": v1.to_string(),
+                "@standing:default": "future-mode",
+                "work": v1.to_string(),
+                "@standing:work": "future-mode",
+                "@later": "x"
+            }
+        });
+        let work = Work::new(&kept);
+        // Active `.current` moving to v2 must not move pins or overwrite foreign standings.
+        let loaded = load_following(&work.path, &active(v2));
+        assert_eq!(
+            loaded.pins[&(BUNDLE.to_owned(), default_ctx.clone())].digest,
+            v1
+        );
+        assert_eq!(
+            loaded.pins[&(BUNDLE.to_owned(), default_ctx.clone())].standing,
+            Standing::Foreign
+        );
+        assert_eq!(
+            loaded.pins[&(BUNDLE.to_owned(), work_ctx.clone())].digest,
+            v1
+        );
+        assert_eq!(
+            loaded.pins[&(BUNDLE.to_owned(), work_ctx.clone())].standing,
+            Standing::Foreign
+        );
+        persist_context_generations(&work.path, &loaded);
+        assert_eq!(work.read(), kept);
+
+        // Same-digest restart with `current = None` keeps Foreign standing and raw marker.
+        let mut s = loaded.clone();
+        assert!(s.record(BUNDLE, &work_ctx, v1, None));
+        assert_eq!(
+            s.pins[&(BUNDLE.to_owned(), work_ctx.clone())].standing,
+            Standing::Foreign
+        );
+        assert!(s.unknown[BUNDLE].get("@standing:work").is_some());
+
+        // Replacing digest removes stale foreign marker even when `current = None`.
+        assert!(s.record(BUNDLE, &work_ctx, v2, None));
+        assert!(s.unknown[BUNDLE].get("@standing:work").is_none());
+
+        // Forgetting default removes its foreign marker while leaving unrelated `@later`.
+        assert!(s.forget(BUNDLE, &default_ctx));
+        assert!(s.unknown[BUNDLE].get("@standing:default").is_none());
+        assert_eq!(s.unknown[BUNDLE]["@later"], json!("x"));
     }
 }

@@ -252,9 +252,9 @@ impl Modules {
             let current = if old_digest == key.digest {
                 self.active_digest(bundle_id)
             } else {
+                self.set_active_generation(bundle_id.to_owned(), key.digest);
                 Some(key.digest)
             };
-            self.set_active_generation(bundle_id.to_owned(), key.digest);
             self.record_context_generation(bundle_id, &ctx_for_record, key.digest, current);
             if let Behind::Installed(inst) = &offer.code {
                 let forbidden = sw_bundle::Forbidden {
