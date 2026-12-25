@@ -1072,6 +1072,52 @@ func TestFSSyncCleansUpAfterASingleCallThatFailed(t *testing.T) {
 	}
 }
 
+// A sync is made again when an answer is lost, whichever call it was and whether or not it ran.
+func TestFSSyncSurvivesOneLostAnswer(t *testing.T) {
+	uploadRetries(t, 3)
+	for _, large := range []bool{false, true} {
+		calls := 1
+		for lost := 0; lost < calls; lost++ {
+			for _, ran := range []bool{true, false} {
+				t.Run(fmt.Sprintf("large %t/call %d/ran %t", large, lost, ran), func(t *testing.T) {
+					guestHome, guestTmp, src := t.TempDir(), t.TempDir(), t.TempDir()
+					writeSyncTree(t, src, map[string]syncTestFile{"a.txt": {data: "new"}})
+					writeSyncTree(t, filepath.Join(guestHome, "app"), map[string]syncTestFile{"a.txt": {data: "old"}})
+					if large {
+						shrinkSyncChunks(t, 16*1024)
+						largeSyncTree(t, src)
+					}
+					f := runGuestShellFake(t, guestHome, []string{"TMPDIR=" + guestTmp}, nil)
+					guest, n := f.execHandler, 0
+					f.execHandler = func(args map[string]any) (int, string, string, *contract.ErrorDetail) {
+						n++
+						if n-1 != lost {
+							return guest(args)
+						}
+						if ran {
+							guest(args)
+						}
+						return 0, "", "", providerFault("SW_DAEMON_FAILED", "exec under op_01: outcome unknown (502 Bad Gateway)")
+					}
+					stdout, _, err := f.run("", "fs", "sync", "9054", src, "app", "-o", "json")
+					if err != nil {
+						t.Fatal(err)
+					}
+					var rec fsSyncRecord
+					if err := json.Unmarshal([]byte(stdout), &rec); err != nil {
+						t.Fatal(err)
+					}
+					if large {
+						calls = rec.Chunks + 2
+					}
+					requireFile(t, filepath.Join(guestHome, "app", "a.txt"), "new")
+					assertNoSyncLeftovers(t, guestHome, guestTmp)
+				})
+			}
+		}
+	}
+}
+
 // A sync that swd holds for an approval is not cleaned up after: the cleanup would be a
 // second ask, and would remove what the held call still needs.
 func TestFSSyncLeavesACallHeldForApprovalAlone(t *testing.T) {

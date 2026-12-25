@@ -6,6 +6,7 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -716,15 +717,17 @@ func readFSSyncArchive(name string, size int64) ([]byte, error) {
 // sendFSSyncArchive installs the archive in one guest call when it fits a
 // single exec payload, or uploads it with uploadVerifiedFileViaDaemonExec and
 // then extracts it in one more call.
+//
+// Installing the same archive twice leaves the same tree, so a call whose answer was lost is made
+// again, each time under a name of its own, since the one before it may still be running.
 func sendFSSyncArchive(ctx context.Context, access daemonAccess, req fsSyncSend) (fsSyncSendResult, error) {
-	nonce := randomUploadNonce()
 	script := fsSyncGuestScript()
 	chunkSize := fsWriteChunkBytes
 	if chunkSize <= 0 {
 		chunkSize = 2 * 1024 * 1024
 	}
 
-	cleanup := func(machine, guestArchive string) {
+	cleanup := func(machine, guestArchive, nonce string) {
 		cleanCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		_, _ = runDaemonExec(cleanCtx, access, daemonExecRequest{
@@ -741,18 +744,45 @@ func sendFSSyncArchive(ctx context.Context, access daemonAccess, req fsSyncSend)
 		size = req.ArchiveBytes
 	}
 	if size <= int64(chunkSize) {
-		release, err := access.takeTransfer(ctx)
-		if err != nil {
+		sent, err := sendFSSyncInOneCall(ctx, access, req, script, size, cleanup)
+		var tooLarge *uploadChunkTooLargeError
+		if !errors.As(err, &tooLarge) {
+			return sent, err
+		}
+		// What the way to the guest cannot carry in one call goes in chunks below.
+	}
+
+	for attempt := 0; ; attempt++ {
+		sent, extracting, err := sendFSSyncInChunks(ctx, access, req, script, cleanup)
+		// The extraction takes the uploaded archive away, so after a lost answer both go again.
+		if !extracting || attempt > 0 || !isRetryableTransferError(err) || ctx.Err() != nil {
+			return sent, err
+		}
+	}
+}
+
+func sendFSSyncInOneCall(ctx context.Context, access daemonAccess, req fsSyncSend, script string, size int64, cleanup func(machine, guestArchive, nonce string)) (fsSyncSendResult, error) {
+	release, err := access.takeTransfer(ctx)
+	if err != nil {
+		return fsSyncSendResult{}, err
+	}
+	defer release()
+	archive := req.Archive
+	if req.ArchivePath != "" {
+		if archive, err = readFSSyncArchive(req.ArchivePath, size); err != nil {
 			return fsSyncSendResult{}, err
 		}
-		defer release()
-		archive := req.Archive
-		if req.ArchivePath != "" {
-			if archive, err = readFSSyncArchive(req.ArchivePath, size); err != nil {
-				return fsSyncSendResult{}, err
-			}
+	}
+	encoded := base64.StdEncoding.EncodeToString(archive)
+	var nonces []string
+	clean := func(machine string) {
+		for _, nonce := range nonces {
+			cleanup(machine, "-", nonce)
 		}
-		encoded := base64.StdEncoding.EncodeToString(archive)
+	}
+	res, err := runUploadExec(ctx, ctx, access, true, func() daemonExecRequest {
+		nonce := randomUploadNonce()
+		nonces = append(nonces, nonce)
 		execReq := daemonExecRequest{
 			Machine:        req.Machine,
 			Argv:           []string{"sh", "-c", script, fsSyncArg0, req.GuestDir, nonce, "-", strconv.Itoa(len(archive)), req.SHA256},
@@ -766,24 +796,29 @@ func sendFSSyncArchive(ctx context.Context, access daemonAccess, req fsSyncSend)
 		} else {
 			execReq.Stdin = encoded
 		}
-		res, err := runDaemonExec(ctx, access, execReq)
-		if err != nil {
-			// A call that was cut off (a timeout, Ctrl-C, a dropped connection) may have
-			// left the guest script's files behind, as on the chunked path.
-			if fsSyncFailureNeedsCleanup(err) {
-				cleanup(req.Machine, "-")
-			}
-			return fsSyncSendResult{}, err
+		return execReq
+	})
+	if err != nil {
+		// A call that was cut off (a timeout, Ctrl-C, a dropped connection) may have
+		// left the guest script's files behind, as on the chunked path.
+		if fsSyncFailureNeedsCleanup(err) {
+			clean(req.Machine)
 		}
-		if res.Status != 0 {
-			if fsSyncGuestShellDied(res.Status) {
-				cleanup(cmpOr(res.Machine, req.Machine), "-")
-			}
-			return fsSyncSendResult{}, classifyFSSyncError(req.GuestDir, res.Status, res.Stderr)
-		}
-		return fsSyncSendResult{Machine: res.Machine, Chunks: 1, GuestCalls: 1}, nil
+		return fsSyncSendResult{}, err
 	}
+	if res.Status != 0 {
+		if fsSyncGuestShellDied(res.Status) {
+			clean(cmpOr(res.Machine, req.Machine))
+		}
+		return fsSyncSendResult{}, classifyFSSyncError(req.GuestDir, res.Status, res.Stderr)
+	}
+	return fsSyncSendResult{Machine: res.Machine, Chunks: 1, GuestCalls: len(nonces)}, nil
+}
 
+// sendFSSyncInChunks uploads the archive and then extracts it in one more call. extracting says
+// that the upload was done, so an error is the last call's.
+func sendFSSyncInChunks(ctx context.Context, access daemonAccess, req fsSyncSend, script string, cleanup func(machine, guestArchive, nonce string)) (sent fsSyncSendResult, extracting bool, err error) {
+	nonce := randomUploadNonce()
 	guestArchive := path.Join(fsSyncGuestTempDir, ".sw-sync-"+nonce+".tar.gz")
 	up, err := uploadVerifiedFileFromDiskViaDaemonExec(ctx, access, verifiedUploadRequest{
 		Machine:        req.Machine,
@@ -800,9 +835,9 @@ func sendFSSyncArchive(ctx context.Context, access daemonAccess, req fsSyncSend)
 	})
 	if err != nil {
 		if fsSyncFailureNeedsCleanup(err) {
-			cleanup(req.Machine, guestArchive)
+			cleanup(req.Machine, guestArchive, nonce)
 		}
-		return fsSyncSendResult{}, err
+		return fsSyncSendResult{}, false, err
 	}
 	machine := cmpOr(up.Machine, req.Machine)
 	uploadCalls := up.Chunks
@@ -818,19 +853,19 @@ func sendFSSyncArchive(ctx context.Context, access daemonAccess, req fsSyncSend)
 	})
 	if err != nil {
 		if fsSyncFailureNeedsCleanup(err) {
-			cleanup(machine, guestArchive)
+			cleanup(machine, guestArchive, nonce)
 		}
-		return fsSyncSendResult{}, err
+		return fsSyncSendResult{}, true, err
 	}
 	if res.Status != 0 {
 		// The guest script's EXIT trap removed the archive and staging, unless the shell
 		// died before it could run.
 		if fsSyncGuestShellDied(res.Status) {
-			cleanup(cmpOr(res.Machine, machine), guestArchive)
+			cleanup(cmpOr(res.Machine, machine), guestArchive, nonce)
 		}
-		return fsSyncSendResult{}, classifyFSSyncError(req.GuestDir, res.Status, res.Stderr)
+		return fsSyncSendResult{}, true, classifyFSSyncError(req.GuestDir, res.Status, res.Stderr)
 	}
-	return fsSyncSendResult{Machine: cmpOr(res.Machine, machine), Chunks: up.Chunks, GuestCalls: uploadCalls + 1}, nil
+	return fsSyncSendResult{Machine: cmpOr(res.Machine, machine), Chunks: up.Chunks, GuestCalls: uploadCalls + 1}, true, nil
 }
 
 func classifyFSSyncError(guestDir string, status int, stderr string) error {
