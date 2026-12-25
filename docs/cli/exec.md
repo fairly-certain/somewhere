@@ -23,6 +23,16 @@ Without `--repo` or `--cwd`, the command runs at the guest workspace root.
   `sw machine start` or `sw machine wake`). Stopped, stopping, snapshot, or otherwise unavailable states are refused.
 - Stdin, stdout, and stderr pass through. A guest exit status such as 7 becomes Somewhere's exit status 7, so the
   command composes with scripts and CI.
+- Piped input is read to its end and passed to the command, at any size (`echo x | sw exec demo-app -- cat`). A pipe or
+  socket that sends nothing and stays open for 2 seconds counts as no input: the command starts without any, and one line
+  on stderr says so. A program that starts `sw` often leaves its own idle pipe as stdin, and that never ends.
+  - `--stdin wait` reads input to its end however slow it is. Use it when the program before the pipe takes more than
+    2 seconds to print anything.
+  - `--stdin none` ignores stdin and skips the wait, as `</dev/null` does.
+  - Input that turns up after the command started without it fails the call with `SW_EXEC_STDIN_LATE`, even when the
+    command itself exited 0. After the first byte there is no limit, so a pipe that sends something must close.
+- Under load a command can queue before it starts. `sw exec` waits for it as long as `swd` says its operation is in
+  flight, up to `--timeout` (300 seconds by default) plus 30 seconds.
 - `--output quiet` suppresses Somewhere's diagnostic line. JSON and YAML are rejected because arbitrary command
   output cannot be wrapped without changing its byte stream.
 - The working directory must exist. `--cwd` accepts only a clean absolute guest path; `--repo` and `--cwd` are

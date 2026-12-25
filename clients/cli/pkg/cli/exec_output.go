@@ -69,6 +69,9 @@ type preparedExecInput struct {
 	BatchStdin  string
 	StreamStdin io.Reader
 	UseStream   bool
+	// Unclaimed is set when the command starts without standard input because none arrived
+	// in time.
+	Unclaimed *unclaimedStdin
 }
 
 func defaultScriptInterpreter(scriptPath string, scriptBytes []byte) []string {
@@ -171,7 +174,7 @@ func rewriteOversizedArgv(argv []string) ([]string, string) {
 
 // prepareExecInput handles --script, --clean-env, stdin piping, and oversized argv/stdin
 // transport so callers never hit SW_ENTRY_TOO_LARGE.
-func prepareExecInput(argv []string, dir, scriptPath string, cleanEnv, interactive bool, stdin io.Reader) (preparedExecInput, error) {
+func prepareExecInput(argv []string, dir, scriptPath string, cleanEnv, interactive bool, stdin io.Reader, stdinMode string) (preparedExecInput, error) {
 	out := preparedExecInput{
 		Argv: append([]string(nil), argv...),
 	}
@@ -202,20 +205,11 @@ func prepareExecInput(argv []string, dir, scriptPath string, cleanEnv, interacti
 		return out, nil
 	}
 
-	var stdinBytes []byte
-	if stdin != nil {
-		isTTY := false
-		if file, ok := stdin.(*os.File); ok && term.IsTerminal(int(file.Fd())) {
-			isTTY = true
-		}
-		if !isTTY {
-			var err error
-			stdinBytes, err = io.ReadAll(stdin)
-			if err != nil {
-				return out, err
-			}
-		}
+	stdinBytes, unclaimed, err := readExecStdin(stdin, stdinMode)
+	if err != nil {
+		return out, err
 	}
+	out.Unclaimed = unclaimed
 
 	if estimateExecIntentSize(out.Argv, dir, "") > maxInlineIntentPayload {
 		if len(stdinBytes) == 0 {

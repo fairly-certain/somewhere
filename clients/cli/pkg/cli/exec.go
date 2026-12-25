@@ -13,7 +13,7 @@ import (
 )
 
 func newExecCommand(options *globalOptions, daemon daemonPaths) *cobra.Command {
-	var repositoryName, cwd, resultFile, key, scriptPath, logFile string
+	var repositoryName, cwd, resultFile, key, scriptPath, logFile, stdinMode string
 	var interactive, cleanEnv bool
 	var tailLines, maxBytes int
 	timeoutFlag := newDurationSecondsFlag(0, "")
@@ -25,6 +25,7 @@ func newExecCommand(options *globalOptions, daemon daemonPaths) *cobra.Command {
 			"Use --repo to select a manifest repository, --cwd for a guest path, --script to stream a local script file without quoting or size limits, " +
 			"or -t/--tty to attach an interactive terminal over /v1/terminal/{operation}. " +
 			"Supports -o json for structured output, --tail/--log-file/--max-bytes for bounded output, and -q/--quiet to suppress the stderr status banner when scripting. " +
+			"Piped input is read to its end and passed to the command. Input that sends nothing and stays open for 2 seconds counts as none, so a parent program's idle pipe never holds the command up; --stdin wait waits for slow input and --stdin none ignores it. " +
 			"When starting a background daemon inside a guest, redirect stdio (</dev/null >/tmp/app.log 2>&1 &) so exec returns immediately. " +
 			"Never wakes a stopped machine; start it first with sw machine start (or wake).",
 		Args: cobra.MinimumNArgs(1),
@@ -34,6 +35,9 @@ func newExecCommand(options *globalOptions, daemon daemonPaths) *cobra.Command {
 			}
 			if interactive && encodedData(options.format) {
 				return clierror.New("SW_EXEC_OUTPUT_INVALID", "-t/--tty cannot be combined with structured JSON or YAML output")
+			}
+			if err := validateExecStdinMode(stdinMode, interactive, scriptPath); err != nil {
+				return err
 			}
 			rawArgv := append([]string(nil), args[1:]...)
 			if scriptPath == "" && len(rawArgv) == 0 {
@@ -68,9 +72,12 @@ func newExecCommand(options *globalOptions, daemon daemonPaths) *cobra.Command {
 				}
 			}
 
-			prepared, err := prepareExecInput(rawArgv, dir, scriptPath, cleanEnv, interactive, cmd.InOrStdin())
+			prepared, err := prepareExecInput(rawArgv, dir, scriptPath, cleanEnv, interactive, cmd.InOrStdin(), stdinMode)
 			if err != nil {
 				return err
+			}
+			if prepared.Unclaimed != nil && !options.quiet && options.format != "quiet" {
+				_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "sw: no input after %s; starting the command without any (--stdin wait waits for it, --stdin none skips this wait)\n", execStdinFirstByteWait)
 			}
 			argv := prepared.Argv
 			if strings.HasPrefix(resolvedCwd, "/") {
@@ -128,6 +135,7 @@ func newExecCommand(options *globalOptions, daemon daemonPaths) *cobra.Command {
 			}
 			res, err := runDaemonExec(cmd.Context(), access, execReq)
 			ended := time.Now()
+			lateStdin := prepared.Unclaimed.arrived()
 
 			var exitErr error
 			execResult := cliExecResult{
@@ -146,6 +154,9 @@ func newExecCommand(options *globalOptions, daemon daemonPaths) *cobra.Command {
 				if status != 0 {
 					execResult.FailedPhase = "command"
 					exitErr = clierror.New("SW_EXEC_FAILED", fmt.Sprintf("command exited with status %d", status)).WithQuiet().WithExitCode(status)
+				} else if lateStdin {
+					execResult.FailedPhase = "command"
+					exitErr = errLateExecStdin()
 				}
 			}
 
@@ -206,6 +217,7 @@ func newExecCommand(options *globalOptions, daemon daemonPaths) *cobra.Command {
 	command.Flags().BoolVarP(&interactive, "tty", "t", false, "Allocate an interactive PTY and attach over /v1/terminal/{operation}")
 	command.Flags().BoolVar(&cleanEnv, "clean-env", false, "Run with a minimal POSIX PATH instead of guest dev toolchains")
 	command.Flags().StringVar(&scriptPath, "script", "", "Stream a local script file into the guest without shell quoting or 4 KiB limits")
+	command.Flags().StringVar(&stdinMode, "stdin", execStdinAuto, "Piped input: auto (none if nothing arrives in 2 seconds), wait (read to its end, however slow) or none (ignore it)")
 	command.Flags().IntVar(&tailLines, "tail", 0, "Emit only the last N lines of stdout/stderr")
 	command.Flags().StringVar(&logFile, "log-file", "", "Write full stdout/stderr to this host file path")
 	command.Flags().IntVar(&maxBytes, "max-bytes", 0, "Spill output exceeding N bytes to a host log file and emit only the tail")
