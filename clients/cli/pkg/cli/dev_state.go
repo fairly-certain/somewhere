@@ -3,7 +3,6 @@ package cli
 import (
 	"bytes"
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -282,12 +281,14 @@ func isDevSandboxName(name string) bool {
 		strings.HasPrefix(bare, "offload-")
 }
 
+// collectSyncFiles lists the files a sync sends: every tracked file, or the ones changed since
+// baseSHA, and the untracked ones Git does not ignore. It reads names NUL-separated, because
+// Git quotes a name with a non-ASCII letter in its line output and the file would be skipped.
 func collectSyncFiles(ctx context.Context, r runner.Runner, repoRoot, baseSHA string) []string {
 	var paths []string
 	seen := make(map[string]bool)
-	addLines := func(raw []byte) {
-		for line := range strings.SplitSeq(string(raw), "\n") {
-			p := strings.TrimSpace(line)
+	addPaths := func(raw []byte) {
+		for p := range strings.SplitSeq(string(raw), "\x00") {
 			if p == "" || seen[p] {
 				continue
 			}
@@ -299,16 +300,16 @@ func collectSyncFiles(ctx context.Context, r runner.Runner, repoRoot, baseSHA st
 		}
 	}
 	if strings.TrimSpace(baseSHA) != "" {
-		if out, err := r.Run(ctx, runner.Command{Name: "git", Dir: repoRoot, Args: []string{"diff", "--name-only", baseSHA}}); err == nil {
-			addLines(out.Stdout)
+		if out, err := r.Run(ctx, runner.Command{Name: "git", Dir: repoRoot, Args: []string{"diff", "--name-only", "-z", baseSHA}}); err == nil {
+			addPaths(out.Stdout)
 		}
 	} else {
-		if out, err := r.Run(ctx, runner.Command{Name: "git", Dir: repoRoot, Args: []string{"ls-files"}}); err == nil {
-			addLines(out.Stdout)
+		if out, err := r.Run(ctx, runner.Command{Name: "git", Dir: repoRoot, Args: []string{"ls-files", "-z"}}); err == nil {
+			addPaths(out.Stdout)
 		}
 	}
-	if out, err := r.Run(ctx, runner.Command{Name: "git", Dir: repoRoot, Args: []string{"ls-files", "--others", "--exclude-standard"}}); err == nil {
-		addLines(out.Stdout)
+	if out, err := r.Run(ctx, runner.Command{Name: "git", Dir: repoRoot, Args: []string{"ls-files", "-z", "--others", "--exclude-standard"}}); err == nil {
+		addPaths(out.Stdout)
 	}
 	return paths
 }
@@ -322,20 +323,25 @@ func syncFilesOverDaemon(ctx context.Context, access daemonAccess, localHost, ta
 	if err != nil {
 		return edgeio.ArchiveSummary{}, err
 	}
-	encoded := base64.StdEncoding.EncodeToString(archive.Bytes())
-	quotedDir := shellQuoteRemotePath(repoDir)
-	script := fmt.Sprintf("mkdir -p %s && base64 -d | tar -xzf - -C %s", quotedDir, quotedDir)
-	res, err := runDaemonExec(ctx, access, daemonExecRequest{
-		Machine:   target,
-		LocalHost: localHost,
-		Argv:      []string{"bash", "-lc", script},
-		Stdin:     encoded,
-	})
+	// The archive holds every tracked file on the first sync, and swd takes at most 8 MiB in one
+	// request, so a large one goes in verified chunks. A small one is still a single guest call.
+	guestDir, err := normalizeFSSyncGuestDir(repoDir)
 	if err != nil {
 		return summary, err
 	}
-	if res.Status != 0 {
-		return summary, clierror.New("SW_DEV_SYNC_FAILED", fmt.Sprintf("remote sync extraction failed (exit %d): %s", res.Status, strings.TrimSpace(res.Stderr)))
+	if _, err := sendFSSyncArchive(ctx, access, fsSyncSend{
+		Machine:        target,
+		LocalHost:      localHost,
+		GuestDir:       guestDir,
+		Archive:        archive.Bytes(),
+		SHA256:         summary.SHA256,
+		TimeoutSeconds: defaultMachineCPTimeoutSeconds,
+	}); err != nil {
+		var typed *clierror.Error
+		if errors.As(err, &typed) && strings.HasPrefix(typed.Code, "SW_FS_SYNC_") {
+			return summary, clierror.New("SW_DEV_SYNC_FAILED", "remote sync failed: "+typed.Message).WithExitCode(typed.Status).WithCause(err)
+		}
+		return summary, err
 	}
 	return summary, nil
 }

@@ -3,12 +3,15 @@ package cli
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/json"
+	"io"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -518,7 +521,7 @@ func TestDevDefaultRepoDirAndRemotePathExpansion(t *testing.T) {
 	}
 	syncScript := strings.Join(execArgvs[0], " ")
 	wantQuoted := `"$HOME/"'workspace/lazy-probe'`
-	if !strings.Contains(syncScript, "mkdir -p "+wantQuoted) || !strings.Contains(syncScript, "-C "+wantQuoted) {
+	if !strings.Contains(syncScript, `target="$HOME/${target#"~/"}"`) || !slices.Contains(execArgvs[0], "~/workspace/lazy-probe") {
 		t.Fatalf("expected sync script to expand ~/ via $HOME, got: %s", syncScript)
 	}
 	if strings.Contains(syncScript, "/workspace/somewhere") || strings.Contains(syncScript, "'~/") {
@@ -543,6 +546,58 @@ func TestDevDefaultRepoDirAndRemotePathExpansion(t *testing.T) {
 	execScript := strings.Join(execArgvs[1], " ")
 	if !strings.Contains(execScript, "cd "+wantQuoted+` && exec "$@"`) {
 		t.Fatalf("expected dev exec to cd via $HOME expansion, got: %s", execScript)
+	}
+}
+
+// swd refuses a request over 8 MiB, so the files of a first sync must not travel in one.
+func TestDevSyncSendsALargeTreeInChunks(t *testing.T) {
+	repoDir, _ := initDevTestRepo(t)
+	big := make([]byte, 3<<20)
+	if _, err := rand.Read(big); err != nil {
+		t.Fatal(err)
+	}
+	// Git quotes the second name in its line output, which once left the file behind.
+	for name, data := range map[string][]byte{"big.bin": big, "ünïcode name.txt": []byte("x\n")} {
+		if err := os.WriteFile(filepath.Join(repoDir, name), data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if out, err := exec.Command("git", "-C", repoDir, "add", "-A").CombinedOutput(); err != nil {
+		t.Fatalf("git add: %v %s", err, out)
+	}
+
+	guestHome, guestTmp := t.TempDir(), t.TempDir()
+	f := runGuestShellFake(t, guestHome, []string{"TMPDIR=" + guestTmp}, nil)
+	access := newDaemonAccess(f.socket, t.TempDir(), io.Discard)
+	send := func() {
+		t.Helper()
+		files := collectSyncFiles(t.Context(), runner.ExecRunner{}, repoDir, "")
+		if _, err := syncFilesOverDaemon(t.Context(), access, "maybe", "boat/box", "~/work", repoDir, files); err != nil {
+			t.Fatal(err)
+		}
+	}
+	send()
+	for i, args := range f.sent {
+		if raw, _ := json.Marshal(args); len(raw) > 64<<10 {
+			t.Errorf("intent %d is %d bytes, so the files are in the request", i, len(raw))
+		}
+	}
+	for _, name := range []string{"README.md", "big.bin", "ünïcode name.txt"} {
+		want, _ := os.ReadFile(filepath.Join(repoDir, name))
+		if got, err := os.ReadFile(filepath.Join(guestHome, "work", name)); err != nil || !bytes.Equal(got, want) {
+			t.Errorf("guest %s: %d bytes, want %d (%v)", name, len(got), len(want), err)
+		}
+	}
+	assertNoSyncLeftovers(t, guestHome, guestTmp)
+
+	// A later sync of a small tree still costs one guest call.
+	if err := os.Remove(filepath.Join(repoDir, "big.bin")); err != nil {
+		t.Fatal(err)
+	}
+	before := len(f.sent)
+	send()
+	if calls := len(f.sent) - before; calls != 1 {
+		t.Errorf("a small sync made %d guest calls, want 1", calls)
 	}
 }
 
