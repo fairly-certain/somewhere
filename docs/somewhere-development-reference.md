@@ -75,6 +75,7 @@ The guest agent is a static musl binary. Rust's bundled musl links it, so `cargo
 ## Daemon log, traces and profiles
 
 `swd` writes `swd.log` beside its store, by default `~/.local/state/somewhere/swd.log`, on both hosts. `sw daemon status` prints the path. Each line has a time and a level, at info and above, and no flag changes the level. Past 8 MiB the file is kept once as `swd.log.1`.
+`sw operation list` shows Operations, the one that changed last first; `--running` keeps those at work now, and the last line gives the command that reads further back. `sw mcp read operations --arg order=newest` is the same read, and `--arg before_seq=<scan_seq>` continues it.
 `sw operation export <operation> --format otlp-json` prints an Operation tree's journal as OTLP spans, and `--format atif` prints it as an agent trajectory. Nothing sends either to a collector.
 `sw-machined` logs to the systemd journal: `journalctl -u sw-machined.service`.
 `make p7-quick` and `make p7` measure latency, and `tools/scripts/p7-idle.sh` measures idle memory and CPU. See the [gates reference](contributing/gates.md) for measurements and limits.
