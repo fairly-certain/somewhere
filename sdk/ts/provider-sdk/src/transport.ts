@@ -641,7 +641,10 @@ export class Protocol2Server<TConfig, TInstance extends ComputeInstance> {
         });
     }
     this.instances.set(id, configured);
-    return instance.fileTransfer ? { file_transfer: instance.fileTransfer.capabilities() } : {};
+    return {
+      ...(instance.fileTransfer ? { file_transfer: instance.fileTransfer.capabilities() } : {}),
+      ...(instance.supportsForceStop === true ? { force_stop: true } : {}),
+    };
   }
 
   private async resolveAccountScope(
@@ -954,7 +957,7 @@ export class Protocol2Server<TConfig, TInstance extends ComputeInstance> {
           const receipt = await instance.stop(op, {
             resource: req.resource,
             generation: req.generation,
-            ...(req.force ? { force: true } : {}),
+            ...(req.force === true ? { force: true } : {}),
           });
           return transitionReceiptToWire(receipt);
         }
@@ -1192,6 +1195,7 @@ export class Protocol2Server<TConfig, TInstance extends ComputeInstance> {
               request: {
                 resource: requireString(req, "resource"),
                 generation: typeof req.generation === "number" ? req.generation : undefined,
+                ...(req.force === true ? { force: true } : {}),
               },
             };
             break;

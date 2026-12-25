@@ -921,6 +921,8 @@ export interface ComputeInstance {
   preview?(cx: ReadContext, machine: string, port: number): Promise<PreviewAccess>;
   /** Optional verified file transfer adapter (`transfer.*` Protocol 2 RPCs). */
   readonly fileTransfer?: FileTransfer;
+  /** True when `stop()` honours `target.force === true` (e.g. stopping without snapshotting). */
+  readonly supportsForceStop?: boolean;
   /**
    * Optional account identity resolver used by `Protocol2Server` to derive and cache
    * a non-secret `account_scope` (`sha256("${kind}:${accountId}")`), attached automatically
