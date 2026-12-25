@@ -182,6 +182,56 @@ describe("provider-boat file transfer", () => {
   });
 });
 
+describe("provider-boat commands at once", () => {
+  /** The most commands boat.dev holds at once when 100 are asked for over `machines` sandboxes. */
+  async function mostAtOnce(machines: number): Promise<number> {
+    let [now, most] = [0, 0];
+    const release: Array<() => void> = [];
+    const sandboxes = Array.from({ length: machines }, (_, i) => ({ id: `bx_${i}`, name: `m${i}`, state: "running", labels }));
+    const net = {
+      async http(_dest: string, req: Sent): Promise<HttpResponse> {
+        let body: unknown = { sandboxes };
+        if (req.path.endsWith("/commands")) {
+          most = Math.max(most, ++now);
+          await new Promise<void>((resolve) => release.push(resolve));
+          now--;
+          body = { exitCode: 0, stdout: "", stderr: "" };
+        }
+        const text = JSON.stringify(body);
+        return {
+          status: 200,
+          headers: [],
+          body: new TextEncoder().encode(text),
+          text: () => text,
+          json: <T>() => JSON.parse(text) as T,
+          header: () => undefined,
+        };
+      },
+    } as unknown as Net;
+    const inst = await createBoatProvider().spec.configure({}, { instance: INSTANCE, clock, net });
+    let left = 100;
+    const runs = Array.from({ length: left }, (_, i) =>
+      run(inst, `k-${i}`, `m${i % machines}`, ["true"]).finally(() => left--),
+    );
+    while (left > 0) {
+      // Every command that can start has, once a turn of the event loop adds none.
+      for (let seen = -1; seen !== release.length; ) {
+        seen = release.length;
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      }
+      release.splice(0).forEach((done) => done());
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    }
+    await Promise.all(runs);
+    return most;
+  }
+
+  test("an instance runs 64, and one sandbox 8", async () => {
+    expect(await mostAtOnce(100)).toBe(64);
+    expect(await mostAtOnce(1)).toBe(8);
+  });
+});
+
 describe("provider-boat run target", () => {
   test("a run seconds after a listing sends the command and nothing else", async () => {
     await withRig(same, async ({ mock, inst, sent }) => {
