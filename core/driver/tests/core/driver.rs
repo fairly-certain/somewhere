@@ -134,7 +134,13 @@ impl Reconcilable for Start {
 struct Hang;
 
 impl Execute for Hang {
-    fn execute<'a>(&'a self, _: EffectCall<'a>) -> EffectFuture<'a, Result<Receipt, EffectError>> {
+    fn execute<'a>(
+        &'a self,
+        call: EffectCall<'a>,
+    ) -> EffectFuture<'a, Result<Receipt, EffectError>> {
+        if call.arguments["ends"] == json!(true) {
+            return Box::pin(async { panic!("it ran, so it had a permit") });
+        }
         Box::pin(std::future::pending())
     }
 }
@@ -605,6 +611,7 @@ async fn a_full_queue_refuses_busy_and_nothing_waits_without_end() {
     let rig = rig(DriverConfig {
         queue: 0,
         bulkhead: 4,
+        ..DriverConfig::default()
     });
     let refused = rig
         .daemon
@@ -654,6 +661,7 @@ fn rig_small() -> Rig {
     rig(DriverConfig {
         queue: 8,
         bulkhead: 4,
+        ..DriverConfig::default()
     })
 }
 
@@ -793,5 +801,39 @@ async fn submit_schedules_advances_revision_when_payload_changes_across_upgrade(
     match &third[0].1 {
         Ok(Submitted::Existing { operation }) => assert_eq!(*operation, second_id),
         other => panic!("expected existing upgraded schedule, got {other:?}"),
+    }
+}
+
+/// Six writes that never end leave a bulkhead of four full, and one of eight with room: the
+/// seventh write on the same instance runs only in the second.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_instance_with_its_own_bulkhead_runs_more_at_once() {
+    for (own, runs) in [(None, false), (Some(8), true)] {
+        let rig = rig(DriverConfig {
+            bulkheads: own.map(|n| ("stuck".to_owned(), n)).into_iter().collect(),
+            ..DriverConfig::default()
+        });
+        for i in 0..6 {
+            let hung = intent(&format!("stuck-{i}"), "stuck.write.v1", json!({}));
+            accepted(&rig.daemon, hung).await;
+        }
+        let ends = intent("seventh", "stuck.write.v1", json!({"ends": true}));
+        let seventh = accepted(&rig.daemon, ends).await;
+        // The effect of another instance settles after the seventh had its chance to start.
+        let other = intent(
+            "other",
+            "machine.start.v1",
+            json!({"machine": "local/m-0001"}),
+        );
+        settled(&rig.daemon, accepted(&rig.daemon, other).await).await;
+        if runs {
+            settled(&rig.daemon, seventh).await;
+        } else {
+            assert!(matches!(
+                state(&rig.daemon, seventh).await,
+                OperationState::Live(_)
+            ));
+        }
+        rig.daemon.stop();
     }
 }

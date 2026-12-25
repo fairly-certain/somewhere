@@ -145,6 +145,10 @@ function saysCommandTooLarge(said: string): boolean {
   if (/too[ _-]?(?:large|long|big)/i.test(said)) return true;
   return /exceed|max(?:imum)?|limit/i.test(said) && /bytes|size|length|char(?:acter)?s?\b|(?:\d|\b)[kmg]i?b\b/i.test(said);
 }
+/** Commands at once on one instance. Boat allows 100 running sandboxes, and its own 429 is the real bound. */
+export const BOAT_MAX_CONCURRENT_EXEC_GLOBAL = 64;
+/** Commands at once in one sandbox, which has at least two cores. */
+export const BOAT_MAX_CONCURRENT_EXEC_PER_SANDBOX = 8;
 const SAVED_SNAPSHOT_POLL_MS = 2_000;
 const SAVED_SNAPSHOT_WAIT_MS = 300_000;
 
@@ -423,8 +427,8 @@ class BoatInstance implements ComputeInstance {
     this.execGuard = new ExecConcurrencyGuard({
       provider: "boat.dev",
       instanceId,
-      maxGlobal: runtimeOptions?.maxConcurrentExecGlobal,
-      maxPerSandbox: runtimeOptions?.maxConcurrentExecPerSandbox,
+      maxGlobal: runtimeOptions?.maxConcurrentExecGlobal ?? BOAT_MAX_CONCURRENT_EXEC_GLOBAL,
+      maxPerSandbox: runtimeOptions?.maxConcurrentExecPerSandbox ?? BOAT_MAX_CONCURRENT_EXEC_PER_SANDBOX,
       waitMs: runtimeOptions?.execSemaphoreWaitMs,
     });
     this.guestExecReadyTimeoutMs = runtimeOptions?.guestExecReadyTimeoutMs ?? DEFAULT_GUEST_EXEC_READY_TIMEOUT_MS;

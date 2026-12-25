@@ -46,12 +46,15 @@ use crate::output::OutputReader;
 use crate::plan::Planner;
 
 /// How the driver bounds its work.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DriverConfig {
     /// Client inputs queued before a new one is refused `busy`.
     pub queue: usize,
     /// Effects that run at once per effect class and provider instance.
     pub bulkhead: usize,
+    /// The bulkheads of the instances that need another size, by instance: a cloud provider runs
+    /// many machines at once, and holding each long command to `bulkhead` would queue the rest.
+    pub bulkheads: BTreeMap<String, usize>,
 }
 
 impl Default for DriverConfig {
@@ -59,6 +62,7 @@ impl Default for DriverConfig {
         Self {
             queue: 1024,
             bulkhead: 4,
+            bulkheads: BTreeMap::new(),
         }
     }
 }
@@ -577,10 +581,12 @@ impl Driver {
         let clock = Arc::clone(&self.clock);
         let budget = AttemptBudget::with_clock(now, timeout, Arc::new(move || clock.now()));
         request.budget = Some(Arc::clone(&budget));
+        let own = self.config.bulkheads.get(&request.bulkhead);
+        let size = own.copied().unwrap_or(self.config.bulkhead);
         let permits = self
             .bulkheads
             .entry((request.class, request.bulkhead.clone()))
-            .or_insert_with(|| Arc::new(Semaphore::new(self.config.bulkhead)))
+            .or_insert_with(|| Arc::new(Semaphore::new(size)))
             .clone();
         let attempt = request.attempt;
         let kind = request.kind;

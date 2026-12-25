@@ -20,7 +20,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use crate::protocol::FromBroker;
 
 /// Default per-principal concurrent active stream ceiling.
-pub const DEFAULT_MAX_STREAMS_PER_PRINCIPAL: usize = 32;
+pub const DEFAULT_MAX_STREAMS_PER_PRINCIPAL: usize = 64;
 
 /// Typed broker abort reasons surfaced in `FromBroker::Used` and HTTP refusals.
 pub(crate) const REASON_BODY_LIMIT: &str = "SW_BROKER_BODY_LIMIT";

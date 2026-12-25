@@ -2,7 +2,6 @@
 //! lifetime, from the socket to the exit.
 
 use std::collections::BTreeMap;
-use std::os::unix::fs::PermissionsExt;
 use std::sync::Arc;
 
 use serde_json::json;
@@ -231,6 +230,7 @@ impl Extras for Shipped {
 #[derive(Debug)]
 pub struct Composed {
     pub composition: Composition,
+    driver: DriverConfig,
     extensions: Option<sw_extensions::Extensions>,
     pub federation: Arc<Federation>,
     pub brokered: Option<Arc<crate::access::Brokered>>,
@@ -271,6 +271,7 @@ fn compose(
 ) -> Result<Composed, SwdError> {
     let config_path = paths.config.as_path();
     let bundle_setup = bundles::prepare(paths, config);
+    let driver = bundle_setup.driver_config(config);
     let mut registry = InstanceRegistry::new();
     // A kind the binary adds under a shipped kind's name stands in for it, as the harness's
     // fake answers as `apple` in an evaluation's world.
@@ -652,6 +653,7 @@ fn compose(
     )));
     Ok(Composed {
         composition: composer.compose(1).map_err(composition_error)?,
+        driver,
         extensions,
         federation,
         brokered,
@@ -730,11 +732,7 @@ pub fn run(flags: &Flags, extras: &dyn Extras) -> Result<Exit, SwdError> {
             ));
         }
     };
-    std::fs::create_dir_all(&paths.state)
-        .and_then(|()| {
-            std::fs::set_permissions(&paths.state, std::fs::Permissions::from_mode(0o700))
-        })
-        .map_err(|e| SwdError::Failed(format!("{}: {e}", paths.state.display())))?;
+    bootstrap::private_dir(&paths.state)?;
     let log = install_logging(&paths.state, clock.clone())?;
     for skipped in &config.skipped {
         tracing::warn!(key = %skipped.key, "{}", skipped.report(&stamp::build()));
@@ -760,6 +758,7 @@ pub fn run(flags: &Flags, extras: &dyn Extras) -> Result<Exit, SwdError> {
     };
     let Composed {
         composition,
+        driver,
         extensions,
         federation,
         brokered,
@@ -821,7 +820,7 @@ pub fn run(flags: &Flags, extras: &dyn Extras) -> Result<Exit, SwdError> {
             ids: Box::new(RngIds::from_system()),
             clock: clock.clone(),
             runtime: runtime.handle().clone(),
-            driver: DriverConfig::default(),
+            driver,
         },
     )?;
     let Some(listener) = listener else {

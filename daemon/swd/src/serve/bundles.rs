@@ -27,6 +27,41 @@ pub(super) struct BundleSetup {
     pub(super) bundle_destinations: bool,
 }
 
+/// How many effects of one class run at once on an instance of a bundled provider that names no
+/// limit of its own: its cloud's quota is the bound, and this only keeps one stuck cloud from
+/// taking every task.
+const BUNDLED_PROVIDER_BULKHEAD: usize = 64;
+
+impl BundleSetup {
+    /// The driver's bounds: each instance of a bundled provider at the call limit its manifest
+    /// declares, else [`BUNDLED_PROVIDER_BULKHEAD`]. The providers compiled in run machines on
+    /// this host and keep the driver's own, small one.
+    pub(super) fn driver_config(&self, config: &Config) -> sw_core::DriverConfig {
+        let by_kind: BTreeMap<String, usize> = self
+            .preloaded
+            .installed
+            .iter()
+            .filter(|i| self.preloaded.current.get(i.manifest.id()) == Some(&i.generation))
+            .filter_map(|i| {
+                let limit = i.manifest.in_flight_limit();
+                Some((
+                    i.manifest.provider()?.kind.to_string(),
+                    limit.unwrap_or(BUNDLED_PROVIDER_BULKHEAD),
+                ))
+            })
+            .collect();
+        let bulkheads = config
+            .instances
+            .iter()
+            .filter_map(|spec| Some((spec.id.clone(), *by_kind.get(&spec.kind)?)))
+            .collect();
+        sw_core::DriverConfig {
+            bulkheads,
+            ..Default::default()
+        }
+    }
+}
+
 pub(super) fn prepare(paths: &Paths, config: &Config) -> BundleSetup {
     let config_dir = paths.config.parent().unwrap_or(Path::new("."));
     let state_bundles = paths.state.join("bundles");

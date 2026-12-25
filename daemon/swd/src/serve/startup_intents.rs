@@ -416,6 +416,7 @@ mod tests {
         let rt = build_runtime().expect("rt");
         let Composed {
             composition,
+            driver: _,
             extensions,
             federation,
             brokered,

@@ -165,9 +165,10 @@ sw_core::DaemonInfo: pub use sw_compose::DaemonInfo
 sw_core::DaemonSlot: impl DaemonSlot :: fn get(&self) -> Option<&crate::Daemon>
 sw_core::DaemonSlot: struct DaemonSlot(..)  #[derive(Clone, Debug, Default)]
 sw_core::DriverConfig.bulkhead: usize
+sw_core::DriverConfig.bulkheads: BTreeMap<String, usize>
 sw_core::DriverConfig.queue: usize
 sw_core::DriverConfig: impl Default for DriverConfig
-sw_core::DriverConfig: struct DriverConfig {}  #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+sw_core::DriverConfig: struct DriverConfig {}  #[derive(Clone, Debug, Eq, PartialEq)]
 sw_core::Exit: enum Exit  #[derive(Clone, Debug, Eq, PartialEq)]
 sw_core::Exit::Failed: Failed(String)
 sw_core::Exit::GaveWay: GaveWay

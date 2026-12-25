@@ -472,7 +472,7 @@ async fn seven_concurrent_starts_on_one_instance_measure_bulkhead_queue_wait() {
             ids: Box::new(RngIds::seeded(30)),
             clock: clock.clone(),
             runtime: tokio::runtime::Handle::current(),
-            driver: config,
+            driver: config.clone(),
         },
     )
     .expect("open");

@@ -2,6 +2,7 @@
 //! for `crate::serve`.
 
 use std::io::Write as _;
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -623,6 +624,13 @@ pub(super) fn machine_durability_options(
         },
         slot,
     ))
+}
+
+/// Makes `dir`, readable by its owner alone.
+pub(super) fn private_dir(dir: &Path) -> Result<(), SwdError> {
+    std::fs::create_dir_all(dir)
+        .and_then(|()| std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)))
+        .map_err(|e| SwdError::Failed(format!("{}: {e}", dir.display())))
 }
 
 #[cfg(test)]
