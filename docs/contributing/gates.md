@@ -979,7 +979,7 @@ harness` exports beside the binary, and logs the binary's path. All they assert 
 profiles: the strip, the version JSON, the registry and the refusals. None reads its size,
 speed or linker. Before 17 November 2026 the first was named for the shipped binary. The scorecard
 lines do not read it: `eval-quick` and `targeted`'s lines run the debug `swd-harness`, P7 a
-release `swd-harness`, and the kill gates the debug one, none of them from the cache.
+release `swd-harness` (a `gates` one in CI's quick run, `P7_PROFILE`), and the kill gates the debug one, none of them from the cache.
 
 **Debug `swd` and scoped gates in `targeted`.** `make targeted` sets
 `SOMEWHERE_HARNESS_PROFILE=dev`, which builds the harness's `swd` with the default `dev` profile
@@ -1488,6 +1488,7 @@ The [November 2026 gate report](https://github.com/fairly-certain/somewhere/blob
 | `SCORECARD` | `tools/bin/scorecard.jsonl` | The scorecard file |
 | `SCORECARD_THRESHOLDS` | `tools/testdata/scorecard/thresholds.json` | The thresholds |
 | `P7_STORES` | `~/.cache` | The parent of the P7 daemons' store folder; its path must stay at most 52 bytes |
+| `P7_PROFILE` | `release`; `gates` in CI's `scorecard` job, except for a tag or `release_build` | The Cargo profile of the `swd-harness` that `p7-quick` and `p7` measure. The weekly full run measures `release` |
 | `P7_RUNS`, `P7_TIMEOUT`, `P7_KIND`, `P7_FLAG` | 3, 20m, quick (`p7-quick`); 1, 90m, full (`p7`) | Set by the two targets |
 | `EVAL_STATE` | `tools/bin/eval-state` | Where evaluation runs keep their records |
 | `RUNS` | 3 | Agents for `provider-eval` |
