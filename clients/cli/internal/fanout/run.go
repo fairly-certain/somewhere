@@ -181,6 +181,7 @@ type attempt struct {
 }
 
 type job struct {
+	idx      int
 	report   JobReport
 	running  []*attempt
 	tried    map[string]bool
@@ -201,17 +202,22 @@ type run struct {
 	// mu guards everything below down to stop, and what the job and machine reports hold.
 	mu sync.Mutex
 	// changed is closed and replaced whenever something a waiting machine looks at changes.
-	changed   chan struct{}
-	jobs      map[string]*job
-	pending   []*job
-	took      []time.Duration
-	open      int
-	live      map[string]bool
-	machines  []*MachineReport
-	spares    int
-	fatal     error
-	copies    int
-	copiesWon int
+	changed       chan struct{}
+	jobs          map[string]*job
+	pending       []*job
+	singleRunning map[*job]struct{}
+	took          []time.Duration
+	medianAt      int
+	median        time.Duration
+	open          int
+	live          map[string]bool
+	machines      []*MachineReport
+	spares        int
+	everReady     bool
+	aborted       error
+	fatal         error
+	copies        int
+	copiesWon     int
 
 	stop    context.CancelFunc
 	workers sync.WaitGroup
@@ -233,10 +239,10 @@ func Run(ctx context.Context, fleet Fleet, cfg Config) (Summary, error) {
 	defer stop()
 	r := &run{
 		cfg: cfg, fleet: fleet, began: time.Now(), changed: make(chan struct{}), jobs: map[string]*job{},
-		open: len(cfg.Jobs), live: map[string]bool{}, stop: stop, cleared: make(chan struct{}),
+		singleRunning: map[*job]struct{}{}, open: len(cfg.Jobs), live: map[string]bool{}, stop: stop, cleared: make(chan struct{}),
 	}
-	for _, name := range cfg.Jobs {
-		j := &job{report: JobReport{Job: name}, tried: map[string]bool{}}
+	for i, name := range cfg.Jobs {
+		j := &job{idx: i, report: JobReport{Job: name}, tried: map[string]bool{}}
 		r.jobs[name] = j
 		r.order = append(r.order, j)
 	}
@@ -262,7 +268,7 @@ func (r *run) summary(ctx context.Context) Summary {
 	for _, j := range r.order {
 		report := j.report
 		if !j.ended && report.Err == nil {
-			report.Err = cmpErr(r.fatal, ctx.Err(), errNoMachines)
+			report.Err = cmpErr(r.fatal, r.aborted, ctx.Err(), errNoMachines)
 		}
 		summary.Jobs = append(summary.Jobs, report)
 	}
@@ -340,6 +346,9 @@ func (r *run) serve(ctx context.Context, m *MachineReport) (ready bool, err erro
 	prepared, err := r.fleet.Prepare(ctx, m.Machine)
 	r.mu.Lock()
 	m.Start, m.Prepared = started, prepared
+	if err == nil {
+		r.everReady = true
+	}
 	r.mu.Unlock()
 	if err != nil {
 		return false, err
@@ -469,7 +478,7 @@ func (t *trust) healthy(ctx context.Context, probe func() bool) bool {
 func (r *run) next(ctx context.Context, m *MachineReport) (*job, *attempt, context.Context, bool) {
 	for {
 		r.mu.Lock()
-		if r.open == 0 || r.fatal != nil || ctx.Err() != nil {
+		if r.open == 0 || r.fatal != nil || r.aborted != nil || ctx.Err() != nil {
 			r.mu.Unlock()
 			return nil, nil, nil, false
 		}
@@ -489,6 +498,7 @@ func (r *run) next(ctx context.Context, m *MachineReport) (*job, *attempt, conte
 				r.copies++
 				j.copied = true
 			}
+			r.trackSingle(j)
 			r.mu.Unlock()
 			if second {
 				r.report(Event{Kind: EventCopy, Machine: m.Machine, Job: j.report.Job})
@@ -532,29 +542,43 @@ func (r *run) untriedMachine(j *job) bool {
 	return false
 }
 
+// trackSingle keeps r.singleRunning equal to the active, non-copied jobs with exactly one
+// running attempt, so slowest only scans at most one entry per machine. r.mu is held.
+func (r *run) trackSingle(j *job) {
+	if !j.ended && !j.copied && len(j.running) == 1 {
+		r.singleRunning[j] = struct{}{}
+		return
+	}
+	delete(r.singleRunning, j)
+}
+
 // slowest is the job that has run longest with one copy, once it is a quarter, and at least
 // leastLate, over what a finished job usually took: until then it may well end by itself. It
 // returns how long to wait when none is that old yet. r.mu is held.
 func (r *run) slowest(machine string) (*job, time.Duration) {
-	if len(r.took) == 0 {
+	if len(r.took) == 0 || len(r.singleRunning) == 0 {
 		return nil, 0
 	}
-	sorted := slices.Sorted(slices.Values(r.took))
-	usual := sorted[len(sorted)/2]
-	late := usual + max(usual/4, leastLate)
 	var oldest *job
-	for _, name := range r.cfg.Jobs {
-		j := r.jobs[name]
+	for j := range r.singleRunning {
 		if j.ended || j.copied || len(j.running) != 1 || j.running[0].on.Machine == machine {
 			continue
 		}
-		if oldest == nil || j.running[0].started.Before(oldest.running[0].started) {
+		if oldest == nil || j.running[0].started.Before(oldest.running[0].started) ||
+			(j.running[0].started.Equal(oldest.running[0].started) && j.idx < oldest.idx) {
 			oldest = j
 		}
 	}
 	if oldest == nil {
 		return nil, 0
 	}
+	if r.medianAt != len(r.took) {
+		sorted := slices.Sorted(slices.Values(r.took))
+		r.median = sorted[len(sorted)/2]
+		r.medianAt = len(r.took)
+	}
+	usual := r.median
+	late := usual + max(usual/4, leastLate)
 	if wait := late - time.Since(oldest.running[0].started); wait > 0 {
 		return nil, wait
 	}
@@ -573,6 +597,7 @@ func (r *run) finish(ctx context.Context, j *job, a *attempt, result Result, err
 			other.cancel()
 		}
 	}
+	r.trackSingle(j)
 	r.mu.Unlock()
 
 	// Files move outside the lock, so that a large job holds up no other.
@@ -622,22 +647,28 @@ func (r *run) record(ctx context.Context, j *job, a *attempt, result Result, err
 		return ""
 	}
 	j.report.Machine, j.report.Result, j.report.Err = a.on.Machine, result, err
+	if len(j.running) > 0 {
+		// The other copy may still succeed; count a failed command only once the round ends.
+		if err != nil {
+			j.losses++
+		}
+		return ""
+	}
 	if err != nil {
 		j.losses++
 	} else {
 		j.failures++
 	}
 	switch {
-	case len(j.running) > 0:
-		// The other copy may still succeed.
-		return ""
 	case j.failures > r.cfg.Retries || j.losses >= maxMachineLosses:
 		j.ended = true
+		r.trackSingle(j)
 		r.close()
 		return EventFailed
 	}
 	// First in line: it has already waited its turn once.
 	j.copied = false
+	r.trackSingle(j)
 	r.pending = slices.Insert(r.pending, 0, j)
 	return EventRetry
 }
@@ -660,11 +691,26 @@ func (r *run) retire(ctx, work context.Context, m *MachineReport, ready bool, er
 	if failed {
 		m.Err = err
 		var final finalError
-		if !errors.As(err, &final) && r.spares > 0 && r.cfg.Spare != nil && r.open > len(r.live) {
+		if errors.As(err, &final) {
+			if !ready && !r.everReady {
+				if r.aborted == nil {
+					r.aborted = err
+				}
+				if len(r.live) > 0 {
+					r.stop()
+				}
+			}
+		} else if r.spares > 0 && r.cfg.Spare != nil && r.open > len(r.live) {
 			if name := r.cfg.Spare(); name != "" {
 				r.spares--
 				r.launch(ctx, work, name)
 			}
+		}
+	} else if m.Err == nil && r.aborted != nil && ctx.Err() == nil {
+		if err != nil && !errors.Is(err, context.Canceled) {
+			m.Err = err
+		} else {
+			m.Err = r.aborted
 		}
 	}
 	cutShort := work.Err() != nil && r.open > 0

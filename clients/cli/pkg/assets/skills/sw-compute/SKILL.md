@@ -27,7 +27,7 @@ with the same leases, Views, and audit trail without manual JSON or oversized Vi
 - Check routing/dry-run: `sw offload advise --mode remote [--residency eu] [--instance <id>] -- <cmd>` or `sw offload run --dry-run --mode remote -- <cmd>`.
 - Sync a local Git repo and run a command remotely with streaming output: `sw dev up --provider <instance>` → `sw dev run -- <cmd>` → `sw dev down` (syncs commits, uncommitted edits, and untracked non-ignored files; destroys the sandbox on `sw dev down`).
 - Split work into independent pieces over many machines and collect the files: `sw fanout --machines 16 --sync . --jobs 0-33 --collect 'out/{n}.*' --out DIR -- <cmd> '{n}'` (retries, repeats slow pieces and destroys the machines at the end; --memory-mib for larger machines; needs --allow-payg on a payg provider).
-- **PAYG guardrail:** Never launch or run on a `payg` provider (e.g. `daytona`, `modal`) without explicit user approval (`--allow-payg --budget-per-hour <usd>`).
+- **PAYG guardrail:** Never launch or run on a `payg` provider (e.g. `daytona`, `modal`) without explicit user approval (`--allow-payg --budget-per-hour <usd>` for `sw offload` / `sw run`; `sw fanout` takes `--allow-payg` only).
 
 When calling capabilities directly, read the View that names your target, such as `sw mcp read machines` for a machine or
 `sw mcp read contexts` for workspace contexts. Then call the capability with the target exactly as

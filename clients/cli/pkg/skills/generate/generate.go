@@ -732,7 +732,7 @@ func (s skill) render(split bool) map[string][]byte {
 			"- Check routing/dry-run: `sw offload advise --mode remote [--residency eu] [--instance <id>] -- <cmd>` or `sw offload run --dry-run --mode remote -- <cmd>`.\n" +
 			"- Sync a local Git repo and run a command remotely with streaming output: `sw dev up --provider <instance>` → `sw dev run -- <cmd>` → `sw dev down` (syncs commits, uncommitted edits, and untracked non-ignored files; destroys the sandbox on `sw dev down`).\n" +
 			"- Split work into independent pieces over many machines and collect the files: `sw fanout --machines 16 --sync . --jobs 0-33 --collect 'out/{n}.*' --out DIR -- <cmd> '{n}'` (retries, repeats slow pieces and destroys the machines at the end; --memory-mib for larger machines; needs --allow-payg on a payg provider).\n" +
-			"- **PAYG guardrail:** Never launch or run on a `payg` provider (e.g. `daytona`, `modal`) without explicit user approval (`--allow-payg --budget-per-hour <usd>`).\n\n")
+			"- **PAYG guardrail:** Never launch or run on a `payg` provider (e.g. `daytona`, `modal`) without explicit user approval (`--allow-payg --budget-per-hour <usd>` for `sw offload` / `sw run`; `sw fanout` takes `--allow-payg` only).\n\n")
 	case "sw-ingress":
 		b.WriteString("## How to act\n\n" +
 			"Prefer the thin `sw` CLI commands for preview URLs, temporary HTTPS sharing, and context checks:\n\n" +

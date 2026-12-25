@@ -240,12 +240,17 @@ func renderFanoutMachines(w io.Writer, r fanoutRecord) {
 		}
 	}
 	if destroyed > 0 {
-		_, _ = fmt.Fprintf(w, "%s destroyed, %s after the last job\n", counted(destroyed, "machine"),
-			fanoutTook(time.Duration(r.ElapsedMS-r.JobsMS)*time.Millisecond))
+		if len(r.Destroying) > 0 {
+			_, _ = fmt.Fprintf(w, "%s destroyed\n", counted(destroyed, "machine"))
+		} else {
+			_, _ = fmt.Fprintf(w, "%s destroyed, %s after the last job\n", counted(destroyed, "machine"),
+				fanoutTook(time.Duration(r.ElapsedMS-r.JobsMS)*time.Millisecond))
+		}
 	}
 	if len(r.Destroying) > 0 {
-		_, _ = fmt.Fprintf(w, "swd is destroying %s; one it cannot destroy will show in sw operation list --state failed\n",
-			counted(len(r.Destroying), "machine"))
+		_, _ = fmt.Fprintf(w, "swd is destroying %s (handed over %s after the last job); one it cannot destroy will show in sw operation list --state failed\n",
+			counted(len(r.Destroying), "machine"),
+			fanoutTook(time.Duration(r.ElapsedMS-r.JobsMS)*time.Millisecond))
 	}
 	if len(r.Kept) > 0 {
 		_, _ = fmt.Fprintf(w, "left running: %s. Use them again with --reuse %s, or end them with sw machine destroy.\n", strings.Join(r.Kept, ", "), r.Name)

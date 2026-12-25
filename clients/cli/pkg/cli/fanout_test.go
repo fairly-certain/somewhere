@@ -1,8 +1,12 @@
 package cli
 
 import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -1050,4 +1054,235 @@ func mustDigest(t *testing.T, document map[string]any) string {
 		t.Fatal(err)
 	}
 	return string(digest)
+}
+
+func TestFanoutStartGatePaces429WithoutThunderingHerd(t *testing.T) {
+	oldWait, oldSpacing, oldBusy := fanoutStartWait, fanoutStartSpacing, fanoutBusyWait
+	fanoutStartWait = 40 * time.Millisecond
+	fanoutStartSpacing = 20 * time.Millisecond
+	fanoutBusyWait = 20 * time.Millisecond
+	t.Cleanup(func() {
+		fanoutStartWait, fanoutStartSpacing, fanoutBusyWait = oldWait, oldSpacing, oldBusy
+	})
+
+	var gate fanoutStartGate
+	deadline := time.Now().Add(2 * time.Second)
+	err429 := clierror.New("SW_PROVIDER_RATE_LIMITED", "too many requests (HTTP 429)")
+	t0 := time.Now()
+
+	// Wave 1: all three callers receive epoch 0 and hit 429 together.
+	for range 3 {
+		epoch, err := gate.ready(t.Context(), deadline)
+		if err != nil || epoch != 0 {
+			t.Fatalf("wave 1 ready: epoch=%d err=%v", epoch, err)
+		}
+	}
+	for range 3 {
+		if refused := gate.limited(0, err429, t0); refused != nil {
+			t.Fatalf("unexpected refusal on passing 429: %v", refused)
+		}
+	}
+	if gate.epoch != 1 || gate.backoff != 40*time.Millisecond {
+		t.Fatalf("gate after wave 1: epoch=%d backoff=%v, want 1 and 40ms", gate.epoch, gate.backoff)
+	}
+
+	// Next wave wakes staggered, not all at once.
+	times := make([]time.Time, 3)
+	var wg sync.WaitGroup
+	for i := range 3 {
+		wg.Go(func() {
+			epoch, err := gate.ready(t.Context(), deadline)
+			if err != nil || epoch != 1 {
+				t.Errorf("caller %d ready: epoch=%d err=%v", i, epoch, err)
+			}
+			times[i] = time.Now()
+		})
+	}
+	wg.Wait()
+	slices.SortFunc(times, func(a, b time.Time) int { return a.Compare(b) })
+	if gap := times[0].Sub(t0); gap < 30*time.Millisecond {
+		t.Errorf("first retry fired after %v, want >= 30ms", gap)
+	}
+	for i := 1; i < len(times); i++ {
+		if gap := times[i].Sub(times[i-1]); gap < 10*time.Millisecond {
+			t.Errorf("retry %d followed retry %d after only %v, want staggered spacing", i, i-1, gap)
+		}
+	}
+
+	// A success after openAt clears pacing.
+	gate.succeeded(1)
+	if !gate.openAt.IsZero() || gate.backoff != 0 {
+		t.Errorf("gate did not reset after success: openAt=%v backoff=%v", gate.openAt, gate.backoff)
+	}
+
+	// A permanent refusal wakes sleeping peers immediately.
+	if refused := gate.limited(1, err429, time.Now()); refused != nil {
+		t.Fatalf("limited: %v", refused)
+	}
+	errQuota := clierror.New("SW_PROVIDER_RATE_LIMITED", "You used all 60 sandbox starts included in the last hour.")
+	done := make(chan error, 1)
+	go func() {
+		_, err := gate.ready(t.Context(), time.Now().Add(time.Minute))
+		done <- err
+	}()
+	time.Sleep(5 * time.Millisecond)
+	gate.refuse(errQuota)
+	select {
+	case err := <-done:
+		if !errors.Is(err, errQuota) {
+			t.Errorf("refused peer got %v, want %v", err, errQuota)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("refused peer did not wake immediately")
+	}
+}
+
+func TestFanoutTreePacksDisjointDeltasInParallel(t *testing.T) {
+	root := t.TempDir()
+	writeSyncTree(t, root, map[string]syncTestFile{"a.txt": {data: "alpha\n"}, "b.txt": {data: "beta\n"}})
+	entries, _, err := listFanoutFiles(t.Context(), runner.ExecRunner{}, root, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tree, err := newFanoutTree(t.Context(), entries, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var calls atomic.Int32
+	bothEntered := make(chan struct{})
+	var entered atomic.Int32
+	tree.packHook = func(have string) {
+		calls.Add(1)
+		if have == "base-a" || have == "base-b" {
+			if entered.Add(1) == 2 {
+				close(bothEntered)
+			}
+			select {
+			case <-bothEntered:
+			case <-time.After(5 * time.Second):
+				t.Errorf("disjoint delta %q blocked behind another pack", have)
+			}
+		}
+	}
+
+	var a, b *fanoutArchive
+	var wg sync.WaitGroup
+	wg.Go(func() { a = tree.archiveFor("base-a") })
+	wg.Go(func() { b = tree.archiveFor("base-b") })
+	wg.Wait()
+	if a.err != nil || b.err != nil || a == b {
+		t.Fatalf("disjoint archives: a=%+v b=%+v", a, b)
+	}
+	if calls.Load() != 2 {
+		t.Errorf("pack called %d times for 2 disjoint keys, want 2", calls.Load())
+	}
+
+	// Identical keys coalesce to the same cached archive without repacking.
+	a2 := tree.archiveFor("base-a")
+	if a2 != a || calls.Load() != 2 {
+		t.Errorf("identical key repacked or returned different archive: same=%v calls=%d", a2 == a, calls.Load())
+	}
+
+	// Archive decompresses cleanly.
+	raw, err := os.Open(a.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = raw.Close() }()
+	zr, err := gzip.NewReader(raw)
+	if err != nil {
+		t.Fatalf("gzip.NewReader: %v", err)
+	}
+	defer func() { _ = zr.Close() }()
+	tr := tar.NewReader(zr)
+	found := false
+	for {
+		hdr, err := tr.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			t.Fatalf("tar.Next: %v", err)
+		}
+		if hdr.Name == "a.txt" {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("packed archive missing a.txt")
+	}
+}
+
+func TestFanoutUnpackExactOutputAndSelfLink(t *testing.T) {
+	var buf bytes.Buffer
+	zw := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(zw)
+	writeFile := func(name, body string) {
+		t.Helper()
+		if err := tw.WriteHeader(&tar.Header{Name: name, Mode: 0o644, Size: int64(len(body)), Typeflag: tar.TypeReg}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tw.Write([]byte(body)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeFile(".sw-fanout/run/123/output", "real output\n")
+	writeFile(".sw-fanout/user.txt", "user data\n")
+	writeFile("out/a.txt", "hello world")
+	if err := tw.WriteHeader(&tar.Header{Name: "out/a.txt", Typeflag: tar.TypeLink, Linkname: "out/a.txt"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	fleet := &fanoutFleet{staging: t.TempDir(), collect: []string{"out/*"}}
+	res, err := fleet.unpack("1", 123, bytes.NewReader(buf.Bytes()), fanout.Result{})
+	if err != nil {
+		t.Fatalf("unpack: %v", err)
+	}
+	defer fleet.Discard(res)
+	if res.Output != "real output\n" {
+		t.Errorf("output = %q, want %q", res.Output, "real output\n")
+	}
+	requireFile(t, filepath.Join(res.Dir, "a.txt"), "hello world")
+	requireFile(t, filepath.Join(res.Dir, ".sw-fanout", "user.txt"), "user data\n")
+}
+
+func TestFanoutReportNoWaitDestroyingWording(t *testing.T) {
+	var noWait strings.Builder
+	renderFanoutMachines(&noWait, fanoutRecord{
+		JobsMS:     10000,
+		ElapsedMS:  10200,
+		Destroying: []string{"boat/m2", "boat/m3"},
+		Machines: []fanoutMachineRecord{
+			{Machine: "boat/m1", Destroyed: true},
+			{Machine: "boat/m2", DestroyOperation: "op_2"},
+			{Machine: "boat/m3", DestroyOperation: "op_3"},
+		},
+	})
+	got := noWait.String()
+	if !strings.Contains(got, "1 machine destroyed\n") {
+		t.Errorf("no-wait report missing standalone mid-run destroyed line: %q", got)
+	}
+	if !strings.Contains(got, "swd is destroying 2 machines (handed over 0.2s after the last job)") {
+		t.Errorf("no-wait report missing hand-over timing: %q", got)
+	}
+
+	var waited strings.Builder
+	renderFanoutMachines(&waited, fanoutRecord{
+		JobsMS:    10000,
+		ElapsedMS: 15000,
+		Machines: []fanoutMachineRecord{
+			{Machine: "boat/m1", Destroyed: true},
+			{Machine: "boat/m2", Destroyed: true},
+		},
+	})
+	if !strings.Contains(waited.String(), "2 machines destroyed, 5.0s after the last job") {
+		t.Errorf("waited report = %q", waited.String())
+	}
 }

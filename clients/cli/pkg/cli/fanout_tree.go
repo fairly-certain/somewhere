@@ -1,6 +1,8 @@
 package cli
 
 import (
+	"archive/tar"
+	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	_ "embed"
@@ -41,14 +43,19 @@ type fanoutTree struct {
 
 	mu       sync.Mutex
 	archives map[string]*fanoutArchive
-	// packing is held by the one archive being packed.
-	packing sync.Mutex
+	inFlight map[string]*fanoutPackCall
+	// packHook runs during pack when set (tests only).
+	packHook func(have string)
+}
+
+type fanoutPackCall struct {
+	done    chan struct{}
+	archive *fanoutArchive
 }
 
 // fanoutArchive is a packed archive in a file, so that a run holds no more of it in memory than
 // the parts on their way.
 type fanoutArchive struct {
-	once   sync.Once
 	path   string
 	bytes  int64
 	sha256 string
@@ -239,24 +246,42 @@ func parseFanoutManifest(manifest string) map[string]string {
 }
 
 // archiveFor packs what a machine holding have needs. Machines with the same content share
-// one archive, so a run with many new machines packs once.
+// one archive, so a run with many new machines packs once, while disjoint deltas pack in parallel.
 func (t *fanoutTree) archiveFor(have string) *fanoutArchive {
 	t.mu.Lock()
-	a, ok := t.archives[have]
-	if !ok {
-		a = &fanoutArchive{}
-		t.archives[have] = a
+	if a, ok := t.archives[have]; ok {
+		t.mu.Unlock()
+		return a
 	}
+	if call, ok := t.inFlight[have]; ok {
+		t.mu.Unlock()
+		<-call.done
+		return call.archive
+	}
+	call := &fanoutPackCall{done: make(chan struct{}), archive: &fanoutArchive{}}
+	if t.inFlight == nil {
+		t.inFlight = map[string]*fanoutPackCall{}
+	}
+	t.inFlight[have] = call
 	t.mu.Unlock()
-	a.once.Do(func() {
-		t.packing.Lock()
-		defer t.packing.Unlock()
-		a.err = t.pack(have, a)
-	})
-	return a
+
+	call.archive.err = t.pack(have, call.archive)
+
+	t.mu.Lock()
+	if t.archives == nil {
+		t.archives = map[string]*fanoutArchive{}
+	}
+	t.archives[have] = call.archive
+	delete(t.inFlight, have)
+	close(call.done)
+	t.mu.Unlock()
+	return call.archive
 }
 
 func (t *fanoutTree) pack(have string, a *fanoutArchive) error {
+	if t.packHook != nil {
+		t.packHook(have)
+	}
 	held, wanted := parseFanoutManifest(have), parseFanoutManifest(t.manifest)
 	var send []fsSyncEntry
 	for _, e := range t.entries {
@@ -296,12 +321,62 @@ func (t *fanoutTree) pack(have string, a *fanoutArchive) error {
 		return err
 	}
 	sum := sha256.New()
-	a.bytes, err = writeFSSyncArchive(io.MultiWriter(file, sum), send)
+	a.bytes, err = writeFanoutArchive(io.MultiWriter(file, sum), send)
 	if closeErr := file.Close(); err == nil && closeErr != nil {
 		err = clierror.New("SW_FANOUT_SYNC", "cannot write the packed folder").WithCause(closeErr)
 	}
 	a.path, a.sha256 = file.Name(), hex.EncodeToString(sum.Sum(nil))
 	return err
+}
+
+// writeFanoutArchive writes the tar+gzip archive of entries using gzip.BestSpeed (matching
+// fanout_guest.sh's gzip -1) and returns its compressed size.
+func writeFanoutArchive(w io.Writer, entries []fsSyncEntry) (int64, error) {
+	out := &countingWriter{w: w}
+	zw, err := gzip.NewWriterLevel(out, gzip.BestSpeed)
+	if err != nil {
+		return 0, err
+	}
+	tw := tar.NewWriter(zw)
+	for _, e := range entries {
+		hdr := &tar.Header{
+			Name:    e.Rel,
+			Mode:    int64(e.Mode.Perm()),
+			ModTime: e.ModTime.Truncate(time.Second),
+		}
+		switch e.kind() {
+		case "dir":
+			hdr.Typeflag = tar.TypeDir
+			hdr.Name += "/"
+		case "symlink":
+			hdr.Typeflag = tar.TypeSymlink
+			hdr.Linkname = e.Link
+		default:
+			hdr.Typeflag = tar.TypeReg
+			hdr.Size = e.Size
+		}
+		if err := tw.WriteHeader(hdr); err != nil {
+			return 0, clierror.New("SW_FS_SYNC_FAILED", fmt.Sprintf("cannot archive %q", e.Source)).WithCause(err)
+		}
+		if hdr.Typeflag == tar.TypeReg {
+			if err := copyFSSyncFile(tw, e); err != nil {
+				return 0, err
+			}
+		}
+		if out.n > fsSyncMaxRawBytes {
+			return 0, clierror.New("SW_FS_SYNC_TOO_LARGE", fmt.Sprintf("archive exceeds the %d-byte sync limit", fsSyncMaxRawBytes))
+		}
+	}
+	if err := tw.Close(); err != nil {
+		return 0, clierror.New("SW_FS_SYNC_FAILED", "cannot finish archive").WithCause(err)
+	}
+	if err := zw.Close(); err != nil {
+		return 0, clierror.New("SW_FS_SYNC_FAILED", "cannot finish archive").WithCause(err)
+	}
+	if out.n > fsSyncMaxRawBytes {
+		return 0, clierror.New("SW_FS_SYNC_TOO_LARGE", fmt.Sprintf("archive exceeds the %d-byte sync limit", fsSyncMaxRawBytes))
+	}
+	return out.n, nil
 }
 
 // withFanoutFolders adds the folders the files are in. The machine unpacks with no umask, so a

@@ -38,6 +38,9 @@ var (
 	fanoutBusyWait = time.Second
 	// fanoutStartWait is the first pause after the provider said too many machines started.
 	fanoutStartWait = 5 * time.Second
+	// fanoutStartSpacing is the gap between two creates once the provider reports a start limit.
+	// The first probe learns whether starts are open again before the rest spend a try each.
+	fanoutStartSpacing = time.Second
 	// fanoutStartPatience is how long one machine waits for the provider's start limit.
 	fanoutStartPatience = 3 * time.Minute
 	// fanoutDaemonPatience is how long a machine is not blamed for a daemon that is away.
@@ -81,10 +84,165 @@ type fanoutFleet struct {
 	absent map[string]bool // machines the provider refused to make
 	guests map[string]*fanoutGuest
 
+	start fanoutStartGate
+
 	goneMu       sync.Mutex
 	goneAt       time.Time
 	goneRows     []viewMachine
 	goneInFlight *fanoutGoneRead
+}
+
+// fanoutStartGate coordinates create retries across all machines of one fleet when the provider
+// refuses starts temporarily. Concurrent 429s from the same wave share one backoff window instead
+// of doubling the pause together, and retries leave one staggered probe at a time.
+type fanoutStartGate struct {
+	mu       sync.Mutex
+	epoch    int
+	openAt   time.Time
+	lastSent time.Time
+	backoff  time.Duration
+	lastErr  error
+	refused  error
+	wake     chan struct{}
+}
+
+func fanoutStartSpace() time.Duration {
+	return min(fanoutStartSpacing, fanoutBusyWait, fanoutStartWait)
+}
+
+func (g *fanoutStartGate) wakeWaitersLocked() {
+	if g.wake != nil {
+		close(g.wake)
+		g.wake = nil
+	}
+}
+
+func (g *fanoutStartGate) ready(ctx context.Context, deadline time.Time) (int, error) {
+	for {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+		g.mu.Lock()
+		if g.refused != nil {
+			err := g.refused
+			g.mu.Unlock()
+			return 0, fanout.Final(err)
+		}
+		if g.openAt.IsZero() {
+			epoch := g.epoch
+			g.mu.Unlock()
+			return epoch, nil
+		}
+		now := time.Now()
+		slot := g.openAt
+		if !g.lastSent.IsZero() {
+			if spaced := g.lastSent.Add(fanoutStartSpace()); spaced.After(slot) {
+				slot = spaced
+			}
+		}
+		if now.After(slot) {
+			slot = now
+		}
+		if slot.After(deadline) {
+			err := g.lastErr
+			g.mu.Unlock()
+			return 0, fanout.Final(err)
+		}
+		g.lastSent = slot
+		slotEpoch := g.epoch
+		if g.wake == nil {
+			g.wake = make(chan struct{})
+		}
+		wake := g.wake
+		wait := slot.Sub(now)
+		g.mu.Unlock()
+
+		if wait > 0 {
+			if err := fanoutWaitOrWake(ctx, wait, wake); err != nil {
+				return 0, err
+			}
+		}
+		g.mu.Lock()
+		if g.refused != nil {
+			err := g.refused
+			g.mu.Unlock()
+			return 0, fanout.Final(err)
+		}
+		stale := g.epoch != slotEpoch || g.openAt.After(slot)
+		epoch := g.epoch
+		g.mu.Unlock()
+		if !stale {
+			return epoch, nil
+		}
+	}
+}
+
+func fanoutWaitOrWake(ctx context.Context, d time.Duration, wake <-chan struct{}) error {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-wake:
+		return nil
+	case <-timer.C:
+		return nil
+	}
+}
+
+func (g *fanoutStartGate) limited(epoch int, err error, now time.Time) error {
+	limit, hasLimit := readStartLimit(err, now)
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.refused != nil {
+		return g.refused
+	}
+	if hasLimit && limit.long {
+		g.refused = err
+		g.wakeWaitersLocked()
+		return err
+	}
+	if epoch != g.epoch {
+		return nil
+	}
+	g.epoch++
+	if g.backoff == 0 {
+		g.backoff = fanoutStartWait
+	} else {
+		g.backoff = min(2*g.backoff, 30*time.Second)
+	}
+	openAt := now.Add(g.backoff)
+	if hasLimit && limit.again.After(openAt) {
+		openAt = limit.again
+	}
+	g.openAt = openAt
+	g.lastSent = time.Time{}
+	g.lastErr = err
+	g.wakeWaitersLocked()
+	return nil
+}
+
+func (g *fanoutStartGate) refuse(err error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.refused == nil {
+		g.refused = err
+		g.wakeWaitersLocked()
+	}
+}
+
+func (g *fanoutStartGate) succeeded(epoch int) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.openAt.IsZero() || epoch != g.epoch {
+		return
+	}
+	if !time.Now().Before(g.openAt) {
+		g.openAt = time.Time{}
+		g.lastSent = time.Time{}
+		g.backoff = 0
+		g.lastErr = nil
+	}
 }
 
 type fanoutGoneRead struct {
@@ -197,9 +355,18 @@ func (f *fanoutFleet) Start(ctx context.Context, machine string) error {
 	if f.memoryMiB > 0 {
 		args["memory_mib"] = f.memoryMiB
 	}
-	began, wait := time.Now(), fanoutStartWait
+	deadline := time.Now().Add(fanoutStartPatience)
 	for {
+		epoch, readyErr := f.start.ready(ctx, deadline)
+		if readyErr != nil {
+			f.markAbsent(machine)
+			return readyErr
+		}
 		err := f.operate(ctx, capability.MachineCreateV1, args)
+		if err == nil {
+			f.start.succeeded(epoch)
+			return nil
+		}
 		limited, passing := fanoutStartLimit(err)
 		if !limited {
 			if fanoutPreCreateRefusal(err) {
@@ -207,15 +374,19 @@ func (f *fanoutFleet) Start(ctx context.Context, machine string) error {
 			}
 			return err
 		}
-		if !passing || time.Since(began)+wait > fanoutStartPatience {
+		if !passing {
+			f.start.refuse(err)
 			f.markAbsent(machine)
 			return fanout.Final(err)
 		}
-		if err := fanoutPause(ctx, wait); err != nil {
+		if refused := f.start.limited(epoch, err, time.Now()); refused != nil {
 			f.markAbsent(machine)
-			return err
+			return fanout.Final(refused)
 		}
-		wait = min(2*wait, 30*time.Second)
+		if time.Now().After(deadline) {
+			f.markAbsent(machine)
+			return fanout.Final(err)
+		}
 	}
 }
 
@@ -527,7 +698,7 @@ func (f *fanoutFleet) Run(ctx context.Context, machine, job string) (fanout.Resu
 		f.want(machine, attempt, true)
 		result.Fetch = func(ctx context.Context) (fanout.Result, error) {
 			defer f.want(machine, attempt, false)
-			return f.fetch(ctx, machine, job, facts, result)
+			return f.fetch(ctx, machine, job, attempt, facts, result)
 		}
 		return result, nil
 	}
@@ -535,13 +706,13 @@ func (f *fanoutFleet) Run(ctx context.Context, machine, job string) (fanout.Resu
 	if err != nil || int64(len(data)) != size || sha256HexBytes(data) != facts["sha256"] {
 		return result, clierror.New("SW_FANOUT_MACHINE", fmt.Sprintf("the files of job %s from %s arrived damaged", job, machine)).WithCause(err)
 	}
-	result, err = f.unpack(job, bytes.NewReader(data), result)
+	result, err = f.unpack(job, attempt, bytes.NewReader(data), result)
 	result.Collect = max(0, time.Since(began)-result.Run)
 	return result, err
 }
 
 // fetch copies an archive that was too large to come with the answer.
-func (f *fanoutFleet) fetch(ctx context.Context, machine, job string, facts map[string]string, result fanout.Result) (fanout.Result, error) {
+func (f *fanoutFleet) fetch(ctx context.Context, machine, job string, attempt int64, facts map[string]string, result fanout.Result) (fanout.Result, error) {
 	result.Fetch = nil
 	if err := ctx.Err(); err != nil {
 		return result, err
@@ -576,12 +747,12 @@ func (f *fanoutFleet) fetch(ctx context.Context, machine, job string, facts map[
 		return result, err
 	}
 	defer func() { _ = archive.Close() }()
-	return f.unpack(job, archive, result)
+	return f.unpack(job, attempt, archive, result)
 }
 
 // unpack writes a job's files into a folder of its own beside the output, from where Keep
 // moves them. Only plain files are taken: the guest follows links before it packs.
-func (f *fanoutFleet) unpack(job string, archive io.Reader, result fanout.Result) (fanout.Result, error) {
+func (f *fanoutFleet) unpack(job string, attempt int64, archive io.Reader, result fanout.Result) (fanout.Result, error) {
 	bad := func(err error) (fanout.Result, error) {
 		f.Discard(result)
 		return result, clierror.New("SW_FANOUT_COLLECT", "cannot unpack the files of job "+job).WithCause(err)
@@ -601,6 +772,7 @@ func (f *fanoutFleet) unpack(job string, archive io.Reader, result fanout.Result
 		return bad(err)
 	}
 	defer func() { _ = zipped.Close() }()
+	outputRel := fmt.Sprintf("%s/run/%d/output", fanoutControlDir, attempt)
 	packed := tar.NewReader(zipped)
 	for {
 		header, err := packed.Next()
@@ -611,7 +783,7 @@ func (f *fanoutFleet) unpack(job string, archive io.Reader, result fanout.Result
 			return bad(err)
 		}
 		rel := path.Clean(header.Name)
-		if strings.HasPrefix(rel, fanoutControlDir+"/") {
+		if rel == outputRel {
 			output, err := io.ReadAll(packed)
 			if err != nil {
 				return bad(err)
@@ -632,7 +804,11 @@ func (f *fanoutFleet) unpack(job string, archive io.Reader, result fanout.Result
 		content := io.NopCloser(packed)
 		if header.Typeflag == tar.TypeLink {
 			// tar packs a file once, and only names it where another link leads to it as well.
-			if content, err = root.Open(f.outputPath(job, path.Clean(header.Linkname))); err != nil {
+			linkTarget := f.outputPath(job, path.Clean(header.Linkname))
+			if linkTarget == rel {
+				continue
+			}
+			if content, err = root.Open(linkTarget); err != nil {
 				return bad(err)
 			}
 		}

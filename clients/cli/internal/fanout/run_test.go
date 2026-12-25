@@ -848,3 +848,122 @@ func TestEventOrderingAndNoClearingWithoutMachines(t *testing.T) {
 		}
 	})
 }
+
+func TestFinalStartFailureStopsPeers(t *testing.T) {
+	t.Run("before any machine is ready", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			f := newFakeFleet()
+			var mu sync.Mutex
+			failedOnce := false
+			f.prepare = func(ctx context.Context, _ string) error {
+				mu.Lock()
+				first := !failedOnce
+				failedOnce = true
+				mu.Unlock()
+				if first {
+					return Final(errBroken)
+				}
+				return pause(ctx, time.Hour)
+			}
+			s, err := Run(t.Context(), f, Config{Jobs: jobNames(8), Machines: machineNames(4), Spare: spares()})
+			if err != nil || s.OK() {
+				t.Fatalf("run: %v %+v", err, s)
+			}
+			if s.Elapsed > time.Minute {
+				t.Errorf("took %v, want peer machines stopped immediately on final error", s.Elapsed)
+			}
+			if len(f.started) != 4 || len(f.up) != 0 {
+				t.Errorf("started %v, up %v", f.started, f.up)
+			}
+			if !errors.Is(s.Jobs[0].Err, errBroken) {
+				t.Errorf("job 0 err = %v, want %v", s.Jobs[0].Err, errBroken)
+			}
+		})
+	})
+
+	t.Run("after a machine is ready", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			f := newFakeFleet()
+			f.prepare = func(ctx context.Context, machine string) error {
+				if machine == "m2" {
+					if err := pause(ctx, 500*time.Millisecond); err != nil {
+						return err
+					}
+					return Final(errBroken)
+				}
+				return nil
+			}
+			s, err := Run(t.Context(), f, Config{Jobs: jobNames(4), Machines: machineNames(2), Spare: spares()})
+			if err != nil || !s.OK() {
+				t.Fatalf("run: %v %+v", err, s)
+			}
+			if len(f.started) != 2 || len(f.up) != 0 {
+				t.Errorf("started %v, up %v", f.started, f.up)
+			}
+		})
+	})
+}
+
+func TestSpeculativeCopyFailuresCountOncePerRound(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFakeFleet()
+		var mu sync.Mutex
+		job0Attempts := 0
+		f.run = func(ctx context.Context, _, job string) (Result, error) {
+			if job != "0" {
+				return Result{}, pause(ctx, time.Second)
+			}
+			mu.Lock()
+			job0Attempts++
+			attemptNum := job0Attempts
+			mu.Unlock()
+			if attemptNum <= 2 {
+				if err := pause(ctx, 10*time.Second); err != nil {
+					return Result{}, err
+				}
+				return Result{Exit: 1}, nil
+			}
+			return Result{}, pause(ctx, time.Second)
+		}
+		s, err := Run(t.Context(), f, Config{Jobs: jobNames(6), Machines: machineNames(3), Retries: 1})
+		if err != nil || !s.OK() {
+			t.Fatalf("run: %v %+v", err, s)
+		}
+		if s.Copies != 1 || s.Jobs[0].Attempts != 3 {
+			t.Errorf("copies=%d attempts=%d, want 1 copy and 3 attempts", s.Copies, s.Jobs[0].Attempts)
+		}
+	})
+}
+
+func TestSlowestUsesCachedMedianAndActiveSingleJobs(t *testing.T) {
+	r := &run{
+		singleRunning: map[*job]struct{}{},
+		took:          []time.Duration{5 * time.Second, 1 * time.Second, 3 * time.Second},
+	}
+	if got, wait := r.slowest("m1"); got != nil || wait != 0 {
+		t.Fatalf("empty singleRunning: got %v, %v", got, wait)
+	}
+	if r.medianAt != 0 {
+		t.Errorf("medianAt = %d, want 0 when no single-copy job is active", r.medianAt)
+	}
+	j := &job{
+		idx:     0,
+		report:  JobReport{Job: "0"},
+		running: []*attempt{{on: &MachineReport{Machine: "m2"}, started: time.Now().Add(-10 * time.Second)}},
+	}
+	r.trackSingle(j)
+	if got, wait := r.slowest("m1"); got != j || wait != 0 {
+		t.Fatalf("slowest(m1) = %v, %v; want %v, 0", got, wait, j)
+	}
+	if r.medianAt != 3 || r.median != 3*time.Second {
+		t.Errorf("cached median = (%d, %v), want (3, 3s)", r.medianAt, r.median)
+	}
+	if got, wait := r.slowest("m2"); got != nil || wait != 0 {
+		t.Errorf("slowest(m2) = %v, %v; want nil, 0", got, wait)
+	}
+	j.copied = true
+	r.trackSingle(j)
+	if len(r.singleRunning) != 0 {
+		t.Errorf("singleRunning has %d entries after copy, want 0", len(r.singleRunning))
+	}
+}

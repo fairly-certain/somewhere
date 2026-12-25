@@ -192,7 +192,7 @@ elif [ -n "$patterns" ]; then
     while IFS= read -r f; do
       up=${f%/*}
       if [ "$(cd -P "$up" 2>/dev/null && pwd -P)" = "$here" ] || inside "$up"; then find "$f" ! -type d ! -path "*$nl*"; fi
-    done <"$a/want" | LC_ALL=C grep -vxF -f "$a/sent" | tr '\n' '\0' | xargs -0 rm -f --
+    done <"$a/want" | LC_ALL=C grep -vxF -f "$a/sent" | while IFS= read -r p; do rm -f -- "$p"; done
   fi
 fi
 
