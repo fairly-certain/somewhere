@@ -968,3 +968,111 @@ func TestMachineDestroyRunningSendsStopFirstAndFallsBackOnOlderDaemon(t *testing
 		}
 	})
 }
+
+func TestMachineDestroyForceYesSkipsGuestProbeButProtectsSnapshots(t *testing.T) {
+	t.Run("force yes skips guest exec probe", func(t *testing.T) {
+		f := startExecFakeDaemon(t)
+		execCalls := 0
+		f.execHandler = func(_ map[string]any) (int, string, string, *contract.ErrorDetail) {
+			execCalls++
+			return 1, "", "mktemp: Read-only file system", nil
+		}
+
+		stdout, _, err := f.run("", "machine", "destroy", "int-9054", "--force", "--yes")
+		if err != nil {
+			t.Fatalf("destroy --force --yes failed: %v\nstdout=%s", err, stdout)
+		}
+		if execCalls != 0 {
+			t.Fatalf("expected 0 guest probe exec calls with --force --yes, got %d", execCalls)
+		}
+		if f.deleteCalls != 1 {
+			t.Fatalf("expected 1 delete call, got %d", f.deleteCalls)
+		}
+		if !strings.Contains(stdout, "probe-skipped") {
+			t.Fatalf("expected probe-skipped issue in output, got:\n%s", stdout)
+		}
+		if !strings.Contains(stdout, "deleted int-9054") {
+			t.Fatalf("expected deleted confirmation, got:\n%s", stdout)
+		}
+	})
+
+	t.Run("force yes still refuses snapshot-source", func(t *testing.T) {
+		f := startExecFakeDaemon(t)
+		row := viewMachine{
+			Machine:  "base",
+			Observed: "snapshot",
+		}
+		row.Fleet.Name = "base"
+		f.rows = []viewMachine{row}
+		execCalls := 0
+		f.execHandler = func(_ map[string]any) (int, string, string, *contract.ErrorDetail) {
+			execCalls++
+			return 0, `{"repositories":[],"workspace_absent":true}`, "", nil
+		}
+
+		_, _, err := f.run("", "machine", "destroy", "base", "--force", "--yes")
+		if errorCode(err) != "SW_MACHINE_PROTECTED" {
+			t.Fatalf("expected SW_MACHINE_PROTECTED for snapshot-source, got err=%v", err)
+		}
+		if f.deleteCalls != 0 {
+			t.Fatalf("expected 0 delete calls for snapshot-source, got %d", f.deleteCalls)
+		}
+		if execCalls != 0 {
+			t.Fatalf("expected 0 guest probe exec calls for snapshot-source, got %d", execCalls)
+		}
+	})
+
+	t.Run("force dry-run still runs guest probe", func(t *testing.T) {
+		guestHome := t.TempDir()
+		f := startExecFakeDaemon(t)
+		execCalls := 0
+		delegate := runGuestProbeAgainstHome(t, guestHome, "")
+		f.execHandler = func(args map[string]any) (int, string, string, *contract.ErrorDetail) {
+			execCalls++
+			return delegate(args)
+		}
+
+		_, _, err := f.run("", "machine", "destroy", "int-9054", "--force", "--yes", "--dry-run")
+		if err != nil {
+			t.Fatalf("destroy --force --yes --dry-run failed: %v", err)
+		}
+		if execCalls != 1 {
+			t.Fatalf("expected 1 guest probe exec call for --dry-run, got %d", execCalls)
+		}
+		if f.deleteCalls != 0 {
+			t.Fatalf("expected 0 delete calls for --dry-run, got %d", f.deleteCalls)
+		}
+	})
+}
+
+func TestGuestDestroyProbeHandlesReadOnlyTMPDIR(t *testing.T) {
+	guestHome := t.TempDir()
+	roTmp := filepath.Join(t.TempDir(), "ro-tmp")
+	if err := os.MkdirAll(roTmp, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(roTmp, 0o755) })
+
+	cmd := exec.Command("sh", "-c", guestDestroyProbeScript, "sw-destroy-probe", filepath.Join(guestHome, "__slash_workspace"))
+	cmd.Env = []string{
+		"HOME=" + guestHome,
+		"TMPDIR=" + roTmp,
+		"PATH=/usr/bin:/bin",
+	}
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("guest destroy probe failed with read-only TMPDIR: %v\nstdout=%s\nstderr=%s", err, stdout.String(), stderr.String())
+	}
+	if stderr.Len() != 0 {
+		t.Fatalf("expected no stderr noise with read-only TMPDIR, got:\n%s", stderr.String())
+	}
+	var parsed guestDestroyProbe
+	if err := json.Unmarshal(stdout.Bytes(), &parsed); err != nil {
+		t.Fatalf("invalid JSON from guest destroy probe: %v\nstdout=%s", err, stdout.String())
+	}
+	if !parsed.WorkspaceAbsent {
+		t.Fatalf("expected workspace_absent=true for empty guest home, got %+v", parsed)
+	}
+}

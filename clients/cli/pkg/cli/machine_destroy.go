@@ -65,15 +65,38 @@ add_repo() {
   repos_sep=","
 }
 
-tmp_candidates=$(mktemp)
-tmp_scan_roots=$(mktemp)
-tmp_repos=$(mktemp)
-tmp_roots=$(mktemp)
-tmp_seen_repos=$(mktemp)
-tmp_raw=$(mktemp)
-tmp_err=$(mktemp)
-tmp_res_dir=$(mktemp -d)
-trap 'rm -rf "$tmp_candidates" "$tmp_scan_roots" "$tmp_repos" "$tmp_roots" "$tmp_seen_repos" "$tmp_raw" "$tmp_err" "$tmp_res_dir"' EXIT
+probe_tmp_root=""
+for cand_tmp in "${TMPDIR:-}" /tmp /dev/shm; do
+  [ -n "$cand_tmp" ] || continue
+  cand_tmp="${cand_tmp%/}"
+  [ -n "$cand_tmp" ] || cand_tmp="/"
+  if [ -d "$cand_tmp" ] && probe_tmp_root=$(mktemp -d "${cand_tmp%/}/sw-destroy-probe.XXXXXX" 2>/dev/null); then
+    break
+  fi
+  probe_tmp_root=""
+done
+if [ -z "$probe_tmp_root" ]; then
+  add_uninspected "" "cannot create temporary directory in guest (read-only or unavailable filesystem)"
+  printf '{"repositories":[],"workspace_absent":false,"uninspected":[%s]}\n' "$uninspected_json"
+  exit 0
+fi
+trap 'rm -rf "$probe_tmp_root"' EXIT
+tmp_candidates="$probe_tmp_root/candidates"
+tmp_scan_roots="$probe_tmp_root/scan_roots"
+tmp_repos="$probe_tmp_root/repos"
+tmp_roots="$probe_tmp_root/roots"
+tmp_seen_repos="$probe_tmp_root/seen_repos"
+tmp_raw="$probe_tmp_root/raw"
+tmp_err="$probe_tmp_root/err"
+tmp_res_dir="$probe_tmp_root/res"
+mkdir -p "$tmp_res_dir"
+: > "$tmp_candidates"
+: > "$tmp_scan_roots"
+: > "$tmp_repos"
+: > "$tmp_roots"
+: > "$tmp_seen_repos"
+: > "$tmp_raw"
+: > "$tmp_err"
 
 default_root="$1"
 shift
@@ -455,8 +478,9 @@ func newMachineDestroy(options *globalOptions, daemon daemonPaths) *cobra.Comman
 				return err
 			}
 			localHost := localHostName(options.config)
+			skipProbe := destroyOptions.Force && destroyOptions.Yes && !(planOnly || expectedPlanHash != "" || destroyOptions.DryRun)
 			progress.Phase(1, 2, "Analyzing workspace safety for "+args[0])
-			analysis, row, err := analyzeDaemonDestruction(cmd.Context(), access, localHost, args[0], host)
+			analysis, row, err := analyzeDaemonDestructionWithOptions(cmd.Context(), access, localHost, args[0], host, skipProbe)
 			progress.Clear()
 			if err != nil {
 				return err
@@ -668,6 +692,10 @@ func resolveDestroyCheckoutRoots(ctx context.Context, access daemonAccess, row v
 }
 
 func analyzeDaemonDestruction(ctx context.Context, access daemonAccess, localHost, target, host string) (cliDestructionAnalysis, viewMachine, error) {
+	return analyzeDaemonDestructionWithOptions(ctx, access, localHost, target, host, false)
+}
+
+func analyzeDaemonDestructionWithOptions(ctx context.Context, access daemonAccess, localHost, target, host string, skipProbe bool) (cliDestructionAnalysis, viewMachine, error) {
 	bare := target
 	if _, after, ok := strings.Cut(target, "/"); ok {
 		bare = after
@@ -721,6 +749,14 @@ func analyzeDaemonDestruction(ctx context.Context, access daemonAccess, localHos
 		analysis.Issues = append(analysis.Issues, cliSafetyIssue{
 			Kind:   "not-running",
 			Detail: "machine must be running to inspect its repositories; start it or use --force",
+		})
+		analysis.Safe = false
+		return analysis, row, nil
+	}
+	if skipProbe {
+		analysis.Issues = append(analysis.Issues, cliSafetyIssue{
+			Kind:   "probe-skipped",
+			Detail: "guest workspace probe skipped because --force --yes was specified",
 		})
 		analysis.Safe = false
 		return analysis, row, nil
