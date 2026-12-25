@@ -1043,6 +1043,68 @@ func TestMachineDestroyForceYesSkipsGuestProbeButProtectsSnapshots(t *testing.T)
 			t.Fatalf("expected 0 delete calls for --dry-run, got %d", f.deleteCalls)
 		}
 	})
+
+	t.Run("force without yes still runs guest probe", func(t *testing.T) {
+		guestHome := t.TempDir()
+		f := startExecFakeDaemon(t)
+		execCalls := 0
+		delegate := runGuestProbeAgainstHome(t, guestHome, "")
+		f.execHandler = func(args map[string]any) (int, string, string, *contract.ErrorDetail) {
+			execCalls++
+			return delegate(args)
+		}
+
+		_, _, err := f.run("", "--non-interactive", "machine", "destroy", "int-9054", "--force")
+		if errorCode(err) != "SW_MACHINE_CONFIRMATION_REQUIRED" {
+			t.Fatalf("expected SW_MACHINE_CONFIRMATION_REQUIRED without --yes, got err=%v", err)
+		}
+		if execCalls != 1 {
+			t.Fatalf("expected 1 guest probe exec call without --yes, got %d", execCalls)
+		}
+		if f.deleteCalls != 0 {
+			t.Fatalf("expected 0 delete calls without --yes, got %d", f.deleteCalls)
+		}
+	})
+
+	t.Run("force plan and apply-plan still run guest probe", func(t *testing.T) {
+		guestHome := t.TempDir()
+		f := startExecFakeDaemon(t)
+		execCalls := 0
+		delegate := runGuestProbeAgainstHome(t, guestHome, "")
+		f.execHandler = func(args map[string]any) (int, string, string, *contract.ErrorDetail) {
+			execCalls++
+			return delegate(args)
+		}
+
+		planOut, _, err := f.run("", "-o", "json", "machine", "destroy", "int-9054", "--force", "--yes", "--plan")
+		if err != nil {
+			t.Fatalf("destroy --force --yes --plan failed: %v\nout=%s", err, planOut)
+		}
+		if execCalls != 1 {
+			t.Fatalf("expected 1 guest probe exec call for --plan, got %d", execCalls)
+		}
+		if f.deleteCalls != 0 {
+			t.Fatalf("expected 0 delete calls for --plan, got %d", f.deleteCalls)
+		}
+
+		var plan struct {
+			PlanHash string `json:"plan_hash"`
+		}
+		if err := json.Unmarshal([]byte(planOut), &plan); err != nil || plan.PlanHash == "" {
+			t.Fatalf("expected plan_hash in JSON output, err=%v out=%s", err, planOut)
+		}
+
+		_, _, err = f.run("", "machine", "destroy", "int-9054", "--force", "--yes", "--apply-plan", plan.PlanHash)
+		if err != nil {
+			t.Fatalf("destroy --force --yes --apply-plan failed: %v", err)
+		}
+		if execCalls != 2 {
+			t.Fatalf("expected 2nd guest probe exec call for --apply-plan, got %d", execCalls)
+		}
+		if f.deleteCalls != 1 {
+			t.Fatalf("expected 1 delete call for --apply-plan, got %d", f.deleteCalls)
+		}
+	})
 }
 
 func TestGuestDestroyProbeHandlesReadOnlyTMPDIR(t *testing.T) {

@@ -71,7 +71,17 @@ for cand_tmp in "${TMPDIR:-}" /tmp /dev/shm; do
   cand_tmp="${cand_tmp%/}"
   [ -n "$cand_tmp" ] || cand_tmp="/"
   if [ -d "$cand_tmp" ] && probe_tmp_root=$(mktemp -d "${cand_tmp%/}/sw-destroy-probe.XXXXXX" 2>/dev/null); then
-    break
+    if mkdir -p "$probe_tmp_root/res" 2>/dev/null &&
+      : > "$probe_tmp_root/candidates" 2>/dev/null &&
+      : > "$probe_tmp_root/scan_roots" 2>/dev/null &&
+      : > "$probe_tmp_root/repos" 2>/dev/null &&
+      : > "$probe_tmp_root/roots" 2>/dev/null &&
+      : > "$probe_tmp_root/seen_repos" 2>/dev/null &&
+      : > "$probe_tmp_root/raw" 2>/dev/null &&
+      : > "$probe_tmp_root/err" 2>/dev/null; then
+      break
+    fi
+    rm -rf "$probe_tmp_root" 2>/dev/null || true
   fi
   probe_tmp_root=""
 done
@@ -89,14 +99,6 @@ tmp_seen_repos="$probe_tmp_root/seen_repos"
 tmp_raw="$probe_tmp_root/raw"
 tmp_err="$probe_tmp_root/err"
 tmp_res_dir="$probe_tmp_root/res"
-mkdir -p "$tmp_res_dir"
-: > "$tmp_candidates"
-: > "$tmp_scan_roots"
-: > "$tmp_repos"
-: > "$tmp_roots"
-: > "$tmp_seen_repos"
-: > "$tmp_raw"
-: > "$tmp_err"
 
 default_root="$1"
 shift
