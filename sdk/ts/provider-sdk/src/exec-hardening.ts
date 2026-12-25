@@ -358,6 +358,11 @@ export interface GuestExecOptions {
   signal?: AbortSignal;
   /** Transport timeout hint; set only by {@link waitForExecReady} to bound a probe. */
   httpTimeoutMs?: number;
+  /**
+   * Text for the command's standard input, sent beside the command and not inside it. Set only
+   * by {@link stageStdinVerified} under `chunksOnStdin`, for providers whose exec call takes it.
+   */
+  stdin?: string;
 }
 
 /**
@@ -671,6 +676,12 @@ export interface StageStdinVerifiedOptions {
   chunkBytes?: number;
   /** Chunk uploads in flight at once. Keep at or below the per-sandbox exec bound. */
   concurrency?: number;
+  /**
+   * Sends each chunk as the upload command's standard input ({@link GuestExecOptions.stdin})
+   * instead of as text inside the command. A command is one guest argument, which Linux caps at
+   * 128 KiB, so this is what lets a chunk be megabytes. The `exec` given must honour `stdin`.
+   */
+  chunksOnStdin?: boolean;
   /** Fixes the path nonce; for tests. */
   nonce?: string;
   /** Absolute guest directory to stage under. Default `/tmp`. */
@@ -737,11 +748,11 @@ export async function stageStdinVerified(options: StageStdinVerifiedOptions): Pr
         const cur = next++;
         if (cur >= chunks.length) return;
         const item = chunks[cur]!;
-        const res = await exec(`printf '%s' '${item.b64}' | base64 -d > ${shellQuote(item.partPath)}`, {
-          tag: `stdin-${item.part}`,
-          timeoutSeconds: 60,
-          signal,
-        });
+        const decode = `base64 -d > ${shellQuote(item.partPath)}`;
+        const upload = { tag: `stdin-${item.part}`, timeoutSeconds: 60, signal };
+        const res = options.chunksOnStdin
+          ? await exec(decode, { ...upload, stdin: item.b64 })
+          : await exec(`printf '%s' '${item.b64}' | ${decode}`, upload);
         if (res.kind === "not_running") {
           notRunning = res;
           return;

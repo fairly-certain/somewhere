@@ -673,6 +673,32 @@ describe("verified stdin staging", () => {
     expect(existsSync(staged.remotePath)).toBe(false);
   });
 
+  test("chunksOnStdin sends each chunk beside the command, so a chunk can pass Linux's 128 KiB argument limit", async () => {
+    const tmpDir = scratchDir();
+    const stdin = randomBytes(700_001);
+    const uploads: Array<{ command: string; stdin: string }> = [];
+    const exec: GuestExec = async (command, options) => {
+      if (options.stdin !== undefined) uploads.push({ command, stdin: options.stdin });
+      const proc = Bun.spawnSync(["sh", "-c", command], { stdin: Buffer.from(options.stdin ?? "") });
+      return { kind: "ran", exitCode: proc.exitCode, stdout: proc.stdout.toString(), stderr: proc.stderr.toString() };
+    };
+    const staged = await stageStdinVerified({
+      exec,
+      stdin,
+      instanceId: "inst",
+      key: "k1",
+      resource: "m1",
+      label: "forge-test",
+      chunkBytes: 300 * 1024,
+      chunksOnStdin: true,
+      tmpDir,
+    });
+    if (staged.kind !== "staged") throw new Error("expected staged");
+    expect(readFileSync(staged.remotePath).equals(stdin)).toBe(true);
+    expect(uploads.map((u) => Buffer.from(u.stdin, "base64").byteLength).sort()).toEqual([307_200, 307_200, 85_601]);
+    expect(uploads.every((u) => u.command.length < 200)).toBe(true);
+  });
+
   test("a corrupted chunk is refused with SW_PROVIDER_FAILED and every staged file is removed", async () => {
     const tmpDir = scratchDir();
     const calls: ExecCall[] = [];
