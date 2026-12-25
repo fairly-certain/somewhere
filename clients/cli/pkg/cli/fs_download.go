@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
@@ -282,7 +283,9 @@ func downloadVerifiedFileViaDaemonExec(
 		`size=$(wc -c < "$target" | tr -d '[:space:]'); ` +
 		`mode=$(stat -c '%a' "$target" 2>/dev/null || stat -f '%Lp' "$target" 2>/dev/null || echo 0644); ` +
 		`tmp="$target"; ` + guestSHA256Snippet + `; ` +
-		`if [ "$size" -le ` + strconv.FormatInt(chunkSize, 10) + ` ]; then printf 'INLINE %s %s %s\n' "$size" "$got_sha" "$mode"; base64 < "$target"; ` +
+		`if [ "$size" -le ` + strconv.FormatInt(chunkSize, 10) + ` ]; then ` +
+		`if [ "$size" -gt 65536 ] && command -v gzip >/dev/null 2>&1; then printf 'INLINE_GZ %s %s %s\n' "$size" "$got_sha" "$mode"; gzip -1 -c < "$target" | base64; ` +
+		`else printf 'INLINE %s %s %s\n' "$size" "$got_sha" "$mode"; base64 < "$target"; fi; ` +
 		`else printf 'CHUNKED %s %s %s\n' "$size" "$got_sha" "$mode"; fi`
 
 	releaseProbe, waitErr := access.takeTransfer(ctx)
@@ -343,8 +346,10 @@ func downloadVerifiedFileViaDaemonExec(
 		return verifiedDownloadResult{}, clierror.New("SW_CP_DOWNLOAD_FAILED", "unexpected guest response while downloading file")
 	}
 
-	// Fast path 1: structured `INLINE <size> <sha256> [mode]\n<base64>`
-	if strings.HasPrefix(headerLine, "INLINE ") {
+	// Fast path 1: structured `INLINE <size> <sha256> [mode]\n<base64>` or
+	// `INLINE_GZ <size> <sha256> [mode]\n<base64(gzip)>`.
+	if strings.HasPrefix(headerLine, "INLINE ") || strings.HasPrefix(headerLine, "INLINE_GZ ") {
+		compressed := strings.HasPrefix(headerLine, "INLINE_GZ ")
 		fields := strings.Fields(headerLine)
 		if len(fields) < 3 || len(fields) > 4 {
 			return verifiedDownloadResult{}, clierror.New("SW_CP_DOWNLOAD_FAILED", "malformed inline download header from guest")
@@ -356,6 +361,9 @@ func downloadVerifiedFileViaDaemonExec(
 			return verifiedDownloadResult{}, clierror.New("SW_CP_DOWNLOAD_FAILED", "invalid inline download metadata from guest")
 		}
 		decoded, decErr := io.ReadAll(base64.NewDecoder(base64.StdEncoding, strings.NewReader(remainder)))
+		if compressed && decErr == nil {
+			decoded, decErr = gunzipInlinePayload(decoded, wantSize)
+		}
 		if res.Truncated && (decErr != nil || int64(len(decoded)) < wantSize) && wantSize > minChunk {
 			// The provider kept only the start of the answer. The header came through, so read
 			// the file in ranges small enough for it.
@@ -454,6 +462,22 @@ func downloadVerifiedFileViaDaemonExec(
 	}
 	dlRes.Mode = srcMode
 	return dlRes, nil
+}
+
+func gunzipInlinePayload(compressed []byte, wantSize int64) ([]byte, error) {
+	zr, err := gzip.NewReader(bytes.NewReader(compressed))
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = zr.Close() }()
+	raw, err := io.ReadAll(io.LimitReader(zr, wantSize+1))
+	if err != nil {
+		return nil, err
+	}
+	if err := zr.Close(); err != nil {
+		return nil, err
+	}
+	return raw, nil
 }
 
 func downloadChunkedRanges(

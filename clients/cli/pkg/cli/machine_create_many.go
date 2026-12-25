@@ -190,7 +190,7 @@ func (c *machineCreator) create(ctx context.Context, target, key string) created
 			}
 			return machine
 		}
-		if _, limited := readStartLimit(err, startLimitTime.now()); limited && !fresh {
+		if limit, limited := readStartLimit(err, startLimitTime.now()); limited && !limit.long && !fresh {
 			// An earlier run of this command already made this try.
 			continue
 		}

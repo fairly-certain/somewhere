@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/capability"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/clierror"
 	"github.com/spf13/cobra"
 )
@@ -145,30 +146,40 @@ func newMachineCP(options *globalOptions, daemon daemonPaths) *cobra.Command {
 				if err := enforceMachineCPNetworkScope(networkScope, localHost, row); err != nil {
 					return err
 				}
-				targetName := qualifiedMachineTarget(row)
-				upRes, err := pushFileFromDiskViaDaemonExec(cmd.Context(), access, localHost, targetName, srcPath, dstPath, mode, timeoutSeconds)
-				if err != nil {
-					return err
+				var res machineCPResult
+				handled := false
+				if !resume {
+					res, handled, err = tryNativeMachineTransfer(cmd, options, access, localHost, row, "upload", srcPath, dstPath, mode, true, networkScope)
+					if err != nil {
+						return err
+					}
 				}
-				res := machineCPResult{
-					Machine:     row.Machine,
-					Instance:    row.ProviderInstance,
-					Direction:   "upload",
-					Source:      srcPath,
-					Destination: dstPath,
-					Bytes:       int64(upRes.Bytes),
-					Chunks:      upRes.Chunks,
-					Route:       "exec-ranges",
-					SHA256:      upRes.SHA256,
-				}
-				if upRes.Chunks <= 1 {
-					res.Route = "exec-inline"
+				if !handled {
+					targetName := qualifiedMachineTarget(row)
+					upRes, upErr := pushFileFromDiskViaDaemonExec(cmd.Context(), access, localHost, targetName, srcPath, dstPath, mode, timeoutSeconds)
+					if upErr != nil {
+						return upErr
+					}
+					res = machineCPResult{
+						Machine:     row.Machine,
+						Instance:    row.ProviderInstance,
+						Direction:   "upload",
+						Source:      srcPath,
+						Destination: dstPath,
+						Bytes:       int64(upRes.Bytes),
+						Chunks:      upRes.Chunks,
+						Route:       "exec-ranges",
+						SHA256:      upRes.SHA256,
+					}
+					if upRes.Chunks <= 1 {
+						res.Route = "exec-inline"
+					}
 				}
 				if structured(options.format) {
 					return encodeOutput(cmd.OutOrStdout(), options.format, res)
 				}
 				_, err = fmt.Fprintf(cmd.OutOrStdout(), "uploaded %s -> %s:%s (%d bytes, sha256:%s)\n",
-					srcPath, cmpOr(row.ProviderInstance, row.Fleet.Provider)+"/"+row.Fleet.Name, dstPath, res.Bytes, res.SHA256[:12])
+					srcPath, cmpOr(row.ProviderInstance, row.Fleet.Provider)+"/"+row.Fleet.Name, dstPath, res.Bytes, res.SHA256[:min(12, len(res.SHA256))])
 				return err
 			}
 
@@ -183,35 +194,45 @@ func newMachineCP(options *globalOptions, daemon daemonPaths) *cobra.Command {
 			if err := enforceMachineCPNetworkScope(networkScope, localHost, row); err != nil {
 				return err
 			}
-			targetName := qualifiedMachineTarget(row)
 			localDst := dstPath
 			if info, statErr := os.Stat(localDst); statErr == nil && info.IsDir() {
 				localDst = filepath.Join(localDst, filepath.Base(srcPath))
 			}
-			dlRes, err := downloadVerifiedFileViaDaemonExec(cmd.Context(), access, verifiedDownloadRequest{
-				Machine:            targetName,
-				LocalHost:          localHost,
-				RemotePath:         srcPath,
-				LocalPath:          localDst,
-				ExpandRelativeHome: true,
-				Resume:             resume,
-				TimeoutSeconds:     resolveMachineCPTimeout(timeoutSeconds),
-				Arg0:               "forge-cp",
-			})
-			if err != nil {
-				return err
+			var res machineCPResult
+			handled := false
+			if !resume {
+				res, handled, err = tryNativeMachineTransfer(cmd, options, access, localHost, row, "download", localDst, srcPath, 0, false, networkScope)
+				if err != nil {
+					return err
+				}
 			}
-			res := machineCPResult{
-				Machine:      row.Machine,
-				Instance:     row.ProviderInstance,
-				Direction:    "download",
-				Source:       srcPath,
-				Destination:  localDst,
-				Bytes:        dlRes.Bytes,
-				ResumedBytes: dlRes.ResumedBytes,
-				Chunks:       dlRes.Chunks,
-				Route:        dlRes.Route,
-				SHA256:       dlRes.SHA256,
+			if !handled {
+				targetName := qualifiedMachineTarget(row)
+				dlRes, dlErr := downloadVerifiedFileViaDaemonExec(cmd.Context(), access, verifiedDownloadRequest{
+					Machine:            targetName,
+					LocalHost:          localHost,
+					RemotePath:         srcPath,
+					LocalPath:          localDst,
+					ExpandRelativeHome: true,
+					Resume:             resume,
+					TimeoutSeconds:     resolveMachineCPTimeout(timeoutSeconds),
+					Arg0:               "forge-cp",
+				})
+				if dlErr != nil {
+					return dlErr
+				}
+				res = machineCPResult{
+					Machine:      row.Machine,
+					Instance:     row.ProviderInstance,
+					Direction:    "download",
+					Source:       srcPath,
+					Destination:  localDst,
+					Bytes:        dlRes.Bytes,
+					ResumedBytes: dlRes.ResumedBytes,
+					Chunks:       dlRes.Chunks,
+					Route:        dlRes.Route,
+					SHA256:       dlRes.SHA256,
+				}
 			}
 			if structured(options.format) {
 				return encodeOutput(cmd.OutOrStdout(), options.format, res)
@@ -224,7 +245,7 @@ func newMachineCP(options *globalOptions, daemon daemonPaths) *cobra.Command {
 				}
 			}
 			_, err = fmt.Fprintf(cmd.OutOrStdout(), "downloaded %s:%s -> %s (%d bytes%s, sha256:%s)\n",
-				cmpOr(row.ProviderInstance, row.Fleet.Provider)+"/"+row.Fleet.Name, srcPath, localDst, res.Bytes, extra, res.SHA256[:12])
+				cmpOr(row.ProviderInstance, row.Fleet.Provider)+"/"+row.Fleet.Name, srcPath, localDst, res.Bytes, extra, res.SHA256[:min(12, len(res.SHA256))])
 			return err
 		},
 	}
@@ -306,4 +327,140 @@ func pullFileViaDaemonExec(ctx context.Context, access daemonAccess, localHost, 
 		return 0, "", err
 	}
 	return res.Bytes, res.SHA256, nil
+}
+
+func resolveNativeTransferLocalPath(raw string) (string, bool) {
+	if strings.TrimSpace(raw) == "" || strings.ContainsRune(raw, 0) {
+		return "", false
+	}
+	abs, err := filepath.Abs(raw)
+	if err != nil || !filepath.IsAbs(abs) {
+		return "", false
+	}
+	for _, seg := range strings.Split(filepath.ToSlash(abs), "/") {
+		if seg == ".." {
+			return "", false
+		}
+	}
+	return abs, true
+}
+
+func isNativeTransferFallbackError(err error) bool {
+	if err == nil {
+		return false
+	}
+	switch cliErrorCode(err) {
+	case "SW_CAPABILITY_UNKNOWN", "SW_TRANSFER_UNSUPPORTED", "SW_TRANSFER_PATH_UNSAFE":
+		return true
+	}
+	return false
+}
+
+func decodeTransferPlanRoute(res *map[string]any) string {
+	if res == nil || len(*res) == 0 {
+		return ""
+	}
+	if route, ok := (*res)["route_kind"].(string); ok && strings.TrimSpace(route) != "" {
+		return strings.TrimSpace(route)
+	}
+	if route, ok := (*res)["route"].(string); ok && strings.TrimSpace(route) != "" {
+		return strings.TrimSpace(route)
+	}
+	if nested, ok := (*res)["machine"].(map[string]any); ok {
+		if route, ok := nested["route_kind"].(string); ok && strings.TrimSpace(route) != "" {
+			return strings.TrimSpace(route)
+		}
+	}
+	return ""
+}
+
+// tryNativeMachineTransfer routes local-host upload/download transfers through
+// machine.transfer.plan.v1 and machine.transfer.v1 when the provider advertises
+// a native Tier A/B route (local_binary or broker_stream). It returns handled=false
+// for bounded_exec or capability/path fallbacks so exec transfer takes over cleanly.
+func tryNativeMachineTransfer(
+	cmd *cobra.Command,
+	options *globalOptions,
+	access daemonAccess,
+	localHost string,
+	row viewMachine,
+	direction string,
+	localPath string,
+	remotePath string,
+	mode os.FileMode,
+	includeMode bool,
+	networkScope string,
+) (machineCPResult, bool, error) {
+	if requiredScopeForMachine(localHost, row) == transferScopeApprovedNetwork {
+		return machineCPResult{}, false, nil
+	}
+	if strings.HasPrefix(strings.TrimSpace(remotePath), "~") {
+		return machineCPResult{}, false, nil
+	}
+	absLocalPath, ok := resolveNativeTransferLocalPath(localPath)
+	if !ok {
+		return machineCPResult{}, false, nil
+	}
+	targetName := qualifiedMachineTarget(row)
+	planArgs := map[string]any{
+		"machine":       targetName,
+		"direction":     direction,
+		"remote_path":   remotePath,
+		"network_scope": networkScope,
+	}
+	if inst := strings.TrimSpace(row.ProviderInstance); inst != "" {
+		planArgs["instance"] = inst
+	}
+	planOp, err := submitAndFollowUp(cmd, options, access, capability.MachineTransferPlanV1, "", false, planArgs)
+	if err != nil {
+		if isNativeTransferFallbackError(err) {
+			return machineCPResult{}, false, nil
+		}
+		return machineCPResult{}, false, err
+	}
+	route := decodeTransferPlanRoute(planOp.Result)
+	if route != "local_binary" && route != "broker_stream" {
+		return machineCPResult{}, false, nil
+	}
+
+	txArgs := map[string]any{
+		"machine":       targetName,
+		"direction":     direction,
+		"local_path":    absLocalPath,
+		"remote_path":   remotePath,
+		"network_scope": networkScope,
+	}
+	if inst := strings.TrimSpace(row.ProviderInstance); inst != "" {
+		txArgs["instance"] = inst
+	}
+	if includeMode {
+		txArgs["mode"] = uint32(mode.Perm())
+	}
+	txOp, err := submitAndFollowUp(cmd, options, access, capability.MachineTransferV1, "", false, txArgs)
+	if err != nil {
+		if isNativeTransferFallbackError(err) {
+			return machineCPResult{}, false, nil
+		}
+		return machineCPResult{}, false, err
+	}
+	tr, ok := decodeTransferRowFromResult(txOp.Result)
+	if !ok {
+		return machineCPResult{}, false, clierror.New("SW_TRANSFER_FAILED", "swd returned an unreadable machine.transfer.v1 result")
+	}
+	src := localPath
+	dst := remotePath
+	if direction == "download" {
+		src = remotePath
+		dst = localPath
+	}
+	return machineCPResult{
+		Machine:     row.Machine,
+		Instance:    row.ProviderInstance,
+		Direction:   direction,
+		Source:      src,
+		Destination: dst,
+		Bytes:       int64(tr.SizeBytes),
+		Route:       cmpOr(tr.RouteKind, route),
+		SHA256:      tr.SHA256,
+	}, true, nil
 }

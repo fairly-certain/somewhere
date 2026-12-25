@@ -298,7 +298,7 @@ func runLifecycle(cmd *cobra.Command, options *globalOptions, daemon daemonPaths
 			break
 		}
 		if operation == machineOpCreate {
-			if _, limited := readStartLimit(err, startLimitTime.now()); limited && !fresh {
+			if limit, limited := readStartLimit(err, startLimitTime.now()); limited && !limit.long && !fresh {
 				// An earlier run of this command already made this try.
 				continue
 			}

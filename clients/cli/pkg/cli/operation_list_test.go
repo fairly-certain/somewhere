@@ -87,3 +87,27 @@ func TestOperationStartedReadsTheTimeInTheID(t *testing.T) {
 		t.Fatal("no ID, no time")
 	}
 }
+
+func TestClippedHandlesSmallLimits(t *testing.T) {
+	cases := []struct {
+		text  string
+		limit int
+		want  string
+	}{
+		{"abcdef", -1, ""},
+		{"abcdef", 0, ""},
+		{"abcdef", 1, "a"},
+		{"abcdef", 2, "ab"},
+		{"abcdef", 3, "..."},
+		{"abcdef", 5, "ab..."},
+		{"abc", 3, "abc"},
+		{"abcdef", 10, "abcdef"},
+		{"αβγδε", 2, "αβ"},
+		{"αβγδε", 4, "α..."},
+	}
+	for _, tc := range cases {
+		if got := clipped(tc.text, tc.limit); got != tc.want {
+			t.Errorf("clipped(%q, %d) = %q, want %q", tc.text, tc.limit, got, tc.want)
+		}
+	}
+}

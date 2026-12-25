@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"sync"
 	"syscall"
 	"time"
 
@@ -56,12 +57,17 @@ type stdinRead struct {
 // was never delivered, so the caller must not report success.
 type unclaimedStdin struct {
 	first chan stdinRead
+	stop  func()
+	done  chan struct{}
 }
 
 // arrived reports whether any input turned up since the command started.
 func (u *unclaimedStdin) arrived() bool {
 	if u == nil {
 		return false
+	}
+	if u.stop != nil {
+		defer u.stop()
 	}
 	select {
 	case got := <-u.first:
@@ -99,8 +105,10 @@ func readExecStdin(ctx context.Context, stdin io.Reader, mode string, waiting fu
 	}
 	// The reads run apart from this function, so that Ctrl-C ends a wait on an idle input.
 	first, whole := make(chan stdinRead, 1), make(chan stdinRead, 1)
-	more := make(chan struct{})
+	more, stop, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	stopOnce := sync.OnceFunc(func() { close(stop) })
 	go func() {
+		defer close(done)
 		buf := make([]byte, 32<<10)
 		var n int
 		var err error
@@ -110,6 +118,8 @@ func readExecStdin(ctx context.Context, stdin io.Reader, mode string, waiting fu
 		first <- stdinRead{data: buf[:n], err: err}
 		select {
 		case <-more:
+		case <-stop:
+			return
 		case <-ctx.Done():
 			return
 		}
@@ -134,10 +144,11 @@ func readExecStdin(ctx context.Context, stdin io.Reader, mode string, waiting fu
 		case <-first:
 			arrived = true
 		case <-ctx.Done():
+			stopOnce()
 			return nil, nil, cancelled()
 		case <-grace:
 			if socket {
-				return nil, &unclaimedStdin{first: first}, nil
+				return nil, &unclaimedStdin{first: first, stop: stopOnce, done: done}, nil
 			}
 			grace = nil
 			waiting()

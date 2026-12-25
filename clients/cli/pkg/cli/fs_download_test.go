@@ -350,7 +350,7 @@ func TestMachineCPDownloadShrinksChunksForAProviderThatTruncatesOutput(t *testin
 	const outputCap = 1 << 20
 	for name, size := range map[string]int{"one-exec.bin": 1_500_000, "ranges.bin": 5_000_000} {
 		t.Run(name, func(t *testing.T) {
-			data := makeDeterministicBytes(size)
+			data := makeIncompressiblePayload(size)
 			if err := os.WriteFile(filepath.Join(guestHome, name), data, 0o600); err != nil {
 				t.Fatal(err)
 			}
@@ -754,4 +754,94 @@ func TestMachineCPDownloadHardeningRegressions(t *testing.T) {
 	if got, _ := os.ReadFile(nonDivDst); !bytes.Equal(got, nonDivData) {
 		t.Fatalf("non-divisible download bytes mismatch")
 	}
+}
+
+func TestMachineCPDownloadInlineGzipAndTruncatedFallback(t *testing.T) {
+	if _, err := exec.LookPath("gzip"); err != nil {
+		t.Skip("gzip not available in test environment")
+	}
+	guestHome := t.TempDir()
+	localDir := t.TempDir()
+	// 256 KiB of repetitive text (>64 KiB threshold) compresses dramatically under gzip -1.
+	payload := []byte(strings.Repeat(`{"event":"transfer","status":"ok","msg":"compressible inline download payload"}`+"\n", 3200))
+	wantSHA := sha256HexBytes(payload)
+	if err := os.WriteFile(filepath.Join(guestHome, "logs.jsonl"), payload, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("compressible file uses INLINE_GZ and verifies raw digest", func(t *testing.T) {
+		f := startExecFakeDaemon(t)
+		var sawInlineGZ bool
+		var wireLen int
+		f.execHandler = func(args map[string]any) (int, string, string, *contract.ErrorDetail) {
+			code, stdout, stderr, failed := runGuestShellLocally(t, guestHome, args)
+			if strings.HasPrefix(stdout, "INLINE_GZ ") {
+				sawInlineGZ = true
+				wireLen = len(stdout)
+			}
+			return code, stdout, stderr, failed
+		}
+		dst := filepath.Join(localDir, "logs.jsonl")
+		out, _, err := f.run("", "machine", "cp", "9054:logs.jsonl", dst, "-o", "json")
+		if err != nil {
+			t.Fatalf("INLINE_GZ download failed: %v", err)
+		}
+		if !sawInlineGZ {
+			t.Fatal("expected probe script to emit INLINE_GZ for compressible >64 KiB file")
+		}
+		if wireLen >= base64.StdEncoding.EncodedLen(len(payload))/2 {
+			t.Fatalf("expected INLINE_GZ wire output (%d) to be much smaller than raw base64 (%d)", wireLen, base64.StdEncoding.EncodedLen(len(payload)))
+		}
+		var res machineCPResult
+		if err := json.Unmarshal([]byte(out), &res); err != nil {
+			t.Fatalf("decode json: %v (%s)", err, out)
+		}
+		if res.Chunks != 1 || res.Route != "exec-inline" || res.Bytes != int64(len(payload)) || res.SHA256 != wantSHA {
+			t.Fatalf("unexpected INLINE_GZ result: %+v", res)
+		}
+		if got, err := os.ReadFile(dst); err != nil || !bytes.Equal(got, payload) {
+			t.Fatalf("decompressed bytes mismatch: err=%v len=%d", err, len(got))
+		}
+	})
+
+	t.Run("truncated INLINE_GZ falls back cleanly to chunked ranges", func(t *testing.T) {
+		origChunk := fsReadChunkBytes
+		origMin := fsReadMinChunkBytes
+		fsReadChunkBytes = 512 * 1024
+		fsReadMinChunkBytes = 32 * 1024
+		t.Cleanup(func() {
+			fsReadChunkBytes = origChunk
+			fsReadMinChunkBytes = origMin
+		})
+		f := startExecFakeDaemon(t)
+		var truncatedProbe bool
+		f.execHandler = func(args map[string]any) (int, string, string, *contract.ErrorDetail) {
+			code, stdout, stderr, failed := runGuestShellLocally(t, guestHome, args)
+			f.execTruncated = false
+			if hdr, rem, ok := strings.Cut(stdout, "\n"); ok && strings.HasPrefix(hdr, "INLINE_GZ ") && len(rem) > 64 {
+				truncatedProbe = true
+				f.execTruncated = true
+				stdout = hdr + "\n" + rem[:64]
+			}
+			return code, stdout, stderr, failed
+		}
+		dst := filepath.Join(localDir, "logs-trunc.jsonl")
+		out, _, err := f.run("", "machine", "cp", "9054:logs.jsonl", dst, "-o", "json")
+		if err != nil {
+			t.Fatalf("truncated INLINE_GZ fallback failed: %v", err)
+		}
+		if !truncatedProbe {
+			t.Fatal("expected INLINE_GZ response to be truncated")
+		}
+		var res machineCPResult
+		if err := json.Unmarshal([]byte(out), &res); err != nil {
+			t.Fatalf("decode json: %v (%s)", err, out)
+		}
+		if res.Route != "exec-ranges" || res.Bytes != int64(len(payload)) || res.SHA256 != wantSHA {
+			t.Fatalf("unexpected fallback result: %+v", res)
+		}
+		if got, err := os.ReadFile(dst); err != nil || !bytes.Equal(got, payload) {
+			t.Fatalf("fallback bytes mismatch: err=%v len=%d", err, len(got))
+		}
+	})
 }

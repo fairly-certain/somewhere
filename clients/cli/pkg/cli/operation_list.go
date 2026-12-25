@@ -144,9 +144,15 @@ func renderOperationList(w io.Writer, view observedView, states []string, limit 
 
 // clipped is text cut to limit characters, saying so.
 func clipped(text string, limit int) string {
+	if limit <= 0 {
+		return ""
+	}
 	runes := []rune(text)
 	if len(runes) <= limit {
 		return text
+	}
+	if limit < 3 {
+		return string(runes[:limit])
 	}
 	return string(runes[:limit-3]) + "..."
 }

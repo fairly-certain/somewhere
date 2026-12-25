@@ -398,7 +398,12 @@ func runUploadExec(ctx, stop context.Context, access daemonAccess, resend bool, 
 				return res, cmpErr(err, stop.Err())
 			}
 		}
+		release, waitErr := access.takeTransfer(stop)
+		if waitErr != nil {
+			return res, cmpErr(err, waitErr)
+		}
 		res, err = runDaemonExec(ctx, access, build())
+		release()
 		if err == nil && (!resend || res.Status != guestUploadMismatchExitCode) {
 			return res, nil
 		}
@@ -443,11 +448,6 @@ func withUploadStdin(request daemonExecRequest, req verifiedUploadRequest, encod
 
 // uploadInOneExec sends src, decodes and checks it in one guest call.
 func uploadInOneExec(ctx context.Context, access daemonAccess, req verifiedUploadRequest, src uploadSource, _ int64) (verifiedUploadResult, error) {
-	release, err := access.takeTransfer(ctx)
-	if err != nil {
-		return verifiedUploadResult{}, err
-	}
-	defer release()
 	wireData := make([]byte, src.wireBytes)
 	if _, err := io.ReadFull(io.NewSectionReader(src.wire, 0, src.wireBytes), wireData); err != nil {
 		return verifiedUploadResult{}, clierror.New("SW_CP_SOURCE_UNREADABLE", "cannot read the source").WithCause(err)
@@ -570,11 +570,6 @@ func uploadInChunks(ctx context.Context, access daemonAccess, req verifiedUpload
 	defer cancelStage()
 
 	stageChunk := func(idx int) error {
-		release, err := access.takeTransfer(stageCtx)
-		if err != nil {
-			return err
-		}
-		defer release()
 		offset := int64(idx) * chunkSize
 		chunk := make([]byte, min(chunkSize, src.wireBytes-offset))
 		if n, err := src.wire.ReadAt(chunk, offset); n != len(chunk) {

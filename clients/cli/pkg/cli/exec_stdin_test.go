@@ -274,3 +274,38 @@ func TestExecRefusesAnUnknownOrConflictingStdinMode(t *testing.T) {
 		}
 	}
 }
+
+func TestExecUnclaimedStdinGoroutineExitsAfterArrived(t *testing.T) {
+	for _, sendLate := range []bool{true, false} {
+		name := "no late input"
+		if sendLate {
+			name = "late input"
+		}
+		t.Run(name, func(t *testing.T) {
+			fireExecStdinTimer(t)()
+			ours, theirs := stdinSocket(t)
+			data, unclaimed, err := readExecStdin(t.Context(), ours, execStdinAuto, func() {})
+			if err != nil || len(data) != 0 || unclaimed == nil {
+				t.Fatalf("data=%q unclaimed=%v err=%v", data, unclaimed, err)
+			}
+			if sendLate {
+				if _, err := theirs.WriteString("late"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			got := unclaimed.arrived()
+			if got != sendLate {
+				t.Fatalf("arrived()=%v, want %v", got, sendLate)
+			}
+			if !sendLate {
+				// Unblock stdin.Read so the goroutine can observe stop and exit.
+				_ = theirs.Close()
+			}
+			select {
+			case <-unclaimed.done:
+			case <-time.After(2 * time.Second):
+				t.Fatal("unclaimed stdin reader goroutine leaked after arrived()")
+			}
+		})
+	}
+}

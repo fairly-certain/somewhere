@@ -1332,3 +1332,65 @@ func TestNormalizeFSSyncGuestDir(t *testing.T) {
 		}
 	}
 }
+
+func TestFSSyncChunkedExtractRetriesBeyondOnceAndCleansLeftovers(t *testing.T) {
+	uploadRetries(t, 3)
+	archiveTmp := shrinkSyncChunks(t, 16*1024)
+	guestHome, guestTmp, src := t.TempDir(), t.TempDir(), t.TempDir()
+	largeSyncTree(t, src)
+	want := snapshotSyncTree(t, src)
+
+	f := runGuestShellFake(t, guestHome, []string{"TMPDIR=" + guestTmp}, nil)
+	guest := f.execHandler
+	var mu sync.Mutex
+	extractFails := 0
+	extractSucceeded := false
+	cleanupBeforeSuccess := false
+	f.execHandler = func(args map[string]any) (int, string, string, *contract.ErrorDetail) {
+		argv, _ := args["argv"].([]any)
+		if len(argv) >= 7 {
+			script, _ := argv[2].(string)
+			arg6, _ := argv[6].(string)
+			// Extract call passes $3 (argv[6]) = guestArchive path (not "-") and runs fsSyncGuestScript.
+			if strings.Contains(script, "sw_overlay()") && arg6 != "-" {
+				mu.Lock()
+				fail := extractFails < 2
+				if fail {
+					extractFails++
+				} else {
+					extractSucceeded = true
+				}
+				mu.Unlock()
+				if fail {
+					return 0, "", "", providerFault("SW_DAEMON_FAILED", "exec under op_01: outcome unknown (502 Bad Gateway)")
+				}
+			}
+			// Must not delete a failed extract's guestArchive before retrying.
+			if script == fsSyncCleanupScript() {
+				mu.Lock()
+				if !extractSucceeded {
+					cleanupBeforeSuccess = true
+				}
+				mu.Unlock()
+			}
+		}
+		return guest(args)
+	}
+
+	stdout, stderr, err := f.run("", "fs", "sync", "9054", src, "app", "-o", "json")
+	if err != nil {
+		t.Fatalf("chunked fs sync should survive 2 retryable extract failures: %v stderr=%q", err, stderr)
+	}
+	if extractFails != 2 {
+		t.Fatalf("expected 2 failed extract attempts before success, got %d", extractFails)
+	}
+	if cleanupBeforeSuccess {
+		t.Fatal("cleaned up guestArchive on retryable extract error before retrying")
+	}
+	var rec fsSyncRecord
+	if err := json.Unmarshal([]byte(stdout), &rec); err != nil {
+		t.Fatalf("invalid json: %v (%q)", err, stdout)
+	}
+	assertSyncTreesEqual(t, snapshotSyncTree(t, filepath.Join(guestHome, "app")), want)
+	assertNoSyncLeftovers(t, guestHome, guestTmp, archiveTmp)
+}

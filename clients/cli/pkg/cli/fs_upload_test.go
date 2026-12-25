@@ -1113,3 +1113,51 @@ func TestFSWriteStreamFlagAndChunkedUmask(t *testing.T) {
 		}
 	})
 }
+
+func TestRunUploadExecReleasesTransferSlotDuringBackoff(t *testing.T) {
+	origRetries, origDelay := fsReadMaxChunkRetries, fsReadRetryBaseDelay
+	fsReadMaxChunkRetries = 1
+	fsReadRetryBaseDelay = 60 * time.Millisecond
+	t.Cleanup(func() {
+		fsReadMaxChunkRetries = origRetries
+		fsReadRetryBaseDelay = origDelay
+	})
+
+	f := startExecFakeDaemon(t)
+	var attempts atomic.Int32
+	failedAt := make(chan struct{}, 1)
+	f.execHandler = func(args map[string]any) (int, string, string, *contract.ErrorDetail) {
+		if attempts.Add(1) == 1 {
+			failedAt <- struct{}{}
+			return 0, "", "", providerFault("SW_DAEMON_FAILED", "outcome unknown (502 Bad Gateway)")
+		}
+		return 0, "ok", "", nil
+	}
+
+	access := newDaemonAccess(f.socket, f.intents, os.Stderr)
+	access.transfers = make(chan struct{}, 1)
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := runUploadExec(t.Context(), t.Context(), access, false, func() daemonExecRequest {
+			return daemonExecRequest{Machine: "9054", Argv: []string{"true"}, TimeoutSeconds: 10}
+		})
+		done <- err
+	}()
+
+	<-failedAt
+	// Shortly after the first attempt returns, the single slot must be free during backoff sleep.
+	time.Sleep(10 * time.Millisecond)
+	select {
+	case access.transfers <- struct{}{}:
+		<-access.transfers
+	default:
+		t.Fatal("transfer semaphore slot remained held during retry backoff sleep")
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("runUploadExec failed: %v", err)
+	}
+	if got := attempts.Load(); got != 2 {
+		t.Fatalf("expected 2 attempts, got %d", got)
+	}
+}

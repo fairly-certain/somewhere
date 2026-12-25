@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -14,9 +15,13 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/capability"
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/config"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/contract"
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/kernel"
 )
 
 func TestParseRemotePath(t *testing.T) {
@@ -504,4 +509,360 @@ func TestMachineListAndFleetQualifyRemoteInstances(t *testing.T) {
 	if !strings.Contains(fleetOut.String(), "[boat-android] (this host)") || !strings.Contains(fleetOut.String(), "boat-android/signin-trial") {
 		t.Fatalf("expected [boat-android] section and qualified name in fleet output, got:\n%s", fleetOut.String())
 	}
+}
+
+func TestMachineCPNativeTransferBrokerStreamAndFallback(t *testing.T) {
+	type fakeResponse struct {
+		result  map[string]any
+		failErr *contract.ErrorDetail
+	}
+	startNativeDaemon := func(t *testing.T, advertiseTransfer bool, onPlan func(args map[string]any) fakeResponse, onTransfer func(args map[string]any) fakeResponse, onExec func(args map[string]any) fakeResponse) (socket, intents string, counts map[string]int, mu *sync.Mutex, lastTransferArgs *map[string]any) {
+		t.Helper()
+		dir, err := os.MkdirTemp("/tmp", "sw-cp-nat-")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(dir) })
+		socket = filepath.Join(dir, "sw-api.sock")
+		intents = filepath.Join(dir, "intents")
+		schemaDoc := map[string]any{
+			"$schema": "https://json-schema.org/draft/2020-12/schema",
+			"type":    "object",
+			"properties": map[string]any{
+				"machine":             map[string]any{"type": "string"},
+				"instance":            map[string]any{"type": "string"},
+				"direction":           map[string]any{"type": "string"},
+				"remote_path":         map[string]any{"type": "string"},
+				"local_path":          map[string]any{"type": "string"},
+				"mode":                map[string]any{"type": "integer"},
+				"network_scope":       map[string]any{"type": "string"},
+				"publish_mode":        map[string]any{"type": "string"},
+				"expected_size_bytes": map[string]any{"type": "integer"},
+				"argv":                map[string]any{"type": "array"},
+				"dir":                 map[string]any{"type": "string"},
+				"stdin":               map[string]any{"type": "string"},
+				"timeout_seconds":     map[string]any{"type": "integer"},
+				"stream":              map[string]any{"type": "boolean"},
+			},
+			"required": []any{"machine"},
+		}
+		digest, err := kernel.DigestOf(schemaDoc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		authority := "dmn_01JBQ8K3N2Z5X7Y9W1V385T7R9"
+		counts = map[string]int{}
+		mu = &sync.Mutex{}
+		last := map[string]any{}
+		lastTransferArgs = &last
+		ops := map[string]contract.Operation{}
+		keys := map[string]contract.Operation{}
+		nextID := 0
+
+		writeJSON := func(w http.ResponseWriter, status int, v any) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(status)
+			_ = json.NewEncoder(w).Encode(v)
+		}
+		mux := http.NewServeMux()
+		mux.HandleFunc("GET /v1/daemon", func(w http.ResponseWriter, _ *http.Request) {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"view": "daemon", "cursor": authority + ":1:1",
+				"arguments": map[string]string{"daemon": authority}, "rows": []any{},
+			})
+		})
+		mux.HandleFunc("GET /v1/views/machines", func(w http.ResponseWriter, _ *http.Request) {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"contract_version": 8, "view": "machines", "cursor": authority + ":1:1",
+				"coverage":  []any{},
+				"omissions": map[string]any{"rows": 0},
+				"rows": []map[string]any{{
+					"key":       "daytona/dev-1",
+					"freshness": "current",
+					"source":    "daytona",
+					"owner":     authority,
+					"current": map[string]any{
+						"host":              "",
+						"machine":           "daytona/dev-1",
+						"provider_instance": "daytona",
+						"observed":          "running",
+						"platform":          "linux-amd64",
+						"fleet": map[string]any{
+							"name":     "dev-1",
+							"provider": "daytona",
+							"state":    "running",
+						},
+					},
+				}},
+			})
+		})
+		mux.HandleFunc("GET /v1/views/registry", func(w http.ResponseWriter, _ *http.Request) {
+			caps := []string{capability.MachineExecV1}
+			if advertiseTransfer {
+				caps = append(caps, capability.MachineTransferPlanV1, capability.MachineTransferV1)
+			}
+			rows := make([]map[string]any, 0, len(caps))
+			for _, c := range caps {
+				rows = append(rows, map[string]any{"capability": c, "schema_in": string(digest), "schema_out": string(digest)})
+			}
+			writeJSON(w, http.StatusOK, map[string]any{
+				"contract_version": 8, "view": "registry", "cursor": authority + ":1:1",
+				"coverage": []any{}, "rows": rows, "omissions": map[string]any{"rows": 0},
+			})
+		})
+		mux.HandleFunc("GET /v1/views/{name}", func(w http.ResponseWriter, r *http.Request) {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"contract_version": 8, "view": r.PathValue("name"), "cursor": authority + ":1:1",
+				"coverage": []any{}, "rows": []any{}, "omissions": map[string]any{"rows": 0},
+			})
+		})
+		mux.HandleFunc("GET /v1/schemas/{digest}", func(w http.ResponseWriter, _ *http.Request) {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"contract_version": 8, "digest": string(digest),
+				"dialect": "https://json-schema.org/draft/2020-12/schema", "schema": schemaDoc,
+			})
+		})
+		mux.HandleFunc("POST /v1/intents", func(w http.ResponseWriter, r *http.Request) {
+			var intent contract.Intent
+			if err := json.NewDecoder(r.Body).Decode(&intent); err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+				return
+			}
+			mu.Lock()
+			nextID++
+			opID := fmt.Sprintf("op_01JBQ8K3N2Z5X7Y9W1V385T%03d", nextID)
+			counts[intent.Capability]++
+			var resp fakeResponse
+			switch intent.Capability {
+			case capability.MachineTransferPlanV1:
+				resp = onPlan(intent.Arguments)
+			case capability.MachineTransferV1:
+				cp := map[string]any{}
+				for k, v := range intent.Arguments {
+					cp[k] = v
+				}
+				*lastTransferArgs = cp
+				resp = onTransfer(intent.Arguments)
+			case capability.MachineExecV1:
+				resp = onExec(intent.Arguments)
+			}
+			state := contract.OperationStateSucceeded
+			result := resp.result
+			if resp.failErr != nil {
+				state = contract.OperationStateFailed
+				result = map[string]any{"error": resp.failErr}
+			}
+			op := contract.Operation{
+				ID:         opID,
+				Capability: intent.Capability,
+				Authority:  contract.Authority{Daemon: authority},
+				State:      state,
+				Result:     &result,
+			}
+			ops[opID] = op
+			keys[intent.Key] = op
+			mu.Unlock()
+			writeJSON(w, http.StatusAccepted, op)
+		})
+		mux.HandleFunc("GET /v1/intents/{key}", func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			op, ok := keys[r.PathValue("key")]
+			mu.Unlock()
+			if !ok {
+				writeJSON(w, http.StatusNotFound, map[string]any{"error": map[string]any{"code": "failed", "reason": "SW_INTENT_UNKNOWN", "message": "no Operation for key"}})
+				return
+			}
+			writeJSON(w, http.StatusOK, op)
+		})
+		mux.HandleFunc("GET /v1/operations/{id}", func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			op, ok := ops[r.PathValue("id")]
+			mu.Unlock()
+			if !ok {
+				writeJSON(w, http.StatusNotFound, map[string]any{"error": map[string]any{"code": "failed", "reason": "SW_OPERATION_UNKNOWN", "message": "unknown"}})
+				return
+			}
+			writeJSON(w, http.StatusOK, op)
+		})
+
+		ln, err := net.Listen("unix", socket)
+		if err != nil {
+			t.Fatal(err)
+		}
+		srv := &http.Server{Handler: mux}
+		go func() { _ = srv.Serve(ln) }()
+		t.Cleanup(func() { _ = srv.Close(); _ = ln.Close() })
+		return socket, intents, counts, mu, lastTransferArgs
+	}
+
+	runCP := func(t *testing.T, socket, intents string, args ...string) (string, error) {
+		t.Helper()
+		var out, errOut bytes.Buffer
+		root := NewRootCommand(Dependencies{
+			Out: &out, ErrOut: &errOut, DaemonSocket: socket, IntentDir: intents,
+			ResolveConfig: func(config.Options) (config.Resolved, error) {
+				return config.Resolved{}, nil
+			},
+		})
+		root.SetArgs(args)
+		err := root.Execute()
+		return out.String(), err
+	}
+
+	tmp := t.TempDir()
+	srcFile := filepath.Join(tmp, "payload.bin")
+	payload := []byte("native-broker-stream-payload")
+	if err := os.WriteFile(srcFile, payload, 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(srcFile, 0o640); err != nil {
+		t.Fatal(err)
+	}
+	payloadSHA := sha256HexBytes(payload)
+
+	t.Run("broker_stream uses machine.transfer.v1 with zero exec calls", func(t *testing.T) {
+		socket, intents, counts, mu, lastTx := startNativeDaemon(
+			t,
+			true,
+			func(args map[string]any) fakeResponse {
+				return fakeResponse{result: map[string]any{"route_kind": "broker_stream"}}
+			},
+			func(args map[string]any) fakeResponse {
+				dir, _ := args["direction"].(string)
+				localPath, _ := args["local_path"].(string)
+				if dir == "download" {
+					if err := os.WriteFile(localPath, payload, 0o644); err != nil {
+						t.Fatal(err)
+					}
+				}
+				return fakeResponse{result: map[string]any{
+					"transfer": map[string]any{
+						"transfer_id":         "tr_1",
+						"machine":             "daytona/dev-1",
+						"instance":            "daytona",
+						"direction":           dir,
+						"remote_path":         args["remote_path"],
+						"size_bytes":          len(payload),
+						"sha256":              payloadSHA,
+						"mode":                0o640,
+						"state":               "committed",
+						"route_kind":          "broker_stream",
+						"resource_generation": 1,
+					},
+				}}
+			},
+			func(args map[string]any) fakeResponse {
+				t.Fatal("unexpected machine.exec.v1 call when broker_stream is available")
+				return fakeResponse{}
+			},
+		)
+
+		out, err := runCP(t, socket, intents, "machine", "cp", srcFile, "daytona/dev-1:/tmp/payload.bin", "-o", "json")
+		if err != nil {
+			t.Fatalf("native upload failed: %v", err)
+		}
+		var upRes machineCPResult
+		if err := json.Unmarshal([]byte(out), &upRes); err != nil {
+			t.Fatalf("decode upload json: %v (%s)", err, out)
+		}
+		if upRes.Route != "broker_stream" || upRes.Bytes != int64(len(payload)) || upRes.SHA256 != payloadSHA {
+			t.Fatalf("unexpected native upload result: %+v", upRes)
+		}
+		mu.Lock()
+		if (*lastTx)["local_path"] != srcFile || (*lastTx)["mode"] != float64(0o640) {
+			t.Fatalf("unexpected transfer upload args: %#v", *lastTx)
+		}
+		mu.Unlock()
+
+		dstFile := filepath.Join(tmp, "downloaded.bin")
+		out, err = runCP(t, socket, intents, "machine", "cp", "daytona/dev-1:/tmp/payload.bin", dstFile, "-o", "json")
+		if err != nil {
+			t.Fatalf("native download failed: %v", err)
+		}
+		var dlRes machineCPResult
+		if err := json.Unmarshal([]byte(out), &dlRes); err != nil {
+			t.Fatalf("decode download json: %v (%s)", err, out)
+		}
+		if dlRes.Route != "broker_stream" || dlRes.Bytes != int64(len(payload)) || dlRes.SHA256 != payloadSHA {
+			t.Fatalf("unexpected native download result: %+v", dlRes)
+		}
+		if got, err := os.ReadFile(dstFile); err != nil || !bytes.Equal(got, payload) {
+			t.Fatalf("downloaded file mismatch: err=%v len=%d", err, len(got))
+		}
+		mu.Lock()
+		if counts[capability.MachineExecV1] != 0 || counts[capability.MachineTransferPlanV1] != 2 || counts[capability.MachineTransferV1] != 2 {
+			t.Fatalf("unexpected call counts: %#v", counts)
+		}
+		mu.Unlock()
+	})
+
+	t.Run("bounded_exec falls back cleanly to exec", func(t *testing.T) {
+		socket, intents, counts, mu, _ := startNativeDaemon(
+			t,
+			true,
+			func(args map[string]any) fakeResponse {
+				return fakeResponse{result: map[string]any{"route_kind": "bounded_exec"}}
+			},
+			func(args map[string]any) fakeResponse {
+				t.Fatal("machine.transfer.v1 must not run when plan returns bounded_exec")
+				return fakeResponse{}
+			},
+			func(args map[string]any) fakeResponse {
+				return fakeResponse{result: map[string]any{"status": 0, "stdout": "", "stderr": ""}}
+			},
+		)
+		if _, err := runCP(t, socket, intents, "machine", "cp", srcFile, "daytona/dev-1:/tmp/payload.bin"); err != nil {
+			t.Fatalf("bounded_exec fallback upload failed: %v", err)
+		}
+		mu.Lock()
+		if counts[capability.MachineTransferPlanV1] != 1 || counts[capability.MachineTransferV1] != 0 || counts[capability.MachineExecV1] != 1 {
+			t.Fatalf("unexpected call counts: %#v", counts)
+		}
+		mu.Unlock()
+	})
+
+	t.Run("SW_CAPABILITY_UNKNOWN falls back cleanly to exec", func(t *testing.T) {
+		socket, intents, counts, mu, _ := startNativeDaemon(
+			t,
+			false,
+			nil,
+			nil,
+			func(args map[string]any) fakeResponse {
+				return fakeResponse{result: map[string]any{"status": 0, "stdout": "", "stderr": ""}}
+			},
+		)
+		if _, err := runCP(t, socket, intents, "machine", "cp", srcFile, "daytona/dev-1:/tmp/payload.bin"); err != nil {
+			t.Fatalf("SW_CAPABILITY_UNKNOWN fallback upload failed: %v", err)
+		}
+		mu.Lock()
+		if counts[capability.MachineTransferPlanV1] != 0 || counts[capability.MachineTransferV1] != 0 || counts[capability.MachineExecV1] != 1 {
+			t.Fatalf("unexpected call counts: %#v", counts)
+		}
+		mu.Unlock()
+	})
+
+	t.Run("real plan refusal is not swallowed", func(t *testing.T) {
+		reason := "SW_TRANSFER_NETWORK_FORBIDDEN"
+		socket, intents, counts, mu, _ := startNativeDaemon(
+			t,
+			true,
+			func(args map[string]any) fakeResponse {
+				return fakeResponse{failErr: &contract.ErrorDetail{Code: contract.ErrorCodeFailed, Reason: &reason, Message: "network scope denied"}}
+			},
+			nil,
+			func(args map[string]any) fakeResponse {
+				t.Fatal("must not fall back to exec on SW_TRANSFER_NETWORK_FORBIDDEN")
+				return fakeResponse{}
+			},
+		)
+		_, err := runCP(t, socket, intents, "machine", "cp", srcFile, "daytona/dev-1:/tmp/payload.bin")
+		if cliErrorCode(err) != "SW_TRANSFER_NETWORK_FORBIDDEN" {
+			t.Fatalf("expected SW_TRANSFER_NETWORK_FORBIDDEN, got %v", err)
+		}
+		mu.Lock()
+		if counts[capability.MachineExecV1] != 0 {
+			t.Fatalf("unexpected exec fallback on real refusal: %#v", counts)
+		}
+		mu.Unlock()
+	})
 }

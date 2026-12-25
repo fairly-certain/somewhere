@@ -253,3 +253,22 @@ func TestMachineCreateCountDryRunClaimsNoMachine(t *testing.T) {
 		t.Fatalf("result %+v", result)
 	}
 }
+
+func TestMachineCreateDoesNotBypassLongStartLimitOnRerun(t *testing.T) {
+	fakeStartTime(t)
+	f := newFakeForged(t)
+	limitStarts(f, 100, "SW_PROVIDER_FAILED (create): You used all 300 sandbox starts included in the last day."+paidOffer)
+	if _, _, err := f.run(t, "machine", "create", "web", "--key", "long-key"); cliErrorCode(err) != "SW_PROVIDER_RATE_LIMITED" {
+		t.Fatalf("first run err=%v", err)
+	}
+	if f.accepted != 1 {
+		t.Fatalf("first run accepted %d ops, want 1", f.accepted)
+	}
+	// Re-running with the same --key hits !fresh with limit.long == true and must stop immediately.
+	if _, _, err := f.run(t, "machine", "create", "web", "--key", "long-key"); cliErrorCode(err) != "SW_PROVIDER_RATE_LIMITED" {
+		t.Fatalf("rerun err=%v", err)
+	}
+	if f.accepted != 1 {
+		t.Fatalf("rerun bypassed long start limit and accepted %d ops, want 1", f.accepted)
+	}
+}
