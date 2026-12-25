@@ -66,6 +66,8 @@ type fakeForged struct {
 	// set, fails it with that error instead.
 	lifecycle cliLifecycleResult
 	failure   *contract.ErrorDetail
+	// lifecycleFailure, when set, picks the error one lifecycle Operation fails with, or nil.
+	lifecycleFailure func(op *contract.Operation) *contract.ErrorDetail
 	// dropStream closes the first event stream after its effect_begun entry, as a killed
 	// daemon does, and the next stream at an older cursor is answered with resnapshot.
 	dropStream bool
@@ -583,8 +585,12 @@ func (f *fakeForged) lifecycleEvents(w http.ResponseWriter, op *contract.Operati
 	settle := func() {
 		f.mu.Lock()
 		op.State = contract.OperationStateSucceeded
-		if f.failure != nil {
-			settled = map[string]any{"state": "failed", "machine": map[string]any{"result": result, "stages": []any{}}, "error": f.failure}
+		failure := f.failure
+		if f.lifecycleFailure != nil {
+			failure = f.lifecycleFailure(op)
+		}
+		if failure != nil {
+			settled = map[string]any{"state": "failed", "machine": map[string]any{"result": result, "stages": []any{}}, "error": failure}
 			op.State = contract.OperationStateFailed
 		}
 		op.Result = &settled

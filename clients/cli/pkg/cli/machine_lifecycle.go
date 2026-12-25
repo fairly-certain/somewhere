@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/capability"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/clierror"
@@ -33,6 +34,8 @@ type lifecycleFlags struct {
 	noCredentials, noAgentCredentials, repair          bool
 	plan                                               bool
 	applyPlan                                          string
+	// startWait is how long a create keeps trying while the provider's start limit refuses it.
+	startWait time.Duration
 }
 
 func (f lifecycleFlags) arguments(target string) map[string]any {
@@ -101,10 +104,21 @@ same key follows the Operation that key already names and never submits twice.`
 
 func newMachineCreate(options *globalOptions, daemon daemonPaths) *cobra.Command {
 	var f lifecycleFlags
+	var count int
 	command := &cobra.Command{
 		Use: "create <name>", Annotations: map[string]string{streamsAnnotation: "true"}, Short: "Create or clone and provision a development machine", Args: cobra.ExactArgs(1),
-		Long: fmt.Sprintf(lifecycleLong, lifecycleCapabilities[machineOpCreate]),
+		Long: fmt.Sprintf(lifecycleLong, lifecycleCapabilities[machineOpCreate]) + `
+
+--count N makes <name>-1 to <name>-N at once, prints one line per machine as it settles, and exits non-zero
+naming the ones that failed. When the provider says its limit on machine starts is reached, create says so in one
+line, waits and tries again for up to --start-wait (default 5m; 0 fails at once). It never pays for extra starts.`,
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if f.startWait < 0 {
+				return clierror.New("SW_MACHINE_START_WAIT_INVALID", fmt.Sprintf("--start-wait %s must not be negative", f.startWait))
+			}
+			if cmd.Flags().Changed("count") {
+				return runMachineCreateMany(cmd, options, daemon, f, args[0], count)
+			}
 			return runLifecycle(cmd, options, daemon, machineOpCreate, f, args[0])
 		},
 	}
@@ -123,6 +137,8 @@ func newMachineCreate(options *globalOptions, daemon daemonPaths) *cobra.Command
 	command.Flags().BoolVar(&f.noCredentials, "no-credentials", false, "Push no credential copies into a mount-less guest")
 	command.Flags().BoolVar(&f.noAgentCredentials, "no-agent-credentials", false, "Push Git and Jenkins credentials but no coding-agent logins")
 	command.Flags().BoolVar(&f.refreshDB, "refresh-db", false, "Contact QA and replace the cloned local database contents")
+	command.Flags().IntVar(&count, "count", 0, "Create this many machines at once, named <name>-1 to <name>-N (1..100)")
+	command.Flags().DurationVar(&f.startWait, "start-wait", defaultStartWait, "How long to keep trying while the provider's start limit is reached (such as 90s or 10m; 0 fails at once)")
 	f.waitFlags(command)
 	installMachineCreateGroupedUsage(command)
 	return command
@@ -131,6 +147,8 @@ func newMachineCreate(options *globalOptions, daemon daemonPaths) *cobra.Command
 func installMachineCreateGroupedUsage(command *cobra.Command) {
 	coreFlagNames := map[string]bool{
 		"instance":         true,
+		"count":            true,
+		"start-wait":       true,
 		"branch":           true,
 		"from":             true,
 		"resource-profile": true,
@@ -259,48 +277,35 @@ func runLifecycle(cmd *cobra.Command, options *globalOptions, daemon daemonPaths
 		return err
 	}
 	access = access.withWriteIntent()
-	ctx, capName := cmd.Context(), lifecycleCapabilities[operation]
-	op, accepted, authority, err := access.submitRoot(ctx, capName, key, explicit, f.arguments(target))
-	if err != nil {
-		return refusedAt(err)
-	}
-	out, errOut := cmd.OutOrStdout(), cmd.ErrOrStderr()
-	verb := "Accepted"
-	if !accepted {
-		verb = "Following"
-	}
-	_, _ = fmt.Fprintf(errOut, "%s %s: %s %s (%s, key %s)\n", verb, op.ID, operation, target, capName, key)
-	if f.noWait {
-		if structured(options.format) || options.format == output.JSONL {
-			return encodeOutput(out, jsonForStream(options.format), op)
+	pacer := newStartPacer(f.startWait, cmd.ErrOrStderr())
+	var result cliLifecycleResult
+	for attempt := 1; ; attempt++ {
+		if err := pacer.ready(cmd.Context()); err != nil {
+			return printRefusal(cmd, options.format, err)
 		}
-		return nil
-	}
-	entry := func(_ string, data json.RawMessage) error {
-		if options.format == output.JSONL {
-			_, err := fmt.Fprintf(out, "%s\n", data)
+		op, fresh, authority, err := submitLifecycle(cmd, access, operation, f, target, startAttemptKey(key, attempt), explicit)
+		if err != nil {
 			return err
 		}
-		var e lifecycleEntry
-		if options.format == output.Table && json.Unmarshal(data, &e) == nil && e.Intent == "progress" && e.Stage != "done" {
-			_, _ = fmt.Fprintf(errOut, "sw: %s → %s (%d/%d)\n", target, e.Stage, e.Completed+1, e.Total)
+		if f.noWait {
+			if structured(options.format) || options.format == output.JSONL {
+				return encodeOutput(cmd.OutOrStdout(), jsonForStream(options.format), op)
+			}
+			return nil
 		}
-		return nil
-	}
-	settled, err := followWithTwoStageInterrupt(ctx, cmd, access.client, op.ID, authority, entry, func(waiting contract.Operation, attempt string, interaction *contract.Interaction) error {
-		if interaction != nil {
-			return errAskPending(waiting, attempt, hintContextFor(cmd, access.client))
+		result, err = followLifecycle(cmd, options, access.client, op.ID, authority, target)
+		if err == nil {
+			break
 		}
-		return askInTerminal(cmd, access.client, waiting, attempt)
-	})
-	if err != nil {
-		if options.format != output.JSONL {
-			return printRefusal(cmd, options.format, refusedAt(err))
+		if operation == machineOpCreate {
+			if _, limited := readStartLimit(err, startLimitTime.now()); limited && !fresh {
+				// An earlier run of this command already made this try.
+				continue
+			}
+			if err = pacer.limited(err); err == nil {
+				continue
+			}
 		}
-		return refusedAt(err)
-	}
-	result, err := lifecycleResult(ctx, access.client, settled)
-	if err != nil {
 		if options.format != output.JSONL {
 			return printRefusal(cmd, options.format, err)
 		}
@@ -321,6 +326,54 @@ func runLifecycle(cmd *cobra.Command, options *globalOptions, daemon daemonPaths
 		return err
 	}
 	return nil
+}
+
+// submitLifecycle submits the lifecycle Intent for target and reports the Operation it named.
+// fresh is false when key already named one.
+func submitLifecycle(cmd *cobra.Command, access daemonAccess, operation string, f lifecycleFlags, target, key string, explicit bool) (op contract.Operation, fresh bool, authority string, err error) {
+	capName := lifecycleCapabilities[operation]
+	if !intentKeyPattern.MatchString(key) {
+		return op, false, "", clierror.New("SW_INTENT_KEY", fmt.Sprintf("the key %q for this try is over 128 characters; use a shorter --key", key))
+	}
+	op, fresh, authority, err = access.submitRoot(cmd.Context(), capName, key, explicit, f.arguments(target))
+	if err != nil {
+		return op, false, "", refusedAt(err)
+	}
+	verb := "Accepted"
+	if !fresh {
+		verb = "Following"
+	}
+	_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "%s %s: %s %s (%s, key %s)\n", verb, op.ID, operation, target, capName, key)
+	return op, fresh, authority, nil
+}
+
+// followLifecycle follows one lifecycle Operation on the terminal until it settles.
+func followLifecycle(cmd *cobra.Command, options *globalOptions, client daemonClient, opID, authority, target string) (cliLifecycleResult, error) {
+	entry := func(_ string, data json.RawMessage) error {
+		if options.format == output.JSONL {
+			_, err := fmt.Fprintf(cmd.OutOrStdout(), "%s\n", data)
+			return err
+		}
+		var e lifecycleEntry
+		if options.format == output.Table && json.Unmarshal(data, &e) == nil && e.Intent == "progress" && e.Stage != "done" {
+			_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "sw: %s → %s (%d/%d)\n", target, e.Stage, e.Completed+1, e.Total)
+		}
+		return nil
+	}
+	settled, err := followWithTwoStageInterrupt(cmd.Context(), cmd, client, opID, authority, entry, askLifecycle(cmd, client))
+	if err != nil {
+		return cliLifecycleResult{}, refusedAt(err)
+	}
+	return lifecycleResult(cmd.Context(), client, settled)
+}
+
+func askLifecycle(cmd *cobra.Command, client daemonClient) func(contract.Operation, string, *contract.Interaction) error {
+	return func(waiting contract.Operation, attempt string, interaction *contract.Interaction) error {
+		if interaction != nil {
+			return errAskPending(waiting, attempt, hintContextFor(cmd, client))
+		}
+		return askInTerminal(cmd, client, waiting, attempt)
+	}
 }
 
 func lifecycleResult(ctx context.Context, client daemonClient, op contract.Operation) (cliLifecycleResult, error) {
