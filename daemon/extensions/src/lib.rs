@@ -40,6 +40,7 @@ mod bundle_lock;
 pub mod class;
 pub mod compiled;
 pub mod confine;
+mod generation_pins;
 mod hints;
 pub mod host;
 mod host_callbacks;
@@ -260,7 +261,7 @@ pub fn restore_pinned_roles_from_work(
 ) {
     let by_digest: BTreeMap<sw_digest::Digest<sw_digest::Bundle>, &installed::Installed> =
         installed.iter().map(|i| (i.generation, i)).collect();
-    for ((bundle, ctx), pinned_digest) in lifecycle_ext::load_context_generations(work_dir) {
+    for ((bundle, ctx), pinned_digest) in generation_pins::load_pins_following(work_dir, current) {
         if current.get(&bundle) == Some(&pinned_digest) {
             continue;
         }

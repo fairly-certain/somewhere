@@ -2,10 +2,8 @@
 //! unconfigured provider start refusal, multi-context hot-upgrade guards, and durable
 //! per-`(bundle_id, ContextId)` generation tracking for exact restore across restarts.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::collections::BTreeSet;
+use std::sync::{Arc, PoisonError};
 
 use sw_core::Daemon;
 use sw_digest::{Bundle as BundleKind, Digest};
@@ -15,19 +13,6 @@ use crate::installed::Installed;
 use crate::manifest::Manifest;
 use crate::modules::{self, Modules, ProcessKey, Running};
 use crate::provider::Providers;
-
-/// Directory name inside `settings.work` (when `work` is not `<state>/extensions`) or file
-/// suffix beside `settings.work` persisting the last started Generation digest per
-/// `(bundle_id, ContextId)` so restart restores each Context's exact Generation.
-pub(crate) const CONTEXT_GENERATIONS_FILE: &str = ".context-generations";
-
-fn context_generations_path(work_dir: &Path) -> std::path::PathBuf {
-    if work_dir.file_name().and_then(|n| n.to_str()) == Some("extensions") {
-        work_dir.with_file_name("extensions-context-generations.json")
-    } else {
-        work_dir.join(CONTEXT_GENERATIONS_FILE).join("state.json")
-    }
-}
 
 /// Whether `manifest` serves exclusively a compute provider role (no capabilities or other roles).
 pub(crate) fn is_pure_provider(manifest: &Manifest) -> bool {
@@ -39,60 +24,6 @@ pub(crate) fn is_pure_provider(manifest: &Manifest) -> bool {
         && manifest.registry_role().is_none()
         && manifest.ingress_role().is_none()
         && manifest.vpn_pack_role().is_none()
-}
-
-/// Loads persisted per-`(bundle_id, ContextId)` Generations from the extensions state sidecar.
-pub(crate) fn load_context_generations(
-    work_dir: &Path,
-) -> BTreeMap<(String, ContextId), Digest<BundleKind>> {
-    let path = context_generations_path(work_dir);
-    let Ok(text) = std::fs::read_to_string(&path) else {
-        return BTreeMap::new();
-    };
-    let Ok(raw) = serde_json::from_str::<BTreeMap<String, BTreeMap<String, String>>>(&text) else {
-        return BTreeMap::new();
-    };
-    let mut out = BTreeMap::new();
-    for (bundle, by_ctx) in raw {
-        for (ctx_str, digest_str) in by_ctx {
-            if let (Ok(ctx), Ok(digest)) = (
-                ctx_str.parse::<ContextId>(),
-                digest_str.parse::<Digest<BundleKind>>(),
-            ) {
-                out.insert((bundle.clone(), ctx), digest);
-            }
-        }
-    }
-    out
-}
-
-static SNAPSHOT_SEQ: AtomicU64 = AtomicU64::new(0);
-
-fn persist_context_generations(
-    work_dir: &Path,
-    map: &BTreeMap<(String, ContextId), Digest<BundleKind>>,
-) {
-    let mut nested: BTreeMap<&str, BTreeMap<&str, String>> = BTreeMap::new();
-    for ((bundle, ctx), digest) in map {
-        nested
-            .entry(bundle.as_str())
-            .or_default()
-            .insert(ctx.as_str(), digest.to_string());
-    }
-    let Ok(bytes) = serde_json::to_vec(&nested) else {
-        return;
-    };
-    let path = context_generations_path(work_dir);
-    if let Some(parent) = path.parent()
-        && std::fs::create_dir_all(parent).is_err()
-    {
-        return;
-    }
-    let seq = SNAPSHOT_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
-    if let Err(err) = crate::upgrade_stage::write_atomic_via(&path, &tmp, &bytes) {
-        tracing::debug!(path = %path.display(), %err, "context_generations.persist_skipped");
-    }
 }
 
 /// Checks provider configuration and live session compatibility for a provider start or upgrade
@@ -151,144 +82,7 @@ impl Drop for UpgradeGuard {
     }
 }
 
-/// In-memory `(bundle_id, ContextId) -> Digest` map with lock-free-I/O atomic persistence
-/// (`P5`: disk writes run on a snapshot after dropping the in-memory map lock, serialized by
-/// `io` and coalesced by monotonic `seq`).
-#[derive(Debug)]
-pub(crate) struct ContextGenerations {
-    map: Mutex<BTreeMap<(String, ContextId), Digest<BundleKind>>>,
-    seq: AtomicU64,
-    io: Mutex<()>,
-}
-
-impl ContextGenerations {
-    pub(crate) fn load(work_dir: &Path) -> Self {
-        Self {
-            map: Mutex::new(load_context_generations(work_dir)),
-            seq: AtomicU64::new(0),
-            io: Mutex::new(()),
-        }
-    }
-
-    fn flush_if_latest(
-        &self,
-        work_dir: &Path,
-        snapshot: &BTreeMap<(String, ContextId), Digest<BundleKind>>,
-        seq: u64,
-    ) {
-        let _io = self.io.lock().unwrap_or_else(PoisonError::into_inner);
-        if self.seq.load(Ordering::Acquire) != seq {
-            return;
-        }
-        persist_context_generations(work_dir, snapshot);
-    }
-
-    pub(crate) fn snapshot(&self) -> Vec<((String, ContextId), Digest<BundleKind>)> {
-        self.map
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .iter()
-            .map(|(k, v)| (k.clone(), *v))
-            .collect()
-    }
-}
-
 impl Modules {
-    /// Records the last started Generation digest for `(bundle, context)` and persists a
-    /// snapshot outside the in-memory `context_generations` lock (`P5`).
-    pub(crate) fn record_context_generation(
-        &self,
-        bundle: &str,
-        context: &ContextId,
-        digest: Digest<BundleKind>,
-    ) {
-        let (snapshot, seq) = {
-            let mut map = self
-                .context_generations
-                .map
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            map.insert((bundle.to_owned(), context.clone()), digest);
-            let seq = self.context_generations.seq.fetch_add(1, Ordering::AcqRel) + 1;
-            (map.clone(), seq)
-        };
-        self.context_generations
-            .flush_if_latest(&self.settings.work, &snapshot, seq);
-    }
-
-    /// Removes the recorded Generation for `(bundle, context)` after an explicit context stop.
-    pub(crate) fn forget_context_generation(&self, bundle: &str, context: &ContextId) {
-        let maybe = {
-            let mut map = self
-                .context_generations
-                .map
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            if map.remove(&(bundle.to_owned(), context.clone())).is_none() {
-                None
-            } else {
-                let seq = self.context_generations.seq.fetch_add(1, Ordering::AcqRel) + 1;
-                Some((map.clone(), seq))
-            }
-        };
-        if let Some((snapshot, seq)) = maybe {
-            self.context_generations
-                .flush_if_latest(&self.settings.work, &snapshot, seq);
-        }
-    }
-
-    /// Removes all recorded per-Context Generations for `bundle` on uninstall.
-    pub(crate) fn forget_bundle_generations(&self, bundle: &str) {
-        let maybe = {
-            let mut map = self
-                .context_generations
-                .map
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            let before = map.len();
-            map.retain(|(b, _), _| b != bundle);
-            if map.len() == before {
-                None
-            } else {
-                let seq = self.context_generations.seq.fetch_add(1, Ordering::AcqRel) + 1;
-                Some((map.clone(), seq))
-            }
-        };
-        if let Some((snapshot, seq)) = maybe {
-            self.context_generations
-                .flush_if_latest(&self.settings.work, &snapshot, seq);
-        }
-    }
-
-    /// Returns the last started Generation digest for `(bundle, context)`, if recorded.
-    pub(crate) fn context_generation(
-        &self,
-        bundle: &str,
-        context: &ContextId,
-    ) -> Option<Digest<BundleKind>> {
-        self.context_generations
-            .map
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&(bundle.to_owned(), context.clone()))
-            .copied()
-    }
-
-    /// Returns every `(ContextId, Digest)` recorded for `bundle`.
-    pub(crate) fn recorded_contexts_for(
-        &self,
-        bundle: &str,
-    ) -> Vec<(ContextId, Digest<BundleKind>)> {
-        self.context_generations
-            .map
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .iter()
-            .filter(|((b, _), _)| b == bundle)
-            .map(|((_, ctx), digest)| (ctx.clone(), *digest))
-            .collect()
-    }
-
     /// Whether any process of `bundle` (across any Generation or Context) is currently running.
     pub(crate) fn has_any_running_bundle(&self, bundle: &str) -> bool {
         let offered = self.offered_read();

@@ -152,7 +152,7 @@ pub struct Modules {
     /// Host config `[bundles.<id>].trust` tiers enforced on boot and cold-start reloads (Option A).
     pub(crate) desired_trust: RwLock<BTreeMap<String, crate::installed::Trust>>,
     /// Last started Generation per `(bundle_id, ContextId)`, persisted for exact restore.
-    pub(crate) context_generations: crate::lifecycle_ext::ContextGenerations,
+    pub(crate) context_generations: crate::generation_pins::ContextGenerations,
     /// Boot-scan failure inventory and per-context failed-start input fingerprints (Phase 4).
     pub(crate) repair: crate::repair::RepairState,
     /// Provider bundle IDs with a hot-upgrade currently in flight, preventing concurrent
@@ -248,7 +248,7 @@ impl Modules {
                 .or_default()
                 .insert(*digest);
         }
-        let context_generations = crate::lifecycle_ext::ContextGenerations::load(&settings.work);
+        let context_generations = crate::generation_pins::open(&settings.work, &active_generations);
         let repair = crate::repair::RepairState::new(&settings.work, boot_failures);
         let limit = || {
             Arc::new(tokio::sync::Semaphore::new(

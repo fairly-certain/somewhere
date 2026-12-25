@@ -1693,3 +1693,56 @@ async fn round6_post_boot_corrupt_current_blocks_direct_implicit_wake() {
     started.daemon.stop();
     let _ = started.thread.join();
 }
+
+/// Installing a newer Generation takes effect at the next daemon start: a bundle that only
+/// followed `.current` is not held to the Generation its last start recorded.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_installed_generation_is_served_from_the_next_daemon_start() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bundles_dir = dir.path().join("bundles");
+    let install = |kind: &str| {
+        let (manifest, schemas) = ticket_pack_manifest("followed", kind, true);
+        let digest = sw_digest::digest::<sw_digest::Bundle>(&manifest).expect("digest");
+        let exe = ticket_pack_script("followed", kind, &digest.to_string(), false);
+        stage_bundle(&bundles_dir, "followed", &manifest, &schemas, &exe);
+        std::fs::read_to_string(bundles_dir.join("followed").join(installed::CURRENT))
+            .expect(".current")
+    };
+    let mut served = Vec::new();
+    let mut installs = Vec::new();
+    for (boot, kind) in ["old-kind", "new-kind"].into_iter().enumerate() {
+        installs.push(format!("sha256:{}", install(kind)));
+        let (started, ext, _sock) = open_p0_daemon(dir.path(), &bundles_dir, false);
+        if boot == 0 {
+            run_intent(
+                &started.daemon,
+                "first-start",
+                bundle::START,
+                json!({"bundle": "followed"}),
+                ContextId::default(),
+            )
+            .await;
+        } else {
+            // The daemon stopped with the bundle running, so it brings it back by itself.
+            let restored = ext.restore(&started.daemon).await;
+            assert!(!restored.is_empty(), "the running bundle must be restored");
+            let mut changes = started.daemon.feed().changes();
+            while ext.modules().process_keys().is_empty() {
+                changes.changed().await.expect("feed");
+            }
+        }
+        let running: Vec<String> = ext
+            .modules()
+            .process_keys()
+            .iter()
+            .map(|k| k.digest.to_string())
+            .collect();
+        served.push(running);
+        started.daemon.stop();
+        let _ = started.thread.join();
+    }
+    assert_eq!(
+        served,
+        installs.iter().map(|d| vec![d.clone()]).collect::<Vec<_>>()
+    );
+}

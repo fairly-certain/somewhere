@@ -480,7 +480,7 @@ pub(crate) fn clear_stale_work_dirs(work: &Path, own_pid: &str) {
         let name = entry.file_name();
         let name = name.to_string_lossy();
         if name == own_pid
-            || name.starts_with(crate::lifecycle_ext::CONTEXT_GENERATIONS_FILE)
+            || name.starts_with(crate::generation_pins::CONTEXT_GENERATIONS_FILE)
             || name == crate::repair::FAILED_INPUTS_DIR
         {
             continue;

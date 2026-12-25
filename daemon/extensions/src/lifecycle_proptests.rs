@@ -23,9 +23,10 @@ use sw_kernel::{ContextId, OperationId, reason};
 
 use crate::Settings;
 use crate::confine::Confine;
+use crate::generation_pins::load_context_generations;
 use crate::host::Process;
 use crate::installed::Installed;
-use crate::lifecycle_ext::{UpgradeGuard, load_context_generations};
+use crate::lifecycle_ext::UpgradeGuard;
 use crate::modules::{Modules, ProcessKey, Running};
 use crate::roles::Roles;
 use crate::scope::Ceilings;
