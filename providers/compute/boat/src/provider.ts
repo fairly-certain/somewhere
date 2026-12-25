@@ -146,6 +146,12 @@ const DELETE_SETTLE_POLL_MS = 500;
 /** Times a delete is sent again after boat.dev refused it for a sandbox that was still moving. */
 const DELETE_CONFLICT_RETRIES = 2;
 const STOP_SETTLE_TIMEOUT_MS = 30_000;
+/**
+ * Budget for a `force: true` stop to finish superseding an in-flight archive or stopping a
+ * broken guest. Measured live on 25 December 2026: superseding a wedged `archiving` sandbox
+ * took ~35 s before reading `stopped`.
+ */
+const FORCE_STOP_SETTLE_TIMEOUT_MS = 90_000;
 const STOP_SETTLE_POLL_MS = 500;
 /** Namespaced idempotency keys for stop / force-stop so they never collide with delete under the same attempt key. */
 function transitionKey(key: string, action: LifecycleAction, force = false): string {
@@ -466,6 +472,7 @@ class BoatInstance implements ComputeInstance {
   private readonly deleteSettleTimeoutMs: number;
   private readonly deleteSettlePollMs: number;
   private readonly stopSettleTimeoutMs: number;
+  private readonly forceStopSettleTimeoutMs: number;
   private readonly stopSettlePollMs: number;
   private readonly execGuard: ExecConcurrencyGuard;
   private readonly operationsLedgerEnabled: boolean;
@@ -505,6 +512,7 @@ class BoatInstance implements ComputeInstance {
     this.deleteSettleTimeoutMs = runtimeOptions?.deleteSettleTimeoutMs ?? DELETE_SETTLE_TIMEOUT_MS;
     this.deleteSettlePollMs = runtimeOptions?.deleteSettlePollMs ?? DELETE_SETTLE_POLL_MS;
     this.stopSettleTimeoutMs = runtimeOptions?.stopSettleTimeoutMs ?? STOP_SETTLE_TIMEOUT_MS;
+    this.forceStopSettleTimeoutMs = runtimeOptions?.stopSettleTimeoutMs ?? FORCE_STOP_SETTLE_TIMEOUT_MS;
     this.stopSettlePollMs = runtimeOptions?.stopSettlePollMs ?? STOP_SETTLE_POLL_MS;
     this.fileTransfer = createExecFallbackFileTransfer({
       instance: this,
@@ -800,7 +808,12 @@ class BoatInstance implements ComputeInstance {
     });
   }
 
-  private async waitForSandboxSettled(sb: BoatSandbox, signal?: AbortSignal, expectedKind?: "running" | "stopped"): Promise<BoatSandbox> {
+  private async waitForSandboxSettled(
+    sb: BoatSandbox,
+    signal?: AbortSignal,
+    expectedKind?: "running" | "stopped",
+    timeoutMsOverride?: number,
+  ): Promise<BoatSandbox> {
     const settled = (candidate: BoatSandbox): boolean => {
       const kind = mapBoatState(candidate.state).kind;
       if (kind === "broken") return true;
@@ -809,7 +822,7 @@ class BoatInstance implements ComputeInstance {
     };
     if (settled(sb)) return sb;
     let current = sb;
-    const waitMs = expectedKind === "stopped" ? this.stopSettleTimeoutMs : 90_000;
+    const waitMs = timeoutMsOverride ?? (expectedKind === "stopped" ? this.stopSettleTimeoutMs : 90_000);
     const pollMs = expectedKind === "stopped" ? this.stopSettlePollMs : 500;
     const deadline = Date.now() + waitMs;
     while (Date.now() < deadline && !settled(current) && !signal?.aborted) {
@@ -1218,7 +1231,7 @@ class BoatInstance implements ComputeInstance {
       let sb = payload.sandbox;
       const prevKind = mapBoatState(sb.state).kind;
       if (action === "stop" && (prevKind === "running" || (isForceStop && prevKind === "moving"))) {
-        sb = await this.waitForSandboxSettled(sb, cx.signal, "stopped");
+        sb = await this.waitForSandboxSettled(sb, cx.signal, "stopped", isForceStop ? this.forceStopSettleTimeoutMs : undefined);
         const settledKind = mapBoatState(sb.state).kind;
         if (settledKind === "running" || (isForceStop && settledKind === "moving")) {
           throw new Refusal(
@@ -1271,7 +1284,12 @@ class BoatInstance implements ComputeInstance {
           );
         }
       }
-      sb = await this.waitForSandboxSettled(sb ?? { ...found!, state: action === "start" ? "running" : "archived" }, cx.signal, wantKind);
+      sb = await this.waitForSandboxSettled(
+        sb ?? { ...found!, state: action === "start" ? "running" : "archived" },
+        cx.signal,
+        wantKind,
+        isForceStop ? this.forceStopSettleTimeoutMs : undefined,
+      );
       const stoppedKind = mapBoatState(sb.state).kind;
       if (action === "stop" && (stoppedKind === "running" || (isForceStop && stoppedKind === "moving"))) {
         throw new Refusal(
@@ -1304,7 +1322,12 @@ class BoatInstance implements ComputeInstance {
         // fall through to standing check
       }
       if (mapBoatState(latest.state).kind === "moving") {
-        latest = await this.waitForSandboxSettled(latest, cx.signal, wantKind);
+        latest = await this.waitForSandboxSettled(
+          latest,
+          cx.signal,
+          wantKind,
+          isForceStop ? this.forceStopSettleTimeoutMs : undefined,
+        );
       }
       if (mapBoatState(latest.state).kind === wantKind) {
         if (action === "start") {
