@@ -228,7 +228,7 @@ func TestFSWriteChunkedBinaryPayloadReassemblesAndVerifiesSHA256(t *testing.T) {
 	assertNoStagingFiles(t, filepath.Dir(guestTarget), guestTmp)
 }
 
-func TestFSWriteParallelStagingBoundsConcurrencyAtTwo(t *testing.T) {
+func TestFSWriteParallelStagingReachesAndKeepsItsConcurrencyBound(t *testing.T) {
 	guestHome := t.TempDir()
 	guestTmp := t.TempDir()
 	hostDir := t.TempDir()
@@ -245,6 +245,7 @@ func TestFSWriteParallelStagingBoundsConcurrencyAtTwo(t *testing.T) {
 	}
 	guestTarget := filepath.Join(guestHome, "parallel.bin")
 
+	bound := int32(fsWriteMaxChunkConcurrency)
 	var arrived atomic.Int32
 	release := make(chan struct{})
 	barrierCtx, cancelBarrier := context.WithTimeout(t.Context(), 5*time.Second)
@@ -252,13 +253,14 @@ func TestFSWriteParallelStagingBoundsConcurrencyAtTwo(t *testing.T) {
 	hooks := &guestShellFakeHooks{
 		beforeExec: func(_ int, argv []string) {
 			if len(argv) >= 3 && strings.Contains(argv[2], ".sw-up-") && !strings.Contains(argv[2], "mv -f") {
-				switch arrived.Add(1) {
-				case 1:
+				// The first chunks wait for each other, so the peak is the bound and not luck.
+				switch n := arrived.Add(1); {
+				case n < bound:
 					select {
 					case <-release:
 					case <-barrierCtx.Done():
 					}
-				case 2:
+				case n == bound:
 					close(release)
 				}
 			}
@@ -269,8 +271,8 @@ func TestFSWriteParallelStagingBoundsConcurrencyAtTwo(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parallel fs write failed: %v stderr=%q", err, stderr)
 	}
-	if peak := hooks.peakInFlight.Load(); peak != 2 {
-		t.Fatalf("expected peak concurrency = 2, got %d", peak)
+	if peak := hooks.peakInFlight.Load(); peak != bound {
+		t.Fatalf("expected peak concurrency = %d, got %d", bound, peak)
 	}
 	got, err := os.ReadFile(guestTarget)
 	if err != nil || sha256HexBytes(got) != wantSHA || !bytes.Equal(got, payload) {
@@ -550,7 +552,10 @@ func TestFSWriteTruncatedOrCorruptedGuestFailsNonZeroAndCleansStaging(t *testing
 		guestHome := t.TempDir()
 		guestTmp := t.TempDir()
 		hostDir := t.TempDir()
-		payload := makeIncompressiblePayload(fsWriteChunkBytes*4 + 64*1024) // 5 chunks + finalize
+		oldChunk := fsWriteChunkBytes
+		fsWriteChunkBytes = 64 * 1024
+		t.Cleanup(func() { fsWriteChunkBytes = oldChunk })
+		payload := makeIncompressiblePayload(fsWriteChunkBytes*15 + 1024) // 16 chunks + finalize
 		localFile := filepath.Join(hostDir, "trunc.bin")
 		if err := os.WriteFile(localFile, payload, 0o600); err != nil {
 			t.Fatal(err)
@@ -570,9 +575,9 @@ func TestFSWriteTruncatedOrCorruptedGuestFailsNonZeroAndCleansStaging(t *testing
 		if !errors.As(err, &typed) || typed.Code != "SW_FS_WRITE_CHECKSUM_MISMATCH" || typed.Status == 0 {
 			t.Fatalf("expected SW_FS_WRITE_CHECKSUM_MISMATCH on chunk truncation, got err=%v typed=%+v", err, typed)
 		}
-		// Never reaches full 5 chunks + finalize (6 calls); cancels remaining chunks after failure + runs cleanup.
-		if len(f.sent) >= 6 {
-			t.Fatalf("expected early abort before uploading all 5 chunks + finalize, got %d calls", len(f.sent))
+		// Never reaches all 16 chunks + finalize (17 calls); cancels remaining chunks after failure + runs cleanup.
+		if len(f.sent) >= 17 {
+			t.Fatalf("expected early abort before uploading all 16 chunks + finalize, got %d calls", len(f.sent))
 		}
 		if _, statErr := os.Stat(guestTarget); !os.IsNotExist(statErr) {
 			t.Fatalf("truncated upload must not commit destination; stat err=%v", statErr)

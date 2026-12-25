@@ -25,12 +25,15 @@ import (
 // Payloads larger than this threshold are uploaded in bounded parallel chunks
 // into per-chunk temp files under /tmp and assembled + atomically renamed only
 // after byte-count and SHA-256 verification pass on the guest.
-var fsWriteChunkBytes = 512 * 1024
+//
+// Each chunk is one exec, and an exec on a remote provider costs a third of a second before
+// its first byte. 2 MiB is 2.8 MB as base64: inside the 5 MB a boat.dev command takes on
+// stdin, and small enough to send again.
+var fsWriteChunkBytes = 2 * 1024 * 1024
 
-// fsWriteMaxChunkConcurrency bounds concurrent chunk-staging execs per upload
-// so remote providers with per-sandbox staging limits (such as Boat's
-// STAGE_STDIN_CONCURRENCY=2 ceiling) stay responsive without saturation.
-var fsWriteMaxChunkConcurrency = 2
+// fsWriteMaxChunkConcurrency bounds concurrent chunk-staging execs per upload.
+// A provider's own per-sandbox limit queues any it will not run at once.
+var fsWriteMaxChunkConcurrency = 4
 
 // fsWriteGzipMinBytes is the minimum raw payload size before attempting
 // transparent gzip compression. Smaller payloads already fit in one small
@@ -245,7 +248,7 @@ func uploadVerifiedFileFromDiskViaDaemonExec(ctx context.Context, access daemonA
 
 	chunkSize := fsWriteChunkBytes
 	if chunkSize <= 0 {
-		chunkSize = 512 * 1024
+		chunkSize = 2 * 1024 * 1024
 	}
 	// Single-pass bounded read up to chunkSize+1 bytes so small files never require
 	// a second unbounded read or suffer a TOCTOU digest drift.
@@ -531,7 +534,7 @@ func uploadVerifiedPayloadViaDaemonExec(
 
 	chunkSize := fsWriteChunkBytes
 	if chunkSize <= 0 {
-		chunkSize = 512 * 1024
+		chunkSize = 2 * 1024 * 1024
 	}
 
 	if len(wireData) <= chunkSize {

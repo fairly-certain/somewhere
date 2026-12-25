@@ -23,16 +23,16 @@ import (
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/clierror"
 )
 
-// fsReadChunkBytes bounds one bounded-exec download range (512 KiB raw -> ~683 KiB base64),
-// keeping every JSON-wrapped provider response safely below sw-broker's 4 MiB default buffer.
-var fsReadChunkBytes int64 = 512 * 1024
+// fsReadChunkBytes bounds one bounded-exec download range (2 MiB raw -> ~2.8 MB base64),
+// keeping every JSON-wrapped provider response below the 4 MiB a provider reads into memory.
+var fsReadChunkBytes int64 = 2 * 1024 * 1024
 
 // fsReadMinChunkBytes is the floor when adapting chunk size downward after SW_BROKER_BODY_LIMIT.
 var fsReadMinChunkBytes int64 = 16 * 1024
 
-// fsReadMaxChunkConcurrency caps concurrent range-read execs per download so remote
-// providers with per-sandbox exec concurrency guards (e.g. Boat) are never saturated.
-var fsReadMaxChunkConcurrency = 2
+// fsReadMaxChunkConcurrency caps concurrent range-read execs per download. A provider's
+// own per-sandbox limit queues any it will not run at once.
+var fsReadMaxChunkConcurrency = 4
 
 // fsReadMaxChunkRetries bounds per-chunk retries on transient, rate-limit, or integrity errors.
 var fsReadMaxChunkRetries = 3
@@ -265,7 +265,7 @@ func downloadVerifiedFileViaDaemonExec(
 ) (verifiedDownloadResult, error) {
 	chunkSize := fsReadChunkBytes
 	if chunkSize <= 0 {
-		chunkSize = 512 * 1024
+		chunkSize = 2 * 1024 * 1024
 	}
 	minChunk := fsReadMinChunkBytes
 	if minChunk <= 0 {

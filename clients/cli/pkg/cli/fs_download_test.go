@@ -312,6 +312,36 @@ func TestTransferRetriesAnUnknownOutcomeButNotARefusal(t *testing.T) {
 	}
 }
 
+// Every chunk is an exec, and an exec costs a remote provider a third of a second before its
+// first byte, so the number of them is most of what a copy costs.
+func TestMachineCPMovesTensOfMegabytesInFewExecs(t *testing.T) {
+	guestHome := t.TempDir()
+	localDir := t.TempDir()
+	data := makeDeterministicBytes(6_600_000)
+	srcPath := filepath.Join(localDir, "src.bin")
+	if err := os.WriteFile(srcPath, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f := runGuestShellFake(t, guestHome, nil, nil)
+	if _, _, err := f.run("", "machine", "cp", srcPath, "9054:big.bin"); err != nil {
+		t.Fatal(err)
+	}
+	if got := len(f.sent); got != 5 { // four chunks and the commit
+		t.Fatalf("upload took %d execs, want 5", got)
+	}
+	dstPath := filepath.Join(localDir, "dst.bin")
+	if _, _, err := f.run("", "machine", "cp", "9054:big.bin", dstPath); err != nil {
+		t.Fatal(err)
+	}
+	if got := len(f.sent) - 5; got != 5 { // the probe and four ranges
+		t.Fatalf("download took %d execs, want 5", got)
+	}
+	got, err := os.ReadFile(dstPath)
+	if err != nil || !bytes.Equal(got, data) {
+		t.Fatalf("round trip changed the file: len=%d err=%v", len(got), err)
+	}
+}
+
 func TestMachineCPDiskBackedLargeUpload(t *testing.T) {
 	origChunk := fsWriteChunkBytes
 	origConc := fsWriteMaxChunkConcurrency

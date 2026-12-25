@@ -297,7 +297,8 @@ func (c daemonClient) attachTerminal(ctx context.Context, opID string, stdin io.
 			return
 		}
 		go func() {
-			chunkSize := 64 << 10
+			// One request to swd carries one piece, so a large input is not hundreds of them.
+			chunkSize := 256 << 10
 			if tty {
 				chunkSize = 4096
 			}

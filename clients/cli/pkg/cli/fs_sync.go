@@ -682,7 +682,7 @@ func sendFSSyncArchive(ctx context.Context, access daemonAccess, req fsSyncSend)
 	script := fsSyncGuestScript()
 	chunkSize := fsWriteChunkBytes
 	if chunkSize <= 0 {
-		chunkSize = 512 * 1024
+		chunkSize = 2 * 1024 * 1024
 	}
 
 	cleanup := func(machine, guestArchive string) {
