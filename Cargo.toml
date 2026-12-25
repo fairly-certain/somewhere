@@ -100,7 +100,7 @@ regress = "=0.12.0" # forge-contract: the contract's string patterns, which typi
 reqwest = { version = "=0.13.5", default-features = false, features = ["rustls"] } # forge-family-accounts: HTTPS to GitLab, Jenkins, Tailscale and AWS STS, on hyper 1, so the workspace keeps one HTTP stack; rustls, never native-tls: one TLS library on both hosts and no OpenSSL to link, with the system's roots through the platform verifier
 rustix = "=1.1.6" # Safe Unix host identity, process-group signals and Linux test readiness events.
 rustls = { version = "=0.23.48", default-features = false, features = ["aws_lc_rs", "std", "tls12"] } # forge-federation: the tailnet listener's TLS with the host node's certificate, on the aws-lc-rs provider reqwest already brings (0.23.48 prefers hybrid X25519MLKEM768 by default)
-rusqlite = { version = "=0.41.1", features = ["bundled"] } # SQLite, bundled so every host has the same one
+rusqlite = { version = "=0.44.0", features = ["bundled"] } # SQLite, bundled so every host has the same one
 schemars = "=0.8.22" # forge-contract-gen: the JSON Schema model typify 0.8 reads
 schemars1 = { package = "schemars", version = "=1.2.3" } # forge-verb: a verb's input and output schemas derived from its types; 0.8.22 sorts `required` and cannot reproduce the schemas admission pins, 1.2.3 can; never preserve_order, which would turn on serde_json's and reorder every object forged prints
 serde = { version = "=1.0.230", features = ["derive"] } # the one serialisation framework
