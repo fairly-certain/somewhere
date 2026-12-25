@@ -776,6 +776,7 @@ pub(crate) fn transition(name: &str, action: LifecycleAction) -> TransitionReque
         resource: name.into(),
         action,
         generation: None,
+        force: false,
     }
 }
 

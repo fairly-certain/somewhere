@@ -242,6 +242,7 @@ fn a_declared_verb_left_at_its_default_fails_conformance() {
             resource: "one".into(),
             action: sw_compute::LifecycleAction::Start,
             generation: None,
+            force: false,
         },
     ));
     match refused {

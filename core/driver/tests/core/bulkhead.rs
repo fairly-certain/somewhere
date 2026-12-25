@@ -249,6 +249,7 @@ impl Execute for TimedStart {
             resource: machine.clone(),
             action: LifecycleAction::Start,
             generation: None,
+            force: false,
         };
         Box::pin(async move {
             // `EffectRequest::start` invokes `execute` only after `Driver::spawn` acquires a
@@ -297,6 +298,7 @@ impl Reconcilable for TimedStart {
                 .to_owned(),
             action: LifecycleAction::Start,
             generation: None,
+            force: false,
         };
         Box::pin(async move { Ok(self.lifecycle.reconcile(&at, &request).await?) })
     }

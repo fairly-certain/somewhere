@@ -359,6 +359,7 @@ fn unseed(factory: &Factory, config: &InstanceConfig, deps: &Deps) -> anyhow::Re
                 resource: SEED.into(),
                 action: LifecycleAction::Stop,
                 generation: None,
+                force: false,
             },
         ))
         .map_err(|e| anyhow::anyhow!("stopping the seeded machine: {e}"))?;

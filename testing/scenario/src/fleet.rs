@@ -280,6 +280,7 @@ impl Execute for Start {
                 resource: machine.to_owned(),
                 action: LifecycleAction::Start,
                 generation: None,
+                force: false,
             };
             let done = fake
                 .transition(&op, request)

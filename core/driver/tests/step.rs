@@ -194,6 +194,7 @@ impl Execute for Start {
                     .to_owned(),
                 action: LifecycleAction::Start,
                 generation: None,
+                force: false,
             };
             let done = lifecycle.transition(&op, request).await?;
             Ok(done.receipt(&instance.id))

@@ -184,6 +184,7 @@ async fn run_phased_seed_base(
                 resource: maintenance.clone(),
                 action: LifecycleAction::Stop,
                 generation: None,
+                force: false,
             },
         )
         .await;
@@ -219,6 +220,7 @@ async fn run_maintenance_flow(
                 resource: maintenance.to_owned(),
                 action: LifecycleAction::Start,
                 generation: None,
+                force: false,
             },
         )
         .await?;

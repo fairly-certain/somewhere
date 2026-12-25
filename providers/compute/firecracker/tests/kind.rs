@@ -672,6 +672,7 @@ fn start(name: &str) -> TransitionRequest {
         resource: name.into(),
         action: LifecycleAction::Start,
         generation: None,
+        force: false,
     }
 }
 
@@ -735,6 +736,7 @@ fn a_stop_never_received_reads_absent_while_the_runtime_cannot_reach_the_guest()
         resource: "int-0002".into(),
         action: LifecycleAction::Stop,
         generation: None,
+        force: false,
     };
     let read =
         now(lifecycle.reconcile(&context(&clock, 7).lookup(), &stop)).expect("a reconcile read");

@@ -165,6 +165,7 @@ impl Verb for Resize {
                         resource: name.name.clone(),
                         action: LifecycleAction::Stop,
                         generation: None,
+                        force: false,
                     },
                 )
                 .await?;
@@ -187,6 +188,7 @@ impl Verb for Resize {
                         resource: name.name.clone(),
                         action: LifecycleAction::Start,
                         generation: None,
+                        force: false,
                     },
                 )
                 .await?;

@@ -104,6 +104,7 @@ impl Execute for Start {
                 .to_owned(),
             action: LifecycleAction::Start,
             generation: None,
+            force: false,
         };
         Box::pin(async move {
             let done = self.lifecycle.transition(&op, request).await?;
@@ -125,6 +126,7 @@ impl Reconcilable for Start {
                 .to_owned(),
             action: LifecycleAction::Start,
             generation: None,
+            force: false,
         };
         Box::pin(async move { Ok(self.lifecycle.reconcile(&at, &request).await?) })
     }

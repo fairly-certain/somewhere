@@ -44,6 +44,7 @@ fn transition(target: Target, action: LifecycleAction) -> TransitionRequest {
         resource: target.resource,
         action,
         generation: target.generation,
+        force: false,
     }
 }
 

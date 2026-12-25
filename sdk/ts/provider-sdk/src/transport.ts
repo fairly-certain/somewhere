@@ -954,6 +954,7 @@ export class Protocol2Server<TConfig, TInstance extends ComputeInstance> {
           const receipt = await instance.stop(op, {
             resource: req.resource,
             generation: req.generation,
+            ...(req.force ? { force: true } : {}),
           });
           return transitionReceiptToWire(receipt);
         }

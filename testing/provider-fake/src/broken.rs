@@ -313,6 +313,7 @@ impl Executor for Variant {
                     resource: request.machine.clone(),
                     action: LifecycleAction::Start,
                     generation: None,
+                    force: false,
                 };
                 Lifecycle::transition(&self.fake, op, start).await?;
             }

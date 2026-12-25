@@ -85,6 +85,7 @@ fn request(call: &EffectCall<'_>) -> TransitionRequest {
             .to_owned(),
         action: LifecycleAction::Start,
         generation: None,
+        force: false,
     }
 }
 

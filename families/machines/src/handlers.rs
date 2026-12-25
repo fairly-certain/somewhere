@@ -285,6 +285,7 @@ impl<S> Transition<S> {
             resource: name,
             action: self.action,
             generation: None,
+            force: false,
         };
         Ok((lifecycle, request, id, served.kind))
     }

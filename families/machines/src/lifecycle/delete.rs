@@ -289,6 +289,7 @@ impl DeleteTarget {
                     resource: machine.to_owned(),
                     action: LifecycleAction::Stop,
                     generation: None,
+                    force: false,
                 };
                 let stopped_receipt = retry_rate_limited(clock.as_ref(), op.deadline, || {
                     verbs.lifecycle.transition(op, stop.clone())

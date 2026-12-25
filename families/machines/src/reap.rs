@@ -279,6 +279,7 @@ fn stop_req(machine: &str) -> TransitionRequest {
         resource: machine.to_owned(),
         action: LifecycleAction::Stop,
         generation: None,
+        force: false,
     }
 }
 

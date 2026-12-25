@@ -1174,6 +1174,7 @@ mod tests {
                     resource: initial.name.clone(),
                     action: LifecycleAction::Start,
                     generation: Some(initial.generation),
+                    force: false,
                 },
             )
             .await

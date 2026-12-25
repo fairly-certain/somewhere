@@ -788,6 +788,7 @@ mod tests {
             resource: "int-0002".into(),
             action: LifecycleAction::Stop,
             generation: None,
+            force: false,
         };
         poll_once(fc.transition(&make_op("machine.stop.v1", 1), req.clone())).expect("stop");
         poll_once(fc.transition(&make_op("machine.delete.v1", 2), req)).expect("delete stop");

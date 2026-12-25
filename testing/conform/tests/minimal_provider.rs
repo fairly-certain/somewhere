@@ -181,6 +181,7 @@ fn unseed_machine(factory: &Factory, config: &InstanceConfig, deps: &Deps) {
                 resource: SEED.into(),
                 action: LifecycleAction::Stop,
                 generation: None,
+                force: false,
             },
         ))
         .expect("stop seed");

@@ -491,6 +491,9 @@ pub struct TransitionRequest {
     /// The Generation the caller read, when the transition must find it unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub generation: Option<ResourceGeneration>,
+    /// When true on a stop, ask the provider to force-stop even if graceful shutdown or snapshotting fails.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub force: bool,
 }
 
 /// A performed transition's answer.
@@ -984,5 +987,29 @@ mod tests {
         let at = op.lookup();
         assert_eq!(at, LookupContext::new(op.attempt, daemon, capability));
         assert_eq!(at.key, op.key);
+    }
+
+    #[test]
+    fn transition_request_force_omits_when_false_and_round_trips_when_true() {
+        let normal = TransitionRequest {
+            resource: "m1".into(),
+            action: LifecycleAction::Stop,
+            generation: None,
+            force: false,
+        };
+        let normal_json = serde_json::to_value(&normal).expect("serialize normal");
+        assert!(normal_json.get("force").is_none());
+        let decoded: TransitionRequest = serde_json::from_value(normal_json).expect("deserialize");
+        assert_eq!(decoded, normal);
+
+        let forced = TransitionRequest {
+            force: true,
+            ..normal
+        };
+        let forced_json = serde_json::to_value(&forced).expect("serialize forced");
+        assert_eq!(forced_json.get("force"), Some(&serde_json::json!(true)));
+        let decoded_forced: TransitionRequest =
+            serde_json::from_value(forced_json).expect("deserialize forced");
+        assert_eq!(decoded_forced, forced);
     }
 }

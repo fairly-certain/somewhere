@@ -316,6 +316,7 @@ fn transition(name: &str, action: LifecycleAction) -> TransitionRequest {
         resource: name.into(),
         action,
         generation: None,
+        force: false,
     }
 }
 

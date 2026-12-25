@@ -341,6 +341,7 @@ impl Execute for Start {
             resource: member(call.arguments, "machine"),
             action: self.action,
             generation: None,
+            force: false,
         };
         let fake = self.fake.clone();
         Box::pin(async move {
@@ -366,6 +367,7 @@ impl Reconcilable for Start {
             resource: member(call.arguments, "machine"),
             action: self.action,
             generation: None,
+            force: false,
         };
         Box::pin(async move {
             let disposition = Lifecycle::reconcile(&fake, &at, &request)

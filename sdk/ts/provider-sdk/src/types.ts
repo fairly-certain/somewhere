@@ -353,12 +353,14 @@ export function allocationReceiptToWire(r: AllocationReceipt): Record<string, Js
 export interface Target {
   resource: string;
   generation?: number;
+  force?: boolean;
 }
 
 export interface TransitionRequest {
   resource: string;
   action: LifecycleAction;
   generation?: number;
+  force?: boolean;
 }
 
 export interface TransitionReceipt {

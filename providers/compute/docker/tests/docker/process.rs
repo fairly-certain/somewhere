@@ -129,6 +129,7 @@ fn the_conformance_suite_passes_every_line_through_the_process() {
             resource: "paused".into(),
             action: sw_compute::LifecycleAction::Start,
             generation: None,
+            force: false,
         },
     ))
     .expect("started");
@@ -324,6 +325,7 @@ fn a_large_upload_above_four_mib_succeeds_through_the_process() {
                     resource: "bigbox".into(),
                     action: sw_compute::LifecycleAction::Start,
                     generation: None,
+                    force: false,
                 },
             )
             .await
