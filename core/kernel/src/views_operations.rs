@@ -12,11 +12,13 @@ use crate::error::{Code, Refusal};
 use crate::fold::ViewPage;
 use crate::id::OperationId;
 use crate::kernel::{Core, ViewRequest};
+use crate::notify::Order;
 use crate::operation::Operation;
 use crate::reason;
 use crate::retention::{
     DURABLE_ENTRY_WINDOW, entry_window_after_seq_conn, operation_last_seq_conn,
 };
+use crate::views_operations_newest::{Newest, Stopped};
 
 const KNOWN_STATES: &[&str] = &[
     "accepted",
@@ -45,14 +47,14 @@ pub(crate) fn operation_row_live(core: &Core, record: &Operation) -> Value {
     row
 }
 
-fn parse_after_seq(request: &ViewRequest) -> Result<u64, Refusal> {
-    match request.arguments.get("after_seq") {
-        None => Ok(0),
-        Some(raw) => raw.trim().parse::<u64>().map_err(|_| {
+fn parse_seq(request: &ViewRequest, name: &str) -> Result<Option<u64>, Refusal> {
+    match request.arguments.get(name) {
+        None => Ok(None),
+        Some(raw) => raw.trim().parse::<u64>().map(Some).map_err(|_| {
             Refusal::new(
                 Code::Failed,
                 reason::SW_ARGUMENTS_INVALID,
-                format!("after_seq {raw:?} must be a non-negative integer"),
+                format!("{name} {raw:?} must be a non-negative integer"),
             )
         }),
     }
@@ -108,7 +110,7 @@ fn is_internal_operation(core: &Core, record: &Operation) -> bool {
         || record.capability.as_str().ends_with(".owner.v1")
 }
 
-fn matches_filters(
+pub(crate) fn matches_filters(
     core: &Core,
     request: &ViewRequest,
     after_seq: u64,
@@ -130,7 +132,7 @@ fn matches_filters(
     true
 }
 
-fn min_operation_id() -> OperationId {
+pub(crate) fn min_operation_id() -> OperationId {
     OperationId::from_parts(jiff::Timestamp::UNIX_EPOCH, 0)
 }
 
@@ -138,13 +140,34 @@ fn min_operation_id() -> OperationId {
 /// `after_seq`, `states`, and `limit` (defaulting to `128` when neither `limit` nor
 /// `request.budget.rows` is supplied), excluding internal lifetime/compaction/owner Operations,
 /// sorted by `(last_seq, operation_id)` ascending, and carrying `scan_seq`/`scan_cursor`/`has_more`
-/// watermarks on `ViewPage::arguments`.
+/// watermarks on `ViewPage::arguments`. `order=newest` reads the other way, from `before_seq`
+/// or the newest, as [`crate::views_operations_newest`] says.
 pub(crate) fn operations_page(core: &Core, request: &ViewRequest) -> Result<ViewPage, Refusal> {
-    let after_seq = parse_after_seq(request)?;
+    let after_seq = parse_seq(request, "after_seq")?.unwrap_or(0);
+    let before_seq = parse_seq(request, "before_seq")?;
+    let order = Order::parse("operations", &request.arguments)?;
     let states = parse_states(request)?;
     let explicit_limit = parse_limit(request)?;
     let effective_limit =
         explicit_limit.unwrap_or_else(|| request.budget.rows.unwrap_or(DEFAULT_LIMIT));
+
+    if order == Order::Newest {
+        let newest = Newest {
+            after_seq,
+            before_seq: before_seq.unwrap_or(u64::MAX),
+            states: states.as_ref(),
+            limit: effective_limit,
+        };
+        return newest_page(core, request, &newest);
+    }
+    if before_seq.is_some() {
+        return Err(Refusal::new(
+            Code::Failed,
+            reason::SW_ARGUMENTS_INVALID,
+            "before_seq reads back from a seq, so it needs order=newest",
+        )
+        .with_hint("Pass order=newest with before_seq, or after_seq to read forwards."));
+    }
 
     let tip_seq = core.retention.last_seq.get();
     let evicted_max = core.retention.evicted_max_seq;
@@ -297,4 +320,38 @@ pub(crate) fn operations_page(core: &Core, request: &ViewRequest) -> Result<View
         "has_more": has_more,
     }));
     Ok(view_page)
+}
+
+/// The `order=newest` page. Its `scan_seq` is the lowest seq it answered for, which is the next
+/// page's `before_seq`, and zero once there is nothing further back.
+fn newest_page(
+    core: &Core,
+    request: &ViewRequest,
+    newest: &Newest<'_>,
+) -> Result<ViewPage, Refusal> {
+    let (rows, stopped) = newest.read(core, request)?;
+    let mut page = crate::kernel::page(core, "operations", rows, request)?;
+    let last_row = page.rows.last().and_then(|r| r["seq"].as_u64());
+    let scan_seq = match stopped {
+        _ if page.omissions.rows > 0 => last_row.unwrap_or(0),
+        Stopped::Full => last_row.unwrap_or(0),
+        Stopped::At(seq) => seq,
+        Stopped::End => 0,
+    };
+    let has_more = scan_seq > 0;
+    if let Some(cov) = page.coverage.first_mut() {
+        cov.complete = !has_more;
+        if has_more {
+            cov.detail = Some(format!(
+                "scanned back to seq {scan_seq}; pass order=newest and before_seq={scan_seq} to continue"
+            ));
+        }
+    }
+    page.arguments = Some(json!({
+        "order": Order::Newest.as_str(),
+        "after_seq": newest.after_seq,
+        "scan_seq": scan_seq,
+        "has_more": has_more,
+    }));
+    Ok(page)
 }

@@ -612,3 +612,25 @@ fn dropping_kernel_closes_cached_retention_reader_before_reopen() {
     let reopened = open(&path, 4, later);
     assert_eq!(reopened.operation(op).unwrap().id, op);
 }
+
+#[test]
+fn the_newest_first_window_is_a_bounded_primary_key_search() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store.db");
+    drop(open(&path, 1, Timestamp::UNIX_EPOCH));
+    let conn = Connection::open(&path).unwrap();
+    let plan: Vec<String> = conn
+        .prepare(&format!(
+            "EXPLAIN QUERY PLAN {}",
+            crate::retention::keys::ENTRY_WINDOW_BEFORE_SEQ
+        ))
+        .unwrap()
+        .query_map((0_i64, i64::MAX, 1_024_i64), |row| row.get(3))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(
+        plan,
+        ["SEARCH entries USING INTEGER PRIMARY KEY (rowid>? AND rowid<?)"]
+    );
+}

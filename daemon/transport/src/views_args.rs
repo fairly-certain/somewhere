@@ -42,7 +42,7 @@ fn view_specific_args(view: &str) -> &'static [&'static str] {
         "issues" => &["severity", "category", "host", "machine"],
         "client_devices" => &["active_only"],
         "operation" | "resume" => &["operation"],
-        "operations" => &["after_seq", "states", "limit"],
+        "operations" => &["order", "after_seq", "before_seq", "states", "limit"],
         "export" => &["operation", "format"],
         "evidence" => &["ref", "selector", "destination", "cached"],
         "registry" => &["terms", "domain", "target", "capability", "callable"],

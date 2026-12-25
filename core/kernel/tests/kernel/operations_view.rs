@@ -63,7 +63,7 @@ fn any_schema() -> SchemaDoc {
     SchemaDoc::parse(r#"{"type":"object"}"#).expect("schema")
 }
 
-fn open_kernel(path: &std::path::Path, now: Timestamp) -> Kernel {
+pub(crate) fn open_kernel(path: &std::path::Path, now: Timestamp) -> Kernel {
     let mut builder = RegistryBuilder::new(1);
     for cap in ["work.ok.v1", "work.fail.v1"] {
         builder
@@ -89,32 +89,14 @@ fn open_kernel(path: &std::path::Path, now: Timestamp) -> Kernel {
     kernel
 }
 
-fn submit_one(
+pub(crate) fn submit_one(
     kernel: &mut Kernel,
     cap: &str,
     key: &str,
     fail: bool,
     now: Timestamp,
 ) -> OperationId {
-    let Submitted::Accepted { operation, .. } = kernel
-        .submit(
-            Intent {
-                principal: Principal::Person("example@mac".into()),
-                delegation: None,
-                parent: None,
-                key: IntentKey::new(key).expect("key"),
-                capability: CapabilityName::new(cap).expect("cap"),
-                arguments: json!({}),
-                expires: None,
-                preconditions: Vec::new(),
-                context: ContextId::default(),
-            },
-            now,
-        )
-        .expect("submit")
-    else {
-        panic!("expected Accepted for {key}");
-    };
+    let operation = accept_one(kernel, cap, key, now);
     let req = kernel
         .step(now)
         .expect("step")
@@ -146,6 +128,30 @@ fn submit_one(
             now,
         )
         .expect("effect_done");
+    operation
+}
+
+/// Submits an Operation and leaves it accepted.
+pub(crate) fn accept_one(kernel: &mut Kernel, cap: &str, key: &str, now: Timestamp) -> OperationId {
+    let Submitted::Accepted { operation, .. } = kernel
+        .submit(
+            Intent {
+                principal: Principal::Person("example@mac".into()),
+                delegation: None,
+                parent: None,
+                key: IntentKey::new(key).expect("key"),
+                capability: CapabilityName::new(cap).expect("cap"),
+                arguments: json!({}),
+                expires: None,
+                preconditions: Vec::new(),
+                context: ContextId::default(),
+            },
+            now,
+        )
+        .expect("submit")
+    else {
+        panic!("expected Accepted for {key}");
+    };
     operation
 }
 

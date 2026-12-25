@@ -108,7 +108,9 @@ const BUILTIN_ARGUMENTS: &[(&str, &[(&str, &str)])] = &[
     (
         "operations",
         &[
+            ("order", "<optional oldest|newest>"),
             ("after_seq", "<optional journal seq>"),
+            ("before_seq", "<optional journal seq, with order=newest>"),
             ("states", "<optional comma-separated states>"),
             ("limit", "<optional 1..=512>"),
         ],
@@ -510,7 +512,7 @@ pub(crate) fn operation_state_and_waiting(
 
 /// Builds the paged built-in `operations` View in `request.context`, filtered by optional
 /// `after_seq`, `states`, and `limit`, excluding internal lifetime/compaction/owner Operations,
-/// sorted by `(last_seq, operation_id)` ascending, with `scan_seq`/`scan_cursor`/`has_more`.
+/// sorted by `(last_seq, operation_id)` ascending, or descending with `order=newest`, with `scan_seq`/`scan_cursor`/`has_more`.
 pub(crate) fn operations_page(
     core: &Core,
     request: &crate::kernel::ViewRequest,

@@ -1319,6 +1319,7 @@ async fn strict_view_query_validation_rejects_unknown_params_on_http_and_mcp() {
     // 4. Legitimate documented query params continue to work.
     for path in [
         "/v1/views/operations?limit=10&states=running&after_seq=0",
+        "/v1/views/operations?order=newest&before_seq=9&limit=10",
         "/v1/views/machines?machine=local/m1&refresh=true",
         "/v1/views/registry?terms=ping&domain=echo",
         "/v1/views/generations?context=work",

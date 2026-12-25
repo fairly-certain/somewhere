@@ -290,6 +290,7 @@ pub(crate) const DURABLE_ENTRY_WINDOW: usize = 1_024;
 pub(crate) struct EntryWindow {
     pub(crate) entries: Vec<(Seq, OperationId)>,
     pub(crate) raw_row_count: usize,
+    /// The seq of the last row read, in the window's own order.
     pub(crate) last_raw_seq: Option<Seq>,
 }
 
@@ -312,14 +313,35 @@ pub(crate) fn entry_window_after_seq_conn(
          ORDER BY seq ASC
          LIMIT ?2",
     )?;
-    let rows = statement.query_map((after, max_rows), |row| {
-        Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-    })?;
+    entry_window(statement.query((after, max_rows))?)
+}
+
+pub(crate) const ENTRY_WINDOW_BEFORE_SEQ: &str = "SELECT seq, operation
+         FROM entries
+         WHERE seq > ?1 AND seq < ?2
+         ORDER BY seq DESC
+         LIMIT ?3";
+
+/// [`entry_window_after_seq_conn`] backwards: up to `limit` pairs strictly between `after_seq`
+/// and `before_seq`, the highest `seq` first. `last_raw_seq` is the lowest it read.
+pub(crate) fn entry_window_before_seq_conn(
+    conn: &Connection,
+    after_seq: Seq,
+    before_seq: Seq,
+    limit: usize,
+) -> Result<EntryWindow, StoreError> {
+    let bound = |seq: Seq| i64::try_from(seq.get()).unwrap_or(i64::MAX);
+    let max_rows = i64::try_from(limit).unwrap_or(i64::MAX);
+    let mut statement = conn.prepare_cached(ENTRY_WINDOW_BEFORE_SEQ)?;
+    entry_window(statement.query((bound(after_seq), bound(before_seq), max_rows))?)
+}
+
+fn entry_window(mut rows: rusqlite::Rows<'_>) -> Result<EntryWindow, StoreError> {
     let mut entries = Vec::new();
     let mut raw_row_count = 0usize;
     let mut last_raw_seq = None;
-    for row in rows {
-        let (seq_raw, op_raw) = row?;
+    while let Some(row) = rows.next()? {
+        let (seq_raw, op_raw) = (row.get::<_, i64>(0)?, row.get::<_, String>(1)?);
         raw_row_count += 1;
         if let Ok(seq_u64) = u64::try_from(seq_raw) {
             let seq = Seq::new(seq_u64);

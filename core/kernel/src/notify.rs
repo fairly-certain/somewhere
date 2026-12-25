@@ -106,10 +106,10 @@ pub const OPERATIONS_SOURCE: &str = "operations";
 /// Maximum number of notification rows retained in memory alongside per-rule TTLs (F202).
 pub const MAX_NOTIFICATION_ROWS: usize = 1_024;
 
-/// The optional ordering argument on the `notifications` View.
+/// The optional ordering argument on the `notifications` and `operations` Views.
 pub(crate) const ORDER_ARG: &str = "order";
 
-/// The row order of a `notifications` View read.
+/// The row order of a `notifications` or `operations` View read.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum Order {
     /// First seen first, the default for backwards compatibility.
@@ -127,7 +127,8 @@ impl Order {
         }
     }
 
-    pub(crate) fn parse(arguments: &BTreeMap<String, String>) -> Result<Self, Refusal> {
+    /// The order `arguments` ask of `view`.
+    pub(crate) fn parse(view: &str, arguments: &BTreeMap<String, String>) -> Result<Self, Refusal> {
         let Some(raw) = arguments.get(ORDER_ARG) else {
             return Ok(Order::Oldest);
         };
@@ -137,11 +138,11 @@ impl Order {
             other => Err(Refusal::new(
                 Code::Failed,
                 reason::SW_ARGUMENTS_INVALID,
-                format!("notifications order must be \"oldest\" or \"newest\", not {other:?}"),
+                format!("{view} order must be \"oldest\" or \"newest\", not {other:?}"),
             )
-            .with_hint(
-                "Read sw://views/notifications?order=newest or sw://views/notifications?order=oldest.",
-            )),
+            .with_hint(format!(
+                "Read sw://views/{view}?order=newest or sw://views/{view}?order=oldest."
+            ))),
         }
     }
 }
@@ -387,7 +388,7 @@ impl Router {
         context: &ContextId,
         now: Timestamp,
     ) -> Result<ViewPage, Refusal> {
-        let order = Order::parse(arguments)?;
+        let order = Order::parse("notifications", arguments)?;
         let fold_digest = self
             .digest()
             .map_err(|e| Refusal::new(Code::Failed, reason::SW_VIEW_UNKNOWN, e.to_string()))?;

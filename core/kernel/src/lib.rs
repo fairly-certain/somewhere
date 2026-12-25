@@ -94,6 +94,7 @@ mod snapshot;
 mod undo;
 mod views;
 mod views_operations;
+mod views_operations_newest;
 mod views_runtime;
 mod wake;
 pub mod workspace;

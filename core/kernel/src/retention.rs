@@ -30,7 +30,7 @@ pub(crate) use keys::INTENT_KEYS_TABLE;
 pub(crate) use keys::{
     DURABLE_ENTRY_WINDOW, ReadCache, ReaderCell, ResourceDisposition, check_existing_intent,
     ensure_decisions_index, ensure_intent_keys, entry_window_after_seq_conn,
-    operation_last_seq_conn, record_intent_keys,
+    entry_window_before_seq_conn, operation_last_seq_conn, record_intent_keys,
 };
 
 /// Default maximum number of unpinned settled Operation records kept in memory.

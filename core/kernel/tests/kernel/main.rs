@@ -20,6 +20,7 @@ mod invariant;
 mod lent_approval;
 mod model;
 mod operations_view;
+mod operations_view_newest;
 #[cfg(feature = "faults")]
 mod owed;
 mod ownership;
