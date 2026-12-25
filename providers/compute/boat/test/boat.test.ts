@@ -402,7 +402,7 @@ describe("provider-boat manifest and configuration", () => {
     const payload = new Uint8Array(INLINE_STDIN_MAX_BYTES * 2 + 123);
     payload.fill(65);
     const expectedSha = new Bun.CryptoHasher("sha256").update(payload).digest("hex");
-    const app = createBoatProvider();
+    const app = createBoatProvider({ commandStdin: false });
     const fakeNet = {
       async http(_dest: string, req: { method: string; path: string; json?: { command?: string } }): Promise<HttpResponse> {
         const mk = (body: unknown): HttpResponse => {

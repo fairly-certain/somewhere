@@ -56,7 +56,7 @@ describe("provider-boat uses the shared provider-sdk exec hardening primitives",
       },
     } as unknown as Net;
 
-    const app = boat.createBoatProvider();
+    const app = boat.createBoatProvider({ commandStdin: false });
     const inst = await app.spec.configure({}, { instance: "boat", clock, net: fakeNet });
     const ran = await inst.run!(
       { attempt: { operation: "op-dd", restart: 0, fence: 1 }, key: "k-dd", daemon: {}, capability: "exec", signal: new AbortController().signal },

@@ -157,7 +157,7 @@ describe("provider-boat command size", () => {
   });
 
   test("a command and its stdin can both be staged, under step keys that never repeat", async () => {
-    await withRig({}, async ({ mock, inst, commands }) => {
+    await withRig({ provider: { commandStdin: false } }, async ({ mock, inst, commands }) => {
       mock.seedSandbox({ name: "both", state: "running", labels: owned });
       const stdin = new Uint8Array(100 * 1024).map((_, i) => i % 251);
       const sink = collect();
@@ -267,7 +267,7 @@ describe("provider-boat command size", () => {
   test("when stdin staging fails after the script was staged, the script is removed and the command never runs", async () => {
     const intercept = (req: Req) =>
       req.headers?.["Idempotency-Key"] === "k-leak-stdin-0" ? mkResp(500, { error: "internal", message: "chunk upload failed" }) : undefined;
-    await withRig({ intercept }, async ({ mock, inst, commands }) => {
+    await withRig({ intercept, provider: { commandStdin: false } }, async ({ mock, inst, commands }) => {
       mock.seedSandbox({ name: "leak", state: "running", labels: owned });
       const err = await caught(
         inst.run!(

@@ -442,7 +442,17 @@ export async function startMockBoat(dir: string, port = 0, options?: MockBoatOpt
             e2bigReply();
             return;
           }
+          if (parsedBody.stdin !== undefined && typeof parsedBody.stdin !== "string") {
+            recordAndSend(400, { error: "invalid_request", message: "stdin must be a string" });
+            return;
+          }
+          if (Buffer.byteLength(parsedBody.stdin ?? "", "utf8") > 5_000_000) {
+            recordAndSend(413, { error: "stdin_too_large", message: "stdin is over 5 MB" });
+            return;
+          }
           proc = spawnSync("sh", ["-c", parsedBody.command], {
+            input: parsedBody.stdin ?? "",
+            maxBuffer: 8 * 1024 * 1024,
             cwd: runDir,
             timeout: timeoutMs,
           });

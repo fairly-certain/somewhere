@@ -55,6 +55,8 @@ import {
   serveInventoryPage,
   shellQuote,
   sleepAbortable,
+  sha256Hex,
+  stagedStdinPaths,
   stageStdinVerified,
   State,
   SW_PROVIDER_RATE_LIMITED,
@@ -121,6 +123,20 @@ export const COMMAND_INLINE_MAX_BYTES = 96 * 1024;
 const COMMAND_WRAPPER_RESERVE_BYTES = 2 * 1024;
 /** Bytes a staged chunk's upload command adds around its base64 payload: a bound, not a measure. */
 const STAGE_CHUNK_COMMAND_OVERHEAD_BYTES = 512;
+/**
+ * Raw bytes sent as one command's `stdin`, which boat.dev takes up to 5 MB of. Bytes that are
+ * not plain text travel as base64, a third longer, so this is 4 MiB on the wire.
+ */
+export const COMMAND_STDIN_CHUNK_BYTES = 3 * 1024 * 1024;
+const COMMAND_STDIN_MAX_BYTES = (COMMAND_STDIN_CHUNK_BYTES / 3) * 4;
+/** What the one probe of a process sends to learn whether commands really get their `stdin`. */
+const STDIN_PROBE_TEXT = "sw-stdin-probe";
+
+/** The bytes as text boat.dev can carry unchanged, or undefined when they need base64. */
+function plainText(bytes: Uint8Array): string | undefined {
+  for (const b of bytes) if (b !== 0x0a && b !== 0x09 && (b < 0x20 || b > 0x7e)) return undefined;
+  return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString("latin1");
+}
 /** Longest a delete waits for a sandbox that is still moving (`archiving` after a stop) to settle. */
 export const DELETE_SETTLE_TIMEOUT_MS = 90_000;
 const DELETE_SETTLE_POLL_MS = 500;
@@ -164,6 +180,8 @@ export interface BoatProviderOptions extends OperationsLedgerOptions {
   detachedPollIntervalMs?: number;
   /** Largest command sent as it stands, in bytes. Default {@link COMMAND_INLINE_MAX_BYTES}. */
   commandInlineMaxBytes?: number;
+  /** Whether commands get their `stdin` field. Default: asked once of the first sandbox that needs it. */
+  commandStdin?: boolean;
   /** Budget of a delete's wait for a moving sandbox. Default {@link DELETE_SETTLE_TIMEOUT_MS}. */
   deleteSettleTimeoutMs?: number;
   deleteSettlePollMs?: number;
@@ -412,6 +430,7 @@ class BoatInstance implements ComputeInstance {
   private readonly deleteSettlePollMs: number;
   private readonly execGuard: ExecConcurrencyGuard;
   private readonly operationsLedgerEnabled: boolean;
+  private commandStdin: Promise<boolean> | undefined;
 
   constructor(
     private readonly instanceId: string,
@@ -440,6 +459,7 @@ class BoatInstance implements ComputeInstance {
     if (!Number.isInteger(this.commandInlineMaxBytes) || this.commandInlineMaxBytes < 2 * STAGE_CHUNK_COMMAND_OVERHEAD_BYTES) {
       throw new RangeError(`commandInlineMaxBytes must be an integer of at least ${2 * STAGE_CHUNK_COMMAND_OVERHEAD_BYTES}, got ${this.commandInlineMaxBytes}`);
     }
+    if (runtimeOptions?.commandStdin !== undefined) this.commandStdin = Promise.resolve(runtimeOptions.commandStdin);
     this.deleteSettleTimeoutMs = runtimeOptions?.deleteSettleTimeoutMs ?? DELETE_SETTLE_TIMEOUT_MS;
     this.deleteSettlePollMs = runtimeOptions?.deleteSettlePollMs ?? DELETE_SETTLE_POLL_MS;
     this.fileTransfer = createExecFallbackFileTransfer({
@@ -787,7 +807,30 @@ class BoatInstance implements ComputeInstance {
         options.signal,
         machineName,
         options.httpTimeoutMs,
+        options.stdin,
       );
+  }
+
+  /**
+   * Whether boat.dev hands a command the `stdin` sent with it. It is asked once per process with
+   * a harmless command: a caller's own command cannot be the test, because one that ran with its
+   * input missing cannot be run again. Only an answer is kept; a failed probe is asked again.
+   */
+  private takesCommandStdin(exec: GuestExec): Promise<boolean> {
+    if (this.commandStdin) return this.commandStdin;
+    const asked: Promise<boolean> = exec("cat", { tag: "stdin-probe", timeoutSeconds: 15, stdin: STDIN_PROBE_TEXT }).then(
+      (res) => {
+        if (res.kind === "ran" && res.exitCode === 0) return res.stdout === STDIN_PROBE_TEXT;
+        this.commandStdin = undefined;
+        return false;
+      },
+      () => {
+        this.commandStdin = undefined;
+        return false;
+      },
+    );
+    this.commandStdin = asked;
+    return asked;
   }
 
   private async waitForGuestExecReady(
@@ -1193,6 +1236,7 @@ class BoatInstance implements ComputeInstance {
     signal?: AbortSignal,
     machineName?: string,
     httpTimeoutMs?: number,
+    stdin?: string,
   ): Promise<GuestExecResult> {
     const resourceLabel = machineName ?? sandboxId;
     return await this.execGuard.run(
@@ -1203,7 +1247,7 @@ class BoatInstance implements ComputeInstance {
           key,
           "POST",
           `/sandboxes/${encodeURIComponent(sandboxId)}/commands`,
-          { command, timeoutSeconds },
+          { command, timeoutSeconds, ...(stdin !== undefined ? { stdin } : {}) },
           signal,
           undefined,
           httpTimeoutMs ?? Math.max(30_000, timeoutSeconds * 1000 + 15_000),
@@ -1287,7 +1331,10 @@ class BoatInstance implements ComputeInstance {
     // Bytes of the largest single command boat.dev is sent to run `c`.
     const wireBytes = (c: string): number => (detached ? detachedLaunchCommandBytes(c) : Buffer.byteLength(c));
     const stagedPaths: string[] = [];
-    const stage = (bytes: Uint8Array, tagPrefix: string) =>
+    let commandStdin: string | undefined;
+    const stage = async (bytes: Uint8Array, tagPrefix: string) => {
+      const chunksOnStdin = await this.takesCommandStdin(exec);
+      return await
       stageStdinVerified({
         // Each staged file has step tags of its own, so no two steps of one run share an idempotency key.
         exec: (c, options) => exec(c, { ...options, tag: `${tagPrefix}${options.tag}` }),
@@ -1297,10 +1344,14 @@ class BoatInstance implements ComputeInstance {
         resource: request.machine,
         label: "forge-boat",
         signal: cx.signal,
-        // A chunk travels as base64 inside one command, which must itself stay under the ceiling.
-        chunkBytes: Math.min(STAGE_STDIN_CHUNK_BYTES, Math.floor((maxBytes - STAGE_CHUNK_COMMAND_OVERHEAD_BYTES) / 4) * 3),
+        chunksOnStdin,
+        // A chunk inside the command, as base64, must itself stay under the command's ceiling.
+        chunkBytes: chunksOnStdin
+          ? COMMAND_STDIN_CHUNK_BYTES
+          : Math.min(STAGE_STDIN_CHUNK_BYTES, Math.floor((maxBytes - STAGE_CHUNK_COMMAND_OVERHEAD_BYTES) / 4) * 3),
         concurrency: Math.min(STAGE_STDIN_CONCURRENCY, this.execGuard.maxParallelPerSandbox),
       });
+    };
 
     try {
       // A command boat.dev cannot be sent as it stands is staged as a script and run by a short launcher.
@@ -1316,8 +1367,20 @@ class BoatInstance implements ComputeInstance {
           request.stdin.byteLength <= INLINE_STDIN_MAX_BYTES
             ? `printf '%s' '${Buffer.from(request.stdin).toString("base64")}' | base64 -d | { ${command}; }`
             : undefined;
+        const text = plainText(request.stdin);
+        const oneRequest = !detached && request.stdin.byteLength <= (text === undefined ? COMMAND_STDIN_CHUNK_BYTES : COMMAND_STDIN_MAX_BYTES);
         if (inline !== undefined && wireBytes(inline) <= maxBytes) {
           command = inline;
+        } else if (oneRequest && (await this.takesCommandStdin(exec))) {
+          // One request carries the command and its input. The guest writes the input to a file of
+          // its own and checks the digest before the command starts, as it does for staged input.
+          const { remotePath } = stagedStdinPaths(this.instanceId, cx.key);
+          const file = shellQuote(remotePath);
+          commandStdin = text ?? Buffer.from(request.stdin).toString("base64");
+          command =
+            `(umask 077; set -C; ${text === undefined ? "base64 -d" : "cat"} > ${file}) || ` +
+            `{ rm -f ${file}; echo "forge-boat: could not store the command's stdin" >&2; exit 125; }; ` +
+            buildStagedStdinRunCommand({ remotePath, sha256: sha256Hex(request.stdin), command, label: "forge-boat" });
         } else {
           const staged = await stage(request.stdin, "");
           // Nothing can be removed from a sandbox that is not running.
@@ -1364,7 +1427,7 @@ class BoatInstance implements ComputeInstance {
 
     let ran: GuestExecResult;
     try {
-      ran = await this.execSingleCommand(found.id, cx.key, command, Math.min(600, Math.max(1, Math.ceil(request.timeoutMs / 1000))), cx.signal, request.machine);
+      ran = await this.execSingleCommand(found.id, cx.key, command, Math.min(600, Math.max(1, Math.ceil(request.timeoutMs / 1000))), cx.signal, request.machine, undefined, commandStdin);
     } catch (err) {
       // A refusal means boat.dev ran nothing, so the command's own cleanup never happens. After
       // an unknown outcome the command may still be running and reading what was staged.

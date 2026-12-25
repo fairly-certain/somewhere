@@ -1,0 +1,143 @@
+/**
+ * A command's input goes in the `stdin` field of the request that runs it, where a 700 KB input
+ * once cost seventeen more.
+ */
+import { describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  SW_META_INSTANCE,
+  type ComputeInstance,
+  type HttpResponse,
+  type Net,
+} from "../../../../sdk/ts/provider-sdk/src/index.ts";
+import { COMMAND_STDIN_CHUNK_BYTES, createBoatProvider } from "../src/provider.ts";
+import { startMockBoat, type RunningMockBoat } from "./mock-boat.ts";
+
+const INSTANCE = "boat-stdin";
+const clock = { now: () => new Date("2026-12-25T00:00:00Z"), isManual: () => false };
+const labels = { [SW_META_INSTANCE]: INSTANCE };
+
+interface Sent {
+  method: string;
+  path: string;
+  json?: { command?: string; stdin?: string };
+}
+
+interface Rig {
+  mock: RunningMockBoat;
+  inst: ComputeInstance;
+  sent: Sent[];
+}
+
+const commandsOf = (sent: Sent[]) => sent.filter((r) => r.path.endsWith("/commands"));
+
+/** Boat over a socket to the mock; `rewrite` edits a request on its way. */
+async function withRig(rewrite: (req: Sent) => Sent, body: (rig: Rig) => Promise<void>): Promise<void> {
+  const dir = mkdtempSync(join(tmpdir(), "boat-stdin-"));
+  const mock = await startMockBoat(dir, 0);
+  try {
+    const sent: Sent[] = [];
+    const net = {
+      async http(_dest: string, req: Sent & { headers?: Record<string, string> }): Promise<HttpResponse> {
+        sent.push(req);
+        const out = rewrite(req);
+        const resp = await fetch(`${mock.baseUrl}${req.path}`, {
+          method: req.method,
+          headers: { Authorization: `Bearer ${mock.token}`, "Content-Type": "application/json", ...(req.headers ?? {}) },
+          body: out.json !== undefined ? JSON.stringify(out.json) : undefined,
+          tls: { rejectUnauthorized: false },
+        } as RequestInit);
+        const text = await resp.text();
+        return {
+          status: resp.status,
+          headers: [],
+          body: new TextEncoder().encode(text),
+          text: () => text,
+          json: <T>() => JSON.parse(text) as T,
+          header: (name: string) => resp.headers.get(name) ?? undefined,
+        };
+      },
+    } as unknown as Net;
+    const app = createBoatProvider({ base: mock.baseUrl, deleteSettlePollMs: 5 });
+    const inst = await app.spec.configure({}, { instance: INSTANCE, clock, net });
+    await body({ mock, inst, sent });
+  } finally {
+    await mock.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+async function run(inst: ComputeInstance, key: string, machine: string, argv: string[], stdin?: Uint8Array) {
+  const out: Buffer[] = [];
+  const err: Buffer[] = [];
+  const ran = await inst.run!(
+    { attempt: { operation: `op-${key}`, restart: 0, fence: 1 }, key, daemon: {}, capability: "exec", signal: new AbortController().signal },
+    { machine, argv, dir: "home", timeoutMs: 30_000, timeoutRaw: "PT30S", ...(stdin ? { stdin } : {}) },
+    { stdout: async (c) => void out.push(Buffer.from(c)), stderr: async (c) => void err.push(Buffer.from(c)), truncated: () => {} },
+  );
+  return { ran, stdout: Buffer.concat(out).toString("utf8"), stderr: Buffer.concat(err).toString("utf8") };
+}
+
+const sha = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
+const binary = (size: number) => new Uint8Array(size).map((_, i) => (i * 31 + (i >> 8)) % 256);
+const same = (req: Sent) => req;
+
+describe("provider-boat command stdin", () => {
+  test("large text and binary input each travel in the one request that runs the command", async () => {
+    await withRig(same, async ({ mock, inst, sent }) => {
+      mock.seedSandbox({ name: "m", state: "running", labels });
+      const text = Buffer.from("line of text\n".repeat(60_000));
+      const bytes = binary(700_001);
+
+      const first = await run(inst, "k-text", "m", ["sha256sum"], text);
+      expect(first).toMatchObject({ ran: { kind: "exited", status: 0 }, stdout: `${sha(text)}  -\n` });
+      // The first input of a process also asks, once, whether boat.dev delivers `stdin`.
+      expect(commandsOf(sent)).toHaveLength(2);
+      expect(commandsOf(sent)[1]!.json!.stdin).toBe(text.toString());
+
+      sent.length = 0;
+      const second = await run(inst, "k-bytes", "m", ["sha256sum"], bytes);
+      expect(second.stdout).toBe(`${sha(bytes)}  -\n`);
+      expect(commandsOf(sent)).toHaveLength(1);
+      const file = commandsOf(sent)[0]!.json!.command!.match(/\/tmp\/forge-stdin-[0-9a-f]{16}/)![0];
+      expect(existsSync(file)).toBe(false);
+    });
+  });
+
+  test("input over one request's limit is staged in megabyte chunks", async () => {
+    await withRig(same, async ({ mock, inst, sent }) => {
+      mock.seedSandbox({ name: "m", state: "running", labels });
+      const bytes = binary(COMMAND_STDIN_CHUNK_BYTES * 2 + 5);
+      const res = await run(inst, "k-huge", "m", ["sha256sum"], bytes);
+      expect(res.stdout).toBe(`${sha(bytes)}  -\n`);
+      // probe, prepare, three chunks, assemble and verify, run
+      expect(commandsOf(sent)).toHaveLength(7);
+    });
+  });
+
+  test("where stdin is not delivered, the probe finds out and the input goes inside commands", async () => {
+    const drop = (req: Sent): Sent => (req.json?.stdin === undefined ? req : { ...req, json: { command: req.json.command } });
+    await withRig(drop, async ({ mock, inst, sent }) => {
+      mock.seedSandbox({ name: "m", state: "running", labels });
+      const bytes = binary(100_000);
+      expect((await run(inst, "k-old", "m", ["sha256sum"], bytes)).stdout).toBe(`${sha(bytes)}  -\n`);
+      expect((await run(inst, "k-old-2", "m", ["sha256sum"], bytes)).stdout).toBe(`${sha(bytes)}  -\n`);
+      expect(sent.filter((r) => r.json?.stdin !== undefined)).toHaveLength(1);
+    });
+  });
+
+  test("input changed on the way is refused by the guest before the command starts", async () => {
+    const flip = (req: Sent): Sent =>
+      req.json?.stdin !== undefined && req.json.stdin.length > 1000 ? { ...req, json: { ...req.json, stdin: `X${req.json.stdin.slice(1)}` } } : req;
+    await withRig(flip, async ({ mock, inst }) => {
+      mock.seedSandbox({ name: "m", state: "running", labels });
+      const res = await run(inst, "k-flip", "m", ["sh", "-c", "echo ran"], Buffer.from("a".repeat(100_000)));
+      expect(res.ran).toEqual({ kind: "exited", status: 125 });
+      expect(res.stdout).toBe("");
+      expect(res.stderr).toContain("staged stdin checksum mismatch");
+    });
+  });
+});
