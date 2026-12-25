@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -172,6 +173,123 @@ func assertNoStagingFiles(t *testing.T, dirs ...string) {
 		for _, e := range entries {
 			if strings.Contains(e.Name(), ".sw.tmp.") || strings.HasPrefix(e.Name(), ".sw-up-") {
 				t.Fatalf("leftover staging temp file found in %s: %s", dir, e.Name())
+			}
+		}
+	}
+}
+
+// uploadRetries sets how often a chunk is sent again, without the real pauses between.
+func uploadRetries(t *testing.T, retries int) {
+	t.Helper()
+	oldRetries, oldDelay := fsReadMaxChunkRetries, fsReadRetryBaseDelay
+	fsReadMaxChunkRetries, fsReadRetryBaseDelay = retries, time.Millisecond
+	t.Cleanup(func() { fsReadMaxChunkRetries, fsReadRetryBaseDelay = oldRetries, oldDelay })
+}
+
+// uploadChunks sets the chunk size and its floor. Under 1,800 bytes a chunk goes inline, so a
+// test's execHandler sees every call.
+func uploadChunks(t *testing.T, size, floor int) {
+	t.Helper()
+	oldSize, oldFloor := fsWriteChunkBytes, fsWriteMinChunkBytes
+	fsWriteChunkBytes, fsWriteMinChunkBytes = size, floor
+	t.Cleanup(func() { fsWriteChunkBytes, fsWriteMinChunkBytes = oldSize, oldFloor })
+}
+
+func providerFault(reason, message string) *contract.ErrorDetail {
+	return &contract.ErrorDetail{Code: contract.ErrorCodeFailed, Reason: &reason, Message: message}
+}
+
+// One lost answer of the hundreds a large tree takes must not end the upload, whichever call it
+// was and whether or not the guest had done the work.
+func TestUploadSurvivesOneLostAnswer(t *testing.T) {
+	uploadRetries(t, 3)
+	uploadChunks(t, 1024, 256)
+	for name, c := range map[string]struct {
+		size, calls int
+		cp          bool
+	}{
+		"fs write in one exec":  {900, 1, false},
+		"fs write in chunks":    {3000, 4, false},
+		"machine cp from disk":  {3000, 4, true},
+		"machine cp, one chunk": {900, 1, true},
+	} {
+		for lost := range c.calls {
+			for _, ran := range []bool{true, false} {
+				t.Run(fmt.Sprintf("%s/call %d/ran %t", name, lost, ran), func(t *testing.T) {
+					guestHome, guestTmp := t.TempDir(), t.TempDir()
+					payload := makeIncompressiblePayload(c.size)
+					source := filepath.Join(t.TempDir(), "source.bin")
+					if err := os.WriteFile(source, payload, 0o644); err != nil {
+						t.Fatal(err)
+					}
+					f := runGuestShellFake(t, guestHome, []string{"TMPDIR=" + guestTmp}, nil)
+					guest, calls := f.execHandler, 0
+					f.execHandler = func(args map[string]any) (int, string, string, *contract.ErrorDetail) {
+						call := calls
+						calls++
+						if call != lost {
+							return guest(args)
+						}
+						if ran {
+							guest(args)
+						}
+						return 0, "", "", providerFault("SW_DAEMON_FAILED", "exec under op_01: outcome unknown (502 Bad Gateway)")
+					}
+					args := []string{"fs", "write", "9054", filepath.Join(guestHome, "f.bin"), "--from", source}
+					if c.cp {
+						args = []string{"machine", "cp", source, "9054:f.bin"}
+					}
+					if _, _, err := f.run("", args...); err != nil {
+						t.Fatal(err)
+					}
+					if calls != c.calls+1 {
+						t.Fatalf("%d calls, want %d and one again", calls, c.calls)
+					}
+					if got, err := os.ReadFile(filepath.Join(guestHome, "f.bin")); err != nil || !bytes.Equal(got, payload) {
+						t.Fatalf("guest file: %d bytes, err=%v", len(got), err)
+					}
+					assertNoStagingFiles(t, guestHome, guestTmp)
+				})
+			}
+		}
+	}
+}
+
+func TestUploadHalvesChunksTheProviderCannotCarry(t *testing.T) {
+	uploadRetries(t, 3)
+	uploadChunks(t, 1600, 200)
+	for name, fault := range map[string]*contract.ErrorDetail{
+		"size refusal": providerFault("SW_PROVIDER_FAILED", "exec: upstream answered HTTP 413"),
+		"timeout":      providerFault("SW_PROVIDER_TIMEOUT", "command on 9054 timed out"),
+	} {
+		for _, size := range []int{1500, 5000} {
+			for _, carries := range []int{500, 100} {
+				t.Run(fmt.Sprintf("%s/%d bytes/%d at once", name, size, carries), func(t *testing.T) {
+					guestHome, guestTmp := t.TempDir(), t.TempDir()
+					payload := makeIncompressiblePayload(size)
+					f := runGuestShellFake(t, guestHome, []string{"TMPDIR=" + guestTmp}, nil)
+					guest := f.execHandler
+					f.execHandler = func(args map[string]any) (int, string, string, *contract.ErrorDetail) {
+						stdin, _ := args["stdin"].(string)
+						if base64.StdEncoding.DecodedLen(len(stdin)) > carries+2 {
+							return 0, "", "", fault
+						}
+						return guest(args)
+					}
+					target := filepath.Join(guestHome, "f.bin")
+					_, _, err := f.run(string(payload), "fs", "write", "9054", target)
+					assertNoStagingFiles(t, guestHome, guestTmp)
+					if carries < fsWriteMinChunkBytes {
+						// Below the floor it gives up with what the provider said.
+						if errorCode(err) != *fault.Reason {
+							t.Fatalf("err=%v", err)
+						}
+						return
+					}
+					if got, readErr := os.ReadFile(target); err != nil || readErr != nil || !bytes.Equal(got, payload) {
+						t.Fatalf("guest file: %d bytes, err=%v read=%v", len(got), err, readErr)
+					}
+				})
 			}
 		}
 	}
@@ -484,6 +602,7 @@ func TestFSWriteTildeHomeExpansion(t *testing.T) {
 }
 
 func TestFSWriteTruncatedOrCorruptedGuestFailsNonZeroAndCleansStaging(t *testing.T) {
+	uploadRetries(t, 0) // So a chunk damaged once is not simply sent again.
 	t.Run("single-stream truncated payload fails non-zero and leaves destination untouched", func(t *testing.T) {
 		guestHome := t.TempDir()
 		guestTmp := t.TempDir()
