@@ -69,7 +69,9 @@ func CleanRelativePath(rel string) (string, error) {
 	return filepath.ToSlash(cleaned), nil
 }
 
-// PackFiles writes a deterministic tar.gz archive of relPaths rooted at rootDir into w.
+// PackFiles writes a deterministic tar.gz archive of relPaths rooted at rootDir into w. The
+// folders they are in come first with their own modes: tar makes a folder the archive leaves
+// out by its umask, and the guest scripts unpack under one of 0. Only relPaths are counted.
 func PackFiles(w io.Writer, rootDir string, relPaths []string) (ArchiveSummary, error) {
 	absRoot, err := filepath.Abs(rootDir)
 	if err != nil {
@@ -97,8 +99,17 @@ func PackFiles(w io.Writer, rootDir string, relPaths []string) (ArchiveSummary, 
 	gz := gzip.NewWriter(cw)
 	tw := tar.NewWriter(gz)
 
-	var count int
+	entries := cleaned
 	for _, rel := range cleaned {
+		for dir := path.Dir(rel); dir != "."; dir = path.Dir(dir) {
+			entries = append(entries, dir)
+		}
+	}
+	slices.Sort(entries)
+	entries = slices.Compact(entries)
+
+	var count int
+	for _, rel := range entries {
 		full := filepath.Join(absRoot, filepath.FromSlash(rel))
 		info, statErr := os.Lstat(full)
 		if statErr != nil {
@@ -122,6 +133,9 @@ func PackFiles(w io.Writer, rootDir string, relPaths []string) (ArchiveSummary, 
 			return ArchiveSummary{}, fmt.Errorf("tar header %s: %w", rel, hdrErr)
 		}
 		hdr.Name = rel
+		if info.IsDir() {
+			hdr.Name += "/"
+		}
 		if err := tw.WriteHeader(hdr); err != nil {
 			_ = tw.Close()
 			_ = gz.Close()
@@ -134,7 +148,9 @@ func PackFiles(w io.Writer, rootDir string, relPaths []string) (ArchiveSummary, 
 				return ArchiveSummary{}, fmt.Errorf("write body %s: %w", rel, err)
 			}
 		}
-		count++
+		if !info.IsDir() {
+			count++
+		}
 	}
 	if err := tw.Close(); err != nil {
 		_ = gz.Close()

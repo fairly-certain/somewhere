@@ -557,7 +557,10 @@ func TestDevSyncSendsALargeTreeInChunks(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Git quotes the second name in its line output, which once left the file behind.
-	for name, data := range map[string][]byte{"big.bin": big, "ünïcode name.txt": []byte("x\n")} {
+	if err := os.Mkdir(filepath.Join(repoDir, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for name, data := range map[string][]byte{"big.bin": big, "sub/a.txt": []byte("a\n"), "ünïcode name.txt": []byte("x\n")} {
 		if err := os.WriteFile(filepath.Join(repoDir, name), data, 0o644); err != nil {
 			t.Fatal(err)
 		}
@@ -582,13 +585,18 @@ func TestDevSyncSendsALargeTreeInChunks(t *testing.T) {
 			t.Errorf("intent %d is %d bytes, so the files are in the request", i, len(raw))
 		}
 	}
-	for _, name := range []string{"README.md", "big.bin", "ünïcode name.txt"} {
+	for _, name := range []string{"README.md", "big.bin", "sub/a.txt", "ünïcode name.txt"} {
 		want, _ := os.ReadFile(filepath.Join(repoDir, name))
 		if got, err := os.ReadFile(filepath.Join(guestHome, "work", name)); err != nil || !bytes.Equal(got, want) {
 			t.Errorf("guest %s: %d bytes, want %d (%v)", name, len(got), len(want), err)
 		}
 	}
 	assertNoSyncLeftovers(t, guestHome, guestTmp)
+
+	// The archive names the folders too, or they would arrive writable by everyone.
+	if info, err := os.Stat(filepath.Join(guestHome, "work", "sub")); err != nil || info.Mode().Perm() != 0o755 {
+		t.Errorf("guest folder: %v (%v), want 0755", info, err)
+	}
 
 	// A later sync of a small tree still costs one guest call.
 	if err := os.Remove(filepath.Join(repoDir, "big.bin")); err != nil {
