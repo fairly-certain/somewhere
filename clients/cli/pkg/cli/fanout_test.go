@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -252,20 +253,27 @@ func (b *fanoutBench) attempt(t *testing.T, number int64, wanted, script string)
 	return cmd
 }
 
-func waitForFile(t *testing.T, path string) {
+// hears makes a pipe that a job writes to, and returns what waits for that and gives the text.
+func (b *fanoutBench) hears(t *testing.T, name string) func() string {
 	t.Helper()
-	ctx, done := context.WithTimeout(t.Context(), 20*time.Second)
-	defer done()
-	look := time.NewTicker(10 * time.Millisecond)
-	defer look.Stop()
-	for {
-		if _, err := os.Stat(path); err == nil {
-			return
-		}
+	pipe := filepath.Join(b.work, name)
+	if err := syscall.Mkfifo(pipe, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return func() string {
+		t.Helper()
+		heard := make(chan string, 1)
+		go func() {
+			// This opens once the job has opened the other end.
+			said, _ := os.ReadFile(pipe)
+			heard <- strings.TrimSpace(string(said))
+		}()
 		select {
-		case <-look.C:
-		case <-ctx.Done():
-			t.Fatalf("%s never came", path)
+		case said := <-heard:
+			return said
+		case <-time.After(20 * time.Second):
+			t.Fatalf("no job wrote to %s", name)
+			return ""
 		}
 	}
 }
@@ -287,27 +295,22 @@ func TestFanoutOnlyTheNewestAttemptRuns(t *testing.T) {
 	b := newFanoutBench(t).installed(t)
 	n := soon()
 
+	started, began := b.hears(t, "pid"), b.hears(t, "began")
 	old := b.attempt(t, n, "", "echo old >was; sleep 60 & echo $! >pid; wait; echo old >was")
 	if err := old.Start(); err != nil {
 		t.Fatal(err)
 	}
-	waitForFile(t, filepath.Join(b.work, "pid"))
-	next := b.attempt(t, n+2, "", "echo new >was; touch began; sleep 1; cat was")
+	pid := started()
+	next := b.attempt(t, n+2, "", "echo new >was; echo >began; sleep 1; cat was")
 	var said strings.Builder
 	next.Stdout = &said
 	if err := next.Start(); err != nil {
 		t.Fatal(err)
 	}
-	waitForFile(t, filepath.Join(b.work, "began"))
-	pid, err := os.ReadFile(filepath.Join(b.work, "pid"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if left := exec.Command("kill", "-0", strings.TrimSpace(string(pid))); left.Run() == nil {
-		// A process whose parent is gone may be a zombie for a moment.
-		if state, _ := os.ReadFile("/proc/" + strings.TrimSpace(string(pid)) + "/stat"); !strings.Contains(string(state), ") Z ") {
-			t.Errorf("the job before still runs: %s", state)
-		}
+	began()
+	// A process whose parent is gone may be a zombie for a moment.
+	if state, err := os.ReadFile("/proc/" + pid + "/stat"); err == nil && !strings.Contains(string(state), ") Z ") {
+		t.Errorf("the job before still runs: %s", state)
 	}
 
 	late, err := b.attempt(t, n+1, "", "echo late >was").Output()
@@ -338,17 +341,18 @@ func TestFanoutAStoppedJobsCommandDoesNotStartAfterAll(t *testing.T) {
 	}
 	b := newFanoutBench(t).installed(t)
 	bin := t.TempDir()
-	wrapper := "#!/bin/sh\ncase \"$*\" in *' sw-fanout '*) exec " + setsid + " sh -c 'touch between; sleep 1; exec \"$@\"' sh \"$@\" ;; esac\nexec " + setsid + " \"$@\"\n"
+	wrapper := "#!/bin/sh\ncase \"$*\" in *' sw-fanout '*) exec " + setsid + " sh -c 'echo >between; sleep 1; exec \"$@\"' sh \"$@\" ;; esac\nexec " + setsid + " \"$@\"\n"
 	if err := os.WriteFile(filepath.Join(bin, "setsid"), []byte(wrapper), 0o700); err != nil { // #nosec G306 -- a program the test runs
 		t.Fatal(err)
 	}
 	n := soon()
+	between := b.hears(t, "between")
 	old := b.attempt(t, n, "", "echo old >was")
 	old.Env = append(old.Env, "PATH="+bin+":"+os.Getenv("PATH"))
 	if err := old.Start(); err != nil {
 		t.Fatal(err)
 	}
-	waitForFile(t, filepath.Join(b.work, "between"))
+	between()
 	if out, err := b.attempt(t, n+1, "", "echo new >was; sleep 2").Output(); err != nil || !strings.HasPrefix(string(out), "SWF ok status=0 ") {
 		t.Errorf("the newest attempt: %v %s", err, out)
 	}
