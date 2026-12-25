@@ -334,7 +334,7 @@ remote_exec_check() {
   remote_cmd+="[ ! -e go.work ] && [ ! -e go.work.sum ] && [ -z \"\$(git ls-files --others -i --exclude-standard -- 'go.work' 'go.work.sum' '*/go.work' '*/go.work.sum' 'clients/cli/go.work' 'clients/cli/go.work.sum')\" ] || { printf 'remote-check: untracked or ignored go.work present in remote sandbox\n' >&2; exit 44; }; "
   remote_cmd+="tmp_idx=\"\$(mktemp /tmp/sw-idx.XXXXXX)\" || exit 43; "
   remote_cmd+="git_idx=\"\$(git rev-parse --git-path index)\" || { rm -f \"\$tmp_idx\"; exit 43; }; "
-  remote_cmd+="cp \"\$git_idx\" \"\$tmp_idx\" && GIT_INDEX_FILE=\"\$tmp_idx\" git add -A && remote_tree=\"\$(GIT_INDEX_FILE=\"\$tmp_idx\" git write-tree)\" && rm -f \"\$tmp_idx\" || { rm -f \"\$tmp_idx\"; exit 43; }; "
+  remote_cmd+="cp -p \"\$git_idx\" \"\$tmp_idx\" && GIT_INDEX_FILE=\"\$tmp_idx\" git add -A && remote_tree=\"\$(GIT_INDEX_FILE=\"\$tmp_idx\" git write-tree)\" && rm -f \"\$tmp_idx\" || { rm -f \"\$tmp_idx\"; exit 43; }; "
   remote_cmd+="if [ \"\$remote_tree\" != $quoted_tree ]; then printf 'remote-check: sandbox tree %s does not match staged index %s\n' \"\$remote_tree\" $quoted_tree >&2; exit 43; fi; "
   remote_cmd+="printf '__SW_REMOTE_CHECK_%s=1\n' 'STARTED'; export SOMEWHERE_IN_REMOTE_SANDBOX=1; $cmd"
   log_file="$(mktemp "${TMPDIR:-/tmp}/sw-precommit-remote.XXXXXX")"

@@ -169,5 +169,6 @@ paths = [
     ".claude/",
     ".agents/",
     ".somewhere/",
+    ".offcut/",
     "skills",
 ]

@@ -42,6 +42,7 @@ var notDomains = map[string]string{
 	"pkg/guestinfo":             "adapter: pure org-neutral guest observation DTOs and rendering helpers",
 	"internal/routes":           "adapter: pure org-neutral guest web-route DTOs and merging helpers",
 	"internal/edgeio":           "adapter: stateless local archive and byte-pipe helpers for thin CLI sync/stream",
+	"internal/fanout":           "adapter: hands sw fanout's jobs to machines; the machines are swd's",
 	"internal/backend":          "providers: the Firecracker machine backend",
 	"internal/machined":         "runtime: the Linux host runtime behind sw-machined",
 	"internal/runtimeimage":     "runtime: guest artifact checks",
