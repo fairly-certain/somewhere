@@ -450,7 +450,12 @@ jobs:
           shim_dir="${XDG_DATA_HOME:-${HOME}/.local/share}/mbx/bin"
           test -x "${shim_dir}/cargo"
           echo "${shim_dir}" >> "${GITHUB_PATH}"
+      # Tag pushes and release_build=true measure the release build; normal workflow_dispatch
+      # runs measure the gates profile, which links in under a minute instead of 5 to 9. The
+      # weekly full run (somewhere-scorecard.yml) always measures release.
       - name: Quick P7 measurements
+        env:
+          P7_PROFILE: ${{ (github.event_name == 'push' || inputs.release_build) && 'release' || 'gates' }}
         run: make p7-quick
       - name: Scripted agent evaluation
         run: make eval-quick
